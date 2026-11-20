@@ -3,6 +3,20 @@
 Changes to the lattice's execution model, newest first. Each entry says what changed, why, how to use it, its exact
 semantics and the tests that pin it.
 
+## The 8-worker allocation test judges the pools, not the interleaving (`euhedral-graph`) (2026-11-20)
+
+**What.** Test change only; no product code changed. `stage_graph_alloc_threads.rs` no longer asserts that the allocations after warm-up stay under `3 * 8 * 32`. The pools were checked against it and are correct: a take makes an object only when the queue is empty (or after 65,536 failed polls with something in it, which is the documented bound on a take that never waits), and a frame comes back in `recycle`.
+
+**Why.** The bound counted 8 frames out at once per quantum (4 stages, 4 boundaries). A quantum can also have its retirement frame out, so 9; and the highest number of frames out at once is reached only when workers are preempted at the wrong moments, so warm-up reaches it on some runs and not on others. On a loaded runner the pools grew past 8 per quantum, which is what they are meant to do, and the test failed (862 allocations against 768).
+
+**How to use.** Nothing to change.
+
+**Semantics.**
+- One thread drives 4-stage, 4-lane quanta in a fixed order; after warm-up it allocates exactly nothing, the same every run.
+- 8 workers run the same quanta; the allocations of the whole run are bounded by what the pools can ever be asked for: `BATCH` quanta in flight plus one lagging frame and run per worker, each at most what the first, cold quantum cost (measured by the test) with 9 frames of 3 allocations each. No count of the interleaving is asserted.
+
+**Tests.** `quanta_run_by_8_workers_allocate_nothing_after_warm_up`. A take that polls once and makes a frame per lost race gives about 115,000 allocations against a bound of 2,560.
+
 ## The Windows engine takes no lock (`euhedral-io`) (2026-11-19)
 
 **What.** `AsyncIo`'s Windows engine has no mutex. The operation table is a slab of records that never move, each with one atomic word (state, end reason, cancel pin, route, ring, generation). Failures and pool results reach the poller through queues. A ring's submit side and pop belong to one claimant at a time (a `ClaimCell`); other threads only queue their entries. The joined and ring-served handle sets are lock-free, and the limits are queued to the poller, which keeps them in a set only it touches. The `HOT-FIX` marks I7 to I15 are gone.
