@@ -43,6 +43,22 @@ semantics and the tests that pin it.
 
 **Tests.** `euhedral-gpu` unit tests (`args::tests`): `reused_args_with_alignment_padding_compares_equal_to_fresh` and `assign_after_clear_preserves_equality_with_mixed_alignments` (both fail on the previous code), plus `different_argument_values_compare_unequal_after_reuse`.
 
+## Windows handle joins preserve non-87 errors and isolate claims against concurrent `forget` (io) (2026-11-29)
+
+**What.** On Windows, `poll_joins` now retries `join_port` for a held operation whose handle has no recorded route (instead of unconditionally failing with `InvalidInput` "belongs to another completion port"), and `HandleStates` now stores a 62-bit monotonic claim generation (`ClaimToken`) alongside each handle's route state so `JoinClaim` only advances or clears its own `Joining` claim, while `HandleStates::clear` (`forget`) clears only settled routes (`Joined` and `Ring`) and leaves in-flight `Joining` claims to their owners.
+
+**Why.** When a claimer's `associate` failed with a non-87 error (such as `ERROR_INVALID_HANDLE` or `ERROR_NOT_ENOUGH_MEMORY`) and cleared its claim, held operations on the same handle saw no state in `poll_joins` and were mislabeled as `InvalidInput` ("belongs to another completion port"). Separately, a `forget` racing an in-flight join cleared the active `Joining` claim, causing a succeeding `associate` to lose its `Joined` state (so later operations were refused) or allowing a second thread to claim `Joining` concurrently and have its claim corrupted or its `associate` refused with error 87 on our own port.
+
+**How to use.** Nothing to do; submission still never refuses a handle. Operations held behind a failing join now receive the real OS error (or succeed if a transient error clears) in their completion.
+
+**Semantics.**
+- A held operation in `poll_joins` that finds no state (or a stale `Ring` state for a socket) runs `join_port` itself: it launches on `Ready`, stays queued on `Pending`, and ends in its completion with the real OS error (or `InvalidInput` for error 87) on `Refused`.
+- Every winning `HandleStates::claim` returns a fresh `ClaimToken`. `advance` and `clear_token` succeed only when the slot still holds that exact `(token, state)` pair; dropping `JoinClaim` never clears or advances another thread's claim.
+- `HandleStates::clear` clears `Joined` and `Ring` states and leaves `Joining` intact for its claimer. If `JoinClaim::settle` still returns `false`, `join_port` claims `Joined` only when the slot is empty, without disturbing another claim.
+- Each handle slot stores the owner (`handle + 1`) and 64-bit state word separately, so every handle value except `usize::MAX` (`INVALID_HANDLE_VALUE`) fits.
+
+**Tests.** `win::tests`: `a_held_operation_gets_the_real_error_when_the_claimers_associate_fails`, `a_held_operation_succeeds_when_a_transient_associate_error_clears`, `a_forget_during_a_join_does_not_lose_the_joined_state`, and `a_forget_and_competing_submit_during_a_join_do_not_corrupt_either_operation` all fail on the previous code; `a_stale_join_guard_never_clears_or_advances_another_claim` and `join_port_restores_joined_if_claim_was_cleared_before_settling` pin guard token isolation and settle-fallback recovery. `win::handles::tests`: `route_state_discriminants_round_trip` and `a_stale_token_never_advances_or_clears_a_later_claim_and_clear_leaves_joining_intact`.
+
 ## The Gitea repo check uses a git-only checkout under the system PATH (build) (2026-11-29)
 
 **What.** The Gitea `check-repo` job replaces `actions/checkout@v4` with a git-only checkout step (`Check out the commit (gitea)`) that runs under `PATH=/usr/bin:/bin` and the job's absolute shell. No step in `check-repo` uses a `uses:` action.
