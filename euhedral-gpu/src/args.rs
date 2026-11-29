@@ -2,6 +2,7 @@
 
 #[cfg(feature = "cuda")]
 use std::ffi::c_void;
+use std::ptr::{copy_nonoverlapping, from_ref, write_bytes};
 
 use euhedral_hashing::hasher_api::hash_bytes_with_seed;
 
@@ -39,10 +40,11 @@ pub const MAX_ALIGN: usize = 64;
 /// **Reuse.** A lane keeps an `Args` for each launch it repeats and rewrites it in place: [`clear`](Args::clear) and
 /// [`push`](Args::push) refill it (its storage is kept, so after the first launch nothing allocates), and
 /// [`set`](Args::set) and [`set_device`](Args::set_device) change one argument of a launch whose shape stays. An
-/// [`assign`](Args::assign) copies another value's arguments into this one's storage.
+/// [`assign`](Args::assign) copies another value's arguments into this one's storage. Equality compares argument
+/// layouts and bytes only, so a reused `Args` compares equal to a freshly built one with the same arguments.
 #[derive(Clone, Debug, Default)]
 pub struct Args {
-    /// 16-byte aligned storage; slot offsets are byte offsets into it.
+    /// 16-byte aligned storage; slot offsets are byte offsets into it. Alignment padding bytes in `..used` are always zero.
     storage: Vec<u128>,
     /// (byte offset, size, alignment) per argument.
     slots: Vec<(u32, u16, u16)>,
@@ -61,29 +63,7 @@ impl Args {
     /// If the type is aligned beyond 64 bytes or larger than 64 KiB: a misuse found when the arguments are built.
     #[must_use]
     pub fn arg<T: KernelArg>(mut self, value: T) -> Self {
-        let (size, align) = (size_of::<T>(), align_of::<T>());
-        assert!(
-            align <= MAX_ALIGN,
-            "a kernel argument is aligned to at most 64 bytes"
-        );
-        assert!(
-            size <= usize::from(u16::MAX),
-            "a kernel argument is under 64 KiB"
-        );
-        let offset = self.used.next_multiple_of(align);
-        let end = offset + size;
-        self.storage.resize(end.div_ceil(16), 0);
-        // SAFETY: `storage` holds at least `end` bytes; the source is a live `T` of `size` bytes and the ranges
-        // cannot overlap (the source is a local).
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                std::ptr::from_ref(&value).cast::<u8>(),
-                self.storage.as_mut_ptr().cast::<u8>().add(offset),
-                size,
-            );
-        }
-        self.slots.push((offset as u32, size as u16, align as u16));
-        self.used = end;
+        self.push(value);
         self
     }
 
@@ -109,17 +89,22 @@ impl Args {
         );
         let offset = self.used.next_multiple_of(align);
         let end = offset + size;
-        if end.div_ceil(16) > self.storage.len() {
-            self.storage.resize(end.div_ceil(16), 0);
+        let needed = end.div_ceil(16);
+        if needed > self.storage.len() {
+            self.storage.resize(needed, 0);
+        }
+        let base = self.storage.as_mut_ptr().cast::<u8>();
+        if offset > self.used {
+            // SAFETY: `storage` holds at least `end >= offset` initialized bytes, so `self.used..offset` is in bounds
+            // and disjoint from the argument slot `offset..end`.
+            unsafe {
+                write_bytes(base.add(self.used), 0, offset - self.used);
+            }
         }
         // SAFETY: `storage` holds at least `end` bytes; the source is a live `T` of `size` bytes and the ranges
         // cannot overlap (the source is a local).
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                std::ptr::from_ref(&value).cast::<u8>(),
-                self.storage.as_mut_ptr().cast::<u8>().add(offset),
-                size,
-            );
+            copy_nonoverlapping(from_ref(&value).cast::<u8>(), base.add(offset), size);
         }
         self.slots.push((offset as u32, size as u16, align as u16));
         self.used = end;
@@ -163,8 +148,9 @@ impl Args {
 
     /// Makes this value equal to `other`, in this value's storage: nothing allocates once the storage has held as much.
     pub fn assign(&mut self, other: &Args) {
+        let words = other.used.div_ceil(16);
         self.storage.clear();
-        self.storage.extend_from_slice(&other.storage);
+        self.storage.extend_from_slice(&other.storage[..words]);
         self.slots.clear();
         self.slots.extend_from_slice(&other.slots);
         self.used = other.used;
@@ -234,7 +220,10 @@ impl Args {
 }
 
 impl PartialEq for Args {
-    /// Equal when the arguments are: their layout and their bytes (a reused value's stale storage past its arguments does not count).
+    /// Equal when the arguments have the same layout and identical argument bytes.
+    ///
+    /// Alignment padding between arguments is always zeroed and stale storage past the arguments does not count, so a
+    /// reused value compares equal to a freshly built one with the same arguments.
     fn eq(&self, other: &Self) -> bool {
         if self.slots != other.slots || self.used != other.used {
             return false;
@@ -246,6 +235,8 @@ impl PartialEq for Args {
         bytes(self) == bytes(other)
     }
 }
+
+impl Eq for Args {}
 
 /// A [`set`](Args::set) of an argument that is not there or is of another size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -392,6 +383,117 @@ mod tests {
         let mut other = source.clone();
         other.set(0, 6u32).unwrap();
         assert_ne!(other, source);
+    }
+
+    #[test]
+    fn reused_args_with_alignment_padding_compares_equal_to_fresh() {
+        #[derive(Clone, Copy)]
+        #[repr(C, align(64))]
+        struct Wide([u8; 64]);
+        // SAFETY: plain bytes, no padding.
+        unsafe impl KernelArg for Wide {}
+
+        // u64 -> clear -> u32, u64 leaves bytes 4..8 as alignment padding.
+        let fresh_u32_u64 = Args::new().arg(1u32).arg(2u64);
+        let mut reused = Args::new().arg(u64::MAX);
+        let cap = reused.storage.capacity();
+        reused.clear();
+        reused.push(1u32).push(2u64);
+        assert_eq!(reused, fresh_u32_u64);
+        assert_eq!(fresh_u32_u64, reused);
+        assert_eq!(reused.clone(), fresh_u32_u64);
+        assert_eq!(reused.storage.capacity(), cap);
+
+        // u8 -> u64 -> u16 -> u32 leaves multiple alignment gaps.
+        let fresh_mixed = Args::new().arg(7u8).arg(0xDEAD_BEEFu64).arg(3u16).arg(9u32);
+        let mut reused_mixed = Args::new().arg([u64::MAX; 4]);
+        let mixed_cap = reused_mixed.storage.capacity();
+        reused_mixed.clear();
+        reused_mixed
+            .push(7u8)
+            .push(0xDEAD_BEEFu64)
+            .push(3u16)
+            .push(9u32);
+        assert_eq!(reused_mixed, fresh_mixed);
+        assert_eq!(reused_mixed.storage.capacity(), mixed_cap);
+
+        // 64-byte alignment gap after u8.
+        let fresh_wide = Args::new().arg(1u8).arg(Wide([4; 64]));
+        let mut reused_wide = Args::new().arg([u64::MAX; 16]);
+        reused_wide.clear();
+        reused_wide.push(1u8).push(Wide([4; 64]));
+        assert_eq!(reused_wide, fresh_wide);
+
+        // Builder `arg()` on a cleared buffer.
+        let mut via_arg = Args::new().arg(u64::MAX);
+        via_arg.clear();
+        let via_arg = via_arg.arg(1u32).arg(2u64);
+        assert_eq!(via_arg, fresh_u32_u64);
+
+        // Zero-sized aligned argument still creates an alignment gap.
+        let fresh_zst = Args::new().arg(1u8).arg([0u64; 0]);
+        let mut reused_zst = Args::new().arg(u64::MAX);
+        reused_zst.clear();
+        reused_zst.push(1u8).push([0u64; 0]);
+        assert_eq!(reused_zst, fresh_zst);
+    }
+
+    #[test]
+    fn assign_after_clear_preserves_equality_with_mixed_alignments() {
+        let fresh = Args::new().arg(5u32).arg(0x30u64);
+
+        let mut target = Args::new().arg([u64::MAX; 4]);
+        let cap = target.storage.capacity();
+        target.clear();
+        target.assign(&fresh);
+        assert_eq!(target, fresh);
+        assert_eq!(fresh, target);
+        assert_eq!(target.storage.capacity(), cap);
+
+        // Assign from a reused Args into another cleared dirty Args.
+        let mut reused_source = Args::new().arg(u64::MAX).arg(u64::MAX);
+        reused_source.clear();
+        reused_source.push(5u32).push(0x30u64);
+
+        let mut second_target = Args::new().arg([u64::MAX; 4]);
+        second_target.clear();
+        second_target.assign(&reused_source);
+        assert_eq!(second_target, fresh);
+
+        // Mutating a slot in place with `set` preserves equality with a matching fresh Args.
+        second_target.set(0, 99u32).unwrap();
+        assert_eq!(second_target, Args::new().arg(99u32).arg(0x30u64));
+
+        // Assigning from a shrunken reused Args copies only the used storage words.
+        let mut shrunken = Args::new().arg([u64::MAX; 8]);
+        shrunken.clear();
+        shrunken.push(5u32).push(0x30u64);
+        let mut small_target = Args::new();
+        small_target.assign(&shrunken);
+        assert_eq!(small_target, fresh);
+        assert_eq!(small_target.storage.len(), fresh.used.div_ceil(16));
+    }
+
+    #[test]
+    fn different_argument_values_compare_unequal_after_reuse() {
+        fn assert_eq_trait<T: Eq>(_: &T) {}
+
+        let mut reused = Args::new().arg(u64::MAX);
+        reused.clear();
+        reused.push(1u32).push(2u64);
+        assert_eq_trait(&reused);
+
+        assert_ne!(reused, Args::new().arg(9u32).arg(2u64));
+        assert_ne!(reused, Args::new().arg(1u32).arg(3u64));
+        assert_ne!(reused, Args::new().arg(1u64).arg(2u64));
+
+        let mut mutated = reused.clone();
+        mutated.set(1, 3u64).unwrap();
+        assert_ne!(reused, mutated);
+
+        // Equality is bitwise, so identical NaN bit patterns compare equal (consistent with `Eq`).
+        let nan = Args::new().arg(f32::NAN);
+        assert_eq!(nan, nan);
     }
 
     #[test]

@@ -143,9 +143,13 @@ fn quanta_run_by_8_workers_allocate_nothing_after_warm_up() {
         });
     }
     spec.edge(StageId(0), StageId(1), EdgeKind::Submission)
+        .unwrap()
         .edge(StageId(0), StageId(2), EdgeKind::Submission)
+        .unwrap()
         .edge(StageId(1), StageId(3), EdgeKind::Submission)
-        .edge(StageId(2), StageId(3), EdgeKind::Submission);
+        .unwrap()
+        .edge(StageId(2), StageId(3), EdgeKind::Submission)
+        .unwrap();
     let retired = Arc::new(AtomicU64::new(0));
     let counted = retired.clone();
     let stages: Vec<Arc<dyn Stage<u64>>> = (0..4)

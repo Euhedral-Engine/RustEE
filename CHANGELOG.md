@@ -15,6 +15,34 @@ semantics and the tests that pin it.
 
 **Tests.** `planner::tests::orders_pending_never_underflows_when_drained_immediately_after_offer` (unit test with a deterministic post-offer hook; fails on the previous post-offer increment with `u64::MAX`), `more_than_one_chunk_of_give_back_orders_delivers_every_order_without_dropping` (`euhedral-memory/tests/planner.rs`), and `more_than_one_chunk_of_move_completions_delivers_every_completion_without_dropping` (`euhedral-memory/tests/tiers.rs`).
 
+## Stage counts are unbounded and unknown stage ids are refused by return value (`euhedral-graph`) (2026-11-29)
+
+**What.** `StageId` widens from `StageId(pub u16)` to `StageId(pub usize)`, and `StageGraphSpec::stage` no longer caps a graph at 65,536 stages or panics. `Placement::Fixed` and `LanePool::choose` take `usize` stage indices instead of `u16`. `StageGraphSpec::edge` now returns `Result<&mut Self, GraphError>` and refuses any `from` or `to` id that names no stage in the spec. `StageGraph::start` now returns `Result<QuantumRef, StartError<Q>>` (re-exported at the crate root) and refuses any `ExternalEdge` whose `to_stage` or `from_stage` names no stage, handing `quantum` back inside `StartError`.
+
+**Why.** `StageGraphSpec::stage` panicked on the 65,537th stage (`u16::try_from`), and `StageGraph::start` panicked on an out-of-range `ExternalEdge` (`to_stage` asserted, `from_stage` indexed past the upstream run's stage slice). The stage count belongs to the caller's memory budget, and invalid stage ids are refusals returned as values rather than panics.
+
+**How to use.** Construct `StageId` from `usize` (or use the ids returned by `StageGraphSpec::stage`), handle `Result` from `StageGraphSpec::edge` (`spec.edge(a, b, kind)?`) and `StageGraph::start` (`graph.start(quantum, kill, external)?`), and pass `fn(usize) -> usize` to `Placement::Fixed`.
+
+**Semantics.**
+- `StageGraphSpec::stage` accepts any number of stages a `Vec` can hold and cannot panic on a count limit; memory is the caller's responsibility.
+- `StageGraphSpec::edge` checks both endpoints against the stages already added; on an unknown id it leaves `edges` unchanged and returns `Err(GraphError::UnknownStage(id))`. `StageGraphSpec::validate` and `StageGraph::new` keep the same check.
+- `StageGraph::start` validates every `ExternalEdge`'s `to_stage` against this graph and `from_stage` against the upstream quantum before binding `quantum` or incrementing `live()`. On refusal, every earlier staged external edge's pin is released, the pooled run returns to the pool, nothing starts, and `Err(StartError { quantum, error })` returns the quantum to the caller. After warm-up, valid starts still allocate nothing.
+- Topology construction, path predecessors, cycle reporting, `Placement::Fixed`, external-edge delivery, stage failures and hook panics preserve the full `usize` stage id without narrowing.
+
+**Tests.** `euhedral-graph`: `a_graph_with_more_than_65536_stages_builds_and_runs_to_its_sink` (builds and runs two 65,537-stage quanta with `Placement::Fixed` and an external edge on `StageId(65_536)`), `an_edge_naming_a_missing_stage_is_refused` (refuses out-of-range `from` and `to` on `edge` and `validate`), `start_refuses_an_external_edge_naming_a_missing_stage_and_hands_the_quantum_back` (refuses out-of-range `to_stage` and `from_stage`, rolls back earlier pins, and reuses the pooled run), `wide_stage_ids_survive_cycles_failures_and_hook_panics` (cycles, failures and hooks at `StageId(65_536)`), and `a_fixed_placement_is_a_function_of_the_stage_whichever_thread_asks` (stage index 65,536 in `lanes.rs`).
+
+## Reused `Args` buffers zero alignment padding so equality matches fresh ones (`euhedral-gpu`) (2026-11-29)
+
+**What.** `Args::push` zeroes alignment padding bytes between arguments, `Args::arg` delegates to `Args::push`, `Args::assign` copies only the used storage words, and `Args` implements `Eq`.
+
+**Why.** Reusing an `Args` buffer with `clear()` and `push()` across mixed alignments (for example a `u64`, then `clear()`, then a `u32` and a `u64`) left stale bytes from earlier uses in the alignment gap between arguments. Because `PartialEq` compares the used prefix of the backing storage, a reused `Args` compared unequal to a freshly built one with identical arguments, causing debug replay checks to panic and graph updates to rewrite unchanged kernel nodes.
+
+**How to use.** No API changes. Reuse `Args` buffers via `clear()` and `push()` or `assign()` as before; equality depends only on the argument layouts and values.
+
+**Semantics.** Every alignment padding byte within the used storage prefix is zeroed on append, and `Args::set` writes only within an existing argument slot's bytes. `PartialEq` and `Eq` compare argument layouts and bytes regardless of prior buffer contents, and `Args::assign` copies only the source's used storage words without allocating when the target's capacity is already sufficient.
+
+**Tests.** `euhedral-gpu` unit tests (`args::tests`): `reused_args_with_alignment_padding_compares_equal_to_fresh` and `assign_after_clear_preserves_equality_with_mixed_alignments` (both fail on the previous code), plus `different_argument_values_compare_unequal_after_reuse`.
+
 ## The Gitea repo check uses a git-only checkout under the system PATH (build) (2026-11-29)
 
 **What.** The Gitea `check-repo` job replaces `actions/checkout@v4` with a git-only checkout step (`Check out the commit (gitea)`) that runs under `PATH=/usr/bin:/bin` and the job's absolute shell. No step in `check-repo` uses a `uses:` action.

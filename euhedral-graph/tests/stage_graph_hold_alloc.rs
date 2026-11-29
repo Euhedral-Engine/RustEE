@@ -225,7 +225,8 @@ impl World {
                 lanes: vec![],
             });
         }
-        spec.edge(StageId(0), StageId(1), EdgeKind::Submission);
+        spec.edge(StageId(0), StageId(1), EdgeKind::Submission)
+            .unwrap();
         let parked: Arc<Mutex<Option<Gate>>> = Arc::default();
         let waiter = Arc::new(Waiter {
             runs: AtomicU32::new(0),

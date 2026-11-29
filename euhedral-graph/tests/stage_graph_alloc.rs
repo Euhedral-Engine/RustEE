@@ -153,9 +153,13 @@ impl World {
             });
         }
         spec.edge(StageId(0), StageId(1), EdgeKind::Submission)
+            .unwrap()
             .edge(StageId(0), StageId(2), EdgeKind::Completion)
+            .unwrap()
             .edge(StageId(1), StageId(3), EdgeKind::Submission)
-            .edge(StageId(2), StageId(3), EdgeKind::Submission);
+            .unwrap()
+            .edge(StageId(2), StageId(3), EdgeKind::Submission)
+            .unwrap();
         let retired = Arc::new(AtomicUsize::new(0));
         let counted = retired.clone();
         let stages: Vec<Arc<dyn Stage<u64>>> = (0..4)
@@ -243,7 +247,7 @@ fn a_quantum_allocates_nothing_after_warm_up() {
                 EdgeKind::Completion
             },
         });
-        previous = Some(world.graph.start(q, kill.clone(), edge));
+        previous = Some(world.graph.start(q, kill.clone(), edge).unwrap());
         if !q.is_multiple_of(2) {
             world.settle();
         }

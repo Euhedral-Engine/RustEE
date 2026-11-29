@@ -242,7 +242,7 @@ fn stages_submit_on_their_lanes_and_the_boundary_covers_both() {
         ordered: None,
         lanes: vec![LaneId(1)],
     });
-    spec.edge(first, second, EdgeKind::Submission);
+    spec.edge(first, second, EdgeKind::Submission).unwrap();
     const QUANTA: usize = 64;
     let outcomes = Arc::new(Mutex::new(Vec::new()));
     let log = outcomes.clone();
@@ -428,7 +428,7 @@ fn what_stages_hold_is_released_by_their_hooks_once_per_quantum() {
         ordered: None,
         lanes: vec![LaneId(1)],
     });
-    spec.edge(first, second, EdgeKind::Submission);
+    spec.edge(first, second, EdgeKind::Submission).unwrap();
     struct Holder {
         spin: CudaKernel,
         dropped: Arc<AtomicUsize>,
