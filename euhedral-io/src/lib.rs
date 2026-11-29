@@ -35,6 +35,7 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fmt;
 use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -854,7 +855,8 @@ type Platform = win::Engine;
 ///   nothing in a kernel, so it frees them. Every continuation frame that was already reaped and
 ///   not yet handed out (held back by a pull's `stop` or waiting in the ready queue) is finished
 ///   through [`Frame::do_finally`] in hand-out order when the last reference to the `AsyncIo`
-///   drops, without running `execute`.
+///   drops, without running `execute`; any panic in a frame's finalizer (or in dropping its panic
+///   payload) is contained so remaining frames still finalize and unwinding drops do not abort.
 ///
 /// **Who does what.** `request` and `pull` run at every visit of a worker, and reaping asks the kernel (a system call
 /// and a lock) and calls the application's continuations, which is heavy and high-frequency work. So they only hand
@@ -961,17 +963,25 @@ struct Out {
     held: VecDeque<Box<dyn Frame>>,
 }
 
+fn finish_on_drop(frame: Box<dyn Frame>) {
+    if let Err(panic) = catch_unwind(AssertUnwindSafe(|| frame.do_finally())) {
+        let _ = catch_unwind(AssertUnwindSafe(|| drop(panic)));
+    }
+}
+
 impl Drop for Front {
     /// Finishes every reaped continuation frame that was never handed out (`held`, then `ready`)
     /// through [`Frame::do_finally`], in hand-out order, so no reaped frame is dropped without
-    /// running its finalizer.
+    /// running its finalizer. Any panic raised by a frame's finalizer (or by dropping its panic
+    /// payload) is caught and contained so remaining frames still finalize and dropping during an
+    /// unwind cannot abort the process.
     fn drop(&mut self) {
         let out = self.out.get_mut();
         while let Some(frame) = out.held.pop_front() {
-            frame.do_finally();
+            finish_on_drop(frame);
         }
         while let Some(frame) = out.ready.poll() {
-            frame.do_finally();
+            finish_on_drop(frame);
         }
     }
 }
@@ -1891,6 +1901,7 @@ mod tests {
     use std::cell::Cell;
     use std::collections::VecDeque;
     use std::io;
+    use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -1921,9 +1932,24 @@ mod tests {
         }
     }
 
+    enum FinallyPanic {
+        None,
+        Message(&'static str),
+        PanickingPayloadDrop,
+    }
+
+    struct PanickingPayload;
+
+    impl Drop for PanickingPayload {
+        fn drop(&mut self) {
+            panic!("panic payload drop failed");
+        }
+    }
+
     struct TrackedFrame {
         header: FrameHeader,
         record: Arc<Record>,
+        finally_panic: FinallyPanic,
     }
 
     impl TrackedFrame {
@@ -1931,6 +1957,23 @@ mod tests {
             Box::new(Self {
                 header: FrameHeader::new(id),
                 record: record.clone(),
+                finally_panic: FinallyPanic::None,
+            })
+        }
+
+        fn panicking_on_finally(id: u64, record: &Arc<Record>) -> Box<dyn Frame> {
+            Box::new(Self {
+                header: FrameHeader::new(id),
+                record: record.clone(),
+                finally_panic: FinallyPanic::Message("frame finalizer panicked"),
+            })
+        }
+
+        fn panicking_payload_on_finally(id: u64, record: &Arc<Record>) -> Box<dyn Frame> {
+            Box::new(Self {
+                header: FrameHeader::new(id),
+                record: record.clone(),
+                finally_panic: FinallyPanic::PanickingPayloadDrop,
             })
         }
     }
@@ -1959,6 +2002,11 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(self.header.id_hash());
+            match self.finally_panic {
+                FinallyPanic::None => {}
+                FinallyPanic::Message(msg) => panic!("{msg}"),
+                FinallyPanic::PanickingPayloadDrop => panic_any(PanickingPayload),
+            }
         }
 
         fn do_finally_with_error(self: Box<Self>, _error: FrameError) {
@@ -2231,6 +2279,75 @@ mod tests {
         // Dropping the source finishes the remaining reaped frames (5, 6, 7) via do_finally.
         drop(source);
         assert_eq!(record.finished(), vec![5, 6, 7]);
+        assert!(record.executed().is_empty());
+        assert!(record.failed().is_empty());
+    }
+
+    #[test]
+    fn dropping_front_contains_finalizer_panics_across_held_and_ready() {
+        let record = Arc::new(Record::default());
+        let engine = FakeEngine::default();
+        let source = FakeSource::new();
+        source.enqueue_completed(&engine, TrackedFrame::panicking_on_finally(1, &record));
+        source.enqueue_completed(&engine, TrackedFrame::boxed(2, &record));
+        source.enqueue_completed(
+            &engine,
+            TrackedFrame::panicking_payload_on_finally(3, &record),
+        );
+        source.enqueue_completed(&engine, TrackedFrame::boxed(4, &record));
+        assert_eq!(source.front.reap_ready(&engine), 4);
+
+        // Hold frame 1 in `out.held` while frames 2, 3, and 4 wait in `out.ready`.
+        let pulled = source.pull(
+            &mut |_| panic!("stop matched frame 1"),
+            &mut |frame| frame.header().id_hash() == 1,
+            8,
+        );
+        assert_eq!(pulled, 0);
+
+        drop(source);
+
+        assert_eq!(
+            record.finished(),
+            vec![1, 2, 3, 4],
+            "a panic in do_finally or its payload drop must not skip remaining queued frames"
+        );
+        assert!(record.executed().is_empty());
+        assert!(record.failed().is_empty());
+    }
+
+    #[test]
+    fn dropping_front_during_unwind_contains_finalizer_panics_without_aborting() {
+        let record = Arc::new(Record::default());
+        let engine = FakeEngine::default();
+        let source = FakeSource::new();
+        source.enqueue_completed(&engine, TrackedFrame::panicking_on_finally(10, &record));
+        source.enqueue_completed(&engine, TrackedFrame::boxed(20, &record));
+        source.enqueue_completed(
+            &engine,
+            TrackedFrame::panicking_payload_on_finally(30, &record),
+        );
+        source.enqueue_completed(&engine, TrackedFrame::boxed(40, &record));
+        assert_eq!(source.front.reap_ready(&engine), 4);
+
+        let pulled = source.pull(
+            &mut |_| panic!("stop matched frame 10"),
+            &mut |frame| frame.header().id_hash() == 10,
+            8,
+        );
+        assert_eq!(pulled, 0);
+
+        let outer = catch_unwind(AssertUnwindSafe(move || {
+            let _guard = source;
+            panic!("outer unwind");
+        }));
+        let err = outer.expect_err("outer panic should unwind past Front::drop");
+        assert_eq!(err.downcast_ref::<&str>().copied(), Some("outer unwind"));
+        assert_eq!(
+            record.finished(),
+            vec![10, 20, 30, 40],
+            "dropping Front during unwind must finalize every held and ready frame in order"
+        );
         assert!(record.executed().is_empty());
         assert!(record.failed().is_empty());
     }

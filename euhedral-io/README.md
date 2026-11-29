@@ -88,7 +88,8 @@ ready queue stays bounded by in-flight submissions, while `request` and `pull` e
 that finds a hand-out running banks its demand and leaves a wakeup, which the next `request` serves (a `pull` pushes
 nothing, so it does not serve it as it lets go). When the last reference to an `AsyncIo` drops, every continuation
 frame that was already reaped and not yet handed out (held or ready) finishes through `Frame::do_finally` in hand-out
-order, while unreaped operations still in flight in the engine run no continuation.
+order (panics in a finalizer or its payload drop are contained so remaining frames still finish and unwinding drops do
+not abort), while unreaped operations still in flight in the engine run no continuation.
 
 **Reads into memory you own.** `read_into(file, offset, buf, then)` reads straight into a region the
 caller owns, such as a pinned host arena, so the bytes land in place with no copy. `buf` is any
