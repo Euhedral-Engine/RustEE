@@ -3,6 +3,21 @@
 Changes to the lattice's execution model, newest first. Each entry says what changed, why, how to use it, its exact
 semantics and the tests that pin it.
 
+## The running-worker reset test waits for the reset request instead of sleeping (`euhedral-core`, test) (2026-11-29)
+
+**What.** `a_running_worker_resets_itself` in `euhedral-core/src/control_plane/fragment/tests.rs` no longer sleeps before opening the receiver gate. It runs `ControlPlaneFragment::reset` inside `thread::scope`, waits with `wait_until` until `fragment.reset_requested` is published (or the reset thread finishes), opens the gate via a drop guard, and asserts that the worker completed the reset (`reset_completed == 1`). No production code changed.
+
+**Why.** The test slept 20 ms after spawning the reset thread before opening the receiver gate. Under load, the reset thread could fail to publish `reset_requested` before the sleep ended, allowing the unblocked worker to drain all 49 queued frames before the reset ran and failing `assert!(cleared > 0)`.
+
+**How to use.** Nothing to change.
+
+**Semantics.**
+- Because frame 0 is the first frame the worker runs, its initial cycle batch limit is 2. While the worker is held on frame 0, frames `1..50` are queued and the test waits until `reset()` increments `reset_requested`.
+- Once `reset_requested > 0` is observed with `Acquire` ordering, opening the gate allows the worker to take at most one more frame in that cycle before entering the next cycle and running `handle_reset_request`, strictly guaranteeing `cleared > 0` and `received + cleared == 50` under arbitrary scheduling delays.
+- A drop guard opens `fixture.receiver` on unwind before `thread::scope` joins the reset thread, preventing hangs on failure.
+
+**Tests.** `euhedral-core`: `control_plane::fragment::tests::a_running_worker_resets_itself`.
+
 ## Stage counts are unbounded and unknown stage ids are refused by return value (`euhedral-graph`) (2026-11-29)
 
 **What.** `StageId` widens from `StageId(pub u16)` to `StageId(pub usize)`, and `StageGraphSpec::stage` no longer caps a graph at 65,536 stages or panics. `Placement::Fixed` and `LanePool::choose` take `usize` stage indices instead of `u16`. `StageGraphSpec::edge` now returns `Result<&mut Self, GraphError>` and refuses any `from` or `to` id that names no stage in the spec. `StageGraph::start` now returns `Result<QuantumRef, StartError<Q>>` (re-exported at the crate root) and refuses any `ExternalEdge` whose `to_stage` or `from_stage` names no stage, handing `quantum` back inside `StartError`.
