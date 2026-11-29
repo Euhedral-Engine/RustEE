@@ -6,3 +6,8 @@ extern "C" __global__ void add_u32(unsigned* z, const unsigned* x, unsigned c, u
 extern "C" __global__ void spin(unsigned long long cycles) {
     long long t = clock64(); while ((unsigned long long)(clock64() - t) < cycles) {} }
 extern "C" __global__ void poke(int* p) { *p = 1; }
+extern "C" __global__ void wait_flag(volatile unsigned* started, const volatile unsigned* release) {
+    *started = 1u;
+    __threadfence_system();
+    while (*release == 0u) {}
+}
