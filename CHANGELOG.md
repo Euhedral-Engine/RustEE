@@ -3,6 +3,18 @@
 Changes to the lattice's execution model, newest first. Each entry says what changed, why, how to use it, its exact
 semantics and the tests that pin it.
 
+## Reused `Args` buffers zero alignment padding so equality matches fresh ones (`euhedral-gpu`) (2026-11-29)
+
+**What.** `Args::push` zeroes alignment padding bytes between arguments, `Args::arg` delegates to `Args::push`, `Args::assign` copies only the used storage words, and `Args` implements `Eq`.
+
+**Why.** Reusing an `Args` buffer with `clear()` and `push()` across mixed alignments (for example a `u64`, then `clear()`, then a `u32` and a `u64`) left stale bytes from earlier uses in the alignment gap between arguments. Because `PartialEq` compares the used prefix of the backing storage, a reused `Args` compared unequal to a freshly built one with identical arguments, causing debug replay checks to panic and graph updates to rewrite unchanged kernel nodes.
+
+**How to use.** No API changes. Reuse `Args` buffers via `clear()` and `push()` or `assign()` as before; equality depends only on the argument layouts and values.
+
+**Semantics.** Every alignment padding byte within the used storage prefix is zeroed on append, and `Args::set` writes only within an existing argument slot's bytes. `PartialEq` and `Eq` compare argument layouts and bytes regardless of prior buffer contents, and `Args::assign` copies only the source's used storage words without allocating when the target's capacity is already sufficient.
+
+**Tests.** `euhedral-gpu` unit tests (`args::tests`): `reused_args_with_alignment_padding_compares_equal_to_fresh` and `assign_after_clear_preserves_equality_with_mixed_alignments` (both fail on the previous code), plus `different_argument_values_compare_unequal_after_reuse`.
+
 ## The piece size of an `AsyncIo` read and send is the caller's setting (io) (2026-11-26)
 
 **What.** `AsyncIoOptions` gains `read_piece`, `send_piece`, `write_piece` (positional engine and Windows), `attempts_per_poll` and `pieces_per_turn` (positional engine), and `ReadOptions` (non-exhaustive, built with `ReadOptions::with_piece`) with `AsyncIo::read_with` and `read_into_with` sets the piece of one read. `DEFAULT_PIECE` (256 KiB, the value every read, send and cut write used), `DEFAULT_ATTEMPTS_PER_POLL` (64), `DEFAULT_PIECES_PER_TURN` (4) and `MAX_PIECE` are public. `read` and `read_into` use the `AsyncIo`'s `read_piece`.
