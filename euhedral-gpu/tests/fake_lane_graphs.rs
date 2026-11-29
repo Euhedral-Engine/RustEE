@@ -285,7 +285,7 @@ fn fixture() -> Fixture {
         ordered: None,
         lanes: vec![LaneId(1)],
     });
-    spec.edge(a, b, EdgeKind::Submission);
+    spec.edge(a, b, EdgeKind::Submission).unwrap();
     let retired = Arc::new(Mutex::new(Vec::new()));
     let log = retired.clone();
     let cache = Arc::new(SharedGraphCache::<FakeGpu, u32>::new());

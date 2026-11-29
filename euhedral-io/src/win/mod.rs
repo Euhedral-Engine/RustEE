@@ -51,7 +51,7 @@ use euhedral_core::frames::Frame;
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::ClaimCell;
 
-use self::handles::HandleSet;
+use self::handles::{Claim, ClaimToken, HandleStates, RouteState};
 use self::slab::{Asked, End, RouteTag, Slab, SlotCell, State};
 use self::sys::{
     ACCEPT_BUF, BuildError, Cqe, Handle, IORING_VERSION_3, Overlapped, Packet, STATUS_CANCELLED,
@@ -60,7 +60,7 @@ use self::sys::{
 };
 use super::{
     AsyncIo, AsyncIoOptions, Buf, Cancelled, Engine as EngineTrait, LimitPassed, MAX_PIECE, OpId,
-    OpenSpec, READ_PIECE, Request, Then, conclude as conclude_io, invalid,
+    OpenSpec, Request, Then, conclude as conclude_io, invalid,
 };
 
 mod handles;
@@ -119,16 +119,56 @@ impl Drop for Port {
 
 /// What an operation does, with the handles it uses.
 enum Kind {
-    Read { file: Handle, offset: u64 },
-    Write { file: Handle, offset: u64 },
-    Send { sock: Handle },
-    Recv { sock: Handle },
-    SendTo { sock: Handle },
-    Accept { listener: Handle },
-    Connect { sock: Handle },
-    Open { path: PathBuf, spec: OpenSpec },
-    Rename { from: PathBuf, to: PathBuf },
-    FileLen { file: Handle },
+    Read {
+        file: Handle,
+        offset: u64,
+        piece: usize,
+    },
+    Write {
+        file: Handle,
+        offset: u64,
+    },
+    Send {
+        sock: Handle,
+        piece: usize,
+    },
+    Recv {
+        sock: Handle,
+    },
+    SendTo {
+        sock: Handle,
+    },
+    Accept {
+        listener: Handle,
+    },
+    Connect {
+        sock: Handle,
+    },
+    Open {
+        path: PathBuf,
+        spec: OpenSpec,
+    },
+    Rename {
+        from: PathBuf,
+        to: PathBuf,
+    },
+    FileLen {
+        file: Handle,
+    },
+}
+
+impl Kind {
+    /// Whether this operation's handle is a socket (never served by a file ring).
+    fn is_socket(&self) -> bool {
+        matches!(
+            self,
+            Self::Send { .. }
+                | Self::Recv { .. }
+                | Self::SendTo { .. }
+                | Self::Accept { .. }
+                | Self::Connect { .. }
+        )
+    }
 }
 
 /// How the operation reaches the kernel.
@@ -162,15 +202,29 @@ struct Op {
     accepting: Option<Accepting>,
     /// When the operation's time limit ends, on the engine's clock ([`Sys::now_ns`]).
     deadline: Option<u64>,
+    /// The handle whose join to the port the operation waits for, until it is launched.
+    awaiting: Option<Handle>,
+    /// Why the operation ends at once, without a call: its handle cannot be used.
+    refused: Option<io::Error>,
 }
 
 impl Op {
+    /// The operation waits for `handle` to join the port, if `join` says it is not there yet.
+    fn after(mut self, join: Join, handle: Handle) -> Self {
+        match join {
+            Join::Ready => {}
+            Join::Pending => self.awaiting = Some(handle),
+            Join::Refused(error) => self.refused = Some(error),
+        }
+        self
+    }
+
     /// The handle a cancel of this operation's call is made on: a socket operation's.
     fn cancel_target(&self) -> Option<Handle> {
         match (&self.route, &self.kind) {
             (
                 Route::Port,
-                Kind::Send { sock: handle }
+                Kind::Send { sock: handle, .. }
                 | Kind::Recv { sock: handle }
                 | Kind::SendTo { sock: handle }
                 | Kind::Accept { listener: handle }
@@ -226,6 +280,27 @@ struct Failed {
     slot: u32,
     generation: u32,
     error: io::Error,
+}
+
+/// An operation begun on a handle whose join to the port another thread is still making. It is
+/// held, not launched, until that join ends: launched if the handle is on the port, or settled via
+/// its own join attempt if the claimer's join failed.
+struct Awaiting {
+    slot: u32,
+    generation: u32,
+    handle: Handle,
+    socket: bool,
+}
+
+/// What a request found when it needed the port to have its handle.
+#[derive(Debug)]
+enum Join {
+    /// The handle is on the port.
+    Ready,
+    /// Another thread is joining it; its result is not known yet.
+    Pending,
+    /// The handle cannot be used: the operation is taken and ends with this error.
+    Refused(io::Error),
 }
 
 /// What the pool left for an open, a rename or a file length.
@@ -366,6 +441,9 @@ struct Entry {
 /// The state of the polling thread: the drain sides of the engine's hand-off queues.
 struct Poller {
     failed: Consumer<Failed, Single>,
+    joining: Consumer<Awaiting, Single>,
+    /// The operations that wait for a handle to finish joining the port.
+    awaiting: Vec<Awaiting>,
     pool_done: Consumer<PoolDone, Single>,
     /// Packets taken from the port and not yet handled (a poll stops when the caller has room for
     /// no more, and leaves the packets of slots whose call is still returning).
@@ -462,19 +540,23 @@ pub(super) struct Engine {
     pool_done: Producer<PoolDone, Multi>,
     /// What only the polling thread touches.
     poller: PollOwned<Poller>,
-    /// The handles this engine joined to its port.
-    associated: HandleSet,
+    /// Each handle's route: joined to the port (or being joined), or served by a ring. The first
+    /// claim of a handle decides it, for every thread.
+    routes: HandleStates,
+    /// Operations that wait for a handle another thread is joining to the port: any thread offers,
+    /// the poller drains ([`Poller::joining`]).
+    joining: Producer<Awaiting, Multi>,
     /// File reads and writes go through rings (only where the OS has both: a handle that a ring
     /// serves must not belong to a port, and a write has to follow its reads there).
     ring_files: bool,
-    /// The file handles a ring serves.
-    ringed: HandleSet,
     /// The rings, by index: a ring is set once, never removed, and made after its index was
     /// reserved in `ring_count` (a poll that finds the index not set yet skips it: the ring has no
     /// operation).
     rings: Box<[OnceLock<Arc<Ring>>]>,
     ring_count: AtomicUsize,
     max_piece: usize,
+    /// The most bytes of one piece of a write ([`AsyncIoOptions::write_piece`]).
+    write_piece: usize,
     /// The soonest deadline of the limits (`NO_DEADLINE` when there is none): `begin` lowers it, the
     /// poller sets it to the head of its set. A poll before it does nothing for limits.
     next_deadline: AtomicU64,
@@ -520,6 +602,7 @@ impl Engine {
             .flatten()
             .filter(|probe| !probe.emulated);
         let failed: MpscQueue<Failed> = MpscQueue::with_pool(HAND_OFF_CHUNK, 2);
+        let joining: MpscQueue<Awaiting> = MpscQueue::with_pool(HAND_OFF_CHUNK, 2);
         let pool_done: MpscQueue<PoolDone> = MpscQueue::with_pool(HAND_OFF_CHUNK, 2);
         let limits: MpscQueue<Limit> = MpscQueue::with_pool(HAND_OFF_CHUNK, 2);
         Ok(Self {
@@ -530,6 +613,8 @@ impl Engine {
             pool_done: pool_done.producer(),
             poller: PollOwned::new(Poller {
                 failed: failed.consumer(),
+                joining: joining.consumer(),
+                awaiting: Vec::new(),
                 pool_done: pool_done.consumer(),
                 inbox: VecDeque::new(),
                 limits: BTreeSet::new(),
@@ -538,14 +623,15 @@ impl Engine {
             slab: Slab::new(MAX_OPS as u32),
             last_serial: AtomicU64::new(0),
             limits: limits.producer(),
-            associated: HandleSet::default(),
+            routes: HandleStates::default(),
+            joining: joining.producer(),
             ring_files: probe.is_some_and(|probe| {
                 probe.read && probe.write && probe.version >= IORING_VERSION_3
             }),
-            ringed: HandleSet::default(),
             rings: (0..MAX_RINGS).map(|_| OnceLock::new()).collect(),
             ring_count: AtomicUsize::new(0),
             max_piece: max_piece.clamp(1, MAX_PIECE),
+            write_piece: options.write_piece,
             next_deadline: AtomicU64::new(NO_DEADLINE),
             strays: AtomicUsize::new(0),
         })
@@ -1095,49 +1181,95 @@ impl Engine {
     /// on it. Without it, a new handle of the same value that sits on another port would pass for ours (the OS's
     /// refusal would be taken for "already joined"), and a new file would be kept off a ring.
     pub(super) fn forget(&self, handle: Handle) {
-        self.associated.remove(handle);
-        self.ringed.remove(handle);
+        self.routes.clear(handle);
+    }
+
+    /// Records that the handle joined the port by a call the test made itself.
+    #[cfg(test)]
+    fn mark_joined(&self, handle: Handle) {
+        self.routes.claim(handle, RouteState::Joined);
     }
 
     /// Joins the handle to the engine's port. A handle already on a port is refused by the OS
     /// with `ERROR_INVALID_PARAMETER`: that is fine only for a handle this engine joined.
-    fn join_port(&self, handle: Handle) -> io::Result<()> {
-        match self.sys.associate(self.port.handle, handle) {
-            Ok(()) => {
-                self.associated.insert(handle);
-                Ok(())
-            }
-            Err(error) if error.raw_os_error() == Some(87) => {
-                if self.associated.contains(handle) {
-                    Ok(())
-                } else {
-                    Err(invalid(
-                        "the handle already belongs to another completion port (a handle serves one AsyncIo, ever)",
-                    ))
+    ///
+    /// The handle's first claim is recorded before the call with a per-claim token, so one thread
+    /// makes the call and its guard only advances or clears that exact claim. A concurrent
+    /// `forget` leaves an active `Joining` claim intact; if `settle` still returns `false`,
+    /// `Joined` is claimed only when the slot is empty so neither joined state nor another
+    /// thread's claim is corrupted. A thread that finds a join in flight never waits: its
+    /// operation is `Pending`, and the poller launches or settles it once the claim ends.
+    fn join_port(&self, handle: Handle, socket: bool) -> Join {
+        match self.routes.claim(handle, RouteState::Joining) {
+            Claim::Won(token) => {
+                // A refusal, an error or a panic in the call clears only this token's claim.
+                let claim = JoinClaim {
+                    routes: &self.routes,
+                    handle,
+                    token,
+                    settled: false,
+                };
+                match self.sys.associate(self.port.handle, handle) {
+                    Ok(()) => {
+                        if !claim.settle() {
+                            // The claim was already cleared or superseded: record the handle as
+                            // joined if nothing else holds the slot, without touching another
+                            // thread's claim.
+                            let _ = self.routes.claim(handle, RouteState::Joined);
+                        }
+                        Join::Ready
+                    }
+                    Err(error) if error.raw_os_error() == Some(87) => Join::Refused(another_port()),
+                    Err(error) => Join::Refused(error),
                 }
             }
-            Err(error) => Err(error),
+            // The record may be of an earlier handle of the same value, which closed without
+            // `forget`: the call tells (it is refused for a handle that is on our port already).
+            Claim::Held(RouteState::Joined) => match self.sys.associate(self.port.handle, handle) {
+                Ok(()) => Join::Ready,
+                Err(error) if error.raw_os_error() == Some(87) => Join::Ready,
+                Err(error) => Join::Refused(error),
+            },
+            Claim::Held(RouteState::Joining) => Join::Pending,
+            // A socket is never served by a ring: the record is an earlier file's.
+            Claim::Held(RouteState::Ring) if socket => {
+                self.routes.clear_if(handle, RouteState::Ring);
+                self.join_port(handle, false)
+            }
+            Claim::Held(RouteState::Ring) => Join::Refused(ring_served()),
+            Claim::Full => Join::Refused(io::Error::other("too many handles")),
         }
     }
 
     /// The route of a file operation: a ring if the OS has them for files and one can be had,
     /// otherwise the port, which the handle then joins. A file keeps its route: IoRing refuses a
     /// handle that belongs to a port (`ERROR_INVALID_PARAMETER`), so a handle that joined the
-    /// port stays on it, and one a ring serves is never joined.
-    fn file_route(&self, handle: Handle) -> io::Result<Route> {
-        if self.ring_files && !self.associated.contains(handle) {
-            if let Some(ring) = self.ring() {
-                self.ringed.insert(handle);
-                return Ok(Route::Ring(ring));
-            }
-            if self.ringed.contains(handle) {
-                return Err(io::Error::other(
-                    "this file handle is served by IoRing, and no ring is available to this thread",
-                ));
+    /// port stays on it, and one a ring serves is never joined. Whichever thread claims the
+    /// handle first decides, and the others follow that route.
+    fn file_route(&self, handle: Handle) -> (Route, Join) {
+        if self.ring_files {
+            match self.routes.get(handle) {
+                Some(RouteState::Ring) => {
+                    return match self.ring() {
+                        Some(ring) => (Route::Ring(ring), Join::Ready),
+                        None => (Route::Port, Join::Refused(ring_served())),
+                    };
+                }
+                Some(_) => {}
+                None => {
+                    if let Some(ring) = self.ring() {
+                        match self.routes.claim(handle, RouteState::Ring) {
+                            Claim::Won(_) | Claim::Held(RouteState::Ring) => {
+                                return (Route::Ring(ring), Join::Ready);
+                            }
+                            // Another thread's claim of the port came first.
+                            Claim::Held(_) | Claim::Full => {}
+                        }
+                    }
+                }
             }
         }
-        self.join_port(handle)?;
-        Ok(Route::Port)
+        (Route::Port, self.join_port(handle, false))
     }
 
     fn op(kind: Kind, route: Route, buf: Buf, then: Then) -> Op {
@@ -1150,18 +1282,40 @@ impl Engine {
             addr: None,
             accepting: None,
             deadline: None,
+            awaiting: None,
+            refused: None,
         }
     }
 
     /// Starts the operation: its slot, then its call. The slot stays `Issuing` until the call is
     /// made (or, on a ring or the pool, until the entry or the job is handed over), so nothing
     /// that completes or fails operations touches the record while it is being filled.
-    fn start(&self, op: Op, taken: &Cell<bool>) -> io::Result<OpId> {
+    fn start(&self, mut op: Op, taken: &Cell<bool>) -> io::Result<OpId> {
+        let awaiting = op.awaiting;
+        let socket = op.kind.is_socket();
+        let refused = op.refused.take();
         let held = self.begin(op, State::Issuing)?;
         // The table has the operation: from here on a panic is not a refusal.
         taken.set(true);
         let id = OpId::new(self.id as u64, held.slot, held.serial);
-        self.launch(held);
+        match awaiting {
+            _ if refused.is_some() => {
+                if let Some(error) = refused {
+                    self.fail(held, error);
+                }
+            }
+            // Its slot stays `Issuing`, as it is until the call is made.
+            Some(handle) => {
+                let queued = self.joining.offer(Awaiting {
+                    slot: held.slot,
+                    generation: held.generation,
+                    handle,
+                    socket,
+                });
+                debug_assert!(queued.is_ok(), "the unbounded queue refused an operation");
+            }
+            None => self.launch(held),
+        }
         Ok(id)
     }
 
@@ -1253,14 +1407,17 @@ impl Engine {
         let moved = op.moved;
         let user_data = token(held.slot, held.generation);
         match &op.kind {
-            Kind::Read { file, offset } => {
+            Kind::Read {
+                file,
+                offset,
+                piece,
+            } => {
                 let file = *file;
                 let at = offset + moved as u64;
-                // A read the page cache can serve is copied inside the call, on the submitting
-                // worker: pieces of at most READ_PIECE, each piece's completion submitting the
+                // Pieces of at most the caller's size, each piece's completion submitting the
                 // next.
                 let rest = &mut op.buf.bytes_mut()[moved..];
-                let len = self.piece(rest.len().min(READ_PIECE));
+                let len = self.piece(rest.len().min(*piece));
                 let buf = rest.as_mut_ptr();
                 if let Route::Ring(ring) = &op.route {
                     let entry = Entry {
@@ -1279,11 +1436,11 @@ impl Engine {
             Kind::Write { file, offset } => {
                 let file = *file;
                 let at = offset + moved as u64;
-                // Pieces of at most READ_PIECE too: a write that extends a file is synchronous on
+                // Pieces of at most the write piece: a write that extends a file is synchronous on
                 // NTFS (the call returns when the data is written), so its size is the worker's
                 // wait.
                 let rest = &op.buf.bytes()[moved..op.buf.filled()];
-                let len = self.piece(rest.len().min(READ_PIECE));
+                let len = self.piece(rest.len().min(self.write_piece));
                 let buf = rest.as_ptr();
                 if let Route::Ring(ring) = &op.route {
                     let entry = Entry {
@@ -1299,10 +1456,10 @@ impl Engine {
                 reset(ov, at);
                 Call::Write { file, buf, len, ov }
             }
-            Kind::Send { sock } => {
+            Kind::Send { sock, piece } => {
                 let sock = *sock;
                 let bytes = &op.buf.bytes()[moved..op.buf.filled()];
-                let len = self.piece(bytes.len().min(READ_PIECE));
+                let len = self.piece(bytes.len().min(*piece));
                 let buf = bytes.as_ptr();
                 reset(ov, 0);
                 Call::Send { sock, buf, len, ov }
@@ -1595,6 +1752,37 @@ impl Engine {
         go_on
     }
 
+    /// Operations that waited for another thread's join of their handle: those whose handle is on
+    /// the port now are launched; those whose claimer failed and cleared the handle attempt
+    /// [`join_port`](Self::join_port) themselves so they receive the real verdict or OS error
+    /// rather than assuming `ERROR_INVALID_PARAMETER`; and the rest wait for a later poll.
+    fn poll_joins(&self, poller: &mut Poller) {
+        while let Some(awaiting) = poller.joining.poll() {
+            poller.awaiting.push(awaiting);
+        }
+        for awaiting in std::mem::take(&mut poller.awaiting) {
+            let join = match self.routes.get(awaiting.handle) {
+                Some(RouteState::Joining) => Join::Pending,
+                Some(RouteState::Joined) => Join::Ready,
+                Some(RouteState::Ring) if !awaiting.socket => Join::Refused(ring_served()),
+                None | Some(RouteState::Ring) => self.join_port(awaiting.handle, awaiting.socket),
+            };
+            match join {
+                Join::Pending => poller.awaiting.push(awaiting),
+                Join::Ready => {
+                    let cell = self.cell(awaiting.slot);
+                    let held = self.held(awaiting.slot, awaiting.generation, cell);
+                    self.launch(held);
+                }
+                Join::Refused(error) => {
+                    let cell = self.cell(awaiting.slot);
+                    let held = self.held(awaiting.slot, awaiting.generation, cell);
+                    self.fail(held, error);
+                }
+            }
+        }
+    }
+
     /// Operations whose call failed at once, or whose ring broke.
     fn poll_failed(
         &self,
@@ -1618,6 +1806,51 @@ impl Engine {
         }
         true
     }
+}
+
+/// Takes back the claim of a handle's join, unless it was settled: a refused or failed call, or a
+/// panic in it, leaves the handle without a route. The per-claim token ensures this guard only
+/// advances or clears its own `Joining` claim.
+struct JoinClaim<'a> {
+    routes: &'a HandleStates,
+    handle: Handle,
+    token: ClaimToken,
+    settled: bool,
+}
+
+impl JoinClaim<'_> {
+    /// Advances this claim from `Joining` to `Joined` and disarms the guard. Returns `false` if
+    /// this token's claim was no longer active.
+    fn settle(mut self) -> bool {
+        self.settled = true;
+        self.routes.advance(
+            self.handle,
+            self.token,
+            RouteState::Joining,
+            RouteState::Joined,
+        )
+    }
+}
+
+impl Drop for JoinClaim<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.routes
+                .clear_token(self.handle, self.token, RouteState::Joining);
+        }
+    }
+}
+
+fn another_port() -> io::Error {
+    invalid(
+        "the handle already belongs to another completion port (a handle serves one AsyncIo, ever)",
+    )
+}
+
+fn ring_served() -> io::Error {
+    io::Error::other(
+        "this file handle is served by IoRing, and no ring is available to this thread",
+    )
 }
 
 /// The error of an operation on a ring that cannot be read.
@@ -1655,39 +1888,55 @@ impl EngineTrait for Engine {
         taken: &Cell<bool>,
     ) -> io::Result<OpId> {
         let mut op = match request {
-            Request::Read { file, offset } => {
+            Request::Read {
+                file,
+                offset,
+                piece,
+            } => {
                 self.check_handle(file, false)?;
-                let route = self.file_route(file)?;
-                Self::op(Kind::Read { file, offset }, route, buf, then)
+                let (route, join) = self.file_route(file);
+                Self::op(
+                    Kind::Read {
+                        file,
+                        offset,
+                        piece,
+                    },
+                    route,
+                    buf,
+                    then,
+                )
+                .after(join, file)
             }
             Request::Write { file, offset } => {
                 self.check_handle(file, false)?;
-                let route = self.file_route(file)?;
-                Self::op(Kind::Write { file, offset }, route, buf, then)
+                let (route, join) = self.file_route(file);
+                Self::op(Kind::Write { file, offset }, route, buf, then).after(join, file)
             }
-            Request::Send { sock } => {
+            Request::Send { sock, piece } => {
                 self.check_handle(sock, true)?;
-                self.join_port(sock)?;
-                Self::op(Kind::Send { sock }, Route::Port, buf, then)
+                let join = self.join_port(sock, true);
+                Self::op(Kind::Send { sock, piece }, Route::Port, buf, then).after(join, sock)
             }
             Request::Recv { sock } => {
                 self.check_handle(sock, true)?;
-                self.join_port(sock)?;
-                Self::op(Kind::Recv { sock }, Route::Port, buf, then)
+                let join = self.join_port(sock, true);
+                Self::op(Kind::Recv { sock }, Route::Port, buf, then).after(join, sock)
             }
             Request::SendTo { sock, to } => {
                 self.check_handle(sock, true)?;
-                self.join_port(sock)?;
-                let mut op = Self::op(Kind::SendTo { sock }, Route::Port, buf, then);
+                let join = self.join_port(sock, true);
+                let mut op =
+                    Self::op(Kind::SendTo { sock }, Route::Port, buf, then).after(join, sock);
                 op.addr = Some(Box::new(SockAddr::new(to)));
                 op
             }
             Request::Accept { listener } => {
                 self.check_handle(listener, true)?;
-                self.join_port(listener)?;
+                let join = self.join_port(listener, true);
                 let socket = self.sys.accept_socket(listener)?;
                 self.forget(socket);
-                let mut op = Self::op(Kind::Accept { listener }, Route::Port, buf, then);
+                let mut op = Self::op(Kind::Accept { listener }, Route::Port, buf, then)
+                    .after(join, listener);
                 op.accepting = Some(Accepting {
                     socket,
                     addresses: Box::new([0; ACCEPT_BUF]),
@@ -1696,10 +1945,13 @@ impl EngineTrait for Engine {
             }
             Request::Connect { sock, to } => {
                 self.check_handle(sock, true)?;
-                self.join_port(sock)?;
+                let join = self.join_port(sock, true);
                 // `ConnectEx` needs a bound socket.
-                self.sys.bind_any(sock, &SockAddr::unspecified(to))?;
-                let mut op = Self::op(Kind::Connect { sock }, Route::Port, buf, then);
+                if !matches!(join, Join::Refused(_)) {
+                    self.sys.bind_any(sock, &SockAddr::unspecified(to))?;
+                }
+                let mut op =
+                    Self::op(Kind::Connect { sock }, Route::Port, buf, then).after(join, sock);
                 op.addr = Some(Box::new(SockAddr::new(to)));
                 op
             }
@@ -1740,6 +1992,7 @@ impl EngineTrait for Engine {
         let mut poller = unsafe { self.poller.enter() };
         let poller = &mut *poller;
         self.expire_limits(poller);
+        self.poll_joins(poller);
         if !self.poll_failed(poller, room, offer) {
             return;
         }
@@ -1804,7 +2057,11 @@ impl AsyncIo {
     /// As [`open`](Self::open), with options.
     #[cfg(windows)]
     pub fn open_with_options(options: AsyncIoOptions) -> io::Result<Arc<Self>> {
+        options.check()?;
         let sys: Arc<dyn Sys> = Arc::new(real::RealSys::new());
-        Ok(Self::from_engine(Engine::new(sys, options, MAX_PIECE)?))
+        Ok(Self::from_engine_with(
+            Engine::new(sys, options, MAX_PIECE)?,
+            &options,
+        ))
     }
 }

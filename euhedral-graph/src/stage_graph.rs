@@ -74,7 +74,7 @@ use crate::take_all::{Link, Linked, Sealed, TakeAllStack};
 
 /// A stage's index in its [`StageGraphSpec`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct StageId(pub u16);
+pub struct StageId(pub usize);
 
 /// When an edge is satisfied.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -113,15 +113,31 @@ impl StageGraphSpec {
         Self::default()
     }
 
+    /// Adds a stage and returns its index in this spec. The stage count is unbounded (memory is the
+    /// caller's responsibility).
     pub fn stage(&mut self, spec: StageSpec) -> StageId {
-        let id = StageId(u16::try_from(self.stages.len()).expect("at most 65536 stages"));
+        let id = StageId(self.stages.len());
         self.stages.push(spec);
         id
     }
 
-    pub fn edge(&mut self, from: StageId, to: StageId, kind: EdgeKind) -> &mut Self {
+    /// Adds an edge from `from` to `to`. Returns [`GraphError::UnknownStage`] if either id names no
+    /// stage in this spec, leaving the spec unchanged.
+    pub fn edge(
+        &mut self,
+        from: StageId,
+        to: StageId,
+        kind: EdgeKind,
+    ) -> Result<&mut Self, GraphError> {
+        let n = self.stages.len();
+        if from.0 >= n {
+            return Err(GraphError::UnknownStage(from));
+        }
+        if to.0 >= n {
+            return Err(GraphError::UnknownStage(to));
+        }
         self.edges.push((from, to, kind));
-        self
+        Ok(self)
     }
 
     pub fn stages(&self) -> &[StageSpec] {
@@ -754,6 +770,33 @@ impl fmt::Display for GraphError {
 
 impl std::error::Error for GraphError {}
 
+/// Why [`StageGraph::start`] refused a quantum, handing `quantum` back to the caller.
+#[derive(PartialEq, Eq)]
+pub struct StartError<Q> {
+    pub quantum: Q,
+    pub error: GraphError,
+}
+
+impl<Q> fmt::Debug for StartError<Q> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StartError")
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<Q> fmt::Display for StartError<Q> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl<Q> std::error::Error for StartError<Q> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
 /// A validated graph whose quanta run on RustEE.
 ///
 /// - [`start`](Self::start) binds a quantum and publishes its roots (once its external edges
@@ -938,27 +981,27 @@ impl Topology {
         let mut has_completion_successor = vec![false; n];
         for &(from, to, kind) in &spec.edges {
             for id in [from, to] {
-                if usize::from(id.0) >= n {
+                if id.0 >= n {
                     return Err(GraphError::UnknownStage(id));
                 }
             }
-            successors[usize::from(from.0)].push((to, kind));
-            predecessors[usize::from(to.0)].push(from);
+            successors[from.0].push((to, kind));
+            predecessors[to.0].push(from);
             if kind == EdgeKind::Submission {
-                submission_predecessors[usize::from(to.0)].push(usize::from(from.0));
+                submission_predecessors[to.0].push(from.0);
             }
-            incoming[usize::from(to.0)] += 1;
-            has_completion_successor[usize::from(from.0)] |= kind == EdgeKind::Completion;
+            incoming[to.0] += 1;
+            has_completion_successor[from.0] |= kind == EdgeKind::Completion;
         }
         // Kahn's order, to reject cycles.
         let mut pending = incoming.clone();
         let mut ready: Vec<usize> = (0..n).filter(|&s| pending[s] == 0).collect();
-        let roots = ready.iter().map(|&s| StageId(s as u16)).collect();
+        let roots = ready.iter().map(|&s| StageId(s)).collect();
         let mut order = Vec::with_capacity(n);
         while let Some(stage) = ready.pop() {
             order.push(stage);
             for &(to, _) in &successors[stage] {
-                let to = usize::from(to.0);
+                let to = to.0;
                 pending[to] -= 1;
                 if pending[to] == 0 {
                     ready.push(to);
@@ -1001,7 +1044,7 @@ impl Topology {
                 edges
                     .iter()
                     .filter(|&&(_, kind)| kind == EdgeKind::Submission)
-                    .map(|&(to, _)| usize::from(to.0))
+                    .map(|&(to, _)| to.0)
                     .collect()
             })
             .collect();
@@ -1024,7 +1067,7 @@ impl Topology {
             }
             height[stage] = critical.map_or(1, |c| height[c] + 1);
             if let Some(critical) = critical {
-                path_predecessor[critical] = Some(StageId(stage as u16));
+                path_predecessor[critical] = Some(StageId(stage));
             }
             for &predecessor in &predecessors[stage] {
                 pending[predecessor] -= 1;
@@ -1051,14 +1094,11 @@ impl Topology {
             path.push(at);
             at = predecessors[at]
                 .iter()
-                .map(|p| usize::from(p.0))
+                .map(|p| p.0)
                 .find(|&p| stuck(p))
                 .expect("a stuck predecessor");
         }
-        let mut cycle: Vec<StageId> = path[seen[at]..]
-            .iter()
-            .map(|&s| StageId(s as u16))
-            .collect();
+        let mut cycle: Vec<StageId> = path[seen[at]..].iter().map(|&s| StageId(s)).collect();
         cycle.reverse();
         // Start the cycle at its lowest stage, for a stable report.
         let lowest = cycle
@@ -1179,6 +1219,10 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
 
     /// Starts `quantum`; its frames share `kill`.
     ///
+    /// Returns [`StartError`] (handing `quantum` back and starting nothing) if any external edge
+    /// names a stage that does not exist in this graph (`to_stage`) or in its upstream quantum
+    /// (`from_stage`).
+    ///
     /// The quantum is a pooled run: after warm-up, a start allocates nothing (the external edges are taken from
     /// `external` one by one, and their records are pooled too).
     pub fn start(
@@ -1186,30 +1230,29 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
         quantum: Q,
         kill: Arc<AtomicBool>,
         external: impl IntoIterator<Item = ExternalEdge>,
-    ) -> QuantumRef {
+    ) -> Result<QuantumRef, StartError<Q>> {
         let core = &self.core;
-        let n = core.spec.stages.len();
         let run = self
             .runs
             .take()
             .unwrap_or_else(|| Run::new(core.clone(), self.runs.returns()));
+        let edges = match run.stage_externals(external) {
+            Ok(edges) => edges,
+            Err(error) => {
+                let _ = self.runs.producer.offer(run);
+                return Err(StartError { quantum, error });
+            }
+        };
         run.bind(quantum, kill);
-        let mut edges = 0;
-        for edge in external {
-            assert!(
-                usize::from(edge.to_stage.0) < n,
-                "an external edge to unknown stage {}",
-                edge.to_stage.0
-            );
-            run.add_external(edge);
-            edges += 1;
+        if edges > 0 {
+            run.apply_staged_externals();
         }
         core.live.fetch_add(1, Ordering::AcqRel);
         let roots = core
             .topology
             .roots
             .iter()
-            .filter(|s| run.stages[usize::from(s.0)].pending.load(Ordering::Acquire) == 0)
+            .filter(|s| run.stages[s.0].pending.load(Ordering::Acquire) == 0)
             .count();
         // The roots, admission's hold (so fast roots cannot retire the quantum before every root
         // and edge is in), and one count per external edge until it arrives.
@@ -1219,11 +1262,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
             run: Some(upstream),
         };
         for &root in &core.topology.roots {
-            if run.stages[usize::from(root.0)]
-                .pending
-                .load(Ordering::Acquire)
-                == 0
-            {
+            if run.stages[root.0].pending.load(Ordering::Acquire) == 0 {
                 run.gate_and_offer(root);
             }
         }
@@ -1231,7 +1270,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
             run.register_external(index);
         }
         run.finish_one(Ends::Elsewhere);
-        reference
+        Ok(reference)
     }
 
     /// Quanta started and not yet retired.
@@ -1283,6 +1322,8 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Core<Q, L> {
 
 /// What an external edge needs of an earlier quantum, of any graph (type-erased).
 trait Upstream: Send + Sync {
+    /// Whether `stage` exists in this quantum's graph.
+    fn has_stage(&self, stage: StageId) -> bool;
     /// Delivers `node`'s edge with `stage`'s markers once it submitted, or with every marker of the quantum once it is
     /// known never to run; at once if either is already so. Otherwise the node waits on the stage's stack until then.
     fn subscribe(&self, stage: StageId, node: NonNull<ExtSlot>);
@@ -1746,32 +1787,83 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         give_back(&self.home, self.clone());
     }
 
-    /// Takes the record of `edge`; the stage it leads to waits for it. Before any frame of the quantum is published.
-    fn add_external(self: &Arc<Self>, edge: ExternalEdge) {
-        let ExternalEdge {
-            from,
-            from_stage,
-            to_stage,
-            kind,
-        } = edge;
-        // SAFETY: bound but not yet published: this thread owns the slots.
+    /// Validates and stages `external` into this run's pooled slots before any frame or reference is published.
+    /// On an unknown stage id, drops the pins of every slot staged so far, returns those slots to `spare`, and returns
+    /// the error.
+    fn stage_externals(
+        &self,
+        external: impl IntoIterator<Item = ExternalEdge>,
+    ) -> Result<usize, GraphError> {
+        let n = self.core.spec.stages.len();
+        let mut count = 0;
+        for edge in external {
+            if edge.to_stage.0 >= n {
+                self.clear_staged_externals();
+                return Err(GraphError::UnknownStage(edge.to_stage));
+            }
+            if !edge.from.upstream().has_stage(edge.from_stage) {
+                self.clear_staged_externals();
+                return Err(GraphError::UnknownStage(edge.from_stage));
+            }
+            let ExternalEdge {
+                from,
+                from_stage,
+                to_stage,
+                kind,
+            } = edge;
+            // SAFETY: this thread took the run out of the pool (or made it) and has published nothing yet: it is the
+            // only owner of `ext` and its slots.
+            unsafe {
+                self.ext.write(|ext| {
+                    let mut slot = ext.spare.pop().unwrap_or_else(|| Arc::new(ExtSlot::new()));
+                    {
+                        let fresh = Arc::get_mut(&mut slot).expect("a spare slot is alone");
+                        fresh.index = ext.active.len();
+                        fresh.to_stage = to_stage;
+                        fresh.from_stage = from_stage;
+                        fresh.kind = kind;
+                    }
+                    slot.pin.write(|pin| *pin = Some(from));
+                    ext.active.push(slot);
+                });
+            }
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    /// Drops the pins of every staged external edge outside `ext.write` and returns the slots to `spare`.
+    fn clear_staged_externals(&self) {
+        loop {
+            // SAFETY: nothing was subscribed or published, so this thread is the only owner of `ext`.
+            let pin = unsafe {
+                self.ext.write(|ext| {
+                    ext.active.pop().map(|slot| {
+                        let pin = slot.pin.write(Option::take);
+                        ext.spare.push(slot);
+                        pin
+                    })
+                })
+            };
+            let Some(pin) = pin else {
+                break;
+            };
+            drop(pin);
+        }
+    }
+
+    /// Adds the pending count of every staged external edge to its target stage. Before any frame is published.
+    fn apply_staged_externals(&self) {
+        // SAFETY: bound but not yet published: this thread owns `ext`.
         unsafe {
-            self.ext.write(|ext| {
-                let mut slot = ext.spare.pop().unwrap_or_else(|| Arc::new(ExtSlot::new()));
-                {
-                    let fresh = Arc::get_mut(&mut slot).expect("a spare slot is alone");
-                    fresh.index = ext.active.len();
-                    fresh.to_stage = to_stage;
-                    fresh.from_stage = from_stage;
-                    fresh.kind = kind;
+            self.ext.read(|ext| {
+                for slot in &ext.active {
+                    self.stages[slot.to_stage.0]
+                        .pending
+                        .fetch_add(1, Ordering::AcqRel);
                 }
-                slot.pin.write(|pin| *pin = Some(from));
-                ext.active.push(slot);
             });
         }
-        self.stages[usize::from(to_stage.0)]
-            .pending
-            .fetch_add(1, Ordering::AcqRel);
     }
 
     /// Puts edge `index` on its earlier quantum.
@@ -1871,7 +1963,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
 
     /// Publishes `stage`, whose last incoming edge arrived (its live count is already taken).
     fn offer(self: &Arc<Self>, stage: StageId) {
-        let ordered = self.core.spec.stages[usize::from(stage.0)].ordered;
+        let ordered = self.core.spec.stages[stage.0].ordered;
         let frame = self
             .core
             .frame(self, Kind::Stage(stage), self.header(ordered, true));
@@ -1891,7 +1983,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
     /// on their lane, which only the sink enforces, so running one beside the sink could overtake or overlap an earlier
     /// frame. A refused ordered stage ends in place as any refused frame does (it fails the quantum).
     fn publish_or_run(self: &Arc<Self>, stage: StageId) {
-        let ordered = self.core.spec.stages[usize::from(stage.0)].ordered;
+        let ordered = self.core.spec.stages[stage.0].ordered;
         if ordered.is_some() {
             self.offer(stage);
             return;
@@ -1907,7 +1999,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
     /// An edge into `stage` arrived; the last one publishes it.
     fn arrive(self: &Arc<Self>, stage: StageId) {
         let _hot = HotScope::enter();
-        if self.stages[usize::from(stage.0)].arrive() {
+        if self.stages[stage.0].arrive() {
             if self.halted() {
                 if self.kill_set() {
                     self.note(QuantumOutcome::Killed);
@@ -1926,7 +2018,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
     /// admission that still holds its count), so the run may be read and the quantum failed after the stage returns, even
     /// though a released gate has published the stage and the stage's own count may be gone.
     fn gate_and_offer(self: &Arc<Self>, stage: StageId) {
-        let index = usize::from(stage.0);
+        let index = stage.0;
         let taken = std::cell::Cell::new(false);
         let gate = GateRef {
             source: self,
@@ -2027,7 +2119,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         if self.stopped.load(Ordering::Acquire) {
             return None;
         }
-        let index = usize::from(stage.0);
+        let index = stage.0;
         let state = &self.stages[index];
         let topology = &self.core.topology;
         // SAFETY: this thread owns the stage's frame: `lane` is its to write, and every stage it reads
@@ -2043,7 +2135,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
                     Some(self.home_lane)
                 } else {
                     topology.path_predecessor[index]
-                        .map(|p| self.stages[usize::from(p.0)].lane.get())
+                        .map(|p| self.stages[p.0].lane.get())
                         .filter(|&l| l != NO_LANE)
                         .map(|l| LaneId(l as u16))
                 };
@@ -2187,7 +2279,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
     /// The run of `stage`, which took a gate, ended: parks the stage, or does what the spender of the gate left to this
     /// end. Returns whether the stage's live count is to be dropped.
     fn gate_after_run(self: &Arc<Self>, stage: StageId) -> bool {
-        match self.stages[usize::from(stage.0)].run_ended_with_gate() {
+        match self.stages[stage.0].run_ended_with_gate() {
             RunEnd::Parked => false,
             RunEnd::Released => {
                 self.publish_or_run(stage);
@@ -2216,7 +2308,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
     /// A stage frame failed outright (`execute` panicked or returned an error). Returns whether its live count is to be
     /// dropped (not when a gate taken in the run holds it). `held`: the run took a gate.
     fn stage_errored(self: &Arc<Self>, stage: StageId, error: FrameError, held: bool) -> bool {
-        let name = self.core.spec.stages[usize::from(stage.0)].name;
+        let name = self.core.spec.stages[stage.0].name;
         self.fail(
             stage,
             StageError::Fatal(format!("stage {name} failed: {error}")),
@@ -2231,7 +2323,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         // It has not submitted: a kill while it waits abandons it.
         let runtime = &self.core.runtime;
         runtime.retries.retries.fetch_add(1, Ordering::Relaxed);
-        let wake = &self.retry_wakes[usize::from(stage.0)];
+        let wake = &self.retry_wakes[stage.0];
         // SAFETY: the stage runs once at a time, and its previous wake-up fired before the frame that runs it again was
         // published.
         unsafe { wake.prepare() };
@@ -2283,7 +2375,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
     /// work completed). `inputs` are the markers it ran after, passed on when it queued none.
     fn submitted(self: &Arc<Self>, stage: StageId, submitted: Submitted, inputs: &[Marker]) {
         let _hot = HotScope::enter();
-        let index = usize::from(stage.0);
+        let index = stage.0;
         let Submitted { marker, completion } = submitted;
         // Device order passes through a stage that queued nothing.
         // SAFETY: this thread owns the stage's frame; the readers of `out` come after the seal below, or after the
@@ -2356,7 +2448,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         host: Option<Box<dyn Ready>>,
         holds: Option<Marker>,
     ) {
-        let ordered = self.core.spec.stages[usize::from(stage.0)].ordered;
+        let ordered = self.core.spec.stages[stage.0].ordered;
         let mut frame = self
             .core
             .frame(self, Kind::Completions(stage), self.header(ordered, true));
@@ -2372,7 +2464,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         if let Some(marker) = marker
             && self.arm_edge(stage, marker)
         {
-            let state = &self.stages[usize::from(stage.0)];
+            let state = &self.stages[stage.0];
             match host {
                 None => completions.after_retired(state.edge_cell.clone(), frame),
                 Some(host) => completions.after(
@@ -2407,7 +2499,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
     /// Arms the retirement of a completion edge on the lane `marker` is of, when that lane has control. False when it
     /// has none, or the arming was refused.
     fn arm_edge(&self, stage: StageId, marker: Marker) -> bool {
-        let state = &self.stages[usize::from(stage.0)];
+        let state = &self.stages[stage.0];
         let lanes = &self.core.runtime.lanes;
         if usize::from(marker.lane.0) >= lanes.len() {
             return false;
@@ -2438,7 +2530,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
     /// Returns whether it waits: false when the work is reached already. With `take`, it takes a live count of
     /// its own; otherwise the caller's count passes to it.
     fn hold_device_work(self: &Arc<Self>, stage: StageId, marker: Marker, take: bool) -> bool {
-        let state = &self.stages[usize::from(stage.0)];
+        let state = &self.stages[stage.0];
         // SAFETY: written by `arm_edge` before the completion was registered, and read after its frame was handed out
         // (or by the thread that owns the stage's frame, before any registration).
         let armed = unsafe { state.edge_armed.get() };
@@ -2491,7 +2583,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         if !alive {
             self.note(QuantumOutcome::Killed);
         } else if !self.stopped.load(Ordering::Acquire) {
-            for &(successor, kind) in &self.core.topology.successors[usize::from(stage.0)] {
+            for &(successor, kind) in &self.core.topology.successors[stage.0] {
                 if kind == EdgeKind::Completion {
                     self.arrive(successor);
                 }
@@ -2502,7 +2594,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
     /// Settles the retirement of `stage`'s completion edge, if one was armed: a device failure fails the quantum and
     /// releases no successor (Java `RetiredEdge.execute`).
     fn edge_failed(&self, stage: StageId) -> bool {
-        let state = &self.stages[usize::from(stage.0)];
+        let state = &self.stages[stage.0];
         // SAFETY: the arrival that settles the edge runs after the stage's frame ended.
         let (armed, lane) = unsafe { (state.edge_armed.get(), state.lane.get()) };
         if !armed || lane == NO_LANE {
@@ -2573,7 +2665,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
 
     /// Seals `stage`'s stack for `why`, and satisfies the external edges that waited on it.
     fn release_waiters(&self, stage: StageId, why: Sealed) {
-        for node in self.stages[usize::from(stage.0)].waiters.seal(why) {
+        for node in self.stages[stage.0].waiters.seal(why) {
             self.deliver(stage, why, node);
         }
     }
@@ -2588,7 +2680,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
             slot.markers.write(|markers| {
                 markers.clear();
                 match why {
-                    Sealed::Submitted => self.stages[usize::from(stage.0)]
+                    Sealed::Submitted => self.stages[stage.0]
                         .out
                         .read(|out| markers.extend_from_slice(out)),
                     Sealed::Swept => self.frontier_into(markers),
@@ -2627,7 +2719,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         // SAFETY: every stage is done and every pin is gone or kept by a later quantum: this thread is the only writer.
         unsafe { self.abandoned_on_lanes.set(any) };
         for index in 0..self.stages.len() {
-            self.release_waiters(StageId(index as u16), Sealed::Swept);
+            self.release_waiters(StageId(index), Sealed::Swept);
         }
         // SAFETY: every stage is done: no one releases a pin any more.
         let count = unsafe { self.ext.read(|ext| ext.active.len()) };
@@ -2846,7 +2938,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
                     }));
                     if hook.is_err() {
                         self.note(QuantumOutcome::Failed {
-                            stage: StageId(index as u16),
+                            stage: StageId(index),
                             error: StageError::Fatal("the stage's abandoned hook panicked".into()),
                         });
                     }
@@ -2915,7 +3007,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
             if hook.is_err() {
                 committed = false;
                 self.note(QuantumOutcome::Failed {
-                    stage: StageId(index as u16),
+                    stage: StageId(index),
                     error: StageError::Fatal("the stage's retired hook panicked".into()),
                 });
             }
@@ -2925,7 +3017,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
 
 impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GateSource for Arc<Run<Q, L>> {
     fn hold_gate(&self, stage: StageId) -> Gate {
-        self.stages[usize::from(stage.0)]
+        self.stages[stage.0]
             .gate
             .store(GATE_HELD, Ordering::Release);
         Gate {
@@ -2936,7 +3028,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GateSource for
     fn hold_gate_in_run(&self, stage: StageId) -> Gate {
         // Relaxed: the spender gets the gate from this thread by some hand-over of its own (a channel, a lock), which
         // orders this store before its exchange.
-        self.stages[usize::from(stage.0)]
+        self.stages[stage.0]
             .gate
             .store(GATE_RUNNING, Ordering::Relaxed);
         Gate {
@@ -2948,7 +3040,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GateSource for
 impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GateTarget for Run<Q, L> {
     fn release_gate(self: Arc<Self>, stage: StageId) {
         // A stage whose run is still going is published by that run's end, never beside it.
-        if self.stages[usize::from(stage.0)].spend_gate(GATE_RELEASED) == Spend::Now {
+        if self.stages[stage.0].spend_gate(GATE_RELEASED) == Spend::Now {
             self.publish_or_run(stage);
         }
     }
@@ -2957,7 +3049,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GateTarget for
         let spend = fail_gate_of(
             &self.cause,
             &self.stopped,
-            &self.stages[usize::from(stage.0)],
+            &self.stages[stage.0],
             stage,
             error,
             self.kill_set(),
@@ -2990,9 +3082,18 @@ fn fail_gate_of(
 }
 
 impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Upstream for Run<Q, L> {
+    fn has_stage(&self, stage: StageId) -> bool {
+        stage.0 < self.stages.len()
+    }
+
     fn subscribe(&self, stage: StageId, node: NonNull<ExtSlot>) {
+        debug_assert!(
+            stage.0 < self.stages.len(),
+            "start validated from_stage {}",
+            stage.0
+        );
         // SAFETY: the node is a later quantum's slot, valid until its edge arrives, and in no stack.
-        if let Err(why) = unsafe { self.stages[usize::from(stage.0)].waiters.push(node) } {
+        if let Err(why) = unsafe { self.stages[stage.0].waiters.push(node) } {
             self.deliver(stage, why, node);
         }
     }
@@ -3844,13 +3945,13 @@ mod tests {
     enum Event {
         Ran {
             q: u64,
-            stage: u16,
+            stage: usize,
             lane: Option<u16>,
             waits: Vec<(u16, u64)>,
         },
         Abandoned {
             q: u64,
-            stage: u16,
+            stage: usize,
         },
         Retired {
             q: u64,
@@ -3859,19 +3960,19 @@ mod tests {
         /// A stage's gate was asked.
         Gated {
             q: u64,
-            stage: u16,
+            stage: usize,
         },
         /// A stage's `abandoned` hook ran, with this many lane joins awaited on the home lane and retirements armed there.
         AbandonedAt {
             q: u64,
-            stage: u16,
+            stage: usize,
             awaited: usize,
             armed: u32,
         },
         /// A stage's `retired` hook.
         Hook {
             q: u64,
-            stage: u16,
+            stage: usize,
             committed: bool,
         },
     }
@@ -3958,7 +4059,7 @@ mod tests {
     }
 
     /// A probe that knows its own id, for `abandoned`.
-    struct Named(u16, Probe);
+    struct Named(usize, Probe);
 
     impl Stage<u64> for Named {
         fn run(&self, q: &u64, cx: &StageCx<'_>) -> Result<Submitted, StageError> {
@@ -4055,7 +4156,7 @@ mod tests {
 
         /// A harness with `Placement::Fixed`: every stage takes `allowed[lane_of(stage) % allowed.len()]`, whatever lane it
         /// continues.
-        fn fixed(lanes: usize, lane_of: fn(u16) -> usize) -> Self {
+        fn fixed(lanes: usize, lane_of: fn(usize) -> usize) -> Self {
             Self::build_with(
                 lanes,
                 DEFAULT_RETRY_BACKSTOP,
@@ -4069,7 +4170,7 @@ mod tests {
         }
 
         /// A harness whose lanes take retirements and waits (a lane of a driver's stream), with `lane_of` placement.
-        fn controlled(lanes: usize, lane_of: fn(u16) -> usize) -> Self {
+        fn controlled(lanes: usize, lane_of: fn(usize) -> usize) -> Self {
             Self::build_with(
                 lanes,
                 DEFAULT_RETRY_BACKSTOP,
@@ -4120,7 +4221,7 @@ mod tests {
         fn graph(
             &self,
             stages: &[(Option<u64>, &[u16], Act)],
-            edges: &[(u16, u16, EdgeKind)],
+            edges: &[(usize, usize, EdgeKind)],
         ) -> Arc<StageGraph<u64>> {
             self.gated_graph(stages, edges, &[])
         }
@@ -4129,7 +4230,7 @@ mod tests {
         fn gated_graph(
             &self,
             stages: &[(Option<u64>, &[u16], Act)],
-            edges: &[(u16, u16, EdgeKind)],
+            edges: &[(usize, usize, EdgeKind)],
             gates: &[GateAct],
         ) -> Arc<StageGraph<u64>> {
             let mut spec = StageGraphSpec::new();
@@ -4146,10 +4247,10 @@ mod tests {
                     log: self.log.clone(),
                     hands: self.hands.clone(),
                 };
-                impls.push(Arc::new(Named(i as u16, probe)));
+                impls.push(Arc::new(Named(i, probe)));
             }
             for &(from, to, kind) in edges {
-                spec.edge(StageId(from), StageId(to), kind);
+                spec.edge(StageId(from), StageId(to), kind).unwrap();
             }
             let log = self.log.clone();
             StageGraph::new(spec, impls, self.runtime.clone(), move |q, outcome| {
@@ -4162,7 +4263,7 @@ mod tests {
         fn graph_with_retire(
             &self,
             stages: &[(Option<u64>, &[u16], Act)],
-            edges: &[(u16, u16, EdgeKind)],
+            edges: &[(usize, usize, EdgeKind)],
             gates: &[GateAct],
             retire: impl Fn(u64) + Send + Sync + 'static,
         ) -> Arc<StageGraph<u64>> {
@@ -4180,10 +4281,10 @@ mod tests {
                     log: self.log.clone(),
                     hands: self.hands.clone(),
                 };
-                impls.push(Arc::new(Named(i as u16, probe)));
+                impls.push(Arc::new(Named(i, probe)));
             }
             for &(from, to, kind) in edges {
-                spec.edge(StageId(from), StageId(to), kind);
+                spec.edge(StageId(from), StageId(to), kind).unwrap();
             }
             let log = self.log.clone();
             StageGraph::new(spec, impls, self.runtime.clone(), move |q, outcome| {
@@ -4228,7 +4329,7 @@ mod tests {
             lock(&self.log).clone()
         }
 
-        fn ran(&self, q: u64) -> Vec<u16> {
+        fn ran(&self, q: u64) -> Vec<usize> {
             self.events()
                 .into_iter()
                 .filter_map(|e| match e {
@@ -4238,7 +4339,7 @@ mod tests {
                 .collect()
         }
 
-        fn ran_with(&self, q: u64, stage: u16) -> Option<RanWith> {
+        fn ran_with(&self, q: u64, stage: usize) -> Option<RanWith> {
             self.events().into_iter().find_map(|e| match e {
                 Event::Ran {
                     q: eq,
@@ -4250,7 +4351,7 @@ mod tests {
             })
         }
 
-        fn abandoned(&self, q: u64) -> Vec<u16> {
+        fn abandoned(&self, q: u64) -> Vec<usize> {
             self.events()
                 .into_iter()
                 .filter_map(|e| match e {
@@ -4302,23 +4403,29 @@ mod tests {
             })
             .collect();
         spec.edge(ids[0], ids[1], Submission)
-            .edge(ids[1], ids[2], Submission);
+            .unwrap()
+            .edge(ids[1], ids[2], Submission)
+            .unwrap();
         assert_eq!(spec.validate(), Ok(()));
         let mut cyclic = spec.clone();
-        cyclic.edge(ids[2], ids[1], Completion);
+        cyclic.edge(ids[2], ids[1], Completion).unwrap();
         assert_eq!(
             cyclic.validate(),
             Err(GraphError::Cycle(vec![ids[1], ids[2]]))
         );
         let mut looped = spec.clone();
-        looped.edge(ids[0], ids[0], Submission);
+        looped.edge(ids[0], ids[0], Submission).unwrap();
         assert_eq!(looped.validate(), Err(GraphError::Cycle(vec![ids[0]])));
         let mut unknown = spec.clone();
-        unknown.edge(ids[0], StageId(9), Submission);
         assert_eq!(
-            unknown.validate(),
-            Err(GraphError::UnknownStage(StageId(9)))
+            unknown.edge(ids[0], StageId(9), Submission).unwrap_err(),
+            GraphError::UnknownStage(StageId(9))
         );
+        assert_eq!(
+            unknown.edge(StageId(9), ids[0], Submission).unwrap_err(),
+            GraphError::UnknownStage(StageId(9))
+        );
+        assert_eq!(unknown.edges(), spec.edges(), "refused edges are not added");
         let harness = Harness::new(1);
         let result = StageGraph::<u64>::new(spec, Vec::new(), harness.runtime.clone(), |_, _| {});
         assert_eq!(
@@ -4409,7 +4516,7 @@ mod tests {
     /// The lane each stage of a graph ran on, after one quantum ran to its end.
     fn lanes_of(h: &Harness, stages: usize) -> Vec<u16> {
         (0..stages)
-            .map(|s| h.ran_with(1, s as u16).unwrap().0.unwrap())
+            .map(|s| h.ran_with(1, s).unwrap().0.unwrap())
             .collect()
     }
 
@@ -4418,7 +4525,7 @@ mod tests {
         h: &Harness,
         lanes: u16,
         stages: usize,
-        edges: &[(u16, u16, EdgeKind)],
+        edges: &[(usize, usize, EdgeKind)],
     ) -> Arc<StageGraph<u64>> {
         let allowed: Vec<u16> = (0..lanes).collect();
         let stages: Vec<(Option<u64>, &[u16], Act)> = (0..stages)
@@ -4431,7 +4538,7 @@ mod tests {
     fn graph_allowed(
         h: &Harness,
         allowed: &[&[u16]],
-        edges: &[(u16, u16, EdgeKind)],
+        edges: &[(usize, usize, EdgeKind)],
     ) -> Arc<StageGraph<u64>> {
         let stages: Vec<(Option<u64>, &[u16], Act)> = allowed
             .iter()
@@ -4534,7 +4641,7 @@ mod tests {
     }
 
     /// The stage each stage continues, by `markPaths`' rule, for `edges` over `stages` stages.
-    fn continues(stages: u16, edges: &[(u16, u16, EdgeKind)]) -> Vec<Option<u16>> {
+    fn continues(stages: usize, edges: &[(usize, usize, EdgeKind)]) -> Vec<Option<usize>> {
         let mut spec = StageGraphSpec::new();
         for _ in 0..stages {
             spec.stage(StageSpec {
@@ -4544,7 +4651,7 @@ mod tests {
             });
         }
         for &(from, to, kind) in edges {
-            spec.edge(StageId(from), StageId(to), kind);
+            spec.edge(StageId(from), StageId(to), kind).unwrap();
         }
         Topology::of(&spec)
             .unwrap()
@@ -5089,7 +5196,7 @@ mod tests {
         type Shape = (
             &'static str,
             Vec<(Option<u64>, Vec<u16>)>,
-            Vec<(u16, u16, EdgeKind)>,
+            Vec<(usize, usize, EdgeKind)>,
         );
         let shapes: Vec<Shape> = vec![
             ("lane root", vec![(None, vec![0])], vec![]),
@@ -5197,7 +5304,7 @@ mod tests {
     #[allow(clippy::disallowed_methods)] // The test's own threads run frames, as lattice workers do.
     fn concurrent_incoming_edges_publish_the_join_exactly_once() {
         let h = Arc::new(Harness::new(4));
-        let branches = 32u16;
+        let branches = 32usize;
         let mut stages: Vec<(Option<u64>, &[u16], Act)> = vec![(None, &[], Act::Cpu)];
         let lanes: &[u16] = &[0, 1, 2, 3];
         stages.extend((0..branches).map(|_| (None, lanes, Act::Submit)));
@@ -5237,7 +5344,7 @@ mod tests {
                 h.ran(round).iter().filter(|&&s| s == branches + 1).count(),
                 1
             );
-            assert_eq!(h.ran(round).len(), usize::from(branches) + 2);
+            assert_eq!(h.ran(round).len(), branches + 2);
             let (_, waits) = h.ran_with(round, branches + 1).unwrap();
             assert!(
                 waits.len() <= 3,
@@ -5263,14 +5370,14 @@ mod tests {
     fn a_later_quantums_stage_waits_for_the_earlier_quantums_stage_on_the_device() {
         let h = Harness::new(2);
         let graph = crossed(&h, Act::Submit);
-        let a = graph.start(1, alive(), Vec::new());
+        let a = graph.start(1, alive(), Vec::new()).unwrap();
         let edge = ExternalEdge {
             from: a.clone(),
             from_stage: StageId(1),
             to_stage: StageId(0),
             kind: Submission,
         };
-        let _ = graph.start(2, alive(), vec![edge]);
+        let _ = graph.start(2, alive(), vec![edge]).unwrap();
         assert_eq!(
             h.sink.size(),
             1,
@@ -5298,7 +5405,7 @@ mod tests {
     fn an_earlier_quantum_retires_only_after_its_refs_are_dropped_and_the_later_stage_used_it() {
         let h = Harness::new(2);
         let graph = crossed(&h, Act::Submit);
-        let a = graph.start(1, alive(), Vec::new());
+        let a = graph.start(1, alive(), Vec::new()).unwrap();
         h.pump();
         h.finish_lanes();
         h.pump();
@@ -5311,7 +5418,7 @@ mod tests {
             kind: Submission,
         };
         drop(a);
-        let b = graph.start(2, alive(), vec![edge]);
+        let b = graph.start(2, alive(), vec![edge]).unwrap();
         drop(b);
         h.pump();
         assert_eq!(h.ran(2), [0, 1]);
@@ -5343,14 +5450,14 @@ mod tests {
         // for it, and submits after the earlier quantum quiesced.
         let earlier = h.graph(&[(None, &[], Act::Cpu)], &[]);
         let later = h.graph(&[(None, &[1], Act::Submit)], &[]);
-        let a = earlier.start(1, alive(), Vec::new());
+        let a = earlier.start(1, alive(), Vec::new()).unwrap();
         let edge = ExternalEdge {
             from: a,
             from_stage: StageId(0),
             to_stage: StageId(0),
             kind: Submission,
         };
-        let _ = later.start(2, alive(), vec![edge]);
+        let _ = later.start(2, alive(), vec![edge]).unwrap();
         h.pump();
         assert_eq!(h.ran_with(2, 0).unwrap().0, Some(1));
         assert_eq!(
@@ -5372,14 +5479,14 @@ mod tests {
         // The earlier quantum submits on lane 0 only; the later one's root on lane 1.
         let earlier = h.graph(&[(None, &[0], Act::Submit)], &[]);
         let later = h.graph(&[(None, &[1], Act::Submit)], &[]);
-        let a = earlier.start(1, alive(), Vec::new());
+        let a = earlier.start(1, alive(), Vec::new()).unwrap();
         let edge = ExternalEdge {
             from: a,
             from_stage: StageId(0),
             to_stage: StageId(0),
             kind: Submission,
         };
-        let _ = later.start(2, alive(), vec![edge]);
+        let _ = later.start(2, alive(), vec![edge]).unwrap();
         h.pump();
         h.hands[0].finish();
         h.pump();
@@ -5403,14 +5510,14 @@ mod tests {
             &[(0, 1, Submission)],
         );
         let later = h.graph(&[(None, &[1], Act::Submit)], &[]);
-        let a = failing.start(1, alive(), Vec::new());
+        let a = failing.start(1, alive(), Vec::new()).unwrap();
         let edge = ExternalEdge {
             from: a,
             from_stage: StageId(1),
             to_stage: StageId(0),
             kind: Submission,
         };
-        let _ = later.start(2, alive(), vec![edge]);
+        let _ = later.start(2, alive(), vec![edge]).unwrap();
         h.pump();
         assert_eq!(h.ran(2), [0], "the later quantum still runs");
         assert_eq!(
@@ -5425,14 +5532,16 @@ mod tests {
         let graph = crossed(&h, Act::Submit);
 
         // Killed before it ran anything: the edge arrives with nothing to wait for.
-        let killed = graph.start(3, Arc::new(AtomicBool::new(true)), Vec::new());
+        let killed = graph
+            .start(3, Arc::new(AtomicBool::new(true)), Vec::new())
+            .unwrap();
         let edge = ExternalEdge {
             from: killed,
             from_stage: StageId(1),
             to_stage: StageId(0),
             kind: Submission,
         };
-        let _ = graph.start(4, alive(), vec![edge]);
+        let _ = graph.start(4, alive(), vec![edge]).unwrap();
         h.pump();
         assert_eq!(h.ran_with(4, 0).unwrap().1, []);
         h.finish_lanes();
@@ -5446,14 +5555,14 @@ mod tests {
     fn an_external_completion_edge_waits_until_the_earlier_stages_work_completed() {
         let h = Harness::new(2);
         let graph = crossed(&h, Act::Submit);
-        let a = graph.start(1, alive(), Vec::new());
+        let a = graph.start(1, alive(), Vec::new()).unwrap();
         let edge = ExternalEdge {
             from: a,
             from_stage: StageId(1),
             to_stage: StageId(0),
             kind: Completion,
         };
-        let _ = graph.start(2, alive(), vec![edge]);
+        let _ = graph.start(2, alive(), vec![edge]).unwrap();
         h.pump();
         assert!(
             h.ran(2).is_empty(),
@@ -5535,7 +5644,7 @@ mod tests {
     /// A graph over a typed pool: a stage reaches the lane it was given through its context, and a CPU stage has none.
     #[test]
     fn a_stage_reaches_its_lane_through_a_typed_pool() {
-        type Seen = Arc<Mutex<Vec<(u16, Option<usize>)>>>;
+        type Seen = Arc<Mutex<Vec<(usize, Option<usize>)>>>;
         struct Submits(Seen);
         impl Stage<u64, HandLane> for Submits {
             fn run(&self, _: &u64, cx: &StageCx<'_, HandLane>) -> Result<Submitted, StageError> {
@@ -5567,7 +5676,7 @@ mod tests {
             ordered: None,
             lanes: vec![],
         });
-        spec.edge(on_lane_one, cpu, Submission);
+        spec.edge(on_lane_one, cpu, Submission).unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let retired = Arc::new(Mutex::new(Vec::new()));
         let log = retired.clone();
@@ -5763,15 +5872,15 @@ mod tests {
             to_stage: StageId(0),
             kind: Submission,
         };
-        let a = graph.start(1, alive(), Vec::new());
-        let _ = graph.start(2, alive(), vec![edge(&a)]);
+        let a = graph.start(1, alive(), Vec::new()).unwrap();
+        let _ = graph.start(2, alive(), vec![edge(&a)]).unwrap();
         assert!(h.pump_once(), "the earlier quantum's root");
-        let _ = graph.start(3, alive(), vec![edge(&a)]);
+        let _ = graph.start(3, alive(), vec![edge(&a)]).unwrap();
         assert!(
             h.pump_once(),
             "the earlier quantum's stage 1 seals its stack"
         );
-        let _ = graph.start(4, alive(), vec![edge(&a)]);
+        let _ = graph.start(4, alive(), vec![edge(&a)]).unwrap();
         drop(a);
         h.pump();
         for q in 2..=4 {
@@ -5791,15 +5900,17 @@ mod tests {
     fn external_pins_are_released_once_whether_the_stage_runs_or_is_swept() {
         let h = Harness::new(2);
         let graph = crossed(&h, Act::Submit);
-        let a = graph.start(1, alive(), Vec::new());
+        let a = graph.start(1, alive(), Vec::new()).unwrap();
         let edge = |from: &QuantumRef| ExternalEdge {
             from: from.clone(),
             from_stage: StageId(1),
             to_stage: StageId(0),
             kind: Submission,
         };
-        let _ = graph.start(2, alive(), vec![edge(&a)]);
-        let _ = graph.start(3, Arc::new(AtomicBool::new(true)), vec![edge(&a)]);
+        let _ = graph.start(2, alive(), vec![edge(&a)]).unwrap();
+        let _ = graph
+            .start(3, Arc::new(AtomicBool::new(true)), vec![edge(&a)])
+            .unwrap();
         drop(a);
         h.pump();
         h.finish_lanes();
@@ -5820,15 +5931,17 @@ mod tests {
         let first = h.graph(&[(None, &[0], Act::Submit)], &[]);
         let middle = h.graph(&[(None, &[1], Act::Submit)], &[]);
         let last = h.graph(&[(None, &[1], Act::Submit)], &[]);
-        let a = first.start(1, alive(), Vec::new());
+        let a = first.start(1, alive(), Vec::new()).unwrap();
         let edge = |from: QuantumRef| ExternalEdge {
             from,
             from_stage: StageId(0),
             to_stage: StageId(0),
             kind: Submission,
         };
-        let b = middle.start(2, Arc::new(AtomicBool::new(true)), vec![edge(a)]);
-        let _ = last.start(3, alive(), vec![edge(b)]);
+        let b = middle
+            .start(2, Arc::new(AtomicBool::new(true)), vec![edge(a)])
+            .unwrap();
+        let _ = last.start(3, alive(), vec![edge(b)]).unwrap();
         h.pump();
         assert!(h.ran(2).is_empty(), "the middle quantum was killed");
         assert_eq!(
@@ -5878,7 +5991,7 @@ mod tests {
     }
 
     /// The hooks a quantum ran, as (stage, committed), in order.
-    fn hooks(h: &Harness, q: u64) -> Vec<(u16, bool)> {
+    fn hooks(h: &Harness, q: u64) -> Vec<(usize, bool)> {
         h.events()
             .into_iter()
             .filter_map(|e| match e {
@@ -5896,7 +6009,7 @@ mod tests {
     /// on the home lane, which ends the quantum.
     #[test]
     fn a_quantum_joins_its_lanes_to_the_home_lane_and_retires_on_one_retirement() {
-        let h = Harness::controlled(2, |s| usize::from(s).saturating_sub(1));
+        let h = Harness::controlled(2, |s| s.saturating_sub(1));
         // Stage 0 continues the home lane (0); stage 1 is the other branch, on lane 1.
         let graph = h.graph(
             &[
@@ -6072,7 +6185,7 @@ mod tests {
         Arc::default()
     }
 
-    fn gated(h: &Harness, q: u64) -> Vec<u16> {
+    fn gated(h: &Harness, q: u64) -> Vec<usize> {
         h.events()
             .into_iter()
             .filter_map(|e| match e {
@@ -6294,7 +6407,7 @@ mod tests {
         );
         let _ = graph.start(1, alive(), Vec::new());
         h.pump();
-        let at: Vec<(u16, usize, u32)> = h
+        let at: Vec<(usize, usize, u32)> = h
             .events()
             .into_iter()
             .filter_map(|e| match e {
@@ -6771,7 +6884,7 @@ mod tests {
                 h.hands[0].refuse.load(Ordering::Acquire),
                 "no arming was attempted"
             );
-            assert_eq!(hooks(&h, 1), Vec::<(u16, bool)>::new(), "nothing ran");
+            assert_eq!(hooks(&h, 1), Vec::<(usize, bool)>::new(), "nothing ran");
             assert_eq!(graph.live(), 0);
         }
     }
@@ -6889,7 +7002,7 @@ mod tests {
                 assert_ne!(q, 1, "the retire of quantum 1 panics");
             });
             let later = h.graph(&[(None, &[], Act::Cpu)], &[]);
-            let first = earlier.start(1, alive(), Vec::new());
+            let first = earlier.start(1, alive(), Vec::new()).unwrap();
             assert_eq!(h.pump(), 1);
             let edge = ExternalEdge {
                 from: first.clone(),
@@ -6898,7 +7011,7 @@ mod tests {
                 kind: Submission,
             };
             drop(first);
-            let _ = later.start(2, alive(), vec![edge]);
+            let _ = later.start(2, alive(), vec![edge]).unwrap();
             let mut panics = 0;
             loop {
                 match catch_unwind(AssertUnwindSafe(|| h.pump_once())) {
@@ -6941,7 +7054,7 @@ mod tests {
                 assert_ne!(q, 1, "the retire of quantum 1 panics");
             });
             let later = h.graph(&[(None, &[], Act::Cpu)], &[]);
-            let first = earlier.start(1, alive(), Vec::new());
+            let first = earlier.start(1, alive(), Vec::new()).unwrap();
             assert_eq!(h.pump(), 1);
             let edge = ExternalEdge {
                 from: first.clone(),
@@ -6950,7 +7063,7 @@ mod tests {
                 kind: Submission,
             };
             drop(first);
-            let _ = later.start(2, alive(), vec![edge]);
+            let _ = later.start(2, alive(), vec![edge]).unwrap();
             sink.refuse.store(true, Ordering::Release);
             let mut panics = 0;
             loop {
@@ -7060,7 +7173,9 @@ mod tests {
                 .unwrap();
                 let mut previous = None;
                 for index in 0..length as u64 {
-                    let started = graph.start(Chain(previous.take(), index), alive(), Vec::new());
+                    let started = graph
+                        .start(Chain(previous.take(), index), alive(), Vec::new())
+                        .unwrap();
                     assert_eq!(h.pump(), 1, "a quantum runs its one frame");
                     previous = Some(started);
                 }
@@ -7153,7 +7268,11 @@ mod tests {
                 h.sink.complete();
                 let mut previous = None;
                 for _ in 0..length {
-                    previous = Some(graph.start(Chain(previous.take()), alive(), Vec::new()));
+                    previous = Some(
+                        graph
+                            .start(Chain(previous.take()), alive(), Vec::new())
+                            .unwrap(),
+                    );
                 }
                 assert_eq!(
                     retired.load(Ordering::Acquire),
@@ -7216,7 +7335,11 @@ mod tests {
                 .unwrap();
                 let mut previous = None;
                 for _ in 0..length {
-                    previous = Some(graph.start(Chain(previous.take()), alive(), Vec::new()));
+                    previous = Some(
+                        graph
+                            .start(Chain(previous.take()), alive(), Vec::new())
+                            .unwrap(),
+                    );
                     assert_eq!(h.pump(), 1, "a quantum runs its one frame");
                 }
                 assert_eq!(
@@ -7360,10 +7483,14 @@ mod tests {
         .unwrap();
         let mut held = Vec::new();
         for id in 1..=3 {
-            held.push(graph.start(Fan(Vec::new(), id), alive(), Vec::new()));
+            held.push(
+                graph
+                    .start(Fan(Vec::new(), id), alive(), Vec::new())
+                    .unwrap(),
+            );
             assert_eq!(h.pump(), 1);
         }
-        let last = graph.start(Fan(held, 4), alive(), Vec::new());
+        let last = graph.start(Fan(held, 4), alive(), Vec::new()).unwrap();
         assert_eq!(h.pump(), 1);
         sink.refuse.store(true, Ordering::Release);
         drop(last);
@@ -7442,11 +7569,17 @@ mod tests {
         )
         .unwrap();
         // 1 is the other graph's, 2 the doomed graph's, 3 holds them in this order: the doomed one ends first.
-        let first = other.start(Fan(Vec::new(), 1), alive(), Vec::new());
+        let first = other
+            .start(Fan(Vec::new(), 1), alive(), Vec::new())
+            .unwrap();
         assert_eq!(h.pump(), 1);
-        let second = doomed.start(Fan(Vec::new(), 2), alive(), Vec::new());
+        let second = doomed
+            .start(Fan(Vec::new(), 2), alive(), Vec::new())
+            .unwrap();
         assert_eq!(h.pump(), 1);
-        let third = holder.start(Fan(vec![first, second], 3), alive(), Vec::new());
+        let third = holder
+            .start(Fan(vec![first, second], 3), alive(), Vec::new())
+            .unwrap();
         assert_eq!(h.pump(), 1);
         drop(doomed);
         sink.refuse.store(true, Ordering::Release);
@@ -7532,7 +7665,7 @@ mod tests {
         let _ = host.start(9, alive(), Vec::new());
         assert_eq!(h.pump(), 1);
         assert_eq!(h.retired(9), [QuantumOutcome::Completed], "touched no lane");
-        let first = host.start(1, alive(), Vec::new());
+        let first = host.start(1, alive(), Vec::new()).unwrap();
         assert_eq!(h.pump(), 1);
         let edge = ExternalEdge {
             from: first.clone(),
@@ -7541,7 +7674,7 @@ mod tests {
             kind: Submission,
         };
         drop(first);
-        let _ = device.start(2, alive(), vec![edge]);
+        let _ = device.start(2, alive(), vec![edge]).unwrap();
         h.pump();
         assert_eq!(h.hands[0].armed(), 2, "one retirement for each quantum");
         assert!(h.retired(1).is_empty(), "the retirement has not arrived");
@@ -7583,7 +7716,9 @@ mod tests {
     fn a_later_quantum_on_an_abandoned_stage_runs_after_the_abandoned_hook() {
         let h = Harness::controlled(1, usize::from);
         let graph = h.graph(&[(None, &[0], Act::Submit)], &[]);
-        let a = graph.start(1, Arc::new(AtomicBool::new(true)), Vec::new());
+        let a = graph
+            .start(1, Arc::new(AtomicBool::new(true)), Vec::new())
+            .unwrap();
         let edge = ExternalEdge {
             from: a.clone(),
             from_stage: StageId(0),
@@ -7591,7 +7726,7 @@ mod tests {
             kind: Submission,
         };
         drop(a);
-        let _ = graph.start(2, alive(), vec![edge]);
+        let _ = graph.start(2, alive(), vec![edge]).unwrap();
         h.pump();
         let events = h.events();
         let abandoned = events
@@ -7643,14 +7778,14 @@ mod tests {
                 lanes: vec![],
             });
         }
-        spec.edge(StageId(0), StageId(1), Submission);
+        spec.edge(StageId(0), StageId(1), Submission).unwrap();
         let log = h.log.clone();
         let stages: Vec<Arc<dyn Stage<u64>>> = [GateAct::Pass, GateAct::Hold(held.clone())]
             .into_iter()
             .enumerate()
             .map(|(i, gate)| {
                 Arc::new(Named(
-                    i as u16,
+                    i,
                     Probe {
                         act: Act::Cpu,
                         gate,
@@ -7768,14 +7903,14 @@ mod tests {
         h.pump();
         assert_eq!(h.retired(1), [QuantumOutcome::Completed]);
         // The same run again: a later quantum names its stage 1 before it submitted.
-        let second = graph.start(2, alive(), Vec::new());
+        let second = graph.start(2, alive(), Vec::new()).unwrap();
         let edge = ExternalEdge {
             from: second.clone(),
             from_stage: StageId(1),
             to_stage: StageId(0),
             kind: Submission,
         };
-        let _ = graph.start(3, alive(), vec![edge]);
+        let _ = graph.start(3, alive(), vec![edge]).unwrap();
         drop(second);
         assert!(
             h.ran(3).is_empty(),
@@ -7888,15 +8023,15 @@ mod tests {
         let first = h.graph(&[(None, &[0], Act::Submit)], &[]);
         let middle = h.graph(&[(None, &[1], Act::Fail)], &[]);
         let last = h.graph(&[(None, &[1], Act::Submit)], &[]);
-        let a = first.start(1, alive(), Vec::new());
+        let a = first.start(1, alive(), Vec::new()).unwrap();
         let edge = |from: QuantumRef| ExternalEdge {
             from,
             from_stage: StageId(0),
             to_stage: StageId(0),
             kind: Submission,
         };
-        let b = middle.start(2, alive(), vec![edge(a)]);
-        let _ = last.start(3, alive(), vec![edge(b)]);
+        let b = middle.start(2, alive(), vec![edge(a)]).unwrap();
+        let _ = last.start(3, alive(), vec![edge(b)]).unwrap();
         h.pump();
         assert_eq!(h.ran(2), [0], "the middle stage ran (and failed)");
         assert_eq!(
@@ -7917,15 +8052,15 @@ mod tests {
         let first = h.graph(&[(None, &[0], Act::Submit)], &[]);
         let middle = h.graph(&[(None, &[], Act::Cpu)], &[]);
         let last = h.graph(&[(None, &[1], Act::Submit)], &[]);
-        let a = first.start(1, alive(), Vec::new());
+        let a = first.start(1, alive(), Vec::new()).unwrap();
         let edge = |from: QuantumRef| ExternalEdge {
             from,
             from_stage: StageId(0),
             to_stage: StageId(0),
             kind: Submission,
         };
-        let b = middle.start(2, alive(), vec![edge(a)]);
-        let _ = last.start(3, alive(), vec![edge(b)]);
+        let b = middle.start(2, alive(), vec![edge(a)]).unwrap();
+        let _ = last.start(3, alive(), vec![edge(b)]).unwrap();
         h.pump();
         assert_eq!(h.ran_with(3, 0).unwrap().1, [(0, 1)]);
     }
@@ -7967,7 +8102,8 @@ mod tests {
                 lanes: Vec::new(),
             });
         }
-        spec.edge(StageId(0), StageId(1), EdgeKind::Completion);
+        spec.edge(StageId(0), StageId(1), EdgeKind::Completion)
+            .unwrap();
         let log = h.log.clone();
         let stages: Vec<Arc<dyn Stage<u64>>> = vec![
             Arc::new(KillsThenDefers {
@@ -8292,7 +8428,8 @@ mod tests {
                     ordered: None,
                     lanes: vec![LaneId(0)],
                 });
-                spec.edge(StageId(0), StageId(1), EdgeKind::Completion);
+                spec.edge(StageId(0), StageId(1), EdgeKind::Completion)
+                    .unwrap();
                 let log = h.log.clone();
                 let stages: Vec<Arc<dyn Stage<u64>>> = vec![
                     Arc::new(KillsThenSubmits {
@@ -8391,14 +8528,14 @@ mod tests {
         let big = Harness::new(2);
         let earlier = small.graph(&[(None, &[0], Act::Submit)], &[]);
         let later = big.graph(&[(None, &[1], Act::Submit)], &[]);
-        let a = earlier.start(1, alive(), Vec::new());
+        let a = earlier.start(1, alive(), Vec::new()).unwrap();
         let edge = ExternalEdge {
             from: a,
             from_stage: StageId(0),
             to_stage: StageId(0),
             kind: Submission,
         };
-        let _ = later.start(2, alive(), vec![edge]);
+        let _ = later.start(2, alive(), vec![edge]).unwrap();
         small.pump();
         big.pump();
         small.finish_lanes();
@@ -8471,7 +8608,7 @@ mod tests {
 
     /// A CPU stage that holds itself in `run` as `act` says, and logs like [`Named`].
     struct Holds {
-        id: u16,
+        id: usize,
         act: HoldAct,
         log: Log,
         runs: AtomicU32,
@@ -8480,7 +8617,7 @@ mod tests {
     }
 
     impl Holds {
-        fn new(h: &Harness, id: u16, act: HoldAct) -> Arc<Self> {
+        fn new(h: &Harness, id: usize, act: HoldAct) -> Arc<Self> {
             Arc::new(Self {
                 id,
                 act,
@@ -8592,7 +8729,7 @@ mod tests {
     }
 
     /// A CPU stage that logs like the harness's probes.
-    fn cpu_stage(h: &Harness, id: u16) -> Arc<dyn Stage<u64>> {
+    fn cpu_stage(h: &Harness, id: usize) -> Arc<dyn Stage<u64>> {
         Arc::new(Named(
             id,
             Probe {
@@ -8608,7 +8745,7 @@ mod tests {
     fn cpu_graph(
         h: &Harness,
         stages: Vec<Arc<dyn Stage<u64>>>,
-        edges: &[(u16, u16)],
+        edges: &[(usize, usize)],
     ) -> Arc<StageGraph<u64>> {
         let mut spec = StageGraphSpec::new();
         for _ in &stages {
@@ -8619,7 +8756,7 @@ mod tests {
             });
         }
         for &(from, to) in edges {
-            spec.edge(StageId(from), StageId(to), Submission);
+            spec.edge(StageId(from), StageId(to), Submission).unwrap();
         }
         let log = h.log.clone();
         StageGraph::new(spec, stages, h.runtime.clone(), move |q, outcome| {
@@ -9093,7 +9230,7 @@ mod tests {
                 }]
             );
             // An `Ok` answer is a submission all the same, so only the stage behind it is abandoned.
-            let abandoned: &[u16] = if matches!(how, Broken::Ok) {
+            let abandoned: &[usize] = if matches!(how, Broken::Ok) {
                 &[2]
             } else {
                 &[1, 2]
@@ -9298,7 +9435,7 @@ mod tests {
      {
         let h = Harness::new(1);
         let held = gates();
-        let holders: Vec<Arc<Holds>> = (1..=4u16)
+        let holders: Vec<Arc<Holds>> = (1..=4usize)
             .map(|id| Holds::new(&h, id, HoldAct::Park(1, held.clone())))
             .collect();
         let mut stages = vec![cpu_stage(&h, 0)];
@@ -9395,6 +9532,400 @@ mod tests {
                 "round {round}"
             );
             assert_eq!(graph.live(), 0);
+        }
+    }
+
+    #[test]
+    fn a_graph_with_more_than_65536_stages_builds_and_runs_to_its_sink() {
+        const STAGES: usize = 65_537;
+        const SINK: usize = STAGES - 1;
+
+        struct Noop(Arc<AtomicUsize>);
+        impl Stage<u64> for Noop {
+            fn run(&self, _: &u64, _: &StageCx<'_>) -> Result<Submitted, StageError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(Submitted::done())
+            }
+        }
+
+        type DeviceSeen = Arc<Mutex<Vec<(u64, StageId, Option<LaneId>, Vec<(u16, u64)>)>>>;
+
+        struct DeviceStage {
+            hands: Vec<Arc<HandLane>>,
+            seen: DeviceSeen,
+        }
+        impl Stage<u64> for DeviceStage {
+            fn run(&self, q: &u64, cx: &StageCx<'_>) -> Result<Submitted, StageError> {
+                let waits = cx.waits.iter().map(|m| (m.lane.0, m.value)).collect();
+                lock(&self.seen).push((*q, cx.stage, cx.lane, waits));
+                let lane = cx.lane.expect("the stage names device lanes");
+                let hand = &self.hands[usize::from(lane.0)];
+                Ok(Submitted::marker(Marker::new(hand.id, lane, hand.submit())))
+            }
+        }
+
+        // Fixed placement over 3 lanes: 65_536 % 3 == 1, whereas (65_536 as u16) % 3 == 0.
+        let h = Harness::fixed(3, |stage| stage);
+        let mut spec = StageGraphSpec::new();
+        for i in 0..STAGES {
+            let lanes = if i == 0 || i == SINK {
+                vec![LaneId(0), LaneId(1), LaneId(2)]
+            } else {
+                Vec::new()
+            };
+            let id = spec.stage(StageSpec {
+                name: if i == SINK { "sink" } else { "step" },
+                ordered: None,
+                lanes,
+            });
+            assert_eq!(id, StageId(i));
+        }
+        for i in 0..SINK {
+            spec.edge(StageId(i), StageId(i + 1), Submission).unwrap();
+        }
+        assert_eq!(spec.validate(), Ok(()));
+
+        let ran_steps = Arc::new(AtomicUsize::new(0));
+        let noop: Arc<dyn Stage<u64>> = Arc::new(Noop(ran_steps.clone()));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let device: Arc<dyn Stage<u64>> = Arc::new(DeviceStage {
+            hands: h.hands.clone(),
+            seen: seen.clone(),
+        });
+        let mut impls: Vec<Arc<dyn Stage<u64>>> = vec![noop; STAGES];
+        impls[0] = device.clone();
+        impls[SINK] = device;
+        let log = h.log.clone();
+        let graph = StageGraph::new(spec, impls, h.runtime.clone(), move |q, outcome| {
+            lock(&log).push(Event::Retired { q, outcome });
+        })
+        .unwrap();
+
+        // q2's root (stage 0, LaneId(0)) waits on q1's sink (stage 65_536, LaneId(1)).
+        let q1 = graph.start(1, alive(), Vec::new()).unwrap();
+        let edge = ExternalEdge {
+            from: q1.clone(),
+            from_stage: StageId(SINK),
+            to_stage: StageId(0),
+            kind: Submission,
+        };
+        let q2 = graph.start(2, alive(), [edge]).unwrap();
+        drop((q1, q2));
+        h.pump();
+        h.finish_lanes();
+        h.pump();
+
+        assert_eq!(ran_steps.load(Ordering::Acquire), 2 * (STAGES - 2));
+        let sink_lane = LaneId((SINK % 3) as u16);
+        assert_eq!(sink_lane, LaneId(1));
+        assert_eq!(
+            *lock(&seen),
+            [
+                (1, StageId(0), Some(LaneId(0)), vec![]),
+                (1, StageId(SINK), Some(sink_lane), vec![(0, 1)]),
+                (2, StageId(0), Some(LaneId(0)), vec![(1, 1)]),
+                (2, StageId(SINK), Some(sink_lane), vec![(0, 2)]),
+            ],
+            "StageId(65536) ran on LaneId(1) (not truncated to 0) and delivered its external marker"
+        );
+        assert_eq!(h.retired(1), [QuantumOutcome::Completed]);
+        assert_eq!(h.retired(2), [QuantumOutcome::Completed]);
+        assert_eq!(graph.live(), 0);
+    }
+
+    #[test]
+    fn an_edge_naming_a_missing_stage_is_refused() {
+        let mut empty = StageGraphSpec::new();
+        assert_eq!(
+            empty.edge(StageId(0), StageId(0), Submission).unwrap_err(),
+            GraphError::UnknownStage(StageId(0))
+        );
+        assert!(empty.edges().is_empty());
+
+        let mut spec = StageGraphSpec::new();
+        let a = spec.stage(StageSpec {
+            name: "a",
+            ordered: None,
+            lanes: Vec::new(),
+        });
+        let b = spec.stage(StageSpec {
+            name: "b",
+            ordered: None,
+            lanes: Vec::new(),
+        });
+        assert_eq!(
+            spec.edge(StageId(2), b, Submission).unwrap_err(),
+            GraphError::UnknownStage(StageId(2))
+        );
+        assert_eq!(
+            spec.edge(StageId(usize::MAX), b, Completion).unwrap_err(),
+            GraphError::UnknownStage(StageId(usize::MAX))
+        );
+        assert_eq!(
+            spec.edge(a, StageId(2), Submission).unwrap_err(),
+            GraphError::UnknownStage(StageId(2))
+        );
+        assert_eq!(
+            spec.edge(a, StageId(usize::MAX), Completion).unwrap_err(),
+            GraphError::UnknownStage(StageId(usize::MAX))
+        );
+        assert_eq!(
+            spec.edge(StageId(7), StageId(9), Submission).unwrap_err(),
+            GraphError::UnknownStage(StageId(7))
+        );
+        assert!(spec.edges().is_empty(), "no refused edge is recorded");
+
+        spec.edge(a, b, Submission).unwrap();
+        assert_eq!(spec.validate(), Ok(()));
+
+        // Defense in depth: validation also refuses unknown stage ids without panicking.
+        let mut bad_from = spec.clone();
+        bad_from.edges.push((StageId(9), a, Submission));
+        assert_eq!(
+            bad_from.validate(),
+            Err(GraphError::UnknownStage(StageId(9)))
+        );
+        let mut bad_to = spec.clone();
+        bad_to.edges.push((a, StageId(usize::MAX), Submission));
+        assert_eq!(
+            bad_to.validate(),
+            Err(GraphError::UnknownStage(StageId(usize::MAX)))
+        );
+    }
+
+    #[test]
+    fn start_refuses_an_external_edge_naming_a_missing_stage_and_hands_the_quantum_back() {
+        let h = Harness::new(1);
+        let upstream = h.graph(
+            &[(None, &[], Act::Cpu), (None, &[], Act::Cpu)],
+            &[(0, 1, Submission)],
+        );
+        let downstream = h.graph(&[(None, &[], Act::Cpu)], &[]);
+        let up = upstream.start(1, alive(), Vec::new()).unwrap();
+
+        let bad_to = downstream
+            .start(
+                99,
+                alive(),
+                [ExternalEdge {
+                    from: up.clone(),
+                    from_stage: StageId(0),
+                    to_stage: StageId(1),
+                    kind: Submission,
+                }],
+            )
+            .unwrap_err();
+        assert_eq!(bad_to.quantum, 99);
+        assert_eq!(bad_to.error, GraphError::UnknownStage(StageId(1)));
+        assert_eq!(downstream.live(), 0);
+
+        let bad_from = downstream
+            .start(
+                100,
+                alive(),
+                [ExternalEdge {
+                    from: up.clone(),
+                    from_stage: StageId(2),
+                    to_stage: StageId(0),
+                    kind: Submission,
+                }],
+            )
+            .unwrap_err();
+        assert_eq!(bad_from.quantum, 100);
+        assert_eq!(bad_from.error, GraphError::UnknownStage(StageId(2)));
+        assert_eq!(downstream.live(), 0);
+
+        // A valid edge followed by an invalid one rolls back the earlier pin cleanly.
+        let rolled_back = downstream
+            .start(
+                101,
+                alive(),
+                [
+                    ExternalEdge {
+                        from: up.clone(),
+                        from_stage: StageId(1),
+                        to_stage: StageId(0),
+                        kind: Submission,
+                    },
+                    ExternalEdge {
+                        from: up.clone(),
+                        from_stage: StageId(0),
+                        to_stage: StageId(usize::MAX),
+                        kind: Submission,
+                    },
+                ],
+            )
+            .unwrap_err();
+        assert_eq!(rolled_back.quantum, 101);
+        assert_eq!(
+            rolled_back.error,
+            GraphError::UnknownStage(StageId(usize::MAX))
+        );
+        assert_eq!(downstream.live(), 0);
+
+        drop(up);
+        h.pump();
+        assert_eq!(
+            h.retired(1),
+            [QuantumOutcome::Completed],
+            "no refused start leaked a pin on the upstream quantum"
+        );
+        assert_eq!(upstream.live(), 0);
+
+        // The pooled run returned after refusal starts a valid quantum cleanly.
+        let _ = downstream.start(2, alive(), Vec::new()).unwrap();
+        h.pump();
+        assert_eq!(h.retired(2), [QuantumOutcome::Completed]);
+        assert_eq!(downstream.live(), 0);
+    }
+
+    #[test]
+    fn wide_stage_ids_survive_cycles_failures_and_hook_panics() {
+        const STAGES: usize = 65_537;
+        const LAST: usize = STAGES - 1;
+
+        // 1. Cycle reporting past u16::MAX.
+        let mut cyclic = StageGraphSpec::new();
+        for _ in 0..STAGES {
+            cyclic.stage(StageSpec {
+                name: "s",
+                ordered: None,
+                lanes: Vec::new(),
+            });
+        }
+        cyclic
+            .edge(StageId(LAST), StageId(LAST), Submission)
+            .unwrap();
+        assert_eq!(
+            cyclic.validate(),
+            Err(GraphError::Cycle(vec![StageId(LAST)]))
+        );
+
+        struct Noop;
+        impl Stage<u64> for Noop {
+            fn run(&self, _: &u64, _: &StageCx<'_>) -> Result<Submitted, StageError> {
+                Ok(Submitted::done())
+            }
+        }
+        struct Fails;
+        impl Stage<u64> for Fails {
+            fn run(&self, _: &u64, _: &StageCx<'_>) -> Result<Submitted, StageError> {
+                Err(StageError::Corrupt("wide failure".into()))
+            }
+        }
+        struct AbandonedPanics(Arc<AtomicBool>);
+        impl Stage<u64> for AbandonedPanics {
+            fn run(&self, _: &u64, _: &StageCx<'_>) -> Result<Submitted, StageError> {
+                Ok(Submitted::done())
+            }
+            fn abandoned(&self, _: &u64, _: &dyn DeviceQueue) {
+                self.0.store(true, Ordering::Release);
+                panic!("abandoned panic at 65536");
+            }
+        }
+        struct RetiredPanics;
+        impl Stage<u64> for RetiredPanics {
+            fn run(&self, _: &u64, _: &StageCx<'_>) -> Result<Submitted, StageError> {
+                Ok(Submitted::done())
+            }
+            fn retired(&self, _: &u64, _: bool) {
+                panic!("retired panic at 65536");
+            }
+        }
+
+        // Helper: 0 -> LAST, and LAST -> 1..LAST so only stages 0 and LAST run when LAST fails,
+        // or 0 -> 1..=LAST for a 1-frame kill at stage 0 or star run to LAST.
+        let make_spec = |star_from_zero: bool| {
+            let mut spec = StageGraphSpec::new();
+            for _ in 0..STAGES {
+                spec.stage(StageSpec {
+                    name: "s",
+                    ordered: None,
+                    lanes: Vec::new(),
+                });
+            }
+            if star_from_zero {
+                for i in 1..STAGES {
+                    spec.edge(StageId(0), StageId(i), Submission).unwrap();
+                }
+            } else {
+                spec.edge(StageId(0), StageId(LAST), Submission).unwrap();
+                for i in 1..LAST {
+                    spec.edge(StageId(LAST), StageId(i), Submission).unwrap();
+                }
+            }
+            spec
+        };
+
+        // 2. Stage failure at StageId(65_536) reports StageId(65_536).
+        {
+            let h = Harness::new(1);
+            let noop: Arc<dyn Stage<u64>> = Arc::new(Noop);
+            let mut impls: Vec<Arc<dyn Stage<u64>>> = vec![noop; LAST];
+            impls.push(Arc::new(Fails));
+            let log = h.log.clone();
+            let graph = StageGraph::new(make_spec(false), impls, h.runtime.clone(), move |q, o| {
+                lock(&log).push(Event::Retired { q, outcome: o });
+            })
+            .unwrap();
+            let _ = graph.start(1, alive(), Vec::new()).unwrap();
+            h.pump();
+            assert_eq!(
+                h.retired(1),
+                [QuantumOutcome::Failed {
+                    stage: StageId(LAST),
+                    error: StageError::Corrupt("wide failure".into()),
+                }]
+            );
+        }
+
+        // 3. Abandoned hook at StageId(65_536) runs on a killed quantum and its panic is contained.
+        {
+            let h = Harness::new(1);
+            let ran = Arc::new(AtomicBool::new(false));
+            let noop: Arc<dyn Stage<u64>> = Arc::new(Noop);
+            let mut impls: Vec<Arc<dyn Stage<u64>>> = vec![noop; LAST];
+            impls.push(Arc::new(AbandonedPanics(ran.clone())));
+            let log = h.log.clone();
+            let graph = StageGraph::new(make_spec(true), impls, h.runtime.clone(), move |q, o| {
+                lock(&log).push(Event::Retired { q, outcome: o });
+            })
+            .unwrap();
+            let _ = graph
+                .start(1, Arc::new(AtomicBool::new(true)), Vec::new())
+                .unwrap();
+            h.pump();
+            assert!(
+                ran.load(Ordering::Acquire),
+                "abandoned ran at StageId(65536)"
+            );
+            assert_eq!(h.retired(1), [QuantumOutcome::Killed]);
+        }
+
+        // 4. Retired hook panic at StageId(65_536) reports StageId(65_536).
+        {
+            let h = Harness::new(1);
+            let noop: Arc<dyn Stage<u64>> = Arc::new(Noop);
+            let mut impls: Vec<Arc<dyn Stage<u64>>> = vec![noop; LAST];
+            impls.push(Arc::new(RetiredPanics));
+            let log = h.log.clone();
+            let graph = StageGraph::new(make_spec(true), impls, h.runtime.clone(), move |q, o| {
+                lock(&log).push(Event::Retired { q, outcome: o });
+            })
+            .unwrap();
+            let _ = graph.start(1, alive(), Vec::new()).unwrap();
+            h.pump();
+            assert!(
+                matches!(
+                    &h.retired(1)[..],
+                    [QuantumOutcome::Failed {
+                        stage: StageId(LAST),
+                        error: StageError::Fatal(_),
+                    }]
+                ),
+                "{:?}",
+                h.retired(1)
+            );
         }
     }
 }

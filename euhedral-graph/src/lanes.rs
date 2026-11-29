@@ -311,7 +311,7 @@ pub enum Placement {
     /// The lane is a function of the stage: `allowed[f(stage) % allowed.len()]`, whichever thread asks and in whatever
     /// order, and it overrides the continued lane too (Java's `fixed` placement, a test placement). Deterministic under
     /// any number of workers.
-    Fixed(fn(u16) -> usize),
+    Fixed(fn(usize) -> usize),
 }
 
 /// The device lanes shared by every stage graph of a process.
@@ -456,7 +456,7 @@ impl<L: DeviceQueue + ?Sized> LanePool<L> {
     /// stage is the critical successor of, or the home lane of a root) when given and among `allowed`, else a random
     /// one of `allowed`. `allowed` lists the lanes able to run the stage's kind of work (compute, copy, a hardware
     /// engine). Panics if `allowed` is empty (a CPU-only stage chooses no lane).
-    pub fn choose(&self, stage: u16, allowed: &[LaneId], continued: Option<LaneId>) -> LaneId {
+    pub fn choose(&self, stage: usize, allowed: &[LaneId], continued: Option<LaneId>) -> LaneId {
         assert!(
             !allowed.is_empty(),
             "a stage with device work needs at least one allowed lane"
@@ -681,12 +681,17 @@ mod tests {
 
     #[test]
     fn a_fixed_placement_is_a_function_of_the_stage_whichever_thread_asks() {
-        let pool = pool(4).with_placement(Placement::Fixed(usize::from));
+        let pool = pool(4).with_placement(Placement::Fixed(|stage| stage));
         let compute = [LaneId(1), LaneId(2), LaneId(3)];
-        let expected = |stage: u16| compute[usize::from(stage) % compute.len()];
+        let expected = |stage: usize| compute[stage % compute.len()];
         for stage in 0..9 {
             assert_eq!(pool.choose(stage, &compute, None), expected(stage));
         }
+        assert_eq!(
+            pool.choose(65_536, &compute, None),
+            expected(65_536),
+            "stage indices past u16::MAX are not narrowed"
+        );
         let pool = &pool;
         std::thread::scope(|scope| {
             for _ in 0..4 {

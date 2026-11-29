@@ -612,11 +612,18 @@ fn a_reset_before_start_clears_the_caches_and_the_cap() {
 
 #[test]
 fn a_running_worker_resets_itself() {
+    struct OpenOnDrop<'a>(&'a Gate);
+    impl Drop for OpenOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.open();
+        }
+    }
+
     let Some(fixture) = Fixture::single() else {
         return;
     };
     let fixture = fixture.started();
-    let fragment = fixture.fragment.clone();
+    let fragment = &fixture.fragment;
     fixture.receiver.stop_at(0);
     fixture.edge.push_downstream(unordered(0, 2));
     wait_until("the worker to hold frame 0", || {
@@ -627,19 +634,18 @@ fn a_running_worker_resets_itself() {
         fixture.edge.push_downstream(unordered(id, 2));
     }
 
-    let (cleared_tx, cleared) = mpsc::channel();
-    let resetting = fragment.clone();
-    let reset = thread::spawn(move || {
-        cleared_tx
-            .send(resetting.reset(Instant::now() + PATIENCE))
-            .unwrap();
+    let cleared = thread::scope(|scope| {
+        let open = OpenOnDrop(&fixture.receiver);
+        let reset = scope.spawn(|| fragment.reset(Instant::now() + PATIENCE));
+        wait_until("the reset to be requested", || {
+            fragment.reset_requested.load(Ordering::Acquire) > 0 || reset.is_finished()
+        });
+        drop(open);
+        reset.join().unwrap()
     });
-    thread::sleep(Duration::from_millis(20));
-    fixture.receiver.open();
-    reset.join().unwrap();
-    let cleared = cleared.recv().unwrap();
 
     wait_until("the fragment to drain", || fragment.is_drained());
+    assert_eq!(fragment.reset_completed.load(Ordering::Acquire), 1);
     assert!(cleared > 0);
     assert_eq!(fixture.receiver.received().len() as u64 + cleared, 50);
 }

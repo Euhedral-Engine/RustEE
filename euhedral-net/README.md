@@ -22,8 +22,8 @@ TLS, HTTP/2, chunked request bodies (answered 411), compression, routing and JSO
 
 ## The parser
 
-A parser is a state machine owned by the one consumer that reads a connection (a connection's frames are ordered,
-so it needs no synchronisation). `feed(bytes)` consumes the bytes of the message being read, never more, and
+A parser is a state machine owned by the one consumer that reads a connection (a connection's events run one at a
+time in the station's key, so it needs no synchronisation). `feed(bytes)` consumes the bytes of the message being read, never more, and
 returns how many it used with a `Progress`: `NeedMore`, `HeadComplete` (the headers are in and a body is pending;
 the place to answer `100 Continue`) or `Complete(message)`. The caller keeps the rest of its slice for the next
 call, so pipelined requests are never lost and the parser never buffers beyond its [`Limits`](src/parse.rs). A
@@ -211,11 +211,12 @@ fn start(
   server stops), whatever the peer sends and whatever `write_limit` is.
 - **Accept errors** are counted (`accept_errors`) and the accept is tried again after `accept_backoff`.
 - **Cap.** At `max_connections` no accept is pending; the kernel's backlog holds the rest.
-- **Stop.** Waiting connections close (also one that waits for a body after `100 Continue`, and a request that
+- **Stop.** The accept in flight is cancelled and the listening socket is closed as soon as it has ended: a new
+  connection is refused (not left in the backlog) while the open connections drain. Waiting connections close (also one that waits for a body after `100 Continue`, and a request that
   completes after the stop is not handed to the handler); a request in flight is answered, with `Connection:
   close`. The frame given to `stop` is offered to the sink as the last thing the server does: when every connection
   is gone and its source has ended, no accept is pending and every `Responder` has been used or dropped, and after
-  the server let go of the listener socket, the handler, the `AsyncIo`, the timers and the lattice. Only the sink is
+  the server let go of the handler, the `AsyncIo`, the timers and the lattice. Only the sink is
   kept, to report a stop, until the last `ServerHandle` is dropped. The listener's source stays attached to the
   lattice until then too, so that a stop asked for at any time is heard.
 - **The lattice and the `AsyncIo`** are held weakly: keep them alive while the server runs, and stop the server

@@ -786,6 +786,93 @@ fn at_the_cap_a_connection_waits_in_the_backlog_until_one_closes() {
     server.finish();
 }
 
+/// The most connects a stop test has open that the server may not have taken: far below the listen backlog (128
+/// for a `TcpListener` of the standard library), so the backlog never fills.
+const STOP_BATCH: usize = 32;
+
+#[test]
+fn a_stopped_server_refuses_new_connections_while_a_request_drains() {
+    let (handler, parked) = parking();
+    let server = Fixture::start(config(), handler);
+    let mut held = server.connect();
+    held.send(b"GET /held HTTP/1.1\r\nHost: t\r\n\r\n");
+    let (_, reply) = parked.recv_timeout(PATIENCE).unwrap();
+    server.begin_stop();
+    // The listener is closed once the cancelled accept has ended: a connect is refused from then on. A connect
+    // that lands before that is taken in and closed by the server, or waits in the backlog and is reset by the
+    // listener's close. But a handshake the kernel is completing as the listener closes can lose its server half
+    // with nothing sent to the peer, whose socket then stays established: the server never had that connection.
+    // So each connection sends one byte (the start of a request, which the server must close as it closes an idle
+    // one) before it is read: a lost half answers it with a reset. The connects go in batches far below the listen
+    // backlog, each read to its end before the next starts, so the backlog never fills (at a full backlog the
+    // kernel drops the last step of a handshake in the same way).
+    let limit = Instant::now() + PATIENCE;
+    let never =
+        "the listening socket was never closed: new connections are still accepted after the stop";
+    let mut refused = false;
+    while !refused {
+        let mut batch = Vec::new();
+        while batch.len() < STOP_BATCH {
+            let remaining = limit.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "{never}");
+            match TcpStream::connect_timeout(&server.addr, remaining) {
+                Ok(stream) => batch.push(stream),
+                Err(error) if error.kind() == ErrorKind::TimedOut => panic!("{never}"),
+                // A connect still in flight when the socket closes is reset; the next one is refused.
+                Err(error) if error.kind() == ErrorKind::ConnectionReset => {}
+                Err(error) => {
+                    assert_eq!(error.kind(), ErrorKind::ConnectionRefused);
+                    refused = true;
+                    break;
+                }
+            }
+            yield_now();
+        }
+        // A refusal alone could come from a full backlog: every connect that got in was closed or reset.
+        for stream in &mut batch {
+            let remaining = limit.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "a connection that got in before the stop was never closed"
+            );
+            stream.set_read_timeout(Some(remaining)).unwrap();
+            // A write that fails found the connection already reset; the read says so too.
+            let _ = stream.write_all(b"G");
+            let mut byte = [0u8; 1];
+            match read_on(stream, &mut byte) {
+                Ok(0) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+                    ) => {}
+                other => {
+                    let counters = server.handle.counters();
+                    panic!(
+                        "a connection that got in before the stop was neither closed by the server nor reset \
+                         by the listener's close: {other:?} (refused yet: {refused}; server accepted {}, open {}; \
+                         {:?} to {:?})",
+                        counters.accepted,
+                        counters.open,
+                        stream.local_addr(),
+                        stream.peer_addr(),
+                    );
+                }
+            }
+        }
+    }
+    // The request in flight is answered, and its connection closes.
+    reply.send(Response::with_status(200));
+    assert_eq!(held.read_response(false).status, 200);
+    held.expect_closed();
+    drop(held);
+    server
+        .stopped
+        .recv_timeout(PATIENCE)
+        .expect("the server did not finish after its last connection closed");
+    server.finish();
+}
+
 #[test]
 fn a_request_that_is_too_slow_to_arrive_is_answered_408_and_closed() {
     let limit = Duration::from_millis(150);

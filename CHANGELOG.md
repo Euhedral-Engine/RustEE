@@ -3,19 +3,404 @@
 Changes to the lattice's execution model, newest first. Each entry says what changed, why, how to use it, its exact
 semantics and the tests that pin it.
 
-## The 8-worker allocation test judges the pools, not the interleaving (`euhedral-graph`) (2026-11-20)
+## The 8-worker allocation test judges the pools, not the interleaving (`euhedral-graph`) (2026-11-29)
 
-**What.** Test change only; no product code changed. `stage_graph_alloc_threads.rs` no longer asserts that the allocations after warm-up stay under `3 * 8 * 32`. The pools were checked against it and are correct: a take makes an object only when the queue is empty (or after 65,536 failed polls with something in it, which is the documented bound on a take that never waits), and a frame comes back in `recycle`.
+**What.** Test change only; no product code changed. `stage_graph_alloc_threads.rs` no longer asserts that the allocations after warm-up stay under `3 * 8 * 32`. The pools were checked against it and are correct: a take makes an object only when the queue is empty (or after 65,536 failed polls with something in it, which is the documented bound on a take that never waits), and a frame comes back in `recycle`. The 8 workers now run inside `thread::scope` with drop guards for shutdown and panic detection, a start gate so all workers are live before counting begins, and one shared hang-guard deadline on every threaded wait.
 
-**Why.** The bound counted 8 frames out at once per quantum (4 stages, 4 boundaries). A quantum can also have its retirement frame out, so 9; and the highest number of frames out at once is reached only when workers are preempted at the wrong moments, so warm-up reaches it on some runs and not on others. On a loaded runner the pools grew past 8 per quantum, which is what they are meant to do, and the test failed (862 allocations against 768).
+**Why.** The previous bound counted 8 frames out at once per quantum (4 stages, 4 boundaries) and 3 allocations per frame. A quantum can also have its retirement frame out, so 9, and each `GraphFrame` makes up to 4 allocations over its lifetime (the boxed frame, its `Arc<HostBack>` slot, and its `inputs` and `waits` marker lists). The highest number of frames out at once is reached only when workers are preempted at the wrong moments, so warm-up reached it on some runs and not on others; on a loaded runner the pools grew past 8 per quantum, which is what they are meant to do, and the test failed.
 
 **How to use.** Nothing to change.
 
 **Semantics.**
 - One thread drives 4-stage, 4-lane quanta in a fixed order; after warm-up it allocates exactly nothing, the same every run.
-- 8 workers run the same quanta; the allocations of the whole run are bounded by what the pools can ever be asked for: `BATCH` quanta in flight plus one lagging frame and run per worker, each at most what the first, cold quantum cost (measured by the test) with 9 frames of 3 allocations each. No count of the interleaving is asserted.
+- 8 workers run the same quanta; the allocations of the whole run are bounded by what the pools can ever be asked for: `BATCH` quanta in flight plus one lagging frame and run per worker, each at most what the first, cold quantum cost (measured by the test) plus 9 frames of 4 allocations each. No count of the interleaving is asserted.
+- Threaded waits fail fast on a worker panic or a generous shared deadline, and a drop guard stops the workers on unwind before `thread::scope` joins them.
 
-**Tests.** `quanta_run_by_8_workers_allocate_nothing_after_warm_up`. A take that polls once and makes a frame per lost race gives about 115,000 allocations against a bound of 2,560.
+**Tests.** `quanta_run_by_8_workers_allocate_nothing_after_warm_up` (`euhedral-graph/tests/stage_graph_alloc_threads.rs`).
+
+## `Planner::orders_pending` counts before offering, and `GiveBacks` / `Moves` use `MpscQueue` (memory) (2026-11-29)
+
+**What.** `Planner::claim_or_reclaim` now increments `orders_pending` before offering a give-back order to its queue, and rolls back `orders_pending` and the `ordered` byte counters cleanly if an offer were ever refused. Both `Planner`'s give-back order queue and `Mover`'s move completion queue now use unbounded `MpscQueue` instead of `MpmcQueue`, with the single `Consumer` handle held inside `GiveBacks`'s and `Moves`'s `SourceCell` state; `Mover::finish_task` delivers inline rather than silently dropping if an offer were ever refused.
+
+**Why.** Incrementing `orders_pending` after `offer` allowed a worker calling `GiveBacks::pull` or `GiveBacks::request` immediately after publication to decrement `orders_pending` past zero (underflowing transiently to `u64::MAX`). Both queues have multiple producers and a single consumer serialized by `SourceCell`, so `MpmcQueue`'s consumer lock was unnecessary and `MpscQueue` makes the single-consumer role structural.
+
+**How to use.** Nothing changes for callers: `Planner::claim_or_reclaim`, `Planner::orders_pending`, `Planner::give_backs`, `Mover::moves`, and `GiveBacks`/`Moves` keep the same public API.
+
+**Semantics.** `Planner::orders_pending` never underflows when a worker drains an order immediately after it is offered. Both queues remain unbounded chunked queues (`MpscQueue::new`) and deliver any number of queued orders or completions across chunk boundaries without dropping. Neither queue panics on a refused offer: `Planner::claim_or_reclaim` rolls back its accounting (`orders_pending`, per-slot `ordered`, and location `ordered`) and omits the order from `ClaimResult::Reclaiming`, while `Mover::finish_task` invokes the handler directly.
+
+**Tests.** `planner::tests::orders_pending_never_underflows_when_drained_immediately_after_offer` (unit test with a deterministic post-offer hook; fails on the previous post-offer increment with `u64::MAX`), `more_than_one_chunk_of_give_back_orders_delivers_every_order_without_dropping` (`euhedral-memory/tests/planner.rs`), and `more_than_one_chunk_of_move_completions_delivers_every_completion_without_dropping` (`euhedral-memory/tests/tiers.rs`).
+
+## Service-time finalizer exclusion test uses deterministic lifecycle gates (`euhedral-core`) (2026-11-29)
+
+**What.** Rewrites `impls::base_cloneable::tests::the_service_time_is_execute_alone_not_the_finalizer` to pause a single metered worker at `execute` and finalizer boundaries with deadline-bounded gates instead of spinning and asserting wall-clock bounds on the mean service time. Removes the test-only `SlowFinalizer` fixture and `spin` helper.
+
+**Why.** Asserting wall-clock bounds on mean service time depended on host scheduling and could fail under OS preemption on a loaded runner even when every finalizer was excluded from `service_time`.
+
+**How to use.** No production API or behavior changes.
+
+**Semantics.** Production execution and metrics recording are unchanged. The test submits live frames covering `Ok`, `FrameError::Cancelled`, and `FrameError::Failed`, plus a dead frame whose kill switch is set, one at a time on a single-worker metered lattice. Reading the metrics snapshot from the test thread outside the worker's hot scope, it checks that `service_time` is unchanged while `execute` is running, already incremented when `do_finally` or `do_finally_with_error` begins, unchanged after the finalizer and worker cycle finish, and untouched by a dead frame.
+
+**Tests.** `euhedral-core`: `impls::base_cloneable::tests::the_service_time_is_execute_alone_not_the_finalizer` passes deterministically without wall-clock assertions and fails when `time_execute` is mutated to include or also time `do_finally`.
+
+## The running-worker reset test waits for the reset request instead of sleeping (`euhedral-core`, test) (2026-11-29)
+
+**What.** `a_running_worker_resets_itself` in `euhedral-core/src/control_plane/fragment/tests.rs` no longer sleeps before opening the receiver gate. It runs `ControlPlaneFragment::reset` inside `thread::scope`, waits with `wait_until` until `fragment.reset_requested` is published (or the reset thread finishes), opens the gate via a drop guard, and asserts that the worker completed the reset (`reset_completed == 1`). No production code changed.
+
+**Why.** The test slept 20 ms after spawning the reset thread before opening the receiver gate. Under load, the reset thread could fail to publish `reset_requested` before the sleep ended, allowing the unblocked worker to drain all 49 queued frames before the reset ran and failing `assert!(cleared > 0)`.
+
+**How to use.** Nothing to change.
+
+**Semantics.**
+- Because frame 0 is the first frame the worker runs, its initial cycle batch limit is 2. While the worker is held on frame 0, frames `1..50` are queued and the test waits until `reset()` increments `reset_requested`.
+- Once `reset_requested > 0` is observed with `Acquire` ordering, opening the gate allows the worker to take at most one more frame in that cycle before entering the next cycle and running `handle_reset_request`, strictly guaranteeing `cleared > 0` and `received + cleared == 50` under arbitrary scheduling delays.
+- A drop guard opens `fixture.receiver` on unwind before `thread::scope` joins the reset thread, preventing hangs on failure.
+
+**Tests.** `euhedral-core`: `control_plane::fragment::tests::a_running_worker_resets_itself`.
+
+## Stage counts are unbounded and unknown stage ids are refused by return value (`euhedral-graph`) (2026-11-29)
+
+**What.** `StageId` widens from `StageId(pub u16)` to `StageId(pub usize)`, and `StageGraphSpec::stage` no longer caps a graph at 65,536 stages or panics. `Placement::Fixed` and `LanePool::choose` take `usize` stage indices instead of `u16`. `StageGraphSpec::edge` now returns `Result<&mut Self, GraphError>` and refuses any `from` or `to` id that names no stage in the spec. `StageGraph::start` now returns `Result<QuantumRef, StartError<Q>>` (re-exported at the crate root) and refuses any `ExternalEdge` whose `to_stage` or `from_stage` names no stage, handing `quantum` back inside `StartError`.
+
+**Why.** `StageGraphSpec::stage` panicked on the 65,537th stage (`u16::try_from`), and `StageGraph::start` panicked on an out-of-range `ExternalEdge` (`to_stage` asserted, `from_stage` indexed past the upstream run's stage slice). The stage count belongs to the caller's memory budget, and invalid stage ids are refusals returned as values rather than panics.
+
+**How to use.** Construct `StageId` from `usize` (or use the ids returned by `StageGraphSpec::stage`), handle `Result` from `StageGraphSpec::edge` (`spec.edge(a, b, kind)?`) and `StageGraph::start` (`graph.start(quantum, kill, external)?`), and pass `fn(usize) -> usize` to `Placement::Fixed`.
+
+**Semantics.**
+- `StageGraphSpec::stage` accepts any number of stages a `Vec` can hold and cannot panic on a count limit; memory is the caller's responsibility.
+- `StageGraphSpec::edge` checks both endpoints against the stages already added; on an unknown id it leaves `edges` unchanged and returns `Err(GraphError::UnknownStage(id))`. `StageGraphSpec::validate` and `StageGraph::new` keep the same check.
+- `StageGraph::start` validates every `ExternalEdge`'s `to_stage` against this graph and `from_stage` against the upstream quantum before binding `quantum` or incrementing `live()`. On refusal, every earlier staged external edge's pin is released, the pooled run returns to the pool, nothing starts, and `Err(StartError { quantum, error })` returns the quantum to the caller. After warm-up, valid starts still allocate nothing.
+- Topology construction, path predecessors, cycle reporting, `Placement::Fixed`, external-edge delivery, stage failures and hook panics preserve the full `usize` stage id without narrowing.
+
+**Tests.** `euhedral-graph`: `a_graph_with_more_than_65536_stages_builds_and_runs_to_its_sink` (builds and runs two 65,537-stage quanta with `Placement::Fixed` and an external edge on `StageId(65_536)`), `an_edge_naming_a_missing_stage_is_refused` (refuses out-of-range `from` and `to` on `edge` and `validate`), `start_refuses_an_external_edge_naming_a_missing_stage_and_hands_the_quantum_back` (refuses out-of-range `to_stage` and `from_stage`, rolls back earlier pins, and reuses the pooled run), `wide_stage_ids_survive_cycles_failures_and_hook_panics` (cycles, failures and hooks at `StageId(65_536)`), and `a_fixed_placement_is_a_function_of_the_stage_whichever_thread_asks` (stage index 65,536 in `lanes.rs`).
+
+## Deterministic host-gated span test in `cuda_launch_alloc` (`euhedral-gpu`) (2026-11-29)
+
+**What.** `euhedral-gpu/tests/cuda_launch_alloc.rs` replaces the fixed-cycle `spin` kernel in `warm_launches_updates_and_replays_allocate_nothing_and_a_span_reads_without_waiting` with a host-gated `wait_flag` kernel (added to `euhedral-gpu/tests/kernels/ops.cu` and regenerated in `ops.ptx`) backed by device-mapped pinned host memory (`CU_MEMHOSTALLOC_DEVICEMAP`), and removes its wall-clock pass/fail bounds.
+
+**Why.** The test previously asserted that the first `span_poll` finished within a fixed wall-clock window and that a fixed-cycle spin ran for more than a fixed duration floor. Because a cycle-count loop finishes in less wall-clock time at higher GPU clock frequencies, the duration floor failed intermittently on unchanged product code, and wall-clock bounds violate deterministic testing rules.
+
+**How to use.** No API changes. Run the device test under a GPU grant with `cargo test -p euhedral-gpu --features cuda --test cuda_launch_alloc`.
+
+**Semantics.** The test allocates two cache-line-separated `AtomicU32` flags (`started` and `release`) in device-mapped host memory. After `span_begin`, launching `wait_flag`, and `span_end`, the host waits (under a hang deadline) for `started` to become non-zero, proves `span_poll` returns `Ok(None)` without waiting while the kernel is held, stores `release = 1` (`Release`), polls (under a hang deadline) until `span_poll` returns `Ok(Some(duration))`, asserts `duration > Duration::ZERO`, and confirms a second `span_poll` on the freed span returns an error. A drop guard declared after the stream always sets `release = 1` on panic unwind before the stream drops and synchronizes, and before the mapped host memory is freed. Existing zero-allocation assertions for direct launches, graph updates/replays, and warm graph-cache hits are unchanged.
+
+**Tests.** `euhedral-gpu/tests/cuda_launch_alloc.rs`: `warm_launches_updates_and_replays_allocate_nothing_and_a_span_reads_without_waiting` passes on the GPU without skipping or relying on wall-clock pass/fail bounds.
+
+## Reused `Args` buffers zero alignment padding so equality matches fresh ones (`euhedral-gpu`) (2026-11-29)
+
+**What.** `Args::push` zeroes alignment padding bytes between arguments, `Args::arg` delegates to `Args::push`, `Args::assign` copies only the used storage words, and `Args` implements `Eq`.
+
+**Why.** Reusing an `Args` buffer with `clear()` and `push()` across mixed alignments (for example a `u64`, then `clear()`, then a `u32` and a `u64`) left stale bytes from earlier uses in the alignment gap between arguments. Because `PartialEq` compares the used prefix of the backing storage, a reused `Args` compared unequal to a freshly built one with identical arguments, causing debug replay checks to panic and graph updates to rewrite unchanged kernel nodes.
+
+**How to use.** No API changes. Reuse `Args` buffers via `clear()` and `push()` or `assign()` as before; equality depends only on the argument layouts and values.
+
+**Semantics.** Every alignment padding byte within the used storage prefix is zeroed on append, and `Args::set` writes only within an existing argument slot's bytes. `PartialEq` and `Eq` compare argument layouts and bytes regardless of prior buffer contents, and `Args::assign` copies only the source's used storage words without allocating when the target's capacity is already sufficient.
+
+**Tests.** `euhedral-gpu` unit tests (`args::tests`): `reused_args_with_alignment_padding_compares_equal_to_fresh` and `assign_after_clear_preserves_equality_with_mixed_alignments` (both fail on the previous code), plus `different_argument_values_compare_unequal_after_reuse`.
+
+## Windows handle joins preserve non-87 errors and isolate claims against concurrent `forget` (io) (2026-11-29)
+
+**What.** On Windows, `poll_joins` now retries `join_port` for a held operation whose handle has no recorded route (instead of unconditionally failing with `InvalidInput` "belongs to another completion port"), and `HandleStates` now stores a 62-bit monotonic claim generation (`ClaimToken`) alongside each handle's route state so `JoinClaim` only advances or clears its own `Joining` claim, while `HandleStates::clear` (`forget`) clears only settled routes (`Joined` and `Ring`) and leaves in-flight `Joining` claims to their owners.
+
+**Why.** When a claimer's `associate` failed with a non-87 error (such as `ERROR_INVALID_HANDLE` or `ERROR_NOT_ENOUGH_MEMORY`) and cleared its claim, held operations on the same handle saw no state in `poll_joins` and were mislabeled as `InvalidInput` ("belongs to another completion port"). Separately, a `forget` racing an in-flight join cleared the active `Joining` claim, causing a succeeding `associate` to lose its `Joined` state (so later operations were refused) or allowing a second thread to claim `Joining` concurrently and have its claim corrupted or its `associate` refused with error 87 on our own port.
+
+**How to use.** Nothing to do; submission still never refuses a handle. Operations held behind a failing join now receive the real OS error (or succeed if a transient error clears) in their completion.
+
+**Semantics.**
+- A held operation in `poll_joins` that finds no state (or a stale `Ring` state for a socket) runs `join_port` itself: it launches on `Ready`, stays queued on `Pending`, and ends in its completion with the real OS error (or `InvalidInput` for error 87) on `Refused`.
+- Every winning `HandleStates::claim` returns a fresh `ClaimToken`. `advance` and `clear_token` succeed only when the slot still holds that exact `(token, state)` pair; dropping `JoinClaim` never clears or advances another thread's claim.
+- `HandleStates::clear` clears `Joined` and `Ring` states and leaves `Joining` intact for its claimer. If `JoinClaim::settle` still returns `false`, `join_port` claims `Joined` only when the slot is empty, without disturbing another claim.
+- Each handle slot stores the owner (`handle + 1`) and 64-bit state word separately, so every handle value except `usize::MAX` (`INVALID_HANDLE_VALUE`) fits.
+
+**Tests.** `win::tests`: `a_held_operation_gets_the_real_error_when_the_claimers_associate_fails`, `a_held_operation_succeeds_when_a_transient_associate_error_clears`, `a_forget_during_a_join_does_not_lose_the_joined_state`, and `a_forget_and_competing_submit_during_a_join_do_not_corrupt_either_operation` all fail on the previous code; `a_stale_join_guard_never_clears_or_advances_another_claim` and `join_port_restores_joined_if_claim_was_cleared_before_settling` pin guard token isolation and settle-fallback recovery. `win::handles::tests`: `route_state_discriminants_round_trip` and `a_stale_token_never_advances_or_clears_a_later_claim_and_clear_leaves_joining_intact`.
+
+## The Gitea repo check uses a git-only checkout under the system PATH (build) (2026-11-29)
+
+**What.** The Gitea `check-repo` job replaces `actions/checkout@v4` with a git-only checkout step (`Check out the commit (gitea)`) that runs under `PATH=/usr/bin:/bin` and the job's absolute shell. No step in `check-repo` uses a `uses:` action.
+
+**Why.** `actions/checkout@v4` defaults its `token` input to `${{ github.token }}` and launches `node` by name from the image's `PATH`. Because `/cache` precedes system directories on the image's `PATH` and an earlier pull request job can write to `/cache`, a planted `node` binary would receive the job token and could alter `GITHUB_ENV` or `GITHUB_PATH` for later token-holding steps.
+
+**How to use.** Nothing to do. Every step of `check-repo` runs with `PATH=/usr/bin:/bin` and the absolute shell. Three steps hold `${{ github.token }}` in their environment: the checkout step, the forge fetch step, and the repo check step.
+
+**Semantics.** The checkout step fetches `${{ github.ref }}` shallowly (`--depth 1`) with the token passed as a one-command HTTP header scoped to `${{ github.server_url }}` and `http.followRedirects=false`, writes no credentials to git configuration, fails if `FETCH_HEAD` does not equal `${{ github.sha }}`, and checks out detached `FETCH_HEAD`. A missing server URL or a moved ref fails the job.
+
+**Tests.** `scripts/ci/test_workflow_twins.py` pins the checkout step's environment, exact script, and safety invariants, requires that `check-repo` has no `uses:` step and sets `PATH=/usr/bin:/bin` on every step, pins all three token holders, and tests that adding a `uses:` step or weakening the checkout or environment safety checks fails validation; the new checks fail on the previous workflow.
+
+## The piece size of an `AsyncIo` read and send is the caller's setting (io) (2026-11-26)
+
+**What.** `AsyncIoOptions` gains `read_piece`, `send_piece`, `write_piece` (positional engine and Windows), `attempts_per_poll` and `pieces_per_turn` (positional engine), and `ReadOptions` (non-exhaustive, built with `ReadOptions::with_piece`) with `AsyncIo::read_with` and `read_into_with` sets the piece of one read. `DEFAULT_PIECE` (256 KiB, the value every read, send and cut write used), `DEFAULT_ATTEMPTS_PER_POLL` (64), `DEFAULT_PIECES_PER_TURN` (4) and `MAX_PIECE` are public. `read` and `read_into` use the `AsyncIo`'s `read_piece`.
+
+**Why.** Every read was cut to 256 KiB pieces issued one after another, so a large read of a file opened for direct I/O ran as a serial chain of round trips, each waiting for the one before. The cut is there so that a read the page cache serves (copied inside the submitting call) does not hold a worker; that reason does not hold for a direct file. The size is the user system's to choose, not the crate's.
+
+**How to use.** `AsyncIo::open_with_options(AsyncIoOptions { read_piece: MAX_PIECE, ..Default::default() })` for an `AsyncIo` of direct files, or `io.read_into_with(file, offset, region, ReadOptions::with_piece(MAX_PIECE), then)` for one read among buffered ones. For a direct file keep the piece a multiple of the device's logical block size (4096 is safe). Callers that set nothing behave as before.
+
+**Semantics.** A read or send goes in pieces of at most its size; one piece is one kernel read or send, and a short one is resubmitted for the rest as before. A size of 0 or above `MAX_PIECE`, or a count of 0, is refused where given (`open_with_options`, `read_with`, `read_into_with`), with an `InvalidInput` error naming the value and the limit, and nothing starts. The positional engine's per-visit budget of 64 attempts and its 4 pieces per turn were fixed; they are the defaults of the new settings. Their cost per piece differs by engine, and the option docs say how. All three engines (io_uring, positional, Windows) apply the read and send sizes; io_uring writes are unchanged (not cut below `MAX_PIECE`). Code that builds `AsyncIoOptions` by naming every field needs `..AsyncIoOptions::default()` now.
+
+**Tests.** `euhedral-io` unit tests: a read with a piece issues pieces of that size, a read with `MAX_PIECE` goes whole and lands every byte, the `AsyncIo`'s option sets a plain read's piece, a bad size or count is refused naming it; on the io_uring stand-in, the positional engine and the Windows simulation, a read, a send and (positional, Windows) a write go in pieces of the size given, and the positional per-visit attempts and pieces per turn follow the options. `tests/io_owned.rs`: a direct read through the real ring with `MAX_PIECE` lands every byte.
+
+## The Gitea repo check runs the pin alignment and the vendored-copy check (build) (2026-11-25)
+
+**What.** The Gitea `check-repo` job runs forge's checker with `--pins`, so C5 (pin alignment) and C13 (a vendored copy of a published module is byte for byte that version's archive) run on every pull request. The step fails unless the output has the C5 pass line and a C13 line that compared at least one copy. Every step of the job runs under an absolute shell.
+
+**Why.** Both checks were skipped, so a drifted vendored copy was caught only by the `bazel` job's own script, and a later forge change that dropped either check would have gone unseen.
+
+**How to use.** Nothing to do. The job token reaches the checker as `FORGE_READ_TOKEN`. The checkout step receives the token through the action's default input; the fetch step and this step are the only ones that put it in their environment, and this one has `PATH=/usr/bin:/bin`.
+
+**Semantics.** forge's registry branch is fetched with the token; a failed fetch fails the step. `scripts/ci/check_vendored_module.py` and the `bazel` job are unchanged.
+
+**Tests.** `scripts/ci/test_workflow_twins.py` pins `--pins`, the exact script of the step (fail closed), the job's env and defaults, the token holders, the step's `PATH` and the absolute shell; it fails on the previous workflow.
+
+## euhedral_build is a published version, and a check keeps the vendored copy equal to it (build) (2026-11-24)
+
+**What.** `MODULE.bazel` names `euhedral_build` at the registry version `0.0.0-20261125015307`. `build/module` is that version's source. `scripts/ci/check_vendored_module.py` compares the two, and the Gitea `bazel` job runs it.
+
+**Why.** A published `euhedral_rustee` must name a dependency its consumers can resolve: Bazel ignores the root's path override in a consumer, which then resolves the declared version from the registry. The root keeps the copy because GitHub-hosted jobs cannot reach the registry.
+
+**How to use.** To bump, change the version in `MODULE.bazel`, replace `build/module` with the new archive's tree, and refresh the locks. `python3 scripts/ci/check_vendored_module.py <registry dir>` reports what differs.
+
+**Semantics.** The check reads the version from `MODULE.bazel`, verifies the archive's sha256 against its `source.json`, and fails on any added, missing or changed file. It also fails on any `source.json` key besides `url`, `integrity` and `strip_prefix` (patches, overlay and the like change what Bazel builds) and on a `strip_prefix` other than `euhedral_build`; on a registry `MODULE.bazel` (the file Bazel resolves dependencies from) that differs from `build/module/MODULE.bazel` (read byte for byte, line ends included) in anything but the `version` string of the `module()` call, whose version must equal the pin (or the pin followed by `+` build metadata), or is missing; and on a version that `metadata.json` yanks (the message carries the reason) or does not list. It fails when the registry copy is missing. The generated BUILD files and the platforms are unchanged.
+
+**Tests.** `scripts/ci/test_check_vendored_module.py`: a matching copy passes, as does one whose registry `MODULE.bazel` differs only in the `module()` version; one byte of drift, a tampered archive, an unpublished version, `patches`, `overlay`, an unknown `source.json` key, a changed `strip_prefix`, a registry `MODULE.bazel` with an added dependency or missing, a yanked version, a version absent from `metadata.json`, malformed `metadata.json`, CR line ends and a registry `module()` version other than the pin fail. The workflow twin test knows the Gitea-only step.
+
+## euhedral-hashing's package leaves out the workspace toolchain pin test (build) (2026-11-24)
+
+**What.** `euhedral-hashing/Cargo.toml` excludes `tests/toolchain_pin.rs` from the published crate. The test still runs in the workspace under Cargo and under Bazel.
+
+**Why.** The test reads `mise.toml`, `rust-toolchain.toml` and `MODULE.bazel` from the workspace root, which a packaged copy does not have, so it panicked outside the workspace.
+
+**How to use.** Nothing changes for a developer: `cargo test -p euhedral-hashing --test toolchain_pin` and `bazel test //euhedral-hashing:toolchain_pin_test` run it as before. `cargo package -p euhedral-hashing --list` no longer lists it.
+
+**Semantics.** Only the packaged file list changes. The crate has no `publish = false`, so it stays publishable. The Bazel target and the BUILD file are unchanged.
+
+**Tests.** `cargo package -p euhedral-hashing --list` omits `tests/toolchain_pin.rs` and keeps the other test files; `cargo test -p euhedral-hashing --test toolchain_pin` runs its three tests and passes; `bazel run //:gazelle -- -mode=diff` exits 0 and `bazel test //euhedral-hashing:toolchain_pin_test //:bazel_gen_stale_test` passes.
+
+## The Windows path flags are the repository's, the output base is the machine's (build) (2026-11-24)
+
+**What.** `--experimental_platform_in_output_dir`, `--experimental_override_platform_cpu_name=...=w` and `--compilation_mode=dbg` move from the GitHub Windows job's `user.bazelrc` into the repository's `.bazelrc` as `common:windows` lines. The job writes only `startup --output_base=C:/b`. The design document and the README give the path budget.
+
+**Why.** MSVC's linker opens no path of 260 characters or more; with the four settings the longest path (a doc test's input in `euhedral-data-structures`) is 256. Only the output base is a machine path, so only it belongs in the machine layer; the rest are project flags (with `--platforms` set to the platform the cpu-name override names, so a plain local `bazel test //...` gets the short directory too) a Windows developer should not have to know.
+
+**How to use.** On Windows, set a short output base in `user.bazelrc` (`startup --output_base=C:/b`; the personal layer, until forge's machine layer can set it). Linux and macOS read nothing new.
+
+**Semantics.** The three lines apply only on a Windows host (`--enable_platform_specific_config`). A Windows build with a long output base still fails at link time (`LNK1181`). No source changes.
+
+**Tests.** The workflow twins test pins the job's step and that the three lines are in `.bazelrc` (a deleted line fails only on Windows otherwise); forge's repository check accepts the file.
+
+## RustEE's BUILD files come from the shared generator (build)
+
+**What.** `tools/bazel-gen` (the `euhedral-bazel-gen` workspace member) is gone. `bazel run //:gazelle` and the stale test are forge's shared generator, `@euhedral_build//bazel-gen`, in the vendored `build/module`, configured by the new root `bazel_gen.toml`. The toolchain pin test moved to `euhedral-hashing/tests/toolchain_pin.rs`. The `bazel` CI job has a step "The BUILD files are generated" (`bazel run //:gazelle --config=ci -- -mode=diff`).
+
+**Why.** One generator serves every Rust repo on the forge, so a fix or a new feature there reaches RustEE without a second copy to keep equal, and the Cargo workspace loses a member that only Bazel needed.
+
+**How to use.** Nothing changes for a developer: `bazel run //:gazelle` writes the BUILD files, `-- -mode=diff` checks them, `bazel test //...` runs the stale test, and `CARGO_BAZEL_REPIN=1 bazel mod deps --lockfile_mode=update` refreshes the locks. `cargo run -p euhedral-bazel-gen` no longer exists.
+
+**Semantics.** The generated BUILD files are the same except for the removed package, the root's generated rules (`//:gazelle`, `//:bazel_gen_stale_test`, `bazel_gen.toml` in `workspace_sources`), the pin test's target in `euhedral-hashing`, and `CARGO_BIN_EXE_*` data for the benchmarks' smoke test (the shared generator gives an integration test its package's binaries). The stale test runs under Bazel only; a BUILD file added by hand outside the files the BUILD files gather is found by the diff-mode CI step. `Cargo.lock` and `cargo-bazel-lock.json` lose the generator's package. The Cargo build and every crate's dependencies and features are unchanged.
+
+**Tests.** Each check of the old stale test fails on a changed manifest, a crate in only one of the two locks, a stray BUILD file (diff mode) and a differing toolchain pin (`mise.toml` or `rust-toolchain.toml`); `scripts/ci` tests pin the new CI step in both workflow files and no longer name a generator crate.
+
+## The crate lock docs and checks say what is enforced (build) (2026-11-24)
+
+**What.** `MODULE.bazel`, `.bazelrc` and `docs/design/bazel.md` no longer say a stale `cargo-bazel-lock.json` fails every Bazel command: with `lockfile` set, rules_rust treats the `crate` extension as reproducible and leaves it out of `MODULE.bazel.lock`, so a local Bazel build does not notice a stale crate lock. bazel-gen's stale test now compares every `Cargo.lock` package that is not a workspace member with the crates of `cargo-bazel-lock.json` (it compared registry packages only, so a git, sparse or out-of-workspace path dependency could never match). The CI step "The crate lock is current" also compares `Cargo.lock`, which a repin can rewrite. The consumer section says rules_rust takes the Rust toolchain from the root module only; stale text about SHA-256 and the lock check is fixed.
+
+**Why.** A stated guarantee that nothing enforces misleads: the checks that hold are the CI step (feature and requirement changes included) and the stale test (packages and versions only).
+
+**How to use.** Nothing changes for a developer: after `cargo update` or an edit of a `Cargo.toml` or `MODULE.bazel`, run `CARGO_BAZEL_REPIN=1 bazel mod deps --lockfile_mode=update` and commit the locks (and `Cargo.lock` if the repin changed it).
+
+**Semantics.** The stale test's failure message is unchanged; it now names any non-member package either lock lacks. The CI step fails when the repin changes `Cargo.lock` as well as the two lock files. No library source changes.
+
+**Tests.** `a_git_sparse_or_path_package_is_compared_like_a_registry_one` in `tools/bazel-gen` (fails on the registry-only filter); the workflow twins test pins the step text in both workflow files.
+
+## Two threads' first operations on one Windows handle both succeed (`euhedral-io`) (2026-11-24)
+
+**What.** On Windows, two threads that make the first operation on one handle at the same time no longer refuse one of them with "the handle already belongs to another completion port". The engine records a handle's route (joining the port, on the port, or served by a ring) with one compare-and-set before it makes the system call, and the first claim decides for every thread. A thread that meets a join still in flight cannot tell a handle that is ours from another port's (the OS refuses both with the same error), and does not wait: its operation is accepted and held, and the next poll launches it once the join succeeded, or ends it with the refusal if the handle belongs to another port. A file for which one thread took a ring route and another, with no ring, was about to join the port is likewise decided once: the thread without a ring has its operation taken and ended with the ring-served error.
+
+**Why.** The engine called `associate` and recorded the handle after it returned. A second thread whose own call was refused (the handle was ours by then) looked the handle up before the first had recorded it, and failed a correct operation (seen in CI on a runner that served the file through the port). The route check of a file had the same gap between the ring decision and its record.
+
+**How to use.** Submit never refuses a handle on Windows. A handle of another port (the claimer's `associate` answers 87), a ring-served file used by a thread with no ring, and a handle the engine cannot hold are all taken like any operation and end in their completion with the error (`InvalidInput`, the ring-served error, "too many handles"), through the failed-operations path of the next poll. A first operation on a handle that another thread is joining may end a poll later than usual. Submit returns an error only for what it cannot take (a handle that would block or skip the port, a full operation table). Code that matched on a submit-time `InvalidInput` for these handles reads the completion instead.
+
+**Semantics.**
+- Exactly one thread calls `associate` for a handle; a refusal or an error removes its claim, so no mark is left behind.
+- A refusal ends the operation in its completion once, whether it was decided by this thread's call, by another thread's, or at once.
+- An operation held for a join is launched on the first poll after the join succeeded, or ended once with `InvalidInput` if it was refused; a cancel or a time limit meanwhile ends it as for any operation that is being issued.
+- `forget` clears the handle's route, as before.
+
+**Tests.** `win::tests`: `a_second_first_operation_during_a_join_is_held_until_it_ends_and_then_runs` and `a_file_one_thread_joins_while_another_makes_its_ring_goes_to_the_port_for_both` fail on the old code; `a_handle_that_belongs_to_another_port_is_taken_and_ends_with_the_refusal`, `a_file_a_ring_serves_is_taken_by_the_port_route_and_ends_with_the_refusal` and `a_handle_the_set_cannot_hold_is_taken_and_ends_with_an_error` fail on the old code (submit refused); `a_handle_on_another_port_is_refused_to_both_threads_and_leaves_no_claim` and `a_thread_without_a_ring_never_joins_a_file_a_ring_serves` pin the refusals in the race. `win::handles::tests`: one claimer wins of racing threads.
+
+## Another Bazel module can depend on RustEE (build) (2026-11-24)
+
+**What.** `crate.from_cargo` sets `lockfile = "//:cargo-bazel-lock.json"` and the file is committed, so a module that depends on `euhedral_rustee` resolves (Bazel refused a non-root crate_universe repository without a lock). `cargo-bazel-lock.json` has the same `eol=lf` entry as `MODULE.bazel.lock`. The stale test's check of `MODULE.bazel.lock`'s manifest digests (which the lock no longer records) is replaced by a comparison of `Cargo.lock`'s registry packages with the crates of `cargo-bazel-lock.json`, and the `bazel` CI job repins a copy of the tree and fails when either lock changes.
+
+**Why.** crate_universe's digest does not cover `Cargo.lock` or a manifest's contents (checked on rules_rust 0.75.0), so a `cargo update` without a repin would otherwise build the old crate versions without a word.
+
+**How to use.** After `cargo update`, or an edit of a `Cargo.toml` or `MODULE.bazel`, run `CARGO_BAZEL_REPIN=1 bazel mod deps --lockfile_mode=update` and commit `cargo-bazel-lock.json` and `MODULE.bazel.lock`. A consumer declares its own `euhedral_build` override and has a root `BUILD.bazel`; the target is `@euhedral_rustee//euhedral-core:euhedral_core` (docs/design/bazel.md, "Using RustEE from another Bazel module").
+
+**Semantics.** No library code, `Cargo.toml` or `Cargo.lock` changed. The repin is deterministic.
+
+**Tests.** `the_lock_check_names_a_package_only_one_lock_has` (a planted version mismatch) and `the_crate_lock_matches_cargo_lock` in `tools/bazel-gen`; with `cargo update -p cfg-if --precise 1.0.4` the second fails naming both versions.
+
+## The net stop test makes a connection whose server half the kernel lost say so (`euhedral-net`, test) (2026-11-24)
+
+**What.** `a_stopped_server_refuses_new_connections_while_a_request_drains` sends one byte (`G`, the start of a request) on each connection that got in after the stop before it reads it, connects in batches of at most 32, and reads every connection of a batch to its end (closed, reset or aborted) before it starts the next, until a connect is refused. Its failure message names the server's `accepted` and `open` counts, whether a refusal was seen, and the connection's addresses. The server is unchanged.
+
+**Why.** The test failed about once in 200 runs of the whole `server` test binary on a loaded machine (and once under `bazel test //...`): a connection that got in before the listener closed was neither closed nor reset within 20 s. A run caught with the kernel's socket table at the failure showed the client's socket established and no socket at all on the server's side for that pair of ports: not held by the process, not in the accept queue, not a pending handshake. The server had accepted only the connection with the request in flight. So the kernel lost the server half of a handshake it was completing as the listener closed, sent the client nothing, and a client that sends nothing never learns. The server never had that connection and cannot close it. The same happens at a full listen backlog (128 for a standard-library `TcpListener`), where Linux drops the last ACK of a handshake the client saw complete (`tcp_abort_on_overflow` is 0): a scratch run with backlog 8 and 32 concurrent connects left one client in that state after the close. A byte sent on such a connection is answered with a reset, since no socket owns its ports; on a connection the server holds it is the start of a request, which the stop must close as it closes an idle connection, so a server that kept either open still fails the test.
+
+**How to use.** Nothing changes for callers. A client of a stopping server that sends nothing may not learn that a connection racing the close is gone; that is the kernel's behaviour, not the server's.
+
+**Semantics.**
+- A connection the server accepted before or after the stop is closed by it at once (it carries no request).
+- A connection in the backlog when the listener closes is reset by the kernel.
+- A handshake the kernel was completing as the listener closed (or dropped at a full backlog) has no server socket; its client hears of it only when it sends.
+
+**Tests.** The test itself. It cannot fail on the old code on demand: the loss needs the client's last ACK to meet the listener's close. Counted runs of the whole binary: old test 1 failure in 200; the batches alone 1 in 200 (the case above); with the byte, no failure in about 420 runs (stopped there).
+
+## The Bazel generator sees harness in a multi-line target array, skips every `target/` and names an unreadable directory (build) (2026-11-24)
+
+**What.** `euhedral-bazel-gen` refuses a `harness` key inside a target array written over several lines (`test = [\n { name = "t", harness = false },\n]`), as it already did on one line. The disk walk for stray BUILD files skips every directory called `target`, not only the root one, and its error for an unreadable directory names the directory. `scripts/ci/affected.py` treats a BUILD or BUILD.bazel file under `docs/` as a BUILD file outside every member (everything), not as documentation.
+
+**Why.** A multi-line inline target array lost `harness = false` silently, a member's `target/` (from a Cargo run inside it) was walked as packages, and a BUILD file under `docs/` was routed as documentation and so never checked.
+
+**How to use.** Nothing to do. An unreadable directory still stops the walk: skipping it could hide a BUILD file the generator should own; fix its permissions or list it in `.bazelignore`.
+
+**Semantics.**
+- Any `harness` key inside a `bin`, `test`, `bench` or `example` array value is refused, on one line or several.
+- A directory named `target` at any depth is not walked.
+- A BUILD file anywhere that no member owns runs every crate's checks.
+
+**Tests.** `scripts/ci/test_affected.py::test_a_build_file_under_docs_is_not_documentation`; `model.rs` `only_a_target_tables_harness_key_is_refused` (multi-line case); `tests/stale.rs` `the_disk_walk_skips_a_members_target_directory` and `the_disk_walk_names_a_directory_it_cannot_list` (the unreadable-directory test skips itself as root). The first three fail on the old code.
+
+## Net `Post` frames are unordered (2026-11-24)
+
+**What.** The frame an I/O end or a timer hands the lattice for an event of a connection or the listener (`Post`) is unordered and carries a routing hash of its own, as the station's key already did. It had an ordered header with id 0.
+
+**Why.** Every `Post` of every server and connection rode one ordered chain, so the I/O ends and timer events of unrelated connections queued behind each other. The events are independent: running a `Post` only pushes into the owner's inbox, and the key runs them one at a time in push order.
+
+**How to use.** Nothing changes for callers.
+
+**Semantics.**
+- The routing hash mixes the owner's address and the station's push counter (the one the key uses), so frames of one owner and of different owners spread over the workers.
+- A `Post` dropped without having run still delivers its event.
+
+**Tests.** `station::tests::posts_are_unordered_and_routed_by_hashes_of_their_own` (fails on the old code: the header was ordered and the hashes equal).
+
+## The listener stops re-arming its retry when the caller completed the timers early (`euhedral-net`) (2026-11-24)
+
+**What.** When an accept fails and the server's `timers` were completed before the server was stopped, the listener no longer schedules the retry: it treats the accept as ended. The retry frame the timers cancel still posts its event (a frame dropped unrun delivers it, as for every operation's frame); that event no longer arms anything.
+
+**Why.** Completing `timers` early is a misuse, but it made the retry frame cancel at once, post `Retry`, fail the accept again and schedule another retry, and the listener's key, which runs events until its inbox is empty, never returned: a worker spun.
+
+**How to use.** Complete `timers` only after the server is stopped. A server whose timers are complete while it runs begins its stop at the next failed accept: the listener closes, its stop completes, a later stop is reported at once, and no later event arms an accept.
+
+**Semantics.**
+- `accept_failed` counts the error and, when the timers are complete, begins the stop (as a lost lattice does) instead of setting `retrying` or posting a frame.
+- The dropped-frame delivery of the I/O operations' frames is unchanged.
+
+**Tests.** `timers_completed_early_end_the_listener_at_a_failed_accept` (`euhedral-net/src/server.rs`; on the old code it fails in release with "the listener kept re-arming the retry", and in debug at the `debug_assert` in `Completions` (`euhedral-graph/src/completions.rs`) that refuses a completion registered after `complete`; it also fails there without a Stop, as the listener is left unfinished). The hand-driven server tests now fail with "the accept's frame was never handed out" instead of spinning.
+
+## Device tests run under Bazel and fail when they skip (build) (2026-11-24)
+
+**What.** `bazel test --config=gpu //...` runs every `gpu`-tagged target against the card. `--config=gpu` selects only the `gpu` targets, passes `EUHEDRAL_NVRTC`, `CUDA_HOME`, `CUDA_PATH` and `LD_LIBRARY_PATH` through, sets `EUHEDRAL_DEVICE_REQUIRED=1` and passes `--nocapture` to the tests. Both `skip` helpers (`euhedral-gpu/tests/common/skip.rs`, `euhedral-memory/tests/cuda.rs`) panic when `EUHEDRAL_DEVICE_REQUIRED` is set. Four silent early exits in `euhedral-gpu/tests/cuda.rs` now say they skipped: a driver older than 13.1 in `missing_kernels_are_not_found` and `arguments_that_do_not_fit_are_refused_before_launch`, and both halves of `axpb_from_source_and_from_ptx_match_the_cpu_bit_for_bit` (NVRTC missing, driver older than 13.1).
+
+**Why.** A device test that finds no driver, card or NVRTC returned early and reported `ok`, so a Bazel run on a machine without them proved nothing. Cargo's device job catches this by reading the output (`scripts/ci/device_check.py`, unchanged); Bazel has no such reader, so the test itself fails.
+
+**How to use.** Run `system-run --gpu shared:8 --mem 16G -- bazel test --config=gpu //...`. The `gpu` targets are also tagged `external`, so no run is served from the cache. Without `EUHEDRAL_DEVICE_REQUIRED` (Cargo, a plain `cargo test`) a skip prints `DEVICE-TEST-SKIPPED:` and returns as before.
+
+**Semantics.**
+- `skip` (no driver, card, NVRTC or kernel) prints its line and then panics when `EUHEDRAL_DEVICE_REQUIRED` is set.
+- `skip_hardware` (the card or driver lacks the feature under test) prints `DEVICE-TEST-SKIPPED-HARDWARE:` and returns, set or not.
+- The Linux sandbox exposes the card, so the `gpu` targets need no `no-sandbox` tag.
+
+**Tests.** `euhedral-gpu/tests/skip_helpers.rs`: `a_skip_prints_its_line_and_returns_when_a_device_is_not_required` and `a_skip_fails_the_test_when_a_device_is_required` (a child process calls `skip`; the second fails on the old helper, which returned).
+
+## The server's stop is reported after its operations' frames are handed out (`euhedral-net`) (2026-11-24)
+
+**What.** The continuations of the server's accept, and of a connection's recv and send, no longer post the end of the operation to the listener or the connection themselves. Each returns a frame that posts it when the lattice runs the frame.
+
+**Why.** `AsyncIo::pending` drops when a continuation's frame is handed out, not when the continuation runs. The old continuations posted from inside the reap, so the listener could hear that the last operation had ended and report the stop while that frame was still to be handed out: `pending` was then 1 after the stop was reported.
+
+**How to use.** Nothing changes for a caller whose lattice runs the `AsyncIo`. When the stop is reported, `AsyncIo::pending` counts none of the server's operations, so the `AsyncIo` can be dropped after it. An owner now hears an operation's end only when the frame the `AsyncIo` hands out for it runs, so a caller that drives the `AsyncIo` by hand or from another lattice must run (or drop) the frames it pulls.
+
+**Semantics.**
+- An operation's end is an event of its owner only after its frame was handed out and run; stop, drain and listener close are otherwise as before.
+- The events of an owner reach it in the order the frames run, which is the order the lattice gives them.
+- A frame dropped without having run (a lattice that discarded it) posts its event as it is dropped, so the end of an operation is never lost.
+
+**Tests.** In `server.rs`: `the_accepts_end_reaches_the_listener_when_its_frame_runs` (the listener driven by hand: the reaped continuation posts nothing, and the end of the accept is heard when its frame runs) and `a_dropped_frame_still_delivers_the_accepts_end` (the frame dropped: the stop is still reported).
+
+## The generated BUILD files (build) (2026-11-24)
+
+**What.** `tools/bazel-gen` now generates every member's `BUILD.bazel` and the root's from the Cargo manifests, and `bazel build //...` and `bazel test //...` build and test every crate on Linux. `bazel run //:gazelle` writes the files (`-- -mode=diff` checks them); `cargo run -p euhedral-bazel-gen` does the same without Bazel. The root `BUILD.bazel` exports `Cargo.toml`, `Cargo.lock`, `MODULE.bazel`, `MODULE.bazel.lock`, `mise.toml` and `rust-toolchain.toml`, and every root file a test names in its `data` (the audit `hot_fix_ratchet` reads), aliases `//:gazelle` and gathers `//:workspace_sources`. `[package.metadata.bazel]` in four manifests gives the tests that read the workspace (`hot_fix_ratchet`, `layering`, the generator's own) their files, and the lattice tests (`credit_graph`, `lane_source_lattice`, `lane_source_liveness`) a `cpu:4` tag.
+
+**Why.** Bazel caches test results across runs and machines; generating its files from Cargo's keeps one source of truth, and the stale test catches a manifest or target change committed without regenerating.
+
+**How to use.** After changing a manifest or adding, removing or renaming a target, run `bazel run //:gazelle` and commit the BUILD files; after editing a `Cargo.toml` or `Cargo.lock`, also `bazel mod deps --lockfile_mode=update`. Device tests are tagged `gpu` and `external` and run only with `--config=gpu`.
+
+**Semantics.**
+- Three feature worlds: production (each crate's defaults, no dev-dependencies), testing (`cargo test --workspace`'s features) and cuda testing (testing plus `cuda` on `euhedral-memory` and `euhedral-gpu`). Only `euhedral-graph`, `euhedral-gpu`, `euhedral-memory` and `euhedral-net` have a testing library of their own, and `euhedral-memory` and `euhedral-gpu` a cuda one; the others are aliases.
+- Every test that links `euhedral-memory` with `cuda` is tagged `gpu` and `external`; the generator refuses to write when no `euhedral-memory` declares it, when the testing world resolves it, and when a manifest uses a form it does not model (the generator's README lists them).
+- Cargo, its features and CI are unchanged; no library code changed. The generator adds no dependency.
+
+**Tests.** The generator's unit tests (feature worlds, tags, refusals, stale comparison, lock check, Windows paths) each fail on a planted fault. `tools/bazel-gen/tests/stale.rs` fails when a BUILD file is stale, when one on disk is not the generator's, or when `MODULE.bazel.lock` does not record the current manifests; `scripts/ci/affected.py` runs it for a change to any member's BUILD file. Bazel lists the same tests as Cargo, name by name: 2295 in 100 test binaries and 39 doctests in the testing world, 376 in the 42 cuda-world binaries of `euhedral-gpu` and `euhedral-memory`.
+
+## The Bazel skeleton (build) (2026-11-24)
+
+**What.** `MODULE.bazel` (rules_rust, platforms and skylib at the shared version table, the toolchain at 1.99.1, `crate_universe` over the workspace's `Cargo.toml` and `Cargo.lock` for the Linux and Windows triples), `MODULE.bazel.lock`, `.bazelversion`, `.bazelrc`, `.bazelignore`, a root `BUILD.bazel`, `.gitattributes` (LF for the Bazel files and the Cargo manifests) and a copy of the shared `euhedral_build` module under `build/module`. `bazel query @crates//...` lists the third-party crates. No crate has a `BUILD.bazel` yet, and no CI job runs Bazel.
+
+**Why.** The step before the generated BUILD files: the dependency graph resolves and is locked, so the next step only adds targets.
+
+**How to use.** After editing `MODULE.bazel`, a `Cargo.toml` or `Cargo.lock`, run `bazel mod deps --lockfile_mode=update` and commit `MODULE.bazel.lock`. Cargo is unchanged and stays the owner of the lock.
+
+**Semantics.** No library code and no Cargo file changed. `scripts/ci/affected.py` treats the root Bazel files as root build files (the full Cargo run and every Miri shard), and a change to any member's `Cargo.toml`, `src/`, `tests/`, `examples/`, `benches/` or `build.rs` also affects `euhedral-bazel-gen`, whose later check reads those files.
+
+**Tests.** `tools/bazel-gen/tests/toolchain_pin.rs` now compares the two toolchain lines of `MODULE.bazel` with `rust-toolchain.toml`; `scripts/ci/test_affected.py` covers the new rules.
+
+## The server closes its listener at stop (`euhedral-net`) (2026-11-23)
+
+**What.** `ServerHandle::stop` closes the listening socket as soon as the cancelled accept has ended, not when the last connection has ended.
+
+**Why.** A client that connected after the stop was completed by the kernel into the backlog and then waited, unanswered, for as long as other connections drained. Draining means no new work is taken.
+
+**How to use.** Nothing changes for callers. After `stop`, the listening socket is closed and a new connect is refused.
+
+**Semantics.**
+- A socket the in-flight accept returns after the stop began is dropped; the peer sees it close.
+- Open connections are served and drained as before; the stop frame is still offered when the last one has ended.
+
+**Tests.** `a_stopped_server_refuses_new_connections_while_a_request_drains` (a request held in the handler, a stop, connects refused, the held request answered and closed).
+
+## The production build is lint-clean (CI) (2026-11-24)
+
+**What.** `euhedral-gpu` built with neither `fake` nor `cuda` had 15 dead-code findings (backend-only items: the lane submit macro and `Retired` import, `check_pitched`, `over_shared_limit`, `RawStream::new`, `GraphHold::add_frozen`/`add_value`, `freeze`, the span book, the tensor map `code` methods). They are now behind `cfg(any(feature = "fake", feature = "cuda"))` (the span book, `freeze` and the hold methods also stay for `cfg(test)`, which exercises them). The clippy job of both workflows gains `cargo clippy --workspace --lib -- -D warnings`.
+
+**Why.** A build with no dev features is what a Bazel build compiles, and Bazel never fails on a warning; this step keeps that build clean.
+
+**How to use.** Run `cargo clippy --workspace --lib -- -D warnings` before pushing. Gate an item only a backend uses the same way.
+
+**Semantics.** Attributes only: no item changed meaning, and no feature's contents changed.
+
+**Tests.** The new step fails on the old tree (15 errors in `euhedral-gpu`) and passes now; the existing clippy and test steps cover every feature combination.
+
+## The Rust toolchain is pinned in `rust-toolchain.toml` (build) (2026-11-24)
+
+**What.** `rust-toolchain.toml` names the toolchain `mise.toml` already pins (1.99.1, profile default). A new workspace member, `tools/bazel-gen` (`euhedral-bazel-gen`, not published), holds a test that compares the two pins.
+
+**Why.** Plain `cargo` outside `mise` now picks the same compiler, and the Bazel build that follows needs one pin file it can read.
+
+**How to use.** Change the version in both files together; the test names the one that differs.
+
+**Semantics.** No library code changed. Miri and the other jobs that set `RUSTUP_TOOLCHAIN` keep their own toolchain.
+
+**Tests.** `tools/bazel-gen/tests/toolchain_pin.rs`.
+
+## The GitLab pipeline is removed (CI) (2026-11-20)
+
+**What.** `.gitlab-ci.yml`, its generator `scripts/ci/gitlab_pipeline.py` and that script's test are gone. CI is the Gitea workflow (`.gitea/workflows/ci.yml`) and its twin, the GitHub workflow (`.github/workflows/ci.yml`); the `Test the scripts` step of both no longer runs the removed test. The README's merge request section is now about pull requests.
+
+**Why.** The repository moved from GitLab to Gitea, and the GitLab pipeline checked nothing the two workflows do not.
+
+**How to use.** Require `ci / ci-ok (pull_request)` on Gitea. Bring a branch up to date with `git fetch gitea && git merge gitea/main`.
+
+**Semantics.** No job's behaviour changed: the `changes` job only stops running the removed test.
+
+**Tests.** `scripts/ci/test_workflow_twins.py` still pins the two workflows together.
 
 ## The Windows engine takes no lock (`euhedral-io`) (2026-11-19)
 

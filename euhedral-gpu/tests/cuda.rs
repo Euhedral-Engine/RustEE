@@ -9,6 +9,8 @@
     reason = "the test thread is not a lattice worker: it polls and sleeps, and test fixtures use files"
 )]
 
+#[path = "common/scratch.rs"]
+mod scratch;
 #[path = "common/skip.rs"]
 mod skip;
 
@@ -455,7 +457,7 @@ mod modules {
 
     /// A fresh cache directory under the build's temporary directory.
     fn cache_dir(name: &str) -> PathBuf {
-        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        let dir = scratch::test_scratch_dir(|| PathBuf::from(env!("CARGO_TARGET_TMPDIR")))
             .join(format!("{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
@@ -492,6 +494,7 @@ mod modules {
     fn missing_kernels_are_not_found() {
         let Some(gpu) = gpu() else { return };
         if gpu.driver_version() < 13010 {
+            skip::skip_hardware(format_args!("driver older than 13.1: skipped"));
             return;
         }
         let module = CudaModule::from_image(&gpu, OPS_PTX).unwrap();
@@ -569,9 +572,15 @@ mod launches {
         let mut modules = Vec::new();
         if Nvrtc::shared(None).is_ok() {
             modules.push(CudaModule::from_source(&gpu, OPS, &CompileOptions::default()).unwrap());
+        } else {
+            skip::skip(format_args!("no NVRTC: the source half is skipped"));
         }
         if gpu.driver_version() >= 13010 {
             modules.push(CudaModule::from_image(&gpu, OPS_PTX).unwrap());
+        } else {
+            skip::skip_hardware(format_args!(
+                "driver older than 13.1: the image half is skipped"
+            ));
         }
         if modules.is_empty() {
             skip::skip(format_args!("neither NVRTC nor a 13.1 driver: skipped"));
@@ -725,6 +734,7 @@ extern "C" __global__ void report(unsigned* out) {
     fn arguments_that_do_not_fit_are_refused_before_launch() {
         let Some(gpu) = gpu() else { return };
         if gpu.driver_version() < 13010 {
+            skip::skip_hardware(format_args!("driver older than 13.1: skipped"));
             return;
         }
         let module = CudaModule::from_image(&gpu, OPS_PTX).unwrap();

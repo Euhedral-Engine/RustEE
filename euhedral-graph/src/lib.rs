@@ -68,7 +68,7 @@ pub use sequencer::{Entry, Progress, Sequencer, Slot, Ticket};
 pub use stage_graph::{
     DEFAULT_RETRY_BACKSTOP, EdgeKind, ExternalEdge, Gate, GateRef, GraphError, GraphRuntime,
     QuantumOutcome, QuantumRef, RetryCounts, Stage, StageCx, StageError, StageGraph,
-    StageGraphSpec, StageId, StageSpec, Submitted,
+    StageGraphSpec, StageId, StageSpec, StartError, Submitted,
 };
 
 /// Compiles and runs the examples in the crate README as doctests.

@@ -14,8 +14,11 @@
 //!   with 8 workers), a dozen times that.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::hint::black_box;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use euhedral_core::frames::{Frame, FrameError};
 use euhedral_core::generics::{FrameSink, LatticeSource};
@@ -135,12 +138,38 @@ const WORKERS: usize = 8;
 const BATCH: u64 = 32;
 const WARM_UP: u64 = 100;
 const MEASURED: u64 = 400;
+/// Maximum heap allocations a single `GraphFrame` makes over its lifetime in this graph:
+/// the boxed frame, its `Arc<HostBack>` slot, and its `inputs` and `waits` marker lists.
+const ALLOCS_PER_FRAME: usize = 4;
+/// Maximum frames a single quantum of this 4-stage, 4-lane diamond can have out at once:
+/// 4 stages, 4 lane boundaries, and 1 retirement.
+const MAX_FRAMES_PER_QUANTUM: usize = 9;
+/// Generous hang guard for threaded waits; names what never happened if exceeded.
+const WORKER_DEADLINE: Duration = Duration::from_secs(60);
+
+struct StopOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+struct PanicFlagOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for PanicFlagOnDrop<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+}
 
 #[test]
 #[allow(clippy::disallowed_methods)] // The test's own threads run frames, as lattice workers do.
 fn quanta_run_by_8_workers_allocate_nothing_after_warm_up() {
     let probe = ALLOCATIONS.load(Ordering::Relaxed);
-    drop(std::hint::black_box(Box::new(7u64)));
+    drop(black_box(Box::new(7u64)));
     assert!(
         ALLOCATIONS.load(Ordering::Relaxed) > probe,
         "the counting allocator is live"
@@ -175,9 +204,13 @@ fn quanta_run_by_8_workers_allocate_nothing_after_warm_up() {
         });
     }
     spec.edge(StageId(0), StageId(1), EdgeKind::Submission)
+        .unwrap()
         .edge(StageId(0), StageId(2), EdgeKind::Submission)
+        .unwrap()
         .edge(StageId(1), StageId(3), EdgeKind::Submission)
-        .edge(StageId(2), StageId(3), EdgeKind::Submission);
+        .unwrap()
+        .edge(StageId(2), StageId(3), EdgeKind::Submission)
+        .unwrap();
     let retired = Arc::new(AtomicU64::new(0));
     let counted = retired.clone();
     let stages: Vec<Arc<dyn Stage<u64>>> = (0..4)
@@ -210,7 +243,9 @@ fn quanta_run_by_8_workers_allocate_nothing_after_warm_up() {
     // The first quantum, cold, run to the end by this thread: everything one quantum can cost, with the one-time
     // allocations of the process besides.
     let cold_before = ALLOCATIONS.load(Ordering::Relaxed);
-    let _ = graph.start(started, kill.clone(), None::<ExternalEdge>);
+    let _ = graph
+        .start(started, kill.clone(), None::<ExternalEdge>)
+        .expect("start succeeds");
     started += 1;
     drive_until_idle(&frames, &completions, &hands, &retired, started);
     let cold = ALLOCATIONS.load(Ordering::Relaxed) - cold_before;
@@ -219,7 +254,9 @@ fn quanta_run_by_8_workers_allocate_nothing_after_warm_up() {
     // One thread, the same order every round: after warm-up a quantum allocates nothing.
     let mut one_thread_batch = |count: u64| {
         for _ in 0..count {
-            let _ = graph.start(started, kill.clone(), None::<ExternalEdge>);
+            let _ = graph
+                .start(started, kill.clone(), None::<ExternalEdge>)
+                .expect("start succeeds");
             started += 1;
         }
         drive_until_idle(&frames, &completions, &hands, &retired, started);
@@ -240,48 +277,76 @@ fn quanta_run_by_8_workers_allocate_nothing_after_warm_up() {
     );
 
     // 8 workers.
-    let done = Arc::new(AtomicBool::new(false));
-    let workers: Vec<_> = (0..WORKERS)
-        .map(|_| {
-            let (frames, completions, hands, done) = (
-                frames.clone(),
-                completions.clone(),
-                hands.clone(),
-                done.clone(),
-            );
-            std::thread::spawn(move || {
+    let done = AtomicBool::new(false);
+    let ready = AtomicUsize::new(0);
+    let worker_panicked = AtomicBool::new(false);
+    let deadline = Instant::now() + WORKER_DEADLINE;
+    let allocated = thread::scope(|scope| {
+        let _stop = StopOnDrop(&done);
+        for _ in 0..WORKERS {
+            let frames = frames.clone();
+            let completions = completions.clone();
+            let hands = &hands;
+            let done = &done;
+            let ready = &ready;
+            let worker_panicked = &worker_panicked;
+            scope.spawn(move || {
+                let _panic_flag = PanicFlagOnDrop(worker_panicked);
+                ready.fetch_add(1, Ordering::Release);
                 while !done.load(Ordering::Acquire) {
-                    if !step(&frames, &completions, &hands) {
-                        std::thread::yield_now();
+                    if !step(&frames, &completions, hands) {
+                        thread::yield_now();
                     }
                 }
-            })
-        })
-        .collect();
-    let mut batch = |count: u64| {
-        for _ in 0..count {
-            let _ = graph.start(started, kill.clone(), None::<ExternalEdge>);
-            started += 1;
+            });
         }
-        while retired.load(Ordering::Acquire) < started {
-            std::thread::yield_now();
+        while ready.load(Ordering::Acquire) < WORKERS {
+            assert!(
+                !worker_panicked.load(Ordering::Acquire),
+                "a worker panicked before starting"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {WORKERS} workers to start ({} ready)",
+                ready.load(Ordering::Acquire)
+            );
+            thread::yield_now();
         }
-    };
-    let before = ALLOCATIONS.load(Ordering::Relaxed);
-    for _ in 0..WARM_UP + MEASURED {
-        batch(BATCH);
-    }
-    let allocated = ALLOCATIONS.load(Ordering::Relaxed) - before;
-    done.store(true, Ordering::Release);
-    for worker in workers {
-        worker.join().unwrap();
-    }
+        let mut batch = |count: u64| {
+            for _ in 0..count {
+                let _ = graph
+                    .start(started, kill.clone(), None::<ExternalEdge>)
+                    .expect("start succeeds");
+                started += 1;
+            }
+            while retired.load(Ordering::Acquire) < started {
+                assert!(
+                    !worker_panicked.load(Ordering::Acquire),
+                    "a worker panicked while driving quanta ({}/{} retired)",
+                    retired.load(Ordering::Acquire),
+                    started
+                );
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for quanta to retire ({}/{} retired)",
+                    retired.load(Ordering::Acquire),
+                    started
+                );
+                thread::yield_now();
+            }
+        };
+        let before = ALLOCATIONS.load(Ordering::Relaxed);
+        for _ in 0..WARM_UP + MEASURED {
+            batch(BATCH);
+        }
+        ALLOCATIONS.load(Ordering::Relaxed) - before
+    });
     assert_eq!(graph.live(), 0);
     // At most `BATCH` quanta are started and not retired, and each of the `WORKERS` workers may still hold one frame
-    // (and the run it concludes) of a quantum that retired. A quantum has at most 9 frames out at once (4 stages, a
-    // boundary for each of 4 lanes, one retirement), so it costs at most what the cold quantum did with 9 frames of 3
-    // allocations each (the frame and the two marker lists it grows on first use) besides.
-    let per_quantum = cold + 3 * 9;
+    // (and the run it concludes) of a quantum that retired. A quantum has at most `MAX_FRAMES_PER_QUANTUM` frames out
+    // at once (4 stages, a boundary for each of 4 lanes, one retirement), each costing at most `ALLOCS_PER_FRAME`
+    // allocations, so it costs at most what the cold quantum did plus those frames besides.
+    let per_quantum = cold + ALLOCS_PER_FRAME * MAX_FRAMES_PER_QUANTUM;
     let bound = (BATCH as usize + WORKERS) * per_quantum;
     assert!(
         allocated <= bound,
@@ -317,5 +382,7 @@ fn drive_until_idle(
         } else {
             idle + 1
         };
+        steps += 1;
+        assert!(steps < 100_000, "trailing frames drain after retirement");
     }
 }

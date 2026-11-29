@@ -6,8 +6,14 @@ The two files are twins: for the jobs both have, the steps that are not forge-on
 order. A forge-only step has a name that ends in `(gitea)` or `(github)`; a step that `uses` an action may differ, since
 the actions differ (checkout, caches, artifacts). The `ci-ok` needs list may differ. Everything else a job promises
 (which jobs a change runs, the leases, the device job, the one place a secret is read) is pinned for the Gitea file below.
+The Bazel jobs are pinned in `Bazel`: `bazel test //... --config=ci` and forge's C7 in both files, on the bazel label with no
+token on Gitea, forge's repo check fetched from forge's main, all of it in `ci-ok`, and every Bazel input running them.
+Gitea's `windows` job is the one job that calls a reusable workflow (`CALLS`): euhedral/ci's Windows workflow at the tag v5,
+which checks out with the system git and runs no `actions/checkout`; it gets the GitHub App's three secrets by name, and on
+GitHub its dispatch runs the workspace job's Windows leg and `bazel-windows`, the Bazel test on windows_x86_64.
 """
 
+import copy
 import json
 import os
 import re
@@ -32,14 +38,25 @@ def load(path):
 
 GITEA = load(".gitea/workflows/ci.yml")
 GITHUB = load(".github/workflows/ci.yml")
-TWIN_JOBS = ["changes", "workspace", "miri-build", "miri", "ci-ok"]
-DOCKER_LABELS = {"arbiter-docker", "arbiter-docker-unconfined", "arbiter-gpu"}
+TWIN_JOBS = ["changes", "workspace", "bazel", "miri-build", "miri", "ci-ok"]
+DOCKER_LABELS = {"arbiter-docker", "arbiter-docker-unconfined", "arbiter-docker-bazel", "arbiter-gpu"}
+ABSOLUTE_SHELL = "/usr/bin/bash --noprofile --norc -eo pipefail {0}"
 SECRETS = re.compile(r"\bsecrets\b")  # `secrets.X`, `toJSON(secrets)` and `secrets[...]` alike
 CHANGES_OUTPUT = re.compile(r"needs\.changes\.outputs\.(\w+)")
+# The Gitea jobs that call a reusable workflow, and the workflow each calls: every other job has its own steps.
+CALLS = {"windows": "euhedral/ci/.gitea/workflows/bazel-windows.yml@refs/tags/v5"}
+APP_SECRETS = ["GH_APP_ID", "GH_APP_INSTALLATION_ID", "GH_APP_PRIVATE_KEY_B64"]
+BAZEL_WINDOWS = "bazel test //... --config=ci --platforms=@euhedral_build//platforms:windows_x86_64"
+SHORT_OUTPUT_BASE = 'echo "startup --output_base=C:/b" > user.bazelrc'
 
 
 def steps(doc, job):
     return doc["jobs"][job]["steps"]
+
+
+def local_jobs(doc):
+    """The jobs with steps of their own: all of them but the calls of a reusable workflow `CALLS` pins."""
+    return {job: body for job, body in doc["jobs"].items() if job not in CALLS or doc is not GITEA}
 
 
 def forge_only(step):
@@ -76,12 +93,12 @@ class Twins(unittest.TestCase):
             self.assertIn(job, GITHUB["jobs"])
 
     def test_the_jobs_that_exist_in_one_file_only(self):
-        self.assertEqual(set(GITEA["jobs"]) - set(GITHUB["jobs"]), {"workflows", "device", "windows"})
-        self.assertEqual(set(GITHUB["jobs"]) - set(GITEA["jobs"]), set())
+        self.assertEqual(set(GITEA["jobs"]) - set(GITHUB["jobs"]), {"workflows", "check-repo", "device", "windows"})
+        self.assertEqual(set(GITHUB["jobs"]) - set(GITEA["jobs"]), {"bazel-windows"})
 
     def test_a_forge_only_step_is_in_its_own_forge(self):
         for doc, other in ((GITEA, "(github)"), (GITHUB, "(gitea)")):
-            for job, body in doc["jobs"].items():
+            for job, body in local_jobs(doc).items():
                 for s in body["steps"]:
                     self.assertFalse(s.get("name", "").endswith(other), f"{job}: {s.get('name')}")
 
@@ -110,7 +127,8 @@ class Twins(unittest.TestCase):
     def test_the_script_tests_run_in_both_files(self):
         for doc in (GITEA, GITHUB):
             text = "\n".join(runs(doc, "changes"))
-            for test in ["test_affected", "test_miri_build", "test_workflow_twins", "test_device_check"]:
+            for test in ["test_affected", "test_miri_build", "test_workflow_twins", "test_device_check",
+                         "test_check_vendored_module"]:
                 self.assertIn(f"scripts/ci/{test}.py", text)
 
     def test_a_push_diffs_against_the_commit_before_it(self):
@@ -136,7 +154,7 @@ class Twins(unittest.TestCase):
         # A shard's commands can hold an apostrophe: interpolated into a script it would end a quote.
         for doc in (GITEA, GITHUB):
             self.assertEqual(doc["jobs"]["miri-build"]["env"]["MATRIX"], "${{ needs.changes.outputs.miri_matrix }}")
-            for job, body in doc["jobs"].items():
+            for job, body in local_jobs(doc).items():
                 for s in body["steps"]:
                     self.assertNotIn("miri_matrix", s.get("run", ""), job)
 
@@ -172,16 +190,20 @@ class Gitea(unittest.TestCase):
             "changes": {"runs-on", "env", "outputs", "steps"},
             "workflows": {"if", "runs-on", "env", "steps"},
             "workspace": {"needs", "if", "runs-on", "defaults", "env", "steps"},
+            "check-repo": {"needs", "if", "runs-on", "defaults", "env", "steps"},
+            "bazel": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "device": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "miri-build": {"needs", "if", "runs-on", "env", "steps"},
             "miri": {"name", "needs", "if", "strategy", "runs-on", "env", "steps"},
-            "windows": {"needs", "if", "runs-on", "timeout-minutes", "env", "steps"},
+            "windows": {"needs", "if", "uses", "with", "secrets"},
             "ci-ok": {"needs", "if", "runs-on", "env", "steps"},
         }
         self.assertEqual({j: set(b) for j, b in GITEA["jobs"].items()}, keys)
         conditions = {
             "workflows": "github.event_name == 'pull_request'",
             "workspace": "needs.changes.outputs.any == 'true'",
+            "check-repo": "needs.changes.outputs.any == 'true'",
+            "bazel": "needs.changes.outputs.any == 'true'",
             "device": "needs.changes.outputs.euhedral_memory == 'true' || needs.changes.outputs.euhedral_gpu == 'true'",
             "miri-build": "needs.changes.outputs.miri == 'true'",
             "miri": "needs.changes.outputs.miri == 'true'",
@@ -248,7 +270,7 @@ class Gitea(unittest.TestCase):
         self.assertNotIn("&&", condition)
 
     def test_every_docker_job_asks_for_what_it_uses(self):
-        for job, body in GITEA["jobs"].items():
+        for job, body in local_jobs(GITEA).items():
             if body["runs-on"] not in DOCKER_LABELS:
                 self.fail(f"{job} runs on {body['runs-on']}, not one of the project's labels")
             if body.get("env", {}).get("ARBITER") == "off":
@@ -261,10 +283,11 @@ class Gitea(unittest.TestCase):
         # io_uring needs seccomp unconfined: the jobs that build and run the tests are on the unconfined label.
         expected = {
             "changes": "arbiter-docker", "workflows": "arbiter-docker", "ci-ok": "arbiter-docker",
-            "windows": "arbiter-docker", "workspace": "arbiter-docker-unconfined",
+            "workspace": "arbiter-docker-unconfined",
             "miri-build": "arbiter-docker-unconfined", "miri": "arbiter-docker-unconfined", "device": "arbiter-gpu",
+            "check-repo": "arbiter-docker", "bazel": "arbiter-docker-bazel",
         }
-        self.assertEqual({j: b["runs-on"] for j, b in GITEA["jobs"].items()}, expected)
+        self.assertEqual({j: b["runs-on"] for j, b in local_jobs(GITEA).items()}, expected)
 
     def test_the_shard_lease_covers_the_largest_shard(self):
         # The lease is the job's, set before the matrix expands, so it cannot follow a shard: it is the largest one's.
@@ -281,46 +304,79 @@ class Gitea(unittest.TestCase):
         self.assertNotIn("matrix.", GITEA["jobs"]["miri"]["env"]["ARBITER_EST"])
 
     def test_a_docker_job_has_no_timeout_of_its_own(self):
-        # The runner holds a docker job to its lease; only the proxy job, which waits outside the arbiter, has one.
-        for job, body in GITEA["jobs"].items():
-            if job == "windows":
-                self.assertEqual(body["timeout-minutes"], 100)
-            else:
-                self.assertNotIn("timeout-minutes", body, job)
+        # The runner holds a docker job to its lease; the proxy job, which waits outside it, is the called workflow's.
+        for job, body in local_jobs(GITEA).items():
+            self.assertNotIn("timeout-minutes", body, job)
 
-    def test_the_windows_job_waits_outside_the_arbiter(self):
+    def test_only_the_windows_job_calls_a_workflow_and_it_is_the_shared_one_at_v5(self):
+        # The tag by its full ref: a branch named v5 would win a plain name.
+        self.assertEqual({j: b["uses"] for j, b in GITEA["jobs"].items() if "uses" in b}, CALLS)
+        for job, body in local_jobs(GITEA).items():
+            self.assertIn("steps", body, job)
+            self.assertIn("runs-on", body, job)
+
+    def test_the_windows_job_runs_no_checkout_and_reads_no_forge_variable(self):
+        # The called workflow checks out with the system git and takes the forge's address from the run: nothing of the
+        # job runs `actions/checkout` (it starts `node` from the image's PATH) or reads FORGE_URL.
         windows = GITEA["jobs"]["windows"]
-        self.assertEqual(windows["env"]["ARBITER"], "off")
-        self.assertEqual(windows["runs-on"], "arbiter-docker")
+        self.assertNotIn("steps", windows)
+        text = json.dumps(windows)
+        for banned in ("actions/checkout", "vars.FORGE_URL", "FORGE_URL", "refs/tags/v4", "github-actions-proxy"):
+            self.assertNotIn(banned, text)
+
+    def test_the_windows_job_dispatches_ci_yml_for_pull_requests(self):
+        windows = GITEA["jobs"]["windows"]
+        self.assertEqual(windows["needs"], "changes")
         self.assertEqual(
             windows["if"], "github.event_name == 'pull_request' && needs.changes.outputs.any == 'true'"
         )
-        proxy = next(s for s in windows["steps"] if s.get("uses") == "./.ci/github-actions-proxy")
-        self.assertEqual(proxy["with"]["inputs"], "only_os=windows-2025\nbase_ref=${{ github.base_ref }}\n")
-        self.assertEqual(proxy["with"]["workflow"], "ci.yml")
+        # The called workflow sets `only_os=windows-2025` and `base_ref`; the branch it pushes carries the pull request's
+        # workflow files, which a push may change only with `workflows:write`.
+        self.assertEqual(windows["with"], {
+            "repo": "Euhedral-Engine/RustEE",
+            "workflow": "ci.yml",
+            "permissions": "contents:write,actions:write,workflows:write",
+        })
+        self.assertIn("windows", GITEA["jobs"]["ci-ok"]["needs"])
 
-    def test_the_proxy_action_is_cloned_from_the_forge_at_its_tag(self):
-        windows = GITEA["jobs"]["windows"]["steps"]
-        names = [s.get("name") for s in windows]
-        fetch = windows[names.index("Fetch the proxy action (gitea)")]
-        self.assertLess(windows.index(fetch), next(i for i, s in enumerate(windows) if s.get("uses") == "./.ci/github-actions-proxy"))
-        self.assertEqual(fetch["env"]["FORGE_URL"], "${{ vars.FORGE_URL }}")
-        self.assertEqual(fetch["env"]["FORGE_TOKEN"], "${{ github.token }}")
-        run = fetch["run"]
-        self.assertIn('"$FORGE_URL/euhedral/ci.git" refs/tags/v4', run)
-        self.assertNotRegex(run, r"refs/tags/v4\w")  # exactly the tag v4, by its full ref (a branch v4 must not win)
-        self.assertIn("git init -q .ci", run)
-        self.assertIn("git -C .ci fetch -q --depth 1", run)
-        self.assertIn("git -C .ci checkout -q --detach FETCH_HEAD", run)
-        self.assertNotIn("clone", run)
-        self.assertNotIn("--branch", run)
-        # The token is this command's environment: not in argv or a URL, not echoed, not stored in `.ci/.git/config`.
-        self.assertIn("GIT_CONFIG_KEY_0=http.extraHeader", run)
-        self.assertNotIn("@", run.replace("$FORGE_URL", ""))
-        self.assertNotIn("echo", run.replace('echo "the variable FORGE_URL is unset"', ""))
-        self.assertNotIn("git config", run)
-        self.assertNotIn("config --", run)
-        self.assertIsNone(SECRETS.search(json.dumps(fetch)))
+    def test_the_github_dispatch_runs_cargo_and_bazel_on_windows(self):
+        # `only_os=windows-2025` keeps the workspace job's Windows leg and runs the Bazel test on the Windows platform.
+        matrix = GITHUB["jobs"]["workspace"]["strategy"]["matrix"]["os"]
+        self.assertIn("inputs.only_os", matrix)
+        job = GITHUB["jobs"]["bazel-windows"]
+        self.assertEqual(job["runs-on"], "windows-2025")
+        self.assertEqual(job["needs"], "changes")
+        self.assertEqual(job["if"], "needs.changes.outputs.any == 'true' && inputs.only_os != 'ubuntu-latest'")
+        self.assertEqual(job["defaults"], {"run": {"shell": "bash"}})
+        # The output base is short so that link.exe can open the doc tests' inputs (it takes no path of 260 characters); the
+        # other path flags are the repository's .bazelrc (test_the_windows_path_flags_are_in_bazelrc).
+        self.assertEqual(steps(GITHUB, "bazel-windows")[1:], [
+            step(GITHUB, "bazel", "Bazel is the version in .bazelversion (github)"),
+            {"name": "Short output base (github)", "run": SHORT_OUTPUT_BASE},
+            {"name": "Bazel test on the Windows platform", "env": {"MSYS_NO_PATHCONV": "1"}, "run": BAZEL_WINDOWS},
+            {"name": "Stop the Bazel server", "if": "always()", "run": "bazel shutdown"},
+        ])
+        self.assertEqual(steps(GITHUB, "bazel-windows")[0], {"uses": "actions/checkout@v4"})
+        self.assertIn("bazel-windows", GITHUB["jobs"]["ci-ok"]["needs"])
+
+    def test_the_windows_path_flags_are_in_bazelrc(self):
+        # The Windows job's only machine-layer line is the output base; the rest of the path budget is the repository's.
+        with open(os.path.join(ROOT, ".bazelrc")) as f:
+            lines = [re.sub(r"#.*", "", l).strip() for l in f]
+        last = {}
+        for line in lines:
+            m = re.match(r"common:windows\s+(--[\w]+)(?:=(\S*))?$", line)
+            if m:
+                last[m.group(1)] = line
+        for flag, line in {
+            "--platforms": "common:windows --platforms=@euhedral_build//platforms:windows_x86_64",
+            "--experimental_platform_in_output_dir": "common:windows --experimental_platform_in_output_dir",
+            "--experimental_override_platform_cpu_name":
+                "common:windows --experimental_override_platform_cpu_name=@euhedral_build//platforms:windows_x86_64=w",
+            "--compilation_mode": "common:windows --compilation_mode=dbg",
+        }.items():
+            # The last line decides: a later line for the same flag would override it.
+            self.assertEqual(last.get(flag), line)
 
     def test_no_host_or_port_is_written_in_either_workflow(self):
         for path in (".gitea/workflows/ci.yml", ".github/workflows/ci.yml"):
@@ -344,19 +400,18 @@ class Gitea(unittest.TestCase):
             self.assertIsNone(SECRETS.search(json.dumps(top)), name)
             for job, body in doc["jobs"].items():
                 if name == "gitea" and job == "windows":
-                    self.assertIn("secrets.GH_APP_PRIVATE_KEY_B64", json.dumps(body))
-                    for step in body["steps"]:
-                        has = SECRETS.search(json.dumps(step)) is not None
-                        self.assertEqual(has, step.get("uses") == "./.ci/github-actions-proxy", step.get("name"))
+                    # By name, each its own: `secrets: inherit` would give the called workflow every secret.
+                    self.assertEqual(body["secrets"], {k: f"${{{{ secrets.{k} }}}}" for k in APP_SECRETS})
+                    rest = {k: v for k, v in body.items() if k != "secrets"}
+                    self.assertIsNone(SECRETS.search(json.dumps(rest)))
                 else:
                     self.assertIsNone(SECRETS.search(json.dumps(body)), f"{name}: {job}")
 
     def test_every_action_is_one_the_forge_can_run(self):
         allowed = {
             "actions/checkout@v4", "actions/upload-artifact@v3", "actions/download-artifact@v3",
-            "./.ci/github-actions-proxy",
         }
-        used = {s["uses"] for body in GITEA["jobs"].values() for s in body["steps"] if "uses" in s}
+        used = {s["uses"] for body in local_jobs(GITEA).values() for s in body["steps"] if "uses" in s}
         self.assertLessEqual(used, allowed)
 
     def test_the_toolchain_steps_export_mise_to_the_later_steps(self):
@@ -367,6 +422,480 @@ class Gitea(unittest.TestCase):
         # And both copies are the same text.
         a, b = (next(s for s in steps(GITEA, j) if "mise.toml (gitea)" in s.get("name", "")) for j in ("workspace", "device"))
         self.assertEqual(a["run"], b["run"])
+
+
+# forge's C7 (build/scripts/check-repo.sh), copied: the bazel label has no token to fetch the script, so the `bazel` job runs
+# this query itself and the `check-repo` job runs the rest with --skip-c7, after checking that forge's script still builds
+# this query.
+FORGE_C7 = 'attr(tags, "(\\[|, )gpu(,|\\])", //...) except attr(tags, "(\\[|, )external(,|\\])", //...)'
+FORGE_CHECK = '"$RUNNER_TEMP/forge/build/scripts/check-repo.sh"'
+SYSTEM_PATH = {"PATH": "/usr/bin:/bin"}  # the image's own tools: /cache, first on its PATH, is writable by earlier jobs
+CHECK_REPO_CHECKOUT_ENV = {
+    "FORGE_URL": "${{ github.server_url }}",
+    "FORGE_TOKEN": "${{ github.token }}",
+    "THIS_REPO": "${{ github.repository }}",
+    "THIS_REF": "${{ github.ref }}",
+    "THIS_SHA": "${{ github.sha }}",
+} | SYSTEM_PATH
+CHECK_REPO_CHECKOUT_RUN = (
+    'test -n "$FORGE_URL" || { echo "the server URL is unset"; exit 1; }\n'
+    'auth=$(printf \'x-access-token:%s\' "$FORGE_TOKEN" | base64 -w0)\n'
+    "git init -q .\n"
+    'GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0="http.$FORGE_URL/.extraHeader" '
+    'GIT_CONFIG_VALUE_0="Authorization: Basic $auth" \\\n'
+    "  GIT_CONFIG_KEY_1=http.followRedirects GIT_CONFIG_VALUE_1=false \\\n"
+    '  git fetch -q --depth 1 "$FORGE_URL/$THIS_REPO.git" "$THIS_REF"\n'
+    'test "$(git rev-parse FETCH_HEAD)" = "$THIS_SHA" || '
+    '{ echo "the ref $THIS_REF is no longer at $THIS_SHA"; exit 1; }\n'
+    "git checkout -q --detach FETCH_HEAD\n"
+)
+CHECK_REPO_TOKEN_ENV_KEYS = {
+    "Check out the commit (gitea)": "FORGE_TOKEN",
+    "Fetch forge's main (gitea)": "FORGE_TOKEN",
+    "forge's repo check, C7 aside (gitea)": "FORGE_READ_TOKEN",
+}
+
+
+def check_repo_safety_violations(job):
+    """Return safety-contract violations for the Gitea `check-repo` job (empty when safe)."""
+    violations = []
+    if job.get("defaults") != {"run": {"shell": ABSOLUTE_SHELL}}:
+        violations.append(f"defaults.run.shell must be {ABSOLUTE_SHELL!r}")
+
+    for key, value in job.items():
+        if key == "steps":
+            continue
+        raw = json.dumps(value)
+        if "github.token" in raw or SECRETS.search(raw):
+            violations.append(f"job key {key!r} must not reference github.token or secrets")
+
+    job_steps = job.get("steps")
+    if not isinstance(job_steps, list) or not job_steps:
+        violations.append("check-repo must define steps")
+        return violations
+
+    for idx, s in enumerate(job_steps):
+        label = s.get("name") or s.get("uses") or f"step[{idx}]"
+        if "uses" in s:
+            violations.append(f"{label}: uses: is forbidden in check-repo")
+        if "shell" in s:
+            violations.append(f"{label}: step-level shell override is forbidden")
+        if set(s) != {"name", "env", "run"}:
+            violations.append(f"{label}: step keys must be name, env, run (got {sorted(s)})")
+        env = s.get("env")
+        if not isinstance(env, dict) or env.get("PATH") != "/usr/bin:/bin":
+            violations.append(f"{label}: PATH must be /usr/bin:/bin")
+        if SECRETS.search(json.dumps(s)):
+            violations.append(f"{label}: secrets reference is forbidden")
+
+        allowed_token_key = CHECK_REPO_TOKEN_ENV_KEYS.get(s.get("name"))
+        if allowed_token_key is None:
+            if "github.token" in json.dumps(s):
+                violations.append(f"{label}: unexpected github.token reference")
+        else:
+            if "github.token" in s.get("run", ""):
+                violations.append(f"{label}: github.token must not appear in run script")
+            if isinstance(env, dict):
+                for k, v in env.items():
+                    if k != allowed_token_key and "github.token" in str(v):
+                        violations.append(f"{label}: github.token in unexpected env key {k!r}")
+
+    checkout = job_steps[0]
+    if checkout.get("name") != "Check out the commit (gitea)":
+        violations.append(f"first step must be 'Check out the commit (gitea)', got {checkout.get('name')!r}")
+        return violations
+
+    if checkout.get("env") != CHECK_REPO_CHECKOUT_ENV:
+        violations.append(f"checkout env mismatch: {checkout.get('env')!r}")
+
+    run = checkout.get("run", "")
+    if not re.search(r'test -n "\$FORGE_URL" \|\| \{[^}\n]*\bexit 1;\s*\}', run):
+        violations.append("checkout must reject an empty FORGE_URL")
+    if run.count("$FORGE_TOKEN") != 1:
+        violations.append(f"checkout must reference $FORGE_TOKEN once, found {run.count('$FORGE_TOKEN')}")
+    if "git config" in run:
+        violations.append("checkout must not invoke git config")
+    if "git init -q ." not in run:
+        violations.append("checkout must initialize the repository with git init -q .")
+
+    fetch_cmd = re.search(
+        r'GIT_CONFIG_COUNT=2\s+'
+        r'GIT_CONFIG_KEY_0="http\.\$FORGE_URL/\.extraHeader"\s+'
+        r'GIT_CONFIG_VALUE_0="Authorization: Basic \$auth"\s*\\\n\s*'
+        r'GIT_CONFIG_KEY_1=http\.followRedirects\s+'
+        r'GIT_CONFIG_VALUE_1=false\s*\\\n\s*'
+        r'git fetch -q --depth 1 "\$FORGE_URL/\$THIS_REPO\.git" "\$THIS_REF"(?:\n|$)',
+        run,
+    )
+    if not fetch_cmd:
+        before = len(violations)
+        if "GIT_CONFIG_COUNT=2" not in run:
+            violations.append("checkout must pass GIT_CONFIG_COUNT=2")
+        if (
+            'GIT_CONFIG_KEY_0="http.$FORGE_URL/.extraHeader"' not in run
+            or 'GIT_CONFIG_VALUE_0="Authorization: Basic $auth"' not in run
+        ):
+            violations.append("checkout must scope Authorization header to http.$FORGE_URL/.extraHeader")
+        if "GIT_CONFIG_KEY_1=http.followRedirects GIT_CONFIG_VALUE_1=false" not in run:
+            violations.append("checkout must set http.followRedirects=false")
+        if 'git fetch -q --depth 1 "$FORGE_URL/$THIS_REPO.git" "$THIS_REF"' not in run:
+            violations.append("checkout must shallow-fetch $THIS_REF from $FORGE_URL/$THIS_REPO.git")
+        if len(violations) == before:
+            violations.append("checkout must pass auth header and followRedirects=false on the git fetch command")
+
+    verify_match = re.search(r'test "\$\(git rev-parse FETCH_HEAD\)" = "\$THIS_SHA" \|\| \{[^}\n]*\bexit 1;\s*\}', run)
+    detach_needle = "git checkout -q --detach FETCH_HEAD"
+    if not verify_match:
+        violations.append("checkout must verify FETCH_HEAD equals $THIS_SHA")
+    if detach_needle not in run:
+        violations.append("checkout must run detached git checkout of FETCH_HEAD")
+    if verify_match and detach_needle in run and verify_match.start() > run.index(detach_needle):
+        violations.append("checkout must verify FETCH_HEAD equals $THIS_SHA before git checkout")
+
+    return violations
+C7_RUN = (
+    f"untagged=$(bazel query '{FORGE_C7}')\n"  # its own line, so a failed query fails the step (bash -e)
+    'if [ -n "$untagged" ]; then\n'
+    "  printf 'tagged gpu but not external:\\n%s\\n' \"$untagged\"\n"
+    "  exit 1\n"
+    "fi\n"
+)
+# The last four steps of both files' `bazel` job, exactly: a step-level `if`, an extra key or an edited line is a change.
+BAZEL_STEPS = [
+    {
+        "name": "The crate lock is current",
+        "run": 'kept=$(mktemp -d)\n'
+        'cp cargo-bazel-lock.json MODULE.bazel.lock Cargo.lock "$kept"\n'
+        'CARGO_BAZEL_REPIN=1 bazel mod deps --lockfile_mode=update\n'
+        'for lock in cargo-bazel-lock.json MODULE.bazel.lock Cargo.lock; do\n'
+        '  cmp "$kept/$lock" "$lock" || { echo "$lock is stale: run CARGO_BAZEL_REPIN=1 bazel mod deps '
+        '--lockfile_mode=update and commit it"; exit 1; }\n'
+        'done\n',
+    },
+    {"name": "The BUILD files are generated", "run": "bazel run //:gazelle --config=ci -- -mode=diff"},
+    {"name": "Bazel test", "run": "bazel test //... --config=ci"},
+    {"name": "Every gpu target is also external (C7)", "run": C7_RUN},
+    # Whatever failed: the caches are collected only in an idle server, and a running one holds the lease.
+    {"name": "Stop the Bazel server", "if": "always()", "run": "bazel shutdown"},
+]
+
+
+def step(doc, job, name):
+    return next(s for s in steps(doc, job) if s.get("name") == name)
+
+
+def render_forge_c7(lines):
+    """The query that forge's two C7 lines (the tag pattern and the query) build, as bash would."""
+    tag_line, query_line = lines
+    pattern = re.fullmatch(r"""tag\(\) \{ printf '(.*)' "\$1"; \}""", tag_line).group(1).replace("\\\\", "\\")
+    query = re.fullmatch(r'query "(.*)"', query_line).group(1).replace('\\"', '"')
+    return re.sub(r"\$\(tag (\w+)\)", lambda m: pattern.replace("%s", m.group(1)), query)
+
+
+class Bazel(unittest.TestCase):
+    def test_both_files_run_exactly_the_bazel_tests_c7_and_the_shutdown(self):
+        # The registry copy is mounted only in the container job, so the vendored-module check is Gitea-only.
+        gitea = [
+            {"name": "Copy the runner's checkout (gitea)", "run": "cp -a /checkout/. ."},
+            {
+                "name": "The vendored euhedral_build is the published one (gitea)",
+                "run": 'test -d /registry/modules/euhedral_build || '
+                '{ echo "the registry copy is not mounted at /registry"; exit 1; }\n'
+                'python3 -I scripts/ci/check_vendored_module.py /registry .\n',
+            },
+        ] + BAZEL_STEPS
+        github = [
+            {"uses": "actions/checkout@v4"},
+            {
+                "name": "Bazel is the version in .bazelversion (github)",
+                "run": 'have=$(bazel --version)\n'
+                'test "$have" = "bazel $(cat .bazelversion)" || '
+                '{ echo "bazel is \'$have\', .bazelversion says $(cat .bazelversion)"; exit 1; }\n',
+            },
+        ] + BAZEL_STEPS
+        self.assertEqual(steps(GITEA, "bazel"), gitea)
+        self.assertEqual(steps(GITHUB, "bazel"), github)
+        for doc, name in ((GITEA, "gitea"), (GITHUB, "github")):
+            self.assertEqual(doc["jobs"]["bazel"]["defaults"], {"run": {"shell": "bash"}}, name)
+            self.assertIn("bazel", doc["jobs"]["ci-ok"]["needs"], name)
+
+    def test_the_gitea_bazel_job_is_on_the_bazel_label_and_reads_no_token(self):
+        job = GITEA["jobs"]["bazel"]
+        self.assertEqual(job["runs-on"], "arbiter-docker-bazel")
+        # The runner gives the job no token, so actions/checkout cannot work: the job copies the runner's checkout.
+        self.assertEqual([s for s in job["steps"] if "uses" in s], [])
+        text = json.dumps(job)
+        self.assertIsNone(SECRETS.search(text))
+        for token in ("github.token", "GITEA_TOKEN", "GITHUB_TOKEN", "vars."):
+            self.assertNotIn(token, text)
+        # The container rc's --local_resources=memory=5734 is 70 % of an 8G lease; no command passes another.
+        self.assertEqual(job["env"]["ARBITER_ARGS"], "--threads 8 --mem 8G")
+        self.assertNotIn("--local_resources", text)
+
+    def test_bazel_in_ci_is_held_to_the_leases_threads(self):
+        with open(os.path.join(ROOT, ".bazelrc")) as f:
+            lines = [line.split() for line in f if line.strip() and not line.startswith("#")]
+        cpu = [flag for line in lines if line[0] in ("build:ci", "test:ci", "common:ci") for flag in line[1:]
+               if flag.startswith("--local_resources=cpu=")]
+        threads = re.fullmatch(r"--threads (\d+) --mem \d+G", GITEA["jobs"]["bazel"]["env"]["ARBITER_ARGS"]).group(1)
+        self.assertEqual(cpu, [f"--local_resources=cpu={threads}"])
+
+    def test_the_github_bazel_job_does_not_run_on_a_one_os_run(self):
+        job = GITHUB["jobs"]["bazel"]
+        self.assertEqual(job["runs-on"], "ubuntu-latest")
+        self.assertEqual(job["if"], "needs.changes.outputs.any == 'true' && (!inputs.only_os || inputs.only_os == 'all')")
+
+    def test_the_repo_check_is_forges_main_and_fails_when_it_cannot_be_fetched(self):
+        job = GITEA["jobs"]["check-repo"]
+        self.assertEqual(job["runs-on"], "arbiter-docker")
+        self.assertEqual(job["env"], {"ARBITER_ARGS": "--threads 1 --mem 1G", "ARBITER_EST": "60"})
+        self.assertEqual(job["defaults"], {"run": {"shell": ABSOLUTE_SHELL}})
+        self.assertIn("check-repo", GITEA["jobs"]["ci-ok"]["needs"])
+        self.assertNotIn("check-repo", GITHUB["jobs"])
+        self.assertEqual(check_repo_safety_violations(job), [])
+        # No action (`uses:`) runs in check-repo: an action starts `node` by name from PATH (where /cache comes first).
+        self.assertEqual([s for s in job["steps"] if "uses" in s], [])
+        names = [
+            "Check out the commit (gitea)",
+            "Fetch forge's main (gitea)",
+            "forge's C7 is the query the bazel job runs (gitea)",
+            "forge's repo check, C7 aside (gitea)",
+        ]
+        self.assertEqual([s.get("name") for s in job["steps"]], names)
+        checkout, fetch, c7, check = job["steps"]
+        for s in (checkout, fetch, c7, check):
+            self.assertEqual(set(s), {"name", "env", "run"}, s["name"])  # no `uses`, no `if`, no `continue-on-error`
+            self.assertEqual(s["env"]["PATH"], "/usr/bin:/bin", s["name"])
+        self.assertEqual(checkout["env"], CHECK_REPO_CHECKOUT_ENV)
+        self.assertEqual(checkout["run"], CHECK_REPO_CHECKOUT_RUN)
+        self.assertEqual(fetch["env"], {"FORGE_URL": "${{ vars.FORGE_URL }}", "FORGE_TOKEN": "${{ github.token }}"} | SYSTEM_PATH)
+        self.assertEqual(c7["env"], SYSTEM_PATH)
+        # Only checkout, forge fetch, and the repo check (FORGE_READ_TOKEN for C5 and C13) hold the job token.
+        self.assertEqual(check["env"], SYSTEM_PATH | {
+            "GITHUB_SERVER_URL": "${{ github.server_url }}", "CHECK_PINS_BASE": "${{ github.server_url }}",
+            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "FORGE_READ_TOKEN": "${{ github.token }}"})
+        # The exact script: the output is kept under pipefail and each required pass line fails the step when missing.
+        out = '"$RUNNER_TEMP/check-repo.out"'
+        self.assertEqual(check["run"], (
+            f"bash {FORGE_CHECK} --skip-c7 --pins . | tee {out}\n"
+            f"grep -qE '^check-repo: \\.: C5 pins ok \\(' {out} || "
+            "{ echo \"forge's check did not report the pin alignment (C5)\"; exit 1; }\n"
+            f"grep -qE '^check-repo: \\.: C13 vendored copies ok \\([1-9][0-9]* compared' {out} || "
+            "{ echo \"forge's check did not compare a vendored copy (C13)\"; exit 1; }\n"))
+        run = fetch["run"]
+        self.assertIn('"$FORGE_URL/euhedral/forge.git" refs/heads/main\n', run)  # main by its full ref, nothing else
+        self.assertIn('git -C "$RUNNER_TEMP/forge" checkout -q --detach FETCH_HEAD', run)
+        self.assertLess(run.index('rm -rf "$RUNNER_TEMP/forge"'), run.index('git init -q "$RUNNER_TEMP/forge"'))
+        self.assertIn(f"test -f {FORGE_CHECK} ||", run)
+        # The token is a header of this one command, sent to the forge only.
+        self.assertIn('GIT_CONFIG_KEY_0="http.$FORGE_URL/.extraHeader"', run)
+        self.assertIn("GIT_CONFIG_KEY_1=http.followRedirects GIT_CONFIG_VALUE_1=false", run)
+        self.assertNotIn("git config", run)
+        self.assertEqual(run.count("$FORGE_TOKEN"), 1)  # only into the header, never echoed
+
+    def test_check_repo_rejects_uses_steps(self):
+        base = copy.deepcopy(GITEA["jobs"]["check-repo"])
+        self.assertEqual(check_repo_safety_violations(base), [])
+
+        with_action_checkout = copy.deepcopy(base)
+        with_action_checkout["steps"][0] = {"uses": "actions/checkout@v4", "with": {"persist-credentials": False}}
+        violations = check_repo_safety_violations(with_action_checkout)
+        self.assertTrue(any("uses: is forbidden" in v for v in violations), violations)
+
+        with_extra_uses = copy.deepcopy(base)
+        with_extra_uses["steps"].append({"name": "Extra action", "uses": "actions/checkout@v4"})
+        violations = check_repo_safety_violations(with_extra_uses)
+        self.assertTrue(any("uses: is forbidden" in v for v in violations), violations)
+
+    def test_check_repo_rejects_weakened_checkout_and_environment(self):
+        base = copy.deepcopy(GITEA["jobs"]["check-repo"])
+        self.assertEqual(check_repo_safety_violations(base), [])
+
+        cases = [
+            (
+                "missing checkout PATH",
+                lambda j: j["steps"][0]["env"].pop("PATH"),
+                "PATH must be /usr/bin:/bin",
+            ),
+            (
+                "non-system checkout PATH",
+                lambda j: j["steps"][0]["env"].__setitem__("PATH", "/cache:/usr/bin:/bin"),
+                "PATH must be /usr/bin:/bin",
+            ),
+            (
+                "missing PATH on later step",
+                lambda j: j["steps"][2]["env"].pop("PATH"),
+                "PATH must be /usr/bin:/bin",
+            ),
+            (
+                "weakened default shell",
+                lambda j: j["defaults"]["run"].__setitem__("shell", "bash"),
+                "defaults.run.shell",
+            ),
+            (
+                "step-level shell override",
+                lambda j: j["steps"][0].__setitem__("shell", "bash"),
+                "step-level shell override",
+            ),
+            (
+                "missing empty FORGE_URL guard",
+                lambda j: j["steps"][0].__setitem__(
+                    "run",
+                    j["steps"][0]["run"].replace(
+                        'test -n "$FORGE_URL" || { echo "the server URL is unset"; exit 1; }\n', ""
+                    ),
+                ),
+                "empty FORGE_URL",
+            ),
+            (
+                "GIT_CONFIG_COUNT reduced to 1",
+                lambda j: j["steps"][0].__setitem__(
+                    "run", j["steps"][0]["run"].replace("GIT_CONFIG_COUNT=2", "GIT_CONFIG_COUNT=1")
+                ),
+                "GIT_CONFIG_COUNT=2",
+            ),
+            (
+                "unscoped extraHeader",
+                lambda j: j["steps"][0].__setitem__(
+                    "run", j["steps"][0]["run"].replace('http.$FORGE_URL/.extraHeader', "http.extraHeader")
+                ),
+                "http.$FORGE_URL/.extraHeader",
+            ),
+            (
+                "followRedirects enabled",
+                lambda j: j["steps"][0].__setitem__(
+                    "run", j["steps"][0]["run"].replace("GIT_CONFIG_VALUE_1=false", "GIT_CONFIG_VALUE_1=true")
+                ),
+                "http.followRedirects=false",
+            ),
+            (
+                "broken line continuation detaching fetch env",
+                lambda j: j["steps"][0].__setitem__(
+                    "run", j["steps"][0]["run"].replace("GIT_CONFIG_VALUE_1=false \\\n", "GIT_CONFIG_VALUE_1=false\n")
+                ),
+                "on the git fetch command",
+            ),
+            (
+                "missing THIS_REF in fetch",
+                lambda j: j["steps"][0].__setitem__(
+                    "run", j["steps"][0]["run"].replace('"$THIS_REF"', '"$THIS_SHA"')
+                ),
+                "shallow-fetch $THIS_REF",
+            ),
+            (
+                "missing FETCH_HEAD SHA check",
+                lambda j: j["steps"][0].__setitem__(
+                    "run",
+                    j["steps"][0]["run"].replace(
+                        'test "$(git rev-parse FETCH_HEAD)" = "$THIS_SHA" || '
+                        '{ echo "the ref $THIS_REF is no longer at $THIS_SHA"; exit 1; }\n',
+                        "",
+                    ),
+                ),
+                "verify FETCH_HEAD equals $THIS_SHA",
+            ),
+            (
+                "SHA check after checkout",
+                lambda j: j["steps"][0].__setitem__(
+                    "run",
+                    j["steps"][0]["run"].replace(
+                        'test "$(git rev-parse FETCH_HEAD)" = "$THIS_SHA" || '
+                        '{ echo "the ref $THIS_REF is no longer at $THIS_SHA"; exit 1; }\n'
+                        "git checkout -q --detach FETCH_HEAD\n",
+                        "git checkout -q --detach FETCH_HEAD\n"
+                        'test "$(git rev-parse FETCH_HEAD)" = "$THIS_SHA" || '
+                        '{ echo "the ref $THIS_REF is no longer at $THIS_SHA"; exit 1; }\n',
+                    ),
+                ),
+                "before git checkout",
+            ),
+            (
+                "non-detached checkout",
+                lambda j: j["steps"][0].__setitem__(
+                    "run", j["steps"][0]["run"].replace("git checkout -q --detach FETCH_HEAD", "git checkout -q FETCH_HEAD")
+                ),
+                "detached git checkout",
+            ),
+            (
+                "persisting token via git config",
+                lambda j: j["steps"][0].__setitem__("run", j["steps"][0]["run"] + "git config http.extraHeader x\n"),
+                "git config",
+            ),
+            (
+                "echoing FORGE_TOKEN",
+                lambda j: j["steps"][0].__setitem__("run", j["steps"][0]["run"] + 'echo "$FORGE_TOKEN"\n'),
+                "$FORGE_TOKEN once",
+            ),
+            (
+                "token leaked to C7 step",
+                lambda j: j["steps"][2]["env"].__setitem__("EXTRA", "${{ github.token }}"),
+                "unexpected github.token",
+            ),
+            (
+                "token in job-level env",
+                lambda j: j["env"].__setitem__("TOKEN", "${{ github.token }}"),
+                "job key 'env'",
+            ),
+            (
+                "secret referenced in checkout",
+                lambda j: j["steps"][0]["env"].__setitem__("EXTRA", "${{ secrets.FOO }}"),
+                "secrets reference is forbidden",
+            ),
+        ]
+
+        for desc, mutate, expected in cases:
+            with self.subTest(desc):
+                mutated = copy.deepcopy(base)
+                mutate(mutated)
+                violations = check_repo_safety_violations(mutated)
+                self.assertTrue(any(expected in v for v in violations), f"{desc}: expected {expected!r} in {violations}")
+
+    def test_forges_c7_lines_build_the_query_the_bazel_job_runs(self):
+        lines = [
+            """tag() { printf '(\\\\[|, )%s(,|\\\\])' "$1"; }""",
+            '''query "attr(tags, \\"$(tag gpu)\\", //...) except attr(tags, \\"$(tag external)\\", //...)"''',
+        ]
+        c7 = step(GITEA, "check-repo", "forge's C7 is the query the bazel job runs (gitea)")["run"]
+        self.assertEqual(
+            c7,
+            "while IFS= read -r line; do\n"
+            f'  grep -qF -- "$line" {FORGE_CHECK} || '
+            '{ printf "forge\'s C7 no longer has: %s\\n" "$line"; exit 1; }\n'
+            "done <<'C7'\n" + "\n".join(lines) + "\nC7\n",
+        )
+        self.assertEqual(render_forge_c7(lines), FORGE_C7)
+
+    def test_no_job_runs_a_check_repo_script_of_the_checkout(self):
+        # The code under test must not supply its own checker: every check-repo.sh named is the one fetched from forge.
+        for doc, name in ((GITEA, "gitea"), (GITHUB, "github")):
+            for job, body in local_jobs(doc).items():
+                for s in body["steps"]:
+                    run = s.get("run", "")
+                    self.assertEqual(run.count("check-repo.sh"), run.count(FORGE_CHECK), f"{name}: {job}")
+
+    def test_every_bazel_input_runs_the_bazel_jobs(self):
+        # The jobs run when `any` is set: every Rust, Cargo, BUILD, MODULE, .bazel* and generator file sets it, and so
+        # does a document that a crate's target reads (its BUILD file names it in `data`).
+        audit = "docs/specs/audit.md"
+        graph = affected.Graph(
+            {"euhedral-core": "euhedral-core"},
+            {"euhedral-core": set()},
+            {audit: {"euhedral-core"}},
+        )
+        inputs = [
+            "euhedral-core/src/lib.rs", "euhedral-core/tests/new_test.rs", "euhedral-core/examples/e.rs",
+            "euhedral-core/benches/b.rs", "euhedral-core/build.rs", "euhedral-core/Cargo.toml", "euhedral-core/README.md",
+            "euhedral-core/src/notes.md", "euhedral-core/BUILD.bazel", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml",
+            "mise.toml", "BUILD.bazel", "MODULE.bazel", "MODULE.bazel.lock", "cargo-bazel-lock.json", ".bazelrc", ".bazelversion", ".bazelignore",
+            ".gitattributes", "build/module/MODULE.bazel", "build/module/platforms/BUILD.bazel", "docs/x/BUILD.bazel",
+            "bazel_gen.toml", "build/module/bazel-gen/src/lib.rs", ".gitea/workflows/ci.yml", audit,
+        ]
+        for f in inputs:
+            crates, everything, reason = affected.affected(graph, [f])
+            self.assertEqual(affected.outputs(graph, crates, everything, reason)["any"], "true", f)
+        for doc in (GITEA, GITHUB):
+            self.assertTrue(doc["jobs"]["bazel"]["if"].startswith("needs.changes.outputs.any == 'true'"))
+        self.assertEqual(GITEA["jobs"]["check-repo"]["if"], "needs.changes.outputs.any == 'true'")
 
 
 if __name__ == "__main__":

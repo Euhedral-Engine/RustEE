@@ -25,7 +25,7 @@ use std::sync::{Arc, OnceLock, Weak};
 
 use euhedral_core::frames::{Frame, FrameError, FrameHeader, RunnableFrame};
 use euhedral_core::generics::{KeyPacing, KeySlot, LatticeReceiver, LatticeSource, SourceCell};
-use euhedral_data_structures::queues::{Consumer, MpmcQueue, Multi, Producer};
+use euhedral_data_structures::queues::{Consumer, MpmcQueue, MpscQueue, Multi, Producer, Single};
 use euhedral_graph::{DeviceQueue, Marker};
 
 use crate::backend::Retired;
@@ -523,7 +523,8 @@ pub struct Mover {
     free_cells: Queue<u32>,
     moves: Queue<Box<MoveTask>>,
     in_flight: AtomicU32,
-    done: Queue<(MoveHandler, MoveDone)>,
+    /// Multi-producer end of the unbounded completion queue; its sole consumer lives in [`Moves`].
+    done: Producer<(MoveHandler, MoveDone), Multi>,
     source: Arc<Moves>,
     moves_started: AtomicU64,
     /// The pools' `frees` as of the last pump: a change says a slot freed since, so a spilled resident may be able
@@ -560,7 +561,9 @@ impl Mover {
             let _ = free_cells.0.offer(i);
         }
         let mq = MpmcQueue::<Box<MoveTask>>::new(n);
-        let dq = MpmcQueue::<(MoveHandler, MoveDone)>::new(n);
+        let dq = MpscQueue::<(MoveHandler, MoveDone)>::new(n);
+        let done_producer = dq.producer();
+        let done_consumer = dq.consumer();
         let staging = staging.and_then(|l| pools.iter().position(|p| p.location == l));
         // The slots the pools were made with are not a change: nothing is due until one frees.
         let frees = pools
@@ -576,8 +579,8 @@ impl Mover {
             free_cells,
             moves: (mq.producer(), mq.consumer()),
             in_flight: AtomicU32::new(0),
-            done: (dq.producer(), dq.consumer()),
-            source: Arc::new(Moves::new(weak.clone())),
+            done: done_producer,
+            source: Arc::new(Moves::new(weak.clone(), done_consumer)),
             moves_started: AtomicU64::new(0),
             pumped_frees: AtomicU64::new(frees),
             retry: AtomicBool::new(false),
@@ -1028,8 +1031,11 @@ impl Mover {
                 self.release(id);
             }
         }
-        if let Some(h) = handler {
-            let _ = self.done.0.offer((h, done));
+        if let Some(h) = handler
+            && let Err((h, done)) = self.done.offer((h, done))
+        {
+            // An unbounded queue never refuses; deliver inline if it did rather than dropping the completion.
+            h(done);
         }
     }
 
@@ -1169,10 +1175,6 @@ impl Mover {
             .map(|p| p.restore(&self.planner, p.retired()))
             .sum()
     }
-
-    fn take_done(&self) -> Option<(MoveHandler, MoveDone)> {
-        self.done.1.poll()
-    }
 }
 
 impl Drop for Mover {
@@ -1295,12 +1297,13 @@ impl Drop for PumpFrame {
 }
 
 /// The source's plain state.
-#[derive(Default)]
 struct Inside {
     /// Frames the lattice asked for and has not been given.
     demand: u64,
     /// The completion a `stop` refused, kept at the head: the next hand-out starts with it.
     held: Option<(MoveHandler, MoveDone)>,
+    /// The single consumer end of the mover's unbounded completion queue.
+    done: Consumer<(MoveHandler, MoveDone), Single>,
 }
 
 impl fmt::Debug for Moves {
@@ -1310,14 +1313,18 @@ impl fmt::Debug for Moves {
 }
 
 impl Moves {
-    fn new(mover: Weak<Mover>) -> Self {
+    fn new(mover: Weak<Mover>, done: Consumer<(MoveHandler, MoveDone), Single>) -> Self {
         Moves {
             key: KeySlot::with_key(PumpFrame::new(mover.clone())),
             pacing: KeyPacing::new(),
             events: AtomicU64::new(0),
             mover,
             downstream: OnceLock::new(),
-            inside: SourceCell::new(Inside::default()),
+            inside: SourceCell::new(Inside {
+                demand: 0,
+                held: None,
+                done,
+            }),
             complete: AtomicBool::new(false),
         }
     }
@@ -1333,22 +1340,22 @@ impl Moves {
     /// refuses (it stays first).
     fn emit(
         &self,
-        held: &mut Option<(MoveHandler, MoveDone)>,
+        inside: &mut Inside,
         consumer: &mut dyn FnMut(Box<dyn Frame>),
         stop: &mut dyn FnMut(&dyn Frame) -> bool,
         demand: u64,
     ) -> u64 {
-        let Some(m) = self.mover.upgrade() else {
+        if self.mover.upgrade().is_none() {
             return 0;
-        };
+        }
         let mut n = 0;
         while n < demand {
-            let Some((handler, done)) = held.take().or_else(|| m.take_done()) else {
+            let Some((handler, done)) = inside.held.take().or_else(|| inside.done.poll()) else {
                 break;
             };
             let frame = Self::frame(handler.clone(), done);
             if stop(&*frame) {
-                *held = Some((handler, done));
+                inside.held = Some((handler, done));
                 break;
             }
             consumer(frame);
@@ -1362,15 +1369,11 @@ impl Moves {
         let Some(downstream) = self.downstream.get() else {
             return;
         };
-        if inside.demand == 0 {
+        let demand = inside.demand;
+        if demand == 0 {
             return;
         }
-        let emitted = self.emit(
-            &mut inside.held,
-            &mut |f| downstream.push(f),
-            &mut |_| false,
-            inside.demand,
-        );
+        let emitted = self.emit(inside, &mut |f| downstream.push(f), &mut |_| false, demand);
         inside.demand -= emitted;
     }
 
@@ -1426,7 +1429,7 @@ impl LatticeSource for Moves {
         let Some(mut inside) = self.inside.try_enter() else {
             return 0;
         };
-        self.emit(&mut inside.held, consumer, stop, demand)
+        self.emit(&mut inside, consumer, stop, demand)
     }
 
     fn request(&self, demand: u64) {

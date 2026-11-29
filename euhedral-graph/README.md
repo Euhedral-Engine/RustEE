@@ -24,7 +24,7 @@ so it needs no thread of its own. It does not re-export `euhedral-core`: import 
 | [`lake`](src/lake.rs) | `Lake`, `UnitGuard` and `LakeClosed`: the pool of ready work of one kind, as several ingest sinks that attach to the lattice for a busy period; offering reads the attached set with no lock. A `FrameSink`. |
 | [`lanes`](src/lanes.rs) | `LanePool`, `LanePoolBuilder`, `LaneId`, `Marker` and the trait `DeviceQueue`: device timelines that are queried, never waited on. |
 | [`lane_source`](src/lane_source/mod.rs) | `LaneSource`, a `LatticeSource` per device lane; the traits it drives (`LaneSubmit`, `LaneState`, `LaneWork` with `Outcome` and `LaneCx`); `LaneIntakes`, `LaneInputs`, `Deliver` and `GroupId` for delivery; `LaneMetrics`. |
-| [`stage_graph`](src/stage_graph.rs) | `StageGraph` and its spec (`StageGraphSpec`, `StageSpec`, `StageId`, `EdgeKind`), the `Stage` trait with `StageCx`, `Submitted` and `StageError`, `QuantumOutcome`, `ExternalEdge`, `QuantumRef`, `GraphRuntime`, `RetryCounts`, `GraphError` and `DEFAULT_RETRY_BACKSTOP`. |
+| [`stage_graph`](src/stage_graph.rs) | `StageGraph` and its spec (`StageGraphSpec`, `StageSpec`, `StageId`, `EdgeKind`), the `Stage` trait with `StageCx`, `Submitted` and `StageError`, `QuantumOutcome`, `ExternalEdge`, `QuantumRef`, `GraphRuntime`, `RetryCounts`, `GraphError`, `StartError` and `DEFAULT_RETRY_BACKSTOP`. |
 | [`testing`](src/testing.rs) | `FakeDevice`, an in-order fake `DeviceQueue` (on the wall clock, or on a `StepClock` the test sets), `FakeLanes`, a stepped fake `LaneSubmit`, and `StageHarness`, which calls a custom `Stage`'s `run`, `pass_gate` and `abandoned` directly, with no graph. Feature `testing`. |
 | crate root | Every type above, re-exported; `ThreadUsage` (the calling thread's CPU time and involuntary context switches, to tell a preempted callback from a slow one; measured on Linux and Android). |
 
@@ -126,7 +126,7 @@ items finished in:
 
 ```rust
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use euhedral_core::frames::{Frame, RunnableFrame};
 use euhedral_core::generics::LatticeSource;
@@ -143,37 +143,42 @@ let sequencer = Sequencer::ordered({
     move |seq: u32| released.lock().unwrap().push(seq)
 });
 
-// Items 0, 1, 2 are admitted in that order; their timers fire in the order 1, 2, 0.
+// Items 0, 1, 2 are admitted in that order, so the sequencer expects them concluded in that order.
 let fired = Arc::new(Mutex::new(Vec::new()));
-let now = Instant::now();
-for (seq, after_ms) in [(0u32, 6), (1, 0), (2, 3)] {
+let mut tasks: Vec<Arc<dyn Fn() + Send + Sync>> = Vec::new();
+for seq in 0u32..3 {
     let slot = Mutex::new(Some(sequencer.register()));
     let fired = fired.clone();
-    let task = Arc::new(move || {
+    tasks.push(Arc::new(move || {
         fired.lock().unwrap().push(seq);
         if let Some(slot) = slot.lock().unwrap().take() {
             slot.complete(seq); // the sequencer concludes it once every earlier entry did
         }
-    });
-    // One chain for each item (the id): frames of one chain come out in registration order, so items that may
-    // finish in any order are not one chain.
-    let continuation = Box::new(RunnableFrame::new(7 + u64::from(seq), task));
-    completions.at(now + Duration::from_millis(after_ms), continuation);
+    }));
 }
 
+// The items finish in the order 1, 2, 0. Each timer is armed at the current instant, so it is due at the next reap,
+// and the loop below runs until that item has fired before the next is armed, so the order comes from these steps
+// and not from elapsed time.
+//
 // A lattice worker runs the source's poll frame and takes what it found with `request` and `pull`; here the loop is
 // the worker, and `reap` is what the poll frame does.
-while completions.pending() > 0 {
-    completions.reap();
-    completions.pull(
-        &mut |mut frame| {
-            frame.execute().unwrap();
-            frame.do_finally();
-        },
-        &mut |_| false, // never stop before a frame
-        u64::MAX,
-    );
-    std::thread::sleep(Duration::from_millis(1));
+for seq in [1u32, 2, 0] {
+    // One chain for each item (the id): frames of one chain come out in registration order, so items that may
+    // finish in any order are not one chain.
+    let continuation = Box::new(RunnableFrame::new(7 + u64::from(seq), tasks[seq as usize].clone()));
+    completions.at(Instant::now(), continuation);
+    while completions.pending() > 0 {
+        completions.reap();
+        completions.pull(
+            &mut |mut frame| {
+                frame.execute().unwrap();
+                frame.do_finally();
+            },
+            &mut |_| false, // never stop before a frame
+            u64::MAX,
+        );
+    }
 }
 
 assert_eq!(*fired.lock().unwrap(), [1, 2, 0]); // finished out of order
@@ -267,8 +272,10 @@ assert_eq!(out.0.load(std::sync::atomic::Ordering::SeqCst), 2);
 
 ### Stage graphs
 
-A `StageGraph<Q>` is a static DAG of stages run once per **quantum** `Q`: the unit of work the
-graph is started for. Edges say when a stage's successor may run:
+A `StageGraph<Q>` is a static DAG of stages (unbounded in count; memory is the caller's
+responsibility) run once per **quantum** `Q`: the unit of work the graph is started for.
+`StageGraphSpec::edge`, validation and `StageGraph::start` refuse an unknown `StageId` with a
+returned error instead of panicking. Edges say when a stage's successor may run:
 
 - a **submission** edge: when the predecessor submitted (the successor waits on the device);
 - a **completion** edge: when the predecessor's work completed (its marker was reached, or its

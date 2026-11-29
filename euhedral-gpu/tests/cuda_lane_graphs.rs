@@ -219,7 +219,7 @@ fn overlapping_quanta(window: usize) {
         ordered: None,
         lanes: vec![LaneId(1)],
     });
-    spec.edge(first, second, EdgeKind::Submission);
+    spec.edge(first, second, EdgeKind::Submission).unwrap();
     let cache = Arc::new(SharedGraphCache::<CudaGpu, u32>::new());
     let (keeps, hooks) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let stage = |key: u32, last: bool| {

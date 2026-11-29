@@ -83,6 +83,7 @@ fn both(body: impl Fn(&Arc<AsyncIo>)) {
         let io = AsyncIo::open_with_options(AsyncIoOptions {
             windows_ioring,
             positional_io: false,
+            ..AsyncIoOptions::default()
         })
         .unwrap();
         assert_eq!(io.engine.ring_use(), expected_ring_use(windows_ioring));
@@ -137,15 +138,16 @@ fn buf(len: usize) -> IoBuf {
     }
 }
 
-/// A scratch path beside the test binary, under `target/`.
+/// A scratch path: `TEST_TMPDIR`, or beside the test binary, under `target/`.
 fn scratch(name: &str) -> PathBuf {
-    let exe = std::env::current_exe().expect("the test binary's path");
-    let dir = exe
-        .parent()
-        .and_then(std::path::Path::parent)
-        .expect("a target directory")
-        .join("euhedral-graph-scratch");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::test_scratch::test_scratch_dir(|| {
+        std::env::current_exe()
+            .expect("the test binary's path")
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("a target directory")
+            .join("euhedral-graph-scratch")
+    });
     dir.join(format!(
         "{name}-{}-{:?}",
         std::process::id(),
@@ -517,11 +519,10 @@ fn a_socket_forgotten_while_open_is_refused_afterwards_and_nothing_hangs() {
         let mut got = [0u8; 4];
         peer.read_exact(&mut got).unwrap();
         // Forgotten while still open: the system refuses its next join, and the engine no longer takes that for
-        // its own. The refusal is at the call (no operation is in flight, so nothing can hang).
+        // its own. The operation is taken and ends with the refusal (nothing is in flight, so nothing can hang).
         io.forget_socket(stream.as_raw_socket());
-        let error = io
-            .send(stream.as_raw_socket(), sent(2), then(2))
-            .unwrap_err();
+        io.send(stream.as_raw_socket(), sent(2), then(2)).unwrap();
+        let error = one(io).done.unwrap().result.unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error}");
         assert_eq!(io.pending(), 0);
     });
@@ -683,7 +684,7 @@ fn a_file_joined_to_a_port_is_served_by_the_port_not_a_ring() {
     let (path, file) = overlapped_file("ring-vs-port", &data);
     let raw = file.as_raw_handle() as usize;
     io.engine.sys.associate(io.engine.port.handle, raw).unwrap();
-    io.engine.associated.insert(raw);
+    io.engine.mark_joined(raw);
     for i in 0..4u64 {
         io.read(file.as_raw_handle(), i * 4096, buf(4096), then(i))
             .unwrap();

@@ -23,15 +23,15 @@
 name: ci
 
 # A manual run takes optional inputs, which a caller that is not GitHub (a pipeline elsewhere that runs the parts GitHub
-# is needed for) uses to select what runs: `only_os` limits the workspace job to one runner and skips Miri,
-# `base_ref` selects the affected crates against that branch as a pull request does (empty:
-# everything), and `proxy_id` is an identifier shown in the name of the run, so the caller can find the run it started.
+# is needed for) uses to select what runs: `only_os` limits the workspace job to one runner and skips Miri and the
+# Linux Bazel job (`windows-2025` keeps the Windows Bazel job), `base_ref` selects the affected crates against that
+# branch as a pull request does (empty: everything), and `proxy_id` is an identifier shown in the name of the run, so the caller can find the run it started.
 on:
   pull_request:
   workflow_dispatch:
     inputs:
       only_os:
-        description: Run the workspace job on this runner only, and nothing else
+        description: Run the workspace job on this runner only (and, on windows-2025, the Windows Bazel job)
         type: choice
         options: [all, ubuntu-latest, windows-2025]
         default: all
@@ -88,9 +88,9 @@ jobs:
         run: |
           python3 scripts/ci/test_affected.py
           python3 scripts/ci/test_miri_build.py
-          python3 scripts/ci/test_gitlab_pipeline.py
           python3 scripts/ci/test_workflow_twins.py
           python3 scripts/ci/test_device_check.py
+          python3 scripts/ci/test_check_vendored_module.py
 
       - name: Compute the affected crates
         id: affected
@@ -160,10 +160,17 @@ jobs:
         run: cargo fmt --all --check
 
       - name: Clippy
-        run: cargo clippy $AFFECTED --all-targets -- -D warnings
+        run: |
+          read -ra affected <<<"$AFFECTED"
+          cargo clippy "${affected[@]}" --all-targets -- -D warnings
+
+      - name: Clippy (production libraries, no dev features)
+        run: cargo clippy --workspace --lib -- -D warnings
 
       - name: Test
-        run: cargo test $AFFECTED
+        run: |
+          read -ra affected <<<"$AFFECTED"
+          cargo test "${affected[@]}"
 
       # The ratchet reads every crate's library sources; euhedral-core's tests run it when that crate is affected.
       - name: Hot-path lock ratchet
@@ -335,10 +342,98 @@ jobs:
       - name: Miri
         run: bash -ex -c "$COMMANDS"
 
+  # `bazel test //... --config=ci` on Linux (the stale test of the BUILD files included), the twin of Gitea's `bazel` job.
+  # The runner image's `bazel` is Bazelisk, which runs the version in .bazelversion (checked first); `euhedral_build`
+  # resolves from the vendored copy, the rest from the BCR. Not on a run limited to one OS.
+  bazel:
+    needs: changes
+    if: needs.changes.outputs.any == 'true' && (!inputs.only_os || inputs.only_os == 'all')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Bazel is the version in .bazelversion (github)
+        run: |
+          have=$(bazel --version)
+          test "$have" = "bazel $(cat .bazelversion)" || { echo "bazel is '$have', .bazelversion says $(cat .bazelversion)"; exit 1; }
+
+      # crate_universe's own digest does not cover Cargo.lock or the manifests' contents, so a stale cargo-bazel-lock.json would
+      # build silently: a repin on the copy must leave both locks as committed.
+      - name: The crate lock is current
+        run: |
+          kept=$(mktemp -d)
+          cp cargo-bazel-lock.json MODULE.bazel.lock Cargo.lock "$kept"
+          CARGO_BAZEL_REPIN=1 bazel mod deps --lockfile_mode=update
+          for lock in cargo-bazel-lock.json MODULE.bazel.lock Cargo.lock; do
+            cmp "$kept/$lock" "$lock" || { echo "$lock is stale: run CARGO_BAZEL_REPIN=1 bazel mod deps --lockfile_mode=update and commit it"; exit 1; }
+          done
+
+      # The stale test sees only the files the BUILD files gather (a runfiles copy), so a BUILD file added by hand outside them
+      # is found by the generator run in diff mode over the real tree: it fails naming every file that differs or is not written.
+      - name: The BUILD files are generated
+        run: bazel run //:gazelle --config=ci -- -mode=diff
+
+      - name: Bazel test
+        run: bazel test //... --config=ci
+
+      # forge's C7, the query of build/scripts/check-repo.sh (the `check-repo` job skips it): every target tagged gpu is also
+      # tagged external, so no configuration caches a device result. A failed query fails the step.
+      - name: Every gpu target is also external (C7)
+        run: |
+          untagged=$(bazel query 'attr(tags, "(\[|, )gpu(,|\])", //...) except attr(tags, "(\[|, )external(,|\])", //...)')
+          if [ -n "$untagged" ]; then
+            printf 'tagged gpu but not external:\n%s\n' "$untagged"
+            exit 1
+          fi
+
+      - name: Stop the Bazel server
+        if: always()
+        run: bazel shutdown
+
+  # `bazel test //... --config=ci` on the Windows platform (euhedral/ci's examples/github-windows-bazel.yml): the job
+  # Gitea's `windows` job runs here with `only_os=windows-2025`, next to the workspace job's Windows leg. Every target is
+  # built on windows_x86_64; none is marked incompatible. Not on a run limited to ubuntu-latest.
+  bazel-windows:
+    needs: changes
+    if: needs.changes.outputs.any == 'true' && inputs.only_os != 'ubuntu-latest'
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Bazel is the version in .bazelversion (github)
+        run: |
+          have=$(bazel --version)
+          test "$have" = "bazel $(cat .bazelversion)" || { echo "bazel is '$have', .bazelversion says $(cat .bazelversion)"; exit 1; }
+
+      # MSVC's link.exe opens no path of 260 characters or more, and a doc test links the toolchain's rlibs from its
+      # runfiles directory (docs/design/bazel.md, "Windows path budget"). The repository's .bazelrc holds the project's
+      # flags for that (`common:windows`); the output base is a machine path, so it is not in that file. It goes in user.bazelrc, the personal layer, for now: forge's machine layer has no Windows
+      # output-base setting yet:
+      # a short one, not the runner's profile directory.
+      - name: Short output base (github)
+        run: echo "startup --output_base=C:/b" > user.bazelrc
+
+      - name: Bazel test on the Windows platform
+        env:
+          MSYS_NO_PATHCONV: "1" # Git Bash would rewrite the // in the labels as a path
+        run: bazel test //... --config=ci --platforms=@euhedral_build//platforms:windows_x86_64
+
+      - name: Stop the Bazel server
+        if: always()
+        run: bazel shutdown
+
   # Always runs, and fails only if a job failed or was cancelled: a job skipped because no crate it covers
   # was affected counts as success. This is the one check to require on a branch.
   ci-ok:
-    needs: [changes, workspace, miri-build, miri]
+    needs: [changes, workspace, bazel, bazel-windows, miri-build, miri]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
