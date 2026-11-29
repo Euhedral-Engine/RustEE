@@ -849,8 +849,12 @@ type Platform = win::Engine;
 /// - **Writes that extend a file** are synchronous on NTFS (the call returns when the data is
 ///   written). On Windows every write goes in pieces of at most 256 KiB, so that one piece is a
 ///   bounded wait for the worker that submits it.
-/// - **Dropping** an `AsyncIo` with operations in flight leaks their buffers (the kernel may still
-///   write them) and runs no continuation. The positional engine has nothing in a kernel, so it frees them.
+/// - **Dropping** an `AsyncIo` with unreaped operations still in flight in the engine leaks their
+///   buffers (the kernel may still write them) and runs no continuation; the positional engine has
+///   nothing in a kernel, so it frees them. Every continuation frame that was already reaped and
+///   not yet handed out (held back by a pull's `stop` or waiting in the ready queue) is finished
+///   through [`Frame::do_finally`] in hand-out order when the last reference to the `AsyncIo`
+///   drops, without running `execute`.
 ///
 /// **Who does what.** `request` and `pull` run at every visit of a worker, and reaping asks the kernel (a system call
 /// and a lock) and calls the application's continuations, which is heavy and high-frequency work. So they only hand
@@ -862,7 +866,12 @@ type Platform = win::Engine;
 /// system call, the operation table's lock, the application's continuations), so it leaves only through a `request`'s
 /// push. A `pull` neither pushes it nor hands it out (a worker handed it by a pull would run it through its executor
 /// with the handle's lock held).
-/// A worker runs it, as it runs any frame, so its cost is measured like any other frame's; its
+/// Reaping drains every ended operation from the engine into the internal ready queue regardless of
+/// banked demand (keeping kernel completion queues clear so backlogged submissions can enter,
+/// advancing multi-piece operations, and keeping hand-driven `reap`/`pull` and lattice `pull`
+/// liveness independent of banked demand); the ready queue stays bounded by the caller's in-flight
+/// submissions, and `request` and `pull` strictly enforce `demand` and `stop` at hand-out.
+/// A worker runs the key frame as it runs any frame, so its cost is measured like any other frame's; its
 /// recycle sends the key home. At most one reap runs at a time. A reap that found nothing is followed by a window of
 /// time (16 us, doubling to 100 us: `KeyPacing`) in which a visit pushes the key again only for something new (a
 /// submission), so that a source that only waits reads unproductive and the worker parks; a find ends the window. A continuation that
@@ -952,6 +961,21 @@ struct Out {
     held: VecDeque<Box<dyn Frame>>,
 }
 
+impl Drop for Front {
+    /// Finishes every reaped continuation frame that was never handed out (`held`, then `ready`)
+    /// through [`Frame::do_finally`], in hand-out order, so no reaped frame is dropped without
+    /// running its finalizer.
+    fn drop(&mut self) {
+        let out = self.out.get_mut();
+        while let Some(frame) = out.held.pop_front() {
+            frame.do_finally();
+        }
+        while let Some(frame) = out.ready.poll() {
+            frame.do_finally();
+        }
+    }
+}
+
 impl Front {
     pub(crate) fn new() -> Self {
         let queue = SpscQueue::<Box<dyn Frame>>::with_pool(64, 2);
@@ -976,8 +1000,20 @@ impl Front {
         self.downstream.is_complete()
     }
 
-    /// The reaping: asks the engine for the operations that ended and queues their continuations'
-    /// frames for the hand-out. Returns how many. Returns 0 at once if another reap is inside.
+    /// The reaping: drains every ended operation from `engine` and queues its continuation frame
+    /// for the hand-out. Returns how many operations were reaped, or 0 at once if another reap is
+    /// inside.
+    ///
+    /// Reaping is intentionally not capped by banked `demand`:
+    /// - Reaping and hand-out are separate layers; `out` (`request` and `pull`) enforces `demand`
+    ///   and `stop`, while `reaper` keeps kernel completion queues drained so backlogged
+    ///   submissions can enter and multi-piece operations advance their next piece.
+    /// - Hand-driven callers (`AsyncIo::reap` then `pull`) never call `request` (`demand == 0`),
+    ///   and lattice `pull` takes ready frames without banking demand; capping reaping by banked
+    ///   demand would stall both and push the key frame into empty-poll backoff while completions
+    ///   wait in the engine.
+    /// - Queued frames in `ready` and `held` are bounded by the caller's own in-flight submissions
+    ///   (`pending`), and `Front`'s `Drop` finishes any un-handed-out frame through `do_finally`.
     ///
     /// This is the work of the reap frame; it is never done by `request` or `pull`.
     pub(crate) fn reap_ready(&self, engine: &dyn Engine) -> usize {
@@ -1294,11 +1330,12 @@ impl AsyncIo {
         })
     }
 
-    /// Reaps once, by the caller: asks the engine for the operations that ended and queues their
-    /// continuations' frames for [`pull`](LatticeSource::pull) and `request`. Returns how many operations it
-    /// reaped, counting those whose continuation panicked (no frame comes out for them). Returns 0 at once if
-    /// another reap is inside. In a debug build it panics, after its counts are done, on a completion that belongs
-    /// to no operation.
+    /// Reaps once, by the caller: drains every ended operation from the engine and queues its
+    /// continuation frame for [`pull`](LatticeSource::pull) and `request`, regardless of banked
+    /// demand (which `request` and `pull` enforce at hand-out). Returns how many operations it
+    /// reaped, counting those whose continuation panicked (no frame comes out for them). Returns 0
+    /// at once if another reap is inside. In a debug build it panics, after its counts are done, on
+    /// a completion that belongs to no operation.
     ///
     /// This is the work of the key frame that `request` pushes into a lattice, which runs on a worker
     /// like any other frame. A caller that drives an `AsyncIo` by hand calls it before it pulls.
@@ -1848,3 +1885,353 @@ impl LatticeSource for AsyncIo {
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::collections::VecDeque;
+    use std::io;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use euhedral_core::frames::{Failure, Frame, FrameError, FrameHeader};
+    use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
+
+    use super::{Buf, Engine, Front, OpId, Request, Then};
+
+    #[derive(Default)]
+    struct Record {
+        executed: Mutex<Vec<u64>>,
+        finished: Mutex<Vec<u64>>,
+        failed: Mutex<Vec<u64>>,
+    }
+
+    impl Record {
+        fn executed(&self) -> Vec<u64> {
+            self.executed.lock().unwrap().clone()
+        }
+
+        fn finished(&self) -> Vec<u64> {
+            self.finished.lock().unwrap().clone()
+        }
+
+        fn failed(&self) -> Vec<u64> {
+            self.failed.lock().unwrap().clone()
+        }
+    }
+
+    struct TrackedFrame {
+        header: FrameHeader,
+        record: Arc<Record>,
+    }
+
+    impl TrackedFrame {
+        fn boxed(id: u64, record: &Arc<Record>) -> Box<dyn Frame> {
+            Box::new(Self {
+                header: FrameHeader::new(id),
+                record: record.clone(),
+            })
+        }
+    }
+
+    impl Frame for TrackedFrame {
+        fn header(&self) -> &FrameHeader {
+            &self.header
+        }
+
+        fn header_mut(&mut self) -> &mut FrameHeader {
+            &mut self.header
+        }
+
+        fn execute(&mut self) -> Result<(), FrameError> {
+            self.record
+                .executed
+                .lock()
+                .unwrap()
+                .push(self.header.id_hash());
+            Ok(())
+        }
+
+        fn do_finally(self: Box<Self>) {
+            self.record
+                .finished
+                .lock()
+                .unwrap()
+                .push(self.header.id_hash());
+        }
+
+        fn do_finally_with_error(self: Box<Self>, _error: FrameError) {
+            self.record
+                .failed
+                .lock()
+                .unwrap()
+                .push(self.header.id_hash());
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeEngine {
+        completed: Mutex<VecDeque<Box<dyn Frame>>>,
+        room_checks: AtomicUsize,
+    }
+
+    impl FakeEngine {
+        fn remaining(&self) -> usize {
+            self.completed.lock().unwrap().len()
+        }
+
+        fn room_checks(&self) -> usize {
+            self.room_checks.load(Ordering::Relaxed)
+        }
+    }
+
+    impl Engine for FakeEngine {
+        fn submit(
+            &self,
+            _request: Request,
+            _buf: Buf,
+            _then: Then,
+            _limit: Option<Duration>,
+            _taken: &Cell<bool>,
+        ) -> io::Result<OpId> {
+            unreachable!("FakeEngine tests enqueue completed frames directly")
+        }
+
+        fn cancel(&self, _id: OpId) {}
+
+        fn poll(
+            &self,
+            room: &mut dyn FnMut() -> bool,
+            offer: &mut dyn FnMut(Box<dyn Frame>) -> bool,
+        ) {
+            let mut completed = self.completed.lock().unwrap();
+            while {
+                self.room_checks.fetch_add(1, Ordering::Relaxed);
+                room()
+            } {
+                let Some(frame) = completed.pop_front() else {
+                    break;
+                };
+                if !offer(frame) {
+                    break;
+                }
+            }
+        }
+    }
+
+    struct FakeSource {
+        front: Front,
+    }
+
+    impl FakeSource {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                front: Front::new(),
+            })
+        }
+
+        fn enqueue_completed(&self, engine: &FakeEngine, frame: Box<dyn Frame>) {
+            self.front.pending.fetch_add(1, Ordering::AcqRel);
+            engine.completed.lock().unwrap().push_back(frame);
+        }
+    }
+
+    impl LatticeSource for FakeSource {
+        fn add_downstream(self: Arc<Self>, downstream: Arc<dyn LatticeReceiver>) {
+            self.front.downstream.attach(self.clone(), downstream);
+        }
+
+        fn pull(
+            &self,
+            consumer: &mut dyn FnMut(Box<dyn Frame>),
+            stop: &mut dyn FnMut(&dyn Frame) -> bool,
+            demand: u64,
+        ) -> u64 {
+            self.front.pull(consumer, stop, demand)
+        }
+
+        fn request(&self, demand: u64) {
+            if demand == 0 || self.front.is_complete() || self.front.downstream.receiver().is_none()
+            {
+                return;
+            }
+            self.front.add_demand(demand);
+            self.front.request_pending.store(true, Ordering::SeqCst);
+            self.front.serve_requests();
+        }
+
+        fn complete(&self) {
+            self.front.downstream.complete();
+        }
+
+        fn is_complete(&self) -> bool {
+            self.front.is_complete()
+        }
+    }
+
+    #[derive(Default)]
+    struct CollectReceiver {
+        frames: Mutex<Vec<Box<dyn Frame>>>,
+    }
+
+    impl CollectReceiver {
+        fn ids(&self) -> Vec<u64> {
+            self.frames
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|frame| frame.header().id_hash())
+                .collect()
+        }
+    }
+
+    impl LatticeTerminal for CollectReceiver {
+        fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
+    }
+
+    impl LatticeReceiver for CollectReceiver {
+        fn push(&self, frame: Box<dyn Frame>) {
+            self.frames.lock().unwrap().push(frame);
+        }
+
+        fn on_complete(&self) {}
+
+        fn on_error(&self, _error: Failure) {}
+    }
+
+    #[test]
+    fn dropping_front_finishes_held_and_ready_frames_in_hand_out_order() {
+        let record = Arc::new(Record::default());
+        let engine = FakeEngine::default();
+        let source = FakeSource::new();
+        for id in [1, 2, 3, 4] {
+            source.enqueue_completed(&engine, TrackedFrame::boxed(id, &record));
+        }
+        assert_eq!(source.front.reap_ready(&engine), 4);
+
+        // Pull frame 1 and stop on frame 2: frame 2 moves into `out.held`, while 3 and 4 stay in
+        // `out.ready`.
+        let mut handed = Vec::new();
+        let pulled = source.pull(
+            &mut |frame| handed.push(frame),
+            &mut |frame| frame.header().id_hash() == 2,
+            8,
+        );
+        assert_eq!(pulled, 1);
+        assert_eq!(handed[0].header().id_hash(), 1);
+        assert!(record.finished().is_empty());
+
+        drop(source);
+
+        assert_eq!(
+            record.finished(),
+            vec![2, 3, 4],
+            "Front::drop must finish held then ready frames via do_finally in hand-out order"
+        );
+        assert!(record.executed().is_empty());
+        assert!(record.failed().is_empty());
+    }
+
+    #[test]
+    fn dropping_front_finishes_ready_frames_when_none_are_held() {
+        let record = Arc::new(Record::default());
+        let engine = FakeEngine::default();
+        let source = FakeSource::new();
+        for id in [10, 20, 30] {
+            source.enqueue_completed(&engine, TrackedFrame::boxed(id, &record));
+        }
+        assert_eq!(source.front.reap_ready(&engine), 3);
+
+        drop(source);
+
+        assert_eq!(record.finished(), vec![10, 20, 30]);
+        assert!(record.executed().is_empty());
+        assert!(record.failed().is_empty());
+    }
+
+    #[test]
+    fn dropping_front_finishes_held_frame_when_ready_is_empty() {
+        let record = Arc::new(Record::default());
+        let engine = FakeEngine::default();
+        let source = FakeSource::new();
+        source.enqueue_completed(&engine, TrackedFrame::boxed(42, &record));
+        assert_eq!(source.front.reap_ready(&engine), 1);
+
+        let pulled = source.pull(
+            &mut |_| panic!("stop matched the only frame"),
+            &mut |_| true,
+            8,
+        );
+        assert_eq!(pulled, 0);
+        assert!(record.finished().is_empty());
+
+        drop(source);
+
+        assert_eq!(record.finished(), vec![42]);
+        assert!(record.executed().is_empty());
+        assert!(record.failed().is_empty());
+    }
+
+    #[test]
+    fn reap_ready_drains_engine_regardless_of_demand_while_hand_out_caps_delivery() {
+        let record = Arc::new(Record::default());
+        let engine = FakeEngine::default();
+        let source = FakeSource::new();
+        let downstream = Arc::new(CollectReceiver::default());
+        source.clone().add_downstream(downstream.clone());
+
+        for id in [1, 2, 3, 4, 5] {
+            source.enqueue_completed(&engine, TrackedFrame::boxed(id, &record));
+        }
+
+        // With zero banked demand, reaping still drains every completed operation from the engine
+        // into `ready`, and pushes nothing downstream.
+        assert_eq!(source.front.reap_ready(&engine), 5);
+        assert_eq!(engine.remaining(), 0);
+        assert!(engine.room_checks() >= 5);
+        assert!(downstream.ids().is_empty());
+        assert_eq!(source.front.pending(), 5);
+
+        // Requesting 2 pushes only 2 frames downstream, leaving 3, 4, and 5 queued.
+        source.request(2);
+        assert_eq!(downstream.ids(), vec![1, 2]);
+        assert_eq!(source.front.pending(), 3);
+
+        // A pull that stops on frame 3 holds frame 3 in `out.held` without banking demand.
+        assert_eq!(
+            source.pull(
+                &mut |_| panic!("stop matched frame 3"),
+                &mut |frame| frame.header().id_hash() == 3,
+                4,
+            ),
+            0
+        );
+
+        // More completions arriving while banked demand is 0 and frames wait in `held` and `ready`
+        // are still drained from the engine on the next reap.
+        for id in [6, 7] {
+            source.enqueue_completed(&engine, TrackedFrame::boxed(id, &record));
+        }
+        assert_eq!(source.front.reap_ready(&engine), 2);
+        assert_eq!(engine.remaining(), 0);
+        assert_eq!(source.front.pending(), 5);
+
+        // Pulling with demand 2 delivers `held` first (3), then `ready` (4), never exceeding demand.
+        let mut pulled_ids = Vec::new();
+        let pulled = source.pull(
+            &mut |frame| pulled_ids.push(frame.header().id_hash()),
+            &mut |_| false,
+            2,
+        );
+        assert_eq!(pulled, 2);
+        assert_eq!(pulled_ids, vec![3, 4]);
+        assert_eq!(source.front.pending(), 3);
+
+        // Dropping the source finishes the remaining reaped frames (5, 6, 7) via do_finally.
+        drop(source);
+        assert_eq!(record.finished(), vec![5, 6, 7]);
+        assert!(record.executed().is_empty());
+        assert!(record.failed().is_empty());
+    }
+}
