@@ -3,6 +3,18 @@
 Changes to the lattice's execution model, newest first. Each entry says what changed, why, how to use it, its exact
 semantics and the tests that pin it.
 
+## The Gitea repo check uses a git-only checkout under the system PATH (build) (2026-11-29)
+
+**What.** The Gitea `check-repo` job replaces `actions/checkout@v4` with a git-only checkout step (`Check out the commit (gitea)`) that runs under `PATH=/usr/bin:/bin` and the job's absolute shell. No step in `check-repo` uses a `uses:` action.
+
+**Why.** `actions/checkout@v4` defaults its `token` input to `${{ github.token }}` and launches `node` by name from the image's `PATH`. Because `/cache` precedes system directories on the image's `PATH` and an earlier pull request job can write to `/cache`, a planted `node` binary would receive the job token and could alter `GITHUB_ENV` or `GITHUB_PATH` for later token-holding steps.
+
+**How to use.** Nothing to do. Every step of `check-repo` runs with `PATH=/usr/bin:/bin` and the absolute shell. Three steps hold `${{ github.token }}` in their environment: the checkout step, the forge fetch step, and the repo check step.
+
+**Semantics.** The checkout step fetches `${{ github.ref }}` shallowly (`--depth 1`) with the token passed as a one-command HTTP header scoped to `${{ github.server_url }}` and `http.followRedirects=false`, writes no credentials to git configuration, fails if `FETCH_HEAD` does not equal `${{ github.sha }}`, and checks out detached `FETCH_HEAD`. A missing server URL or a moved ref fails the job.
+
+**Tests.** `scripts/ci/test_workflow_twins.py` pins the checkout step's environment, exact script, and safety invariants, requires that `check-repo` has no `uses:` step and sets `PATH=/usr/bin:/bin` on every step, pins all three token holders, and tests that adding a `uses:` step or weakening the checkout or environment safety checks fails validation; the new checks fail on the previous workflow.
+
 ## The piece size of an `AsyncIo` read and send is the caller's setting (io) (2026-11-26)
 
 **What.** `AsyncIoOptions` gains `read_piece`, `send_piece`, `write_piece` (positional engine and Windows), `attempts_per_poll` and `pieces_per_turn` (positional engine), and `ReadOptions` (non-exhaustive, built with `ReadOptions::with_piece`) with `AsyncIo::read_with` and `read_into_with` sets the piece of one read. `DEFAULT_PIECE` (256 KiB, the value every read, send and cut write used), `DEFAULT_ATTEMPTS_PER_POLL` (64), `DEFAULT_PIECES_PER_TURN` (4) and `MAX_PIECE` are public. `read` and `read_into` use the `AsyncIo`'s `read_piece`.
