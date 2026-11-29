@@ -12,10 +12,13 @@
 //!   (Java's plain `marker` and `lane`); a stage merges its inputs from its predecessors when it runs.
 //! - **External edges** wait on a closable stack per stage (Java `StageFrame.externals`), sealed `Submitted` when the
 //!   stage submitted and `Swept` when its quantum quiesced without it. Each external edge also holds one live count on
-//!   its target quantum from [`StageGraph::start`] until it arrives (and its marker frames finish for an unhalted
-//!   [`EdgeKind::Completion`] edge), so none of the target quantum's [`Stage::abandoned`] hooks run while any incoming
-//!   external edge is still outstanding — even after a kill or early stage failure (see [`Stage::abandoned`] and
-//!   [`ExternalEdge`] for the derivation from `euhedral-core` and `euhedral-data-structures` guarantees).
+//!   its target quantum from [`StageGraph::start`] until it arrives — or, for an [`EdgeKind::Completion`] edge with
+//!   upstream markers whose target is unhalted at arrival, until its killable marker frames finish (waiting for marker
+//!   completion while the target is unkilled, or canceling immediately without waiting for unreached upstream markers
+//!   if the target is killed mid-flight; a target already halted at arrival skips marker frames altogether) — so none
+//!   of the target quantum's [`Stage::abandoned`] hooks run while any incoming external edge is still outstanding —
+//!   even after a kill or early stage failure (see [`Stage::abandoned`] and [`ExternalEdge`] for the derivation from
+//!   `euhedral-core` and `euhedral-data-structures` guarantees).
 //! - **The retirement boundary** is the latest marker per used lane (Java `usedLanes`). With lanes that can be controlled
 //!   it is Java's `quiesce`: the other lanes join the retire lane on the device and one retirement armed there ends the
 //!   quantum (the retire lane is a lane the quantum used: its home lane when it used that, else the lowest it used with
@@ -431,10 +434,14 @@ pub trait Stage<Q, L: DeviceQueue + ?Sized = dyn DeviceQueue>: Send + Sync {
     ///
     /// None of a quantum's `abandoned` hooks run while any [`ExternalEdge`] targeting that quantum is still
     /// outstanding — even if the quantum's kill switch is already set or an earlier stage in the quantum has already
-    /// failed. Every `abandoned` hook runs strictly after every incoming [`ExternalEdge`] has arrived: whether the
-    /// upstream stage submitted normally, completed its markers (for an unhalted [`EdgeKind::Completion`] edge), or its
-    /// upstream quantum quiesced and swept its waiters after running its own `abandoned` hooks. With multiple incoming
-    /// external edges, `abandoned` runs only after the last external edge arrives.
+    /// failed. Every `abandoned` hook runs strictly after every incoming [`ExternalEdge`] has arrived — whether the
+    /// upstream stage submitted normally or its upstream quantum quiesced and swept its waiters after running its own
+    /// `abandoned` hooks. For an [`EdgeKind::Completion`] edge carrying upstream markers, if the target quantum is
+    /// unhalted at arrival the edge's live hold passes to killable marker frames: an unkilled failing target still
+    /// waits for those upstream markers to complete before `abandoned` runs, whereas killing the target mid-flight
+    /// cancels those marker frames immediately so `abandoned` runs without waiting for unreached upstream markers (and a
+    /// target already halted at arrival skips marker frames altogether). With multiple incoming external edges,
+    /// `abandoned` runs only after the last external edge arrives (and any still-live completion marker frames finish).
     ///
     /// **Derivation from lower-crate guarantees.**
     ///
@@ -453,10 +460,13 @@ pub trait Stage<Q, L: DeviceQueue + ?Sized = dyn DeviceQueue>: Send + Sync {
     ///   one hold per incoming [`ExternalEdge`] before offering any root frame or subscribing any edge; each upstream
     ///   stage's intrusive `TakeAllStack` delivers every subscribed edge exactly once via its winning `AcqRel` seal
     ///   (`Submitted` on submission, or `Swept` at quiesce after the upstream quantum's own `abandoned` hooks) or
-    ///   immediate `Err` refusal; that edge's live hold is dropped (`AcqRel` `fetch_sub`) only after arrival (or after
-    ///   the last marker frame finishes for an unhalted [`EdgeKind::Completion`] edge); and quiesce — the sole caller
-    ///   of `abandoned` — runs only on the unique `1 -> 0` transition of the live count. Every write before an upstream
-    ///   stage submits or finishes its own `abandoned` hooks therefore happens-before `abandoned` on the target quantum.
+    ///   immediate `Err` refusal; that edge's live hold is dropped (`AcqRel` `fetch_sub`) only after arrival (or, for
+    ///   an [`EdgeKind::Completion`] edge with upstream markers whose target is unhalted at arrival, after its last
+    ///   killable marker frame finishes — on marker completion while unkilled, or on cancellation if the target is
+    ///   killed mid-flight); and quiesce — the sole caller of `abandoned` — runs only on the live count's final
+    ///   `1 -> 0` transition (once `hold_killed_work` has no unreached device markers left to hold). Every write before
+    ///   an upstream stage submits or finishes its own `abandoned` hooks therefore happens-before `abandoned` on the
+    ///   target quantum.
     fn abandoned(&self, quantum: &Q, home: &L) {
         let _ = (quantum, home);
     }
@@ -772,21 +782,23 @@ impl fmt::Debug for QuantumRef {
 /// # Hold on the target quantum's `Stage::abandoned` hooks
 ///
 /// Each `ExternalEdge` also holds one live count on the **target** quantum from [`StageGraph::start`] until the edge
-/// arrives (and, for an unhalted [`Completion`](EdgeKind::Completion) edge with upstream markers, until its marker
-/// frames finish). While any `ExternalEdge` targeting a quantum is still outstanding, none of that quantum's
-/// [`Stage::abandoned`] hooks run — even if the quantum is already killed or an earlier stage failed. With multiple
-/// external edges targeting the same quantum, [`Stage::abandoned`] runs only after the last edge arrives, and every
-/// write before an upstream stage submits or finishes its own `abandoned` hooks happens-before `abandoned` on the
-/// target quantum.
+/// arrives — or, for a [`Completion`](EdgeKind::Completion) edge with upstream markers whose target is unhalted at
+/// arrival, until its killable marker frames finish (waiting for marker completion while the target is unkilled, or
+/// canceling immediately without waiting for unreached upstream markers if the target is killed mid-flight; a target
+/// already halted at arrival skips marker frames altogether). While any `ExternalEdge` targeting a quantum is still
+/// outstanding, none of that quantum's [`Stage::abandoned`] hooks run — even if the quantum is already killed or an
+/// earlier stage failed. With multiple external edges targeting the same quantum, [`Stage::abandoned`] runs only after
+/// the last edge arrives (and any still-live completion marker frames finish), and every write before an upstream stage
+/// submits or finishes its own `abandoned` hooks happens-before `abandoned` on the target quantum.
 ///
 /// **Derivation from lower-crate guarantees.** This follows from `euhedral-core`'s single-finalizer frame lifecycle
 /// ([`AbstractExecutor::run`](euhedral_core::generics::AbstractExecutor::run) calls [`Frame::do_finally`] or
 /// [`Frame::do_finally_with_error`] once per frame, including killed frames, and [`FrameSink::offer`] returns any
 /// refused frame in `Err` to be ended in place) and `euhedral-data-structures`'s release-acquire queue publication
 /// ([`MpmcQueue`] run/frame pools and [`MpscQueue`](euhedral_data_structures::queues::MpscQueue) sinks/completions),
-/// together with `StageGraph`'s `Release`/`AcqRel` live count (`roots + 1 + edges` at `start`, decremented on arrival)
-/// and each upstream stage's `AcqRel`-sealed `TakeAllStack` (sealed `Submitted` on submission or `Swept` at quiesce
-/// after the upstream quantum's own [`Stage::abandoned`] hooks).
+/// together with `StageGraph`'s `Release`/`AcqRel` live count (`roots + 1 + edges` at `start`, decremented on arrival
+/// or when its killable completion marker frames finish) and each upstream stage's `AcqRel`-sealed `TakeAllStack`
+/// (sealed `Submitted` on submission or `Swept` at quiesce after the upstream quantum's own [`Stage::abandoned`] hooks).
 #[derive(Clone, Debug)]
 pub struct ExternalEdge {
     pub from: QuantumRef,
@@ -10343,7 +10355,9 @@ mod tests {
     }
 
     /// `Stage::abandoned` runs strictly after the upstream external edge arrives — whether the upstream stage submits
-    /// normally, completes its marker (for an unhalted `Completion` edge), is killed, or fails and is abandoned.
+    /// normally, is killed, or fails and is abandoned — and for `EdgeKind::Completion`, waits for upstream marker
+    /// completion when the target fails without being killed, while running immediately after arrival/cancellation
+    /// without waiting for unreached upstream markers when the target is killed mid-flight or already halted at arrival.
     #[test]
     fn abandoned_runs_strictly_after_upstream_arrival_on_submit_completion_kill_and_failure() {
         // 1. Normal upstream submission (`EdgeKind::Submission`).
@@ -10484,6 +10498,154 @@ mod tests {
             assert_eq!(premature.load(Ordering::Acquire), 0);
             assert_eq!(verified.load(Ordering::Acquire), 2);
             assert_eq!(h.abandoned(2), [0, 1]);
+            assert_eq!(up.live(), 0);
+            assert_eq!(down.live(), 0);
+        }
+
+        // 2b. Target killed mid-flight after an `EdgeKind::Completion` edge armed its killable marker frame:
+        // `Completions::reap` cancels the marker frame immediately so `abandoned` runs after upstream submission
+        // without waiting for the unreached upstream marker (while retirement still covers that marker).
+        {
+            let h = Harness::new(1);
+            let arrivals = Arc::new(AtomicUsize::new(0));
+            let premature = Arc::new(AtomicUsize::new(0));
+            let verified = Arc::new(AtomicUsize::new(0));
+
+            let up = build_upstream_graph(
+                &h,
+                &[(
+                    None,
+                    &[0],
+                    Act::Submit,
+                    GateAct::Pass,
+                    Some(arrivals.clone()),
+                )],
+                &[],
+            );
+            let down = build_downstream_check_graph(
+                &h,
+                &[
+                    (None, &[], Act::Cpu, GateAct::Pass),
+                    (None, &[], Act::Cpu, GateAct::Pass),
+                ],
+                &[(0, 1, Submission)],
+                &arrivals,
+                1,
+                0,
+                &premature,
+                &verified,
+            );
+
+            let u_ref = up.start(1, alive(), Vec::new()).unwrap();
+            let kill_down = alive();
+            let _ = down
+                .start(
+                    2,
+                    kill_down.clone(),
+                    [ExternalEdge {
+                        from: u_ref,
+                        from_stage: StageId(0),
+                        to_stage: StageId(1),
+                        kind: Completion,
+                    }],
+                )
+                .unwrap();
+
+            // Upstream submits marker 1 on lane 0 while downstream is unhalted, arming the killable marker frame.
+            // Downstream stage 0 finishes, leaving only that armed completion marker frame holding downstream live.
+            h.pump();
+            assert_eq!(arrivals.load(Ordering::Acquire), 1);
+            assert_eq!(h.hands[0].completed(), 0);
+            assert_eq!(h.ran(2), [0]);
+            assert!(h.abandoned(2).is_empty());
+            assert_eq!(down.live(), 1);
+
+            // Kill downstream mid-flight while lane 0 marker 1 is still unreached: the killable marker frame is
+            // canceled immediately and `abandoned` runs on stage 1 without waiting for lane 0 to finish.
+            kill_down.store(true, Ordering::Release);
+            h.pump();
+            assert_eq!(h.hands[0].completed(), 0);
+            assert_eq!(arrivals.load(Ordering::Acquire), 1);
+            assert_eq!(premature.load(Ordering::Acquire), 0);
+            assert_eq!(verified.load(Ordering::Acquire), 1);
+            assert_eq!(h.abandoned(2), [1]);
+            assert!(
+                h.retired(2).is_empty(),
+                "retirement boundary still waits for the upstream marker taken over at quiesce"
+            );
+            assert_eq!(down.live(), 1);
+
+            h.hands[0].finish();
+            h.pump();
+            assert_eq!(h.retired(2), [QuantumOutcome::Killed]);
+            assert_eq!(up.live(), 0);
+            assert_eq!(down.live(), 0);
+        }
+
+        // 2c. Pre-killed target with an `EdgeKind::Completion` edge: `abandoned` still waits for upstream submission
+        // arrival, then skips marker frames altogether and runs without waiting for the unreached upstream marker.
+        {
+            let h = Harness::new(1);
+            let up_gates = gates();
+            let arrivals = Arc::new(AtomicUsize::new(0));
+            let premature = Arc::new(AtomicUsize::new(0));
+            let verified = Arc::new(AtomicUsize::new(0));
+
+            let up = build_upstream_graph(
+                &h,
+                &[(
+                    None,
+                    &[0],
+                    Act::Submit,
+                    GateAct::Hold(up_gates.clone()),
+                    Some(arrivals.clone()),
+                )],
+                &[],
+            );
+            let down = build_downstream_check_graph(
+                &h,
+                &[(None, &[], Act::Cpu, GateAct::Pass)],
+                &[],
+                &arrivals,
+                1,
+                0,
+                &premature,
+                &verified,
+            );
+
+            let u_ref = up.start(1, alive(), Vec::new()).unwrap();
+            let _ = down
+                .start(
+                    2,
+                    Arc::new(AtomicBool::new(true)),
+                    [ExternalEdge {
+                        from: u_ref,
+                        from_stage: StageId(0),
+                        to_stage: StageId(0),
+                        kind: Completion,
+                    }],
+                )
+                .unwrap();
+
+            h.pump();
+            assert_eq!(arrivals.load(Ordering::Acquire), 0);
+            assert!(h.abandoned(2).is_empty());
+
+            // Upstream submits marker 1 on lane 0: the pre-killed target skips marker frames and abandons immediately
+            // even though lane 0 has not reached marker 1 yet.
+            lock(&up_gates).pop().unwrap().release();
+            h.pump();
+            assert_eq!(h.hands[0].completed(), 0);
+            assert_eq!(arrivals.load(Ordering::Acquire), 1);
+            assert_eq!(premature.load(Ordering::Acquire), 0);
+            assert_eq!(verified.load(Ordering::Acquire), 1);
+            assert_eq!(h.abandoned(2), [0]);
+            assert!(h.retired(2).is_empty());
+            assert_eq!(down.live(), 1);
+
+            h.hands[0].finish();
+            h.pump();
+            assert_eq!(h.retired(2), [QuantumOutcome::Killed]);
             assert_eq!(up.live(), 0);
             assert_eq!(down.live(), 0);
         }
