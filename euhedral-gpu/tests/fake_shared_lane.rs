@@ -452,7 +452,7 @@ fn fixture(
         })
         .collect();
     for &(a, b) in edges {
-        spec.edge(ids[a], ids[b], EdgeKind::Submission);
+        spec.edge(ids[a], ids[b], EdgeKind::Submission).unwrap();
     }
     let retired: Retired = Arc::new(Mutex::new(Vec::new()));
     let log = retired.clone();

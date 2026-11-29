@@ -24,7 +24,7 @@ so it needs no thread of its own. It does not re-export `euhedral-core`: import 
 | [`lake`](src/lake.rs) | `Lake`, `UnitGuard` and `LakeClosed`: the pool of ready work of one kind, as several ingest sinks that attach to the lattice for a busy period; offering reads the attached set with no lock. A `FrameSink`. |
 | [`lanes`](src/lanes.rs) | `LanePool`, `LanePoolBuilder`, `LaneId`, `Marker` and the trait `DeviceQueue`: device timelines that are queried, never waited on. |
 | [`lane_source`](src/lane_source/mod.rs) | `LaneSource`, a `LatticeSource` per device lane; the traits it drives (`LaneSubmit`, `LaneState`, `LaneWork` with `Outcome` and `LaneCx`); `LaneIntakes`, `LaneInputs`, `Deliver` and `GroupId` for delivery; `LaneMetrics`. |
-| [`stage_graph`](src/stage_graph.rs) | `StageGraph` and its spec (`StageGraphSpec`, `StageSpec`, `StageId`, `EdgeKind`), the `Stage` trait with `StageCx`, `Submitted` and `StageError`, `QuantumOutcome`, `ExternalEdge`, `QuantumRef`, `GraphRuntime`, `RetryCounts`, `GraphError` and `DEFAULT_RETRY_BACKSTOP`. |
+| [`stage_graph`](src/stage_graph.rs) | `StageGraph` and its spec (`StageGraphSpec`, `StageSpec`, `StageId`, `EdgeKind`), the `Stage` trait with `StageCx`, `Submitted` and `StageError`, `QuantumOutcome`, `ExternalEdge`, `QuantumRef`, `GraphRuntime`, `RetryCounts`, `GraphError`, `StartError` and `DEFAULT_RETRY_BACKSTOP`. |
 | [`testing`](src/testing.rs) | `FakeDevice`, an in-order fake `DeviceQueue` (on the wall clock, or on a `StepClock` the test sets), `FakeLanes`, a stepped fake `LaneSubmit`, and `StageHarness`, which calls a custom `Stage`'s `run`, `pass_gate` and `abandoned` directly, with no graph. Feature `testing`. |
 | crate root | Every type above, re-exported; `ThreadUsage` (the calling thread's CPU time and involuntary context switches, to tell a preempted callback from a slow one; measured on Linux and Android). |
 
@@ -272,8 +272,10 @@ assert_eq!(out.0.load(std::sync::atomic::Ordering::SeqCst), 2);
 
 ### Stage graphs
 
-A `StageGraph<Q>` is a static DAG of stages run once per **quantum** `Q`: the unit of work the
-graph is started for. Edges say when a stage's successor may run:
+A `StageGraph<Q>` is a static DAG of stages (unbounded in count; memory is the caller's
+responsibility) run once per **quantum** `Q`: the unit of work the graph is started for.
+`StageGraphSpec::edge`, validation and `StageGraph::start` refuse an unknown `StageId` with a
+returned error instead of panicking. Edges say when a stage's successor may run:
 
 - a **submission** edge: when the predecessor submitted (the successor waits on the device);
 - a **completion** edge: when the predecessor's work completed (its marker was reached, or its

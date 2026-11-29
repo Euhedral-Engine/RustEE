@@ -513,7 +513,9 @@ impl Ctx {
             lanes: vec![LaneId(COMPUTE_A), LaneId(COMPUTE_B)],
         });
         spec.edge(fetch, parse, EdgeKind::Completion)
-            .edge(parse, compute, EdgeKind::Submission);
+            .unwrap()
+            .edge(parse, compute, EdgeKind::Submission)
+            .unwrap();
         let device = ctx.device.clone();
         let runtime = GraphRuntime {
             stages: ctx.stages.clone(),

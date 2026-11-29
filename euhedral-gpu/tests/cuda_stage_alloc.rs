@@ -193,7 +193,7 @@ fn warm_stages_submit_and_quanta_run_without_allocating() {
         ordered: None,
         lanes: vec![LaneId(1)],
     });
-    spec.edge(first, second, EdgeKind::Submission);
+    spec.edge(first, second, EdgeKind::Submission).unwrap();
     let retired = Arc::new(AtomicUsize::new(0));
     let counted = retired.clone();
     let value = Arc::new(AtomicUsize::new(0));

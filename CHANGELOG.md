@@ -3,6 +3,22 @@
 Changes to the lattice's execution model, newest first. Each entry says what changed, why, how to use it, its exact
 semantics and the tests that pin it.
 
+## Stage counts are unbounded and unknown stage ids are refused by return value (`euhedral-graph`) (2026-11-29)
+
+**What.** `StageId` widens from `StageId(pub u16)` to `StageId(pub usize)`, and `StageGraphSpec::stage` no longer caps a graph at 65,536 stages or panics. `Placement::Fixed` and `LanePool::choose` take `usize` stage indices instead of `u16`. `StageGraphSpec::edge` now returns `Result<&mut Self, GraphError>` and refuses any `from` or `to` id that names no stage in the spec. `StageGraph::start` now returns `Result<QuantumRef, StartError<Q>>` (re-exported at the crate root) and refuses any `ExternalEdge` whose `to_stage` or `from_stage` names no stage, handing `quantum` back inside `StartError`.
+
+**Why.** `StageGraphSpec::stage` panicked on the 65,537th stage (`u16::try_from`), and `StageGraph::start` panicked on an out-of-range `ExternalEdge` (`to_stage` asserted, `from_stage` indexed past the upstream run's stage slice). The stage count belongs to the caller's memory budget, and invalid stage ids are refusals returned as values rather than panics.
+
+**How to use.** Construct `StageId` from `usize` (or use the ids returned by `StageGraphSpec::stage`), handle `Result` from `StageGraphSpec::edge` (`spec.edge(a, b, kind)?`) and `StageGraph::start` (`graph.start(quantum, kill, external)?`), and pass `fn(usize) -> usize` to `Placement::Fixed`.
+
+**Semantics.**
+- `StageGraphSpec::stage` accepts any number of stages a `Vec` can hold and cannot panic on a count limit; memory is the caller's responsibility.
+- `StageGraphSpec::edge` checks both endpoints against the stages already added; on an unknown id it leaves `edges` unchanged and returns `Err(GraphError::UnknownStage(id))`. `StageGraphSpec::validate` and `StageGraph::new` keep the same check.
+- `StageGraph::start` validates every `ExternalEdge`'s `to_stage` against this graph and `from_stage` against the upstream quantum before binding `quantum` or incrementing `live()`. On refusal, every earlier staged external edge's pin is released, the pooled run returns to the pool, nothing starts, and `Err(StartError { quantum, error })` returns the quantum to the caller. After warm-up, valid starts still allocate nothing.
+- Topology construction, path predecessors, cycle reporting, `Placement::Fixed`, external-edge delivery, stage failures and hook panics preserve the full `usize` stage id without narrowing.
+
+**Tests.** `euhedral-graph`: `a_graph_with_more_than_65536_stages_builds_and_runs_to_its_sink` (builds and runs two 65,537-stage quanta with `Placement::Fixed` and an external edge on `StageId(65_536)`), `an_edge_naming_a_missing_stage_is_refused` (refuses out-of-range `from` and `to` on `edge` and `validate`), `start_refuses_an_external_edge_naming_a_missing_stage_and_hands_the_quantum_back` (refuses out-of-range `to_stage` and `from_stage`, rolls back earlier pins, and reuses the pooled run), `wide_stage_ids_survive_cycles_failures_and_hook_panics` (cycles, failures and hooks at `StageId(65_536)`), and `a_fixed_placement_is_a_function_of_the_stage_whichever_thread_asks` (stage index 65,536 in `lanes.rs`).
+
 ## Reused `Args` buffers zero alignment padding so equality matches fresh ones (`euhedral-gpu`) (2026-11-29)
 
 **What.** `Args::push` zeroes alignment padding bytes between arguments, `Args::arg` delegates to `Args::push`, `Args::assign` copies only the used storage words, and `Args` implements `Eq`.
