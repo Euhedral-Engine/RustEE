@@ -126,7 +126,8 @@ fn a_quantum_with_no_lane_allocates_nothing_after_warm_up_and_runs_only_its_stag
             lanes: Vec::new(),
         });
     }
-    spec.edge(StageId(0), StageId(1), EdgeKind::Submission);
+    spec.edge(StageId(0), StageId(1), EdgeKind::Submission)
+        .unwrap();
     let retired = Arc::new(AtomicUsize::new(0));
     let counted = retired.clone();
     let graph = StageGraph::new(
