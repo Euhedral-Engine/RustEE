@@ -3,6 +3,18 @@
 Changes to the lattice's execution model, newest first. Each entry says what changed, why, how to use it, its exact
 semantics and the tests that pin it.
 
+## `Planner::orders_pending` counts before offering, and `GiveBacks` / `Moves` use `MpscQueue` (memory) (2026-11-29)
+
+**What.** `Planner::claim_or_reclaim` now increments `orders_pending` before offering a give-back order to its queue, and rolls back `orders_pending` and the `ordered` byte counters cleanly if an offer were ever refused. Both `Planner`'s give-back order queue and `Mover`'s move completion queue now use unbounded `MpscQueue` instead of `MpmcQueue`, with the single `Consumer` handle held inside `GiveBacks`'s and `Moves`'s `SourceCell` state; `Mover::finish_task` delivers inline rather than silently dropping if an offer were ever refused.
+
+**Why.** Incrementing `orders_pending` after `offer` allowed a worker calling `GiveBacks::pull` or `GiveBacks::request` immediately after publication to decrement `orders_pending` past zero (underflowing transiently to `u64::MAX`). Both queues have multiple producers and a single consumer serialized by `SourceCell`, so `MpmcQueue`'s consumer lock was unnecessary and `MpscQueue` makes the single-consumer role structural.
+
+**How to use.** Nothing changes for callers: `Planner::claim_or_reclaim`, `Planner::orders_pending`, `Planner::give_backs`, `Mover::moves`, and `GiveBacks`/`Moves` keep the same public API.
+
+**Semantics.** `Planner::orders_pending` never underflows when a worker drains an order immediately after it is offered. Both queues remain unbounded chunked queues (`MpscQueue::new`) and deliver any number of queued orders or completions across chunk boundaries without dropping. Neither queue panics on a refused offer: `Planner::claim_or_reclaim` rolls back its accounting (`orders_pending`, per-slot `ordered`, and location `ordered`) and omits the order from `ClaimResult::Reclaiming`, while `Mover::finish_task` invokes the handler directly.
+
+**Tests.** `planner::tests::orders_pending_never_underflows_when_drained_immediately_after_offer` (unit test with a deterministic post-offer hook; fails on the previous post-offer increment with `u64::MAX`), `more_than_one_chunk_of_give_back_orders_delivers_every_order_without_dropping` (`euhedral-memory/tests/planner.rs`), and `more_than_one_chunk_of_move_completions_delivers_every_completion_without_dropping` (`euhedral-memory/tests/tiers.rs`).
+
 ## The Gitea repo check uses a git-only checkout under the system PATH (build) (2026-11-29)
 
 **What.** The Gitea `check-repo` job replaces `actions/checkout@v4` with a git-only checkout step (`Check out the commit (gitea)`) that runs under `PATH=/usr/bin:/bin` and the job's absolute shell. No step in `check-repo` uses a `uses:` action.
