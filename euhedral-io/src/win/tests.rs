@@ -11,13 +11,13 @@ use std::time::Duration;
 
 use euhedral_core::frames::{Frame, FrameHeader};
 
-use super::handles::RouteState;
+use super::handles::{Claim, RouteState};
 use super::sim::{Op, Sim};
 use super::sys::{
     Handle, IORING_VERSION_3, RingProbe, SockAddr, hresult_error, socket_status_error,
     verbatim_path,
 };
-use super::{Engine, Join, MAX_PIECE};
+use super::{Engine, Join, JoinClaim, MAX_PIECE};
 use crate::DEFAULT_PIECE;
 use crate::{
     AsyncIoOptions, Buf, Cancelled, Create, Engine as EngineTrait, Front, IoBuf, IoDone,
@@ -2608,10 +2608,10 @@ fn a_file_a_ring_serves_is_taken_by_the_port_route_and_ends_with_the_refusal() {
 #[test]
 fn a_handle_the_set_cannot_hold_is_taken_and_ends_with_an_error() {
     let h = Harness::new();
-    h.sim.mint_next(usize::MAX - 1);
+    h.sim.mint_next(usize::MAX);
     let to = std::net::SocketAddr::from(([127, 0, 0, 1], 80));
     let sock = h.engine.new_socket(to).unwrap();
-    assert_eq!(sock, usize::MAX - 1);
+    assert_eq!(sock, usize::MAX);
     h.submit(
         Request::Recv { sock },
         IoBuf {
@@ -2664,4 +2664,240 @@ fn a_socket_of_a_value_a_ring_once_served_joins_the_port() {
     h.engine.routes.claim(sock, RouteState::Ring);
     assert!(matches!(h.engine.join_port(sock, true), Join::Ready));
     assert_eq!(h.engine.routes.get(sock), Some(RouteState::Joined));
+}
+
+#[test]
+fn a_held_operation_gets_the_real_error_when_the_claimers_associate_fails() {
+    let h = Harness::new();
+    let file = h.sim.file(&content(100));
+    // `ERROR_INVALID_HANDLE` (6): a non-87 error, not "belongs to another completion port".
+    h.sim.fail_associate(file, 6);
+    let (engine, front) = (h.engine.clone(), h.front.clone());
+    let (first, second) = with_second_operation_inside_associate(
+        &h,
+        || h.read(file, 0, 10, 1),
+        move || {
+            front.pending.fetch_add(1, Ordering::AcqRel);
+            engine
+                .submit(
+                    Request::Read {
+                        file,
+                        offset: 10,
+                        piece: DEFAULT_PIECE,
+                    },
+                    IoBuf {
+                        bytes: vec![0; 10],
+                        filled: 0,
+                    }
+                    .into(),
+                    io_then(2),
+                    None,
+                    &Cell::new(false),
+                )
+                .map(|_| ())
+        },
+    );
+    first.unwrap();
+    second.lock().unwrap().take().unwrap().unwrap();
+    let done = h.drain(2);
+    assert_eq!(
+        done.iter().map(|d| d.header.id_hash()).collect::<Vec<_>>(),
+        tag_ids([1, 2])
+    );
+    for done in done {
+        let error = ended(done).result.unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(6), "{error}");
+        assert!(
+            !error.to_string().contains("another completion port"),
+            "{error}"
+        );
+    }
+    assert_eq!(h.engine.routes.get(file), None, "no claim is left");
+    assert_eq!(h.pending(), 0);
+}
+
+#[test]
+fn a_held_operation_succeeds_when_a_transient_associate_error_clears() {
+    let h = Harness::new();
+    let file = h.sim.file(&content(100));
+    // `ERROR_NOT_ENOUGH_MEMORY` (8) on the claimer's attempt, cleared before the poll retries.
+    h.sim.fail_associate(file, 8);
+    let (engine, front, sim) = (h.engine.clone(), h.front.clone(), h.sim.clone());
+    let (first, second) = with_second_operation_inside_associate(
+        &h,
+        || h.read(file, 0, 10, 1),
+        move || {
+            front.pending.fetch_add(1, Ordering::AcqRel);
+            let started = engine
+                .submit(
+                    Request::Read {
+                        file,
+                        offset: 10,
+                        piece: DEFAULT_PIECE,
+                    },
+                    IoBuf {
+                        bytes: vec![0; 10],
+                        filled: 0,
+                    }
+                    .into(),
+                    io_then(2),
+                    None,
+                    &Cell::new(false),
+                )
+                .map(|_| ());
+            sim.fail_associate(file, 0);
+            started
+        },
+    );
+    first.unwrap();
+    second.lock().unwrap().take().unwrap().unwrap();
+    let mut done = h.drain(2).into_iter();
+    let first_done = ended(done.next().unwrap());
+    let second_done = ended(done.next().unwrap());
+    assert_eq!(first_done.result.unwrap_err().raw_os_error(), Some(8));
+    assert_eq!(second_done.result.unwrap(), 10);
+    assert_eq!(h.engine.routes.get(file), Some(RouteState::Joined));
+    assert_eq!(h.pending(), 0);
+}
+
+#[test]
+fn a_forget_during_a_join_does_not_lose_the_joined_state() {
+    let h = Harness::new();
+    let file = h.sim.file(&content(100));
+    let engine = h.engine.clone();
+    let (first, forgot) = with_second_operation_inside_associate(
+        &h,
+        || h.read(file, 0, 10, 1),
+        move || {
+            engine.forget(file);
+            Ok(())
+        },
+    );
+    first.unwrap();
+    forgot.lock().unwrap().take().unwrap().unwrap();
+    assert_eq!(ended(h.one()).result.unwrap(), 10);
+    assert_eq!(h.engine.routes.get(file), Some(RouteState::Joined));
+    // A later operation sees the handle as joined and succeeds rather than being refused.
+    h.read(file, 10, 10, 2).unwrap();
+    assert_eq!(ended(h.one()).result.unwrap(), 10);
+    assert_eq!(h.pending(), 0);
+}
+
+#[test]
+fn a_forget_and_competing_submit_during_a_join_do_not_corrupt_either_operation() {
+    let h = Harness::new();
+    let file = h.sim.file(&content(100));
+    let (engine, front) = (h.engine.clone(), h.front.clone());
+    let (first, second) = with_second_operation_inside_associate(
+        &h,
+        || h.read(file, 0, 10, 1),
+        move || {
+            engine.forget(file);
+            front.pending.fetch_add(1, Ordering::AcqRel);
+            engine
+                .submit(
+                    Request::Read {
+                        file,
+                        offset: 10,
+                        piece: DEFAULT_PIECE,
+                    },
+                    IoBuf {
+                        bytes: vec![0; 10],
+                        filled: 0,
+                    }
+                    .into(),
+                    io_then(2),
+                    None,
+                    &Cell::new(false),
+                )
+                .map(|_| ())
+        },
+    );
+    first.unwrap();
+    second.lock().unwrap().take().unwrap().unwrap();
+    let done = h.drain(2);
+    assert_eq!(
+        done.iter().map(|d| d.header.id_hash()).collect::<Vec<_>>(),
+        tag_ids([1, 2])
+    );
+    for done in done {
+        assert_eq!(ended(done).result.unwrap(), 10);
+    }
+    assert_eq!(h.engine.routes.get(file), Some(RouteState::Joined));
+    let joins = h
+        .sim
+        .log()
+        .iter()
+        .filter(|l| l.starts_with("associate"))
+        .count();
+    assert_eq!(joins, 1, "the handle joined the port once");
+    assert_eq!(h.pending(), 0);
+}
+
+#[test]
+fn a_stale_join_guard_never_clears_or_advances_another_claim() {
+    let h = Harness::new();
+    let file = h.sim.file(&content(100));
+    // A wins a `Joining` claim, then its claim is cleared and C claims `Joining` with a new token.
+    let Claim::Won(token_a) = h.engine.routes.claim(file, RouteState::Joining) else {
+        panic!("A wins first claim");
+    };
+    let guard_a = JoinClaim {
+        routes: &h.engine.routes,
+        handle: file,
+        token: token_a,
+        settled: false,
+    };
+    assert!(
+        h.engine
+            .routes
+            .clear_token(file, token_a, RouteState::Joining)
+    );
+    let Claim::Won(token_c) = h.engine.routes.claim(file, RouteState::Joining) else {
+        panic!("C wins second claim");
+    };
+    // Dropping A's stale guard does not clear C's `Joining` claim.
+    drop(guard_a);
+    assert_eq!(h.engine.routes.get(file), Some(RouteState::Joining));
+    // Trying to settle with A's stale token does not advance C's `Joining` claim.
+    let stale_settle = JoinClaim {
+        routes: &h.engine.routes,
+        handle: file,
+        token: token_a,
+        settled: false,
+    };
+    assert!(!stale_settle.settle());
+    assert_eq!(h.engine.routes.get(file), Some(RouteState::Joining));
+    // C's own guard settles C's claim to `Joined`.
+    let guard_c = JoinClaim {
+        routes: &h.engine.routes,
+        handle: file,
+        token: token_c,
+        settled: false,
+    };
+    assert!(guard_c.settle());
+    assert_eq!(h.engine.routes.get(file), Some(RouteState::Joined));
+}
+
+#[test]
+fn join_port_restores_joined_if_claim_was_cleared_before_settling() {
+    let h = Harness::new();
+    let file = h.sim.file(&content(100));
+    let engine = h.engine.clone();
+    let (first, cleared) = with_second_operation_inside_associate(
+        &h,
+        || h.read(file, 0, 10, 1),
+        move || {
+            assert!(engine.routes.clear_if(file, RouteState::Joining));
+            Ok(())
+        },
+    );
+    first.unwrap();
+    cleared.lock().unwrap().take().unwrap().unwrap();
+    assert_eq!(ended(h.one()).result.unwrap(), 10);
+    assert_eq!(h.engine.routes.get(file), Some(RouteState::Joined));
+    // A subsequent read succeeds rather than hitting a false "another completion port" error.
+    h.read(file, 10, 10, 2).unwrap();
+    assert_eq!(ended(h.one()).result.unwrap(), 10);
+    assert_eq!(h.pending(), 0);
 }

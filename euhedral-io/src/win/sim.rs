@@ -88,6 +88,8 @@ struct State {
     /// Calls that report failure and also queue a packet (what a warning status does).
     fail_with_packet: VecDeque<(Op, i32)>,
     elsewhere: HashSet<Handle>,
+    /// Handles whose `associate` fails with a scripted OS error code.
+    associate_errors: HashMap<Handle, i32>,
     fail_ring_create: bool,
     /// The value the next handle the system makes takes (a closed handle's, as the system reuses them).
     mint: Option<Handle>,
@@ -185,6 +187,16 @@ impl Sim {
     /// `handle` already belongs to another completion port.
     pub(super) fn joined_elsewhere(&self, handle: Handle) {
         self.s().elsewhere.insert(handle);
+    }
+
+    /// `associate` on `handle` fails with OS error `code` (0 clears it).
+    pub(super) fn fail_associate(&self, handle: Handle, code: i32) {
+        let mut s = self.s();
+        if code == 0 {
+            s.associate_errors.remove(&handle);
+        } else {
+            s.associate_errors.insert(handle, code);
+        }
     }
 
     /// The handle is closed and its value given to a new one, which belongs to no port, or (with `elsewhere`) to
@@ -538,8 +550,10 @@ impl Sys for Sim {
     fn associate(&self, _port: Handle, handle: Handle) -> io::Result<()> {
         let result = {
             let mut s = self.s();
+            if let Some(&code) = s.associate_errors.get(&handle) {
+                Err(io::Error::from_raw_os_error(code))
             // As the OS: a handle that is already on a port (this one or another) is refused.
-            if s.elsewhere.contains(&handle) || !s.associated.insert(handle) {
+            } else if s.elsewhere.contains(&handle) || !s.associated.insert(handle) {
                 Err(io::Error::from_raw_os_error(87))
             } else {
                 s.log.push(format!("associate {handle:#x}"));

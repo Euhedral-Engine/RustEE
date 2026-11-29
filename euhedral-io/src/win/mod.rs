@@ -51,7 +51,7 @@ use euhedral_core::frames::Frame;
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::ClaimCell;
 
-use self::handles::{Claim, HandleStates, RouteState};
+use self::handles::{Claim, ClaimToken, HandleStates, RouteState};
 use self::slab::{Asked, End, RouteTag, Slab, SlotCell, State};
 use self::sys::{
     ACCEPT_BUF, BuildError, Cqe, Handle, IORING_VERSION_3, Overlapped, Packet, STATUS_CANCELLED,
@@ -155,6 +155,20 @@ enum Kind {
     FileLen {
         file: Handle,
     },
+}
+
+impl Kind {
+    /// Whether this operation's handle is a socket (never served by a file ring).
+    fn is_socket(&self) -> bool {
+        matches!(
+            self,
+            Self::Send { .. }
+                | Self::Recv { .. }
+                | Self::SendTo { .. }
+                | Self::Accept { .. }
+                | Self::Connect { .. }
+        )
+    }
 }
 
 /// How the operation reaches the kernel.
@@ -269,12 +283,13 @@ struct Failed {
 }
 
 /// An operation begun on a handle whose join to the port another thread is still making. It is
-/// held, not launched, until that join ends: launched if the handle is on the port, ended with
-/// the refusal if it is not.
+/// held, not launched, until that join ends: launched if the handle is on the port, or settled via
+/// its own join attempt if the claimer's join failed.
 struct Awaiting {
     slot: u32,
     generation: u32,
     handle: Handle,
+    socket: bool,
 }
 
 /// What a request found when it needed the port to have its handle.
@@ -1178,22 +1193,30 @@ impl Engine {
     /// Joins the handle to the engine's port. A handle already on a port is refused by the OS
     /// with `ERROR_INVALID_PARAMETER`: that is fine only for a handle this engine joined.
     ///
-    /// The handle's first claim is recorded before the call, so one thread makes it. A thread that
-    /// finds the claim made cannot tell a handle that is ours from one that is another port's
-    /// (the OS refuses both alike) until the claimer's call ends, and it never waits for it: the
-    /// operation is `Pending`, and the poller launches or ends it when the claim is settled.
+    /// The handle's first claim is recorded before the call with a per-claim token, so one thread
+    /// makes the call and its guard only advances or clears that exact claim. A concurrent
+    /// `forget` leaves an active `Joining` claim intact; if `settle` still returns `false`,
+    /// `Joined` is claimed only when the slot is empty so neither joined state nor another
+    /// thread's claim is corrupted. A thread that finds a join in flight never waits: its
+    /// operation is `Pending`, and the poller launches or settles it once the claim ends.
     fn join_port(&self, handle: Handle, socket: bool) -> Join {
         match self.routes.claim(handle, RouteState::Joining) {
-            Claim::Won => {
-                // A refusal, an error or a panic in the call leaves no claim behind.
-                let _claim = JoinClaim {
+            Claim::Won(token) => {
+                // A refusal, an error or a panic in the call clears only this token's claim.
+                let claim = JoinClaim {
                     routes: &self.routes,
                     handle,
+                    token,
+                    settled: false,
                 };
                 match self.sys.associate(self.port.handle, handle) {
                     Ok(()) => {
-                        self.routes
-                            .advance(handle, RouteState::Joining, RouteState::Joined);
+                        if !claim.settle() {
+                            // The claim was already cleared or superseded: record the handle as
+                            // joined if nothing else holds the slot, without touching another
+                            // thread's claim.
+                            let _ = self.routes.claim(handle, RouteState::Joined);
+                        }
                         Join::Ready
                     }
                     Err(error) if error.raw_os_error() == Some(87) => Join::Refused(another_port()),
@@ -1236,7 +1259,7 @@ impl Engine {
                 None => {
                     if let Some(ring) = self.ring() {
                         match self.routes.claim(handle, RouteState::Ring) {
-                            Claim::Won | Claim::Held(RouteState::Ring) => {
+                            Claim::Won(_) | Claim::Held(RouteState::Ring) => {
                                 return (Route::Ring(ring), Join::Ready);
                             }
                             // Another thread's claim of the port came first.
@@ -1269,6 +1292,7 @@ impl Engine {
     /// that completes or fails operations touches the record while it is being filled.
     fn start(&self, mut op: Op, taken: &Cell<bool>) -> io::Result<OpId> {
         let awaiting = op.awaiting;
+        let socket = op.kind.is_socket();
         let refused = op.refused.take();
         let held = self.begin(op, State::Issuing)?;
         // The table has the operation: from here on a panic is not a refusal.
@@ -1286,6 +1310,7 @@ impl Engine {
                     slot: held.slot,
                     generation: held.generation,
                     handle,
+                    socket,
                 });
                 debug_assert!(queued.is_ok(), "the unbounded queue refused an operation");
             }
@@ -1728,31 +1753,32 @@ impl Engine {
     }
 
     /// Operations that waited for another thread's join of their handle: those whose handle is on
-    /// the port now are launched, those whose join was refused end with the refusal, and the rest
-    /// wait for a later poll.
+    /// the port now are launched; those whose claimer failed and cleared the handle attempt
+    /// [`join_port`](Self::join_port) themselves so they receive the real verdict or OS error
+    /// rather than assuming `ERROR_INVALID_PARAMETER`; and the rest wait for a later poll.
     fn poll_joins(&self, poller: &mut Poller) {
         while let Some(awaiting) = poller.joining.poll() {
             poller.awaiting.push(awaiting);
         }
         for awaiting in std::mem::take(&mut poller.awaiting) {
-            let state = self.routes.get(awaiting.handle);
-            if state == Some(RouteState::Joining) {
-                poller.awaiting.push(awaiting);
-                continue;
-            }
-            let cell = self.cell(awaiting.slot);
-            let held = self.held(awaiting.slot, awaiting.generation, cell);
-            match state {
-                Some(RouteState::Joined) => self.launch(held),
-                Some(RouteState::Ring) => self.fail(held, ring_served()),
-                // The claimer's call was refused, and cleared the claim.
-                // (the claimer's own error went to its operation; a held one cannot know it)
-                _ => self.fail(
-                    held,
-                    invalid(
-                        "the handle could not join the completion port: it belongs to another completion port, or the join failed",
-                    ),
-                ),
+            let join = match self.routes.get(awaiting.handle) {
+                Some(RouteState::Joining) => Join::Pending,
+                Some(RouteState::Joined) => Join::Ready,
+                Some(RouteState::Ring) if !awaiting.socket => Join::Refused(ring_served()),
+                None | Some(RouteState::Ring) => self.join_port(awaiting.handle, awaiting.socket),
+            };
+            match join {
+                Join::Pending => poller.awaiting.push(awaiting),
+                Join::Ready => {
+                    let cell = self.cell(awaiting.slot);
+                    let held = self.held(awaiting.slot, awaiting.generation, cell);
+                    self.launch(held);
+                }
+                Join::Refused(error) => {
+                    let cell = self.cell(awaiting.slot);
+                    let held = self.held(awaiting.slot, awaiting.generation, cell);
+                    self.fail(held, error);
+                }
             }
         }
     }
@@ -1783,15 +1809,35 @@ impl Engine {
 }
 
 /// Takes back the claim of a handle's join, unless it was settled: a refused or failed call, or a
-/// panic in it, leaves the handle without a route.
+/// panic in it, leaves the handle without a route. The per-claim token ensures this guard only
+/// advances or clears its own `Joining` claim.
 struct JoinClaim<'a> {
     routes: &'a HandleStates,
     handle: Handle,
+    token: ClaimToken,
+    settled: bool,
+}
+
+impl JoinClaim<'_> {
+    /// Advances this claim from `Joining` to `Joined` and disarms the guard. Returns `false` if
+    /// this token's claim was no longer active.
+    fn settle(mut self) -> bool {
+        self.settled = true;
+        self.routes.advance(
+            self.handle,
+            self.token,
+            RouteState::Joining,
+            RouteState::Joined,
+        )
+    }
 }
 
 impl Drop for JoinClaim<'_> {
     fn drop(&mut self) {
-        self.routes.clear_if(self.handle, RouteState::Joining);
+        if !self.settled {
+            self.routes
+                .clear_token(self.handle, self.token, RouteState::Joining);
+        }
     }
 }
 
