@@ -31,6 +31,18 @@ semantics and the tests that pin it.
 
 **Tests.** `euhedral-graph`: `a_graph_with_more_than_65536_stages_builds_and_runs_to_its_sink` (builds and runs two 65,537-stage quanta with `Placement::Fixed` and an external edge on `StageId(65_536)`), `an_edge_naming_a_missing_stage_is_refused` (refuses out-of-range `from` and `to` on `edge` and `validate`), `start_refuses_an_external_edge_naming_a_missing_stage_and_hands_the_quantum_back` (refuses out-of-range `to_stage` and `from_stage`, rolls back earlier pins, and reuses the pooled run), `wide_stage_ids_survive_cycles_failures_and_hook_panics` (cycles, failures and hooks at `StageId(65_536)`), and `a_fixed_placement_is_a_function_of_the_stage_whichever_thread_asks` (stage index 65,536 in `lanes.rs`).
 
+## Deterministic host-gated span test in `cuda_launch_alloc` (`euhedral-gpu`) (2026-11-29)
+
+**What.** `euhedral-gpu/tests/cuda_launch_alloc.rs` replaces the fixed-cycle `spin` kernel in `warm_launches_updates_and_replays_allocate_nothing_and_a_span_reads_without_waiting` with a host-gated `wait_flag` kernel (added to `euhedral-gpu/tests/kernels/ops.cu` and regenerated in `ops.ptx`) backed by device-mapped pinned host memory (`CU_MEMHOSTALLOC_DEVICEMAP`), and removes its wall-clock pass/fail bounds.
+
+**Why.** The test previously asserted that the first `span_poll` finished within a fixed wall-clock window and that a fixed-cycle spin ran for more than a fixed duration floor. Because a cycle-count loop finishes in less wall-clock time at higher GPU clock frequencies, the duration floor failed intermittently on unchanged product code, and wall-clock bounds violate deterministic testing rules.
+
+**How to use.** No API changes. Run the device test under a GPU grant with `cargo test -p euhedral-gpu --features cuda --test cuda_launch_alloc`.
+
+**Semantics.** The test allocates two cache-line-separated `AtomicU32` flags (`started` and `release`) in device-mapped host memory. After `span_begin`, launching `wait_flag`, and `span_end`, the host waits (under a hang deadline) for `started` to become non-zero, proves `span_poll` returns `Ok(None)` without waiting while the kernel is held, stores `release = 1` (`Release`), polls (under a hang deadline) until `span_poll` returns `Ok(Some(duration))`, asserts `duration > Duration::ZERO`, and confirms a second `span_poll` on the freed span returns an error. A drop guard declared after the stream always sets `release = 1` on panic unwind before the stream drops and synchronizes, and before the mapped host memory is freed. Existing zero-allocation assertions for direct launches, graph updates/replays, and warm graph-cache hits are unchanged.
+
+**Tests.** `euhedral-gpu/tests/cuda_launch_alloc.rs`: `warm_launches_updates_and_replays_allocate_nothing_and_a_span_reads_without_waiting` passes on the GPU without skipping or relying on wall-clock pass/fail bounds.
+
 ## Reused `Args` buffers zero alignment padding so equality matches fresh ones (`euhedral-gpu`) (2026-11-29)
 
 **What.** `Args::push` zeroes alignment padding bytes between arguments, `Args::arg` delegates to `Args::push`, `Args::assign` copies only the used storage words, and `Args` implements `Eq`.
