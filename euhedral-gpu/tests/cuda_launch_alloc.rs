@@ -11,7 +11,11 @@
 mod skip;
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::ffi::{c_uint, c_void};
+use std::mem::{offset_of, transmute};
+use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use euhedral_gpu::cuda::{CudaGpu, CudaModule};
@@ -19,6 +23,7 @@ use euhedral_gpu::{
     Args, Enqueue, Gpu, GpuError, Graph, LaneEnqueue, Launch, Module, Sequence, Stream,
     StreamOptions,
 };
+use euhedral_memory::cuda::{CuDevicePtr, CuResult, Device};
 
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 
@@ -71,6 +76,138 @@ fn allocations() -> usize {
     ALLOCATIONS.load(Ordering::Relaxed)
 }
 
+const CU_MEMHOSTALLOC_DEVICEMAP: c_uint = 0x02;
+
+/// Host-mapped flags shared between the test thread and `wait_flag` on the device.
+/// Separate cache lines avoid false sharing between the device write to `started` and the host write to `release`.
+#[repr(C, align(64))]
+struct GateFlags {
+    started: AtomicU32,
+    _pad: [u8; 60],
+    release: AtomicU32,
+}
+
+/// Pinned host memory mapped into the CUDA device address space for gating a test kernel.
+/// Must outlive every stream that launches a kernel referencing its device pointers.
+struct MappedGate {
+    device: Arc<Device>,
+    host: *mut GateFlags,
+    dev_started: CuDevicePtr,
+    dev_release: CuDevicePtr,
+}
+
+/// Releases a [`MappedGate`] on drop (including panic unwind) so a gated kernel cannot hang stream teardown.
+struct ReleaseGuard<'a> {
+    gate: &'a MappedGate,
+}
+
+impl MappedGate {
+    fn new(device: Arc<Device>) -> Self {
+        let symbol = device.driver.symbol(c"cuMemHostGetDevicePointer_v2");
+        assert!(
+            !symbol.is_null(),
+            "libcuda: no cuMemHostGetDevicePointer_v2"
+        );
+        // SAFETY: the CUDA driver exports cuMemHostGetDevicePointer_v2(CUdeviceptr*, void*, unsigned int) -> CUresult.
+        let get_dev_ptr: unsafe extern "C" fn(*mut CuDevicePtr, *mut c_void, c_uint) -> CuResult =
+            unsafe { transmute(symbol) };
+
+        let (raw, dev_base) = {
+            let _ctx = device.enter().expect("enter CUDA context");
+            let mut raw: *mut c_void = ptr::null_mut();
+            // SAFETY: out pointer; allocates page-aligned host memory mapped into the current context.
+            device
+                .check("cuMemHostAlloc", unsafe {
+                    (device.driver.fns.mem_host_alloc)(
+                        &mut raw,
+                        size_of::<GateFlags>(),
+                        CU_MEMHOSTALLOC_DEVICEMAP,
+                    )
+                })
+                .expect("allocate mapped host gate");
+            assert!(!raw.is_null(), "cuMemHostAlloc returned null");
+            assert_eq!(
+                raw as usize % align_of::<GateFlags>(),
+                0,
+                "cuMemHostAlloc alignment"
+            );
+
+            let mut dev_base: CuDevicePtr = 0;
+            // SAFETY: `raw` was allocated with `CU_MEMHOSTALLOC_DEVICEMAP` in the current context; flags must be 0.
+            let mapped = device.check("cuMemHostGetDevicePointer_v2", unsafe {
+                get_dev_ptr(&mut dev_base, raw, 0)
+            });
+            if let Err(err) = mapped {
+                // SAFETY: `raw` is a live `cuMemHostAlloc` pointer with no device references.
+                unsafe { (device.driver.fns.mem_free_host)(raw) };
+                panic!("map host gate to device: {err}");
+            }
+            (raw, dev_base)
+        };
+
+        let host = raw.cast::<GateFlags>();
+        // SAFETY: `host` is properly aligned, non-null, and owns `size_of::<GateFlags>()` writable bytes.
+        unsafe {
+            host.write(GateFlags {
+                started: AtomicU32::new(0),
+                _pad: [0; 60],
+                release: AtomicU32::new(0),
+            });
+        }
+        let dev_release = dev_base + offset_of!(GateFlags, release) as u64;
+        Self {
+            device,
+            host,
+            dev_started: dev_base,
+            dev_release,
+        }
+    }
+
+    fn flags(&self) -> &GateFlags {
+        // SAFETY: `self.host` was initialized in `new` and stays valid and pinned until `Drop`.
+        unsafe { &*self.host }
+    }
+
+    fn is_started(&self) -> bool {
+        self.flags().started.load(Ordering::Acquire) != 0
+    }
+
+    fn release(&self) {
+        self.flags().release.store(1, Ordering::Release);
+    }
+
+    fn release_guard(&self) -> ReleaseGuard<'_> {
+        ReleaseGuard { gate: self }
+    }
+
+    fn started_device_ptr(&self) -> CuDevicePtr {
+        self.dev_started
+    }
+
+    fn release_device_ptr(&self) -> CuDevicePtr {
+        self.dev_release
+    }
+}
+
+impl Drop for ReleaseGuard<'_> {
+    fn drop(&mut self) {
+        self.gate.release();
+    }
+}
+
+impl Drop for MappedGate {
+    fn drop(&mut self) {
+        self.release();
+        if let Ok(_ctx) = self.device.enter() {
+            // SAFETY: `self.host` was allocated by `cuMemHostAlloc` in this context and every stream
+            // referencing it has already dropped and synchronized.
+            unsafe {
+                (self.device.driver.fns.mem_free_host)(self.host.cast());
+            }
+        }
+    }
+}
+
 #[test]
 fn warm_launches_updates_and_replays_allocate_nothing_and_a_span_reads_without_waiting() {
     let Ok(gpu) = CudaGpu::open(0) else {
@@ -81,6 +218,8 @@ fn warm_launches_updates_and_replays_allocate_nothing_and_a_span_reads_without_w
         skip::skip(format_args!("no kernel module: skipped"));
         return;
     };
+    // Declared before `stream` so `stream` drops (and synchronizes) before `gate` frees mapped host memory.
+    let gate = MappedGate::new(gpu.device().clone());
     let (pool, mut streams) = gpu
         .open_lanes(
             &["a"],
@@ -92,7 +231,7 @@ fn warm_launches_updates_and_replays_allocate_nothing_and_a_span_reads_without_w
         .unwrap();
     let mut stream = streams.remove(0);
     let add = module.kernel("add_u32").unwrap();
-    let spin = module.kernel("spin").unwrap();
+    let wait_flag = module.kernel("wait_flag").unwrap();
     let launch = Launch::linear(256, 128);
     let mem = euhedral_memory::cuda::DeviceMemory {
         device: gpu.device().clone(),
@@ -217,42 +356,51 @@ fn warm_launches_updates_and_replays_allocate_nothing_and_a_span_reads_without_w
         "200 warm hits of the graph cache allocated"
     );
 
-    // A span around a long kernel: not ready at once, then its duration.
+    // A span around a host-gated kernel: not ready while held, then its duration once released.
+    // Declared after `stream` so unwinding releases the kernel before `stream` drops and waits.
+    let _release = gate.release_guard();
     let span = stream.span_begin().unwrap();
-    // SAFETY: the spin kernel takes its cycle count only.
+    // SAFETY: `wait_flag` takes two mapped-host u32 device pointers that stay live until after `stream` drops.
     stream
         .submit(|q| unsafe {
             q.launch(
-                &spin,
+                &wait_flag,
                 Launch::linear(1, 1),
-                &Args::new().arg(2_000_000_000u64),
+                &Args::new()
+                    .device(gate.started_device_ptr())
+                    .device(gate.release_device_ptr()),
             )
         })
         .unwrap();
     stream.span_end(span).unwrap();
-    let polled_at = Instant::now();
+    let wait_started = Instant::now();
+    while !gate.is_started() {
+        assert!(
+            wait_started.elapsed() < Duration::from_secs(30),
+            "the gated kernel starts"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
     assert_eq!(
         stream.span_poll(span).unwrap(),
         None,
-        "the end is not reached: nothing is waited for"
+        "the end is not reached while the gate is held: nothing is waited for"
     );
-    assert!(
-        polled_at.elapsed() < Duration::from_millis(50),
-        "a poll does not wait for the kernel"
-    );
+    gate.release();
+    let released_at = Instant::now();
     let duration = loop {
         if let Some(d) = stream.span_poll(span).unwrap() {
             break d;
         }
         assert!(
-            polled_at.elapsed() < Duration::from_secs(30),
+            released_at.elapsed() < Duration::from_secs(30),
             "the span ends"
         );
         std::thread::sleep(Duration::from_millis(2));
     };
     assert!(
-        duration > Duration::from_millis(100),
-        "{duration:?} for 2e9 cycles"
+        duration > Duration::ZERO,
+        "the completed span reports a positive duration, got {duration:?}"
     );
     assert!(
         stream.span_poll(span).is_err(),

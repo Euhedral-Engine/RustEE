@@ -17,8 +17,8 @@ use euhedral_hardware_utils::topology::Topology;
 use euhedral_hardware_utils::util::CpuSet;
 use std::num::NonZeroU64;
 use std::panic::AssertUnwindSafe;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -831,22 +831,126 @@ fn a_metered_lattice_reports_every_workers_meters_until_closed() {
     assert!(lattice.metrics().unwrap().meters().is_empty());
 }
 
-/// Spins for `execute` in its body and for `finally` in its finalizer.
-struct SlowFinalizer {
-    header: FrameHeader,
-    execute: Duration,
-    finally: Duration,
-    done: Arc<AtomicU64>,
+struct GateState {
+    entered: bool,
+    open: bool,
 }
 
-fn spin(duration: Duration) {
-    let start = Instant::now();
-    while start.elapsed() < duration {
-        std::hint::spin_loop();
+/// A one-shot gate between a worker thread and the test thread: the worker pauses in [`pause`]
+/// until the test calls [`open`], bounded by [`PATIENCE`] so a failure never hangs.
+struct PhaseGate {
+    state: Mutex<GateState>,
+    changed: Condvar,
+}
+
+impl PhaseGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(GateState {
+                entered: false,
+                open: false,
+            }),
+            changed: Condvar::new(),
+        })
+    }
+
+    /// Marks the gate entered and waits until [`open`] is called or [`PATIENCE`] elapses.
+    fn pause(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.entered = true;
+        self.changed.notify_all();
+        let deadline = Instant::now() + PATIENCE;
+        while !state.open {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (guard, result) = self
+                .changed
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            state = guard;
+            if result.timed_out() {
+                break;
+            }
+        }
+    }
+
+    /// Waits for the worker to reach [`pause`], panicking after [`PATIENCE`].
+    fn wait_entered(&self, what: &str) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let deadline = Instant::now() + PATIENCE;
+        while !state.entered {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                panic!("timed out waiting for {what}");
+            };
+            let (guard, result) = self
+                .changed
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            state = guard;
+            if result.timed_out() && !state.entered {
+                panic!("timed out waiting for {what}");
+            }
+        }
+    }
+
+    /// Whether the worker ever reached [`pause`].
+    fn entered(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entered
+    }
+
+    /// Releases a worker paused in [`pause`], or lets a later [`pause`] return immediately.
+    fn open(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.open = true;
+        self.changed.notify_all();
     }
 }
 
-impl Frame for SlowFinalizer {
+/// Opens held gates on drop so a failing assertion never leaves a worker paused when the lattice
+/// closes.
+struct OpenOnDrop {
+    gates: [Arc<PhaseGate>; 2],
+}
+
+impl Drop for OpenOnDrop {
+    fn drop(&mut self) {
+        for gate in &self.gates {
+            gate.open();
+        }
+    }
+}
+
+/// Closes the lattice on drop so a failing assertion still releases the pinned worker.
+struct CloseLattice(Arc<ControlPlaneLattice>);
+
+impl Drop for CloseLattice {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FrameOutcome {
+    Ok,
+    Cancelled,
+    Failed,
+}
+
+/// Pauses at `execute_gate` inside `execute` and at `finally_gate` inside its finalizer so the
+/// test thread can snapshot metrics outside the worker's hot scope at each lifecycle boundary.
+struct GatedMetricsFrame {
+    header: FrameHeader,
+    outcome: FrameOutcome,
+    execute_gate: Arc<PhaseGate>,
+    finally_gate: Arc<PhaseGate>,
+    finally_error: Arc<AtomicBool>,
+}
+
+impl Frame for GatedMetricsFrame {
     fn header(&self) -> &FrameHeader {
         &self.header
     }
@@ -856,52 +960,172 @@ impl Frame for SlowFinalizer {
     }
 
     fn execute(&mut self) -> Result<(), FrameError> {
-        spin(self.execute);
-        Ok(())
+        self.execute_gate.pause();
+        match self.outcome {
+            FrameOutcome::Ok => Ok(()),
+            FrameOutcome::Cancelled => Err(FrameError::Cancelled),
+            FrameOutcome::Failed => Err(FrameError::Failed("test failure".into())),
+        }
     }
 
     fn do_finally(self: Box<Self>) {
-        spin(self.finally);
-        self.done.fetch_add(1, Ordering::AcqRel);
+        self.finally_gate.pause();
+    }
+
+    fn do_finally_with_error(self: Box<Self>, _error: FrameError) {
+        self.finally_error.store(true, Ordering::Release);
+        self.finally_gate.pause();
     }
 }
 
-#[test]
-fn the_service_time_is_execute_alone_not_the_finalizer() {
-    let Some((_, cpus)) = SMT_CORE.as_ref() else {
-        return;
-    };
-    let _turn = pinned_turn();
-    let registry = MetricsRegistry::new();
-    let fragment = FragmentConfig::default().with_metrics("body", registry.clone());
-    let Some((lattice, source)) = running_lattice(fragment, &cpus[..2]) else {
-        return;
-    };
-    let done = Arc::new(AtomicU64::new(0));
-    for seq in 0..20 {
-        let mut header = FrameHeader::new(0x40);
-        header.randomize_hash(seq + 1);
-        source.accept(Box::new(SlowFinalizer {
-            header,
-            execute: Duration::from_micros(50),
-            finally: Duration::from_millis(2),
-            done: done.clone(),
-        }));
-    }
-    wait_until("every frame to finish", || {
-        done.load(Ordering::Acquire) == 20
-    });
+fn service_time_snapshot(lattice: &ControlPlaneLattice) -> HistogramSnapshot {
     let snapshot = lattice.metrics().unwrap();
     let mut service_time = HistogramSnapshot::empty();
     for meter in snapshot.service_time_summaries() {
         service_time.merge(meter.summary().unwrap());
     }
-    assert_eq!(service_time.count, 20);
-    // Each execute spun 50 µs; the 2 ms finalizers are not in it. The mean, not the max, carries the claim: one
-    // preempted sample on a shared runner can exceed 1 ms, while finalizers in every sample would put the mean past 2 ms.
-    assert!(service_time.sum / 20.0 >= 50_000.0, "{service_time:?}");
-    assert!(service_time.sum / 20.0 < 1_000_000.0, "{service_time:?}");
-    lattice.close();
+    service_time
+}
+
+fn frames_count(lattice: &ControlPlaneLattice) -> u64 {
+    lattice
+        .metrics()
+        .unwrap()
+        .frames_counters()
+        .map(|meter| meter.counter().unwrap())
+        .sum()
+}
+
+#[test]
+fn the_service_time_is_execute_alone_not_the_finalizer() {
+    #[derive(Clone, Copy)]
+    enum Case {
+        Live(FrameOutcome),
+        Dead,
+    }
+
+    let Some((_, cpu)) = *SINGLE_CORE else {
+        return;
+    };
+    let _turn = pinned_turn();
+    let registry = MetricsRegistry::new();
+    let fragment = FragmentConfig::default().with_metrics("body", registry.clone());
+    let Some((lattice, source)) = running_lattice(fragment, &[cpu]) else {
+        return;
+    };
+    let lattice = CloseLattice(lattice);
+
+    let mut expected = service_time_snapshot(&lattice.0);
+    assert_eq!(expected.count, 0);
+    assert_eq!(expected.sum, 0.0);
+
+    let cases = [
+        Case::Live(FrameOutcome::Ok),
+        Case::Live(FrameOutcome::Cancelled),
+        Case::Live(FrameOutcome::Failed),
+        Case::Dead,
+        Case::Live(FrameOutcome::Ok),
+    ];
+
+    for (index, case) in cases.into_iter().enumerate() {
+        let expected_frames = (index + 1) as u64;
+        let execute_gate = PhaseGate::new();
+        let finally_gate = PhaseGate::new();
+        let finally_error = Arc::new(AtomicBool::new(false));
+        let _open = OpenOnDrop {
+            gates: [execute_gate.clone(), finally_gate.clone()],
+        };
+        let (header, outcome) = match case {
+            Case::Live(outcome) => (FrameHeader::new(0x40 + index as u64), outcome),
+            Case::Dead => {
+                let kill = Arc::new(AtomicBool::new(true));
+                (
+                    FrameHeader::with_kill_switch(0x40 + index as u64, Some(kill)),
+                    FrameOutcome::Ok,
+                )
+            }
+        };
+        source.accept(Box::new(GatedMetricsFrame {
+            header,
+            outcome,
+            execute_gate: execute_gate.clone(),
+            finally_gate: finally_gate.clone(),
+            finally_error: finally_error.clone(),
+        }));
+
+        match case {
+            Case::Live(outcome) => {
+                execute_gate.wait_entered("frame to enter execute");
+                // While execute is still running, neither the previous frame's finalizer nor this
+                // frame has modified service_time.
+                let during_execute = service_time_snapshot(&lattice.0);
+                assert_eq!(
+                    during_execute, expected,
+                    "service_time changed before execute returned on case {index}"
+                );
+                execute_gate.open();
+
+                finally_gate.wait_entered("frame to enter finalizer");
+                assert_eq!(
+                    finally_error.load(Ordering::Acquire),
+                    matches!(outcome, FrameOutcome::Failed),
+                    "wrong finalizer ran on case {index}"
+                );
+                let during_finally = service_time_snapshot(&lattice.0);
+                assert_eq!(
+                    during_finally.count,
+                    expected.count + 1,
+                    "service_time did not record execute before the finalizer started on case {index}"
+                );
+                assert!(
+                    during_finally.sum.is_finite() && during_finally.sum >= expected.sum,
+                    "{during_finally:?} vs {expected:?}"
+                );
+                assert_eq!(
+                    during_finally.buckets.iter().sum::<u64>(),
+                    during_finally.count
+                );
+                finally_gate.open();
+
+                wait_until("worker cycle to count the frame", || {
+                    frames_count(&lattice.0) == expected_frames
+                });
+                let after_finally = service_time_snapshot(&lattice.0);
+                assert_eq!(
+                    after_finally, during_finally,
+                    "finalizer modified service_time on case {index}"
+                );
+                expected = during_finally;
+            }
+            Case::Dead => {
+                finally_gate.wait_entered("dead frame to enter do_finally");
+                assert!(!execute_gate.entered(), "dead frame must not run execute");
+                assert!(
+                    !finally_error.load(Ordering::Acquire),
+                    "dead frame must run do_finally, not do_finally_with_error"
+                );
+                let during_finally = service_time_snapshot(&lattice.0);
+                assert_eq!(
+                    during_finally, expected,
+                    "dead frame recorded into service_time"
+                );
+                finally_gate.open();
+
+                wait_until("worker cycle to count the dead frame", || {
+                    frames_count(&lattice.0) == expected_frames
+                });
+                let after_finally = service_time_snapshot(&lattice.0);
+                assert_eq!(
+                    after_finally, expected,
+                    "dead frame finalizer modified service_time"
+                );
+            }
+        }
+    }
+
+    assert_eq!(expected.count, 4);
+    assert_eq!(frames_count(&lattice.0), 5);
+    drop(lattice);
 }
 
 /// The median of `samples`.

@@ -3,6 +3,45 @@
 Changes to the lattice's execution model, newest first. Each entry says what changed, why, how to use it, its exact
 semantics and the tests that pin it.
 
+## `Planner::orders_pending` counts before offering, and `GiveBacks` / `Moves` use `MpscQueue` (memory) (2026-11-29)
+
+**What.** `Planner::claim_or_reclaim` now increments `orders_pending` before offering a give-back order to its queue, and rolls back `orders_pending` and the `ordered` byte counters cleanly if an offer were ever refused. Both `Planner`'s give-back order queue and `Mover`'s move completion queue now use unbounded `MpscQueue` instead of `MpmcQueue`, with the single `Consumer` handle held inside `GiveBacks`'s and `Moves`'s `SourceCell` state; `Mover::finish_task` delivers inline rather than silently dropping if an offer were ever refused.
+
+**Why.** Incrementing `orders_pending` after `offer` allowed a worker calling `GiveBacks::pull` or `GiveBacks::request` immediately after publication to decrement `orders_pending` past zero (underflowing transiently to `u64::MAX`). Both queues have multiple producers and a single consumer serialized by `SourceCell`, so `MpmcQueue`'s consumer lock was unnecessary and `MpscQueue` makes the single-consumer role structural.
+
+**How to use.** Nothing changes for callers: `Planner::claim_or_reclaim`, `Planner::orders_pending`, `Planner::give_backs`, `Mover::moves`, and `GiveBacks`/`Moves` keep the same public API.
+
+**Semantics.** `Planner::orders_pending` never underflows when a worker drains an order immediately after it is offered. Both queues remain unbounded chunked queues (`MpscQueue::new`) and deliver any number of queued orders or completions across chunk boundaries without dropping. Neither queue panics on a refused offer: `Planner::claim_or_reclaim` rolls back its accounting (`orders_pending`, per-slot `ordered`, and location `ordered`) and omits the order from `ClaimResult::Reclaiming`, while `Mover::finish_task` invokes the handler directly.
+
+**Tests.** `planner::tests::orders_pending_never_underflows_when_drained_immediately_after_offer` (unit test with a deterministic post-offer hook; fails on the previous post-offer increment with `u64::MAX`), `more_than_one_chunk_of_give_back_orders_delivers_every_order_without_dropping` (`euhedral-memory/tests/planner.rs`), and `more_than_one_chunk_of_move_completions_delivers_every_completion_without_dropping` (`euhedral-memory/tests/tiers.rs`).
+
+## Service-time finalizer exclusion test uses deterministic lifecycle gates (`euhedral-core`) (2026-11-29)
+
+**What.** Rewrites `impls::base_cloneable::tests::the_service_time_is_execute_alone_not_the_finalizer` to pause a single metered worker at `execute` and finalizer boundaries with deadline-bounded gates instead of spinning and asserting wall-clock bounds on the mean service time. Removes the test-only `SlowFinalizer` fixture and `spin` helper.
+
+**Why.** Asserting wall-clock bounds on mean service time depended on host scheduling and could fail under OS preemption on a loaded runner even when every finalizer was excluded from `service_time`.
+
+**How to use.** No production API or behavior changes.
+
+**Semantics.** Production execution and metrics recording are unchanged. The test submits live frames covering `Ok`, `FrameError::Cancelled`, and `FrameError::Failed`, plus a dead frame whose kill switch is set, one at a time on a single-worker metered lattice. Reading the metrics snapshot from the test thread outside the worker's hot scope, it checks that `service_time` is unchanged while `execute` is running, already incremented when `do_finally` or `do_finally_with_error` begins, unchanged after the finalizer and worker cycle finish, and untouched by a dead frame.
+
+**Tests.** `euhedral-core`: `impls::base_cloneable::tests::the_service_time_is_execute_alone_not_the_finalizer` passes deterministically without wall-clock assertions and fails when `time_execute` is mutated to include or also time `do_finally`.
+
+## The running-worker reset test waits for the reset request instead of sleeping (`euhedral-core`, test) (2026-11-29)
+
+**What.** `a_running_worker_resets_itself` in `euhedral-core/src/control_plane/fragment/tests.rs` no longer sleeps before opening the receiver gate. It runs `ControlPlaneFragment::reset` inside `thread::scope`, waits with `wait_until` until `fragment.reset_requested` is published (or the reset thread finishes), opens the gate via a drop guard, and asserts that the worker completed the reset (`reset_completed == 1`). No production code changed.
+
+**Why.** The test slept 20 ms after spawning the reset thread before opening the receiver gate. Under load, the reset thread could fail to publish `reset_requested` before the sleep ended, allowing the unblocked worker to drain all 49 queued frames before the reset ran and failing `assert!(cleared > 0)`.
+
+**How to use.** Nothing to change.
+
+**Semantics.**
+- Because frame 0 is the first frame the worker runs, its initial cycle batch limit is 2. While the worker is held on frame 0, frames `1..50` are queued and the test waits until `reset()` increments `reset_requested`.
+- Once `reset_requested > 0` is observed with `Acquire` ordering, opening the gate allows the worker to take at most one more frame in that cycle before entering the next cycle and running `handle_reset_request`, strictly guaranteeing `cleared > 0` and `received + cleared == 50` under arbitrary scheduling delays.
+- A drop guard opens `fixture.receiver` on unwind before `thread::scope` joins the reset thread, preventing hangs on failure.
+
+**Tests.** `euhedral-core`: `control_plane::fragment::tests::a_running_worker_resets_itself`.
+
 ## Stage counts are unbounded and unknown stage ids are refused by return value (`euhedral-graph`) (2026-11-29)
 
 **What.** `StageId` widens from `StageId(pub u16)` to `StageId(pub usize)`, and `StageGraphSpec::stage` no longer caps a graph at 65,536 stages or panics. `Placement::Fixed` and `LanePool::choose` take `usize` stage indices instead of `u16`. `StageGraphSpec::edge` now returns `Result<&mut Self, GraphError>` and refuses any `from` or `to` id that names no stage in the spec. `StageGraph::start` now returns `Result<QuantumRef, StartError<Q>>` (re-exported at the crate root) and refuses any `ExternalEdge` whose `to_stage` or `from_stage` names no stage, handing `quantum` back inside `StartError`.
@@ -19,6 +58,18 @@ semantics and the tests that pin it.
 
 **Tests.** `euhedral-graph`: `a_graph_with_more_than_65536_stages_builds_and_runs_to_its_sink` (builds and runs two 65,537-stage quanta with `Placement::Fixed` and an external edge on `StageId(65_536)`), `an_edge_naming_a_missing_stage_is_refused` (refuses out-of-range `from` and `to` on `edge` and `validate`), `start_refuses_an_external_edge_naming_a_missing_stage_and_hands_the_quantum_back` (refuses out-of-range `to_stage` and `from_stage`, rolls back earlier pins, and reuses the pooled run), `wide_stage_ids_survive_cycles_failures_and_hook_panics` (cycles, failures and hooks at `StageId(65_536)`), and `a_fixed_placement_is_a_function_of_the_stage_whichever_thread_asks` (stage index 65,536 in `lanes.rs`).
 
+## Deterministic host-gated span test in `cuda_launch_alloc` (`euhedral-gpu`) (2026-11-29)
+
+**What.** `euhedral-gpu/tests/cuda_launch_alloc.rs` replaces the fixed-cycle `spin` kernel in `warm_launches_updates_and_replays_allocate_nothing_and_a_span_reads_without_waiting` with a host-gated `wait_flag` kernel (added to `euhedral-gpu/tests/kernels/ops.cu` and regenerated in `ops.ptx`) backed by device-mapped pinned host memory (`CU_MEMHOSTALLOC_DEVICEMAP`), and removes its wall-clock pass/fail bounds.
+
+**Why.** The test previously asserted that the first `span_poll` finished within a fixed wall-clock window and that a fixed-cycle spin ran for more than a fixed duration floor. Because a cycle-count loop finishes in less wall-clock time at higher GPU clock frequencies, the duration floor failed intermittently on unchanged product code, and wall-clock bounds violate deterministic testing rules.
+
+**How to use.** No API changes. Run the device test under a GPU grant with `cargo test -p euhedral-gpu --features cuda --test cuda_launch_alloc`.
+
+**Semantics.** The test allocates two cache-line-separated `AtomicU32` flags (`started` and `release`) in device-mapped host memory. After `span_begin`, launching `wait_flag`, and `span_end`, the host waits (under a hang deadline) for `started` to become non-zero, proves `span_poll` returns `Ok(None)` without waiting while the kernel is held, stores `release = 1` (`Release`), polls (under a hang deadline) until `span_poll` returns `Ok(Some(duration))`, asserts `duration > Duration::ZERO`, and confirms a second `span_poll` on the freed span returns an error. A drop guard declared after the stream always sets `release = 1` on panic unwind before the stream drops and synchronizes, and before the mapped host memory is freed. Existing zero-allocation assertions for direct launches, graph updates/replays, and warm graph-cache hits are unchanged.
+
+**Tests.** `euhedral-gpu/tests/cuda_launch_alloc.rs`: `warm_launches_updates_and_replays_allocate_nothing_and_a_span_reads_without_waiting` passes on the GPU without skipping or relying on wall-clock pass/fail bounds.
+
 ## Reused `Args` buffers zero alignment padding so equality matches fresh ones (`euhedral-gpu`) (2026-11-29)
 
 **What.** `Args::push` zeroes alignment padding bytes between arguments, `Args::arg` delegates to `Args::push`, `Args::assign` copies only the used storage words, and `Args` implements `Eq`.
@@ -30,6 +81,22 @@ semantics and the tests that pin it.
 **Semantics.** Every alignment padding byte within the used storage prefix is zeroed on append, and `Args::set` writes only within an existing argument slot's bytes. `PartialEq` and `Eq` compare argument layouts and bytes regardless of prior buffer contents, and `Args::assign` copies only the source's used storage words without allocating when the target's capacity is already sufficient.
 
 **Tests.** `euhedral-gpu` unit tests (`args::tests`): `reused_args_with_alignment_padding_compares_equal_to_fresh` and `assign_after_clear_preserves_equality_with_mixed_alignments` (both fail on the previous code), plus `different_argument_values_compare_unequal_after_reuse`.
+
+## Windows handle joins preserve non-87 errors and isolate claims against concurrent `forget` (io) (2026-11-29)
+
+**What.** On Windows, `poll_joins` now retries `join_port` for a held operation whose handle has no recorded route (instead of unconditionally failing with `InvalidInput` "belongs to another completion port"), and `HandleStates` now stores a 62-bit monotonic claim generation (`ClaimToken`) alongside each handle's route state so `JoinClaim` only advances or clears its own `Joining` claim, while `HandleStates::clear` (`forget`) clears only settled routes (`Joined` and `Ring`) and leaves in-flight `Joining` claims to their owners.
+
+**Why.** When a claimer's `associate` failed with a non-87 error (such as `ERROR_INVALID_HANDLE` or `ERROR_NOT_ENOUGH_MEMORY`) and cleared its claim, held operations on the same handle saw no state in `poll_joins` and were mislabeled as `InvalidInput` ("belongs to another completion port"). Separately, a `forget` racing an in-flight join cleared the active `Joining` claim, causing a succeeding `associate` to lose its `Joined` state (so later operations were refused) or allowing a second thread to claim `Joining` concurrently and have its claim corrupted or its `associate` refused with error 87 on our own port.
+
+**How to use.** Nothing to do; submission still never refuses a handle. Operations held behind a failing join now receive the real OS error (or succeed if a transient error clears) in their completion.
+
+**Semantics.**
+- A held operation in `poll_joins` that finds no state (or a stale `Ring` state for a socket) runs `join_port` itself: it launches on `Ready`, stays queued on `Pending`, and ends in its completion with the real OS error (or `InvalidInput` for error 87) on `Refused`.
+- Every winning `HandleStates::claim` returns a fresh `ClaimToken`. `advance` and `clear_token` succeed only when the slot still holds that exact `(token, state)` pair; dropping `JoinClaim` never clears or advances another thread's claim.
+- `HandleStates::clear` clears `Joined` and `Ring` states and leaves `Joining` intact for its claimer. If `JoinClaim::settle` still returns `false`, `join_port` claims `Joined` only when the slot is empty, without disturbing another claim.
+- Each handle slot stores the owner (`handle + 1`) and 64-bit state word separately, so every handle value except `usize::MAX` (`INVALID_HANDLE_VALUE`) fits.
+
+**Tests.** `win::tests`: `a_held_operation_gets_the_real_error_when_the_claimers_associate_fails`, `a_held_operation_succeeds_when_a_transient_associate_error_clears`, `a_forget_during_a_join_does_not_lose_the_joined_state`, and `a_forget_and_competing_submit_during_a_join_do_not_corrupt_either_operation` all fail on the previous code; `a_stale_join_guard_never_clears_or_advances_another_claim` and `join_port_restores_joined_if_claim_was_cleared_before_settling` pin guard token isolation and settle-fallback recovery. `win::handles::tests`: `route_state_discriminants_round_trip` and `a_stale_token_never_advances_or_clears_a_later_claim_and_clear_leaves_joining_intact`.
 
 ## The Gitea repo check uses a git-only checkout under the system PATH (build) (2026-11-29)
 
