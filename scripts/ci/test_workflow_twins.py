@@ -13,6 +13,7 @@ which checks out with the system git and runs no `actions/checkout`; it gets the
 GitHub its dispatch runs the workspace job's Windows leg and `bazel-windows`, the Bazel test on windows_x86_64.
 """
 
+import copy
 import json
 import os
 import re
@@ -429,6 +430,129 @@ class Gitea(unittest.TestCase):
 FORGE_C7 = 'attr(tags, "(\\[|, )gpu(,|\\])", //...) except attr(tags, "(\\[|, )external(,|\\])", //...)'
 FORGE_CHECK = '"$RUNNER_TEMP/forge/build/scripts/check-repo.sh"'
 SYSTEM_PATH = {"PATH": "/usr/bin:/bin"}  # the image's own tools: /cache, first on its PATH, is writable by earlier jobs
+CHECK_REPO_CHECKOUT_ENV = {
+    "FORGE_URL": "${{ github.server_url }}",
+    "FORGE_TOKEN": "${{ github.token }}",
+    "THIS_REPO": "${{ github.repository }}",
+    "THIS_REF": "${{ github.ref }}",
+    "THIS_SHA": "${{ github.sha }}",
+} | SYSTEM_PATH
+CHECK_REPO_CHECKOUT_RUN = (
+    'test -n "$FORGE_URL" || { echo "the server URL is unset"; exit 1; }\n'
+    'auth=$(printf \'x-access-token:%s\' "$FORGE_TOKEN" | base64 -w0)\n'
+    "git init -q .\n"
+    'GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0="http.$FORGE_URL/.extraHeader" '
+    'GIT_CONFIG_VALUE_0="Authorization: Basic $auth" \\\n'
+    "  GIT_CONFIG_KEY_1=http.followRedirects GIT_CONFIG_VALUE_1=false \\\n"
+    '  git fetch -q --depth 1 "$FORGE_URL/$THIS_REPO.git" "$THIS_REF"\n'
+    'test "$(git rev-parse FETCH_HEAD)" = "$THIS_SHA" || '
+    '{ echo "the ref $THIS_REF is no longer at $THIS_SHA"; exit 1; }\n'
+    "git checkout -q --detach FETCH_HEAD\n"
+)
+CHECK_REPO_TOKEN_ENV_KEYS = {
+    "Check out the commit (gitea)": "FORGE_TOKEN",
+    "Fetch forge's main (gitea)": "FORGE_TOKEN",
+    "forge's repo check, C7 aside (gitea)": "FORGE_READ_TOKEN",
+}
+
+
+def check_repo_safety_violations(job):
+    """Return safety-contract violations for the Gitea `check-repo` job (empty when safe)."""
+    violations = []
+    if job.get("defaults") != {"run": {"shell": ABSOLUTE_SHELL}}:
+        violations.append(f"defaults.run.shell must be {ABSOLUTE_SHELL!r}")
+
+    for key, value in job.items():
+        if key == "steps":
+            continue
+        raw = json.dumps(value)
+        if "github.token" in raw or SECRETS.search(raw):
+            violations.append(f"job key {key!r} must not reference github.token or secrets")
+
+    job_steps = job.get("steps")
+    if not isinstance(job_steps, list) or not job_steps:
+        violations.append("check-repo must define steps")
+        return violations
+
+    for idx, s in enumerate(job_steps):
+        label = s.get("name") or s.get("uses") or f"step[{idx}]"
+        if "uses" in s:
+            violations.append(f"{label}: uses: is forbidden in check-repo")
+        if "shell" in s:
+            violations.append(f"{label}: step-level shell override is forbidden")
+        if set(s) != {"name", "env", "run"}:
+            violations.append(f"{label}: step keys must be name, env, run (got {sorted(s)})")
+        env = s.get("env")
+        if not isinstance(env, dict) or env.get("PATH") != "/usr/bin:/bin":
+            violations.append(f"{label}: PATH must be /usr/bin:/bin")
+        if SECRETS.search(json.dumps(s)):
+            violations.append(f"{label}: secrets reference is forbidden")
+
+        allowed_token_key = CHECK_REPO_TOKEN_ENV_KEYS.get(s.get("name"))
+        if allowed_token_key is None:
+            if "github.token" in json.dumps(s):
+                violations.append(f"{label}: unexpected github.token reference")
+        else:
+            if "github.token" in s.get("run", ""):
+                violations.append(f"{label}: github.token must not appear in run script")
+            if isinstance(env, dict):
+                for k, v in env.items():
+                    if k != allowed_token_key and "github.token" in str(v):
+                        violations.append(f"{label}: github.token in unexpected env key {k!r}")
+
+    checkout = job_steps[0]
+    if checkout.get("name") != "Check out the commit (gitea)":
+        violations.append(f"first step must be 'Check out the commit (gitea)', got {checkout.get('name')!r}")
+        return violations
+
+    if checkout.get("env") != CHECK_REPO_CHECKOUT_ENV:
+        violations.append(f"checkout env mismatch: {checkout.get('env')!r}")
+
+    run = checkout.get("run", "")
+    if not re.search(r'test -n "\$FORGE_URL" \|\| \{[^}\n]*\bexit 1;\s*\}', run):
+        violations.append("checkout must reject an empty FORGE_URL")
+    if run.count("$FORGE_TOKEN") != 1:
+        violations.append(f"checkout must reference $FORGE_TOKEN once, found {run.count('$FORGE_TOKEN')}")
+    if "git config" in run:
+        violations.append("checkout must not invoke git config")
+    if "git init -q ." not in run:
+        violations.append("checkout must initialize the repository with git init -q .")
+
+    fetch_cmd = re.search(
+        r'GIT_CONFIG_COUNT=2\s+'
+        r'GIT_CONFIG_KEY_0="http\.\$FORGE_URL/\.extraHeader"\s+'
+        r'GIT_CONFIG_VALUE_0="Authorization: Basic \$auth"\s*\\\n\s*'
+        r'GIT_CONFIG_KEY_1=http\.followRedirects\s+'
+        r'GIT_CONFIG_VALUE_1=false\s*\\\n\s*'
+        r'git fetch -q --depth 1 "\$FORGE_URL/\$THIS_REPO\.git" "\$THIS_REF"(?:\n|$)',
+        run,
+    )
+    if not fetch_cmd:
+        before = len(violations)
+        if "GIT_CONFIG_COUNT=2" not in run:
+            violations.append("checkout must pass GIT_CONFIG_COUNT=2")
+        if (
+            'GIT_CONFIG_KEY_0="http.$FORGE_URL/.extraHeader"' not in run
+            or 'GIT_CONFIG_VALUE_0="Authorization: Basic $auth"' not in run
+        ):
+            violations.append("checkout must scope Authorization header to http.$FORGE_URL/.extraHeader")
+        if "GIT_CONFIG_KEY_1=http.followRedirects GIT_CONFIG_VALUE_1=false" not in run:
+            violations.append("checkout must set http.followRedirects=false")
+        if 'git fetch -q --depth 1 "$FORGE_URL/$THIS_REPO.git" "$THIS_REF"' not in run:
+            violations.append("checkout must shallow-fetch $THIS_REF from $FORGE_URL/$THIS_REPO.git")
+        if len(violations) == before:
+            violations.append("checkout must pass auth header and followRedirects=false on the git fetch command")
+
+    verify_match = re.search(r'test "\$\(git rev-parse FETCH_HEAD\)" = "\$THIS_SHA" \|\| \{[^}\n]*\bexit 1;\s*\}', run)
+    detach_needle = "git checkout -q --detach FETCH_HEAD"
+    if not verify_match:
+        violations.append("checkout must verify FETCH_HEAD equals $THIS_SHA")
+    if detach_needle not in run:
+        violations.append("checkout must run detached git checkout of FETCH_HEAD")
+    if verify_match and detach_needle in run and verify_match.start() > run.index(detach_needle):
+        violations.append("checkout must verify FETCH_HEAD equals $THIS_SHA before git checkout")
+
+    return violations
 C7_RUN = (
     f"untagged=$(bazel query '{FORGE_C7}')\n"  # its own line, so a failed query fails the step (bash -e)
     'if [ -n "$untagged" ]; then\n'
@@ -528,21 +652,28 @@ class Bazel(unittest.TestCase):
         self.assertEqual(job["defaults"], {"run": {"shell": ABSOLUTE_SHELL}})
         self.assertIn("check-repo", GITEA["jobs"]["ci-ok"]["needs"])
         self.assertNotIn("check-repo", GITHUB["jobs"])
-        names = ["Fetch forge's main (gitea)", "forge's C7 is the query the bazel job runs (gitea)",
-                 "forge's repo check, C7 aside (gitea)"]
-        # The token is not left in the clone's .git/config.
-        self.assertEqual(job["steps"][0], {"uses": "actions/checkout@v4", "with": {"persist-credentials": False}})
-        self.assertEqual([s.get("name") for s in job["steps"][1:]], names)
-        fetch, c7, check = job["steps"][1:]
-        for s in (fetch, c7, check):
-            self.assertEqual(set(s), {"name", "env", "run"}, s["name"])  # no `if`, no `continue-on-error`
+        self.assertEqual(check_repo_safety_violations(job), [])
+        # No action (`uses:`) runs in check-repo: an action starts `node` by name from PATH (where /cache comes first).
+        self.assertEqual([s for s in job["steps"] if "uses" in s], [])
+        names = [
+            "Check out the commit (gitea)",
+            "Fetch forge's main (gitea)",
+            "forge's C7 is the query the bazel job runs (gitea)",
+            "forge's repo check, C7 aside (gitea)",
+        ]
+        self.assertEqual([s.get("name") for s in job["steps"]], names)
+        checkout, fetch, c7, check = job["steps"]
+        for s in (checkout, fetch, c7, check):
+            self.assertEqual(set(s), {"name", "env", "run"}, s["name"])  # no `uses`, no `if`, no `continue-on-error`
+            self.assertEqual(s["env"]["PATH"], "/usr/bin:/bin", s["name"])
+        self.assertEqual(checkout["env"], CHECK_REPO_CHECKOUT_ENV)
+        self.assertEqual(checkout["run"], CHECK_REPO_CHECKOUT_RUN)
         self.assertEqual(fetch["env"], {"FORGE_URL": "${{ vars.FORGE_URL }}", "FORGE_TOKEN": "${{ github.token }}"} | SYSTEM_PATH)
         self.assertEqual(c7["env"], SYSTEM_PATH)
-        # The token is the fetch's and the check's alone: C5 and C13 read it as FORGE_READ_TOKEN.
+        # Only checkout, forge fetch, and the repo check (FORGE_READ_TOKEN for C5 and C13) hold the job token.
         self.assertEqual(check["env"], SYSTEM_PATH | {
             "GITHUB_SERVER_URL": "${{ github.server_url }}", "CHECK_PINS_BASE": "${{ github.server_url }}",
             "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "FORGE_READ_TOKEN": "${{ github.token }}"})
-        self.assertEqual(check["env"]["PATH"], "/usr/bin:/bin")
         # The exact script: the output is kept under pipefail and each required pass line fails the step when missing.
         out = '"$RUNNER_TEMP/check-repo.out"'
         self.assertEqual(check["run"], (
@@ -551,14 +682,6 @@ class Bazel(unittest.TestCase):
             "{ echo \"forge's check did not report the pin alignment (C5)\"; exit 1; }\n"
             f"grep -qE '^check-repo: \\.: C13 vendored copies ok \\([1-9][0-9]* compared' {out} || "
             "{ echo \"forge's check did not compare a vendored copy (C13)\"; exit 1; }\n"))
-        # The job's env is pinned above, and the token appears nowhere in the job but the fetch and check steps' env and the checkout's input.
-        self.assertEqual(job["steps"][0], {"uses": "actions/checkout@v4", "with": {"persist-credentials": False}})
-        for key, value in job.items():
-            if key != "steps":
-                self.assertNotRegex(json.dumps(value), r"github\.token|secrets\.", key)
-        for s in job["steps"]:
-            if s is not fetch and s is not check:
-                self.assertNotRegex(json.dumps(s), r"github\.token|secrets\.", s.get("name", s.get("uses")))
         run = fetch["run"]
         self.assertIn('"$FORGE_URL/euhedral/forge.git" refs/heads/main\n', run)  # main by its full ref, nothing else
         self.assertIn('git -C "$RUNNER_TEMP/forge" checkout -q --detach FETCH_HEAD', run)
@@ -569,6 +692,163 @@ class Bazel(unittest.TestCase):
         self.assertIn("GIT_CONFIG_KEY_1=http.followRedirects GIT_CONFIG_VALUE_1=false", run)
         self.assertNotIn("git config", run)
         self.assertEqual(run.count("$FORGE_TOKEN"), 1)  # only into the header, never echoed
+
+    def test_check_repo_rejects_uses_steps(self):
+        base = copy.deepcopy(GITEA["jobs"]["check-repo"])
+        self.assertEqual(check_repo_safety_violations(base), [])
+
+        with_action_checkout = copy.deepcopy(base)
+        with_action_checkout["steps"][0] = {"uses": "actions/checkout@v4", "with": {"persist-credentials": False}}
+        violations = check_repo_safety_violations(with_action_checkout)
+        self.assertTrue(any("uses: is forbidden" in v for v in violations), violations)
+
+        with_extra_uses = copy.deepcopy(base)
+        with_extra_uses["steps"].append({"name": "Extra action", "uses": "actions/checkout@v4"})
+        violations = check_repo_safety_violations(with_extra_uses)
+        self.assertTrue(any("uses: is forbidden" in v for v in violations), violations)
+
+    def test_check_repo_rejects_weakened_checkout_and_environment(self):
+        base = copy.deepcopy(GITEA["jobs"]["check-repo"])
+        self.assertEqual(check_repo_safety_violations(base), [])
+
+        cases = [
+            (
+                "missing checkout PATH",
+                lambda j: j["steps"][0]["env"].pop("PATH"),
+                "PATH must be /usr/bin:/bin",
+            ),
+            (
+                "non-system checkout PATH",
+                lambda j: j["steps"][0]["env"].__setitem__("PATH", "/cache:/usr/bin:/bin"),
+                "PATH must be /usr/bin:/bin",
+            ),
+            (
+                "missing PATH on later step",
+                lambda j: j["steps"][2]["env"].pop("PATH"),
+                "PATH must be /usr/bin:/bin",
+            ),
+            (
+                "weakened default shell",
+                lambda j: j["defaults"]["run"].__setitem__("shell", "bash"),
+                "defaults.run.shell",
+            ),
+            (
+                "step-level shell override",
+                lambda j: j["steps"][0].__setitem__("shell", "bash"),
+                "step-level shell override",
+            ),
+            (
+                "missing empty FORGE_URL guard",
+                lambda j: j["steps"][0].__setitem__(
+                    "run",
+                    j["steps"][0]["run"].replace(
+                        'test -n "$FORGE_URL" || { echo "the server URL is unset"; exit 1; }\n', ""
+                    ),
+                ),
+                "empty FORGE_URL",
+            ),
+            (
+                "GIT_CONFIG_COUNT reduced to 1",
+                lambda j: j["steps"][0].__setitem__(
+                    "run", j["steps"][0]["run"].replace("GIT_CONFIG_COUNT=2", "GIT_CONFIG_COUNT=1")
+                ),
+                "GIT_CONFIG_COUNT=2",
+            ),
+            (
+                "unscoped extraHeader",
+                lambda j: j["steps"][0].__setitem__(
+                    "run", j["steps"][0]["run"].replace('http.$FORGE_URL/.extraHeader', "http.extraHeader")
+                ),
+                "http.$FORGE_URL/.extraHeader",
+            ),
+            (
+                "followRedirects enabled",
+                lambda j: j["steps"][0].__setitem__(
+                    "run", j["steps"][0]["run"].replace("GIT_CONFIG_VALUE_1=false", "GIT_CONFIG_VALUE_1=true")
+                ),
+                "http.followRedirects=false",
+            ),
+            (
+                "broken line continuation detaching fetch env",
+                lambda j: j["steps"][0].__setitem__(
+                    "run", j["steps"][0]["run"].replace("GIT_CONFIG_VALUE_1=false \\\n", "GIT_CONFIG_VALUE_1=false\n")
+                ),
+                "on the git fetch command",
+            ),
+            (
+                "missing THIS_REF in fetch",
+                lambda j: j["steps"][0].__setitem__(
+                    "run", j["steps"][0]["run"].replace('"$THIS_REF"', '"$THIS_SHA"')
+                ),
+                "shallow-fetch $THIS_REF",
+            ),
+            (
+                "missing FETCH_HEAD SHA check",
+                lambda j: j["steps"][0].__setitem__(
+                    "run",
+                    j["steps"][0]["run"].replace(
+                        'test "$(git rev-parse FETCH_HEAD)" = "$THIS_SHA" || '
+                        '{ echo "the ref $THIS_REF is no longer at $THIS_SHA"; exit 1; }\n',
+                        "",
+                    ),
+                ),
+                "verify FETCH_HEAD equals $THIS_SHA",
+            ),
+            (
+                "SHA check after checkout",
+                lambda j: j["steps"][0].__setitem__(
+                    "run",
+                    j["steps"][0]["run"].replace(
+                        'test "$(git rev-parse FETCH_HEAD)" = "$THIS_SHA" || '
+                        '{ echo "the ref $THIS_REF is no longer at $THIS_SHA"; exit 1; }\n'
+                        "git checkout -q --detach FETCH_HEAD\n",
+                        "git checkout -q --detach FETCH_HEAD\n"
+                        'test "$(git rev-parse FETCH_HEAD)" = "$THIS_SHA" || '
+                        '{ echo "the ref $THIS_REF is no longer at $THIS_SHA"; exit 1; }\n',
+                    ),
+                ),
+                "before git checkout",
+            ),
+            (
+                "non-detached checkout",
+                lambda j: j["steps"][0].__setitem__(
+                    "run", j["steps"][0]["run"].replace("git checkout -q --detach FETCH_HEAD", "git checkout -q FETCH_HEAD")
+                ),
+                "detached git checkout",
+            ),
+            (
+                "persisting token via git config",
+                lambda j: j["steps"][0].__setitem__("run", j["steps"][0]["run"] + "git config http.extraHeader x\n"),
+                "git config",
+            ),
+            (
+                "echoing FORGE_TOKEN",
+                lambda j: j["steps"][0].__setitem__("run", j["steps"][0]["run"] + 'echo "$FORGE_TOKEN"\n'),
+                "$FORGE_TOKEN once",
+            ),
+            (
+                "token leaked to C7 step",
+                lambda j: j["steps"][2]["env"].__setitem__("EXTRA", "${{ github.token }}"),
+                "unexpected github.token",
+            ),
+            (
+                "token in job-level env",
+                lambda j: j["env"].__setitem__("TOKEN", "${{ github.token }}"),
+                "job key 'env'",
+            ),
+            (
+                "secret referenced in checkout",
+                lambda j: j["steps"][0]["env"].__setitem__("EXTRA", "${{ secrets.FOO }}"),
+                "secrets reference is forbidden",
+            ),
+        ]
+
+        for desc, mutate, expected in cases:
+            with self.subTest(desc):
+                mutated = copy.deepcopy(base)
+                mutate(mutated)
+                violations = check_repo_safety_violations(mutated)
+                self.assertTrue(any(expected in v for v in violations), f"{desc}: expected {expected!r} in {violations}")
 
     def test_forges_c7_lines_build_the_query_the_bazel_job_runs(self):
         lines = [
