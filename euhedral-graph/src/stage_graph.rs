@@ -11,7 +11,11 @@
 //! - **A stage's output markers** are written by the stage and read by its successors after their final arrival
 //!   (Java's plain `marker` and `lane`); a stage merges its inputs from its predecessors when it runs.
 //! - **External edges** wait on a closable stack per stage (Java `StageFrame.externals`), sealed `Submitted` when the
-//!   stage submitted and `Swept` when its quantum quiesced without it.
+//!   stage submitted and `Swept` when its quantum quiesced without it. Each external edge also holds one live count on
+//!   its target quantum from [`StageGraph::start`] until it arrives (and its marker frames finish for an unhalted
+//!   [`EdgeKind::Completion`] edge), so none of the target quantum's [`Stage::abandoned`] hooks run while any incoming
+//!   external edge is still outstanding — even after a kill or early stage failure (see [`Stage::abandoned`] and
+//!   [`ExternalEdge`] for the derivation from `euhedral-core` and `euhedral-data-structures` guarantees).
 //! - **The retirement boundary** is the latest marker per used lane (Java `usedLanes`). With lanes that can be controlled
 //!   it is Java's `quiesce`: the other lanes join the retire lane on the device and one retirement armed there ends the
 //!   quantum (the retire lane is a lane the quantum used: its home lane when it used that, else the lowest it used with
@@ -422,6 +426,37 @@ pub trait Stage<Q, L: DeviceQueue + ?Sized = dyn DeviceQueue>: Send + Sync {
     /// The retirement covers the hooks of stages that name a lane ([`StageSpec::lanes`]). The hook of a stage that names
     /// none is host work: it runs at the same place with the same arguments, and a quantum whose stages all name none
     /// concludes with it, so the work a retirement covers is that of the stages that name a lane.
+    ///
+    /// # Ordering with external edges
+    ///
+    /// None of a quantum's `abandoned` hooks run while any [`ExternalEdge`] targeting that quantum is still
+    /// outstanding — even if the quantum's kill switch is already set or an earlier stage in the quantum has already
+    /// failed. Every `abandoned` hook runs strictly after every incoming [`ExternalEdge`] has arrived: whether the
+    /// upstream stage submitted normally, completed its markers (for an unhalted [`EdgeKind::Completion`] edge), or its
+    /// upstream quantum quiesced and swept its waiters after running its own `abandoned` hooks. With multiple incoming
+    /// external edges, `abandoned` runs only after the last external edge arrives.
+    ///
+    /// **Derivation from lower-crate guarantees.**
+    ///
+    /// - `euhedral-core`: [`AbstractExecutor::run`](euhedral_core::generics::AbstractExecutor::run) finishes every
+    ///   offered [`Frame`] through exactly one finalizer ([`Frame::do_finally`] or [`Frame::do_finally_with_error`]) —
+    ///   skipping `execute` for a killed [`FrameHeader`] while still calling `do_finally` — and [`FrameSink::offer`]
+    ///   either accepts a frame or hands that same frame back in `Err` (where the graph ends it in place). Every stage
+    ///   and completion frame of both upstream and target quanta therefore accounts for its live count exactly once,
+    ///   and upstream quanta drain to either submission or quiesce instead of silently dropping waiting edges.
+    /// - `euhedral-data-structures`: the release-acquire slot publication of its lock-free queues
+    ///   ([`MpmcQueue`] for the graph's run and frame pools, and
+    ///   [`MpscQueue`](euhedral_data_structures::queues::MpscQueue) / partitioned queues in sinks and
+    ///   [`Completions`]) orders run initialization and frame writes before any worker executes or finalizes a frame
+    ///   and orders a retired run's unbind before reuse.
+    /// - Combined in `StageGraph`: [`StageGraph::start`] initializes the quantum's atomic live count (`Release`) with
+    ///   one hold per incoming [`ExternalEdge`] before offering any root frame or subscribing any edge; each upstream
+    ///   stage's intrusive `TakeAllStack` delivers every subscribed edge exactly once via its winning `AcqRel` seal
+    ///   (`Submitted` on submission, or `Swept` at quiesce after the upstream quantum's own `abandoned` hooks) or
+    ///   immediate `Err` refusal; that edge's live hold is dropped (`AcqRel` `fetch_sub`) only after arrival (or after
+    ///   the last marker frame finishes for an unhalted [`EdgeKind::Completion`] edge); and quiesce — the sole caller
+    ///   of `abandoned` — runs only on the unique `1 -> 0` transition of the live count. Every write before an upstream
+    ///   stage submits or finishes its own `abandoned` hooks therefore happens-before `abandoned` on the target quantum.
     fn abandoned(&self, quantum: &Q, home: &L) {
         let _ = (quantum, home);
     }
@@ -733,6 +768,25 @@ impl fmt::Debug for QuantumRef {
 /// every marker that quantum submitted, and those its own external edges brought (so the order of the quanta before it
 /// is kept). The earlier quantum stays pinned until `to_stage` has submitted (its marker joins the earlier quantum's
 /// retirement boundary) or been abandoned.
+///
+/// # Hold on the target quantum's `Stage::abandoned` hooks
+///
+/// Each `ExternalEdge` also holds one live count on the **target** quantum from [`StageGraph::start`] until the edge
+/// arrives (and, for an unhalted [`Completion`](EdgeKind::Completion) edge with upstream markers, until its marker
+/// frames finish). While any `ExternalEdge` targeting a quantum is still outstanding, none of that quantum's
+/// [`Stage::abandoned`] hooks run — even if the quantum is already killed or an earlier stage failed. With multiple
+/// external edges targeting the same quantum, [`Stage::abandoned`] runs only after the last edge arrives, and every
+/// write before an upstream stage submits or finishes its own `abandoned` hooks happens-before `abandoned` on the
+/// target quantum.
+///
+/// **Derivation from lower-crate guarantees.** This follows from `euhedral-core`'s single-finalizer frame lifecycle
+/// ([`AbstractExecutor::run`](euhedral_core::generics::AbstractExecutor::run) calls [`Frame::do_finally`] or
+/// [`Frame::do_finally_with_error`] once per frame, including killed frames, and [`FrameSink::offer`] returns any
+/// refused frame in `Err` to be ended in place) and `euhedral-data-structures`'s release-acquire queue publication
+/// ([`MpmcQueue`] run/frame pools and [`MpscQueue`](euhedral_data_structures::queues::MpscQueue) sinks/completions),
+/// together with `StageGraph`'s `Release`/`AcqRel` live count (`roots + 1 + edges` at `start`, decremented on arrival)
+/// and each upstream stage's `AcqRel`-sealed `TakeAllStack` (sealed `Submitted` on submission or `Swept` at quiesce
+/// after the upstream quantum's own [`Stage::abandoned`] hooks).
 #[derive(Clone, Debug)]
 pub struct ExternalEdge {
     pub from: QuantumRef,
@@ -801,7 +855,7 @@ impl<Q> std::error::Error for StartError<Q> {
 ///
 /// - [`start`](Self::start) binds a quantum and publishes its roots (once its external edges
 ///   arrived). The last arrival at a stage publishes it; the graph never scans for ready work.
-/// - Each quantum counts its published frames, armed completion edges and host completions. At zero
+/// - Each quantum counts its published frames, armed completion edges, host completions and incoming external edges. At zero
 ///   no stage can run again; the quantum's retirement boundary is armed with [`Completions`] (Java `quiesce`: the
 ///   lanes it used join a retire lane (one it used) on the device and one retirement is armed there; lanes with no control
 ///   get one completion per lane). The retirement frame runs each attempted stage's [`Stage::retired`] hook and hands
@@ -809,7 +863,8 @@ impl<Q> std::error::Error for StartError<Q> {
 ///   rule) has no boundary: its own last frame runs the hooks and hands the quantum over, or, when the last hold goes
 ///   elsewhere (a dropped [`QuantumRef`], a later quantum's release), one pooled frame does.
 /// - A killed quantum's frames are skipped by RustEE and their `do_finally` drops their counts; its
-///   stages get [`Stage::abandoned`], but only once everything it started has ended: a host completion is ready
+///   stages get [`Stage::abandoned`], but only once every incoming [`ExternalEdge`] targeting the quantum has arrived
+///   and everything it started has ended: a host completion is ready
 ///   (the kill ends the completion's entry in the source at its next visit, whatever the stage's order, and the
 ///   graph then waits for the host completion itself, in a frame no kill ends), and the latest marker of each lane
 ///   the quantum used is reached, whichever stage submitted it and whether or not it returned a completion. So no
@@ -9927,5 +9982,831 @@ mod tests {
                 h.retired(1)
             );
         }
+    }
+
+    /// Upstream stage that marks arrival right before submission or abandonment releases external waiters.
+    struct UpstreamArrivalStage {
+        id: usize,
+        probe: Probe,
+        arrivals: Option<Arc<AtomicUsize>>,
+    }
+
+    impl Stage<u64> for UpstreamArrivalStage {
+        fn run(&self, q: &u64, cx: &StageCx<'_>) -> Result<Submitted, StageError> {
+            let result = self.probe.run(q, cx);
+            if result.is_ok()
+                && let Some(arrivals) = &self.arrivals
+            {
+                arrivals.fetch_add(1, Ordering::Release);
+            }
+            result
+        }
+
+        fn pass_gate(&self, q: &u64, gate: GateRef<'_>) -> bool {
+            lock(&self.probe.log).push(Event::Gated {
+                q: *q,
+                stage: self.id,
+            });
+            match &self.probe.gate {
+                GateAct::Pass => true,
+                GateAct::Hold(gates) => {
+                    lock(gates).push(gate.hold());
+                    false
+                }
+                GateAct::Panic => panic!("the gate broke"),
+                GateAct::HoldNothing => false,
+                GateAct::DropIt => {
+                    drop(gate.hold());
+                    false
+                }
+            }
+        }
+
+        fn abandoned(&self, q: &u64, _home: &dyn DeviceQueue) {
+            lock(&self.probe.log).push(Event::Abandoned {
+                q: *q,
+                stage: self.id,
+            });
+            if let Some(arrivals) = &self.arrivals {
+                arrivals.fetch_add(1, Ordering::Release);
+            }
+        }
+    }
+
+    /// Downstream stage whose `abandoned` hook asserts directly that every expected external edge has already arrived.
+    struct DownstreamArrivalCheckStage {
+        id: usize,
+        probe: Probe,
+        arrivals: Arc<AtomicUsize>,
+        expected_arrivals: usize,
+        expected_completed_on_lane0: u64,
+        premature: Arc<AtomicUsize>,
+        verified: Arc<AtomicUsize>,
+    }
+
+    impl Stage<u64> for DownstreamArrivalCheckStage {
+        fn run(&self, q: &u64, cx: &StageCx<'_>) -> Result<Submitted, StageError> {
+            self.probe.run(q, cx)
+        }
+
+        fn pass_gate(&self, q: &u64, gate: GateRef<'_>) -> bool {
+            lock(&self.probe.log).push(Event::Gated {
+                q: *q,
+                stage: self.id,
+            });
+            match &self.probe.gate {
+                GateAct::Pass => true,
+                GateAct::Hold(gates) => {
+                    lock(gates).push(gate.hold());
+                    false
+                }
+                GateAct::Panic => panic!("the gate broke"),
+                GateAct::HoldNothing => false,
+                GateAct::DropIt => {
+                    drop(gate.hold());
+                    false
+                }
+            }
+        }
+
+        fn abandoned(&self, q: &u64, _home: &dyn DeviceQueue) {
+            lock(&self.probe.log).push(Event::Abandoned {
+                q: *q,
+                stage: self.id,
+            });
+            let seen = self.arrivals.load(Ordering::Acquire);
+            let completed = self.probe.hands.first().map_or(0, |hand| hand.completed());
+            if seen < self.expected_arrivals || completed < self.expected_completed_on_lane0 {
+                self.premature.fetch_add(1, Ordering::AcqRel);
+            }
+            assert_eq!(
+                seen, self.expected_arrivals,
+                "abandoned ran on stage {} before all {} external edges arrived (saw {seen})",
+                self.id, self.expected_arrivals
+            );
+            assert!(
+                completed >= self.expected_completed_on_lane0,
+                "abandoned ran on stage {} before lane 0 reached marker {} (saw {completed})",
+                self.id,
+                self.expected_completed_on_lane0
+            );
+            self.verified.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn build_upstream_graph(
+        h: &Harness,
+        stages: &[(Option<u64>, &[u16], Act, GateAct, Option<Arc<AtomicUsize>>)],
+        edges: &[(usize, usize, EdgeKind)],
+    ) -> Arc<StageGraph<u64>> {
+        let mut spec = StageGraphSpec::new();
+        let mut impls: Vec<Arc<dyn Stage<u64>>> = Vec::new();
+        for (i, (ordered, lanes, act, gate, arrivals)) in stages.iter().enumerate() {
+            spec.stage(StageSpec {
+                name: "up",
+                ordered: *ordered,
+                lanes: lanes.iter().map(|&l| LaneId(l)).collect(),
+            });
+            impls.push(Arc::new(UpstreamArrivalStage {
+                id: i,
+                probe: Probe {
+                    act: act.clone(),
+                    gate: gate.clone(),
+                    log: h.log.clone(),
+                    hands: h.hands.clone(),
+                },
+                arrivals: arrivals.clone(),
+            }));
+        }
+        for &(from, to, kind) in edges {
+            spec.edge(StageId(from), StageId(to), kind).unwrap();
+        }
+        let log = h.log.clone();
+        StageGraph::new(spec, impls, h.runtime.clone(), move |q, outcome| {
+            lock(&log).push(Event::Retired { q, outcome });
+        })
+        .unwrap()
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn build_downstream_check_graph(
+        h: &Harness,
+        stages: &[(Option<u64>, &[u16], Act, GateAct)],
+        edges: &[(usize, usize, EdgeKind)],
+        arrivals: &Arc<AtomicUsize>,
+        expected_arrivals: usize,
+        expected_completed_on_lane0: u64,
+        premature: &Arc<AtomicUsize>,
+        verified: &Arc<AtomicUsize>,
+    ) -> Arc<StageGraph<u64>> {
+        let mut spec = StageGraphSpec::new();
+        let mut impls: Vec<Arc<dyn Stage<u64>>> = Vec::new();
+        for (i, (ordered, lanes, act, gate)) in stages.iter().enumerate() {
+            spec.stage(StageSpec {
+                name: "down",
+                ordered: *ordered,
+                lanes: lanes.iter().map(|&l| LaneId(l)).collect(),
+            });
+            impls.push(Arc::new(DownstreamArrivalCheckStage {
+                id: i,
+                probe: Probe {
+                    act: act.clone(),
+                    gate: gate.clone(),
+                    log: h.log.clone(),
+                    hands: h.hands.clone(),
+                },
+                arrivals: arrivals.clone(),
+                expected_arrivals,
+                expected_completed_on_lane0,
+                premature: premature.clone(),
+                verified: verified.clone(),
+            }));
+        }
+        for &(from, to, kind) in edges {
+            spec.edge(StageId(from), StageId(to), kind).unwrap();
+        }
+        let log = h.log.clone();
+        StageGraph::new(spec, impls, h.runtime.clone(), move |q, outcome| {
+            lock(&log).push(Event::Retired { q, outcome });
+        })
+        .unwrap()
+    }
+
+    /// While an `ExternalEdge` targeting a quantum is still outstanding, none of that quantum's `Stage::abandoned`
+    /// hooks run — whether the quantum is pre-killed, killed mid-flight, or fails in an earlier stage.
+    #[test]
+    fn abandoned_waits_for_outstanding_external_edge_when_killed_or_failing_early() {
+        // 1. Pre-killed and mid-flight killed target quanta.
+        {
+            let h = Harness::new(1);
+            let up_gates = gates();
+            let arrivals = Arc::new(AtomicUsize::new(0));
+            let premature = Arc::new(AtomicUsize::new(0));
+            let verified = Arc::new(AtomicUsize::new(0));
+
+            let up = build_upstream_graph(
+                &h,
+                &[(
+                    None,
+                    &[],
+                    Act::Cpu,
+                    GateAct::Hold(up_gates.clone()),
+                    Some(arrivals.clone()),
+                )],
+                &[],
+            );
+            let down = build_downstream_check_graph(
+                &h,
+                &[
+                    (None, &[], Act::Cpu, GateAct::Pass),
+                    (None, &[], Act::Cpu, GateAct::Pass),
+                ],
+                &[(0, 1, Submission)],
+                &arrivals,
+                1,
+                0,
+                &premature,
+                &verified,
+            );
+
+            let u_ref = up.start(1, alive(), Vec::new()).unwrap();
+            let edge_for_pre_killed = ExternalEdge {
+                from: u_ref.clone(),
+                from_stage: StageId(0),
+                to_stage: StageId(1),
+                kind: Submission,
+            };
+            let edge_for_mid_killed = ExternalEdge {
+                from: u_ref,
+                from_stage: StageId(0),
+                to_stage: StageId(1),
+                kind: Submission,
+            };
+
+            // Pre-killed quantum: stage 0 is skipped on kill, stage 1 waits on external edge.
+            let _ = down
+                .start(10, Arc::new(AtomicBool::new(true)), [edge_for_pre_killed])
+                .unwrap();
+            // Mid-flight killed quantum: stage 0 runs and submits, then kill switch is set before external edge arrives.
+            let kill_mid = alive();
+            let _ = down
+                .start(20, kill_mid.clone(), [edge_for_mid_killed])
+                .unwrap();
+
+            h.pump();
+            assert_eq!(h.ran(10), Vec::<usize>::new());
+            assert_eq!(h.ran(20), vec![0]);
+
+            kill_mid.store(true, Ordering::Release);
+            h.pump();
+
+            // Lattice is drained while upstream is still held at its gate: ZERO abandoned hooks may have run.
+            assert_eq!(arrivals.load(Ordering::Acquire), 0);
+            assert!(
+                h.abandoned(10).is_empty(),
+                "pre-killed quantum abandoned while external edge was outstanding"
+            );
+            assert!(
+                h.abandoned(20).is_empty(),
+                "mid-flight killed quantum abandoned while external edge was outstanding"
+            );
+            assert_eq!(down.live(), 2);
+            assert_eq!(premature.load(Ordering::Acquire), 0);
+            assert_eq!(verified.load(Ordering::Acquire), 0);
+
+            // Release upstream gate so the external edge arrives.
+            lock(&up_gates).pop().unwrap().release();
+            h.pump();
+
+            assert_eq!(arrivals.load(Ordering::Acquire), 1);
+            assert_eq!(premature.load(Ordering::Acquire), 0);
+            assert_eq!(verified.load(Ordering::Acquire), 3);
+            assert_eq!(h.abandoned(10), [0, 1]);
+            assert_eq!(h.abandoned(20), [1]);
+            assert_eq!(h.retired(10), [QuantumOutcome::Killed]);
+            assert_eq!(h.retired(20), [QuantumOutcome::Killed]);
+            assert_eq!(down.live(), 0);
+            assert_eq!(up.live(), 0);
+        }
+
+        // 2. Early stage fails while external edge targeting a later stage is still outstanding.
+        {
+            let h = Harness::new(1);
+            let up_gates = gates();
+            let arrivals = Arc::new(AtomicUsize::new(0));
+            let premature = Arc::new(AtomicUsize::new(0));
+            let verified = Arc::new(AtomicUsize::new(0));
+
+            let up = build_upstream_graph(
+                &h,
+                &[(
+                    None,
+                    &[],
+                    Act::Cpu,
+                    GateAct::Hold(up_gates.clone()),
+                    Some(arrivals.clone()),
+                )],
+                &[],
+            );
+            let down = build_downstream_check_graph(
+                &h,
+                &[
+                    (None, &[], Act::Fail, GateAct::Pass),
+                    (None, &[], Act::Cpu, GateAct::Pass),
+                ],
+                &[(0, 1, Submission)],
+                &arrivals,
+                1,
+                0,
+                &premature,
+                &verified,
+            );
+
+            let u_ref = up.start(1, alive(), Vec::new()).unwrap();
+            let edge = ExternalEdge {
+                from: u_ref,
+                from_stage: StageId(0),
+                to_stage: StageId(1),
+                kind: Submission,
+            };
+            let _ = down.start(30, alive(), [edge]).unwrap();
+
+            h.pump();
+            assert_eq!(h.ran(30), [0]);
+            assert_eq!(arrivals.load(Ordering::Acquire), 0);
+            assert!(
+                h.abandoned(30).is_empty(),
+                "failed quantum abandoned while external edge was outstanding"
+            );
+            assert_eq!(down.live(), 1);
+            assert_eq!(premature.load(Ordering::Acquire), 0);
+            assert_eq!(verified.load(Ordering::Acquire), 0);
+
+            lock(&up_gates).pop().unwrap().release();
+            h.pump();
+
+            assert_eq!(arrivals.load(Ordering::Acquire), 1);
+            assert_eq!(premature.load(Ordering::Acquire), 0);
+            assert_eq!(verified.load(Ordering::Acquire), 2);
+            assert_eq!(h.abandoned(30), [0, 1]);
+            assert_eq!(
+                h.retired(30),
+                [QuantumOutcome::Failed {
+                    stage: StageId(0),
+                    error: StageError::Corrupt("a bad packet".into()),
+                }]
+            );
+            assert_eq!(down.live(), 0);
+            assert_eq!(up.live(), 0);
+        }
+    }
+
+    /// `Stage::abandoned` runs strictly after the upstream external edge arrives — whether the upstream stage submits
+    /// normally, completes its marker (for an unhalted `Completion` edge), is killed, or fails and is abandoned.
+    #[test]
+    fn abandoned_runs_strictly_after_upstream_arrival_on_submit_completion_kill_and_failure() {
+        // 1. Normal upstream submission (`EdgeKind::Submission`).
+        {
+            let h = Harness::new(1);
+            let up_gates = gates();
+            let arrivals = Arc::new(AtomicUsize::new(0));
+            let premature = Arc::new(AtomicUsize::new(0));
+            let verified = Arc::new(AtomicUsize::new(0));
+
+            let up = build_upstream_graph(
+                &h,
+                &[(
+                    None,
+                    &[0],
+                    Act::Submit,
+                    GateAct::Hold(up_gates.clone()),
+                    Some(arrivals.clone()),
+                )],
+                &[],
+            );
+            let down = build_downstream_check_graph(
+                &h,
+                &[(None, &[], Act::Cpu, GateAct::Pass)],
+                &[],
+                &arrivals,
+                1,
+                0,
+                &premature,
+                &verified,
+            );
+
+            let u_ref = up.start(1, alive(), Vec::new()).unwrap();
+            let _ = down
+                .start(
+                    2,
+                    Arc::new(AtomicBool::new(true)),
+                    [ExternalEdge {
+                        from: u_ref,
+                        from_stage: StageId(0),
+                        to_stage: StageId(0),
+                        kind: Submission,
+                    }],
+                )
+                .unwrap();
+
+            h.pump();
+            assert!(h.abandoned(2).is_empty());
+
+            lock(&up_gates).pop().unwrap().release();
+            h.pump();
+
+            assert_eq!(premature.load(Ordering::Acquire), 0);
+            assert_eq!(verified.load(Ordering::Acquire), 1);
+            assert_eq!(h.abandoned(2), [0]);
+            let events = h.events();
+            let up_ran = events
+                .iter()
+                .position(|e| matches!(e, Event::Ran { q: 1, stage: 0, .. }))
+                .unwrap();
+            let down_abandoned = events
+                .iter()
+                .position(|e| matches!(e, Event::Abandoned { q: 2, stage: 0 }))
+                .unwrap();
+            assert!(up_ran < down_abandoned, "{events:?}");
+
+            h.finish_lanes();
+            h.pump();
+            assert_eq!(up.live(), 0);
+            assert_eq!(down.live(), 0);
+        }
+
+        // 2. Upstream completion (`EdgeKind::Completion`) when downstream fails early after upstream submitted.
+        {
+            let h = Harness::new(1);
+            let down_gates = gates();
+            let arrivals = Arc::new(AtomicUsize::new(0));
+            let premature = Arc::new(AtomicUsize::new(0));
+            let verified = Arc::new(AtomicUsize::new(0));
+
+            let up = build_upstream_graph(
+                &h,
+                &[(
+                    None,
+                    &[0],
+                    Act::Submit,
+                    GateAct::Pass,
+                    Some(arrivals.clone()),
+                )],
+                &[],
+            );
+            let down = build_downstream_check_graph(
+                &h,
+                &[
+                    (None, &[], Act::Fail, GateAct::Hold(down_gates.clone())),
+                    (None, &[], Act::Cpu, GateAct::Pass),
+                ],
+                &[(0, 1, Submission)],
+                &arrivals,
+                1,
+                1,
+                &premature,
+                &verified,
+            );
+
+            let u_ref = up.start(1, alive(), Vec::new()).unwrap();
+            let _ = down
+                .start(
+                    2,
+                    alive(),
+                    [ExternalEdge {
+                        from: u_ref,
+                        from_stage: StageId(0),
+                        to_stage: StageId(1),
+                        kind: Completion,
+                    }],
+                )
+                .unwrap();
+
+            // Upstream submits marker 1 on lane 0 while downstream is still unhalted, arming the completion edge.
+            h.pump();
+            assert_eq!(arrivals.load(Ordering::Acquire), 1);
+            assert_eq!(h.hands[0].completed(), 0);
+
+            // Now downstream stage 0 runs and fails, but its abandoned hooks must still wait for lane 0 marker 1.
+            lock(&down_gates).pop().unwrap().release();
+            h.pump();
+            assert_eq!(h.ran(2), [0]);
+            assert!(
+                h.abandoned(2).is_empty(),
+                "abandoned ran before external completion edge marker completed"
+            );
+            assert_eq!(down.live(), 1);
+            assert_eq!(premature.load(Ordering::Acquire), 0);
+
+            h.hands[0].finish();
+            h.pump();
+            assert_eq!(premature.load(Ordering::Acquire), 0);
+            assert_eq!(verified.load(Ordering::Acquire), 2);
+            assert_eq!(h.abandoned(2), [0, 1]);
+            assert_eq!(up.live(), 0);
+            assert_eq!(down.live(), 0);
+        }
+
+        // 3. Upstream killed before submitting (abandoned and swept).
+        {
+            let h = Harness::new(1);
+            let up_gates = gates();
+            let arrivals = Arc::new(AtomicUsize::new(0));
+            let premature = Arc::new(AtomicUsize::new(0));
+            let verified = Arc::new(AtomicUsize::new(0));
+
+            let up = build_upstream_graph(
+                &h,
+                &[(
+                    None,
+                    &[],
+                    Act::Cpu,
+                    GateAct::Hold(up_gates.clone()),
+                    Some(arrivals.clone()),
+                )],
+                &[],
+            );
+            let down = build_downstream_check_graph(
+                &h,
+                &[(None, &[], Act::Cpu, GateAct::Pass)],
+                &[],
+                &arrivals,
+                1,
+                0,
+                &premature,
+                &verified,
+            );
+
+            let kill_up = Arc::new(AtomicBool::new(true));
+            let u_ref = up.start(1, kill_up, Vec::new()).unwrap();
+            let _ = down
+                .start(
+                    2,
+                    Arc::new(AtomicBool::new(true)),
+                    [ExternalEdge {
+                        from: u_ref,
+                        from_stage: StageId(0),
+                        to_stage: StageId(0),
+                        kind: Submission,
+                    }],
+                )
+                .unwrap();
+
+            h.pump();
+            assert!(h.abandoned(1).is_empty());
+            assert!(h.abandoned(2).is_empty());
+
+            lock(&up_gates).pop().unwrap().release();
+            h.pump();
+
+            assert_eq!(arrivals.load(Ordering::Acquire), 1);
+            assert_eq!(premature.load(Ordering::Acquire), 0);
+            assert_eq!(verified.load(Ordering::Acquire), 1);
+            assert_eq!(h.abandoned(1), [0]);
+            assert_eq!(h.abandoned(2), [0]);
+            assert_eq!(h.retired(1), [QuantumOutcome::Killed]);
+            assert_eq!(h.retired(2), [QuantumOutcome::Killed]);
+            let events = h.events();
+            let up_abandoned = events
+                .iter()
+                .position(|e| matches!(e, Event::Abandoned { q: 1, stage: 0 }))
+                .unwrap();
+            let down_abandoned = events
+                .iter()
+                .position(|e| matches!(e, Event::Abandoned { q: 2, stage: 0 }))
+                .unwrap();
+            assert!(up_abandoned < down_abandoned, "{events:?}");
+            assert_eq!(up.live(), 0);
+            assert_eq!(down.live(), 0);
+        }
+
+        // 4. Upstream fails in an earlier stage so `from_stage` never runs (abandoned and swept).
+        {
+            let h = Harness::new(1);
+            let up_gates = gates();
+            let arrivals = Arc::new(AtomicUsize::new(0));
+            let premature = Arc::new(AtomicUsize::new(0));
+            let verified = Arc::new(AtomicUsize::new(0));
+
+            let up = build_upstream_graph(
+                &h,
+                &[
+                    (None, &[], Act::Fail, GateAct::Hold(up_gates.clone()), None),
+                    (None, &[], Act::Cpu, GateAct::Pass, Some(arrivals.clone())),
+                ],
+                &[(0, 1, Submission)],
+            );
+            let down = build_downstream_check_graph(
+                &h,
+                &[(None, &[], Act::Cpu, GateAct::Pass)],
+                &[],
+                &arrivals,
+                1,
+                0,
+                &premature,
+                &verified,
+            );
+
+            let u_ref = up.start(1, alive(), Vec::new()).unwrap();
+            let _ = down
+                .start(
+                    2,
+                    Arc::new(AtomicBool::new(true)),
+                    [ExternalEdge {
+                        from: u_ref,
+                        from_stage: StageId(1),
+                        to_stage: StageId(0),
+                        kind: Submission,
+                    }],
+                )
+                .unwrap();
+
+            h.pump();
+            assert!(h.abandoned(2).is_empty());
+
+            lock(&up_gates).pop().unwrap().release();
+            h.pump();
+
+            assert_eq!(arrivals.load(Ordering::Acquire), 1);
+            assert_eq!(premature.load(Ordering::Acquire), 0);
+            assert_eq!(verified.load(Ordering::Acquire), 1);
+            assert_eq!(h.abandoned(1), [0, 1]);
+            assert_eq!(h.abandoned(2), [0]);
+            assert_eq!(
+                h.retired(1),
+                [QuantumOutcome::Failed {
+                    stage: StageId(0),
+                    error: StageError::Corrupt("a bad packet".into()),
+                }]
+            );
+            assert_eq!(h.retired(2), [QuantumOutcome::Killed]);
+            let events = h.events();
+            let up_abandoned = events
+                .iter()
+                .position(|e| matches!(e, Event::Abandoned { q: 1, stage: 1 }))
+                .unwrap();
+            let down_abandoned = events
+                .iter()
+                .position(|e| matches!(e, Event::Abandoned { q: 2, stage: 0 }))
+                .unwrap();
+            assert!(up_abandoned < down_abandoned, "{events:?}");
+            assert_eq!(up.live(), 0);
+            assert_eq!(down.live(), 0);
+        }
+    }
+
+    /// With multiple external edges targeting the same quantum, `Stage::abandoned` does not run after only the first
+    /// (or second) edge arrives; it runs only after the last external edge arrives.
+    #[test]
+    fn abandoned_waits_for_the_last_of_multiple_external_edges_to_arrive() {
+        let h = Harness::new(1);
+        let g0 = gates();
+        let g1 = gates();
+        let g2 = gates();
+        let arrivals = Arc::new(AtomicUsize::new(0));
+        let premature = Arc::new(AtomicUsize::new(0));
+        let verified = Arc::new(AtomicUsize::new(0));
+
+        let up_submit = build_upstream_graph(
+            &h,
+            &[(
+                None,
+                &[],
+                Act::Cpu,
+                GateAct::Hold(g0.clone()),
+                Some(arrivals.clone()),
+            )],
+            &[],
+        );
+        let up_killed = build_upstream_graph(
+            &h,
+            &[(
+                None,
+                &[],
+                Act::Cpu,
+                GateAct::Hold(g1.clone()),
+                Some(arrivals.clone()),
+            )],
+            &[],
+        );
+        let up_failed = build_upstream_graph(
+            &h,
+            &[(
+                None,
+                &[],
+                Act::Fail,
+                GateAct::Hold(g2.clone()),
+                Some(arrivals.clone()),
+            )],
+            &[],
+        );
+
+        let down_killed = build_downstream_check_graph(
+            &h,
+            &[
+                (None, &[], Act::Cpu, GateAct::Pass),
+                (None, &[], Act::Cpu, GateAct::Pass),
+                (None, &[], Act::Cpu, GateAct::Pass),
+            ],
+            &[(0, 1, Submission), (1, 2, Submission)],
+            &arrivals,
+            3,
+            0,
+            &premature,
+            &verified,
+        );
+        let down_failed = build_downstream_check_graph(
+            &h,
+            &[
+                (None, &[], Act::Fail, GateAct::Pass),
+                (None, &[], Act::Cpu, GateAct::Pass),
+                (None, &[], Act::Cpu, GateAct::Pass),
+            ],
+            &[(0, 1, Submission), (1, 2, Submission)],
+            &arrivals,
+            3,
+            0,
+            &premature,
+            &verified,
+        );
+
+        let r0 = up_submit.start(1, alive(), Vec::new()).unwrap();
+        let r1 = up_killed
+            .start(2, Arc::new(AtomicBool::new(true)), Vec::new())
+            .unwrap();
+        let r2 = up_failed.start(3, alive(), Vec::new()).unwrap();
+
+        let make_edges = || {
+            [
+                ExternalEdge {
+                    from: r0.clone(),
+                    from_stage: StageId(0),
+                    to_stage: StageId(1),
+                    kind: Submission,
+                },
+                ExternalEdge {
+                    from: r1.clone(),
+                    from_stage: StageId(0),
+                    to_stage: StageId(1),
+                    kind: Submission,
+                },
+                ExternalEdge {
+                    from: r2.clone(),
+                    from_stage: StageId(0),
+                    to_stage: StageId(2),
+                    kind: Submission,
+                },
+            ]
+        };
+
+        let _ = down_killed
+            .start(10, Arc::new(AtomicBool::new(true)), make_edges())
+            .unwrap();
+        let _ = down_failed.start(20, alive(), make_edges()).unwrap();
+        drop((r0, r1, r2));
+
+        // All 3 external edges outstanding.
+        h.pump();
+        assert_eq!(arrivals.load(Ordering::Acquire), 0);
+        assert_eq!(h.ran(20), [0]);
+        assert!(h.abandoned(10).is_empty());
+        assert!(h.abandoned(20).is_empty());
+        assert_eq!(down_killed.live(), 1);
+        assert_eq!(down_failed.live(), 1);
+
+        // First external edge arrives (normal submit): still 2 outstanding -> no abandoned hooks.
+        lock(&g0).pop().unwrap().release();
+        h.pump();
+        assert_eq!(arrivals.load(Ordering::Acquire), 1);
+        assert!(
+            h.abandoned(10).is_empty(),
+            "killed quantum abandoned after only 1 of 3 external edges arrived"
+        );
+        assert!(
+            h.abandoned(20).is_empty(),
+            "failed quantum abandoned after only 1 of 3 external edges arrived"
+        );
+        assert_eq!(down_killed.live(), 1);
+        assert_eq!(down_failed.live(), 1);
+
+        // Second external edge arrives (upstream killed & swept): still 1 outstanding -> no abandoned hooks.
+        lock(&g1).pop().unwrap().release();
+        h.pump();
+        assert_eq!(arrivals.load(Ordering::Acquire), 2);
+        assert!(
+            h.abandoned(10).is_empty(),
+            "killed quantum abandoned after only 2 of 3 external edges arrived"
+        );
+        assert!(
+            h.abandoned(20).is_empty(),
+            "failed quantum abandoned after only 2 of 3 external edges arrived"
+        );
+        assert_eq!(down_killed.live(), 1);
+        assert_eq!(down_failed.live(), 1);
+        assert_eq!(premature.load(Ordering::Acquire), 0);
+        assert_eq!(verified.load(Ordering::Acquire), 0);
+
+        // Last external edge arrives (upstream fails & swept): now all abandoned hooks run after all 3 arrivals.
+        lock(&g2).pop().unwrap().release();
+        h.pump();
+        assert_eq!(arrivals.load(Ordering::Acquire), 3);
+        assert_eq!(premature.load(Ordering::Acquire), 0);
+        assert_eq!(verified.load(Ordering::Acquire), 6);
+        assert_eq!(h.abandoned(10), [0, 1, 2]);
+        assert_eq!(h.abandoned(20), [0, 1, 2]);
+        assert_eq!(h.retired(10), [QuantumOutcome::Killed]);
+        assert_eq!(
+            h.retired(20),
+            [QuantumOutcome::Failed {
+                stage: StageId(0),
+                error: StageError::Corrupt("a bad packet".into()),
+            }]
+        );
+        assert_eq!(up_submit.live(), 0);
+        assert_eq!(up_killed.live(), 0);
+        assert_eq!(up_failed.live(), 0);
+        assert_eq!(down_killed.live(), 0);
+        assert_eq!(down_failed.live(), 0);
     }
 }

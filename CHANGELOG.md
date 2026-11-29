@@ -3,6 +3,22 @@
 Changes to the lattice's execution model, newest first. Each entry says what changed, why, how to use it, its exact
 semantics and the tests that pin it.
 
+## Document and pin the `Stage::abandoned` external-edge arrival contract (`euhedral-graph`) (2026-11-29)
+
+**What.** States as an explicit contract in `Stage::abandoned`, `ExternalEdge`, the `stage_graph` module docs, `StageGraph`, `euhedral-graph/README.md`, `euhedral-graph/GLOSSARY.md`, and `GLOSSARY.md` that none of a quantum's `Stage::abandoned` hooks run while any `ExternalEdge` targeting that quantum is still outstanding, and derives that contract from the lower-crate guarantees of `euhedral-core` and `euhedral-data-structures`. Adds deterministic unit tests in `euhedral-graph/src/stage_graph.rs` pinning the contract.
+
+**Why.** `StageGraph` already holds one live count per incoming `ExternalEdge` on the target quantum from `StageGraph::start` until arrival, so `Stage::abandoned` never runs prematurely, but this ordering was previously implicit rather than stated as a contract derived from lower-crate guarantees or pinned directly by unit tests.
+
+**How to use.** No API or production behavior changes. Callers implementing `Stage::abandoned` may rely on every `ExternalEdge` targeting that quantum having arrived before `abandoned` runs, even when the quantum was killed or an earlier stage failed.
+
+**Semantics.**
+- While any `ExternalEdge` targeting a quantum is outstanding, none of that quantum's `Stage::abandoned` hooks run — whether the quantum is pre-killed, killed mid-flight, or fails in an earlier stage.
+- Every `Stage::abandoned` hook runs strictly after every incoming `ExternalEdge` arrives: after normal upstream submission (`EdgeKind::Submission`), after the upstream markers complete for an unhalted `EdgeKind::Completion` edge, or after the upstream quantum finishes its own `Stage::abandoned` hooks and sweeps its waiters on upstream kill or failure.
+- With multiple external edges targeting the same quantum, `Stage::abandoned` runs only after the last external edge arrives.
+- The contract derives from `euhedral-core`'s single-finalizer frame lifecycle (`AbstractExecutor::run`, `Frame::do_finally` / `do_finally_with_error`, `FrameHeader` kill switches, and `FrameSink::offer`'s accept-or-return contract) and `euhedral-data-structures`'s release-acquire queue publication (`MpmcQueue` pools and `MpscQueue` sinks/completions), combined with `StageGraph`'s `Release`/`AcqRel` live count (`roots + 1 + edges` at `start`) and each upstream stage's `AcqRel`-sealed `TakeAllStack`.
+
+**Tests.** `euhedral-graph` (`stage_graph::tests`): `abandoned_waits_for_outstanding_external_edge_when_killed_or_failing_early`, `abandoned_runs_strictly_after_upstream_arrival_on_submit_completion_kill_and_failure`, and `abandoned_waits_for_the_last_of_multiple_external_edges_to_arrive` (all three fail when the external-edge live-count hold is removed).
+
 ## `Planner::orders_pending` counts before offering, and `GiveBacks` / `Moves` use `MpscQueue` (memory) (2026-11-29)
 
 **What.** `Planner::claim_or_reclaim` now increments `orders_pending` before offering a give-back order to its queue, and rolls back `orders_pending` and the `ordered` byte counters cleanly if an offer were ever refused. Both `Planner`'s give-back order queue and `Mover`'s move completion queue now use unbounded `MpscQueue` instead of `MpmcQueue`, with the single `Consumer` handle held inside `GiveBacks`'s and `Moves`'s `SourceCell` state; `Mover::finish_task` delivers inline rather than silently dropping if an offer were ever refused.
