@@ -3,6 +3,18 @@
 Changes to the lattice's execution model, newest first. Each entry says what changed, why, how to use it, its exact
 semantics and the tests that pin it.
 
+## Service-time finalizer exclusion test uses deterministic lifecycle gates (`euhedral-core`) (2026-11-29)
+
+**What.** Rewrites `impls::base_cloneable::tests::the_service_time_is_execute_alone_not_the_finalizer` to pause a single metered worker at `execute` and finalizer boundaries with deadline-bounded gates instead of spinning and asserting wall-clock bounds on the mean service time. Removes the test-only `SlowFinalizer` fixture and `spin` helper.
+
+**Why.** Asserting wall-clock bounds on mean service time depended on host scheduling and could fail under OS preemption on a loaded runner even when every finalizer was excluded from `service_time`.
+
+**How to use.** No production API or behavior changes.
+
+**Semantics.** Production execution and metrics recording are unchanged. The test submits live frames covering `Ok`, `FrameError::Cancelled`, and `FrameError::Failed`, plus a dead frame whose kill switch is set, one at a time on a single-worker metered lattice. Reading the metrics snapshot from the test thread outside the worker's hot scope, it checks that `service_time` is unchanged while `execute` is running, already incremented when `do_finally` or `do_finally_with_error` begins, unchanged after the finalizer and worker cycle finish, and untouched by a dead frame.
+
+**Tests.** `euhedral-core`: `impls::base_cloneable::tests::the_service_time_is_execute_alone_not_the_finalizer` passes deterministically without wall-clock assertions and fails when `time_execute` is mutated to include or also time `do_finally`.
+
 ## Stage counts are unbounded and unknown stage ids are refused by return value (`euhedral-graph`) (2026-11-29)
 
 **What.** `StageId` widens from `StageId(pub u16)` to `StageId(pub usize)`, and `StageGraphSpec::stage` no longer caps a graph at 65,536 stages or panics. `Placement::Fixed` and `LanePool::choose` take `usize` stage indices instead of `u16`. `StageGraphSpec::edge` now returns `Result<&mut Self, GraphError>` and refuses any `from` or `to` id that names no stage in the spec. `StageGraph::start` now returns `Result<QuantumRef, StartError<Q>>` (re-exported at the crate root) and refuses any `ExternalEdge` whose `to_stage` or `from_stage` names no stage, handing `quantum` back inside `StartError`.
