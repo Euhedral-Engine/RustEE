@@ -816,3 +816,80 @@ fn an_order_a_pull_refused_is_pushed_first_by_the_next_request() {
     }
     assert_eq!(*got.lock().unwrap(), vec![GIB, 2 * GIB, 3 * GIB]);
 }
+
+#[test]
+fn more_than_one_chunk_of_give_back_orders_delivers_every_order_without_dropping() {
+    use euhedral_core::generics::LatticeSource;
+    use euhedral_memory::OwnerId;
+    use std::collections::HashSet;
+    use std::sync::{Arc, Mutex};
+
+    const COUNT: usize = 100;
+    let p = Planner::new([LocationSpec {
+        kind: LocationKind::Device { ordinal: 0 },
+        capacity: COUNT as u64 * GIB,
+        reserve: 0,
+    }]);
+    let dev = p.location(LocationKind::Device { ordinal: 0 }).unwrap();
+    let delivered: Arc<Mutex<Vec<(OwnerId, u64)>>> = Arc::default();
+    let mut owners = Vec::with_capacity(COUNT);
+    let mut holdings = Vec::with_capacity(COUNT);
+    for _ in 0..COUNT {
+        let log = delivered.clone();
+        let owner = p.open_owner(
+            OwnerSpec::new("elastic", Priority(1), Scope::Epoch(1)).on_give_back(Arc::new(
+                move |order| {
+                    log.lock().unwrap().push((order.owner, order.bytes));
+                },
+            )),
+        );
+        let held = p.elastic(owner, dev, GIB, GIB, "slot").unwrap();
+        owners.push(owner);
+        holdings.push(held);
+    }
+    let high = p.open_owner(OwnerSpec::new("high", Priority(100), Scope::Plan(1)));
+    // Queue more than one 64-slot chunk of orders before the source is ever visited.
+    let reclaimed = match p.claim_or_reclaim(high, dev, COUNT as u64 * GIB, "all") {
+        ClaimResult::Reclaiming(orders) => orders,
+        other => panic!("expected Reclaiming, got {other:?}"),
+    };
+    assert_eq!(reclaimed.len(), COUNT);
+    assert_eq!(p.orders_pending(), COUNT as u64);
+    assert_eq!(p.snapshot().locations[0].ordered, COUNT as u64 * GIB);
+
+    // Drain part by pull and the rest by request across the chunk boundary.
+    let source = p.give_backs();
+    let mut frames = Vec::new();
+    assert_eq!(source.pull(&mut |f| frames.push(f), &mut |_| false, 30), 30);
+    assert_eq!(p.orders_pending(), (COUNT - 30) as u64);
+
+    let keep = Arc::new(Keep::default());
+    source.clone().add_downstream(keep.clone());
+    source.request(COUNT as u64);
+    assert_eq!(p.orders_pending(), 0);
+    frames.extend(std::mem::take(&mut *keep.frames.lock().unwrap()));
+    assert_eq!(frames.len(), COUNT);
+
+    for mut f in frames {
+        f.execute().unwrap();
+        f.do_finally();
+    }
+    let got = delivered.lock().unwrap();
+    assert_eq!(got.len(), COUNT);
+    let expected: HashSet<OwnerId> = owners.iter().copied().collect();
+    let seen: HashSet<OwnerId> = got.iter().map(|&(owner, _)| owner).collect();
+    assert_eq!(seen, expected, "every owner received its give-back order");
+    assert!(got.iter().all(|&(_, bytes)| bytes == GIB));
+    drop(got);
+
+    // Honoring all orders releases all ordered bytes and lets the high-priority claim succeed.
+    drop(holdings);
+    assert_eq!(p.snapshot().locations[0].ordered, 0);
+    for &owner in &owners {
+        assert_eq!(p.ordered(owner, dev), 0);
+    }
+    assert!(matches!(
+        p.claim_or_reclaim(high, dev, COUNT as u64 * GIB, "after"),
+        ClaimResult::Granted(_)
+    ));
+}

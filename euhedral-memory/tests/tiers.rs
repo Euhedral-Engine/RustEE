@@ -1020,3 +1020,67 @@ fn a_completion_a_pull_refused_is_pushed_first_by_the_next_request() {
     let order: Vec<_> = seen.lock().unwrap().iter().map(|d| d.resident).collect();
     assert_eq!(order, vec![first, second]);
 }
+
+#[test]
+fn more_than_one_chunk_of_move_completions_delivers_every_completion_without_dropping() {
+    use std::sync::Mutex;
+
+    // 8 residents gives a 16-slot initial chunk; 81 completions cross multiple chunks and exceed 64.
+    let r = rig([4, 4, 4], 8);
+    let [a, b, _] = r.locations;
+    let owner = r
+        .planner
+        .open_owner(OwnerSpec::new("consumer", Priority(50), Scope::Process));
+    let seen: Arc<Mutex<Vec<MoveDone>>> = Arc::default();
+    let make_handler = || -> MoveHandler {
+        let log = seen.clone();
+        Arc::new(move |done| log.lock().unwrap().push(done))
+    };
+    let r0 = r.mover.place(owner, a, SLOT, make_handler()).unwrap();
+    let r1 = r.mover.place(owner, b, SLOT, make_handler()).unwrap();
+    let doomed = r.mover.place(owner, a, SLOT, make_handler()).unwrap();
+
+    let mut expected = Vec::new();
+    let mut loc0 = a;
+    let mut loc1 = b;
+    for _ in 0..40 {
+        let next0 = if loc0 == a { b } else { a };
+        r.mover.move_to(r0, next0).unwrap();
+        settle(&r.mover);
+        expected.push((r0, loc0, next0, false));
+        loc0 = next0;
+
+        let next1 = if loc1 == a { b } else { a };
+        r.mover.move_to(r1, next1).unwrap();
+        settle(&r.mover);
+        expected.push((r1, loc1, next1, false));
+        loc1 = next1;
+    }
+    // One cancelled completion queued alongside the normal ones.
+    r.mover.move_to(doomed, b).unwrap();
+    assert!(r.mover.release(doomed));
+    settle(&r.mover);
+    expected.push((doomed, a, b, true));
+    assert_eq!(expected.len(), 81);
+
+    // Drain part by pull and the rest by request across multiple chunks.
+    let source = r.mover.moves();
+    let mut pulled = Vec::new();
+    assert_eq!(source.pull(&mut |f| pulled.push(f), &mut |_| false, 30), 30);
+    for mut f in pulled {
+        f.execute().unwrap();
+        f.do_finally();
+    }
+    let keep = Arc::new(Keep::default());
+    source.clone().add_downstream(keep.clone());
+    source.request(expected.len() as u64);
+    keep.run();
+
+    let got: Vec<_> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|d| (d.resident, d.from, d.to, d.cancelled))
+        .collect();
+    assert_eq!(got, expected);
+}
