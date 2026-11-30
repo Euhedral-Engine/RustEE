@@ -2637,3 +2637,162 @@ fn depth_three_vertex_graph_uses_iterative_fallback_without_error() {
         )]
     );
 }
+
+#[test]
+fn concrete_upstream_dispatch_handles_queue_array_single_use_and_custom_sources() {
+    use crate::ingest::{ArrayIngestSink, IngestSink, QueueIngestSink, SingleUseSource};
+
+    let registry = registry();
+    registry.register();
+    let (edge, receiver) = receiving_edge(&registry);
+    let vertex = LatticeVertex::new(&registry, "fast-upstream", 1);
+    assert!(map(&vertex, &[0], &[Some(edge)]));
+
+    // 1. QueueIngestSink (QueueSource): pull with stop predicate, then request remaining.
+    let queue_sink = QueueIngestSink::new();
+    for id in [10, 20, 30, 40] {
+        assert!(queue_sink.offer(frame(id)).is_ok());
+    }
+    let _queue_interceptor = vertex.ingest(queue_sink.delegate()).unwrap();
+
+    // 2. ArrayIngestSink (QueueSource with Exhausted ending): completes once drained.
+    let array_sink = ArrayIngestSink::new([frame(100), frame(101)]);
+    let array_interceptor = vertex.ingest(array_sink.delegate()).unwrap();
+
+    // 3. SingleUseSource: pull stops on matching frame, then request delivers and completes.
+    let single_source = SingleUseSource::wrap(frame(200));
+    let single_interceptor = vertex.ingest(single_source.clone()).unwrap();
+
+    // 4. Custom LatticeSource (inherits default `fast_source_erased() -> None`).
+    let custom_source = Arc::new(PullSource {
+        frames: Mutex::new([frame(300), frame(301)].into()),
+    });
+    let _custom_interceptor = vertex.ingest(custom_source.clone()).unwrap();
+
+    // Pull across all 4 handles (4 buckets of 2048) with stop predicate matching id == 30 or 200.
+    let mut pulled = Vec::new();
+    let count = registry
+        .with_thread_queue(|queue| {
+            queue.pull_generic(
+                |f| pulled.push(f.header().id_hash()),
+                |f| matches!(f.header().id_hash(), 30 | 200),
+                4 * 2048,
+            )
+        })
+        .unwrap();
+    pulled.sort_unstable();
+    assert_eq!(count, 6);
+    assert_eq!(pulled, [10, 20, 100, 101, 300, 301]);
+    assert!(array_sink.is_complete());
+    assert!(array_interceptor.is_complete());
+    assert!(!single_source.is_complete());
+
+    // Request remaining frames (30, 40 from QueueIngestSink and 200 from SingleUseSource).
+    registry
+        .with_thread_queue(|queue| {
+            queue.request(4 * 2048);
+        })
+        .unwrap();
+    let mut received = receiver.received();
+    received.sort_unstable();
+    assert_eq!(received, [30, 40, 200]);
+    assert!(single_source.is_complete());
+    assert!(single_interceptor.is_complete());
+}
+
+#[test]
+fn request_serving_pushed_preserves_last_push_decides_and_panic_containment() {
+    use crate::ingest::{IngestSink, QueueIngestSink, SingleUseSource};
+
+    // Custom source that pushes one routable frame, closes the vertex so the second push is
+    // unroutable, and verifies productivity reflects the last push (unproductive).
+    struct TwoPushSource {
+        downstream: std::sync::Mutex<Option<Arc<dyn LatticeReceiver>>>,
+        vertex: Arc<LatticeVertex>,
+    }
+
+    impl LatticeSource for TwoPushSource {
+        fn add_downstream(self: Arc<Self>, downstream: Arc<dyn LatticeReceiver>) {
+            *self.downstream.lock().unwrap() = Some(downstream.clone());
+            downstream.add_upstream(self);
+        }
+        fn pull(
+            &self,
+            _consumer: &mut dyn FnMut(Box<dyn Frame>),
+            _stop: &mut dyn FnMut(&dyn Frame) -> bool,
+            _demand: u64,
+        ) -> u64 {
+            0
+        }
+        fn request(&self, _demand: u64) {
+            if let Some(downstream) = self.downstream.lock().unwrap().clone() {
+                downstream.push(frame(1));
+                {
+                    let _cold = HotScope::leave();
+                    self.vertex.close();
+                }
+                downstream.push(frame(2));
+            }
+        }
+        fn complete(&self) {}
+        fn is_complete(&self) -> bool {
+            false
+        }
+    }
+
+    let registry = registry();
+    registry.register();
+    let (edge, receiver) = receiving_edge(&registry);
+    let vertex = LatticeVertex::new(&registry, "last-push", 1);
+    assert!(map(&vertex, &[0], &[Some(edge)]));
+
+    let source = Arc::new(TwoPushSource {
+        downstream: std::sync::Mutex::new(None),
+        vertex: vertex.clone(),
+    });
+    let _interceptor = vertex.ingest(source).unwrap();
+
+    let productive = registry
+        .with_thread_queue(|queue| {
+            queue.request(4);
+            queue.productive_handle_count()
+        })
+        .unwrap();
+    assert_eq!(receiver.received(), [1]);
+    assert_eq!(
+        productive, 0,
+        "last push was unroutable so the handle is classified nonproductive"
+    );
+
+    // ES-9 panic containment on built-in QueueSource and SingleUseSource during pull.
+    let panic_registry = UpstreamRegistry::new();
+    let (edge, _) = receiving_edge(&panic_registry);
+    let vertex = LatticeVertex::new(&panic_registry, "panic-containment", 1);
+    assert!(map(&vertex, &[0], &[Some(edge)]));
+
+    let queue_sink = QueueIngestSink::new();
+    assert!(queue_sink.offer(frame(1)).is_ok());
+    let queue_interceptor = vertex.ingest(queue_sink.delegate()).unwrap();
+
+    let single = SingleUseSource::wrap(frame(2));
+    let single_interceptor = vertex.ingest(single.clone()).unwrap();
+
+    let mut claim_q = queue_interceptor.try_acquire().unwrap();
+    let pulled_q = queue_interceptor.pull_direct(
+        &mut claim_q,
+        &mut |_| panic!("consumer boom"),
+        &mut |_| false,
+        1,
+    );
+    queue_interceptor.release(claim_q);
+    assert_eq!(pulled_q, None);
+    assert!(queue_interceptor.is_complete());
+
+    let mut claim_s = single_interceptor.try_acquire().unwrap();
+    let pulled_s =
+        single_interceptor.pull_direct(&mut claim_s, &mut |_| {}, &mut |_| panic!("stop boom"), 1);
+    single_interceptor.release(claim_s);
+    assert_eq!(pulled_s, None);
+    assert!(single_interceptor.is_complete());
+    assert!(single.is_complete());
+}

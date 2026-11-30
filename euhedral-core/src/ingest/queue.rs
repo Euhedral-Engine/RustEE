@@ -1,6 +1,8 @@
 use super::IngestSink;
 use crate::frames::{Frame, FrameError};
-use crate::generics::{DownstreamSlot, FrameSink, LatticeReceiver, LatticeSource};
+use crate::generics::{
+    AbstractExecutor, DownstreamSlot, FastReceiverRef, FrameSink, LatticeReceiver, LatticeSource,
+};
 use euhedral_data_structures::atomics::CachePadded;
 use euhedral_data_structures::queues::partitioned::{
     PartitionedConsumer, PartitionedMpscQueue, PartitionedProducer,
@@ -52,7 +54,7 @@ pub(super) trait Owner: Send + Sync {
 /// completes the downstream slot, a kill sets the owner's kill switch, and `clear` sets
 /// `clear_requested`. A holder applies them as it lets go (`drain_finished`), and the next
 /// `request` or `pull` otherwise. `Drop` finishes what is still queued.
-pub(super) struct QueueSource {
+pub(crate) struct QueueSource {
     downstream: DownstreamSlot,
     /// Demand asked for and not yet delivered (Java's padded `demand`).
     demand: CachePadded<AtomicU64>,
@@ -68,12 +70,13 @@ pub(super) struct QueueSource {
     publication_closed: AtomicBool,
     ending: Ending,
     owner: OnceLock<Weak<dyn Owner>>,
+    this: Weak<QueueSource>,
 }
 
 impl QueueSource {
     pub(super) fn new(partitions: NonZeroUsize, chunk_size: usize, ending: Ending) -> Arc<Self> {
         let queue = PartitionedMpscQueue::with_partitions(partitions.get(), chunk_size);
-        Arc::new(Self {
+        Arc::new_cyclic(|this: &Weak<Self>| Self {
             downstream: DownstreamSlot::new(),
             demand: CachePadded::new(AtomicU64::new(0)),
             producer: queue.producer(),
@@ -85,6 +88,7 @@ impl QueueSource {
             publication_closed: AtomicBool::new(false),
             ending,
             owner: OnceLock::new(),
+            this: this.clone(),
         })
     }
 
@@ -105,6 +109,7 @@ impl QueueSource {
     }
 
     /// Queues `frame` with `offer`, unless publication has closed.
+    #[inline]
     fn publish(
         &self,
         frame: Box<dyn Frame>,
@@ -129,10 +134,12 @@ impl QueueSource {
         Ok(())
     }
 
+    #[inline]
     pub(super) fn offer(&self, frame: Box<dyn Frame>) -> Result<(), Box<dyn Frame>> {
         self.publish(frame, |producer, frame| producer.offer(frame))
     }
 
+    #[inline]
     pub(super) fn offer_seeded(
         &self,
         seed: u64,
@@ -144,6 +151,7 @@ impl QueueSource {
     /// # Panics
     ///
     /// If `partition` is not below the partition count.
+    #[inline]
     pub(super) fn offer_to(
         &self,
         partition: usize,
@@ -157,16 +165,19 @@ impl QueueSource {
         self.publish(frame, |producer, frame| producer.offer_to(partition, frame))
     }
 
+    #[inline]
     pub(super) fn size(&self) -> u64 {
         self.queue.size_long()
     }
 
+    #[inline]
     pub(super) fn demand(&self) -> u64 {
         self.demand.load(Ordering::Acquire)
     }
 
     /// Adds `demand`, stopping at the largest value, and returns the total (Java's `accumulate`
     /// with a positive step, a compare-and-set loop).
+    #[inline]
     fn add_demand(&self, demand: u64) -> u64 {
         self.demand
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
@@ -180,6 +191,7 @@ impl QueueSource {
 
     /// Takes `delivered` off the demand, stopping at zero (Java's `accumulate` with a negative
     /// step), and returns what is left.
+    #[inline]
     fn take_demand(&self, delivered: u64) -> u64 {
         self.demand
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
@@ -230,6 +242,7 @@ impl QueueSource {
         self.finish.store(true, Ordering::Release);
     }
 
+    #[inline]
     fn should_end(&self, delivered: u64) -> bool {
         self.finish.load(Ordering::Acquire)
             && (delivered == 0 || self.ending == Ending::Exhausted)
@@ -237,6 +250,7 @@ impl QueueSource {
     }
 
     /// The queue, unless a drain holds it.
+    #[inline]
     fn try_hold(&self) -> Option<ClaimGuard<'_, Consumer>> {
         self.consumer.try_claim()
     }
@@ -314,6 +328,7 @@ impl QueueSource {
 
     /// Delivers queued frames to the receiver while requests are waiting and no other drain holds
     /// the queue (Java's `drainRequests`).
+    #[inline]
     fn drain_requests(&self) {
         // The wakeup is published before the claim is tried: the releasing holder either sees it,
         // or the requester takes the claim itself.
@@ -328,7 +343,7 @@ impl QueueSource {
                 consumer.release_seq_cst();
                 continue;
             }
-            let delivered = match self.downstream.receiver() {
+            let delivered = match self.downstream.fast_receiver() {
                 Some(receiver) if !self.downstream.is_complete() => {
                     // Counted before each push, so a push that panics still counts: the frame
                     // left the queue.
@@ -339,18 +354,33 @@ impl QueueSource {
                         pushed: &pushed,
                     };
                     let demand = self.demand.load(Ordering::SeqCst);
-                    let delivered = guard
-                        .consumer
-                        .as_mut()
-                        .expect("held until disarmed")
-                        .drain_while(
+                    let queue = guard.consumer.as_mut().expect("held until disarmed");
+                    let delivered = match receiver {
+                        FastReceiverRef::Interceptor(interceptor) => queue.drain_while(
                             |frame| {
                                 pushed.set(pushed.get() + 1);
-                                receiver.push(frame);
+                                interceptor.push_direct(frame);
                             },
                             |_| self.downstream.is_complete(),
                             demand,
-                        );
+                        ),
+                        FastReceiverRef::DefaultExec(executor) => queue.drain_while(
+                            |frame| {
+                                pushed.set(pushed.get() + 1);
+                                executor.run(frame);
+                            },
+                            |_| self.downstream.is_complete(),
+                            demand,
+                        ),
+                        FastReceiverRef::Custom(custom) => queue.drain_while(
+                            |frame| {
+                                pushed.set(pushed.get() + 1);
+                                custom.push(frame);
+                            },
+                            |_| self.downstream.is_complete(),
+                            demand,
+                        ),
+                    };
                     let consumer = guard.consumer.take().expect("held until disarmed");
                     // Accounted before the claim is released, so the next holder cannot
                     // over-deliver.
@@ -372,6 +402,56 @@ impl QueueSource {
                 self.complete_owner();
             }
         }
+    }
+
+    /// Monomorphized pull path used by concrete internal dispatch.
+    #[inline]
+    pub(crate) fn pull_generic(
+        &self,
+        consumer: &mut impl FnMut(Box<dyn Frame>),
+        stop: &mut impl FnMut(&dyn Frame) -> bool,
+        demand: u64,
+    ) -> u64 {
+        if demand == 0 || self.downstream.is_complete() || self.downstream.receiver().is_none() {
+            return 0;
+        }
+        let Some(queue) = self.try_hold() else {
+            return 0;
+        };
+        let mut guard = PullDrainGuard {
+            source: self,
+            queue: Some(queue),
+        };
+        let pulled = guard
+            .queue
+            .as_mut()
+            .expect("held until disarmed")
+            .drain_while(
+                consumer,
+                |frame| self.downstream.is_complete() || stop(&**frame),
+                demand,
+            );
+        let queue = guard.queue.take().expect("held until disarmed");
+        queue.release_seq_cst();
+        // The tail of a pull is lifecycle work only: the waiting `clear` and the owner's hook. It serves no request and
+        // pushes nothing (a worker that entered from a pull must not push): a request refused the queue while this pull
+        // held it stays pending, with its demand banked, for the next `request`.
+        self.drain_finished();
+        if self.should_end(pulled) {
+            self.complete_owner();
+        }
+        pulled
+    }
+
+    /// Concrete request path used by internal dispatch.
+    #[inline]
+    pub(crate) fn request_direct(&self, demand: u64) {
+        if demand == 0 || self.downstream.is_complete() || self.downstream.receiver().is_none() {
+            return;
+        }
+        self.add_demand(demand);
+        self.request_pending.store(true, Ordering::SeqCst);
+        self.drain_requests();
     }
 }
 
@@ -429,51 +509,24 @@ impl LatticeSource for QueueSource {
     /// Hands queued frames to `consumer`, unless another drain holds the queue. It pushes nothing,
     /// not even as it lets go: a request that arrives meanwhile stays pending, with its demand
     /// banked, and the next `request` delivers it. A drain stops once the source completes.
+    #[inline]
     fn pull(
         &self,
         consumer: &mut dyn FnMut(Box<dyn Frame>),
         stop: &mut dyn FnMut(&dyn Frame) -> bool,
         demand: u64,
     ) -> u64 {
-        if demand == 0 || self.downstream.is_complete() || self.downstream.receiver().is_none() {
-            return 0;
-        }
-        let Some(queue) = self.try_hold() else {
-            return 0;
-        };
-        let mut guard = PullDrainGuard {
-            source: self,
-            queue: Some(queue),
-        };
-        let pulled = guard
-            .queue
-            .as_mut()
-            .expect("held until disarmed")
-            .drain_while(
-                &mut *consumer,
-                |frame| self.downstream.is_complete() || stop(&**frame),
-                demand,
-            );
-        let queue = guard.queue.take().expect("held until disarmed");
-        queue.release_seq_cst();
-        // The tail of a pull is lifecycle work only: the waiting `clear` and the owner's hook. It serves no request and
-        // pushes nothing (a worker that entered from a pull must not push): a request refused the queue while this pull
-        // held it stays pending, with its demand banked, for the next `request`.
-        self.drain_finished();
-        if self.should_end(pulled) {
-            self.complete_owner();
-        }
-        pulled
+        self.pull_generic(
+            &mut |frame| consumer(frame),
+            &mut |frame| stop(frame),
+            demand,
+        )
     }
 
     /// Adds `demand` and delivers queued frames up to the total demand.
+    #[inline]
     fn request(&self, demand: u64) {
-        if demand == 0 || self.downstream.is_complete() || self.downstream.receiver().is_none() {
-            return;
-        }
-        self.add_demand(demand);
-        self.request_pending.store(true, Ordering::SeqCst);
-        self.drain_requests();
+        self.request_direct(demand);
     }
 
     /// Completes the source the way its owner does.
@@ -481,13 +534,22 @@ impl LatticeSource for QueueSource {
         self.complete_owner();
     }
 
+    #[inline]
     fn is_complete(&self) -> bool {
         self.downstream.is_complete()
+    }
+
+    #[doc(hidden)]
+    fn fast_source_erased(&self) -> Option<Box<dyn Any>> {
+        self.this
+            .upgrade()
+            .map(|source| Box::new(source) as Box<dyn Any>)
     }
 }
 
 impl FrameSink for QueueSource {
     /// Queues `frame` in a random partition, or hands it back once publication has closed.
+    #[inline]
     fn offer(&self, frame: Box<dyn Frame>) -> Result<(), Box<dyn Frame>> {
         QueueSource::offer(self, frame)
     }
@@ -525,11 +587,13 @@ impl QueueIngestSink {
     }
 
     /// Queues `frame` in a random partition, or hands it back once the sink has completed.
+    #[inline]
     pub fn offer(&self, frame: Box<dyn Frame>) -> Result<(), Box<dyn Frame>> {
         self.source.offer(frame)
     }
 
     /// Queues `frame` in the partition `seed` picks: the same seed always picks the same one.
+    #[inline]
     pub fn offer_seeded(&self, seed: u64, frame: Box<dyn Frame>) -> Result<(), Box<dyn Frame>> {
         self.source.offer_seeded(seed, frame)
     }
@@ -539,6 +603,7 @@ impl QueueIngestSink {
     /// # Panics
     ///
     /// If `partition` is not below the partition count.
+    #[inline]
     pub fn offer_to(&self, partition: usize, frame: Box<dyn Frame>) -> Result<(), Box<dyn Frame>> {
         self.source.offer_to(partition, frame)
     }

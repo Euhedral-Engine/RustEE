@@ -26,12 +26,14 @@ impl ArrayIngestSink {
     }
 
     /// Frames not yet taken.
+    #[inline]
     pub fn remaining(&self) -> u64 {
         self.source.size()
     }
 }
 
 impl IngestSink for ArrayIngestSink {
+    #[inline]
     fn delegate(&self) -> Arc<dyn LatticeSource> {
         self.source.clone()
     }
@@ -41,6 +43,7 @@ impl IngestSink for ArrayIngestSink {
         self.source.close();
     }
 
+    #[inline]
     fn is_complete(&self) -> bool {
         self.source.is_complete()
     }

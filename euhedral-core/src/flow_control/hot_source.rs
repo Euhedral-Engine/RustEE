@@ -19,7 +19,7 @@
 )]
 
 use crate::frames::{Failure, Frame, FrameError};
-use crate::generics::{AlreadyAttached, LatticeReceiver, LatticeSource};
+use crate::generics::{AlreadyAttached, FastReceiver, LatticeReceiver, LatticeSource};
 use std::panic::{self, AssertUnwindSafe};
 use std::ptr;
 use std::sync::Arc;
@@ -34,7 +34,7 @@ const COMPLETE: *mut Link = ptr::without_provenance_mut(8);
 
 /// A receiver the source installed. Its allocation lives until the source drops.
 struct Link {
-    receiver: Arc<dyn LatticeReceiver>,
+    receiver: FastReceiver,
     /// The link retired before this one. Stored once, before this link is published on `retired`.
     next: AtomicPtr<Link>,
 }
@@ -205,7 +205,7 @@ impl LatticeSource for LatticeHotSource {
     /// `downstream` is told of the error and the current one is kept.
     fn add_downstream(self: Arc<Self>, downstream: Arc<dyn LatticeReceiver>) {
         let link = Box::into_raw(Box::new(Link {
-            receiver: downstream.clone(),
+            receiver: FastReceiver::from_receiver(downstream.clone()),
             next: AtomicPtr::new(ptr::null_mut()),
         }));
         let mut observed = self.downstream.load(Ordering::Acquire);
@@ -889,5 +889,50 @@ mod tests {
         assert_eq!(receiver.pushes.load(Ordering::SeqCst), 0);
         // The hooks pair up after a before-hook that returned.
         assert_eq!(after.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn fast_receiver_dispatch_works_for_default_executor_and_interceptor() {
+        use crate::flow_control::{LatticeEdge, LatticeVertex, UpstreamHandle, UpstreamRegistry};
+        use crate::generics::CloneableObject;
+        use crate::impls::DefaultExecutor;
+        use std::sync::atomic::AtomicBool;
+
+        // Built-in `DefaultExecutor`: `accept` executes and finalizes frames directly.
+        let hot = Arc::new(LatticeHotSource::new());
+        Arc::new(DefaultExecutor::new()).input(hot.clone());
+        let fates = Fates::default();
+        hot.accept(Tracked::new(11, &fates));
+        hot.accept(Tracked::new(12, &fates));
+        assert_eq!(
+            *fates.lock().unwrap(),
+            [(11, Fate::Finished), (12, Fate::Finished)]
+        );
+        // Completing detaches and subsequent frames fail cleanly.
+        hot.complete();
+        assert!(hot.is_complete());
+        hot.accept(Tracked::new(13, &fates));
+        assert_eq!(fates.lock().unwrap().len(), 3);
+        assert!(matches!(fates.lock().unwrap()[2], (13, Fate::Failed(_))));
+
+        // Reopening with a built-in `UpstreamInterceptor` routes frames and propagates completion.
+        let registry = UpstreamRegistry::new();
+        let vertex = LatticeVertex::new(&registry, "hot-source-test", 1);
+        let edge = LatticeEdge::new(&registry, Arc::new(AtomicBool::new(false)));
+        let downstream = TestReceiver::new();
+        edge.add_downstream(downstream.clone());
+        vertex.set_drain(true);
+        assert!(vertex.set_downstream_mapping(&[0], &[Some(edge)]));
+        vertex.set_drain(false);
+
+        let interceptor = vertex.ingest(hot.clone()).unwrap();
+        assert!(!hot.is_complete());
+        hot.accept(frame(21));
+        hot.accept(frame(22));
+        assert_eq!(downstream.received(), [21, 22]);
+
+        hot.complete();
+        assert!(hot.is_complete());
+        assert!(interceptor.is_complete());
     }
 }

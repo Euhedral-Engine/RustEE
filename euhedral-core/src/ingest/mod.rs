@@ -16,6 +16,7 @@ mod single_use;
 pub use array::ArrayIngestSink;
 pub use pipeline_runner::{AdmissionClosed, OutcomeSlot, PipelineControl, PipelineRunner};
 pub use queue::QueueIngestSink;
+pub(crate) use queue::QueueSource;
 pub use single_use::SingleUseSource;
 
 use crate::generics::LatticeSource;

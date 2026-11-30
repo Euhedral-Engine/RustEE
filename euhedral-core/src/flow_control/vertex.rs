@@ -21,6 +21,7 @@ use super::views::View;
 use crate::control_plane::locality_allows;
 use crate::frames::{Failure, Frame, FrameError};
 use crate::generics::{LatticeReceiver, LatticeSource, LatticeTerminal, SourceCell};
+use crate::ingest::{QueueSource, SingleUseSource};
 use crate::utils::math::unsigned_multiply_high;
 use euhedral_data_structures::atomics::CachePadded;
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
@@ -32,7 +33,7 @@ use std::error::Error;
 use std::fmt;
 use std::panic::{self, AssertUnwindSafe};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread;
 
@@ -365,6 +366,7 @@ impl LatticeVertex {
     }
 
     /// Java's `drain.getOpaque()` in `serviceable`.
+    #[inline]
     fn is_draining(&self) -> bool {
         self.edge.drain_flag().load(Ordering::Relaxed)
     }
@@ -569,6 +571,7 @@ impl LatticeVertex {
     /// # Panics
     ///
     /// Panics if the routing function returns an index outside the active downstreams.
+    #[inline]
     pub fn try_push(&self, frame: Box<dyn Frame>) -> Result<(), Box<dyn Frame>> {
         self.route_frame(frame, true)
     }
@@ -758,6 +761,7 @@ impl LatticeVertex {
 
     /// Routes `frame`, running the placement policy first if `place` and the vertex has a policy set. A frame the policy has
     /// placed already (an interceptor's pull did) is routed with `place` false.
+    #[inline]
     fn route_frame(&self, mut frame: Box<dyn Frame>, place: bool) -> Result<(), Box<dyn Frame>> {
         let _hot = HotScope::enter();
         if self.closed.load(Ordering::Acquire) {
@@ -923,6 +927,7 @@ fn run_retirements(name: &str, task: &LifecycleMutex<Option<Vec<Retirement>>>) {
 }
 
 /// A token for the calling thread: nonzero, and different from every other thread's.
+#[inline]
 fn thread_token() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     thread_local! {
@@ -957,6 +962,58 @@ type Action = Box<dyn FnOnce() + Send>;
 /// Where the interceptor's claim ids come from. Zero is the id of a handle with no claim of its own.
 static CLAIM_IDS: AtomicU64 = AtomicU64::new(1);
 
+/// Concrete dispatch handle for an upstream [`LatticeSource`], resolved once at attach time.
+enum FastSource {
+    Queue(Arc<QueueSource>),
+    SingleUse(Arc<SingleUseSource>),
+    Custom(Arc<dyn LatticeSource>),
+}
+
+impl FastSource {
+    fn from_source(source: Arc<dyn LatticeSource>) -> Self {
+        if let Some(erased) = source.fast_source_erased() {
+            let erased = match erased.downcast::<Arc<QueueSource>>() {
+                Ok(queue) => return Self::Queue(*queue),
+                Err(erased) => erased,
+            };
+            if let Ok(single) = erased.downcast::<Arc<SingleUseSource>>() {
+                return Self::SingleUse(*single);
+            }
+        }
+        Self::Custom(source)
+    }
+
+    #[inline]
+    fn pull<C, S>(&self, consumer: &mut C, stop: &mut S, demand: u64) -> u64
+    where
+        C: FnMut(Box<dyn Frame>),
+        S: FnMut(&dyn Frame) -> bool,
+    {
+        match self {
+            Self::Queue(queue) => queue.pull_generic(consumer, stop, demand),
+            Self::SingleUse(single) => single.pull_generic(consumer, stop, demand),
+            Self::Custom(source) => source.pull(consumer, stop, demand),
+        }
+    }
+
+    #[inline]
+    fn request(&self, demand: u64) {
+        match self {
+            Self::Queue(queue) => queue.request_direct(demand),
+            Self::SingleUse(single) => single.request_direct(demand),
+            Self::Custom(source) => source.request(demand),
+        }
+    }
+
+    fn complete(&self) {
+        match self {
+            Self::Queue(queue) => queue.complete(),
+            Self::SingleUse(single) => single.complete(),
+            Self::Custom(source) => source.complete(),
+        }
+    }
+}
+
 /// The source an interceptor feeds from: installed once, taken once.
 ///
 /// Installing is a compare-and-set from empty, so it needs no claim: it is done before the
@@ -964,7 +1021,7 @@ static CLAIM_IDS: AtomicU64 = AtomicU64::new(1);
 /// finds the handle finds the source. Reading and taking happen only while the interceptor's claim
 /// is held, which orders them against each other.
 struct UpstreamSlot {
-    source: AtomicPtr<Arc<dyn LatticeSource>>,
+    source: AtomicPtr<FastSource>,
 }
 
 impl UpstreamSlot {
@@ -975,7 +1032,7 @@ impl UpstreamSlot {
     }
 
     /// Installs `source` if the slot was never filled; returns whether it did.
-    fn install(&self, source: Arc<dyn LatticeSource>) -> bool {
+    fn install(&self, source: FastSource) -> bool {
         let raw = Box::into_raw(Box::new(source));
         let installed = self
             .source
@@ -994,7 +1051,8 @@ impl UpstreamSlot {
     ///
     /// The caller holds the interceptor's claim, which keeps `take` from running, and does not use
     /// the reference after it releases the claim.
-    unsafe fn get(&self) -> Option<&Arc<dyn LatticeSource>> {
+    #[inline]
+    unsafe fn get(&self) -> Option<&FastSource> {
         // SAFETY: a non-null pointer was published by `install` from a `Box`, and is freed only by
         // `take` or by the drop of the slot. `take` runs under the claim, which the caller holds for
         // as long as it uses the reference, and the borrow of the slot rules out the drop.
@@ -1006,7 +1064,7 @@ impl UpstreamSlot {
     /// # Safety
     ///
     /// The caller holds the interceptor's claim, which keeps `get` borrows from being alive.
-    unsafe fn take(&self) -> Option<Arc<dyn LatticeSource>> {
+    unsafe fn take(&self) -> Option<FastSource> {
         let raw = self.source.swap(ptr::null_mut(), Ordering::SeqCst);
         // SAFETY: a non-null pointer came from `Box::into_raw` in `install`, and the swap handed
         // its ownership to this call alone.
@@ -1074,6 +1132,9 @@ pub struct UpstreamInterceptor {
     serving: AtomicPtr<LatticeVertex>,
     /// The token of the thread inside that `request`, or zero.
     serving_by: AtomicU64,
+    /// Last push outcome observed by the thread inside `request` (0 = none, 1 = unroutable, 2 = routed),
+    /// flushed once to thread-local `SERVICING` when `request` exits.
+    serving_pushed: AtomicU8,
     pending: AtomicBool,
     actions: Producer<Action, Multi>,
     drain: SourceCell<Consumer<Action, Single>>,
@@ -1108,6 +1169,7 @@ impl UpstreamInterceptor {
             wip: CachePadded::new(AtomicU64::new(0)),
             serving: AtomicPtr::new(ptr::null_mut()),
             serving_by: AtomicU64::new(0),
+            serving_pushed: AtomicU8::new(0),
             pending: AtomicBool::new(false),
             actions: actions.producer(),
             drain: SourceCell::new(actions.consumer()),
@@ -1166,7 +1228,7 @@ impl UpstreamInterceptor {
         let this = self.this.upgrade().expect("a live interceptor");
         let handle: Arc<dyn UpstreamHandle> = this;
         // The source is in place before any worker can find the handle.
-        let installed = self.upstream.install(source);
+        let installed = self.upstream.install(FastSource::from_source(source));
         debug_assert!(installed, "the identity admits one source");
         // The interceptor may have finished before the source arrived, with nothing to release.
         // Either the finisher's release sees the source installed above, or this check sees the
@@ -1217,6 +1279,7 @@ impl UpstreamInterceptor {
     }
 
     /// The vertex, if a worker may service the source now.
+    #[inline]
     fn serviceable(&self, demand: u64) -> Option<Arc<LatticeVertex>> {
         if demand == 0 || self.is_complete() {
             return None;
@@ -1227,6 +1290,7 @@ impl UpstreamInterceptor {
     }
 
     /// Checks that `claim` was taken from this interceptor.
+    #[inline]
     fn assert_own(&self, claim: &Claim) {
         assert_eq!(
             claim.owner(),
@@ -1263,6 +1327,7 @@ impl UpstreamInterceptor {
     /// a caller that only tried the claim (a worker that lost) leaves `pending` clear and the holder
     /// returns. When the holder cannot take the claim again, whoever holds it received that failed
     /// attempt in its own swap, sees more than 1, and runs the actions.
+    #[inline]
     fn release_claim(&self) {
         while self.wip.swap(0, Ordering::AcqRel) != 1 {
             if !self.pending.load(Ordering::SeqCst) || self.wip.fetch_add(1, Ordering::SeqCst) != 0
@@ -1272,20 +1337,41 @@ impl UpstreamInterceptor {
             self.run_actions();
         }
     }
-}
 
-impl UpstreamHandle for UpstreamInterceptor {
-    fn sequence(&self) -> u64 {
+    #[inline]
+    pub(crate) fn sequence_direct(&self) -> u64 {
         self.sequence
     }
 
-    fn pull(
+    #[inline]
+    pub(crate) fn is_complete_direct(&self) -> bool {
+        self.complete.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn try_acquire_direct(&self) -> Option<Claim> {
+        (self.wip.fetch_add(1, Ordering::SeqCst) == 0).then(|| Claim::new(self.claim_id))
+    }
+
+    #[inline]
+    pub(crate) fn release_direct(&self, claim: Claim) {
+        self.assert_own(&claim);
+        self.release_claim();
+    }
+
+    /// Concrete monomorphized pull path used by `UpstreamQueue` for built-in interceptors.
+    #[inline]
+    pub(crate) fn pull_direct<C, S>(
         &self,
         claim: &mut Claim,
-        consumer: &mut dyn FnMut(Box<dyn Frame>),
-        stop: &mut dyn FnMut(&dyn Frame) -> bool,
+        consumer: &mut C,
+        stop: &mut S,
         demand: u64,
-    ) -> Option<u64> {
+    ) -> Option<u64>
+    where
+        C: FnMut(Box<dyn Frame>),
+        S: FnMut(&dyn Frame) -> bool,
+    {
         self.assert_own(claim);
         let vertex = self.serviceable(demand)?;
         // SAFETY: `claim` proves this caller holds the claim: it is the only one, so no action
@@ -1337,24 +1423,32 @@ impl UpstreamHandle for UpstreamInterceptor {
         }
     }
 
-    fn request(&self, claim: &mut Claim, demand: u64) {
+    /// Concrete request path used by `UpstreamQueue` for built-in interceptors.
+    #[inline]
+    pub(crate) fn request_direct(&self, claim: &mut Claim, demand: u64) {
         self.assert_own(claim);
         let Some(vertex) = self.serviceable(demand) else {
             return;
         };
-        // SAFETY: as in `pull`.
+        // SAFETY: as in `pull_direct`.
         let Some(upstream) = (unsafe { self.upstream.get() }) else {
             return;
         };
         // The source pushes its frames into this interceptor from inside the call, on this thread. Naming the vertex
         // for the call lets each push use it without taking a reference of its own (a read-modify-write on the
-        // vertex's count, shared by every worker).
+        // vertex's count, shared by every worker), and buffers the last push outcome in `serving_pushed` so TLS
+        // `SERVICING` is updated at most once per request instead of once per frame.
+        self.serving_pushed.store(0, Ordering::Relaxed);
         self.serving_by.store(thread_token(), Ordering::Relaxed);
         self.serving
             .store(Arc::as_ptr(&vertex).cast_mut(), Ordering::Relaxed);
         let requested = panic::catch_unwind(AssertUnwindSafe(|| upstream.request(demand)));
         self.serving_by.store(0, Ordering::Relaxed);
         self.serving.store(ptr::null_mut(), Ordering::Relaxed);
+        let pushed = self.serving_pushed.load(Ordering::Relaxed);
+        if pushed != 0 {
+            note_routed_push(self.claim_id, pushed == 2);
+        }
         drop(vertex);
         if requested.is_err() {
             log::error!(target: &self.log_target, "an upstream panicked during a request");
@@ -1362,17 +1456,84 @@ impl UpstreamHandle for UpstreamInterceptor {
         }
     }
 
+    /// Concrete push path used by `DownstreamSlot` and `LatticeHotSource` for built-in
+    /// interceptors.
+    #[inline]
+    pub(crate) fn push_direct(&self, frame: Box<dyn Frame>) {
+        // Inside this thread's own `request` the vertex is named and kept alive for the call.
+        if self.serving_by.load(Ordering::Relaxed) == thread_token() {
+            // SAFETY: only the thread that stored its token is inside the call that holds the vertex, and it clears
+            // the token before it lets the vertex go.
+            match unsafe { &*self.serving.load(Ordering::Relaxed) }.try_push(frame) {
+                Ok(()) => self.serving_pushed.store(2, Ordering::Relaxed),
+                Err(frame) => {
+                    self.serving_pushed.store(1, Ordering::Relaxed);
+                    frame.do_finally_with_error(unroutable());
+                }
+            }
+            return;
+        }
+        let routed = match self.vertex.upgrade() {
+            Some(vertex) => vertex.try_push(frame),
+            None => Err(frame),
+        };
+        match routed {
+            Ok(()) => note_routed_push(self.claim_id, true),
+            Err(frame) => {
+                note_routed_push(self.claim_id, false);
+                frame.do_finally_with_error(unroutable());
+            }
+        }
+    }
+}
+
+impl UpstreamHandle for UpstreamInterceptor {
+    #[inline]
+    fn sequence(&self) -> u64 {
+        self.sequence_direct()
+    }
+
+    #[inline]
+    fn pull(
+        &self,
+        claim: &mut Claim,
+        consumer: &mut dyn FnMut(Box<dyn Frame>),
+        stop: &mut dyn FnMut(&dyn Frame) -> bool,
+        demand: u64,
+    ) -> Option<u64> {
+        self.pull_direct(
+            claim,
+            &mut |frame| consumer(frame),
+            &mut |frame| stop(frame),
+            demand,
+        )
+    }
+
+    #[inline]
+    fn request(&self, claim: &mut Claim, demand: u64) {
+        self.request_direct(claim, demand);
+    }
+
+    #[inline]
     fn is_complete(&self) -> bool {
-        self.complete.load(Ordering::Acquire)
+        self.is_complete_direct()
     }
 
+    #[inline]
     fn try_acquire(&self) -> Option<Claim> {
-        (self.wip.fetch_add(1, Ordering::SeqCst) == 0).then(|| Claim::new(self.claim_id))
+        self.try_acquire_direct()
     }
 
+    #[inline]
     fn release(&self, claim: Claim) {
-        self.assert_own(&claim);
-        self.release_claim();
+        self.release_direct(claim);
+    }
+
+    #[doc(hidden)]
+    fn fast_handle_erased(&self) -> Option<Box<dyn Any>> {
+        self.this
+            .upgrade()
+            .map(|interceptor| Box::new(interceptor) as Box<dyn Any>)
     }
 }
 
@@ -1384,25 +1545,9 @@ impl LatticeTerminal for UpstreamInterceptor {
 
 impl LatticeReceiver for UpstreamInterceptor {
     /// Routes `frame` through the vertex, or finishes it with an error if it cannot be routed.
+    #[inline]
     fn push(&self, frame: Box<dyn Frame>) {
-        // Inside this thread's own `request` the vertex is named and kept alive for the call.
-        let routed = if self.serving_by.load(Ordering::Relaxed) == thread_token() {
-            // SAFETY: only the thread that stored its token is inside the call that holds the vertex, and it clears
-            // the token before it lets the vertex go.
-            unsafe { &*self.serving.load(Ordering::Relaxed) }.try_push(frame)
-        } else {
-            match self.vertex.upgrade() {
-                Some(vertex) => vertex.try_push(frame),
-                None => Err(frame),
-            }
-        };
-        match routed {
-            Ok(()) => note_routed_push(self.claim_id, true),
-            Err(frame) => {
-                note_routed_push(self.claim_id, false);
-                frame.do_finally_with_error(unroutable());
-            }
-        }
+        self.push_direct(frame);
     }
 
     fn on_complete(&self) {
@@ -1429,6 +1574,13 @@ impl LatticeReceiver for UpstreamInterceptor {
             self.run_actions();
             self.release_claim();
         }
+    }
+
+    #[doc(hidden)]
+    fn fast_receiver_erased(&self) -> Option<Box<dyn Any>> {
+        self.this
+            .upgrade()
+            .map(|interceptor| Box::new(interceptor) as Box<dyn Any>)
     }
 }
 

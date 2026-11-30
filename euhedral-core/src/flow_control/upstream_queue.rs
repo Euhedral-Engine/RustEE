@@ -1,3 +1,4 @@
+use super::vertex::UpstreamInterceptor;
 use crate::frames::Frame;
 use crate::utils::math::unsigned_multiply_high;
 use crate::utils::{ACQUIRE_CONTENTION_SCALE, AverageFlow, FlowContext};
@@ -5,6 +6,7 @@ use euhedral_data_structures::atomics::PaddedAtomicLong;
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::HotScope;
 use euhedral_hashing::hasher_api;
+use std::any::Any;
 use std::cell::Cell;
 use std::f64::consts::LN_2;
 use std::num::NonZeroU64;
@@ -29,6 +31,7 @@ thread_local! {
 /// performing on that handle, and for no other handle and no other thread. The last push of a
 /// service decides: a frame that could not be routed leaves the handle unproductive for the
 /// service, even after one that could.
+#[inline]
 pub(crate) fn note_routed_push(owner: u64, routed: bool) {
     SERVICING.with(|servicing| {
         if let Some(mut observed) = servicing.get()
@@ -51,6 +54,7 @@ struct Observing {
 }
 
 impl Observing {
+    #[inline]
     fn begin(owner: u64) -> Self {
         let observed = Servicing {
             owner,
@@ -62,18 +66,21 @@ impl Observing {
     }
 
     /// Whether a frame was routed through the handle since the span began.
+    #[inline]
     fn pushed(&self) -> bool {
         SERVICING.with(|servicing| servicing.get().is_some_and(|observed| observed.pushed))
     }
 }
 
 impl Drop for Observing {
+    #[inline]
     fn drop(&mut self) {
         SERVICING.with(|servicing| servicing.set(self.outer));
     }
 }
 
 /// The frames delivered against the thread's [`FlowContext`] request so far.
+#[inline]
 fn satisfied_request() -> u64 {
     FlowContext::with(|context| context.map_or(0, |context| context.satisfied_request()))
 }
@@ -141,19 +148,104 @@ pub trait UpstreamHandle: Send + Sync {
     fn release(&self, claim: Claim) {
         let _ = claim;
     }
+
+    /// Internal fast-dispatch hook returning an erased `Arc` of a built-in handle type.
+    /// External implementations inherit the default `None` and dispatch through
+    /// `dyn UpstreamHandle`.
+    #[doc(hidden)]
+    fn fast_handle_erased(&self) -> Option<Box<dyn Any>> {
+        None
+    }
+}
+
+/// Concrete dispatch handle for an [`UpstreamHandle`], resolved once at registration time.
+enum FastHandle {
+    Interceptor(Arc<UpstreamInterceptor>),
+    Custom(Arc<dyn UpstreamHandle>),
+}
+
+impl FastHandle {
+    fn from_handle(handle: Arc<dyn UpstreamHandle>) -> Self {
+        if let Some(erased) = handle.fast_handle_erased()
+            && let Ok(interceptor) = erased.downcast::<Arc<UpstreamInterceptor>>()
+        {
+            return Self::Interceptor(*interceptor);
+        }
+        Self::Custom(handle)
+    }
+
+    #[inline]
+    fn sequence(&self) -> u64 {
+        match self {
+            Self::Interceptor(interceptor) => interceptor.sequence_direct(),
+            Self::Custom(handle) => handle.sequence(),
+        }
+    }
+
+    #[inline]
+    fn is_complete(&self) -> bool {
+        match self {
+            Self::Interceptor(interceptor) => interceptor.is_complete_direct(),
+            Self::Custom(handle) => handle.is_complete(),
+        }
+    }
+
+    #[inline]
+    fn try_acquire(&self) -> Option<Claim> {
+        match self {
+            Self::Interceptor(interceptor) => interceptor.try_acquire_direct(),
+            Self::Custom(handle) => handle.try_acquire(),
+        }
+    }
+
+    #[inline]
+    fn release(&self, claim: Claim) {
+        match self {
+            Self::Interceptor(interceptor) => interceptor.release_direct(claim),
+            Self::Custom(handle) => handle.release(claim),
+        }
+    }
+
+    #[inline]
+    fn request(&self, claim: &mut Claim, demand: u64) {
+        match self {
+            Self::Interceptor(interceptor) => interceptor.request_direct(claim, demand),
+            Self::Custom(handle) => handle.request(claim, demand),
+        }
+    }
+
+    #[inline]
+    fn pull<C, S>(
+        &self,
+        claim: &mut Claim,
+        consumer: &mut C,
+        stop: &mut S,
+        demand: u64,
+    ) -> Option<u64>
+    where
+        C: FnMut(Box<dyn Frame>),
+        S: FnMut(&dyn Frame) -> bool,
+    {
+        match self {
+            Self::Interceptor(interceptor) => {
+                interceptor.pull_direct(claim, consumer, stop, demand)
+            }
+            Self::Custom(handle) => handle.pull(claim, consumer, stop, demand),
+        }
+    }
 }
 
 /// A handle in one worker's queue, with that worker's latest view of whether the handle produces
 /// work. A handle starts out productive until the worker services it.
 pub(crate) struct Entry {
-    handle: Arc<dyn UpstreamHandle>,
+    handle: FastHandle,
     productive: bool,
 }
 
 impl Entry {
     pub(crate) fn new(handle: Arc<dyn UpstreamHandle>) -> Self {
         Self {
-            handle,
+            handle: FastHandle::from_handle(handle),
             productive: true,
         }
     }
@@ -282,6 +374,7 @@ impl UpstreamQueue {
     }
 
     /// The live handle count as of the last refresh, refreshing it first if it was zero.
+    #[inline]
     pub fn cached_upstream_count(&mut self) -> u64 {
         if self.cached_up_count == 0 {
             return self.true_upstream_count();
@@ -290,6 +383,7 @@ impl UpstreamQueue {
     }
 
     /// Refreshes and returns the live handle count.
+    #[inline]
     pub fn true_upstream_count(&mut self) -> u64 {
         self.cached_up_count = self.upstream_count.get_acquire().max(0) as u64;
         self.cached_up_count
@@ -461,25 +555,52 @@ impl UpstreamQueue {
     }
 
     /// Passes demand for `demand` frames on to the handles, which push what they produce.
+    #[inline]
     pub fn request(&mut self, demand: u64) {
         let _hot = HotScope::enter();
-        self.service(None, demand);
+        self.service(
+            None::<Pull<'_, fn(Box<dyn Frame>), fn(&dyn Frame) -> bool>>,
+            demand,
+        );
     }
 
     /// Takes up to `demand` frames straight from the handles into `consumer`, without requesting
     /// more, and returns how many. Each handle's pull stops before the first frame `stop` matches;
     /// the next [`request`](Self::request) services that handle first, so the frame is routed.
+    #[inline]
     pub fn pull(
         &mut self,
         consumer: &mut dyn FnMut(Box<dyn Frame>),
         stop: &mut dyn FnMut(&dyn Frame) -> bool,
         demand: u64,
     ) -> u64 {
-        let _hot = HotScope::enter();
-        self.service(Some(Pull { consumer, stop }), demand)
+        self.pull_generic(consumer, stop, demand)
     }
 
-    fn service(&mut self, mut pull: Option<Pull<'_>>, demand: u64) -> u64 {
+    /// Monomorphized pull path used by concrete internal callers to avoid `&mut dyn FnMut`
+    /// erasure on built-in sources.
+    #[inline]
+    pub(crate) fn pull_generic<C, S>(&mut self, mut consumer: C, mut stop: S, demand: u64) -> u64
+    where
+        C: FnMut(Box<dyn Frame>),
+        S: FnMut(&dyn Frame) -> bool,
+    {
+        let _hot = HotScope::enter();
+        self.service(
+            Some(Pull {
+                consumer: &mut consumer,
+                stop: &mut stop,
+            }),
+            demand,
+        )
+    }
+
+    #[inline]
+    fn service<C, S>(&mut self, mut pull: Option<Pull<'_, C, S>>, demand: u64) -> u64
+    where
+        C: FnMut(Box<dyn Frame>),
+        S: FnMut(&dyn Frame) -> bool,
+    {
         self.true_upstream_count();
         if demand == 0 {
             return 0;
@@ -543,6 +664,7 @@ impl UpstreamQueue {
         total
     }
 
+    #[inline]
     fn record_acquisition_cycle(&mut self, attempts: u64, failed: u64) {
         if attempts == 0 {
             return;
@@ -565,6 +687,7 @@ impl UpstreamQueue {
 
     /// Sets the productivity this worker observed for `entry`, keeping the unproductive count in
     /// step.
+    #[inline]
     fn reclassify(&mut self, entry: &mut Entry, productive: bool) {
         if entry.productive && !productive {
             self.nonproductive_count += 1;
@@ -576,6 +699,7 @@ impl UpstreamQueue {
 
     /// Holds `entry` back for the next request, returning any handle held before to the queue. A
     /// handle that found nothing does not displace one that stopped at a frame.
+    #[inline]
     fn hold_for_request(&mut self, entry: Entry, stopped: bool) {
         if !stopped && self.pending_stopped && self.pending_request.is_some() {
             self.buffer_for_requeue(entry);
@@ -588,6 +712,7 @@ impl UpstreamQueue {
     }
 
     /// Returns a serviced or contended handle to the queue through the shuffle window.
+    #[inline]
     fn buffer_for_requeue(&mut self, entry: Entry) {
         if self.shuffle.len() == self.shuffle_window {
             self.flush_shuffle();
@@ -595,6 +720,7 @@ impl UpstreamQueue {
         self.shuffle.push(entry);
     }
 
+    #[inline]
     fn flush_shuffle(&mut self) {
         while self.shuffle.len() > 1 {
             self.seed = hasher_api::mix(self.seed.wrapping_add(1));
@@ -607,6 +733,7 @@ impl UpstreamQueue {
         }
     }
 
+    #[inline]
     fn offer(&self, entry: Entry) {
         if self.requeue.offer(entry).is_err() {
             unreachable!("upstream handle queues are unbounded");
@@ -662,6 +789,7 @@ impl UpstreamQueue {
 
     /// The share of `demand` each handle is asked for: the demand split evenly into the number of
     /// buckets the division mode gives, kept between one and the number of handles.
+    #[inline]
     fn pull_buckets(&self, demand: u64) -> u64 {
         if demand == 0 || self.cached_up_count < 2 {
             return demand;
@@ -714,9 +842,9 @@ impl UpstreamQueue {
 }
 
 /// Where a pull hands its frames, and where each handle's pull stops.
-struct Pull<'a> {
-    consumer: &'a mut dyn FnMut(Box<dyn Frame>),
-    stop: &'a mut dyn FnMut(&dyn Frame) -> bool,
+struct Pull<'a, C, S> {
+    consumer: &'a mut C,
+    stop: &'a mut S,
 }
 
 /// A handle whose claim this worker holds. Dropping it releases the claim and returns the handle to
@@ -730,6 +858,7 @@ struct Acquired<'a> {
 }
 
 impl<'a> Acquired<'a> {
+    #[inline]
     fn new(queue: &'a mut UpstreamQueue, entry: Entry, claim: Claim) -> Self {
         Self {
             queue,
@@ -755,7 +884,12 @@ impl<'a> Acquired<'a> {
     /// A pull that stopped at a frame, that found no frames, or that could not be made (`None`)
     /// also has the queue hold the handle back for the request that follows
     /// (`UpstreamQueue::pending_request`).
-    fn service(mut self, pull: Option<&mut Pull<'_>>, demand: u64) -> u64 {
+    #[inline]
+    fn service<C, S>(mut self, pull: Option<&mut Pull<'_, C, S>>, demand: u64) -> u64
+    where
+        C: FnMut(Box<dyn Frame>),
+        S: FnMut(&dyn Frame) -> bool,
+    {
         let Self {
             queue,
             entry,
@@ -775,9 +909,7 @@ impl<'a> Acquired<'a> {
                     stopped |= matched;
                     matched
                 };
-                let result = entry
-                    .handle
-                    .pull(claim, &mut **consumer, &mut watch, demand);
+                let result = entry.handle.pull(claim, *consumer, &mut watch, demand);
                 *pull_stopped = stopped;
                 *hold_for_request = stopped || result.unwrap_or(0) == 0;
                 let productive = match result {
@@ -806,6 +938,7 @@ impl<'a> Acquired<'a> {
 }
 
 impl Drop for Acquired<'_> {
+    #[inline]
     fn drop(&mut self) {
         let Some(entry) = self.entry.take() else {
             return;

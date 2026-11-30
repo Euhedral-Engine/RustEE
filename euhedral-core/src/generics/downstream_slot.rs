@@ -1,12 +1,98 @@
 //! The one receiver a source pushes to.
 
-use super::{LatticeReceiver, LatticeSource};
-use crate::frames::Failure;
+use super::{AbstractExecutor, LatticeReceiver, LatticeSource};
+use crate::flow_control::UpstreamInterceptor;
+use crate::frames::{Failure, Frame};
+use crate::impls::DefaultExecutor;
 use std::cell::UnsafeCell;
 use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Concrete dispatch handle for a [`LatticeReceiver`], resolved once at attach time.
+#[derive(Clone)]
+pub(crate) enum FastReceiver {
+    Interceptor(Arc<UpstreamInterceptor>),
+    DefaultExec(Arc<DefaultExecutor>),
+    Custom(Arc<dyn LatticeReceiver>),
+}
+
+impl FastReceiver {
+    /// Resolves `receiver` into a concrete built-in variant when possible, falling back to
+    /// `Custom`.
+    pub(crate) fn from_receiver(receiver: Arc<dyn LatticeReceiver>) -> Self {
+        if let Some(erased) = receiver.fast_receiver_erased() {
+            let erased = match erased.downcast::<Arc<UpstreamInterceptor>>() {
+                Ok(interceptor) => return Self::Interceptor(*interceptor),
+                Err(erased) => erased,
+            };
+            if let Ok(executor) = erased.downcast::<Arc<DefaultExecutor>>() {
+                return Self::DefaultExec(*executor);
+            }
+        }
+        Self::Custom(receiver)
+    }
+
+    #[inline]
+    pub(crate) fn push(&self, frame: Box<dyn Frame>) {
+        match self {
+            Self::Interceptor(interceptor) => interceptor.push_direct(frame),
+            Self::DefaultExec(executor) => executor.run(frame),
+            Self::Custom(receiver) => receiver.push(frame),
+        }
+    }
+
+    pub(crate) fn on_complete(&self) {
+        match self {
+            Self::Interceptor(interceptor) => interceptor.on_complete(),
+            Self::DefaultExec(_) => {}
+            Self::Custom(receiver) => receiver.on_complete(),
+        }
+    }
+}
+
+/// Borrowed view of a concrete or custom [`LatticeReceiver`] stored in [`DownstreamSlot`].
+#[derive(Clone, Copy)]
+pub(crate) enum FastReceiverRef<'a> {
+    Interceptor(&'a UpstreamInterceptor),
+    DefaultExec(&'a DefaultExecutor),
+    Custom(&'a dyn LatticeReceiver),
+}
+
+impl FastReceiverRef<'_> {
+    #[inline]
+    pub(crate) fn push(self, frame: Box<dyn Frame>) {
+        match self {
+            Self::Interceptor(interceptor) => interceptor.push_direct(frame),
+            Self::DefaultExec(executor) => executor.run(frame),
+            Self::Custom(receiver) => receiver.push(frame),
+        }
+    }
+}
+
+/// Concrete receiver variant cached inside [`DownstreamSlot`] beside the trait object.
+/// `Custom` holds no extra `Arc` so the caller's strong count is unchanged.
+enum FastTarget {
+    Custom,
+    Interceptor(Arc<UpstreamInterceptor>),
+    DefaultExec(Arc<DefaultExecutor>),
+}
+
+impl FastTarget {
+    fn from_receiver(receiver: &dyn LatticeReceiver) -> Self {
+        if let Some(erased) = receiver.fast_receiver_erased() {
+            let erased = match erased.downcast::<Arc<UpstreamInterceptor>>() {
+                Ok(interceptor) => return Self::Interceptor(*interceptor),
+                Err(erased) => erased,
+            };
+            if let Ok(executor) = erased.downcast::<Arc<DefaultExecutor>>() {
+                return Self::DefaultExec(*executor);
+            }
+        }
+        Self::Custom
+    }
+}
 
 /// Returned to a receiver that attaches to a source that already has one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,10 +132,12 @@ pub struct DownstreamSlot {
     live: AtomicBool,
     /// Written once, by the attach that won `attached`, before it sets `live`; read only after a `live` that was set.
     receiver: UnsafeCell<Option<Arc<dyn LatticeReceiver>>>,
+    /// Concrete dispatch target for `receiver`, written once alongside `receiver` before `live` is set.
+    fast: UnsafeCell<FastTarget>,
 }
 
-// SAFETY: the receiver is written once, before the release store of `live` that every reader acquires, and is
-// shared as `&Arc<dyn LatticeReceiver>` after that, which `LatticeReceiver: Send + Sync` allows.
+// SAFETY: `receiver` and `fast` are written once, before the release store of `live` that every
+// reader acquires, and are shared only by `&` after that, which `Send + Sync` on both allows.
 unsafe impl Sync for DownstreamSlot {}
 
 impl DownstreamSlot {
@@ -59,6 +147,7 @@ impl DownstreamSlot {
             complete: AtomicBool::new(false),
             live: AtomicBool::new(false),
             receiver: UnsafeCell::new(None),
+            fast: UnsafeCell::new(FastTarget::Custom),
         }
     }
 
@@ -84,8 +173,12 @@ impl DownstreamSlot {
             receiver.on_complete();
             return;
         }
+        let fast = FastTarget::from_receiver(&*receiver);
         // SAFETY: `attached` admitted this call alone, and no reader looks before `live` is set below.
-        unsafe { *self.receiver.get() = Some(receiver.clone()) };
+        unsafe {
+            *self.receiver.get() = Some(receiver.clone());
+            *self.fast.get() = fast;
+        }
         self.live.store(true, Ordering::SeqCst);
         // `complete` may have run between the check above and the store. Whichever side clears
         // `live` owns the notification.
@@ -106,6 +199,31 @@ impl DownstreamSlot {
         if self.live.load(Ordering::Acquire) {
             // SAFETY: `live` was set after the receiver was written, and nothing writes it again.
             unsafe { (*self.receiver.get()).as_ref() }
+        } else {
+            None
+        }
+    }
+
+    /// Concrete or custom dispatch view of the live receiver, avoiding `dyn LatticeReceiver`
+    /// vtable calls for built-in receivers.
+    #[inline]
+    pub(crate) fn fast_receiver(&self) -> Option<FastReceiverRef<'_>> {
+        if self.live.load(Ordering::Acquire) {
+            // SAFETY: `live` was set after both `receiver` and `fast` were written, and nothing
+            // writes them again.
+            unsafe {
+                match &*self.fast.get() {
+                    FastTarget::Interceptor(interceptor) => {
+                        Some(FastReceiverRef::Interceptor(interceptor))
+                    }
+                    FastTarget::DefaultExec(executor) => {
+                        Some(FastReceiverRef::DefaultExec(executor))
+                    }
+                    FastTarget::Custom => (*self.receiver.get())
+                        .as_deref()
+                        .map(FastReceiverRef::Custom),
+                }
+            }
         } else {
             None
         }
@@ -297,5 +415,85 @@ mod tests {
         );
         drop(slot);
         assert_eq!(Arc::strong_count(&receiver), 1);
+    }
+
+    #[test]
+    fn fast_receiver_resolves_interceptor_default_executor_and_custom_fallback() {
+        use crate::flow_control::testing::{Fate, Fates, TestReceiver, Tracked, frame};
+        use crate::flow_control::{LatticeEdge, LatticeVertex, UpstreamHandle, UpstreamRegistry};
+        use crate::generics::CloneableObject;
+        use crate::ingest::{IngestSink, QueueIngestSink};
+        use std::sync::atomic::AtomicBool;
+
+        // Custom receiver resolves to `FastReceiverRef::Custom`.
+        let custom_slot = DownstreamSlot::new();
+        let custom = Arc::new(Counting::default());
+        custom_slot.attach(source(), custom.clone());
+        assert!(matches!(
+            custom_slot.fast_receiver(),
+            Some(FastReceiverRef::Custom(_))
+        ));
+        assert!(custom_slot.complete());
+        assert!(custom_slot.fast_receiver().is_none());
+
+        // Built-in `UpstreamInterceptor` resolves to `FastReceiverRef::Interceptor` and routes frames.
+        let registry = UpstreamRegistry::new();
+        let vertex = LatticeVertex::new(&registry, "slot-test", 1);
+        let edge = LatticeEdge::new(&registry, Arc::new(AtomicBool::new(false)));
+        let downstream = TestReceiver::new();
+        edge.add_downstream(downstream.clone());
+        vertex.set_drain(true);
+        assert!(vertex.set_downstream_mapping(&[0], &[Some(edge.clone())]));
+        vertex.set_drain(false);
+
+        let sink = QueueIngestSink::new();
+        let interceptor = vertex.ingest(sink.delegate()).unwrap();
+        let slot = DownstreamSlot::new();
+        slot.attach(source(), interceptor.clone());
+        let fast = slot.fast_receiver().expect("slot is live");
+        assert!(matches!(fast, FastReceiverRef::Interceptor(_)));
+        fast.push(frame(77));
+        assert_eq!(downstream.received(), [77]);
+        assert!(slot.complete());
+        assert!(slot.fast_receiver().is_none());
+        assert!(interceptor.is_complete());
+
+        // Built-in `DefaultExecutor` (`ExecutionTerminal<DefaultExecutor>`) resolves to
+        // `FastReceiverRef::DefaultExec` and runs frames directly.
+        struct CaptureSlot {
+            slot: DownstreamSlot,
+        }
+        impl LatticeSource for CaptureSlot {
+            fn add_downstream(self: Arc<Self>, downstream: Arc<dyn LatticeReceiver>) {
+                self.slot.attach(self.clone(), downstream);
+            }
+            fn pull(
+                &self,
+                _consumer: &mut dyn FnMut(Box<dyn Frame>),
+                _stop: &mut dyn FnMut(&dyn Frame) -> bool,
+                _demand: u64,
+            ) -> u64 {
+                0
+            }
+            fn request(&self, _demand: u64) {}
+            fn complete(&self) {
+                self.slot.complete();
+            }
+            fn is_complete(&self) -> bool {
+                self.slot.is_complete()
+            }
+        }
+
+        let capture = Arc::new(CaptureSlot {
+            slot: DownstreamSlot::new(),
+        });
+        Arc::new(DefaultExecutor::new()).input(capture.clone());
+        let exec_fast = capture.slot.fast_receiver().expect("executor is attached");
+        assert!(matches!(exec_fast, FastReceiverRef::DefaultExec(_)));
+        let fates = Fates::default();
+        exec_fast.push(Tracked::new(88, &fates));
+        assert_eq!(*fates.lock().unwrap(), [(88, Fate::Finished)]);
+        capture.complete();
+        assert!(capture.slot.fast_receiver().is_none());
     }
 }

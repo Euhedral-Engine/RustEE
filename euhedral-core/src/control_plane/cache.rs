@@ -381,6 +381,7 @@ impl ControlPlaneCache {
     /// bypassing the cache, and stops before the first ordered frame and the first frame its
     /// routing policy keeps off this core ([`RoutingPolicy`]): those go through the lattice's
     /// routing instead.
+    #[inline]
     pub fn upstream_pull(&self, mut consume: impl FnMut(Box<dyn Frame>), limit: u64) -> u64 {
         if limit == 0 {
             return 0;
@@ -389,9 +390,9 @@ impl ControlPlaneCache {
         self.directory
             .registry()
             .with_thread_queue(|queue| {
-                queue.pull(
+                queue.pull_generic(
                     &mut consume,
-                    &mut |frame| frame.header().is_ordered() || !locality_allows(frame, here, None),
+                    |frame| frame.header().is_ordered() || !locality_allows(frame, here, None),
                     limit,
                 )
             })

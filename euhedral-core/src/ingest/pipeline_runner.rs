@@ -45,6 +45,7 @@ pub struct OutcomeSlot {
 }
 
 impl OutcomeSlot {
+    #[inline]
     fn publish(&self, outcome: Outcome) {
         let published = self
             .outcome
@@ -57,11 +58,13 @@ impl OutcomeSlot {
     }
 
     /// Whether the chain has ended and its outcome has not been taken.
+    #[inline]
     pub fn is_set(&self) -> bool {
         !self.outcome.load(Ordering::Acquire).is_null()
     }
 
     /// The outcome, once the chain has ended; `None` before, and after it was taken.
+    #[inline]
     pub fn take(&self) -> Option<Outcome> {
         let outcome = self.outcome.swap(ptr::null_mut(), Ordering::Acquire);
         // SAFETY: a pointer from `Box::into_raw` in `publish`; the swap handed its ownership to this call alone, and the acquire
@@ -131,6 +134,7 @@ struct Shared {
 
 impl Shared {
     /// Counts in one more chain, unless admission is closed.
+    #[inline]
     fn admit(&self) -> bool {
         self.admission
             .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
@@ -140,6 +144,7 @@ impl Shared {
     }
 
     /// Counts a chain out; the last one after admission closed completes the source.
+    #[inline]
     fn chain_finished(&self) {
         if self.admission.fetch_sub(1, Ordering::AcqRel) - 1 == ADMISSION_CLOSED {
             self.source.close();
@@ -256,6 +261,7 @@ impl<I: Send + 'static> PipelineRunner<I> {
     }
 
     /// Runs `data` through the pipeline from a random partition.
+    #[inline]
     pub fn run(&mut self, data: I) -> Result<(), AdmissionClosed<I>> {
         let root = self.checkout(data, None)?;
         self.publish(root, |source, root| source.offer(root));
@@ -263,6 +269,7 @@ impl<I: Send + 'static> PipelineRunner<I> {
     }
 
     /// Runs `data` from the partition `seed` picks: the same seed always picks the same one.
+    #[inline]
     pub fn run_seeded(&mut self, seed: u64, data: I) -> Result<(), AdmissionClosed<I>> {
         let root = self.checkout(data, None)?;
         self.publish(root, |source, root| source.offer_seeded(seed, root));
@@ -274,6 +281,7 @@ impl<I: Send + 'static> PipelineRunner<I> {
     /// # Panics
     ///
     /// If `partition` is not below the partition count; no chain is checked out then.
+    #[inline]
     pub fn run_on(&mut self, partition: usize, data: I) -> Result<(), AdmissionClosed<I>> {
         self.check_partition(partition);
         let root = self.checkout(data, None)?;
@@ -282,6 +290,7 @@ impl<I: Send + 'static> PipelineRunner<I> {
     }
 
     /// Like [`run`](Self::run), and reports how the chain ended.
+    #[inline]
     pub fn submit(&mut self, data: I) -> Result<Arc<OutcomeSlot>, AdmissionClosed<I>> {
         let (outcome, observer) = observed();
         let root = self.checkout(data, Some(observer))?;
@@ -290,6 +299,7 @@ impl<I: Send + 'static> PipelineRunner<I> {
     }
 
     /// Like [`run_seeded`](Self::run_seeded), and reports how the chain ended.
+    #[inline]
     pub fn submit_seeded(
         &mut self,
         seed: u64,
@@ -306,6 +316,7 @@ impl<I: Send + 'static> PipelineRunner<I> {
     /// # Panics
     ///
     /// If `partition` is not below the partition count; no chain is checked out then.
+    #[inline]
     pub fn submit_on(
         &mut self,
         partition: usize,
@@ -318,6 +329,7 @@ impl<I: Send + 'static> PipelineRunner<I> {
         Ok(outcome)
     }
 
+    #[inline]
     fn check_partition(&self, partition: usize) {
         assert!(
             partition < self.partitions(),
@@ -327,6 +339,7 @@ impl<I: Send + 'static> PipelineRunner<I> {
     }
 
     /// A chain for `data`, counted in, with its completion and `observer` installed.
+    #[inline]
     fn checkout(
         &mut self,
         data: I,
@@ -344,6 +357,7 @@ impl<I: Send + 'static> PipelineRunner<I> {
     }
 
     /// Queues `root` with `offer`, cancelling it if the runner has completed.
+    #[inline]
     fn publish(
         &self,
         root: Box<PipelineFrame<I>>,

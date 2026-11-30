@@ -75,6 +75,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2026-11-30 | core | `perf` | None | Concrete ingest-to-lattice and output-to-executor dispatch, monomorphized upstream pull, and hot-path inlining | [Entry](docs/changelog/2026-11.md#concrete-ingest-to-lattice-dispatch-monomorphized-upstream-pull-and-hot-path-inlining-euhedral-core-2026-11-30) |
 | 2026-11-30 | core | `perf` | None | Concrete routing/node dispatch, single-view push propagation, executor cold-path outlining, and zero-cost unwind guards | [Entry](docs/changelog/2026-11.md#concrete-tree-flattening-single-view-push-propagation-and-zero-cost-unwind-guards-euhedral-core-2026-11-30) |
 | 2026-11-30 | core, data-structures, hashing | `perf` | None | Hot-path inlining, thin LTO, view dirty flag, and fast-path splits in core, data structures, and hashing | [Entry](docs/changelog/2026-11.md#hot-path-inlining-view-dirty-flag-and-fast-path-splits-euhedral-core-euhedral-data-structures-euhedral-hashing-2026-11-30) |
 | 2026-11-30 | gpu | `breaking` | Breaking | Expose Kernel::local_bytes_per_thread, Module::image_bytes, and DeviceAttributes::max_threads_per_multiprocessor | [Entry](docs/changelog/2026-11.md#kernel-local-memory-footprint-module-image-bytes-and-max-resident-threads-euhedral-gpu-2026-11-30) |
