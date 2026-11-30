@@ -1,8 +1,12 @@
-//! A quantum whose stages name no lane allocates nothing after warm-up and costs exactly the frames of its stages
-//! (run, kill and abandon alike): it concludes in the call that ends it. This binary counts every allocation of the
-//! process, so it holds one test and runs alone.
+//! A quantum whose stages name no lane allocates nothing after warm-up (run, kill and abandon alike):
+//! - when its last hold drops inside its own last stage frame, it concludes there and costs only its stages' frames;
+//! - when a `QuantumRef` holds it past its stages and drops elsewhere, it concludes in one pooled `Retire` frame.
+//!
+//! Allocations are counted per thread so tests in this binary do not disturb one another's counts.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::hint::black_box;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -15,14 +19,16 @@ use euhedral_graph::{
     StageSpec, Submitted,
 };
 
-static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
 
 struct Counting;
 
-// SAFETY: every call is forwarded unchanged to the system allocator; the counter is an atomic.
+// SAFETY: every call is forwarded unchanged to the system allocator; the counter is a thread-local cell.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
         // SAFETY: the caller's contract, forwarded.
         unsafe { System.alloc(layout) }
     }
@@ -33,7 +39,7 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
         // SAFETY: the caller's contract, forwarded.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -41,6 +47,16 @@ unsafe impl GlobalAlloc for Counting {
 
 #[global_allocator]
 static COUNTING: Counting = Counting;
+
+fn allocations() -> usize {
+    ALLOCATIONS.with(Cell::get)
+}
+
+fn assert_counting_allocator_live() {
+    let probe = allocations();
+    drop(black_box(Box::new(7u64)));
+    assert!(allocations() > probe, "the counting allocator is live");
+}
 
 /// A query-only lane: the pool's home lane for the quanta.
 #[derive(Debug)]
@@ -104,20 +120,20 @@ fn drain(frames: &mut Consumer<Box<dyn Frame>, Single>) -> usize {
 const WARM_UP: u64 = 300;
 const MEASURED: u64 = 3_000;
 
-#[test]
-fn a_quantum_with_no_lane_allocates_nothing_after_warm_up_and_runs_only_its_stages_frames() {
-    let probe = ALLOCATIONS.load(Ordering::Relaxed);
-    drop(std::hint::black_box(Box::new(7u64)));
-    assert!(
-        ALLOCATIONS.load(Ordering::Relaxed) > probe,
-        "the counting allocator is live"
-    );
+struct Harness {
+    graph: Arc<StageGraph<u64>>,
+    frames: Consumer<Box<dyn Frame>, Single>,
+    retired: Arc<AtomicUsize>,
+}
 
+/// Builds a two-stage lane-less graph whose quanta complete (`0 mod 3`), are killed (`1 mod 3`),
+/// or fail at the root (`2 mod 3`).
+fn build_graph() -> Harness {
     let pool = Arc::new(LanePool::new(vec![
         Arc::new(IdleLane(QueueId::next())) as Arc<dyn DeviceQueue>
     ]));
     let queue = MpscQueue::<Box<dyn Frame>>::bounded(1024);
-    let mut frames = queue.consumer();
+    let frames = queue.consumer();
     let mut spec = StageGraphSpec::new();
     for _ in 0..2 {
         spec.stage(StageSpec {
@@ -154,6 +170,21 @@ fn a_quantum_with_no_lane_allocates_nothing_after_warm_up_and_runs_only_its_stag
         },
     )
     .expect("a valid graph");
+    Harness {
+        graph,
+        frames,
+        retired,
+    }
+}
+
+#[test]
+fn a_quantum_with_no_lane_allocates_nothing_after_warm_up_and_runs_only_its_stages_frames() {
+    assert_counting_allocator_live();
+    let Harness {
+        graph,
+        mut frames,
+        retired,
+    } = build_graph();
 
     let killed = Arc::new(AtomicBool::new(true));
     let alive = Arc::new(AtomicBool::new(false));
@@ -169,11 +200,11 @@ fn a_quantum_with_no_lane_allocates_nothing_after_warm_up_and_runs_only_its_stag
     for q in 0..WARM_UP {
         round(&mut frames, q);
     }
-    let before = ALLOCATIONS.load(Ordering::Relaxed);
+    let before = allocations();
     for q in WARM_UP..WARM_UP + MEASURED {
         round(&mut frames, q);
     }
-    let allocated = ALLOCATIONS.load(Ordering::Relaxed) - before;
+    let allocated = allocations() - before;
     assert_eq!(
         retired.load(Ordering::Relaxed) as u64,
         WARM_UP + MEASURED,
@@ -183,5 +214,87 @@ fn a_quantum_with_no_lane_allocates_nothing_after_warm_up_and_runs_only_its_stag
     assert_eq!(
         allocated, 0,
         "{allocated} allocations over {MEASURED} quanta with no lane"
+    );
+}
+
+#[test]
+fn a_held_quantum_ref_retires_in_one_pooled_frame_with_no_allocations_after_warm_up() {
+    assert_counting_allocator_live();
+    let Harness {
+        graph,
+        mut frames,
+        retired,
+    } = build_graph();
+
+    let killed = Arc::new(AtomicBool::new(true));
+    let alive = Arc::new(AtomicBool::new(false));
+    // Per quantum number mod 3: run (2 stage frames + 1 Retire frame), kill (1 + 1), abandon (1 + 1).
+    let round = |frames: &mut Consumer<Box<dyn Frame>, Single>, q: u64| {
+        let kill = if q % 3 == 1 { &killed } else { &alive };
+        let retired_before = retired.load(Ordering::Relaxed);
+        let hold = graph
+            .start(q, kill.clone(), Vec::new())
+            .expect("valid start");
+        let stage_frames = drain(frames);
+        let expected_stage_frames = if q.is_multiple_of(3) { 2 } else { 1 };
+        assert_eq!(
+            stage_frames, expected_stage_frames,
+            "stage frames of quantum {q}"
+        );
+        assert_eq!(
+            retired.load(Ordering::Relaxed),
+            retired_before,
+            "quantum {q} must not retire while QuantumRef is held"
+        );
+        assert_eq!(
+            graph.live(),
+            1,
+            "quantum {q} stays live while QuantumRef is held"
+        );
+
+        drop(hold);
+        assert_eq!(
+            retired.load(Ordering::Relaxed),
+            retired_before,
+            "dropping QuantumRef offers a pooled Retire frame rather than retiring inline"
+        );
+
+        let retire_frames = drain(frames);
+        assert_eq!(retire_frames, 1, "exactly one Retire frame for quantum {q}");
+        assert_eq!(
+            retired.load(Ordering::Relaxed),
+            retired_before + 1,
+            "quantum {q} retired in its Retire frame"
+        );
+        assert_eq!(
+            graph.live(),
+            0,
+            "quantum {q} is no longer live after Retire frame"
+        );
+    };
+
+    let before_warm_up = allocations();
+    for q in 0..WARM_UP {
+        round(&mut frames, q);
+    }
+    assert!(
+        allocations() > before_warm_up,
+        "warming up allocates the pooled run and frames"
+    );
+
+    let before = allocations();
+    for q in WARM_UP..WARM_UP + MEASURED {
+        round(&mut frames, q);
+    }
+    let allocated = allocations() - before;
+    assert_eq!(
+        retired.load(Ordering::Relaxed) as u64,
+        WARM_UP + MEASURED,
+        "every quantum retired via its pooled Retire frame"
+    );
+    assert_eq!(graph.live(), 0);
+    assert_eq!(
+        allocated, 0,
+        "{allocated} allocations over {MEASURED} quanta retired via pooled Retire frames"
     );
 }
