@@ -737,13 +737,18 @@ fn utilization_mailbox_publishes_replaces_and_drains_without_leaking() {
     );
     let shared_weak = Arc::downgrade(&monitor.shared);
     drop(monitor);
-    // Wait for the dispatcher's close hook to drop its transient `Arc<Shared>` before asserting
-    // `Shared::drop` freed the cached and undrained utilization values.
+    // Wait for the dispatcher's close hook to drop its transient `Arc<Shared>` and for
+    // `Shared::drop` and `Shared.last` to finish freeing the cached and undrained values
+    // (`Arc::drop` decrements `strong_count` to 0 before running `drop_slow`).
     let deadline = Instant::now() + Duration::from_secs(10);
-    while shared_weak.strong_count() > 0 {
+    while shared_weak.strong_count() > 0 || w2.strong_count() > 0 || w3.strong_count() > 0 {
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for dispatcher close hook to release Shared"
+            "timed out waiting for Shared and its utilization boxes to drop \
+             (shared={}, last={}, latest_pending={})",
+            shared_weak.strong_count(),
+            w2.strong_count(),
+            w3.strong_count()
         );
         thread::yield_now();
     }
@@ -904,12 +909,15 @@ fn ticks_take_no_lock_inside_a_hot_scope() {
 fn evaluation_during_tls_teardown_does_not_leak_count_or_wedge_close() {
     struct OnThreadExit {
         monitor: Arc<ResourceMonitor>,
+        tls_destroyed: Arc<AtomicBool>,
         panicked: Arc<AtomicBool>,
         ran: Arc<AtomicBool>,
     }
 
     impl Drop for OnThreadExit {
         fn drop(&mut self) {
+            self.tls_destroyed
+                .store(EVALUATING.try_with(|_| ()).is_err(), Ordering::Relaxed);
             let eval_result = catch_unwind(AssertUnwindSafe(|| {
                 self.monitor.shared.evaluate_and_publish(false);
             }));
@@ -929,10 +937,12 @@ fn evaluation_during_tls_teardown_does_not_leak_count_or_wedge_close() {
 
     let (monitor, _samples) = incrementing(no_update());
     let monitor = Arc::new(monitor);
+    let tls_destroyed = Arc::new(AtomicBool::new(false));
     let panicked = Arc::new(AtomicBool::new(false));
     let ran = Arc::new(AtomicBool::new(false));
 
     let monitor_t = Arc::clone(&monitor);
+    let tls_destroyed_t = Arc::clone(&tls_destroyed);
     let panicked_t = Arc::clone(&panicked);
     let ran_t = Arc::clone(&ran);
     thread::spawn(move || {
@@ -941,6 +951,7 @@ fn evaluation_during_tls_teardown_does_not_leak_count_or_wedge_close() {
         TEARDOWN_HOOK.with(|slot| {
             *slot.borrow_mut() = Some(OnThreadExit {
                 monitor: Arc::clone(&monitor_t),
+                tls_destroyed: tls_destroyed_t,
                 panicked: panicked_t,
                 ran: ran_t,
             });
@@ -957,6 +968,10 @@ fn evaluation_during_tls_teardown_does_not_leak_count_or_wedge_close() {
         mem::forget(monitor);
         panic!("evaluating count leaked after TLS-teardown evaluation: {leaked}");
     }
+    assert!(
+        tls_destroyed.load(Ordering::Relaxed),
+        "EVALUATING TLS must be destroyed before OnThreadExit::drop runs"
+    );
     assert!(
         !panicked.load(Ordering::SeqCst),
         "evaluation during TLS teardown must not panic on AccessError"
