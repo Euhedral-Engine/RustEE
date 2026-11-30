@@ -112,8 +112,11 @@ Asynchronous, backend-neutral GPU access for the RustEE control plane. A lattice
     is never dropped quietly: it poisons the device with `Invalid`.
   - **Device-error contract.** Every armed retirement (on an owned `Stream` via `notify_retired` / `arm_retirement` /
     `retire_into`, or on a shared `Lane` via `LaneControl::notify_retired` and `RetireCell`) delivers **exactly one**
-    callback/completion, carrying the non-zero device error status on a stream or context fault (or `POISONED_STATUS`
-    if the device was already observed poisoned) rather than hanging unanswered. Both the CUDA backend and the `fake`
+    callback or completion, carrying `0` on success or the backend's non-zero device error status on a stream or context
+    fault rather than hanging unanswered. On an owned `Stream`, `poll_retired` also synthesizes `POISONED_STATUS` for
+    still-outstanding retirements once the device is observed poisoned; shared-lane `RetireCell`s have no host-side
+    queue or poison sweep—their callback stores the backend's error status directly (on CUDA, the driver's `CUresult`),
+    and `LaneControl::notify_retired` refuses new arms once the device is poisoned. Both the CUDA backend and the `fake`
     backend uphold this contract.
   - On CUDA, retirement deliberately uses `cuStreamAddCallback` instead of `cuLaunchHostFunc`. `cuStreamAddCallback`
     reports the status of the work before it exactly once, even after a device fault, so a fault arrives directly as

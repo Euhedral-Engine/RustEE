@@ -26,7 +26,7 @@ The driver stream is destroyed, after its work, with the last handle.
 
 **retirement queue** ([`retire`](src/retire.rs), [`cuda::retire`](src/cuda/retire.rs)): each stream owns
 one unbounded lock-free MPSC queue. Under the retirement device-error contract, every armed retirement (both owned
-stream retirements queued here and shared-lane [`RetireCell`] retirements) delivers **exactly one** callback or
+stream retirements queued here and shared-lane `RetireCell` retirements) delivers **exactly one** callback or
 completion carrying `0` on success or the non-zero device error status on a stream or context fault rather than hanging
 unanswered (both CUDA and `fake` uphold this). The CUDA backend deliberately uses `cuStreamAddCallback` rather than
 `cuLaunchHostFunc`: `cuLaunchHostFunc` carries no `CUresult` status and is not called when a CUDA context enters an
