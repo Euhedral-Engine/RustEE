@@ -91,7 +91,7 @@ rust_doc_test(
 )
 
 rust_test(
-    name = "hot_fix_ratchet_test",
+    name = "lock_scanner_test",
     compile_data = glob(
         [
             "README.md",
@@ -100,8 +100,8 @@ rust_test(
         exclude = ["tests/**/*.rs"],
         allow_empty = True,
     ),
-    crate_name = "hot_fix_ratchet",
-    crate_root = "tests/hot_fix_ratchet.rs",
+    crate_name = "lock_scanner",
+    crate_root = "tests/lock_scanner.rs",
     data = [
         "//:docs/superpowers/specs/2026-10-28-lock-free-hot-path-audit.md",
         "//:workspace_sources",
@@ -121,7 +121,7 @@ rust_test(
     },
     srcs = glob(
         [
-            "tests/hot_fix_ratchet.rs",
+            "tests/lock_scanner.rs",
             "tests/*/**/*.rs",
         ],
         allow_empty = True,

@@ -122,7 +122,7 @@ class Affected(unittest.TestCase):
             self.assertEqual(run(f"euhedral-net/{d}/notes.md"), (["net"], False), d)
 
     def test_a_doc_that_a_crates_target_reads_affects_that_crate(self):
-        # hot_fix_ratchet reads the audit doc: it is in the test's `data`, so a docs-only change to it still runs it.
+        # lock_scanner reads the audit doc: it is in the test's `data`, so a docs-only change to it still runs it.
         audit = "docs/specs/audit.md"
         g = A.Graph(DIRS, DEPS, {audit: {"net"}})
         crates, everything, _ = A.affected(g, [audit])

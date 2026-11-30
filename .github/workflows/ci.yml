@@ -172,10 +172,10 @@ jobs:
           read -ra affected <<<"$AFFECTED"
           cargo test "${affected[@]}"
 
-      # The ratchet reads every crate's library sources; euhedral-core's tests run it when that crate is affected.
-      - name: Hot-path lock ratchet
+      # The lock scanner reads every crate's library sources; euhedral-core's tests run it when that crate is affected.
+      - name: Workspace lock scanner
         if: needs.changes.outputs.euhedral_core != 'true'
-        run: cargo test -p euhedral-core --test hot_fix_ratchet
+        run: cargo test -p euhedral-core --test lock_scanner
 
       - name: Which ring did the runner offer (euhedral-io on Windows)
         if: runner.os == 'Windows' && needs.changes.outputs.euhedral_io == 'true'

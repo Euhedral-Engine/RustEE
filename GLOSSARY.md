@@ -74,11 +74,11 @@ Each is kept by the code. What it gives you follows it.
    stolen.** *So state keyed by an id hash needs no lock* while only frames of that hash touch it.
 5. **A routing policy and the ordered flag are binding.** Routing, work stealing and a worker's direct pull
    take a frame only where both let it run.
-6. **The frame path of `euhedral-core` takes no lock.** Queues hand frames over; locks are for start, stop
-   and rebalance. A pooled frame returns to its pool, so steady-state execution of pooled frames allocates
-   nothing. A lock the lock audit lists on a hot path of another crate, and that is not replaced yet,
-   carries a `HOT-FIX(<id>)` tag. A test counts the tags, and the count only goes down. See the
-   [lock policy](euhedral-data-structures/GLOSSARY.md#lock-policy).
+6. **The hot path across the workspace takes no lock.** Queues and lock-free cells hand work over; locks are
+   for start, stop, and rebalance (`LifecycleMutex` and `LifecycleRwLock`), which debug builds refuse inside
+   a hot scope. A pooled frame returns to its pool, so steady-state execution of pooled frames allocates
+   nothing. The workspace `clippy.toml` and `euhedral-core/tests/lock_scanner.rs` enforce this across every
+   library source. See the [lock policy](euhedral-data-structures/GLOSSARY.md#lock-policy).
 7. **No completion thread, no timer thread, no channel.** `Completions`, `AsyncIo` and the lane sources are
    `LatticeSource`s that the lattice's own polls drive, and a poll does not block. A long call runs on the
    worker that needs it, and the other workers keep serving other sources and steal unordered work. Calls

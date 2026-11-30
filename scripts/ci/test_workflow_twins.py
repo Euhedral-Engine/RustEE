@@ -338,11 +338,11 @@ class Twins(unittest.TestCase):
             self.assertIn('--base "origin/$BASE_REF" --head HEAD --merge-base', run)
             self.assertIn("--all", run)
 
-    def test_the_ratchet_runs_when_any_crate_changes(self):
+    def test_the_lock_scanner_runs_when_any_crate_changes(self):
         for doc in (GITEA, GITHUB):
-            ratchet = [s for s in steps(doc, "workspace") if "hot_fix_ratchet" in s.get("run", "")]
-            self.assertEqual(len(ratchet), 1)
-            self.assertEqual(ratchet[0]["if"], "needs.changes.outputs.euhedral_core != 'true'")
+            scanner = [s for s in steps(doc, "workspace") if "lock_scanner" in s.get("run", "")]
+            self.assertEqual(len(scanner), 1)
+            self.assertEqual(scanner[0]["if"], "needs.changes.outputs.euhedral_core != 'true'")
 
     def test_the_matrix_reaches_the_build_through_the_environment(self):
         # A shard's commands can hold an apostrophe: interpolated into a script it would end a quote.

@@ -3,6 +3,25 @@
 Changes to the lattice's execution model, newest first. Each entry says what changed, why, how to use it, its exact
 semantics and the tests that pin it.
 
+## Workspace lock scanner refactor and current-state lock policy docs (`euhedral-core` tests, Bazel, CI, docs) (2026-11-30)
+
+**What.** Renamed `euhedral-core/tests/hot_fix_ratchet.rs` to `euhedral-core/tests/lock_scanner.rs`, removed the obsolete `HOT-FIX` tag counting and per-file `lock!` row table machinery, updated `[package.metadata.bazel.test.lock_scanner]` in `euhedral-core/Cargo.toml` and regenerated `euhedral-core/BUILD.bazel`, updated the twin CI workflows (`.gitea/workflows/ci.yml`, `.github/workflows/ci.yml`) and CI script tests (`scripts/ci/test_workflow_twins.py`, `scripts/ci/test_affected.py`), updated `clippy.toml` comments, `GLOSSARY.md`, `euhedral-data-structures/GLOSSARY.md`, and `docs/design/bazel.md` to describe the current lock-free policy, and replaced two non-ASCII arrows in `euhedral-hardware-utils/README.md` with ASCII (`->`, `<->`).
+
+**Why.** The workspace hot path takes no locks, so the transitional `HOT-FIX(<id>)` tag counter and per-file `lock!` row-table machinery were dead code and the surrounding docs and CI step names still described an active migration. Simplifying the integration test into a workspace lock scanner and aligning comments, docs, Bazel metadata, and CI removes the stale abstractions without changing any library source or behavior.
+
+**How to use.** Run `cargo test -p euhedral-core --test lock_scanner` (or `bazel test //euhedral-core:lock_scanner_test`) to verify every workspace library source against the lock policy. No library APIs or runtime behavior changed.
+
+**Semantics.**
+- `lock_scanner` scans every workspace member's library sources (`<member>/src/**/*.rs`, excluding test-only modules) and verifies that:
+  - every `#[allow(clippy::disallowed_types)]` or `#[allow(clippy::disallowed_methods)]` begins its reason with `LIFECYCLE(<id>)` (matching a finding row in the audit) or, for methods only, `JAVA-BACKOFF`, or is a test-only `cfg_attr`, or is a file-level allow on `EXEMPT_FILES`; any other tag (including `HOT-FIX(...)`) is rejected;
+  - no library source calls the `lock!` macro;
+  - no library type alias names a disallowed lock, wait, or channel type;
+  - `LOCK_FREE_FILES` (`euhedral-graph/src/stage_graph.rs`, `euhedral-graph/src/take_all.rs`) name no lock types or `lock` identifier.
+
+**Tests.**
+- `euhedral-core` (`tests/lock_scanner.rs`): `every_member_with_a_src_directory_is_scanned_in_the_real_manifest`, `a_member_under_tools_is_walked`, `the_member_parser_reads_every_spelling_it_accepts_and_refuses_the_rest`, `no_library_source_calls_the_lock_macro`, `lock_sites_are_found_however_they_are_spelled`, `the_stage_graph_path_names_no_lock`, `code_words_skip_comments`, `every_disallowed_allow_is_explained_and_no_alias_hides_a_lock`, `the_scan_finds_what_it_looks_for` (verifying `HOT-FIX(C4)` is rejected), `library_code_after_an_inline_test_module_is_still_scanned`, and `the_audit_names_findings_by_row`.
+- `scripts/ci`: `test_workflow_twins.py` (`test_the_lock_scanner_runs_when_any_crate_changes`) and `test_affected.py`.
+
 ## Lock-free control-plane ticks and task pool (`euhedral-core`, CI) (2026-11-30)
 
 **What.** Removed the last five hot-path locks in `euhedral-core` (`C16`, `C17`, `C18`, `C19`, `C20`) across `TaskPool`, `ControlPlaneLattice`, and `ControlPlaneShard`, added an internal single-slot latest-wins hand-off mailbox (`euhedral-core/src/internal/mailbox.rs`), locked `euhedral-core/tests/hot_fix_ratchet.rs` at zero `HOT-FIX` tags and zero `lock!` sites across all library sources (`there_are_no_hot_fix_tags` and `there_are_no_lock_macro_sites`), added a zero-allocation tick integration test (`euhedral-core/tests/shard_tick_alloc.rs`), and wired `internal::mailbox::tests::` into `scripts/ci/miri-shards.json`.

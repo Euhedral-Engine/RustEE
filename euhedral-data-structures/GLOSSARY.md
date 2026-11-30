@@ -53,9 +53,15 @@ out-of-bounds releases in `O(1)`.
 
 ## Lock policy
 
-**HOT-FIX tag**: `reason = "HOT-FIX(<id>)"` on the `#[allow]` of a hot-path lock the audit lists, `<id>`
-being the audit's finding (`C4`, `G10`, `I7`, ...). `euhedral-core/tests/hot_fix_ratchet.rs` counts the
-distinct ids, and the count only goes down as the locks are replaced. The same test accepts, on an allowed
-lock or blocking call, only `LIFECYCLE(<id>)` (start, stop or rebalance work that still uses a standard
-blocking primitive), `JAVA-BACKOFF` (a call only: a back-off the upstream design has too), a test-only
-attribute, or a file on its exempt list (the lifecycle locks themselves and the simulated device).
+**Workspace lock scanner** (`clippy.toml`, [`euhedral-core/tests/lock_scanner.rs`](../euhedral-core/tests/lock_scanner.rs)):
+the hot path across the workspace takes no lock, waits on nothing, and does not park; locks for start, stop,
+and rebalance use `LifecycleMutex` or `LifecycleRwLock`. `clippy.toml` disallows standard locks, blocking
+calls, and channels across library sources, and `lock_scanner.rs` scans every workspace library source to
+enforce that:
+- every `#[allow(clippy::disallowed_types)]` or `#[allow(clippy::disallowed_methods)]` begins its reason
+  with `LIFECYCLE(<id>)` (a finding row in the audit, for start, stop, or rebalance work that still uses a
+  standard blocking primitive) or, for a call only, `JAVA-BACKOFF` (a back-off the upstream design has too),
+  or is a test-only `cfg_attr`, or is a file-level allow on `EXEMPT_FILES` (the lifecycle locks themselves
+  and the simulated device);
+- no library source calls the `lock!` macro;
+- no type alias names a disallowed lock, wait, or channel type.

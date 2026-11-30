@@ -110,8 +110,8 @@ executor.release();
 A `ResourceMonitor` polls the platform's provider on a fixed cadence (200 ms by default), turns
 each sample into a smoothed `HardwareUtilization`, keeps its `TopologyMapper` in step with the
 effective CPUs, and hands each result to its listeners on a dedicated thread. Listeners get the
-latest value first: a slow listener skips values rather than queueing them. Lifecycle: `New` →
-`start` → `Running` ⇄ `Stopped` → `close` → `Closed`; dropping the monitor closes it.
+latest value first: a slow listener skips values rather than queueing them. Lifecycle: `New` ->
+`start` -> `Running` <-> `Stopped` -> `close` -> `Closed`; dropping the monitor closes it.
 
 **Pressure** is a per-CPU value in `[0, 1]` (`HardwareUtilization::per_quota_cpu_pressure`, and
 `CpuSnapshot::pressure`). Each input (scheduler wait and stall, quota throttling, steal and other

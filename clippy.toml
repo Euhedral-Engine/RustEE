@@ -1,10 +1,9 @@
-# The hot path takes no lock, waits on nothing and does not park: locks are for start, stop and rebalance, and they
+# The hot path takes no lock, waits on nothing, and does not park: locks are for start, stop, and rebalance, and they
 # are `LifecycleMutex` and `LifecycleRwLock` (`euhedral_data_structures::sync`), which a debug build refuses inside a
-# hot scope. A listed type or call stays only under an `#[allow]` whose reason says why:
+# hot scope. A listed type or call stays only under an `#[allow]` whose reason says why
+# (`euhedral-core/tests/lock_scanner.rs` checks every library source):
 #
-# - `LIFECYCLE(<id>)`: start, stop or rebalance work that still uses a standard blocking primitive;
-# - `HOT-FIX(<id>)`: a hot-path lock the audit lists, awaiting its fix (`euhedral-core/tests/hot_fix_ratchet.rs`
-#   counts the ids);
+# - `LIFECYCLE(<id>)`: start, stop, or rebalance work that still uses a standard blocking primitive;
 # - `JAVA-BACKOFF`: a back-off the upstream design has too (idle parks, the spin-wait of the hot receiver);
 # - a test fixture.
 #
