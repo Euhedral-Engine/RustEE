@@ -77,9 +77,10 @@ pub trait LaneSubmit: Send + 'static {
     /// full). Never waits.
     fn mark(&mut self) -> Result<Option<Marker>, Self::Error>;
 
-    /// Arms a retirement after the work submitted so far and returns its sequence number, which
-    /// [`poll_retired`](Self::poll_retired) reports in [`Retired::seq`]. Retirements come back in
-    /// the order they were armed; the lane source pairs each with its item by this number.
+    /// Arms a retirement after the work submitted so far and returns its strictly increasing
+    /// sequence number, which [`poll_retired`](Self::poll_retired) reports in [`Retired::seq`].
+    /// Retirements come back in the order they were armed; the lane source pairs each with its
+    /// item by this number.
     fn arm_retirement(&mut self) -> Result<u64, Self::Error>;
 
     /// The next retirement that arrived, settled: the backend has released what it kept for it.

@@ -3047,31 +3047,56 @@ fn refused_submissions_hand_back_continuation_and_buffer_without_dropping() {
     }
 
     // Non-overlapped socket on Send, Recv, SendTo, Accept, Connect.
-    for req in [
-        Request::Send {
-            sock: sync_sock,
-            piece: DEFAULT_PIECE,
-        },
-        Request::Recv { sock: sync_sock },
-        Request::SendTo {
-            sock: sync_sock,
-            to: addr,
-        },
+    for (req, (then, dropped), buf) in [
+        (
+            Request::Send {
+                sock: sync_sock,
+                piece: DEFAULT_PIECE,
+            },
+            tracked_win_io_then(2),
+            IoBuf {
+                bytes: vec![9; 4],
+                filled: 4,
+            },
+        ),
+        (
+            Request::Recv { sock: sync_sock },
+            tracked_win_io_then(2),
+            IoBuf {
+                bytes: vec![9; 4],
+                filled: 4,
+            },
+        ),
+        (
+            Request::SendTo {
+                sock: sync_sock,
+                to: addr,
+            },
+            tracked_win_io_then(2),
+            IoBuf {
+                bytes: vec![9; 4],
+                filled: 4,
+            },
+        ),
+        (
+            Request::Accept {
+                listener: sync_sock,
+            },
+            tracked_win_raw_then(2),
+            IoBuf::default(),
+        ),
+        (
+            Request::Connect {
+                sock: sync_sock,
+                to: addr,
+            },
+            tracked_win_raw_then(2),
+            IoBuf::default(),
+        ),
     ] {
-        let (then, dropped) = tracked_win_io_then(2);
         let refused = h
             .engine
-            .submit(
-                req,
-                IoBuf {
-                    bytes: vec![9; 4],
-                    filled: 4,
-                }
-                .into(),
-                then,
-                None,
-                &taken,
-            )
+            .submit(req, buf.into(), then, None, &taken)
             .unwrap_err();
         assert!(!taken.get());
         assert!(!dropped.load(Ordering::Acquire));

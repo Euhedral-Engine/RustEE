@@ -22,9 +22,12 @@
 //! The body is one piece of code for all three passes (direct, record, update): it enqueues through [`Enqueue`], so its launches
 //! line up one to one with the recording.
 
+use std::collections::HashMap;
+use std::fmt;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 
+use euhedral_data_structures::collections::{ListHead, ListLink, Slab};
 use euhedral_graph::Marker;
 
 use crate::instances::{InstancePool, tag_of};
@@ -74,19 +77,26 @@ pub struct GraphStats {
 struct Entry<G: Gpu, K> {
     key: K,
     graph: G::Graph,
+    link: ListLink,
 }
 
 /// One lane's graphs, by key.
+///
+/// Lookup, hit replay, and FIFO eviction at capacity run in `O(1)` time via a preallocated `HashMap`, [`Slab`], and
+/// intrusive [`ListHead`]; [`retain`](Self::retain) runs in a single `O(n)` pass without allocating a scratch buffer
+/// (and without growing the preallocated stale list while `stale() + dropped <= capacity`).
 pub struct GraphCache<G: Gpu, K> {
-    entries: Vec<Entry<G, K>>,
+    index: HashMap<K, usize>,
+    entries: Slab<Entry<G, K>>,
+    order: ListHead,
     stale: Vec<G::Graph>,
     enabled: bool,
     capacity: usize,
     stats: GraphStats,
 }
 
-impl<G: Gpu, K> std::fmt::Debug for GraphCache<G, K> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<G: Gpu, K> fmt::Debug for GraphCache<G, K> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GraphCache")
             .field("graphs", &self.entries.len())
             .field("stale", &self.stale.len())
@@ -98,25 +108,29 @@ impl<G: Gpu, K> std::fmt::Debug for GraphCache<G, K> {
 /// The most graphs a cache keeps by default.
 pub const DEFAULT_GRAPHS: usize = 128;
 
-impl<G: Gpu, K: Copy + Eq> Default for GraphCache<G, K> {
+impl<G: Gpu, K: Copy + Eq + Hash> Default for GraphCache<G, K> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<G: Gpu, K: Copy + Eq> GraphCache<G, K> {
+impl<G: Gpu, K: Copy + Eq + Hash> GraphCache<G, K> {
     pub fn new() -> Self {
         Self::with_capacity(DEFAULT_GRAPHS)
     }
 
-    /// A cache of at most `graphs` graphs: at the bound, the oldest graph goes to the stale list for the next one. The lists
-    /// are sized for it, so a lane that stays within the bound allocates nothing after its graphs are recorded.
+    /// A cache of at most `graphs` graphs (clamped to at least 1): at the bound, the oldest graph goes to the stale
+    /// list for the next one. The backing tables are sized for `capacity`, so a lane that stays within the bound
+    /// allocates nothing on hits after its graphs are recorded.
     pub fn with_capacity(graphs: usize) -> Self {
+        let capacity = graphs.max(1);
         GraphCache {
-            entries: Vec::with_capacity(graphs),
-            stale: Vec::with_capacity(graphs.min(16)),
+            index: HashMap::with_capacity(capacity),
+            entries: Slab::with_capacity(capacity),
+            order: ListHead::new(),
+            stale: Vec::with_capacity(capacity),
             enabled: true,
-            capacity: graphs.max(1),
+            capacity,
             stats: GraphStats::default(),
         }
     }
@@ -140,7 +154,7 @@ impl<G: Gpu, K: Copy + Eq> GraphCache<G, K> {
     }
 
     pub fn contains(&self, key: &K) -> bool {
-        self.entries.iter().any(|e| e.key == *key)
+        self.index.contains_key(key)
     }
 
     /// Runs the sequence `body` on `stream` under `key`.
@@ -156,8 +170,8 @@ impl<G: Gpu, K: Copy + Eq> GraphCache<G, K> {
             self.stats.directs += 1;
             return Ok(Ran::Direct);
         }
-        if let Some(at) = self.entries.iter().position(|e| e.key == key) {
-            let entry = &mut self.entries[at];
+        if let Some(&slot) = self.index.get(&key) {
+            let entry = &mut self.entries[slot];
             return match gpu.update(&mut entry.graph, |seq| {
                 seq.submit(0, |enq| body.enqueue(enq))
             }) {
@@ -177,15 +191,34 @@ impl<G: Gpu, K: Copy + Eq> GraphCache<G, K> {
                 Err(other) => Err(other),
             };
         }
-        if self.entries.len() >= self.capacity {
-            // A bound, not a policy: the oldest graph goes (it is the least likely to be the next unit's).
-            let old = self.entries.remove(0);
-            self.stale.push(old.graph);
-        }
         let graph = gpu.record(&mut [&mut *stream], |seq| {
             seq.submit(0, |enq| body.enqueue(enq))
         })?;
-        self.entries.push(Entry { key, graph });
+        if self.entries.len() >= self.capacity {
+            // A bound, not a policy: the oldest graph goes (it is the least likely to be the next unit's).
+            let oldest = self
+                .order
+                .pop_front(&mut self.entries, |e| &mut e.link)
+                .expect("full cache must have a front entry");
+            let old = self
+                .entries
+                .remove(oldest)
+                .expect("front entry must exist in slab");
+            let removed = self.index.remove(&old.key);
+            debug_assert_eq!(removed, Some(oldest));
+            self.stale.push(old.graph);
+        }
+        let slot = self.entries.insert(Entry {
+            key,
+            graph,
+            link: ListLink::new(),
+        });
+        let pushed = self
+            .order
+            .push_back(&mut self.entries, slot, |e| &mut e.link);
+        debug_assert!(pushed, "newly inserted slab slot must push to order list");
+        let prev = self.index.insert(key, slot);
+        debug_assert!(prev.is_none(), "miss key must not already be indexed");
         self.stats.records += 1;
         Ok(Ran::Recorded)
     }
@@ -205,15 +238,27 @@ impl<G: Gpu, K: Copy + Eq> GraphCache<G, K> {
         self.run(gpu, stream, key, body)
     }
 
-    /// Moves the graphs whose key `keep` refuses to the stale list (an old shape, a released prepare).
+    /// Moves the graphs whose key `keep` refuses to the stale list (an old shape, a released prepare) in a single `O(n)`
+    /// pass without allocating a scratch buffer (and without growing `stale` while `stale() + dropped <= capacity`).
     pub fn retain(&mut self, keep: impl Fn(&K) -> bool) {
-        let mut i = 0;
-        while i < self.entries.len() {
-            if keep(&self.entries[i].key) {
-                i += 1;
-            } else {
-                self.stale.push(self.entries.remove(i).graph);
+        let mut cursor = self.order.front();
+        while let Some(slot) = cursor {
+            let (next, key) = {
+                let entry = &self.entries[slot];
+                (entry.link.next(), entry.key)
+            };
+            if !keep(&key) {
+                let unlinked = self.order.unlink(&mut self.entries, slot, |e| &mut e.link);
+                debug_assert!(unlinked, "slot walked from order list must unlink");
+                let removed = self.index.remove(&key);
+                debug_assert_eq!(removed, Some(slot));
+                let old = self
+                    .entries
+                    .remove(slot)
+                    .expect("slot walked from order list must exist in slab");
+                self.stale.push(old.graph);
             }
+            cursor = next;
         }
     }
 
@@ -906,13 +951,16 @@ impl Sightings {
 ///   arguments it holds.
 /// - **A second concurrent user of a key** finds the instance taken and does not wait or spin: it takes another free
 ///   instance of the key, or records one of its own and pools it for the next. The instances of a key settle at the peak
-///   number of workers that ran it at once, and a run after warm-up allocates nothing.
+///   number of workers that ran it at once, up to its home set's size (at most 8 per associative set, `4..=7` for smaller
+///   sets at uneven capacities above 8, or `capacity` when `capacity <= 8`), and a run after warm-up allocates nothing.
 /// - **A changed shape** (the body under a known key no longer matches the recording's fingerprint) runs for real and
 ///   records again, in place when the driver can update the executable.
-/// - **Capacity counts instances**, not keys. A full table evicts the least recently used free instance (Java's
-///   `MAX_CAPTURES` is least recently used too). If every instance is in use, the unit runs directly: nothing is recorded
-///   to be thrown away. Dropping an instance is safe whatever its launches are doing: the driver frees an executable once
-///   they end.
+/// - **Capacity counts instances**, not keys. The pool is set-associative with at most 8 slots per set (one set covering
+///   the full capacity when `capacity <= 8`, giving exact global LRU; balanced sets of `4..=8` slots for larger
+///   capacities so lookup, reservation, and eviction stay `O(1)`): a full set evicts its least recently used free
+///   instance (Java's `MAX_CAPTURES` is least recently used too). If every instance in the key's set is in use, the unit
+///   runs directly: nothing is recorded to be thrown away. Dropping an instance is safe whatever its launches are doing:
+///   the driver frees an executable once they end.
 /// - **A capture that fails** (the work still ran, for real) is not an error: the unit is [`Ran::Direct`], the failure is
 ///   counted ([`GraphStats::failed_records`]), and the key is recorded again at its next sighting. So is a failure to
 ///   instantiate the recorded graph (out of memory included). A re-record that fails the same way is [`Ran::Direct`] too
@@ -1602,6 +1650,152 @@ mod tests {
         }
         assert_eq!(cache.len(), 4);
         assert_eq!(cache.stale(), 5);
+    }
+
+    #[test]
+    fn many_entries_lookup_fifo_eviction_and_retain_preserve_order_without_leaks() {
+        const CAP: usize = 64;
+        let (gpu, mut stream, kernel) = rig();
+        let mut cache = GraphCache::<FakeGpu, u64>::with_capacity(CAP);
+        let initial_slab_cap = cache.entries.capacity();
+        let mut body = Steps {
+            kernel: &kernel,
+            launches: 1,
+            value: 0,
+        };
+
+        // Fill to capacity.
+        for k in 0..CAP as u64 {
+            assert_eq!(
+                cache.run(&gpu, &mut stream, k, &mut body).unwrap(),
+                Ran::Recorded
+            );
+        }
+        assert_eq!(cache.len(), CAP);
+        assert_eq!(cache.stale(), 0);
+
+        // Warm hits replay without evicting or changing FIFO order.
+        for k in (0..CAP as u64).rev() {
+            assert!(cache.contains(&k));
+            assert_eq!(
+                cache.run(&gpu, &mut stream, k, &mut body).unwrap(),
+                Ran::Replayed
+            );
+        }
+
+        // Insert another CAP keys: keys 0..CAP are evicted in FIFO order.
+        for k in (CAP as u64)..(2 * CAP as u64) {
+            assert_eq!(
+                cache.run(&gpu, &mut stream, k, &mut body).unwrap(),
+                Ran::Recorded
+            );
+        }
+        assert_eq!(cache.len(), CAP);
+        assert_eq!(cache.stale(), CAP);
+        assert_eq!(cache.free_stale(), CAP);
+        for k in 0..CAP as u64 {
+            assert!(!cache.contains(&k), "oldest key {k} should be evicted");
+        }
+        for k in (CAP as u64)..(2 * CAP as u64) {
+            assert!(cache.contains(&k), "recent key {k} should remain");
+        }
+
+        // Retain a sparse subset (removes head, interior, and tail entries in one pass).
+        cache.retain(|&k| k % 4 == 1);
+        let kept: Vec<u64> = ((CAP as u64)..(2 * CAP as u64))
+            .filter(|k| k % 4 == 1)
+            .collect();
+        assert_eq!(cache.len(), kept.len());
+        assert_eq!(cache.stale(), CAP - kept.len());
+        assert_eq!(cache.free_stale(), CAP - kept.len());
+        for &k in &kept {
+            assert!(cache.contains(&k));
+            assert_eq!(
+                cache.run(&gpu, &mut stream, k, &mut body).unwrap(),
+                Ran::Replayed
+            );
+        }
+
+        // Fill back to CAP and insert 3 more keys: the 3 oldest surviving `kept` keys must evict first.
+        let fill_start = 1_000u64;
+        let to_fill = CAP - kept.len();
+        for offset in 0..(to_fill + 3) as u64 {
+            assert_eq!(
+                cache
+                    .run(&gpu, &mut stream, fill_start + offset, &mut body)
+                    .unwrap(),
+                Ran::Recorded
+            );
+        }
+        assert_eq!(cache.len(), CAP);
+        assert_eq!(cache.stale(), 3);
+        assert_eq!(cache.free_stale(), 3);
+        for &k in &kept[..3] {
+            assert!(!cache.contains(&k), "oldest retained key {k} should evict");
+        }
+        for &k in &kept[3..] {
+            assert!(cache.contains(&k), "newer retained key {k} should stay");
+        }
+        assert_eq!(
+            cache.entries.capacity(),
+            initial_slab_cap,
+            "slab reuses freed slots without reallocating"
+        );
+        assert_eq!(cache.index.len(), cache.len());
+        assert_eq!(cache.order.len(), cache.len());
+    }
+
+    #[test]
+    fn failed_record_on_full_cache_preserves_existing_entries() {
+        let (gpu, mut stream, kernel) = rig();
+        let mut cache = GraphCache::<FakeGpu, u64>::with_capacity(2);
+        let mut body = Steps {
+            kernel: &kernel,
+            launches: 1,
+            value: 0,
+        };
+        cache.run(&gpu, &mut stream, 1, &mut body).unwrap();
+        cache.run(&gpu, &mut stream, 2, &mut body).unwrap();
+        gpu.fail_next_recording();
+        assert!(cache.run(&gpu, &mut stream, 3, &mut body).is_err());
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.stale(), 0);
+        assert!(cache.contains(&1) && cache.contains(&2) && !cache.contains(&3));
+    }
+
+    #[test]
+    fn retain_panic_leaves_cache_consistent() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let (gpu, mut stream, kernel) = rig();
+        let mut cache = GraphCache::<FakeGpu, u64>::with_capacity(8);
+        let mut body = Steps {
+            kernel: &kernel,
+            launches: 1,
+            value: 0,
+        };
+        for k in 0..6u64 {
+            cache.run(&gpu, &mut stream, k, &mut body).unwrap();
+        }
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            cache.retain(|&k| {
+                assert!(k != 3, "stop mid-pass");
+                k % 2 == 0
+            });
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(cache.index.len(), cache.len());
+        assert_eq!(cache.order.len(), cache.len());
+        // Keys 0, 2 were kept; key 1 was removed to stale; keys 3, 4, 5 were untouched before the panic.
+        assert!(!cache.contains(&1));
+        for k in [0, 2, 3, 4, 5] {
+            assert!(cache.contains(&k));
+            assert_eq!(
+                cache.run(&gpu, &mut stream, k, &mut body).unwrap(),
+                Ran::Replayed
+            );
+        }
+        assert_eq!(cache.free_stale(), 1);
     }
 }
 

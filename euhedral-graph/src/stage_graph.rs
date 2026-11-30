@@ -972,6 +972,9 @@ struct Core<Q, L: DeviceQueue + ?Sized> {
     seeds: AtomicU64,
     /// Finished frames, for the next stages, arrivals and boundaries (of any run of the graph).
     frames: Pool<Box<GraphFrame<Q, L>>>,
+    /// Structural counter for unit tests verifying per-stage external-edge traversal complexity.
+    #[cfg(test)]
+    ext_visits: AtomicUsize,
 }
 
 /// The id hash of a graph's unordered frames (their routing hash is randomized per frame).
@@ -1279,6 +1282,8 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
                 refused_foreign: AtomicU64::new(0),
                 seeds: AtomicU64::new(0),
                 frames: Pool::new(POOLED_FRAMES),
+                #[cfg(test)]
+                ext_visits: AtomicUsize::new(0),
             }),
             runs: Pool::new(POOLED_RUNS),
         }))
@@ -1434,6 +1439,9 @@ impl QuantumRef {
     }
 }
 
+/// Sentinel marking the end of a stage's intrusive external-edge list in [`ExtSlots`].
+const NO_EXT_SLOT: usize = usize::MAX;
+
 /// One external edge of a run: the record on the earlier quantum's stack, the pin it holds, and the markers it
 /// brought. Pooled with its run.
 struct ExtSlot {
@@ -1444,6 +1452,8 @@ struct ExtSlot {
     to_stage: StageId,
     from_stage: StageId,
     kind: EdgeKind,
+    /// Next slot index in `ExtSlots::active` targeting the same `to_stage`, or `NO_EXT_SLOT`.
+    next_for_stage: usize,
     /// The markers the earlier stage brought; written by the thread that satisfied the edge, read by the stage the
     /// edge leads to once it has arrived.
     markers: Owned<Vec<Marker>>,
@@ -1470,6 +1480,7 @@ impl ExtSlot {
             to_stage: StageId(0),
             from_stage: StageId(0),
             kind: EdgeKind::Submission,
+            next_for_stage: NO_EXT_SLOT,
             markers: Owned::new(Vec::new()),
             pin: Owned::new(None),
             target: Owned::new(None),
@@ -1478,11 +1489,23 @@ impl ExtSlot {
     }
 }
 
-/// The slots of a run's external edges: in use, and spare for the next quantum.
-#[derive(Default)]
+/// The slots of a run's external edges: in use, spare for the next quantum, and per-stage intrusive
+/// singly-linked lists (`(head, tail)` indices into `active`, `NO_EXT_SLOT` when empty) so each
+/// stage visits only its own external edges.
 struct ExtSlots {
     active: Vec<Arc<ExtSlot>>,
     spare: Vec<Arc<ExtSlot>>,
+    stage_lists: Box<[(usize, usize)]>,
+}
+
+impl ExtSlots {
+    fn new(stages: usize) -> Self {
+        Self {
+            active: Vec::new(),
+            spare: Vec::new(),
+            stage_lists: vec![(NO_EXT_SLOT, NO_EXT_SLOT); stages].into_boxed_slice(),
+        }
+    }
 }
 
 struct StageRun {
@@ -1761,11 +1784,10 @@ struct Run<Q, L: DeviceQueue + ?Sized> {
 impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
     fn new(core: Arc<Core<Q, L>>, home: Weak<Producer<Arc<Run<Q, L>>, Multi>>) -> Arc<Self> {
         let home_lane = core.runtime.lanes.next_home();
-        let stages = (0..core.spec.stages.len())
-            .map(|_| StageRun::new())
-            .collect();
+        let stage_count = core.spec.stages.len();
+        let stages = (0..stage_count).map(|_| StageRun::new()).collect();
         let runtime = &core.runtime;
-        let retry_wakes = (0..core.spec.stages.len())
+        let retry_wakes = (0..stage_count)
             .map(|_| {
                 Arc::new(RetryWake::new(
                     runtime.lanes.clone(),
@@ -1793,7 +1815,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
             abandoned_on_lanes: Owned::new(false),
             retire_lane: Owned::new(None),
             joined_values: Owned::new(Vec::new()),
-            ext: Owned::new(ExtSlots::default()),
+            ext: Owned::new(ExtSlots::new(stage_count)),
         })
     }
 
@@ -1843,6 +1865,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
             self.kill.write(|k| *k = None);
             self.ext.write(|ext| {
                 while let Some(slot) = ext.active.pop() {
+                    ext.stage_lists[slot.to_stage.0] = (NO_EXT_SLOT, NO_EXT_SLOT);
                     slot.markers.write(Vec::clear);
                     slot.pin.write(|pin| *pin = None);
                     slot.target.write(|target| *target = None);
@@ -1882,15 +1905,28 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
             // only owner of `ext` and its slots.
             unsafe {
                 self.ext.write(|ext| {
+                    let index = ext.active.len();
                     let mut slot = ext.spare.pop().unwrap_or_else(|| Arc::new(ExtSlot::new()));
                     {
                         let fresh = Arc::get_mut(&mut slot).expect("a spare slot is alone");
-                        fresh.index = ext.active.len();
+                        fresh.index = index;
                         fresh.to_stage = to_stage;
                         fresh.from_stage = from_stage;
                         fresh.kind = kind;
+                        fresh.next_for_stage = NO_EXT_SLOT;
                     }
                     slot.pin.write(|pin| *pin = Some(from));
+                    let (head, tail) = &mut ext.stage_lists[to_stage.0];
+                    let prev_tail = *tail;
+                    if prev_tail == NO_EXT_SLOT {
+                        *head = index;
+                    }
+                    *tail = index;
+                    if prev_tail != NO_EXT_SLOT {
+                        Arc::get_mut(&mut ext.active[prev_tail])
+                            .expect("a staged slot is alone")
+                            .next_for_stage = index;
+                    }
                     ext.active.push(slot);
                 });
             }
@@ -1906,6 +1942,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
             let pin = unsafe {
                 self.ext.write(|ext| {
                     ext.active.pop().map(|slot| {
+                        ext.stage_lists[slot.to_stage.0] = (NO_EXT_SLOT, NO_EXT_SLOT);
                         let pin = slot.pin.write(Option::take);
                         ext.spare.push(slot);
                         pin
@@ -2223,14 +2260,20 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
                 });
             }
             self.ext.read(|ext| {
-                for slot in &ext.active {
-                    if slot.to_stage == stage && slot.kind == EdgeKind::Submission {
+                let mut cursor = ext.stage_lists[index].0;
+                while cursor != NO_EXT_SLOT {
+                    let slot = &ext.active[cursor];
+                    debug_assert_eq!(slot.to_stage, stage);
+                    #[cfg(test)]
+                    self.core.ext_visits.fetch_add(1, Ordering::Relaxed);
+                    if slot.kind == EdgeKind::Submission {
                         slot.markers.read(|markers| {
                             for &marker in markers {
                                 merge(inputs, marker);
                             }
                         });
                     }
+                    cursor = slot.next_for_stage;
                 }
             });
             lane
@@ -2708,17 +2751,16 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
     fn release_pins(&self, stage: StageId, marker: Option<Marker>) {
         // SAFETY: the slots do not change while the quantum runs, and a pin is taken by the stage it serves (once:
         // it submits or fails once) or by the quiesce, after every stage is done.
-        let count = unsafe { self.ext.read(|ext| ext.active.len()) };
-        for index in 0..count {
+        let mut cursor = unsafe { self.ext.read(|ext| ext.stage_lists[stage.0].0) };
+        while cursor != NO_EXT_SLOT {
             // SAFETY: as above.
-            let pin = unsafe {
+            let (pin, next) = unsafe {
                 self.ext.read(|ext| {
-                    let slot = &ext.active[index];
-                    if slot.to_stage == stage {
-                        slot.pin.write(Option::take)
-                    } else {
-                        None
-                    }
+                    let slot = &ext.active[cursor];
+                    debug_assert_eq!(slot.to_stage, stage);
+                    #[cfg(test)]
+                    self.core.ext_visits.fetch_add(1, Ordering::Relaxed);
+                    (slot.pin.write(Option::take), slot.next_for_stage)
                 })
             };
             if let Some(pin) = pin {
@@ -2727,6 +2769,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
                 }
                 drop(pin);
             }
+            cursor = next;
         }
     }
 
@@ -10970,5 +11013,133 @@ mod tests {
         assert_eq!(up_failed.live(), 0);
         assert_eq!(down_killed.live(), 0);
         assert_eq!(down_failed.live(), 0);
+    }
+
+    #[test]
+    fn external_edges_on_many_stages_visit_only_each_stages_own_edges() {
+        const STAGES: usize = 32;
+        let h = Harness::fixed(2, |stage| stage % 2);
+        let stage_defs: Vec<(Option<u64>, &[u16], Act)> = (0..STAGES)
+            .map(|_| (None, &[0u16, 1][..], Act::Submit))
+            .collect();
+        let graph = h.graph(&stage_defs, &[]);
+
+        // Quantum 1 runs with no external edges.
+        let q1 = graph.start(1, alive(), Vec::new()).unwrap();
+        h.pump();
+        assert_eq!(graph.core.ext_visits.load(Ordering::Relaxed), 0);
+
+        // Exercise rollback of `stage_lists` when a later edge in `start` has an unknown stage.
+        let bad = graph.start(
+            99,
+            alive(),
+            [
+                ExternalEdge {
+                    from: q1.clone(),
+                    from_stage: StageId(0),
+                    to_stage: StageId(1),
+                    kind: EdgeKind::Submission,
+                },
+                ExternalEdge {
+                    from: q1.clone(),
+                    from_stage: StageId(0),
+                    to_stage: StageId(STAGES),
+                    kind: EdgeKind::Submission,
+                },
+            ],
+        );
+        assert!(matches!(
+            bad,
+            Err(StartError {
+                quantum: 99,
+                error: GraphError::UnknownStage(StageId(STAGES)),
+            })
+        ));
+
+        // Quantum 2 attaches 1 submission edge per stage (from the opposite lane's stage in q1)
+        // plus a second submission edge on the first 8 stages (total E = 40 across 32 stages).
+        let mut edges = Vec::with_capacity(STAGES + 8);
+        for s in 0..STAGES {
+            let from_stage = StageId((s + 1) % STAGES);
+            edges.push(ExternalEdge {
+                from: q1.clone(),
+                from_stage,
+                to_stage: StageId(s),
+                kind: EdgeKind::Submission,
+            });
+        }
+        for s in 0..8 {
+            edges.push(ExternalEdge {
+                from: q1.clone(),
+                from_stage: StageId(s),
+                to_stage: StageId(s),
+                kind: EdgeKind::Submission,
+            });
+        }
+        let edge_count = edges.len();
+        let q2 = graph.start(2, alive(), edges).unwrap();
+        drop(q1);
+        h.pump();
+        h.finish_lanes();
+        h.pump();
+
+        // Every stage of q2 ran with the cross-lane marker from its external edge.
+        for s in 0..STAGES {
+            let (lane, waits) = h
+                .ran_with(2, s)
+                .unwrap_or_else(|| panic!("stage {s} of quantum 2 must have run"));
+            let expected_lane = (s % 2) as u16;
+            let other_lane = ((s + 1) % 2) as u16;
+            assert_eq!(lane, Some(expected_lane));
+            assert!(
+                waits.iter().any(|&(l, _)| l == other_lane),
+                "stage {s} must wait on its cross-lane external edge from lane {other_lane}, got {waits:?}"
+            );
+        }
+        assert_eq!(h.retired(1), [QuantumOutcome::Completed]);
+        // Exact per-stage traversal: `run_stage` + `release_pins` visit each active edge once each
+        // (`2 * E` total, not `2 * STAGES * E`).
+        assert_eq!(
+            graph.core.ext_visits.load(Ordering::Relaxed),
+            2 * edge_count,
+            "each external edge must be visited once in run_stage and once in release_pins"
+        );
+
+        // Reuse the pooled run on quantum 3 with only 2 external edges to verify `unbind` cleared
+        // all per-stage list heads cleanly.
+        let before_q3 = graph.core.ext_visits.load(Ordering::Relaxed);
+        let q3 = graph
+            .start(
+                3,
+                alive(),
+                [
+                    ExternalEdge {
+                        from: q2.clone(),
+                        from_stage: StageId(1),
+                        to_stage: StageId(0),
+                        kind: EdgeKind::Submission,
+                    },
+                    ExternalEdge {
+                        from: q2.clone(),
+                        from_stage: StageId(0),
+                        to_stage: StageId(1),
+                        kind: EdgeKind::Completion,
+                    },
+                ],
+            )
+            .unwrap();
+        drop(q2);
+        drop(q3);
+        h.pump();
+        h.finish_lanes();
+        h.pump();
+        assert_eq!(h.retired(2), [QuantumOutcome::Completed]);
+        assert_eq!(h.retired(3), [QuantumOutcome::Completed]);
+        assert_eq!(graph.live(), 0);
+        assert_eq!(
+            graph.core.ext_visits.load(Ordering::Relaxed) - before_q3,
+            4,
+            "reused run must visit only quantum 3's 2 external edges (twice each)"
+        );
     }
 }

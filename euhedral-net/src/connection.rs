@@ -215,6 +215,106 @@ pub(crate) enum Event {
     StreamEnd { seq: u64, clean: bool },
 }
 
+/// Unparsed incoming bytes held by one connection, with a forward read cursor so consuming
+/// prefixes in [`Conn::parse_loop`] is amortized `O(1)` rather than shifting the tail on every
+/// parsed message or chunk.
+struct ReadBuf {
+    bytes: Vec<u8>,
+    /// Start of the unparsed suffix (`bytes[head..]`). Always `0` when empty.
+    head: usize,
+    /// Cumulative bytes shifted left by compaction (unit tests).
+    #[cfg(test)]
+    bytes_shifted: usize,
+    /// Number of compaction shifts performed (unit tests).
+    #[cfg(test)]
+    compactions: usize,
+}
+
+impl ReadBuf {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            head: 0,
+            #[cfg(test)]
+            bytes_shifted: 0,
+            #[cfg(test)]
+            compactions: 0,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.head == self.bytes.len()
+    }
+
+    fn len(&self) -> usize {
+        self.bytes.len() - self.head
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.bytes[self.head..]
+    }
+
+    /// Appends incoming bytes, compacting first when doing so avoids reallocating while keeping
+    /// compaction cost amortized `O(1)`.
+    fn extend_from_slice(&mut self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        let remaining = self.len();
+        if remaining == 0 {
+            self.bytes.clear();
+            self.head = 0;
+        } else if self.head > 0
+            && self.bytes.capacity() - self.bytes.len() < data.len()
+            && remaining.saturating_add(data.len()) <= self.bytes.capacity()
+            && self.head.saturating_mul(2) >= remaining
+        {
+            self.compact();
+        }
+        self.bytes.extend_from_slice(data);
+    }
+
+    /// Consumes `used` leading bytes in `O(1)`, clearing without shifting when empty or
+    /// compacting once at least half of the backing buffer has been consumed.
+    fn advance(&mut self, used: usize) {
+        debug_assert!(used <= self.len());
+        self.head += used;
+        let remaining = self.bytes.len() - self.head;
+        if remaining == 0 {
+            self.bytes.clear();
+            self.head = 0;
+        } else if self.head >= remaining {
+            self.compact();
+        }
+    }
+
+    /// Shifts the unparsed suffix `bytes[head..]` to index `0` and resets `head`.
+    fn compact(&mut self) {
+        if self.head == 0 {
+            return;
+        }
+        let remaining = self.bytes.len() - self.head;
+        if remaining == 0 {
+            self.bytes.clear();
+        } else {
+            self.bytes.copy_within(self.head.., 0);
+            self.bytes.truncate(remaining);
+            #[cfg(test)]
+            {
+                self.bytes_shifted += remaining;
+                self.compactions += 1;
+            }
+        }
+        self.head = 0;
+    }
+
+    /// Releases the backing allocation and resets the read cursor.
+    fn reset(&mut self) {
+        self.bytes = Vec::new();
+        self.head = 0;
+    }
+}
+
 /// The plain state of a connection.
 struct ConnState {
     /// The socket, until the connection is finished.
@@ -227,7 +327,7 @@ struct ConnState {
     cancelled_seq: Option<u64>,
     parser: RequestParser,
     /// Bytes received and not yet parsed.
-    buf: Vec<u8>,
+    buf: ReadBuf,
     /// The buffer of the `recv`, while none is in flight.
     spare: Option<Vec<u8>>,
     phase: Phase,
@@ -308,7 +408,7 @@ impl Conn {
                 on_cancel: None,
                 cancelled_seq: None,
                 parser,
-                buf: Vec::new(),
+                buf: ReadBuf::new(),
                 spare: None,
                 phase: Phase::Reading,
                 recv: None,
@@ -471,7 +571,7 @@ impl Conn {
     /// are needed.
     fn parse_loop(self: &Arc<Self>, st: &mut ConnState) {
         loop {
-            let fed = st.parser.feed(&st.buf);
+            let fed = st.parser.feed(st.buf.as_slice());
             let (used, progress) = match fed {
                 Ok(fed) => fed,
                 Err(error) => {
@@ -479,7 +579,7 @@ impl Conn {
                     return;
                 }
             };
-            st.buf.drain(..used);
+            st.buf.advance(used);
             match progress {
                 Progress::NeedMore => {
                     let limit = self.reading_limit(st);
@@ -1129,7 +1229,7 @@ impl Conn {
         }
         st.stream = None;
         st.on_cancel = None;
-        st.buf = Vec::new();
+        st.buf.reset();
         st.spare = None;
         st.out_spare = None;
         // Not told to the server while a `Responder` is still to come through this order: the stop of the
@@ -1443,5 +1543,158 @@ fn stream_error(error: Error) -> StreamError {
         StreamError::Closed
     } else {
         StreamError::Io(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse::Limits;
+
+    fn pipelined_wire(count: usize) -> Vec<u8> {
+        let mut wire = Vec::new();
+        for i in 0..count {
+            if i % 3 == 0 {
+                let body = format!("payload-{i:04}");
+                wire.extend_from_slice(
+                    format!(
+                        "POST /item/{i} HTTP/1.1\r\nHost: example\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            } else {
+                wire.extend_from_slice(
+                    format!("GET /item/{i} HTTP/1.1\r\nHost: example\r\n\r\n").as_bytes(),
+                );
+            }
+        }
+        wire
+    }
+
+    fn drain_ready_requests(parser: &mut RequestParser, buf: &mut ReadBuf, out: &mut Vec<Request>) {
+        while !buf.is_empty() {
+            let (used, progress) = parser.feed(buf.as_slice()).expect("valid request");
+            buf.advance(used);
+            match progress {
+                Progress::NeedMore => break,
+                Progress::HeadComplete { .. } => {}
+                Progress::Complete(request) => out.push(request),
+            }
+        }
+    }
+
+    #[test]
+    fn read_buf_pipelined_parsing_shifts_linearly_and_yields_all_requests() {
+        let count = 500;
+        let wire = pipelined_wire(count);
+        let mut buf = ReadBuf::new();
+        buf.extend_from_slice(&wire);
+
+        let mut parser = RequestParser::new(Limits::default());
+        let mut parsed = Vec::with_capacity(count);
+        drain_ready_requests(&mut parser, &mut buf, &mut parsed);
+
+        assert_eq!(parsed.len(), count);
+        for (i, req) in parsed.iter().enumerate() {
+            assert_eq!(req.target, format!("/item/{i}"));
+            if i % 3 == 0 {
+                assert_eq!(req.method, Method::Post);
+                assert_eq!(req.body, format!("payload-{i:04}").as_bytes());
+            } else {
+                assert_eq!(req.method, Method::Get);
+                assert!(req.body.is_empty());
+            }
+        }
+        assert!(buf.is_empty());
+        assert_eq!(buf.head, 0);
+        assert!(buf.bytes.is_empty());
+        // Halving compaction moves strictly fewer bytes than the input length, unlike per-message
+        // prefix draining which moves quadratic bytes across the tail.
+        assert!(
+            buf.bytes_shifted <= wire.len(),
+            "expected linear byte shifts <= {}, got {}",
+            wire.len(),
+            buf.bytes_shifted
+        );
+        assert!(
+            buf.compactions <= 12,
+            "expected logarithmic compaction count <= 12, got {}",
+            buf.compactions
+        );
+    }
+
+    #[test]
+    fn read_buf_incremental_reads_match_across_chunk_sizes_with_amortized_linear_shifts() {
+        let count = 200;
+        let wire = pipelined_wire(count);
+        let expected_targets: Vec<String> = (0..count).map(|i| format!("/item/{i}")).collect();
+
+        for chunk_size in [1usize, 7, 37, 256, wire.len()] {
+            let mut buf = ReadBuf::new();
+            let mut parser = RequestParser::new(Limits::default());
+            let mut parsed = Vec::with_capacity(count);
+            for chunk in wire.chunks(chunk_size) {
+                buf.extend_from_slice(chunk);
+                drain_ready_requests(&mut parser, &mut buf, &mut parsed);
+            }
+            let targets: Vec<String> = parsed.into_iter().map(|r| r.target).collect();
+            assert_eq!(targets, expected_targets, "chunk_size={chunk_size}");
+            assert!(buf.is_empty());
+            assert_eq!(buf.head, 0);
+            assert!(
+                buf.bytes_shifted <= wire.len() * 2,
+                "chunk_size={chunk_size}: bytes_shifted={} exceeded 2x wire len {}",
+                buf.bytes_shifted,
+                wire.len()
+            );
+        }
+    }
+
+    #[test]
+    fn read_buf_extend_compacts_before_reallocating_when_capacity_suffices() {
+        let mut buf = ReadBuf::new();
+        buf.bytes.reserve_exact(256);
+        let initial_cap = buf.bytes.capacity();
+        let initial_ptr = buf.bytes.as_ptr();
+
+        // Seed 160 bytes, consume 70 (head=70 < remaining=90, so advance does not compact yet).
+        buf.extend_from_slice(&[b'a'; 160]);
+        buf.advance(70);
+        assert_eq!(buf.head, 70);
+        assert_eq!(buf.len(), 90);
+        assert_eq!(buf.compactions, 0);
+
+        // Appending 110 bytes exceeds `cap - bytes.len()` (96 < 110), fits in `cap` (90 + 110 <= 256),
+        // and `head * 2 >= remaining` (140 >= 90), so extend compacts in place without reallocating.
+        buf.extend_from_slice(&[b'b'; 110]);
+        assert_eq!(buf.head, 0);
+        assert_eq!(buf.len(), 200);
+        assert_eq!(buf.compactions, 1);
+        assert_eq!(buf.bytes_shifted, 90);
+        assert_eq!(buf.bytes.capacity(), initial_cap);
+        assert_eq!(buf.bytes.as_ptr(), initial_ptr);
+        assert_eq!(&buf.as_slice()[..90], &[b'a'; 90]);
+        assert_eq!(&buf.as_slice()[90..], &[b'b'; 110]);
+    }
+
+    #[test]
+    fn read_buf_exact_consumption_and_reset_avoid_shifting() {
+        let mut buf = ReadBuf::new();
+        buf.extend_from_slice(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+        let len = buf.len();
+        buf.advance(len);
+        assert!(buf.is_empty());
+        assert_eq!(buf.head, 0);
+        assert_eq!(buf.bytes_shifted, 0);
+        assert_eq!(buf.compactions, 0);
+
+        buf.extend_from_slice(b"leftover bytes");
+        buf.advance(4);
+        assert_eq!(buf.as_slice(), b"over bytes");
+        buf.reset();
+        assert!(buf.is_empty());
+        assert_eq!(buf.head, 0);
+        assert_eq!(buf.bytes.capacity(), 0);
     }
 }
