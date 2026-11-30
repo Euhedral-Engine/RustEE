@@ -289,6 +289,8 @@ mod tests {
                 );
                 last = chunk.slots.len();
                 taken += 1;
+            } else if cfg!(miri) {
+                thread::yield_now();
             }
         }
         freeing.join().unwrap();

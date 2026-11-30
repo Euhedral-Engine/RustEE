@@ -28,7 +28,39 @@
   "crate": "euhedral-data-structures",
   "seeds": 1,
   "commands": [
-   "cargo miri test -p euhedral-data-structures --lib -- collections:: queues::core::tests::sp_fill queues::core::tests::mp_fill queues::core::tests::vec_prefix_drain"
+   "cargo miri test -p euhedral-data-structures --lib -- collections:: queues::core::tests::"
+  ]
+ },
+ {
+  "name": "data-structures: queues, single-threaded",
+  "crate": "euhedral-data-structures",
+  "seeds": 1,
+  "commands": [
+   "cargo miri test -p euhedral-data-structures --lib -- queues::chunk::tests:: --skip queues::chunk::tests::one_thread_frees_while_another_allocates_and_every_chunk_is_used_once",
+   "cargo miri test -p euhedral-data-structures --test spsc_queue -- --skip a_producer_thread_and_a_consumer_thread_keep_order --skip a_pooled_queue_keeps_order_under_concurrent_reuse --skip heap_data_written_before_offer_is_visible_after_poll --skip a_bounded_queue_carries_every_element_between_threads",
+   "cargo miri test -p euhedral-data-structures --test mpsc_queue -- --skip many_producers_deliver_every_item_once_and_in_per_producer_order --skip heavy_resizing_with_the_smallest_chunks_loses_nothing --skip concurrent_bulk_fills_keep_every_item_and_each_producers_order --skip offers_and_fills_from_different_producers_mix_safely --skip a_bounded_queue_carries_every_item_from_many_producers --skip heap_data_written_before_offer_is_visible_to_drain_and_poll --skip dropping_a_queue_with_in_flight_producers_drops_each_remaining_item_once",
+   "cargo miri test -p euhedral-data-structures --test multi_consumer_queues -- --skip a_failed_lock_attempt_does_not_release_the_active_consumers_lock --skip many_consumers_neither_lose_nor_duplicate_elements --skip consumers_that_drain_in_batches_neither_lose_nor_duplicate_elements --skip spmc_one_producer_feeds_many_consumers_in_order_per_consumer --skip mpmc_many_producers_and_many_consumers_deliver_everything_once",
+   "cargo miri test -p euhedral-data-structures --test queue_transfer -- --skip a_relay_between_two_queues_loses_and_duplicates_nothing_under_load",
+   "cargo miri test -p euhedral-data-structures --test queue_model --"
+  ]
+ },
+ {
+  "name": "data-structures: queues, threads (spsc and mpsc)",
+  "crate": "euhedral-data-structures",
+  "seeds": 16,
+  "commands": [
+   "cargo miri test -p euhedral-data-structures --lib -- --exact queues::chunk::tests::one_thread_frees_while_another_allocates_and_every_chunk_is_used_once",
+   "cargo miri test -p euhedral-data-structures --test spsc_queue -- --exact a_producer_thread_and_a_consumer_thread_keep_order a_pooled_queue_keeps_order_under_concurrent_reuse heap_data_written_before_offer_is_visible_after_poll a_bounded_queue_carries_every_element_between_threads",
+   "cargo miri test -p euhedral-data-structures --test mpsc_queue -- --exact many_producers_deliver_every_item_once_and_in_per_producer_order heavy_resizing_with_the_smallest_chunks_loses_nothing concurrent_bulk_fills_keep_every_item_and_each_producers_order offers_and_fills_from_different_producers_mix_safely a_bounded_queue_carries_every_item_from_many_producers heap_data_written_before_offer_is_visible_to_drain_and_poll dropping_a_queue_with_in_flight_producers_drops_each_remaining_item_once"
+  ]
+ },
+ {
+  "name": "data-structures: queues, threads (multi-consumer and transfer)",
+  "crate": "euhedral-data-structures",
+  "seeds": 16,
+  "commands": [
+   "cargo miri test -p euhedral-data-structures --test multi_consumer_queues -- --exact spmc::a_failed_lock_attempt_does_not_release_the_active_consumers_lock mpmc::a_failed_lock_attempt_does_not_release_the_active_consumers_lock spmc::many_consumers_neither_lose_nor_duplicate_elements mpmc::many_consumers_neither_lose_nor_duplicate_elements spmc::consumers_that_drain_in_batches_neither_lose_nor_duplicate_elements mpmc::consumers_that_drain_in_batches_neither_lose_nor_duplicate_elements spmc_one_producer_feeds_many_consumers_in_order_per_consumer mpmc_many_producers_and_many_consumers_deliver_everything_once",
+   "cargo miri test -p euhedral-data-structures --test queue_transfer -- --exact a_relay_between_two_queues_loses_and_duplicates_nothing_under_load"
   ]
  },
  {
@@ -119,7 +151,7 @@
   "seeds": 1,
   "commands": [
    "cargo miri test -p euhedral-graph --lib -- stage_graph::tests::subscriptions_before stage_graph::tests::external_pins stage_graph::tests::a_rebound_run stage_graph::tests::a_cancelled_quantum stage_graph::tests::a_failed_middle_stage stage_graph::tests::a_cpu_middle_stage stage_graph::tests::a_killed_quantum_waits_for_its_ordered stage_graph::tests::a_killed_quantum_waits_for_a_host stage_graph::tests::a_killed_head_lets stage_graph::tests::a_quantum_killed_once stage_graph::tests::a_quantum_killed_with_two stage_graph::tests::a_stage_that_submits_into",
-   "cargo miri test -p euhedral-graph --lib -- stage_graph::tests::a_later_quantum_on_another stage_graph::tests::an_edge_on_a_stage_that_never_runs stage_graph::tests::the_boundary_covers stage_graph::tests::an_external_completion_edge stage_graph::tests::a_later_quantums_stage_waits stage_graph::tests::an_earlier_quantum_retires",
+   "cargo miri test -p euhedral-graph --lib -- stage_graph::tests::a_later_quantum_on_another stage_graph::tests::an_edge_on_a_stage_that_never_runs stage_graph::tests::the_boundary_covers stage_graph::tests::an_external_completion_edge stage_graph::tests::a_later_quantums_stage_waits stage_graph::tests::an_earlier_quantum_retires stage_graph::tests::start_refuses_an_external_edge",
    "cargo miri test -p euhedral-graph --lib -- stage_graph::tests::a_quantum_joins stage_graph::tests::a_quantum_retires_on_a_lane stage_graph::tests::a_quantum_that_used_two_lanes stage_graph::tests::a_quantum_that_used_no_lane_at_quiesce stage_graph::tests::a_failed_lane_stage_beside stage_graph::tests::a_killed_lane_stage_beside stage_graph::tests::a_killed_quantum_that_used_only stage_graph::tests::a_device_failure stage_graph::tests::a_hook_runs stage_graph::tests::a_quantum_that_ran_nothing stage_graph::tests::a_refused_retirement",
    "cargo miri test -p euhedral-graph --lib -- stage_graph::tests::a_completion_edge_waits lanes::tests::a_fixed lanes::tests::a_reserved --skip lanes::tests::a_fixed_placement_is_a_function_of_the_stage_whichever_thread_asks"
   ]
@@ -191,6 +223,18 @@
   ]
  },
  {
+  "name": "gpu: single-threaded (3)",
+  "crate": "euhedral-gpu",
+  "seeds": 1,
+  "commands": [
+   "cargo miri test -p euhedral-gpu --test fake_streams -- --skip submitters_move_to_their_own_threads_and_stay_contiguous",
+   "cargo miri test -p euhedral-gpu --test fake_graph --",
+   "cargo miri test -p euhedral-gpu --test fake_lanes --",
+   "cargo miri test -p euhedral-gpu --test fake_tensor_map --",
+   "cargo miri test -p euhedral-gpu --test fake_reopen --"
+  ]
+ },
+ {
   "name": "gpu: threads (loom-modelled)",
   "crate": "euhedral-gpu",
   "seeds": 4,
@@ -205,6 +249,7 @@
   "seeds": 16,
   "commands": [
    "cargo miri test -p euhedral-gpu --test fake_shared_lane -- --exact many_parties_arming_at_once_each_see_exactly_their_own_retirement many_workers_submit_to_one_lane_and_every_marker_completes",
+   "cargo miri test -p euhedral-gpu --test fake_streams -- --exact submitters_move_to_their_own_threads_and_stay_contiguous",
    "cargo miri test -p euhedral-gpu --features fake --lib -- --exact handles::tests::a_take_never_misses_and_a_give_is_never_refused_while_a_handle_is_stocked_and_the_population_fits graph_cache::shared_tests::concurrent_age_out_of_one_unrecordable_key_counts_once graph_cache::shared_tests::concurrent_slot_zero_churn_and_failed_recordings_never_duplicate_or_lose_counts graph_cache::shared_tests::workers_running_one_key_at_once_each_get_their_own_instance_and_no_one_waits"
   ]
  },

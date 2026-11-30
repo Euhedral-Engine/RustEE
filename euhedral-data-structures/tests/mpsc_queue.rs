@@ -5,13 +5,16 @@
 )]
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use std::collections::HashMap;
+use std::hint;
+#[cfg(not(miri))]
 use std::sync::mpsc;
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 /// Runs `body` on its own thread and fails the test if it does not finish, so a livelock fails fast
-/// instead of hanging the suite.
+/// instead of hanging the suite. Under Miri, runs inline so single-threaded tests stay single-threaded.
+#[cfg(not(miri))]
 fn within<R: Send + 'static>(seconds: u64, body: impl FnOnce() -> R + Send + 'static) -> R {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
@@ -22,8 +25,21 @@ fn within<R: Send + 'static>(seconds: u64, body: impl FnOnce() -> R + Send + 'st
         .expect("the operation did not finish: it is livelocked")
 }
 
+#[cfg(miri)]
+fn within<R: Send + 'static>(_seconds: u64, body: impl FnOnce() -> R + Send + 'static) -> R {
+    body()
+}
+
 fn deadline() -> Instant {
-    Instant::now() + Duration::from_secs(20)
+    Instant::now() + Duration::from_secs(if cfg!(miri) { 600 } else { 20 })
+}
+
+fn pause() {
+    if cfg!(miri) {
+        thread::yield_now();
+    } else {
+        hint::spin_loop();
+    }
 }
 
 /// Encodes which producer sent an item and its position in that producer's sequence.
@@ -50,14 +66,15 @@ fn assert_exactly_once_and_ordered(received: &[u64], producers: u64, per_produce
 
 #[test]
 fn a_single_thread_gets_fifo_order_across_chunk_rollovers() {
+    let count = if cfg!(miri) { 20 } else { 100 };
     let queue = MpscQueue::new(4);
     let (producer, mut consumer) = (queue.producer(), queue.consumer());
 
-    for value in 0..100 {
+    for value in 0..count {
         assert_eq!(producer.offer(value), Ok(()));
     }
-    assert_eq!(queue.size_long(), 100);
-    for value in 0..100 {
+    assert_eq!(queue.size_long(), count as u64);
+    for value in 0..count {
         assert_eq!(consumer.poll(), Some(value));
     }
     assert_eq!(consumer.poll(), None);
@@ -83,11 +100,12 @@ fn a_bounded_queue_holds_exactly_its_capacity() {
 
 #[test]
 fn a_bounded_queue_wraps_its_ring_many_times() {
+    let rounds = if cfg!(miri) { 20 } else { 300 };
     let queue = MpscQueue::bounded(3);
     let (producer, mut consumer) = (queue.producer(), queue.consumer());
     let (mut next_in, mut next_out) = (0, 0);
 
-    for _ in 0..300 {
+    for _ in 0..rounds {
         while producer.offer(next_in).is_ok() {
             next_in += 1;
         }
@@ -237,8 +255,12 @@ fn the_consumer_handle_can_move_to_another_thread() {
 
 #[test]
 fn many_producers_deliver_every_item_once_and_in_per_producer_order() {
-    let (producers, per_producer) = (8_u64, 20_000_u64);
-    let queue = MpscQueue::new(64);
+    let (producers, per_producer, chunk_size, drain_limit) = if cfg!(miri) {
+        (3_u64, 20_u64, 8, 16)
+    } else {
+        (8_u64, 20_000_u64, 64, 256)
+    };
+    let queue = MpscQueue::new(chunk_size);
     let mut consumer = queue.consumer();
     let start = Arc::new(Barrier::new(producers as usize + 1));
 
@@ -256,13 +278,13 @@ fn many_producers_deliver_every_item_once_and_in_per_producer_order() {
         start.wait();
         let limit = deadline();
         while (received.len() as u64) < producers * per_producer {
-            if consumer.drain(|v| received.push(v), 256) == 0 {
+            if consumer.drain(|v| received.push(v), drain_limit) == 0 {
                 assert!(
                     Instant::now() < limit,
                     "consumer timed out after {} items",
                     received.len()
                 );
-                std::hint::spin_loop();
+                pause();
             }
         }
     });
@@ -273,7 +295,11 @@ fn many_producers_deliver_every_item_once_and_in_per_producer_order() {
 
 #[test]
 fn heavy_resizing_with_the_smallest_chunks_loses_nothing() {
-    let (producers, per_producer) = (8_u64, 10_000_u64);
+    let (producers, per_producer) = if cfg!(miri) {
+        (3_u64, 16_u64)
+    } else {
+        (8_u64, 10_000_u64)
+    };
     let queue = MpscQueue::with_pool(2, 4);
     let mut consumer = queue.consumer();
     let mut received = Vec::new();
@@ -295,7 +321,7 @@ fn heavy_resizing_with_the_smallest_chunks_loses_nothing() {
                     "consumer timed out after {} items",
                     received.len()
                 );
-                std::hint::spin_loop();
+                pause();
             }
         }
     });
@@ -307,7 +333,11 @@ fn heavy_resizing_with_the_smallest_chunks_loses_nothing() {
 fn concurrent_bulk_fills_keep_every_item_and_each_producers_order() {
     // Upstream wrote fill items through the *current* tail chunk, not the one it had reserved from, so a
     // concurrent resize could send them to the wrong chunk.
-    let (producers, batches, batch_len) = (6_u64, 400_u64, 7_u64);
+    let (producers, batches, batch_len) = if cfg!(miri) {
+        (3_u64, 4_u64, 5_u64)
+    } else {
+        (6_u64, 400_u64, 7_u64)
+    };
     let per_producer = batches * batch_len;
     let queue = MpscQueue::with_pool(4, 4);
     let mut consumer = queue.consumer();
@@ -335,7 +365,7 @@ fn concurrent_bulk_fills_keep_every_item_and_each_producers_order() {
                     "consumer timed out after {} items",
                     received.len()
                 );
-                std::hint::spin_loop();
+                pause();
             }
         }
     });
@@ -345,7 +375,8 @@ fn concurrent_bulk_fills_keep_every_item_and_each_producers_order() {
 
 #[test]
 fn offers_and_fills_from_different_producers_mix_safely() {
-    let (per_producer, queue) = (30_000_u64, MpscQueue::new(8));
+    let per_producer = if cfg!(miri) { 24_u64 } else { 30_000_u64 };
+    let queue = MpscQueue::new(8);
     let mut consumer = queue.consumer();
     let mut received = Vec::new();
 
@@ -372,7 +403,7 @@ fn offers_and_fills_from_different_producers_mix_safely() {
         while (received.len() as u64) < 2 * per_producer {
             if consumer.drain(|v| received.push(v), 128) == 0 {
                 assert!(Instant::now() < limit, "consumer timed out");
-                std::hint::spin_loop();
+                pause();
             }
         }
     });
@@ -382,7 +413,11 @@ fn offers_and_fills_from_different_producers_mix_safely() {
 
 #[test]
 fn a_bounded_queue_carries_every_item_from_many_producers() {
-    let (producers, per_producer) = (4_u64, 15_000_u64);
+    let (producers, per_producer) = if cfg!(miri) {
+        (3_u64, 16_u64)
+    } else {
+        (4_u64, 15_000_u64)
+    };
     let queue = MpscQueue::bounded(8);
     let mut consumer = queue.consumer();
     let mut received = Vec::new();
@@ -400,7 +435,7 @@ fn a_bounded_queue_carries_every_item_from_many_producers() {
                             "producer {id} timed out at {sequence}"
                         );
                         pending = rejected;
-                        std::hint::spin_loop();
+                        pause();
                     }
                 }
             });
@@ -413,7 +448,7 @@ fn a_bounded_queue_carries_every_item_from_many_producers() {
                     "consumer timed out after {} items",
                     received.len()
                 );
-                std::hint::spin_loop();
+                pause();
             }
         }
     });
@@ -430,7 +465,11 @@ fn heap_data_written_before_offer_is_visible_to_drain_and_poll() {
         text: String,
     }
 
-    let (producers, per_producer) = (4_u64, 10_000_u64);
+    let (producers, per_producer, vec_len) = if cfg!(miri) {
+        (2_u64, 16_u64, 4)
+    } else {
+        (4_u64, 10_000_u64, 12)
+    };
     let queue = MpscQueue::new(8);
     let mut consumer = queue.consumer();
     let mut checked = 0_u64;
@@ -443,7 +482,7 @@ fn heap_data_written_before_offer_is_visible_to_drain_and_poll() {
                     let value = tag(id, n);
                     let payload = Payload {
                         id: value,
-                        data: vec![value; 12],
+                        data: vec![value; vec_len],
                         text: value.to_string(),
                     };
                     assert!(producer.offer(payload).is_ok());
@@ -472,7 +511,7 @@ fn heap_data_written_before_offer_is_visible_to_drain_and_poll() {
                     Instant::now() < limit,
                     "consumer timed out after {checked} items"
                 );
-                std::hint::spin_loop();
+                pause();
             }
         }
     });
@@ -487,15 +526,20 @@ fn dropping_a_queue_with_in_flight_producers_drops_each_remaining_item_once() {
         }
     }
 
+    let (producers, per_producer, polled) = if cfg!(miri) {
+        (3_u64, 12_u64, 10)
+    } else {
+        (4_u64, 250_u64, 300)
+    };
     let dropped = Arc::new(Mutex::new(Vec::new()));
     {
         let queue = MpscQueue::with_pool(4, 2);
         let mut consumer = queue.consumer();
         thread::scope(|scope| {
-            for id in 0..4_u64 {
+            for id in 0..producers {
                 let (producer, dropped) = (queue.producer(), Arc::clone(&dropped));
                 scope.spawn(move || {
-                    for n in 0..250 {
+                    for n in 0..per_producer {
                         assert!(
                             producer
                                 .offer(Tracked(id * 1000 + n, Arc::clone(&dropped)))
@@ -505,15 +549,15 @@ fn dropping_a_queue_with_in_flight_producers_drops_each_remaining_item_once() {
                 });
             }
         });
-        for _ in 0..300 {
+        for _ in 0..polled {
             consumer.poll();
         }
     }
 
     let mut ids = dropped.lock().unwrap().clone();
     ids.sort_unstable();
-    let mut expected: Vec<u64> = (0..4)
-        .flat_map(|id| (0..250).map(move |n| id * 1000 + n))
+    let mut expected: Vec<u64> = (0..producers)
+        .flat_map(|id| (0..per_producer).map(move |n| id * 1000 + n))
         .collect();
     expected.sort_unstable();
     assert_eq!(ids, expected);

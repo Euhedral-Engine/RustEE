@@ -807,13 +807,9 @@ impl Planner {
         self.source.clone()
     }
 
-    /// Adjusts the pending order count as the source takes an order from its queue/head or holds one back.
-    pub(crate) fn hold_count(&self, held: bool) {
-        if held {
-            self.orders_pending.fetch_add(1, Ordering::AcqRel);
-        } else {
-            self.orders_pending.fetch_sub(1, Ordering::AcqRel);
-        }
+    /// Records that one queued give-back order has been emitted as a frame.
+    pub(crate) fn order_emitted(&self) {
+        self.orders_pending.fetch_sub(1, Ordering::AcqRel);
     }
 
     /// Orders queued and not yet emitted as frames.
@@ -1284,13 +1280,12 @@ impl GiveBacks {
             let Some((handler, order)) = next else {
                 break;
             };
-            p.hold_count(false);
             let frame = Self::frame(handler.clone(), order.clone());
             if stop(&*frame) {
-                p.hold_count(true);
                 inside.held = Some((handler, order));
                 break;
             }
+            p.order_emitted();
             consumer(frame);
             n += 1;
         }
@@ -1386,10 +1381,11 @@ mod tests {
         let observed = Arc::new(AtomicU64::new(u64::MAX - 1));
         let drained = Arc::new(AtomicU64::new(0));
         {
-            let p_hook = p.clone();
+            let p_hook = Arc::downgrade(&p);
             let observed = observed.clone();
             let drained = drained.clone();
             let _ = p.after_order_offer.set(Arc::new(move || {
+                let p_hook = p_hook.upgrade().expect("planner alive during test hook");
                 let source = p_hook.give_backs();
                 let n = source.pull(&mut |_| {}, &mut |_| false, 1);
                 drained.store(n, Ordering::Release);
@@ -1408,5 +1404,43 @@ mod tests {
             "orders_pending must not underflow when drained right after offer"
         );
         assert_eq!(p.orders_pending(), 0);
+    }
+
+    #[test]
+    fn orders_pending_stays_unchanged_while_stop_refuses_frame() {
+        let p = Planner::new([LocationSpec {
+            kind: LocationKind::Device { ordinal: 0 },
+            capacity: 10 * GIB,
+            reserve: 0,
+        }]);
+        let dev = p.location(LocationKind::Device { ordinal: 0 }).unwrap();
+        let low = p.open_owner(
+            OwnerSpec::new("elastic", Priority(1), Scope::Epoch(1)).on_give_back(Arc::new(|_| {})),
+        );
+        let _held = p.elastic(low, dev, 0, 10 * GIB, "slots").unwrap();
+        let high = p.open_owner(OwnerSpec::new("high", Priority(100), Scope::Plan(1)));
+
+        assert!(matches!(
+            p.claim_or_reclaim(high, dev, GIB, "x"),
+            ClaimResult::Reclaiming(_)
+        ));
+        assert_eq!(p.orders_pending(), 1);
+
+        let mut seen_in_stop = None;
+        let pulled = p.give_backs().pull(
+            &mut |_| panic!("refused frame must not reach consumer"),
+            &mut |_| {
+                seen_in_stop = Some(p.orders_pending());
+                true
+            },
+            1,
+        );
+        assert_eq!(pulled, 0);
+        assert_eq!(
+            seen_in_stop,
+            Some(1),
+            "orders_pending must not decrement before stop accepts the frame"
+        );
+        assert_eq!(p.orders_pending(), 1);
     }
 }

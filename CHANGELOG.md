@@ -3,6 +3,83 @@
 Changes to the lattice's execution model, newest first. Each entry says what changed, why, how to use it, its exact
 semantics and the tests that pin it.
 
+## Miri shards for chunked queues and audited fake GPU tests (`euhedral-data-structures`, `euhedral-gpu`, CI) (2026-11-30)
+
+**What.** Added Miri shards in `scripts/ci/miri-shards.json` covering the unsafe chunked queue code in `euhedral-data-structures` (`chunk.rs`, `core.rs`, `queue.rs`, and the `spsc_queue`, `mpsc_queue`, `multi_consumer_queues`, `queue_transfer`, and `queue_model` integration suites, split into single-threaded `seeds: 1` and multi-threaded `seeds: 16` shards) and audited all eleven `euhedral-gpu/tests/fake_*.rs` integration suites, adding five that exercise `unsafe` library paths (`fake_streams`, `fake_graph`, `fake_lanes`, `fake_tensor_map`, and `fake_reopen`) to `gpu: single-threaded (3)` and `gpu: threads`. Scaled loop counts, capacities, and spin-loop yields under `cfg!(miri)` strictly inside test code, and updated `euhedral-gpu/tests/fake_graph.rs`'s test fixture to store host output buffers in `Box<[UnsafeCell<[u8; BYTES]>; 2]>` so recorded host pointers retain valid provenance across replays.
+
+**Why.** The lock-free chunked queue implementation (`Chunk`, `ChunkPool`, `Core`, `Queue`) carries substantial `unsafe` slot, pointer, and chunk-reclamation code that previously had Miri coverage only for `sp_fill`/`mp_fill`/`VecPrefixDrain` unit tests. Likewise, five `euhedral-gpu` fake-backend integration suites exercise `unsafe` paths in `Args` (including 64-byte-aligned `TensorMap` packing), `Poison`, `FakeGpu` host-copy pointers, `MarkerRing`, and `LaneSource` without yet running under Miri, and `fake_graph`'s test fixture previously invalidated its recorded host output pointer by taking `&mut` between replays.
+
+**How to use.** Nothing to do: CI automatically builds and runs the new and updated shards via `scripts/ci/miri_build.py` and `scripts/ci/affected.py` whenever `euhedral-data-structures`, `euhedral-gpu`, or their dependencies change.
+
+**Semantics.**
+- `euhedral-data-structures` shards cover 100% of `queues::core::tests::`, `queues::chunk::tests::`, `spsc_queue`, `mpsc_queue`, `multi_consumer_queues`, `queue_transfer`, and `queue_model` with zero overlap between single-threaded (`seeds: 1`) and multi-threaded (`seeds: 16`) shards.
+- Under `cfg!(miri)`, queue and fake GPU tests shrink element counts, seed ranges, and buffer sizes while still crossing chunk boundaries, pool reuse, ring wrap-around, and concurrent contention, and yield in busy-wait loops so Miri's scheduler makes immediate progress.
+- In `euhedral-gpu`, `fake_streams`, `fake_graph`, `fake_lanes`, `fake_tensor_map`, and `fake_reopen` join `fake_lane_graphs` and `fake_shared_lane` under Miri; `fake_device_attributes`, `fake_kernel_options`, `fake_pitched_copy`, and `fake_residency` remain outside Miri because they exercise only safe host-side wrapper logic.
+- No non-test library code was modified.
+
+**Tests.** Verified `scripts/ci/miri_build.py` (`name_problems`) and full partition coverage against `cargo test --list` for every modified and added shard (0 problems, 0 duplicates, 0 missing tests); `/usr/bin/python3 -m unittest discover -s scripts/ci -p 'test_*.py' -v`; `cargo fmt --all -- --check`; `cargo clippy -p euhedral-data-structures -p euhedral-gpu --all-targets -- -D warnings` (plus `--features cuda` for `euhedral-gpu`); `cargo test -p euhedral-data-structures`; `cargo test -p euhedral-gpu --features fake`; `cargo test -p euhedral-gpu --features cuda --no-run`; and `cargo test -p euhedral-core --test hot_fix_ratchet`.
+
+## Spread `Station` key-frame routing hashes per owner and harden pending-order emission (`euhedral-net`, `euhedral-memory`, `euhedral-gpu`, `euhedral-graph`, `euhedral-io`, CI) (2026-11-30)
+
+**What.** `Station`'s key frame (`euhedral-net/src/station.rs`) now derives its `id_hash` and starting `Station::seed` from its owner's allocation address via `euhedral_hashing::hasher_api::mix_with_zero_check`, and `euhedral-net` depends directly on `euhedral-hashing` (with regenerated `euhedral-net/BUILD.bazel`). In `euhedral-memory/src/planner.rs`, `GiveBacks::emit` now decrements `orders_pending` only after `stop` accepts a frame through a single `Planner::order_emitted` helper instead of decrementing and re-incrementing via `hold_count(bool)`, and `orders_pending_never_underflows_when_drained_immediately_after_offer` captures a weak `Planner` reference. Accompanying test, doc, and CI check cleanups cover `gitea.token` rejection in `scripts/ci/test_workflow_twins.py`, combined storage-resize and stale-padding reuse testing in `euhedral-gpu/src/args.rs`, doc comments in `euhedral-gpu/src/graph_cache.rs` and `euhedral-graph/src/stage_graph.rs`, Miri shard coverage for `stage_graph::tests::start_refuses_an_external_edge`, monotonic `HandLane::completed` updates and inline retired-quantum identity checks in `euhedral-graph` allocation tests, `TestPeer::expect_closed` parity in `euhedral-net/src/server.rs`, and test imports in `euhedral-io`.
+
+**Why.** `Station`'s `Key<T>` previously shared one fixed `id_hash` (`0x5747_4154_494F_4E00`) and a zero-initialized `seed`, so distinct listeners and connections collided on identical routing-hash sequences in lockstep. Decrementing `orders_pending` before `stop` ran also exposed a transient undercount while `stop` inspected a refused frame and multiplexed add/subtract behind a boolean flag.
+
+**How to use.** No API changes. `Station` key frames remain unordered frames pushed only from `request`, and `Planner::orders_pending` continues to report queued orders not yet emitted.
+
+**Semantics.**
+- Each `Station<T>` assigns its `Key<T>` (and any replacement created on `Key::drop`) a non-zero `id_hash = mix_with_zero_check(owner_addr)` and initializes `Station::seed` to that `id_hash`, so distinct stations advance through independent routing-hash sequences without constant-XOR lockstep.
+- `GiveBacks::emit` checks `stop(&*frame)` before calling `Planner::order_emitted()`, leaving `orders_pending` unchanged whenever `stop` refuses a frame.
+- `check_repo_safety_violations` in `scripts/ci/test_workflow_twins.py` rejects `gitea.token` wherever `github.token` is rejected.
+
+**Tests.**
+- `euhedral-net`: `station::tests::two_stations_spread_key_frame_routing_hashes` (fails on the previous fixed-hash `Station` implementation).
+- `euhedral-memory`: `planner::tests::orders_pending_stays_unchanged_while_stop_refuses_frame` (fails when `orders_pending` is decremented before `stop`) and `planner::tests::orders_pending_never_underflows_when_drained_immediately_after_offer`.
+- `euhedral-gpu`: `args::tests::reused_args_growing_storage_zeroes_stale_padding`.
+- `euhedral-graph`: `stage_graph_alloc_threads::quanta_reuse_pools_single_threaded_and_across_8_workers`, `stage_graph_lane_less_alloc` inline retired-quantum identity assertions, and `scripts/ci/miri-shards.json` (`stage_graph::tests::start_refuses_an_external_edge`).
+- `scripts/ci/test_workflow_twins.py`: `gitea.token` rejection subtests in `Bazel::test_check_repo_safety_rejects_missing_guards_and_token_leaks` (fail on the previous checker).
+
+## Device tests proving CUDA allocation retry succeeds after deferred frees (`euhedral-memory`, `euhedral-gpu`) (2026-11-30)
+
+**What.** Added `#[cfg(test)]`-only thread-local `CUDA_ERROR_OUT_OF_MEMORY` fault injection around the four CUDA driver allocation calls in `euhedral-memory/src/cuda/backends.rs` (`cuMemAlloc`, `cuMemAllocAsync`, `cuMemCreate`, and `cuMemHostAlloc`) along with eight real-device unit tests covering successful retry after deferred reclamation and double-OOM non-looping behavior across `DeviceMemory`, `StreamPool`, `Vmm::alloc_vmm`, and `PinnedHost`. Clarified the scope comment in `euhedral-gpu/tests/cuda_deferred.rs` and noted the unit device tests in `euhedral-memory/README.md`.
+
+**Why.** Previously, only `euhedral-gpu/tests/cuda_deferred.rs` exercised out-of-memory reclamation by asking `DeviceMemory` for more memory than the card holds, so both the first attempt and the retry failed; a backend that reclaimed deferred frees without retrying, or retried with the wrong size, still passed, and `StreamPool`, `Vmm::alloc_vmm`, and `PinnedHost` had no retry proof. Injecting a single first-attempt out-of-memory fault in unit tests proves the retry runs with the exact requested size and returns a real, usable allocation on the GPU with a small memory footprint and zero production overhead.
+
+**How to use.** No production API or runtime behavior changes. In non-test builds, the fault-injection helper compiles away completely and adds no public surface.
+
+**Semantics.**
+- On a single first-attempt `CUDA_ERROR_OUT_OF_MEMORY` with a pending deferred free on the device, each backend (`DeviceMemory::alloc`, `StreamPool::alloc`, `Vmm::alloc_vmm`, and `PinnedHost::alloc`) reclaims the queued deferred frees (`calls.pending() == 0`), retries the driver allocation once with the exact requested or aligned size, and returns a usable allocation that frees cleanly.
+- On two consecutive `CUDA_ERROR_OUT_OF_MEMORY` results, each backend reclaims deferred frees once and returns the retry's error without looping.
+- When no deferred frees are pending (`reclaim_deferred()` returns `false`), a single `CUDA_ERROR_OUT_OF_MEMORY` does not retry.
+- Each device unit test skips cleanly with `DEVICE-TEST-SKIPPED` when no CUDA driver or device is available, and fails closed when `EUHEDRAL_DEVICE_REQUIRED` is set.
+
+**Tests.** `euhedral-memory` (`cuda::backends::tests`, feature `cuda`):
+- `device_memory_oom_reclaims_deferred_frees_and_retries_successfully`, `device_memory_double_oom_reclaims_once_and_returns_error`
+- `stream_pool_oom_reclaims_deferred_frees_and_retries_successfully`, `stream_pool_double_oom_reclaims_once_and_returns_error`
+- `vmm_oom_reclaims_deferred_frees_and_retries_successfully`, `vmm_double_oom_reclaims_once_and_returns_error`
+- `pinned_host_oom_reclaims_deferred_frees_and_retries_successfully`, `pinned_host_double_oom_reclaims_once_and_returns_error`
+
+## Return the continuation and buffer on refused `AsyncIo` submissions (`euhedral-io`, `euhedral-net`) (2026-11-30)
+
+**What.** Added `euhedral_io::Refused<T, B = ()>` (`{ error: io::Error, then: T, buf: B }`) and updated every `AsyncIo` submission method (`read`, `read_with`, `read_into`, `read_into_with`, `write`, `send`, `send_with`, `recv`, `recv_with`, `send_to`, `accept`, `accept_with`, `connect`, `connect_with`, `open_path`, `open_file`, `rename`, `file_len`) and `Engine::submit` (across `Uring`, `Positional`, and Windows `Engine`) to hand the caller's continuation (and buffer, when one was passed) back uncalled on refusal instead of dropping them. Updated `euhedral-net`'s HTTP client (`Call::start`, `Call::send`, `Call::receive`) to recover the call from the returned continuation and deliver the real `io::Error` (`NetError::Connect` or `NetError::Io`) instead of dropping the call into `NetError::Abandoned`.
+
+**Why.** Previously, any refused `AsyncIo` submission dropped the continuation (and buffer) before returning `Err(io::Error)`. Callers whose continuation owned the operation's state—such as `euhedral-net`'s client `Call`, which moves itself into the continuation closure—lost ownership on refusal, forcing their `Drop` implementation to report a generic `Abandoned` error without access to the real `io::Error` and dropping caller-owned buffers (`IoBuf` / `IoMemory`).
+
+**How to use.**
+- Callers that need their continuation (or buffer) back on refusal match on `Err(refused)` and read `refused.error`, `refused.then`, and `refused.buf` (or call `refused.into_parts()`). For example, a continuation-owned state machine can invoke `(refused.then)(Err(refused.error))` or `(refused.then)(IoDone { buf: refused.buf, result: Err(refused.error) })` with the exact error.
+- Callers that only want the `io::Error` continue to use `?` in functions returning `io::Result<_>` via `From<Refused<T, B>> for io::Error`, or call `refused.into_error()`.
+
+**Semantics.**
+- `Refused<T, B = ()>` implements `Debug` (unconditionally over `T` and `B`), `Display`, `std::error::Error` (with `source()` returning `Some(&self.error)`), and `From<Refused<T, B>> for io::Error`, and exposes `error()`, `into_error()`, and `into_parts()`.
+- Buffer-taking submissions return `Result<_, Refused<IoThen, IoBuf>>`; `read_into` and `read_into_with` return `Result<(), Refused<Continuation<IoDoneOwned<B>>, B>>`; operations without a buffer return `Result<_, Refused<Continuation<_>>>` (with default `B = ()`).
+- Every refusal path—early argument validation, a completed `AsyncIo`, Linux `Uring::submit` (`kind` / `ring`), Linux `Positional::submit` (`kind`), and Windows `Engine::submit` (`check_handle`, `accept_socket`, `bind_any`, `OpenAt`, and full slab `begin`)—returns `then` and `buf` intact without calling or dropping them, closes any freshly created Windows accept socket on slab exhaustion, and leaves `pending()` and `unreaped` at `0`.
+- Internal `Then` now stores typed continuations (`Io`, `Sock`, `File`, `Unit`, `Len`, `Owned`) directly instead of double-boxing non-buffer continuations through a wrapper closure.
+- In `euhedral-net`, a refused `connect_with` ends the call with `NetError::Connect(error)`, and a refused `send_with` or `recv_with` ends the call with `NetError::Io { stage, error }`. `NetError::Abandoned` now applies only when the `AsyncIo` is gone or dropped with an operation in flight, or when the lattice discards the step frame.
+
+**Tests.**
+- `euhedral-io` (`lib.rs`, `tests`): `refused_error_conversions_and_formatting_preserve_error`, `fake_engine_refusal_hands_back_continuation_and_buffer_without_dropping`, `completed_async_io_refuses_every_submission_and_returns_continuation_and_buffer`, `validation_refusals_return_continuation_and_buffer_without_dropping`, `engine_refusals_on_uring_and_positional_return_continuation_without_dropping`, `question_mark_converts_refused_into_io_error`; `uring.rs`: updated `a_refused_operation_whose_continuation_panics_on_drop_leaves_the_counts` and `a_refused_operation_whose_continuation_submits_as_it_drops_leaves_the_right_counts`; `win::tests`: `refused_submissions_hand_back_continuation_and_buffer_without_dropping` and `slab_full_refusal_hands_back_continuation_and_closes_accept_socket`.
+- `euhedral-net` (`client.rs`, `tests`): `refused_connect_delivers_real_io_error_instead_of_abandoned`, `refused_send_and_receive_deliver_real_io_error_instead_of_abandoned`, `gone_io_still_delivers_abandoned`; `tests/client.rs`: `an_operation_the_engine_refuses_delivers_the_real_io_error`.
+
 ## Reusable hot-path `collections` and linear-time queue `fill` (`euhedral-data-structures`) (2026-11-30)
 
 **What.** Added `euhedral_data_structures::collections` with three reusable, single-owner, zero-steady-state-allocation structures—`IndexedHeap<K>`, `Slab<T>` paired with intrusive doubly-linked `ListHead` / `ListLink` / `SlotStore`, and `IndexPool`—along with a module README and crate README doctests. Replaced per-chunk `Vec::drain(..count)` in `Core::sp_fill` and `Core::mp_fill` (`euhedral-data-structures/src/queues/core.rs`) with a forward-cursor prefix drain guard (`VecPrefixDrain`) that shifts any unconsumed suffix at most once on return or unwind. Added a Miri shard in `scripts/ci/miri-shards.json` covering `collections::` and the `sp_fill`/`mp_fill`/`VecPrefixDrain` unit tests.
@@ -96,7 +173,7 @@ semantics and the tests that pin it.
 - When a waiting operation finishes, is canceled, or expires, its descriptor's epoll interest is updated or removed before the continuation frame is handed out (preventing stale registrations across `dup` or descriptor reuse); `EBADF`/`ENOENT` on removal or modification and `EEXIST` on addition are handled cleanly, and descriptors rejected by `epoll_ctl` (such as `EPERM` on a regular file or `EBADF` on a bad descriptor) fall through to `due` so their own syscalls report the OS error.
 - Dropping `Positional` closes the `epoll` descriptor and frees in-flight operations without running continuations.
 
-**Tests.** `euhedral-io`: `uring::tests::idle_reaps_with_many_waiting_operations_examine_zero_entries`, `uring::tests::completing_canceling_or_expiring_one_operation_on_a_shared_fd_keeps_the_other_armed`, and `uring::tests::deadline_expiry_and_cancel_wake_only_affected_operations_and_clean_up_epoll` (all three fail on the previous `poll(2)` implementation), plus `uring::tests::peer_close_hup_rdhup_and_error_wake_waiting_operations_and_clean_up_epoll`, `uring::tests::fd_reuse_regular_file_eperm_and_bad_fd_settle_cleanly`, `positional::tests::min_heap_maintains_order_and_positions_across_push_pop_and_remove`, and `positional::tests::epoll_sets_cloexec_and_closes_on_drop`.
+**Tests.** `euhedral-io`: `uring::tests::idle_reaps_with_many_waiting_operations_examine_zero_entries`, `uring::tests::completing_canceling_or_expiring_one_operation_on_a_shared_fd_keeps_the_other_armed`, and `uring::tests::deadline_expiry_and_cancel_wake_only_affected_operations_and_clean_up_epoll` (all three fail on the previous `poll(2)` implementation), plus `uring::tests::peer_close_hup_rdhup_and_error_wake_waiting_operations_and_clean_up_epoll`, `uring::tests::fd_reuse_regular_file_eperm_and_bad_fd_settle_cleanly`, `uring::tests::trailing_ready_recv_completes_before_multi_piece_sends_exhausting_attempt_budget`, `positional::tests::min_heap_maintains_order_and_positions_across_push_pop_and_remove`, `positional::tests::epoll_sets_cloexec_and_closes_on_drop`, `positional::tests::drain_non_epollable_and_sync_after_completion_do_not_leak_epoll_registration`, and `positional::tests::stale_buffered_event_with_mismatched_generation_is_skipped`.
 
 ## Document the retirement device-error contract and add an isolated CUDA fault test (`euhedral-gpu`) (2026-11-30)
 
@@ -186,7 +263,7 @@ semantics and the tests that pin it.
 - 8 workers run the same quanta; the allocations of the whole run are bounded by what the pools can ever be asked for: `BATCH` quanta in flight plus one lagging frame and run per worker, each at most what the first, cold quantum cost (measured by the test) plus 9 frames of 4 allocations each. No count of the interleaving is asserted.
 - Threaded waits fail fast on a worker panic or a generous shared deadline, and a drop guard stops the workers on unwind before `thread::scope` joins them.
 
-**Tests.** `quanta_run_by_8_workers_allocate_nothing_after_warm_up` (`euhedral-graph/tests/stage_graph_alloc_threads.rs`).
+**Tests.** `quanta_reuse_pools_single_threaded_and_across_8_workers` (`euhedral-graph/tests/stage_graph_alloc_threads.rs`).
 
 ## `AsyncIo` finishes reaped frames on drop and documents unbounded reaping (`euhedral-io`) (2026-11-29)
 

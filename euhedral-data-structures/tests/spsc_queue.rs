@@ -4,6 +4,7 @@
     reason = "test fixtures: the test thread runs peer threads and waits on them and locks its records"
 )]
 use euhedral_data_structures::queues::{Consumer, Producer, Single, SpscQueue};
+use std::hint;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -32,7 +33,15 @@ impl Drop for Tracked {
 }
 
 fn deadline() -> Instant {
-    Instant::now() + Duration::from_secs(10)
+    Instant::now() + Duration::from_secs(if cfg!(miri) { 600 } else { 10 })
+}
+
+fn pause() {
+    if cfg!(miri) {
+        thread::yield_now();
+    } else {
+        hint::spin_loop();
+    }
 }
 
 #[test]
@@ -56,14 +65,15 @@ fn poll_and_peek_on_an_empty_queue_return_none() {
 
 #[test]
 fn elements_come_out_in_order_across_many_chunk_rollovers() {
+    let count = if cfg!(miri) { 20 } else { 100 };
     let queue = SpscQueue::new(4);
     let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
 
-    for value in 0..100 {
+    for value in 0..count {
         assert_eq!(producer.offer(value), Ok(()));
     }
-    assert_eq!(queue.size_long(), 100);
-    for value in 0..100 {
+    assert_eq!(queue.size_long(), count as u64);
+    for value in 0..count {
         assert_eq!(consumer.poll(), Some(value));
     }
     assert_eq!(consumer.poll(), None);
@@ -72,11 +82,12 @@ fn elements_come_out_in_order_across_many_chunk_rollovers() {
 
 #[test]
 fn order_holds_when_offers_and_polls_interleave() {
+    let count = if cfg!(miri) { 40 } else { 500 };
     let queue = SpscQueue::new(2);
     let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
     let mut next_out = 0;
 
-    for value in 0..500 {
+    for value in 0..count {
         producer.offer(value).unwrap();
         if value % 3 == 2 {
             assert_eq!(consumer.poll(), Some(next_out));
@@ -87,7 +98,7 @@ fn order_holds_when_offers_and_polls_interleave() {
         assert_eq!(value, next_out);
         next_out += 1;
     }
-    assert_eq!(next_out, 500);
+    assert_eq!(next_out, count);
 }
 
 #[test]
@@ -125,7 +136,12 @@ fn size_tracks_offers_and_polls() {
 
 #[test]
 fn a_bounded_queue_holds_exactly_its_capacity() {
-    for capacity in [1, 2, 3, 4, 5, 7, 8, 9, 100] {
+    let capacities: &[usize] = if cfg!(miri) {
+        &[1, 2, 3, 4, 5, 7, 8, 9, 16]
+    } else {
+        &[1, 2, 3, 4, 5, 7, 8, 9, 100]
+    };
+    for &capacity in capacities {
         let queue = SpscQueue::bounded(capacity);
         let mut producer = queue.producer();
 
@@ -144,12 +160,13 @@ fn a_bounded_queue_holds_exactly_its_capacity() {
 
 #[test]
 fn a_bounded_queue_recovers_room_after_polls_and_wraps_its_ring() {
+    let rounds = if cfg!(miri) { 20 } else { 200 };
     let queue = SpscQueue::bounded(3);
     let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
     let mut next_in = 0;
     let mut next_out = 0;
 
-    for _ in 0..200 {
+    for _ in 0..rounds {
         while producer.offer(next_in).is_ok() {
             next_in += 1;
         }
@@ -205,28 +222,34 @@ fn drain_hands_over_up_to_the_limit_in_order() {
 #[test]
 fn drain_while_stops_before_the_first_match_and_leaves_it_queued() {
     // Port of the upstream SingleConsumerDrainTest: stop predicates across chunk rollover and reuse.
+    let (generations, total, stop_at, step) = if cfg!(miri) {
+        (2, 30, 10, 5)
+    } else {
+        (3, 100, 25, 10)
+    };
+    let rest = total - stop_at - step;
     let queue = SpscQueue::new(4);
     let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
 
-    for _generation in 0..3 {
-        for value in 0..100 {
+    for _generation in 0..generations {
+        for value in 0..total {
             producer.offer(value).unwrap();
         }
         let mut drained = Vec::new();
         assert_eq!(
-            consumer.drain_while(|v| drained.push(v), |v| *v == 25, 100),
-            25
+            consumer.drain_while(|v| drained.push(v), |v| *v == stop_at, total as u64),
+            stop_at as u64
         );
-        assert_eq!(consumer.peek(), Some(&25));
+        assert_eq!(consumer.peek(), Some(&stop_at));
         assert_eq!(
-            consumer.drain_while(|v| drained.push(v), |v| *v < 0, 10),
-            10
+            consumer.drain_while(|v| drained.push(v), |v| *v < 0, step as u64),
+            step as u64
         );
         assert_eq!(
-            consumer.drain_while(|v| drained.push(v), |v| *v < 0, 100),
-            65
+            consumer.drain_while(|v| drained.push(v), |v| *v < 0, total as u64),
+            rest as u64
         );
-        assert_eq!(drained, (0..100).collect::<Vec<_>>());
+        assert_eq!(drained, (0..total).collect::<Vec<_>>());
         assert_eq!(consumer.poll(), None);
     }
 }
@@ -419,11 +442,12 @@ fn without_a_pool_every_growth_allocates() {
 
 #[test]
 fn the_pool_never_holds_more_than_its_maximum() {
+    let count = if cfg!(miri) { 20 } else { 100 };
     let queue = SpscQueue::with_pool(4, 2);
     let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
     assert_eq!(queue.max_pooled_chunks(), 2);
 
-    for value in 0..100 {
+    for value in 0..count {
         producer.offer(value).unwrap();
     }
     consumer.clear();
@@ -552,8 +576,12 @@ fn handles_can_be_sent_to_other_threads() {
 
 #[test]
 fn a_producer_thread_and_a_consumer_thread_keep_order() {
-    let count = 200_000_u64;
-    let queue = SpscQueue::new(64);
+    let (count, chunk_size) = if cfg!(miri) {
+        (60_u64, 8)
+    } else {
+        (200_000_u64, 64)
+    };
+    let queue = SpscQueue::new(chunk_size);
     let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
 
     thread::scope(|scope| {
@@ -573,7 +601,7 @@ fn a_producer_thread_and_a_consumer_thread_keep_order() {
                     }
                     None => {
                         assert!(Instant::now() < limit, "consumer timed out at {expected}");
-                        std::hint::spin_loop();
+                        pause();
                     }
                 }
             }
@@ -585,7 +613,7 @@ fn a_producer_thread_and_a_consumer_thread_keep_order() {
 
 #[test]
 fn a_pooled_queue_keeps_order_under_concurrent_reuse() {
-    let count = 200_000_u64;
+    let count = if cfg!(miri) { 60_u64 } else { 200_000_u64 };
     let queue = SpscQueue::with_pool(4, 4);
     let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
 
@@ -608,7 +636,7 @@ fn a_pooled_queue_keeps_order_under_concurrent_reuse() {
                 );
                 if drained == 0 {
                     assert!(Instant::now() < limit, "consumer timed out at {expected}");
-                    std::hint::spin_loop();
+                    pause();
                 }
             }
         });
@@ -623,7 +651,11 @@ fn heap_data_written_before_offer_is_visible_after_poll() {
         boxed: Box<u64>,
     }
 
-    let count = 50_000_u64;
+    let (count, vec_len) = if cfg!(miri) {
+        (32_u64, 4)
+    } else {
+        (50_000_u64, 16)
+    };
     let queue = SpscQueue::new(8);
     let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
     let torn = AtomicUsize::new(0);
@@ -633,7 +665,7 @@ fn heap_data_written_before_offer_is_visible_after_poll() {
             for id in 0..count {
                 let payload = Payload {
                     id,
-                    data: vec![id; 16],
+                    data: vec![id; vec_len],
                     boxed: Box::new(id),
                 };
                 assert!(producer.offer(payload).is_ok());
@@ -654,7 +686,7 @@ fn heap_data_written_before_offer_is_visible_after_poll() {
                     }
                     None => {
                         assert!(Instant::now() < limit, "consumer timed out");
-                        std::hint::spin_loop();
+                        pause();
                     }
                 }
             }
@@ -666,7 +698,7 @@ fn heap_data_written_before_offer_is_visible_after_poll() {
 
 #[test]
 fn a_bounded_queue_carries_every_element_between_threads() {
-    let count = 100_000_u64;
+    let count = if cfg!(miri) { 48_u64 } else { 100_000_u64 };
     let queue = SpscQueue::bounded(8);
     let (mut producer, mut consumer) = (queue.producer(), queue.consumer());
 
@@ -678,7 +710,7 @@ fn a_bounded_queue_carries_every_element_between_threads() {
                 while let Err(rejected) = producer.offer(pending) {
                     assert!(Instant::now() < limit, "producer timed out at {value}");
                     pending = rejected;
-                    std::hint::spin_loop();
+                    pause();
                 }
             }
         });
@@ -693,7 +725,7 @@ fn a_bounded_queue_carries_every_element_between_threads() {
                     }
                     None => {
                         assert!(Instant::now() < limit, "consumer timed out at {expected}");
-                        std::hint::spin_loop();
+                        pause();
                     }
                 }
             }

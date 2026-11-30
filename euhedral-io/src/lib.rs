@@ -31,12 +31,16 @@
     any(target_os = "linux", target_os = "android", windows)
 ))]
 
+use std::any::Any;
 use std::cell::Cell;
 use std::collections::VecDeque;
+use std::error::Error;
 use std::fmt;
 use std::io;
+use std::mem::forget;
+use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -124,6 +128,64 @@ pub struct IoDone {
 
 /// What continues an operation once it ended.
 pub type IoThen = Continuation<IoDone>;
+
+/// Why an [`AsyncIo`] submission was refused without starting anything, handing the caller's
+/// continuation (and buffer, for operations that take one) back uncalled.
+///
+/// Implements [`From<Refused<T, B>>`] for [`io::Error`], returning [`error`](Self::error) and
+/// dropping the continuation and buffer, so `?` into an [`io::Result`] works at call sites that do
+/// not need them back.
+pub struct Refused<T, B = ()> {
+    /// Why the submission was refused.
+    pub error: io::Error,
+    /// The continuation passed to the refused submission, uncalled.
+    pub then: T,
+    /// The buffer passed to the refused submission, or `()` for operations that take none.
+    pub buf: B,
+}
+
+impl<T, B> Refused<T, B> {
+    /// Why the submission was refused.
+    pub fn error(&self) -> &io::Error {
+        &self.error
+    }
+
+    /// Drops the returned continuation and buffer and returns only the [`io::Error`].
+    pub fn into_error(self) -> io::Error {
+        self.error
+    }
+
+    /// Unpacks the error, continuation, and buffer.
+    pub fn into_parts(self) -> (io::Error, T, B) {
+        (self.error, self.then, self.buf)
+    }
+}
+
+impl<T, B> fmt::Debug for Refused<T, B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Refused")
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T, B> fmt::Display for Refused<T, B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl<T, B> Error for Refused<T, B> {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+impl<T, B> From<Refused<T, B>> for io::Error {
+    fn from(refused: Refused<T, B>) -> Self {
+        refused.error
+    }
+}
 
 /// Names one operation in flight, for [`AsyncIo::cancel`]. Small, copyable, and valid only for the
 /// operation that returned it, on the [`AsyncIo`] that returned it: once that operation ended,
@@ -616,19 +678,89 @@ pub(crate) enum Request {
 pub(crate) enum Then {
     /// Reads, writes, sends and receives: the buffer and the bytes moved.
     Io(IoThen),
-    /// Accept and open (the result is a new handle's raw value), rename and connect (the value is
-    /// unused).
+    /// Accept: a newly accepted socket.
+    Sock(Continuation<io::Result<OwnedSock>>),
+    /// Open: a newly opened file.
+    File(Continuation<io::Result<OwnedFile>>),
+    /// Connect and rename: completion with no payload.
+    Unit(Continuation<io::Result<()>>),
+    /// File length: the size in bytes of an open file.
+    Len(Continuation<io::Result<u64>>),
+    /// A read into caller-owned memory: holds the [`IoMemory`] value and continuation so
+    /// completion returns the memory and refusal hands both back uncalled.
+    Owned(Box<dyn OwnedEnd>),
+    /// Internal tests that pass simulated raw handle numbers without wrapping them in OS owned
+    /// handles (which would close fake descriptors on drop).
+    #[cfg(test)]
     Raw(Box<dyn FnOnce(io::Result<usize>) -> Box<dyn Frame> + Send>),
-    /// A read into caller-owned memory: the closure holds the [`IoMemory`] value that the
-    /// operation's [`Buf::Region`] points into. It is called with the result, how many bytes
-    /// arrived, and whether the region was leaked (the closure then forgets the value).
-    Owned(OwnedThen),
 }
 
-/// What ends a read into caller-owned memory: the result, how many bytes arrived, and whether the
-/// region was leaked.
-pub(crate) type OwnedThen =
-    Box<dyn FnOnce(io::Result<usize>, usize, bool) -> Box<dyn Frame> + Send>;
+impl Then {
+    pub(crate) fn owned<B: Send + 'static>(buf: B, then: Continuation<IoDoneOwned<B>>) -> Self {
+        Self::Owned(Box::new(OwnedParts { buf, then }))
+    }
+}
+
+/// What ends a read into caller-owned memory: holds the [`IoMemory`] value and continuation so
+/// completion calls the continuation with the memory back, and refusal hands both back uncalled.
+pub(crate) trait OwnedEnd: Send {
+    fn conclude(
+        self: Box<Self>,
+        result: io::Result<usize>,
+        filled: usize,
+        leaked: bool,
+    ) -> Box<dyn Frame>;
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any + Send>;
+}
+
+struct OwnedParts<B> {
+    buf: B,
+    then: Continuation<IoDoneOwned<B>>,
+}
+
+impl<B: Send + 'static> OwnedEnd for OwnedParts<B> {
+    fn conclude(
+        self: Box<Self>,
+        result: io::Result<usize>,
+        filled: usize,
+        leaked: bool,
+    ) -> Box<dyn Frame> {
+        let Self { buf, then } = *self;
+        let buf = if leaked {
+            // The kernel may still write the region: the value that owns it is never dropped.
+            forget(buf);
+            None
+        } else {
+            Some(buf)
+        };
+        then(IoDoneOwned {
+            buf,
+            result,
+            filled,
+        })
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
+        self
+    }
+}
+
+/// Why [`Engine::submit`] refused an operation without starting anything, handing `buf` and `then`
+/// back uncalled.
+pub(crate) struct SubmitRefused {
+    pub(crate) error: io::Error,
+    pub(crate) buf: Buf,
+    pub(crate) then: Then,
+}
+
+impl fmt::Debug for SubmitRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SubmitRefused")
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
 
 /// The memory of an operation, as an engine sees it.
 pub(crate) enum Buf {
@@ -820,22 +952,28 @@ fn run_continuation(
             };
             then(IoDone { buf, result })
         }
-        Then::Raw(then) => then(result),
+        Then::Sock(then) => then(result.map(owned_sock)),
+        Then::File(then) => then(result.map(owned_file)),
+        Then::Unit(then) => then(result.map(|_| ())),
+        Then::Len(then) => then(result.map(|len| len as u64)),
         Then::Owned(then) => {
             if fills && let Ok(n) = result {
                 buf.set_filled(n);
             }
             let leaked = buf.is_leaked();
-            then(result, buf.filled(), leaked)
+            then.conclude(result, buf.filled(), leaked)
         }
+        #[cfg(test)]
+        Then::Raw(then) => then(result),
     }
 }
 
 /// The platform's half of [`AsyncIo`]: it starts operations and finds their ends.
 pub(crate) trait Engine: Send + Sync {
     /// Starts the operation and returns at once, with the id that cancels it. On `Err`, nothing
-    /// was started: `then` and the buffer are dropped without running. With a `limit`, the
-    /// operation ends with a [`LimitPassed`] error if it is still in flight when the limit has passed.
+    /// was started: `buf` and `then` are returned intact without running or dropping `then`. With
+    /// a `limit`, the operation ends with a [`LimitPassed`] error if it is still in flight when
+    /// the limit has passed.
     ///
     /// `taken` is set the moment the engine holds the operation (it will be reaped): an unwind after that is not a
     /// refusal, and the caller keeps the operation's counts.
@@ -846,7 +984,7 @@ pub(crate) trait Engine: Send + Sync {
         then: Then,
         limit: Option<Duration>,
         taken: &Cell<bool>,
-    ) -> io::Result<OpId>;
+    ) -> Result<OpId, SubmitRefused>;
 
     /// Asks for the operation to end early, with [`Cancelled`] (or its real result, if that came
     /// first). Never waits. An id whose operation ended is ignored.
@@ -892,11 +1030,11 @@ type Platform = win::Engine;
 /// - **A receive** completes with what one operation moved: `Ok(n)`, `filled` = `n`; `Ok(0)` is
 ///   the peer's end of stream.
 /// - **A datagram** (`send_to`) is one operation.
-/// - **A submission** returns `Err` only when nothing was submitted (an empty read or write, a
-///   completed source, too many submitting threads, a handle that would block the worker);
-///   `then` and the buffer are then dropped without running. When the kernel's queue is full or
-///   the kernel refuses an enter for a while, the operation stays queued and is handed over by a
-///   later submission or poll: it still completes, once.
+/// - **A submission** returns `Err(Refused { error, then, buf })` only when nothing was submitted
+///   (an empty read or write, a completed source, too many submitting threads, a handle that would
+///   block the worker); `then` and any buffer are returned uncalled instead of dropped. When the
+///   kernel's queue is full or the kernel refuses an enter for a while, the operation stays queued
+///   and is handed over by a later submission or poll: it still completes, once.
 /// - **An operation belongs to the thread that submitted it:** io_uring cancels it (`ECANCELED`, or
 ///   `EINTR`) if that thread exits first. Lattice workers live as long as the lattice. On
 ///   Windows an operation is not cancelled when its thread exits (a ring is not tied to a thread,
@@ -1338,6 +1476,80 @@ fn invalid(what: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, what)
 }
 
+fn refused_io(refused: SubmitRefused) -> Refused<IoThen, IoBuf> {
+    let SubmitRefused { error, buf, then } = refused;
+    let Buf::Vec(buf) = buf else {
+        unreachable!("an IoThen submission always carries an IoBuf")
+    };
+    let Then::Io(then) = then else {
+        unreachable!("an IoThen submission always carries Then::Io")
+    };
+    Refused { error, then, buf }
+}
+
+fn refused_owned<B: Send + 'static>(
+    refused: SubmitRefused,
+) -> Refused<Continuation<IoDoneOwned<B>>, B> {
+    let SubmitRefused { error, buf, then } = refused;
+    drop(buf);
+    let Then::Owned(owned) = then else {
+        unreachable!("a read_into submission always carries Then::Owned")
+    };
+    let OwnedParts { buf, then } = *owned
+        .into_any()
+        .downcast::<OwnedParts<B>>()
+        .unwrap_or_else(|_| unreachable!("a read_into submission always boxes OwnedParts<B>"));
+    Refused { error, then, buf }
+}
+
+fn refused_sock(refused: SubmitRefused) -> Refused<Continuation<io::Result<OwnedSock>>> {
+    let SubmitRefused { error, then, .. } = refused;
+    let Then::Sock(then) = then else {
+        unreachable!("an accept submission always carries Then::Sock")
+    };
+    Refused {
+        error,
+        then,
+        buf: (),
+    }
+}
+
+fn refused_file(refused: SubmitRefused) -> Refused<Continuation<io::Result<OwnedFile>>> {
+    let SubmitRefused { error, then, .. } = refused;
+    let Then::File(then) = then else {
+        unreachable!("an open submission always carries Then::File")
+    };
+    Refused {
+        error,
+        then,
+        buf: (),
+    }
+}
+
+fn refused_unit(refused: SubmitRefused) -> Refused<Continuation<io::Result<()>>> {
+    let SubmitRefused { error, then, .. } = refused;
+    let Then::Unit(then) = then else {
+        unreachable!("a unit submission always carries Then::Unit")
+    };
+    Refused {
+        error,
+        then,
+        buf: (),
+    }
+}
+
+fn refused_len(refused: SubmitRefused) -> Refused<Continuation<io::Result<u64>>> {
+    let SubmitRefused { error, then, .. } = refused;
+    let Then::Len(then) = then else {
+        unreachable!("a file_len submission always carries Then::Len")
+    };
+    Refused {
+        error,
+        then,
+        buf: (),
+    }
+}
+
 /// The platform's descriptor or handle as the engines' `usize`.
 fn raw_file(file: RawFile) -> usize {
     file as usize
@@ -1476,7 +1688,7 @@ impl AsyncIo {
         downstream.push(key);
     }
 
-    fn submit(&self, request: Request, buf: Buf, then: Then) -> io::Result<()> {
+    fn submit(&self, request: Request, buf: Buf, then: Then) -> Result<(), SubmitRefused> {
         self.submit_with(request, buf, then, None).map(|_| ())
     }
 
@@ -1486,17 +1698,20 @@ impl AsyncIo {
         buf: Buf,
         then: Then,
         limit: Option<Duration>,
-    ) -> io::Result<OpId> {
+    ) -> Result<OpId, SubmitRefused> {
         let _hot = HotScope::enter();
         if self.front.is_complete() {
-            return Err(io::Error::other("this AsyncIo is complete"));
+            return Err(SubmitRefused {
+                error: io::Error::other("this AsyncIo is complete"),
+                buf,
+                then,
+            });
         }
         // Counted before the engine may see the operation: a poll then never finds an end that is
         // not pending.
         self.front.pending.fetch_add(1, Ordering::AcqRel);
         self.unreaped.fetch_add(1, Ordering::AcqRel);
-        // Undoes the counts if the engine refuses the operation, also by unwinding: dropping the
-        // refused continuation runs the application's code.
+        // Undoes the counts if the engine refuses the operation or unwinds before taking ownership.
         let counted = Uncount {
             pending: &self.front.pending,
             unreaped: &self.unreaped,
@@ -1515,9 +1730,21 @@ impl AsyncIo {
     }
 
     /// Reads up to `buf.bytes.len()` bytes at `offset` of `file`.
-    pub fn read(&self, file: RawFile, offset: u64, buf: IoBuf, then: IoThen) -> io::Result<()> {
+    ///
+    /// On refusal nothing starts, and `then` and `buf` are returned intact in [`Refused`].
+    pub fn read(
+        &self,
+        file: RawFile,
+        offset: u64,
+        buf: IoBuf,
+        then: IoThen,
+    ) -> Result<(), Refused<IoThen, IoBuf>> {
         if buf.bytes.is_empty() {
-            return Err(invalid("a read into an empty buffer"));
+            return Err(Refused {
+                error: invalid("a read into an empty buffer"),
+                then,
+                buf,
+            });
         }
         let file = raw_file(file);
         let piece = self.read_piece;
@@ -1530,11 +1757,14 @@ impl AsyncIo {
             buf.into(),
             Then::Io(then),
         )
+        .map_err(refused_io)
     }
 
     /// As [`read`](Self::read), with `options`: [`ReadOptions::piece`] sets the size of this
     /// read's pieces (a direct file can read whole up to [`MAX_PIECE`] while a buffered one
     /// keeps small pieces); a bad one is refused, naming it, and nothing starts.
+    ///
+    /// On refusal nothing starts, and `then` and `buf` are returned intact in [`Refused`].
     pub fn read_with(
         &self,
         file: RawFile,
@@ -1542,11 +1772,18 @@ impl AsyncIo {
         buf: IoBuf,
         options: ReadOptions,
         then: IoThen,
-    ) -> io::Result<()> {
+    ) -> Result<(), Refused<IoThen, IoBuf>> {
         if buf.bytes.is_empty() {
-            return Err(invalid("a read into an empty buffer"));
+            return Err(Refused {
+                error: invalid("a read into an empty buffer"),
+                then,
+                buf,
+            });
         }
-        let piece = self.read_piece_of(options)?;
+        let piece = match self.read_piece_of(options) {
+            Ok(piece) => piece,
+            Err(error) => return Err(Refused { error, then, buf }),
+        };
         let file = raw_file(file);
         self.submit(
             Request::Read {
@@ -1557,6 +1794,7 @@ impl AsyncIo {
             buf.into(),
             Then::Io(then),
         )
+        .map_err(refused_io)
     }
 
     /// Reads into memory the caller owns: up to `buf.len()` bytes at `offset` of `file`, straight
@@ -1568,8 +1806,9 @@ impl AsyncIo {
     /// the file ended after some bytes (the first `n` bytes of the region are the file's); a read
     /// that finds no bytes at all fails with `UnexpectedEof`. The region is cut into pieces as a
     /// `read`'s buffer is, and the pieces land at their own offsets. A submission that returns `Err`
-    /// started nothing: `buf` and `then` are dropped without running, and an empty region is
-    /// refused. `then` runs once the read was submitted, unless the `AsyncIo` is dropped with the read in flight (it never runs then). If the engine can no longer tell
+    /// started nothing: `buf` and `then` are returned intact in [`Refused`] without running, and
+    /// an empty region is refused. `then` runs once the read was submitted, unless the `AsyncIo` is
+    /// dropped with the read in flight (it never runs then). If the engine can no longer tell
     /// whether the kernel still writes the region (a ring that broke), it leaks `buf`: `then` runs
     /// with `buf` `None` and the ring's failure as the result (see [`IoMemory`]).
     pub fn read_into<B: IoMemory>(
@@ -1578,13 +1817,15 @@ impl AsyncIo {
         offset: u64,
         buf: B,
         then: Continuation<IoDoneOwned<B>>,
-    ) -> io::Result<()> {
+    ) -> Result<(), Refused<Continuation<IoDoneOwned<B>>, B>> {
         self.read_into_with(file, offset, buf, ReadOptions::default(), then)
     }
 
     /// As [`read_into`](Self::read_into), with `options`: [`ReadOptions::piece`] sets the size of
     /// this read's pieces (a pinned region read from a direct file can go whole, up to
     /// [`MAX_PIECE`] at a time); a bad one is refused, naming it, and nothing starts.
+    ///
+    /// On refusal nothing starts, and `then` and `buf` are returned intact in [`Refused`].
     pub fn read_into_with<B: IoMemory>(
         &self,
         file: RawFile,
@@ -1592,28 +1833,23 @@ impl AsyncIo {
         mut buf: B,
         options: ReadOptions,
         then: Continuation<IoDoneOwned<B>>,
-    ) -> io::Result<()> {
+    ) -> Result<(), Refused<Continuation<IoDoneOwned<B>>, B>> {
         if buf.is_empty() {
-            return Err(invalid("a read into an empty region"));
+            return Err(Refused {
+                error: invalid("a read into an empty region"),
+                then,
+                buf,
+            });
         }
-        let piece = self.read_piece_of(options)?;
+        let piece = match self.read_piece_of(options) {
+            Ok(piece) => piece,
+            Err(error) => return Err(Refused { error, then, buf }),
+        };
         let region = Region::of(&mut buf);
         let file = raw_file(file);
-        // The closure keeps `buf` alive and in place until the operation ends.
-        let then = Then::Owned(Box::new(move |result, filled, leaked| {
-            let buf = if leaked {
-                // The kernel may still write the region: the value that owns it is never dropped.
-                std::mem::forget(buf);
-                None
-            } else {
-                Some(buf)
-            };
-            then(IoDoneOwned {
-                buf,
-                result,
-                filled,
-            })
-        }));
+        // `OwnedParts` keeps `buf` alive and in place until the operation ends, and unpacks both
+        // `buf` and `then` back out if the engine refuses the submission.
+        let then = Then::owned(buf, then);
         self.submit(
             Request::Read {
                 file,
@@ -1623,31 +1859,65 @@ impl AsyncIo {
             Buf::Region(region),
             then,
         )
+        .map_err(refused_owned::<B>)
     }
 
     /// Writes `buf.bytes[..buf.filled]` at `offset` of `file`.
-    pub fn write(&self, file: RawFile, offset: u64, buf: IoBuf, then: IoThen) -> io::Result<()> {
+    ///
+    /// On refusal nothing starts, and `then` and `buf` are returned intact in [`Refused`].
+    pub fn write(
+        &self,
+        file: RawFile,
+        offset: u64,
+        buf: IoBuf,
+        then: IoThen,
+    ) -> Result<(), Refused<IoThen, IoBuf>> {
         if buf.filled == 0 || buf.filled > buf.bytes.len() {
-            return Err(invalid("a write needs 1..=bytes.len() bytes to write"));
+            return Err(Refused {
+                error: invalid("a write needs 1..=bytes.len() bytes to write"),
+                then,
+                buf,
+            });
         }
         let file = raw_file(file);
         self.submit(Request::Write { file, offset }, buf.into(), Then::Io(then))
+            .map_err(refused_io)
     }
 
     /// Sends `buf.bytes[..buf.filled]` on a connected socket.
-    pub fn send(&self, socket: RawSock, buf: IoBuf, then: IoThen) -> io::Result<()> {
+    ///
+    /// On refusal nothing starts, and `then` and `buf` are returned intact in [`Refused`].
+    pub fn send(
+        &self,
+        socket: RawSock,
+        buf: IoBuf,
+        then: IoThen,
+    ) -> Result<(), Refused<IoThen, IoBuf>> {
         if buf.filled > buf.bytes.len() {
-            return Err(invalid("filled is beyond the buffer"));
+            return Err(Refused {
+                error: invalid("filled is beyond the buffer"),
+                then,
+                buf,
+            });
         }
         let sock = raw_sock(socket);
         let piece = self.send_piece;
         self.submit(Request::Send { sock, piece }, buf.into(), Then::Io(then))
+            .map_err(refused_io)
     }
 
     /// Receives into `buf.bytes` from a connected socket; `Ok(0)` is the peer's end of stream.
-    pub fn recv(&self, socket: RawSock, buf: IoBuf, then: IoThen) -> io::Result<()> {
+    ///
+    /// On refusal nothing starts, and `then` and `buf` are returned intact in [`Refused`].
+    pub fn recv(
+        &self,
+        socket: RawSock,
+        buf: IoBuf,
+        then: IoThen,
+    ) -> Result<(), Refused<IoThen, IoBuf>> {
         let sock = raw_sock(socket);
         self.submit(Request::Recv { sock }, buf.into(), Then::Io(then))
+            .map_err(refused_io)
     }
 
     /// As [`send`](Self::send), bounded by `options`, and returning the [`OpId`] that
@@ -1656,15 +1926,21 @@ impl AsyncIo {
     /// error ([`Cancelled::moved_of`], [`LimitPassed::moved_of`]); the stream is then at a position
     /// only that count tells, and is best closed. The limit covers the whole send, every piece of
     /// it.
+    ///
+    /// On refusal nothing starts, and `then` and `buf` are returned intact in [`Refused`].
     pub fn send_with(
         &self,
         socket: RawSock,
         buf: IoBuf,
         options: OpOptions,
         then: IoThen,
-    ) -> io::Result<OpId> {
+    ) -> Result<OpId, Refused<IoThen, IoBuf>> {
         if buf.filled > buf.bytes.len() {
-            return Err(invalid("filled is beyond the buffer"));
+            return Err(Refused {
+                error: invalid("filled is beyond the buffer"),
+                then,
+                buf,
+            });
         }
         let piece = self.send_piece;
         let sock = raw_sock(socket);
@@ -1674,19 +1950,22 @@ impl AsyncIo {
             Then::Io(then),
             options.limit,
         )
+        .map_err(refused_io)
     }
 
     /// As [`recv`](Self::recv), bounded by `options`, and returning the [`OpId`] that
     /// [`cancel`](Self::cancel) takes. A receive that ends early (limit or cancel) took no bytes
     /// from the socket (`filled` is 0, and the error's byte count is 0), and the socket is usable
     /// for the next one.
+    ///
+    /// On refusal nothing starts, and `then` and `buf` are returned intact in [`Refused`].
     pub fn recv_with(
         &self,
         socket: RawSock,
         buf: IoBuf,
         options: OpOptions,
         then: IoThen,
-    ) -> io::Result<OpId> {
+    ) -> Result<OpId, Refused<IoThen, IoBuf>> {
         let sock = raw_sock(socket);
         self.submit_with(
             Request::Recv { sock },
@@ -1694,44 +1973,49 @@ impl AsyncIo {
             Then::Io(then),
             options.limit,
         )
+        .map_err(refused_io)
     }
 
     /// As [`accept`](Self::accept), bounded by `options`, and returning the [`OpId`] that
     /// [`cancel`](Self::cancel) takes. The listener accepts again afterwards.
+    ///
+    /// On refusal nothing starts, and `then` is returned intact in [`Refused`].
     pub fn accept_with(
         &self,
         listener: RawSock,
         options: OpOptions,
         then: Continuation<io::Result<OwnedSock>>,
-    ) -> io::Result<OpId> {
+    ) -> Result<OpId, Refused<Continuation<io::Result<OwnedSock>>>> {
         let listener = raw_sock(listener);
-        let then = Then::Raw(Box::new(move |result| then(result.map(owned_sock))));
         self.submit_with(
             Request::Accept { listener },
             IoBuf::default().into(),
-            then,
+            Then::Sock(then),
             options.limit,
         )
+        .map_err(refused_sock)
     }
 
     /// As [`connect`](Self::connect), bounded by `options`, and returning the [`OpId`] that
     /// [`cancel`](Self::cancel) takes. A connect that ends early leaves the socket in whatever
     /// state its handshake had reached: close it rather than reuse it.
+    ///
+    /// On refusal nothing starts, and `then` is returned intact in [`Refused`].
     pub fn connect_with(
         &self,
         socket: RawSock,
-        to: std::net::SocketAddr,
+        to: SocketAddr,
         options: OpOptions,
         then: Continuation<io::Result<()>>,
-    ) -> io::Result<OpId> {
+    ) -> Result<OpId, Refused<Continuation<io::Result<()>>>> {
         let sock = raw_sock(socket);
-        let then = Then::Raw(Box::new(move |result| then(result.map(|_| ()))));
         self.submit_with(
             Request::Connect { sock, to },
             IoBuf::default().into(),
-            then,
+            Then::Unit(then),
             options.limit,
         )
+        .map_err(refused_unit)
     }
 
     /// Asks for the operation `id` names to end early. A request: it returns at once, from any
@@ -1744,109 +2028,148 @@ impl AsyncIo {
     }
 
     /// Accepts one connection on a listening socket.
+    ///
+    /// On refusal nothing starts, and `then` is returned intact in [`Refused`].
     pub fn accept(
         &self,
         listener: RawSock,
         then: Continuation<io::Result<OwnedSock>>,
-    ) -> io::Result<()> {
+    ) -> Result<(), Refused<Continuation<io::Result<OwnedSock>>>> {
         let listener = raw_sock(listener);
-        let then = Then::Raw(Box::new(move |result| then(result.map(owned_sock))));
-        self.submit(Request::Accept { listener }, IoBuf::default().into(), then)
+        self.submit(
+            Request::Accept { listener },
+            IoBuf::default().into(),
+            Then::Sock(then),
+        )
+        .map_err(refused_sock)
     }
 
     /// Opens `path` as `spec` says. The file is opened for overlapped I/O on Windows. The open
     /// itself runs on the kernel's workers (io_uring) or the OS thread pool (Windows), not on the
     /// submitting worker.
+    ///
+    /// On refusal nothing starts, and `then` is returned intact in [`Refused`].
     pub fn open_path(
         &self,
-        path: &std::path::Path,
+        path: &Path,
         spec: OpenSpec,
         then: Continuation<io::Result<OwnedFile>>,
-    ) -> io::Result<()> {
+    ) -> Result<(), Refused<Continuation<io::Result<OwnedFile>>>> {
         if !spec.read && !spec.write {
-            return Err(invalid("a file is opened for reading, writing or both"));
+            return Err(Refused {
+                error: invalid("a file is opened for reading, writing or both"),
+                then,
+                buf: (),
+            });
         }
         let request = Request::Open {
             path: path.to_owned(),
             spec,
         };
-        let then = Then::Raw(Box::new(move |result| then(result.map(owned_file))));
-        self.submit(request, IoBuf::default().into(), then)
+        self.submit(request, IoBuf::default().into(), Then::File(then))
+            .map_err(refused_file)
     }
 
     /// Opens `path` with `open(2)` `flags` (`O_CLOEXEC` is always added) and `mode` for a created
     /// file: for example `O_WRONLY | O_CREAT | O_TRUNC` and `0o644` for the temporary file of an
     /// atomic save.
+    ///
+    /// On refusal nothing starts, and `then` is returned intact in [`Refused`].
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub fn open_file(
         &self,
-        path: &std::path::Path,
+        path: &Path,
         flags: i32,
         mode: u32,
         then: Continuation<io::Result<OwnedFile>>,
-    ) -> io::Result<()> {
+    ) -> Result<(), Refused<Continuation<io::Result<OwnedFile>>>> {
         let request = Request::OpenAt {
             path: path.to_owned(),
             flags,
             mode,
         };
-        let then = Then::Raw(Box::new(move |result| then(result.map(owned_file))));
-        self.submit(request, IoBuf::default().into(), then)
+        self.submit(request, IoBuf::default().into(), Then::File(then))
+            .map_err(refused_file)
     }
 
     /// Renames `from` to `to`, replacing `to` atomically if it exists (`renameat(2)`; on Windows
     /// `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING`): the last step of an atomic save.
+    ///
+    /// On refusal nothing starts, and `then` is returned intact in [`Refused`].
     pub fn rename(
         &self,
-        from: &std::path::Path,
-        to: &std::path::Path,
+        from: &Path,
+        to: &Path,
         then: Continuation<io::Result<()>>,
-    ) -> io::Result<()> {
+    ) -> Result<(), Refused<Continuation<io::Result<()>>>> {
         let request = Request::Rename {
             from: from.to_owned(),
             to: to.to_owned(),
         };
-        let then = Then::Raw(Box::new(move |result| then(result.map(|_| ()))));
-        self.submit(request, IoBuf::default().into(), then)
+        self.submit(request, IoBuf::default().into(), Then::Unit(then))
+            .map_err(refused_unit)
     }
 
     /// Finds the length in bytes of an open file, without blocking the caller (`statx(2)` on the
     /// descriptor on Linux and Android; `GetFileSizeEx` on the OS thread pool on Windows). The
     /// continuation gets the length or the error. `file` must stay open until the continuation
     /// runs, as for a read.
-    pub fn file_len(&self, file: RawFile, then: Continuation<io::Result<u64>>) -> io::Result<()> {
+    ///
+    /// On refusal nothing starts, and `then` is returned intact in [`Refused`].
+    pub fn file_len(
+        &self,
+        file: RawFile,
+        then: Continuation<io::Result<u64>>,
+    ) -> Result<(), Refused<Continuation<io::Result<u64>>>> {
         let file = raw_file(file);
-        let then = Then::Raw(Box::new(move |result| then(result.map(|len| len as u64))));
-        self.submit(Request::FileLen { file }, IoBuf::default().into(), then)
+        self.submit(
+            Request::FileLen { file },
+            IoBuf::default().into(),
+            Then::Len(then),
+        )
+        .map_err(refused_len)
     }
 
     /// Sends one datagram to `to`.
+    ///
+    /// On refusal nothing starts, and `then` and `buf` are returned intact in [`Refused`].
     pub fn send_to(
         &self,
         socket: RawSock,
-        to: std::net::SocketAddr,
+        to: SocketAddr,
         buf: IoBuf,
         then: IoThen,
-    ) -> io::Result<()> {
+    ) -> Result<(), Refused<IoThen, IoBuf>> {
         if buf.filled > buf.bytes.len() {
-            return Err(invalid("filled is beyond the buffer"));
+            return Err(Refused {
+                error: invalid("filled is beyond the buffer"),
+                then,
+                buf,
+            });
         }
         let sock = raw_sock(socket);
         self.submit(Request::SendTo { sock, to }, buf.into(), Then::Io(then))
+            .map_err(refused_io)
     }
 
     /// Connects a stream socket (made by the caller, blocking or not: the engine waits for the
     /// handshake either way) to `to`; `Ok(())` once connected. A client's connection, for instance
     /// to a service on the same host.
+    ///
+    /// On refusal nothing starts, and `then` is returned intact in [`Refused`].
     pub fn connect(
         &self,
         socket: RawSock,
-        to: std::net::SocketAddr,
+        to: SocketAddr,
         then: Continuation<io::Result<()>>,
-    ) -> io::Result<()> {
+    ) -> Result<(), Refused<Continuation<io::Result<()>>>> {
         let sock = raw_sock(socket);
-        let then = Then::Raw(Box::new(move |result| then(result.map(|_| ()))));
-        self.submit(Request::Connect { sock, to }, IoBuf::default().into(), then)
+        self.submit(
+            Request::Connect { sock, to },
+            IoBuf::default().into(),
+            Then::Unit(then),
+        )
+        .map_err(refused_unit)
     }
 
     /// A new, unconnected stream socket of `to`'s address family (IPv4 or IPv6), for
@@ -1976,18 +2299,28 @@ struct ReadmeDoctests;
 
 #[cfg(test)]
 mod tests {
+    use std::any::Any;
     use std::cell::Cell;
     use std::collections::VecDeque;
+    use std::error::Error;
     use std::io;
+    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
     use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::path::Path;
+    #[cfg(windows)]
+    use std::ptr::null_mut;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use euhedral_core::frames::{Failure, Frame, FrameError, FrameHeader};
     use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 
-    use super::{AsyncIo, Buf, Engine, Front, IoBackend, OpId, Request, Then};
+    use super::{
+        AsyncIo, AsyncIoOptions, Buf, Continuation, Engine, Front, IoBackend, IoBuf, IoDone,
+        IoDoneOwned, IoMemory, MAX_PIECE, OpId, OpOptions, OpenSpec, RawFile, RawSock, ReadOptions,
+        Refused, Region, Request, SubmitRefused, Then,
+    };
 
     #[derive(Default)]
     struct Record {
@@ -2116,12 +2449,16 @@ mod tests {
         fn submit(
             &self,
             _request: Request,
-            _buf: Buf,
-            _then: Then,
+            buf: Buf,
+            then: Then,
             _limit: Option<Duration>,
             _taken: &Cell<bool>,
-        ) -> io::Result<OpId> {
-            unreachable!("FakeEngine tests enqueue completed frames directly")
+        ) -> Result<OpId, SubmitRefused> {
+            Err(SubmitRefused {
+                error: io::Error::other("fake engine refused submission"),
+                buf,
+                then,
+            })
         }
 
         fn cancel(&self, _id: OpId) {}
@@ -2492,13 +2829,13 @@ mod tests {
             fn on_error(&self, _error: Failure) {}
         }
 
-        let options = super::AsyncIoOptions {
+        let options = AsyncIoOptions {
             positional_io: true,
             windows_ioring: false,
-            ..super::AsyncIoOptions::default()
+            ..AsyncIoOptions::default()
         };
-        let a = super::AsyncIo::open_with_options(options).unwrap();
-        let b = super::AsyncIo::open_with_options(options).unwrap();
+        let a = AsyncIo::open_with_options(options).unwrap();
+        let b = AsyncIo::open_with_options(options).unwrap();
         let cap_a = Arc::new(Capture::default());
         let cap_b = Arc::new(Capture::default());
         a.clone().add_downstream(cap_a.clone());
@@ -2565,5 +2902,757 @@ mod tests {
             (1..PUSHES).any(|k| (seq_a[k] ^ seq_b[k]) != first_xor),
             "routing hashes across AsyncIo sources must not differ only by a constant XOR"
         );
+    }
+
+    #[cfg(unix)]
+    fn dummy_file() -> RawFile {
+        -1
+    }
+
+    #[cfg(windows)]
+    fn dummy_file() -> RawFile {
+        null_mut()
+    }
+
+    #[cfg(unix)]
+    fn dummy_sock() -> RawSock {
+        -1
+    }
+
+    #[cfg(windows)]
+    fn dummy_sock() -> RawSock {
+        0
+    }
+
+    fn loopback() -> SocketAddr {
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9))
+    }
+
+    /// Owned state moved into a continuation: records whether it was dropped without running, or
+    /// carries its identity into the frame when the continuation is invoked.
+    struct DropGuard {
+        id: u64,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl DropGuard {
+        fn new(id: u64) -> (Self, Arc<AtomicBool>) {
+            let dropped = Arc::new(AtomicBool::new(false));
+            (
+                Self {
+                    id,
+                    dropped: dropped.clone(),
+                },
+                dropped,
+            )
+        }
+    }
+
+    impl Drop for DropGuard {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::Release);
+        }
+    }
+
+    /// Custom `IoMemory` implementation that tracks drop and preserves an identity tag.
+    struct OwnedMemory {
+        tag: u64,
+        bytes: Vec<u8>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl OwnedMemory {
+        fn new(tag: u64, bytes: Vec<u8>) -> (Self, Arc<AtomicBool>) {
+            let dropped = Arc::new(AtomicBool::new(false));
+            (
+                Self {
+                    tag,
+                    bytes,
+                    dropped: dropped.clone(),
+                },
+                dropped,
+            )
+        }
+    }
+
+    impl Drop for OwnedMemory {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::Release);
+        }
+    }
+
+    // SAFETY: `self.bytes` is a heap-allocated `Vec<u8>` whose data address stays fixed on move
+    // and is initialized for `len()` bytes.
+    unsafe impl IoMemory for OwnedMemory {
+        fn as_mut_ptr(&mut self) -> *mut u8 {
+            self.bytes.as_mut_ptr()
+        }
+
+        fn len(&self) -> usize {
+            self.bytes.len()
+        }
+    }
+
+    /// Frame produced when a caller invokes a recovered continuation with the refusal error.
+    struct RecoveredFrame {
+        header: FrameHeader,
+        guard_id: u64,
+        error_kind: io::ErrorKind,
+        error_message: String,
+    }
+
+    impl Frame for RecoveredFrame {
+        fn header(&self) -> &FrameHeader {
+            &self.header
+        }
+
+        fn header_mut(&mut self) -> &mut FrameHeader {
+            &mut self.header
+        }
+    }
+
+    fn tracked_io_then(id: u64) -> (Continuation<IoDone>, Arc<AtomicBool>) {
+        let (guard, dropped) = DropGuard::new(id);
+        let then: Continuation<IoDone> = Box::new(move |done| {
+            let guard = guard;
+            let guard_id = guard.id;
+            let err = done.result.expect_err("recovered error");
+            Box::new(RecoveredFrame {
+                header: FrameHeader::new(guard_id),
+                guard_id,
+                error_kind: err.kind(),
+                error_message: err.to_string(),
+            })
+        });
+        (then, dropped)
+    }
+
+    fn tracked_res_then<T: 'static>(id: u64) -> (Continuation<io::Result<T>>, Arc<AtomicBool>) {
+        let (guard, dropped) = DropGuard::new(id);
+        let then: Continuation<io::Result<T>> = Box::new(move |res| {
+            let guard = guard;
+            let guard_id = guard.id;
+            let err = match res {
+                Ok(_) => panic!("expected recovered error"),
+                Err(err) => err,
+            };
+            Box::new(RecoveredFrame {
+                header: FrameHeader::new(guard_id),
+                guard_id,
+                error_kind: err.kind(),
+                error_message: err.to_string(),
+            })
+        });
+        (then, dropped)
+    }
+
+    fn tracked_owned_then(id: u64) -> (Continuation<IoDoneOwned<OwnedMemory>>, Arc<AtomicBool>) {
+        let (guard, dropped) = DropGuard::new(id);
+        let then: Continuation<IoDoneOwned<OwnedMemory>> = Box::new(move |done| {
+            let guard = guard;
+            let guard_id = guard.id;
+            let err = done.result.expect_err("recovered error");
+            Box::new(RecoveredFrame {
+                header: FrameHeader::new(guard_id),
+                guard_id,
+                error_kind: err.kind(),
+                error_message: err.to_string(),
+            })
+        });
+        (then, dropped)
+    }
+
+    fn downcast_recovered(frame: Box<dyn Frame>) -> RecoveredFrame {
+        *(frame as Box<dyn Any>)
+            .downcast::<RecoveredFrame>()
+            .expect("RecoveredFrame")
+    }
+
+    fn all_backends() -> Vec<Arc<AsyncIo>> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            vec![
+                AsyncIo::open_with_options(AsyncIoOptions {
+                    positional_io: false,
+                    ..AsyncIoOptions::default()
+                })
+                .unwrap(),
+                AsyncIo::open_with_options(AsyncIoOptions {
+                    positional_io: true,
+                    ..AsyncIoOptions::default()
+                })
+                .unwrap(),
+            ]
+        }
+        #[cfg(windows)]
+        {
+            vec![
+                AsyncIo::open_with_options(AsyncIoOptions {
+                    windows_ioring: true,
+                    ..AsyncIoOptions::default()
+                })
+                .unwrap(),
+                AsyncIo::open_with_options(AsyncIoOptions {
+                    windows_ioring: false,
+                    ..AsyncIoOptions::default()
+                })
+                .unwrap(),
+            ]
+        }
+    }
+
+    #[test]
+    fn refused_error_conversions_and_formatting_preserve_error() {
+        let (then, dropped) = tracked_io_then(77);
+        let refused = Refused {
+            error: io::Error::new(io::ErrorKind::InvalidInput, "bad piece size"),
+            then,
+            buf: IoBuf {
+                bytes: vec![1, 2, 3],
+                filled: 2,
+            },
+        };
+        assert_eq!(refused.error().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(refused.to_string(), "bad piece size");
+        assert!(format!("{refused:?}").contains("Refused"));
+        assert!(format!("{refused:?}").contains("bad piece size"));
+        assert_eq!(
+            refused.source().expect("source").to_string(),
+            "bad piece size"
+        );
+        assert!(!dropped.load(Ordering::Acquire));
+
+        let (error, then, buf) = refused.into_parts();
+        assert!(!dropped.load(Ordering::Acquire));
+        assert_eq!(buf.bytes, vec![1, 2, 3]);
+        assert_eq!(buf.filled, 2);
+        let recovered = downcast_recovered(then(IoDone {
+            buf,
+            result: Err(error),
+        }));
+        assert_eq!(recovered.guard_id, 77);
+        assert_eq!(recovered.error_kind, io::ErrorKind::InvalidInput);
+        assert_eq!(recovered.error_message, "bad piece size");
+        assert!(dropped.load(Ordering::Acquire));
+
+        // `From<Refused<T, B>> for io::Error` preserves kind and message.
+        let (then2, dropped2) = tracked_res_then::<()>(88);
+        let refused2 = Refused {
+            error: io::Error::new(io::ErrorKind::PermissionDenied, "denied"),
+            then: then2,
+            buf: (),
+        };
+        let converted: io::Error = refused2.into();
+        assert!(dropped2.load(Ordering::Acquire));
+        assert_eq!(converted.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(converted.to_string(), "denied");
+
+        // `into_error` preserves kind and message.
+        let (then3, dropped3) = tracked_res_then::<()>(99);
+        let refused3 = Refused {
+            error: io::Error::other("other refusal"),
+            then: then3,
+            buf: (),
+        };
+        let converted3 = refused3.into_error();
+        assert!(dropped3.load(Ordering::Acquire));
+        assert_eq!(converted3.kind(), io::ErrorKind::Other);
+        assert_eq!(converted3.to_string(), "other refusal");
+    }
+
+    #[test]
+    fn fake_engine_refusal_hands_back_continuation_and_buffer_without_dropping() {
+        let engine = FakeEngine::default();
+        let taken = Cell::new(false);
+
+        // `Then::Io` + `IoBuf`.
+        let (then, dropped) = tracked_io_then(11);
+        let refused = engine
+            .submit(
+                Request::Recv { sock: 0 },
+                IoBuf {
+                    bytes: vec![9, 8, 7],
+                    filled: 0,
+                }
+                .into(),
+                Then::Io(then),
+                None,
+                &taken,
+            )
+            .unwrap_err();
+        assert!(!taken.get());
+        assert!(!dropped.load(Ordering::Acquire));
+        let refused = super::refused_io(refused);
+        assert!(!dropped.load(Ordering::Acquire));
+        assert_eq!(refused.buf.bytes, vec![9, 8, 7]);
+        assert_eq!(refused.error.kind(), io::ErrorKind::Other);
+        let frame = downcast_recovered((refused.then)(IoDone {
+            buf: refused.buf,
+            result: Err(refused.error),
+        }));
+        assert_eq!(frame.guard_id, 11);
+        assert!(frame.error_message.contains("fake engine refused"));
+
+        // `Then::Owned` + `OwnedMemory`.
+        let (mut mem, mem_dropped) = OwnedMemory::new(55, vec![4, 5, 6]);
+        let region = Region::of(&mut mem);
+        let (then, then_dropped) = tracked_owned_then(12);
+        let refused = engine
+            .submit(
+                Request::Read {
+                    file: 0,
+                    offset: 0,
+                    piece: 64,
+                },
+                Buf::Region(region),
+                Then::owned(mem, then),
+                None,
+                &taken,
+            )
+            .unwrap_err();
+        assert!(!taken.get());
+        assert!(!mem_dropped.load(Ordering::Acquire));
+        assert!(!then_dropped.load(Ordering::Acquire));
+        let refused = super::refused_owned::<OwnedMemory>(refused);
+        assert!(!mem_dropped.load(Ordering::Acquire));
+        assert!(!then_dropped.load(Ordering::Acquire));
+        assert_eq!(refused.buf.tag, 55);
+        assert_eq!(refused.buf.bytes, vec![4, 5, 6]);
+        drop(refused);
+        assert!(mem_dropped.load(Ordering::Acquire));
+        assert!(then_dropped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn completed_async_io_refuses_every_submission_and_returns_continuation_and_buffer() {
+        for io in all_backends() {
+            io.complete();
+
+            // `read`
+            let (then, dropped) = tracked_io_then(1);
+            let refused = io
+                .read(
+                    dummy_file(),
+                    0,
+                    IoBuf {
+                        bytes: vec![1, 2, 3, 4],
+                        filled: 0,
+                    },
+                    then,
+                )
+                .unwrap_err();
+            assert!(!dropped.load(Ordering::Acquire));
+            assert_eq!(refused.buf.bytes, vec![1, 2, 3, 4]);
+            assert_eq!(refused.error.kind(), io::ErrorKind::Other);
+            assert!(refused.error.to_string().contains("complete"));
+            assert_eq!(io.pending(), 0);
+            assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+            let frame = downcast_recovered((refused.then)(IoDone {
+                buf: refused.buf,
+                result: Err(refused.error),
+            }));
+            assert_eq!(frame.guard_id, 1);
+
+            // `read_with`
+            let (then, dropped) = tracked_io_then(2);
+            let refused = io
+                .read_with(
+                    dummy_file(),
+                    0,
+                    IoBuf {
+                        bytes: vec![5; 8],
+                        filled: 0,
+                    },
+                    ReadOptions::with_piece(4096),
+                    then,
+                )
+                .unwrap_err();
+            assert!(!dropped.load(Ordering::Acquire));
+            assert_eq!(refused.buf.bytes, vec![5; 8]);
+            assert_eq!(io.pending(), 0);
+            assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+            drop(refused);
+            assert!(dropped.load(Ordering::Acquire));
+
+            // `read_into`
+            let (mem, mem_dropped) = OwnedMemory::new(201, vec![7; 16]);
+            let (then, then_dropped) = tracked_owned_then(3);
+            let refused = io.read_into(dummy_file(), 0, mem, then).unwrap_err();
+            assert!(!mem_dropped.load(Ordering::Acquire));
+            assert!(!then_dropped.load(Ordering::Acquire));
+            assert_eq!(refused.buf.tag, 201);
+            assert_eq!(refused.buf.bytes, vec![7; 16]);
+            assert_eq!(io.pending(), 0);
+            assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+            drop(refused);
+            assert!(mem_dropped.load(Ordering::Acquire));
+            assert!(then_dropped.load(Ordering::Acquire));
+
+            // `write`
+            let (then, dropped) = tracked_io_then(4);
+            let refused = io
+                .write(
+                    dummy_file(),
+                    0,
+                    IoBuf {
+                        bytes: vec![1, 2],
+                        filled: 2,
+                    },
+                    then,
+                )
+                .unwrap_err();
+            assert!(!dropped.load(Ordering::Acquire));
+            assert_eq!(refused.buf.bytes, vec![1, 2]);
+            assert_eq!(io.pending(), 0);
+            drop(refused);
+
+            // `send`, `send_with`, `recv`, `recv_with`, `send_to`
+            let (then, dropped) = tracked_io_then(5);
+            let refused = io
+                .send(
+                    dummy_sock(),
+                    IoBuf {
+                        bytes: vec![9],
+                        filled: 1,
+                    },
+                    then,
+                )
+                .unwrap_err();
+            assert!(!dropped.load(Ordering::Acquire));
+            assert_eq!(refused.buf.bytes, vec![9]);
+            drop(refused);
+
+            let (then, dropped) = tracked_io_then(6);
+            let refused = io
+                .send_with(
+                    dummy_sock(),
+                    IoBuf {
+                        bytes: vec![8],
+                        filled: 1,
+                    },
+                    OpOptions::default(),
+                    then,
+                )
+                .unwrap_err();
+            assert!(!dropped.load(Ordering::Acquire));
+            assert_eq!(refused.buf.bytes, vec![8]);
+            drop(refused);
+
+            let (then, dropped) = tracked_io_then(7);
+            let refused = io
+                .recv(
+                    dummy_sock(),
+                    IoBuf {
+                        bytes: vec![0; 4],
+                        filled: 0,
+                    },
+                    then,
+                )
+                .unwrap_err();
+            assert!(!dropped.load(Ordering::Acquire));
+            assert_eq!(refused.buf.bytes.len(), 4);
+            drop(refused);
+
+            let (then, dropped) = tracked_io_then(8);
+            let refused = io
+                .recv_with(
+                    dummy_sock(),
+                    IoBuf {
+                        bytes: vec![0; 4],
+                        filled: 0,
+                    },
+                    OpOptions::default(),
+                    then,
+                )
+                .unwrap_err();
+            assert!(!dropped.load(Ordering::Acquire));
+            assert_eq!(refused.buf.bytes.len(), 4);
+            drop(refused);
+
+            let (then, dropped) = tracked_io_then(9);
+            let refused = io
+                .send_to(
+                    dummy_sock(),
+                    loopback(),
+                    IoBuf {
+                        bytes: vec![3],
+                        filled: 1,
+                    },
+                    then,
+                )
+                .unwrap_err();
+            assert!(!dropped.load(Ordering::Acquire));
+            assert_eq!(refused.buf.bytes, vec![3]);
+            drop(refused);
+
+            // `accept`, `accept_with`, `connect`, `connect_with`, `open_path`, `open_file`, `rename`, `file_len`
+            let (then, dropped) = tracked_res_then(10);
+            let refused = io.accept(dummy_sock(), then).unwrap_err();
+            assert!(!dropped.load(Ordering::Acquire));
+            let frame = downcast_recovered((refused.then)(Err(refused.error)));
+            assert_eq!(frame.guard_id, 10);
+
+            let (then, dropped) = tracked_res_then(11);
+            let refused = io
+                .accept_with(dummy_sock(), OpOptions::default(), then)
+                .unwrap_err();
+            assert!(!dropped.load(Ordering::Acquire));
+            drop(refused);
+
+            let (then, dropped) = tracked_res_then(12);
+            let refused = io.connect(dummy_sock(), loopback(), then).unwrap_err();
+            assert!(!dropped.load(Ordering::Acquire));
+            drop(refused);
+
+            let (then, dropped) = tracked_res_then(13);
+            let refused = io
+                .connect_with(dummy_sock(), loopback(), OpOptions::default(), then)
+                .unwrap_err();
+            assert!(!dropped.load(Ordering::Acquire));
+            let frame = downcast_recovered((refused.then)(Err(refused.error)));
+            assert_eq!(frame.guard_id, 13);
+
+            let (then, dropped) = tracked_res_then(14);
+            let refused = io
+                .open_path(Path::new("x"), OpenSpec::default(), then)
+                .unwrap_err();
+            assert!(!dropped.load(Ordering::Acquire));
+            drop(refused);
+
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                let (then, dropped) = tracked_res_then(15);
+                let refused = io
+                    .open_file(Path::new("x"), libc::O_RDONLY, 0, then)
+                    .unwrap_err();
+                assert!(!dropped.load(Ordering::Acquire));
+                drop(refused);
+            }
+
+            let (then, dropped) = tracked_res_then(16);
+            let refused = io.rename(Path::new("a"), Path::new("b"), then).unwrap_err();
+            assert!(!dropped.load(Ordering::Acquire));
+            drop(refused);
+
+            let (then, dropped) = tracked_res_then(17);
+            let refused = io.file_len(dummy_file(), then).unwrap_err();
+            assert!(!dropped.load(Ordering::Acquire));
+            let frame = downcast_recovered((refused.then)(Err(refused.error)));
+            assert_eq!(frame.guard_id, 17);
+
+            assert_eq!(io.pending(), 0);
+            assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[test]
+    fn validation_refusals_return_continuation_and_buffer_without_dropping() {
+        let io = AsyncIo::open().unwrap();
+
+        // Empty read buffer.
+        let (then, dropped) = tracked_io_then(30);
+        let refused = io
+            .read(dummy_file(), 0, IoBuf::default(), then)
+            .unwrap_err();
+        assert!(!dropped.load(Ordering::Acquire));
+        assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+        assert!(refused.buf.bytes.is_empty());
+        drop(refused);
+        assert!(dropped.load(Ordering::Acquire));
+
+        // Bad `ReadOptions::piece` on `read_with`.
+        for bad in [0, MAX_PIECE + 1] {
+            let (then, dropped) = tracked_io_then(31);
+            let refused = io
+                .read_with(
+                    dummy_file(),
+                    0,
+                    IoBuf {
+                        bytes: vec![1, 2, 3],
+                        filled: 0,
+                    },
+                    ReadOptions::with_piece(bad),
+                    then,
+                )
+                .unwrap_err();
+            assert!(!dropped.load(Ordering::Acquire));
+            assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(refused.buf.bytes, vec![1, 2, 3]);
+            drop(refused);
+        }
+
+        // Empty region on `read_into` and bad piece on `read_into_with`.
+        let (mem, mem_dropped) = OwnedMemory::new(32, Vec::new());
+        let (then, then_dropped) = tracked_owned_then(32);
+        let refused = io.read_into(dummy_file(), 0, mem, then).unwrap_err();
+        assert!(!mem_dropped.load(Ordering::Acquire));
+        assert!(!then_dropped.load(Ordering::Acquire));
+        assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(refused.buf.tag, 32);
+        drop(refused);
+        assert!(mem_dropped.load(Ordering::Acquire));
+        assert!(then_dropped.load(Ordering::Acquire));
+
+        let (mem, mem_dropped) = OwnedMemory::new(33, vec![42; 8]);
+        let (then, then_dropped) = tracked_owned_then(33);
+        let refused = io
+            .read_into_with(dummy_file(), 0, mem, ReadOptions::with_piece(0), then)
+            .unwrap_err();
+        assert!(!mem_dropped.load(Ordering::Acquire));
+        assert!(!then_dropped.load(Ordering::Acquire));
+        assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(refused.buf.tag, 33);
+        assert_eq!(refused.buf.bytes, vec![42; 8]);
+        drop(refused);
+
+        // Zero-filled and over-filled `write`.
+        for filled in [0, 5] {
+            let (then, dropped) = tracked_io_then(34);
+            let refused = io
+                .write(
+                    dummy_file(),
+                    0,
+                    IoBuf {
+                        bytes: vec![1, 2, 3],
+                        filled,
+                    },
+                    then,
+                )
+                .unwrap_err();
+            assert!(!dropped.load(Ordering::Acquire));
+            assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(refused.buf.bytes, vec![1, 2, 3]);
+            assert_eq!(refused.buf.filled, filled);
+            drop(refused);
+        }
+
+        // Over-filled `send`, `send_with`, `send_to`.
+        let (then, dropped) = tracked_io_then(35);
+        let refused = io
+            .send(
+                dummy_sock(),
+                IoBuf {
+                    bytes: vec![1],
+                    filled: 2,
+                },
+                then,
+            )
+            .unwrap_err();
+        assert!(!dropped.load(Ordering::Acquire));
+        assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+        drop(refused);
+
+        let (then, dropped) = tracked_io_then(36);
+        let refused = io
+            .send_with(
+                dummy_sock(),
+                IoBuf {
+                    bytes: vec![1],
+                    filled: 2,
+                },
+                OpOptions::default(),
+                then,
+            )
+            .unwrap_err();
+        assert!(!dropped.load(Ordering::Acquire));
+        assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+        drop(refused);
+
+        let (then, dropped) = tracked_io_then(37);
+        let refused = io
+            .send_to(
+                dummy_sock(),
+                loopback(),
+                IoBuf {
+                    bytes: vec![1],
+                    filled: 2,
+                },
+                then,
+            )
+            .unwrap_err();
+        assert!(!dropped.load(Ordering::Acquire));
+        assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+        drop(refused);
+
+        // `open_path` with neither read nor write.
+        let (then, dropped) = tracked_res_then(38);
+        let refused = io
+            .open_path(
+                Path::new("x"),
+                OpenSpec {
+                    read: false,
+                    write: false,
+                    ..OpenSpec::default()
+                },
+                then,
+            )
+            .unwrap_err();
+        assert!(!dropped.load(Ordering::Acquire));
+        assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+        drop(refused);
+
+        assert_eq!(io.pending(), 0);
+        assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn engine_refusals_on_uring_and_positional_return_continuation_without_dropping() {
+        for io in all_backends() {
+            // Engine-level NUL byte rejection in `Uring::kind` / `positional::kind`.
+            let (then, dropped) = tracked_res_then(50);
+            let refused = io
+                .open_path(Path::new("bad\0path"), OpenSpec::default(), then)
+                .unwrap_err();
+            assert!(!dropped.load(Ordering::Acquire));
+            assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(io.pending(), 0);
+            assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+            let frame = downcast_recovered((refused.then)(Err(refused.error)));
+            assert_eq!(frame.guard_id, 50);
+            assert_eq!(frame.error_kind, io::ErrorKind::InvalidInput);
+
+            let (then, dropped) = tracked_res_then(51);
+            let refused = io
+                .open_file(Path::new("bad\0path"), libc::O_RDONLY, 0, then)
+                .unwrap_err();
+            assert!(!dropped.load(Ordering::Acquire));
+            assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(io.pending(), 0);
+            assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+            drop(refused);
+
+            let (then, dropped) = tracked_res_then(52);
+            let refused = io
+                .rename(Path::new("a"), Path::new("b\0c"), then)
+                .unwrap_err();
+            assert!(!dropped.load(Ordering::Acquire));
+            assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(io.pending(), 0);
+            assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+            drop(refused);
+        }
+    }
+
+    #[test]
+    fn question_mark_converts_refused_into_io_error() {
+        fn try_read(io: &AsyncIo) -> io::Result<()> {
+            let (then, _) = tracked_io_then(60);
+            io.read(dummy_file(), 0, IoBuf::default(), then)?;
+            Ok(())
+        }
+        fn try_connect(io: &AsyncIo) -> io::Result<OpId> {
+            let (then, _) = tracked_res_then(61);
+            let id = io.connect_with(dummy_sock(), loopback(), OpOptions::default(), then)?;
+            Ok(id)
+        }
+        let io = AsyncIo::open().unwrap();
+        let err = try_read(&io).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        io.complete();
+        let err = try_connect(&io).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert!(err.to_string().contains("complete"));
+        assert_eq!(io.pending(), 0);
     }
 }

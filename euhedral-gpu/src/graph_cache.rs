@@ -240,7 +240,8 @@ const UNRECORDABLE: u64 = 2;
 
 /// The consecutive failed recordings or re-records of a key after which it is unrecordable. One transient refusal by the driver (another thread's work
 /// in the context can invalidate a capture) does not cost the key its replay; a key that keeps failing stops paying for
-/// recordings that run its work and are thrown away. At most 3: a key's count shares the word of its tag (two spare bits).
+/// recordings that run its work and are thrown away. At most 3: a key's count shares the three state bits (`61..64`) of
+/// `FailedSlot::word` with the empty and claiming states.
 pub const MAX_FAILED_RECORDINGS: u64 = 3;
 const _: () = assert!(MAX_FAILED_RECORDINGS >= 1 && MAX_FAILED_RECORDINGS <= 3);
 
@@ -272,8 +273,8 @@ const _: () = assert!(STATE_UNRECORDABLE < STATE_CLAIMING && STATE_CLAIMING <= 7
 /// if a writer is preempted mid-update while immediately retrying a concurrently completed transition.
 const MAX_READ_RETRIES: usize = 8;
 
-/// Consecutive scans a writer tolerates the same `STATE_CLAIMING` sequence before cancelling a
-/// preempted claimer so updates remain lock-free without cancelling an active verification scan.
+/// Consecutive scans a writer tolerates the same `STATE_CLAIMING` sequence before canceling a
+/// preempted claimer so updates remain lock-free without canceling an active verification scan.
 const STUCK_CLAIM_SCANS: usize = 64;
 
 const fn fold_tag(tag: u64) -> u64 {

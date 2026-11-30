@@ -439,6 +439,28 @@ mod tests {
     }
 
     #[test]
+    fn reused_args_growing_storage_zeroes_stale_padding() {
+        #[derive(Clone, Copy)]
+        #[repr(C, align(64))]
+        struct Wide([u8; 64]);
+        // SAFETY: plain bytes, no padding.
+        unsafe impl KernelArg for Wide {}
+
+        let fresh = Args::new().arg(1u8).arg(Wide([4; 64]));
+        let mut reused = Args::new().arg(u64::MAX);
+        let initial_len = reused.storage.len();
+        reused.clear();
+        reused.push(1u8).push(Wide([4; 64]));
+        assert!(
+            reused.storage.len() > initial_len,
+            "second push must resize storage while zeroing stale padding"
+        );
+        assert_eq!(reused, fresh);
+        assert_eq!(fresh, reused);
+        assert_eq!(reused.clone(), fresh);
+    }
+
+    #[test]
     fn assign_after_clear_preserves_equality_with_mixed_alignments() {
         let fresh = Args::new().arg(5u32).arg(0x30u64);
 

@@ -38,6 +38,7 @@
 
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::{BTreeSet, VecDeque};
+use std::fmt;
 use std::io;
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
@@ -60,7 +61,7 @@ use self::sys::{
 };
 use super::{
     AsyncIo, AsyncIoOptions, Buf, Cancelled, Engine as EngineTrait, IoBackend, LimitPassed,
-    MAX_PIECE, OpId, OpenSpec, Request, Then, conclude as conclude_io, invalid,
+    MAX_PIECE, OpId, OpenSpec, Request, SubmitRefused, Then, conclude as conclude_io, invalid,
 };
 
 mod handles;
@@ -590,6 +591,15 @@ impl Engine {
         options: AsyncIoOptions,
         max_piece: usize,
     ) -> io::Result<Self> {
+        Self::with_capacity(sys, options, max_piece, MAX_OPS as u32)
+    }
+
+    pub(super) fn with_capacity(
+        sys: Arc<dyn Sys>,
+        options: AsyncIoOptions,
+        max_piece: usize,
+        max_ops: u32,
+    ) -> io::Result<Self> {
         let handle = sys.create_port()?;
         let port = Port {
             sys: sys.clone(),
@@ -620,7 +630,7 @@ impl Engine {
                 limits: BTreeSet::new(),
                 new_limits: limits.consumer(),
             }),
-            slab: Slab::new(MAX_OPS as u32),
+            slab: Slab::new(max_ops),
             last_serial: AtomicU64::new(0),
             limits: limits.producer(),
             routes: HandleStates::default(),
@@ -673,13 +683,32 @@ impl Engine {
             rec: NonNull::new(cell.rec()).expect("a record"),
         }
     }
+}
 
+/// Why [`Engine::begin`] could not claim a slab slot for an operation, handing `op` back so its
+/// continuation, buffer, and any freshly created accept socket stay with the caller.
+struct BeginRefused {
+    error: io::Error,
+    op: Op,
+}
+
+impl fmt::Debug for BeginRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BeginRefused")
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Engine {
     /// A slot for `op`, in `state`: its record is filled, and nothing else refers to it.
-    fn begin(&self, op: Op, state: State) -> io::Result<Held> {
-        let slot = self
-            .slab
-            .alloc()
-            .ok_or_else(|| io::Error::other("too many operations in flight"))?;
+    fn begin(&self, op: Op, state: State) -> Result<Held, Box<BeginRefused>> {
+        let Some(slot) = self.slab.alloc() else {
+            return Err(Box::new(BeginRefused {
+                error: io::Error::other("too many operations in flight"),
+                op,
+            }));
+        };
         let cell = self.cell(slot);
         let serial = self.last_serial.fetch_add(1, Ordering::Relaxed) + 1;
         let (route, ring) = match &op.route {
@@ -1290,7 +1319,7 @@ impl Engine {
     /// Starts the operation: its slot, then its call. The slot stays `Issuing` until the call is
     /// made (or, on a ring or the pool, until the entry or the job is handed over), so nothing
     /// that completes or fails operations touches the record while it is being filled.
-    fn start(&self, mut op: Op, taken: &Cell<bool>) -> io::Result<OpId> {
+    fn start(&self, mut op: Op, taken: &Cell<bool>) -> Result<OpId, Box<BeginRefused>> {
         let awaiting = op.awaiting;
         let socket = op.kind.is_socket();
         let refused = op.refused.take();
@@ -1886,14 +1915,16 @@ impl EngineTrait for Engine {
         then: Then,
         limit: Option<Duration>,
         taken: &Cell<bool>,
-    ) -> io::Result<OpId> {
+    ) -> Result<OpId, SubmitRefused> {
         let mut op = match request {
             Request::Read {
                 file,
                 offset,
                 piece,
             } => {
-                self.check_handle(file, false)?;
+                if let Err(error) = self.check_handle(file, false) {
+                    return Err(SubmitRefused { error, buf, then });
+                }
                 let (route, join) = self.file_route(file);
                 Self::op(
                     Kind::Read {
@@ -1908,22 +1939,30 @@ impl EngineTrait for Engine {
                 .after(join, file)
             }
             Request::Write { file, offset } => {
-                self.check_handle(file, false)?;
+                if let Err(error) = self.check_handle(file, false) {
+                    return Err(SubmitRefused { error, buf, then });
+                }
                 let (route, join) = self.file_route(file);
                 Self::op(Kind::Write { file, offset }, route, buf, then).after(join, file)
             }
             Request::Send { sock, piece } => {
-                self.check_handle(sock, true)?;
+                if let Err(error) = self.check_handle(sock, true) {
+                    return Err(SubmitRefused { error, buf, then });
+                }
                 let join = self.join_port(sock, true);
                 Self::op(Kind::Send { sock, piece }, Route::Port, buf, then).after(join, sock)
             }
             Request::Recv { sock } => {
-                self.check_handle(sock, true)?;
+                if let Err(error) = self.check_handle(sock, true) {
+                    return Err(SubmitRefused { error, buf, then });
+                }
                 let join = self.join_port(sock, true);
                 Self::op(Kind::Recv { sock }, Route::Port, buf, then).after(join, sock)
             }
             Request::SendTo { sock, to } => {
-                self.check_handle(sock, true)?;
+                if let Err(error) = self.check_handle(sock, true) {
+                    return Err(SubmitRefused { error, buf, then });
+                }
                 let join = self.join_port(sock, true);
                 let mut op =
                     Self::op(Kind::SendTo { sock }, Route::Port, buf, then).after(join, sock);
@@ -1931,9 +1970,14 @@ impl EngineTrait for Engine {
                 op
             }
             Request::Accept { listener } => {
-                self.check_handle(listener, true)?;
+                if let Err(error) = self.check_handle(listener, true) {
+                    return Err(SubmitRefused { error, buf, then });
+                }
                 let join = self.join_port(listener, true);
-                let socket = self.sys.accept_socket(listener)?;
+                let socket = match self.sys.accept_socket(listener) {
+                    Ok(socket) => socket,
+                    Err(error) => return Err(SubmitRefused { error, buf, then }),
+                };
                 self.forget(socket);
                 let mut op = Self::op(Kind::Accept { listener }, Route::Port, buf, then)
                     .after(join, listener);
@@ -1944,11 +1988,15 @@ impl EngineTrait for Engine {
                 op
             }
             Request::Connect { sock, to } => {
-                self.check_handle(sock, true)?;
+                if let Err(error) = self.check_handle(sock, true) {
+                    return Err(SubmitRefused { error, buf, then });
+                }
                 let join = self.join_port(sock, true);
                 // `ConnectEx` needs a bound socket.
-                if !matches!(join, Join::Refused(_)) {
-                    self.sys.bind_any(sock, &SockAddr::unspecified(to))?;
+                if !matches!(join, Join::Refused(_))
+                    && let Err(error) = self.sys.bind_any(sock, &SockAddr::unspecified(to))
+                {
+                    return Err(SubmitRefused { error, buf, then });
                 }
                 let mut op =
                     Self::op(Kind::Connect { sock }, Route::Port, buf, then).after(join, sock);
@@ -1963,22 +2011,34 @@ impl EngineTrait for Engine {
             }
             Request::FileLen { file } => Self::op(Kind::FileLen { file }, Route::Pool, buf, then),
             #[cfg(any(target_os = "linux", target_os = "android"))]
-            Request::OpenAt { .. } => return Err(invalid("open_file is not available here")),
+            Request::OpenAt { .. } => {
+                return Err(SubmitRefused {
+                    error: invalid("open_file is not available here"),
+                    buf,
+                    then,
+                });
+            }
         };
         op.deadline = limit.map(|limit| {
             self.sys
                 .now_ns()
                 .saturating_add(u64::try_from(limit.as_nanos()).unwrap_or(u64::MAX))
         });
-        // An accept's socket made above is closed if no slot can be had.
-        let accepted = op.accepting.as_ref().map(|accepting| accepting.socket);
-        let started = self.start(op, taken);
-        if started.is_err()
-            && let Some(socket) = accepted
-        {
-            self.sys.close_socket(socket);
+        match self.start(op, taken) {
+            Ok(id) => Ok(id),
+            Err(refused) => {
+                let BeginRefused { error, op } = *refused;
+                // An accept's socket made above is closed if no slot can be had.
+                if let Some(accepting) = op.accepting {
+                    self.sys.close_socket(accepting.socket);
+                }
+                Err(SubmitRefused {
+                    error,
+                    buf: op.buf,
+                    then: op.then,
+                })
+            }
         }
-        started
     }
 
     fn cancel(&self, id: OpId) {

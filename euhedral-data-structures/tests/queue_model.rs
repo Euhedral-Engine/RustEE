@@ -227,10 +227,18 @@ macro_rules! model_tests {
 
             #[test]
             fn unbounded_queues_match_a_vecdeque_over_random_operations() {
-                for chunk_size in [2, 3, 4, 8, 16] {
-                    for max_pooled in [0, 1, 3] {
-                        for seed in 1..=60 {
-                            run($queue::with_pool(chunk_size, max_pooled), None, seed, 600);
+                let chunk_sizes: &[usize] = if cfg!(miri) {
+                    &[2, 4]
+                } else {
+                    &[2, 3, 4, 8, 16]
+                };
+                let max_pooled_values: &[usize] = if cfg!(miri) { &[0, 2] } else { &[0, 1, 3] };
+                let seeds = if cfg!(miri) { 1..=2 } else { 1..=60 };
+                let steps = if cfg!(miri) { 60 } else { 600 };
+                for &chunk_size in chunk_sizes {
+                    for &max_pooled in max_pooled_values {
+                        for seed in seeds.clone() {
+                            run($queue::with_pool(chunk_size, max_pooled), None, seed, steps);
                         }
                     }
                 }
@@ -238,9 +246,16 @@ macro_rules! model_tests {
 
             #[test]
             fn bounded_queues_match_a_vecdeque_over_random_operations() {
-                for capacity in [1, 2, 3, 4, 5, 7, 8, 9, 15] {
-                    for seed in 1..=60 {
-                        run($queue::bounded(capacity), Some(capacity), seed, 600);
+                let capacities: &[usize] = if cfg!(miri) {
+                    &[1, 3, 4]
+                } else {
+                    &[1, 2, 3, 4, 5, 7, 8, 9, 15]
+                };
+                let seeds = if cfg!(miri) { 1..=2 } else { 1..=60 };
+                let steps = if cfg!(miri) { 60 } else { 600 };
+                for &capacity in capacities {
+                    for seed in seeds.clone() {
+                        run($queue::bounded(capacity), Some(capacity), seed, steps);
                     }
                 }
             }

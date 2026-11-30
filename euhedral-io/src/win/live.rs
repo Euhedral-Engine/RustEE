@@ -310,10 +310,11 @@ fn a_handle_opened_without_overlapped_io_is_refused() {
         let path = scratch("sync");
         std::fs::write(&path, [1; 10]).unwrap();
         let file = std::fs::File::open(&path).unwrap();
-        let error = io
+        let refused = io
             .read(file.as_raw_handle(), 0, buf(10), then(1))
             .unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(refused.error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(refused.buf.bytes.len(), 10);
         drop(file);
         std::fs::remove_file(path).unwrap();
     });
@@ -742,10 +743,15 @@ fn a_handle_that_skips_the_port_on_success_is_refused() {
             )
         };
         assert_ne!(set, 0);
-        let error = io
+        let refused = io
             .read(file.as_raw_handle(), 0, buf(10), then(1))
             .unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error}");
+        assert_eq!(
+            refused.error.kind(),
+            std::io::ErrorKind::InvalidInput,
+            "{refused}"
+        );
+        assert_eq!(refused.buf.bytes.len(), 10);
         drop(file);
         std::fs::remove_file(path).unwrap();
     });

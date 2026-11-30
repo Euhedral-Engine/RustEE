@@ -97,6 +97,8 @@ struct State {
     /// How many entries each ring submit handed over.
     submit_sizes: Vec<usize>,
     panic_next_open: bool,
+    fail_accept_socket: Option<i32>,
+    fail_bind_any: Option<i32>,
     /// The clock of [`Sys::now_ns`].
     clock: u64,
 }
@@ -362,6 +364,14 @@ impl Sim {
 
     pub(super) fn fail_context_updates(&self) {
         self.s().fail_update = true;
+    }
+
+    pub(super) fn fail_accept_socket(&self, code: Option<i32>) {
+        self.s().fail_accept_socket = code;
+    }
+
+    pub(super) fn fail_bind_any(&self, code: Option<i32>) {
+        self.s().fail_bind_any = code;
     }
 
     pub(super) fn log(&self) -> Vec<String> {
@@ -750,6 +760,9 @@ impl Sys for Sim {
 
     fn accept_socket(&self, listener: Handle) -> io::Result<Handle> {
         let mut s = self.s();
+        if let Some(code) = s.fail_accept_socket {
+            return Err(io::Error::from_raw_os_error(code));
+        }
         let sock = Self::new_handle(&mut s);
         s.socks.insert(sock, SimSock::default());
         s.log
@@ -773,9 +786,11 @@ impl Sys for Sim {
     }
 
     fn bind_any(&self, sock: Handle, to: &SockAddr) -> io::Result<()> {
-        self.s()
-            .log
-            .push(format!("bind {sock:#x} family {}", to.family()));
+        let mut s = self.s();
+        if let Some(code) = s.fail_bind_any {
+            return Err(io::Error::from_raw_os_error(code));
+        }
+        s.log.push(format!("bind {sock:#x} family {}", to.family()));
         Ok(())
     }
 
