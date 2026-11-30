@@ -15,7 +15,7 @@ arm64 (Linux, macOS and Windows back ends) and is untested on mobile.
 |---|---|
 | [`euhedral-core`](euhedral-core/README.md) | Frames, the lattice (shards, fragments, caches), ingest sinks, routing and execution. |
 | [`euhedral-hardware-utils`](euhedral-hardware-utils/README.md) | CPU topology, thread affinity, pinned executors and resource-pressure monitoring. |
-| [`euhedral-data-structures`](euhedral-data-structures/README.md) | Cache-line padded atomics and lock-free chunked queues. |
+| [`euhedral-data-structures`](euhedral-data-structures/README.md) | Cache-line padded atomics, lock-free chunked queues, claim/lifecycle sync cells, and plain hot-path collections (`IndexedHeap`, `Slab`, intrusive `ListHead`/`ListLink`, `IndexPool`). |
 | [`euhedral-hashing`](euhedral-hashing/README.md) | xxHash64 for routing keys, ordered-chain ids and vectors. |
 | [`euhedral-memory`](euhedral-memory/README.md) | A location-agnostic memory and residency planner: budgets, owners with lifetimes, claims with priorities, give-back as frames, admission, arenas and a leak check; CUDA allocation backends (feature `cuda`). |
 | [`euhedral-graph`](euhedral-graph/README.md) | No-wait dataflow on the lattice: completions, a sequencer, joins, device lanes and stage graphs. |

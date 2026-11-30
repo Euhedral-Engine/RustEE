@@ -8,13 +8,15 @@ fields in the same order.
 **Terms.** The [top-level glossary](../GLOSSARY.md) covers the terms a user meets; this crate's [`GLOSSARY.md`](GLOSSARY.md) covers its implementation-level terms.
 
 **Where it sits.** No dependencies except `loom` under `--cfg loom`. It holds the padded atomics, the chunked
-queues in the four producer/consumer role pairs (single or multiple on each side), partitioned queues, and the
-cells and claims that threads meet at (`sync`).
+queues in the four producer/consumer role pairs (single or multiple on each side), partitioned queues, the
+cells and claims that threads meet at (`sync`), and plain zero-steady-state-allocation collections
+(`collections`).
 
 ## Modules
 
 | Module | Main types |
 |---|---|
+| [`collections`](src/collections/README.md) | `IndexedHeap<K>` (tombstone-free indexed binary min-heap), `Slab<T>` (dense slot table with intrusive free list), `ListHead` / `ListLink` / `SlotStore` (intrusive doubly-linked lists), and `IndexPool` (fixed-capacity free-index stack with double-release guard). |
 | [`queues::queue`](src/queues/queue.rs) | `Queue<T, P, C>` and its aliases `SpscQueue`, `MpscQueue`, `SpmcQueue`, `MpmcQueue`; the role handles `Producer` and `Consumer`; the roles `Single` and `Multi`; `Sink`, which a consumer can drain into. |
 | [`queues::partitioned`](src/queues/partitioned.rs) | `PartitionedQueue` (and its four aliases): independent queues behind one handle pair, with `PartitionedProducer` and `PartitionedConsumer`. |
 | `queues::PlainQueue` ([source](src/queues/plain_queue.rs)) | A single-thread FIFO with the same batch API and no synchronisation. |
@@ -82,6 +84,53 @@ for item in 0..3 {
 let mut taken = Vec::new();
 consumer.drain_all(|item| taken.push(item));
 assert_eq!(taken, [0, 1, 2]);
+```
+
+### Plain collections
+
+[`collections`](src/collections/README.md) provides single-owner (`&mut self`) structures that avoid
+steady-state heap allocations once warmed up or preallocated:
+
+- **`IndexedHeap<K>`**: tombstone-free binary min-heap keyed by dense `usize` slot indices (`O(1)`
+  `peek`/`contains`/`get`, `O(log n)` `push`/`pop`/`remove`/`update`/`set`, `O(len)` `clear`). Wrap
+  keys in `std::cmp::Reverse` for a max-heap.
+- **`Slab<T>`** and **`ListHead` / `ListLink`**: a dense slot table with an intrusive free list
+  inside vacant slots, paired with index-based intrusive doubly-linked lists that operate over a
+  `Slab<T>`, `Vec<T>`, or slice (`SlotStore`). Multiple lists can share one backing store.
+- **`IndexPool`**: a preallocated fixed-capacity free-index stack over `0..capacity` guarded by a
+  compact occupancy bitset so duplicate or out-of-bounds releases are refused in `O(1)`.
+
+```rust
+use std::cmp::Reverse;
+use euhedral_data_structures::collections::{
+    IndexPool, IndexedHeap, ListHead, ListLink, Slab,
+};
+
+struct Item {
+    label: &'static str,
+    link: ListLink,
+}
+
+let mut slab = Slab::with_capacity(4);
+let first = slab.insert(Item { label: "first", link: ListLink::new() });
+let second = slab.insert(Item { label: "second", link: ListLink::new() });
+
+let mut order = ListHead::new();
+assert!(order.push_back(&mut slab, first, |item| &mut item.link));
+assert!(order.push_back(&mut slab, second, |item| &mut item.link));
+assert!(order.move_to_back(&mut slab, first, |item| &mut item.link));
+assert_eq!(order.pop_front(&mut slab, |item| &mut item.link), Some(second));
+assert_eq!(slab[first].label, "first");
+
+let mut heap = IndexedHeap::with_capacity(4);
+assert_eq!(heap.push(first, Reverse(10u32)), Ok(()));
+assert_eq!(heap.push(second, Reverse(25u32)), Ok(()));
+assert_eq!(heap.pop(), Some((second, Reverse(25u32))));
+
+let mut pool = IndexPool::new(2);
+let slot = pool.acquire().unwrap();
+assert!(pool.release(slot));
+assert!(!pool.release(slot));
 ```
 
 ### Padded atomics
