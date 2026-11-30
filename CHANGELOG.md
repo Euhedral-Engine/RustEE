@@ -3,6 +3,26 @@
 Changes to the lattice's execution model, newest first. Each entry says what changed, why, how to use it, its exact
 semantics and the tests that pin it.
 
+## Device tests proving CUDA allocation retry succeeds after deferred frees (`euhedral-memory`, `euhedral-gpu`) (2026-11-30)
+
+**What.** Added `#[cfg(test)]`-only thread-local `CUDA_ERROR_OUT_OF_MEMORY` fault injection around the four CUDA driver allocation calls in `euhedral-memory/src/cuda/backends.rs` (`cuMemAlloc`, `cuMemAllocAsync`, `cuMemCreate`, and `cuMemHostAlloc`) along with eight real-device unit tests covering successful retry after deferred reclamation and double-OOM non-looping behavior across `DeviceMemory`, `StreamPool`, `Vmm::alloc_vmm`, and `PinnedHost`. Clarified the scope comment in `euhedral-gpu/tests/cuda_deferred.rs` and noted the unit device tests in `euhedral-memory/README.md`.
+
+**Why.** Previously, only `euhedral-gpu/tests/cuda_deferred.rs` exercised out-of-memory reclamation by asking `DeviceMemory` for more memory than the card holds, so both the first attempt and the retry failed; a backend that reclaimed deferred frees without retrying, or retried with the wrong size, still passed, and `StreamPool`, `Vmm::alloc_vmm`, and `PinnedHost` had no retry proof. Injecting a single first-attempt out-of-memory fault in unit tests proves the retry runs with the exact requested size and returns a real, usable allocation on the GPU with a small memory footprint and zero production overhead.
+
+**How to use.** No production API or runtime behavior changes. In non-test builds, the fault-injection helper compiles away completely and adds no public surface.
+
+**Semantics.**
+- On a single first-attempt `CUDA_ERROR_OUT_OF_MEMORY` with a pending deferred free on the device, each backend (`DeviceMemory::alloc`, `StreamPool::alloc`, `Vmm::alloc_vmm`, and `PinnedHost::alloc`) reclaims the queued deferred frees (`calls.pending() == 0`), retries the driver allocation once with the exact requested or aligned size, and returns a usable allocation that frees cleanly.
+- On two consecutive `CUDA_ERROR_OUT_OF_MEMORY` results, each backend reclaims deferred frees once and returns the retry's error without looping.
+- When no deferred frees are pending (`reclaim_deferred()` returns `false`), a single `CUDA_ERROR_OUT_OF_MEMORY` does not retry.
+- Each device unit test skips cleanly with `DEVICE-TEST-SKIPPED` when no CUDA driver or device is available, and fails closed when `EUHEDRAL_DEVICE_REQUIRED` is set.
+
+**Tests.** `euhedral-memory` (`cuda::backends::tests`, feature `cuda`):
+- `device_memory_oom_reclaims_deferred_frees_and_retries_successfully`, `device_memory_double_oom_reclaims_once_and_returns_error`
+- `stream_pool_oom_reclaims_deferred_frees_and_retries_successfully`, `stream_pool_double_oom_reclaims_once_and_returns_error`
+- `vmm_oom_reclaims_deferred_frees_and_retries_successfully`, `vmm_double_oom_reclaims_once_and_returns_error`
+- `pinned_host_oom_reclaims_deferred_frees_and_retries_successfully`, `pinned_host_double_oom_reclaims_once_and_returns_error`
+
 ## Miri shards transfer the Cargo registry from `miri-build` and run offline (build) (2026-11-29)
 
 **What.** Both `.github/workflows/ci.yml` and `.gitea/workflows/ci.yml` now pin `CARGO_HOME` to `$HOME/.cargo` after installing the nightly Miri toolchain in `miri-build` and `miri`, pack `$HOME/.cargo/registry/index` (and `$HOME/.cargo/registry/cache` when present) into `miri-build.tar.zst` alongside `target/miri` and `$HOME/.cache/miri`, unpack with `--no-same-owner`, and run every Miri shard's `Miri` step with `CARGO_NET_OFFLINE: "true"`. Updated `scripts/ci/miri_build.py`'s module docstring to match.
