@@ -1,7 +1,8 @@
 //! A stage that holds itself at a gate from inside `run` allocates nothing, after warm-up, whoever releases the gate:
 //! the driver once the stage is parked, the stage's own run before it returns, or a thread of its own. Nothing is
-//! retried: no registration with the completions, and `RetryCounts` stay at zero. This binary counts every allocation of
-//! the process, so it holds one test and runs alone.
+//! retried: no registration with the completions, and `RetryCounts` stay at zero. This binary counts allocations only on
+//! threads that opt in via `CountGuard` (the test driver and the releaser thread), ignoring `libtest`'s harness thread
+//! and any unrelated threads; it still holds one test and runs alone.
 #![allow(
     clippy::disallowed_types,
     reason = "test fixture: the slot the parked gate waits in is a standard lock, taken by the driver and the releaser"
@@ -12,6 +13,7 @@
 )]
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -28,12 +30,37 @@ use euhedral_graph::{
 
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 
+thread_local! {
+    static COUNT_THIS_THREAD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Enables allocation counting on the current thread until dropped.
+struct CountGuard {
+    previous: bool,
+}
+
+impl CountGuard {
+    fn enable() -> Self {
+        let previous = COUNT_THIS_THREAD.with(|flag| flag.replace(true));
+        Self { previous }
+    }
+}
+
+impl Drop for CountGuard {
+    fn drop(&mut self) {
+        let _ = COUNT_THIS_THREAD.try_with(|flag| flag.set(self.previous));
+    }
+}
+
 struct Counting;
 
-// SAFETY: every call is forwarded unchanged to the system allocator; the counter is an atomic.
+// SAFETY: every call is forwarded unchanged to the system allocator; `COUNT_THIS_THREAD` uses
+// `const` static TLS and `try_with` so it never allocates or panics during thread teardown.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        if COUNT_THIS_THREAD.try_with(Cell::get).unwrap_or(false) {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        }
         // SAFETY: the caller's contract, forwarded.
         unsafe { System.alloc(layout) }
     }
@@ -44,7 +71,9 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        if COUNT_THIS_THREAD.try_with(Cell::get).unwrap_or(false) {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        }
         // SAFETY: the caller's contract, forwarded.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -142,12 +171,15 @@ struct Releaser {
 
 impl Releaser {
     fn start(parked: Arc<Mutex<Option<Gate>>>) -> Self {
+        let ready = Arc::new(AtomicBool::new(false));
         let go = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
-            let (go, done, stop) = (go.clone(), done.clone(), stop.clone());
+            let (ready, go, done, stop) = (ready.clone(), go.clone(), done.clone(), stop.clone());
             thread::spawn(move || {
+                let _count = CountGuard::enable();
+                ready.store(true, Ordering::Release);
                 loop {
                     while !go.swap(false, Ordering::Acquire) {
                         if stop.load(Ordering::Acquire) {
@@ -161,6 +193,18 @@ impl Releaser {
                 }
             })
         };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !ready.load(Ordering::Acquire) {
+            assert!(
+                !thread.is_finished(),
+                "the releaser thread ended before ready"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "the releaser did not become ready in time"
+            );
+            std::hint::spin_loop();
+        }
         Self {
             go,
             done,
@@ -337,15 +381,58 @@ fn holds_allocate_nothing(release: Release) {
     );
 }
 
+struct SignalOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for SignalOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 #[test]
 fn a_stage_held_from_inside_run_allocates_nothing() {
-    // The counter sees allocations at all.
+    let _count = CountGuard::enable();
+
+    // The counter sees allocations on a counted thread.
     let probe = ALLOCATIONS.load(Ordering::Relaxed);
     drop(std::hint::black_box(Box::new(7u64)));
     assert!(
         ALLOCATIONS.load(Ordering::Relaxed) > probe,
         "the counting allocator is live"
     );
+
+    // Allocations on an uncounted thread (such as libtest's harness) do not affect `ALLOCATIONS`.
+    let bg_go = AtomicBool::new(false);
+    let bg_done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let _signal = SignalOnDrop(&bg_go);
+        let bg = scope.spawn(|| {
+            while !bg_go.load(Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+            for i in 0u64..16 {
+                drop(std::hint::black_box(Box::new(i)));
+            }
+            bg_done.store(true, Ordering::Release);
+        });
+        let before_bg = ALLOCATIONS.load(Ordering::Relaxed);
+        bg_go.store(true, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !bg_done.load(Ordering::Acquire) {
+            assert!(!bg.is_finished(), "background allocator thread ended");
+            assert!(
+                Instant::now() < deadline,
+                "background allocator thread did not finish in time"
+            );
+            std::hint::spin_loop();
+        }
+        let after_bg = ALLOCATIONS.load(Ordering::Relaxed);
+        assert_eq!(
+            after_bg, before_bg,
+            "allocations on an uncounted thread must not increment ALLOCATIONS"
+        );
+    });
+
     for release in [Release::Driver, Release::BeforeReturn, Release::Thread] {
         holds_allocate_nothing(release);
     }
