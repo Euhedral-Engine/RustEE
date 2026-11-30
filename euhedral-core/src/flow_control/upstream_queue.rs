@@ -443,8 +443,8 @@ impl UpstreamQueue {
     /// Completed handles are compacted lazily when dead entries are below the live handle count;
     /// subtracting `nonproductive_count` from the total retained entries cancels unswept completed
     /// unproductive handles so they never mask live productive ones. An unswept completed
-    /// productive handle transiently biases this count upward until [`service`](Self::service)
-    /// drops it in `O(1)`.
+    /// productive handle transiently biases this count upward until [`pull`](Self::pull) or
+    /// [`request`](Self::request) drops it in `O(1)`.
     pub fn productive_handle_count(&mut self) -> u64 {
         self.true_upstream_count();
         self.remove_completed_handles();
