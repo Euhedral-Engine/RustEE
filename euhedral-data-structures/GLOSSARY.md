@@ -3,7 +3,7 @@
 The implementation-level terms of [`euhedral-data-structures`](README.md): how its types are laid out and
 how the workspace polices locks. The types a user builds with (queues, `ClaimCell`, the lifecycle locks and
 `HotScope`) are in the [top-level glossary](../GLOSSARY.md). Paths are relative to this crate. Entries run
-from the lowest layer up: padding, queue storage, queues, the lock policy.
+from the lowest layer up: padding, queue storage, queues, collections, the lock policy.
 
 ## Padding
 
@@ -44,7 +44,8 @@ intrusive LIFO free list stored inside vacant slots, avoiding a separate free-li
 
 **intrusive list** ([`ListHead`, `ListLink`, `SlotStore`](src/collections/intrusive_list.rs)): an
 index-based doubly-linked list operating over a `Slab`, `Vec`, or slice so multiple independent lists
-can share one backing table with `O(1)` push, pop, unlink, move-to-front/back, and splice.
+can share one backing table with `O(1)` push, pop, unlink, and move-to-front/back, per-list ownership
+tracking, and `append` (`O(1)` when either list is empty, `O(other.len())` when both are non-empty).
 
 **index pool** ([`IndexPool`](src/collections/index_pool.rs)): a preallocated fixed-capacity
 free-index stack over `0..capacity` with a 1-bit-per-slot occupancy bitset that refuses duplicate or

@@ -117,10 +117,14 @@ impl<K> IndexedHeap<K> {
     }
 
     /// Removes all entries in `O(len)` time while retaining allocated capacity.
+    ///
+    /// Clears slot positions before dropping keys so the heap stays empty and consistent if a
+    /// key's [`Drop`] implementation panics.
     pub fn clear(&mut self) {
-        for (slot, _) in self.entries.drain(..) {
+        for &(slot, _) in &self.entries {
             self.positions[slot] = NONE;
         }
+        self.entries.clear();
     }
 
     /// Iterates over all `(slot, &key)` pairs currently in the heap in arbitrary heap order.
@@ -309,6 +313,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::collections::btree_map::Entry;
     use std::fmt::Debug;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
 
     fn assert_invariants<K: Ord + Debug>(heap: &IndexedHeap<K>) {
         for (idx, (slot, key)) in heap.entries.iter().enumerate() {
@@ -521,5 +526,94 @@ mod tests {
     fn set_rejects_sentinel_slot_index() {
         let mut heap = IndexedHeap::new();
         let _ = heap.set(usize::MAX, 1u32);
+    }
+
+    #[test]
+    fn clear_is_panic_safe_when_key_drop_panics() {
+        #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+        struct PanicOnDropKey {
+            value: u64,
+            panic_on_drop: bool,
+        }
+
+        impl Drop for PanicOnDropKey {
+            fn drop(&mut self) {
+                if self.panic_on_drop {
+                    panic!("key drop panicked");
+                }
+            }
+        }
+
+        let mut heap = IndexedHeap::with_capacity(8);
+        assert_eq!(
+            heap.push(
+                0,
+                PanicOnDropKey {
+                    value: 10,
+                    panic_on_drop: true,
+                }
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            heap.push(
+                1,
+                PanicOnDropKey {
+                    value: 20,
+                    panic_on_drop: false,
+                }
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            heap.push(
+                2,
+                PanicOnDropKey {
+                    value: 30,
+                    panic_on_drop: false,
+                }
+            ),
+            Ok(())
+        );
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            heap.clear();
+        }));
+        assert!(result.is_err());
+
+        assert!(heap.is_empty());
+        assert_eq!(heap.len(), 0);
+        assert_eq!(heap.peek(), None);
+        for slot in [0, 1, 2] {
+            assert!(!heap.contains(slot));
+            assert_eq!(heap.get(slot), None);
+        }
+        assert_invariants(&heap);
+
+        // Heap remains reusable after catching the unwind.
+        assert_eq!(
+            heap.push(
+                1,
+                PanicOnDropKey {
+                    value: 50,
+                    panic_on_drop: false,
+                }
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            heap.push(
+                0,
+                PanicOnDropKey {
+                    value: 5,
+                    panic_on_drop: false,
+                }
+            ),
+            Ok(())
+        );
+        assert_eq!(heap.pop().map(|(s, k)| (s, k.value)), Some((0, 5)));
+        assert_eq!(heap.pop().map(|(s, k)| (s, k.value)), Some((1, 50)));
+        assert!(heap.is_empty());
+        assert_invariants(&heap);
     }
 }
