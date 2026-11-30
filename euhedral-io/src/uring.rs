@@ -2104,8 +2104,9 @@ mod tests {
             io.request(1);
         }
         let pushed = lock!(&recorder.0).clone();
+        let key_id = io.key_id();
         assert_eq!(
-            pushed.iter().filter(|id| **id == crate::KEY_ID).count(),
+            pushed.iter().filter(|id| **id == key_id).count(),
             pushed.len() - 1,
             "the reap frame, as many times as it was pushed, and the one completion"
         );

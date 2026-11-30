@@ -3,6 +3,24 @@
 Changes to the lattice's execution model, newest first. Each entry says what changed, why, how to use it, its exact
 semantics and the tests that pin it.
 
+## Spread key-frame routing hashes per source (`euhedral-graph`, `euhedral-io`, `euhedral-memory`) (2026-11-30)
+
+**What.** `Completions`'s `PollFrame` (`euhedral-graph/src/completions.rs`), `IdleWatch`'s `DetachFrame` (`euhedral-graph/src/lake.rs`), and `AsyncIo`'s `ReapFrame` (`euhedral-io/src/lib.rs`) now derive their key-frame id hash and starting routing seed from the source's address via `euhedral_hashing::hasher_api::mix_with_zero_check`, replacing the fixed `0x9e37_79b9_7f4a_7c15` id and zero seed. `Moves`'s `PumpFrame` (`euhedral-memory/src/tiers.rs`) now also initializes its starting routing seed from its per-source id hash (and reads the mover's address via strict provenance `.addr()`). `euhedral-graph` and `euhedral-io` now depend directly on `euhedral-hashing` (with regenerated `BUILD.bazel` files).
+
+**Why.** `Completions`, `IdleWatch`, and `AsyncIo` previously shared one fixed id hash and a seed counting `1, 2, 3, ...`, so distinct live sources produced identical routing-hash sequences and collided on the same worker in lockstep. Even with a per-source id hash, starting the seed at `0` left `routing_hash_A(k) ^ routing_hash_B(k)` constant across pushes, so pairs whose id hashes agreed in their upper bits still collided in lockstep on power-of-two worker counts (and half of all pairs shared the same SMT lane). Seeding each key frame's push counter from its mixed source address makes every push of every source route independently.
+
+**How to use.** No API changes. Key frames remain unordered control frames (`RoutingPolicy::Anywhere`) pushed only from `request` so any idle worker can run or steal them.
+
+**Semantics.**
+- Each live `Completions`, `IdleWatch`, `AsyncIo`, and `Moves` instance assigns its key frame a non-zero `id_hash = mix_with_zero_check(addr)` derived from its `Arc` allocation address and starts its per-push `seed` at that `id_hash`.
+- Each `arm()` increments `seed` (wrapping) and calls `FrameHeader::randomize_hash(seed)`, keeping the frame unordered (`routing_hash != id_hash`), advancing its routing hash on every consecutive push, and producing independent routing-hash sequences across distinct live sources without constant-XOR lockstep.
+- `Lost` placeholder frames created when an `AsyncIo` continuation panics (dropped immediately during `reap`, never routed) now use `FrameHeader::new(0)` instead of sharing a key-frame constant.
+
+**Tests.** Deterministic unit tests (all four fail on the previous code):
+- `euhedral-graph`: `completions::tests::two_completions_sources_spread_poll_frame_routing_hashes` and `lake::tests::two_idle_watches_spread_detach_frame_routing_hashes`
+- `euhedral-io`: `tests::two_async_io_sources_spread_reap_frame_routing_hashes`
+- `euhedral-memory`: `tiers::two_moves_sources_spread_pump_frame_routing_hashes`
+
 ## Portable `IoBackend` and `AsyncIo::backend()` on all platforms (`euhedral-io`) (2026-11-30)
 
 **What.** Moved `IoBackend` and `AsyncIo::backend()` out of the Linux/Android-only module into `euhedral-io/src/lib.rs` so both exist on every platform where `AsyncIo` builds. Extended `IoBackend` (`#[repr(u8)]`) with explicit discriminants for all four backends (`IoUring = 0`, `Positional = 1`, `Iocp = 2`, `IoRing = 3`), added `IoBackend::as_u8`, `IoBackend::from_u8`, `From<IoBackend> for u8`, and `Display`, and added `Engine::backend(&self) -> IoBackend` across `Uring`, `Positional`, `linux::Platform`, and `win::Engine`.

@@ -7,8 +7,9 @@ worker, and the source hands out the continuation frames. See the [top-level glo
 
 Its operations are reads, writes, sends, receives, accepts and connects.
 
-**Where it sits.** It depends on [`euhedral-core`](../euhedral-core) and
-[`euhedral-data-structures`](../euhedral-data-structures) (`MpscQueue`), and, for the engines, on
+**Where it sits.** It depends on [`euhedral-core`](../euhedral-core),
+[`euhedral-data-structures`](../euhedral-data-structures) (`MpscQueue`),
+[`euhedral-hashing`](../euhedral-hashing) and, for the engines, on
 `io-uring` and `libc` (Linux and Android) or `windows-sys` (Windows). Nothing in the workspace depends
 on it; applications do. It does not re-export `euhedral-core`: import `Frame`, `LatticeSource` and the rest
 from there. Like the rest of the control plane it owns no thread and nothing in it waits.
