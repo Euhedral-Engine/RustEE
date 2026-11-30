@@ -896,6 +896,7 @@ mod tests {
         use crate::flow_control::{LatticeEdge, LatticeVertex, UpstreamHandle, UpstreamRegistry};
         use crate::generics::CloneableObject;
         use crate::impls::DefaultExecutor;
+        use euhedral_hardware_utils::util::CpuSet;
         use std::sync::atomic::AtomicBool;
 
         // Built-in `DefaultExecutor`: `accept` executes and finalizes frames directly.
@@ -916,7 +917,7 @@ mod tests {
         assert!(matches!(fates.lock().unwrap()[2], (13, Fate::Failed(_))));
 
         // Reopening with a built-in `UpstreamInterceptor` routes frames and propagates completion.
-        let registry = UpstreamRegistry::new();
+        let registry = UpstreamRegistry::with_topology(4, CpuSet::new());
         let vertex = LatticeVertex::new(&registry, "hot-source-test", 1);
         let edge = LatticeEdge::new(&registry, Arc::new(AtomicBool::new(false)));
         let downstream = TestReceiver::new();

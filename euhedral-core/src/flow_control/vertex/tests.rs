@@ -2765,7 +2765,7 @@ fn request_serving_pushed_preserves_last_push_decides_and_panic_containment() {
     );
 
     // ES-9 panic containment on built-in QueueSource and SingleUseSource during pull.
-    let panic_registry = UpstreamRegistry::new();
+    let panic_registry = UpstreamRegistry::with_topology(4, CpuSet::new());
     let (edge, _) = receiving_edge(&panic_registry);
     let vertex = LatticeVertex::new(&panic_registry, "panic-containment", 1);
     assert!(map(&vertex, &[0], &[Some(edge)]));

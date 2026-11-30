@@ -423,6 +423,7 @@ mod tests {
         use crate::flow_control::{LatticeEdge, LatticeVertex, UpstreamHandle, UpstreamRegistry};
         use crate::generics::CloneableObject;
         use crate::ingest::{IngestSink, QueueIngestSink};
+        use euhedral_hardware_utils::util::CpuSet;
         use std::sync::atomic::AtomicBool;
 
         // Custom receiver resolves to `FastReceiverRef::Custom`.
@@ -437,7 +438,7 @@ mod tests {
         assert!(custom_slot.fast_receiver().is_none());
 
         // Built-in `UpstreamInterceptor` resolves to `FastReceiverRef::Interceptor` and routes frames.
-        let registry = UpstreamRegistry::new();
+        let registry = UpstreamRegistry::with_topology(4, CpuSet::new());
         let vertex = LatticeVertex::new(&registry, "slot-test", 1);
         let edge = LatticeEdge::new(&registry, Arc::new(AtomicBool::new(false)));
         let downstream = TestReceiver::new();
