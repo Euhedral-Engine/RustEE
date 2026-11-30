@@ -121,7 +121,7 @@ nothing is claimed.
 
 **stage harness** ([`testing::StageHarness`](src/testing/stage.rs)): calls one custom stage's hooks (`run`, `pass_gate`, `abandoned`) on the calling thread with a context the test states (stage id, lane, waits, pool), and returns what the stage answered (and what a graph would make of it), whether it took a gate and how the gate was spent. No graph, lattice or worker; a released gate runs nothing. Feature `testing`.
 
-**abandoned hook** ([`Stage::abandoned`](src/stage_graph.rs)): Java `abandoned(home)`. Once per stage that never submitted, in stage order, at the quantum's quiesce: after the other lanes joined the home lane, before later quanta waiting on its stages are released and before the retirement is armed on home, with the home lane.
+**abandoned hook** ([`Stage::abandoned`](src/stage_graph.rs)): Java `abandoned(home)`. Once per stage that never submitted, in stage order, at the quantum's quiesce: only after every incoming `ExternalEdge` targeting the quantum has arrived (even after a kill or early stage failure) and every started frame, completion and killed-work hold has finished; after the other lanes joined the home lane, before later quanta waiting on its stages are released and before the retirement is armed on home, with the home lane.
 
 **retired hook** ([`Stage::retired`](src/stage_graph.rs)): Java `StageFrame.retired`. Once per stage that was attempted,
 in stage order, after the quantum's device work ended and before the quantum is handed on: the place to release what
