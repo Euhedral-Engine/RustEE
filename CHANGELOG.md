@@ -3,6 +3,28 @@
 Changes to the lattice's execution model, newest first. Each entry says what changed, why, how to use it, its exact
 semantics and the tests that pin it.
 
+## Constant-time hot paths in `GraphCache`, `InstancePool`, and `SpanBook` (`euhedral-gpu`) (2026-11-30)
+
+**What.** Replaced linear and quadratic hot-path scans across three `euhedral-gpu` structures:
+- `GraphCache` (`euhedral-gpu/src/graph_cache.rs`): replaced its flat `Vec<Entry<G, K>>` with a preallocated `HashMap<K, usize>` + `Slab<Entry<G, K>>` + intrusive `ListHead`/`ListLink` (from `euhedral-data-structures::collections`), adding `Hash` to `GraphCache`'s key bound (`K: Copy + Eq + Hash`, matching `SharedGraphCache`).
+- `InstancePool` (`euhedral-gpu/src/instances.rs`, backing `SharedGraphCache`): replaced full-table linear scans in `take`, `reserve`, `contains`, and `len` with a lock-free set-associative table (at most 8 slots per balanced set; 1 set covering the full capacity when `capacity <= 8`) and an atomic `live` slot counter.
+- `SpanBook` (`euhedral-gpu/src/spans.rs`): replaced `begin`'s linear slot scan with `IndexPool` from `euhedral-data-structures::collections`.
+
+**Why.** `GraphCache::run` and `contains` linearly scanned all cached entries (`O(n)`), eviction shifted the vector via `remove(0)` (`O(n)`), and `GraphCache::retain` called `remove(i)` inside a loop (`O(n^2)`). `InstancePool::take`, `contains`, and `len` scanned all slots (`O(n)`), and `InstancePool::reserve` scanned all slots on each retry (`O(n^2)` worst case under contention). `SpanBook::begin` linearly scanned its span ring for a free slot (`O(n)`).
+
+**How to use.**
+- `GraphCache` keys now require `Hash` in addition to `Copy + Eq`, matching `SharedGraphCache`. All other `GraphCache`, `SharedGraphCache`, and `Stream::span_*` method signatures are unchanged.
+
+**Semantics.**
+- `GraphCache`: `contains`, hit lookup in `run`, and FIFO eviction at capacity are `O(1)` with zero steady-state allocations on warm hits; `retain` removes rejected entries in a single non-allocating `O(n)` pass and leaves the cache consistent if the predicate unwinds. On a miss when full, `run` records the new graph before evicting the oldest entry so a failed recording preserves existing entries.
+- `InstancePool` / `SharedGraphCache`: total capacity is `slots.max(1)`, partitioned into `capacity.div_ceil(8)` balanced sets (every set has `1..=8` slots; capacities `<= 8` form one set with exact global LRU). Each key's 62-bit tag maps via `euhedral_hashing::hasher_api::mix` and multiply-high to its home set, bounding every `take`, `contains`, and uncontended `reserve`/eviction to at most 8 slot probes (`O(1)` independent of capacity). Eviction is per-set approximately least recently used; contended `reserve` retries at most `set_len <= 8` passes. `len()` reads an `AtomicUsize` maintained across `EMPTY <-> non-EMPTY` transitions in `O(1)` time without touching slots.
+- `SpanBook`: `begin`, `end`, `closed`, and `release` all run in `O(1)` time with zero allocations after construction, preserving generation checks, `Err(Invalid)` when `StreamOptions::spans == 0`, and `Err(Busy)` when all slots are open or unread.
+
+**Tests.** Unit tests in `euhedral-gpu`:
+- `graph_cache::tests::many_entries_lookup_fifo_eviction_and_retain_preserve_order_without_leaks`, `failed_record_on_full_cache_preserves_existing_entries`, and `retain_panic_leaves_cache_consistent`.
+- `instances::tests::set_partition_covers_every_slot_once_for_edge_capacities` and `take_reserve_and_contains_probe_at_most_way_slots_regardless_of_capacity` (verifying `<= 8` probes on 512-slot and 100-slot pools, per-set LRU eviction, and exact `len()` across all transitions).
+- `spans::tests::many_spans_acquire_release_exhaust_and_wrap_generation` (256-slot exhaustion, partial release, reuse, double-release refusal, and `u32::MAX -> 0` generation wraparound).
+
 ## Reusable hot-path `collections` and linear-time queue `fill` (`euhedral-data-structures`) (2026-11-30)
 
 **What.** Added `euhedral_data_structures::collections` with three reusable, single-owner, zero-steady-state-allocation structures—`IndexedHeap<K>`, `Slab<T>` paired with intrusive doubly-linked `ListHead` / `ListLink` / `SlotStore`, and `IndexPool`—along with a module README and crate README doctests. Replaced per-chunk `Vec::drain(..count)` in `Core::sp_fill` and `Core::mp_fill` (`euhedral-data-structures/src/queues/core.rs`) with a forward-cursor prefix drain guard (`VecPrefixDrain`) that shifts any unconsumed suffix at most once on return or unwind. Added a Miri shard in `scripts/ci/miri-shards.json` covering `collections::` and the `sp_fill`/`mp_fill`/`VecPrefixDrain` unit tests.
