@@ -3,6 +3,26 @@
 Changes to the lattice's execution model, newest first. Each entry says what changed, why, how to use it, its exact
 semantics and the tests that pin it.
 
+## Device tests proving CUDA allocation retry succeeds after deferred frees (`euhedral-memory`, `euhedral-gpu`) (2026-11-30)
+
+**What.** Added `#[cfg(test)]`-only thread-local `CUDA_ERROR_OUT_OF_MEMORY` fault injection around the four CUDA driver allocation calls in `euhedral-memory/src/cuda/backends.rs` (`cuMemAlloc`, `cuMemAllocAsync`, `cuMemCreate`, and `cuMemHostAlloc`) along with eight real-device unit tests covering successful retry after deferred reclamation and double-OOM non-looping behavior across `DeviceMemory`, `StreamPool`, `Vmm::alloc_vmm`, and `PinnedHost`. Clarified the scope comment in `euhedral-gpu/tests/cuda_deferred.rs` and noted the unit device tests in `euhedral-memory/README.md`.
+
+**Why.** Previously, only `euhedral-gpu/tests/cuda_deferred.rs` exercised out-of-memory reclamation by asking `DeviceMemory` for more memory than the card holds, so both the first attempt and the retry failed; a backend that reclaimed deferred frees without retrying, or retried with the wrong size, still passed, and `StreamPool`, `Vmm::alloc_vmm`, and `PinnedHost` had no retry proof. Injecting a single first-attempt out-of-memory fault in unit tests proves the retry runs with the exact requested size and returns a real, usable allocation on the GPU with a small memory footprint and zero production overhead.
+
+**How to use.** No production API or runtime behavior changes. In non-test builds, the fault-injection helper compiles away completely and adds no public surface.
+
+**Semantics.**
+- On a single first-attempt `CUDA_ERROR_OUT_OF_MEMORY` with a pending deferred free on the device, each backend (`DeviceMemory::alloc`, `StreamPool::alloc`, `Vmm::alloc_vmm`, and `PinnedHost::alloc`) reclaims the queued deferred frees (`calls.pending() == 0`), retries the driver allocation once with the exact requested or aligned size, and returns a usable allocation that frees cleanly.
+- On two consecutive `CUDA_ERROR_OUT_OF_MEMORY` results, each backend reclaims deferred frees once and returns the retry's error without looping.
+- When no deferred frees are pending (`reclaim_deferred()` returns `false`), a single `CUDA_ERROR_OUT_OF_MEMORY` does not retry.
+- Each device unit test skips cleanly with `DEVICE-TEST-SKIPPED` when no CUDA driver or device is available, and fails closed when `EUHEDRAL_DEVICE_REQUIRED` is set.
+
+**Tests.** `euhedral-memory` (`cuda::backends::tests`, feature `cuda`):
+- `device_memory_oom_reclaims_deferred_frees_and_retries_successfully`, `device_memory_double_oom_reclaims_once_and_returns_error`
+- `stream_pool_oom_reclaims_deferred_frees_and_retries_successfully`, `stream_pool_double_oom_reclaims_once_and_returns_error`
+- `vmm_oom_reclaims_deferred_frees_and_retries_successfully`, `vmm_double_oom_reclaims_once_and_returns_error`
+- `pinned_host_oom_reclaims_deferred_frees_and_retries_successfully`, `pinned_host_double_oom_reclaims_once_and_returns_error`
+
 ## Return the continuation and buffer on refused `AsyncIo` submissions (`euhedral-io`, `euhedral-net`) (2026-11-30)
 
 **What.** Added `euhedral_io::Refused<T, B = ()>` (`{ error: io::Error, then: T, buf: B }`) and updated every `AsyncIo` submission method (`read`, `read_with`, `read_into`, `read_into_with`, `write`, `send`, `send_with`, `recv`, `recv_with`, `send_to`, `accept`, `accept_with`, `connect`, `connect_with`, `open_path`, `open_file`, `rename`, `file_len`) and `Engine::submit` (across `Uring`, `Positional`, and Windows `Engine`) to hand the caller's continuation (and buffer, when one was passed) back uncalled on refusal instead of dropping them. Updated `euhedral-net`'s HTTP client (`Call::start`, `Call::send`, `Call::receive`) to recover the call from the returned continuation and deliver the real `io::Error` (`NetError::Connect` or `NetError::Io`) instead of dropping the call into `NetError::Abandoned`.

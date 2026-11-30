@@ -135,8 +135,9 @@ fn an_allocation_that_runs_out_of_memory_makes_the_deferred_frees_and_tries_agai
     // SAFETY: the block came from `mem` and nothing uses it.
     unsafe { mem.free(first) };
     assert_eq!(calls.pending(), 1);
-    // The out-of-memory makes the deferred free and tries once more; the card still cannot give this much, so the
-    // error is the caller's.
+    // An un-satisfiable driver out-of-memory error triggers deferred reclamation and returns the retry's error to the
+    // caller. Succeeding retries after reclamation across all four CUDA backends (`DeviceMemory`, `StreamPool`,
+    // `Vmm::alloc_vmm`, and `PinnedHost`) are proved in `euhedral-memory`'s `cuda::backends::tests`.
     assert!(mem.alloc(too_much).is_err());
     assert_eq!(calls.pending(), 0, "the deferred free was made");
     // A second failure finds nothing waiting.
