@@ -74,6 +74,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2026-11-30 | memory | `api` | Additive | Add optional io feature with HostSlotLease and HostAllocation implementing IoMemory | [Entry](docs/changelog/2026-11.md#host-backed-pinned-io-loans-euhedral-memory-2026-11-30) |
 | 2026-11-30 | gpu | `breaking` | Breaking | Add required Lane::submit_marked_after to enqueue waits only after claiming the marker | [Entry](docs/changelog/2026-11.md#marked-shared-lane-submission-with-post-claim-waits-euhedral-gpu-2026-11-30) |
 | 2026-11-30 | memory | `api` | Additive | Add HostMemory and probe_host_memory() backed by euhedral-hardware-utils | [Entry](docs/changelog/2026-11.md#host-physical-memory-probing-euhedral-memory-2026-11-30) |
 | 2026-11-30 | memory, gpu | `api` | Additive | Add FakePinnedHost backend under euhedral-memory fake feature and FakeGpu::free_sized | [Entry](docs/changelog/2026-11.md#fake-pinned-host-backend-and-sized-device-free-euhedral-memory-euhedral-gpu-2026-11-30) |

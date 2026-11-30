@@ -9,6 +9,8 @@ readme = "README.md"
 default = []
 # `fake`: a deterministic fake pinned-host backend for tests of code built on this crate.
 fake = []
+# `io`: host-backed loan wrappers (`HostSlotLease`, `HostAllocation`) implementing `euhedral_io::IoMemory`.
+io = ["dep:euhedral-io"]
 # `cuda`: the CUDA driver backend (device, stream-ordered pool, VMM with POSIX-fd or Win32-handle export, pinned host),
 # loaded at run time (`dlopen` on Linux, `LoadLibrary` on Windows): no CUDA toolkit or link-time dependency.
 cuda = ["dep:libc", "dep:windows-sys"]
@@ -22,11 +24,14 @@ euhedral-hardware-utils = { path = "../euhedral-hardware-utils" }
 euhedral-hashing = { path = "../euhedral-hashing" }
 # `Marker` and `DeviceQueue`: a lane's marker as the completion test of a copy.
 euhedral-graph = { path = "../euhedral-graph", default-features = false }
+# `IoMemory`: host-backed loans usable directly as `AsyncIo::read_into` targets (feature `io`).
+euhedral-io = { path = "../euhedral-io", optional = true }
 
 [dev-dependencies]
-# The crate's own integration tests use the fake pinned-host backend.
-euhedral-memory = { path = ".", default-features = false, features = ["fake"] }
+# The crate's own integration tests use the fake pinned-host backend and `IoMemory` wrappers.
+euhedral-memory = { path = ".", default-features = false, features = ["fake", "io"] }
 euhedral-core = { path = "../euhedral-core" }
+euhedral-io = { path = "../euhedral-io" }
 # The allocation sweep (examples/alloc_sweep.rs) compares CUDA with Vulkan; the library never uses Vulkan.
 ash = "0.38.0"
 
