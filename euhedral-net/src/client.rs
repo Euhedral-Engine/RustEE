@@ -238,6 +238,7 @@ impl Call {
         ) {
             let mut step = (refused.then)(Err(refused.error));
             let _ = step.execute();
+            step.do_finally();
         }
     }
 
@@ -276,6 +277,7 @@ impl Call {
                 result: Err(refused.error),
             });
             let _ = step.execute();
+            step.do_finally();
         }
     }
 
@@ -315,6 +317,7 @@ impl Call {
                 result: Err(refused.error),
             });
             let _ = step.execute();
+            step.do_finally();
         }
     }
 

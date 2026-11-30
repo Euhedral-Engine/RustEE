@@ -776,6 +776,28 @@ mod tests {
         }
     }
 
+    /// Synchronizes a stream on drop if not yet synchronized, so async copies into stack locals
+    /// complete before those locals leave scope on unwind (including on borrowed streams).
+    struct SyncOnDrop<'a> {
+        device: &'a Device,
+        stream: CuStream,
+        synced: bool,
+    }
+
+    impl Drop for SyncOnDrop<'_> {
+        fn drop(&mut self) {
+            if !self.synced
+                && let Ok(_c) = self.device.enter()
+            {
+                // SAFETY: `self.stream` is a live stream on this device's primary context;
+                // synchronizing before stack locals leave scope prevents DMA into a popped frame.
+                unsafe {
+                    (self.device.driver.fns.stream_synchronize)(self.stream);
+                }
+            }
+        }
+    }
+
     /// Fills the entire device allocation with a sentinel byte and reads back its first and last
     /// bytes to confirm the retried allocation is mapped and usable across all `bytes`.
     fn verify_device_block_usable(
@@ -784,6 +806,10 @@ mod tests {
         ptr: CuDevicePtr,
         bytes: u64,
     ) {
+        assert!(
+            bytes >= 1,
+            "verify_device_block_usable requires bytes >= 1, got {bytes}"
+        );
         const SENTINEL: u8 = 0xA5;
         let _c = dev.enter().unwrap();
         let temp = stream.is_none().then(|| {
@@ -806,8 +832,15 @@ mod tests {
         .unwrap();
         let mut first = 0u8;
         let mut last = 0u8;
+        // Declared after `first` and `last` so it drops before them on unwind, synchronizing `s`
+        // before the stack locals leave scope.
+        let mut sync_guard = SyncOnDrop {
+            device: dev,
+            stream: s,
+            synced: false,
+        };
         // SAFETY: copying 1 byte from the first and last addresses of `[ptr, ptr + bytes)` into
-        // local buffers that stay live until `cuStreamSynchronize` returns below.
+        // local buffers that stay live until `cuStreamSynchronize` returns (or `sync_guard` drops).
         dev.check("cuMemcpyDtoHAsync(first)", unsafe {
             (dev.driver.fns.memcpy_dtoh_async)((&raw mut first).cast::<c_void>(), ptr, 1, s)
         })
@@ -827,6 +860,7 @@ mod tests {
             (dev.driver.fns.stream_synchronize)(s)
         })
         .unwrap();
+        sync_guard.synced = true;
         assert_eq!(first, SENTINEL, "first byte of retried device allocation");
         assert_eq!(last, SENTINEL, "last byte of retried device allocation");
     }

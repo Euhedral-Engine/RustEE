@@ -37,7 +37,7 @@ semantics and the tests that pin it.
 - `euhedral-memory`: `planner::tests::orders_pending_stays_unchanged_while_stop_refuses_frame` (fails when `orders_pending` is decremented before `stop`) and `planner::tests::orders_pending_never_underflows_when_drained_immediately_after_offer`.
 - `euhedral-gpu`: `args::tests::reused_args_growing_storage_zeroes_stale_padding`.
 - `euhedral-graph`: `stage_graph_alloc_threads::quanta_reuse_pools_single_threaded_and_across_8_workers`, `stage_graph_lane_less_alloc` inline retired-quantum identity assertions, and `scripts/ci/miri-shards.json` (`stage_graph::tests::start_refuses_an_external_edge`).
-- `scripts/ci/test_workflow_twins.py`: `gitea.token` rejection subtests in `Bazel::test_check_repo_safety_rejects_missing_guards_and_token_leaks` (fail on the previous checker).
+- `scripts/ci/test_workflow_twins.py`: `gitea.token` rejection subtests in `Bazel::test_check_repo_rejects_weakened_checkout_and_environment` (fail on the previous checker).
 
 ## Device tests proving CUDA allocation retry succeeds after deferred frees (`euhedral-memory`, `euhedral-gpu`) (2026-11-30)
 
