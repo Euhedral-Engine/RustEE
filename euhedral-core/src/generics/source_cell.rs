@@ -21,14 +21,16 @@
 
 use std::cell::UnsafeCell;
 use std::marker::PhantomData;
+use std::mem;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicUsize, Ordering, fence};
 
 /// State that only a source's `pull` and `request` (and actions `serialize` runs) touch.
 ///
-/// Entry takes a claim, a compare-and-set of the entering thread's token into `inside` (`Acquire`),
-/// and the guard's drop gives it back (`Release` store of 0). The state is reached only through a
-/// guard, so at most one `&mut T` exists at a time in every build.
+/// Entry takes a claim, a compare-and-set of the entering thread's token into `inside` (`SeqCst`),
+/// and the guard's drop gives it back (`Release` store of 0; [`SourceGuard::release_seq_cst`] uses
+/// a `SeqCst` store and fence for Dekker wakeups). The state is reached only through a guard, so
+/// at most one `&mut T` exists at a time in every build.
 pub struct SourceCell<T> {
     value: UnsafeCell<T>,
     /// The token of the thread inside, or 0.
@@ -76,7 +78,7 @@ impl<T> SourceCell<T> {
         let token = thread_token();
         match self
             .inside
-            .compare_exchange(0, token, Ordering::Acquire, Ordering::Relaxed)
+            .compare_exchange(0, token, Ordering::SeqCst, Ordering::SeqCst)
         {
             Ok(_) => Ok(SourceGuard {
                 cell: self,
@@ -148,7 +150,9 @@ impl<T> SourceGuard<'_, T> {
     /// for it (a pending request) releases this way.
     #[inline]
     pub fn release_seq_cst(self) {
-        drop(self);
+        let cell = self.cell;
+        mem::forget(self);
+        cell.inside.store(0, Ordering::SeqCst);
         fence(Ordering::SeqCst);
     }
 }

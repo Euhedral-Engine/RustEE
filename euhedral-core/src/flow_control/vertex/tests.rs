@@ -2707,7 +2707,7 @@ fn request_serving_pushed_preserves_last_push_decides_and_panic_containment() {
     // Custom source that pushes one routable frame, closes the vertex so the second push is
     // unroutable, and verifies productivity reflects the last push (unproductive).
     struct TwoPushSource {
-        downstream: std::sync::Mutex<Option<Arc<dyn LatticeReceiver>>>,
+        downstream: Mutex<Option<Arc<dyn LatticeReceiver>>>,
         vertex: Arc<LatticeVertex>,
     }
 
@@ -2747,7 +2747,7 @@ fn request_serving_pushed_preserves_last_push_decides_and_panic_containment() {
     assert!(map(&vertex, &[0], &[Some(edge)]));
 
     let source = Arc::new(TwoPushSource {
-        downstream: std::sync::Mutex::new(None),
+        downstream: Mutex::new(None),
         vertex: vertex.clone(),
     });
     let _interceptor = vertex.ingest(source).unwrap();
