@@ -18,6 +18,7 @@ cuda = ["dep:libc", "dep:windows-sys"]
 # give-back frames); the hash of an order's owner routes its frame.
 euhedral-core = { path = "../euhedral-core" }
 euhedral-data-structures = { path = "../euhedral-data-structures" }
+euhedral-hardware-utils = { path = "../euhedral-hardware-utils" }
 euhedral-hashing = { path = "../euhedral-hashing" }
 # `Marker` and `DeviceQueue`: a lane's marker as the completion test of a copy.
 euhedral-graph = { path = "../euhedral-graph", default-features = false }

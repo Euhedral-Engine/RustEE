@@ -130,6 +130,7 @@ dependencies = [
  "euhedral-core",
  "euhedral-data-structures",
  "euhedral-graph",
+ "euhedral-hardware-utils",
  "euhedral-hashing",
  "euhedral-memory",
  "libc",
