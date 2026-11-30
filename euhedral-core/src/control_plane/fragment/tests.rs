@@ -1014,6 +1014,13 @@ fn both_workers_and_their_caches_register_meters_tagged_with_core_and_cpu() {
 
 #[test]
 fn running_workers_record_frames_and_throughput_while_snapshots_are_taken() {
+    struct StopOnDrop<'a>(&'a AtomicBool);
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
     let Some((core, cpu)) = *SINGLE_CORE else {
         return;
     };
@@ -1021,13 +1028,14 @@ fn running_workers_record_frames_and_throughput_while_snapshots_are_taken() {
     let fixture = Fixture::new(&metered(&registry), core, &[cpu]).started();
 
     let stop = AtomicBool::new(false);
+    let taken = AtomicU64::new(0);
     let rounds = 40u64;
     let per_round = 250u64;
     let snapshots = thread::scope(|scope| {
+        let stop_reader = StopOnDrop(&stop);
         let reader = scope.spawn(|| {
             // Counts only grow, read while the worker records.
             let mut last = (0u64, 0u64);
-            let mut taken = 0u64;
             while !stop.load(Ordering::Acquire) {
                 let snapshot = registry.snapshot();
                 let read = |name| snapshot.get(name, cpu).unwrap();
@@ -1035,11 +1043,17 @@ fn running_workers_record_frames_and_throughput_while_snapshots_are_taken() {
                 let throughput = read("test.execution.throughput").summary().unwrap().count;
                 assert!(frames >= last.0 && throughput >= last.1);
                 last = (frames, throughput);
-                taken += 1;
+                taken.fetch_add(1, Ordering::Release);
                 thread::yield_now();
             }
-            taken
+            taken.load(Ordering::Acquire)
         });
+        wait_until("reader to take its first snapshot", || {
+            taken.load(Ordering::Acquire) > 0 || reader.is_finished()
+        });
+        if reader.is_finished() {
+            return reader.join().unwrap();
+        }
         for round in 0..rounds {
             for id in round * per_round..(round + 1) * per_round {
                 fixture.edge.push_downstream(unordered(id, id * 2 + 1));
@@ -1056,7 +1070,8 @@ fn running_workers_record_frames_and_throughput_while_snapshots_are_taken() {
                 .and_then(|meter| meter.summary())
                 .is_some_and(|summary| summary.count > 0)
         });
-        stop.store(true, Ordering::Release);
+        assert!(taken.load(Ordering::Acquire) > 0);
+        drop(stop_reader);
         reader.join().unwrap()
     });
     assert!(snapshots > 0);
