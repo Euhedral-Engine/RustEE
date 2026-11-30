@@ -1,9 +1,12 @@
 use super::registry::UpstreamRegistry;
 use super::upstream_queue::UpstreamHandle;
-use super::views::Cell;
+use super::vertex::LatticeVertex;
+use super::views::{Cell, View};
+use crate::control_plane::ControlPlaneCache;
 use crate::frames::{Failure, Frame, FrameError};
 use crate::generics::LatticeReceiver;
 use crate::utils::spin_wait;
+use std::any::Any;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering, fence};
 use std::sync::{Arc, Weak};
@@ -38,12 +41,82 @@ pub trait LatticeNode: Send + Sync {
         let _ = child;
         self.edge().defer_retirement(action);
     }
+
+    /// Internal fast-dispatch hook returning an erased `Arc` of a built-in node type.
+    /// External implementations inherit the default `None` and dispatch through `dyn LatticeNode`.
+    #[doc(hidden)]
+    fn fast_node_erased(&self) -> Option<Box<dyn Any>> {
+        None
+    }
+}
+
+/// Concrete dispatch handle for a downstream [`LatticeNode`], populated once at wiring time.
+#[derive(Clone)]
+pub(crate) enum FastNode {
+    Vertex(Arc<LatticeVertex>),
+    Edge(Arc<LatticeEdge>),
+    Cache(Arc<ControlPlaneCache>),
+    Custom(Arc<dyn LatticeNode>),
+}
+
+impl FastNode {
+    /// Resolves `node` into a concrete built-in variant when possible, falling back to `Custom`.
+    pub(crate) fn from_node(node: Arc<dyn LatticeNode>) -> Self {
+        if let Some(erased) = node.fast_node_erased() {
+            let erased = match erased.downcast::<Arc<LatticeVertex>>() {
+                Ok(vertex) => return Self::Vertex(*vertex),
+                Err(erased) => erased,
+            };
+            let erased = match erased.downcast::<Arc<LatticeEdge>>() {
+                Ok(edge) => return Self::Edge(*edge),
+                Err(erased) => erased,
+            };
+            if let Ok(cache) = erased.downcast::<Arc<ControlPlaneCache>>() {
+                return Self::Cache(*cache);
+            }
+        }
+        Self::Custom(node)
+    }
 }
 
 /// Where an edge sends its frames.
-enum Downstream {
+pub(crate) enum Downstream {
     Receiver(Arc<dyn LatticeReceiver>),
-    Node(Arc<dyn LatticeNode>),
+    Vertex(Arc<LatticeVertex>),
+    Edge(Arc<LatticeEdge>),
+    Cache(Arc<ControlPlaneCache>),
+    CustomNode(Arc<dyn LatticeNode>),
+}
+
+impl Downstream {
+    fn from_node(node: Arc<dyn LatticeNode>) -> Self {
+        match FastNode::from_node(node) {
+            FastNode::Vertex(vertex) => Self::Vertex(vertex),
+            FastNode::Edge(edge) => Self::Edge(edge),
+            FastNode::Cache(cache) => Self::Cache(cache),
+            FastNode::Custom(node) => Self::CustomNode(node),
+        }
+    }
+
+    fn into_node(self) -> Arc<dyn LatticeNode> {
+        match self {
+            Self::Vertex(vertex) => vertex,
+            Self::Edge(edge) => edge,
+            Self::Cache(cache) => cache,
+            Self::CustomNode(node) => node,
+            Self::Receiver(_) => unreachable!("the value handed back is the node set"),
+        }
+    }
+
+    fn node_edge(&self) -> Option<&LatticeEdge> {
+        match self {
+            Self::Vertex(vertex) => Some(vertex.edge()),
+            Self::Edge(edge) => Some(edge),
+            Self::Cache(cache) => Some(cache.edge()),
+            Self::CustomNode(node) => Some(node.edge()),
+            Self::Receiver(_) => None,
+        }
+    }
 }
 
 /// An edge's parent as the registry's cell holds it: a weak reference to the node above, so a child never keeps
@@ -67,6 +140,9 @@ pub struct LatticeEdge {
     drain: Arc<AtomicBool>,
     /// The node built on this edge, handed to children as their parent.
     node: Weak<dyn LatticeNode>,
+    /// Strong self-reference for standalone edges created via [`LatticeEdge::new`], used by
+    /// concrete internal dispatch.
+    self_edge: Weak<LatticeEdge>,
     parent: Cell<ParentRef>,
     /// The downstream, a leaked `Box` installed once by a compare-and-set and freed when the edge drops (Java's
     /// `DOWNSTREAM`); null until then.
@@ -80,7 +156,11 @@ pub struct LatticeEdge {
 impl LatticeEdge {
     /// A plain edge in `registry`, ignoring demand while `drain` is set.
     pub fn new(registry: &Arc<UpstreamRegistry>, drain: Arc<AtomicBool>) -> Arc<Self> {
-        Arc::new_cyclic(|this: &Weak<Self>| Self::for_node(registry, drain, this.clone()))
+        Arc::new_cyclic(|this: &Weak<Self>| {
+            let mut edge = Self::for_node(registry, drain, this.clone());
+            edge.self_edge = this.clone();
+            edge
+        })
     }
 
     /// The edge of the node `node` will point to once constructed.
@@ -93,6 +173,7 @@ impl LatticeEdge {
             registry: registry.clone(),
             drain,
             node,
+            self_edge: Weak::new(),
             parent: registry.cell(),
             downstream: AtomicPtr::new(ptr::null_mut()),
             closed: AtomicBool::new(false),
@@ -250,16 +331,16 @@ impl LatticeEdge {
                 return;
             }
             Err(Downstream::Receiver(receiver)) => receiver,
-            Err(Downstream::Node(_)) => unreachable!("the value handed back is the receiver set"),
+            Err(_) => unreachable!("the value handed back is the receiver set"),
         };
-        match self.downstream() {
-            Some(Downstream::Node(node)) => node.edge().add_downstream(receiver),
+        match self.downstream().and_then(Downstream::node_edge) {
+            Some(edge) => edge.add_downstream(receiver),
             // A refused receiver of a closed edge hears the edge completed, once: it was never installed, so
             // nothing else tells it.
-            Some(Downstream::Receiver(_)) | None if self.closed.load(Ordering::SeqCst) => {
+            None if self.closed.load(Ordering::SeqCst) => {
                 receiver.on_complete();
             }
-            Some(Downstream::Receiver(_)) | None => receiver.on_error(already_attached()),
+            None => receiver.on_error(already_attached()),
         }
     }
 
@@ -271,29 +352,70 @@ impl LatticeEdge {
     ///
     /// Panics if `node` belongs to another registry.
     pub fn add_downstream_node(&self, node: Arc<dyn LatticeNode>) {
-        let node = match self.install_downstream(Downstream::Node(node)) {
+        assert!(
+            Arc::ptr_eq(&self.registry, &node.edge().registry),
+            "linked edges must share one upstream registry"
+        );
+        let node = match self.install_downstream(Downstream::from_node(node)) {
             Ok(()) => {
-                if let Some(Downstream::Node(node)) = self.downstream() {
+                if let Some(edge) = self.downstream().and_then(Downstream::node_edge) {
                     let parent = self.node.upgrade().expect("a live node owns its edge");
-                    node.edge().set_parent(Some(&parent));
+                    edge.set_parent(Some(&parent));
                 }
                 return;
             }
-            Err(Downstream::Node(node)) => node,
-            Err(Downstream::Receiver(_)) => unreachable!("the value handed back is the node set"),
+            Err(rejected) => rejected.into_node(),
         };
-        match self.downstream() {
-            Some(Downstream::Node(below)) => below.edge().add_downstream_node(node),
-            Some(Downstream::Receiver(_)) | None => node.on_error(already_attached()),
+        match self.downstream().and_then(Downstream::node_edge) {
+            Some(below) => below.add_downstream_node(node),
+            None => node.on_error(already_attached()),
         }
     }
 
     /// Sends `frame` to the downstream, or finishes it with an error if there is none or the edge has closed.
+    #[inline]
     pub fn push_downstream(&self, frame: Box<dyn Frame>) {
+        let mut edge = self;
+        loop {
+            match edge.live_downstream() {
+                Some(Downstream::Receiver(receiver)) => {
+                    receiver.push(frame);
+                    return;
+                }
+                Some(Downstream::Vertex(vertex)) => {
+                    vertex.push(frame);
+                    return;
+                }
+                Some(Downstream::Edge(next)) => edge = next,
+                Some(Downstream::Cache(cache)) => {
+                    cache.push_direct(frame);
+                    return;
+                }
+                Some(Downstream::CustomNode(node)) => {
+                    node.push(frame);
+                    return;
+                }
+                None => {
+                    frame.do_finally_with_error(no_downstream());
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Sends `frame` to the downstream using an already-borrowed `view` of the shared registry,
+    /// or finishes it with an error if there is none or the edge has closed.
+    #[inline(always)]
+    pub(crate) fn push_in_view(&self, view: &View<'_>, frame: Box<dyn Frame>) {
         match self.live_downstream() {
+            Some(Downstream::Vertex(vertex)) => vertex.push_in_view(view, frame),
+            Some(Downstream::Cache(cache)) => cache.push_direct(frame),
             Some(Downstream::Receiver(receiver)) => receiver.push(frame),
-            Some(Downstream::Node(node)) => node.push(frame),
-            None => frame.do_finally_with_error(FrameError::failed("the edge has no downstream")),
+            Some(Downstream::CustomNode(node)) => node.push(frame),
+            Some(Downstream::Edge(next)) => {
+                LatticeVertex::push_edge_in_view_loop(view, next, frame)
+            }
+            None => frame.do_finally_with_error(no_downstream()),
         }
     }
 
@@ -301,14 +423,18 @@ impl LatticeEdge {
     pub fn error_downstream(&self, error: Failure) {
         match self.live_downstream() {
             Some(Downstream::Receiver(receiver)) => receiver.on_error(error),
-            Some(Downstream::Node(node)) => node.on_error(error),
+            Some(Downstream::Vertex(vertex)) => vertex.on_error(error),
+            Some(Downstream::Edge(edge)) => edge.error_downstream(error),
+            Some(Downstream::Cache(cache)) => cache.on_error(error),
+            Some(Downstream::CustomNode(node)) => node.on_error(error),
             None => {}
         }
     }
 
     /// The downstream, unless the edge has closed: a relaxed read of the flag (Java's opaque one) and an acquire
     /// load of the slot. No reference count: the slot's value lives as long as the edge.
-    fn live_downstream(&self) -> Option<&Downstream> {
+    #[inline]
+    pub(crate) fn live_downstream(&self) -> Option<&Downstream> {
         if self.closed.load(Ordering::Relaxed) {
             return None;
         }
@@ -377,6 +503,17 @@ impl LatticeNode for LatticeEdge {
     fn is_closed(&self) -> bool {
         self.is_edge_closed()
     }
+
+    #[doc(hidden)]
+    fn fast_node_erased(&self) -> Option<Box<dyn Any>> {
+        self.self_edge
+            .upgrade()
+            .map(|edge| Box::new(edge) as Box<dyn Any>)
+    }
+}
+
+pub(crate) fn no_downstream() -> FrameError {
+    FrameError::failed("the edge has no downstream")
 }
 
 fn already_attached() -> Failure {

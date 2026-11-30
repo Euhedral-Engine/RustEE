@@ -24,6 +24,7 @@ impl AbstractExecutor for DefaultExecutor {
         self.cpu
     }
 
+    #[inline]
     fn execute(&self, frame: &mut dyn Frame) -> Result<(), FrameError> {
         frame.execute()
     }

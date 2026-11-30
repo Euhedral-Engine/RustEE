@@ -40,24 +40,18 @@ pub trait AbstractExecutor: Sized + Send + Sync + 'static {
     /// `.execution.serviceTime` summary ([`time_execute`]); the finalizer is not. An executor that
     /// overrides `run` opts in by wrapping its call to [`execute`](Self::execute) in
     /// [`time_execute`].
+    #[inline]
     fn run(&self, mut frame: Box<dyn Frame>) {
         if !frame.is_alive() {
-            finalize(|| frame.do_finally());
+            finalize_dead(frame);
             return;
         }
         match catch_unwind(AssertUnwindSafe(|| {
             time_execute(|| self.execute(&mut *frame))
         })) {
             Ok(Ok(())) | Ok(Err(FrameError::Cancelled)) => finalize(|| frame.do_finally()),
-            Ok(Err(error)) => {
-                log::error!("Uncaught error while executing frame: {error}");
-                finalize(|| frame.do_finally_with_error(error));
-            }
-            Err(panic) => {
-                let failure = panic_failure(panic);
-                log::error!("Frame panicked while executing: {failure}");
-                finalize(|| frame.do_finally_with_error(FrameError::Failed(failure)));
-            }
+            Ok(Err(error)) => finish_error(frame, error),
+            Err(panic) => finish_panic(frame, panic),
         }
     }
 }
@@ -84,6 +78,7 @@ impl<E: AbstractExecutor> LatticeTerminal for ExecutionTerminal<E> {
 }
 
 impl<E: AbstractExecutor> LatticeReceiver for ExecutionTerminal<E> {
+    #[inline]
     fn push(&self, frame: Box<dyn Frame>) {
         self.executor.run(frame);
     }
@@ -95,12 +90,42 @@ impl<E: AbstractExecutor> LatticeReceiver for ExecutionTerminal<E> {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn finalize_dead(frame: Box<dyn Frame>) {
+    finalize(|| frame.do_finally());
+}
+
+#[cold]
+#[inline(never)]
+fn finish_error(frame: Box<dyn Frame>, error: FrameError) {
+    log::error!("Uncaught error while executing frame: {error}");
+    finalize(|| frame.do_finally_with_error(error));
+}
+
+#[cold]
+#[inline(never)]
+fn finish_panic(frame: Box<dyn Frame>, panic: Box<dyn Any + Send>) {
+    let failure = panic_failure(panic);
+    log::error!("Frame panicked while executing: {failure}");
+    finalize(|| frame.do_finally_with_error(FrameError::Failed(failure)));
+}
+
+#[inline]
 fn finalize(finalizer: impl FnOnce()) {
     if let Err(panic) = catch_unwind(AssertUnwindSafe(finalizer)) {
-        log::error!("Frame finalizer panicked: {}", panic_failure(panic));
+        log_finalizer_panic(panic);
     }
 }
 
+#[cold]
+#[inline(never)]
+fn log_finalizer_panic(panic: Box<dyn Any + Send>) {
+    log::error!("Frame finalizer panicked: {}", panic_failure(panic));
+}
+
+#[cold]
+#[inline(never)]
 fn panic_failure(panic: Box<dyn Any + Send>) -> Failure {
     let message = match panic.downcast::<String>() {
         Ok(message) => *message,

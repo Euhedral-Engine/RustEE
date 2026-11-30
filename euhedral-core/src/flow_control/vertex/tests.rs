@@ -2479,3 +2479,161 @@ fn unique_handles_preserves_order_and_deduplicates_across_many_downstreams() {
     let expected: Vec<usize> = nodes.iter().map(|node| key(node.edge())).collect();
     assert_eq!(yielded, expected);
 }
+
+#[test]
+fn multi_hop_concrete_dispatch_routes_to_cache_and_handles_close_and_custom_nodes() {
+    use crate::config::{CacheConfig, CloneConfig};
+    use crate::control_plane::{CacheDirectory, ControlPlaneCache};
+    use euhedral_hardware_utils::topology::source::{
+        CoreKind, LogicalCpu, TopologyInput, normalize,
+    };
+
+    let registry = registry();
+    let topology = normalize(TopologyInput {
+        provider: "linux".to_string(),
+        cpus: vec![LogicalCpu {
+            id: 0,
+            socket_key: "linux:package:0000000000".to_string(),
+            die_key: "linux:die:0000000000".to_string(),
+            core_key: "linux:core:0000000000".to_string(),
+            kind: CoreKind::Unknown,
+        }],
+        caches: Vec::new(),
+    })
+    .unwrap();
+    let directory = CacheDirectory::new(registry.clone(), topology);
+    let clone =
+        CloneConfig::new("shard", 0, CpuSet::range(0, 1)).with_cache_directory(directory.clone());
+
+    // Shape A: global Vertex -> shard Vertex -> Edge -> ControlPlaneCache.
+    let cache_a = ControlPlaneCache::new(&CacheConfig::default(), &clone, 0, false, &directory);
+    let leaf_edge_a = LatticeEdge::new(&registry, Arc::new(AtomicBool::new(false)));
+    cache_a.attach(&leaf_edge_a);
+    let shard_a = LatticeVertex::new(&registry, "shard-a", 1);
+    assert!(map(&shard_a, &[0], &[Some(leaf_edge_a.clone())]));
+
+    // Shape B: global Vertex -> socket Edge -> shard Vertex -> core Edge -> ControlPlaneCache.
+    let cache_b = ControlPlaneCache::new(&CacheConfig::default(), &clone, 0, false, &directory);
+    let leaf_edge_b = LatticeEdge::new(&registry, Arc::new(AtomicBool::new(false)));
+    cache_b.attach(&leaf_edge_b);
+    let shard_b = LatticeVertex::with_router(&registry, "shard-b", 1, Router::ShardCore, None);
+    assert!(map(&shard_b, &[0], &[Some(leaf_edge_b.clone())]));
+    let socket_edge_b = LatticeEdge::new(&registry, Arc::new(AtomicBool::new(false)));
+    socket_edge_b.add_downstream_node(shard_b.clone());
+
+    // Custom LatticeNode that inherits the default `fast_node_erased() -> None` fallback.
+    struct CustomNode {
+        edge: LatticeEdge,
+        receiver: Arc<TestReceiver>,
+    }
+
+    impl LatticeNode for CustomNode {
+        fn edge(&self) -> &LatticeEdge {
+            &self.edge
+        }
+        fn push(&self, frame: Box<dyn Frame>) {
+            self.receiver.push(frame);
+        }
+        fn on_error(&self, error: Failure) {
+            self.receiver.on_error(error);
+        }
+        fn close(&self) {
+            self.edge.close_edge();
+        }
+        fn is_closed(&self) -> bool {
+            self.edge.is_edge_closed()
+        }
+    }
+
+    let custom_receiver = TestReceiver::new();
+    let custom_node: Arc<CustomNode> = Arc::new_cyclic(|this: &Weak<CustomNode>| CustomNode {
+        edge: LatticeEdge::for_node(&registry, Arc::new(AtomicBool::new(false)), this.clone()),
+        receiver: custom_receiver.clone(),
+    });
+
+    // Global vertex selects slot by frame id % 3: 0 -> shard_a, 1 -> socket_edge_b, 2 -> custom.
+    let global = LatticeVertex::with_routing(&registry, "global", 3, |frame, state| {
+        (frame.header().id_hash() as usize) % state.len()
+    });
+    assert!(map(
+        &global,
+        &[0, 1, 2],
+        &[
+            Some(shard_a.clone()),
+            Some(socket_edge_b.clone()),
+            Some(custom_node.clone()),
+        ]
+    ));
+
+    // Push through all three paths (registered as a full reader to exercise full-view reuse).
+    registry.register_reader();
+    global.push(frame(0));
+    global.push(frame(1));
+    global.push(frame(2));
+
+    let mut ids_a = Vec::new();
+    cache_a.greedy(|f| ids_a.push(f.header().id_hash()), 8);
+    assert_eq!(ids_a, [0]);
+
+    let mut ids_b = Vec::new();
+    cache_b.greedy(|f| ids_b.push(f.header().id_hash()), 8);
+    assert_eq!(ids_b, [1]);
+
+    assert_eq!(custom_receiver.received(), [2]);
+
+    // Errors still propagate to the custom node.
+    global.on_error("upstream failure".into());
+    assert_eq!(custom_receiver.errors(), ["upstream failure"]);
+
+    // Closing the child shard fails frames routed to it with `unroutable()`.
+    shard_a.close();
+    let fates = Fates::default();
+    global.push(Tracked::new(3, &fates));
+    assert_eq!(
+        *fates.lock().unwrap(),
+        [(
+            3,
+            Fate::Failed("frame failed: no active downstream to route the frame to".into())
+        )]
+    );
+
+    // Closing the leaf edge fails frames routed to it with `no_downstream()`.
+    leaf_edge_b.close_edge();
+    let fates_b = Fates::default();
+    global.push(Tracked::new(4, &fates_b));
+    assert_eq!(
+        *fates_b.lock().unwrap(),
+        [(
+            4,
+            Fate::Failed("frame failed: the edge has no downstream".into())
+        )]
+    );
+
+    registry.remove_reader();
+}
+
+#[test]
+fn depth_three_vertex_graph_uses_iterative_fallback_without_error() {
+    let registry = registry();
+    let (leaf_edge, receiver) = receiving_edge(&registry);
+    let level3 = LatticeVertex::new(&registry, "level-3", 1);
+    assert!(map(&level3, &[0], &[Some(leaf_edge.clone())]));
+    let level2 = LatticeVertex::new(&registry, "level-2", 1);
+    assert!(map(&level2, &[0], &[Some(level3.clone())]));
+    let level1 = LatticeVertex::new(&registry, "level-1", 1);
+    assert!(map(&level1, &[0], &[Some(level2.clone())]));
+
+    level1.push(frame(42));
+    assert_eq!(receiver.received(), [42]);
+
+    level3.close();
+    let fates = Fates::default();
+    level1.push(Tracked::new(43, &fates));
+    assert_eq!(
+        *fates.lock().unwrap(),
+        [(
+            43,
+            Fate::Failed("frame failed: no active downstream to route the frame to".into())
+        )]
+    );
+}

@@ -31,6 +31,7 @@ pub use registry::UpstreamRegistry;
 pub use upstream_queue::{
     Claim, PullBucketDivisionMode, UpstreamHandle, UpstreamQueue, decay_contention,
 };
+pub(crate) use vertex::Router;
 pub use vertex::{
     LatticeClosed, LatticeVertex, RoutingFunction, RoutingState, UpstreamInterceptor, route_by_hash,
 };
