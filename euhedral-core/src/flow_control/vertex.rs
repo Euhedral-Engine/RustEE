@@ -40,6 +40,7 @@ pub type RoutingFunction = Arc<dyn Fn(&dyn Frame, &RoutingState) -> usize + Send
 
 /// The default routing: spreads frames over `map_size` slots by their routing hash, so frames with
 /// the same routing hash take the same slot.
+#[inline]
 pub fn route_by_hash(frame: &dyn Frame, map_size: usize) -> usize {
     unsigned_multiply_high(frame.header().routing_hash(), map_size as u64) as usize
 }

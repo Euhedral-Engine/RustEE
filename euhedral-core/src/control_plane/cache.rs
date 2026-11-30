@@ -1,11 +1,9 @@
 use crate::config::{CacheConfig, CloneConfig};
-use crate::flow_control::{
-    Cell, LatticeEdge, LatticeNode, RoutingPolicy, UpstreamRegistry, route_by_hash,
-};
+use crate::flow_control::{Cell, LatticeEdge, LatticeNode, RoutingPolicy, UpstreamRegistry};
 use crate::frames::{DummyFrame, Failure, Frame, FrameError};
 use crate::metrics::{CacheMetrics, Meter, MeterSource};
 use crate::utils::FlowContext;
-use crate::utils::math::ewma;
+use crate::utils::math::{ewma, unsigned_multiply_high};
 use crate::utils::spin_wait;
 use euhedral_data_structures::atomics::CachePadded;
 use euhedral_data_structures::queues::partitioned::{PartitionedMpscQueue, PartitionedProducer};
@@ -617,16 +615,18 @@ impl ControlPlaneCache {
 
     /// Queues `frame` in its partition of this cache or, on the odd lane, of the sibling, and
     /// returns the cache that took it. Fails the frame once either cache is retired.
+    #[inline]
     fn offer(&self, frame: Box<dyn Frame>) -> Option<&ControlPlaneCache> {
+        let hash = frame.header().routing_hash();
         let lane = match self.sibling.get() {
-            Some(sibling) if frame.header().routing_hash() & 1 == 1 => sibling,
+            Some(sibling) if hash & 1 == 1 => sibling,
             _ => self,
         };
         if self.retired.load(Ordering::Acquire) || lane.retired.load(Ordering::Acquire) {
             frame.do_finally_with_error(FrameError::failed("the cache retired"));
             return None;
         }
-        let partition = route_by_hash(&*frame, lane.partitions.len());
+        let partition = unsigned_multiply_high(hash, lane.partitions.len() as u64) as usize;
         if lane.producer.offer_to(partition, frame).is_err() {
             unreachable!("an unbounded partition takes every frame");
         }

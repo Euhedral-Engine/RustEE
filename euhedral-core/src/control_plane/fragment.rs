@@ -2,7 +2,6 @@ use super::cache::{CacheDirectory, ControlPlaneCache};
 use super::decision_tree::{BodyCost, BodyCostView, DecisionTree, ExecutionPath};
 use crate::config::{CloneConfig, CloneLivenessRegistry, FragmentConfig};
 use crate::flow_control::{LatticeEdge, LatticeHotSource, UpstreamQueue, UpstreamRegistry};
-use crate::frames::Frame;
 use crate::generics::{CloneableObject, LatticeSource};
 use crate::metrics::{
     ExecutionMetrics, FlowStats, Meter, MeterSource, MetricsRegistry, ServiceTimeSink,
@@ -391,11 +390,12 @@ impl ControlPlaneFragment {
         let mut run = Run::default();
         let polls = self.config.polls();
         if limit > 0 && !self.cache.is_drained() {
-            let count = self.timed(&mut run, cycle, policy, |output| {
+            let count = self.timed(&mut run, cycle, policy, |policy, output| {
+                let mut accept = |frame| policy.timed_body(|| output.accept(frame));
                 if polls {
-                    self.cache.poll(output, limit)
+                    self.cache.poll(&mut accept, limit)
                 } else {
-                    self.cache.greedy(output, limit)
+                    self.cache.greedy(&mut accept, limit)
                 }
             });
             limit -= count;
@@ -427,8 +427,11 @@ impl ControlPlaneFragment {
         match path {
             ExecutionPath::Direct => {
                 if limit > 0 {
-                    self.timed(&mut run, cycle, policy, |output| {
-                        self.cache.upstream_pull(output, limit)
+                    self.timed(&mut run, cycle, policy, |policy, output| {
+                        self.cache.upstream_pull(
+                            |frame| policy.timed_body(|| output.accept(frame)),
+                            limit,
+                        )
                     });
                 }
                 if run.processed == 0 {
@@ -447,11 +450,12 @@ impl ControlPlaneFragment {
         if run.processed == 0 {
             let cursor = cycle.neighbor_cursor;
             cycle.neighbor_cursor = cursor.wrapping_add(1);
-            self.timed(&mut run, cycle, policy, |output| {
+            self.timed(&mut run, cycle, policy, |policy, output| {
+                let mut accept = |frame| policy.timed_body(|| output.accept(frame));
                 if polls {
-                    self.cache.work_steal_polled(output, limit, cursor)
+                    self.cache.work_steal_polled(&mut accept, limit, cursor)
                 } else {
-                    self.cache.work_steal(output, limit, cursor)
+                    self.cache.work_steal(&mut accept, limit, cursor)
                 }
             });
         }
@@ -493,18 +497,20 @@ impl ControlPlaneFragment {
         std::hint::spin_loop();
     }
 
-    /// Runs `execute` with a consumer that pushes frames out, counted as in progress, and adds what
-    /// it ran to `run`. A sample of the pushes is timed into `policy`'s body-cost estimate.
+    /// Runs `execute` with the worker's policy and output source, counted as in progress, and adds
+    /// what it ran to `run`. Passing `policy` and `output` directly lets callers monomorphize their
+    /// frame consumer without erasing it behind `dyn FnMut`.
+    #[inline]
     fn timed(
         &self,
         run: &mut Run,
         cycle: &mut Cycle,
         policy: &mut DecisionTree,
-        execute: impl FnOnce(&mut dyn FnMut(Box<dyn Frame>)) -> u64,
+        execute: impl FnOnce(&mut DecisionTree, &LatticeHotSource) -> u64,
     ) -> u64 {
         let _in_progress = InProgress::enter(&self.in_progress);
         let start = Instant::now();
-        let count = execute(&mut |frame| policy.timed_body(|| self.output.accept(frame)));
+        let count = execute(policy, &self.output);
         let end = Instant::now();
         if count > 0 {
             run.processed += count;

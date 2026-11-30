@@ -38,16 +38,19 @@ impl FlowContext {
     }
 
     /// Runs `f` with this thread's context, or with `None` if the thread has not initialized one.
+    #[inline]
     pub fn with<R>(f: impl FnOnce(Option<&FlowContext>) -> R) -> R {
         SLOT.with(|slot| f(slot.active.get().then_some(&slot.context)))
     }
 
     /// Gives this thread a context, keeping the counters of one it already has.
+    #[inline]
     pub fn initialize() {
         SLOT.with(|slot| slot.active.set(true));
     }
 
     /// Removes this thread's context; a later [`initialize`](Self::initialize) starts from zero.
+    #[inline]
     pub fn clear() {
         SLOT.with(|slot| {
             slot.active.set(false);
@@ -55,6 +58,7 @@ impl FlowContext {
         });
     }
 
+    #[inline]
     pub fn clear_counters(&self) {
         self.satisfied_request.set(0);
         self.original_request.set(0);
@@ -63,39 +67,47 @@ impl FlowContext {
     }
 
     /// Frames delivered against the current request.
+    #[inline]
     pub fn satisfied_request(&self) -> u64 {
         self.satisfied_request.get()
     }
 
+    #[inline]
     pub fn add_satisfied_request(&self, frames: u64) {
         self.satisfied_request
             .set(self.satisfied_request.get().saturating_add(frames));
     }
 
     /// The demand the current request asked for.
+    #[inline]
     pub fn original_request(&self) -> u64 {
         self.original_request.get()
     }
 
+    #[inline]
     pub fn set_original_request(&self, demand: u64) {
         self.original_request.set(demand);
     }
 
     /// Frames handed over by the current pull.
+    #[inline]
     pub fn satisfied_pull(&self) -> u64 {
         self.satisfied_pull.get()
     }
 
+    #[inline]
     pub fn add_satisfied_pull(&self, frames: u64) {
         self.satisfied_pull
             .set(self.satisfied_pull.get().saturating_add(frames));
     }
 
     /// The demand the current pull asked for.
+    #[inline]
     pub fn original_pull(&self) -> u64 {
         self.original_pull.get()
     }
 
+    #[inline]
     pub fn set_original_pull(&self, demand: u64) {
         self.original_pull.set(demand);
     }

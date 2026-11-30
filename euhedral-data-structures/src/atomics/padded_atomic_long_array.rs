@@ -25,44 +25,54 @@ impl PaddedAtomicLongArray {
 
     // ----- Get -----
 
+    #[inline]
     pub fn get(&self, idx: usize) -> i64 {
         self.slots.slot(idx).load(Ordering::SeqCst)
     }
 
+    #[inline]
     pub fn get_acquire(&self, idx: usize) -> i64 {
         self.slots.slot(idx).load(Ordering::Acquire)
     }
 
+    #[inline]
     pub fn get_opaque(&self, idx: usize) -> i64 {
         self.slots.slot(idx).load(Ordering::Relaxed)
     }
 
+    #[inline]
     pub fn get_plain(&self, idx: usize) -> i64 {
         self.slots.slot(idx).load(Ordering::Relaxed)
     }
 
+    #[inline]
     pub fn get_and_set(&self, idx: usize, val: i64) -> i64 {
         self.slots.slot(idx).swap(val, Ordering::SeqCst)
     }
 
     // ----- Set -----
 
+    #[inline]
     pub fn set(&self, idx: usize, val: i64) {
         self.slots.slot(idx).store(val, Ordering::SeqCst);
     }
 
+    #[inline]
     pub fn lazy_set(&self, idx: usize, val: i64) {
         self.set_release(idx, val);
     }
 
+    #[inline]
     pub fn set_release(&self, idx: usize, val: i64) {
         self.slots.slot(idx).store(val, Ordering::Release);
     }
 
+    #[inline]
     pub fn set_opaque(&self, idx: usize, val: i64) {
         self.slots.slot(idx).store(val, Ordering::Relaxed);
     }
 
+    #[inline]
     pub fn set_plain(&self, idx: usize, val: i64) {
         self.slots.slot(idx).store(val, Ordering::Relaxed);
     }
@@ -95,34 +105,42 @@ impl PaddedAtomicLongArray {
 
     // ----- RMW -----
 
+    #[inline]
     pub fn get_and_increment(&self, idx: usize) -> i64 {
         self.get_and_add(idx, 1)
     }
 
+    #[inline]
     pub fn get_and_decrement(&self, idx: usize) -> i64 {
         self.get_and_add(idx, -1)
     }
 
+    #[inline]
     pub fn increment_and_get(&self, idx: usize) -> i64 {
         self.add_and_get(idx, 1)
     }
 
+    #[inline]
     pub fn decrement_and_get(&self, idx: usize) -> i64 {
         self.add_and_get(idx, -1)
     }
 
+    #[inline]
     pub fn get_and_add(&self, idx: usize, val: i64) -> i64 {
         self.slots.slot(idx).fetch_add(val, Ordering::SeqCst)
     }
 
+    #[inline]
     pub fn add_and_get(&self, idx: usize, val: i64) -> i64 {
         self.get_and_add(idx, val).wrapping_add(val)
     }
 
+    #[inline]
     pub fn get_and_add_release(&self, idx: usize, val: i64) -> i64 {
         self.slots.slot(idx).fetch_add(val, Ordering::Release)
     }
 
+    #[inline]
     pub fn add_release_and_get(&self, idx: usize, val: i64) -> i64 {
         self.get_and_add_release(idx, val).wrapping_add(val)
     }

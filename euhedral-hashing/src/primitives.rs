@@ -54,6 +54,7 @@ pub(crate) fn tail3(h64: u64, val: u64) -> u64 {
         .wrapping_mul(P1)
 }
 
+#[inline]
 pub(crate) fn mix(hash: u64) -> u64 {
     let mut h = hash;
     h ^= h >> 33;
@@ -63,6 +64,7 @@ pub(crate) fn mix(hash: u64) -> u64 {
     h ^ (h >> 32)
 }
 
+#[inline]
 pub fn combine(h1: u64, h2: u64) -> u64 {
     mix(h1 ^ h2.wrapping_mul(P1))
 }

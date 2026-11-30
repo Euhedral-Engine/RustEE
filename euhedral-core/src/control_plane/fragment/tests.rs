@@ -5,7 +5,7 @@ use crate::control_plane::testing::{
 };
 use crate::flow_control::testing::{TestReceiver, frame};
 use crate::flow_control::{Claim, LatticeNode, UpstreamHandle};
-use crate::frames::Failure;
+use crate::frames::{Failure, Frame};
 use crate::generics::{LatticeReceiver, LatticeTerminal};
 use crate::metrics::CAP_FACTOR_SUFFIX;
 use crate::utils::StopWatch;

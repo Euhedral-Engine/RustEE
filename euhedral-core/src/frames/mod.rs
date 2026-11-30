@@ -169,56 +169,67 @@ impl FrameHeader {
         }
     }
 
+    #[inline]
     pub fn id_hash(&self) -> u64 {
         self.id_hash
     }
 
+    #[inline]
     pub fn routing_hash(&self) -> u64 {
         self.routing_hash
     }
 
     /// Whether the frame routes by its id hash, keeping order with frames of the same id.
+    #[inline]
     pub fn is_ordered(&self) -> bool {
         self.id_hash == self.routing_hash
     }
 
     /// Sets the routing hash to the id hash mixed with `seed`, making the frame unordered for every
     /// seed.
+    #[inline]
     pub fn randomize_hash(&mut self, seed: u64) {
         self.routing_hash = randomized_hash(self.id_hash, seed);
     }
 
+    #[inline]
     pub(crate) fn set_routing_hash(&mut self, routing_hash: u64) {
         self.routing_hash = routing_hash;
     }
 
     /// Restores the routing hash to the id hash, making the frame ordered.
+    #[inline]
     pub fn reset_hash(&mut self) {
         self.routing_hash = self.id_hash;
     }
 
     /// The CPU the frame was made on, if known.
+    #[inline]
     pub fn origin(&self) -> Option<CpuInfo> {
         self.origin
     }
 
     /// Sets the origin as the owner's: a placement policy no longer treats it as its own mark.
+    #[inline]
     pub fn set_origin(&mut self, origin: Option<CpuInfo>) {
         self.origin = origin;
         self.placement.origin_marked = false;
     }
 
+    #[inline]
     pub fn routing_policy(&self) -> RoutingPolicy {
         self.routing_policy
     }
 
     /// Sets the routing policy as the owner's: a placement policy no longer treats it as its own mark.
+    #[inline]
     pub fn set_routing_policy(&mut self, routing_policy: RoutingPolicy) {
         self.routing_policy = routing_policy;
         self.placement.policy_marked = false;
     }
 
     /// Writes the fields a placement policy chose, keeping `mark` (what it overwrote) for the next placement.
+    #[inline]
     pub(crate) fn place(&mut self, mark: PlacementMark, origin: CpuInfo, policy: RoutingPolicy) {
         self.placement = mark;
         self.origin = Some(origin);
@@ -226,6 +237,7 @@ impl FrameHeader {
     }
 
     /// Puts back the fields a placement policy marked, given the origin to restore.
+    #[inline]
     pub(crate) fn unplace(&mut self, origin: impl FnOnce(u16) -> Option<CpuInfo>) {
         let mark = std::mem::replace(&mut self.placement, PlacementMark::NONE);
         if mark.policy_marked {
@@ -236,11 +248,13 @@ impl FrameHeader {
         }
     }
 
+    #[inline]
     pub fn kill_switch(&self) -> Option<&Arc<AtomicBool>> {
         self.kill_switch.as_ref()
     }
 
     /// False once the kill switch is set. A frame without one is always alive.
+    #[inline]
     pub fn is_alive(&self) -> bool {
         self.kill_switch
             .as_ref()
@@ -249,6 +263,7 @@ impl FrameHeader {
 
     /// Sets the kill switch, stopping this frame and every frame sharing the switch. Does nothing
     /// without one.
+    #[inline]
     pub fn kill(&self) {
         if let Some(kill_switch) = &self.kill_switch {
             kill_switch.store(true, Ordering::Release);

@@ -237,6 +237,7 @@ impl<T, P: Role> Drop for Producer<T, P> {
 
 impl<T> Producer<T, Single> {
     /// Appends `item`, or returns it if a bounded queue is full.
+    #[inline]
     pub fn offer(&mut self, item: T) -> Result<(), T> {
         // SAFETY: this is the only live single-producer handle, and `&mut self` excludes concurrent use.
         unsafe { self.core.sp_offer(item) }
@@ -244,6 +245,7 @@ impl<T> Producer<T, Single> {
 
     /// Moves items from the front of `items` into the queue and returns how many it took. Items it
     /// could not take (a bounded queue filled up) stay in `items`, in order.
+    #[inline]
     pub fn fill(&mut self, items: &mut Vec<T>) -> usize {
         // SAFETY: as for `offer`.
         unsafe { self.core.sp_fill(items) }
@@ -261,6 +263,7 @@ impl<T> Clone for Producer<T, Multi> {
 
 impl<T> Producer<T, Multi> {
     /// Appends `item`, or returns it if a bounded queue is full.
+    #[inline]
     pub fn offer(&self, item: T) -> Result<(), T> {
         // SAFETY: a queue with multiple producers never uses the single-producer methods.
         unsafe { self.core.mp_offer(item) }
@@ -268,6 +271,7 @@ impl<T> Producer<T, Multi> {
 
     /// Moves items from the front of `items` into the queue and returns how many it took. Items it
     /// could not take (a bounded queue filled up) stay in `items`, in order.
+    #[inline]
     pub fn fill(&self, items: &mut Vec<T>) -> usize {
         // SAFETY: as for `offer`.
         unsafe { self.core.mp_fill(items) }
@@ -307,30 +311,35 @@ impl<T, C: Role> Drop for Consumer<T, C> {
 
 impl<T> Consumer<T, Single> {
     /// Removes and returns the oldest published element.
+    #[inline]
     pub fn poll(&mut self) -> Option<T> {
         // SAFETY: this is the only live single-consumer handle, and `&mut self` excludes concurrent use.
         unsafe { self.core.sc_poll() }
     }
 
     /// The oldest published element, left in place. The borrow ends before the next `poll` or `drain`.
+    #[inline]
     pub fn peek(&mut self) -> Option<&T> {
         // SAFETY: as for `poll`; the returned borrow keeps `&mut self` alive, so nothing can consume it.
         unsafe { self.core.sc_peek() }
     }
 
     /// Hands up to `limit` elements to `consume`, oldest first, and returns how many.
+    #[inline]
     pub fn drain(&mut self, mut consume: impl FnMut(T), limit: u64) -> u64 {
         // SAFETY: as for `poll`.
         unsafe { self.core.sc_drain(&mut consume, &mut |_| false, limit) }
     }
 
     /// [`drain`](Self::drain) without a limit.
+    #[inline]
     pub fn drain_all(&mut self, consume: impl FnMut(T)) -> u64 {
         self.drain(consume, u64::MAX)
     }
 
     /// Like [`drain`](Self::drain), but stops before the first element for which `stop` returns true,
     /// leaving it queued.
+    #[inline]
     pub fn drain_while(
         &mut self,
         mut consume: impl FnMut(T),

@@ -38,8 +38,21 @@ impl StopWatch {
         self.interval
     }
 
+    /// Consumes one skipped pair without starting the clock; returns `true` when this pair is
+    /// skipped and `false` when it must be timed (or a measurement is already running).
+    #[inline]
+    pub(crate) fn try_skip(&mut self) -> bool {
+        if self.started.is_none() && self.skip > 0 {
+            self.skip -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Starts the clock if this pair is the one to time; otherwise only counts the pair. Does
     /// nothing while the clock is running.
+    #[inline]
     pub fn start(&mut self) {
         if self.started.is_some() {
             return;
@@ -52,6 +65,7 @@ impl StopWatch {
     }
 
     /// The time since the matching [`start`](Self::start), if that start began a measurement.
+    #[inline]
     pub fn stop(&mut self) -> Option<Duration> {
         let started = self.started.take()?;
         self.skip = self.interval.get() - 1;
@@ -152,5 +166,44 @@ mod tests {
     fn the_default_interval_is_256() {
         assert_eq!(StopWatch::new().interval().get(), 256);
         assert_eq!(StopWatch::default().interval(), StopWatch::DEFAULT_INTERVAL);
+    }
+
+    #[test]
+    fn try_skip_matches_start_stop_sampling_cadence() {
+        let mut via_skip = every(4);
+        let mut via_start = every(4);
+        let skipped_pattern: Vec<bool> = (0..10)
+            .map(|_| {
+                if via_skip.try_skip() {
+                    false
+                } else {
+                    via_skip.start();
+                    via_skip.stop().is_some()
+                }
+            })
+            .collect();
+        let start_pattern: Vec<bool> = (0..10)
+            .map(|_| {
+                via_start.start();
+                via_start.stop().is_some()
+            })
+            .collect();
+        assert_eq!(skipped_pattern, start_pattern);
+        assert_eq!(
+            skipped_pattern,
+            [
+                true, false, false, false, true, false, false, false, true, false
+            ]
+        );
+    }
+
+    #[test]
+    fn try_skip_returns_false_while_clock_is_running() {
+        let mut watch = every(4);
+        assert!(!watch.try_skip());
+        watch.start();
+        assert!(!watch.try_skip());
+        assert!(watch.stop().is_some());
+        assert!(watch.try_skip());
     }
 }
