@@ -1,5 +1,6 @@
 //! Quanta run by one thread, then by 8 worker threads: the pools of runs and frames serve the takes, also when takers
-//! race. This binary counts every allocation of the process, so it holds one test and runs alone.
+//! race. This binary counts allocations only on threads that opt in via `CountGuard` (the test driver and the 8 worker
+//! threads), ignoring `libtest`'s harness thread and any unrelated threads; it still holds one test and runs alone.
 //!
 //! A take makes a new object only when its pool is empty, so the runs and frames ever made are at most the most that
 //! are out of the pool at once. How many that is depends on how the workers interleave (a worker preempted while it
@@ -14,6 +15,7 @@
 //!   with 8 workers), a dozen times that.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::hint::black_box;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -31,12 +33,37 @@ use euhedral_graph::{
 
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 
+thread_local! {
+    static COUNT_THIS_THREAD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Enables allocation counting on the current thread until dropped.
+struct CountGuard {
+    previous: bool,
+}
+
+impl CountGuard {
+    fn enable() -> Self {
+        let previous = COUNT_THIS_THREAD.with(|flag| flag.replace(true));
+        Self { previous }
+    }
+}
+
+impl Drop for CountGuard {
+    fn drop(&mut self) {
+        let _ = COUNT_THIS_THREAD.try_with(|flag| flag.set(self.previous));
+    }
+}
+
 struct Counting;
 
-// SAFETY: every call is forwarded unchanged to the system allocator; the counter is an atomic.
+// SAFETY: every call is forwarded unchanged to the system allocator; `COUNT_THIS_THREAD` uses
+// `const` static TLS and `try_with` so it never allocates or panics during thread teardown.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        if COUNT_THIS_THREAD.try_with(Cell::get).unwrap_or(false) {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        }
         // SAFETY: the caller's contract, forwarded.
         unsafe { System.alloc(layout) }
     }
@@ -47,7 +74,9 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        if COUNT_THIS_THREAD.try_with(Cell::get).unwrap_or(false) {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        }
         // SAFETY: the caller's contract, forwarded.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -168,6 +197,7 @@ impl Drop for PanicFlagOnDrop<'_> {
 #[test]
 #[allow(clippy::disallowed_methods)] // The test's own threads run frames, as lattice workers do.
 fn quanta_reuse_pools_single_threaded_and_across_8_workers() {
+    let _count = CountGuard::enable();
     let probe = ALLOCATIONS.load(Ordering::Relaxed);
     drop(black_box(Box::new(7u64)));
     assert!(
@@ -292,6 +322,7 @@ fn quanta_reuse_pools_single_threaded_and_across_8_workers() {
             let worker_panicked = &worker_panicked;
             scope.spawn(move || {
                 let _panic_flag = PanicFlagOnDrop(worker_panicked);
+                let _count = CountGuard::enable();
                 ready.fetch_add(1, Ordering::Release);
                 while !done.load(Ordering::Acquire) {
                     if !step(&frames, &completions, hands) {
