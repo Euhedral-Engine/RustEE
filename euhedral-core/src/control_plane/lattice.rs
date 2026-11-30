@@ -8,11 +8,10 @@ use crate::flow_control::{
 };
 use crate::frames::Frame;
 use crate::generics::LatticeSource;
-use crate::internal::mailbox::Mailbox;
 use crate::internal::task_pool::TaskPool;
 use crate::metrics::{MetricsRegistry, MetricsSnapshot};
 use crate::utils::spin_wait;
-use euhedral_data_structures::sync::{ClaimCell, ClaimGuard, HotScope, LifecycleMutex};
+use euhedral_data_structures::sync::{ClaimCell, HotScope, LifecycleMutex};
 use euhedral_hardware_utils::monitor::{
     HardwareUtilization, MonitorError, ResourceMonitor, SocketSnapshot,
 };
@@ -172,10 +171,6 @@ impl UpdateGate {
         self.state.load(Ordering::Acquire) & GATE_RESETTING_BIT != 0
     }
 
-    fn is_stopping(&self) -> bool {
-        self.state.load(Ordering::Acquire) & (GATE_CLOSED_BIT | GATE_RESETTING_BIT) != 0
-    }
-
     /// Enters the gate for an update or shard task, returning `None` if closing or resetting.
     fn try_enter(&self) -> Option<UpdateGateGuard<'_>> {
         let mut state = self.state.load(Ordering::Acquire);
@@ -301,8 +296,6 @@ pub struct ControlPlaneLattice {
     version: AtomicU64,
     /// Single-consumer tick state, claimed without blocking.
     update_state: ClaimCell<UpdateState>,
-    /// Latest-wins mailbox for updates that find `update_state` claimed.
-    pending_update: Mailbox<Arc<HardwareUtilization>>,
     /// Held to start: whether the lattice started.
     started: LifecycleMutex<bool>,
     /// Lock-free active-update gate drained by `close` and `clear`.
@@ -375,7 +368,6 @@ impl ControlPlaneLattice {
                 cached_topology: None,
                 active: Box::default(),
             }),
-            pending_update: Mailbox::new(),
             mapper,
             started: LifecycleMutex::new(false),
             gate: UpdateGate::new(),
@@ -522,41 +514,15 @@ impl ControlPlaneLattice {
     }
 
     /// Follows one utilization: rebalances if the effective topology changed, otherwise passes each
-    /// active shard its share. Never blocks; concurrent callers coalesce into `pending_update`.
-    fn update(&self, utilization: &Arc<HardwareUtilization>) {
+    /// active shard its share. Never blocks; returns immediately if another update is in flight.
+    fn update(&self, utilization: &HardwareUtilization) {
         let Some(_gate) = self.gate.try_enter() else {
             return;
         };
-        if let Some(mut guard) = self.update_state.try_claim() {
-            self.apply_update(&mut guard, utilization);
-            self.drain_pending_updates(guard);
+        let Some(mut state) = self.update_state.try_claim() else {
             return;
-        }
-        self.pending_update.replace_seq_cst(Arc::clone(utilization));
-        if let Some(guard) = self.update_state.try_claim() {
-            self.drain_pending_updates(guard);
-        }
-    }
-
-    /// Drains any coalesced updates left in `pending_update` while preserving the Dekker re-check
-    /// around `ClaimGuard::release_seq_cst`.
-    fn drain_pending_updates<'a>(&'a self, mut guard: ClaimGuard<'a, UpdateState>) {
-        loop {
-            while let Some(next) = self.pending_update.take() {
-                if self.gate.is_stopping() {
-                    break;
-                }
-                self.apply_update(&mut guard, &next);
-            }
-            guard.release_seq_cst();
-            if self.gate.is_stopping() || self.pending_update.is_empty_seq_cst() {
-                return;
-            }
-            let Some(next_guard) = self.update_state.try_claim() else {
-                return;
-            };
-            guard = next_guard;
-        }
+        };
+        self.apply_update(&mut state, utilization);
     }
 
     fn apply_update(&self, state: &mut UpdateState, utilization: &HardwareUtilization) {
@@ -784,7 +750,6 @@ impl ControlPlaneLattice {
         }
         let _resetting = self.gate.begin_reset()?;
         self.gate.wait_until_drained();
-        drop(self.pending_update.take());
 
         let deadline = Instant::now() + timeout;
         spin_wait::await_while(|| self.is_rebalancing() && Instant::now() < deadline);
@@ -842,7 +807,6 @@ impl ControlPlaneLattice {
             return;
         }
         self.gate.wait_until_drained();
-        drop(self.pending_update.take());
         if let Some(mut state) = self.update_state.try_claim() {
             state.cached_topology = None;
             state.active = Box::default();

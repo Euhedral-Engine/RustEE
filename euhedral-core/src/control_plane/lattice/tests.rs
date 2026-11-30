@@ -1003,7 +1003,7 @@ fn ticks_take_no_lifecycle_lock_inside_a_hot_scope() {
 }
 
 #[test]
-fn contended_lattice_updates_coalesce_latest_sample_without_blocking() {
+fn contended_lattice_update_returns_without_blocking() {
     let fixture = Fixture::started(&ALL);
     let held = fixture
         .lattice
@@ -1015,20 +1015,31 @@ fn contended_lattice_updates_coalesce_latest_sample_without_blocking() {
     let submitter = thread::spawn(move || {
         let _hot = HotScope::enter();
         lattice.update(&utilization(&ALL, 6.0));
-        lattice.update(&utilization(&ALL, 4.0));
     });
     // Submitter returns immediately without waiting for `held`.
     submitter.join().unwrap();
 
-    fixture.lattice.drain_pending_updates(held);
+    drop(held);
+    // The contended sample was skipped rather than queued, and later updates deliver normally.
     for core in 0..4 {
-        wait_until_deterministic("coalesced quota delivery", || {
+        assert_eq!(
+            *fixture.clone_on(core).quotas.lock().unwrap(),
+            [2.0],
+            "contended update must not have been queued or applied"
+        );
+    }
+    {
+        let _hot = HotScope::enter();
+        fixture.lattice.update(&utilization(&ALL, 4.0));
+    }
+    for core in 0..4 {
+        wait_until_deterministic("post-contention quota delivery", || {
             fixture.clone_on(core).quotas.lock().unwrap().len() == 2
         });
         assert_eq!(
             *fixture.clone_on(core).quotas.lock().unwrap(),
             [2.0, 1.0],
-            "only the initial quota and the latest coalesced quota are delivered"
+            "only the initial quota and the uncontended follow-up quota are delivered"
         );
     }
 }
@@ -1124,80 +1135,5 @@ fn concurrent_updates_and_clear_wait_for_in_flight_update_and_resume() {
         wait_until_deterministic("post-clear steady-state tick", || {
             fixture.clone_on(core).updates().len() == 2
         });
-    }
-}
-
-#[test]
-fn clear_discards_stale_pending_update_before_resuming() {
-    let fixture = Fixture::started(&ALL);
-    let (entered_tx, entered_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel::<()>();
-
-    // Thread 1 holds both the update gate and `update_state`, simulating an in-flight update right
-    // before its `drain_pending_updates` loop exits due to `clear`.
-    let lattice_for_holder = Arc::clone(&fixture.lattice);
-    let holder = thread::spawn(move || {
-        let _gate = lattice_for_holder
-            .gate
-            .try_enter()
-            .expect("gate is open before clear");
-        let state_guard = lattice_for_holder
-            .update_state
-            .try_claim()
-            .expect("update_state is free before clear");
-        entered_tx.send(()).unwrap();
-        release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        // Mirrors `drain_pending_updates` seeing `gate.is_stopping() == true` after releasing.
-        state_guard.release_seq_cst();
-    });
-    entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-
-    // Thread 2 enters while the gate is still open, loses `update_state.try_claim()`, and stores a
-    // stale pre-clear utilization (quota 2.0 -> 0.5 per core) in `pending_update`.
-    {
-        let _hot = HotScope::enter();
-        fixture.lattice.update(&utilization(&ALL, 2.0));
-    }
-    assert!(
-        !fixture.lattice.pending_update.is_empty_seq_cst(),
-        "contended pre-clear update coalesced into pending_update"
-    );
-
-    // Thread 3 begins `clear` and waits for Thread 1 to drain.
-    let lattice_for_clear = Arc::clone(&fixture.lattice);
-    let clearer = thread::spawn(move || {
-        lattice_for_clear
-            .clear(Duration::from_secs(10), || {})
-            .unwrap()
-    });
-    wait_until_deterministic("clear to set resetting bit", || {
-        fixture.lattice.gate.is_resetting()
-    });
-
-    // Thread 1 exits without draining `pending_update` (since `gate.is_stopping()` is true).
-    release_tx.send(()).unwrap();
-    holder.join().unwrap();
-    clearer.join().unwrap();
-
-    assert!(
-        fixture.lattice.pending_update.is_empty_seq_cst(),
-        "clear must discard any stale pre-clear pending_update"
-    );
-
-    // A newer post-clear update (quota 6.0 -> 1.5 per core) must not be overwritten by the stale
-    // pre-clear 2.0 sample.
-    {
-        let _hot = HotScope::enter();
-        fixture.lattice.update(&utilization(&ALL, 6.0));
-    }
-    for core in 0..4 {
-        wait_until_deterministic("post-clear quota update", || {
-            fixture.clone_on(core).quotas.lock().unwrap().len() == 2
-        });
-        assert_eq!(
-            *fixture.clone_on(core).quotas.lock().unwrap(),
-            [2.0, 1.5],
-            "core {core} must receive only the initial and post-clear quotas"
-        );
     }
 }

@@ -924,7 +924,7 @@ fn drop_frees_undrained_pending_clones_without_leaking() {
 }
 
 #[test]
-fn contended_update_coalesces_latest_snapshot_without_blocking() {
+fn contended_update_returns_without_blocking() {
     let fixture = Fixture::started(&[0, 2]);
     // Prime `tick_view` once, then hold the claim to simulate an overlapping tick.
     fixture.update(1, &[0, 2]);
@@ -939,21 +939,30 @@ fn contended_update_coalesces_latest_snapshot_without_blocking() {
         let _hot = HotScope::enter();
         let topo = topology(1, &[0, 2]);
         shard.update(Some(&snapshot_with_quota(6.0)), &topo);
-        shard.update(Some(&snapshot_with_quota(4.0)), &topo);
     });
     // Returns immediately without waiting for `held`.
     submitter.join().unwrap();
 
-    fixture.shard.drain_tick_mailboxes(held);
-    // Initial start (quota 8.0 across 4 cores -> 2.0 per core) + warm tick (2.0) + latest
-    // coalesced snapshot (4.0 across 4 cores -> 1.0 per core). The superseded 6.0 snapshot was
-    // dropped.
+    fixture.shard.release_tick_view(held);
+    // The contended snapshot was skipped rather than queued; subsequent ticks deliver normally.
     for core in [0, 2] {
-        let quotas = fixture.clone_on(core).quotas.lock().unwrap().clone();
-        assert_eq!(quotas.len(), 3, "core {core}: {quotas:?}");
         assert_eq!(
-            quotas[2], 1.0,
-            "core {core} received latest coalesced quota"
+            *fixture.clone_on(core).quotas.lock().unwrap(),
+            [2.0, 2.0],
+            "core {core} must not receive the contended snapshot"
+        );
+    }
+    {
+        let _hot = HotScope::enter();
+        fixture
+            .shard
+            .update(Some(&snapshot_with_quota(4.0)), &topology(1, &[0, 2]));
+    }
+    for core in [0, 2] {
+        assert_eq!(
+            *fixture.clone_on(core).quotas.lock().unwrap(),
+            [2.0, 2.0, 1.0],
+            "core {core} receives subsequent steady-state ticks normally"
         );
     }
 }
@@ -977,7 +986,7 @@ fn close_while_tick_holds_claim_drops_cached_clones_on_release() {
     fixture.shard.close();
     // While `held` is alive, `tick_view` still owns its clone slice, and `close` placed an empty
     // slice in `pending_clones`.
-    fixture.shard.drain_tick_mailboxes(held);
+    fixture.shard.release_tick_view(held);
 
     fixture.template.spawned.lock().unwrap().clear();
     let Fixture {
@@ -1007,8 +1016,8 @@ fn stop_clears_tick_view_and_pending_clones_and_restart_delivers_ticks() {
     let run1_clones = fixture.spawned();
     assert_eq!(run1_clones.len(), 2);
 
-    // When `tick_view` is free, `stop` clears `tick_view`, `pending_clones`, and
-    // `pending_snapshot` inside `self.state.lock()` before returning.
+    // When `tick_view` is free, `stop` clears `tick_view` and `pending_clones` inside
+    // `self.state.lock()` before returning.
     fixture.shard.close();
     assert!(
         fixture.shard.pending_clones.is_empty_seq_cst(),
@@ -1044,7 +1053,7 @@ fn stop_clears_tick_view_and_pending_clones_and_restart_delivers_ticks() {
     assert_eq!(run1_clones[1].updates().len(), 2);
 
     // Even when a Run 2 tick still holds `tick_view` across `close()` -> immediate `start()`,
-    // draining the old claim picks up Run 3's clones and never wipes them to empty.
+    // releasing the old claim picks up Run 3's clones and never wipes them to empty.
     let held = fixture
         .shard
         .tick_view
@@ -1055,7 +1064,7 @@ fn stop_clears_tick_view_and_pending_clones_and_restart_delivers_ticks() {
     fixture.shard.start(Some(&snapshot()), &topo, upstream3);
     let run3_core0 = fixture.clone_on(0);
     let run3_core2 = fixture.clone_on(2);
-    fixture.shard.drain_tick_mailboxes(held);
+    fixture.shard.release_tick_view(held);
     {
         let _hot = HotScope::enter();
         fixture.shard.update(Some(&snap), &topo);

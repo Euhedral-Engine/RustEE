@@ -95,8 +95,6 @@ pub struct ControlPlaneShard {
     /// Single-consumer mailbox handing updated `(core, clone)` slices from cold lifecycle
     /// transitions to `tick_view`.
     pending_clones: Mailbox<Box<[(usize, ObjectClone)]>>,
-    /// Latest-wins mailbox for steady-state ticks that arrive while `tick_view` is claimed.
-    pending_snapshot: Mailbox<Option<SocketSnapshot>>,
     this: Weak<ControlPlaneShard>,
 }
 
@@ -127,7 +125,6 @@ impl ControlPlaneShard {
             active_core_count: AtomicUsize::new(0),
             tick_view: ClaimCell::new(Box::default()),
             pending_clones: Mailbox::new(),
-            pending_snapshot: Mailbox::new(),
             this: this.clone(),
         })
     }
@@ -242,7 +239,6 @@ impl ControlPlaneShard {
                 clones: vec![None; self.core_span],
                 ..State::default()
             };
-            drop(self.pending_snapshot.take());
             self.pending_clones.replace(Box::default());
             self.primed.store(false, Ordering::Release);
             self.rebalancing.store(false, Ordering::Release);
@@ -259,7 +255,8 @@ impl ControlPlaneShard {
     }
 
     /// Passes each clone its core's share of `snapshot`, or rebalances if the topology changed.
-    /// Steady-state ticks take no lifecycle lock and allocate nothing.
+    /// Steady-state ticks take no lifecycle lock, allocate nothing, and return immediately if
+    /// another steady-state tick is already in flight.
     pub fn update(&self, snapshot: Option<&SocketSnapshot>, topology: &EffectiveSocketTopology) {
         if !self.started.load(Ordering::Acquire) {
             log::error!(target: &self.name, "cannot update a shard that is not started");
@@ -292,60 +289,28 @@ impl ControlPlaneShard {
             return;
         }
 
-        if let Some(mut view) = self.tick_view.try_claim() {
-            self.apply_tick(&mut view, snapshot);
-            self.drain_tick_mailboxes(view);
+        let Some(mut view) = self.tick_view.try_claim() else {
             return;
-        }
-        self.pending_snapshot.replace_seq_cst(snapshot.cloned());
-        if let Some(view) = self.tick_view.try_claim() {
-            self.drain_tick_mailboxes(view);
-        }
-    }
-
-    fn apply_tick(
-        &self,
-        view: &mut Box<[(usize, ObjectClone)]>,
-        snapshot: Option<&SocketSnapshot>,
-    ) {
+        };
         if let Some(next) = self.pending_clones.take() {
             *view = next;
         }
         for (core, clone) in view.iter() {
             update_clone(&self.name, clone, core_snapshot(snapshot, *core));
         }
+        self.release_tick_view(view);
     }
 
-    fn drain_tick_mailboxes<'a>(&'a self, mut view: ClaimGuard<'a, Box<[(usize, ObjectClone)]>>) {
+    /// Releases `tick_view` with a `SeqCst` Dekker re-check on `pending_clones` so a cold
+    /// `stop()` or `publish_clones()` publication that raced with the tick is drained before
+    /// returning.
+    fn release_tick_view<'a>(&'a self, mut view: ClaimGuard<'a, Box<[(usize, ObjectClone)]>>) {
         loop {
             if let Some(next) = self.pending_clones.take() {
                 *view = next;
             }
-            while let Some(next_snapshot) = self.pending_snapshot.take() {
-                if let Some(next) = self.pending_clones.take() {
-                    *view = next;
-                }
-                if !self.started.load(Ordering::Acquire) || self.rebalancing.load(Ordering::Acquire)
-                {
-                    break;
-                }
-                for (core, clone) in view.iter() {
-                    update_clone(
-                        &self.name,
-                        clone,
-                        core_snapshot(next_snapshot.as_ref(), *core),
-                    );
-                }
-            }
-            if let Some(next) = self.pending_clones.take() {
-                *view = next;
-            }
             view.release_seq_cst();
-            let has_clones = !self.pending_clones.is_empty_seq_cst();
-            let has_snapshot = !self.pending_snapshot.is_empty_seq_cst()
-                && self.started.load(Ordering::Acquire)
-                && !self.rebalancing.load(Ordering::Acquire);
-            if !has_clones && !has_snapshot {
+            if self.pending_clones.is_empty_seq_cst() {
                 return;
             }
             let Some(next_view) = self.tick_view.try_claim() else {
@@ -721,7 +686,6 @@ impl ControlPlaneShard {
             self.version.store(NO_VERSION, Ordering::Release);
             self.cores_to_drain.store(0, Ordering::Release);
             self.active_core_count.store(0, Ordering::Release);
-            drop(self.pending_snapshot.take());
             self.pending_clones.replace_seq_cst(Box::default());
             // Clear `tick_view` inside `self.state` so a subsequent `start()` cannot publish a new
             // run's clones before this clear runs; drop the old slice after unlocking so
@@ -730,7 +694,6 @@ impl ControlPlaneShard {
             let old_view = if let Some(mut view) = self.tick_view.try_claim() {
                 let old_view = std::mem::take(&mut *view);
                 drop(self.pending_clones.take());
-                drop(self.pending_snapshot.take());
                 old_view
             } else {
                 Box::default()
