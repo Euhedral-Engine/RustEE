@@ -9,6 +9,7 @@
 use crate::frames::{Frame, FrameError};
 use crate::generics::{DownstreamSlot, LatticeReceiver, LatticeSource};
 use std::cell::UnsafeCell;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering, fence};
 
@@ -84,18 +85,29 @@ struct StopGuard<'a> {
 impl Drop for StopGuard<'_> {
     fn drop(&mut self) {
         if let Some(frame) = self.frame.take() {
-            frame.do_finally_with_error(FrameError::Cancelled);
-            self.source.complete();
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                frame.do_finally_with_error(FrameError::Cancelled);
+            }));
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                self.source.complete();
+            }));
         }
     }
 }
 
-/// Completes the source when dropped, whether the guarded call returns normally or unwinds.
-struct CompleteOnDrop<'a>(&'a SingleUseSource);
+/// Completes the source if the guarded call unwinds before the guard is disarmed.
+struct CompleteOnUnwind<'a> {
+    source: &'a SingleUseSource,
+    armed: bool,
+}
 
-impl Drop for CompleteOnDrop<'_> {
+impl Drop for CompleteOnUnwind<'_> {
     fn drop(&mut self) {
-        self.0.complete();
+        if self.armed {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                self.source.complete();
+            }));
+        }
     }
 }
 
@@ -138,8 +150,13 @@ impl LatticeSource for SingleUseSource {
             return 0;
         }
         // The frame is taken: the source completes whether or not `consumer` unwinds.
-        let _complete = CompleteOnDrop(self);
+        let mut complete_guard = CompleteOnUnwind {
+            source: self,
+            armed: true,
+        };
         consumer(frame);
+        complete_guard.armed = false;
+        self.complete();
         1
     }
 
@@ -154,8 +171,13 @@ impl LatticeSource for SingleUseSource {
         if self.try_take()
             && let Some(frame) = self.frame_mut().take()
         {
-            let _complete = CompleteOnDrop(self);
+            let mut complete_guard = CompleteOnUnwind {
+                source: self,
+                armed: true,
+            };
             receiver.push(frame);
+            complete_guard.armed = false;
+            self.complete();
         }
     }
 
@@ -174,6 +196,8 @@ impl LatticeSource for SingleUseSource {
 mod tests {
     use super::*;
     use crate::flow_control::testing::{Fate, Fates, TestReceiver, Tracked, frame};
+    use crate::frames::{Failure, FrameHeader};
+    use crate::generics::LatticeTerminal;
 
     #[test]
     fn a_request_pushes_the_frame_once_and_completes() {
@@ -328,7 +352,7 @@ mod tests {
         let source = SingleUseSource::wrap(Tracked::new(4, &fates));
         let receiver = TestReceiver::new();
         source.clone().add_downstream(receiver.clone());
-        let pulled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let pulled = catch_unwind(AssertUnwindSafe(|| {
             source.pull(&mut |_| unreachable!(), &mut |_| panic!("stop failed"), 1)
         }));
         assert!(pulled.is_err());
@@ -344,7 +368,7 @@ mod tests {
     #[test]
     fn a_panicking_consumer_still_completes_the_source() {
         let source = SingleUseSource::wrap(frame(1));
-        let pulled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let pulled = catch_unwind(AssertUnwindSafe(|| {
             source.pull(&mut |_| panic!("consumer failed"), &mut |_| false, 1)
         }));
         assert!(pulled.is_err());
@@ -355,9 +379,10 @@ mod tests {
     fn a_panicking_receiver_on_request_still_completes_the_source() {
         struct PanickingReceiver {
             completed: AtomicBool,
+            panic_on_complete: bool,
         }
 
-        impl crate::generics::LatticeTerminal for PanickingReceiver {
+        impl LatticeTerminal for PanickingReceiver {
             fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
         }
 
@@ -367,19 +392,94 @@ mod tests {
             }
             fn on_complete(&self) {
                 self.completed.store(true, Ordering::Release);
+                if self.panic_on_complete {
+                    panic!("on_complete failed");
+                }
             }
-            fn on_error(&self, _error: crate::frames::Failure) {}
+            fn on_error(&self, _error: Failure) {}
         }
 
         let source = SingleUseSource::wrap(frame(9));
         let receiver = Arc::new(PanickingReceiver {
             completed: AtomicBool::new(false),
+            panic_on_complete: false,
         });
         source.clone().add_downstream(receiver.clone());
-        let requested = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let requested = catch_unwind(AssertUnwindSafe(|| {
             source.request(1);
         }));
         assert!(requested.is_err());
+        assert!(source.is_complete());
+        assert!(receiver.completed.load(Ordering::Acquire));
+
+        // Even if `on_complete` also panics during unwind, the guard catches it instead of
+        // aborting the process.
+        let source = SingleUseSource::wrap(frame(10));
+        let receiver = Arc::new(PanickingReceiver {
+            completed: AtomicBool::new(false),
+            panic_on_complete: true,
+        });
+        source.clone().add_downstream(receiver.clone());
+        let requested = catch_unwind(AssertUnwindSafe(|| {
+            source.request(1);
+        }));
+        assert!(requested.is_err());
+        assert!(source.is_complete());
+        assert!(receiver.completed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn panicking_stop_with_panicking_finalizer_and_on_complete_does_not_abort() {
+        struct PanickingFrame {
+            header: FrameHeader,
+            finalized: Arc<AtomicBool>,
+        }
+
+        impl Frame for PanickingFrame {
+            fn header(&self) -> &FrameHeader {
+                &self.header
+            }
+            fn header_mut(&mut self) -> &mut FrameHeader {
+                &mut self.header
+            }
+            fn do_finally_with_error(self: Box<Self>, _error: FrameError) {
+                self.finalized.store(true, Ordering::Release);
+                panic!("finalizer failed");
+            }
+        }
+
+        struct PanickingCompleteReceiver {
+            completed: AtomicBool,
+        }
+
+        impl LatticeTerminal for PanickingCompleteReceiver {
+            fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
+        }
+
+        impl LatticeReceiver for PanickingCompleteReceiver {
+            fn push(&self, _frame: Box<dyn Frame>) {}
+            fn on_complete(&self) {
+                self.completed.store(true, Ordering::Release);
+                panic!("on_complete failed");
+            }
+            fn on_error(&self, _error: Failure) {}
+        }
+
+        let finalized = Arc::new(AtomicBool::new(false));
+        let source = SingleUseSource::wrap(Box::new(PanickingFrame {
+            header: FrameHeader::new(11),
+            finalized: finalized.clone(),
+        }));
+        let receiver = Arc::new(PanickingCompleteReceiver {
+            completed: AtomicBool::new(false),
+        });
+        source.clone().add_downstream(receiver.clone());
+
+        let pulled = catch_unwind(AssertUnwindSafe(|| {
+            source.pull(&mut |_| unreachable!(), &mut |_| panic!("stop failed"), 1)
+        }));
+        assert!(pulled.is_err());
+        assert!(finalized.load(Ordering::Acquire));
         assert!(source.is_complete());
         assert!(receiver.completed.load(Ordering::Acquire));
     }

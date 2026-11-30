@@ -140,7 +140,7 @@ pub struct LatticeEdge {
     drain: Arc<AtomicBool>,
     /// The node built on this edge, handed to children as their parent.
     node: Weak<dyn LatticeNode>,
-    /// Strong self-reference for standalone edges created via [`LatticeEdge::new`], used by
+    /// Weak self-reference for standalone edges created via [`LatticeEdge::new`], used by
     /// concrete internal dispatch.
     self_edge: Weak<LatticeEdge>,
     parent: Cell<ParentRef>,

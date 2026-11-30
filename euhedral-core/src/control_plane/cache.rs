@@ -12,6 +12,7 @@ use euhedral_data_structures::sync::{ClaimCell, ClaimGuard, HotScope};
 use euhedral_hardware_utils::monitor::CoreSnapshot;
 use euhedral_hardware_utils::topology::{CpuCacheLayout, Topology};
 use euhedral_hardware_utils::util::CpuSet;
+use std::any::Any;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::{fmt, mem, ptr};
@@ -680,10 +681,10 @@ impl LatticeNode for ControlPlaneCache {
     }
 
     #[doc(hidden)]
-    fn fast_node_erased(&self) -> Option<Box<dyn std::any::Any>> {
+    fn fast_node_erased(&self) -> Option<Box<dyn Any>> {
         self.this
             .upgrade()
-            .map(|cache| Box::new(cache) as Box<dyn std::any::Any>)
+            .map(|cache| Box::new(cache) as Box<dyn Any>)
     }
 }
 
