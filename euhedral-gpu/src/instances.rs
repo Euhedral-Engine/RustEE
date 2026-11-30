@@ -1,10 +1,13 @@
 //! The instances of recorded graphs, pooled by key, for any number of threads to take, use and give back without a lock.
 //!
 //! A recorded graph is used by one thread at a time (its executable takes new arguments and launches), so a key that
-//! several threads run at once needs several instances of its graph. The pool is a fixed table of slots; a thread that
-//! wants the graph of a key *takes* a free instance of it by one compare-and-set, and a thread that finds none does not
-//! wait for another's: it *reserves* a slot, records an instance of its own, and puts it in the pool for the next. Nothing
-//! spins and nothing allocates after the table is made: a slot's contents move in and out of it.
+//! several threads run at once needs several instances of its graph. The pool is a fixed set-associative table of slots
+//! partitioned into sets of at most `WAY` (8) slots (one set of `capacity` slots when `capacity <= WAY`); a thread that
+//! wants the graph of a key *takes* a free instance from that key's home set by one compare-and-set, and a thread that
+//! finds none does not wait for another's: it *reserves* a slot in the same set, records an instance of its own, and
+//! puts it in the pool for the next. `take`, `reserve`, `contains`, and `len` all run in `O(1)` time independent of
+//! total pool capacity. Nothing spins and nothing allocates after the table is made: a slot's contents move in and out
+//! of it.
 //!
 //! The state any thread may touch is one word per slot, `(tag << 2) | state`, and one stamp, and only that:
 //! - **`EMPTY`** (the word is 0): no instance, free to reserve.
@@ -20,19 +23,28 @@
 //! at once when it does not match. A scan therefore never blocks another thread on a slot it does not want, except for
 //! the instant between its two stores.
 //!
-//! **Eviction is approximately least recently used**, as Java's `MAX_CAPTURES` map is least recently used: each slot keeps
-//! the tick of its last take, and a full pool evicts the free instance with the oldest one. The tick is a coarse clock that
-//! advances only when an instance is filled, so a take costs a read and a store, nothing shared is read-modify-written
-//! per run. An instance in use is never evicted.
+//! **Eviction is per-set approximately least recently used**, as Java's `MAX_CAPTURES` map is least recently used (and
+//! globally across the whole table when `capacity <= WAY`): each slot keeps the tick of its last take, and a full set
+//! evicts the free instance in that set with the oldest one. The tick is a coarse clock that advances only when an
+//! instance is filled, so a take costs a read and a store, nothing shared is read-modify-written per run. An instance in
+//! use is never evicted.
 
 #![allow(
     unsafe_code,
     reason = "a slot's cell is accessed only by the thread that owns the slot, which the slot's word orders"
 )]
 
-use std::hash::{Hash, Hasher};
+use std::fmt;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::mem::forget;
+use std::ops::Range;
 
-use crate::sync::{AtomicU64, Ordering, UnsafeCell};
+use euhedral_hashing::hasher_api::mix;
+
+use crate::sync::{AtomicU64, AtomicUsize, Ordering, UnsafeCell};
+
+/// Maximum slots per associative set. Every `take`, `reserve`, and `contains` touches only a key's home set.
+const WAY: usize = 8;
 
 const EMPTY: u64 = 0;
 const FREE: u64 = 1;
@@ -42,7 +54,7 @@ const STATE: u64 = 3;
 
 /// The tag of `key`: 62 bits of its hash.
 pub(crate) fn tag_of<K: Hash>(key: &K) -> u64 {
-    let mut hasher = std::hash::DefaultHasher::new();
+    let mut hasher = DefaultHasher::new();
     key.hash(&mut hasher);
     hasher.finish() >> 2
 }
@@ -53,15 +65,20 @@ fn word(tag: u64, state: u64) -> u64 {
 
 struct Slot<K, T> {
     word: AtomicU64,
-    /// The tick of the last take or fill: the least recent free slot is the one a full pool evicts. Not an ordering: only
-    /// a hint, so relaxed.
+    /// The tick of the last take or fill: the least recent free slot in the set is the one a full set evicts. Not an
+    /// ordering: only a hint, so relaxed.
     stamp: AtomicU64,
     cell: UnsafeCell<Option<(K, T)>>,
 }
 
-/// A fixed table of instances, by key.
+/// A fixed set-associative table of instances, by key.
 pub(crate) struct InstancePool<K, T> {
     slots: Box<[Slot<K, T>]>,
+    set_count: usize,
+    base_way: usize,
+    extra_sets: usize,
+    /// Non-empty slots (in use, free, or recording). Updated only on `EMPTY <-> RECORDING/BUSY` transitions.
+    live: AtomicUsize,
     clock: AtomicU64,
 }
 
@@ -70,10 +87,11 @@ pub(crate) struct InstancePool<K, T> {
 // between threads, so they must be `Send`.
 unsafe impl<K: Send, T: Send> Sync for InstancePool<K, T> {}
 
-impl<K, T> std::fmt::Debug for InstancePool<K, T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<K, T> fmt::Debug for InstancePool<K, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("InstancePool")
             .field("slots", &self.slots.len())
+            .field("sets", &self.set_count)
             .finish()
     }
 }
@@ -103,10 +121,12 @@ impl<K, T> Lease<'_, K, T> {
         let old = self.pool.slots[self.index]
             .cell
             .with_mut(|cell| unsafe { (*cell).take() });
+        // Decrement before publishing EMPTY so a thread claiming the freed slot cannot push `live` above capacity.
+        self.pool.live.fetch_sub(1, Ordering::Relaxed);
         self.pool.slots[self.index]
             .word
             .store(EMPTY, Ordering::Release);
-        std::mem::forget(self);
+        forget(self);
         drop(old);
     }
 }
@@ -148,6 +168,8 @@ impl<K, T> Drop for Reservation<'_, K, T> {
             let old = self.pool.slots[self.index]
                 .cell
                 .with_mut(|cell| unsafe { (*cell).take() });
+            // Decrement before publishing EMPTY so a thread claiming the freed slot cannot push `live` above capacity.
+            self.pool.live.fetch_sub(1, Ordering::Relaxed);
             self.pool.slots[self.index]
                 .word
                 .store(EMPTY, Ordering::Release);
@@ -171,19 +193,46 @@ impl<K, T> InstancePool<K, T> {
         let tick = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
         self.slots[index].stamp.store(tick, Ordering::Relaxed);
     }
+
+    /// Maps `tag` uniformly onto `0..self.set_count` via multiply-high (no division).
+    fn set_index(&self, tag: u64) -> usize {
+        let mixed = mix(tag);
+        ((u128::from(mixed) * (self.set_count as u128)) >> 64) as usize
+    }
+
+    /// Slot range of set `set` (`1 <= len <= WAY`).
+    fn range_of_set(&self, set: usize) -> Range<usize> {
+        let start = set * self.base_way + set.min(self.extra_sets);
+        let len = self.base_way + usize::from(set < self.extra_sets);
+        start..start + len
+    }
+
+    /// Home set range for `tag`.
+    fn set_range(&self, tag: u64) -> Range<usize> {
+        self.range_of_set(self.set_index(tag))
+    }
 }
 
 impl<K: Copy + Eq, T> InstancePool<K, T> {
-    /// A pool of `slots` instances.
+    /// A pool of `slots` instances (clamped to at least 1), partitioned into balanced associative sets of at most `WAY`
+    /// slots (one set of `capacity` slots when `capacity <= WAY`).
     pub(crate) fn new(slots: usize) -> Self {
+        let capacity = slots.max(1);
+        let set_count = capacity.div_ceil(WAY);
+        let base_way = capacity / set_count;
+        let extra_sets = capacity % set_count;
         Self {
-            slots: (0..slots.max(1))
+            slots: (0..capacity)
                 .map(|_| Slot {
                     word: AtomicU64::new(EMPTY),
                     stamp: AtomicU64::new(0),
                     cell: UnsafeCell::new(None),
                 })
                 .collect(),
+            set_count,
+            base_way,
+            extra_sets,
+            live: AtomicUsize::new(0),
             clock: AtomicU64::new(0),
         }
     }
@@ -192,18 +241,22 @@ impl<K: Copy + Eq, T> InstancePool<K, T> {
         self.slots.len()
     }
 
-    fn start(&self, tag: u64) -> usize {
-        (tag % self.slots.len() as u64) as usize
+    /// Takes a free instance of `key`, if there is one in its home set (`O(1)`, at most `WAY` slots probed). Never
+    /// waits: a slot that is in use is passed over.
+    pub(crate) fn take(&self, key: &K, tag: u64) -> Option<Lease<'_, K, T>> {
+        self.take_with_hook(key, tag, |_| {})
     }
 
-    /// Takes a free instance of `key`, if there is one. Never waits: a slot that is in use is passed over.
-    pub(crate) fn take(&self, key: &K, tag: u64) -> Option<Lease<'_, K, T>> {
-        let n = self.slots.len();
-        let start = self.start(tag);
-        for step in 0..n {
-            let index = (start + step) % n;
+    fn take_with_hook(
+        &self,
+        key: &K,
+        tag: u64,
+        mut on_probe: impl FnMut(usize),
+    ) -> Option<Lease<'_, K, T>> {
+        let free = word(tag, FREE);
+        for index in self.set_range(tag) {
+            on_probe(index);
             let slot = &self.slots[index];
-            let free = word(tag, FREE);
             if slot.word.load(Ordering::Acquire) != free {
                 continue;
             }
@@ -232,35 +285,47 @@ impl<K: Copy + Eq, T> InstancePool<K, T> {
         None
     }
 
-    /// Reserves a slot to record an instance of the key `tag` names: an empty one, else the least recently used free
-    /// instance (of any key), which goes. `None` when every slot is in use or being recorded: the caller runs without
-    /// pooling.
+    /// Reserves a slot in the home set of `tag` (`O(1)`, bounded by `WAY` slots): an empty one, else the least recently
+    /// used free instance in that set (of any key), which goes. `None` when every slot in the set is in use or being
+    /// recorded: the caller runs without pooling.
     pub(crate) fn reserve(&self, tag: u64) -> Option<Reservation<'_, K, T>> {
-        let n = self.slots.len();
-        let start = self.start(tag);
-        for step in 0..n {
-            let index = (start + step) % n;
-            let slot = &self.slots[index];
-            if slot.word.load(Ordering::Relaxed) == EMPTY
-                && slot
-                    .word
-                    .compare_exchange(
-                        EMPTY,
-                        word(tag, RECORDING),
-                        Ordering::AcqRel,
-                        Ordering::Relaxed,
-                    )
-                    .is_ok()
-            {
-                return Some(self.reservation(index, tag));
-            }
-        }
-        // The pool is full: the bound evicts the least recently used free instance. Another thread may take or evict it
-        // first; look again (bounded: each failed claim was another thread's progress).
-        for _ in 0..n {
+        self.reserve_with_hook(tag, |_| {})
+    }
+
+    fn reserve_with_hook(
+        &self,
+        tag: u64,
+        mut on_probe: impl FnMut(usize),
+    ) -> Option<Reservation<'_, K, T>> {
+        let range = self.set_range(tag);
+        let len = range.len();
+        // Single pass per attempt over the home set (`<= WAY` slots): claims the first EMPTY slot immediately while
+        // tracking the oldest FREE slot for per-set LRU eviction if the set is full. Retries on contention are bounded
+        // by `len <= WAY` (each failed claim was another thread's progress).
+        for _ in 0..len {
             let mut best: Option<(usize, u64, u64)> = None;
-            for (index, slot) in self.slots.iter().enumerate() {
+            let mut contended = false;
+            for index in range.clone() {
+                on_probe(index);
+                let slot = &self.slots[index];
                 let seen = slot.word.load(Ordering::Acquire);
+                if seen == EMPTY {
+                    if slot
+                        .word
+                        .compare_exchange(
+                            EMPTY,
+                            word(tag, RECORDING),
+                            Ordering::AcqRel,
+                            Ordering::Relaxed,
+                        )
+                        .is_ok()
+                    {
+                        self.live.fetch_add(1, Ordering::Relaxed);
+                        return Some(self.reservation(index, tag));
+                    }
+                    contended = true;
+                    continue;
+                }
                 if seen & STATE != FREE {
                     continue;
                 }
@@ -269,7 +334,12 @@ impl<K: Copy + Eq, T> InstancePool<K, T> {
                     best = Some((index, seen, stamp));
                 }
             }
-            let (index, seen, _) = best?;
+            let Some((index, seen, _)) = best else {
+                if contended {
+                    continue;
+                }
+                return None;
+            };
             let slot = &self.slots[index];
             if slot
                 .word
@@ -281,10 +351,14 @@ impl<K: Copy + Eq, T> InstancePool<K, T> {
                 )
                 .is_ok()
             {
+                // Replacing a FREE slot with RECORDING keeps `live` unchanged.
+                // Construct the reservation before dropping the evicted value so an unwind in `T::drop` still releases
+                // the slot back to EMPTY and decrements `live`.
+                let reservation = self.reservation(index, tag);
                 // SAFETY: this thread owns the slot.
                 let old = slot.cell.with_mut(|cell| unsafe { (*cell).take() });
                 drop(old);
-                return Some(self.reservation(index, tag));
+                return Some(reservation);
             }
         }
         None
@@ -299,13 +373,21 @@ impl<K: Copy + Eq, T> InstancePool<K, T> {
         }
     }
 
-    /// Whether an instance of the key `tag` names is in the pool, in use or not, and not still being recorded (a tag
-    /// match: a hash collision between two keys is a false yes).
+    /// Whether an instance of the key `tag` names is in its home set (`O(1)`), in use or not, and not still being
+    /// recorded (a tag match: a hash collision between two keys is a false yes).
     pub(crate) fn contains(&self, tag: u64) -> bool {
-        self.slots.iter().any(|s| {
-            let seen = s.word.load(Ordering::Acquire);
-            seen != EMPTY && seen & STATE != RECORDING && seen >> 2 == tag
-        })
+        self.contains_with_hook(tag, |_| {})
+    }
+
+    fn contains_with_hook(&self, tag: u64, mut on_probe: impl FnMut(usize)) -> bool {
+        for index in self.set_range(tag) {
+            on_probe(index);
+            let seen = self.slots[index].word.load(Ordering::Acquire);
+            if seen != EMPTY && seen & STATE != RECORDING && seen >> 2 == tag {
+                return true;
+            }
+        }
+        false
     }
 
     /// Drops the free instances whose key `keep` refuses; those in use stay for the next call. Returns how many went. A
@@ -345,17 +427,15 @@ impl<K: Copy + Eq, T> InstancePool<K, T> {
         dropped
     }
 
-    /// Instances in the pool, in use or not, and those being recorded.
+    /// Instances in the pool, in use or not, and those being recorded (`O(1)`).
     pub(crate) fn len(&self) -> usize {
-        self.slots
-            .iter()
-            .filter(|s| s.word.load(Ordering::Acquire) != EMPTY)
-            .count()
+        self.live.load(Ordering::Relaxed)
     }
 }
 
 #[cfg(all(test, not(loom)))]
 mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
 
@@ -549,6 +629,234 @@ mod tests {
         assert!(pool.len() >= 3 && pool.len() <= 64);
         assert!(made.load(std::sync::atomic::Ordering::Relaxed) >= 3);
     }
+
+    #[test]
+    fn set_partition_covers_every_slot_once_for_edge_capacities() {
+        for cap in [0, 1, 2, 3, 7, 8, 9, 10, 15, 16, 17, 32, 64, 128, 512] {
+            let pool = InstancePool::<u32, u32>::new(cap);
+            let expected_cap = cap.max(1);
+            assert_eq!(pool.capacity(), expected_cap);
+            if expected_cap <= WAY {
+                assert_eq!(pool.set_count, 1, "capacity {cap} uses one exact-LRU set");
+            }
+            let mut next_start = 0;
+            for set in 0..pool.set_count {
+                let range = pool.range_of_set(set);
+                assert_eq!(range.start, next_start, "cap {cap}, set {set}");
+                assert!(
+                    !range.is_empty() && range.len() <= WAY,
+                    "cap {cap}, set {set}: len {} out of 1..={WAY}",
+                    range.len()
+                );
+                next_start = range.end;
+            }
+            assert_eq!(next_start, expected_cap);
+        }
+    }
+
+    #[test]
+    fn take_reserve_and_contains_probe_at_most_way_slots_regardless_of_capacity() {
+        for cap in [512usize, 100] {
+            let pool = InstancePool::<u32, u32>::new(cap);
+            let target_set = 0;
+            let target_range = pool.range_of_set(target_set);
+            let set_len = target_range.len();
+            assert!(set_len <= WAY);
+
+            // Deterministically find `set_len + 2` distinct keys landing in `target_set`, plus one key in another set.
+            let mut same_set = Vec::with_capacity(set_len + 2);
+            let mut other_set_key = None;
+            let mut candidate = 1u32;
+            while same_set.len() < set_len + 2 || other_set_key.is_none() {
+                let s = pool.set_index(tag(candidate));
+                if s == target_set && same_set.len() < set_len + 2 {
+                    same_set.push(candidate);
+                } else if s != target_set && other_set_key.is_none() {
+                    other_set_key = Some(candidate);
+                }
+                candidate += 1;
+            }
+            let other_key = other_set_key.expect("multiple sets exist for cap > WAY");
+
+            // Populate an entry in another set to prove eviction in `target_set` leaves other sets untouched.
+            pool.reserve(tag(other_key))
+                .unwrap()
+                .fill(other_key, other_key * 10);
+            assert_eq!(pool.len(), 1);
+
+            // Fill `target_set` completely: every reserve probes <= WAY slots inside `target_range`.
+            for &k in &same_set[..set_len] {
+                let mut probes = 0usize;
+                let res = pool
+                    .reserve_with_hook(tag(k), |idx| {
+                        assert!(target_range.contains(&idx));
+                        probes += 1;
+                    })
+                    .unwrap();
+                assert!(probes <= WAY, "empty reserve probed {probes} > {WAY}");
+                res.fill(k, k * 10);
+            }
+            assert_eq!(pool.len(), 1 + set_len);
+
+            // Miss on `take` and `contains` probes <= WAY slots (not `cap`).
+            let miss_key = same_set[set_len];
+            let mut take_miss_probes = 0usize;
+            assert!(
+                pool.take_with_hook(&miss_key, tag(miss_key), |idx| {
+                    assert!(target_range.contains(&idx));
+                    take_miss_probes += 1;
+                })
+                .is_none()
+            );
+            assert_eq!(take_miss_probes, set_len);
+
+            let mut contains_miss_probes = 0usize;
+            assert!(!pool.contains_with_hook(tag(miss_key), |idx| {
+                assert!(target_range.contains(&idx));
+                contains_miss_probes += 1;
+            }));
+            assert_eq!(contains_miss_probes, set_len);
+
+            // Touch every key in `target_set` except `same_set[1]`, then insert `miss_key` -> evicts `same_set[1]`.
+            let victim = same_set[1];
+            for &k in &same_set[..set_len] {
+                if k == victim {
+                    continue;
+                }
+                let mut hit_probes = 0usize;
+                let lease = pool
+                    .take_with_hook(&k, tag(k), |idx| {
+                        assert!(target_range.contains(&idx));
+                        hit_probes += 1;
+                    })
+                    .expect("key present");
+                assert!(hit_probes <= WAY);
+                drop(lease);
+            }
+
+            let mut evict_probes = 0usize;
+            let res = pool
+                .reserve_with_hook(tag(miss_key), |idx| {
+                    assert!(target_range.contains(&idx));
+                    evict_probes += 1;
+                })
+                .unwrap();
+            assert!(
+                evict_probes <= WAY,
+                "eviction probed {evict_probes} > {WAY}"
+            );
+            res.fill(miss_key, miss_key * 10);
+            assert_eq!(
+                pool.len(),
+                1 + set_len,
+                "eviction keeps live count unchanged"
+            );
+            assert!(!pool.contains(tag(victim)), "LRU victim in home set went");
+            assert!(pool.contains(tag(miss_key)));
+            assert!(
+                pool.contains(tag(other_key)),
+                "eviction in target_set must not disturb other sets"
+            );
+
+            // Hold all slots in `target_set` busy: reserve probes <= WAY and returns None.
+            let mut held = Vec::with_capacity(set_len);
+            for &k in &same_set[..set_len] {
+                if k == victim {
+                    continue;
+                }
+                held.push(pool.take(&k, tag(k)).unwrap());
+            }
+            held.push(pool.take(&miss_key, tag(miss_key)).unwrap());
+            let extra = same_set[set_len + 1];
+            let mut busy_probes = 0usize;
+            assert!(
+                pool.reserve_with_hook(tag(extra), |idx| {
+                    assert!(target_range.contains(&idx));
+                    busy_probes += 1;
+                })
+                .is_none()
+            );
+            assert_eq!(busy_probes, set_len);
+            drop(held);
+
+            // Verify `len()` stays exact through unfilled reservation drop, discard, and retain.
+            pool.take(&miss_key, tag(miss_key)).unwrap().discard();
+            assert_eq!(pool.len(), set_len);
+            let unfilled = pool.reserve(tag(extra)).unwrap();
+            assert_eq!(pool.len(), 1 + set_len);
+            drop(unfilled);
+            assert_eq!(pool.len(), set_len);
+            let dropped = pool.retain(|&k| k == other_key);
+            assert_eq!(dropped, set_len - 1);
+            assert_eq!(pool.len(), 1);
+        }
+    }
+
+    struct PanicOnDrop {
+        panic: bool,
+    }
+
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            if self.panic {
+                panic!("evicted value drop failed");
+            }
+        }
+    }
+
+    #[test]
+    fn a_panicking_eviction_drop_returns_the_slot_empty_and_keeps_len_exact() {
+        let pool = InstancePool::<u32, PanicOnDrop>::new(1);
+        pool.reserve(tag(1))
+            .unwrap()
+            .fill(1, PanicOnDrop { panic: true });
+        assert_eq!(pool.len(), 1);
+
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _ = pool.reserve(tag(2));
+        }));
+        assert!(panicked.is_err());
+
+        assert_eq!(pool.len(), 0);
+        assert!(!pool.contains(tag(1)));
+        assert!(!pool.contains(tag(2)));
+
+        let res = pool
+            .reserve(tag(2))
+            .expect("slot must be empty and reusable after eviction drop unwind");
+        res.fill(2, PanicOnDrop { panic: false });
+        assert_eq!(pool.len(), 1);
+        assert!(pool.contains(tag(2)));
+    }
+
+    #[test]
+    fn evicting_a_free_slot_and_dropping_the_reservation_unfilled_decrements_len_and_reuses_the_slot()
+     {
+        let pool = InstancePool::<u32, u32>::new(2);
+        pool.reserve(tag(1)).unwrap().fill(1, 10);
+        pool.reserve(tag(2)).unwrap().fill(2, 20);
+        // Touch key 2 so key 1 is the LRU victim.
+        drop(pool.take(&2, tag(2)).unwrap());
+        assert_eq!(pool.len(), 2);
+
+        // Full pool: reserve evicts FREE slot (key 1) -> RECORDING, keeping `live` unchanged.
+        let unfilled = pool.reserve(tag(3)).expect("evicts LRU FREE slot");
+        assert_eq!(pool.len(), 2, "FREE -> RECORDING keeps live unchanged");
+        assert!(!pool.contains(tag(1)), "evicted key is gone");
+        assert!(!pool.contains(tag(3)), "unfilled recording is not present");
+
+        // Dropping unfilled transitions RECORDING -> EMPTY and decrements `live`.
+        drop(unfilled);
+        assert_eq!(pool.len(), 1, "RECORDING -> EMPTY decrements live");
+        assert!(pool.contains(tag(2)), "non-evicted key remains");
+        assert!(!pool.contains(tag(3)));
+
+        // The EMPTY slot is reused without evicting key 2.
+        pool.reserve(tag(4)).unwrap().fill(4, 40);
+        assert_eq!(pool.len(), 2);
+        assert!(pool.contains(tag(2)), "key 2 was not evicted");
+        assert!(pool.contains(tag(4)));
+    }
 }
 
 /// The pool's handshake under every interleaving the memory model allows.
@@ -643,6 +951,90 @@ mod loom_tests {
                 pool.take(&9, 9).is_some(),
                 "an instance of the key is there"
             );
+        });
+    }
+
+    // Concurrent take+discard and reserve (evicting FREE or claiming EMPTY) + fill keep `live` exact and never exceed
+    // capacity or underflow.
+    #[test]
+    fn loom_eviction_and_discard_keep_live_exact() {
+        loom::model(|| {
+            let pool = Arc::new(InstancePool::<u32, u32>::new(1));
+            pool.reserve(1).unwrap().fill(1, 10);
+            let worker = {
+                let pool = pool.clone();
+                thread::spawn(move || {
+                    if let Some(lease) = pool.take(&1, 1) {
+                        lease.discard();
+                    }
+                    assert!(pool.len() <= 1);
+                })
+            };
+            let filled = if let Some(res) = pool.reserve(2) {
+                res.fill(2, 20);
+                true
+            } else {
+                false
+            };
+            worker.join().unwrap();
+            assert_eq!(pool.len(), usize::from(filled));
+            assert!(!pool.contains(1));
+            assert_eq!(pool.contains(2), filled);
+            if filled {
+                pool.take(&2, 2).expect("filled key is free").discard();
+                assert_eq!(pool.len(), 0);
+            } else {
+                pool.reserve(3)
+                    .expect("discarded slot is reusable")
+                    .fill(3, 30);
+                assert_eq!(pool.len(), 1);
+            }
+        });
+    }
+
+    // Evicting a FREE slot and dropping the Reservation unfilled (`FREE -> RECORDING -> EMPTY`) racing with another
+    // thread's reserve+fill keeps `live` within `0..=capacity` and exact after join.
+    #[test]
+    fn loom_unfilled_eviction_drop_and_reclaim_keep_live_exact() {
+        loom::model(|| {
+            let pool = Arc::new(InstancePool::<u32, u32>::new(1));
+            pool.reserve(1).unwrap().fill(1, 10);
+            let worker = {
+                let pool = pool.clone();
+                thread::spawn(move || {
+                    let res = pool.reserve(2);
+                    let reserved = res.is_some();
+                    drop(res);
+                    assert!(pool.len() <= 1);
+                    reserved
+                })
+            };
+            let filled = if let Some(res) = pool.reserve(3) {
+                res.fill(3, 30);
+                true
+            } else {
+                false
+            };
+            let worker_reserved = worker.join().unwrap();
+            assert!(filled || worker_reserved);
+            assert!(!pool.contains(1));
+            let has_3 = pool.contains(3);
+            assert_eq!(pool.len(), usize::from(has_3));
+            if !filled {
+                assert!(!has_3);
+                assert!(worker_reserved);
+            }
+            if !worker_reserved {
+                assert!(has_3);
+                assert!(filled);
+            }
+            if has_3 {
+                pool.take(&3, 3).expect("key 3 is free").discard();
+                assert_eq!(pool.len(), 0);
+            } else {
+                pool.reserve(4).expect("empty slot is reusable").fill(4, 40);
+                assert_eq!(pool.len(), 1);
+            }
         });
     }
 }

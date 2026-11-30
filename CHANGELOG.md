@@ -25,6 +25,128 @@ semantics and the tests that pin it.
 - `euhedral-io` (`uring::tests::*`): `ring_table_never_overshoots_max_rings_and_skips_uninitialized_slots`, `large_backlog_cancels_and_limit_expiries_complete_once_each`, and `concurrent_multi_thread_submit_cancel_short_piece_and_limits_race_reap`.
 - `euhedral-core` (`tests/hot_fix_ratchet.rs`): all 15 ratchet tests pass with `I3`, `I4`, `I5`, `I6`, `S6a` removed and `LOCK_MACRO_SITES` empty.
 
+## Amortized `O(1)` connection read cursor, allocation-free HTTP writer, logarithmic Windows slab lookup, and positional collection reuse (`euhedral-net`, `euhedral-io`) (2026-11-30)
+
+**What.**
+- Replaced per-message `Vec::drain(..used)` in `euhedral-net/src/connection.rs` (`Conn::parse_loop`) with an encapsulated `ReadBuf` holding a forward `head` cursor alongside the backing `Vec<u8>`.
+- Eliminated the three per-message `format!` heap allocations in `euhedral-net/src/write.rs` (`push_headers`, `push_status_line`, and `write_request`) using a stack base-10 ASCII helper (`push_decimal`) and direct slice writes into `out`.
+- Replaced the linear chunk scan in `euhedral-io/src/win/slab.rs` (`Slab::slot_at`) with a lock-free, address-sorted immutable snapshot chain (`IndexNode`) binary-searched in `O(log chunks)` time without dereferencing the query address.
+- Consolidated `euhedral-io/src/positional.rs`'s private `MinHeap`, `Link`, `ListHead`, and slab free-list storage onto `euhedral_data_structures::collections::{IndexedHeap, ListHead, ListLink, Slab}`, removing `deadline_pos`/`backoff_pos` tracking fields from `Op`.
+
+**Why.** Draining the prefix of a connection's receive buffer after every parsed head or request shifted the remaining pipelined bytes on every step (`O(B^2)` total moves for many pipelined messages). Formatting status lines, request lines, and `Content-Length` headers via `format!` allocated temporary `String`s on every written HTTP message. Looking up Windows `OVERLAPPED` record addresses in `Slab::slot_at` scanned every installed chunk linearly (`O(chunks)` per completion packet). Finally, `positional.rs` maintained private duplicates of collections already provided by `euhedral-data-structures`.
+
+**How to use.** No public API changes. Existing `euhedral-net` server/writer and `euhedral-io` APIs behave identically on the wire and across platforms.
+
+**Semantics.**
+- `ReadBuf::advance(used)` advances `head` in `O(1)`, clears the backing buffer without shifting when `head == bytes.len()`, and compacts with `copy_within` + `truncate` only when at least half of the backing buffer has been consumed (`head >= remaining`). `ReadBuf::extend_from_slice` also compacts in place before reallocating when the existing capacity fits `remaining + data.len()` and `head * 2 >= remaining`, keeping total shifted bytes amortized `O(1)` per byte consumed. `ReadBuf::reset` releases the buffer on connection finalization.
+- `write_response`, `write_response_head`, `write_chunked_head`, and `write_request` append exact HTTP/1.1 bytes directly into `out` with zero temporary heap allocations; pre-sized `out` buffers undergo zero reallocations.
+- `win::slab::Slab::install` publishes each new chunk's `[base, end)` span into an immutable, address-sorted `IndexNode` snapshot via `compare_exchange` before setting the chunk's `indexed` flag (`Release`), guaranteeing linearizable visibility to concurrent `slot_at` calls (`Acquire`) once `alloc` returns. `Slab::drop` frees every snapshot in the `prev` chain while preserving the existing leak-on-in-flight chunk contract and `OVERLAPPED` pointer stability.
+- `positional.rs` delegates deadline/backoff heaps and intrusive wait/due lists to `euhedral-data-structures::collections`, preserving all epoll readiness, cancellation, deadline, and backoff semantics.
+
+**Tests.**
+- `euhedral-net`: `connection::tests::{read_buf_pipelined_parsing_shifts_linearly_and_yields_all_requests, read_buf_incremental_reads_match_across_chunk_sizes_with_amortized_linear_shifts, read_buf_extend_compacts_before_reallocating_when_capacity_suffices, read_buf_exact_consumption_and_reset_avoid_shifting}`; `write::tests::{push_decimal_formats_boundary_values_without_leading_zeros, writer_formats_edge_statuses_large_content_lengths_and_preserves_presized_buffer}`; `tests/server.rs::many_pipelined_requests_are_answered_in_order`.
+- `euhedral-io`: `win::slab::tests::{slot_at_finds_boundaries_and_rejects_invalid_addresses_across_many_chunks, lookup_range_searches_logarithmically_across_256_chunks, concurrent_alloc_and_slot_at_across_chunks_is_linearizable}` (all covered by the `io: windows slab and handle set` Miri shard).
+
+## Eliminate quadratic resident, admission, and owner-tree scans (`euhedral-memory`) (2026-11-30)
+
+**What.** Replaced the three quadratic hot-path and control-path scans in `euhedral-memory`:
+- `Mover` (`euhedral-memory/src/tiers.rs`) now maintains preallocated per-tier [`IndexedHeap`](euhedral-data-structures/src/collections/indexed_heap.rs) instances (evictable residents per tier, spilled residents per home tier, plus per-home-tier waiting-spilled counts) inside a lock-free [`ClaimCell`](euhedral-data-structures/src/sync/claim_cell.rs) synchronized via a lock-free intrusive dirty-cell stack (`dirty_head` / `Cell::dirty_next`) and contended request handoff (`pending_evicts` / `pending_bring_back`).
+- `Planner::admit` (`euhedral-memory/src/admission.rs`) now maintains stack-allocated incremental per-location `u128` running totals instead of cloning `placed` and rescanning every item on each spill and drop candidate.
+- `Planner::end_owner` and `Planner::end_scope` (`euhedral-memory/src/planner.rs`) now build a one-pass intrusive child adjacency list (`first_child` / `next_sibling`) and run an iterative post-order traversal instead of recursively rescanning all owner slots at every node.
+
+**Why.** `Mover::evict`, `Mover::bring_back`, and `Mover::give_back` previously scanned all `R` resident cells per resident evicted or brought back (`O(R)` per idle pump and `O(R^2)` across multi-resident sweeps). `Planner::admit` rescanned all `m` items and cloned `placed` on every spill and drop candidate (`O(m^2)`) and accumulated totals in `u64` without overflow protection. `Planner::end_owner` and `Planner::end_scope` recursively scanned all `n` owner slots per descendant (`O(n^2)` on deep or wide trees and prone to stack overflow on deep owner chains).
+
+**How to use.** No public API changes. `Mover`, `Planner::admit`, `Planner::end_owner`, and `Planner::end_scope` keep their existing signatures, lock-free concurrency contracts, tie-breaking rules, and error types.
+
+**Semantics.**
+- `Mover` preallocates its per-tier `IndexedHeap`s to the mover's resident capacity so steady-state updates allocate nothing. Eviction keys `(priority, cell_index)` select the lowest-priority resident (lowest cell index on ties), and bring-back keys `Reverse((priority, cell_index))` select the highest-priority spilled resident whose home tier has free slots (highest cell index on ties). Every cell transition (`place`, `release`, `move_to`, `with`, `finish_task`, and move rollbacks) marks the cell dirty via a `SeqCst` swap handshake and CAS-pushes it onto the intrusive `dirty_head` stack (detached atomically in `drain_dirty`, reading `dirty_next` before clearing `dirty` and refreshing the heaps); contended eviction and bring-back calls hand off through the `ClaimCell` wakeup protocol without blocking or dropping work.
+- `Planner::admit` updates per-location `u128` totals in `O(1)` per placement change (subtracting an item's active placement, preferred or spilled, when dropped), checks spill trials against a stack copy without cloning `placed`, caps room comparisons at `u128::from(free.saturating_add(reclaim))` so admitted byte totals never exceed `u64::MAX`, and returns `Err(Shortfall)` with `asked` saturated to `u64::MAX` if multi-item sums exceed `u64::MAX`.
+- `Planner::end_owner` takes a zero-allocation single-pass fast path for leaf owners; non-leaf `end_owner` and non-empty `end_scope` build the child adjacency list in reverse slot order (sandwiched between two `Acquire` loads of each slot's generation so recycled slots are discarded without pairing stale parent/scope fields with a new generation) and run an iterative post-order teardown visiting children in ascending slot-index order in `O(n)` total time and `O(n)` heap space without recursion.
+
+**Tests.**
+- `euhedral-memory` unit tests (`tiers::tests`): `resident_index_matches_ground_truth_across_all_transitions`, `evict_and_bring_back_preserve_exact_priority_and_index_tie_breaking`, `idle_pump_evict_bring_back_and_give_back_do_not_scan_all_residents`, `contended_evict_and_bring_back_handoff_drops_no_work`, `gated_contended_handoff_and_drain_index_recheck_across_threads`, `concurrent_mark_dirty_evict_bring_back_and_give_back_preserve_invariants`.
+- `euhedral-memory` unit tests (`admission::tests`): `admit_matches_exact_reference_across_spills_rollbacks_and_drops`, `admit_handles_u64_sum_overflow_without_panicking`, `admit_scales_linearly_without_quadratic_rescans`, `admit_refuses_transient_u64_overflow_without_saturating_bytes`.
+- `euhedral-memory` unit tests (`planner::tests`): `end_owner_tears_down_deep_and_wide_trees_in_exact_post_order_and_linear_visits`, `end_scope_tears_down_forest_in_exact_order_and_linear_visits`, `end_owner_handles_deep_chain_without_stack_overflow`, `child_graph_discards_slot_recycled_mid_snapshot_without_ending_new_owner`.
+- `euhedral-memory` integration test (`tests/planner.rs`): `admission_refuses_overflowing_item_sum_without_wrapping`.
+
+## Constant-time hot paths in `GraphCache`, `InstancePool`, and `SpanBook` (`euhedral-gpu`) (2026-11-30)
+
+**What.** Replaced linear and quadratic hot-path scans across three `euhedral-gpu` structures:
+- `GraphCache` (`euhedral-gpu/src/graph_cache.rs`): replaced its flat `Vec<Entry<G, K>>` with a preallocated `HashMap<K, usize>` + `Slab<Entry<G, K>>` + intrusive `ListHead`/`ListLink` (from `euhedral-data-structures::collections`), adding `Hash` to `GraphCache`'s key bound (`K: Copy + Eq + Hash`, matching `SharedGraphCache`).
+- `InstancePool` (`euhedral-gpu/src/instances.rs`, backing `SharedGraphCache`): replaced full-table linear scans in `take`, `reserve`, `contains`, and `len` with a lock-free set-associative table (at most 8 slots per balanced set; 1 set covering the full capacity when `capacity <= 8`) and an atomic `live` slot counter.
+- `SpanBook` (`euhedral-gpu/src/spans.rs`): replaced `begin`'s linear slot scan with `IndexPool` from `euhedral-data-structures::collections`.
+
+**Why.** `GraphCache::run` and `contains` linearly scanned all cached entries (`O(n)`), eviction shifted the vector via `remove(0)` (`O(n)`), and `GraphCache::retain` called `remove(i)` inside a loop (`O(n^2)`). `InstancePool::take`, `contains`, and `len` scanned all slots (`O(n)`), and `InstancePool::reserve` scanned all slots on each retry (`O(n^2)` worst case under contention). `SpanBook::begin` linearly scanned its span ring for a free slot (`O(n)`).
+
+**How to use.**
+- `GraphCache` keys now require `Hash` in addition to `Copy + Eq`, matching `SharedGraphCache`. All other `GraphCache`, `SharedGraphCache`, and `Stream::span_*` method signatures are unchanged.
+
+**Semantics.**
+- `GraphCache`: `contains`, hit lookup in `run`, and FIFO eviction at capacity are `O(1)` with zero steady-state allocations on warm hits; `retain` removes rejected entries in a single `O(n)` pass without allocating a scratch buffer (and without growing the preallocated `stale` list while unfreed stale graphs stay within `capacity`) and leaves the cache consistent if the predicate unwinds. On a miss when full, `run` records the new graph before evicting the oldest entry so a failed recording preserves existing entries.
+- `InstancePool` / `SharedGraphCache`: total capacity is `slots.max(1)`, partitioned into `capacity.div_ceil(8)` balanced sets (every set has `1..=8` slots; capacities `<= 8` form one set with exact global LRU). Each key's 62-bit tag maps via `euhedral_hashing::hasher_api::mix` and multiply-high to its home set, bounding every `take`, `contains`, and uncontended `reserve`/eviction to at most 8 slot probes (`O(1)` independent of capacity). Eviction is per-set approximately least recently used; contended `reserve` retries at most `set_len <= 8` passes. `len()` reads an `AtomicUsize` maintained across `EMPTY <-> non-EMPTY` transitions in `O(1)` time without touching slots.
+- `SpanBook`: `begin`, `end`, `closed`, and `release` all run in `O(1)` time with zero allocations after construction, preserving generation checks, `Err(Invalid)` when `StreamOptions::spans == 0`, and `Err(Busy)` when all slots are open or unread.
+
+**Tests.** Unit tests in `euhedral-gpu`:
+- `graph_cache::tests::many_entries_lookup_fifo_eviction_and_retain_preserve_order_without_leaks`, `failed_record_on_full_cache_preserves_existing_entries`, and `retain_panic_leaves_cache_consistent`.
+- `instances::tests::set_partition_covers_every_slot_once_for_edge_capacities`, `take_reserve_and_contains_probe_at_most_way_slots_regardless_of_capacity`, `a_panicking_eviction_drop_returns_the_slot_empty_and_keeps_len_exact`, and `evicting_a_free_slot_and_dropping_the_reservation_unfilled_decrements_len_and_reuses_the_slot` (verifying `<= 8` probes on 512-slot and 100-slot pools, per-set LRU eviction, unwind safety during eviction drop, and exact `len()` across all transitions), plus Loom models `instances::loom_tests::loom_eviction_and_discard_keep_live_exact` and `loom_unfilled_eviction_drop_and_reclaim_keep_live_exact`.
+- `spans::tests::many_spans_acquire_release_exhaust_and_wrap_generation` (256-slot exhaustion, partial release, reuse, double-release refusal, and `u32::MAX -> 0` generation wraparound).
+
+## Remove quadratic and linear hot-path scans in `Completions`, `LaneSource`, and `StageGraph` (`euhedral-graph`) (2026-11-30)
+
+**What.** Replaced three quadratic/linear hot-path scans in `euhedral-graph` using `euhedral_data_structures::collections` and per-stage intrusive lists:
+- `Completions` (`euhedral-graph/src/completions.rs`) and `RetireCell` (`euhedral-graph/src/lanes.rs`): replaced `Lists`'s flat `VecDeque<Waiting>` and private node vector with a `Slab<EntryNode>`, intrusive doubly-linked `ListHead` / `ListLink` lists (`polled`, `deferred_polled`, `killable`, and per-chain tails), an `IndexedHeap<Instant>` for active `Waits::At` timers, and a lock-free `MpscQueue<usize>` arrival channel on `RetireNotify` so claimed `Waits::Retired` entries wake in `O(1)` without scanning unarrived cells.
+- `LaneSource` (`euhedral-graph/src/lane_source/source.rs`): replaced `Inner::blocked_keys: Vec<u64>` with a preallocated `HashSet<u64>` (cleared only when non-empty per `serve`) and replaced linear `armed.iter().position(...)` in `drain_retirements` with an `O(1)` front/range check plus `O(log a)` binary search across `armed.as_slices()`.
+- `StageGraph` (`euhedral-graph/src/stage_graph.rs`): linked each run's active `ExtSlot`s into per-stage intrusive singly-linked lists (`ExtSlots::stage_lists` + `ExtSlot::next_for_stage`) during `stage_externals`, so `Run::run_stage` and `Run::release_pins` visit only the stage's own external edges (`O(deg_ext(stage))`, `O(S + E)` per quantum).
+
+**Why.**
+- `Completions::reap_entered` previously removed completed heads via `VecDeque::remove(index)` (`O(N^2)` per reap for unchained completions) and scanned all waiting timers and retirement cells on every timer expiry or retirement wake (`O(N)` per wake, `O(N^2)` across staggered completions).
+- `LaneSource::run_waiting` and `admit` previously searched `blocked_keys` linearly (`O(w^2)` across distinct blocked order keys), and `drain_retirements` scanned `armed` linearly when an out-of-front or self-armed retirement arrived (`O(a)`).
+- `StageGraph`'s `Run::run_stage` and `Run::release_pins` previously scanned all active external edge slots of the quantum on every stage (`O(S * E)`).
+
+**How to use.** No public API changes. `LaneSubmit::arm_retirement` continues to return strictly increasing sequence numbers (now documented and debug-asserted in `LaneSource`), and all existing `Completions`, `LaneSource`, and `StageGraph` contracts and zero steady-state allocation guarantees hold unchanged.
+
+**Semantics.**
+- `Completions` stores every waiting entry in a single `Slab<EntryNode>` tagged with a monotonic registration sequence number `seq`.
+  - Active `Waits::At` timers live in `IndexedHeap<Instant>`: `next_at` refreshes in `O(1)` via `peek()`, and `reap_entered` pops only due timers (`deadline <= now`) in `O(k log T)` without examining future timers.
+  - Active `Waits::Retired` entries whose `RetireCell` was claimed by this `Completions` install their slab slot index on the cell via a `SeqCst` handshake (`RetireCell::watch` / `arrive` / `unwatch`), so `arrive` pushes the slot onto the lock-free `arrived_retirements` queue before ringing `events` and `reap_entered` settles only arrived cells in `O(1)` per arrival. Cells claimed by another source or shared by a second active registration on the same source fall back to blind polling (`polled`).
+  - Only `Timer` and `RetiredWatched` entries whose frame carries a kill switch (`kill_switch().is_some()`) join `killable`, preserving kill-switch cancellation at the next reap without scanning plain timers or plain retirements.
+  - Due timers, arrived watched retirements, and killed entries are sorted by `seq` (`O(k log k)`, skipped for `k <= 1`) and merge-walked against `polled` so exact cross-kind registration order, immediate lane-pool release before subsequent user queries, same-scan chain promotion, panic containment, and drop finalization order are all preserved.
+- `LaneSource` preallocates `blocked_keys` to `bound` at construction, clears it only when non-empty in `serve`, and resolves retirement sequence numbers in `O(1)` for front or out-of-range sequences and `O(log a)` across wrapped `VecDeque` slices otherwise.
+- `StageGraph` allocates `ExtSlots::stage_lists` once per pooled `Run` (`stages.len()` entries), links external edges in FIFO order per `to_stage` during `stage_externals`, resets only touched stage heads in `unbind` and `clear_staged_externals` (`O(E)`), and traverses only `stage_lists[stage.0]` in `run_stage` and `release_pins`.
+
+**Tests.**
+- `euhedral-graph` unit tests (`completions::tests`): `completing_many_unchained_entries_in_one_reap_visits_each_entry_once_in_order`, `reap_pops_only_due_timers_without_examining_future_plain_timers`, `reap_settles_arrived_claimed_retirement_in_constant_work_without_scanning_unarrived`, `a_killed_watched_retirement_ends_at_the_next_reap_and_releases_its_chain`, `reap_preserves_cross_kind_registration_order_across_timers_retirements_and_polled`, `duplicate_retirement_cell_on_same_source_emits_both_frames_in_order`.
+- `euhedral-graph` loom test (`lanes::loom_tests`): `loom_a_watch_racing_the_callback_never_loses_the_arrival`.
+- `euhedral-graph` unit and integration tests (`lane_source::source::tests`, `tests/lane_source.rs`): `find_armed_seq_checks_front_bounds_and_wrapped_slices`, `many_distinct_blocked_order_keys_preserve_per_key_fifo_order`, `out_of_front_and_self_armed_retirements_pair_across_wrapped_armed_queue`.
+- `euhedral-graph` unit test (`stage_graph::tests`): `external_edges_on_many_stages_visit_only_each_stages_own_edges`, plus existing zero-allocation tests (`stage_graph_alloc`, `stage_graph_alloc_threads`, `stage_graph_lane_less_alloc`, `lane_intake_alloc`).
+
+## Remove quadratic scans in upstream scheduling, registries, routing tables, and topology normalization (`euhedral-core`, `euhedral-hardware-utils`) (2026-11-30)
+
+**What.** Eliminated five quadratic complexity paths across `euhedral-core` and `euhedral-hardware-utils`:
+- `UpstreamQueue::remove_completed_handles` and `UpstreamQueue::service` (`euhedral-core/src/flow_control/upstream_queue.rs`): individual completed handles are dropped lazily in `O(1)` as `service` visits them, `pending_request` is reconciled in `O(1)`, bulk compaction in `remove_completed_handles` runs only when dead entries reach at least the live handle count (including when zero live handles remain), and `service` reclaims remaining completed handles when `cached_up_count` reaches zero.
+- `UpstreamRegistry::add_handle` (`euhedral-core/src/flow_control/registry.rs`): replaced per-attach `handles.retain(...)` with amortized compaction triggered when `handles.len()` reaches `max(2 * live, 64)` (`register_with` still compacts before seeding a new worker).
+- `Table::unique_handles` (`euhedral-core/src/flow_control/vertex.rs`): replaced `Vec::contains` deduplication with a `HashSet<usize>` keyed by edge address while preserving ascending-id first-occurrence order.
+- `MetricsRegistry` (`euhedral-core/src/metrics/registry.rs`): replaced `Vec<Weak<dyn MeterSource>>` linear scans on `register` and `remove` with a `HashMap<usize, (u64, Weak<dyn MeterSource>)>` keyed by thin data pointer address (`as_ptr().cast::<()>() as usize`), with amortized dead-weak compaction on `register`, `O(1)` `remove`, and registration-sequence sorting in `snapshot`.
+- `canonical_domains` and `normalize` (`euhedral-hardware-utils/src/topology/source.rs`) plus `CpuSet::is_subset` (`euhedral-hardware-utils/src/util/cpu_set.rs`): replaced `BTreeMap` + per-CPU socket lookup loops in `canonical_domains` with `HashSet<Domain>` deduplication followed by a single-socket word-wise `is_subset` check per unique domain, inverted cache selection in `normalize` to populate per-CPU match slots (`None` / `One` / `Ambiguous`) in one pass over unique domains, and made `CpuSet::is_subset` check words in place without allocating a difference set.
+
+**Why.** Each path scaled quadratically as upstream handle counts, registered workers/meter sources, downstream routing slots, or logical CPU counts grew: `UpstreamQueue::remove_completed_handles` scanned the full handle queue on every single completion, `UpstreamRegistry::add_handle` and `MetricsRegistry::{register, remove}` scanned every existing entry per call, `Table::unique_handles` scanned all previously seen downstreams per slot, and topology normalization scanned every CPU bit per raw cache domain and every canonical domain per CPU.
+
+**How to use.** No public API changes. Existing callers inherit the reduced complexity automatically, with zero added locks and no new hot-path allocations.
+
+**Semantics.**
+- `UpstreamQueue`: completed handles are dropped in `O(1)` when encountered in `service` or when held in `pending_request`; bulk queue sweeps run only when `surplus >= cached_up_count` (or `cached_up_count == 0`), keeping total scan work linear across bulk completions and bounding retained entries to at most twice the live count. `productive_handle_count()` computes `cached_up_count.min(retained.saturating_sub(nonproductive_count))` so unswept completed unproductive handles cancel against retained entries instead of masking live productive handles, while any unswept completed productive handle biases upward transiently until `service` drops it in `O(1)`.
+- `UpstreamRegistry`: total completion checks across `H` attaches or churn cycles stay linear in `H`, dead handles in `State::handles` remain bounded by `max(2 * live, 64)`, and newly registered workers still receive only live handles.
+- `Table::unique_handles`: yields each distinct active downstream once in ascending first-occurrence id order.
+- `MetricsRegistry`: registering the same source address replaces its entry in place rather than duplicating it, `remove` deletes by thin data pointer in `O(1)`, dead weak entries are pruned during amortized `register` compaction and `snapshot`, and `snapshot` emits meters in registration order.
+- `normalize` and `CpuSet::is_subset`: produce identical `Topology` and `CpuCacheLayout` values (including multi-socket filtering, inactive-sharer intersection, invalid line-size normalization, and ambiguous-domain fallbacks) with zero allocation in `CpuSet::is_subset`.
+
+**Tests.**
+- `euhedral-core` (`flow_control::upstream_queue::tests`): `bulk_completions_reconcile_in_linear_scans`, `service_reclaims_completed_handles_when_none_remain_live`, `lazy_service_drops_completed_handles_without_full_queue_scans`, `unswept_completed_unproductive_handle_does_not_mask_live_productive_handles` (all four fail on the previous implementation).
+- `euhedral-core` (`flow_control::registry::tests`): `adding_many_live_handles_scans_linearly`, `churning_completed_handles_stays_bounded_and_linear` (both fail on the previous implementation).
+- `euhedral-core` (`flow_control::vertex::tests`): `unique_handles_preserves_order_and_deduplicates_across_many_downstreams`.
+- `euhedral-core` (`metrics::tests`): `duplicate_registration_deduplicates_and_snapshot_preserves_order` (fails on the previous implementation), `registering_removing_and_dropping_many_sources_stays_bounded_and_exact`.
+- `euhedral-hardware-utils` (`util::cpu_set::tests`, `topology::source::tests`): `is_subset_checks_word_by_word_across_word_boundaries`, `cache_resolution_handles_multi_socket_duplicates_cross_socket_and_ambiguity`, `normalizes_large_multi_socket_topology_with_duplicate_shared_caches`.
+
 ## Miri shards for chunked queues and audited fake GPU tests (`euhedral-data-structures`, `euhedral-gpu`, CI) (2026-11-30)
 
 **What.** Added Miri shards in `scripts/ci/miri-shards.json` covering the unsafe chunked queue code in `euhedral-data-structures` (`chunk.rs`, `core.rs`, `queue.rs`, and the `spsc_queue`, `mpsc_queue`, `multi_consumer_queues`, `queue_transfer`, and `queue_model` integration suites, split into single-threaded `seeds: 1` and multi-threaded `seeds: 16` shards) and audited all eleven `euhedral-gpu/tests/fake_*.rs` integration suites, adding five that exercise `unsafe` library paths (`fake_streams`, `fake_graph`, `fake_lanes`, `fake_tensor_map`, and `fake_reopen`) to `gpu: single-threaded (3)` and `gpu: threads`. Scaled loop counts, capacities, and spin-loop yields under `cfg!(miri)` strictly inside test code, and updated `euhedral-gpu/tests/fake_graph.rs`'s test fixture to store host output buffers in `Box<[UnsafeCell<[u8; BYTES]>; 2]>` so recorded host pointers retain valid provenance across replays.
@@ -59,7 +181,7 @@ semantics and the tests that pin it.
 - `euhedral-memory`: `planner::tests::orders_pending_stays_unchanged_while_stop_refuses_frame` (fails when `orders_pending` is decremented before `stop`) and `planner::tests::orders_pending_never_underflows_when_drained_immediately_after_offer`.
 - `euhedral-gpu`: `args::tests::reused_args_growing_storage_zeroes_stale_padding`.
 - `euhedral-graph`: `stage_graph_alloc_threads::quanta_reuse_pools_single_threaded_and_across_8_workers`, `stage_graph_lane_less_alloc` inline retired-quantum identity assertions, and `scripts/ci/miri-shards.json` (`stage_graph::tests::start_refuses_an_external_edge`).
-- `scripts/ci/test_workflow_twins.py`: `gitea.token` rejection subtests in `Bazel::test_check_repo_safety_rejects_missing_guards_and_token_leaks` (fail on the previous checker).
+- `scripts/ci/test_workflow_twins.py`: `gitea.token` rejection subtests in `Bazel::test_check_repo_rejects_weakened_checkout_and_environment` (fail on the previous checker).
 
 ## Device tests proving CUDA allocation retry succeeds after deferred frees (`euhedral-memory`, `euhedral-gpu`) (2026-11-30)
 

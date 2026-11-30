@@ -9,6 +9,9 @@
 use euhedral_graph::QueueId;
 
 #[cfg(any(test, feature = "fake", feature = "cuda"))]
+use euhedral_data_structures::collections::IndexPool;
+
+#[cfg(any(test, feature = "fake", feature = "cuda"))]
 use crate::GpuError;
 
 /// A timed span of a stream's work: opened by `span_begin`, closed by `span_end`, read by `span_poll`.
@@ -35,46 +38,43 @@ enum State {
 }
 
 /// The slots of one stream's spans.
+///
+/// Free slots are tracked in a preallocated [`IndexPool`], so opening, closing, querying, and releasing
+/// a span all run in `O(1)` time without allocating after construction.
 #[cfg(any(test, feature = "fake", feature = "cuda"))]
 #[derive(Debug)]
 pub(crate) struct SpanBook {
     stream: QueueId,
     slots: Vec<(State, u32)>,
-    /// Where the next search for a free slot starts: spans are mostly read in the order they were opened.
-    cursor: usize,
+    free: IndexPool,
 }
 
 #[cfg(any(test, feature = "fake", feature = "cuda"))]
 impl SpanBook {
     pub(crate) fn new(stream: QueueId, slots: u32) -> Self {
+        let count = slots as usize;
         SpanBook {
             stream,
-            slots: vec![(State::Free, 0); slots as usize],
-            cursor: 0,
+            slots: vec![(State::Free, 0); count],
+            free: IndexPool::new(count),
         }
     }
 
-    /// Takes a free slot: `Err(Busy)` when every slot is open or unread, `Err(Invalid)` for a stream with none.
+    /// Takes a free slot in `O(1)` time: `Err(Busy)` when every slot is open or unread, `Err(Invalid)` for a stream with none.
     pub(crate) fn begin(&mut self) -> Result<Span, GpuError> {
-        let n = self.slots.len();
-        if n == 0 {
+        if self.slots.is_empty() {
             return Err(GpuError::Invalid(
                 "this stream keeps no timed spans (StreamOptions::spans is 0)".into(),
             ));
         }
-        for step in 0..n {
-            let at = (self.cursor + step) % n;
-            if self.slots[at].0 == State::Free {
-                self.slots[at].0 = State::Open;
-                self.cursor = (at + 1) % n;
-                return Ok(Span {
-                    stream: self.stream,
-                    slot: at as u32,
-                    generation: self.slots[at].1,
-                });
-            }
-        }
-        Err(GpuError::Busy)
+        let at = self.free.acquire().ok_or(GpuError::Busy)?;
+        debug_assert_eq!(self.slots[at].0, State::Free);
+        self.slots[at].0 = State::Open;
+        Ok(Span {
+            stream: self.stream,
+            slot: at as u32,
+            generation: self.slots[at].1,
+        })
     }
 
     fn check(&self, span: Span, state: State) -> Result<usize, GpuError> {
@@ -103,28 +103,30 @@ impl SpanBook {
         self.check(span, State::Closed)
     }
 
-    /// Frees a span's slot (read, or cancelled); the span's handle is stale from here.
+    /// Frees a span's slot (read, or canceled) in `O(1)` time; the span's handle is stale from here.
     pub(crate) fn release(&mut self, span: Span) -> Result<(), GpuError> {
-        let at = self
-            .slots
-            .get(span.slot as usize)
-            .and(Some(span.slot as usize))
-            .ok_or_else(|| GpuError::Invalid("a span that is not on this stream".into()))?;
-        if span.stream != self.stream
-            || self.slots[at].1 != span.generation
-            || self.slots[at].0 == State::Free
-        {
+        let at = span.slot as usize;
+        let Some(&(state, generation)) = self.slots.get(at) else {
+            return Err(GpuError::Invalid(
+                "a span that is not on this stream".into(),
+            ));
+        };
+        if span.stream != self.stream || generation != span.generation || state == State::Free {
             return Err(GpuError::Invalid(
                 "a span that is not held on this stream".into(),
             ));
         }
         self.slots[at] = (State::Free, span.generation.wrapping_add(1));
+        let released = self.free.release(at);
+        debug_assert!(released, "held span slot must be in use in the free pool");
         Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
 
     fn book(n: u32) -> SpanBook {
@@ -169,5 +171,73 @@ mod tests {
     fn a_stream_without_spans_says_so() {
         let mut b = book(0);
         assert!(matches!(b.begin(), Err(GpuError::Invalid(_))));
+    }
+
+    #[test]
+    fn many_spans_acquire_release_exhaust_and_wrap_generation() {
+        const COUNT: usize = 256;
+        let mut b = book(COUNT as u32);
+
+        // Exhaust all slots and verify every slot identity is unique.
+        let mut live = Vec::with_capacity(COUNT);
+        let mut seen_slots = HashSet::with_capacity(COUNT);
+        for _ in 0..COUNT {
+            let span = b.begin().unwrap();
+            assert!(seen_slots.insert(span.slot()));
+            live.push(span);
+        }
+        assert_eq!(b.begin(), Err(GpuError::Busy));
+
+        // Release every other span (even indices), keeping odd slots live (some closed, some open).
+        let mut released_slots = HashSet::new();
+        for (i, &span) in live.iter().enumerate() {
+            if i % 2 == 0 {
+                b.end(span).unwrap();
+                assert_eq!(b.closed(span).unwrap(), span.slot());
+                b.release(span).unwrap();
+                assert!(b.release(span).is_err(), "double release refused");
+                released_slots.insert(span.slot());
+            } else if i % 4 == 1 {
+                b.end(span).unwrap();
+            }
+        }
+
+        // Re-acquiring yields exactly the released slots with bumped generations, then exhausts.
+        let mut reacquired = Vec::with_capacity(released_slots.len());
+        let mut reacquired_slots = HashSet::with_capacity(released_slots.len());
+        for _ in 0..released_slots.len() {
+            let span = b.begin().unwrap();
+            assert!(released_slots.contains(&span.slot()));
+            assert!(reacquired_slots.insert(span.slot()));
+            assert_eq!(span.generation, 1);
+            reacquired.push(span);
+        }
+        assert_eq!(b.begin(), Err(GpuError::Busy));
+
+        // Release everything (both remaining odd spans and reacquired even spans).
+        for (i, &span) in live.iter().enumerate() {
+            if i % 2 == 1 {
+                b.release(span).unwrap();
+            }
+        }
+        for span in reacquired {
+            b.release(span).unwrap();
+        }
+
+        // Verify generation wraparound at u32::MAX -> 0 invalidates the old handle and reuses cleanly.
+        let mut single = book(1);
+        single.slots[0].1 = u32::MAX;
+        let max_gen = single.begin().unwrap();
+        assert_eq!(max_gen.generation, u32::MAX);
+        single.end(max_gen).unwrap();
+        single.release(max_gen).unwrap();
+        let wrapped = single.begin().unwrap();
+        assert_eq!(wrapped.slot(), 0);
+        assert_eq!(wrapped.generation, 0);
+        assert!(single.end(max_gen).is_err());
+        assert!(single.release(max_gen).is_err());
+        single.end(wrapped).unwrap();
+        assert_eq!(single.closed(wrapped).unwrap(), 0);
+        single.release(wrapped).unwrap();
     }
 }

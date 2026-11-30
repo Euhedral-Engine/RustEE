@@ -2446,3 +2446,36 @@ fn placing_a_pulled_frame_allocates_nothing() {
         "and placing and routing the frames it pulls allocate nothing"
     );
 }
+
+#[test]
+fn unique_handles_preserves_order_and_deduplicates_across_many_downstreams() {
+    let registry = registry();
+    let empty = Table::empty(0);
+    assert_eq!(empty.unique_handles().count(), 0);
+
+    let count = if cfg!(miri) { 32 } else { 256 };
+    let nodes: Vec<Arc<dyn LatticeNode>> = (0..count)
+        .map(|_| {
+            let (edge, _) = receiving_edge(&registry);
+            edge as Arc<dyn LatticeNode>
+        })
+        .collect();
+
+    // Map each node twice across non-adjacent ids, with interleaved None slots.
+    let total_slots = count * 3;
+    let mut table = Table::empty(total_slots);
+    for (index, node) in nodes.iter().enumerate() {
+        let first_id = index * 2;
+        let duplicate_id = total_slots - 1 - index;
+        table.handles[first_id] = Some(node.clone());
+        table.handles[duplicate_id] = Some(node.clone());
+    }
+    table.mappings = (0..total_slots).collect();
+
+    let yielded: Vec<usize> = table
+        .unique_handles()
+        .map(|handle| key(handle.edge()))
+        .collect();
+    let expected: Vec<usize> = nodes.iter().map(|node| key(node.edge())).collect();
+    assert_eq!(yielded, expected);
+}

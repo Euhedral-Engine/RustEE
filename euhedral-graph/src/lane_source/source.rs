@@ -7,7 +7,7 @@
     reason = "the lane's state is a SourceCell, entered under the lattice's single-entry guarantee"
 )]
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::mem::ManuallyDrop;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
@@ -70,8 +70,8 @@ struct Inner<S: LaneSubmit, X: LaneState, W> {
     /// An item whose work was submitted but could not be marked (the lane's ring was full), and
     /// whether it asked for a retirement.
     unmarked: Option<(W, bool)>,
-    /// Order keys held back in this request (reused: no allocation after warm-up).
-    blocked_keys: Vec<u64>,
+    /// Order keys held back in this request (preallocated and reused: no allocation after warm-up).
+    blocked_keys: HashSet<u64>,
 }
 
 impl<S: LaneSubmit, X: LaneState, W> Drop for Inner<S, X, W> {
@@ -214,7 +214,7 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LaneSource<S, X, W> {
                 keep: VecDeque::with_capacity(bound),
                 armed: VecDeque::with_capacity(bound),
                 unmarked: None,
-                blocked_keys: Vec::with_capacity(bound),
+                blocked_keys: HashSet::with_capacity(bound),
             }),
         })
     }
@@ -335,7 +335,14 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LaneSource<S, X, W> {
             return;
         }
         match inner.submitter.arm_retirement() {
-            Ok(seq) => inner.armed.push_back((seq, work, marker)),
+            Ok(seq) => {
+                debug_assert!(
+                    inner.armed.back().is_none_or(|&(prev, _, _)| prev < seq),
+                    "retirement sequence numbers must increase strictly: previous {:?}, got {seq}",
+                    inner.armed.back().map(|&(prev, _, _)| prev),
+                );
+                inner.armed.push_back((seq, work, marker));
+            }
             Err(error) => self.fail(inner, now, work, error),
         }
     }
@@ -353,7 +360,7 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LaneSource<S, X, W> {
             // by something else. Retirements arrive in arm order, so those entries can never
             // arrive: drop them, and the front of `armed` is the next to arrive again. An arrival
             // with no entry is not the lane's (an item armed it itself) and pairs with nothing.
-            let Some(position) = inner.armed.iter().position(|armed| armed.0 == retired.seq) else {
+            let Some(position) = find_armed_seq(&inner.armed, retired.seq) else {
                 continue;
             };
             if position > 0 {
@@ -406,7 +413,7 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LaneSource<S, X, W> {
                 && !inner.state.met(wait, now)
             {
                 if let Some(k) = key {
-                    inner.blocked_keys.push(k);
+                    inner.blocked_keys.insert(k);
                 }
                 inner.keep.push_back(item);
                 continue;
@@ -416,7 +423,7 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LaneSource<S, X, W> {
                 Flow::Stalled => stalled = true,
                 Flow::Waits(item) => {
                     if let Some(k) = item.work.order() {
-                        inner.blocked_keys.push(k);
+                        inner.blocked_keys.insert(k);
                     }
                     inner.keep.push_back(item);
                 }
@@ -454,7 +461,7 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LaneSource<S, X, W> {
             Flow::Stalled => true,
             Flow::Waits(item) => {
                 if let Some(k) = item.work.order() {
-                    inner.blocked_keys.push(k);
+                    inner.blocked_keys.insert(k);
                 }
                 inner.waiting.push_back(item);
                 false
@@ -488,7 +495,9 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LaneSource<S, X, W> {
         let mut clock = started;
         self.drain_retirements(inner, now);
         inner.state.check(now);
-        inner.blocked_keys.clear();
+        if !inner.blocked_keys.is_empty() {
+            inner.blocked_keys.clear();
+        }
         let mut stalled = self.retry_mark(inner, now);
         if !stalled {
             stalled = self.run_waiting(inner, now, &mut clock);
@@ -540,6 +549,66 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LaneSource<S, X, W> {
     fn publish(&self, inner: &Inner<S, X, W>) {
         self.ready_len.store(inner.ready.len(), Ordering::Relaxed);
     }
+}
+
+/// Finds `seq` in `armed` (whose sequence numbers strictly increase): `O(1)` at the front or
+/// outside the armed range, and `O(log len)` via binary search over `armed.as_slices()` otherwise.
+fn find_armed_seq<W>(armed: &VecDeque<(u64, W, Marker)>, seq: u64) -> Option<usize> {
+    #[cfg(test)]
+    let mut ignored = 0usize;
+    find_armed_seq_inner(
+        armed,
+        seq,
+        #[cfg(test)]
+        &mut ignored,
+    )
+}
+
+fn find_armed_seq_inner<W>(
+    armed: &VecDeque<(u64, W, Marker)>,
+    seq: u64,
+    #[cfg(test)] probes: &mut usize,
+) -> Option<usize> {
+    let &(front_seq, _, _) = armed.front()?;
+    #[cfg(test)]
+    {
+        *probes += 1;
+    }
+    if front_seq == seq {
+        return Some(0);
+    }
+    if seq < front_seq {
+        return None;
+    }
+    let (head, tail) = armed.as_slices();
+    if let Some(&(head_last, _, _)) = head.last()
+        && seq <= head_last
+    {
+        return head
+            .binary_search_by(|&(s, _, _)| {
+                #[cfg(test)]
+                {
+                    *probes += 1;
+                }
+                s.cmp(&seq)
+            })
+            .ok();
+    }
+    if let Some(&(tail_last, _, _)) = tail.last()
+        && seq <= tail_last
+    {
+        return tail
+            .binary_search_by(|&(s, _, _)| {
+                #[cfg(test)]
+                {
+                    *probes += 1;
+                }
+                s.cmp(&seq)
+            })
+            .ok()
+            .map(|offset| head.len() + offset);
+    }
+    None
 }
 
 fn ns(d: std::time::Duration) -> f64 {
@@ -653,5 +722,99 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LatticeSource for LaneSourc
 
     fn is_complete(&self) -> bool {
         self.complete.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn marker(value: u64) -> Marker {
+        Marker::new(QueueId::next(), LaneId(0), value)
+    }
+
+    #[test]
+    fn find_armed_seq_checks_front_bounds_and_wrapped_slices() {
+        let mut armed: VecDeque<(u64, u64, Marker)> = VecDeque::with_capacity(16);
+        assert_eq!(find_armed_seq(&armed, 0), None);
+
+        // Advance the ring buffer head so subsequent pushes wrap across both `as_slices()` halves.
+        for i in 0..10u64 {
+            armed.push_back((i, i, marker(i)));
+            armed.pop_front();
+        }
+        // Populate with strictly increasing even sequence numbers (leaving odd gaps for self-armed
+        // retirements) across both ring slices.
+        for i in 0..12u64 {
+            let seq = 20 + i * 2;
+            armed.push_back((seq, i, marker(seq)));
+        }
+        let (head, tail) = armed.as_slices();
+        assert!(
+            !head.is_empty() && !tail.is_empty(),
+            "test requires a wrapped VecDeque with two non-empty slices"
+        );
+
+        // Front hit, out-of-range low, out-of-range high.
+        assert_eq!(find_armed_seq(&armed, 20), Some(0));
+        assert_eq!(find_armed_seq(&armed, 19), None);
+        assert_eq!(find_armed_seq(&armed, 0), None);
+        assert_eq!(find_armed_seq(&armed, 43), None);
+        assert_eq!(find_armed_seq(&armed, 100), None);
+
+        // Every present element in both `head` and `tail` slices resolves to its exact index.
+        for i in 0..12u64 {
+            let seq = 20 + i * 2;
+            assert_eq!(find_armed_seq(&armed, seq), Some(i as usize));
+            // Interior odd gaps (simulating self-armed retirements) return None.
+            assert_eq!(find_armed_seq(&armed, seq + 1), None);
+        }
+
+        // Large wrapped deque: verify O(1) front/bounds checks and O(log N) interior search.
+        let mut large: VecDeque<(u64, u64, Marker)> = VecDeque::with_capacity(1024);
+        for i in 0..600u64 {
+            large.push_back((i, i, marker(i)));
+            large.pop_front();
+        }
+        for i in 0..1024u64 {
+            let seq = 1_000 + i * 2;
+            large.push_back((seq, i, marker(seq)));
+        }
+        let (head, tail) = large.as_slices();
+        assert!(!head.is_empty() && !tail.is_empty());
+
+        let mut probes = 0;
+        assert_eq!(find_armed_seq_inner(&large, 1_000, &mut probes), Some(0));
+        assert_eq!(probes, 1, "front match must inspect only the front entry");
+
+        let mut probes = 0;
+        assert_eq!(find_armed_seq_inner(&large, 999, &mut probes), None);
+        assert_eq!(probes, 1, "below-front seq must reject in O(1)");
+
+        let mut probes = 0;
+        assert_eq!(find_armed_seq_inner(&large, 99_999, &mut probes), None);
+        assert_eq!(probes, 1, "above-back seq must reject in O(1)");
+
+        // Interior hit in `tail` slice (near end of 1024 entries): binary search takes <= 12 probes.
+        let mut probes = 0;
+        assert_eq!(
+            find_armed_seq_inner(&large, 1_000 + 900 * 2, &mut probes),
+            Some(900)
+        );
+        assert!(
+            probes <= 12,
+            "binary search over 1024 entries must stay O(log N), took {probes} probes"
+        );
+
+        // Missing interior self-armed seq: binary search takes <= 12 probes.
+        let mut probes = 0;
+        assert_eq!(
+            find_armed_seq_inner(&large, 1_000 + 900 * 2 + 1, &mut probes),
+            None
+        );
+        assert!(
+            probes <= 12,
+            "missing interior self-armed seq must reject in O(log N), took {probes} probes"
+        );
     }
 }

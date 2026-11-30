@@ -25,7 +25,7 @@ use euhedral_data_structures::atomics::CachePadded;
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::{HotScope, LifecycleMutex};
 use euhedral_hardware_utils::util::CpuSet;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 use std::panic::{self, AssertUnwindSafe};
@@ -80,14 +80,10 @@ impl Table {
 
     /// Each active downstream once, however many ids map to it.
     fn unique_handles(&self) -> impl Iterator<Item = &Arc<dyn LatticeNode>> {
-        let mut seen = Vec::with_capacity(self.mappings.len());
+        let mut seen = HashSet::with_capacity(self.mappings.len());
         self.mappings.iter().filter_map(move |&id| {
             let handle = self.handles[id].as_ref()?;
-            let key = key(handle.edge());
-            (!seen.contains(&key)).then(|| {
-                seen.push(key);
-                handle
-            })
+            seen.insert(key(handle.edge())).then_some(handle)
         })
     }
 }

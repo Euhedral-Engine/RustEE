@@ -11,7 +11,9 @@
 //! under Miri.
 
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use std::mem::size_of;
+use std::ptr::{null_mut, slice_from_raw_parts_mut};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use euhedral_data_structures::queues::{Consumer, MpmcQueue, Multi, Producer};
 
@@ -322,9 +324,61 @@ fn locate(slot: u32) -> (usize, usize) {
     (chunk, (slot - start) as usize)
 }
 
+/// One installed chunk's address span `[base, end)` and its first slot index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ChunkRange {
+    base: usize,
+    end: usize,
+    start: u32,
+}
+
+/// Immutable, address-sorted snapshot of installed chunk spans, linked to earlier snapshots so
+/// [`Slab::drop`] frees every published snapshot without hazard pointers.
+struct IndexNode {
+    ranges: Box<[ChunkRange]>,
+    prev: *mut IndexNode,
+}
+
+/// Per-chunk pointer and index-publication flag.
+struct ChunkEntry<T> {
+    ptr: AtomicPtr<SlotCell<T>>,
+    /// `true` once `ptr`'s [`ChunkRange`] has been published into [`Slab::index`].
+    indexed: AtomicBool,
+}
+
+/// Binary-searches `ranges` (strictly sorted, disjoint `[base, end)` spans) for `address`.
+/// Returns `(slot, probes)` where `probes` is the number of range comparisons performed.
+fn lookup_range(ranges: &[ChunkRange], address: usize, size: usize) -> (Option<u32>, usize) {
+    let mut lo = 0;
+    let mut hi = ranges.len();
+    let mut probes = 0;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        probes += 1;
+        if ranges[mid].base <= address {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo == 0 {
+        return (None, probes);
+    }
+    let range = ranges[lo - 1];
+    if address < range.end {
+        let offset = address - range.base;
+        if offset.is_multiple_of(size) {
+            return (Some(range.start + (offset / size) as u32), probes);
+        }
+    }
+    (None, probes)
+}
+
 /// The records of operations, by slot.
 pub(super) struct Slab<T> {
-    chunks: Box<[AtomicPtr<SlotCell<T>>]>,
+    chunks: Box<[ChunkEntry<T>]>,
+    /// Head of the immutable sorted chunk-range snapshot chain for `O(log chunks)` [`Self::slot_at`].
+    index: AtomicPtr<IndexNode>,
     /// Slots made so far.
     made: AtomicU32,
     max: u32,
@@ -332,9 +386,10 @@ pub(super) struct Slab<T> {
     free: Consumer<u32, Multi>,
 }
 
-// SAFETY: the chunks are only reached through `SlotCell`s, which are `Sync` for `T: Send`.
+// SAFETY: the chunks are only reached through `SlotCell`s, which are `Sync` for `T: Send`, and
+// `index` points to immutable `IndexNode` snapshots freed only in `Slab::drop`.
 unsafe impl<T: Send> Sync for Slab<T> {}
-// SAFETY: as above; the raw chunk pointers own their cells.
+// SAFETY: as above; the raw chunk pointers and `IndexNode` chain own their allocations.
 unsafe impl<T: Send> Send for Slab<T> {}
 
 impl<T: Default> Slab<T> {
@@ -344,8 +399,12 @@ impl<T: Default> Slab<T> {
         let queue: MpmcQueue<u32> = MpmcQueue::with_pool(256, 2);
         Self {
             chunks: (0..=last)
-                .map(|_| AtomicPtr::new(std::ptr::null_mut()))
+                .map(|_| ChunkEntry {
+                    ptr: AtomicPtr::new(null_mut()),
+                    indexed: AtomicBool::new(false),
+                })
                 .collect(),
+            index: AtomicPtr::new(null_mut()),
             made: AtomicU32::new(0),
             max,
             freed: queue.producer(),
@@ -368,26 +427,74 @@ impl<T: Default> Slab<T> {
         Some(slot)
     }
 
-    /// Makes chunk `chunk` if it does not exist: whoever loses the race drops its own.
+    /// Makes chunk `chunk` if it does not exist and publishes its address span into the sorted
+    /// index before returning: whoever loses a chunk allocation race drops its own.
     fn install(&self, chunk: usize) {
-        let slot = &self.chunks[chunk];
-        if !slot.load(Ordering::Acquire).is_null() {
+        let entry = &self.chunks[chunk];
+        if entry.indexed.load(Ordering::Acquire) {
             return;
         }
-        let (_, len) = chunk_span(chunk);
-        let cells: Box<[SlotCell<T>]> = (0..len).map(|_| SlotCell::new()).collect();
-        let ptr = Box::into_raw(cells).cast::<SlotCell<T>>();
-        if slot
-            .compare_exchange(
-                std::ptr::null_mut(),
-                ptr,
+        let mut ptr = entry.ptr.load(Ordering::Acquire);
+        if ptr.is_null() {
+            let (_, len) = chunk_span(chunk);
+            let cells: Box<[SlotCell<T>]> = (0..len).map(|_| SlotCell::new()).collect();
+            let candidate = Box::into_raw(cells).cast::<SlotCell<T>>();
+            match entry.ptr.compare_exchange(
+                null_mut(),
+                candidate,
                 Ordering::AcqRel,
                 Ordering::Acquire,
-            )
-            .is_err()
-        {
-            // SAFETY: made just above with `len` cells and shared with no one.
-            drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len as usize)) });
+            ) {
+                Ok(_) => ptr = candidate,
+                Err(existing) => {
+                    // SAFETY: made just above with `len` cells and shared with no one.
+                    drop(unsafe {
+                        Box::from_raw(slice_from_raw_parts_mut(candidate, len as usize))
+                    });
+                    ptr = existing;
+                }
+            }
+        }
+        self.publish_range(chunk, ptr.addr());
+        entry.indexed.store(true, Ordering::Release);
+    }
+
+    /// Inserts chunk `chunk`'s `[base, end)` span into the sorted snapshot chain if absent.
+    fn publish_range(&self, chunk: usize, base: usize) {
+        let (start, len) = chunk_span(chunk);
+        let end = base + size_of::<SlotCell<T>>() * len as usize;
+        let range = ChunkRange { base, end, start };
+        let mut head = self.index.load(Ordering::Acquire);
+        loop {
+            let old_ranges: &[ChunkRange] = if head.is_null() {
+                &[]
+            } else {
+                // SAFETY: `head` was published via `Box::into_raw`, is immutable after
+                // publication, and is freed only in `Slab::drop`.
+                unsafe { &(*head).ranges }
+            };
+            let Err(pos) = old_ranges.binary_search_by_key(&base, |r| r.base) else {
+                return;
+            };
+            let mut next = Vec::with_capacity(old_ranges.len() + 1);
+            next.extend_from_slice(&old_ranges[..pos]);
+            next.push(range);
+            next.extend_from_slice(&old_ranges[pos..]);
+            let node = Box::into_raw(Box::new(IndexNode {
+                ranges: next.into_boxed_slice(),
+                prev: head,
+            }));
+            match self
+                .index
+                .compare_exchange(head, node, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return,
+                Err(current) => {
+                    // SAFETY: `node` was allocated just above and never published.
+                    drop(unsafe { Box::from_raw(node) });
+                    head = current;
+                }
+            }
         }
     }
 }
@@ -417,7 +524,7 @@ impl<T> Slab<T> {
             return None;
         }
         let (chunk, at) = locate(slot);
-        let base = self.chunks[chunk].load(Ordering::Acquire);
+        let base = self.chunks[chunk].ptr.load(Ordering::Acquire);
         if base.is_null() {
             return None;
         }
@@ -426,29 +533,57 @@ impl<T> Slab<T> {
         Some(unsafe { &*base.add(at) })
     }
 
-    /// The slot whose record is at `address`, if one is.
+    /// The slot whose record is at `address`, if one is (`O(log chunks)` binary search over the
+    /// installed chunk spans; never dereferences `address`).
     pub(super) fn slot_at(&self, address: usize) -> Option<u32> {
-        let size = std::mem::size_of::<SlotCell<T>>();
-        let last = locate(self.made().saturating_sub(1)).0;
-        for (chunk, base) in self.chunks.iter().enumerate().take(last + 1) {
-            let base = base.load(Ordering::Acquire) as usize;
-            if base == 0 || address < base {
-                continue;
-            }
-            let (start, len) = chunk_span(chunk);
-            let offset = address - base;
-            if offset < size * len as usize && offset.is_multiple_of(size) {
-                return Some(start + (offset / size) as u32);
-            }
+        let node = self.index.load(Ordering::Acquire);
+        if node.is_null() {
+            return None;
         }
-        None
+        // SAFETY: `node` was published via `Box::into_raw`, is immutable after publication, and
+        // is freed only in `Slab::drop`.
+        let ranges = unsafe { &(*node).ranges };
+        lookup_range(ranges, address, size_of::<SlotCell<T>>()).0
+    }
+
+    /// Same as [`Self::slot_at`], also returning `(probes, indexed_chunks)` for complexity tests.
+    #[cfg(test)]
+    fn slot_at_counted(&self, address: usize) -> (Option<u32>, usize, usize) {
+        let node = self.index.load(Ordering::Acquire);
+        if node.is_null() {
+            return (None, 0, 0);
+        }
+        // SAFETY: `node` was published via `Box::into_raw`, is immutable after publication, and
+        // is freed only in `Slab::drop`.
+        let ranges = unsafe { &(*node).ranges };
+        let (slot, probes) = lookup_range(ranges, address, size_of::<SlotCell<T>>());
+        (slot, probes, ranges.len())
+    }
+
+    /// Returns a copy of the currently published sorted chunk spans for unit tests.
+    #[cfg(test)]
+    fn published_ranges(&self) -> Vec<ChunkRange> {
+        let node = self.index.load(Ordering::Acquire);
+        if node.is_null() {
+            return Vec::new();
+        }
+        // SAFETY: `node` was published via `Box::into_raw`, is immutable after publication, and
+        // is freed only in `Slab::drop`.
+        unsafe { (*node).ranges.to_vec() }
     }
 }
 
 impl<T> Drop for Slab<T> {
     fn drop(&mut self) {
-        for (chunk, base) in self.chunks.iter().enumerate() {
-            let base = base.load(Ordering::Acquire);
+        let mut node = *self.index.get_mut();
+        while !node.is_null() {
+            // SAFETY: every node in the `prev` chain was allocated with `Box::into_raw` and is
+            // never freed until `Slab::drop`, where `&mut self` guarantees exclusivity.
+            let boxed = unsafe { Box::from_raw(node) };
+            node = boxed.prev;
+        }
+        for (chunk, entry) in self.chunks.iter().enumerate() {
+            let base = entry.ptr.load(Ordering::Acquire);
             if base.is_null() {
                 continue;
             }
@@ -458,9 +593,7 @@ impl<T> Drop for Slab<T> {
             // An operation in flight leaks: the kernel may still write into its buffers.
             if cells.iter().all(|cell| cell.load().state() == State::Idle) {
                 // SAFETY: made by `Box::into_raw` of a slice of `len` cells, all idle.
-                drop(unsafe {
-                    Box::from_raw(std::ptr::slice_from_raw_parts_mut(base, len as usize))
-                });
+                drop(unsafe { Box::from_raw(slice_from_raw_parts_mut(base, len as usize)) });
             }
         }
     }
@@ -680,6 +813,189 @@ mod tests {
                 cell.release();
             }
             canceller.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn slot_at_finds_boundaries_and_rejects_invalid_addresses_across_many_chunks() {
+        let target_chunks: usize = if cfg!(miri) { 5 } else { 12 };
+        let (last_start, _) = chunk_span(target_chunks - 1);
+        let total_slots = last_start + 1;
+        let slab: Slab<Rec> = Slab::new(total_slots + 64);
+
+        // Empty slab returns None for any address.
+        assert_eq!(slab.slot_at(0), None);
+        assert_eq!(slab.slot_at(usize::MAX), None);
+
+        for expected in 0..total_slots {
+            assert_eq!(slab.alloc(), Some(expected));
+        }
+
+        let size = size_of::<SlotCell<Rec>>();
+        let max_probes = target_chunks.ilog2() as usize + 1;
+        let ranges = slab.published_ranges();
+        assert_eq!(ranges.len(), target_chunks);
+        for pair in ranges.windows(2) {
+            assert!(pair[0].base < pair[0].end);
+            assert!(pair[0].end <= pair[1].base);
+        }
+
+        // First, middle, and last slot of every installed chunk resolve with logarithmic probes,
+        // while misaligned offsets inside each cell return None.
+        for chunk in 0..target_chunks {
+            let (start, len) = chunk_span(chunk);
+            let last_in_chunk = (start + len - 1).min(total_slots - 1);
+            let mid = start + (last_in_chunk - start) / 2;
+            for slot in [start, mid, last_in_chunk] {
+                let addr = slab.cell(slot).unwrap().rec() as usize;
+                let (found, probes, indexed) = slab.slot_at_counted(addr);
+                assert_eq!(found, Some(slot));
+                assert_eq!(indexed, target_chunks);
+                assert!(probes <= max_probes, "probes={probes} > {max_probes}");
+                assert_eq!(slab.slot_at(addr + 1), None);
+                assert_eq!(slab.slot_at(addr + size - 1), None);
+            }
+        }
+
+        // Out-of-range addresses and any gaps between chunks return None in logarithmic probes.
+        let mut misses = vec![0usize, usize::MAX];
+        if ranges[0].base > 0 {
+            misses.push(ranges[0].base - 1);
+        }
+        misses.push(ranges[ranges.len() - 1].end);
+        for pair in ranges.windows(2) {
+            if pair[0].end < pair[1].base {
+                misses.push(pair[0].end);
+                misses.push(pair[1].base - 1);
+            }
+        }
+        for addr in misses {
+            let (found, probes, _) = slab.slot_at_counted(addr);
+            assert_eq!(found, None, "unexpected match for {addr:#x}");
+            assert!(probes <= max_probes, "probes={probes} > {max_probes}");
+        }
+    }
+
+    #[test]
+    fn lookup_range_searches_logarithmically_across_256_chunks() {
+        let size = size_of::<SlotCell<Rec>>();
+        let chunk_count = 256usize;
+        let max_probes = chunk_count.ilog2() as usize + 1;
+        let mut ranges = Vec::with_capacity(chunk_count);
+        let mut next_addr = 0x10_000usize;
+        for chunk in 0..chunk_count {
+            let (start, len) = chunk_span(chunk);
+            let base = next_addr;
+            let end = base + size * len as usize;
+            ranges.push(ChunkRange { base, end, start });
+            // Deliberate gap between every pair of chunks.
+            next_addr = end + size * 3;
+        }
+
+        for (i, range) in ranges.iter().enumerate() {
+            let (_, len) = chunk_span(i);
+            let offsets = [0usize, len as usize / 2, len as usize - 1];
+            for off in offsets {
+                let addr = range.base + off * size;
+                let (found, probes) = lookup_range(&ranges, addr, size);
+                assert_eq!(found, Some(range.start + off as u32));
+                assert!(
+                    probes <= max_probes,
+                    "chunk {i}: probes={probes} > {max_probes}"
+                );
+                assert_eq!(lookup_range(&ranges, addr + 1, size).0, None);
+                assert_eq!(lookup_range(&ranges, addr + size - 1, size).0, None);
+            }
+            // Gap immediately after each chunk.
+            let (miss_end, probes_end) = lookup_range(&ranges, range.end, size);
+            assert_eq!(miss_end, None);
+            assert!(probes_end <= max_probes);
+            let (miss_gap, probes_gap) = lookup_range(&ranges, range.end + size, size);
+            assert_eq!(miss_gap, None);
+            assert!(probes_gap <= max_probes);
+        }
+
+        for miss in [
+            0usize,
+            ranges[0].base - 1,
+            ranges[chunk_count - 1].end,
+            usize::MAX,
+        ] {
+            let (found, probes) = lookup_range(&ranges, miss, size);
+            assert_eq!(found, None);
+            assert!(probes <= max_probes);
+        }
+    }
+
+    #[test]
+    fn concurrent_alloc_and_slot_at_across_chunks_is_linearizable() {
+        use euhedral_data_structures::queues::MpscQueue;
+
+        let producers = 3usize;
+        let rounds = if cfg!(miri) { 40usize } else { 400usize };
+        let total = producers * rounds;
+        let slab: Slab<Rec> = Slab::new(total as u32 + 64);
+        let queue: MpscQueue<(u32, usize)> = MpscQueue::with_pool(128, 2);
+        let aborted = AtomicBool::new(false);
+        struct AbortOnDrop<'a>(&'a AtomicBool, bool);
+        impl Drop for AbortOnDrop<'_> {
+            fn drop(&mut self) {
+                if self.1 {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+        }
+
+        std::thread::scope(|scope| {
+            let slab = &slab;
+            let aborted = &aborted;
+            let mut consumer = queue.consumer();
+            let reader = scope.spawn(move || {
+                let mut seen = HashSet::with_capacity(total);
+                let stranger = 7u32;
+                let stranger_addr = &raw const stranger as usize;
+                while seen.len() < total {
+                    if let Some((slot, addr)) = consumer.poll() {
+                        assert_eq!(slab.slot_at(addr), Some(slot));
+                        assert_eq!(slab.slot_at(addr + 1), None);
+                        assert_eq!(slab.slot_at(stranger_addr), None);
+                        assert!(seen.insert(slot), "duplicate slot {slot}");
+                    } else if aborted.load(Ordering::Acquire) {
+                        panic!("producer aborted after {} of {total} slots", seen.len());
+                    } else {
+                        #[cfg(miri)]
+                        #[allow(
+                            clippy::disallowed_methods,
+                            reason = "yields to Miri scheduler while waiting for producer threads in unit test"
+                        )]
+                        std::thread::yield_now();
+                    }
+                }
+                seen
+            });
+
+            let handles: Vec<_> = (0..producers)
+                .map(|_| {
+                    let tx = queue.producer();
+                    scope.spawn(move || {
+                        let mut guard = AbortOnDrop(aborted, true);
+                        for _ in 0..rounds {
+                            let slot = slab.alloc().unwrap();
+                            let addr = slab.cell(slot).unwrap().rec() as usize;
+                            assert_eq!(slab.slot_at(addr), Some(slot));
+                            tx.offer((slot, addr))
+                                .expect("unbounded queue accepts item");
+                        }
+                        guard.1 = false;
+                    })
+                })
+                .collect();
+
+            for h in handles {
+                h.join().unwrap();
+            }
+            let seen = reader.join().unwrap();
+            assert_eq!(seen.len(), total);
         });
     }
 }

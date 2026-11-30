@@ -8,6 +8,7 @@
 
 mod common;
 
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Barrier};
 
@@ -1098,5 +1099,94 @@ fn dropping_a_lane_source_closes_its_state_against_the_raw_handle_before_the_sub
     assert!(
         rig.fake.dropped(LaneId(0)),
         "the submitter was dropped after"
+    );
+}
+
+#[test]
+fn many_distinct_blocked_order_keys_preserve_per_key_fifo_order() {
+    const KEYS: u64 = 256;
+    let rig = Rig::new(1, &[]);
+    // First wave: one blocked item (needs gate >= 1) per distinct order key.
+    for k in 0..KEYS {
+        rig.deliver(rig.job(k * 2).key(k + 1).need(1), rig.lane(0));
+    }
+    // Second wave: one ready item per blocked key (must stay parked behind its key) plus an
+    // unblocked key that must pass immediately.
+    for k in 0..KEYS {
+        rig.deliver(rig.job(k * 2 + 1).key(k + 1), rig.lane(0));
+    }
+    rig.deliver(rig.job(10_000).key(KEYS + 10), rig.lane(0));
+
+    rig.sources[0].request(1);
+    assert_eq!(
+        rig.probe.ran(),
+        vec![10_000],
+        "unblocked key runs while all 256 blocked keys hold their followers back"
+    );
+
+    // A second poll while still blocked keeps all followers parked.
+    rig.sources[0].request(1);
+    assert_eq!(rig.probe.ran(), vec![10_000]);
+
+    // Release the gate: every key's first item runs before its follower.
+    rig.gates[0].value.store(1, Ordering::SeqCst);
+    rig.sources[0].request(1);
+    let ran = rig.probe.ran();
+    assert_eq!(ran.len(), (KEYS * 2 + 1) as usize);
+    let mut pos = HashMap::with_capacity(ran.len());
+    for (idx, &tag) in ran.iter().enumerate() {
+        pos.insert(tag, idx);
+    }
+    for k in 0..KEYS {
+        let first = pos[&(k * 2)];
+        let second = pos[&(k * 2 + 1)];
+        assert!(
+            first < second,
+            "key {} violated FIFO order: first at {first}, second at {second}",
+            k + 1
+        );
+    }
+}
+
+#[test]
+fn out_of_front_and_self_armed_retirements_pair_across_wrapped_armed_queue() {
+    let rig = Rig::new(1, &[]);
+    // Arm and retire an initial batch so `armed` wraps around its ring buffer on the next wave.
+    for tag in 0..20 {
+        rig.deliver(rig.job(tag).submit(true), rig.lane(0));
+    }
+    rig.sources[0].request(1);
+    rig.fake.retire_all();
+    rig.sources[0].request(1);
+    lock(&rig.probe.retired).clear();
+
+    // Arm 16 items with interleaved self-armed retirements (`stray_arm`), plus steal the front
+    // retirement so the next arrival hits an out-of-front entry.
+    rig.deliver(rig.job(100).submit(true), rig.lane(0));
+    rig.sources[0].request(1);
+    // Item 101 steals item 100's retirement, arms a stray retirement, and arms its own.
+    rig.deliver(rig.job(101).steal().stray_arm().submit(true), rig.lane(0));
+    for tag in 102..116 {
+        let job = if tag % 3 == 0 {
+            rig.job(tag).stray_arm().submit(true)
+        } else {
+            rig.job(tag).submit(true)
+        };
+        rig.deliver(job, rig.lane(0));
+    }
+    rig.sources[0].request(1);
+    rig.fake.retire_all();
+    rig.sources[0].request(1);
+
+    let tags: Vec<u64> = lock(&rig.probe.retired).iter().map(|(t, _)| *t).collect();
+    let expected: Vec<u64> = (101..116).collect();
+    assert_eq!(
+        tags, expected,
+        "item 100 was stranded by the steal, stray retirements were skipped, and items 101..116 paired"
+    );
+    assert_eq!(
+        rig.sources[0].metrics().stranded.load(Ordering::Relaxed),
+        1,
+        "exactly one stranded entry was counted"
     );
 }
