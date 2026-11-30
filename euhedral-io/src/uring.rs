@@ -2610,7 +2610,7 @@ mod tests {
         let done = poll(&io, 1).pop().unwrap().1.done.unwrap();
         assert!(done.result.is_ok());
         assert_eq!(fd_flags(socket.as_raw_fd()), before);
-        // The handshake ran non-blocking: the engine asked `poll(2)` about the socket.
+        // The handshake ran non-blocking: the engine asked `epoll_wait(2)` about the socket.
         assert!(
             counts(&io).0 >= 1,
             "the connect went through the readiness call"
@@ -2702,8 +2702,490 @@ mod tests {
         assert_eq!(
             engine.entries.load(Ordering::Relaxed),
             1,
-            "one pollfd for the two operations"
+            "one epoll registration for the two operations"
         );
+    }
+
+    fn pull_all(io: &AsyncIo) -> Vec<(u64, Box<Done>)> {
+        let mut out = Vec::new();
+        io.pull(
+            &mut |frame| {
+                let tag = frame.header().id_hash();
+                let done = (frame as Box<dyn std::any::Any>)
+                    .downcast::<Done>()
+                    .expect("a Done frame");
+                out.push((tag, done));
+            },
+            &mut |_| false,
+            u64::MAX,
+        );
+        out
+    }
+
+    fn fill_socket_nonblocking(fd: RawFd) {
+        let chunk = [0x5Au8; 4096];
+        loop {
+            // SAFETY: `chunk` is a valid readable slice of 4096 bytes.
+            let n = unsafe {
+                libc::send(
+                    fd,
+                    chunk.as_ptr().cast(),
+                    chunk.len(),
+                    libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                )
+            };
+            if n < 0 {
+                let code = io::Error::last_os_error().raw_os_error();
+                assert!(
+                    code == Some(libc::EAGAIN) || code == Some(libc::EWOULDBLOCK),
+                    "unexpected error filling socket: {code:?}"
+                );
+                break;
+            }
+        }
+    }
+
+    fn drain_socket_nonblocking(fd: RawFd) {
+        let mut scratch = [0u8; 4096];
+        loop {
+            // SAFETY: `scratch` is a valid writable slice of 4096 bytes.
+            let n = unsafe {
+                libc::recv(
+                    fd,
+                    scratch.as_mut_ptr().cast(),
+                    scratch.len(),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+
+    /// Idle reaps with many waiting operations make one epoll_wait call and examine zero waiting
+    /// entries (`O(ready)`), and when a subset becomes ready only those ready operations are examined.
+    #[test]
+    fn idle_reaps_with_many_waiting_operations_examine_zero_entries() {
+        let io = positional();
+        let engine = positional_of(&io);
+        let pairs: Vec<_> = (0..100).map(|_| socket_pair(4096)).collect();
+        for (n, (ours, _theirs)) in pairs.iter().enumerate() {
+            let options = OpOptions {
+                limit: (n % 2 == 0).then_some(Duration::from_secs(600)),
+            };
+            io.recv_with(ours.as_raw_fd(), buf(64), options, then(n as u64))
+                .unwrap();
+        }
+        // First reap registers all 100 fds and observes zero ready events.
+        assert_eq!(io.reap(), 0);
+        assert_eq!(engine.readiness_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(engine.entries.load(Ordering::Relaxed), 100);
+        assert_eq!(engine.registered_fds.load(Ordering::Relaxed), 100);
+        assert_eq!(
+            engine.readiness_entries_examined.load(Ordering::Relaxed),
+            0,
+            "idle reap must examine zero waiting entries"
+        );
+        assert_eq!(engine.attempts.load(Ordering::Relaxed), 0);
+
+        // Repeated idle reaps examine zero entries regardless of N.
+        for call in 2..=4 {
+            assert_eq!(io.reap(), 0);
+            assert_eq!(engine.readiness_calls.load(Ordering::Relaxed), call);
+            assert_eq!(engine.readiness_entries_examined.load(Ordering::Relaxed), 0);
+            assert_eq!(engine.attempts.load(Ordering::Relaxed), 0);
+        }
+
+        // Wake a subset of 3 sockets: only those 3 entries are examined and completed.
+        (&pairs[7].1).write_all(b"a").unwrap();
+        (&pairs[42].1).write_all(b"bb").unwrap();
+        (&pairs[99].1).write_all(b"ccc").unwrap();
+        assert_eq!(io.reap(), 3);
+        assert_eq!(
+            engine.readiness_entries_examined.load(Ordering::Relaxed),
+            3,
+            "only the 3 ready operations are examined"
+        );
+        assert_eq!(engine.attempts.load(Ordering::Relaxed), 3);
+        assert_eq!(engine.registered_fds.load(Ordering::Relaxed), 97);
+
+        let mut done = pull_all(&io);
+        done.sort_by_key(|(tag, _)| *tag);
+        let tags: Vec<u64> = done.iter().map(|(tag, _)| *tag).collect();
+        assert_eq!(tags, vec![7, 42, 99]);
+        assert_eq!(&done[0].1.done.as_ref().unwrap().buf.bytes[..1], b"a");
+        assert_eq!(&done[1].1.done.as_ref().unwrap().buf.bytes[..2], b"bb");
+        assert_eq!(&done[2].1.done.as_ref().unwrap().buf.bytes[..3], b"ccc");
+
+        // Subsequent idle reap on the 97 remaining operations examines zero entries.
+        assert_eq!(io.reap(), 0);
+        assert_eq!(engine.readiness_entries_examined.load(Ordering::Relaxed), 3);
+    }
+
+    /// Completing, canceling, or timing out one operation on a shared descriptor keeps the other
+    /// operation on that descriptor armed in epoll until it completes.
+    #[test]
+    fn completing_canceling_or_expiring_one_operation_on_a_shared_fd_keeps_the_other_armed() {
+        let io = positional();
+        let engine = positional_of(&io);
+        let (ours, mut theirs) = socket_pair(4096);
+
+        // 1. Completing write keeps read armed and drops EPOLLOUT interest.
+        io.recv(ours.as_raw_fd(), buf(8), then(1)).unwrap();
+        io.send(
+            ours.as_raw_fd(),
+            IoBuf {
+                filled: 4,
+                bytes: b"ping".to_vec(),
+            },
+            then(2),
+        )
+        .unwrap();
+        assert_eq!(io.reap(), 1);
+        let done = pull_all(&io);
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].0, 2);
+        assert_eq!(
+            done[0].1.done.as_ref().unwrap().result.as_ref().unwrap(),
+            &4
+        );
+        assert_eq!(engine.registered_fds.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            engine.readiness_entries_examined.load(Ordering::Relaxed),
+            1,
+            "idle reader on the same fd was not examined on EPOLLOUT"
+        );
+        // Idle reap: EPOLLOUT was removed via EPOLL_CTL_MOD so epoll_wait returns 0.
+        assert_eq!(io.reap(), 0);
+        assert_eq!(engine.readiness_entries_examined.load(Ordering::Relaxed), 1);
+        theirs.write_all(b"ok").unwrap();
+        assert_eq!(io.reap(), 1);
+        let done = pull_all(&io);
+        assert_eq!(done[0].0, 1);
+        assert_eq!(&done[0].1.done.as_ref().unwrap().buf.bytes[..2], b"ok");
+        assert_eq!(engine.registered_fds.load(Ordering::Relaxed), 0);
+        drain_socket_nonblocking(theirs.as_raw_fd());
+
+        // 2. Canceling read keeps write armed while the socket send buffer is full.
+        fill_socket_nonblocking(ours.as_raw_fd());
+        let recv_id = io
+            .recv_with(ours.as_raw_fd(), buf(8), OpOptions::default(), then(3))
+            .unwrap();
+        io.send_with(
+            ours.as_raw_fd(),
+            IoBuf {
+                filled: 4,
+                bytes: b"send".to_vec(),
+            },
+            OpOptions::default(),
+            then(4),
+        )
+        .unwrap();
+        assert_eq!(io.reap(), 0);
+        assert_eq!(engine.registered_fds.load(Ordering::Relaxed), 1);
+        assert_eq!(io.pending(), 2);
+        io.cancel(recv_id);
+        assert_eq!(io.reap(), 1);
+        let done = pull_all(&io);
+        assert_eq!(done[0].0, 3);
+        assert!(Cancelled::is(
+            done[0]
+                .1
+                .done
+                .as_ref()
+                .unwrap()
+                .result
+                .as_ref()
+                .unwrap_err()
+        ));
+        assert_eq!(engine.registered_fds.load(Ordering::Relaxed), 1);
+        assert_eq!(io.pending(), 1);
+        drain_socket_nonblocking(theirs.as_raw_fd());
+        assert_eq!(io.reap(), 1);
+        let done = pull_all(&io);
+        assert_eq!(done[0].0, 4);
+        assert_eq!(
+            done[0].1.done.as_ref().unwrap().result.as_ref().unwrap(),
+            &4
+        );
+        assert_eq!(engine.registered_fds.load(Ordering::Relaxed), 0);
+        drain_socket_nonblocking(theirs.as_raw_fd());
+
+        // 3. Expiring read's limit keeps write armed while the socket send buffer is full.
+        fill_socket_nonblocking(ours.as_raw_fd());
+        io.recv_with(
+            ours.as_raw_fd(),
+            buf(8),
+            OpOptions {
+                limit: Some(Duration::from_secs(10)),
+            },
+            then(5),
+        )
+        .unwrap();
+        io.send_with(
+            ours.as_raw_fd(),
+            IoBuf {
+                filled: 4,
+                bytes: b"tail".to_vec(),
+            },
+            OpOptions {
+                limit: Some(Duration::from_secs(60)),
+            },
+            then(6),
+        )
+        .unwrap();
+        assert_eq!(io.reap(), 0);
+        assert_eq!(engine.registered_fds.load(Ordering::Relaxed), 1);
+        engine.advance_clock(Duration::from_secs(15));
+        assert_eq!(io.reap(), 1);
+        let done = pull_all(&io);
+        assert_eq!(done[0].0, 5);
+        assert!(LimitPassed::is(
+            done[0]
+                .1
+                .done
+                .as_ref()
+                .unwrap()
+                .result
+                .as_ref()
+                .unwrap_err()
+        ));
+        assert_eq!(engine.registered_fds.load(Ordering::Relaxed), 1);
+        drain_socket_nonblocking(theirs.as_raw_fd());
+        assert_eq!(io.reap(), 1);
+        let done = pull_all(&io);
+        assert_eq!(done[0].0, 6);
+        assert_eq!(
+            done[0].1.done.as_ref().unwrap().result.as_ref().unwrap(),
+            &4
+        );
+        assert_eq!(engine.registered_fds.load(Ordering::Relaxed), 0);
+    }
+
+    /// Deadline expiry and cancellation clean up epoll registrations without scanning unrelated
+    /// waiting operations.
+    #[test]
+    fn deadline_expiry_and_cancel_wake_only_affected_operations_and_clean_up_epoll() {
+        let io = positional();
+        let engine = positional_of(&io);
+        let pairs: Vec<_> = (0..52).map(|_| socket_pair(4096)).collect();
+        let mut ids = Vec::new();
+        for (n, (ours, _theirs)) in pairs.iter().enumerate() {
+            let limit = if n == 11 || n == 37 {
+                Duration::from_secs(10)
+            } else {
+                Duration::from_secs(600)
+            };
+            let id = io
+                .recv_with(
+                    ours.as_raw_fd(),
+                    buf(16),
+                    OpOptions { limit: Some(limit) },
+                    then(n as u64),
+                )
+                .unwrap();
+            ids.push(id);
+        }
+        assert_eq!(io.reap(), 0);
+        assert_eq!(engine.registered_fds.load(Ordering::Relaxed), 52);
+        assert_eq!(engine.readiness_entries_examined.load(Ordering::Relaxed), 0);
+
+        // Advance clock past the 10s deadline: only the 2 expired operations end.
+        engine.advance_clock(Duration::from_secs(15));
+        assert_eq!(io.reap(), 2);
+        assert_eq!(engine.registered_fds.load(Ordering::Relaxed), 50);
+        assert_eq!(engine.readiness_entries_examined.load(Ordering::Relaxed), 0);
+        let mut expired = pull_all(&io);
+        expired.sort_by_key(|(tag, _)| *tag);
+        let tags: Vec<u64> = expired.iter().map(|(tag, _)| *tag).collect();
+        assert_eq!(tags, vec![11, 37]);
+        assert!(
+            expired.iter().all(|(_, d)| LimitPassed::is(
+                d.done.as_ref().unwrap().result.as_ref().unwrap_err()
+            ))
+        );
+
+        // Cancel 10 of the remaining operations: their epoll registrations are removed cleanly.
+        for &id in &ids[..10] {
+            io.cancel(id);
+        }
+        assert_eq!(io.reap(), 10);
+        assert_eq!(engine.registered_fds.load(Ordering::Relaxed), 40);
+        assert_eq!(engine.readiness_entries_examined.load(Ordering::Relaxed), 0);
+        let canceled = pull_all(&io);
+        assert_eq!(canceled.len(), 10);
+        assert!(
+            canceled
+                .iter()
+                .all(|(_, d)| Cancelled::is(d.done.as_ref().unwrap().result.as_ref().unwrap_err()))
+        );
+    }
+
+    /// Peer close (`EPOLLRDHUP` / `EPOLLHUP` / `EPOLLERR`) wakes waiting reads, pipe reads, and
+    /// blocked sends and removes their epoll registrations.
+    #[test]
+    fn peer_close_hup_rdhup_and_error_wake_waiting_operations_and_clean_up_epoll() {
+        let io = positional();
+        let engine = positional_of(&io);
+
+        // 1. Socket peer close wakes recv with EOF (0 bytes).
+        let (ours, theirs) = socket_pair(4096);
+        io.recv(ours.as_raw_fd(), buf(16), then(1)).unwrap();
+        assert_eq!(io.reap(), 0);
+        assert_eq!(engine.registered_fds.load(Ordering::Relaxed), 1);
+        drop(theirs);
+        assert_eq!(io.reap(), 1);
+        let done = pull_all(&io);
+        assert_eq!(
+            done[0].1.done.as_ref().unwrap().result.as_ref().unwrap(),
+            &0
+        );
+        assert_eq!(engine.registered_fds.load(Ordering::Relaxed), 0);
+
+        // 2. Pipe write-end close delivers EPOLLHUP (without EPOLLIN) and ends stream read with EOF.
+        let mut ends = [0; 2];
+        // SAFETY: `pipe2` fills the two descriptors of the array.
+        let made = unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) };
+        assert_eq!(made, 0);
+        // SAFETY: fresh pipe descriptors owned here alone.
+        let (read_end, write_end) =
+            unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
+        io.read(read_end.as_raw_fd(), 0, buf(16), then(2)).unwrap();
+        // First reap discovers ESPIPE and queues epoll registration; second reap registers and polls.
+        assert_eq!(io.reap(), 0);
+        assert_eq!(io.reap(), 0);
+        assert_eq!(engine.registered_fds.load(Ordering::Relaxed), 1);
+        drop(write_end);
+        assert_eq!(io.reap(), 1);
+        let done = pull_all(&io);
+        assert_eq!(
+            done[0]
+                .1
+                .done
+                .as_ref()
+                .unwrap()
+                .result
+                .as_ref()
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(engine.registered_fds.load(Ordering::Relaxed), 0);
+
+        // 3. Peer close while send waits on a full buffer wakes with EPOLLERR|EPOLLHUP (EPIPE/ECONNRESET).
+        let (ours, theirs) = socket_pair(4096);
+        fill_socket_nonblocking(ours.as_raw_fd());
+        io.send(
+            ours.as_raw_fd(),
+            IoBuf {
+                filled: 8,
+                bytes: vec![1; 8],
+            },
+            then(3),
+        )
+        .unwrap();
+        assert_eq!(io.reap(), 0);
+        assert_eq!(engine.registered_fds.load(Ordering::Relaxed), 1);
+        drop(theirs);
+        assert_eq!(io.reap(), 1);
+        let done = pull_all(&io);
+        let err = done[0]
+            .1
+            .done
+            .as_ref()
+            .unwrap()
+            .result
+            .as_ref()
+            .unwrap_err();
+        assert!(
+            matches!(err.raw_os_error(), Some(libc::EPIPE | libc::ECONNRESET)),
+            "expected EPIPE or ECONNRESET after peer close, got {err}"
+        );
+        assert_eq!(engine.registered_fds.load(Ordering::Relaxed), 0);
+    }
+
+    /// Descriptor reuse, regular files rejected by `epoll_ctl` (`EPERM`), and invalid descriptors
+    /// (`EBADF`) all settle cleanly without stale epoll state or leaks.
+    #[test]
+    fn fd_reuse_regular_file_eperm_and_bad_fd_settle_cleanly() {
+        let io = positional();
+        let engine = positional_of(&io);
+
+        // 1. Cancel removes the fd from epoll cleanly even when the exact numeric fd is reused
+        //    and a duplicate of the old open file description remains open.
+        let (ours_a, mut theirs_a) = socket_pair(4096);
+        let dup_keepalive = ours_a.try_clone().unwrap();
+        let reused_raw = ours_a.as_raw_fd();
+        let id = io
+            .recv_with(reused_raw, buf(16), OpOptions::default(), then(1))
+            .unwrap();
+        assert_eq!(io.reap(), 0);
+        assert_eq!(engine.registered_fds.load(Ordering::Relaxed), 1);
+        io.cancel(id);
+        assert_eq!(io.reap(), 1);
+        let _ = pull_all(&io);
+        assert_eq!(engine.registered_fds.load(Ordering::Relaxed), 0);
+
+        // Atomically replace `reused_raw` with a brand-new socket while `ours_a` still owns that
+        // numeric descriptor (thread-safe under parallel tests) and `dup_keepalive` keeps the old
+        // open file description alive.
+        let (ours_b, mut theirs_b) = socket_pair(4096);
+        // SAFETY: both descriptors are live and owned by this test; `ours_a` continues owning `reused_raw`.
+        let duped = unsafe { libc::dup2(ours_b.as_raw_fd(), reused_raw) };
+        assert_eq!(duped, reused_raw);
+        drop(ours_b);
+
+        // Activity on the old open file description must not trigger ghost events on `reused_raw`.
+        theirs_a.write_all(b"old").unwrap();
+        io.recv(ours_a.as_raw_fd(), buf(16), then(2)).unwrap();
+        assert_eq!(io.reap(), 0);
+        assert_eq!(engine.registered_fds.load(Ordering::Relaxed), 1);
+        theirs_b.write_all(b"reused").unwrap();
+        assert_eq!(io.reap(), 1);
+        let done = pull_all(&io);
+        assert_eq!(done[0].0, 2);
+        assert_eq!(&done[0].1.done.as_ref().unwrap().buf.bytes[..6], b"reused");
+        assert_eq!(engine.registered_fds.load(Ordering::Relaxed), 0);
+        drop(dup_keepalive);
+        drop(ours_a);
+
+        // 2. Regular file passed to `recv`: `epoll_ctl` returns `EPERM`, fallback steps `recv` -> `ENOTSOCK`.
+        let (_guard, file) = temp_file("epoll-eperm", b"hello");
+        io.recv(file.as_raw_fd(), buf(8), then(3)).unwrap();
+        assert_eq!(io.reap(), 1);
+        let done = pull_all(&io);
+        assert_eq!(
+            done[0]
+                .1
+                .done
+                .as_ref()
+                .unwrap()
+                .result
+                .as_ref()
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::ENOTSOCK)
+        );
+        assert_eq!(engine.registered_fds.load(Ordering::Relaxed), 0);
+
+        // 3. Invalid descriptor (`-1`): `epoll_ctl` returns `EBADF`, fallback steps `recv` -> `EBADF`.
+        io.recv(-1, buf(8), then(4)).unwrap();
+        assert_eq!(io.reap(), 1);
+        let done = pull_all(&io);
+        assert_eq!(
+            done[0]
+                .1
+                .done
+                .as_ref()
+                .unwrap()
+                .result
+                .as_ref()
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EBADF)
+        );
+        assert_eq!(engine.registered_fds.load(Ordering::Relaxed), 0);
     }
 
     /// A write to a blocking pipe moves at most `PIPE_BUF` per attempt, never toggles the flag, and the reap

@@ -3,6 +3,23 @@
 Changes to the lattice's execution model, newest first. Each entry says what changed, why, how to use it, its exact
 semantics and the tests that pin it.
 
+## Positional fallback readiness uses `epoll` with `O(ready)` reaps (io) (2026-11-30)
+
+**What.** On Linux and Android, `euhedral-io`'s positional fallback engine (`Positional`) replaces per-reap `poll(2)` and full active-list scans with an engine-owned `epoll(7)` instance (`EPOLL_CLOEXEC`, closed on drop via `OwnedFd`), per-descriptor read/write waiter lists inside an operation slab with `O(1)` token cancel lookup, and indexed min-heaps for deadlines (`limit`) and open retries. `Positional::new` now returns `io::Result<Self>` so an `epoll_create1` failure surfaces from `AsyncIo::open` / `open_with_options`.
+
+**Why.** Previously, every reap rebuilt a `pollfd` array over all waiting operations, called `poll(2)` across all of them, and walked the entire active queue for deadlines, cancels, and stepping—costing `O(N)` per reap even when zero operations were ready.
+
+**How to use.** Nothing changes for callers: `AsyncIo::open`, `AsyncIo::open_with_options`, `AsyncIoOptions::positional_io`, `cancel`, `limit`, and all file and socket operations keep the same public API and semantics.
+
+**Semantics.**
+- Each distinct waiting descriptor has one registration in the engine's `epoll(7)` set carrying the union of read (`EPOLLIN | EPOLLRDHUP`) and write (`EPOLLOUT`) interest across its waiting operations; `EPOLLERR | EPOLLHUP` wakes both directions.
+- Each reap flushes pending descriptor interest updates (`EPOLL_CTL_ADD` / `MOD` / `DEL`), makes at most one non-blocking `epoll_wait(2)` call with a preallocated event buffer (`attempts_per_poll.clamp(64, 4096)`), and examines only ready operations (`O(ready)` per reap; idle reaps examine zero waiting operations).
+- Deadlines (`limit`) and open backoff retries sit in tombstone-free indexed min-heaps checked in `O(1)` when nothing is due, and cancels look up operations in `O(1)` by token.
+- When a waiting operation finishes, is canceled, or expires, its descriptor's epoll interest is updated or removed before the continuation frame is handed out (preventing stale registrations across `dup` or descriptor reuse); `EBADF`/`ENOENT` on removal or modification and `EEXIST` on addition are handled cleanly, and descriptors rejected by `epoll_ctl` (such as `EPERM` on a regular file or `EBADF` on a bad descriptor) fall through to `due` so their own syscalls report the OS error.
+- Dropping `Positional` closes the `epoll` descriptor and frees in-flight operations without running continuations.
+
+**Tests.** `euhedral-io`: `uring::tests::idle_reaps_with_many_waiting_operations_examine_zero_entries`, `uring::tests::completing_canceling_or_expiring_one_operation_on_a_shared_fd_keeps_the_other_armed`, and `uring::tests::deadline_expiry_and_cancel_wake_only_affected_operations_and_clean_up_epoll` (all three fail on the previous `poll(2)` implementation), plus `uring::tests::peer_close_hup_rdhup_and_error_wake_waiting_operations_and_clean_up_epoll`, `uring::tests::fd_reuse_regular_file_eperm_and_bad_fd_settle_cleanly`, `positional::tests::min_heap_maintains_order_and_positions_across_push_pop_and_remove`, and `positional::tests::epoll_sets_cloexec_and_closes_on_drop`.
+
 ## `Planner::orders_pending` counts before offering, and `GiveBacks` / `Moves` use `MpscQueue` (memory) (2026-11-29)
 
 **What.** `Planner::claim_or_reclaim` now increments `orders_pending` before offering a give-back order to its queue, and rolls back `orders_pending` and the `ordered` byte counters cleanly if an offer were ever refused. Both `Planner`'s give-back order queue and `Mover`'s move completion queue now use unbounded `MpscQueue` instead of `MpmcQueue`, with the single `Consumer` handle held inside `GiveBacks`'s and `Moves`'s `SourceCell` state; `Mover::finish_task` delivers inline rather than silently dropping if an offer were ever refused.

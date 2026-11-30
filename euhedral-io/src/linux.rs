@@ -46,11 +46,11 @@ impl Platform {
         uring: impl FnOnce() -> io::Result<Uring>,
     ) -> io::Result<Self> {
         if options.positional_io {
-            return Ok(Self::Positional(Positional::new(&options)));
+            return Ok(Self::Positional(Positional::new(&options)?));
         }
         match uring() {
             Ok(uring) => Ok(Self::Uring(uring)),
-            Err(error) if refused(&error) => Ok(Self::Positional(Positional::new(&options))),
+            Err(error) if refused(&error) => Ok(Self::Positional(Positional::new(&options)?)),
             Err(error) => Err(error),
         }
     }

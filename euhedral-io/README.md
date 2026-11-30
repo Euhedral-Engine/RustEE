@@ -143,13 +143,15 @@ assert_eq!(io.backend(), IoBackend::Positional);
 ```
 
 - **No thread, no wait.** The fallback is an engine under the same `AsyncIo` source. A submission queues the
-  operation; the reap frame (the work a worker does for the source, see above) walks the operations in flight once
-  per visit and hands the ended ones on. A visit makes one `poll(2)` call with a zero timeout over the descriptors
-  that operations wait for (sockets, accept, pipes), and attempts only the ones it reports ready; a socket that is
-  not ready costs that one shared call and no attempt of its own. An attempt is one piece of a read or write
+  operation; the reap frame (the work a worker does for the source, see above) steps only operations that are due
+  per visit and hands the ended ones on. Descriptors that operations wait for (sockets, accept, pipes) are registered
+  in an engine-owned `epoll(7)` instance (one registration per distinct descriptor with the union of read and write
+  interest). Each visit makes at most one non-blocking `epoll_wait(2)` call with a zero timeout and examines only the
+  operations whose descriptors report ready (`O(ready)` per reap; idle reaps examine zero waiting operations).
+  Deadlines and open retries sit in indexed min-heaps checked in `O(1)` when nothing is due. An attempt is one piece of a read or write
   (`pread`, `pwrite`, at most the read, write or send piece, 256 KiB by default), one non-blocking socket call, or the whole of an open, a rename or a length
   (`fstat`). A visit makes at most `attempts_per_poll` attempts (64 by default), and every attempt counts against that. An operation that is the only
-  one due in a visit (the others wait for a descriptor that is not ready, back off or were cancelled) goes on until
+  one due in a visit (the others wait for a descriptor that is not ready, back off, or were canceled) goes on until
   the attempts are used, so a lone long read moves up to 64 pieces (16 MiB at the default size) a visit; with two or
   more due, each moves at most `pieces_per_turn` (4) pieces in a row.
 - **Streams.** A pipe, tty or character device cannot be read at an offset (`ESPIPE`): such an operation goes on as
