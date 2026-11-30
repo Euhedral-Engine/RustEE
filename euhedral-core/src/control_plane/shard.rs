@@ -1,12 +1,10 @@
 use super::cache::CacheDirectory;
 use super::countdown::{Countdown, Done};
 use crate::config::CloneConfig;
-use crate::flow_control::{LatticeEdge, LatticeNode, LatticeVertex, RoutingPolicy, RoutingState};
-use crate::frames::Frame;
+use crate::flow_control::{LatticeEdge, LatticeNode, LatticeVertex, Router};
 use crate::generics::CloneableObject;
 use crate::internal::mailbox::Mailbox;
 use crate::internal::task_pool::TaskPool;
-use crate::utils::math::unsigned_multiply_high;
 use crate::utils::spin_wait;
 use euhedral_data_structures::sync::{ClaimCell, ClaimGuard, HotScope, LifecycleMutex};
 use euhedral_hardware_utils::monitor::{CoreSnapshot, SocketSnapshot};
@@ -220,11 +218,12 @@ impl ControlPlaneShard {
                 return;
             }
             log::info!(target: &self.name, "starting");
-            let distributor = LatticeVertex::with_routing(
+            let distributor = LatticeVertex::with_router(
                 self.directory.registry(),
                 format!("{}-CoreDistributor", self.name),
                 self.core_span,
-                route_to_core,
+                Router::ShardCore,
+                None,
             );
             *state = State {
                 started: true,
@@ -799,20 +798,6 @@ impl Drop for Tick {
     fn drop(&mut self) {
         self.0.tick();
     }
-}
-
-/// Routes to the origin's core for a cache-local frame whose core is active, otherwise by hash.
-/// The hash is rotated so the shard's choice does not repeat the lattice's.
-fn route_to_core(frame: &dyn Frame, state: &RoutingState) -> usize {
-    let header = frame.header();
-    if header.routing_policy() > RoutingPolicy::SocketLocal
-        && let Some(origin) = header.origin()
-        && let Some(index) = state.active_index(origin.core)
-    {
-        return index;
-    }
-    let rotated = header.routing_hash().rotate_left(31);
-    unsigned_multiply_high(rotated, state.len() as u64) as usize
 }
 
 /// The handles as lattice nodes, for a vertex mapping.

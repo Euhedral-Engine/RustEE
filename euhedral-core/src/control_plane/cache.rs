@@ -12,6 +12,7 @@ use euhedral_data_structures::sync::{ClaimCell, ClaimGuard, HotScope};
 use euhedral_hardware_utils::monitor::CoreSnapshot;
 use euhedral_hardware_utils::topology::{CpuCacheLayout, Topology};
 use euhedral_hardware_utils::util::CpuSet;
+use std::any::Any;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::{fmt, mem, ptr};
@@ -613,6 +614,20 @@ impl ControlPlaneCache {
         }
     }
 
+    /// Queues `frame` and counts it toward the calling worker's request.
+    #[inline]
+    pub(crate) fn push_direct(&self, frame: Box<dyn Frame>) {
+        let _hot = HotScope::enter();
+        if let Some(lane) = self.offer(frame) {
+            lane.count.fetch_add(1, Ordering::AcqRel);
+            FlowContext::with(|context| {
+                if let Some(context) = context {
+                    context.add_satisfied_request(1);
+                }
+            });
+        }
+    }
+
     /// Queues `frame` in its partition of this cache or, on the odd lane, of the sibling, and
     /// returns the cache that took it. Fails the frame once either cache is retired.
     #[inline]
@@ -649,15 +664,7 @@ impl LatticeNode for ControlPlaneCache {
 
     /// Queues `frame` and counts it toward the calling worker's request.
     fn push(&self, frame: Box<dyn Frame>) {
-        let _hot = HotScope::enter();
-        if let Some(lane) = self.offer(frame) {
-            lane.count.fetch_add(1, Ordering::AcqRel);
-            FlowContext::with(|context| {
-                if let Some(context) = context {
-                    context.add_satisfied_request(1);
-                }
-            });
-        }
+        self.push_direct(frame);
     }
 
     /// The cache is the floor of its branch: errors stop here.
@@ -671,6 +678,13 @@ impl LatticeNode for ControlPlaneCache {
 
     fn is_closed(&self) -> bool {
         self.retired.load(Ordering::Acquire)
+    }
+
+    #[doc(hidden)]
+    fn fast_node_erased(&self) -> Option<Box<dyn Any>> {
+        self.this
+            .upgrade()
+            .map(|cache| Box::new(cache) as Box<dyn Any>)
     }
 }
 

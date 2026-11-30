@@ -212,13 +212,16 @@ impl QueueSource {
     /// then the owner's. A panic in either is raised after both have run.
     fn drain_finished(&self) {
         let cleared = self.apply_clear();
-        let owned = panic::catch_unwind(AssertUnwindSafe(|| {
-            if let Some(owner) = self.owner() {
-                owner.drain_finished(self);
-            }
-        }));
-        if let Some(panic) = cleared.or(owned.err()) {
+        if let Some(panic) = cleared {
+            let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+                if let Some(owner) = self.owner() {
+                    owner.drain_finished(self);
+                }
+            }));
             panic::resume_unwind(panic);
+        }
+        if let Some(owner) = self.owner() {
+            owner.drain_finished(self);
         }
     }
 
@@ -315,7 +318,7 @@ impl QueueSource {
         // The wakeup is published before the claim is tried: the releasing holder either sees it,
         // or the requester takes the claim itself.
         while self.request_pending.load(Ordering::SeqCst) {
-            let Some(mut consumer) = self.try_hold() else {
+            let Some(consumer) = self.try_hold() else {
                 return;
             };
             // One read-modify-write takes the wakeup and synchronizes with the store that set it,
@@ -330,33 +333,30 @@ impl QueueSource {
                     // Counted before each push, so a push that panics still counts: the frame
                     // left the queue.
                     let pushed = Cell::new(0_u64);
-                    let drained = panic::catch_unwind(AssertUnwindSafe(|| {
-                        consumer.drain_while(
+                    let mut guard = RequestDrainGuard {
+                        source: self,
+                        consumer: Some(consumer),
+                        pushed: &pushed,
+                    };
+                    let demand = self.demand.load(Ordering::SeqCst);
+                    let delivered = guard
+                        .consumer
+                        .as_mut()
+                        .expect("held until disarmed")
+                        .drain_while(
                             |frame| {
                                 pushed.set(pushed.get() + 1);
                                 receiver.push(frame);
                             },
                             |_| self.downstream.is_complete(),
-                            self.demand.load(Ordering::SeqCst),
-                        )
-                    }));
-                    match drained {
-                        Ok(delivered) => {
-                            // Accounted before the claim is released, so the next holder cannot
-                            // over-deliver.
-                            self.take_demand(delivered);
-                            consumer.release_seq_cst();
-                            Some(delivered)
-                        }
-                        Err(panic) => {
-                            // What was pushed is off the demand, so a later holder pushes no more
-                            // than was asked for.
-                            self.take_demand(pushed.get());
-                            consumer.release_seq_cst();
-                            let _ = panic::catch_unwind(AssertUnwindSafe(|| self.drain_finished()));
-                            panic::resume_unwind(panic);
-                        }
-                    }
+                            demand,
+                        );
+                    let consumer = guard.consumer.take().expect("held until disarmed");
+                    // Accounted before the claim is released, so the next holder cannot
+                    // over-deliver.
+                    self.take_demand(delivered);
+                    consumer.release_seq_cst();
+                    Some(delivered)
                 }
                 _ => {
                     consumer.release_seq_cst();
@@ -371,6 +371,42 @@ impl QueueSource {
             {
                 self.complete_owner();
             }
+        }
+    }
+}
+
+/// Accounts pushed demand, releases the queue claim, and runs `drain_finished` if a request drain
+/// unwinds before the guard is disarmed.
+struct RequestDrainGuard<'a> {
+    source: &'a QueueSource,
+    consumer: Option<ClaimGuard<'a, Consumer>>,
+    pushed: &'a Cell<u64>,
+}
+
+impl Drop for RequestDrainGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(consumer) = self.consumer.take() {
+            // What was pushed is off the demand, so a later holder pushes no more than was asked
+            // for.
+            self.source.take_demand(self.pushed.get());
+            consumer.release_seq_cst();
+            let _ = panic::catch_unwind(AssertUnwindSafe(|| self.source.drain_finished()));
+        }
+    }
+}
+
+/// Releases the queue claim and runs `drain_finished` if a pull drain unwinds before the guard is
+/// disarmed.
+struct PullDrainGuard<'a> {
+    source: &'a QueueSource,
+    queue: Option<ClaimGuard<'a, Consumer>>,
+}
+
+impl Drop for PullDrainGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(queue) = self.queue.take() {
+            queue.release_seq_cst();
+            let _ = panic::catch_unwind(AssertUnwindSafe(|| self.source.drain_finished()));
         }
     }
 }
@@ -402,25 +438,28 @@ impl LatticeSource for QueueSource {
         if demand == 0 || self.downstream.is_complete() || self.downstream.receiver().is_none() {
             return 0;
         }
-        let Some(mut queue) = self.try_hold() else {
+        let Some(queue) = self.try_hold() else {
             return 0;
         };
-        let pulled = panic::catch_unwind(AssertUnwindSafe(|| {
-            queue.drain_while(
+        let mut guard = PullDrainGuard {
+            source: self,
+            queue: Some(queue),
+        };
+        let pulled = guard
+            .queue
+            .as_mut()
+            .expect("held until disarmed")
+            .drain_while(
                 &mut *consumer,
                 |frame| self.downstream.is_complete() || stop(&**frame),
                 demand,
-            )
-        }));
+            );
+        let queue = guard.queue.take().expect("held until disarmed");
         queue.release_seq_cst();
         // The tail of a pull is lifecycle work only: the waiting `clear` and the owner's hook. It serves no request and
         // pushes nothing (a worker that entered from a pull must not push): a request refused the queue while this pull
         // held it stays pending, with its demand banked, for the next `request`.
-        let finished = panic::catch_unwind(AssertUnwindSafe(|| self.drain_finished()));
-        let pulled = pulled.unwrap_or_else(|panic| panic::resume_unwind(panic));
-        if let Err(panic) = finished {
-            panic::resume_unwind(panic);
-        }
+        self.drain_finished();
         if self.should_end(pulled) {
             self.complete_owner();
         }

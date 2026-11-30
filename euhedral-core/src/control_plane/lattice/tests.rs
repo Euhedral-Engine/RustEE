@@ -1,8 +1,8 @@
 use super::*;
 use crate::control_plane::PlacementPicker;
 use crate::control_plane::testing::TestClone;
-use crate::flow_control::LatticeHotSource;
 use crate::flow_control::testing::{Fate, Fates, Tracked, frame};
+use crate::flow_control::{LatticeHotSource, RoutingPolicy};
 use euhedral_hardware_utils::monitor::HardwareUtilizationParts;
 use euhedral_hardware_utils::topology::CpuInfo;
 use euhedral_hardware_utils::topology::source::{CoreKind, LogicalCpu, TopologyInput, normalize};

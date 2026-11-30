@@ -11,7 +11,8 @@
 //! the readers hold an `Arc`: the last holder of a generation to let go of it, the store or a worker's view, drops
 //! it, and the drop releases the downstreams no later generation routes to.
 
-use super::edge::{LatticeEdge, LatticeNode, Retirement};
+use super::RoutingPolicy;
+use super::edge::{Downstream, FastNode, LatticeEdge, LatticeNode, Retirement, no_downstream};
 use super::placement::{Placement, SetBeforeStart};
 use super::registry::UpstreamRegistry;
 use super::upstream_queue::{Claim, UpstreamHandle, note_routed_push};
@@ -25,6 +26,7 @@ use euhedral_data_structures::atomics::CachePadded;
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::{HotScope, LifecycleMutex};
 use euhedral_hardware_utils::util::CpuSet;
+use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
@@ -37,6 +39,55 @@ use std::thread;
 /// Picks the active downstream for a frame: an index below `state.len()` into
 /// [`RoutingState::mappings`].
 pub type RoutingFunction = Arc<dyn Fn(&dyn Frame, &RoutingState) -> usize + Send + Sync>;
+
+/// How a vertex selects an active downstream index for a frame.
+pub(crate) enum Router {
+    ByHash,
+    Socket,
+    ShardCore,
+    Custom(RoutingFunction),
+}
+
+impl Router {
+    #[inline(always)]
+    fn route(&self, frame: &dyn Frame, state: &RoutingState) -> usize {
+        match self {
+            Self::ByHash => route_by_hash(frame, state.len()),
+            Self::Socket => route_to_socket(frame, state),
+            Self::ShardCore => route_to_core(frame, state),
+            Self::Custom(route) => route(frame, state),
+        }
+    }
+}
+
+/// Routes to the origin's socket for a socket-local or tighter frame whose socket is active,
+/// otherwise by hash.
+#[inline]
+fn route_to_socket(frame: &dyn Frame, state: &RoutingState) -> usize {
+    let header = frame.header();
+    if header.routing_policy() > RoutingPolicy::Anywhere
+        && let Some(origin) = header.origin()
+        && let Some(index) = state.active_index(origin.socket)
+    {
+        return index;
+    }
+    unsigned_multiply_high(header.routing_hash(), state.len() as u64) as usize
+}
+
+/// Routes to the origin's core for a cache-local frame whose core is active, otherwise by hash.
+/// The hash is rotated so the shard's choice does not repeat the lattice's.
+#[inline]
+fn route_to_core(frame: &dyn Frame, state: &RoutingState) -> usize {
+    let header = frame.header();
+    if header.routing_policy() > RoutingPolicy::SocketLocal
+        && let Some(origin) = header.origin()
+        && let Some(index) = state.active_index(origin.core)
+    {
+        return index;
+    }
+    let rotated = header.routing_hash().rotate_left(31);
+    unsigned_multiply_high(rotated, state.len() as u64) as usize
+}
 
 /// The default routing: spreads frames over `map_size` slots by their routing hash, so frames with
 /// the same routing hash take the same slot.
@@ -68,6 +119,7 @@ struct Table {
     mappings: Vec<usize>,
     active_indexes: Vec<Option<usize>>,
     handles: Vec<Option<Arc<dyn LatticeNode>>>,
+    fast_handles: Vec<Option<FastNode>>,
 }
 
 impl Table {
@@ -76,6 +128,7 @@ impl Table {
             mappings: Vec::new(),
             active_indexes: vec![None; downstream_count],
             handles: vec![None; downstream_count],
+            fast_handles: vec![None; downstream_count],
         }
     }
 
@@ -171,7 +224,7 @@ pub struct LatticeVertex {
     edge: LatticeEdge,
     name: String,
     downstream_count: usize,
-    route: RoutingFunction,
+    router: Router,
     /// The placement policy that runs on every frame before the routing function, if this vertex has a placement.
     /// Its policy is always there: until one is set it places nothing, and `custom` is false.
     placement: Option<Arc<Placement>>,
@@ -196,9 +249,7 @@ impl LatticeVertex {
         name: impl Into<String>,
         downstream_count: usize,
     ) -> Arc<Self> {
-        Self::with_routing(registry, name, downstream_count, |frame, state| {
-            route_by_hash(frame, state.len())
-        })
+        Self::build(registry, name, downstream_count, Router::ByHash, None)
     }
 
     /// Like [`new`](Self::new), routing with `route`.
@@ -208,7 +259,13 @@ impl LatticeVertex {
         downstream_count: usize,
         route: impl Fn(&dyn Frame, &RoutingState) -> usize + Send + Sync + 'static,
     ) -> Arc<Self> {
-        Self::build(registry, name, downstream_count, route, None)
+        Self::build(
+            registry,
+            name,
+            downstream_count,
+            Router::Custom(Arc::new(route)),
+            None,
+        )
     }
 
     /// Like [`with_routing`](Self::with_routing), running `placement`'s policy on each frame before `route` sees it.
@@ -219,7 +276,13 @@ impl LatticeVertex {
         placement: Arc<Placement>,
         route: impl Fn(&dyn Frame, &RoutingState) -> usize + Send + Sync + 'static,
     ) -> Arc<Self> {
-        Self::build(registry, name, downstream_count, route, Some(placement))
+        Self::build(
+            registry,
+            name,
+            downstream_count,
+            Router::Custom(Arc::new(route)),
+            Some(placement),
+        )
     }
 
     /// Sets the placement policy of a vertex made with [`with_placement`](Self::with_placement); returns whether it has
@@ -246,11 +309,22 @@ impl LatticeVertex {
         true
     }
 
+    /// Like [`with_routing`](Self::with_routing), using a built-in concrete [`Router`].
+    pub(crate) fn with_router(
+        registry: &Arc<UpstreamRegistry>,
+        name: impl Into<String>,
+        downstream_count: usize,
+        router: Router,
+        placement: Option<Arc<Placement>>,
+    ) -> Arc<Self> {
+        Self::build(registry, name, downstream_count, router, placement)
+    }
+
     fn build(
         registry: &Arc<UpstreamRegistry>,
         name: impl Into<String>,
         downstream_count: usize,
-        route: impl Fn(&dyn Frame, &RoutingState) -> usize + Send + Sync + 'static,
+        router: Router,
         placement: Option<Arc<Placement>>,
     ) -> Arc<Self> {
         let name = name.into();
@@ -259,7 +333,7 @@ impl LatticeVertex {
             edge: LatticeEdge::for_node(registry, Arc::new(AtomicBool::new(false)), this.clone()),
             name,
             downstream_count,
-            route: Arc::new(route),
+            router,
             placement,
             custom: SetBeforeStart::new(false),
             routing,
@@ -373,8 +447,10 @@ impl LatticeVertex {
 
         let mut table = Table::empty(self.downstream_count);
         for (index, &id) in mappings.iter().enumerate() {
+            let handle = handles[id].clone().expect("validated above");
             table.active_indexes[id] = Some(index);
-            table.handles[id] = handles[id].clone();
+            table.fast_handles[id] = Some(FastNode::from_node(handle.clone()));
+            table.handles[id] = Some(handle);
         }
         table.mappings = mappings;
 
@@ -497,42 +573,208 @@ impl LatticeVertex {
         self.route_frame(frame, true)
     }
 
+    /// Picks the active downstream for `frame` in `view`, assuming the caller already checked
+    /// that this vertex is open.
+    #[inline(always)]
+    fn route_one_open<'v>(
+        &self,
+        view: &'v View<'_>,
+        frame: &mut dyn Frame,
+        place: bool,
+    ) -> Option<&'v FastNode> {
+        let state = view.get(&self.routing)?;
+        // The very first thing a routed frame meets: the placement policy, if one was set. Whether
+        // the policy placed the frame changes nothing here: the routing honours whatever origin
+        // the frame has.
+        if place
+            && *self.custom.get()
+            && let Some(placement) = &self.placement
+        {
+            placement.apply_in(view, frame);
+        }
+        if state.is_empty() {
+            return None;
+        }
+        let index = self.router.route(&*frame, state);
+        assert!(
+            index < state.len(),
+            "the routing function chose index {index} of {} active downstreams",
+            state.len()
+        );
+        let table = state.table();
+        Some(
+            table.fast_handles[table.mappings[index]]
+                .as_ref()
+                .expect("an active downstream has a handle"),
+        )
+    }
+
+    /// Picks the active downstream for `frame` in `view`, returning `None` if this vertex is
+    /// closed or has no active downstreams.
+    #[inline(always)]
+    fn route_one<'v>(
+        &self,
+        view: &'v View<'_>,
+        frame: &mut dyn Frame,
+        place: bool,
+    ) -> Option<&'v FastNode> {
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        self.route_one_open(view, frame, place)
+    }
+
+    /// Routes `frame` through an already-borrowed `view` of the shared registry, unrolling the
+    /// standard two-vertex control plane (`global -> shard -> edge -> cache/receiver`) without
+    /// recursion.
+    #[inline(always)]
+    pub(crate) fn push_in_view(&self, view: &View<'_>, frame: Box<dyn Frame>) {
+        Self::dispatch_second_vertex(view, self, frame);
+    }
+
+    /// Second unrolled hop (`shard -> edge -> cache/receiver`), falling back to an iterative loop
+    /// only for graphs deeper than two vertices.
+    #[inline(always)]
+    fn dispatch_second_vertex<'v>(
+        view: &'v View<'_>,
+        shard: &'v LatticeVertex,
+        mut frame: Box<dyn Frame>,
+    ) {
+        let Some(second) = shard.route_one(view, &mut *frame, true) else {
+            frame.do_finally_with_error(unroutable());
+            return;
+        };
+        match second {
+            FastNode::Edge(edge) => Self::deliver_via_edge(view, edge, frame),
+            FastNode::Cache(cache) => cache.push_direct(frame),
+            FastNode::Custom(node) => node.push(frame),
+            FastNode::Vertex(next) => Self::push_in_view_loop(view, next, frame),
+        }
+    }
+
+    /// Delivers `frame` through a leaf `LatticeEdge` directly to its `Cache`, `Receiver`, or
+    /// `CustomNode`, falling back to the iterative loop for chained edges or deeper vertices.
+    #[inline(always)]
+    fn deliver_via_edge<'v>(view: &'v View<'_>, edge: &'v LatticeEdge, frame: Box<dyn Frame>) {
+        match edge.live_downstream() {
+            Some(Downstream::Cache(cache)) => cache.push_direct(frame),
+            Some(Downstream::Receiver(receiver)) => receiver.push(frame),
+            Some(Downstream::CustomNode(node)) => node.push(frame),
+            Some(Downstream::Vertex(vertex)) => Self::push_in_view_loop(view, vertex, frame),
+            Some(Downstream::Edge(next)) => Self::push_edge_in_view_loop(view, next, frame),
+            None => frame.do_finally_with_error(no_downstream()),
+        }
+    }
+
+    /// Iterative traversal for graphs deeper than the unrolled two-vertex fast path.
+    #[cold]
+    #[inline(never)]
+    fn push_in_view_loop<'v>(
+        view: &'v View<'_>,
+        mut vertex: &'v LatticeVertex,
+        mut frame: Box<dyn Frame>,
+    ) {
+        loop {
+            let Some(next) = vertex.route_one(view, &mut *frame, true) else {
+                frame.do_finally_with_error(unroutable());
+                return;
+            };
+            match next {
+                FastNode::Vertex(v) => vertex = v,
+                FastNode::Edge(e) => {
+                    let mut edge: &'v LatticeEdge = e;
+                    loop {
+                        match edge.live_downstream() {
+                            Some(Downstream::Vertex(v)) => {
+                                vertex = v;
+                                break;
+                            }
+                            Some(Downstream::Edge(next_edge)) => edge = next_edge,
+                            Some(Downstream::Cache(cache)) => {
+                                cache.push_direct(frame);
+                                return;
+                            }
+                            Some(Downstream::Receiver(receiver)) => {
+                                receiver.push(frame);
+                                return;
+                            }
+                            Some(Downstream::CustomNode(node)) => {
+                                node.push(frame);
+                                return;
+                            }
+                            None => {
+                                frame.do_finally_with_error(no_downstream());
+                                return;
+                            }
+                        }
+                    }
+                }
+                FastNode::Cache(cache) => {
+                    cache.push_direct(frame);
+                    return;
+                }
+                FastNode::Custom(node) => {
+                    node.push(frame);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Iterative traversal starting from a chained `LatticeEdge`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn push_edge_in_view_loop<'v>(
+        view: &'v View<'_>,
+        mut edge: &'v LatticeEdge,
+        frame: Box<dyn Frame>,
+    ) {
+        loop {
+            match edge.live_downstream() {
+                Some(Downstream::Edge(next)) => edge = next,
+                Some(Downstream::Vertex(vertex)) => {
+                    Self::push_in_view_loop(view, vertex, frame);
+                    return;
+                }
+                Some(Downstream::Cache(cache)) => {
+                    cache.push_direct(frame);
+                    return;
+                }
+                Some(Downstream::Receiver(receiver)) => {
+                    receiver.push(frame);
+                    return;
+                }
+                Some(Downstream::CustomNode(node)) => {
+                    node.push(frame);
+                    return;
+                }
+                None => {
+                    frame.do_finally_with_error(no_downstream());
+                    return;
+                }
+            }
+        }
+    }
+
     /// Routes `frame`, running the placement policy first if `place` and the vertex has a policy set. A frame the policy has
     /// placed already (an interceptor's pull did) is routed with `place` false.
-    fn route_frame(&self, frame: Box<dyn Frame>, place: bool) -> Result<(), Box<dyn Frame>> {
+    fn route_frame(&self, mut frame: Box<dyn Frame>, place: bool) -> Result<(), Box<dyn Frame>> {
         let _hot = HotScope::enter();
-        // The frame moves into the closure, and comes back out if the vertex is closed or nothing is active.
-        let mut slot = Some(frame);
-        let routed = self.with_route(|view, state| {
-            let mut frame = slot.take().expect("routed once");
-            // The very first thing a routed frame meets: the placement policy, if one was set. Whether the policy placed
-            // the frame changes nothing here: the routing honours whatever origin the frame has.
-            if place
-                && *self.custom.get()
-                && let Some(placement) = &self.placement
-            {
-                placement.apply_in(view, &mut *frame);
-            }
-            if state.is_empty() {
-                return Err(frame);
-            }
-            let index = (self.route)(&*frame, state);
-            assert!(
-                index < state.len(),
-                "the routing function chose index {index} of {} active downstreams",
-                state.len()
-            );
-            let table = state.table();
-            let downstream = table.handles[table.mappings[index]]
-                .as_ref()
-                .expect("an active downstream has a handle");
-            downstream.push(frame);
-            Ok(())
-        });
-        match routed {
-            Some(result) => result,
-            None => Err(slot.take().expect("the closure did not run")),
+        if self.closed.load(Ordering::Acquire) {
+            return Err(frame);
         }
+        self.edge.registry().with_view(move |view| {
+            let Some(first) = self.route_one_open(view, &mut *frame, place) else {
+                return Err(frame);
+            };
+            match first {
+                FastNode::Vertex(shard) => shard.push_in_view(view, frame),
+                FastNode::Edge(edge) => edge.push_in_view(view, frame),
+                FastNode::Cache(cache) => cache.push_direct(frame),
+                FastNode::Custom(node) => node.push(frame),
+            }
+            Ok(())
+        })
     }
 
     /// Wraps `source` in an [`UpstreamInterceptor`] that feeds this vertex, and adds it to the
@@ -641,6 +883,13 @@ impl LatticeNode for LatticeVertex {
             }
         };
         self.run_retirement(action);
+    }
+
+    #[doc(hidden)]
+    fn fast_node_erased(&self) -> Option<Box<dyn Any>> {
+        self.this
+            .upgrade()
+            .map(|vertex| Box::new(vertex) as Box<dyn Any>)
     }
 }
 

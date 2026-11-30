@@ -3,8 +3,8 @@ use super::countdown::Countdown;
 use super::shard::{ControlPlaneShard, RebalanceTimedOut, nodes};
 use crate::config::LatticeConfig;
 use crate::flow_control::{
-    LatticeEdge, LatticeNode, LatticeVertex, Placement, RoutingPolicy, RoutingState,
-    UpstreamInterceptor, UpstreamRegistry, route_by_hash,
+    LatticeEdge, LatticeNode, LatticeVertex, Placement, Router, UpstreamInterceptor,
+    UpstreamRegistry,
 };
 use crate::frames::Frame;
 use crate::generics::LatticeSource;
@@ -341,12 +341,12 @@ impl ControlPlaneLattice {
             })
             .collect();
         let placement = Placement::new(&registry);
-        let controller = LatticeVertex::with_placement(
+        let controller = LatticeVertex::with_router(
             &registry,
             format!("{name}-GlobalDistributor"),
             sockets,
-            placement.clone(),
-            route_to_socket,
+            Router::Socket,
+            Some(placement.clone()),
         );
         let lattice = Arc::new_cyclic(|this| Self {
             pool: TaskPool::new(&name, sockets),
@@ -866,19 +866,6 @@ fn run_once(task: &LifecycleMutex<Option<impl FnOnce()>>) {
     if let Some(task) = task.lock().take() {
         task();
     }
-}
-
-/// Routes to the origin's socket for a socket-local or tighter frame whose socket is active,
-/// otherwise by hash.
-fn route_to_socket(frame: &dyn Frame, state: &RoutingState) -> usize {
-    let header = frame.header();
-    if header.routing_policy() > RoutingPolicy::Anywhere
-        && let Some(origin) = header.origin()
-        && let Some(index) = state.active_index(origin.socket)
-    {
-        return index;
-    }
-    route_by_hash(frame, state.len())
 }
 
 fn socket_topology(
