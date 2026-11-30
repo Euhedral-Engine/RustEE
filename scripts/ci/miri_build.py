@@ -3,8 +3,8 @@
 
 A shard command is `cargo miri test <selection> [-- <test filters>]`. Its build depends on the selection only (the
 packages, features and test targets), so shards that select the same build share one `cargo miri test --no-run
-<selection>`. The `miri-build` job runs these commands once and hands its target directory and Miri sysroot to every
-shard, which then only runs tests.
+<selection>`. The `miri-build` job runs these commands once and hands its target directory, Miri sysroot, and Cargo
+registry to every shard, which then only runs tests offline.
 
 Usage:
   miri_build.py --matrix JSON    the commands of the matrix `affected.py` published (`{"include": [{"commands": ...}]}`)

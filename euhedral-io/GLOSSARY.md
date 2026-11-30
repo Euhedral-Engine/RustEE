@@ -5,10 +5,11 @@ contract of an operation. What a user calls (`AsyncIo`, continuations) and how a
 the [top-level glossary](../GLOSSARY.md). Paths are relative to this crate. Entries run from the portable
 layer down to the platform engines.
 
-**engine** ([`uring`](src/uring.rs), [`win`](src/win/mod.rs)): the platform part of `AsyncIo`. An engine
+**engine, `IoBackend`** ([`lib.rs`](src/lib.rs), [`uring`](src/uring.rs), [`positional`](src/positional.rs), [`win`](src/win/mod.rs)): the platform part of `AsyncIo`. An engine
 only starts operations and finds their ends; the public API, the buffers, the continuations and the
-`LatticeSource` behaviour are portable and live in `src/lib.rs`. io_uring on Linux and Android; IoRing and
-completion ports on Windows; none on macOS yet, where the crate is empty.
+`LatticeSource` behavior are portable and live in `src/lib.rs`. `AsyncIo::backend()` returns an
+`IoBackend` (`IoUring` or `Positional` on Linux and Android; `IoRing` or `Iocp` on Windows) on every
+platform where `AsyncIo` builds; macOS has no engine yet, where the crate is empty.
 
 **pieces**: a read or a send is cut into pieces of at most the size the caller sets (`AsyncIoOptions::read_piece`,
 `send_piece`, or `ReadOptions::piece` for one read; 256 KiB by default), each piece's completion submitting the

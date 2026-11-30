@@ -47,6 +47,7 @@ use euhedral_core::generics::{
 };
 use euhedral_data_structures::queues::{Consumer, Producer, Single, SpscQueue};
 use euhedral_data_structures::sync::HotScope;
+use euhedral_hashing::hasher_api::mix_with_zero_check;
 
 /// Locks a mutex for the engines' remaining shared tables, taking the state of a lock a panic poisoned.
 /// A macro, so that it names no lock type; the fields it locks carry their `HOT-FIX` tags.
@@ -68,8 +69,6 @@ mod linux;
 mod positional;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod uring;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-pub use linux::IoBackend;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use linux::Platform;
 #[cfg(test)]
@@ -384,6 +383,67 @@ impl Default for OpenSpec {
     }
 }
 
+/// The engine an [`AsyncIo`] runs on (see [`AsyncIo::backend`]).
+///
+/// Defined on every platform where `AsyncIo` builds so portable callers can inspect or log the
+/// active backend without platform `cfg` guards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum IoBackend {
+    /// Linux and Android io_uring: the kernel performs the I/O operations.
+    IoUring = 0,
+    /// Linux and Android positional fallback (`pread`, `pwrite`, ...) executed by the reap frame
+    /// on a worker: used where the system refuses io_uring (for example, a container's default
+    /// seccomp profile, `kernel.io_uring_disabled`, or gVisor), or when
+    /// [`AsyncIoOptions::positional_io`] requests it.
+    Positional = 1,
+    /// Windows I/O completion ports for all file and socket operations (with open, rename, and
+    /// file length on the OS thread pool): used when the OS lacks a kernel IoRing for file reads
+    /// and writes, or when [`AsyncIoOptions::windows_ioring`] is `false`.
+    Iocp = 2,
+    /// Windows kernel IoRing for file reads and writes (Windows 11 22H2 and later, not emulated in
+    /// user mode), paired with an I/O completion port for sockets and the OS thread pool for open,
+    /// rename, and file length.
+    IoRing = 3,
+}
+
+impl IoBackend {
+    /// The explicit `u8` discriminant of this backend.
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Decodes a backend from its explicit `u8` discriminant, or `None` if `value` does not name
+    /// a known backend.
+    pub const fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::IoUring),
+            1 => Some(Self::Positional),
+            2 => Some(Self::Iocp),
+            3 => Some(Self::IoRing),
+            _ => None,
+        }
+    }
+}
+
+impl From<IoBackend> for u8 {
+    fn from(backend: IoBackend) -> Self {
+        backend.as_u8()
+    }
+}
+
+impl fmt::Display for IoBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::IoUring => "io_uring",
+            Self::Positional => "positional",
+            Self::Iocp => "iocp",
+            Self::IoRing => "ioring",
+        };
+        f.write_str(name)
+    }
+}
+
 /// How [`AsyncIo::open_with_options`] chooses its engine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AsyncIoOptions {
@@ -694,7 +754,7 @@ pub(crate) fn conclude(
         Ok(frame) => frame,
         Err(_) => {
             LOST.with(|lost| lost.set(lost.get() + 1));
-            Box::new(Lost(FrameHeader::new(KEY_ID)))
+            Box::new(Lost(FrameHeader::new(0)))
         }
     }
 }
@@ -796,6 +856,9 @@ pub(crate) trait Engine: Send + Sync {
     /// says the caller can take more; once `offer` returns `false` (it kept the frame), the engine
     /// stops without reaping anything else.
     fn poll(&self, room: &mut dyn FnMut() -> bool, offer: &mut dyn FnMut(Box<dyn Frame>) -> bool);
+
+    /// The backend this engine runs on.
+    fn backend(&self) -> IoBackend;
 }
 
 #[cfg(windows)]
@@ -806,11 +869,12 @@ type Platform = win::Engine;
 /// source.
 ///
 /// The engine is io_uring on Linux and Android, or, where the system refuses io_uring (or
-/// [`AsyncIoOptions::positional_io`] asks for it), positional calls made by the reap frame (see
-/// [`backend`](AsyncIo::backend)). On Windows it is IoRing for file reads and writes
-/// where the OS has a kernel ring, and I/O completion ports for everything else (sockets, accept,
-/// connect, and files without a ring); open and rename run on the OS thread pool, the one place
-/// this crate uses threads it did not create, and post their result to the completion port. Every
+/// [`AsyncIoOptions::positional_io`] asks for it), positional calls made by the reap frame. On
+/// Windows it is IoRing for file reads and writes where the OS has a kernel ring, and I/O
+/// completion ports for everything else (sockets, accept, connect, and files without a ring); open
+/// and rename run on the OS thread pool, the one place this crate uses threads it did not create,
+/// and post their result to the completion port. [`backend`](AsyncIo::backend) reports which
+/// [`IoBackend`] was selected on every platform. Every
 /// submitting worker has its own submission queue where the engine has queues (it is the queue's
 /// only submitter); completions are reaped by the lattice's polls, one poll at a time. A read or
 /// write is complete when all its bytes moved (a short one is resubmitted for the rest by the poll
@@ -1189,25 +1253,23 @@ impl Front {
     }
 }
 
-/// The id hash of the key frame. The routing hash of each push is this mixed with the push's own seed, which spreads
-/// the pushes over the workers.
-const KEY_ID: u64 = 0x9e37_79b9_7f4a_7c15;
-
 /// The key frame of an [`AsyncIo`]: its `execute` reaps. Pushed by `request` while operations are in
-/// flight, and home again once it has run.
+/// flight, and home again once it has run. Its id hash and starting routing seed derive from the
+/// source's address so distinct sources spread independently across workers.
 struct ReapFrame {
     header: FrameHeader,
     io: std::sync::Weak<AsyncIo>,
-    /// Counts the pushes, so that each is routed by a hash of its own.
+    /// Per-source push counter seeded from the source's id hash so each push routes independently.
     seed: u64,
 }
 
 impl ReapFrame {
     fn new(io: std::sync::Weak<AsyncIo>) -> Box<Self> {
+        let id = mix_with_zero_check(io.as_ptr().cast::<()>().addr() as u64);
         Box::new(Self {
-            header: FrameHeader::new(KEY_ID),
+            header: FrameHeader::new(id),
             io,
-            seed: 0,
+            seed: id,
         })
     }
 
@@ -1266,6 +1328,7 @@ impl Drop for ReapFrame {
 impl fmt::Debug for AsyncIo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AsyncIo")
+            .field("backend", &self.backend())
             .field("pending", &self.pending())
             .finish_non_exhaustive()
     }
@@ -1847,6 +1910,21 @@ impl AsyncIo {
     pub fn pending(&self) -> usize {
         self.front.pending()
     }
+
+    /// The backend this `AsyncIo` runs on.
+    ///
+    /// On Linux and Android this is [`IoBackend::IoUring`] or [`IoBackend::Positional`]; on
+    /// Windows it is [`IoBackend::IoRing`] when kernel IoRing is active for file reads and writes,
+    /// or [`IoBackend::Iocp`] when completion ports serve all operations.
+    pub fn backend(&self) -> IoBackend {
+        self.engine.backend()
+    }
+
+    /// The per-source id hash assigned to this source's reap frame.
+    #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+    pub(crate) fn key_id(&self) -> u64 {
+        mix_with_zero_check(std::ptr::from_ref(self).cast::<()>().addr() as u64)
+    }
 }
 
 impl LatticeSource for AsyncIo {
@@ -1909,7 +1987,7 @@ mod tests {
     use euhedral_core::frames::{Failure, Frame, FrameError, FrameHeader};
     use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 
-    use super::{Buf, Engine, Front, OpId, Request, Then};
+    use super::{AsyncIo, Buf, Engine, Front, IoBackend, OpId, Request, Then};
 
     #[derive(Default)]
     struct Record {
@@ -2065,6 +2143,10 @@ mod tests {
                     break;
                 }
             }
+        }
+
+        fn backend(&self) -> IoBackend {
+            IoBackend::IoUring
         }
     }
 
@@ -2350,5 +2432,138 @@ mod tests {
         );
         assert!(record.executed().is_empty());
         assert!(record.failed().is_empty());
+    }
+
+    #[test]
+    fn io_backend_discriminants_round_trip_and_reject_unknown_values() {
+        let cases = [
+            (IoBackend::IoUring, 0u8),
+            (IoBackend::Positional, 1u8),
+            (IoBackend::Iocp, 2u8),
+            (IoBackend::IoRing, 3u8),
+        ];
+        for (backend, expected) in cases {
+            assert_eq!(backend as u8, expected);
+            assert_eq!(backend.as_u8(), expected);
+            assert_eq!(u8::from(backend), expected);
+            assert_eq!(IoBackend::from_u8(expected), Some(backend));
+        }
+        for unknown in 4..=u8::MAX {
+            assert_eq!(IoBackend::from_u8(unknown), None, "unknown code {unknown}");
+        }
+    }
+
+    #[test]
+    fn io_backend_display_names_all_variants() {
+        assert_eq!(IoBackend::IoUring.to_string(), "io_uring");
+        assert_eq!(IoBackend::Positional.to_string(), "positional");
+        assert_eq!(IoBackend::Iocp.to_string(), "iocp");
+        assert_eq!(IoBackend::IoRing.to_string(), "ioring");
+    }
+
+    #[test]
+    fn async_io_backend_is_callable_without_platform_cfg() {
+        let io = AsyncIo::open().unwrap();
+        let backend = io.backend();
+        assert_eq!(IoBackend::from_u8(backend.as_u8()), Some(backend));
+        assert!(!backend.to_string().is_empty());
+    }
+
+    #[test]
+    fn two_async_io_sources_spread_reap_frame_routing_hashes() {
+        const PUSHES: usize = 8;
+
+        #[derive(Default)]
+        struct Capture {
+            frames: Mutex<Vec<Box<dyn Frame>>>,
+        }
+
+        impl LatticeTerminal for Capture {
+            fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
+        }
+
+        impl LatticeReceiver for Capture {
+            fn push(&self, frame: Box<dyn Frame>) {
+                self.frames.lock().unwrap().push(frame);
+            }
+
+            fn on_complete(&self) {}
+
+            fn on_error(&self, _error: Failure) {}
+        }
+
+        let options = super::AsyncIoOptions {
+            positional_io: true,
+            windows_ioring: false,
+            ..super::AsyncIoOptions::default()
+        };
+        let a = super::AsyncIo::open_with_options(options).unwrap();
+        let b = super::AsyncIo::open_with_options(options).unwrap();
+        let cap_a = Arc::new(Capture::default());
+        let cap_b = Arc::new(Capture::default());
+        a.clone().add_downstream(cap_a.clone());
+        b.clone().add_downstream(cap_b.clone());
+
+        a.unreaped.store(1, Ordering::Release);
+        b.unreaped.store(1, Ordering::Release);
+
+        let mut seq_a = Vec::with_capacity(PUSHES);
+        let mut seq_b = Vec::with_capacity(PUSHES);
+        let mut id_a = None;
+        let mut id_b = None;
+
+        for _ in 0..PUSHES {
+            a.request(1);
+            b.request(1);
+            let mut frames_a = std::mem::take(&mut *cap_a.frames.lock().unwrap());
+            let mut frames_b = std::mem::take(&mut *cap_b.frames.lock().unwrap());
+            assert_eq!(frames_a.len(), 1);
+            assert_eq!(frames_b.len(), 1);
+            let fa = frames_a.remove(0);
+            let fb = frames_b.remove(0);
+
+            assert!(!fa.header().is_ordered(), "reap frame must be unordered");
+            assert!(!fb.header().is_ordered(), "reap frame must be unordered");
+            if let Some(expected) = id_a {
+                assert_eq!(fa.header().id_hash(), expected);
+            } else {
+                id_a = Some(fa.header().id_hash());
+            }
+            if let Some(expected) = id_b {
+                assert_eq!(fb.header().id_hash(), expected);
+            } else {
+                id_b = Some(fb.header().id_hash());
+            }
+            seq_a.push(fa.header().routing_hash());
+            seq_b.push(fb.header().routing_hash());
+
+            // Recycling homes the key frame without executing a reap or entering pacing back-off.
+            fa.do_finally();
+            fb.do_finally();
+        }
+
+        a.unreaped.store(0, Ordering::Release);
+        b.unreaped.store(0, Ordering::Release);
+
+        assert_ne!(
+            id_a.unwrap(),
+            id_b.unwrap(),
+            "distinct AsyncIo sources must not share a key-frame id hash"
+        );
+        for k in 0..PUSHES {
+            assert_ne!(
+                seq_a[k], seq_b[k],
+                "two AsyncIo sources collided on push {k}"
+            );
+        }
+        for k in 1..PUSHES {
+            assert_ne!(seq_a[k - 1], seq_a[k], "source A must advance routing hash");
+            assert_ne!(seq_b[k - 1], seq_b[k], "source B must advance routing hash");
+        }
+        let first_xor = seq_a[0] ^ seq_b[0];
+        assert!(
+            (1..PUSHES).any(|k| (seq_a[k] ^ seq_b[k]) != first_xor),
+            "routing hashes across AsyncIo sources must not differ only by a constant XOR"
+        );
     }
 }

@@ -25,13 +25,18 @@ and keeps no values: each retirement names the `RetireCell` its callback fills, 
 The driver stream is destroyed, after its work, with the last handle.
 
 **retirement queue** ([`retire`](src/retire.rs), [`cuda::retire`](src/cuda/retire.rs)): each stream owns
-one unbounded lock-free MPSC queue. The driver's callback (`cuStreamAddCallback`, which reports the status
-of the work before it exactly once, even after a device fault) only pushes that status onto it: no driver
-call, no lock, no free, and no allocation while fewer than `UNPOLLED_RETIREMENTS` (252) statuses wait
-unpolled. A retirement's number is not sent: a stream's callbacks run in the order they were enqueued, so
-the n-th status that arrives belongs to the n-th retirement armed. `poll_retired` drains the queue and
-dispatches. If the device is poisoned, it reports the retirements still outstanding with
-`POISONED_STATUS`; a status that arrives with no retirement armed poisons the device with `Invalid`.
+one unbounded lock-free MPSC queue. Under the retirement device-error contract, every armed retirement (both owned
+stream retirements queued here and shared-lane `RetireCell` retirements) delivers **exactly one** callback or
+completion carrying `0` on success or the non-zero device error status on a stream or context fault rather than hanging
+unanswered (both CUDA and `fake` uphold this). The CUDA backend deliberately uses `cuStreamAddCallback` rather than
+`cuLaunchHostFunc`: `cuLaunchHostFunc` carries no `CUresult` status and is not called when a CUDA context enters an
+error state, so replacing `cuStreamAddCallback` with `cuLaunchHostFunc` without an explicit fault-sweep mechanism that
+answers every armed retirement on context error would violate the contract and hang callers. The callback only pushes
+that status onto the queue (or stores it in the armed `RetireCell`): no driver call, no lock, no free, and no
+allocation while fewer than `UNPOLLED_RETIREMENTS` (252) statuses wait unpolled. A retirement's number is not sent: a
+stream's callbacks run in the order they were enqueued, so the n-th status that arrives belongs to the n-th retirement
+armed. `poll_retired` drains the queue and dispatches. If the device is poisoned, it reports the retirements still
+outstanding with `POISONED_STATUS`; a status that arrives with no retirement armed poisons the device with `Invalid`.
 
 **kept values** ([`Enqueue::keep`](src/api.rs), [`kept`](src/kept.rs)): values a submitter holds until a
 retirement is confirmed, so the host buffers a copy reads stay live. The submitter owns them in a
@@ -55,7 +60,7 @@ parameters; the fingerprint is 128 bits of it. A changed shape is `GpuError::Sha
 **shadow stream** ([`CudaSequence`](src/cuda/graph.rs)): the stream a recording captures a stream's work
 on, so the real stream is never in capture mode and a failed capture never disturbs the work.
 
-**shared graph cache, instance, graph hold** ([`SharedGraphCache`](src/graph_cache.rs), [`instances`](src/instances.rs), [`GraphHold`](src/hold.rs)): the graph cache of shared lanes. A recorded graph is used by one thread at a time, so a key that several workers run at once has several instances, in a fixed table of slots whose one atomic word says empty, free or busy: a worker takes a free instance of its key by one compare-and-set, and one that finds none records an instance of its own (it never waits). The instance goes back once the replay is enqueued; the recording's host buffers go to the caller's `GraphHold`, which the stage drops in `Stage::retired`, after the device work ended. Capacity counts instances, and a full table evicts the least recently used free one; a key is recorded on its second sighting. `set_replay_as_recorded` (off by default) makes a hit replay the instance as it is, with no pass of the body: the caller promises the key covers every argument and shape and that the body does nothing outside its enqueues; debug builds still run a comparing pass and panic on a violation they can see.
+**shared graph cache, instance, graph hold** ([`SharedGraphCache`](src/graph_cache.rs), [`instances`](src/instances.rs), [`GraphHold`](src/hold.rs)): the graph cache of shared lanes. A recorded graph is used by one thread at a time, so a key that several workers run at once has several instances, in a fixed table of slots whose one atomic word says empty, free or busy: a worker takes a free instance of its key by one compare-and-set, and one that finds none records an instance of its own (it never waits). The instance goes back once the replay is enqueued; the recording's host buffers go to the caller's `GraphHold`, which the stage drops in `Stage::retired`, after the device work ended. Capacity counts instances, and a full table evicts the least recently used free one; a key is recorded on its second sighting. A key whose recordings fail `MAX_FAILED_RECORDINGS` times in a row, or whose body asks for a library stream, is marked unrecordable in a fixed lock-free table whose cleared and expired slots are reused; entries age out after `failed_age_out_uses` completed uses of the cache (`DEFAULT_FAILED_AGE_OUT_USES` by default, configured via `SharedGraphCache::with_capacity_and_age_out`), counted in `GraphStats::aged_out_unrecordable`, so an unrecordable key receives a fresh set of recording attempts once aged out. `set_replay_as_recorded` (off by default) makes a hit replay the instance as it is, with no pass of the body: the caller promises the key covers every argument and shape and that the body does nothing outside its enqueues; debug builds still run a comparing pass and panic on a violation they can see.
 
 **private stream, fork** ([`cuda::stream`](src/cuda/stream.rs), [`handles`](src/handles.rs)): a replay on a shared CUDA lane never launches on the lane: with several threads submitting to one stream a `cuGraphLaunch` can overtake the `cuStreamWaitEvent` its own thread issued just before it (driver 615.71.09, CUDA 13.4). The worker takes a stream of its own from the lane's lock-free stock, forks it from the lane (an event recorded on the lane, awaited by the private stream), makes the cross-lane waits and the launch there, and joins the lane back (an event recorded on the private stream, awaited by the lane); the marker follows the join. The same streams are the shadow streams a recording captures on.
 

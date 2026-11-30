@@ -3,6 +3,105 @@
 Changes to the lattice's execution model, newest first. Each entry says what changed, why, how to use it, its exact
 semantics and the tests that pin it.
 
+## Miri shards transfer the Cargo registry from `miri-build` and run offline (build) (2026-11-29)
+
+**What.** Both `.github/workflows/ci.yml` and `.gitea/workflows/ci.yml` now pin `CARGO_HOME` to `$HOME/.cargo` after installing the nightly Miri toolchain in `miri-build` and `miri`, pack `$HOME/.cargo/registry/index` (and `$HOME/.cargo/registry/cache` when present) into `miri-build.tar.zst` alongside `target/miri` and `$HOME/.cache/miri`, unpack with `--no-same-owner`, and run every Miri shard's `Miri` step with `CARGO_NET_OFFLINE: "true"`. Updated `scripts/ci/miri_build.py`'s module docstring to match.
+
+**Why.** Each Miri shard previously ran with an empty Cargo registry on ephemeral runners and without `CARGO_NET_OFFLINE=true`, repeating crates.io index updates and crate downloads on every shard even though `miri-build` had already fetched and compiled the dependencies. On Gitea, the container image sets `CARGO_HOME=/cache/cargo` on a shared repository cache volume, so unpacking a shared archive into `/cache/cargo` across parallel shards would race with other shards and concurrent jobs; scoping Miri's `CARGO_HOME` to the job-private `$HOME/.cargo` after toolchain installation isolates both packing and unpacking while keeping GitHub's `rust-cache` path unchanged.
+
+**How to use.** Nothing to do. `miri-build` fetches dependencies once and hands its registry cache to every `miri` shard in the `miri-build` artifact; shards fail closed if any command attempts network access or if the unpacked registry index is missing.
+
+**Semantics.**
+- `Install the pinned nightly toolchain with Miri` installs the nightly toolchain into the runner's `RUSTUP_HOME`, then exports `CARGO_HOME=$HOME/.cargo` to `GITHUB_ENV` for later steps.
+- `Pack the target directory, sysroot, and Cargo registry` verifies absolute `GITHUB_WORKSPACE` and `HOME`, requires `CARGO_HOME == $HOME/.cargo` and `$HOME/.cargo/registry/index`, and includes `$HOME/.cargo/registry/cache` only when present (so a build selecting only crates with no crates.io dependencies still succeeds). Cargo unpacks crate sources locally from `registry/cache` with deterministic timestamps without rebuilding dependencies.
+- `Unpack the target directory, sysroot, and Cargo registry` requires `CARGO_HOME == $HOME/.cargo` before extraction, unpacks with `--no-same-owner` without `-P`/`--absolute-names`, verifies `built-from-commit` equals `HEAD`, and verifies `$HOME/.cargo/registry/index` exists after extraction.
+- The `Miri` step sets `CARGO_NET_OFFLINE: "true"`, failing closed if any shard attempts to contact crates.io.
+
+**Tests.** `scripts/ci/test_workflow_twins.py` (`Twins`): `test_miri_shards_transfer_the_cargo_registry_and_run_offline` and `test_miri_offline_registry_rejects_weakened_isolation_and_offline_enforcement` pin the private `CARGO_HOME` export, pack/unpack guards, tar flags, and `CARGO_NET_OFFLINE: "true"` enforcement on both workflows (both tests fail on the previous workflows).
+
+## Spread key-frame routing hashes per source (`euhedral-graph`, `euhedral-io`, `euhedral-memory`) (2026-11-30)
+
+**What.** `Completions`'s `PollFrame` (`euhedral-graph/src/completions.rs`), `IdleWatch`'s `DetachFrame` (`euhedral-graph/src/lake.rs`), and `AsyncIo`'s `ReapFrame` (`euhedral-io/src/lib.rs`) now derive their key-frame id hash and starting routing seed from the source's address via `euhedral_hashing::hasher_api::mix_with_zero_check`, replacing the fixed `0x9e37_79b9_7f4a_7c15` id and zero seed. `Moves`'s `PumpFrame` (`euhedral-memory/src/tiers.rs`) now also initializes its starting routing seed from its per-source id hash (and reads the mover's address via strict provenance `.addr()`). `euhedral-graph` and `euhedral-io` now depend directly on `euhedral-hashing` (with regenerated `BUILD.bazel` files).
+
+**Why.** `Completions`, `IdleWatch`, and `AsyncIo` previously shared one fixed id hash and a seed counting `1, 2, 3, ...`, so distinct live sources produced identical routing-hash sequences and collided on the same worker in lockstep. Even with a per-source id hash, starting the seed at `0` left `routing_hash_A(k) ^ routing_hash_B(k)` constant across pushes, so pairs whose id hashes agreed in their upper bits still collided in lockstep on power-of-two worker counts (and half of all pairs shared the same SMT lane). Seeding each key frame's push counter from its mixed source address makes every push of every source route independently.
+
+**How to use.** No API changes. Key frames remain unordered control frames (`RoutingPolicy::Anywhere`) pushed only from `request` so any idle worker can run or steal them.
+
+**Semantics.**
+- Each live `Completions`, `IdleWatch`, `AsyncIo`, and `Moves` instance assigns its key frame a non-zero `id_hash = mix_with_zero_check(addr)` derived from its `Arc` allocation address and starts its per-push `seed` at that `id_hash`.
+- Each `arm()` increments `seed` (wrapping) and calls `FrameHeader::randomize_hash(seed)`, keeping the frame unordered (`routing_hash != id_hash`), advancing its routing hash on every consecutive push, and producing independent routing-hash sequences across distinct live sources without constant-XOR lockstep.
+- `Lost` placeholder frames created when an `AsyncIo` continuation panics (dropped immediately during `reap`, never routed) now use `FrameHeader::new(0)` instead of sharing a key-frame constant.
+
+**Tests.** Deterministic unit tests (all four fail on the previous code):
+- `euhedral-graph`: `completions::tests::two_completions_sources_spread_poll_frame_routing_hashes` and `lake::tests::two_idle_watches_spread_detach_frame_routing_hashes`
+- `euhedral-io`: `tests::two_async_io_sources_spread_reap_frame_routing_hashes`
+- `euhedral-memory`: `tiers::two_moves_sources_spread_pump_frame_routing_hashes`
+
+## Portable `IoBackend` and `AsyncIo::backend()` on all platforms (`euhedral-io`) (2026-11-30)
+
+**What.** Moved `IoBackend` and `AsyncIo::backend()` out of the Linux/Android-only module into `euhedral-io/src/lib.rs` so both exist on every platform where `AsyncIo` builds. Extended `IoBackend` (`#[repr(u8)]`) with explicit discriminants for all four backends (`IoUring = 0`, `Positional = 1`, `Iocp = 2`, `IoRing = 3`), added `IoBackend::as_u8`, `IoBackend::from_u8`, `From<IoBackend> for u8`, and `Display`, and added `Engine::backend(&self) -> IoBackend` across `Uring`, `Positional`, `linux::Platform`, and `win::Engine`.
+
+**Why.** `IoBackend` and `AsyncIo::backend()` were previously gated behind Linux/Android `cfg`, forcing portable callers that log or inspect the active backend to add platform `cfg` guards at every call site and leaving Windows unable to report whether `AsyncIo` chose kernel IoRing or I/O completion ports.
+
+**How to use.** Call `io.backend()` on any platform where `AsyncIo` builds without platform `cfg` guards, match on `IoBackend::{IoUring, Positional, Iocp, IoRing}`, format it with `Display` (`"io_uring"`, `"positional"`, `"iocp"`, `"ioring"`), or encode and decode its `u8` discriminant with `as_u8()` / `u8::from(...)` and `IoBackend::from_u8(...)`.
+
+**Semantics.**
+- `IoBackend` has fixed `#[repr(u8)]` discriminants: `IoUring = 0`, `Positional = 1`, `Iocp = 2`, `IoRing = 3`. `IoBackend::from_u8` round-trips every defined variant and returns `None` for any value `>= 4`.
+- On Linux and Android, `AsyncIo::backend()` returns `IoBackend::IoUring` or `IoBackend::Positional` as before.
+- On Windows, `AsyncIo::backend()` returns `IoBackend::IoRing` when `AsyncIoOptions::windows_ioring` is enabled and the OS provides a non-emulated version 3+ kernel IoRing supporting file reads and writes, and `IoBackend::Iocp` otherwise.
+- `AsyncIo`'s `Debug` representation also includes the active `backend` field.
+
+**Tests.** `euhedral-io` unit tests (`lib.rs`, `tests`): `io_backend_discriminants_round_trip_and_reject_unknown_values`, `io_backend_display_names_all_variants`, `async_io_backend_is_callable_without_platform_cfg`; simulated Windows engine unit test (`win::tests`): `backend_reports_ioring_when_kernel_ring_is_active_and_iocp_otherwise`; Windows live tests (`win::live`): `both` backend assertions and `backend_reports_expected_windows_engine`; portable integration test (`tests/io_owned.rs`): `backend_is_queryable_portably`; README doctest exercises `AsyncIo::backend()` without platform guards.
+
+## Positional fallback readiness uses `epoll` with `O(ready)` reaps (io) (2026-11-30)
+
+**What.** On Linux and Android, `euhedral-io`'s positional fallback engine (`Positional`) replaces per-reap `poll(2)` and full active-list scans with an engine-owned `epoll(7)` instance (`EPOLL_CLOEXEC`, closed on drop via `OwnedFd`), per-descriptor read/write waiter lists inside an operation slab with `O(1)` token cancel lookup, and indexed min-heaps for deadlines (`limit`) and open retries. `Positional::new` now returns `io::Result<Self>` so an `epoll_create1` failure surfaces from `AsyncIo::open` / `open_with_options`.
+
+**Why.** Previously, every reap rebuilt a `pollfd` array over all waiting operations, called `poll(2)` across all of them, and walked the entire active queue for deadlines, cancels, and stepping—costing `O(N)` per reap even when zero operations were ready.
+
+**How to use.** Nothing changes for callers: `AsyncIo::open`, `AsyncIo::open_with_options`, `AsyncIoOptions::positional_io`, `cancel`, `limit`, and all file and socket operations keep the same public API and semantics.
+
+**Semantics.**
+- Each distinct waiting descriptor has one registration in the engine's `epoll(7)` set carrying the union of read (`EPOLLIN | EPOLLRDHUP`) and write (`EPOLLOUT`) interest across its waiting operations; `EPOLLERR | EPOLLHUP` wakes both directions.
+- Each reap flushes pending descriptor interest updates (`EPOLL_CTL_ADD` / `MOD` / `DEL`), makes at most one non-blocking `epoll_wait(2)` call with a preallocated event buffer (`attempts_per_poll.clamp(64, 4096)`), and examines only ready operations (`O(ready)` per reap; idle reaps examine zero waiting operations).
+- Deadlines (`limit`) and open backoff retries sit in tombstone-free indexed min-heaps checked in `O(1)` when nothing is due, and cancels look up operations in `O(1)` by token.
+- When a waiting operation finishes, is canceled, or expires, its descriptor's epoll interest is updated or removed before the continuation frame is handed out (preventing stale registrations across `dup` or descriptor reuse); `EBADF`/`ENOENT` on removal or modification and `EEXIST` on addition are handled cleanly, and descriptors rejected by `epoll_ctl` (such as `EPERM` on a regular file or `EBADF` on a bad descriptor) fall through to `due` so their own syscalls report the OS error.
+- Dropping `Positional` closes the `epoll` descriptor and frees in-flight operations without running continuations.
+
+**Tests.** `euhedral-io`: `uring::tests::idle_reaps_with_many_waiting_operations_examine_zero_entries`, `uring::tests::completing_canceling_or_expiring_one_operation_on_a_shared_fd_keeps_the_other_armed`, and `uring::tests::deadline_expiry_and_cancel_wake_only_affected_operations_and_clean_up_epoll` (all three fail on the previous `poll(2)` implementation), plus `uring::tests::peer_close_hup_rdhup_and_error_wake_waiting_operations_and_clean_up_epoll`, `uring::tests::fd_reuse_regular_file_eperm_and_bad_fd_settle_cleanly`, `positional::tests::min_heap_maintains_order_and_positions_across_push_pop_and_remove`, and `positional::tests::epoll_sets_cloexec_and_closes_on_drop`.
+
+## Document the retirement device-error contract and add an isolated CUDA fault test (`euhedral-gpu`) (2026-11-30)
+
+**What.** States the retirement device-error contract across the public retirement API (`euhedral-gpu/src/api.rs`, `euhedral-gpu/src/retire.rs`, `euhedral-gpu/src/lib.rs`), the CUDA callback implementation (`euhedral-gpu/src/cuda/retire.rs`, `euhedral-gpu/src/cuda/fns.rs`), the fake backend (`euhedral-gpu/src/fake/mod.rs`), `euhedral-gpu/README.md`, `euhedral-gpu/GLOSSARY.md`, and `GLOSSARY.md`. Adds an isolated real-device integration test (`euhedral-gpu/tests/cuda_retire_fault.rs`) and a matching shared-lane fake test (`euhedral-gpu/tests/fake_shared_lane.rs`), plus updated `euhedral-gpu/BUILD.bazel` targets. No production runtime behavior changed.
+
+**Why.** Retirement on CUDA deliberately relies on `cuStreamAddCallback` being invoked with the non-zero `CUresult` status when a stream or context faults. `cuLaunchHostFunc` takes no status parameter and is not called when a CUDA context enters an error state; replacing `cuStreamAddCallback` with `cuLaunchHostFunc` without an explicit fault-sweep mechanism that answers every armed retirement (both owned stream queues and shared-lane `RetireCell`s) would violate the contract and hang callers. Documenting this contract explicitly and pinning it with a dedicated trapping-kernel device test prevents accidental regression.
+
+**How to use.** No API or behavior changes. Callers of `Stream::notify_retired`, `Stream::arm_retirement`, `retire_into`, and `LaneControl::notify_retired` continue to arm retirements as before and settle outcomes through `confirm_retired`.
+
+**Semantics.**
+- Every armed retirement (owned `Stream` listener, owned `Stream` ticket, `retire_into` continuation, and shared-lane `RetireCell`) delivers **exactly one** callback or completion carrying `0` on success or the backend's non-zero device error status on a stream or context fault, rather than hanging unanswered. On an owned `Stream`, `Stream::poll_retired` also synthesizes `POISONED_STATUS` for still-outstanding retirements once the device is observed poisoned; shared-lane `RetireCell`s have no host-side queue or poison sweep—their callback stores the backend's error status directly (the driver's `CUresult` on CUDA), and `LaneControl::notify_retired` refuses new arms once the device is poisoned.
+- On CUDA, `cuStreamAddCallback` is required when the backend loads; `cuLaunchHostFunc` cannot replace it without an explicit fault-sweep mechanism answering every armed retirement on context error. For a retirement armed on another stream waiting behind a faulted lane's marker, `LaneSubmit::poll_retired` pairs callback polling with an idle event query (`probe_fault`) that poisons the device so still-outstanding retirements settle with `POISONED_STATUS`.
+- Both the CUDA backend and the `fake` backend (`FakeGpu`) uphold the same contract.
+
+**Tests.** `euhedral-gpu/tests/cuda_retire_fault.rs` (`retirements_behind_a_trapping_kernel_deliver_device_error_once_without_hanging`, isolated single-test binary compiling a host-gated `asm("trap;");` kernel via NVRTC and proving all three CUDA retirement paths receive the non-zero driver fault status exactly once directly from `cuStreamAddCallback`) and `euhedral-gpu/tests/fake_shared_lane.rs` (`a_device_fault_delivers_its_error_status_once_to_a_shared_lane_retire_cell`).
+
+## `SharedGraphCache` ages out failed-recording and unrecordable entries (`euhedral-gpu`) (2026-11-30)
+
+**What.** `SharedGraphCache` now ages out failed-recording and unrecordable entries after a configurable number of completed cache uses (`DEFAULT_FAILED_AGE_OUT_USES = 1024` by default, configured via `SharedGraphCache::with_capacity_and_age_out` and read via `SharedGraphCache::failed_age_out_uses`), reuses cleared and expired slots in its lock-free failed-recordings table, and reports aged-out unrecordable marks in `GraphStats::aged_out_unrecordable`. `DEFAULT_FAILED_AGE_OUT_USES` and `MAX_FAILED_RECORDINGS` are re-exported at the `euhedral-gpu` crate root.
+
+**Why.** Previously, a key whose recordings failed `MAX_FAILED_RECORDINGS` (3) times in a row stayed marked unrecordable forever, and cleared slots in the failed-recordings table were never reused, allowing the table to fill permanently over long runs.
+
+**How to use.** Existing callers of `SharedGraphCache::new` and `SharedGraphCache::with_capacity` inherit `DEFAULT_FAILED_AGE_OUT_USES` with no API change. Callers that want a shorter or longer aging window construct the cache with `SharedGraphCache::with_capacity_and_age_out(instances, failed_age_out_uses)?`, which refuses `failed_age_out_uses == 0` with `GpuError::Invalid`. Read `cache.stats().aged_out_unrecordable` alongside `unrecordable_keys`.
+
+**Semantics.**
+- The aging clock is the monotonic count of completed cache uses (`replays + records + rerecords + directs`), adding no extra atomic update on replay hits and using no wall-clock time.
+- Failure counts and unrecordable marks share one power-of-two lock-free table of 64-bit sequence-guarded `(seq, word, stamp)` slots with claim-verify-promote probe inserts, so transitioning to unrecordable, clearing on success (`recorded`), aging out, and reclaiming an expired slot are atomic, free of generation wraparound, and cannot leave duplicate slots for one key.
+- An unrecordable key remains unrecordable until `failed_age_out_uses` completed cache uses have elapsed since it was marked. Once aged out, `GraphStats::aged_out_unrecordable` increments exactly once (whether aged out on lookup or reclaimed by another key's probe), its slot is reused, and the key receives a fresh set of `MAX_FAILED_RECORDINGS` recording attempts.
+- A body that requests a library stream (`LaneStream::raw_stream`) and later ages out is re-detected by the host-only probe without attempting a device capture and continues to run directly on every unit.
+- `GraphCache` (the single-owner lane cache) has no failed-recordings or unrecordable table and is unchanged apart from carrying the new zero-initialized `GraphStats::aged_out_unrecordable` field.
+
+**Tests.** `euhedral-gpu` (`graph_cache::shared_tests`): `with_capacity_and_age_out_refuses_zero_uses`, `an_unrecordable_key_ages_out_after_the_configured_uses_and_records_again`, `an_aged_out_key_gets_a_fresh_set_of_recording_attempts_and_can_become_unrecordable_again`, `an_unrecordable_key_with_a_stale_instance_ages_out_and_rerecords_when_its_shape_changes`, `cleared_and_aged_out_failed_slots_are_reused_across_more_keys_than_the_table_holds`, `duplicate_slot_race_keeps_one_slot_and_counts_every_failure`, `concurrent_slot_zero_churn_and_failed_recordings_never_duplicate_or_lose_counts`, `slot_reuse_past_generation_wraparound_never_bricks_or_prematurely_expires`, `check_unrecordable_re_reads_slot_when_expired_entry_is_concurrently_reclaimed`, `concurrent_age_out_of_one_unrecordable_key_counts_once`, and `a_library_work_key_that_ages_out_reprobes_without_capturing`.
+
 ## Guard `Completions` drop/cancel finalizers against panics and clarify `complete()` docs (`euhedral-graph`) (2026-11-29)
 
 **What.** `Completions::drop`, `Completions::cancel`, `AfterRelease::drop`, `serve_requests`, and `reap_entered` now wrap every `frame.do_finally()`, marker reachability check during cancel, and user-object drop (`Ready`, `Wake`, `Pending`) in `catch_unwind(AssertUnwindSafe(...))`, log caught panics, and also guard dropping each caught panic payload inside `catch_unwind`. Updated `Completions` docs (`euhedral-graph/src/completions.rs`, `euhedral-graph/README.md`, `GLOSSARY.md`) to document what `complete()` does with pending and racing entries and what happens to entries whose condition never arrives while alive.

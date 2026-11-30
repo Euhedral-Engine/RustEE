@@ -27,6 +27,7 @@ use euhedral_core::frames::{Frame, FrameError, FrameHeader, RunnableFrame};
 use euhedral_core::generics::{KeyPacing, KeySlot, LatticeReceiver, LatticeSource, SourceCell};
 use euhedral_data_structures::queues::{Consumer, MpmcQueue, MpscQueue, Multi, Producer, Single};
 use euhedral_graph::{DeviceQueue, Marker};
+use euhedral_hashing::hasher_api::mix_with_zero_check;
 
 use crate::backend::Retired;
 use crate::planner::{Claim, GiveBack, GiveBackHandler, LocationId, OwnerId, Planner, Priority};
@@ -1223,21 +1224,23 @@ pub struct Moves {
     events: AtomicU64,
 }
 
-/// The key frame of a [`Moves`] source: its `execute` pumps the mover.
+/// The key frame of a [`Moves`] source: its `execute` pumps the mover. Its id hash and starting
+/// routing seed derive from the mover's address so distinct movers spread independently across
+/// workers.
 struct PumpFrame {
     header: FrameHeader,
     mover: Weak<Mover>,
-    /// Counts the pushes, so that each is routed by a hash of its own.
+    /// Per-source push counter seeded from the mover's id hash so each push routes independently.
     seed: u64,
 }
 
 impl PumpFrame {
     fn new(mover: Weak<Mover>) -> Box<Self> {
-        let id = euhedral_hashing::hasher_api::mix_with_zero_check(mover.as_ptr() as usize as u64);
+        let id = mix_with_zero_check(mover.as_ptr().cast::<()>().addr() as u64);
         Box::new(Self {
             header: FrameHeader::new(id),
             mover,
-            seed: 0,
+            seed: id,
         })
     }
 

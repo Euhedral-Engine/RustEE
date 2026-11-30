@@ -116,6 +116,7 @@ version = "0.1.0"
 dependencies = [
  "euhedral-core",
  "euhedral-data-structures",
+ "euhedral-hashing",
  "io-uring",
  "libc",
  "windows-sys",

@@ -7,8 +7,9 @@ worker, and the source hands out the continuation frames. See the [top-level glo
 
 Its operations are reads, writes, sends, receives, accepts and connects.
 
-**Where it sits.** It depends on [`euhedral-core`](../euhedral-core) and
-[`euhedral-data-structures`](../euhedral-data-structures) (`MpscQueue`), and, for the engines, on
+**Where it sits.** It depends on [`euhedral-core`](../euhedral-core),
+[`euhedral-data-structures`](../euhedral-data-structures) (`MpscQueue`),
+[`euhedral-hashing`](../euhedral-hashing) and, for the engines, on
 `io-uring` and `libc` (Linux and Android) or `windows-sys` (Windows). Nothing in the workspace depends
 on it; applications do. It does not re-export `euhedral-core`: import `Frame`, `LatticeSource` and the rest
 from there. Like the rest of the control plane it owns no thread and nothing in it waits.
@@ -17,7 +18,7 @@ from there. Like the rest of the control plane it owns no thread and nothing in 
 
 | Item | What it is |
 |---|---|
-| [`AsyncIo`](src/lib.rs) | A `LatticeSource` of continuations behind file and socket operations, with `AsyncIoOptions`. |
+| [`AsyncIo`](src/lib.rs) | A `LatticeSource` of continuations behind file and socket operations, with `AsyncIoOptions` and `IoBackend`. |
 | `IoBuf`, `IoDone`, `IoThen`, `IoMemory`, `IoDoneOwned`, `OpenSpec` (`Create`) | The buffer, the result, the continuation and the owned-memory contract of an operation. |
 | `RawFile`, `RawSock`, `OwnedFile`, `OwnedSock` | The handle aliases of the platform. |
 | `Continuation` | What turns a completed operation's result into the next frame. |
@@ -110,7 +111,7 @@ internally, each landing at its own offset. `read` stays as it was, for a `Vec`-
   operation, and one IoRing per submitting thread for file reads and writes where the OS has a
   kernel ring for both (Windows 11 22H2 and later; not one emulated in user mode). The ring
   functions are looked up at run time, so the library still loads where they are missing. A file
-  keeps its route: IoRing refuses a handle that belongs to a completion port. `AsyncIoOptions { windows_ioring: false, ..AsyncIoOptions::default() }` forces the port.
+  keeps its route: IoRing refuses a handle that belongs to a completion port. `AsyncIoOptions { windows_ioring: false, ..AsyncIoOptions::default() }` forces the port (`IoBackend::Iocp`; otherwise `backend()` returns `IoBackend::IoRing` when a kernel ring is active).
   Windows has no asynchronous open, rename or file length, so those run on the OS thread pool and leave their
   result in a queue the poll drains: the one place the crate uses threads it did not create. Handles must be
   opened for overlapped I/O (`open_path` does, and so do Rust's sockets) and must not skip the port
@@ -130,15 +131,16 @@ writes resubmitted for the rest, refusals delivered to the continuation, time li
 same counters.
 
 ```
-# #[cfg(any(target_os = "linux", target_os = "android"))]
-# {
 use euhedral_io::{AsyncIo, AsyncIoOptions, IoBackend};
 
-// Where io_uring works this is `IoUring`; where the system refuses it, `Positional`.
+// Portable on every platform: `IoUring` or `Positional` on Linux and Android,
+// `IoRing` or `Iocp` on Windows.
 let io = AsyncIo::open().unwrap();
-println!("asynchronous I/O runs on {:?}", io.backend());
+println!("asynchronous I/O runs on {} ({:?})", io.backend(), io.backend());
 
-// Choose the fallback on purpose (tests, or a deployment that wants it everywhere).
+# #[cfg(any(target_os = "linux", target_os = "android"))]
+# {
+// On Linux and Android, choose the fallback on purpose (tests, or a deployment that wants it everywhere).
 let io = AsyncIo::open_with_options(AsyncIoOptions {
     positional_io: true,
     ..AsyncIoOptions::default()
@@ -146,16 +148,28 @@ let io = AsyncIo::open_with_options(AsyncIoOptions {
 .unwrap();
 assert_eq!(io.backend(), IoBackend::Positional);
 # }
+# #[cfg(windows)]
+# {
+// On Windows, force completion ports even where the OS offers a kernel IoRing.
+let io = AsyncIo::open_with_options(AsyncIoOptions {
+    windows_ioring: false,
+    ..AsyncIoOptions::default()
+})
+.unwrap();
+assert_eq!(io.backend(), IoBackend::Iocp);
+# }
 ```
 
 - **No thread, no wait.** The fallback is an engine under the same `AsyncIo` source. A submission queues the
-  operation; the reap frame (the work a worker does for the source, see above) walks the operations in flight once
-  per visit and hands the ended ones on. A visit makes one `poll(2)` call with a zero timeout over the descriptors
-  that operations wait for (sockets, accept, pipes), and attempts only the ones it reports ready; a socket that is
-  not ready costs that one shared call and no attempt of its own. An attempt is one piece of a read or write
+  operation; the reap frame (the work a worker does for the source, see above) steps only operations that are due
+  per visit and hands the ended ones on. Descriptors that operations wait for (sockets, accept, pipes) are registered
+  in an engine-owned `epoll(7)` instance (one registration per distinct descriptor with the union of read and write
+  interest). Each visit makes at most one non-blocking `epoll_wait(2)` call with a zero timeout and examines only the
+  operations whose descriptors report ready (`O(ready)` per reap; idle reaps examine zero waiting operations).
+  Deadlines and open retries sit in indexed min-heaps checked in `O(1)` when nothing is due. An attempt is one piece of a read or write
   (`pread`, `pwrite`, at most the read, write or send piece, 256 KiB by default), one non-blocking socket call, or the whole of an open, a rename or a length
   (`fstat`). A visit makes at most `attempts_per_poll` attempts (64 by default), and every attempt counts against that. An operation that is the only
-  one due in a visit (the others wait for a descriptor that is not ready, back off or were cancelled) goes on until
+  one due in a visit (the others wait for a descriptor that is not ready, back off, or were canceled) goes on until
   the attempts are used, so a lone long read moves up to 64 pieces (16 MiB at the default size) a visit; with two or
   more due, each moves at most `pieces_per_turn` (4) pieces in a row.
 - **Streams.** A pipe, tty or character device cannot be read at an offset (`ESPIPE`): such an operation goes on as

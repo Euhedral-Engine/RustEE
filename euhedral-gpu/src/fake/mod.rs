@@ -2,8 +2,10 @@
 //!
 //! Nothing runs until a test steps the device: [`FakeGpu::step`] runs the oldest runnable operation of any stream, so
 //! a test decides the interleaving and every run is the same. Fake kernels are host closures registered by name that
-//! run on a bounds-checked fake memory; a kernel fault poisons the device once the host observes it (a marker query, a retirement's status, a submission),
-//! as a CUDA fault does; work behind it never runs and its markers never complete.
+//! run on a bounds-checked fake memory; a kernel fault poisons the device once the host observes it (a marker query, a
+//! retirement's status, a submission), as a CUDA fault does; work behind it never runs and its markers never complete,
+//! while every retirement armed on the faulting stream still delivers exactly one outcome carrying the fault's error
+//! status (both owned-stream tickets/listeners and shared-lane `RetireCell`s).
 //!
 //! Two simplifications, both the worse case for a caller. A wait on a marker of a faulted lane never ends, where a real
 //! driver may instead finish the waiting stream's callbacks with an error status. And a submission, a marker or a wait on
@@ -829,8 +831,9 @@ impl FakeGpu {
             None => 0,
         };
         if fault.is_some() {
-            // A faulted device runs no work and its markers never complete (a query of one reports the fault); the
-            // callbacks of the stream that faulted are still told, with the fault's code.
+            // A faulted device runs no work and its markers never complete (a query of one reports the fault); every
+            // armed retirement on the faulting stream (`QOp::Retire` and `QOp::Notify`) still delivers exactly one
+            // outcome carrying the fault's status, matching CUDA's `cuStreamAddCallback` device-error contract.
             return match op {
                 QOp::Retire { seq, sink } => {
                     st.record(FakeOp::Retire { lane, seq });

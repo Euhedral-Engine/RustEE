@@ -64,6 +64,7 @@ rust_library(
     deps = [
         "//euhedral-core:euhedral_core",
         "//euhedral-data-structures:euhedral_data_structures",
+        "//euhedral-hashing:euhedral_hashing",
     ] + select({
         "@platforms//os:linux": [
             "@crates//:io-uring",
@@ -135,6 +136,7 @@ rust_test(
     deps = [
         "//euhedral-core:euhedral_core",
         "//euhedral-data-structures:euhedral_data_structures",
+        "//euhedral-hashing:euhedral_hashing",
         ":euhedral_io",
     ] + select({
         "@platforms//os:linux": [
@@ -178,6 +180,7 @@ rust_test(
     deps = [
         "//euhedral-core:euhedral_core",
         "//euhedral-data-structures:euhedral_data_structures",
+        "//euhedral-hashing:euhedral_hashing",
         ":euhedral_io",
     ] + select({
         "@platforms//os:linux": [
@@ -221,6 +224,7 @@ rust_test(
     deps = [
         "//euhedral-core:euhedral_core",
         "//euhedral-data-structures:euhedral_data_structures",
+        "//euhedral-hashing:euhedral_hashing",
         ":euhedral_io",
     ] + select({
         "@platforms//os:linux": [
@@ -264,6 +268,7 @@ rust_test(
     deps = [
         "//euhedral-core:euhedral_core",
         "//euhedral-data-structures:euhedral_data_structures",
+        "//euhedral-hashing:euhedral_hashing",
         ":euhedral_io",
     ] + select({
         "@platforms//os:linux": [

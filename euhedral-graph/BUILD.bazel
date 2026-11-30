@@ -58,6 +58,7 @@ rust_library(
     deps = [
         "//euhedral-core:euhedral_core",
         "//euhedral-data-structures:euhedral_data_structures",
+        "//euhedral-hashing:euhedral_hashing",
         "@crates//:log",
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
@@ -88,6 +89,7 @@ rust_library(
     deps = [
         "//euhedral-core:euhedral_core",
         "//euhedral-data-structures:euhedral_data_structures",
+        "//euhedral-hashing:euhedral_hashing",
         "@crates//:log",
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
@@ -113,10 +115,7 @@ rust_test(
     name = "unit_test",
     crate = ":euhedral_graph_testing",
     crate_features = ["testing"],
-    deps = [
-        "//euhedral-hardware-utils:euhedral_hardware_utils",
-        "//euhedral-hashing:euhedral_hashing",
-    ],
+    deps = ["//euhedral-hardware-utils:euhedral_hardware_utils"],
     edition = "2024",
     lint_config = ":lints",
     version = "0.1.0",
@@ -127,10 +126,7 @@ rust_doc_test(
     name = "doc_test",
     crate = ":euhedral_graph_testing",
     crate_features = ["testing"],
-    deps = [
-        "//euhedral-hardware-utils:euhedral_hardware_utils",
-        "//euhedral-hashing:euhedral_hashing",
-    ],
+    deps = ["//euhedral-hardware-utils:euhedral_hardware_utils"],
 )
 
 rust_test(

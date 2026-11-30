@@ -7,6 +7,12 @@
 //! owner ([`Retirements`]) keeps what to do with each retirement, by number, in a `PlainQueue` of its own, drains the
 //! queue when it polls, and dispatches. The listeners are made and dropped inside the owning source's calls only.
 //!
+//! **Device-error contract.** Every armed retirement delivers **exactly one** callback or completion—carrying `0` on
+//! success, the backend's non-zero device error status on a stream or context fault, or [`POISONED_STATUS`] if the
+//! device was already observed poisoned before the callback arrived—rather than hanging unanswered. Both the CUDA
+//! backend (via `cuStreamAddCallback`, plus `poll_retired` / idle fault probing for streams blocked behind another
+//! lane's fault) and the fake backend uphold this contract.
+//!
 //! **The retirement number is not sent.** A stream's callbacks run in the order they were enqueued, and every armed
 //! retirement enqueues exactly one, so the n-th status that arrives belongs to the n-th retirement armed. Carrying the
 //! number would need a second word of user data per callback (the driver gives one pointer), that is, an allocation
@@ -95,11 +101,12 @@ pub struct RetireError<S, T = ()> {
 /// reach this continuation in place of the one armed here, possibly before the work this retirement follows. In that
 /// case nothing is armed and the stream comes back in the error.
 ///
-/// If the device is poisoned before the callback runs, the continuation is emitted at once with
-/// [`POISONED_STATUS`], so nothing is stranded. **Dropping a submitter is a shutdown call** (it waits for the device):
-/// a continuation that is done with a stream hands it back to the source that owns it, which drops it in its lifecycle
-/// stop path, instead of dropping it in a frame; a [`Completions`] dropped or completed with a continuation still
-/// pending drops the stream there.
+/// Every armed retirement delivers **exactly one** completion, carrying the backend's non-zero device error status on
+/// a stream or context fault rather than hanging unanswered. If the device is poisoned before the callback runs, the
+/// continuation is emitted at once with [`POISONED_STATUS`], so nothing is stranded. **Dropping a submitter is a
+/// shutdown call** (it waits for the device): a continuation that is done with a stream hands it back to the source
+/// that owns it, which drops it in its lifecycle stop path, instead of dropping it in a frame; a [`Completions`]
+/// dropped or completed with a continuation still pending drops the stream there.
 pub fn retire_into<S: Stream>(
     stream: S,
     completions: &Completions,
