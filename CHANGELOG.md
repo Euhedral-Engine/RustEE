@@ -3,6 +3,22 @@
 Changes to the lattice's execution model, newest first. Each entry says what changed, why, how to use it, its exact
 semantics and the tests that pin it.
 
+## Miri shards for chunked queues and audited fake GPU tests (`euhedral-data-structures`, `euhedral-gpu`, CI) (2026-11-30)
+
+**What.** Added Miri shards in `scripts/ci/miri-shards.json` covering the unsafe chunked queue code in `euhedral-data-structures` (`chunk.rs`, `core.rs`, `queue.rs`, and the `spsc_queue`, `mpsc_queue`, `multi_consumer_queues`, `queue_transfer`, and `queue_model` integration suites, split into single-threaded `seeds: 1` and multi-threaded `seeds: 16` shards) and audited all eleven `euhedral-gpu/tests/fake_*.rs` integration suites, adding five that exercise `unsafe` library paths (`fake_streams`, `fake_graph`, `fake_lanes`, `fake_tensor_map`, and `fake_reopen`) to `gpu: single-threaded (3)` and `gpu: threads`. Scaled loop counts, capacities, and spin-loop yields under `cfg!(miri)` strictly inside test code, and updated `euhedral-gpu/tests/fake_graph.rs`'s test fixture to store host output buffers in `Box<[UnsafeCell<[u8; BYTES]>; 2]>` so recorded host pointers retain valid provenance across replays.
+
+**Why.** The lock-free chunked queue implementation (`Chunk`, `ChunkPool`, `Core`, `Queue`) carries substantial `unsafe` slot, pointer, and chunk-reclamation code that previously had Miri coverage only for `sp_fill`/`mp_fill`/`VecPrefixDrain` unit tests. Likewise, five `euhedral-gpu` fake-backend integration suites exercise `unsafe` paths in `Args` (including 64-byte-aligned `TensorMap` packing), `Poison`, `FakeGpu` host-copy pointers, `MarkerRing`, and `LaneSource` without yet running under Miri, and `fake_graph`'s test fixture previously invalidated its recorded host output pointer by taking `&mut` between replays.
+
+**How to use.** Nothing to do: CI automatically builds and runs the new and updated shards via `scripts/ci/miri_build.py` and `scripts/ci/affected.py` whenever `euhedral-data-structures`, `euhedral-gpu`, or their dependencies change.
+
+**Semantics.**
+- `euhedral-data-structures` shards cover 100% of `queues::core::tests::`, `queues::chunk::tests::`, `spsc_queue`, `mpsc_queue`, `multi_consumer_queues`, `queue_transfer`, and `queue_model` with zero overlap between single-threaded (`seeds: 1`) and multi-threaded (`seeds: 16`) shards.
+- Under `cfg!(miri)`, queue and fake GPU tests shrink element counts, seed ranges, and buffer sizes while still crossing chunk boundaries, pool reuse, ring wrap-around, and concurrent contention, and yield in busy-wait loops so Miri's scheduler makes immediate progress.
+- In `euhedral-gpu`, `fake_streams`, `fake_graph`, `fake_lanes`, `fake_tensor_map`, and `fake_reopen` join `fake_lane_graphs` and `fake_shared_lane` under Miri; `fake_device_attributes`, `fake_kernel_options`, `fake_pitched_copy`, and `fake_residency` remain outside Miri because they exercise only safe host-side wrapper logic.
+- No non-test library code was modified.
+
+**Tests.** Verified `scripts/ci/miri_build.py` (`name_problems`) and full partition coverage against `cargo test --list` for every modified and added shard (0 problems, 0 duplicates, 0 missing tests); `/usr/bin/python3 -m unittest discover -s scripts/ci -p 'test_*.py' -v`; `cargo fmt --all -- --check`; `cargo clippy -p euhedral-data-structures -p euhedral-gpu --all-targets -- -D warnings` (plus `--features cuda` for `euhedral-gpu`); `cargo test -p euhedral-data-structures`; `cargo test -p euhedral-gpu --features fake`; `cargo test -p euhedral-gpu --features cuda --no-run`; and `cargo test -p euhedral-core --test hot_fix_ratchet`.
+
 ## Reusable hot-path `collections` and linear-time queue `fill` (`euhedral-data-structures`) (2026-11-30)
 
 **What.** Added `euhedral_data_structures::collections` with three reusable, single-owner, zero-steady-state-allocation structures—`IndexedHeap<K>`, `Slab<T>` paired with intrusive doubly-linked `ListHead` / `ListLink` / `SlotStore`, and `IndexPool`—along with a module README and crate README doctests. Replaced per-chunk `Vec::drain(..count)` in `Core::sp_fill` and `Core::mp_fill` (`euhedral-data-structures/src/queues/core.rs`) with a forward-cursor prefix drain guard (`VecPrefixDrain`) that shifts any unconsumed suffix at most once on return or unwind. Added a Miri shard in `scripts/ci/miri-shards.json` covering `collections::` and the `sp_fill`/`mp_fill`/`VecPrefixDrain` unit tests.
