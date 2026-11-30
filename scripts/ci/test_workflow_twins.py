@@ -76,23 +76,57 @@ def runs(doc, job):
     return [s["run"] for s in steps(doc, job) if "run" in s]
 
 
+MISE_TOOLCHAIN_STEP = "Install the toolchain pinned in mise.toml (gitea)"
 MIRI_TOOLCHAIN_STEP = "Install the pinned nightly toolchain with Miri"
+MIRI_BUILD_STEP = "Build Miri's sysroot and the tests"
 MIRI_PACK_STEP = "Pack the target directory, sysroot, and Cargo registry"
 MIRI_UNPACK_STEP = "Unpack the target directory, sysroot, and Cargo registry"
-TAR_ABSOLUTE_NAMES = re.compile(r"(?:^|\s)(?:-[a-zA-Z]*P\b|--absolute-names\b)")
-CARGO_HOME_GUARD = re.compile(r'test "\$cargo_home" = "\$HOME/\.cargo" \|\| \{[^}\n]*\bexit 1;\s*\}')
-REGISTRY_INDEX_GUARD = re.compile(r'test -d "\$cargo_home/registry/index" \|\| \{[^}\n]*\bexit 1;\s*\}')
+TAR_ABSOLUTE_NAMES = re.compile(r"(?:^|\s)(?:-[a-zA-Z]*P[a-zA-Z]*\b|--absolute-names\b)")
+WORKSPACE_ABSOLUTE_GUARD = re.compile(
+    r'case "\$GITHUB_WORKSPACE" in /\*\) ;; \*\) (?:(?!;;).)*\bexit 1\s*;;\s*esac'
+)
+HOME_ABSOLUTE_GUARD = re.compile(
+    r'case "\$HOME" in /\*\) ;; \*\) (?:(?!;;).)*\bexit 1\s*;;\s*esac'
+)
+CARGO_HOME_GUARD = re.compile(
+    r'test "\$\{CARGO_HOME:-\}" = "\$HOME/\.cargo" \|\| \{(?:[^}\n]|\$\{[^}\n]*\})*\bexit 1;\s*\}'
+)
+CARGO_HOME_FALLBACK = re.compile(
+    r"(?:^|[;\s])(?:export\s+)?CARGO_HOME=|\$\{CARGO_HOME:?=(?!\})|\$\{CARGO_HOME:?-(?!\}|<unset>\})"
+)
+REGISTRY_INDEX_GUARD = re.compile(
+    r'test -d "\$CARGO_HOME/registry/index" \|\| \{[^}\n]*\bexit 1;\s*\}'
+)
 
 
 def miri_offline_registry_violations(miri_build_job, miri_job):
     """Return offline-registry transfer contract violations for `miri-build` and `miri` (empty when valid)."""
     violations = []
 
-    def step_by_name(job, name):
-        return next((s for s in job.get("steps", []) if s.get("name") == name), None)
+    def step_index(job, name):
+        for idx, s in enumerate(job.get("steps", [])):
+            if s.get("name") == name:
+                return idx, s
+        return None, None
 
+    def is_mise_step(step):
+        return (
+            step.get("name") == MISE_TOOLCHAIN_STEP
+            or "mise" in step.get("name", "").lower()
+            or "mise env" in step.get("run", "")
+        )
+
+    def is_rust_cache_step(step):
+        return "rust-cache" in step.get("uses", "")
+
+    tc_indices = {}
     for label, job in (("miri-build", miri_build_job), ("miri", miri_job)):
-        tc = step_by_name(job, MIRI_TOOLCHAIN_STEP)
+        job_env = job.get("env")
+        if isinstance(job_env, dict) and "CARGO_HOME" in job_env:
+            violations.append(f"{label}: job env must not set CARGO_HOME")
+
+        tc_idx, tc = step_index(job, MIRI_TOOLCHAIN_STEP)
+        tc_indices[label] = tc_idx
         if tc is None:
             violations.append(f"{label}: missing step {MIRI_TOOLCHAIN_STEP!r}")
             continue
@@ -103,27 +137,66 @@ def miri_offline_registry_violations(miri_build_job, miri_job):
         elif "rustup toolchain install" in run and run.index(export_line) < run.index("rustup toolchain install"):
             violations.append(f"{label}: CARGO_HOME=$HOME/.cargo must be exported after rustup toolchain install")
 
-    pack = step_by_name(miri_build_job, MIRI_PACK_STEP)
+        job_steps = job.get("steps", [])
+        for idx, step in enumerate(job_steps):
+            if idx != tc_idx and is_mise_step(step) and not (idx < tc_idx):
+                violations.append(f"{label}: mise step must run before {MIRI_TOOLCHAIN_STEP!r}")
+        for idx, step in enumerate(job_steps[tc_idx:], start=tc_idx):
+            step_env = step.get("env")
+            if isinstance(step_env, dict) and "CARGO_HOME" in step_env:
+                step_label = step.get("name") or step.get("uses") or f"step[{idx}]"
+                violations.append(f"{label}: step {step_label!r} env must not set CARGO_HOME")
+
+    build_tc_idx = tc_indices["miri-build"]
+    build_idx, build_step = step_index(miri_build_job, MIRI_BUILD_STEP)
+    if build_step is None:
+        violations.append(f"miri-build: missing step {MIRI_BUILD_STEP!r}")
+    pack_idx, pack = step_index(miri_build_job, MIRI_PACK_STEP)
     if pack is None:
         violations.append(f"miri-build: missing step {MIRI_PACK_STEP!r}")
-    else:
+
+    if build_tc_idx is not None and build_idx is not None and not (build_tc_idx < build_idx):
+        violations.append(f"miri-build: {MIRI_TOOLCHAIN_STEP!r} must run before {MIRI_BUILD_STEP!r}")
+    if build_idx is not None and pack_idx is not None and not (build_idx < pack_idx):
+        violations.append(f"miri-build: {MIRI_BUILD_STEP!r} must run before {MIRI_PACK_STEP!r}")
+    if build_tc_idx is not None and pack_idx is not None and not (build_tc_idx < pack_idx):
+        violations.append(f"miri-build: {MIRI_TOOLCHAIN_STEP!r} must run before {MIRI_PACK_STEP!r}")
+    for idx, step in enumerate(miri_build_job.get("steps", [])):
+        if is_rust_cache_step(step):
+            if build_tc_idx is not None and not (build_tc_idx < idx):
+                violations.append(f"miri-build: rust-cache must run after {MIRI_TOOLCHAIN_STEP!r}")
+            if build_idx is not None and not (idx < build_idx):
+                violations.append(f"miri-build: rust-cache must run before {MIRI_BUILD_STEP!r}")
+            if pack_idx is not None and not (idx < pack_idx):
+                violations.append(f"miri-build: rust-cache must run before {MIRI_PACK_STEP!r}")
+
+    if pack is not None:
         run = pack.get("run", "")
-        if 'case "$GITHUB_WORKSPACE:$HOME" in /*:/*)' not in run:
-            violations.append("miri-build: pack step must validate absolute GITHUB_WORKSPACE and HOME")
+        ws_guard = WORKSPACE_ABSOLUTE_GUARD.search(run)
+        if not ws_guard:
+            violations.append("miri-build: pack step must validate absolute GITHUB_WORKSPACE")
+        home_guard = HOME_ABSOLUTE_GUARD.search(run)
+        if not home_guard:
+            violations.append("miri-build: pack step must validate absolute HOME")
+        if CARGO_HOME_FALLBACK.search(run):
+            violations.append("miri-build: pack step must not assign or default-fallback CARGO_HOME")
         guard = CARGO_HOME_GUARD.search(run)
         if not guard:
             violations.append("miri-build: pack step must reject CARGO_HOME != $HOME/.cargo")
-        if not REGISTRY_INDEX_GUARD.search(run):
-            violations.append("miri-build: pack step must require $cargo_home/registry/index")
+        if home_guard and guard and home_guard.start() > guard.start():
+            violations.append("miri-build: pack step must validate HOME before checking CARGO_HOME")
+        idx_guard = REGISTRY_INDEX_GUARD.search(run)
+        if not idx_guard:
+            violations.append("miri-build: pack step must require $CARGO_HOME/registry/index")
         for member in (
             '"${GITHUB_WORKSPACE#/}/target/miri"',
             '"${HOME#/}/.cache/miri"',
-            '"${cargo_home#/}/registry/index"',
+            '"${CARGO_HOME#/}/registry/index"',
         ):
             if member not in run:
                 violations.append(f"miri-build: pack step must archive {member}")
         if not re.search(
-            r'if \[ -d "\$cargo_home/registry/cache" \]; then\s+paths\+=\("\$\{cargo_home#/\}/registry/cache"\)\s+fi',
+            r'if \[ -d "\$CARGO_HOME/registry/cache" \]; then\s+paths\+=\("\$\{CARGO_HOME#/\}/registry/cache"\)\s+fi',
             run,
         ):
             violations.append("miri-build: pack step must include registry/cache only when present")
@@ -131,39 +204,65 @@ def miri_offline_registry_violations(miri_build_job, miri_job):
         if not tar_line:
             violations.append("miri-build: pack step must run tar")
         else:
+            tar_pos = run.index(tar_line)
             if TAR_ABSOLUTE_NAMES.search(tar_line):
                 violations.append("miri-build: pack tar must not pass -P/--absolute-names")
-            if guard and guard.start() > run.index(tar_line):
+            if ws_guard and ws_guard.start() > tar_pos:
+                violations.append("miri-build: pack step must validate GITHUB_WORKSPACE before tar")
+            if home_guard and home_guard.start() > tar_pos:
+                violations.append("miri-build: pack step must validate HOME before tar")
+            if guard and guard.start() > tar_pos:
                 violations.append("miri-build: pack step must check CARGO_HOME before tar")
+            if idx_guard and idx_guard.start() > tar_pos:
+                violations.append("miri-build: pack step must check $CARGO_HOME/registry/index before tar")
 
-    unpack = step_by_name(miri_job, MIRI_UNPACK_STEP)
+    miri_tc_idx = tc_indices["miri"]
+    unpack_idx, unpack = step_index(miri_job, MIRI_UNPACK_STEP)
     if unpack is None:
         violations.append(f"miri: missing step {MIRI_UNPACK_STEP!r}")
-    else:
+    miri_idx, miri_step = step_index(miri_job, "Miri")
+    if miri_step is None:
+        violations.append("miri: missing step 'Miri'")
+
+    if miri_tc_idx is not None and unpack_idx is not None and not (miri_tc_idx < unpack_idx):
+        violations.append(f"miri: {MIRI_TOOLCHAIN_STEP!r} must run before {MIRI_UNPACK_STEP!r}")
+    if unpack_idx is not None and miri_idx is not None and not (unpack_idx < miri_idx):
+        violations.append(f"miri: {MIRI_UNPACK_STEP!r} must run before 'Miri'")
+    if miri_tc_idx is not None and miri_idx is not None and not (miri_tc_idx < miri_idx):
+        violations.append(f"miri: {MIRI_TOOLCHAIN_STEP!r} must run before 'Miri'")
+
+    if unpack is not None:
         run = unpack.get("run", "")
+        home_guard = HOME_ABSOLUTE_GUARD.search(run)
+        if not home_guard:
+            violations.append("miri: unpack step must validate absolute HOME")
+        if CARGO_HOME_FALLBACK.search(run):
+            violations.append("miri: unpack step must not assign or default-fallback CARGO_HOME")
         guard = CARGO_HOME_GUARD.search(run)
         if not guard:
             violations.append("miri: unpack step must reject CARGO_HOME != $HOME/.cargo")
+        if home_guard and guard and home_guard.start() > guard.start():
+            violations.append("miri: unpack step must validate HOME before checking CARGO_HOME")
         tar_line = next((line for line in run.splitlines() if line.strip().startswith("tar ")), "")
         if not tar_line:
             violations.append("miri: unpack step must run tar")
         else:
+            tar_pos = run.index(tar_line)
             if "--no-same-owner" not in tar_line:
                 violations.append("miri: unpack tar must pass --no-same-owner")
             if TAR_ABSOLUTE_NAMES.search(tar_line):
                 violations.append("miri: unpack tar must not pass -P/--absolute-names")
-            if guard and guard.start() > run.index(tar_line):
+            if home_guard and home_guard.start() > tar_pos:
+                violations.append("miri: unpack step must validate HOME before tar")
+            if guard and guard.start() > tar_pos:
                 violations.append("miri: unpack step must check CARGO_HOME before tar")
         if 'test "$built" = "$(git rev-parse HEAD)"' not in run:
             violations.append("miri: unpack step must verify built-from-commit matches HEAD")
         idx_guard = REGISTRY_INDEX_GUARD.search(run)
         if not idx_guard or (tar_line and idx_guard.start() < run.index(tar_line)):
-            violations.append("miri: unpack step must verify $cargo_home/registry/index after tar")
+            violations.append("miri: unpack step must verify $CARGO_HOME/registry/index after tar")
 
-    miri_step = step_by_name(miri_job, "Miri")
-    if miri_step is None:
-        violations.append("miri: missing step 'Miri'")
-    else:
+    if miri_step is not None:
         offline = miri_step.get("env", {}).get("CARGO_NET_OFFLINE")
         if not isinstance(offline, str) or offline != "true":
             violations.append(f"miri: Miri step must set env.CARGO_NET_OFFLINE to 'true' (got {offline!r})")
@@ -272,10 +371,30 @@ class Twins(unittest.TestCase):
     def test_miri_offline_registry_rejects_weakened_isolation_and_offline_enforcement(self):
         base_build = copy.deepcopy(GITEA["jobs"]["miri-build"])
         base_miri = copy.deepcopy(GITEA["jobs"]["miri"])
+        gh_build = copy.deepcopy(GITHUB["jobs"]["miri-build"])
+        gh_miri = copy.deepcopy(GITHUB["jobs"]["miri"])
         self.assertEqual(miri_offline_registry_violations(base_build, base_miri), [])
+        self.assertEqual(miri_offline_registry_violations(gh_build, gh_miri), [])
 
         def find_step(job, name):
             return next(s for s in job["steps"] if s.get("name") == name)
+
+        def find_index(job, predicate):
+            return next(i for i, s in enumerate(job["steps"]) if predicate(s))
+
+        def swap_steps(job, pred_a, pred_b):
+            i = find_index(job, pred_a)
+            j = find_index(job, pred_b)
+            job["steps"][i], job["steps"][j] = job["steps"][j], job["steps"][i]
+
+        def replace_run(job, name, old, new):
+            step = find_step(job, name)
+            self.assertIn(old, step["run"], f"{name}: missing {old!r}")
+            step["run"] = step["run"].replace(old, new, 1)
+
+        def prepend_run(job, name, prefix):
+            step = find_step(job, name)
+            step["run"] = prefix + step["run"]
 
         cases = [
             (
@@ -295,111 +414,216 @@ class Twins(unittest.TestCase):
             ),
             (
                 "missing private CARGO_HOME export in miri-build",
-                lambda b, m: find_step(b, "Install the pinned nightly toolchain with Miri").__setitem__(
-                    "run",
-                    find_step(b, "Install the pinned nightly toolchain with Miri")["run"].replace(
-                        'echo "CARGO_HOME=$HOME/.cargo" >> "$GITHUB_ENV"\n', ""
-                    ),
+                lambda b, m: replace_run(
+                    b, MIRI_TOOLCHAIN_STEP, 'echo "CARGO_HOME=$HOME/.cargo" >> "$GITHUB_ENV"\n', ""
                 ),
                 "miri-build: toolchain step must export CARGO_HOME=$HOME/.cargo",
             ),
             (
                 "missing private CARGO_HOME export in miri",
-                lambda b, m: find_step(m, "Install the pinned nightly toolchain with Miri").__setitem__(
-                    "run",
-                    find_step(m, "Install the pinned nightly toolchain with Miri")["run"].replace(
-                        'echo "CARGO_HOME=$HOME/.cargo" >> "$GITHUB_ENV"\n', ""
-                    ),
+                lambda b, m: replace_run(
+                    m, MIRI_TOOLCHAIN_STEP, 'echo "CARGO_HOME=$HOME/.cargo" >> "$GITHUB_ENV"\n', ""
                 ),
                 "miri: toolchain step must export CARGO_HOME=$HOME/.cargo",
             ),
             (
                 "CARGO_HOME exported before rustup toolchain install",
-                lambda b, m: find_step(b, "Install the pinned nightly toolchain with Miri").__setitem__(
-                    "run",
-                    'echo "CARGO_HOME=$HOME/.cargo" >> "$GITHUB_ENV"\n'
-                    + find_step(b, "Install the pinned nightly toolchain with Miri")["run"].replace(
-                        'echo "CARGO_HOME=$HOME/.cargo" >> "$GITHUB_ENV"\n', ""
-                    ),
+                lambda b, m: (
+                    replace_run(b, MIRI_TOOLCHAIN_STEP, 'echo "CARGO_HOME=$HOME/.cargo" >> "$GITHUB_ENV"\n', ""),
+                    prepend_run(b, MIRI_TOOLCHAIN_STEP, 'echo "CARGO_HOME=$HOME/.cargo" >> "$GITHUB_ENV"\n'),
                 ),
                 "after rustup toolchain install",
             ),
             (
                 "missing CARGO_HOME guard in pack",
-                lambda b, m: find_step(b, MIRI_PACK_STEP).__setitem__(
-                    "run",
-                    find_step(b, MIRI_PACK_STEP)["run"].replace(
-                        'test "$cargo_home" = "$HOME/.cargo" || '
-                        '{ echo "CARGO_HOME must be $HOME/.cargo, got $cargo_home"; exit 1; }\n',
-                        "",
-                    ),
+                lambda b, m: replace_run(
+                    b,
+                    MIRI_PACK_STEP,
+                    'test "${CARGO_HOME:-}" = "$HOME/.cargo" || '
+                    '{ echo "CARGO_HOME must be $HOME/.cargo, got ${CARGO_HOME:-<unset>}"; exit 1; }\n',
+                    "",
                 ),
                 "pack step must reject CARGO_HOME != $HOME/.cargo",
             ),
             (
-                "missing registry/index existence guard in pack",
-                lambda b, m: find_step(b, MIRI_PACK_STEP).__setitem__(
-                    "run",
-                    find_step(b, MIRI_PACK_STEP)["run"].replace(
-                        'test -d "$cargo_home/registry/index" || '
-                        '{ echo "missing Cargo registry index at $cargo_home/registry/index"; exit 1; }\n',
-                        "",
-                    ),
+                "CARGO_HOME fallback assignment in pack",
+                lambda b, m: prepend_run(b, MIRI_PACK_STEP, 'CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"\n'),
+                "pack step must not assign or default-fallback CARGO_HOME",
+            ),
+            (
+                "intermediate cargo_home fallback variable in pack",
+                lambda b, m: replace_run(
+                    b,
+                    MIRI_PACK_STEP,
+                    'test "${CARGO_HOME:-}" = "$HOME/.cargo" || '
+                    '{ echo "CARGO_HOME must be $HOME/.cargo, got ${CARGO_HOME:-<unset>}"; exit 1; }\n',
+                    'cargo_home="${CARGO_HOME:-$HOME/.cargo}"\n'
+                    'test "$cargo_home" = "$HOME/.cargo" || '
+                    '{ echo "CARGO_HOME must be $HOME/.cargo, got $cargo_home"; exit 1; }\n',
                 ),
-                "pack step must require $cargo_home/registry/index",
+                "pack step must reject CARGO_HOME != $HOME/.cargo",
+            ),
+            (
+                "missing absolute-HOME guard in pack",
+                lambda b, m: replace_run(
+                    b,
+                    MIRI_PACK_STEP,
+                    'case "$HOME" in /*) ;; *) echo "HOME must be absolute, got ${HOME:-<unset>}"; exit 1 ;; esac\n',
+                    "",
+                ),
+                "pack step must validate absolute HOME",
+            ),
+            (
+                "missing registry/index existence guard in pack",
+                lambda b, m: replace_run(
+                    b,
+                    MIRI_PACK_STEP,
+                    'test -d "$CARGO_HOME/registry/index" || '
+                    '{ echo "missing Cargo registry index at $CARGO_HOME/registry/index"; exit 1; }\n',
+                    "",
+                ),
+                "pack step must require $CARGO_HOME/registry/index",
             ),
             (
                 "unconditional registry/cache in pack",
-                lambda b, m: find_step(b, MIRI_PACK_STEP).__setitem__(
-                    "run",
-                    find_step(b, MIRI_PACK_STEP)["run"].replace(
-                        'if [ -d "$cargo_home/registry/cache" ]; then\n'
-                        '  paths+=("${cargo_home#/}/registry/cache")\n'
-                        "fi\n",
-                        'paths+=("${cargo_home#/}/registry/cache")\n',
-                    ),
+                lambda b, m: replace_run(
+                    b,
+                    MIRI_PACK_STEP,
+                    'if [ -d "$CARGO_HOME/registry/cache" ]; then\n'
+                    '  paths+=("${CARGO_HOME#/}/registry/cache")\n'
+                    "fi\n",
+                    'paths+=("${CARGO_HOME#/}/registry/cache")\n',
                 ),
                 "pack step must include registry/cache only when present",
             ),
             (
+                "missing absolute-HOME guard in unpack",
+                lambda b, m: replace_run(
+                    m,
+                    MIRI_UNPACK_STEP,
+                    'case "$HOME" in /*) ;; *) echo "HOME must be absolute, got ${HOME:-<unset>}"; exit 1 ;; esac\n',
+                    "",
+                ),
+                "unpack step must validate absolute HOME",
+            ),
+            (
                 "missing CARGO_HOME guard in unpack",
-                lambda b, m: find_step(m, MIRI_UNPACK_STEP).__setitem__(
-                    "run",
-                    find_step(m, MIRI_UNPACK_STEP)["run"].replace(
-                        'test "$cargo_home" = "$HOME/.cargo" || '
-                        '{ echo "CARGO_HOME must be $HOME/.cargo, got $cargo_home"; exit 1; }\n',
-                        "",
-                    ),
+                lambda b, m: replace_run(
+                    m,
+                    MIRI_UNPACK_STEP,
+                    'test "${CARGO_HOME:-}" = "$HOME/.cargo" || '
+                    '{ echo "CARGO_HOME must be $HOME/.cargo, got ${CARGO_HOME:-<unset>}"; exit 1; }\n',
+                    "",
                 ),
                 "unpack step must reject CARGO_HOME != $HOME/.cargo",
             ),
             (
+                "CARGO_HOME fallback assignment in unpack",
+                lambda b, m: prepend_run(m, MIRI_UNPACK_STEP, 'CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"\n'),
+                "unpack step must not assign or default-fallback CARGO_HOME",
+            ),
+            (
                 "missing --no-same-owner on tar unpack",
-                lambda b, m: find_step(m, MIRI_UNPACK_STEP).__setitem__(
-                    "run",
-                    find_step(m, MIRI_UNPACK_STEP)["run"].replace("--no-same-owner ", ""),
-                ),
+                lambda b, m: replace_run(m, MIRI_UNPACK_STEP, "--no-same-owner ", ""),
                 "unpack tar must pass --no-same-owner",
             ),
             (
                 "tar -P passed in unpack",
-                lambda b, m: find_step(m, MIRI_UNPACK_STEP).__setitem__(
-                    "run",
-                    find_step(m, MIRI_UNPACK_STEP)["run"].replace("-xf ", "-P -xf "),
-                ),
+                lambda b, m: replace_run(m, MIRI_UNPACK_STEP, "-xf ", "-P -xf "),
+                "must not pass -P/--absolute-names",
+            ),
+            (
+                "tar -xPf passed in unpack",
+                lambda b, m: replace_run(m, MIRI_UNPACK_STEP, "-xf ", "-xPf "),
+                "must not pass -P/--absolute-names",
+            ),
+            (
+                "tar -Pxf passed in unpack",
+                lambda b, m: replace_run(m, MIRI_UNPACK_STEP, "-xf ", "-Pxf "),
+                "must not pass -P/--absolute-names",
+            ),
+            (
+                "tar -cPf passed in pack",
+                lambda b, m: replace_run(b, MIRI_PACK_STEP, "-cf ", "-cPf "),
                 "must not pass -P/--absolute-names",
             ),
             (
                 "missing post-unpack registry/index guard",
-                lambda b, m: find_step(m, MIRI_UNPACK_STEP).__setitem__(
-                    "run",
-                    find_step(m, MIRI_UNPACK_STEP)["run"].replace(
-                        'test -d "$cargo_home/registry/index" || '
-                        '{ echo "missing Cargo registry index at $cargo_home/registry/index after unpack"; exit 1; }\n',
-                        "",
-                    ),
+                lambda b, m: replace_run(
+                    m,
+                    MIRI_UNPACK_STEP,
+                    'test -d "$CARGO_HOME/registry/index" || '
+                    '{ echo "missing Cargo registry index at $CARGO_HOME/registry/index after unpack"; exit 1; }\n',
+                    "",
                 ),
-                "unpack step must verify $cargo_home/registry/index after tar",
+                "unpack step must verify $CARGO_HOME/registry/index after tar",
+            ),
+            (
+                "misordered steps: mise after toolchain in miri-build",
+                lambda b, m: swap_steps(
+                    b, lambda s: s.get("name") == MISE_TOOLCHAIN_STEP, lambda s: s.get("name") == MIRI_TOOLCHAIN_STEP
+                ),
+                "miri-build: mise step must run before",
+            ),
+            (
+                "misordered steps: Build before toolchain in miri-build",
+                lambda b, m: swap_steps(
+                    b, lambda s: s.get("name") == MIRI_TOOLCHAIN_STEP, lambda s: s.get("name") == MIRI_BUILD_STEP
+                ),
+                f"miri-build: {MIRI_TOOLCHAIN_STEP!r} must run before {MIRI_BUILD_STEP!r}",
+            ),
+            (
+                "misordered steps: Pack before Build in miri-build",
+                lambda b, m: swap_steps(
+                    b, lambda s: s.get("name") == MIRI_BUILD_STEP, lambda s: s.get("name") == MIRI_PACK_STEP
+                ),
+                f"miri-build: {MIRI_BUILD_STEP!r} must run before {MIRI_PACK_STEP!r}",
+            ),
+            (
+                "misordered steps: mise after toolchain in miri",
+                lambda b, m: swap_steps(
+                    m, lambda s: s.get("name") == MISE_TOOLCHAIN_STEP, lambda s: s.get("name") == MIRI_TOOLCHAIN_STEP
+                ),
+                "miri: mise step must run before",
+            ),
+            (
+                "misordered steps: Unpack before toolchain in miri",
+                lambda b, m: swap_steps(
+                    m, lambda s: s.get("name") == MIRI_TOOLCHAIN_STEP, lambda s: s.get("name") == MIRI_UNPACK_STEP
+                ),
+                f"miri: {MIRI_TOOLCHAIN_STEP!r} must run before {MIRI_UNPACK_STEP!r}",
+            ),
+            (
+                "misordered steps: Miri before Unpack in miri",
+                lambda b, m: swap_steps(
+                    m, lambda s: s.get("name") == MIRI_UNPACK_STEP, lambda s: s.get("name") == "Miri"
+                ),
+                f"miri: {MIRI_UNPACK_STEP!r} must run before 'Miri'",
+            ),
+            (
+                "job env CARGO_HOME override in miri-build",
+                lambda b, m: b["env"].__setitem__("CARGO_HOME", "/cache/cargo"),
+                "miri-build: job env must not set CARGO_HOME",
+            ),
+            (
+                "job env CARGO_HOME override in miri",
+                lambda b, m: m["env"].__setitem__("CARGO_HOME", "/cache/cargo"),
+                "miri: job env must not set CARGO_HOME",
+            ),
+            (
+                "step env CARGO_HOME override on toolchain step in miri-build",
+                lambda b, m: find_step(b, MIRI_TOOLCHAIN_STEP).__setitem__("env", {"CARGO_HOME": "/cache/cargo"}),
+                f"miri-build: step {MIRI_TOOLCHAIN_STEP!r} env must not set CARGO_HOME",
+            ),
+            (
+                "step env CARGO_HOME override on Pack step in miri-build",
+                lambda b, m: find_step(b, MIRI_PACK_STEP).__setitem__("env", {"CARGO_HOME": "/cache/cargo"}),
+                f"miri-build: step {MIRI_PACK_STEP!r} env must not set CARGO_HOME",
+            ),
+            (
+                "step env CARGO_HOME override on Miri step in miri",
+                lambda b, m: find_step(m, "Miri")["env"].__setitem__("CARGO_HOME", "/cache/cargo"),
+                "miri: step 'Miri' env must not set CARGO_HOME",
             ),
         ]
 
@@ -407,6 +631,35 @@ class Twins(unittest.TestCase):
             with self.subTest(desc):
                 b = copy.deepcopy(base_build)
                 m = copy.deepcopy(base_miri)
+                mutate(b, m)
+                violations = miri_offline_registry_violations(b, m)
+                self.assertTrue(any(expected in v for v in violations), f"{desc}: expected {expected!r} in {violations}")
+
+        github_cases = [
+            (
+                "misordered steps: rust-cache before toolchain in GitHub miri-build",
+                lambda b, m: swap_steps(
+                    b,
+                    lambda s: s.get("name") == MIRI_TOOLCHAIN_STEP,
+                    lambda s: "rust-cache" in s.get("uses", ""),
+                ),
+                f"miri-build: rust-cache must run after {MIRI_TOOLCHAIN_STEP!r}",
+            ),
+            (
+                "misordered steps: rust-cache after Build in GitHub miri-build",
+                lambda b, m: swap_steps(
+                    b,
+                    lambda s: "rust-cache" in s.get("uses", ""),
+                    lambda s: s.get("name") == MIRI_BUILD_STEP,
+                ),
+                f"miri-build: rust-cache must run before {MIRI_BUILD_STEP!r}",
+            ),
+        ]
+
+        for desc, mutate, expected in github_cases:
+            with self.subTest(desc):
+                b = copy.deepcopy(gh_build)
+                m = copy.deepcopy(gh_miri)
                 mutate(b, m)
                 violations = miri_offline_registry_violations(b, m)
                 self.assertTrue(any(expected in v for v in violations), f"{desc}: expected {expected!r} in {violations}")

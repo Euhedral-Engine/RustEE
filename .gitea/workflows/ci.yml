@@ -387,17 +387,17 @@ jobs:
       - name: Pack the target directory, sysroot, and Cargo registry
         run: |
           git rev-parse HEAD > target/miri/built-from-commit
-          case "$GITHUB_WORKSPACE:$HOME" in /*:/*) ;; *) echo "expected absolute GITHUB_WORKSPACE and HOME"; exit 1 ;; esac
-          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
-          test "$cargo_home" = "$HOME/.cargo" || { echo "CARGO_HOME must be $HOME/.cargo, got $cargo_home"; exit 1; }
-          test -d "$cargo_home/registry/index" || { echo "missing Cargo registry index at $cargo_home/registry/index"; exit 1; }
+          case "$GITHUB_WORKSPACE" in /*) ;; *) echo "GITHUB_WORKSPACE must be absolute, got ${GITHUB_WORKSPACE:-<unset>}"; exit 1 ;; esac
+          case "$HOME" in /*) ;; *) echo "HOME must be absolute, got ${HOME:-<unset>}"; exit 1 ;; esac
+          test "${CARGO_HOME:-}" = "$HOME/.cargo" || { echo "CARGO_HOME must be $HOME/.cargo, got ${CARGO_HOME:-<unset>}"; exit 1; }
+          test -d "$CARGO_HOME/registry/index" || { echo "missing Cargo registry index at $CARGO_HOME/registry/index"; exit 1; }
           paths=(
             "${GITHUB_WORKSPACE#/}/target/miri"
             "${HOME#/}/.cache/miri"
-            "${cargo_home#/}/registry/index"
+            "${CARGO_HOME#/}/registry/index"
           )
-          if [ -d "$cargo_home/registry/cache" ]; then
-            paths+=("${cargo_home#/}/registry/cache")
+          if [ -d "$CARGO_HOME/registry/cache" ]; then
+            paths+=("${CARGO_HOME#/}/registry/cache")
           fi
           tar --use-compress-program="zstd -T0 -3" -C / -cf "$RUNNER_TEMP/miri-build.tar.zst" "${paths[@]}"
 
@@ -474,12 +474,12 @@ jobs:
 
       - name: Unpack the target directory, sysroot, and Cargo registry
         run: |
-          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
-          test "$cargo_home" = "$HOME/.cargo" || { echo "CARGO_HOME must be $HOME/.cargo, got $cargo_home"; exit 1; }
+          case "$HOME" in /*) ;; *) echo "HOME must be absolute, got ${HOME:-<unset>}"; exit 1 ;; esac
+          test "${CARGO_HOME:-}" = "$HOME/.cargo" || { echo "CARGO_HOME must be $HOME/.cargo, got ${CARGO_HOME:-<unset>}"; exit 1; }
           tar --use-compress-program="zstd -T0" --no-same-owner -C / -xf "$RUNNER_TEMP/miri-build.tar.zst"
           built=$(cat target/miri/built-from-commit)
           test "$built" = "$(git rev-parse HEAD)" || { echo "the build is of $built, this checkout is $(git rev-parse HEAD): re-run the build job"; exit 1; }
-          test -d "$cargo_home/registry/index" || { echo "missing Cargo registry index at $cargo_home/registry/index after unpack"; exit 1; }
+          test -d "$CARGO_HOME/registry/index" || { echo "missing Cargo registry index at $CARGO_HOME/registry/index after unpack"; exit 1; }
 
       # -e stops at the first failing command; -x logs each command as it starts.
       # CARGO_NET_OFFLINE=true fails closed if any shard tries to contact crates.io instead of using the packed registry.
