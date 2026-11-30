@@ -363,3 +363,69 @@ fn time_execute_returns_what_execute_returns() {
     });
     assert_eq!(metrics.service_time_totals().0, 1);
 }
+
+#[test]
+fn duplicate_registration_deduplicates_and_snapshot_preserves_order() {
+    let registry = MetricsRegistry::new();
+    let first = fixed(&registry, "a", 0, 0);
+    let second = fixed(&registry, "a", 0, 1);
+    let third = fixed(&registry, "a", 0, 2);
+
+    let initial_cpus: Vec<usize> = registry
+        .snapshot()
+        .frames_counters()
+        .map(|meter| meter.cpu)
+        .collect();
+    assert_eq!(initial_cpus, [0, 1, 2]);
+
+    // Re-registering the same source by thin pointer replaces its entry instead of duplicating it.
+    let duplicate: Weak<dyn MeterSource> = Arc::downgrade(&first) as Weak<dyn MeterSource>;
+    registry.register(duplicate);
+    assert_eq!(registry.len(), 3);
+    assert_eq!(registry.snapshot().frames_counters().count(), 3);
+    drop((first, second, third));
+    assert!(registry.is_empty());
+}
+
+#[test]
+fn registering_removing_and_dropping_many_sources_stays_bounded_and_exact() {
+    let registry = MetricsRegistry::new();
+    let initial = 256usize;
+    let mut sources: Vec<Option<Arc<Fixed>>> = (0..initial)
+        .map(|cpu| Some(fixed(&registry, "m", cpu / 2, cpu)))
+        .collect();
+    assert_eq!(registry.len(), initial);
+
+    // Explicitly remove even CPUs via thin pointer address.
+    for cpu in (0..initial).step_by(2) {
+        let source = sources[cpu].take().unwrap();
+        registry.remove(Arc::as_ptr(&source).cast());
+    }
+    // Drop half of the remaining odd CPUs without calling remove.
+    for cpu in (1..initial).step_by(4) {
+        sources[cpu] = None;
+    }
+
+    // Churn additional transient sources without calling remove or snapshot.
+    let transient = 200usize;
+    for offset in 0..transient {
+        let dropped = fixed(&registry, "t", 0, initial + offset);
+        drop(dropped);
+    }
+
+    let expected_cpus: Vec<usize> = (3..initial).step_by(4).collect();
+    assert_eq!(registry.len(), expected_cpus.len());
+    let map_len = registry.entry_count();
+    assert!(
+        map_len <= (expected_cpus.len() * 2).max(64) + 1,
+        "dead weak entries grew past compaction bound: {map_len}"
+    );
+
+    let snapshot_cpus: Vec<usize> = registry
+        .snapshot()
+        .frames_counters()
+        .map(|meter| meter.cpu)
+        .collect();
+    assert_eq!(snapshot_cpus, expected_cpus);
+    assert_eq!(registry.entry_count(), expected_cpus.len());
+}

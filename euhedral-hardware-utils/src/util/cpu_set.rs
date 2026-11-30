@@ -151,7 +151,13 @@ impl CpuSet {
     }
 
     pub fn is_subset(&self, other: &CpuSet) -> bool {
-        self.difference(other).is_empty()
+        if self.words.len() > other.words.len() {
+            return false;
+        }
+        self.words
+            .iter()
+            .zip(&other.words)
+            .all(|(&a, &b)| a & !b == 0)
     }
 
     /// A copy with `cpu` added.
@@ -300,5 +306,25 @@ mod tests {
     fn formats_like_java_bitset() {
         assert_eq!(CpuSet::from_words(&[0b1101]).to_string(), "{0, 2, 3}");
         assert_eq!(CpuSet::new().to_string(), "{}");
+    }
+
+    #[test]
+    fn is_subset_checks_word_by_word_across_word_boundaries() {
+        let empty = CpuSet::new();
+        let superset: CpuSet = [0, 63, 64, 127, 128, 200].into_iter().collect();
+        let subset: CpuSet = [0, 64, 128].into_iter().collect();
+        let low_only: CpuSet = [0, 63].into_iter().collect();
+        let extra_low: CpuSet = [0, 1, 64].into_iter().collect();
+        let extra_high: CpuSet = [0, 64, 256].into_iter().collect();
+
+        assert!(empty.is_subset(&empty));
+        assert!(empty.is_subset(&superset));
+        assert!(!superset.is_subset(&empty));
+        assert!(superset.is_subset(&superset));
+        assert!(subset.is_subset(&superset));
+        assert!(low_only.is_subset(&superset));
+        assert!(!superset.is_subset(&low_only));
+        assert!(!extra_low.is_subset(&superset));
+        assert!(!extra_high.is_subset(&superset));
     }
 }
