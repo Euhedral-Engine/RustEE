@@ -8,10 +8,11 @@ use crate::flow_control::{
 };
 use crate::frames::Frame;
 use crate::generics::LatticeSource;
+use crate::internal::mailbox::Mailbox;
 use crate::internal::task_pool::TaskPool;
 use crate::metrics::{MetricsRegistry, MetricsSnapshot};
 use crate::utils::spin_wait;
-use euhedral_data_structures::sync::{HotScope, LifecycleMutex};
+use euhedral_data_structures::sync::{ClaimCell, ClaimGuard, HotScope, LifecycleMutex};
 use euhedral_hardware_utils::monitor::{
     HardwareUtilization, MonitorError, ResourceMonitor, SocketSnapshot,
 };
@@ -23,13 +24,20 @@ use std::error::Error;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-#[allow(
-    clippy::disallowed_types,
-    reason = "HOT-FIX(C18), HOT-FIX(C17), HOT-FIX(C16)"
-)]
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
-use std::thread;
+use std::sync::{Arc, Weak};
+use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
+
+/// Sentinel value for [`ControlPlaneLattice::version`] and [`UpdateState::placed_version`] before
+/// any topology has been applied.
+const NO_VERSION: u64 = u64::MAX;
+
+/// High bit of [`UpdateGate::state`]: set once [`ControlPlaneLattice::close`] begins.
+const GATE_CLOSED_BIT: u64 = 1 << 63;
+/// Second-highest bit of [`UpdateGate::state`]: set while [`ControlPlaneLattice::clear`] runs.
+const GATE_RESETTING_BIT: u64 = 1 << 62;
+/// Low 62 bits of [`UpdateGate::state`]: count of in-flight updates and shard update tasks.
+const GATE_IN_FLIGHT_MASK: u64 = (1 << 62) - 1;
 
 /// A listener for each new [`HardwareUtilization`].
 pub type UtilizationListener = Box<dyn Fn(&Arc<HardwareUtilization>) + Send + Sync>;
@@ -120,12 +128,146 @@ pub struct CacheReset {
     pub active_workers: usize,
 }
 
-struct State {
-    primed: bool,
-    rebalancing: bool,
-    version: Option<u64>,
+/// Cold lifecycle state touched only by startup, rebalance, and teardown.
+struct LifecycleState {
     handles: Vec<Option<Arc<LatticeEdge>>>,
     active: Vec<usize>,
+}
+
+/// Single-consumer tick state held inside a [`ClaimCell`].
+struct UpdateState {
+    /// The topology version whose effective CPUs `placement` was last given.
+    placed_version: u64,
+    /// The effective topology for the last seen `global_version`, reused on unchanged ticks.
+    cached_topology: Option<Arc<EffectiveSystemTopology>>,
+    /// The active socket ids handed over from cold lifecycle transitions via `pending_active`.
+    active: Box<[usize]>,
+}
+
+/// Lock-free gate tracking in-flight updates against cold `close` and `clear` waits.
+///
+/// Updates increment the in-flight count via CAS while neither `CLOSED` nor `RESETTING` is set and
+/// decrement it on exit without touching any lock in steady state. Only when the last in-flight
+/// update exits while a close or reset is waiting does it leave `HotScope` once to unpark the cold
+/// waiters.
+struct UpdateGate {
+    state: AtomicU64,
+    waiters: LifecycleMutex<Vec<Thread>>,
+}
+
+impl UpdateGate {
+    const fn new() -> Self {
+        Self {
+            state: AtomicU64::new(0),
+            waiters: LifecycleMutex::new(Vec::new()),
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.state.load(Ordering::Acquire) & GATE_CLOSED_BIT != 0
+    }
+
+    #[cfg(test)]
+    fn is_resetting(&self) -> bool {
+        self.state.load(Ordering::Acquire) & GATE_RESETTING_BIT != 0
+    }
+
+    fn is_stopping(&self) -> bool {
+        self.state.load(Ordering::Acquire) & (GATE_CLOSED_BIT | GATE_RESETTING_BIT) != 0
+    }
+
+    /// Enters the gate for an update or shard task, returning `None` if closing or resetting.
+    fn try_enter(&self) -> Option<UpdateGateGuard<'_>> {
+        let mut state = self.state.load(Ordering::Acquire);
+        loop {
+            if state & (GATE_CLOSED_BIT | GATE_RESETTING_BIT) != 0 {
+                return None;
+            }
+            match self.state.compare_exchange_weak(
+                state,
+                state + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(UpdateGateGuard(self)),
+                Err(actual) => state = actual,
+            }
+        }
+    }
+
+    /// Permanently marks the gate closed; returns `true` for the first caller only.
+    fn begin_close(&self) -> bool {
+        self.state.fetch_or(GATE_CLOSED_BIT, Ordering::SeqCst) & GATE_CLOSED_BIT == 0
+    }
+
+    /// Marks the gate resetting for the lifetime of the returned guard.
+    fn begin_reset(&self) -> Result<ResetGuard<'_>, LatticeError> {
+        let mut state = self.state.load(Ordering::Acquire);
+        loop {
+            if state & GATE_CLOSED_BIT != 0 {
+                return Err(LatticeError::Closed);
+            }
+            if state & GATE_RESETTING_BIT != 0 {
+                return Err(LatticeError::ResetInProgress);
+            }
+            match self.state.compare_exchange_weak(
+                state,
+                state | GATE_RESETTING_BIT,
+                Ordering::SeqCst,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(ResetGuard(self)),
+                Err(actual) => state = actual,
+            }
+        }
+    }
+
+    /// Cold wait until every in-flight update entered before `CLOSED` or `RESETTING` has exited.
+    fn wait_until_drained(&self) {
+        loop {
+            if self.state.load(Ordering::SeqCst) & GATE_IN_FLIGHT_MASK == 0 {
+                return;
+            }
+            {
+                let mut waiters = self.waiters.lock();
+                if self.state.load(Ordering::SeqCst) & GATE_IN_FLIGHT_MASK == 0 {
+                    return;
+                }
+                waiters.push(thread::current());
+            }
+            #[allow(clippy::disallowed_methods, reason = "LIFECYCLE(C16)")]
+            thread::park();
+        }
+    }
+}
+
+struct UpdateGateGuard<'a>(&'a UpdateGate);
+
+impl Drop for UpdateGateGuard<'_> {
+    fn drop(&mut self) {
+        let prev = self.0.state.fetch_sub(1, Ordering::SeqCst);
+        if prev & GATE_IN_FLIGHT_MASK == 1 && prev & (GATE_CLOSED_BIT | GATE_RESETTING_BIT) != 0 {
+            let _cold = HotScope::leave();
+            let waiters = {
+                let mut waiters = self.0.waiters.lock();
+                std::mem::take(&mut *waiters)
+            };
+            for waiter in waiters {
+                waiter.unpark();
+            }
+        }
+    }
+}
+
+/// Clears `GATE_RESETTING_BIT` when dropped.
+struct ResetGuard<'a>(&'a UpdateGate);
+
+impl Drop for ResetGuard<'_> {
+    fn drop(&mut self) {
+        self.0
+            .state
+            .fetch_and(!GATE_RESETTING_BIT, Ordering::Release);
+    }
 }
 
 /// Where frames enter the control plane: routes them to a [`ControlPlaneShard`] per socket and
@@ -146,24 +288,27 @@ pub struct ControlPlaneLattice {
     mapper: Arc<TopologyMapper>,
     source: Arc<dyn UtilizationSource>,
     controller: Arc<LatticeVertex>,
-    /// The placement policy that runs first on every frame the global distributor routes, and the CPUs it is given.
+    /// The placement policy that runs first on every frame the global distributor routes, and the
+    /// CPUs it is given.
     placement: Arc<Placement>,
-    /// The topology version whose effective CPUs the placement was last given. Written under `updating`.
-    placed_version: AtomicU64,
     shards: Vec<Arc<ControlPlaneShard>>,
     pool: TaskPool,
-    #[allow(clippy::disallowed_types, reason = "HOT-FIX(C18)")]
-    state: Mutex<State>,
-    /// Serializes updates.
-    #[allow(clippy::disallowed_types, reason = "HOT-FIX(C17)")]
-    updating: Mutex<()>,
+    /// Cold lifecycle state (`handles`, `active` mirror).
+    lifecycle: LifecycleMutex<LifecycleState>,
+    /// Atomic mirrors of the lattice's lifecycle flags.
+    primed: AtomicBool,
+    rebalancing: AtomicBool,
+    version: AtomicU64,
+    /// Single-consumer tick state, claimed without blocking.
+    update_state: ClaimCell<UpdateState>,
+    /// Latest-wins mailbox for updates that find `update_state` claimed.
+    pending_update: Mailbox<Arc<HardwareUtilization>>,
+    /// Single-consumer mailbox handing updated active socket lists from cold rebalances to ticks.
+    pending_active: Mailbox<Box<[usize]>>,
     /// Held to start: whether the lattice started.
     started: LifecycleMutex<bool>,
-    resetting: AtomicBool,
-    closed: AtomicBool,
-    /// Read-held by every update; closing write-locks it once, so no update outlives the close.
-    #[allow(clippy::disallowed_types, reason = "HOT-FIX(C16)")]
-    gate: RwLock<()>,
+    /// Lock-free active-update gate drained by `close` and `clear`.
+    gate: UpdateGate,
     this: Weak<ControlPlaneLattice>,
 }
 
@@ -177,10 +322,6 @@ impl ControlPlaneLattice {
 
     /// A lattice over `mapper`'s topology, following `source`. The config's allowed CPUs are
     /// ignored: `mapper` decides which CPUs are allowed.
-    #[allow(
-        clippy::disallowed_types,
-        reason = "HOT-FIX(C18), HOT-FIX(C17), HOT-FIX(C16)"
-    )]
     pub fn with_source(
         config: LatticeConfig,
         mapper: Arc<TopologyMapper>,
@@ -223,21 +364,24 @@ impl ControlPlaneLattice {
             source: source.clone(),
             controller,
             placement,
-            placed_version: AtomicU64::new(u64::MAX),
             shards,
-            state: Mutex::new(State {
-                primed: false,
-                rebalancing: false,
-                version: None,
+            lifecycle: LifecycleMutex::new(LifecycleState {
                 handles: vec![None; sockets],
                 active: Vec::new(),
             }),
+            primed: AtomicBool::new(false),
+            rebalancing: AtomicBool::new(false),
+            version: AtomicU64::new(NO_VERSION),
+            update_state: ClaimCell::new(UpdateState {
+                placed_version: NO_VERSION,
+                cached_topology: None,
+                active: Box::default(),
+            }),
+            pending_update: Mailbox::new(),
+            pending_active: Mailbox::new(),
             mapper,
-            updating: Mutex::new(()),
             started: LifecycleMutex::new(false),
-            resetting: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
-            gate: RwLock::new(()),
+            gate: UpdateGate::new(),
             this: this.clone(),
         });
         let listener = Arc::downgrade(&lattice);
@@ -257,10 +401,6 @@ impl ControlPlaneLattice {
         &self.config
     }
 
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     fn arc(&self) -> Arc<Self> {
         self.this.upgrade().expect("a live lattice is shared")
     }
@@ -270,7 +410,7 @@ impl ControlPlaneLattice {
     /// failure it may be called again.
     pub fn start(&self) -> Result<(), LatticeError> {
         let mut started = self.started.lock();
-        if self.closed.load(Ordering::Acquire) {
+        if self.gate.is_closed() {
             return Err(LatticeError::Closed);
         }
         if *started {
@@ -298,9 +438,12 @@ impl ControlPlaneLattice {
     /// Whether the lattice is primed, not rebalancing, and the shard of every active socket is
     /// ready. Sockets without an effective CPU have no shard running and are not waited on.
     fn ready(&self) -> bool {
+        if !self.primed.load(Ordering::Acquire) || self.rebalancing.load(Ordering::Acquire) {
+            return false;
+        }
         let active = {
-            let state = self.lock();
-            if !state.primed || state.rebalancing {
+            let state = self.lifecycle.lock();
+            if !self.primed.load(Ordering::Acquire) || self.rebalancing.load(Ordering::Acquire) {
                 return false;
             }
             state.active.clone()
@@ -353,7 +496,7 @@ impl ControlPlaneLattice {
         // `start` holds this lock from before it ever starts the source until it has set the flag, and nothing sets the
         // flag back.
         let started = self.started.lock();
-        if self.closed.load(Ordering::Acquire) {
+        if self.gate.is_closed() {
             return Err(LatticeError::Closed);
         }
         if *started {
@@ -382,59 +525,105 @@ impl ControlPlaneLattice {
     }
 
     /// Follows one utilization: rebalances if the effective topology changed, otherwise passes each
-    /// active shard its share.
-    fn update(&self, utilization: &HardwareUtilization) {
-        let _gate = self.gate.read().unwrap_or_else(PoisonError::into_inner);
-        if self.closed.load(Ordering::Acquire) || self.resetting.load(Ordering::Acquire) {
+    /// active shard its share. Never blocks; concurrent callers coalesce into `pending_update`.
+    fn update(&self, utilization: &Arc<HardwareUtilization>) {
+        let Some(_gate) = self.gate.try_enter() else {
             return;
-        }
-        let _updating = self.updating.lock().unwrap_or_else(PoisonError::into_inner);
-        self.mapper.update_from(utilization);
-        let topology = self.mapper.effective_topology();
-        // The placement policy is given the CPUs the lattice routes with now. `updating` makes this the only writer.
-        if self.placed_version.load(Ordering::Relaxed) != topology.global_version {
-            self.placement
-                .publish_cpus(self.registry(), topology.effective_cpus.clone());
-            self.placed_version
-                .store(topology.global_version, Ordering::Relaxed);
-        }
-        let (version, active) = {
-            let state = self.lock();
-            (state.version, state.active.clone())
         };
-
-        if version != Some(topology.global_version) {
-            if version.is_none() {
-                log::info!(
-                    target: &self.name,
-                    "initializing for global topology v{}",
-                    topology.global_version
-                );
-            } else {
-                log::warn!(
-                    target: &self.name,
-                    "the global topology changed; rebalancing for v{}",
-                    topology.global_version
-                );
-            }
-            self.handle_system_topology_change(utilization, topology.clone());
-            if topology.effective_cpus.is_empty() {
-                log::error!(target: &self.name, "there are no usable CPUs for this lattice");
-            }
+        if let Some(mut guard) = self.update_state.try_claim() {
+            self.apply_update(&mut guard, utilization);
+            self.drain_pending_updates(guard);
             return;
         }
+        self.pending_update.replace_seq_cst(Arc::clone(utilization));
+        if let Some(guard) = self.update_state.try_claim() {
+            self.drain_pending_updates(guard);
+        }
+    }
 
-        for socket in active {
-            let Some(socket_topology) = socket_topology(&topology, socket) else {
+    /// Drains any coalesced updates left in `pending_update` while preserving the Dekker re-check
+    /// around `ClaimGuard::release_seq_cst`.
+    fn drain_pending_updates<'a>(&'a self, mut guard: ClaimGuard<'a, UpdateState>) {
+        loop {
+            while let Some(next) = self.pending_update.take() {
+                if self.gate.is_stopping() {
+                    break;
+                }
+                self.apply_update(&mut guard, &next);
+            }
+            guard.release_seq_cst();
+            if self.gate.is_stopping() || self.pending_update.is_empty_seq_cst() {
+                return;
+            }
+            let Some(next_guard) = self.update_state.try_claim() else {
+                return;
+            };
+            guard = next_guard;
+        }
+    }
+
+    fn apply_update(&self, state: &mut UpdateState, utilization: &HardwareUtilization) {
+        if let Some(active) = self.pending_active.take() {
+            state.active = active;
+        }
+        self.mapper.update_from(utilization);
+        let global_version = self.mapper.global_version();
+        let cached_matches = state
+            .cached_topology
+            .as_ref()
+            .is_some_and(|topology| topology.global_version == global_version);
+        let version = self.version.load(Ordering::Acquire);
+        if !cached_matches || state.placed_version != global_version || version != global_version {
+            let _cold = HotScope::leave();
+            let topology = self.mapper.effective_topology();
+            if state.placed_version != topology.global_version {
+                self.placement
+                    .publish_cpus(self.registry(), topology.effective_cpus.clone());
+                state.placed_version = topology.global_version;
+            }
+            state.cached_topology = Some(Arc::clone(&topology));
+            if version != topology.global_version {
+                if version == NO_VERSION {
+                    log::info!(
+                        target: &self.name,
+                        "initializing for global topology v{}",
+                        topology.global_version
+                    );
+                } else {
+                    log::warn!(
+                        target: &self.name,
+                        "the global topology changed; rebalancing for v{}",
+                        topology.global_version
+                    );
+                }
+                self.handle_system_topology_change(utilization, topology.clone());
+                if topology.effective_cpus.is_empty() {
+                    log::error!(
+                        target: &self.name,
+                        "there are no usable CPUs for this lattice"
+                    );
+                }
+                if let Some(active) = self.pending_active.take() {
+                    state.active = active;
+                }
+                return;
+            }
+        }
+
+        let topology = state
+            .cached_topology
+            .as_ref()
+            .expect("topology was cached before steady-state dispatch");
+        for &socket in state.active.iter() {
+            let Some(socket_topology) = socket_topology(topology, socket) else {
                 continue;
             };
-            let snapshot = self.snapshot(utilization, &topology, &socket_topology);
+            let snapshot = self.snapshot(utilization, topology, &socket_topology);
             let this = self.arc();
             self.pool.execute_or_run(move || {
-                let _gate = this.gate.read().unwrap_or_else(PoisonError::into_inner);
-                if this.closed.load(Ordering::Acquire) {
+                let Some(_gate) = this.gate.try_enter() else {
                     return;
-                }
+                };
                 this.shards[socket].update(snapshot.as_ref(), &socket_topology);
             });
         }
@@ -448,12 +637,13 @@ impl ControlPlaneLattice {
         topology: Arc<EffectiveSystemTopology>,
     ) {
         let (handles, retired, first) = {
-            let mut state = self.lock();
-            if state.rebalancing {
+            let mut state = self.lifecycle.lock();
+            if self.rebalancing.load(Ordering::Acquire) {
                 return;
             }
-            state.rebalancing = true;
-            state.version = Some(topology.global_version);
+            self.rebalancing.store(true, Ordering::Release);
+            self.version
+                .store(topology.global_version, Ordering::Release);
             self.controller.set_drain(true);
             for socket in self.active_sockets(&topology) {
                 if state.handles[socket].is_none() {
@@ -470,7 +660,11 @@ impl ControlPlaneLattice {
                     retired.push(socket);
                 }
             }
-            (state.handles.clone(), retired, !state.primed)
+            (
+                state.handles.clone(),
+                retired,
+                !self.primed.load(Ordering::Acquire),
+            )
         };
 
         let active: Vec<usize> = self.active_sockets(&topology).collect();
@@ -490,7 +684,7 @@ impl ControlPlaneLattice {
             }
         }
 
-        let mut state = self.lock();
+        let mut state = self.lifecycle.lock();
         log::trace!(target: &self.name, "remapping ingest");
         if !self
             .controller
@@ -498,11 +692,12 @@ impl ControlPlaneLattice {
         {
             log::error!(target: &self.name, "the global distributor refused the remap");
         }
-        state.active = active;
+        state.active = active.clone();
+        self.pending_active.replace(active.into_boxed_slice());
         if first || retired.is_empty() {
             self.controller.set_drain(false);
-            state.primed = true;
-            state.rebalancing = false;
+            self.primed.store(true, Ordering::Release);
+            self.rebalancing.store(false, Ordering::Release);
             return;
         }
         drop(state);
@@ -525,11 +720,11 @@ impl ControlPlaneLattice {
 
     /// Reopens ingest once the retired shards are shut down.
     fn finish_rebalance(&self) {
-        let mut state = self.lock();
-        if !self.closed.load(Ordering::Acquire) {
+        let _state = self.lifecycle.lock();
+        if !self.gate.is_closed() {
             self.controller.set_drain(false);
         }
-        state.rebalancing = false;
+        self.rebalancing.store(false, Ordering::Release);
         log::info!(target: &self.name, "rebalance complete");
     }
 
@@ -580,7 +775,7 @@ impl ControlPlaneLattice {
         if timeout.is_zero() {
             return Err(LatticeError::ZeroTimeout);
         }
-        if self.closed.load(Ordering::Acquire) {
+        if self.gate.is_closed() {
             return Err(LatticeError::Closed);
         }
         if !*self.started.lock() {
@@ -589,10 +784,8 @@ impl ControlPlaneLattice {
                 active_workers: 0,
             });
         }
-        if self.resetting.swap(true, Ordering::AcqRel) {
-            return Err(LatticeError::ResetInProgress);
-        }
-        let _resetting = Resetting(self);
+        let _resetting = self.gate.begin_reset()?;
+        self.gate.wait_until_drained();
 
         let deadline = Instant::now() + timeout;
         spin_wait::await_while(|| self.is_rebalancing() && Instant::now() < deadline);
@@ -618,7 +811,7 @@ impl ControlPlaneLattice {
     }
 
     fn is_rebalancing(&self) -> bool {
-        self.lock().rebalancing
+        self.rebalancing.load(Ordering::Acquire)
     }
 
     /// The number of cores with a clone, over every shard.
@@ -646,10 +839,16 @@ impl ControlPlaneLattice {
     /// Closes the lattice for good: stops following the source, and closes the shards once no
     /// frame can still route to them, waiting up to the shutdown timeout for that.
     pub fn close(&self) {
-        if self.closed.swap(true, Ordering::AcqRel) {
+        if !self.gate.begin_close() {
             return;
         }
-        drop(self.gate.write().unwrap_or_else(PoisonError::into_inner));
+        self.gate.wait_until_drained();
+        drop(self.pending_update.take());
+        self.pending_active.replace(Box::default());
+        if let Some(mut state) = self.update_state.try_claim() {
+            state.cached_topology = None;
+            state.active = Box::default();
+        }
         log::info!(target: &self.name, "closing");
         self.source.close();
 
@@ -689,15 +888,6 @@ impl ControlPlaneLattice {
 impl Drop for ControlPlaneLattice {
     fn drop(&mut self) {
         self.close();
-    }
-}
-
-/// Ends a reset when dropped.
-struct Resetting<'a>(&'a ControlPlaneLattice);
-
-impl Drop for Resetting<'_> {
-    fn drop(&mut self) {
-        self.0.resetting.store(false, Ordering::Release);
     }
 }
 

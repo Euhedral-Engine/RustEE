@@ -162,3 +162,37 @@ rust_test(
     ),
     version = "0.1.0",
 )
+
+rust_test(
+    name = "shard_tick_alloc_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_name = "shard_tick_alloc",
+    crate_root = "tests/shard_tick_alloc.rs",
+    deps = [
+        "//euhedral-data-structures:euhedral_data_structures",
+        "//euhedral-hardware-utils:euhedral_hardware_utils",
+        "//euhedral-hashing:euhedral_hashing",
+        ":euhedral_core",
+        "@crates//:log",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/shard_tick_alloc.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)

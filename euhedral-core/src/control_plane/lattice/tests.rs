@@ -7,6 +7,8 @@ use euhedral_hardware_utils::monitor::HardwareUtilizationParts;
 use euhedral_hardware_utils::topology::CpuInfo;
 use euhedral_hardware_utils::topology::source::{CoreKind, LogicalCpu, TopologyInput, normalize};
 use euhedral_hardware_utils::util::CpuSet;
+#[allow(clippy::disallowed_types, reason = "test fixture")]
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Two sockets of two cores each; core `c` has CPUs `2c` and `2c + 1` and sits on socket `c / 2`.
@@ -369,7 +371,7 @@ fn a_socket_that_loses_every_cpu_is_shut_down_and_frames_move_on() {
         retired.iter().all(|clone| clone.is_closed())
     });
     assert!(!fixture.lattice.shards[1].is_started());
-    assert!(fixture.lattice.lock().handles[1].is_none());
+    assert!(fixture.lattice.lifecycle.lock().handles[1].is_none());
     assert!(!fixture.clone_on(0).is_closed());
     assert_eq!(fixture.lattice.active_workers(), 2);
     assert!(!fixture.drained());
@@ -492,7 +494,7 @@ fn clear_resets_every_shard_while_ingest_is_drained() {
     );
     assert!(drained_during.load(Ordering::SeqCst));
     assert!(!fixture.drained());
-    assert!(!fixture.lattice.resetting.load(Ordering::SeqCst));
+    assert!(!fixture.lattice.gate.is_resetting());
 }
 
 #[test]
@@ -970,5 +972,157 @@ fn the_policy_and_the_predicate_run_from_many_threads_at_once() {
             overlapped.load(Ordering::Acquire),
             "the producers did run the predicate at the same time"
         );
+    }
+}
+
+#[allow(clippy::disallowed_methods, reason = "test hang guard")]
+fn wait_until_deterministic(what: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !condition() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        thread::yield_now();
+    }
+}
+
+#[test]
+fn ticks_take_no_lifecycle_lock_inside_a_hot_scope() {
+    let fixture = Fixture::started(&ALL);
+    let sample = utilization(&ALL, 8.0);
+    {
+        let _hot = HotScope::enter();
+        for _ in 0..8 {
+            fixture.lattice.update(&sample);
+        }
+    }
+    for core in 0..4 {
+        wait_until_deterministic("steady-state tick updates", || {
+            fixture.clone_on(core).updates().len() == 9
+        });
+    }
+    assert_eq!(fixture.template.spawned().len(), 4);
+}
+
+#[test]
+fn contended_lattice_updates_coalesce_latest_sample_without_blocking() {
+    let fixture = Fixture::started(&ALL);
+    let held = fixture
+        .lattice
+        .update_state
+        .try_claim()
+        .expect("update_state is free after start");
+
+    let lattice = Arc::clone(&fixture.lattice);
+    let submitter = thread::spawn(move || {
+        let _hot = HotScope::enter();
+        lattice.update(&utilization(&ALL, 6.0));
+        lattice.update(&utilization(&ALL, 4.0));
+    });
+    // Submitter returns immediately without waiting for `held`.
+    submitter.join().unwrap();
+
+    fixture.lattice.drain_pending_updates(held);
+    for core in 0..4 {
+        wait_until_deterministic("coalesced quota delivery", || {
+            fixture.clone_on(core).quotas.lock().unwrap().len() == 2
+        });
+        assert_eq!(
+            *fixture.clone_on(core).quotas.lock().unwrap(),
+            [2.0, 1.0],
+            "only the initial quota and the latest coalesced quota are delivered"
+        );
+    }
+}
+
+#[test]
+fn concurrent_updates_and_close_drain_cleanly_without_deadlock() {
+    let fixture = Fixture::started(&ALL);
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let (close_done_tx, close_done_rx) = mpsc::channel();
+
+    let lattice_for_holder = Arc::clone(&fixture.lattice);
+    let holder = thread::spawn(move || {
+        let _guard = lattice_for_holder
+            .gate
+            .try_enter()
+            .expect("gate is open before close");
+        entered_tx.send(()).unwrap();
+        release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    });
+    entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+    let lattice_for_close = Arc::clone(&fixture.lattice);
+    let closer = thread::spawn(move || {
+        lattice_for_close.close();
+        close_done_tx.send(()).unwrap();
+    });
+
+    wait_until_deterministic("close to mark the gate closed", || {
+        fixture.lattice.gate.is_closed()
+    });
+    // While the in-flight update gate is held, new updates return immediately without entering,
+    // and `close` has not finished yet.
+    assert!(close_done_rx.try_recv().is_err());
+    {
+        let _hot = HotScope::enter();
+        fixture.lattice.update(&utilization(&ALL, 8.0));
+    }
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+    close_done_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    closer.join().unwrap();
+    assert_eq!(fixture.lattice.active_workers(), 0);
+}
+
+#[test]
+fn concurrent_updates_and_clear_wait_for_in_flight_update_and_resume() {
+    let fixture = Fixture::started(&ALL);
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let cleared_entered = Arc::new(AtomicBool::new(false));
+
+    let lattice_for_holder = Arc::clone(&fixture.lattice);
+    let holder = thread::spawn(move || {
+        let _guard = lattice_for_holder
+            .gate
+            .try_enter()
+            .expect("gate is open before clear");
+        entered_tx.send(()).unwrap();
+        release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    });
+    entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+    let lattice_for_clear = Arc::clone(&fixture.lattice);
+    let cleared_flag = Arc::clone(&cleared_entered);
+    let clearer = thread::spawn(move || {
+        lattice_for_clear
+            .clear(Duration::from_secs(10), || {
+                cleared_flag.store(true, Ordering::SeqCst);
+            })
+            .unwrap()
+    });
+
+    wait_until_deterministic("clear to set resetting bit", || {
+        fixture.lattice.gate.is_resetting()
+    });
+    assert!(
+        !cleared_entered.load(Ordering::SeqCst),
+        "clear must wait for the in-flight update to exit before running reset_while_drained"
+    );
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+    let reset = clearer.join().unwrap();
+    assert_eq!(reset.active_workers, 4);
+    assert!(cleared_entered.load(Ordering::SeqCst));
+
+    // Steady-state updates work normally again after clear completes.
+    {
+        let _hot = HotScope::enter();
+        fixture.lattice.update(&utilization(&ALL, 8.0));
+    }
+    for core in 0..4 {
+        wait_until_deterministic("post-clear steady-state tick", || {
+            fixture.clone_on(core).updates().len() == 2
+        });
     }
 }

@@ -364,7 +364,7 @@ fn a_shard_without_cores_primes_and_fails_the_frames_it_gets() {
 #[test]
 fn a_shard_without_cores_keeps_ingest_drained_until_a_core_appears() {
     let fixture = Fixture::started(&[]);
-    let distributor = fixture.shard.lock().distributor.clone().unwrap();
+    let distributor = fixture.shard.state.lock().distributor.clone().unwrap();
     assert!(distributor.edge().drain_flag().load(Ordering::SeqCst));
 
     fixture.rebalance(2, &[0]);
@@ -659,7 +659,7 @@ fn a_removed_core_that_returns_gets_a_new_edge() {
 fn a_removed_clone_closes_only_after_the_routes_to_it_return() {
     let fixture = Fixture::started(&[0, 2]);
     let removed = fixture.clone_on(2);
-    let distributor = fixture.shard.lock().distributor.clone().unwrap();
+    let distributor = fixture.shard.state.lock().distributor.clone().unwrap();
     let held = distributor.hold_routing();
 
     fixture.rebalance(2, &[0]);
@@ -677,7 +677,7 @@ fn a_removed_clone_closes_only_after_the_routes_to_it_return() {
 fn a_removed_clone_is_closed_even_if_the_distributor_drops_before_the_routes_to_it_return() {
     let fixture = Fixture::started(&[0, 2]);
     let removed = fixture.clone_on(2);
-    let distributor = fixture.shard.lock().distributor.clone().unwrap();
+    let distributor = fixture.shard.state.lock().distributor.clone().unwrap();
     let held = distributor.hold_routing();
     fixture.rebalance(2, &[0]);
     thread::sleep(Duration::from_millis(10));
@@ -818,4 +818,183 @@ fn a_shard_without_a_snapshot_places_clones_by_its_topology() {
     }
     fixture.shard.update(None, &topology(1, &[0, 3]));
     assert!(fixture.clone_on(0).updates().is_empty());
+}
+
+fn snapshot_with_quota(quota_cpus: f64) -> SocketSnapshot {
+    let utilization = HardwareUtilization::new(HardwareUtilizationParts {
+        quota_cpus,
+        global_effective_cpus: CpuSet::range(0, 2 * SPAN),
+        ..Default::default()
+    });
+    let all = topology(0, &(0..SPAN).collect::<Vec<_>>());
+    utilization
+        .socket_snapshot(0, &all.effective_core_to_cpu, quota_cpus)
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn shard_ticks_take_no_lifecycle_lock_inside_a_hot_scope() {
+    let fixture = Fixture::started(&[0, 2]);
+    let snap = snapshot();
+    let topo = topology(1, &[0, 2]);
+    {
+        let _hot = HotScope::enter();
+        for _ in 0..8 {
+            fixture.shard.update(Some(&snap), &topo);
+        }
+    }
+    assert_eq!(fixture.clone_on(0).updates().len(), 9);
+    assert_eq!(fixture.clone_on(2).updates().len(), 9);
+    assert!(!fixture.shard.is_rebalancing());
+}
+
+#[test]
+fn drop_frees_undrained_pending_clones_without_leaking() {
+    let registry = UpstreamRegistry::new();
+    let directory = CacheDirectory::new(registry.clone(), Topology::system().clone());
+    let upstream = LatticeEdge::new(&registry, Default::default());
+    let template = TestClone::template();
+    let shard = ControlPlaneShard::new(
+        &directory,
+        0,
+        "shard-drop",
+        template.clone(),
+        Duration::from_secs(10),
+        SPAN,
+    );
+    // `start` primes the shard and publishes the clones into `pending_clones` without ever running
+    // a steady-state tick to drain `pending_clones`.
+    shard.start(Some(&snapshot()), &topology(1, &[0, 2]), upstream.clone());
+    assert!(
+        !shard.pending_clones.is_empty_seq_cst(),
+        "pending_clones holds the undrained clone slice"
+    );
+
+    let weaks: Vec<Weak<TestClone>> = template
+        .spawned()
+        .into_iter()
+        .map(|clone| Arc::downgrade(&clone))
+        .collect();
+    assert_eq!(weaks.len(), 2);
+
+    // Release the template's recording vec and close/drop the shard and its upstream edge.
+    template.spawned.lock().unwrap().clear();
+    shard.close();
+    drop(shard);
+    drop(upstream);
+    drop(directory);
+    drop(template);
+
+    for (idx, weak) in weaks.iter().enumerate() {
+        assert!(
+            weak.upgrade().is_none(),
+            "clone {idx} leaked after shard close and drop"
+        );
+    }
+
+    // Also verify dropping a shard WITHOUT calling `close` frees an undrained `pending_clones`
+    // mailbox on `ControlPlaneShard::drop`.
+    let registry2 = UpstreamRegistry::new();
+    let directory2 = CacheDirectory::new(registry2.clone(), Topology::system().clone());
+    let upstream2 = LatticeEdge::new(&registry2, Default::default());
+    let template2 = TestClone::template();
+    let shard2 = ControlPlaneShard::new(
+        &directory2,
+        0,
+        "shard-drop-undrained",
+        template2.clone(),
+        Duration::from_secs(10),
+        SPAN,
+    );
+    shard2.start(Some(&snapshot()), &topology(1, &[0]), upstream2.clone());
+    let weak = Arc::downgrade(&template2.spawned()[0]);
+    template2.spawned.lock().unwrap().clear();
+    // Drop `shard2` directly while `pending_clones` still holds the clone slice (and clear the
+    // upstream edge so the distributor's downstream does not retain the clone).
+    upstream2.close();
+    drop(shard2);
+    drop(upstream2);
+    drop(directory2);
+    drop(template2);
+    assert!(
+        weak.upgrade().is_none(),
+        "undrained pending_clones must be freed when the shard drops"
+    );
+}
+
+#[test]
+fn contended_update_coalesces_latest_snapshot_without_blocking() {
+    let fixture = Fixture::started(&[0, 2]);
+    // Prime `tick_view` once, then hold the claim to simulate an overlapping tick.
+    fixture.update(1, &[0, 2]);
+    let held = fixture
+        .shard
+        .tick_view
+        .try_claim()
+        .expect("tick_view is free");
+
+    let shard = Arc::clone(&fixture.shard);
+    let submitter = thread::spawn(move || {
+        let _hot = HotScope::enter();
+        let topo = topology(1, &[0, 2]);
+        shard.update(Some(&snapshot_with_quota(6.0)), &topo);
+        shard.update(Some(&snapshot_with_quota(4.0)), &topo);
+    });
+    // Returns immediately without waiting for `held`.
+    submitter.join().unwrap();
+
+    fixture.shard.drain_tick_mailboxes(held);
+    // Initial start (quota 8.0 across 4 cores -> 2.0 per core) + warm tick (2.0) + latest
+    // coalesced snapshot (4.0 across 4 cores -> 1.0 per core). The superseded 6.0 snapshot was
+    // dropped.
+    for core in [0, 2] {
+        let quotas = fixture.clone_on(core).quotas.lock().unwrap().clone();
+        assert_eq!(quotas.len(), 3, "core {core}: {quotas:?}");
+        assert_eq!(
+            quotas[2], 1.0,
+            "core {core} received latest coalesced quota"
+        );
+    }
+}
+
+#[test]
+fn close_while_tick_holds_claim_drops_cached_clones_on_release() {
+    let fixture = Fixture::started(&[0, 2]);
+    // Drain `pending_clones` into `tick_view`.
+    fixture.update(1, &[0, 2]);
+    let weaks: Vec<Weak<TestClone>> = fixture
+        .spawned()
+        .into_iter()
+        .map(|clone| Arc::downgrade(&clone))
+        .collect();
+
+    let held = fixture
+        .shard
+        .tick_view
+        .try_claim()
+        .expect("tick_view is free");
+    fixture.shard.close();
+    // While `held` is alive, `tick_view` still owns its clone slice, and `close` placed an empty
+    // slice in `pending_clones`.
+    fixture.shard.drain_tick_mailboxes(held);
+
+    fixture.template.spawned.lock().unwrap().clear();
+    let Fixture {
+        upstream,
+        directory,
+        template,
+        shard,
+        ..
+    } = fixture;
+    drop(upstream);
+    drop(directory);
+    drop(template);
+    drop(shard);
+    for (idx, weak) in weaks.iter().enumerate() {
+        assert!(
+            weak.upgrade().is_none(),
+            "clone {idx} stayed alive in tick_view after close"
+        );
+    }
 }
