@@ -3,6 +3,22 @@
 Changes to the lattice's execution model, newest first. Each entry says what changed, why, how to use it, its exact
 semantics and the tests that pin it.
 
+## Portable `IoBackend` and `AsyncIo::backend()` on all platforms (`euhedral-io`) (2026-11-30)
+
+**What.** Moved `IoBackend` and `AsyncIo::backend()` out of the Linux/Android-only module into `euhedral-io/src/lib.rs` so both exist on every platform where `AsyncIo` builds. Extended `IoBackend` (`#[repr(u8)]`) with explicit discriminants for all four backends (`IoUring = 0`, `Positional = 1`, `Iocp = 2`, `IoRing = 3`), added `IoBackend::as_u8`, `IoBackend::from_u8`, `From<IoBackend> for u8`, and `Display`, and added `Engine::backend(&self) -> IoBackend` across `Uring`, `Positional`, `linux::Platform`, and `win::Engine`.
+
+**Why.** `IoBackend` and `AsyncIo::backend()` were previously gated behind Linux/Android `cfg`, forcing portable callers that log or inspect the active backend to add platform `cfg` guards at every call site and leaving Windows unable to report whether `AsyncIo` chose kernel IoRing or I/O completion ports.
+
+**How to use.** Call `io.backend()` on any platform where `AsyncIo` builds without platform `cfg` guards, match on `IoBackend::{IoUring, Positional, Iocp, IoRing}`, format it with `Display` (`"io_uring"`, `"positional"`, `"iocp"`, `"ioring"`), or encode and decode its `u8` discriminant with `as_u8()` / `u8::from(...)` and `IoBackend::from_u8(...)`.
+
+**Semantics.**
+- `IoBackend` has fixed `#[repr(u8)]` discriminants: `IoUring = 0`, `Positional = 1`, `Iocp = 2`, `IoRing = 3`. `IoBackend::from_u8` round-trips every defined variant and returns `None` for any value `>= 4`.
+- On Linux and Android, `AsyncIo::backend()` returns `IoBackend::IoUring` or `IoBackend::Positional` as before.
+- On Windows, `AsyncIo::backend()` returns `IoBackend::IoRing` when `AsyncIoOptions::windows_ioring` is enabled and the OS provides a non-emulated version 3+ kernel IoRing supporting file reads and writes, and `IoBackend::Iocp` otherwise.
+- `AsyncIo`'s `Debug` representation also includes the active `backend` field.
+
+**Tests.** `euhedral-io` unit tests (`lib.rs`, `tests`): `io_backend_discriminants_round_trip_and_reject_unknown_values`, `io_backend_display_names_all_variants`, `async_io_backend_is_callable_without_platform_cfg`; simulated Windows engine unit test (`win::tests`): `backend_reports_ioring_when_kernel_ring_is_active_and_iocp_otherwise`; Windows live tests (`win::live`): `both` backend assertions and `backend_reports_expected_windows_engine`; portable integration test (`tests/io_owned.rs`): `backend_is_queryable_portably`; README doctest exercises `AsyncIo::backend()` without platform guards.
+
 ## Positional fallback readiness uses `epoll` with `O(ready)` reaps (io) (2026-11-30)
 
 **What.** On Linux and Android, `euhedral-io`'s positional fallback engine (`Positional`) replaces per-reap `poll(2)` and full active-list scans with an engine-owned `epoll(7)` instance (`EPOLL_CLOEXEC`, closed on drop via `OwnedFd`), per-descriptor read/write waiter lists inside an operation slab with `O(1)` token cancel lookup, and indexed min-heaps for deadlines (`limit`) and open retries. `Positional::new` now returns `io::Result<Self>` so an `epoll_create1` failure surfaces from `AsyncIo::open` / `open_with_options`.

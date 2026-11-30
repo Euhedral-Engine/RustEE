@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use euhedral_core::frames::{Frame, FrameHeader};
 use euhedral_core::generics::LatticeSource;
-use euhedral_io::{AsyncIo, Cancelled, IoBuf, LimitPassed, OpOptions};
+use euhedral_io::{AsyncIo, Cancelled, IoBackend, IoBuf, LimitPassed, OpOptions};
 
 /// The frame a continuation emits: it has no work, the outcome went to the list.
 struct Ended(FrameHeader);
@@ -400,8 +400,7 @@ fn a_cancel_that_comes_after_the_completion_delivers_the_real_result_once_on(
         .unwrap();
     // On io_uring the kernel completed the receive during the submission, so this cancel comes after it. The
     // fallback ends the receive at its first visit: reap first, then cancel.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    if io.backend() == euhedral_io::IoBackend::Positional {
+    if io.backend() == IoBackend::Positional {
         drive(&io, || out.len() == 1);
     }
     io.cancel(id);

@@ -37,7 +37,7 @@ use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Sin
 
 use super::uring::{c_path, open_flags, socket_address};
 use super::{
-    AsyncIoOptions, Buf, Cancelled, Engine, LimitPassed, MAX_PIECE, OpId, Request, Then,
+    AsyncIoOptions, Buf, Cancelled, Engine, IoBackend, LimitPassed, MAX_PIECE, OpId, Request, Then,
     conclude as conclude_io,
 };
 
@@ -2208,5 +2208,9 @@ mod tests {
         assert_eq!(state.take_buffered_ready(), Some((slot, 1, Dir::Read)));
         assert_eq!(state.epoll.events_cursor, 2);
         assert_eq!(state.peek_buffered_ready(), None);
+    }
+
+    fn backend(&self) -> IoBackend {
+        IoBackend::Positional
     }
 }

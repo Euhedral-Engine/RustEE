@@ -17,7 +17,7 @@ from there. Like the rest of the control plane it owns no thread and nothing in 
 
 | Item | What it is |
 |---|---|
-| [`AsyncIo`](src/lib.rs) | A `LatticeSource` of continuations behind file and socket operations, with `AsyncIoOptions`. |
+| [`AsyncIo`](src/lib.rs) | A `LatticeSource` of continuations behind file and socket operations, with `AsyncIoOptions` and `IoBackend`. |
 | `IoBuf`, `IoDone`, `IoThen`, `IoMemory`, `IoDoneOwned`, `OpenSpec` (`Create`) | The buffer, the result, the continuation and the owned-memory contract of an operation. |
 | `RawFile`, `RawSock`, `OwnedFile`, `OwnedSock` | The handle aliases of the platform. |
 | `Continuation` | What turns a completed operation's result into the next frame. |
@@ -110,7 +110,7 @@ internally, each landing at its own offset. `read` stays as it was, for a `Vec`-
   operation, and one IoRing per submitting thread for file reads and writes where the OS has a
   kernel ring for both (Windows 11 22H2 and later; not one emulated in user mode). The ring
   functions are looked up at run time, so the library still loads where they are missing. A file
-  keeps its route: IoRing refuses a handle that belongs to a completion port. `AsyncIoOptions { windows_ioring: false, ..AsyncIoOptions::default() }` forces the port.
+  keeps its route: IoRing refuses a handle that belongs to a completion port. `AsyncIoOptions { windows_ioring: false, ..AsyncIoOptions::default() }` forces the port (`IoBackend::Iocp`; otherwise `backend()` returns `IoBackend::IoRing` when a kernel ring is active).
   Windows has no asynchronous open, rename or file length, so those run on the OS thread pool and leave their
   result in a queue the poll drains: the one place the crate uses threads it did not create. Handles must be
   opened for overlapped I/O (`open_path` does, and so do Rust's sockets) and must not skip the port
@@ -130,21 +130,32 @@ writes resubmitted for the rest, refusals delivered to the continuation, time li
 same counters.
 
 ```
-# #[cfg(any(target_os = "linux", target_os = "android"))]
-# {
 use euhedral_io::{AsyncIo, AsyncIoOptions, IoBackend};
 
-// Where io_uring works this is `IoUring`; where the system refuses it, `Positional`.
+// Portable on every platform: `IoUring` or `Positional` on Linux and Android,
+// `IoRing` or `Iocp` on Windows.
 let io = AsyncIo::open().unwrap();
-println!("asynchronous I/O runs on {:?}", io.backend());
+println!("asynchronous I/O runs on {} ({:?})", io.backend(), io.backend());
 
-// Choose the fallback on purpose (tests, or a deployment that wants it everywhere).
+# #[cfg(any(target_os = "linux", target_os = "android"))]
+# {
+// On Linux and Android, choose the fallback on purpose (tests, or a deployment that wants it everywhere).
 let io = AsyncIo::open_with_options(AsyncIoOptions {
     positional_io: true,
     ..AsyncIoOptions::default()
 })
 .unwrap();
 assert_eq!(io.backend(), IoBackend::Positional);
+# }
+# #[cfg(windows)]
+# {
+// On Windows, force completion ports even where the OS offers a kernel IoRing.
+let io = AsyncIo::open_with_options(AsyncIoOptions {
+    windows_ioring: false,
+    ..AsyncIoOptions::default()
+})
+.unwrap();
+assert_eq!(io.backend(), IoBackend::Iocp);
 # }
 ```
 

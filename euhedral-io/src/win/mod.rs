@@ -59,8 +59,8 @@ use self::sys::{
     is_nt_warning,
 };
 use super::{
-    AsyncIo, AsyncIoOptions, Buf, Cancelled, Engine as EngineTrait, LimitPassed, MAX_PIECE, OpId,
-    OpenSpec, Request, Then, conclude as conclude_io, invalid,
+    AsyncIo, AsyncIoOptions, Buf, Cancelled, Engine as EngineTrait, IoBackend, LimitPassed,
+    MAX_PIECE, OpId, OpenSpec, Request, Then, conclude as conclude_io, invalid,
 };
 
 mod handles;
@@ -2043,6 +2043,14 @@ impl EngineTrait for Engine {
         }
         // Operations of a ring that broke during this poll, and those that failed to build.
         self.poll_failed(poller, room, offer);
+    }
+
+    fn backend(&self) -> IoBackend {
+        if self.ring_files {
+            IoBackend::IoRing
+        } else {
+            IoBackend::Iocp
+        }
     }
 }
 
