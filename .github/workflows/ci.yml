@@ -89,6 +89,7 @@ jobs:
           python3 scripts/ci/test_affected.py
           python3 scripts/ci/test_miri_build.py
           python3 scripts/ci/test_workflow_twins.py
+          python3 scripts/ci/test_changelog_index.py
           python3 scripts/ci/test_device_check.py
           python3 scripts/ci/test_check_vendored_module.py
 

@@ -99,9 +99,9 @@ Asynchronous, backend-neutral GPU access for the RustEE control plane. A lattice
     no driver call, takes no lock, frees nothing, and allocates nothing while fewer than `UNPOLLED_RETIREMENTS` (252)
     statuses wait unpolled: the queue's chunk pool is seeded when the stream is made, and the owner's polling returns
     chunks to it (`tests/cuda_alloc.rs` counts every allocation of the process over 5600 retirements, in batches of 8
-    and of 100: zero). Past the bound the queue grows by allocating a chunk, which is what "unbounded" accepts. The pool
-    guards its stack with a try-lock inside `euhedral-data-structures`, which the separate lock audit tracks. A listener
-    is never touched by the callback.
+    and of 100: zero). Past the bound the queue grows by allocating a chunk, which is what "unbounded" accepts. The
+    chunk pool (`ChunkPool` in `euhedral-data-structures`) is a wait-free single-producer single-consumer ring of chunk
+    pointers, so neither retiring nor reusing a chunk takes a lock. A listener is never touched by the callback.
   - The retirement's number is not sent: a stream's callbacks run in the order they were enqueued, and each armed
     retirement enqueues one, so the n-th status that arrives belongs to the n-th retirement armed. The owner keeps what
     to do with each (a `PlainQueue` by number), and `poll_retired()` drains the queue and dispatches: `notify_retired(

@@ -321,8 +321,8 @@ class Twins(unittest.TestCase):
     def test_the_script_tests_run_in_both_files(self):
         for doc in (GITEA, GITHUB):
             text = "\n".join(runs(doc, "changes"))
-            for test in ["test_affected", "test_miri_build", "test_workflow_twins", "test_device_check",
-                         "test_check_vendored_module"]:
+            for test in ["test_affected", "test_miri_build", "test_workflow_twins", "test_changelog_index",
+                         "test_device_check", "test_check_vendored_module"]:
                 self.assertIn(f"scripts/ci/{test}.py", text)
 
     def test_a_push_diffs_against_the_commit_before_it(self):
