@@ -398,3 +398,72 @@ fn frame_box_and_typed_frame_are_send_across_threads() {
     assert_eq!(boxed.header().id_hash(), 99);
     assert!(boxed.downcast_ref::<TestFrame>().unwrap().executed);
 }
+
+#[test]
+fn frame_box_handles_over_aligned_body_layout_and_drop() {
+    use std::sync::atomic::AtomicUsize;
+
+    #[repr(align(64))]
+    struct Aligned64 {
+        value: u64,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Frame for Aligned64 {
+        fn execute(&mut self, header: &mut FrameHeader) -> Result<(), FrameError> {
+            assert_eq!((self as *const Self as usize) % 64, 0);
+            self.value += 1;
+            header.randomize_hash(self.value);
+            Ok(())
+        }
+    }
+
+    impl Drop for Aligned64 {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mut frame = FrameBox::new(
+        FrameHeader::new(42),
+        Aligned64 {
+            value: 10,
+            drops: drops.clone(),
+        },
+    );
+    assert_eq!(frame.header().id_hash(), 42);
+    assert!(frame.header().is_ordered());
+    frame.header_mut().randomize_hash(7);
+    assert!(!frame.header().is_ordered());
+    frame.header_mut().reset_hash();
+    assert!(frame.header().is_ordered());
+    frame.execute().unwrap();
+    assert!(!frame.header().is_ordered());
+    assert_eq!(
+        (frame.downcast_ref::<Aligned64>().unwrap() as *const Aligned64 as usize) % 64,
+        0
+    );
+
+    let typed = frame
+        .downcast::<Aligned64>()
+        .expect("matching over-aligned type recovers TypedFrame");
+    assert_eq!(typed.value, 11);
+    let (header, body) = typed.into_inner();
+    assert_eq!(header.id_hash(), 42);
+    assert!(!header.is_ordered());
+    assert_eq!(body.value, 11);
+    drop(body);
+    assert_eq!(drops.load(Ordering::Acquire), 1);
+
+    // Also exercise dropping an over-aligned body directly through FrameBox::drop.
+    let dropped_direct = FrameBox::new(
+        FrameHeader::new(43),
+        Aligned64 {
+            value: 20,
+            drops: drops.clone(),
+        },
+    );
+    drop(dropped_direct);
+    assert_eq!(drops.load(Ordering::Acquire), 2);
+}

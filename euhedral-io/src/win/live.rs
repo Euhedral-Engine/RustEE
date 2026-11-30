@@ -28,7 +28,6 @@ const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 
 /// A completion frame: carries what the operation ended with.
 struct Done {
-    header: FrameHeader,
     done: Option<IoDone>,
     raw: Option<std::io::Result<()>>,
 }
@@ -40,7 +39,6 @@ fn then(tag: u64) -> IoThen {
         FrameBox::new(
             FrameHeader::new(tag),
             Done {
-                header: FrameHeader::new(tag),
                 done: Some(done),
                 raw: None,
             },
@@ -53,7 +51,6 @@ fn unit_then(tag: u64) -> Continuation<std::io::Result<()>> {
         FrameBox::new(
             FrameHeader::new(tag),
             Done {
-                header: FrameHeader::new(tag),
                 done: None,
                 raw: Some(result),
             },
@@ -105,21 +102,13 @@ fn poll(io: &AsyncIo, count: usize) -> Vec<Done> {
         assert!(Instant::now() < deadline, "the operations did not complete");
         io.reap();
         io.pull(
-            &mut |frame| {
-                out.push(
-                    frame
-                        .downcast::<Done>()
-                        .expect("a Done frame")
-                        .into_inner()
-                        .1,
-                )
-            },
+            &mut |frame| out.push(frame.downcast::<Done>().expect("a Done frame")),
             &mut |_| false,
             u64::MAX,
         );
     }
-    out.sort_by_key(|done| done.header.id_hash());
-    out
+    out.sort_by_key(|done| done.header().id_hash());
+    out.into_iter().map(|done| done.into_inner().1).collect()
 }
 
 fn one(io: &AsyncIo) -> Done {
@@ -240,7 +229,6 @@ fn a_read_into_owned_memory_lands_in_place_and_returns_the_memory() {
                     FrameBox::new(
                         FrameHeader::new(tag),
                         Done {
-                            header: FrameHeader::new(tag),
                             done: None,
                             raw: None,
                         },
@@ -336,7 +324,6 @@ fn file_len_gives_the_size_of_an_open_file() {
                 FrameBox::new(
                     FrameHeader::new(1),
                     Done {
-                        header: FrameHeader::new(1),
                         done: None,
                         raw: Some(Ok(())),
                     },
@@ -373,7 +360,6 @@ fn open_write_and_rename_make_an_atomic_save() {
                 FrameBox::new(
                     FrameHeader::new(1),
                     Done {
-                        header: FrameHeader::new(1),
                         done: None,
                         raw: Some(Ok(())),
                     },
@@ -405,7 +391,6 @@ fn open_write_and_rename_make_an_atomic_save() {
                 FrameBox::new(
                     FrameHeader::new(4),
                     Done {
-                        header: FrameHeader::new(4),
                         done: None,
                         raw: Some(result.map(|_| ())),
                     },
@@ -511,7 +496,6 @@ fn an_accepted_socket_carries_bytes_both_ways() {
                 FrameBox::new(
                     FrameHeader::new(1),
                     Done {
-                        header: FrameHeader::new(1),
                         done: None,
                         raw: Some(Ok(())),
                     },
@@ -789,7 +773,6 @@ fn a_path_past_the_ordinary_limit_opens_as_a_verbatim_path() {
                 FrameBox::new(
                     FrameHeader::new(1),
                     Done {
-                        header: FrameHeader::new(1),
                         done: None,
                         raw: Some(Ok(())),
                     },

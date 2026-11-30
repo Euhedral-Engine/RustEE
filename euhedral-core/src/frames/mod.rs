@@ -619,12 +619,6 @@ impl<F: Frame> TypedFrame<F> {
         &self.raw
     }
 
-    /// Mutably borrows the underlying type-erased [`FrameBox`] view.
-    #[inline]
-    pub fn as_box_mut(&mut self) -> &mut FrameBox {
-        &mut self.raw
-    }
-
     /// Erases the concrete type into a [`FrameBox`] with zero allocation.
     #[inline]
     pub fn into_box(self) -> FrameBox {
