@@ -3,6 +3,21 @@
 Changes to the lattice's execution model, newest first. Each entry says what changed, why, how to use it, its exact
 semantics and the tests that pin it.
 
+## `AsyncIo` finishes reaped frames on drop and documents unbounded reaping (`euhedral-io`) (2026-11-29)
+
+**What.** `Front` now implements `Drop` to finish every reaped continuation frame that was not yet handed out (`out.held`, then `out.ready`) through `Frame::do_finally` in hand-out order, catching panics in each finalizer and its panic-payload drop so later frames still finalize and unwinding drops cannot abort. Documentation on `AsyncIo`, `Front`, `AsyncIo::reap`, and `euhedral-io/README.md` states both the drop finalizer contract (including panic containment) and why reaping drains all completed engine operations regardless of banked demand while `request` and `pull` enforce demand at hand-out.
+
+**Why.** `Front` previously had no `Drop` implementation, so dropping the last reference to an `AsyncIo` while frames sat in `out.held` or `out.ready` dropped them plainly without invoking `do_finally` (unlike `Completions`, which finishes both queues on drop). In addition, `Front::reap_ready` polls the engine with an unbounded room check (`&mut || true`) rather than capping by banked demand, and that contract needed to be stated explicitly rather than left implicit.
+
+**How to use.** No API changes. Continue to call `AsyncIo::complete` once `pending()` reaches zero during orderly shutdown. If an `AsyncIo` is dropped while already-reaped frames remain in `held` or `ready`, each such frame now has its `do_finally` called without `execute`; unreaped operations still in flight in the engine still run no continuation (their buffers are leaked by kernel-ring engines and freed by the positional engine).
+
+**Semantics.**
+- On the last drop of an `AsyncIo` (dropping `Front`), `out.held` is drained oldest-first and then `out.ready` is drained in reap order, invoking `Frame::do_finally` on every frame without running `execute` or `do_finally_with_error`. Each `do_finally` call and any panic-payload drop are caught so a panicking finalizer neither skips later frames nor aborts the process when `Front` drops during an unwind.
+- `Front::reap_ready` drains all completed operations from the engine regardless of banked `demand`: reaping and hand-out are separate layers, kernel completion queues must stay drained so backlogged operations can submit and multi-piece operations can advance, hand-driven `reap`/`pull` and lattice `pull` carry zero banked demand, and queued reaped frames remain bounded by the caller's in-flight submissions (`pending`).
+- `request` and `pull` strictly enforce `demand` and `stop` at hand-out and never deliver more frames than requested.
+
+**Tests.** `euhedral-io` portable unit tests (`lib.rs`, `tests`): `dropping_front_finishes_held_and_ready_frames_in_hand_out_order`, `dropping_front_finishes_ready_frames_when_none_are_held`, `dropping_front_finishes_held_frame_when_ready_is_empty`, `dropping_front_contains_finalizer_panics_across_held_and_ready`, `dropping_front_during_unwind_contains_finalizer_panics_without_aborting`, and `reap_ready_drains_engine_regardless_of_demand_while_hand_out_caps_delivery`. `euhedral-io` integration tests (`tests/key_frame.rs`, both `io_uring` and `positional` engines): `dropping_async_io_finishes_reaped_held_and_ready_frames_via_do_finally` and `reap_drains_completed_operations_with_zero_demand_while_request_caps_delivery`. The drop tests fail on the previous code's missing `Front::drop` or unguarded `do_finally` calls.
+
 ## Deterministic unit tests pin `Server`'s `max_connections` accept cap (`euhedral-net`) (2026-11-29)
 
 **What.** Added deterministic unit tests in `euhedral-net/src/server.rs` (`mod tests`) covering `ServerConfig::max_connections` at `0`, `1`, and `2`, driving the listener's event loop synchronously on the test thread while accepted connections and `AsyncIo` run on a real lattice.

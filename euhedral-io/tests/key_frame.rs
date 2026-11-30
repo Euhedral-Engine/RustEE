@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use euhedral_core::frames::{Failure, Frame, FrameHeader};
+use euhedral_core::frames::{Failure, Frame, FrameError, FrameHeader};
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_io::{AsyncIo, IoBuf};
 
@@ -417,5 +417,190 @@ fn a_reap_that_runs_while_a_pull_holds_the_hand_out_leaves_the_pushing_to_a_requ
 fn a_reap_that_runs_while_a_pull_holds_the_hand_out_leaves_the_pushing_to_a_request() {
     for open in common::engines() {
         a_reap_that_runs_while_a_pull_holds_the_hand_out_leaves_the_pushing_to_a_request_on(open);
+    }
+}
+
+#[derive(Default)]
+struct FinalizerRecord {
+    executed: Mutex<Vec<u64>>,
+    finished: Mutex<Vec<u64>>,
+    failed: Mutex<Vec<u64>>,
+}
+
+struct TrackedEnded {
+    header: FrameHeader,
+    record: Arc<FinalizerRecord>,
+}
+
+impl Frame for TrackedEnded {
+    fn header(&self) -> &FrameHeader {
+        &self.header
+    }
+
+    fn header_mut(&mut self) -> &mut FrameHeader {
+        &mut self.header
+    }
+
+    fn execute(&mut self) -> Result<(), FrameError> {
+        self.record
+            .executed
+            .lock()
+            .unwrap()
+            .push(self.header.id_hash());
+        Ok(())
+    }
+
+    fn do_finally(self: Box<Self>) {
+        self.record
+            .finished
+            .lock()
+            .unwrap()
+            .push(self.header.id_hash());
+    }
+
+    fn do_finally_with_error(self: Box<Self>, _error: FrameError) {
+        self.record
+            .failed
+            .lock()
+            .unwrap()
+            .push(self.header.id_hash());
+    }
+}
+
+fn dropping_async_io_finishes_reaped_held_and_ready_frames_via_do_finally_on(
+    open: fn() -> Arc<AsyncIo>,
+) {
+    use std::os::fd::AsRawFd;
+    let (_guard, file) = temp_file("drop-front", &[7; 4096]);
+    let io = open();
+    let record = Arc::new(FinalizerRecord::default());
+    let reaped_order = Arc::new(Mutex::new(Vec::new()));
+
+    for id in [1_u64, 2, 3, 4] {
+        let record = record.clone();
+        let reaped_order = reaped_order.clone();
+        io.read(
+            file.as_raw_fd(),
+            0,
+            IoBuf {
+                bytes: vec![0; 64],
+                filled: 0,
+            },
+            Box::new(move |done| {
+                assert_eq!(done.result.unwrap(), 64);
+                reaped_order.lock().unwrap().push(id);
+                Box::new(TrackedEnded {
+                    header: FrameHeader::new(id),
+                    record,
+                })
+            }),
+        )
+        .unwrap();
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut reaped = 0;
+    while reaped < 4 {
+        assert!(Instant::now() < deadline, "the reads did not complete");
+        reaped += io.reap();
+    }
+    let order = reaped_order.lock().unwrap().clone();
+    assert_eq!(order.len(), 4);
+
+    // Pull the first reaped frame and stop on the second: the second stays in `out.held`, while
+    // the third and fourth stay in `out.ready`.
+    let stop_id = order[1];
+    let mut handed = Vec::new();
+    let pulled = io.pull(
+        &mut |frame| handed.push(frame),
+        &mut |frame| frame.header().id_hash() == stop_id,
+        8,
+    );
+    assert_eq!(pulled, 1);
+    assert_eq!(handed[0].header().id_hash(), order[0]);
+    assert!(record.finished.lock().unwrap().is_empty());
+
+    // Dropping the last `Arc<AsyncIo>` must run `do_finally` on every reaped frame still in
+    // `out.held` and `out.ready`, in hand-out order.
+    drop(io);
+
+    assert_eq!(
+        *record.finished.lock().unwrap(),
+        order[1..],
+        "dropping AsyncIo must finish held and ready frames via do_finally in hand-out order"
+    );
+    assert!(record.executed.lock().unwrap().is_empty());
+    assert!(record.failed.lock().unwrap().is_empty());
+}
+
+#[test]
+fn dropping_async_io_finishes_reaped_held_and_ready_frames_via_do_finally() {
+    for open in common::engines() {
+        dropping_async_io_finishes_reaped_held_and_ready_frames_via_do_finally_on(open);
+    }
+}
+
+fn reap_drains_completed_operations_with_zero_demand_while_request_caps_delivery_on(
+    open: fn() -> Arc<AsyncIo>,
+) {
+    use std::os::fd::AsRawFd;
+    let (_guard, file) = temp_file("reap-demand", &[9; 4096]);
+    let io = open();
+    let keep = Arc::new(Keep::default());
+    io.clone().add_downstream(keep.clone());
+    let record = Arc::new(FinalizerRecord::default());
+    let reaped_order = Arc::new(Mutex::new(Vec::new()));
+
+    for id in [11_u64, 12, 13, 14] {
+        let record = record.clone();
+        let reaped_order = reaped_order.clone();
+        io.read(
+            file.as_raw_fd(),
+            0,
+            IoBuf {
+                bytes: vec![0; 64],
+                filled: 0,
+            },
+            Box::new(move |done| {
+                assert_eq!(done.result.unwrap(), 64);
+                reaped_order.lock().unwrap().push(id);
+                Box::new(TrackedEnded {
+                    header: FrameHeader::new(id),
+                    record,
+                })
+            }),
+        )
+        .unwrap();
+    }
+
+    // With zero banked demand, reaping still drains all completed operations from the engine and
+    // pushes nothing downstream.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut reaped = 0;
+    while reaped < 4 {
+        assert!(Instant::now() < deadline, "the reads did not complete");
+        reaped += io.reap();
+    }
+    let order = reaped_order.lock().unwrap().clone();
+    assert_eq!(order.len(), 4);
+    assert_eq!(keep.kept(), 0);
+    assert_eq!(io.pending(), 4);
+
+    // `request(2)` pushes exactly 2 frames downstream, leaving the other 2 queued in `ready`.
+    io.request(2);
+    assert_eq!(keep.kept(), 2);
+    assert_eq!(io.pending(), 2);
+
+    // Dropping `io` finishes the 2 un-handed-out frames via `do_finally`.
+    drop(io);
+    assert_eq!(*record.finished.lock().unwrap(), order[2..]);
+    assert!(record.executed.lock().unwrap().is_empty());
+    assert!(record.failed.lock().unwrap().is_empty());
+}
+
+#[test]
+fn reap_drains_completed_operations_with_zero_demand_while_request_caps_delivery() {
+    for open in common::engines() {
+        reap_drains_completed_operations_with_zero_demand_while_request_caps_delivery_on(open);
     }
 }

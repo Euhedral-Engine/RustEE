@@ -80,10 +80,16 @@ flight on it and `pending` does not count it. A connect that ended early leaves 
 The source side takes no lock: the continuations a pull's `stop` held back are plain state of the hand-out,
 and the downstream is a `DownstreamSlot`. **Reaping is a frame's work** (it asks the kernel, takes a lock and calls the
 continuations, at every visit): `request` and `pull` only hand out
-what was reaped, and `request` pushes one reap frame (a `pull` pushes nothing and hands no reap frame out) while operations are in flight, whose `execute` is
-`AsyncIo::reap` (a caller outside a lattice calls it before it pulls). A `request` that finds a hand-out running
-banks its demand and leaves a wakeup, which the next `request` serves (a `pull` pushes nothing, so it does not serve it
-as it lets go).
+what was reaped (within demand and `stop`), and `request` pushes one reap frame (a `pull` pushes nothing and hands no reap frame out) while operations are in flight, whose `execute` is
+`AsyncIo::reap` (a caller outside a lattice calls it before it pulls). Each reap drains every ended operation from the
+engine into the ready queue regardless of banked demand (keeping kernel completion queues clear for backlogged
+submissions, advancing multi-piece operations, and keeping hand-driven `reap`/`pull` and lattice `pull` live); the
+ready queue stays bounded by in-flight submissions, while `request` and `pull` enforce demand at hand-out. A `request`
+that finds a hand-out running banks its demand and leaves a wakeup, which the next `request` serves (a `pull` pushes
+nothing, so it does not serve it as it lets go). When the last reference to an `AsyncIo` drops, every continuation
+frame that was already reaped and not yet handed out (held or ready) finishes through `Frame::do_finally` in hand-out
+order (panics in a finalizer or its payload drop are contained so remaining frames still finish and unwinding drops do
+not abort), while unreaped operations still in flight in the engine run no continuation.
 
 **Reads into memory you own.** `read_into(file, offset, buf, then)` reads straight into a region the
 caller owns, such as a pinned host arena, so the bytes land in place with no copy. `buf` is any
@@ -175,8 +181,9 @@ assert_eq!(io.backend(), IoBackend::Positional);
   `io_uring_setup` but refuses `io_uring_enter` with `EPERM`, `EACCES` or `ENOSYS`
   gets the fallback too. On kernels before 5.12 a ring is charged to the memlock limit, and a refusal with `ENOMEM`
   there still fails the open: it is not a permission refusal.
-- **Dropping** an `AsyncIo` with operations in flight frees their buffers and runs no continuation: nothing
-  is in a kernel that could still write them (the io_uring engine leaks them instead).
+- **Dropping** an `AsyncIo` with unreaped operations in flight frees their buffers and runs no continuation: nothing
+  is in a kernel that could still write them (the io_uring engine leaks them instead). Any continuation frames already
+  reaped and waiting in the source finish through `Frame::do_finally` on drop.
 - `AsyncIoOptions::positional_io` forces the fallback where io_uring works; `windows_ioring` does not apply to it; the piece sizes do.
 
 ### Closing handles on Windows
