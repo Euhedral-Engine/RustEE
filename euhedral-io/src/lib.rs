@@ -2829,13 +2829,13 @@ mod tests {
             fn on_error(&self, _error: Failure) {}
         }
 
-        let options = super::AsyncIoOptions {
+        let options = AsyncIoOptions {
             positional_io: true,
             windows_ioring: false,
-            ..super::AsyncIoOptions::default()
+            ..AsyncIoOptions::default()
         };
-        let a = super::AsyncIo::open_with_options(options).unwrap();
-        let b = super::AsyncIo::open_with_options(options).unwrap();
+        let a = AsyncIo::open_with_options(options).unwrap();
+        let b = AsyncIo::open_with_options(options).unwrap();
         let cap_a = Arc::new(Capture::default());
         let cap_b = Arc::new(Capture::default());
         a.clone().add_downstream(cap_a.clone());

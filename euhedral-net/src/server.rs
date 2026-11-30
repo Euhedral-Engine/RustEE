@@ -971,9 +971,15 @@ mod tests {
         }
 
         fn expect_closed(&mut self) {
-            let mut byte = [0u8; 1];
-            let n = read_on(&mut self.stream, &mut byte).expect("peer read EOF");
-            assert_eq!(n, 0, "peer still sent bytes after close");
+            assert!(self.buf.is_empty(), "bytes the test did not expect");
+            let mut chunk = [0u8; 64];
+            match read_on(&mut self.stream, &mut chunk) {
+                Ok(0) => {}
+                Ok(n) => panic!("{n} unexpected bytes before the end"),
+                // A reset is the connection gone too.
+                Err(error) if error.kind() == ErrorKind::ConnectionReset => {}
+                Err(error) => panic!("no end of stream: {error}"),
+            }
         }
     }
 
