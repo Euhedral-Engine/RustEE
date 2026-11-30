@@ -61,7 +61,10 @@ pub use api::{
 };
 pub use args::{ArgMismatch, Args, Dim3, KernelArg, Launch, MAX_ALIGN, MAX_ARGS};
 pub use error::GpuError;
-pub use graph_cache::{DEFAULT_GRAPHS, GraphBody, GraphCache, GraphStats, Ran, SharedGraphCache};
+pub use graph_cache::{
+    DEFAULT_FAILED_AGE_OUT_USES, DEFAULT_GRAPHS, GraphBody, GraphCache, GraphStats,
+    MAX_FAILED_RECORDINGS, Ran, SharedGraphCache,
+};
 pub use hold::GraphHold;
 pub use lanes::{LaneSpec, OpenedLanes, SharedLanes, open_lane_sources, open_shared_lanes};
 pub use module_cache::{CacheKey, KeyMaterial, ModuleCache, cache_key};

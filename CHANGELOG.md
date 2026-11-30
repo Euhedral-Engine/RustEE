@@ -3,6 +3,23 @@
 Changes to the lattice's execution model, newest first. Each entry says what changed, why, how to use it, its exact
 semantics and the tests that pin it.
 
+## `SharedGraphCache` ages out failed-recording and unrecordable entries (`euhedral-gpu`) (2026-11-30)
+
+**What.** `SharedGraphCache` now ages out failed-recording and unrecordable entries after a configurable number of completed cache uses (`DEFAULT_FAILED_AGE_OUT_USES = 1024` by default, configured via `SharedGraphCache::with_capacity_and_age_out` and read via `SharedGraphCache::failed_age_out_uses`), reuses cleared and expired slots in its lock-free failed-recordings table, and reports aged-out unrecordable marks in `GraphStats::aged_out_unrecordable`. `DEFAULT_FAILED_AGE_OUT_USES` and `MAX_FAILED_RECORDINGS` are re-exported at the `euhedral-gpu` crate root.
+
+**Why.** Previously, a key whose recordings failed `MAX_FAILED_RECORDINGS` (3) times in a row stayed marked unrecordable forever, and cleared slots in the failed-recordings table were never reused, allowing the table to fill permanently over long runs.
+
+**How to use.** Existing callers of `SharedGraphCache::new` and `SharedGraphCache::with_capacity` inherit `DEFAULT_FAILED_AGE_OUT_USES` with no API change. Callers that want a shorter or longer aging window construct the cache with `SharedGraphCache::with_capacity_and_age_out(instances, failed_age_out_uses)?`, which refuses `failed_age_out_uses == 0` with `GpuError::Invalid`. Read `cache.stats().aged_out_unrecordable` alongside `unrecordable_keys`.
+
+**Semantics.**
+- The aging clock is the monotonic count of completed cache uses (`replays + records + rerecords + directs`), adding no extra atomic update on replay hits and using no wall-clock time.
+- Failure counts and unrecordable marks share one power-of-two lock-free table of 64-bit sequence-guarded `(seq, word, stamp)` slots with claim-verify-promote probe inserts, so transitioning to unrecordable, clearing on success (`recorded`), aging out, and reclaiming an expired slot are atomic, free of generation wraparound, and cannot leave duplicate slots for one key.
+- An unrecordable key remains unrecordable until `failed_age_out_uses` completed cache uses have elapsed since it was marked. Once aged out, `GraphStats::aged_out_unrecordable` increments exactly once (whether aged out on lookup or reclaimed by another key's probe), its slot is reused, and the key receives a fresh set of `MAX_FAILED_RECORDINGS` recording attempts.
+- A body that requests a library stream (`LaneStream::raw_stream`) and later ages out is re-detected by the host-only probe without attempting a device capture and continues to run directly on every unit.
+- `GraphCache` (the single-owner lane cache) has no failed-recordings or unrecordable table and is unchanged apart from carrying the new zero-initialized `GraphStats::aged_out_unrecordable` field.
+
+**Tests.** `euhedral-gpu` (`graph_cache::shared_tests`): `with_capacity_and_age_out_refuses_zero_uses`, `an_unrecordable_key_ages_out_after_the_configured_uses_and_records_again`, `an_aged_out_key_gets_a_fresh_set_of_recording_attempts_and_can_become_unrecordable_again`, `an_unrecordable_key_with_a_stale_instance_ages_out_and_rerecords_when_its_shape_changes`, `cleared_and_aged_out_failed_slots_are_reused_across_more_keys_than_the_table_holds`, `duplicate_slot_race_keeps_one_slot_and_counts_every_failure`, `concurrent_slot_zero_churn_and_failed_recordings_never_duplicate_or_lose_counts`, `slot_reuse_past_generation_wraparound_never_bricks_or_prematurely_expires`, `check_unrecordable_re_reads_slot_when_expired_entry_is_concurrently_reclaimed`, `concurrent_age_out_of_one_unrecordable_key_counts_once`, and `a_library_work_key_that_ages_out_reprobes_without_capturing`.
+
 ## Guard `Completions` drop/cancel finalizers against panics and clarify `complete()` docs (`euhedral-graph`) (2026-11-29)
 
 **What.** `Completions::drop`, `Completions::cancel`, `AfterRelease::drop`, `serve_requests`, and `reap_entered` now wrap every `frame.do_finally()`, marker reachability check during cancel, and user-object drop (`Ready`, `Wake`, `Pending`) in `catch_unwind(AssertUnwindSafe(...))`, log caught panics, and also guard dropping each caught panic payload inside `catch_unwind`. Updated `Completions` docs (`euhedral-graph/src/completions.rs`, `euhedral-graph/README.md`, `GLOSSARY.md`) to document what `complete()` does with pending and racing entries and what happens to entries whose condition never arrives while alive.
