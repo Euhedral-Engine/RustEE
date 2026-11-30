@@ -83,7 +83,8 @@ struct Entry<G: Gpu, K> {
 /// One lane's graphs, by key.
 ///
 /// Lookup, hit replay, and FIFO eviction at capacity run in `O(1)` time via a preallocated `HashMap`, [`Slab`], and
-/// intrusive [`ListHead`]; [`retain`](Self::retain) runs in a single `O(n)` pass without allocating.
+/// intrusive [`ListHead`]; [`retain`](Self::retain) runs in a single `O(n)` pass without allocating a scratch buffer
+/// (and without growing the preallocated stale list while `stale() + dropped <= capacity`).
 pub struct GraphCache<G: Gpu, K> {
     index: HashMap<K, usize>,
     entries: Slab<Entry<G, K>>,
@@ -127,7 +128,7 @@ impl<G: Gpu, K: Copy + Eq + Hash> GraphCache<G, K> {
             index: HashMap::with_capacity(capacity),
             entries: Slab::with_capacity(capacity),
             order: ListHead::new(),
-            stale: Vec::with_capacity(capacity.min(16)),
+            stale: Vec::with_capacity(capacity),
             enabled: true,
             capacity,
             stats: GraphStats::default(),
@@ -238,7 +239,7 @@ impl<G: Gpu, K: Copy + Eq + Hash> GraphCache<G, K> {
     }
 
     /// Moves the graphs whose key `keep` refuses to the stale list (an old shape, a released prepare) in a single `O(n)`
-    /// pass without allocating.
+    /// pass without allocating a scratch buffer (and without growing `stale` while `stale() + dropped <= capacity`).
     pub fn retain(&mut self, keep: impl Fn(&K) -> bool) {
         let mut cursor = self.order.front();
         while let Some(slot) = cursor {
@@ -949,11 +950,12 @@ impl Sightings {
 ///   arguments it holds.
 /// - **A second concurrent user of a key** finds the instance taken and does not wait or spin: it takes another free
 ///   instance of the key, or records one of its own and pools it for the next. The instances of a key settle at the peak
-///   number of workers that ran it at once, and a run after warm-up allocates nothing.
+///   number of workers that ran it at once, up to its home set's size (at most 8 per associative set, `4..=7` for smaller
+///   sets at uneven capacities above 8, or `capacity` when `capacity <= 8`), and a run after warm-up allocates nothing.
 /// - **A changed shape** (the body under a known key no longer matches the recording's fingerprint) runs for real and
 ///   records again, in place when the driver can update the executable.
 /// - **Capacity counts instances**, not keys. The pool is set-associative with at most 8 slots per set (one set covering
-///   the full capacity when `capacity <= 8`, giving exact global LRU; balanced sets of up to 8 slots for larger
+///   the full capacity when `capacity <= 8`, giving exact global LRU; balanced sets of `4..=8` slots for larger
 ///   capacities so lookup, reservation, and eviction stay `O(1)`): a full set evicts its least recently used free
 ///   instance (Java's `MAX_CAPTURES` is least recently used too). If every instance in the key's set is in use, the unit
 ///   runs directly: nothing is recorded to be thrown away. Dropping an instance is safe whatever its launches are doing:

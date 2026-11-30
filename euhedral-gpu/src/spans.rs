@@ -103,7 +103,7 @@ impl SpanBook {
         self.check(span, State::Closed)
     }
 
-    /// Frees a span's slot (read, or cancelled) in `O(1)` time; the span's handle is stale from here.
+    /// Frees a span's slot (read, or canceled) in `O(1)` time; the span's handle is stale from here.
     pub(crate) fn release(&mut self, span: Span) -> Result<(), GpuError> {
         let at = span.slot as usize;
         let Some(&(state, generation)) = self.slots.get(at) else {

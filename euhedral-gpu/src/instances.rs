@@ -352,10 +352,13 @@ impl<K: Copy + Eq, T> InstancePool<K, T> {
                 .is_ok()
             {
                 // Replacing a FREE slot with RECORDING keeps `live` unchanged.
+                // Construct the reservation before dropping the evicted value so an unwind in `T::drop` still releases
+                // the slot back to EMPTY and decrements `live`.
+                let reservation = self.reservation(index, tag);
                 // SAFETY: this thread owns the slot.
                 let old = slot.cell.with_mut(|cell| unsafe { (*cell).take() });
                 drop(old);
-                return Some(self.reservation(index, tag));
+                return Some(reservation);
             }
         }
         None
@@ -432,6 +435,7 @@ impl<K: Copy + Eq, T> InstancePool<K, T> {
 
 #[cfg(all(test, not(loom)))]
 mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
 
@@ -787,6 +791,72 @@ mod tests {
             assert_eq!(pool.len(), 1);
         }
     }
+
+    struct PanicOnDrop {
+        panic: bool,
+    }
+
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            if self.panic {
+                panic!("evicted value drop failed");
+            }
+        }
+    }
+
+    #[test]
+    fn a_panicking_eviction_drop_returns_the_slot_empty_and_keeps_len_exact() {
+        let pool = InstancePool::<u32, PanicOnDrop>::new(1);
+        pool.reserve(tag(1))
+            .unwrap()
+            .fill(1, PanicOnDrop { panic: true });
+        assert_eq!(pool.len(), 1);
+
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _ = pool.reserve(tag(2));
+        }));
+        assert!(panicked.is_err());
+
+        assert_eq!(pool.len(), 0);
+        assert!(!pool.contains(tag(1)));
+        assert!(!pool.contains(tag(2)));
+
+        let res = pool
+            .reserve(tag(2))
+            .expect("slot must be empty and reusable after eviction drop unwind");
+        res.fill(2, PanicOnDrop { panic: false });
+        assert_eq!(pool.len(), 1);
+        assert!(pool.contains(tag(2)));
+    }
+
+    #[test]
+    fn evicting_a_free_slot_and_dropping_the_reservation_unfilled_decrements_len_and_reuses_the_slot()
+     {
+        let pool = InstancePool::<u32, u32>::new(2);
+        pool.reserve(tag(1)).unwrap().fill(1, 10);
+        pool.reserve(tag(2)).unwrap().fill(2, 20);
+        // Touch key 2 so key 1 is the LRU victim.
+        drop(pool.take(&2, tag(2)).unwrap());
+        assert_eq!(pool.len(), 2);
+
+        // Full pool: reserve evicts FREE slot (key 1) -> RECORDING, keeping `live` unchanged.
+        let unfilled = pool.reserve(tag(3)).expect("evicts LRU FREE slot");
+        assert_eq!(pool.len(), 2, "FREE -> RECORDING keeps live unchanged");
+        assert!(!pool.contains(tag(1)), "evicted key is gone");
+        assert!(!pool.contains(tag(3)), "unfilled recording is not present");
+
+        // Dropping unfilled transitions RECORDING -> EMPTY and decrements `live`.
+        drop(unfilled);
+        assert_eq!(pool.len(), 1, "RECORDING -> EMPTY decrements live");
+        assert!(pool.contains(tag(2)), "non-evicted key remains");
+        assert!(!pool.contains(tag(3)));
+
+        // The EMPTY slot is reused without evicting key 2.
+        pool.reserve(tag(4)).unwrap().fill(4, 40);
+        assert_eq!(pool.len(), 2);
+        assert!(pool.contains(tag(2)), "key 2 was not evicted");
+        assert!(pool.contains(tag(4)));
+    }
 }
 
 /// The pool's handshake under every interleaving the memory model allows.
@@ -881,6 +951,90 @@ mod loom_tests {
                 pool.take(&9, 9).is_some(),
                 "an instance of the key is there"
             );
+        });
+    }
+
+    // Concurrent take+discard and reserve (evicting FREE or claiming EMPTY) + fill keep `live` exact and never exceed
+    // capacity or underflow.
+    #[test]
+    fn loom_eviction_and_discard_keep_live_exact() {
+        loom::model(|| {
+            let pool = Arc::new(InstancePool::<u32, u32>::new(1));
+            pool.reserve(1).unwrap().fill(1, 10);
+            let worker = {
+                let pool = pool.clone();
+                thread::spawn(move || {
+                    if let Some(lease) = pool.take(&1, 1) {
+                        lease.discard();
+                    }
+                    assert!(pool.len() <= 1);
+                })
+            };
+            let filled = if let Some(res) = pool.reserve(2) {
+                res.fill(2, 20);
+                true
+            } else {
+                false
+            };
+            worker.join().unwrap();
+            assert_eq!(pool.len(), usize::from(filled));
+            assert!(!pool.contains(1));
+            assert_eq!(pool.contains(2), filled);
+            if filled {
+                pool.take(&2, 2).expect("filled key is free").discard();
+                assert_eq!(pool.len(), 0);
+            } else {
+                pool.reserve(3)
+                    .expect("discarded slot is reusable")
+                    .fill(3, 30);
+                assert_eq!(pool.len(), 1);
+            }
+        });
+    }
+
+    // Evicting a FREE slot and dropping the Reservation unfilled (`FREE -> RECORDING -> EMPTY`) racing with another
+    // thread's reserve+fill keeps `live` within `0..=capacity` and exact after join.
+    #[test]
+    fn loom_unfilled_eviction_drop_and_reclaim_keep_live_exact() {
+        loom::model(|| {
+            let pool = Arc::new(InstancePool::<u32, u32>::new(1));
+            pool.reserve(1).unwrap().fill(1, 10);
+            let worker = {
+                let pool = pool.clone();
+                thread::spawn(move || {
+                    let res = pool.reserve(2);
+                    let reserved = res.is_some();
+                    drop(res);
+                    assert!(pool.len() <= 1);
+                    reserved
+                })
+            };
+            let filled = if let Some(res) = pool.reserve(3) {
+                res.fill(3, 30);
+                true
+            } else {
+                false
+            };
+            let worker_reserved = worker.join().unwrap();
+            assert!(filled || worker_reserved);
+            assert!(!pool.contains(1));
+            let has_3 = pool.contains(3);
+            assert_eq!(pool.len(), usize::from(has_3));
+            if !filled {
+                assert!(!has_3);
+                assert!(worker_reserved);
+            }
+            if !worker_reserved {
+                assert!(has_3);
+                assert!(filled);
+            }
+            if has_3 {
+                pool.take(&3, 3).expect("key 3 is free").discard();
+                assert_eq!(pool.len(), 0);
+            } else {
+                pool.reserve(4).expect("empty slot is reusable").fill(4, 40);
+                assert_eq!(pool.len(), 1);
+            }
         });
     }
 }
