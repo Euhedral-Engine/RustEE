@@ -19,7 +19,7 @@ use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, CString};
 use std::io;
 use std::os::fd::RawFd;
-use std::sync::atomic::{AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
@@ -85,12 +85,16 @@ struct Ring {
     /// Where this ring is in the engine's table: the lane of its operations' [`OpId`]s.
     index: u32,
     /// Pushing entries and entering the kernel: one claimant at a time. A thread that finds `sq`
-    /// claimed has already published its item to `incoming`; the holder re-checks `incoming` after
-    /// releasing with `release_seq_cst`.
+    /// claimed has already published its item to `incoming` and set `needs_flush`; the holder
+    /// re-checks `needs_flush` after releasing with `release_seq_cst`.
     sq: ClaimCell<Queue>,
     /// Lock-free hand-off queue for entries offered by submitters, cancellers, and short-piece
     /// resumptions. The `sq` claimant drains it into [`Queue::backlog`].
     incoming: Producer<Item, Multi>,
+    /// Dekker wakeup flag paired with `sq`: set only *after* `incoming.offer` publishes a slot (or
+    /// after `poll` frees room in `in_kernel`), cleared before `drain_incoming`, and re-checked
+    /// after `release_seq_cst`. Never signals for a merely reserved, unpublished queue slot.
+    needs_flush: AtomicBool,
     /// Reaping: one poll at a time, enforced by [`SourceCell`].
     cq: SourceCell<Consumer<Ended, Single>>,
     /// Lock-free generation-tagged table of active operations on this ring.
@@ -404,6 +408,7 @@ impl Ring {
                 ended: ended.producer(),
             }),
             incoming: incoming.producer(),
+            needs_flush: AtomicBool::new(false),
             cq: SourceCell::new(ended.consumer()),
             ops: OpSlab::new(MAX_OPS),
             in_kernel: AtomicUsize::new(0),
@@ -423,6 +428,18 @@ impl Ring {
             queued.is_ok(),
             "the unbounded incoming queue refused an entry"
         );
+        // Set only after `incoming.offer` returns (post-slot-publish) so a drainer never observes
+        // `needs_flush == true` for a reserved-but-unpublished queue slot. Using `swap` chains
+        // concurrent producers into a single release-acquire sequence with the drainer's
+        // `swap(false, SeqCst)`.
+        self.needs_flush.swap(true, Ordering::SeqCst);
+    }
+
+    /// Signals that work waits for `sq` (for example after freeing room in `in_kernel`) and
+    /// flushes if `sq` is free.
+    fn request_flush(&self, enter: &Enter) {
+        self.needs_flush.swap(true, Ordering::SeqCst);
+        self.flush_waiting(enter);
     }
 
     /// Records that the operation ended with its next piece never reaching the kernel.
@@ -537,30 +554,42 @@ impl Ring {
     }
 
     /// Hands over what waits (queued entries, a backlog, or entries an enter refused), unless
-    /// another thread holds `sq` right now: the holder re-checks `incoming` after releasing.
+    /// another thread holds `sq` right now: the holder re-checks `needs_flush` after releasing.
     ///
-    /// # Why no published entry is stranded
+    /// # Why no published entry is stranded and nothing spins
     ///
-    /// A pusher P publishes its entry to `incoming` (advancing `tail` with `AcqRel` and marking
-    /// the slot full with `Release`), executes a `SeqCst` fence, and attempts `sq.try_claim()`
-    /// (`SeqCst`). If P fails to claim, the holder H unlocks later in `sq`'s modification order
-    /// via `release_seq_cst()` (`SeqCst` store + `SeqCst` fence) and reads `incoming.is_empty()`.
-    /// By the `SeqCst` fence-fence ordering, H's read after its fence observes P's tail advance
-    /// before P's fence and loops to claim and drain it.
+    /// A producer P publishes its entry to `incoming` (`Release` on the slot), sets `needs_flush`
+    /// via `swap(true, SeqCst)`, and attempts `sq.try_claim()` (`SeqCst` CAS). A holder H clears
+    /// `needs_flush` via `swap(false, SeqCst)` before `drain_incoming()`, releases `sq` via
+    /// `release_seq_cst()` (`SeqCst` store + fence), and reads `needs_flush.load(SeqCst)`.
+    ///
+    /// - If P fails `try_claim()`, P's `swap(true)` precedes P's failed `try_claim()`, which
+    ///   precedes H's `release_seq_cst()`, which precedes H's `load(SeqCst)` in the total `SeqCst`
+    ///   order. Thus H observes `true` and loops to drain P's entry (or a later holder's
+    ///   `swap(false)` already synchronized with P's `swap(true)` and drained it).
+    /// - Because `needs_flush` is set only after `incoming.offer` returns, a producer paused
+    ///   between reserving a queue slot and publishing it leaves `needs_flush == false`: H exits
+    ///   cleanly without spinning, and the paused producer sets `needs_flush = true` and drains
+    ///   both its own slot and any slots published behind it once it resumes.
     fn flush_waiting(&self, enter: &Enter) {
+        self.flush_waiting_with(enter, Self::drain_incoming);
+    }
+
+    fn flush_waiting_with(&self, enter: &Enter, mut drain: impl FnMut(&mut Queue)) {
         loop {
-            // Pairs with `release_seq_cst` below: either this thread claims `sq`, or the holder's
-            // re-check of `incoming.is_empty()` observes the entry offered before this fence.
-            fence(Ordering::SeqCst);
             let Some(mut queue) = self.sq.try_claim() else {
                 return;
             };
-            Self::drain_incoming(&mut queue);
+            // Clear before draining: `swap(false, SeqCst)` synchronizes with every prior
+            // `swap(true, SeqCst)` so `drain` observes every item published before this swap, while
+            // any later publish sets `needs_flush` back to `true` for the post-release re-check.
+            self.needs_flush.swap(false, Ordering::SeqCst);
+            drain(&mut queue);
             if queue.unsubmitted || !queue.backlog.is_empty() {
                 self.flush(&mut queue, enter);
             }
             queue.release_seq_cst();
-            if self.incoming.is_empty() {
+            if !self.needs_flush.load(Ordering::SeqCst) {
                 return;
             }
         }
@@ -988,6 +1017,7 @@ impl Engine for Uring {
                     }
                 }
             }
+            let mut freed_in_kernel = false;
             loop {
                 if !room() {
                     break;
@@ -1003,13 +1033,14 @@ impl Engine for Uring {
                     break;
                 };
                 ring.in_kernel.fetch_sub(1, Ordering::AcqRel);
+                freed_in_kernel = true;
                 if user_data == IGNORED {
                     continue;
                 }
                 match ring.reap_one(user_data, Arrival::Completion(result), self.max_piece) {
                     Reaped::Ended(op, result) => {
                         if !offer(conclude(op, result)) {
-                            ring.flush_waiting(&*self.enter);
+                            ring.request_flush(&*self.enter);
                             return;
                         }
                     }
@@ -1020,7 +1051,9 @@ impl Engine for Uring {
                 }
             }
             // Room freed in the completion queue may let the backlog in.
-            ring.flush_waiting(&*self.enter);
+            if freed_in_kernel {
+                ring.request_flush(&*self.enter);
+            }
         }
     }
 
@@ -1074,7 +1107,6 @@ mod tests {
     use std::io::{Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::path::PathBuf;
-    use std::sync::atomic::AtomicBool;
     use std::sync::{Mutex, MutexGuard, PoisonError};
     use std::time::{Duration, Instant};
 
@@ -4814,5 +4846,280 @@ mod tests {
                 });
             }
         }
+    }
+
+    /// When a producer has reserved a slot in `incoming` and paused before publishing it (so
+    /// `incoming.is_empty()` is `false` while `drain_incoming` stops at the unpublished slot and
+    /// drains nothing), `flush_waiting` must exit after clearing `needs_flush` instead of
+    /// spinning on `incoming.is_empty()`. Once the paused producer publishes and signals
+    /// `needs_flush`, both its slot and any slot published behind it drain cleanly.
+    #[test]
+    fn flush_waiting_exits_without_spinning_when_incoming_has_unpublished_slot() {
+        let ring = Ring::new(0, RING_ENTRIES).unwrap();
+        let enter: &Enter = &|submitter: &Submitter<'_>| submitter.submit();
+
+        // Simulate producer B reserving slot 1 (paused before publishing: `incoming` is non-empty,
+        // `needs_flush` not yet set by B) and producer A reserving + publishing slot 2 and setting
+        // `needs_flush = true`.
+        assert!(
+            ring.incoming
+                .offer(Item::One(opcode::Nop::new().build().user_data(1)))
+                .is_ok(),
+            "unbounded queue"
+        );
+        ring.offer(Item::One(opcode::Nop::new().build().user_data(2)));
+        assert!(!ring.incoming.is_empty());
+        assert!(ring.needs_flush.load(Ordering::Acquire));
+
+        // While slot 1 is unpublished, `drain_all` stops at slot 1 without advancing `head`,
+        // leaving `incoming.is_empty() == false`. `flush_waiting` must clear `needs_flush` and
+        // exit after a single pass rather than spinning.
+        let mut drain_calls = 0usize;
+        ring.flush_waiting_with(enter, |_queue| {
+            drain_calls += 1;
+            assert!(
+                drain_calls <= 1,
+                "flush_waiting spun when incoming had an unpublished reserved slot"
+            );
+        });
+        assert_eq!(drain_calls, 1);
+        assert!(!ring.needs_flush.load(Ordering::Acquire));
+        assert!(
+            !ring.incoming.is_empty(),
+            "simulated unpublished slots remain until producer B resumes"
+        );
+
+        // Producer B resumes, finishes publishing slot 1, sets `needs_flush`, and flushes: both
+        // slot 1 and slot 2 drain and reach the kernel.
+        ring.request_flush(enter);
+        let queue = ring.sq.try_claim().expect("sq free after flush");
+        assert!(ring.incoming.is_empty());
+        assert!(queue.backlog.is_empty());
+        assert!(!queue.unsubmitted);
+        assert!(!ring.needs_flush.load(Ordering::Acquire));
+        assert_eq!(ring.in_kernel.load(Ordering::Acquire), 2);
+    }
+
+    /// Deterministically proves the Dekker handoff between `Ring::offer` (`needs_flush`) and
+    /// `Ring::flush_waiting`: a thread that offers while another thread holds `sq` returns
+    /// immediately without waiting, and the `sq` holder drains and submits the offered item on its
+    /// post-release re-check.
+    #[test]
+    fn flush_waiting_handoff_drains_item_offered_while_sq_is_claimed() {
+        struct Gate {
+            in_enter: AtomicBool,
+            release_enter: AtomicBool,
+            abort: AtomicBool,
+            enter_calls: AtomicUsize,
+            noop_calls: AtomicUsize,
+            deadline: Instant,
+        }
+        struct AbortOnDrop<'a>(&'a AtomicBool);
+        impl Drop for AbortOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let ring = Ring::new(0, RING_ENTRIES).unwrap();
+        let gate = Arc::new(Gate {
+            in_enter: AtomicBool::new(false),
+            release_enter: AtomicBool::new(false),
+            abort: AtomicBool::new(false),
+            enter_calls: AtomicUsize::new(0),
+            noop_calls: AtomicUsize::new(0),
+            deadline: Instant::now() + Duration::from_secs(10),
+        });
+
+        let gate_for_enter = gate.clone();
+        let gated_enter: Box<Enter> = Box::new(move |submitter: &Submitter<'_>| {
+            let call = gate_for_enter.enter_calls.fetch_add(1, Ordering::AcqRel);
+            if call == 0 {
+                gate_for_enter.in_enter.store(true, Ordering::Release);
+                while !gate_for_enter.release_enter.load(Ordering::Acquire) {
+                    assert!(
+                        !gate_for_enter.abort.load(Ordering::Acquire),
+                        "peer thread aborted"
+                    );
+                    assert!(
+                        Instant::now() < gate_for_enter.deadline,
+                        "peer did not finish offering while sq was held"
+                    );
+                    std::thread::yield_now();
+                }
+            }
+            submitter.submit()
+        });
+        let gate_for_noop = gate.clone();
+        let noop_enter: Box<Enter> = Box::new(move |submitter: &Submitter<'_>| {
+            gate_for_noop.noop_calls.fetch_add(1, Ordering::AcqRel);
+            submitter.submit()
+        });
+
+        std::thread::scope(|scope| {
+            let holder = scope.spawn(|| {
+                let mut guard = Some(AbortOnDrop(&gate.abort));
+                ring.offer(Item::One(opcode::Nop::new().build().user_data(1)));
+                ring.flush_waiting(&*gated_enter);
+                if let Some(g) = guard.take() {
+                    std::mem::forget(g);
+                }
+            });
+
+            let contender = scope.spawn(|| {
+                let mut guard = Some(AbortOnDrop(&gate.abort));
+                while !gate.in_enter.load(Ordering::Acquire) {
+                    assert!(!gate.abort.load(Ordering::Acquire), "holder thread aborted");
+                    assert!(Instant::now() < gate.deadline, "holder never entered sq");
+                    std::thread::yield_now();
+                }
+                ring.offer(Item::One(opcode::Nop::new().build().user_data(2)));
+                // Must return immediately while `holder` still owns `sq`.
+                ring.flush_waiting(&*noop_enter);
+                // Releasing `holder` only after `flush_waiting` returned proves non-blocking
+                // contention handling.
+                gate.release_enter.store(true, Ordering::Release);
+                if let Some(g) = guard.take() {
+                    std::mem::forget(g);
+                }
+            });
+
+            holder.join().unwrap();
+            contender.join().unwrap();
+        });
+
+        assert_eq!(gate.noop_calls.load(Ordering::Acquire), 0);
+        assert_eq!(gate.enter_calls.load(Ordering::Acquire), 2);
+        let queue = ring.sq.try_claim().expect("sq free");
+        assert!(ring.incoming.is_empty());
+        assert!(queue.backlog.is_empty());
+        assert!(!queue.unsubmitted);
+        assert!(!ring.needs_flush.load(Ordering::Acquire));
+        assert_eq!(ring.in_kernel.load(Ordering::Acquire), 2);
+    }
+
+    /// Deterministically proves that freeing `in_kernel` room and calling `request_flush` while
+    /// another thread holds `sq` causes the `sq` holder to loop after releasing and immediately
+    /// push the waiting backlog entry into the kernel.
+    #[test]
+    fn request_flush_after_freeing_in_kernel_hands_off_backlog_to_sq_holder() {
+        struct Gate {
+            in_enter: AtomicBool,
+            release_enter: AtomicBool,
+            abort: AtomicBool,
+            enter_calls: AtomicUsize,
+            noop_calls: AtomicUsize,
+            deadline: Instant,
+        }
+        struct AbortOnDrop<'a>(&'a AtomicBool);
+        impl Drop for AbortOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let ring = Ring::new(0, 4).unwrap();
+        let op_limit = ring.capacity - ring.reserve;
+        assert!(op_limit >= 2);
+        let direct_enter: &Enter = &|submitter: &Submitter<'_>| submitter.submit();
+
+        // Fill `in_kernel` to `op_limit` (SQ holds 4 entries per submit while CQ holds 8), then
+        // leave one operation waiting in `backlog`.
+        for i in 0..op_limit {
+            ring.offer(Item::One(opcode::Nop::new().build().user_data(i as u64)));
+        }
+        while ring.in_kernel.load(Ordering::Acquire) < op_limit {
+            ring.flush_waiting(direct_enter);
+        }
+        assert_eq!(ring.in_kernel.load(Ordering::Acquire), op_limit);
+
+        ring.offer(Item::One(
+            opcode::Nop::new().build().user_data(op_limit as u64),
+        ));
+        ring.flush_waiting(direct_enter);
+        {
+            let queue = ring.sq.try_claim().expect("sq free");
+            assert_eq!(queue.backlog.len(), 1);
+            assert_eq!(ring.in_kernel.load(Ordering::Acquire), op_limit);
+        }
+
+        // Thread 1 claims `sq` via a cancel flush (which enters the kernel while `op_limit` ops
+        // are still in kernel, leaving the backlogged op untouched) and pauses inside `enter`.
+        // Thread 2 simulates a CQE freeing one `in_kernel` slot, calls `request_flush` (returns
+        // immediately), and unblocks Thread 1, which loops and submits the backlogged op.
+        let gate = Arc::new(Gate {
+            in_enter: AtomicBool::new(false),
+            release_enter: AtomicBool::new(false),
+            abort: AtomicBool::new(false),
+            enter_calls: AtomicUsize::new(0),
+            noop_calls: AtomicUsize::new(0),
+            deadline: Instant::now() + Duration::from_secs(10),
+        });
+
+        let gate_for_enter = gate.clone();
+        let gated_enter: Box<Enter> = Box::new(move |submitter: &Submitter<'_>| {
+            let call = gate_for_enter.enter_calls.fetch_add(1, Ordering::AcqRel);
+            if call == 0 {
+                gate_for_enter.in_enter.store(true, Ordering::Release);
+                while !gate_for_enter.release_enter.load(Ordering::Acquire) {
+                    assert!(
+                        !gate_for_enter.abort.load(Ordering::Acquire),
+                        "poller thread aborted"
+                    );
+                    assert!(
+                        Instant::now() < gate_for_enter.deadline,
+                        "poller never freed kernel room"
+                    );
+                    std::thread::yield_now();
+                }
+            }
+            submitter.submit()
+        });
+        let gate_for_noop = gate.clone();
+        let noop_enter: Box<Enter> = Box::new(move |submitter: &Submitter<'_>| {
+            gate_for_noop.noop_calls.fetch_add(1, Ordering::AcqRel);
+            submitter.submit()
+        });
+
+        std::thread::scope(|scope| {
+            let holder = scope.spawn(|| {
+                let mut guard = Some(AbortOnDrop(&gate.abort));
+                // Offer an async cancel for an unrelated user_data; it uses the CQ reserve so
+                // `flush` calls `gated_enter` while the backlogged op still cannot enter.
+                ring.offer(Item::Cancel(u64::MAX - 1));
+                ring.flush_waiting(&*gated_enter);
+                if let Some(g) = guard.take() {
+                    std::mem::forget(g);
+                }
+            });
+
+            let poller = scope.spawn(|| {
+                let mut guard = Some(AbortOnDrop(&gate.abort));
+                while !gate.in_enter.load(Ordering::Acquire) {
+                    assert!(!gate.abort.load(Ordering::Acquire), "holder thread aborted");
+                    assert!(Instant::now() < gate.deadline, "holder never entered sq");
+                    std::thread::yield_now();
+                }
+                // Free two slots (one for the reaped op and one for the cancel) so `op_limit` has
+                // room for the waiting backlog operation.
+                ring.in_kernel.fetch_sub(2, Ordering::AcqRel);
+                ring.request_flush(&*noop_enter);
+                gate.release_enter.store(true, Ordering::Release);
+                if let Some(g) = guard.take() {
+                    std::mem::forget(g);
+                }
+            });
+
+            holder.join().unwrap();
+            poller.join().unwrap();
+        });
+
+        assert_eq!(gate.noop_calls.load(Ordering::Acquire), 0);
+        assert_eq!(gate.enter_calls.load(Ordering::Acquire), 2);
+        let queue = ring.sq.try_claim().expect("sq free");
+        assert!(queue.backlog.is_empty());
+        assert!(!queue.unsubmitted);
+        assert!(!ring.needs_flush.load(Ordering::Acquire));
+        assert_eq!(ring.in_kernel.load(Ordering::Acquire), op_limit);
     }
 }

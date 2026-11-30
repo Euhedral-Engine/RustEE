@@ -671,7 +671,7 @@ mod tests {
         let ops_count = if cfg!(miri) { 24 } else { 400 };
         let slab: OpSlab<SimOp> = OpSlab::new(if cfg!(miri) { 16 } else { 64 });
         let submitted_q: MpmcQueue<u64> = MpmcQueue::with_pool(32, 2);
-        let to_cancel_q: MpmcQueue<u64> = MpmcQueue::with_pool(32, 2);
+        let to_cancel_q: MpmcQueue<(usize, u64)> = MpmcQueue::with_pool(32, 2);
         let sub_tx = submitted_q.producer();
         let sub_rx = submitted_q.consumer();
         let cancel_tx = to_cancel_q.producer();
@@ -679,12 +679,12 @@ mod tests {
 
         let done_reaping = AtomicBool::new(false);
         let abort = AtomicBool::new(false);
-        let cancelled_offers = AtomicUsize::new(0);
+        let cancel_offers: Vec<AtomicUsize> = (0..ops_count).map(|_| AtomicUsize::new(0)).collect();
 
         let completed_ids = thread::scope(|scope| {
             let submitter = scope.spawn(|| {
                 let mut abort_guard = Some(StopOnDrop(&abort));
-                for id in 0..ops_count {
+                for (id, cancel_count) in cancel_offers.iter().enumerate() {
                     let slot = loop {
                         if abort.load(Ordering::Acquire) {
                             return;
@@ -699,10 +699,10 @@ mod tests {
                         slab.open(slot, SimOp { id, pieces_left }, |_, _| ());
                     let _ = sub_tx.offer(ud);
                     if id % 2 == 0 {
-                        let _ = cancel_tx.offer(ud);
+                        let _ = cancel_tx.offer((id, ud));
                     }
                     if slab.finish_issue(slot, generation, piece) {
-                        cancelled_offers.fetch_add(1, Ordering::Relaxed);
+                        cancel_count.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 if let Some(guard) = abort_guard.take() {
@@ -716,9 +716,9 @@ mod tests {
                     if abort.load(Ordering::Acquire) {
                         return;
                     }
-                    if let Some(ud) = cancel_rx.poll() {
+                    if let Some((id, ud)) = cancel_rx.poll() {
                         if slab.request_cancel(ud) == CancelAction::OfferCancel {
-                            cancelled_offers.fetch_add(1, Ordering::Relaxed);
+                            cancel_offers[id].fetch_add(1, Ordering::Relaxed);
                         }
                         continue;
                     }
@@ -761,7 +761,7 @@ mod tests {
                             Ok(next_piece) => {
                                 let _ = sub_tx.offer(ud);
                                 if cell.finish_issue(generation, next_piece) {
-                                    cancelled_offers.fetch_add(1, Ordering::Relaxed);
+                                    cancel_offers[op_id].fetch_add(1, Ordering::Relaxed);
                                 }
                             }
                             Err(()) => {
@@ -791,5 +791,19 @@ mod tests {
         assert_eq!(completed_ids.len(), ops_count);
         let unique: HashSet<usize> = completed_ids.into_iter().collect();
         assert_eq!(unique.len(), ops_count, "every op completed exactly once");
+        for (id, count) in cancel_offers.iter().enumerate() {
+            let offers = count.load(Ordering::Relaxed);
+            if id % 2 == 0 {
+                assert!(
+                    offers <= 1,
+                    "cancelled op {id} offered {offers} cancels (expected at most 1)"
+                );
+            } else {
+                assert_eq!(
+                    offers, 0,
+                    "uncancelled op {id} unexpectedly offered {offers} cancels"
+                );
+            }
+        }
     }
 }
