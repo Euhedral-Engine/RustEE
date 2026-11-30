@@ -988,15 +988,18 @@ fn wait_until_deterministic(what: &str, mut condition: impl FnMut() -> bool) {
 fn ticks_take_no_lifecycle_lock_inside_a_hot_scope() {
     let fixture = Fixture::started(&ALL);
     let sample = utilization(&ALL, 8.0);
-    {
-        let _hot = HotScope::enter();
-        for _ in 0..8 {
+    for tick in 1..=8 {
+        {
+            let _hot = HotScope::enter();
             fixture.lattice.update(&sample);
         }
-    }
-    for core in 0..4 {
+        let expected = 1 + tick;
+        // Wait until every clone has received this tick and both shard tasks have exited the
+        // update gate (releasing each shard's tick_view) before issuing the next tick, since
+        // concurrent steady-state updates for the same shard are skipped by design.
         wait_until_deterministic("steady-state tick updates", || {
-            fixture.clone_on(core).updates().len() == 9
+            (0..4).all(|core| fixture.clone_on(core).updates().len() == expected)
+                && fixture.lattice.gate.state.load(Ordering::Acquire) & GATE_IN_FLIGHT_MASK == 0
         });
     }
     assert_eq!(fixture.template.spawned().len(), 4);
