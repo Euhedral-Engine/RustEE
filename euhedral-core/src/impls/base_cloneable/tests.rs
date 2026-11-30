@@ -401,11 +401,31 @@ fn a_default_lattice_runs_frames_end_to_end() {
     lattice.close();
 }
 
-/// Waits in `execute` until released (or 2 s pass), like a frame whose source stalls.
+/// Hang-guard ceiling for [`Blocking`]; strictly longer than [`PATIENCE`] so a held blocker never
+/// self-releases before [`wait_until`] times out.
+const BLOCKER_CEILING: Duration = Duration::from_secs(30);
+
+/// Releases a [`Blocking`] frame and closes the lattice on drop, so a panicking assertion never
+/// leaves a worker blocked until [`BLOCKER_CEILING`].
+struct BlockerGuard {
+    release: Arc<AtomicBool>,
+    lattice: Arc<ControlPlaneLattice>,
+}
+
+impl Drop for BlockerGuard {
+    fn drop(&mut self) {
+        self.release.store(true, Ordering::Release);
+        self.lattice.close();
+    }
+}
+
+/// Waits in `execute` until released (or [`BLOCKER_CEILING`] elapses), like a frame whose source
+/// stalls.
 struct Blocking {
     header: FrameHeader,
     started: Arc<AtomicBool>,
     release: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
 }
 
 impl Frame for Blocking {
@@ -419,10 +439,11 @@ impl Frame for Blocking {
 
     fn execute(&mut self) -> Result<(), FrameError> {
         self.started.store(true, Ordering::Release);
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + BLOCKER_CEILING;
         while !self.release.load(Ordering::Acquire) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(1));
         }
+        self.finished.store(true, Ordering::Release);
         Ok(())
     }
 }
@@ -578,16 +599,21 @@ fn a_polling_lattice_runs_the_frames_queued_behind_one_that_blocks() {
     };
     let started = Arc::new(AtomicBool::new(false));
     let release = Arc::new(AtomicBool::new(false));
+    let blocker_finished = Arc::new(AtomicBool::new(false));
+    let _guard = BlockerGuard {
+        release: release.clone(),
+        lattice: lattice.clone(),
+    };
     // Ordered with an even hash: the core's first worker takes it and blocks.
     source.accept(Box::new(Blocking {
         header: FrameHeader::new(0x10),
         started: started.clone(),
         release: release.clone(),
+        finished: blocker_finished.clone(),
     }));
     wait_until("the blocker to start", || started.load(Ordering::Acquire));
 
     let done = Arc::new(AtomicU64::new(0));
-    let sent = Instant::now();
     for seq in 0..512 {
         let mut header = FrameHeader::new(0x20);
         header.randomize_hash(seq + 1);
@@ -599,17 +625,19 @@ fn a_polling_lattice_runs_the_frames_queued_behind_one_that_blocks() {
             done: done.clone(),
         }));
     }
-    let deadline = sent + Duration::from_secs(1);
-    while done.load(Ordering::Acquire) < 512 && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(1));
-    }
-    let (ran, took) = (done.load(Ordering::Acquire), sent.elapsed());
-    release.store(true, Ordering::Release);
-    lattice.close();
-    assert_eq!(
-        ran, 512,
-        "{ran} of 512 frames ran within {took:?} of a 2 s blocker"
+    wait_until(
+        "all 512 queued frames to run while the blocker is held",
+        || done.load(Ordering::Acquire) == 512,
     );
+    assert!(
+        !blocker_finished.load(Ordering::Acquire),
+        "blocker finished before being released"
+    );
+    release.store(true, Ordering::Release);
+    wait_until("the blocker to finish after release", || {
+        blocker_finished.load(Ordering::Acquire)
+    });
+    lattice.close();
 }
 
 #[test]
@@ -737,10 +765,16 @@ fn cache_local_frames_behind_a_blocking_one_stay_on_their_core_in_both_modes() {
         }
         let started = Arc::new(AtomicBool::new(false));
         let release = Arc::new(AtomicBool::new(false));
+        let blocker_finished = Arc::new(AtomicBool::new(false));
+        let _guard = BlockerGuard {
+            release: release.clone(),
+            lattice: lattice.clone(),
+        };
         source.accept(Box::new(Blocking {
             header: cache_local_header(0x10, 1, home[0]),
             started: started.clone(),
             release: release.clone(),
+            finished: blocker_finished,
         }));
         wait_until("the blocker to start", || started.load(Ordering::Acquire));
         let ran_on = Arc::new(Mutex::new(Vec::new()));
