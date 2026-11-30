@@ -9,7 +9,8 @@ crate's implementation-level terms.
 Asynchronous I/O (`AsyncIo`) is in [`euhedral-io`](../euhedral-io/README.md).
 
 **Where it sits.** It depends on [`euhedral-core`](../euhedral-core), on
-[`euhedral-data-structures`](../euhedral-data-structures) and, on Linux and Android, on `libc`.
+[`euhedral-data-structures`](../euhedral-data-structures), on
+[`euhedral-hashing`](../euhedral-hashing) and, on Linux and Android, on `libc`.
 `euhedral-memory` and `euhedral-gpu` build on it, and so do applications. It adds
 `LatticeSource`s that the lattice's own polls drive, and plain structures that frame callbacks run,
 so it needs no thread of its own. It does not re-export `euhedral-core`: import `Frame`,

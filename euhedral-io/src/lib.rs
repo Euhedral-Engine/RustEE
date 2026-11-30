@@ -47,6 +47,7 @@ use euhedral_core::generics::{
 };
 use euhedral_data_structures::queues::{Consumer, Producer, Single, SpscQueue};
 use euhedral_data_structures::sync::HotScope;
+use euhedral_hashing::hasher_api::mix_with_zero_check;
 
 /// Locks a mutex for the engines' remaining shared tables, taking the state of a lock a panic poisoned.
 /// A macro, so that it names no lock type; the fields it locks carry their `HOT-FIX` tags.
@@ -694,7 +695,7 @@ pub(crate) fn conclude(
         Ok(frame) => frame,
         Err(_) => {
             LOST.with(|lost| lost.set(lost.get() + 1));
-            Box::new(Lost(FrameHeader::new(KEY_ID)))
+            Box::new(Lost(FrameHeader::new(0)))
         }
     }
 }
@@ -1189,25 +1190,23 @@ impl Front {
     }
 }
 
-/// The id hash of the key frame. The routing hash of each push is this mixed with the push's own seed, which spreads
-/// the pushes over the workers.
-const KEY_ID: u64 = 0x9e37_79b9_7f4a_7c15;
-
 /// The key frame of an [`AsyncIo`]: its `execute` reaps. Pushed by `request` while operations are in
-/// flight, and home again once it has run.
+/// flight, and home again once it has run. Its id hash and starting routing seed derive from the
+/// source's address so distinct sources spread independently across workers.
 struct ReapFrame {
     header: FrameHeader,
     io: std::sync::Weak<AsyncIo>,
-    /// Counts the pushes, so that each is routed by a hash of its own.
+    /// Per-source push counter seeded from the source's id hash so each push routes independently.
     seed: u64,
 }
 
 impl ReapFrame {
     fn new(io: std::sync::Weak<AsyncIo>) -> Box<Self> {
+        let id = mix_with_zero_check(io.as_ptr().cast::<()>().addr() as u64);
         Box::new(Self {
-            header: FrameHeader::new(KEY_ID),
+            header: FrameHeader::new(id),
             io,
-            seed: 0,
+            seed: id,
         })
     }
 
@@ -1847,6 +1846,12 @@ impl AsyncIo {
     pub fn pending(&self) -> usize {
         self.front.pending()
     }
+
+    /// The per-source id hash assigned to this source's reap frame.
+    #[cfg(test)]
+    pub(crate) fn key_id(&self) -> u64 {
+        mix_with_zero_check(std::ptr::from_ref(self).cast::<()>().addr() as u64)
+    }
 }
 
 impl LatticeSource for AsyncIo {
@@ -2350,5 +2355,103 @@ mod tests {
         );
         assert!(record.executed().is_empty());
         assert!(record.failed().is_empty());
+    }
+
+    #[test]
+    fn two_async_io_sources_spread_reap_frame_routing_hashes() {
+        const PUSHES: usize = 8;
+
+        #[derive(Default)]
+        struct Capture {
+            frames: Mutex<Vec<Box<dyn Frame>>>,
+        }
+
+        impl LatticeTerminal for Capture {
+            fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
+        }
+
+        impl LatticeReceiver for Capture {
+            fn push(&self, frame: Box<dyn Frame>) {
+                self.frames.lock().unwrap().push(frame);
+            }
+
+            fn on_complete(&self) {}
+
+            fn on_error(&self, _error: Failure) {}
+        }
+
+        let options = super::AsyncIoOptions {
+            positional_io: true,
+            windows_ioring: false,
+            ..super::AsyncIoOptions::default()
+        };
+        let a = super::AsyncIo::open_with_options(options).unwrap();
+        let b = super::AsyncIo::open_with_options(options).unwrap();
+        let cap_a = Arc::new(Capture::default());
+        let cap_b = Arc::new(Capture::default());
+        a.clone().add_downstream(cap_a.clone());
+        b.clone().add_downstream(cap_b.clone());
+
+        a.unreaped.store(1, Ordering::Release);
+        b.unreaped.store(1, Ordering::Release);
+
+        let mut seq_a = Vec::with_capacity(PUSHES);
+        let mut seq_b = Vec::with_capacity(PUSHES);
+        let mut id_a = None;
+        let mut id_b = None;
+
+        for _ in 0..PUSHES {
+            a.request(1);
+            b.request(1);
+            let mut frames_a = std::mem::take(&mut *cap_a.frames.lock().unwrap());
+            let mut frames_b = std::mem::take(&mut *cap_b.frames.lock().unwrap());
+            assert_eq!(frames_a.len(), 1);
+            assert_eq!(frames_b.len(), 1);
+            let fa = frames_a.remove(0);
+            let fb = frames_b.remove(0);
+
+            assert!(!fa.header().is_ordered(), "reap frame must be unordered");
+            assert!(!fb.header().is_ordered(), "reap frame must be unordered");
+            if let Some(expected) = id_a {
+                assert_eq!(fa.header().id_hash(), expected);
+            } else {
+                id_a = Some(fa.header().id_hash());
+            }
+            if let Some(expected) = id_b {
+                assert_eq!(fb.header().id_hash(), expected);
+            } else {
+                id_b = Some(fb.header().id_hash());
+            }
+            seq_a.push(fa.header().routing_hash());
+            seq_b.push(fb.header().routing_hash());
+
+            // Recycling homes the key frame without executing a reap or entering pacing back-off.
+            fa.do_finally();
+            fb.do_finally();
+        }
+
+        a.unreaped.store(0, Ordering::Release);
+        b.unreaped.store(0, Ordering::Release);
+
+        assert_ne!(
+            id_a.unwrap(),
+            id_b.unwrap(),
+            "distinct AsyncIo sources must not share a key-frame id hash"
+        );
+        for k in 0..PUSHES {
+            assert_ne!(
+                seq_a[k], seq_b[k],
+                "two AsyncIo sources collided on push {k}"
+            );
+        }
+        for k in 1..PUSHES {
+            assert_ne!(seq_a[k - 1], seq_a[k], "source A must advance routing hash");
+            assert_ne!(seq_b[k - 1], seq_b[k], "source B must advance routing hash");
+        }
+        let first_xor = seq_a[0] ^ seq_b[0];
+        assert!(
+            (1..PUSHES).any(|k| (seq_a[k] ^ seq_b[k]) != first_xor),
+            "routing hashes across AsyncIo sources must not differ only by a constant XOR"
+        );
     }
 }

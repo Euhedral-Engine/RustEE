@@ -17,6 +17,7 @@ use euhedral_core::generics::{
 };
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single, SpscQueue};
 use euhedral_data_structures::sync::HotScope;
+use euhedral_hashing::hasher_api::mix_with_zero_check;
 
 use euhedral_core::metrics::Histogram;
 
@@ -389,24 +390,23 @@ impl Waits {
     }
 }
 
-/// The id hash of the poll frame. The routing hash of each push is this mixed with the push's own seed, which
-/// spreads the pushes over the workers.
-const KEY_ID: u64 = 0x9e37_79b9_7f4a_7c15;
-
-/// The key frame of a [`Completions`]: its `execute` polls ([`Completions::reap`]).
+/// The key frame of a [`Completions`]: its `execute` polls ([`Completions::reap`]). Its id hash and
+/// starting routing seed derive from the source's address so distinct sources spread independently
+/// across workers.
 struct PollFrame {
     header: FrameHeader,
     source: Weak<Completions>,
-    /// Counts the pushes, so that each is routed by a hash of its own.
+    /// Per-source push counter seeded from the source's id hash so each push routes independently.
     seed: u64,
 }
 
 impl PollFrame {
     fn new(source: Weak<Completions>) -> Box<Self> {
+        let id = mix_with_zero_check(source.as_ptr().cast::<()>().addr() as u64);
         Box::new(Self {
-            header: FrameHeader::new(KEY_ID),
+            header: FrameHeader::new(id),
             source,
-            seed: 0,
+            seed: id,
         })
     }
 
@@ -969,6 +969,12 @@ impl Completions {
     /// Operations still in flight.
     pub fn pending(&self) -> usize {
         self.pending.load(Ordering::Acquire)
+    }
+
+    /// The per-source id hash assigned to this source's poll frame.
+    #[cfg(test)]
+    fn key_id(&self) -> u64 {
+        mix_with_zero_check(std::ptr::from_ref(self).cast::<()>().addr() as u64)
     }
 
     /// How late emissions were after completion, in µs (p50, p99, max since the start, each rounded
@@ -2100,6 +2106,7 @@ mod tests {
     #[test]
     fn requests_push_up_to_the_accumulated_demand_and_complete_tells_the_downstream() {
         let (completions, _rig) = setup();
+        let key_id = completions.key_id();
         let recorder = Arc::new(Recorder::default());
         completions.clone().add_downstream(recorder.clone());
         for i in 0..3 {
@@ -2108,18 +2115,18 @@ mod tests {
         // Nothing is found yet (a request polls nothing), so each continuation waits: the poll frame is what the
         // request pushes, and it is not part of the demand.
         completions.request(1);
-        assert_eq!(*recorder.ids.lock().unwrap(), [KEY_ID]);
+        assert_eq!(*recorder.ids.lock().unwrap(), [key_id]);
         // What the poll finds goes out within the demand already banked (1), and the rest with the next requests.
         completions.reap();
-        assert_eq!(*recorder.ids.lock().unwrap(), [KEY_ID, 0]);
+        assert_eq!(*recorder.ids.lock().unwrap(), [key_id, 0]);
         completions.request(1);
         assert_eq!(
             *recorder.ids.lock().unwrap(),
-            [KEY_ID, 0, 1],
+            [key_id, 0, 1],
             "the demand banked by the requests, up to the total"
         );
         completions.request(5);
-        assert_eq!(*recorder.ids.lock().unwrap(), [KEY_ID, 0, 1, 2]);
+        assert_eq!(*recorder.ids.lock().unwrap(), [key_id, 0, 1, 2]);
         completions.at(Instant::now(), tagged(3));
         completions.request(0);
         assert_eq!(
@@ -3225,6 +3232,7 @@ mod tests {
     #[test]
     fn request_and_pull_query_nothing_and_the_poll_frame_does() {
         let (completions, _rig) = setup();
+        let key_id = completions.key_id();
         let hands = Arc::new(Hands::default());
         completions.clone().add_downstream(hands.clone());
         let token = Token::default();
@@ -3245,7 +3253,7 @@ mod tests {
         );
         assert_eq!(hands.kept(), 0, "a pull pushes nothing");
         completions.request(4);
-        assert_eq!(hands.ids(), [KEY_ID], "a request pushes the poll frame");
+        assert_eq!(hands.ids(), [key_id], "a request pushes the poll frame");
         completions.request(4);
         assert_eq!(
             token.queries.load(Ordering::Relaxed),
@@ -3267,7 +3275,7 @@ mod tests {
         // continuation follows.
         token.done.store(true, Ordering::Release);
         completions.request(1);
-        assert_eq!(hands.ids(), [KEY_ID]);
+        assert_eq!(hands.ids(), [key_id]);
         hands.run();
         assert_eq!(hands.ids(), [1]);
         hands.run();
@@ -4272,5 +4280,75 @@ mod tests {
         );
         assert_eq!(drops.load(Ordering::Acquire), 1);
         assert_eq!(inner_drops.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn two_completions_sources_spread_poll_frame_routing_hashes() {
+        const PUSHES: usize = 8;
+        let a = Completions::without_lanes();
+        let b = Completions::without_lanes();
+        let hands_a = Arc::new(Hands::default());
+        let hands_b = Arc::new(Hands::default());
+        a.clone().add_downstream(hands_a.clone());
+        b.clone().add_downstream(hands_b.clone());
+
+        a.after(Box::new(Token::default()), tagged(1));
+        b.after(Box::new(Token::default()), tagged(2));
+
+        let mut seq_a = Vec::with_capacity(PUSHES);
+        let mut seq_b = Vec::with_capacity(PUSHES);
+        let mut id_a = None;
+        let mut id_b = None;
+
+        for _ in 0..PUSHES {
+            a.request(1);
+            b.request(1);
+            let mut frames_a = std::mem::take(&mut *hands_a.frames.lock().unwrap());
+            let mut frames_b = std::mem::take(&mut *hands_b.frames.lock().unwrap());
+            assert_eq!(frames_a.len(), 1);
+            assert_eq!(frames_b.len(), 1);
+            let fa = frames_a.remove(0);
+            let fb = frames_b.remove(0);
+
+            assert!(!fa.header().is_ordered(), "poll frame must be unordered");
+            assert!(!fb.header().is_ordered(), "poll frame must be unordered");
+            if let Some(expected) = id_a {
+                assert_eq!(fa.header().id_hash(), expected);
+            } else {
+                id_a = Some(fa.header().id_hash());
+            }
+            if let Some(expected) = id_b {
+                assert_eq!(fb.header().id_hash(), expected);
+            } else {
+                id_b = Some(fb.header().id_hash());
+            }
+            seq_a.push(fa.header().routing_hash());
+            seq_b.push(fb.header().routing_hash());
+
+            // Recycling homes the key frame without executing a reap or entering pacing back-off.
+            fa.do_finally();
+            fb.do_finally();
+        }
+
+        assert_ne!(
+            id_a.unwrap(),
+            id_b.unwrap(),
+            "distinct Completions sources must not share a key-frame id hash"
+        );
+        for k in 0..PUSHES {
+            assert_ne!(
+                seq_a[k], seq_b[k],
+                "two Completions sources collided on push {k}"
+            );
+        }
+        for k in 1..PUSHES {
+            assert_ne!(seq_a[k - 1], seq_a[k], "source A must advance routing hash");
+            assert_ne!(seq_b[k - 1], seq_b[k], "source B must advance routing hash");
+        }
+        let first_xor = seq_a[0] ^ seq_b[0];
+        assert!(
+            (1..PUSHES).any(|k| (seq_a[k] ^ seq_b[k]) != first_xor),
+            "routing hashes across sources must not differ only by a constant XOR"
+        );
     }
 }

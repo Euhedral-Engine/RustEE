@@ -60,6 +60,7 @@ use euhedral_core::generics::{DownstreamSlot, FrameSink, KeySlot, LatticeReceive
 use euhedral_core::ingest::{IngestSink, QueueIngestSink};
 use euhedral_core::utils::math::unsigned_multiply_high;
 use euhedral_data_structures::sync::{HotScope, LifecycleMutex};
+use euhedral_hashing::hasher_api::mix_with_zero_check;
 
 /// Set in the admission word once admission closes; the rest counts the units admitted and not
 /// yet terminated.
@@ -627,19 +628,22 @@ impl IdleWatch {
 }
 
 /// The key frame of an [`IdleWatch`]: its `execute` detaches the set, if the lake is still idle.
+/// Its id hash and starting routing seed derive from the watch's address so distinct watches spread
+/// independently across workers.
 struct DetachFrame {
     header: FrameHeader,
     watch: Weak<IdleWatch>,
-    /// Counts the pushes, so that each is routed by a hash of its own.
+    /// Per-source push counter seeded from the watch's id hash so each push routes independently.
     seed: u64,
 }
 
 impl DetachFrame {
     fn new(watch: Weak<IdleWatch>) -> Box<Self> {
+        let id = mix_with_zero_check(watch.as_ptr().cast::<()>().addr() as u64);
         Box::new(Self {
-            header: FrameHeader::new(0x9e37_79b9_7f4a_7c15),
+            header: FrameHeader::new(id),
             watch,
-            seed: 0,
+            seed: id,
         })
     }
 
@@ -724,5 +728,101 @@ impl LatticeSource for IdleWatch {
 
     fn is_complete(&self) -> bool {
         self.downstream.is_complete()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use euhedral_core::frames::Failure;
+    use euhedral_core::generics::LatticeTerminal;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct Capture {
+        frames: Mutex<Vec<Box<dyn Frame>>>,
+    }
+
+    impl LatticeTerminal for Capture {
+        fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
+    }
+
+    impl LatticeReceiver for Capture {
+        fn push(&self, frame: Box<dyn Frame>) {
+            self.frames.lock().unwrap().push(frame);
+        }
+
+        fn on_complete(&self) {}
+
+        fn on_error(&self, _error: Failure) {}
+    }
+
+    #[test]
+    fn two_idle_watches_spread_detach_frame_routing_hashes() {
+        const PUSHES: usize = 8;
+        let watch_a = IdleWatch::new(Weak::new(), Arc::new(Admission::new()), Duration::ZERO, 1);
+        let watch_b = IdleWatch::new(Weak::new(), Arc::new(Admission::new()), Duration::ZERO, 2);
+        let cap_a = Arc::new(Capture::default());
+        let cap_b = Arc::new(Capture::default());
+        watch_a.clone().add_downstream(cap_a.clone());
+        watch_b.clone().add_downstream(cap_b.clone());
+
+        let mut seq_a = Vec::with_capacity(PUSHES);
+        let mut seq_b = Vec::with_capacity(PUSHES);
+        let mut id_a = None;
+        let mut id_b = None;
+
+        for _ in 0..PUSHES {
+            watch_a.request(1);
+            watch_b.request(1);
+            let mut frames_a = std::mem::take(&mut *cap_a.frames.lock().unwrap());
+            let mut frames_b = std::mem::take(&mut *cap_b.frames.lock().unwrap());
+            assert_eq!(frames_a.len(), 1);
+            assert_eq!(frames_b.len(), 1);
+            let fa = frames_a.remove(0);
+            let fb = frames_b.remove(0);
+
+            assert!(!fa.header().is_ordered(), "detach frame must be unordered");
+            assert!(!fb.header().is_ordered(), "detach frame must be unordered");
+            if let Some(expected) = id_a {
+                assert_eq!(fa.header().id_hash(), expected);
+            } else {
+                id_a = Some(fa.header().id_hash());
+            }
+            if let Some(expected) = id_b {
+                assert_eq!(fb.header().id_hash(), expected);
+            } else {
+                id_b = Some(fb.header().id_hash());
+            }
+            seq_a.push(fa.header().routing_hash());
+            seq_b.push(fb.header().routing_hash());
+
+            // Recycling returns the detach frame home without executing detach/complete.
+            fa.do_finally();
+            fb.do_finally();
+        }
+
+        assert_ne!(
+            id_a.unwrap(),
+            id_b.unwrap(),
+            "distinct IdleWatch sources must not share a key-frame id hash"
+        );
+        for k in 0..PUSHES {
+            assert_ne!(
+                seq_a[k], seq_b[k],
+                "two IdleWatch sources collided on push {k}"
+            );
+        }
+        for k in 1..PUSHES {
+            assert_ne!(seq_a[k - 1], seq_a[k], "watch A must advance routing hash");
+            assert_ne!(seq_b[k - 1], seq_b[k], "watch B must advance routing hash");
+        }
+        let first_xor = seq_a[0] ^ seq_b[0];
+        assert!(
+            (1..PUSHES).any(|k| (seq_a[k] ^ seq_b[k]) != first_xor),
+            "routing hashes across watches must not differ only by a constant XOR"
+        );
     }
 }
