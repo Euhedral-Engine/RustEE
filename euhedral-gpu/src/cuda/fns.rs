@@ -100,8 +100,10 @@ pub struct GpuFns {
     pub ctx_get_stream_priority_range: unsafe extern "C" fn(*mut c_int, *mut c_int) -> CuResult,
     /// `cuStreamGetPriority`.
     pub stream_get_priority: unsafe extern "C" fn(CuStream, *mut c_int) -> CuResult,
-    /// `cuStreamAddCallback`: required. Its callback receives the status of the work before it, exactly once, even
-    /// after a device fault, which is what retirement relies on.
+    /// `cuStreamAddCallback`: required. Its callback receives the status of the work before it exactly once, even
+    /// after a device fault, which is what the retirement device-error contract relies on. `cuLaunchHostFunc` cannot
+    /// substitute without an explicit fault-sweep mechanism because it takes no status and is not called when a CUDA
+    /// context enters an error state.
     pub stream_add_callback:
         unsafe extern "C" fn(CuStream, StreamCallback, *mut c_void, c_uint) -> CuResult,
     pub module_load_data_ex: unsafe extern "C" fn(

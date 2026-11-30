@@ -1,11 +1,31 @@
-//! Retirement through the driver's stream callback (`cuStreamAddCallback`), which reports the status of the work
-//! before it exactly once, even after a device fault. The entry point is required when the backend loads.
+//! Retirement through the driver's stream callback (`cuStreamAddCallback`).
 //!
-//! The callback runs on a thread the driver owns. It reads a pointer to the stream's [`RetireSink`] (its user data,
-//! stable for the stream's life), pushes the status of the work before it onto the stream's lock-free retirement
-//! queue, and returns. It makes no driver call, allocates nothing in steady state, frees nothing, takes no lock, and
-//! touches no listener: the stream's owner (a lattice source, in its `request` or `pull`) drains the queue
-//! (`Stream::poll_retired`) and dispatches.
+//! # Device-error contract
+//!
+//! Every armed retirement—whether on an owned [`CudaStream`] (pushed into its [`RetireSink`]) or on a shared
+//! [`CudaQueue`] (stored in its [`RetireCell`])—delivers **exactly one** callback carrying `0` on success or the
+//! driver's non-zero `CUresult` status on a stream or context fault, rather than hanging unanswered.
+//!
+//! This implementation deliberately uses `cuStreamAddCallback` instead of `cuLaunchHostFunc`. `cuLaunchHostFunc`
+//! takes no `CUresult` status and is **not called** when a CUDA context enters an error state; replacing
+//! `cuStreamAddCallback` with `cuLaunchHostFunc` without adding an explicit fault-sweep mechanism that observes
+//! context errors and answers every armed retirement (both owned stream retirement queues and shared-lane
+//! [`RetireCell`]s) would violate this contract and hang callers on a device fault. The `cuStreamAddCallback` entry
+//! point is therefore required when the CUDA backend loads.
+//!
+//! When a retirement is armed on a stream waiting behind a marker of another lane that faulted, that stream's
+//! `cuStreamWaitEvent` may never unblock and its callback may not fire on its own; `LaneSubmit::poll_retired` pairs
+//! callback polling with an idle event query (`probe_fault`) that poisons the device so `Retirements::poll` answers
+//! every still-outstanding retirement with [`POISONED_STATUS`](crate::POISONED_STATUS).
+//!
+//! # Callback discipline
+//!
+//! The callback runs on a thread the driver owns. For an owned stream it reads a pointer to the stream's
+//! [`RetireSink`] (its user data, stable for the stream's life), pushes the status of the work before it onto the
+//! stream's lock-free retirement queue, and returns; for a shared lane it stores the status into the armed
+//! [`RetireCell`]. It makes no driver call, allocates nothing in steady state, frees nothing (other than dropping its
+//! `Arc<RetireCell>` reference when no caller still holds it), takes no lock, and touches no listener: the stream's
+//! owner drains the queue (`Stream::poll_retired`) and dispatches.
 
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -54,8 +74,9 @@ unsafe extern "system" fn trampoline(_stream: CuStream, status: CuResult, user: 
 }
 
 impl CudaStream {
-    /// Enqueues a callback after the work enqueued so far. The context is current. Nothing is allocated: the user data
-    /// is the stream's own sink.
+    /// Enqueues a `cuStreamAddCallback` after the work enqueued so far. The context is current. Nothing is allocated:
+    /// the user data is the stream's own sink. The callback runs exactly once and delivers the driver's non-zero
+    /// `CUresult` status on a stream or context fault (see the module-level device-error contract).
     pub(crate) fn arm_callback(&self) -> Result<(), GpuError> {
         let user = std::ptr::from_ref(self.queue.sink())
             .cast_mut()
@@ -69,8 +90,10 @@ impl CudaStream {
 }
 
 impl CudaQueue {
-    /// Enqueues a callback after the work enqueued so far that stores the work's status in `cell`. The context is
-    /// current. Nothing is allocated: the user data is a clone of the `Arc`.
+    /// Enqueues a `cuStreamAddCallback` after the work enqueued so far that stores the work's status in `cell`. The
+    /// context is current. Nothing is allocated: the user data is a clone of the `Arc`. The callback runs exactly once
+    /// and delivers the driver's non-zero `CUresult` status on a stream or context fault (see the module-level
+    /// device-error contract).
     pub(crate) fn arm_cell(&self, cell: &Arc<RetireCell>) -> Result<(), GpuError> {
         let user = Arc::into_raw(cell.clone()).cast_mut().cast::<c_void>();
         let fns = &self.gpu.fns;

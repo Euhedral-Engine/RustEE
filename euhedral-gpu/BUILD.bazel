@@ -909,6 +909,47 @@ rust_test(
 )
 
 rust_test(
+    name = "cuda_retire_fault_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_features = [
+        "default",
+        "fake",
+        "test-hooks",
+    ],
+    crate_name = "cuda_retire_fault",
+    crate_root = "tests/cuda_retire_fault.rs",
+    deps = [
+        "//euhedral-core:euhedral_core",
+        "//euhedral-data-structures:euhedral_data_structures",
+        "//euhedral-graph:euhedral_graph_testing",
+        "//euhedral-hardware-utils:euhedral_hardware_utils",
+        "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-memory:euhedral_memory_testing",
+        ":euhedral_gpu_testing",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/cuda_retire_fault.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
     name = "cuda_shared_lane_test",
     compile_data = glob(
         [
@@ -2541,6 +2582,52 @@ rust_test(
     srcs = glob(
         [
             "tests/cuda_reopen.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    tags = [
+        "external",
+        "gpu",
+    ],
+    version = "0.1.0",
+)
+
+rust_test(
+    name = "cuda_retire_fault_cuda_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_features = [
+        "cuda",
+        "default",
+        "fake",
+        "test-hooks",
+    ],
+    crate_name = "cuda_retire_fault",
+    crate_root = "tests/cuda_retire_fault.rs",
+    deps = [
+        "//euhedral-core:euhedral_core",
+        "//euhedral-data-structures:euhedral_data_structures",
+        "//euhedral-graph:euhedral_graph_testing",
+        "//euhedral-hardware-utils:euhedral_hardware_utils",
+        "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-memory:euhedral_memory_cuda_testing",
+        ":euhedral_gpu_cuda_testing",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/cuda_retire_fault.rs",
             "tests/*/**/*.rs",
         ],
         allow_empty = True,

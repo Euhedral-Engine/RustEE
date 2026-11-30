@@ -3,6 +3,21 @@
 Changes to the lattice's execution model, newest first. Each entry says what changed, why, how to use it, its exact
 semantics and the tests that pin it.
 
+## Document the retirement device-error contract and add an isolated CUDA fault test (`euhedral-gpu`) (2026-11-30)
+
+**What.** States the retirement device-error contract across the public retirement API (`euhedral-gpu/src/api.rs`, `euhedral-gpu/src/retire.rs`, `euhedral-gpu/src/lib.rs`), the CUDA callback implementation (`euhedral-gpu/src/cuda/retire.rs`, `euhedral-gpu/src/cuda/fns.rs`), the fake backend (`euhedral-gpu/src/fake/mod.rs`), `euhedral-gpu/README.md`, `euhedral-gpu/GLOSSARY.md`, and `GLOSSARY.md`. Adds an isolated real-device integration test (`euhedral-gpu/tests/cuda_retire_fault.rs`) and a matching shared-lane fake test (`euhedral-gpu/tests/fake_shared_lane.rs`), plus updated `euhedral-gpu/BUILD.bazel` targets. No production runtime behavior changed.
+
+**Why.** Retirement on CUDA deliberately relies on `cuStreamAddCallback` being invoked with the non-zero `CUresult` status when a stream or context faults. `cuLaunchHostFunc` takes no status parameter and is not called when a CUDA context enters an error state; replacing `cuStreamAddCallback` with `cuLaunchHostFunc` without an explicit fault-sweep mechanism that answers every armed retirement (both owned stream queues and shared-lane `RetireCell`s) would violate the contract and hang callers. Documenting this contract explicitly and pinning it with a dedicated trapping-kernel device test prevents accidental regression.
+
+**How to use.** No API or behavior changes. Callers of `Stream::notify_retired`, `Stream::arm_retirement`, `retire_into`, and `LaneControl::notify_retired` continue to arm retirements as before and settle outcomes through `confirm_retired`.
+
+**Semantics.**
+- Every armed retirement (owned `Stream` listener, owned `Stream` ticket, `retire_into` continuation, and shared-lane `RetireCell`) delivers **exactly one** callback or completion carrying `0` on success, the backend's non-zero device error status on a stream or context fault, or `POISONED_STATUS` if the device was already observed poisoned before the callback arrived, rather than hanging unanswered.
+- On CUDA, `cuStreamAddCallback` is required when the backend loads; `cuLaunchHostFunc` cannot replace it without an explicit fault-sweep mechanism answering every armed retirement on context error. For a retirement armed on another stream waiting behind a faulted lane's marker, `LaneSubmit::poll_retired` pairs callback polling with an idle event query (`probe_fault`) that poisons the device so still-outstanding retirements settle with `POISONED_STATUS`.
+- Both the CUDA backend and the `fake` backend (`FakeGpu`) uphold the same contract.
+
+**Tests.** `euhedral-gpu/tests/cuda_retire_fault.rs` (`retirements_behind_a_trapping_kernel_deliver_device_error_once_without_hanging`, isolated single-test binary compiling a host-gated `asm("trap;");` kernel via NVRTC and proving all three CUDA retirement paths receive the non-zero driver fault status exactly once directly from `cuStreamAddCallback`) and `euhedral-gpu/tests/fake_shared_lane.rs` (`a_device_fault_delivers_its_error_status_once_to_a_shared_lane_retire_cell`).
+
 ## Guard `Completions` drop/cancel finalizers against panics and clarify `complete()` docs (`euhedral-graph`) (2026-11-29)
 
 **What.** `Completions::drop`, `Completions::cancel`, `AfterRelease::drop`, `serve_requests`, and `reap_entered` now wrap every `frame.do_finally()`, marker reachability check during cancel, and user-object drop (`Ready`, `Wake`, `Pending`) in `catch_unwind(AssertUnwindSafe(...))`, log caught panics, and also guard dropping each caught panic payload inside `catch_unwind`. Updated `Completions` docs (`euhedral-graph/src/completions.rs`, `euhedral-graph/README.md`, `GLOSSARY.md`) to document what `complete()` does with pending and racing entries and what happens to entries whose condition never arrives while alive.
