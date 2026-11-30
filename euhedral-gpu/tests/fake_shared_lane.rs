@@ -769,10 +769,12 @@ fn submit_marked_after_orders_waits_before_work_and_marker_after_work() {
     let lane_b = lanes.pool.lane(LaneId(1)).clone();
     let lane_c = lanes.pool.lane(LaneId(2)).clone();
 
-    // An already-completed marker on lane A and a same-lane marker on lane C should add no device wait.
+    // An already-completed marker on lane A and a still-pending same-lane marker on lane C should add no device wait.
     let (_, done_a) = lane_a.submit_marked(|_| Ok(())).unwrap();
-    let (_, same_c) = lane_c.submit_marked(|_| Ok(())).unwrap();
     gpu.run_until_idle();
+    assert!(lanes.queues.reached(done_a));
+    let (_, same_c) = lane_c.submit_marked(|_| Ok(())).unwrap();
+    assert!(!lanes.queues.reached(same_c));
 
     let (_, m1) = lane_a
         .submit_marked(|q| {
