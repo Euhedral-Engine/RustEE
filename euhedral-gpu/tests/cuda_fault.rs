@@ -100,10 +100,11 @@ fn a_device_fault_surfaces_through_confirm_retired_and_poisons_the_device() {
                     matches!(stream.submit(|_| Ok(())), Err(GpuError::Poisoned(_))),
                     matches!(stream.mark(), Err(GpuError::Poisoned(_))),
                 );
-                Box::new(RunnableFrame::new(
+                RunnableFrame::new(
                     1,
                     Arc::new(move || confirmed.lock().unwrap().push(outcome.clone())),
-                ))
+                )
+                .into_box()
             }
         })
         .is_ok()

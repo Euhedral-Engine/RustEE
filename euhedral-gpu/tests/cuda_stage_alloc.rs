@@ -17,7 +17,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use euhedral_core::frames::{Frame, FrameError};
+use euhedral_core::frames::{FrameBox, FrameError};
 use euhedral_core::generics::{FrameSink, LatticeSource};
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_gpu::cuda::{CudaGpu, CudaKernel, CudaModule, CudaQueue};
@@ -76,15 +76,15 @@ fn module(gpu: &Arc<CudaGpu>) -> Option<CudaModule> {
     }
 }
 
-struct Sink(Producer<Box<dyn Frame>, Multi>);
+struct Sink(Producer<FrameBox, Multi>);
 
 impl FrameSink for Sink {
-    fn offer(&self, frame: Box<dyn Frame>) -> Result<(), Box<dyn Frame>> {
+    fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
         self.0.offer(frame)
     }
 }
 
-fn run_frame(mut frame: Box<dyn Frame>) {
+fn run_frame(mut frame: FrameBox) {
     if !frame.is_alive() {
         frame.do_finally();
         return;
@@ -180,8 +180,8 @@ fn warm_stages_submit_and_quanta_run_without_allocating() {
     ];
     let lanes = open_shared_lanes(&gpu, &specs).unwrap();
     let completions = Completions::new(&lanes.queues);
-    let queue = MpscQueue::<Box<dyn Frame>>::bounded(1024);
-    let mut frames: Consumer<Box<dyn Frame>, Single> = queue.consumer();
+    let queue = MpscQueue::<FrameBox>::bounded(1024);
+    let mut frames: Consumer<FrameBox, Single> = queue.consumer();
     let mut spec = StageGraphSpec::new();
     let first = spec.stage(StageSpec {
         name: "first",

@@ -13,7 +13,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 use std::time::Instant;
 
-use euhedral_core::frames::{Frame, FrameError, FrameHeader};
+use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::generics::{
     DownstreamSlot, KeyPacing, KeySlot, LatticeReceiver, LatticeSource, SourceCell, SourceGuard,
 };
@@ -157,7 +157,7 @@ pub(crate) trait Wake: Send + Sync {
 pub trait Pending: Send {
     /// `Some(frame)` once the operation completed (the frame carries its result or its error);
     /// `None` while it is in flight. Never blocks.
-    fn poll(&mut self) -> Option<Box<dyn Frame>>;
+    fn poll(&mut self) -> Option<FrameBox>;
 }
 
 /// A [`LatticeSource`] of continuations behind completions.
@@ -333,7 +333,7 @@ struct Poll {
     /// The `Closed` marker was drained: whatever is drained from now on is late.
     closed: bool,
     /// Where the continuations found completed go, in the order they were found.
-    ready: Producer<Box<dyn Frame>, Single>,
+    ready: Producer<FrameBox, Single>,
 }
 
 /// Which active structure currently owns a waiting entry in [`Lists::slab`].
@@ -591,16 +591,16 @@ impl Lists {
 /// Outcome of querying one waiting entry inside `catch_unwind`.
 enum QueryOutcome {
     Pending,
-    Done(Option<Box<dyn Frame>>),
+    Done(Option<FrameBox>),
     Panicked(Box<dyn Any + Send>),
 }
 
 /// What only the hand-out side touches.
 struct Out {
     /// The continuations found completed, in the order they were found.
-    ready: Consumer<Box<dyn Frame>, Single>,
+    ready: Consumer<FrameBox, Single>,
     /// Continuations a pull's `stop` matched, the oldest first: they go out before anything in `ready`.
-    held: VecDeque<Box<dyn Frame>>,
+    held: VecDeque<FrameBox>,
 }
 
 /// A registered operation and when it was last seen in flight. For an operation polled blind (a marker, a `Ready`, a
@@ -612,15 +612,15 @@ struct Waiting {
 }
 
 enum Waits {
-    Ready(Box<dyn Ready>, Box<dyn Frame>),
+    Ready(Box<dyn Ready>, FrameBox),
     /// A condition its owner keeps (see [`Wake`]).
-    Wake(Arc<dyn Wake>, Box<dyn Frame>),
-    Marker(Marker, Box<dyn Frame>),
+    Wake(Arc<dyn Wake>, FrameBox),
+    Marker(Marker, FrameBox),
     /// A lane's retirement callback, named by the cell it fills.
-    Retired(Arc<RetireCell>, Box<dyn Frame>),
+    Retired(Arc<RetireCell>, FrameBox),
     At {
         deadline: Instant,
-        frame: Box<dyn Frame>,
+        frame: FrameBox,
         timer_id: u64,
         state: Arc<AtomicU8>,
     },
@@ -641,13 +641,13 @@ impl Waits {
     }
 
     /// The continuation, once there is one (a `Pending` has none until it yields).
-    fn frame(&self) -> Option<&dyn Frame> {
+    fn frame(&self) -> Option<&FrameBox> {
         match self {
             Waits::Ready(_, frame)
             | Waits::Wake(_, frame)
             | Waits::Marker(_, frame)
             | Waits::Retired(_, frame)
-            | Waits::At { frame, .. } => Some(&**frame),
+            | Waits::At { frame, .. } => Some(frame),
             Waits::Pending(_) => None,
         }
     }
@@ -665,39 +665,27 @@ impl Waits {
 /// starting routing seed derive from the source's address so distinct sources spread independently
 /// across workers.
 struct PollFrame {
-    header: FrameHeader,
     source: Weak<Completions>,
     /// Per-source push counter seeded from the source's id hash so each push routes independently.
     seed: u64,
 }
 
 impl PollFrame {
-    fn new(source: Weak<Completions>) -> Box<Self> {
+    fn new(source: Weak<Completions>) -> TypedFrame<Self> {
         let id = mix_with_zero_check(source.as_ptr().cast::<()>().addr() as u64);
-        Box::new(Self {
-            header: FrameHeader::new(id),
-            source,
-            seed: id,
-        })
+        TypedFrame::new(FrameHeader::new(id), Self { source, seed: id })
     }
 
     /// Unordered, and a new routing hash for each push: the poll may run on any worker.
-    fn arm(&mut self) {
-        self.seed = self.seed.wrapping_add(1);
-        self.header.randomize_hash(self.seed);
+    fn arm(frame: &mut TypedFrame<Self>) {
+        let (header, body) = frame.parts_mut();
+        body.seed = body.seed.wrapping_add(1);
+        header.randomize_hash(body.seed);
     }
 }
 
 impl Frame for PollFrame {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
-    fn execute(&mut self) -> Result<(), FrameError> {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         if let Some(source) = self.source.upgrade() {
             // A blind poll that found nothing is followed by a window of time in which a visit pushes this frame only for
             // something new, so that the handle reads unproductive between polls and the worker parks.
@@ -714,9 +702,9 @@ impl Frame for PollFrame {
     }
 
     /// The key goes home. (A source that is gone has no home: the frame is dropped.)
-    fn recycle(self: Box<Self>) {
-        if let Some(source) = self.source.upgrade() {
-            source.key.home(self);
+    fn recycle(frame: TypedFrame<Self>) {
+        if let Some(source) = frame.source.upgrade() {
+            source.key.home(frame);
         }
     }
 }
@@ -759,7 +747,7 @@ fn run_guarded(action: impl FnOnce(), label: &str) {
 
 /// Runs `frame.do_finally()` inside `catch_unwind` (also guarding the panic payload's drop), so a
 /// panicking finalizer never skips remaining frames and never aborts an active unwind.
-fn finalize_frame(frame: Box<dyn Frame>) {
+fn finalize_frame(frame: FrameBox) {
     run_guarded(|| frame.do_finally(), "Completions frame finalizer");
 }
 
@@ -886,7 +874,7 @@ impl Completions {
     fn build(lanes: Option<Weak<LanePool>>, clock: Clock) -> Arc<Self> {
         let queue: MpscQueue<Slot> = MpscQueue::with_pool(INCOMING_CHUNK, 2);
         let arrived: MpscQueue<usize> = MpscQueue::with_pool(INCOMING_CHUNK, 2);
-        let ready: SpscQueue<Box<dyn Frame>> = SpscQueue::with_pool(INCOMING_CHUNK, 2);
+        let ready: SpscQueue<FrameBox> = SpscQueue::with_pool(INCOMING_CHUNK, 2);
         Arc::new_cyclic(|me| Self {
             lanes,
             incoming: queue.producer(),
@@ -1222,17 +1210,17 @@ impl Completions {
         let Some(mut key) = self.key.take() else {
             return;
         };
-        key.arm();
-        downstream.push(key);
+        PollFrame::arm(&mut key);
+        downstream.push(key.into_box());
     }
 
     /// Emits `frame` once `ready` reports completion.
-    pub fn after(&self, ready: Box<dyn Ready>, frame: Box<dyn Frame>) {
+    pub fn after(&self, ready: Box<dyn Ready>, frame: FrameBox) {
         self.add(Waits::Ready(ready, frame));
     }
 
     /// Emits `frame` once `wake` holds. Nothing is allocated: the registration holds a clone of the `Arc`.
-    pub(crate) fn after_wake(&self, wake: Arc<dyn Wake>, frame: Box<dyn Frame>) {
+    pub(crate) fn after_wake(&self, wake: Arc<dyn Wake>, frame: FrameBox) {
         self.add(Waits::Wake(wake, frame));
     }
 
@@ -1248,7 +1236,7 @@ impl Completions {
     /// names a lane somewhere, whose work may still be in flight, so the frame is leaked and counted in
     /// [`leaked_unreached`](Self::leaked_unreached) (as for any refused marker not reached), not finished. It is not
     /// counted by [`pending`](Self::pending), and debug builds panic.
-    pub fn after_marker(&self, marker: Marker, frame: Box<dyn Frame>) {
+    pub fn after_marker(&self, marker: Marker, frame: FrameBox) {
         if self.lanes.is_none() {
             self.cancel(Waits::Marker(marker, frame));
             debug_assert!(
@@ -1264,7 +1252,7 @@ impl Completions {
     /// [`LaneControl::notify_retired`](crate::LaneControl::notify_retired)): the work submitted before the retirement was
     /// armed has ended, and `cell` holds its status. Nothing is allocated: the registration holds a clone of the `Arc`.
     /// A source dropped before the callback arrived leaks the registration, as it does for a marker not reached.
-    pub fn after_retired(&self, cell: Arc<RetireCell>, frame: Box<dyn Frame>) {
+    pub fn after_retired(&self, cell: Arc<RetireCell>, frame: FrameBox) {
         // The callback rings this source's bell when it fills the cell: the wait costs nothing until then. (A cell
         // another source claimed is polled blind.) One look follows from the registration itself.
         cell.ring(&self.events);
@@ -1275,7 +1263,7 @@ impl Completions {
     ///
     /// Returns a [`TimerHandle`] that cancels the timer before it fires. Dropping the handle
     /// without calling [`TimerHandle::cancel`] leaves the timer armed.
-    pub fn at(&self, deadline: Instant, frame: Box<dyn Frame>) -> TimerHandle {
+    pub fn at(&self, deadline: Instant, frame: FrameBox) -> TimerHandle {
         let timer_id = self.next_timer_id.fetch_add(1, Ordering::Relaxed);
         let state = Arc::new(AtomicU8::new(TIMER_ARMED));
         self.add(Waits::At {
@@ -1596,7 +1584,7 @@ impl Completions {
     fn settle_ready_slot(
         &self,
         lists: &mut Lists,
-        ready: &mut Producer<Box<dyn Frame>, Single>,
+        ready: &mut Producer<FrameBox, Single>,
         slot: usize,
         now: Instant,
     ) -> usize {
@@ -1619,7 +1607,7 @@ impl Completions {
     fn eval_polled_slot(
         &self,
         lists: &mut Lists,
-        ready: &mut Producer<Box<dyn Frame>, Single>,
+        ready: &mut Producer<FrameBox, Single>,
         slot: usize,
         now: Instant,
     ) -> usize {
@@ -1700,7 +1688,7 @@ impl Completions {
     fn promote_and_eval_chain(
         &self,
         lists: &mut Lists,
-        ready: &mut Producer<Box<dyn Frame>, Single>,
+        ready: &mut Producer<FrameBox, Single>,
         chain: u64,
         now: Instant,
     ) -> usize {
@@ -1823,9 +1811,9 @@ impl Completions {
     /// decrements `waiting`, and queues the continuation frame.
     fn emit_waiting(
         &self,
-        ready: &mut Producer<Box<dyn Frame>, Single>,
+        ready: &mut Producer<FrameBox, Single>,
         Waiting { what, last_seen }: Waiting,
-        mut yielded: Option<Box<dyn Frame>>,
+        mut yielded: Option<FrameBox>,
         now: Instant,
     ) {
         // Nothing this scan holds may keep the lanes alive past the offer: once the frame is
@@ -1868,8 +1856,8 @@ impl Completions {
     fn hand_out(
         &self,
         out: &mut SourceGuard<'_, Out>,
-        consumer: &mut dyn FnMut(Box<dyn Frame>),
-        stop: &mut dyn FnMut(&dyn Frame) -> bool,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
         demand: u64,
     ) -> u64 {
         let mut handed = 0;
@@ -1884,7 +1872,7 @@ impl Completions {
             };
             // The lattice's direct pulls stop before ordered frames (they go through its routing,
             // which keeps their order): leave it, and everything after it, for a later hand-out.
-            if stop(&*frame) {
+            if stop(&frame) {
                 out.held.push_front(frame);
                 break;
             }
@@ -1910,8 +1898,8 @@ impl LatticeSource for Completions {
     /// `request` pushes to the downstream, if there is one, while operations wait.
     fn pull(
         &self,
-        consumer: &mut dyn FnMut(Box<dyn Frame>),
-        stop: &mut dyn FnMut(&dyn Frame) -> bool,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
         demand: u64,
     ) -> u64 {
         if demand == 0 {
@@ -2071,24 +2059,12 @@ mod tests {
         }
     }
 
-    struct Tagged {
-        header: FrameHeader,
-    }
+    struct Tagged;
 
-    impl Frame for Tagged {
-        fn header(&self) -> &FrameHeader {
-            &self.header
-        }
+    impl Frame for Tagged {}
 
-        fn header_mut(&mut self) -> &mut FrameHeader {
-            &mut self.header
-        }
-    }
-
-    fn tagged(id: u64) -> Box<dyn Frame> {
-        Box::new(Tagged {
-            header: FrameHeader::new(id),
-        })
+    fn tagged(id: u64) -> FrameBox {
+        FrameBox::new(FrameHeader::new(id), Tagged)
     }
 
     fn setup() -> (Arc<Completions>, Rig) {
@@ -2208,34 +2184,28 @@ mod tests {
     /// A continuation of one ordered chain (the routing hash `chain`), told apart by its `tag`: it adds the tag to
     /// `ran` when it ends, which is how the order it was handed out in shows.
     struct Linked {
-        header: FrameHeader,
         tag: u64,
         ran: Arc<Mutex<Vec<u64>>>,
     }
 
     impl Frame for Linked {
-        fn header(&self) -> &FrameHeader {
-            &self.header
-        }
-
-        fn header_mut(&mut self) -> &mut FrameHeader {
-            &mut self.header
-        }
-
-        fn do_finally(self: Box<Self>) {
-            self.ran
+        fn do_finally(frame: TypedFrame<Self>) {
+            frame
+                .ran
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .push(self.tag);
+                .push(frame.tag);
         }
     }
 
-    fn linked(chain: u64, tag: u64, ran: &Arc<Mutex<Vec<u64>>>) -> Box<dyn Frame> {
-        Box::new(Linked {
-            header: FrameHeader::new(chain),
-            tag,
-            ran: ran.clone(),
-        })
+    fn linked(chain: u64, tag: u64, ran: &Arc<Mutex<Vec<u64>>>) -> FrameBox {
+        FrameBox::new(
+            FrameHeader::new(chain),
+            Linked {
+                tag,
+                ran: ran.clone(),
+            },
+        )
     }
 
     fn linked_killable(
@@ -2243,26 +2213,26 @@ mod tests {
         tag: u64,
         ran: &Arc<Mutex<Vec<u64>>>,
         kill: &Arc<AtomicBool>,
-    ) -> Box<dyn Frame> {
-        Box::new(Linked {
-            header: FrameHeader::with_kill_switch(chain, Some(kill.clone())),
-            tag,
-            ran: ran.clone(),
-        })
+    ) -> FrameBox {
+        FrameBox::new(
+            FrameHeader::with_kill_switch(chain, Some(kill.clone())),
+            Linked {
+                tag,
+                ran: ran.clone(),
+            },
+        )
     }
 
-    fn linked_unordered(
-        tag: u64,
-        ran: &Arc<Mutex<Vec<u64>>>,
-        kill: &Arc<AtomicBool>,
-    ) -> Box<dyn Frame> {
+    fn linked_unordered(tag: u64, ran: &Arc<Mutex<Vec<u64>>>, kill: &Arc<AtomicBool>) -> FrameBox {
         let mut header = FrameHeader::with_kill_switch(0, Some(kill.clone()));
         header.randomize_hash(tag);
-        Box::new(Linked {
+        FrameBox::new(
             header,
-            tag,
-            ran: ran.clone(),
-        })
+            Linked {
+                tag,
+                ran: ran.clone(),
+            },
+        )
     }
 
     /// One poll by hand, ending each continuation that comes out.
@@ -2388,7 +2358,7 @@ mod tests {
     fn an_operation_that_has_no_frame_yet_is_outside_the_chains() {
         struct Yields(Arc<Mutex<Vec<u64>>>, bool);
         impl Pending for Yields {
-            fn poll(&mut self) -> Option<Box<dyn Frame>> {
+            fn poll(&mut self) -> Option<FrameBox> {
                 std::mem::replace(&mut self.1, true).then(|| linked(7, 9, &self.0))
             }
         }
@@ -2654,7 +2624,7 @@ mod tests {
     fn a_pending_operation_yields_its_own_continuation() {
         struct CountDown(u32);
         impl Pending for CountDown {
-            fn poll(&mut self) -> Option<Box<dyn Frame>> {
+            fn poll(&mut self) -> Option<FrameBox> {
                 self.0 = self.0.saturating_sub(1);
                 (self.0 == 0).then(|| tagged(7))
             }
@@ -2723,36 +2693,28 @@ mod tests {
         let kill = Arc::new(AtomicBool::new(true));
         completions.at(
             Instant::now(),
-            Box::new(Tagged {
-                header: FrameHeader::with_kill_switch(5, Some(kill)),
-            }),
+            FrameBox::new(FrameHeader::with_kill_switch(5, Some(kill)), Tagged),
         );
         assert_eq!(poll(&completions), [5]);
     }
 
     /// A frame that records that its `do_finally` ran.
     struct Finished {
-        header: FrameHeader,
         executed: Arc<AtomicBool>,
         finished: Arc<AtomicBool>,
     }
 
     impl Frame for Finished {
-        fn header(&self) -> &FrameHeader {
-            &self.header
-        }
-
-        fn header_mut(&mut self) -> &mut FrameHeader {
-            &mut self.header
-        }
-
-        fn execute(&mut self) -> Result<(), euhedral_core::frames::FrameError> {
+        fn execute(
+            &mut self,
+            _header: &mut FrameHeader,
+        ) -> Result<(), euhedral_core::frames::FrameError> {
             self.executed.store(true, Ordering::Release);
             Ok(())
         }
 
-        fn do_finally(self: Box<Self>) {
-            self.finished.store(true, Ordering::Release);
+        fn do_finally(frame: TypedFrame<Self>) {
+            frame.finished.store(true, Ordering::Release);
         }
     }
 
@@ -2764,13 +2726,15 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
         );
-        let frame = Finished {
-            header: FrameHeader::new(1),
-            executed: executed.clone(),
-            finished: finished.clone(),
-        };
+        let frame = FrameBox::new(
+            FrameHeader::new(1),
+            Finished {
+                executed: executed.clone(),
+                finished: finished.clone(),
+            },
+        );
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            completions.at(Instant::now(), Box::new(frame));
+            completions.at(Instant::now(), frame);
         }));
         assert!(
             finished.load(Ordering::Acquire),
@@ -2801,7 +2765,7 @@ mod tests {
     }
 
     impl LatticeReceiver for Recorder {
-        fn push(&self, frame: Box<dyn Frame>) {
+        fn push(&self, frame: FrameBox) {
             self.ids.lock().unwrap().push(frame.header().id_hash());
         }
 
@@ -2871,7 +2835,7 @@ mod tests {
     fn a_pending_operation_registered_without_lanes_is_polled_and_completes() {
         struct CountDown(u32);
         impl Pending for CountDown {
-            fn poll(&mut self) -> Option<Box<dyn Frame>> {
+            fn poll(&mut self) -> Option<FrameBox> {
                 self.0 = self.0.saturating_sub(1);
                 (self.0 == 0).then(|| tagged(7))
             }
@@ -2900,14 +2864,16 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
         );
-        let frame = Finished {
-            header: FrameHeader::new(1),
-            executed: executed.clone(),
-            finished: finished.clone(),
-        };
+        let frame = FrameBox::new(
+            FrameHeader::new(1),
+            Finished {
+                executed: executed.clone(),
+                finished: finished.clone(),
+            },
+        );
         let marker = Marker::new(QueueId::next(), LaneId(0), 1);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            completions.after_marker(marker, Box::new(frame));
+            completions.after_marker(marker, frame);
         }));
         assert!(
             !finished.load(Ordering::Acquire),
@@ -3050,7 +3016,7 @@ mod tests {
             seen: Arc<AtomicUsize>,
         }
         impl Pending for DropsPool {
-            fn poll(&mut self) -> Option<Box<dyn Frame>> {
+            fn poll(&mut self) -> Option<FrameBox> {
                 // The owner's last drop, made while the scan is inside this poll.
                 drop(self.pool.take());
                 self.seen
@@ -3162,7 +3128,7 @@ mod tests {
     fn timers_and_pending_operations_keep_working_after_the_pool_is_gone() {
         struct CountDown(u32);
         impl Pending for CountDown {
-            fn poll(&mut self) -> Option<Box<dyn Frame>> {
+            fn poll(&mut self) -> Option<FrameBox> {
                 self.0 = self.0.saturating_sub(1);
                 (self.0 == 0).then(|| tagged(7))
             }
@@ -3181,30 +3147,18 @@ mod tests {
     /// A frame whose lifecycle ends are counted (`do_finally`), and who got it: a test's `ends`
     /// must come to exactly one per frame, whichever of emitted or cancelled it was.
     struct Counted {
-        header: FrameHeader,
         ends: Arc<AtomicUsize>,
     }
 
     impl Frame for Counted {
-        fn header(&self) -> &FrameHeader {
-            &self.header
-        }
-
-        fn header_mut(&mut self) -> &mut FrameHeader {
-            &mut self.header
-        }
-
-        fn do_finally(self: Box<Self>) {
-            self.ends.fetch_add(1, Ordering::AcqRel);
+        fn do_finally(frame: TypedFrame<Self>) {
+            frame.ends.fetch_add(1, Ordering::AcqRel);
         }
     }
 
-    fn counted(id: u64) -> (Box<dyn Frame>, Arc<AtomicUsize>) {
+    fn counted(id: u64) -> (FrameBox, Arc<AtomicUsize>) {
         let ends = Arc::new(AtomicUsize::new(0));
-        let frame = Box::new(Counted {
-            header: FrameHeader::new(id),
-            ends: ends.clone(),
-        });
+        let frame = FrameBox::new(FrameHeader::new(id), Counted { ends: ends.clone() });
         (frame, ends)
     }
 
@@ -3235,7 +3189,7 @@ mod tests {
     }
 
     /// Behind the marker, by position: queued as a registration that missed the flag would be.
-    fn queue_behind_the_marker(completions: &Completions, frame: Box<dyn Frame>) {
+    fn queue_behind_the_marker(completions: &Completions, frame: FrameBox) {
         completions.pending.fetch_add(1, Ordering::AcqRel);
         completions.waiting.fetch_add(1, Ordering::AcqRel);
         let queued = completions.incoming.offer(Slot::Waiting(Waiting {
@@ -3333,14 +3287,14 @@ mod tests {
                 let go = Arc::new(std::sync::Barrier::new(3));
                 let registrar = {
                     let (completions, go) = (completions.clone(), go.clone());
-                    let frames: Vec<Box<dyn Frame>> = ends
+                    let frames: Vec<FrameBox> = ends
                         .iter()
                         .enumerate()
                         .map(|(i, ends)| {
-                            Box::new(Counted {
-                                header: FrameHeader::new(i as u64),
-                                ends: ends.clone(),
-                            }) as Box<dyn Frame>
+                            FrameBox::new(
+                                FrameHeader::new(i as u64),
+                                Counted { ends: ends.clone() },
+                            )
                         })
                         .collect();
                     std::thread::spawn(move || {
@@ -3450,7 +3404,7 @@ mod tests {
     }
 
     impl LatticeReceiver for Finisher {
-        fn push(&self, mut frame: Box<dyn Frame>) {
+        fn push(&self, mut frame: FrameBox) {
             frame.execute().unwrap();
             frame.do_finally();
         }
@@ -3478,13 +3432,15 @@ mod tests {
                 let mut handles = Vec::new();
                 for thread in 0..THREADS {
                     let (completions, go) = (completions.clone(), go.clone());
-                    let frames: Vec<Box<dyn Frame>> = (0..PER_THREAD)
+                    let frames: Vec<FrameBox> = (0..PER_THREAD)
                         .map(|i| {
                             let id = thread * PER_THREAD + i;
-                            Box::new(Counted {
-                                header: FrameHeader::new(id as u64),
-                                ends: ends[id].clone(),
-                            }) as Box<dyn Frame>
+                            FrameBox::new(
+                                FrameHeader::new(id as u64),
+                                Counted {
+                                    ends: ends[id].clone(),
+                                },
+                            )
                         })
                         .collect();
                     let marker = Marker::new(lane.id, LaneId(0), 0);
@@ -3591,7 +3547,7 @@ mod tests {
     }
 
     impl Pending for HeldPoll {
-        fn poll(&mut self) -> Option<Box<dyn Frame>> {
+        fn poll(&mut self) -> Option<FrameBox> {
             self.inside.wait();
             self.release.wait();
             Some(tagged(1))
@@ -3760,7 +3716,7 @@ mod tests {
     }
 
     impl LatticeReceiver for PanicOncePush {
-        fn push(&self, frame: Box<dyn Frame>) {
+        fn push(&self, frame: FrameBox) {
             if self.first.swap(false, Ordering::SeqCst) {
                 self.inside.wait();
                 self.release.wait();
@@ -3882,7 +3838,7 @@ mod tests {
     /// A receiver that keeps what the source pushes, to be run by the test as a worker would.
     #[derive(Default)]
     struct Hands {
-        frames: Mutex<Vec<Box<dyn Frame>>>,
+        frames: Mutex<Vec<FrameBox>>,
     }
 
     impl Hands {
@@ -3920,7 +3876,7 @@ mod tests {
     }
 
     impl LatticeReceiver for Hands {
-        fn push(&self, frame: Box<dyn Frame>) {
+        fn push(&self, frame: FrameBox) {
             self.frames.lock().unwrap().push(frame);
         }
 
@@ -3933,7 +3889,7 @@ mod tests {
     struct PollsInAFrame(Arc<AtomicUsize>);
 
     impl Pending for PollsInAFrame {
-        fn poll(&mut self) -> Option<Box<dyn Frame>> {
+        fn poll(&mut self) -> Option<FrameBox> {
             assert!(
                 IN_FRAME.get(),
                 "an operation was polled outside a frame's execution (in a request or a pull)"
@@ -4029,7 +3985,7 @@ mod tests {
     }
 
     impl LatticeReceiver for Discard {
-        fn push(&self, _frame: Box<dyn Frame>) {
+        fn push(&self, _frame: FrameBox) {
             self.pushed.fetch_add(1, Ordering::AcqRel);
         }
 
@@ -4111,7 +4067,7 @@ mod tests {
     struct NeverReady(Arc<AtomicUsize>);
 
     impl Pending for NeverReady {
-        fn poll(&mut self) -> Option<Box<dyn Frame>> {
+        fn poll(&mut self) -> Option<FrameBox> {
             self.0.fetch_add(1, Ordering::AcqRel);
             None
         }
@@ -4323,7 +4279,7 @@ mod tests {
     struct PanicsOnPoll;
 
     impl Pending for PanicsOnPoll {
-        fn poll(&mut self) -> Option<Box<dyn Frame>> {
+        fn poll(&mut self) -> Option<FrameBox> {
             panic!("a poll failed");
         }
     }
@@ -4449,22 +4405,15 @@ mod tests {
 
     /// A frame that notes the pool's strong count when it ends.
     struct CountsPool {
-        header: FrameHeader,
         pool: Weak<LanePool>,
         seen: Arc<AtomicUsize>,
     }
 
     impl Frame for CountsPool {
-        fn header(&self) -> &FrameHeader {
-            &self.header
-        }
-
-        fn header_mut(&mut self) -> &mut FrameHeader {
-            &mut self.header
-        }
-
-        fn do_finally(self: Box<Self>) {
-            self.seen.store(self.pool.strong_count(), Ordering::Release);
+        fn do_finally(frame: TypedFrame<Self>) {
+            frame
+                .seen
+                .store(frame.pool.strong_count(), Ordering::Release);
         }
     }
 
@@ -4491,11 +4440,13 @@ mod tests {
         rig.lane.completed.store(1, Ordering::Release);
         completions.after_marker(
             Marker::new(rig.lane.id, LaneId(0), 1),
-            Box::new(CountsPool {
-                header: FrameHeader::new(1),
-                pool: Arc::downgrade(&rig._pool),
-                seen: seen.clone(),
-            }),
+            FrameBox::new(
+                FrameHeader::new(1),
+                CountsPool {
+                    pool: Arc::downgrade(&rig._pool),
+                    seen: seen.clone(),
+                },
+            ),
         );
         let (reached_tx, reached_rx) = std::sync::mpsc::channel();
         let (go_tx, go_rx) = std::sync::mpsc::channel();
@@ -4543,7 +4494,6 @@ mod tests {
 
     /// A frame that records `execute` and `do_finally` order, optionally panicking in `do_finally`.
     struct DropProbeFrame {
-        header: FrameHeader,
         tag: u64,
         executed: Arc<AtomicUsize>,
         finalized: Arc<Mutex<Vec<u64>>>,
@@ -4551,29 +4501,24 @@ mod tests {
     }
 
     impl Frame for DropProbeFrame {
-        fn header(&self) -> &FrameHeader {
-            &self.header
-        }
-
-        fn header_mut(&mut self) -> &mut FrameHeader {
-            &mut self.header
-        }
-
-        fn execute(&mut self) -> Result<(), FrameError> {
+        fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
             self.executed.fetch_add(1, Ordering::AcqRel);
             Ok(())
         }
 
-        fn do_finally(self: Box<Self>) {
-            self.finalized
+        fn do_finally(frame: TypedFrame<Self>) {
+            frame
+                .finalized
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .push(self.tag);
-            match self.panic_kind {
+                .push(frame.tag);
+            match &frame.panic_kind {
                 FinalizerPanic::None => {}
-                FinalizerPanic::Message => panic!("finalizer {} panicked", self.tag),
+                FinalizerPanic::Message => panic!("finalizer {} panicked", frame.tag),
                 FinalizerPanic::PayloadDrop(drops) => {
-                    panic::panic_any(PanicOnDropPayload { drops });
+                    panic::panic_any(PanicOnDropPayload {
+                        drops: drops.clone(),
+                    });
                 }
             }
         }
@@ -4584,16 +4529,18 @@ mod tests {
         executed: &Arc<AtomicUsize>,
         finalized: &Arc<Mutex<Vec<u64>>>,
         panic_kind: FinalizerPanic,
-    ) -> Box<dyn Frame> {
+    ) -> FrameBox {
         let mut header = FrameHeader::new(tag);
         header.randomize_hash(tag);
-        Box::new(DropProbeFrame {
+        FrameBox::new(
             header,
-            tag,
-            executed: executed.clone(),
-            finalized: finalized.clone(),
-            panic_kind,
-        })
+            DropProbeFrame {
+                tag,
+                executed: executed.clone(),
+                finalized: finalized.clone(),
+                panic_kind,
+            },
+        )
     }
 
     /// A `Ready` condition whose `Drop` panics.
@@ -4635,12 +4582,12 @@ mod tests {
 
     /// A `Pending` operation whose `Drop` panics after yielding its frame.
     struct PanicsOnPendingDrop {
-        frame: Option<Box<dyn Frame>>,
+        frame: Option<FrameBox>,
         drops: Arc<AtomicUsize>,
     }
 
     impl Pending for PanicsOnPendingDrop {
-        fn poll(&mut self) -> Option<Box<dyn Frame>> {
+        fn poll(&mut self) -> Option<FrameBox> {
             self.frame.take()
         }
     }
@@ -4933,9 +4880,7 @@ mod tests {
                 ready: false,
                 drops: ready_drops.clone(),
             }),
-            Box::new(Tagged {
-                header: FrameHeader::with_kill_switch(2, Some(kill)),
-            }),
+            FrameBox::new(FrameHeader::with_kill_switch(2, Some(kill)), Tagged),
         );
         // Completed `Wake` whose `Drop` panics.
         completions.after_wake(
@@ -5260,40 +5205,33 @@ mod tests {
 
     /// Frame that records exact `execute` and `do_finally` call counts for timer lifecycle tests.
     struct TimerProbe {
-        header: FrameHeader,
         executes: Arc<AtomicUsize>,
         finals: Arc<AtomicUsize>,
     }
 
     impl TimerProbe {
-        fn pair(id: u64) -> (Box<dyn Frame>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        fn pair(id: u64) -> (FrameBox, Arc<AtomicUsize>, Arc<AtomicUsize>) {
             let executes = Arc::new(AtomicUsize::new(0));
             let finals = Arc::new(AtomicUsize::new(0));
-            let frame = Box::new(Self {
-                header: FrameHeader::new(id),
-                executes: executes.clone(),
-                finals: finals.clone(),
-            });
+            let frame = FrameBox::new(
+                FrameHeader::new(id),
+                Self {
+                    executes: executes.clone(),
+                    finals: finals.clone(),
+                },
+            );
             (frame, executes, finals)
         }
     }
 
     impl Frame for TimerProbe {
-        fn header(&self) -> &FrameHeader {
-            &self.header
-        }
-
-        fn header_mut(&mut self) -> &mut FrameHeader {
-            &mut self.header
-        }
-
-        fn execute(&mut self) -> Result<(), FrameError> {
+        fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
             self.executes.fetch_add(1, Ordering::AcqRel);
             Ok(())
         }
 
-        fn do_finally(self: Box<Self>) {
-            self.finals.fetch_add(1, Ordering::AcqRel);
+        fn do_finally(frame: TypedFrame<Self>) {
+            frame.finals.fetch_add(1, Ordering::AcqRel);
         }
     }
 

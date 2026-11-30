@@ -579,7 +579,7 @@ fn a_tiered_consumer_whose_required_units_do_not_fit_is_refused_or_dropped() {
 /// A receiver that keeps what a source pushes, to be run by the test as a worker would.
 #[derive(Default)]
 struct Keep {
-    frames: std::sync::Mutex<Vec<Box<dyn euhedral_core::frames::Frame>>>,
+    frames: std::sync::Mutex<Vec<euhedral_core::frames::FrameBox>>,
 }
 
 impl euhedral_core::generics::LatticeTerminal for Keep {
@@ -587,7 +587,7 @@ impl euhedral_core::generics::LatticeTerminal for Keep {
 }
 
 impl euhedral_core::generics::LatticeReceiver for Keep {
-    fn push(&self, frame: Box<dyn euhedral_core::frames::Frame>) {
+    fn push(&self, frame: euhedral_core::frames::FrameBox) {
         self.frames.lock().unwrap().push(frame);
     }
 
@@ -778,7 +778,7 @@ fn a_pull_pushes_nothing_and_leaves_the_banked_demand_to_the_next_request() {
     ));
     assert_eq!(p.orders_pending(), 4);
     let source = p.give_backs();
-    let mut none = |_: Box<dyn euhedral_core::frames::Frame>| panic!("no demand of its own");
+    let mut none = |_: euhedral_core::frames::FrameBox| panic!("no demand of its own");
     assert_eq!(source.pull(&mut none, &mut |_| false, 0), 0);
     assert_eq!(
         keep.frames.lock().unwrap().len(),

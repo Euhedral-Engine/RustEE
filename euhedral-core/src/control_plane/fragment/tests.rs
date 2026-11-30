@@ -5,7 +5,7 @@ use crate::control_plane::testing::{
 };
 use crate::flow_control::testing::{TestReceiver, frame};
 use crate::flow_control::{Claim, LatticeNode, UpstreamHandle};
-use crate::frames::{Failure, Frame};
+use crate::frames::{Failure, FrameBox};
 use crate::generics::{LatticeReceiver, LatticeTerminal};
 use crate::metrics::CAP_FACTOR_SUFFIX;
 use crate::utils::StopWatch;
@@ -165,7 +165,7 @@ impl LatticeTerminal for Gate {
 }
 
 impl LatticeReceiver for Gate {
-    fn push(&self, frame: Box<dyn Frame>) {
+    fn push(&self, frame: FrameBox) {
         let id = frame.header().id_hash();
         if HotScope::active() {
             self.pushed_hot.fetch_add(1, Ordering::AcqRel);
@@ -191,12 +191,12 @@ impl LatticeReceiver for Gate {
 /// Hands out queued frames to whichever worker pulls.
 #[derive(Default)]
 struct Source {
-    frames: Mutex<VecDeque<Box<dyn Frame>>>,
+    frames: Mutex<VecDeque<FrameBox>>,
     requested: AtomicU64,
 }
 
 impl Source {
-    fn with(frames: impl IntoIterator<Item = Box<dyn Frame>>) -> Arc<Self> {
+    fn with(frames: impl IntoIterator<Item = FrameBox>) -> Arc<Self> {
         Arc::new(Self {
             frames: Mutex::new(frames.into_iter().collect()),
             ..Default::default()
@@ -212,8 +212,8 @@ impl UpstreamHandle for Source {
     fn pull(
         &self,
         _claim: &mut Claim,
-        consumer: &mut dyn FnMut(Box<dyn Frame>),
-        stop: &mut dyn FnMut(&dyn Frame) -> bool,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
         demand: u64,
     ) -> Option<u64> {
         let mut pulled = 0;
@@ -221,7 +221,7 @@ impl UpstreamHandle for Source {
             let next = {
                 let mut frames = lock(&self.frames);
                 match frames.front() {
-                    Some(frame) if !stop(&**frame) => frames.pop_front(),
+                    Some(frame) if !stop(frame) => frames.pop_front(),
                     _ => None,
                 }
             };
@@ -244,7 +244,7 @@ impl UpstreamHandle for Source {
 }
 
 /// An unordered frame with routing hash `hash`.
-fn unordered(id: u64, hash: u64) -> Box<dyn Frame> {
+fn unordered(id: u64, hash: u64) -> FrameBox {
     let mut frame = frame(id);
     frame.header_mut().set_routing_hash(hash);
     frame
@@ -1252,8 +1252,8 @@ impl UpstreamHandle for Entered {
     fn pull(
         &self,
         _claim: &mut Claim,
-        _consumer: &mut dyn FnMut(Box<dyn Frame>),
-        _stop: &mut dyn FnMut(&dyn Frame) -> bool,
+        _consumer: &mut dyn FnMut(FrameBox),
+        _stop: &mut dyn FnMut(&FrameBox) -> bool,
         _demand: u64,
     ) -> Option<u64> {
         self.entries.fetch_add(1, Ordering::AcqRel);
@@ -1488,8 +1488,8 @@ impl UpstreamHandle for Empty {
     fn pull(
         &self,
         _claim: &mut Claim,
-        _consumer: &mut dyn FnMut(Box<dyn Frame>),
-        _stop: &mut dyn FnMut(&dyn Frame) -> bool,
+        _consumer: &mut dyn FnMut(FrameBox),
+        _stop: &mut dyn FnMut(&FrameBox) -> bool,
         _demand: u64,
     ) -> Option<u64> {
         self.pulls.fetch_add(1, Ordering::AcqRel);

@@ -38,7 +38,7 @@ fn recorded<I: Send + 'static>(runner: &PipelineRunner<I>) -> Arc<dyn LatticeSou
 }
 
 /// Requests until nothing is queued.
-fn drive<I>(runner: &PipelineRunner<I>, source: &Arc<dyn LatticeSource>) {
+fn drive<I: Send + 'static>(runner: &PipelineRunner<I>, source: &Arc<dyn LatticeSource>) {
     for _ in 0..1_000 {
         if runner.size() == 0 {
             return;
@@ -49,7 +49,7 @@ fn drive<I>(runner: &PipelineRunner<I>, source: &Arc<dyn LatticeSource>) {
 }
 
 /// Pulls the next queued chain and keeps it.
-fn hold(source: &Arc<dyn LatticeSource>) -> Box<dyn Frame> {
+fn hold(source: &Arc<dyn LatticeSource>) -> FrameBox {
     let mut held = None;
     assert_eq!(
         source.pull(&mut |frame| held = Some(frame), &mut |_| false, 1),
@@ -416,7 +416,7 @@ impl LatticeTerminal for FailingCompletion {
 }
 
 impl LatticeReceiver for FailingCompletion {
-    fn push(&self, _frame: Box<dyn Frame>) {}
+    fn push(&self, _frame: FrameBox) {}
 
     fn on_complete(&self) {
         panic!("receiver failed");
@@ -622,7 +622,7 @@ impl LatticeTerminal for KillingReceiver {
 }
 
 impl LatticeReceiver for KillingReceiver {
-    fn push(&self, _frame: Box<dyn Frame>) {
+    fn push(&self, _frame: FrameBox) {
         self.0.complete();
         panic!("receiver failed");
     }

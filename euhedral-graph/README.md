@@ -174,7 +174,7 @@ for seq in 0u32..3 {
 for seq in [1u32, 2, 0] {
     // One chain for each item (the id): frames of one chain come out in registration order, so items that may
     // finish in any order are not one chain.
-    let continuation = Box::new(RunnableFrame::new(7 + u64::from(seq), tasks[seq as usize].clone()));
+    let continuation = RunnableFrame::new(7 + u64::from(seq), tasks[seq as usize].clone()).into_box();
     completions.at(Instant::now(), continuation);
     while completions.pending() > 0 {
         completions.reap();
@@ -220,7 +220,7 @@ An item that cannot go on answers `Outcome::Wait`; it stays in the source and it
 
 ```rust
 use std::sync::Arc;
-use euhedral_core::frames::{Failure, Frame, FrameHeader};
+use euhedral_core::frames::{Failure, Frame, FrameBox, FrameHeader};
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_graph::testing::{FakeLane, FakeLaneError, FakeLanes};
 use euhedral_graph::{
@@ -238,16 +238,13 @@ impl LaneWork<FakeLane, ()> for Item {
         Outcome::Submitted { retire: false }
     }
     fn then(&mut self, _marker: Option<Marker>, cx: &mut LaneCx<'_, FakeLane, (), Self>) {
-        cx.ready(Box::new(Out(FrameHeader::new(self.0))));
+        cx.ready(FrameBox::new(FrameHeader::new(self.0), Out));
     }
     fn failed(self, _error: FakeLaneError, _cx: &mut LaneCx<'_, FakeLane, (), Self>) {}
 }
 
-struct Out(FrameHeader);
-impl Frame for Out {
-    fn header(&self) -> &FrameHeader { &self.0 }
-    fn header_mut(&mut self) -> &mut FrameHeader { &mut self.0 }
-}
+struct Out;
+impl Frame for Out {}
 
 /// Counts what it is pushed.
 #[derive(Default)]
@@ -256,7 +253,7 @@ impl LatticeTerminal for Count {
     fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
 }
 impl LatticeReceiver for Count {
-    fn push(&self, _frame: Box<dyn Frame>) { self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
+    fn push(&self, _frame: FrameBox) { self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
     fn on_complete(&self) {}
     fn on_error(&self, _error: Failure) {}
 }
@@ -426,7 +423,7 @@ let done = finished.clone();
 let frame = RunnableFrame::new(7, Arc::new(move || {
     done.store(Box::into_raw(Box::new("ran")), Ordering::Release);
 }));
-assert!(lake.offer(Box::new(frame)).is_ok());
+assert!(lake.offer(frame.into_box()).is_ok());
 while finished.load(Ordering::Acquire).is_null() {
     std::thread::sleep(Duration::from_millis(1));
 }

@@ -11,7 +11,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use euhedral_core::frames::{Failure, Frame, FrameError, FrameHeader};
+use euhedral_core::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_graph::LaneSubmit as _;
 use euhedral_graph::testing::{FakeLane, FakeLaneError, FakeLanes};
@@ -26,30 +26,23 @@ pub fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// A frame that carries a tag in its id hash and counts how it ended.
 pub struct Tag {
-    header: FrameHeader,
     errored: Arc<AtomicUsize>,
 }
 
 impl Tag {
-    pub fn frame(tag: u64, errored: &Arc<AtomicUsize>) -> Box<dyn Frame> {
-        Box::new(Self {
-            header: FrameHeader::new(tag),
-            errored: errored.clone(),
-        })
+    pub fn frame(tag: u64, errored: &Arc<AtomicUsize>) -> FrameBox {
+        FrameBox::new(
+            FrameHeader::new(tag),
+            Self {
+                errored: errored.clone(),
+            },
+        )
     }
 }
 
 impl Frame for Tag {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
-    fn do_finally_with_error(self: Box<Self>, _error: FrameError) {
-        self.errored.fetch_add(1, Ordering::SeqCst);
+    fn do_finally_with_error(frame: TypedFrame<Self>, _error: FrameError) {
+        frame.errored.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -334,7 +327,7 @@ impl LatticeTerminal for Collect {
 }
 
 impl LatticeReceiver for Collect {
-    fn push(&self, frame: Box<dyn Frame>) {
+    fn push(&self, frame: FrameBox) {
         lock(&self.received).push(frame.header().id_hash());
     }
 

@@ -1,23 +1,19 @@
-use super::{Frame, FrameHeader};
+use super::{Frame, FrameBox, FrameHeader, TypedFrame};
 
 /// A frame that does nothing, for priming sequences such as filling queues.
-#[derive(Debug)]
-pub struct DummyFrame {
-    header: FrameHeader,
-}
+#[derive(Debug, Default)]
+pub struct DummyFrame;
 
 impl DummyFrame {
-    pub const INSTANCE: DummyFrame = DummyFrame {
-        header: FrameHeader::new(0),
-    };
-}
-
-impl Frame for DummyFrame {
-    fn header(&self) -> &FrameHeader {
-        &self.header
+    /// Allocates a dummy frame with an ordered zero-id header.
+    pub fn new() -> TypedFrame<Self> {
+        TypedFrame::new(FrameHeader::new(0), Self)
     }
 
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
+    /// Allocates a type-erased dummy frame with an ordered zero-id header.
+    pub fn boxed() -> FrameBox {
+        FrameBox::new(FrameHeader::new(0), Self)
     }
 }
+
+impl Frame for DummyFrame {}

@@ -25,7 +25,7 @@ use std::mem::forget;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
-use euhedral_core::frames::{Frame, FrameError, FrameHeader, RunnableFrame};
+use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, RunnableFrame, TypedFrame};
 use euhedral_core::generics::{KeyPacing, KeySlot, LatticeReceiver, LatticeSource, SourceCell};
 use euhedral_data_structures::collections::IndexedHeap;
 use euhedral_data_structures::queues::{Consumer, MpmcQueue, MpscQueue, Multi, Producer, Single};
@@ -1650,39 +1650,27 @@ pub struct Moves {
 /// routing seed derive from the mover's address so distinct movers spread independently across
 /// workers.
 struct PumpFrame {
-    header: FrameHeader,
     mover: Weak<Mover>,
     /// Per-source push counter seeded from the mover's id hash so each push routes independently.
     seed: u64,
 }
 
 impl PumpFrame {
-    fn new(mover: Weak<Mover>) -> Box<Self> {
+    fn new(mover: Weak<Mover>) -> TypedFrame<Self> {
         let id = mix_with_zero_check(mover.as_ptr().cast::<()>().addr() as u64);
-        Box::new(Self {
-            header: FrameHeader::new(id),
-            mover,
-            seed: id,
-        })
+        TypedFrame::new(FrameHeader::new(id), Self { mover, seed: id })
     }
 
     /// Unordered, and a new routing hash for each push: the pump may run on any worker.
-    fn arm(&mut self) {
-        self.seed = self.seed.wrapping_add(1);
-        self.header.randomize_hash(self.seed);
+    fn arm(frame: &mut TypedFrame<Self>) {
+        let (header, body) = frame.parts_mut();
+        body.seed = body.seed.wrapping_add(1);
+        header.randomize_hash(body.seed);
     }
 }
 
 impl Frame for PumpFrame {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
-    fn execute(&mut self) -> Result<(), FrameError> {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         if let Some(mover) = self.mover.upgrade() {
             let source = &mover.source;
             let started = mover.moves_started();
@@ -1699,9 +1687,9 @@ impl Frame for PumpFrame {
     }
 
     /// The key goes home. (A mover that is gone has no home: the frame is dropped.)
-    fn recycle(self: Box<Self>) {
-        if let Some(mover) = self.mover.upgrade() {
-            mover.source.key.home(self);
+    fn recycle(frame: TypedFrame<Self>) {
+        if let Some(mover) = frame.mover.upgrade() {
+            mover.source.key.home(frame);
         }
     }
 }
@@ -1754,11 +1742,11 @@ impl Moves {
         }
     }
 
-    fn frame(handler: MoveHandler, done: MoveDone) -> Box<dyn Frame> {
+    fn frame(handler: MoveHandler, done: MoveDone) -> FrameBox {
         let id = euhedral_hashing::hasher_api::mix_with_zero_check(
             (u64::from(done.owner.slot) << 32) | u64::from(done.owner.generation),
         );
-        Box::new(RunnableFrame::new(id, Arc::new(move || handler(done))))
+        RunnableFrame::new(id, Arc::new(move || handler(done))).into_box()
     }
 
     /// Emits up to `demand` completion frames into `consumer`, in the order they finished, stopping before one `stop`
@@ -1766,8 +1754,8 @@ impl Moves {
     fn emit(
         &self,
         inside: &mut Inside,
-        consumer: &mut dyn FnMut(Box<dyn Frame>),
-        stop: &mut dyn FnMut(&dyn Frame) -> bool,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
         demand: u64,
     ) -> u64 {
         if self.mover.upgrade().is_none() {
@@ -1779,7 +1767,7 @@ impl Moves {
                 break;
             };
             let frame = Self::frame(handler.clone(), done);
-            if stop(&*frame) {
+            if stop(&frame) {
                 inside.held = Some((handler, done));
                 break;
             }
@@ -1829,8 +1817,8 @@ impl Moves {
         let Some(mut key) = self.key.take() else {
             return;
         };
-        key.arm();
-        downstream.push(key);
+        PumpFrame::arm(&mut key);
+        downstream.push(key.into_box());
     }
 }
 
@@ -1847,8 +1835,8 @@ impl LatticeSource for Moves {
 
     fn pull(
         &self,
-        consumer: &mut dyn FnMut(Box<dyn Frame>),
-        stop: &mut dyn FnMut(&dyn Frame) -> bool,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
         demand: u64,
     ) -> u64 {
         let Some(mut inside) = self.inside.try_enter() else {

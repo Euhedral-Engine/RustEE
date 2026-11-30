@@ -1,22 +1,22 @@
-use crate::frames::Frame;
+use crate::frames::FrameBox;
 use crate::generics::FramePusher;
 use crate::utils::spin_wait;
 
 /// What a [`PushHook`] did with a frame.
-pub enum Response<F: ?Sized> {
+pub enum Response<T> {
     /// The frame was taken.
     Ok,
     /// The frame could not be taken yet; it is handed back to be offered again.
-    Retry(Box<F>),
+    Retry(T),
     /// The frame is refused; it is recycled.
-    Cancel(Box<F>),
+    Cancel(T),
     /// The frame is refused and its work stopped: it is killed, then recycled.
-    Terminate(Box<F>),
+    Terminate(T),
 }
 
 /// The decision behind a [`LatticeHotReceiver`]: takes, defers or refuses each frame.
-pub trait PushHook<F: ?Sized>: Send + Sync {
-    fn hook_on_push(&self, frame: Box<F>) -> Response<F>;
+pub trait PushHook<T>: Send + Sync {
+    fn hook_on_push(&self, frame: T) -> Response<T>;
 }
 
 /// A [`FramePusher`] that offers each frame to its [`PushHook`] until the hook stops asking for a
@@ -35,12 +35,12 @@ impl<H> LatticeHotReceiver<H> {
     }
 }
 
-impl<F, H> FramePusher<F> for LatticeHotReceiver<H>
+impl<T, H> FramePusher<T> for LatticeHotReceiver<H>
 where
-    F: Frame + ?Sized,
-    H: PushHook<F>,
+    T: Into<FrameBox>,
+    H: PushHook<T>,
 {
-    fn push(&self, frame: Box<F>) {
+    fn push(&self, frame: T) {
         let mut pending = Some(frame);
         let mut refused = None;
         spin_wait::await_while(|| {
@@ -59,8 +59,9 @@ where
             }
         });
         match refused {
-            Some(Response::Cancel(frame)) => frame.recycle(),
+            Some(Response::Cancel(frame)) => frame.into().recycle(),
             Some(Response::Terminate(frame)) => {
+                let frame = frame.into();
                 frame.kill();
                 frame.recycle();
             }
@@ -72,49 +73,42 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frames::{FrameError, FrameHeader};
+    use crate::frames::{Frame, FrameError, FrameHeader, TypedFrame};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     /// Counts how it was finished.
     struct Probe {
-        header: FrameHeader,
         recycled: Arc<AtomicUsize>,
     }
 
     impl Probe {
-        fn new(kill_switch: Option<Arc<AtomicBool>>) -> (Box<Self>, Arc<AtomicUsize>) {
+        fn new(kill_switch: Option<Arc<AtomicBool>>) -> (TypedFrame<Self>, Arc<AtomicUsize>) {
             let recycled = Arc::new(AtomicUsize::new(0));
-            let probe = Box::new(Self {
-                header: FrameHeader::with_kill_switch(7, kill_switch),
-                recycled: recycled.clone(),
-            });
+            let probe = TypedFrame::new(
+                FrameHeader::with_kill_switch(7, kill_switch),
+                Self {
+                    recycled: recycled.clone(),
+                },
+            );
             (probe, recycled)
         }
     }
 
     impl Frame for Probe {
-        fn header(&self) -> &FrameHeader {
-            &self.header
-        }
-
-        fn header_mut(&mut self) -> &mut FrameHeader {
-            &mut self.header
-        }
-
-        fn do_finally_with_error(self: Box<Self>, error: FrameError) {
+        fn do_finally_with_error(_frame: TypedFrame<Self>, error: FrameError) {
             panic!("a refused frame is recycled, not failed: {error}");
         }
 
-        fn recycle(self: Box<Self>) {
-            self.recycled.fetch_add(1, Ordering::Relaxed);
+        fn recycle(frame: TypedFrame<Self>) {
+            frame.recycled.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     /// Replays a script of responses, recording each frame it is offered.
     struct Script {
         responses: Mutex<Vec<&'static str>>,
-        kept: Mutex<Vec<Probe>>,
+        kept: Mutex<Vec<TypedFrame<Probe>>>,
         offers: AtomicUsize,
     }
 
@@ -130,12 +124,12 @@ mod tests {
         }
     }
 
-    impl PushHook<Probe> for Script {
-        fn hook_on_push(&self, frame: Box<Probe>) -> Response<Probe> {
+    impl PushHook<TypedFrame<Probe>> for Script {
+        fn hook_on_push(&self, frame: TypedFrame<Probe>) -> Response<TypedFrame<Probe>> {
             self.offers.fetch_add(1, Ordering::Relaxed);
             match self.responses.lock().unwrap().pop().unwrap() {
                 "ok" => {
-                    self.kept.lock().unwrap().push(*frame);
+                    self.kept.lock().unwrap().push(frame);
                     Response::Ok
                 }
                 "retry" => Response::Retry(frame),
@@ -188,18 +182,18 @@ mod tests {
     }
 
     #[test]
-    fn works_with_trait_object_frames() {
+    fn works_with_erased_frames() {
         struct TakeAll(AtomicUsize);
-        impl PushHook<dyn Frame> for TakeAll {
-            fn hook_on_push(&self, _frame: Box<dyn Frame>) -> Response<dyn Frame> {
+        impl PushHook<FrameBox> for TakeAll {
+            fn hook_on_push(&self, _frame: FrameBox) -> Response<FrameBox> {
                 self.0.fetch_add(1, Ordering::Relaxed);
                 Response::Ok
             }
         }
 
         let receiver = LatticeHotReceiver::new(TakeAll(AtomicUsize::new(0)));
-        let pusher: &dyn FramePusher<dyn Frame> = &receiver;
-        pusher.push(Box::new(crate::frames::BenchmarkFrame::new(1, None)));
+        let pusher: &dyn FramePusher<FrameBox> = &receiver;
+        pusher.push(crate::frames::BenchmarkFrame::new(1, None).into_box());
         assert_eq!(receiver.hook().0.load(Ordering::Relaxed), 1);
     }
 }

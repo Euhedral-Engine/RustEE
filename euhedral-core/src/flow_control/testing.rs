@@ -1,6 +1,6 @@
 //! Frames and receivers shared by the flow-control tests.
 
-use crate::frames::{Failure, Frame, FrameError, FrameHeader};
+use crate::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use crate::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,43 +17,40 @@ pub(crate) type Fates = Arc<Mutex<Vec<(u64, Fate)>>>;
 
 /// A frame that reports to `fates` how it was finished.
 pub(crate) struct Tracked {
-    header: FrameHeader,
     fates: Fates,
 }
 
 impl Tracked {
-    pub(crate) fn new(id_hash: u64, fates: &Fates) -> Box<Self> {
-        Box::new(Self {
-            header: FrameHeader::new(id_hash),
-            fates: fates.clone(),
-        })
+    #[allow(
+        clippy::new_ret_no_self,
+        reason = "test fixture constructs a type-erased FrameBox directly"
+    )]
+    pub(crate) fn new(id_hash: u64, fates: &Fates) -> FrameBox {
+        FrameBox::new(
+            FrameHeader::new(id_hash),
+            Self {
+                fates: fates.clone(),
+            },
+        )
     }
 }
 
 impl Frame for Tracked {
-    fn header(&self) -> &FrameHeader {
-        &self.header
+    fn do_finally(frame: TypedFrame<Self>) {
+        let id = frame.header().id_hash();
+        frame.fates.lock().unwrap().push((id, Fate::Finished));
     }
 
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
-    fn do_finally(self: Box<Self>) {
-        let id = self.header.id_hash();
-        self.fates.lock().unwrap().push((id, Fate::Finished));
-    }
-
-    fn do_finally_with_error(self: Box<Self>, error: FrameError) {
-        let id = self.header.id_hash();
+    fn do_finally_with_error(frame: TypedFrame<Self>, error: FrameError) {
+        let id = frame.header().id_hash();
         let fate = Fate::Failed(error.to_string());
-        self.fates.lock().unwrap().push((id, fate));
+        frame.fates.lock().unwrap().push((id, fate));
     }
 }
 
 /// A frame that is only an id.
-pub(crate) fn frame(id_hash: u64) -> Box<dyn Frame> {
-    Box::new(crate::frames::BenchmarkFrame::new(id_hash, None))
+pub(crate) fn frame(id_hash: u64) -> FrameBox {
+    crate::frames::BenchmarkFrame::new(id_hash, None).into_box()
 }
 
 /// Records what reaches it.
@@ -90,7 +87,7 @@ impl LatticeTerminal for TestReceiver {
 }
 
 impl LatticeReceiver for TestReceiver {
-    fn push(&self, frame: Box<dyn Frame>) {
+    fn push(&self, frame: FrameBox) {
         self.received.lock().unwrap().push(frame.header().id_hash());
     }
 

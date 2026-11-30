@@ -67,7 +67,7 @@ use std::time::{Duration, Instant};
 
 use euhedral_core::config::{FragmentConfig, IdlePolicy, LatticeConfig};
 use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::frames::{Frame, FrameError, FrameHeader};
+use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::generics::LatticeSource;
 use euhedral_core::impls::BaseCloneableObject;
@@ -159,7 +159,7 @@ impl AbstractExecutor for TimingExecutor {
         self.cpu
     }
 
-    fn execute(&self, frame: &mut dyn Frame) -> Result<(), FrameError> {
+    fn execute(&self, frame: &mut FrameBox) -> Result<(), FrameError> {
         frame.execute()
     }
 
@@ -167,7 +167,7 @@ impl AbstractExecutor for TimingExecutor {
         Self { cpu }
     }
 
-    fn run(&self, mut frame: Box<dyn Frame>) {
+    fn run(&self, mut frame: FrameBox) {
         let (v0, i0) = switches();
         let started = Instant::now();
         if !frame.is_alive() {
@@ -488,12 +488,14 @@ impl Ctx {
             hop(2, ready.generation, ready.seq);
             // The release offers one pack, and its end pays.
             ctx.device.ledger.owe(1);
-            let frame = Pack {
-                header: FrameHeader::with_kill_switch(PACKER, Some(ready.kill.clone())),
-                ctx: ctx.clone(),
-                ready: Some(ready),
-            };
-            ctx.offer(Box::new(frame));
+            let frame = FrameBox::new(
+                FrameHeader::with_kill_switch(PACKER, Some(ready.kill.clone())),
+                Pack {
+                    ctx: ctx.clone(),
+                    ready: Some(ready),
+                },
+            );
+            ctx.offer(frame);
         });
         assert!(ctx.sequencer.set(sequencer).is_ok());
         let mut spec = StageGraphSpec::new();
@@ -559,7 +561,7 @@ impl Ctx {
         ctx
     }
 
-    fn offer(&self, frame: Box<dyn Frame>) {
+    fn offer(&self, frame: FrameBox) {
         if let Err(frame) = self.stages.offer(frame) {
             frame.do_finally();
         }
@@ -666,110 +668,94 @@ impl Ctx {
     }
 }
 
-macro_rules! header_impl {
-    () => {
-        fn header(&self) -> &FrameHeader {
-            &self.header
-        }
-        fn header_mut(&mut self) -> &mut FrameHeader {
-            &mut self.header
-        }
-    };
-}
-
 /// The pack's submission, in seq order (the sequencer's release), behind the compute's marker. The
 /// send needs the result on the host, so it follows the pack's completion.
 struct Pack {
-    header: FrameHeader,
     ctx: Arc<Ctx>,
     ready: Option<Staged>,
 }
 
 impl Frame for Pack {
-    header_impl!();
-
-    fn do_finally(mut self: Box<Self>) {
-        let ready = self.ready.take().expect("once");
-        let ledger = self.ctx.device.ledger.clone();
-        if !self.header.is_alive() {
+    fn do_finally(mut frame: TypedFrame<Self>) {
+        let ready = frame.ready.take().expect("once");
+        let ledger = frame.ctx.device.ledger.clone();
+        if !frame.is_alive() {
             // Dropping the item ends its lease, which may admit the next: before this frame's end is paid.
             drop(ready);
-            drop(self);
+            drop(frame);
             ledger.pay();
             return;
         }
         hop(3, ready.generation, ready.seq);
-        let (marker, done) = self
+        let (marker, done) = frame
             .ctx
             .device
-            .submit(PACK_Q, self.ctx.pack_cost, &[ready.marker]);
+            .submit(PACK_Q, frame.ctx.pack_cost, &[ready.marker]);
         // The dispatch follows the pack's completion; a seek ends that entry at once.
         ledger.at(done, Some(ready.generation));
-        let next = Dispatch {
-            header: FrameHeader::with_kill_switch(SOCKET, Some(ready.kill.clone())),
-            ctx: self.ctx.clone(),
-            ready: Some(ready),
-        };
-        self.ctx.completions.after_marker(marker, Box::new(next));
-        drop(self);
+        let next = FrameBox::new(
+            FrameHeader::with_kill_switch(SOCKET, Some(ready.kill.clone())),
+            Dispatch {
+                ctx: frame.ctx.clone(),
+                ready: Some(ready),
+            },
+        );
+        frame.ctx.completions.after_marker(marker, next);
+        drop(frame);
         ledger.pay();
     }
 }
 
 /// The send: an ordered submission to the NIC; its completion puts the access unit on the wire.
 struct Dispatch {
-    header: FrameHeader,
     ctx: Arc<Ctx>,
     ready: Option<Staged>,
 }
 
 impl Frame for Dispatch {
-    header_impl!();
-
-    fn do_finally(mut self: Box<Self>) {
-        let ready = self.ready.take().expect("once");
-        let ledger = self.ctx.device.ledger.clone();
-        if !self.header.is_alive() {
+    fn do_finally(mut frame: TypedFrame<Self>) {
+        let ready = frame.ready.take().expect("once");
+        let ledger = frame.ctx.device.ledger.clone();
+        if !frame.is_alive() {
             drop(ready);
-            drop(self);
+            drop(frame);
             ledger.pay();
             return;
         }
         hop(4, ready.generation, ready.seq);
-        let (marker, done) = self.ctx.device.submit(NIC, SEND, &[]);
+        let (marker, done) = frame.ctx.device.submit(NIC, SEND, &[]);
         ledger.at(done, None);
-        let next = Sent {
-            header: FrameHeader::new(0x5e47),
-            ctx: self.ctx.clone(),
-            ready: Some(ready),
-        };
-        self.ctx.completions.after_marker(marker, Box::new(next));
-        drop(self);
+        let next = FrameBox::new(
+            FrameHeader::new(0x5e47),
+            Sent {
+                ctx: frame.ctx.clone(),
+                ready: Some(ready),
+            },
+        );
+        frame.ctx.completions.after_marker(marker, next);
+        drop(frame);
         ledger.pay();
     }
 }
 
 struct Sent {
-    header: FrameHeader,
     ctx: Arc<Ctx>,
     ready: Option<Staged>,
 }
 
 impl Frame for Sent {
-    header_impl!();
-
-    fn do_finally(mut self: Box<Self>) {
-        let ready = self.ready.take().expect("once");
+    fn do_finally(mut frame: TypedFrame<Self>) {
+        let ready = frame.ready.take().expect("once");
         hop(5, ready.generation, ready.seq);
         ready.lease.sent.store(true, Ordering::Relaxed);
-        lock(&self.ctx.wire).push_back(Msg::Packet {
+        lock(&frame.ctx.wire).push_back(Msg::Packet {
             generation: ready.generation,
             seq: ready.seq,
         });
         // The lease's end may admit the next item: before this frame's end is paid.
         drop(ready);
-        let ledger = self.ctx.device.ledger.clone();
-        drop(self);
+        let ledger = frame.ctx.device.ledger.clone();
+        drop(frame);
         ledger.pay();
     }
 }
@@ -787,15 +773,12 @@ enum Control {
 }
 
 struct ControlFrame {
-    header: FrameHeader,
     ctx: Arc<Ctx>,
     msg: Option<Control>,
 }
 
 impl Frame for ControlFrame {
-    header_impl!();
-
-    fn execute(&mut self) -> Result<(), FrameError> {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         match self.msg.take() {
             Some(Control::Credit {
                 generation,
@@ -811,10 +794,10 @@ impl Frame for ControlFrame {
         Ok(())
     }
 
-    fn do_finally(self: Box<Self>) {
+    fn do_finally(frame: TypedFrame<Self>) {
         // Paid once the frame has let go of the context (see the retirement closure).
-        let ledger = self.ctx.device.ledger.clone();
-        drop(self);
+        let ledger = frame.ctx.device.ledger.clone();
+        drop(frame);
         ledger.pay();
     }
 }
@@ -988,15 +971,14 @@ fn consumer(ctx: &Arc<Ctx>, stepper: &Stepper) -> ConsumerReport {
     let send = |msg: Control| {
         // Owed before it is offered: the frame's end pays it.
         stepper.ledger().owe(1);
-        let frame = ControlFrame {
-            header: FrameHeader::new(CONTROL),
-            ctx: ctx.clone(),
-            msg: Some(msg),
-        };
-        assert!(
-            ctx.control.offer(Box::new(frame)).is_ok(),
-            "control sink closed"
+        let frame = FrameBox::new(
+            FrameHeader::new(CONTROL),
+            ControlFrame {
+                ctx: ctx.clone(),
+                msg: Some(msg),
+            },
         );
+        assert!(ctx.control.offer(frame).is_ok(), "control sink closed");
     };
     let mut generation = 1u32;
     let mut buffer: BTreeMap<u64, ()> = BTreeMap::new();

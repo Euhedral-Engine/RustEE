@@ -7,7 +7,7 @@ use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use euhedral_core::frames::Frame;
+use euhedral_core::frames::FrameBox;
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_graph::testing::{FakeLane, FakeLaneError, FakeLanes};
 use euhedral_graph::{
@@ -110,7 +110,7 @@ impl LatticeTerminal for Discard {
 }
 
 impl LatticeReceiver for Discard {
-    fn push(&self, _frame: Box<dyn Frame>) {}
+    fn push(&self, _frame: FrameBox) {}
     fn on_complete(&self) {}
     fn on_error(&self, _error: Box<dyn std::error::Error + Send + Sync>) {}
 }

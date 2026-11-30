@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use euhedral_core::config::LatticeConfig;
 use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::frames::{Failure, Frame, FrameError, FrameHeader, RunnableFrame};
+use euhedral_core::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader, RunnableFrame};
 use euhedral_core::generics::{FrameSink, LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_core::impls::DefaultExecutor;
 use euhedral_data_structures::sync::HotScope;
@@ -99,14 +99,9 @@ fn eventually(what: &str, condition: impl Fn() -> bool) {
 
 /// A frame of ordered lane `lane` that counts itself in `ran` and notes `value` in `seen`. Lanes are
 /// hashed as real ids are, so the lake's multiply-high routing spreads them over its sinks.
-fn noting(
-    lane: u64,
-    value: u64,
-    seen: &Arc<Mutex<Vec<u64>>>,
-    ran: &Arc<AtomicU64>,
-) -> Box<dyn Frame> {
+fn noting(lane: u64, value: u64, seen: &Arc<Mutex<Vec<u64>>>, ran: &Arc<AtomicU64>) -> FrameBox {
     let (seen, ran) = (seen.clone(), ran.clone());
-    Box::new(RunnableFrame::new(
+    RunnableFrame::new(
         mix(lane),
         Arc::new(move || {
             seen.lock()
@@ -114,17 +109,19 @@ fn noting(
                 .push(value);
             ran.fetch_add(1, Ordering::AcqRel);
         }),
-    ))
+    )
+    .into_box()
 }
 
-fn counting(lane: u64, ran: &Arc<AtomicU64>) -> Box<dyn Frame> {
+fn counting(lane: u64, ran: &Arc<AtomicU64>) -> FrameBox {
     let ran = ran.clone();
-    Box::new(RunnableFrame::new(
+    RunnableFrame::new(
         mix(lane),
         Arc::new(move || {
             ran.fetch_add(1, Ordering::AcqRel);
         }),
-    ))
+    )
+    .into_box()
 }
 
 #[test]
@@ -299,16 +296,17 @@ fn a_frame_that_completes_its_sink_does_not_panic() {
 
     // The frame ends the lake's last unit on a worker: the sinks complete from inside a frame, which is
     // lifecycle work done on the hot path's thread.
-    let frame: Box<dyn Frame> = {
+    let frame: FrameBox = {
         let (lake, unit, done) = (lake.clone(), unit.clone(), done.clone());
-        Box::new(RunnableFrame::new(
+        RunnableFrame::new(
             1,
             Arc::new(move || {
                 lake.complete_gracefully();
                 drop(unit.lock().unwrap_or_else(PoisonError::into_inner).take());
                 done.fetch_add(1, Ordering::AcqRel);
             }),
-        ))
+        )
+        .into_box()
     };
     assert!(lake.offer(frame).is_ok());
     eventually("the frame to run", || done.load(Ordering::Acquire) == 1);
@@ -512,21 +510,12 @@ impl Drop for Handoff {
 
 /// A frame that hands a value to the main thread when it runs.
 struct SendOnce {
-    header: FrameHeader,
     handoff: Arc<Handoff>,
     value: u64,
 }
 
 impl Frame for SendOnce {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
-    fn execute(&mut self) -> Result<(), FrameError> {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         self.handoff.send(self.value);
         Ok(())
     }
@@ -549,12 +538,14 @@ fn a_value_sent_from_a_frame_arrives_for_a_main_thread_that_checks() {
     let lake = Lake::new(lattice.clone(), sinks(1), Duration::ZERO);
     let unit = lake.admit().expect("a unit");
     let handoff = Handoff::new();
-    let frame = SendOnce {
-        header: FrameHeader::new(3),
-        handoff: handoff.clone(),
-        value: 1234,
-    };
-    assert!(lake.offer(Box::new(frame)).is_ok());
+    let frame = FrameBox::new(
+        FrameHeader::new(3),
+        SendOnce {
+            handoff: handoff.clone(),
+            value: 1234,
+        },
+    );
+    assert!(lake.offer(frame).is_ok());
     // The test thread checks until the frame has run on the lattice's worker.
     eventually("the frame to send", || handoff.is_set());
     assert_eq!(handoff.take(), Some(1234));
@@ -566,7 +557,7 @@ fn a_value_sent_from_a_frame_arrives_for_a_main_thread_that_checks() {
 /// A receiver that keeps what a source pushes, to be run by the test as a worker would.
 #[derive(Default)]
 struct Keep {
-    frames: Mutex<Vec<Box<dyn Frame>>>,
+    frames: Mutex<Vec<FrameBox>>,
 }
 
 impl Keep {
@@ -595,7 +586,7 @@ impl LatticeTerminal for Keep {
 }
 
 impl LatticeReceiver for Keep {
-    fn push(&self, frame: Box<dyn Frame>) {
+    fn push(&self, frame: FrameBox) {
         self.frames
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

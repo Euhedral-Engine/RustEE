@@ -257,10 +257,11 @@ mod streams {
                 let ran = ran.clone();
                 move |mut stream, ticket| {
                     let outcome = stream.confirm_retired(ticket);
-                    Box::new(RunnableFrame::new(
+                    RunnableFrame::new(
                         1,
                         Arc::new(move || ran.lock().unwrap().push(outcome.clone())),
-                    ))
+                    )
+                    .into_box()
                 }
             })
             .is_ok()

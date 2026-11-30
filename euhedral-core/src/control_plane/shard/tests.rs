@@ -2,7 +2,7 @@ use super::*;
 use crate::control_plane::testing::TestClone;
 use crate::flow_control::testing::{Fate, Fates, Tracked, frame};
 use crate::flow_control::{RoutingPolicy, UpstreamRegistry};
-use crate::frames::Frame;
+use crate::frames::FrameBox;
 use euhedral_hardware_utils::monitor::{HardwareUtilization, HardwareUtilizationParts};
 use euhedral_hardware_utils::topology::{CpuInfo, Topology};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -126,18 +126,18 @@ impl Fixture {
             .expect("a clone was spawned on the core")
     }
 
-    fn push(&self, frame: Box<dyn Frame>) {
+    fn push(&self, frame: FrameBox) {
         self.upstream.push_downstream(frame);
     }
 }
 
-fn hashed(id: u64, routing_hash: u64) -> Box<dyn Frame> {
+fn hashed(id: u64, routing_hash: u64) -> FrameBox {
     let mut frame = frame(id);
     frame.header_mut().set_routing_hash(routing_hash);
     frame
 }
 
-fn from_core(id: u64, policy: RoutingPolicy, core: usize) -> Box<dyn Frame> {
+fn from_core(id: u64, policy: RoutingPolicy, core: usize) -> FrameBox {
     let mut frame = frame(id);
     let header = frame.header_mut();
     header.set_routing_policy(policy);

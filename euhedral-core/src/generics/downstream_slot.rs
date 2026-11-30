@@ -2,7 +2,7 @@
 
 use super::{AbstractExecutor, LatticeReceiver, LatticeSource};
 use crate::flow_control::UpstreamInterceptor;
-use crate::frames::{Failure, Frame};
+use crate::frames::{Failure, FrameBox};
 use crate::impls::DefaultExecutor;
 use std::cell::UnsafeCell;
 use std::error::Error;
@@ -35,7 +35,7 @@ impl FastReceiver {
     }
 
     #[inline]
-    pub(crate) fn push(&self, frame: Box<dyn Frame>) {
+    pub(crate) fn push(&self, frame: FrameBox) {
         match self {
             Self::Interceptor(interceptor) => interceptor.push_direct(frame),
             Self::DefaultExec(executor) => executor.run(frame),
@@ -62,7 +62,7 @@ pub(crate) enum FastReceiverRef<'a> {
 
 impl FastReceiverRef<'_> {
     #[inline]
-    pub(crate) fn push(self, frame: Box<dyn Frame>) {
+    pub(crate) fn push(self, frame: FrameBox) {
         match self {
             Self::Interceptor(interceptor) => interceptor.push_direct(frame),
             Self::DefaultExec(executor) => executor.run(frame),
@@ -273,7 +273,6 @@ impl fmt::Debug for DownstreamSlot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frames::Frame;
     use crate::generics::LatticeTerminal;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     use std::sync::{Barrier, Mutex};
@@ -286,8 +285,8 @@ mod tests {
         fn add_downstream(self: Arc<Self>, _downstream: Arc<dyn LatticeReceiver>) {}
         fn pull(
             &self,
-            _consumer: &mut dyn FnMut(Box<dyn Frame>),
-            _stop: &mut dyn FnMut(&dyn Frame) -> bool,
+            _consumer: &mut dyn FnMut(FrameBox),
+            _stop: &mut dyn FnMut(&FrameBox) -> bool,
             _demand: u64,
         ) -> u64 {
             0
@@ -318,7 +317,7 @@ mod tests {
     }
 
     impl LatticeReceiver for Counting {
-        fn push(&self, _frame: Box<dyn Frame>) {}
+        fn push(&self, _frame: FrameBox) {}
 
         fn on_complete(&self) {
             self.completes.fetch_add(1, SeqCst);
@@ -470,8 +469,8 @@ mod tests {
             }
             fn pull(
                 &self,
-                _consumer: &mut dyn FnMut(Box<dyn Frame>),
-                _stop: &mut dyn FnMut(&dyn Frame) -> bool,
+                _consumer: &mut dyn FnMut(FrameBox),
+                _stop: &mut dyn FnMut(&FrameBox) -> bool,
                 _demand: u64,
             ) -> u64 {
                 0

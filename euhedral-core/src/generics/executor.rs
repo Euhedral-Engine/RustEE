@@ -1,6 +1,6 @@
 use super::{CloneableObject, LatticeReceiver, LatticeSource, LatticeTerminal};
 use crate::config::CloneConfig;
-use crate::frames::{Failure, Frame, FrameError};
+use crate::frames::{Failure, FrameBox, FrameError};
 use crate::impls::DefaultExecutor;
 use crate::metrics::time_execute;
 use std::any::{Any, TypeId};
@@ -17,7 +17,7 @@ pub trait AbstractExecutor: Sized + Send + Sync + 'static {
     fn cpu(&self) -> Option<usize>;
 
     /// Does the work of one live frame.
-    fn execute(&self, frame: &mut dyn Frame) -> Result<(), FrameError>;
+    fn execute(&self, frame: &mut FrameBox) -> Result<(), FrameError>;
 
     /// A new executor like this one, for `cpu`.
     fn hook_on_clone(&self, cpu: Option<usize>) -> Self;
@@ -30,10 +30,10 @@ pub trait AbstractExecutor: Sized + Send + Sync + 'static {
     /// Runs `frame` through its lifecycle and hands it to its finalizer:
     ///
     /// - a frame that is not alive is not executed, and finishes with
-    ///   [`do_finally`](Frame::do_finally);
+    ///   [`do_finally`](FrameBox::do_finally);
     /// - a frame whose execution succeeds or is cancelled finishes with `do_finally`;
     /// - a frame whose execution fails, or panics, finishes with
-    ///   [`do_finally_with_error`](Frame::do_finally_with_error).
+    ///   [`do_finally_with_error`](FrameBox::do_finally_with_error).
     ///
     /// A finalizer that panics is logged; the frame it held is gone.
     ///
@@ -42,13 +42,13 @@ pub trait AbstractExecutor: Sized + Send + Sync + 'static {
     /// overrides `run` opts in by wrapping its call to [`execute`](Self::execute) in
     /// [`time_execute`].
     #[inline]
-    fn run(&self, mut frame: Box<dyn Frame>) {
+    fn run(&self, mut frame: FrameBox) {
         if !frame.is_alive() {
             finalize_dead(frame);
             return;
         }
         match catch_unwind(AssertUnwindSafe(|| {
-            time_execute(|| self.execute(&mut *frame))
+            time_execute(|| self.execute(&mut frame))
         })) {
             Ok(Ok(())) | Ok(Err(FrameError::Cancelled)) => finalize(|| frame.do_finally()),
             Ok(Err(error)) => finish_error(frame, error),
@@ -80,7 +80,7 @@ impl<E: AbstractExecutor> LatticeTerminal for ExecutionTerminal<E> {
 
 impl<E: AbstractExecutor> LatticeReceiver for ExecutionTerminal<E> {
     #[inline]
-    fn push(&self, frame: Box<dyn Frame>) {
+    fn push(&self, frame: FrameBox) {
         self.executor.run(frame);
     }
 
@@ -102,20 +102,20 @@ impl<E: AbstractExecutor> LatticeReceiver for ExecutionTerminal<E> {
 
 #[cold]
 #[inline(never)]
-fn finalize_dead(frame: Box<dyn Frame>) {
+fn finalize_dead(frame: FrameBox) {
     finalize(|| frame.do_finally());
 }
 
 #[cold]
 #[inline(never)]
-fn finish_error(frame: Box<dyn Frame>, error: FrameError) {
+fn finish_error(frame: FrameBox, error: FrameError) {
     log::error!("Uncaught error while executing frame: {error}");
     finalize(|| frame.do_finally_with_error(error));
 }
 
 #[cold]
 #[inline(never)]
-fn finish_panic(frame: Box<dyn Frame>, panic: Box<dyn Any + Send>) {
+fn finish_panic(frame: FrameBox, panic: Box<dyn Any + Send>) {
     let failure = panic_failure(panic);
     log::error!("Frame panicked while executing: {failure}");
     finalize(|| frame.do_finally_with_error(FrameError::Failed(failure)));

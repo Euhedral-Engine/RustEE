@@ -1,4 +1,4 @@
-use crate::frames::{Frame, FrameError};
+use crate::frames::{FrameBox, FrameError};
 use crate::generics::AbstractExecutor;
 
 /// The minimal [`AbstractExecutor`]: executes each frame and nothing more.
@@ -25,7 +25,7 @@ impl AbstractExecutor for DefaultExecutor {
     }
 
     #[inline]
-    fn execute(&self, frame: &mut dyn Frame) -> Result<(), FrameError> {
+    fn execute(&self, frame: &mut FrameBox) -> Result<(), FrameError> {
         frame.execute()
     }
 

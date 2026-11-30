@@ -45,7 +45,7 @@ impl LatticeTerminal for Hooked {
 }
 
 impl LatticeReceiver for Hooked {
-    fn push(&self, frame: Box<dyn Frame>) {
+    fn push(&self, frame: FrameBox) {
         self.inner.push(frame);
         if let Some(hook) = &self.on_push {
             hook(&self.inner);
@@ -771,22 +771,13 @@ fn clear_racing_a_pull_discards_every_frame_once() {
 
 /// A frame whose cancellation waits for the test: it reports that it is inside, then waits to go on.
 struct SlowCancel {
-    header: crate::frames::FrameHeader,
     gate: Arc<(std::sync::Barrier, std::sync::Barrier)>,
 }
 
-impl Frame for SlowCancel {
-    fn header(&self) -> &crate::frames::FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut crate::frames::FrameHeader {
-        &mut self.header
-    }
-
-    fn do_finally_with_error(self: Box<Self>, _error: FrameError) {
-        self.gate.0.wait();
-        self.gate.1.wait();
+impl crate::frames::Frame for SlowCancel {
+    fn do_finally_with_error(frame: crate::frames::TypedFrame<Self>, _error: FrameError) {
+        frame.gate.0.wait();
+        frame.gate.1.wait();
     }
 }
 
@@ -800,10 +791,10 @@ fn a_request_refused_by_a_clear_holder_is_served() {
     let gate = Arc::new((Barrier::new(2), Barrier::new(2)));
     // The slow frame sits in the last partition, so the clear is inside its cancellation after it
     // has visited the first one.
-    let slow = Box::new(SlowCancel {
-        header: crate::frames::FrameHeader::new(100),
-        gate: gate.clone(),
-    });
+    let slow = FrameBox::new(
+        crate::frames::FrameHeader::new(100),
+        SlowCancel { gate: gate.clone() },
+    );
     assert!(sink.offer_to(1, slow).is_ok());
     thread::scope(|scope| {
         let clearing = scope.spawn(|| sink.clear());
@@ -825,20 +816,10 @@ fn a_request_refused_by_a_clear_holder_is_served() {
 }
 
 /// A frame whose cancellation panics.
-struct PanicCancel {
-    header: crate::frames::FrameHeader,
-}
+struct PanicCancel;
 
-impl Frame for PanicCancel {
-    fn header(&self) -> &crate::frames::FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut crate::frames::FrameHeader {
-        &mut self.header
-    }
-
-    fn do_finally_with_error(self: Box<Self>, _error: FrameError) {
+impl crate::frames::Frame for PanicCancel {
+    fn do_finally_with_error(_frame: crate::frames::TypedFrame<Self>, _error: FrameError) {
         panic!("cancel failed");
     }
 }
@@ -848,9 +829,10 @@ fn a_panicking_cancel_does_not_stop_the_clear_or_wedge_the_queue() {
     let (sink, source, receiver) = attached();
     let fates = Fates::default();
     assert!(
-        sink.offer(Box::new(PanicCancel {
-            header: crate::frames::FrameHeader::new(1)
-        }))
+        sink.offer(FrameBox::new(
+            crate::frames::FrameHeader::new(1),
+            PanicCancel
+        ))
         .is_ok()
     );
     assert!(sink.offer(Tracked::new(2, &fates)).is_ok());

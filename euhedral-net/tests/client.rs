@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use euhedral_core::config::{FragmentConfig, IdlePolicy, LatticeConfig};
 use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::frames::{Frame, FrameError, FrameHeader};
+use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader};
 use euhedral_core::generics::LatticeSource;
 use euhedral_core::impls::{BaseCloneableObject, DefaultExecutor};
 use euhedral_core::ingest::{IngestSink, QueueIngestSink};
@@ -60,29 +60,22 @@ fn lattice() -> Arc<ControlPlaneLattice> {
 
 /// A frame that runs a closure once: what a test offers to do something on a worker, and what `then` returns.
 struct Run {
-    header: FrameHeader,
     work: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl Run {
-    fn frame(work: impl FnOnce() + Send + 'static) -> Box<dyn Frame> {
-        Box::new(Run {
-            header: FrameHeader::new(9),
-            work: Some(Box::new(work)),
-        })
+    fn frame(work: impl FnOnce() + Send + 'static) -> FrameBox {
+        FrameBox::new(
+            FrameHeader::new(9),
+            Run {
+                work: Some(Box::new(work)),
+            },
+        )
     }
 }
 
 impl Frame for Run {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
-    fn execute(&mut self) -> Result<(), FrameError> {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         if let Some(work) = self.work.take() {
             work();
         }
@@ -210,7 +203,7 @@ impl Peer {
 }
 
 /// A server that answers every request at once: the target as the body; HEAD gets its head.
-fn echo(request: Request, reply: Responder) -> Box<dyn Frame> {
+fn echo(request: Request, reply: Responder) -> FrameBox {
     let body = request.target.clone().into_bytes();
     reply.send(Response::with_status(200).with_body(body));
     no_work()
@@ -225,7 +218,7 @@ struct Served {
 
 fn serve_on(
     fixture: &Fixture,
-    handler: impl Fn(Request, Responder) -> Box<dyn Frame> + Send + Sync + 'static,
+    handler: impl Fn(Request, Responder) -> FrameBox + Send + Sync + 'static,
 ) -> Served {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();

@@ -71,7 +71,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use euhedral_core::frames::{Frame, FrameError, FrameHeader};
+use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::generics::FrameSink;
 
 use crate::completions::{Completions, Ready, Wake};
@@ -693,7 +693,7 @@ impl Drop for EndingScope {
 /// the pool and its count is dropped by the time it is caught) and counted on the frame's graph
 /// ([`StageGraph::contained_panics`]); its payload is dropped. The frames of the list end newest first.
 fn end_in_place<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static>(
-    frame: Box<GraphFrame<Q, L>>,
+    frame: TypedFrame<GraphFrame<Q, L>>,
 ) {
     if ENDING.get() {
         // The list is gone once the thread's locals are being destroyed: end the frame right here then.
@@ -701,18 +701,18 @@ fn end_in_place<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static>(
         let linked = PENDING.try_with(|pending| {
             let mut frame = slot.take().expect("the frame is linked once");
             frame.next = pending.take();
-            pending.set(Some(frame));
+            pending.set(Some(Box::new(frame)));
         });
         if linked.is_err()
             && let Some(frame) = slot
         {
-            frame.end();
+            Box::new(frame).end();
         }
         return;
     }
     ENDING.set(true);
     let _scope = EndingScope;
-    let mut current: Option<Box<dyn EndsInPlace + Send>> = Some(frame);
+    let mut current: Option<Box<dyn EndsInPlace + Send>> = Some(Box::new(frame));
     while let Some(frame) = current {
         // `end` contains what it runs; this catch is for what could still unwind out of it, so that the list always
         // drains.
@@ -971,7 +971,7 @@ struct Core<Q, L: DeviceQueue + ?Sized> {
     refused_foreign: AtomicU64,
     seeds: AtomicU64,
     /// Finished frames, for the next stages, arrivals and boundaries (of any run of the graph).
-    frames: Pool<Box<GraphFrame<Q, L>>>,
+    frames: Pool<TypedFrame<GraphFrame<Q, L>>>,
     /// Structural counter for unit tests verifying per-stage external-edge traversal complexity.
     #[cfg(test)]
     ext_visits: AtomicUsize,
@@ -1380,14 +1380,14 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Core<Q, L> {
         run: &Arc<Run<Q, L>>,
         kind: Kind,
         header: FrameHeader,
-    ) -> Box<GraphFrame<Q, L>> {
+    ) -> TypedFrame<GraphFrame<Q, L>> {
         let mut frame = self
             .frames
             .take()
-            .unwrap_or_else(|| Box::new(GraphFrame::new(self.frames.returns())));
+            .unwrap_or_else(|| GraphFrame::new(self.frames.returns()));
         frame.run = Some(run.clone());
         frame.kind = kind;
-        frame.header = header;
+        *frame.header_mut() = header;
         frame
     }
 }
@@ -2040,8 +2040,8 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
     }
 
     /// Offers `frame`; a refused one (the sink completed or is full) ends in place, contained.
-    fn offer_frame(&self, frame: Box<GraphFrame<Q, L>>) {
-        if let Err(frame) = self.core.runtime.stages.offer(frame) {
+    fn offer_frame(&self, frame: TypedFrame<GraphFrame<Q, L>>) {
+        if let Err(frame) = self.core.runtime.stages.offer(frame.into_box()) {
             self.end_refused(frame, false);
         }
     }
@@ -2049,19 +2049,19 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
     /// Ends a frame a sink handed back. A sink is to hand back the frame it was given; one that hands back another
     /// has lost the graph's frame (its quantum never retires), and the frame it did hand back is finished in place
     /// and counted as a contained panic if that panics.
-    fn end_refused(&self, frame: Box<dyn Frame>, runs_first: bool) {
-        if !(&*frame as &dyn Any).is::<GraphFrame<Q, L>>() {
-            self.core.refused_foreign.fetch_add(1, Ordering::Relaxed);
-            if let Err(panic) = catch_unwind(AssertUnwindSafe(|| frame.do_finally())) {
-                self.core.contained_panics.fetch_add(1, Ordering::Relaxed);
-                let _ = catch_unwind(AssertUnwindSafe(|| drop(panic)));
+    fn end_refused(&self, frame: FrameBox, runs_first: bool) {
+        match frame.downcast::<GraphFrame<Q, L>>() {
+            Ok(mut frame) => {
+                frame.runs_first = runs_first;
+                end_in_place(frame);
             }
-            return;
-        }
-        let frame: Box<dyn Any + Send> = frame;
-        if let Ok(mut frame) = frame.downcast::<GraphFrame<Q, L>>() {
-            frame.runs_first = runs_first;
-            end_in_place(frame);
+            Err(frame) => {
+                self.core.refused_foreign.fetch_add(1, Ordering::Relaxed);
+                if let Err(panic) = catch_unwind(AssertUnwindSafe(|| frame.do_finally())) {
+                    self.core.contained_panics.fetch_add(1, Ordering::Relaxed);
+                    let _ = catch_unwind(AssertUnwindSafe(|| drop(panic)));
+                }
+            }
         }
     }
 
@@ -2071,7 +2071,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         let frame = self
             .core
             .frame(self, Kind::Stage(stage), self.header(ordered, true));
-        if let Err(frame) = self.core.runtime.stages.offer(frame) {
+        if let Err(frame) = self.core.runtime.stages.offer(frame.into_box()) {
             self.fail(
                 stage,
                 StageError::Fatal("the stage sink no longer takes frames".into()),
@@ -2095,7 +2095,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         let frame = self
             .core
             .frame(self, Kind::Stage(stage), self.header(None, true));
-        if let Err(frame) = self.core.runtime.stages.offer(frame) {
+        if let Err(frame) = self.core.runtime.stages.offer(frame.into_box()) {
             self.end_refused(frame, true);
         }
     }
@@ -2205,7 +2205,10 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
             let frame = self
                 .core
                 .frame(self, Kind::DeviceWork, self.header(None, false));
-            self.core.runtime.completions.after_marker(marker, frame);
+            self.core
+                .runtime
+                .completions
+                .after_marker(marker, frame.into_box());
         }
         true
     }
@@ -2440,7 +2443,9 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         let frame = self
             .core
             .frame(self, Kind::Retry(stage), self.header(None, true));
-        runtime.completions.after_wake(wake.clone(), frame);
+        runtime
+            .completions
+            .after_wake(wake.clone(), frame.into_box());
     }
 
     /// A retried stage's wake-up arrived. Returns whether its live count is to be dropped.
@@ -2576,21 +2581,21 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         {
             let state = &self.stages[stage.0];
             match host {
-                None => completions.after_retired(state.edge_cell.clone(), frame),
+                None => completions.after_retired(state.edge_cell.clone(), frame.into_box()),
                 Some(host) => completions.after(
                     Box::new(RetiredAndHost {
                         cell: state.edge_cell.clone(),
                         host,
                         host_ready: false,
                     }),
-                    frame,
+                    frame.into_box(),
                 ),
             }
             return;
         }
         match (marker, host) {
-            (Some(marker), None) => completions.after_marker(marker, frame),
-            (None, Some(host)) => completions.after_wake(host, frame),
+            (Some(marker), None) => completions.after_marker(marker, frame.into_box()),
+            (None, Some(host)) => completions.after_wake(host, frame.into_box()),
             (Some(marker), Some(host)) => completions.after(
                 Box::new(MarkerAndHost {
                     lanes: self.core.runtime.lanes.clone(),
@@ -2599,11 +2604,11 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
                     host,
                     host_ready: false,
                 }),
-                frame,
+                frame.into_box(),
             ),
             // Nothing to wait for: the next poll emits it.
             (None, None) => {
-                let _ = completions.at(completions.now(), frame);
+                let _ = completions.at(completions.now(), frame.into_box());
             }
         }
     }
@@ -2662,9 +2667,9 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
             .frame(self, Kind::DeviceWork, self.header(None, false));
         let completions = &self.core.runtime.completions;
         if armed {
-            completions.after_retired(state.edge_cell.clone(), frame);
+            completions.after_retired(state.edge_cell.clone(), frame.into_box());
         } else {
-            completions.after_marker(marker, frame);
+            completions.after_marker(marker, frame.into_box());
         }
         true
     }
@@ -2684,7 +2689,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
             .core
             .frame(self, Kind::HostWork(stage), self.header(None, false));
         frame.holds = holds;
-        self.core.runtime.completions.after(host, frame);
+        self.core.runtime.completions.after(host, frame.into_box());
     }
 
     /// A completion arrival of `stage`'s ended: its completion-edge successors arrive.
@@ -2967,7 +2972,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
             self.core
                 .runtime
                 .completions
-                .after_marker(self.lane_marker(lane), frame);
+                .after_marker(self.lane_marker(lane), frame.into_box());
         }
         if self.boundary_left.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.offer_retirement();
@@ -3025,7 +3030,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         self.core
             .runtime
             .completions
-            .after_retired(self.retire_cell.clone(), frame);
+            .after_retired(self.retire_cell.clone(), frame.into_box());
         true
     }
 
@@ -3254,7 +3259,10 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Downstream for
                 let frame = self
                     .core
                     .frame(&self, Kind::External(index), self.header(None, true));
-                self.core.runtime.completions.after_marker(marker, frame);
+                self.core
+                    .runtime
+                    .completions
+                    .after_marker(marker, frame.into_box());
             }
             return;
         }
@@ -3455,7 +3463,6 @@ enum Kind {
 
 /// The one frame type of a graph, pooled: a stage, an arrival, a boundary or a retirement, by its [`Kind`].
 struct GraphFrame<Q, L: DeviceQueue + ?Sized> {
-    header: FrameHeader,
     /// The run it serves, while it is in flight.
     run: Option<Arc<Run<Q, L>>>,
     kind: Kind,
@@ -3475,71 +3482,65 @@ struct GraphFrame<Q, L: DeviceQueue + ?Sized> {
     runs_first: bool,
     /// The next frame of the thread's pending list while this one waits there (see [`end_in_place`]).
     next: Option<Box<dyn EndsInPlace + Send>>,
-    pool: Weak<Producer<Box<GraphFrame<Q, L>>, Multi>>,
+    pool: Weak<Producer<TypedFrame<GraphFrame<Q, L>>, Multi>>,
 }
 
 impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GraphFrame<Q, L> {
-    fn new(pool: Weak<Producer<Box<GraphFrame<Q, L>>, Multi>>) -> Self {
-        Self {
-            header: FrameHeader::new(0),
-            run: None,
-            kind: Kind::Idle,
-            result: None,
-            held: AtomicBool::new(false),
-            inputs: Vec::new(),
-            waits: Vec::new(),
-            holds: None,
-            host: Arc::new(HostBack::new()),
-            runs_first: false,
-            next: None,
-            pool,
-        }
+    fn new(pool: Weak<Producer<TypedFrame<GraphFrame<Q, L>>, Multi>>) -> TypedFrame<Self> {
+        TypedFrame::new(
+            FrameHeader::new(0),
+            Self {
+                run: None,
+                kind: Kind::Idle,
+                result: None,
+                held: AtomicBool::new(false),
+                inputs: Vec::new(),
+                waits: Vec::new(),
+                holds: None,
+                host: Arc::new(HostBack::new()),
+                runs_first: false,
+                next: None,
+                pool,
+            },
+        )
     }
 }
 
 impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Frame for GraphFrame<Q, L> {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
-    fn execute(&mut self) -> Result<(), FrameError> {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         if let (Kind::Stage(stage), Some(run)) = (self.kind, &self.run) {
             self.result = run.run_stage(stage, &mut self.inputs, &mut self.waits, &self.held);
         }
         Ok(())
     }
 
-    fn do_finally(mut self: Box<Self>) {
-        let alive = self.header.is_alive();
-        let Some(run) = self.run.take() else {
-            self.recycle();
+    fn do_finally(mut frame: TypedFrame<Self>) {
+        let alive = frame.is_alive();
+        let Some(run) = frame.run.take() else {
+            frame.recycle();
             return;
         };
         // A completion a kill ended, and the marker of its stage's work: the quantum is held until it is reached.
         let mut device_work = None;
         // A host completion a kill ended before it was ready, with the marker of its stage's work.
         let mut host_work = None;
-        let finish = match self.kind {
+        let finish = match frame.kind {
             Kind::Stage(stage) => {
-                let held = self.held.load(Ordering::Relaxed);
-                run.stage_ended(stage, self.result.take(), &self.inputs, alive, held)
+                let held = frame.held.load(Ordering::Relaxed);
+                run.stage_ended(stage, frame.result.take(), &frame.inputs, alive, held)
             }
             Kind::Completions(stage) => {
                 run.completed(stage, alive);
                 if !alive {
-                    match self.host.take() {
-                        Some(host) => host_work = Some((stage, host, self.holds)),
-                        None => device_work = self.holds.map(|marker| (stage, marker)),
+                    match frame.host.take() {
+                        Some(host) => host_work = Some((stage, host, frame.holds)),
+                        None => device_work = frame.holds.map(|marker| (stage, marker)),
                     }
                 }
                 true
             }
             Kind::HostWork(stage) => {
-                device_work = self.holds.map(|marker| (stage, marker));
+                device_work = frame.holds.map(|marker| (stage, marker));
                 true
             }
             Kind::DeviceWork => true,
@@ -3547,19 +3548,19 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Frame for Grap
             Kind::Retry(stage) => run.retry_woke(stage, alive),
             Kind::Boundary => {
                 let last = run.boundary_left.fetch_sub(1, Ordering::AcqRel) == 1;
-                self.recycle();
+                frame.recycle();
                 if last {
                     run.conclude();
                 }
                 return;
             }
             Kind::Retire => {
-                self.recycle();
+                frame.recycle();
                 run.conclude();
                 return;
             }
             Kind::Retired => {
-                self.recycle();
+                frame.recycle();
                 run.settle_boundary();
                 run.conclude();
                 return;
@@ -3567,7 +3568,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Frame for Grap
             Kind::Idle => false,
         };
         // Recycled first, so the wait below can take this frame from the pool.
-        self.recycle();
+        frame.recycle();
         if let Some((stage, host, holds)) = host_work {
             // The quantum's live count passes to the wait.
             run.hold_host_work(stage, host, holds);
@@ -3583,46 +3584,50 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Frame for Grap
         }
     }
 
-    fn do_finally_with_error(mut self: Box<Self>, error: FrameError) {
-        let Kind::Stage(stage) = self.kind else {
-            return self.do_finally();
+    fn do_finally_with_error(mut frame: TypedFrame<Self>, error: FrameError) {
+        let Kind::Stage(stage) = frame.kind else {
+            return frame.do_finally();
         };
-        let Some(run) = self.run.take() else {
-            return self.recycle();
+        let Some(run) = frame.run.take() else {
+            return frame.recycle();
         };
-        let held = self.held.load(Ordering::Relaxed);
+        let held = frame.held.load(Ordering::Relaxed);
         let finish = run.stage_errored(stage, error, held);
-        self.recycle();
+        frame.recycle();
         if finish {
             run.finish_one(Ends::OwnFrame);
         }
     }
 
     /// Back to the graph's pool, serving no run.
-    fn recycle(mut self: Box<Self>) {
-        self.run = None;
-        self.kind = Kind::Idle;
-        self.result = None;
-        self.holds = None;
-        drop(self.host.take());
-        self.runs_first = false;
-        self.held.store(false, Ordering::Relaxed);
-        self.header = FrameHeader::new(0);
-        if let Some(pool) = self.pool.upgrade() {
-            let _ = pool.offer(self);
+    fn recycle(mut frame: TypedFrame<Self>) {
+        let (header, body) = frame.parts_mut();
+        body.run = None;
+        body.kind = Kind::Idle;
+        body.result = None;
+        body.holds = None;
+        drop(body.host.take());
+        body.runs_first = false;
+        body.held.store(false, Ordering::Relaxed);
+        *header = FrameHeader::new(0);
+        if let Some(pool) = body.pool.upgrade() {
+            let _ = pool.offer(frame);
         }
     }
 }
 
-impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> EndsInPlace for GraphFrame<Q, L> {
+impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> EndsInPlace
+    for TypedFrame<GraphFrame<Q, L>>
+{
     fn take_next(&mut self) -> Option<Box<dyn EndsInPlace + Send>> {
         self.next.take()
     }
 
-    fn end(mut self: Box<Self>) {
+    fn end(self: Box<Self>) {
+        let mut frame = *self;
         // The counter only: a strong reference to the run here could be the last one, and its drop (the stages', the
         // `retire` closure's, the runtime's) would then run outside the catches below.
-        let counter = self
+        let counter = frame
             .run
             .as_ref()
             .map(|run| run.core.contained_panics.clone());
@@ -3634,8 +3639,8 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> EndsInPlace fo
             let _ = catch_unwind(AssertUnwindSafe(|| drop(panic)));
         };
         let mut outcome = Ok(());
-        if self.runs_first && self.is_alive() {
-            match catch_unwind(AssertUnwindSafe(|| self.execute())) {
+        if frame.runs_first && frame.is_alive() {
+            match catch_unwind(AssertUnwindSafe(|| frame.execute())) {
                 Ok(Err(FrameError::Cancelled) | Ok(())) => {}
                 Ok(Err(error)) => outcome = Err(error),
                 Err(panic) => {
@@ -3650,8 +3655,8 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> EndsInPlace fo
             }
         }
         let ended = catch_unwind(AssertUnwindSafe(|| match outcome {
-            Ok(()) => self.do_finally(),
-            Err(error) => self.do_finally_with_error(error),
+            Ok(()) => frame.do_finally(),
+            Err(error) => frame.do_finally_with_error(error),
         }));
         if let Err(panic) = ended {
             count(panic);
@@ -4233,7 +4238,7 @@ mod tests {
     }
 
     impl euhedral_core::generics::LatticeReceiver for Unattended {
-        fn push(&self, frame: Box<dyn Frame>) {
+        fn push(&self, frame: FrameBox) {
             run_frame(frame);
         }
 
@@ -4246,7 +4251,7 @@ mod tests {
     struct QueueStages(Arc<QueueIngestSink>);
 
     impl FrameSink for QueueStages {
-        fn offer(&self, frame: Box<dyn Frame>) -> Result<(), Box<dyn Frame>> {
+        fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
             self.0.offer(frame)
         }
     }
@@ -4484,7 +4489,7 @@ mod tests {
         }
     }
 
-    fn run_frame(mut frame: Box<dyn Frame>) {
+    fn run_frame(mut frame: FrameBox) {
         if !frame.is_alive() {
             frame.do_finally();
             return;
@@ -7709,27 +7714,19 @@ mod tests {
     /// ended, and the thread goes on.
     #[test]
     fn a_sink_that_hands_back_another_frame_has_that_frame_ended_and_nothing_else() {
-        struct Foreign(FrameHeader, Arc<AtomicU64>);
+        struct Foreign(Arc<AtomicU64>);
 
         impl Frame for Foreign {
-            fn header(&self) -> &FrameHeader {
-                &self.0
-            }
-
-            fn header_mut(&mut self) -> &mut FrameHeader {
-                &mut self.0
-            }
-
-            fn do_finally(self: Box<Self>) {
-                self.1.fetch_add(1, Ordering::AcqRel);
+            fn do_finally(frame: TypedFrame<Self>) {
+                frame.0.fetch_add(1, Ordering::AcqRel);
             }
         }
 
         struct Swaps(Arc<AtomicU64>);
 
         impl FrameSink for Swaps {
-            fn offer(&self, _: Box<dyn Frame>) -> Result<(), Box<dyn Frame>> {
-                Err(Box::new(Foreign(FrameHeader::new(0), self.0.clone())))
+            fn offer(&self, _: FrameBox) -> Result<(), FrameBox> {
+                Err(FrameBox::new(FrameHeader::new(0), Foreign(self.0.clone())))
             }
         }
 
@@ -7861,7 +7858,7 @@ mod tests {
     }
 
     impl FrameSink for Refuses {
-        fn offer(&self, frame: Box<dyn Frame>) -> Result<(), Box<dyn Frame>> {
+        fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
             if self.refuse.load(Ordering::Acquire) {
                 Err(frame)
             } else {

@@ -1,6 +1,6 @@
 use super::*;
 use crate::config::CloneConfig;
-use crate::frames::{Failure, FrameHeader, PipelineFrame, Status};
+use crate::frames::{Failure, Frame, FrameBox, FrameHeader, PipelineFrame, Status, TypedFrame};
 use crate::generics::{CloneableObject, FrameSink, LatticeReceiver, LatticeSource};
 use euhedral_hardware_utils::affinity::{self, PinnedThreadExecutor};
 use euhedral_hardware_utils::util::CpuSet;
@@ -20,27 +20,32 @@ enum Behaviour {
 
 /// A frame that logs its lifecycle and behaves as scripted when executed.
 struct Scripted {
-    header: FrameHeader,
     behaviour: Behaviour,
     panic_in_finalizer: bool,
     log: Log,
 }
 
 impl Scripted {
-    fn new(behaviour: Behaviour, log: &Log) -> Self {
-        Self {
-            header: FrameHeader::new(1),
-            behaviour,
-            panic_in_finalizer: false,
-            log: log.clone(),
-        }
+    fn new(behaviour: Behaviour, log: &Log) -> TypedFrame<Self> {
+        TypedFrame::new(
+            FrameHeader::new(1),
+            Self {
+                behaviour,
+                panic_in_finalizer: false,
+                log: log.clone(),
+            },
+        )
     }
 
-    fn dead(self) -> Self {
-        Self {
-            header: FrameHeader::with_kill_switch(1, Some(Arc::new(AtomicBool::new(true)))),
-            ..self
-        }
+    fn dead(behaviour: Behaviour, log: &Log) -> TypedFrame<Self> {
+        TypedFrame::new(
+            FrameHeader::with_kill_switch(1, Some(Arc::new(AtomicBool::new(true)))),
+            Self {
+                behaviour,
+                panic_in_finalizer: false,
+                log: log.clone(),
+            },
+        )
     }
 
     fn record(&self, event: impl Into<String>) {
@@ -49,15 +54,7 @@ impl Scripted {
 }
 
 impl Frame for Scripted {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
-    fn execute(&mut self) -> Result<(), FrameError> {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         self.record("execute");
         match self.behaviour {
             Behaviour::Succeed => Ok(()),
@@ -67,15 +64,15 @@ impl Frame for Scripted {
         }
     }
 
-    fn do_finally(self: Box<Self>) {
-        self.record("finally");
-        if self.panic_in_finalizer {
+    fn do_finally(frame: TypedFrame<Self>) {
+        frame.record("finally");
+        if frame.panic_in_finalizer {
             panic!("finalizer panic");
         }
     }
 
-    fn do_finally_with_error(self: Box<Self>, error: FrameError) {
-        self.record(format!("finally with error: {error}"));
+    fn do_finally_with_error(frame: TypedFrame<Self>, error: FrameError) {
+        frame.record(format!("finally with error: {error}"));
     }
 }
 
@@ -90,13 +87,13 @@ fn events(log: &Log) -> Vec<String> {
 /// Pushes its frames as demand arrives, and records the demand it was asked for.
 #[derive(Default)]
 struct TestSource {
-    frames: Mutex<VecDeque<Box<dyn Frame>>>,
+    frames: Mutex<VecDeque<FrameBox>>,
     downstream: Mutex<Option<Arc<dyn LatticeReceiver>>>,
     requested: AtomicU64,
 }
 
 impl TestSource {
-    fn with(frames: Vec<Box<dyn Frame>>) -> Arc<Self> {
+    fn with(frames: Vec<FrameBox>) -> Arc<Self> {
         Arc::new(Self {
             frames: Mutex::new(frames.into()),
             ..Self::default()
@@ -127,8 +124,8 @@ impl LatticeSource for TestSource {
 
     fn pull(
         &self,
-        _consumer: &mut dyn FnMut(Box<dyn Frame>),
-        _stop: &mut dyn FnMut(&dyn Frame) -> bool,
+        _consumer: &mut dyn FnMut(FrameBox),
+        _stop: &mut dyn FnMut(&FrameBox) -> bool,
         _demand: u64,
     ) -> u64 {
         0
@@ -147,7 +144,7 @@ impl LatticeSource for TestSource {
 }
 
 impl FrameSink for TestSource {
-    fn offer(&self, frame: Box<dyn Frame>) -> Result<(), Box<dyn Frame>> {
+    fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
         self.frames.lock().unwrap().push_back(frame);
         self.deliver();
         Ok(())
@@ -194,8 +191,8 @@ fn clone_object_on_a_pinned_executor_makes_a_new_executor() {
 fn input_requests_unbounded_demand_and_runs_every_pushed_frame() {
     let log = log();
     let source = TestSource::with(vec![
-        Box::new(Scripted::new(Behaviour::Succeed, &log)),
-        Box::new(Scripted::new(Behaviour::Succeed, &log)),
+        Scripted::new(Behaviour::Succeed, &log).into_box(),
+        Scripted::new(Behaviour::Succeed, &log).into_box(),
     ]);
     Arc::new(DefaultExecutor::new()).input(source.clone());
 
@@ -206,21 +203,21 @@ fn input_requests_unbounded_demand_and_runs_every_pushed_frame() {
 #[test]
 fn a_dead_frame_is_finalized_without_running() {
     let log = log();
-    DefaultExecutor::new().run(Box::new(Scripted::new(Behaviour::Succeed, &log).dead()));
+    DefaultExecutor::new().run(Scripted::dead(Behaviour::Succeed, &log).into_box());
     assert_eq!(events(&log), ["finally"]);
 }
 
 #[test]
 fn a_cancelled_frame_finishes_normally() {
     let log = log();
-    DefaultExecutor::new().run(Box::new(Scripted::new(Behaviour::Cancel, &log)));
+    DefaultExecutor::new().run(Scripted::new(Behaviour::Cancel, &log).into_box());
     assert_eq!(events(&log), ["execute", "finally"]);
 }
 
 #[test]
 fn a_failed_frame_finishes_with_its_error() {
     let log = log();
-    DefaultExecutor::new().run(Box::new(Scripted::new(Behaviour::Fail, &log)));
+    DefaultExecutor::new().run(Scripted::new(Behaviour::Fail, &log).into_box());
     assert_eq!(
         events(&log),
         [
@@ -234,8 +231,8 @@ fn a_failed_frame_finishes_with_its_error() {
 fn a_panicking_frame_finishes_with_the_panic_as_its_error() {
     let log = log();
     let executor = DefaultExecutor::new();
-    executor.run(Box::new(Scripted::new(Behaviour::Panic, &log)));
-    executor.run(Box::new(Scripted::new(Behaviour::Succeed, &log)));
+    executor.run(Scripted::new(Behaviour::Panic, &log).into_box());
+    executor.run(Scripted::new(Behaviour::Succeed, &log).into_box());
     assert_eq!(
         events(&log),
         [
@@ -251,12 +248,10 @@ fn a_panicking_frame_finishes_with_the_panic_as_its_error() {
 fn a_panicking_finalizer_does_not_escape_the_executor() {
     let log = log();
     let executor = DefaultExecutor::new();
-    let frame = Scripted {
-        panic_in_finalizer: true,
-        ..Scripted::new(Behaviour::Succeed, &log)
-    };
-    executor.run(Box::new(frame));
-    executor.run(Box::new(Scripted::new(Behaviour::Succeed, &log)));
+    let mut frame = Scripted::new(Behaviour::Succeed, &log);
+    frame.panic_in_finalizer = true;
+    executor.run(frame.into_box());
+    executor.run(Scripted::new(Behaviour::Succeed, &log).into_box());
     assert_eq!(events(&log), ["execute", "finally", "execute", "finally"]);
 }
 
@@ -272,7 +267,7 @@ fn a_custom_executor_supplies_execute_and_clone() {
             self.cpu
         }
 
-        fn execute(&self, frame: &mut dyn Frame) -> Result<(), FrameError> {
+        fn execute(&self, frame: &mut FrameBox) -> Result<(), FrameError> {
             self.executed.fetch_add(1, Ordering::Relaxed);
             frame.execute()
         }
@@ -295,8 +290,8 @@ fn a_custom_executor_supplies_execute_and_clone() {
 
     let log = log();
     let source = TestSource::with(vec![
-        Box::new(Scripted::new(Behaviour::Succeed, &log)),
-        Box::new(Scripted::new(Behaviour::Succeed, &log).dead()),
+        Scripted::new(Behaviour::Succeed, &log).into_box(),
+        Scripted::dead(Behaviour::Succeed, &log).into_box(),
     ]);
     clone.input(source);
     assert_eq!(
@@ -327,7 +322,7 @@ fn an_attached_executor_drives_a_pipeline_to_completion() {
         let mut chain = chains.get_or_create(input);
         let statuses = statuses.clone();
         chain.observe(move |outcome| statuses.lock().unwrap().push(outcome.status()));
-        assert!(source.offer(chain).is_ok());
+        assert!(source.offer(chain.into_box()).is_ok());
     }
 
     assert_eq!(*output.lock().unwrap(), [10, 20, 30]);
@@ -350,7 +345,7 @@ fn a_panicking_pipeline_stage_still_reports_its_outcome() {
         }
     });
 
-    assert!(source.offer(chain).is_ok());
+    assert!(source.offer(chain.into_box()).is_ok());
     assert_eq!(
         outcome.lock().unwrap().as_ref().unwrap().to_string(),
         "stage 7 broke"

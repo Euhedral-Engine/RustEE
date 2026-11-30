@@ -6,7 +6,7 @@
 // The compare-and-set winner is the frame cell's only user.
 #![allow(unsafe_code, reason = "the compare-and-set winner owns the frame")]
 
-use crate::frames::{Frame, FrameError};
+use crate::frames::{FrameBox, FrameError};
 use crate::generics::{DownstreamSlot, LatticeReceiver, LatticeSource};
 use std::any::Any;
 use std::cell::UnsafeCell;
@@ -23,7 +23,7 @@ use std::sync::{Arc, Weak};
 pub struct SingleUseSource {
     taken: AtomicBool,
     /// Read and written only by the holder of `taken`, or through `&mut self`.
-    frame: UnsafeCell<Option<Box<dyn Frame>>>,
+    frame: UnsafeCell<Option<FrameBox>>,
     downstream: DownstreamSlot,
     this: Weak<SingleUseSource>,
 }
@@ -34,7 +34,7 @@ pub struct SingleUseSource {
 unsafe impl Sync for SingleUseSource {}
 
 impl SingleUseSource {
-    pub fn wrap(frame: Box<dyn Frame>) -> Arc<Self> {
+    pub fn wrap(frame: FrameBox) -> Arc<Self> {
         Arc::new_cyclic(|this: &Weak<Self>| Self {
             taken: AtomicBool::new(false),
             frame: UnsafeCell::new(Some(frame)),
@@ -57,7 +57,7 @@ impl SingleUseSource {
         clippy::mut_from_ref,
         reason = "the `taken` flag, not the borrow, makes the access exclusive"
     )]
-    fn frame_mut(&self) -> &mut Option<Box<dyn Frame>> {
+    fn frame_mut(&self) -> &mut Option<FrameBox> {
         // SAFETY: the caller holds `taken`, so no other thread reads or writes the cell.
         unsafe { &mut *self.frame.get() }
     }
@@ -75,8 +75,8 @@ impl SingleUseSource {
     #[inline]
     pub(crate) fn pull_generic(
         &self,
-        consumer: &mut impl FnMut(Box<dyn Frame>),
-        stop: &mut impl FnMut(&dyn Frame) -> bool,
+        consumer: &mut impl FnMut(FrameBox),
+        stop: &mut impl FnMut(&FrameBox) -> bool,
         demand: u64,
     ) -> u64 {
         if demand == 0 || !self.try_take() {
@@ -91,7 +91,7 @@ impl SingleUseSource {
             source: self,
             frame: Some(frame),
         };
-        let stopped = stop(&**stop_guard.frame.as_ref().expect("held until disarmed"));
+        let stopped = stop(stop_guard.frame.as_ref().expect("held until disarmed"));
         let frame = stop_guard.frame.take().expect("held until disarmed");
         drop(stop_guard);
         if stopped {
@@ -151,7 +151,7 @@ impl Drop for SingleUseSource {
 /// Cancels the frame and completes the source if `stop` unwinds before the guard is disarmed.
 struct StopGuard<'a> {
     source: &'a SingleUseSource,
-    frame: Option<Box<dyn Frame>>,
+    frame: Option<FrameBox>,
 }
 
 impl Drop for StopGuard<'_> {
@@ -192,8 +192,8 @@ impl LatticeSource for SingleUseSource {
     #[inline]
     fn pull(
         &self,
-        consumer: &mut dyn FnMut(Box<dyn Frame>),
-        stop: &mut dyn FnMut(&dyn Frame) -> bool,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
         demand: u64,
     ) -> u64 {
         self.pull_generic(
@@ -423,7 +423,7 @@ mod tests {
         }
 
         impl LatticeReceiver for PanickingReceiver {
-            fn push(&self, _frame: Box<dyn Frame>) {
+            fn push(&self, _frame: FrameBox) {
                 panic!("receiver push failed");
             }
             fn on_complete(&self) {
@@ -467,19 +467,12 @@ mod tests {
     #[test]
     fn panicking_stop_with_panicking_finalizer_and_on_complete_does_not_abort() {
         struct PanickingFrame {
-            header: FrameHeader,
             finalized: Arc<AtomicBool>,
         }
 
-        impl Frame for PanickingFrame {
-            fn header(&self) -> &FrameHeader {
-                &self.header
-            }
-            fn header_mut(&mut self) -> &mut FrameHeader {
-                &mut self.header
-            }
-            fn do_finally_with_error(self: Box<Self>, _error: FrameError) {
-                self.finalized.store(true, Ordering::Release);
+        impl crate::frames::Frame for PanickingFrame {
+            fn do_finally_with_error(frame: crate::frames::TypedFrame<Self>, _error: FrameError) {
+                frame.finalized.store(true, Ordering::Release);
                 panic!("finalizer failed");
             }
         }
@@ -493,7 +486,7 @@ mod tests {
         }
 
         impl LatticeReceiver for PanickingCompleteReceiver {
-            fn push(&self, _frame: Box<dyn Frame>) {}
+            fn push(&self, _frame: FrameBox) {}
             fn on_complete(&self) {
                 self.completed.store(true, Ordering::Release);
                 panic!("on_complete failed");
@@ -502,10 +495,12 @@ mod tests {
         }
 
         let finalized = Arc::new(AtomicBool::new(false));
-        let source = SingleUseSource::wrap(Box::new(PanickingFrame {
-            header: FrameHeader::new(11),
-            finalized: finalized.clone(),
-        }));
+        let source = SingleUseSource::wrap(FrameBox::new(
+            FrameHeader::new(11),
+            PanickingFrame {
+                finalized: finalized.clone(),
+            },
+        ));
         let receiver = Arc::new(PanickingCompleteReceiver {
             completed: AtomicBool::new(false),
         });

@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use euhedral_core::config::LatticeConfig;
 use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::frames::{Frame, RunnableFrame};
+use euhedral_core::frames::{FrameBox, RunnableFrame};
 use euhedral_core::impls::DefaultExecutor;
 use euhedral_data_structures::sync::HotScope;
 use euhedral_graph::Lake;
@@ -56,9 +56,9 @@ fn the_last_reference_to_a_lake_dropped_by_a_frame_takes_no_lock_inside_the_hot_
     let unit = Mutex::new(Some(lake.admit().expect("a unit")));
     let released = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicU64::new(0));
-    let frame: Box<dyn Frame> = {
+    let frame: FrameBox = {
         let (released, done) = (released.clone(), done.clone());
-        Box::new(RunnableFrame::new(
+        RunnableFrame::new(
             1,
             Arc::new(move || {
                 let deadline = Instant::now() + Duration::from_secs(20);
@@ -69,7 +69,8 @@ fn the_last_reference_to_a_lake_dropped_by_a_frame_takes_no_lock_inside_the_hot_
                 drop(unit.lock().unwrap_or_else(PoisonError::into_inner).take());
                 done.fetch_add(1, Ordering::AcqRel);
             }),
-        ))
+        )
+        .into_box()
     };
     let _hook = HotScope::install_violation_hook(record);
     assert!(lake.offer(frame).is_ok());

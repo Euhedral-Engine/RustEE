@@ -1,4 +1,4 @@
-use super::{Failure, Frame, FrameError, FrameHeader, randomized_hash};
+use super::{Failure, Frame, FrameError, FrameHeader, TypedFrame, randomized_hash};
 use crate::generics::FrameSink;
 use crate::impls::{FrameFactory, FrameManager, Recycler};
 use crate::internal::random;
@@ -95,17 +95,17 @@ struct Definition {
 /// to its pool, then reports its [`Outcome`] to the observer and runs the completion, in that order.
 ///
 /// ```
-/// use euhedral_core::frames::{Frame, FrameError, PipelineFrame};
+/// use euhedral_core::frames::{FrameBox, FrameError, PipelineFrame};
 /// use euhedral_core::generics::FrameSink;
 /// use std::collections::VecDeque;
 /// use std::sync::atomic::AtomicBool;
 /// use std::sync::{Arc, Mutex};
 ///
 /// #[derive(Default)]
-/// struct Queue(Mutex<VecDeque<Box<dyn Frame>>>);
+/// struct Queue(Mutex<VecDeque<FrameBox>>);
 ///
 /// impl FrameSink for Queue {
-///     fn offer(&self, frame: Box<dyn Frame>) -> Result<(), Box<dyn Frame>> {
+///     fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
 ///         self.0.lock().unwrap().push_back(frame);
 ///         Ok(())
 ///     }
@@ -120,7 +120,7 @@ struct Definition {
 ///     .compose_fanned_out(sink.clone(), move |text| consumer_output.lock().unwrap().push(text),
 ///         Arc::new(AtomicBool::new(false)));
 ///
-/// let mut frame: Box<dyn Frame> = chains.get_or_create(21);
+/// let mut frame: FrameBox = chains.get_or_create(21).into_box();
 /// loop {
 ///     match frame.execute() {
 ///         Ok(()) | Err(FrameError::Cancelled) => frame.do_finally(),
@@ -131,8 +131,7 @@ struct Definition {
 /// }
 /// assert_eq!(*output.lock().unwrap(), ["result=42"]);
 /// ```
-pub struct PipelineFrame<I> {
-    header: FrameHeader,
+pub struct PipelineFrame<I: Send + 'static> {
     definition: Arc<Definition>,
     /// The routing hash of each stage; the first is current only while the chain is on another stage.
     routing: Box<[u64]>,
@@ -163,13 +162,12 @@ impl<I: Send + 'static> PipelineFrame<I> {
         recycler: Recycler<PipelineFrame<I>>,
         kill_switch: Arc<AtomicBool>,
         routing_seed: u64,
-    ) -> Self {
+    ) -> TypedFrame<Self> {
         let mut header = FrameHeader::with_kill_switch(id_hash, Some(kill_switch));
         if !definition.stages[0].ordered {
             header.randomize_hash(ROOT_SEED);
         }
         let mut chain = Self {
-            header,
             routing: vec![id_hash; definition.stages.len()].into(),
             definition,
             stage: 0,
@@ -181,14 +179,13 @@ impl<I: Send + 'static> PipelineFrame<I> {
             recycler: Some(recycler),
             input: PhantomData,
         };
-        chain.route(routing_seed);
-        chain
+        chain.route(id_hash, routing_seed);
+        TypedFrame::new(header, chain)
     }
 
     /// Gives the stages after the first their routing hashes. The first stage's is the header's,
     /// which the factory owns.
-    fn route(&mut self, routing_seed: u64) {
-        let id_hash = self.header.id_hash();
+    fn route(&mut self, id_hash: u64, routing_seed: u64) {
         for (index, stage) in self.definition.stages.iter().enumerate().skip(1) {
             let seed = routing_seed.wrapping_add(index as u64 - 1);
             self.routing[index] = if stage.ordered {
@@ -199,13 +196,13 @@ impl<I: Send + 'static> PipelineFrame<I> {
         }
     }
 
-    fn refill(&mut self, input: I, routing_seed: u64) {
+    fn refill(&mut self, id_hash: u64, input: I, routing_seed: u64) {
         self.data = Some(Box::new(input));
-        self.route(routing_seed);
+        self.route(id_hash, routing_seed);
     }
 }
 
-impl<I> PipelineFrame<I> {
+impl<I: Send + 'static> PipelineFrame<I> {
     /// Installs the observer that receives this chain's [`Outcome`]. Install it before the chain is
     /// dispatched.
     ///
@@ -239,37 +236,38 @@ impl<I> PipelineFrame<I> {
 impl<I: Send + 'static> PipelineFrame<I> {
     /// Moves to the next stage and offers the chain to the sink. A rejected chain ends as cancelled
     /// if it has been killed meanwhile, and as failed otherwise.
-    fn advance(mut self: Box<Self>) {
-        self.routing[self.stage] = self.header.routing_hash();
-        self.stage += 1;
-        self.header.set_routing_hash(self.routing[self.stage]);
+    fn advance(mut frame: TypedFrame<Self>) {
+        let (header, body) = frame.parts_mut();
+        body.routing[body.stage] = header.routing_hash();
+        body.stage += 1;
+        header.set_routing_hash(body.routing[body.stage]);
 
-        let definition = Arc::clone(&self.definition);
-        let Err(rejected) = definition.sink.offer(self) else {
+        let definition = Arc::clone(&body.definition);
+        let Err(rejected) = definition.sink.offer(frame.into_box()) else {
             return;
         };
-        let rejected: Box<dyn Any> = rejected;
         let chain = rejected.downcast::<Self>().unwrap_or_else(|_| {
             panic!("a FrameSink handed back a different frame than it was offered")
         });
         if !chain.is_alive() {
-            chain.finish(Outcome::Cancelled);
+            Self::finish(chain, Outcome::Cancelled);
         } else {
             if chain.observer.is_none() {
                 log::error!("Could not enqueue the next pipeline stage");
             }
-            chain.finish(Outcome::Failed(
-                "could not enqueue the next pipeline stage".into(),
-            ));
+            Self::finish(
+                chain,
+                Outcome::Failed("could not enqueue the next pipeline stage".into()),
+            );
         }
     }
 
     /// Returns the chain to its pool, then reports `outcome` and notifies the owner. Nothing touches
     /// the chain after it is back in the pool: its owner may reuse it at once.
-    fn finish(mut self: Box<Self>, outcome: Outcome) {
-        let observer = self.observer.take();
-        let notify = Notify(self.completion.take());
-        self.recycle();
+    fn finish(mut frame: TypedFrame<Self>, outcome: Outcome) {
+        let observer = frame.observer.take();
+        let notify = Notify(frame.completion.take());
+        frame.recycle();
         if let Some(observer) = observer {
             observer(outcome);
         }
@@ -289,17 +287,9 @@ impl Drop for Notify {
 }
 
 impl<I: Send + 'static> Frame for PipelineFrame<I> {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
     /// Runs the current stage: transforms the value, filters it, and passes it to the next stage or,
     /// on the last stage, to the consumer.
-    fn execute(&mut self) -> Result<(), FrameError> {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         let stage = &self.definition.stages[self.stage];
         let Some(value) = self.data.take() else {
             return Err(FrameError::failed("pipeline stage ran without its input"));
@@ -326,45 +316,48 @@ impl<I: Send + 'static> Frame for PipelineFrame<I> {
 
     /// Ends the chain if it was killed, cancelled, filtered or consumed; otherwise schedules the next
     /// stage.
-    fn do_finally(self: Box<Self>) {
-        if !self.is_alive() || self.cancelled {
-            self.finish(Outcome::Cancelled);
-        } else if self.filtered {
-            self.finish(Outcome::Filtered);
-        } else if self.is_terminal() {
-            self.finish(Outcome::Success);
+    fn do_finally(frame: TypedFrame<Self>) {
+        if !frame.is_alive() || frame.cancelled {
+            Self::finish(frame, Outcome::Cancelled);
+        } else if frame.filtered {
+            Self::finish(frame, Outcome::Filtered);
+        } else if frame.is_terminal() {
+            Self::finish(frame, Outcome::Success);
         } else {
-            self.advance();
+            Self::advance(frame);
         }
     }
 
-    fn do_finally_with_error(self: Box<Self>, error: FrameError) {
-        self.finish(match error {
-            FrameError::Cancelled => Outcome::Cancelled,
-            FrameError::Failed(failure) => Outcome::Failed(failure),
-        });
+    fn do_finally_with_error(frame: TypedFrame<Self>, error: FrameError) {
+        Self::finish(
+            frame,
+            match error {
+                FrameError::Cancelled => Outcome::Cancelled,
+                FrameError::Failed(failure) => Outcome::Failed(failure),
+            },
+        );
     }
 
     /// Rewinds the chain to its first stage, drops its payload and any pending observer, and returns
     /// it to its pool.
-    fn recycle(mut self: Box<Self>) {
-        if self.stage != 0 {
-            self.stage = 0;
-            self.header.set_routing_hash(self.routing[0]);
+    fn recycle(mut frame: TypedFrame<Self>) {
+        let (header, body) = frame.parts_mut();
+        if body.stage != 0 {
+            body.stage = 0;
+            header.set_routing_hash(body.routing[0]);
         }
-        self.data = None;
-        self.filtered = false;
-        self.cancelled = false;
-        self.observer = None;
-        self.completion = None;
-        Recycler::recycle_owned(self, |chain| chain.recycler.as_ref());
+        body.data = None;
+        body.filtered = false;
+        body.cancelled = false;
+        body.observer = None;
+        body.completion = None;
+        Recycler::recycle_owned(frame, |chain| chain.recycler.as_ref());
     }
 }
 
-impl<I> fmt::Debug for PipelineFrame<I> {
+impl<I: Send + 'static> fmt::Debug for PipelineFrame<I> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PipelineFrame")
-            .field("header", &self.header)
             .field("stage", &self.stage)
             .field("stage_count", &self.definition.stages.len())
             .finish_non_exhaustive()
@@ -533,8 +526,9 @@ impl<I: Send + 'static, O: Send + 'static> PipelineBuilder<I, O> {
                     draw(&create_seeds, span),
                 )
             },
-            move |input, chain: &mut PipelineFrame<I>| {
-                chain.refill(input, draw(&replace_seeds, span));
+            move |input, chain: &mut TypedFrame<PipelineFrame<I>>| {
+                let id_hash = chain.header().id_hash();
+                chain.refill(id_hash, input, draw(&replace_seeds, span));
             },
         );
         manager

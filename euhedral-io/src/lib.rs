@@ -45,7 +45,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use euhedral_core::frames::{Frame, FrameError, FrameHeader};
+use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::generics::{
     DownstreamSlot, KeyPacing, KeySlot, LatticeReceiver, LatticeSource, SourceCell,
 };
@@ -54,7 +54,7 @@ use euhedral_data_structures::sync::HotScope;
 use euhedral_hashing::hasher_api::mix_with_zero_check;
 
 /// What turns a completed operation's result into the frame that continues the work.
-pub type Continuation<T> = Box<dyn FnOnce(T) -> Box<dyn Frame> + Send>;
+pub type Continuation<T> = Box<dyn FnOnce(T) -> FrameBox + Send>;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux;
@@ -681,7 +681,7 @@ pub(crate) enum Then {
     /// Internal tests that pass simulated raw handle numbers without wrapping them in OS owned
     /// handles (which would close fake descriptors on drop).
     #[cfg(test)]
-    Raw(Box<dyn FnOnce(io::Result<usize>) -> Box<dyn Frame> + Send>),
+    Raw(Box<dyn FnOnce(io::Result<usize>) -> FrameBox + Send>),
 }
 
 impl Then {
@@ -698,7 +698,7 @@ pub(crate) trait OwnedEnd: Send {
         result: io::Result<usize>,
         filled: usize,
         leaked: bool,
-    ) -> Box<dyn Frame>;
+    ) -> FrameBox;
 
     fn into_any(self: Box<Self>) -> Box<dyn Any + Send>;
 }
@@ -714,7 +714,7 @@ impl<B: Send + 'static> OwnedEnd for OwnedParts<B> {
         result: io::Result<usize>,
         filled: usize,
         leaked: bool,
-    ) -> Box<dyn Frame> {
+    ) -> FrameBox {
         let Self { buf, then } = *self;
         let buf = if leaked {
             // The kernel may still write the region: the value that owns it is never dropped.
@@ -863,19 +863,14 @@ impl Buf {
 /// the engine: the panic does not unwind through the engine, and the operation's frame is a [`Lost`] one that does
 /// nothing, and the reap drops it (no consumer sees it). The thread counts it for the [`AsyncIo::reap`] that is
 /// running ([`take_lost`]).
-pub(crate) fn conclude(
-    buf: Buf,
-    then: Then,
-    fills: bool,
-    result: io::Result<usize>,
-) -> Box<dyn Frame> {
+pub(crate) fn conclude(buf: Buf, then: Then, fills: bool, result: io::Result<usize>) -> FrameBox {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         run_continuation(buf, then, fills, result)
     })) {
         Ok(frame) => frame,
         Err(_) => {
             LOST.with(|lost| lost.set(lost.get() + 1));
-            Box::new(Lost(FrameHeader::new(0)))
+            FrameBox::new(FrameHeader::new(0), Lost)
         }
     }
 }
@@ -907,30 +902,17 @@ fn take_lost() -> usize {
 }
 
 /// Whether `frame` is the [`Lost`] frame of an operation whose continuation panicked.
-fn is_lost(frame: &dyn Frame) -> bool {
-    (frame as &dyn std::any::Any).is::<Lost>()
+fn is_lost(frame: &FrameBox) -> bool {
+    frame.is::<Lost>()
 }
 
 /// The frame of an operation whose continuation panicked: it has nothing to do. The reap counts it and drops it, so
 /// no consumer sees it.
-struct Lost(FrameHeader);
+struct Lost;
 
-impl Frame for Lost {
-    fn header(&self) -> &FrameHeader {
-        &self.0
-    }
+impl Frame for Lost {}
 
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.0
-    }
-}
-
-fn run_continuation(
-    mut buf: Buf,
-    then: Then,
-    fills: bool,
-    result: io::Result<usize>,
-) -> Box<dyn Frame> {
+fn run_continuation(mut buf: Buf, then: Then, fills: bool, result: io::Result<usize>) -> FrameBox {
     match then {
         Then::Io(then) => {
             if fills && let Ok(n) = result {
@@ -982,7 +964,7 @@ pub(crate) trait Engine: Send + Sync {
     /// Finds ended operations. Each is given to `offer` as its continuation's frame while `room`
     /// says the caller can take more; once `offer` returns `false` (it kept the frame), the engine
     /// stops without reaping anything else.
-    fn poll(&self, room: &mut dyn FnMut() -> bool, offer: &mut dyn FnMut(Box<dyn Frame>) -> bool);
+    fn poll(&self, room: &mut dyn FnMut() -> bool, offer: &mut dyn FnMut(FrameBox) -> bool);
 
     /// The backend this engine runs on.
     fn backend(&self) -> IoBackend;
@@ -1135,7 +1117,7 @@ impl Drop for Uncount<'_> {
 /// side entered leaves a wakeup that the next `request` serves (a holder that is a `pull` pushes nothing).
 pub(crate) struct Front {
     /// The reaping side: the producer end of the queue the continuations' frames wait in.
-    reaper: SourceCell<Producer<Box<dyn Frame>, Single>>,
+    reaper: SourceCell<Producer<FrameBox, Single>>,
     /// The hand-out side.
     out: SourceCell<Out>,
     pending: AtomicUsize,
@@ -1148,13 +1130,13 @@ pub(crate) struct Front {
 /// What only the hand-out side touches.
 struct Out {
     /// The reaped continuations' frames, in the order they were reaped.
-    ready: Consumer<Box<dyn Frame>, Single>,
+    ready: Consumer<FrameBox, Single>,
     /// Continuations a pull's `stop` matched, the oldest first: they go out before anything in
     /// `ready`.
-    held: VecDeque<Box<dyn Frame>>,
+    held: VecDeque<FrameBox>,
 }
 
-fn finish_on_drop(frame: Box<dyn Frame>) {
+fn finish_on_drop(frame: FrameBox) {
     if let Err(panic) = catch_unwind(AssertUnwindSafe(|| frame.do_finally())) {
         let _ = catch_unwind(AssertUnwindSafe(|| drop(panic)));
     }
@@ -1179,7 +1161,7 @@ impl Drop for Front {
 
 impl Front {
     pub(crate) fn new() -> Self {
-        let queue = SpscQueue::<Box<dyn Frame>>::with_pool(64, 2);
+        let queue = SpscQueue::<FrameBox>::with_pool(64, 2);
         Self {
             reaper: SourceCell::new(queue.producer()),
             out: SourceCell::new(Out {
@@ -1229,7 +1211,7 @@ impl Front {
             reaped += 1;
             // An operation whose continuation panicked has no work to hand out: it is counted
             // reaped and dropped here.
-            if is_lost(&*frame) {
+            if is_lost(&frame) {
                 self.pending.fetch_sub(1, Ordering::AcqRel);
                 return true;
             }
@@ -1248,8 +1230,8 @@ impl Front {
     pub(crate) fn reap(
         &self,
         engine: &dyn Engine,
-        consumer: &mut dyn FnMut(Box<dyn Frame>),
-        stop: &mut dyn FnMut(&dyn Frame) -> bool,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
         demand: u64,
     ) -> u64 {
         if demand == 0 || self.pending() == 0 {
@@ -1264,11 +1246,11 @@ impl Front {
         }
         let handed = std::cell::Cell::new(handed);
         engine.poll(&mut || handed.get() < demand, &mut |frame| {
-            if is_lost(&*frame) {
+            if is_lost(&frame) {
                 self.pending.fetch_sub(1, Ordering::AcqRel);
                 return true;
             }
-            if stop(&*frame) {
+            if stop(&frame) {
                 out.held.push_back(frame);
                 return false;
             }
@@ -1284,8 +1266,8 @@ impl Front {
     /// first one `stop` matches. Returns 0 at once if another hand-out is inside.
     pub(crate) fn pull(
         &self,
-        consumer: &mut dyn FnMut(Box<dyn Frame>),
-        stop: &mut dyn FnMut(&dyn Frame) -> bool,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
         demand: u64,
     ) -> u64 {
         if demand == 0 || self.pending() == 0 {
@@ -1301,8 +1283,8 @@ impl Front {
     fn hand_out(
         pending: &AtomicUsize,
         out: &mut Out,
-        consumer: &mut dyn FnMut(Box<dyn Frame>),
-        stop: &mut dyn FnMut(&dyn Frame) -> bool,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
         demand: u64,
     ) -> u64 {
         let mut handed = 0u64;
@@ -1316,7 +1298,7 @@ impl Front {
                     None => break,
                 },
             };
-            if stop(&*frame) {
+            if stop(&frame) {
                 // The lattice's direct pulls stop before ordered frames: this one goes out
                 // through a later poll (the lattice's routing), and nothing reaped after it
                 // passes it.
@@ -1384,39 +1366,27 @@ impl Front {
 /// flight, and home again once it has run. Its id hash and starting routing seed derive from the
 /// source's address so distinct sources spread independently across workers.
 struct ReapFrame {
-    header: FrameHeader,
     io: std::sync::Weak<AsyncIo>,
     /// Per-source push counter seeded from the source's id hash so each push routes independently.
     seed: u64,
 }
 
 impl ReapFrame {
-    fn new(io: std::sync::Weak<AsyncIo>) -> Box<Self> {
+    fn new(io: std::sync::Weak<AsyncIo>) -> TypedFrame<Self> {
         let id = mix_with_zero_check(io.as_ptr().cast::<()>().addr() as u64);
-        Box::new(Self {
-            header: FrameHeader::new(id),
-            io,
-            seed: id,
-        })
+        TypedFrame::new(FrameHeader::new(id), Self { io, seed: id })
     }
 
     /// Unordered, and a new routing hash for each push: the reap may run on any worker.
-    fn arm(&mut self) {
-        self.seed = self.seed.wrapping_add(1);
-        self.header.randomize_hash(self.seed);
+    fn arm(frame: &mut TypedFrame<Self>) {
+        let (header, body) = frame.parts_mut();
+        body.seed = body.seed.wrapping_add(1);
+        header.randomize_hash(body.seed);
     }
 }
 
 impl Frame for ReapFrame {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
-    fn execute(&mut self) -> Result<(), FrameError> {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         if let Some(io) = self.io.upgrade() {
             // A reap that found nothing is followed by a window of time in which a visit pushes this frame only for
             // something new, so that the handle reads unproductive between reaps and the worker parks.
@@ -1431,10 +1401,10 @@ impl Frame for ReapFrame {
     }
 
     /// The key goes home. (A source that is gone has no home: the frame is dropped.)
-    fn recycle(self: Box<Self>) {
-        if let Some(io) = self.io.upgrade() {
+    fn recycle(frame: TypedFrame<Self>) {
+        if let Some(io) = frame.io.upgrade() {
             let slot = &io.key;
-            slot.home(self);
+            slot.home(frame);
         }
     }
 }
@@ -1673,8 +1643,8 @@ impl AsyncIo {
         let Some(mut key) = self.key.take() else {
             return;
         };
-        key.arm();
-        downstream.push(key);
+        ReapFrame::arm(&mut key);
+        downstream.push(key.into_box());
     }
 
     fn submit(&self, request: Request, buf: Buf, then: Then) -> Result<(), SubmitRefused> {
@@ -2251,8 +2221,8 @@ impl LatticeSource for AsyncIo {
     /// downstream, if there is one, while operations are in flight.
     fn pull(
         &self,
-        consumer: &mut dyn FnMut(Box<dyn Frame>),
-        stop: &mut dyn FnMut(&dyn Frame) -> bool,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
         demand: u64,
     ) -> u64 {
         self.front.pull(consumer, stop, demand)
@@ -2288,7 +2258,6 @@ struct ReadmeDoctests;
 
 #[cfg(test)]
 mod tests {
-    use std::any::Any;
     use std::cell::Cell;
     use std::collections::VecDeque;
     use std::error::Error;
@@ -2302,7 +2271,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use euhedral_core::frames::{Failure, Frame, FrameError, FrameHeader};
+    use euhedral_core::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
     use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 
     use super::{
@@ -2347,80 +2316,75 @@ mod tests {
     }
 
     struct TrackedFrame {
-        header: FrameHeader,
         record: Arc<Record>,
         finally_panic: FinallyPanic,
     }
 
     impl TrackedFrame {
-        fn boxed(id: u64, record: &Arc<Record>) -> Box<dyn Frame> {
-            Box::new(Self {
-                header: FrameHeader::new(id),
-                record: record.clone(),
-                finally_panic: FinallyPanic::None,
-            })
+        fn boxed(id: u64, record: &Arc<Record>) -> FrameBox {
+            FrameBox::new(
+                FrameHeader::new(id),
+                Self {
+                    record: record.clone(),
+                    finally_panic: FinallyPanic::None,
+                },
+            )
         }
 
-        fn panicking_on_finally(id: u64, record: &Arc<Record>) -> Box<dyn Frame> {
-            Box::new(Self {
-                header: FrameHeader::new(id),
-                record: record.clone(),
-                finally_panic: FinallyPanic::Message("frame finalizer panicked"),
-            })
+        fn panicking_on_finally(id: u64, record: &Arc<Record>) -> FrameBox {
+            FrameBox::new(
+                FrameHeader::new(id),
+                Self {
+                    record: record.clone(),
+                    finally_panic: FinallyPanic::Message("frame finalizer panicked"),
+                },
+            )
         }
 
-        fn panicking_payload_on_finally(id: u64, record: &Arc<Record>) -> Box<dyn Frame> {
-            Box::new(Self {
-                header: FrameHeader::new(id),
-                record: record.clone(),
-                finally_panic: FinallyPanic::PanickingPayloadDrop,
-            })
+        fn panicking_payload_on_finally(id: u64, record: &Arc<Record>) -> FrameBox {
+            FrameBox::new(
+                FrameHeader::new(id),
+                Self {
+                    record: record.clone(),
+                    finally_panic: FinallyPanic::PanickingPayloadDrop,
+                },
+            )
         }
     }
 
     impl Frame for TrackedFrame {
-        fn header(&self) -> &FrameHeader {
-            &self.header
-        }
-
-        fn header_mut(&mut self) -> &mut FrameHeader {
-            &mut self.header
-        }
-
-        fn execute(&mut self) -> Result<(), FrameError> {
-            self.record
-                .executed
-                .lock()
-                .unwrap()
-                .push(self.header.id_hash());
+        fn execute(&mut self, header: &mut FrameHeader) -> Result<(), FrameError> {
+            self.record.executed.lock().unwrap().push(header.id_hash());
             Ok(())
         }
 
-        fn do_finally(self: Box<Self>) {
-            self.record
+        fn do_finally(frame: TypedFrame<Self>) {
+            frame
+                .record
                 .finished
                 .lock()
                 .unwrap()
-                .push(self.header.id_hash());
-            match self.finally_panic {
+                .push(frame.header().id_hash());
+            match frame.finally_panic {
                 FinallyPanic::None => {}
                 FinallyPanic::Message(msg) => panic!("{msg}"),
                 FinallyPanic::PanickingPayloadDrop => panic_any(PanickingPayload),
             }
         }
 
-        fn do_finally_with_error(self: Box<Self>, _error: FrameError) {
-            self.record
+        fn do_finally_with_error(frame: TypedFrame<Self>, _error: FrameError) {
+            frame
+                .record
                 .failed
                 .lock()
                 .unwrap()
-                .push(self.header.id_hash());
+                .push(frame.header().id_hash());
         }
     }
 
     #[derive(Default)]
     struct FakeEngine {
-        completed: Mutex<VecDeque<Box<dyn Frame>>>,
+        completed: Mutex<VecDeque<FrameBox>>,
         room_checks: AtomicUsize,
     }
 
@@ -2452,11 +2416,7 @@ mod tests {
 
         fn cancel(&self, _id: OpId) {}
 
-        fn poll(
-            &self,
-            room: &mut dyn FnMut() -> bool,
-            offer: &mut dyn FnMut(Box<dyn Frame>) -> bool,
-        ) {
+        fn poll(&self, room: &mut dyn FnMut() -> bool, offer: &mut dyn FnMut(FrameBox) -> bool) {
             let mut completed = self.completed.lock().unwrap();
             while {
                 self.room_checks.fetch_add(1, Ordering::Relaxed);
@@ -2487,7 +2447,7 @@ mod tests {
             })
         }
 
-        fn enqueue_completed(&self, engine: &FakeEngine, frame: Box<dyn Frame>) {
+        fn enqueue_completed(&self, engine: &FakeEngine, frame: FrameBox) {
             self.front.pending.fetch_add(1, Ordering::AcqRel);
             engine.completed.lock().unwrap().push_back(frame);
         }
@@ -2500,8 +2460,8 @@ mod tests {
 
         fn pull(
             &self,
-            consumer: &mut dyn FnMut(Box<dyn Frame>),
-            stop: &mut dyn FnMut(&dyn Frame) -> bool,
+            consumer: &mut dyn FnMut(FrameBox),
+            stop: &mut dyn FnMut(&FrameBox) -> bool,
             demand: u64,
         ) -> u64 {
             self.front.pull(consumer, stop, demand)
@@ -2528,7 +2488,7 @@ mod tests {
 
     #[derive(Default)]
     struct CollectReceiver {
-        frames: Mutex<Vec<Box<dyn Frame>>>,
+        frames: Mutex<Vec<FrameBox>>,
     }
 
     impl CollectReceiver {
@@ -2547,7 +2507,7 @@ mod tests {
     }
 
     impl LatticeReceiver for CollectReceiver {
-        fn push(&self, frame: Box<dyn Frame>) {
+        fn push(&self, frame: FrameBox) {
             self.frames.lock().unwrap().push(frame);
         }
 
@@ -2801,7 +2761,7 @@ mod tests {
 
         #[derive(Default)]
         struct Capture {
-            frames: Mutex<Vec<Box<dyn Frame>>>,
+            frames: Mutex<Vec<FrameBox>>,
         }
 
         impl LatticeTerminal for Capture {
@@ -2809,7 +2769,7 @@ mod tests {
         }
 
         impl LatticeReceiver for Capture {
-            fn push(&self, frame: Box<dyn Frame>) {
+            fn push(&self, frame: FrameBox) {
                 self.frames.lock().unwrap().push(frame);
             }
 
@@ -2984,21 +2944,12 @@ mod tests {
 
     /// Frame produced when a caller invokes a recovered continuation with the refusal error.
     struct RecoveredFrame {
-        header: FrameHeader,
         guard_id: u64,
         error_kind: io::ErrorKind,
         error_message: String,
     }
 
-    impl Frame for RecoveredFrame {
-        fn header(&self) -> &FrameHeader {
-            &self.header
-        }
-
-        fn header_mut(&mut self) -> &mut FrameHeader {
-            &mut self.header
-        }
-    }
+    impl Frame for RecoveredFrame {}
 
     fn tracked_io_then(id: u64) -> (Continuation<IoDone>, Arc<AtomicBool>) {
         let (guard, dropped) = DropGuard::new(id);
@@ -3006,12 +2957,14 @@ mod tests {
             let guard = guard;
             let guard_id = guard.id;
             let err = done.result.expect_err("recovered error");
-            Box::new(RecoveredFrame {
-                header: FrameHeader::new(guard_id),
-                guard_id,
-                error_kind: err.kind(),
-                error_message: err.to_string(),
-            })
+            FrameBox::new(
+                FrameHeader::new(guard_id),
+                RecoveredFrame {
+                    guard_id,
+                    error_kind: err.kind(),
+                    error_message: err.to_string(),
+                },
+            )
         });
         (then, dropped)
     }
@@ -3025,12 +2978,14 @@ mod tests {
                 Ok(_) => panic!("expected recovered error"),
                 Err(err) => err,
             };
-            Box::new(RecoveredFrame {
-                header: FrameHeader::new(guard_id),
-                guard_id,
-                error_kind: err.kind(),
-                error_message: err.to_string(),
-            })
+            FrameBox::new(
+                FrameHeader::new(guard_id),
+                RecoveredFrame {
+                    guard_id,
+                    error_kind: err.kind(),
+                    error_message: err.to_string(),
+                },
+            )
         });
         (then, dropped)
     }
@@ -3041,20 +2996,24 @@ mod tests {
             let guard = guard;
             let guard_id = guard.id;
             let err = done.result.expect_err("recovered error");
-            Box::new(RecoveredFrame {
-                header: FrameHeader::new(guard_id),
-                guard_id,
-                error_kind: err.kind(),
-                error_message: err.to_string(),
-            })
+            FrameBox::new(
+                FrameHeader::new(guard_id),
+                RecoveredFrame {
+                    guard_id,
+                    error_kind: err.kind(),
+                    error_message: err.to_string(),
+                },
+            )
         });
         (then, dropped)
     }
 
-    fn downcast_recovered(frame: Box<dyn Frame>) -> RecoveredFrame {
-        *(frame as Box<dyn Any>)
+    fn downcast_recovered(frame: FrameBox) -> RecoveredFrame {
+        frame
             .downcast::<RecoveredFrame>()
             .expect("RecoveredFrame")
+            .into_inner()
+            .1
     }
 
     fn all_backends() -> Vec<Arc<AsyncIo>> {

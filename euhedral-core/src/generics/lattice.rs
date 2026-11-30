@@ -1,4 +1,4 @@
-use crate::frames::{Failure, Frame};
+use crate::frames::{Failure, FrameBox};
 use std::any::Any;
 use std::sync::Arc;
 
@@ -11,7 +11,7 @@ pub trait LatticeTerminal: Send + Sync {
 /// Where frames flow to.
 pub trait LatticeReceiver: LatticeTerminal {
     /// Takes ownership of a frame the source pushes.
-    fn push(&self, frame: Box<dyn Frame>);
+    fn push(&self, frame: FrameBox);
 
     /// The source has finished and will push nothing more.
     fn on_complete(&self);
@@ -79,8 +79,8 @@ pub trait LatticeSource: Send + Sync {
     /// source.
     fn pull(
         &self,
-        consumer: &mut dyn FnMut(Box<dyn Frame>),
-        stop: &mut dyn FnMut(&dyn Frame) -> bool,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
         demand: u64,
     ) -> u64;
 
@@ -136,7 +136,7 @@ mod tests {
     /// Pushes queued frames as demand arrives, and serves pulls from the same queue.
     #[derive(Default)]
     struct QueueSource {
-        frames: Mutex<VecDeque<Box<dyn Frame>>>,
+        frames: Mutex<VecDeque<FrameBox>>,
         downstream: Mutex<Option<Arc<dyn LatticeReceiver>>>,
         demand: AtomicU64,
         complete: AtomicBool,
@@ -146,7 +146,7 @@ mod tests {
         fn with(ids: &[u64]) -> Arc<Self> {
             let frames = ids
                 .iter()
-                .map(|&id| Box::new(BenchmarkFrame::new(id, None)) as Box<dyn Frame>)
+                .map(|&id| BenchmarkFrame::new(id, None).into_box())
                 .collect();
             Arc::new(Self {
                 frames: Mutex::new(frames),
@@ -176,15 +176,15 @@ mod tests {
 
         fn pull(
             &self,
-            consumer: &mut dyn FnMut(Box<dyn Frame>),
-            stop: &mut dyn FnMut(&dyn Frame) -> bool,
+            consumer: &mut dyn FnMut(FrameBox),
+            stop: &mut dyn FnMut(&FrameBox) -> bool,
             demand: u64,
         ) -> u64 {
             let mut frames = self.frames.lock().unwrap();
             let mut pulled = 0;
             while pulled < demand {
                 match frames.front() {
-                    Some(frame) if !stop(&**frame) => {
+                    Some(frame) if !stop(frame) => {
                         consumer(frames.pop_front().unwrap());
                         pulled += 1;
                     }
@@ -237,7 +237,7 @@ mod tests {
     }
 
     impl LatticeReceiver for Recorder {
-        fn push(&self, frame: Box<dyn Frame>) {
+        fn push(&self, frame: FrameBox) {
             self.received.lock().unwrap().push(frame.header().id_hash());
         }
 
@@ -265,8 +265,8 @@ mod tests {
     }
 
     impl LatticeReceiver for Doubler {
-        fn push(&self, frame: Box<dyn Frame>) {
-            let doubled = Box::new(BenchmarkFrame::new(frame.header().id_hash() * 2, None));
+        fn push(&self, frame: FrameBox) {
+            let doubled = BenchmarkFrame::new(frame.header().id_hash() * 2, None).into_box();
             if let Some(downstream) = self.downstream.lock().unwrap().as_ref() {
                 downstream.push(doubled);
             }
@@ -293,8 +293,8 @@ mod tests {
 
         fn pull(
             &self,
-            consumer: &mut dyn FnMut(Box<dyn Frame>),
-            stop: &mut dyn FnMut(&dyn Frame) -> bool,
+            consumer: &mut dyn FnMut(FrameBox),
+            stop: &mut dyn FnMut(&FrameBox) -> bool,
             demand: u64,
         ) -> u64 {
             let upstream = self.upstream.lock().unwrap().clone();
@@ -329,7 +329,7 @@ mod tests {
     }
 
     impl LatticeReceiver for Passive {
-        fn push(&self, _frame: Box<dyn Frame>) {}
+        fn push(&self, _frame: FrameBox) {}
         fn on_complete(&self) {}
         fn on_error(&self, _error: Failure) {}
     }
@@ -338,8 +338,8 @@ mod tests {
         fn add_downstream(self: Arc<Self>, _downstream: Arc<dyn LatticeReceiver>) {}
         fn pull(
             &self,
-            _consumer: &mut dyn FnMut(Box<dyn Frame>),
-            _stop: &mut dyn FnMut(&dyn Frame) -> bool,
+            _consumer: &mut dyn FnMut(FrameBox),
+            _stop: &mut dyn FnMut(&FrameBox) -> bool,
             _demand: u64,
         ) -> u64 {
             0
@@ -432,6 +432,6 @@ mod tests {
         passive.add_upstream_interceptor(first.clone());
         passive.clone().add_downstream_interceptor(second);
         let as_receiver: Arc<dyn LatticeReceiver> = passive;
-        as_receiver.push(Box::new(BenchmarkFrame::new(1, None)));
+        as_receiver.push(BenchmarkFrame::new(1, None).into_box());
     }
 }

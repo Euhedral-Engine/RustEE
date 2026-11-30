@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use euhedral_core::frames::{Frame, FrameHeader};
+use euhedral_core::frames::{Frame, FrameBox, FrameHeader};
 
 use super::handles::{Claim, RouteState};
 use super::sim::{Op, Sim};
@@ -34,24 +34,19 @@ struct Done {
     owned: Option<IoDoneOwned<Vec<u8>>>,
 }
 
-impl Frame for Done {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-}
+impl Frame for Done {}
 
 fn io_then(tag: u64) -> Then {
     Then::Io(Box::new(move |done| {
-        Box::new(Done {
-            header: FrameHeader::new(tag),
-            done: Some(done),
-            raw: None,
-            owned: None,
-        })
+        FrameBox::new(
+            FrameHeader::new(tag),
+            Done {
+                header: FrameHeader::new(tag),
+                done: Some(done),
+                raw: None,
+                owned: None,
+            },
+        )
     }))
 }
 
@@ -61,12 +56,15 @@ fn owned_read(mut memory: Vec<u8>, tag: u64) -> (Buf, Then) {
     let then = Then::owned(
         memory,
         Box::new(move |done| {
-            Box::new(Done {
-                header: FrameHeader::new(tag),
-                done: None,
-                raw: None,
-                owned: Some(done),
-            })
+            FrameBox::new(
+                FrameHeader::new(tag),
+                Done {
+                    header: FrameHeader::new(tag),
+                    done: None,
+                    raw: None,
+                    owned: Some(done),
+                },
+            )
         }),
     );
     (Buf::Region(region), then)
@@ -74,12 +72,15 @@ fn owned_read(mut memory: Vec<u8>, tag: u64) -> (Buf, Then) {
 
 fn raw_then(tag: u64) -> Then {
     Then::Raw(Box::new(move |result| {
-        Box::new(Done {
-            header: FrameHeader::new(tag),
-            done: None,
-            raw: Some(result),
-            owned: None,
-        })
+        FrameBox::new(
+            FrameHeader::new(tag),
+            Done {
+                header: FrameHeader::new(tag),
+                done: None,
+                raw: Some(result),
+                owned: None,
+            },
+        )
     }))
 }
 
@@ -189,15 +190,17 @@ impl Harness {
     }
 
     /// One poll with `stop`.
-    fn pull_with(&self, stop: &mut dyn FnMut(&dyn Frame) -> bool) -> Vec<Done> {
+    fn pull_with(&self, stop: &mut dyn FnMut(&FrameBox) -> bool) -> Vec<Done> {
         let mut out = Vec::new();
         self.front.reap(
             &*self.engine,
             &mut |frame| {
                 out.push(
-                    *(frame as Box<dyn std::any::Any>)
+                    frame
                         .downcast::<Done>()
-                        .expect("a Done frame"),
+                        .expect("a Done frame")
+                        .into_inner()
+                        .1,
                 )
             },
             stop,
@@ -213,9 +216,11 @@ impl Harness {
             &*self.engine,
             &mut |frame| {
                 out.push(
-                    *(frame as Box<dyn std::any::Any>)
+                    frame
                         .downcast::<Done>()
-                        .expect("a Done frame"),
+                        .expect("a Done frame")
+                        .into_inner()
+                        .1,
                 )
             },
             &mut |_| false,
@@ -1848,12 +1853,15 @@ fn an_owned_read_whose_ring_broke_leaks_its_memory_and_its_continuation_says_so(
         memory,
         Box::new(move |done| {
             *ran_with.lock().unwrap() = Some((done.result.is_err(), done.buf.is_none()));
-            Box::new(Done {
-                header: FrameHeader::new(2),
-                done: None,
-                raw: None,
-                owned: None,
-            })
+            FrameBox::new(
+                FrameHeader::new(2),
+                Done {
+                    header: FrameHeader::new(2),
+                    done: None,
+                    raw: None,
+                    owned: None,
+                },
+            )
         }),
     );
     let op = Engine::op(
@@ -2954,12 +2962,15 @@ fn tracked_win_io_then(tag: u64) -> (Then, Arc<AtomicBool>) {
     let guard = Guard(dropped.clone());
     let then = Then::Io(Box::new(move |done| {
         let _guard = &guard;
-        Box::new(Done {
-            header: FrameHeader::new(tag),
-            done: Some(done),
-            raw: None,
-            owned: None,
-        })
+        FrameBox::new(
+            FrameHeader::new(tag),
+            Done {
+                header: FrameHeader::new(tag),
+                done: Some(done),
+                raw: None,
+                owned: None,
+            },
+        )
     }));
     (then, dropped)
 }
@@ -2975,12 +2986,15 @@ fn tracked_win_raw_then(tag: u64) -> (Then, Arc<AtomicBool>) {
     let guard = Guard(dropped.clone());
     let then = Then::Raw(Box::new(move |result| {
         let _guard = &guard;
-        Box::new(Done {
-            header: FrameHeader::new(tag),
-            done: None,
-            raw: Some(result),
-            owned: None,
-        })
+        FrameBox::new(
+            FrameHeader::new(tag),
+            Done {
+                header: FrameHeader::new(tag),
+                done: None,
+                raw: Some(result),
+                owned: None,
+            },
+        )
     }));
     (then, dropped)
 }

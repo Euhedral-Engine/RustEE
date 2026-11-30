@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
-use euhedral_core::frames::{Frame, FrameError};
+use euhedral_core::frames::{FrameBox, FrameError};
 use euhedral_core::generics::{DownstreamSlot, LatticeReceiver, LatticeSource, SourceCell};
 use euhedral_data_structures::atomics::CachePadded;
 use euhedral_data_structures::queues::{Consumer, Multi, Single};
@@ -59,7 +59,7 @@ struct Inner<S: LaneSubmit, X: LaneState, W> {
     own: Consumer<Envelope<W>, Single>,
     shared: Option<Consumer<Envelope<W>, Multi>>,
     /// Frames made by items, in the order they were made.
-    ready: VecDeque<Box<dyn Frame>>,
+    ready: VecDeque<FrameBox>,
     waiting: VecDeque<Waiting<W, X::Wait>>,
     /// The waiting pass's scratch, swapped with `waiting`; it keeps its capacity.
     keep: VecDeque<Waiting<W, X::Wait>>,
@@ -657,8 +657,8 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LatticeSource for LaneSourc
 
     fn pull(
         &self,
-        consumer: &mut dyn FnMut(Box<dyn Frame>),
-        stop: &mut dyn FnMut(&dyn Frame) -> bool,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
         demand: u64,
     ) -> u64 {
         if self.is_complete() || demand == 0 || self.downstream.receiver().is_none() {
@@ -676,7 +676,7 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LatticeSource for LaneSourc
             let Some(front) = inner.ready.front() else {
                 break;
             };
-            if stop(&**front) {
+            if stop(front) {
                 break;
             }
             let frame = inner.ready.pop_front().expect("the front was just seen");

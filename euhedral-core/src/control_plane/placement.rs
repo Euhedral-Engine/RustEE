@@ -19,7 +19,7 @@
 //! [`set_placement_policy`](super::ControlPlaneLattice::set_placement_policy)); producers need not call the picker.
 
 use crate::flow_control::RoutingPolicy;
-use crate::frames::{Frame, FrameHeader, PlacementMark};
+use crate::frames::{FrameBox, FrameHeader, PlacementMark};
 use crate::utils::math::unsigned_multiply_high;
 use euhedral_hardware_utils::topology::Topology;
 use euhedral_hardware_utils::util::CpuSet;
@@ -32,7 +32,7 @@ pub struct PlacementPicker<P> {
     topology: Topology,
 }
 
-impl<P: Fn(&dyn Frame) -> bool + Send + Sync + 'static> PlacementPicker<P> {
+impl<P: Fn(&FrameBox) -> bool + Send + Sync + 'static> PlacementPicker<P> {
     /// A picker over `topology`'s CPUs: frames for which `predicate` holds go to a CPU of `a`, the others to one of
     /// `b`.
     ///
@@ -57,9 +57,9 @@ impl<P: Fn(&dyn Frame) -> bool + Send + Sync + 'static> PlacementPicker<P> {
     /// Picks a CPU for `frame` among `lattice_cpus`, the CPUs the lattice routes with, and sets the frame's origin to
     /// it. Returns whether it did: `false` when the frame cannot be placed and keeps the origin it had (the owner's, if it was placed
     /// before).
-    pub fn pick(&self, frame: &mut dyn Frame, lattice_cpus: &CpuSet) -> bool {
+    pub fn pick(&self, frame: &mut FrameBox, lattice_cpus: &CpuSet) -> bool {
         self.restore_owner_fields(frame.header_mut());
-        let chosen = if (self.predicate)(&*frame) {
+        let chosen = if (self.predicate)(frame) {
             &self.a
         } else {
             &self.b
@@ -109,7 +109,7 @@ impl<P: Fn(&dyn Frame) -> bool + Send + Sync + 'static> PlacementPicker<P> {
 
     /// The picker as a placement policy for
     /// [`set_placement_policy`](super::ControlPlaneLattice::set_placement_policy).
-    pub fn into_policy(self) -> impl Fn(&mut dyn Frame, &CpuSet) -> bool + Send + Sync + 'static {
+    pub fn into_policy(self) -> impl Fn(&mut FrameBox, &CpuSet) -> bool + Send + Sync + 'static {
         move |frame, cpus| self.pick(frame, cpus)
     }
 }
@@ -146,17 +146,17 @@ mod tests {
         cpus.iter().copied().collect()
     }
 
-    fn frame(id: u64, hash: u64) -> Box<dyn Frame> {
+    fn frame(id: u64, hash: u64) -> FrameBox {
         let mut frame = BenchmarkFrame::new(id, None);
         frame.header_mut().set_routing_hash(hash);
-        Box::new(frame)
+        frame.into_box()
     }
 
     #[test]
     fn the_hash_picks_the_nth_cpu_of_the_chosen_set_within_the_lattices() {
         let picker = PlacementPicker::new(
             topology(),
-            |frame: &dyn Frame| frame.header().id_hash() == 1,
+            |frame: &FrameBox| frame.header().id_hash() == 1,
             set(&[0, 2, 4, 6]),
             set(&[1, 3, 5, 7]),
         );
@@ -164,7 +164,7 @@ mod tests {
         let lattice = set(&[2, 4, 5, 6]);
         let origin = |id, hash| {
             let mut frame = frame(id, hash);
-            assert!(picker.pick(&mut *frame, &lattice));
+            assert!(picker.pick(&mut frame, &lattice));
             (
                 frame.header().origin().map(|info| info.cpu),
                 frame.header().routing_policy(),
@@ -181,16 +181,16 @@ mod tests {
     }
 
     /// Predicate "long call" = `CacheLocal`; set A is CPU 1, set B is CPU 0.
-    fn long_picker() -> PlacementPicker<impl Fn(&dyn Frame) -> bool + Send + Sync + 'static> {
+    fn long_picker() -> PlacementPicker<impl Fn(&FrameBox) -> bool + Send + Sync + 'static> {
         PlacementPicker::new(
             topology(),
-            |frame: &dyn Frame| frame.header().routing_policy() == RoutingPolicy::CacheLocal,
+            |frame: &FrameBox| frame.header().routing_policy() == RoutingPolicy::CacheLocal,
             set(&[1]),
             set(&[0]),
         )
     }
 
-    fn cpu_of(frame: &dyn Frame) -> usize {
+    fn cpu_of(frame: &FrameBox) -> usize {
         frame.header().origin().unwrap().cpu
     }
 
@@ -201,8 +201,8 @@ mod tests {
         let mut frame = frame(5, 0);
         for round in 0..3 {
             frame.header_mut().randomize_hash(round);
-            assert!(picker.pick(&mut *frame, &lattice));
-            assert_eq!(cpu_of(&*frame), 0, "round {round}: set B");
+            assert!(picker.pick(&mut frame, &lattice));
+            assert_eq!(cpu_of(&frame), 0, "round {round}: set B");
         }
     }
 
@@ -211,22 +211,22 @@ mod tests {
         let picker = long_picker();
         let lattice = set(&[0, 1]);
         let mut frame = frame(5, 0);
-        assert!(picker.pick(&mut *frame, &lattice));
-        assert_eq!(cpu_of(&*frame), 0);
+        assert!(picker.pick(&mut frame, &lattice));
+        assert_eq!(cpu_of(&frame), 0);
         // The same value the picker wrote: the owner's own write still counts.
         frame
             .header_mut()
             .set_routing_policy(RoutingPolicy::CacheLocal);
-        assert!(picker.pick(&mut *frame, &lattice));
-        assert_eq!(cpu_of(&*frame), 1, "set A");
+        assert!(picker.pick(&mut frame, &lattice));
+        assert_eq!(cpu_of(&frame), 1, "set A");
         // The owner sets the origin it was given and the policy again.
         let origin = frame.header().origin();
         frame.header_mut().set_origin(origin);
         frame
             .header_mut()
             .set_routing_policy(RoutingPolicy::Anywhere);
-        assert!(picker.pick(&mut *frame, &lattice));
-        assert_eq!(cpu_of(&*frame), 0, "set B");
+        assert!(picker.pick(&mut frame, &lattice));
+        assert_eq!(cpu_of(&frame), 0, "set B");
     }
 
     #[test]
@@ -239,29 +239,32 @@ mod tests {
             .set_routing_policy(RoutingPolicy::CacheLocal);
         let info = *topology().cpu_info(3).unwrap();
         frame.header_mut().set_origin(Some(info));
-        assert!(picker.pick(&mut *frame, &lattice));
-        assert_eq!(cpu_of(&*frame), 1);
+        assert!(picker.pick(&mut frame, &lattice));
+        assert_eq!(cpu_of(&frame), 1);
         // A placement that fails puts the owner's fields back.
-        assert!(!picker.pick(&mut *frame, &set(&[4])));
+        assert!(!picker.pick(&mut frame, &set(&[4])));
         assert_eq!(frame.header().origin(), Some(info));
         assert_eq!(frame.header().routing_policy(), RoutingPolicy::CacheLocal);
     }
 
     #[test]
     fn a_recycled_frame_is_judged_on_the_policy_its_owner_left() {
+        use crate::frames::TypedFrame;
         use crate::impls::FrameFactory;
         let picker = long_picker();
         let lattice = set(&[0, 1]);
         let mut factory = FrameFactory::new(
             |id, ()| BenchmarkFrame::new(id, None),
-            |(), _frame: &mut BenchmarkFrame| {},
+            |(), _frame: &mut TypedFrame<BenchmarkFrame>| {},
         );
-        let mut frame = factory.create(());
-        assert!(picker.pick(&mut *frame, &lattice));
-        assert_eq!(cpu_of(&*frame), 0);
-        factory.replace((), &mut frame);
-        assert!(picker.pick(&mut *frame, &lattice));
-        assert_eq!(cpu_of(&*frame), 0, "set B again: the policy is the owner's");
+        let mut frame = factory.create(()).into_box();
+        assert!(picker.pick(&mut frame, &lattice));
+        assert_eq!(cpu_of(&frame), 0);
+        let mut typed = frame.downcast::<BenchmarkFrame>().unwrap();
+        factory.replace((), &mut typed);
+        let mut frame = typed.into_box();
+        assert!(picker.pick(&mut frame, &lattice));
+        assert_eq!(cpu_of(&frame), 0, "set B again: the policy is the owner's");
     }
 
     #[test]
@@ -271,12 +274,12 @@ mod tests {
 
     #[test]
     fn a_frame_that_cannot_be_placed_keeps_its_origin() {
-        let picker = PlacementPicker::new(topology(), |_: &dyn Frame| true, set(&[0]), set(&[1]));
+        let picker = PlacementPicker::new(topology(), |_: &FrameBox| true, set(&[0]), set(&[1]));
         let mut frame = frame(7, 3);
-        assert!(!picker.pick(&mut *frame, &set(&[4, 5])));
+        assert!(!picker.pick(&mut frame, &set(&[4, 5])));
         assert!(frame.header().origin().is_none());
         assert_eq!(frame.header().routing_policy(), RoutingPolicy::Anywhere);
-        assert!(!picker.pick(&mut *frame, &CpuSet::new()));
+        assert!(!picker.pick(&mut frame, &CpuSet::new()));
         assert!(frame.header().origin().is_none());
     }
 }

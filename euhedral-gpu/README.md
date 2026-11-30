@@ -255,9 +255,10 @@ retire_into(copy_lane, &completions, {
     let returned = returned.clone();
     move |mut stream, ticket| {
         let failure = stream.confirm_retired(ticket);
-        Box::new(OnceFrame::new(1, move || {
+        OnceFrame::new(1, move || {
             *returned.lock().unwrap() = Some((failure, stream));
-        }))
+        })
+        .into_box()
     }
 })
 .unwrap_or_else(|e| panic!("{}", e.error));

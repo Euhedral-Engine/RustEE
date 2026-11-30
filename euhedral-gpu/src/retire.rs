@@ -24,7 +24,7 @@
     allow(dead_code, reason = "the retirement channel is used by the backends")
 )]
 
-use euhedral_core::frames::{Frame, FrameError, FrameHeader};
+use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use euhedral_data_structures::queues::{Consumer, Multi, PlainQueue, Producer, Queue, Single};
 use euhedral_graph::{Completions, LaneId, Pending, QueueId};
 
@@ -38,17 +38,18 @@ use crate::{GpuError, POISONED_STATUS, RetireListener, RetireTicket, Stream};
 /// atomic to take it out of. A frame dropped without running drops the closure, and what it owns, where it is
 /// dropped.
 pub struct OnceFrame {
-    header: FrameHeader,
     run: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl OnceFrame {
     /// An ordered frame of lane `id_hash` that runs `run` once.
-    pub fn new(id_hash: u64, run: impl FnOnce() + Send + 'static) -> Self {
-        Self {
-            header: FrameHeader::new(id_hash),
-            run: Some(Box::new(run)),
-        }
+    pub fn new(id_hash: u64, run: impl FnOnce() + Send + 'static) -> TypedFrame<Self> {
+        TypedFrame::new(
+            FrameHeader::new(id_hash),
+            Self {
+                run: Some(Box::new(run)),
+            },
+        )
     }
 }
 
@@ -61,15 +62,7 @@ impl std::fmt::Debug for OnceFrame {
 }
 
 impl Frame for OnceFrame {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
-    fn execute(&mut self) -> Result<(), FrameError> {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         if let Some(run) = self.run.take() {
             run();
         }
@@ -110,7 +103,7 @@ pub struct RetireError<S, T = ()> {
 pub fn retire_into<S: Stream>(
     stream: S,
     completions: &Completions,
-    then: impl FnOnce(S, RetireTicket) -> Box<dyn Frame> + Send + 'static,
+    then: impl FnOnce(S, RetireTicket) -> FrameBox + Send + 'static,
 ) -> Result<(), RetireError<S>> {
     retire_into_with(stream, (), completions, move |stream, (), ticket| {
         then(stream, ticket)
@@ -124,7 +117,7 @@ pub fn retire_into_with<S: Stream, T: Send + 'static>(
     mut stream: S,
     state: T,
     completions: &Completions,
-    then: impl FnOnce(S, T, RetireTicket) -> Box<dyn Frame> + Send + 'static,
+    then: impl FnOnce(S, T, RetireTicket) -> FrameBox + Send + 'static,
 ) -> Result<(), RetireError<S, T>> {
     if stream.outstanding_tickets() > 0 {
         return Err(RetireError {
@@ -150,7 +143,7 @@ pub fn retire_into_with<S: Stream, T: Send + 'static>(
     Ok(())
 }
 
-type Then<S, T> = Box<dyn FnOnce(S, T, RetireTicket) -> Box<dyn Frame> + Send>;
+type Then<S, T> = Box<dyn FnOnce(S, T, RetireTicket) -> FrameBox + Send>;
 
 /// A pending retirement: it owns the stream, and each poll drains the stream's retirement queue.
 struct StreamPending<S: Stream, T> {
@@ -160,7 +153,7 @@ struct StreamPending<S: Stream, T> {
 }
 
 impl<S: Stream, T: Send> Pending for StreamPending<S, T> {
-    fn poll(&mut self) -> Option<Box<dyn Frame>> {
+    fn poll(&mut self) -> Option<FrameBox> {
         let ticket = self.stream.as_mut()?.poll_retired()?;
         let (stream, state, then) = (self.stream.take()?, self.state.take()?, self.then.take()?);
         Some(then(stream, state, ticket))

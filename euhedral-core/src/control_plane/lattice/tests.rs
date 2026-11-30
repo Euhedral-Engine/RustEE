@@ -165,7 +165,7 @@ impl Fixture {
         received
     }
 
-    fn push(&self, frame: Box<dyn Frame>) {
+    fn push(&self, frame: FrameBox) {
         self.lattice.controller.push(frame);
     }
 
@@ -178,7 +178,7 @@ impl Fixture {
     }
 }
 
-fn from_socket(id: u64, policy: RoutingPolicy, socket: usize) -> Box<dyn Frame> {
+fn from_socket(id: u64, policy: RoutingPolicy, socket: usize) -> FrameBox {
     let mut frame = frame(id);
     let header = frame.header_mut();
     header.set_routing_policy(policy);
@@ -190,7 +190,7 @@ fn from_socket(id: u64, policy: RoutingPolicy, socket: usize) -> Box<dyn Frame> 
     frame
 }
 
-fn hashed(id: u64, routing_hash: u64) -> Box<dyn Frame> {
+fn hashed(id: u64, routing_hash: u64) -> FrameBox {
     let mut frame = frame(id);
     frame.header_mut().set_routing_hash(routing_hash);
     frame
@@ -845,10 +845,10 @@ fn the_placement_policy_runs_first_and_sees_the_cpus_the_lattice_routes_with() {
 }
 
 fn picker_policy(
-    long: impl Fn(&dyn Frame) -> bool + Send + Sync + 'static,
+    long: impl Fn(&FrameBox) -> bool + Send + Sync + 'static,
     a: &[usize],
     b: &[usize],
-) -> impl Fn(&mut dyn Frame, &CpuSet) -> bool + Send + Sync + 'static {
+) -> impl Fn(&mut FrameBox, &CpuSet) -> bool + Send + Sync + 'static {
     PlacementPicker::new(two_sockets(), long, cpus(a), cpus(b)).into_policy()
 }
 
@@ -924,7 +924,7 @@ fn the_policy_and_the_predicate_run_from_many_threads_at_once() {
     let (counted, busy, overlap) = (calls.clone(), inside.clone(), overlapped.clone());
     let picker = PlacementPicker::new(
         two_sockets(),
-        move |frame: &dyn Frame| {
+        move |frame: &FrameBox| {
             // Concurrency is the point: the predicate is re-entrant, and sees its peers.
             if busy.fetch_add(1, Ordering::AcqRel) > 0 {
                 overlap.store(true, Ordering::Release);

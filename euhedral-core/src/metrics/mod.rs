@@ -144,10 +144,10 @@ thread_local! {
 /// is not recorded.
 ///
 /// ```
-/// use euhedral_core::frames::{Frame, FrameError};
+/// use euhedral_core::frames::{FrameBox, FrameError};
 /// use euhedral_core::metrics::time_execute;
 ///
-/// fn run_body(frame: &mut dyn Frame) -> Result<(), FrameError> {
+/// fn run_body(frame: &mut FrameBox) -> Result<(), FrameError> {
 ///     time_execute(|| frame.execute())
 /// }
 /// ```

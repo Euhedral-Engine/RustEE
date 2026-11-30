@@ -7,7 +7,7 @@ use crate::control_plane::testing::{
 use crate::control_plane::{CacheDirectory, ControlPlaneLattice};
 use crate::flow_control::testing::{Fate, Fates, Tracked, frame};
 use crate::flow_control::{LatticeHotSource, LatticeNode, UpstreamRegistry};
-use crate::frames::{Frame, FrameError, FrameHeader};
+use crate::frames::{Frame, FrameBox, FrameError, FrameHeader};
 use crate::impls::DefaultExecutor;
 use crate::ingest::{ArrayIngestSink, IngestSink};
 use crate::metrics::{HistogramSnapshot, MetricsRegistry};
@@ -45,7 +45,7 @@ impl AbstractExecutor for Recording {
         self.cpu
     }
 
-    fn execute(&self, frame: &mut dyn Frame) -> Result<(), FrameError> {
+    fn execute(&self, frame: &mut FrameBox) -> Result<(), FrameError> {
         let id = frame.header().id_hash();
         self.log
             .runs
@@ -422,22 +422,13 @@ impl Drop for BlockerGuard {
 /// Waits in `execute` until released (or [`BLOCKER_CEILING`] elapses), like a frame whose source
 /// stalls.
 struct Blocking {
-    header: FrameHeader,
     started: Arc<AtomicBool>,
     release: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
 }
 
 impl Frame for Blocking {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
-    fn execute(&mut self) -> Result<(), FrameError> {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         self.started.store(true, Ordering::Release);
         let deadline = Instant::now() + BLOCKER_CEILING;
         while !self.release.load(Ordering::Acquire) && Instant::now() < deadline {
@@ -451,7 +442,6 @@ impl Frame for Blocking {
 /// Counts itself when run; with `stream`, also checks that the frames of its id run one at a
 /// time and in sequence, and records the CPUs they ran on. Without, it works `work` first.
 struct Counted {
-    header: FrameHeader,
     seq: u64,
     stream: Option<Arc<Stream>>,
     work: Duration,
@@ -467,15 +457,7 @@ struct Stream {
 }
 
 impl Frame for Counted {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
-    fn execute(&mut self) -> Result<(), FrameError> {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         if let Some(stream) = &self.stream {
             let overlapped = stream.running.swap(true, Ordering::AcqRel);
             let in_turn = stream.next.load(Ordering::Acquire) == self.seq;
@@ -533,13 +515,15 @@ fn run_counted(source: &LatticeHotSource, count: u64) {
     for seq in 0..count {
         let mut header = FrameHeader::new(0x70);
         header.randomize_hash(seq + 1);
-        source.accept(Box::new(Counted {
+        source.accept(FrameBox::new(
             header,
-            seq,
-            stream: None,
-            work: Duration::ZERO,
-            done: done.clone(),
-        }));
+            Counted {
+                seq,
+                stream: None,
+                work: Duration::ZERO,
+                done: done.clone(),
+            },
+        ));
     }
     wait_until("the frames to run", || {
         done.load(Ordering::Acquire) == count
@@ -605,25 +589,29 @@ fn a_polling_lattice_runs_the_frames_queued_behind_one_that_blocks() {
         lattice: lattice.clone(),
     };
     // Ordered with an even hash: the core's first worker takes it and blocks.
-    source.accept(Box::new(Blocking {
-        header: FrameHeader::new(0x10),
-        started: started.clone(),
-        release: release.clone(),
-        finished: blocker_finished.clone(),
-    }));
+    source.accept(FrameBox::new(
+        FrameHeader::new(0x10),
+        Blocking {
+            started: started.clone(),
+            release: release.clone(),
+            finished: blocker_finished.clone(),
+        },
+    ));
     wait_until("the blocker to start", || started.load(Ordering::Acquire));
 
     let done = Arc::new(AtomicU64::new(0));
     for seq in 0..512 {
         let mut header = FrameHeader::new(0x20);
         header.randomize_hash(seq + 1);
-        source.accept(Box::new(Counted {
+        source.accept(FrameBox::new(
             header,
-            seq,
-            stream: None,
-            work: Duration::ZERO,
-            done: done.clone(),
-        }));
+            Counted {
+                seq,
+                stream: None,
+                work: Duration::ZERO,
+                done: done.clone(),
+            },
+        ));
     }
     wait_until(
         "all 512 queued frames to run while the blocker is held",
@@ -656,24 +644,28 @@ fn a_polling_lattice_runs_ordered_frames_on_their_own_cpu_in_sequence_while_othe
     let per_stream = 2000;
     for seq in 0..per_stream {
         for (id, stream) in [0x40, 0x41].into_iter().zip(&streams) {
-            source.accept(Box::new(Counted {
-                header: FrameHeader::new(id),
-                seq,
-                stream: Some(stream.clone()),
-                work: Duration::ZERO,
-                done: done.clone(),
-            }));
+            source.accept(FrameBox::new(
+                FrameHeader::new(id),
+                Counted {
+                    seq,
+                    stream: Some(stream.clone()),
+                    work: Duration::ZERO,
+                    done: done.clone(),
+                },
+            ));
         }
         for k in 0..2 {
             let mut header = FrameHeader::new(0x50);
             header.randomize_hash(2 * seq + k + 1);
-            source.accept(Box::new(Counted {
+            source.accept(FrameBox::new(
                 header,
-                seq,
-                stream: None,
-                work: Duration::from_micros(20),
-                done: done.clone(),
-            }));
+                Counted {
+                    seq,
+                    stream: None,
+                    work: Duration::from_micros(20),
+                    done: done.clone(),
+                },
+            ));
         }
     }
     wait_until("every frame to run", || {
@@ -713,20 +705,11 @@ fn two_cores() -> Option<[(usize, Vec<usize>); 2]> {
 
 /// Records the CPU it ran on.
 struct Located {
-    header: FrameHeader,
     ran_on: Arc<Mutex<Vec<Option<usize>>>>,
 }
 
 impl Frame for Located {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
-    fn execute(&mut self) -> Result<(), FrameError> {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         self.ran_on.lock().unwrap().push(affinity::current_cpu());
         Ok(())
     }
@@ -770,19 +753,23 @@ fn cache_local_frames_behind_a_blocking_one_stay_on_their_core_in_both_modes() {
             release: release.clone(),
             lattice: lattice.clone(),
         };
-        source.accept(Box::new(Blocking {
-            header: cache_local_header(0x10, 1, home[0]),
-            started: started.clone(),
-            release: release.clone(),
-            finished: blocker_finished,
-        }));
+        source.accept(FrameBox::new(
+            cache_local_header(0x10, 1, home[0]),
+            Blocking {
+                started: started.clone(),
+                release: release.clone(),
+                finished: blocker_finished,
+            },
+        ));
         wait_until("the blocker to start", || started.load(Ordering::Acquire));
         let ran_on = Arc::new(Mutex::new(Vec::new()));
         for seq in 0..64 {
-            source.accept(Box::new(Located {
-                header: cache_local_header(0x20, seq + 2, home[0]),
-                ran_on: ran_on.clone(),
-            }));
+            source.accept(FrameBox::new(
+                cache_local_header(0x20, seq + 2, home[0]),
+                Located {
+                    ran_on: ran_on.clone(),
+                },
+            ));
         }
         // The other core idles and steals what it may; give it the time.
         thread::sleep(Duration::from_millis(100));
@@ -799,16 +786,18 @@ fn cache_local_frames_behind_a_blocking_one_stay_on_their_core_in_both_modes() {
     }
 }
 
-fn counted(seq: u64, done: &Arc<AtomicU64>) -> Box<dyn Frame> {
+fn counted(seq: u64, done: &Arc<AtomicU64>) -> FrameBox {
     let mut header = FrameHeader::new(0x30);
     header.randomize_hash(seq + 1);
-    Box::new(Counted {
+    FrameBox::new(
         header,
-        seq,
-        stream: None,
-        work: Duration::ZERO,
-        done: done.clone(),
-    })
+        Counted {
+            seq,
+            stream: None,
+            work: Duration::ZERO,
+            done: done.clone(),
+        },
+    )
 }
 
 #[test]
@@ -977,7 +966,6 @@ enum FrameOutcome {
 /// Pauses at `execute_gate` inside `execute` and at `finally_gate` inside its finalizer so the
 /// test thread can snapshot metrics outside the worker's hot scope at each lifecycle boundary.
 struct GatedMetricsFrame {
-    header: FrameHeader,
     outcome: FrameOutcome,
     execute_gate: Arc<PhaseGate>,
     finally_gate: Arc<PhaseGate>,
@@ -985,15 +973,7 @@ struct GatedMetricsFrame {
 }
 
 impl Frame for GatedMetricsFrame {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
-    fn execute(&mut self) -> Result<(), FrameError> {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         self.execute_gate.pause();
         match self.outcome {
             FrameOutcome::Ok => Ok(()),
@@ -1002,13 +982,13 @@ impl Frame for GatedMetricsFrame {
         }
     }
 
-    fn do_finally(self: Box<Self>) {
-        self.finally_gate.pause();
+    fn do_finally(frame: crate::frames::TypedFrame<Self>) {
+        frame.finally_gate.pause();
     }
 
-    fn do_finally_with_error(self: Box<Self>, _error: FrameError) {
-        self.finally_error.store(true, Ordering::Release);
-        self.finally_gate.pause();
+    fn do_finally_with_error(frame: crate::frames::TypedFrame<Self>, _error: FrameError) {
+        frame.finally_error.store(true, Ordering::Release);
+        frame.finally_gate.pause();
     }
 }
 
@@ -1079,13 +1059,15 @@ fn the_service_time_is_execute_alone_not_the_finalizer() {
                 )
             }
         };
-        source.accept(Box::new(GatedMetricsFrame {
+        source.accept(FrameBox::new(
             header,
-            outcome,
-            execute_gate: execute_gate.clone(),
-            finally_gate: finally_gate.clone(),
-            finally_error: finally_error.clone(),
-        }));
+            GatedMetricsFrame {
+                outcome,
+                execute_gate: execute_gate.clone(),
+                finally_gate: finally_gate.clone(),
+                finally_error: finally_error.clone(),
+            },
+        ));
 
         match case {
             Case::Live(outcome) => {
@@ -1229,21 +1211,12 @@ fn metrics_overhead_per_frame() {
 type Ran = Arc<Mutex<Vec<(bool, Option<usize>, String)>>>;
 
 struct Classified {
-    header: FrameHeader,
     ran: Ran,
 }
 
 impl Frame for Classified {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
-    fn execute(&mut self) -> Result<(), FrameError> {
-        let long = !self.header.is_ordered();
+    fn execute(&mut self, header: &mut FrameHeader) -> Result<(), FrameError> {
+        let long = !header.is_ordered();
         self.ran.lock().unwrap().push((
             long,
             affinity::current_cpu(),
@@ -1289,7 +1262,7 @@ fn a_placement_policy_also_places_the_frames_a_worker_pulls_from_a_sink() {
             .set_placement_policy(
                 PlacementPicker::new(
                     Topology::system().clone(),
-                    |frame: &dyn Frame| !frame.header().is_ordered(),
+                    |frame: &FrameBox| !frame.header().is_ordered(),
                     set_a.iter().copied().collect(),
                     set_b.iter().copied().collect(),
                 )
@@ -1315,12 +1288,8 @@ fn a_placement_policy_also_places_the_frames_a_worker_pulls_from_a_sink() {
             if id < FRAMES / 2 {
                 header.randomize_hash(id + 7);
             }
-            sink.offer(Box::new(Classified {
-                header,
-                ran: ran.clone(),
-            }))
-            .ok()
-            .expect("the sink takes the frame");
+            sink.offer(FrameBox::new(header, Classified { ran: ran.clone() }))
+                .expect("the sink takes the frame");
         }
         wait_until("every frame to run", || {
             ran.lock().unwrap().len() == FRAMES as usize

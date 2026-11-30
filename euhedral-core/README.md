@@ -64,42 +64,32 @@ The ingest sinks are `LatticeSource`s, so any executor can be attached to one wi
 This runs a batch on the calling thread:
 
 ```rust
-use euhedral_core::frames::{Frame, FrameError, FrameHeader};
+use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::generics::CloneableObject;
 use euhedral_core::impls::DefaultExecutor;
 use euhedral_core::ingest::{ArrayIngestSink, IngestSink};
 use std::sync::{Arc, Mutex};
 
 struct Square {
-    header: FrameHeader,
     value: u64,
     results: Arc<Mutex<Vec<u64>>>,
 }
 
 impl Frame for Square {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
-    fn execute(&mut self) -> Result<(), FrameError> {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         self.value *= self.value;
         Ok(())
     }
 
     // The lifecycle event after a successful execute: the frame's last owner decides what's next.
-    fn do_finally(self: Box<Self>) {
-        self.results.lock().unwrap().push(self.value);
+    fn do_finally(frame: TypedFrame<Self>) {
+        frame.results.lock().unwrap().push(frame.value);
     }
 }
 
 let results = Arc::new(Mutex::new(Vec::new()));
 let sink = ArrayIngestSink::new((1..=3).map(|value| {
-    Box::new(Square { header: FrameHeader::new(7), value, results: results.clone() })
-        as Box<dyn Frame>
+    FrameBox::new(FrameHeader::new(7), Square { value, results: results.clone() })
 }));
 // The executor's terminal asks for unbounded demand, and the sink pushes every frame to it.
 Arc::new(DefaultExecutor::new()).input(sink.delegate());
@@ -177,7 +167,7 @@ for id in 0..1000 {
         counter.fetch_add(1, Ordering::Relaxed);
     }));
     frame.header_mut().randomize_hash(id + 1); // unordered: any worker may run it
-    assert!(sink.offer(Box::new(frame)).is_ok());
+    assert!(sink.offer(frame.into_box()).is_ok());
 }
 while done.load(Ordering::Relaxed) < 1000 {
     std::thread::sleep(Duration::from_millis(1));
@@ -207,13 +197,12 @@ A frame's finalizer may offer a follow-up frame to a sink, so each step is sched
 ```rust,no_run
 use euhedral_core::config::LatticeConfig;
 use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::frames::{Frame, FrameError, FrameHeader};
+use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::ingest::{IngestSink, QueueIngestSink};
 use std::sync::Arc;
 use std::sync::mpsc::{Sender, channel};
 
 struct Step {
-    header: FrameHeader,
     value: u64,
     remaining: u32,
     sink: Arc<QueueIngestSink>,
@@ -221,29 +210,21 @@ struct Step {
 }
 
 impl Frame for Step {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
-    fn execute(&mut self) -> Result<(), FrameError> {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         self.value += 1;
         Ok(())
     }
 
-    fn do_finally(mut self: Box<Self>) {
-        if self.remaining == 0 {
-            let _ = self.done.send(self.value);
+    fn do_finally(mut frame: TypedFrame<Self>) {
+        if frame.remaining == 0 {
+            let _ = frame.done.send(frame.value);
             return;
         }
         // The edge of the graph: hand this frame on as the next step. It keeps its id hash, so
         // the steps of one chain stay ordered.
-        self.remaining -= 1;
-        let sink = self.sink.clone();
-        if sink.offer(self).is_err() {
+        frame.remaining -= 1;
+        let sink = frame.sink.clone();
+        if sink.offer(frame.into_box()).is_err() {
             // The sink has completed; the frame is dropped.
         }
     }
@@ -254,8 +235,11 @@ let sink = Arc::new(QueueIngestSink::new());
 lattice.add_upstream(sink.delegate()).unwrap();
 let (done, results) = channel();
 for chain in 0..4 {
-    let step = Step { header: FrameHeader::new(chain), value: 0, remaining: 9, sink: sink.clone(), done: done.clone() };
-    assert!(sink.offer(Box::new(step)).is_ok());
+    let step = FrameBox::new(
+        FrameHeader::new(chain),
+        Step { value: 0, remaining: 9, sink: sink.clone(), done: done.clone() },
+    );
+    assert!(sink.offer(step).is_ok());
 }
 let finished: Vec<u64> = results.iter().take(4).collect();
 assert_eq!(finished, [10; 4]);

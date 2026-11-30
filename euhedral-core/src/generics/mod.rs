@@ -16,28 +16,28 @@ pub use key_slot::{KeyPacing, KeySlot};
 pub use lattice::{LatticeInterceptor, LatticeReceiver, LatticeSource, LatticeTerminal};
 pub use source_cell::{SourceCell, SourceGuard};
 
-use crate::frames::Frame;
+use crate::frames::FrameBox;
 
 /// Accepts frames for scheduling, such as the next stage of a
 /// [`PipelineFrame`](crate::frames::PipelineFrame).
 pub trait FrameSink: Send + Sync {
     /// Takes `frame`, or hands that same frame back when it cannot.
-    fn offer(&self, frame: Box<dyn Frame>) -> Result<(), Box<dyn Frame>>;
+    fn offer(&self, frame: FrameBox) -> Result<(), FrameBox>;
 }
 
 /// Takes ownership of frames handed back by the frames themselves, such as finished
 /// [`CallbackFrame`](crate::frames::CallbackFrame)s.
 ///
-/// Any `Fn(Box<F>) + Send + Sync` closure is a pusher.
-pub trait FramePusher<F: ?Sized>: Send + Sync {
-    fn push(&self, frame: Box<F>);
+/// Any `Fn(T) + Send + Sync` closure is a pusher.
+pub trait FramePusher<T>: Send + Sync {
+    fn push(&self, frame: T);
 }
 
-impl<F: ?Sized, P> FramePusher<F> for P
+impl<T, P> FramePusher<T> for P
 where
-    P: Fn(Box<F>) + Send + Sync,
+    P: Fn(T) + Send + Sync,
 {
-    fn push(&self, frame: Box<F>) {
+    fn push(&self, frame: T) {
         self(frame)
     }
 }

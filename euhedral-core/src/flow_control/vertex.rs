@@ -19,7 +19,7 @@ use super::upstream_queue::{Claim, UpstreamHandle, note_routed_push};
 use super::views::Cell;
 use super::views::View;
 use crate::control_plane::locality_allows;
-use crate::frames::{Failure, Frame, FrameError};
+use crate::frames::{Failure, FrameBox, FrameError};
 use crate::generics::{LatticeReceiver, LatticeSource, LatticeTerminal, SourceCell};
 use crate::ingest::{QueueSource, SingleUseSource};
 use crate::utils::math::unsigned_multiply_high;
@@ -39,7 +39,7 @@ use std::thread;
 
 /// Picks the active downstream for a frame: an index below `state.len()` into
 /// [`RoutingState::mappings`].
-pub type RoutingFunction = Arc<dyn Fn(&dyn Frame, &RoutingState) -> usize + Send + Sync>;
+pub type RoutingFunction = Arc<dyn Fn(&FrameBox, &RoutingState) -> usize + Send + Sync>;
 
 /// How a vertex selects an active downstream index for a frame.
 pub(crate) enum Router {
@@ -51,7 +51,7 @@ pub(crate) enum Router {
 
 impl Router {
     #[inline(always)]
-    fn route(&self, frame: &dyn Frame, state: &RoutingState) -> usize {
+    fn route(&self, frame: &FrameBox, state: &RoutingState) -> usize {
         match self {
             Self::ByHash => route_by_hash(frame, state.len()),
             Self::Socket => route_to_socket(frame, state),
@@ -64,7 +64,7 @@ impl Router {
 /// Routes to the origin's socket for a socket-local or tighter frame whose socket is active,
 /// otherwise by hash.
 #[inline]
-fn route_to_socket(frame: &dyn Frame, state: &RoutingState) -> usize {
+fn route_to_socket(frame: &FrameBox, state: &RoutingState) -> usize {
     let header = frame.header();
     if header.routing_policy() > RoutingPolicy::Anywhere
         && let Some(origin) = header.origin()
@@ -78,7 +78,7 @@ fn route_to_socket(frame: &dyn Frame, state: &RoutingState) -> usize {
 /// Routes to the origin's core for a cache-local frame whose core is active, otherwise by hash.
 /// The hash is rotated so the shard's choice does not repeat the lattice's.
 #[inline]
-fn route_to_core(frame: &dyn Frame, state: &RoutingState) -> usize {
+fn route_to_core(frame: &FrameBox, state: &RoutingState) -> usize {
     let header = frame.header();
     if header.routing_policy() > RoutingPolicy::SocketLocal
         && let Some(origin) = header.origin()
@@ -93,7 +93,7 @@ fn route_to_core(frame: &dyn Frame, state: &RoutingState) -> usize {
 /// The default routing: spreads frames over `map_size` slots by their routing hash, so frames with
 /// the same routing hash take the same slot.
 #[inline]
-pub fn route_by_hash(frame: &dyn Frame, map_size: usize) -> usize {
+pub fn route_by_hash(frame: &FrameBox, map_size: usize) -> usize {
     unsigned_multiply_high(frame.header().routing_hash(), map_size as u64) as usize
 }
 
@@ -258,7 +258,7 @@ impl LatticeVertex {
         registry: &Arc<UpstreamRegistry>,
         name: impl Into<String>,
         downstream_count: usize,
-        route: impl Fn(&dyn Frame, &RoutingState) -> usize + Send + Sync + 'static,
+        route: impl Fn(&FrameBox, &RoutingState) -> usize + Send + Sync + 'static,
     ) -> Arc<Self> {
         Self::build(
             registry,
@@ -275,7 +275,7 @@ impl LatticeVertex {
         name: impl Into<String>,
         downstream_count: usize,
         placement: Arc<Placement>,
-        route: impl Fn(&dyn Frame, &RoutingState) -> usize + Send + Sync + 'static,
+        route: impl Fn(&FrameBox, &RoutingState) -> usize + Send + Sync + 'static,
     ) -> Arc<Self> {
         Self::build(
             registry,
@@ -296,7 +296,7 @@ impl LatticeVertex {
     /// is ingested by an operation that happens after it.
     pub unsafe fn set_placement_policy(
         &self,
-        policy: impl Fn(&mut dyn Frame, &CpuSet) -> bool + Send + Sync + 'static,
+        policy: impl Fn(&mut FrameBox, &CpuSet) -> bool + Send + Sync + 'static,
     ) -> bool {
         let Some(placement) = &self.placement else {
             return false;
@@ -572,7 +572,7 @@ impl LatticeVertex {
     ///
     /// Panics if the routing function returns an index outside the active downstreams.
     #[inline]
-    pub fn try_push(&self, frame: Box<dyn Frame>) -> Result<(), Box<dyn Frame>> {
+    pub fn try_push(&self, frame: FrameBox) -> Result<(), FrameBox> {
         self.route_frame(frame, true)
     }
 
@@ -582,7 +582,7 @@ impl LatticeVertex {
     fn route_one_open<'v>(
         &self,
         view: &'v View<'_>,
-        frame: &mut dyn Frame,
+        frame: &mut FrameBox,
         place: bool,
     ) -> Option<&'v FastNode> {
         let state = view.get(&self.routing)?;
@@ -598,7 +598,7 @@ impl LatticeVertex {
         if state.is_empty() {
             return None;
         }
-        let index = self.router.route(&*frame, state);
+        let index = self.router.route(frame, state);
         assert!(
             index < state.len(),
             "the routing function chose index {index} of {} active downstreams",
@@ -618,7 +618,7 @@ impl LatticeVertex {
     fn route_one<'v>(
         &self,
         view: &'v View<'_>,
-        frame: &mut dyn Frame,
+        frame: &mut FrameBox,
         place: bool,
     ) -> Option<&'v FastNode> {
         if self.closed.load(Ordering::Acquire) {
@@ -631,7 +631,7 @@ impl LatticeVertex {
     /// standard two-vertex control plane (`global -> shard -> edge -> cache/receiver`) without
     /// recursion.
     #[inline(always)]
-    pub(crate) fn push_in_view(&self, view: &View<'_>, frame: Box<dyn Frame>) {
+    pub(crate) fn push_in_view(&self, view: &View<'_>, frame: FrameBox) {
         Self::dispatch_second_vertex(view, self, frame);
     }
 
@@ -641,9 +641,9 @@ impl LatticeVertex {
     fn dispatch_second_vertex<'v>(
         view: &'v View<'_>,
         shard: &'v LatticeVertex,
-        mut frame: Box<dyn Frame>,
+        mut frame: FrameBox,
     ) {
-        let Some(second) = shard.route_one(view, &mut *frame, true) else {
+        let Some(second) = shard.route_one(view, &mut frame, true) else {
             frame.do_finally_with_error(unroutable());
             return;
         };
@@ -658,7 +658,7 @@ impl LatticeVertex {
     /// Delivers `frame` through a leaf `LatticeEdge` directly to its `Cache`, `Receiver`, or
     /// `CustomNode`, falling back to the iterative loop for chained edges or deeper vertices.
     #[inline(always)]
-    fn deliver_via_edge<'v>(view: &'v View<'_>, edge: &'v LatticeEdge, frame: Box<dyn Frame>) {
+    fn deliver_via_edge<'v>(view: &'v View<'_>, edge: &'v LatticeEdge, frame: FrameBox) {
         match edge.live_downstream() {
             Some(Downstream::Cache(cache)) => cache.push_direct(frame),
             Some(Downstream::Receiver(receiver)) => receiver.push(frame),
@@ -675,10 +675,10 @@ impl LatticeVertex {
     fn push_in_view_loop<'v>(
         view: &'v View<'_>,
         mut vertex: &'v LatticeVertex,
-        mut frame: Box<dyn Frame>,
+        mut frame: FrameBox,
     ) {
         loop {
-            let Some(next) = vertex.route_one(view, &mut *frame, true) else {
+            let Some(next) = vertex.route_one(view, &mut frame, true) else {
                 frame.do_finally_with_error(unroutable());
                 return;
             };
@@ -730,7 +730,7 @@ impl LatticeVertex {
     pub(crate) fn push_edge_in_view_loop<'v>(
         view: &'v View<'_>,
         mut edge: &'v LatticeEdge,
-        frame: Box<dyn Frame>,
+        frame: FrameBox,
     ) {
         loop {
             match edge.live_downstream() {
@@ -762,13 +762,13 @@ impl LatticeVertex {
     /// Routes `frame`, running the placement policy first if `place` and the vertex has a policy set. A frame the policy has
     /// placed already (an interceptor's pull did) is routed with `place` false.
     #[inline]
-    fn route_frame(&self, mut frame: Box<dyn Frame>, place: bool) -> Result<(), Box<dyn Frame>> {
+    fn route_frame(&self, mut frame: FrameBox, place: bool) -> Result<(), FrameBox> {
         let _hot = HotScope::enter();
         if self.closed.load(Ordering::Acquire) {
             return Err(frame);
         }
         self.edge.registry().with_view(move |view| {
-            let Some(first) = self.route_one_open(view, &mut *frame, place) else {
+            let Some(first) = self.route_one_open(view, &mut frame, place) else {
                 return Err(frame);
             };
             match first {
@@ -843,7 +843,7 @@ impl LatticeNode for LatticeVertex {
     }
 
     /// Routes `frame`, or finishes it with an error if no downstream is active.
-    fn push(&self, frame: Box<dyn Frame>) {
+    fn push(&self, frame: FrameBox) {
         if let Err(frame) = self.try_push(frame) {
             frame.do_finally_with_error(unroutable());
         }
@@ -986,8 +986,8 @@ impl FastSource {
     #[inline]
     fn pull<C, S>(&self, consumer: &mut C, stop: &mut S, demand: u64) -> u64
     where
-        C: FnMut(Box<dyn Frame>),
-        S: FnMut(&dyn Frame) -> bool,
+        C: FnMut(FrameBox),
+        S: FnMut(&FrameBox) -> bool,
     {
         match self {
             Self::Queue(queue) => queue.pull_generic(consumer, stop, demand),
@@ -1369,8 +1369,8 @@ impl UpstreamInterceptor {
         demand: u64,
     ) -> Option<u64>
     where
-        C: FnMut(Box<dyn Frame>),
-        S: FnMut(&dyn Frame) -> bool,
+        C: FnMut(FrameBox),
+        S: FnMut(&FrameBox) -> bool,
     {
         self.assert_own(claim);
         let vertex = self.serviceable(demand)?;
@@ -1392,9 +1392,9 @@ impl UpstreamInterceptor {
                 // Where this worker runs; a thread that did not say routes every frame that was placed.
                 let here = registry.worker_location();
                 placement.within(registry, |placement| {
-                    let mut place_or_route = |mut frame: Box<dyn Frame>| {
-                        if placement.apply(&mut *frame)
-                            && !here.is_some_and(|here| locality_allows(&*frame, here, None))
+                    let mut place_or_route = |mut frame: FrameBox| {
+                        if placement.apply(&mut frame)
+                            && !here.is_some_and(|here| locality_allows(&frame, here, None))
                         {
                             match vertex.route_frame(frame, false) {
                                 Ok(()) => note_routed_push(self.claim_id, true),
@@ -1459,7 +1459,7 @@ impl UpstreamInterceptor {
     /// Concrete push path used by `DownstreamSlot` and `LatticeHotSource` for built-in
     /// interceptors.
     #[inline]
-    pub(crate) fn push_direct(&self, frame: Box<dyn Frame>) {
+    pub(crate) fn push_direct(&self, frame: FrameBox) {
         // Inside this thread's own `request` the vertex is named and kept alive for the call.
         if self.serving_by.load(Ordering::Relaxed) == thread_token() {
             // SAFETY: only the thread that stored its token is inside the call that holds the vertex, and it clears
@@ -1497,8 +1497,8 @@ impl UpstreamHandle for UpstreamInterceptor {
     fn pull(
         &self,
         claim: &mut Claim,
-        consumer: &mut dyn FnMut(Box<dyn Frame>),
-        stop: &mut dyn FnMut(&dyn Frame) -> bool,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
         demand: u64,
     ) -> Option<u64> {
         self.pull_direct(
@@ -1546,7 +1546,7 @@ impl LatticeTerminal for UpstreamInterceptor {
 impl LatticeReceiver for UpstreamInterceptor {
     /// Routes `frame` through the vertex, or finishes it with an error if it cannot be routed.
     #[inline]
-    fn push(&self, frame: Box<dyn Frame>) {
+    fn push(&self, frame: FrameBox) {
         self.push_direct(frame);
     }
 

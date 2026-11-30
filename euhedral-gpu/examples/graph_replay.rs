@@ -22,7 +22,6 @@ use std::time::Duration;
 
 use euhedral_core::config::LatticeConfig;
 use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::frames::Frame;
 use euhedral_core::generics::LatticeSource;
 use euhedral_core::impls::DefaultExecutor;
 use euhedral_gpu::cuda::{CudaGpu, CudaGraph, CudaKernel, CudaModule, CudaStream};
@@ -230,9 +229,7 @@ fn arm(chain: Chain, i: u32) {
                 graph,
                 finish,
             };
-            let frame: Box<dyn Frame> =
-                Box::new(OnceFrame::new(LANE, move || step(chain, i, ticket)));
-            frame
+            OnceFrame::new(LANE, move || step(chain, i, ticket)).into_box()
         },
     );
     if let Err(e) = armed {
@@ -390,9 +387,10 @@ fn run() -> Result<(), String> {
     let uploaded_set = uploaded.clone();
     retire_into(lane_a, &completions, move |mut stream, ticket| {
         let failure = stream.confirm_retired(ticket);
-        Box::new(OnceFrame::new(LANE, move || {
+        OnceFrame::new(LANE, move || {
             uploaded_set.send((stream, failure));
-        }))
+        })
+        .into_box()
     })
     .map_err(|e| e.error.to_string())?;
     let (mut lane_a, failure) = check_until_set(&uploaded, "the upload")?;

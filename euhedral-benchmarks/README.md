@@ -33,7 +33,7 @@ Run it alone on the machine: it keeps every core busy. The sources default to th
 
 ## Where it differs from Java
 
-- Java's `RepeatingSink` re-pushes a fixed array and takes nothing back. A Rust `Box<dyn Frame>` cannot be aliased, so
+- Java's `RepeatingSink` re-pushes a fixed array and takes nothing back. A Rust `FrameBox` cannot be aliased, so
   each finished frame returns to its source through a queue (`recycle`) and is pushed again: a harness cost with no
   Java counterpart. The queue has many producers (the workers) and one consumer, held with the banked demand in a
   `SourceCell`.

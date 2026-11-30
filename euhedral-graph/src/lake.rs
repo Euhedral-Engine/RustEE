@@ -55,7 +55,7 @@ use std::time::{Duration, Instant};
 use euhedral_core::control_plane::{ControlPlaneLattice, LatticeError};
 use euhedral_core::flow_control::Cell;
 use euhedral_core::flow_control::UpstreamRegistry;
-use euhedral_core::frames::{Frame, FrameError, FrameHeader};
+use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::generics::{DownstreamSlot, FrameSink, KeySlot, LatticeReceiver, LatticeSource};
 use euhedral_core::ingest::{IngestSink, QueueIngestSink};
 use euhedral_core::utils::math::unsigned_multiply_high;
@@ -156,7 +156,7 @@ struct Generation {
 }
 
 impl Generation {
-    fn sink_of(&self, frame: &dyn Frame) -> &QueueIngestSink {
+    fn sink_of(&self, frame: &FrameBox) -> &QueueIngestSink {
         let index = unsigned_multiply_high(frame.header().routing_hash(), self.sinks.len() as u64);
         &self.sinks[index as usize]
     }
@@ -267,7 +267,7 @@ impl Lake {
     /// Java's `publish` loop: read the set, offer to the sink the routing hash picks; a set detached while the
     /// frame was on its way refuses it, and the frame goes to the set attached since. A lake that finished, or an
     /// attach that returns the set that refused, hands the frame back.
-    pub fn offer(&self, frame: Box<dyn Frame>) -> Result<(), Box<dyn Frame>> {
+    pub fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
         let _hot = HotScope::enter();
         let mut frame = frame;
         let mut refused_by = None;
@@ -279,7 +279,7 @@ impl Lake {
                 .registry
                 .with_view(move |view| match view.get(&self.generation) {
                     None => Attempt::Detached(frame),
-                    Some(generation) => match generation.sink_of(&*frame).offer(frame) {
+                    Some(generation) => match generation.sink_of(&frame).offer(frame) {
                         Ok(()) => Attempt::Done,
                         Err(refused) => Attempt::Refused(refused, generation.id),
                     },
@@ -526,7 +526,7 @@ impl Lake {
 }
 
 impl FrameSink for Lake {
-    fn offer(&self, frame: Box<dyn Frame>) -> Result<(), Box<dyn Frame>> {
+    fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
         Lake::offer(self, frame)
     }
 }
@@ -567,9 +567,9 @@ enum Attempt {
     /// A sink took the frame.
     Done,
     /// No set is attached: the frame comes back.
-    Detached(Box<dyn Frame>),
+    Detached(FrameBox),
     /// The set `id` refused the frame, having detached: the frame comes back.
-    Refused(Box<dyn Frame>, u64),
+    Refused(FrameBox, u64),
 }
 
 /// A source the workers poll beside the sinks: it notices that the lake has been idle long enough, and
@@ -622,8 +622,8 @@ impl IdleWatch {
         let Some(mut frame) = self.detach.take() else {
             return;
         };
-        frame.arm();
-        receiver.push(frame);
+        DetachFrame::arm(&mut frame);
+        receiver.push(frame.into_box());
     }
 }
 
@@ -631,39 +631,27 @@ impl IdleWatch {
 /// Its id hash and starting routing seed derive from the watch's address so distinct watches spread
 /// independently across workers.
 struct DetachFrame {
-    header: FrameHeader,
     watch: Weak<IdleWatch>,
     /// Per-source push counter seeded from the watch's id hash so each push routes independently.
     seed: u64,
 }
 
 impl DetachFrame {
-    fn new(watch: Weak<IdleWatch>) -> Box<Self> {
+    fn new(watch: Weak<IdleWatch>) -> TypedFrame<Self> {
         let id = mix_with_zero_check(watch.as_ptr().cast::<()>().addr() as u64);
-        Box::new(Self {
-            header: FrameHeader::new(id),
-            watch,
-            seed: id,
-        })
+        TypedFrame::new(FrameHeader::new(id), Self { watch, seed: id })
     }
 
     /// Unordered, and a new routing hash for each push: the detach may run on any worker.
-    fn arm(&mut self) {
-        self.seed = self.seed.wrapping_add(1);
-        self.header.randomize_hash(self.seed);
+    fn arm(frame: &mut TypedFrame<Self>) {
+        let (header, body) = frame.parts_mut();
+        body.seed = body.seed.wrapping_add(1);
+        header.randomize_hash(body.seed);
     }
 }
 
 impl Frame for DetachFrame {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
-    fn execute(&mut self) -> Result<(), FrameError> {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         let Some(watch) = self.watch.upgrade() else {
             return Ok(());
         };
@@ -677,9 +665,9 @@ impl Frame for DetachFrame {
 
     /// The frame goes home, so that a lake that was busy again is detached at its next idle time. (A set
     /// that was detached has completed its watch, which asks for nothing more.)
-    fn recycle(self: Box<Self>) {
-        if let Some(watch) = self.watch.upgrade() {
-            watch.detach.home(self);
+    fn recycle(frame: TypedFrame<Self>) {
+        if let Some(watch) = frame.watch.upgrade() {
+            watch.detach.home(frame);
         }
     }
 }
@@ -707,8 +695,8 @@ impl LatticeSource for IdleWatch {
     /// It holds no frames to hand over, and a `pull` pushes nothing: the detach frame leaves only through `request`.
     fn pull(
         &self,
-        _consumer: &mut dyn FnMut(Box<dyn Frame>),
-        _stop: &mut dyn FnMut(&dyn Frame) -> bool,
+        _consumer: &mut dyn FnMut(FrameBox),
+        _stop: &mut dyn FnMut(&FrameBox) -> bool,
         _demand: u64,
     ) -> u64 {
         0
@@ -742,7 +730,7 @@ mod tests {
 
     #[derive(Default)]
     struct Capture {
-        frames: Mutex<Vec<Box<dyn Frame>>>,
+        frames: Mutex<Vec<FrameBox>>,
     }
 
     impl LatticeTerminal for Capture {
@@ -750,7 +738,7 @@ mod tests {
     }
 
     impl LatticeReceiver for Capture {
-        fn push(&self, frame: Box<dyn Frame>) {
+        fn push(&self, frame: FrameBox) {
             self.frames.lock().unwrap().push(frame);
         }
 

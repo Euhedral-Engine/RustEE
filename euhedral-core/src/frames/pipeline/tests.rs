@@ -1,4 +1,5 @@
 use super::*;
+use crate::frames::FrameBox;
 use crate::frames::testing::run;
 use std::collections::{HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -12,7 +13,7 @@ type Hook = Box<dyn Fn() + Send + Sync>;
 /// A FIFO sink that can be closed, and can run a hook before rejecting a frame.
 #[derive(Default)]
 struct TestSink {
-    queue: Mutex<VecDeque<Box<dyn Frame>>>,
+    queue: Mutex<VecDeque<FrameBox>>,
     closed: AtomicBool,
     on_reject: Option<Hook>,
 }
@@ -38,13 +39,13 @@ impl TestSink {
         self.queue.lock().unwrap().len()
     }
 
-    fn poll(&self) -> Option<Box<dyn Frame>> {
+    fn poll(&self) -> Option<FrameBox> {
         self.queue.lock().unwrap().pop_front()
     }
 }
 
 impl FrameSink for TestSink {
-    fn offer(&self, frame: Box<dyn Frame>) -> Result<(), Box<dyn Frame>> {
+    fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
         if self.closed.load(Ordering::Acquire) {
             if let Some(hook) = &self.on_reject {
                 hook();
@@ -65,9 +66,9 @@ struct Step {
 }
 
 /// Runs a chain to its end, executing every stage the sink receives.
-fn execute_pipeline(root: Box<dyn Frame>, sink: &TestSink) -> Vec<Step> {
+fn execute_pipeline(root: impl Into<FrameBox>, sink: &TestSink) -> Vec<Step> {
     let mut steps = Vec::new();
-    let mut current = Some(root);
+    let mut current = Some(root.into());
     while let Some(frame) = current {
         steps.push(Step {
             id_hash: frame.header().id_hash(),
@@ -80,7 +81,8 @@ fn execute_pipeline(root: Box<dyn Frame>, sink: &TestSink) -> Vec<Step> {
     steps
 }
 
-fn execute(mut frame: Box<dyn Frame>) {
+fn execute(frame: impl Into<FrameBox>) {
+    let mut frame = frame.into();
     let _ = frame.execute();
     frame.do_finally();
 }
@@ -98,7 +100,7 @@ fn switch() -> Arc<AtomicBool> {
     Arc::new(AtomicBool::new(false))
 }
 
-fn address<I>(chain: &PipelineFrame<I>) -> usize {
+fn address<I: Send + 'static>(chain: &PipelineFrame<I>) -> usize {
     chain as *const PipelineFrame<I> as usize
 }
 
@@ -339,7 +341,7 @@ fn a_stage_cancelling_through_an_executor_never_publishes_its_successor() {
     let (outcome, fill) = observer();
     root.observe(fill);
 
-    run(root);
+    run(root.into_box());
     assert_eq!(sink.len(), 0);
     assert!(output.lock().unwrap().is_empty());
     assert_eq!(manager.recycle_queue_size(), 1);
@@ -359,7 +361,7 @@ fn a_chain_killed_before_it_runs_is_skipped_and_cancelled() {
     root.observe(fill);
     kill_switch.store(true, Ordering::Release);
 
-    run(root);
+    run(root.into_box());
     assert_eq!(status(&outcome), Some(Status::Cancelled));
     assert_eq!(sink.len(), 0);
     let returned = manager.get().unwrap();
@@ -834,7 +836,7 @@ fn chains_run_to_completion_across_worker_threads() {
         let statuses = statuses.clone();
         chain.observe(move |outcome| statuses.lock().unwrap().push(outcome.status()));
         chain.on_completion(completion.clone());
-        assert!(sink.offer(chain).is_ok());
+        assert!(sink.offer(chain.into_box()).is_ok());
     }
     for worker in workers {
         worker.join().unwrap();

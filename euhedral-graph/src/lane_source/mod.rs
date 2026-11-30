@@ -27,7 +27,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Instant;
 
-use euhedral_core::frames::Frame;
+use euhedral_core::frames::FrameBox;
 
 use crate::lanes::{DeviceQueue, LaneId, Marker, QueueId};
 
@@ -184,7 +184,7 @@ pub trait LaneWork<S: LaneSubmit, X: LaneState>: Send + Sized + 'static {
 pub struct LaneCx<'a, S, X, W> {
     pub(crate) submitter: &'a mut S,
     pub(crate) state: &'a mut X,
-    pub(crate) ready: &'a mut VecDeque<Box<dyn Frame>>,
+    pub(crate) ready: &'a mut VecDeque<FrameBox>,
     pub(crate) intakes: &'a Arc<LaneIntakes<W>>,
     pub(crate) now: Instant,
     pub(crate) lane: LaneId,
@@ -243,7 +243,7 @@ impl<S: LaneSubmit, X, W: Send + 'static> LaneCx<'_, S, X, W> {
     }
 
     /// Queues `frame`; the lane pushes it within the demand it has banked.
-    pub fn ready(&mut self, frame: Box<dyn Frame>) {
+    pub fn ready(&mut self, frame: FrameBox) {
         self.ready.push_back(frame);
     }
 

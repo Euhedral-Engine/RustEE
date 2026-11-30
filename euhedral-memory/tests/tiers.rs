@@ -8,7 +8,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use euhedral_core::frames::{Failure, Frame};
+use euhedral_core::frames::{Failure, FrameBox};
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_memory::{
     ClaimResult, Copier, CopyError, LocationId, LocationKind, LocationSpec, MoveDone, MoveError,
@@ -542,11 +542,11 @@ impl Copier for QueriedCopier {
 /// A receiver that keeps what the source pushes, to be run by the test as a worker would.
 #[derive(Default)]
 struct Keep {
-    frames: std::sync::Mutex<Vec<Box<dyn Frame>>>,
+    frames: std::sync::Mutex<Vec<FrameBox>>,
 }
 
 impl Keep {
-    fn take(&self) -> Vec<Box<dyn Frame>> {
+    fn take(&self) -> Vec<FrameBox> {
         std::mem::take(&mut *self.frames.lock().unwrap())
     }
 
@@ -567,7 +567,7 @@ impl LatticeTerminal for Keep {
 }
 
 impl LatticeReceiver for Keep {
-    fn push(&self, frame: Box<dyn Frame>) {
+    fn push(&self, frame: FrameBox) {
         self.frames.lock().unwrap().push(frame);
     }
 
@@ -982,7 +982,7 @@ fn a_pull_pushes_nothing_and_leaves_the_banked_demand_to_the_next_request() {
         moved(&r, o, &seen);
     }
     settle(&r.mover);
-    let mut none = |_: Box<dyn Frame>| panic!("no demand of its own");
+    let mut none = |_: FrameBox| panic!("no demand of its own");
     assert_eq!(source.pull(&mut none, &mut |_| false, 0), 0);
     keep.run();
     assert_eq!(seen.lock().unwrap().len(), 0, "a pull pushes nothing");

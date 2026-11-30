@@ -1,6 +1,8 @@
 use super::IngestSink;
 use super::queue::{DEFAULT_CHUNK, Ending, Owner, QueueSource};
-use crate::frames::{Completion, Frame, FrameError, Outcome, PipelineBuilder, PipelineFrame};
+use crate::frames::{
+    Completion, FrameBox, FrameError, Outcome, PipelineBuilder, PipelineFrame, TypedFrame,
+};
 use crate::generics::{FrameSink, LatticeSource};
 use crate::impls::FrameManager;
 use std::error::Error;
@@ -204,7 +206,7 @@ impl Owner for Shared {
 /// completing the delegate, kills the chains instead: queued ones end cancelled, and running ones
 /// end cancelled when their stage returns. Complete a runner before dropping it: queued chains
 /// keep its queue alive.
-pub struct PipelineRunner<I> {
+pub struct PipelineRunner<I: Send + 'static> {
     manager: FrameManager<I, PipelineFrame<I>>,
     shared: Arc<Shared>,
     completion: Completion,
@@ -344,7 +346,7 @@ impl<I: Send + 'static> PipelineRunner<I> {
         &mut self,
         data: I,
         observer: Option<Observer>,
-    ) -> Result<Box<PipelineFrame<I>>, AdmissionClosed<I>> {
+    ) -> Result<TypedFrame<PipelineFrame<I>>, AdmissionClosed<I>> {
         if !self.shared.admit() {
             return Err(AdmissionClosed(data));
         }
@@ -360,16 +362,16 @@ impl<I: Send + 'static> PipelineRunner<I> {
     #[inline]
     fn publish(
         &self,
-        root: Box<PipelineFrame<I>>,
-        offer: impl FnOnce(&QueueSource, Box<dyn Frame>) -> Result<(), Box<dyn Frame>>,
+        root: TypedFrame<PipelineFrame<I>>,
+        offer: impl FnOnce(&QueueSource, FrameBox) -> Result<(), FrameBox>,
     ) {
-        if let Err(root) = offer(&self.shared.source, root) {
+        if let Err(root) = offer(&self.shared.source, root.into_box()) {
             root.do_finally_with_error(FrameError::Cancelled);
         }
     }
 }
 
-impl<I> PipelineRunner<I> {
+impl<I: Send + 'static> PipelineRunner<I> {
     /// A handle that completes this runner from any thread.
     pub fn control(&self) -> PipelineControl {
         PipelineControl {
@@ -393,7 +395,7 @@ impl<I> PipelineRunner<I> {
     }
 }
 
-impl<I> IngestSink for PipelineRunner<I> {
+impl<I: Send + 'static> IngestSink for PipelineRunner<I> {
     fn delegate(&self) -> Arc<dyn LatticeSource> {
         self.shared.source.clone()
     }

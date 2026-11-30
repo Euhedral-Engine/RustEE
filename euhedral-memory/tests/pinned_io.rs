@@ -278,7 +278,7 @@ mod async_io_integration {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    use euhedral_core::frames::{Frame, FrameHeader};
+    use euhedral_core::frames::{Frame, FrameBox, FrameHeader};
     use euhedral_core::generics::LatticeSource;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     use euhedral_io::AsyncIoOptions;
@@ -286,27 +286,15 @@ mod async_io_integration {
 
     use super::*;
 
-    struct Ended {
-        header: FrameHeader,
-    }
+    struct Ended;
 
     impl Ended {
-        fn frame(tag: u64) -> Box<dyn Frame> {
-            Box::new(Self {
-                header: FrameHeader::new(tag),
-            })
+        fn frame(tag: u64) -> FrameBox {
+            FrameBox::new(FrameHeader::new(tag), Self)
         }
     }
 
-    impl Frame for Ended {
-        fn header(&self) -> &FrameHeader {
-            &self.header
-        }
-
-        fn header_mut(&mut self) -> &mut FrameHeader {
-            &mut self.header
-        }
-    }
+    impl Frame for Ended {}
 
     struct Scratch(PathBuf);
 

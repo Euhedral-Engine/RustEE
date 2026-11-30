@@ -1,5 +1,5 @@
 use super::*;
-use crate::frames::BenchmarkFrame;
+use crate::frames::{BenchmarkFrame, FrameBox};
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
@@ -66,8 +66,8 @@ impl UpstreamHandle for TestHandle {
     fn pull(
         &self,
         _claim: &mut Claim,
-        _consumer: &mut dyn FnMut(Box<dyn Frame>),
-        _stop: &mut dyn FnMut(&dyn Frame) -> bool,
+        _consumer: &mut dyn FnMut(FrameBox),
+        _stop: &mut dyn FnMut(&FrameBox) -> bool,
         demand: u64,
     ) -> Option<u64> {
         assert!(!self.pull_panics.load(Ordering::Relaxed), "pull failed");
@@ -104,7 +104,7 @@ impl UpstreamHandle for TestHandle {
 /// requests route frames on the requesting thread.
 #[derive(Default)]
 struct SourceHandle {
-    frames: Mutex<VecDeque<Box<dyn Frame>>>,
+    frames: Mutex<VecDeque<FrameBox>>,
     routed: Mutex<Vec<u64>>,
     lock: AtomicBool,
     complete: AtomicBool,
@@ -118,7 +118,7 @@ struct SourceHandle {
 }
 
 impl SourceHandle {
-    fn with_frames(frames: impl IntoIterator<Item = Box<dyn Frame>>) -> Arc<Self> {
+    fn with_frames(frames: impl IntoIterator<Item = FrameBox>) -> Arc<Self> {
         Arc::new(Self {
             frames: Mutex::new(frames.into_iter().collect()),
             ..Self::default()
@@ -142,8 +142,8 @@ impl UpstreamHandle for SourceHandle {
     fn pull(
         &self,
         _claim: &mut Claim,
-        consumer: &mut dyn FnMut(Box<dyn Frame>),
-        stop: &mut dyn FnMut(&dyn Frame) -> bool,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
         demand: u64,
     ) -> Option<u64> {
         self.pulls.fetch_add(1, Ordering::Relaxed);
@@ -151,7 +151,7 @@ impl UpstreamHandle for SourceHandle {
         let mut pulled = 0;
         while pulled < demand {
             match frames.front() {
-                Some(frame) if !stop(&**frame) => {
+                Some(frame) if !stop(frame) => {
                     consumer(frames.pop_front().unwrap());
                     pulled += 1;
                 }
@@ -189,14 +189,14 @@ impl UpstreamHandle for SourceHandle {
     }
 }
 
-fn ordered(id: u64) -> Box<dyn Frame> {
-    Box::new(BenchmarkFrame::new(id, None))
+fn ordered(id: u64) -> FrameBox {
+    BenchmarkFrame::new(id, None).into_box()
 }
 
-fn unordered(id: u64) -> Box<dyn Frame> {
+fn unordered(id: u64) -> FrameBox {
     let mut frame = BenchmarkFrame::new(id, None);
     frame.header_mut().randomize_hash(1);
-    Box::new(frame)
+    frame.into_box()
 }
 
 struct Fixture {
@@ -1433,8 +1433,8 @@ fn a_handle_that_did_not_look_keeps_the_worker_view() {
         fn pull(
             &self,
             _claim: &mut Claim,
-            _consumer: &mut dyn FnMut(Box<dyn Frame>),
-            _stop: &mut dyn FnMut(&dyn Frame) -> bool,
+            _consumer: &mut dyn FnMut(FrameBox),
+            _stop: &mut dyn FnMut(&FrameBox) -> bool,
             _demand: u64,
         ) -> Option<u64> {
             None
@@ -1624,8 +1624,8 @@ impl UpstreamHandle for Scripted {
     fn pull(
         &self,
         _claim: &mut Claim,
-        _consumer: &mut dyn FnMut(Box<dyn Frame>),
-        stop: &mut dyn FnMut(&dyn Frame) -> bool,
+        _consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
         demand: u64,
     ) -> Option<u64> {
         if self.unserviceable.load(Ordering::Relaxed) {
@@ -1635,7 +1635,7 @@ impl UpstreamHandle for Scripted {
             self.push();
         }
         if self.stops.load(Ordering::Relaxed) {
-            assert!(stop(&*ordered(1)), "the stop condition matches the frame");
+            assert!(stop(&ordered(1)), "the stop condition matches the frame");
         }
         Some(self.found.load(Ordering::Relaxed).min(demand))
     }

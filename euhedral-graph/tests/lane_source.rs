@@ -13,7 +13,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Barrier};
 
 use common::{Job, Rig, lock};
-use euhedral_core::frames::Frame;
+use euhedral_core::frames::FrameBox;
 use euhedral_core::generics::LatticeSource;
 use euhedral_graph::testing::{FakeLanes, FakeOp};
 use euhedral_graph::{Deliver, GroupId, LaneId, LaneIntakes, LanePoolBuilder};
@@ -123,7 +123,7 @@ fn pull_hands_over_ready_frames_up_to_its_demand_and_leaves_the_bank_alone() {
     assert_eq!(rig.sources[0].banked(), 0);
     assert_eq!(rig.sources[0].ready_len(), 4);
     let mut got = Vec::new();
-    let mut stop_at_2 = |frame: &dyn Frame| frame.header().id_hash() == 2;
+    let mut stop_at_2 = |frame: &FrameBox| frame.header().id_hash() == 2;
     let pulled = rig.sources[0].pull(
         &mut |frame| got.push(frame.header().id_hash()),
         &mut stop_at_2,

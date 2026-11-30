@@ -1,5 +1,5 @@
 use super::IngestSink;
-use crate::frames::{Frame, FrameError};
+use crate::frames::{FrameBox, FrameError};
 use crate::generics::{
     AbstractExecutor, DownstreamSlot, FastReceiverRef, FrameSink, LatticeReceiver, LatticeSource,
 };
@@ -16,7 +16,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use std::sync::{Arc, OnceLock, Weak};
 
-type Consumer = PartitionedConsumer<Box<dyn Frame>, Single>;
+type Consumer = PartitionedConsumer<FrameBox, Single>;
 
 /// The chunk size of the default queue. Under Miri it is small: initialising a chunk of the full size is most of what a
 /// test that builds a queue costs there, and a small chunk also makes the tests cross chunk boundaries.
@@ -58,8 +58,8 @@ pub(crate) struct QueueSource {
     downstream: DownstreamSlot,
     /// Demand asked for and not yet delivered (Java's padded `demand`).
     demand: CachePadded<AtomicU64>,
-    queue: PartitionedMpscQueue<Box<dyn Frame>>,
-    producer: PartitionedProducer<Box<dyn Frame>, Multi>,
+    queue: PartitionedMpscQueue<FrameBox>,
+    producer: PartitionedProducer<FrameBox, Multi>,
     consumer: ClaimCell<Consumer>,
     /// A request waiting for a drain: a wakeup, not outstanding demand, so an empty queue never
     /// spins (Java's `requestPending`).
@@ -112,12 +112,9 @@ impl QueueSource {
     #[inline]
     fn publish(
         &self,
-        frame: Box<dyn Frame>,
-        offer: impl FnOnce(
-            &PartitionedProducer<Box<dyn Frame>, Multi>,
-            Box<dyn Frame>,
-        ) -> Result<(), Box<dyn Frame>>,
-    ) -> Result<(), Box<dyn Frame>> {
+        frame: FrameBox,
+        offer: impl FnOnce(&PartitionedProducer<FrameBox, Multi>, FrameBox) -> Result<(), FrameBox>,
+    ) -> Result<(), FrameBox> {
         let _hot = HotScope::enter();
         if self.publication_closed.load(Ordering::Acquire) {
             return Err(frame);
@@ -135,16 +132,12 @@ impl QueueSource {
     }
 
     #[inline]
-    pub(super) fn offer(&self, frame: Box<dyn Frame>) -> Result<(), Box<dyn Frame>> {
+    pub(super) fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
         self.publish(frame, |producer, frame| producer.offer(frame))
     }
 
     #[inline]
-    pub(super) fn offer_seeded(
-        &self,
-        seed: u64,
-        frame: Box<dyn Frame>,
-    ) -> Result<(), Box<dyn Frame>> {
+    pub(super) fn offer_seeded(&self, seed: u64, frame: FrameBox) -> Result<(), FrameBox> {
         self.publish(frame, |producer, frame| producer.offer_seeded(seed, frame))
     }
 
@@ -152,11 +145,7 @@ impl QueueSource {
     ///
     /// If `partition` is not below the partition count.
     #[inline]
-    pub(super) fn offer_to(
-        &self,
-        partition: usize,
-        frame: Box<dyn Frame>,
-    ) -> Result<(), Box<dyn Frame>> {
+    pub(super) fn offer_to(&self, partition: usize, frame: FrameBox) -> Result<(), FrameBox> {
         assert!(
             partition < self.partitions(),
             "partition {partition} is out of range for {} partitions",
@@ -258,7 +247,7 @@ impl QueueSource {
     /// Hands every queued frame to `consume`, unless a drain holds the queue: that drain hands the
     /// frames queued behind it on when it lets go (Java's `discardQueued`). It serves no request. A panic in `consume`
     /// is raised after the rest are handed over and the release's tail has run.
-    pub(super) fn discard_queued(&self, mut consume: impl FnMut(Box<dyn Frame>)) {
+    pub(super) fn discard_queued(&self, mut consume: impl FnMut(FrameBox)) {
         let mut panicked = None;
         loop {
             let Some(mut consumer) = self.try_hold() else {
@@ -284,7 +273,7 @@ impl QueueSource {
     /// Hands every queued frame to `consume`, keeping the first panic and going on.
     fn drain_catching(
         consumer: &mut Consumer,
-        mut consume: impl FnMut(Box<dyn Frame>),
+        mut consume: impl FnMut(FrameBox),
         panicked: &mut Option<Box<dyn Any + Send>>,
     ) {
         consumer.drain_all(|frame| {
@@ -408,8 +397,8 @@ impl QueueSource {
     #[inline]
     pub(crate) fn pull_generic(
         &self,
-        consumer: &mut impl FnMut(Box<dyn Frame>),
-        stop: &mut impl FnMut(&dyn Frame) -> bool,
+        consumer: &mut impl FnMut(FrameBox),
+        stop: &mut impl FnMut(&FrameBox) -> bool,
         demand: u64,
     ) -> u64 {
         if demand == 0 || self.downstream.is_complete() || self.downstream.receiver().is_none() {
@@ -428,7 +417,7 @@ impl QueueSource {
             .expect("held until disarmed")
             .drain_while(
                 consumer,
-                |frame| self.downstream.is_complete() || stop(&**frame),
+                |frame| self.downstream.is_complete() || stop(frame),
                 demand,
             );
         let queue = guard.queue.take().expect("held until disarmed");
@@ -512,8 +501,8 @@ impl LatticeSource for QueueSource {
     #[inline]
     fn pull(
         &self,
-        consumer: &mut dyn FnMut(Box<dyn Frame>),
-        stop: &mut dyn FnMut(&dyn Frame) -> bool,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
         demand: u64,
     ) -> u64 {
         self.pull_generic(
@@ -550,7 +539,7 @@ impl LatticeSource for QueueSource {
 impl FrameSink for QueueSource {
     /// Queues `frame` in a random partition, or hands it back once publication has closed.
     #[inline]
-    fn offer(&self, frame: Box<dyn Frame>) -> Result<(), Box<dyn Frame>> {
+    fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
         QueueSource::offer(self, frame)
     }
 }
@@ -588,13 +577,13 @@ impl QueueIngestSink {
 
     /// Queues `frame` in a random partition, or hands it back once the sink has completed.
     #[inline]
-    pub fn offer(&self, frame: Box<dyn Frame>) -> Result<(), Box<dyn Frame>> {
+    pub fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
         self.source.offer(frame)
     }
 
     /// Queues `frame` in the partition `seed` picks: the same seed always picks the same one.
     #[inline]
-    pub fn offer_seeded(&self, seed: u64, frame: Box<dyn Frame>) -> Result<(), Box<dyn Frame>> {
+    pub fn offer_seeded(&self, seed: u64, frame: FrameBox) -> Result<(), FrameBox> {
         self.source.offer_seeded(seed, frame)
     }
 
@@ -604,7 +593,7 @@ impl QueueIngestSink {
     ///
     /// If `partition` is not below the partition count.
     #[inline]
-    pub fn offer_to(&self, partition: usize, frame: Box<dyn Frame>) -> Result<(), Box<dyn Frame>> {
+    pub fn offer_to(&self, partition: usize, frame: FrameBox) -> Result<(), FrameBox> {
         self.source.offer_to(partition, frame)
     }
 

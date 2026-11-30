@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use euhedral_core::config::LatticeConfig;
 use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::frames::{Frame, RunnableFrame};
+use euhedral_core::frames::{FrameBox, RunnableFrame};
 use euhedral_core::impls::DefaultExecutor;
 use euhedral_data_structures::sync::{HotScope, LifecycleMutex};
 use euhedral_graph::Lake;
@@ -69,15 +69,16 @@ fn a_frame_taking_a_lifecycle_lock_through_a_lake_reaches_the_violation_hook() {
     let unit = lake.admit().expect("a unit");
     let lifecycle = Arc::new(LifecycleMutex::new(0_u32));
     let done = Arc::new(AtomicU64::new(0));
-    let frame: Box<dyn Frame> = {
+    let frame: FrameBox = {
         let (lifecycle, done) = (lifecycle.clone(), done.clone());
-        Box::new(RunnableFrame::new(
+        RunnableFrame::new(
             1,
             Arc::new(move || {
                 *lifecycle.lock() += 1;
                 done.fetch_add(1, Ordering::AcqRel);
             }),
-        ))
+        )
+        .into_box()
     };
     {
         let _hook = HotScope::install_violation_hook(record);

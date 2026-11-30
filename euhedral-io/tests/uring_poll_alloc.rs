@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
-use euhedral_core::frames::{Frame, FrameHeader};
+use euhedral_core::frames::{Frame, FrameBox, FrameHeader};
 use euhedral_core::generics::LatticeSource;
 use euhedral_io::{AsyncIo, Cancelled, IoBackend, IoBuf, IoThen, OpId, OpOptions};
 
@@ -49,17 +49,9 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static COUNTING: Counting = Counting;
 
-struct TagFrame(FrameHeader);
+struct TagFrame;
 
-impl Frame for TagFrame {
-    fn header(&self) -> &FrameHeader {
-        &self.0
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.0
-    }
-}
+impl Frame for TagFrame {}
 
 fn tagged(tag: u64) -> IoThen {
     Box::new(move |done| {
@@ -67,7 +59,7 @@ fn tagged(tag: u64) -> IoThen {
             .result
             .expect_err("silent receive ends via cancellation");
         assert!(Cancelled::is(&err), "expected Cancelled, got {err:?}");
-        Box::new(TagFrame(FrameHeader::new(tag)))
+        FrameBox::new(FrameHeader::new(tag), TagFrame)
     })
 }
 

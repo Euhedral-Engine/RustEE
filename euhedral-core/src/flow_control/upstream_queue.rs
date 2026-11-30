@@ -1,5 +1,5 @@
 use super::vertex::UpstreamInterceptor;
-use crate::frames::Frame;
+use crate::frames::FrameBox;
 use crate::utils::math::unsigned_multiply_high;
 use crate::utils::{ACQUIRE_CONTENTION_SCALE, AverageFlow, FlowContext};
 use euhedral_data_structures::atomics::PaddedAtomicLong;
@@ -126,8 +126,8 @@ pub trait UpstreamHandle: Send + Sync {
     fn pull(
         &self,
         claim: &mut Claim,
-        consumer: &mut dyn FnMut(Box<dyn Frame>),
-        stop: &mut dyn FnMut(&dyn Frame) -> bool,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
         demand: u64,
     ) -> Option<u64>;
 
@@ -223,8 +223,8 @@ impl FastHandle {
         demand: u64,
     ) -> Option<u64>
     where
-        C: FnMut(Box<dyn Frame>),
-        S: FnMut(&dyn Frame) -> bool,
+        C: FnMut(FrameBox),
+        S: FnMut(&FrameBox) -> bool,
     {
         match self {
             Self::Interceptor(interceptor) => {
@@ -559,7 +559,7 @@ impl UpstreamQueue {
     pub fn request(&mut self, demand: u64) {
         let _hot = HotScope::enter();
         self.service(
-            None::<Pull<'_, fn(Box<dyn Frame>), fn(&dyn Frame) -> bool>>,
+            None::<Pull<'_, fn(FrameBox), fn(&FrameBox) -> bool>>,
             demand,
         );
     }
@@ -570,8 +570,8 @@ impl UpstreamQueue {
     #[inline]
     pub fn pull(
         &mut self,
-        consumer: &mut dyn FnMut(Box<dyn Frame>),
-        stop: &mut dyn FnMut(&dyn Frame) -> bool,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
         demand: u64,
     ) -> u64 {
         self.pull_generic(consumer, stop, demand)
@@ -582,8 +582,8 @@ impl UpstreamQueue {
     #[inline]
     pub(crate) fn pull_generic<C, S>(&mut self, mut consumer: C, mut stop: S, demand: u64) -> u64
     where
-        C: FnMut(Box<dyn Frame>),
-        S: FnMut(&dyn Frame) -> bool,
+        C: FnMut(FrameBox),
+        S: FnMut(&FrameBox) -> bool,
     {
         let _hot = HotScope::enter();
         self.service(
@@ -598,8 +598,8 @@ impl UpstreamQueue {
     #[inline]
     fn service<C, S>(&mut self, mut pull: Option<Pull<'_, C, S>>, demand: u64) -> u64
     where
-        C: FnMut(Box<dyn Frame>),
-        S: FnMut(&dyn Frame) -> bool,
+        C: FnMut(FrameBox),
+        S: FnMut(&FrameBox) -> bool,
     {
         self.true_upstream_count();
         if demand == 0 {
@@ -887,8 +887,8 @@ impl<'a> Acquired<'a> {
     #[inline]
     fn service<C, S>(mut self, pull: Option<&mut Pull<'_, C, S>>, demand: u64) -> u64
     where
-        C: FnMut(Box<dyn Frame>),
-        S: FnMut(&dyn Frame) -> bool,
+        C: FnMut(FrameBox),
+        S: FnMut(&FrameBox) -> bool,
     {
         let Self {
             queue,
@@ -904,7 +904,7 @@ impl<'a> Acquired<'a> {
         let (pulled, productive) = match pull {
             Some(Pull { consumer, stop }) => {
                 let mut stopped = false;
-                let mut watch = |frame: &dyn Frame| {
+                let mut watch = |frame: &FrameBox| {
                     let matched = stop(frame);
                     stopped |= matched;
                     matched

@@ -335,14 +335,15 @@ fn a_poisoned_device_still_emits_retire_into_continuations() {
         euhedral_gpu::retire_into(b, &completions, {
             let confirmed = confirmed.clone();
             move |mut stream, ticket| {
-                Box::new(RunnableFrame::new(
+                RunnableFrame::new(
                     1,
                     Arc::new({
                         let confirmed = confirmed.clone();
                         let outcome = stream.confirm_retired(ticket);
                         move || *confirmed.lock().unwrap() = Some(outcome.clone())
                     }),
-                ))
+                )
+                .into_box()
             }
         })
         .is_ok()
@@ -484,7 +485,7 @@ fn retire_into_refuses_a_stream_with_a_ticket_outstanding() {
     stream.arm_retirement().unwrap();
     assert_eq!(stream.outstanding_tickets(), 1);
     let refused = euhedral_gpu::retire_into(stream, &completions, |_, _| {
-        Box::new(RunnableFrame::new(1, Arc::new(|| {})))
+        RunnableFrame::new(1, Arc::new(|| {})).into_box()
     });
     let Err(error) = refused else {
         panic!("a stream with a ticket outstanding was accepted")
@@ -502,7 +503,7 @@ fn retire_into_refuses_a_stream_with_a_ticket_outstanding() {
     assert_eq!(stream.outstanding_tickets(), 0);
     assert!(
         euhedral_gpu::retire_into(stream, &completions, |_, _| {
-            Box::new(RunnableFrame::new(1, Arc::new(|| {})))
+            RunnableFrame::new(1, Arc::new(|| {})).into_box()
         })
         .is_ok()
     );

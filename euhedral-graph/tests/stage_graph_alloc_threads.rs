@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use euhedral_core::frames::{Frame, FrameError};
+use euhedral_core::frames::{FrameBox, FrameError};
 use euhedral_core::generics::{FrameSink, LatticeSource};
 use euhedral_data_structures::queues::{Consumer, MpmcQueue, Multi, Producer};
 use euhedral_graph::{
@@ -119,15 +119,15 @@ impl Stage<u64> for Probe {
     }
 }
 
-struct Sink(Producer<Box<dyn Frame>, Multi>);
+struct Sink(Producer<FrameBox, Multi>);
 
 impl FrameSink for Sink {
-    fn offer(&self, frame: Box<dyn Frame>) -> Result<(), Box<dyn Frame>> {
+    fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
         self.0.offer(frame)
     }
 }
 
-fn run_frame(mut frame: Box<dyn Frame>) {
+fn run_frame(mut frame: FrameBox) {
     if !frame.is_alive() {
         frame.do_finally();
         return;
@@ -141,7 +141,7 @@ fn run_frame(mut frame: Box<dyn Frame>) {
 /// One unit of a worker's work: runs a queued frame or a frame a completion emitted; when there is none, marks every
 /// hand lane as completed up to what it was given. Whether it ran a frame.
 fn step(
-    frames: &Consumer<Box<dyn Frame>, Multi>,
+    frames: &Consumer<FrameBox, Multi>,
     completions: &Completions,
     hands: &[Arc<HandLane>],
 ) -> bool {
@@ -221,8 +221,8 @@ fn quanta_reuse_pools_single_threaded_and_across_8_workers() {
             .collect(),
     ));
     let completions = Completions::new(&pool);
-    let queue = MpmcQueue::<Box<dyn Frame>>::bounded(4096);
-    let frames: Consumer<Box<dyn Frame>, Multi> = queue.consumer();
+    let queue = MpmcQueue::<FrameBox>::bounded(4096);
+    let frames: Consumer<FrameBox, Multi> = queue.consumer();
     let sink = Arc::new(Sink(queue.producer()));
     // A diamond over four lanes: the root feeds two branches on other lanes, and the join follows both.
     let mut spec = StageGraphSpec::new();
@@ -391,7 +391,7 @@ fn quanta_reuse_pools_single_threaded_and_across_8_workers() {
 
 /// Runs frames on this thread, in a fixed order, until every started quantum retired and nothing is left to run.
 fn drive_until_idle(
-    frames: &Consumer<Box<dyn Frame>, Multi>,
+    frames: &Consumer<FrameBox, Multi>,
     completions: &Completions,
     hands: &[Arc<HandLane>],
     retired: &AtomicU64,

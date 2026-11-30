@@ -194,7 +194,7 @@ fn thread_token() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frames::Frame;
+    use crate::frames::FrameBox;
     use crate::generics::{LatticeReceiver, LatticeSource};
     use std::sync::Barrier;
     use std::sync::{Arc, Mutex};
@@ -272,8 +272,8 @@ mod tests {
 
         fn pull(
             &self,
-            _consumer: &mut dyn FnMut(Box<dyn Frame>),
-            _stop: &mut dyn FnMut(&dyn Frame) -> bool,
+            _consumer: &mut dyn FnMut(FrameBox),
+            _stop: &mut dyn FnMut(&FrameBox) -> bool,
             _demand: u64,
         ) -> u64 {
             0

@@ -231,7 +231,6 @@ fn snapshots_read_while_writers_record() {
 
 /// Spins for `execute` in its body; its finalizer notes how many executes were timed when it began.
 struct Spinning {
-    header: crate::frames::FrameHeader,
     execute: std::time::Duration,
     /// Where the finalizer writes how many executes the metrics had timed when it began.
     finalizer_saw: Option<(
@@ -248,22 +247,17 @@ fn spin(duration: std::time::Duration) {
 }
 
 impl crate::frames::Frame for Spinning {
-    fn header(&self) -> &crate::frames::FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut crate::frames::FrameHeader {
-        &mut self.header
-    }
-
-    fn execute(&mut self) -> Result<(), crate::frames::FrameError> {
+    fn execute(
+        &mut self,
+        _header: &mut crate::frames::FrameHeader,
+    ) -> Result<(), crate::frames::FrameError> {
         spin(self.execute);
         Ok(())
     }
 
-    fn do_finally(self: Box<Self>) {
+    fn do_finally(frame: crate::frames::TypedFrame<Self>) {
         // Not asserted here: a finalizer's panic is swallowed.
-        if let Some((metrics, saw)) = &self.finalizer_saw {
+        if let Some((metrics, saw)) = &frame.finalizer_saw {
             saw.store(
                 metrics.service_time_totals().0,
                 std::sync::atomic::Ordering::Release,
@@ -272,18 +266,23 @@ impl crate::frames::Frame for Spinning {
     }
 }
 
-fn spinning() -> Box<Spinning> {
-    Box::new(Spinning {
-        header: crate::frames::FrameHeader::new(1),
-        execute: std::time::Duration::from_micros(100),
-        finalizer_saw: None,
-    })
+fn spinning() -> crate::frames::TypedFrame<Spinning> {
+    crate::frames::TypedFrame::new(
+        crate::frames::FrameHeader::new(1),
+        Spinning {
+            execute: std::time::Duration::from_micros(100),
+            finalizer_saw: None,
+        },
+    )
 }
 
 /// A frame whose finalizer reads `metrics`' timed-execute count, and where it left it.
 fn observed(
     metrics: &Arc<CachePadded<ExecutionMetrics>>,
-) -> (Box<Spinning>, Arc<std::sync::atomic::AtomicU64>) {
+) -> (
+    crate::frames::TypedFrame<Spinning>,
+    Arc<std::sync::atomic::AtomicU64>,
+) {
     let saw = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
     let mut frame = spinning();
     frame.finalizer_saw = Some((metrics.clone(), saw.clone()));
@@ -308,19 +307,20 @@ fn run_times_execute_alone_on_a_thread_with_a_sink() {
         scope
             .spawn(|| {
                 // Without a sink nothing is timed.
-                executor.run(before_sink);
+                executor.run(before_sink.into_box());
                 assert_eq!(metrics.service_time_totals().0, 0);
                 {
                     let _sink = ServiceTimeSink::install(metrics.clone());
-                    executor.run(first);
-                    executor.run(second);
+                    executor.run(first.into_box());
+                    executor.run(second.into_box());
                     // A frame that is not alive is not executed, so not timed.
                     let kill = Arc::new(std::sync::atomic::AtomicBool::new(true));
                     let mut dead = dead_frame;
-                    dead.header = crate::frames::FrameHeader::with_kill_switch(2, Some(kill));
-                    executor.run(dead);
+                    *dead.header_mut() =
+                        crate::frames::FrameHeader::with_kill_switch(2, Some(kill));
+                    executor.run(dead.into_box());
                 }
-                executor.run(after_sink);
+                executor.run(after_sink.into_box());
             })
             .join()
             .unwrap();

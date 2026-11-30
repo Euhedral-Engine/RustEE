@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use euhedral_core::frames::{Failure, Frame, FrameError, FrameHeader};
+use euhedral_core::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_io::{AsyncIo, IoBuf};
 
@@ -33,7 +33,7 @@ thread_local! {
 /// A receiver that keeps what the source pushes, to be run by the test as a worker would.
 #[derive(Default)]
 struct Keep {
-    frames: Mutex<Vec<Box<dyn Frame>>>,
+    frames: Mutex<Vec<FrameBox>>,
 }
 
 impl Keep {
@@ -61,7 +61,7 @@ impl LatticeTerminal for Keep {
 }
 
 impl LatticeReceiver for Keep {
-    fn push(&self, frame: Box<dyn Frame>) {
+    fn push(&self, frame: FrameBox) {
         self.frames.lock().unwrap().push(frame);
     }
 
@@ -71,17 +71,9 @@ impl LatticeReceiver for Keep {
 }
 
 /// The continuation's frame: it has no work, it only shows the continuation ran.
-struct Ended(FrameHeader);
+struct Ended;
 
-impl Frame for Ended {
-    fn header(&self) -> &FrameHeader {
-        &self.0
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.0
-    }
-}
+impl Frame for Ended {}
 
 struct TempFile(PathBuf);
 
@@ -133,7 +125,7 @@ fn a_request_and_a_pull_reap_nothing_and_the_key_frame_does_on(open: fn() -> Arc
             );
             assert_eq!(done.result.unwrap(), 64);
             c.fetch_add(1, Ordering::AcqRel);
-            Box::new(Ended(FrameHeader::new(1)))
+            FrameBox::new(FrameHeader::new(1), Ended)
         }),
     )
     .unwrap();
@@ -203,7 +195,7 @@ fn an_operation_that_never_ends_is_reaped_ever_less_often_on(open: fn() -> Arc<A
         },
         Box::new(|done| {
             assert_eq!(done.result.unwrap(), 4);
-            Box::new(Ended(FrameHeader::new(3)))
+            FrameBox::new(FrameHeader::new(3), Ended)
         }),
     )
     .unwrap();
@@ -272,7 +264,7 @@ fn a_continuation_that_panics_loses_its_operation_and_not_the_others_on(
         buf(),
         Box::new(move |_| {
             r.fetch_add(1, Ordering::AcqRel);
-            Box::new(Ended(FrameHeader::new(2)))
+            FrameBox::new(FrameHeader::new(2), Ended)
         }),
     )
     .unwrap();
@@ -314,7 +306,7 @@ fn a_pull_pushes_and_hands_out_no_key_a_request_pushes_it_and_a_key_out_is_never
             bytes: vec![0; 16],
             filled: 0,
         },
-        Box::new(|_| Box::new(Ended(FrameHeader::new(3)))),
+        Box::new(|_| FrameBox::new(FrameHeader::new(3), Ended)),
     )
     .unwrap();
     // The reap is wanted (a submission) and the frame is home: a pull, whatever it is asked, hands out and pushes
@@ -369,7 +361,7 @@ fn a_reap_that_runs_while_a_pull_holds_the_hand_out_leaves_the_pushing_to_a_requ
                 bytes: vec![0; 64],
                 filled: 0,
             },
-            Box::new(move |_| Box::new(Ended(FrameHeader::new(id)))),
+            Box::new(move |_| FrameBox::new(FrameHeader::new(id), Ended)),
         )
         .unwrap();
     };
@@ -428,42 +420,31 @@ struct FinalizerRecord {
 }
 
 struct TrackedEnded {
-    header: FrameHeader,
     record: Arc<FinalizerRecord>,
 }
 
 impl Frame for TrackedEnded {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
-    fn execute(&mut self) -> Result<(), FrameError> {
-        self.record
-            .executed
-            .lock()
-            .unwrap()
-            .push(self.header.id_hash());
+    fn execute(&mut self, header: &mut FrameHeader) -> Result<(), FrameError> {
+        self.record.executed.lock().unwrap().push(header.id_hash());
         Ok(())
     }
 
-    fn do_finally(self: Box<Self>) {
-        self.record
+    fn do_finally(frame: TypedFrame<Self>) {
+        frame
+            .record
             .finished
             .lock()
             .unwrap()
-            .push(self.header.id_hash());
+            .push(frame.header().id_hash());
     }
 
-    fn do_finally_with_error(self: Box<Self>, _error: FrameError) {
-        self.record
+    fn do_finally_with_error(frame: TypedFrame<Self>, _error: FrameError) {
+        frame
+            .record
             .failed
             .lock()
             .unwrap()
-            .push(self.header.id_hash());
+            .push(frame.header().id_hash());
     }
 }
 
@@ -489,10 +470,7 @@ fn dropping_async_io_finishes_reaped_held_and_ready_frames_via_do_finally_on(
             Box::new(move |done| {
                 assert_eq!(done.result.unwrap(), 64);
                 reaped_order.lock().unwrap().push(id);
-                Box::new(TrackedEnded {
-                    header: FrameHeader::new(id),
-                    record,
-                })
+                FrameBox::new(FrameHeader::new(id), TrackedEnded { record })
             }),
         )
         .unwrap();
@@ -564,10 +542,7 @@ fn reap_drains_completed_operations_with_zero_demand_while_request_caps_delivery
             Box::new(move |done| {
                 assert_eq!(done.result.unwrap(), 64);
                 reaped_order.lock().unwrap().push(id);
-                Box::new(TrackedEnded {
-                    header: FrameHeader::new(id),
-                    record,
-                })
+                FrameBox::new(FrameHeader::new(id), TrackedEnded { record })
             }),
         )
         .unwrap();

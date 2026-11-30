@@ -10,7 +10,7 @@ use std::hint::black_box;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use euhedral_core::frames::{Frame, FrameError};
+use euhedral_core::frames::{FrameBox, FrameError};
 use euhedral_core::generics::FrameSink;
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_graph::{
@@ -88,15 +88,15 @@ impl Stage<u64> for HostStage {
     }
 }
 
-struct Sink(Producer<Box<dyn Frame>, Multi>);
+struct Sink(Producer<FrameBox, Multi>);
 
 impl FrameSink for Sink {
-    fn offer(&self, frame: Box<dyn Frame>) -> Result<(), Box<dyn Frame>> {
+    fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
         self.0.offer(frame)
     }
 }
 
-fn run_frame(mut frame: Box<dyn Frame>) {
+fn run_frame(mut frame: FrameBox) {
     if !frame.is_alive() {
         frame.do_finally();
         return;
@@ -108,7 +108,7 @@ fn run_frame(mut frame: Box<dyn Frame>) {
 }
 
 /// Runs the frames queued, and counts them.
-fn drain(frames: &mut Consumer<Box<dyn Frame>, Single>) -> usize {
+fn drain(frames: &mut Consumer<FrameBox, Single>) -> usize {
     let mut ran = 0;
     while let Some(frame) = frames.poll() {
         run_frame(frame);
@@ -122,7 +122,7 @@ const MEASURED: u64 = 3_000;
 
 struct Harness {
     graph: Arc<StageGraph<u64>>,
-    frames: Consumer<Box<dyn Frame>, Single>,
+    frames: Consumer<FrameBox, Single>,
     retired: Arc<AtomicUsize>,
 }
 
@@ -132,7 +132,7 @@ fn build_graph() -> Harness {
     let pool = Arc::new(LanePool::new(vec![
         Arc::new(IdleLane(QueueId::next())) as Arc<dyn DeviceQueue>
     ]));
-    let queue = MpscQueue::<Box<dyn Frame>>::bounded(1024);
+    let queue = MpscQueue::<FrameBox>::bounded(1024);
     let frames = queue.consumer();
     let mut spec = StageGraphSpec::new();
     for _ in 0..2 {
@@ -191,7 +191,7 @@ fn a_quantum_with_no_lane_allocates_nothing_after_warm_up_and_runs_only_its_stag
     let alive = Arc::new(AtomicBool::new(false));
     // Per quantum number mod 3: run (2 stages, 2 frames), kill (the root's frame ends it: 1), abandon (the root fails:
     // 1 frame).
-    let round = |frames: &mut Consumer<Box<dyn Frame>, Single>, q: u64| {
+    let round = |frames: &mut Consumer<FrameBox, Single>, q: u64| {
         let kill = if q % 3 == 1 { &killed } else { &alive };
         let _ = graph.start(q, kill.clone(), Vec::new());
         let ran = drain(frames);
@@ -230,7 +230,7 @@ fn a_held_quantum_ref_retires_in_one_pooled_frame_with_no_allocations_after_warm
     let killed = Arc::new(AtomicBool::new(true));
     let alive = Arc::new(AtomicBool::new(false));
     // Per quantum number mod 3: run (2 stage frames + 1 Retire frame), kill (1 + 1), abandon (1 + 1).
-    let round = |frames: &mut Consumer<Box<dyn Frame>, Single>, q: u64| {
+    let round = |frames: &mut Consumer<FrameBox, Single>, q: u64| {
         let kill = if q % 3 == 1 { &killed } else { &alive };
         let retired_before = retired.load(Ordering::Relaxed);
         let hold = graph

@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use euhedral_core::config::{FragmentConfig, IdlePolicy, LatticeConfig};
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::flow_control::UpstreamRegistry;
-use euhedral_core::frames::{Frame, FrameError, FrameHeader};
+use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader};
 use euhedral_core::generics::LatticeSource;
 use euhedral_core::impls::{BaseCloneableObject, DefaultExecutor};
 use euhedral_graph::testing::{FakeLane, FakeLaneError, FakeLanes};
@@ -55,20 +55,11 @@ struct Shared {
 
 /// A frame that waits for the test's flag when the first-ranked worker runs it.
 struct Hold {
-    header: FrameHeader,
     shared: Arc<Shared>,
 }
 
 impl Frame for Hold {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
-    fn execute(&mut self) -> Result<(), FrameError> {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         let registry = self
             .shared
             .registry
@@ -88,20 +79,11 @@ impl Frame for Hold {
 }
 
 struct Warm {
-    header: FrameHeader,
     shared: Arc<Shared>,
 }
 
 impl Frame for Warm {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
-    fn execute(&mut self) -> Result<(), FrameError> {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         self.shared.ran.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -146,8 +128,8 @@ impl LaneWork<FakeLane, ()> for Item {
         header.randomize_hash(self.index.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let shared = self.shared.clone();
         match self.kind {
-            Kind::Hold => cx.ready(Box::new(Hold { header, shared })),
-            Kind::Warm => cx.ready(Box::new(Warm { header, shared })),
+            Kind::Hold => cx.ready(FrameBox::new(header, Hold { shared })),
+            Kind::Warm => cx.ready(FrameBox::new(header, Warm { shared })),
             Kind::Held => {}
         }
     }
