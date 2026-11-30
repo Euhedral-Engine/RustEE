@@ -140,7 +140,7 @@ struct UpdateState {
     placed_version: u64,
     /// The effective topology for the last seen `global_version`, reused on unchanged ticks.
     cached_topology: Option<Arc<EffectiveSystemTopology>>,
-    /// The active socket ids handed over from cold lifecycle transitions via `pending_active`.
+    /// The active socket ids updated directly when a topology rebalance finishes.
     active: Box<[usize]>,
 }
 
@@ -303,8 +303,6 @@ pub struct ControlPlaneLattice {
     update_state: ClaimCell<UpdateState>,
     /// Latest-wins mailbox for updates that find `update_state` claimed.
     pending_update: Mailbox<Arc<HardwareUtilization>>,
-    /// Single-consumer mailbox handing updated active socket lists from cold rebalances to ticks.
-    pending_active: Mailbox<Box<[usize]>>,
     /// Held to start: whether the lattice started.
     started: LifecycleMutex<bool>,
     /// Lock-free active-update gate drained by `close` and `clear`.
@@ -378,7 +376,6 @@ impl ControlPlaneLattice {
                 active: Box::default(),
             }),
             pending_update: Mailbox::new(),
-            pending_active: Mailbox::new(),
             mapper,
             started: LifecycleMutex::new(false),
             gate: UpdateGate::new(),
@@ -563,9 +560,6 @@ impl ControlPlaneLattice {
     }
 
     fn apply_update(&self, state: &mut UpdateState, utilization: &HardwareUtilization) {
-        if let Some(active) = self.pending_active.take() {
-            state.active = active;
-        }
         self.mapper.update_from(utilization);
         let global_version = self.mapper.global_version();
         let cached_matches = state
@@ -596,15 +590,16 @@ impl ControlPlaneLattice {
                         topology.global_version
                     );
                 }
-                self.handle_system_topology_change(utilization, topology.clone());
+                if let Some(active) =
+                    self.handle_system_topology_change(utilization, topology.clone())
+                {
+                    state.active = active;
+                }
                 if topology.effective_cpus.is_empty() {
                     log::error!(
                         target: &self.name,
                         "there are no usable CPUs for this lattice"
                     );
-                }
-                if let Some(active) = self.pending_active.take() {
-                    state.active = active;
                 }
                 return;
             }
@@ -630,16 +625,18 @@ impl ControlPlaneLattice {
     }
 
     /// Starts or rebalances the shards of active sockets, remaps ingest to them, and shuts down the
-    /// shards of sockets that went inactive before reopening ingest.
+    /// shards of sockets that went inactive before reopening ingest. Returns the updated active
+    /// socket list when this call ran the rebalance, or `None` if another rebalance is already in
+    /// progress.
     fn handle_system_topology_change(
         &self,
         utilization: &HardwareUtilization,
         topology: Arc<EffectiveSystemTopology>,
-    ) {
+    ) -> Option<Box<[usize]>> {
         let (handles, retired, first) = {
             let mut state = self.lifecycle.lock();
             if self.rebalancing.load(Ordering::Acquire) {
-                return;
+                return None;
             }
             self.rebalancing.store(true, Ordering::Release);
             self.version
@@ -693,12 +690,12 @@ impl ControlPlaneLattice {
             log::error!(target: &self.name, "the global distributor refused the remap");
         }
         state.active = active.clone();
-        self.pending_active.replace(active.into_boxed_slice());
+        let active_slice = active.into_boxed_slice();
         if first || retired.is_empty() {
             self.controller.set_drain(false);
             self.primed.store(true, Ordering::Release);
             self.rebalancing.store(false, Ordering::Release);
-            return;
+            return Some(active_slice);
         }
         drop(state);
 
@@ -716,6 +713,7 @@ impl ControlPlaneLattice {
             let countdown = countdown.clone();
             self.shards[socket].shut_down(move || countdown.tick());
         }
+        Some(active_slice)
     }
 
     /// Reopens ingest once the retired shards are shut down.
@@ -786,6 +784,7 @@ impl ControlPlaneLattice {
         }
         let _resetting = self.gate.begin_reset()?;
         self.gate.wait_until_drained();
+        drop(self.pending_update.take());
 
         let deadline = Instant::now() + timeout;
         spin_wait::await_while(|| self.is_rebalancing() && Instant::now() < deadline);
@@ -844,7 +843,6 @@ impl ControlPlaneLattice {
         }
         self.gate.wait_until_drained();
         drop(self.pending_update.take());
-        self.pending_active.replace(Box::default());
         if let Some(mut state) = self.update_state.try_claim() {
             state.cached_topology = None;
             state.active = Box::default();

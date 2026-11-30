@@ -91,7 +91,7 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::atomic::AtomicUsize;
     use std::thread;
 
     struct Tracked {
@@ -157,7 +157,7 @@ mod tests {
         const PER_WRITER: usize = if cfg!(miri) { 12 } else { 400 };
         let drops = Arc::new(AtomicUsize::new(0));
         let mailbox = Mailbox::new();
-        let writers_done = AtomicBool::new(false);
+        let mut writers_done = false;
         let mut seen = HashSet::new();
 
         thread::scope(|scope| {
@@ -181,12 +181,12 @@ mod tests {
                 }));
             }
 
-            while !writers_done.load(Ordering::Acquire) {
+            while !writers_done {
                 if let Some(item) = mailbox.take() {
                     assert!(seen.insert(item.id), "duplicate delivery of id {}", item.id);
                 }
                 if handles.iter().all(|handle| handle.is_finished()) {
-                    writers_done.store(true, Ordering::Release);
+                    writers_done = true;
                 }
             }
             for handle in handles {

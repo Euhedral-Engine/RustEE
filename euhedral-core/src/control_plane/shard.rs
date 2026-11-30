@@ -701,7 +701,7 @@ impl ControlPlaneShard {
 
     /// Stops the run, if it is `generation` (or any run with `None`), and hands back what it held.
     fn stop(&self, generation: Option<u64>) -> Option<Stopped> {
-        let stopped = {
+        let (stopped, old_view) = {
             let mut state = self.state.lock();
             if !state.started || generation.is_some_and(|generation| generation != state.generation)
             {
@@ -723,24 +723,34 @@ impl ControlPlaneShard {
             self.active_core_count.store(0, Ordering::Release);
             drop(self.pending_snapshot.take());
             self.pending_clones.replace_seq_cst(Box::default());
+            // Clear `tick_view` inside `self.state` so a subsequent `start()` cannot publish a new
+            // run's clones before this clear runs; drop the old slice after unlocking so
+            // `CloneableObject::drop` never runs under `self.state`. If a tick holds `tick_view`,
+            // its `release_seq_cst` Dekker re-check drains `pending_clones`.
+            let old_view = if let Some(mut view) = self.tick_view.try_claim() {
+                let old_view = std::mem::take(&mut *view);
+                drop(self.pending_clones.take());
+                drop(self.pending_snapshot.take());
+                old_view
+            } else {
+                Box::default()
+            };
             let clones = previous
                 .clones
                 .into_iter()
                 .enumerate()
                 .filter_map(|(core, clone)| Some((core, clone?)))
                 .collect();
-            Stopped {
-                clones,
-                distributor: previous.distributor,
-                pool: previous.pool,
-            }
+            (
+                Stopped {
+                    clones,
+                    distributor: previous.distributor,
+                    pool: previous.pool,
+                },
+                old_view,
+            )
         };
-        // Release any clones cached in `tick_view` right away if no tick holds the claim; if a
-        // tick holds the claim, its `release_seq_cst` Dekker re-check drains `pending_clones`.
-        if let Some(mut view) = self.tick_view.try_claim() {
-            *view = Box::default();
-            drop(self.pending_snapshot.take());
-        }
+        drop(old_view);
         Some(stopped)
     }
 

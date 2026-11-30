@@ -998,3 +998,68 @@ fn close_while_tick_holds_claim_drops_cached_clones_on_release() {
         );
     }
 }
+
+#[test]
+fn stop_clears_tick_view_and_pending_clones_and_restart_delivers_ticks() {
+    let fixture = Fixture::started(&[0, 2]);
+    // Warm `tick_view` with Run 1's clones.
+    fixture.update(1, &[0, 2]);
+    let run1_clones = fixture.spawned();
+    assert_eq!(run1_clones.len(), 2);
+
+    // When `tick_view` is free, `stop` clears `tick_view`, `pending_clones`, and
+    // `pending_snapshot` inside `self.state.lock()` before returning.
+    fixture.shard.close();
+    assert!(
+        fixture.shard.pending_clones.is_empty_seq_cst(),
+        "stop must drain pending_clones when tick_view is claimed"
+    );
+    assert!(
+        fixture
+            .shard
+            .tick_view
+            .try_claim()
+            .expect("tick_view is free after close")
+            .is_empty(),
+        "stop must clear tick_view"
+    );
+
+    // Immediate restart followed by steady-state ticks delivers every tick to Run 2's clones.
+    let upstream2 = LatticeEdge::new(&fixture.registry, Default::default());
+    let topo = topology(1, &[0, 2]);
+    let snap = snapshot_with_quota(4.0);
+    fixture.shard.start(Some(&snapshot()), &topo, upstream2);
+    let run2_core0 = fixture.clone_on(0);
+    let run2_core2 = fixture.clone_on(2);
+    assert!(!Arc::ptr_eq(&run2_core0, &run1_clones[0]));
+    assert!(!Arc::ptr_eq(&run2_core2, &run1_clones[1]));
+    {
+        let _hot = HotScope::enter();
+        fixture.shard.update(Some(&snap), &topo);
+        fixture.shard.update(Some(&snap), &topo);
+    }
+    assert_eq!(run2_core0.updates().len(), 3);
+    assert_eq!(run2_core2.updates().len(), 3);
+    assert_eq!(run1_clones[0].updates().len(), 2);
+    assert_eq!(run1_clones[1].updates().len(), 2);
+
+    // Even when a Run 2 tick still holds `tick_view` across `close()` -> immediate `start()`,
+    // draining the old claim picks up Run 3's clones and never wipes them to empty.
+    let held = fixture
+        .shard
+        .tick_view
+        .try_claim()
+        .expect("tick_view is free");
+    fixture.shard.close();
+    let upstream3 = LatticeEdge::new(&fixture.registry, Default::default());
+    fixture.shard.start(Some(&snapshot()), &topo, upstream3);
+    let run3_core0 = fixture.clone_on(0);
+    let run3_core2 = fixture.clone_on(2);
+    fixture.shard.drain_tick_mailboxes(held);
+    {
+        let _hot = HotScope::enter();
+        fixture.shard.update(Some(&snap), &topo);
+    }
+    assert_eq!(run3_core0.updates().len(), 2);
+    assert_eq!(run3_core2.updates().len(), 2);
+}

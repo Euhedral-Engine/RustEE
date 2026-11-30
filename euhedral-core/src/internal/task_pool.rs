@@ -1,4 +1,5 @@
-use euhedral_data_structures::queues::{Consumer, MpmcQueue, Multi, Producer};
+use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
+use euhedral_data_structures::sync::{ClaimCell, ClaimGuard};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, OnceLock};
@@ -33,7 +34,10 @@ impl WorkerSlot {
 struct Shared {
     state: AtomicU64,
     jobs_producer: Producer<Task, Multi>,
-    jobs_consumer: Consumer<Task, Multi>,
+    jobs_consumer: ClaimCell<Consumer<Task, Single>>,
+    /// Dekker hand-off flag set after a producer publishes a task or when a worker contends on
+    /// `jobs_consumer`, and cleared by the claim holder right before polling.
+    needs_poll: AtomicBool,
     workers: Box<[WorkerSlot]>,
     wake_cursor: AtomicUsize,
 }
@@ -41,9 +45,9 @@ struct Shared {
 impl Shared {
     /// Unparks one parked worker, if any, using a round-robin starting offset.
     ///
-    /// Issues a `SeqCst` fence before scanning `parked` flags so that a prior job offer or
-    /// consumer-lock release is ordered before observing `parked`, pairing with the worker's
-    /// `parked.store(true, SeqCst)` + `fence(SeqCst)` + final poll.
+    /// Issues a `SeqCst` fence before scanning `parked` flags so that a prior `needs_poll` store
+    /// or `ClaimCell` release is ordered before observing `parked`, pairing with the worker's
+    /// `parked.store(true, SeqCst)` and Dekker re-check.
     fn wake_one(&self) {
         fence(Ordering::SeqCst);
         let len = self.workers.len();
@@ -92,12 +96,13 @@ impl TaskPool {
     /// A pool of `threads` threads (at least one) named `name`.
     pub(crate) fn new(name: &str, threads: usize) -> Self {
         let count = threads.max(1);
-        let queue = MpmcQueue::with_pool(JOB_CHUNK_SIZE, JOB_POOLED_CHUNKS);
+        let queue = MpscQueue::with_pool(JOB_CHUNK_SIZE, JOB_POOLED_CHUNKS);
         let workers: Box<[WorkerSlot]> = (0..count).map(|_| WorkerSlot::new()).collect();
         let shared = Arc::new(Shared {
             state: AtomicU64::new(0),
             jobs_producer: queue.producer(),
-            jobs_consumer: queue.consumer(),
+            jobs_consumer: ClaimCell::new(queue.consumer()),
+            needs_poll: AtomicBool::new(false),
             workers,
             wake_cursor: AtomicUsize::new(0),
         });
@@ -142,6 +147,7 @@ impl TaskPool {
         }
         let offered = self.shared.jobs_producer.offer(Box::new(task));
         debug_assert!(offered.is_ok(), "an unbounded job queue accepts every task");
+        self.shared.needs_poll.swap(true, Ordering::SeqCst);
         let prev = self.shared.state.fetch_sub(1, Ordering::SeqCst);
         if prev & CLOSED_BIT != 0 && prev & ACTIVE_MASK == 1 {
             // Last in-flight submitter finishing after `shutdown`: wake every worker that may have
@@ -164,6 +170,7 @@ impl TaskPool {
     pub(crate) fn shutdown(&self) {
         let prev = self.shared.state.fetch_or(CLOSED_BIT, Ordering::SeqCst);
         if prev & CLOSED_BIT == 0 {
+            self.shared.needs_poll.swap(true, Ordering::SeqCst);
             self.shared.wake_all();
         }
     }
@@ -181,44 +188,97 @@ fn run_task(task: Task) {
     }
 }
 
+enum PollOutcome {
+    Task(Task),
+    Empty { shutdown_ready: bool },
+}
+
+fn poll_claimed(shared: &Shared, mut guard: ClaimGuard<'_, Consumer<Task, Single>>) -> PollOutcome {
+    shared.needs_poll.swap(false, Ordering::SeqCst);
+    if let Some(task) = guard.poll() {
+        let has_more = !guard.is_empty();
+        if has_more {
+            shared.needs_poll.swap(true, Ordering::SeqCst);
+        }
+        guard.release_seq_cst();
+        if has_more || shared.needs_poll.load(Ordering::SeqCst) {
+            shared.wake_one();
+        }
+        return PollOutcome::Task(task);
+    }
+    let state = shared.state.load(Ordering::SeqCst);
+    let shutdown_ready = state & CLOSED_BIT != 0 && state & ACTIVE_MASK == 0 && guard.is_empty();
+    guard.release_seq_cst();
+    PollOutcome::Empty { shutdown_ready }
+}
+
+fn park_worker(slot: &WorkerSlot) {
+    #[allow(clippy::disallowed_methods, reason = "JAVA-BACKOFF")]
+    thread::park();
+    slot.parked.store(false, Ordering::SeqCst);
+}
+
 fn work(shared: &Shared, index: usize) {
     let slot = &shared.workers[index];
     let _ = slot.thread.set(thread::current());
     loop {
-        if let Some(task) = shared.jobs_consumer.poll() {
-            if !shared.jobs_consumer.is_empty() {
-                shared.wake_one();
+        if let Some(guard) = shared.jobs_consumer.try_claim() {
+            match poll_claimed(shared, guard) {
+                PollOutcome::Task(task) => {
+                    run_task(task);
+                    continue;
+                }
+                PollOutcome::Empty {
+                    shutdown_ready: true,
+                } => {
+                    shared.wake_all();
+                    return;
+                }
+                PollOutcome::Empty {
+                    shutdown_ready: false,
+                } => {}
             }
-            run_task(task);
+            if shared.needs_poll.load(Ordering::SeqCst) {
+                continue;
+            }
+            // Publish intent to park before re-checking `needs_poll` and shutdown state (Dekker
+            // pair with submitters' `needs_poll.swap(true, SeqCst)` + `wake_one()` and
+            // `shutdown()`'s `CLOSED_BIT` + `wake_all()`).
+            slot.parked.store(true, Ordering::SeqCst);
+            let state = shared.state.load(Ordering::SeqCst);
+            if shared.needs_poll.load(Ordering::SeqCst)
+                || (state & CLOSED_BIT != 0 && state & ACTIVE_MASK == 0)
+            {
+                slot.parked.store(false, Ordering::SeqCst);
+                continue;
+            }
+            park_worker(slot);
             continue;
         }
 
-        // Publish our intent to park before the final poll (Dekker pair with submitters'
-        // `fetch_sub(SeqCst)` + `wake_one` and peers' `poll` + `wake_one`).
+        // Another worker holds `jobs_consumer`. Signal `needs_poll` and publish intent to park,
+        // then retry `try_claim()` once. If the retry still fails, the current holder has not yet
+        // run `release_seq_cst()`, so it will observe `needs_poll == true` (or already ran
+        // `poll()` after our signal) and re-poll or chain-wake a parked peer.
+        shared.needs_poll.swap(true, Ordering::SeqCst);
         slot.parked.store(true, Ordering::SeqCst);
-        fence(Ordering::SeqCst);
-
-        if let Some(task) = shared.jobs_consumer.poll() {
-            let stolen_wake = !slot.parked.swap(false, Ordering::SeqCst);
-            if stolen_wake || !shared.jobs_consumer.is_empty() {
-                shared.wake_one();
+        if let Some(guard) = shared.jobs_consumer.try_claim() {
+            slot.parked.store(false, Ordering::SeqCst);
+            match poll_claimed(shared, guard) {
+                PollOutcome::Task(task) => run_task(task),
+                PollOutcome::Empty {
+                    shutdown_ready: true,
+                } => {
+                    shared.wake_all();
+                    return;
+                }
+                PollOutcome::Empty {
+                    shutdown_ready: false,
+                } => {}
             }
-            run_task(task);
             continue;
         }
-
-        let state = shared.state.load(Ordering::SeqCst);
-        if state & CLOSED_BIT != 0 && state & ACTIVE_MASK == 0 && shared.jobs_consumer.is_empty() {
-            slot.parked.store(false, Ordering::Relaxed);
-            // Wake any peer that parked while another worker briefly held the multi-consumer lock
-            // on the last queued task.
-            shared.wake_all();
-            return;
-        }
-
-        #[allow(clippy::disallowed_methods, reason = "JAVA-BACKOFF")]
-        thread::park();
-        slot.parked.store(false, Ordering::SeqCst);
+        park_worker(slot);
     }
 }
 
@@ -492,5 +552,107 @@ mod tests {
             );
         }
         assert_eq!(all.len(), TOTAL);
+    }
+
+    #[test]
+    fn contended_consumer_claim_never_strands_submitted_tasks() {
+        let pool = TaskPool::new("pool-contended", 2);
+        wait_until("both workers parked initially", || {
+            pool.shared
+                .workers
+                .iter()
+                .all(|slot| slot.parked.load(Ordering::Acquire))
+        });
+
+        // Part 1: holder clears `needs_poll`, observes an empty queue, and pauses before
+        // `release_seq_cst()` while a submitter offers a task and wakes a peer. The peer hits a
+        // contended `try_claim()`, sets `needs_poll = true`, and re-parks; releasing the claim
+        // leaves `needs_poll == true` so the holder re-polls instead of parking and stranding it.
+        let mut held = pool
+            .shared
+            .jobs_consumer
+            .try_claim()
+            .expect("jobs_consumer is free while workers are parked");
+        pool.shared.needs_poll.swap(false, Ordering::SeqCst);
+        assert!(held.poll().is_none());
+
+        let (t1_tx, t1_rx) = mpsc::channel();
+        assert!(pool.execute(move || t1_tx.send(1usize).unwrap()).is_ok());
+        wait_until(
+            "woken worker to fail contended try_claim and re-park",
+            || {
+                pool.shared
+                    .workers
+                    .iter()
+                    .all(|slot| slot.parked.load(Ordering::Acquire))
+            },
+        );
+        assert!(
+            t1_rx.try_recv().is_err(),
+            "task cannot be polled while jobs_consumer is held"
+        );
+
+        held.release_seq_cst();
+        assert!(
+            pool.shared.needs_poll.load(Ordering::SeqCst),
+            "Dekker re-check must observe needs_poll == true after release_seq_cst"
+        );
+        let guard = pool
+            .shared
+            .jobs_consumer
+            .try_claim()
+            .expect("jobs_consumer is free after release");
+        let PollOutcome::Task(t1) = poll_claimed(&pool.shared, guard) else {
+            panic!("re-poll must retrieve the task submitted under contention");
+        };
+        t1();
+        assert_eq!(t1_rx.recv_timeout(HANG_GUARD).unwrap(), 1);
+
+        // Part 2: two tasks are submitted while `jobs_consumer` is held and both woken workers
+        // contend and re-park. When `poll_claimed` takes the first task, it sets `needs_poll` and
+        // chain-wakes a parked pool worker, which drains and runs the second task without delay.
+        wait_until("both workers parked before chain-wake test", || {
+            pool.shared
+                .workers
+                .iter()
+                .all(|slot| slot.parked.load(Ordering::Acquire))
+        });
+        let held = pool
+            .shared
+            .jobs_consumer
+            .try_claim()
+            .expect("jobs_consumer is free");
+        let (first_tx, first_rx) = mpsc::channel();
+        let (second_tx, second_rx) = mpsc::channel();
+        assert!(
+            pool.execute(move || first_tx.send(10usize).unwrap())
+                .is_ok()
+        );
+        assert!(
+            pool.execute(move || second_tx.send(20usize).unwrap())
+                .is_ok()
+        );
+        wait_until(
+            "both woken workers to contend on jobs_consumer and re-park",
+            || {
+                pool.shared
+                    .workers
+                    .iter()
+                    .all(|slot| slot.parked.load(Ordering::Acquire))
+            },
+        );
+        assert!(first_rx.try_recv().is_err());
+        assert!(second_rx.try_recv().is_err());
+
+        let PollOutcome::Task(first) = poll_claimed(&pool.shared, held) else {
+            panic!("first task must be polled");
+        };
+        assert_eq!(
+            second_rx.recv_timeout(HANG_GUARD).unwrap(),
+            20,
+            "chain-wake must wake a pool worker to run the queued second task"
+        );
+        first();
+        assert_eq!(first_rx.recv_timeout(HANG_GUARD).unwrap(), 10);
     }
 }
