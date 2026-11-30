@@ -3,6 +3,34 @@
 Changes to the lattice's execution model, newest first. Each entry says what changed, why, how to use it, its exact
 semantics and the tests that pin it.
 
+## Reusable hot-path `collections` and linear-time queue `fill` (`euhedral-data-structures`) (2026-11-30)
+
+**What.** Added `euhedral_data_structures::collections` with three reusable, single-owner, zero-steady-state-allocation structures—`IndexedHeap<K>`, `Slab<T>` paired with intrusive doubly-linked `ListHead` / `ListLink` / `SlotStore`, and `IndexPool`—along with a module README and crate README doctests. Replaced per-chunk `Vec::drain(..count)` in `Core::sp_fill` and `Core::mp_fill` (`euhedral-data-structures/src/queues/core.rs`) with a forward-cursor prefix drain guard (`VecPrefixDrain`) that shifts any unconsumed suffix at most once on return or unwind. Added a Miri shard in `scripts/ci/miri-shards.json` covering `collections::` and the `sp_fill`/`mp_fill`/`VecPrefixDrain` unit tests.
+
+**Why.** Higher crates (`euhedral-io`, `euhedral-graph`, `euhedral-gpu`, `euhedral-memory`) need tombstone-free indexed priority queues, dense slabs with intrusive doubly-linked lists, and fixed-capacity free-index pools on hot paths without duplicating private structures. Separately, `Core::sp_fill` and `Core::mp_fill` previously called `items.drain(..count)` inside the chunk/reservation loop, shifting the unconsumed tail of `items` left on every chunk and on every single-slot resize reservation (`O(n^2)` element moves).
+
+**How to use.**
+- `use euhedral_data_structures::collections::{IndexedHeap, Slab, ListHead, ListLink, SlotStore, IndexPool};`
+- Use `IndexedHeap::with_capacity(n)` for `O(log n)` indexed min-heap operations (`push`, `pop`, `remove`, `update`, `set`) and `IndexedHeap<std::cmp::Reverse<K>>` for max-heap ordering.
+- Use `Slab::with_capacity(n)` with one or more `ListHead`s and node-embedded `ListLink` fields (`push_back`, `push_front`, `pop_front`, `pop_back`, `unlink`, `move_to_back`, `move_to_front`, `append`, `iter`).
+- Use `IndexPool::new(capacity)` for `O(1)` `acquire` / `release` over `0..capacity` with structural double-release protection.
+- `Producer::fill` keeps the exact same signature and behavior for single-producer and multi-producer queues.
+
+**Semantics.**
+- `IndexedHeap<K>` maintains an internal `positions` table keyed by dense `usize` slot index (`usize::MAX` is a reserved sentinel rejected by `push` and `set`). `peek`, `contains`, `get`, `len`, and `is_empty` are `O(1)`; `push`, `pop`, `remove`, `update`, and `set` are `O(log n)`; `clear` is `O(len)`. `push` returns `Err(key)` if the slot is already present; `update` returns `Err(key)` if the slot is absent; `set` upserts and returns `Option<K>`.
+- `Slab<T>` threads its vacant-slot LIFO free list directly inside vacant `Slot<T>` variants (no separate free-list vector). `insert`, `insert_with`, `remove`, `get`, `get_mut`, and `contains` are `O(1)`.
+- `ListHead` and `ListLink` are non-`Copy` and non-`Clone`. `push_back` / `push_front` return `false` without mutating if a slot is absent, already linked, or collides with internal sentinels (`>= usize::MAX - 1`); `unlink` returns `false` without mutating if the list is empty, the slot is unlinked, or its boundary/neighbor pointers disagree with the list.
+- `IndexPool` preallocates `0..capacity` (handed out in ascending order, then reused LIFO) and guards `release` with a 1-bit-per-slot occupancy bitset so out-of-bounds and duplicate releases return `false` without corrupting the free stack.
+- `Core::sp_fill` and `Core::mp_fill` set `items`'s length to `0` inside `VecPrefixDrain`, read each published element once via `ptr::read`, and on drop (normal return or panic unwind) shift any unconsumed suffix `taken..original_len` down to `0..remaining` with a single `ptr::copy` before restoring `items.len`.
+
+**Tests.** Unit tests in `euhedral-data-structures`:
+- `collections::indexed_heap::tests::*` (empty edges, duplicate refusal, up/down `update`/`set`, root/middle/tail `remove`, `Reverse` max-heap, `O(len)` `clear` capacity preservation, deterministic `BTreeMap` model check, sentinel rejection).
+- `collections::slab::tests::*` (empty edges, LIFO slot reuse with stable capacity, panic-safe `insert_with`, `iter`/`iter_mut`/early-dropped `drain` drop counts, `clear`, `reserve`).
+- `collections::intrusive_list::tests::*` (push/pop/unlink/double-ended `iter` over `Slab`, `move_to_back`/`move_to_front` LRU order, structural refusal on double-push/vacant/cross-list boundary unlinks, multi-link nodes and `append` over `Vec`/slice).
+- `collections::index_pool::tests::*` (zero capacity, ascending-then-LIFO order without reallocation, double-release and out-of-bounds refusal, 64/65/128/129 bitset word boundaries and `reset`).
+- `queues::core::tests::*` (`sp_fill` and `mp_fill` multi-chunk batches with drop tracking, bounded partial fills retaining the exact unconsumed suffix, empty and zero-sized types including a `Drop` ZST, and `VecPrefixDrain` mid-fill panic unwind compaction without double-drop).
+- Crate and module README doctests plus `scripts/ci/test_affected.py` verifying the new Miri shard.
+
 ## Miri shards transfer the Cargo registry from `miri-build` and run offline (build) (2026-11-29)
 
 **What.** Both `.github/workflows/ci.yml` and `.gitea/workflows/ci.yml` now pin `CARGO_HOME` to `$HOME/.cargo` after installing the nightly Miri toolchain in `miri-build` and `miri`, pack `$HOME/.cargo/registry/index` (and `$HOME/.cargo/registry/cache` when present) into `miri-build.tar.zst` alongside `target/miri` and `$HOME/.cache/miri`, unpack with `--no-same-owner`, and run every Miri shard's `Miri` step with `CARGO_NET_OFFLINE: "true"`. Updated `scripts/ci/miri_build.py`'s module docstring to match.

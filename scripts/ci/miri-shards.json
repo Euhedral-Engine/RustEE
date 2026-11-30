@@ -24,6 +24,14 @@
   ]
  },
  {
+  "name": "data-structures: collections and queue fill",
+  "crate": "euhedral-data-structures",
+  "seeds": 1,
+  "commands": [
+   "cargo miri test -p euhedral-data-structures --lib -- collections:: queues::core::tests::sp_fill queues::core::tests::mp_fill queues::core::tests::vec_prefix_drain"
+  ]
+ },
+ {
   "name": "hardware-utils: CPU sets",
   "crate": "euhedral-hardware-utils",
   "seeds": 1,

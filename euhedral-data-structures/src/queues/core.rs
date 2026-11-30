@@ -12,6 +12,7 @@ use super::queue::Sink;
 use super::queue_utils::{INCREMENT, MAX_SIZE, RESIZING, SHIFT, round_chunk_size};
 use crate::atomics::CachePadded;
 use std::cell::UnsafeCell;
+use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 /// State only the consumer writes; producers read `head` to learn how much room there is.
@@ -272,8 +273,11 @@ impl<T> Core<T> {
     ///
     /// As for [`sp_offer`](Self::sp_offer).
     pub(crate) unsafe fn sp_fill(&self, items: &mut Vec<T>) -> usize {
-        let mut total = 0;
-        while !items.is_empty() {
+        if items.is_empty() {
+            return 0;
+        }
+        let mut drain = VecPrefixDrain::new(items);
+        while drain.remaining() > 0 {
             let tail = self.tail.load(Ordering::Relaxed);
             let epoch = self.producer.epoch.load(Ordering::Relaxed);
             if epoch <= tail {
@@ -283,17 +287,18 @@ impl<T> Core<T> {
                 continue;
             }
 
-            let count = (((epoch - tail) >> SHIFT) as usize).min(items.len());
+            let count = (((epoch - tail) >> SHIFT) as usize).min(drain.remaining());
             let chunk = unsafe { &*self.producer.tail_chunk.load(Ordering::Relaxed) };
             let mut position = tail;
-            for item in items.drain(..count) {
+            for _ in 0..count {
+                // SAFETY: `count <= drain.remaining()`, so the cursor stays below `original_len`.
+                let item = unsafe { drain.take_next() };
                 unsafe { chunk.slots[self.index(position)].publish(item) };
                 position += INCREMENT;
             }
             self.tail.store(position, Ordering::Release);
-            total += count;
         }
-        total
+        drain.taken()
     }
 
     /// The producer has caught up with `epoch`. Raises it if the consumer freed room, otherwise starts
@@ -344,9 +349,12 @@ impl<T> Core<T> {
     ///
     /// As for [`mp_offer`](Self::mp_offer).
     pub(crate) unsafe fn mp_fill(&self, items: &mut Vec<T>) -> usize {
-        let mut total = 0;
-        while !items.is_empty() {
-            let wanted = (items.len() as u64) << SHIFT;
+        if items.is_empty() {
+            return 0;
+        }
+        let mut drain = VecPrefixDrain::new(items);
+        while drain.remaining() > 0 {
+            let wanted = (drain.remaining().min((u64::MAX >> SHIFT) as usize) as u64) << SHIFT;
             match unsafe { self.mp_reserve(wanted) } {
                 Reservation::Full => break,
                 Reservation::Reserved { chunk, tail, count } => {
@@ -354,15 +362,17 @@ impl<T> Core<T> {
                     // Write through the chunk the reservation came from, not whatever the tail chunk
                     // is by now: another producer may already have moved on to a newer one.
                     let chunk = unsafe { &*chunk };
-                    for (i, item) in items.drain(..count).enumerate() {
+                    for i in 0..count {
+                        // SAFETY: `mp_reserve` never reserves more than `wanted`, so
+                        // `count <= drain.remaining()`.
+                        let item = unsafe { drain.take_next() };
                         let position = tail + (i as u64) * INCREMENT;
                         unsafe { chunk.slots[self.index(position)].publish(item) };
                     }
-                    total += count;
                 }
             }
         }
-        total
+        drain.taken()
     }
 
     /// Claims between one slot and `wanted` counter units of room at the tail, never more than the
@@ -602,6 +612,86 @@ enum Reservation<T> {
     Full,
 }
 
+/// Moves a contiguous prefix out of a `Vec<T>` without shifting on every chunk, compacting any
+/// remaining suffix once on drop.
+///
+/// Clearing `items.len` to `0` at construction guarantees that an unwind never double-drops
+/// elements already moved into the queue (`0..taken`). On drop (normal return or unwind), the
+/// unconsumed suffix `taken..original_len` is shifted down to `0..remaining` in a single
+/// `ptr::copy` and `items.len` is restored to `remaining`.
+struct VecPrefixDrain<'a, T> {
+    items: &'a mut Vec<T>,
+    taken: usize,
+    original_len: usize,
+}
+
+impl<'a, T> VecPrefixDrain<'a, T> {
+    fn new(items: &'a mut Vec<T>) -> Self {
+        let original_len = items.len();
+        // SAFETY: `0 <= items.capacity()`, and setting length to 0 does not drop or invalidate the
+        // `original_len` initialized elements still in `items`'s buffer. `VecPrefixDrain` holds
+        // `&'a mut Vec<T>` exclusively and restores the exact unconsumed suffix in `Drop`.
+        unsafe { items.set_len(0) };
+        Self {
+            items,
+            taken: 0,
+            original_len,
+        }
+    }
+
+    fn remaining(&self) -> usize {
+        self.original_len - self.taken
+    }
+
+    fn taken(&self) -> usize {
+        self.taken
+    }
+
+    /// Moves out the next unconsumed element at `taken` and advances the cursor.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `self.taken < self.original_len`.
+    unsafe fn take_next(&mut self) -> T {
+        debug_assert!(self.taken < self.original_len);
+        let index = self.taken;
+        self.taken = index + 1;
+        // SAFETY:
+        // - `index < self.original_len <= self.items.capacity()`, so `as_ptr().add(index)` is
+        //   within `self.items`'s allocation (or a valid aligned dangling pointer for ZSTs).
+        // - `index..self.original_len` are initialized elements not yet moved out.
+        // - Advancing `self.taken` transfers ownership of `index` to the caller so `Drop` will
+        //   neither copy nor drop it.
+        unsafe { ptr::read(self.items.as_ptr().add(index)) }
+    }
+}
+
+impl<T> Drop for VecPrefixDrain<'_, T> {
+    fn drop(&mut self) {
+        let remaining = self.original_len - self.taken;
+        if remaining > 0 && self.taken > 0 {
+            let base = self.items.as_mut_ptr();
+            // SAFETY:
+            // - `0..self.taken` were moved out via `ptr::read` and are no longer owned by `items`.
+            // - `self.taken..self.original_len` holds `remaining` initialized elements inside
+            //   `self.items`'s allocation (`self.original_len <= self.items.capacity()`).
+            // - `ptr::copy` permits overlapping source (`base + taken`) and destination (`base`)
+            //   and is valid for zero-sized types.
+            unsafe {
+                ptr::copy(base.add(self.taken), base, remaining);
+            }
+        }
+        // SAFETY:
+        // - Indices `0..remaining` now hold the exact `remaining` initialized, unconsumed elements
+        //   (untouched when `self.taken == 0`, or shifted from `self.taken..self.original_len`
+        //   above).
+        // - `remaining <= self.original_len <= self.items.capacity()`.
+        unsafe {
+            self.items.set_len(remaining);
+        }
+    }
+}
+
 /// Publishes the consumer's head when a drain finishes or unwinds.
 struct HeadCommit<'a> {
     cell: &'a AtomicU64,
@@ -628,8 +718,52 @@ impl<T> Drop for Core<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::{Cell, RefCell};
     use std::mem::{align_of, offset_of, size_of};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::rc::Rc;
     use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct DropTracked {
+        id: usize,
+        drops: Rc<RefCell<Vec<usize>>>,
+    }
+
+    impl DropTracked {
+        fn new(id: usize, drops: &Rc<RefCell<Vec<usize>>>) -> Self {
+            Self {
+                id,
+                drops: Rc::clone(drops),
+            }
+        }
+    }
+
+    impl Drop for DropTracked {
+        fn drop(&mut self) {
+            self.drops.borrow_mut().push(self.id);
+        }
+    }
+
+    thread_local! {
+        static ZST_DROPS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    struct ZstTracked;
+
+    impl Drop for ZstTracked {
+        fn drop(&mut self) {
+            ZST_DROPS.with(|count| count.set(count.get() + 1));
+        }
+    }
+
+    fn drain_all_sc<T>(core: &Core<T>) -> Vec<T> {
+        let mut out = Vec::new();
+        while let Some(item) = unsafe { core.sc_poll() } {
+            out.push(item);
+        }
+        out
+    }
 
     #[test]
     fn the_groups_follow_upstreams_order_each_alone_in_its_own_128_byte_block() {
@@ -674,5 +808,182 @@ mod tests {
         let (a, b) = (Arc::as_ptr(&a) as usize, Arc::as_ptr(&b) as usize);
 
         assert!(a.abs_diff(b) >= size_of::<Core<u64>>());
+    }
+
+    #[test]
+    fn sp_fill_moves_multi_chunk_batches_in_order_and_drops_each_item_once() {
+        let drops = Rc::new(RefCell::new(Vec::new()));
+        // Chunk size 4 holds 3 items per chunk (1 spare slot), so 25 items span > 8 chunks.
+        let core = Core::<DropTracked>::new(4, 0);
+        let mut items: Vec<DropTracked> = (0..25).map(|id| DropTracked::new(id, &drops)).collect();
+        let cap = items.capacity();
+
+        // SAFETY: sole producer and consumer in this test.
+        let moved = unsafe { core.sp_fill(&mut items) };
+        assert_eq!(moved, 25);
+        assert!(items.is_empty());
+        assert_eq!(items.capacity(), cap);
+        assert!(drops.borrow().is_empty());
+
+        let taken = drain_all_sc(&core);
+        let ids: Vec<usize> = taken.iter().map(|t| t.id).collect();
+        assert_eq!(ids, (0..25).collect::<Vec<_>>());
+        drop(taken);
+        assert_eq!(*drops.borrow(), (0..25).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn mp_fill_moves_multi_chunk_batches_in_order_and_drops_each_item_once() {
+        let drops = Rc::new(RefCell::new(Vec::new()));
+        let core = Core::<DropTracked>::new(4, 0);
+        let mut items: Vec<DropTracked> = (0..25).map(|id| DropTracked::new(id, &drops)).collect();
+
+        // SAFETY: only `mp_*` producer calls and single-thread consumer in this test.
+        let moved = unsafe { core.mp_fill(&mut items) };
+        assert_eq!(moved, 25);
+        assert!(items.is_empty());
+        assert!(drops.borrow().is_empty());
+
+        let taken = drain_all_sc(&core);
+        let ids: Vec<usize> = taken.iter().map(|t| t.id).collect();
+        assert_eq!(ids, (0..25).collect::<Vec<_>>());
+        drop(taken);
+        assert_eq!(*drops.borrow(), (0..25).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn sp_fill_and_mp_fill_retain_unconsumed_suffix_in_order_on_bounded_partial_fill() {
+        for use_mp in [false, true] {
+            let drops = Rc::new(RefCell::new(Vec::new()));
+            let core = Core::<DropTracked>::bounded(5);
+            let mut items: Vec<DropTracked> =
+                (0..12).map(|id| DropTracked::new(id, &drops)).collect();
+
+            // First fill takes 5, leaving [5..12] in order.
+            let moved = if use_mp {
+                unsafe { core.mp_fill(&mut items) }
+            } else {
+                unsafe { core.sp_fill(&mut items) }
+            };
+            assert_eq!(moved, 5);
+            assert_eq!(
+                items.iter().map(|t| t.id).collect::<Vec<_>>(),
+                (5..12).collect::<Vec<_>>()
+            );
+            assert!(drops.borrow().is_empty());
+
+            // Second fill while full takes 0 and leaves [5..12] untouched.
+            let moved_full = if use_mp {
+                unsafe { core.mp_fill(&mut items) }
+            } else {
+                unsafe { core.sp_fill(&mut items) }
+            };
+            assert_eq!(moved_full, 0);
+            assert_eq!(
+                items.iter().map(|t| t.id).collect::<Vec<_>>(),
+                (5..12).collect::<Vec<_>>()
+            );
+
+            // Drain 3, then fill 3 more, leaving [8..12].
+            let mut popped = Vec::new();
+            for _ in 0..3 {
+                popped.push(unsafe { core.sc_poll() }.unwrap().id);
+            }
+            assert_eq!(popped, vec![0, 1, 2]);
+            let moved_next = if use_mp {
+                unsafe { core.mp_fill(&mut items) }
+            } else {
+                unsafe { core.sp_fill(&mut items) }
+            };
+            assert_eq!(moved_next, 3);
+            assert_eq!(
+                items.iter().map(|t| t.id).collect::<Vec<_>>(),
+                vec![8, 9, 10, 11]
+            );
+
+            // Drop remaining items in vec and remaining items in queue: all 12 drop exactly once.
+            drop(items);
+            drop(core);
+            let mut seen = drops.borrow().clone();
+            seen.sort_unstable();
+            assert_eq!(seen, (0..12).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn sp_fill_and_mp_fill_handle_empty_and_zero_sized_types_including_drop() {
+        assert_eq!(size_of::<ZstTracked>(), 0);
+
+        // Empty Vec (including unallocated).
+        let core_sp = Core::<u32>::new(4, 0);
+        let core_mp = Core::<u32>::new(4, 0);
+        let mut empty = Vec::<u32>::new();
+        assert_eq!(unsafe { core_sp.sp_fill(&mut empty) }, 0);
+        assert_eq!(unsafe { core_mp.mp_fill(&mut empty) }, 0);
+        assert!(empty.is_empty());
+
+        // Unit `()` across multiple chunks and bounded partial fill.
+        let unit_unbounded = Core::<()>::new(4, 0);
+        let mut units = vec![(); 17];
+        assert_eq!(unsafe { unit_unbounded.sp_fill(&mut units) }, 17);
+        assert!(units.is_empty());
+        assert_eq!(drain_all_sc(&unit_unbounded).len(), 17);
+
+        let unit_bounded = Core::<()>::bounded(3);
+        let mut units = vec![(); 8];
+        assert_eq!(unsafe { unit_bounded.mp_fill(&mut units) }, 3);
+        assert_eq!(units.len(), 5);
+        assert_eq!(drain_all_sc(&unit_bounded).len(), 3);
+
+        // Drop-tracking ZST: every element dropped exactly once on partial fill.
+        for use_mp in [false, true] {
+            ZST_DROPS.with(|count| count.set(0));
+            let core = Core::<ZstTracked>::bounded(4);
+            let mut items: Vec<ZstTracked> = (0..10).map(|_| ZstTracked).collect();
+            let moved = if use_mp {
+                unsafe { core.mp_fill(&mut items) }
+            } else {
+                unsafe { core.sp_fill(&mut items) }
+            };
+            assert_eq!(moved, 4);
+            assert_eq!(items.len(), 6);
+            assert_eq!(ZST_DROPS.with(Cell::get), 0);
+            drop(items);
+            assert_eq!(ZST_DROPS.with(Cell::get), 6);
+            drop(core);
+            assert_eq!(ZST_DROPS.with(Cell::get), 10);
+        }
+    }
+
+    #[test]
+    fn vec_prefix_drain_compacts_remaining_suffix_on_panic_unwind_without_double_drop() {
+        let drops = Rc::new(RefCell::new(Vec::new()));
+        let mut items: Vec<DropTracked> = (0..6).map(|id| DropTracked::new(id, &drops)).collect();
+        let mut moved_out = Vec::new();
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let mut drain = VecPrefixDrain::new(&mut items);
+            // Move out the first 2 elements, then unwind before finishing.
+            moved_out.push(unsafe { drain.take_next() });
+            moved_out.push(unsafe { drain.take_next() });
+            panic!("simulated mid-fill unwind");
+        }));
+        assert!(result.is_err());
+
+        // `moved_out` owns [0, 1]; `items` was compacted to [2, 3, 4, 5]; nothing dropped yet.
+        assert_eq!(
+            moved_out.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+        assert_eq!(
+            items.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![2, 3, 4, 5]
+        );
+        assert!(drops.borrow().is_empty());
+
+        drop(moved_out);
+        assert_eq!(*drops.borrow(), vec![0, 1]);
+        drop(items);
+        assert_eq!(*drops.borrow(), vec![0, 1, 2, 3, 4, 5]);
     }
 }

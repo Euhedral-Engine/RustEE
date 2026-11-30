@@ -13,7 +13,7 @@ frames, sources and receivers, ingest sources, edges, the lattice, metrics.
 
 | Layer | Crate | What it gives you | Implementation terms |
 |---|---|---|---|
-| 0 | [`euhedral-data-structures`](euhedral-data-structures/README.md) | Lock-free queues with safe role handles, claim cells, padded atomics, the lifecycle locks that keep locks off the frame path. | [glossary](euhedral-data-structures/GLOSSARY.md) |
+| 0 | [`euhedral-data-structures`](euhedral-data-structures/README.md) | Lock-free queues with safe role handles, plain hot-path collections (`IndexedHeap`, `Slab`, intrusive `ListHead`/`ListLink`, `IndexPool`), claim cells, padded atomics, the lifecycle locks that keep locks off the frame path. | [glossary](euhedral-data-structures/GLOSSARY.md) |
 | 0 | [`euhedral-hashing`](euhedral-hashing/README.md) | xxHash64 hashes for ids, routing keys and fingerprints, equal to the Java port's. | [glossary](euhedral-hashing/GLOSSARY.md) |
 | 1 | [`euhedral-hardware-utils`](euhedral-hardware-utils/README.md) | The machine's topology, CPU sets, thread pinning and a monitor of CPU pressure. | [glossary](euhedral-hardware-utils/GLOSSARY.md) |
 | 2 | [`euhedral-core`](euhedral-core/README.md) | Frames and their lifecycle, sources and receivers, the lattice that runs each frame on one pinned worker, ingest sources, executors, metrics. | [glossary](euhedral-core/GLOSSARY.md) |
