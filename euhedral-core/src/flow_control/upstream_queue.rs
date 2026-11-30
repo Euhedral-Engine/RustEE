@@ -437,12 +437,21 @@ impl UpstreamQueue {
         self.reset_acquire_contention();
     }
 
-    /// Live handles minus those this worker last found without work. Handles the worker has not
-    /// serviced yet count as productive.
+    /// Live handles minus those this worker last found without work, bounded above by
+    /// `cached_up_count`. Handles the worker has not serviced yet count as productive.
+    ///
+    /// Completed handles are compacted lazily when dead entries are below the live handle count;
+    /// subtracting `nonproductive_count` from the total retained entries cancels unswept completed
+    /// unproductive handles so they never mask live productive ones. An unswept completed
+    /// productive handle transiently biases this count upward until [`pull`](Self::pull) or
+    /// [`request`](Self::request) drops it in `O(1)`.
     pub fn productive_handle_count(&mut self) -> u64 {
         self.true_upstream_count();
         self.remove_completed_handles();
-        self.cached_up_count - self.cached_up_count.min(self.nonproductive_count)
+        self.cached_up_count.min(
+            self.retained_handle_count()
+                .saturating_sub(self.nonproductive_count),
+        )
     }
 
     /// Sets how demand is split into buckets. Meant for a drained lattice.
@@ -472,7 +481,11 @@ impl UpstreamQueue {
 
     fn service(&mut self, mut pull: Option<Pull<'_>>, demand: u64) -> u64 {
         self.true_upstream_count();
-        if demand == 0 || self.cached_up_count == 0 {
+        if demand == 0 {
+            return 0;
+        }
+        if self.cached_up_count == 0 {
+            self.remove_completed_handles();
             return 0;
         }
 
@@ -600,15 +613,30 @@ impl UpstreamQueue {
         }
     }
 
-    /// Drops complete handles when the queue holds more entries than there are live handles.
+    fn retained_handle_count(&self) -> u64 {
+        self.handles.size_long()
+            + self.shuffle.len() as u64
+            + u64::from(self.pending_request.is_some())
+    }
+
+    /// Drops completed handles when at least half of the queued entries are dead (or none are
+    /// live), amortizing each sweep to O(1) work per completed handle. Individual completed
+    /// handles are otherwise dropped lazily as [`service`](Self::service) encounters them.
     fn remove_completed_handles(&mut self) {
-        self.flush_shuffle();
         if let Some(entry) = self
             .pending_request
             .take_if(|entry| entry.handle.is_complete())
         {
+            self.pending_stopped = false;
             self.observe_removal(&entry);
         }
+        let surplus = self
+            .retained_handle_count()
+            .saturating_sub(self.cached_up_count);
+        if surplus == 0 || surplus < self.cached_up_count {
+            return;
+        }
+        self.flush_shuffle();
         let held = u64::from(self.pending_request.is_some());
         let mut queued = self.handles.size_long();
         let mut surplus = (queued + held).saturating_sub(self.cached_up_count);

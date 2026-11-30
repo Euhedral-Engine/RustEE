@@ -1,7 +1,36 @@
 use super::{FlowStats, HistogramSnapshot};
 use euhedral_data_structures::sync::LifecycleMutex;
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Weak};
+
+/// Minimum map length before `register` compacts dropped weak sources.
+const MIN_COMPACT_SOURCES: usize = 64;
+
+/// Registered weak sources keyed by thin data pointer address, with registration order preserved
+/// for deterministic snapshots.
+struct Sources {
+    map: HashMap<usize, (u64, Weak<dyn MeterSource>)>,
+    next_sequence: u64,
+    next_compact_len: usize,
+}
+
+impl Default for Sources {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            next_sequence: 0,
+            next_compact_len: MIN_COMPACT_SOURCES,
+        }
+    }
+}
+
+impl Sources {
+    fn compact(&mut self) {
+        self.map.retain(|_, (_, source)| source.strong_count() > 0);
+        self.next_compact_len = self.map.len().saturating_mul(2).max(MIN_COMPACT_SOURCES);
+    }
+}
 
 /// Something whose meters a [`MetricsRegistry`] reads: a fragment or a cache.
 pub(crate) trait MeterSource: Send + Sync {
@@ -24,7 +53,7 @@ pub(crate) trait MeterSource: Send + Sync {
 /// Two registries are equal only if they are the same registry.
 #[derive(Default)]
 pub struct MetricsRegistry {
-    sources: LifecycleMutex<Vec<Weak<dyn MeterSource>>>,
+    sources: LifecycleMutex<Sources>,
 }
 
 impl MetricsRegistry {
@@ -33,22 +62,28 @@ impl MetricsRegistry {
     }
 
     pub(crate) fn register(&self, source: Weak<dyn MeterSource>) {
-        let mut sources = self.lock();
-        sources.retain(|source| source.strong_count() > 0);
-        sources.push(source);
+        let key = source.as_ptr().cast::<()>() as usize;
+        let mut sources = self.sources.lock();
+        if sources.map.len() >= sources.next_compact_len {
+            sources.compact();
+        }
+        let sequence = sources.next_sequence;
+        sources.next_sequence = sequence.wrapping_add(1);
+        sources.map.insert(key, (sequence, source));
     }
 
     /// Removes the source at `address`.
     pub(crate) fn remove(&self, address: *const ()) {
-        self.lock()
-            .retain(|source| source.strong_count() > 0 && source.as_ptr() as *const () != address);
+        self.sources.lock().map.remove(&(address as usize));
     }
 
     /// The live sources registered.
     pub fn len(&self) -> usize {
-        self.lock()
-            .iter()
-            .filter(|source| source.strong_count() > 0)
+        self.sources
+            .lock()
+            .map
+            .values()
+            .filter(|(_, source)| source.strong_count() > 0)
             .count()
     }
 
@@ -58,20 +93,26 @@ impl MetricsRegistry {
 
     /// Every registered fragment's and cache's meters, now.
     pub fn snapshot(&self) -> MetricsSnapshot {
-        let live: Vec<Arc<dyn MeterSource>> = {
-            let mut sources = self.lock();
-            sources.retain(|source| source.strong_count() > 0);
-            sources.iter().filter_map(Weak::upgrade).collect()
+        let mut live: Vec<(u64, Arc<dyn MeterSource>)> = {
+            let mut sources = self.sources.lock();
+            sources.compact();
+            sources
+                .map
+                .values()
+                .filter_map(|(sequence, source)| source.upgrade().map(|live| (*sequence, live)))
+                .collect()
         };
+        live.sort_unstable_by_key(|(sequence, _)| *sequence);
         let mut meters = Vec::with_capacity(live.len() * 4);
-        for source in &live {
+        for (_, source) in &live {
             source.collect(&mut meters);
         }
         MetricsSnapshot { meters }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Weak<dyn MeterSource>>> {
-        self.sources.lock()
+    #[cfg(test)]
+    pub(super) fn entry_count(&self) -> usize {
+        self.sources.lock().map.len()
     }
 }
 
