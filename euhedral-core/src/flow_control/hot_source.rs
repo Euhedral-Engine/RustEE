@@ -118,13 +118,29 @@ impl LatticeHotSource {
     ///
     /// A frame accepted while another thread completes the source may still reach the downstream
     /// being detached.
+    #[inline]
     pub fn accept(&self, frame: Box<dyn Frame>) {
         // SAFETY: `&self` borrows the source.
-        if unsafe { link_in(self.downstream.load(Ordering::Acquire)) }.is_none() {
+        let link = unsafe { link_in(self.downstream.load(Ordering::Acquire)) };
+        if self.before_each.is_none() && self.after_each.is_none() {
+            match link {
+                Some(link) => link.receiver.push(frame),
+                None => {
+                    frame.do_finally_with_error(FrameError::failed("the source has no downstream"))
+                }
+            }
+            return;
+        }
+        self.accept_with_hooks(frame, link);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn accept_with_hooks(&self, frame: Box<dyn Frame>, link: Option<&Link>) {
+        if link.is_none() {
             frame.do_finally_with_error(FrameError::failed("the source has no downstream"));
             return;
         }
-
         if let Some(before_each) = &self.before_each
             && let Err(panic) = panic::catch_unwind(AssertUnwindSafe(|| before_each(&*frame)))
         {

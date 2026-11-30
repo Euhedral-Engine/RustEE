@@ -101,6 +101,7 @@ impl DownstreamSlot {
     }
 
     /// The receiver while the slot is live: installed and not completed.
+    #[inline]
     pub fn receiver(&self) -> Option<&Arc<dyn LatticeReceiver>> {
         if self.live.load(Ordering::Acquire) {
             // SAFETY: `live` was set after the receiver was written, and nothing writes it again.
@@ -129,6 +130,7 @@ impl DownstreamSlot {
         true
     }
 
+    #[inline]
     pub fn is_complete(&self) -> bool {
         self.complete.load(Ordering::Acquire)
     }

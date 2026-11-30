@@ -1,16 +1,19 @@
 /// The high 64 bits of the 128-bit product of `a` and `b`.
 ///
 /// Maps a hash onto `0..n` without division or bias: `unsigned_multiply_high(hash, n)`.
+#[inline]
 pub fn unsigned_multiply_high(a: u64, b: u64) -> u64 {
     ((u128::from(a) * u128::from(b)) >> 64) as u64
 }
 
 /// An exponentially weighted moving average step: moves `current` toward `next` by `alpha`.
+#[inline]
 pub fn ewma(current: f64, next: f64, alpha: f64) -> f64 {
     current * (1.0 - alpha) + next * alpha
 }
 
 /// [`ewma`] on integers, truncating the result toward zero (saturating at the `i64` range).
+#[inline]
 pub fn ewma_i64(current: i64, next: i64, alpha: f64) -> i64 {
     ewma(current as f64, next as f64, alpha) as i64
 }

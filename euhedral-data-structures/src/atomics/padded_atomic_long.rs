@@ -19,74 +19,91 @@ impl PaddedAtomicLong {
 
     // ----- Get -----
 
+    #[inline]
     pub fn get(&self) -> i64 {
         self.value.load(Ordering::SeqCst)
     }
 
+    #[inline]
     pub fn get_acquire(&self) -> i64 {
         self.value.load(Ordering::Acquire)
     }
 
+    #[inline]
     pub fn get_opaque(&self) -> i64 {
         self.value.load(Ordering::Relaxed)
     }
 
+    #[inline]
     pub fn set_opaque(&self, val: i64) {
         self.value.store(val, Ordering::Relaxed);
     }
 
+    #[inline]
     pub fn get_plain(&self) -> i64 {
         self.value.load(Ordering::Relaxed)
     }
 
     // ----- Set -----
 
+    #[inline]
     pub fn set_plain(&self, val: i64) {
         self.value.store(val, Ordering::Relaxed);
     }
 
+    #[inline]
     pub fn get_and_set(&self, val: i64) -> i64 {
         self.value.swap(val, Ordering::SeqCst)
     }
 
+    #[inline]
     pub fn set(&self, val: i64) {
         self.value.store(val, Ordering::SeqCst);
     }
 
+    #[inline]
     pub fn lazy_set(&self, val: i64) {
         self.set_release(val);
     }
 
+    #[inline]
     pub fn set_release(&self, val: i64) {
         self.value.store(val, Ordering::Release);
     }
 
     // ----- RMW -----
 
+    #[inline]
     pub fn get_and_increment(&self) -> i64 {
         self.get_and_add(1)
     }
 
+    #[inline]
     pub fn get_and_decrement(&self) -> i64 {
         self.get_and_add(-1)
     }
 
+    #[inline]
     pub fn increment_and_get(&self) -> i64 {
         self.add_and_get(1)
     }
 
+    #[inline]
     pub fn decrement_and_get(&self) -> i64 {
         self.add_and_get(-1)
     }
 
+    #[inline]
     pub fn get_and_add(&self, val: i64) -> i64 {
         self.value.fetch_add(val, Ordering::SeqCst)
     }
 
+    #[inline]
     pub fn get_and_add_release(&self, val: i64) -> i64 {
         self.value.fetch_add(val, Ordering::Release)
     }
 
+    #[inline]
     pub fn add_and_get(&self, val: i64) -> i64 {
         self.get_and_add(val).wrapping_add(val)
     }

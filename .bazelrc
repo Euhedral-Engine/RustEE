@@ -45,4 +45,8 @@ test:ci --keep_going
 test:ci --test_output=errors
 common:ci --color=no
 
+# Release optimization profile matching Cargo's [profile.release] (opt-level=3, thin LTO).
+build:release --compilation_mode=opt
+build:release --@rules_rust//rust/settings:lto=thin
+
 try-import %workspace%/user.bazelrc

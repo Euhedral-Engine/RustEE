@@ -120,7 +120,17 @@ impl BodyCost {
 
     /// Runs `body`, which is one body's execution, and records its time when the watch times this
     /// one. The time is taken also when `body` panics.
+    #[inline]
     pub(super) fn timed<R>(&mut self, body: impl FnOnce() -> R) -> R {
+        if self.watch.try_skip() {
+            return body();
+        }
+        self.timed_slow(body)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn timed_slow<R>(&mut self, body: impl FnOnce() -> R) -> R {
         struct Stop<'a>(&'a mut BodyCost);
         impl Drop for Stop<'_> {
             fn drop(&mut self) {
@@ -384,6 +394,7 @@ impl DecisionTree {
     }
 
     /// Runs `body`, one frame body's execution, timing a sample of them into the cost estimate.
+    #[inline]
     pub(super) fn timed_body<R>(&mut self, body: impl FnOnce() -> R) -> R {
         self.body_cost.timed(body)
     }

@@ -50,6 +50,7 @@ impl<T> ClaimCell<T> {
 
     /// Claims the state, or returns `None` when another claim (on this thread or another) is held.
     /// Never waits.
+    #[inline]
     pub fn try_claim(&self) -> Option<ClaimGuard<'_, T>> {
         self.claimed
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -61,6 +62,7 @@ impl<T> ClaimCell<T> {
     }
 
     /// Whether a claim is held now; a hint, since it may change before the caller acts on it.
+    #[inline]
     pub fn is_claimed(&self) -> bool {
         self.claimed.load(Ordering::Relaxed)
     }
@@ -124,6 +126,7 @@ impl<T> ClaimGuard<'_, T> {
 impl<T> Deref for ClaimGuard<'_, T> {
     type Target = T;
 
+    #[inline]
     fn deref(&self) -> &T {
         // SAFETY: the guard holds the cell's claim, so it is the only access to the value.
         unsafe { &*self.cell.value.get() }
@@ -131,6 +134,7 @@ impl<T> Deref for ClaimGuard<'_, T> {
 }
 
 impl<T> DerefMut for ClaimGuard<'_, T> {
+    #[inline]
     fn deref_mut(&mut self) -> &mut T {
         // SAFETY: as in `deref`, and `&mut self` makes the borrow exclusive.
         unsafe { &mut *self.cell.value.get() }
@@ -138,6 +142,7 @@ impl<T> DerefMut for ClaimGuard<'_, T> {
 }
 
 impl<T> Drop for ClaimGuard<'_, T> {
+    #[inline]
     fn drop(&mut self) {
         self.cell.claimed.store(false, Ordering::Release);
     }

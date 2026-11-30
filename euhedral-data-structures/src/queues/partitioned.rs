@@ -111,17 +111,20 @@ macro_rules! partitioned_producer {
     ($role:ty, $recv:ty) => {
         impl<T> PartitionedProducer<T, $role> {
             /// Appends `item` to the named partition.
+            #[inline]
             pub fn offer_to(self: $recv, partition: usize, item: T) -> Result<(), T> {
                 self.producers[partition].offer(item)
             }
 
             /// Appends `item` to the partition `seed` maps to: the same seed always picks the same one.
+            #[inline]
             pub fn offer_seeded(self: $recv, seed: u64, item: T) -> Result<(), T> {
                 let partition = unsigned_multiply_high(seed, self.producers.len() as u64) as usize;
                 self.producers[partition].offer(item)
             }
 
             /// Appends `item` to a randomly chosen partition.
+            #[inline]
             pub fn offer(self: $recv, item: T) -> Result<(), T> {
                 let seed = thread_random::next_u64();
                 let partition = unsigned_multiply_high(seed, self.producers.len() as u64) as usize;

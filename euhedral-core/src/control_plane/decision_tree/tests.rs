@@ -620,3 +620,27 @@ fn a_source_that_only_pushes_is_productive_when_it_pushes() {
         );
     }
 }
+
+#[test]
+fn body_cost_timed_skips_between_samples_and_stops_watch_on_panic() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let mut cost = BodyCost::new();
+    let interval = cost.watch.interval().get();
+
+    // First call is sampled and arms the skip countdown for the remaining `interval - 1` calls.
+    assert_eq!(cost.timed(|| 7), 7);
+    for i in 1..interval {
+        assert_eq!(cost.timed(|| i), i);
+    }
+    // Countdown reached zero: the next call is sampled again.
+    assert!(!cost.watch.try_skip());
+
+    // A panic inside a sampled body still runs the drop guard and resets the watch for future
+    // skipped calls instead of leaving the clock running.
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        cost.timed(|| -> () { panic!("body failed") });
+    }));
+    assert!(result.is_err());
+    assert!(cost.watch.try_skip());
+}

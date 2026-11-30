@@ -41,25 +41,30 @@ impl<A: Default> PaddedSlots<A> {
 }
 
 impl<A> PaddedSlots<A> {
+    #[inline]
     pub(crate) fn length(&self) -> usize {
         self.length
     }
 
+    #[inline]
     pub(crate) fn slot(&self, idx: usize) -> &A {
         &self.array[self.physical_idx(idx)]
     }
 
     /// Physical slot of logical element `idx`, ignoring `bounds_check`.
+    #[inline]
     pub(crate) fn logical_to_physical(&self, idx: usize) -> usize {
         (idx + 1) * self.padding + idx
     }
 
+    #[inline]
     pub(crate) fn logical_slots(&self) -> impl Iterator<Item = &A> {
         (0..self.length).map(|idx| &self.array[self.logical_to_physical(idx)])
     }
 
     /// Maps an arbitrary hash or counter onto a physical slot. Power-of-two lengths mask the low bits;
     /// other lengths take `floorMod((int) raw, length)`, truncating to 32 bits first like upstream.
+    #[inline]
     pub(crate) fn physical_idx_for_raw(&self, raw_idx: i64) -> usize {
         assert!(self.length > 0, "cannot map an index onto an empty array");
         let logical = if self.pow2 {
@@ -70,6 +75,7 @@ impl<A> PaddedSlots<A> {
         self.logical_to_physical(logical)
     }
 
+    #[inline]
     fn physical_idx(&self, idx: usize) -> usize {
         if !self.bounds_check {
             return idx;

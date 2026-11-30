@@ -70,6 +70,7 @@ pub fn hash_f64s_with_seed(data: &[f64], seed: u64) -> u64 {
 }
 
 /// Like [`mix`], but never returns `0` so the result can be used where zero means "unset".
+#[inline]
 pub fn mix_with_zero_check(hash: u64) -> u64 {
     match mix(hash) {
         0 => BASE_SEED,
@@ -77,6 +78,7 @@ pub fn mix_with_zero_check(hash: u64) -> u64 {
     }
 }
 
+#[inline]
 pub fn mix(hash: u64) -> u64 {
     primitives::mix(hash)
 }

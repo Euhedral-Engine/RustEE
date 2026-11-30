@@ -30,26 +30,32 @@ impl PaddedLongAdder {
     }
 
     /// Adds to a randomly chosen slot.
+    #[inline]
     pub fn increment(&self) {
         self.add(1);
     }
 
+    #[inline]
     pub fn increment_at(&self, idx: usize) {
         self.add_at(idx, 1);
     }
 
+    #[inline]
     pub fn decrement(&self) {
         self.add(-1);
     }
 
+    #[inline]
     pub fn decrement_at(&self, idx: usize) {
         self.add_at(idx, -1);
     }
 
+    #[inline]
     pub fn add(&self, value: i64) {
         self.random_slot().fetch_add(value, Ordering::Release);
     }
 
+    #[inline]
     pub fn add_at(&self, idx: usize, value: i64) {
         self.array.get_and_add_release(idx, value);
     }

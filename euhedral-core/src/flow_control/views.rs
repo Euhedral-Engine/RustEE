@@ -22,6 +22,7 @@ use euhedral_data_structures::sync::{HotScope, LifecycleMutex};
 use std::any::Any;
 use std::cell::RefCell;
 use std::marker::PhantomData;
+use std::mem::MaybeUninit;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering, fence};
 use std::sync::{Arc, Weak};
@@ -85,6 +86,8 @@ struct Reader {
     id: u64,
     light: bool,
     mailbox: Producer<Update, Multi>,
+    /// Set by the writer after offering an update so readers skip draining an empty mailbox.
+    dirty: Arc<AtomicBool>,
     /// Set by the writer when it drops a light reader whose mailbox backed up; the reader registers again at its next
     /// read.
     evicted: Arc<AtomicBool>,
@@ -144,6 +147,7 @@ impl Store {
                 epoch,
                 slot: Self::slot(&value, reader.light),
             });
+            reader.dirty.store(true, Ordering::Release);
         }
         if evicted {
             self.readers
@@ -226,6 +230,8 @@ struct ThreadView {
 struct ViewState {
     values: RefCell<Vec<Entry>>,
     mailbox: RefCell<Consumer<Update, Single>>,
+    /// Set by the writer after offering to `mailbox`; cleared when `drain_slow` drains it.
+    dirty: Arc<AtomicBool>,
     /// Whether the writer dropped this (light) reader for a mailbox that backed up.
     evicted: Arc<AtomicBool>,
 }
@@ -265,6 +271,7 @@ thread_local! {
 struct ReaderContext;
 
 impl ReaderContext {
+    #[inline]
     fn enter() -> Self {
         let _ = READER_DEPTH.try_with(|depth| depth.set(depth.get() + 1));
         Self
@@ -272,15 +279,27 @@ impl ReaderContext {
 }
 
 impl Drop for ReaderContext {
+    #[inline]
     fn drop(&mut self) {
         let _ = READER_DEPTH.try_with(|depth| depth.set(depth.get() - 1));
     }
 }
 
 impl ViewState {
-    /// Applies what the mailbox holds. Does nothing when a read of this view is in progress further up the stack,
-    /// which keeps a reference it handed out valid.
+    /// Applies what the mailbox holds. Does nothing when no update was offered since the last
+    /// drain, or when a read of this view is in progress further up the stack, which keeps a
+    /// reference it handed out valid.
+    #[inline]
     fn drain(&self) {
+        if !self.dirty.load(Ordering::Acquire) {
+            return;
+        }
+        self.drain_slow();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drain_slow(&self) {
         let mut replaced = Vec::new();
         {
             let Ok(mut values) = self.values.try_borrow_mut() else {
@@ -289,6 +308,9 @@ impl ViewState {
             let Ok(mut mailbox) = self.mailbox.try_borrow_mut() else {
                 return;
             };
+            // Clear `dirty` only once we hold exclusive access to `values` and `mailbox`. Any
+            // offer published after this swap sets `dirty` back to true for the next drain.
+            self.dirty.swap(false, Ordering::SeqCst);
             while let Some(update) = mailbox.poll() {
                 if values.len() <= update.cell {
                     values.resize(update.cell + 1, Entry::EMPTY);
@@ -300,10 +322,13 @@ impl ViewState {
                 replaced.push(std::mem::replace(&mut values[update.cell], entry).slot);
             }
         }
-        // The replaced values drop with no borrow held: the last holder of a generation ends it, and that may read
-        // this view again. It does so as a reader: whatever that release runs must not wait here.
-        let _reader = ReaderContext::enter();
-        drop(replaced);
+        if !replaced.is_empty() {
+            // The replaced values drop with no borrow held: the last holder of a generation ends
+            // it, and that may read this view again. It does so as a reader: whatever that release
+            // runs must not wait here.
+            let _reader = ReaderContext::enter();
+            drop(replaced);
+        }
     }
 }
 
@@ -385,6 +410,7 @@ impl UpstreamRegistry {
             }
             let _cold = HotScope::leave();
             let queue = MpscQueue::new(64);
+            let dirty = Arc::new(AtomicBool::new(false));
             let evicted = Arc::new(AtomicBool::new(false));
             let mut store = self.views().store.lock();
             let reader_id = store.next_reader;
@@ -394,6 +420,7 @@ impl UpstreamRegistry {
                 id: reader_id,
                 light,
                 mailbox: queue.producer(),
+                dirty: dirty.clone(),
                 evicted: evicted.clone(),
             });
             drop(store);
@@ -405,6 +432,7 @@ impl UpstreamRegistry {
                 view: Rc::new(ViewState {
                     values: RefCell::new(slots),
                     mailbox: RefCell::new(queue.consumer()),
+                    dirty,
                     evicted,
                 }),
             });
@@ -448,6 +476,7 @@ impl UpstreamRegistry {
     }
 
     /// The calling thread's view and whether it is a light one, if it is a reader of this registry.
+    #[inline]
     fn local_view_kind(&self) -> Option<(Rc<ViewState>, bool)> {
         THREAD_VIEWS
             .try_with(|views| {
@@ -467,6 +496,7 @@ impl UpstreamRegistry {
 
     /// Runs `f` with the calling thread's view of the cells. A thread that is not yet a reader becomes a light one
     /// first (its first read takes the lock once to register; every later read is lock-free).
+    #[inline]
     pub fn with_view<R>(self: &Arc<Self>, f: impl FnOnce(&View<'_>) -> R) -> R {
         let local = match self.local_view_kind() {
             Some((state, true)) if state.evicted.load(Ordering::Acquire) => {
@@ -537,35 +567,58 @@ enum Source<'a> {
 const HELD_INLINE: usize = 8;
 
 struct Held {
-    inline: [Option<(usize, Value)>; HELD_INLINE],
+    /// Initialized in `0..used`; uninitialized in `used..HELD_INLINE`.
+    inline: [MaybeUninit<(usize, Value)>; HELD_INLINE],
     used: usize,
     spill: Vec<(usize, Value)>,
 }
 
 impl Held {
+    #[inline]
     fn new() -> Self {
         Self {
-            inline: [const { None }; HELD_INLINE],
+            inline: [const { MaybeUninit::uninit() }; HELD_INLINE],
             used: 0,
             spill: Vec::new(),
         }
     }
 
+    #[inline]
     fn find(&self, id: usize) -> Option<*const (dyn Any + Send + Sync)> {
-        self.inline[..self.used]
-            .iter()
-            .flatten()
-            .chain(self.spill.iter())
-            .find(|(held, _)| *held == id)
-            .map(|(_, value)| Arc::as_ptr(value))
+        for slot in &self.inline[..self.used] {
+            // SAFETY: `0..self.used` are initialized by `push` and dropped only in `Drop`.
+            let (held, value) = unsafe { slot.assume_init_ref() };
+            if *held == id {
+                return Some(Arc::as_ptr(value));
+            }
+        }
+        if !self.spill.is_empty() {
+            return self
+                .spill
+                .iter()
+                .find(|(held, _)| *held == id)
+                .map(|(_, value)| Arc::as_ptr(value));
+        }
+        None
     }
 
+    #[inline]
     fn push(&mut self, id: usize, value: Value) {
         if self.used < HELD_INLINE {
-            self.inline[self.used] = Some((id, value));
+            self.inline[self.used].write((id, value));
             self.used += 1;
         } else {
             self.spill.push((id, value));
+        }
+    }
+}
+
+impl Drop for Held {
+    #[inline]
+    fn drop(&mut self) {
+        for slot in &mut self.inline[..self.used] {
+            // SAFETY: `0..self.used` are initialized and dropped once here.
+            unsafe { slot.assume_init_drop() };
         }
     }
 }
@@ -594,6 +647,7 @@ impl View<'_> {
     /// lock instead: the id was freed and given to this cell after the view's last drain (a read in progress does not
     /// drain, and the view still holds the dead cell's value), or the writer dropped this light reader for a mailbox
     /// that backed up and skipped the offer that this read needs.
+    #[inline]
     pub fn get<T: Send + Sync + 'static>(&self, cell: &Cell<T>) -> Option<&T> {
         match &self.source {
             Source::Full(entries) => match entries.get(cell.id) {
@@ -665,7 +719,7 @@ impl View<'_> {
             // A failed upgrade is a relaxed load of a count that reached zero. The thread that dropped the last
             // reference queued the replacement before it did; this fence makes that offer visible to the drain.
             fence(Ordering::Acquire);
-            state.drain();
+            state.drain_slow();
             let newer = state.values.borrow().get(cell.id).cloned();
             match newer {
                 Some(Entry {
@@ -950,7 +1004,11 @@ mod tests {
         registry.with_view(|view| {
             let held = view.get(&cell).unwrap();
             registry.set_cell(&cell, Some(Arc::new(2)));
-            // A nested read does not drain: `held` stays what it was.
+            // A nested read does not drain: `held` stays what it was and `dirty` stays set.
+            assert_eq!(
+                registry.with_view(|inner| inner.get(&cell).copied()),
+                Some(1)
+            );
             assert_eq!(
                 registry.with_view(|inner| inner.get(&cell).copied()),
                 Some(1)
@@ -958,6 +1016,39 @@ mod tests {
             assert_eq!(*held, 1);
         });
         assert_eq!(registry.with_view(|v| v.get(&cell).copied()), Some(2));
+        // A clean read leaves the view drained; a later write wakes it again.
+        assert_eq!(registry.with_view(|v| v.get(&cell).copied()), Some(2));
+        registry.set_cell(&cell, Some(Arc::new(3)));
+        assert_eq!(registry.with_view(|v| v.get(&cell).copied()), Some(3));
+        registry.remove_reader();
+    }
+
+    #[test]
+    fn a_light_reader_handles_more_than_inline_held_cells_and_drops_them() {
+        let registry = registry();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let count = HELD_INLINE + 4;
+        let cells: Vec<_> = (0..count)
+            .map(|i| {
+                let cell = registry.cell::<Counted>();
+                registry.set_cell(&cell, Some(Arc::new(Counted(i as u64, drops.clone()))));
+                cell
+            })
+            .collect();
+        registry.with_view(|view| {
+            for (i, cell) in cells.iter().enumerate() {
+                assert_eq!(view.get(cell).map(|c| c.0), Some(i as u64));
+            }
+            // Re-reading already-held cells hits both inline and spilled entries.
+            for (i, cell) in cells.iter().enumerate() {
+                assert_eq!(view.get(cell).map(|c| c.0), Some(i as u64));
+            }
+            for cell in &cells {
+                registry.set_cell(cell, None);
+            }
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+        });
+        assert_eq!(drops.load(Ordering::SeqCst), count);
         registry.remove_reader();
     }
 
