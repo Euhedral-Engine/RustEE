@@ -20,9 +20,9 @@ use euhedral_gpu::{
     POISONED_STATUS, SharedLanes, StreamOptions, open_shared_lanes,
 };
 use euhedral_graph::{
-    Completions, ControlError, DEFAULT_RETRY_BACKSTOP, EdgeKind, GraphRuntime, LaneControl, LaneId,
-    QuantumOutcome, RetireCell, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageSpec,
-    Submitted,
+    Completions, ControlError, DEFAULT_RETRY_BACKSTOP, DeviceQueue, EdgeKind, GraphRuntime,
+    LaneControl, LaneId, Marker, QuantumOutcome, RetireCell, Stage, StageCx, StageError,
+    StageGraph, StageGraphSpec, StageSpec, Submitted,
 };
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -724,4 +724,251 @@ fn the_raw_stream_of_a_lane_is_lent_inside_a_submission_and_only_after_its_marke
         Ok(())
     })
     .unwrap();
+}
+
+/// When the marker ring is full, `submit_marked_after` refuses with `Err(Busy)` before enqueuing any wait and without
+/// calling `f`.
+#[test]
+fn submit_marked_after_full_ring_enqueues_no_wait_and_skips_work() {
+    let gpu = gpu();
+    let lanes = open_with(&gpu, 2, 1);
+    let lane_a = lanes.pool.lane(LaneId(0)).clone();
+    let lane_b = lanes.pool.lane(LaneId(1)).clone();
+
+    let (_, m_a) = lane_a.submit_marked(|_| Ok(())).unwrap();
+    // Fill lane B's single marker slot.
+    lane_b.submit_marked(|_| Ok(())).unwrap();
+
+    let ran = AtomicUsize::new(0);
+    let refused = lane_b.submit_marked_after(&[m_a], |_| {
+        ran.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    });
+    assert!(matches!(refused, Err(GpuError::Busy)));
+    assert_eq!(ran.load(Ordering::SeqCst), 0, "work must not run on Busy");
+
+    gpu.run_until_idle();
+    assert!(
+        !gpu.log()
+            .iter()
+            .any(|op| matches!(op, FakeOp::Await { .. })),
+        "no wait may be enqueued when marker claim is refused: {:?}",
+        gpu.log()
+    );
+}
+
+/// `submit_marked_after` enqueues cross-lane waits before `f`'s operations and records its marker after `f`'s
+/// operations, ordering `f`'s work behind all awaited markers while skipping same-lane and already-completed markers.
+#[test]
+fn submit_marked_after_orders_waits_before_work_and_marker_after_work() {
+    let gpu = gpu();
+    let k = kernel(&gpu);
+    let word_at = gpu.alloc(4);
+    let lanes = open_with(&gpu, 3, 4);
+    let lane_a = lanes.pool.lane(LaneId(0)).clone();
+    let lane_b = lanes.pool.lane(LaneId(1)).clone();
+    let lane_c = lanes.pool.lane(LaneId(2)).clone();
+
+    // An already-completed marker on lane A and a same-lane marker on lane C should add no device wait.
+    let (_, done_a) = lane_a.submit_marked(|_| Ok(())).unwrap();
+    let (_, same_c) = lane_c.submit_marked(|_| Ok(())).unwrap();
+    gpu.run_until_idle();
+
+    let (_, m1) = lane_a
+        .submit_marked(|q| {
+            // SAFETY: live fake allocation.
+            unsafe { q.launch(&k, Launch::linear(1, 1), &Args::new().device(word_at)) }
+        })
+        .unwrap();
+    let (_, m2) = lane_b
+        .submit_marked(|q| {
+            // SAFETY: live fake allocation.
+            unsafe { q.launch(&k, Launch::linear(1, 1), &Args::new().device(word_at)) }
+        })
+        .unwrap();
+
+    let (ret, m_c) = lane_c
+        .submit_marked_after(&[done_a, same_c, m1, m2], |q| {
+            // SAFETY: live fake allocation.
+            unsafe { q.launch(&k, Launch::linear(1, 1), &Args::new().device(word_at)) }?;
+            Ok(42u32)
+        })
+        .unwrap();
+    assert_eq!(ret, 42);
+
+    // Step through until idle and inspect lane C's operations after its initial mark.
+    gpu.run_until_idle();
+    assert!(lanes.queues.reached(m_c));
+    assert_eq!(word(&gpu, word_at), 3);
+
+    let log = gpu.log();
+    let pos_m1 = log
+        .iter()
+        .position(|op| {
+            *op == FakeOp::Mark {
+                lane: 0,
+                value: m1.value,
+            }
+        })
+        .expect("m1 recorded");
+    let pos_m2 = log
+        .iter()
+        .position(|op| {
+            *op == FakeOp::Mark {
+                lane: 1,
+                value: m2.value,
+            }
+        })
+        .expect("m2 recorded");
+    let pos_await1 = log
+        .iter()
+        .position(|op| {
+            *op == FakeOp::Await {
+                lane: 2,
+                value: m1.value,
+            }
+        })
+        .expect("lane C awaited m1");
+    let pos_await2 = log
+        .iter()
+        .position(|op| {
+            *op == FakeOp::Await {
+                lane: 2,
+                value: m2.value,
+            }
+        })
+        .expect("lane C awaited m2");
+    let pos_launch_c = log
+        .iter()
+        .position(|op| {
+            matches!(
+                op,
+                FakeOp::Launch {
+                    lane: 2,
+                    kernel,
+                    ..
+                } if kernel == "add1"
+            )
+        })
+        .expect("lane C launched");
+    let pos_mark_c = log
+        .iter()
+        .position(|op| {
+            *op == FakeOp::Mark {
+                lane: 2,
+                value: m_c.value,
+            }
+        })
+        .expect("lane C marked");
+
+    assert!(pos_m1 < pos_await1, "await m1 ran after m1 completed");
+    assert!(pos_m2 < pos_await2, "await m2 ran after m2 completed");
+    assert!(
+        pos_await1 < pos_launch_c && pos_await2 < pos_launch_c,
+        "waits ran before lane C's work"
+    );
+    assert!(
+        pos_launch_c < pos_mark_c,
+        "lane C's marker ran after its work"
+    );
+    // Only the two pending cross-lane markers produced device waits (done_a and same_c were skipped).
+    let awaits_on_c = log
+        .iter()
+        .filter(|op| matches!(op, FakeOp::Await { lane: 2, .. }))
+        .count();
+    assert_eq!(awaits_on_c, 2);
+}
+
+/// `submit_marked_after` with an empty wait slice behaves identically to `submit_marked`.
+#[test]
+fn submit_marked_after_empty_waits_matches_submit_marked() {
+    let gpu = gpu();
+    let k = kernel(&gpu);
+    let word_at = gpu.alloc(4);
+    let lanes = open_with(&gpu, 1, 2);
+    let lane = lanes.pool.lane(LaneId(0)).clone();
+
+    let (v1, m1) = lane
+        .submit_marked_after(&[], |q| {
+            // SAFETY: live fake allocation.
+            unsafe { q.launch(&k, Launch::linear(1, 1), &Args::new().device(word_at)) }?;
+            Ok(7u32)
+        })
+        .unwrap();
+    assert_eq!(v1, 7);
+    assert_eq!(m1.value, 1);
+    gpu.run_until_idle();
+    assert!(lanes.queues.reached(m1));
+    assert_eq!(word(&gpu, word_at), 1);
+    assert!(
+        !gpu.log()
+            .iter()
+            .any(|op| matches!(op, FakeOp::Await { .. })),
+        "no wait enqueued for empty waits"
+    );
+}
+
+/// An error from `f` inside `submit_marked_after` gives up the claimed marker cleanly without leaking a slot.
+#[test]
+fn submit_marked_after_error_from_closure_releases_marker_slot() {
+    let gpu = gpu();
+    let lanes = open_with(&gpu, 2, 1);
+    let lane_a = lanes.pool.lane(LaneId(0)).clone();
+    let lane_b = lanes.pool.lane(LaneId(1)).clone();
+
+    let (_, m_a) = lane_a.submit_marked(|_| Ok(())).unwrap();
+    for _ in 0..3 {
+        let failed: Result<((), _), _> =
+            lane_b.submit_marked_after(&[m_a], |_| Err(GpuError::Invalid("rejected".into())));
+        assert!(matches!(failed, Err(GpuError::Invalid(_))));
+    }
+    // The single slot on lane B is still available.
+    let (_, m_b) = lane_b.submit_marked_after(&[m_a], |_| Ok(())).unwrap();
+    gpu.run_until_idle();
+    assert!(lanes.queues.reached(m_b));
+}
+
+/// A foreign-pool or never-made marker anywhere in `waits` is rejected before claiming a slot or enqueuing any wait,
+/// leaving zero partial waits and never calling `f`.
+#[test]
+fn submit_marked_after_rejects_invalid_or_foreign_wait_with_zero_partial_waits() {
+    let gpu = gpu();
+    let lanes_a = open_with(&gpu, 2, 1);
+    let lanes_b = open_with(&gpu, 1, 1);
+    let lane0 = lanes_a.pool.lane(LaneId(0)).clone();
+    let lane1 = lanes_a.pool.lane(LaneId(1)).clone();
+    let foreign_lane = lanes_b.pool.lane(LaneId(0)).clone();
+
+    let (_, valid_m) = lane0.submit_marked(|_| Ok(())).unwrap();
+    let (_, foreign_m) = foreign_lane.submit_marked(|_| Ok(())).unwrap();
+
+    // Valid marker first, foreign marker second: must reject up front with zero waits enqueued.
+    let ran = AtomicUsize::new(0);
+    let err = lane1.submit_marked_after(&[valid_m, foreign_m], |_| {
+        ran.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    });
+    assert!(matches!(err, Err(GpuError::Invalid(_))), "{err:?}");
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
+
+    // Valid marker first, never-made marker on same lane second: must also reject with zero waits.
+    let never_made = Marker::new(lane1.id(), lane1.lane(), 99);
+    let err = lane1.submit_marked_after(&[valid_m, never_made], |_| {
+        ran.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    });
+    assert!(matches!(err, Err(GpuError::Invalid(_))), "{err:?}");
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
+
+    // Neither rejection leaked lane 1's single marker slot.
+    let (_, ok_m) = lane1.submit_marked(|_| Ok(())).unwrap();
+    gpu.run_until_idle();
+    assert!(lanes_a.queues.reached(ok_m));
+    assert!(
+        !gpu.log()
+            .iter()
+            .any(|op| matches!(op, FakeOp::Await { .. })),
+        "no partial wait may be enqueued when waits contains an invalid marker: {:?}",
+        gpu.log()
+    );
 }

@@ -55,7 +55,7 @@ Asynchronous, backend-neutral GPU access for the RustEE control plane. A lattice
     kernel or a copy can touch any device-visible memory.
 - **Shared lanes: any worker submits.** A stage of a stage graph submits to the lane it was given, from whichever worker
   runs it, as in Java, where a stage calls `stream.submit` directly. `Stream::shared()` is the lane's shared handle
-  (`Lane`: `CudaQueue`, `FakeQueue`): the queue side above, and `submit`, `submit_marked` and `mark` through `&self`, plus
+  (`Lane`: `CudaQueue`, `FakeQueue`): the queue side above, and `submit`, `submit_marked`, `submit_marked_after` and `mark` through `&self`, plus
   `LaneControl` (`await_marker`, `notify_retired`, `confirm_retired`), which is what a stage graph uses to join and retire
   lanes. `open_shared_lanes` opens a device's lanes as a `LanePool` typed over the lane, which a `StageGraph<Q, L>` takes
   as its runtime's lanes, so a stage reaches its lane with `cx.lane_handle()` and returns the marker of its work in
@@ -63,8 +63,11 @@ Asynchronous, backend-neutral GPU access for the RustEE control plane. A lattice
   - **Submit** is the driver's: it serializes the launches it gets on one stream, and a submission's operations are
     contiguous in one call's driver calls (another worker's may come between two calls). Nothing is locked.
   - **Mark** records after all the work submitted so far, which may include another worker's: that only over-waits.
-    `submit_marked` claims the marker's number before the work and records it after (Java opens the marker before the
-    stage submits), so a full ring (`Err(Busy)`) is learned before any work is in and a retried stage submitted nothing.
+    `submit_marked` and `submit_marked_after` claim the marker's number before the work and record it after (Java opens
+    the marker before the stage submits), so a full ring (`Err(Busy)`) is learned before any work is in and a retried
+    stage submitted nothing. `submit_marked_after(waits, f)` validates all `waits` up front, claims the marker first,
+    and enqueues the waits only after the claim succeeds, so an `Err(Invalid)` or `Err(Busy)` leaves zero waits on the
+    lane.
     The numbers are handed out by compare-and-set, and the scan that finds markers complete walks them in order and stops
     at a number whose record is not stored yet, so a slot that still holds an older record is never mistaken for the new
     marker (`src/ring.rs`; its loom models check the claim and the scan). A claim whose work failed is given up as a hole

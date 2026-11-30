@@ -217,13 +217,21 @@ impl Lane for CudaQueue {
         result
     }
 
-    fn submit_marked<R>(
+    fn submit_marked_after<R>(
         &self,
+        waits: &[Marker],
         f: impl FnOnce(&mut CudaLaneEnqueue<'_>) -> Result<R, GpuError>,
     ) -> Result<(R, Marker), GpuError> {
-        // The refusal comes here, before the work: the claim is made first.
-        let claim = self.reserve()?;
+        self.gpu.poison.check()?;
+        for &marker in waits {
+            self.validate_wait(marker)?;
+        }
         let _c = self.gpu.device().enter().map_err(from_cuda)?;
+        // The refusal comes here, before any wait or work: the claim is made first.
+        let claim = self.reserve()?;
+        for &marker in waits {
+            self.await_now(self.raw, marker)?;
+        }
         let fork = LaneFork::new(self);
         let result = f(&mut CudaLaneEnqueue {
             queue: self,
