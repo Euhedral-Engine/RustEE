@@ -20,13 +20,13 @@ so it needs no thread of its own. It does not re-export `euhedral-core`: import 
 
 | Module | Main types |
 |---|---|
-| [`completions`](src/completions.rs) | `Completions`, a `LatticeSource` of continuation frames behind completions: markers, timers, `Ready` tokens and `Pending` operations. |
+| [`completions`](src/completions.rs) | `Completions`, a `LatticeSource` of continuation frames behind completions: markers, timers (`TimerHandle`), `Ready` tokens and `Pending` operations. |
 | [`sequencer`](src/sequencer.rs) | `Sequencer`, `Entry`, `Progress`, `Ticket` and `Slot`: execute in any order, conclude in offer order (Java's order queue and work-in-progress drain; any thread offers, no lock, no refusal). |
 | [`lake`](src/lake.rs) | `Lake`, `UnitGuard` and `LakeClosed`: the pool of ready work of one kind, as several ingest sinks that attach to the lattice for a busy period; offering reads the attached set with no lock. A `FrameSink`. |
 | [`lanes`](src/lanes.rs) | `LanePool`, `LanePoolBuilder`, `LaneId`, `Marker` and the trait `DeviceQueue`: device timelines that are queried, never waited on. |
 | [`lane_source`](src/lane_source/mod.rs) | `LaneSource`, a `LatticeSource` per device lane; the traits it drives (`LaneSubmit`, `LaneState`, `LaneWork` with `Outcome` and `LaneCx`); `LaneIntakes`, `LaneInputs`, `Deliver` and `GroupId` for delivery; `LaneMetrics`. |
 | [`stage_graph`](src/stage_graph.rs) | `StageGraph` and its spec (`StageGraphSpec`, `StageSpec`, `StageId`, `EdgeKind`), the `Stage` trait with `StageCx`, `Submitted` and `StageError`, `QuantumOutcome`, `ExternalEdge`, `QuantumRef`, `GraphRuntime`, `RetryCounts`, `GraphError`, `StartError` and `DEFAULT_RETRY_BACKSTOP`. |
-| [`testing`](src/testing.rs) | `FakeDevice`, an in-order fake `DeviceQueue` (on the wall clock, or on a `StepClock` the test sets), `FakeLanes`, a stepped fake `LaneSubmit`, and `StageHarness`, which calls a custom `Stage`'s `run`, `pass_gate` and `abandoned` directly, with no graph. Feature `testing`. |
+| [`testing`](src/testing.rs) | `FakeDevice`, an in-order fake `DeviceQueue` (on the wall clock, or on a `StepClock` the test sets; `Completions::with_step_clock` also reads a `StepClock`), `FakeLanes`, a stepped fake `LaneSubmit`, and `StageHarness`, which calls a custom `Stage`'s `run`, `pass_gate` and `abandoned` directly, with no graph. Feature `testing`. |
 | crate root | Every type above, re-exported; `ThreadUsage` (the calling thread's CPU time and involuntary context switches, to tell a preempted callback from a slow one; measured on Linux and Android). |
 
 ## Key concepts
@@ -62,7 +62,7 @@ keeps its generation lists in `LifecycleMutex`es, which start, stop and rebalanc
 A `Completions` holds frames to emit once something completes:
 
 - `after_marker(marker, frame)`: a device lane reached a value;
-- `at(deadline, frame)`: a timer, which is just a deadline token;
+- `at(deadline, frame)`: a timer, which is just a deadline token; returns a `TimerHandle` whose lock-free `cancel()` removes the timer from the timer heap on the next poll without waiting for its deadline (dropping the handle without calling `cancel()` leaves the timer armed);
 - `after(ready, frame)`: a `Ready` token (`is_ready`, one cheap query) said so;
 - `register(pending)`: a `Pending` operation is polled until it yields its continuation frame, for
   a completion that carries a result.
@@ -91,7 +91,7 @@ none, for a program with no device open (or between closing one and opening the 
 deadlines and registers its own pending work. On it `at`, `after`, `register` and `after_retired` work as on any other;
 `after_marker` has no lane to read and refuses its frame like a refused marker not reached: the frame is leaked and
 counted in `leaked_unreached` (the lane the marker names may still use what it holds), not counted by `pending`, and
-debug builds panic. A timer is never emitted before its deadline and goes out in the first reap at or after it; timers
+debug builds panic. `Completions::now()` reads the source's clock (the wall clock by default, or the `StepClock` given to `Completions::with_step_clock` under feature `testing` for deterministic timer tests with no wall-clock waits). A timer is never emitted before its deadline and goes out in the first reap at or after it; timers
 due in one reap go out in registration order, not sorted by deadline.
 
 Continuations are emitted in registration order, so frames on one ordered lane keep that order, whatever each waits on

@@ -54,7 +54,7 @@ pub(crate) mod take_all;
 #[cfg(feature = "testing")]
 pub mod testing;
 
-pub use completions::{Completions, Pending, Ready};
+pub use completions::{Completions, Pending, Ready, TimerHandle};
 pub use lake::{Lake, LakeClosed, UnitGuard};
 pub use lane_source::{
     Deliver, GroupId, LaneClosed, LaneCx, LaneInputs, LaneIntakes, LaneMetrics, LaneSource,
