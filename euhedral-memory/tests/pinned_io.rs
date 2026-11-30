@@ -280,9 +280,9 @@ mod async_io_integration {
 
     use euhedral_core::frames::{Frame, FrameHeader};
     use euhedral_core::generics::LatticeSource;
-    use euhedral_io::{
-        AsyncIo, AsyncIoOptions, Create, IoDoneOwned, IoMemory, OpenSpec, OwnedFile, RawFile,
-    };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    use euhedral_io::AsyncIoOptions;
+    use euhedral_io::{AsyncIo, Create, IoDoneOwned, IoMemory, OpenSpec, OwnedFile, RawFile};
 
     use super::*;
 
@@ -403,17 +403,24 @@ mod async_io_integration {
     }
 
     fn open_engines() -> Vec<(&'static str, Arc<AsyncIo>)> {
-        let mut engines = vec![("default", AsyncIo::open().unwrap())];
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        engines.push((
-            "positional",
-            AsyncIo::open_with_options(AsyncIoOptions {
-                positional_io: true,
-                ..AsyncIoOptions::default()
-            })
-            .unwrap(),
-        ));
-        engines
+        {
+            vec![
+                ("default", AsyncIo::open().unwrap()),
+                (
+                    "positional",
+                    AsyncIo::open_with_options(AsyncIoOptions {
+                        positional_io: true,
+                        ..AsyncIoOptions::default()
+                    })
+                    .unwrap(),
+                ),
+            ]
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            vec![("default", AsyncIo::open().unwrap())]
+        }
     }
 
     #[test]
