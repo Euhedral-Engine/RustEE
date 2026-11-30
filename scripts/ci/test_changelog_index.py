@@ -251,7 +251,7 @@ def _load_archives(
                 headings.append((slug, line_no, heading))
 
             # Verify relative file links inside archive entries resolve on disk.
-            line_without_code = INLINE_CODE_RE.sub("", line)
+            line_without_code = INLINE_CODE_RE.sub("x", line)
             for link_match in ANY_MD_LINK_RE.finditer(line_without_code):
                 target = link_match.group(1).strip()
                 if target.startswith(("http://", "https://", "#")):
@@ -890,6 +890,42 @@ class ChangelogValidatorTest(unittest.TestCase):
                 any("broken relative link target 'missing'" in e for e in errors),
                 errors,
             )
+
+    def test_backticked_link_label_in_archive_is_validated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            self._write_valid_tree(root)
+            p = root / "docs" / "changelog" / "2026-11.md"
+            base = p.read_text(encoding="ascii")
+            p.write_text(
+                base + "\nSee [`CHANGELOG.md`](../../CHANGELOG.md).\n",
+                encoding="ascii",
+            )
+            self.assertEqual(validate_changelog(root), [])
+
+            p.write_text(
+                base + "\nSee [`Broken`](../../missing.rs).\n",
+                encoding="ascii",
+            )
+            errors = validate_changelog(root)
+            self.assertTrue(
+                any(
+                    "broken relative link target '../../missing.rs'" in e
+                    for e in errors
+                ),
+                errors,
+            )
+
+    def test_inline_code_between_bracket_and_paren_is_not_a_link(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            self._write_valid_tree(root)
+            p = root / "docs" / "changelog" / "2026-11.md"
+            p.write_text(
+                p.read_text(encoding="ascii") + "\nPattern: foo[bar]`baz`(qux).\n",
+                encoding="ascii",
+            )
+            self.assertEqual(validate_changelog(root), [])
 
     def test_fenced_code_heading_is_ignored(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
