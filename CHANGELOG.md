@@ -73,6 +73,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2026-11-30 | graph | `api` | Additive | Add StepClock support and lock-free TimerHandle cancellation to Completions | [Entry](docs/changelog/2026-11.md#stepped-test-clock-and-lock-free-timer-cancellation-on-completions-euhedral-graph-2026-11-30) |
 | 2026-11-30 | docs, ci, gpu | `docs` | None | Split CHANGELOG.md into monthly index, add CI validator, and update ChunkPool README | [Entry](docs/changelog/2026-11.md#compact-changelogmd-index-monthly-archives-ci-check-and-chunkpool-readme-fix-docs-ci-euhedral-gpu-2026-11-30) |
 | 2026-11-30 | core, build, ci, docs | `ci` | None | Replace hot-fix ratchet with workspace lock scanner and current-state lock policy docs | [Entry](docs/changelog/2026-11.md#workspace-lock-scanner-refactor-and-current-state-lock-policy-docs-euhedral-core-tests-bazel-ci-docs-2026-11-30) |
 | 2026-11-30 | core, ci | `lock-free` | None | Remove remaining hot-path locks in TaskPool, ControlPlaneLattice, and ControlPlaneShard | [Entry](docs/changelog/2026-11.md#lock-free-control-plane-ticks-and-task-pool-euhedral-core-ci-2026-11-30) |

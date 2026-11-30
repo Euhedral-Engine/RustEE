@@ -7,8 +7,10 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::mem;
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Weak};
+#[cfg(feature = "testing")]
+use std::time::Duration;
 use std::time::Instant;
 
 use euhedral_core::frames::{Frame, FrameError, FrameHeader};
@@ -23,6 +25,117 @@ use euhedral_hashing::hasher_api::mix_with_zero_check;
 use euhedral_core::metrics::Histogram;
 
 use crate::lanes::{LanePool, Marker, RetireCell, RetireNotify};
+#[cfg(feature = "testing")]
+use crate::testing::StepClock;
+
+/// Timer state discriminants shared between [`TimerHandle`] and `Waits::At`.
+const TIMER_ARMED: u8 = 0;
+const TIMER_CANCELED: u8 = 1;
+const TIMER_FIRED: u8 = 2;
+
+/// Handle returned by [`Completions::at`] that cancels the timer before it fires.
+///
+/// Dropping a `TimerHandle` without calling [`cancel`](Self::cancel) leaves the timer armed.
+#[derive(Clone)]
+pub struct TimerHandle {
+    state: Arc<AtomicU8>,
+    timer_id: u64,
+    source: Weak<Completions>,
+}
+
+impl fmt::Debug for TimerHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let state = match self.state.load(Ordering::Acquire) {
+            TIMER_ARMED => "Armed",
+            TIMER_CANCELED => "Canceled",
+            TIMER_FIRED => "Fired",
+            _ => "Unknown",
+        };
+        f.debug_struct("TimerHandle")
+            .field("timer_id", &self.timer_id)
+            .field("state", &state)
+            .finish()
+    }
+}
+
+impl TimerHandle {
+    /// Cancels the timer before it fires. Lock-free and safe to call from any thread or hot path.
+    ///
+    /// Returns `true` if this call won the cancellation: on the next poll or reap, the timer is
+    /// removed from the timer heap in `O(log T)` without waiting for its deadline, its frame is
+    /// finalized through `do_finally` without running `execute`, and `pending` is decremented.
+    ///
+    /// Returns `false` with no side effects if the timer was already canceled, already fired, or
+    /// its [`Completions`] source has already completed or been dropped.
+    pub fn cancel(&self) -> bool {
+        let _hot = HotScope::enter();
+        let Some(source) = self.source.upgrade() else {
+            return false;
+        };
+        if source.complete.load(Ordering::Acquire) {
+            return false;
+        }
+        if self
+            .state
+            .compare_exchange(
+                TIMER_ARMED,
+                TIMER_CANCELED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return false;
+        }
+        // The queue is unbounded: an offer is never refused.
+        let _ = source.incoming.offer(Slot::CancelTimer(self.timer_id));
+        source.events.fetch_add(1, Ordering::Release);
+        if source.complete.load(Ordering::SeqCst) {
+            source.sweep();
+        }
+        true
+    }
+}
+
+/// Where a [`Completions`] reads its current instant.
+enum Clock {
+    Wall(Instant),
+    #[cfg(feature = "testing")]
+    Stepped {
+        epoch: Instant,
+        clock: Arc<StepClock>,
+    },
+}
+
+impl Clock {
+    fn wall() -> Self {
+        Self::Wall(Instant::now())
+    }
+
+    #[cfg(feature = "testing")]
+    fn stepped(clock: Arc<StepClock>) -> Self {
+        Self::Stepped {
+            epoch: Instant::now(),
+            clock,
+        }
+    }
+
+    fn epoch(&self) -> Instant {
+        match self {
+            Self::Wall(epoch) => *epoch,
+            #[cfg(feature = "testing")]
+            Self::Stepped { epoch, .. } => *epoch,
+        }
+    }
+
+    fn now(&self) -> Instant {
+        match self {
+            Self::Wall(_) => Instant::now(),
+            #[cfg(feature = "testing")]
+            Self::Stepped { epoch, clock } => *epoch + Duration::from_nanos(clock.now_ns()),
+        }
+    }
+}
 
 /// Whether an operation has completed. One cheap query; never blocks.
 pub trait Ready: Send {
@@ -173,8 +286,12 @@ pub struct Completions {
     /// The things that give the poll frame something new to look at: a registration (counted after it is queued) and a
     /// bell that rang (a retirement callback that filled its cell and pushed its slot). Shared with the cells that ring it.
     events: Arc<RetireNotify>,
-    /// What the clock is measured from: the deadlines below are nanoseconds since it.
-    epoch: Instant,
+    /// Weak self-handle handed to [`TimerHandle`]s created by [`at`](Self::at).
+    self_weak: Weak<Self>,
+    /// Monotonic identifier assigned to each timer registered via [`at`](Self::at).
+    next_timer_id: AtomicU64,
+    /// Where the source reads its current instant and measures deadline offsets from.
+    clock: Clock,
     /// The earliest deadline of the timers waiting (`u64::MAX`: none), as the last poll saw them or a registration
     /// lowered it. A timer needs no polling before its deadline.
     next_at: AtomicU64,
@@ -198,6 +315,8 @@ pub struct Completions {
 /// What travels through the registration queue.
 enum Slot {
     Waiting(Waiting),
+    /// Cancels an armed timer by its `timer_id`, removing it from `timer_heap` in `O(log T)`.
+    CancelTimer(u64),
     /// Appended once, by `complete`, after it set the flag: everything behind it was registered
     /// after the source completed.
     Closed,
@@ -265,6 +384,8 @@ struct Lists {
     polled: ListHead,
     deferred_polled: ListHead,
     timer_heap: IndexedHeap<Instant>,
+    /// Maps active timer ids to their `slab` slot for `O(log T)` cancellation via `timer_heap.remove`.
+    timers_by_id: HashMap<u64, usize>,
     killable: ListHead,
     chains: HashMap<u64, ListHead>,
     next_seq: u64,
@@ -283,6 +404,7 @@ impl Lists {
             polled: ListHead::new(),
             deferred_polled: ListHead::new(),
             timer_heap: IndexedHeap::new(),
+            timers_by_id: HashMap::new(),
             killable: ListHead::new(),
             chains: HashMap::new(),
             next_seq: 0,
@@ -327,6 +449,7 @@ impl Lists {
         enum Target {
             Timer {
                 deadline: Instant,
+                timer_id: u64,
                 killable: bool,
             },
             RetiredWatched {
@@ -337,8 +460,14 @@ impl Lists {
         }
 
         let target = match &self.slab[slot].waiting.what {
-            Waits::At(deadline, frame) => Target::Timer {
+            Waits::At {
+                deadline,
+                frame,
+                timer_id,
+                ..
+            } => Target::Timer {
                 deadline: *deadline,
+                timer_id: *timer_id,
                 killable: frame.header().kill_switch().is_some(),
             },
             Waits::Retired(cell, frame) if cell.rings(notify) => match cell.watch(slot) {
@@ -353,10 +482,16 @@ impl Lists {
         };
 
         match target {
-            Target::Timer { deadline, killable } => {
+            Target::Timer {
+                deadline,
+                timer_id,
+                killable,
+            } => {
                 self.slab[slot].kind = ActiveKind::Timer;
                 let pushed = self.timer_heap.push(slot, deadline);
                 debug_assert!(pushed.is_ok(), "fresh timer slot must push into timer_heap");
+                let prev = self.timers_by_id.insert(timer_id, slot);
+                debug_assert!(prev.is_none(), "timer_id must be unique");
                 if killable {
                     let linked = self
                         .killable
@@ -400,6 +535,29 @@ impl Lists {
         None
     }
 
+    /// Removes an active timer by `timer_id` in `O(log T)` via `timer_heap.remove`.
+    fn cancel_timer(&mut self, timer_id: u64) -> Option<Waits> {
+        let slot = self.timers_by_id.remove(&timer_id)?;
+        debug_assert_eq!(
+            self.slab[slot].kind,
+            ActiveKind::Timer,
+            "timers_by_id entry must be an active Timer"
+        );
+        let removed = self.timer_heap.remove(slot);
+        debug_assert!(removed.is_some(), "canceled timer must exist in timer_heap");
+        if self.slab[slot].killable.is_linked() {
+            let ok = self
+                .killable
+                .unlink(&mut self.slab, slot, |node| &mut node.killable);
+            debug_assert!(ok, "linked killable timer must unlink cleanly");
+        }
+        let node = self
+            .slab
+            .remove(slot)
+            .expect("canceled timer slot must exist in slab");
+        Some(node.waiting.what)
+    }
+
     /// Everything still waiting, heads and tails, in registration order, for the last drop.
     fn take_all(&mut self, out: &mut Vec<Waits>) {
         self.polled.clear(&mut self.slab, |node| &mut node.primary);
@@ -412,6 +570,7 @@ impl Lists {
         }
         self.chains.clear();
         self.timer_heap.clear();
+        self.timers_by_id.clear();
         self.due_scratch.clear();
         self.ready_retired.clear();
 
@@ -459,7 +618,12 @@ enum Waits {
     Marker(Marker, Box<dyn Frame>),
     /// A lane's retirement callback, named by the cell it fills.
     Retired(Arc<RetireCell>, Box<dyn Frame>),
-    At(Instant, Box<dyn Frame>),
+    At {
+        deadline: Instant,
+        frame: Box<dyn Frame>,
+        timer_id: u64,
+        state: Arc<AtomicU8>,
+    },
     Pending(Box<dyn Pending>),
 }
 
@@ -469,7 +633,7 @@ impl Waits {
     /// registration order. A timer has none: one clock reading serves a whole scan, so timers cannot be found done
     /// out of order, and each goes out at its own deadline. A `Pending` has no frame until it yields one: no chain.
     fn chain(&self) -> Option<u64> {
-        if matches!(self, Waits::At(..)) {
+        if matches!(self, Waits::At { .. }) {
             return None;
         }
         let header = self.frame()?.header();
@@ -483,7 +647,7 @@ impl Waits {
             | Waits::Wake(_, frame)
             | Waits::Marker(_, frame)
             | Waits::Retired(_, frame)
-            | Waits::At(_, frame) => Some(&**frame),
+            | Waits::At { frame, .. } => Some(&**frame),
             Waits::Pending(_) => None,
         }
     }
@@ -687,7 +851,7 @@ impl Completions {
     /// leaks and counts what is left): assert `pending() == 0` before dropping the pool. Registrations that do not name a lane ([`at`](Self::at),
     /// [`register`](Self::register), [`after`](Self::after), [`after_retired`](Self::after_retired)) are unaffected.
     pub fn new(lanes: &Arc<LanePool>) -> Arc<Self> {
-        Self::build(Some(Arc::downgrade(lanes)))
+        Self::build(Some(Arc::downgrade(lanes)), Clock::wall())
     }
 
     /// A source with no device lanes: for a program with no device open (or between closing one and opening the
@@ -697,10 +861,27 @@ impl Completions {
     /// [`after_marker`](Self::after_marker) refuses its frame (see there). Everything else, the poll frame, the bell
     /// and the reap, is as on a source built by [`new`](Self::new).
     pub fn without_lanes() -> Arc<Self> {
-        Self::build(None)
+        Self::build(None, Clock::wall())
     }
 
-    fn build(lanes: Option<Weak<LanePool>>) -> Arc<Self> {
+    /// A source whose clock is driven by `clock` instead of the wall clock (feature `testing`).
+    ///
+    /// Pass `Some(&lanes)` to poll device markers against `lanes` (held weakly, as in
+    /// [`new`](Self::new)), or `None` for a source with no device lanes (as in
+    /// [`without_lanes`](Self::without_lanes)). Use [`now`](Self::now) to compute deadlines on the
+    /// stepped timeline.
+    #[cfg(feature = "testing")]
+    pub fn with_step_clock(lanes: Option<&Arc<LanePool>>, clock: Arc<StepClock>) -> Arc<Self> {
+        Self::build(lanes.map(Arc::downgrade), Clock::stepped(clock))
+    }
+
+    /// The current instant according to this source's clock (the wall clock by default, or the
+    /// `StepClock` passed to `with_step_clock` under feature `testing`).
+    pub fn now(&self) -> Instant {
+        self.clock.now()
+    }
+
+    fn build(lanes: Option<Weak<LanePool>>, clock: Clock) -> Arc<Self> {
         let queue: MpscQueue<Slot> = MpscQueue::with_pool(INCOMING_CHUNK, 2);
         let arrived: MpscQueue<usize> = MpscQueue::with_pool(INCOMING_CHUNK, 2);
         let ready: SpscQueue<Box<dyn Frame>> = SpscQueue::with_pool(INCOMING_CHUNK, 2);
@@ -730,7 +911,9 @@ impl Completions {
             key: KeySlot::with_key(PollFrame::new(me.clone())),
             pacing: KeyPacing::new(),
             events: Arc::new(RetireNotify::new(arrived.producer())),
-            epoch: Instant::now(),
+            self_weak: me.clone(),
+            next_timer_id: AtomicU64::new(0),
+            clock,
             next_at: AtomicU64::new(u64::MAX),
             blind: AtomicBool::new(false),
             panicked: AtomicUsize::new(0),
@@ -778,12 +961,12 @@ impl Completions {
         self.pending.fetch_add(1, Ordering::AcqRel);
         self.waiting.fetch_add(1, Ordering::AcqRel);
         let deadline = match &what {
-            Waits::At(deadline, _) => Some(self.nanos(*deadline)),
+            Waits::At { deadline, .. } => Some(self.nanos(*deadline)),
             _ => None,
         };
         let slot = Slot::Waiting(Waiting {
             what,
-            last_seen: Instant::now(),
+            last_seen: self.now(),
         });
         if let Err(Slot::Waiting(Waiting { what, .. })) = self.incoming.offer(slot) {
             // Unreachable for the unbounded queue; ends the frame rather than losing it.
@@ -846,7 +1029,16 @@ impl Completions {
                 run_guarded(|| drop(wake), "Completions Wake drop");
                 finalize_frame(frame);
             }
-            Waits::Marker(_, frame) | Waits::Retired(_, frame) | Waits::At(_, frame) => {
+            Waits::Marker(_, frame) | Waits::Retired(_, frame) => {
+                finalize_frame(frame);
+            }
+            Waits::At { frame, state, .. } => {
+                let _ = state.compare_exchange(
+                    TIMER_ARMED,
+                    TIMER_CANCELED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
                 finalize_frame(frame);
             }
             Waits::Pending(pending) => {
@@ -855,9 +1047,9 @@ impl Completions {
         }
     }
 
-    /// Moves what landed in the queue into `poll.lists`, and takes out what landed behind the
-    /// `Closed` marker. Returns the late ones to cancel (the caller does it after letting go of the
-    /// lock: `do_finally` is the application's).
+    /// Moves what landed in the queue into `poll.lists`, processes `CancelTimer` slots, and takes
+    /// out what landed behind the `Closed` marker or was canceled before entering `poll.lists`.
+    /// Returns the entries to cancel.
     fn absorb(poll: &mut Poll, notify: &Arc<RetireNotify>) -> Vec<Waits> {
         let Poll {
             consumer,
@@ -865,13 +1057,26 @@ impl Completions {
             closed,
             ..
         } = poll;
-        let mut late = Vec::new();
+        let mut canceled = Vec::new();
         consumer.drain_all(|slot| match slot {
             Slot::Closed => *closed = true,
-            Slot::Waiting(entry) if *closed => late.push(entry.what),
-            Slot::Waiting(entry) => lists.enqueue(entry, notify),
+            Slot::CancelTimer(timer_id) => {
+                if let Some(what) = lists.cancel_timer(timer_id) {
+                    canceled.push(what);
+                }
+            }
+            Slot::Waiting(entry) if *closed => canceled.push(entry.what),
+            Slot::Waiting(entry) => {
+                if let Waits::At { state, .. } = &entry.what
+                    && state.load(Ordering::Acquire) == TIMER_CANCELED
+                {
+                    canceled.push(entry.what);
+                    return;
+                }
+                lists.enqueue(entry, notify);
+            }
         });
-        late
+        canceled
     }
 
     /// Cancels the late ones `absorb` found.
@@ -977,7 +1182,8 @@ impl Completions {
 
     /// Nanoseconds from the epoch to `at` (0 for an instant before it).
     fn nanos(&self, at: Instant) -> u64 {
-        u64::try_from(at.saturating_duration_since(self.epoch).as_nanos()).unwrap_or(u64::MAX - 1)
+        u64::try_from(at.saturating_duration_since(self.clock.epoch()).as_nanos())
+            .unwrap_or(u64::MAX - 1)
     }
 
     /// Whether there is something to look at now: an event since the last poll started (a registration, a bell), a
@@ -993,7 +1199,7 @@ impl Completions {
         if !blind && next_at == u64::MAX {
             return false;
         }
-        let now = Instant::now();
+        let now = self.now();
         (blind && self.pacing.ready_at(now)) || (next_at != u64::MAX && self.nanos(now) >= next_at)
     }
 
@@ -1064,8 +1270,23 @@ impl Completions {
     }
 
     /// Emits `frame` at or after `deadline` (timers: a periodic tick, a watchdog, a backoff).
-    pub fn at(&self, deadline: Instant, frame: Box<dyn Frame>) {
-        self.add(Waits::At(deadline, frame));
+    ///
+    /// Returns a [`TimerHandle`] that cancels the timer before it fires. Dropping the handle
+    /// without calling [`TimerHandle::cancel`] leaves the timer armed.
+    pub fn at(&self, deadline: Instant, frame: Box<dyn Frame>) -> TimerHandle {
+        let timer_id = self.next_timer_id.fetch_add(1, Ordering::Relaxed);
+        let state = Arc::new(AtomicU8::new(TIMER_ARMED));
+        self.add(Waits::At {
+            deadline,
+            frame,
+            timer_id,
+            state: state.clone(),
+        });
+        TimerHandle {
+            state,
+            timer_id,
+            source: self.self_weak.clone(),
+        }
     }
 
     /// Polls `pending` until it yields its continuation.
@@ -1170,7 +1391,7 @@ impl Completions {
             self.blind.store(false, Ordering::Relaxed);
             return 0;
         }
-        let now = Instant::now();
+        let now = self.now();
         let mut queued = 0;
 
         // 1. Collect due non-polled active entries into `lists.due_scratch` without scanning
@@ -1193,6 +1414,32 @@ impl Completions {
                     .killable
                     .unlink(&mut lists.slab, slot, |node| &mut node.killable);
                 debug_assert!(ok, "linked killable timer must unlink cleanly");
+            }
+            let fired = match &lists.slab[slot].waiting.what {
+                Waits::At {
+                    timer_id, state, ..
+                } => {
+                    lists.timers_by_id.remove(timer_id);
+                    state
+                        .compare_exchange(
+                            TIMER_ARMED,
+                            TIMER_FIRED,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                }
+                _ => unreachable!("timer_heap slot must hold Waits::At"),
+            };
+            if !fired {
+                let node = lists
+                    .slab
+                    .remove(slot)
+                    .expect("canceled due timer slot must exist in slab");
+                self.cancel(node.waiting.what);
+                self.pending.fetch_sub(1, Ordering::AcqRel);
+                self.waiting.fetch_sub(1, Ordering::AcqRel);
+                continue;
             }
             lists.slab[slot].kind = ActiveKind::Settling;
             lists.due_scratch.push((lists.slab[slot].seq, slot));
@@ -1248,6 +1495,33 @@ impl Completions {
                     ActiveKind::Timer => {
                         let removed = lists.timer_heap.remove(slot);
                         debug_assert!(removed.is_some(), "killed timer must exist in timer_heap");
+                        let claimed = match &lists.slab[slot].waiting.what {
+                            Waits::At {
+                                timer_id, state, ..
+                            } => {
+                                lists.timers_by_id.remove(timer_id);
+                                state
+                                    .compare_exchange(
+                                        TIMER_ARMED,
+                                        TIMER_FIRED,
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                    )
+                                    .is_ok()
+                            }
+                            _ => unreachable!("ActiveKind::Timer slot must hold Waits::At"),
+                        };
+                        if !claimed {
+                            let node = lists
+                                .slab
+                                .remove(slot)
+                                .expect("canceled killable timer slot must exist in slab");
+                            self.cancel(node.waiting.what);
+                            self.pending.fetch_sub(1, Ordering::AcqRel);
+                            self.waiting.fetch_sub(1, Ordering::AcqRel);
+                            kill_cursor = next;
+                            continue;
+                        }
                     }
                     ActiveKind::RetiredWatched => {
                         if let Waits::Retired(cell, _) = &lists.slab[slot].waiting.what {
@@ -1530,7 +1804,7 @@ impl Completions {
                 None,
             ),
             Waits::Retired(cell, _) => (cell.arrived(), None),
-            Waits::At(deadline, _) => (now >= *deadline, None),
+            Waits::At { deadline, .. } => (now >= *deadline, None),
             Waits::Pending(pending) => {
                 let yielded = pending.poll();
                 (yielded.is_some(), yielded)
@@ -1568,7 +1842,9 @@ impl Completions {
             Waits::Marker(_, frame) => (frame, last_seen),
             // The callback's arrival, not the last look: a cell that rings is not polled before it.
             Waits::Retired(cell, frame) => (frame, cell.arrived_at().unwrap_or(last_seen)),
-            Waits::At(deadline, frame) => (frame, deadline),
+            Waits::At {
+                deadline, frame, ..
+            } => (frame, deadline),
             Waits::Pending(op) => {
                 run_guarded(|| drop(op), "Completions Pending drop");
                 (
@@ -2288,7 +2564,16 @@ mod tests {
         let completions = bare();
         let before = Instant::now();
         let deadline = before + Duration::from_millis(5);
-        register_aged(&completions, Waits::At(deadline, tagged(1)), LONG_WAIT);
+        register_aged(
+            &completions,
+            Waits::At {
+                deadline,
+                frame: tagged(1),
+                timer_id: completions.next_timer_id.fetch_add(1, Ordering::Relaxed),
+                state: Arc::new(AtomicU8::new(TIMER_ARMED)),
+            },
+            LONG_WAIT,
+        );
         std::thread::sleep(Duration::from_millis(25));
         assert_eq!(poll(&completions), [1]);
         let after = Instant::now();
@@ -2952,8 +3237,13 @@ mod tests {
         completions.pending.fetch_add(1, Ordering::AcqRel);
         completions.waiting.fetch_add(1, Ordering::AcqRel);
         let queued = completions.incoming.offer(Slot::Waiting(Waiting {
-            what: Waits::At(Instant::now(), frame),
-            last_seen: Instant::now(),
+            what: Waits::At {
+                deadline: completions.now(),
+                frame,
+                timer_id: completions.next_timer_id.fetch_add(1, Ordering::Relaxed),
+                state: Arc::new(AtomicU8::new(TIMER_ARMED)),
+            },
+            last_seen: completions.now(),
         }));
         assert!(queued.is_ok());
     }
@@ -4964,5 +5254,370 @@ mod tests {
         cell.arrive(0);
         assert_eq!(poll(&completions), [1, 2]);
         assert_eq!(completions.pending(), 0);
+    }
+
+    /// Frame that records exact `execute` and `do_finally` call counts for timer lifecycle tests.
+    struct TimerProbe {
+        header: FrameHeader,
+        executes: Arc<AtomicUsize>,
+        finals: Arc<AtomicUsize>,
+    }
+
+    impl TimerProbe {
+        fn pair(id: u64) -> (Box<dyn Frame>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+            let executes = Arc::new(AtomicUsize::new(0));
+            let finals = Arc::new(AtomicUsize::new(0));
+            let frame = Box::new(Self {
+                header: FrameHeader::new(id),
+                executes: executes.clone(),
+                finals: finals.clone(),
+            });
+            (frame, executes, finals)
+        }
+    }
+
+    impl Frame for TimerProbe {
+        fn header(&self) -> &FrameHeader {
+            &self.header
+        }
+
+        fn header_mut(&mut self) -> &mut FrameHeader {
+            &mut self.header
+        }
+
+        fn execute(&mut self) -> Result<(), FrameError> {
+            self.executes.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+
+        fn do_finally(self: Box<Self>) {
+            self.finals.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Reaps once, pulls all ready frames, and runs `execute` + `do_finally` on each.
+    fn reap_and_run(completions: &Completions) -> Vec<u64> {
+        completions.reap();
+        let mut ids = Vec::new();
+        completions.pull(
+            &mut |mut frame| {
+                ids.push(frame.header().id_hash());
+                if frame.header().is_alive() {
+                    let _ = frame.execute();
+                }
+                frame.do_finally();
+            },
+            &mut |_| false,
+            u64::MAX,
+        );
+        ids
+    }
+
+    #[cfg(feature = "testing")]
+    #[test]
+    fn step_clock_drives_timers_deterministically_and_measures_lateness() {
+        let clock = StepClock::new();
+        let completions = Completions::with_step_clock(None, clock.clone());
+        let t0 = completions.now();
+
+        let (f1, exec1, fin1) = TimerProbe::pair(1);
+        let (f2, exec2, fin2) = TimerProbe::pair(2);
+        let (f3, exec3, fin3) = TimerProbe::pair(3);
+
+        // Register out of deadline order: 10ms, 30ms, 20ms.
+        completions.at(t0 + Duration::from_millis(10), f1);
+        completions.at(t0 + Duration::from_millis(30), f2);
+        completions.at(t0 + Duration::from_millis(20), f3);
+
+        // Absorb into timer_heap; nothing fires at t0.
+        assert!(reap_and_run(&completions).is_empty());
+        assert_eq!(completions.pending(), 3);
+        completions
+            .pacing
+            .polling(completions.events.load(Ordering::Acquire));
+        assert!(!completions.poll_due(), "no timer due at t0");
+
+        // Advance to 9ms: still before first deadline.
+        clock.advance_by(Duration::from_millis(9));
+        assert!(!completions.poll_due(), "no timer due at 9ms");
+        assert!(reap_and_run(&completions).is_empty());
+        assert_eq!(exec1.load(Ordering::Acquire), 0);
+
+        // Advance to 10ms: first timer fires with 0 us lateness.
+        clock.advance_by(Duration::from_millis(1));
+        assert!(completions.poll_due(), "10ms timer is now due");
+        assert_eq!(reap_and_run(&completions), [1]);
+        assert_eq!(exec1.load(Ordering::Acquire), 1);
+        assert_eq!(fin1.load(Ordering::Acquire), 1);
+        assert_eq!(completions.lateness_us().2, 0);
+        assert_eq!(completions.pending(), 2);
+
+        // Advance to 22ms (2ms overshoot past 20ms): timer 3 fires with 2_000 us lateness.
+        clock.advance_to(22_000_000);
+        assert!(completions.poll_due(), "20ms timer is now due");
+        assert_eq!(reap_and_run(&completions), [3]);
+        assert_eq!(exec3.load(Ordering::Acquire), 1);
+        assert_eq!(fin3.load(Ordering::Acquire), 1);
+        assert_eq!(completions.lateness_us().2, 2_000);
+        assert_eq!(completions.pending(), 1);
+
+        // Advance to 30ms: timer 2 fires.
+        clock.advance_to(30_000_000);
+        assert!(completions.poll_due(), "30ms timer is now due");
+        assert_eq!(reap_and_run(&completions), [2]);
+        assert_eq!(exec2.load(Ordering::Acquire), 1);
+        assert_eq!(fin2.load(Ordering::Acquire), 1);
+        assert_eq!(completions.pending(), 0);
+    }
+
+    #[cfg(feature = "testing")]
+    #[test]
+    fn step_clock_canceling_timer_updates_next_at_and_prevents_fire() {
+        let clock = StepClock::new();
+        let completions = Completions::with_step_clock(None, clock.clone());
+        let t0 = completions.now();
+
+        let (f1, exec1, fin1) = TimerProbe::pair(1);
+        let (f2, exec2, fin2) = TimerProbe::pair(2);
+
+        let h1 = completions.at(t0 + Duration::from_millis(10), f1);
+        let _h2 = completions.at(t0 + Duration::from_millis(50), f2);
+
+        // Absorb into timer_heap.
+        assert_eq!(completions.reap(), 0);
+        completions
+            .pacing
+            .polling(completions.events.load(Ordering::Acquire));
+
+        // Cancel the earlier timer; next reap removes it and advances next_at to 50ms.
+        assert!(h1.cancel());
+        assert!(!h1.cancel(), "second cancel must return false");
+        assert!(completions.poll_due(), "cancel bumps events so poll wakes");
+        assert_eq!(completions.reap(), 0);
+        assert_eq!(exec1.load(Ordering::Acquire), 0);
+        assert_eq!(fin1.load(Ordering::Acquire), 1);
+        assert_eq!(completions.pending(), 1);
+
+        completions
+            .pacing
+            .polling(completions.events.load(Ordering::Acquire));
+        clock.advance_to(10_000_000);
+        assert!(
+            !completions.poll_due(),
+            "canceled 10ms timer must not wake poll"
+        );
+        assert!(reap_and_run(&completions).is_empty());
+
+        clock.advance_to(50_000_000);
+        assert!(completions.poll_due(), "remaining 50ms timer is due");
+        assert_eq!(reap_and_run(&completions), [2]);
+        assert_eq!(exec2.load(Ordering::Acquire), 1);
+        assert_eq!(fin2.load(Ordering::Acquire), 1);
+        assert_eq!(completions.pending(), 0);
+    }
+
+    #[cfg(feature = "testing")]
+    #[test]
+    fn step_clock_cancel_after_fire_returns_false() {
+        let clock = StepClock::new();
+        let completions = Completions::with_step_clock(None, clock.clone());
+        let t0 = completions.now();
+
+        let (frame, executes, finals) = TimerProbe::pair(11);
+        let handle = completions.at(t0 + Duration::from_millis(10), frame);
+
+        clock.advance_by(Duration::from_millis(10));
+        assert_eq!(reap_and_run(&completions), [11]);
+        assert_eq!(executes.load(Ordering::Acquire), 1);
+        assert_eq!(finals.load(Ordering::Acquire), 1);
+        assert!(!handle.cancel(), "canceling a fired timer returns false");
+        assert_eq!(executes.load(Ordering::Acquire), 1);
+        assert_eq!(finals.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn timer_handle_cancel_before_deadline_removes_from_heap_and_finalizes_once() {
+        let completions = bare();
+        let (frame, executes, finals) = TimerProbe::pair(1);
+        let handle = completions.at(completions.now() + Duration::from_secs(3600), frame);
+
+        // Absorb into timer_heap first.
+        assert_eq!(completions.reap(), 0);
+        assert_eq!(completions.pending(), 1);
+        completions
+            .pacing
+            .polling(completions.events.load(Ordering::Acquire));
+
+        assert!(handle.cancel());
+        assert!(!handle.cancel(), "second cancel must return false");
+        assert!(completions.poll_due(), "cancel bumps events");
+
+        // Next reap removes the 1-hour timer immediately and runs do_finally once.
+        assert_eq!(completions.reap(), 0);
+        assert_eq!(executes.load(Ordering::Acquire), 0);
+        assert_eq!(finals.load(Ordering::Acquire), 1);
+        assert_eq!(completions.pending(), 0);
+        assert_eq!(completions.waiting.load(Ordering::Acquire), 0);
+        assert_eq!(completions.next_at.load(Ordering::Relaxed), u64::MAX);
+    }
+
+    #[test]
+    fn timer_handle_cancel_while_in_incoming_finalizes_once() {
+        let completions = bare();
+        let (frame, executes, finals) = TimerProbe::pair(2);
+        let handle = completions.at(completions.now() + Duration::from_secs(3600), frame);
+
+        // Cancel before any reap drains `incoming`.
+        assert!(handle.cancel());
+        assert!(!handle.cancel());
+
+        assert_eq!(completions.reap(), 0);
+        assert_eq!(executes.load(Ordering::Acquire), 0);
+        assert_eq!(finals.load(Ordering::Acquire), 1);
+        assert_eq!(completions.pending(), 0);
+        assert_eq!(completions.waiting.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn dropping_timer_handle_leaves_timer_armed() {
+        let completions = bare();
+        let (frame, executes, finals) = TimerProbe::pair(3);
+        let handle = completions.at(completions.now(), frame);
+        drop(handle);
+
+        assert_eq!(reap_and_run(&completions), [3]);
+        assert_eq!(executes.load(Ordering::Acquire), 1);
+        assert_eq!(finals.load(Ordering::Acquire), 1);
+        assert_eq!(completions.pending(), 0);
+    }
+
+    #[test]
+    fn timer_handle_cancel_after_complete_or_drop_returns_false() {
+        let completions = bare();
+        let (frame, executes, finals) = TimerProbe::pair(4);
+        let handle = completions.at(completions.now() + Duration::from_secs(3600), frame);
+
+        completions.complete();
+        assert!(
+            !handle.cancel(),
+            "cancel after complete() must return false with no side effects"
+        );
+        assert_eq!(finals.load(Ordering::Acquire), 0);
+
+        drop(completions);
+        assert_eq!(executes.load(Ordering::Acquire), 0);
+        assert_eq!(finals.load(Ordering::Acquire), 1);
+        assert!(
+            !handle.cancel(),
+            "cancel after Completions drop must return false"
+        );
+        assert_eq!(finals.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn timer_handle_cancel_racing_complete_and_reap_finalizes_exactly_once() {
+        const ROUNDS: usize = 32;
+        const TIMERS_PER_ROUND: usize = 64;
+
+        for round in 0..ROUNDS {
+            let completions = bare();
+            let now = completions.now();
+            let mut handles = Vec::with_capacity(TIMERS_PER_ROUND);
+            let mut probes = Vec::with_capacity(TIMERS_PER_ROUND);
+
+            for i in 0..TIMERS_PER_ROUND {
+                let (frame, executes, finals) = TimerProbe::pair(i as u64);
+                let deadline = if (i + round) % 2 == 0 {
+                    now
+                } else {
+                    now + Duration::from_secs(3600)
+                };
+                handles.push(completions.at(deadline, frame));
+                probes.push((executes, finals));
+            }
+
+            let canceled = Arc::new(
+                (0..TIMERS_PER_ROUND)
+                    .map(|_| AtomicBool::new(false))
+                    .collect::<Vec<_>>(),
+            );
+            let go = AtomicBool::new(false);
+            let stop = AtomicBool::new(false);
+            let deadline_guard = Instant::now() + Duration::from_secs(10);
+
+            struct StopOnDrop<'a>(&'a AtomicBool);
+            impl Drop for StopOnDrop<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+
+            thread::scope(|scope| {
+                let _stop_guard = StopOnDrop(&stop);
+
+                let canceler = scope.spawn(|| {
+                    while !go.load(Ordering::Acquire) {
+                        assert!(Instant::now() < deadline_guard, "canceler gate timed out");
+                        thread::yield_now();
+                    }
+                    for (i, handle) in handles.iter().enumerate() {
+                        if handle.cancel() {
+                            canceled[i].store(true, Ordering::Release);
+                        }
+                    }
+                });
+
+                let reaper = scope.spawn(|| {
+                    while !go.load(Ordering::Acquire) {
+                        assert!(Instant::now() < deadline_guard, "reaper gate timed out");
+                        thread::yield_now();
+                    }
+                    for _ in 0..8 {
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let _ = reap_and_run(&completions);
+                    }
+                });
+
+                let completer = scope.spawn(|| {
+                    while !go.load(Ordering::Acquire) {
+                        assert!(Instant::now() < deadline_guard, "completer gate timed out");
+                        thread::yield_now();
+                    }
+                    if round % 2 == 1 {
+                        completions.complete();
+                    }
+                });
+
+                go.store(true, Ordering::Release);
+                canceler.join().unwrap();
+                reaper.join().unwrap();
+                completer.join().unwrap();
+            });
+
+            // Drain any remaining ready frames, then drop to finalize any un-fired timers.
+            let _ = reap_and_run(&completions);
+            drop(completions);
+
+            for (i, (executes, finals)) in probes.iter().enumerate() {
+                let exec = executes.load(Ordering::Acquire);
+                let fin = finals.load(Ordering::Acquire);
+                assert_eq!(
+                    fin, 1,
+                    "round {round} timer {i}: do_finally must run exactly once"
+                );
+                assert!(
+                    exec <= 1,
+                    "round {round} timer {i}: execute must run at most once"
+                );
+                if canceled[i].load(Ordering::Acquire) {
+                    assert_eq!(
+                        exec, 0,
+                        "round {round} timer {i}: canceled timer must never execute"
+                    );
+                }
+            }
+        }
     }
 }

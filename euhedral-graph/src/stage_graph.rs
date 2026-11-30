@@ -2602,7 +2602,9 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
                 frame,
             ),
             // Nothing to wait for: the next poll emits it.
-            (None, None) => completions.at(Instant::now(), frame),
+            (None, None) => {
+                let _ = completions.at(completions.now(), frame);
+            }
         }
     }
 
