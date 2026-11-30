@@ -6,6 +6,7 @@
     reason = "a peer thread stands in for the lattice's worker that submits"
 )]
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::thread;
 
 use euhedral_gpu::fake::{FakeContext, FakeGpu, FakeMemoryEvent, FakeModule};
@@ -201,4 +202,53 @@ fn a_refusal_for_the_capacity_does_not_use_up_a_skip() {
     );
     assert!(gpu.try_alloc(1).is_err(), "the injected failure");
     assert!(gpu.try_alloc(1).is_ok());
+}
+
+#[test]
+fn free_sized_checks_the_size_and_frees_on_match() {
+    let gpu = FakeGpu::new();
+    let a = gpu.alloc(64);
+    let b = gpu.alloc(128);
+    assert_eq!((gpu.bytes_held(), gpu.live_allocations()), (192, 2));
+
+    gpu.free_sized(a, 64);
+    assert_eq!((gpu.bytes_held(), gpu.live_allocations()), (128, 1));
+    assert!(matches!(
+        gpu.memory_log().last(),
+        Some(FakeMemoryEvent::Free { addr, bytes: 64, .. }) if *addr == a
+    ));
+
+    gpu.free_sized(b, 128);
+    assert_eq!((gpu.bytes_held(), gpu.live_allocations()), (0, 0));
+}
+
+#[test]
+fn free_sized_panics_on_size_mismatch_and_leaves_allocation_intact() {
+    let gpu = FakeGpu::new();
+    let addr = gpu.alloc(64);
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        gpu.free_sized(addr, 32);
+    }));
+    assert!(unwound.is_err(), "expected panic on size mismatch");
+    assert_eq!((gpu.bytes_held(), gpu.live_allocations()), (64, 1));
+
+    // The live allocation was left intact, so freeing with its real size succeeds.
+    gpu.free_sized(addr, 64);
+    assert_eq!((gpu.bytes_held(), gpu.live_allocations()), (0, 0));
+}
+
+#[test]
+#[should_panic(expected = "unknown or already-freed")]
+fn free_sized_panics_on_unknown_address() {
+    let gpu = FakeGpu::new();
+    gpu.free_sized(0xdead_beef, 64);
+}
+
+#[test]
+#[should_panic(expected = "unknown or already-freed")]
+fn free_sized_panics_on_double_free() {
+    let gpu = FakeGpu::new();
+    let addr = gpu.alloc(64);
+    gpu.free_sized(addr, 64);
+    gpu.free_sized(addr, 64);
 }

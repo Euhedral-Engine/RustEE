@@ -639,18 +639,35 @@ impl FakeGpu {
     /// # Panics
     /// When `addr` is not the base of a live allocation.
     pub fn free(&self, addr: u64) {
+        self.free_inner(addr, None);
+    }
+
+    /// Frees the allocation at `addr` after checking that its allocated size equals `bytes`.
+    ///
+    /// # Panics
+    /// When `addr` is not the base of a live allocation, or when the allocation's recorded size
+    /// differs from `bytes`. On a size mismatch, the live allocation is left intact.
+    pub fn free_sized(&self, addr: u64, bytes: usize) {
+        self.free_inner(addr, Some(bytes));
+    }
+
+    fn free_inner(&self, addr: u64, expected_bytes: Option<usize>) {
         let caller = FakeCaller::here();
         let mut st = self.lock();
-        let bytes = st
-            .memory
-            .allocations
-            .remove(&addr)
-            .expect("the base of a live allocation")
-            .len();
-        st.held -= bytes;
+        let Some(actual) = st.memory.allocations.get(&addr).map(Vec::len) else {
+            panic!("free of unknown or already-freed address {addr:#x}");
+        };
+        if let Some(expected) = expected_bytes {
+            assert_eq!(
+                actual, expected,
+                "free size mismatch at {addr:#x}: allocation is {actual} bytes, got {expected}"
+            );
+        }
+        st.memory.allocations.remove(&addr);
+        st.held -= actual;
         st.memory_log.push(FakeMemoryEvent::Free {
             addr,
-            bytes,
+            bytes: actual,
             caller,
         });
     }

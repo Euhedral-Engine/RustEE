@@ -17,6 +17,9 @@
 //! - [`deferred`]: blocking driver calls (frees, unloads) held by a [`DeferredCalls`] lattice source until no lane has work
 //!   in flight (or a bound forces them), instead of made where the memory is dropped: a call on another thread still makes
 //!   every stream's enqueue wait for the running kernels.
+//! - `fake` (feature `fake`): [`fake::FakePinnedHost`], a deterministic pinned-host [`Backend`] backed by real
+//!   host memory with `PinnedHost` size-class rounding, live/held/peak accounting, capacity limits, failure
+//!   injection, and address/size checks on free.
 //! - `cuda` (feature `cuda`): the CUDA driver backends: device memory (`cuMemAlloc`), the stream-ordered pool
 //!   (`cuMemAllocAsync`), VMM allocations exportable as POSIX file descriptors (`cuMemCreate`, imported by Vulkan as
 //!   external memory) and pinned host memory with a capacity cache.
@@ -45,6 +48,8 @@ pub mod backend;
 #[cfg(feature = "cuda")]
 pub mod cuda;
 pub mod deferred;
+#[cfg(feature = "fake")]
+pub mod fake;
 pub mod planner;
 pub mod tiers;
 

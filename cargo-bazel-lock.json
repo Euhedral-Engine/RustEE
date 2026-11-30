@@ -1,5 +1,5 @@
 {
-  "checksum": "fe70ae0f878c8e37d8b894a1bfeb06afa5c46f8f9c83450c5181a91de7cdc9da",
+  "checksum": "01277672f19abf9578f04ad6428869bc659da2442f142a3fd108512bddf32256",
   "conditions": {
     "cfg(any(target_os = \"linux\", target_os = \"android\"))": [
       "x86_64-unknown-linux-gnu"
@@ -475,7 +475,8 @@
     "euhedral-memory 0.1.0": {
       "common_attrs": {
         "crate_features": [
-          "default"
+          "default",
+          "fake"
         ],
         "deps_dev": {
           "common": [
