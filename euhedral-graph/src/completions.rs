@@ -274,6 +274,8 @@ struct Lists {
     ready_retired: Vec<usize>,
 }
 
+const INITIAL_REAP_SCRATCH: usize = 16;
+
 impl Lists {
     fn new() -> Self {
         Self {
@@ -284,8 +286,8 @@ impl Lists {
             killable: ListHead::new(),
             chains: HashMap::new(),
             next_seq: 0,
-            due_scratch: Vec::new(),
-            ready_retired: Vec::new(),
+            due_scratch: Vec::with_capacity(INITIAL_REAP_SCRATCH),
+            ready_retired: Vec::with_capacity(INITIAL_REAP_SCRATCH),
         }
     }
 
