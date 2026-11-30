@@ -339,8 +339,27 @@ pub trait Lane: DeviceQueue + LaneControl + Sized + 'static {
     /// stage, which has its marker before it submits. `Err(Busy)` (retry) only when the marker could not be claimed
     /// (the ring is full of markers that have not completed, or an awaiter holds the slot), and then `f` has not run. An
     /// `Err` from `f` gives the marker up.
+    ///
+    /// Equivalent to [`submit_marked_after`](Self::submit_marked_after) with no waits.
     fn submit_marked<R>(
         &self,
+        f: impl FnOnce(&mut Self::Enqueue<'_>) -> Result<R, GpuError>,
+    ) -> Result<(R, Marker), GpuError> {
+        self.submit_marked_after(&[], f)
+    }
+
+    /// Claims a marker, orders later work on this lane behind every marker in `waits`, runs `f` as
+    /// [`submit`](Self::submit) does, and records the marker after `f`'s work.
+    ///
+    /// Every wait in `waits` is validated up front (same rules as [`LaneControl::await_marker`]: pool membership,
+    /// matching [`QueueId`], and a value that was already made) before a marker is claimed or any wait is enqueued.
+    /// The marker is then claimed before any wait is enqueued, so an `Err(Invalid)` on a bad marker or an `Err(Busy)`
+    /// on a full ring or pinned slot leaves zero waits on the lane and never runs `f`. Same-lane and already-completed
+    /// markers in `waits` add no device wait. An `Err` while enqueuing waits or from `f` gives the claimed marker up
+    /// without leaking a slot.
+    fn submit_marked_after<R>(
+        &self,
+        waits: &[Marker],
         f: impl FnOnce(&mut Self::Enqueue<'_>) -> Result<R, GpuError>,
     ) -> Result<(R, Marker), GpuError>;
 

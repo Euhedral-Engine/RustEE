@@ -619,3 +619,47 @@ fn the_stream_lent_to_a_library_is_private_and_the_lane_joins_it_when_the_closur
     assert!(lanes.queues.reached(marker));
     assert_eq!(host.load(), 0x5a5a_5a5a);
 }
+
+/// `submit_marked_after` claims the marker before enqueuing waits, orders work behind cross-lane markers on the
+/// device, and rejects foreign-pool markers without consuming a slot or running `f`.
+#[test]
+fn submit_marked_after_orders_cross_lane_work_and_refuses_foreign_wait() {
+    let Some(gpu) = gpu() else { return };
+    let (_mem, block) = device_word(&gpu);
+    let pinned = Pinned::new(&gpu);
+    let host = pinned.word();
+    let lanes_a = lanes(&gpu, 2);
+    let lanes_b = lanes(&gpu, 1);
+    let lane0 = lanes_a.pool.lane(LaneId(0)).clone();
+    let lane1 = lanes_a.pool.lane(LaneId(1)).clone();
+    let foreign = lanes_b.pool.lane(LaneId(0)).clone();
+
+    let ((), written) = lane0
+        .submit_marked(|q| {
+            // SAFETY: the device word is live for the test.
+            unsafe { q.memset(block.addr, 0x3c, 4) }
+        })
+        .unwrap();
+    let ((), foreign_m) = foreign.submit_marked(|_| Ok(())).unwrap();
+
+    // A foreign-pool marker is refused up front without running the closure.
+    let ran = AtomicUsize::new(0);
+    let refused = lane1.submit_marked_after(&[written, foreign_m], |_| {
+        ran.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    });
+    assert!(matches!(refused, Err(GpuError::Invalid(_))), "{refused:?}");
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
+
+    // Cross-lane wait orders lane 1's copy behind lane 0's memset.
+    let ((), copied) = lane1
+        .submit_marked_after(&[written], |q| {
+            // SAFETY: the pinned word and device word are live.
+            unsafe { q.copy_to_host(host.bytes(), block.addr, 4) }
+        })
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(10), || lanes_a
+        .queues
+        .reached(copied)));
+    assert_eq!(host.load(), 0x3c3c_3c3c);
+}

@@ -326,9 +326,8 @@ impl CudaQueue {
         self.record_claim(claim)
     }
 
-    /// Later work on `target` (this stream, or its shadow) waits for `marker`. The context is current.
-    pub(crate) fn await_now(&self, target: CuStream, marker: Marker) -> Result<(), GpuError> {
-        self.gpu.poison.check()?;
+    /// Checks that `marker` belongs to this lane's pool under its queue identity and has already been claimed.
+    pub(crate) fn validate_wait(&self, marker: Marker) -> Result<&Arc<LaneRing>, GpuError> {
         let other = self
             .lanes
             .get(usize::from(marker.lane.0))
@@ -340,11 +339,18 @@ impl CudaQueue {
                     marker.queue, marker.lane.0
                 ))
             })?;
-        if marker.value == 0 {
-            return Ok(());
-        }
         if marker.value > other.ring.claimed() {
             return Err(GpuError::Invalid("a marker that was never made".into()));
+        }
+        Ok(other)
+    }
+
+    /// Later work on `target` (this stream, or its shadow) waits for `marker`. The context is current.
+    pub(crate) fn await_now(&self, target: CuStream, marker: Marker) -> Result<(), GpuError> {
+        self.gpu.poison.check()?;
+        let other = self.validate_wait(marker)?;
+        if marker.value == 0 || (target == self.raw && other.id == self.ring.id) {
+            return Ok(());
         }
         if marker.value <= other.ring.done() {
             return Ok(());
