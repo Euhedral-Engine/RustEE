@@ -1,20 +1,19 @@
-//! The hot-path lock ratchet, now locked at zero. Every hot-path lock the audit listed has been removed: no library
-//! source may carry a `HOT-FIX(<id>)` tag or a `lock!` call site, and no other `allow` of a disallowed type or
-//! blocking call may enter the library sources unexplained.
+//! Workspace lock scanner. Every library source across the workspace obeys the lock policy:
 //!
-//! - A change that adds a lock for start, stop or rebalance state uses `LifecycleMutex` or `LifecycleRwLock`; the
+//! - A lock for start, stop, or rebalance state uses `LifecycleMutex` or `LifecycleRwLock`; the
 //!   workspace lint (`clippy.toml`) refuses the standard lock types everywhere else.
-//! - Every `allow(clippy::disallowed_types)` or `allow(clippy::disallowed_methods)` in the library sources begins its
-//!   reason with `LIFECYCLE(<id>)` (a row of the audit) or, for a call, `JAVA-BACKOFF`; or it is a test-only
-//!   `cfg_attr`, or a file-level allow of a file on [`EXEMPT_FILES`].
-//! - No library source may call the `lock!` macro (which names no lock type, so the lint cannot see it).
-//! - A type alias may not name a lock type: the lint reports the alias, not its uses, so an alias would hide the lock
-//!   from every site that uses it.
+//! - Every `allow(clippy::disallowed_types)` or `allow(clippy::disallowed_methods)` in the library
+//!   sources begins its reason with `LIFECYCLE(<id>)` (a row of the audit) or, for a call,
+//!   `JAVA-BACKOFF`; or it is a test-only `cfg_attr`, or a file-level allow of a file on
+//!   [`EXEMPT_FILES`].
+//! - No library source calls the `lock!` macro (which names no lock type, so the lint cannot see it).
+//! - A type alias may not name a lock type: the lint reports the alias, not its uses, so an alias
+//!   would hide the lock from every site that uses it.
 
 // The test reads the workspace's sources.
 #![allow(clippy::disallowed_methods)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -26,14 +25,13 @@ const EXEMPT_FILES: &[&str] = &[
     "euhedral-gpu/src/fake/mod.rs",
 ];
 
-/// The audit the ids are findings of.
+/// The audit the lifecycle ids are findings of.
 const AUDIT: &str = "docs/superpowers/specs/2026-10-28-lock-free-hot-path-audit.md";
 
-const HOT_FIX: &str = "HOT-FIX(";
 const LIFECYCLE: &str = "LIFECYCLE(";
 const JAVA_BACKOFF: &str = "JAVA-BACKOFF";
 
-/// Types that make a lock, a wait or a channel.
+/// Types that make a lock, a wait, or a channel.
 const LOCK_TYPES: &[&str] = &[
     "Mutex",
     "RwLock",
@@ -48,7 +46,7 @@ fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
 }
 
-/// Whether `path` is test code, which the ratchet does not count.
+/// Whether `path` is test code, which the scanner skips.
 fn is_test_code(path: &Path) -> bool {
     let name = path.file_name().and_then(|name| name.to_str());
     matches!(name, Some("tests.rs" | "testing.rs" | "tests" | "testing"))
@@ -160,7 +158,7 @@ fn split_entries(body: &str) -> Vec<&str> {
 
 /// The entries of the workspace manifest's `members = [...]` array, as written. Only a line that begins with the key
 /// `members` starts the array (`default-members` does not); comments are dropped; an entry is a `"..."` or `'...'`
-/// string. Globs are refused, not expanded: an entry with `*`, an absolute path, a `..` part or a backslash is an
+/// string. Globs are refused, not expanded: an entry with `*`, an absolute path, a `..` part, or a backslash is an
 /// error, as is an entry that is not quoted. An error names the entry.
 fn parse_members(manifest: &str) -> Result<Vec<String>, String> {
     let mut text = String::new();
@@ -249,7 +247,7 @@ fn sources() -> Vec<(String, String)> {
             "member `{}` has no Cargo.toml",
             member.display()
         );
-        // A member without a `src` directory has no library source to count.
+        // A member without a `src` directory has no library source to scan.
         if src.is_dir() {
             crates.push(src);
         }
@@ -291,24 +289,6 @@ fn sources() -> Vec<(String, String)> {
         .collect()
 }
 
-/// How many times each `HOT-FIX(<id>)` appears in `text`, added to `uses`.
-fn count_uses(text: &str, uses: &mut BTreeMap<String, usize>) {
-    let mut rest = text;
-    while let Some(at) = rest.find(HOT_FIX) {
-        rest = &rest[at + HOT_FIX.len()..];
-        let end = rest.find(')').unwrap_or(rest.len());
-        *uses.entry(rest[..end].to_owned()).or_default() += 1;
-    }
-}
-
-fn uses() -> BTreeMap<String, usize> {
-    let mut uses = BTreeMap::new();
-    for (_, text) in sources() {
-        count_uses(&text, &mut uses);
-    }
-    uses
-}
-
 /// The text between the parenthesis that opens at `open` and its match.
 fn balanced(text: &str, open: usize) -> &str {
     let mut depth = 0_usize;
@@ -336,43 +316,24 @@ fn reason_of(body: &str) -> Option<&str> {
 }
 
 /// What is wrong with a reason that must begin with an explanation, if anything. `methods_only` says the allow names
-/// no disallowed type; `listed` holds the `HOT-FIX` ids; `audit` is the audit's text.
-fn reason_problem(
-    reason: &str,
-    methods_only: bool,
-    listed: &BTreeSet<&str>,
-    audit: &str,
-) -> Option<String> {
+/// no disallowed type; `audit` is the audit's text.
+fn reason_problem(reason: &str, methods_only: bool, audit: &str) -> Option<String> {
     let id_of = |rest: &str| rest.split_once(')').map(|(id, _)| id.to_owned());
-    if reason.starts_with(HOT_FIX) {
-        let mut rest = reason;
-        while let Some(tagged) = rest.strip_prefix(HOT_FIX) {
-            let id = id_of(tagged).unwrap_or_default();
-            if !listed.contains(id.as_str()) {
-                return Some(format!("`HOT-FIX({id})` is no listed id"));
-            }
-            rest = &tagged[id.len() + 1..];
-            match rest.strip_prefix(", ") {
-                Some(more) => rest = more,
-                None => break,
-            }
-        }
-        None
-    } else if let Some(tagged) = reason.strip_prefix(LIFECYCLE) {
+    if let Some(tagged) = reason.strip_prefix(LIFECYCLE) {
         let id = id_of(tagged).unwrap_or_default();
         (!is_a_finding(audit, &id)).then(|| format!("`LIFECYCLE({id})` is no row of the audit"))
     } else if reason.starts_with(JAVA_BACKOFF) {
         (!methods_only).then(|| "`JAVA-BACKOFF` explains a call, not a type".to_owned())
     } else {
         Some(format!(
-            "the reason `{reason}` begins with no HOT-FIX, LIFECYCLE or JAVA-BACKOFF tag"
+            "the reason `{reason}` begins with no LIFECYCLE or JAVA-BACKOFF tag"
         ))
     }
 }
 
 /// The problems in one library source: an `allow` of a disallowed type or call with no explanation, and a type alias
 /// of a lock type.
-fn problems(path: &str, text: &str, listed: &BTreeSet<&str>, audit: &str) -> Vec<String> {
+fn problems(path: &str, text: &str, audit: &str) -> Vec<String> {
     let mut found = Vec::new();
     let mut from = 0;
     while let Some(at) = text[from..].find("allow(") {
@@ -392,7 +353,7 @@ fn problems(path: &str, text: &str, listed: &BTreeSet<&str>, audit: &str) -> Vec
         }
         let problem = match reason_of(body) {
             None => Some("an allow of a disallowed type or call has no reason".to_owned()),
-            Some(reason) => reason_problem(reason, !types, listed, audit),
+            Some(reason) => reason_problem(reason, !types, audit),
         };
         if let Some(problem) = problem {
             found.push(format!("{path}:{line}: {problem}"));
@@ -499,15 +460,6 @@ fn the_member_parser_reads_every_spelling_it_accepts_and_refuses_the_rest() {
     refused("default-members = [\"x\"]", "no `members` array");
 }
 
-#[test]
-fn there_are_no_hot_fix_tags() {
-    let found = uses();
-    assert!(
-        found.is_empty(),
-        "no HOT-FIX tags remain in the workspace; found:\n{found:?}"
-    );
-}
-
 /// The `lock!(` call sites in `text`.
 ///
 /// A site is `lock!` (not the tail of a longer name) followed by optional whitespace and an opening delimiter.
@@ -526,61 +478,16 @@ fn lock_sites(text: &str) -> usize {
     count
 }
 
-/// What is wrong with the `lock!` sites `found` per file, against the listed rows: a row's count is exact.
-fn lock_site_problems(
-    rows: &[(&str, &[&str], usize)],
-    listed: &BTreeSet<&str>,
-    mut found: BTreeMap<String, usize>,
-) -> Vec<String> {
-    let mut problems = Vec::new();
-    for (file, ids, count) in rows {
-        let actual = found.remove(*file).unwrap_or(0);
-        if actual != *count {
-            problems.push(format!(
-                "{file}: listed {count} `lock!(` sites, found {actual}"
-            ));
-        }
-        if *count > 0 && !ids.iter().any(|id| listed.contains(id)) {
-            problems.push(format!(
-                "{file}: none of its ids {ids:?} is listed any more, so it may have no `lock!(` site"
-            ));
-        }
-    }
-    for (file, actual) in found {
-        problems.push(format!(
-            "{file}: {actual} `lock!(` sites, and the file is not listed"
-        ));
-    }
-    problems
-}
-
 #[test]
-fn there_are_no_lock_macro_sites() {
-    let listed = BTreeSet::new();
-    let mut found: BTreeMap<String, usize> = BTreeMap::new();
+fn no_library_source_calls_the_lock_macro() {
+    let mut found = Vec::new();
     for (path, text) in sources() {
-        if lock_sites(&text) > 0 {
-            found.insert(path, lock_sites(&text));
+        let count = lock_sites(&text);
+        if count > 0 {
+            found.push(format!("{path}: {count} `lock!(` sites"));
         }
     }
-    let problems = lock_site_problems(&[], &listed, found);
-    assert!(problems.is_empty(), "{}", problems.join("\n"));
-}
-
-#[test]
-fn an_exact_row_fails_with_fewer_or_more_sites() {
-    let listed: BTreeSet<&str> = ["A"].into();
-    let rows: &[(&str, &[&str], usize)] = &[("exact.rs", &["A"], 3)];
-    let check = |sites| {
-        lock_site_problems(
-            rows,
-            &listed,
-            BTreeMap::from([("exact.rs".to_string(), sites)]),
-        )
-    };
-    assert!(check(3).is_empty());
-    assert_eq!(check(2).len(), 1, "an exact row fails with fewer sites");
-    assert_eq!(check(4).len(), 1, "an exact row fails with more sites");
+    assert!(found.is_empty(), "{}", found.join("\n"));
 }
 
 #[test]
@@ -592,8 +499,7 @@ fn lock_sites_are_found_however_they_are_spelled() {
     );
 }
 
-/// The files of the stage graph's path, which take no lock at all (the ids G10 to G15 are gone, and no tag may come
-/// back for them).
+/// The files of the stage graph's path, which take no lock at all.
 const LOCK_FREE_FILES: &[&str] = &[
     "euhedral-graph/src/stage_graph.rs",
     "euhedral-graph/src/take_all.rs",
@@ -613,7 +519,7 @@ fn code_words(text: &str) -> Vec<String> {
 }
 
 #[test]
-fn the_stage_graph_path_names_no_lock_and_carries_no_hot_fix_tag() {
+fn the_stage_graph_path_names_no_lock() {
     let sources = sources();
     for file in LOCK_FREE_FILES {
         let (_, text) = sources
@@ -625,7 +531,6 @@ fn the_stage_graph_path_names_no_lock_and_carries_no_hot_fix_tag() {
             .filter(|word| LOCK_TYPES.contains(&word.as_str()) || word == "lock")
             .collect();
         assert!(locks.is_empty(), "{file} names a lock: {locks:?}");
-        assert!(!text.contains(HOT_FIX), "{file} carries a HOT-FIX tag");
     }
 }
 
@@ -641,10 +546,9 @@ fn code_words_skip_comments() {
 #[test]
 fn every_disallowed_allow_is_explained_and_no_alias_hides_a_lock() {
     let audit = audit();
-    let listed = BTreeSet::new();
     let mut found = Vec::new();
     for (path, text) in sources() {
-        found.extend(problems(&path, &text, &listed, &audit));
+        found.extend(problems(&path, &text, &audit));
     }
     assert!(found.is_empty(), "{}", found.join("\n"));
 }
@@ -652,10 +556,9 @@ fn every_disallowed_allow_is_explained_and_no_alias_hides_a_lock() {
 #[test]
 fn the_scan_finds_what_it_looks_for() {
     let audit = "| C25 | `x` |\n| load | `y` |\n";
-    let listed: BTreeSet<&str> = ["C4", "C5"].into();
-    let check = |path: &str, text: &str| problems(path, text, &listed, audit);
+    let check = |path: &str, text: &str| problems(path, text, audit);
 
-    let tagged = "#[allow(clippy::disallowed_types, reason = \"HOT-FIX(C4), HOT-FIX(C5)\")]\nstruct A;\n\
+    let tagged = "#[allow(clippy::disallowed_types, reason = \"LIFECYCLE(C25)\")]\nstruct A;\n\
                   #[allow(\n    clippy::disallowed_methods,\n    reason = \"JAVA-BACKOFF\"\n)]\nfn b() {}\n\
                   #[allow(clippy::disallowed_methods, reason = \"LIFECYCLE(load): it loads\")]\nfn c() {}\n\
                   #![cfg_attr(\n    test,\n    allow(clippy::disallowed_types, reason = \"fixtures\")\n)]\n";
@@ -665,9 +568,8 @@ fn the_scan_finds_what_it_looks_for() {
         "#[allow(clippy::disallowed_types)]\nstruct A;\n",
         "#[allow(clippy::disallowed_types, reason = \"it is fine\")]\nstruct A;\n",
         // The tag must open the reason.
-        "#[allow(clippy::disallowed_types, reason = \"see HOT-FIX(C4)\")]\nstruct A;\n",
-        // An id the list lacks, and one the audit lacks.
-        "#[allow(clippy::disallowed_types, reason = \"HOT-FIX(C9)\")]\nstruct A;\n",
+        "#[allow(clippy::disallowed_methods, reason = \"see LIFECYCLE(load)\")]\nfn a() {}\n",
+        // An id the audit lacks.
         "#[allow(clippy::disallowed_methods, reason = \"LIFECYCLE(C99)\")]\nfn a() {}\n",
         // A back-off explains a call, not a type.
         "#[allow(clippy::disallowed_types, reason = \"JAVA-BACKOFF\")]\nstruct A;\n",
@@ -675,6 +577,16 @@ fn the_scan_finds_what_it_looks_for() {
     ] {
         assert_eq!(check("a.rs", bad).len(), 1, "{bad}");
     }
+
+    let hot_fix = check(
+        "a.rs",
+        "#[allow(clippy::disallowed_types, reason = \"HOT-FIX(C4)\")]\nstruct A;\n",
+    );
+    assert_eq!(hot_fix.len(), 1, "{hot_fix:?}");
+    assert!(
+        hot_fix[0].contains("begins with no LIFECYCLE or JAVA-BACKOFF tag"),
+        "{hot_fix:?}"
+    );
 
     let file_level = "#![allow(clippy::disallowed_types, reason = \"a double\")]\n";
     assert_eq!(check("a.rs", file_level).len(), 1);
@@ -684,18 +596,6 @@ fn the_scan_finds_what_it_looks_for() {
     assert_eq!(check("a.rs", alias).len(), 2);
     let other = "#[allow(clippy::needless_range_loop)]\ntype Mutexes = Vec<u8>;\n";
     assert!(check("a.rs", other).is_empty());
-}
-
-#[test]
-fn uses_are_counted_per_id() {
-    let mut counted = BTreeMap::new();
-    count_uses(
-        "// HOT-FIX(M1)\nreason = \"HOT-FIX(C4), HOT-FIX(C5)\"\nreason = \"HOT-FIX(C4)\"",
-        &mut counted,
-    );
-    assert_eq!(counted.get("C4"), Some(&2));
-    assert_eq!(counted.get("C5"), Some(&1));
-    assert_eq!(counted.get("M1"), Some(&1));
 }
 
 #[test]
@@ -710,8 +610,7 @@ fn library_code_after_an_inline_test_module_is_still_scanned() {
     );
     assert!(!kept.contains("mod tests") && kept.contains("struct Late"));
     let audit = "";
-    let listed = BTreeSet::new();
-    let found = problems("a.rs", &kept, &listed, audit);
+    let found = problems("a.rs", &kept, audit);
     assert_eq!(found.len(), 1, "{found:?}");
     assert!(found[0].starts_with("a.rs:7:"), "{found:?}");
 }

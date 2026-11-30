@@ -44,7 +44,7 @@ These were read from the workspace at the time of writing, and checked with a pr
 - `cargo test --workspace` runs 2307 tests: unit, integration, the unit tests of the benchmark binaries, and the
   doctests (the READMEs are doctests).
 - Tests read three Cargo variables: `env!("CARGO_MANIFEST_DIR")` to read the workspace's sources
-  (`euhedral-core/tests/hot_fix_ratchet.rs`, `euhedral-gpu/tests/layering.rs`), and `env!("CARGO_TARGET_TMPDIR")` or the
+  (`euhedral-core/tests/lock_scanner.rs`, `euhedral-gpu/tests/layering.rs`), and `env!("CARGO_TARGET_TMPDIR")` or the
   test binary's own directory for scratch files (`euhedral-io` and `euhedral-gpu`, six sites).
 - Miri's nightly is selected with `RUSTUP_TOOLCHAIN` (`scripts/ci/miri-toolchain`), which outranks a
   `rust-toolchain.toml`. The GitHub workspace job sets the version with `rustup default`, which a `rust-toolchain.toml`
@@ -80,8 +80,9 @@ treats every crate the same way.
   `tests/*.rs` file is added.
 - **`CARGO_MANIFEST_DIR`:** rules_rust sets it at compile time to the sandbox's execution root, which no longer exists
   when the test runs. Setting `rustc_env = {"CARGO_MANIFEST_DIR": "<package>"}` (a path relative to the runfiles root,
-  where Bazel tests start) and making the workspace's sources `data` makes `hot_fix_ratchet` pass unedited. The ratchet
-  asserts exact counts per crate, so a missing source fails it rather than passing vacuously.
+  where Bazel tests start) and making the workspace's sources `data` makes `lock_scanner` pass unedited. The lock
+  scanner checks that every workspace member with a `src/` directory is scanned, so a missing source fails it rather
+  than passing vacuously.
 - **rustc flags:** `aquery` shows fastbuild passes `opt-level=0`, so `debug_assertions` are on as in `cargo test`.
   `-c opt` passes `opt-level=3`.
 
@@ -127,7 +128,7 @@ test (the shared generator gives an integration test its package's binaries). It
 - **Lints:** the `[lints]` table becomes a `rust_lint_config` on every target.
 - **Per-target extras that Cargo cannot express** live in `[package.metadata.bazel]` in the crate's `Cargo.toml`, which
   Cargo ignores:
-  - `test.<name>.workspace_sources = true` for `hot_fix_ratchet` and `layering`. It gives the test
+  - `test.<name>.workspace_sources = true` for `lock_scanner` and `layering`. It gives the test
     `data = ["//:workspace_sources"]` (one `sources` filegroup per crate, gathered at the root, because a glob cannot
     cross packages) and the package-relative `CARGO_MANIFEST_DIR`.
   - `test.<name>.cpus = N` becomes `tags = ["cpu:N"]`, so Bazel's scheduler reserves the cores a lattice test spins
@@ -465,7 +466,7 @@ merges before it.
      `BUILD.bazel` of every crate in the three worlds. Every test whose resolved features include
      `euhedral-memory/cuda` is tagged `gpu` and `external` from the first generated file, and the generator refuses
      to write if the testing world resolves that feature, so `bazel test //...` never opens the card without a grant;
-   - `[package.metadata.bazel]` for `hot_fix_ratchet` and `layering` and the `cpus` of the lattice tests, and the root
+   - `[package.metadata.bazel]` for `lock_scanner` and `layering` and the `cpus` of the lattice tests, and the root
      `workspace_sources` filegroup;
    - in the root `BUILD.bazel`, `exports_files(["Cargo.toml", "Cargo.lock", "MODULE.bazel", "cargo-bazel-lock.json",
      "mise.toml", "rust-toolchain.toml"])`, so the pin test can name those root files in its `data`;
@@ -533,7 +534,7 @@ merges before it.
    since `/cache` comes first on the image's PATH and earlier pull requests' jobs can write it. GitHub's twin runs the
    same steps on `ubuntu-latest` (Bazelisk, checked against `.bazelversion`), except on a run limited to one OS. Both
    jobs run when `changes` reports any crate affected. Every Rust, Cargo, BUILD, MODULE, `.bazel*` and generator file
-   does that, as does a file that a member's BUILD file names by label (the audit doc that `hot_fix_ratchet` reads).
+   does that, as does a file that a member's BUILD file names by label (the audit doc that `lock_scanner` reads).
    `test_workflow_twins.py` pins all of it.
 
    A pull request's `bazel` job uses the shared `ci-bazel` store, where an earlier pull request can have planted
@@ -587,7 +588,7 @@ them cached; a `<crate>_cuda` production target when a consumer module needs one
   step 5's first check.
 - **Windows runfiles:** tests that read `data` at run time need `--enable_runfiles` (applied only with
   `--enable_platform_specific_config`) and symlink rights on the runner. They are found by the generator, not by hand:
-  - every test with `data` (the `workspace_sources` key, today `hot_fix_ratchet` and `layering`);
+  - every test with `data` (the `workspace_sources` key, today `lock_scanner` and `layering`);
   - every test that reads `compile_data` at run time rather than through `include_*!`. Step 4 lists them with a search
     for `CARGO_MANIFEST_DIR` and `fs::read` under `tests/`, and gives them the same key.
 
