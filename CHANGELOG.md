@@ -3,6 +3,18 @@
 Changes to the lattice's execution model, newest first. Each entry says what changed, why, how to use it, its exact
 semantics and the tests that pin it.
 
+## Zero-allocation test coverage for the `Elsewhere` pooled `Retire` frame path (`euhedral-graph`, test) (2026-11-29)
+
+**What.** Adds `a_held_quantum_ref_retires_in_one_pooled_frame_with_no_allocations_after_warm_up` to `euhedral-graph/tests/stage_graph_lane_less_alloc.rs` and switches that test binary's counting allocator from a process-wide atomic to a thread-local `Cell` so multiple tests in the binary measure allocations independently. No production code changed.
+
+**Why.** `stage_graph_lane_less_alloc.rs` previously dropped each quantum's `QuantumRef` immediately after `StageGraph::start`, so every measured quantum concluded inline in its own last stage frame (`Ends::OwnFrame`) and never exercised the `Ends::Elsewhere` pooled `Kind::Retire` frame path.
+
+**How to use.** No API or behavior changes.
+
+**Semantics.** Production execution is unchanged. The new test keeps each quantum's `QuantumRef` across the initial stage-frame drain across completed, killed, and failed quanta, verifies the quantum remains live while held and does not retire inline inside `Drop`, then drains the stage queue a second time to run the offered `Kind::Retire` frame. Across the measured rounds after warm-up, it asserts zero allocations, exactly one extra frame (`Kind::Retire`) per quantum, and clean retirement of every quantum (`live() == 0`).
+
+**Tests.** `euhedral-graph`: `stage_graph_lane_less_alloc::a_held_quantum_ref_retires_in_one_pooled_frame_with_no_allocations_after_warm_up` (verified against a temporary non-pooled `offer_retirement` mutant to fail deterministically with 2 allocations per measured quantum while the existing own-frame test still passes) and `stage_graph_lane_less_alloc::a_quantum_with_no_lane_allocates_nothing_after_warm_up_and_runs_only_its_stages_frames`.
+
 ## `Planner::orders_pending` counts before offering, and `GiveBacks` / `Moves` use `MpscQueue` (memory) (2026-11-29)
 
 **What.** `Planner::claim_or_reclaim` now increments `orders_pending` before offering a give-back order to its queue, and rolls back `orders_pending` and the `ordered` byte counters cleanly if an offer were ever refused. Both `Planner`'s give-back order queue and `Mover`'s move completion queue now use unbounded `MpscQueue` instead of `MpmcQueue`, with the single `Consumer` handle held inside `GiveBacks`'s and `Moves`'s `SourceCell` state; `Mover::finish_task` delivers inline rather than silently dropping if an offer were ever refused.
