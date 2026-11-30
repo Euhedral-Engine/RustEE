@@ -14,6 +14,8 @@ use std::sync::{Arc, Weak};
 
 /// Chunk size of each worker's handle queue.
 const HANDLE_QUEUE_CHUNK: usize = 256;
+/// Minimum handle-list length before `add_handle` compacts completed handles.
+const MIN_COMPACT_HANDLES: usize = 64;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -49,11 +51,33 @@ struct Worker {
     producer: Producer<Entry, Multi>,
 }
 
-#[derive(Default)]
 struct State {
     workers: Vec<Worker>,
     /// Handles added so far, so a worker registering later starts with all of them.
     handles: Vec<Arc<dyn UpstreamHandle>>,
+    /// Length of `handles` at which `add_handle` compacts completed entries.
+    next_compact_len: usize,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            workers: Vec::new(),
+            handles: Vec::new(),
+            next_compact_len: MIN_COMPACT_HANDLES,
+        }
+    }
+}
+
+impl State {
+    fn compact_handles(&mut self) {
+        self.handles.retain(|handle| !handle.is_complete());
+        self.next_compact_len = self
+            .handles
+            .len()
+            .saturating_mul(2)
+            .max(MIN_COMPACT_HANDLES);
+    }
 }
 
 /// The upstream handles feeding one lattice, and the workers servicing them.
@@ -145,7 +169,7 @@ impl UpstreamRegistry {
         {
             return;
         }
-        state.handles.retain(|handle| !handle.is_complete());
+        state.compact_handles();
         for handle in &state.handles {
             offer(&worker.producer, handle);
         }
@@ -214,7 +238,9 @@ impl UpstreamRegistry {
     /// [`remove_handle`](Self::remove_handle) reports it complete.
     pub fn add_handle(&self, handle: Arc<dyn UpstreamHandle>) {
         let mut state = self.state.lock();
-        state.handles.retain(|handle| !handle.is_complete());
+        if state.handles.len() >= state.next_compact_len {
+            state.compact_handles();
+        }
         for worker in &state.workers {
             offer(&worker.producer, &handle);
         }
@@ -322,6 +348,7 @@ mod tests {
     struct Handle {
         sequence: u64,
         requested: AtomicU64,
+        complete_checks: AtomicU64,
         complete: AtomicBool,
     }
 
@@ -354,6 +381,7 @@ mod tests {
         }
 
         fn is_complete(&self) -> bool {
+            self.complete_checks.fetch_add(1, Ordering::Relaxed);
             self.complete.load(Ordering::Relaxed)
         }
     }
@@ -567,5 +595,79 @@ mod tests {
                 .count()
         });
         assert_eq!(stale, 0);
+    }
+
+    #[test]
+    fn adding_many_live_handles_scans_linearly() {
+        let registry = registry();
+        let count = 512usize;
+        let handles: Vec<_> = (0..count)
+            .map(|sequence| {
+                let handle = Handle::new(sequence as u64);
+                registry.add_handle(handle.clone());
+                handle
+            })
+            .collect();
+
+        let total_checks: u64 = handles
+            .iter()
+            .map(|handle| handle.complete_checks.load(Ordering::Relaxed))
+            .sum();
+        assert!(
+            total_checks <= (count * 2) as u64,
+            "expected amortized O(H) checks across {count} attaches, got {total_checks}"
+        );
+        assert_eq!(registry.upstream_handle_count(), count as u64);
+    }
+
+    #[test]
+    fn churning_completed_handles_stays_bounded_and_linear() {
+        let registry = registry();
+        let live_count = 10usize;
+        let churn_count = 500usize;
+        let live: Vec<_> = (0..live_count)
+            .map(|sequence| {
+                let handle = Handle::new(sequence as u64);
+                registry.add_handle(handle.clone());
+                handle
+            })
+            .collect();
+
+        let mut transient_checks = 0u64;
+        for index in 0..churn_count {
+            let handle = Handle::new((live_count + index) as u64);
+            registry.add_handle(handle.clone());
+            handle.complete.store(true, Ordering::Relaxed);
+            registry.remove_handle();
+            transient_checks += handle.complete_checks.load(Ordering::Relaxed);
+        }
+
+        let max_expected_len = (live_count * 2).max(MIN_COMPACT_HANDLES) + 1;
+        assert!(
+            registry.state.lock().handles.len() <= max_expected_len,
+            "retained handle list grew past bound: {} > {}",
+            registry.state.lock().handles.len(),
+            max_expected_len
+        );
+        let live_checks: u64 = live
+            .iter()
+            .map(|handle| handle.complete_checks.load(Ordering::Relaxed))
+            .sum();
+        let total_checks = live_checks + transient_checks;
+        assert!(
+            total_checks <= ((live_count + churn_count) * 4) as u64,
+            "expected linear checks under churn, got {total_checks}"
+        );
+
+        registry.register();
+        assert_eq!(registry.state.lock().handles.len(), live_count);
+        assert_eq!(registry.upstream_handle_count(), live_count as u64);
+        for _ in 0..live_count {
+            request(&registry, 1);
+        }
+        assert!(
+            live.iter()
+                .all(|handle| handle.requested.load(Ordering::Relaxed) == 1)
+        );
     }
 }

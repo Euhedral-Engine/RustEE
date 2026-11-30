@@ -472,7 +472,11 @@ impl UpstreamQueue {
 
     fn service(&mut self, mut pull: Option<Pull<'_>>, demand: u64) -> u64 {
         self.true_upstream_count();
-        if demand == 0 || self.cached_up_count == 0 {
+        if demand == 0 {
+            return 0;
+        }
+        if self.cached_up_count == 0 {
+            self.remove_completed_handles();
             return 0;
         }
 
@@ -600,16 +604,25 @@ impl UpstreamQueue {
         }
     }
 
-    /// Drops complete handles when the queue holds more entries than there are live handles.
+    /// Drops completed handles when at least half of the queued entries are dead (or none are
+    /// live), amortizing each sweep to O(1) work per completed handle. Individual completed
+    /// handles are otherwise dropped lazily as [`service`](Self::service) encounters them.
     fn remove_completed_handles(&mut self) {
-        self.flush_shuffle();
         if let Some(entry) = self
             .pending_request
             .take_if(|entry| entry.handle.is_complete())
         {
+            self.pending_stopped = false;
             self.observe_removal(&entry);
         }
         let held = u64::from(self.pending_request.is_some());
+        let queued = self.handles.size_long();
+        let buffered = self.shuffle.len() as u64;
+        let surplus = (queued + buffered + held).saturating_sub(self.cached_up_count);
+        if surplus == 0 || surplus < self.cached_up_count {
+            return;
+        }
+        self.flush_shuffle();
         let mut queued = self.handles.size_long();
         let mut surplus = (queued + held).saturating_sub(self.cached_up_count);
         while queued > 0 && surplus > 0 {
