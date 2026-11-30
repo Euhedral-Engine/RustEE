@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use euhedral_data_structures::queues::{Multi, Producer};
 
-use crate::sync::{AtomicI64, AtomicPtr, AtomicUsize as SyncAtomicUsize};
+use crate::sync::{AtomicPtr, AtomicU64 as SyncAtomicU64};
 
 /// Which lane of a [`LanePool`] a marker belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -126,10 +126,39 @@ impl fmt::Display for ControlError {
 impl std::error::Error for ControlError {}
 
 /// A source's event counter, which a [`RetireCell`] rings.
-pub(crate) type Bell = crate::sync::AtomicU64;
+pub(crate) type Bell = SyncAtomicU64;
 
-/// Sentinel stored in [`RetireCell::slot`] when no active entry is watching the cell.
-const NO_SLOT: usize = usize::MAX;
+/// Pending with no active watcher installed in [`RetireCell::state`].
+const PENDING_UNWATCHED: u64 = 0;
+
+/// High bit of [`RetireCell::state`]: set once the callback has arrived.
+///
+/// When clear, `0` (`PENDING_UNWATCHED`) means pending and unwatched, and `1..ARRIVED_BIT`
+/// encodes a watched slab slot as `slot + 1`. When set, the lower 32 bits hold `status as u32`.
+const ARRIVED_BIT: u64 = 1u64 << 63;
+
+#[inline]
+const fn encode_arrived(status: i32) -> u64 {
+    ARRIVED_BIT | (status as u32 as u64)
+}
+
+#[inline]
+fn encode_watched(slot: usize) -> Option<u64> {
+    let slot_u64 = u64::try_from(slot).ok()?;
+    if slot_u64 >= ARRIVED_BIT - 1 {
+        return None;
+    }
+    Some(slot_u64 + 1)
+}
+
+#[inline]
+const fn decode_status(state: u64) -> Option<i32> {
+    if (state & ARRIVED_BIT) == 0 {
+        None
+    } else {
+        Some(state as u32 as i32)
+    }
+}
 
 /// Notification target claimed by a [`Completions`](crate::Completions) on a [`RetireCell`].
 ///
@@ -140,7 +169,7 @@ pub(crate) struct RetireNotify {
     events: Bell,
     arrived: Option<Producer<usize, Multi>>,
     #[cfg(all(loom, test))]
-    pushed: SyncAtomicUsize,
+    pushed_mask: SyncAtomicU64,
 }
 
 impl RetireNotify {
@@ -149,7 +178,7 @@ impl RetireNotify {
             events: Bell::new(0),
             arrived: Some(arrived),
             #[cfg(all(loom, test))]
-            pushed: SyncAtomicUsize::new(NO_SLOT),
+            pushed_mask: SyncAtomicU64::new(0),
         }
     }
 
@@ -159,7 +188,7 @@ impl RetireNotify {
             events: Bell::new(0),
             arrived: None,
             #[cfg(all(loom, test))]
-            pushed: SyncAtomicUsize::new(NO_SLOT),
+            pushed_mask: SyncAtomicU64::new(0),
         }
     }
 
@@ -173,10 +202,22 @@ impl RetireNotify {
 
     fn push_arrived(&self, slot: usize) {
         #[cfg(all(loom, test))]
-        self.pushed.store(slot, Ordering::Release);
+        if slot < 64 {
+            self.pushed_mask.fetch_or(1u64 << slot, Ordering::Release);
+        }
         if let Some(arrived) = &self.arrived {
             let _ = arrived.offer(slot);
         }
+    }
+
+    #[cfg(all(loom, test))]
+    fn take_pushed_mask(&self) -> u64 {
+        self.pushed_mask.swap(0, Ordering::AcqRel)
+    }
+
+    #[cfg(all(loom, test))]
+    fn pushed_mask(&self) -> u64 {
+        self.pushed_mask.load(Ordering::Acquire)
     }
 }
 
@@ -189,17 +230,15 @@ impl RetireNotify {
 /// own cell.
 #[derive(Debug)]
 pub struct RetireCell {
-    /// `PENDING`, or the status the callback stored.
-    state: AtomicI64,
+    /// Packed pending/watched/arrived state (see [`PENDING_UNWATCHED`] and [`ARRIVED_BIT`]).
+    state: SyncAtomicU64,
     /// The notification target of the [`Completions`](crate::Completions) that waits for this cell:
     /// a [`RetireNotify`] the cell holds a strong reference to (`Arc::into_raw`), or null. At most
     /// one source claims a cell.
     bell: AtomicPtr<RetireNotify>,
-    /// The slab slot index currently watching this cell in the claiming source, or `NO_SLOT`.
-    slot: SyncAtomicUsize,
     /// When the callback arrived: 1 + nanoseconds since the process's first stamp, or 0 before. Written before the
     /// status exchange, so whoever sees the status sees the stamp.
-    arrived_at: crate::sync::AtomicU64,
+    arrived_at: SyncAtomicU64,
 }
 
 /// The origin of [`RetireCell`] stamps.
@@ -208,33 +247,32 @@ fn stamp_origin() -> Instant {
     *ORIGIN.get_or_init(Instant::now)
 }
 
-const PENDING: i64 = i64::MIN;
-
 impl RetireCell {
     /// A cell no callback has filled.
     pub fn new() -> Self {
-        // The origin is set here, so the callback never initialises it.
+        // The origin is set here, so the callback never initializes it.
         stamp_origin();
         Self {
-            state: AtomicI64::new(PENDING),
+            state: SyncAtomicU64::new(PENDING_UNWATCHED),
             bell: AtomicPtr::new(std::ptr::null_mut()),
-            slot: SyncAtomicUsize::new(NO_SLOT),
-            arrived_at: crate::sync::AtomicU64::new(0),
+            arrived_at: SyncAtomicU64::new(0),
         }
     }
 
-    /// The callback's one exchange: the status of the work before the retirement (0 for success),
-    /// an arrival push if a slot is watching, and one add to the doorbell if a source claimed the
-    /// cell.
+    /// The callback's one exchange: stores the status of the work before the retirement (0 for
+    /// success), claims any watched slot in the same atomic swap, and notifies the claiming source
+    /// with one arrival push and doorbell increment.
     ///
-    /// Both `state` and `slot` use sequentially consistent read-modify-writes ordered against
-    /// `ring` and `watch`:
+    /// `state` packs pending/watched/arrived into a single atomic word so `arrive` touches `state`
+    /// once with `SeqCst` and never modifies it again:
     /// - Against `ring`: either `ring` installed `bell` before `state.swap` (so this call sees
-    ///   `bell` and rings it), or `state.swap` preceded `ring`'s `state` check (so the source sees
-    ///   the cell filled).
-    /// - Against `watch`: either `watch` installed `slot` before `slot.swap` (so this call sees
-    ///   `slot` and pushes it to `arrived` before ringing `events`), or `state.swap` preceded
-    ///   `watch`'s `state.load` (so `watch` reports `Ok(true)` immediately).
+    ///   `bell` and rings it), or `state.swap` preceded `ring`'s `state.fetch_add(0, SeqCst)` (so
+    ///   the source sees the cell filled).
+    /// - Against `watch`: either `watch` installed `slot + 1` before `state.swap` (so this call
+    ///   receives `slot + 1` and pushes `slot` before ringing `events`), or `state.swap` preceded
+    ///   `watch`'s `compare_exchange` (so `watch` observes `ARRIVED_BIT` and returns `Ok(true)`).
+    /// - Against `rearm`: because `arrive` never touches `state` again after `swap`, a delayed
+    ///   callback from a settled retirement cannot disturb a slot installed after `rearm`.
     #[allow(
         unsafe_code,
         reason = "the bell is an `Arc::into_raw` the cell keeps alive; SAFETY below"
@@ -246,15 +284,19 @@ impl RetireCell {
             u64::try_from(nanos).unwrap_or(u64::MAX - 1) + 1,
             Ordering::Relaxed,
         );
-        self.state.swap(i64::from(status), Ordering::SeqCst);
-        let watched = self.slot.swap(NO_SLOT, Ordering::SeqCst);
+        let prev = self.state.swap(encode_arrived(status), Ordering::SeqCst);
+        let watched = if (prev & ARRIVED_BIT) == 0 && prev != PENDING_UNWATCHED {
+            usize::try_from(prev - 1).ok()
+        } else {
+            None
+        };
         let bell = self.bell.load(Ordering::Acquire);
         if !bell.is_null() {
             // SAFETY: a non-null bell is an `Arc::into_raw` that the cell owns a strong reference to until it drops, and
             // `&self` keeps the cell alive.
             let notify = unsafe { &*bell };
-            if watched != NO_SLOT {
-                notify.push_arrived(watched);
+            if let Some(slot) = watched {
+                notify.push_arrived(slot);
             }
             notify.fetch_add(1, Ordering::Release);
         }
@@ -287,7 +329,7 @@ impl RetireCell {
         ) {
             Ok(_) => {
                 // Orders this claim against a callback that is running: either it reads this write and rings the bell,
-                // or this reads its status.
+                // or this reads its status. Adding 0 preserves every packed bit in `state`.
                 self.state.fetch_add(0, Ordering::SeqCst);
                 true
             }
@@ -304,43 +346,44 @@ impl RetireCell {
         self.bell.load(Ordering::Acquire) == Arc::as_ptr(notify).cast_mut()
     }
 
-    /// Installs `slot` as the active watcher on this cell if none is installed yet.
+    /// Installs `slot` as the active watcher on this cell if it is pending and unwatched.
     ///
     /// Returns:
-    /// - `Ok(true)` if the callback has already arrived (with `slot` cleared back to `NO_SLOT`);
+    /// - `Ok(true)` if the callback has already arrived;
     /// - `Ok(false)` if `slot` is now installed and the callback will push `slot` on arrival;
-    /// - `Err(())` if another active slot is already watching this cell (caller falls back to
-    ///   blind polling).
+    /// - `Err(())` if `slot` cannot be encoded or another active slot is already watching this cell
+    ///   (caller falls back to blind polling).
     pub(crate) fn watch(&self, slot: usize) -> Result<bool, ()> {
-        debug_assert!(slot != NO_SLOT, "watched slot index must not equal NO_SLOT");
-        if self
-            .slot
-            .compare_exchange(NO_SLOT, slot, Ordering::SeqCst, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(());
+        let encoded = encode_watched(slot).ok_or(())?;
+        match self.state.compare_exchange(
+            PENDING_UNWATCHED,
+            encoded,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => Ok(false),
+            Err(cur) if (cur & ARRIVED_BIT) != 0 => Ok(true),
+            Err(_) => Err(()),
         }
-        if self.state.load(Ordering::SeqCst) != PENDING {
-            // Clear our slot if `arrive` did not already swap it out.
-            let _ = self
-                .slot
-                .compare_exchange(slot, NO_SLOT, Ordering::AcqRel, Ordering::Relaxed);
-            return Ok(true);
-        }
-        Ok(false)
     }
 
     /// Removes `slot` as the active watcher if it is still installed (safe no-op if `arrive`
-    /// already swapped it out).
+    /// already swapped it out or another slot is watching).
     pub(crate) fn unwatch(&self, slot: usize) {
-        let _ = self
-            .slot
-            .compare_exchange(slot, NO_SLOT, Ordering::AcqRel, Ordering::Relaxed);
+        let Some(encoded) = encode_watched(slot) else {
+            return;
+        };
+        let _ = self.state.compare_exchange(
+            encoded,
+            PENDING_UNWATCHED,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
     }
 
     /// Whether the callback arrived.
     pub fn arrived(&self) -> bool {
-        self.state.load(Ordering::Acquire) != PENDING
+        (self.state.load(Ordering::Acquire) & ARRIVED_BIT) != 0
     }
 
     /// When the callback arrived, once it did (the clock read at the start of [`arrive`](Self::arrive)).
@@ -353,21 +396,20 @@ impl RetireCell {
 
     /// The status the callback stored, once it arrived.
     pub fn status(&self) -> Option<i32> {
-        match self.state.load(Ordering::Acquire) {
-            PENDING => None,
-            status => Some(status as i32),
-        }
+        decode_status(self.state.load(Ordering::Acquire))
     }
 
     /// Readies the cell for another retirement. Only once the last one arrived and was settled.
     pub fn rearm(&self) {
-        debug_assert_eq!(
-            self.slot.load(Ordering::Acquire),
-            NO_SLOT,
+        debug_assert!(
+            {
+                let cur = self.state.load(Ordering::Acquire);
+                (cur & ARRIVED_BIT) != 0 || cur == PENDING_UNWATCHED
+            },
             "cannot rearm a RetireCell while a Completions entry still watches it"
         );
         self.arrived_at.store(0, Ordering::Relaxed);
-        self.state.store(PENDING, Ordering::Release);
+        self.state.store(PENDING_UNWATCHED, Ordering::Release);
     }
 }
 
@@ -680,6 +722,46 @@ mod tests {
             Some(3),
             "what the source looks at after the claim"
         );
+    }
+
+    #[test]
+    fn retire_cell_packed_state_round_trips_statuses_and_watch_bounds() {
+        let cell = RetireCell::new();
+        assert!(!cell.arrived());
+        assert_eq!(cell.status(), None);
+
+        // Watch slot 0 (encoded as 1), reject duplicate watcher, ignore mismatched unwatch.
+        assert_eq!(cell.watch(0), Ok(false));
+        assert_eq!(cell.watch(1), Err(()));
+        assert!(!cell.arrived());
+        assert_eq!(cell.status(), None);
+        cell.unwatch(99);
+        assert_eq!(cell.watch(1), Err(()));
+        cell.unwatch(0);
+        assert_eq!(cell.watch(1), Ok(false));
+        cell.unwatch(1);
+
+        // Slot encoding upper bound: `ARRIVED_BIT - 2` succeeds; `ARRIVED_BIT - 1` and above fail.
+        if let Ok(limit) = usize::try_from(ARRIVED_BIT - 1) {
+            assert_eq!(cell.watch(limit), Err(()));
+            assert_eq!(cell.watch(usize::MAX), Err(()));
+            assert_eq!(cell.watch(limit - 1), Ok(false));
+            cell.unwatch(limit - 1);
+        }
+
+        // Round-trip every boundary i32 status across rearm cycles.
+        for status in [0, 1, -1, i32::MIN, i32::MAX] {
+            assert_eq!(cell.watch(7), Ok(false));
+            cell.arrive(status);
+            assert!(cell.arrived());
+            assert_eq!(cell.status(), Some(status));
+            assert_eq!(cell.watch(8), Ok(true));
+            cell.unwatch(7);
+            assert_eq!(cell.status(), Some(status));
+            cell.rearm();
+            assert!(!cell.arrived());
+            assert_eq!(cell.status(), None);
+        }
     }
 
     #[derive(Debug)]
@@ -1057,14 +1139,91 @@ mod loom_tests {
             callback.join().unwrap();
             if !already_arrived {
                 assert_eq!(
-                    notify.pushed.load(Ordering::Acquire),
-                    42,
+                    notify.pushed_mask(),
+                    1u64 << 42,
                     "watch saw pending, so arrive must push the watched slot"
                 );
                 assert!(
                     notify.load(Ordering::Acquire) >= 1,
                     "watch saw pending, so arrive must ring the bell"
                 );
+            }
+        });
+    }
+
+    /// A first callback races `watch(slot1)`, then the cell is rearmed and watched by `slot2` for
+    /// a second retirement while the first callback may still be finishing. The first callback
+    /// must never steal `slot2`, and the second callback must deliver `slot2` (or the second
+    /// `watch` observes the second arrival directly).
+    #[test]
+    fn loom_a_rearmed_watch_never_loses_its_arrival_to_a_prior_callback() {
+        const SLOT1: usize = 1;
+        const SLOT2: usize = 2;
+
+        loom::model(|| {
+            let cell = Arc::new(RetireCell::new());
+            let notify = std::sync::Arc::new(RetireNotify::bell_only());
+            assert!(cell.ring(&notify));
+
+            let cb1 = {
+                let cell = cell.clone();
+                thread::spawn(move || cell.arrive(1))
+            };
+
+            let already1 = cell.watch(SLOT1).expect("first sole watcher");
+            if already1 || cell.arrived() {
+                if !already1 {
+                    cell.unwatch(SLOT1);
+                }
+                assert_eq!(cell.status(), Some(1));
+                cell.rearm();
+                let already2 = cell.watch(SLOT2).expect("second sole watcher");
+                assert!(!already2, "second retirement has not arrived yet");
+
+                cb1.join().unwrap();
+                let spurious = notify.take_pushed_mask();
+                assert_eq!(
+                    spurious & (1u64 << SLOT2),
+                    0,
+                    "first callback must never steal the second watcher's slot"
+                );
+                assert!(!cell.arrived(), "second retirement has still not arrived");
+
+                let cb2 = {
+                    let cell = cell.clone();
+                    thread::spawn(move || cell.arrive(2))
+                };
+                cb2.join().unwrap();
+                assert_ne!(
+                    notify.pushed_mask() & (1u64 << SLOT2),
+                    0,
+                    "second callback must push the second watcher's slot"
+                );
+                assert_eq!(cell.status(), Some(2));
+            } else {
+                cb1.join().unwrap();
+                assert_ne!(
+                    notify.take_pushed_mask() & (1u64 << SLOT1),
+                    0,
+                    "first callback must push the first watcher's slot"
+                );
+                assert_eq!(cell.status(), Some(1));
+
+                cell.rearm();
+                let cb2 = {
+                    let cell = cell.clone();
+                    thread::spawn(move || cell.arrive(2))
+                };
+                let already2 = cell.watch(SLOT2).expect("second sole watcher");
+                cb2.join().unwrap();
+                if !already2 {
+                    assert_ne!(
+                        notify.pushed_mask() & (1u64 << SLOT2),
+                        0,
+                        "second watch saw pending, so second callback must push SLOT2"
+                    );
+                }
+                assert_eq!(cell.status(), Some(2));
             }
         });
     }

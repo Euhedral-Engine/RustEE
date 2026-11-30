@@ -8,6 +8,7 @@
 
 mod common;
 
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Barrier};
 
@@ -1132,7 +1133,7 @@ fn many_distinct_blocked_order_keys_preserve_per_key_fifo_order() {
     rig.sources[0].request(1);
     let ran = rig.probe.ran();
     assert_eq!(ran.len(), (KEYS * 2 + 1) as usize);
-    let mut pos = std::collections::HashMap::with_capacity(ran.len());
+    let mut pos = HashMap::with_capacity(ran.len());
     for (idx, &tag) in ran.iter().enumerate() {
         pos.insert(tag, idx);
     }

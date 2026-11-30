@@ -1336,7 +1336,7 @@ impl Completions {
     }
 
     /// Evaluates one active entry currently linked in `lists.polled`, unlinking it in O(1) if it
-    /// finishes (completed, cancelled, pool gone, or panicked) and promoting its chain in the same
+    /// finishes (completed, canceled, pool gone, or panicked) and promoting its chain in the same
     /// scan.
     fn eval_polled_slot(
         &self,
