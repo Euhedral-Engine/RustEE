@@ -53,17 +53,6 @@ use euhedral_data_structures::queues::{Consumer, Producer, Single, SpscQueue};
 use euhedral_data_structures::sync::HotScope;
 use euhedral_hashing::hasher_api::mix_with_zero_check;
 
-/// Locks a mutex for the engines' remaining shared tables, taking the state of a lock a panic poisoned.
-/// A macro, so that it names no lock type; the fields it locks carry their `HOT-FIX` tags.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-macro_rules! lock {
-    ($mutex:expr) => {
-        $mutex
-            .lock()
-            .unwrap_or_else(::std::sync::PoisonError::into_inner)
-    };
-}
-
 /// What turns a completed operation's result into the frame that continues the work.
 pub type Continuation<T> = Box<dyn FnOnce(T) -> Box<dyn Frame> + Send>;
 
@@ -1060,14 +1049,14 @@ type Platform = win::Engine;
 ///   drops, without running `execute`; any panic in a frame's finalizer (or in dropping its panic
 ///   payload) is contained so remaining frames still finalize and unwinding drops do not abort.
 ///
-/// **Who does what.** `request` and `pull` run at every visit of a worker, and reaping asks the kernel (a system call
-/// and a lock) and calls the application's continuations, which is heavy and high-frequency work. So they only hand
+/// **Who does what.** `request` and `pull` run at every visit of a worker, and reaping asks the kernel (a system call)
+/// and calls the application's continuations, which is heavy and high-frequency work. So they only hand
 /// out: they pass on the continuations that were already reaped, within the demand, and never ask the engine for
 /// anything. The reaping
 /// (looking at the kernel's completions, resubmitting a short read, calling each operation's
 /// continuation to build its frame) is the work of a *key frame*: the source owns one, and a
 /// `request` pushes it into the lattice while operations are in flight and no reap frame is out. A reap is long work (a
-/// system call, the operation table's lock, the application's continuations), so it leaves only through a `request`'s
+/// system call and the application's continuations), so it leaves only through a `request`'s
 /// push. A `pull` neither pushes it nor hands it out (a worker handed it by a pull would run it through its executor
 /// with the handle's lock held).
 /// Reaping drains every ended operation from the engine into the internal ready queue regardless of

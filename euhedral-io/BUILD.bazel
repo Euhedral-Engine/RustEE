@@ -292,3 +292,47 @@ rust_test(
     ),
     version = "0.1.0",
 )
+
+rust_test(
+    name = "uring_poll_alloc_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_features = [
+        "async-io",
+        "default",
+    ],
+    crate_name = "uring_poll_alloc",
+    crate_root = "tests/uring_poll_alloc.rs",
+    deps = [
+        "//euhedral-core:euhedral_core",
+        "//euhedral-data-structures:euhedral_data_structures",
+        "//euhedral-hashing:euhedral_hashing",
+        ":euhedral_io",
+    ] + select({
+        "@platforms//os:linux": [
+            "@crates//:io-uring",
+            "@crates//:libc",
+        ],
+        "@platforms//os:windows": ["@crates//:windows-sys"],
+        "//conditions:default": [],
+    }),
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/uring_poll_alloc.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)

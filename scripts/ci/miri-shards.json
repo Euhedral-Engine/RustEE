@@ -269,5 +269,13 @@
   "commands": [
    "cargo miri test -p euhedral-io --lib -- win::slab::tests:: win::handles::tests::"
   ]
+ },
+ {
+  "name": "io: uring op slab",
+  "crate": "euhedral-io",
+  "seeds": 8,
+  "commands": [
+   "cargo miri test -p euhedral-io --lib -- uring::ops::tests::"
+  ]
  }
 ]
