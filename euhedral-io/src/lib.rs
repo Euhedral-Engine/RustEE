@@ -1921,7 +1921,7 @@ impl AsyncIo {
     }
 
     /// The per-source id hash assigned to this source's reap frame.
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
     pub(crate) fn key_id(&self) -> u64 {
         mix_with_zero_check(std::ptr::from_ref(self).cast::<()>().addr() as u64)
     }
