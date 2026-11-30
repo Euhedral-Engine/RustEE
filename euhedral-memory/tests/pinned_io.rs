@@ -9,7 +9,6 @@
 )]
 
 use std::mem::forget;
-use std::slice;
 use std::sync::Arc;
 
 use euhedral_memory::fake::FakePinnedHost;
@@ -275,6 +274,7 @@ fn leaking_host_loans_keeps_slot_leased_and_allocation_live() {
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 mod async_io_integration {
     use std::path::PathBuf;
+    use std::slice;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 

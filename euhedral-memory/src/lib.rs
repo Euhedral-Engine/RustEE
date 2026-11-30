@@ -17,6 +17,8 @@
 //! - [`deferred`]: blocking driver calls (frees, unloads) held by a [`DeferredCalls`] lattice source until no lane has work
 //!   in flight (or a bound forces them), instead of made where the memory is dropped: a call on another thread still makes
 //!   every stream's enqueue wait for the running kernels.
+//! - [`host`]: probing effective physical host memory limits and availability ([`HostMemory`],
+//!   [`probe_host_memory`]) via `euhedral-hardware-utils`.
 //! - `fake` (feature `fake`): [`fake::FakePinnedHost`], a deterministic pinned-host [`Backend`] backed by real
 //!   host memory with `PinnedHost` size-class rounding, live/held/peak accounting, capacity limits, failure
 //!   injection, and address/size checks on free.
@@ -52,6 +54,7 @@ pub mod cuda;
 pub mod deferred;
 #[cfg(feature = "fake")]
 pub mod fake;
+pub mod host;
 #[cfg(feature = "io")]
 pub mod io;
 pub mod planner;
@@ -61,6 +64,7 @@ pub use admission::{Admission, Placed, PlanItem, PlanRequest, Reservation, Tiers
 pub use arena::{BackendCalls, SCRATCH_MIN, ScratchArena, ScratchLease, SlotArena, SlotLease};
 pub use backend::{AllocError, Allocation, Backend, Block, Reaper, Retired};
 pub use deferred::{Bounds, Deferral, DeferredCalls, Place, PoolAttached, Ticket, WeakDeferral};
+pub use host::{HostMemory, probe_host_memory};
 #[cfg(feature = "io")]
 pub use io::{HostAllocation, HostSlotLease, IoLoanError};
 pub use planner::{

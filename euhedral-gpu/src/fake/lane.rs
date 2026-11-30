@@ -136,22 +136,59 @@ impl LaneStream for FakeLaneEnqueue<'_> {
     }
 }
 
-fn gpu_error(error: ControlError) -> GpuError {
-    match error {
-        ControlError::Busy => GpuError::Busy,
-        ControlError::Invalid(what) | ControlError::Failed(what) => GpuError::Invalid(what),
-    }
-}
-
 impl FakeQueue {
     /// Appends an operation to this lane.
     pub(crate) fn push_op(&self, op: QOp) {
         self.gpu.push(self.global(), self.lane.0, op);
     }
 
+    /// Validates `marker` against this lane's pool and returns `Some((target, value))` when a device wait is needed.
+    fn validate_wait(&self, marker: Marker) -> Result<Option<(usize, u64)>, GpuError> {
+        let offset = match marker.lane.0.checked_sub(self.first) {
+            Some(offset) if usize::from(offset) < self.count => usize::from(offset),
+            _ => {
+                return Err(GpuError::Invalid(format!(
+                    "{} lane {} is not a lane of this stream's pool",
+                    marker.queue, marker.lane.0
+                )));
+            }
+        };
+        let target = self.base + offset;
+        let st = self.gpu.lock();
+        let lane = &st.lanes[target];
+        // A marker of another queue is refused, whatever its lane and value say.
+        if lane.id != marker.queue {
+            return Err(GpuError::Invalid(format!(
+                "{} lane {} is not a lane of this stream's pool",
+                marker.queue, marker.lane.0
+            )));
+        }
+        if marker.value == 0 {
+            return Ok(None);
+        }
+        if marker.value > lane.marks_enqueued {
+            return Err(GpuError::Invalid("a marker that was never made".into()));
+        }
+        if target == self.global() || marker.value <= lane.marks_run {
+            return Ok(None);
+        }
+        Ok(Some((target, marker.value)))
+    }
+
     /// Later work on this lane waits for `marker`.
     pub(crate) fn await_now(&self, marker: Marker) -> Result<(), GpuError> {
-        self.await_marker(marker).map_err(gpu_error)
+        self.gpu.alive()?;
+        if let Some((target, value)) = self.validate_wait(marker)? {
+            self.gpu.push(
+                self.global(),
+                self.lane.0,
+                QOp::Await {
+                    lane: target,
+                    value,
+                },
+            );
+        }
+        Ok(())
     }
 }
 
@@ -185,18 +222,25 @@ impl Lane for FakeQueue {
         })
     }
 
-    fn submit_marked<R>(
+    fn submit_marked_after<R>(
         &self,
+        waits: &[Marker],
         f: impl FnOnce(&mut FakeLaneEnqueue<'_>) -> Result<R, GpuError>,
     ) -> Result<(R, Marker), GpuError> {
         self.gpu.alive()?;
-        // The refusal comes here, before the work.
+        for &marker in waits {
+            self.validate_wait(marker)?;
+        }
+        // The refusal comes here, before any wait or work.
         self.gpu.reserve_mark(self.global())?;
         // Given back on an error and on a panic in `f`; kept once the marker is pushed.
         let mut reservation = Reservation {
             queue: self,
             kept: false,
         };
+        for &marker in waits {
+            self.await_now(marker)?;
+        }
         let result = f(&mut FakeLaneEnqueue { queue: self })?;
         let value = self.gpu.push_reserved_mark(self.global(), self.lane.0);
         reservation.kept = true;
@@ -226,46 +270,7 @@ impl Drop for Reservation<'_> {
 
 impl LaneControl for FakeQueue {
     fn await_marker(&self, marker: Marker) -> Result<(), ControlError> {
-        self.gpu.alive().map_err(control_error)?;
-        let offset = match marker.lane.0.checked_sub(self.first) {
-            Some(offset) if usize::from(offset) < self.count => usize::from(offset),
-            _ => {
-                return Err(ControlError::Invalid(format!(
-                    "{} lane {} is not a lane of this stream's pool",
-                    marker.queue, marker.lane.0
-                )));
-            }
-        };
-        let target = self.base + offset;
-        {
-            let st = self.gpu.lock();
-            let lane = &st.lanes[target];
-            // A marker of another queue is refused, whatever its lane and value say.
-            if lane.id != marker.queue {
-                return Err(ControlError::Invalid(format!(
-                    "{} lane {} is not a lane of this stream's pool",
-                    marker.queue, marker.lane.0
-                )));
-            }
-            if target == self.global() {
-                return Ok(());
-            }
-            if marker.value > lane.marks_enqueued {
-                return Err(ControlError::Invalid("a marker that was never made".into()));
-            }
-            if marker.value <= lane.marks_run {
-                return Ok(());
-            }
-        }
-        self.gpu.push(
-            self.global(),
-            self.lane.0,
-            QOp::Await {
-                lane: target,
-                value: marker.value,
-            },
-        );
-        Ok(())
+        self.await_now(marker).map_err(control_error)
     }
 
     fn notify_retired(&self, cell: &Arc<RetireCell>) -> Result<(), ControlError> {
