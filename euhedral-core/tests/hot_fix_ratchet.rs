@@ -1,17 +1,13 @@
-//! The hot-path lock ratchet. Every hot-path lock the audit lists carries a `HOT-FIX(<id>)` tag; the set of ids, and
-//! the number of places each id is used, only shrink; and no other `allow` of a disallowed type or blocking call
-//! enters the library sources unexplained.
+//! The hot-path lock ratchet, now locked at zero. Every hot-path lock the audit listed has been removed: no library
+//! source may carry a `HOT-FIX(<id>)` tag or a `lock!` call site, and no other `allow` of a disallowed type or
+//! blocking call may enter the library sources unexplained.
 //!
-//! - A change that replaces a lock deletes its tags and lowers or deletes its entry in [`HOT_FIX_TAGS`]. A tag used
-//!   in one more place, or an id that appears anew, fails until the list says so on purpose.
 //! - A change that adds a lock for start, stop or rebalance state uses `LifecycleMutex` or `LifecycleRwLock`; the
 //!   workspace lint (`clippy.toml`) refuses the standard lock types everywhere else.
 //! - Every `allow(clippy::disallowed_types)` or `allow(clippy::disallowed_methods)` in the library sources begins its
-//!   reason with `HOT-FIX(<id>)` (one or more, comma separated, each listed), `LIFECYCLE(<id>)` (a row of the audit)
-//!   or, for a call, `JAVA-BACKOFF`; or it is a test-only `cfg_attr`, or a file-level allow of a file on
-//!   [`EXEMPT_FILES`].
-//! - A file that locks through the `lock!` macro, which names no lock type, has its call sites counted per file
-//!   ([`LOCK_MACRO_SITES`]); the count only shrinks.
+//!   reason with `LIFECYCLE(<id>)` (a row of the audit) or, for a call, `JAVA-BACKOFF`; or it is a test-only
+//!   `cfg_attr`, or a file-level allow of a file on [`EXEMPT_FILES`].
+//! - No library source may call the `lock!` macro (which names no lock type, so the lint cannot see it).
 //! - A type alias may not name a lock type: the lint reports the alias, not its uses, so an alias would hide the lock
 //!   from every site that uses it.
 
@@ -21,15 +17,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-
-/// The `HOT-FIX(<id>)` ids that the library sources carry today, one per finding of the audit, and the number of
-/// places each is used (its field, each use the lint reports, its marker comment).
-const HOT_FIX_TAGS: &[(&str, usize)] = &[];
-
-/// The `lock!(..)` call sites by file (the macro names no lock type, so the lint cannot see them), with the ids of the
-/// audit the locks it takes belong to. A file's count only shrinks (a change that removes sites lowers it), and is 0
-/// once none of its ids is listed in [`HOT_FIX_TAGS`]; a file not listed here has no site.
-const LOCK_MACRO_SITES: &[(&str, &[&str], usize)] = &[];
 
 /// Files whose file-level `allow` of a disallowed type is part of their design.
 const EXEMPT_FILES: &[&str] = &[
@@ -513,32 +500,11 @@ fn the_member_parser_reads_every_spelling_it_accepts_and_refuses_the_rest() {
 }
 
 #[test]
-fn the_hot_fix_tags_and_their_uses_are_exactly_the_listed_ones() {
+fn there_are_no_hot_fix_tags() {
     let found = uses();
-    let listed: BTreeMap<String, usize> = HOT_FIX_TAGS
-        .iter()
-        .map(|(id, uses)| ((*id).to_owned(), *uses))
-        .collect();
-    assert_eq!(listed.len(), HOT_FIX_TAGS.len(), "an id is listed twice");
-    let differing: Vec<String> = listed
-        .keys()
-        .chain(found.keys())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .filter(|id| listed.get(*id) != found.get(*id))
-        .map(|id| {
-            format!(
-                "{id}: listed {:?}, found {:?}",
-                listed.get(id),
-                found.get(id)
-            )
-        })
-        .collect();
     assert!(
-        differing.is_empty(),
-        "lower or delete the entries of HOT_FIX_TAGS for the tags this change removed; an id or a use that is new is a \
-         new hot lock:\n{}",
-        differing.join("\n")
+        found.is_empty(),
+        "no HOT-FIX tags remain in the workspace; found:\n{found:?}"
     );
 }
 
@@ -589,15 +555,15 @@ fn lock_site_problems(
 }
 
 #[test]
-fn the_lock_macro_sites_are_the_listed_ones() {
-    let listed: BTreeSet<&str> = HOT_FIX_TAGS.iter().map(|(id, _)| *id).collect();
+fn there_are_no_lock_macro_sites() {
+    let listed = BTreeSet::new();
     let mut found: BTreeMap<String, usize> = BTreeMap::new();
     for (path, text) in sources() {
-        if path.starts_with("euhedral-io/src/") && lock_sites(&text) > 0 {
+        if lock_sites(&text) > 0 {
             found.insert(path, lock_sites(&text));
         }
     }
-    let problems = lock_site_problems(LOCK_MACRO_SITES, &listed, found);
+    let problems = lock_site_problems(&[], &listed, found);
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
@@ -661,10 +627,6 @@ fn the_stage_graph_path_names_no_lock_and_carries_no_hot_fix_tag() {
         assert!(locks.is_empty(), "{file} names a lock: {locks:?}");
         assert!(!text.contains(HOT_FIX), "{file} carries a HOT-FIX tag");
     }
-    let listed: BTreeSet<&str> = HOT_FIX_TAGS.iter().map(|(id, _)| *id).collect();
-    for id in ["G10", "G11", "G12", "G13", "G14", "G15"] {
-        assert!(!listed.contains(id), "{id} is fixed: it may not be listed");
-    }
 }
 
 #[test]
@@ -677,17 +639,9 @@ fn code_words_skip_comments() {
 }
 
 #[test]
-fn every_listed_id_is_a_finding_of_the_audit() {
-    let audit = audit();
-    for (id, _) in HOT_FIX_TAGS {
-        assert!(is_a_finding(&audit, id), "`{id}` is no row of {AUDIT}");
-    }
-}
-
-#[test]
 fn every_disallowed_allow_is_explained_and_no_alias_hides_a_lock() {
     let audit = audit();
-    let listed: BTreeSet<&str> = HOT_FIX_TAGS.iter().map(|(id, _)| *id).collect();
+    let listed = BTreeSet::new();
     let mut found = Vec::new();
     for (path, text) in sources() {
         found.extend(problems(&path, &text, &listed, &audit));

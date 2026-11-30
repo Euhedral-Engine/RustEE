@@ -5,7 +5,7 @@ semantics and the tests that pin it.
 
 ## Lock-free control-plane ticks and task pool (`euhedral-core`, CI) (2026-11-30)
 
-**What.** Removed the last five hot-path locks in `euhedral-core` (`C16`, `C17`, `C18`, `C19`, `C20`) across `TaskPool`, `ControlPlaneLattice`, and `ControlPlaneShard`, added an internal single-slot latest-wins hand-off mailbox (`euhedral-core/src/internal/mailbox.rs`), updated `euhedral-core/tests/hot_fix_ratchet.rs` to remove `C16`–`C20`, added a zero-allocation tick integration test (`euhedral-core/tests/shard_tick_alloc.rs`), and wired `internal::mailbox::tests::` into `scripts/ci/miri-shards.json`.
+**What.** Removed the last five hot-path locks in `euhedral-core` (`C16`, `C17`, `C18`, `C19`, `C20`) across `TaskPool`, `ControlPlaneLattice`, and `ControlPlaneShard`, added an internal single-slot latest-wins hand-off mailbox (`euhedral-core/src/internal/mailbox.rs`), locked `euhedral-core/tests/hot_fix_ratchet.rs` at zero `HOT-FIX` tags and zero `lock!` sites across all library sources (`there_are_no_hot_fix_tags` and `there_are_no_lock_macro_sites`), added a zero-allocation tick integration test (`euhedral-core/tests/shard_tick_alloc.rs`), and wired `internal::mailbox::tests::` into `scripts/ci/miri-shards.json`.
 
 **Why.** `TaskPool` previously queued jobs through an `mpsc::channel` guarded by two `Mutex`es; `ControlPlaneLattice::update` acquired a close `RwLock`, a serialization `Mutex`, and a `State` `Mutex` on every utilization tick; and `ControlPlaneShard::update` locked its `State` `Mutex` and allocated a fresh `Vec` of clone `Arc`s on every socket tick. Replacing each with lock-free queues, claims, atomics, single-consumer mailboxes, and cold `LifecycleMutex`es removes all locks and per-tick clone-list allocations from `euhedral-core`'s control-plane ticks without introducing shared-state pull primitives.
 
@@ -22,7 +22,7 @@ semantics and the tests that pin it.
 - `euhedral-core` (`internal::task_pool::tests::*`): `jobs_from_4_submitters_each_run_once`, `idle_pool_wakes_and_runs_new_job`, `shutdown_runs_queued_jobs_and_refuses_later_submissions`, `concurrent_submissions_racing_shutdown_either_run_once_or_are_returned`, `contended_consumer_claim_never_strands_submitted_tasks`.
 - `euhedral-core` (`control_plane::lattice::tests::*`): `ticks_take_no_lifecycle_lock_inside_a_hot_scope`, `contended_lattice_updates_coalesce_latest_sample_without_blocking`, `concurrent_updates_and_close_drain_cleanly_without_deadlock`, `concurrent_updates_and_clear_wait_for_in_flight_update_and_resume`, `clear_discards_stale_pending_update_before_resuming`.
 - `euhedral-core` (`control_plane::shard::tests::*` and `tests/shard_tick_alloc.rs`): `shard_ticks_take_no_lifecycle_lock_inside_a_hot_scope`, `shard_ticks_take_no_lock_and_allocate_nothing`, `drop_frees_undrained_pending_clones_without_leaking`, `contended_update_coalesces_latest_snapshot_without_blocking`, `close_while_tick_holds_claim_drops_cached_clones_on_release`, `stop_clears_tick_view_and_pending_clones_and_restart_delivers_ticks`.
-- `euhedral-core` (`tests/hot_fix_ratchet.rs`): passes with `C16`–`C20` removed from `HOT_FIX_TAGS`.
+- `euhedral-core` (`tests/hot_fix_ratchet.rs`): locked at zero (`there_are_no_hot_fix_tags`, `there_are_no_lock_macro_sites`; `HOT_FIX_TAGS` and `LOCK_MACRO_SITES` removed).
 
 ## Lock-free tick path in `ResourceMonitor` and `TopologyMapper` (`euhedral-hardware-utils`, CI) (2026-11-30)
 
