@@ -38,6 +38,9 @@ ARCHIVE_LINK_RE = re.compile(
     r"\[[^\]]+\]\((docs/changelog/(\d{4}-(?:0[1-9]|1[0-2])\.md))#([a-z0-9_-]+)\)"
 )
 ANY_MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)")
+FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+HEADING_DATE_RE = re.compile(r"\((\d{4}-\d{2}-\d{2})\)$")
 TABLE_SEP_RE = re.compile(r"^\|(?:\s*:?-{3,}:?\s*\|)+$")
 
 
@@ -93,20 +96,36 @@ def _split_table_row(line: str) -> list[str]:
     return [cell.strip() for cell in stripped[1:-1].split("|")]
 
 
+def _update_fence(line: str, active_fence: str | None) -> tuple[str | None, bool]:
+    """Track backtick and tilde fenced code blocks, returning `(next_fence, is_fence_line)`."""
+    stripped = line.strip()
+    if active_fence is not None:
+        if len(stripped) >= len(active_fence) and set(stripped) == {active_fence[0]}:
+            return None, True
+        return active_fence, False
+    match = FENCE_RE.match(line)
+    if match:
+        marker = match.group(1)
+        if marker[0] == "`" and "`" in line[match.end() :]:
+            return None, False
+        return marker, True
+    return None, False
+
+
 def _parse_sections(text: str) -> list[tuple[str, int, list[tuple[int, str]]]]:
     """Split Markdown text into `(heading, heading_line, [(line_no, line), ...])` for `## ` sections."""
     sections: list[tuple[str, int, list[tuple[int, str]]]] = []
     cur_heading: str | None = None
     cur_line = 0
     cur_body: list[tuple[int, str]] = []
-    in_fence = False
+    active_fence: str | None = None
     for line_no, line in enumerate(text.splitlines(), 1):
-        if line.lstrip().startswith("```"):
-            in_fence = not in_fence
+        active_fence, is_fence_line = _update_fence(line, active_fence)
+        if is_fence_line or active_fence is not None:
             if cur_heading is not None:
                 cur_body.append((line_no, line))
             continue
-        if not in_fence and line.startswith("## "):
+        if line.startswith("## "):
             if cur_heading is not None:
                 sections.append((cur_heading, cur_line, cur_body))
             cur_heading = line[3:].strip()
@@ -126,9 +145,18 @@ def _extract_table_rows(
     errors: list[str],
 ) -> list[tuple[int, list[str]]]:
     """Extract data rows from the first Markdown table in a section."""
-    table_lines = [
-        (ln, line) for ln, line in body_lines if line.strip().startswith("|")
-    ]
+    table_lines: list[tuple[int, str]] = []
+    active_fence: str | None = None
+    for ln, line in body_lines:
+        active_fence, is_fence_line = _update_fence(line, active_fence)
+        if is_fence_line or active_fence is not None:
+            if table_lines:
+                break
+            continue
+        if line.strip().startswith("|"):
+            table_lines.append((ln, line))
+        elif table_lines:
+            break
     if len(table_lines) < 2:
         errors.append(
             f"CHANGELOG.md: section '## {section_name}' is missing a Markdown table"
@@ -199,12 +227,10 @@ def _load_archives(
         month = path.stem
         headings: list[tuple[str, int, str]] = []
         seen_slugs: dict[str, int] = {}
-        in_fence = False
+        active_fence: str | None = None
         for line_no, line in enumerate(text.splitlines(), 1):
-            if line.lstrip().startswith("```"):
-                in_fence = not in_fence
-                continue
-            if in_fence:
+            active_fence, is_fence_line = _update_fence(line, active_fence)
+            if is_fence_line or active_fence is not None:
                 continue
             if line.startswith("## "):
                 heading = line[3:].strip()
@@ -225,7 +251,8 @@ def _load_archives(
                 headings.append((slug, line_no, heading))
 
             # Verify relative file links inside archive entries resolve on disk.
-            for link_match in ANY_MD_LINK_RE.finditer(line):
+            line_without_code = INLINE_CODE_RE.sub("", line)
+            for link_match in ANY_MD_LINK_RE.finditer(line_without_code):
                 target = link_match.group(1).strip()
                 if target.startswith(("http://", "https://", "#")):
                     continue
@@ -305,11 +332,13 @@ def validate_changelog(root: pathlib.Path) -> list[str]:
             )
 
     # Validate each monthly table and build the set of indexed entries + breaking entries.
-    archive_slug_sets = {
-        f"docs/changelog/{month}.md": {slug for slug, _, _ in items}
+    archive_headings: dict[tuple[str, str], tuple[int, str]] = {
+        (f"docs/changelog/{month}.md", slug): (arch_ln, heading)
         for month, items in archives.items()
+        for slug, arch_ln, heading in items
     }
     seen_targets: dict[tuple[str, str], int] = {}
+    monthly_dates: dict[tuple[str, str], tuple[str, int]] = {}
     monthly_breaking: list[tuple[str, str]] = []
 
     for month, _section_ln, body in month_sections:
@@ -319,7 +348,8 @@ def validate_changelog(root: pathlib.Path) -> list[str]:
 
         for ln, cells in rows:
             date_str, crates, label_raw, impact, summary, details = cells
-            if not _valid_date(date_str):
+            date_valid = _valid_date(date_str)
+            if not date_valid:
                 errors.append(
                     f"CHANGELOG.md:{ln}: invalid Date '{date_str}' (expected YYYY-MM-DD)"
                 )
@@ -345,6 +375,11 @@ def validate_changelog(root: pathlib.Path) -> list[str]:
                     f"CHANGELOG.md:{ln}: invalid Upgrade Impact '{impact}' "
                     f"(allowed: {', '.join(sorted(ALLOWED_IMPACTS))})"
                 )
+            elif label == "breaking" and impact != "Breaking":
+                errors.append(
+                    f"CHANGELOG.md:{ln}: Label '`breaking`' requires Upgrade Impact "
+                    f"'Breaking', got '{impact}'"
+                )
 
             link_matches = ARCHIVE_LINK_RE.findall(details)
             if len(link_matches) != 1:
@@ -368,14 +403,24 @@ def validate_changelog(root: pathlib.Path) -> list[str]:
                 )
                 continue
             seen_targets[target] = ln
+            monthly_dates[target] = (date_str, ln)
 
-            valid_slugs = archive_slug_sets.get(rel_file, set())
-            if slug not in valid_slugs:
+            arch_entry = archive_headings.get(target)
+            if arch_entry is None:
                 errors.append(
                     f"CHANGELOG.md:{ln}: broken anchor link '{rel_file}#{slug}'"
                 )
             else:
                 month_targets.append(slug)
+                arch_ln, arch_heading = arch_entry
+                heading_date_match = HEADING_DATE_RE.search(arch_heading)
+                if heading_date_match and date_valid:
+                    heading_date = heading_date_match.group(1)
+                    if date_str != heading_date:
+                        errors.append(
+                            f"CHANGELOG.md:{ln}: Date '{date_str}' does not match archive "
+                            f"heading date '{heading_date}' at {rel_file}:{arch_ln}"
+                        )
 
             if impact == "Breaking":
                 monthly_breaking.append(target)
@@ -404,7 +449,8 @@ def validate_changelog(root: pathlib.Path) -> list[str]:
 
         for ln, cells in b_rows:
             date_str, crates, summary, migration = cells
-            if not _valid_date(date_str):
+            date_valid = _valid_date(date_str)
+            if not date_valid:
                 errors.append(
                     f"CHANGELOG.md:{ln}: Breaking Changes has invalid Date '{date_str}'"
                 )
@@ -430,10 +476,19 @@ def validate_changelog(root: pathlib.Path) -> list[str]:
                 continue
             seen_breaking[target] = ln
 
-            if slug not in archive_slug_sets.get(rel_file, set()):
+            if target not in archive_headings:
                 errors.append(
                     f"CHANGELOG.md:{ln}: Breaking Changes has broken anchor link '{rel_file}#{slug}'"
                 )
+            monthly_info = monthly_dates.get(target)
+            if monthly_info is not None and date_valid:
+                monthly_date, monthly_ln = monthly_info
+                if date_str != monthly_date:
+                    errors.append(
+                        f"CHANGELOG.md:{ln}: Breaking Changes Date '{date_str}' does not match "
+                        f"monthly row Date '{monthly_date}' on line {monthly_ln} "
+                        f"for '{rel_file}#{slug}'"
+                    )
             breaking_targets.append(target)
 
         monthly_set = set(monthly_breaking)
@@ -641,16 +696,80 @@ class ChangelogValidatorTest(unittest.TestCase):
             self.assertTrue(any("invalid Upgrade Impact" in e for e in errors), errors)
 
     def test_invalid_date_and_wrong_month_fail(self) -> None:
+        cases = [
+            ("2026-10-02", "does not belong to section"),
+            ("2026-11-31", "invalid Date"),
+            ("not-a-date", "invalid Date"),
+        ]
+        for bad_date, expected_substr in cases:
+            with self.subTest(bad_date=bad_date):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = pathlib.Path(tmp)
+                    self._write_valid_tree(root)
+                    p = root / "CHANGELOG.md"
+                    p.write_text(
+                        p.read_text(encoding="ascii").replace(
+                            "| 2026-11-02 |", f"| {bad_date} |"
+                        ),
+                        encoding="ascii",
+                    )
+                    errors = validate_changelog(root)
+                    self.assertTrue(
+                        any(expected_substr in e for e in errors), errors
+                    )
+
+    def test_breaking_label_requires_breaking_impact(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             self._write_valid_tree(root)
             p = root / "CHANGELOG.md"
             p.write_text(
-                p.read_text(encoding="ascii").replace("2026-11-02", "2026-10-02"),
+                p.read_text(encoding="ascii").replace(
+                    "| 2026-11-02 | io | `perf` | None |",
+                    "| 2026-11-02 | io | `breaking` | Behavior |",
+                ),
                 encoding="ascii",
             )
             errors = validate_changelog(root)
-            self.assertTrue(any("does not belong to section" in e for e in errors), errors)
+            self.assertTrue(
+                any("Label '`breaking`' requires Upgrade Impact 'Breaking'" in e for e in errors),
+                errors,
+            )
+
+    def test_breaking_table_date_mismatch_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            self._write_valid_tree(root)
+            p = root / "CHANGELOG.md"
+            p.write_text(
+                p.read_text(encoding="ascii").replace(
+                    "| 2026-11-10 | core | Rename foo to bar |",
+                    "| 2026-11-11 | core | Rename foo to bar |",
+                ),
+                encoding="ascii",
+            )
+            errors = validate_changelog(root)
+            self.assertTrue(
+                any("Breaking Changes Date '2026-11-11' does not match monthly row Date" in e for e in errors),
+                errors,
+            )
+
+    def test_monthly_date_mismatch_with_archive_heading_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            self._write_valid_tree(root)
+            p = root / "CHANGELOG.md"
+            p.write_text(
+                p.read_text(encoding="ascii").replace(
+                    "| 2026-11-02 |", "| 2026-11-03 |"
+                ),
+                encoding="ascii",
+            )
+            errors = validate_changelog(root)
+            self.assertTrue(
+                any("does not match archive heading date '2026-11-02'" in e for e in errors),
+                errors,
+            )
 
     def test_breaking_table_missing_entry_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -679,7 +798,7 @@ class ChangelogValidatorTest(unittest.TestCase):
                 "[Details](docs/changelog/2026-11.md#internal-speed-up-euhedral-io-2026-11-02) |\n"
             )
             p.write_text(
-                text.replace("\n## 2026-11", "\n" + extra + "\n## 2026-11"),
+                text.replace("\n\n## 2026-11", "\n" + extra + "\n## 2026-11"),
                 encoding="ascii",
             )
             errors = validate_changelog(root)
@@ -747,6 +866,31 @@ class ChangelogValidatorTest(unittest.TestCase):
             errors = validate_changelog(root)
             self.assertTrue(any("broken relative link target" in e for e in errors), errors)
 
+    def test_inline_code_link_in_archive_is_ignored_while_bare_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            self._write_valid_tree(root)
+            p = root / "docs" / "changelog" / "2026-11.md"
+            base = p.read_text(encoding="ascii")
+            p.write_text(
+                base
+                + "\nInline examples: `[text](missing)`, `callbacks[0](arg)`, "
+                + "and `` `[Entry](docs/changelog/YYYY-MM.md#slug)` ``.\n",
+                encoding="ascii",
+            )
+            self.assertEqual(validate_changelog(root), [])
+
+            p.write_text(
+                p.read_text(encoding="ascii")
+                + "Bare broken link after `inline`: [text](missing).\n",
+                encoding="ascii",
+            )
+            errors = validate_changelog(root)
+            self.assertTrue(
+                any("broken relative link target 'missing'" in e for e in errors),
+                errors,
+            )
+
     def test_fenced_code_heading_is_ignored(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
@@ -754,9 +898,41 @@ class ChangelogValidatorTest(unittest.TestCase):
             p = root / "docs" / "changelog" / "2026-11.md"
             p.write_text(
                 p.read_text(encoding="ascii")
-                + "\n```markdown\n## Not an entry heading\n```\n",
+                + "\n```markdown\n## Not an entry heading\n```\n"
+                + "\n~~~markdown\n## Also not an entry heading\n~~~\n",
                 encoding="ascii",
             )
+            self.assertEqual(validate_changelog(root), [])
+
+    def test_fenced_block_and_second_table_in_section_are_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            self._write_valid_tree(root)
+            p = root / "CHANGELOG.md"
+            text = p.read_text(encoding="ascii")
+            fenced_prefix = (
+                "## 2026-11\n\n"
+                "```markdown\n"
+                "| Ignored | Backtick | Table |\n"
+                "|---|---|---|\n"
+                "| a | b | c |\n"
+                "```\n\n"
+                "~~~\n"
+                "| Ignored | Tilde |\n"
+                "|---|---|\n"
+                "| x | y |\n"
+                "~~~\n"
+            )
+            second_table_suffix = (
+                "\nExtra notes:\n\n"
+                "| Note | Value |\n"
+                "|---|---|\n"
+                "| second | table |\n\n"
+                "## 2026-10"
+            )
+            text = text.replace("## 2026-11\n", fenced_prefix, 1)
+            text = text.replace("\n## 2026-10", second_table_suffix, 1)
+            p.write_text(text, encoding="ascii")
             self.assertEqual(validate_changelog(root), [])
 
 
