@@ -1,8 +1,9 @@
 use super::{CloneableObject, LatticeReceiver, LatticeSource, LatticeTerminal};
 use crate::config::CloneConfig;
 use crate::frames::{Failure, Frame, FrameError};
+use crate::impls::DefaultExecutor;
 use crate::metrics::time_execute;
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
@@ -87,6 +88,15 @@ impl<E: AbstractExecutor> LatticeReceiver for ExecutionTerminal<E> {
 
     fn on_error(&self, error: Failure) {
         log::error!("Executor input failed: {error}");
+    }
+
+    #[doc(hidden)]
+    fn fast_receiver_erased(&self) -> Option<Box<dyn Any>> {
+        if TypeId::of::<E>() == TypeId::of::<DefaultExecutor>() {
+            Some(Box::new(self.executor.clone()))
+        } else {
+            None
+        }
     }
 }
 

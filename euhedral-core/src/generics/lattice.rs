@@ -1,4 +1,5 @@
 use crate::frames::{Failure, Frame};
+use std::any::Any;
 use std::sync::Arc;
 
 /// The bottom of a chain of lattices: something that attaches to a source.
@@ -30,6 +31,14 @@ pub trait LatticeReceiver: LatticeTerminal {
     /// driver.
     fn serialize(&self, action: Box<dyn FnOnce() + Send>) {
         action();
+    }
+
+    /// Internal fast-dispatch hook returning an erased `Arc` of a built-in receiver type.
+    /// External implementations inherit the default `None` and dispatch through
+    /// `dyn LatticeReceiver`.
+    #[doc(hidden)]
+    fn fast_receiver_erased(&self) -> Option<Box<dyn Any>> {
+        None
     }
 }
 
@@ -93,6 +102,14 @@ pub trait LatticeSource: Send + Sync {
     fn complete(&self);
 
     fn is_complete(&self) -> bool;
+
+    /// Internal fast-dispatch hook returning an erased `Arc` of a built-in source type.
+    /// External implementations inherit the default `None` and dispatch through
+    /// `dyn LatticeSource`.
+    #[doc(hidden)]
+    fn fast_source_erased(&self) -> Option<Box<dyn Any>> {
+        None
+    }
 }
 
 /// A stage that frames flow through, between a source and a receiver.

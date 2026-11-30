@@ -21,14 +21,16 @@
 
 use std::cell::UnsafeCell;
 use std::marker::PhantomData;
+use std::mem;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicUsize, Ordering, fence};
 
 /// State that only a source's `pull` and `request` (and actions `serialize` runs) touch.
 ///
 /// Entry takes a claim, a compare-and-set of the entering thread's token into `inside` (`SeqCst`),
-/// and the guard's drop gives it back (`SeqCst` store of 0). The state is reached only through a
-/// guard, so at most one `&mut T` exists at a time in every build.
+/// and the guard's drop gives it back (`Release` store of 0; [`SourceGuard::release_seq_cst`] uses
+/// a `SeqCst` store and fence for Dekker wakeups). The state is reached only through a guard, so
+/// at most one `&mut T` exists at a time in every build.
 pub struct SourceCell<T> {
     value: UnsafeCell<T>,
     /// The token of the thread inside, or 0.
@@ -49,6 +51,7 @@ impl<T> SourceCell<T> {
 
     /// Takes the state for the duration of the guard, or hands back the refusal: `None` when the
     /// cell is already entered, from this thread (a nested entry) or from another. Never waits.
+    #[inline]
     pub fn try_enter(&self) -> Option<SourceGuard<'_, T>> {
         self.claim().ok()
     }
@@ -59,6 +62,7 @@ impl<T> SourceCell<T> {
     ///
     /// If the cell is already entered: "again on the same thread (a nested entry)" or "from
     /// another thread while one is inside". The check is made in every build.
+    #[inline]
     #[track_caller]
     pub fn enter(&self) -> SourceGuard<'_, T> {
         match self.claim() {
@@ -69,6 +73,7 @@ impl<T> SourceCell<T> {
     }
 
     /// The claim: `Err(true)` when this thread holds it, `Err(false)` when another does.
+    #[inline]
     fn claim(&self) -> Result<SourceGuard<'_, T>, bool> {
         let token = thread_token();
         match self
@@ -84,6 +89,7 @@ impl<T> SourceCell<T> {
     }
 
     /// The state, for the cell's exclusive owner.
+    #[inline]
     pub fn get_mut(&mut self) -> &mut T {
         self.value.get_mut()
     }
@@ -142,8 +148,11 @@ impl<T> SourceGuard<'_, T> {
     /// loads of a queue's counters, a completion flag) are ordered after the release, as they are
     /// after a Java volatile write. A holder that goes on to look for work a refused caller left
     /// for it (a pending request) releases this way.
+    #[inline]
     pub fn release_seq_cst(self) {
-        drop(self);
+        let cell = self.cell;
+        mem::forget(self);
+        cell.inside.store(0, Ordering::SeqCst);
         fence(Ordering::SeqCst);
     }
 }
@@ -151,6 +160,7 @@ impl<T> SourceGuard<'_, T> {
 impl<T> Deref for SourceGuard<'_, T> {
     type Target = T;
 
+    #[inline]
     fn deref(&self) -> &T {
         // SAFETY: the guard holds the cell's claim, so it is the only access to the value.
         unsafe { &*self.cell.value.get() }
@@ -158,6 +168,7 @@ impl<T> Deref for SourceGuard<'_, T> {
 }
 
 impl<T> DerefMut for SourceGuard<'_, T> {
+    #[inline]
     fn deref_mut(&mut self) -> &mut T {
         // SAFETY: as in `deref`, and `&mut self` makes the borrow exclusive.
         unsafe { &mut *self.cell.value.get() }
@@ -165,12 +176,14 @@ impl<T> DerefMut for SourceGuard<'_, T> {
 }
 
 impl<T> Drop for SourceGuard<'_, T> {
+    #[inline]
     fn drop(&mut self) {
-        self.cell.inside.store(0, Ordering::SeqCst);
+        self.cell.inside.store(0, Ordering::Release);
     }
 }
 
 /// A non-zero value unique to the calling thread while it lives: the address of a thread-local.
+#[inline]
 fn thread_token() -> usize {
     thread_local! {
         static TOKEN: u8 = const { 0 };
