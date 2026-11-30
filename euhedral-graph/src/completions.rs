@@ -15,13 +15,14 @@ use euhedral_core::frames::{Frame, FrameError, FrameHeader};
 use euhedral_core::generics::{
     DownstreamSlot, KeyPacing, KeySlot, LatticeReceiver, LatticeSource, SourceCell, SourceGuard,
 };
+use euhedral_data_structures::collections::{IndexedHeap, ListHead, ListLink, Slab};
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single, SpscQueue};
 use euhedral_data_structures::sync::HotScope;
 use euhedral_hashing::hasher_api::mix_with_zero_check;
 
 use euhedral_core::metrics::Histogram;
 
-use crate::lanes::{Bell, LanePool, Marker, RetireCell};
+use crate::lanes::{LanePool, Marker, RetireCell, RetireNotify};
 
 /// Whether an operation has completed. One cheap query; never blocks.
 pub trait Ready: Send {
@@ -170,8 +171,8 @@ pub struct Completions {
     /// The back-off of the poll frame while it polls blind (see [`KeyPacing`]).
     pacing: KeyPacing,
     /// The things that give the poll frame something new to look at: a registration (counted after it is queued) and a
-    /// bell that rang (a retirement callback that filled its cell). Shared with the cells that ring it.
-    events: Arc<Bell>,
+    /// bell that rang (a retirement callback that filled its cell and pushed its slot). Shared with the cells that ring it.
+    events: Arc<RetireNotify>,
     /// What the clock is measured from: the deadlines below are nanoseconds since it.
     epoch: Instant,
     /// The earliest deadline of the timers waiting (`u64::MAX`: none), as the last poll saw them or a registration
@@ -181,6 +182,17 @@ pub struct Completions {
     blind: AtomicBool,
     /// Entries whose query panicked: finished without running (their frame) or dropped, and counted.
     panicked: AtomicUsize,
+    /// Structural counters for unit tests verifying reap complexity without wall-clock timing.
+    #[cfg(test)]
+    reap_polled_visits: AtomicUsize,
+    #[cfg(test)]
+    reap_timer_peeks: AtomicUsize,
+    #[cfg(test)]
+    reap_timer_pops: AtomicUsize,
+    #[cfg(test)]
+    reap_retired_checks: AtomicUsize,
+    #[cfg(test)]
+    reap_killable_visits: AtomicUsize,
 }
 
 /// What travels through the registration queue.
@@ -194,6 +206,8 @@ enum Slot {
 /// What only the polling side touches.
 struct Poll {
     consumer: Consumer<Slot, Single>,
+    /// Slab slot indices pushed by `RetireCell::arrive` for `O(1)` retirement wakeup.
+    arrived_retirements: Consumer<usize, Single>,
     /// Drained from the queue, oldest first, and not yet found completed: the heads of the chains and the
     /// operations that have no chain.
     lists: Lists,
@@ -203,130 +217,221 @@ struct Poll {
     ready: Producer<Box<dyn Frame>, Single>,
 }
 
-/// The operations waiting, kept as a commit handler keeps its partitions: the entries of one chain (ordered frames
-/// with one routing hash) wait in registration order and only the head of a chain is queried. When the head is found
-/// done the next one takes its place and is queried in the same scan, so a chain is looked at up to its first
-/// operation not done and no further. Everything is O(1) for each entry, and a reused slab holds the tails, so a
-/// reap allocates nothing once the slab and the map have grown to what is registered.
+/// Which active structure currently owns a waiting entry in [`Lists::slab`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActiveKind {
+    /// Held behind a chain's head (linked in `chains[chain]`, not yet active).
+    Chained,
+    /// Active timer stored in `timer_heap` (also in `killable` if its frame has a kill switch).
+    Timer,
+    /// Active `Waits::Retired` watched via [`RetireNotify`] (also in `killable` if its frame has a
+    /// kill switch).
+    RetiredWatched,
+    /// Active entry polled on each reap (`Ready`, `Wake`, `Marker`, `Pending`, or blind `Retired`),
+    /// linked in `polled` (or transiently in `deferred_polled` during a reap).
+    Polled,
+    /// Unlinked from its active structure and queued in `due_scratch` to be emitted during the
+    /// current reap.
+    Settling,
+}
+
+/// One waiting entry stored in [`Lists::slab`].
+struct EntryNode {
+    seq: u64,
+    waiting: Waiting,
+    kind: ActiveKind,
+    /// Link for `polled` / `deferred_polled` (when `Polled`) or its chain's tail list (when
+    /// `Chained`). Never linked into both at once.
+    primary: ListLink,
+    /// Link for `killable` (used only for `Timer` and `RetiredWatched` entries whose frame carries
+    /// a kill switch).
+    killable: ListLink,
+}
+
+/// The operations waiting, kept in a reusable [`Slab`] with `O(1)` intrusive lists and an
+/// [`IndexedHeap`] for timers:
+/// - Entries of one chain (ordered frames with one routing hash) wait in registration order behind
+///   their chain's head (`chains[chain]`); only the head is active, and when it finishes the next
+///   entry is promoted and evaluated in the same scan.
+/// - Active timers (`Waits::At`) live in `timer_heap` (`O(1)` `next_at`, `O(k log T)` due pops).
+/// - Active claimed retirements (`Waits::Retired` whose cell notifies this source) live in
+///   `RetiredWatched` and wake via `arrived_retirements` in `O(1)` per arrival.
+/// - Active blind-polled entries (`Ready`, `Wake`, `Marker`, `Pending`, or unclaimed `Retired`)
+///   live in `polled`, with `O(1)` intrusive unlink on completion.
+/// - Only `Timer` and `RetiredWatched` entries carrying a kill switch join `killable`, so plain
+///   timers and retirements are never scanned while unready.
 struct Lists {
-    /// The heads of the chains and the operations without a chain, in registration order.
-    waiting: VecDeque<Waiting>,
-    /// For each chain with a head in `waiting`: the entries behind that head.
-    chains: HashMap<u64, Tails>,
-    /// The nodes of the tails, linked by index; freed nodes are linked through `free`.
-    nodes: Vec<Node>,
-    free: usize,
-}
-
-/// No node.
-const NIL: usize = usize::MAX;
-
-/// The first and last node of the entries behind one head, `NIL` when there are none.
-#[derive(Clone, Copy)]
-struct Tails {
-    first: usize,
-    last: usize,
-}
-
-struct Node {
-    next: usize,
-    entry: Option<Waiting>,
+    slab: Slab<EntryNode>,
+    polled: ListHead,
+    deferred_polled: ListHead,
+    timer_heap: IndexedHeap<Instant>,
+    killable: ListHead,
+    chains: HashMap<u64, ListHead>,
+    next_seq: u64,
+    /// Reusable buffer of `(seq, slot)` ready non-polled entries for the current reap.
+    due_scratch: Vec<(u64, usize)>,
+    /// Slots of `RetiredWatched` entries whose cell had already arrived when watched.
+    ready_retired: Vec<usize>,
 }
 
 impl Lists {
     fn new() -> Self {
         Self {
-            waiting: VecDeque::new(),
+            slab: Slab::new(),
+            polled: ListHead::new(),
+            deferred_polled: ListHead::new(),
+            timer_heap: IndexedHeap::new(),
+            killable: ListHead::new(),
             chains: HashMap::new(),
-            nodes: Vec::new(),
-            free: NIL,
+            next_seq: 0,
+            due_scratch: Vec::new(),
+            ready_retired: Vec::new(),
         }
     }
 
-    /// Puts a registration behind its chain's last entry, or makes it a head (or an entry without a chain).
-    fn enqueue(&mut self, entry: Waiting) {
-        let Some(chain) = entry.what.chain() else {
-            self.waiting.push_back(entry);
+    /// Puts a registration behind its chain's last entry, or activates it as a head (or an entry
+    /// without a chain).
+    fn enqueue(&mut self, waiting: Waiting, notify: &Arc<RetireNotify>) {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let chain = waiting.what.chain();
+        let slot = self.slab.insert(EntryNode {
+            seq,
+            waiting,
+            kind: ActiveKind::Chained,
+            primary: ListLink::new(),
+            killable: ListLink::new(),
+        });
+        let Some(chain) = chain else {
+            self.activate(slot, notify);
             return;
         };
         match self.chains.entry(chain) {
             Entry::Vacant(vacant) => {
-                vacant.insert(Tails {
-                    first: NIL,
-                    last: NIL,
-                });
-                self.waiting.push_back(entry);
+                vacant.insert(ListHead::new());
+                self.activate(slot, notify);
             }
             Entry::Occupied(mut occupied) => {
-                let node = Self::take_node(&mut self.nodes, &mut self.free, entry);
-                let tails = occupied.get_mut();
-                if tails.last == NIL {
-                    tails.first = node;
-                } else {
-                    self.nodes[tails.last].next = node;
-                }
-                tails.last = node;
+                let linked = occupied
+                    .get_mut()
+                    .push_back(&mut self.slab, slot, |node| &mut node.primary);
+                debug_assert!(linked, "fresh chained entry must link cleanly");
             }
         }
     }
 
-    /// A node for `entry`, from the free list if it has one.
-    fn take_node(nodes: &mut Vec<Node>, free: &mut usize, entry: Waiting) -> usize {
-        if *free == NIL {
-            nodes.push(Node {
-                next: NIL,
-                entry: Some(entry),
-            });
-            return nodes.len() - 1;
+    /// Activates `slot` into the structure matching its wait kind.
+    fn activate(&mut self, slot: usize, notify: &Arc<RetireNotify>) {
+        enum Target {
+            Timer {
+                deadline: Instant,
+                killable: bool,
+            },
+            RetiredWatched {
+                already_arrived: bool,
+                killable: bool,
+            },
+            Polled,
         }
-        let index = *free;
-        let node = &mut nodes[index];
-        *free = node.next;
-        node.next = NIL;
-        node.entry = Some(entry);
-        index
+
+        let target = match &self.slab[slot].waiting.what {
+            Waits::At(deadline, frame) => Target::Timer {
+                deadline: *deadline,
+                killable: frame.header().kill_switch().is_some(),
+            },
+            Waits::Retired(cell, frame) if cell.rings(notify) => match cell.watch(slot) {
+                Ok(already_arrived) => Target::RetiredWatched {
+                    already_arrived,
+                    killable: frame.header().kill_switch().is_some(),
+                },
+                // Another active slot in this source is already watching this cell: poll blind.
+                Err(()) => Target::Polled,
+            },
+            _ => Target::Polled,
+        };
+
+        match target {
+            Target::Timer { deadline, killable } => {
+                self.slab[slot].kind = ActiveKind::Timer;
+                let pushed = self.timer_heap.push(slot, deadline);
+                debug_assert!(pushed.is_ok(), "fresh timer slot must push into timer_heap");
+                if killable {
+                    let linked = self
+                        .killable
+                        .push_back(&mut self.slab, slot, |node| &mut node.killable);
+                    debug_assert!(linked, "fresh killable timer must link cleanly");
+                }
+            }
+            Target::RetiredWatched {
+                already_arrived,
+                killable,
+            } => {
+                self.slab[slot].kind = ActiveKind::RetiredWatched;
+                if killable {
+                    let linked = self
+                        .killable
+                        .push_back(&mut self.slab, slot, |node| &mut node.killable);
+                    debug_assert!(linked, "fresh killable retirement must link cleanly");
+                }
+                if already_arrived {
+                    self.ready_retired.push(slot);
+                }
+            }
+            Target::Polled => {
+                self.slab[slot].kind = ActiveKind::Polled;
+                let linked = self
+                    .polled
+                    .push_back(&mut self.slab, slot, |node| &mut node.primary);
+                debug_assert!(linked, "fresh polled entry must link cleanly");
+            }
+        }
     }
 
-    /// The entry behind the head of `chain`, if any; with none, the chain ends.
-    fn promote(&mut self, chain: u64) -> Option<Waiting> {
-        let tails = self.chains.get_mut(&chain)?;
-        if tails.first == NIL {
-            self.chains.remove(&chain);
-            return None;
+    /// Pops the next waiting entry behind the finished head of `chain`, or removes `chain` when
+    /// none remains.
+    fn promote_chain(&mut self, chain: u64) -> Option<usize> {
+        let tail = self.chains.get_mut(&chain)?;
+        if let Some(next_slot) = tail.pop_front(&mut self.slab, |node| &mut node.primary) {
+            return Some(next_slot);
         }
-        let index = tails.first;
-        let node = &mut self.nodes[index];
-        let entry = node.entry.take();
-        tails.first = node.next;
-        if tails.first == NIL {
-            tails.last = NIL;
-        }
-        node.next = self.free;
-        self.free = index;
-        entry
+        self.chains.remove(&chain);
+        None
     }
 
-    /// Takes the head at `index` out of `waiting` (done, panicked or gone with its pool): the next entry of its chain
-    /// takes its place and is looked at next, as the entry that followed the head would be.
-    fn take_head(&mut self, index: usize) -> Option<Waiting> {
-        let chain = self.waiting.get(index)?.what.chain();
-        match chain.and_then(|chain| self.promote(chain)) {
-            Some(next) => Some(std::mem::replace(&mut self.waiting[index], next)),
-            None => self.waiting.remove(index),
-        }
-    }
-
-    /// Everything still waiting, heads and tails, for the last drop.
+    /// Everything still waiting, heads and tails, in registration order, for the last drop.
     fn take_all(&mut self, out: &mut Vec<Waits>) {
-        out.extend(self.waiting.drain(..).map(|entry| entry.what));
-        out.extend(
-            self.nodes
-                .iter_mut()
-                .filter_map(|node| node.entry.take())
-                .map(|entry| entry.what),
-        );
+        self.polled.clear(&mut self.slab, |node| &mut node.primary);
+        self.deferred_polled
+            .clear(&mut self.slab, |node| &mut node.primary);
+        self.killable
+            .clear(&mut self.slab, |node| &mut node.killable);
+        for tail in self.chains.values_mut() {
+            tail.clear(&mut self.slab, |node| &mut node.primary);
+        }
         self.chains.clear();
+        self.timer_heap.clear();
+        self.due_scratch.clear();
+        self.ready_retired.clear();
+
+        let mut remaining: Vec<(u64, Waits)> = Vec::with_capacity(self.slab.len());
+        for (slot, node) in self.slab.drain() {
+            if node.kind == ActiveKind::RetiredWatched
+                && let Waits::Retired(cell, _) = &node.waiting.what
+            {
+                cell.unwatch(slot);
+            }
+            remaining.push((node.seq, node.waiting.what));
+        }
+        remaining.sort_unstable_by_key(|(seq, _)| *seq);
+        out.extend(remaining.into_iter().map(|(_, what)| what));
     }
+}
+
+/// Outcome of querying one waiting entry inside `catch_unwind`.
+enum QueryOutcome {
+    Pending,
+    Done(Option<Box<dyn Frame>>),
+    Panicked(Box<dyn Any + Send>),
 }
 
 /// What only the hand-out side touches.
@@ -498,8 +603,9 @@ impl Drop for Completions {
     /// user-object drop runs inside `catch_unwind` (with panic-payload drops caught too), so one
     /// panicking entry never skips the rest and never aborts an active unwind.
     fn drop(&mut self) {
+        let events = &self.events;
         let poll = self.poll.get_mut();
-        let mut ends = Self::absorb(poll);
+        let mut ends = Self::absorb(poll, events);
         poll.lists.take_all(&mut ends);
         for what in ends {
             self.cancel(what);
@@ -594,12 +700,14 @@ impl Completions {
 
     fn build(lanes: Option<Weak<LanePool>>) -> Arc<Self> {
         let queue: MpscQueue<Slot> = MpscQueue::with_pool(INCOMING_CHUNK, 2);
+        let arrived: MpscQueue<usize> = MpscQueue::with_pool(INCOMING_CHUNK, 2);
         let ready: SpscQueue<Box<dyn Frame>> = SpscQueue::with_pool(INCOMING_CHUNK, 2);
         Arc::new_cyclic(|me| Self {
             lanes,
             incoming: queue.producer(),
             poll: SourceCell::new(Poll {
                 consumer: queue.consumer(),
+                arrived_retirements: arrived.consumer(),
                 lists: Lists::new(),
                 closed: false,
                 ready: ready.producer(),
@@ -619,11 +727,21 @@ impl Completions {
             lateness: Histogram::new(),
             key: KeySlot::with_key(PollFrame::new(me.clone())),
             pacing: KeyPacing::new(),
-            events: Arc::new(Bell::new(0)),
+            events: Arc::new(RetireNotify::new(arrived.producer())),
             epoch: Instant::now(),
             next_at: AtomicU64::new(u64::MAX),
             blind: AtomicBool::new(false),
             panicked: AtomicUsize::new(0),
+            #[cfg(test)]
+            reap_polled_visits: AtomicUsize::new(0),
+            #[cfg(test)]
+            reap_timer_peeks: AtomicUsize::new(0),
+            #[cfg(test)]
+            reap_timer_pops: AtomicUsize::new(0),
+            #[cfg(test)]
+            reap_retired_checks: AtomicUsize::new(0),
+            #[cfg(test)]
+            reap_killable_visits: AtomicUsize::new(0),
         })
     }
 
@@ -738,7 +856,7 @@ impl Completions {
     /// Moves what landed in the queue into `poll.lists`, and takes out what landed behind the
     /// `Closed` marker. Returns the late ones to cancel (the caller does it after letting go of the
     /// lock: `do_finally` is the application's).
-    fn absorb(poll: &mut Poll) -> Vec<Waits> {
+    fn absorb(poll: &mut Poll, notify: &Arc<RetireNotify>) -> Vec<Waits> {
         let Poll {
             consumer,
             lists,
@@ -749,7 +867,7 @@ impl Completions {
         consumer.drain_all(|slot| match slot {
             Slot::Closed => *closed = true,
             Slot::Waiting(entry) if *closed => late.push(entry.what),
-            Slot::Waiting(entry) => lists.enqueue(entry),
+            Slot::Waiting(entry) => lists.enqueue(entry, notify),
         });
         late
     }
@@ -789,7 +907,7 @@ impl Completions {
                 poll.release_seq_cst();
                 continue;
             }
-            let late = Self::absorb(&mut poll);
+            let late = Self::absorb(&mut poll, &self.events);
             self.cancel_late(late);
             poll.release_seq_cst();
         }
@@ -1035,132 +1153,434 @@ impl Completions {
 
     /// [`reap`](Self::reap) by the holder of the claim.
     fn reap_entered(&self, poll: &mut SourceGuard<'_, Poll>) -> usize {
-        let late = Self::absorb(poll);
+        let late = Self::absorb(poll, &self.events);
         self.cancel_late(late);
-        let Poll { lists, ready, .. } = &mut **poll;
-        if lists.waiting.is_empty() {
+        let Poll {
+            lists,
+            ready,
+            arrived_retirements,
+            ..
+        } = &mut **poll;
+        if lists.slab.is_empty() {
+            arrived_retirements.drain_all(|_| {});
+            lists.ready_retired.clear();
             self.next_at.store(u64::MAX, Ordering::Relaxed);
             self.blind.store(false, Ordering::Relaxed);
             return 0;
         }
         let now = Instant::now();
         let mut queued = 0;
-        let mut index = 0;
-        // What the entries left behind need next: the earliest deadline, and whether any can only be polled blind.
-        let mut earliest = u64::MAX;
-        let mut blind = false;
-        while index < lists.waiting.len() {
-            // Upgraded at a marker entry only and kept for that entry alone (never across entries), so a scan with no
-            // marker never holds the pool, and none holds it while application code runs for another entry or while a
-            // frame it emitted may run. It is held for the marker's own query (backend code), so the pool's last
-            // reference can still drop on the polling thread there. The inner `None` is a pool that is gone: no marker
-            // can be observed then.
+
+        // 1. Collect due non-polled active entries into `lists.due_scratch` without scanning
+        //    future plain timers or unarrived plain retirements.
+        lists.due_scratch.clear();
+
+        // (a) Pop only due timers (`deadline <= now`) from `timer_heap`: O(k log T).
+        while let Some((slot, &deadline)) = lists.timer_heap.peek() {
+            #[cfg(test)]
+            self.reap_timer_peeks.fetch_add(1, Ordering::Relaxed);
+            if deadline > now {
+                break;
+            }
+            let popped = lists.timer_heap.pop();
+            debug_assert_eq!(popped.map(|(s, _)| s), Some(slot));
+            #[cfg(test)]
+            self.reap_timer_pops.fetch_add(1, Ordering::Relaxed);
+            if lists.slab[slot].killable.is_linked() {
+                let ok = lists
+                    .killable
+                    .unlink(&mut lists.slab, slot, |node| &mut node.killable);
+                debug_assert!(ok, "linked killable timer must unlink cleanly");
+            }
+            lists.slab[slot].kind = ActiveKind::Settling;
+            lists.due_scratch.push((lists.slab[slot].seq, slot));
+        }
+
+        // (b) Drain arrived watched retirements in O(1) per arrival without scanning unarrived
+        //     `Waits::Retired` entries.
+        let mut collect_arrived_retired = |slot: usize| {
+            let Some(node) = lists.slab.get(slot) else {
+                return;
+            };
+            if node.kind != ActiveKind::RetiredWatched {
+                return;
+            }
+            let Waits::Retired(cell, _) = &node.waiting.what else {
+                unreachable!("RetiredWatched slot must hold Waits::Retired");
+            };
+            #[cfg(test)]
+            self.reap_retired_checks.fetch_add(1, Ordering::Relaxed);
+            if !cell.arrived() {
+                return;
+            }
+            cell.unwatch(slot);
+            if lists.slab[slot].killable.is_linked() {
+                let ok = lists
+                    .killable
+                    .unlink(&mut lists.slab, slot, |node| &mut node.killable);
+                debug_assert!(ok, "linked killable retirement must unlink cleanly");
+            }
+            lists.slab[slot].kind = ActiveKind::Settling;
+            lists.due_scratch.push((lists.slab[slot].seq, slot));
+        };
+        for idx in 0..lists.ready_retired.len() {
+            let slot = lists.ready_retired[idx];
+            collect_arrived_retired(slot);
+        }
+        lists.ready_retired.clear();
+        arrived_retirements.drain_all(collect_arrived_retired);
+
+        // (c) Check kill-switch-bearing timers and watched retirements only (plain entries are
+        //     never linked here).
+        let mut kill_cursor = lists.killable.front();
+        while let Some(slot) = kill_cursor {
+            let next = lists.slab[slot].killable.next();
+            #[cfg(test)]
+            self.reap_killable_visits.fetch_add(1, Ordering::Relaxed);
+            if lists.slab[slot].waiting.what.cancelled() {
+                let ok = lists
+                    .killable
+                    .unlink(&mut lists.slab, slot, |node| &mut node.killable);
+                debug_assert!(ok, "killable entry must unlink cleanly");
+                match lists.slab[slot].kind {
+                    ActiveKind::Timer => {
+                        let removed = lists.timer_heap.remove(slot);
+                        debug_assert!(removed.is_some(), "killed timer must exist in timer_heap");
+                    }
+                    ActiveKind::RetiredWatched => {
+                        if let Waits::Retired(cell, _) = &lists.slab[slot].waiting.what {
+                            cell.unwatch(slot);
+                        }
+                    }
+                    _ => unreachable!("only Timer and RetiredWatched entries live in killable"),
+                }
+                lists.slab[slot].kind = ActiveKind::Settling;
+                lists.due_scratch.push((lists.slab[slot].seq, slot));
+            }
+            kill_cursor = next;
+        }
+
+        // Restore registration order among the `k` ready non-polled entries (`O(k log k)`, skipped
+        // for `k <= 1`).
+        if lists.due_scratch.len() > 1 {
+            lists.due_scratch.sort_unstable_by_key(|&(seq, _)| seq);
+        }
+
+        // 2. Merge-walk `lists.polled` and `lists.due_scratch` in registration order so
+        //    cross-kind registration order and immediate pool-release before subsequent queries
+        //    hold.
+        let mut due_idx = 0;
+        let mut cursor = lists.polled.front();
+        while let Some(slot) = cursor {
+            let next = lists.slab[slot].primary.next();
+            let polled_seq = lists.slab[slot].seq;
+
+            while due_idx < lists.due_scratch.len() && lists.due_scratch[due_idx].0 < polled_seq {
+                let due_slot = lists.due_scratch[due_idx].1;
+                due_idx += 1;
+                queued += self.settle_ready_slot(lists, ready, due_slot, now);
+            }
+
+            queued += self.eval_polled_slot(lists, ready, slot, now);
+            cursor = next;
+        }
+
+        while due_idx < lists.due_scratch.len() {
+            let due_slot = lists.due_scratch[due_idx].1;
+            due_idx += 1;
+            queued += self.settle_ready_slot(lists, ready, due_slot, now);
+        }
+        lists.due_scratch.clear();
+
+        // Splice newly promoted non-done `Polled` entries onto `polled` for the next reap so none
+        // is queried twice in this scan.
+        lists
+            .polled
+            .append(&mut lists.deferred_polled, &mut lists.slab, |node| {
+                &mut node.primary
+            });
+
+        // 3. Update `next_at` and `blind` in O(1). A registration that raced this scan moved
+        //    the event count, which the key's `execute` sees: the values overwritten here are
+        //    looked at again at the next visit.
+        let earliest = lists
+            .timer_heap
+            .peek()
+            .map_or(u64::MAX, |(_, &deadline)| self.nanos(deadline));
+        let blind = !lists.polled.is_empty();
+        self.next_at.store(earliest, Ordering::Relaxed);
+        self.blind.store(blind, Ordering::Relaxed);
+        queued
+    }
+
+    /// Emits a `Settling` slot (due timer, arrived watched retirement, or killed timer/retirement)
+    /// and evaluates any promoted chain successors in the same scan.
+    fn settle_ready_slot(
+        &self,
+        lists: &mut Lists,
+        ready: &mut Producer<Box<dyn Frame>, Single>,
+        slot: usize,
+        now: Instant,
+    ) -> usize {
+        let node = lists
+            .slab
+            .remove(slot)
+            .expect("settling slot must exist in slab");
+        let chain = node.waiting.what.chain();
+        self.emit_waiting(ready, node.waiting, None, now);
+        let mut queued = 1;
+        if let Some(chain) = chain {
+            queued += self.promote_and_eval_chain(lists, ready, chain, now);
+        }
+        queued
+    }
+
+    /// Evaluates one active entry currently linked in `lists.polled`, unlinking it in O(1) if it
+    /// finishes (completed, canceled, pool gone, or panicked) and promoting its chain in the same
+    /// scan.
+    fn eval_polled_slot(
+        &self,
+        lists: &mut Lists,
+        ready: &mut Producer<Box<dyn Frame>, Single>,
+        slot: usize,
+        now: Instant,
+    ) -> usize {
+        #[cfg(test)]
+        self.reap_polled_visits.fetch_add(1, Ordering::Relaxed);
+        // Upgraded at a marker entry only and kept for that entry alone (never across entries), so
+        // a scan with no marker never holds the pool, and none holds it while application code runs
+        // for another entry or while a frame it emitted may run.
+        let mut pool: Option<Option<Arc<LanePool>>> = None;
+        let entry = &mut lists.slab[slot].waiting;
+        let cancelled = entry.what.cancelled();
+        let pool_gone = !cancelled
+            && matches!(entry.what, Waits::Marker(..))
+            && pool.get_or_insert_with(|| self.pool()).is_none();
+        if pool_gone {
+            let ok = lists
+                .polled
+                .unlink(&mut lists.slab, slot, |node| &mut node.primary);
+            debug_assert!(ok, "polled slot must unlink cleanly");
+            let node = lists.slab.remove(slot).expect("polled slot must exist");
+            let chain = node.waiting.what.chain();
+            drop(pool);
+            self.cancel(node.waiting.what);
+            self.pending.fetch_sub(1, Ordering::AcqRel);
+            self.waiting.fetch_sub(1, Ordering::AcqRel);
+            return chain.map_or(0, |chain| {
+                self.promote_and_eval_chain(lists, ready, chain, now)
+            });
+        }
+        let queried = self.query_waiting(&mut lists.slab[slot].waiting, cancelled, now, &mut pool);
+        let yielded = match queried {
+            QueryOutcome::Pending => {
+                lists.slab[slot].waiting.last_seen = now;
+                return 0;
+            }
+            QueryOutcome::Done(yielded) => yielded,
+            QueryOutcome::Panicked(panic) => {
+                self.panicked.fetch_add(1, Ordering::Relaxed);
+                log_and_drop_panic("Completions query", panic);
+                // Ending the entry runs application code: no upgrade of the pool is held while it
+                // does.
+                drop(pool);
+                let ok = lists
+                    .polled
+                    .unlink(&mut lists.slab, slot, |node| &mut node.primary);
+                debug_assert!(ok, "polled slot must unlink cleanly");
+                let node = lists.slab.remove(slot).expect("polled slot must exist");
+                let chain = node.waiting.what.chain();
+                self.cancel(node.waiting.what);
+                self.pending.fetch_sub(1, Ordering::AcqRel);
+                self.waiting.fetch_sub(1, Ordering::AcqRel);
+                return chain.map_or(0, |chain| {
+                    self.promote_and_eval_chain(lists, ready, chain, now)
+                });
+            }
+        };
+        let ok = lists
+            .polled
+            .unlink(&mut lists.slab, slot, |node| &mut node.primary);
+        debug_assert!(ok, "done polled slot must unlink cleanly");
+        let node = lists
+            .slab
+            .remove(slot)
+            .expect("done polled slot must exist");
+        let chain = node.waiting.what.chain();
+        // Release any pool upgrade before dropping the operation and offering the frame.
+        drop(pool);
+        self.emit_waiting(ready, node.waiting, yielded, now);
+        let mut queued = 1;
+        if let Some(chain) = chain {
+            queued += self.promote_and_eval_chain(lists, ready, chain, now);
+        }
+        queued
+    }
+
+    /// Promotes entries behind a finished head of `chain` and evaluates them immediately in the
+    /// same scan up to the first entry that is not done.
+    fn promote_and_eval_chain(
+        &self,
+        lists: &mut Lists,
+        ready: &mut Producer<Box<dyn Frame>, Single>,
+        chain: u64,
+        now: Instant,
+    ) -> usize {
+        let mut queued = 0;
+        while let Some(slot) = lists.promote_chain(chain) {
+            let cancelled = lists.slab[slot].waiting.what.cancelled();
+            if cancelled {
+                let node = lists.slab.remove(slot).expect("promoted slot must exist");
+                self.emit_waiting(ready, node.waiting, None, now);
+                queued += 1;
+                continue;
+            }
+            // A promoted `Waits::Retired` claimed by this source installs its watch atomically so
+            // it never enters `polled` (keeping `blind` false while waiting on a bell).
+            if let Waits::Retired(cell, frame) = &lists.slab[slot].waiting.what
+                && cell.rings(&self.events)
+            {
+                let killable = frame.header().kill_switch().is_some();
+                match cell.watch(slot) {
+                    Ok(true) => {
+                        let node = lists.slab.remove(slot).expect("promoted slot must exist");
+                        self.emit_waiting(ready, node.waiting, None, now);
+                        queued += 1;
+                        continue;
+                    }
+                    Ok(false) => {
+                        lists.slab[slot].waiting.last_seen = now;
+                        lists.slab[slot].kind = ActiveKind::RetiredWatched;
+                        if killable {
+                            let linked = lists
+                                .killable
+                                .push_back(&mut lists.slab, slot, |node| &mut node.killable);
+                            debug_assert!(linked, "promoted killable retirement must link cleanly");
+                        }
+                        break;
+                    }
+                    Err(()) => {
+                        // Duplicate cell already watched by another active entry: fall through to
+                        // blind polling below.
+                    }
+                }
+            }
+
             let mut pool: Option<Option<Arc<LanePool>>> = None;
-            let entry = &mut lists.waiting[index];
-            let cancelled = entry.what.cancelled();
-            let pool_gone = !cancelled
-                && matches!(entry.what, Waits::Marker(..))
+            let pool_gone = matches!(lists.slab[slot].waiting.what, Waits::Marker(..))
                 && pool.get_or_insert_with(|| self.pool()).is_none();
             if pool_gone {
-                // The pool is gone, so this marker will never be observed and is not known reached: the entry
-                // ends as a refused unreached marker does (leaked and counted by `cancel`), not as reached.
-                if let Some(Waiting { what, .. }) = lists.take_head(index) {
-                    self.cancel(what);
-                }
+                let node = lists.slab.remove(slot).expect("promoted slot must exist");
+                drop(pool);
+                self.cancel(node.waiting.what);
                 self.pending.fetch_sub(1, Ordering::AcqRel);
                 self.waiting.fetch_sub(1, Ordering::AcqRel);
                 continue;
             }
-            // Each operation is queried until it is found done, and a completed one leaves the list, so it is never
-            // queried again (a query may have effects: a driver call that fetches the result). Only heads and
-            // operations without a chain are here: the entries behind a head are not queried until the head is found
-            // done, when the next takes its place and is queried in this same scan.
-            // A query is the application's code: one that panics loses its entry (finished without running, or
-            // dropped), is counted, and does not stop the entries behind it.
-            let queried = panic::catch_unwind(AssertUnwindSafe(|| match &mut entry.what {
-                _ if cancelled => (true, None),
-                Waits::Ready(ready, _) => (ready.is_ready(), None),
-                Waits::Wake(wake, _) => (wake.is_ready(), None),
-                Waits::Marker(marker, _) => (
-                    pool.get_or_insert_with(|| self.pool())
-                        .as_ref()
-                        .is_some_and(|pool| pool.reached(*marker)),
-                    None,
-                ),
-                Waits::Retired(cell, _) => (cell.arrived(), None),
-                Waits::At(deadline, _) => (now >= *deadline, None),
-                Waits::Pending(pending) => {
-                    let yielded = pending.poll();
-                    (yielded.is_some(), yielded)
+
+            let queried = self.query_waiting(&mut lists.slab[slot].waiting, false, now, &mut pool);
+            let yielded = match queried {
+                QueryOutcome::Pending => {
+                    lists.slab[slot].waiting.last_seen = now;
+                    lists.slab[slot].kind = ActiveKind::Polled;
+                    let linked = lists
+                        .deferred_polled
+                        .push_back(&mut lists.slab, slot, |node| &mut node.primary);
+                    debug_assert!(linked, "promoted polled entry must link cleanly");
+                    break;
                 }
-            }));
-            let (done, mut yielded) = match queried {
-                Ok(result) => result,
-                Err(panic) => {
+                QueryOutcome::Done(yielded) => yielded,
+                QueryOutcome::Panicked(panic) => {
                     self.panicked.fetch_add(1, Ordering::Relaxed);
                     log_and_drop_panic("Completions query", panic);
-                    // Ending the entry runs application code: no upgrade of the pool is held while it does.
                     drop(pool);
-                    if let Some(Waiting { what, .. }) = lists.take_head(index) {
-                        self.cancel(what);
-                    }
+                    let node = lists.slab.remove(slot).expect("promoted slot must exist");
+                    self.cancel(node.waiting.what);
                     self.pending.fetch_sub(1, Ordering::AcqRel);
                     self.waiting.fetch_sub(1, Ordering::AcqRel);
                     continue;
                 }
             };
-            if !done {
-                entry.last_seen = now;
-                match &entry.what {
-                    Waits::At(deadline, _) => earliest = earliest.min(self.nanos(*deadline)),
-                    Waits::Retired(cell, _) if cell.rings(&self.events) => {}
-                    _ => blind = true,
-                }
-                index += 1;
-                continue;
-            }
-            let Some(Waiting { what, last_seen }) = lists.take_head(index) else {
-                unreachable!("a done entry at index")
-            };
-            // Nothing this scan holds may keep the lanes alive past the offer: once the frame is offered another
-            // worker may take and run it, and the last quantum's end drops its stage state, which an owner takes to
-            // mean that no lane is held. So the scan's upgrade of the pool, and the application's operation (a
-            // `MarkerAndHost` or a `RetryWake` holds the pool), are released first.
+            let node = lists.slab.remove(slot).expect("promoted slot must exist");
             drop(pool);
-            let (frame, since) = match what {
-                Waits::Ready(op, frame) => {
-                    run_guarded(|| drop(op), "Completions Ready drop");
-                    (frame, last_seen)
-                }
-                Waits::Wake(op, frame) => {
-                    run_guarded(|| drop(op), "Completions Wake drop");
-                    (frame, last_seen)
-                }
-                Waits::Marker(_, frame) => (frame, last_seen),
-                // The callback's arrival, not the last look: a cell that rings is not polled before it.
-                Waits::Retired(cell, frame) => (frame, cell.arrived_at().unwrap_or(last_seen)),
-                Waits::At(deadline, frame) => (frame, deadline),
-                Waits::Pending(op) => {
-                    run_guarded(|| drop(op), "Completions Pending drop");
-                    (
-                        yielded.take().expect("a pending that is done yielded"),
-                        last_seen,
-                    )
-                }
-            };
-            self.waiting.fetch_sub(1, Ordering::AcqRel);
-            // The poll claim is held, so one thread records at a time.
-            self.lateness
-                .record_owned(now.saturating_duration_since(since).as_micros() as f64);
-            // The queue is unbounded: an offer is never refused.
-            let _ = ready.offer(frame);
+            self.emit_waiting(ready, node.waiting, yielded, now);
             queued += 1;
         }
-        // A registration that raced this scan moved the event count, which the key's `execute` sees: the values it
-        // overwrites here are looked at again at the next visit.
-        self.next_at.store(earliest, Ordering::Relaxed);
-        self.blind.store(blind, Ordering::Relaxed);
         queued
+    }
+
+    /// Queries one waiting entry inside `catch_unwind`.
+    fn query_waiting(
+        &self,
+        entry: &mut Waiting,
+        cancelled: bool,
+        now: Instant,
+        pool: &mut Option<Option<Arc<LanePool>>>,
+    ) -> QueryOutcome {
+        let queried = panic::catch_unwind(AssertUnwindSafe(|| match &mut entry.what {
+            _ if cancelled => (true, None),
+            Waits::Ready(ready, _) => (ready.is_ready(), None),
+            Waits::Wake(wake, _) => (wake.is_ready(), None),
+            Waits::Marker(marker, _) => (
+                pool.get_or_insert_with(|| self.pool())
+                    .as_ref()
+                    .is_some_and(|pool| pool.reached(*marker)),
+                None,
+            ),
+            Waits::Retired(cell, _) => (cell.arrived(), None),
+            Waits::At(deadline, _) => (now >= *deadline, None),
+            Waits::Pending(pending) => {
+                let yielded = pending.poll();
+                (yielded.is_some(), yielded)
+            }
+        }));
+        match queried {
+            Ok((true, yielded)) => QueryOutcome::Done(yielded),
+            Ok((false, _)) => QueryOutcome::Pending,
+            Err(panic) => QueryOutcome::Panicked(panic),
+        }
+    }
+
+    /// Drops any associated user operation inside `run_guarded`, records emission lateness,
+    /// decrements `waiting`, and queues the continuation frame.
+    fn emit_waiting(
+        &self,
+        ready: &mut Producer<Box<dyn Frame>, Single>,
+        Waiting { what, last_seen }: Waiting,
+        mut yielded: Option<Box<dyn Frame>>,
+        now: Instant,
+    ) {
+        // Nothing this scan holds may keep the lanes alive past the offer: once the frame is
+        // offered another worker may take and run it, and the last quantum's end drops its stage
+        // state, which an owner takes to mean that no lane is held. So the application's operation
+        // (a `MarkerAndHost` or a `RetryWake` holds the pool) is dropped first.
+        let (frame, since) = match what {
+            Waits::Ready(op, frame) => {
+                run_guarded(|| drop(op), "Completions Ready drop");
+                (frame, last_seen)
+            }
+            Waits::Wake(op, frame) => {
+                run_guarded(|| drop(op), "Completions Wake drop");
+                (frame, last_seen)
+            }
+            Waits::Marker(_, frame) => (frame, last_seen),
+            // The callback's arrival, not the last look: a cell that rings is not polled before it.
+            Waits::Retired(cell, frame) => (frame, cell.arrived_at().unwrap_or(last_seen)),
+            Waits::At(deadline, frame) => (frame, deadline),
+            Waits::Pending(op) => {
+                run_guarded(|| drop(op), "Completions Pending drop");
+                (
+                    yielded.take().expect("a pending that is done yielded"),
+                    last_seen,
+                )
+            }
+        };
+        self.waiting.fetch_sub(1, Ordering::AcqRel);
+        // The poll claim is held, so one thread records at a time.
+        self.lateness
+            .record_owned(now.saturating_duration_since(since).as_micros() as f64);
+        // The queue is unbounded: an offer is never refused.
+        let _ = ready.offer(frame);
     }
 
     /// Hands up to `demand` ready continuations to `consumer`, in the order they were found, holding back
@@ -4350,5 +4770,197 @@ mod tests {
             (1..PUSHES).any(|k| (seq_a[k] ^ seq_b[k]) != first_xor),
             "routing hashes across sources must not differ only by a constant XOR"
         );
+    }
+
+    fn reset_reap_counters(completions: &Completions) {
+        completions.reap_polled_visits.store(0, Ordering::Relaxed);
+        completions.reap_timer_peeks.store(0, Ordering::Relaxed);
+        completions.reap_timer_pops.store(0, Ordering::Relaxed);
+        completions.reap_retired_checks.store(0, Ordering::Relaxed);
+        completions.reap_killable_visits.store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn completing_many_unchained_entries_in_one_reap_visits_each_entry_once_in_order() {
+        const PAIRS: usize = 256;
+        let completions = bare();
+        let mut unready = Vec::with_capacity(PAIRS);
+        for i in 0..PAIRS {
+            let hold = Token::default();
+            let ready = Token::default();
+            ready.done.store(true, Ordering::Release);
+            completions.after(Box::new(hold.clone()), tagged((i * 2) as u64));
+            completions.after(Box::new(ready), tagged((i * 2 + 1) as u64));
+            unready.push(hold);
+        }
+
+        reset_reap_counters(&completions);
+        let first_wave = poll(&completions);
+        let expected_first: Vec<u64> = (0..PAIRS).map(|i| (i * 2 + 1) as u64).collect();
+        assert_eq!(first_wave, expected_first);
+        assert_eq!(
+            completions.reap_polled_visits.load(Ordering::Relaxed),
+            PAIRS * 2,
+            "one visit per active polled entry with O(1) intrusive unlinks"
+        );
+        assert_eq!(completions.pending(), PAIRS);
+
+        for token in &unready {
+            token.done.store(true, Ordering::Release);
+        }
+        reset_reap_counters(&completions);
+        let second_wave = poll(&completions);
+        let expected_second: Vec<u64> = (0..PAIRS).map(|i| (i * 2) as u64).collect();
+        assert_eq!(second_wave, expected_second);
+        assert_eq!(
+            completions.reap_polled_visits.load(Ordering::Relaxed),
+            PAIRS
+        );
+        assert_eq!(completions.pending(), 0);
+    }
+
+    #[test]
+    fn reap_pops_only_due_timers_without_examining_future_plain_timers() {
+        const FUTURE: usize = 1_000;
+        let completions = bare();
+        let now = Instant::now();
+        let earliest_future = now + Duration::from_secs(3600);
+        // Register 1,000 future plain timers in reverse deadline order.
+        for i in (0..FUTURE).rev() {
+            completions.at(
+                earliest_future + Duration::from_millis(i as u64),
+                tagged(1_000 + i as u64),
+            );
+        }
+
+        // First reap absorbs all 1,000 timers and stops on the single earliest peek.
+        reset_reap_counters(&completions);
+        assert_eq!(completions.reap(), 0);
+        assert_eq!(completions.reap_timer_peeks.load(Ordering::Relaxed), 1);
+        assert_eq!(completions.reap_timer_pops.load(Ordering::Relaxed), 0);
+        assert_eq!(completions.reap_killable_visits.load(Ordering::Relaxed), 0);
+        assert_eq!(completions.reap_polled_visits.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            completions.next_at.load(Ordering::Relaxed),
+            completions.nanos(earliest_future)
+        );
+        assert!(!completions.blind.load(Ordering::Relaxed));
+
+        // Add one due timer and reap: only the 1 due timer pops; the 1,000 future timers are
+        // untouched (2 peeks total: 1 due + 1 stop at earliest future timer).
+        completions.at(now - Duration::from_millis(1), tagged(42));
+        reset_reap_counters(&completions);
+        assert_eq!(poll(&completions), [42]);
+        assert_eq!(completions.reap_timer_pops.load(Ordering::Relaxed), 1);
+        assert_eq!(completions.reap_timer_peeks.load(Ordering::Relaxed), 2);
+        assert_eq!(completions.reap_killable_visits.load(Ordering::Relaxed), 0);
+        assert_eq!(completions.reap_polled_visits.load(Ordering::Relaxed), 0);
+        assert_eq!(completions.pending(), FUTURE);
+        assert_eq!(
+            completions.next_at.load(Ordering::Relaxed),
+            completions.nanos(earliest_future)
+        );
+    }
+
+    #[test]
+    fn reap_settles_arrived_claimed_retirement_in_constant_work_without_scanning_unarrived() {
+        const TOTAL: usize = 1_000;
+        let completions = bare();
+        let cells: Vec<Arc<RetireCell>> = (0..TOTAL).map(|_| Arc::new(RetireCell::new())).collect();
+        for (i, cell) in cells.iter().enumerate() {
+            completions.after_retired(cell.clone(), tagged(i as u64));
+        }
+
+        // Absorb all 1,000 unarrived cells: zero polled visits, zero killable visits, not blind.
+        reset_reap_counters(&completions);
+        assert_eq!(completions.reap(), 0);
+        assert_eq!(completions.reap_retired_checks.load(Ordering::Relaxed), 0);
+        assert_eq!(completions.reap_polled_visits.load(Ordering::Relaxed), 0);
+        assert_eq!(completions.reap_killable_visits.load(Ordering::Relaxed), 0);
+        assert!(!completions.blind.load(Ordering::Relaxed));
+
+        // Arrive one cell in the middle: reap checks and settles only that 1 cell.
+        cells[500].arrive(0);
+        reset_reap_counters(&completions);
+        assert_eq!(poll(&completions), [500]);
+        assert_eq!(completions.reap_retired_checks.load(Ordering::Relaxed), 1);
+        assert_eq!(completions.reap_polled_visits.load(Ordering::Relaxed), 0);
+        assert_eq!(completions.reap_killable_visits.load(Ordering::Relaxed), 0);
+        assert_eq!(completions.pending(), TOTAL - 1);
+
+        // Arrive all remaining cells before drop so none leak.
+        for (i, cell) in cells.iter().enumerate() {
+            if i != 500 {
+                cell.arrive(0);
+            }
+        }
+        assert_eq!(completions.reap(), TOTAL - 1);
+    }
+
+    #[test]
+    fn a_killed_watched_retirement_ends_at_the_next_reap_and_releases_its_chain() {
+        let completions = bare();
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let kill = Arc::new(AtomicBool::new(false));
+        let cell_head = Arc::new(RetireCell::new());
+        let cell_tail = Arc::new(RetireCell::new());
+        cell_tail.arrive(0);
+
+        completions.after_retired(cell_head.clone(), linked_killable(7, 1, &ran, &kill));
+        completions.after_retired(cell_tail.clone(), linked(7, 2, &ran));
+        poll_ending(&completions);
+        assert!(ran.lock().unwrap().is_empty());
+
+        kill.store(true, Ordering::Release);
+        poll_ending(&completions);
+        assert_eq!(
+            *ran.lock().unwrap(),
+            [1, 2],
+            "killed watched retirement ends and promotes already-arrived chain successor in one scan"
+        );
+        assert_eq!(completions.pending(), 0);
+
+        // Reusing `cell_head` after cancellation works because `unwatch` cleared its slot.
+        completions.after_retired(cell_head.clone(), tagged(99));
+        assert_eq!(completions.reap(), 0);
+        cell_head.arrive(0);
+        assert_eq!(poll(&completions), [99]);
+    }
+
+    #[test]
+    fn reap_preserves_cross_kind_registration_order_across_timers_retirements_and_polled() {
+        let completions = bare();
+        let now = Instant::now();
+        let r2 = Token::default();
+        let r5 = Token::default();
+        let c3 = Arc::new(RetireCell::new());
+        let c6 = Arc::new(RetireCell::new());
+
+        completions.at(now - Duration::from_millis(5), tagged(1));
+        completions.after(Box::new(r2.clone()), tagged(2));
+        completions.after_retired(c3.clone(), tagged(3));
+        // Earlier deadline than timer 1, but registered after 1..=3.
+        completions.at(now - Duration::from_millis(50), tagged(4));
+        completions.after(Box::new(r5.clone()), tagged(5));
+        completions.after_retired(c6.clone(), tagged(6));
+
+        r2.done.store(true, Ordering::Release);
+        r5.done.store(true, Ordering::Release);
+        c3.arrive(0);
+        c6.arrive(0);
+        assert_eq!(poll(&completions), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(completions.pending(), 0);
+    }
+
+    #[test]
+    fn duplicate_retirement_cell_on_same_source_emits_both_frames_in_order() {
+        let completions = bare();
+        let cell = Arc::new(RetireCell::new());
+        completions.after_retired(cell.clone(), tagged(1));
+        completions.after_retired(cell.clone(), tagged(2));
+        assert_eq!(completions.reap(), 0);
+        cell.arrive(0);
+        assert_eq!(poll(&completions), [1, 2]);
+        assert_eq!(completions.pending(), 0);
     }
 }
