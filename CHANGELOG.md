@@ -3,6 +3,23 @@
 Changes to the lattice's execution model, newest first. Each entry says what changed, why, how to use it, its exact
 semantics and the tests that pin it.
 
+## `SharedGraphCache` ages out failed-recording and unrecordable entries (`euhedral-gpu`) (2026-11-30)
+
+**What.** `SharedGraphCache` now ages out failed-recording and unrecordable entries after a configurable number of completed cache uses (`DEFAULT_FAILED_AGE_OUT_USES = 1024` by default, configured via `SharedGraphCache::with_capacity_and_age_out` and read via `SharedGraphCache::failed_age_out_uses`), reuses cleared and expired slots in its lock-free failed-recordings table, and reports aged-out unrecordable marks in `GraphStats::aged_out_unrecordable`. `DEFAULT_FAILED_AGE_OUT_USES` and `MAX_FAILED_RECORDINGS` are re-exported at the `euhedral-gpu` crate root.
+
+**Why.** Previously, a key whose recordings failed `MAX_FAILED_RECORDINGS` (3) times in a row stayed marked unrecordable forever, and cleared slots in the failed-recordings table were never reused, allowing the table to fill permanently over long runs.
+
+**How to use.** Existing callers of `SharedGraphCache::new` and `SharedGraphCache::with_capacity` inherit `DEFAULT_FAILED_AGE_OUT_USES` with no API change. Callers that want a shorter or longer aging window construct the cache with `SharedGraphCache::with_capacity_and_age_out(instances, failed_age_out_uses)?`, which refuses `failed_age_out_uses == 0` with `GpuError::Invalid`. Read `cache.stats().aged_out_unrecordable` alongside `unrecordable_keys`.
+
+**Semantics.**
+- The aging clock is the monotonic count of completed cache uses (`replays + records + rerecords + directs`), adding no extra atomic update on replay hits and using no wall-clock time.
+- Failure counts and unrecordable marks share one power-of-two lock-free table of generation-tagged `(word, stamp)` slots, so transitioning to unrecordable, clearing on success (`recorded`), aging out, and reclaiming an expired slot are atomic and cannot split failure counts from unrecordable state.
+- An unrecordable key remains unrecordable until `failed_age_out_uses` completed cache uses have elapsed since it was marked. Once aged out, `GraphStats::aged_out_unrecordable` increments exactly once (whether aged out on lookup or reclaimed by another key's probe), its slot is reused, and the key receives a fresh set of `MAX_FAILED_RECORDINGS` recording attempts.
+- A body that requests a library stream (`LaneStream::raw_stream`) and later ages out is re-detected by the host-only probe without attempting a device capture and continues to run directly on every unit.
+- `GraphCache` (the single-owner lane cache) has no failed-recordings or unrecordable table and is unchanged apart from carrying the new zero-initialized `GraphStats::aged_out_unrecordable` field.
+
+**Tests.** `euhedral-gpu` (`graph_cache::shared_tests`): `with_capacity_and_age_out_refuses_zero_uses`, `an_unrecordable_key_ages_out_after_the_configured_uses_and_records_again`, `an_aged_out_key_gets_a_fresh_set_of_recording_attempts_and_can_become_unrecordable_again`, `an_unrecordable_key_with_a_stale_instance_ages_out_and_rerecords_when_its_shape_changes`, `cleared_and_aged_out_failed_slots_are_reused_across_more_keys_than_the_table_holds`, `concurrent_age_out_of_one_unrecordable_key_counts_once`, and `a_library_work_key_that_ages_out_reprobes_without_capturing`.
+
 ## `Planner::orders_pending` counts before offering, and `GiveBacks` / `Moves` use `MpscQueue` (memory) (2026-11-29)
 
 **What.** `Planner::claim_or_reclaim` now increments `orders_pending` before offering a give-back order to its queue, and rolls back `orders_pending` and the `ordered` byte counters cleanly if an offer were ever refused. Both `Planner`'s give-back order queue and `Mover`'s move completion queue now use unbounded `MpscQueue` instead of `MpmcQueue`, with the single `Consumer` handle held inside `GiveBacks`'s and `Moves`'s `SourceCell` state; `Mover::finish_task` delivers inline rather than silently dropping if an offer were ever refused.

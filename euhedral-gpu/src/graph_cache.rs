@@ -66,6 +66,9 @@ pub struct GraphStats {
     /// Keys marked unrecordable: a key whose recordings failed [`MAX_FAILED_RECORDINGS`] times, or whose body asked for the
     /// library stream; a shared cache's only.
     pub unrecordable_keys: u64,
+    /// Unrecordable marks that aged out after the cache's aging period, freeing their slots and giving those keys a fresh set
+    /// of recording attempts; a shared cache's only.
+    pub aged_out_unrecordable: u64,
 }
 
 struct Entry<G: Gpu, K> {
@@ -241,47 +244,164 @@ const UNRECORDABLE: u64 = 2;
 pub const MAX_FAILED_RECORDINGS: u64 = 3;
 const _: () = assert!(MAX_FAILED_RECORDINGS >= 1 && MAX_FAILED_RECORDINGS <= 3);
 
-/// Where a failed table's word keeps the key's count of failed recordings: above the 62 bits of the tag.
-const COUNT_SHIFT: u32 = 62;
-const TAG_MASK: u64 = (1 << COUNT_SHIFT) - 1;
+/// Default number of cache uses after which a failed-recording or unrecordable entry in [`SharedGraphCache`] ages out.
+///
+/// Callers that want a shorter or longer aging period pass it to [`SharedGraphCache::with_capacity_and_age_out`].
+pub const DEFAULT_FAILED_AGE_OUT_USES: u64 = 1024;
+const _: () = assert!(DEFAULT_FAILED_AGE_OUT_USES >= 1);
 
-/// Java's per-key sightings (`Capture.sightings`, `Capture.unrecordable`) in fixed tables of atomic words holding a key's
-/// tag: a key is recorded on its second sighting, a key whose recordings failed [`MAX_FAILED_RECORDINGS`] times in a row is
-/// not recorded again, and one that asked for the library stream at once. The tables are separate, so a crowd of ordinary sightings never
-/// forgets an unrecordable mark (which would make the key record, fail and run its work again). A slot is found by probing a
-/// few from the key's tag; a sightings table that is full forgets: the key it overwrites is seen for the first time again,
-/// which only delays its recording by a unit. The failed table cannot forget: a key that finds its probe full of other keys' words is
-/// counted at the bound, which marks it.
+/// Bit layout of a [`FailedSlot`]:
+/// - `word`: `[count: 2 bits (62..64) | gen: 10 bits (52..62) | tag: 52 bits (0..52)]`
+///   (`count == 0` is empty, `1..=2` consecutive failures, `3` unrecordable).
+/// - `stamp`: `[gen: 10 bits (54..64) | use_count: 54 bits (0..54)]`
+///   carrying the cache use count at the generation when `word` was written.
+const COUNT_SHIFT: u32 = 62;
+const GEN_BITS: u32 = 10;
+const GEN_SHIFT: u32 = COUNT_SHIFT - GEN_BITS;
+const GEN_MASK: u64 = (1 << GEN_BITS) - 1;
+const GEN_HALF: u64 = 1 << (GEN_BITS - 1);
+const SLOT_TAG_MASK: u64 = (1 << GEN_SHIFT) - 1;
+const TAG_62_MASK: u64 = (1 << COUNT_SHIFT) - 1;
+
+const STAMP_GEN_SHIFT: u32 = 64 - GEN_BITS;
+const STAMP_USE_MASK: u64 = (1 << STAMP_GEN_SHIFT) - 1;
+
+const fn fold_tag(tag: u64) -> u64 {
+    (tag ^ (tag >> GEN_SHIFT)) & SLOT_TAG_MASK
+}
+
+const fn count_of(word: u64) -> u64 {
+    word >> COUNT_SHIFT
+}
+
+const fn gen_of(word: u64) -> u64 {
+    (word >> GEN_SHIFT) & GEN_MASK
+}
+
+const fn tag_of_word(word: u64) -> u64 {
+    word & SLOT_TAG_MASK
+}
+
+const fn next_gen(word: u64) -> u64 {
+    (gen_of(word) + 1) & GEN_MASK
+}
+
+const fn pack_word(count: u64, epoch: u64, slot_tag: u64) -> u64 {
+    (count << COUNT_SHIFT) | ((epoch & GEN_MASK) << GEN_SHIFT) | (slot_tag & SLOT_TAG_MASK)
+}
+
+const fn stamp_gen(stamp: u64) -> u64 {
+    stamp >> STAMP_GEN_SHIFT
+}
+
+const fn stamp_use(stamp: u64) -> u64 {
+    stamp & STAMP_USE_MASK
+}
+
+const fn pack_stamp(epoch: u64, now: u64) -> u64 {
+    let clamped = if now > STAMP_USE_MASK {
+        STAMP_USE_MASK
+    } else {
+        now
+    };
+    ((epoch & GEN_MASK) << STAMP_GEN_SHIFT) | clamped
+}
+
+/// One slot in the failed-recordings and unrecordable table.
+struct FailedSlot {
+    word: AtomicU64,
+    stamp: AtomicU64,
+}
+
+impl FailedSlot {
+    fn empty() -> Self {
+        Self {
+            word: AtomicU64::new(0),
+            stamp: AtomicU64::new(0),
+        }
+    }
+
+    /// Publishes `now` for `epoch`, never overwriting a strictly newer generation's stamp.
+    fn publish_stamp(&self, epoch: u64, now: u64) {
+        let packed = pack_stamp(epoch, now);
+        let mut cur = self.stamp.load(Ordering::Relaxed);
+        loop {
+            let ahead = epoch.wrapping_sub(stamp_gen(cur)) & GEN_MASK;
+            if ahead == 0 || ahead >= GEN_HALF {
+                return;
+            }
+            match self.stamp.compare_exchange_weak(
+                cur,
+                packed,
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+/// Result of recording a failed capture in [`Sightings`].
+struct FailedOutcome {
+    count: u64,
+    newly_unrecordable: bool,
+    aged_out: u64,
+}
+
+/// Result of marking a key unrecordable in [`Sightings`].
+struct MarkOutcome {
+    newly_unrecordable: bool,
+    aged_out: u64,
+}
+
+/// Java's per-key sightings (`Capture.sightings`, `Capture.unrecordable`) in fixed lock-free tables: a key is recorded on
+/// its second sighting, a key whose recordings failed [`MAX_FAILED_RECORDINGS`] times in a row is not recorded again until
+/// its entry ages out, and one that asked for the library stream is marked unrecordable at once. The sightings table is
+/// separate from the failed-recordings table, so a crowd of ordinary sightings never forgets an unrecordable mark. Entries
+/// in the failed-recordings table age out after `age_out_uses` uses of the cache, and cleared or expired slots are reused
+/// across keys so the table does not permanently fill.
 struct Sightings {
     seen: Box<[AtomicU64]>,
-    unrecordable: Box<[AtomicU64]>,
-    /// A key's word is `(failures << 62) | tag`, never 0 once a failure is in.
-    failed: Box<[AtomicU64]>,
+    failed: Box<[FailedSlot]>,
+    age_out_uses: u64,
 }
 
 impl Sightings {
     const PROBES: usize = 8;
 
-    fn new(slots: usize) -> Self {
-        let table = |n: usize| {
-            (0..n.max(Self::PROBES))
-                .map(|_| AtomicU64::new(0))
-                .collect()
-        };
+    fn new(slots: usize, age_out_uses: u64) -> Self {
+        debug_assert!(age_out_uses >= 1, "age_out_uses must be positive");
+        let n = slots
+            .max(Self::PROBES)
+            .checked_next_power_of_two()
+            .unwrap_or(1usize << (usize::BITS - 1));
         Self {
-            seen: table(slots),
-            unrecordable: table(slots),
-            failed: table(slots),
+            seen: (0..n).map(|_| AtomicU64::new(0)).collect(),
+            failed: (0..n).map(|_| FailedSlot::empty()).collect(),
+            age_out_uses,
         }
+    }
+
+    fn age_out_uses(&self) -> u64 {
+        self.age_out_uses
+    }
+
+    fn is_expired(&self, word: u64, stamp: u64, now: u64) -> bool {
+        if count_of(word) == 0 || stamp_gen(stamp) != gen_of(word) {
+            return false;
+        }
+        now.min(STAMP_USE_MASK).saturating_sub(stamp_use(stamp)) >= self.age_out_uses
     }
 
     /// Whether `tag` is in `table`; with `insert`, it is put in an empty slot of its probe if it was not, and at its first
     /// probe (forgetting what was there) when the probe is full.
     fn find(table: &[AtomicU64], tag: u64, insert: bool) -> bool {
-        let n = table.len();
-        let start = (tag % n as u64) as usize;
+        let mask = table.len() - 1;
+        let start = (tag as usize) & mask;
         for step in 0..Self::PROBES {
-            let slot = &table[(start + step) % n];
+            let slot = &table[(start + step) & mask];
             let mut seen = slot.load(Ordering::Relaxed);
             if seen == 0 && insert {
                 match slot.compare_exchange(0, tag + 1, Ordering::Relaxed, Ordering::Relaxed) {
@@ -299,80 +419,245 @@ impl Sightings {
         false
     }
 
-    /// The flags the key had before this sighting, which counts.
-    fn see(&self, tag: u64) -> u64 {
-        let bad = if Self::find(&self.unrecordable, tag, false) {
-            UNRECORDABLE
-        } else {
-            0
-        };
+    /// Checks whether `tag` is currently unrecordable at cache use `now`, expiring any aged-out unrecordable slot for `tag`
+    /// and returning `(is_unrecordable, aged_out)`.
+    fn check_unrecordable(&self, tag: u64, now: u64) -> (bool, u64) {
+        debug_assert!(tag <= TAG_62_MASK, "a tag is 62 bits");
+        let key_tag = fold_tag(tag);
+        let table = &self.failed;
+        let mask = table.len() - 1;
+        let start = (tag as usize) & mask;
+        let mut unrecordable = false;
+        let mut aged_out = 0u64;
+        for step in 0..Self::PROBES {
+            let slot = &table[(start + step) & mask];
+            let word = slot.word.load(Ordering::Acquire);
+            if count_of(word) < MAX_FAILED_RECORDINGS || tag_of_word(word) != key_tag {
+                continue;
+            }
+            let stamp = slot.stamp.load(Ordering::Acquire);
+            if self.is_expired(word, stamp, now) {
+                let cleared = pack_word(0, next_gen(word), 0);
+                if slot
+                    .word
+                    .compare_exchange(word, cleared, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    aged_out += 1;
+                }
+            } else {
+                unrecordable = true;
+            }
+        }
+        (unrecordable, aged_out)
+    }
+
+    /// The flags the key had before this sighting (which counts), plus any unrecordable entries aged out while checking.
+    fn see(&self, tag: u64, now: u64) -> (u64, u64) {
+        let (is_bad, aged_out) = self.check_unrecordable(tag, now);
+        let bad = if is_bad { UNRECORDABLE } else { 0 };
         let seen = if Self::find(&self.seen, tag, true) {
             SEEN
         } else {
             0
         };
-        bad | seen
+        (bad | seen, aged_out)
     }
 
-    /// Marks `tag` unrecordable; whether it was not marked before.
-    fn mark_unrecordable(&self, tag: u64) -> bool {
-        !Self::find(&self.unrecordable, tag, true)
-    }
-
-    /// Whether `tag` is marked unrecordable (a read; nothing is inserted).
-    fn is_unrecordable(&self, tag: u64) -> bool {
-        Self::find(&self.unrecordable, tag, false)
-    }
-
-    /// Counts a failed recording of `tag` (a recording or a re-record); returns the key's count of consecutive failures now,
-    /// saturated at 3. A key finds its word in the first slots of its probe, in order, so every thread of one key meets the
-    /// same slot and the compare-and-set loses no update. A cleared key keeps its word (count 0). When the probe holds eight
-    /// other keys' words, the table cannot count the key: the answer is [`MAX_FAILED_RECORDINGS`], so an overflow marks the
-    /// key at once rather than letting two keys erase each other's counts for ever.
-    fn failed_recording(&self, tag: u64) -> u64 {
-        debug_assert!(tag <= TAG_MASK, "a tag is 62 bits");
+    /// Marks `tag` unrecordable at cache use `now`.
+    fn mark_unrecordable(&self, tag: u64, now: u64) -> MarkOutcome {
+        debug_assert!(tag <= TAG_62_MASK, "a tag is 62 bits");
+        let key_tag = fold_tag(tag);
         let table = &self.failed;
-        let n = table.len();
-        let start = (tag % n as u64) as usize;
-        for step in 0..Self::PROBES {
-            let slot = &table[(start + step) % n];
-            let mut word = slot.load(Ordering::Relaxed);
-            loop {
-                let next = if word == 0 {
-                    1 << COUNT_SHIFT | tag
-                } else if word & TAG_MASK == tag {
-                    ((word >> COUNT_SHIFT) + 1).min(3) << COUNT_SHIFT | tag
-                } else {
-                    break;
-                };
-                match slot.compare_exchange(word, next, Ordering::Relaxed, Ordering::Relaxed) {
-                    Ok(_) => return next >> COUNT_SHIFT,
-                    Err(now) => word = now,
+        let mask = table.len() - 1;
+        let start = (tag as usize) & mask;
+        loop {
+            let mut first_reusable: Option<(usize, u64)> = None;
+            let mut first_transient: Option<(usize, u64)> = None;
+            let mut start_word = 0u64;
+            let mut retry = false;
+            for step in 0..Self::PROBES {
+                let idx = (start + step) & mask;
+                let slot = &table[idx];
+                let word = slot.word.load(Ordering::Acquire);
+                if step == 0 {
+                    start_word = word;
                 }
+                let count = count_of(word);
+                if count == 0 {
+                    if first_reusable.is_none() {
+                        first_reusable = Some((idx, word));
+                    }
+                    continue;
+                }
+                let stamp = slot.stamp.load(Ordering::Acquire);
+                if self.is_expired(word, stamp, now) {
+                    if first_reusable.is_none() {
+                        first_reusable = Some((idx, word));
+                    }
+                    continue;
+                }
+                if tag_of_word(word) == key_tag {
+                    if count == MAX_FAILED_RECORDINGS {
+                        return MarkOutcome {
+                            newly_unrecordable: false,
+                            aged_out: 0,
+                        };
+                    }
+                    let epoch = next_gen(word);
+                    let next = pack_word(MAX_FAILED_RECORDINGS, epoch, key_tag);
+                    if slot
+                        .word
+                        .compare_exchange(word, next, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        slot.publish_stamp(epoch, now);
+                        return MarkOutcome {
+                            newly_unrecordable: true,
+                            aged_out: 0,
+                        };
+                    }
+                    retry = true;
+                    break;
+                }
+                if count < MAX_FAILED_RECORDINGS && first_transient.is_none() {
+                    first_transient = Some((idx, word));
+                }
+            }
+            if retry {
+                continue;
+            }
+            let (idx, expected, was_expired) = if let Some((idx, expected)) = first_reusable {
+                (idx, expected, count_of(expected) != 0)
+            } else if let Some((idx, expected)) = first_transient {
+                (idx, expected, false)
+            } else {
+                (start, start_word, false)
+            };
+            let slot = &table[idx];
+            let epoch = next_gen(expected);
+            let next = pack_word(MAX_FAILED_RECORDINGS, epoch, key_tag);
+            if slot
+                .word
+                .compare_exchange(expected, next, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                slot.publish_stamp(epoch, now);
+                let aged_out =
+                    u64::from(was_expired && count_of(expected) == MAX_FAILED_RECORDINGS);
+                return MarkOutcome {
+                    newly_unrecordable: true,
+                    aged_out,
+                };
             }
         }
-        MAX_FAILED_RECORDINGS
     }
 
-    /// A recording of `tag` succeeded: its count of consecutive failures goes back to 0. Only a key that has a word is
-    /// touched (the word stays, with count 0, so the probes of other keys do not change). A key whose last failure raced
-    /// this clear may keep a count of 1: the count is a hint of a transient fault, not a ledger.
-    fn recorded(&self, tag: u64) {
-        debug_assert!(tag <= TAG_MASK, "a tag is 62 bits");
+    /// Whether `tag` is currently marked unrecordable at cache use `now`, plus any aged-out unrecordable entries cleared.
+    fn is_unrecordable(&self, tag: u64, now: u64) -> (bool, u64) {
+        self.check_unrecordable(tag, now)
+    }
+
+    /// Counts a failed recording of `tag` (a recording or a re-record) at cache use `now`, returning the updated consecutive
+    /// failure count (saturated at [`MAX_FAILED_RECORDINGS`]), whether this failure transitioned the key to unrecordable, and
+    /// any expired unrecordable entry reclaimed while claiming a slot.
+    ///
+    /// Empty and expired slots in the probe window are reused. When all eight slots of the probe hold live entries for other
+    /// keys, the table cannot track the key and reports [`MAX_FAILED_RECORDINGS`] without evicting those entries.
+    fn failed_recording(&self, tag: u64, now: u64) -> FailedOutcome {
+        debug_assert!(tag <= TAG_62_MASK, "a tag is 62 bits");
+        let key_tag = fold_tag(tag);
         let table = &self.failed;
-        let n = table.len();
-        let start = (tag % n as u64) as usize;
-        for step in 0..Self::PROBES {
-            let slot = &table[(start + step) % n];
-            let word = slot.load(Ordering::Relaxed);
-            if word == 0 {
-                return;
-            }
-            if word & TAG_MASK == tag {
-                if word != tag {
-                    let _ = slot.compare_exchange(word, tag, Ordering::Relaxed, Ordering::Relaxed);
+        let mask = table.len() - 1;
+        let start = (tag as usize) & mask;
+        loop {
+            let mut first_reusable: Option<(usize, u64)> = None;
+            let mut retry = false;
+            for step in 0..Self::PROBES {
+                let idx = (start + step) & mask;
+                let slot = &table[idx];
+                let word = slot.word.load(Ordering::Acquire);
+                let count = count_of(word);
+                if count == 0 {
+                    if first_reusable.is_none() {
+                        first_reusable = Some((idx, word));
+                    }
+                    continue;
                 }
-                return;
+                let stamp = slot.stamp.load(Ordering::Acquire);
+                if self.is_expired(word, stamp, now) {
+                    if first_reusable.is_none() {
+                        first_reusable = Some((idx, word));
+                    }
+                    continue;
+                }
+                if tag_of_word(word) == key_tag {
+                    let next_count = (count + 1).min(MAX_FAILED_RECORDINGS);
+                    let epoch = next_gen(word);
+                    let next = pack_word(next_count, epoch, key_tag);
+                    if slot
+                        .word
+                        .compare_exchange(word, next, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        slot.publish_stamp(epoch, now);
+                        return FailedOutcome {
+                            count: next_count,
+                            newly_unrecordable: count < MAX_FAILED_RECORDINGS
+                                && next_count == MAX_FAILED_RECORDINGS,
+                            aged_out: 0,
+                        };
+                    }
+                    retry = true;
+                    break;
+                }
+            }
+            if retry {
+                continue;
+            }
+            let Some((idx, expected)) = first_reusable else {
+                return FailedOutcome {
+                    count: MAX_FAILED_RECORDINGS,
+                    newly_unrecordable: false,
+                    aged_out: 0,
+                };
+            };
+            let slot = &table[idx];
+            let epoch = next_gen(expected);
+            let next = pack_word(1, epoch, key_tag);
+            if slot
+                .word
+                .compare_exchange(expected, next, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                slot.publish_stamp(epoch, now);
+                let aged_out = u64::from(count_of(expected) == MAX_FAILED_RECORDINGS);
+                return FailedOutcome {
+                    count: 1,
+                    newly_unrecordable: 1 == MAX_FAILED_RECORDINGS,
+                    aged_out,
+                };
+            }
+        }
+    }
+
+    /// A recording of `tag` succeeded: clears any non-unrecordable failure entry for `tag` so its slot can be reused.
+    /// Scans the full probe window so cleared slots never hide later entries in the probe.
+    fn recorded(&self, tag: u64) {
+        debug_assert!(tag <= TAG_62_MASK, "a tag is 62 bits");
+        let key_tag = fold_tag(tag);
+        let table = &self.failed;
+        let mask = table.len() - 1;
+        let start = (tag as usize) & mask;
+        for step in 0..Self::PROBES {
+            let slot = &table[(start + step) & mask];
+            let word = slot.word.load(Ordering::Acquire);
+            let count = count_of(word);
+            if count > 0 && count < MAX_FAILED_RECORDINGS && tag_of_word(word) == key_tag {
+                let cleared = pack_word(0, next_gen(word), 0);
+                let _ =
+                    slot.word
+                        .compare_exchange(word, cleared, Ordering::AcqRel, Ordering::Relaxed);
             }
         }
     }
@@ -405,18 +690,22 @@ impl Sightings {
 ///   instantiate the recorded graph (out of memory included). A re-record that fails the same way is [`Ran::Direct`] too
 ///   ([`GraphStats::failed_rerecords`]); the instance keeps its old recording, so the key's next run finds the shape
 ///   changed and tries again. Recordings and re-records of a key share one count of *consecutive* failures, cleared by a
-///   success. At [`MAX_FAILED_RECORDINGS`] the key is unrecordable ([`GraphStats::unrecordable_keys`]): the instance that
-///   failed to re-record is dropped, no unit of the key pays a capture again (a free instance whose shape has changed is
-///   dropped and the unit runs directly), and a unit with no free instance runs directly. A free instance of a marked key
-///   whose shape still matches keeps replaying. The counts live in a fixed table: a key that finds the eight slots of its
-///   probe taken by other keys is counted at the bound at once. A failure that is not a capture's (a call refused before the
-///   body ran, a lost device) is an error, and so is an error of the body itself.
-/// - **A body that does library work** (it asks for `LaneStream::raw_stream`) cannot be replayed or recorded: a pass has
-///   no stream to lend, so the library call would be skipped. A probe pass before the recording, and the update pass of a
-///   hit, find the request out; the key is then unrecordable and its units run directly, every time, with the call made.
-/// - **A body that does library work** (it asks for [`LaneStream::raw_stream`]) cannot be replayed or recorded: a pass has
-///   no stream to lend, so the library call would be skipped. A probe pass before the recording, and the update pass of a
-///   hit, find the request out; the key is then unrecordable and its units run directly, every time, with the call made.
+///   success (freeing its slot for reuse). At [`MAX_FAILED_RECORDINGS`] the key is marked unrecordable
+///   ([`GraphStats::unrecordable_keys`]): the instance that failed to re-record is dropped, no unit of the key pays a
+///   capture while the mark is live (a free instance whose shape has changed is dropped and the unit runs directly), and a
+///   unit with no free instance runs directly. A free instance of a marked key whose shape still matches keeps replaying.
+///   Failed-recording and unrecordable entries age out after `failed_age_out_uses` uses of the cache
+///   ([`DEFAULT_FAILED_AGE_OUT_USES`] by default, configurable through
+///   [`with_capacity_and_age_out`](Self::with_capacity_and_age_out)): an aged-out unrecordable mark is counted in
+///   [`GraphStats::aged_out_unrecordable`], its slot is reused, and the key receives a fresh set of recording attempts. The
+///   entries live in a fixed lock-free table: when all eight slots of a key's probe hold live entries for other keys, a
+///   failed recording reports [`MAX_FAILED_RECORDINGS`] without evicting those entries. A failure that is not a capture's
+///   (a call refused before the body ran, a lost device) is an error, and so is an error of the body itself.
+/// - **A body that does library work** (it asks for [`LaneStream::raw_stream`](crate::LaneStream::raw_stream)) cannot be
+///   replayed or recorded: a pass has no stream to lend, so the library call would be skipped. A probe pass before the
+///   recording, and the update pass of a hit, find the request out; the key is then marked unrecordable and its units run
+///   directly with the call made (if the mark later ages out, the host-only probe detects the request again without
+///   attempting a device capture).
 ///
 /// **A replay never launches on the lane.** With several threads submitting to one stream, a `cuGraphLaunch` can overtake
 /// the `cuStreamWaitEvent` its own thread issued just before it (seen with driver 615.71.09 on CUDA 13.4: a graph's work
@@ -449,6 +738,7 @@ pub struct SharedGraphCache<G: Gpu, K> {
     failed_rerecords: AtomicU64,
     failed_records: AtomicU64,
     unrecordable_keys: AtomicU64,
+    aged_out_unrecordable: AtomicU64,
     directs: AtomicU64,
 }
 
@@ -456,6 +746,7 @@ impl<G: Gpu, K> std::fmt::Debug for SharedGraphCache<G, K> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SharedGraphCache")
             .field("pool", &self.pool)
+            .field("failed_age_out_uses", &self.sightings.age_out_uses())
             .finish_non_exhaustive()
     }
 }
@@ -471,11 +762,29 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> SharedGraphCache<G, K> {
         Self::with_capacity(DEFAULT_GRAPHS)
     }
 
-    /// A cache of at most `instances` graph instances (all keys together).
+    /// A cache of at most `instances` graph instances (all keys together), with failed-recording and unrecordable entries
+    /// aging out after [`DEFAULT_FAILED_AGE_OUT_USES`] cache uses.
     pub fn with_capacity(instances: usize) -> Self {
-        Self {
+        Self::with_capacity_and_age_out(instances, DEFAULT_FAILED_AGE_OUT_USES)
+            .expect("default aging period is positive")
+    }
+
+    /// A cache of at most `instances` graph instances (clamped to at least 1) whose failed-recording and unrecordable
+    /// entries age out after `failed_age_out_uses` completed uses of the cache.
+    ///
+    /// Refuses `failed_age_out_uses == 0` with [`GpuError::Invalid`].
+    pub fn with_capacity_and_age_out(
+        instances: usize,
+        failed_age_out_uses: u64,
+    ) -> Result<Self, GpuError> {
+        if failed_age_out_uses == 0 {
+            return Err(GpuError::Invalid(format!(
+                "failed_age_out_uses must be at least 1, got {failed_age_out_uses}"
+            )));
+        }
+        Ok(Self {
             pool: InstancePool::new(instances),
-            sightings: Sightings::new(instances.saturating_mul(4)),
+            sightings: Sightings::new(instances.saturating_mul(4), failed_age_out_uses),
             enabled: AtomicBool::new(true),
             replay_as_recorded: AtomicBool::new(false),
             replays: AtomicU64::new(0),
@@ -484,8 +793,9 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> SharedGraphCache<G, K> {
             failed_rerecords: AtomicU64::new(0),
             failed_records: AtomicU64::new(0),
             unrecordable_keys: AtomicU64::new(0),
+            aged_out_unrecordable: AtomicU64::new(0),
             directs: AtomicU64::new(0),
-        }
+        })
     }
 
     /// Turns caching off or on.
@@ -519,6 +829,7 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> SharedGraphCache<G, K> {
             failed_rerecords: self.failed_rerecords.load(Ordering::Relaxed),
             failed_records: self.failed_records.load(Ordering::Relaxed),
             unrecordable_keys: self.unrecordable_keys.load(Ordering::Relaxed),
+            aged_out_unrecordable: self.aged_out_unrecordable.load(Ordering::Relaxed),
             directs: self.directs.load(Ordering::Relaxed),
         }
     }
@@ -535,6 +846,11 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> SharedGraphCache<G, K> {
     /// The most instances the cache keeps.
     pub fn capacity(&self) -> usize {
         self.pool.capacity()
+    }
+
+    /// Cache uses after which a failed-recording or unrecordable entry ages out.
+    pub fn failed_age_out_uses(&self) -> u64 {
+        self.sightings.age_out_uses()
     }
 
     /// Whether `key` has an instance (in use or not; one still being recorded does not count).
@@ -656,7 +972,9 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> SharedGraphCache<G, K> {
                 Err(GpuError::ShapeChanged { .. }) => {
                     // The body is not the recorded sequence any more: record it again (in place when the driver can).
                     wait_all(lane, waits)?;
-                    if self.sightings.is_unrecordable(tag) {
+                    let (unrecordable, aged_out) = self.sightings.is_unrecordable(tag, self.uses());
+                    self.note_aged_out(aged_out);
+                    if unrecordable {
                         // A marked key pays no capture: this instance is out of date and goes, and the unit runs
                         // directly. (An instance whose shape still matches keeps replaying.)
                         lease.discard();
@@ -681,9 +999,15 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> SharedGraphCache<G, K> {
                             // its old recording, so the next run of the key finds the change again and tries again,
                             // until the bound of failures, when the instance goes and the key is marked.
                             self.failed_rerecords.fetch_add(1, Ordering::Relaxed);
-                            if self.sightings.failed_recording(tag) >= MAX_FAILED_RECORDINGS {
+                            let outcome = self
+                                .sightings
+                                .failed_recording(tag, self.uses().saturating_add(1));
+                            self.note_aged_out(outcome.aged_out);
+                            if outcome.newly_unrecordable {
+                                self.unrecordable_keys.fetch_add(1, Ordering::Relaxed);
+                            }
+                            if outcome.count >= MAX_FAILED_RECORDINGS {
                                 lease.discard();
-                                self.mark_unrecordable(tag);
                             }
                             if entered.get() {
                                 // The body ran for real, unaffected by the failed capture: the unit is done.
@@ -701,7 +1025,8 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> SharedGraphCache<G, K> {
             };
         }
         // No free instance of the key: the first sighting runs directly, the second records.
-        let flags = self.sightings.see(tag);
+        let (flags, aged_out) = self.sightings.see(tag, self.uses());
+        self.note_aged_out(aged_out);
         if flags & UNRECORDABLE != 0 || (flags & SEEN == 0 && !record_now) {
             return self.direct(lane, waits, body, hold);
         }
@@ -738,10 +1063,14 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> SharedGraphCache<G, K> {
             }
             Err(GpuError::Capture(_)) if !body_error.get() => {
                 // Only the recording failed. The key is recorded again at its next sighting; after the bound of failed
-                // recordings its overflow units run directly.
+                // recordings its units run directly until the mark ages out.
                 self.failed_records.fetch_add(1, Ordering::Relaxed);
-                if self.sightings.failed_recording(tag) >= MAX_FAILED_RECORDINGS {
-                    self.mark_unrecordable(tag);
+                let outcome = self
+                    .sightings
+                    .failed_recording(tag, self.uses().saturating_add(1));
+                self.note_aged_out(outcome.aged_out);
+                if outcome.newly_unrecordable {
+                    self.unrecordable_keys.fetch_add(1, Ordering::Relaxed);
                 }
                 drop(slot);
                 if entered.get() {
@@ -757,9 +1086,29 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> SharedGraphCache<G, K> {
         }
     }
 
+    /// Total completed uses of this cache, derived from its existing counters with no extra atomic update on replay hits.
+    fn uses(&self) -> u64 {
+        self.replays
+            .load(Ordering::Relaxed)
+            .saturating_add(self.records.load(Ordering::Relaxed))
+            .saturating_add(self.rerecords.load(Ordering::Relaxed))
+            .saturating_add(self.directs.load(Ordering::Relaxed))
+    }
+
+    fn note_aged_out(&self, count: u64) {
+        if count > 0 {
+            self.aged_out_unrecordable
+                .fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
     /// Marks the key unrecordable, and counts it once.
     fn mark_unrecordable(&self, tag: u64) {
-        if self.sightings.mark_unrecordable(tag) {
+        let outcome = self
+            .sightings
+            .mark_unrecordable(tag, self.uses().saturating_add(1));
+        self.note_aged_out(outcome.aged_out);
+        if outcome.newly_unrecordable {
             self.unrecordable_keys.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -1560,7 +1909,12 @@ mod shared_tests {
         let mut hold = GraphHold::new();
         let mut b = body(&kernel, at, 2, 1);
         cache.warm(&gpu, &lane, KEY, &mut b, &mut hold).unwrap();
-        cache.sightings.mark_unrecordable(tag_of(&KEY));
+        assert!(
+            cache
+                .sightings
+                .mark_unrecordable(tag_of(&KEY), cache.uses())
+                .newly_unrecordable
+        );
         assert_eq!(
             cache.run(&gpu, &lane, KEY, &mut b, &mut hold).unwrap(),
             Ran::Replayed
@@ -1578,13 +1932,16 @@ mod shared_tests {
     /// Eight other keys' words in a key's probe make its count the bound at once.
     #[test]
     fn a_full_probe_counts_a_key_at_the_bound() {
-        let sightings = Sightings::new(8); // one probe covers the table
+        let sightings = Sightings::new(8, DEFAULT_FAILED_AGE_OUT_USES); // one probe covers the table
         for k in 0..8u64 {
-            assert_eq!(sightings.failed_recording(k * 1000 + 1), 1);
+            assert_eq!(sightings.failed_recording(k * 1000 + 1, 1).count, 1);
         }
-        assert_eq!(sightings.failed_recording(424_242), MAX_FAILED_RECORDINGS);
         assert_eq!(
-            sightings.failed_recording(1),
+            sightings.failed_recording(424_242, 1).count,
+            MAX_FAILED_RECORDINGS
+        );
+        assert_eq!(
+            sightings.failed_recording(1, 1).count,
             2,
             "a counted key is still counted"
         );
@@ -1593,14 +1950,14 @@ mod shared_tests {
     /// A success clears the count of consecutive failures; a key with no word gets none.
     #[test]
     fn a_recording_that_succeeds_clears_the_keys_count() {
-        let sightings = Sightings::new(64);
+        let sightings = Sightings::new(64, DEFAULT_FAILED_AGE_OUT_USES);
         let key = tag_of(&KEY);
         sightings.recorded(key); // no word: nothing to clear
-        assert_eq!(sightings.failed_recording(key), 1);
-        assert_eq!(sightings.failed_recording(key), 2);
+        assert_eq!(sightings.failed_recording(key, 1).count, 1);
+        assert_eq!(sightings.failed_recording(key, 2).count, 2);
         sightings.recorded(key);
-        assert_eq!(sightings.failed_recording(key), 1);
-        assert_eq!(sightings.failed_recording(key), 2);
+        assert_eq!(sightings.failed_recording(key, 3).count, 1);
+        assert_eq!(sightings.failed_recording(key, 4).count, 2);
     }
 
     /// Failures separated by successes never mark the key.
@@ -1635,7 +1992,9 @@ mod shared_tests {
         const THREADS: usize = 3;
         let rounds = if cfg!(miri) { 5 } else { 20_000 };
         // Fresh tables and keys per round, so a round starts from no word; the barrier releases the threads together.
-        let tables: Vec<Sightings> = (0..rounds).map(|_| Sightings::new(16)).collect();
+        let tables: Vec<Sightings> = (0..rounds)
+            .map(|_| Sightings::new(16, DEFAULT_FAILED_AGE_OUT_USES))
+            .collect();
         let start = Barrier::new(THREADS);
         let results: Vec<Vec<u64>> = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..THREADS)
@@ -1645,7 +2004,7 @@ mod shared_tests {
                             .iter()
                             .map(|table| {
                                 start.wait();
-                                table.failed_recording(tag_of(&KEY))
+                                table.failed_recording(tag_of(&KEY), 1).count
                             })
                             .collect::<Vec<u64>>()
                     })
@@ -1717,28 +2076,36 @@ mod shared_tests {
     /// The counts of failed recordings are per key, and survive other keys' failures.
     #[test]
     fn failed_recordings_are_counted_per_key() {
-        let sightings = Sightings::new(64);
+        let sightings = Sightings::new(64, DEFAULT_FAILED_AGE_OUT_USES);
         let (a, b) = (tag_of(&(1u16, 1u32, 1u64)), tag_of(&(2u16, 2u32, 2u64)));
-        assert_eq!(sightings.failed_recording(a), 1);
-        assert_eq!(sightings.failed_recording(b), 1);
-        assert_eq!(sightings.failed_recording(a), 2);
-        assert_eq!(sightings.failed_recording(a), 3);
-        assert_eq!(sightings.failed_recording(a), 3, "saturates");
-        assert_eq!(sightings.failed_recording(b), 2);
-        assert!(sightings.mark_unrecordable(a));
-        assert!(!sightings.mark_unrecordable(a), "marked once");
+        assert_eq!(sightings.failed_recording(a, 1).count, 1);
+        assert_eq!(sightings.failed_recording(b, 1).count, 1);
+        assert_eq!(sightings.failed_recording(a, 1).count, 2);
+        let third = sightings.failed_recording(a, 1);
+        assert_eq!(third.count, 3);
+        assert!(third.newly_unrecordable, "reaching the bound marks once");
+        let sat = sightings.failed_recording(a, 1);
+        assert_eq!(sat.count, 3, "saturates");
+        assert!(!sat.newly_unrecordable, "already marked");
+        assert_eq!(sightings.failed_recording(b, 1).count, 2);
+        assert!(!sightings.mark_unrecordable(a, 1).newly_unrecordable);
+        assert!(sightings.mark_unrecordable(b, 1).newly_unrecordable);
+        assert!(
+            !sightings.mark_unrecordable(b, 1).newly_unrecordable,
+            "marked once"
+        );
     }
 
-    /// An unrecordable mark is not forgotten by a crowd of other keys\' sightings.
+    /// An unrecordable mark is not forgotten by a crowd of other keys' sightings.
     #[test]
     fn a_crowd_of_sightings_does_not_forget_an_unrecordable_key() {
-        let sightings = Sightings::new(16);
+        let sightings = Sightings::new(16, DEFAULT_FAILED_AGE_OUT_USES);
         let bad = tag_of(&(9u16, 9u32, 9u64));
-        sightings.mark_unrecordable(bad);
+        sightings.mark_unrecordable(bad, 1);
         for key in 0..(if cfg!(miri) { 200 } else { 50_000u64 }) {
-            sightings.see(tag_of(&(1u16, 1u32, key)));
+            sightings.see(tag_of(&(1u16, 1u32, key)), 1);
         }
-        assert_eq!(sightings.see(bad) & UNRECORDABLE, UNRECORDABLE);
+        assert_eq!(sightings.see(bad, 1).0 & UNRECORDABLE, UNRECORDABLE);
     }
 
     #[test]
@@ -1966,5 +2333,467 @@ mod shared_tests {
             .rposition(|op| matches!(op, crate::fake::FakeOp::Launch { lane: 1, .. }))
             .expect("the replay's launch");
         assert!(wait < launch, "{log:?}");
+    }
+
+    /// The aging period is validated at construction: zero is refused and names the rejected value.
+    #[test]
+    fn with_capacity_and_age_out_refuses_zero_uses() {
+        let err = SharedGraphCache::<FakeGpu, u32>::with_capacity_and_age_out(8, 0).unwrap_err();
+        assert!(
+            matches!(&err, GpuError::Invalid(msg) if msg.contains('0')),
+            "{err:?}"
+        );
+        let one = SharedGraphCache::<FakeGpu, u32>::with_capacity_and_age_out(8, 1).unwrap();
+        assert_eq!(one.failed_age_out_uses(), 1);
+        let default = SharedGraphCache::<FakeGpu, u32>::new();
+        assert_eq!(default.failed_age_out_uses(), DEFAULT_FAILED_AGE_OUT_USES);
+    }
+
+    /// An unrecordable key stays unrecordable before the aging period elapses, then ages out, reports the age-out in
+    /// `GraphStats`, and records again.
+    #[test]
+    fn an_unrecordable_key_ages_out_after_the_configured_uses_and_records_again() {
+        const AGE_OUT: u64 = 4;
+        let (gpu, lane, kernel, at) = rig();
+        let cache =
+            SharedGraphCache::<FakeGpu, _>::with_capacity_and_age_out(DEFAULT_GRAPHS, AGE_OUT)
+                .unwrap();
+        let mut hold = GraphHold::new();
+        let mut b = body(&kernel, at, 1, 1);
+
+        // First sighting runs directly; the next MAX_FAILED_RECORDINGS fail and mark KEY unrecordable.
+        assert_eq!(
+            cache.run(&gpu, &lane, KEY, &mut b, &mut hold).unwrap(),
+            Ran::Direct
+        );
+        for _ in 0..MAX_FAILED_RECORDINGS {
+            gpu.fail_next_recording();
+            assert_eq!(
+                cache.run(&gpu, &lane, KEY, &mut b, &mut hold).unwrap(),
+                Ran::Direct
+            );
+        }
+        let stats = cache.stats();
+        assert_eq!(
+            (stats.unrecordable_keys, stats.aged_out_unrecordable),
+            (1, 0)
+        );
+
+        // Before AGE_OUT cache uses elapse, KEY stays unrecordable and does not attempt to record.
+        for _ in 0..AGE_OUT {
+            assert_eq!(
+                cache.run(&gpu, &lane, KEY, &mut b, &mut hold).unwrap(),
+                Ran::Direct
+            );
+            let stats = cache.stats();
+            assert_eq!(stats.aged_out_unrecordable, 0);
+            assert_eq!(stats.records, 0);
+        }
+
+        // After AGE_OUT uses have completed, the next run ages the mark out and records KEY.
+        assert_eq!(
+            cache.run(&gpu, &lane, KEY, &mut b, &mut hold).unwrap(),
+            Ran::Recorded
+        );
+        assert_eq!(
+            cache.run(&gpu, &lane, KEY, &mut b, &mut hold).unwrap(),
+            Ran::Replayed
+        );
+        let stats = cache.stats();
+        assert_eq!(stats.unrecordable_keys, 1);
+        assert_eq!(stats.aged_out_unrecordable, 1);
+        assert_eq!(stats.records, 1);
+        assert_eq!(stats.replays, 1);
+
+        gpu.run_until_idle();
+        assert_eq!(
+            word(&gpu, at),
+            (1 + MAX_FAILED_RECORDINGS + AGE_OUT + 2) as u32,
+            "every unit ran exactly once"
+        );
+    }
+
+    /// Once aged out, a key receives a full fresh set of recording attempts (and other keys' replays advance the use count).
+    #[test]
+    fn an_aged_out_key_gets_a_fresh_set_of_recording_attempts_and_can_become_unrecordable_again() {
+        const AGE_OUT: u64 = 4;
+        const OTHER: (u16, u32, u64) = (2, 0, 9);
+        let (gpu, lane, kernel, at) = rig();
+        let cache =
+            SharedGraphCache::<FakeGpu, _>::with_capacity_and_age_out(DEFAULT_GRAPHS, AGE_OUT)
+                .unwrap();
+        let mut hold = GraphHold::new();
+        let mut b = body(&kernel, at, 1, 1);
+
+        assert_eq!(
+            cache.warm(&gpu, &lane, OTHER, &mut b, &mut hold).unwrap(),
+            Ran::Recorded
+        );
+        assert_eq!(
+            cache.run(&gpu, &lane, KEY, &mut b, &mut hold).unwrap(),
+            Ran::Direct
+        );
+        for _ in 0..MAX_FAILED_RECORDINGS {
+            gpu.fail_next_recording();
+            assert_eq!(
+                cache.run(&gpu, &lane, KEY, &mut b, &mut hold).unwrap(),
+                Ran::Direct
+            );
+        }
+        assert_eq!(cache.stats().unrecordable_keys, 1);
+        assert_eq!(cache.stats().aged_out_unrecordable, 0);
+
+        // 3 replays of OTHER are not enough to age out KEY (3 < AGE_OUT).
+        for _ in 0..(AGE_OUT - 1) {
+            assert_eq!(
+                cache.run(&gpu, &lane, OTHER, &mut b, &mut hold).unwrap(),
+                Ran::Replayed
+            );
+        }
+        assert_eq!(
+            cache.run(&gpu, &lane, KEY, &mut b, &mut hold).unwrap(),
+            Ran::Direct,
+            "still unrecordable after AGE_OUT - 1 uses"
+        );
+        assert_eq!(cache.stats().aged_out_unrecordable, 0);
+
+        // That direct run of KEY was the AGE_OUT-th use since the mark: KEY now gets a full fresh set of attempts.
+        for attempt in 1..=MAX_FAILED_RECORDINGS {
+            gpu.fail_next_recording();
+            assert_eq!(
+                cache.run(&gpu, &lane, KEY, &mut b, &mut hold).unwrap(),
+                Ran::Direct
+            );
+            let stats = cache.stats();
+            assert_eq!(stats.failed_records, MAX_FAILED_RECORDINGS + attempt);
+            assert_eq!(stats.aged_out_unrecordable, 1);
+            assert_eq!(
+                stats.unrecordable_keys,
+                1 + u64::from(attempt == MAX_FAILED_RECORDINGS),
+                "attempt {attempt} should only mark unrecordable on the bound"
+            );
+        }
+
+        // Advance AGE_OUT uses via OTHER replays; KEY ages out a second time and succeeds.
+        for _ in 0..AGE_OUT {
+            assert_eq!(
+                cache.run(&gpu, &lane, OTHER, &mut b, &mut hold).unwrap(),
+                Ran::Replayed
+            );
+        }
+        assert_eq!(
+            cache.run(&gpu, &lane, KEY, &mut b, &mut hold).unwrap(),
+            Ran::Recorded
+        );
+        let stats = cache.stats();
+        assert_eq!(stats.unrecordable_keys, 2);
+        assert_eq!(stats.aged_out_unrecordable, 2);
+        assert_eq!(stats.records, 2);
+    }
+
+    /// A marked key whose free instance changes shape stays unrecordable before aging out, and re-records once aged out.
+    #[test]
+    fn an_unrecordable_key_with_a_stale_instance_ages_out_and_rerecords_when_its_shape_changes() {
+        const AGE_OUT: u64 = 3;
+        const KEY_A: (u16, u32, u64) = (1, 0, 1);
+        const KEY_B: (u16, u32, u64) = (1, 0, 2);
+        let (gpu, lane, kernel, at) = rig();
+        let cache =
+            SharedGraphCache::<FakeGpu, _>::with_capacity_and_age_out(DEFAULT_GRAPHS, AGE_OUT)
+                .unwrap();
+        let mut hold = GraphHold::new();
+        let mut b = body(&kernel, at, 2, 1);
+
+        // KEY_A: only 2 uses elapse (< AGE_OUT) before shape changes -> still unrecordable, instance discarded.
+        cache.warm(&gpu, &lane, KEY_A, &mut b, &mut hold).unwrap();
+        assert!(
+            cache
+                .sightings
+                .mark_unrecordable(tag_of(&KEY_A), cache.uses())
+                .newly_unrecordable
+        );
+        for _ in 0..(AGE_OUT - 1) {
+            assert_eq!(
+                cache.run(&gpu, &lane, KEY_A, &mut b, &mut hold).unwrap(),
+                Ran::Replayed
+            );
+        }
+        b.launches = 3;
+        assert_eq!(
+            cache.run(&gpu, &lane, KEY_A, &mut b, &mut hold).unwrap(),
+            Ran::Direct
+        );
+        assert!(!cache.contains(&KEY_A));
+        assert_eq!(cache.stats().aged_out_unrecordable, 0);
+        assert_eq!(cache.stats().rerecords, 0);
+
+        // KEY_B: AGE_OUT uses elapse before shape changes -> ages out and re-records.
+        b.launches = 2;
+        cache.warm(&gpu, &lane, KEY_B, &mut b, &mut hold).unwrap();
+        assert!(
+            cache
+                .sightings
+                .mark_unrecordable(tag_of(&KEY_B), cache.uses())
+                .newly_unrecordable
+        );
+        for _ in 0..AGE_OUT {
+            assert_eq!(
+                cache.run(&gpu, &lane, KEY_B, &mut b, &mut hold).unwrap(),
+                Ran::Replayed
+            );
+        }
+        b.launches = 3;
+        assert_eq!(
+            cache.run(&gpu, &lane, KEY_B, &mut b, &mut hold).unwrap(),
+            Ran::Rerecorded
+        );
+        assert_eq!(
+            cache.run(&gpu, &lane, KEY_B, &mut b, &mut hold).unwrap(),
+            Ran::Replayed
+        );
+        assert_eq!(cache.stats().aged_out_unrecordable, 1);
+        assert_eq!(cache.stats().rerecords, 1);
+    }
+
+    /// Cleared and aged-out slots in the failed-recordings table are reused across many more keys than the table has slots.
+    #[test]
+    fn cleared_and_aged_out_failed_slots_are_reused_across_more_keys_than_the_table_holds() {
+        // Part 1: cleared slots from succeeded recordings are reused across 64 distinct keys in an 8-slot table.
+        let sightings = Sightings::new(8, 100);
+        for key in 0..64u64 {
+            let tag = tag_of(&(1u16, 0u32, key));
+            assert_eq!(sightings.failed_recording(tag, 1).count, 1);
+            assert_eq!(sightings.failed_recording(tag, 1).count, 2);
+            sightings.recorded(tag);
+        }
+
+        // Part 2: aged-out unrecordable slots are reused across 40 keys in an 8-slot failed table (capacity 2 * 4 = 8).
+        const AGE_OUT: u64 = 4;
+        const HELPER: (u16, u32, u64) = (9, 9, 9);
+        const TOTAL_KEYS: u64 = 40;
+        let (gpu, lane, kernel, at) = rig();
+        let cache = SharedGraphCache::<FakeGpu, _>::with_capacity_and_age_out(2, AGE_OUT).unwrap();
+        let mut hold = GraphHold::new();
+        let mut b = body(&kernel, at, 1, 1);
+        cache.warm(&gpu, &lane, HELPER, &mut b, &mut hold).unwrap();
+
+        for batch_start in (0..TOTAL_KEYS).step_by(4) {
+            for k in batch_start..(batch_start + 4) {
+                let key = (1u16, 0u32, k);
+                // First sighting direct, then MAX_FAILED_RECORDINGS consecutive failures.
+                assert_eq!(
+                    cache.run(&gpu, &lane, key, &mut b, &mut hold).unwrap(),
+                    Ran::Direct
+                );
+                for _ in 0..MAX_FAILED_RECORDINGS {
+                    gpu.fail_next_recording();
+                    assert_eq!(
+                        cache.run(&gpu, &lane, key, &mut b, &mut hold).unwrap(),
+                        Ran::Direct
+                    );
+                }
+            }
+            // Advance AGE_OUT uses so every unrecordable entry in the batch can be reused by the next batch.
+            for _ in 0..AGE_OUT {
+                assert_eq!(
+                    cache.run(&gpu, &lane, HELPER, &mut b, &mut hold).unwrap(),
+                    Ran::Replayed
+                );
+            }
+        }
+        let stats = cache.stats();
+        assert_eq!(stats.failed_records, TOTAL_KEYS * MAX_FAILED_RECORDINGS);
+        assert_eq!(stats.unrecordable_keys, TOTAL_KEYS);
+        assert!(
+            stats.aged_out_unrecordable >= TOTAL_KEYS - 8,
+            "expired slots beyond the 8-slot table must be reclaimed: {stats:?}"
+        );
+
+        // Warming every key after aging out succeeds and flushes any remaining expired unrecordable slots.
+        for k in 0..TOTAL_KEYS {
+            let key = (1u16, 0u32, k);
+            assert_eq!(
+                cache.warm(&gpu, &lane, key, &mut b, &mut hold).unwrap(),
+                Ran::Recorded
+            );
+        }
+        assert_eq!(cache.stats().aged_out_unrecordable, TOTAL_KEYS);
+    }
+
+    /// Concurrent threads hitting one expired unrecordable key age it out and count the age-out exactly once.
+    #[test]
+    fn concurrent_age_out_of_one_unrecordable_key_counts_once() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Condvar, Mutex};
+
+        struct RoundGate {
+            state: Mutex<(usize, usize)>,
+            ready: Condvar,
+            parties: usize,
+            aborted: AtomicBool,
+        }
+
+        impl RoundGate {
+            fn new(parties: usize) -> Self {
+                Self {
+                    state: Mutex::new((0, 0)),
+                    ready: Condvar::new(),
+                    parties,
+                    aborted: AtomicBool::new(false),
+                }
+            }
+
+            fn abort(&self) {
+                self.aborted.store(true, Ordering::Release);
+                let _guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                self.ready.notify_all();
+            }
+
+            fn wait(&self, round: usize) -> bool {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let epoch = guard.1;
+                guard.0 += 1;
+                if guard.0 == self.parties {
+                    guard.0 = 0;
+                    guard.1 += 1;
+                    self.ready.notify_all();
+                    return !self.aborted.load(Ordering::Acquire);
+                }
+                #[cfg(not(miri))]
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while guard.1 == epoch {
+                    if self.aborted.load(Ordering::Acquire) {
+                        return false;
+                    }
+                    #[cfg(not(miri))]
+                    {
+                        let Some(rem) = deadline.checked_duration_since(std::time::Instant::now())
+                        else {
+                            self.aborted.store(true, Ordering::Release);
+                            self.ready.notify_all();
+                            panic!("round {round}: peer threads never reached the age-out gate");
+                        };
+                        let (next, _) = self
+                            .ready
+                            .wait_timeout(guard, rem)
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard = next;
+                    }
+                    #[cfg(miri)]
+                    {
+                        let _ = round;
+                        guard = self.ready.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+                !self.aborted.load(Ordering::Acquire)
+            }
+        }
+
+        struct AbortOnDrop<'a>(&'a RoundGate);
+        impl Drop for AbortOnDrop<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    self.0.abort();
+                }
+            }
+        }
+
+        const THREADS: usize = 4;
+        const AGE_OUT: u64 = 4;
+        let rounds = if cfg!(miri) { 5 } else { 2_000 };
+        let key = tag_of(&KEY);
+        let tables: Vec<Sightings> = (0..rounds)
+            .map(|_| {
+                let s = Sightings::new(16, AGE_OUT);
+                assert!(s.mark_unrecordable(key, 1).newly_unrecordable);
+                s
+            })
+            .collect();
+        let gate = RoundGate::new(THREADS);
+        let results: Vec<Vec<(u64, u64)>> = std::thread::scope(|scope| {
+            let _abort = AbortOnDrop(&gate);
+            let handles: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let _abort = AbortOnDrop(&gate);
+                        let mut out = Vec::with_capacity(rounds);
+                        for (round, table) in tables.iter().enumerate() {
+                            if !gate.wait(round) {
+                                break;
+                            }
+                            out.push(table.see(key, 1 + AGE_OUT));
+                        }
+                        out
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for round in 0..rounds {
+            let mut total_aged = 0u64;
+            for thread in &results {
+                let (flags, aged) = thread[round];
+                assert_eq!(
+                    flags & UNRECORDABLE,
+                    0,
+                    "round {round}: expired key must not read as unrecordable"
+                );
+                total_aged += aged;
+            }
+            assert_eq!(
+                total_aged, 1,
+                "round {round}: age-out must be counted exactly once across racing threads"
+            );
+        }
+    }
+
+    /// A library-work key that ages out is re-detected by the host-only probe without attempting a device capture and
+    /// keeps running directly on every unit.
+    #[test]
+    fn a_library_work_key_that_ages_out_reprobes_without_capturing() {
+        const AGE_OUT: u64 = 3;
+        let (gpu, lane, kernel, at) = rig();
+        let cache =
+            SharedGraphCache::<FakeGpu, _>::with_capacity_and_age_out(DEFAULT_GRAPHS, AGE_OUT)
+                .unwrap();
+        let mut hold = GraphHold::new();
+        let mut b = Library {
+            inner: body(&kernel, at, 1, 1),
+            library: true,
+        };
+        // Sighting 1: direct (first sighting); sighting 2: probe detects raw_stream() and marks unrecordable.
+        assert_eq!(
+            cache.run(&gpu, &lane, KEY, &mut b, &mut hold).unwrap(),
+            Ran::Direct
+        );
+        assert_eq!(
+            cache.run(&gpu, &lane, KEY, &mut b, &mut hold).unwrap(),
+            Ran::Direct
+        );
+        assert_eq!(cache.stats().unrecordable_keys, 1);
+        assert_eq!(cache.stats().aged_out_unrecordable, 0);
+
+        // Next AGE_OUT runs stay unrecordable; then the following run ages out, re-probes, and re-marks without capture.
+        for _ in 0..AGE_OUT {
+            assert_eq!(
+                cache.run(&gpu, &lane, KEY, &mut b, &mut hold).unwrap(),
+                Ran::Direct
+            );
+        }
+        assert_eq!(cache.stats().aged_out_unrecordable, 0);
+        // Arm a capture failure: if the cache attempted a device capture instead of probing, failed_records would rise.
+        gpu.fail_next_recording();
+        assert_eq!(
+            cache.run(&gpu, &lane, KEY, &mut b, &mut hold).unwrap(),
+            Ran::Direct
+        );
+        let stats = cache.stats();
+        assert_eq!(stats.aged_out_unrecordable, 1);
+        assert_eq!(stats.unrecordable_keys, 2);
+        assert_eq!(stats.failed_records, 0);
+        assert_eq!(stats.records, 0);
+        assert!(cache.is_empty());
+        gpu.run_until_idle();
+        assert_eq!(word(&gpu, at), (2 + AGE_OUT + 1) as u32);
     }
 }
