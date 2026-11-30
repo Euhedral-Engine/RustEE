@@ -9,19 +9,7 @@ use euhedral_core::frames::Frame;
 
 use super::positional::Positional;
 use super::uring::Uring;
-use super::{AsyncIo, AsyncIoOptions, Buf, Engine, OpId, Request, Then};
-
-/// The engine an [`AsyncIo`] runs on (see [`AsyncIo::backend`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum IoBackend {
-    /// io_uring: the kernel does the work.
-    IoUring = 0,
-    /// Positional calls (`pread`, `pwrite`, ...) made by the reap frame on a worker: the fallback for a
-    /// system that refuses io_uring (a container's default seccomp profile, `kernel.io_uring_disabled`,
-    /// gVisor), or the choice of [`AsyncIoOptions::positional_io`].
-    Positional = 1,
-}
+use super::{AsyncIo, AsyncIoOptions, Buf, Engine, IoBackend, OpId, Request, Then};
 
 /// The engine of an [`AsyncIo`].
 pub(crate) enum Platform {
@@ -54,13 +42,6 @@ impl Platform {
             Err(error) => Err(error),
         }
     }
-
-    pub(crate) fn backend(&self) -> IoBackend {
-        match self {
-            Self::Uring(_) => IoBackend::IoUring,
-            Self::Positional(_) => IoBackend::Positional,
-        }
-    }
 }
 
 impl Engine for Platform {
@@ -91,6 +72,13 @@ impl Engine for Platform {
             Self::Positional(engine) => engine.poll(room, offer),
         }
     }
+
+    fn backend(&self) -> IoBackend {
+        match self {
+            Self::Uring(engine) => engine.backend(),
+            Self::Positional(engine) => engine.backend(),
+        }
+    }
 }
 
 impl AsyncIo {
@@ -105,11 +93,6 @@ impl AsyncIo {
         options.check()?;
         let engine = Platform::choose(options, Uring::native)?;
         Ok(Self::from_engine_with(engine, &options))
-    }
-
-    /// The engine this `AsyncIo` runs on.
-    pub fn backend(&self) -> IoBackend {
-        self.engine.backend()
     }
 }
 
@@ -182,11 +165,5 @@ mod tests {
         // These tests run where io_uring works: the default is io_uring.
         let io = AsyncIo::open().unwrap();
         assert_eq!(io.backend(), IoBackend::IoUring);
-    }
-
-    #[test]
-    fn the_backends_have_fixed_discriminants() {
-        assert_eq!(IoBackend::IoUring as u8, 0);
-        assert_eq!(IoBackend::Positional as u8, 1);
     }
 }

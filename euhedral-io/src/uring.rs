@@ -22,8 +22,8 @@ use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Sin
 use io_uring::{IoUring, Submitter, opcode, squeue, types};
 
 use super::{
-    AsyncIo, Buf, Cancelled, Create, Engine, LimitPassed, MAX_PIECE, OpId, OpenSpec, Request, Then,
-    conclude as conclude_io, note_stray,
+    AsyncIo, Buf, Cancelled, Create, Engine, IoBackend, LimitPassed, MAX_PIECE, OpId, OpenSpec,
+    Request, Then, conclude as conclude_io, note_stray,
 };
 
 /// Entries of each ring's submission queue (its completion queue has twice as many).
@@ -1102,6 +1102,10 @@ impl Engine for Uring {
             // Room freed in the completion queue may let the backlog in.
             ring.flush_waiting(&*self.enter);
         }
+    }
+
+    fn backend(&self) -> IoBackend {
+        IoBackend::IoUring
     }
 }
 

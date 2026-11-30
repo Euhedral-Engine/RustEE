@@ -27,7 +27,7 @@ use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Sin
 
 use super::uring::{c_path, open_flags, socket_address};
 use super::{
-    AsyncIoOptions, Buf, Cancelled, Engine, LimitPassed, MAX_PIECE, OpId, Request, Then,
+    AsyncIoOptions, Buf, Cancelled, Engine, IoBackend, LimitPassed, MAX_PIECE, OpId, Request, Then,
     conclude as conclude_io,
 };
 
@@ -882,5 +882,9 @@ impl Engine for Positional {
                 }
             }
         }
+    }
+
+    fn backend(&self) -> IoBackend {
+        IoBackend::Positional
     }
 }

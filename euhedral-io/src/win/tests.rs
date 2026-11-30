@@ -20,7 +20,7 @@ use super::sys::{
 use super::{Engine, Join, JoinClaim, MAX_PIECE};
 use crate::DEFAULT_PIECE;
 use crate::{
-    AsyncIoOptions, Buf, Cancelled, Create, Engine as EngineTrait, Front, IoBuf, IoDone,
+    AsyncIoOptions, Buf, Cancelled, Create, Engine as EngineTrait, Front, IoBackend, IoBuf, IoDone,
     IoDoneOwned, LimitPassed, OpId, OpenSpec, Region, Request, Then,
 };
 
@@ -809,6 +809,50 @@ fn the_ring_is_used_only_where_the_os_has_one_for_reads_and_writes() {
     );
     assert!(!uses(probe(300, false, true, false), true), "no write op");
     assert!(!uses(probe(300, false, false, true), true), "no read op");
+}
+
+#[test]
+fn backend_reports_ioring_when_kernel_ring_is_active_and_iocp_otherwise() {
+    let probe = |version, emulated, read, write| {
+        Some(RingProbe {
+            version,
+            emulated,
+            read,
+            write,
+        })
+    };
+    let backend = |probe, ioring| Harness::with(probe, ioring, MAX_PIECE).engine.backend();
+    assert_eq!(backend(None, true), IoBackend::Iocp, "no IoRing");
+    assert_eq!(
+        backend(probe(IORING_VERSION_3, true, true, true), true),
+        IoBackend::Iocp,
+        "emulated"
+    );
+    assert_eq!(
+        backend(probe(IORING_VERSION_3, false, true, true), false),
+        IoBackend::Iocp,
+        "forced off"
+    );
+    assert_eq!(
+        backend(probe(IORING_VERSION_3, false, true, true), true),
+        IoBackend::IoRing,
+        "kernel v3 ring with read and write"
+    );
+    assert_eq!(
+        backend(probe(2, false, true, true), true),
+        IoBackend::Iocp,
+        "no writes before v3"
+    );
+    assert_eq!(
+        backend(probe(IORING_VERSION_3, false, true, false), true),
+        IoBackend::Iocp,
+        "no write op"
+    );
+    assert_eq!(
+        backend(probe(IORING_VERSION_3, false, false, true), true),
+        IoBackend::Iocp,
+        "no read op"
+    );
 }
 
 #[test]

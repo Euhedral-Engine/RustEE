@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use euhedral_core::frames::{Frame, FrameHeader};
 use euhedral_core::generics::LatticeSource;
-use euhedral_io::{AsyncIo, Create, IoDoneOwned, OpenSpec, OwnedFile, RawFile};
+use euhedral_io::{AsyncIo, Create, IoBackend, IoDoneOwned, OpenSpec, OwnedFile, RawFile};
 #[cfg(target_os = "linux")]
 use euhedral_io::{IoMemory, MAX_PIECE, ReadOptions};
 
@@ -513,4 +513,17 @@ fn a_direct_read_with_the_largest_piece_lands_every_byte() {
     let done = slot.lock().unwrap().take().expect("the read ended");
     assert_eq!(done.result.unwrap(), data.len());
     assert!(done.buf.unwrap().bytes() == data, "every byte landed");
+}
+
+#[test]
+fn backend_is_queryable_portably() {
+    let io = AsyncIo::open().unwrap();
+    let backend = io.backend();
+    assert!(matches!(
+        backend,
+        IoBackend::IoUring | IoBackend::Positional | IoBackend::Iocp | IoBackend::IoRing
+    ));
+    assert_eq!(IoBackend::from_u8(backend.as_u8()), Some(backend));
+    assert_eq!(u8::from(backend), backend.as_u8());
+    assert!(!backend.to_string().is_empty());
 }

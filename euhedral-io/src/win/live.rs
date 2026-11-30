@@ -20,8 +20,8 @@ use super::real::RealSys;
 use super::sys::Sys;
 use crate::Continuation;
 use crate::{
-    AsyncIo, AsyncIoOptions, Create, IoBuf, IoDone, IoDoneOwned, IoThen, OpenSpec, OwnedFile,
-    OwnedSock,
+    AsyncIo, AsyncIoOptions, Create, IoBackend, IoBuf, IoDone, IoDoneOwned, IoThen, OpenSpec,
+    OwnedFile, OwnedSock,
 };
 
 const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
@@ -86,7 +86,14 @@ fn both(body: impl Fn(&Arc<AsyncIo>)) {
             ..AsyncIoOptions::default()
         })
         .unwrap();
-        assert_eq!(io.engine.ring_use(), expected_ring_use(windows_ioring));
+        let ring = expected_ring_use(windows_ioring);
+        assert_eq!(io.engine.ring_use(), ring);
+        let expected_backend = if ring == (true, true) {
+            IoBackend::IoRing
+        } else {
+            IoBackend::Iocp
+        };
+        assert_eq!(io.backend(), expected_backend);
         body(&io);
         assert_eq!(io.pending(), 0, "windows_ioring = {windows_ioring}");
     }
@@ -173,6 +180,24 @@ fn overlapped_file(name: &str, content: &[u8]) -> (PathBuf, std::fs::File) {
 fn the_machines_ring_is_reported() {
     let probe = RealSys::new().ring_probe();
     eprintln!("IoRing on this machine: {probe:?}");
+}
+
+#[test]
+fn backend_reports_expected_windows_engine() {
+    let default_io = AsyncIo::open().unwrap();
+    let expected = if expected_ring_use(true) == (true, true) {
+        IoBackend::IoRing
+    } else {
+        IoBackend::Iocp
+    };
+    assert_eq!(default_io.backend(), expected);
+
+    let iocp_io = AsyncIo::open_with_options(AsyncIoOptions {
+        windows_ioring: false,
+        ..AsyncIoOptions::default()
+    })
+    .unwrap();
+    assert_eq!(iocp_io.backend(), IoBackend::Iocp);
 }
 
 #[test]
