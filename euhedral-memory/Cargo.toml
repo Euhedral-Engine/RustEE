@@ -7,6 +7,8 @@ readme = "README.md"
 
 [features]
 default = []
+# `fake`: a deterministic fake pinned-host backend for tests of code built on this crate.
+fake = []
 # `cuda`: the CUDA driver backend (device, stream-ordered pool, VMM with POSIX-fd or Win32-handle export, pinned host),
 # loaded at run time (`dlopen` on Linux, `LoadLibrary` on Windows): no CUDA toolkit or link-time dependency.
 cuda = ["dep:libc", "dep:windows-sys"]
@@ -21,6 +23,8 @@ euhedral-hashing = { path = "../euhedral-hashing" }
 euhedral-graph = { path = "../euhedral-graph", default-features = false }
 
 [dev-dependencies]
+# The crate's own integration tests use the fake pinned-host backend.
+euhedral-memory = { path = ".", default-features = false, features = ["fake"] }
 euhedral-core = { path = "../euhedral-core" }
 # The allocation sweep (examples/alloc_sweep.rs) compares CUDA with Vulkan; the library never uses Vulkan.
 ash = "0.38.0"

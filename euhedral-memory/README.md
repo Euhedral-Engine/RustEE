@@ -25,6 +25,7 @@ time (no toolkit, no link-time dependency).
 | [`tiers`](src/tiers.rs) | `TierPool`, `Mover` and the `Moves` lattice source, `ResidentId`, `MoveDone`, the `Copier` trait (plain and `start_pitched` copies), `PitchedCopy`, `HostCopier`, `MarkerRetired`. |
 | [`backend`](src/backend.rs) | The `Backend` trait, `Block`, `Allocation`, `Reaper` and `Retired`. |
 | [`deferred`](src/deferred.rs) | `DeferredCalls` (a `LatticeSource` of key frames), `Deferral`/`WeakDeferral` (its producer handles), `Ticket`, `Place`, `Bounds`: blocking driver calls held for a moment with nothing in flight. |
+| [`fake`](src/fake.rs) (feature `fake`) | `FakePinnedHost` and `PINNED_MIN_CLASS`: a deterministic pinned-host `Backend` backed by real host memory with power-of-two size classes (minimum 64 KiB), live allocation count, held/peak byte accounting, optional capacity limits, failure injection, and address/size validation on free. |
 | [`cuda`](src/cuda/mod.rs) (feature `cuda`) | `Driver` (`Driver::shared()`: the process's one loaded driver; `Driver::symbol`: entry points beyond its table; `Driver::primary_context_active`: whether a device's context is held, false once every `Device` is released), `Device` (primary context, `import_fd` for memory another API exported as an fd or NT handle), `DeviceMemory`, `StreamPool`, `Vmm` (shareable-handle export: a POSIX fd on Linux, an NT handle on Windows), `loader::Library` (the one dynamic-loader wrapper), `PinnedHost`, `StreamCopier` (the tiers' device copies). |
 
 ## Key concepts
@@ -131,7 +132,8 @@ assert!(planner.end_owner(plan).is_clean());
 ## Build and test
 
 ```sh
-mise exec -- cargo test -p euhedral-memory                       # planner, admission, arenas, tiers (no device needed)
+mise exec -- cargo test -p euhedral-memory                       # planner, admission, arenas, tiers, fake pinned backend (no device needed)
+mise exec -- cargo test -p euhedral-memory --features fake       # explicit fake feature build
 mise exec -- cargo test -p euhedral-memory --features cuda       # + the CUDA backends and stream-copy moves (skipped without a device)
 mise exec -- cargo run --release -p euhedral-memory --features cuda --example alloc_sweep   # CUDA against Vulkan
 mise exec -- cargo run --release -p euhedral-memory --features cuda --example copy_rate     # pinned host <-> device GB/s

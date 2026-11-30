@@ -131,6 +131,7 @@ dependencies = [
  "euhedral-data-structures",
  "euhedral-graph",
  "euhedral-hashing",
+ "euhedral-memory",
  "libc",
  "windows-sys",
 ]

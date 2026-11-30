@@ -452,6 +452,7 @@ backend, and `FakeContext` (open, release, open again) already stands for the co
 records, beside `FakeGpu::alloc` and `free`:
 
 - **Bytes.** `bytes_held()` and `peak_bytes()` count what was allocated and not freed, and the most held at once.
+  `free_sized(addr, bytes)` frees an allocation only after checking that `addr` is live and its allocated size equals `bytes` (panicking without mutating the live table on mismatch).
   `set_capacity(Some(n))` gives the device a size: `try_alloc` then fails with `Err(Call)` named `OUT_OF_MEMORY` when the
   allocation would hold more, and holds nothing. `free_bytes()` is the capacity less the bytes held. It is not `euhedral_memory`'s `Device::mem_info`: that reports the
   whole device, every process included, and falls by the bytes the driver granted (rounded to 512); the fake counts the bytes
