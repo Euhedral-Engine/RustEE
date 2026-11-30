@@ -642,7 +642,6 @@ mod tests {
         let updates = if cfg!(miri) { 8usize } else { 128usize };
         let start = Rendezvous::new(4);
         let stop = AtomicBool::new(false);
-        let _stop_guard = StopOnDrop(&stop);
 
         thread::scope(|scope| {
             // Two writer threads publishing distinct memberships.
@@ -651,6 +650,7 @@ mod tests {
                 let start = &start;
                 let stop = &stop;
                 scope.spawn(move || {
+                    let _stop_guard = StopOnDrop(stop);
                     start.arrive(deadline, "version consistency start");
                     for idx in 0..updates {
                         if stop.load(Ordering::Acquire) {
@@ -659,7 +659,6 @@ mod tests {
                         let cpu = (idx + writer_id * 2) % 4;
                         mapper.update(&bits(&[cpu]));
                     }
-                    stop.store(true, Ordering::Release);
                 });
             }
             // Two reader threads verifying global_version() is monotone and never ahead of
@@ -669,6 +668,7 @@ mod tests {
                 let start = &start;
                 let stop = &stop;
                 scope.spawn(move || {
+                    let _stop_guard = StopOnDrop(stop);
                     start.arrive(deadline, "version consistency start");
                     let mut last_seen = 0u64;
                     let mut checks = 0usize;

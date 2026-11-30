@@ -246,7 +246,7 @@ struct EvaluationGuard<'a> {
 
 impl Drop for EvaluationGuard<'_> {
     fn drop(&mut self) {
-        EVALUATING.with(|stack| {
+        let _ = EVALUATING.try_with(|stack| {
             let mut stack = stack.borrow_mut();
             if let Some(index) = stack.iter().rposition(|&id| id == self.shared.id) {
                 stack.remove(index);
@@ -314,7 +314,9 @@ impl Shared {
     }
 
     fn in_evaluation(&self) -> bool {
-        EVALUATING.with(|stack| stack.borrow().contains(&self.id))
+        EVALUATING
+            .try_with(|stack| stack.borrow().contains(&self.id))
+            .unwrap_or(false)
     }
 
     /// Whether the caller would wait on itself: the poller, a listener, or code inside an evaluation.
@@ -423,8 +425,8 @@ impl Shared {
     /// Runs an evaluation already counted in `lifecycle`. If another evaluation currently holds
     /// the [`ClaimCell`], coalesces and returns immediately without waiting.
     fn run_counted_evaluation(&self, tick: bool) {
-        EVALUATING.with(|stack| stack.borrow_mut().push(self.id));
         let _guard = EvaluationGuard { shared: self };
+        let _ = EVALUATING.try_with(|stack| stack.borrow_mut().push(self.id));
         let Some(mut evaluation) = self.evaluation.try_claim() else {
             return;
         };

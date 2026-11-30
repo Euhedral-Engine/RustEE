@@ -437,6 +437,12 @@ impl Gate {
 
 struct StopOnDrop<'a>(&'a AtomicBool);
 
+impl StopOnDrop<'_> {
+    fn disarm(self) {
+        mem::forget(self);
+    }
+}
+
 impl Drop for StopOnDrop<'_> {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Release);
@@ -499,13 +505,13 @@ fn stop_and_start_while_polling_never_lose_a_transition() {
     // Concurrent stop/start storm from two peer threads while the poller runs; after joining, a
     // final start must leave the monitor running and sampling.
     let stop_flag = AtomicBool::new(false);
-    let _stop_guard = StopOnDrop(&stop_flag);
     let toggles = 64usize;
     thread::scope(|scope| {
         let monitor_a = &monitor;
         let monitor_b = &monitor;
         let stop_flag_ref = &stop_flag;
         scope.spawn(move || {
+            let stop_guard = StopOnDrop(stop_flag_ref);
             for _ in 0..toggles {
                 if stop_flag_ref.load(Ordering::Acquire) {
                     return;
@@ -513,8 +519,10 @@ fn stop_and_start_while_polling_never_lose_a_transition() {
                 monitor_a.stop();
                 thread::yield_now();
             }
+            stop_guard.disarm();
         });
         scope.spawn(move || {
+            let stop_guard = StopOnDrop(stop_flag_ref);
             for _ in 0..toggles {
                 if stop_flag_ref.load(Ordering::Acquire) {
                     return;
@@ -522,6 +530,7 @@ fn stop_and_start_while_polling_never_lose_a_transition() {
                 monitor_b.start().unwrap();
                 thread::yield_now();
             }
+            stop_guard.disarm();
         });
     });
 
@@ -726,7 +735,18 @@ fn utilization_mailbox_publishes_replaces_and_drains_without_leaking() {
             .load(Ordering::Acquire)
             .is_null()
     );
+    let shared_weak = Arc::downgrade(&monitor.shared);
     drop(monitor);
+    // Wait for the dispatcher's close hook to drop its transient `Arc<Shared>` before asserting
+    // `Shared::drop` freed the cached and undrained utilization values.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while shared_weak.strong_count() > 0 {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for dispatcher close hook to release Shared"
+        );
+        thread::yield_now();
+    }
     assert_eq!(
         w2.strong_count(),
         0,
@@ -749,7 +769,6 @@ fn utilization_reads_during_ticks_see_a_whole_value() {
     });
 
     let stop = AtomicBool::new(false);
-    let _stop_guard = StopOnDrop(&stop);
     let expected_cpus = CpuSet::range(0, SPAN);
     let target_distinct = if cfg!(miri) { 4usize } else { 32usize };
     let readers = if cfg!(miri) { 2usize } else { 4usize };
@@ -760,6 +779,7 @@ fn utilization_reads_during_ticks_see_a_whole_value() {
             let stop = &stop;
             let expected_cpus = expected_cpus.clone();
             scope.spawn(move || {
+                let stop_guard = StopOnDrop(stop);
                 let mut prev_ts = i64::MIN;
                 let mut distinct = 0usize;
                 while distinct < target_distinct && !stop.load(Ordering::Acquire) {
@@ -785,6 +805,7 @@ fn utilization_reads_during_ticks_see_a_whole_value() {
                     }
                     thread::yield_now();
                 }
+                stop_guard.disarm();
             });
         }
     });
@@ -824,23 +845,28 @@ fn ticks_take_no_lock_inside_a_hot_scope() {
     let mut inner = LegacyAdapter::new(Incrementing {
         samples: Arc::clone(&samples),
     });
+    let poller_armed = Arc::new(AtomicBool::new(false));
+    let poller_armed_u = Arc::clone(&poller_armed);
     let ticked = Arc::new(Gate::new());
-    let ticked_p = Arc::clone(&ticked);
+    let ticked_u = Arc::clone(&ticked);
     let mapper_u = Arc::clone(&mapper);
     let monitor = ResourceMonitor::build(
         SPAN,
         DEFAULT_PERIOD,
         Box::new(FnProvider(move |at| {
             let _hot = HotScope::enter();
-            let sample = inner.sample_fast(at);
-            ticked_p.open();
-            sample
+            inner.sample_fast(at)
         })),
         Arc::new(SampleClock(Arc::clone(&samples))),
         false,
         Box::new(move |utilization| {
-            let _hot = HotScope::enter();
-            mapper_u.update_from(utilization);
+            {
+                let _hot = HotScope::enter();
+                mapper_u.update_from(utilization);
+            }
+            if poller_armed_u.load(Ordering::Acquire) {
+                ticked_u.open();
+            }
         }),
     )
     .unwrap();
@@ -853,12 +879,18 @@ fn ticks_take_no_lock_inside_a_hot_scope() {
         assert_eq!(mapper.global_version(), 1);
         let _ = system_snapshot();
     }
+    let samples_after_direct = samples.load(Ordering::SeqCst);
     assert!(monitor.utilization().is_some());
     assert_eq!(mapper.effective_cpus(), CpuSet::range(0, SPAN));
 
     // Real poller thread running ticks whose provider and topology update enter HotScope.
+    poller_armed.store(true, Ordering::Release);
     monitor.start().unwrap();
     ticked.wait_until(deadline, "poller tick inside hot scope");
+    assert!(
+        samples.load(Ordering::SeqCst) > samples_after_direct,
+        "poller thread must execute at least one tick"
+    );
     {
         let _hot = HotScope::enter();
         assert_eq!(mapper.global_version(), 1);
@@ -866,6 +898,71 @@ fn ticks_take_no_lock_inside_a_hot_scope() {
     assert!(monitor.utilization().is_some());
     assert_eq!(mapper.effective_cpus(), CpuSet::range(0, SPAN));
     assert!(monitor.close_timeout(Duration::from_secs(5)));
+}
+
+#[test]
+fn evaluation_during_tls_teardown_does_not_leak_count_or_wedge_close() {
+    struct OnThreadExit {
+        monitor: Arc<ResourceMonitor>,
+        panicked: Arc<AtomicBool>,
+        ran: Arc<AtomicBool>,
+    }
+
+    impl Drop for OnThreadExit {
+        fn drop(&mut self) {
+            let eval_result = catch_unwind(AssertUnwindSafe(|| {
+                self.monitor.shared.evaluate_and_publish(false);
+            }));
+            let in_eval_result =
+                catch_unwind(AssertUnwindSafe(|| self.monitor.shared.in_evaluation()));
+            let util_result = catch_unwind(AssertUnwindSafe(|| self.monitor.utilization()));
+            if eval_result.is_err() || in_eval_result.is_err() || util_result.is_err() {
+                self.panicked.store(true, Ordering::SeqCst);
+            }
+            self.ran.store(true, Ordering::SeqCst);
+        }
+    }
+
+    thread_local! {
+        static TEARDOWN_HOOK: RefCell<Option<OnThreadExit>> = const { RefCell::new(None) };
+    }
+
+    let (monitor, _samples) = incrementing(no_update());
+    let monitor = Arc::new(monitor);
+    let panicked = Arc::new(AtomicBool::new(false));
+    let ran = Arc::new(AtomicBool::new(false));
+
+    let monitor_t = Arc::clone(&monitor);
+    let panicked_t = Arc::clone(&panicked);
+    let ran_t = Arc::clone(&ran);
+    thread::spawn(move || {
+        // Register `TEARDOWN_HOOK` before touching `EVALUATING` so LIFO TLS destruction drops
+        // `EVALUATING` first, then runs `OnThreadExit::drop` after `EVALUATING` is destroyed.
+        TEARDOWN_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(OnThreadExit {
+                monitor: Arc::clone(&monitor_t),
+                panicked: panicked_t,
+                ran: ran_t,
+            });
+        });
+        assert!(!monitor_t.shared.in_evaluation());
+    })
+    .join()
+    .unwrap();
+
+    assert!(ran.load(Ordering::SeqCst));
+    let leaked = decode_evaluating(monitor.shared.lifecycle.load(Ordering::SeqCst));
+    if leaked != 0 {
+        // Avoid hanging in `ResourceMonitor::drop` while unwinding the failure below.
+        mem::forget(monitor);
+        panic!("evaluating count leaked after TLS-teardown evaluation: {leaked}");
+    }
+    assert!(
+        !panicked.load(Ordering::SeqCst),
+        "evaluation during TLS teardown must not panic on AccessError"
+    );
+    assert!(monitor.close_timeout(Duration::from_secs(5)));
+    assert_eq!(monitor.state(), MonitorState::Closed);
 }
 
 #[test]

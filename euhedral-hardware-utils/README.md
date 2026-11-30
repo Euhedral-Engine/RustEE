@@ -71,8 +71,10 @@ assert_eq!(set.without(2), [0, 5].into_iter().collect());
 The **effective topology** is the part of the topology that is usable right now: the CPUs the
 resource monitor reports as effective (on Linux, the cgroup's `cpuset`), intersected with the
 topology's CPUs and the CPUs allowed when the `TopologyMapper` was built. The mapper publishes it
-as an immutable `Arc` snapshot with a version, only when membership changes, and readers never
-block. A socket or core with no effective CPU is inactive.
+as an immutable `Arc` snapshot with a version only when membership changes; hot paths read
+`TopologyMapper::global_version()` wait-free, while cold readers call `effective_topology()` (which
+drains the latest snapshot under a `LifecycleMutex`). A socket or core with no effective CPU is
+inactive.
 
 ### Affinity and pinning
 
