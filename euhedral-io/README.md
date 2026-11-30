@@ -83,7 +83,7 @@ when it connects (the bind and the join to the completion port on Windows). It i
 flight on it and `pending` does not count it. A connect that ended early leaves it in an unknown state: drop it.
 
 The source side takes no lock: the continuations a pull's `stop` held back are plain state of the hand-out,
-and the downstream is a `DownstreamSlot`. **Reaping is a frame's work** (it asks the kernel, takes a lock and calls the
+and the downstream is a `DownstreamSlot`. **Reaping is a frame's work** (it asks the kernel and calls the
 continuations, at every visit): `request` and `pull` only hand out
 what was reaped (within demand and `stop`), and `request` pushes one reap frame (a `pull` pushes nothing and hands no reap frame out) while operations are in flight, whose `execute` is
 `AsyncIo::reap` (a caller outside a lattice calls it before it pulls). Each reap drains every ended operation from the

@@ -3,6 +3,28 @@
 Changes to the lattice's execution model, newest first. Each entry says what changed, why, how to use it, its exact
 semantics and the tests that pin it.
 
+## Lock-free io_uring hot path and non-quadratic backlog (`euhedral-io`, `euhedral-core` ratchet, CI) (2026-11-30)
+
+**What.** Removed all remaining hot-path mutexes, the `waiting` flag, and the `lock!` macro from the Linux/Android `io_uring` engine (`euhedral-io/src/uring.rs`, `euhedral-io/src/lib.rs`), replaced its `VecDeque` backlog with an indexed FIFO/min-heap backlog (`euhedral-io/src/uring/backlog.rs`), introduced a lock-free chunked generation-tagged operation slab (`euhedral-io/src/uring/ops.rs`), updated `euhedral-core/tests/hot_fix_ratchet.rs` (removing `I3`, `I4`, `I5`, `I6`, `S6a` and emptying `LOCK_MACRO_SITES`), added a Miri shard for `uring::ops::tests::` in `scripts/ci/miri-shards.json`, and updated affected rustdoc and `euhedral-io/README.md`.
+
+**Why.** The `io_uring` engine previously guarded its ring list (`Uring::rings`), submission side (`Ring::sq`), completion hand-off (`Ring::cq`), and active operation table (`Ring::ops`) with `Mutex`es, cloned `Vec<Arc<Ring>>` on every poll, and performed linear scans over `Queue::backlog` when canceling waiting operations or expiring passed time limits. Replacing each structure with the workspace's lock-free primitives and indexed collections removes all hot-path locking and polling allocations while eliminating quadratic backlog work.
+
+**How to use.** No public API changes. `AsyncIo` preserves its non-refusing submission, cancellation, time-limit, short-piece resubmission, and error contracts identically.
+
+**Semantics.**
+- `Uring::rings` is a fixed `Box<[OnceLock<Arc<Ring>>]>` table paired with an `AtomicUsize` count. `Uring::ring` builds the kernel `IoUring` before reserving a slot with `try_update`, so a failed setup never consumes or strands a slot and `ring_count` never overshoots `MAX_RINGS`; `Uring::poll` walks `0..ring_count.min(MAX_RINGS)` skipping unset slots with zero allocations.
+- `Ring::sq` is a `ClaimCell<Queue>` drained through `Ring::incoming` (`MpscQueue`) using `ClaimGuard::release_seq_cst` paired with a `SeqCst` fence before `try_claim`, replacing both the `sq` mutex and the separate `waiting` flag.
+- `Ring::cq` is a `SourceCell<Consumer<Ended, Single>>` enforcing single-poller access to unsubmitted endings and `completion_shared`.
+- `Ring::ops` is a lock-free chunked `OpSlab<Op>` whose 64-bit state word packs `State` (`Idle = 0`, `Issuing = 1`, `InFlight = 2`, `Busy = 3`), a one-shot `CANCELLED` bit, a 29-bit `piece` counter, and a 32-bit `generation`. Submission and short-piece resubmission prepare each item before entering `Issuing` and finish via `finish_issue(generation, piece)`, handing deferred cancels directly behind the piece; `take_busy` accepts `Issuing | InFlight` so completions that race ahead of `finish_issue` never appear stray, while stale `finish_issue` calls ignore mismatched pieces. Dropping `OpSlab` leaks active operation payloads while freeing idle chunk shells.
+- `Backlog` stores waiting operations in a `Slab` linked in FIFO order via `ListHead`/`ListLink`, indexes waiting slots directly for `O(1)` unsubmitted cancellation (verifying full `user_data` generation), and tracks deadlines in an `IndexedHeap<u64>` (`O(1)` peek, `O(K log B)` expiry).
+
+**Tests.**
+- `euhedral-io` (`tests/uring_poll_alloc.rs`): `polling_multiple_rings_allocates_nothing` proves 0 heap allocations across 1,000 polls over 4 rings (fails on the prior mutex-cloned ring list with 1,000 allocations).
+- `euhedral-io` (`uring::ops::tests::*`, added to Miri): `word_state_discriminants_and_fields_round_trip`, `chunk_geometry_covers_slots_contiguously`, `alloc_reuse_bumps_generation_and_stale_tokens_are_ignored`, `cancel_during_issuing_defers_and_stale_finish_issue_does_not_clobber_next_piece`, `cancel_during_busy_prevents_resubmit`, `full_slab_returns_none_until_a_slot_is_completed`, and `concurrent_submit_reap_resubmit_and_cancel_linearizes_every_op`.
+- `euhedral-io` (`uring::backlog::tests::*`): `cancel_in_backlog_removes_target_and_preserves_fifo_order`, `stale_cancel_does_not_cancel_reused_slot_waiting_in_backlog`, and `large_backlog_cancel_and_limit_expiry_remove_exact_entries_without_scanning`.
+- `euhedral-io` (`uring::tests::*`): `ring_table_never_overshoots_max_rings_and_skips_uninitialized_slots`, `large_backlog_cancels_and_limit_expiries_complete_once_each`, and `concurrent_multi_thread_submit_cancel_short_piece_and_limits_race_reap`.
+- `euhedral-core` (`tests/hot_fix_ratchet.rs`): all 15 ratchet tests pass with `I3`, `I4`, `I5`, `I6`, `S6a` removed and `LOCK_MACRO_SITES` empty.
+
 ## Miri shards for chunked queues and audited fake GPU tests (`euhedral-data-structures`, `euhedral-gpu`, CI) (2026-11-30)
 
 **What.** Added Miri shards in `scripts/ci/miri-shards.json` covering the unsafe chunked queue code in `euhedral-data-structures` (`chunk.rs`, `core.rs`, `queue.rs`, and the `spsc_queue`, `mpsc_queue`, `multi_consumer_queues`, `queue_transfer`, and `queue_model` integration suites, split into single-threaded `seeds: 1` and multi-threaded `seeds: 16` shards) and audited all eleven `euhedral-gpu/tests/fake_*.rs` integration suites, adding five that exercise `unsafe` library paths (`fake_streams`, `fake_graph`, `fake_lanes`, `fake_tensor_map`, and `fake_reopen`) to `gpu: single-threaded (3)` and `gpu: threads`. Scaled loop counts, capacities, and spin-loop yields under `cfg!(miri)` strictly inside test code, and updated `euhedral-gpu/tests/fake_graph.rs`'s test fixture to store host output buffers in `Box<[UnsafeCell<[u8; BYTES]>; 2]>` so recorded host pointers retain valid provenance across replays.

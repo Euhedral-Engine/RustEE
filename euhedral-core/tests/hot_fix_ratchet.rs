@@ -36,18 +36,12 @@ const HOT_FIX_TAGS: &[(&str, usize)] = &[
     ("H4", 2),
     ("H6", 3),
     ("H7", 3),
-    ("I3", 3),
-    ("I4", 3),
-    ("I5", 3),
-    ("I6", 3),
-    ("S6a", 1),
 ];
 
 /// The `lock!(..)` call sites by file (the macro names no lock type, so the lint cannot see them), with the ids of the
 /// audit the locks it takes belong to. A file's count only shrinks (a change that removes sites lowers it), and is 0
 /// once none of its ids is listed in [`HOT_FIX_TAGS`]; a file not listed here has no site.
-const LOCK_MACRO_SITES: &[(&str, &[&str], usize)] =
-    &[("euhedral-io/src/uring.rs", &["I3", "I4", "I5", "I6"], 7)];
+const LOCK_MACRO_SITES: &[(&str, &[&str], usize)] = &[];
 
 /// Files whose file-level `allow` of a disallowed type is part of their design.
 const EXEMPT_FILES: &[&str] = &[

@@ -1,26 +1,36 @@
 //! The io_uring backend of [`AsyncIo`], for Linux and Android.
 //!
-//! Besides the portable half's handle conversions and `IoMemory` contract, the only code of the crate
-//! with unsafe code: the io_uring rings (`// SAFETY:` on every block).
+//! Every hot-path structure is lock-free:
+//! - [`Uring::rings`] is a fixed `OnceLock` table indexed by ring lane, read during polling with
+//!   zero allocations and no locks.
+//! - [`Ring::sq`] uses a [`ClaimCell`] over the single-owner submission queue and [`Backlog`];
+//!   contended submitters and cancellers enqueue onto `Ring::incoming` and return immediately.
+//! - [`Ring::cq`] uses a [`SourceCell`] enforcing single-poller access to completions.
+//! - [`Ring::ops`] is a chunked, generation-tagged [`OpSlab`] coordinating `submit`, `cancel`,
+//!   short-piece resubmission, and `reap_one` through a single atomic state word per slot.
+//!
+//! Every `unsafe` block carries a `// SAFETY:` comment naming the invariant that makes it sound.
 #![allow(unsafe_code)]
 
+mod backlog;
+mod ops;
+
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::io;
 use std::os::fd::RawFd;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-#[allow(
-    clippy::disallowed_types,
-    reason = "HOT-FIX(I3), HOT-FIX(I4), HOT-FIX(I5), HOT-FIX(I6)"
-)]
-use std::sync::{Arc, Mutex, TryLockError, Weak};
+use std::sync::atomic::{AtomicUsize, Ordering, fence};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use euhedral_core::frames::Frame;
+use euhedral_core::generics::SourceCell;
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
+use euhedral_data_structures::sync::ClaimCell;
 use io_uring::{IoUring, Submitter, opcode, squeue, types};
 
+use self::backlog::{Backlog, WaitingItem};
+use self::ops::{CancelAction, MAX_OPS, OpSlab};
 use super::{
     AsyncIo, Buf, Cancelled, Create, Engine, IoBackend, LimitPassed, MAX_PIECE, OpId, OpenSpec,
     Request, SubmitRefused, Then, conclude as conclude_io, note_stray,
@@ -41,8 +51,10 @@ type Enter = dyn Fn(&Submitter<'_>) -> io::Result<usize> + Send + Sync;
 /// The io_uring engine: a ring per submitting thread.
 pub(super) struct Uring {
     id: usize,
-    #[allow(clippy::disallowed_types, reason = "HOT-FIX(I3)")]
-    rings: Mutex<Vec<Arc<Ring>>>,
+    /// The rings, by lane index: each slot is initialized once after its index is reserved in
+    /// `ring_count` (a poll that observes an uninitialized slot skips it).
+    rings: Box<[OnceLock<Arc<Ring>>]>,
+    ring_count: AtomicUsize,
     enter: Box<Enter>,
     /// Entries of each ring's submission queue.
     ring_entries: u32,
@@ -64,28 +76,25 @@ thread_local! {
 }
 
 /// One submitting thread's ring and the operations in flight on it.
+///
+/// Field drop order matters: `uring` drops before `ops`, and `OpSlab::drop` leaks every operation
+/// whose slot is still active so the kernel can never write into freed heap buffers while tearing
+/// down.
 struct Ring {
     uring: IoUring,
-    /// Where this ring is in the engine's list: the lane of its operations' [`OpId`]s.
+    /// Where this ring is in the engine's table: the lane of its operations' [`OpId`]s.
     index: u32,
-    /// Pushing entries and entering the kernel: the owning thread, and a poll that resubmits the
-    /// rest of a short read or hands over entries the kernel refused or had no room for.
-    #[allow(clippy::disallowed_types, reason = "HOT-FIX(I4)")]
-    sq: Mutex<Queue>,
-    /// Entries queued while another thread held `sq` (a poll chaining a read's pieces, each copied
-    /// inside its enter: a lane's small read waited 1.4 ms for the lock). Lock-free: any thread
-    /// appends; the `sq` holder drains it (the consumer lives in [`Queue`]) before it lets go, and
-    /// looks again after it does (see [`Ring::flush_waiting`]).
+    /// Pushing entries and entering the kernel: one claimant at a time. A thread that finds `sq`
+    /// claimed has already published its item to `incoming`; the holder re-checks `incoming` after
+    /// releasing with `release_seq_cst`.
+    sq: ClaimCell<Queue>,
+    /// Lock-free hand-off queue for entries offered by submitters, cancellers, and short-piece
+    /// resumptions. The `sq` claimant drains it into [`Queue::backlog`].
     incoming: Producer<Item, Multi>,
-    /// Set after a push to `incoming`, once the entry is published; the `sq` holder clears it
-    /// before it drains, and looks again after it lets go.
-    // HOT-FIX(S6a): the flag hands entries from a second submitter to the `sq` holder.
-    waiting: AtomicBool,
-    /// Reaping: one poll at a time (the lattice's guarantee; the lock makes it a fact).
-    #[allow(clippy::disallowed_types, reason = "HOT-FIX(I5)")]
-    cq: Mutex<Consumer<Ended, Single>>,
-    #[allow(clippy::disallowed_types, reason = "HOT-FIX(I6)")]
-    ops: Mutex<Ops>,
+    /// Reaping: one poll at a time, enforced by [`SourceCell`].
+    cq: SourceCell<Consumer<Ended, Single>>,
+    /// Lock-free generation-tagged table of active operations on this ring.
+    ops: OpSlab<Op>,
     /// Entries handed to the submission queue and not yet reaped; at most the completion queue's
     /// size, so the completion queue never overflows.
     in_kernel: AtomicUsize,
@@ -110,41 +119,16 @@ enum Item {
     Cancel(u64),
 }
 
-impl Item {
-    /// Submission-queue entries (and so completions) the item takes.
-    fn entries(&self) -> usize {
-        match self {
-            Self::One(_) | Self::Cancel(_) => 1,
-            Self::Linked(..) => 2,
-        }
-    }
-
-    /// The user data of the operation a piece belongs to.
-    fn operation(&self) -> Option<u64> {
-        match self {
-            Self::One(entry) => Some(entry.get_user_data()),
-            Self::Linked(pair, _) => Some(pair[0].get_user_data()),
-            Self::Cancel(_) => None,
-        }
-    }
-}
-
 struct Queue {
-    /// The drain side of [`Ring::incoming`]: only the `sq` holder has it.
+    /// The drain side of [`Ring::incoming`]: only the `sq` claimant holds it.
     incoming: Consumer<Item, Single>,
-    /// Entries waiting for room in the kernel's queues, the oldest first.
-    backlog: VecDeque<Item>,
+    /// Waiting operations (FIFO + indexed deadline heap) and waiting kernel cancels.
+    backlog: Backlog,
     /// Entries are in the submission queue that the kernel has not taken (an enter was refused).
     unsubmitted: bool,
     /// Operations that ended while their next piece waited in the backlog (a cancel, or their
     /// limit): nothing of them is in the kernel. The poll concludes them.
     ended: Producer<Ended, Multi>,
-    /// `Cancel` items in the backlog: the flush stops walking the backlog when none is left.
-    cancels: usize,
-    /// `Linked` items in the backlog, and the earliest limit among them or before it (a lower
-    /// bound: it is not raised when the earliest leaves).
-    limited: usize,
-    earliest_ns: u64,
 }
 
 /// An operation that ended before its next piece reached the kernel, and why.
@@ -159,44 +143,8 @@ enum End {
     LimitPassed,
 }
 
-/// The operations in flight on a ring, by slot; `user_data` is the slot and its generation.
-#[derive(Default)]
-struct Ops {
-    slots: Vec<Option<Op>>,
-    generations: Vec<u32>,
-    free: Vec<usize>,
-}
-
-impl Ops {
-    fn insert(&mut self, op: Op) -> u64 {
-        let slot = self.free.pop().unwrap_or_else(|| {
-            self.slots.push(None);
-            self.generations.push(0);
-            self.slots.len() - 1
-        });
-        self.generations[slot] = self.generations[slot].wrapping_add(1);
-        self.slots[slot] = Some(op);
-        (u64::from(self.generations[slot]) << 32) | slot as u64
-    }
-
-    fn get(&mut self, user_data: u64) -> Option<&mut Op> {
-        let slot = (user_data & u64::from(u32::MAX)) as usize;
-        if self.generations.get(slot).copied() != Some((user_data >> 32) as u32) {
-            return None;
-        }
-        self.slots.get_mut(slot)?.as_mut()
-    }
-
-    fn remove(&mut self, user_data: u64) -> Option<Op> {
-        let slot = (user_data & u64::from(u32::MAX)) as usize;
-        let op = self.slots.get_mut(slot)?.take()?;
-        self.free.push(slot);
-        Some(op)
-    }
-}
-
 /// The empty path of a `statx` of a descriptor.
-static EMPTY_PATH: &std::ffi::CStr = c"";
+static EMPTY_PATH: &CStr = c"";
 
 enum Kind {
     Read {
@@ -250,18 +198,17 @@ enum Kind {
     },
 }
 
-/// An operation in flight. Its buffer stays put (the `Vec`'s heap block) until the operation is
-/// reaped.
+/// An operation in flight. Its heap-owned buffers stay put until the operation is reaped.
+///
+/// Cancellation state lives in the owning slot's atomic state word in [`OpSlab`].
 struct Op {
     kind: Kind,
     buf: Buf,
-    /// Bytes moved so far (reads and writes resubmit the rest).
+    /// Bytes moved so far (reads, writes, and sends resubmit the rest).
     moved: usize,
     then: Then,
     /// The time limit, if the operation has one.
     limit: Option<Box<Limit>>,
-    /// [`Engine::cancel`] asked for the operation to end early.
-    cancelled: bool,
 }
 
 /// An operation's time limit as an absolute point of the monotonic clock: the kernel's linked
@@ -412,24 +359,32 @@ enum Arrival {
     Unsubmitted(End),
 }
 
+/// Decision made while holding exclusive `Busy` access to an operation's payload.
+enum Step {
+    End(io::Result<usize>),
+    Resubmit(Item, usize),
+}
+
 /// What a reaped completion means for its operation.
 enum Reaped {
     /// It ended: its continuation's frame goes out.
     Ended(Op, io::Result<usize>),
-    /// A short read or write: the rest was offered to the ring's queue (under the `ops` lock, so
-    /// that a cancel made after it queues behind it); the caller flushes.
+    /// A short read, write, or send: the next piece was offered to the ring's queue (coordinated
+    /// through the slot's atomic state word so any cancel queues behind it); the caller flushes.
     Again,
     /// A completion of no operation (never expected).
     Stray,
 }
 
 impl Ring {
-    #[allow(
-        clippy::disallowed_types,
-        reason = "HOT-FIX(I4), HOT-FIX(I5), HOT-FIX(I6)"
-    )]
     fn new(index: u32, entries: u32) -> io::Result<Self> {
         let uring = IoUring::builder().setup_clamp().build(entries)?;
+        Ok(Self::from_uring(uring, index))
+    }
+
+    /// Wraps an already-constructed `IoUring` at lane `index`. Infallible so slot reservation can
+    /// happen after `io_uring_setup` succeeds.
+    fn from_uring(uring: IoUring, index: u32) -> Self {
         let capacity = uring.params().cq_entries() as usize;
         // A linked pair must always fit between the operations' room and the reserve.
         let reserve = (capacity / 8).max(1);
@@ -439,31 +394,27 @@ impl Ring {
         );
         let incoming: MpscQueue<Item> = MpscQueue::with_pool(INCOMING_CHUNK, 2);
         let ended: MpscQueue<Ended> = MpscQueue::with_pool(INCOMING_CHUNK, 2);
-        Ok(Self {
+        Self {
             uring,
             index,
-            sq: Mutex::new(Queue {
+            sq: ClaimCell::new(Queue {
                 incoming: incoming.consumer(),
-                backlog: VecDeque::new(),
+                backlog: Backlog::new(),
                 unsubmitted: false,
                 ended: ended.producer(),
-                cancels: 0,
-                limited: 0,
-                earliest_ns: u64::MAX,
             }),
             incoming: incoming.producer(),
-            waiting: AtomicBool::new(false),
-            cq: Mutex::new(ended.consumer()),
-            ops: Mutex::new(Ops::default()),
+            cq: SourceCell::new(ended.consumer()),
+            ops: OpSlab::new(MAX_OPS),
             in_kernel: AtomicUsize::new(0),
             capacity,
             reserve,
-        })
+        }
     }
 
-    /// Appends `item` to the entries that wait for `sq`, without handing anything to the kernel:
-    /// [`flush_waiting`](Self::flush_waiting) does that. Callers that must keep two items in order
-    /// (a piece and the cancel of its operation) offer both under the `ops` lock.
+    /// Appends `item` to the entries waiting for `sq`, without handing anything to the kernel:
+    /// [`flush_waiting`](Self::flush_waiting) does that. Ordering between a piece and its cancel
+    /// is enforced by the slot's `Issuing -> InFlight` handoff in [`OpSlab`].
     fn offer(&self, item: Item) {
         // Cannot fail: the queue is unbounded. Were it ever to, the entry would be lost with its
         // operation still in `ops`: say so loudly.
@@ -472,51 +423,51 @@ impl Ring {
             queued.is_ok(),
             "the unbounded incoming queue refused an entry"
         );
-        // After the publish: a holder that reads this `true` finds the entry.
-        self.waiting.store(true, Ordering::SeqCst);
     }
 
     /// Records that the operation ended with its next piece never reaching the kernel.
-    fn end_unsubmitted(queue: &Queue, user_data: u64, why: End) {
+    fn end_unsubmitted(ended: &Producer<Ended, Multi>, user_data: u64, why: End) {
         // Cannot fail: the queue is unbounded.
-        let queued = queue.ended.offer(Ended { user_data, why });
+        let queued = ended.offer(Ended { user_data, why });
         assert!(
             queued.is_ok(),
             "the unbounded queue of ended operations refused an entry"
         );
     }
 
-    /// Ends the operations whose next piece waits in the backlog past their limit: no piece starts
-    /// after the limit. Reads the clock on each flush while a limited piece waits, and walks the
-    /// backlog only once the earliest of their limits may have passed.
+    /// Drains published items from `queue.incoming` into `queue.backlog`, immediately canceling
+    /// any operation whose next piece is still waiting in `backlog`.
+    fn drain_incoming(queue: &mut Queue) {
+        let Queue {
+            incoming,
+            backlog,
+            ended,
+            ..
+        } = queue;
+        incoming.drain_all(|item| match item {
+            Item::One(entry) => backlog.push_one(entry),
+            Item::Linked(pair, at_ns) => backlog.push_linked(pair, at_ns),
+            Item::Cancel(target) => {
+                if backlog.push_cancel(target) {
+                    Self::end_unsubmitted(ended, target, End::Cancelled);
+                }
+            }
+        });
+    }
+
+    /// Ends operations whose next piece waits in the backlog past their limit: no piece starts
+    /// after the limit. Skips the clock read when no limited piece waits, and pops only expired
+    /// entries from the deadline min-heap (`O(1)` when nothing expired, `O(K log B)` for `K`
+    /// expirations).
     fn end_passed_limits(queue: &mut Queue) {
-        if queue.limited == 0 {
+        if !queue.backlog.has_deadlines() {
             return;
         }
         let now = monotonic_ns();
-        if now < queue.earliest_ns {
-            return;
-        }
-        let mut earliest = u64::MAX;
-        let mut left = 0;
-        let mut passed = Vec::new();
-        queue.backlog.retain(|item| match item {
-            Item::Linked(pair, at_ns) if *at_ns <= now => {
-                passed.push(pair[0].get_user_data());
-                false
-            }
-            Item::Linked(_, at_ns) => {
-                earliest = earliest.min(*at_ns);
-                left += 1;
-                true
-            }
-            _ => true,
+        let Queue { backlog, ended, .. } = queue;
+        backlog.expire_before(now, |user_data| {
+            Self::end_unsubmitted(ended, user_data, End::LimitPassed);
         });
-        queue.limited = left;
-        queue.earliest_ns = earliest;
-        for user_data in passed {
-            Self::end_unsubmitted(queue, user_data, End::LimitPassed);
-        }
     }
 
     /// Moves backlog entries into the submission queue while the completion queue has room for
@@ -525,245 +476,202 @@ impl Ring {
         let mut pushed = false;
         if !queue.backlog.is_empty() {
             Self::end_passed_limits(queue);
-            // SAFETY: the `sq` lock is held, so this is the only `SubmissionQueue` of the ring.
-            let mut sq = unsafe { self.uring.submission_shared() };
-            // Operations go in order; once one waits for room, the ones after it wait too. A cancel
-            // may pass them (it takes the reserve); one whose operation waits ahead of it ends
-            // that operation right here instead, as nothing of it is in the kernel.
-            let mut operations_wait = false;
-            let mut at = 0;
-            while let Some(item) = queue.backlog.get(at) {
-                if operations_wait && queue.cancels == 0 {
-                    // Nothing past here can go in.
-                    break;
-                }
-                let in_kernel = self.in_kernel.load(Ordering::Acquire);
-                let entries = item.entries();
-                if let Item::Cancel(target) = item {
-                    let target = *target;
-                    let waiting = queue
-                        .backlog
-                        .iter()
-                        .take(at)
-                        .position(|ahead| ahead.operation() == Some(target));
-                    if let Some(waiting) = waiting {
-                        queue.backlog.remove(at);
-                        if let Some(Item::Linked(..)) = queue.backlog.remove(waiting) {
-                            queue.limited -= 1;
-                        }
-                        queue.cancels -= 1;
-                        Self::end_unsubmitted(queue, target, End::Cancelled);
-                        at -= 1;
-                        continue;
-                    }
-                    if in_kernel + entries > self.capacity {
+            if !queue.backlog.is_empty() {
+                // SAFETY: the `sq` claim is held, so this is the only `SubmissionQueue` of the
+                // ring.
+                let mut sq = unsafe { self.uring.submission_shared() };
+                let mut sq_full = false;
+
+                // Queued cancels target operations already in the kernel (cancels for waiting
+                // operations were resolved in `drain_incoming`) and may use the CQ reserve.
+                while let Some(target) = queue.backlog.front_cancel() {
+                    let in_kernel = self.in_kernel.load(Ordering::Acquire);
+                    if in_kernel + 1 > self.capacity {
                         break;
                     }
-                } else if operations_wait || in_kernel + entries > self.capacity - self.reserve {
-                    // An item's entries go in together, and each has a completion: room for all.
-                    operations_wait = true;
-                    at += 1;
-                    continue;
-                }
-                // SAFETY: every pointer in the entry is into its operation's buffer (or its boxed
-                // address), which the ring's `ops` own and leave untouched until the operation is
-                // reaped; a ring dropped with operations in flight leaks them (`Drop for Ring`).
-                // Accept passes null address pointers; a linked timeout points at its operation's
-                // `Limit`, and an async cancel at nothing.
-                let pushed_item = match item {
-                    // SAFETY: as above.
-                    Item::One(entry) => unsafe { sq.push(entry) },
-                    // SAFETY: as above.
-                    Item::Linked(pair, _) => unsafe { sq.push_multiple(&pair[..]) },
-                    Item::Cancel(target) => {
-                        let cancel = opcode::AsyncCancel::new(*target).build().user_data(IGNORED);
-                        // SAFETY: as above.
-                        unsafe { sq.push(&cancel) }
+                    let cancel = opcode::AsyncCancel::new(target).build().user_data(IGNORED);
+                    // SAFETY: an async cancel reads no user-space buffer.
+                    if unsafe { sq.push(&cancel) }.is_err() {
+                        sq_full = true;
+                        break;
                     }
-                };
-                if pushed_item.is_err() {
-                    break;
+                    queue.backlog.pop_cancel();
+                    self.in_kernel.fetch_add(1, Ordering::AcqRel);
+                    pushed = true;
                 }
-                match queue.backlog.remove(at) {
-                    Some(Item::Cancel(_)) => queue.cancels -= 1,
-                    Some(Item::Linked(..)) => queue.limited -= 1,
-                    _ => {}
+
+                // Operations go in strict FIFO order and stop at `capacity - reserve`.
+                if !sq_full {
+                    while let Some((node_idx, item)) = queue.backlog.front_op() {
+                        let entries = item.entries();
+                        let in_kernel = self.in_kernel.load(Ordering::Acquire);
+                        if in_kernel + entries > self.capacity - self.reserve {
+                            break;
+                        }
+                        // SAFETY: every pointer in the entry is into its operation's heap-owned
+                        // buffer, path, address, statx block, or `Limit`, which `ops` keeps
+                        // untouched until reaped (and leaks if the ring drops while in flight).
+                        let pushed_item = match item {
+                            // SAFETY: as above.
+                            WaitingItem::One(entry) => unsafe { sq.push(entry) },
+                            // SAFETY: as above.
+                            WaitingItem::Linked(pair) => unsafe { sq.push_multiple(&pair[..]) },
+                        };
+                        if pushed_item.is_err() {
+                            break;
+                        }
+                        queue.backlog.pop_front_op(node_idx);
+                        self.in_kernel.fetch_add(entries, Ordering::AcqRel);
+                        pushed = true;
+                    }
                 }
-                self.in_kernel.fetch_add(entries, Ordering::AcqRel);
-                pushed = true;
+                sq.sync();
             }
-            sq.sync();
         }
         if pushed || queue.unsubmitted {
-            // Set before the call: if the enter unwinds, the entries are queued and a later poll hands them over.
+            // Set before the call: if the enter unwinds, the entries are queued and a later poll
+            // hands them over.
             queue.unsubmitted = true;
             queue.unsubmitted = enter(&self.uring.submitter()).is_err();
         }
     }
 
     /// Hands over what waits (queued entries, a backlog, or entries an enter refused), unless
-    /// another thread is submitting right now: it then hands them over itself.
+    /// another thread holds `sq` right now: the holder re-checks `incoming` after releasing.
     ///
-    /// # Why no queued entry is stranded
+    /// # Why no published entry is stranded
     ///
-    /// A pusher P appends to `incoming` (the queue publishes the entry with a `Release` store when
-    /// `offer` returns), then sets `waiting` (`SeqCst`), then runs a `SeqCst` fence and
-    /// `try_lock`s `sq`. If it gets `sq`, it drains `incoming`, which holds its own entry, and is
-    /// done. If it fails, the holder H it read as locked unlocks later in the lock word's order,
-    /// then runs a `SeqCst` fence and reads `waiting`. The two fences are ordered one way or the
-    /// other in the single `SeqCst` order:
-    /// - H's fence first: H's unlock precedes it, so P's `try_lock` after its own fence would
-    ///   have seen the lock free (or taken by a later holder). P read it locked at H's time, so
-    ///   this case cannot happen for H, nor for any later holder (each unlocks after P's read).
-    /// - P's fence first: P's store to `waiting` precedes it, so H's read after its fence sees
-    ///   `true` (or the `false` of a later holder's swap, which took the entry: below). H then
-    ///   loops: it takes `sq` and drains, or fails to, and then another holder is in the same
-    ///   position, with the same two cases.
-    ///
-    /// A holder clears `waiting` (a `SeqCst` swap) before it drains. The swap that reads P's
-    /// `true` synchronises with P's store, which follows P's publish, so the drain after the swap
-    /// sees P's entry. A `true` stored after the swap is left for the holder's re-check.
-    ///
-    /// `waiting` is set after the entry is published, not when its slot is reserved. A queue's
-    /// size counts reserved slots, so a re-check by size alone could not tell a producer between
-    /// its reservation and its publish from an entry the holder's drain missed, and would have to
-    /// wait for the producer (nothing here spins). That producer sets `waiting` itself once it has
-    /// published.
+    /// A pusher P publishes its entry to `incoming` (advancing `tail` with `AcqRel` and marking
+    /// the slot full with `Release`), executes a `SeqCst` fence, and attempts `sq.try_claim()`
+    /// (`SeqCst`). If P fails to claim, the holder H unlocks later in `sq`'s modification order
+    /// via `release_seq_cst()` (`SeqCst` store + `SeqCst` fence) and reads `incoming.is_empty()`.
+    /// By the `SeqCst` fence-fence ordering, H's read after its fence observes P's tail advance
+    /// before P's fence and loops to claim and drain it.
     fn flush_waiting(&self, enter: &Enter) {
         loop {
-            // Pairs with the fence after a holder lets go (see above): either this thread gets
-            // `sq`, or the holder sees what this thread queued.
-            std::sync::atomic::fence(Ordering::SeqCst);
-            // A poisoned lock is taken, not skipped: a panic under it (a refused enter's hook, a failed
-            // check) must not leave the ring's entries unsubmitted for ever.
-            let mut queue = match self.sq.try_lock() {
-                Ok(queue) => queue,
-                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-                Err(TryLockError::WouldBlock) => return,
+            // Pairs with `release_seq_cst` below: either this thread claims `sq`, or the holder's
+            // re-check of `incoming.is_empty()` observes the entry offered before this fence.
+            fence(Ordering::SeqCst);
+            let Some(mut queue) = self.sq.try_claim() else {
+                return;
             };
-            // The swap reads the pusher's `true`, so its entry is published for the drain below.
-            self.waiting.swap(false, Ordering::SeqCst);
-            let Queue {
-                incoming,
-                backlog,
-                cancels,
-                limited,
-                earliest_ns,
-                ..
-            } = &mut *queue;
-            incoming.drain_all(|item| {
-                match &item {
-                    Item::Cancel(_) => *cancels += 1,
-                    Item::Linked(_, at_ns) => {
-                        *limited += 1;
-                        *earliest_ns = (*earliest_ns).min(*at_ns);
-                    }
-                    Item::One(_) => {}
-                }
-                backlog.push_back(item);
-            });
+            Self::drain_incoming(&mut queue);
             if queue.unsubmitted || !queue.backlog.is_empty() {
                 self.flush(&mut queue, enter);
             }
-            drop(queue);
-            std::sync::atomic::fence(Ordering::SeqCst);
-            // Queued while this thread held `sq` (its pusher's try_lock failed): take it now.
-            if !self.waiting.load(Ordering::SeqCst) {
+            queue.release_seq_cst();
+            if self.incoming.is_empty() {
                 return;
             }
         }
     }
 
     fn reap_one(&self, user_data: u64, arrival: Arrival, max_piece: usize) -> Reaped {
-        let mut ops = lock!(&self.ops);
-        let Some(op) = ops.get(user_data) else {
+        let Some((slot, generation, cell)) = self.ops.take_busy(user_data) else {
             return Reaped::Stray;
         };
-        let result = match arrival {
-            Arrival::Completion(result) => result,
-            Arrival::Unsubmitted(why) => {
-                // As in the kernel's path: a cancelled operation ends as cancelled, whatever
-                // else ended it too.
-                let error = match why {
-                    End::LimitPassed if !op.cancelled => LimitPassed::error(op.moved),
-                    _ => Cancelled::error(op.moved),
-                };
-                let op = ops.remove(user_data).expect("the operation just found");
-                return Reaped::Ended(op, Err(error));
-            }
-        };
-        let ended = match op.kind {
-            Kind::Read { .. } | Kind::Write { .. } | Kind::Send { .. } if result > 0 => {
-                op.moved += result as usize;
-                let total = if matches!(op.kind, Kind::Read { .. }) {
-                    op.buf.len()
-                } else {
-                    op.buf.filled()
-                };
-                if op.moved < total {
-                    if op.cancelled {
-                        // The cancel found the operation between two pieces: nothing in the
-                        // kernel was left to cancel, so this is where it ends.
-                        Err(Cancelled::error(op.moved))
-                    } else if op.limit.as_ref().is_some_and(|l| l.passed()) {
-                        // The whole operation is bound by the limit: no piece starts after it.
-                        Err(LimitPassed::error(op.moved))
-                    } else {
-                        let item = op.item(user_data, max_piece);
-                        self.offer(item);
-                        return Reaped::Again;
+        // SAFETY: `take_busy` moved the slot to `State::Busy`, granting exclusive access to
+        // `cell.op`; the closure does not transition slot state.
+        let step = unsafe {
+            cell.with_op_mut(|op| match arrival {
+                Arrival::Unsubmitted(why) => {
+                    // As in the kernel's path: a cancelled operation ends as cancelled, whatever
+                    // else ended it too.
+                    let error = match why {
+                        End::LimitPassed if !cell.is_cancelled() => LimitPassed::error(op.moved),
+                        _ => Cancelled::error(op.moved),
+                    };
+                    Step::End(Err(error))
+                }
+                Arrival::Completion(result) => match op.kind {
+                    Kind::Read { .. } | Kind::Write { .. } | Kind::Send { .. } if result > 0 => {
+                        op.moved += result as usize;
+                        let total = if matches!(op.kind, Kind::Read { .. }) {
+                            op.buf.len()
+                        } else {
+                            op.buf.filled()
+                        };
+                        if op.moved < total {
+                            if cell.is_cancelled() {
+                                // The cancel found the operation between two pieces: nothing in
+                                // the kernel was left to cancel, so this is where it ends.
+                                Step::End(Err(Cancelled::error(op.moved)))
+                            } else if op.limit.as_ref().is_some_and(|l| l.passed()) {
+                                // The whole operation is bound by the limit: no piece starts after
+                                // it.
+                                Step::End(Err(LimitPassed::error(op.moved)))
+                            } else {
+                                Step::Resubmit(op.item(user_data, max_piece), op.moved)
+                            }
+                        } else {
+                            Step::End(Ok(op.moved))
+                        }
                     }
-                } else {
-                    Ok(op.moved)
-                }
-            }
-            Kind::Read { .. } if result == 0 => {
-                if op.moved == 0 {
-                    Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "the read is at or past the end of the file",
-                    ))
-                } else {
-                    Ok(op.moved)
-                }
-            }
-            Kind::Write { .. } if result == 0 => Err(io::Error::from(io::ErrorKind::WriteZero)),
-            Kind::Send { .. } if result == 0 && op.buf.filled() > 0 => {
-                Err(io::Error::from(io::ErrorKind::WriteZero))
-            }
-            // Ended by the cancel (`ECANCELED`), or interrupted while it was being cancelled.
-            _ if (result == -libc::ECANCELED || result == -libc::EINTR) && op.cancelled => {
-                Err(Cancelled::error(op.moved))
-            }
-            // The linked timeout cancelled it: the clock it counted on has reached the limit.
-            _ if (result == -libc::ECANCELED || result == -libc::EINTR)
-                && op.limit.as_ref().is_some_and(|l| l.passed()) =>
-            {
-                Err(LimitPassed::error(op.moved))
-            }
-            _ if result < 0 => Err(io::Error::from_raw_os_error(-result)),
-            Kind::Statx { ref out, .. } => {
-                if out.stx_mask & libc::STATX_SIZE == 0 {
-                    Err(io::Error::other("the file system gave no size"))
-                } else {
-                    usize::try_from(out.stx_size)
-                        .map_err(|_| io::Error::from_raw_os_error(libc::EOVERFLOW))
-                }
-            }
-            _ => Ok(result as usize),
+                    Kind::Read { .. } if result == 0 => {
+                        if op.moved == 0 {
+                            Step::End(Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "the read is at or past the end of the file",
+                            )))
+                        } else {
+                            Step::End(Ok(op.moved))
+                        }
+                    }
+                    Kind::Write { .. } if result == 0 => {
+                        Step::End(Err(io::Error::from(io::ErrorKind::WriteZero)))
+                    }
+                    Kind::Send { .. } if result == 0 && op.buf.filled() > 0 => {
+                        Step::End(Err(io::Error::from(io::ErrorKind::WriteZero)))
+                    }
+                    // Ended by the cancel (`ECANCELED`), or interrupted while it was being
+                    // cancelled.
+                    _ if (result == -libc::ECANCELED || result == -libc::EINTR)
+                        && cell.is_cancelled() =>
+                    {
+                        Step::End(Err(Cancelled::error(op.moved)))
+                    }
+                    // The linked timeout cancelled it: the clock it counted on has reached the
+                    // limit.
+                    _ if (result == -libc::ECANCELED || result == -libc::EINTR)
+                        && op.limit.as_ref().is_some_and(|l| l.passed()) =>
+                    {
+                        Step::End(Err(LimitPassed::error(op.moved)))
+                    }
+                    _ if result < 0 => Step::End(Err(io::Error::from_raw_os_error(-result))),
+                    Kind::Statx { ref out, .. } => {
+                        let len = if out.stx_mask & libc::STATX_SIZE == 0 {
+                            Err(io::Error::other("the file system gave no size"))
+                        } else {
+                            usize::try_from(out.stx_size)
+                                .map_err(|_| io::Error::from_raw_os_error(libc::EOVERFLOW))
+                        };
+                        Step::End(len)
+                    }
+                    _ => Step::End(Ok(result as usize)),
+                },
+            })
         };
-        let op = ops.remove(user_data).expect("the operation just found");
-        Reaped::Ended(op, ended)
-    }
-}
-
-impl Drop for Ring {
-    fn drop(&mut self) {
-        // The kernel may still write into the buffers of operations in flight while the ring tears
-        // down: leak them.
-        let ops = std::mem::take(&mut *lock!(&self.ops));
-        for op in ops.slots.into_iter().flatten() {
-            std::mem::forget(op);
+        match step {
+            Step::Resubmit(item, moved) => match cell.begin_resubmit(generation) {
+                Ok(piece) => {
+                    self.offer(item);
+                    if cell.finish_issue(generation, piece) {
+                        self.offer(Item::Cancel(user_data));
+                    }
+                    Reaped::Again
+                }
+                Err(()) => {
+                    // Cancelled after `item` was built and before entering `Issuing`: drop the
+                    // unoffered item and end as cancelled here.
+                    drop(item);
+                    let op = self.ops.complete(slot, cell);
+                    Reaped::Ended(op, Err(Cancelled::error(moved)))
+                }
+            },
+            Step::End(ended) => {
+                let op = self.ops.complete(slot, cell);
+                Reaped::Ended(op, ended)
+            }
         }
     }
 }
@@ -867,20 +775,21 @@ impl Uring {
     }
 
     /// As [`with`](Self::with), with rings of `ring_entries` submission-queue entries.
-    #[allow(clippy::disallowed_types, reason = "HOT-FIX(I3)")]
     fn sized(enter: Box<Enter>, max_piece: usize, ring_entries: u32) -> io::Result<Self> {
         // A ring proves the kernel allows io_uring before anything relies on it.
-        drop(Ring::new(0, ring_entries)?);
+        let probe: IoUring = IoUring::builder().setup_clamp().build(ring_entries)?;
+        drop(probe);
         Ok(Self {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-            rings: Mutex::new(Vec::new()),
+            rings: (0..MAX_RINGS).map(|_| OnceLock::new()).collect(),
+            ring_count: AtomicUsize::new(0),
             enter,
             ring_entries,
             max_piece: max_piece.clamp(1, MAX_PIECE),
         })
     }
 
-    /// The calling thread's ring, made on first use.
+    /// The calling thread's ring, made on first use without locking.
     fn ring(&self) -> io::Result<Arc<Ring>> {
         MINE.with_borrow_mut(|mine| {
             mine.retain(|(_, ring)| ring.strong_count() > 0);
@@ -891,12 +800,24 @@ impl Uring {
             {
                 return Ok(ring);
             }
-            let mut rings = lock!(&self.rings);
-            if rings.len() >= MAX_RINGS {
+            if self.ring_count.load(Ordering::Acquire) >= MAX_RINGS {
                 return Err(io::Error::other("too many threads submit to this AsyncIo"));
             }
-            let ring = Arc::new(Ring::new(rings.len() as u32, self.ring_entries)?);
-            rings.push(ring.clone());
+            // Build the kernel ring before reserving a slot so a setup failure never wastes or
+            // strands an empty slot. If another thread claimed the last slot meanwhile, `uring`
+            // drops cleanly and closes its descriptor.
+            let uring = IoUring::builder().setup_clamp().build(self.ring_entries)?;
+            let Ok(index) = self
+                .ring_count
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                    (n < MAX_RINGS).then_some(n + 1)
+                })
+            else {
+                return Err(io::Error::other("too many threads submit to this AsyncIo"));
+            };
+            let ring = Arc::new(Ring::from_uring(uring, index as u32));
+            let installed = self.rings[index].set(ring.clone());
+            debug_assert!(installed.is_ok(), "reserved ring slot already initialized");
             mine.push((self.id, Arc::downgrade(&ring)));
             Ok(ring)
         })
@@ -997,27 +918,29 @@ impl Engine for Uring {
             Ok(ring) => ring,
             Err(error) => return Err(SubmitRefused { error, buf, then }),
         };
-        let user_data = {
-            let mut ops = lock!(&ring.ops);
-            let user_data = ops.insert(Op {
-                kind,
+        let Some(slot) = ring.ops.alloc() else {
+            return Err(SubmitRefused {
+                error: io::Error::other("too many operations in flight on this ring"),
                 buf,
-                moved: 0,
                 then,
-                limit: limit.map(Limit::after),
-                cancelled: false,
             });
-            let item = ops
-                .get(user_data)
-                .expect("just inserted")
-                .item(user_data, self.max_piece);
-            // Offered before the lock lets go: a cancel finds the operation only after its first
-            // piece is queued.
-            ring.offer(item);
-            user_data
         };
+        let op = Op {
+            kind,
+            buf,
+            moved: 0,
+            then,
+            limit: limit.map(Limit::after),
+        };
+        let (user_data, generation, piece, item) = ring
+            .ops
+            .open(slot, op, |user_data, op| op.item(user_data, self.max_piece));
+        ring.offer(item);
         // The ring has the operation: from here on a panic is not a refusal.
         taken.set(true);
+        if ring.ops.finish_issue(slot, generation, piece) {
+            ring.offer(Item::Cancel(user_data));
+        }
         ring.flush_waiting(&*self.enter);
         Ok(OpId::new(self.id as u64, ring.index, user_data))
     }
@@ -1026,37 +949,27 @@ impl Engine for Uring {
         if id.engine() != self.id as u64 {
             return;
         }
-        let Some(ring) = lock!(&self.rings).get(id.lane() as usize).cloned() else {
+        let Some(ring) = self.rings.get(id.lane() as usize).and_then(OnceLock::get) else {
             return;
         };
-        {
-            let mut ops = lock!(&ring.ops);
-            // An operation that ended (or whose slot a later one took: the generation differs) is
-            // not there, and nothing is submitted. A second cancel adds nothing to the first.
-            let Some(op) = ops.get(id.token()) else {
-                return;
-            };
-            if op.cancelled {
-                return;
-            }
-            op.cancelled = true;
-            // Offered under the lock that `reap_one` holds when it queues the next piece: the
-            // cancel is behind that piece, whichever of the two came first.
+        if ring.ops.request_cancel(id.token()) == CancelAction::OfferCancel {
             ring.offer(Item::Cancel(id.token()));
+            ring.flush_waiting(&*self.enter);
         }
-        ring.flush_waiting(&*self.enter);
     }
 
     fn poll(&self, room: &mut dyn FnMut() -> bool, offer: &mut dyn FnMut(Box<dyn Frame>) -> bool) {
-        let rings: Vec<Arc<Ring>> = lock!(&self.rings).clone();
-        for ring in &rings {
+        let count = self
+            .ring_count
+            .load(Ordering::Acquire)
+            .min(self.rings.len());
+        for slot in &self.rings[..count] {
+            let Some(ring) = slot.get() else {
+                continue;
+            };
             ring.flush_waiting(&*self.enter);
-            // A poisoned lock is taken, not skipped: it guards a queue of ended operations that a
-            // panic cannot leave half-changed, and skipping it would never reap this ring again.
-            let mut reaping = match ring.cq.try_lock() {
-                Ok(reaping) => reaping,
-                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-                Err(TryLockError::WouldBlock) => continue,
+            let Some(mut reaping) = ring.cq.try_enter() else {
+                continue;
             };
             // Operations that ended in the backlog, a cancel or a limit: no completion will say so.
             while room() {
@@ -1080,8 +993,9 @@ impl Engine for Uring {
                     break;
                 }
                 let next = {
-                    // SAFETY: the `cq` lock is held, so this is the only `CompletionQueue` of the
-                    // ring. It is dropped (publishing the new head) before anything else runs.
+                    // SAFETY: `ring.cq` is entered via `SourceCell`, so this is the only
+                    // `CompletionQueue` reader of the ring. It is dropped (publishing the new
+                    // head) before anything else runs.
                     let mut cq = unsafe { ring.uring.completion_shared() };
                     cq.next().map(|cqe| (cqe.user_data(), cqe.result()))
                 };
@@ -1160,6 +1074,8 @@ mod tests {
     use std::io::{Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::path::PathBuf;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
     use std::time::{Duration, Instant};
 
     use euhedral_core::frames::{FrameHeader, RunnableFrame};
@@ -1170,6 +1086,10 @@ mod tests {
         OpOptions, ReadOptions,
     };
     use super::*;
+
+    fn lock_test<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
     /// The io_uring engine of an `AsyncIo` opened with `open_with`.
     fn uring_of(io: &AsyncIo) -> &Uring {
@@ -1381,7 +1301,8 @@ mod tests {
                 from,
                 part,
                 Box::new(move |done: IoDoneOwned<ArenaPart>| {
-                    lock!(&returned).push((done.buf.expect("memory back"), done.result.unwrap()));
+                    lock_test(&returned)
+                        .push((done.buf.expect("memory back"), done.result.unwrap()));
                     Box::new(RunnableFrame::new(1, Arc::new(|| {})))
                 }),
             )
@@ -1393,7 +1314,7 @@ mod tests {
             io.reap();
             io.pull(&mut |frame| drop(frame), &mut |_| false, u64::MAX);
         }
-        let returned = std::mem::take(&mut *lock!(&returned));
+        let returned = std::mem::take(&mut *lock_test(&returned));
         assert_eq!(returned.len(), 2);
         assert!(returned.iter().all(|(_, n)| *n == 4096));
         drop(returned);
@@ -1422,12 +1343,12 @@ mod tests {
                         io.read(fd, 4096 * i, buf(4096), then(i)).unwrap();
                     }
                     let deadline = Instant::now() + Duration::from_secs(10);
-                    while lock!(&results).len() < 64 {
+                    while lock_test(&results).len() < 64 {
                         assert!(Instant::now() < deadline, "the reads did not complete");
-                        let _one_poller = lock!(&poller);
+                        let _one_poller = lock_test(&poller);
                         io.reap();
                         io.pull(
-                            &mut |frame| lock!(&results).push(frame),
+                            &mut |frame| lock_test(&results).push(frame),
                             &mut |_| false,
                             u64::MAX,
                         );
@@ -1438,7 +1359,7 @@ mod tests {
         for thread in threads {
             thread.join().unwrap();
         }
-        let mut results: Vec<(u64, Box<Done>)> = std::mem::take(&mut *lock!(&results))
+        let mut results: Vec<(u64, Box<Done>)> = std::mem::take(&mut *lock_test(&results))
             .into_iter()
             .map(|f| {
                 (
@@ -1461,7 +1382,7 @@ mod tests {
             );
         }
         assert_eq!(
-            lock!(&uring_of(&io).rings).len(),
+            uring_of(&io).ring_count.load(Ordering::Acquire),
             8,
             "a ring per submitting thread"
         );
@@ -1940,7 +1861,7 @@ mod tests {
             libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
             0o644,
             Box::new(move |fd| {
-                *lock!(&slot) = Some(fd);
+                *lock_test(&slot) = Some(fd);
                 Box::new(Done {
                     header: FrameHeader::new(1),
                     done: None,
@@ -1950,7 +1871,7 @@ mod tests {
         )
         .unwrap();
         poll(&io, 1);
-        let fd = lock!(&opened).take().unwrap().unwrap();
+        let fd = lock_test(&opened).take().unwrap().unwrap();
         let settings = b"new settings, longer than the old".to_vec();
         io.write(
             fd.as_raw_fd(),
@@ -1973,7 +1894,7 @@ mod tests {
             &temp.0,
             &target.0,
             Box::new(move |result| {
-                *lock!(&slot) = Some(result);
+                *lock_test(&slot) = Some(result);
                 Box::new(Done {
                     header: FrameHeader::new(3),
                     done: None,
@@ -1983,7 +1904,7 @@ mod tests {
         )
         .unwrap();
         poll(&io, 1);
-        lock!(&renamed).take().unwrap().unwrap();
+        lock_test(&renamed).take().unwrap().unwrap();
         assert_eq!(std::fs::read(&target.0).unwrap(), settings);
         assert!(!temp.0.exists(), "the temporary file was renamed");
         use std::os::unix::fs::PermissionsExt;
@@ -2000,7 +1921,7 @@ mod tests {
         io.file_len(
             fd,
             Box::new(move |result| {
-                *lock!(&put) = Some(result);
+                *lock_test(&put) = Some(result);
                 Box::new(Done {
                     header: FrameHeader::new(1),
                     done: None,
@@ -2010,7 +1931,7 @@ mod tests {
         )
         .unwrap();
         poll(io, 1);
-        lock!(&slot).take().unwrap()
+        lock_test(&slot).take().unwrap()
     }
 
     fn file_len_gives_the_size_of_an_open_file_and_the_kernels_error_for_a_bad_descriptor(
@@ -2044,7 +1965,7 @@ mod tests {
             libc::O_RDONLY,
             0,
             Box::new(move |r| {
-                lock!(&a).push(r.unwrap_err().raw_os_error());
+                lock_test(&a).push(r.unwrap_err().raw_os_error());
                 Box::new(Done {
                     header: FrameHeader::new(1),
                     done: None,
@@ -2057,7 +1978,7 @@ mod tests {
             missing,
             &missing.with_extension("x"),
             Box::new(move |r| {
-                lock!(&b).push(r.unwrap_err().raw_os_error());
+                lock_test(&b).push(r.unwrap_err().raw_os_error());
                 Box::new(Done {
                     header: FrameHeader::new(2),
                     done: None,
@@ -2067,7 +1988,10 @@ mod tests {
         )
         .unwrap();
         poll(&io, 2);
-        assert_eq!(*lock!(&errors), [Some(libc::ENOENT), Some(libc::ENOENT)]);
+        assert_eq!(
+            *lock_test(&errors),
+            [Some(libc::ENOENT), Some(libc::ENOENT)]
+        );
         assert!(
             io.open_file(
                 std::path::Path::new("nul\0byte"),
@@ -2090,7 +2014,7 @@ mod tests {
         }
         impl LatticeReceiver for Recorder {
             fn push(&self, mut frame: Box<dyn Frame>) {
-                lock!(&self.0).push(frame.header().id_hash());
+                lock_test(&self.0).push(frame.header().id_hash());
                 // As a worker does: the reap frame reaps, and what it reaped is pushed within the demand.
                 frame.execute().unwrap();
                 frame.do_finally();
@@ -2105,11 +2029,11 @@ mod tests {
         io.clone().add_downstream(recorder.clone());
         io.read(file.as_raw_fd(), 0, buf(8), then(5)).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !lock!(&recorder.0).contains(&5) {
+        while !lock_test(&recorder.0).contains(&5) {
             assert!(Instant::now() < deadline);
             io.request(1);
         }
-        let pushed = lock!(&recorder.0).clone();
+        let pushed = lock_test(&recorder.0).clone();
         let key_id = io.key_id();
         assert_eq!(
             pushed.iter().filter(|id| **id == key_id).count(),
@@ -2162,7 +2086,7 @@ mod tests {
                 for thread in threads {
                     thread.join().unwrap();
                 }
-                let queue = ring.sq.try_lock().expect("every pusher has returned");
+                let queue = ring.sq.try_claim().expect("every pusher has returned");
                 assert!(
                     ring.incoming.is_empty()
                         && queue.backlog.is_empty()
@@ -4143,7 +4067,7 @@ mod tests {
         // The first operation makes the thread's ring; the stray completion is queued behind it.
         io.read(file.as_raw_fd(), 0, buf(16), then(1)).unwrap();
         let uring = uring_of(&io);
-        let ring = lock!(&uring.rings)[0].clone();
+        let ring = uring.rings[0].get().expect("first ring").clone();
         ring.offer(Item::One(opcode::Nop::new().build().user_data(0x5757)));
         ring.flush_waiting(&*uring.enter);
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -4362,7 +4286,7 @@ mod tests {
         io.read(file.as_raw_fd(), 0, buf(16), then(1)).unwrap();
         poll(&io, 1);
         let uring = uring_of(&io);
-        let ring = lock!(&uring.rings)[0].clone();
+        let ring = uring.rings[0].get().expect("first ring").clone();
         // The stray completion first, then an operation whose continuation reaps `other`.
         ring.offer(Item::One(opcode::Nop::new().build().user_data(0x5757)));
         ring.flush_waiting(&*uring.enter);
@@ -4384,9 +4308,9 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let queued = {
-                let _reaping = ring.cq.try_lock().expect("no reap is inside");
-                // SAFETY: the `cq` lock is held, so this is the only reader of the ring's completion queue; it
-                // takes nothing off.
+                let _reaping = ring.cq.try_enter().expect("no reap is inside");
+                // SAFETY: `ring.cq` is entered via `SourceCell`, so this is the only reader of the
+                // ring's completion queue; it takes nothing off.
                 unsafe { ring.uring.completion_shared() }.len()
             };
             if queued >= 2 {
@@ -4397,5 +4321,498 @@ mod tests {
         let reaped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| io.reap()));
         assert_eq!(ran.load(Ordering::Acquire), 1, "the nested reap ran");
         assert!(reaped.is_err(), "the stray completion failed the check");
+    }
+
+    /// Ring-table slot reservation never overshoots `MAX_RINGS`, never wastes a slot when
+    /// `io_uring_setup` fails, and `poll` cleanly skips any slot reserved but not yet initialized.
+    #[test]
+    fn ring_table_never_overshoots_max_rings_and_skips_uninitialized_slots() {
+        // 1. A failed `io_uring_setup` (entries = 0 -> EINVAL) must not increment `ring_count`.
+        let failing_uring = Uring {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            rings: (0..MAX_RINGS).map(|_| OnceLock::new()).collect(),
+            ring_count: AtomicUsize::new(0),
+            enter: Box::new(|submitter: &Submitter<'_>| submitter.submit()),
+            ring_entries: 0,
+            max_piece: MAX_PIECE,
+        };
+        assert!(
+            failing_uring.ring().is_err(),
+            "zero-entry io_uring_setup must fail"
+        );
+        assert_eq!(
+            failing_uring.ring_count.load(Ordering::Acquire),
+            0,
+            "failed ring setup must not consume a ring slot"
+        );
+
+        // 2. `poll` skips reserved slots whose `OnceLock` is not yet published.
+        let engine = Uring::with(
+            Box::new(|submitter: &Submitter<'_>| submitter.submit()),
+            MAX_PIECE,
+        )
+        .unwrap();
+        engine.ring_count.store(MAX_RINGS - 1, Ordering::Release);
+        engine.poll(&mut || true, &mut |_| true);
+
+        // 3. Eight threads racing for the single remaining slot at `MAX_RINGS - 1`:
+        // exactly one wins, the other seven are refused, and `ring_count` stays at `MAX_RINGS`.
+        const RACERS: usize = 8;
+        let ready = AtomicUsize::new(0);
+        let abort = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        struct AbortOnDrop<'a>(&'a AtomicBool);
+        impl Drop for AbortOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let results: Vec<bool> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..RACERS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut guard = Some(AbortOnDrop(&abort));
+                        ready.fetch_add(1, Ordering::AcqRel);
+                        while ready.load(Ordering::Acquire) < RACERS {
+                            assert!(!abort.load(Ordering::Acquire), "racer aborted");
+                            assert!(Instant::now() < deadline, "racers did not reach start gate");
+                            std::thread::yield_now();
+                        }
+                        let ok = engine.ring().is_ok();
+                        if let Some(g) = guard.take() {
+                            std::mem::forget(g);
+                        }
+                        ok
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        let winners = results.iter().filter(|&&ok| ok).count();
+        assert_eq!(winners, 1, "exactly one thread wins the last ring slot");
+        assert_eq!(
+            engine.ring_count.load(Ordering::Acquire),
+            MAX_RINGS,
+            "ring_count never overshoots MAX_RINGS"
+        );
+        assert!(
+            engine.rings[MAX_RINGS - 1].get().is_some(),
+            "winning ring installed at MAX_RINGS - 1"
+        );
+    }
+
+    /// Canceling and expiring hundreds of backlogged operations completes every one once without
+    /// touching the kernel for unsubmitted entries, while in-kernel operations stay undisturbed.
+    #[test]
+    fn large_backlog_cancels_and_limit_expiries_complete_once_each() {
+        let io = AsyncIo::open_sized(
+            Box::new(|submitter: &Submitter<'_>| submitter.submit()),
+            MAX_PIECE,
+            4,
+        )
+        .unwrap();
+        // `ring_entries = 4` gives CQ capacity 8 with reserve 1, so 7 operations fill the kernel
+        // and all subsequent operations sit in `Backlog`.
+        const IN_KERNEL: usize = 7;
+        const BACKLOG_CANCELS: usize = 500;
+        const BACKLOG_LIMITS: usize = 500;
+
+        let kernel_pairs: Vec<_> = (0..IN_KERNEL)
+            .map(|_| std::os::unix::net::UnixStream::pair().unwrap())
+            .collect();
+        let (wait_ours, _wait_theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+
+        let kernel_ids: Vec<OpId> = kernel_pairs
+            .iter()
+            .enumerate()
+            .map(|(i, (ours, _))| {
+                io.recv_with(
+                    ours.as_raw_fd(),
+                    buf(16),
+                    OpOptions::default(),
+                    then(i as u64),
+                )
+                .unwrap()
+            })
+            .collect();
+
+        // Interleave backlogged silent receives (to cancel) and expired limited receives.
+        let mut cancel_ids = Vec::with_capacity(BACKLOG_CANCELS);
+        for i in 0..BACKLOG_CANCELS {
+            let cancel_tag = (IN_KERNEL + i) as u64;
+            let limit_tag = (IN_KERNEL + BACKLOG_CANCELS + i) as u64;
+            cancel_ids.push(
+                io.recv_with(
+                    wait_ours.as_raw_fd(),
+                    buf(16),
+                    OpOptions::default(),
+                    then(cancel_tag),
+                )
+                .unwrap(),
+            );
+            io.recv_with(
+                wait_ours.as_raw_fd(),
+                buf(16),
+                OpOptions {
+                    limit: Some(Duration::ZERO),
+                },
+                then(limit_tag),
+            )
+            .unwrap();
+        }
+
+        // Cancel every non-limited backlogged operation: resolved directly in `Backlog`.
+        for id in cancel_ids {
+            io.cancel(id);
+        }
+
+        let backlog_done = poll(&io, BACKLOG_CANCELS + BACKLOG_LIMITS);
+        let mut seen = std::collections::HashSet::with_capacity(backlog_done.len());
+        for (tag, frame) in backlog_done {
+            assert!(seen.insert(tag), "duplicate completion for tag {tag}");
+            let err = frame.done.unwrap().result.unwrap_err();
+            if (tag as usize) < IN_KERNEL + BACKLOG_CANCELS {
+                assert!(
+                    Cancelled::is(&err),
+                    "tag {tag}: expected Cancelled, got {err:?}"
+                );
+            } else {
+                assert!(
+                    LimitPassed::is(&err),
+                    "tag {tag}: expected LimitPassed, got {err:?}"
+                );
+            }
+        }
+        assert_eq!(seen.len(), BACKLOG_CANCELS + BACKLOG_LIMITS);
+        assert_eq!(
+            io.pending(),
+            IN_KERNEL,
+            "the 7 in-kernel operations remain pending"
+        );
+
+        for id in kernel_ids {
+            io.cancel(id);
+        }
+        let kernel_done = poll(&io, IN_KERNEL);
+        for (tag, frame) in kernel_done {
+            assert!(seen.insert(tag), "duplicate completion for tag {tag}");
+            assert!(Cancelled::is(&frame.done.unwrap().result.unwrap_err()));
+        }
+        assert_eq!(io.pending(), 0);
+    }
+
+    /// Multi-threaded submissions (multi-piece reads, silent receives, multi-piece sends, and
+    /// zero-limit receives), concurrent cancellations (including duplicate cancels), and a
+    /// concurrent reaper race on small rings so backlog, short-piece resubmission, cancel handoff,
+    /// and limit expiry all overlap. Every operation completes exactly once with a valid outcome.
+    #[test]
+    fn concurrent_multi_thread_submit_cancel_short_piece_and_limits_race_reap() {
+        struct StopOnDrop<'a>(&'a AtomicBool);
+        impl Drop for StopOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        const PIECE: usize = 512;
+        const READ_LEN: usize = 4 * PIECE;
+        const SEND_LEN: usize = 4 * PIECE;
+        const READ_THREADS: usize = 2;
+        const READS_PER_THREAD: usize = 32;
+        const SOCK_THREADS: usize = 2;
+        const CANCELS_PER_THREAD: usize = 16;
+        const SENDS_PER_THREAD: usize = 16;
+        const LIMITS_PER_THREAD: usize = 16;
+
+        const TOTAL_READS: usize = READ_THREADS * READS_PER_THREAD;
+        const TOTAL_CANCELS: usize = SOCK_THREADS * CANCELS_PER_THREAD;
+        const TOTAL_SENDS: usize = SOCK_THREADS * SENDS_PER_THREAD;
+        const TOTAL_LIMITS: usize = SOCK_THREADS * LIMITS_PER_THREAD;
+        const TOTAL_OPS: usize = TOTAL_READS + TOTAL_CANCELS + TOTAL_SENDS + TOTAL_LIMITS;
+
+        // Tag ranges identify each operation's exact class and expected outcome.
+        const CANCEL_TAG_BASE: u64 = TOTAL_READS as u64;
+        const SEND_TAG_BASE: u64 = CANCEL_TAG_BASE + TOTAL_CANCELS as u64;
+        const LIMIT_TAG_BASE: u64 = SEND_TAG_BASE + TOTAL_SENDS as u64;
+
+        let file_data = content(TOTAL_READS * READ_LEN, 42);
+        let (_guard, file) = temp_file("concurrent-race", &file_data);
+        let file_fd = file.as_raw_fd();
+
+        // Small rings (`ring_entries = 8` -> CQ capacity 16) with `max_piece = 512` force
+        // backlogging, short-piece resubmissions, cancels, and limit expiries to overlap.
+        let io = AsyncIo::open_sized(
+            Box::new(|submitter: &Submitter<'_>| submitter.submit()),
+            PIECE,
+            8,
+        )
+        .unwrap();
+
+        let silent_pairs: Vec<_> = (0..SOCK_THREADS)
+            .map(|_| std::os::unix::net::UnixStream::pair().unwrap())
+            .collect();
+        // Dedicated socket pairs for multi-piece sends whose peers stay silent after filling.
+        let send_pairs: Vec<_> = (0..TOTAL_SENDS)
+            .map(|_| socket_pair(PIECE as i32))
+            .collect();
+
+        let cancel_q: MpscQueue<OpId> = MpscQueue::with_pool(64, 2);
+        let cancel_tx = cancel_q.producer();
+        let mut cancel_rx = cancel_q.consumer();
+
+        const WORKERS: usize = READ_THREADS + SOCK_THREADS + 2; // +1 canceller, +1 reaper
+        let ready = AtomicUsize::new(0);
+        let done_reaping = AtomicBool::new(false);
+        let abort = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(30);
+
+        let wait_start = || {
+            ready.fetch_add(1, Ordering::AcqRel);
+            while ready.load(Ordering::Acquire) < WORKERS {
+                assert!(!abort.load(Ordering::Acquire), "a peer thread aborted");
+                assert!(
+                    Instant::now() < deadline,
+                    "threads did not reach start gate"
+                );
+                std::thread::yield_now();
+            }
+        };
+
+        let completed: Vec<(u64, Box<Done>)> = std::thread::scope(|scope| {
+            // Two threads submitting multi-piece file reads on their own rings.
+            let read_handles: Vec<_> = (0..READ_THREADS)
+                .map(|t| {
+                    let io = &io;
+                    let wait_start = &wait_start;
+                    let done_reaping = &done_reaping;
+                    let abort = &abort;
+                    scope.spawn(move || {
+                        let mut abort_guard = Some(StopOnDrop(abort));
+                        wait_start();
+                        for i in 0..READS_PER_THREAD {
+                            let idx = t * READS_PER_THREAD + i;
+                            io.read(
+                                file_fd,
+                                (idx * READ_LEN) as u64,
+                                buf(READ_LEN),
+                                then(idx as u64),
+                            )
+                            .unwrap();
+                        }
+                        // Stay alive until all operations are reaped (io_uring cancels on exit).
+                        while !done_reaping.load(Ordering::Acquire) {
+                            assert!(!abort.load(Ordering::Acquire), "peer aborted while waiting");
+                            assert!(Instant::now() < deadline, "reaper did not finish in time");
+                            std::thread::yield_now();
+                        }
+                        if let Some(g) = abort_guard.take() {
+                            std::mem::forget(g);
+                        }
+                    })
+                })
+                .collect();
+
+            // Two threads submitting silent receives, multi-piece sends, and expired-limit recvs.
+            let sock_handles: Vec<_> = (0..SOCK_THREADS)
+                .map(|t| {
+                    let io = &io;
+                    let wait_start = &wait_start;
+                    let done_reaping = &done_reaping;
+                    let abort = &abort;
+                    let cancel_tx = cancel_tx.clone();
+                    let silent_fd = silent_pairs[t].0.as_raw_fd();
+                    let send_slice = &send_pairs[t * SENDS_PER_THREAD..(t + 1) * SENDS_PER_THREAD];
+                    scope.spawn(move || {
+                        let mut abort_guard = Some(StopOnDrop(abort));
+                        wait_start();
+                        for (i, (send_sock, _)) in
+                            send_slice.iter().enumerate().take(CANCELS_PER_THREAD)
+                        {
+                            let cancel_tag = CANCEL_TAG_BASE + (t * CANCELS_PER_THREAD + i) as u64;
+                            let id = io
+                                .recv_with(
+                                    silent_fd,
+                                    buf(32),
+                                    OpOptions::default(),
+                                    then(cancel_tag),
+                                )
+                                .unwrap();
+                            let _ = cancel_tx.offer(id);
+
+                            let send_tag = SEND_TAG_BASE + (t * SENDS_PER_THREAD + i) as u64;
+                            let send_fd = send_sock.as_raw_fd();
+                            let send_id = io
+                                .send_with(
+                                    send_fd,
+                                    IoBuf {
+                                        bytes: vec![0xA5; SEND_LEN],
+                                        filled: SEND_LEN,
+                                    },
+                                    OpOptions::default(),
+                                    then(send_tag),
+                                )
+                                .unwrap();
+                            let _ = cancel_tx.offer(send_id);
+
+                            let limit_tag = LIMIT_TAG_BASE + (t * LIMITS_PER_THREAD + i) as u64;
+                            io.recv_with(
+                                silent_fd,
+                                buf(32),
+                                OpOptions {
+                                    limit: Some(Duration::ZERO),
+                                },
+                                then(limit_tag),
+                            )
+                            .unwrap();
+                        }
+                        while !done_reaping.load(Ordering::Acquire) {
+                            assert!(!abort.load(Ordering::Acquire), "peer aborted while waiting");
+                            assert!(Instant::now() < deadline, "reaper did not finish in time");
+                            std::thread::yield_now();
+                        }
+                        if let Some(g) = abort_guard.take() {
+                            std::mem::forget(g);
+                        }
+                    })
+                })
+                .collect();
+
+            // Dedicated canceller thread racing submitters and the reaper.
+            let canceller = {
+                let io = &io;
+                let wait_start = &wait_start;
+                let done_reaping = &done_reaping;
+                let abort = &abort;
+                scope.spawn(move || {
+                    let mut abort_guard = Some(StopOnDrop(abort));
+                    let mut seen_cancels = 0usize;
+                    wait_start();
+                    while !done_reaping.load(Ordering::Acquire) {
+                        assert!(!abort.load(Ordering::Acquire), "peer aborted");
+                        assert!(Instant::now() < deadline, "canceller timed out");
+                        if let Some(id) = cancel_rx.poll() {
+                            io.cancel(id);
+                            if seen_cancels.is_multiple_of(3) {
+                                // Exercise idempotent duplicate cancellation racing completion.
+                                io.cancel(id);
+                            }
+                            seen_cancels += 1;
+                        } else {
+                            std::thread::yield_now();
+                        }
+                    }
+                    if let Some(g) = abort_guard.take() {
+                        std::mem::forget(g);
+                    }
+                })
+            };
+
+            // Dedicated reaper thread running concurrently with all submitters and the canceller.
+            let reaper = {
+                let io = &io;
+                let wait_start = &wait_start;
+                let done_reaping = &done_reaping;
+                let abort = &abort;
+                scope.spawn(move || {
+                    let _done = StopOnDrop(done_reaping);
+                    let mut abort_guard = Some(StopOnDrop(abort));
+                    let mut out = Vec::with_capacity(TOTAL_OPS);
+                    wait_start();
+                    while out.len() < TOTAL_OPS {
+                        assert!(!abort.load(Ordering::Acquire), "peer aborted during reap");
+                        assert!(
+                            Instant::now() < deadline,
+                            "reaped only {} of {TOTAL_OPS} operations before deadline",
+                            out.len()
+                        );
+                        io.reap();
+                        io.pull(
+                            &mut |frame| {
+                                let tag = frame.header().id_hash();
+                                let done = (frame as Box<dyn std::any::Any>)
+                                    .downcast::<Done>()
+                                    .expect("a Done frame");
+                                out.push((tag, done));
+                            },
+                            &mut |_| false,
+                            u64::MAX,
+                        );
+                    }
+                    if let Some(g) = abort_guard.take() {
+                        std::mem::forget(g);
+                    }
+                    out
+                })
+            };
+
+            let out = reaper.join().unwrap();
+            for h in read_handles {
+                h.join().unwrap();
+            }
+            for h in sock_handles {
+                h.join().unwrap();
+            }
+            canceller.join().unwrap();
+            out
+        });
+
+        assert_eq!(completed.len(), TOTAL_OPS);
+        let mut seen = std::collections::HashSet::with_capacity(TOTAL_OPS);
+        for (tag, frame) in completed {
+            assert!(seen.insert(tag), "duplicate completion for tag {tag}");
+            let done = frame.done.unwrap();
+            if tag < CANCEL_TAG_BASE {
+                let idx = tag as usize;
+                assert_eq!(done.result.unwrap(), READ_LEN);
+                assert_eq!(
+                    done.buf.bytes,
+                    file_data[idx * READ_LEN..(idx + 1) * READ_LEN],
+                    "read {idx} bytes corrupted"
+                );
+            } else if tag < SEND_TAG_BASE {
+                let err = done.result.unwrap_err();
+                assert!(
+                    Cancelled::is(&err),
+                    "silent recv {tag} expected Cancelled, got {err:?}"
+                );
+            } else if tag < LIMIT_TAG_BASE {
+                assert_eq!(done.buf.bytes.len(), SEND_LEN);
+                match done.result {
+                    Ok(n) => assert_eq!(n, SEND_LEN),
+                    Err(err) => assert!(
+                        Cancelled::is(&err),
+                        "send {tag} expected Ok or Cancelled, got {err:?}"
+                    ),
+                }
+            } else {
+                let err = done.result.unwrap_err();
+                assert!(
+                    LimitPassed::is(&err),
+                    "limited recv {tag} expected LimitPassed, got {err:?}"
+                );
+            }
+        }
+        assert_eq!(seen.len(), TOTAL_OPS);
+        assert_eq!(io.pending(), 0);
+        let uring = uring_of(&io);
+        let ring_count = uring.ring_count.load(Ordering::Acquire);
+        assert_eq!(ring_count, READ_THREADS + SOCK_THREADS);
+        // Drain any trailing `IGNORED` CQEs (from `AsyncCancel` or `LinkTimeout` entries whose
+        // target operation completed first) and verify no extra operation frames are ever emitted.
+        for slot in &uring.rings[..ring_count] {
+            let ring = slot.get().expect("initialized ring");
+            while ring.in_kernel.load(Ordering::Acquire) > 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "trailing kernel entry never completed: in_kernel={}",
+                    ring.in_kernel.load(Ordering::Acquire)
+                );
+                uring.poll(&mut || true, &mut |_| {
+                    panic!("unexpected extra frame while draining trailing IGNORED completions")
+                });
+            }
+        }
     }
 }
