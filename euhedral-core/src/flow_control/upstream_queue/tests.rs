@@ -2033,7 +2033,10 @@ fn lazy_service_drops_completed_handles_without_full_queue_scans() {
     // Complete fewer than half the handles so productive_handle_count does not sweep eagerly.
     for handle in &handles[..completed_count] {
         handle.complete(&fixture.count);
-        let _ = fixture.queue.productive_handle_count();
+        assert_eq!(
+            fixture.queue.productive_handle_count(),
+            (total - completed_count) as u64
+        );
     }
     let checks_before_service: u64 = handles.iter().map(|handle| handle.complete_checks()).sum();
     assert!(
@@ -2060,4 +2063,38 @@ fn lazy_service_drops_completed_handles_without_full_queue_scans() {
             "every live handle must be serviced"
         );
     }
+}
+
+#[test]
+fn unswept_completed_unproductive_handle_does_not_mask_live_productive_handles() {
+    let mut fixture = Fixture::new();
+    let completed_unproductive = fixture.add_test();
+    completed_unproductive.set_pull_result(Some(0));
+    let live_unproductive = fixture.add_test();
+    live_unproductive.set_pull_result(Some(0));
+    let live_productive = fixture.add_test();
+    fixture.queue.pull_bucket_target = NonZeroU64::new(1).unwrap();
+
+    // Pull all three handles: `live_unproductive` displaces `completed_unproductive` from
+    // `pending_request`, leaving `completed_unproductive` in `handles`.
+    assert_eq!(fixture.pull(3), 1);
+    assert_eq!(fixture.queue.productive_handle_count(), 1);
+    assert_eq!(fixture.queue.nonproductive_count, 2);
+
+    completed_unproductive.complete(&fixture.count);
+
+    // With 2 live handles and 1 dead handle in `handles`, surplus (1) < cached_up_count (2), so
+    // `remove_completed_handles` skips sweeping; `productive_handle_count` must still report the
+    // live productive handle rather than under-counting to 0.
+    assert_eq!(fixture.queue.productive_handle_count(), 1);
+    assert_eq!(fixture.queue.true_upstream_count(), 2);
+    assert_eq!(fixture.held(), 3);
+
+    // Lazy eviction during service drops the completed handle and reconciles `nonproductive_count`.
+    assert_eq!(fixture.pull(2), 1);
+    assert_eq!(fixture.held(), 2);
+    assert_eq!(fixture.queue.nonproductive_count, 1);
+    assert_eq!(fixture.queue.productive_handle_count(), 1);
+    assert_eq!(live_productive.attempts(), 2);
+    assert_eq!(live_unproductive.attempts(), 2);
 }

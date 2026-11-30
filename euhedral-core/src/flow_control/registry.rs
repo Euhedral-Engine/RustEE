@@ -633,13 +633,13 @@ mod tests {
             })
             .collect();
 
-        let mut transient_checks = 0u64;
+        let mut transient = Vec::with_capacity(churn_count);
         for index in 0..churn_count {
             let handle = Handle::new((live_count + index) as u64);
             registry.add_handle(handle.clone());
             handle.complete.store(true, Ordering::Relaxed);
             registry.remove_handle();
-            transient_checks += handle.complete_checks.load(Ordering::Relaxed);
+            transient.push(handle);
         }
 
         let max_expected_len = (live_count * 2).max(MIN_COMPACT_HANDLES) + 1;
@@ -653,6 +653,14 @@ mod tests {
             .iter()
             .map(|handle| handle.complete_checks.load(Ordering::Relaxed))
             .sum();
+        let transient_checks: u64 = transient
+            .iter()
+            .map(|handle| handle.complete_checks.load(Ordering::Relaxed))
+            .sum();
+        assert!(
+            transient_checks >= (churn_count - max_expected_len) as u64,
+            "expected compacted transient handles to be checked, got {transient_checks}"
+        );
         let total_checks = live_checks + transient_checks;
         assert!(
             total_checks <= ((live_count + churn_count) * 4) as u64,

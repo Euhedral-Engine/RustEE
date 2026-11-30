@@ -17,14 +17,14 @@ semantics and the tests that pin it.
 **How to use.** No public API changes. Existing callers inherit the reduced complexity automatically, with zero added locks and no new hot-path allocations.
 
 **Semantics.**
-- `UpstreamQueue`: completed handles are dropped in `O(1)` when encountered in `service` or when held in `pending_request`; bulk queue sweeps run only when `surplus >= cached_up_count` (or `cached_up_count == 0`), keeping total scan work linear across bulk completions and bounding retained entries to at most twice the live count.
+- `UpstreamQueue`: completed handles are dropped in `O(1)` when encountered in `service` or when held in `pending_request`; bulk queue sweeps run only when `surplus >= cached_up_count` (or `cached_up_count == 0`), keeping total scan work linear across bulk completions and bounding retained entries to at most twice the live count. `productive_handle_count()` computes `cached_up_count.min(retained.saturating_sub(nonproductive_count))` so unswept completed unproductive handles cancel against retained entries instead of masking live productive handles, while any unswept completed productive handle biases upward transiently until `service` drops it in `O(1)`.
 - `UpstreamRegistry`: total completion checks across `H` attaches or churn cycles stay linear in `H`, dead handles in `State::handles` remain bounded by `max(2 * live, 64)`, and newly registered workers still receive only live handles.
 - `Table::unique_handles`: yields each distinct active downstream once in ascending first-occurrence id order.
 - `MetricsRegistry`: registering the same source address replaces its entry in place rather than duplicating it, `remove` deletes by thin data pointer in `O(1)`, dead weak entries are pruned during amortized `register` compaction and `snapshot`, and `snapshot` emits meters in registration order.
 - `normalize` and `CpuSet::is_subset`: produce identical `Topology` and `CpuCacheLayout` values (including multi-socket filtering, inactive-sharer intersection, invalid line-size normalization, and ambiguous-domain fallbacks) with zero allocation in `CpuSet::is_subset`.
 
 **Tests.**
-- `euhedral-core` (`flow_control::upstream_queue::tests`): `bulk_completions_reconcile_in_linear_scans`, `service_reclaims_completed_handles_when_none_remain_live`, `lazy_service_drops_completed_handles_without_full_queue_scans` (all three fail on the previous implementation).
+- `euhedral-core` (`flow_control::upstream_queue::tests`): `bulk_completions_reconcile_in_linear_scans`, `service_reclaims_completed_handles_when_none_remain_live`, `lazy_service_drops_completed_handles_without_full_queue_scans`, `unswept_completed_unproductive_handle_does_not_mask_live_productive_handles` (all four fail on the previous implementation).
 - `euhedral-core` (`flow_control::registry::tests`): `adding_many_live_handles_scans_linearly`, `churning_completed_handles_stays_bounded_and_linear` (both fail on the previous implementation).
 - `euhedral-core` (`flow_control::vertex::tests`): `unique_handles_preserves_order_and_deduplicates_across_many_downstreams`.
 - `euhedral-core` (`metrics::tests`): `duplicate_registration_deduplicates_and_snapshot_preserves_order` (fails on the previous implementation), `registering_removing_and_dropping_many_sources_stays_bounded_and_exact`.
