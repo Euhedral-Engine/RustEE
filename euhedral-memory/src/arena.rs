@@ -133,6 +133,14 @@ impl SlotLease {
     pub fn address(&self) -> u64 {
         self.arena.address(self.index)
     }
+
+    pub fn slot_bytes(&self) -> u64 {
+        self.arena.slot_bytes()
+    }
+
+    pub fn arena(&self) -> &Arc<SlotArena> {
+        &self.arena
+    }
 }
 
 impl Drop for SlotLease {

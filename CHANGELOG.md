@@ -73,6 +73,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2026-11-30 | memory | `api` | Additive | Add optional io feature with HostSlotLease and HostAllocation implementing IoMemory | [Entry](docs/changelog/2026-11.md#host-backed-pinned-io-loans-euhedral-memory-2026-11-30) |
 | 2026-11-30 | memory, gpu | `api` | Additive | Add FakePinnedHost backend under euhedral-memory fake feature and FakeGpu::free_sized | [Entry](docs/changelog/2026-11.md#fake-pinned-host-backend-and-sized-device-free-euhedral-memory-euhedral-gpu-2026-11-30) |
 | 2026-11-30 | graph | `api` | Additive | Add StepClock support and lock-free TimerHandle cancellation to Completions | [Entry](docs/changelog/2026-11.md#stepped-test-clock-and-lock-free-timer-cancellation-on-completions-euhedral-graph-2026-11-30) |
 | 2026-11-30 | docs, ci, gpu | `docs` | None | Split CHANGELOG.md into monthly index, add CI validator, and update ChunkPool README | [Entry](docs/changelog/2026-11.md#compact-changelogmd-index-monthly-archives-ci-check-and-chunkpool-readme-fix-docs-ci-euhedral-gpu-2026-11-30) |

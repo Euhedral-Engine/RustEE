@@ -1,5 +1,5 @@
 {
-  "checksum": "01277672f19abf9578f04ad6428869bc659da2442f142a3fd108512bddf32256",
+  "checksum": "19c72a49b3a6afbbc390d6773fecd9ff68e4d08cef4378166914cb2a0c257bc6",
   "conditions": {
     "cfg(any(target_os = \"linux\", target_os = \"android\"))": [
       "x86_64-unknown-linux-gnu"
@@ -476,7 +476,8 @@
       "common_attrs": {
         "crate_features": [
           "default",
-          "fake"
+          "fake",
+          "io"
         ],
         "deps_dev": {
           "common": [
