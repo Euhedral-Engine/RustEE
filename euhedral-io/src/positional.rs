@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 
 use euhedral_core::frames::Frame;
 use euhedral_core::generics::SourceCell;
+use euhedral_data_structures::collections::{IndexedHeap, ListHead, ListLink, Slab};
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 
 use super::uring::{c_path, open_flags, socket_address};
@@ -299,21 +300,6 @@ enum OpState {
     Backoff,
 }
 
-/// Intrusive doubly-linked list links stored on each live `Op`.
-#[derive(Clone, Copy, Default)]
-struct Link {
-    prev: Option<usize>,
-    next: Option<usize>,
-}
-
-/// Intrusive doubly-linked list head indexing into [`OpSlab`].
-#[derive(Clone, Copy, Default)]
-struct ListHead {
-    head: Option<usize>,
-    tail: Option<usize>,
-    len: usize,
-}
-
 /// Per-descriptor readiness state and waiting operations.
 struct FdEntry {
     readers: ListHead,
@@ -330,8 +316,8 @@ struct FdEntry {
 impl FdEntry {
     fn new(generation: u32) -> Self {
         Self {
-            readers: ListHead::default(),
-            writers: ListHead::default(),
+            readers: ListHead::new(),
+            writers: ListHead::new(),
             generation,
             registered: 0,
             dirty: false,
@@ -354,10 +340,10 @@ impl FdEntry {
 
     fn desired_mask(&self) -> u32 {
         let mut mask = 0;
-        if self.readers.len > 0 {
+        if !self.readers.is_empty() {
             mask |= MASK_IN;
         }
-        if self.writers.len > 0 {
+        if !self.writers.is_empty() {
             mask |= MASK_OUT;
         }
         mask
@@ -366,40 +352,29 @@ impl FdEntry {
 
 /// Dense slab of live operations with `O(1)` token lookup and intrusive list helpers.
 struct OpSlab {
-    slots: Vec<Option<Op>>,
-    free: Vec<usize>,
+    slots: Slab<Op>,
     by_token: HashMap<u64, usize>,
 }
 
 impl OpSlab {
     fn new() -> Self {
         Self {
-            slots: Vec::new(),
-            free: Vec::new(),
+            slots: Slab::new(),
             by_token: HashMap::new(),
         }
     }
 
     fn insert(&mut self, op: Op) -> usize {
         let token = op.token;
-        let slot = if let Some(slot) = self.free.pop() {
-            debug_assert!(self.slots[slot].is_none());
-            self.slots[slot] = Some(op);
-            slot
-        } else {
-            let slot = self.slots.len();
-            self.slots.push(Some(op));
-            slot
-        };
+        let slot = self.slots.insert(op);
         self.by_token.insert(token, slot);
         slot
     }
 
     fn remove(&mut self, slot: usize) -> Op {
-        let op = self.slots[slot].take().expect("removing an occupied slot");
-        debug_assert!(op.link.prev.is_none() && op.link.next.is_none());
+        let op = self.slots.remove(slot).expect("removing an occupied slot");
+        debug_assert!(!op.link.is_linked());
         self.by_token.remove(&op.token);
-        self.free.push(slot);
         op
     }
 
@@ -408,162 +383,35 @@ impl OpSlab {
     }
 
     fn get(&self, slot: usize) -> &Op {
-        self.slots[slot].as_ref().expect("occupied operation slot")
+        self.slots.get(slot).expect("occupied operation slot")
     }
 
     fn get_mut(&mut self, slot: usize) -> &mut Op {
-        self.slots[slot].as_mut().expect("occupied operation slot")
+        self.slots.get_mut(slot).expect("occupied operation slot")
     }
 
     fn push_back(&mut self, list: &mut ListHead, slot: usize) {
-        let old_tail = list.tail;
-        let op = self.get_mut(slot);
-        debug_assert!(op.link.prev.is_none() && op.link.next.is_none());
-        op.link = Link {
-            prev: old_tail,
-            next: None,
-        };
-        if let Some(tail) = old_tail {
-            self.get_mut(tail).link.next = Some(slot);
-        } else {
-            list.head = Some(slot);
-        }
-        list.tail = Some(slot);
-        list.len += 1;
+        let pushed = list.push_back(&mut self.slots, slot, |op| &mut op.link);
+        debug_assert!(pushed, "pushing an unlinked occupied slot");
     }
 
     fn push_front(&mut self, list: &mut ListHead, slot: usize) {
-        let old_head = list.head;
-        let op = self.get_mut(slot);
-        debug_assert!(op.link.prev.is_none() && op.link.next.is_none());
-        op.link = Link {
-            prev: None,
-            next: old_head,
-        };
-        if let Some(head) = old_head {
-            self.get_mut(head).link.prev = Some(slot);
-        } else {
-            list.tail = Some(slot);
-        }
-        list.head = Some(slot);
-        list.len += 1;
+        let pushed = list.push_front(&mut self.slots, slot, |op| &mut op.link);
+        debug_assert!(pushed, "pushing an unlinked occupied slot");
     }
 
     fn pop_front(&mut self, list: &mut ListHead) -> Option<usize> {
-        let slot = list.head?;
-        self.unlink(list, slot);
-        Some(slot)
+        list.pop_front(&mut self.slots, |op| &mut op.link)
     }
 
     fn unlink(&mut self, list: &mut ListHead, slot: usize) {
-        let link = self.get(slot).link;
-        self.get_mut(slot).link = Link::default();
-        if let Some(prev) = link.prev {
-            self.get_mut(prev).link.next = link.next;
-        } else {
-            debug_assert_eq!(list.head, Some(slot));
-            list.head = link.next;
-        }
-        if let Some(next) = link.next {
-            self.get_mut(next).link.prev = link.prev;
-        } else {
-            debug_assert_eq!(list.tail, Some(slot));
-            list.tail = link.prev;
-        }
-        list.len -= 1;
+        let unlinked = list.unlink(&mut self.slots, slot, |op| &mut op.link);
+        debug_assert!(unlinked, "unlinking a slot belonging to the list");
     }
 
     fn move_to_back(&mut self, list: &mut ListHead, slot: usize) {
-        if list.tail == Some(slot) {
-            return;
-        }
-        self.unlink(list, slot);
-        self.push_back(list, slot);
-    }
-}
-
-/// Indexed min-heap keyed by `K` storing `(key, slot)` pairs with `O(1)` peek, `O(log n)` insert/remove,
-/// zero tombstones, and no steady-state allocations once capacity is established.
-struct MinHeap<K: Ord + Copy> {
-    entries: Vec<(K, usize)>,
-}
-
-impl<K: Ord + Copy> MinHeap<K> {
-    fn new() -> Self {
-        Self {
-            entries: Vec::new(),
-        }
-    }
-
-    fn peek(&self) -> Option<(K, usize)> {
-        self.entries.first().copied()
-    }
-
-    fn push(&mut self, key: K, slot: usize, mut set_pos: impl FnMut(usize, Option<usize>)) {
-        let idx = self.entries.len();
-        self.entries.push((key, slot));
-        set_pos(slot, Some(idx));
-        self.sift_up(idx, &mut set_pos);
-    }
-
-    fn pop(&mut self, set_pos: impl FnMut(usize, Option<usize>)) -> Option<(K, usize)> {
-        if self.entries.is_empty() {
-            return None;
-        }
-        Some(self.remove(0, set_pos))
-    }
-
-    fn remove(&mut self, idx: usize, mut set_pos: impl FnMut(usize, Option<usize>)) -> (K, usize) {
-        let removed = self.entries.swap_remove(idx);
-        set_pos(removed.1, None);
-        if idx < self.entries.len() {
-            let moved_slot = self.entries[idx].1;
-            set_pos(moved_slot, Some(idx));
-            let after_up = self.sift_up(idx, &mut set_pos);
-            if after_up == idx {
-                self.sift_down(idx, &mut set_pos);
-            }
-        }
-        removed
-    }
-
-    fn sift_up(&mut self, mut idx: usize, set_pos: &mut impl FnMut(usize, Option<usize>)) -> usize {
-        while idx > 0 {
-            let parent = (idx - 1) / 2;
-            if self.entries[idx].0 < self.entries[parent].0 {
-                self.entries.swap(idx, parent);
-                set_pos(self.entries[idx].1, Some(idx));
-                set_pos(self.entries[parent].1, Some(parent));
-                idx = parent;
-            } else {
-                break;
-            }
-        }
-        idx
-    }
-
-    fn sift_down(&mut self, mut idx: usize, set_pos: &mut impl FnMut(usize, Option<usize>)) {
-        let len = self.entries.len();
-        loop {
-            let left = idx * 2 + 1;
-            if left >= len {
-                break;
-            }
-            let right = left + 1;
-            let smallest = if right < len && self.entries[right].0 < self.entries[left].0 {
-                right
-            } else {
-                left
-            };
-            if self.entries[smallest].0 < self.entries[idx].0 {
-                self.entries.swap(idx, smallest);
-                set_pos(self.entries[idx].1, Some(idx));
-                set_pos(self.entries[smallest].1, Some(smallest));
-                idx = smallest;
-            } else {
-                break;
-            }
-        }
+        let moved = list.move_to_back(&mut self.slots, slot, |op| &mut op.link);
+        debug_assert!(moved, "moving a slot belonging to the list");
     }
 }
 
@@ -580,9 +428,9 @@ struct State {
     /// Descriptors whose desired epoll mask changed and need `epoll_ctl` before the next wait.
     dirty_fds: Vec<RawFd>,
     /// Earliest-deadline heap for live operations with `limit: Some(_)`.
-    deadlines: MinHeap<Instant>,
+    deadlines: IndexedHeap<Instant>,
     /// Next-retry visit heap for `Open` operations that are backing off.
-    backoffs: MinHeap<u64>,
+    backoffs: IndexedHeap<u64>,
     /// Reusable buffer of waiting operation slots used only when `epoll_wait(2)` returns an error.
     ready_slots: Vec<usize>,
     /// Monotonic generation assigned to each new `FdEntry` registration (never 0).
@@ -600,11 +448,11 @@ impl State {
             incoming,
             epoll,
             slab: OpSlab::new(),
-            due: ListHead::default(),
+            due: ListHead::new(),
             fd_table: HashMap::new(),
             dirty_fds: Vec::new(),
-            deadlines: MinHeap::new(),
-            backoffs: MinHeap::new(),
+            deadlines: IndexedHeap::new(),
+            backoffs: IndexedHeap::new(),
             ready_slots: Vec::with_capacity(ready_cap),
             next_fd_gen: 1,
             visit: 0,
@@ -621,28 +469,12 @@ impl State {
         generation
     }
 
-    fn set_deadline_pos(slab: &mut OpSlab, slot: usize, pos: Option<usize>) {
-        slab.get_mut(slot).deadline_pos = pos;
-    }
-
-    fn set_backoff_pos(slab: &mut OpSlab, slot: usize, pos: Option<usize>) {
-        slab.get_mut(slot).backoff_pos = pos;
-    }
-
     fn remove_deadline(&mut self, slot: usize) {
-        if let Some(pos) = self.slab.get(slot).deadline_pos {
-            let slab = &mut self.slab;
-            self.deadlines
-                .remove(pos, |s, p| Self::set_deadline_pos(slab, s, p));
-        }
+        self.deadlines.remove(slot);
     }
 
     fn remove_backoff(&mut self, slot: usize) {
-        if let Some(pos) = self.slab.get(slot).backoff_pos {
-            let slab = &mut self.slab;
-            self.backoffs
-                .remove(pos, |s, p| Self::set_backoff_pos(slab, s, p));
-        }
+        self.backoffs.remove(slot);
     }
 
     /// Attaches an unlinked operation `slot` to `fd_table[fd]` and marks `fd` dirty for `epoll_ctl`.
@@ -707,9 +539,8 @@ impl State {
         if let Some(at) = limit
             && !expired
         {
-            let slab = &mut self.slab;
-            self.deadlines
-                .push(at, slot, |s, p| Self::set_deadline_pos(slab, s, p));
+            let pushed = self.deadlines.push(slot, at);
+            debug_assert!(pushed.is_ok(), "fresh slot already in deadlines heap");
         }
         if let Some((fd, dir)) = wait {
             self.attach_waiting(slot, fd, dir);
@@ -730,15 +561,11 @@ impl State {
 
     /// Moves every operation whose deadline has passed into `due` (`O(1)` when none are due).
     fn expire_deadlines(&mut self, now: Instant) {
-        while let Some((at, _)) = self.deadlines.peek() {
+        while let Some((_, &at)) = self.deadlines.peek() {
             if at > now {
                 break;
             }
-            let slab = &mut self.slab;
-            let Some((_, slot)) = self
-                .deadlines
-                .pop(|s, p| Self::set_deadline_pos(slab, s, p))
-            else {
+            let Some((slot, _)) = self.deadlines.pop() else {
                 break;
             };
             self.promote_to_due(slot);
@@ -747,13 +574,11 @@ impl State {
 
     /// Moves every backing-off `Open` whose retry visit has arrived into `due` (`O(1)` when none are due).
     fn wake_backoffs(&mut self) {
-        while let Some((wake_visit, _)) = self.backoffs.peek() {
+        while let Some((_, &wake_visit)) = self.backoffs.peek() {
             if wake_visit > self.visit {
                 break;
             }
-            let slab = &mut self.slab;
-            let Some((_, slot)) = self.backoffs.pop(|s, p| Self::set_backoff_pos(slab, s, p))
-            else {
+            let Some((slot, _)) = self.backoffs.pop() else {
                 break;
             };
             if self.slab.get(slot).state == OpState::Backoff {
@@ -875,13 +700,13 @@ impl State {
                 continue;
             }
             if self.epoll.cursor_dirs & DIR_READ != 0 {
-                if let Some(slot) = entry.readers.head {
+                if let Some(slot) = entry.readers.front() {
                     return Some((slot, idx, Dir::Read));
                 }
                 self.epoll.cursor_dirs &= !DIR_READ;
             }
             if self.epoll.cursor_dirs & DIR_WRITE != 0 {
-                if let Some(slot) = entry.writers.head {
+                if let Some(slot) = entry.writers.front() {
                     return Some((slot, idx, Dir::Write));
                 }
                 self.epoll.cursor_dirs &= !DIR_WRITE;
@@ -944,7 +769,7 @@ impl State {
             if entry.generation != generation {
                 continue;
             }
-            let Some(slot) = entry.list(dir).head else {
+            let Some(slot) = entry.list(dir).front() else {
                 continue;
             };
             if self.slab.get(slot).last_visit == self.visit {
@@ -977,10 +802,10 @@ impl State {
                 && entry.generation == generation
             {
                 if dirs & DIR_READ != 0 {
-                    count += entry.readers.len;
+                    count += entry.readers.len();
                 }
                 if dirs & DIR_WRITE != 0 {
-                    count += entry.writers.len;
+                    count += entry.writers.len();
                 }
                 if count >= 2 {
                     return true;
@@ -999,14 +824,14 @@ impl State {
     fn collect_all_waiting_fallback(&mut self, cap: usize) {
         self.ready_slots.clear();
         for entry in self.fd_table.values() {
-            for head in [entry.readers.head, entry.writers.head] {
+            for head in [entry.readers.front(), entry.writers.front()] {
                 let mut cursor = head;
                 while let Some(slot) = cursor {
                     if self.ready_slots.len() >= cap {
                         return;
                     }
                     self.ready_slots.push(slot);
-                    cursor = self.slab.get(slot).link.next;
+                    cursor = self.slab.get(slot).link.next();
                 }
             }
         }
@@ -1117,11 +942,7 @@ struct Op {
     /// Current wait/queue state of this operation.
     state: OpState,
     /// Intrusive links inside the list named by `state` (`due`, `fd_table[fd].readers`, or `writers`).
-    link: Link,
-    /// Current index in `State::deadlines`, if any.
-    deadline_pos: Option<usize>,
-    /// Current index in `State::backoffs`, if any.
-    backoff_pos: Option<usize>,
+    link: ListLink,
     /// The next backoff gap (in visits) for an `Open` that cannot proceed yet (doubling to
     /// [`OPEN_RETRY_VISITS_MAX`]).
     next_skip: u32,
@@ -1733,10 +1554,8 @@ impl Positional {
                         op_mut.next_skip = (op_mut.next_skip * 2).min(OPEN_RETRY_VISITS_MAX);
                         op_mut.state = OpState::Backoff;
                         let wake_visit = state.visit.saturating_add(u64::from(wait) + 1);
-                        let slab = &mut state.slab;
-                        state
-                            .backoffs
-                            .push(wake_visit, slot, |s, p| State::set_backoff_pos(slab, s, p));
+                        let pushed = state.backoffs.push(slot, wake_visit);
+                        debug_assert!(pushed.is_ok(), "op already in backoffs heap");
                     } else {
                         state.slab.push_back(&mut state.due, slot);
                     }
@@ -1851,9 +1670,7 @@ impl Engine for Positional {
             stream: false,
             non_epollable: false,
             state: OpState::Due,
-            link: Link::default(),
-            deadline_pos: None,
-            backoff_pos: None,
+            link: ListLink::new(),
             next_skip: 1,
             last_visit: 0,
         })));
@@ -1913,7 +1730,7 @@ impl Engine for Positional {
         }
 
         // Phase 5: step each due operation at most one turn, interleaving `due` and ready waiting ops.
-        let mut due_remaining = state.due.len;
+        let mut due_remaining = state.due.len();
         let turns = if state.has_multiple_due(due_remaining) {
             self.pieces_per_turn
         } else {
@@ -1974,7 +1791,7 @@ impl Engine for Positional {
                                 unpack_epoll_data(state.epoll.events[ev_idx].u64);
                             if let Some(entry) = state.fd_table.get(&fd)
                                 && entry.generation == generation
-                                && let Some(next_head) = entry.list(dir).head
+                                && let Some(next_head) = entry.list(dir).front()
                                 && state.slab.get(next_head).last_visit != state.visit
                             {
                                 pass1_saw_extra = true;
@@ -2028,41 +1845,6 @@ mod tests {
     use crate::IoBuf;
 
     use super::*;
-
-    /// Verifies `MinHeap` push, pop, arbitrary middle/tail removal, and position tracking.
-    #[test]
-    fn min_heap_maintains_order_and_positions_across_push_pop_and_remove() {
-        let mut positions = [None; 8];
-        let mut heap: MinHeap<u64> = MinHeap::new();
-        assert_eq!(heap.peek(), None);
-        assert_eq!(heap.pop(|_, _| {}), None);
-
-        let items = [(40, 0), (10, 1), (30, 2), (20, 3), (10, 4), (50, 5), (5, 6)];
-        for (key, slot) in items {
-            heap.push(key, slot, |s, p| positions[s] = p);
-        }
-        for (_, slot) in items {
-            let pos = positions[slot].expect("present in heap");
-            assert_eq!(heap.entries[pos].1, slot);
-        }
-        assert_eq!(heap.peek(), Some((5, 6)));
-
-        // Remove an interior element (`slot 2`, key 30) and the root (`slot 6`, key 5).
-        let pos2 = positions[2].unwrap();
-        assert_eq!(heap.remove(pos2, |s, p| positions[s] = p), (30, 2));
-        assert_eq!(positions[2], None);
-        let pos6 = positions[6].unwrap();
-        assert_eq!(heap.remove(pos6, |s, p| positions[s] = p), (5, 6));
-        assert_eq!(positions[6], None);
-
-        let mut popped = Vec::new();
-        while let Some((k, s)) = heap.pop(|s, p| positions[s] = p) {
-            assert_eq!(positions[s], None);
-            popped.push(k);
-        }
-        assert_eq!(popped, vec![10, 10, 20, 40, 50]);
-        assert!(positions.iter().all(Option::is_none));
-    }
 
     /// `Epoll` opens with `EPOLL_CLOEXEC` and closes its descriptor on drop.
     #[test]
@@ -2134,9 +1916,7 @@ mod tests {
                 fd: reused_fd,
                 dir: Dir::Read,
             },
-            link: Link::default(),
-            deadline_pos: None,
-            backoff_pos: None,
+            link: ListLink::new(),
             next_skip: 1,
             last_visit: 0,
         });
@@ -2190,9 +1970,7 @@ mod tests {
             stream: false,
             non_epollable: false,
             state: OpState::Waiting { fd, dir: Dir::Read },
-            link: Link::default(),
-            deadline_pos: None,
-            backoff_pos: None,
+            link: ListLink::new(),
             next_skip: 1,
             last_visit: 0,
         });

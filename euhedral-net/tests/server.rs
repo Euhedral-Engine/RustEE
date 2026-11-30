@@ -462,6 +462,48 @@ fn a_pipelined_pair_is_answered_in_order() {
     assert_eq!(server.finish().requests, 2);
 }
 
+#[test]
+fn many_pipelined_requests_are_answered_in_order() {
+    let count = 64usize;
+    let handler = |request: Request, reply: Responder| -> Box<dyn Frame> {
+        let mut out = request.target.into_bytes();
+        if !request.body.is_empty() {
+            out.push(b':');
+            out.extend_from_slice(&request.body);
+        }
+        reply.send(Response::with_status(200).with_body(out));
+        no_work()
+    };
+    let server = Fixture::start(config(), handler);
+    let mut peer = server.connect();
+    let mut burst = Vec::new();
+    for i in 0..count {
+        if i % 4 == 0 {
+            let body = format!("b{i}");
+            burst.extend_from_slice(
+                format!(
+                    "POST /r/{i} HTTP/1.1\r\nHost: t\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+        } else {
+            burst.extend_from_slice(format!("GET /r/{i} HTTP/1.1\r\nHost: t\r\n\r\n").as_bytes());
+        }
+    }
+    peer.send(&burst);
+    for i in 0..count {
+        let expected = if i % 4 == 0 {
+            format!("/r/{i}:b{i}")
+        } else {
+            format!("/r/{i}")
+        };
+        assert_eq!(text(&peer.read_response(false)), expected);
+    }
+    drop(peer);
+    assert_eq!(server.finish().requests, count as u64);
+}
+
 /// A frame that answers from another frame than the handler's own.
 struct Later {
     header: FrameHeader,

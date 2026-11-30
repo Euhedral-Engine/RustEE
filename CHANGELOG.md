@@ -3,6 +3,28 @@
 Changes to the lattice's execution model, newest first. Each entry says what changed, why, how to use it, its exact
 semantics and the tests that pin it.
 
+## Amortized `O(1)` connection read cursor, allocation-free HTTP writer, logarithmic Windows slab lookup, and positional collection reuse (`euhedral-net`, `euhedral-io`) (2026-11-30)
+
+**What.**
+- Replaced per-message `Vec::drain(..used)` in `euhedral-net/src/connection.rs` (`Conn::parse_loop`) with an encapsulated `ReadBuf` holding a forward `head` cursor alongside the backing `Vec<u8>`.
+- Eliminated the three per-message `format!` heap allocations in `euhedral-net/src/write.rs` (`push_headers`, `push_status_line`, and `write_request`) using a stack base-10 ASCII helper (`push_decimal`) and direct slice writes into `out`.
+- Replaced the linear chunk scan in `euhedral-io/src/win/slab.rs` (`Slab::slot_at`) with a lock-free, address-sorted immutable snapshot chain (`IndexNode`) binary-searched in `O(log chunks)` time without dereferencing the query address.
+- Consolidated `euhedral-io/src/positional.rs`'s private `MinHeap`, `Link`, `ListHead`, and slab free-list storage onto `euhedral_data_structures::collections::{IndexedHeap, ListHead, ListLink, Slab}`, removing `deadline_pos`/`backoff_pos` tracking fields from `Op`.
+
+**Why.** Draining the prefix of a connection's receive buffer after every parsed head or request shifted the remaining pipelined bytes on every step (`O(B^2)` total moves for many pipelined messages). Formatting status lines, request lines, and `Content-Length` headers via `format!` allocated temporary `String`s on every written HTTP message. Looking up Windows `OVERLAPPED` record addresses in `Slab::slot_at` scanned every installed chunk linearly (`O(chunks)` per completion packet). Finally, `positional.rs` maintained private duplicates of collections already provided by `euhedral-data-structures`.
+
+**How to use.** No public API changes. Existing `euhedral-net` server/writer and `euhedral-io` APIs behave identically on the wire and across platforms.
+
+**Semantics.**
+- `ReadBuf::advance(used)` advances `head` in `O(1)`, clears the backing buffer without shifting when `head == bytes.len()`, and compacts with `copy_within` + `truncate` only when at least half of the backing buffer has been consumed (`head >= remaining`). `ReadBuf::extend_from_slice` also compacts in place before reallocating when the existing capacity fits `remaining + data.len()` and `head * 2 >= remaining`, keeping total shifted bytes amortized `O(1)` per byte consumed. `ReadBuf::reset` releases the buffer on connection finalization.
+- `write_response`, `write_response_head`, `write_chunked_head`, and `write_request` append exact HTTP/1.1 bytes directly into `out` with zero temporary heap allocations; pre-sized `out` buffers undergo zero reallocations.
+- `win::slab::Slab::install` publishes each new chunk's `[base, end)` span into an immutable, address-sorted `IndexNode` snapshot via `compare_exchange` before setting the chunk's `indexed` flag (`Release`), guaranteeing linearizable visibility to concurrent `slot_at` calls (`Acquire`) once `alloc` returns. `Slab::drop` frees every snapshot in the `prev` chain while preserving the existing leak-on-in-flight chunk contract and `OVERLAPPED` pointer stability.
+- `positional.rs` delegates deadline/backoff heaps and intrusive wait/due lists to `euhedral-data-structures::collections`, preserving all epoll readiness, cancellation, deadline, and backoff semantics.
+
+**Tests.**
+- `euhedral-net`: `connection::tests::{read_buf_pipelined_parsing_shifts_linearly_and_yields_all_requests, read_buf_incremental_reads_match_across_chunk_sizes_with_amortized_linear_shifts, read_buf_extend_compacts_before_reallocating_when_capacity_suffices, read_buf_exact_consumption_and_reset_avoid_shifting}`; `write::tests::{push_decimal_formats_boundary_values_without_leading_zeros, writer_formats_edge_statuses_large_content_lengths_and_preserves_presized_buffer}`; `tests/server.rs::many_pipelined_requests_are_answered_in_order`.
+- `euhedral-io`: `win::slab::tests::{slot_at_finds_boundaries_and_rejects_invalid_addresses_across_many_chunks, lookup_range_searches_logarithmically_across_256_chunks, concurrent_alloc_and_slot_at_across_chunks_is_linearizable}` (all covered by the `io: windows slab and handle set` Miri shard).
+
 ## Miri shards for chunked queues and audited fake GPU tests (`euhedral-data-structures`, `euhedral-gpu`, CI) (2026-11-30)
 
 **What.** Added Miri shards in `scripts/ci/miri-shards.json` covering the unsafe chunked queue code in `euhedral-data-structures` (`chunk.rs`, `core.rs`, `queue.rs`, and the `spsc_queue`, `mpsc_queue`, `multi_consumer_queues`, `queue_transfer`, and `queue_model` integration suites, split into single-threaded `seeds: 1` and multi-threaded `seeds: 16` shards) and audited all eleven `euhedral-gpu/tests/fake_*.rs` integration suites, adding five that exercise `unsafe` library paths (`fake_streams`, `fake_graph`, `fake_lanes`, `fake_tensor_map`, and `fake_reopen`) to `gpu: single-threaded (3)` and `gpu: threads`. Scaled loop counts, capacities, and spin-loop yields under `cfg!(miri)` strictly inside test code, and updated `euhedral-gpu/tests/fake_graph.rs`'s test fixture to store host output buffers in `Box<[UnsafeCell<[u8; BYTES]>; 2]>` so recorded host pointers retain valid provenance across replays.
