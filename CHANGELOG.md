@@ -3,6 +3,22 @@
 Changes to the lattice's execution model, newest first. Each entry says what changed, why, how to use it, its exact
 semantics and the tests that pin it.
 
+## Miri shards transfer the Cargo registry from `miri-build` and run offline (build) (2026-11-29)
+
+**What.** Both `.github/workflows/ci.yml` and `.gitea/workflows/ci.yml` now pin `CARGO_HOME` to `$HOME/.cargo` after installing the nightly Miri toolchain in `miri-build` and `miri`, pack `$HOME/.cargo/registry/index` (and `$HOME/.cargo/registry/cache` when present) into `miri-build.tar.zst` alongside `target/miri` and `$HOME/.cache/miri`, unpack with `--no-same-owner`, and run every Miri shard's `Miri` step with `CARGO_NET_OFFLINE: "true"`. Updated `scripts/ci/miri_build.py`'s module docstring to match.
+
+**Why.** Each Miri shard previously ran with an empty Cargo registry on ephemeral runners and without `CARGO_NET_OFFLINE=true`, repeating crates.io index updates and crate downloads on every shard even though `miri-build` had already fetched and compiled the dependencies. On Gitea, the container image sets `CARGO_HOME=/cache/cargo` on a shared repository cache volume, so unpacking a shared archive into `/cache/cargo` across parallel shards would race with other shards and concurrent jobs; scoping Miri's `CARGO_HOME` to the job-private `$HOME/.cargo` after toolchain installation isolates both packing and unpacking while keeping GitHub's `rust-cache` path unchanged.
+
+**How to use.** Nothing to do. `miri-build` fetches dependencies once and hands its registry cache to every `miri` shard in the `miri-build` artifact; shards fail closed if any command attempts network access or if the unpacked registry index is missing.
+
+**Semantics.**
+- `Install the pinned nightly toolchain with Miri` installs the nightly toolchain into the runner's `RUSTUP_HOME`, then exports `CARGO_HOME=$HOME/.cargo` to `GITHUB_ENV` for later steps.
+- `Pack the target directory, sysroot, and Cargo registry` verifies absolute `GITHUB_WORKSPACE` and `HOME`, requires `CARGO_HOME == $HOME/.cargo` and `$HOME/.cargo/registry/index`, and includes `$HOME/.cargo/registry/cache` only when present (so a build selecting only crates with no crates.io dependencies still succeeds). Cargo unpacks crate sources locally from `registry/cache` with deterministic timestamps without rebuilding dependencies.
+- `Unpack the target directory, sysroot, and Cargo registry` requires `CARGO_HOME == $HOME/.cargo` before extraction, unpacks with `--no-same-owner` without `-P`/`--absolute-names`, verifies `built-from-commit` equals `HEAD`, and verifies `$HOME/.cargo/registry/index` exists after extraction.
+- The `Miri` step sets `CARGO_NET_OFFLINE: "true"`, failing closed if any shard attempts to contact crates.io.
+
+**Tests.** `scripts/ci/test_workflow_twins.py` (`Twins`): `test_miri_shards_transfer_the_cargo_registry_and_run_offline` and `test_miri_offline_registry_rejects_weakened_isolation_and_offline_enforcement` pin the private `CARGO_HOME` export, pack/unpack guards, tar flags, and `CARGO_NET_OFFLINE: "true"` enforcement on both workflows (both tests fail on the previous workflows).
+
 ## Spread key-frame routing hashes per source (`euhedral-graph`, `euhedral-io`, `euhedral-memory`) (2026-11-30)
 
 **What.** `Completions`'s `PollFrame` (`euhedral-graph/src/completions.rs`), `IdleWatch`'s `DetachFrame` (`euhedral-graph/src/lake.rs`), and `AsyncIo`'s `ReapFrame` (`euhedral-io/src/lib.rs`) now derive their key-frame id hash and starting routing seed from the source's address via `euhedral_hashing::hasher_api::mix_with_zero_check`, replacing the fixed `0x9e37_79b9_7f4a_7c15` id and zero seed. `Moves`'s `PumpFrame` (`euhedral-memory/src/tiers.rs`) now also initializes its starting routing seed from its per-source id hash (and reads the mover's address via strict provenance `.addr()`). `euhedral-graph` and `euhedral-io` now depend directly on `euhedral-hashing` (with regenerated `BUILD.bazel` files).
