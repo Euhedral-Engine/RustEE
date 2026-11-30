@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use euhedral_core::control_plane::PlacementPicker;
 use euhedral_core::flow_control::{Placement, UpstreamRegistry};
-use euhedral_core::frames::{BenchmarkFrame, Frame};
+use euhedral_core::frames::{BenchmarkFrame, FrameBox};
 use euhedral_hardware_utils::topology::Topology;
 use euhedral_hardware_utils::util::CpuSet;
 
@@ -56,22 +56,22 @@ fn placing_a_frame_allocates_nothing() {
     let a: CpuSet = [first].into_iter().collect();
     let picker = PlacementPicker::new(
         topology,
-        |frame: &dyn Frame| frame.header().id_hash().is_multiple_of(2),
+        |frame: &FrameBox| frame.header().id_hash().is_multiple_of(2),
         a,
         all.clone(),
     );
 
     // The picker on its own.
-    let mut frames: Vec<Box<dyn Frame>> = (0..1024)
+    let mut frames: Vec<FrameBox> = (0..1024)
         .map(|id| {
             let mut frame = BenchmarkFrame::new(id, None);
             frame.header_mut().randomize_hash(id);
-            Box::new(frame) as Box<dyn Frame>
+            frame.into_box()
         })
         .collect();
     let before = ALLOCATIONS.load(Ordering::Relaxed);
     for route in 0..ROUTES {
-        picker.pick(&mut *frames[(route % 1024) as usize], &all);
+        picker.pick(&mut frames[(route % 1024) as usize], &all);
     }
     assert_eq!(
         ALLOCATIONS.load(Ordering::Relaxed) - before,
@@ -86,10 +86,10 @@ fn placing_a_frame_allocates_nothing() {
     // SAFETY: nothing else uses the placement.
     unsafe { placement.set_policy(picker.into_policy()) };
     registry.register_reader();
-    placement.apply(&registry, &mut *frames[0]);
+    placement.apply(&registry, &mut frames[0]);
     let before = ALLOCATIONS.load(Ordering::Relaxed);
     for route in 0..ROUTES {
-        placement.apply(&registry, &mut *frames[(route % 1024) as usize]);
+        placement.apply(&registry, &mut frames[(route % 1024) as usize]);
     }
     assert_eq!(
         ALLOCATIONS.load(Ordering::Relaxed) - before,
@@ -98,10 +98,10 @@ fn placing_a_frame_allocates_nothing() {
     );
     registry.remove_reader();
     // A thread that is not registered reads through a light view: no allocation either once it is one.
-    placement.apply(&registry, &mut *frames[0]);
+    placement.apply(&registry, &mut frames[0]);
     let before = ALLOCATIONS.load(Ordering::Relaxed);
     for route in 0..ROUTES {
-        placement.apply(&registry, &mut *frames[(route % 1024) as usize]);
+        placement.apply(&registry, &mut frames[(route % 1024) as usize]);
     }
     assert_eq!(
         ALLOCATIONS.load(Ordering::Relaxed) - before,

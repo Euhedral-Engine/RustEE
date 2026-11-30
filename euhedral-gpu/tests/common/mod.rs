@@ -15,7 +15,7 @@ use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use euhedral_core::frames::{Failure, Frame, FrameHeader};
+use euhedral_core::frames::{Failure, Frame, FrameBox, FrameHeader};
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_gpu::{Args, Gpu, GpuError, LaneEnqueue, Launch, Stream};
 use euhedral_graph::{Deliver, LaneCx, LaneSource, LaneSubmit, LaneWork, Marker, Outcome};
@@ -203,27 +203,15 @@ where
 }
 
 /// A frame that carries a value in its id hash.
-pub struct Value {
-    header: FrameHeader,
-}
+pub struct Value;
 
 impl Value {
-    pub fn frame(value: u64) -> Box<dyn Frame> {
-        Box::new(Self {
-            header: FrameHeader::new(value),
-        })
+    pub fn frame(value: u64) -> FrameBox {
+        FrameBox::new(FrameHeader::new(value), Self)
     }
 }
 
-impl Frame for Value {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-}
+impl Frame for Value {}
 
 /// Records the values of the frames it is pushed.
 #[derive(Default)]
@@ -242,7 +230,7 @@ impl LatticeTerminal for Collect {
 }
 
 impl LatticeReceiver for Collect {
-    fn push(&self, frame: Box<dyn Frame>) {
+    fn push(&self, frame: FrameBox) {
         lock(&self.received).push(frame.header().id_hash());
     }
 

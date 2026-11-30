@@ -6,7 +6,7 @@ use crate::flow_control::{
     LatticeEdge, LatticeNode, LatticeVertex, Placement, Router, UpstreamInterceptor,
     UpstreamRegistry,
 };
-use crate::frames::Frame;
+use crate::frames::FrameBox;
 use crate::generics::LatticeSource;
 use crate::internal::task_pool::TaskPool;
 use crate::metrics::{MetricsRegistry, MetricsSnapshot};
@@ -480,7 +480,7 @@ impl ControlPlaneLattice {
     /// [`LatticeError::Running`] once the lattice has started, [`LatticeError::Closed`] once it is closed.
     pub fn set_placement_policy(
         &self,
-        policy: impl Fn(&mut dyn Frame, &CpuSet) -> bool + Send + Sync + 'static,
+        policy: impl Fn(&mut FrameBox, &CpuSet) -> bool + Send + Sync + 'static,
     ) -> Result<(), LatticeError> {
         // `start` holds this lock from before it ever starts the source until it has set the flag, and nothing sets the
         // flag back.

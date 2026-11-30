@@ -22,7 +22,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
-use euhedral_core::frames::{Frame, FrameError, FrameHeader};
+use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::generics::{
     DownstreamSlot, KeySlot, LatticeReceiver, LatticeSource, SourceCell,
 };
@@ -96,8 +96,8 @@ impl<T: Drive> Station<T> {
         let Some(mut key) = self.key.take() else {
             return;
         };
-        key.arm(self.seed.fetch_add(1, Ordering::Relaxed));
-        downstream.push(key);
+        Key::arm(&mut key, self.seed.fetch_add(1, Ordering::Relaxed));
+        downstream.push(key.into_box());
     }
 
     /// Finishes the source: the lattice lets go of it. Atomics only, callable from the key itself.
@@ -126,35 +126,23 @@ impl<T: Drive> Station<T> {
 /// station's starting routing seed derive from the owner's address so distinct stations spread
 /// independently across workers.
 struct Key<T: Drive> {
-    header: FrameHeader,
     owner: Weak<T>,
 }
 
 impl<T: Drive> Key<T> {
-    fn new(owner: Weak<T>) -> Box<Self> {
+    fn new(owner: Weak<T>) -> TypedFrame<Self> {
         let id = owner_id(&owner);
-        Box::new(Self {
-            header: FrameHeader::new(id),
-            owner,
-        })
+        TypedFrame::new(FrameHeader::new(id), Self { owner })
     }
 
     /// Unordered, and a new routing hash for each push: the key may run on any worker.
-    fn arm(&mut self, seed: u64) {
-        self.header.randomize_hash(seed.wrapping_add(1));
+    fn arm(frame: &mut TypedFrame<Self>, seed: u64) {
+        frame.header_mut().randomize_hash(seed.wrapping_add(1));
     }
 }
 
 impl<T: Drive> Frame for Key<T> {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
-    fn execute(&mut self) -> Result<(), FrameError> {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         let Some(owner) = self.owner.upgrade() else {
             return Ok(());
         };
@@ -167,9 +155,9 @@ impl<T: Drive> Frame for Key<T> {
     }
 
     /// The key goes home. (An owner that is gone has no home: the frame is dropped.)
-    fn recycle(self: Box<Self>) {
-        if let Some(owner) = self.owner.upgrade() {
-            owner.station().key.home(self);
+    fn recycle(frame: TypedFrame<Self>) {
+        if let Some(owner) = frame.owner.upgrade() {
+            owner.station().key.home(frame);
         }
     }
 }
@@ -197,23 +185,28 @@ impl<T: Drive> Drop for Key<T> {
 /// owners, and of one owner, are independent as far as the lattice is concerned. Running one only pushes into the
 /// inbox; the inbox keeps the order of the pushes and the key runs the events one at a time.
 pub(crate) struct Post<T: Drive> {
-    header: FrameHeader,
     owner: Arc<T>,
     event: Option<T::Event>,
 }
 
 impl<T: Drive> Post<T> {
-    pub(crate) fn new(owner: Arc<T>, event: T::Event) -> Box<Self> {
+    #[allow(
+        clippy::new_ret_no_self,
+        reason = "Post frames are always constructed directly as type-erased FrameBox"
+    )]
+    pub(crate) fn new(owner: Arc<T>, event: T::Event) -> FrameBox {
         let mut header = FrameHeader::new(0x5747_4154_494F_4E01);
         // The owner's address spreads the frames of different owners, its counter those of one owner.
         let owner_bits = Arc::as_ptr(&owner).cast::<()>().addr() as u64;
         let count = owner.station().seed.fetch_add(1, Ordering::Relaxed);
         header.randomize_hash(count.wrapping_add(owner_bits).wrapping_add(1));
-        Box::new(Self {
+        FrameBox::new(
             header,
-            owner,
-            event: Some(event),
-        })
+            Self {
+                owner,
+                event: Some(event),
+            },
+        )
     }
 }
 
@@ -226,15 +219,7 @@ impl<T: Drive> Drop for Post<T> {
 }
 
 impl<T: Drive> Frame for Post<T> {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
-    fn execute(&mut self) -> Result<(), FrameError> {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         if let Some(event) = self.event.take() {
             self.owner.station().post(event);
         }
@@ -270,8 +255,8 @@ mod tests {
 
         fn pull(
             &self,
-            _consumer: &mut dyn FnMut(Box<dyn Frame>),
-            _stop: &mut dyn FnMut(&dyn Frame) -> bool,
+            _consumer: &mut dyn FnMut(FrameBox),
+            _stop: &mut dyn FnMut(&FrameBox) -> bool,
             _demand: u64,
         ) -> u64 {
             0
@@ -311,7 +296,7 @@ mod tests {
         const PUSHES: usize = 8;
 
         struct Capture {
-            producer: Producer<Box<dyn Frame>, Multi>,
+            producer: Producer<FrameBox, Multi>,
         }
 
         impl LatticeTerminal for Capture {
@@ -319,7 +304,7 @@ mod tests {
         }
 
         impl LatticeReceiver for Capture {
-            fn push(&self, frame: Box<dyn Frame>) {
+            fn push(&self, frame: FrameBox) {
                 let _ = self.producer.offer(frame);
             }
 
@@ -334,8 +319,8 @@ mod tests {
         let b = Arc::new_cyclic(|me| Owner {
             station: Station::new(me.clone()),
         });
-        let qa = MpscQueue::<Box<dyn Frame>>::with_pool(16, 2);
-        let qb = MpscQueue::<Box<dyn Frame>>::with_pool(16, 2);
+        let qa = MpscQueue::<FrameBox>::with_pool(16, 2);
+        let qb = MpscQueue::<FrameBox>::with_pool(16, 2);
         let mut rx_a = qa.consumer();
         let mut rx_b = qb.consumer();
         let cap_a = Arc::new(Capture {

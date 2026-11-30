@@ -27,6 +27,7 @@
 //! pushes the key shows the handle productive for that service only; the next request, which pushes nothing, shows it
 //! empty again, because a request's only evidence of productivity is that it issued frames.
 
+use crate::frames::{Frame, FrameHead, TypedFrame};
 use std::marker::PhantomData;
 use std::ptr;
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
@@ -36,13 +37,13 @@ use std::time::{Duration, Instant};
 ///
 /// The slot owns the key it holds and frees it when it drops. A key that is away is owned by whoever
 /// took it, and its holder either homes it again or drops it.
-pub struct KeySlot<K> {
-    home: AtomicPtr<K>,
-    /// The slot owns a `Box<K>` while it holds a key.
-    owns: PhantomData<Box<K>>,
+pub struct KeySlot<K: Frame> {
+    home: AtomicPtr<FrameHead>,
+    /// The slot owns a `TypedFrame<K>` while it holds a key.
+    owns: PhantomData<TypedFrame<K>>,
 }
 
-impl<K> KeySlot<K> {
+impl<K: Frame> KeySlot<K> {
     /// A slot with no key: the key is away from the start, or there is none.
     pub const fn empty() -> Self {
         Self {
@@ -52,35 +53,35 @@ impl<K> KeySlot<K> {
     }
 
     /// A slot with `key` at home.
-    pub fn with_key(key: Box<K>) -> Self {
+    pub fn with_key(key: TypedFrame<K>) -> Self {
         Self {
-            home: AtomicPtr::new(Box::into_raw(key)),
+            home: AtomicPtr::new(key.into_raw()),
             owns: PhantomData,
         }
     }
 
     /// Takes the key out for a `request`, which pushes it to the downstream, or `None` if it is away. One swap, and
     /// nothing read before it: a null result is the key being away.
-    pub fn take(&self) -> Option<Box<K>> {
+    pub fn take(&self) -> Option<TypedFrame<K>> {
         let key = self.home.swap(ptr::null_mut(), Ordering::Acquire);
-        // SAFETY: a non-null pointer in the slot was made by `Box::into_raw` in `with_key`, `home` or
+        // SAFETY: a non-null pointer in the slot was made by `TypedFrame::into_raw` in `with_key`, `home` or
         // `home_replacement`, and the swap took it out, so this call alone owns the allocation now.
-        (!key.is_null()).then(|| unsafe { Box::from_raw(key) })
+        (!key.is_null()).then(|| unsafe { TypedFrame::from_raw(key) })
     }
 
     /// Sends the key home. The slot must be empty: there is one key, and only its holder homes it. (A second key,
     /// a bug, displaces the key found there, which is dropped, in every build, and fails a debug build; nothing is
     /// leaked.)
-    pub fn home(&self, key: Box<K>) {
-        let previous = self.home.swap(Box::into_raw(key), Ordering::AcqRel);
+    pub fn home(&self, key: TypedFrame<K>) {
+        let previous = self.home.swap(key.into_raw(), Ordering::AcqRel);
         debug_assert!(
             previous.is_null(),
             "a key was homed while the slot already held one"
         );
         if !previous.is_null() {
-            // SAFETY: a non-null pointer in the slot is a `Box::into_raw` from `with_key`, `home` or
+            // SAFETY: a non-null pointer in the slot is a `TypedFrame::into_raw` from `with_key`, `home` or
             // `home_replacement`, and the swap took it out, so this call alone owns the allocation now.
-            drop(unsafe { Box::from_raw(previous) });
+            drop(unsafe { TypedFrame::<K>::from_raw(previous) });
         }
     }
 
@@ -88,15 +89,15 @@ impl<K> KeySlot<K> {
     /// compare-exchange; it is a cold path). If the slot already holds a key (the dropped one was a stray, or a second
     /// key was homed over it), the replacement is not wanted: `disarm` makes it inert, so that its own drop does not
     /// make another replacement, and it is dropped. A chain of replacements therefore ends at once.
-    pub fn home_replacement(&self, key: Box<K>, disarm: impl FnOnce(&mut K)) {
-        let raw = Box::into_raw(key);
+    pub fn home_replacement(&self, key: TypedFrame<K>, disarm: impl FnOnce(&mut K)) {
+        let raw = key.into_raw();
         if self
             .home
             .compare_exchange(ptr::null_mut(), raw, Ordering::AcqRel, Ordering::Relaxed)
             .is_err()
         {
             // SAFETY: the exchange failed, so `raw` was not stored and this call still owns the allocation.
-            let mut key = unsafe { Box::from_raw(raw) };
+            let mut key = unsafe { TypedFrame::<K>::from_raw(raw) };
             disarm(&mut key);
             drop(key);
         }
@@ -221,24 +222,24 @@ impl Default for KeyPacing {
     }
 }
 
-impl<K> Drop for KeySlot<K> {
+impl<K: Frame> Drop for KeySlot<K> {
     fn drop(&mut self) {
         let key = *self.home.get_mut();
         if !key.is_null() {
-            // SAFETY: the slot owns what it holds (a `Box::into_raw` allocation), and `&mut self` means no other thread
-            // can take it.
-            drop(unsafe { Box::from_raw(key) });
+            // SAFETY: the slot owns what it holds (a `TypedFrame::into_raw` allocation), and `&mut self` means no other
+            // thread can take it.
+            drop(unsafe { TypedFrame::<K>::from_raw(key) });
         }
     }
 }
 
-impl<K> Default for KeySlot<K> {
+impl<K: Frame> Default for KeySlot<K> {
     fn default() -> Self {
         Self::empty()
     }
 }
 
-impl<K> std::fmt::Debug for KeySlot<K> {
+impl<K: Frame> std::fmt::Debug for KeySlot<K> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("KeySlot")
             .field("home", &!self.home.load(Ordering::Relaxed).is_null())
@@ -246,14 +247,14 @@ impl<K> std::fmt::Debug for KeySlot<K> {
     }
 }
 
-// SAFETY: the slot hands a `Box<K>` from the thread that homes it to the thread that takes it, which
-// `K: Send` allows; no shared reference to a `K` ever exists, so `K` needs no `Sync`.
-unsafe impl<K: Send> Sync for KeySlot<K> {}
+// SAFETY: the slot hands a `TypedFrame<K>` from the thread that homes it to the thread that takes it, which
+// `K: Frame` (`Send`) allows; no shared reference to a `K` ever exists, so `K` needs no `Sync`.
+unsafe impl<K: Frame> Sync for KeySlot<K> {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frames::{Frame, FrameHeader};
+    use crate::frames::{Frame, FrameHeader, TypedFrame};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     use std::thread;
@@ -266,13 +267,18 @@ mod tests {
     }
 
     impl Key {
-        fn boxed(drops: &Arc<AtomicUsize>) -> Box<Self> {
-            Box::new(Self {
-                drops: drops.clone(),
-                turns: 0,
-            })
+        fn boxed(drops: &Arc<AtomicUsize>) -> TypedFrame<Self> {
+            TypedFrame::new(
+                FrameHeader::new(1),
+                Self {
+                    drops: drops.clone(),
+                    turns: 0,
+                },
+            )
         }
     }
+
+    impl Frame for Key {}
 
     impl Drop for Key {
         fn drop(&mut self) {
@@ -338,40 +344,35 @@ mod tests {
 
     /// A key whose drop replaces it, as a source's keys do, and whose replacement is disarmed when it is refused.
     struct Replacing {
-        header: FrameHeader,
         slot: std::sync::Weak<KeySlot<Replacing>>,
         made: Arc<AtomicUsize>,
     }
 
     impl Replacing {
-        fn boxed(slot: &Arc<KeySlot<Replacing>>, made: &Arc<AtomicUsize>) -> Box<Self> {
-            Box::new(Self {
-                header: FrameHeader::new(1),
-                slot: Arc::downgrade(slot),
-                made: made.clone(),
-            })
+        fn boxed(slot: &Arc<KeySlot<Replacing>>, made: &Arc<AtomicUsize>) -> TypedFrame<Self> {
+            TypedFrame::new(
+                FrameHeader::new(1),
+                Self {
+                    slot: Arc::downgrade(slot),
+                    made: made.clone(),
+                },
+            )
         }
     }
 
-    impl Frame for Replacing {
-        fn header(&self) -> &FrameHeader {
-            &self.header
-        }
-
-        fn header_mut(&mut self) -> &mut FrameHeader {
-            &mut self.header
-        }
-    }
+    impl Frame for Replacing {}
 
     impl Drop for Replacing {
         fn drop(&mut self) {
             if let Some(slot) = self.slot.upgrade() {
                 self.made.fetch_add(1, SeqCst);
-                let replacement = Box::new(Replacing {
-                    header: FrameHeader::new(1),
-                    slot: self.slot.clone(),
-                    made: self.made.clone(),
-                });
+                let replacement = TypedFrame::new(
+                    FrameHeader::new(1),
+                    Replacing {
+                        slot: self.slot.clone(),
+                        made: self.made.clone(),
+                    },
+                );
                 slot.home_replacement(replacement, |k| k.slot = std::sync::Weak::new());
             }
         }

@@ -31,7 +31,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use euhedral_core::frames::Frame;
+use euhedral_core::frames::FrameBox;
 use euhedral_core::generics::SourceCell;
 use euhedral_data_structures::collections::{IndexedHeap, ListHead, ListLink, Slab};
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
@@ -1512,7 +1512,7 @@ impl Positional {
         turns: usize,
         budget: &mut usize,
         room: &mut dyn FnMut() -> bool,
-        offer: &mut dyn FnMut(Box<dyn Frame>) -> bool,
+        offer: &mut dyn FnMut(FrameBox) -> bool,
     ) -> bool {
         let mut turn = 0;
         loop {
@@ -1573,7 +1573,7 @@ impl Positional {
         turns: usize,
         budget: &mut usize,
         room: &mut dyn FnMut() -> bool,
-        offer: &mut dyn FnMut(Box<dyn Frame>) -> bool,
+        offer: &mut dyn FnMut(FrameBox) -> bool,
     ) -> WaitStep {
         let OpState::Waiting { fd, dir } = state.slab.get(slot).state else {
             return WaitStep::Progressed;
@@ -1684,7 +1684,7 @@ impl Engine for Positional {
         }
     }
 
-    fn poll(&self, room: &mut dyn FnMut() -> bool, offer: &mut dyn FnMut(Box<dyn Frame>) -> bool) {
+    fn poll(&self, room: &mut dyn FnMut() -> bool, offer: &mut dyn FnMut(FrameBox) -> bool) {
         let Some(mut guard) = self.state.try_enter() else {
             return;
         };

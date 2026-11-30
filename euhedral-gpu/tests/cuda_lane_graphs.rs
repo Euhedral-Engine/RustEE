@@ -15,7 +15,7 @@ use std::sync::{Arc, Barrier, Mutex, PoisonError};
 use std::time::Duration;
 
 use common::cuda_support::{Pinned, device_word, gpu, module, wait_until, zero};
-use euhedral_core::frames::{Frame, FrameError};
+use euhedral_core::frames::{FrameBox, FrameError};
 use euhedral_core::generics::{FrameSink, LatticeSource};
 use euhedral_data_structures::queues::{Consumer, MpmcQueue, Multi, Producer};
 use euhedral_gpu::cuda::{CudaGpu, CudaKernel, CudaQueue};
@@ -120,15 +120,15 @@ impl GraphBody<CudaGpu> for Steps {
     }
 }
 
-struct Sink(Producer<Box<dyn Frame>, Multi>);
+struct Sink(Producer<FrameBox, Multi>);
 
 impl FrameSink for Sink {
-    fn offer(&self, frame: Box<dyn Frame>) -> Result<(), Box<dyn Frame>> {
+    fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
         self.0.offer(frame)
     }
 }
 
-fn run_frame(mut frame: Box<dyn Frame>) {
+fn run_frame(mut frame: FrameBox) {
     if !frame.is_alive() {
         frame.do_finally();
         return;
@@ -206,8 +206,8 @@ fn overlapping_quanta(window: usize) {
     );
     let lanes = lanes(&gpu, 2);
     let completions = Completions::new(&lanes.queues);
-    let queue = MpmcQueue::<Box<dyn Frame>>::bounded(1024);
-    let frames: Consumer<Box<dyn Frame>, Multi> = queue.consumer();
+    let queue = MpmcQueue::<FrameBox>::bounded(1024);
+    let frames: Consumer<FrameBox, Multi> = queue.consumer();
     let mut spec = StageGraphSpec::new();
     let first = spec.stage(StageSpec {
         name: "set",

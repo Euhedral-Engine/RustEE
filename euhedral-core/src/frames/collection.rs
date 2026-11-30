@@ -1,4 +1,4 @@
-use super::{Frame, FrameError, FrameHeader, execute_all};
+use super::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame, execute_all};
 use crate::impls::Recycler;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -8,17 +8,17 @@ use std::sync::atomic::AtomicBool;
 /// Behaves like [`ArrayFrame`](super::ArrayFrame) for collections that can grow or shrink between
 /// runs, such as a `Vec` or `VecDeque` the owner refills.
 pub struct CollectionFrame<C> {
-    header: FrameHeader,
     frames: C,
     recycler: Option<Recycler<CollectionFrame<C>>>,
 }
 
 impl<C> CollectionFrame<C>
 where
-    for<'a> &'a mut C: IntoIterator<Item = &'a mut Box<dyn Frame>>,
+    C: Send + 'static,
+    for<'a> &'a mut C: IntoIterator<Item = &'a mut FrameBox>,
 {
     /// An ordered batch that dies with `kill_switch` and is dropped when it finishes.
-    pub fn new(id_hash: u64, frames: C, kill_switch: Option<Arc<AtomicBool>>) -> Self {
+    pub fn new(id_hash: u64, frames: C, kill_switch: Option<Arc<AtomicBool>>) -> TypedFrame<Self> {
         Self::with_recycler(id_hash, frames, None, kill_switch)
     }
 
@@ -28,12 +28,11 @@ where
         frames: C,
         recycler: Option<Recycler<CollectionFrame<C>>>,
         kill_switch: Option<Arc<AtomicBool>>,
-    ) -> Self {
-        Self {
-            header: FrameHeader::with_kill_switch(id_hash, kill_switch),
-            frames,
-            recycler,
-        }
+    ) -> TypedFrame<Self> {
+        TypedFrame::new(
+            FrameHeader::with_kill_switch(id_hash, kill_switch),
+            Self { frames, recycler },
+        )
     }
 
     pub fn frames(&self) -> &C {
@@ -53,22 +52,14 @@ where
 impl<C> Frame for CollectionFrame<C>
 where
     C: Send + 'static,
-    for<'a> &'a mut C: IntoIterator<Item = &'a mut Box<dyn Frame>>,
+    for<'a> &'a mut C: IntoIterator<Item = &'a mut FrameBox>,
 {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
-    fn execute(&mut self) -> Result<(), FrameError> {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         execute_all(&mut self.frames)
     }
 
-    fn recycle(self: Box<Self>) {
-        Recycler::recycle_owned(self, |frame| frame.recycler.as_ref());
+    fn recycle(frame: TypedFrame<Self>) {
+        Recycler::recycle_owned(frame, |frame| frame.recycler.as_ref());
     }
 }
 
@@ -80,7 +71,7 @@ mod tests {
     use std::collections::{LinkedList, VecDeque};
     use std::sync::Mutex;
 
-    type Batch = Vec<Box<dyn Frame>>;
+    type Batch = Vec<FrameBox>;
 
     fn log() -> Arc<Mutex<Vec<u64>>> {
         Arc::new(Mutex::new(Vec::new()))
@@ -89,11 +80,13 @@ mod tests {
     #[test]
     fn runs_a_vec_deque_and_a_linked_list_in_order() {
         let log = log();
-        let deque: VecDeque<Box<dyn Frame>> =
-            (1..=2).map(|id| Recording::new(id, &log).boxed()).collect();
+        let deque: VecDeque<FrameBox> = (1..=2)
+            .map(|id| Recording::new(id, &log).into_box())
+            .collect();
         CollectionFrame::new(9, deque, None).execute().unwrap();
-        let list: LinkedList<Box<dyn Frame>> =
-            (3..=4).map(|id| Recording::new(id, &log).boxed()).collect();
+        let list: LinkedList<FrameBox> = (3..=4)
+            .map(|id| Recording::new(id, &log).into_box())
+            .collect();
         CollectionFrame::new(9, list, None).execute().unwrap();
         assert_eq!(*log.lock().unwrap(), [1, 2, 3, 4]);
     }
@@ -105,10 +98,10 @@ mod tests {
         *dead.header_mut() =
             FrameHeader::with_kill_switch(2, Some(Arc::new(AtomicBool::new(true))));
         let batch: Batch = vec![
-            Recording::new(1, &log).boxed(),
-            dead.boxed(),
-            Recording::failing(3, &log, || FrameError::failed("member failed")).boxed(),
-            Recording::new(4, &log).boxed(),
+            Recording::new(1, &log).into_box(),
+            dead.into_box(),
+            Recording::failing(3, &log, || FrameError::failed("member failed")).into_box(),
+            Recording::new(4, &log).into_box(),
         ];
         let mut frame = CollectionFrame::new(9, batch, None);
         assert!(!frame.execute().unwrap_err().is_cancelled());
@@ -120,9 +113,9 @@ mod tests {
         let log = log();
         let mut frame = CollectionFrame::new(9, Batch::new(), None);
         frame.execute().unwrap();
-        frame.frames_mut().push(Recording::new(1, &log).boxed());
+        frame.frames_mut().push(Recording::new(1, &log).into_box());
         frame.execute().unwrap();
-        let old = frame.replace(vec![Recording::new(2, &log).boxed()]);
+        let old = frame.replace(vec![Recording::new(2, &log).into_box()]);
         assert_eq!(old.len(), 1);
         assert_eq!(frame.frames().len(), 1);
         frame.execute().unwrap();
@@ -139,17 +132,17 @@ mod tests {
                 move |id, batch| {
                     CollectionFrame::with_recycler(id, batch, Some(recycler.clone()), None)
                 },
-                |batch, frame: &mut CollectionFrame<Batch>| {
+                |batch, frame: &mut TypedFrame<CollectionFrame<Batch>>| {
                     frame.replace(batch);
                 },
             ))
             .unwrap();
 
-        let frame = manager.get_or_create(vec![Recording::new(1, &log).boxed()]);
-        run(frame);
-        let reused = manager.get_or_create(vec![Recording::new(2, &log).boxed()]);
+        let frame = manager.get_or_create(vec![Recording::new(1, &log).into_box()]);
+        run(frame.into_box());
+        let reused = manager.get_or_create(vec![Recording::new(2, &log).into_box()]);
         assert_eq!(manager.total_recycled(), 1);
-        run(reused);
+        run(reused.into_box());
         assert_eq!(*log.lock().unwrap(), [1, 2]);
         assert_eq!(manager.recycle_queue_size(), 1);
     }

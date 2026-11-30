@@ -1,5 +1,5 @@
 use super::FrameFactory;
-use crate::frames::Frame;
+use crate::frames::{Frame, TypedFrame};
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use std::fmt;
 use std::sync::{Arc, Weak};
@@ -20,16 +20,16 @@ const MIN_BATCH: usize = 256;
 /// Frames only hold a weak reference to the pool, so frames still in the queue never keep it alive,
 /// and frames returned after the manager is dropped are simply dropped.
 pub struct FrameManager<D, F> {
-    consumer: Consumer<Box<F>, Single>,
-    producer: Arc<Producer<Box<F>, Multi>>,
-    buffer: Vec<Box<F>>,
+    consumer: Consumer<TypedFrame<F>, Single>,
+    producer: Arc<Producer<TypedFrame<F>, Multi>>,
+    buffer: Vec<TypedFrame<F>>,
     batch: usize,
     capacity: usize,
     factory: Option<FrameFactory<D, F>>,
     total_recycled: u64,
 }
 
-impl<D, F> FrameManager<D, F> {
+impl<D, F: Frame> FrameManager<D, F> {
     /// A pool holding up to [`DEFAULT_CAPACITY`] returned frames.
     pub fn new() -> Self {
         Self::with_capacity(DEFAULT_CAPACITY)
@@ -86,7 +86,7 @@ impl<D, F> FrameManager<D, F> {
     }
 
     /// Returns `frame` to the pool. False, dropping the frame, when the recycle queue is full.
-    pub fn recycle(&self, frame: Box<F>) -> bool {
+    pub fn recycle(&self, frame: TypedFrame<F>) -> bool {
         self.producer.offer(frame).is_ok()
     }
 
@@ -105,7 +105,7 @@ impl<D, F> FrameManager<D, F> {
     }
 
     /// A returned frame, if there is one.
-    pub fn get(&mut self) -> Option<Box<F>> {
+    pub fn get(&mut self) -> Option<TypedFrame<F>> {
         if self.buffer.is_empty() {
             let buffer = &mut self.buffer;
             let drained = self
@@ -142,15 +142,13 @@ impl<D, F> FrameManager<D, F> {
     pub fn copy_empty(&self) -> Self {
         Self::with_capacity(self.capacity)
     }
-}
 
-impl<D, F: Frame> FrameManager<D, F> {
     /// A returned frame refilled with `data`, or a new frame made from it.
     ///
     /// # Panics
     ///
     /// Panics if no factory has been [set](Self::set_factory).
-    pub fn get_or_create(&mut self, data: D) -> Box<F> {
+    pub fn get_or_create(&mut self, data: D) -> TypedFrame<F> {
         let recycled = self.get();
         let factory = self
             .factory
@@ -166,13 +164,13 @@ impl<D, F: Frame> FrameManager<D, F> {
     }
 }
 
-impl<D, F> Default for FrameManager<D, F> {
+impl<D, F: Frame> Default for FrameManager<D, F> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<D, F> fmt::Debug for FrameManager<D, F> {
+impl<D, F: Frame> fmt::Debug for FrameManager<D, F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FrameManager")
             .field("capacity", &self.capacity)
@@ -189,13 +187,13 @@ impl<D, F> fmt::Debug for FrameManager<D, F> {
 /// A frame that belongs to a pool keeps its recycler and returns itself with
 /// [`recycle_owned`](Self::recycle_owned).
 pub struct Recycler<F> {
-    producer: Weak<Producer<Box<F>, Multi>>,
+    producer: Weak<Producer<TypedFrame<F>, Multi>>,
 }
 
-impl<F> Recycler<F> {
+impl<F: Frame> Recycler<F> {
     /// Returns `frame` to the pool. False, dropping the frame, when the queue is full or the pool is
     /// gone.
-    pub fn recycle(&self, frame: Box<F>) -> bool {
+    pub fn recycle(&self, frame: TypedFrame<F>) -> bool {
         match self.producer.upgrade() {
             Some(producer) => producer.offer(frame).is_ok(),
             None => false,
@@ -205,27 +203,27 @@ impl<F> Recycler<F> {
     /// Returns `frame` to the pool named by the recycler `recycler` finds inside it, if any.
     ///
     /// ```
-    /// # use euhedral_core::frames::{Frame, FrameHeader};
+    /// # use euhedral_core::frames::{Frame, FrameHeader, TypedFrame};
     /// # use euhedral_core::impls::{FrameManager, Recycler};
     /// struct Pooled {
-    ///     header: FrameHeader,
     ///     recycler: Option<Recycler<Pooled>>,
     /// }
     ///
     /// impl Frame for Pooled {
-    ///     fn header(&self) -> &FrameHeader { &self.header }
-    ///     fn header_mut(&mut self) -> &mut FrameHeader { &mut self.header }
-    ///     fn recycle(self: Box<Self>) {
-    ///         Recycler::recycle_owned(self, |frame| frame.recycler.as_ref());
+    ///     fn recycle(frame: TypedFrame<Self>) {
+    ///         Recycler::recycle_owned(frame, |frame| frame.recycler.as_ref());
     ///     }
     /// }
     ///
     /// let mut manager = FrameManager::<(), Pooled>::new();
-    /// let frame = Box::new(Pooled { header: FrameHeader::new(1), recycler: Some(manager.recycler()) });
+    /// let frame = TypedFrame::new(FrameHeader::new(1), Pooled { recycler: Some(manager.recycler()) });
     /// frame.do_finally();
     /// assert!(manager.get().is_some());
     /// ```
-    pub fn recycle_owned(frame: Box<F>, recycler: impl FnOnce(&F) -> Option<&Recycler<F>>) -> bool {
+    pub fn recycle_owned(
+        frame: TypedFrame<F>,
+        recycler: impl FnOnce(&F) -> Option<&Recycler<F>>,
+    ) -> bool {
         let Some(producer) = recycler(&frame).and_then(|recycler| recycler.producer.upgrade())
         else {
             return false;
@@ -244,7 +242,7 @@ impl<F> Recycler<F> {
     }
 }
 
-impl<F> Clone for Recycler<F> {
+impl<F: Frame> Clone for Recycler<F> {
     fn clone(&self) -> Self {
         Self {
             producer: Weak::clone(&self.producer),
@@ -252,7 +250,7 @@ impl<F> Clone for Recycler<F> {
     }
 }
 
-impl<F> fmt::Debug for Recycler<F> {
+impl<F: Frame> fmt::Debug for Recycler<F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Recycler")
             .field("live", &(self.producer.strong_count() > 0))

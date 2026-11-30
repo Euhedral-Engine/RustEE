@@ -18,7 +18,7 @@
     reason = "links are kept until the source drops, so the pointer a pusher read stays valid"
 )]
 
-use crate::frames::{Failure, Frame, FrameError};
+use crate::frames::{Failure, FrameBox, FrameError};
 use crate::generics::{AlreadyAttached, FastReceiver, LatticeReceiver, LatticeSource};
 use std::panic::{self, AssertUnwindSafe};
 use std::ptr;
@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::thread;
 
-type BeforeEach = Box<dyn Fn(&dyn Frame) + Send + Sync>;
+type BeforeEach = Box<dyn Fn(&FrameBox) + Send + Sync>;
 type AfterEach = Box<dyn Fn() + Send + Sync>;
 
 /// The `downstream` word of a completed source. Never the address of a link: no allocation sits at address 8.
@@ -101,7 +101,7 @@ impl LatticeHotSource {
     }
 
     /// Runs `hook` with each frame just before it is pushed.
-    pub fn before_each(mut self, hook: impl Fn(&dyn Frame) + Send + Sync + 'static) -> Self {
+    pub fn before_each(mut self, hook: impl Fn(&FrameBox) + Send + Sync + 'static) -> Self {
         self.before_each = Some(Box::new(hook));
         self
     }
@@ -119,7 +119,7 @@ impl LatticeHotSource {
     /// A frame accepted while another thread completes the source may still reach the downstream
     /// being detached.
     #[inline]
-    pub fn accept(&self, frame: Box<dyn Frame>) {
+    pub fn accept(&self, frame: FrameBox) {
         // SAFETY: `&self` borrows the source.
         let link = unsafe { link_in(self.downstream.load(Ordering::Acquire)) };
         if self.before_each.is_none() && self.after_each.is_none() {
@@ -136,13 +136,13 @@ impl LatticeHotSource {
 
     #[cold]
     #[inline(never)]
-    fn accept_with_hooks(&self, frame: Box<dyn Frame>, link: Option<&Link>) {
+    fn accept_with_hooks(&self, frame: FrameBox, link: Option<&Link>) {
         if link.is_none() {
             frame.do_finally_with_error(FrameError::failed("the source has no downstream"));
             return;
         }
         if let Some(before_each) = &self.before_each
-            && let Err(panic) = panic::catch_unwind(AssertUnwindSafe(|| before_each(&*frame)))
+            && let Err(panic) = panic::catch_unwind(AssertUnwindSafe(|| before_each(&frame)))
         {
             frame.do_finally_with_error(FrameError::failed("the source's before-hook panicked"));
             panic::resume_unwind(panic);
@@ -233,8 +233,8 @@ impl LatticeSource for LatticeHotSource {
     /// Frames are only pushed, so there is never anything to pull.
     fn pull(
         &self,
-        _consumer: &mut dyn FnMut(Box<dyn Frame>),
-        _stop: &mut dyn FnMut(&dyn Frame) -> bool,
+        _consumer: &mut dyn FnMut(FrameBox),
+        _stop: &mut dyn FnMut(&FrameBox) -> bool,
         _demand: u64,
     ) -> u64 {
         0
@@ -330,7 +330,7 @@ mod tests {
     }
 
     impl LatticeReceiver for Leading {
-        fn push(&self, _frame: Box<dyn Frame>) {
+        fn push(&self, _frame: FrameBox) {
             self.pushes.fetch_add(1, Ordering::SeqCst);
             if self.before.load(Ordering::SeqCst) == self.after.load(Ordering::SeqCst) + 1 {
                 self.led.fetch_add(1, Ordering::SeqCst);
@@ -470,34 +470,31 @@ mod tests {
 
     /// A frame that reports how it was finished.
     struct Counted {
-        header: FrameHeader,
         outcomes: Arc<Outcomes>,
     }
 
     impl Counted {
-        fn new(id: u64, outcomes: &Arc<Outcomes>) -> Box<Self> {
-            Box::new(Self {
-                header: FrameHeader::new(id),
-                outcomes: outcomes.clone(),
-            })
+        #[allow(
+            clippy::new_ret_no_self,
+            reason = "test fixture constructs a type-erased FrameBox directly"
+        )]
+        fn new(id: u64, outcomes: &Arc<Outcomes>) -> FrameBox {
+            FrameBox::new(
+                FrameHeader::new(id),
+                Self {
+                    outcomes: outcomes.clone(),
+                },
+            )
         }
     }
 
-    impl Frame for Counted {
-        fn header(&self) -> &FrameHeader {
-            &self.header
+    impl crate::frames::Frame for Counted {
+        fn do_finally(frame: crate::frames::TypedFrame<Self>) {
+            frame.outcomes.finished.fetch_add(1, Ordering::SeqCst);
         }
 
-        fn header_mut(&mut self) -> &mut FrameHeader {
-            &mut self.header
-        }
-
-        fn do_finally(self: Box<Self>) {
-            self.outcomes.finished.fetch_add(1, Ordering::SeqCst);
-        }
-
-        fn do_finally_with_error(self: Box<Self>, _error: FrameError) {
-            self.outcomes.failed.fetch_add(1, Ordering::SeqCst);
+        fn do_finally_with_error(frame: crate::frames::TypedFrame<Self>, _error: FrameError) {
+            frame.outcomes.failed.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -517,7 +514,7 @@ mod tests {
     }
 
     impl LatticeReceiver for Tally {
-        fn push(&self, frame: Box<dyn Frame>) {
+        fn push(&self, frame: FrameBox) {
             self.pushes.fetch_add(1, Ordering::SeqCst);
             frame.do_finally();
         }
@@ -828,7 +825,7 @@ mod tests {
     }
 
     impl LatticeReceiver for PanicsOnPush {
-        fn push(&self, _frame: Box<dyn Frame>) {
+        fn push(&self, _frame: FrameBox) {
             panic!("the receiver failed");
         }
 

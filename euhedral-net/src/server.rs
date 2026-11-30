@@ -33,7 +33,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::frames::{Frame, FrameHeader};
+use euhedral_core::frames::{Frame, FrameBox, FrameHeader};
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, SourceCell};
 use euhedral_core::ingest::QueueIngestSink;
 use euhedral_data_structures::atomics::CachePadded;
@@ -109,34 +109,26 @@ impl Default for ServerConfig {
 /// worker; `reply` is not tied to the call. A closure of the same shape is a `Handler`.
 pub trait Handler: Send + Sync + 'static {
     /// Takes a request and the right to answer it.
-    fn handle(&self, request: Request, reply: Responder) -> Box<dyn Frame>;
+    fn handle(&self, request: Request, reply: Responder) -> FrameBox;
 }
 
 impl<F> Handler for F
 where
-    F: Fn(Request, Responder) -> Box<dyn Frame> + Send + Sync + 'static,
+    F: Fn(Request, Responder) -> FrameBox + Send + Sync + 'static,
 {
-    fn handle(&self, request: Request, reply: Responder) -> Box<dyn Frame> {
+    fn handle(&self, request: Request, reply: Responder) -> FrameBox {
         self(request, reply)
     }
 }
 
 /// A frame that does nothing: what a handler returns when it has answered at once.
-pub fn no_work() -> Box<dyn Frame> {
-    Box::new(NoWork(FrameHeader::new(0)))
+pub fn no_work() -> FrameBox {
+    FrameBox::new(FrameHeader::new(0), NoWork)
 }
 
-struct NoWork(FrameHeader);
+struct NoWork;
 
-impl Frame for NoWork {
-    fn header(&self) -> &FrameHeader {
-        &self.0
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.0
-    }
-}
+impl Frame for NoWork {}
 
 /// What a program can read about a running server, each a count since it started (`open` is the number now).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -238,7 +230,7 @@ pub(crate) enum ListenerEvent {
     /// The connection in registry slot `usize` ended.
     Closed(usize),
     /// Stop; the frame is offered when the server is stopped.
-    Stop(Box<dyn Frame>),
+    Stop(FrameBox),
     /// The back-off after a failed accept is over.
     Retry,
     /// The last [`ServerHandle`] is gone: nothing can ask for a stop any more.
@@ -284,7 +276,7 @@ struct ListenerState {
     /// The listener's source has ended.
     completed: bool,
     /// The frames to offer when the server is stopped.
-    stops: Vec<Box<dyn Frame>>,
+    stops: Vec<FrameBox>,
 }
 
 /// What a server's frames share. Nothing in it belongs to the caller.
@@ -577,7 +569,7 @@ impl ServerHandle {
     /// is sent if its connection is open (the request is answered with `Connection: close`) and discarded
     /// otherwise. A lingering close is cut to `stop_linger_limit`. The sink is the one thing the server keeps: it
     /// reports the stop, and one asked for later, until the last handle is dropped; it must live that long.
-    pub fn stop(&self, stopped: Box<dyn Frame>) {
+    pub fn stop(&self, stopped: FrameBox) {
         let shared = &self.core.shared;
         shared.stop_requested.store(true, Ordering::Release);
         shared.post_listener(ListenerEvent::Stop(stopped));
@@ -694,8 +686,8 @@ impl LatticeSource for Shared {
     /// Hands out nothing: the listener's work is its key frame, which only `request` pushes.
     fn pull(
         &self,
-        _consumer: &mut dyn FnMut(Box<dyn Frame>),
-        _stop: &mut dyn FnMut(&dyn Frame) -> bool,
+        _consumer: &mut dyn FnMut(FrameBox),
+        _stop: &mut dyn FnMut(&FrameBox) -> bool,
         _demand: u64,
     ) -> u64 {
         0
@@ -775,7 +767,7 @@ mod tests {
         }
 
         /// Stops the server, which cancels the accept, and reaps and pulls until the accept's frame comes out.
-        fn stop_and_hand_out(&self) -> Vec<Box<dyn Frame>> {
+        fn stop_and_hand_out(&self) -> Vec<FrameBox> {
             self.post(ListenerEvent::Stop(no_work()));
             self.run_inbox();
             let mut frames = Vec::new();
@@ -870,7 +862,6 @@ mod tests {
 
     /// A frame that signals the test thread once it runs.
     struct NotifyFrame {
-        header: FrameHeader,
         #[allow(
             clippy::disallowed_types,
             reason = "test fixture: signals the test thread when the stop notification runs"
@@ -879,15 +870,7 @@ mod tests {
     }
 
     impl Frame for NotifyFrame {
-        fn header(&self) -> &FrameHeader {
-            &self.header
-        }
-
-        fn header_mut(&mut self) -> &mut FrameHeader {
-            &mut self.header
-        }
-
-        fn execute(&mut self) -> Result<(), FrameError> {
+        fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
             let _ = self.tx.send(());
             Ok(())
         }
@@ -897,15 +880,9 @@ mod tests {
         clippy::disallowed_types,
         reason = "test fixture: creates a one-shot channel for the stop notification"
     )]
-    fn stop_signal() -> (Box<dyn Frame>, Receiver<()>) {
+    fn stop_signal() -> (FrameBox, Receiver<()>) {
         let (tx, rx) = channel();
-        (
-            Box::new(NotifyFrame {
-                header: FrameHeader::new(7),
-                tx,
-            }),
-            rx,
-        )
+        (FrameBox::new(FrameHeader::new(7), NotifyFrame { tx }), rx)
     }
 
     fn test_lattice() -> Arc<ControlPlaneLattice> {

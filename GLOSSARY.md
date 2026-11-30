@@ -117,7 +117,7 @@ Compose these, and the structure enforces order or exclusivity.
    `FrameHeader::with_kill_switch` shares a kill switch with the other frames of one piece of work.
    `randomize_hash(seed)` makes the frame unordered; `set_origin` and `set_routing_policy` bind it near a
    CPU.
-2. **Offer.** Hand the `Box<dyn Frame>` to a source or sink (`QueueIngestSink::offer`, `Lake::offer`,
+2. **Offer.** Hand the `FrameBox` to a source or sink (`QueueIngestSink::offer`, `Lake::offer`,
    `LatticeHotSource::accept`). A sink that cannot take it (completed, closed, a lake with no unit
    admitted) returns the same frame in `Err`. `LatticeHotSource::accept` has no `Err`: it finishes a frame
    it cannot push with `do_finally_with_error`.

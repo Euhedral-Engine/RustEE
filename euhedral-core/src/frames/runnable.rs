@@ -1,4 +1,4 @@
-use super::{Frame, FrameError, FrameHeader};
+use super::{Frame, FrameError, FrameHeader, TypedFrame};
 use crate::impls::Recycler;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -8,14 +8,13 @@ pub type Task = Arc<dyn Fn() + Send + Sync>;
 
 /// A frame that runs a task.
 pub struct RunnableFrame {
-    header: FrameHeader,
     task: Task,
     recycler: Option<Recycler<RunnableFrame>>,
 }
 
 impl RunnableFrame {
     /// An ordered frame that runs `task` and is dropped when it finishes.
-    pub fn new(id_hash: u64, task: Task) -> Self {
+    pub fn new(id_hash: u64, task: Task) -> TypedFrame<Self> {
         Self::with_recycler(id_hash, task, None, None)
     }
 
@@ -25,31 +24,22 @@ impl RunnableFrame {
         task: Task,
         recycler: Option<Recycler<RunnableFrame>>,
         kill_switch: Option<Arc<AtomicBool>>,
-    ) -> Self {
-        Self {
-            header: FrameHeader::with_kill_switch(id_hash, kill_switch),
-            task,
-            recycler,
-        }
+    ) -> TypedFrame<Self> {
+        TypedFrame::new(
+            FrameHeader::with_kill_switch(id_hash, kill_switch),
+            Self { task, recycler },
+        )
     }
 }
 
 impl Frame for RunnableFrame {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
-    fn execute(&mut self) -> Result<(), FrameError> {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         (self.task)();
         Ok(())
     }
 
-    fn recycle(self: Box<Self>) {
-        Recycler::recycle_owned(self, |frame| frame.recycler.as_ref());
+    fn recycle(frame: TypedFrame<Self>) {
+        Recycler::recycle_owned(frame, |frame| frame.recycler.as_ref());
     }
 }
 
@@ -95,11 +85,11 @@ mod tests {
 
         let frame = manager.get_or_create(());
         let first = &*frame as *const RunnableFrame;
-        run(frame);
+        run(frame.into_box());
         assert_eq!(manager.recycle_queue_size(), 1);
         let again = manager.get_or_create(());
         assert_eq!(&*again as *const RunnableFrame, first);
-        run(again);
+        run(again.into_box());
         assert_eq!(count.load(Ordering::Relaxed), 2);
     }
 
@@ -117,7 +107,7 @@ mod tests {
         frame.kill();
         assert!(kill_switch.load(Ordering::Acquire));
 
-        run(Box::new(frame));
+        run(frame.into_box());
         assert_eq!(count.load(Ordering::Relaxed), 0);
         assert_eq!(manager.recycle_queue_size(), 1);
     }

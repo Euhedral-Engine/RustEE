@@ -11,7 +11,7 @@
 //! (default 40): the mean and P0, P25, P50, P90, P99, P100. Run it alone on the machine.
 
 use euhedral_core::flow_control::{LatticeEdge, LatticeNode, LatticeVertex, UpstreamRegistry};
-use euhedral_core::frames::{BenchmarkFrame, Failure, Frame};
+use euhedral_core::frames::{BenchmarkFrame, Failure, FrameBox};
 use euhedral_core::generics::{DownstreamSlot, LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_hardware_utils::util::CpuSet;
 use std::hint::black_box;
@@ -27,7 +27,7 @@ impl LatticeTerminal for Sink {
 }
 
 impl LatticeReceiver for Sink {
-    fn push(&self, frame: Box<dyn Frame>) {
+    fn push(&self, frame: FrameBox) {
         black_box(&frame);
     }
     fn on_complete(&self) {}
@@ -41,8 +41,8 @@ impl LatticeSource for Nothing {
     fn add_downstream(self: Arc<Self>, _downstream: Arc<dyn LatticeReceiver>) {}
     fn pull(
         &self,
-        _consumer: &mut dyn FnMut(Box<dyn Frame>),
-        _stop: &mut dyn FnMut(&dyn Frame) -> bool,
+        _consumer: &mut dyn FnMut(FrameBox),
+        _stop: &mut dyn FnMut(&FrameBox) -> bool,
         _demand: u64,
     ) -> u64 {
         0
@@ -106,7 +106,7 @@ fn main() {
         let start = Instant::now();
         for _ in 0..ops {
             next = next.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let frame: Box<dyn Frame> = Box::new(BenchmarkFrame::new(next, None));
+            let frame: FrameBox = BenchmarkFrame::new(next, None).into_box();
             if calibrating {
                 drop(black_box(frame));
             } else {

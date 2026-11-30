@@ -54,7 +54,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use euhedral_core::flow_control::RoutingPolicy;
-use euhedral_core::frames::{Frame, RunnableFrame};
+use euhedral_core::frames::{FrameBox, RunnableFrame};
 use euhedral_core::generics::{DownstreamSlot, LatticeReceiver, LatticeSource, SourceCell};
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::HotScope;
@@ -448,7 +448,7 @@ impl DeferredCalls {
                 out.0.drain();
             }),
         );
-        let mut frame = Box::new(frame) as Box<dyn Frame>;
+        let mut frame = frame.into_box();
         // A drain blocks: the mark a placement policy reads to keep such a frame off the workers that run short work.
         frame
             .header_mut()
@@ -566,8 +566,8 @@ impl LatticeSource for DeferredCalls {
     /// Hands out nothing: the calls leave as key frames, pushed by [`request`](Self::request).
     fn pull(
         &self,
-        _consumer: &mut dyn FnMut(Box<dyn Frame>),
-        _stop: &mut dyn FnMut(&dyn Frame) -> bool,
+        _consumer: &mut dyn FnMut(FrameBox),
+        _stop: &mut dyn FnMut(&FrameBox) -> bool,
         _demand: u64,
     ) -> u64 {
         0
@@ -801,14 +801,14 @@ mod tests {
 
     /// A receiver that keeps the frames pushed to it.
     #[derive(Default)]
-    struct Frames(Mutex<Vec<Box<dyn Frame>>>);
+    struct Frames(Mutex<Vec<FrameBox>>);
 
     impl LatticeTerminal for Frames {
         fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
     }
 
     impl LatticeReceiver for Frames {
-        fn push(&self, frame: Box<dyn Frame>) {
+        fn push(&self, frame: FrameBox) {
             self.0.lock().unwrap().push(frame);
         }
 

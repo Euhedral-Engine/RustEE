@@ -124,7 +124,7 @@ frame, and every time limit is the limit of a socket operation (the back-off aft
 use std::net::TcpListener;
 use std::sync::Arc;
 use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::frames::Frame;
+use euhedral_core::frames::FrameBox;
 use euhedral_core::ingest::QueueIngestSink;
 use euhedral_graph::Completions;
 use euhedral_io::AsyncIo;
@@ -138,7 +138,7 @@ fn start(
 ) -> std::io::Result<()> {
     // `io`, `sink.delegate()` and `timers` are attached to the lattice as upstreams.
     let listener = TcpListener::bind("127.0.0.1:8080")?;
-    let handler = |request: Request, reply: Responder| -> Box<dyn Frame> {
+    let handler = |request: Request, reply: Responder| -> FrameBox {
         // The reply may be sent here, or from the returned frame, or from any later frame on any worker.
         reply.send(Response::with_status(200).with_body(request.target.into_bytes()));
         no_work()
@@ -249,7 +249,7 @@ way to end a call).
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use euhedral_core::frames::Frame;
+use euhedral_core::frames::FrameBox;
 use euhedral_core::ingest::QueueIngestSink;
 use euhedral_io::AsyncIo;
 use euhedral_net::{ClientConfig, Method, Request, request, no_work};
@@ -260,7 +260,7 @@ fn fetch(io: &Arc<AsyncIo>, sink: &Arc<QueueIngestSink>, to: SocketAddr) {
         time_limit: Some(Duration::from_secs(5)), // the whole call: connect, send and receive
         ..ClientConfig::default()
     };
-    request(io, sink, to, &get, config, Box::new(|outcome| -> Box<dyn Frame> {
+    request(io, sink, to, &get, config, Box::new(|outcome| -> FrameBox {
         match outcome {
             Ok(response) => println!("{} {} bytes", response.status, response.body.len()),
             Err(error) => println!("failed: {error}"),

@@ -35,10 +35,10 @@ fn map(vertex: &LatticeVertex, active: &[usize], handles: &[Option<Arc<dyn Latti
 }
 
 /// A frame with `id` whose routing hash is `hash`.
-fn routed(id: u64, hash: u64) -> Box<dyn Frame> {
+fn routed(id: u64, hash: u64) -> FrameBox {
     let mut frame = BenchmarkFrame::new(id, None);
     frame.header_mut().set_routing_hash(hash);
-    Box::new(frame)
+    frame.into_box()
 }
 
 fn same(a: &Arc<dyn LatticeNode>, b: &Arc<LatticeEdge>) -> bool {
@@ -55,7 +55,7 @@ struct DeferredSource {
 }
 
 impl DeferredSource {
-    fn emit(&self, frame: Box<dyn Frame>) {
+    fn emit(&self, frame: FrameBox) {
         let downstream = self.downstream.lock().unwrap().clone().unwrap();
         downstream.push(frame);
     }
@@ -68,8 +68,8 @@ impl LatticeSource for DeferredSource {
 
     fn pull(
         &self,
-        _consumer: &mut dyn FnMut(Box<dyn Frame>),
-        _stop: &mut dyn FnMut(&dyn Frame) -> bool,
+        _consumer: &mut dyn FnMut(FrameBox),
+        _stop: &mut dyn FnMut(&FrameBox) -> bool,
         _demand: u64,
     ) -> u64 {
         assert!(!self.panics.load(Ordering::Relaxed), "the source broke");
@@ -207,7 +207,7 @@ fn frames_route_by_hash() {
 
     assert_eq!(low_receiver.received(), [1]);
     assert_eq!(high_receiver.received(), [2]);
-    assert_eq!(route_by_hash(&*frame(7), 1), 0);
+    assert_eq!(route_by_hash(&frame(7), 1), 0);
 }
 
 #[test]
@@ -723,7 +723,7 @@ impl LatticeTerminal for Counting {
 }
 
 impl LatticeReceiver for Counting {
-    fn push(&self, _frame: Box<dyn Frame>) {
+    fn push(&self, _frame: FrameBox) {
         if self.completions.load(Ordering::SeqCst) > 0 {
             self.late.fetch_add(1, Ordering::SeqCst);
         }
@@ -1325,7 +1325,7 @@ fn a_push_during_a_request_counts_as_work_for_the_worker() {
     #[derive(Default)]
     struct Synchronous {
         downstream: Mutex<Option<Arc<dyn LatticeReceiver>>>,
-        frames: Mutex<Vec<Box<dyn Frame>>>,
+        frames: Mutex<Vec<FrameBox>>,
     }
 
     impl LatticeSource for Synchronous {
@@ -1334,8 +1334,8 @@ fn a_push_during_a_request_counts_as_work_for_the_worker() {
         }
         fn pull(
             &self,
-            _consumer: &mut dyn FnMut(Box<dyn Frame>),
-            _stop: &mut dyn FnMut(&dyn Frame) -> bool,
+            _consumer: &mut dyn FnMut(FrameBox),
+            _stop: &mut dyn FnMut(&FrameBox) -> bool,
             _demand: u64,
         ) -> u64 {
             0
@@ -1443,8 +1443,8 @@ impl LatticeSource for Watched {
 
     fn pull(
         &self,
-        _consumer: &mut dyn FnMut(Box<dyn Frame>),
-        _stop: &mut dyn FnMut(&dyn Frame) -> bool,
+        _consumer: &mut dyn FnMut(FrameBox),
+        _stop: &mut dyn FnMut(&FrameBox) -> bool,
         _demand: u64,
     ) -> u64 {
         self.work();
@@ -1545,8 +1545,8 @@ impl LatticeSource for SerializingSource {
 
     fn pull(
         &self,
-        _consumer: &mut dyn FnMut(Box<dyn Frame>),
-        _stop: &mut dyn FnMut(&dyn Frame) -> bool,
+        _consumer: &mut dyn FnMut(FrameBox),
+        _stop: &mut dyn FnMut(&FrameBox) -> bool,
         _demand: u64,
     ) -> u64 {
         self.in_pull.store(true, Ordering::SeqCst);
@@ -2003,8 +2003,8 @@ impl LatticeSource for Stateful {
 
     fn pull(
         &self,
-        _consumer: &mut dyn FnMut(Box<dyn Frame>),
-        _stop: &mut dyn FnMut(&dyn Frame) -> bool,
+        _consumer: &mut dyn FnMut(FrameBox),
+        _stop: &mut dyn FnMut(&FrameBox) -> bool,
         _demand: u64,
     ) -> u64 {
         0
@@ -2088,7 +2088,7 @@ fn lifecycle_calls_from_another_thread_touch_only_atomics_and_take_effect_on_the
 /// A source whose pull hands out the frames it was given, as an ingest sink does, and whose request pushes nothing.
 #[derive(Default)]
 struct PullSource {
-    frames: Mutex<std::collections::VecDeque<Box<dyn Frame>>>,
+    frames: Mutex<std::collections::VecDeque<FrameBox>>,
 }
 
 impl LatticeSource for PullSource {
@@ -2096,15 +2096,15 @@ impl LatticeSource for PullSource {
 
     fn pull(
         &self,
-        consumer: &mut dyn FnMut(Box<dyn Frame>),
-        stop: &mut dyn FnMut(&dyn Frame) -> bool,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
         demand: u64,
     ) -> u64 {
         let mut frames = self.frames.lock().unwrap();
         let mut pulled = 0;
         while pulled < demand {
             match frames.front() {
-                Some(frame) if !stop(&**frame) => {
+                Some(frame) if !stop(frame) => {
                     consumer(frames.pop_front().unwrap());
                     pulled += 1;
                 }
@@ -2171,7 +2171,7 @@ fn placing_vertex(
 /// Keeps the frames that reach it, to hand them back.
 #[derive(Default)]
 struct Recycler {
-    frames: Mutex<Vec<Box<dyn Frame>>>,
+    frames: Mutex<Vec<FrameBox>>,
 }
 
 impl LatticeTerminal for Recycler {
@@ -2179,7 +2179,7 @@ impl LatticeTerminal for Recycler {
 }
 
 impl LatticeReceiver for Recycler {
-    fn push(&self, frame: Box<dyn Frame>) {
+    fn push(&self, frame: FrameBox) {
         self.frames.lock().unwrap().push(frame);
     }
 
@@ -2188,10 +2188,10 @@ impl LatticeReceiver for Recycler {
     fn on_error(&self, _error: Failure) {}
 }
 
-fn unordered_frame(id: u64) -> Box<dyn Frame> {
+fn unordered_frame(id: u64) -> FrameBox {
     let mut frame = BenchmarkFrame::new(id, None);
     frame.header_mut().randomize_hash(1);
-    Box::new(frame)
+    frame.into_box()
 }
 
 #[test]
@@ -2407,10 +2407,10 @@ fn placing_a_pulled_frame_allocates_nothing() {
         let source = Arc::new(PullSource::default());
         source.frames.lock().unwrap().reserve(512);
         let interceptor = vertex.ingest(source.clone()).unwrap();
-        let mut pool: Vec<Box<dyn Frame>> = (1..=512).map(unordered_frame).collect();
-        let mut direct: Vec<Box<dyn Frame>> = Vec::with_capacity(512);
+        let mut pool: Vec<FrameBox> = (1..=512).map(unordered_frame).collect();
+        let mut direct: Vec<FrameBox> = Vec::with_capacity(512);
         let mut claim = interceptor.try_acquire().unwrap();
-        let mut round = |pool: &mut Vec<Box<dyn Frame>>, direct: &mut Vec<Box<dyn Frame>>| {
+        let mut round = |pool: &mut Vec<FrameBox>, direct: &mut Vec<FrameBox>| {
             source.frames.lock().unwrap().extend(pool.drain(..));
             interceptor.pull(
                 &mut claim,
@@ -2531,7 +2531,7 @@ fn multi_hop_concrete_dispatch_routes_to_cache_and_handles_close_and_custom_node
         fn edge(&self) -> &LatticeEdge {
             &self.edge
         }
-        fn push(&self, frame: Box<dyn Frame>) {
+        fn push(&self, frame: FrameBox) {
             self.receiver.push(frame);
         }
         fn on_error(&self, error: Failure) {
@@ -2718,8 +2718,8 @@ fn request_serving_pushed_preserves_last_push_decides_and_panic_containment() {
         }
         fn pull(
             &self,
-            _consumer: &mut dyn FnMut(Box<dyn Frame>),
-            _stop: &mut dyn FnMut(&dyn Frame) -> bool,
+            _consumer: &mut dyn FnMut(FrameBox),
+            _stop: &mut dyn FnMut(&FrameBox) -> bool,
             _demand: u64,
         ) -> u64 {
             0

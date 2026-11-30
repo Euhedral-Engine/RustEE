@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use euhedral_core::config::{FragmentConfig, IdlePolicy, LatticeConfig};
 use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::frames::{Frame, FrameError, FrameHeader};
+use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::impls::{BaseCloneableObject, DefaultExecutor};
 use euhedral_core::ingest::{IngestSink, QueueIngestSink};
 use euhedral_graph::Completions;
@@ -73,64 +73,40 @@ fn lattice() -> Arc<ControlPlaneLattice> {
 
 /// The stop notification: a frame that tells the test thread.
 struct Notify {
-    header: FrameHeader,
     tx: Sender<()>,
 }
 
 impl Frame for Notify {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
-    fn execute(&mut self) -> Result<(), FrameError> {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         let _ = self.tx.send(());
         Ok(())
     }
 }
 
 /// A frame that tells the test thread it ran.
-fn signal() -> (Box<dyn Frame>, Receiver<()>) {
+fn signal() -> (FrameBox, Receiver<()>) {
     let (tx, rx) = channel();
-    let frame = Notify {
-        header: FrameHeader::new(9),
-        tx,
-    };
-    (Box::new(frame), rx)
+    (FrameBox::new(FrameHeader::new(9), Notify { tx }), rx)
 }
 
 /// A frame that says whether it ran or was dropped without running.
 struct Spy {
-    header: FrameHeader,
     tx: Sender<&'static str>,
     ran: bool,
 }
 
 impl Spy {
-    fn pair() -> (Box<dyn Frame>, Receiver<&'static str>) {
+    fn pair() -> (FrameBox, Receiver<&'static str>) {
         let (tx, rx) = channel();
-        let spy = Spy {
-            header: FrameHeader::new(11),
-            tx,
-            ran: false,
-        };
-        (Box::new(spy), rx)
+        (
+            FrameBox::new(FrameHeader::new(11), Spy { tx, ran: false }),
+            rx,
+        )
     }
 }
 
 impl Frame for Spy {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
-    fn execute(&mut self) -> Result<(), FrameError> {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         self.ran = true;
         let _ = self.tx.send("ran");
         Ok(())
@@ -205,10 +181,12 @@ impl Fixture {
     /// Asks the server to stop and returns at once: when it returns, the request is recorded, so a reply sent
     /// after it is sent after the stop.
     fn begin_stop(&self) {
-        self.handle.stop(Box::new(Notify {
-            header: FrameHeader::new(7),
-            tx: self.notify.clone(),
-        }));
+        self.handle.stop(FrameBox::new(
+            FrameHeader::new(7),
+            Notify {
+                tx: self.notify.clone(),
+            },
+        ));
     }
 
     /// Asks the server to stop and returns when it says it has.
@@ -368,7 +346,7 @@ fn config() -> ServerConfig {
 }
 
 /// Answers every request at once with its target as the body.
-fn echo_target(request: Request, reply: Responder) -> Box<dyn Frame> {
+fn echo_target(request: Request, reply: Responder) -> FrameBox {
     reply.send(Response::with_status(200).with_body(request.target.into_bytes()));
     no_work()
 }
@@ -381,7 +359,7 @@ fn text(response: &Response) -> &str {
 /// the channel and answers (or drops it) when it chooses. `/boom` panics.
 fn parking() -> (impl Handler, Receiver<Parked>) {
     let (tx, rx) = channel::<Parked>();
-    let handler = move |request: Request, reply: Responder| -> Box<dyn Frame> {
+    let handler = move |request: Request, reply: Responder| -> FrameBox {
         match request.target.as_str() {
             "/ok" => reply.send(Response::with_status(200).with_body("ok")),
             "/boom" => panic!("the handler failed"),
@@ -441,13 +419,15 @@ fn a_keep_alive_connection_serves_request_after_request() {
 fn a_pipelined_pair_is_answered_in_order() {
     // The first answer comes from a later frame, the second at once: the order on the wire is still the
     // order of the requests.
-    let handler = |request: Request, reply: Responder| -> Box<dyn Frame> {
+    let handler = |request: Request, reply: Responder| -> FrameBox {
         if request.target == "/first" {
-            Box::new(Later {
-                header: FrameHeader::new(99),
-                reply: Some(reply),
-                target: request.target,
-            })
+            FrameBox::new(
+                FrameHeader::new(99),
+                Later {
+                    reply: Some(reply),
+                    target: request.target,
+                },
+            )
         } else {
             reply.send(Response::with_status(200).with_body(request.target.into_bytes()));
             no_work()
@@ -465,7 +445,7 @@ fn a_pipelined_pair_is_answered_in_order() {
 #[test]
 fn many_pipelined_requests_are_answered_in_order() {
     let count = 64usize;
-    let handler = |request: Request, reply: Responder| -> Box<dyn Frame> {
+    let handler = |request: Request, reply: Responder| -> FrameBox {
         let mut out = request.target.into_bytes();
         if !request.body.is_empty() {
             out.push(b':');
@@ -506,21 +486,12 @@ fn many_pipelined_requests_are_answered_in_order() {
 
 /// A frame that answers from another frame than the handler's own.
 struct Later {
-    header: FrameHeader,
     reply: Option<Responder>,
     target: String,
 }
 
 impl Frame for Later {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
-    fn execute(&mut self) -> Result<(), FrameError> {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         if let Some(reply) = self.reply.take() {
             reply.send(
                 Response::with_status(200).with_body(std::mem::take(&mut self.target).into_bytes()),
@@ -566,50 +537,46 @@ fn connection_close_closes_after_the_reply() {
 fn a_reply_may_be_sent_by_a_later_frame_that_hops_between_workers() {
     /// Hops through the sink a few times, each hop unordered, then answers.
     struct Hop {
-        header: FrameHeader,
         sink: Arc<QueueIngestSink>,
         hops: usize,
         reply: Option<Responder>,
         seen: Arc<AtomicUsize>,
     }
     impl Frame for Hop {
-        fn header(&self) -> &FrameHeader {
-            &self.header
-        }
-        fn header_mut(&mut self) -> &mut FrameHeader {
-            &mut self.header
-        }
-        fn execute(&mut self) -> Result<(), FrameError> {
+        fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
             self.seen.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
-        fn do_finally(mut self: Box<Self>) {
-            if self.hops == 0 {
-                if let Some(reply) = self.reply.take() {
+        fn do_finally(mut frame: TypedFrame<Self>) {
+            if frame.hops == 0 {
+                if let Some(reply) = frame.reply.take() {
                     reply.send(Response::with_status(201).with_body("late"));
                 }
                 return;
             }
-            self.hops -= 1;
-            self.header.randomize_hash(self.hops as u64 + 1);
-            let sink = self.sink.clone();
-            let _ = sink.offer(self);
+            frame.hops -= 1;
+            let seed = frame.hops as u64 + 1;
+            frame.header_mut().randomize_hash(seed);
+            let sink = frame.sink.clone();
+            let _ = sink.offer(frame.into_box());
         }
     }
     let sink_slot: Arc<OnceLock<Arc<QueueIngestSink>>> = Arc::new(OnceLock::new());
     let seen = Arc::new(AtomicUsize::new(0));
     let (slot, count) = (sink_slot.clone(), seen.clone());
-    let handler = move |_request: Request, reply: Responder| -> Box<dyn Frame> {
-        Box::new(Hop {
-            header: FrameHeader::new(5),
-            sink: slot
-                .get()
-                .expect("the sink is set before a request")
-                .clone(),
-            hops: 6,
-            reply: Some(reply),
-            seen: count.clone(),
-        })
+    let handler = move |_request: Request, reply: Responder| -> FrameBox {
+        FrameBox::new(
+            FrameHeader::new(5),
+            Hop {
+                sink: slot
+                    .get()
+                    .expect("the sink is set before a request")
+                    .clone(),
+                hops: 6,
+                reply: Some(reply),
+                seen: count.clone(),
+            },
+        )
     };
     let server = Fixture::start(config(), handler);
     sink_slot.set(server.sink.clone()).ok().unwrap();
@@ -623,7 +590,7 @@ fn a_reply_may_be_sent_by_a_later_frame_that_hops_between_workers() {
 
 #[test]
 fn a_dropped_responder_answers_500_exactly_once() {
-    let handler = |request: Request, reply: Responder| -> Box<dyn Frame> {
+    let handler = |request: Request, reply: Responder| -> FrameBox {
         if request.target == "/drop" {
             drop(reply);
         } else {
@@ -644,7 +611,7 @@ fn a_dropped_responder_answers_500_exactly_once() {
 
 #[test]
 fn a_response_that_cannot_be_written_becomes_a_500() {
-    let handler = |_request: Request, reply: Responder| -> Box<dyn Frame> {
+    let handler = |_request: Request, reply: Responder| -> FrameBox {
         reply.send(Response::with_status(200).header("X", "a\r\nSet-Cookie: b"));
         no_work()
     };
@@ -960,7 +927,7 @@ fn a_peer_that_stops_reading_passes_the_write_limit_and_the_connection_closes() 
     let limit = Duration::from_millis(150);
     let size = 64 * 1024 * 1024;
     let (called_tx, called) = channel::<()>();
-    let handler = move |_request: Request, reply: Responder| -> Box<dyn Frame> {
+    let handler = move |_request: Request, reply: Responder| -> FrameBox {
         reply.send(Response::with_status(200).with_body(vec![b'x'; size]));
         let _ = called_tx.send(());
         no_work()
@@ -1372,7 +1339,7 @@ fn streaming(
     head: impl Fn(&Request) -> Response + Send + Sync + 'static,
 ) -> (impl Handler, Receiver<Started>) {
     let (tx, rx) = channel::<Started>();
-    let handler = move |request: Request, reply: Responder| -> Box<dyn Frame> {
+    let handler = move |request: Request, reply: Responder| -> FrameBox {
         if request.target == "/ok" {
             reply.send(Response::with_status(200).with_body("ok"));
             return no_work();
@@ -1788,7 +1755,7 @@ fn a_stream_head_given_after_the_peer_left_reports_closed_and_is_discarded() {
 
 #[test]
 fn a_continuation_that_panics_drops_the_stream_and_closes_the_connection() {
-    let handler = |request: Request, reply: Responder| -> Box<dyn Frame> {
+    let handler = |request: Request, reply: Responder| -> FrameBox {
         if request.target == "/ok" {
             reply.send(Response::with_status(200).with_body("ok"));
         } else {

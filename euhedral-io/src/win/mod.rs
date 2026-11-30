@@ -48,7 +48,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use euhedral_core::frames::Frame;
+use euhedral_core::frames::FrameBox;
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::ClaimCell;
 
@@ -1583,7 +1583,7 @@ impl Engine {
         held: Held,
         result: io::Result<usize>,
         partial: usize,
-    ) -> Option<Box<dyn Frame>> {
+    ) -> Option<FrameBox> {
         // SAFETY: the slot is `Busy`: this thread has the record.
         let rec = unsafe { &mut *held.rec.as_ptr() };
         let op = rec.op.as_mut().expect("an operation in flight");
@@ -1697,7 +1697,7 @@ impl Engine {
         batch: &mut VecDeque<Packet>,
         later: &mut VecDeque<Packet>,
         room: &mut dyn FnMut() -> bool,
-        offer: &mut dyn FnMut(Box<dyn Frame>) -> bool,
+        offer: &mut dyn FnMut(FrameBox) -> bool,
     ) -> Option<bool> {
         let mut progress = false;
         while let Some(packet) = batch.pop_front() {
@@ -1750,7 +1750,7 @@ impl Engine {
         &self,
         poller: &mut Poller,
         room: &mut dyn FnMut() -> bool,
-        offer: &mut dyn FnMut(Box<dyn Frame>) -> bool,
+        offer: &mut dyn FnMut(FrameBox) -> bool,
     ) -> bool {
         let mut batch: VecDeque<Packet> = std::mem::take(&mut poller.inbox);
         let from_inbox = !batch.is_empty();
@@ -1817,7 +1817,7 @@ impl Engine {
         &self,
         poller: &mut Poller,
         room: &mut dyn FnMut() -> bool,
-        offer: &mut dyn FnMut(Box<dyn Frame>) -> bool,
+        offer: &mut dyn FnMut(FrameBox) -> bool,
     ) -> bool {
         while room() {
             let Some(failed) = poller.failed.poll() else {
@@ -1899,7 +1899,7 @@ fn reset(ov: *mut Overlapped, offset: u64) {
 }
 
 /// The continuation's frame for an ended operation.
-fn conclude(op: Op, result: io::Result<usize>) -> Box<dyn Frame> {
+fn conclude(op: Op, result: io::Result<usize>) -> FrameBox {
     let Op {
         kind, buf, then, ..
     } = op;
@@ -2047,7 +2047,7 @@ impl EngineTrait for Engine {
         }
     }
 
-    fn poll(&self, room: &mut dyn FnMut() -> bool, offer: &mut dyn FnMut(Box<dyn Frame>) -> bool) {
+    fn poll(&self, room: &mut dyn FnMut() -> bool, offer: &mut dyn FnMut(FrameBox) -> bool) {
         // SAFETY: the lattice runs one poll at a time (the reaper cell admits one).
         let mut poller = unsafe { self.poller.enter() };
         let poller = &mut *poller;

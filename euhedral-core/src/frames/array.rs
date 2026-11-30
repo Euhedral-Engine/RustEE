@@ -1,4 +1,4 @@
-use super::{Frame, FrameError, FrameHeader, execute_all};
+use super::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame, execute_all};
 use crate::impls::Recycler;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -8,8 +8,7 @@ use std::sync::atomic::AtomicBool;
 /// Each member that is alive is executed; members are not finalized, and the first member error
 /// ends the batch and becomes the batch's error.
 pub struct ArrayFrame {
-    header: FrameHeader,
-    frames: Box<[Box<dyn Frame>]>,
+    frames: Box<[FrameBox]>,
     recycler: Option<Recycler<ArrayFrame>>,
 }
 
@@ -17,51 +16,45 @@ impl ArrayFrame {
     /// An ordered batch that dies with `kill_switch` and is dropped when it finishes.
     pub fn new(
         id_hash: u64,
-        frames: impl Into<Box<[Box<dyn Frame>]>>,
+        frames: impl Into<Box<[FrameBox]>>,
         kill_switch: Option<Arc<AtomicBool>>,
-    ) -> Self {
+    ) -> TypedFrame<Self> {
         Self::with_recycler(id_hash, frames, None, kill_switch)
     }
 
     /// A batch that returns to `recycler` when it finishes.
     pub fn with_recycler(
         id_hash: u64,
-        frames: impl Into<Box<[Box<dyn Frame>]>>,
+        frames: impl Into<Box<[FrameBox]>>,
         recycler: Option<Recycler<ArrayFrame>>,
         kill_switch: Option<Arc<AtomicBool>>,
-    ) -> Self {
-        Self {
-            header: FrameHeader::with_kill_switch(id_hash, kill_switch),
-            frames: frames.into(),
-            recycler,
-        }
+    ) -> TypedFrame<Self> {
+        TypedFrame::new(
+            FrameHeader::with_kill_switch(id_hash, kill_switch),
+            Self {
+                frames: frames.into(),
+                recycler,
+            },
+        )
     }
 
-    pub fn frames(&self) -> &[Box<dyn Frame>] {
+    pub fn frames(&self) -> &[FrameBox] {
         &self.frames
     }
 
     /// Swaps in a new batch and hands back the old one.
-    pub fn replace(&mut self, frames: impl Into<Box<[Box<dyn Frame>]>>) -> Box<[Box<dyn Frame>]> {
+    pub fn replace(&mut self, frames: impl Into<Box<[FrameBox]>>) -> Box<[FrameBox]> {
         std::mem::replace(&mut self.frames, frames.into())
     }
 }
 
 impl Frame for ArrayFrame {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
-    fn execute(&mut self) -> Result<(), FrameError> {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         execute_all(self.frames.iter_mut())
     }
 
-    fn recycle(self: Box<Self>) {
-        Recycler::recycle_owned(self, |frame| frame.recycler.as_ref());
+    fn recycle(frame: TypedFrame<Self>) {
+        Recycler::recycle_owned(frame, |frame| frame.recycler.as_ref());
     }
 }
 
@@ -80,8 +73,9 @@ mod tests {
     #[test]
     fn executes_every_member_in_order() {
         let log = log();
-        let members: Vec<Box<dyn Frame>> =
-            (1..=3).map(|id| Recording::new(id, &log).boxed()).collect();
+        let members: Vec<FrameBox> = (1..=3)
+            .map(|id| Recording::new(id, &log).into_box())
+            .collect();
         let mut batch = ArrayFrame::new(9, members, None);
         assert_eq!(batch.frames().len(), 3);
         batch.execute().unwrap();
@@ -97,9 +91,9 @@ mod tests {
         let mut batch = ArrayFrame::new(
             9,
             vec![
-                Recording::new(1, &log).boxed(),
-                skipped.boxed(),
-                Recording::new(3, &log).boxed(),
+                Recording::new(1, &log).into_box(),
+                skipped.into_box(),
+                Recording::new(3, &log).into_box(),
             ],
             None,
         );
@@ -113,9 +107,9 @@ mod tests {
         let mut batch = ArrayFrame::new(
             9,
             vec![
-                Recording::new(1, &log).boxed(),
-                Recording::failing(2, &log, || FrameError::failed("member failed")).boxed(),
-                Recording::new(3, &log).boxed(),
+                Recording::new(1, &log).into_box(),
+                Recording::failing(2, &log, || FrameError::failed("member failed")).into_box(),
+                Recording::new(3, &log).into_box(),
             ],
             None,
         );
@@ -130,8 +124,8 @@ mod tests {
         let mut batch = ArrayFrame::new(
             9,
             vec![
-                Recording::failing(1, &log, || FrameError::Cancelled).boxed(),
-                Recording::new(2, &log).boxed(),
+                Recording::failing(1, &log, || FrameError::Cancelled).into_box(),
+                Recording::new(2, &log).into_box(),
             ],
             None,
         );
@@ -147,10 +141,10 @@ mod tests {
     #[test]
     fn replace_swaps_the_batch() {
         let log = log();
-        let mut batch = ArrayFrame::new(9, vec![Recording::new(1, &log).boxed()], None);
+        let mut batch = ArrayFrame::new(9, vec![Recording::new(1, &log).into_box()], None);
         let old = batch.replace(vec![
-            Recording::new(2, &log).boxed(),
-            Recording::new(3, &log).boxed(),
+            Recording::new(2, &log).into_box(),
+            Recording::new(3, &log).into_box(),
         ]);
         assert_eq!(old.len(), 1);
         assert_eq!(old[0].header().id_hash(), 1);
@@ -161,26 +155,26 @@ mod tests {
     #[test]
     fn a_pooled_batch_returns_when_finished_or_killed() {
         let log = log();
-        let manager = FrameManager::<Vec<Box<dyn Frame>>, ArrayFrame>::new();
+        let manager = FrameManager::<Vec<FrameBox>, ArrayFrame>::new();
         let kill_switch = Arc::new(AtomicBool::new(false));
         let batch = ArrayFrame::with_recycler(
             9,
-            vec![Recording::new(1, &log).boxed()],
+            vec![Recording::new(1, &log).into_box()],
             Some(manager.recycler()),
             Some(kill_switch.clone()),
         );
-        run(Box::new(batch));
+        run(batch.into_box());
         assert_eq!(manager.recycle_queue_size(), 1);
 
         let killed = ArrayFrame::with_recycler(
             9,
-            vec![Recording::new(2, &log).boxed()],
+            vec![Recording::new(2, &log).into_box()],
             Some(manager.recycler()),
             Some(kill_switch.clone()),
         );
         killed.kill();
         assert!(kill_switch.load(Ordering::Acquire));
-        run(Box::new(killed));
+        run(killed.into_box());
         assert_eq!(manager.recycle_queue_size(), 2);
         assert_eq!(*log.lock().unwrap(), [1]);
     }
@@ -188,14 +182,14 @@ mod tests {
     #[test]
     fn a_failed_batch_is_still_returned() {
         let log = log();
-        let manager = FrameManager::<Vec<Box<dyn Frame>>, ArrayFrame>::new();
+        let manager = FrameManager::<Vec<FrameBox>, ArrayFrame>::new();
         let batch = ArrayFrame::with_recycler(
             9,
-            vec![Recording::failing(1, &log, || FrameError::failed("boom")).boxed()],
+            vec![Recording::failing(1, &log, || FrameError::failed("boom")).into_box()],
             Some(manager.recycler()),
             None,
         );
-        run(Box::new(batch));
+        run(batch.into_box());
         assert_eq!(manager.recycle_queue_size(), 1);
     }
 }

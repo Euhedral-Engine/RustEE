@@ -25,7 +25,6 @@
 //! dropped with the operation in flight, or the lattice discarded the frame), the call's drop runs `then` with
 //! [`NetError::Abandoned`]. The socket is closed before `then` runs.
 
-use std::any::Any;
 use std::error::Error;
 use std::fmt::{self, Formatter};
 use std::io;
@@ -38,7 +37,7 @@ use std::os::windows::io::AsRawSocket;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use euhedral_core::frames::{Frame, FrameError, FrameHeader};
+use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader};
 use euhedral_core::ingest::QueueIngestSink;
 use euhedral_io::{
     AsyncIo, Continuation, IoBuf, IoDone, LimitPassed, OpOptions, OwnedSock, RawSock,
@@ -398,40 +397,33 @@ fn classify(error: ParseError) -> NetError {
 /// The frame an operation's continuation returns: it carries the call and what the operation brought, and its
 /// `execute` runs the next step.
 struct Step {
-    header: FrameHeader,
     work: Option<(Box<Call>, Event)>,
 }
 
 impl Step {
-    fn frame(call: Box<Call>, event: Event) -> Box<dyn Frame> {
-        Box::new(Step {
-            header: FrameHeader::new(0),
-            work: Some((call, event)),
-        })
+    fn frame(call: Box<Call>, event: Event) -> FrameBox {
+        FrameBox::new(
+            FrameHeader::new(0),
+            Step {
+                work: Some((call, event)),
+            },
+        )
     }
 
     /// Unwraps a `Step` returned from a refused `AsyncIo` submission and advances its `Call`
     /// directly without invoking `Frame::execute` or `Frame::do_finally` outside a fragment.
-    fn finish_refused(frame: Box<dyn Frame>) {
-        let step = (frame as Box<dyn Any>)
+    fn finish_refused(frame: FrameBox) {
+        let mut step = frame
             .downcast::<Step>()
             .expect("Call continuation always builds a Step");
-        if let Some((call, event)) = step.work {
+        if let Some((call, event)) = step.work.take() {
             call.advance(event);
         }
     }
 }
 
 impl Frame for Step {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
-    fn execute(&mut self) -> Result<(), FrameError> {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         if let Some((call, event)) = self.work.take() {
             call.advance(event);
         }
@@ -496,13 +488,12 @@ pub fn request(
 
 #[cfg(test)]
 mod tests {
-    use std::any::Any;
     use std::io::ErrorKind;
     use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Weak};
 
-    use euhedral_core::frames::{Failure, Frame, FrameHeader};
+    use euhedral_core::frames::{Failure, Frame, FrameBox, FrameHeader};
     use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
     use euhedral_core::ingest::{IngestSink, QueueIngestSink};
     use euhedral_io::AsyncIo;
@@ -518,7 +509,7 @@ mod tests {
     }
 
     impl LatticeReceiver for Attached {
-        fn push(&self, _frame: Box<dyn Frame>) {}
+        fn push(&self, _frame: FrameBox) {}
         fn on_complete(&self) {}
         fn on_error(&self, _error: Failure) {}
     }
@@ -530,19 +521,10 @@ mod tests {
     }
 
     struct OutcomeFrame {
-        header: FrameHeader,
         outcome: Option<Result<Response, NetError>>,
     }
 
-    impl Frame for OutcomeFrame {
-        fn header(&self) -> &FrameHeader {
-            &self.header
-        }
-
-        fn header_mut(&mut self) -> &mut FrameHeader {
-            &mut self.header
-        }
-    }
+    impl Frame for OutcomeFrame {}
 
     fn loopback() -> SocketAddr {
         SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9))
@@ -553,7 +535,8 @@ mod tests {
         sink.delegate()
             .pull(&mut |frame| frames.push(frame), &mut |_| false, 8);
         assert_eq!(frames.len(), 1, "expected exactly one outcome frame");
-        let mut frame = *(frames.remove(0) as Box<dyn Any>)
+        let mut frame = frames
+            .remove(0)
             .downcast::<OutcomeFrame>()
             .expect("OutcomeFrame");
         frame.outcome.take().expect("outcome populated")
@@ -580,10 +563,12 @@ mod tests {
             stage: CallStage::Connect,
             then: Some(Box::new(move |outcome| {
                 calls.fetch_add(1, Ordering::AcqRel);
-                Box::new(OutcomeFrame {
-                    header: FrameHeader::new(1),
-                    outcome: Some(outcome),
-                })
+                FrameBox::new(
+                    FrameHeader::new(1),
+                    OutcomeFrame {
+                        outcome: Some(outcome),
+                    },
+                )
             })),
         })
     }
@@ -604,10 +589,12 @@ mod tests {
             ClientConfig::default(),
             Box::new(move |outcome| {
                 counted.fetch_add(1, Ordering::AcqRel);
-                Box::new(OutcomeFrame {
-                    header: FrameHeader::new(1),
-                    outcome: Some(outcome),
-                })
+                FrameBox::new(
+                    FrameHeader::new(1),
+                    OutcomeFrame {
+                        outcome: Some(outcome),
+                    },
+                )
             }),
         );
         assert_eq!(calls.load(Ordering::Acquire), 1);

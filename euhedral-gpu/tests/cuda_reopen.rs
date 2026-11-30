@@ -118,12 +118,13 @@ fn round(gpu: Arc<CudaGpu>, module: CudaModule, driver: &Driver) -> Duration {
     let emitted = Arc::new(AtomicU32::new(0));
     completions.after_marker(
         copied,
-        Box::new(RunnableFrame::new(1, {
+        RunnableFrame::new(1, {
             let emitted = emitted.clone();
             Arc::new(move || {
                 emitted.fetch_add(1, Ordering::AcqRel);
             })
-        })),
+        })
+        .into_box(),
     );
     // The test thread is the worker: it polls until the marker is reached and its frame has run.
     assert!(wait_until(Duration::from_secs(30), || {

@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use euhedral_core::frames::{Frame, FrameHeader};
+use euhedral_core::frames::{Frame, FrameBox, FrameHeader};
 use euhedral_core::generics::LatticeSource;
 use euhedral_io::{AsyncIo, Create, IoBackend, IoDoneOwned, OpenSpec, OwnedFile, RawFile};
 #[cfg(target_os = "linux")]
@@ -33,27 +33,15 @@ const SENTINEL: u8 = 0xAA;
 
 /// The frame a completion's continuation emits: the result itself goes to a slot the test reads,
 /// since these frames have no work to do.
-struct Ended {
-    header: FrameHeader,
-}
+struct Ended;
 
 impl Ended {
-    fn frame(tag: u64) -> Box<dyn Frame> {
-        Box::new(Self {
-            header: FrameHeader::new(tag),
-        })
+    fn frame(tag: u64) -> FrameBox {
+        FrameBox::new(FrameHeader::new(tag), Self)
     }
 }
 
-impl Frame for Ended {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-}
+impl Frame for Ended {}
 
 /// Polls as a worker does (the frames have no work to run) until `pending()` is
 /// zero; fails after 10 s.
@@ -257,7 +245,7 @@ impl euhedral_core::generics::LatticeTerminal for Collector {
 }
 
 impl euhedral_core::generics::LatticeReceiver for Collector {
-    fn push(&self, mut frame: Box<dyn Frame>) {
+    fn push(&self, mut frame: FrameBox) {
         // As a worker does: the reap frame the source pushes reaps, and what it reaped comes out within the demand.
         // Only the completions' frames (small tags) are recorded.
         let id = frame.header().id_hash();

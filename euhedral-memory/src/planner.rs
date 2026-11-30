@@ -1379,7 +1379,7 @@ impl Elastic {
 // ---------------------------------------------------------------------------------------------------------------
 // Give-back orders as frames
 
-use euhedral_core::frames::{Frame, RunnableFrame};
+use euhedral_core::frames::{FrameBox, RunnableFrame};
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, SourceCell};
 
 /// A `LatticeSource` of give-back frames: each order runs its owner's handler on whichever worker the frame is
@@ -1424,14 +1424,11 @@ impl GiveBacks {
         }
     }
 
-    fn frame(handler: GiveBackHandler, order: GiveBack) -> Box<dyn Frame> {
+    fn frame(handler: GiveBackHandler, order: GiveBack) -> FrameBox {
         let id = euhedral_hashing::hasher_api::mix_with_zero_check(
             (u64::from(order.owner.slot) << 32) | u64::from(order.owner.generation),
         );
-        Box::new(RunnableFrame::new(
-            id,
-            Arc::new(move || handler(order.clone())),
-        ))
+        RunnableFrame::new(id, Arc::new(move || handler(order.clone()))).into_box()
     }
 
     /// Emits up to `demand` order frames into `consumer`, in the order they were queued, stopping before one `stop`
@@ -1439,8 +1436,8 @@ impl GiveBacks {
     fn emit(
         &self,
         inside: &mut Inside,
-        consumer: &mut dyn FnMut(Box<dyn Frame>),
-        stop: &mut dyn FnMut(&dyn Frame) -> bool,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
         demand: u64,
     ) -> u64 {
         let Some(p) = self.planner.upgrade() else {
@@ -1453,7 +1450,7 @@ impl GiveBacks {
                 break;
             };
             let frame = Self::frame(handler.clone(), order.clone());
-            if stop(&*frame) {
+            if stop(&frame) {
                 inside.held = Some((handler, order));
                 break;
             }
@@ -1493,8 +1490,8 @@ impl LatticeSource for GiveBacks {
 
     fn pull(
         &self,
-        consumer: &mut dyn FnMut(Box<dyn Frame>),
-        stop: &mut dyn FnMut(&dyn Frame) -> bool,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
         demand: u64,
     ) -> u64 {
         let Some(mut inside) = self.inside.try_enter() else {

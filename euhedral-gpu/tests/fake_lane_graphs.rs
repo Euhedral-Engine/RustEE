@@ -11,7 +11,7 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use euhedral_core::frames::{Frame, FrameError};
+use euhedral_core::frames::{FrameBox, FrameError};
 use euhedral_core::generics::{FrameSink, LatticeSource};
 use euhedral_data_structures::queues::{Consumer, MpmcQueue, Multi, Producer};
 use euhedral_gpu::fake::{FakeGpu, FakeKernel, FakeModule, FakeOp, FakeQueue};
@@ -153,15 +153,15 @@ fn one_kernel_body_serves_every_way_to_submit_and_every_pass() {
     assert_eq!(word(&gpu, at), 1 + 10 + 100 + 100 + 1000);
 }
 
-struct Sink(Producer<Box<dyn Frame>, Multi>);
+struct Sink(Producer<FrameBox, Multi>);
 
 impl FrameSink for Sink {
-    fn offer(&self, frame: Box<dyn Frame>) -> Result<(), Box<dyn Frame>> {
+    fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
         self.0.offer(frame)
     }
 }
 
-fn run_frame(mut frame: Box<dyn Frame>) {
+fn run_frame(mut frame: FrameBox) {
     if !frame.is_alive() {
         frame.do_finally();
         return;
@@ -221,7 +221,7 @@ impl Stage<Batch, FakeQueue> for Replays {
 struct Fixture {
     gpu: Arc<FakeGpu>,
     graph: Arc<StageGraph<Batch, FakeQueue>>,
-    frames: Consumer<Box<dyn Frame>, Multi>,
+    frames: Consumer<FrameBox, Multi>,
     completions: Arc<Completions>,
     retired: Arc<Mutex<Vec<(u64, QuantumOutcome)>>>,
     cache: Arc<SharedGraphCache<FakeGpu, u32>>,
@@ -272,8 +272,8 @@ fn fixture() -> Fixture {
     let at = gpu.alloc(4);
     let lanes = lanes(&gpu, 2);
     let completions = Completions::new(&lanes.queues);
-    let queue = MpmcQueue::<Box<dyn Frame>>::bounded(256);
-    let frames: Consumer<Box<dyn Frame>, Multi> = queue.consumer();
+    let queue = MpmcQueue::<FrameBox>::bounded(256);
+    let frames: Consumer<FrameBox, Multi> = queue.consumer();
     let mut spec = StageGraphSpec::new();
     let a = spec.stage(StageSpec {
         name: "first",

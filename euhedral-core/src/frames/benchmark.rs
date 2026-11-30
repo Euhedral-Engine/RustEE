@@ -1,19 +1,15 @@
-use super::{Frame, FrameHeader};
+use super::{Frame, FrameHeader, TypedFrame};
 use crate::internal::random;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 /// A frame that does nothing, for measuring the cost of scheduling itself.
-#[derive(Debug)]
-pub struct BenchmarkFrame {
-    header: FrameHeader,
-}
+#[derive(Debug, Default)]
+pub struct BenchmarkFrame;
 
 impl BenchmarkFrame {
-    pub fn new(id_hash: u64, kill_switch: Option<Arc<AtomicBool>>) -> Self {
-        Self {
-            header: FrameHeader::with_kill_switch(id_hash, kill_switch),
-        }
+    pub fn new(id_hash: u64, kill_switch: Option<Arc<AtomicBool>>) -> TypedFrame<Self> {
+        TypedFrame::new(FrameHeader::with_kill_switch(id_hash, kill_switch), Self)
     }
 
     /// `count` frames sharing `id_hash` and `kill_switch`. Unless `ordered`, each frame gets its own
@@ -23,7 +19,7 @@ impl BenchmarkFrame {
         ordered: bool,
         id_hash: u64,
         kill_switch: Option<Arc<AtomicBool>>,
-    ) -> Vec<Self> {
+    ) -> Vec<TypedFrame<Self>> {
         Self::generate_seeded(count, ordered, id_hash, random::next_u64(), kill_switch)
     }
 
@@ -34,12 +30,14 @@ impl BenchmarkFrame {
         id_hash: u64,
         routing_seed: u64,
         kill_switch: Option<Arc<AtomicBool>>,
-    ) -> Vec<Self> {
+    ) -> Vec<TypedFrame<Self>> {
         (0..count as u64)
             .map(|i| {
                 let mut frame = Self::new(id_hash, kill_switch.clone());
                 if !ordered {
-                    frame.header.randomize_hash(routing_seed.wrapping_add(i));
+                    frame
+                        .header_mut()
+                        .randomize_hash(routing_seed.wrapping_add(i));
                 }
                 frame
             })
@@ -47,15 +45,7 @@ impl BenchmarkFrame {
     }
 }
 
-impl Frame for BenchmarkFrame {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-}
+impl Frame for BenchmarkFrame {}
 
 #[cfg(test)]
 mod tests {

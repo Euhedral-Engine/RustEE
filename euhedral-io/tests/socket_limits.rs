@@ -21,25 +21,17 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use euhedral_core::frames::{Frame, FrameHeader};
+use euhedral_core::frames::{Frame, FrameBox, FrameHeader};
 use euhedral_core::generics::LatticeSource;
 use euhedral_io::{AsyncIo, Cancelled, IoBackend, IoBuf, LimitPassed, OpOptions};
 
 /// The frame a continuation emits: it has no work, the outcome went to the list.
-struct Ended(FrameHeader);
+struct Ended;
 
-impl Frame for Ended {
-    fn header(&self) -> &FrameHeader {
-        &self.0
-    }
+impl Frame for Ended {}
 
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.0
-    }
-}
-
-fn ended() -> Box<dyn Frame> {
-    Box::new(Ended(FrameHeader::new(1)))
+fn ended() -> FrameBox {
+    FrameBox::new(FrameHeader::new(1), Ended)
 }
 
 /// What the continuations saw, in order.

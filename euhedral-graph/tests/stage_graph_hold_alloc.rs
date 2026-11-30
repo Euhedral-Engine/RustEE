@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use euhedral_core::frames::{Frame, FrameError};
+use euhedral_core::frames::{FrameBox, FrameError};
 use euhedral_core::generics::FrameSink;
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_graph::{
@@ -141,15 +141,15 @@ impl Stage<u64> for Follower {
     }
 }
 
-struct Sink(Producer<Box<dyn Frame>, Multi>);
+struct Sink(Producer<FrameBox, Multi>);
 
 impl FrameSink for Sink {
-    fn offer(&self, frame: Box<dyn Frame>) -> Result<(), Box<dyn Frame>> {
+    fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
         self.0.offer(frame)
     }
 }
 
-fn run_frame(mut frame: Box<dyn Frame>) {
+fn run_frame(mut frame: FrameBox) {
     if !frame.is_alive() {
         frame.do_finally();
         return;
@@ -244,7 +244,7 @@ impl Drop for Releaser {
 
 struct World {
     completions: Arc<Completions>,
-    frames: Consumer<Box<dyn Frame>, Single>,
+    frames: Consumer<FrameBox, Single>,
     graph: Arc<StageGraph<u64>>,
     counts: Arc<RetryCounts>,
     retired: Arc<AtomicUsize>,
@@ -259,7 +259,7 @@ impl World {
             Arc::new(IdleLane(QueueId::next())) as Arc<dyn DeviceQueue>
         ]));
         let completions = Completions::new(&pool);
-        let queue = MpscQueue::<Box<dyn Frame>>::bounded(1024);
+        let queue = MpscQueue::<FrameBox>::bounded(1024);
         let frames = queue.consumer();
         let mut spec = StageGraphSpec::new();
         for name in ["waiter", "follower"] {

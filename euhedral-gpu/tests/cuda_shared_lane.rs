@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use common::cuda_support::{Pinned, device_word, gpu, module, wait_until};
-use euhedral_core::frames::{DummyFrame, Frame, FrameError};
+use euhedral_core::frames::{DummyFrame, FrameBox, FrameError};
 use euhedral_core::generics::{FrameSink, LatticeSource};
 use euhedral_data_structures::queues::{Consumer, MpmcQueue, Multi, Producer};
 use euhedral_gpu::cuda::{CudaKernel, CudaQueue};
@@ -136,15 +136,15 @@ impl DeviceQueueExt for CudaQueue {
     }
 }
 
-struct Sink(Producer<Box<dyn Frame>, Multi>);
+struct Sink(Producer<FrameBox, Multi>);
 
 impl FrameSink for Sink {
-    fn offer(&self, frame: Box<dyn Frame>) -> Result<(), Box<dyn Frame>> {
+    fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
         self.0.offer(frame)
     }
 }
 
-fn run_frame(mut frame: Box<dyn Frame>) {
+fn run_frame(mut frame: FrameBox) {
     if !frame.is_alive() {
         frame.do_finally();
         return;
@@ -229,8 +229,8 @@ fn stages_submit_on_their_lanes_and_the_boundary_covers_both() {
     let spin = module.kernel("spin").unwrap();
     let lanes = lanes(&gpu, 2);
     let completions = Completions::new(&lanes.queues);
-    let queue = MpmcQueue::<Box<dyn Frame>>::bounded(1024);
-    let frames: Consumer<Box<dyn Frame>, Multi> = queue.consumer();
+    let queue = MpmcQueue::<FrameBox>::bounded(1024);
+    let frames: Consumer<FrameBox, Multi> = queue.consumer();
     let mut spec = StageGraphSpec::new();
     let first = spec.stage(StageSpec {
         name: "set",
@@ -391,7 +391,7 @@ fn a_retirement_cell_is_settled_in_a_frame_after_the_work_before_it() {
     let cell = Arc::new(RetireCell::new());
     lane.notify_retired(&cell).unwrap();
     let completions = Completions::new(&lanes.queues);
-    completions.after_retired(cell.clone(), Box::new(DummyFrame::INSTANCE));
+    completions.after_retired(cell.clone(), DummyFrame::boxed());
     let mut frames = Vec::new();
     assert!(wait_until(Duration::from_secs(20), || {
         completions.reap();
@@ -415,8 +415,8 @@ fn what_stages_hold_is_released_by_their_hooks_once_per_quantum() {
     let spin = module.kernel("spin").unwrap();
     let lanes = lanes(&gpu, 2);
     let completions = Completions::new(&lanes.queues);
-    let queue = MpmcQueue::<Box<dyn Frame>>::bounded(1024);
-    let frames: Consumer<Box<dyn Frame>, Multi> = queue.consumer();
+    let queue = MpmcQueue::<FrameBox>::bounded(1024);
+    let frames: Consumer<FrameBox, Multi> = queue.consumer();
     let mut spec = StageGraphSpec::new();
     let first = spec.stage(StageSpec {
         name: "one",

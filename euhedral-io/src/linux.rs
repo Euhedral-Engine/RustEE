@@ -5,7 +5,7 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use euhedral_core::frames::Frame;
+use euhedral_core::frames::FrameBox;
 
 use super::positional::Positional;
 use super::uring::Uring;
@@ -66,7 +66,7 @@ impl Engine for Platform {
         }
     }
 
-    fn poll(&self, room: &mut dyn FnMut() -> bool, offer: &mut dyn FnMut(Box<dyn Frame>) -> bool) {
+    fn poll(&self, room: &mut dyn FnMut() -> bool, offer: &mut dyn FnMut(FrameBox) -> bool) {
         match self {
             Self::Uring(engine) => engine.poll(room, offer),
             Self::Positional(engine) => engine.poll(room, offer),

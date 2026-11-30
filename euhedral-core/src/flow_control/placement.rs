@@ -25,7 +25,7 @@
 
 use super::registry::UpstreamRegistry;
 use super::views::{Cell, View};
-use crate::frames::Frame;
+use crate::frames::FrameBox;
 use euhedral_hardware_utils::util::CpuSet;
 use std::cell::UnsafeCell;
 use std::sync::Arc;
@@ -33,12 +33,12 @@ use std::sync::LazyLock;
 
 /// What a placement policy is: it may change the frame's origin and routing policy, given the CPUs the lattice routes
 /// with, and returns whether it placed the frame. Called concurrently from many threads: `Fn`, never `FnMut`.
-pub type PlacementPolicy = dyn Fn(&mut dyn Frame, &CpuSet) -> bool + Send + Sync + 'static;
+pub type PlacementPolicy = dyn Fn(&mut FrameBox, &CpuSet) -> bool + Send + Sync + 'static;
 
 static NO_CPUS: LazyLock<CpuSet> = LazyLock::new(CpuSet::new);
 
 /// The policy a placement has until its owner sets one: places nothing.
-fn no_placement(_frame: &mut dyn Frame, _cpus: &CpuSet) -> bool {
+fn no_placement(_frame: &mut FrameBox, _cpus: &CpuSet) -> bool {
     false
 }
 
@@ -100,7 +100,7 @@ impl Placement {
     /// source is ingested only by an operation that happens after this call.
     pub unsafe fn set_policy(
         &self,
-        policy: impl Fn(&mut dyn Frame, &CpuSet) -> bool + Send + Sync + 'static,
+        policy: impl Fn(&mut FrameBox, &CpuSet) -> bool + Send + Sync + 'static,
     ) {
         // SAFETY: the caller's contract, passed on.
         unsafe { self.policy.set(Box::new(policy)) };
@@ -119,7 +119,7 @@ impl Placement {
     /// Runs the policy on `frame`, reading the CPUs from `view`, the read the caller is already in (a vertex routes a
     /// frame inside a read of its routing generation). Returns whether the policy placed the frame.
     #[inline]
-    pub fn apply_in(&self, view: &View<'_>, frame: &mut dyn Frame) -> bool {
+    pub fn apply_in(&self, view: &View<'_>, frame: &mut FrameBox) -> bool {
         self.policy()(frame, view.get(&self.cpus).unwrap_or(&NO_CPUS))
     }
 
@@ -141,7 +141,7 @@ impl Placement {
     }
 
     /// Runs the policy on `frame` in a read of its own; returns whether it placed the frame.
-    pub fn apply(&self, registry: &Arc<UpstreamRegistry>, frame: &mut dyn Frame) -> bool {
+    pub fn apply(&self, registry: &Arc<UpstreamRegistry>, frame: &mut FrameBox) -> bool {
         registry.with_view(|view| self.apply_in(view, frame))
     }
 }
@@ -155,7 +155,7 @@ pub struct PlacementView<'a> {
 impl PlacementView<'_> {
     /// Runs the policy on `frame`: no view is read. Returns whether the policy placed the frame.
     #[inline]
-    pub fn apply(&self, frame: &mut dyn Frame) -> bool {
+    pub fn apply(&self, frame: &mut FrameBox) -> bool {
         (self.policy)(frame, self.cpus)
     }
 }
@@ -180,7 +180,7 @@ mod tests {
     fn a_placement_places_nothing_until_a_policy_is_set() {
         let registry = registry();
         let placement = Placement::new(&registry);
-        let mut frame = BenchmarkFrame::new(1, None);
+        let mut frame = BenchmarkFrame::new(1, None).into_box();
         assert!(!placement.apply(&registry, &mut frame));
         assert!(frame.header().origin().is_none());
     }
@@ -201,11 +201,11 @@ mod tests {
             for _ in 0..3 {
                 scope.spawn(|| {
                     for round in 0..if cfg!(miri) { 4 } else { 20 } {
-                        let mut frame = BenchmarkFrame::new(round, None);
+                        let mut frame = BenchmarkFrame::new(round, None).into_box();
                         assert!(placement.apply(&registry, &mut frame));
                         assert_eq!(frame.header().routing_hash(), 2);
                         let seen = placement.within(&registry, |view| {
-                            let mut frame = BenchmarkFrame::new(round, None);
+                            let mut frame = BenchmarkFrame::new(round, None).into_box();
                             (view.apply(&mut frame), frame.header().routing_hash())
                         });
                         assert_eq!(seen, (true, 2));

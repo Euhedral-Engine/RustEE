@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use euhedral_core::config::{FragmentConfig, IdlePolicy, LatticeConfig};
 use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::frames::{Frame, FrameError, FrameHeader};
+use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader};
 use euhedral_core::generics::LatticeSource;
 use euhedral_core::impls::{BaseCloneableObject, DefaultExecutor};
 use euhedral_graph::testing::{FakeLane, FakeLaneError, FakeLanes};
@@ -34,21 +34,12 @@ const GROUP_SOURCES: usize = 3;
 type Counters = Arc<Vec<AtomicUsize>>;
 
 struct CountFrame {
-    header: FrameHeader,
     index: usize,
     counters: Counters,
 }
 
 impl Frame for CountFrame {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
-    fn execute(&mut self) -> Result<(), FrameError> {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         self.counters[self.index].fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -62,12 +53,14 @@ struct Item {
 }
 
 impl Item {
-    fn frame(&self) -> Box<dyn Frame> {
-        Box::new(CountFrame {
-            header: FrameHeader::new(self.index as u64),
-            index: self.index,
-            counters: self.counters.clone(),
-        })
+    fn frame(&self) -> FrameBox {
+        FrameBox::new(
+            FrameHeader::new(self.index as u64),
+            CountFrame {
+                index: self.index,
+                counters: self.counters.clone(),
+            },
+        )
     }
 }
 
@@ -235,21 +228,12 @@ fn lane_sources_on_a_real_lattice_deliver_every_frame_once() {
 
 /// A frame that keeps its worker busy for `spin`.
 struct Busy {
-    header: FrameHeader,
     spin: Duration,
     ran: Arc<AtomicUsize>,
 }
 
 impl Frame for Busy {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
-    fn execute(&mut self) -> Result<(), FrameError> {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         let until = Instant::now() + self.spin;
         while Instant::now() < until {
             std::hint::spin_loop();
@@ -305,11 +289,13 @@ fn work_offered_from_outside_runs_while_two_or_more_workers_are_busy_with_nothin
     let ran = Arc::new(AtomicUsize::new(0));
     let busy_frames = cpus.len() * 100;
     for i in 0..busy_frames {
-        hot.accept(Box::new(Busy {
-            header: FrameHeader::new(i as u64),
-            spin: Duration::from_millis(2),
-            ran: ran.clone(),
-        }));
+        hot.accept(FrameBox::new(
+            FrameHeader::new(i as u64),
+            Busy {
+                spin: Duration::from_millis(2),
+                ran: ran.clone(),
+            },
+        ));
     }
     // The outside offer, while the workers are busy.
     let counters: Counters = Arc::new(vec![AtomicUsize::new(0)]);

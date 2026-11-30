@@ -1,6 +1,6 @@
 use crate::config::{CacheConfig, CloneConfig};
 use crate::flow_control::{Cell, LatticeEdge, LatticeNode, RoutingPolicy, UpstreamRegistry};
-use crate::frames::{DummyFrame, Failure, Frame, FrameError};
+use crate::frames::{DummyFrame, Failure, FrameBox, FrameError};
 use crate::metrics::{CacheMetrics, Meter, MeterSource};
 use crate::utils::FlowContext;
 use crate::utils::math::{ewma, unsigned_multiply_high};
@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::{fmt, mem, ptr};
 
-type Partition = Consumer<Box<dyn Frame>, Single>;
+type Partition = Consumer<FrameBox, Single>;
 
 /// The smallest chunk, in frames, a partition is sized to.
 const MIN_CHUNK: usize = 512;
@@ -135,8 +135,8 @@ pub struct ControlPlaneCache {
     config: CacheConfig,
     directory: Arc<CacheDirectory>,
     edge: LatticeEdge,
-    queue: PartitionedMpscQueue<Box<dyn Frame>>,
-    producer: PartitionedProducer<Box<dyn Frame>, Multi>,
+    queue: PartitionedMpscQueue<FrameBox>,
+    producer: PartitionedProducer<FrameBox, Multi>,
     /// One claim per partition, as Java's `pLocks`: a consumer holds a partition while it takes from it, and
     /// another that finds it held passes it over.
     partitions: Box<[CachePadded<ClaimCell<Partition>>]>,
@@ -171,7 +171,7 @@ impl ControlPlaneCache {
         let topology = directory.topology();
         let partitions = config.partitions().get();
         let chunk_size = chunk_size(config, topology.cache_layout(cpu), smt_enabled);
-        let queue = PartitionedMpscQueue::<Box<dyn Frame>>::with_pool(
+        let queue = PartitionedMpscQueue::<FrameBox>::with_pool(
             partitions,
             chunk_size,
             config.max_pooled_chunks(),
@@ -309,7 +309,7 @@ impl ControlPlaneCache {
                 for _ in 0..self.chunk_size {
                     if self
                         .producer
-                        .offer_to(partition, Box::new(DummyFrame::INSTANCE))
+                        .offer_to(partition, DummyFrame::boxed())
                         .is_err()
                     {
                         unreachable!("an unbounded partition takes every frame");
@@ -382,7 +382,7 @@ impl ControlPlaneCache {
     /// routing policy keeps off this core ([`RoutingPolicy`]): those go through the lattice's
     /// routing instead.
     #[inline]
-    pub fn upstream_pull(&self, mut consume: impl FnMut(Box<dyn Frame>), limit: u64) -> u64 {
+    pub fn upstream_pull(&self, mut consume: impl FnMut(FrameBox), limit: u64) -> u64 {
         if limit == 0 {
             return 0;
         }
@@ -420,7 +420,7 @@ impl ControlPlaneCache {
 
     /// Moves up to `limit` frames into `consume`, partition by partition, and returns how many,
     /// greedily: it holds each partition while it runs the frames it takes from it.
-    pub fn greedy(&self, consume: impl FnMut(Box<dyn Frame>), limit: u64) -> u64 {
+    pub fn greedy(&self, consume: impl FnMut(FrameBox), limit: u64) -> u64 {
         self.greedy_while(consume, |_| false, limit)
     }
 
@@ -430,8 +430,8 @@ impl ControlPlaneCache {
     /// while a walk collects more than the ring-walk reset threshold.
     pub fn greedy_while(
         &self,
-        mut consume: impl FnMut(Box<dyn Frame>),
-        mut stop: impl FnMut(&dyn Frame) -> bool,
+        mut consume: impl FnMut(FrameBox),
+        mut stop: impl FnMut(&FrameBox) -> bool,
         limit: u64,
     ) -> u64 {
         let _hot = HotScope::enter();
@@ -457,7 +457,7 @@ impl ControlPlaneCache {
                         taken.frames += 1;
                         consume(frame);
                     },
-                    |frame| stop(&**frame),
+                    |frame| stop(frame),
                     remaining,
                 );
             }
@@ -476,7 +476,7 @@ impl ControlPlaneCache {
     ///
     /// Ordered frames keep their order: only the cache's owner takes them (stealers stop at an
     /// ordered head, and an SMT buddy takes from its own cache), and it runs them one after another.
-    pub fn poll(&self, consume: impl FnMut(Box<dyn Frame>), limit: u64) -> u64 {
+    pub fn poll(&self, consume: impl FnMut(FrameBox), limit: u64) -> u64 {
         self.poll_while(consume, |_| false, limit)
     }
 
@@ -486,8 +486,8 @@ impl ControlPlaneCache {
     /// others.
     pub fn poll_while(
         &self,
-        mut consume: impl FnMut(Box<dyn Frame>),
-        mut stop: impl FnMut(&dyn Frame) -> bool,
+        mut consume: impl FnMut(FrameBox),
+        mut stop: impl FnMut(&FrameBox) -> bool,
         limit: u64,
     ) -> u64 {
         let _hot = HotScope::enter();
@@ -521,12 +521,7 @@ impl ControlPlaneCache {
     /// `cursor` in the lattice's work stealing, which wraps over the CPUs, stopping in each
     /// partition at the first frame that is ordered or that its routing policy keeps where it is
     /// ([`RoutingPolicy`]). Nothing without work stealing.
-    pub fn work_steal(
-        &self,
-        consume: impl FnMut(Box<dyn Frame>),
-        limit: u64,
-        cursor: usize,
-    ) -> u64 {
+    pub fn work_steal(&self, consume: impl FnMut(FrameBox), limit: u64, cursor: usize) -> u64 {
         let _hot = HotScope::enter();
         if !self.config.work_steal() {
             return 0;
@@ -542,7 +537,7 @@ impl ControlPlaneCache {
 
     /// What a steal from `victim` leaves: ordered frames, and frames whose routing policy keeps
     /// them off this cache's core.
-    fn steal_stop(&self, victim: &ControlPlaneCache) -> impl FnMut(&dyn Frame) -> bool + use<> {
+    fn steal_stop(&self, victim: &ControlPlaneCache) -> impl FnMut(&FrameBox) -> bool + use<> {
         let here = (self.core, self.socket);
         let queued = (victim.core, victim.socket);
         move |frame| frame.header().is_ordered() || !locality_allows(frame, here, Some(queued))
@@ -552,7 +547,7 @@ impl ControlPlaneCache {
     /// stolen frame that blocks does not hold up the victim's partition.
     pub fn work_steal_polled(
         &self,
-        consume: impl FnMut(Box<dyn Frame>),
+        consume: impl FnMut(FrameBox),
         limit: u64,
         cursor: usize,
     ) -> u64 {
@@ -617,7 +612,7 @@ impl ControlPlaneCache {
 
     /// Queues `frame` and counts it toward the calling worker's request.
     #[inline]
-    pub(crate) fn push_direct(&self, frame: Box<dyn Frame>) {
+    pub(crate) fn push_direct(&self, frame: FrameBox) {
         let _hot = HotScope::enter();
         if let Some(lane) = self.offer(frame) {
             lane.count.fetch_add(1, Ordering::AcqRel);
@@ -632,7 +627,7 @@ impl ControlPlaneCache {
     /// Queues `frame` in its partition of this cache or, on the odd lane, of the sibling, and
     /// returns the cache that took it. Fails the frame once either cache is retired.
     #[inline]
-    fn offer(&self, frame: Box<dyn Frame>) -> Option<&ControlPlaneCache> {
+    fn offer(&self, frame: FrameBox) -> Option<&ControlPlaneCache> {
         let hash = frame.header().routing_hash();
         let lane = match self.sibling.get() {
             Some(sibling) if hash & 1 == 1 => sibling,
@@ -664,7 +659,7 @@ impl LatticeNode for ControlPlaneCache {
     }
 
     /// Queues `frame` and counts it toward the calling worker's request.
-    fn push(&self, frame: Box<dyn Frame>) {
+    fn push(&self, frame: FrameBox) {
         self.push_direct(frame);
     }
 
@@ -720,7 +715,7 @@ fn try_hold(partition: &ClaimCell<Partition>) -> Option<ClaimGuard<'_, Partition
 /// - [`SocketLocal`](RoutingPolicy::SocketLocal): a worker on the origin's socket; one that fell
 ///   back to another socket goes anywhere.
 pub(crate) fn locality_allows(
-    frame: &dyn Frame,
+    frame: &FrameBox,
     here: (usize, usize),
     queued: Option<(usize, usize)>,
 ) -> bool {
@@ -749,10 +744,10 @@ pub(crate) fn locality_allows(
 /// and taking it would hand a stealer a frame that is ordered or bound to the victim's core.
 fn take_one(
     partition: &ClaimCell<Partition>,
-    stop: &mut impl FnMut(&dyn Frame) -> bool,
-) -> Option<Box<dyn Frame>> {
+    stop: &mut impl FnMut(&FrameBox) -> bool,
+) -> Option<FrameBox> {
     let mut partition = try_hold(partition)?;
-    if stop(&**partition.peek()?) {
+    if stop(partition.peek()?) {
         return None;
     }
     #[cfg(test)]
@@ -793,7 +788,7 @@ fn chunk_size(config: &CacheConfig, layout: Option<&CpuCacheLayout>, smt_enabled
     } else {
         1 << budgeted.ilog2()
     };
-    let frames = power / mem::size_of::<Box<dyn Frame>>() as u64;
+    let frames = power / mem::size_of::<FrameBox>() as u64;
     usize::try_from(frames).unwrap_or(usize::MAX).max(MIN_CHUNK)
 }
 

@@ -7,7 +7,7 @@ use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use euhedral_core::frames::{Frame, FrameError};
+use euhedral_core::frames::{FrameBox, FrameError};
 use euhedral_core::generics::{FrameSink, LatticeSource};
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_graph::{
@@ -130,15 +130,15 @@ impl Stage<u64> for Probe {
 }
 
 /// Where the graph's stage frames queue: a bounded queue the test drains.
-struct Sink(Producer<Box<dyn Frame>, Multi>);
+struct Sink(Producer<FrameBox, Multi>);
 
 impl FrameSink for Sink {
-    fn offer(&self, frame: Box<dyn Frame>) -> Result<(), Box<dyn Frame>> {
+    fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
         self.0.offer(frame)
     }
 }
 
-fn run_frame(mut frame: Box<dyn Frame>) {
+fn run_frame(mut frame: FrameBox) {
     if !frame.is_alive() {
         frame.do_finally();
         return;
@@ -152,7 +152,7 @@ fn run_frame(mut frame: Box<dyn Frame>) {
 struct World {
     hands: Vec<Arc<HandLane>>,
     completions: Arc<Completions>,
-    frames: Consumer<Box<dyn Frame>, Single>,
+    frames: Consumer<FrameBox, Single>,
     graph: Arc<StageGraph<u64>>,
     retired: Arc<AtomicUsize>,
 }
@@ -167,7 +167,7 @@ impl World {
                 .collect(),
         ));
         let completions = Completions::new(&pool);
-        let queue = MpscQueue::<Box<dyn Frame>>::bounded(1024);
+        let queue = MpscQueue::<FrameBox>::bounded(1024);
         let frames = queue.consumer();
         let sink = Arc::new(Sink(queue.producer()));
         // Stage 0 on lane 0 feeds stage 1 on lane 1 (a device wait) and, through a completion edge, a CPU stage 2;

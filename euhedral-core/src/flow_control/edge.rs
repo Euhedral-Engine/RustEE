@@ -3,7 +3,7 @@ use super::upstream_queue::UpstreamHandle;
 use super::vertex::LatticeVertex;
 use super::views::{Cell, View};
 use crate::control_plane::ControlPlaneCache;
-use crate::frames::{Failure, Frame, FrameError};
+use crate::frames::{Failure, FrameBox, FrameError};
 use crate::generics::LatticeReceiver;
 use crate::utils::spin_wait;
 use std::any::Any;
@@ -24,7 +24,7 @@ pub trait LatticeNode: Send + Sync {
 
     /// Sends `frame` on toward the receivers. A frame that cannot be sent on is finished with an
     /// error.
-    fn push(&self, frame: Box<dyn Frame>);
+    fn push(&self, frame: FrameBox);
 
     /// Passes `error` on toward the receivers.
     fn on_error(&self, error: Failure);
@@ -299,8 +299,8 @@ impl LatticeEdge {
     /// parents, and returns how many. See [`UpstreamQueue::pull`](super::UpstreamQueue::pull).
     pub fn pull(
         &self,
-        consumer: &mut dyn FnMut(Box<dyn Frame>),
-        stop: &mut dyn FnMut(&dyn Frame) -> bool,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
         demand: u64,
     ) -> u64 {
         if demand == 0 || self.closed_hint() || self.is_draining() || self.climb().is_none() {
@@ -374,7 +374,7 @@ impl LatticeEdge {
 
     /// Sends `frame` to the downstream, or finishes it with an error if there is none or the edge has closed.
     #[inline]
-    pub fn push_downstream(&self, frame: Box<dyn Frame>) {
+    pub fn push_downstream(&self, frame: FrameBox) {
         let mut edge = self;
         loop {
             match edge.live_downstream() {
@@ -406,7 +406,7 @@ impl LatticeEdge {
     /// Sends `frame` to the downstream using an already-borrowed `view` of the shared registry,
     /// or finishes it with an error if there is none or the edge has closed.
     #[inline(always)]
-    pub(crate) fn push_in_view(&self, view: &View<'_>, frame: Box<dyn Frame>) {
+    pub(crate) fn push_in_view(&self, view: &View<'_>, frame: FrameBox) {
         match self.live_downstream() {
             Some(Downstream::Vertex(vertex)) => vertex.push_in_view(view, frame),
             Some(Downstream::Cache(cache)) => cache.push_direct(frame),
@@ -488,7 +488,7 @@ impl LatticeNode for LatticeEdge {
         self
     }
 
-    fn push(&self, frame: Box<dyn Frame>) {
+    fn push(&self, frame: FrameBox) {
         self.push_downstream(frame);
     }
 
@@ -545,8 +545,8 @@ mod tests {
         fn pull(
             &self,
             _claim: &mut Claim,
-            _consumer: &mut dyn FnMut(Box<dyn Frame>),
-            _stop: &mut dyn FnMut(&dyn Frame) -> bool,
+            _consumer: &mut dyn FnMut(FrameBox),
+            _stop: &mut dyn FnMut(&FrameBox) -> bool,
             demand: u64,
         ) -> Option<u64> {
             self.pulled.fetch_add(demand, Ordering::Relaxed);
@@ -811,7 +811,7 @@ mod tests {
         fn edge(&self) -> &LatticeEdge {
             &self.edge
         }
-        fn push(&self, frame: Box<dyn Frame>) {
+        fn push(&self, frame: FrameBox) {
             self.edge.push_downstream(frame);
         }
         fn on_error(&self, error: Failure) {
@@ -873,7 +873,7 @@ mod tests {
     }
 
     impl LatticeReceiver for Told {
-        fn push(&self, _frame: Box<dyn Frame>) {
+        fn push(&self, _frame: FrameBox) {
             self.pushed.fetch_add(1, Ordering::SeqCst);
         }
         fn on_complete(&self) {

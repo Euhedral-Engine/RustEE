@@ -5,7 +5,7 @@
 //! pushes those frames to whatever receiver the lattice attaches, as many as the demand allows.
 
 use crate::latency::Recorders;
-use euhedral_core::frames::{Frame, FrameHeader};
+use euhedral_core::frames::{Frame, FrameBox, FrameHeader, TypedFrame};
 use euhedral_core::generics::{DownstreamSlot, LatticeReceiver, LatticeSource, SourceCell};
 use euhedral_data_structures::atomics::PaddedLongAdder;
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
@@ -156,11 +156,10 @@ impl Tally {
 
 /// Where a finished frame goes back to: its source's queue. Leaked once per source, so that finishing a frame touches
 /// no reference count that every worker shares; a benchmark process builds a handful.
-type Home = &'static Producer<Box<NoOpFrame>, Multi>;
+type Home = &'static Producer<TypedFrame<NoOpFrame>, Multi>;
 
 /// A frame that does nothing, and counts itself when it finishes (`NoOpFrame` upstream).
 pub struct NoOpFrame {
-    header: FrameHeader,
     tally: Arc<Tally>,
     /// The source's queue, or `None` for a frame of a pooled source, which goes back to the pool of the thread that
     /// finished it.
@@ -180,16 +179,11 @@ impl NoOpFrame {
 }
 
 impl Frame for NoOpFrame {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
     /// Records the time since a timed push left its source, on the worker that runs it.
-    fn execute(&mut self) -> Result<(), euhedral_core::frames::FrameError> {
+    fn execute(
+        &mut self,
+        _header: &mut FrameHeader,
+    ) -> Result<(), euhedral_core::frames::FrameError> {
         if let Some(stamp) = self.stamp.take()
             && let Some(recorders) = &self.latency
         {
@@ -201,18 +195,18 @@ impl Frame for NoOpFrame {
     }
 
     /// Counts the completion, then returns the frame to its source.
-    fn do_finally(self: Box<Self>) {
-        self.tally.increment();
-        self.recycle();
+    fn do_finally(frame: TypedFrame<Self>) {
+        frame.tally.increment();
+        frame.recycle();
     }
 
-    fn recycle(self: Box<Self>) {
-        match self.home {
+    fn recycle(frame: TypedFrame<Self>) {
+        match frame.home {
             // The queue is unbounded: a frame always fits.
             Some(home) => {
-                let _ = home.offer(self);
+                let _ = home.offer(frame);
             }
-            None => pool_put(self),
+            None => pool_put(frame),
         }
     }
 }
@@ -222,11 +216,10 @@ impl Frame for NoOpFrame {
 const POOL_CAP: usize = 4096;
 
 thread_local! {
-    #[allow(clippy::vec_box, reason = "the frames are pushed as boxes and come back as boxes")]
-    static POOL: std::cell::RefCell<Vec<Box<NoOpFrame>>> = const { std::cell::RefCell::new(Vec::new()) };
+    static POOL: std::cell::RefCell<Vec<TypedFrame<NoOpFrame>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-fn pool_put(frame: Box<NoOpFrame>) {
+fn pool_put(frame: TypedFrame<NoOpFrame>) {
     let _ = POOL.try_with(|pool| {
         let mut pool = pool.borrow_mut();
         if pool.len() < POOL_CAP {
@@ -235,7 +228,7 @@ fn pool_put(frame: Box<NoOpFrame>) {
     });
 }
 
-fn pool_take() -> Option<Box<NoOpFrame>> {
+fn pool_take() -> Option<TypedFrame<NoOpFrame>> {
     POOL.try_with(|pool| pool.borrow_mut().pop()).ok().flatten()
 }
 
@@ -249,17 +242,19 @@ struct Maker {
 }
 
 impl Maker {
-    fn fresh(&self) -> Box<NoOpFrame> {
+    fn fresh(&self) -> TypedFrame<NoOpFrame> {
         let index = self.made.fetch_add(1, Ordering::Relaxed);
         let mut header = FrameHeader::new(self.id_hash);
         header.randomize_hash(self.seed.wrapping_add(index));
-        Box::new(NoOpFrame {
+        TypedFrame::new(
             header,
-            tally: self.tally.clone(),
-            home: None,
-            latency: self.latency.clone(),
-            stamp: None,
-        })
+            NoOpFrame {
+                tally: self.tally.clone(),
+                home: None,
+                latency: self.latency.clone(),
+                stamp: None,
+            },
+        )
     }
 }
 
@@ -272,18 +267,20 @@ pub fn generate(
     tally: &Arc<Tally>,
     latency: Option<&Arc<Recorders>>,
     home: Home,
-) -> Vec<Box<NoOpFrame>> {
+) -> Vec<TypedFrame<NoOpFrame>> {
     (0..length as u64)
         .map(|index| {
             let mut header = FrameHeader::new(id_hash);
             header.randomize_hash(seed.wrapping_add(index));
-            Box::new(NoOpFrame {
+            TypedFrame::new(
                 header,
-                tally: tally.clone(),
-                home: Some(home),
-                latency: latency.cloned(),
-                stamp: None,
-            })
+                NoOpFrame {
+                    tally: tally.clone(),
+                    home: Some(home),
+                    latency: latency.cloned(),
+                    stamp: None,
+                },
+            )
         })
         .collect()
 }
@@ -292,7 +289,7 @@ pub fn generate(
 /// consumer, and the banked demand.
 struct Inner {
     /// The queue the finished frames come back to; `None` for a pooled source.
-    frames: Option<Consumer<Box<NoOpFrame>, Single>>,
+    frames: Option<Consumer<TypedFrame<NoOpFrame>, Single>>,
     /// Banked demand; `u64::MAX` is unbounded. The demand a request leaves unmet stays banked for the next one.
     demand: u64,
     /// The pushes made so far; every [`SAMPLE_EVERY`]th is timed, the first included.
@@ -314,7 +311,7 @@ impl Inner {
 /// the next frames that are back from the lattice, as many as the demand allows.
 ///
 /// **Where it differs from Java, and why.** Java's sink re-pushes a fixed array of frames and takes nothing back. A
-/// Rust frame is a `Box<dyn Frame>` that the lattice owns while it runs and that cannot be aliased, so the source
+/// Rust frame is a `FrameBox` that the lattice owns while it runs and that cannot be aliased, so the source
 /// gets each frame back through a queue (`recycle`) and pushes it again. That return path, one queue slot claimed per
 /// finished frame, is a harness cost with no Java counterpart (the audit lists it as row 26). Its consumer side is a
 /// single consumer: the lattice serializes a source's `request` and `pull`, and a [`SourceCell`] holds the consumer and
@@ -383,7 +380,7 @@ impl RepeatingSource {
     }
 
     /// The next frame to push, if there is one.
-    fn next_frame(&self, inner: &mut Inner) -> Option<Box<NoOpFrame>> {
+    fn next_frame(&self, inner: &mut Inner) -> Option<TypedFrame<NoOpFrame>> {
         match (&mut inner.frames, &self.maker) {
             (Some(frames), _) => frames.poll(),
             (None, Some(maker)) => Some(pool_take().unwrap_or_else(|| maker.fresh())),
@@ -392,7 +389,7 @@ impl RepeatingSource {
     }
 
     /// Gives back a frame the source took and did not push.
-    fn give_back(&self, frame: Box<NoOpFrame>) {
+    fn give_back(&self, frame: TypedFrame<NoOpFrame>) {
         match self.home {
             Some(home) => {
                 let _ = home.offer(frame);
@@ -410,15 +407,14 @@ impl RepeatingSource {
             if inner.demand == 0 {
                 return;
             }
-            let Some(frame) = self.next_frame(inner) else {
+            let Some(mut frame) = self.next_frame(inner) else {
                 return;
             };
             if inner.demand != u64::MAX {
                 inner.demand -= 1;
             }
-            let mut frame = frame;
             frame.stamp(inner.next_push_is_timed());
-            receiver.push(frame);
+            receiver.push(frame.into_box());
         }
     }
 }
@@ -431,24 +427,23 @@ impl LatticeSource for RepeatingSource {
 
     fn pull(
         &self,
-        consumer: &mut dyn FnMut(Box<dyn Frame>),
-        stop: &mut dyn FnMut(&dyn Frame) -> bool,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
         demand: u64,
     ) -> u64 {
         let mut inner = self.inner.enter();
         let mut taken = 0;
         while taken < demand && !self.downstream.is_complete() {
-            let Some(frame) = self.next_frame(&mut inner) else {
+            let Some(mut frame) = self.next_frame(&mut inner) else {
                 break;
             };
-            if stop(&*frame) {
+            if stop(frame.as_box()) {
                 // Left in the source, behind the others: the frames of this source are interchangeable.
                 self.give_back(frame);
                 break;
             }
-            let mut frame = frame;
             frame.stamp(inner.next_push_is_timed());
-            consumer(frame);
+            consumer(frame.into_box());
             taken += 1;
         }
         taken
@@ -581,7 +576,7 @@ mod tests {
         reason = "a test fixture: the test thread takes the frames the source pushed"
     )]
     struct Collector {
-        frames: Mutex<Vec<Box<dyn Frame>>>,
+        frames: Mutex<Vec<FrameBox>>,
     }
 
     impl LatticeTerminal for Collector {
@@ -589,7 +584,7 @@ mod tests {
     }
 
     impl LatticeReceiver for Collector {
-        fn push(&self, frame: Box<dyn Frame>) {
+        fn push(&self, frame: FrameBox) {
             self.frames.lock().unwrap().push(frame);
         }
         fn on_complete(&self) {}

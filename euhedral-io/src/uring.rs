@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
-use euhedral_core::frames::Frame;
+use euhedral_core::frames::FrameBox;
 use euhedral_core::generics::SourceCell;
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::ClaimCell;
@@ -706,7 +706,7 @@ impl Ring {
 }
 
 /// The continuation's frame for an ended operation.
-fn conclude(op: Op, result: io::Result<usize>) -> Box<dyn Frame> {
+fn conclude(op: Op, result: io::Result<usize>) -> FrameBox {
     let Op {
         kind, buf, then, ..
     } = op;
@@ -987,7 +987,7 @@ impl Engine for Uring {
         }
     }
 
-    fn poll(&self, room: &mut dyn FnMut() -> bool, offer: &mut dyn FnMut(Box<dyn Frame>) -> bool) {
+    fn poll(&self, room: &mut dyn FnMut() -> bool, offer: &mut dyn FnMut(FrameBox) -> bool) {
         let count = self
             .ring_count
             .load(Ordering::Acquire)
@@ -1110,7 +1110,7 @@ mod tests {
     use std::sync::{Mutex, MutexGuard, PoisonError};
     use std::time::{Duration, Instant};
 
-    use euhedral_core::frames::{FrameHeader, RunnableFrame};
+    use euhedral_core::frames::{Frame, FrameBox, FrameHeader, RunnableFrame};
     use euhedral_core::generics::{LatticeReceiver, LatticeSource};
 
     use super::super::{
@@ -1133,29 +1133,24 @@ mod tests {
 
     /// A completion frame: carries what the operation ended with.
     struct Done {
-        header: FrameHeader,
         done: Option<IoDone>,
         accepted: Option<io::Result<OwnedFd>>,
     }
 
-    impl Frame for Done {
-        fn header(&self) -> &FrameHeader {
-            &self.header
-        }
-
-        fn header_mut(&mut self) -> &mut FrameHeader {
-            &mut self.header
+    impl Done {
+        fn boxed(
+            tag: u64,
+            done: Option<IoDone>,
+            accepted: Option<io::Result<OwnedFd>>,
+        ) -> FrameBox {
+            FrameBox::new(FrameHeader::new(tag), Self { done, accepted })
         }
     }
 
+    impl Frame for Done {}
+
     fn then(tag: u64) -> IoThen {
-        Box::new(move |done| {
-            Box::new(Done {
-                header: FrameHeader::new(tag),
-                done: Some(done),
-                accepted: None,
-            })
-        })
+        Box::new(move |done| Done::boxed(tag, Some(done), None))
     }
 
     /// Polls as a worker does until `count` completions came out (10 s at most).
@@ -1168,9 +1163,13 @@ mod tests {
             io.pull(
                 &mut |frame| {
                     let tag = frame.header().id_hash();
-                    let done = (frame as Box<dyn std::any::Any>)
-                        .downcast::<Done>()
-                        .expect("a Done frame");
+                    let done = Box::new(
+                        frame
+                            .downcast::<Done>()
+                            .expect("a Done frame")
+                            .into_inner()
+                            .1,
+                    );
                     out.push((tag, done));
                 },
                 &mut |_| false,
@@ -1335,7 +1334,7 @@ mod tests {
                 Box::new(move |done: IoDoneOwned<ArenaPart>| {
                     lock_test(&returned)
                         .push((done.buf.expect("memory back"), done.result.unwrap()));
-                    Box::new(RunnableFrame::new(1, Arc::new(|| {})))
+                    RunnableFrame::new(1, Arc::new(|| {})).into_box()
                 }),
             )
             .unwrap();
@@ -1396,7 +1395,7 @@ mod tests {
             .map(|f| {
                 (
                     f.header().id_hash(),
-                    (f as Box<dyn std::any::Any>).downcast::<Done>().unwrap(),
+                    Box::new(f.downcast::<Done>().unwrap().into_inner().1),
                 )
             })
             .collect();
@@ -1716,11 +1715,13 @@ mod tests {
         io.accept(
             listener.as_raw_fd(),
             Box::new(|accepted| {
-                Box::new(Done {
-                    header: FrameHeader::new(1),
-                    done: None,
-                    accepted: Some(accepted),
-                })
+                FrameBox::new(
+                    FrameHeader::new(1),
+                    Done {
+                        done: None,
+                        accepted: Some(accepted),
+                    },
+                )
             }),
         )
         .unwrap();
@@ -1771,11 +1772,13 @@ mod tests {
                 buf: IoBuf::default(),
                 result: result.map(|()| 0),
             };
-            Box::new(Done {
-                header: FrameHeader::new(tag),
-                done: Some(done),
-                accepted: None,
-            })
+            FrameBox::new(
+                FrameHeader::new(tag),
+                Done {
+                    done: Some(done),
+                    accepted: None,
+                },
+            )
         })
     }
 
@@ -1894,11 +1897,13 @@ mod tests {
             0o644,
             Box::new(move |fd| {
                 *lock_test(&slot) = Some(fd);
-                Box::new(Done {
-                    header: FrameHeader::new(1),
-                    done: None,
-                    accepted: None,
-                })
+                FrameBox::new(
+                    FrameHeader::new(1),
+                    Done {
+                        done: None,
+                        accepted: None,
+                    },
+                )
             }),
         )
         .unwrap();
@@ -1927,11 +1932,13 @@ mod tests {
             &target.0,
             Box::new(move |result| {
                 *lock_test(&slot) = Some(result);
-                Box::new(Done {
-                    header: FrameHeader::new(3),
-                    done: None,
-                    accepted: None,
-                })
+                FrameBox::new(
+                    FrameHeader::new(3),
+                    Done {
+                        done: None,
+                        accepted: None,
+                    },
+                )
             }),
         )
         .unwrap();
@@ -1954,11 +1961,13 @@ mod tests {
             fd,
             Box::new(move |result| {
                 *lock_test(&put) = Some(result);
-                Box::new(Done {
-                    header: FrameHeader::new(1),
-                    done: None,
-                    accepted: None,
-                })
+                FrameBox::new(
+                    FrameHeader::new(1),
+                    Done {
+                        done: None,
+                        accepted: None,
+                    },
+                )
             }),
         )
         .unwrap();
@@ -1998,11 +2007,13 @@ mod tests {
             0,
             Box::new(move |r| {
                 lock_test(&a).push(r.unwrap_err().raw_os_error());
-                Box::new(Done {
-                    header: FrameHeader::new(1),
-                    done: None,
-                    accepted: None,
-                })
+                FrameBox::new(
+                    FrameHeader::new(1),
+                    Done {
+                        done: None,
+                        accepted: None,
+                    },
+                )
             }),
         )
         .unwrap();
@@ -2011,11 +2022,13 @@ mod tests {
             &missing.with_extension("x"),
             Box::new(move |r| {
                 lock_test(&b).push(r.unwrap_err().raw_os_error());
-                Box::new(Done {
-                    header: FrameHeader::new(2),
-                    done: None,
-                    accepted: None,
-                })
+                FrameBox::new(
+                    FrameHeader::new(2),
+                    Done {
+                        done: None,
+                        accepted: None,
+                    },
+                )
             }),
         )
         .unwrap();
@@ -2045,7 +2058,7 @@ mod tests {
             fn add_upstream(&self, _: Arc<dyn LatticeSource>) {}
         }
         impl LatticeReceiver for Recorder {
-            fn push(&self, mut frame: Box<dyn Frame>) {
+            fn push(&self, mut frame: FrameBox) {
                 lock_test(&self.0).push(frame.header().id_hash());
                 // As a worker does: the reap frame reaps, and what it reaped is pushed within the demand.
                 frame.execute().unwrap();
@@ -2145,9 +2158,11 @@ mod tests {
             assert!(Instant::now() < deadline, "the operations did not end");
             engine.poll(&mut || true, &mut |frame| {
                 out.push(
-                    *(frame as Box<dyn std::any::Any>)
+                    frame
                         .downcast::<Done>()
-                        .expect("a Done frame"),
+                        .expect("a Done frame")
+                        .into_inner()
+                        .1,
                 );
                 true
             });
@@ -2678,9 +2693,13 @@ mod tests {
         io.pull(
             &mut |frame| {
                 let tag = frame.header().id_hash();
-                let done = (frame as Box<dyn std::any::Any>)
-                    .downcast::<Done>()
-                    .expect("a Done frame");
+                let done = Box::new(
+                    frame
+                        .downcast::<Done>()
+                        .expect("a Done frame")
+                        .into_inner()
+                        .1,
+                );
                 out.push((tag, done));
             },
             &mut |_| false,
@@ -3395,14 +3414,16 @@ mod tests {
 
     fn open_then(tag: u64) -> Then {
         Then::Raw(Box::new(move |result| {
-            Box::new(Done {
-                header: FrameHeader::new(tag),
-                done: Some(IoDone {
-                    buf: IoBuf::default(),
-                    result,
-                }),
-                accepted: None,
-            })
+            FrameBox::new(
+                FrameHeader::new(tag),
+                Done {
+                    done: Some(IoDone {
+                        buf: IoBuf::default(),
+                        result,
+                    }),
+                    accepted: None,
+                },
+            )
         }))
     }
 
@@ -3411,11 +3432,13 @@ mod tests {
     fn engine_found(engine: &dyn Engine) -> Vec<Box<Done>> {
         let mut found = Vec::new();
         engine.poll(&mut || true, &mut |frame| {
-            found.push(
-                (frame as Box<dyn std::any::Any>)
+            found.push(Box::new(
+                frame
                     .downcast::<Done>()
-                    .expect("a Done frame"),
-            );
+                    .expect("a Done frame")
+                    .into_inner()
+                    .1,
+            ));
             true
         });
         found
@@ -3992,11 +4015,13 @@ mod tests {
         io.accept(
             listener.as_raw_fd(),
             Box::new(|accepted| {
-                Box::new(Done {
-                    header: FrameHeader::new(1),
-                    done: None,
-                    accepted: Some(accepted),
-                })
+                FrameBox::new(
+                    FrameHeader::new(1),
+                    Done {
+                        done: None,
+                        accepted: Some(accepted),
+                    },
+                )
             }),
         )
         .unwrap();
@@ -4166,11 +4191,13 @@ mod tests {
                 OpenSpec::default(),
                 Box::new(move |_| {
                     let _bomb = &bomb;
-                    Box::new(Done {
-                        header: FrameHeader::new(1),
-                        done: None,
-                        accepted: None,
-                    })
+                    FrameBox::new(
+                        FrameHeader::new(1),
+                        Done {
+                            done: None,
+                            accepted: None,
+                        },
+                    )
                 }),
             )
             .unwrap_err();
@@ -4279,11 +4306,13 @@ mod tests {
                 OpenSpec::default(),
                 Box::new(move |_| {
                     let _held = &held;
-                    Box::new(Done {
-                        header: FrameHeader::new(9),
-                        done: None,
-                        accepted: None,
-                    })
+                    FrameBox::new(
+                        FrameHeader::new(9),
+                        Done {
+                            done: None,
+                            accepted: None,
+                        },
+                    )
                 }),
             )
             .unwrap_err();
@@ -4763,9 +4792,13 @@ mod tests {
                         io.pull(
                             &mut |frame| {
                                 let tag = frame.header().id_hash();
-                                let done = (frame as Box<dyn std::any::Any>)
-                                    .downcast::<Done>()
-                                    .expect("a Done frame");
+                                let done = Box::new(
+                                    frame
+                                        .downcast::<Done>()
+                                        .expect("a Done frame")
+                                        .into_inner()
+                                        .1,
+                                );
                                 out.push((tag, done));
                             },
                             &mut |_| false,

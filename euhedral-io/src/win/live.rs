@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use euhedral_core::frames::{Frame, FrameHeader};
+use euhedral_core::frames::{Frame, FrameBox, FrameHeader};
 use euhedral_core::generics::LatticeSource;
 
 use super::real::RealSys;
@@ -28,38 +28,33 @@ const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 
 /// A completion frame: carries what the operation ended with.
 struct Done {
-    header: FrameHeader,
     done: Option<IoDone>,
     raw: Option<std::io::Result<()>>,
 }
 
-impl Frame for Done {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-}
+impl Frame for Done {}
 
 fn then(tag: u64) -> IoThen {
     Box::new(move |done| {
-        Box::new(Done {
-            header: FrameHeader::new(tag),
-            done: Some(done),
-            raw: None,
-        })
+        FrameBox::new(
+            FrameHeader::new(tag),
+            Done {
+                done: Some(done),
+                raw: None,
+            },
+        )
     })
 }
 
 fn unit_then(tag: u64) -> Continuation<std::io::Result<()>> {
     Box::new(move |result| {
-        Box::new(Done {
-            header: FrameHeader::new(tag),
-            done: None,
-            raw: Some(result),
-        })
+        FrameBox::new(
+            FrameHeader::new(tag),
+            Done {
+                done: None,
+                raw: Some(result),
+            },
+        )
     })
 }
 
@@ -107,19 +102,13 @@ fn poll(io: &AsyncIo, count: usize) -> Vec<Done> {
         assert!(Instant::now() < deadline, "the operations did not complete");
         io.reap();
         io.pull(
-            &mut |frame| {
-                out.push(
-                    *(frame as Box<dyn std::any::Any>)
-                        .downcast::<Done>()
-                        .expect("a Done frame"),
-                )
-            },
+            &mut |frame| out.push(frame.downcast::<Done>().expect("a Done frame")),
             &mut |_| false,
             u64::MAX,
         );
     }
-    out.sort_by_key(|done| done.header.id_hash());
-    out
+    out.sort_by_key(|done| done.header().id_hash());
+    out.into_iter().map(|done| done.into_inner().1).collect()
 }
 
 fn one(io: &AsyncIo) -> Done {
@@ -237,11 +226,13 @@ fn a_read_into_owned_memory_lands_in_place_and_returns_the_memory() {
                 vec![0xAA; len],
                 Box::new(move |done| {
                     landed.lock().unwrap().push((tag, done));
-                    Box::new(Done {
-                        header: FrameHeader::new(tag),
-                        done: None,
-                        raw: None,
-                    })
+                    FrameBox::new(
+                        FrameHeader::new(tag),
+                        Done {
+                            done: None,
+                            raw: None,
+                        },
+                    )
                 }),
             )
             .unwrap();
@@ -330,11 +321,13 @@ fn file_len_gives_the_size_of_an_open_file() {
             file.as_raw_handle(),
             Box::new(move |result| {
                 *put.lock().unwrap() = Some(result);
-                Box::new(Done {
-                    header: FrameHeader::new(1),
-                    done: None,
-                    raw: Some(Ok(())),
-                })
+                FrameBox::new(
+                    FrameHeader::new(1),
+                    Done {
+                        done: None,
+                        raw: Some(Ok(())),
+                    },
+                )
             }),
         )
         .unwrap();
@@ -364,11 +357,13 @@ fn open_write_and_rename_make_an_atomic_save() {
             spec,
             Box::new(move |result| {
                 *slot.lock().unwrap() = Some(result);
-                Box::new(Done {
-                    header: FrameHeader::new(1),
-                    done: None,
-                    raw: Some(Ok(())),
-                })
+                FrameBox::new(
+                    FrameHeader::new(1),
+                    Done {
+                        done: None,
+                        raw: Some(Ok(())),
+                    },
+                )
             }),
         )
         .unwrap();
@@ -393,11 +388,13 @@ fn open_write_and_rename_make_an_atomic_save() {
             &missing,
             OpenSpec::default(),
             Box::new(|result: std::io::Result<OwnedFile>| {
-                Box::new(Done {
-                    header: FrameHeader::new(4),
-                    done: None,
-                    raw: Some(result.map(|_| ())),
-                })
+                FrameBox::new(
+                    FrameHeader::new(4),
+                    Done {
+                        done: None,
+                        raw: Some(result.map(|_| ())),
+                    },
+                )
             }),
         )
         .unwrap();
@@ -433,9 +430,7 @@ fn a_send_and_a_receive_over_loopback() {
             io.reap();
             io.pull(
                 &mut |frame| {
-                    let done = (frame as Box<dyn std::any::Any>)
-                        .downcast::<Done>()
-                        .unwrap();
+                    let done = frame.downcast::<Done>().unwrap().into_inner().1;
                     assert_eq!(done.done.unwrap().result.unwrap(), data.len());
                     sent = true;
                 },
@@ -471,9 +466,7 @@ fn poll_until_sent(io: &AsyncIo, sent: &mut bool) {
     io.reap();
     io.pull(
         &mut |frame| {
-            let done = (frame as Box<dyn std::any::Any>)
-                .downcast::<Done>()
-                .unwrap();
+            let done = frame.downcast::<Done>().unwrap().into_inner().1;
             assert!(done.done.unwrap().result.is_ok());
             *sent = true;
         },
@@ -500,11 +493,13 @@ fn an_accepted_socket_carries_bytes_both_ways() {
             listener.as_raw_socket(),
             Box::new(move |result| {
                 *slot.lock().unwrap() = Some(result);
-                Box::new(Done {
-                    header: FrameHeader::new(1),
-                    done: None,
-                    raw: Some(Ok(())),
-                })
+                FrameBox::new(
+                    FrameHeader::new(1),
+                    Done {
+                        done: None,
+                        raw: Some(Ok(())),
+                    },
+                )
             }),
         )
         .unwrap();
@@ -775,11 +770,13 @@ fn a_path_past_the_ordinary_limit_opens_as_a_verbatim_path() {
             OpenSpec::default(),
             Box::new(move |result| {
                 *slot.lock().unwrap() = Some(result);
-                Box::new(Done {
-                    header: FrameHeader::new(1),
-                    done: None,
-                    raw: Some(Ok(())),
-                })
+                FrameBox::new(
+                    FrameHeader::new(1),
+                    Done {
+                        done: None,
+                        raw: Some(Ok(())),
+                    },
+                )
             }),
         )
         .unwrap();

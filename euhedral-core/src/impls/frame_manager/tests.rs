@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
 struct Pooled {
-    header: FrameHeader,
     payload: u64,
     attachment: Option<u64>,
     recycler: Option<Recycler<Pooled>>,
@@ -16,35 +15,32 @@ struct Pooled {
 }
 
 impl Pooled {
-    fn new(id_hash: u64, payload: u64) -> Self {
-        Self {
-            header: FrameHeader::new(id_hash),
-            payload,
-            attachment: None,
-            recycler: None,
-            _drops: None,
-        }
+    fn new(id_hash: u64, payload: u64) -> TypedFrame<Self> {
+        TypedFrame::new(
+            FrameHeader::new(id_hash),
+            Self {
+                payload,
+                attachment: None,
+                recycler: None,
+                _drops: None,
+            },
+        )
     }
 
-    fn managed(id_hash: u64, payload: u64, manager: &FrameManager<u64, Pooled>) -> Self {
-        Self {
-            recycler: Some(manager.recycler()),
-            ..Self::new(id_hash, payload)
-        }
+    fn managed(
+        id_hash: u64,
+        payload: u64,
+        manager: &FrameManager<u64, Pooled>,
+    ) -> TypedFrame<Self> {
+        let mut frame = Self::new(id_hash, payload);
+        frame.recycler = Some(manager.recycler());
+        frame
     }
 }
 
 impl Frame for Pooled {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
-    fn recycle(self: Box<Self>) {
-        Recycler::recycle_owned(self, |frame| frame.recycler.as_ref());
+    fn recycle(frame: TypedFrame<Self>) {
+        Recycler::recycle_owned(frame, |frame| frame.recycler.as_ref());
     }
 }
 
@@ -58,7 +54,7 @@ impl Drop for DropCounter {
 }
 
 fn factory() -> FrameFactory<u64, Pooled> {
-    FrameFactory::new(Pooled::new, |payload, frame: &mut Pooled| {
+    FrameFactory::new(Pooled::new, |payload, frame: &mut TypedFrame<Pooled>| {
         frame.payload = payload;
     })
 }
@@ -109,9 +105,9 @@ fn a_pool_takes_one_factory_for_life() {
 fn recycle_accepts_frames_until_the_queue_is_full() {
     let manager = FrameManager::<u64, Pooled>::with_capacity(4);
     for i in 0..4 {
-        assert!(manager.recycle(Box::new(Pooled::new(i, i))));
+        assert!(manager.recycle(Pooled::new(i, i)));
     }
-    assert!(!manager.recycle(Box::new(Pooled::new(4, 4))));
+    assert!(!manager.recycle(Pooled::new(4, 4)));
     assert_eq!(manager.recycle_queue_size(), 4);
 }
 
@@ -119,12 +115,12 @@ fn recycle_accepts_frames_until_the_queue_is_full() {
 fn close_discards_queued_and_buffered_frames() {
     let mut manager = FrameManager::<u64, Pooled>::with_capacity(4);
     for i in 0..4 {
-        manager.recycle(Box::new(Pooled::new(i, i)));
+        manager.recycle(Pooled::new(i, i));
     }
     assert!(manager.get().is_some());
     assert_eq!(manager.buffered(), 3);
     for i in 0..2 {
-        manager.recycle(Box::new(Pooled::new(i, i)));
+        manager.recycle(Pooled::new(i, i));
     }
 
     manager.close();
@@ -132,7 +128,7 @@ fn close_discards_queued_and_buffered_frames() {
     assert_eq!(manager.recycle_queue_size(), 0);
     assert!(manager.get().is_none());
     assert!(
-        manager.recycle(Box::new(Pooled::new(9, 9))),
+        manager.recycle(Pooled::new(9, 9)),
         "a closed pool is still usable"
     );
 }
@@ -146,7 +142,7 @@ fn get_on_an_empty_pool_is_none() {
 fn get_moves_the_queue_into_the_buffer_and_counts_it() {
     let mut manager = FrameManager::<u64, Pooled>::with_capacity(8);
     for i in 0..3 {
-        manager.recycle(Box::new(Pooled::new(i, i)));
+        manager.recycle(Pooled::new(i, i));
     }
 
     let mut payloads = vec![manager.get().unwrap().payload];
@@ -202,12 +198,18 @@ fn a_raw_checkout_keeps_the_last_run_and_a_refill_resets_it() {
     let switch = kill_switch.clone();
     manager
         .set_factory(FrameFactory::new(
-            move |id, payload| Pooled {
-                header: FrameHeader::with_kill_switch(id, Some(switch.clone())),
-                recycler: Some(recycler.clone()),
-                ..Pooled::new(id, payload)
+            move |id, payload| {
+                TypedFrame::new(
+                    FrameHeader::with_kill_switch(id, Some(switch.clone())),
+                    Pooled {
+                        payload,
+                        attachment: None,
+                        recycler: Some(recycler.clone()),
+                        _drops: None,
+                    },
+                )
             },
-            |payload, frame: &mut Pooled| {
+            |payload, frame: &mut TypedFrame<Pooled>| {
                 assert_eq!(frame.payload, 1);
                 assert_eq!(frame.attachment, Some(11));
                 assert_eq!(frame.header().routing_policy(), RoutingPolicy::CacheLocal);
@@ -268,12 +270,12 @@ fn a_raw_checkout_keeps_the_last_run_and_a_refill_resets_it() {
 fn dump_drops_buffered_frames_then_queued_ones() {
     let mut manager = FrameManager::<u64, Pooled>::with_capacity(8);
     for i in 0..4 {
-        manager.recycle(Box::new(Pooled::new(i, i)));
+        manager.recycle(Pooled::new(i, i));
     }
     manager.get();
     assert_eq!(manager.buffered(), 3);
     for i in 0..4 {
-        manager.recycle(Box::new(Pooled::new(i, i)));
+        manager.recycle(Pooled::new(i, i));
     }
 
     assert_eq!(manager.dump(0), 0);
@@ -291,7 +293,7 @@ fn dump_drops_buffered_frames_then_queued_ones() {
 fn copy_empty_keeps_the_capacity_only() {
     let mut manager = FrameManager::<u64, Pooled>::with_capacity(16);
     manager.set_factory(factory()).unwrap();
-    manager.recycle(Box::new(Pooled::new(1, 1)));
+    manager.recycle(Pooled::new(1, 1));
 
     let copy = manager.copy_empty();
     assert_eq!(copy.capacity(), 16);
@@ -314,9 +316,9 @@ fn recyclers_name_their_pool() {
 #[test]
 fn a_frame_returns_itself_through_its_recycler() {
     let mut manager = FrameManager::new();
-    Box::new(Pooled::managed(1, 1, &manager)).do_finally();
-    Box::new(Pooled::managed(2, 2, &manager)).do_finally_with_error(FrameError::Cancelled);
-    Box::new(Pooled::managed(3, 3, &manager)).recycle();
+    Pooled::managed(1, 1, &manager).do_finally();
+    Pooled::managed(2, 2, &manager).do_finally_with_error(FrameError::Cancelled);
+    Pooled::managed(3, 3, &manager).recycle();
     assert_eq!(manager.recycle_queue_size(), 3);
     assert_eq!(manager.dump(u64::MAX), 3);
 }
@@ -326,13 +328,11 @@ fn frames_returned_after_the_pool_is_gone_are_dropped() {
     let drops = Arc::new(AtomicUsize::new(0));
     let manager = FrameManager::new();
     let recycler = manager.recycler();
-    let frame = Box::new(Pooled {
-        _drops: Some(DropCounter(drops.clone())),
-        ..Pooled::managed(1, 1, &manager)
-    });
+    let mut frame = Pooled::managed(1, 1, &manager);
+    frame._drops = Some(DropCounter(drops.clone()));
     drop(manager);
 
-    assert!(!recycler.recycle(Box::new(Pooled::new(2, 2))));
+    assert!(!recycler.recycle(Pooled::new(2, 2)));
     frame.do_finally();
     assert_eq!(drops.load(Ordering::Relaxed), 1);
 }
@@ -342,11 +342,9 @@ fn dropping_the_pool_drops_the_frames_it_holds() {
     let drops = Arc::new(AtomicUsize::new(0));
     let mut manager = FrameManager::with_capacity(8);
     for i in 0..5 {
-        Box::new(Pooled {
-            _drops: Some(DropCounter(drops.clone())),
-            ..Pooled::managed(i, i, &manager)
-        })
-        .do_finally();
+        let mut frame = Pooled::managed(i, i, &manager);
+        frame._drops = Some(DropCounter(drops.clone()));
+        frame.do_finally();
     }
     manager.get();
     assert_eq!(manager.buffered(), 4);
@@ -375,7 +373,7 @@ fn concurrent_returns_reach_the_single_owner_exactly_once() {
                 start.wait();
                 for i in 0..PER_THREAD {
                     let id = t * PER_THREAD + i;
-                    assert!(recycler.recycle(Box::new(Pooled::new(id, id))));
+                    assert!(recycler.recycle(Pooled::new(id, id)));
                 }
             })
         })

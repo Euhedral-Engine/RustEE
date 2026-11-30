@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use euhedral_core::config::LatticeConfig;
 use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::frames::{BenchmarkFrame, Frame, RunnableFrame};
+use euhedral_core::frames::{BenchmarkFrame, FrameBox, RunnableFrame};
 use euhedral_core::generics::{DownstreamSlot, LatticeReceiver, LatticeSource};
 use euhedral_core::impls::DefaultExecutor;
 use euhedral_graph::Completions;
@@ -33,8 +33,8 @@ impl LatticeSource for Visits {
     }
     fn pull(
         &self,
-        _: &mut dyn FnMut(Box<dyn Frame>),
-        _: &mut dyn FnMut(&dyn Frame) -> bool,
+        _: &mut dyn FnMut(FrameBox),
+        _: &mut dyn FnMut(&FrameBox) -> bool,
         _: u64,
     ) -> u64 {
         self.visits.fetch_add(1, Ordering::Relaxed);
@@ -60,7 +60,7 @@ struct Load {
 }
 
 impl Load {
-    fn frame(&self) -> Box<dyn Frame> {
+    fn frame(&self) -> FrameBox {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let work = self.work;
         let mut f = BenchmarkFrame::new(id, None);
@@ -77,7 +77,7 @@ impl Load {
         );
         r.header_mut().randomize_hash(id);
         drop(f);
-        Box::new(r)
+        r.into_box()
     }
 }
 
@@ -88,8 +88,8 @@ impl LatticeSource for Load {
     }
     fn pull(
         &self,
-        consumer: &mut dyn FnMut(Box<dyn Frame>),
-        _: &mut dyn FnMut(&dyn Frame) -> bool,
+        consumer: &mut dyn FnMut(FrameBox),
+        _: &mut dyn FnMut(&FrameBox) -> bool,
         demand: u64,
     ) -> u64 {
         if !self.on.load(Ordering::Relaxed) {
@@ -154,7 +154,7 @@ fn timers(label: &str, completions: &Arc<Completions>, dummies: &[Arc<Visits>]) 
             );
             f.header_mut().randomize_hash(i + 1);
             let deadline = Instant::now() + Duration::from_micros(d_us);
-            completions.at(deadline, Box::new(f));
+            completions.at(deadline, f.into_box());
             let give_up = deadline + Duration::from_secs(2);
             let at = loop {
                 if let Some(at) = *ran.lock().unwrap() {

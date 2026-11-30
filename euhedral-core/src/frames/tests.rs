@@ -2,49 +2,33 @@ use super::*;
 use euhedral_hashing::hasher_api::mix;
 
 struct TestFrame {
-    header: FrameHeader,
     executed: bool,
 }
 
 impl TestFrame {
-    fn new(id_hash: u64) -> Self {
+    fn new(id_hash: u64) -> TypedFrame<Self> {
         Self::with_kill_switch(id_hash, None)
     }
 
-    fn with_kill_switch(id_hash: u64, kill_switch: Option<Arc<AtomicBool>>) -> Self {
-        Self {
-            header: FrameHeader::with_kill_switch(id_hash, kill_switch),
-            executed: false,
-        }
+    fn with_kill_switch(id_hash: u64, kill_switch: Option<Arc<AtomicBool>>) -> TypedFrame<Self> {
+        TypedFrame::new(
+            FrameHeader::with_kill_switch(id_hash, kill_switch),
+            Self { executed: false },
+        )
     }
 }
 
 impl Frame for TestFrame {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
-    fn execute(&mut self) -> Result<(), FrameError> {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         self.executed = true;
         Ok(())
     }
 }
 
-struct DefaultFrame(FrameHeader);
+#[derive(Debug)]
+struct DefaultFrame;
 
-impl Frame for DefaultFrame {
-    fn header(&self) -> &FrameHeader {
-        &self.0
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.0
-    }
-}
+impl Frame for DefaultFrame {}
 
 #[test]
 fn a_new_header_is_ordered_alive_and_unplaced() {
@@ -158,23 +142,23 @@ fn execute_runs_the_override_or_the_no_op_default() {
     frame.execute().unwrap();
     assert!(frame.executed);
 
-    let mut default = DefaultFrame(FrameHeader::new(0x8001));
+    let mut default = TypedFrame::new(FrameHeader::new(0x8001), DefaultFrame);
     assert!(default.execute().is_ok());
 }
 
 #[test]
 fn finalizers_without_a_pool_drop_the_frame() {
-    Box::new(TestFrame::new(0x9000)).do_finally();
-    Box::new(TestFrame::new(0x9001)).do_finally_with_error(FrameError::Cancelled);
-    Box::new(TestFrame::new(0x9002)).recycle();
+    TestFrame::new(0x9000).do_finally();
+    TestFrame::new(0x9001).do_finally_with_error(FrameError::Cancelled);
+    TestFrame::new(0x9002).recycle();
 }
 
 #[test]
-fn frames_are_usable_as_trait_objects() {
-    let mut frames: Vec<Box<dyn Frame>> = vec![
-        Box::new(TestFrame::new(1)),
-        Box::new(DefaultFrame(FrameHeader::new(2))),
-        Box::new(DummyFrame::INSTANCE),
+fn frames_are_usable_as_frame_boxes() {
+    let mut frames: Vec<FrameBox> = vec![
+        TestFrame::new(1).into_box(),
+        FrameBox::new(FrameHeader::new(2), DefaultFrame),
+        DummyFrame::boxed(),
     ];
     for frame in &mut frames {
         frame.execute().unwrap();
@@ -188,15 +172,16 @@ fn frames_are_usable_as_trait_objects() {
 
 #[test]
 fn a_frame_downcasts_back_to_its_type() {
-    let frame: Box<dyn Frame> = Box::new(TestFrame::new(0xa000));
-    let any: Box<dyn Any> = frame;
-    let frame = any.downcast::<TestFrame>().ok().unwrap();
+    let frame: FrameBox = TestFrame::new(0xa000).into_box();
+    assert!(frame.is::<TestFrame>());
+    assert!(!frame.is::<DefaultFrame>());
+    let frame = frame.downcast::<TestFrame>().ok().unwrap();
     assert_eq!(frame.header().id_hash(), 0xa000);
 }
 
 #[test]
 fn the_dummy_frame_is_inert() {
-    let mut dummy = DummyFrame::INSTANCE;
+    let mut dummy = DummyFrame::new();
     assert_eq!(dummy.header().id_hash(), 0);
     assert!(dummy.header().is_ordered());
     assert!(dummy.is_alive());
@@ -214,4 +199,271 @@ fn frame_errors_describe_themselves() {
     assert!(!failed.is_cancelled());
     assert_eq!(failed.to_string(), "frame failed: stage blew up");
     assert_eq!(failed.source().unwrap().to_string(), "stage blew up");
+}
+
+#[test]
+fn frame_box_and_typed_frame_are_pointer_sized_with_niche() {
+    assert_eq!(size_of::<FrameBox>(), size_of::<usize>());
+    assert_eq!(size_of::<Option<FrameBox>>(), size_of::<usize>());
+    assert_eq!(size_of::<TypedFrame<TestFrame>>(), size_of::<usize>());
+    assert_eq!(
+        size_of::<Option<TypedFrame<TestFrame>>>(),
+        size_of::<usize>()
+    );
+}
+
+#[test]
+fn frame_box_header_access_and_kill_switch_work_without_vtable() {
+    let switch = Arc::new(AtomicBool::new(false));
+    let mut frame = FrameBox::new(
+        FrameHeader::with_kill_switch(42, Some(switch.clone())),
+        TestFrame { executed: false },
+    );
+    assert_eq!(frame.header().id_hash(), 42);
+    assert!(frame.header().is_ordered());
+    frame.header_mut().randomize_hash(99);
+    assert!(!frame.header().is_ordered());
+    assert!(frame.is_alive());
+    frame.kill();
+    assert!(switch.load(Ordering::Acquire));
+    assert!(!frame.is_alive());
+}
+
+#[test]
+fn frame_box_execute_allows_disjoint_header_and_body_mutation() {
+    struct HeaderMutator {
+        runs: u32,
+    }
+
+    impl Frame for HeaderMutator {
+        fn execute(&mut self, header: &mut FrameHeader) -> Result<(), FrameError> {
+            self.runs += 1;
+            header.randomize_hash(u64::from(self.runs));
+            Ok(())
+        }
+    }
+
+    let mut frame = FrameBox::new(FrameHeader::new(11), HeaderMutator { runs: 0 });
+    assert!(frame.header().is_ordered());
+    frame.execute().unwrap();
+    assert!(!frame.header().is_ordered());
+    assert_eq!(frame.downcast_ref::<HeaderMutator>().unwrap().runs, 1);
+}
+
+#[test]
+fn frame_box_downcast_ref_mut_and_owned_match_and_mismatch() {
+    let mut frame = FrameBox::new(FrameHeader::new(7), TestFrame { executed: false });
+    assert!(frame.is::<TestFrame>());
+    assert!(!frame.is::<DefaultFrame>());
+    assert!(frame.downcast_ref::<DefaultFrame>().is_none());
+    assert!(frame.downcast_mut::<DefaultFrame>().is_none());
+
+    frame.downcast_mut::<TestFrame>().unwrap().executed = true;
+    assert!(frame.downcast_ref::<TestFrame>().unwrap().executed);
+
+    let frame = frame
+        .downcast::<DefaultFrame>()
+        .expect_err("wrong type hands FrameBox back");
+    let typed = frame
+        .downcast::<TestFrame>()
+        .expect("matching type recovers TypedFrame");
+    assert!(typed.executed);
+    assert_eq!(typed.header().id_hash(), 7);
+    let (header, body) = typed.into_inner();
+    assert_eq!(header.id_hash(), 7);
+    assert!(body.executed);
+}
+
+#[test]
+fn frame_box_recycle_reuses_same_allocation_across_rounds() {
+    use std::sync::Mutex;
+
+    struct Pooled {
+        value: u64,
+        pool: Arc<Mutex<Vec<TypedFrame<Pooled>>>>,
+    }
+
+    impl Frame for Pooled {
+        fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
+            self.value += 1;
+            Ok(())
+        }
+
+        fn recycle(frame: TypedFrame<Self>) {
+            let pool = frame.pool.clone();
+            pool.lock().unwrap().push(frame);
+        }
+    }
+
+    let pool = Arc::new(Mutex::new(Vec::new()));
+    let typed = TypedFrame::new(
+        FrameHeader::new(5),
+        Pooled {
+            value: 0,
+            pool: pool.clone(),
+        },
+    );
+    let original_addr = &*typed as *const Pooled as usize;
+
+    let mut boxed = typed.into_box();
+    boxed.execute().unwrap();
+    boxed.do_finally();
+
+    let mut recycled = pool.lock().unwrap().pop().expect("frame returned to pool");
+    assert_eq!(&*recycled as *const Pooled as usize, original_addr);
+    assert_eq!(recycled.value, 1);
+    recycled
+        .header_mut()
+        .set_routing_policy(RoutingPolicy::CacheLocal);
+    let mut boxed = recycled.into_box();
+    assert_eq!(boxed.header().routing_policy(), RoutingPolicy::CacheLocal);
+    boxed.execute().unwrap();
+    boxed.do_finally_with_error(FrameError::failed("boom"));
+
+    let recycled_again = pool.lock().unwrap().pop().expect("returned after error");
+    assert_eq!(&*recycled_again as *const Pooled as usize, original_addr);
+    assert_eq!(recycled_again.value, 2);
+}
+
+#[test]
+fn frame_box_drops_cleanly_on_execute_or_finalizer_panic() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::atomic::AtomicUsize;
+
+    struct DropTrack {
+        drops: Arc<AtomicUsize>,
+        panic_execute: bool,
+        panic_finally: bool,
+    }
+
+    impl Drop for DropTrack {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    impl Frame for DropTrack {
+        fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
+            if self.panic_execute {
+                panic!("execute boom");
+            }
+            Ok(())
+        }
+
+        fn do_finally(frame: TypedFrame<Self>) {
+            if frame.panic_finally {
+                panic!("finally boom");
+            }
+        }
+    }
+
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mut frame = FrameBox::new(
+        FrameHeader::new(1),
+        DropTrack {
+            drops: drops.clone(),
+            panic_execute: true,
+            panic_finally: false,
+        },
+    );
+    assert!(catch_unwind(AssertUnwindSafe(|| frame.execute())).is_err());
+    drop(frame);
+    assert_eq!(drops.load(Ordering::Acquire), 1);
+
+    let frame = FrameBox::new(
+        FrameHeader::new(2),
+        DropTrack {
+            drops: drops.clone(),
+            panic_execute: false,
+            panic_finally: true,
+        },
+    );
+    assert!(catch_unwind(AssertUnwindSafe(|| frame.do_finally())).is_err());
+    assert_eq!(drops.load(Ordering::Acquire), 2);
+}
+
+#[test]
+fn frame_box_and_typed_frame_are_send_across_threads() {
+    let typed = TestFrame::new(99);
+    let boxed = std::thread::scope(|scope| {
+        scope
+            .spawn(move || {
+                let mut boxed = typed.into_box();
+                boxed.execute().unwrap();
+                boxed
+            })
+            .join()
+            .unwrap()
+    });
+    assert_eq!(boxed.header().id_hash(), 99);
+    assert!(boxed.downcast_ref::<TestFrame>().unwrap().executed);
+}
+
+#[test]
+fn frame_box_handles_over_aligned_body_layout_and_drop() {
+    use std::sync::atomic::AtomicUsize;
+
+    #[repr(align(64))]
+    struct Aligned64 {
+        value: u64,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Frame for Aligned64 {
+        fn execute(&mut self, header: &mut FrameHeader) -> Result<(), FrameError> {
+            assert_eq!((self as *const Self as usize) % 64, 0);
+            self.value += 1;
+            header.randomize_hash(self.value);
+            Ok(())
+        }
+    }
+
+    impl Drop for Aligned64 {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mut frame = FrameBox::new(
+        FrameHeader::new(42),
+        Aligned64 {
+            value: 10,
+            drops: drops.clone(),
+        },
+    );
+    assert_eq!(frame.header().id_hash(), 42);
+    assert!(frame.header().is_ordered());
+    frame.header_mut().randomize_hash(7);
+    assert!(!frame.header().is_ordered());
+    frame.header_mut().reset_hash();
+    assert!(frame.header().is_ordered());
+    frame.execute().unwrap();
+    assert!(!frame.header().is_ordered());
+    assert_eq!(
+        (frame.downcast_ref::<Aligned64>().unwrap() as *const Aligned64 as usize) % 64,
+        0
+    );
+
+    let typed = frame
+        .downcast::<Aligned64>()
+        .expect("matching over-aligned type recovers TypedFrame");
+    assert_eq!(typed.value, 11);
+    let (header, body) = typed.into_inner();
+    assert_eq!(header.id_hash(), 42);
+    assert!(!header.is_ordered());
+    assert_eq!(body.value, 11);
+    drop(body);
+    assert_eq!(drops.load(Ordering::Acquire), 1);
+
+    // Also exercise dropping an over-aligned body directly through FrameBox::drop.
+    let dropped_direct = FrameBox::new(
+        FrameHeader::new(43),
+        Aligned64 {
+            value: 20,
+            drops: drops.clone(),
+        },
+    );
+    drop(dropped_direct);
+    assert_eq!(drops.load(Ordering::Acquire), 2);
 }

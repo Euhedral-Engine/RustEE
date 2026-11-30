@@ -1,4 +1,4 @@
-//! The unit of work: [`Frame`], its [`FrameHeader`], and the stock frames.
+//! The unit of work: [`Frame`], [`FrameBox`], [`TypedFrame`], [`FrameHeader`], and the stock frames.
 //!
 //! A frame carries routing hashes, a liveness flag and lifecycle hooks. Frames are reusable: once a
 //! frame finishes it goes back to the pool it came from (see [`recycle`](Frame::recycle)), is given
@@ -35,12 +35,12 @@
 //!
 //! # Lifecycle
 //!
-//! An executor that receives a frame:
+//! An executor that receives a [`FrameBox`]:
 //!
-//! 1. if the frame is not [alive](Frame::is_alive), skips it and calls [`do_finally`](Frame::do_finally);
-//! 2. otherwise calls [`execute`](Frame::execute), then
-//!    - [`do_finally`](Frame::do_finally) when it returns `Ok` or [`FrameError::Cancelled`], or
-//!    - [`do_finally_with_error`](Frame::do_finally_with_error) with any other error.
+//! 1. if the frame is not [alive](FrameBox::is_alive), skips it and calls [`do_finally`](FrameBox::do_finally);
+//! 2. otherwise calls [`execute`](FrameBox::execute), then
+//!    - [`do_finally`](FrameBox::do_finally) when it returns `Ok` or [`FrameError::Cancelled`], or
+//!    - [`do_finally_with_error`](FrameBox::do_finally_with_error) with any other error.
 //!
 //! The finalizer takes the frame by value: it is the frame's last owner on that executor, and
 //! decides where the frame goes next (a pool, a receiver, or another queue).
@@ -64,9 +64,13 @@ pub use runnable::{RunnableFrame, Task};
 use crate::flow_control::RoutingPolicy;
 use euhedral_hardware_utils::topology::CpuInfo;
 use euhedral_hashing::hasher_api;
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::error::Error;
 use std::fmt;
+use std::marker::PhantomData;
+use std::mem::ManuallyDrop;
+use std::ops::{Deref, DerefMut};
+use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -273,46 +277,431 @@ impl FrameHeader {
 
 /// A unit of work. See the [module documentation](self) for the lifecycle an executor drives.
 ///
-/// Implementors provide the [header](Self::header) and usually [`execute`](Self::execute); a frame
-/// that belongs to a pool also overrides [`recycle`](Self::recycle).
-pub trait Frame: Any + Send {
-    fn header(&self) -> &FrameHeader;
-
-    fn header_mut(&mut self) -> &mut FrameHeader;
-
+/// Implementors provide [`execute`](Self::execute) and, for pooled frames, override
+/// [`recycle`](Self::recycle). Every frame's [`FrameHeader`] is stored by [`FrameBox`] /
+/// [`TypedFrame`] alongside the frame body at offset 0.
+pub trait Frame: Any + Send + Sized {
     /// Does the work. The default does nothing.
-    fn execute(&mut self) -> Result<(), FrameError> {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         Ok(())
-    }
-
-    /// Whether the frame is alive: false once its kill switch is set (see [`FrameHeader::is_alive`]). The default
-    /// [`AbstractExecutor::run`](crate::generics::AbstractExecutor::run) checks it before [`execute`](Self::execute)
-    /// and, for a frame that is not alive, skips `execute` and finishes it with [`do_finally`](Self::do_finally). An
-    /// executor that overrides `run` decides for itself.
-    fn is_alive(&self) -> bool {
-        self.header().is_alive()
-    }
-
-    /// Hard stop for this frame and the work sharing its kill switch.
-    fn kill(&self) {
-        self.header().kill();
     }
 
     /// Runs after [`execute`](Self::execute) returned `Ok` or [`FrameError::Cancelled`], or after the
     /// executor skipped a dead frame. The default recycles the frame.
-    fn do_finally(self: Box<Self>) {
-        self.recycle();
+    fn do_finally(frame: TypedFrame<Self>) {
+        Self::recycle(frame);
     }
 
     /// Runs after [`execute`](Self::execute) failed. The default recycles the frame.
-    fn do_finally_with_error(self: Box<Self>, error: FrameError) {
+    fn do_finally_with_error(frame: TypedFrame<Self>, error: FrameError) {
         let _ = error;
-        self.recycle();
+        Self::recycle(frame);
     }
 
     /// Returns the frame to its pool. The default, for frames without one, drops it.
-    fn recycle(self: Box<Self>) {}
+    fn recycle(frame: TypedFrame<Self>) {
+        let _ = frame;
+    }
 }
+
+struct FrameVTable {
+    type_id: TypeId,
+    execute: unsafe fn(NonNull<FrameHead>) -> Result<(), FrameError>,
+    do_finally: unsafe fn(NonNull<FrameHead>),
+    do_finally_with_error: unsafe fn(NonNull<FrameHead>, FrameError),
+    recycle: unsafe fn(NonNull<FrameHead>),
+    drop_in_place: unsafe fn(NonNull<FrameHead>),
+}
+
+impl FrameVTable {
+    const fn for_type<F: Frame>() -> &'static Self {
+        const {
+            &FrameVTable {
+                type_id: TypeId::of::<F>(),
+                execute: execute_erased::<F>,
+                do_finally: do_finally_erased::<F>,
+                do_finally_with_error: do_finally_with_error_erased::<F>,
+                recycle: recycle_erased::<F>,
+                drop_in_place: drop_erased::<F>,
+            }
+        }
+    }
+}
+
+#[repr(C)]
+pub(crate) struct FrameHead {
+    header: FrameHeader,
+    vtable: &'static FrameVTable,
+}
+
+#[repr(C)]
+struct FrameInner<F> {
+    head: FrameHead,
+    body: F,
+}
+
+unsafe fn execute_erased<F: Frame>(ptr: NonNull<FrameHead>) -> Result<(), FrameError> {
+    // SAFETY: `ptr` was allocated as `Box<FrameInner<F>>` with full provenance and the caller
+    // holds `&mut FrameBox`, guaranteeing exclusive access.
+    let inner = unsafe { &mut *ptr.as_ptr().cast::<FrameInner<F>>() };
+    inner.body.execute(&mut inner.head.header)
+}
+
+unsafe fn do_finally_erased<F: Frame>(ptr: NonNull<FrameHead>) {
+    let frame = TypedFrame::<F> {
+        raw: FrameBox { ptr },
+        _marker: PhantomData,
+    };
+    F::do_finally(frame);
+}
+
+unsafe fn do_finally_with_error_erased<F: Frame>(ptr: NonNull<FrameHead>, error: FrameError) {
+    let frame = TypedFrame::<F> {
+        raw: FrameBox { ptr },
+        _marker: PhantomData,
+    };
+    F::do_finally_with_error(frame, error);
+}
+
+unsafe fn recycle_erased<F: Frame>(ptr: NonNull<FrameHead>) {
+    let frame = TypedFrame::<F> {
+        raw: FrameBox { ptr },
+        _marker: PhantomData,
+    };
+    F::recycle(frame);
+}
+
+unsafe fn drop_erased<F: Frame>(ptr: NonNull<FrameHead>) {
+    // SAFETY: `ptr` came from `Box::into_raw(Box::new(FrameInner<F>)).cast::<FrameHead>()`.
+    drop(unsafe { Box::from_raw(ptr.as_ptr().cast::<FrameInner<F>>()) });
+}
+
+/// An owned, type-erased [`Frame`] stored behind an opaque 8-byte thin pointer.
+///
+/// The [`FrameHeader`] sits at offset 0 of the allocation so routing, liveness checks, and
+/// placement read or mutate it with no virtual dispatch.
+pub struct FrameBox {
+    ptr: NonNull<FrameHead>,
+}
+
+// SAFETY: `FrameBox` owns a `FrameInner<F>` where `F: Frame` requires `Send` and `FrameHeader: Send`.
+unsafe impl Send for FrameBox {}
+
+impl FrameBox {
+    /// Allocates a new frame with `header` and `body`.
+    #[inline]
+    pub fn new<F: Frame>(header: FrameHeader, body: F) -> Self {
+        let inner = Box::new(FrameInner {
+            head: FrameHead {
+                header,
+                vtable: FrameVTable::for_type::<F>(),
+            },
+            body,
+        });
+        let ptr = Box::into_raw(inner).cast::<FrameHead>();
+        // SAFETY: `Box::into_raw` is non-null; `FrameInner<F>` is `#[repr(C)]` with `head` at
+        // offset 0; `.cast::<FrameHead>()` preserves the full `FrameInner<F>` provenance.
+        Self {
+            ptr: unsafe { NonNull::new_unchecked(ptr) },
+        }
+    }
+
+    #[inline]
+    fn vtable(&self) -> &'static FrameVTable {
+        // SAFETY: `vtable` is written once at construction and never mutated.
+        unsafe { (*self.ptr.as_ptr()).vtable }
+    }
+
+    #[inline]
+    pub fn header(&self) -> &FrameHeader {
+        // SAFETY: `self.ptr` points to a live `FrameHead` at offset 0 of `FrameInner<F>`.
+        unsafe { &(*self.ptr.as_ptr()).header }
+    }
+
+    #[inline]
+    pub fn header_mut(&mut self) -> &mut FrameHeader {
+        // SAFETY: `&mut self` grants exclusive access to the allocation; reborrowing only the
+        // `header` field preserves `self.ptr`'s full provenance for later operations.
+        unsafe { &mut (*self.ptr.as_ptr()).header }
+    }
+
+    /// Whether the frame is alive: false once its kill switch is set (see [`FrameHeader::is_alive`]).
+    #[inline]
+    pub fn is_alive(&self) -> bool {
+        self.header().is_alive()
+    }
+
+    /// Hard stop for this frame and the work sharing its kill switch.
+    #[inline]
+    pub fn kill(&self) {
+        self.header().kill();
+    }
+
+    /// Runs [`Frame::execute`] on the inner frame.
+    #[inline]
+    pub fn execute(&mut self) -> Result<(), FrameError> {
+        let f = self.vtable().execute;
+        // SAFETY: `self.ptr` has full `FrameInner<F>` provenance and `&mut self` grants exclusive access.
+        unsafe { f(self.ptr) }
+    }
+
+    /// Runs [`Frame::do_finally`] on the inner frame, consuming `self`.
+    #[inline]
+    pub fn do_finally(self) {
+        let this = ManuallyDrop::new(self);
+        let f = this.vtable().do_finally;
+        // SAFETY: `ManuallyDrop` suppresses `FrameBox::drop`; ownership of `this.ptr` moves to `f`.
+        unsafe { f(this.ptr) }
+    }
+
+    /// Runs [`Frame::do_finally_with_error`] on the inner frame, consuming `self`.
+    #[inline]
+    pub fn do_finally_with_error(self, error: FrameError) {
+        let this = ManuallyDrop::new(self);
+        let f = this.vtable().do_finally_with_error;
+        // SAFETY: `ManuallyDrop` suppresses `FrameBox::drop`; ownership of `this.ptr` moves to `f`.
+        unsafe { f(this.ptr, error) }
+    }
+
+    /// Runs [`Frame::recycle`] on the inner frame, consuming `self`.
+    #[inline]
+    pub fn recycle(self) {
+        let this = ManuallyDrop::new(self);
+        let f = this.vtable().recycle;
+        // SAFETY: `ManuallyDrop` suppresses `FrameBox::drop`; ownership of `this.ptr` moves to `f`.
+        unsafe { f(this.ptr) }
+    }
+
+    /// Whether the inner frame body has concrete type `F`.
+    #[inline]
+    pub fn is<F: Frame>(&self) -> bool {
+        self.vtable().type_id == TypeId::of::<F>()
+    }
+
+    /// Recovers the concrete [`TypedFrame<F>`] if the inner body is of type `F`, or hands `self` back.
+    #[inline]
+    pub fn downcast<F: Frame>(self) -> Result<TypedFrame<F>, Self> {
+        if self.is::<F>() {
+            Ok(TypedFrame {
+                raw: self,
+                _marker: PhantomData,
+            })
+        } else {
+            Err(self)
+        }
+    }
+
+    /// Borrows the inner body as `&F` if its concrete type is `F`.
+    #[inline]
+    pub fn downcast_ref<F: Frame>(&self) -> Option<&F> {
+        if self.is::<F>() {
+            // SAFETY: `is::<F>()` verified the concrete body type is `F`.
+            Some(unsafe { &(*self.ptr.as_ptr().cast::<FrameInner<F>>()).body })
+        } else {
+            None
+        }
+    }
+
+    /// Mutably borrows the inner body as `&mut F` if its concrete type is `F`.
+    #[inline]
+    pub fn downcast_mut<F: Frame>(&mut self) -> Option<&mut F> {
+        if self.is::<F>() {
+            // SAFETY: `is::<F>()` verified the concrete body type is `F`, and `&mut self` grants
+            // exclusive access.
+            Some(unsafe { &mut (*self.ptr.as_ptr().cast::<FrameInner<F>>()).body })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for FrameBox {
+    #[inline]
+    fn drop(&mut self) {
+        let drop_fn = self.vtable().drop_in_place;
+        // SAFETY: `self.ptr` is owned by `self` and will not be touched again after `drop`.
+        unsafe { drop_fn(self.ptr) }
+    }
+}
+
+impl fmt::Debug for FrameBox {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FrameBox")
+            .field("header", self.header())
+            .finish_non_exhaustive()
+    }
+}
+
+/// An owned, concretely typed [`Frame`] stored in the same 8-byte layout as [`FrameBox`].
+///
+/// Converting between `TypedFrame<F>` and [`FrameBox`] moves the 8-byte pointer with zero
+/// reallocation, so pooled frames recycle back to their pool as `TypedFrame<F>` and are
+/// re-dispatched as `FrameBox` without allocating.
+pub struct TypedFrame<F> {
+    raw: FrameBox,
+    _marker: PhantomData<F>,
+}
+
+impl<F: Frame> TypedFrame<F> {
+    /// Allocates a new typed frame with `header` and `body`.
+    #[inline]
+    pub fn new(header: FrameHeader, body: F) -> Self {
+        Self {
+            raw: FrameBox::new(header, body),
+            _marker: PhantomData,
+        }
+    }
+
+    #[inline]
+    pub fn header(&self) -> &FrameHeader {
+        self.raw.header()
+    }
+
+    #[inline]
+    pub fn header_mut(&mut self) -> &mut FrameHeader {
+        self.raw.header_mut()
+    }
+
+    #[inline]
+    pub fn is_alive(&self) -> bool {
+        self.raw.is_alive()
+    }
+
+    #[inline]
+    pub fn kill(&self) {
+        self.raw.kill();
+    }
+
+    /// Borrows the header and body together.
+    #[inline]
+    pub fn parts(&self) -> (&FrameHeader, &F) {
+        // SAFETY: `self.raw.ptr` points to a live `FrameInner<F>`.
+        let inner = unsafe { &*self.raw.ptr.as_ptr().cast::<FrameInner<F>>() };
+        (&inner.head.header, &inner.body)
+    }
+
+    /// Mutably borrows the header and body disjointly.
+    #[inline]
+    pub fn parts_mut(&mut self) -> (&mut FrameHeader, &mut F) {
+        // SAFETY: `&mut self` grants exclusive access to `FrameInner<F>`.
+        let inner = unsafe { &mut *self.raw.ptr.as_ptr().cast::<FrameInner<F>>() };
+        (&mut inner.head.header, &mut inner.body)
+    }
+
+    /// Runs [`Frame::execute`] directly without virtual dispatch.
+    #[inline]
+    pub fn execute(&mut self) -> Result<(), FrameError> {
+        let (header, body) = self.parts_mut();
+        body.execute(header)
+    }
+
+    /// Runs [`Frame::do_finally`] directly without virtual dispatch.
+    #[inline]
+    pub fn do_finally(self) {
+        F::do_finally(self);
+    }
+
+    /// Runs [`Frame::do_finally_with_error`] directly without virtual dispatch.
+    #[inline]
+    pub fn do_finally_with_error(self, error: FrameError) {
+        F::do_finally_with_error(self, error);
+    }
+
+    /// Runs [`Frame::recycle`] directly without virtual dispatch.
+    #[inline]
+    pub fn recycle(self) {
+        F::recycle(self);
+    }
+
+    /// Borrows the underlying type-erased [`FrameBox`] view.
+    #[inline]
+    pub fn as_box(&self) -> &FrameBox {
+        &self.raw
+    }
+
+    /// Erases the concrete type into a [`FrameBox`] with zero allocation.
+    #[inline]
+    pub fn into_box(self) -> FrameBox {
+        self.raw
+    }
+
+    /// Unboxes the allocation into its `(FrameHeader, F)` parts.
+    #[inline]
+    pub fn into_inner(self) -> (FrameHeader, F) {
+        let this = ManuallyDrop::new(self);
+        let ptr = this.raw.ptr.as_ptr().cast::<FrameInner<F>>();
+        // SAFETY: `this.raw` holds a valid `FrameInner<F>` and `ManuallyDrop` suppresses drop.
+        let inner = unsafe { Box::from_raw(ptr) };
+        (inner.head.header, inner.body)
+    }
+
+    /// Consumes `self` and returns the raw `FrameHead` pointer with full `FrameInner<F>` provenance.
+    #[inline]
+    pub(crate) fn into_raw(self) -> *mut FrameHead {
+        let this = ManuallyDrop::new(self);
+        this.raw.ptr.as_ptr()
+    }
+
+    /// Reconstructs a `TypedFrame<F>` from a pointer returned by [`into_raw`](Self::into_raw).
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must have been returned by `TypedFrame::<F>::into_raw` and not yet reclaimed.
+    #[inline]
+    pub(crate) unsafe fn from_raw(ptr: *mut FrameHead) -> Self {
+        // SAFETY: caller guarantees `ptr` came from `TypedFrame::<F>::into_raw` and is non-null.
+        let ptr = unsafe { NonNull::new_unchecked(ptr) };
+        Self {
+            raw: FrameBox { ptr },
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<F: Frame> Deref for TypedFrame<F> {
+    type Target = F;
+
+    #[inline]
+    fn deref(&self) -> &F {
+        // SAFETY: `self.raw.ptr` points to a live `FrameInner<F>`.
+        unsafe { &(*self.raw.ptr.as_ptr().cast::<FrameInner<F>>()).body }
+    }
+}
+
+impl<F: Frame> DerefMut for TypedFrame<F> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut F {
+        // SAFETY: `&mut self` grants exclusive access to `FrameInner<F>`.
+        unsafe { &mut (*self.raw.ptr.as_ptr().cast::<FrameInner<F>>()).body }
+    }
+}
+
+impl<F: Frame> From<TypedFrame<F>> for FrameBox {
+    #[inline]
+    fn from(frame: TypedFrame<F>) -> Self {
+        frame.into_box()
+    }
+}
+
+impl<F: Frame + fmt::Debug> fmt::Debug for TypedFrame<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (header, body) = self.parts();
+        f.debug_struct("TypedFrame")
+            .field("header", header)
+            .field("body", body)
+            .finish()
+    }
+}
+
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    assert_send::<FrameHeader>();
+    assert_send::<FrameBox>();
+    assert!(size_of::<FrameBox>() == size_of::<usize>());
+    assert!(size_of::<Option<FrameBox>>() == size_of::<usize>());
+    assert!(size_of::<TypedFrame<DummyFrame>>() == size_of::<usize>());
+    assert!(size_of::<Option<TypedFrame<DummyFrame>>>() == size_of::<usize>());
+};
 
 /// The routing hash [`FrameHeader::randomize_hash`] gives a frame with `id_hash` and `seed`.
 fn randomized_hash(id_hash: u64, seed: u64) -> u64 {
@@ -320,9 +709,7 @@ fn randomized_hash(id_hash: u64, seed: u64) -> u64 {
 }
 
 /// Executes each live frame in turn, stopping at the first error.
-fn execute_all<'a>(
-    frames: impl IntoIterator<Item = &'a mut Box<dyn Frame>>,
-) -> Result<(), FrameError> {
+fn execute_all<'a>(frames: impl IntoIterator<Item = &'a mut FrameBox>) -> Result<(), FrameError> {
     for frame in frames {
         if frame.is_alive() {
             frame.execute()?;

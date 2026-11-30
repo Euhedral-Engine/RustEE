@@ -60,7 +60,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use euhedral_core::frames::Frame;
+use euhedral_core::frames::FrameBox;
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, SourceCell};
 use euhedral_core::ingest::QueueIngestSink;
 use euhedral_io::{Cancelled, Continuation, IoBuf, IoDone, LimitPassed, OpId, OpOptions, RawSock};
@@ -198,7 +198,7 @@ pub(crate) enum Event {
     /// The server is stopping.
     Stop,
     /// The handler asked to be told if request `seq` is cancelled.
-    OnCancel { seq: u64, frame: Box<dyn Frame> },
+    OnCancel { seq: u64, frame: FrameBox },
     /// The handler answers request `seq` with a streamed reply: `head` (and its body, if any, as the first piece).
     StreamHead {
         seq: u64,
@@ -322,7 +322,7 @@ struct ConnState {
     /// What the caller owns (`AsyncIo`, sink, handler), until the server is told that the connection ended.
     ctx: Option<Arc<Ctx>>,
     /// The frame to offer if the request being handled is cancelled.
-    on_cancel: Option<Box<dyn Frame>>,
+    on_cancel: Option<FrameBox>,
     /// The number of the request whose cancel flag was set, whatever the phase became after.
     cancelled_seq: Option<u64>,
     parser: RequestParser,
@@ -740,7 +740,7 @@ impl Conn {
     /// cancelled (and its reply is still owed, whatever the connection has done since) it is offered at once; while
     /// the request is being handled it waits, a later one replacing it; otherwise (the reply went through) it is
     /// dropped.
-    fn on_cancel_asked(self: &Arc<Self>, st: &mut ConnState, seq: u64, frame: Box<dyn Frame>) {
+    fn on_cancel_asked(self: &Arc<Self>, st: &mut ConnState, seq: u64, frame: FrameBox) {
         if st.owed && seq == st.seq && st.cancelled_seq == Some(seq) {
             if let Some(ctx) = &st.ctx {
                 let _ = ctx.sink.offer(frame);
@@ -1269,8 +1269,8 @@ impl LatticeSource for Conn {
     /// Hands out nothing: the connection's work is its key frame, which only `request` pushes.
     fn pull(
         &self,
-        _consumer: &mut dyn FnMut(Box<dyn Frame>),
-        _stop: &mut dyn FnMut(&dyn Frame) -> bool,
+        _consumer: &mut dyn FnMut(FrameBox),
+        _stop: &mut dyn FnMut(&FrameBox) -> bool,
         _demand: u64,
     ) -> u64 {
         0
@@ -1372,7 +1372,7 @@ impl Responder {
     /// frame runs at most once: before a cancel is seen a later call replaces the earlier frame (which is dropped);
     /// once it is seen, every frame asked for while the reply is still owed runs at once, so a call before the
     /// cancel and one after it both run.
-    pub fn on_cancel(&self, frame: Box<dyn Frame>) {
+    pub fn on_cancel(&self, frame: FrameBox) {
         self.conn.post(Event::OnCancel {
             seq: self.seq,
             frame,
@@ -1458,7 +1458,7 @@ impl ReplyStream {
 
     /// Asks for `frame` to be offered to the sink if the request is cancelled while the stream is going (the peer
     /// ended its stream or broke it); the rules are those of [`Responder::on_cancel`], for the whole stream.
-    pub fn on_cancel(&self, frame: Box<dyn Frame>) {
+    pub fn on_cancel(&self, frame: FrameBox) {
         self.conn.post(Event::OnCancel {
             seq: self.seq,
             frame,

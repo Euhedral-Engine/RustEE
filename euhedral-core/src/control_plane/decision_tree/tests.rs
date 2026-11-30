@@ -2,7 +2,7 @@ use super::*;
 use crate::config::TimingProvider;
 use crate::flow_control::note_routed_push;
 use crate::flow_control::{Claim, UpstreamHandle, UpstreamRegistry};
-use crate::frames::Frame;
+use crate::frames::FrameBox;
 use euhedral_hardware_utils::util::CpuSet;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -310,8 +310,8 @@ impl UpstreamHandle for Contended {
     fn pull(
         &self,
         _claim: &mut Claim,
-        _: &mut dyn FnMut(Box<dyn Frame>),
-        _: &mut dyn FnMut(&dyn Frame) -> bool,
+        _: &mut dyn FnMut(FrameBox),
+        _: &mut dyn FnMut(&FrameBox) -> bool,
         _: u64,
     ) -> Option<u64> {
         Some(0)
@@ -450,8 +450,8 @@ impl UpstreamHandle for Source {
     fn pull(
         &self,
         _claim: &mut Claim,
-        _consumer: &mut dyn FnMut(Box<dyn Frame>),
-        _stop: &mut dyn FnMut(&dyn Frame) -> bool,
+        _consumer: &mut dyn FnMut(FrameBox),
+        _stop: &mut dyn FnMut(&FrameBox) -> bool,
         _demand: u64,
     ) -> Option<u64> {
         Some(0)

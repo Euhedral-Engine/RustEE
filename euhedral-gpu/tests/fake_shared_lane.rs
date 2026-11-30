@@ -11,7 +11,7 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use euhedral_core::frames::{DummyFrame, Frame, FrameError};
+use euhedral_core::frames::{DummyFrame, FrameBox, FrameError};
 use euhedral_core::generics::{FrameSink, LatticeSource};
 use euhedral_data_structures::queues::{Consumer, MpmcQueue, Multi, Producer};
 use euhedral_gpu::fake::{FakeFault, FakeGpu, FakeKernel, FakeModule, FakeOp, FakeQueue};
@@ -199,7 +199,7 @@ fn a_panicking_submission_gives_its_marker_slot_back() {
 
 /// Waits for a retirement cell to be filled: a frame emitted when the callback has run.
 fn after_retired(completions: &Arc<Completions>, cell: &Arc<RetireCell>) {
-    completions.after_retired(cell.clone(), Box::new(DummyFrame::INSTANCE));
+    completions.after_retired(cell.clone(), DummyFrame::boxed());
 }
 
 fn pull(completions: &Arc<Completions>) -> usize {
@@ -327,15 +327,15 @@ fn many_parties_arming_at_once_each_see_exactly_their_own_retirement() {
 
 // ---- a stage graph whose stages submit to their lanes ----
 
-struct Sink(Producer<Box<dyn Frame>, Multi>);
+struct Sink(Producer<FrameBox, Multi>);
 
 impl FrameSink for Sink {
-    fn offer(&self, frame: Box<dyn Frame>) -> Result<(), Box<dyn Frame>> {
+    fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
         self.0.offer(frame)
     }
 }
 
-fn run_frame(mut frame: Box<dyn Frame>) {
+fn run_frame(mut frame: FrameBox) {
     if !frame.is_alive() {
         frame.do_finally();
         return;
@@ -421,7 +421,7 @@ struct Fixture {
     gpu: Arc<FakeGpu>,
     lanes: SharedLanes<FakeQueue>,
     graph: Arc<StageGraph<Batch, FakeQueue>>,
-    frames: Consumer<Box<dyn Frame>, Multi>,
+    frames: Consumer<FrameBox, Multi>,
     completions: Arc<Completions>,
     retired: Retired,
     word: u64,
@@ -476,8 +476,8 @@ fn fixture(
     let at = gpu.alloc(4);
     let lanes = open_with(&gpu, 2, markers);
     let completions = Completions::new(&lanes.queues);
-    let queue = MpmcQueue::<Box<dyn Frame>>::bounded(256);
-    let frames: Consumer<Box<dyn Frame>, Multi> = queue.consumer();
+    let queue = MpmcQueue::<FrameBox>::bounded(256);
+    let frames: Consumer<FrameBox, Multi> = queue.consumer();
     let mut spec = StageGraphSpec::new();
     let ids: Vec<_> = stages
         .iter()

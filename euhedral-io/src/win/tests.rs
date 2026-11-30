@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use euhedral_core::frames::{Frame, FrameHeader};
+use euhedral_core::frames::{Frame, FrameBox, FrameHeader, TypedFrame};
 
 use super::handles::{Claim, RouteState};
 use super::sim::{Op, Sim};
@@ -28,30 +28,23 @@ use crate::{
 
 /// A completion frame: carries what the operation ended with.
 struct Done {
-    header: FrameHeader,
     done: Option<IoDone>,
     raw: Option<io::Result<usize>>,
     owned: Option<IoDoneOwned<Vec<u8>>>,
 }
 
-impl Frame for Done {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-}
+impl Frame for Done {}
 
 fn io_then(tag: u64) -> Then {
     Then::Io(Box::new(move |done| {
-        Box::new(Done {
-            header: FrameHeader::new(tag),
-            done: Some(done),
-            raw: None,
-            owned: None,
-        })
+        FrameBox::new(
+            FrameHeader::new(tag),
+            Done {
+                done: Some(done),
+                raw: None,
+                owned: None,
+            },
+        )
     }))
 }
 
@@ -61,12 +54,14 @@ fn owned_read(mut memory: Vec<u8>, tag: u64) -> (Buf, Then) {
     let then = Then::owned(
         memory,
         Box::new(move |done| {
-            Box::new(Done {
-                header: FrameHeader::new(tag),
-                done: None,
-                raw: None,
-                owned: Some(done),
-            })
+            FrameBox::new(
+                FrameHeader::new(tag),
+                Done {
+                    done: None,
+                    raw: None,
+                    owned: Some(done),
+                },
+            )
         }),
     );
     (Buf::Region(region), then)
@@ -74,12 +69,14 @@ fn owned_read(mut memory: Vec<u8>, tag: u64) -> (Buf, Then) {
 
 fn raw_then(tag: u64) -> Then {
     Then::Raw(Box::new(move |result| {
-        Box::new(Done {
-            header: FrameHeader::new(tag),
-            done: None,
-            raw: Some(result),
-            owned: None,
-        })
+        FrameBox::new(
+            FrameHeader::new(tag),
+            Done {
+                done: None,
+                raw: Some(result),
+                owned: None,
+            },
+        )
     }))
 }
 
@@ -189,17 +186,11 @@ impl Harness {
     }
 
     /// One poll with `stop`.
-    fn pull_with(&self, stop: &mut dyn FnMut(&dyn Frame) -> bool) -> Vec<Done> {
+    fn pull_with(&self, stop: &mut dyn FnMut(&FrameBox) -> bool) -> Vec<TypedFrame<Done>> {
         let mut out = Vec::new();
         self.front.reap(
             &*self.engine,
-            &mut |frame| {
-                out.push(
-                    *(frame as Box<dyn std::any::Any>)
-                        .downcast::<Done>()
-                        .expect("a Done frame"),
-                )
-            },
+            &mut |frame| out.push(frame.downcast::<Done>().expect("a Done frame")),
             stop,
             u64::MAX,
         );
@@ -207,17 +198,11 @@ impl Harness {
     }
 
     /// One poll that takes at most `demand` completions.
-    fn pull_n(&self, demand: u64) -> Vec<Done> {
+    fn pull_n(&self, demand: u64) -> Vec<TypedFrame<Done>> {
         let mut out = Vec::new();
         self.front.reap(
             &*self.engine,
-            &mut |frame| {
-                out.push(
-                    *(frame as Box<dyn std::any::Any>)
-                        .downcast::<Done>()
-                        .expect("a Done frame"),
-                )
-            },
+            &mut |frame| out.push(frame.downcast::<Done>().expect("a Done frame")),
             &mut |_| false,
             demand,
         );
@@ -225,7 +210,7 @@ impl Harness {
     }
 
     /// Polls until `count` completions came out (and checks nothing hangs).
-    fn drain(&self, count: usize) -> Vec<Done> {
+    fn drain(&self, count: usize) -> Vec<TypedFrame<Done>> {
         let mut out = Vec::new();
         for _ in 0..1000 {
             out.extend(self.pull_with(&mut |_| false));
@@ -234,11 +219,11 @@ impl Harness {
             }
         }
         assert_eq!(out.len(), count, "the operations completed");
-        out.sort_by_key(|done| done.header.id_hash());
+        out.sort_by_key(|done| done.header().id_hash());
         out
     }
 
-    fn one(&self) -> Done {
+    fn one(&self) -> TypedFrame<Done> {
         self.drain(1).pop().unwrap()
     }
 
@@ -251,8 +236,8 @@ fn content(len: usize) -> Vec<u8> {
     (0..len).map(|i| (i * 7 + i / 251) as u8).collect()
 }
 
-fn ended(done: Done) -> IoDone {
-    done.done.expect("an I/O completion")
+fn ended(done: TypedFrame<Done>) -> IoDone {
+    done.into_inner().1.done.expect("an I/O completion")
 }
 
 #[test]
@@ -515,7 +500,7 @@ fn an_accept_updates_the_context_and_yields_the_new_socket() {
     let listener = h.sim.sock();
     h.submit(Request::Accept { listener }, IoBuf::default(), raw_then(1))
         .unwrap();
-    let accepted = h.one().raw.unwrap().unwrap();
+    let accepted = h.one().raw.take().unwrap().unwrap();
     let log = h.sim.log();
     assert!(log.iter().any(|l| l.starts_with("accept socket")));
     assert!(log.iter().any(|l| l.starts_with("update accept")));
@@ -543,7 +528,7 @@ fn a_new_socket_is_made_for_the_family_of_the_address_and_is_the_callers() {
         // It connects: the engine joins it to the port and binds it.
         h.submit(Request::Connect { sock, to }, IoBuf::default(), raw_then(1))
             .unwrap();
-        assert!(h.one().raw.unwrap().is_ok());
+        assert!(h.one().raw.take().unwrap().is_ok());
     }
 }
 
@@ -560,7 +545,7 @@ fn a_failed_accept_closes_the_socket_it_made() {
         }
         h.submit(Request::Accept { listener }, IoBuf::default(), raw_then(1))
             .unwrap();
-        assert!(h.one().raw.unwrap().is_err());
+        assert!(h.one().raw.take().unwrap().is_err());
         assert_eq!(
             h.sim.closed_sockets().len(),
             1,
@@ -576,7 +561,7 @@ fn a_connect_binds_connects_and_updates_the_context() {
     let to: SocketAddr = "[::1]:80".parse().unwrap();
     h.submit(Request::Connect { sock, to }, IoBuf::default(), raw_then(1))
         .unwrap();
-    assert_eq!(h.one().raw.unwrap().unwrap(), 0);
+    assert_eq!(h.one().raw.take().unwrap().unwrap(), 0);
     let log = h.sim.log();
     let position = |what: &str| log.iter().position(|l| l.starts_with(what)).unwrap();
     assert!(position("bind") < position("connect"));
@@ -590,7 +575,7 @@ fn a_connect_binds_connects_and_updates_the_context() {
         .fail_next_completion(Op::Connect, io::Error::from_raw_os_error(10061));
     h.submit(Request::Connect { sock, to }, IoBuf::default(), raw_then(2))
         .unwrap();
-    let error = h.one().raw.unwrap().unwrap_err();
+    let error = h.one().raw.take().unwrap().unwrap_err();
     assert_eq!(
         error.raw_os_error(),
         Some(10061),
@@ -614,7 +599,7 @@ fn open_and_rename_run_on_the_pool_and_come_out_of_the_poll() {
     )
     .unwrap();
     assert_eq!(h.pending(), 1);
-    let handle = h.one().raw.unwrap().unwrap();
+    let handle = h.one().raw.take().unwrap().unwrap();
     // The new handle is a file the engine can read.
     h.read(handle, 0, 3, 2).unwrap();
     assert_eq!(ended(h.one()).buf.bytes, b"abc");
@@ -629,7 +614,7 @@ fn open_and_rename_run_on_the_pool_and_come_out_of_the_poll() {
         raw_then(3),
     )
     .unwrap();
-    let error = h.one().raw.unwrap().unwrap_err();
+    let error = h.one().raw.take().unwrap().unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::NotFound);
     let create = OpenSpec {
         create: Create::New,
@@ -645,7 +630,7 @@ fn open_and_rename_run_on_the_pool_and_come_out_of_the_poll() {
         raw_then(4),
     )
     .unwrap();
-    assert!(h.one().raw.unwrap().is_ok());
+    assert!(h.one().raw.take().unwrap().is_ok());
 
     h.submit(
         Request::Rename {
@@ -656,7 +641,7 @@ fn open_and_rename_run_on_the_pool_and_come_out_of_the_poll() {
         raw_then(5),
     )
     .unwrap();
-    assert!(h.one().raw.unwrap().is_ok());
+    assert!(h.one().raw.take().unwrap().is_ok());
     assert!(h.sim.path_exists(&dir.join("c")) && !h.sim.path_exists(&dir.join("a")));
     assert_eq!(h.pending(), 0);
 }
@@ -668,7 +653,7 @@ fn file_len_runs_on_the_pool_and_comes_out_of_the_poll() {
     h.submit(Request::FileLen { file }, IoBuf::default(), raw_then(1))
         .unwrap();
     assert_eq!(h.pending(), 1);
-    assert_eq!(h.one().raw.unwrap().unwrap(), 5000);
+    assert_eq!(h.one().raw.take().unwrap().unwrap(), 5000);
     let empty = h.sim.file(b"");
     h.submit(
         Request::FileLen { file: empty },
@@ -676,7 +661,7 @@ fn file_len_runs_on_the_pool_and_comes_out_of_the_poll() {
         raw_then(2),
     )
     .unwrap();
-    assert_eq!(h.one().raw.unwrap().unwrap(), 0);
+    assert_eq!(h.one().raw.take().unwrap().unwrap(), 0);
     // A handle that is not a file ends with the system's error, not a hang.
     h.submit(
         Request::FileLen { file: 0xdead },
@@ -684,7 +669,10 @@ fn file_len_runs_on_the_pool_and_comes_out_of_the_poll() {
         raw_then(3),
     )
     .unwrap();
-    assert_eq!(h.one().raw.unwrap().unwrap_err().raw_os_error(), Some(6));
+    assert_eq!(
+        h.one().raw.take().unwrap().unwrap_err().raw_os_error(),
+        Some(6)
+    );
     assert_eq!(h.pending(), 0);
 }
 
@@ -701,7 +689,7 @@ fn a_pool_that_refuses_the_job_ends_the_operation_with_an_error() {
         raw_then(1),
     )
     .unwrap();
-    assert!(h.one().raw.unwrap().is_err());
+    assert!(h.one().raw.take().unwrap().is_err());
     assert_eq!(h.pending(), 0);
 }
 
@@ -715,13 +703,18 @@ fn a_frame_the_pull_stops_before_is_held_for_a_later_poll_in_order() {
     // Stop before tag 2: tag 1 goes out, 2 and what was reaped after it wait.
     let first = h.pull_with(&mut |frame| frame.header().id_hash() == 2);
     assert_eq!(
-        first.iter().map(|d| d.header.id_hash()).collect::<Vec<_>>(),
+        first
+            .iter()
+            .map(|d| d.header().id_hash())
+            .collect::<Vec<_>>(),
         [1]
     );
     assert_eq!(h.pending(), 2);
     let rest = h.pull_with(&mut |_| false);
     assert_eq!(
-        rest.iter().map(|d| d.header.id_hash()).collect::<Vec<_>>(),
+        rest.iter()
+            .map(|d| d.header().id_hash())
+            .collect::<Vec<_>>(),
         [2, 3]
     );
     assert_eq!(h.pending(), 0);
@@ -957,7 +950,9 @@ fn a_second_first_operation_during_a_join_is_held_until_it_ends_and_then_runs() 
     second.lock().unwrap().take().unwrap().unwrap();
     let done = h.drain(2);
     assert_eq!(
-        done.iter().map(|d| d.header.id_hash()).collect::<Vec<_>>(),
+        done.iter()
+            .map(|d| d.header().id_hash())
+            .collect::<Vec<_>>(),
         tag_ids([1, 2])
     );
     for done in done {
@@ -1153,7 +1148,9 @@ fn completions_of_the_ring_and_the_port_each_come_out_once() {
     h.sim.release();
     let done = h.drain(3);
     assert_eq!(
-        done.iter().map(|d| d.header.id_hash()).collect::<Vec<_>>(),
+        done.iter()
+            .map(|d| d.header().id_hash())
+            .collect::<Vec<_>>(),
         [1, 2, 3]
     );
     assert!(h.pull_with(&mut |_| false).is_empty());
@@ -1317,7 +1314,7 @@ fn a_pool_job_that_panics_or_is_dropped_still_ends_its_operation() {
         raw_then(1),
     )
     .unwrap();
-    let error = h.one().raw.unwrap().unwrap_err();
+    let error = h.one().raw.take().unwrap().unwrap_err();
     assert!(error.to_string().contains("did not finish"), "{error}");
     assert_eq!(h.pending(), 0);
 }
@@ -1375,7 +1372,7 @@ fn an_accepted_socket_of_a_closed_ones_value_is_not_taken_for_it() {
     h.sim.mint_next(old);
     h.submit(Request::Accept { listener }, IoBuf::default(), raw_then(1))
         .unwrap();
-    let accepted = h.one().raw.unwrap().unwrap();
+    let accepted = h.one().raw.take().unwrap().unwrap();
     assert_eq!(accepted, old);
     let Join::Refused(error) = h.engine.join_port(accepted, true) else {
         panic!("a refusal");
@@ -1402,7 +1399,7 @@ fn a_file_the_engine_opens_of_a_closed_ones_value_is_offered_a_ring() {
         raw_then(1),
     )
     .unwrap();
-    let file = h.one().raw.unwrap().unwrap();
+    let file = h.one().raw.take().unwrap().unwrap();
     assert_eq!(file, old);
     h.read(file, 0, 10, 2).unwrap();
     assert_eq!(ended(h.one()).result.unwrap(), 10);
@@ -1673,7 +1670,7 @@ fn an_inbox_of_packets_for_returning_calls_does_not_stall_the_other_completions(
     );
     h.sim.on_read(Arc::new(|| {}));
     let last = h.one();
-    assert_eq!(last.header.id_hash(), 1);
+    assert_eq!(last.header().id_hash(), 1);
     assert_eq!(ended(last).result.unwrap(), 10);
 }
 
@@ -1776,8 +1773,8 @@ fn an_operation_ended_by_the_issuers_recheck_of_a_broken_ring_leaks_its_buffer()
 
 // ---- reads into caller-owned memory
 
-fn owned(done: Done) -> IoDoneOwned<Vec<u8>> {
-    done.owned.expect("a read into owned memory")
+fn owned(done: TypedFrame<Done>) -> IoDoneOwned<Vec<u8>> {
+    done.into_inner().1.owned.expect("a read into owned memory")
 }
 
 #[test]
@@ -1848,12 +1845,14 @@ fn an_owned_read_whose_ring_broke_leaks_its_memory_and_its_continuation_says_so(
         memory,
         Box::new(move |done| {
             *ran_with.lock().unwrap() = Some((done.result.is_err(), done.buf.is_none()));
-            Box::new(Done {
-                header: FrameHeader::new(2),
-                done: None,
-                raw: None,
-                owned: None,
-            })
+            FrameBox::new(
+                FrameHeader::new(2),
+                Done {
+                    done: None,
+                    raw: None,
+                    owned: None,
+                },
+            )
         }),
     );
     let op = Engine::op(
@@ -1998,6 +1997,7 @@ fn limited_operations_that_finish_in_time_end_once_and_leave_no_limit_behind() {
     let done = h.drain(4);
     let mut sizes: Vec<usize> = Vec::new();
     for d in done {
+        let (_, d) = d.into_inner();
         match (d.done, d.raw) {
             (Some(io), None) => sizes.push(io.result.unwrap()),
             (None, Some(raw)) => {
@@ -2163,7 +2163,7 @@ fn a_limited_accept_times_out_and_closes_its_socket_and_a_limited_connect_times_
     )
     .unwrap();
     h.sim.advance(LIMIT);
-    let error = h.one().raw.unwrap().unwrap_err();
+    let error = h.one().raw.take().unwrap().unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     assert_eq!(
         h.sim.closed_sockets().len(),
@@ -2174,7 +2174,7 @@ fn a_limited_accept_times_out_and_closes_its_socket_and_a_limited_connect_times_
     h.sim.hold(false);
     h.submit(Request::Accept { listener }, IoBuf::default(), raw_then(2))
         .unwrap();
-    assert!(h.one().raw.unwrap().is_ok());
+    assert!(h.one().raw.take().unwrap().is_ok());
 
     let sock = h.sim.sock();
     let to: SocketAddr = "10.255.255.1:80".parse().unwrap();
@@ -2187,7 +2187,7 @@ fn a_limited_accept_times_out_and_closes_its_socket_and_a_limited_connect_times_
     )
     .unwrap();
     h.sim.advance(LIMIT);
-    let error = h.one().raw.unwrap().unwrap_err();
+    let error = h.one().raw.take().unwrap().unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     assert_eq!(h.pending(), 0);
 }
@@ -2319,7 +2319,7 @@ fn failures_from_4_submitters_are_each_delivered_once() {
     for done in &done {
         assert!(done.done.as_ref().unwrap().result.is_err());
     }
-    let got: Vec<u64> = done.iter().map(|done| done.header.id_hash()).collect();
+    let got: Vec<u64> = done.iter().map(|done| done.header().id_hash()).collect();
     assert_eq!(
         got,
         tag_ids((0..THREADS).flat_map(|t| (0..EACH).map(move |i| t * 100 + i)))
@@ -2360,7 +2360,7 @@ fn pool_results_from_many_threads_are_each_polled_once() {
     let done = h.drain(JOBS as usize);
     let mut sums: Vec<usize> = done
         .into_iter()
-        .map(|done| done.raw.unwrap().unwrap())
+        .map(|done| done.into_inner().1.raw.unwrap().unwrap())
         .collect();
     sums.sort_unstable();
     assert_eq!(
@@ -2393,7 +2393,7 @@ fn one_poll_walks_the_ring_of_every_submitting_thread() {
         THREADS as usize,
         "a single poll took every ring's end"
     );
-    let got: Vec<u64> = done.iter().map(|d| d.header.id_hash()).collect();
+    let got: Vec<u64> = done.iter().map(|d| d.header().id_hash()).collect();
     let mut got = got;
     got.sort_unstable();
     assert_eq!(got, tag_ids(0..THREADS));
@@ -2740,7 +2740,9 @@ fn a_held_operation_gets_the_real_error_when_the_claimers_associate_fails() {
     second.lock().unwrap().take().unwrap().unwrap();
     let done = h.drain(2);
     assert_eq!(
-        done.iter().map(|d| d.header.id_hash()).collect::<Vec<_>>(),
+        done.iter()
+            .map(|d| d.header().id_hash())
+            .collect::<Vec<_>>(),
         tag_ids([1, 2])
     );
     for done in done {
@@ -2858,7 +2860,9 @@ fn a_forget_and_competing_submit_during_a_join_do_not_corrupt_either_operation()
     second.lock().unwrap().take().unwrap().unwrap();
     let done = h.drain(2);
     assert_eq!(
-        done.iter().map(|d| d.header.id_hash()).collect::<Vec<_>>(),
+        done.iter()
+            .map(|d| d.header().id_hash())
+            .collect::<Vec<_>>(),
         tag_ids([1, 2])
     );
     for done in done {
@@ -2954,12 +2958,14 @@ fn tracked_win_io_then(tag: u64) -> (Then, Arc<AtomicBool>) {
     let guard = Guard(dropped.clone());
     let then = Then::Io(Box::new(move |done| {
         let _guard = &guard;
-        Box::new(Done {
-            header: FrameHeader::new(tag),
-            done: Some(done),
-            raw: None,
-            owned: None,
-        })
+        FrameBox::new(
+            FrameHeader::new(tag),
+            Done {
+                done: Some(done),
+                raw: None,
+                owned: None,
+            },
+        )
     }));
     (then, dropped)
 }
@@ -2975,12 +2981,14 @@ fn tracked_win_raw_then(tag: u64) -> (Then, Arc<AtomicBool>) {
     let guard = Guard(dropped.clone());
     let then = Then::Raw(Box::new(move |result| {
         let _guard = &guard;
-        Box::new(Done {
-            header: FrameHeader::new(tag),
-            done: None,
-            raw: Some(result),
-            owned: None,
-        })
+        FrameBox::new(
+            FrameHeader::new(tag),
+            Done {
+                done: None,
+                raw: Some(result),
+                owned: None,
+            },
+        )
     }));
     (then, dropped)
 }

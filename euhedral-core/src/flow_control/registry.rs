@@ -340,7 +340,7 @@ fn offer(producer: &Producer<Entry, Multi>, handle: &Arc<dyn UpstreamHandle>) {
 mod tests {
     use super::*;
     use crate::flow_control::Claim;
-    use crate::frames::Frame;
+    use crate::frames::FrameBox;
     use std::sync::atomic::AtomicBool;
     use std::thread;
 
@@ -369,8 +369,8 @@ mod tests {
         fn pull(
             &self,
             _claim: &mut Claim,
-            _consumer: &mut dyn FnMut(Box<dyn Frame>),
-            _stop: &mut dyn FnMut(&dyn Frame) -> bool,
+            _consumer: &mut dyn FnMut(FrameBox),
+            _stop: &mut dyn FnMut(&FrameBox) -> bool,
             _demand: u64,
         ) -> Option<u64> {
             Some(0)

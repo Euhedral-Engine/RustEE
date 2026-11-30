@@ -76,19 +76,19 @@ fn cache(partitions: usize) -> Arc<ControlPlaneCache> {
 }
 
 /// An ordered frame: it routes by its id hash.
-fn ordered(id: u64) -> Box<dyn Frame> {
+fn ordered(id: u64) -> FrameBox {
     frame(id)
 }
 
 /// An unordered frame with routing hash `hash`.
-fn unordered(id: u64, hash: u64) -> Box<dyn Frame> {
+fn unordered(id: u64, hash: u64) -> FrameBox {
     let mut frame = frame(id);
     frame.header_mut().set_routing_hash(hash);
     assert!(!frame.header().is_ordered());
     frame
 }
 
-fn ids(frames: &[Box<dyn Frame>]) -> Vec<u64> {
+fn ids(frames: &[FrameBox]) -> Vec<u64> {
     frames
         .iter()
         .map(|frame| frame.header().id_hash())
@@ -98,7 +98,7 @@ fn ids(frames: &[Box<dyn Frame>]) -> Vec<u64> {
 /// Hands out queued frames and records the demand requested of it.
 #[derive(Default)]
 struct Source {
-    frames: Mutex<VecDeque<Box<dyn Frame>>>,
+    frames: Mutex<VecDeque<FrameBox>>,
     requested: AtomicU64,
 }
 
@@ -110,15 +110,15 @@ impl UpstreamHandle for Source {
     fn pull(
         &self,
         _claim: &mut Claim,
-        consumer: &mut dyn FnMut(Box<dyn Frame>),
-        stop: &mut dyn FnMut(&dyn Frame) -> bool,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
         demand: u64,
     ) -> Option<u64> {
         let mut frames = self.frames.lock().unwrap();
         let mut pulled = 0;
         while pulled < demand {
             match frames.front() {
-                Some(frame) if !stop(&**frame) => {
+                Some(frame) if !stop(frame) => {
                     consumer(frames.pop_front().unwrap());
                     pulled += 1;
                 }
@@ -138,7 +138,7 @@ impl UpstreamHandle for Source {
 }
 
 /// Makes the calling thread a worker of `directory`'s registry, fed by a new source.
-fn source(directory: &CacheDirectory, frames: Vec<Box<dyn Frame>>) -> Arc<Source> {
+fn source(directory: &CacheDirectory, frames: Vec<FrameBox>) -> Arc<Source> {
     let source = Arc::new(Source {
         frames: Mutex::new(frames.into()),
         ..Default::default()
@@ -164,15 +164,15 @@ fn a_cache_is_named_and_placed_by_its_clone() {
 #[test]
 fn chunks_fill_the_budgeted_share_of_l1_and_l2() {
     let directory = directory();
-    // (1 MiB + 32 KiB) / 8 partitions * 0.7 = 94,617 bytes: 64 KiB, 4,096 boxed frames.
+    // (1 MiB + 32 KiB) / 8 partitions * 0.7 = 94,617 bytes: 64 KiB, 8,192 boxed frames.
     let cache = cache_on(&directory, &config(8), 0);
-    assert_eq!(cache.chunk_size(), 4096);
-    assert_eq!(cache.frame_quota(), 8 * 4096);
-    assert_eq!(cache.max_local_cache_count(), 8 * 4096);
+    assert_eq!(cache.chunk_size(), 8192);
+    assert_eq!(cache.frame_quota(), 8 * 8192);
+    assert_eq!(cache.max_local_cache_count(), 8 * 8192);
 
-    // SMT siblings split the core's caches: half of each, 32 KiB, 2,048 frames.
+    // SMT siblings split the core's caches: half of each, 32 KiB, 4,096 frames.
     let sibling = ControlPlaneCache::new(&config(8), &clone_config(1), 2, true, &directory);
-    assert_eq!(sibling.chunk_size(), 2048);
+    assert_eq!(sibling.chunk_size(), 4096);
 }
 
 #[test]
@@ -189,7 +189,7 @@ fn chunks_never_shrink_below_the_minimum() {
         mask_l2: CpuSet::range(0, 1),
         ..layout
     };
-    assert_eq!(chunk_size(&config(8), Some(&unshared), true), 4096);
+    assert_eq!(chunk_size(&config(8), Some(&unshared), true), 8192);
 }
 
 #[test]
@@ -199,8 +199,8 @@ fn caches_on_crowded_l2s_split_them() {
         mask_l2: CpuSet::range(0, 4),
         ..layout
     };
-    // (256 KiB + 32 KiB) / 8 * 0.7 = 25,804 bytes: 16 KiB, 1,024 frames.
-    assert_eq!(chunk_size(&config(8), Some(&crowded), false), 1024);
+    // (256 KiB + 32 KiB) / 8 * 0.7 = 25,804 bytes: 16 KiB, 2,048 frames.
+    assert_eq!(chunk_size(&config(8), Some(&crowded), false), 2048);
 }
 
 #[test]
@@ -384,7 +384,7 @@ fn count_stolen_while_the_owner_runs_a_frame(owner_polls: bool) -> u64 {
     let owner = {
         let victim = victim.clone();
         thread::spawn(move || {
-            let blocking = |_frame: Box<dyn Frame>| {
+            let blocking = |_frame: FrameBox| {
                 running_tx.send(()).unwrap();
                 released.recv().unwrap();
             };
@@ -455,12 +455,7 @@ fn polls_walk_every_partition() {
 }
 
 /// An unordered frame that must stay as close to `origin_core` (of `origin_socket`) as `policy` says.
-fn local(
-    id: u64,
-    policy: RoutingPolicy,
-    origin_core: usize,
-    origin_socket: usize,
-) -> Box<dyn Frame> {
+fn local(id: u64, policy: RoutingPolicy, origin_core: usize, origin_socket: usize) -> FrameBox {
     let mut frame = unordered(id, id + 100);
     let header = frame.header_mut();
     header.set_routing_policy(policy);
@@ -488,25 +483,25 @@ fn locality_allows_what_each_routing_policy_lets_leave() {
     let at = |policy, core, socket| local(1, policy, core, socket);
     // Core 1 of socket 0; core 2 shares the socket, core 8 is on socket 1.
     let cache_local = at(RoutingPolicy::CacheLocal, 1, 0);
-    assert!(locality_allows(&*cache_local, (1, 0), Some((1, 0))));
-    assert!(!locality_allows(&*cache_local, (2, 0), Some((1, 0))));
-    assert!(locality_allows(&*cache_local, (1, 0), None));
-    assert!(!locality_allows(&*cache_local, (2, 0), None));
+    assert!(locality_allows(&cache_local, (1, 0), Some((1, 0))));
+    assert!(!locality_allows(&cache_local, (2, 0), Some((1, 0))));
+    assert!(locality_allows(&cache_local, (1, 0), None));
+    assert!(!locality_allows(&cache_local, (2, 0), None));
     // Fell back to core 3 (its core inactive): it keeps to its socket.
-    assert!(locality_allows(&*cache_local, (2, 0), Some((3, 0))));
-    assert!(!locality_allows(&*cache_local, (8, 1), Some((3, 0))));
+    assert!(locality_allows(&cache_local, (2, 0), Some((3, 0))));
+    assert!(!locality_allows(&cache_local, (8, 1), Some((3, 0))));
 
     let socket_local = at(RoutingPolicy::SocketLocal, 1, 0);
-    assert!(locality_allows(&*socket_local, (2, 0), Some((1, 0))));
-    assert!(!locality_allows(&*socket_local, (8, 1), Some((1, 0))));
-    assert!(!locality_allows(&*socket_local, (8, 1), None));
+    assert!(locality_allows(&socket_local, (2, 0), Some((1, 0))));
+    assert!(!locality_allows(&socket_local, (8, 1), Some((1, 0))));
+    assert!(!locality_allows(&socket_local, (8, 1), None));
     // Fell back to socket 1: anywhere.
-    assert!(locality_allows(&*socket_local, (2, 0), Some((8, 1))));
+    assert!(locality_allows(&socket_local, (2, 0), Some((8, 1))));
 
     let anywhere = at(RoutingPolicy::Anywhere, 1, 0);
-    assert!(locality_allows(&*anywhere, (8, 1), Some((1, 0))));
-    assert!(locality_allows(&*anywhere, (8, 1), None));
-    assert!(locality_allows(&*unordered(2, 9), (8, 1), Some((1, 0))));
+    assert!(locality_allows(&anywhere, (8, 1), Some((1, 0))));
+    assert!(locality_allows(&anywhere, (8, 1), None));
+    assert!(locality_allows(&unordered(2, 9), (8, 1), Some((1, 0))));
 }
 
 #[test]
@@ -755,7 +750,7 @@ fn stealers_racing_a_greedy_owner_never_take_an_ordered_frame() {
                 let mut ran = Vec::new();
                 while done.load(Ordering::SeqCst) < total {
                     let before = ran.len();
-                    let mut take = |frame: Box<dyn Frame>| ran.push(frame.header().id_hash());
+                    let mut take = |frame: FrameBox| ran.push(frame.header().id_hash());
                     match &thief {
                         None => {
                             owner.greedy(&mut take, 64);
@@ -870,7 +865,7 @@ fn a_paired_cache_pulls_for_both_lanes() {
     directory.registry().remove_thread();
 }
 
-fn tracked(id: u64, hash: u64, fates: &Fates) -> Box<dyn Frame> {
+fn tracked(id: u64, hash: u64, fates: &Fates) -> FrameBox {
     let mut frame = Tracked::new(id, fates);
     frame.header_mut().set_routing_hash(hash);
     frame
@@ -1222,8 +1217,8 @@ fn chunks_count_the_l1_with_the_l2() {
         ..topology().cache_layout(0).unwrap().clone()
     };
     let whole = config(1).with_memory_budget(1.0).unwrap();
-    // 128 KiB in one partition: 8,192 boxed frames.
-    assert_eq!(chunk_size(&whole, Some(&layout), false), 8192);
+    // 128 KiB in one partition: 16,384 boxed frames.
+    assert_eq!(chunk_size(&whole, Some(&layout), false), 16384);
 }
 
 #[test]
@@ -1358,17 +1353,12 @@ pub(super) fn between_look_and_take() {
 }
 
 /// A frame like `local`'s, whose routing hash puts it in `partition` of 2: the hash picks the partition by its top bit.
-fn local_in(
-    partition: usize,
-    id: u64,
-    policy: RoutingPolicy,
-    origin_core: usize,
-) -> Box<dyn Frame> {
+fn local_in(partition: usize, id: u64, policy: RoutingPolicy, origin_core: usize) -> FrameBox {
     let mut frame = local(id, policy, origin_core, 0);
     frame
         .header_mut()
         .set_routing_hash(if partition == 0 { 0 } else { u64::MAX });
-    assert_eq!(route_by_hash(&*frame, 2), partition);
+    assert_eq!(route_by_hash(&frame, 2), partition);
     frame
 }
 
@@ -1391,7 +1381,7 @@ fn a_polling_thief_never_takes_a_frame_that_arrived_after_its_look() {
         } else {
             local_in(0, 2, RoutingPolicy::CacheLocal, 1)
         };
-        assert_eq!(route_by_hash(&*frame, 2), 0);
+        assert_eq!(route_by_hash(&frame, 2), 0);
         let late = victim.clone();
         BETWEEN_LOOK_AND_TAKE.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(move || late.push(frame)));

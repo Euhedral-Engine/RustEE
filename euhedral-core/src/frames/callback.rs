@@ -1,4 +1,4 @@
-use super::{Frame, FrameError, FrameHeader};
+use super::{Frame, FrameError, FrameHeader, TypedFrame};
 use crate::generics::FramePusher;
 use crate::impls::Recycler;
 use std::sync::Arc;
@@ -8,15 +8,14 @@ use std::sync::atomic::AtomicBool;
 pub type Callback<T, R> = Arc<dyn Fn(&T) -> R + Send + Sync>;
 
 /// Where a [`CallbackFrame`] goes once it has a result.
-pub type CallbackReceiver<T, R> = Arc<dyn FramePusher<CallbackFrame<T, R>>>;
+pub type CallbackReceiver<T, R> = Arc<dyn FramePusher<TypedFrame<CallbackFrame<T, R>>>>;
 
 /// A frame that applies a function to its payload and hands itself, result and all, to a receiver.
 ///
 /// A frame that ran is pushed to the receiver when it finishes, and the receiver owns it from then
-/// on: it reads the result and calls [`recycle`](Frame::recycle) when done. A frame that never ran,
+/// on: it reads the result and calls [`recycle`](TypedFrame::recycle) when done. A frame that never ran,
 /// because it was dead, and a frame that failed go straight back to their pool instead.
-pub struct CallbackFrame<T, R> {
-    header: FrameHeader,
+pub struct CallbackFrame<T: Send + 'static, R: Send + 'static> {
     payload: T,
     ret_val: Option<R>,
     function: Callback<T, R>,
@@ -24,14 +23,14 @@ pub struct CallbackFrame<T, R> {
     recycler: Option<Recycler<CallbackFrame<T, R>>>,
 }
 
-impl<T, R> CallbackFrame<T, R> {
+impl<T: Send + 'static, R: Send + 'static> CallbackFrame<T, R> {
     /// An ordered frame without a pool or kill switch.
     pub fn new(
         id_hash: u64,
         payload: T,
         function: Callback<T, R>,
         receiver: CallbackReceiver<T, R>,
-    ) -> Self {
+    ) -> TypedFrame<Self> {
         Self::with_recycler(id_hash, payload, function, receiver, None, None)
     }
 
@@ -43,15 +42,17 @@ impl<T, R> CallbackFrame<T, R> {
         receiver: CallbackReceiver<T, R>,
         recycler: Option<Recycler<CallbackFrame<T, R>>>,
         kill_switch: Option<Arc<AtomicBool>>,
-    ) -> Self {
-        Self {
-            header: FrameHeader::with_kill_switch(id_hash, kill_switch),
-            payload,
-            ret_val: None,
-            function,
-            receiver,
-            recycler,
-        }
+    ) -> TypedFrame<Self> {
+        TypedFrame::new(
+            FrameHeader::with_kill_switch(id_hash, kill_switch),
+            Self {
+                payload,
+                ret_val: None,
+                function,
+                receiver,
+                recycler,
+            },
+        )
     }
 
     pub fn payload(&self) -> &T {
@@ -79,33 +80,25 @@ where
     T: Send + 'static,
     R: Send + 'static,
 {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
-    fn execute(&mut self) -> Result<(), FrameError> {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         self.ret_val = Some((self.function)(&self.payload));
         Ok(())
     }
 
     /// Hands a frame that ran to the receiver; returns one that did not to its pool.
-    fn do_finally(self: Box<Self>) {
-        if self.ret_val.is_some() {
-            let receiver = Arc::clone(&self.receiver);
-            receiver.push(self);
+    fn do_finally(frame: TypedFrame<Self>) {
+        if frame.ret_val.is_some() {
+            let receiver = Arc::clone(&frame.receiver);
+            receiver.push(frame);
         } else {
-            self.recycle();
+            frame.recycle();
         }
     }
 
     /// Clears the result and returns the frame to its pool, if it has one.
-    fn recycle(mut self: Box<Self>) {
-        self.ret_val = None;
-        Recycler::recycle_owned(self, |frame| frame.recycler.as_ref());
+    fn recycle(mut frame: TypedFrame<Self>) {
+        frame.ret_val = None;
+        Recycler::recycle_owned(frame, |frame| frame.recycler.as_ref());
     }
 }
 
@@ -123,11 +116,15 @@ mod tests {
         Arc::new(|value| format!("value-{value}"))
     }
 
-    fn channel() -> (CallbackReceiver<u64, String>, mpsc::Receiver<Box<Frame64>>) {
+    fn channel() -> (
+        CallbackReceiver<u64, String>,
+        mpsc::Receiver<TypedFrame<Frame64>>,
+    ) {
         let (sender, received) = mpsc::channel();
-        let receiver: CallbackReceiver<u64, String> = Arc::new(move |frame: Box<Frame64>| {
-            sender.send(frame).unwrap();
-        });
+        let receiver: CallbackReceiver<u64, String> =
+            Arc::new(move |frame: TypedFrame<Frame64>| {
+                sender.send(frame).unwrap();
+            });
         (receiver, received)
     }
 
@@ -153,7 +150,7 @@ mod tests {
                         None,
                     )
                 },
-                |payload, frame: &mut Frame64| {
+                |payload, frame: &mut TypedFrame<Frame64>| {
                     frame.replace(payload);
                 },
             ))
@@ -181,7 +178,7 @@ mod tests {
 
         let frame = manager.get_or_create(7);
         let first = &*frame as *const Frame64;
-        run(frame);
+        run(frame.into_box());
         assert_eq!(manager.recycle_queue_size(), 0, "the receiver owns it now");
 
         let delivered = received.try_recv().unwrap();
@@ -195,7 +192,7 @@ mod tests {
         assert_eq!(&*reused as *const Frame64, first);
         assert_eq!(reused.payload(), &8);
         assert_eq!(reused.ret_val(), None);
-        run(reused);
+        run(reused.into_box());
         let delivered = received.try_recv().unwrap();
         assert_eq!(delivered.ret_val().map(String::as_str), Some("value-8"));
         assert_eq!(calls.load(Ordering::Relaxed), 2);
@@ -216,7 +213,7 @@ mod tests {
             Some(kill_switch),
         );
 
-        run(Box::new(frame));
+        run(frame.into_box());
         assert!(received.try_recv().is_err());
         assert_eq!(manager.recycle_queue_size(), 1);
         assert_eq!(calls.load(Ordering::Relaxed), 0);
@@ -226,14 +223,8 @@ mod tests {
     fn a_failed_frame_goes_back_to_its_pool_without_a_result() {
         let (receiver, received) = channel();
         let mut manager = FrameManager::<u64, Frame64>::with_capacity(8);
-        let mut frame = Box::new(CallbackFrame::with_recycler(
-            1,
-            7,
-            label(),
-            receiver,
-            Some(manager.recycler()),
-            None,
-        ));
+        let mut frame =
+            CallbackFrame::with_recycler(1, 7, label(), receiver, Some(manager.recycler()), None);
         frame.execute().unwrap();
         frame.do_finally_with_error(FrameError::failed("downstream failed"));
 
@@ -255,7 +246,7 @@ mod tests {
     #[test]
     fn a_frame_without_a_pool_is_dropped_by_recycle() {
         let (receiver, received) = channel();
-        run(Box::new(CallbackFrame::new(1, 7, label(), receiver)));
+        run(CallbackFrame::new(1, 7, label(), receiver).into_box());
         received.try_recv().unwrap().recycle();
     }
 }

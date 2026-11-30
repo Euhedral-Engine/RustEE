@@ -17,7 +17,7 @@
 use euhedral_benchmarks::high_contention::isolate_harness_core;
 use euhedral_core::config::LatticeConfig;
 use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::frames::{BenchmarkFrame, Frame};
+use euhedral_core::frames::{BenchmarkFrame, FrameBox};
 use euhedral_core::generics::{DownstreamSlot, LatticeReceiver, LatticeSource};
 use euhedral_core::impls::DefaultExecutor;
 use euhedral_hardware_utils::topology::Topology;
@@ -63,8 +63,8 @@ impl LatticeSource for Counting {
 
     fn pull(
         &self,
-        _consumer: &mut dyn FnMut(Box<dyn Frame>),
-        _stop: &mut dyn FnMut(&dyn Frame) -> bool,
+        _consumer: &mut dyn FnMut(FrameBox),
+        _stop: &mut dyn FnMut(&FrameBox) -> bool,
         _demand: u64,
     ) -> u64 {
         // One thread at a time serves a source, so the counters need no read-modify-write.
@@ -83,7 +83,7 @@ impl LatticeSource for Counting {
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
             let mut frame = BenchmarkFrame::new(id, None);
             frame.header_mut().randomize_hash(id);
-            receiver.push(Box::new(frame));
+            receiver.push(frame.into_box());
         }
     }
 

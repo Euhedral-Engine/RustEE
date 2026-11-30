@@ -1,6 +1,6 @@
 use super::IngestSink;
 use super::queue::{DEFAULT_CHUNK, Ending, QueueSource};
-use crate::frames::Frame;
+use crate::frames::FrameBox;
 use crate::generics::LatticeSource;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -12,7 +12,7 @@ pub struct ArrayIngestSink {
 }
 
 impl ArrayIngestSink {
-    pub fn new(frames: impl IntoIterator<Item = Box<dyn Frame>>) -> Self {
+    pub fn new(frames: impl IntoIterator<Item = FrameBox>) -> Self {
         let frames: Vec<_> = frames.into_iter().collect();
         let chunk = frames.len().clamp(1, DEFAULT_CHUNK);
         let source = QueueSource::new(NonZeroUsize::MIN, chunk, Ending::Exhausted);
