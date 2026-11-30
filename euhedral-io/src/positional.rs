@@ -20,6 +20,7 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::ffi::CString;
 use std::io;
 use std::mem::zeroed;
@@ -58,6 +59,54 @@ const MASK_IN: u32 = (libc::EPOLLIN | libc::EPOLLRDHUP) as u32;
 const MASK_OUT: u32 = libc::EPOLLOUT as u32;
 /// Epoll error and hang-up flags that wake both readers and writers.
 const MASK_ERR_HUP: u32 = (libc::EPOLLERR | libc::EPOLLHUP) as u32;
+/// Buffered event direction bit for read-side waiters.
+const DIR_READ: u8 = 1 << 0;
+/// Buffered event direction bit for write-side waiters.
+const DIR_WRITE: u8 = 1 << 1;
+
+fn pack_epoll_data(fd: RawFd, generation: u32) -> u64 {
+    (u64::from(generation) << 32) | u64::from(fd as u32)
+}
+
+fn unpack_epoll_data(data: u64) -> (RawFd, u32) {
+    let fd = (data as u32) as RawFd;
+    let generation = (data >> 32) as u32;
+    (fd, generation)
+}
+
+fn normalize_event_mask(events: u32) -> u32 {
+    if events & MASK_ERR_HUP != 0 {
+        MASK_IN | MASK_OUT
+    } else {
+        let mut mask = 0;
+        if events & MASK_IN != 0 {
+            mask |= MASK_IN;
+        }
+        if events & MASK_OUT != 0 {
+            mask |= MASK_OUT;
+        }
+        mask
+    }
+}
+
+fn event_dirs(normalized_mask: u32) -> u8 {
+    let mut dirs = 0;
+    if normalized_mask & MASK_IN != 0 {
+        dirs |= DIR_READ;
+    }
+    if normalized_mask & MASK_OUT != 0 {
+        dirs |= DIR_WRITE;
+    }
+    dirs
+}
+
+fn clear_event_dir(ev: &mut libc::epoll_event, dir: Dir) {
+    let mask = ev.events;
+    ev.events = match dir {
+        Dir::Read => mask & !MASK_IN,
+        Dir::Write => mask & !MASK_OUT,
+    };
+}
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -97,10 +146,16 @@ pub(super) struct Positional {
     clock_advance_ns: AtomicU64,
 }
 
-/// Owned `epoll(7)` instance with a preallocated event buffer (closed on drop).
+/// Owned `epoll(7)` instance with a preallocated event buffer and drain cursor (closed on drop).
 struct Epoll {
     fd: OwnedFd,
     events: Vec<libc::epoll_event>,
+    /// Index of the next unstepped buffered event in `events[..events_len]`.
+    events_cursor: usize,
+    /// Number of valid events returned by the last `epoll_wait(2)` call.
+    events_len: usize,
+    /// Direction bits (`DIR_READ` / `DIR_WRITE`) not yet stepped on `events[events_cursor]`.
+    cursor_dirs: u8,
 }
 
 impl Epoll {
@@ -116,40 +171,53 @@ impl Epoll {
         Ok(Self {
             fd,
             events: vec![empty; batch],
+            events_cursor: 0,
+            events_len: 0,
+            cursor_dirs: 0,
         })
     }
 
-    fn ctl(&self, op: libc::c_int, fd: RawFd, mask: u32) -> io::Result<()> {
+    fn ctl(&self, op: libc::c_int, fd: RawFd, generation: u32, mask: u32) -> io::Result<()> {
         let mut event = libc::epoll_event {
             events: mask,
-            u64: fd as u64,
+            u64: pack_epoll_data(fd, generation),
         };
         // SAFETY: `self.fd` is a live epoll descriptor and `event` is valid for the call.
         let rc = unsafe { libc::epoll_ctl(self.fd.as_raw_fd(), op, fd, &raw mut event) };
         if rc < 0 { Err(last_error()) } else { Ok(()) }
     }
 
-    fn add(&self, fd: RawFd, mask: u32) -> io::Result<()> {
-        self.ctl(libc::EPOLL_CTL_ADD, fd, mask)
+    fn add(&self, fd: RawFd, generation: u32, mask: u32) -> io::Result<()> {
+        self.ctl(libc::EPOLL_CTL_ADD, fd, generation, mask)
     }
 
-    fn modify(&self, fd: RawFd, mask: u32) -> io::Result<()> {
-        self.ctl(libc::EPOLL_CTL_MOD, fd, mask)
+    fn modify(&self, fd: RawFd, generation: u32, mask: u32) -> io::Result<()> {
+        self.ctl(libc::EPOLL_CTL_MOD, fd, generation, mask)
     }
 
     /// Registers or updates `fd` in epoll from `registered` to `desired` (`desired != 0`), handling
     /// `EEXIST` on `ADD` and `ENOENT` on `MOD` across descriptor reuse.
-    fn apply_interest(&self, fd: RawFd, registered: u32, desired: u32) -> io::Result<()> {
+    fn apply_interest(
+        &self,
+        fd: RawFd,
+        generation: u32,
+        registered: u32,
+        desired: u32,
+    ) -> io::Result<()> {
         if registered == 0 {
-            match self.add(fd, desired) {
+            match self.add(fd, generation, desired) {
                 Ok(()) => Ok(()),
-                Err(err) if err.raw_os_error() == Some(libc::EEXIST) => self.modify(fd, desired),
+                Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {
+                    self.modify(fd, generation, desired)
+                }
                 Err(err) => Err(err),
             }
         } else {
-            match self.modify(fd, desired) {
+            match self.modify(fd, generation, desired) {
                 Ok(()) => Ok(()),
-                Err(err) if err.raw_os_error() == Some(libc::ENOENT) => self.add(fd, desired),
+                Err(err) if err.raw_os_error() == Some(libc::ENOENT) => {
+                    self.add(fd, generation, desired)
+                }
                 Err(err) => Err(err),
             }
         }
@@ -161,6 +229,25 @@ impl Epoll {
         let mut event = libc::epoll_event { events: 0, u64: 0 };
         // SAFETY: `self.fd` is a live epoll descriptor and `event` is valid for the call.
         unsafe { libc::epoll_ctl(self.fd.as_raw_fd(), libc::EPOLL_CTL_DEL, fd, &raw mut event) };
+    }
+
+    fn clear_buffered(&mut self) {
+        self.events_cursor = 0;
+        self.events_len = 0;
+        self.cursor_dirs = 0;
+    }
+
+    fn has_buffered(&self) -> bool {
+        self.events_cursor < self.events_len
+    }
+
+    fn advance_cursor(&mut self) {
+        self.events_cursor += 1;
+        self.cursor_dirs = if self.events_cursor < self.events_len {
+            event_dirs(self.events[self.events_cursor].events)
+        } else {
+            0
+        };
     }
 
     fn wait_nonblocking(&mut self) -> io::Result<usize> {
@@ -175,15 +262,27 @@ impl Epoll {
             )
         };
         if found < 0 {
+            self.clear_buffered();
             Err(last_error())
         } else {
-            Ok(found as usize)
+            let found = found as usize;
+            for ev in &mut self.events[..found] {
+                ev.events = normalize_event_mask(ev.events);
+            }
+            self.events_len = found;
+            self.events_cursor = 0;
+            self.cursor_dirs = if found > 0 {
+                event_dirs(self.events[0].events)
+            } else {
+                0
+            };
+            Ok(found)
         }
     }
 }
 
 /// Direction a waiting operation listens for on its descriptor.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Dir {
     Read,
     Write,
@@ -216,10 +315,12 @@ struct ListHead {
 }
 
 /// Per-descriptor readiness state and waiting operations.
-#[derive(Default)]
 struct FdEntry {
     readers: ListHead,
     writers: ListHead,
+    /// Monotonic generation packed into `epoll_event.u64` to reject stale buffered events across
+    /// descriptor completion, cancellation, or reuse.
+    generation: u32,
     /// Epoll event mask currently registered with the kernel (0 when not yet registered).
     registered: u32,
     /// Whether this descriptor is already queued in `State::dirty_fds`.
@@ -227,6 +328,23 @@ struct FdEntry {
 }
 
 impl FdEntry {
+    fn new(generation: u32) -> Self {
+        Self {
+            readers: ListHead::default(),
+            writers: ListHead::default(),
+            generation,
+            registered: 0,
+            dirty: false,
+        }
+    }
+
+    fn list(&self, dir: Dir) -> &ListHead {
+        match dir {
+            Dir::Read => &self.readers,
+            Dir::Write => &self.writers,
+        }
+    }
+
     fn list_mut(&mut self, dir: Dir) -> &mut ListHead {
         match dir {
             Dir::Read => &mut self.readers,
@@ -465,9 +583,11 @@ struct State {
     deadlines: MinHeap<Instant>,
     /// Next-retry visit heap for `Open` operations that are backing off.
     backoffs: MinHeap<u64>,
-    /// Reusable buffer of ready waiting operation slots collected from `epoll_wait`.
+    /// Reusable buffer of waiting operation slots used only when `epoll_wait(2)` returns an error.
     ready_slots: Vec<usize>,
-    /// Monotonic count of poll visits, used to schedule open backoff wakeups in `O(1)`.
+    /// Monotonic generation assigned to each new `FdEntry` registration (never 0).
+    next_fd_gen: u32,
+    /// Monotonic count of poll visits, used to schedule open backoff wakeups and guard pass-2 stepping.
     visit: u64,
     /// Alternates turns between `due` and ready waiting operations across visits so neither can starve
     /// the other when `attempts_per_poll` is smaller than `pieces_per_turn`.
@@ -486,9 +606,19 @@ impl State {
             deadlines: MinHeap::new(),
             backoffs: MinHeap::new(),
             ready_slots: Vec::with_capacity(ready_cap),
+            next_fd_gen: 1,
             visit: 0,
             prefer_due: true,
         }
+    }
+
+    fn alloc_fd_gen(next: &mut u32) -> u32 {
+        let generation = *next;
+        *next = next.wrapping_add(1);
+        if *next == 0 {
+            *next = 1;
+        }
+        generation
     }
 
     fn set_deadline_pos(slab: &mut OpSlab, slot: usize, pos: Option<usize>) {
@@ -518,7 +648,13 @@ impl State {
     /// Attaches an unlinked operation `slot` to `fd_table[fd]` and marks `fd` dirty for `epoll_ctl`.
     fn attach_waiting(&mut self, slot: usize, fd: RawFd, dir: Dir) {
         self.slab.get_mut(slot).state = OpState::Waiting { fd, dir };
-        let entry = self.fd_table.entry(fd).or_default();
+        let entry = match self.fd_table.entry(fd) {
+            Entry::Occupied(occupied) => occupied.into_mut(),
+            Entry::Vacant(vacant) => {
+                let generation = Self::alloc_fd_gen(&mut self.next_fd_gen);
+                vacant.insert(FdEntry::new(generation))
+            }
+        };
         let list = entry.list_mut(dir);
         self.slab.push_back(list, slot);
         if !entry.dirty {
@@ -633,6 +769,9 @@ impl State {
         let Some(mut entry) = self.fd_table.remove(&fd) else {
             return;
         };
+        if entry.registered != 0 {
+            self.epoll.delete(fd);
+        }
         for list in [&mut entry.readers, &mut entry.writers] {
             while let Some(slot) = self.slab.pop_front(list) {
                 let op = self.slab.get_mut(slot);
@@ -655,6 +794,7 @@ impl State {
             entry.dirty = false;
             let desired = entry.desired_mask();
             let registered = entry.registered;
+            let generation = entry.generation;
             if desired == 0 {
                 if registered != 0 {
                     self.epoll.delete(fd);
@@ -665,7 +805,10 @@ impl State {
             if desired == registered {
                 continue;
             }
-            match self.epoll.apply_interest(fd, registered, desired) {
+            match self
+                .epoll
+                .apply_interest(fd, generation, registered, desired)
+            {
                 Ok(()) => {
                     entry.registered = desired;
                 }
@@ -686,6 +829,7 @@ impl State {
         };
         let desired = entry.desired_mask();
         let registered = entry.registered;
+        let generation = entry.generation;
         if desired == 0 {
             if registered != 0 {
                 self.epoll.delete(fd);
@@ -697,15 +841,17 @@ impl State {
             entry.dirty = false;
             return;
         }
-        match self.epoll.apply_interest(fd, registered, desired) {
+        match self
+            .epoll
+            .apply_interest(fd, generation, registered, desired)
+        {
             Ok(()) => {
                 entry.registered = desired;
                 entry.dirty = false;
             }
             Err(_) => {
-                // Defer draining remaining ops on this fd until the next `sync_epoll`, when `ready_slots`
-                // is empty, so an op already in `ready_slots` is never stepped twice.
-                entry.registered = 0;
+                // Keep `entry.registered` unchanged so the live kernel epoll registration is not
+                // leaked, and defer retry or draining to the next `sync_epoll`.
                 if !entry.dirty {
                     entry.dirty = true;
                     self.dirty_fds.push(fd);
@@ -714,87 +860,138 @@ impl State {
         }
     }
 
-    /// Collects up to `cap` ready waiting operation slots from `self.epoll.events[..found]`.
-    /// Takes one operation per ready descriptor direction first so a single busy descriptor cannot starve
-    /// other ready descriptors, then fills remaining capacity from descriptors with multiple waiters.
-    fn collect_ready(&mut self, found: usize, cap: usize) {
-        self.ready_slots.clear();
-        if found == 0 || cap == 0 {
-            return;
-        }
-        let mut has_more = false;
-        // Pass 1: head operation of each ready direction on each ready descriptor.
-        for i in 0..found {
-            if self.ready_slots.len() >= cap {
-                return;
+    /// Advances `epoll.events_cursor` past any stale or unmatched buffered events, returning the
+    /// next live `(slot, event_idx, dir)` without consuming its direction bit.
+    fn peek_buffered_ready(&mut self) -> Option<(usize, usize, Dir)> {
+        while self.epoll.events_cursor < self.epoll.events_len {
+            let idx = self.epoll.events_cursor;
+            let (fd, generation) = unpack_epoll_data(self.epoll.events[idx].u64);
+            let Some(entry) = self.fd_table.get(&fd) else {
+                self.epoll.advance_cursor();
+                continue;
+            };
+            if entry.generation != generation {
+                self.epoll.advance_cursor();
+                continue;
             }
-            let ev = self.epoll.events[i];
-            let fd = ev.u64 as RawFd;
-            let revents = ev.events;
+            if self.epoll.cursor_dirs & DIR_READ != 0 {
+                if let Some(slot) = entry.readers.head {
+                    return Some((slot, idx, Dir::Read));
+                }
+                self.epoll.cursor_dirs &= !DIR_READ;
+            }
+            if self.epoll.cursor_dirs & DIR_WRITE != 0 {
+                if let Some(slot) = entry.writers.head {
+                    return Some((slot, idx, Dir::Write));
+                }
+                self.epoll.cursor_dirs &= !DIR_WRITE;
+            }
+            self.epoll.advance_cursor();
+        }
+        None
+    }
+
+    /// Consumes the next live `(slot, event_idx, dir)` from the buffered `epoll_wait` batch.
+    fn take_buffered_ready(&mut self) -> Option<(usize, usize, Dir)> {
+        let (slot, idx, dir) = self.peek_buffered_ready()?;
+        match dir {
+            Dir::Read => self.epoll.cursor_dirs &= !DIR_READ,
+            Dir::Write => self.epoll.cursor_dirs &= !DIR_WRITE,
+        }
+        if self.epoll.cursor_dirs == 0 {
+            self.epoll.advance_cursor();
+        }
+        Some((slot, idx, dir))
+    }
+
+    /// Finds the next unstepped extra waiter on a ready descriptor from `pass1_start..events_len`
+    /// in round-robin order across descriptors, returning `None` when none remain for this visit.
+    fn take_pass2_ready(
+        &self,
+        pass1_start: usize,
+        pass2_idx: &mut usize,
+        pass2_write: &mut bool,
+    ) -> Option<(usize, usize, Dir)> {
+        let span = self.epoll.events_len.saturating_sub(pass1_start);
+        if span == 0 {
+            return None;
+        }
+        for _ in 0..(span * 2) {
+            let idx = *pass2_idx;
+            let dir = if *pass2_write { Dir::Write } else { Dir::Read };
+            if *pass2_write {
+                *pass2_write = false;
+                *pass2_idx = if idx + 1 < self.epoll.events_len {
+                    idx + 1
+                } else {
+                    pass1_start
+                };
+            } else {
+                *pass2_write = true;
+            }
+            let ev = self.epoll.events[idx];
+            let wanted = match dir {
+                Dir::Read => MASK_IN,
+                Dir::Write => MASK_OUT,
+            };
+            if ev.events & wanted == 0 {
+                continue;
+            }
+            let (fd, generation) = unpack_epoll_data(ev.u64);
             let Some(entry) = self.fd_table.get(&fd) else {
                 continue;
             };
-            let err_hup = revents & MASK_ERR_HUP != 0;
-            if (err_hup || revents & MASK_IN != 0)
-                && let Some(head) = entry.readers.head
-            {
-                self.ready_slots.push(head);
-                if entry.readers.len > 1 {
-                    has_more = true;
-                }
+            if entry.generation != generation {
+                continue;
             }
-            if self.ready_slots.len() >= cap {
-                return;
-            }
-            if (err_hup || revents & MASK_OUT != 0)
-                && let Some(head) = entry.writers.head
-            {
-                self.ready_slots.push(head);
-                if entry.writers.len > 1 {
-                    has_more = true;
-                }
-            }
-        }
-        if !has_more || self.ready_slots.len() >= cap {
-            return;
-        }
-        // Pass 2: additional waiters behind the head on ready descriptors.
-        for i in 0..found {
-            if self.ready_slots.len() >= cap {
-                return;
-            }
-            let ev = self.epoll.events[i];
-            let fd = ev.u64 as RawFd;
-            let revents = ev.events;
-            let Some(entry) = self.fd_table.get(&fd) else {
+            let Some(slot) = entry.list(dir).head else {
                 continue;
             };
-            let err_hup = revents & MASK_ERR_HUP != 0;
-            if (err_hup || revents & MASK_IN != 0)
-                && let Some(head) = entry.readers.head
+            if self.slab.get(slot).last_visit == self.visit {
+                continue;
+            }
+            return Some((slot, idx, dir));
+        }
+        None
+    }
+
+    /// Reports whether more than one operation is due in this visit, so a lone due operation can
+    /// run for `attempts_per_poll` while two or more share `pieces_per_turn`.
+    fn has_multiple_due(&self, due_remaining: usize) -> bool {
+        if due_remaining >= 2 {
+            return true;
+        }
+        if !self.ready_slots.is_empty() {
+            return due_remaining + self.ready_slots.len() >= 2;
+        }
+        if self.epoll.events_cursor > 0 && self.epoll.events_cursor < self.epoll.events_len {
+            return true;
+        }
+        let mut count = due_remaining;
+        let mut idx = self.epoll.events_cursor;
+        let mut dirs = self.epoll.cursor_dirs;
+        while idx < self.epoll.events_len {
+            let ev = self.epoll.events[idx];
+            let (fd, generation) = unpack_epoll_data(ev.u64);
+            if let Some(entry) = self.fd_table.get(&fd)
+                && entry.generation == generation
             {
-                let mut cursor = self.slab.get(head).link.next;
-                while let Some(slot) = cursor {
-                    self.ready_slots.push(slot);
-                    if self.ready_slots.len() >= cap {
-                        return;
-                    }
-                    cursor = self.slab.get(slot).link.next;
+                if dirs & DIR_READ != 0 {
+                    count += entry.readers.len;
+                }
+                if dirs & DIR_WRITE != 0 {
+                    count += entry.writers.len;
+                }
+                if count >= 2 {
+                    return true;
                 }
             }
-            if (err_hup || revents & MASK_OUT != 0)
-                && let Some(head) = entry.writers.head
-            {
-                let mut cursor = self.slab.get(head).link.next;
-                while let Some(slot) = cursor {
-                    self.ready_slots.push(slot);
-                    if self.ready_slots.len() >= cap {
-                        return;
-                    }
-                    cursor = self.slab.get(slot).link.next;
-                }
+            idx += 1;
+            if idx < self.epoll.events_len {
+                dirs = event_dirs(self.epoll.events[idx].events);
             }
         }
+        false
     }
 
     /// Fallback when `epoll_wait(2)` itself returns a non-`EINTR` error: collects up to `cap` waiting
@@ -928,6 +1125,20 @@ struct Op {
     /// The next backoff gap (in visits) for an `Open` that cannot proceed yet (doubling to
     /// [`OPEN_RETRY_VISITS_MAX`]).
     next_skip: u32,
+    /// Last `State::visit` in which this operation was stepped, preventing pass 2 from stepping
+    /// an operation twice in the same visit.
+    last_visit: u64,
+}
+
+/// Outcome of stepping one waiting operation in [`Positional::step_waiting_op`].
+enum WaitStep {
+    /// The operation completed or made progress; the visit may continue.
+    Progressed,
+    /// The descriptor returned `EAGAIN`/`EINTR`; avoid retrying more waiters on the same direction
+    /// during this visit.
+    Idle,
+    /// The visit must stop (`budget == 0`, `!room()`, or `!offer(...)`).
+    Stop,
 }
 
 /// What one step of an operation came to.
@@ -1494,6 +1705,7 @@ impl Positional {
             }
             *budget -= 1;
             turn += 1;
+            state.slab.get_mut(slot).last_visit = state.visit;
             #[cfg(test)]
             self.attempts.fetch_add(1, Ordering::Relaxed);
             let now = self.now();
@@ -1513,10 +1725,9 @@ impl Positional {
                 Step::Again if turn < turns && !state.slab.get(slot).stream => continue,
                 Step::Again | Step::Idle => {
                     let op = state.slab.get(slot);
-                    let ending = op.cancelled || op.limit.is_some_and(|at| now >= at);
-                    if !ending && let Some((fd, dir)) = op.wait_spec() {
+                    if let Some((fd, dir)) = op.wait_spec() {
                         state.attach_waiting(slot, fd, dir);
-                    } else if !ending && matches!(op.kind, Kind::Open { .. }) {
+                    } else if matches!(op.kind, Kind::Open { .. }) {
                         let op_mut = state.slab.get_mut(slot);
                         let wait = op_mut.next_skip;
                         op_mut.next_skip = (op_mut.next_skip * 2).min(OPEN_RETRY_VISITS_MAX);
@@ -1536,7 +1747,6 @@ impl Positional {
     }
 
     /// Steps one ready waiting operation (still linked in `state.fd_table[fd]`).
-    /// Returns `false` when the visit must stop (`budget == 0`, `!room()`, or `!offer(...)`).
     fn step_waiting_op(
         &self,
         state: &mut State,
@@ -1545,9 +1755,9 @@ impl Positional {
         budget: &mut usize,
         room: &mut dyn FnMut() -> bool,
         offer: &mut dyn FnMut(Box<dyn Frame>) -> bool,
-    ) -> bool {
+    ) -> WaitStep {
         let OpState::Waiting { fd, dir } = state.slab.get(slot).state else {
-            return true;
+            return WaitStep::Progressed;
         };
         let mut turn = 0;
         loop {
@@ -1560,10 +1770,11 @@ impl Positional {
                         .list_mut(dir);
                     state.slab.move_to_back(list, slot);
                 }
-                return false;
+                return WaitStep::Stop;
             }
             *budget -= 1;
             turn += 1;
+            state.slab.get_mut(slot).last_visit = state.visit;
             #[cfg(test)]
             self.attempts.fetch_add(1, Ordering::Relaxed);
             let now = self.now();
@@ -1585,17 +1796,30 @@ impl Positional {
                     op.release();
                     let fills = matches!(op.kind, Kind::Read { .. } | Kind::Recv { .. });
                     let Op { buf, then, .. } = op;
-                    return offer(conclude_io(buf, then, fills, result));
+                    return if offer(conclude_io(buf, then, fills, result)) {
+                        WaitStep::Progressed
+                    } else {
+                        WaitStep::Stop
+                    };
                 }
                 Step::Again if turn < turns && !state.slab.get(slot).stream => continue,
-                Step::Again | Step::Idle => {
+                Step::Again => {
                     let list = state
                         .fd_table
                         .get_mut(&fd)
                         .expect("waiting op has an fd_table entry")
                         .list_mut(dir);
                     state.slab.move_to_back(list, slot);
-                    return true;
+                    return WaitStep::Progressed;
+                }
+                Step::Idle => {
+                    let list = state
+                        .fd_table
+                        .get_mut(&fd)
+                        .expect("waiting op has an fd_table entry")
+                        .list_mut(dir);
+                    state.slab.move_to_back(list, slot);
+                    return WaitStep::Idle;
                 }
             }
         }
@@ -1628,6 +1852,7 @@ impl Engine for Positional {
             deadline_pos: None,
             backoff_pos: None,
             next_skip: 1,
+            last_visit: 0,
         })));
         taken.set(true);
         Ok(OpId::new(self.id, 0, token))
@@ -1662,59 +1887,124 @@ impl Engine for Positional {
         // Phase 3: flush descriptor interest changes into epoll before querying readiness.
         state.sync_epoll();
 
-        // Phase 4: one non-blocking epoll_wait call for all waiting descriptors (O(ready)).
+        // Phase 4: drain buffered epoll events across visits; only call epoll_wait once the
+        // buffered batch has no remaining live waiters.
         state.ready_slots.clear();
-        if !state.fd_table.is_empty() {
+        let mut fallback_idx = 0;
+        if state.fd_table.is_empty() {
+            state.epoll.clear_buffered();
+        } else if state.peek_buffered_ready().is_none() {
             #[cfg(test)]
             {
                 self.readiness_calls.fetch_add(1, Ordering::Relaxed);
                 self.entries.store(state.fd_table.len(), Ordering::Relaxed);
             }
             match state.epoll.wait_nonblocking() {
-                Ok(found) => {
-                    state.collect_ready(found, self.attempts_per_poll);
-                    #[cfg(test)]
-                    self.readiness_entries_examined
-                        .fetch_add(state.ready_slots.len(), Ordering::Relaxed);
-                }
+                Ok(_) => {}
                 Err(error) if interrupted(&error) => {}
                 Err(_) => {
                     // The epoll call itself failed: let waiting operations run their own syscalls.
                     state.collect_all_waiting_fallback(self.attempts_per_poll);
-                    #[cfg(test)]
-                    self.readiness_entries_examined
-                        .fetch_add(state.ready_slots.len(), Ordering::Relaxed);
                 }
             }
         }
 
         // Phase 5: step each due operation at most one turn, interleaving `due` and ready waiting ops.
         let mut due_remaining = state.due.len;
-        let ready_len = state.ready_slots.len();
-        let total_due = due_remaining + ready_len;
-        let turns = if total_due == 1 {
-            self.attempts_per_poll
-        } else {
+        let turns = if state.has_multiple_due(due_remaining) {
             self.pieces_per_turn
+        } else {
+            self.attempts_per_poll
         };
         let mut budget = self.attempts_per_poll;
-        let mut ready_idx = 0;
-        while due_remaining > 0 || ready_idx < ready_len {
-            let keep_going = if due_remaining > 0 && (state.prefer_due || ready_idx >= ready_len) {
+        let pass1_start = state.epoll.events_cursor;
+        let mut pass1_saw_extra = false;
+        let mut pass2_active = false;
+        let mut pass2_idx = pass1_start;
+        let mut pass2_write = false;
+
+        loop {
+            if budget == 0 || !room() {
+                break;
+            }
+            let has_waiting = fallback_idx < state.ready_slots.len()
+                || state.peek_buffered_ready().is_some()
+                || pass2_active
+                || (pass1_saw_extra && !state.epoll.has_buffered());
+            if due_remaining == 0 && !has_waiting {
+                break;
+            }
+            if due_remaining > 0 && (state.prefer_due || !has_waiting) {
                 state.prefer_due = false;
                 due_remaining -= 1;
                 let Some(slot) = state.slab.pop_front(&mut state.due) else {
                     break;
                 };
-                self.step_due_op(state, slot, turns, &mut budget, room, offer)
+                if !self.step_due_op(state, slot, turns, &mut budget, room, offer) {
+                    break;
+                }
             } else {
                 state.prefer_due = true;
-                let slot = state.ready_slots[ready_idx];
-                ready_idx += 1;
-                self.step_waiting_op(state, slot, turns, &mut budget, room, offer)
-            };
-            if !keep_going {
-                break;
+                if fallback_idx < state.ready_slots.len() {
+                    let slot = state.ready_slots[fallback_idx];
+                    fallback_idx += 1;
+                    #[cfg(test)]
+                    self.readiness_entries_examined
+                        .fetch_add(1, Ordering::Relaxed);
+                    if matches!(
+                        self.step_waiting_op(state, slot, turns, &mut budget, room, offer),
+                        WaitStep::Stop
+                    ) {
+                        break;
+                    }
+                } else if let Some((slot, ev_idx, dir)) = state.take_buffered_ready() {
+                    #[cfg(test)]
+                    self.readiness_entries_examined
+                        .fetch_add(1, Ordering::Relaxed);
+                    match self.step_waiting_op(state, slot, turns, &mut budget, room, offer) {
+                        WaitStep::Stop => break,
+                        WaitStep::Idle => {
+                            clear_event_dir(&mut state.epoll.events[ev_idx], dir);
+                        }
+                        WaitStep::Progressed => {
+                            let (fd, generation) =
+                                unpack_epoll_data(state.epoll.events[ev_idx].u64);
+                            if let Some(entry) = state.fd_table.get(&fd)
+                                && entry.generation == generation
+                                && let Some(next_head) = entry.list(dir).head
+                                && state.slab.get(next_head).last_visit != state.visit
+                            {
+                                pass1_saw_extra = true;
+                            }
+                        }
+                    }
+                } else {
+                    if !pass2_active {
+                        if !pass1_saw_extra {
+                            continue;
+                        }
+                        pass2_active = true;
+                        pass2_idx = pass1_start;
+                        pass2_write = false;
+                    }
+                    let Some((slot, ev_idx, dir)) =
+                        state.take_pass2_ready(pass1_start, &mut pass2_idx, &mut pass2_write)
+                    else {
+                        pass2_active = false;
+                        pass1_saw_extra = false;
+                        continue;
+                    };
+                    #[cfg(test)]
+                    self.readiness_entries_examined
+                        .fetch_add(1, Ordering::Relaxed);
+                    match self.step_waiting_op(state, slot, turns, &mut budget, room, offer) {
+                        WaitStep::Stop => break,
+                        WaitStep::Idle => {
+                            clear_event_dir(&mut state.epoll.events[ev_idx], dir);
+                        }
+                        WaitStep::Progressed => {}
+                    }
+                }
             }
         }
 
@@ -1779,5 +2069,144 @@ mod tests {
             Epoll::new(EPOLL_BATCH_MIN).unwrap().events.len(),
             EPOLL_BATCH_MIN
         );
+    }
+
+    /// `drain_non_epollable_fd` removes a live kernel epoll registration before dropping the entry,
+    /// and `sync_fd_after_completion` preserves `entry.registered` and marks the fd dirty on error.
+    #[test]
+    fn drain_non_epollable_and_sync_after_completion_do_not_leak_epoll_registration() {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+
+        let queue: MpscQueue<Message> = MpscQueue::with_pool(INCOMING_CHUNK, 2);
+        let epoll = Epoll::new(EPOLL_BATCH_MIN).unwrap();
+        let mut state = State::new(queue.consumer(), epoll, EPOLL_BATCH_MIN);
+
+        // 1. Live kernel epoll registration must be deleted by `drain_non_epollable_fd`.
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let fd = ours.as_raw_fd();
+        let generation = State::alloc_fd_gen(&mut state.next_fd_gen);
+        state.epoll.add(fd, generation, MASK_IN).unwrap();
+        let mut entry = FdEntry::new(generation);
+        entry.registered = MASK_IN;
+        state.fd_table.insert(fd, entry);
+
+        state.drain_non_epollable_fd(fd);
+        assert!(!state.fd_table.contains_key(&fd));
+        theirs.write_all(b"x").unwrap();
+        assert_eq!(
+            state.epoll.wait_nonblocking().unwrap(),
+            0,
+            "kernel epoll registration must be deleted before dropping FdEntry"
+        );
+
+        // 2. When `apply_interest` fails inside `sync_fd_after_completion`, `entry.registered` must
+        //    remain intact and the fd must be marked dirty for the next `sync_epoll`.
+        let (sock_ours, _sock_theirs) = UnixStream::pair().unwrap();
+        let reused_fd = sock_ours.as_raw_fd();
+        let reused_gen = State::alloc_fd_gen(&mut state.next_fd_gen);
+        state
+            .epoll
+            .add(reused_fd, reused_gen, MASK_IN | MASK_OUT)
+            .unwrap();
+        let reader_slot = state.slab.insert(Op {
+            token: 1,
+            kind: Kind::Recv { fd: reused_fd },
+            buf: Buf::Vec(crate::IoBuf::default()),
+            moved: 0,
+            then: Then::Io(Box::new(|_| unreachable!())),
+            limit: None,
+            cancelled: false,
+            stream: false,
+            non_epollable: false,
+            state: OpState::Waiting {
+                fd: reused_fd,
+                dir: Dir::Read,
+            },
+            link: Link::default(),
+            deadline_pos: None,
+            backoff_pos: None,
+            next_skip: 1,
+            last_visit: 0,
+        });
+        let mut entry = FdEntry::new(reused_gen);
+        entry.registered = MASK_IN | MASK_OUT;
+        state.slab.push_back(&mut entry.readers, reader_slot);
+        state.fd_table.insert(reused_fd, entry);
+
+        // Replace `reused_fd` with a regular file (`/dev/null` is non-epollable on Linux -> EPERM)
+        // so `apply_interest` fails (`ENOENT` on MOD, then `EPERM` on ADD).
+        let dev_null = std::fs::File::open("/dev/null").unwrap();
+        // SAFETY: both descriptors are valid and owned by this test; `sock_ours` continues owning `reused_fd`.
+        let duped = unsafe { libc::dup2(dev_null.as_raw_fd(), reused_fd) };
+        assert_eq!(duped, reused_fd);
+        drop(dev_null);
+
+        state.sync_fd_after_completion(reused_fd);
+        let entry = state
+            .fd_table
+            .get(&reused_fd)
+            .expect("entry kept for sync_epoll");
+        assert_eq!(
+            entry.registered,
+            MASK_IN | MASK_OUT,
+            "entry.registered must stay unchanged on apply_interest error"
+        );
+        assert!(entry.dirty);
+        assert!(state.dirty_fds.contains(&reused_fd));
+    }
+
+    /// Buffered events carrying an older generation are skipped without touching a reused descriptor.
+    #[test]
+    fn stale_buffered_event_with_mismatched_generation_is_skipped() {
+        let queue: MpscQueue<Message> = MpscQueue::with_pool(INCOMING_CHUNK, 2);
+        let epoll = Epoll::new(EPOLL_BATCH_MIN).unwrap();
+        let mut state = State::new(queue.consumer(), epoll, EPOLL_BATCH_MIN);
+
+        let fd: RawFd = 42;
+        let old_gen = State::alloc_fd_gen(&mut state.next_fd_gen);
+        let new_gen = State::alloc_fd_gen(&mut state.next_fd_gen);
+        assert_ne!(old_gen, new_gen);
+
+        let slot = state.slab.insert(Op {
+            token: 1,
+            kind: Kind::Recv { fd },
+            buf: Buf::Vec(crate::IoBuf::default()),
+            moved: 0,
+            then: Then::Io(Box::new(|_| unreachable!())),
+            limit: None,
+            cancelled: false,
+            stream: false,
+            non_epollable: false,
+            state: OpState::Waiting { fd, dir: Dir::Read },
+            link: Link::default(),
+            deadline_pos: None,
+            backoff_pos: None,
+            next_skip: 1,
+            last_visit: 0,
+        });
+        let mut entry = FdEntry::new(new_gen);
+        state.slab.push_back(&mut entry.readers, slot);
+        state.fd_table.insert(fd, entry);
+
+        // Seed buffered event with `old_gen` followed by a live event with `new_gen`.
+        state.epoll.events[0] = libc::epoll_event {
+            events: MASK_IN,
+            u64: pack_epoll_data(fd, old_gen),
+        };
+        state.epoll.events[1] = libc::epoll_event {
+            events: MASK_IN,
+            u64: pack_epoll_data(fd, new_gen),
+        };
+        state.epoll.events_len = 2;
+        state.epoll.events_cursor = 0;
+        state.epoll.cursor_dirs = DIR_READ;
+
+        // `peek_buffered_ready` skips index 0 (`old_gen`) and lands directly on index 1 (`new_gen`).
+        assert_eq!(state.peek_buffered_ready(), Some((slot, 1, Dir::Read)));
+        assert_eq!(state.epoll.events_cursor, 1);
+        assert_eq!(state.take_buffered_ready(), Some((slot, 1, Dir::Read)));
+        assert_eq!(state.epoll.events_cursor, 2);
+        assert_eq!(state.peek_buffered_ready(), None);
     }
 }

@@ -3188,6 +3188,148 @@ mod tests {
         assert_eq!(engine.registered_fds.load(Ordering::Relaxed), 0);
     }
 
+    /// Trailing ready descriptors are not starved when earlier ready descriptors exhaust
+    /// `attempts_per_poll` mid-batch, across default options, small budgets, and 128 ready fds.
+    #[test]
+    fn trailing_ready_recv_completes_before_multi_piece_sends_exhausting_attempt_budget() {
+        // 1. Default options (`attempts_per_poll = 64`, `pieces_per_turn = 4`): two ready recvs
+        //    bracketing 20 ready multi-piece sends so whichever end is last in `epoll_wait` sits
+        //    behind the 16 sends that exhaust the 64-attempt budget on Visit 1.
+        let io = positional_with(AsyncIoOptions {
+            send_piece: 1024,
+            ..AsyncIoOptions::default()
+        });
+        let engine = positional_of(&io);
+        let (recv_a_ours, mut recv_a_theirs) = socket_pair(4096);
+        recv_a_theirs.write_all(b"head").unwrap();
+        let recv_a_tag = 10_000;
+        io.recv(recv_a_ours.as_raw_fd(), buf(16), then(recv_a_tag))
+            .unwrap();
+
+        let send_pairs: Vec<_> = (0..20).map(|_| socket_pair(65536)).collect();
+        for (idx, (ours, _theirs)) in send_pairs.iter().enumerate() {
+            io.send(
+                ours.as_raw_fd(),
+                IoBuf {
+                    filled: 20 * 1024,
+                    bytes: vec![0xAA; 20 * 1024],
+                },
+                then(idx as u64),
+            )
+            .unwrap();
+        }
+
+        let (recv_b_ours, mut recv_b_theirs) = socket_pair(4096);
+        recv_b_theirs.write_all(b"tail").unwrap();
+        let recv_b_tag = 10_001;
+        io.recv(recv_b_ours.as_raw_fd(), buf(16), then(recv_b_tag))
+            .unwrap();
+
+        // Visit 1: budget (64) exhausts after the first recv + 15.75 sends; the trailing recv
+        // remains buffered in `epoll.events`.
+        assert_eq!(io.reap(), 1);
+        assert_eq!(engine.readiness_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(engine.attempts.load(Ordering::Relaxed), 64);
+
+        // Visit 2: drains buffered trailing events without another epoll_wait; the second recv
+        // completes before any of the 20 multi-piece sends finish.
+        assert_eq!(io.reap(), 1);
+        assert_eq!(
+            engine.readiness_calls.load(Ordering::Relaxed),
+            1,
+            "draining buffered batch avoids redundant epoll_wait"
+        );
+        let mut done = pull_all(&io);
+        done.sort_by_key(|(tag, _)| *tag);
+        assert_eq!(done.len(), 2);
+        assert_eq!(done[0].0, recv_a_tag);
+        assert_eq!(&done[0].1.done.as_ref().unwrap().buf.bytes[..4], b"head");
+        assert_eq!(done[1].0, recv_b_tag);
+        assert_eq!(&done[1].1.done.as_ref().unwrap().buf.bytes[..4], b"tail");
+        assert_eq!(io.pending(), 20, "all 20 multi-piece sends still in flight");
+
+        // 2. Small `attempts_per_poll = 4` with 10 ready fds: all 10 finish across 3 visits
+        //    from the single buffered epoll_wait batch.
+        let io = positional_with(AsyncIoOptions {
+            attempts_per_poll: 4,
+            pieces_per_turn: 1,
+            ..AsyncIoOptions::default()
+        });
+        let engine = positional_of(&io);
+        let pairs: Vec<_> = (0..10).map(|_| socket_pair(4096)).collect();
+        for (idx, (ours, theirs)) in pairs.iter().enumerate() {
+            (&*theirs).write_all(&[idx as u8]).unwrap();
+            io.recv(ours.as_raw_fd(), buf(4), then(idx as u64)).unwrap();
+        }
+        assert_eq!(io.reap(), 4);
+        assert_eq!(io.reap(), 4);
+        assert_eq!(io.reap(), 2);
+        assert_eq!(engine.readiness_calls.load(Ordering::Relaxed), 1);
+        let mut done = pull_all(&io);
+        done.sort_by_key(|(tag, _)| *tag);
+        let tags: Vec<u64> = done.iter().map(|(tag, _)| *tag).collect();
+        assert_eq!(tags, (0..10).collect::<Vec<u64>>());
+
+        // 3. 128 ready fds with default options (`epoll_batch = 64`): two ready recvs bracketing
+        //    126 ready multi-piece sends. Both recvs must finish across the two 64-event batches
+        //    before any send finishes.
+        let io = positional_with(AsyncIoOptions {
+            send_piece: 1024,
+            ..AsyncIoOptions::default()
+        });
+        let (first_ours, mut first_theirs) = socket_pair(4096);
+        first_theirs.write_all(b"lead").unwrap();
+        let lead_tag = 20_000;
+        io.recv(first_ours.as_raw_fd(), buf(16), then(lead_tag))
+            .unwrap();
+
+        let send_pairs: Vec<_> = (0..126).map(|_| socket_pair(65536)).collect();
+        for (idx, (ours, _theirs)) in send_pairs.iter().enumerate() {
+            io.send(
+                ours.as_raw_fd(),
+                IoBuf {
+                    filled: 24 * 1024,
+                    bytes: vec![0xBB; 24 * 1024],
+                },
+                then(idx as u64),
+            )
+            .unwrap();
+        }
+
+        let (last_ours, mut last_theirs) = socket_pair(4096);
+        last_theirs.write_all(b"tail").unwrap();
+        let tail_tag = 20_001;
+        io.recv(last_ours.as_raw_fd(), buf(16), then(tail_tag))
+            .unwrap();
+
+        let mut completed = Vec::new();
+        for _ in 0..8 {
+            if io.reap() > 0 {
+                completed.extend(pull_all(&io));
+            }
+            if completed.len() == 2 {
+                break;
+            }
+        }
+        completed.sort_by_key(|(tag, _)| *tag);
+        assert_eq!(
+            completed.len(),
+            2,
+            "both recvs must complete across buffered 64-event halves before any send finishes"
+        );
+        assert_eq!(completed[0].0, lead_tag);
+        assert_eq!(
+            &completed[0].1.done.as_ref().unwrap().buf.bytes[..4],
+            b"lead"
+        );
+        assert_eq!(completed[1].0, tail_tag);
+        assert_eq!(
+            &completed[1].1.done.as_ref().unwrap().buf.bytes[..4],
+            b"tail"
+        );
+        assert_eq!(io.pending(), 126);
+    }
+
     /// A write to a blocking pipe moves at most `PIPE_BUF` per attempt, never toggles the flag, and the reap
     /// returns however full the pipe is.
     #[test]
