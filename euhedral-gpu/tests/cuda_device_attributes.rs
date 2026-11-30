@@ -22,4 +22,10 @@ fn a_card_reports_its_multiprocessors_and_shared_memory_optin() {
     assert!(attributes.multiprocessors >= 1);
     // Every card that opts in at all allows at least the 48 KiB a block gets without opting in.
     assert!(attributes.max_shared_memory_per_block_optin >= 48 * 1024);
+    assert!(attributes.max_threads_per_multiprocessor >= 1);
+    assert_eq!(
+        attributes.max_resident_threads(),
+        u64::from(attributes.multiprocessors)
+            * u64::from(attributes.max_threads_per_multiprocessor)
+    );
 }

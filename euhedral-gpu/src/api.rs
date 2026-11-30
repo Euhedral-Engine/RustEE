@@ -576,6 +576,14 @@ pub trait Kernel: Clone + Send + Sync + fmt::Debug {
 
     /// Identifies the kernel in a shape fingerprint.
     fn id(&self) -> u64;
+
+    /// Static per-thread local memory required by the kernel, in bytes (`CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES`).
+    ///
+    /// Querying this makes no driver call: the backend reads it once when the kernel is looked up.
+    /// Defaults to `0` for backends that do not report local memory usage.
+    fn local_bytes_per_thread(&self) -> u64 {
+        0
+    }
 }
 
 /// Code loaded at run time. Loading is a long call: it blocks (compile, file reads, the driver's load), so it runs in
@@ -592,6 +600,13 @@ pub trait Module: Send + Sync + fmt::Debug + Sized {
 
     /// Loads a prebuilt image (PTX, cubin or fatbin for CUDA).
     fn from_image(gpu: &Arc<Self::Gpu>, image: &[u8]) -> Result<Self, GpuError>;
+
+    /// Byte size of the loaded module image (compiled PTX/cubin or prebuilt image).
+    ///
+    /// Defaults to `0` for backends that do not track image size.
+    fn image_bytes(&self) -> u64 {
+        0
+    }
 
     /// The kernel named `name` (its unmangled symbol), with the driver's default limits: the same as
     /// `kernel_with(name, KernelOptions::default())`.
@@ -785,9 +800,10 @@ pub enum StreamPriority {
     High,
 }
 
-/// The limits of a device that a launch planner sizes work by: how many blocks run at once, and how much shared memory
-/// one block may ask for. A small typed struct rather than a general attribute call: a planner needs these and the
-/// crate reads them once, when the device opens, so the query makes no driver call and cannot fail.
+/// The limits of a device that a launch planner sizes work by: how many blocks and threads can reside on the device at
+/// once, and how much shared memory one block may ask for. A small typed struct rather than a general attribute call: a
+/// planner needs these and the crate reads them once, when the device opens, so the query makes no driver call and
+/// cannot fail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceAttributes {
     /// The number of multiprocessors (`CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT`).
@@ -795,6 +811,16 @@ pub struct DeviceAttributes {
     /// The most dynamic shared memory one block may use once it opts in, in bytes
     /// (`CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN`).
     pub max_shared_memory_per_block_optin: u32,
+    /// The maximum number of resident threads per multiprocessor
+    /// (`CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR`).
+    pub max_threads_per_multiprocessor: u32,
+}
+
+impl DeviceAttributes {
+    /// Maximum threads that can be resident across all multiprocessors at once.
+    pub fn max_resident_threads(&self) -> u64 {
+        u64::from(self.multiprocessors) * u64::from(self.max_threads_per_multiprocessor)
+    }
 }
 
 /// How a stream is set up.

@@ -468,12 +468,14 @@ mod modules {
         let Some(gpu) = gpu() else { return };
         if nvrtc_available() {
             let module = CudaModule::from_source(&gpu, OPS, &CompileOptions::default()).unwrap();
+            assert!(module.image_bytes() > 0);
             let axpb = module.kernel("axpb").unwrap();
             assert_eq!(axpb.name(), "axpb");
             assert_eq!(axpb.parameter_sizes(), Some(&[8, 8, 4, 4, 4][..]));
         }
         if gpu.driver_version() >= 13010 {
             let module = CudaModule::from_image(&gpu, OPS_PTX).unwrap();
+            assert_eq!(module.image_bytes(), OPS_PTX.len() as u64);
             let axpb = module.kernel("axpb").unwrap();
             assert_eq!(axpb.parameter_sizes(), Some(&[8, 8, 4, 4, 4][..]));
             assert_ne!(
@@ -486,6 +488,51 @@ mod modules {
                 "driver older than 13.1: the image half is skipped"
             ));
         }
+    }
+
+    #[test]
+    fn module_and_kernel_report_image_footprint_and_local_memory_bytes() {
+        use euhedral_gpu::Gpu;
+
+        let Some(gpu) = gpu() else { return };
+        if !nvrtc_available() {
+            return;
+        }
+        let attrs = gpu.attributes();
+        assert!(attrs.max_threads_per_multiprocessor > 0);
+        assert!(attrs.max_resident_threads() > 0);
+        assert_eq!(
+            attrs.max_resident_threads(),
+            u64::from(attrs.multiprocessors) * u64::from(attrs.max_threads_per_multiprocessor)
+        );
+
+        let src = r#"
+            extern "C" __global__ void no_local(float* out) {
+                out[threadIdx.x] = 1.0f;
+            }
+            extern "C" __global__ void spill_local(float* out, int idx) {
+                float buf[64];
+                for (int i = 0; i < 64; ++i) {
+                    buf[i] = (float)(i + idx);
+                }
+                buf[idx & 63] = out[threadIdx.x];
+                float acc = 0.0f;
+                for (int i = 0; i < 64; ++i) {
+                    acc += buf[(i + idx) & 63];
+                }
+                out[threadIdx.x] = acc;
+            }
+        "#;
+        let module = CudaModule::from_source(&gpu, src, &CompileOptions::default()).unwrap();
+        assert!(module.image_bytes() > 0);
+        let simple = module.kernel("no_local").unwrap();
+        let spilling = module.kernel("spill_local").unwrap();
+        assert_eq!(simple.local_bytes_per_thread(), 0);
+        assert!(
+            spilling.local_bytes_per_thread() > 0,
+            "expected dynamically indexed local array to report positive local_bytes_per_thread, got {}",
+            spilling.local_bytes_per_thread()
+        );
     }
 
     use euhedral_gpu::Kernel;

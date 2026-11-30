@@ -64,6 +64,13 @@ pub const FAKE_GREATEST_PRIORITY: i32 = -1;
 pub type FakeKernelFn =
     Arc<dyn Fn(&mut FakeMemory, &Launch, &Args) -> Result<(), FakeFault> + Send + Sync>;
 
+/// A registered fake kernel and its static per-thread local memory footprint.
+#[derive(Clone)]
+pub(crate) struct FakeKernelDef {
+    pub(crate) f: FakeKernelFn,
+    pub(crate) local_bytes_per_thread: u64,
+}
+
 /// How a fake kernel fails.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FakeFault {
@@ -472,6 +479,7 @@ impl Drop for FakeContextHold {
 pub const DEFAULT_ATTRIBUTES: DeviceAttributes = DeviceAttributes {
     multiprocessors: 8,
     max_shared_memory_per_block_optin: MAX_DYNAMIC_SHARED_BYTES,
+    max_threads_per_multiprocessor: 1536,
 };
 
 /// The fake device.
@@ -480,7 +488,7 @@ pub struct FakeGpu {
     context: FakeContext,
     pub(crate) state: Mutex<State>,
     pub(crate) poison: Poison,
-    kernels: Mutex<HashMap<String, FakeKernelFn>>,
+    kernels: Mutex<HashMap<String, FakeKernelDef>>,
     attributes: Mutex<DeviceAttributes>,
     /// A test hook: how the next recording fails (0: it does not; 1: after its work ran; 2: before the body ran).
     fail_recording: std::sync::atomic::AtomicU8,
@@ -551,16 +559,32 @@ impl FakeGpu {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Registers the kernel `name`.
+    /// Registers the kernel `name` with `0` bytes of static local memory per thread.
     pub fn define(
         &self,
         name: &str,
         f: impl Fn(&mut FakeMemory, &Launch, &Args) -> Result<(), FakeFault> + Send + Sync + 'static,
     ) {
+        self.define_with_local_bytes(name, 0, f);
+    }
+
+    /// Registers the kernel `name` reporting `local_bytes_per_thread` bytes of static local memory per thread.
+    pub fn define_with_local_bytes(
+        &self,
+        name: &str,
+        local_bytes_per_thread: u64,
+        f: impl Fn(&mut FakeMemory, &Launch, &Args) -> Result<(), FakeFault> + Send + Sync + 'static,
+    ) {
         self.kernels
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(name.to_owned(), Arc::new(f));
+            .insert(
+                name.to_owned(),
+                FakeKernelDef {
+                    f: Arc::new(f),
+                    local_bytes_per_thread,
+                },
+            );
     }
 
     /// A new id for a span edge.
@@ -575,7 +599,7 @@ impl FakeGpu {
         self.lock().stamps.get(&id).copied()
     }
 
-    pub(crate) fn kernel_fn(&self, name: &str) -> Option<FakeKernelFn> {
+    pub(crate) fn kernel_def(&self, name: &str) -> Option<FakeKernelDef> {
         self.kernels
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
