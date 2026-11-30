@@ -19,7 +19,7 @@ from there. Like the rest of the control plane it owns no thread and nothing in 
 | Item | What it is |
 |---|---|
 | [`AsyncIo`](src/lib.rs) | A `LatticeSource` of continuations behind file and socket operations, with `AsyncIoOptions` and `IoBackend`. |
-| `IoBuf`, `IoDone`, `IoThen`, `IoMemory`, `IoDoneOwned`, `OpenSpec` (`Create`) | The buffer, the result, the continuation and the owned-memory contract of an operation. |
+| `IoBuf`, `IoDone`, `IoThen`, `IoMemory`, `IoDoneOwned`, `Refused`, `OpenSpec` (`Create`) | The buffer, the result, the continuation, the refusal error (handing the continuation and buffer back), and the owned-memory contract of an operation. |
 | `RawFile`, `RawSock`, `OwnedFile`, `OwnedSock` | The handle aliases of the platform. |
 | `Continuation` | What turns a completed operation's result into the next frame. |
 | [`uring`](src/uring.rs) | The io_uring engine, on Linux and Android. |
@@ -35,7 +35,11 @@ channels, `Condvar`, blocking `std::fs` or `std::net` calls.
 `AsyncIo` does file and socket I/O that holds no worker: `read`, `write`, `send`, `recv`, `accept`,
 `open_path` (and `open_file` with raw flags on Linux), `rename`, `file_len`, `send_to` and `connect` each
 return at once, and the operation's `IoDone` (its buffer back, and the bytes moved or the error)
-reaches the `IoThen` continuation, which builds the frame the source emits. Handles are the
+reaches the `IoThen` continuation, which builds the frame the source emits. If a submission is refused
+before anything starts (invalid arguments, a completed source, too many submitting threads, or an
+unusable Windows handle), it returns `Err(Refused { error, then, buf })` with the continuation (and any
+buffer) intact and uncalled; `From<Refused<T, B>> for io::Error` lets callers that only want the error
+propagate it with `?`. Handles are the
 platform's: descriptors on Linux and Android, `HANDLE`s and `SOCKET`s on Windows (the aliases
 `RawFile`, `RawSock`, `OwnedFile` and `OwnedSock`). A read is cut into pieces, one
 after another, each piece's completion submitting the next. The caller sets the size (see
@@ -100,7 +104,8 @@ is exclusively the operation's from submission until `then` gets the value back 
 `IoDoneOwned { buf, result, filled }` (`Vec<u8>` implements it). The result is a `read`'s: `Ok(n)` with
 `n` the region's length or less where the file ended, `UnexpectedEof` for a read that finds no bytes,
 and `filled` is the bytes that arrived (`n`; after a Windows warning status, the bytes moved anyway).
-The memory comes back whether the read succeeded or failed, and `then` always runs. The one case where
+The memory comes back whether the read succeeded or failed, and `then` always runs once submitted (on a
+refused submission, nothing starts and both `buf` and `then` come back uncalled in `Refused`). The one case where
 `buf` is `None` is a ring that broke while the kernel may still have been writing the region: the value
 is leaked (never dropped) and `result` is the ring's failure. The region is cut into pieces
 internally, each landing at its own offset. `read` stays as it was, for a `Vec`-backed `IoBuf`.
@@ -207,9 +212,8 @@ handle's value to the next handle made. Sockets and files the engine makes itsel
 `open_path`) need nothing. For a socket or file you made, call `io.forget_socket(raw)` or `io.forget_file(raw)` before
 you close it, with nothing in flight on it (both do nothing elsewhere). A handle forgotten while it is still open is
 refused by the system at its next join and no longer taken for ours: every later operation on it is taken, as
-any operation is, and ends in its completion with `InvalidInput` ("belongs to another completion port"); none
-hangs and no call refuses it. The same holds for a handle of another port, for a file a ring serves used by a thread
-with no ring, and for a handle the engine cannot hold: submit returns an error only for an operation it cannot take. A handle one `AsyncIo` made and a different
+any operation is, and ends in its completion with `InvalidInput` ("belongs to another completion port"); none hangs and no call refuses it. The same holds for a handle of another port, for a file a ring serves used by a thread
+with no ring, and for a handle the engine cannot hold: submit returns `Err(Refused { error, then, buf })` only for an operation it cannot take. A handle one `AsyncIo` made and a different
 `AsyncIo` uses counts as caller-made for that other one: forget it there before closing it.
 
 ### Time limits and cancel

@@ -20,9 +20,19 @@ region read with `read_into` is cut internally too, each piece landing at its ow
 **IoMemory** ([`IoMemory`](src/lib.rs)): an `unsafe` trait for memory the caller owns, that
 `AsyncIo::read_into` reads into. The implementor promises that the region is initialized, stays put when the
 value moves, and is exclusively the operation's from submission until the continuation gets the value back
-in an `IoDoneOwned`. The memory comes back whether the read succeeded or failed. The one exception is a ring
+in an `IoDoneOwned`. The memory comes back whether the read succeeded or failed (or uncalled in `Refused`
+if the submission was refused before starting). The one exception is a ring
 that broke while the kernel may still have been writing the region: the value is leaked and the result is
 the ring's failure.
+
+**Refused** ([`Refused`](src/lib.rs)): the error returned when an `AsyncIo` submission is refused before
+anything starts (early argument validation, a completed source, or an engine refusal such as a path with a
+NUL byte, too many submitting threads, a non-overlapped Windows handle, or a full slab). Carries `error`
+(`io::Error`), the uncalled continuation `then`, and `buf` (the submitted `IoBuf` or `IoMemory`, or `()` for
+operations without a buffer). Implements `From<Refused<T, B>> for io::Error` so `?` works at call sites that
+only need the error. Internally, engines return `SubmitRefused { error, buf, then }` and `Then` stores typed
+continuations (`Io`, `Sock`, `File`, `Unit`, `Len`, `Owned`) so every refusal recovers the caller's exact
+values without dropping them.
 
 **ring** ([`uring`](src/uring.rs), [`win`](src/win/mod.rs)): an io_uring (or Windows IoRing) submission and
 completion queue pair. Each submitting thread has its own, so submitting never contends; an operation

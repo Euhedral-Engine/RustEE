@@ -37,8 +37,8 @@ use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Sin
 
 use super::uring::{c_path, open_flags, socket_address};
 use super::{
-    AsyncIoOptions, Buf, Cancelled, Engine, IoBackend, LimitPassed, MAX_PIECE, OpId, Request, Then,
-    conclude as conclude_io,
+    AsyncIoOptions, Buf, Cancelled, Engine, IoBackend, LimitPassed, MAX_PIECE, OpId, Request,
+    SubmitRefused, Then, conclude as conclude_io,
 };
 
 /// Slots per chunk of the queue of messages.
@@ -1834,8 +1834,11 @@ impl Engine for Positional {
         then: Then,
         limit: Option<Duration>,
         taken: &Cell<bool>,
-    ) -> io::Result<OpId> {
-        let kind = kind(request)?;
+    ) -> Result<OpId, SubmitRefused> {
+        let kind = match kind(request) {
+            Ok(kind) => kind,
+            Err(error) => return Err(SubmitRefused { error, buf, then }),
+        };
         let token = self.next.fetch_add(1, Ordering::Relaxed);
         self.send(Message::Submit(Box::new(Op {
             token,

@@ -386,18 +386,18 @@ impl Conn {
             .take()
             .unwrap_or_else(|| vec![0; self.shared.config.read_chunk.max(1)]);
         let conn = self.clone();
-        let started = match ctx.io.upgrade() {
-            Some(io) => io.recv_with(
+        let started = ctx.io.upgrade().and_then(|io| {
+            io.recv_with(
                 raw_stream(stream),
                 IoBuf { bytes, filled: 0 },
                 OpOptions { limit },
                 Box::new(move |done| Post::new(conn, Event::Recv(done))),
-            ),
-            None => Err(Error::from(ErrorKind::NotConnected)),
-        };
+            )
+            .ok()
+        });
         match started {
-            Ok(id) => st.recv = Some(id),
-            Err(_) => self.close_now(st),
+            Some(id) => st.recv = Some(id),
+            None => self.close_now(st),
         }
     }
 
@@ -434,18 +434,18 @@ impl Conn {
         };
         let filled = bytes.len();
         let conn = self.clone();
-        let started = match ctx.io.upgrade() {
-            Some(io) => io.send_with(
+        let started = ctx.io.upgrade().and_then(|io| {
+            io.send_with(
                 raw_stream(stream),
                 IoBuf { bytes, filled },
                 OpOptions { limit },
                 Box::new(move |done| Post::new(conn, Event::Sent(done))),
-            ),
-            None => Err(Error::from(ErrorKind::NotConnected)),
-        };
+            )
+            .ok()
+        });
         match started {
-            Ok(id) => st.send = Some(id),
-            Err(_) => self.close_now(st),
+            Some(id) => st.send = Some(id),
+            None => self.close_now(st),
         }
     }
 

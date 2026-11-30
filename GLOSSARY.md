@@ -226,10 +226,10 @@ A lane is a `LaneSource`, and the source owns the lane's submitter.
   any entries still pending ahead of it stay until polled by hand or canceled when the last reference drops
   (leaking unreached markers and unarrived retirement cells). Registering after `complete()` is a bug
   (panics in debug builds).
-- **`AsyncIo`.** A submission returns at once. It returns `Err` only when nothing was submitted, and the
-  continuation is then dropped without running. Otherwise the continuation runs exactly once, with the
-  buffer back, whether the operation succeeded or failed. Dropping an `AsyncIo` with operations in flight
-  leaks their buffers.
+- **`AsyncIo`.** A submission returns at once. It returns `Err(Refused { error, then, buf })` only when
+  nothing was submitted, handing the continuation (and buffer, if any) back uncalled without dropping it.
+  Otherwise the continuation runs exactly once, with the buffer back, whether the operation succeeded or
+  failed. Dropping an `AsyncIo` with operations in flight leaks their buffers.
 - **`Sequencer`.** `offer` an entry in the order it must conclude, execute in any order, and have the
   thread that finishes an entry call `drain`. Abandon an entry that dies, or the order waits for it (a
   `Slot` abandons on drop).
