@@ -9,7 +9,7 @@ use euhedral_core::frames::Frame;
 
 use super::positional::Positional;
 use super::uring::Uring;
-use super::{AsyncIo, AsyncIoOptions, Buf, Engine, IoBackend, OpId, Request, Then};
+use super::{AsyncIo, AsyncIoOptions, Buf, Engine, IoBackend, OpId, Request, SubmitRefused, Then};
 
 /// The engine of an [`AsyncIo`].
 pub(crate) enum Platform {
@@ -52,7 +52,7 @@ impl Engine for Platform {
         then: Then,
         limit: Option<Duration>,
         taken: &Cell<bool>,
-    ) -> io::Result<OpId> {
+    ) -> Result<OpId, SubmitRefused> {
         match self {
             Self::Uring(engine) => engine.submit(request, buf, then, limit, taken),
             Self::Positional(engine) => engine.submit(request, buf, then, limit, taken),

@@ -274,14 +274,14 @@ fn fetch(io: &Arc<AsyncIo>, sink: &Arc<QueueIngestSink>, to: SocketAddr) {
   (`recv_with`, `send_with`, `connect_with` limits); when none is left before an operation starts, the call ends
   without issuing it. The error names the stage: `NetError::TimedOut(CallStage)`, with `Connect`, `Send`,
   `ReceiveHead` or `ReceiveBody`. The crate has no timer of its own.
-- **Errors.** `Connect(io::Error)` (refused, unreachable, no socket), `TimedOut(stage)`, `Io { stage, error }` (a reset,
-  a broken pipe), `PeerClosed(stage)` (the peer closed before a whole response), `Malformed(ParseError)`,
+- **Errors.** `Connect(io::Error)` (refused, unreachable, no socket, or `AsyncIo` refused to start the connect),
+  `TimedOut(stage)`, `Io { stage, error }` (a reset, a broken pipe, or `AsyncIo` refused to start a send or
+  receive), `PeerClosed(stage)` (the peer closed before a whole response), `Malformed(ParseError)`,
   `Unsupported(ParseError)` (a response that needs `Content-Length` and has none, or has `Transfer-Encoding`:
   read-to-close and chunked bodies are refused, as the parser refuses them), `OverLimit(ParseError)` (status line,
   header bytes, header count or body over the `Limits` in the config), `UnexpectedInterim(status)`,
-  `Write(WriteError)` (the request cannot be written; nothing was sent) and `Abandoned(stage)` (the engine refused to
-  start an operation, was dropped with one in flight, or the call's frame was discarded; the engine drops the
-  continuation before it returns its error, so the real error is not available).
+  `Write(WriteError)` (the request cannot be written; nothing was sent) and `Abandoned(stage)` (the `AsyncIo` was
+  already gone or dropped with an operation in flight, or the call's frame was discarded).
   A peer that answers early and closes while the request is still being sent is reported as the send's error
   (`Io` in `Send`), and its response is lost. `NetError` and `CallStage` are not `#[non_exhaustive]`, as the
   crate's other public enums (`ParseError`, `WriteError`) are not; a `time_limit` too long to add to the clock

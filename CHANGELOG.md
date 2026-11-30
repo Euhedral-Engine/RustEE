@@ -3,6 +3,27 @@
 Changes to the lattice's execution model, newest first. Each entry says what changed, why, how to use it, its exact
 semantics and the tests that pin it.
 
+## Return the continuation and buffer on refused `AsyncIo` submissions (`euhedral-io`, `euhedral-net`) (2026-11-30)
+
+**What.** Added `euhedral_io::Refused<T, B = ()>` (`{ error: io::Error, then: T, buf: B }`) and updated every `AsyncIo` submission method (`read`, `read_with`, `read_into`, `read_into_with`, `write`, `send`, `send_with`, `recv`, `recv_with`, `send_to`, `accept`, `accept_with`, `connect`, `connect_with`, `open_path`, `open_file`, `rename`, `file_len`) and `Engine::submit` (across `Uring`, `Positional`, and Windows `Engine`) to hand the caller's continuation (and buffer, when one was passed) back uncalled on refusal instead of dropping them. Updated `euhedral-net`'s HTTP client (`Call::start`, `Call::send`, `Call::receive`) to recover the call from the returned continuation and deliver the real `io::Error` (`NetError::Connect` or `NetError::Io`) instead of dropping the call into `NetError::Abandoned`.
+
+**Why.** Previously, any refused `AsyncIo` submission dropped the continuation (and buffer) before returning `Err(io::Error)`. Callers whose continuation owned the operation's state—such as `euhedral-net`'s client `Call`, which moves itself into the continuation closure—lost ownership on refusal, forcing their `Drop` implementation to report a generic `Abandoned` error without access to the real `io::Error` and dropping caller-owned buffers (`IoBuf` / `IoMemory`).
+
+**How to use.**
+- Callers that need their continuation (or buffer) back on refusal match on `Err(refused)` and read `refused.error`, `refused.then`, and `refused.buf` (or call `refused.into_parts()`). For example, a continuation-owned state machine can invoke `(refused.then)(Err(refused.error))` or `(refused.then)(IoDone { buf: refused.buf, result: Err(refused.error) })` with the exact error.
+- Callers that only want the `io::Error` continue to use `?` in functions returning `io::Result<_>` via `From<Refused<T, B>> for io::Error`, or call `refused.into_error()`.
+
+**Semantics.**
+- `Refused<T, B = ()>` implements `Debug` (unconditionally over `T` and `B`), `Display`, `std::error::Error` (with `source()` returning `Some(&self.error)`), and `From<Refused<T, B>> for io::Error`, and exposes `error()`, `into_error()`, and `into_parts()`.
+- Buffer-taking submissions return `Result<_, Refused<IoThen, IoBuf>>`; `read_into` and `read_into_with` return `Result<(), Refused<Continuation<IoDoneOwned<B>>, B>>`; operations without a buffer return `Result<_, Refused<Continuation<_>>>` (with default `B = ()`).
+- Every refusal path—early argument validation, a completed `AsyncIo`, Linux `Uring::submit` (`kind` / `ring`), Linux `Positional::submit` (`kind`), and Windows `Engine::submit` (`check_handle`, `accept_socket`, `bind_any`, `OpenAt`, and full slab `begin`)—returns `then` and `buf` intact without calling or dropping them, closes any freshly created Windows accept socket on slab exhaustion, and leaves `pending()` and `unreaped` at `0`.
+- Internal `Then` now stores typed continuations (`Io`, `Sock`, `File`, `Unit`, `Len`, `Owned`) directly instead of double-boxing non-buffer continuations through a wrapper closure.
+- In `euhedral-net`, a refused `connect_with` ends the call with `NetError::Connect(error)`, and a refused `send_with` or `recv_with` ends the call with `NetError::Io { stage, error }`. `NetError::Abandoned` now applies only when the `AsyncIo` is gone or dropped with an operation in flight, or when the lattice discards the step frame.
+
+**Tests.**
+- `euhedral-io` (`lib.rs`, `tests`): `refused_error_conversions_and_formatting_preserve_error`, `fake_engine_refusal_hands_back_continuation_and_buffer_without_dropping`, `completed_async_io_refuses_every_submission_and_returns_continuation_and_buffer`, `validation_refusals_return_continuation_and_buffer_without_dropping`, `engine_refusals_on_uring_and_positional_return_continuation_without_dropping`, `question_mark_converts_refused_into_io_error`; `uring.rs`: updated `a_refused_operation_whose_continuation_panics_on_drop_leaves_the_counts` and `a_refused_operation_whose_continuation_submits_as_it_drops_leaves_the_right_counts`; `win::tests`: `refused_submissions_hand_back_continuation_and_buffer_without_dropping` and `slab_full_refusal_hands_back_continuation_and_closes_accept_socket`.
+- `euhedral-net` (`client.rs`, `tests`): `refused_connect_delivers_real_io_error_instead_of_abandoned`, `refused_send_and_receive_deliver_real_io_error_instead_of_abandoned`, `gone_io_still_delivers_abandoned`; `tests/client.rs`: `an_operation_the_engine_refuses_delivers_the_real_io_error`.
+
 ## Reusable hot-path `collections` and linear-time queue `fill` (`euhedral-data-structures`) (2026-11-30)
 
 **What.** Added `euhedral_data_structures::collections` with three reusable, single-owner, zero-steady-state-allocation structures—`IndexedHeap<K>`, `Slab<T>` paired with intrusive doubly-linked `ListHead` / `ListLink` / `SlotStore`, and `IndexPool`—along with a module README and crate README doctests. Replaced per-chunk `Vec::drain(..count)` in `Core::sp_fill` and `Core::mp_fill` (`euhedral-data-structures/src/queues/core.rs`) with a forward-cursor prefix drain guard (`VecPrefixDrain`) that shifts any unconsumed suffix at most once on return or unwind. Added a Miri shard in `scripts/ci/miri-shards.json` covering `collections::` and the `sp_fill`/`mp_fill`/`VecPrefixDrain` unit tests.

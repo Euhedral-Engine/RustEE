@@ -2,7 +2,7 @@
 //!
 //! # Shape: step frames, no source
 //!
-//! A call is a chain of frames. Its state, a [`Call`], is passed by ownership: the continuation of an `AsyncIo`
+//! A call is a chain of frames. Its state, a `Call`, is passed by ownership: the continuation of an `AsyncIo`
 //! operation moves the call into the step frame it returns, the step frame's `execute` takes it out, handles what
 //! the operation brought and starts the next operation with the call moved into that operation's continuation. At
 //! any time exactly one place owns the call (the operation in flight, or the frame about to run), so the state is
@@ -19,9 +19,11 @@
 //! # Ends
 //!
 //! The continuation `then` of [`request`] runs exactly once, on whichever path ends the call, and the frame it
-//! returns is offered to the sink. If the operation's continuation or the step frame is dropped without having run
-//! (the engine refused to start the operation, or was dropped, or the lattice discarded the frame), the call's
-//! drop runs `then` with [`NetError::Abandoned`]. The socket is closed before `then` runs.
+//! returns is offered to the sink. A stage whose submission `AsyncIo` refuses gets the continuation back with the
+//! error and ends the call with the real `io::Error` ([`NetError::Connect`] for connect, [`NetError::Io`] for send
+//! or receive). If the operation's continuation or the step frame is dropped without having run (the `AsyncIo` was
+//! dropped with the operation in flight, or the lattice discarded the frame), the call's drop runs `then` with
+//! [`NetError::Abandoned`]. The socket is closed before `then` runs.
 
 use std::error::Error;
 use std::fmt::{self, Formatter};
@@ -88,9 +90,8 @@ pub enum NetError {
     UnexpectedInterim(u16),
     /// The request cannot be written (the writer's error is kept); nothing was sent.
     Write(WriteError),
-    /// The call was dropped without having ended: the `AsyncIo` refused to start an operation (it is complete;
-    /// the engine drops the continuation, and the call with it, before it returns its error, so the real error
-    /// is not available), or was dropped with the operation in flight, or the lattice discarded the call's frame.
+    /// The call was dropped without having ended: the `AsyncIo` was already gone or was dropped with
+    /// an operation in flight, or the lattice discarded the call's frame.
     Abandoned(CallStage),
 }
 
@@ -229,13 +230,15 @@ impl Call {
         };
         let raw = raw_of(socket);
         self.stage = CallStage::Connect;
-        // A refused start drops the continuation, and with it the call, which reports `Abandoned`.
-        let _ = io.connect_with(
+        if let Err(refused) = io.connect_with(
             raw,
             to,
             OpOptions { limit },
             Box::new(move |result| Step::frame(self, Event::Connected(result))),
-        );
+        ) {
+            let mut step = (refused.then)(Err(refused.error));
+            let _ = step.execute();
+        }
     }
 
     fn on_connected(self: Box<Call>, result: io::Result<()>) {
@@ -262,12 +265,18 @@ impl Call {
         let bytes = take(&mut self.out);
         let filled = bytes.len();
         self.stage = CallStage::Send;
-        let _ = io.send_with(
+        if let Err(refused) = io.send_with(
             raw,
             IoBuf { bytes, filled },
             OpOptions { limit },
             Box::new(move |done| Step::frame(self, Event::Sent(done))),
-        );
+        ) {
+            let mut step = (refused.then)(IoDone {
+                buf: refused.buf,
+                result: Err(refused.error),
+            });
+            let _ = step.execute();
+        }
     }
 
     fn on_sent(self: Box<Call>, done: IoDone) {
@@ -295,12 +304,18 @@ impl Call {
         let raw = raw_of(socket);
         let bytes = take(&mut self.spare);
         self.stage = stage;
-        let _ = io.recv_with(
+        if let Err(refused) = io.recv_with(
             raw,
             IoBuf { bytes, filled: 0 },
             OpOptions { limit },
             Box::new(move |done| Step::frame(self, Event::Received(done))),
-        );
+        ) {
+            let mut step = (refused.then)(IoDone {
+                buf: refused.buf,
+                result: Err(refused.error),
+            });
+            let _ = step.execute();
+        }
     }
 
     fn on_received(mut self: Box<Call>, done: IoDone) {
@@ -464,4 +479,201 @@ pub fn request(
         then: Some(then),
     });
     call.start();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::any::Any;
+    use std::io::ErrorKind;
+    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Weak};
+
+    use euhedral_core::frames::{Failure, Frame, FrameHeader};
+    use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
+    use euhedral_core::ingest::{IngestSink, QueueIngestSink};
+    use euhedral_io::AsyncIo;
+
+    use super::{Call, CallStage, ClientConfig, NetError, request};
+    use crate::message::{Method, Request, Response};
+    use crate::parse::{Limits, ResponseParser};
+
+    struct Attached;
+
+    impl LatticeTerminal for Attached {
+        fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
+    }
+
+    impl LatticeReceiver for Attached {
+        fn push(&self, _frame: Box<dyn Frame>) {}
+        fn on_complete(&self) {}
+        fn on_error(&self, _error: Failure) {}
+    }
+
+    fn attached_sink() -> Arc<QueueIngestSink> {
+        let sink = Arc::new(QueueIngestSink::new());
+        sink.delegate().add_downstream(Arc::new(Attached));
+        sink
+    }
+
+    struct OutcomeFrame {
+        header: FrameHeader,
+        outcome: Option<Result<Response, NetError>>,
+    }
+
+    impl Frame for OutcomeFrame {
+        fn header(&self) -> &FrameHeader {
+            &self.header
+        }
+
+        fn header_mut(&mut self) -> &mut FrameHeader {
+            &mut self.header
+        }
+    }
+
+    fn loopback() -> SocketAddr {
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9))
+    }
+
+    fn pull_outcome(sink: &QueueIngestSink) -> Result<Response, NetError> {
+        let mut frames = Vec::new();
+        sink.delegate()
+            .pull(&mut |frame| frames.push(frame), &mut |_| false, 8);
+        assert_eq!(frames.len(), 1, "expected exactly one outcome frame");
+        let mut frame = *(frames.remove(0) as Box<dyn Any>)
+            .downcast::<OutcomeFrame>()
+            .expect("OutcomeFrame");
+        frame.outcome.take().expect("outcome populated")
+    }
+
+    fn test_call(
+        io: Weak<AsyncIo>,
+        live_io: &AsyncIo,
+        sink: &Arc<QueueIngestSink>,
+        calls: &Arc<AtomicUsize>,
+    ) -> Box<Call> {
+        let socket = live_io.socket_for(loopback()).unwrap();
+        let calls = calls.clone();
+        Box::new(Call {
+            io,
+            sink: sink.clone(),
+            socket: Some(socket),
+            to: loopback(),
+            deadline: None,
+            parser: ResponseParser::new(Limits::default()),
+            out: b"GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n".to_vec(),
+            spare: vec![0; 64],
+            interim: 0,
+            stage: CallStage::Connect,
+            then: Some(Box::new(move |outcome| {
+                calls.fetch_add(1, Ordering::AcqRel);
+                Box::new(OutcomeFrame {
+                    header: FrameHeader::new(1),
+                    outcome: Some(outcome),
+                })
+            })),
+        })
+    }
+
+    #[test]
+    fn refused_connect_delivers_real_io_error_instead_of_abandoned() {
+        let io = AsyncIo::open().unwrap();
+        io.complete();
+        let sink = attached_sink();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let req = Request::new(Method::Get, "/").header("Host", "t");
+        request(
+            &io,
+            &sink,
+            loopback(),
+            &req,
+            ClientConfig::default(),
+            Box::new(move |outcome| {
+                counted.fetch_add(1, Ordering::AcqRel);
+                Box::new(OutcomeFrame {
+                    header: FrameHeader::new(1),
+                    outcome: Some(outcome),
+                })
+            }),
+        );
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        let err = pull_outcome(&sink).unwrap_err();
+        match err {
+            NetError::Connect(e) => {
+                assert_eq!(e.kind(), ErrorKind::Other);
+                assert!(e.to_string().contains("complete"), "{e}");
+            }
+            other => panic!("expected NetError::Connect, got {other}"),
+        }
+        assert_eq!(io.pending(), 0);
+    }
+
+    #[test]
+    fn refused_send_and_receive_deliver_real_io_error_instead_of_abandoned() {
+        let io = AsyncIo::open().unwrap();
+        let sink = attached_sink();
+        io.complete();
+
+        // Refused `send_with` delivers `NetError::Io { stage: Send, error }`.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let call = test_call(Arc::downgrade(&io), &io, &sink, &calls);
+        call.send();
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        match pull_outcome(&sink).unwrap_err() {
+            NetError::Io { stage, error } => {
+                assert_eq!(stage, CallStage::Send);
+                assert_eq!(error.kind(), ErrorKind::Other);
+                assert!(error.to_string().contains("complete"), "{error}");
+            }
+            other => panic!("expected NetError::Io(Send), got {other}"),
+        }
+
+        // Refused `recv_with` while reading head delivers `NetError::Io { stage: ReceiveHead, error }`.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let call = test_call(Arc::downgrade(&io), &io, &sink, &calls);
+        call.receive();
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        match pull_outcome(&sink).unwrap_err() {
+            NetError::Io { stage, error } => {
+                assert_eq!(stage, CallStage::ReceiveHead);
+                assert_eq!(error.kind(), ErrorKind::Other);
+                assert!(error.to_string().contains("complete"), "{error}");
+            }
+            other => panic!("expected NetError::Io(ReceiveHead), got {other}"),
+        }
+
+        // Refused `recv_with` while reading body delivers `NetError::Io { stage: ReceiveBody, error }`.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut call = test_call(Arc::downgrade(&io), &io, &sink, &calls);
+        call.parser
+            .feed(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n")
+            .unwrap();
+        call.receive();
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        match pull_outcome(&sink).unwrap_err() {
+            NetError::Io { stage, error } => {
+                assert_eq!(stage, CallStage::ReceiveBody);
+                assert_eq!(error.kind(), ErrorKind::Other);
+                assert!(error.to_string().contains("complete"), "{error}");
+            }
+            other => panic!("expected NetError::Io(ReceiveBody), got {other}"),
+        }
+
+        assert_eq!(io.pending(), 0);
+    }
+
+    #[test]
+    fn gone_io_still_delivers_abandoned() {
+        let io = AsyncIo::open().unwrap();
+        let sink = attached_sink();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let call = test_call(Weak::new(), &io, &sink, &calls);
+        call.start();
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        assert!(matches!(
+            pull_outcome(&sink).unwrap_err(),
+            NetError::Abandoned(CallStage::Connect)
+        ));
+    }
 }

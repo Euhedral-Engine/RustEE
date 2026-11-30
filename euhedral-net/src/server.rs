@@ -4,7 +4,7 @@
 //! The server owns no thread and no timer, and nothing in it waits. Sockets go through `AsyncIo` (whose
 //! operations carry the time limits and can be cancelled); the handler's frames run as frames offered to a
 //! `QueueIngestSink`. The listener and every connection are each a source of the lattice with an inbox (see
-//! [`station`](crate::station)): the listener is attached by [`serve`], a connection when it is accepted, and a
+//! `station`): the listener is attached by [`serve`], a connection when it is accepted, and a
 //! connection is detached when it ends. The listener's own state (the pending accept, the registry of
 //! connections, the stop) is plain state that only the listener's key frame touches, and a connection's state is
 //! the same for its key frame, so different connections are served at once and nothing waits on a cell.
@@ -401,17 +401,17 @@ impl Shared {
             return;
         };
         let shared = self.clone();
-        let started = match ctx.io.upgrade() {
-            Some(io) => io.accept_with(
+        let started = ctx.io.upgrade().and_then(|io| {
+            io.accept_with(
                 raw_listener(listener),
                 OpOptions::default(),
                 Box::new(move |result| Post::new(shared, ListenerEvent::Accepted(result))),
-            ),
-            None => Err(io::Error::from(io::ErrorKind::NotConnected)),
-        };
+            )
+            .ok()
+        });
         match started {
-            Ok(id) => ls.accepting = Some(id),
-            Err(_) => self.accept_failed(ls),
+            Some(id) => ls.accepting = Some(id),
+            None => self.accept_failed(ls),
         }
     }
 

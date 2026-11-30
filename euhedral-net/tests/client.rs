@@ -650,16 +650,19 @@ fn calls_in_flight_together_complete_independently() {
 }
 
 #[test]
-fn an_operation_the_engine_refuses_ends_the_call_as_abandoned() {
+fn an_operation_the_engine_refuses_delivers_the_real_io_error() {
     let mut f = Fixture::new();
     let peer = Peer::new();
     peer.listener.set_nonblocking(true).unwrap();
-    // A completed `AsyncIo` starts nothing: the continuation is dropped, and the call with it.
+    // A completed `AsyncIo` refuses the start and hands the continuation back with the real error.
     f.io.complete();
     let error = outcome(&f.get(peer.addr(), config())).unwrap_err();
-    assert!(
-        matches!(error, NetError::Abandoned(CallStage::Connect)),
-        "{error}"
-    );
+    match error {
+        NetError::Connect(e) => {
+            assert_eq!(e.kind(), ErrorKind::Other);
+            assert!(e.to_string().contains("complete"), "{e}");
+        }
+        other => panic!("expected NetError::Connect with the real io::Error, got {other}"),
+    }
     f.finish();
 }

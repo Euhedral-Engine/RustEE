@@ -233,7 +233,9 @@ fn owned_buffer_returned_on_error_on(open: fn() -> Arc<AsyncIo>) {
         Vec::new(),
         Box::new(|_| unreachable!("nothing was started")),
     );
-    assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    let refused = refused.unwrap_err();
+    assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+    assert!(refused.buf.is_empty());
     assert_eq!(io.pending(), 0);
 }
 

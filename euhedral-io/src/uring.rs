@@ -23,7 +23,7 @@ use io_uring::{IoUring, Submitter, opcode, squeue, types};
 
 use super::{
     AsyncIo, Buf, Cancelled, Create, Engine, IoBackend, LimitPassed, MAX_PIECE, OpId, OpenSpec,
-    Request, Then, conclude as conclude_io, note_stray,
+    Request, SubmitRefused, Then, conclude as conclude_io, note_stray,
 };
 
 /// Entries of each ring's submission queue (its completion queue has twice as many).
@@ -988,9 +988,15 @@ impl Engine for Uring {
         then: Then,
         limit: Option<Duration>,
         taken: &Cell<bool>,
-    ) -> io::Result<OpId> {
-        let kind = Self::kind(request)?;
-        let ring = self.ring()?;
+    ) -> Result<OpId, SubmitRefused> {
+        let kind = match Self::kind(request) {
+            Ok(kind) => kind,
+            Err(error) => return Err(SubmitRefused { error, buf, then }),
+        };
+        let ring = match self.ring() {
+            Ok(ring) => ring,
+            Err(error) => return Err(SubmitRefused { error, buf, then }),
+        };
         let user_data = {
             let mut ops = lock!(&ring.ops);
             let user_data = ops.insert(Op {
@@ -3694,11 +3700,12 @@ mod tests {
         let (ours, _theirs) = socket_pair(4096);
         for bad in [0, MAX_PIECE + 1] {
             let options = ReadOptions { piece: Some(bad) };
-            let error = io
+            let refused = io
                 .read_with(ours.as_raw_fd(), 0, buf(8), options, then(1))
                 .unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-            let said = error.to_string();
+            assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(refused.buf.bytes.len(), 8);
+            let said = refused.to_string();
             assert!(
                 said.contains(&format!("is {bad}:")) && said.contains(&MAX_PIECE.to_string()),
                 "the refusal names the value and the limit: {said}"
@@ -4177,8 +4184,9 @@ mod tests {
         assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
     }
 
-    /// An engine that refuses an operation drops its continuation; if that drop panics, `pending` and `unreaped`
-    /// are back where they were.
+    /// An engine that refuses an operation returns its continuation uncalled; `pending` and `unreaped`
+    /// are back where they were before the caller drops the returned continuation (even if that drop
+    /// panics).
     #[test]
     fn a_refused_operation_whose_continuation_panics_on_drop_leaves_the_counts() {
         struct Bomb;
@@ -4195,9 +4203,9 @@ mod tests {
         )
         .unwrap();
         let bomb = Bomb;
-        // A path with a NUL byte is refused by the engine, which drops the continuation.
-        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            io.open_path(
+        // A path with a NUL byte is refused by the engine, returning the continuation without dropping it.
+        let refused = io
+            .open_path(
                 std::path::Path::new("a\0b"),
                 OpenSpec::default(),
                 Box::new(move |_| {
@@ -4209,8 +4217,15 @@ mod tests {
                     })
                 }),
             )
+            .unwrap_err();
+        assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(io.pending(), 0);
+        assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+        // Dropping the returned continuation runs `Bomb`'s destructor outside the engine.
+        let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            drop(refused);
         }));
-        assert!(refused.is_err(), "the drop of the continuation panicked");
+        assert!(dropped.is_err(), "the drop of the continuation panicked");
         assert_eq!(io.pending(), 0);
         assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
     }
@@ -4302,19 +4317,25 @@ mod tests {
             io: io.clone(),
             fd: file.as_raw_fd(),
         };
-        let refused = io.open_path(
-            std::path::Path::new("a\0b"),
-            OpenSpec::default(),
-            Box::new(move |_| {
-                let _held = &held;
-                Box::new(Done {
-                    header: FrameHeader::new(9),
-                    done: None,
-                    accepted: None,
-                })
-            }),
-        );
-        assert!(refused.is_err());
+        let refused = io
+            .open_path(
+                std::path::Path::new("a\0b"),
+                OpenSpec::default(),
+                Box::new(move |_| {
+                    let _held = &held;
+                    Box::new(Done {
+                        header: FrameHeader::new(9),
+                        done: None,
+                        accepted: None,
+                    })
+                }),
+            )
+            .unwrap_err();
+        // The continuation has not dropped yet, so neither operation is pending.
+        assert_eq!(io.pending(), 0);
+        assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+        // Dropping the returned continuation submits the inner read with clean counts.
+        drop(refused);
         assert_eq!(io.pending(), 1);
         assert_eq!(io.unreaped.load(Ordering::Acquire), 1);
         let out = poll(&io, 1);

@@ -5,6 +5,8 @@ use std::cell::Cell;
 use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -56,24 +58,17 @@ fn io_then(tag: u64) -> Then {
 /// A read into caller-owned memory: the region of `memory`, and the continuation that holds it.
 fn owned_read(mut memory: Vec<u8>, tag: u64) -> (Buf, Then) {
     let region = Region::of(&mut memory);
-    let then = Then::Owned(Box::new(move |result, filled, leaked| {
-        let buf = if leaked {
-            std::mem::forget(memory);
-            None
-        } else {
-            Some(memory)
-        };
-        Box::new(Done {
-            header: FrameHeader::new(tag),
-            done: None,
-            raw: None,
-            owned: Some(IoDoneOwned {
-                buf,
-                result,
-                filled,
-            }),
-        })
-    }));
+    let then = Then::owned(
+        memory,
+        Box::new(move |done| {
+            Box::new(Done {
+                header: FrameHeader::new(tag),
+                done: None,
+                raw: None,
+                owned: Some(done),
+            })
+        }),
+    );
     (Buf::Region(region), then)
 }
 
@@ -146,7 +141,7 @@ impl Harness {
         if started.is_err() {
             self.front.pending.fetch_sub(1, Ordering::AcqRel);
         }
-        started
+        started.map_err(|refused| refused.error)
     }
 
     fn read(&self, file: Handle, offset: u64, len: usize, tag: u64) -> io::Result<()> {
@@ -182,7 +177,7 @@ impl Harness {
         if started.is_err() {
             self.front.pending.fetch_sub(1, Ordering::AcqRel);
         }
-        started.map(|_| ())
+        started.map(|_| ()).map_err(|refused| refused.error)
     }
 
     fn write(&self, file: Handle, offset: u64, bytes: &[u8], tag: u64) -> io::Result<()> {
@@ -955,6 +950,7 @@ fn a_second_first_operation_during_a_join_is_held_until_it_ends_and_then_runs() 
                     &Cell::new(false),
                 )
                 .map(|_| ())
+                .map_err(|refused| refused.error)
         },
     );
     first.unwrap();
@@ -1006,6 +1002,7 @@ fn a_handle_on_another_port_is_refused_to_both_threads_and_leaves_no_claim() {
                     &Cell::new(false),
                 )
                 .map(|_| ())
+                .map_err(|refused| refused.error)
         },
     );
     // Both operations are taken. The second could not tell, while the first call was in flight.
@@ -1847,21 +1844,18 @@ fn an_owned_read_whose_ring_broke_leaks_its_memory_and_its_continuation_says_so(
     let mut memory = Watched(vec![0u8; 10], dropped.clone());
     let region = Region::of(&mut memory.0);
     let ran_with = ran.clone();
-    let then = Then::Owned(Box::new(move |result, _, leaked| {
-        let kept = if leaked {
-            std::mem::forget(memory);
-            None
-        } else {
-            Some(memory)
-        };
-        *ran_with.lock().unwrap() = Some((result.is_err(), kept.is_none()));
-        Box::new(Done {
-            header: FrameHeader::new(2),
-            done: None,
-            raw: None,
-            owned: None,
-        })
-    }));
+    let then = Then::owned(
+        memory,
+        Box::new(move |done| {
+            *ran_with.lock().unwrap() = Some((done.result.is_err(), done.buf.is_none()));
+            Box::new(Done {
+                header: FrameHeader::new(2),
+                done: None,
+                raw: None,
+                owned: None,
+            })
+        }),
+    );
     let op = Engine::op(
         super::Kind::Read {
             file,
@@ -2739,6 +2733,7 @@ fn a_held_operation_gets_the_real_error_when_the_claimers_associate_fails() {
                     &Cell::new(false),
                 )
                 .map(|_| ())
+                .map_err(|refused| refused.error)
         },
     );
     first.unwrap();
@@ -2788,7 +2783,8 @@ fn a_held_operation_succeeds_when_a_transient_associate_error_clears() {
                     None,
                     &Cell::new(false),
                 )
-                .map(|_| ());
+                .map(|_| ())
+                .map_err(|refused| refused.error);
             sim.fail_associate(file, 0);
             started
         },
@@ -2855,6 +2851,7 @@ fn a_forget_and_competing_submit_during_a_join_do_not_corrupt_either_operation()
                     &Cell::new(false),
                 )
                 .map(|_| ())
+                .map_err(|refused| refused.error)
         },
     );
     first.unwrap();
@@ -2944,4 +2941,293 @@ fn join_port_restores_joined_if_claim_was_cleared_before_settling() {
     h.read(file, 10, 10, 2).unwrap();
     assert_eq!(ended(h.one()).result.unwrap(), 10);
     assert_eq!(h.pending(), 0);
+}
+
+fn tracked_win_io_then(tag: u64) -> (Then, Arc<AtomicBool>) {
+    struct Guard(Arc<AtomicBool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let dropped = Arc::new(AtomicBool::new(false));
+    let guard = Guard(dropped.clone());
+    let then = Then::Io(Box::new(move |done| {
+        let _guard = &guard;
+        Box::new(Done {
+            header: FrameHeader::new(tag),
+            done: Some(done),
+            raw: None,
+            owned: None,
+        })
+    }));
+    (then, dropped)
+}
+
+fn tracked_win_raw_then(tag: u64) -> (Then, Arc<AtomicBool>) {
+    struct Guard(Arc<AtomicBool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let dropped = Arc::new(AtomicBool::new(false));
+    let guard = Guard(dropped.clone());
+    let then = Then::Raw(Box::new(move |result| {
+        let _guard = &guard;
+        Box::new(Done {
+            header: FrameHeader::new(tag),
+            done: None,
+            raw: Some(result),
+            owned: None,
+        })
+    }));
+    (then, dropped)
+}
+
+#[test]
+fn refused_submissions_hand_back_continuation_and_buffer_without_dropping() {
+    let h = Harness::new();
+    let sync_file = h.sim.synchronous_file(&content(32));
+    let skip_file = h.sim.skipping_file(&content(32));
+    let sync_sock = h.sim.synchronous_sock();
+    let listener = h.sim.sock();
+    let sock = h.sim.sock();
+    let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+    let taken = Cell::new(false);
+
+    // Non-overlapped file on Read and Write.
+    for req in [
+        Request::Read {
+            file: sync_file,
+            offset: 0,
+            piece: DEFAULT_PIECE,
+        },
+        Request::Write {
+            file: sync_file,
+            offset: 0,
+        },
+        Request::Read {
+            file: skip_file,
+            offset: 0,
+            piece: DEFAULT_PIECE,
+        },
+    ] {
+        let (then, dropped) = tracked_win_io_then(1);
+        let refused = h
+            .engine
+            .submit(
+                req,
+                IoBuf {
+                    bytes: vec![1, 2, 3, 4],
+                    filled: 4,
+                }
+                .into(),
+                then,
+                None,
+                &taken,
+            )
+            .unwrap_err();
+        assert!(!taken.get());
+        assert!(!dropped.load(Ordering::Acquire));
+        assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+        let Buf::Vec(buf) = refused.buf else {
+            panic!("expected IoBuf back");
+        };
+        assert_eq!(buf.bytes, vec![1, 2, 3, 4]);
+        let Then::Io(then) = refused.then else {
+            panic!("expected Then::Io back");
+        };
+        let frame = then(IoDone {
+            buf,
+            result: Err(refused.error),
+        });
+        assert_eq!(frame.header().id_hash(), 1);
+        assert!(dropped.load(Ordering::Acquire));
+    }
+
+    // Non-overlapped socket on Send, Recv, SendTo, Accept, Connect.
+    for req in [
+        Request::Send {
+            sock: sync_sock,
+            piece: DEFAULT_PIECE,
+        },
+        Request::Recv { sock: sync_sock },
+        Request::SendTo {
+            sock: sync_sock,
+            to: addr,
+        },
+    ] {
+        let (then, dropped) = tracked_win_io_then(2);
+        let refused = h
+            .engine
+            .submit(
+                req,
+                IoBuf {
+                    bytes: vec![9; 4],
+                    filled: 4,
+                }
+                .into(),
+                then,
+                None,
+                &taken,
+            )
+            .unwrap_err();
+        assert!(!taken.get());
+        assert!(!dropped.load(Ordering::Acquire));
+        assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+        drop(refused);
+        assert!(dropped.load(Ordering::Acquire));
+    }
+
+    // `accept_socket` failure on Accept returns continuation uncalled.
+    h.sim.fail_accept_socket(Some(10024));
+    let (then, dropped) = tracked_win_raw_then(3);
+    let refused = h
+        .engine
+        .submit(
+            Request::Accept { listener },
+            IoBuf::default().into(),
+            then,
+            None,
+            &taken,
+        )
+        .unwrap_err();
+    assert!(!taken.get());
+    assert!(!dropped.load(Ordering::Acquire));
+    assert_eq!(refused.error.raw_os_error(), Some(10024));
+    drop(refused);
+    assert!(dropped.load(Ordering::Acquire));
+    h.sim.fail_accept_socket(None);
+
+    // `bind_any` failure on Connect returns continuation uncalled.
+    h.sim.fail_bind_any(Some(10048));
+    let (then, dropped) = tracked_win_raw_then(4);
+    let refused = h
+        .engine
+        .submit(
+            Request::Connect { sock, to: addr },
+            IoBuf::default().into(),
+            then,
+            None,
+            &taken,
+        )
+        .unwrap_err();
+    assert!(!taken.get());
+    assert!(!dropped.load(Ordering::Acquire));
+    assert_eq!(refused.error.raw_os_error(), Some(10048));
+    drop(refused);
+    assert!(dropped.load(Ordering::Acquire));
+    h.sim.fail_bind_any(None);
+
+    // `OpenAt` refusal on non-Windows returns continuation uncalled.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let (then, dropped) = tracked_win_raw_then(5);
+        let refused = h
+            .engine
+            .submit(
+                Request::OpenAt {
+                    path: PathBuf::from("x"),
+                    flags: 0,
+                    mode: 0,
+                },
+                IoBuf::default().into(),
+                then,
+                None,
+                &taken,
+            )
+            .unwrap_err();
+        assert!(!taken.get());
+        assert!(!dropped.load(Ordering::Acquire));
+        assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+        drop(refused);
+        assert!(dropped.load(Ordering::Acquire));
+    }
+}
+
+#[test]
+fn slab_full_refusal_hands_back_continuation_and_closes_accept_socket() {
+    let sim = Arc::new(Sim::new());
+    sim.set_probe(None);
+    sim.hold(true);
+    let engine =
+        Engine::with_capacity(sim.clone(), AsyncIoOptions::default(), MAX_PIECE, 1).unwrap();
+    let file = sim.file(&content(32));
+    let listener = sim.sock();
+    let taken = Cell::new(false);
+
+    // Occupy the single slab slot.
+    engine
+        .submit(
+            Request::Read {
+                file,
+                offset: 0,
+                piece: DEFAULT_PIECE,
+            },
+            IoBuf {
+                bytes: vec![0; 8],
+                filled: 0,
+            }
+            .into(),
+            io_then(1),
+            None,
+            &taken,
+        )
+        .unwrap();
+    assert!(taken.get());
+
+    // A second Read is refused with slab full, returning both `buf` and `then` without dropping.
+    let taken_read = Cell::new(false);
+    let (then, dropped) = tracked_win_io_then(2);
+    let refused = engine
+        .submit(
+            Request::Read {
+                file,
+                offset: 8,
+                piece: DEFAULT_PIECE,
+            },
+            IoBuf {
+                bytes: vec![7; 12],
+                filled: 0,
+            }
+            .into(),
+            then,
+            None,
+            &taken_read,
+        )
+        .unwrap_err();
+    assert!(!taken_read.get());
+    assert!(!dropped.load(Ordering::Acquire));
+    assert!(refused.error.to_string().contains("too many operations"));
+    let Buf::Vec(buf) = refused.buf else {
+        panic!("expected IoBuf back");
+    };
+    assert_eq!(buf.bytes, vec![7; 12]);
+    drop(refused.then);
+    assert!(dropped.load(Ordering::Acquire));
+
+    // A refused Accept closes the freshly minted accept socket and returns `then` undropped.
+    let closed_before = sim.closed_sockets().len();
+    let taken_accept = Cell::new(false);
+    let (then, dropped) = tracked_win_raw_then(3);
+    let refused = engine
+        .submit(
+            Request::Accept { listener },
+            IoBuf::default().into(),
+            then,
+            None,
+            &taken_accept,
+        )
+        .unwrap_err();
+    assert!(!taken_accept.get());
+    assert!(!dropped.load(Ordering::Acquire));
+    assert!(refused.error.to_string().contains("too many operations"));
+    assert_eq!(
+        sim.closed_sockets().len(),
+        closed_before + 1,
+        "freshly created accept socket must be closed on slab-full refusal"
+    );
+    drop(refused);
+    assert!(dropped.load(Ordering::Acquire));
 }
