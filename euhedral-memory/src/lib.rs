@@ -22,6 +22,8 @@
 //! - `fake` (feature `fake`): [`fake::FakePinnedHost`], a deterministic pinned-host [`Backend`] backed by real
 //!   host memory with `PinnedHost` size-class rounding, live/held/peak accounting, capacity limits, failure
 //!   injection, and address/size checks on free.
+//! - `io` (feature `io`): [`HostSlotLease`] and [`HostAllocation`], host-backed wrappers over [`SlotLease`] and
+//!   [`Allocation`] that implement `euhedral_io::IoMemory` for direct `AsyncIo::read_into` reads without an extra copy.
 //! - `cuda` (feature `cuda`): the CUDA driver backends: device memory (`cuMemAlloc`), the stream-ordered pool
 //!   (`cuMemAllocAsync`), VMM allocations exportable as POSIX file descriptors (`cuMemCreate`, imported by Vulkan as
 //!   external memory) and pinned host memory with a capacity cache.
@@ -53,6 +55,8 @@ pub mod deferred;
 #[cfg(feature = "fake")]
 pub mod fake;
 pub mod host;
+#[cfg(feature = "io")]
+pub mod io;
 pub mod planner;
 pub mod tiers;
 
@@ -61,6 +65,8 @@ pub use arena::{BackendCalls, SCRATCH_MIN, ScratchArena, ScratchLease, SlotArena
 pub use backend::{AllocError, Allocation, Backend, Block, Reaper, Retired};
 pub use deferred::{Bounds, Deferral, DeferredCalls, Place, PoolAttached, Ticket, WeakDeferral};
 pub use host::{HostMemory, probe_host_memory};
+#[cfg(feature = "io")]
+pub use io::{HostAllocation, HostSlotLease, IoLoanError};
 pub use planner::{
     Claim, ClaimResult, DEFAULT_OWNERS, Elastic, GiveBack, GiveBackHandler, GiveBacks, Leak,
     LeakReport, LocationId, LocationKind, LocationSpec, LocationUse, MAX_LOCATIONS, OwnerId,

@@ -28,6 +28,7 @@ time (no toolkit, no link-time dependency).
 | [`deferred`](src/deferred.rs) | `DeferredCalls` (a `LatticeSource` of key frames), `Deferral`/`WeakDeferral` (its producer handles), `Ticket`, `Place`, `Bounds`: blocking driver calls held for a moment with nothing in flight. |
 | [`host`](src/host.rs) | `HostMemory` (`total`, `available`, `HostMemory::from_snapshot`) and `probe_host_memory()`: probes effective physical host memory limits and availability via `euhedral-hardware-utils` with no embedded reserve policy. |
 | [`fake`](src/fake.rs) (feature `fake`) | `FakePinnedHost` and `PINNED_MIN_CLASS`: a deterministic pinned-host `Backend` backed by real host memory with power-of-two size classes (minimum 64 KiB), live allocation count, held/peak byte accounting, optional capacity limits, failure injection, and address/size validation on free. |
+| [`io`](src/io.rs) (feature `io`) | `HostSlotLease`, `HostAllocation`, and `IoLoanError`: host-backed wrappers over `SlotLease` and `Allocation` implementing `euhedral_io::IoMemory` so `AsyncIo::read_into` can read directly into pinned host loans without an extra copy. |
 | [`cuda`](src/cuda/mod.rs) (feature `cuda`) | `Driver` (`Driver::shared()`: the process's one loaded driver; `Driver::symbol`: entry points beyond its table; `Driver::primary_context_active`: whether a device's context is held, false once every `Device` is released), `Device` (primary context, `import_fd` for memory another API exported as an fd or NT handle), `DeviceMemory`, `StreamPool`, `Vmm` (shareable-handle export: a POSIX fd on Linux, an NT handle on Windows), `loader::Library` (the one dynamic-loader wrapper), `PinnedHost`, `StreamCopier` (the tiers' device copies). |
 
 ## Key concepts
@@ -134,11 +135,12 @@ assert!(planner.end_owner(plan).is_clean());
 ## Build and test
 
 ```sh
-mise exec -- cargo test -p euhedral-memory                       # planner, admission, arenas, tiers, fake pinned backend (no device needed)
+mise exec -- cargo test -p euhedral-memory                       # planner, admission, arenas, tiers, fake pinned backend, pinned I/O (no device needed)
 mise exec -- cargo test -p euhedral-memory --features fake       # explicit fake feature build
+mise exec -- cargo test -p euhedral-memory --features "fake,io"  # explicit fake + io feature build
 mise exec -- cargo test -p euhedral-memory --features cuda       # + the CUDA backends and stream-copy moves (skipped without a device)
 mise exec -- cargo run --release -p euhedral-memory --features cuda --example alloc_sweep   # CUDA against Vulkan
-mise exec -- cargo run --release -p euhedral-memory --features cuda --example copy_rate     # pinned host <-> device GB/s
+mise exec -- cargo run --release -p euhedral-memory --features cuda --example copy_rate     # pinned host <-> device copy example
 ```
 The device tests are in `tests/cuda.rs` and the `cuda::backends` unit tests. A test that finds no driver or card prints `DEVICE-TEST-SKIPPED` through its `skip` function and returns, never silently. The `device` job of the pipeline (`.gitea/workflows/ci.yml`) runs them on the card, and `scripts/ci/device_check.py` fails the job on any such line.
 
