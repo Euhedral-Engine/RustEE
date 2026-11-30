@@ -406,7 +406,7 @@ fn a_stage_held_from_inside_run_allocates_nothing() {
     let bg_done = AtomicBool::new(false);
     thread::scope(|scope| {
         let _signal = SignalOnDrop(&bg_go);
-        let bg = scope.spawn(|| {
+        let mut bg = Some(scope.spawn(|| {
             while !bg_go.load(Ordering::Acquire) {
                 std::hint::spin_loop();
             }
@@ -414,12 +414,19 @@ fn a_stage_held_from_inside_run_allocates_nothing() {
                 drop(std::hint::black_box(Box::new(i)));
             }
             bg_done.store(true, Ordering::Release);
-        });
+        }));
         let before_bg = ALLOCATIONS.load(Ordering::Relaxed);
         bg_go.store(true, Ordering::Release);
         let deadline = Instant::now() + Duration::from_secs(30);
         while !bg_done.load(Ordering::Acquire) {
-            assert!(!bg.is_finished(), "background allocator thread ended");
+            if let Some(handle) = bg.take_if(|handle| handle.is_finished()) {
+                handle.join().expect("background allocator thread panicked");
+                assert!(
+                    bg_done.load(Ordering::Acquire),
+                    "background allocator thread ended before completing"
+                );
+                break;
+            }
             assert!(
                 Instant::now() < deadline,
                 "background allocator thread did not finish in time"
@@ -431,6 +438,9 @@ fn a_stage_held_from_inside_run_allocates_nothing() {
             after_bg, before_bg,
             "allocations on an uncounted thread must not increment ALLOCATIONS"
         );
+        if let Some(handle) = bg.take() {
+            handle.join().expect("background allocator thread panicked");
+        }
     });
 
     for release in [Release::Driver, Release::BeforeReturn, Release::Thread] {
