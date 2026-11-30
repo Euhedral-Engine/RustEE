@@ -10,6 +10,7 @@
 
 use std::ffi::c_void;
 use std::io;
+use std::mem::MaybeUninit;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::{null, null_mut};
@@ -29,8 +30,8 @@ use windows_sys::Win32::Networking::WinSock::{
     AF_INET, AF_INET6, INVALID_SOCKET, IPPROTO_TCP, LPFN_ACCEPTEX, LPFN_CONNECTEX,
     SIO_GET_EXTENSION_FUNCTION_POINTER, SO_UPDATE_ACCEPT_CONTEXT, SO_UPDATE_CONNECT_CONTEXT,
     SOCK_STREAM, SOCKADDR, SOCKADDR_STORAGE, SOCKET, SOL_SOCKET, WSA_FLAG_NO_HANDLE_INHERIT,
-    WSA_FLAG_OVERLAPPED, WSABUF, WSAID_ACCEPTEX, WSAID_CONNECTEX, WSAIoctl, WSARecv, WSASend,
-    WSASendTo, WSASocketW, bind, closesocket, getsockname, setsockopt,
+    WSA_FLAG_OVERLAPPED, WSABUF, WSADATA, WSAID_ACCEPTEX, WSAID_CONNECTEX, WSAIoctl, WSARecv,
+    WSASend, WSASendTo, WSASocketW, WSAStartup, bind, closesocket, getsockname, setsockopt,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CREATE_ALWAYS, CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED,
@@ -277,6 +278,25 @@ static RING: OnceLock<Option<RingApi>> = OnceLock::new();
 static RING_VERSION: AtomicI32 = AtomicI32::new(IORING_VERSION_1);
 /// The Winsock extension functions, found once for the process.
 static EXTENSIONS: OnceLock<Extensions> = OnceLock::new();
+/// Winsock 2.2 version word (`MAKEWORD(2, 2)`).
+const WINSOCK_VERSION: u16 = 0x0202;
+/// Process-wide Winsock initialization status (`0` on success, or the `WSAStartup` error code).
+static WINSOCK: OnceLock<i32> = OnceLock::new();
+
+/// Ensures Winsock 2.2 has been initialized for the process before creating sockets directly.
+fn ensure_winsock() -> io::Result<()> {
+    let status = *WINSOCK.get_or_init(|| {
+        let mut data = MaybeUninit::<WSADATA>::zeroed();
+        // SAFETY: `data` points to valid writable storage for `WSAStartup`; Winsock stays
+        // initialized for the process lifetime.
+        unsafe { WSAStartup(WINSOCK_VERSION, data.as_mut_ptr()) }
+    });
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(status))
+    }
+}
 
 pub(crate) struct RealSys;
 
@@ -654,6 +674,7 @@ impl Sys for RealSys {
     }
 
     fn new_socket(&self, to: std::net::SocketAddr) -> io::Result<Handle> {
+        ensure_winsock()?;
         let family = if to.is_ipv4() { AF_INET } else { AF_INET6 };
         // SAFETY: a new socket: no protocol info, no group.
         let sock = unsafe {
