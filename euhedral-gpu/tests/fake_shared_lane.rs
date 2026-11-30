@@ -16,11 +16,11 @@ use euhedral_core::generics::{FrameSink, LatticeSource};
 use euhedral_data_structures::queues::{Consumer, MpmcQueue, Multi, Producer};
 use euhedral_gpu::fake::{FakeFault, FakeGpu, FakeKernel, FakeModule, FakeOp, FakeQueue};
 use euhedral_gpu::{
-    Args, CompileOptions, GpuError, Lane, LaneEnqueue, LaneStream, Launch, Module, SharedLanes,
-    StreamOptions, open_shared_lanes,
+    Args, CompileOptions, Gpu, GpuError, Lane, LaneEnqueue, LaneStream, Launch, Module,
+    POISONED_STATUS, SharedLanes, StreamOptions, open_shared_lanes,
 };
 use euhedral_graph::{
-    Completions, DEFAULT_RETRY_BACKSTOP, EdgeKind, GraphRuntime, LaneControl, LaneId,
+    Completions, ControlError, DEFAULT_RETRY_BACKSTOP, EdgeKind, GraphRuntime, LaneControl, LaneId,
     QuantumOutcome, RetireCell, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageSpec,
     Submitted,
 };
@@ -233,6 +233,44 @@ fn a_retirement_fills_the_cell_it_was_armed_with_and_a_frame_settles_it() {
     assert_eq!(pull(&completions), 1, "the continuation is a frame");
     assert_eq!(lane.confirm_retired(0).map(|e| e.to_string()), None);
     assert_eq!(pull(&completions), 0, "once");
+}
+
+/// A shared-lane retirement armed behind a faulting kernel delivers the non-zero device error status to its
+/// `RetireCell` exactly once (emitting one continuation frame) rather than hanging unanswered.
+#[test]
+fn a_device_fault_delivers_its_error_status_once_to_a_shared_lane_retire_cell() {
+    let gpu = gpu();
+    let fault = boom(&gpu);
+    let lanes = open(&gpu, 1);
+    let lane = lanes.pool.lane(LaneId(0)).clone();
+    lane.submit(|q| {
+        // SAFETY: the fake faulting kernel touches no memory.
+        unsafe { q.launch(&fault, Launch::linear(1, 1), &Args::new()) }
+    })
+    .unwrap();
+    let cell = Arc::new(RetireCell::new());
+    lane.notify_retired(&cell).unwrap();
+    let completions = Completions::new(&lanes.queues);
+    after_retired(&completions, &cell);
+    assert_eq!(pull(&completions), 0, "the device has not stepped");
+    assert_eq!(cell.status(), None);
+    gpu.run_until_idle();
+    assert!(
+        gpu.poisoned().is_none(),
+        "the callback delivers the fault status before host-side confirmation poisons the device"
+    );
+    let status = cell
+        .status()
+        .expect("faulted stream must still fill its armed RetireCell");
+    assert_ne!(status, 0);
+    assert_ne!(status, POISONED_STATUS);
+    assert_eq!(pull(&completions), 1, "continuation frame emitted once");
+    assert!(matches!(
+        lane.confirm_retired(status),
+        Some(ControlError::Failed(_))
+    ));
+    assert!(gpu.poisoned().is_some());
+    assert_eq!(pull(&completions), 0, "no duplicate continuation");
 }
 
 /// Two parties arm retirements on one lane: each reads the status of its own, however their arms and the device's

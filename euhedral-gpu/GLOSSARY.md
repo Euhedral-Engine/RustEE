@@ -25,13 +25,18 @@ and keeps no values: each retirement names the `RetireCell` its callback fills, 
 The driver stream is destroyed, after its work, with the last handle.
 
 **retirement queue** ([`retire`](src/retire.rs), [`cuda::retire`](src/cuda/retire.rs)): each stream owns
-one unbounded lock-free MPSC queue. The driver's callback (`cuStreamAddCallback`, which reports the status
-of the work before it exactly once, even after a device fault) only pushes that status onto it: no driver
-call, no lock, no free, and no allocation while fewer than `UNPOLLED_RETIREMENTS` (252) statuses wait
-unpolled. A retirement's number is not sent: a stream's callbacks run in the order they were enqueued, so
-the n-th status that arrives belongs to the n-th retirement armed. `poll_retired` drains the queue and
-dispatches. If the device is poisoned, it reports the retirements still outstanding with
-`POISONED_STATUS`; a status that arrives with no retirement armed poisons the device with `Invalid`.
+one unbounded lock-free MPSC queue. Under the retirement device-error contract, every armed retirement (both owned
+stream retirements queued here and shared-lane `RetireCell` retirements) delivers **exactly one** callback or
+completion carrying `0` on success or the non-zero device error status on a stream or context fault rather than hanging
+unanswered (both CUDA and `fake` uphold this). The CUDA backend deliberately uses `cuStreamAddCallback` rather than
+`cuLaunchHostFunc`: `cuLaunchHostFunc` carries no `CUresult` status and is not called when a CUDA context enters an
+error state, so replacing `cuStreamAddCallback` with `cuLaunchHostFunc` without an explicit fault-sweep mechanism that
+answers every armed retirement on context error would violate the contract and hang callers. The callback only pushes
+that status onto the queue (or stores it in the armed `RetireCell`): no driver call, no lock, no free, and no
+allocation while fewer than `UNPOLLED_RETIREMENTS` (252) statuses wait unpolled. A retirement's number is not sent: a
+stream's callbacks run in the order they were enqueued, so the n-th status that arrives belongs to the n-th retirement
+armed. `poll_retired` drains the queue and dispatches. If the device is poisoned, it reports the retirements still
+outstanding with `POISONED_STATUS`; a status that arrives with no retirement armed poisons the device with `Invalid`.
 
 **kept values** ([`Enqueue::keep`](src/api.rs), [`kept`](src/kept.rs)): values a submitter holds until a
 retirement is confirmed, so the host buffers a copy reads stay live. The submitter owns them in a

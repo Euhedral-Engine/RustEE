@@ -110,11 +110,22 @@ Asynchronous, backend-neutral GPU access for the RustEE control plane. A lattice
   - If the device is poisoned, `poll_retired` reports the retirements still outstanding with `POISONED_STATUS` and
     drops what arrives afterwards (it could no longer say whose it is). A status that arrives with no retirement armed
     is never dropped quietly: it poisons the device with `Invalid`.
-  - Retirement uses the stream callback (`cuStreamAddCallback`), which reports the status of the work before it exactly
-    once, even after a device fault, so a fault arrives as the retirement's status. The entry point is required when
-    the CUDA backend loads (every CUDA 13 driver exports it); a driver without it is a `GpuError::Load` ("libcuda: no
-    cuStreamAddCallback"), not a panic. There is no `cuLaunchHostFunc` fallback: a host function reports success
-    whatever became of the work before it.
+  - **Device-error contract.** Every armed retirement (on an owned `Stream` via `notify_retired` / `arm_retirement` /
+    `retire_into`, or on a shared `Lane` via `LaneControl::notify_retired` and `RetireCell`) delivers **exactly one**
+    callback or completion, carrying `0` on success or the backend's non-zero device error status on a stream or context
+    fault rather than hanging unanswered. On an owned `Stream`, `poll_retired` also synthesizes `POISONED_STATUS` for
+    still-outstanding retirements once the device is observed poisoned; shared-lane `RetireCell`s have no host-side
+    queue or poison sweep—their callback stores the backend's error status directly (on CUDA, the driver's `CUresult`),
+    and `LaneControl::notify_retired` refuses new arms once the device is poisoned. Both the CUDA backend and the `fake`
+    backend uphold this contract.
+  - On CUDA, retirement deliberately uses `cuStreamAddCallback` instead of `cuLaunchHostFunc`. `cuStreamAddCallback`
+    reports the status of the work before it exactly once, even after a device fault, so a fault arrives directly as
+    the retirement's status. By contrast, `cuLaunchHostFunc` carries no `CUresult` status and is **not called** when a
+    CUDA context enters an error state; replacing `cuStreamAddCallback` with `cuLaunchHostFunc` without an explicit
+    fault-sweep mechanism that observes context errors and answers every armed retirement (both owned stream queues and
+    shared-lane `RetireCell`s) would violate the contract and hang callers. The `cuStreamAddCallback` entry point is
+    therefore required when the CUDA backend loads (every CUDA 13 driver exports it); a driver without it is a
+    `GpuError::Load` ("libcuda: no cuStreamAddCallback"), not a panic.
   - `retire_into` refuses (the stream comes back in the error) a stream that has a listener-free retirement
     outstanding (`outstanding_tickets()`): its ticket would reach the continuation in place of its own.
     `retire_into_with` carries extra state with the stream and returns it on failure.
@@ -478,5 +489,5 @@ The device tests are the `tests/cuda*.rs` binaries. A device test that finds no 
 
 
 NVRTC is found through `EUHEDRAL_NVRTC` (a library file) or `CUDA_HOME` (a toolkit); without it, tests that compile from
-source skip and prebuilt images still load. The tests `tests/cuda_fault.rs` and `tests/cuda_lanes_fault.rs` are processes of their own, because a device
+source skip and prebuilt images still load. The tests `tests/cuda_fault.rs`, `tests/cuda_retire_fault.rs`, and `tests/cuda_lanes_fault.rs` are processes of their own, because a device
 fault is sticky. `tests/cuda_reopen.rs` and `tests/fake_reopen.rs` release a device and open it again ten times. `tests/cuda_lanes.rs` is the lane-source suite on the device, and `tests/fake_lanes.rs` the same on the fake.

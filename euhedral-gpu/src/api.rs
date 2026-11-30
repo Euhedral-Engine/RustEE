@@ -221,20 +221,26 @@ pub trait Stream: Send + Sized + 'static {
     /// `Err(Invalid)`; it is never treated as already done.
     fn await_marker(&mut self, marker: Marker) -> Result<(), GpuError>;
 
-    /// Arms a retirement after the work submitted so far: `listener` is told once, inside the owning source's
-    /// [`poll_retired`](Self::poll_retired) call (on whichever worker runs its `request` or `pull`), in the order the
-    /// retirements were armed. The backend's callback only queues the outcome (it makes no driver call, frees and
-    /// allocates nothing); the listener is made and dropped inside the owner's calls.
+    /// Arms a retirement after the work submitted so far: `listener` is told **exactly once**, inside the owning
+    /// source's [`poll_retired`](Self::poll_retired) call (on whichever worker runs its `request` or `pull`), in the
+    /// order the retirements were armed. On a stream or context fault, the armed retirement still delivers its
+    /// callback/completion carrying the non-zero device error status (or [`POISONED_STATUS`] if the device was already
+    /// observed poisoned) rather than hanging unanswered. The backend's callback only queues the outcome (it makes no
+    /// driver call, frees and allocates nothing); the listener is made and dropped inside the owner's calls.
     fn notify_retired(&mut self, listener: Box<dyn RetireListener>) -> Result<(), GpuError>;
 
-    /// Arms a retirement after the work submitted so far, without a listener: its ticket comes back from
-    /// [`poll_retired`](Self::poll_retired). This is what [`retire_into`](crate::retire_into) uses.
+    /// Arms a retirement after the work submitted so far, without a listener: its ticket comes back **exactly once**
+    /// from [`poll_retired`](Self::poll_retired), carrying `0` on success, the non-zero device error status on a
+    /// stream or context fault, or [`POISONED_STATUS`] once the device is observed poisoned, rather than hanging
+    /// unanswered. This is what [`retire_into`](crate::retire_into) uses.
     fn arm_retirement(&mut self) -> Result<(), GpuError>;
 
     /// Drains the stream's retirement queue, which the backend's callbacks fill. Each listener of an arrived
-    /// retirement is told here, in order; the first retirement armed with [`arm_retirement`](Self::arm_retirement)
-    /// returns its ticket. `None` when nothing more arrived. Once the device is poisoned, the retirements still
-    /// outstanding are reported with [`POISONED_STATUS`], so nothing is stranded.
+    /// retirement is told here, once, in order; the first retirement armed with [`arm_retirement`](Self::arm_retirement)
+    /// returns its ticket. `None` when nothing more arrived. Every armed retirement completes exactly once: on a
+    /// stream or context fault the callback delivers the non-zero device error status, and once the device is observed
+    /// poisoned any retirements still outstanding are reported with [`POISONED_STATUS`] (with late callbacks dropped),
+    /// so nothing is stranded.
     fn poll_retired(&mut self) -> Option<RetireTicket>;
 
     /// How many retirements armed with [`arm_retirement`](Self::arm_retirement) have not returned their ticket from
@@ -271,7 +277,10 @@ pub trait Stream: Send + Sized + 'static {
     }
 
     /// Settles a retirement: the device failure behind it, or `None`. Never panics. Values kept for the retirement are
-    /// released. A ticket armed on another stream is refused with `Some(Invalid)` and releases nothing.
+    /// released (except on [`POISONED_STATUS`], which cannot identify which work finished). A non-zero device fault
+    /// status poisons the device (if not already poisoned) and returns `Some(GpuError::Poisoned(Box::new(cause)))`
+    /// matching [`Gpu::poisoned`]; a non-fault call error returns `Some(GpuError::Call { .. })`. A ticket armed on
+    /// another stream is refused with `Some(Invalid)` and releases nothing.
     ///
     /// This is a method of the submitter, which owns the kept values, so the continuation that follows a retirement
     /// owns the stream too (see [`retire_into`](crate::retire_into)): nothing is shared, and nothing is locked or
@@ -297,7 +306,9 @@ pub trait Stream: Send + Sized + 'static {
 ///   answers `Err(Busy)` when the marker is claimed, before anything was submitted: a stage that is told to retry has
 ///   submitted nothing. Once the work is in, the marker is recorded and cannot be refused.
 /// - **Retirement** names its sink: [`LaneControl::notify_retired`] takes the [`RetireCell`](euhedral_graph::RetireCell)
-///   the driver callback stores the status in (Java `notifyRetired(listener)`). The callback only fills the cell; the
+///   the driver callback stores the status in (Java `notifyRetired(listener)`). Each armed retirement delivers
+///   **exactly one** completion status to its cell, carrying `0` on success or the backend's non-zero device error
+///   status on a stream or context fault rather than hanging unanswered. The callback only fills the cell; the
 ///   continuation that finds it filled settles the status with [`LaneControl::confirm_retired`] in a frame, on an
 ///   ordinary thread, never in the callback and never in a source's `request` or `pull`. Nothing is claimed or queued
 ///   in between, so two parties retiring on one lane never see each other's status.
@@ -699,13 +710,15 @@ pub trait Graph: Send + fmt::Debug + 'static {
     ) -> Result<(), GpuError>;
 }
 
-/// Told once that a retirement happened.
+/// Told **exactly once** that an armed retirement completed, whether the work succeeded (`ticket.ok()`), failed with
+/// a stream or context device error status, or was settled with [`POISONED_STATUS`] after the device was observed
+/// poisoned—an armed retirement never hangs unanswered on a device fault.
 ///
 /// The listener is made, told and dropped inside the owning source's calls, in [`Stream::poll_retired`]; the backend's
 /// callback thread never touches it. So it may do what the source may do in its `request` or `pull`, and it runs
 /// there: keep it short.
 pub trait RetireListener: Send + 'static {
-    /// Runs once, inside the owning source's [`Stream::poll_retired`].
+    /// Runs exactly once per armed retirement, inside the owning source's [`Stream::poll_retired`].
     fn retired(self: Box<Self>, ticket: RetireTicket);
 }
 
@@ -714,6 +727,8 @@ pub const POISONED_STATUS: i32 = -1;
 
 /// A retirement: which stream armed it, the retirement's number on it, and how the work before it ended.
 ///
+/// Each armed retirement delivers exactly one ticket carrying `0` on success, the backend's non-zero device error
+/// status on a stream or context fault, or [`POISONED_STATUS`] when settled after the device was observed poisoned.
 /// Only a backend makes tickets. A ticket settles only on the stream that armed it
 /// ([`Stream::confirm_retired`]); a ticket of another stream is refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
