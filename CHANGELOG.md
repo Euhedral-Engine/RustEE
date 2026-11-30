@@ -3,6 +3,28 @@
 Changes to the lattice's execution model, newest first. Each entry says what changed, why, how to use it, its exact
 semantics and the tests that pin it.
 
+## Eliminate quadratic resident, admission, and owner-tree scans (`euhedral-memory`) (2026-11-30)
+
+**What.** Replaced the three quadratic hot-path and control-path scans in `euhedral-memory`:
+- `Mover` (`euhedral-memory/src/tiers.rs`) now maintains preallocated per-tier [`IndexedHeap`](euhedral-data-structures/src/collections/indexed_heap.rs) instances (evictable residents per tier, spilled residents per home tier, plus per-home-tier waiting-spilled counts) inside a lock-free [`ClaimCell`](euhedral-data-structures/src/sync/claim_cell.rs) synchronized via a lock-free intrusive dirty-cell stack (`dirty_head` / `Cell::dirty_next`) and contended request handoff (`pending_evicts` / `pending_bring_back`).
+- `Planner::admit` (`euhedral-memory/src/admission.rs`) now maintains stack-allocated incremental per-location `u128` running totals instead of cloning `placed` and rescanning every item on each spill and drop candidate.
+- `Planner::end_owner` and `Planner::end_scope` (`euhedral-memory/src/planner.rs`) now build a one-pass intrusive child adjacency list (`first_child` / `next_sibling`) and run an iterative post-order traversal instead of recursively rescanning all owner slots at every node.
+
+**Why.** `Mover::evict`, `Mover::bring_back`, and `Mover::give_back` previously scanned all `R` resident cells per resident evicted or brought back (`O(R)` per idle pump and `O(R^2)` across multi-resident sweeps). `Planner::admit` rescanned all `m` items and cloned `placed` on every spill and drop candidate (`O(m^2)`) and accumulated totals in `u64` without overflow protection. `Planner::end_owner` and `Planner::end_scope` recursively scanned all `n` owner slots per descendant (`O(n^2)` on deep or wide trees and prone to stack overflow on deep owner chains).
+
+**How to use.** No public API changes. `Mover`, `Planner::admit`, `Planner::end_owner`, and `Planner::end_scope` keep their existing signatures, lock-free concurrency contracts, tie-breaking rules, and error types.
+
+**Semantics.**
+- `Mover` preallocates its per-tier `IndexedHeap`s to the mover's resident capacity so steady-state updates allocate nothing. Eviction keys `(priority, cell_index)` select the lowest-priority resident (lowest cell index on ties), and bring-back keys `Reverse((priority, cell_index))` select the highest-priority spilled resident whose home tier has free slots (highest cell index on ties). Every cell transition (`place`, `release`, `move_to`, `with`, `finish_task`, and move rollbacks) marks the cell dirty via a `SeqCst` swap handshake and CAS-pushes it onto the intrusive `dirty_head` stack (detached atomically in `drain_dirty`, reading `dirty_next` before clearing `dirty` and refreshing the heaps); contended eviction and bring-back calls hand off through the `ClaimCell` wakeup protocol without blocking or dropping work.
+- `Planner::admit` updates per-location `u128` totals in `O(1)` per placement change (subtracting an item's active placement, preferred or spilled, when dropped), checks spill trials against a stack copy without cloning `placed`, caps room comparisons at `u128::from(free.saturating_add(reclaim))` so admitted byte totals never exceed `u64::MAX`, and returns `Err(Shortfall)` with `asked` saturated to `u64::MAX` if multi-item sums exceed `u64::MAX`.
+- `Planner::end_owner` takes a zero-allocation single-pass fast path for leaf owners; non-leaf `end_owner` and non-empty `end_scope` build the child adjacency list in reverse slot order (sandwiched between two `Acquire` loads of each slot's generation so recycled slots are discarded without pairing stale parent/scope fields with a new generation) and run an iterative post-order teardown visiting children in ascending slot-index order in `O(n)` total time and `O(n)` heap space without recursion.
+
+**Tests.**
+- `euhedral-memory` unit tests (`tiers::tests`): `resident_index_matches_ground_truth_across_all_transitions`, `evict_and_bring_back_preserve_exact_priority_and_index_tie_breaking`, `idle_pump_evict_bring_back_and_give_back_do_not_scan_all_residents`, `contended_evict_and_bring_back_handoff_drops_no_work`, `gated_contended_handoff_and_drain_index_recheck_across_threads`, `concurrent_mark_dirty_evict_bring_back_and_give_back_preserve_invariants`.
+- `euhedral-memory` unit tests (`admission::tests`): `admit_matches_exact_reference_across_spills_rollbacks_and_drops`, `admit_handles_u64_sum_overflow_without_panicking`, `admit_scales_linearly_without_quadratic_rescans`, `admit_refuses_transient_u64_overflow_without_saturating_bytes`.
+- `euhedral-memory` unit tests (`planner::tests`): `end_owner_tears_down_deep_and_wide_trees_in_exact_post_order_and_linear_visits`, `end_scope_tears_down_forest_in_exact_order_and_linear_visits`, `end_owner_handles_deep_chain_without_stack_overflow`, `child_graph_discards_slot_recycled_mid_snapshot_without_ending_new_owner`.
+- `euhedral-memory` integration test (`tests/planner.rs`): `admission_refuses_overflowing_item_sum_without_wrapping`.
+
 ## Constant-time hot paths in `GraphCache`, `InstancePool`, and `SpanBook` (`euhedral-gpu`) (2026-11-30)
 
 **What.** Replaced linear and quadratic hot-path scans across three `euhedral-gpu` structures:

@@ -893,3 +893,22 @@ fn more_than_one_chunk_of_give_back_orders_delivers_every_order_without_dropping
         ClaimResult::Granted(_)
     ));
 }
+
+#[test]
+fn admission_refuses_overflowing_item_sum_without_wrapping() {
+    let p = two_locations();
+    let (owner, dev, _) = plan(&p, 100);
+    let half_plus = (u64::MAX / 2) + MIB;
+    let err = p
+        .admit(&PlanRequest {
+            owner,
+            items: vec![
+                PlanItem::required("a", dev, half_plus),
+                PlanItem::required("b", dev, half_plus),
+            ],
+        })
+        .unwrap_err();
+    assert_eq!(err.location, dev);
+    assert_eq!(err.asked, u64::MAX);
+    assert_eq!(err.free, p.free(dev));
+}
