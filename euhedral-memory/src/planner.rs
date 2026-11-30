@@ -344,16 +344,24 @@ impl ChildGraph {
         for i in (0..n).rev() {
             planner.record_tree_visit();
             let s = &planner.slots[i];
+            let generation = s.generation.load(Ordering::Acquire);
             if !s.live() {
                 continue;
             }
-            let generation = s.generation.load(Ordering::Acquire);
+            #[cfg(test)]
+            if let Some(hook) = planner.on_graph_slot_live.get() {
+                hook(i);
+            }
             let parent = s.parent.load(Ordering::Acquire);
+            let matches_scope = scope_filter.is_some_and(|target| s.scope() == target);
+            // Discard the snapshot if the slot was recycled between the two generation loads so a
+            // newly opened owner in the same slot is never paired with stale parent/scope fields.
+            if s.generation.load(Ordering::Acquire) != generation {
+                continue;
+            }
             slot_gen[i] = generation;
             slot_parent[i] = parent;
-            if let Some(target_scope) = scope_filter
-                && s.scope() == target_scope
-            {
+            if matches_scope {
                 roots.push(OwnerId {
                     slot: i as u32,
                     generation,
@@ -492,6 +500,8 @@ pub struct Planner {
     #[cfg(test)]
     after_order_offer: OnceLock<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
+    on_graph_slot_live: OnceLock<Arc<dyn Fn(usize) + Send + Sync>>,
+    #[cfg(test)]
     tree_visits: AtomicU64,
     #[cfg(test)]
     admit_item_visits: AtomicU64,
@@ -549,6 +559,8 @@ impl Planner {
             source: Arc::new(GiveBacks::new(weak.clone(), orders_consumer)),
             #[cfg(test)]
             after_order_offer: OnceLock::new(),
+            #[cfg(test)]
+            on_graph_slot_live: OnceLock::new(),
             #[cfg(test)]
             tree_visits: AtomicU64::new(0),
             #[cfg(test)]
@@ -1731,5 +1743,96 @@ mod tests {
             reopened.push(p.open_owner(OwnerSpec::new("re", Priority(10), Scope::Plan(2))));
         }
         assert!(p.end_scope(Scope::Plan(2)).is_clean());
+    }
+
+    #[test]
+    fn child_graph_discards_slot_recycled_mid_snapshot_without_ending_new_owner() {
+        let p = Planner::with_owners(
+            [LocationSpec {
+                kind: LocationKind::Device { ordinal: 0 },
+                capacity: GIB,
+                reserve: 0,
+            }],
+            4,
+        );
+        let root = p.open_owner(OwnerSpec::new("root", Priority(10), Scope::Epoch(1)));
+        let child =
+            p.open_owner(OwnerSpec::new("child", Priority(10), Scope::Epoch(1)).child_of(root));
+        assert_eq!(root.slot, 0);
+        assert_eq!(child.slot, 1);
+
+        let reopened: Arc<OnceLock<OwnerId>> = Arc::new(OnceLock::new());
+        {
+            let p_hook = p.clone();
+            let reopened = reopened.clone();
+            let _ = p.on_graph_slot_live.set(Arc::new(move |slot_idx| {
+                // `ChildGraph::build` walks slots in reverse (`1`, then `0`).
+                if slot_idx == child.slot as usize {
+                    // Recycle `child`'s slot: increments generation while stale `parent`/`scope` remain.
+                    let _ = p_hook.end_owner(child);
+                } else if slot_idx == root.slot as usize {
+                    // Reopen the recycled slot for an unrelated owner before `end_tree_with_graph` runs.
+                    let bystander = p_hook.open_owner(OwnerSpec::new(
+                        "bystander",
+                        Priority(10),
+                        Scope::Process,
+                    ));
+                    assert_eq!(bystander.slot, child.slot);
+                    assert_eq!(bystander.generation, child.generation + 1);
+                    let _ = reopened.set(bystander);
+                }
+            }));
+        }
+
+        assert!(p.end_owner(root).is_clean());
+        let bystander = *reopened
+            .get()
+            .expect("hook reopened recycled slot as bystander");
+        assert!(
+            p.slot(bystander).is(bystander) && p.slot(bystander).live(),
+            "unrelated owner reusing a recycled slot must not be ended by a torn ChildGraph snapshot"
+        );
+        assert!(p.end_owner(bystander).is_clean());
+
+        // Same torn-read protection for `end_scope`: a recycled slot whose stale `scope` matched
+        // the target scope must not be ended after being reopened in another scope.
+        let p2 = Planner::with_owners(
+            [LocationSpec {
+                kind: LocationKind::Device { ordinal: 0 },
+                capacity: GIB,
+                reserve: 0,
+            }],
+            4,
+        );
+        let first = p2.open_owner(OwnerSpec::new("first", Priority(10), Scope::Epoch(2)));
+        let second = p2.open_owner(OwnerSpec::new("second", Priority(10), Scope::Epoch(2)));
+        let reopened_scope: Arc<OnceLock<OwnerId>> = Arc::new(OnceLock::new());
+        {
+            let p_hook = p2.clone();
+            let reopened_scope = reopened_scope.clone();
+            let _ = p2.on_graph_slot_live.set(Arc::new(move |slot_idx| {
+                if slot_idx == second.slot as usize {
+                    let _ = p_hook.end_owner(second);
+                } else if slot_idx == first.slot as usize {
+                    let bystander = p_hook.open_owner(OwnerSpec::new(
+                        "scope-bystander",
+                        Priority(10),
+                        Scope::Process,
+                    ));
+                    assert_eq!(bystander.slot, second.slot);
+                    assert_eq!(bystander.generation, second.generation + 1);
+                    let _ = reopened_scope.set(bystander);
+                }
+            }));
+        }
+        assert!(p2.end_scope(Scope::Epoch(2)).is_clean());
+        let scope_bystander = *reopened_scope
+            .get()
+            .expect("hook reopened recycled slot during end_scope");
+        assert!(
+            p2.slot(scope_bystander).is(scope_bystander) && p2.slot(scope_bystander).live(),
+            "unrelated owner reusing a recycled slot must not be ended by end_scope"
+        );
+        assert!(p2.end_owner(scope_bystander).is_clean());
     }
 }

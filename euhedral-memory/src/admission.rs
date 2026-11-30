@@ -195,11 +195,15 @@ impl Reservation {
 }
 
 impl Planner {
-    /// Places a plan (see the module docs).
-    pub fn admit(self: &Arc<Self>, request: &PlanRequest) -> Result<Admission, Shortfall> {
-        let n = self.locations();
-        let priority = self.priority_of(request.owner);
-        let room = self.room(priority);
+    /// Places `request.items` against `room` (`(free, reclaimable)` per location), spilling then
+    /// dropping optional items lowest priority first. Returns the per-item placement and the
+    /// per-location byte totals, or a [`Shortfall`].
+    fn place_items(
+        &self,
+        request: &PlanRequest,
+        room: &[(u64, u64)],
+    ) -> Result<(Vec<Placed>, Vec<u64>), Shortfall> {
+        let n = room.len();
         let mut placed = vec![Placed::Preferred; request.items.len()];
         // Track per-location running totals in `u128` so multi-item sums and spill trials never
         // overflow `u64` and rollback subtractions remain exact.
@@ -216,12 +220,8 @@ impl Planner {
                 totals[usize::from(loc.0)] -= u128::from(b);
             }
         };
-        let fits = |totals: &[u128]| {
-            totals
-                .iter()
-                .zip(&room)
-                .all(|(&need, &(free, reclaim))| need <= u128::from(free) + u128::from(reclaim))
-        };
+        let cap = |(free, reclaim): (u64, u64)| u128::from(free.saturating_add(reclaim));
+        let fits = |totals: &[u128]| totals.iter().zip(room).all(|(&need, &r)| need <= cap(r));
         for item in &request.items {
             add_list(&mut totals[..n], &item.needs);
         }
@@ -242,10 +242,7 @@ impl Planner {
                 sub_list(&mut trial[..n], &request.items[i].needs);
                 add_list(&mut trial[..n], spill);
                 // Spill only if it does not overfill the spill location.
-                let worse = (0..n).any(|k| {
-                    let (free, reclaim) = room[k];
-                    trial[k] > totals[k] && trial[k] > u128::from(free) + u128::from(reclaim)
-                });
+                let worse = (0..n).any(|k| trial[k] > totals[k] && trial[k] > cap(room[k]));
                 if !worse {
                     placed[i] = Placed::Spilled;
                     totals = trial;
@@ -277,9 +274,9 @@ impl Planner {
         }
         if let Some((loc, (&need, &(free, reclaim)))) = totals[..n]
             .iter()
-            .zip(&room)
+            .zip(room)
             .enumerate()
-            .find(|&(_, (&need, &(free, reclaim)))| need > u128::from(free) + u128::from(reclaim))
+            .find(|&(_, (&need, &r))| need > cap(r))
         {
             return Err(Shortfall {
                 location: LocationId(loc as u16),
@@ -288,10 +285,18 @@ impl Planner {
                 reclaimable: reclaim,
             });
         }
-        let mut bytes: Vec<u64> = totals[..n]
+        let bytes: Vec<u64> = totals[..n]
             .iter()
-            .map(|&need| u64::try_from(need).unwrap_or(u64::MAX))
+            .map(|&need| u64::try_from(need).expect("admitted total fits in u64"))
             .collect();
+        Ok((placed, bytes))
+    }
+
+    /// Places a plan (see the module docs).
+    pub fn admit(self: &Arc<Self>, request: &PlanRequest) -> Result<Admission, Shortfall> {
+        let priority = self.priority_of(request.owner);
+        let room = self.room(priority);
+        let (placed, mut bytes) = self.place_items(request, &room)?;
         let tiers = self.place_tiers(request, &placed, &room, &mut bytes);
         // Give-back first where the free memory alone does not cover it.
         let mut orders = Vec::new();
@@ -410,11 +415,8 @@ mod tests {
             }
             t
         };
-        let fits = |t: &[u128]| {
-            t.iter()
-                .zip(room)
-                .all(|(&need, &(free, reclaim))| need <= u128::from(free) + u128::from(reclaim))
-        };
+        let cap = |(free, reclaim): (u64, u64)| u128::from(free.saturating_add(reclaim));
+        let fits = |t: &[u128]| t.iter().zip(room).all(|(&need, &r)| need <= cap(r));
         let mut placed = vec![Placed::Preferred; items.len()];
         let mut order: Vec<usize> = (0..items.len()).collect();
         order.sort_by(|&a, &b| items[a].priority.cmp(&items[b].priority).then(b.cmp(&a)));
@@ -424,11 +426,11 @@ mod tests {
                     let mut trial = placed.clone();
                     trial[i] = Placed::Spilled;
                     let t = total(&trial);
-                    let worse = t.iter().zip(room).zip(total(&placed)).any(
-                        |((&need, &(free, reclaim)), before)| {
-                            need > before && need > u128::from(free) + u128::from(reclaim)
-                        },
-                    );
+                    let worse = t
+                        .iter()
+                        .zip(room)
+                        .zip(total(&placed))
+                        .any(|((&need, &r), before)| need > before && need > cap(r));
                     if !worse {
                         placed = trial;
                     }
@@ -453,7 +455,7 @@ mod tests {
             .iter()
             .zip(room)
             .enumerate()
-            .find(|&(_, (&need, &(free, reclaim)))| need > u128::from(free) + u128::from(reclaim))
+            .find(|&(_, (&need, &r))| need > cap(r))
         {
             return Err(Shortfall {
                 location: LocationId(loc as u16),
@@ -608,5 +610,32 @@ mod tests {
             visits <= 4 * M as u64,
             "admit must scale linearly: got {visits} item visits for {M} items"
         );
+    }
+
+    #[test]
+    fn admit_refuses_transient_u64_overflow_without_saturating_bytes() {
+        let planner = Planner::new([LocationSpec {
+            kind: LocationKind::Device { ordinal: 0 },
+            capacity: u64::MAX,
+            reserve: 0,
+        }]);
+        let dev = LocationId(0);
+        let owner = planner.open_owner(OwnerSpec::new("plan", Priority(100), Scope::Plan(1)));
+        // Simulate a transient `Planner::room` race where `free + reclaim > u64::MAX`.
+        let room = [(u64::MAX, 4096)];
+        let request = PlanRequest {
+            owner,
+            items: vec![
+                PlanItem::required("a", dev, u64::MAX),
+                PlanItem::required("b", dev, 2048),
+            ],
+        };
+        let err = planner
+            .place_items(&request, &room)
+            .expect_err("total exceeding u64::MAX must return Shortfall, not saturate bytes");
+        assert_eq!(err.location, dev);
+        assert_eq!(err.asked, u64::MAX);
+        assert_eq!(err.free, u64::MAX);
+        assert_eq!(err.reclaimable, 4096);
     }
 }
