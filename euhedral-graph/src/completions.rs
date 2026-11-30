@@ -5,6 +5,7 @@ use std::cell::Cell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::mem;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Weak};
@@ -461,8 +462,9 @@ impl Drop for PollFrame {
     }
 }
 
-/// Logs a caught panic payload and drops it inside `catch_unwind`, so a payload whose `Drop`
-/// panics cannot escape or abort an active unwind.
+/// Logs a caught panic payload and drops it inside `catch_unwind`, leaking any secondary panic
+/// payload if that drop itself panics, so dropping a payload cannot escape or abort an active
+/// unwind.
 fn log_and_drop_panic(label: &str, panic: Box<dyn Any + Send>) {
     let message = panic
         .downcast_ref::<&str>()
@@ -470,7 +472,9 @@ fn log_and_drop_panic(label: &str, panic: Box<dyn Any + Send>) {
         .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
         .unwrap_or("non-string panic payload");
     log::error!("{label} panicked: {message}");
-    let _ = panic::catch_unwind(AssertUnwindSafe(|| drop(panic)));
+    if let Err(inner) = panic::catch_unwind(AssertUnwindSafe(|| drop(panic))) {
+        mem::forget(inner);
+    }
 }
 
 /// Runs `action` inside `catch_unwind`, logging any panic and guarding the payload's drop.
@@ -1119,21 +1123,24 @@ impl Completions {
             drop(pool);
             let (frame, since) = match what {
                 Waits::Ready(op, frame) => {
-                    drop(op);
+                    run_guarded(|| drop(op), "Completions Ready drop");
                     (frame, last_seen)
                 }
                 Waits::Wake(op, frame) => {
-                    drop(op);
+                    run_guarded(|| drop(op), "Completions Wake drop");
                     (frame, last_seen)
                 }
                 Waits::Marker(_, frame) => (frame, last_seen),
                 // The callback's arrival, not the last look: a cell that rings is not polled before it.
                 Waits::Retired(cell, frame) => (frame, cell.arrived_at().unwrap_or(last_seen)),
                 Waits::At(deadline, frame) => (frame, deadline),
-                Waits::Pending(_) => (
-                    yielded.take().expect("a pending that is done yielded"),
-                    last_seen,
-                ),
+                Waits::Pending(op) => {
+                    run_guarded(|| drop(op), "Completions Pending drop");
+                    (
+                        yielded.take().expect("a pending that is done yielded"),
+                        last_seen,
+                    )
+                }
             };
             self.waiting.fetch_sub(1, Ordering::AcqRel);
             // The poll claim is held, so one thread records at a time.
@@ -3867,14 +3874,15 @@ mod tests {
         })
     }
 
-    /// A `Ready` condition whose `Drop` panics when cancelled.
+    /// A `Ready` condition whose `Drop` panics.
     struct PanicsOnReadyDrop {
+        ready: bool,
         drops: Arc<AtomicUsize>,
     }
 
     impl Ready for PanicsOnReadyDrop {
         fn is_ready(&mut self) -> bool {
-            false
+            self.ready
         }
     }
 
@@ -3882,6 +3890,58 @@ mod tests {
         fn drop(&mut self) {
             self.drops.fetch_add(1, Ordering::AcqRel);
             panic!("ready drop panicked");
+        }
+    }
+
+    /// A `Wake` condition whose `Drop` panics.
+    struct PanicsOnWakeDrop {
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Wake for PanicsOnWakeDrop {
+        fn is_ready(&self) -> bool {
+            true
+        }
+    }
+
+    impl Drop for PanicsOnWakeDrop {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::AcqRel);
+            panic!("wake drop panicked");
+        }
+    }
+
+    /// A `Pending` operation whose `Drop` panics after yielding its frame.
+    struct PanicsOnPendingDrop {
+        frame: Option<Box<dyn Frame>>,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Pending for PanicsOnPendingDrop {
+        fn poll(&mut self) -> Option<Box<dyn Frame>> {
+            self.frame.take()
+        }
+    }
+
+    impl Drop for PanicsOnPendingDrop {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::AcqRel);
+            panic!("pending drop panicked");
+        }
+    }
+
+    /// A panic payload whose `Drop` panics with another panicking-drop payload.
+    struct NestedPanicOnDropPayload {
+        drops: Arc<AtomicUsize>,
+        inner_drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for NestedPanicOnDropPayload {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::AcqRel);
+            panic::panic_any(PanicOnDropPayload {
+                drops: self.inner_drops.clone(),
+            });
         }
     }
 
@@ -3906,6 +3966,7 @@ mod tests {
         );
         completions.after(
             Box::new(PanicsOnReadyDrop {
+                ready: false,
                 drops: ready_drops.clone(),
             }),
             drop_probe_frame(2, &executed, &finalized, FinalizerPanic::None),
@@ -4105,7 +4166,7 @@ mod tests {
         assert!(finalized.lock().unwrap().is_empty());
         assert_eq!(completions.pending(), 3);
 
-        // Entry 4 behind the `Closed` marker: cancelled by `reap` via `do_finally` without `execute`.
+        // Entry 4 behind the `Closed` marker: canceled by `reap` via `do_finally` without `execute`.
         queue_behind_the_marker(
             &completions,
             drop_probe_frame(4, &executed, &finalized, FinalizerPanic::None),
@@ -4124,5 +4185,92 @@ mod tests {
 
         assert_eq!(executed.load(Ordering::Acquire), 0);
         assert_eq!(*finalized.lock().unwrap(), [4, 5, 2, 3, 1]);
+    }
+
+    #[test]
+    fn a_panicking_ready_or_pending_drop_in_reap_still_emits_frame_and_clears_waiting() {
+        let (completions, _rig) = setup();
+        let ready_drops = Arc::new(AtomicUsize::new(0));
+        let wake_drops = Arc::new(AtomicUsize::new(0));
+        let pending_drops = Arc::new(AtomicUsize::new(0));
+        let now = Instant::now();
+        let future = now + Duration::from_secs(3600);
+
+        // Completed `Ready` whose `Drop` panics.
+        completions.after(
+            Box::new(PanicsOnReadyDrop {
+                ready: true,
+                drops: ready_drops.clone(),
+            }),
+            tagged(1),
+        );
+        // Kill-switch-canceled `Ready` whose `Drop` panics.
+        let kill = Arc::new(AtomicBool::new(true));
+        completions.after(
+            Box::new(PanicsOnReadyDrop {
+                ready: false,
+                drops: ready_drops.clone(),
+            }),
+            Box::new(Tagged {
+                header: FrameHeader::with_kill_switch(2, Some(kill)),
+            }),
+        );
+        // Completed `Wake` whose `Drop` panics.
+        completions.after_wake(
+            Arc::new(PanicsOnWakeDrop {
+                drops: wake_drops.clone(),
+            }),
+            tagged(3),
+        );
+        // Completed `Pending` whose `Drop` panics after yielding its continuation frame.
+        completions.register(Box::new(PanicsOnPendingDrop {
+            frame: Some(tagged(4)),
+            drops: pending_drops.clone(),
+        }));
+        // Trailing due timer and future timer prove the scan finished and refreshed `next_at`/`blind`.
+        completions.at(now - Duration::from_secs(1), tagged(5));
+        completions.at(future, tagged(6));
+
+        assert_eq!(completions.reap(), 5);
+        assert_eq!(ready_drops.load(Ordering::Acquire), 2);
+        assert_eq!(wake_drops.load(Ordering::Acquire), 1);
+        assert_eq!(pending_drops.load(Ordering::Acquire), 1);
+        assert_eq!(completions.waiting.load(Ordering::Acquire), 1);
+        assert_eq!(completions.pending(), 6);
+        assert!(!completions.blind.load(Ordering::Relaxed));
+        assert_eq!(
+            completions.next_at.load(Ordering::Relaxed),
+            completions.nanos(future)
+        );
+
+        let mut emitted = Vec::new();
+        let mut alive = Vec::new();
+        completions.pull(
+            &mut |frame| {
+                emitted.push(frame.header().id_hash());
+                alive.push(frame.header().is_alive());
+                frame.do_finally();
+            },
+            &mut |_| false,
+            u64::MAX,
+        );
+        assert_eq!(emitted, [1, 2, 3, 4, 5]);
+        assert_eq!(alive, [true, false, true, true, true]);
+        assert_eq!(completions.pending(), 1);
+    }
+
+    #[test]
+    fn a_panicking_secondary_payload_drop_is_contained_without_unwinding() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let inner_drops = Arc::new(AtomicUsize::new(0));
+        log_and_drop_panic(
+            "secondary payload test",
+            Box::new(NestedPanicOnDropPayload {
+                drops: drops.clone(),
+                inner_drops: inner_drops.clone(),
+            }),
+        );
+        assert_eq!(drops.load(Ordering::Acquire), 1);
+        assert_eq!(inner_drops.load(Ordering::Acquire), 0);
     }
 }
