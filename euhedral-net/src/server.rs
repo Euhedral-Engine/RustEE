@@ -716,7 +716,27 @@ impl LatticeSource for Shared {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{ErrorKind, Read, Write};
+    use std::net::SocketAddr;
+    #[allow(
+        clippy::disallowed_types,
+        reason = "test fixture: one-shot channel for stop notification in unit tests"
+    )]
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::thread::yield_now;
+
+    use euhedral_core::config::{FragmentConfig, IdlePolicy, LatticeConfig};
+    use euhedral_core::frames::FrameError;
+    use euhedral_core::impls::{BaseCloneableObject, DefaultExecutor};
+    use euhedral_core::ingest::IngestSink;
+    use euhedral_hardware_utils::affinity;
+
     use super::*;
+    use crate::message::Response;
+    use crate::parse::{Progress, ResponseParser};
+
+    /// Generous hang guard only: decides nothing except a hung test.
+    const HANG_GUARD: Duration = Duration::from_secs(30);
 
     /// A listener driven by hand: no lattice, the `AsyncIo` reaped and pulled by the test, the listener's events
     /// run by the test in the order its inbox holds them.
@@ -846,5 +866,480 @@ mod tests {
         let ls = shared.listener.enter();
         assert!(ls.accepting.is_none(), "a later event armed an accept");
         assert!(!ls.retrying, "a later event armed a retry");
+    }
+
+    /// A frame that signals the test thread once it runs.
+    struct NotifyFrame {
+        header: FrameHeader,
+        #[allow(
+            clippy::disallowed_types,
+            reason = "test fixture: signals the test thread when the stop notification runs"
+        )]
+        tx: Sender<()>,
+    }
+
+    impl Frame for NotifyFrame {
+        fn header(&self) -> &FrameHeader {
+            &self.header
+        }
+
+        fn header_mut(&mut self) -> &mut FrameHeader {
+            &mut self.header
+        }
+
+        fn execute(&mut self) -> Result<(), FrameError> {
+            let _ = self.tx.send(());
+            Ok(())
+        }
+    }
+
+    #[allow(
+        clippy::disallowed_types,
+        reason = "test fixture: creates a one-shot channel for the stop notification"
+    )]
+    fn stop_signal() -> (Box<dyn Frame>, Receiver<()>) {
+        let (tx, rx) = channel();
+        (
+            Box::new(NotifyFrame {
+                header: FrameHeader::new(7),
+                tx,
+            }),
+            rx,
+        )
+    }
+
+    fn test_lattice() -> Arc<ControlPlaneLattice> {
+        let allowed = affinity::base_mask();
+        let cpus: Vec<usize> = allowed.iter().take(2).collect();
+        assert!(!cpus.is_empty(), "this process must be allowed on a CPU");
+        let park = Duration::from_micros(100);
+        let idle = IdlePolicy::fixed(park, IdlePolicy::DEFAULT_CONTENTION_HALF_LIFE)
+            .unwrap()
+            .with_unproductive_park(park);
+        let fragment = FragmentConfig::default().with_idle_policy(idle);
+        let mut config = LatticeConfig::new(Arc::new(BaseCloneableObject::new(
+            fragment,
+            DefaultExecutor::new(),
+        )));
+        config.name = "net-cap-unit-test".into();
+        config.shard_name = "net-cap-unit-test".into();
+        config.allowed_cpus = cpus.into_iter().collect();
+        config.shutdown_timeout = Duration::from_secs(5);
+        config.startup_timeout = Duration::from_secs(10);
+        let lattice = ControlPlaneLattice::new(config).unwrap();
+        lattice.start().unwrap();
+        lattice
+    }
+
+    /// A loopback peer for unit tests of the server's connection cap.
+    struct TestPeer {
+        stream: TcpStream,
+        buf: Vec<u8>,
+    }
+
+    impl TestPeer {
+        fn connect(addr: SocketAddr) -> TestPeer {
+            let stream = TcpStream::connect(addr).unwrap();
+            stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
+            TestPeer {
+                stream,
+                buf: Vec::new(),
+            }
+        }
+
+        fn send(&mut self, bytes: &[u8]) {
+            self.stream.write_all(bytes).unwrap();
+        }
+
+        fn read_response(&mut self) -> Response {
+            let mut parser = ResponseParser::new(Limits::default());
+            let mut chunk = [0u8; 4096];
+            loop {
+                if !self.buf.is_empty() {
+                    let (used, progress) = parser.feed(&self.buf).expect("valid HTTP response");
+                    self.buf.drain(..used);
+                    match progress {
+                        Progress::Complete(response) => return response,
+                        Progress::HeadComplete { .. } => continue,
+                        Progress::NeedMore => {}
+                    }
+                }
+                let n = read_on(&mut self.stream, &mut chunk).expect("peer read response");
+                assert!(n > 0, "peer closed before completing response");
+                self.buf.extend_from_slice(&chunk[..n]);
+            }
+        }
+
+        fn expect_closed(&mut self) {
+            let mut byte = [0u8; 1];
+            let n = read_on(&mut self.stream, &mut byte).expect("peer read EOF");
+            assert_eq!(n, 0, "peer still sent bytes after close");
+        }
+    }
+
+    fn read_on(stream: &mut TcpStream, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            match stream.read(buf) {
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                other => return other,
+            }
+        }
+    }
+
+    /// Drives the listener (`Shared`) synchronously on the test thread while accepted connections and `AsyncIo`
+    /// run on a real lattice. Because `Shared` is never attached to the lattice, no worker enters `Shared::listener`,
+    /// so every transition of `ls.open` and `ls.accepting` is observed immediately after `run_event` with zero races.
+    struct CapHarness {
+        lattice: Arc<ControlPlaneLattice>,
+        io: Arc<AsyncIo>,
+        sink: Arc<QueueIngestSink>,
+        shared: Arc<Shared>,
+        addr: SocketAddr,
+        closed: bool,
+    }
+
+    impl CapHarness {
+        fn start(max_connections: usize) -> CapHarness {
+            let lattice = test_lattice();
+            let io = AsyncIo::open().unwrap();
+            let sink = Arc::new(QueueIngestSink::new());
+            let timers = Completions::without_lanes();
+            lattice.add_upstream(io.clone()).unwrap();
+            lattice.add_upstream(sink.delegate()).unwrap();
+            lattice.add_upstream(timers.clone()).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let config = ServerConfig {
+                max_connections,
+                read_limit: None,
+                idle_limit: None,
+                write_limit: None,
+                ..ServerConfig::default()
+            };
+            let handler = Arc::new(|request: Request, reply: Responder| {
+                reply.send(Response::with_status(200).with_body(request.target.into_bytes()));
+                no_work()
+            });
+            let shared = new_shared(
+                Arc::downgrade(&lattice),
+                &io,
+                sink.clone(),
+                listener,
+                config,
+                handler,
+                timers,
+            );
+            let harness = CapHarness {
+                lattice,
+                io,
+                sink,
+                shared,
+                addr,
+                closed: false,
+            };
+            harness.shared.post_listener(ListenerEvent::Start);
+            harness.run_inbox();
+            harness
+        }
+
+        fn connect(&self) -> TestPeer {
+            TestPeer::connect(self.addr)
+        }
+
+        fn run_inbox(&self) {
+            while let Some(event) = self.shared.station.take_event() {
+                self.shared.run_event(event);
+            }
+        }
+
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "test fixture: waits for AsyncIo or a connection on the lattice to post the next listener event"
+        )]
+        fn next_event(&self, what: &str) -> ListenerEvent {
+            let deadline = Instant::now() + HANG_GUARD;
+            loop {
+                if let Some(event) = self.shared.station.take_event() {
+                    return event;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for listener event: {what}"
+                );
+                yield_now();
+            }
+        }
+
+        fn step_accepted(&self) {
+            let event = self.next_event("accepted connection");
+            assert!(
+                matches!(event, ListenerEvent::Accepted(Ok(_))),
+                "expected ListenerEvent::Accepted(Ok(_))"
+            );
+            self.shared.run_event(event);
+        }
+
+        fn step_closed(&self) {
+            let event = self.next_event("connection closed");
+            assert!(
+                matches!(event, ListenerEvent::Closed(_)),
+                "expected ListenerEvent::Closed(_)"
+            );
+            self.shared.run_event(event);
+        }
+
+        fn open(&self) -> usize {
+            self.shared.listener.enter().open
+        }
+
+        fn accepting_op_id(&self) -> Option<OpId> {
+            self.shared.listener.enter().accepting
+        }
+
+        fn is_accepting(&self) -> bool {
+            self.accepting_op_id().is_some()
+        }
+
+        fn has_pending_event(&self) -> bool {
+            self.shared.station.has_event()
+        }
+
+        fn counters(&self) -> Counters {
+            self.shared.counters.snapshot()
+        }
+
+        fn finished(&self) -> bool {
+            let ls = self.shared.listener.enter();
+            ls.finished && ls.completed
+        }
+
+        fn finish(mut self) {
+            let (frame, stopped) = stop_signal();
+            self.shared.stop_requested.store(true, Ordering::Release);
+            self.shared.post_listener(ListenerEvent::Stop(frame));
+            self.shared.post_listener(ListenerEvent::Released);
+            self.run_inbox();
+            while !self.finished() {
+                let event = self.next_event("listener stop completion");
+                self.shared.run_event(event);
+            }
+            stopped
+                .recv_timeout(HANG_GUARD)
+                .expect("the server did not report that it stopped");
+            assert_eq!(self.counters().open, 0, "a connection is still counted");
+            assert_eq!(self.io.pending(), 0, "an operation is still pending");
+            self.shutdown_lattice();
+        }
+
+        fn shutdown_lattice(&mut self) {
+            if !self.closed {
+                self.closed = true;
+                self.sink.complete_gracefully();
+                self.lattice.close();
+            }
+        }
+    }
+
+    impl Drop for CapHarness {
+        fn drop(&mut self) {
+            self.shutdown_lattice();
+        }
+    }
+
+    /// With `max_connections == 0`, `arm_accept` never arms an accept on start, retry, or spurious close.
+    #[test]
+    fn max_connections_zero_never_arms_accept() {
+        let harness = CapHarness::start(0);
+        assert_eq!(harness.open(), 0);
+        assert!(
+            !harness.is_accepting(),
+            "accept must not be armed when max_connections is 0"
+        );
+        assert_eq!(harness.io.pending(), 0);
+
+        harness.shared.post_listener(ListenerEvent::Retry);
+        harness.shared.post_listener(ListenerEvent::Closed(0));
+        harness.run_inbox();
+        assert!(
+            !harness.is_accepting(),
+            "retry or close must not arm accept when max_connections is 0"
+        );
+        assert_eq!(harness.io.pending(), 0);
+
+        harness.finish();
+    }
+
+    /// With `max_connections == 1`, accept is armed while `open == 0`, withheld as soon as `open == 1` (leaving a
+    /// waiting peer in the kernel backlog), re-armed immediately on `ListenerEvent::Closed`, and accepts and serves
+    /// the waiting peer cleanly.
+    #[test]
+    fn max_connections_one_withholds_accept_at_cap_and_rearms_on_close() {
+        let harness = CapHarness::start(1);
+        assert_eq!(harness.open(), 0);
+        assert!(
+            harness.is_accepting(),
+            "accept must be armed while open (0) < max_connections (1)"
+        );
+
+        let mut first = harness.connect();
+        harness.step_accepted();
+        assert_eq!(harness.open(), 1);
+        assert!(
+            !harness.is_accepting(),
+            "accept must be withheld once open (1) == max_connections (1)"
+        );
+        assert_eq!(harness.counters().accepted, 1);
+        assert_eq!(harness.counters().open, 1);
+
+        // Queue a waiting peer in the kernel backlog while the first connection holds the cap.
+        let mut waiting = harness.connect();
+        waiting.send(b"GET /waiting HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+
+        // Serve a keep-alive request on the open connection to confirm the lattice and AsyncIo are running while
+        // the waiting connection remains unaccepted in the backlog.
+        first.send(b"GET /first HTTP/1.1\r\nHost: t\r\n\r\n");
+        let reply = first.read_response();
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.body, b"/first");
+        assert_eq!(harness.open(), 1);
+        assert!(!harness.is_accepting());
+        assert!(
+            !harness.has_pending_event(),
+            "no accept completion may arrive while accept is withheld at the cap"
+        );
+        assert_eq!(harness.counters().accepted, 1);
+
+        // A retry event at the cap must not arm accept either.
+        harness.shared.post_listener(ListenerEvent::Retry);
+        harness.run_inbox();
+        assert!(
+            !harness.is_accepting(),
+            "retry must not arm accept while at max_connections"
+        );
+
+        // Closing the open connection drops open below the cap and immediately re-arms accept.
+        drop(first);
+        harness.step_closed();
+        assert_eq!(harness.open(), 0);
+        assert!(
+            harness.is_accepting(),
+            "accept must re-arm as soon as an open connection closes"
+        );
+        assert_eq!(harness.counters().open, 0);
+
+        // The waiting connection is accepted from the kernel backlog, re-engages the cap, and is served cleanly.
+        harness.step_accepted();
+        assert_eq!(harness.open(), 1);
+        assert!(
+            !harness.is_accepting(),
+            "accept must be withheld again once the waiting connection fills the cap"
+        );
+        assert_eq!(harness.counters().accepted, 2);
+
+        let reply = waiting.read_response();
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.body, b"/waiting");
+        waiting.expect_closed();
+        drop(waiting);
+
+        harness.step_closed();
+        assert_eq!(harness.open(), 0);
+        assert!(
+            harness.is_accepting(),
+            "accept must re-arm after the waiting connection closes"
+        );
+
+        harness.finish();
+    }
+
+    /// With `max_connections == 2`, accept stays armed while `open < 2`, is withheld at `open == 2`, re-arms when
+    /// one connection closes so a third waiting peer is served, and does not arm a duplicate accept on a second close.
+    #[test]
+    fn max_connections_two_keeps_accept_armed_below_cap_then_withholds_and_rearms_on_close() {
+        let harness = CapHarness::start(2);
+        assert_eq!(harness.open(), 0);
+        assert!(
+            harness.is_accepting(),
+            "accept must be armed while open (0) < max_connections (2)"
+        );
+
+        let mut first = harness.connect();
+        harness.step_accepted();
+        assert_eq!(harness.open(), 1);
+        assert!(
+            harness.is_accepting(),
+            "accept must stay armed while open (1) < max_connections (2)"
+        );
+
+        let mut second = harness.connect();
+        harness.step_accepted();
+        assert_eq!(harness.open(), 2);
+        assert!(
+            !harness.is_accepting(),
+            "accept must be withheld once open (2) == max_connections (2)"
+        );
+        assert_eq!(harness.counters().accepted, 2);
+        assert_eq!(harness.counters().open, 2);
+
+        // Queue a third connection while both open connections remain active.
+        let mut third = harness.connect();
+        third.send(b"GET /third HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+
+        first.send(b"GET /first HTTP/1.1\r\nHost: t\r\n\r\n");
+        let first_reply = first.read_response();
+        assert_eq!(first_reply.status, 200);
+        assert_eq!(first_reply.body, b"/first");
+
+        second.send(b"GET /second HTTP/1.1\r\nHost: t\r\n\r\n");
+        let second_reply = second.read_response();
+        assert_eq!(second_reply.status, 200);
+        assert_eq!(second_reply.body, b"/second");
+
+        assert_eq!(harness.open(), 2);
+        assert!(!harness.is_accepting());
+        assert!(!harness.has_pending_event());
+        assert_eq!(harness.counters().accepted, 2);
+
+        // Closing the first connection drops open to 1 and immediately re-arms accept.
+        drop(first);
+        harness.step_closed();
+        assert_eq!(harness.open(), 1);
+        assert!(
+            harness.is_accepting(),
+            "accept must re-arm when open drops from 2 to 1"
+        );
+
+        // The third connection is accepted from the backlog and fills the cap again.
+        harness.step_accepted();
+        assert_eq!(harness.open(), 2);
+        assert!(
+            !harness.is_accepting(),
+            "accept must be withheld again once open returns to 2"
+        );
+        assert_eq!(harness.counters().accepted, 3);
+
+        let third_reply = third.read_response();
+        assert_eq!(third_reply.status, 200);
+        assert_eq!(third_reply.body, b"/third");
+        third.expect_closed();
+        drop(third);
+
+        // Closing the third connection re-arms accept; closing the second keeps the same pending accept.
+        harness.step_closed();
+        assert_eq!(harness.open(), 1);
+        let armed_id = harness
+            .accepting_op_id()
+            .expect("accept must re-arm when open drops from 2 to 1");
+
+        drop(second);
+        harness.step_closed();
+        assert_eq!(harness.open(), 0);
+        assert_eq!(
+            harness.accepting_op_id(),
+            Some(armed_id),
+            "a second close while accept is already armed must keep the existing accept"
+        );
+
+        harness.finish();
     }
 }

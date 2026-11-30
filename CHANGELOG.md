@@ -3,6 +3,18 @@
 Changes to the lattice's execution model, newest first. Each entry says what changed, why, how to use it, its exact
 semantics and the tests that pin it.
 
+## Deterministic unit tests pin `Server`'s `max_connections` accept cap (`euhedral-net`) (2026-11-29)
+
+**What.** Added deterministic unit tests in `euhedral-net/src/server.rs` (`mod tests`) covering `ServerConfig::max_connections` at `0`, `1`, and `2`, driving the listener's event loop synchronously on the test thread while accepted connections and `AsyncIo` run on a real lattice.
+
+**Why.** Verifying the connection cap solely through end-to-end observation cannot directly assert `ListenerState::accepting` right after each `Accepted` and `Closed` transition without races or timing windows, and adding test counters on the hot path would cost production builds. Driving `Shared` directly in `#[cfg(test)]` keeps production builds unchanged while pinning `arm_accept`'s exact boundary condition and re-arm behavior.
+
+**How to use.** No API or runtime behavior changes. Run `cargo test -p euhedral-net --lib server::tests::max_connections` to execute the cap tests.
+
+**Semantics.** No change to `Server` behavior: `arm_accept` arms an accept while `open < max_connections`, withholds arming once `open >= max_connections` (including `max_connections == 0` and `Retry` events at the cap), and re-arms accept on `ListenerEvent::Closed` once `open` drops below `max_connections` without double-arming when an accept is already in flight. No extra fields, counters, or instructions exist in non-test builds.
+
+**Tests.** `euhedral-net` unit tests (`server::tests`): `max_connections_zero_never_arms_accept`, `max_connections_one_withholds_accept_at_cap_and_rearms_on_close`, and `max_connections_two_keeps_accept_armed_below_cap_then_withholds_and_rearms_on_close` (all three fail deterministically if `>=` in `arm_accept` is weakened to `>`, and the non-zero cap tests fail deterministically if `ListenerEvent::Closed` omits `arm_accept`).
+
 ## `Planner::orders_pending` counts before offering, and `GiveBacks` / `Moves` use `MpscQueue` (memory) (2026-11-29)
 
 **What.** `Planner::claim_or_reclaim` now increments `orders_pending` before offering a give-back order to its queue, and rolls back `orders_pending` and the `ordered` byte counters cleanly if an offer were ever refused. Both `Planner`'s give-back order queue and `Mover`'s move completion queue now use unbounded `MpscQueue` instead of `MpmcQueue`, with the single `Consumer` handle held inside `GiveBacks`'s and `Moves`'s `SourceCell` state; `Mover::finish_task` delivers inline rather than silently dropping if an offer were ever refused.
