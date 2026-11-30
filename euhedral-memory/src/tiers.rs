@@ -19,13 +19,16 @@
 //! (the source's `request` and `pull` do no heavy work of their own). Nothing takes a lock: residents are cells of
 //! atomics, moves and free slots go through lock-free queues.
 
+use std::cmp::Reverse;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use euhedral_core::frames::{Frame, FrameError, FrameHeader, RunnableFrame};
 use euhedral_core::generics::{KeyPacing, KeySlot, LatticeReceiver, LatticeSource, SourceCell};
+use euhedral_data_structures::collections::IndexedHeap;
 use euhedral_data_structures::queues::{Consumer, MpmcQueue, MpscQueue, Multi, Producer, Single};
+use euhedral_data_structures::sync::ClaimCell;
 use euhedral_graph::{DeviceQueue, Marker};
 use euhedral_hashing::hasher_api::mix_with_zero_check;
 
@@ -417,6 +420,8 @@ struct Cell {
     claim: AtomicPtr<Claim>,
     handler: AtomicPtr<MoveHandler>,
     cancelled: AtomicBool,
+    /// Set when the cell's residency state/location/home changed and queued for heap reconciliation.
+    dirty: AtomicBool,
 }
 
 impl Cell {
@@ -432,6 +437,7 @@ impl Cell {
             claim: AtomicPtr::new(std::ptr::null_mut()),
             handler: AtomicPtr::new(std::ptr::null_mut()),
             cancelled: AtomicBool::new(false),
+            dirty: AtomicBool::new(false),
         }
     }
 
@@ -512,6 +518,157 @@ struct MoveTask {
     give_back: bool,
 }
 
+struct EvictRequest {
+    tier: usize,
+    priority: Priority,
+    count: u32,
+    give_back: bool,
+}
+
+/// Per-tier indexed heaps for `O(log R)` eviction and bring-back selection, owned behind a
+/// [`ClaimCell`] and kept synchronized through the lock-free `dirty` cell queue.
+///
+/// Preallocated to the mover's resident capacity so steady-state updates do not allocate.
+struct ResidentIndex {
+    dirty: Consumer<u32, Single>,
+    pending_evicts: Consumer<EvictRequest, Single>,
+    /// Per tier `t`, `RESIDENT` cells currently located at `t`, ordered by `(priority, index)` so
+    /// the lowest-priority (and lowest-index on tie) resident is evicted first.
+    evictable: Vec<IndexedHeap<(u16, usize)>>,
+    /// Per home tier `h`, `RESIDENT` cells whose home is `h` and current tier is slower than `h`,
+    /// ordered by `Reverse((priority, index))` so the highest-priority (and highest-index on tie)
+    /// resident comes home first.
+    spilled: Vec<IndexedHeap<Reverse<(u16, usize)>>>,
+    /// Current `evictable` tier for each cell index, if present.
+    cell_evict_tier: Vec<Option<usize>>,
+    /// Current `spilled` home tier for each cell index, if present.
+    cell_spilled_home: Vec<Option<usize>>,
+    /// Current `waiting_spilled` home tier for each cell index (`BUSY | MOVING` while slower than
+    /// `home`), if counted.
+    cell_waiting_home: Vec<Option<usize>>,
+    /// Per home tier `h`, count of `BUSY | MOVING` cells with `home == h < location`.
+    waiting_spilled: Vec<usize>,
+}
+
+impl ResidentIndex {
+    fn new(
+        tiers: usize,
+        residents: usize,
+        dirty: Consumer<u32, Single>,
+        pending_evicts: Consumer<EvictRequest, Single>,
+    ) -> Self {
+        Self {
+            dirty,
+            pending_evicts,
+            evictable: (0..tiers)
+                .map(|_| IndexedHeap::with_capacity(residents))
+                .collect(),
+            spilled: (0..tiers)
+                .map(|_| IndexedHeap::with_capacity(residents))
+                .collect(),
+            cell_evict_tier: vec![None; residents],
+            cell_spilled_home: vec![None; residents],
+            cell_waiting_home: vec![None; residents],
+            waiting_spilled: vec![0; tiers],
+        }
+    }
+
+    fn drain_dirty(&mut self, mover: &Mover) {
+        while let Some(index) = self.dirty.poll() {
+            self.reconcile_cell(mover, index as usize);
+        }
+    }
+
+    fn reconcile_cell(&mut self, mover: &Mover, index: usize) {
+        mover.record_index_step();
+        let c = &mover.cells[index];
+        // Synchronize with `mark_dirty`'s `SeqCst` swap so field reads observe all prior writes,
+        // and any concurrent write that follows will re-enqueue `index`.
+        let _ = c.dirty.swap(false, Ordering::SeqCst);
+        let state = c.state.load(Ordering::Acquire);
+        let (target_evict, target_spilled, target_waiting) = match state {
+            RESIDENT => {
+                let loc = LocationId(c.location.load(Ordering::Acquire));
+                let home = LocationId(c.home.load(Ordering::Acquire));
+                let prio = c.priority.load(Ordering::Acquire);
+                let loc_tier = mover.tier(loc);
+                let home_tier = mover.tier(home);
+                let evict = loc_tier.map(|t| (t, prio));
+                let spilled = match (home_tier, loc_tier) {
+                    (Some(h), Some(lt)) if h < lt => Some((h, prio)),
+                    _ => None,
+                };
+                (evict, spilled, None)
+            }
+            BUSY | MOVING => {
+                let loc = LocationId(c.location.load(Ordering::Acquire));
+                let home = LocationId(c.home.load(Ordering::Acquire));
+                let loc_tier = mover.tier(loc);
+                let home_tier = mover.tier(home);
+                let waiting = match (home_tier, loc_tier) {
+                    (Some(h), Some(lt)) if h < lt => Some(h),
+                    _ => None,
+                };
+                (None, None, waiting)
+            }
+            _ => (None, None, None),
+        };
+        self.sync_cell(index, target_evict, target_spilled, target_waiting);
+    }
+
+    fn sync_cell(
+        &mut self,
+        index: usize,
+        target_evict: Option<(usize, u16)>,
+        target_spilled: Option<(usize, u16)>,
+        target_waiting: Option<usize>,
+    ) {
+        match (self.cell_evict_tier[index], target_evict) {
+            (Some(old_t), Some((new_t, prio))) if old_t == new_t => {
+                let _ = self.evictable[new_t].set(index, (prio, index));
+            }
+            (old, new) => {
+                if let Some(old_t) = old {
+                    let _ = self.evictable[old_t].remove(index);
+                }
+                if let Some((new_t, prio)) = new {
+                    let _ = self.evictable[new_t].set(index, (prio, index));
+                    self.cell_evict_tier[index] = Some(new_t);
+                } else {
+                    self.cell_evict_tier[index] = None;
+                }
+            }
+        }
+
+        match (self.cell_spilled_home[index], target_spilled) {
+            (Some(old_h), Some((new_h, prio))) if old_h == new_h => {
+                let _ = self.spilled[new_h].set(index, Reverse((prio, index)));
+            }
+            (old, new) => {
+                if let Some(old_h) = old {
+                    let _ = self.spilled[old_h].remove(index);
+                }
+                if let Some((new_h, prio)) = new {
+                    let _ = self.spilled[new_h].set(index, Reverse((prio, index)));
+                    self.cell_spilled_home[index] = Some(new_h);
+                } else {
+                    self.cell_spilled_home[index] = None;
+                }
+            }
+        }
+
+        if self.cell_waiting_home[index] != target_waiting {
+            if let Some(old_h) = self.cell_waiting_home[index] {
+                self.waiting_spilled[old_h] -= 1;
+            }
+            if let Some(new_h) = target_waiting {
+                self.waiting_spilled[new_h] += 1;
+            }
+            self.cell_waiting_home[index] = target_waiting;
+        }
+    }
+}
+
 /// The tiers, their residents and the moves between them.
 pub struct Mover {
     planner: Arc<Planner>,
@@ -522,6 +679,16 @@ pub struct Mover {
     staging: Option<usize>,
     cells: Box<[Cell]>,
     free_cells: Queue<u32>,
+    /// Multi-producer end of the dirty-cell queue reconciled into `index`.
+    dirty: Producer<u32, Multi>,
+    /// Multi-producer end of deferred eviction requests handed off when `index` is contended.
+    pending_evicts: Producer<EvictRequest, Multi>,
+    /// Wakeup flag for deferred eviction requests (paired with `ClaimGuard::release_seq_cst`).
+    pending_evicts_flag: AtomicBool,
+    /// Wakeup flag for deferred bring-back passes (paired with `ClaimGuard::release_seq_cst`).
+    pending_bring_back: AtomicBool,
+    /// Per-tier indexed heaps for eviction and bring-back selection.
+    index: ClaimCell<ResidentIndex>,
     moves: Queue<Box<MoveTask>>,
     in_flight: AtomicU32,
     /// Multi-producer end of the unbounded completion queue; its sole consumer lives in [`Moves`].
@@ -534,6 +701,8 @@ pub struct Mover {
     /// A pump found a spilled resident that it could not bring home although its home has room (the resident was
     /// busy, or the move could not start): the next pump is due, paced like the polling of copies.
     retry: AtomicBool,
+    #[cfg(test)]
+    index_steps: AtomicU64,
 }
 
 impl fmt::Debug for Mover {
@@ -565,6 +734,13 @@ impl Mover {
         let dq = MpscQueue::<(MoveHandler, MoveDone)>::new(n);
         let done_producer = dq.producer();
         let done_consumer = dq.consumer();
+        let dirty_q = MpscQueue::<u32>::new(n);
+        let dirty_producer = dirty_q.producer();
+        let dirty_consumer = dirty_q.consumer();
+        let evict_q = MpscQueue::<EvictRequest>::new(16);
+        let evict_producer = evict_q.producer();
+        let evict_consumer = evict_q.consumer();
+        let tier_count = pools.len();
         let staging = staging.and_then(|l| pools.iter().position(|p| p.location == l));
         // The slots the pools were made with are not a change: nothing is due until one frees.
         let frees = pools
@@ -578,6 +754,16 @@ impl Mover {
             staging,
             cells: (0..residents).map(|_| Cell::new()).collect(),
             free_cells,
+            dirty: dirty_producer,
+            pending_evicts: evict_producer,
+            pending_evicts_flag: AtomicBool::new(false),
+            pending_bring_back: AtomicBool::new(false),
+            index: ClaimCell::new(ResidentIndex::new(
+                tier_count,
+                residents as usize,
+                dirty_consumer,
+                evict_consumer,
+            )),
             moves: (mq.producer(), mq.consumer()),
             in_flight: AtomicU32::new(0),
             done: done_producer,
@@ -585,6 +771,8 @@ impl Mover {
             moves_started: AtomicU64::new(0),
             pumped_frees: AtomicU64::new(frees),
             retry: AtomicBool::new(false),
+            #[cfg(test)]
+            index_steps: AtomicU64::new(0),
         })
     }
 
@@ -658,7 +846,7 @@ impl Mover {
             }
             if t == start {
                 // Make room at home for later: the lowest-priority resident there below this one moves down.
-                self.evict(start, priority, false);
+                self.request_evict(start, priority, 1, false);
             }
         }
         let Some((t, (slot, claim))) = placed else {
@@ -685,6 +873,7 @@ impl Mover {
         c.handler
             .store(Box::into_raw(Box::new(on_moved)), Ordering::Release);
         c.state.store(RESIDENT, Ordering::Release);
+        self.mark_dirty(index);
         Ok(ResidentId { index, generation })
     }
 
@@ -723,6 +912,7 @@ impl Mover {
         c.location.store(NO_LOCATION, Ordering::Release);
         c.generation.fetch_add(1, Ordering::AcqRel);
         c.state.store(FREE, Ordering::Release);
+        self.mark_dirty(index);
         let _ = self.free_cells.0.offer(index);
     }
 
@@ -737,9 +927,14 @@ impl Mover {
             return Err(MoveError::NotResident);
         }
         let home = c.home.swap(to.0, Ordering::AcqRel);
+        self.mark_dirty(id.index);
         self.start_move(id, to, false).inspect_err(|_| {
             c.home.store(home, Ordering::Release);
             c.state.store(RESIDENT, Ordering::Release);
+            self.mark_dirty(id.index);
+            if c.cancelled.swap(false, Ordering::AcqRel) {
+                self.release(id);
+            }
         })
     }
 
@@ -750,6 +945,7 @@ impl Mover {
         c.state
             .compare_exchange(RESIDENT, BUSY, Ordering::AcqRel, Ordering::Acquire)
             .ok()?;
+        self.mark_dirty(id.index);
         let r = (c.generation.load(Ordering::Acquire) == id.generation).then(|| {
             let loc = LocationId(c.location.load(Ordering::Acquire));
             let addr = self
@@ -758,6 +954,7 @@ impl Mover {
             f(loc, addr)
         });
         c.state.store(RESIDENT, Ordering::Release);
+        self.mark_dirty(id.index);
         // A release that came while it was busy.
         if c.cancelled.swap(false, Ordering::AcqRel) {
             self.release(id);
@@ -1027,6 +1224,7 @@ impl Mover {
             c.slot.store(dest.slot, Ordering::Release);
             c.put_claim(dest.claim);
             c.state.store(RESIDENT, Ordering::Release);
+            self.mark_dirty(id.index);
             // A release that came between the flag's read and now: honour it.
             if c.cancelled.swap(false, Ordering::AcqRel) {
                 self.release(id);
@@ -1040,39 +1238,141 @@ impl Mover {
         }
     }
 
+    /// Marks cell `index` for reconciliation into the per-tier heaps on the next index access.
+    fn mark_dirty(&self, index: u32) {
+        let c = &self.cells[index as usize];
+        if !c.dirty.swap(true, Ordering::SeqCst) {
+            let _ = self.dirty.offer(index);
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn record_index_step(&self) {
+        self.index_steps.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(not(test))]
+    #[inline]
+    fn record_index_step(&self) {}
+
     /// Whether a resident of tier `t` can spill (a slower tier exists): its slot is then an elastic holding, so a
     /// higher-priority claim sees it as reclaimable and the give-back order comes to the mover.
     fn spillable(&self, t: usize) -> bool {
         t + 1 < self.pools.len()
     }
 
+    fn has_pending_index_work(&self) -> bool {
+        self.pending_evicts_flag.load(Ordering::SeqCst)
+            || self.pending_bring_back.load(Ordering::SeqCst)
+    }
+
+    fn process_pending(&self, idx: &mut ResidentIndex) {
+        if self.pending_evicts_flag.swap(false, Ordering::SeqCst) {
+            while let Some(req) = idx.pending_evicts.poll() {
+                for _ in 0..req.count {
+                    if !self.evict_one(idx, req.tier, req.priority, req.give_back) {
+                        break;
+                    }
+                }
+            }
+        }
+        if self.pending_bring_back.swap(false, Ordering::SeqCst) {
+            self.bring_back_with_index(idx);
+        }
+    }
+
+    fn drain_index(&self) {
+        loop {
+            let Some(mut idx) = self.index.try_claim() else {
+                return;
+            };
+            self.process_pending(&mut idx);
+            idx.release_seq_cst();
+            if !self.has_pending_index_work() {
+                return;
+            }
+        }
+    }
+
+    /// Spills up to `count` lowest-priority residents of tier `tier` below `priority` to the next tier with a free
+    /// slot. Executes directly when the index claim is uncontended, or hands off to the current claim holder.
+    fn request_evict(&self, tier: usize, priority: Priority, count: u32, give_back: bool) {
+        if count == 0 {
+            return;
+        }
+        if let Some(mut idx) = self.index.try_claim() {
+            for _ in 0..count {
+                if !self.evict_one(&mut idx, tier, priority, give_back) {
+                    break;
+                }
+            }
+            self.process_pending(&mut idx);
+            idx.release_seq_cst();
+            if self.has_pending_index_work() {
+                self.drain_index();
+            }
+            return;
+        }
+        let _ = self.pending_evicts.offer(EvictRequest {
+            tier,
+            priority,
+            count,
+            give_back,
+        });
+        self.pending_evicts_flag.store(true, Ordering::SeqCst);
+        self.drain_index();
+    }
+
     /// Spills the lowest-priority resident of tier `t` below `priority` to the next tier with a free slot. Returns
     /// whether a move started.
-    fn evict(&self, t: usize, priority: Priority, give_back: bool) -> bool {
+    fn evict_one(
+        &self,
+        idx: &mut ResidentIndex,
+        t: usize,
+        priority: Priority,
+        give_back: bool,
+    ) -> bool {
         let loc = self.pools[t].location;
+        idx.drain_dirty(self);
         loop {
-            let victim = self
-                .cells
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| {
-                    c.state.load(Ordering::Acquire) == RESIDENT
-                        && c.location.load(Ordering::Acquire) == loc.0
-                        && c.priority.load(Ordering::Acquire) < priority.0
-                })
-                .min_by_key(|(_, c)| c.priority.load(Ordering::Acquire))
-                .map(|(i, c)| (i as u32, c.generation.load(Ordering::Acquire)));
-            let Some((index, generation)) = victim else {
+            let Some((index, &(prio, _))) = idx.evictable[t].peek() else {
                 return false;
             };
-            let c = &self.cells[index as usize];
+            if prio >= priority.0 {
+                return false;
+            }
+            self.record_index_step();
+            let c = &self.cells[index];
             if c.state
                 .compare_exchange(RESIDENT, MOVING, Ordering::AcqRel, Ordering::Acquire)
                 .is_err()
             {
+                idx.reconcile_cell(self, index);
+                idx.drain_dirty(self);
                 continue;
             }
-            let id = ResidentId { index, generation };
+            let cur_loc = LocationId(c.location.load(Ordering::Acquire));
+            let cur_prio = c.priority.load(Ordering::Acquire);
+            let generation = c.generation.load(Ordering::Acquire);
+            let id = ResidentId {
+                index: index as u32,
+                generation,
+            };
+            // Verify location and priority match the heap entry (guards against concurrent
+            // release + cell reuse between `drain_dirty` and the CAS).
+            if cur_loc != loc || cur_prio != prio {
+                c.state.store(RESIDENT, Ordering::Release);
+                if c.cancelled.swap(false, Ordering::AcqRel) {
+                    self.release(id);
+                }
+                idx.reconcile_cell(self, index);
+                idx.drain_dirty(self);
+                continue;
+            }
+            let home = LocationId(c.home.load(Ordering::Acquire));
+            let waiting = self.tier(home).filter(|&h| h < t);
+            idx.sync_cell(index, None, None, waiting);
             for down in t + 1..self.pools.len() {
                 if self
                     .start_move(id, self.pools[down].location, give_back)
@@ -1082,60 +1382,98 @@ impl Mover {
                 }
             }
             c.state.store(RESIDENT, Ordering::Release);
+            if c.cancelled.swap(false, Ordering::AcqRel) {
+                self.release(id);
+            }
+            idx.reconcile_cell(self, index);
             return false;
         }
     }
 
     /// Brings spilled residents home, highest priority first, while their home tiers have free slots.
     fn bring_back(&self) {
+        if let Some(mut idx) = self.index.try_claim() {
+            self.bring_back_with_index(&mut idx);
+            self.process_pending(&mut idx);
+            idx.release_seq_cst();
+            if self.has_pending_index_work() {
+                self.drain_index();
+            }
+            return;
+        }
+        self.pending_bring_back.store(true, Ordering::SeqCst);
+        self.drain_index();
+    }
+
+    fn bring_back_with_index(&self, idx: &mut ResidentIndex) {
+        idx.drain_dirty(self);
         loop {
-            let candidate = self
-                .cells
+            let best = self
+                .pools
                 .iter()
                 .enumerate()
-                .filter(|(_, c)| {
-                    let home = c.home.load(Ordering::Acquire);
-                    c.state.load(Ordering::Acquire) == RESIDENT
-                        && c.location.load(Ordering::Acquire) != home
-                        && self.pool(LocationId(home)).is_some_and(|p| p.free() > 0)
-                        && self.tier(LocationId(home))
-                            < self.tier(LocationId(c.location.load(Ordering::Acquire)))
+                .filter(|(_, p)| p.free() > 0)
+                .filter_map(|(h, _)| {
+                    idx.spilled[h]
+                        .peek()
+                        .map(|(cell_idx, &Reverse((prio, _)))| (h, cell_idx, prio))
                 })
-                .max_by_key(|(_, c)| c.priority.load(Ordering::Acquire))
-                .map(|(i, c)| (i as u32, c.generation.load(Ordering::Acquire)));
-            let Some((index, generation)) = candidate else {
+                .max_by_key(|&(_, cell_idx, prio)| (prio, cell_idx));
+            let Some((home_tier, index, prio)) = best else {
                 // None to move now. One that is away from a home with room but not idle (busy in `with`, or
                 // moving) is not forgotten: the room is a signal that this pump has consumed.
-                let waiting = self.cells.iter().any(|c| {
-                    let home = c.home.load(Ordering::Acquire);
-                    let location = c.location.load(Ordering::Acquire);
-                    matches!(c.state.load(Ordering::Acquire), BUSY | MOVING)
-                        && location != home
-                        && self.pool(LocationId(home)).is_some_and(|p| p.free() > 0)
-                        && self.tier(LocationId(home)) < self.tier(LocationId(location))
-                });
+                let waiting = self
+                    .pools
+                    .iter()
+                    .enumerate()
+                    .any(|(h, p)| p.free() > 0 && idx.waiting_spilled[h] > 0);
                 if waiting {
                     self.retry.store(true, Ordering::Release);
                 }
                 return;
             };
-            let c = &self.cells[index as usize];
+            self.record_index_step();
+            let c = &self.cells[index];
             if c.state
                 .compare_exchange(RESIDENT, MOVING, Ordering::AcqRel, Ordering::Acquire)
                 .is_err()
             {
+                idx.reconcile_cell(self, index);
+                idx.drain_dirty(self);
                 continue;
             }
             let home = LocationId(c.home.load(Ordering::Acquire));
-            if self
-                .start_move(ResidentId { index, generation }, home, false)
-                .is_err()
+            let loc = LocationId(c.location.load(Ordering::Acquire));
+            let cur_prio = c.priority.load(Ordering::Acquire);
+            let generation = c.generation.load(Ordering::Acquire);
+            let id = ResidentId {
+                index: index as u32,
+                generation,
+            };
+            if self.tier(home) != Some(home_tier)
+                || !self.tier(loc).is_some_and(|lt| home_tier < lt)
+                || cur_prio != prio
             {
                 c.state.store(RESIDENT, Ordering::Release);
+                if c.cancelled.swap(false, Ordering::AcqRel) {
+                    self.release(id);
+                }
+                idx.reconcile_cell(self, index);
+                idx.drain_dirty(self);
+                continue;
+            }
+            idx.sync_cell(index, None, None, Some(home_tier));
+            if self.start_move(id, home, false).is_err() {
+                c.state.store(RESIDENT, Ordering::Release);
+                if c.cancelled.swap(false, Ordering::AcqRel) {
+                    self.release(id);
+                }
+                idx.reconcile_cell(self, index);
                 // The home has room and the move could not start: try again (paced).
                 self.retry.store(true, Ordering::Release);
                 return;
             }
+            idx.drain_dirty(self);
         }
     }
 
@@ -1162,10 +1500,8 @@ impl Mover {
         let retired = pool.retire_free(slots);
         // What free slots did not cover: spill residents (any priority: the order comes from above all of them); their
         // slots retire as the moves finish, the budget going back to the planner for the asker's next claim.
-        for _ in retired..slots {
-            if !self.evict(t, Priority(u16::MAX), true) {
-                break;
-            }
+        if retired < slots {
+            self.request_evict(t, Priority(u16::MAX), slots - retired, true);
         }
     }
 
@@ -1196,11 +1532,11 @@ impl Drop for Mover {
 /// hash.
 ///
 /// Driving the moves ([`Mover::pump`]: asking each copy whether it retired, starting second hops, bringing spilled
-/// residents home) is heavy work (a device query per copy in flight, a scan of every resident, copy submissions), and a
+/// residents home) is heavy work (a device query per copy in flight, reconciling resident heaps, copy submissions), and a
 /// pull used to do it at every visit, so it is a frame's work: `request` and `pull` only hand out the completions that
 /// are done. When a pump is due ([`Mover::pump_due`]), `request` pushes the source's one *pump frame*, whose `execute`
 /// pumps on whichever worker it is routed to; once it has run, the frame goes home and the next `request` may push it
-/// again. A pump is long work (a device query per copy, a scan of every resident, copy submissions), so the frame leaves only
+/// again. A pump is long work (a device query per copy, reconciling resident heaps, copy submissions), so the frame leaves only
 /// through a `request`'s push. A `pull` neither pushes it nor hands it out (a worker handed it by a pull would run it
 /// with the handle's lock held). A worker that has
 /// no pump to run sees no frame. A pump that finished nothing is followed by a window of time (16 us, doubling to 100 us:
@@ -1457,5 +1793,514 @@ impl LatticeSource for Moves {
 
     fn is_complete(&self) -> bool {
         self.complete.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::planner::{LocationKind, LocationSpec, OwnerSpec, Scope};
+    use std::collections::BTreeMap;
+
+    const SLOT: u64 = 4096;
+
+    #[derive(Debug)]
+    struct ImmediateCopier {
+        pairs: Vec<(LocationId, LocationId)>,
+        fail_next: AtomicBool,
+    }
+
+    impl ImmediateCopier {
+        fn new(pairs: Vec<(LocationId, LocationId)>) -> Self {
+            Self {
+                pairs,
+                fail_next: AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl Copier for ImmediateCopier {
+        fn joins(&self, from: LocationId, to: LocationId) -> bool {
+            self.pairs.contains(&(from, to))
+        }
+
+        unsafe fn start(
+            &self,
+            _from: LocationId,
+            src: u64,
+            _to: LocationId,
+            dst: u64,
+            bytes: u64,
+        ) -> Result<Box<dyn Retired>, CopyError> {
+            if self.fail_next.swap(false, Ordering::AcqRel) {
+                return Err(CopyError {
+                    what: "injected failure".into(),
+                });
+            }
+            // SAFETY: mover leases valid non-overlapping host slots of `bytes` each.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, bytes as usize);
+            }
+            Ok(Box::new(|| true))
+        }
+    }
+
+    struct TestRig {
+        planner: Arc<Planner>,
+        locations: [LocationId; 3],
+        pools: Vec<Arc<TierPool>>,
+        copier: Arc<ImmediateCopier>,
+        mover: Arc<Mover>,
+        _memory: Vec<Vec<u8>>,
+    }
+
+    fn make_rig(slots: [u32; 3], residents: u32) -> TestRig {
+        let cap = |n: u32| u64::from(n) * SLOT;
+        let planner = Planner::new([
+            LocationSpec {
+                kind: LocationKind::Device { ordinal: 0 },
+                capacity: cap(slots[0]),
+                reserve: 0,
+            },
+            LocationSpec {
+                kind: LocationKind::HostPinned,
+                capacity: cap(slots[1]),
+                reserve: 0,
+            },
+            LocationSpec {
+                kind: LocationKind::HostPageable,
+                capacity: cap(slots[2]),
+                reserve: 0,
+            },
+        ]);
+        let locations = [LocationId(0), LocationId(1), LocationId(2)];
+        let pool_owner = planner.open_owner(OwnerSpec::new("pools", Priority(1), Scope::Process));
+        let mut memory = Vec::new();
+        let mut pools = Vec::new();
+        for (&loc, n) in locations.iter().zip(slots) {
+            let block = vec![0u8; (SLOT as usize) * (n as usize)];
+            let base = block.as_ptr() as u64;
+            memory.push(block);
+            pools.push(TierPool::new(&planner, pool_owner, loc, base, SLOT, n).unwrap());
+        }
+        let [a, b, c] = locations;
+        let copier = Arc::new(ImmediateCopier::new(vec![(a, b), (b, a), (b, c), (c, b)]));
+        let mover = Mover::new(
+            &planner,
+            pools.clone(),
+            vec![copier.clone()],
+            Some(b),
+            residents,
+        );
+        TestRig {
+            planner,
+            locations,
+            pools,
+            copier,
+            mover,
+            _memory: memory,
+        }
+    }
+
+    fn noop() -> MoveHandler {
+        Arc::new(|_| {})
+    }
+
+    fn settle(mover: &Mover) {
+        for _ in 0..32 {
+            mover.pump();
+            if mover.in_flight() == 0 {
+                return;
+            }
+        }
+        panic!("moves did not settle");
+    }
+
+    /// Reconciles pending dirty cells and verifies that every heap entry and waiting counter in
+    /// `ResidentIndex` matches a ground-truth scan of `mover.cells` with zero stale entries.
+    fn assert_index_matches_cells(mover: &Mover) {
+        let mut idx = mover
+            .index
+            .try_claim()
+            .expect("single-threaded invariant check must claim index");
+        idx.drain_dirty(mover);
+
+        let tiers = mover.pools.len();
+        let mut exp_evict: Vec<BTreeMap<usize, (u16, usize)>> = vec![BTreeMap::new(); tiers];
+        let mut exp_spilled: Vec<BTreeMap<usize, Reverse<(u16, usize)>>> =
+            vec![BTreeMap::new(); tiers];
+        let mut exp_waiting = vec![0usize; tiers];
+
+        for (i, c) in mover.cells.iter().enumerate() {
+            let state = c.state.load(Ordering::Acquire);
+            let loc_tier = mover.tier(LocationId(c.location.load(Ordering::Acquire)));
+            let home_tier = mover.tier(LocationId(c.home.load(Ordering::Acquire)));
+            let prio = c.priority.load(Ordering::Acquire);
+            match state {
+                RESIDENT => {
+                    let lt = loc_tier.expect("RESIDENT cell has a valid tier");
+                    exp_evict[lt].insert(i, (prio, i));
+                    assert_eq!(idx.cell_evict_tier[i], Some(lt));
+                    if let Some(ht) = home_tier
+                        && ht < lt
+                    {
+                        exp_spilled[ht].insert(i, Reverse((prio, i)));
+                        assert_eq!(idx.cell_spilled_home[i], Some(ht));
+                    } else {
+                        assert_eq!(idx.cell_spilled_home[i], None);
+                    }
+                    assert_eq!(idx.cell_waiting_home[i], None);
+                }
+                BUSY | MOVING => {
+                    assert_eq!(idx.cell_evict_tier[i], None);
+                    assert_eq!(idx.cell_spilled_home[i], None);
+                    if let (Some(ht), Some(lt)) = (home_tier, loc_tier)
+                        && ht < lt
+                    {
+                        exp_waiting[ht] += 1;
+                        assert_eq!(idx.cell_waiting_home[i], Some(ht));
+                    } else {
+                        assert_eq!(idx.cell_waiting_home[i], None);
+                    }
+                }
+                FREE => {
+                    assert_eq!(idx.cell_evict_tier[i], None);
+                    assert_eq!(idx.cell_spilled_home[i], None);
+                    assert_eq!(idx.cell_waiting_home[i], None);
+                }
+                other => panic!("unexpected cell state {other}"),
+            }
+        }
+
+        for t in 0..tiers {
+            let got_evict: BTreeMap<usize, (u16, usize)> =
+                idx.evictable[t].iter().map(|(s, &k)| (s, k)).collect();
+            assert_eq!(got_evict, exp_evict[t], "evictable[{t}] mismatch");
+
+            let got_spilled: BTreeMap<usize, Reverse<(u16, usize)>> =
+                idx.spilled[t].iter().map(|(s, &k)| (s, k)).collect();
+            assert_eq!(got_spilled, exp_spilled[t], "spilled[{t}] mismatch");
+
+            assert_eq!(
+                idx.waiting_spilled[t], exp_waiting[t],
+                "waiting_spilled[{t}] mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn resident_index_matches_ground_truth_across_all_transitions() {
+        let r = make_rig([2, 2, 2], 8);
+        let [a, b, c] = r.locations;
+        let lo = r
+            .planner
+            .open_owner(OwnerSpec::new("lo", Priority(10), Scope::Process));
+        let mid = r
+            .planner
+            .open_owner(OwnerSpec::new("mid", Priority(50), Scope::Process));
+        let hi = r
+            .planner
+            .open_owner(OwnerSpec::new("hi", Priority(90), Scope::Process));
+
+        assert_index_matches_cells(&r.mover);
+
+        // Place at home and trigger eviction on full tier 0.
+        let r0 = r.mover.place(lo, a, SLOT, noop()).unwrap();
+        let r1 = r.mover.place(mid, a, SLOT, noop()).unwrap();
+        assert_index_matches_cells(&r.mover);
+
+        // Tier 0 full: placing `hi` evicts `r0` (lowest priority) and places `hi` in tier 1.
+        let r2 = r.mover.place(hi, a, SLOT, noop()).unwrap();
+        assert_index_matches_cells(&r.mover);
+        settle(&r.mover);
+        assert_index_matches_cells(&r.mover);
+        assert_eq!(r.mover.whereabouts(r2).unwrap().0, a);
+        assert_eq!(r.mover.whereabouts(r0).unwrap().0, b);
+
+        // Two-hop move from a -> c through staging b, including failure rollback.
+        r.copier.fail_next.store(true, Ordering::Release);
+        assert!(r.mover.move_to(r2, c).is_err());
+        assert_index_matches_cells(&r.mover);
+
+        r.mover.move_to(r2, c).unwrap();
+        assert_index_matches_cells(&r.mover);
+        settle(&r.mover);
+        assert_index_matches_cells(&r.mover);
+        assert_eq!(r.mover.whereabouts(r2).unwrap().0, c);
+        // `r0` (spilled from a) should have been brought back to a when `r2` left a.
+        assert_eq!(r.mover.whereabouts(r0).unwrap().0, a);
+
+        // `with` transitions RESIDENT -> BUSY -> RESIDENT, and a release while BUSY cleans up.
+        r.mover
+            .with(r0, |_, _| {
+                assert_index_matches_cells(&r.mover);
+                assert!(r.mover.release(r0));
+            })
+            .unwrap();
+        assert_index_matches_cells(&r.mover);
+        assert!(r.mover.whereabouts(r0).is_none());
+
+        // Release while MOVING cancels cleanly and frees cell.
+        r.mover.move_to(r1, b).unwrap();
+        assert_index_matches_cells(&r.mover);
+        assert!(r.mover.release(r1));
+        settle(&r.mover);
+        assert_index_matches_cells(&r.mover);
+
+        // Cell reuse across generations with a different priority and home.
+        let reused = r.mover.place(hi, a, SLOT, noop()).unwrap();
+        assert_index_matches_cells(&r.mover);
+
+        // Give-back spills and retires slots; restore brings them back.
+        r.mover.give_back(GiveBack {
+            owner: lo,
+            location: a,
+            bytes: 2 * SLOT,
+        });
+        assert_index_matches_cells(&r.mover);
+        settle(&r.mover);
+        assert_index_matches_cells(&r.mover);
+        assert_eq!(r.mover.whereabouts(reused).unwrap().0, b);
+
+        assert_eq!(r.mover.restore(), 2);
+        settle(&r.mover);
+        assert_index_matches_cells(&r.mover);
+        assert_eq!(r.mover.whereabouts(reused).unwrap().0, a);
+
+        // Cleanup all remaining residents.
+        assert!(r.mover.release(reused));
+        assert!(r.mover.release(r2));
+        assert_index_matches_cells(&r.mover);
+    }
+
+    #[test]
+    fn evict_and_bring_back_preserve_exact_priority_and_index_tie_breaking() {
+        let r = make_rig([3, 6, 6], 16);
+        let [a, b, _] = r.locations;
+        let same_lo = r
+            .planner
+            .open_owner(OwnerSpec::new("lo", Priority(20), Scope::Process));
+        let same_hi = r
+            .planner
+            .open_owner(OwnerSpec::new("hi", Priority(80), Scope::Process));
+
+        // Occupy cells 0, 1, 2 at tier 0 with equal priority 20.
+        let c0 = r.mover.place(same_lo, a, SLOT, noop()).unwrap();
+        let c1 = r.mover.place(same_lo, a, SLOT, noop()).unwrap();
+        let c2 = r.mover.place(same_lo, a, SLOT, noop()).unwrap();
+        assert!(c0.index < c1.index && c1.index < c2.index);
+
+        // Give-back 1 slot: among equal priorities, lowest cell index (`c0`) must be evicted first.
+        r.mover.give_back(GiveBack {
+            owner: same_lo,
+            location: a,
+            bytes: SLOT,
+        });
+        settle(&r.mover);
+        assert_eq!(r.mover.whereabouts(c0).unwrap().0, b);
+        assert_eq!(r.mover.whereabouts(c1).unwrap().0, a);
+        assert_eq!(r.mover.whereabouts(c2).unwrap().0, a);
+
+        // Give-back 1 more slot: `c1` must be evicted before `c2`.
+        r.mover.give_back(GiveBack {
+            owner: same_lo,
+            location: a,
+            bytes: SLOT,
+        });
+        settle(&r.mover);
+        assert_eq!(r.mover.whereabouts(c1).unwrap().0, b);
+        assert_eq!(r.mover.whereabouts(c2).unwrap().0, a);
+
+        // Now `c0` (index 0) and `c1` (index 1) are both spilled from tier `a` at priority 20.
+        // Restore 1 slot: among equal priorities, highest cell index (`c1`) must come back first
+        // (matching `Iterator::max_by_key`).
+        assert_eq!(r.pools[0].restore(&r.planner, 1), 1);
+        settle(&r.mover);
+        assert_eq!(
+            r.mover.whereabouts(c1).unwrap().0,
+            a,
+            "highest index wins bring-back tie"
+        );
+        assert_eq!(r.mover.whereabouts(c0).unwrap().0, b);
+
+        // Spill `c1` again, and also spill a higher-priority resident `h` at a higher index:
+        // higher priority must come back before lower priority.
+        r.mover.give_back(GiveBack {
+            owner: same_lo,
+            location: a,
+            bytes: 2 * SLOT,
+        });
+        settle(&r.mover);
+        assert_eq!(r.pools[0].free(), 0);
+        // `c0`, `c1`, `c2` are all in `b`. Restore 1 slot and place `same_hi`, then give-back to spill `h` too.
+        assert_eq!(r.pools[0].restore(&r.planner, 1), 1);
+        let h = r.mover.place(same_hi, a, SLOT, noop()).unwrap();
+        assert_eq!(r.mover.whereabouts(h).unwrap().0, a);
+        r.mover.give_back(GiveBack {
+            owner: same_hi,
+            location: a,
+            bytes: SLOT,
+        });
+        settle(&r.mover);
+        assert_eq!(r.mover.whereabouts(h).unwrap().0, b);
+
+        // Restore 1 slot: `h` (priority 80) beats `c0`, `c1`, `c2` (priority 20).
+        assert_eq!(r.pools[0].restore(&r.planner, 1), 1);
+        settle(&r.mover);
+        assert_eq!(r.mover.whereabouts(h).unwrap().0, a);
+        assert_index_matches_cells(&r.mover);
+    }
+
+    #[test]
+    fn idle_pump_evict_bring_back_and_give_back_do_not_scan_all_residents() {
+        const R: u32 = 512;
+        const K: u32 = 32;
+        let r = make_rig([R, R, R], R);
+        let [a, b, _] = r.locations;
+
+        // Fill tier 0 with R residents across varied priorities.
+        let owners: Vec<_> = (0..16u16)
+            .map(|p| {
+                r.planner.open_owner(OwnerSpec::new(
+                    "tier-owner",
+                    Priority(10 + p * 5),
+                    Scope::Process,
+                ))
+            })
+            .collect();
+        let mut ids = Vec::with_capacity(R as usize);
+        for i in 0..R {
+            ids.push(
+                r.mover
+                    .place(owners[(i as usize) % owners.len()], a, SLOT, noop())
+                    .unwrap(),
+            );
+        }
+
+        // Initial pump reconciles the placed residents into the heaps.
+        r.mover.pump();
+        let cap_before = {
+            let idx = r.mover.index.try_claim().unwrap();
+            (
+                idx.evictable[0].capacity(),
+                idx.evictable[0].slot_capacity(),
+                idx.spilled[0].capacity(),
+                idx.spilled[0].slot_capacity(),
+            )
+        };
+
+        // 1. Idle pumps with R residents must touch zero resident cells.
+        r.mover.index_steps.store(0, Ordering::Relaxed);
+        for _ in 0..16 {
+            r.mover.pump();
+        }
+        assert_eq!(
+            r.mover.index_steps.load(Ordering::Relaxed),
+            0,
+            "idle pumps must not scan all {R} residents"
+        );
+
+        // 2. Evicting K residents via give-back must scale with O(K), not O(K * R).
+        r.mover.index_steps.store(0, Ordering::Relaxed);
+        r.mover.give_back(GiveBack {
+            owner: owners[0],
+            location: a,
+            bytes: u64::from(K) * SLOT,
+        });
+        let evict_steps = r.mover.index_steps.load(Ordering::Relaxed);
+        assert_eq!(r.mover.in_flight(), K);
+        assert!(
+            evict_steps <= u64::from(K) * 4,
+            "give_back of {K} from {R} residents took {evict_steps} steps"
+        );
+        settle(&r.mover);
+        // Verify the K evicted residents are in tier b.
+        let at_b = ids
+            .iter()
+            .filter(|id| r.mover.whereabouts(**id).unwrap().0 == b)
+            .count();
+        assert_eq!(at_b, K as usize);
+
+        // 3. Restoring K slots and bringing back K spilled residents must scale with O(K), not O(K * R).
+        assert_eq!(r.mover.restore(), K);
+        r.mover.index_steps.store(0, Ordering::Relaxed);
+        r.mover.pump();
+        let bring_back_steps = r.mover.index_steps.load(Ordering::Relaxed);
+        assert_eq!(r.mover.in_flight(), K);
+        assert!(
+            bring_back_steps <= u64::from(K) * 4,
+            "bring_back of {K} among {R} residents took {bring_back_steps} steps"
+        );
+        settle(&r.mover);
+        assert!(
+            ids.iter()
+                .all(|id| r.mover.whereabouts(*id).unwrap().0 == a)
+        );
+
+        // 4. Preallocated IndexedHeaps never reallocated in steady state.
+        let cap_after = {
+            let idx = r.mover.index.try_claim().unwrap();
+            (
+                idx.evictable[0].capacity(),
+                idx.evictable[0].slot_capacity(),
+                idx.spilled[0].capacity(),
+                idx.spilled[0].slot_capacity(),
+            )
+        };
+        assert_eq!(
+            cap_before, cap_after,
+            "heaps must not allocate in steady state"
+        );
+        assert_index_matches_cells(&r.mover);
+    }
+
+    #[test]
+    fn contended_evict_and_bring_back_handoff_drops_no_work() {
+        let r = make_rig([1, 2, 2], 8);
+        let [a, b, _] = r.locations;
+        let lo = r
+            .planner
+            .open_owner(OwnerSpec::new("lo", Priority(10), Scope::Process));
+        let low = r.mover.place(lo, a, SLOT, noop()).unwrap();
+
+        // Hold the index claim to exercise the contended handoff path deterministically on one thread.
+        // Use `give_back = true` so tier `a`'s slot retires and `low` stays in `b` until restored.
+        let mut guard = r.mover.index.try_claim().expect("uncontended");
+        r.mover.request_evict(0, Priority(50), 1, true);
+        assert_eq!(r.mover.in_flight(), 0, "deferred while claim is held");
+        assert!(r.mover.pending_evicts_flag.load(Ordering::SeqCst));
+
+        // Holder processes pending work and releases: the deferred eviction starts cleanly.
+        r.mover.process_pending(&mut guard);
+        guard.release_seq_cst();
+        assert_eq!(
+            r.mover.in_flight(),
+            1,
+            "deferred eviction executed on handoff"
+        );
+        settle(&r.mover);
+        assert_eq!(r.mover.whereabouts(low).unwrap().0, b);
+
+        // Restore tier `a`'s retired slot, then exercise contended `bring_back` handoff.
+        assert_eq!(r.mover.restore(), 1);
+        let mut guard = r.mover.index.try_claim().expect("uncontended");
+        r.mover.bring_back();
+        assert_eq!(
+            r.mover.in_flight(),
+            0,
+            "bring_back deferred while claim is held"
+        );
+        assert!(r.mover.pending_bring_back.load(Ordering::SeqCst));
+
+        r.mover.process_pending(&mut guard);
+        guard.release_seq_cst();
+        assert_eq!(
+            r.mover.in_flight(),
+            1,
+            "deferred bring_back executed on handoff"
+        );
+        settle(&r.mover);
+        assert_eq!(r.mover.whereabouts(low).unwrap().0, a);
+        assert_index_matches_cells(&r.mover);
     }
 }

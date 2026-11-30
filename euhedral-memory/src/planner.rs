@@ -318,6 +318,68 @@ impl Loc {
 const LIVE: u64 = 1;
 const ONE: u64 = 2;
 const NO_PARENT: u64 = u64::MAX;
+const NO_SLOT: u32 = u32::MAX;
+
+/// One-pass child adjacency list over the live prefix `0..n` of `Planner::slots`.
+///
+/// Children of each parent slot are linked in ascending slot-index order so iterative post-order
+/// traversal visits descendants in the exact same order as an ascending-index recursive scan.
+struct ChildGraph {
+    n: usize,
+    first_child: Vec<u32>,
+    next_sibling: Vec<u32>,
+    slot_gen: Vec<u32>,
+    slot_parent: Vec<u64>,
+}
+
+impl ChildGraph {
+    fn build(planner: &Planner, n: usize, scope_filter: Option<Scope>) -> (Self, Vec<OwnerId>) {
+        let mut first_child = vec![NO_SLOT; n];
+        let mut next_sibling = vec![NO_SLOT; n];
+        let mut slot_gen = vec![0u32; n];
+        let mut slot_parent = vec![NO_PARENT; n];
+        let mut roots = Vec::new();
+        // Walk backwards so prepending onto `first_child[p]` leaves each parent's children in
+        // strictly ascending slot-index order.
+        for i in (0..n).rev() {
+            planner.record_tree_visit();
+            let s = &planner.slots[i];
+            if !s.live() {
+                continue;
+            }
+            let generation = s.generation.load(Ordering::Acquire);
+            let parent = s.parent.load(Ordering::Acquire);
+            slot_gen[i] = generation;
+            slot_parent[i] = parent;
+            if let Some(target_scope) = scope_filter
+                && s.scope() == target_scope
+            {
+                roots.push(OwnerId {
+                    slot: i as u32,
+                    generation,
+                });
+            }
+            if parent != NO_PARENT {
+                let p_slot = (parent >> 32) as usize;
+                if p_slot < n && p_slot != i {
+                    next_sibling[i] = first_child[p_slot];
+                    first_child[p_slot] = i as u32;
+                }
+            }
+        }
+        roots.reverse();
+        (
+            Self {
+                n,
+                first_child,
+                next_sibling,
+                slot_gen,
+                slot_parent,
+            },
+            roots,
+        )
+    }
+}
 
 struct Slot {
     generation: AtomicU32,
@@ -429,6 +491,10 @@ pub struct Planner {
     source: Arc<GiveBacks>,
     #[cfg(test)]
     after_order_offer: OnceLock<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    tree_visits: AtomicU64,
+    #[cfg(test)]
+    admit_item_visits: AtomicU64,
 }
 
 impl fmt::Debug for Planner {
@@ -483,6 +549,10 @@ impl Planner {
             source: Arc::new(GiveBacks::new(weak.clone(), orders_consumer)),
             #[cfg(test)]
             after_order_offer: OnceLock::new(),
+            #[cfg(test)]
+            tree_visits: AtomicU64::new(0),
+            #[cfg(test)]
+            admit_item_visits: AtomicU64::new(0),
         })
     }
 
@@ -821,30 +891,67 @@ impl Planner {
         self.orders_pending.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn record_tree_visit(&self) {
+        self.tree_visits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(not(test))]
+    #[inline]
+    pub(crate) fn record_tree_visit(&self) {}
+
+    #[cfg(test)]
+    pub(crate) fn take_tree_visits(&self) -> u64 {
+        self.tree_visits.swap(0, Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn record_admit_item_visit(&self) {
+        self.admit_item_visits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(not(test))]
+    #[inline]
+    pub(crate) fn record_admit_item_visit(&self) {}
+
+    #[cfg(test)]
+    pub(crate) fn take_admit_item_visits(&self) -> u64 {
+        self.admit_item_visits.swap(0, Ordering::Relaxed)
+    }
+
     /// Ends `owner` and every live descendant. Whatever they still hold is a leak: it is reported (and stays
     /// accounted until its claims drop, since the memory is still allocated); the slot is recycled after that.
     pub fn end_owner(&self, owner: OwnerId) -> LeakReport {
         let mut report = LeakReport::default();
-        self.end_tree(owner, &mut report);
-        report
-    }
-
-    fn end_tree(&self, owner: OwnerId, report: &mut LeakReport) {
         let s = self.slot(owner);
         if !s.is(owner) || !s.live() {
-            return;
+            return report;
         }
         let packed = (u64::from(owner.slot) << 32) | u64::from(owner.generation);
         let n = (self.fresh.load(Ordering::Acquire) as usize).min(self.slots.len());
-        for i in 0..n {
+        // Leaf owners are common; avoid allocating the adjacency list when no child exists.
+        let has_child = (0..n).any(|i| {
+            self.record_tree_visit();
             let c = &self.slots[i];
-            if c.live() && c.parent.load(Ordering::Acquire) == packed {
-                let child = OwnerId {
-                    slot: i as u32,
-                    generation: c.generation.load(Ordering::Acquire),
-                };
-                self.end_tree(child, report);
-            }
+            c.live() && c.parent.load(Ordering::Acquire) == packed
+        });
+        if !has_child {
+            self.end_single(owner, &mut report);
+            return report;
+        }
+        let (graph, _) = ChildGraph::build(self, n, None);
+        let mut visited = vec![false; n];
+        let mut stack = Vec::new();
+        self.end_tree_with_graph(&graph, owner, &mut visited, &mut stack, &mut report);
+        report
+    }
+
+    fn end_single(&self, owner: OwnerId, report: &mut LeakReport) {
+        let s = self.slot(owner);
+        if !s.is(owner) {
+            return;
         }
         // Take the live bit; whoever drops the last claim (or we, if none) recycles the slot.
         let before = s.state.fetch_and(!LIVE, Ordering::AcqRel);
@@ -867,19 +974,72 @@ impl Planner {
         }
     }
 
+    fn end_tree_with_graph(
+        &self,
+        graph: &ChildGraph,
+        root: OwnerId,
+        visited: &mut [bool],
+        stack: &mut Vec<(OwnerId, u32)>,
+        report: &mut LeakReport,
+    ) {
+        let root_idx = root.slot as usize;
+        if root_idx >= graph.n || visited[root_idx] {
+            return;
+        }
+        let s = self.slot(root);
+        if !s.is(root) || !s.live() {
+            return;
+        }
+        visited[root_idx] = true;
+        stack.push((root, graph.first_child[root_idx]));
+        while let Some((node, next_child)) = stack.last_mut() {
+            let node_id = *node;
+            let packed = (u64::from(node_id.slot) << 32) | u64::from(node_id.generation);
+            let mut descended = false;
+            while *next_child != NO_SLOT {
+                let child_slot = *next_child as usize;
+                *next_child = graph.next_sibling[child_slot];
+                self.record_tree_visit();
+                if visited[child_slot] || graph.slot_parent[child_slot] != packed {
+                    continue;
+                }
+                let child_id = OwnerId {
+                    slot: child_slot as u32,
+                    generation: graph.slot_gen[child_slot],
+                };
+                let cs = self.slot(child_id);
+                if !cs.is(child_id) || !cs.live() {
+                    continue;
+                }
+                visited[child_slot] = true;
+                stack.push((child_id, graph.first_child[child_slot]));
+                descended = true;
+                break;
+            }
+            if !descended {
+                stack.pop();
+                self.end_single(node_id, report);
+            }
+        }
+    }
+
     /// Ends every live owner of `scope` (and their descendants).
     pub fn end_scope(&self, scope: Scope) -> LeakReport {
         let mut report = LeakReport::default();
         let n = (self.fresh.load(Ordering::Acquire) as usize).min(self.slots.len());
-        for i in 0..n {
+        let has_match = (0..n).any(|i| {
+            self.record_tree_visit();
             let s = &self.slots[i];
-            if s.live() && s.scope() == scope {
-                let id = OwnerId {
-                    slot: i as u32,
-                    generation: s.generation.load(Ordering::Acquire),
-                };
-                self.end_tree(id, &mut report);
-            }
+            s.live() && s.scope() == scope
+        });
+        if !has_match {
+            return report;
+        }
+        let (graph, roots) = ChildGraph::build(self, n, Some(scope));
+        let mut visited = vec![false; n];
+        let mut stack = Vec::new();
+        for root in roots {
+            self.end_tree_with_graph(&graph, root, &mut visited, &mut stack, &mut report);
         }
         report
     }
@@ -1408,5 +1568,168 @@ mod tests {
             "orders_pending must not underflow when drained right after offer"
         );
         assert_eq!(p.orders_pending(), 0);
+    }
+
+    #[test]
+    fn end_owner_tears_down_deep_and_wide_trees_in_exact_post_order_and_linear_visits() {
+        const N: usize = 512;
+        let p = Planner::with_owners(
+            [LocationSpec {
+                kind: LocationKind::Device { ordinal: 0 },
+                capacity: (N as u64 + 32) * 1024,
+                reserve: 0,
+            }],
+            N + 32,
+        );
+        let dev = LocationId(0);
+
+        // First exercise a mixed wide/deep tree where a recycled child slot sits below its parent slot.
+        let placeholder = p.open_owner(OwnerSpec::new("placeholder", Priority(1), Scope::Plan(1)));
+        let root = p.open_owner(OwnerSpec::new("root", Priority(10), Scope::Plan(1)));
+        let child_b =
+            p.open_owner(OwnerSpec::new("b", Priority(10), Scope::Plan(1)).child_of(root));
+        assert!(p.end_owner(placeholder).is_clean());
+        // Recycled slot 0 becomes child_a of `root` (slot 1), so child_a.slot < root.slot < child_b.slot.
+        let child_a =
+            p.open_owner(OwnerSpec::new("a", Priority(10), Scope::Plan(1)).child_of(root));
+        assert!(child_a.slot < root.slot);
+        let grand_a =
+            p.open_owner(OwnerSpec::new("a1", Priority(10), Scope::Plan(1)).child_of(child_a));
+        let grand_b =
+            p.open_owner(OwnerSpec::new("b1", Priority(10), Scope::Plan(1)).child_of(child_b));
+
+        let claims = [
+            p.claim(root, dev, 1, "r").unwrap(),
+            p.claim(child_a, dev, 2, "a").unwrap(),
+            p.claim(child_b, dev, 3, "b").unwrap(),
+            p.claim(grand_a, dev, 4, "a1").unwrap(),
+            p.claim(grand_b, dev, 5, "b1").unwrap(),
+        ];
+        let report = p.end_owner(root);
+        let leak_names: Vec<&str> = report.leaks.iter().map(|l| l.owner).collect();
+        // Ascending slot order among children: child_a (slot 0) before child_b (slot 2); post-order within each.
+        assert_eq!(leak_names, vec!["a1", "a", "b1", "b", "root"]);
+        drop(claims);
+
+        // Now verify O(n) scaling and exact leaf-to-root order on a deep chain of N owners.
+        let p2 = Planner::with_owners(
+            [LocationSpec {
+                kind: LocationKind::Device { ordinal: 0 },
+                capacity: (N as u64 + 1) * (N as u64),
+                reserve: 0,
+            }],
+            N,
+        );
+        let mut chain = Vec::with_capacity(N);
+        let mut chain_claims = Vec::with_capacity(N);
+        let mut parent = None;
+        for depth in 0..N {
+            let mut spec = OwnerSpec::new("node", Priority(10), Scope::Epoch(1));
+            if let Some(par) = parent {
+                spec = spec.child_of(par);
+            }
+            let id = p2.open_owner(spec);
+            chain_claims.push(p2.claim(id, dev, (depth + 1) as u64, "c").unwrap());
+            chain.push(id);
+            parent = Some(id);
+        }
+        let _ = p2.take_tree_visits();
+        let report = p2.end_owner(chain[0]);
+        let visits = p2.take_tree_visits();
+        let bytes: Vec<u64> = report.leaks.iter().map(|l| l.bytes).collect();
+        let expected: Vec<u64> = (1..=N as u64).rev().collect();
+        assert_eq!(bytes, expected, "deep chain tears down leaf-to-root");
+        assert!(
+            visits <= 3 * N as u64,
+            "end_owner must scale linearly: got {visits} visits for {N} owners"
+        );
+        drop(chain_claims);
+    }
+
+    #[test]
+    fn end_scope_tears_down_forest_in_exact_order_and_linear_visits() {
+        const N: usize = 512;
+        let p = Planner::with_owners(
+            [LocationSpec {
+                kind: LocationKind::Device { ordinal: 0 },
+                capacity: (N as u64 + 16) * 1024,
+                reserve: 0,
+            }],
+            N + 16,
+        );
+        let dev = LocationId(0);
+        let bystander = p.open_owner(OwnerSpec::new("keep", Priority(10), Scope::Process));
+        let keep_claim = p.claim(bystander, dev, 777, "keep").unwrap();
+
+        // Build a forest of 2-level trees in Scope::Epoch(42), plus cross-scope children that must
+        // also be torn down with their parent.
+        let mut claims = Vec::new();
+        let mut expected_bytes = Vec::new();
+        for i in 0..(N / 2) {
+            let parent = p.open_owner(OwnerSpec::new("parent", Priority(10), Scope::Epoch(42)));
+            let child_scope = if i % 2 == 0 {
+                Scope::Epoch(42)
+            } else {
+                Scope::Lease(i as u64)
+            };
+            let child =
+                p.open_owner(OwnerSpec::new("child", Priority(10), child_scope).child_of(parent));
+            let p_bytes = (i as u64) * 2 + 1;
+            let c_bytes = (i as u64) * 2 + 2;
+            claims.push(p.claim(parent, dev, p_bytes, "p").unwrap());
+            claims.push(p.claim(child, dev, c_bytes, "c").unwrap());
+            expected_bytes.push(c_bytes);
+            expected_bytes.push(p_bytes);
+        }
+
+        let _ = p.take_tree_visits();
+        let report = p.end_scope(Scope::Epoch(42));
+        let visits = p.take_tree_visits();
+        let got_bytes: Vec<u64> = report.leaks.iter().map(|l| l.bytes).collect();
+        assert_eq!(got_bytes, expected_bytes);
+        assert!(
+            visits <= 3 * (N as u64 + 16),
+            "end_scope must scale linearly: got {visits} visits for {N} owners"
+        );
+        assert!(p.slot(bystander).live(), "other scopes remain live");
+        drop(claims);
+        drop(keep_claim);
+        assert!(p.end_owner(bystander).is_clean());
+    }
+
+    #[test]
+    fn end_owner_handles_deep_chain_without_stack_overflow() {
+        const DEPTH: usize = 4096;
+        let p = Planner::with_owners(
+            [LocationSpec {
+                kind: LocationKind::Device { ordinal: 0 },
+                capacity: GIB,
+                reserve: 0,
+            }],
+            DEPTH,
+        );
+        let mut parent = None;
+        let mut root = None;
+        for _ in 0..DEPTH {
+            let mut spec = OwnerSpec::new("deep", Priority(10), Scope::Plan(1));
+            if let Some(par) = parent {
+                spec = spec.child_of(par);
+            }
+            let id = p.open_owner(spec);
+            if root.is_none() {
+                root = Some(id);
+            }
+            parent = Some(id);
+        }
+        let _ = p.take_tree_visits();
+        assert!(p.end_owner(root.unwrap()).is_clean());
+        let visits = p.take_tree_visits();
+        assert!(visits <= 3 * DEPTH as u64, "got {visits} visits");
+        // Every slot was recycled, so opening DEPTH more owners succeeds.
+        let mut reopened = Vec::with_capacity(DEPTH);
+        for _ in 0..DEPTH {
+            reopened.push(p.open_owner(OwnerSpec::new("re", Priority(10), Scope::Plan(2))));
+        }
+        assert!(p.end_scope(Scope::Plan(2)).is_clean());
     }
 }
