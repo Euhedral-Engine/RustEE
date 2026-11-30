@@ -952,7 +952,7 @@ CHECK_REPO_TOKEN_ENV_KEYS = {
     "Fetch forge's main (gitea)": "FORGE_TOKEN",
     "forge's repo check, C7 aside (gitea)": "FORGE_READ_TOKEN",
 }
-FORGE_TOKEN = re.compile(r"\b(?:github|gitea)\.token\b")
+FORGE_TOKEN = re.compile(r"\b(?:github|gitea)\.token\b", re.IGNORECASE)
 
 
 def check_repo_safety_violations(job):
@@ -1125,7 +1125,8 @@ class Bazel(unittest.TestCase):
         self.assertEqual([s for s in job["steps"] if "uses" in s], [])
         text = json.dumps(job)
         self.assertIsNone(SECRETS.search(text))
-        for token in ("github.token", "GITEA_TOKEN", "GITHUB_TOKEN", "vars."):
+        self.assertIsNone(FORGE_TOKEN.search(text))
+        for token in ("GITEA_TOKEN", "GITHUB_TOKEN", "vars."):
             self.assertNotIn(token, text)
         # The container rc's --local_resources=memory=5734 is 70 % of an 8G lease; no command passes another.
         self.assertEqual(job["env"]["ARBITER_ARGS"], "--threads 8 --mem 8G")
@@ -1354,6 +1355,26 @@ class Bazel(unittest.TestCase):
                 "gitea.token in unexpected env key of token-holding step",
                 lambda j: j["steps"][1]["env"].__setitem__("EXTRA", "${{ gitea.token }}"),
                 "gitea.token in unexpected env key",
+            ),
+            (
+                "mixed-case GitHub.Token leaked to C7 step",
+                lambda j: j["steps"][2]["env"].__setitem__("EXTRA", "${{ GitHub.Token }}"),
+                "unexpected GitHub.Token",
+            ),
+            (
+                "mixed-case GITEA.TOKEN in job-level env",
+                lambda j: j["env"].__setitem__("TOKEN", "${{ GITEA.TOKEN }}"),
+                "job key 'env'",
+            ),
+            (
+                "mixed-case GITEA.TOKEN in token-holding step run script",
+                lambda j: j["steps"][0].__setitem__("run", j["steps"][0]["run"] + "echo '${{ GITEA.TOKEN }}'\n"),
+                "GITEA.TOKEN must not appear in run script",
+            ),
+            (
+                "mixed-case GitHub.Token in unexpected env key of token-holding step",
+                lambda j: j["steps"][1]["env"].__setitem__("EXTRA", "${{ GitHub.Token }}"),
+                "GitHub.Token in unexpected env key",
             ),
             (
                 "secret referenced in checkout",
