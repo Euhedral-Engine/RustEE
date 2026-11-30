@@ -3,6 +3,21 @@
 Changes to the lattice's execution model, newest first. Each entry says what changed, why, how to use it, its exact
 semantics and the tests that pin it.
 
+## The 8-worker allocation test judges the pools, not the interleaving (`euhedral-graph`) (2026-11-29)
+
+**What.** Test change only; no product code changed. `stage_graph_alloc_threads.rs` no longer asserts that the allocations after warm-up stay under `3 * 8 * 32`. The pools were checked against it and are correct: a take makes an object only when the queue is empty (or after 65,536 failed polls with something in it, which is the documented bound on a take that never waits), and a frame comes back in `recycle`. The 8 workers now run inside `thread::scope` with drop guards for shutdown and panic detection, a start gate so all workers are live before counting begins, and one shared hang-guard deadline on every threaded wait.
+
+**Why.** The previous bound counted 8 frames out at once per quantum (4 stages, 4 boundaries) and 3 allocations per frame. A quantum can also have its retirement frame out, so 9, and each `GraphFrame` makes up to 4 allocations over its lifetime (the boxed frame, its `Arc<HostBack>` slot, and its `inputs` and `waits` marker lists). The highest number of frames out at once is reached only when workers are preempted at the wrong moments, so warm-up reached it on some runs and not on others; on a loaded runner the pools grew past 8 per quantum, which is what they are meant to do, and the test failed.
+
+**How to use.** Nothing to change.
+
+**Semantics.**
+- One thread drives 4-stage, 4-lane quanta in a fixed order; after warm-up it allocates exactly nothing, the same every run.
+- 8 workers run the same quanta; the allocations of the whole run are bounded by what the pools can ever be asked for: `BATCH` quanta in flight plus one lagging frame and run per worker, each at most what the first, cold quantum cost (measured by the test) plus 9 frames of 4 allocations each. No count of the interleaving is asserted.
+- Threaded waits fail fast on a worker panic or a generous shared deadline, and a drop guard stops the workers on unwind before `thread::scope` joins them.
+
+**Tests.** `quanta_run_by_8_workers_allocate_nothing_after_warm_up` (`euhedral-graph/tests/stage_graph_alloc_threads.rs`).
+
 ## `AsyncIo` finishes reaped frames on drop and documents unbounded reaping (`euhedral-io`) (2026-11-29)
 
 **What.** `Front` now implements `Drop` to finish every reaped continuation frame that was not yet handed out (`out.held`, then `out.ready`) through `Frame::do_finally` in hand-out order, catching panics in each finalizer and its panic-payload drop so later frames still finalize and unwinding drops cannot abort. Documentation on `AsyncIo`, `Front`, `AsyncIo::reap`, and `euhedral-io/README.md` states both the drop finalizer contract (including panic containment) and why reaping drains all completed engine operations regardless of banked demand while `request` and `pull` enforce demand at hand-out.
