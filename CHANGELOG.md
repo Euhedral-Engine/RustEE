@@ -3,6 +3,21 @@
 Changes to the lattice's execution model, newest first. Each entry says what changed, why, how to use it, its exact
 semantics and the tests that pin it.
 
+## Guard `Completions` drop/cancel finalizers against panics and clarify `complete()` docs (`euhedral-graph`) (2026-11-29)
+
+**What.** `Completions::drop`, `Completions::cancel`, `AfterRelease::drop`, `serve_requests`, and `reap_entered` now wrap every `frame.do_finally()`, marker reachability check during cancel, and user-object drop (`Ready`, `Wake`, `Pending`) in `catch_unwind(AssertUnwindSafe(...))`, log caught panics, and also guard dropping each caught panic payload inside `catch_unwind`. Updated `Completions` docs (`euhedral-graph/src/completions.rs`, `euhedral-graph/README.md`, `GLOSSARY.md`) to document what `complete()` does with pending and racing entries and what happens to entries whose condition never arrives while alive.
+
+**Why.** An unguarded panicking `do_finally()` (or panicking panic-payload drop) during `Completions::drop` or `cancel_late` skipped `do_finally()` on all remaining entries, left `pending`/`waiting` un-decremented on late-entry sweeps, and aborted the process when `Completions` dropped during an active unwind. The previous docs also stated "complete only once pending is zero" as a general invariant rather than explaining `Closed`-marker cancellation and never-arriving entries.
+
+**How to use.** No API changes. Callers still must not register new entries after `complete()` (which cancels immediately and panics in debug builds), and lane-pool owners still wait for `pending() == 0` before completing and dropping the pool if they want in-flight marker registrations emitted rather than leaked.
+
+**Semantics.**
+- During `Completions::drop`, every pending entry in `incoming`/`lists` (`ends`) and every ready frame in `out.held` and `out.ready` runs its finalizer inside `catch_unwind`, with caught panic payloads dropped inside `catch_unwind` as well. A panicking finalizer (including one whose panic payload panics on drop) logs an error, never skips remaining frames, and never aborts an active outer unwind.
+- During `cancel_late` (via `reap()` or `sweep()`), every entry behind the `Closed` marker runs its guarded cancellation in order and `pending`/`waiting` are always decremented for the full batch.
+- `complete()` offers one `Closed` marker and stops poll-frame pushes: entries behind the marker are canceled via `do_finally` without `execute` by the next poll, a sweep, or the last drop; entries ahead of the marker stay pending until polled by hand or canceled on the last drop (leaking unreached markers and unarrived retirement cells). Entries whose condition never arrives while the source is alive stay pending and keep their resources alive.
+
+**Tests.** `euhedral-graph` (`completions::tests`): `dropping_with_panicking_finalizers_still_finalizes_remaining_frames_in_order`, `dropping_during_an_outer_unwind_finalizes_all_frames_without_aborting`, and `a_panicking_late_finalizer_still_cancels_remaining_late_entries_and_clears_pending` (all three fail on the previous code), plus `complete_with_pending_and_late_entries_cancels_via_do_finally_without_execute`.
+
 ## `Planner::orders_pending` counts before offering, and `GiveBacks` / `Moves` use `MpscQueue` (memory) (2026-11-29)
 
 **What.** `Planner::claim_or_reclaim` now increments `orders_pending` before offering a give-back order to its queue, and rolls back `orders_pending` and the `ordered` byte counters cleanly if an offer were ever refused. Both `Planner`'s give-back order queue and `Mover`'s move completion queue now use unbounded `MpscQueue` instead of `MpmcQueue`, with the single `Consumer` handle held inside `GiveBacks`'s and `Moves`'s `SourceCell` state; `Mover::finish_task` delivers inline rather than silently dropping if an offer were ever refused.
