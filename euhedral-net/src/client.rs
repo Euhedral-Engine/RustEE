@@ -25,6 +25,7 @@
 //! dropped with the operation in flight, or the lattice discarded the frame), the call's drop runs `then` with
 //! [`NetError::Abandoned`]. The socket is closed before `then` runs.
 
+use std::any::Any;
 use std::error::Error;
 use std::fmt::{self, Formatter};
 use std::io;
@@ -218,6 +219,14 @@ impl Call {
         }
     }
 
+    fn advance(self: Box<Call>, event: Event) {
+        match event {
+            Event::Connected(result) => self.on_connected(result),
+            Event::Sent(done) => self.on_sent(done),
+            Event::Received(done) => self.on_received(done),
+        }
+    }
+
     fn start(mut self: Box<Call>) {
         let Ok(limit) = self.left() else {
             return self.finish(Err(NetError::TimedOut(CallStage::Connect)));
@@ -236,9 +245,7 @@ impl Call {
             OpOptions { limit },
             Box::new(move |result| Step::frame(self, Event::Connected(result))),
         ) {
-            let mut step = (refused.then)(Err(refused.error));
-            let _ = step.execute();
-            step.do_finally();
+            Step::finish_refused((refused.then)(Err(refused.error)));
         }
     }
 
@@ -272,12 +279,10 @@ impl Call {
             OpOptions { limit },
             Box::new(move |done| Step::frame(self, Event::Sent(done))),
         ) {
-            let mut step = (refused.then)(IoDone {
+            Step::finish_refused((refused.then)(IoDone {
                 buf: refused.buf,
                 result: Err(refused.error),
-            });
-            let _ = step.execute();
-            step.do_finally();
+            }));
         }
     }
 
@@ -312,12 +317,10 @@ impl Call {
             OpOptions { limit },
             Box::new(move |done| Step::frame(self, Event::Received(done))),
         ) {
-            let mut step = (refused.then)(IoDone {
+            Step::finish_refused((refused.then)(IoDone {
                 buf: refused.buf,
                 result: Err(refused.error),
-            });
-            let _ = step.execute();
-            step.do_finally();
+            }));
         }
     }
 
@@ -406,6 +409,17 @@ impl Step {
             work: Some((call, event)),
         })
     }
+
+    /// Unwraps a `Step` returned from a refused `AsyncIo` submission and advances its `Call`
+    /// directly without invoking `Frame::execute` or `Frame::do_finally` outside a fragment.
+    fn finish_refused(frame: Box<dyn Frame>) {
+        let step = (frame as Box<dyn Any>)
+            .downcast::<Step>()
+            .expect("Call continuation always builds a Step");
+        if let Some((call, event)) = step.work {
+            call.advance(event);
+        }
+    }
 }
 
 impl Frame for Step {
@@ -419,11 +433,7 @@ impl Frame for Step {
 
     fn execute(&mut self) -> Result<(), FrameError> {
         if let Some((call, event)) = self.work.take() {
-            match event {
-                Event::Connected(result) => call.on_connected(result),
-                Event::Sent(done) => call.on_sent(done),
-                Event::Received(done) => call.on_received(done),
-            }
+            call.advance(event);
         }
         Ok(())
     }
