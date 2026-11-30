@@ -39,7 +39,7 @@ use crate::{
 
 use fns::{
     ATTR_CC_MAJOR, ATTR_CC_MINOR, ATTR_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
-    ATTR_MULTIPROCESSOR_COUNT, GpuFns,
+    ATTR_MAX_THREADS_PER_MULTIPROCESSOR, ATTR_MULTIPROCESSOR_COUNT, GpuFns,
 };
 
 /// Device faults: the context is lost and the device is poisoned. These are the codes for which the driver says
@@ -150,6 +150,10 @@ impl CudaGpu {
             max_shared_memory_per_block_optin: positive(
                 "per-block shared-memory opt-in limit",
                 ATTR_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
+            )?,
+            max_threads_per_multiprocessor: positive(
+                "max threads per multiprocessor",
+                ATTR_MAX_THREADS_PER_MULTIPROCESSOR,
             )?,
         };
         let mut driver_version = 0;

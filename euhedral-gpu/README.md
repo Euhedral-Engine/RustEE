@@ -168,6 +168,10 @@ Asynchronous, backend-neutral GPU access for the RustEE control plane. A lattice
   - `Module::kernel_with(name, KernelOptions { max_dynamic_shared_bytes })` opts the kernel in, once at the lookup, to
     more dynamic shared memory than the driver's default; a launch above the kernel's limit is `Err(Invalid)` naming
     the kernel, the bytes and the limit. Repeated lookups only raise the limit.
+  - `Module::image_bytes()` reports the byte length of the loaded image (compiled PTX/cubin or prebuilt image), and
+    `Kernel::local_bytes_per_thread()` reports static per-thread local memory (`CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES`,
+    read once at kernel lookup with no driver call on the hot path). On the fake backend, `FakeGpu::define_with_local_bytes`
+    configures a kernel's per-thread local memory footprint.
 - **Recurring sequences.**
   - `Gpu::record(&mut [&mut a, &mut b], |q| ...)` runs the closure once for real and records it. The same code path then serves
     `fingerprint` (a probe: nothing reaches the device) and `update` (new argument values: launch *n* of the update
@@ -365,13 +369,17 @@ source, and the last frame hands it back to the source that stops it.
 
 ## Device attributes
 
-`Gpu::attributes()` returns a `DeviceAttributes`: the multiprocessor count and the per-block shared-memory opt-in limit in
-bytes (`CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT` and `CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN`), what a launch
-planner needs to size a grid and a dynamic shared-memory request. It is a small typed struct, as `CudaGpu::arch` and
-`driver_version` are typed accessors, and not a general attribute call: the CUDA backend reads both once when the device
-opens, so the query is a copy that makes no driver call and cannot fail (a failed read, or a value that is not positive, fails the open with `Invalid` naming the attribute; opening needs a driver that knows attribute 97, CUDA 9 or later). The fake reports
-`fake::DEFAULT_ATTRIBUTES` until `FakeGpu::set_attributes` sets others; the fake module refuses a kernel opt-in above its opt-in limit. `tests/cuda_device_attributes.rs` reads them from a
-real card; `tests/fake_device_attributes.rs` covers the fake.
+`Gpu::attributes()` returns a `DeviceAttributes`: the multiprocessor count, the per-block shared-memory opt-in limit in
+bytes, and the maximum resident threads per multiprocessor (`CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT`,
+`CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN`, and `CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR`),
+plus `DeviceAttributes::max_resident_threads()` for the device-wide resident thread cap, which launch planners and
+device-memory budgeters need. It is a small typed struct, as `CudaGpu::arch` and `driver_version` are typed accessors,
+and not a general attribute call: the CUDA backend reads all three once when the device opens, so the query is a copy
+that makes no driver call and cannot fail (a failed read, or a value that is not positive, fails the open with `Invalid`
+naming the attribute; opening needs a driver that knows attribute 97, CUDA 9 or later). The fake reports
+`fake::DEFAULT_ATTRIBUTES` until `FakeGpu::set_attributes` sets others; the fake module refuses a kernel opt-in above
+its opt-in limit. `tests/cuda_device_attributes.rs` reads them from a real card; `tests/fake_device_attributes.rs`
+covers the fake.
 
 ## Releasing and re-opening a device
 

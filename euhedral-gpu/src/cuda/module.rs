@@ -24,6 +24,8 @@ const JIT_ERROR_LOG_BUFFER: c_int = 5;
 const JIT_ERROR_LOG_BUFFER_SIZE_BYTES: c_int = 6;
 /// `CUDA_ERROR_NOT_FOUND`.
 const NOT_FOUND: i32 = 500;
+/// `CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES`.
+const LOCAL_SIZE_BYTES: c_int = 3;
 /// `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES`.
 const MAX_DYNAMIC_SHARED_SIZE_BYTES: c_int = 8;
 /// The first bytes of a cubin, and of a fatbin (little-endian `0xBA55ED50`).
@@ -35,6 +37,8 @@ struct ModuleInner {
     raw: CuModule,
     /// What identifies the module in kernel ids: the cache key's first half, or the hash of the image.
     key: u64,
+    /// Byte length of the loaded module image (compiled PTX/cubin or prebuilt image).
+    image_bytes: u64,
     /// The dynamic shared limit of each kernel looked up so far, shared by every handle of it. The driver keeps it
     /// per function, and the function is the module's.
     limits: LifecycleMutex<HashMap<String, Arc<Limit>>>,
@@ -104,6 +108,7 @@ pub struct CudaKernel {
     module: Arc<ModuleInner>,
     name: Arc<str>,
     id: u64,
+    local_bytes_per_thread: u64,
     params: Option<Arc<[u32]>>,
     limit: Arc<Limit>,
 }
@@ -168,10 +173,15 @@ impl Kernel for CudaKernel {
     fn id(&self) -> u64 {
         self.id
     }
+
+    fn local_bytes_per_thread(&self) -> u64 {
+        self.local_bytes_per_thread
+    }
 }
 
 /// Loads `image` (cubin, fatbin, or NUL-terminated PTX text) into the context.
 fn load_image(gpu: &Arc<CudaGpu>, image: &[u8], key: u64) -> Result<CudaModule, GpuError> {
+    let image_bytes = image.len() as u64;
     let mut text;
     let binary = image.starts_with(ELF_MAGIC) || image.starts_with(FATBIN_MAGIC);
     let image = if binary || image.last() == Some(&0) {
@@ -216,6 +226,7 @@ fn load_image(gpu: &Arc<CudaGpu>, image: &[u8], key: u64) -> Result<CudaModule, 
             gpu: gpu.clone(),
             raw,
             key,
+            image_bytes,
             limits: LifecycleMutex::default(),
         }),
     })
@@ -264,6 +275,10 @@ impl Module for CudaModule {
         load_image(gpu, image, hash_bytes(image))
     }
 
+    fn image_bytes(&self) -> u64 {
+        self.inner.image_bytes
+    }
+
     fn kernel(&self, name: &str) -> Result<<CudaGpu as Gpu>::Kernel, GpuError> {
         self.kernel_with(name, KernelOptions::default())
     }
@@ -287,12 +302,14 @@ impl Module for CudaModule {
             )));
         }
         gpu.check("cuModuleGetFunction", code)?;
+        let local_bytes_per_thread = local_size_bytes(gpu, func)?;
         let limit = self.opt_in(gpu, func, name, options.max_dynamic_shared_bytes)?;
         Ok(CudaKernel {
             func: Func(func),
             module: self.inner.clone(),
             name: name.into(),
             id: hash_bytes_with_seed(name.as_bytes(), self.inner.key),
+            local_bytes_per_thread,
             params: parameter_sizes(gpu, func),
             limit,
         })
@@ -355,6 +372,19 @@ impl CudaModule {
         }
         Ok(limit)
     }
+}
+
+/// Static per-thread local memory of `func`, in bytes (`CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES`).
+fn local_size_bytes(gpu: &CudaGpu, func: CuFunction) -> Result<u64, GpuError> {
+    let mut bytes: c_int = 0;
+    // SAFETY: an out pointer and a function of a loaded module; the context is current.
+    let code = unsafe { (gpu.fns.func_get_attribute)(&mut bytes, LOCAL_SIZE_BYTES, func) };
+    gpu.check("cuFuncGetAttribute", code)?;
+    u64::try_from(bytes).map_err(|_| {
+        GpuError::Invalid(format!(
+            "the driver reports negative local memory ({bytes} bytes) for the kernel"
+        ))
+    })
 }
 
 /// The size of each parameter of `func`, when the driver can say.

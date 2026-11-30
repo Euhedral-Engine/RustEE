@@ -26,6 +26,7 @@ pub const MAX_DYNAMIC_SHARED_BYTES: u32 = 227 * 1024;
 pub struct FakeModule {
     gpu: Arc<FakeGpu>,
     id: u64,
+    image_bytes: u64,
     /// The dynamic shared limit of each kernel looked up so far, shared by every handle of it.
     limits: Mutex<HashMap<String, Arc<AtomicU32>>>,
     arch_specific: bool,
@@ -43,6 +44,7 @@ impl FakeModule {
 pub struct FakeKernel {
     name: Arc<str>,
     id: u64,
+    local_bytes_per_thread: u64,
     limit: Arc<AtomicU32>,
     pub(crate) f: FakeKernelFn,
 }
@@ -80,6 +82,10 @@ impl Kernel for FakeKernel {
     fn id(&self) -> u64 {
         self.id
     }
+
+    fn local_bytes_per_thread(&self) -> u64 {
+        self.local_bytes_per_thread
+    }
 }
 
 impl Module for FakeModule {
@@ -94,6 +100,7 @@ impl Module for FakeModule {
         Ok(Self {
             gpu: gpu.clone(),
             id: hash_bytes(source.as_bytes()),
+            image_bytes: source.len() as u64,
             limits: Mutex::default(),
             arch_specific: options.arch_specific,
         })
@@ -104,9 +111,14 @@ impl Module for FakeModule {
         Ok(Self {
             gpu: gpu.clone(),
             id: hash_bytes(image),
+            image_bytes: image.len() as u64,
             limits: Mutex::default(),
             arch_specific: false,
         })
+    }
+
+    fn image_bytes(&self) -> u64 {
+        self.image_bytes
     }
 
     fn kernel(&self, name: &str) -> Result<<FakeGpu as Gpu>::Kernel, GpuError> {
@@ -125,9 +137,9 @@ impl Module for FakeModule {
                 options.max_dynamic_shared_bytes
             )));
         }
-        let f = self
+        let def = self
             .gpu
-            .kernel_fn(name)
+            .kernel_def(name)
             .ok_or_else(|| GpuError::NotFound(name.to_owned()))?;
         let limit = Arc::clone(
             self.limits
@@ -140,8 +152,9 @@ impl Module for FakeModule {
         Ok(FakeKernel {
             name: name.into(),
             id: hash_bytes_with_seed(name.as_bytes(), self.id),
+            local_bytes_per_thread: def.local_bytes_per_thread,
             limit,
-            f,
+            f: def.f,
         })
     }
 }

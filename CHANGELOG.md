@@ -32,6 +32,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Summary | Migration / Details |
 |---|---|---|---|
+| 2026-11-30 | gpu | Expose Kernel::local_bytes_per_thread, Module::image_bytes, and DeviceAttributes::max_threads_per_multiprocessor | Include `max_threads_per_multiprocessor` when constructing `DeviceAttributes` literals -- [Details](docs/changelog/2026-11.md#kernel-local-memory-footprint-module-image-bytes-and-max-resident-threads-euhedral-gpu-2026-11-30) |
 | 2026-11-30 | gpu | Add required Lane::submit_marked_after to enqueue waits only after claiming the marker | Implement `Lane::submit_marked_after` on custom `Lane` backends -- [Details](docs/changelog/2026-11.md#marked-shared-lane-submission-with-post-claim-waits-euhedral-gpu-2026-11-30) |
 | 2026-11-30 | gpu | Make GraphCache, InstancePool, and SpanBook hot paths O(1); require Hash on GraphCache keys | Implement `Hash` for `GraphCache` key types `K` (`K: Copy + Eq + Hash`) -- [Details](docs/changelog/2026-11.md#constant-time-hot-paths-in-graphcache-instancepool-and-spanbook-euhedral-gpu-2026-11-30) |
 | 2026-11-30 | io, net | Return caller continuation and buffer in Refused<T, B> on refused AsyncIo submissions | Handle `Result<_, Refused<T, B>>` on `AsyncIo` submissions (or convert via `?` / `into_error()`) -- [Details](docs/changelog/2026-11.md#return-the-continuation-and-buffer-on-refused-asyncio-submissions-euhedral-io-euhedral-net-2026-11-30) |
@@ -74,6 +75,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2026-11-30 | gpu | `breaking` | Breaking | Expose Kernel::local_bytes_per_thread, Module::image_bytes, and DeviceAttributes::max_threads_per_multiprocessor | [Entry](docs/changelog/2026-11.md#kernel-local-memory-footprint-module-image-bytes-and-max-resident-threads-euhedral-gpu-2026-11-30) |
 | 2026-11-30 | memory | `api` | Additive | Add optional io feature with HostSlotLease and HostAllocation implementing IoMemory | [Entry](docs/changelog/2026-11.md#host-backed-pinned-io-loans-euhedral-memory-2026-11-30) |
 | 2026-11-30 | gpu | `breaking` | Breaking | Add required Lane::submit_marked_after to enqueue waits only after claiming the marker | [Entry](docs/changelog/2026-11.md#marked-shared-lane-submission-with-post-claim-waits-euhedral-gpu-2026-11-30) |
 | 2026-11-30 | memory | `api` | Additive | Add HostMemory and probe_host_memory() backed by euhedral-hardware-utils | [Entry](docs/changelog/2026-11.md#host-physical-memory-probing-euhedral-memory-2026-11-30) |
