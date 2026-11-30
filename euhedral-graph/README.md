@@ -104,10 +104,17 @@ hour; the cancellation does not wake the source, and an entry behind a head ends
 cancelled entry is dropped before the frame's `do_finally` runs. A lane that advances between two queries cannot let a later registration out first, and the
 entries held behind a head cost nothing. Timers are not part of a chain (a scan reads the clock once, so timers cannot be found done out of order,
 and each goes out at its own deadline), and a `Pending` has no frame until it yields one, so its frame goes out when it is
-yielded. Operations of different chains, and unordered ones, are emitted as they are found. A
-frame whose kill switch is set is still emitted: the executor skips it and runs its `do_finally`,
-which ends what it holds, so `pending()` drains to zero on its own. `lateness_us()` reports how
-late emissions were: the cost of finding completions by polls.
+yielded. Operations of different chains, and unordered ones, are emitted as they are found. A frame whose kill switch is set is still emitted: the executor skips it and runs its `do_finally`,
+which ends what it holds. An entry whose condition never arrives while the source is alive (and whose
+frame is not killed) stays pending indefinitely and keeps its frame and held resources alive; nothing
+times it out. `complete()` sets the complete flag, offers one `Closed` marker into the incoming queue,
+notifies downstream once, and stops further poll-frame pushes: entries behind the marker (racing
+`complete()`) are canceled through `do_finally` without running `execute` by the next `reap`, a sweep,
+or the last drop, and any entries still pending ahead of it stay until polled by hand or canceled when
+the last reference to the source drops (leaking unreached markers and unarrived retirement cells, and
+dropping `Pending`). Registering *after* `complete()` is a bug that cancels the entry immediately and
+panics in debug builds. `lateness_us()` reports how late emissions were: the cost of finding completions
+by polls.
 
 **Who does what.** `request` and `pull` hand out the continuations that are ready, within the demand, and query no
 operation. While operations wait and no poll frame is out, `request` pushes the source's poll frame (it costs one frame of
@@ -302,7 +309,10 @@ and the state it needs is not ready) holds the stage from `run`: it takes the ga
 who may release, a release before `run` returns, a kill, `Gate::fail` and a dropped gate). A stage that never submitted is abandoned
 (`Stage::abandoned(quantum, home)`) at quiesce, after the quantum's lanes joined the home lane (for a stage that names a
 lane) and before later quanta are released and the retirement is armed on home, so what such a hook submits to home is
-covered by the retirement; a stage that names no lane does host work only, and its hook's `home` is not covered. A stage that finds its resources busy answers `StageError::Retry` and
+covered by the retirement; a stage that names no lane does host work only, and its hook's `home` is not covered. None
+of a quantum's `Stage::abandoned` hooks run while any `ExternalEdge` targeting that quantum is still outstanding — even
+if the quantum is already killed or an earlier stage failed (see `Stage::abandoned` and `ExternalEdge` for the contract
+and its derivation from `euhedral-core` and `euhedral-data-structures` guarantees). A stage that finds its resources busy answers `StageError::Retry` and
 runs again when a lane of the pool made progress, or after `GraphRuntime::retry_backstop` (default
 `DEFAULT_RETRY_BACKSTOP`, 20 ms: set it longer than any one pass on your devices). A stage can be
 **ordered** (`StageSpec::ordered`): its frames then run in the order they were published, on one

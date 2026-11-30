@@ -204,7 +204,8 @@ A lane is a `LaneSource`, and the source owns the lane's submitter.
 3. **Run.** Stages submit and return `Submitted`; they never wait. `StageError::Retry` runs the stage
    again.
 4. **Kill.** Set the `kill` switch you passed to `start`. The quantum's remaining stage frames are skipped
-   and its stages get `Stage::abandoned`, but only once everything the quantum started has ended: its host completions
+   and its stages get `Stage::abandoned`, but only once every incoming `ExternalEdge` targeting the quantum has arrived
+   and everything the quantum started has ended: its host completions
    are ready and the latest marker of each lane it used is reached.
 5. **Retire.** Once no frame of the quantum can run and its retirement boundary is reached, `retire`
    receives the quantum and its `QuantumOutcome` (`Completed`, `Failed` or `Killed`). Drop the `UnitGuard`
@@ -219,7 +220,12 @@ A lane is a `LaneSource`, and the source owns the lane's submitter.
 
 - **Completions.** `after`, `after_marker`, `at` and `register` may be called from any thread. A poll emits
   the continuations of what completed, in registration order. A continuation whose frame is dead is still
-  emitted, so `pending()` drains to zero. Call `complete` only once `pending()` is zero.
+  emitted; an entry whose condition never arrives while alive stays pending and keeps its resources alive.
+  `complete()` offers one `Closed` marker and stops further poll-frame pushes: entries behind the marker are
+  canceled through `do_finally` without running `execute` by the next poll, a sweep, or the last drop, and
+  any entries still pending ahead of it stay until polled by hand or canceled when the last reference drops
+  (leaking unreached markers and unarrived retirement cells). Registering after `complete()` is a bug
+  (panics in debug builds).
 - **`AsyncIo`.** A submission returns at once. It returns `Err` only when nothing was submitted, and the
   continuation is then dropped without running. Otherwise the continuation runs exactly once, with the
   buffer back, whether the operation succeeded or failed. Dropping an `AsyncIo` with operations in flight

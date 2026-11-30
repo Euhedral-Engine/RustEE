@@ -1,9 +1,11 @@
 //! Completions found by polls (the upstream Java `GpuCompletions`).
 
+use std::any::Any;
 use std::cell::Cell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::mem;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Weak};
@@ -97,24 +99,35 @@ pub trait Pending: Send {
 /// frame (the entry only polls it) to register it again the same way, so no chain holds it and no cancellation ends it.
 ///
 /// A continuation is handed out even if its frame has died (its kill switch is set): the executor then
-/// skips it and runs its `do_finally`, which ends what it holds. So at shutdown
-/// [`pending`](Self::pending) drains to zero on its own.
+/// skips it and runs its `do_finally`, which ends what it holds. An entry whose condition never arrives
+/// while the source is alive (and whose frame is not killed) stays pending indefinitely and keeps its
+/// frame and held resources alive; nothing times it out.
 ///
-/// Complete it ([`LatticeSource::complete`]) only once [`pending`](Self::pending) is zero. A
-/// registration after that is a bug that fails visibly: its frame finishes at once through
-/// `do_finally` without running, so whatever it holds still ends, and debug builds then panic. (An
-/// ingest queue that has completed behaves differently: its `offer` hands the refused frame back to the
-/// caller as `Err(frame)`, and a frame is cancelled only when the queue is cleared or dropped. These
-/// registration methods return nothing, so there is no caller to hand the frame back to.) A [`Pending`]
-/// registered after completion has no frame to finish: it is dropped.
+/// [`LatticeSource::complete`] sets the complete flag, offers one `Closed` marker into the incoming queue,
+/// and notifies the downstream receiver once. A completed source ignores further `request`s and pushes no
+/// poll frame:
+/// - Entries already pending ahead of the `Closed` marker are not canceled by `complete` itself. A manual
+///   [`reap`](Self::reap) and [`pull`](LatticeSource::pull) can still emit them once ready, and any still
+///   waiting or unpulled when the last reference to the source drops are canceled through `do_finally`
+///   without running `execute` (or leaked and counted in [`leaked_unreached`](Self::leaked_unreached) if
+///   they wait on an unreached marker or an unarrived retirement cell; a [`Pending`] is dropped). Callers
+///   that want in-flight registrations (such as device markers before dropping a [`LanePool`]) emitted by
+///   the lattice before shutdown wait for [`pending`](Self::pending) to reach zero before calling
+///   `complete`, though `complete` itself does not require it.
+/// - Entries behind the `Closed` marker (registrations that raced `complete` before the flag was visible)
+///   are canceled by the next poll ([`reap`](Self::reap): the poll frame, or a registration's own sweep) or
+///   by the last drop of the source through `do_finally` without running `execute` (again leaking unreached
+///   markers and unarrived retirement cells, and dropping [`Pending`]). That cancellation does not panic:
+///   only the polling or dropping thread sees it, and it cannot tell a misuse from a poll that was late. A
+///   `request` or `pull` of a completed source cancels nothing (it runs no application code of its own).
 ///
-/// A registration that races `complete` (the flag was not yet visible to it) lands in the queue
-/// and ends exactly one way: ahead of `complete`'s marker in the queue it is a registration like
-/// any other and is handed out; behind it, the next poll ([`reap`](Self::reap): the poll frame, or a
-/// registration's own sweep) cancels it through `do_finally` without running it, and so does the last drop
-/// of the source if no poll comes. That cancellation does not panic: only the polling thread sees it, and it
-/// cannot tell a misuse from a poll that was late. A `request` or `pull` of a completed source cancels
-/// nothing (it runs no application code of its own), and a completed source pushes no poll frame.
+/// Registering *after* `complete` is visible is a bug that fails visibly: its frame finishes at once
+/// through `do_finally` without running `execute` (or is leaked if waiting on an unreached marker or
+/// unarrived retirement cell), so whatever it holds still ends, and debug builds then panic. (An ingest
+/// queue that has completed behaves differently: its `offer` hands the refused frame back to the caller as
+/// `Err(frame)`, and a frame is canceled only when the queue is cleared or dropped. These registration
+/// methods return nothing, so there is no caller to hand the frame back to.) A [`Pending`] registered
+/// after completion has no frame to finish: it is dropped.
 pub struct Completions {
     /// The lanes polled for markers, held weakly: the pool's owner decides where the lanes are destroyed, and the
     /// source never keeps them alive for a frame it has emitted (a scan holds an upgrade only for one marker entry's
@@ -449,11 +462,41 @@ impl Drop for PollFrame {
     }
 }
 
+/// Logs a caught panic payload and drops it inside `catch_unwind`, leaking any secondary panic
+/// payload if that drop itself panics, so dropping a payload cannot escape or abort an active
+/// unwind.
+fn log_and_drop_panic(label: &str, panic: Box<dyn Any + Send>) {
+    let message = panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string panic payload");
+    log::error!("{label} panicked: {message}");
+    if let Err(inner) = panic::catch_unwind(AssertUnwindSafe(|| drop(panic))) {
+        mem::forget(inner);
+    }
+}
+
+/// Runs `action` inside `catch_unwind`, logging any panic and guarding the payload's drop.
+fn run_guarded(action: impl FnOnce(), label: &str) {
+    if let Err(panic) = panic::catch_unwind(AssertUnwindSafe(action)) {
+        log_and_drop_panic(label, panic);
+    }
+}
+
+/// Runs `frame.do_finally()` inside `catch_unwind` (also guarding the panic payload's drop), so a
+/// panicking finalizer never skips remaining frames and never aborts an active unwind.
+fn finalize_frame(frame: Box<dyn Frame>) {
+    run_guarded(|| frame.do_finally(), "Completions frame finalizer");
+}
+
 impl Drop for Completions {
     /// The last owner lets go: no thread can register any more, and none will poll. What is still
     /// in the queue, and what was absorbed and never found completed, ends here through `Completions::cancel`
     /// (finished, or leaked when its marker is unreached), and so do the continuations that were found
-    /// completed and never handed out, so no registration is left without an end.
+    /// completed and never handed out, so no registration is left without an end. Every finalizer and
+    /// user-object drop runs inside `catch_unwind` (with panic-payload drops caught too), so one
+    /// panicking entry never skips the rest and never aborts an active unwind.
     fn drop(&mut self) {
         let poll = self.poll.get_mut();
         let mut ends = Self::absorb(poll);
@@ -463,10 +506,10 @@ impl Drop for Completions {
         }
         let out = self.out.get_mut();
         while let Some(frame) = out.held.pop_front() {
-            frame.do_finally();
+            finalize_frame(frame);
         }
         while let Some(frame) = out.ready.poll() {
-            frame.do_finally();
+            finalize_frame(frame);
         }
     }
 }
@@ -489,8 +532,10 @@ impl Drop for AfterRelease<'_> {
         // The entry is a plain drop on the unwinding path: order the reads below after it.
         fence(Ordering::SeqCst);
         if std::thread::panicking() {
-            let _ =
-                panic::catch_unwind(AssertUnwindSafe(|| self.source.after_release(self.serves)));
+            run_guarded(
+                || self.source.after_release(self.serves),
+                "Completions post-release work",
+            );
         } else {
             self.source.after_release(self.serves);
         }
@@ -655,7 +700,14 @@ impl Completions {
     /// registers a frame with no kill switch, or keeps the hold itself.
     fn cancel(&self, what: Waits) {
         let unreached = match &what {
-            Waits::Marker(marker, _) => !self.reached(*marker),
+            Waits::Marker(marker, _) => {
+                !panic::catch_unwind(AssertUnwindSafe(|| self.reached(*marker))).unwrap_or_else(
+                    |panic| {
+                        log_and_drop_panic("Completions marker check", panic);
+                        false
+                    },
+                )
+            }
             Waits::Retired(cell, _) => !cell.arrived(),
             _ => false,
         };
@@ -667,17 +719,19 @@ impl Completions {
         match what {
             Waits::Ready(ready, frame) => {
                 // Dropped first: a `Ready` that hands its work on to the frame's `do_finally` has done so by then.
-                drop(ready);
-                frame.do_finally();
+                run_guarded(|| drop(ready), "Completions Ready drop");
+                finalize_frame(frame);
             }
             Waits::Wake(wake, frame) => {
-                drop(wake);
-                frame.do_finally();
+                run_guarded(|| drop(wake), "Completions Wake drop");
+                finalize_frame(frame);
             }
             Waits::Marker(_, frame) | Waits::Retired(_, frame) | Waits::At(_, frame) => {
-                frame.do_finally()
+                finalize_frame(frame);
             }
-            Waits::Pending(pending) => drop(pending),
+            Waits::Pending(pending) => {
+                run_guarded(|| drop(pending), "Completions Pending drop");
+            }
         }
     }
 
@@ -793,7 +847,7 @@ impl Completions {
                 if let Err(panic) = handed {
                     // The wakeups refused meanwhile are still served.
                     out.release_seq_cst();
-                    let _ = panic::catch_unwind(AssertUnwindSafe(|| self.after_release(true)));
+                    run_guarded(|| self.after_release(true), "Completions post-release work");
                     panic::resume_unwind(panic);
                 }
             }
@@ -1034,18 +1088,20 @@ impl Completions {
                     (yielded.is_some(), yielded)
                 }
             }));
-            let Ok((done, mut yielded)) = queried else {
-                self.panicked.fetch_add(1, Ordering::Relaxed);
-                log::error!("an operation's query panicked; its entry is dropped");
-                // Ending the entry runs application code: no upgrade of the pool is held while it does.
-                drop(pool);
-                if let Some(Waiting { what, .. }) = lists.take_head(index) {
-                    // Ending it runs the application's `do_finally`, which may panic too.
-                    let _ = panic::catch_unwind(AssertUnwindSafe(|| self.cancel(what)));
+            let (done, mut yielded) = match queried {
+                Ok(result) => result,
+                Err(panic) => {
+                    self.panicked.fetch_add(1, Ordering::Relaxed);
+                    log_and_drop_panic("Completions query", panic);
+                    // Ending the entry runs application code: no upgrade of the pool is held while it does.
+                    drop(pool);
+                    if let Some(Waiting { what, .. }) = lists.take_head(index) {
+                        self.cancel(what);
+                    }
+                    self.pending.fetch_sub(1, Ordering::AcqRel);
+                    self.waiting.fetch_sub(1, Ordering::AcqRel);
+                    continue;
                 }
-                self.pending.fetch_sub(1, Ordering::AcqRel);
-                self.waiting.fetch_sub(1, Ordering::AcqRel);
-                continue;
             };
             if !done {
                 entry.last_seen = now;
@@ -1067,21 +1123,24 @@ impl Completions {
             drop(pool);
             let (frame, since) = match what {
                 Waits::Ready(op, frame) => {
-                    drop(op);
+                    run_guarded(|| drop(op), "Completions Ready drop");
                     (frame, last_seen)
                 }
                 Waits::Wake(op, frame) => {
-                    drop(op);
+                    run_guarded(|| drop(op), "Completions Wake drop");
                     (frame, last_seen)
                 }
                 Waits::Marker(_, frame) => (frame, last_seen),
                 // The callback's arrival, not the last look: a cell that rings is not polled before it.
                 Waits::Retired(cell, frame) => (frame, cell.arrived_at().unwrap_or(last_seen)),
                 Waits::At(deadline, frame) => (frame, deadline),
-                Waits::Pending(_) => (
-                    yielded.take().expect("a pending that is done yielded"),
-                    last_seen,
-                ),
+                Waits::Pending(op) => {
+                    run_guarded(|| drop(op), "Completions Pending drop");
+                    (
+                        yielded.take().expect("a pending that is done yielded"),
+                        last_seen,
+                    )
+                }
             };
             self.waiting.fetch_sub(1, Ordering::AcqRel);
             // The poll claim is held, so one thread records at a time.
@@ -1190,6 +1249,17 @@ impl LatticeSource for Completions {
         self.push_poll();
     }
 
+    /// Marks the source complete, offers one `Closed` marker to the incoming queue, and notifies the
+    /// downstream receiver once. Subsequent calls are no-ops.
+    ///
+    /// A completed source ignores `request` and pushes no poll frame. Entries already pending ahead of
+    /// the `Closed` marker stay pending until polled by hand (`reap` and `pull`) or canceled when the
+    /// last reference to the source drops (via `do_finally` without running `execute`, leaking
+    /// unreached markers and unarrived retirement cells, and dropping `Pending`). Entries behind the
+    /// `Closed` marker (registrations that raced `complete`) are canceled through `do_finally` without
+    /// running `execute` by the next poll (`reap`), a sweep, or the last drop. Registering *after*
+    /// `complete` is visible is a bug: it cancels the entry immediately and panics in debug builds.
+    ///
     /// # Why every registration ends exactly one way, whatever races this
     ///
     /// A registration is a frame (or a [`Pending`], which has none) and has three possible lives:
@@ -3728,5 +3798,479 @@ mod tests {
             assert_ne!(ran_with, UNSEEN, "the emitted frame ran during the scan");
             assert_eq!(ran_with, 1, "only the owner holds the pool");
         });
+    }
+
+    /// A panic payload whose `Drop` panics, proving that dropping a caught panic payload is also
+    /// guarded.
+    struct PanicOnDropPayload {
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for PanicOnDropPayload {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::AcqRel);
+            panic!("panic payload drop panicked");
+        }
+    }
+
+    enum FinalizerPanic {
+        None,
+        Message,
+        PayloadDrop(Arc<AtomicUsize>),
+    }
+
+    /// A frame that records `execute` and `do_finally` order, optionally panicking in `do_finally`.
+    struct DropProbeFrame {
+        header: FrameHeader,
+        tag: u64,
+        executed: Arc<AtomicUsize>,
+        finalized: Arc<Mutex<Vec<u64>>>,
+        panic_kind: FinalizerPanic,
+    }
+
+    impl Frame for DropProbeFrame {
+        fn header(&self) -> &FrameHeader {
+            &self.header
+        }
+
+        fn header_mut(&mut self) -> &mut FrameHeader {
+            &mut self.header
+        }
+
+        fn execute(&mut self) -> Result<(), FrameError> {
+            self.executed.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+
+        fn do_finally(self: Box<Self>) {
+            self.finalized
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(self.tag);
+            match self.panic_kind {
+                FinalizerPanic::None => {}
+                FinalizerPanic::Message => panic!("finalizer {} panicked", self.tag),
+                FinalizerPanic::PayloadDrop(drops) => {
+                    panic::panic_any(PanicOnDropPayload { drops });
+                }
+            }
+        }
+    }
+
+    fn drop_probe_frame(
+        tag: u64,
+        executed: &Arc<AtomicUsize>,
+        finalized: &Arc<Mutex<Vec<u64>>>,
+        panic_kind: FinalizerPanic,
+    ) -> Box<dyn Frame> {
+        let mut header = FrameHeader::new(tag);
+        header.randomize_hash(tag);
+        Box::new(DropProbeFrame {
+            header,
+            tag,
+            executed: executed.clone(),
+            finalized: finalized.clone(),
+            panic_kind,
+        })
+    }
+
+    /// A `Ready` condition whose `Drop` panics.
+    struct PanicsOnReadyDrop {
+        ready: bool,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Ready for PanicsOnReadyDrop {
+        fn is_ready(&mut self) -> bool {
+            self.ready
+        }
+    }
+
+    impl Drop for PanicsOnReadyDrop {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::AcqRel);
+            panic!("ready drop panicked");
+        }
+    }
+
+    /// A `Wake` condition whose `Drop` panics.
+    struct PanicsOnWakeDrop {
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Wake for PanicsOnWakeDrop {
+        fn is_ready(&self) -> bool {
+            true
+        }
+    }
+
+    impl Drop for PanicsOnWakeDrop {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::AcqRel);
+            panic!("wake drop panicked");
+        }
+    }
+
+    /// A `Pending` operation whose `Drop` panics after yielding its frame.
+    struct PanicsOnPendingDrop {
+        frame: Option<Box<dyn Frame>>,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Pending for PanicsOnPendingDrop {
+        fn poll(&mut self) -> Option<Box<dyn Frame>> {
+            self.frame.take()
+        }
+    }
+
+    impl Drop for PanicsOnPendingDrop {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::AcqRel);
+            panic!("pending drop panicked");
+        }
+    }
+
+    /// A panic payload whose `Drop` panics with another panicking-drop payload.
+    struct NestedPanicOnDropPayload {
+        drops: Arc<AtomicUsize>,
+        inner_drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for NestedPanicOnDropPayload {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::AcqRel);
+            panic::panic_any(PanicOnDropPayload {
+                drops: self.inner_drops.clone(),
+            });
+        }
+    }
+
+    #[test]
+    fn dropping_with_panicking_finalizers_still_finalizes_remaining_frames_in_order() {
+        let (completions, _rig) = setup();
+        let executed = Arc::new(AtomicUsize::new(0));
+        let finalized = Arc::new(Mutex::new(Vec::new()));
+        let payload_drops = Arc::new(AtomicUsize::new(0));
+        let ready_drops = Arc::new(AtomicUsize::new(0));
+        let now = Instant::now();
+
+        // Absorbed waiting entries (stay in `poll.lists` after the reap below).
+        completions.at(
+            now + Duration::from_secs(3600),
+            drop_probe_frame(
+                1,
+                &executed,
+                &finalized,
+                FinalizerPanic::PayloadDrop(payload_drops.clone()),
+            ),
+        );
+        completions.after(
+            Box::new(PanicsOnReadyDrop {
+                ready: false,
+                drops: ready_drops.clone(),
+            }),
+            drop_probe_frame(2, &executed, &finalized, FinalizerPanic::None),
+        );
+        completions.at(
+            now + Duration::from_secs(3600),
+            drop_probe_frame(3, &executed, &finalized, FinalizerPanic::Message),
+        );
+        completions.at(
+            now + Duration::from_secs(3600),
+            drop_probe_frame(4, &executed, &finalized, FinalizerPanic::None),
+        );
+
+        // Ready entries: 10 lands in `out.held`, 11..=13 stay in `out.ready`.
+        completions.at(
+            now - Duration::from_secs(1),
+            drop_probe_frame(10, &executed, &finalized, FinalizerPanic::Message),
+        );
+        completions.at(
+            now - Duration::from_secs(1),
+            drop_probe_frame(11, &executed, &finalized, FinalizerPanic::None),
+        );
+        completions.at(
+            now - Duration::from_secs(1),
+            drop_probe_frame(
+                12,
+                &executed,
+                &finalized,
+                FinalizerPanic::PayloadDrop(payload_drops.clone()),
+            ),
+        );
+        completions.at(
+            now - Duration::from_secs(1),
+            drop_probe_frame(13, &executed, &finalized, FinalizerPanic::None),
+        );
+        assert_eq!(completions.reap(), 4);
+        assert_eq!(
+            completions.pull(&mut |_| unreachable!(), &mut |_| true, 1),
+            0
+        );
+
+        // Unabsorbed entries sitting in `incoming`.
+        completions.at(
+            now + Duration::from_secs(3600),
+            drop_probe_frame(5, &executed, &finalized, FinalizerPanic::Message),
+        );
+        completions.at(
+            now + Duration::from_secs(3600),
+            drop_probe_frame(6, &executed, &finalized, FinalizerPanic::None),
+        );
+
+        drop(completions);
+
+        assert_eq!(executed.load(Ordering::Acquire), 0);
+        assert_eq!(
+            *finalized.lock().unwrap(),
+            [1, 2, 3, 4, 5, 6, 10, 11, 12, 13],
+            "every remaining frame finalized in order despite earlier panics"
+        );
+        assert_eq!(ready_drops.load(Ordering::Acquire), 1);
+        assert_eq!(payload_drops.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn dropping_during_an_outer_unwind_finalizes_all_frames_without_aborting() {
+        let executed = Arc::new(AtomicUsize::new(0));
+        let finalized = Arc::new(Mutex::new(Vec::new()));
+        let payload_drops = Arc::new(AtomicUsize::new(0));
+        let outer = panic::catch_unwind(AssertUnwindSafe(|| {
+            let (completions, _rig) = setup();
+            let now = Instant::now();
+
+            // Ready entries: 10 in `out.held`, 11 and 12 in `out.ready`.
+            completions.at(
+                now - Duration::from_secs(1),
+                drop_probe_frame(
+                    10,
+                    &executed,
+                    &finalized,
+                    FinalizerPanic::PayloadDrop(payload_drops.clone()),
+                ),
+            );
+            completions.at(
+                now - Duration::from_secs(1),
+                drop_probe_frame(11, &executed, &finalized, FinalizerPanic::Message),
+            );
+            completions.at(
+                now - Duration::from_secs(1),
+                drop_probe_frame(12, &executed, &finalized, FinalizerPanic::None),
+            );
+            assert_eq!(completions.reap(), 3);
+            assert_eq!(
+                completions.pull(&mut |_| unreachable!(), &mut |_| true, 1),
+                0
+            );
+
+            // Waiting entries in `ends`.
+            completions.at(
+                now + Duration::from_secs(3600),
+                drop_probe_frame(
+                    1,
+                    &executed,
+                    &finalized,
+                    FinalizerPanic::PayloadDrop(payload_drops.clone()),
+                ),
+            );
+            completions.at(
+                now + Duration::from_secs(3600),
+                drop_probe_frame(2, &executed, &finalized, FinalizerPanic::Message),
+            );
+            completions.at(
+                now + Duration::from_secs(3600),
+                drop_probe_frame(3, &executed, &finalized, FinalizerPanic::None),
+            );
+
+            panic!("outer unwind");
+        }));
+
+        let err = outer.expect_err("outer panic should propagate");
+        assert_eq!(err.downcast_ref::<&str>(), Some(&"outer unwind"));
+        assert_eq!(executed.load(Ordering::Acquire), 0);
+        assert_eq!(
+            *finalized.lock().unwrap(),
+            [1, 2, 3, 10, 11, 12],
+            "all frames finalized during unwind without aborting"
+        );
+        assert_eq!(payload_drops.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn a_panicking_late_finalizer_still_cancels_remaining_late_entries_and_clears_pending() {
+        let (completions, _rig) = setup();
+        let executed = Arc::new(AtomicUsize::new(0));
+        let finalized = Arc::new(Mutex::new(Vec::new()));
+        let payload_drops = Arc::new(AtomicUsize::new(0));
+
+        completions.complete();
+        queue_behind_the_marker(
+            &completions,
+            drop_probe_frame(
+                1,
+                &executed,
+                &finalized,
+                FinalizerPanic::PayloadDrop(payload_drops.clone()),
+            ),
+        );
+        queue_behind_the_marker(
+            &completions,
+            drop_probe_frame(2, &executed, &finalized, FinalizerPanic::Message),
+        );
+        queue_behind_the_marker(
+            &completions,
+            drop_probe_frame(3, &executed, &finalized, FinalizerPanic::None),
+        );
+        assert_eq!(completions.pending(), 3);
+
+        assert_eq!(completions.reap(), 0);
+        assert_eq!(executed.load(Ordering::Acquire), 0);
+        assert_eq!(*finalized.lock().unwrap(), [1, 2, 3]);
+        assert_eq!(payload_drops.load(Ordering::Acquire), 1);
+        assert_eq!(completions.pending(), 0);
+        assert_eq!(completions.waiting.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn complete_with_pending_and_late_entries_cancels_via_do_finally_without_execute() {
+        let (completions, _rig) = setup();
+        let hands = Arc::new(Hands::default());
+        completions.clone().add_downstream(hands.clone());
+        let executed = Arc::new(AtomicUsize::new(0));
+        let finalized = Arc::new(Mutex::new(Vec::new()));
+        let now = Instant::now();
+
+        // Entry 1: ready and reaped into `out.ready`.
+        completions.at(
+            now - Duration::from_secs(1),
+            drop_probe_frame(1, &executed, &finalized, FinalizerPanic::None),
+        );
+        // Entry 2: condition never arrives; absorbed into `poll.lists`.
+        completions.after(
+            Box::new(Token::default()),
+            drop_probe_frame(2, &executed, &finalized, FinalizerPanic::None),
+        );
+        assert_eq!(completions.reap(), 1);
+        // Entry 3: still in `incoming` ahead of the `Closed` marker.
+        completions.at(
+            now + Duration::from_secs(3600),
+            drop_probe_frame(3, &executed, &finalized, FinalizerPanic::None),
+        );
+        assert_eq!(completions.pending(), 3);
+
+        completions.complete();
+        assert!(completions.is_complete());
+        // A completed source pushes no poll frame and cancels nothing on `request`.
+        completions.request(8);
+        assert_eq!(hands.kept(), 0);
+        assert!(finalized.lock().unwrap().is_empty());
+        assert_eq!(completions.pending(), 3);
+
+        // Entry 4 behind the `Closed` marker: canceled by `reap` via `do_finally` without `execute`.
+        queue_behind_the_marker(
+            &completions,
+            drop_probe_frame(4, &executed, &finalized, FinalizerPanic::None),
+        );
+        assert_eq!(completions.reap(), 0);
+        assert_eq!(*finalized.lock().unwrap(), [4]);
+        assert_eq!(completions.pending(), 3);
+
+        // Entry 5 behind the `Closed` marker with no further poll, plus entries 1..=3 still pending:
+        // dropping the last reference cancels all of them via `do_finally` without `execute`.
+        queue_behind_the_marker(
+            &completions,
+            drop_probe_frame(5, &executed, &finalized, FinalizerPanic::None),
+        );
+        drop(completions);
+
+        assert_eq!(executed.load(Ordering::Acquire), 0);
+        assert_eq!(*finalized.lock().unwrap(), [4, 5, 2, 3, 1]);
+    }
+
+    #[test]
+    fn a_panicking_ready_or_pending_drop_in_reap_still_emits_frame_and_clears_waiting() {
+        let (completions, _rig) = setup();
+        let ready_drops = Arc::new(AtomicUsize::new(0));
+        let wake_drops = Arc::new(AtomicUsize::new(0));
+        let pending_drops = Arc::new(AtomicUsize::new(0));
+        let now = Instant::now();
+        let future = now + Duration::from_secs(3600);
+
+        // Completed `Ready` whose `Drop` panics.
+        completions.after(
+            Box::new(PanicsOnReadyDrop {
+                ready: true,
+                drops: ready_drops.clone(),
+            }),
+            tagged(1),
+        );
+        // Kill-switch-canceled `Ready` whose `Drop` panics.
+        let kill = Arc::new(AtomicBool::new(true));
+        completions.after(
+            Box::new(PanicsOnReadyDrop {
+                ready: false,
+                drops: ready_drops.clone(),
+            }),
+            Box::new(Tagged {
+                header: FrameHeader::with_kill_switch(2, Some(kill)),
+            }),
+        );
+        // Completed `Wake` whose `Drop` panics.
+        completions.after_wake(
+            Arc::new(PanicsOnWakeDrop {
+                drops: wake_drops.clone(),
+            }),
+            tagged(3),
+        );
+        // Completed `Pending` whose `Drop` panics after yielding its continuation frame.
+        completions.register(Box::new(PanicsOnPendingDrop {
+            frame: Some(tagged(4)),
+            drops: pending_drops.clone(),
+        }));
+        // Trailing due timer and future timer prove the scan finished and refreshed `next_at`/`blind`.
+        completions.at(now - Duration::from_secs(1), tagged(5));
+        completions.at(future, tagged(6));
+
+        assert_eq!(completions.reap(), 5);
+        assert_eq!(ready_drops.load(Ordering::Acquire), 2);
+        assert_eq!(wake_drops.load(Ordering::Acquire), 1);
+        assert_eq!(pending_drops.load(Ordering::Acquire), 1);
+        assert_eq!(completions.waiting.load(Ordering::Acquire), 1);
+        assert_eq!(completions.pending(), 6);
+        assert!(!completions.blind.load(Ordering::Relaxed));
+        assert_eq!(
+            completions.next_at.load(Ordering::Relaxed),
+            completions.nanos(future)
+        );
+
+        let mut emitted = Vec::new();
+        let mut alive = Vec::new();
+        completions.pull(
+            &mut |frame| {
+                emitted.push(frame.header().id_hash());
+                alive.push(frame.header().is_alive());
+                frame.do_finally();
+            },
+            &mut |_| false,
+            u64::MAX,
+        );
+        assert_eq!(emitted, [1, 2, 3, 4, 5]);
+        assert_eq!(alive, [true, false, true, true, true]);
+        assert_eq!(completions.pending(), 1);
+    }
+
+    #[test]
+    fn a_panicking_secondary_payload_drop_is_contained_without_unwinding() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let inner_drops = Arc::new(AtomicUsize::new(0));
+        log_and_drop_panic(
+            "secondary payload test",
+            Box::new(NestedPanicOnDropPayload {
+                drops: drops.clone(),
+                inner_drops: inner_drops.clone(),
+            }),
+        );
+        assert_eq!(drops.load(Ordering::Acquire), 1);
+        assert_eq!(inner_drops.load(Ordering::Acquire), 0);
     }
 }

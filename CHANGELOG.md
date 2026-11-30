@@ -3,6 +3,91 @@
 Changes to the lattice's execution model, newest first. Each entry says what changed, why, how to use it, its exact
 semantics and the tests that pin it.
 
+## Guard `Completions` drop/cancel finalizers against panics and clarify `complete()` docs (`euhedral-graph`) (2026-11-29)
+
+**What.** `Completions::drop`, `Completions::cancel`, `AfterRelease::drop`, `serve_requests`, and `reap_entered` now wrap every `frame.do_finally()`, marker reachability check during cancel, and user-object drop (`Ready`, `Wake`, `Pending`) in `catch_unwind(AssertUnwindSafe(...))`, log caught panics, and also guard dropping each caught panic payload inside `catch_unwind`. Updated `Completions` docs (`euhedral-graph/src/completions.rs`, `euhedral-graph/README.md`, `GLOSSARY.md`) to document what `complete()` does with pending and racing entries and what happens to entries whose condition never arrives while alive.
+
+**Why.** An unguarded panicking `do_finally()` (or panicking panic-payload drop) during `Completions::drop` or `cancel_late` skipped `do_finally()` on all remaining entries, left `pending`/`waiting` un-decremented on late-entry sweeps, and aborted the process when `Completions` dropped during an active unwind. The previous docs also stated "complete only once pending is zero" as a general invariant rather than explaining `Closed`-marker cancellation and never-arriving entries.
+
+**How to use.** No API changes. Callers still must not register new entries after `complete()` (which cancels immediately and panics in debug builds), and lane-pool owners still wait for `pending() == 0` before completing and dropping the pool if they want in-flight marker registrations emitted rather than leaked.
+
+**Semantics.**
+- During `Completions::drop`, every pending entry in `incoming`/`lists` (`ends`) and every ready frame in `out.held` and `out.ready` runs its finalizer inside `catch_unwind`, with caught panic payloads dropped inside `catch_unwind` as well. A panicking finalizer (including one whose panic payload panics on drop) logs an error, never skips remaining frames, and never aborts an active outer unwind.
+- During `cancel_late` (via `reap()` or `sweep()`), every entry behind the `Closed` marker runs its guarded cancellation in order and `pending`/`waiting` are always decremented for the full batch.
+- `complete()` offers one `Closed` marker and stops poll-frame pushes: entries behind the marker are canceled via `do_finally` without `execute` by the next poll, a sweep, or the last drop; entries ahead of the marker stay pending until polled by hand or canceled on the last drop (leaking unreached markers and unarrived retirement cells). Entries whose condition never arrives while the source is alive stay pending and keep their resources alive.
+
+**Tests.** `euhedral-graph` (`completions::tests`): `dropping_with_panicking_finalizers_still_finalizes_remaining_frames_in_order`, `dropping_during_an_outer_unwind_finalizes_all_frames_without_aborting`, and `a_panicking_late_finalizer_still_cancels_remaining_late_entries_and_clears_pending` (all three fail on the previous code), plus `complete_with_pending_and_late_entries_cancels_via_do_finally_without_execute`.
+
+## Zero-allocation test coverage for the `Elsewhere` pooled `Retire` frame path (`euhedral-graph`, test) (2026-11-29)
+
+**What.** Adds `a_held_quantum_ref_retires_in_one_pooled_frame_with_no_allocations_after_warm_up` to `euhedral-graph/tests/stage_graph_lane_less_alloc.rs` and switches that test binary's counting allocator from a process-wide atomic to a thread-local `Cell` so multiple tests in the binary measure allocations independently. No production code changed.
+
+**Why.** `stage_graph_lane_less_alloc.rs` previously dropped each quantum's `QuantumRef` immediately after `StageGraph::start`, so every measured quantum concluded inline in its own last stage frame (`Ends::OwnFrame`) and never exercised the `Ends::Elsewhere` pooled `Kind::Retire` frame path.
+
+**How to use.** No API or behavior changes.
+
+**Semantics.** Production execution is unchanged. The new test keeps each quantum's `QuantumRef` across the initial stage-frame drain across completed, killed, and failed quanta, verifies the quantum remains live while held and does not retire inline inside `Drop`, then drains the stage queue a second time to run the offered `Kind::Retire` frame. Across the measured rounds after warm-up, it asserts zero allocations, exactly one extra frame (`Kind::Retire`) per quantum, and clean retirement of every quantum (`live() == 0`).
+
+**Tests.** `euhedral-graph`: `stage_graph_lane_less_alloc::a_held_quantum_ref_retires_in_one_pooled_frame_with_no_allocations_after_warm_up` (verified against a temporary non-pooled `offer_retirement` mutant to fail deterministically with 2 allocations per measured quantum while the existing own-frame test still passes) and `stage_graph_lane_less_alloc::a_quantum_with_no_lane_allocates_nothing_after_warm_up_and_runs_only_its_stages_frames`.
+
+## Document and pin the `Stage::abandoned` external-edge arrival contract (`euhedral-graph`) (2026-11-29)
+
+**What.** States as an explicit contract in `Stage::abandoned`, `ExternalEdge`, the `stage_graph` module docs, `StageGraph`, `euhedral-graph/README.md`, `euhedral-graph/GLOSSARY.md`, and `GLOSSARY.md` that none of a quantum's `Stage::abandoned` hooks run while any `ExternalEdge` targeting that quantum is still outstanding, and derives that contract from the lower-crate guarantees of `euhedral-core` and `euhedral-data-structures`. Adds deterministic unit tests in `euhedral-graph/src/stage_graph.rs` pinning the contract.
+
+**Why.** `StageGraph` already holds one live count per incoming `ExternalEdge` on the target quantum from `StageGraph::start` until arrival, so `Stage::abandoned` never runs prematurely, but this ordering was previously implicit rather than stated as a contract derived from lower-crate guarantees or pinned directly by unit tests.
+
+**How to use.** No API or production behavior changes. Callers implementing `Stage::abandoned` may rely on every `ExternalEdge` targeting that quantum having arrived before `abandoned` runs, even when the quantum was killed or an earlier stage failed.
+
+**Semantics.**
+- While any `ExternalEdge` targeting a quantum is outstanding, none of that quantum's `Stage::abandoned` hooks run — whether the quantum is pre-killed, killed mid-flight, or fails in an earlier stage.
+- Every `Stage::abandoned` hook runs strictly after every incoming `ExternalEdge` arrives — after normal upstream submission or after the upstream quantum finishes its own `Stage::abandoned` hooks and sweeps its waiters on upstream kill or failure. For an `EdgeKind::Completion` edge carrying upstream markers, if the target quantum is unhalted at arrival the edge's live hold passes to killable marker frames: an unkilled failing target waits for those upstream markers to complete before `abandoned` runs, whereas killing the target mid-flight cancels those marker frames immediately so `abandoned` runs without waiting for unreached upstream markers (a target already halted at arrival skips marker frames altogether).
+- With multiple external edges targeting the same quantum, `Stage::abandoned` runs only after the last external edge arrives (and any still-live completion marker frames finish).
+- The contract derives from `euhedral-core`'s single-finalizer frame lifecycle (`AbstractExecutor::run`, `Frame::do_finally` / `do_finally_with_error`, `FrameHeader` kill switches, and `FrameSink::offer`'s accept-or-return contract) and `euhedral-data-structures`'s release-acquire queue publication (`MpmcQueue` pools and `MpscQueue` sinks/completions), combined with `StageGraph`'s `Release`/`AcqRel` live count (`roots + 1 + edges` at `start`) and each upstream stage's `AcqRel`-sealed `TakeAllStack`.
+
+**Tests.** `euhedral-graph` (`stage_graph::tests`): `abandoned_waits_for_outstanding_external_edge_when_killed_or_failing_early`, `abandoned_runs_strictly_after_upstream_arrival_on_submit_completion_kill_and_failure` (including unkilled failing, mid-flight killed, and pre-killed `EdgeKind::Completion` subcases), and `abandoned_waits_for_the_last_of_multiple_external_edges_to_arrive` (all three fail when the external-edge live-count hold is removed).
+
+## The 8-worker allocation test judges the pools, not the interleaving (`euhedral-graph`) (2026-11-29)
+
+**What.** Test change only; no product code changed. `stage_graph_alloc_threads.rs` no longer asserts that the allocations after warm-up stay under `3 * 8 * 32`. The pools were checked against it and are correct: a take makes an object only when the queue is empty (or after 65,536 failed polls with something in it, which is the documented bound on a take that never waits), and a frame comes back in `recycle`. The 8 workers now run inside `thread::scope` with drop guards for shutdown and panic detection, a start gate so all workers are live before counting begins, and one shared hang-guard deadline on every threaded wait.
+
+**Why.** The previous bound counted 8 frames out at once per quantum (4 stages, 4 boundaries) and 3 allocations per frame. A quantum can also have its retirement frame out, so 9, and each `GraphFrame` makes up to 4 allocations over its lifetime (the boxed frame, its `Arc<HostBack>` slot, and its `inputs` and `waits` marker lists). The highest number of frames out at once is reached only when workers are preempted at the wrong moments, so warm-up reached it on some runs and not on others; on a loaded runner the pools grew past 8 per quantum, which is what they are meant to do, and the test failed.
+
+**How to use.** Nothing to change.
+
+**Semantics.**
+- One thread drives 4-stage, 4-lane quanta in a fixed order; after warm-up it allocates exactly nothing, the same every run.
+- 8 workers run the same quanta; the allocations of the whole run are bounded by what the pools can ever be asked for: `BATCH` quanta in flight plus one lagging frame and run per worker, each at most what the first, cold quantum cost (measured by the test) plus 9 frames of 4 allocations each. No count of the interleaving is asserted.
+- Threaded waits fail fast on a worker panic or a generous shared deadline, and a drop guard stops the workers on unwind before `thread::scope` joins them.
+
+**Tests.** `quanta_run_by_8_workers_allocate_nothing_after_warm_up` (`euhedral-graph/tests/stage_graph_alloc_threads.rs`).
+
+## `AsyncIo` finishes reaped frames on drop and documents unbounded reaping (`euhedral-io`) (2026-11-29)
+
+**What.** `Front` now implements `Drop` to finish every reaped continuation frame that was not yet handed out (`out.held`, then `out.ready`) through `Frame::do_finally` in hand-out order, catching panics in each finalizer and its panic-payload drop so later frames still finalize and unwinding drops cannot abort. Documentation on `AsyncIo`, `Front`, `AsyncIo::reap`, and `euhedral-io/README.md` states both the drop finalizer contract (including panic containment) and why reaping drains all completed engine operations regardless of banked demand while `request` and `pull` enforce demand at hand-out.
+
+**Why.** `Front` previously had no `Drop` implementation, so dropping the last reference to an `AsyncIo` while frames sat in `out.held` or `out.ready` dropped them plainly without invoking `do_finally` (unlike `Completions`, which finishes both queues on drop). In addition, `Front::reap_ready` polls the engine with an unbounded room check (`&mut || true`) rather than capping by banked demand, and that contract needed to be stated explicitly rather than left implicit.
+
+**How to use.** No API changes. Continue to call `AsyncIo::complete` once `pending()` reaches zero during orderly shutdown. If an `AsyncIo` is dropped while already-reaped frames remain in `held` or `ready`, each such frame now has its `do_finally` called without `execute`; unreaped operations still in flight in the engine still run no continuation (their buffers are leaked by kernel-ring engines and freed by the positional engine).
+
+**Semantics.**
+- On the last drop of an `AsyncIo` (dropping `Front`), `out.held` is drained oldest-first and then `out.ready` is drained in reap order, invoking `Frame::do_finally` on every frame without running `execute` or `do_finally_with_error`. Each `do_finally` call and any panic-payload drop are caught so a panicking finalizer neither skips later frames nor aborts the process when `Front` drops during an unwind.
+- `Front::reap_ready` drains all completed operations from the engine regardless of banked `demand`: reaping and hand-out are separate layers, kernel completion queues must stay drained so backlogged operations can submit and multi-piece operations can advance, hand-driven `reap`/`pull` and lattice `pull` carry zero banked demand, and queued reaped frames remain bounded by the caller's in-flight submissions (`pending`).
+- `request` and `pull` strictly enforce `demand` and `stop` at hand-out and never deliver more frames than requested.
+
+**Tests.** `euhedral-io` portable unit tests (`lib.rs`, `tests`): `dropping_front_finishes_held_and_ready_frames_in_hand_out_order`, `dropping_front_finishes_ready_frames_when_none_are_held`, `dropping_front_finishes_held_frame_when_ready_is_empty`, `dropping_front_contains_finalizer_panics_across_held_and_ready`, `dropping_front_during_unwind_contains_finalizer_panics_without_aborting`, and `reap_ready_drains_engine_regardless_of_demand_while_hand_out_caps_delivery`. `euhedral-io` integration tests (`tests/key_frame.rs`, both `io_uring` and `positional` engines): `dropping_async_io_finishes_reaped_held_and_ready_frames_via_do_finally` and `reap_drains_completed_operations_with_zero_demand_while_request_caps_delivery`. The drop tests fail on the previous code's missing `Front::drop` or unguarded `do_finally` calls.
+
+## Deterministic unit tests pin `Server`'s `max_connections` accept cap (`euhedral-net`) (2026-11-29)
+
+**What.** Added deterministic unit tests in `euhedral-net/src/server.rs` (`mod tests`) covering `ServerConfig::max_connections` at `0`, `1`, and `2`, driving the listener's event loop synchronously on the test thread while accepted connections and `AsyncIo` run on a real lattice.
+
+**Why.** Verifying the connection cap solely through end-to-end observation cannot directly assert `ListenerState::accepting` right after each `Accepted` and `Closed` transition without races or timing windows, and adding test counters on the hot path would cost production builds. Driving `Shared` directly in `#[cfg(test)]` keeps production builds unchanged while pinning `arm_accept`'s exact boundary condition and re-arm behavior.
+
+**How to use.** No API or runtime behavior changes. Run `cargo test -p euhedral-net --lib server::tests::max_connections` to execute the cap tests.
+
+**Semantics.** No change to `Server` behavior: `arm_accept` arms an accept while `open < max_connections`, withholds arming once `open >= max_connections` (including `max_connections == 0` and `Retry` events at the cap), and re-arms accept on `ListenerEvent::Closed` once `open` drops below `max_connections` without double-arming when an accept is already in flight. No extra fields, counters, or instructions exist in non-test builds.
+
+**Tests.** `euhedral-net` unit tests (`server::tests`): `max_connections_zero_never_arms_accept`, `max_connections_one_withholds_accept_at_cap_and_rearms_on_close`, and `max_connections_two_keeps_accept_armed_below_cap_then_withholds_and_rearms_on_close` (all three fail deterministically if `>=` in `arm_accept` is weakened to `>`, and the non-zero cap tests fail deterministically if `ListenerEvent::Closed` omits `arm_accept`).
+
 ## `Planner::orders_pending` counts before offering, and `GiveBacks` / `Moves` use `MpscQueue` (memory) (2026-11-29)
 
 **What.** `Planner::claim_or_reclaim` now increments `orders_pending` before offering a give-back order to its queue, and rolls back `orders_pending` and the `ordered` byte counters cleanly if an offer were ever refused. Both `Planner`'s give-back order queue and `Mover`'s move completion queue now use unbounded `MpscQueue` instead of `MpmcQueue`, with the single `Consumer` handle held inside `GiveBacks`'s and `Moves`'s `SourceCell` state; `Mover::finish_task` delivers inline rather than silently dropping if an offer were ever refused.
