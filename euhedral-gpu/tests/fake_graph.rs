@@ -1,6 +1,8 @@
 //! Record, fingerprint, update, re-record and replay on the fake backend. No GPU.
 #![cfg(feature = "fake")]
 
+use std::cell::UnsafeCell;
+use std::ptr::{copy_nonoverlapping, write_bytes};
 use std::sync::Arc;
 
 use euhedral_gpu::fake::{FakeGpu, FakeKernel, FakeModule, FakeOp, FakeStream};
@@ -56,8 +58,8 @@ struct Fixture {
     add1: FakeKernel,
     x: u64,
     y: u64,
-    /// Host outputs, kept alive for the whole test.
-    out: Vec<[u8; BYTES]>,
+    /// Host outputs, kept alive in heap cells so recorded copies keep valid provenance across replays.
+    out: Box<[UnsafeCell<[u8; BYTES]>; 2]>,
 }
 
 impl Fixture {
@@ -83,18 +85,26 @@ impl Fixture {
                 pool,
                 x,
                 y,
-                out: vec![[0; BYTES]; 2],
+                out: Box::new([UnsafeCell::new([0; BYTES]), UnsafeCell::new([0; BYTES])]),
             },
             s,
         )
     }
 
-    fn out_ptr(&mut self, which: usize) -> *mut u8 {
-        self.out[which].as_mut_ptr()
+    fn out_ptr(&self, which: usize) -> *mut u8 {
+        self.out[which].get().cast::<u8>()
+    }
+
+    fn clear_out(&self, which: usize) {
+        // SAFETY: called only while the fake device is idle, using the cell's raw pointer so recorded pointers stay valid.
+        unsafe { write_bytes(self.out[which].get().cast::<u8>(), 0, BYTES) };
     }
 
     fn out_words(&self, which: usize) -> Vec<u32> {
-        words(&self.out[which])
+        let mut buf = [0u8; BYTES];
+        // SAFETY: called only while the fake device is idle, reading through the cell's raw pointer.
+        unsafe { copy_nonoverlapping(self.out[which].get().cast::<u8>(), buf.as_mut_ptr(), BYTES) };
+        words(&buf)
     }
 
     fn reference(&self, a: u32) -> Vec<u32> {
@@ -186,7 +196,7 @@ fn pair(s: &mut [FakeStream]) -> [&mut FakeStream; 2] {
 
 #[test]
 fn record_runs_the_sequence_once_for_real() {
-    let (mut f, mut s) = Fixture::new();
+    let (f, mut s) = Fixture::new();
     let out = f.out_ptr(0);
     let _graph = f
         .gpu
@@ -198,7 +208,7 @@ fn record_runs_the_sequence_once_for_real() {
 
 #[test]
 fn replay_with_updated_arguments_matches_direct_submission() {
-    let (mut f, mut s) = Fixture::new();
+    let (f, mut s) = Fixture::new();
     let out = f.out_ptr(0);
     let mut graph = f
         .gpu
@@ -219,7 +229,7 @@ fn replay_with_updated_arguments_matches_direct_submission() {
 
 #[test]
 fn the_fingerprint_matches_a_probe_of_the_same_sequence() {
-    let (mut f, mut s) = Fixture::new();
+    let (f, mut s) = Fixture::new();
     let out = f.out_ptr(0);
     let graph = f
         .gpu
@@ -246,7 +256,7 @@ fn the_fingerprint_matches_a_probe_of_the_same_sequence() {
 
 #[test]
 fn an_update_of_another_shape_applies_nothing() {
-    let (mut f, mut s) = Fixture::new();
+    let (f, mut s) = Fixture::new();
     let out = f.out_ptr(0);
     let mut graph = f
         .gpu
@@ -261,7 +271,7 @@ fn an_update_of_another_shape_applies_nothing() {
         })
     });
     assert!(matches!(r, Err(GpuError::ShapeChanged { .. })), "{r:?}");
-    f.out[0].fill(0);
+    f.clear_out(0);
     graph.replay(&mut s[0]).unwrap();
     f.gpu.run_until_idle();
     assert_eq!(
@@ -273,7 +283,7 @@ fn an_update_of_another_shape_applies_nothing() {
 
 #[test]
 fn rerecord_reports_update_or_instantiate() {
-    let (mut f, mut s) = Fixture::new();
+    let (f, mut s) = Fixture::new();
     let out = f.out_ptr(0);
     let mut graph = f
         .gpu
@@ -288,7 +298,7 @@ fn rerecord_reports_update_or_instantiate() {
         .unwrap();
     assert_eq!(how, Rerecorded::Updated);
     f.gpu.run_until_idle();
-    f.out[1].fill(0);
+    f.clear_out(1);
     graph.replay(&mut s[0]).unwrap();
     f.gpu.run_until_idle();
     assert_eq!(f.out_words(1), f.reference(4));
@@ -314,7 +324,7 @@ fn rerecord_reports_update_or_instantiate() {
         .unwrap();
     assert_eq!(how, Rerecorded::Instantiated);
     f.gpu.run_until_idle();
-    f.out[1].fill(0);
+    f.clear_out(1);
     graph.replay(&mut s[1]).unwrap();
     f.gpu.run_until_idle();
     let expected: Vec<u32> = (0..WORDS as u32).map(|i| (i + 1) * 3).collect();
@@ -337,7 +347,7 @@ fn a_sequence_names_only_its_own_streams() {
 
 #[test]
 fn a_replay_keeps_the_recordings_buffers_until_its_retirement_is_confirmed() {
-    let (mut f, mut s) = Fixture::new();
+    let (f, mut s) = Fixture::new();
     let out = f.out_ptr(0);
     let token = Arc::new(());
     let mut graph = f
@@ -388,7 +398,7 @@ fn keeping<S: Sequence<Kernel = FakeKernel>>(
 
 #[test]
 fn a_rerecord_replaces_the_old_recordings_buffers() {
-    let (mut f, mut s) = Fixture::new();
+    let (f, mut s) = Fixture::new();
     let out = f.out_ptr(0);
     let (first, second) = (Arc::new(()), Arc::new(()));
     let mut graph = f
@@ -421,7 +431,7 @@ fn a_rerecord_replaces_the_old_recordings_buffers() {
 
 #[test]
 fn a_failed_recording_keeps_its_buffers_until_the_run_retired() {
-    let (mut f, mut s) = Fixture::new();
+    let (f, mut s) = Fixture::new();
     let out = f.out_ptr(0);
     let token = Arc::new(());
     let failed = f.gpu.record(&mut pair(&mut s), |q| {
@@ -446,7 +456,7 @@ fn a_failed_recording_keeps_its_buffers_until_the_run_retired() {
 
 #[test]
 fn a_graph_dropped_right_after_recording_leaves_the_run_its_buffers() {
-    let (mut f, mut s) = Fixture::new();
+    let (f, mut s) = Fixture::new();
     let out = f.out_ptr(0);
     let token = Arc::new(());
     let graph = f

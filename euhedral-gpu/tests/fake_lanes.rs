@@ -83,7 +83,7 @@ fn a_chain_of_kernel_items_across_lanes_runs_in_order() {
         &[&[LaneId(0), LaneId(1), LaneId(2)]],
     )
     .unwrap();
-    let steps = 40;
+    let steps = if cfg!(miri) { 8 } else { 40 };
     let (plan, expected) = fold_plan(&gpu, steps, |step| {
         if step % 2 == 0 {
             Deliver::Group(GroupId(0))
@@ -238,7 +238,7 @@ fn a_busy_marker_ring_stalls_then_resumes() {
     let kernel = module.kernel("fold").unwrap();
     let word = plan.device_word;
     let chain = Arc::new(Plan::<FakeStream> {
-        steps: 100,
+        steps: if cfg!(miri) { 12 } else { 100 },
         route: Box::new(|_| Deliver::Lane(LaneId(0))),
         launches: Box::new(move |step| {
             vec![(kernel.clone(), Args::new().device(word).arg(step + 1))]
@@ -274,7 +274,8 @@ fn a_busy_marker_ring_stalls_then_resumes() {
     gpu.run_until_idle();
     assert_eq!(launches(&gpu), 3, "the fourth item did not run");
     // The device completed the markers; the lane marks the third item first, then goes on in order.
-    for _ in 0..50 {
+    let resume_rounds = if cfg!(miri) { 10 } else { 50 };
+    for _ in 0..resume_rounds {
         gpu.run_until_idle();
         opened.sources[0].request(1);
     }

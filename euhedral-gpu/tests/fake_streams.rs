@@ -193,6 +193,8 @@ fn kept_values_live_until_confirmed_or_the_stream_drops() {
 
 #[test]
 fn submitters_move_to_their_own_threads_and_stay_contiguous() {
+    let submissions = if cfg!(miri) { 8 } else { 100 };
+    let per_submission = 3;
     let gpu = gpu_with_kernels();
     let m = module(&gpu);
     let (_pool, streams) = lanes(&gpu, &["a", "b"]);
@@ -202,10 +204,10 @@ fn submitters_move_to_their_own_threads_and_stay_contiguous() {
         for (mut stream, name) in streams.into_iter().zip(["a", "b"]) {
             let k = m.kernel(name).unwrap();
             scope.spawn(move || {
-                for _ in 0..100 {
+                for _ in 0..submissions {
                     stream
                         .submit(|q| {
-                            for _ in 0..3 {
+                            for _ in 0..per_submission {
                                 // SAFETY: the fake kernels touch no memory.
                                 unsafe { q.launch(&k, Launch::linear(1, 1), &Args::new())? };
                             }
@@ -218,7 +220,7 @@ fn submitters_move_to_their_own_threads_and_stay_contiguous() {
     });
     gpu.run_until_idle();
     let log = gpu.log();
-    assert_eq!(log.len(), 600);
+    assert_eq!(log.len(), 2 * submissions * per_submission);
     for lane in [0u16, 1] {
         let names: Vec<&str> = log
             .iter()
@@ -229,7 +231,7 @@ fn submitters_move_to_their_own_threads_and_stay_contiguous() {
                 _ => None,
             })
             .collect();
-        assert_eq!(names.len(), 300);
+        assert_eq!(names.len(), submissions * per_submission);
         assert!(names.iter().all(|n| *n == names[0]), "one kernel per lane");
     }
 }

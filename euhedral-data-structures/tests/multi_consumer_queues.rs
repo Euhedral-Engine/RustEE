@@ -7,6 +7,7 @@
 
 use euhedral_data_structures::queues::{Consumer, MpmcQueue, Multi, Queue, Role, SpmcQueue};
 use std::collections::HashSet;
+use std::hint;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,7 +15,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 fn deadline() -> Instant {
-    Instant::now() + Duration::from_secs(20)
+    Instant::now() + Duration::from_secs(if cfg!(miri) { 600 } else { 20 })
+}
+
+fn pause() {
+    if cfg!(miri) {
+        thread::yield_now();
+    } else {
+        hint::spin_loop();
+    }
 }
 
 /// Offers through whichever producer role the flavour has.
@@ -101,21 +110,23 @@ macro_rules! multi_consumer_tests {
 
             #[test]
             fn drain_while_with_no_match_drains_across_rollovers() {
-                let queue = filled(2, 100);
+                let count = if cfg!(miri) { 20 } else { 100 };
+                let queue = filled(2, count);
                 let consumer = queue.consumer();
                 let mut drained = Vec::new();
 
                 assert_eq!(
                     consumer.drain_while(|v| drained.push(v), |v| *v > 1000, u64::MAX),
-                    100
+                    count
                 );
 
-                assert_eq!(drained, (0..100).collect::<Vec<_>>());
+                assert_eq!(drained, (0..count).collect::<Vec<_>>());
             }
 
             #[test]
             fn clear_removes_everything() {
-                let queue = filled(4, 50);
+                let count = if cfg!(miri) { 16 } else { 50 };
+                let queue = filled(4, count);
 
                 queue.consumer().clear();
 
@@ -263,7 +274,11 @@ macro_rules! multi_consumer_tests {
             #[test]
             fn many_consumers_neither_lose_nor_duplicate_elements() {
                 // Port of the upstream multipleConsumersDoNotLoseOrDuplicateValues test.
-                let (consumers, count) = (4, 20_000_u64);
+                let (consumers, count) = if cfg!(miri) {
+                    (3, 32_u64)
+                } else {
+                    (4, 20_000_u64)
+                };
                 let queue = filled(8, count);
                 let seen = Mutex::new(HashSet::new());
                 let consumed = AtomicUsize::new(0);
@@ -285,7 +300,7 @@ macro_rules! multi_consumer_tests {
                                     }
                                     None => {
                                         assert!(Instant::now() < limit, "consumer timed out");
-                                        std::hint::spin_loop();
+                                        pause();
                                     }
                                 }
                             }
@@ -299,8 +314,12 @@ macro_rules! multi_consumer_tests {
 
             #[test]
             fn consumers_that_drain_in_batches_neither_lose_nor_duplicate_elements() {
-                let (consumers, count) = (4, 20_000_u64);
-                let queue = $queue::with_pool(8, 2).with_max_consume_batch(16);
+                let (consumers, count, batch_limit, drain_limit) = if cfg!(miri) {
+                    (3, 36_u64, 4, 12)
+                } else {
+                    (4, 20_000_u64, 16, 64)
+                };
+                let queue = $queue::with_pool(8, 2).with_max_consume_batch(batch_limit);
                 for value in 0..count {
                     queue.feed(value);
                 }
@@ -315,9 +334,9 @@ macro_rules! multi_consumer_tests {
                             let limit = deadline();
                             while consumed.load(Ordering::Relaxed) < count as usize {
                                 let mut batch = Vec::new();
-                                if consumer.drain(|v| batch.push(v), 64) == 0 {
+                                if consumer.drain(|v| batch.push(v), drain_limit) == 0 {
                                     assert!(Instant::now() < limit, "consumer timed out");
-                                    std::hint::spin_loop();
+                                    pause();
                                     continue;
                                 }
                                 consumed.fetch_add(batch.len(), Ordering::Relaxed);
@@ -342,23 +361,28 @@ macro_rules! multi_consumer_tests {
                     }
                 }
 
+                let (total, polled) = if cfg!(miri) {
+                    (16_u64, 6)
+                } else {
+                    (40_u64, 15)
+                };
                 let dropped = Arc::new(Mutex::new(Vec::new()));
                 {
                     let queue: Queue<Tracked, _, Multi> = $queue::with_pool(4, 2);
                     #[allow(unused_mut)] // only the single-producer flavour needs `mut`
                     let mut producer = queue.producer();
-                    for id in 0..40 {
+                    for id in 0..total {
                         assert!(producer.offer(Tracked(id, Arc::clone(&dropped))).is_ok());
                     }
                     let consumer = queue.consumer();
-                    for _ in 0..15 {
+                    for _ in 0..polled {
                         consumer.poll();
                     }
                 }
 
                 let mut ids = dropped.lock().unwrap().clone();
                 ids.sort_unstable();
-                assert_eq!(ids, (0..40).collect::<Vec<_>>());
+                assert_eq!(ids, (0..total).collect::<Vec<_>>());
             }
         }
     };
@@ -369,8 +393,12 @@ multi_consumer_tests!(mpmc, MpmcQueue);
 
 #[test]
 fn spmc_one_producer_feeds_many_consumers_in_order_per_consumer() {
-    let count = 100_000_u64;
-    let queue = SpmcQueue::new(32);
+    let (count, chunk_size) = if cfg!(miri) {
+        (40_u64, 8)
+    } else {
+        (100_000_u64, 32)
+    };
+    let queue = SpmcQueue::new(chunk_size);
     let mut producer = queue.producer();
     let consumed = AtomicUsize::new(0);
 
@@ -391,7 +419,7 @@ fn spmc_one_producer_feeds_many_consumers_in_order_per_consumer() {
                         }
                         None => {
                             assert!(Instant::now() < limit, "consumer timed out");
-                            std::hint::spin_loop();
+                            pause();
                         }
                     }
                 }
@@ -408,7 +436,11 @@ fn spmc_one_producer_feeds_many_consumers_in_order_per_consumer() {
 #[test]
 fn mpmc_many_producers_and_many_consumers_deliver_everything_once() {
     // Port of the upstream PartitionedMpmcQueueTest.multipleProducersAndConsumersDoNotLoseOrDuplicateValues.
-    let (producers, consumers, per_producer) = (4_u64, 4, 10_000_u64);
+    let (producers, consumers, per_producer) = if cfg!(miri) {
+        (2_u64, 2, 16_u64)
+    } else {
+        (4_u64, 4, 10_000_u64)
+    };
     let total = (producers * per_producer) as usize;
     let queue = MpmcQueue::with_pool(8, 2);
     let seen = Mutex::new(HashSet::new());
@@ -436,7 +468,7 @@ fn mpmc_many_producers_and_many_consumers_deliver_everything_once() {
                         }
                         None => {
                             assert!(Instant::now() < limit, "consumer timed out");
-                            std::hint::spin_loop();
+                            pause();
                         }
                     }
                 }

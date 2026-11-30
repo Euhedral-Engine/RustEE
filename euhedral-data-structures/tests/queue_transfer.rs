@@ -134,12 +134,13 @@ fn a_full_receiver_stops_the_transfer_and_the_rejected_element_stays_first_in_li
 #[test]
 fn repeated_transfers_across_chunk_rollover_and_reuse_never_replay_old_elements() {
     // Upstream left the first payload of a successor chunk in its slot after a transfer.
+    let rounds = if cfg!(miri) { 10 } else { 40 };
     let source = SpscQueue::with_pool(2, 4);
     let (mut producer, mut consumer) = (source.producer(), source.consumer());
     let mut next = 0;
     let mut received = Vec::new();
 
-    for round in 0..40 {
+    for round in 0..rounds {
         for _ in 0..(round % 7 + 1) {
             producer.offer(next).unwrap();
             next += 1;
@@ -234,19 +235,32 @@ fn rejected_elements_are_not_dropped_twice() {
 #[test]
 fn a_relay_between_two_queues_loses_and_duplicates_nothing_under_load() {
     use std::collections::HashSet;
+    use std::hint;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
     use std::time::{Duration, Instant};
 
-    let (producers, per_producer) = (3_u64, 20_000_u64);
+    let pause = || {
+        if cfg!(miri) {
+            thread::yield_now();
+        } else {
+            hint::spin_loop();
+        }
+    };
+    let (producers, per_producer, downstream_cap, relay_limit) = if cfg!(miri) {
+        (2_u64, 16_u64, 4, 8)
+    } else {
+        (3_u64, 20_000_u64, 16, 32)
+    };
     let total = (producers * per_producer) as usize;
     let upstream = MpscQueue::with_pool(8, 2);
     // Small and bounded, so the relay is rejected constantly and keeps putting the element back.
-    let downstream = MpmcQueue::bounded(16);
+    let downstream = MpmcQueue::bounded(downstream_cap);
     let seen = Mutex::new(HashSet::new());
     let consumed = AtomicUsize::new(0);
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(if cfg!(miri) { 600 } else { 30 });
 
-    std::thread::scope(|scope| {
+    thread::scope(|scope| {
         for id in 0..producers {
             let producer = upstream.producer();
             scope.spawn(move || {
@@ -260,9 +274,9 @@ fn a_relay_between_two_queues_loses_and_duplicates_nothing_under_load() {
         let consumed_ref = &consumed;
         scope.spawn(move || {
             while consumed_ref.load(Ordering::Relaxed) < total {
-                if relay_in.drain_to(&mut relay_out, 32) == 0 {
+                if relay_in.drain_to(&mut relay_out, relay_limit) == 0 {
                     assert!(Instant::now() < deadline, "relay timed out");
-                    std::hint::spin_loop();
+                    pause();
                 }
             }
         });
@@ -278,7 +292,7 @@ fn a_relay_between_two_queues_loses_and_duplicates_nothing_under_load() {
                         }
                         None => {
                             assert!(Instant::now() < deadline, "consumer timed out");
-                            std::hint::spin_loop();
+                            pause();
                         }
                     }
                 }

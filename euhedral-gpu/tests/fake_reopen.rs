@@ -16,7 +16,7 @@ use euhedral_gpu::fake::{FakeContext, FakeGpu, FakeModule, FakeStream};
 use euhedral_gpu::{Args, CompileOptions, Gpu, LaneEnqueue, Launch, Module, Stream, StreamOptions};
 use euhedral_graph::{Completions, LanePool};
 
-const ROUNDS: u32 = 10;
+const ROUNDS: u32 = if cfg!(miri) { 3 } else { 10 };
 
 fn open(device: &FakeContext) -> Arc<FakeGpu> {
     let gpu = device.open();
@@ -53,7 +53,8 @@ fn start(device: &FakeContext, add: u32) -> (Round, Vec<u8>) {
     let module =
         FakeModule::from_source(&gpu, "// fake source", &CompileOptions::default()).unwrap();
     let kernel = module.kernel("add_word").unwrap();
-    let (word, scratch) = (gpu.alloc(4), gpu.alloc(4096));
+    let scratch_bytes = if cfg!(miri) { 64 } else { 4096 };
+    let (word, scratch) = (gpu.alloc(4), gpu.alloc(scratch_bytes));
     let mut host = vec![0u8; 4];
     streams[0]
         .submit(|q| {
