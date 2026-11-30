@@ -3,6 +3,35 @@
 Changes to the lattice's execution model, newest first. Each entry says what changed, why, how to use it, its exact
 semantics and the tests that pin it.
 
+## Remove quadratic and linear hot-path scans in `Completions`, `LaneSource`, and `StageGraph` (`euhedral-graph`) (2026-11-30)
+
+**What.** Replaced three quadratic/linear hot-path scans in `euhedral-graph` using `euhedral_data_structures::collections` and per-stage intrusive lists:
+- `Completions` (`euhedral-graph/src/completions.rs`) and `RetireCell` (`euhedral-graph/src/lanes.rs`): replaced `Lists`'s flat `VecDeque<Waiting>` and private node vector with a `Slab<EntryNode>`, intrusive doubly-linked `ListHead` / `ListLink` lists (`polled`, `deferred_polled`, `killable`, and per-chain tails), an `IndexedHeap<Instant>` for active `Waits::At` timers, and a lock-free `MpscQueue<usize>` arrival channel on `RetireNotify` so claimed `Waits::Retired` entries wake in `O(1)` without scanning unarrived cells.
+- `LaneSource` (`euhedral-graph/src/lane_source/source.rs`): replaced `Inner::blocked_keys: Vec<u64>` with a preallocated `HashSet<u64>` (cleared only when non-empty per `serve`) and replaced linear `armed.iter().position(...)` in `drain_retirements` with an `O(1)` front/range check plus `O(log a)` binary search across `armed.as_slices()`.
+- `StageGraph` (`euhedral-graph/src/stage_graph.rs`): linked each run's active `ExtSlot`s into per-stage intrusive singly-linked lists (`ExtSlots::stage_lists` + `ExtSlot::next_for_stage`) during `stage_externals`, so `Run::run_stage` and `Run::release_pins` visit only the stage's own external edges (`O(deg_ext(stage))`, `O(S + E)` per quantum).
+
+**Why.**
+- `Completions::reap_entered` previously removed completed heads via `VecDeque::remove(index)` (`O(N^2)` per reap for unchained completions) and scanned all waiting timers and retirement cells on every timer expiry or retirement wake (`O(N)` per wake, `O(N^2)` across staggered completions).
+- `LaneSource::run_waiting` and `admit` previously searched `blocked_keys` linearly (`O(w^2)` across distinct blocked order keys), and `drain_retirements` scanned `armed` linearly when an out-of-front or self-armed retirement arrived (`O(a)`).
+- `StageGraph`'s `Run::run_stage` and `Run::release_pins` previously scanned all active external edge slots of the quantum on every stage (`O(S * E)`).
+
+**How to use.** No public API changes. `LaneSubmit::arm_retirement` continues to return strictly increasing sequence numbers (now documented and debug-asserted in `LaneSource`), and all existing `Completions`, `LaneSource`, and `StageGraph` contracts and zero steady-state allocation guarantees hold unchanged.
+
+**Semantics.**
+- `Completions` stores every waiting entry in a single `Slab<EntryNode>` tagged with a monotonic registration sequence number `seq`.
+  - Active `Waits::At` timers live in `IndexedHeap<Instant>`: `next_at` refreshes in `O(1)` via `peek()`, and `reap_entered` pops only due timers (`deadline <= now`) in `O(k log T)` without examining future timers.
+  - Active `Waits::Retired` entries whose `RetireCell` was claimed by this `Completions` install their slab slot index on the cell via a `SeqCst` handshake (`RetireCell::watch` / `arrive` / `unwatch`), so `arrive` pushes the slot onto the lock-free `arrived_retirements` queue before ringing `events` and `reap_entered` settles only arrived cells in `O(1)` per arrival. Cells claimed by another source or shared by a second active registration on the same source fall back to blind polling (`polled`).
+  - Only `Timer` and `RetiredWatched` entries whose frame carries a kill switch (`kill_switch().is_some()`) join `killable`, preserving kill-switch cancellation at the next reap without scanning plain timers or plain retirements.
+  - Due timers, arrived watched retirements, and killed entries are sorted by `seq` (`O(k log k)`, skipped for `k <= 1`) and merge-walked against `polled` so exact cross-kind registration order, immediate lane-pool release before subsequent user queries, same-scan chain promotion, panic containment, and drop finalization order are all preserved.
+- `LaneSource` preallocates `blocked_keys` to `bound` at construction, clears it only when non-empty in `serve`, and resolves retirement sequence numbers in `O(1)` for front or out-of-range sequences and `O(log a)` across wrapped `VecDeque` slices otherwise.
+- `StageGraph` allocates `ExtSlots::stage_lists` once per pooled `Run` (`stages.len()` entries), links external edges in FIFO order per `to_stage` during `stage_externals`, resets only touched stage heads in `unbind` and `clear_staged_externals` (`O(E)`), and traverses only `stage_lists[stage.0]` in `run_stage` and `release_pins`.
+
+**Tests.**
+- `euhedral-graph` unit tests (`completions::tests`): `completing_many_unchained_entries_in_one_reap_visits_each_entry_once_in_order`, `reap_pops_only_due_timers_without_examining_future_plain_timers`, `reap_settles_arrived_claimed_retirement_in_constant_work_without_scanning_unarrived`, `a_killed_watched_retirement_ends_at_the_next_reap_and_releases_its_chain`, `reap_preserves_cross_kind_registration_order_across_timers_retirements_and_polled`, `duplicate_retirement_cell_on_same_source_emits_both_frames_in_order`.
+- `euhedral-graph` loom test (`lanes::loom_tests`): `loom_a_watch_racing_the_callback_never_loses_the_arrival`.
+- `euhedral-graph` unit and integration tests (`lane_source::source::tests`, `tests/lane_source.rs`): `find_armed_seq_checks_front_bounds_and_wrapped_slices`, `many_distinct_blocked_order_keys_preserve_per_key_fifo_order`, `out_of_front_and_self_armed_retirements_pair_across_wrapped_armed_queue`.
+- `euhedral-graph` unit test (`stage_graph::tests`): `external_edges_on_many_stages_visit_only_each_stages_own_edges`, plus existing zero-allocation tests (`stage_graph_alloc`, `stage_graph_alloc_threads`, `stage_graph_lane_less_alloc`, `lane_intake_alloc`).
+
 ## Reusable hot-path `collections` and linear-time queue `fill` (`euhedral-data-structures`) (2026-11-30)
 
 **What.** Added `euhedral_data_structures::collections` with three reusable, single-owner, zero-steady-state-allocation structures—`IndexedHeap<K>`, `Slab<T>` paired with intrusive doubly-linked `ListHead` / `ListLink` / `SlotStore`, and `IndexPool`—along with a module README and crate README doctests. Replaced per-chunk `Vec::drain(..count)` in `Core::sp_fill` and `Core::mp_fill` (`euhedral-data-structures/src/queues/core.rs`) with a forward-cursor prefix drain guard (`VecPrefixDrain`) that shifts any unconsumed suffix at most once on return or unwind. Added a Miri shard in `scripts/ci/miri-shards.json` covering `collections::` and the `sp_fill`/`mp_fill`/`VecPrefixDrain` unit tests.
