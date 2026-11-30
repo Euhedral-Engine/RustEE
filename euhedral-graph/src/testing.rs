@@ -42,6 +42,16 @@ impl StepClock {
     pub fn advance_to(&self, ns: u64) {
         self.ns.fetch_max(ns, Ordering::AcqRel);
     }
+
+    /// Moves the clock forward by `delta`, saturating at `u64::MAX` ns.
+    pub fn advance_by(&self, delta: Duration) {
+        let delta_ns = u64::try_from(delta.as_nanos()).unwrap_or(u64::MAX);
+        let _ = self
+            .ns
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |now| {
+                Some(now.saturating_add(delta_ns))
+            });
+    }
 }
 
 /// Where a pool's time comes from.
@@ -281,6 +291,17 @@ mod tests {
         clock.advance_to(9);
         clock.advance_to(4);
         assert_eq!(clock.now_ns(), 9);
+    }
+
+    #[test]
+    fn step_clock_advance_by_adds_and_saturates() {
+        let clock = StepClock::new();
+        clock.advance_by(Duration::from_millis(5));
+        assert_eq!(clock.now_ns(), 5_000_000);
+        clock.advance_by(Duration::from_nanos(250));
+        assert_eq!(clock.now_ns(), 5_000_250);
+        clock.advance_by(Duration::MAX);
+        assert_eq!(clock.now_ns(), u64::MAX);
     }
 
     #[test]
