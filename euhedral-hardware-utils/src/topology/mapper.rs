@@ -138,6 +138,10 @@ impl TopologyMapper {
             // `apply`, and `swap` transferred exclusive ownership of `raw` to this thread while
             // `self.published` serializes all readers.
             *published = *unsafe { Box::from_raw(raw) };
+            // Advance `global_version` before releasing `published` so a caller that drains a
+            // snapshot ahead of `apply`'s counter update never observes a lower `global_version()`.
+            self.global_version
+                .fetch_max(published.global_version, Ordering::Release);
         }
         Arc::clone(&published)
     }
@@ -153,7 +157,9 @@ impl TopologyMapper {
     ///
     /// Safe to call inside a hot scope. Any subsequent
     /// [`effective_topology`](Self::effective_topology) call observes a snapshot whose
-    /// `global_version` is at least the returned value.
+    /// `global_version` is at least the returned value, and any call after
+    /// [`effective_topology`](Self::effective_topology) observes a value at least that snapshot's
+    /// `global_version`.
     pub fn global_version(&self) -> u64 {
         self.global_version.load(Ordering::Acquire)
     }
@@ -308,8 +314,11 @@ impl TopologyMapper {
             drop(unsafe { Box::from_raw(old) });
         }
         // Release after installing `latest_pending` so any caller observing `new_version` via
-        // `global_version()` is guaranteed that `effective_topology()` returns version >= new_version.
-        self.global_version.store(new_version, Ordering::Release);
+        // `global_version()` is guaranteed that `effective_topology()` returns version >=
+        // new_version. `fetch_max` keeps `global_version` monotonically non-decreasing when a
+        // concurrent `effective_topology()` drains and advances the counter first.
+        self.global_version
+            .fetch_max(new_version, Ordering::Release);
     }
 
     fn socket_topology(
@@ -699,6 +708,49 @@ mod tests {
         let final_version = mapper.global_version();
         assert_eq!(mapper.effective_topology().global_version, final_version);
         assert!(final_version > 0);
+    }
+
+    #[test]
+    fn effective_topology_advances_global_version_when_draining_latest_pending() {
+        let mapper = TopologyMapper::with_topology(two_socket(), &bits(&[0, 3, 7]));
+        assert_eq!(mapper.global_version(), 0);
+
+        // Reproduce the window in `apply()` after swapping a newer snapshot into `latest_pending`
+        // and before `apply()` advances `global_version`.
+        let pending_v1 = Arc::new(EffectiveSystemTopology {
+            effective_sockets: bits(&[0]),
+            effective_cores: bits(&[0]),
+            effective_cpus: bits(&[0]),
+            socket_topologies: vec![None; 2],
+            global_version: 1,
+        });
+        let old = mapper
+            .latest_pending
+            .swap(Box::into_raw(Box::new(pending_v1)), Ordering::AcqRel);
+        assert!(old.is_null());
+
+        let snap = mapper.effective_topology();
+        assert_eq!(snap.global_version, 1);
+        assert_eq!(mapper.global_version(), snap.global_version);
+
+        // A stale snapshot drained after `global_version` has already moved ahead must not regress
+        // the counter.
+        mapper.global_version.fetch_max(5, Ordering::Release);
+        let stale_v2 = Arc::new(EffectiveSystemTopology {
+            effective_sockets: bits(&[0]),
+            effective_cores: bits(&[0]),
+            effective_cpus: bits(&[0]),
+            socket_topologies: vec![None; 2],
+            global_version: 2,
+        });
+        let old = mapper
+            .latest_pending
+            .swap(Box::into_raw(Box::new(stale_v2)), Ordering::AcqRel);
+        assert!(old.is_null());
+
+        let drained = mapper.effective_topology();
+        assert_eq!(drained.global_version, 2);
+        assert_eq!(mapper.global_version(), 5);
     }
 
     #[test]
