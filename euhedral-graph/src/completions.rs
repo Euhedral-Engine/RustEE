@@ -705,7 +705,9 @@ impl Frame for PollFrame {
             if source.reap() > 0 {
                 source.pacing.found();
             } else {
-                source.pacing.empty(source.events.load(Ordering::Acquire));
+                source
+                    .pacing
+                    .empty_at(source.events.load(Ordering::Acquire), source.now());
             }
         }
         Ok(())
@@ -5433,6 +5435,69 @@ mod tests {
         assert!(!handle.cancel(), "canceling a fired timer returns false");
         assert_eq!(executes.load(Ordering::Acquire), 1);
         assert_eq!(finals.load(Ordering::Acquire), 1);
+    }
+
+    #[cfg(feature = "testing")]
+    #[test]
+    fn step_clock_drives_poll_frame_backoff_and_wakeup() {
+        let clock = StepClock::new();
+        let completions = Completions::with_step_clock(None, clock.clone());
+        let hands = Arc::new(Hands::default());
+        completions.clone().add_downstream(hands.clone());
+
+        // Move the stepped clock far ahead of wall time so a wall-clock backoff
+        // would immediately look expired against `completions.now()`.
+        clock.advance_by(Duration::from_secs(3600));
+
+        let polls = Arc::new(AtomicUsize::new(0));
+        completions.register(Box::new(NeverReady(polls.clone())));
+
+        completions.request(8);
+        assert_eq!(hands.run(), 1, "initial registration schedules poll frame");
+        assert_eq!(polls.load(Ordering::Acquire), 1);
+        assert!(
+            !completions.poll_due(),
+            "empty PollFrame must back off against StepClock, not wall clock"
+        );
+        completions.request(8);
+        assert_eq!(
+            hands.kept(),
+            0,
+            "no poll frame is pushed while inside the backoff window"
+        );
+
+        // Just before BASE_WINDOW: still backed off.
+        clock.advance_by(KeyPacing::BASE_WINDOW - Duration::from_nanos(1));
+        assert!(
+            !completions.poll_due(),
+            "poll stays backed off 1 ns before BASE_WINDOW"
+        );
+
+        // Reaching BASE_WINDOW wakes the poll.
+        clock.advance_by(Duration::from_nanos(1));
+        assert!(
+            completions.poll_due(),
+            "poll becomes due once StepClock reaches BASE_WINDOW"
+        );
+        completions.request(8);
+        assert_eq!(hands.run(), 1, "poll frame runs once backoff expires");
+        assert_eq!(polls.load(Ordering::Acquire), 2);
+        assert!(
+            !completions.poll_due(),
+            "second empty PollFrame opens the next backoff window"
+        );
+
+        // Second consecutive empty poll doubles the window to 2 * BASE_WINDOW.
+        clock.advance_by(KeyPacing::BASE_WINDOW);
+        assert!(
+            !completions.poll_due(),
+            "second empty poll stays backed off at BASE_WINDOW"
+        );
+        clock.advance_by(KeyPacing::BASE_WINDOW);
+        assert!(
+            completions.poll_due(),
+            "second empty poll wakes once StepClock reaches 2 * BASE_WINDOW"
+        );
     }
 
     #[test]
