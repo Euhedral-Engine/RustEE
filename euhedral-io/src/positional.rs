@@ -2012,6 +2012,10 @@ impl Engine for Positional {
         self.registered_fds
             .store(state.fd_table.len(), Ordering::Relaxed);
     }
+
+    fn backend(&self) -> IoBackend {
+        IoBackend::Positional
+    }
 }
 
 #[cfg(test)]
@@ -2208,9 +2212,5 @@ mod tests {
         assert_eq!(state.take_buffered_ready(), Some((slot, 1, Dir::Read)));
         assert_eq!(state.epoll.events_cursor, 2);
         assert_eq!(state.peek_buffered_ready(), None);
-    }
-
-    fn backend(&self) -> IoBackend {
-        IoBackend::Positional
     }
 }
