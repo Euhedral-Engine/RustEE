@@ -4,20 +4,25 @@ use crate::config::CloneConfig;
 use crate::flow_control::{LatticeEdge, LatticeNode, LatticeVertex, RoutingPolicy, RoutingState};
 use crate::frames::Frame;
 use crate::generics::CloneableObject;
+use crate::internal::mailbox::Mailbox;
 use crate::internal::task_pool::TaskPool;
 use crate::utils::math::unsigned_multiply_high;
 use crate::utils::spin_wait;
+use euhedral_data_structures::sync::{ClaimCell, ClaimGuard, HotScope, LifecycleMutex};
 use euhedral_hardware_utils::monitor::{CoreSnapshot, SocketSnapshot};
 use euhedral_hardware_utils::topology::EffectiveSocketTopology;
 use euhedral_hardware_utils::util::CpuSet;
 use std::error::Error;
 use std::fmt;
 use std::panic::{self, AssertUnwindSafe};
-#[allow(clippy::disallowed_types, reason = "HOT-FIX(C19)")]
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 type ObjectClone = Arc<dyn CloneableObject>;
+
+/// Sentinel value for [`ControlPlaneShard::version`] before any socket topology has been applied.
+const NO_VERSION: u64 = u64::MAX;
 
 /// Returned when a shard is still rebalancing at a reset's deadline.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,15 +80,27 @@ pub struct ControlPlaneShard {
     shutdown_timeout: Duration,
     directory: Arc<CacheDirectory>,
     core_span: usize,
-    #[allow(clippy::disallowed_types, reason = "HOT-FIX(C19)")]
-    state: Mutex<State>,
+    /// Cold lifecycle state touched by startup, rebalance, shutdown, close, reset, and observer
+    /// queries.
+    state: LifecycleMutex<State>,
+    /// Atomic mirrors read lock-free on steady-state ticks and status queries.
+    started: AtomicBool,
+    primed: AtomicBool,
+    rebalancing: AtomicBool,
+    version: AtomicU64,
+    cores_to_drain: AtomicUsize,
+    active_core_count: AtomicUsize,
+    /// Single-consumer steady-state clone table owned by [`update`](Self::update).
+    tick_view: ClaimCell<Box<[(usize, ObjectClone)]>>,
+    /// Single-consumer mailbox handing updated `(core, clone)` slices from cold lifecycle
+    /// transitions to `tick_view`.
+    pending_clones: Mailbox<Box<[(usize, ObjectClone)]>>,
     this: Weak<ControlPlaneShard>,
 }
 
 impl ControlPlaneShard {
     /// A shard for `socket` of `directory`'s lattice that clones `cloneable` onto cores with ids
     /// below `core_span`. Clones get `shutdown_timeout` to drain before they are closed.
-    #[allow(clippy::disallowed_types, reason = "HOT-FIX(C19)")]
     pub fn new(
         directory: &Arc<CacheDirectory>,
         socket: usize,
@@ -99,7 +116,15 @@ impl ControlPlaneShard {
             shutdown_timeout,
             directory: directory.clone(),
             core_span,
-            state: Mutex::new(State::default()),
+            state: LifecycleMutex::new(State::default()),
+            started: AtomicBool::new(false),
+            primed: AtomicBool::new(false),
+            rebalancing: AtomicBool::new(false),
+            version: AtomicU64::new(NO_VERSION),
+            cores_to_drain: AtomicUsize::new(0),
+            active_core_count: AtomicUsize::new(0),
+            tick_view: ClaimCell::new(Box::default()),
+            pending_clones: Mailbox::new(),
             this: this.clone(),
         })
     }
@@ -112,23 +137,35 @@ impl ControlPlaneShard {
         &self.name
     }
 
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     fn arc(&self) -> Arc<Self> {
         self.this.upgrade().expect("a live shard is shared")
     }
 
+    /// Publishes `state`'s active `(core, clone)` table into `pending_clones` for steady-state
+    /// ticks. Must be called while holding `self.state`.
+    fn publish_clones(&self, state: &State) {
+        let list: Box<[(usize, ObjectClone)]> = state
+            .active_cores
+            .iter()
+            .filter_map(|&core| Some((core, state.clones[core].clone()?)))
+            .collect();
+        self.active_core_count
+            .store(state.active_cores.len(), Ordering::Release);
+        self.pending_clones.replace(list);
+    }
+
     /// The number of cores with a clone.
     pub fn active_cores(&self) -> usize {
-        self.lock().active_cores.len()
+        self.active_core_count.load(Ordering::Acquire)
     }
 
     /// Whether the shard is running and every clone is ready.
     pub fn is_started(&self) -> bool {
+        if !self.started.load(Ordering::Acquire) {
+            return false;
+        }
         let clones = {
-            let state = self.lock();
+            let state = self.state.lock();
             if !state.started {
                 return false;
             }
@@ -139,19 +176,25 @@ impl ControlPlaneShard {
 
     /// Whether the shard is running, ready or not.
     pub(crate) fn is_running(&self) -> bool {
-        self.lock().started
+        self.started.load(Ordering::Acquire)
     }
 
     /// Whether the shard is rebalancing; it takes no frames meanwhile.
     pub fn is_rebalancing(&self) -> bool {
-        self.lock().rebalancing
+        self.rebalancing.load(Ordering::Acquire)
     }
 
     /// Whether every clone has finished its work. A stopped shard is drained; a rebalancing one is
     /// not.
     pub fn is_drained(&self) -> bool {
+        if !self.started.load(Ordering::Acquire) {
+            return true;
+        }
+        if self.rebalancing.load(Ordering::Acquire) {
+            return false;
+        }
         let clones = {
-            let state = self.lock();
+            let state = self.state.lock();
             if !state.started {
                 return true;
             }
@@ -172,7 +215,7 @@ impl ControlPlaneShard {
         upstream: Arc<LatticeEdge>,
     ) {
         let distributor = {
-            let mut state = self.lock();
+            let mut state = self.state.lock();
             if state.started {
                 return;
             }
@@ -196,6 +239,13 @@ impl ControlPlaneShard {
                 clones: vec![None; self.core_span],
                 ..State::default()
             };
+            self.pending_clones.replace(Box::default());
+            self.primed.store(false, Ordering::Release);
+            self.rebalancing.store(false, Ordering::Release);
+            self.version.store(NO_VERSION, Ordering::Release);
+            self.cores_to_drain.store(0, Ordering::Release);
+            self.active_core_count.store(0, Ordering::Release);
+            self.started.store(true, Ordering::Release);
             distributor
         };
         if distributor.add_upstream_node(&*upstream).is_err() {
@@ -205,42 +255,68 @@ impl ControlPlaneShard {
     }
 
     /// Passes each clone its core's share of `snapshot`, or rebalances if the topology changed.
+    /// Steady-state ticks take no lifecycle lock, allocate nothing, and return immediately if
+    /// another steady-state tick is already in flight.
     pub fn update(&self, snapshot: Option<&SocketSnapshot>, topology: &EffectiveSocketTopology) {
-        let (primed, version, clones) = {
-            let state = self.lock();
-            if !state.started {
-                log::error!(target: &self.name, "cannot update a shard that is not started");
-                return;
-            }
-            if state.rebalancing {
-                log::warn!(
-                    target: &self.name,
-                    "cannot update while rebalancing; {} cores left to drain",
-                    state.cores_to_drain
-                );
-                return;
-            }
-            let clones: Vec<(usize, ObjectClone)> = state
-                .active_cores
-                .iter()
-                .filter_map(|&core| Some((core, state.clones[core].clone()?)))
-                .collect();
-            (state.primed, state.version, clones)
-        };
+        if !self.started.load(Ordering::Acquire) {
+            log::error!(target: &self.name, "cannot update a shard that is not started");
+            return;
+        }
+        if self.rebalancing.load(Ordering::Acquire) {
+            log::warn!(
+                target: &self.name,
+                "cannot update while rebalancing; {} cores left to drain",
+                self.cores_to_drain.load(Ordering::Relaxed)
+            );
+            return;
+        }
+        let primed = self.primed.load(Ordering::Acquire);
+        let version = self.version.load(Ordering::Acquire);
         if !primed {
+            let _cold = HotScope::leave();
             log::info!(target: &self.name, "priming clones for socket topology v{}", topology.version);
             self.handle_topology_change(snapshot, topology);
-        } else if version != Some(topology.version) {
+            return;
+        }
+        if version != topology.version {
+            let _cold = HotScope::leave();
             log::warn!(
                 target: &self.name,
                 "the topology changed; rebalancing for socket topology v{}",
                 topology.version
             );
             self.handle_topology_change(snapshot, topology);
-        } else {
-            for (core, clone) in clones {
-                update_clone(&self.name, &clone, core_snapshot(snapshot, core));
+            return;
+        }
+
+        let Some(mut view) = self.tick_view.try_claim() else {
+            return;
+        };
+        if let Some(next) = self.pending_clones.take() {
+            *view = next;
+        }
+        for (core, clone) in view.iter() {
+            update_clone(&self.name, clone, core_snapshot(snapshot, *core));
+        }
+        self.release_tick_view(view);
+    }
+
+    /// Releases `tick_view` with a `SeqCst` Dekker re-check on `pending_clones` so a cold
+    /// `stop()` or `publish_clones()` publication that raced with the tick is drained before
+    /// returning.
+    fn release_tick_view<'a>(&'a self, mut view: ClaimGuard<'a, Box<[(usize, ObjectClone)]>>) {
+        loop {
+            if let Some(next) = self.pending_clones.take() {
+                *view = next;
             }
+            view.release_seq_cst();
+            if self.pending_clones.is_empty_seq_cst() {
+                return;
+            }
+            let Some(next_view) = self.tick_view.try_claim() else {
+                return;
+            };
+            view = next_view;
         }
     }
 
@@ -250,7 +326,7 @@ impl ControlPlaneShard {
         topology: &EffectiveSocketTopology,
     ) {
         let (distributor, old_clones, handles, first, generation, pool) = {
-            let mut state = self.lock();
+            let mut state = self.state.lock();
             if state.rebalancing || !state.started {
                 return;
             }
@@ -259,6 +335,8 @@ impl ControlPlaneShard {
             };
             state.rebalancing = true;
             state.version = Some(topology.version);
+            self.rebalancing.store(true, Ordering::Release);
+            self.version.store(topology.version, Ordering::Release);
             distributor.set_drain(true);
             for core in topology
                 .effective_cores
@@ -294,7 +372,7 @@ impl ControlPlaneShard {
                     let (this, clone) = (self.arc(), clone.clone());
                     let core_snapshot = core_snapshot(snapshot, core).cloned();
                     run_on(pool.as_deref(), move || {
-                        let state = this.lock();
+                        let state = this.state.lock();
                         if state.started && state.generation == generation {
                             update_clone(&this.name, &clone, core_snapshot.as_ref());
                         }
@@ -315,7 +393,7 @@ impl ControlPlaneShard {
         }
 
         {
-            let mut state = self.lock();
+            let mut state = self.state.lock();
             if !state.started || state.generation != generation {
                 drop(state);
                 let deadline = self.deadline();
@@ -326,6 +404,7 @@ impl ControlPlaneShard {
             }
             state.clones = next;
             state.active_cores = cores;
+            self.publish_clones(&state);
             if !distributor.set_downstream_mapping(&state.active_cores, &nodes(&state.core_handles))
             {
                 log::error!(target: &self.name, "the core distributor refused a prepared mapping");
@@ -334,16 +413,20 @@ impl ControlPlaneShard {
 
         if first {
             let (clones, idle) = {
-                let state = self.lock();
+                let state = self.state.lock();
                 (state.clones.clone(), state.active_cores.is_empty())
             };
             for clone in clones.iter().flatten() {
                 clone.set_drain_mode(false);
             }
             distributor.set_drain(idle);
-            let mut state = self.lock();
-            state.primed = true;
-            state.rebalancing = false;
+            let mut state = self.state.lock();
+            if state.started && state.generation == generation {
+                state.primed = true;
+                state.rebalancing = false;
+                self.primed.store(true, Ordering::Release);
+                self.rebalancing.store(false, Ordering::Release);
+            }
             log::info!(target: &self.name, "priming complete");
         } else {
             self.drain_and_prune(old_clones, snapshot, topology, generation);
@@ -395,7 +478,7 @@ impl ControlPlaneShard {
         log::info!(target: &self.name, "draining and pruning clones");
         let mut tasks = Vec::new();
         let pool = {
-            let mut state = self.lock();
+            let mut state = self.state.lock();
             if !state.started || state.generation != generation {
                 return;
             }
@@ -420,6 +503,8 @@ impl ControlPlaneShard {
                     generation,
                 });
             }
+            self.cores_to_drain
+                .store(state.cores_to_drain, Ordering::Release);
             if tasks.is_empty() {
                 self.restart_ingest(&mut state);
             }
@@ -448,7 +533,7 @@ impl ControlPlaneShard {
         spin_wait::await_while(|| !clone.is_drained() && Instant::now() < deadline);
         let close = dead || !clone.is_drained();
 
-        let mut state = self.lock();
+        let mut state = self.state.lock();
         if !state.started || state.generation != generation {
             drop(state);
             if close {
@@ -468,6 +553,8 @@ impl ControlPlaneShard {
             state.clones[core] = Some(replacement);
         }
         state.cores_to_drain -= 1;
+        self.cores_to_drain
+            .store(state.cores_to_drain, Ordering::Release);
         if state.cores_to_drain == 0 {
             log::info!(target: &self.name, "drain complete");
             self.restart_ingest(&mut state);
@@ -492,6 +579,7 @@ impl ControlPlaneShard {
             return;
         };
         log::info!(target: &self.name, "restarting ingest");
+        self.publish_clones(state);
         if !distributor.set_downstream_mapping(&state.active_cores, &nodes(&state.core_handles)) {
             log::error!(target: &self.name, "the core distributor refused the restart mapping");
         }
@@ -500,6 +588,7 @@ impl ControlPlaneShard {
         }
         distributor.set_drain(state.active_cores.is_empty());
         state.rebalancing = false;
+        self.rebalancing.store(false, Ordering::Release);
     }
 
     /// Shuts the shard down once no routing generation can send it frames any more, draining and
@@ -508,7 +597,7 @@ impl ControlPlaneShard {
     pub fn shut_down(&self, done: impl FnOnce() + Send + 'static) {
         let done: Done = Box::new(done);
         let (incoming, generation) = {
-            let mut state = self.lock();
+            let mut state = self.state.lock();
             if !state.started || state.shutdown_scheduled {
                 drop(state);
                 done();
@@ -577,29 +666,55 @@ impl ControlPlaneShard {
 
     /// Stops the run, if it is `generation` (or any run with `None`), and hands back what it held.
     fn stop(&self, generation: Option<u64>) -> Option<Stopped> {
-        let mut state = self.lock();
-        if !state.started || generation.is_some_and(|generation| generation != state.generation) {
-            return None;
-        }
-        let generation = state.generation + 1;
-        let previous = std::mem::replace(
-            &mut *state,
-            State {
-                generation,
-                ..State::default()
-            },
-        );
-        let clones = previous
-            .clones
-            .into_iter()
-            .enumerate()
-            .filter_map(|(core, clone)| Some((core, clone?)))
-            .collect();
-        Some(Stopped {
-            clones,
-            distributor: previous.distributor,
-            pool: previous.pool,
-        })
+        let (stopped, old_view) = {
+            let mut state = self.state.lock();
+            if !state.started || generation.is_some_and(|generation| generation != state.generation)
+            {
+                return None;
+            }
+            let generation = state.generation + 1;
+            let previous = std::mem::replace(
+                &mut *state,
+                State {
+                    generation,
+                    ..State::default()
+                },
+            );
+            self.started.store(false, Ordering::Release);
+            self.primed.store(false, Ordering::Release);
+            self.rebalancing.store(false, Ordering::Release);
+            self.version.store(NO_VERSION, Ordering::Release);
+            self.cores_to_drain.store(0, Ordering::Release);
+            self.active_core_count.store(0, Ordering::Release);
+            self.pending_clones.replace_seq_cst(Box::default());
+            // Clear `tick_view` inside `self.state` so a subsequent `start()` cannot publish a new
+            // run's clones before this clear runs; drop the old slice after unlocking so
+            // `CloneableObject::drop` never runs under `self.state`. If a tick holds `tick_view`,
+            // its `release_seq_cst` Dekker re-check drains `pending_clones`.
+            let old_view = if let Some(mut view) = self.tick_view.try_claim() {
+                let old_view = std::mem::take(&mut *view);
+                drop(self.pending_clones.take());
+                old_view
+            } else {
+                Box::default()
+            };
+            let clones = previous
+                .clones
+                .into_iter()
+                .enumerate()
+                .filter_map(|(core, clone)| Some((core, clone?)))
+                .collect();
+            (
+                Stopped {
+                    clones,
+                    distributor: previous.distributor,
+                    pool: previous.pool,
+                },
+                old_view,
+            )
+        };
+        drop(old_view);
+        Some(stopped)
     }
 
     /// Drains every clone, clears what each holds for the current trial, and reopens ingest.
@@ -607,7 +722,7 @@ impl ControlPlaneShard {
     pub fn reset_for_next_trial(&self, deadline: Instant) -> Result<u64, RebalanceTimedOut> {
         spin_wait::await_while(|| self.is_rebalancing() && Instant::now() < deadline);
         let (distributor, clones) = {
-            let state = self.lock();
+            let state = self.state.lock();
             if !state.started {
                 return Ok(0);
             }
@@ -733,6 +848,7 @@ fn update_clone(name: &str, clone: &ObjectClone, snapshot: Option<&CoreSnapshot>
         return;
     };
     if !clone.is_started() {
+        let _cold = HotScope::leave();
         log::trace!(target: name, "starting the clone on core {}", snapshot.core_id);
         clone.start();
     }

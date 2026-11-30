@@ -155,6 +155,14 @@
   ]
  },
  {
+  "name": "core: internal mailbox",
+  "crate": "euhedral-core",
+  "seeds": 8,
+  "commands": [
+   "cargo miri test -p euhedral-core --lib -- internal::mailbox::tests::"
+  ]
+ },
+ {
   "name": "graph: single-threaded (1)",
   "crate": "euhedral-graph",
   "seeds": 1,
