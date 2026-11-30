@@ -81,6 +81,15 @@
   ]
  },
  {
+  "name": "hardware-utils: topology mapper and monitor mailbox",
+  "crate": "euhedral-hardware-utils",
+  "seeds": 4,
+  "commands": [
+   "cargo miri test -p euhedral-hardware-utils --lib -- topology::mapper::tests:: --skip topology::mapper::tests::publishes_the_system_topology_once",
+   "cargo miri test -p euhedral-hardware-utils --lib -- --exact monitor::tests::monitor_state_discriminants_round_trip monitor::tests::utilization_mailbox_publishes_replaces_and_drains_without_leaking monitor::tests::utilization_reads_during_ticks_see_a_whole_value monitor::tests::resource_monitor_is_send_and_sync"
+  ]
+ },
+ {
   "name": "core: single-threaded (1)",
   "crate": "euhedral-core",
   "seeds": 1,

@@ -1,8 +1,10 @@
 use super::Topology;
 use crate::monitor::HardwareUtilization;
 use crate::util::CpuSet;
-#[allow(clippy::disallowed_types, reason = "HOT-FIX(H6), HOT-FIX(H7)")]
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use euhedral_data_structures::sync::{ClaimCell, LifecycleMutex};
+use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 /// The effective CPUs, cores and core-to-CPU map of one socket.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,23 +38,43 @@ impl EffectiveSystemTopology {
     }
 }
 
+struct PendingUpdate {
+    seq: u64,
+    effective_cpus: CpuSet,
+}
+
+#[derive(Debug)]
+struct DrainState {
+    socket_versions: Vec<u64>,
+    applied_seq: u64,
+    current: Arc<EffectiveSystemTopology>,
+}
+
 /// Tracks which part of a topology is currently usable and publishes it as an immutable snapshot
 /// (upstream `TopologyMapper`).
 ///
 /// Effective membership is the intersection of what the resource monitor reports as effective, the
 /// topology's CPU set and the CPUs allowed at construction. A snapshot is published, and versions
-/// move, only when membership changes. Readers never block on an update: they clone an `Arc` of the
-/// current snapshot.
+/// move, only when membership changes.
 ///
-/// Updates are serialized by a mutex: the last applied wins and nothing is lost.
+/// Updates are lock-free and safe inside a hot scope: each caller stamps a monotonic sequence,
+/// installs the greatest-sequence pending update into a single atomic pointer slot, and tries to
+/// claim the single-owner drainer. Contending callers leave their update in the pending slot and
+/// return without blocking; the active drainer loops until no pending update remains, hands each
+/// new snapshot off through a single-slot atomic pointer mailbox, and then publishes its version
+/// into an atomic counter. [`global_version`](Self::global_version) reads that counter wait-free;
+/// [`effective_topology`](Self::effective_topology) is a cold read that drains the mailbox under
+/// a lifecycle lock.
 #[derive(Debug)]
 pub struct TopologyMapper {
     topology: Topology,
     allowed_cpus: CpuSet,
-    #[allow(clippy::disallowed_types, reason = "HOT-FIX(H6)")]
-    publish: Mutex<Vec<u64>>,
-    #[allow(clippy::disallowed_types, reason = "HOT-FIX(H7)")]
-    current: RwLock<Arc<EffectiveSystemTopology>>,
+    next_seq: AtomicU64,
+    pending: AtomicPtr<PendingUpdate>,
+    drain: ClaimCell<DrainState>,
+    global_version: AtomicU64,
+    latest_pending: AtomicPtr<Arc<EffectiveSystemTopology>>,
+    published: LifecycleMutex<Arc<EffectiveSystemTopology>>,
 }
 
 impl TopologyMapper {
@@ -68,22 +90,29 @@ impl TopologyMapper {
         Self::with_topology(Topology::system().clone(), allowed_cpus)
     }
 
-    #[allow(clippy::disallowed_types, reason = "HOT-FIX(H6), HOT-FIX(H7)")]
     pub fn with_topology(topology: Topology, allowed_cpus: &CpuSet) -> Self {
         let allowed_cpus = allowed_cpus.intersection(topology.cpu_set());
         let sockets = topology.socket_count();
-        let initial = EffectiveSystemTopology {
+        let initial = Arc::new(EffectiveSystemTopology {
             effective_sockets: CpuSet::new(),
             effective_cores: CpuSet::new(),
             effective_cpus: CpuSet::new(),
             socket_topologies: vec![None; sockets],
             global_version: 0,
-        };
+        });
         Self {
             topology,
             allowed_cpus,
-            publish: Mutex::new(vec![0; sockets]),
-            current: RwLock::new(Arc::new(initial)),
+            next_seq: AtomicU64::new(1),
+            pending: AtomicPtr::new(ptr::null_mut()),
+            drain: ClaimCell::new(DrainState {
+                socket_versions: vec![0; sockets],
+                applied_seq: 0,
+                current: Arc::clone(&initial),
+            }),
+            global_version: AtomicU64::new(0),
+            latest_pending: AtomicPtr::new(ptr::null_mut()),
+            published: LifecycleMutex::new(initial),
         }
     }
 
@@ -95,24 +124,44 @@ impl TopologyMapper {
         &self.allowed_cpus
     }
 
+    /// The latest published effective topology snapshot.
+    ///
+    /// Cold read path: takes a lifecycle lock to drain any pending publication from the lock-free
+    /// update mailbox and clone the published `Arc`. Tick updates never touch this lock. Hot paths
+    /// that only need to detect membership changes should call
+    /// [`global_version`](Self::global_version).
     pub fn effective_topology(&self) -> Arc<EffectiveSystemTopology> {
-        self.current
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        let mut published = self.published.lock();
+        let raw = self.latest_pending.swap(ptr::null_mut(), Ordering::AcqRel);
+        if !raw.is_null() {
+            // SAFETY: Every non-null pointer in `latest_pending` came from `Box::into_raw` in
+            // `apply`, and `swap` transferred exclusive ownership of `raw` to this thread while
+            // `self.published` serializes all readers.
+            *published = *unsafe { Box::from_raw(raw) };
+        }
+        Arc::clone(&published)
     }
 
     /// The CPUs that are effective now: the monitor's, within the topology and the allowed set.
+    ///
+    /// Cold read path; delegates to [`effective_topology`](Self::effective_topology).
     pub fn effective_cpus(&self) -> CpuSet {
         self.effective_topology().effective_cpus.clone()
     }
 
+    /// The version of the latest published effective topology, read wait-free.
+    ///
+    /// Safe to call inside a hot scope. Any subsequent
+    /// [`effective_topology`](Self::effective_topology) call observes a snapshot whose
+    /// `global_version` is at least the returned value.
     pub fn global_version(&self) -> u64 {
-        self.effective_topology().global_version
+        self.global_version.load(Ordering::Acquire)
     }
 
     /// The socket's current effective topology, or `None` when the socket is inactive or out of
     /// range.
+    ///
+    /// Cold read path; delegates to [`effective_topology`](Self::effective_topology).
     pub fn effective_socket_topology(&self, socket_id: usize) -> Option<EffectiveSocketTopology> {
         self.effective_topology()
             .socket_topologies
@@ -121,17 +170,83 @@ impl TopologyMapper {
             .flatten()
     }
 
-    /// Feeds one monitor sample's effective CPUs.
+    /// Feeds one monitor sample's effective CPUs. Lock-free and safe inside a hot scope.
     pub fn update_from(&self, utilization: &HardwareUtilization) {
         self.update(&utilization.global_effective_cpus);
     }
 
-    /// Feeds a set of effective CPUs; publishes only if membership changed.
+    /// Feeds a set of effective CPUs; publishes only if membership changed. Lock-free and safe
+    /// inside a hot scope.
     pub fn update(&self, effective_cpus: &CpuSet) {
         let effective_cpus = effective_cpus
             .intersection(self.topology.cpu_set())
             .intersection(&self.allowed_cpus);
-        let mut socket_versions = self.publish.lock().unwrap_or_else(PoisonError::into_inner);
+        let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
+        self.enqueue_and_drain(seq, effective_cpus);
+    }
+
+    fn enqueue_and_drain(&self, seq: u64, effective_cpus: CpuSet) {
+        self.enqueue_max(Box::new(PendingUpdate {
+            seq,
+            effective_cpus,
+        }));
+        self.drain_pending();
+    }
+
+    /// Installs the update with the greatest sequence in `pending` without dereferencing any
+    /// shared raw pointer: every `swap` transfers exclusive ownership of one `Box` in and one out.
+    fn enqueue_max(&self, mut candidate: Box<PendingUpdate>) {
+        loop {
+            let candidate_seq = candidate.seq;
+            let raw = Box::into_raw(candidate);
+            // SeqCst pairs with `drain_pending`'s post-release `pending.load(SeqCst)` so no
+            // installed update can be stranded when a drain owner departs.
+            let old = self.pending.swap(raw, Ordering::SeqCst);
+            if old.is_null() {
+                return;
+            }
+            // SAFETY: Every non-null pointer in `pending` came from `Box::into_raw` here, and
+            // `swap` transferred exclusive ownership of `old` to this thread.
+            let prev = unsafe { Box::from_raw(old) };
+            if prev.seq > candidate_seq {
+                // Displaced a newer update; restore it and loop with a strictly larger sequence.
+                candidate = prev;
+            } else {
+                drop(prev);
+                return;
+            }
+        }
+    }
+
+    fn take_pending(&self) -> Option<Box<PendingUpdate>> {
+        let raw = self.pending.swap(ptr::null_mut(), Ordering::SeqCst);
+        // SAFETY: Any non-null pointer in `pending` came from `Box::into_raw` in `enqueue_max`,
+        // and `swap` transferred exclusive ownership of it to this thread.
+        (!raw.is_null()).then(|| unsafe { Box::from_raw(raw) })
+    }
+
+    fn drain_pending(&self) {
+        loop {
+            let Some(mut state) = self.drain.try_claim() else {
+                return;
+            };
+            while let Some(update) = self.take_pending() {
+                if update.seq > state.applied_seq {
+                    state.applied_seq = update.seq;
+                    self.apply(&mut state, update.effective_cpus);
+                }
+            }
+            state.release_seq_cst();
+            if self.pending.load(Ordering::SeqCst).is_null() {
+                return;
+            }
+        }
+    }
+
+    fn apply(&self, state: &mut DrainState, effective_cpus: CpuSet) {
+        if effective_cpus == state.current.effective_cpus {
+            return;
+        }
 
         let mut cores = Vec::new();
         let mut sockets = Vec::new();
@@ -146,16 +261,9 @@ impl TopologyMapper {
         let effective_cores: CpuSet = cores.into_iter().collect();
         let effective_sockets: CpuSet = sockets.into_iter().collect();
 
-        let previous = self.effective_topology();
-        if effective_cpus == previous.effective_cpus
-            && effective_cores == previous.effective_cores
-            && effective_sockets == previous.effective_sockets
-        {
-            return;
-        }
-
-        let mut socket_topologies = Vec::with_capacity(socket_versions.len());
-        for (socket_id, version) in socket_versions.iter_mut().enumerate() {
+        let previous = &state.current;
+        let mut socket_topologies = Vec::with_capacity(state.socket_versions.len());
+        for (socket_id, version) in state.socket_versions.iter_mut().enumerate() {
             let candidate = effective_sockets
                 .contains(socket_id)
                 .then(|| self.socket_topology(socket_id, &effective_cpus, &effective_cores));
@@ -183,14 +291,25 @@ impl TopologyMapper {
             ));
         }
 
-        let next = EffectiveSystemTopology {
+        let new_version = previous.global_version + 1;
+        let next = Arc::new(EffectiveSystemTopology {
             effective_sockets,
             effective_cores,
             effective_cpus,
             socket_topologies,
-            global_version: previous.global_version + 1,
-        };
-        *self.current.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(next);
+            global_version: new_version,
+        });
+        state.current = Arc::clone(&next);
+        let raw = Box::into_raw(Box::new(next));
+        let old = self.latest_pending.swap(raw, Ordering::AcqRel);
+        if !old.is_null() {
+            // SAFETY: Every non-null pointer in `latest_pending` came from `Box::into_raw` here,
+            // and `swap` transferred exclusive ownership of `old` to this thread.
+            drop(unsafe { Box::from_raw(old) });
+        }
+        // Release after installing `latest_pending` so any caller observing `new_version` via
+        // `global_version()` is guaranteed that `effective_topology()` returns version >= new_version.
+        self.global_version.store(new_version, Ordering::Release);
     }
 
     fn socket_topology(
@@ -222,6 +341,23 @@ impl TopologyMapper {
     }
 }
 
+impl Drop for TopologyMapper {
+    fn drop(&mut self) {
+        let pending = *self.pending.get_mut();
+        if !pending.is_null() {
+            // SAFETY: `&mut self` guarantees exclusive access, and any non-null pointer in
+            // `pending` came from `Box::into_raw` in `enqueue_max`.
+            drop(unsafe { Box::from_raw(pending) });
+        }
+        let latest = *self.latest_pending.get_mut();
+        if !latest.is_null() {
+            // SAFETY: `&mut self` guarantees exclusive access, and any non-null pointer in
+            // `latest_pending` came from `Box::into_raw` in `apply`.
+            drop(unsafe { Box::from_raw(latest) });
+        }
+    }
+}
+
 impl Default for TopologyMapper {
     fn default() -> Self {
         Self::new()
@@ -231,8 +367,67 @@ impl Default for TopologyMapper {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::monitor::HardwareUtilizationParts;
     use crate::topology::source::{CoreKind, LogicalCpu, TopologyInput, normalize};
+    use euhedral_data_structures::sync::HotScope;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Condvar, Mutex};
     use std::thread;
+    use std::time::{Duration, Instant};
+
+    /// Deadline-bounded multi-party rendezvous gate for deterministic concurrent tests.
+    struct Rendezvous {
+        target: usize,
+        arrived: Mutex<usize>,
+        cv: Condvar,
+    }
+
+    impl Rendezvous {
+        fn new(target: usize) -> Self {
+            Self {
+                target,
+                arrived: Mutex::new(0),
+                cv: Condvar::new(),
+            }
+        }
+
+        fn arrive(&self, deadline: Instant, what: &str) {
+            let mut count = self.arrived.lock().unwrap();
+            *count += 1;
+            if *count >= self.target {
+                self.cv.notify_all();
+                return;
+            }
+            while *count < self.target {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(!remaining.is_zero(), "timed out waiting for {what}");
+                let (next, _) = self.cv.wait_timeout(count, remaining).unwrap();
+                count = next;
+            }
+        }
+    }
+
+    struct StopOnDrop<'a>(&'a AtomicBool);
+
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    fn four_cpu_two_socket() -> Topology {
+        normalize(TopologyInput {
+            provider: "linux".to_string(),
+            cpus: vec![
+                linux_cpu(0, 0, 0),
+                linux_cpu(1, 0, 1),
+                linux_cpu(2, 1, 0),
+                linux_cpu(3, 1, 1),
+            ],
+            caches: Vec::new(),
+        })
+        .unwrap()
+    }
 
     fn linux_cpu(id: usize, socket: usize, core: usize) -> LogicalCpu {
         LogicalCpu {
@@ -362,5 +557,224 @@ mod tests {
         }
         mapper.update(&all);
         assert_eq!(mapper.global_version(), 1);
+    }
+
+    #[test]
+    fn updates_from_4_threads_publish_the_greatest_sequence_last() {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mapper = TopologyMapper::with_topology(four_cpu_two_socket(), &bits(&[0, 1, 2, 3]));
+
+        // First: while the drain claim is held, 4 contending threads enqueue scrambled sequences
+        // without blocking and leave only the greatest sequence pending.
+        let held = mapper.drain.try_claim().expect("drain claim starts free");
+        let start = Rendezvous::new(4);
+        let scrambled = [(3u64, 2usize), (1, 0), (4, 3), (2, 1)];
+        thread::scope(|scope| {
+            for (seq, cpu) in scrambled {
+                let mapper = &mapper;
+                let start = &start;
+                scope.spawn(move || {
+                    start.arrive(deadline, "concurrent enqueue while claim held");
+                    mapper.enqueue_and_drain(seq, bits(&[cpu]));
+                });
+            }
+        });
+        assert_eq!(
+            mapper.global_version(),
+            0,
+            "claim holder has not drained yet"
+        );
+        held.release_seq_cst();
+        mapper.drain_pending();
+        assert_eq!(mapper.effective_cpus(), bits(&[3]));
+        assert_eq!(mapper.global_version(), 1);
+        assert!(mapper.pending.load(Ordering::SeqCst).is_null());
+
+        // Then: 4 threads concurrently enqueue and drain across repeated iterations; each
+        // iteration must end on the greatest sequence's membership once all threads finish.
+        let iterations = if cfg!(miri) { 4 } else { 64 };
+        for iter in 0..iterations {
+            let base = (iter as u64 + 1) * 10;
+            let winner_cpu = iter % 4;
+            let gate = Rendezvous::new(4);
+            thread::scope(|scope| {
+                for idx in 0..4usize {
+                    let mapper = &mapper;
+                    let gate = &gate;
+                    let seq_offset = if idx == winner_cpu {
+                        4
+                    } else if idx < winner_cpu {
+                        (idx + 1) as u64
+                    } else {
+                        idx as u64
+                    };
+                    scope.spawn(move || {
+                        gate.arrive(deadline, "concurrent enqueue and drain start");
+                        mapper.enqueue_and_drain(base + seq_offset, bits(&[idx]));
+                    });
+                }
+            });
+            assert_eq!(
+                mapper.effective_cpus(),
+                bits(&[winner_cpu]),
+                "iteration {iter} must end on the greatest sequence"
+            );
+            assert!(mapper.pending.load(Ordering::SeqCst).is_null());
+        }
+    }
+
+    #[test]
+    fn stale_sequence_arriving_after_newer_publication_is_ignored() {
+        let mapper = TopologyMapper::with_topology(two_socket(), &bits(&[0, 3, 7]));
+        mapper.enqueue_and_drain(10, bits(&[0, 3]));
+        assert_eq!(mapper.effective_cpus(), bits(&[0, 3]));
+        assert_eq!(mapper.global_version(), 1);
+
+        mapper.enqueue_and_drain(5, bits(&[7]));
+        assert_eq!(mapper.effective_cpus(), bits(&[0, 3]));
+        assert_eq!(mapper.global_version(), 1);
+    }
+
+    #[test]
+    fn global_version_is_consistent_with_effective_topology_under_concurrent_updates() {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mapper = TopologyMapper::with_topology(four_cpu_two_socket(), &bits(&[0, 1, 2, 3]));
+        let updates = if cfg!(miri) { 8usize } else { 128usize };
+        let start = Rendezvous::new(4);
+        let stop = AtomicBool::new(false);
+        let _stop_guard = StopOnDrop(&stop);
+
+        thread::scope(|scope| {
+            // Two writer threads publishing distinct memberships.
+            for writer_id in 0..2usize {
+                let mapper = &mapper;
+                let start = &start;
+                let stop = &stop;
+                scope.spawn(move || {
+                    start.arrive(deadline, "version consistency start");
+                    for idx in 0..updates {
+                        if stop.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let cpu = (idx + writer_id * 2) % 4;
+                        mapper.update(&bits(&[cpu]));
+                    }
+                    stop.store(true, Ordering::Release);
+                });
+            }
+            // Two reader threads verifying global_version() is monotone and never ahead of
+            // effective_topology().
+            for reader_id in 0..2usize {
+                let mapper = &mapper;
+                let start = &start;
+                let stop = &stop;
+                scope.spawn(move || {
+                    start.arrive(deadline, "version consistency start");
+                    let mut last_seen = 0u64;
+                    let mut checks = 0usize;
+                    while !stop.load(Ordering::Acquire) || checks < 4 {
+                        assert!(
+                            Instant::now() < deadline,
+                            "reader {reader_id} timed out checking version consistency"
+                        );
+                        let observed = mapper.global_version();
+                        assert!(
+                            observed >= last_seen,
+                            "reader {reader_id} observed version regression: {observed} < {last_seen}"
+                        );
+                        let snap = mapper.effective_topology();
+                        assert!(
+                            snap.global_version >= observed,
+                            "reader {reader_id}: effective_topology version {} < observed global_version {observed}",
+                            snap.global_version
+                        );
+                        last_seen = snap.global_version;
+                        checks += 1;
+                        thread::yield_now();
+                    }
+                });
+            }
+        });
+
+        let final_version = mapper.global_version();
+        assert_eq!(mapper.effective_topology().global_version, final_version);
+        assert!(final_version > 0);
+    }
+
+    #[test]
+    fn drop_frees_undrained_pending_and_latest_pending_without_leaking() {
+        let mapper = TopologyMapper::with_topology(two_socket(), &bits(&[0, 3, 7]));
+
+        // Publish v1 without calling `effective_topology()`: `latest_pending` holds a clone.
+        mapper.update(&bits(&[0, 3]));
+        let weak_v1 = Arc::downgrade(&mapper.drain.try_claim().unwrap().current);
+        assert_eq!(
+            weak_v1.strong_count(),
+            2,
+            "DrainState::current + latest_pending"
+        );
+
+        // Publish v2 without draining v1: v1's superseded box in `latest_pending` must be dropped.
+        mapper.update(&bits(&[0, 3, 7]));
+        assert_eq!(
+            weak_v1.strong_count(),
+            0,
+            "superseded latest_pending box must be freed"
+        );
+        let weak_v2 = Arc::downgrade(&mapper.drain.try_claim().unwrap().current);
+        assert_eq!(
+            weak_v2.strong_count(),
+            2,
+            "DrainState::current + latest_pending"
+        );
+        assert!(!mapper.latest_pending.load(Ordering::Acquire).is_null());
+
+        // Also leave an undrained `pending` update in place before Drop.
+        mapper.enqueue_max(Box::new(PendingUpdate {
+            seq: 100,
+            effective_cpus: bits(&[0]),
+        }));
+        mapper.enqueue_max(Box::new(PendingUpdate {
+            seq: 99,
+            effective_cpus: bits(&[3]),
+        }));
+        mapper.enqueue_max(Box::new(PendingUpdate {
+            seq: 101,
+            effective_cpus: bits(&[7]),
+        }));
+        assert!(!mapper.pending.load(Ordering::SeqCst).is_null());
+
+        drop(mapper);
+        assert_eq!(
+            weak_v2.strong_count(),
+            0,
+            "Drop must free undrained latest_pending box"
+        );
+    }
+
+    #[test]
+    fn update_and_global_version_take_no_lock_inside_a_hot_scope() {
+        let mapper = TopologyMapper::with_topology(two_socket(), &bits(&[0, 3, 7]));
+        let util = HardwareUtilization::new(HardwareUtilizationParts {
+            timestamp_ns: 1,
+            global_effective_cpus: bits(&[0, 3, 7]),
+            ..Default::default()
+        });
+        {
+            let _hot = HotScope::enter();
+            mapper.update(&bits(&[0, 3]));
+            assert_eq!(mapper.global_version(), 1);
+            mapper.update_from(&util);
+            assert_eq!(mapper.global_version(), 2);
+        }
+        assert_eq!(mapper.effective_cpus(), bits(&[0, 3, 7]));
+        assert_eq!(mapper.effective_topology().global_version, 2);
+        assert!(mapper.effective_socket_topology(0).is_some());
+    }
+
+    #[test]
+    fn mapper_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<TopologyMapper>();
     }
 }
