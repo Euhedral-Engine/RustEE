@@ -328,8 +328,9 @@ jobs:
           python3 -I scripts/ci/device_check.py device-euhedral-gpu.log euhedral-gpu/tests
 
   # Nothing is built twice: `miri-build` builds Miri's sysroot and, once, every selection of tests the shards run
-  # (scripts/ci/miri-shards.json, selected by `changes`), and hands its target directory and sysroot to the shards as an
-  # artifact (a tarball, which keeps file times), so a shard only installs the toolchain and runs tests.
+  # (scripts/ci/miri-shards.json, selected by `changes`), and hands its target directory, sysroot, and Cargo registry
+  # to the shards as an artifact (a tarball, which keeps file times), so a shard only installs the toolchain and runs
+  # tests offline.
   miri-build:
     needs: changes
     if: needs.changes.outputs.miri == 'true'
@@ -363,11 +364,14 @@ jobs:
           rustc --version
           cargo --version
 
+      # CARGO_HOME is pinned to $HOME/.cargo after rustup installs the nightly toolchain into the runner's RUSTUP_HOME,
+      # so `miri-build` packs only this build's registry and parallel shards never unpack into a shared cache volume.
       - name: Install the pinned nightly toolchain with Miri
         run: |
           toolchain=$(cat scripts/ci/miri-toolchain)
           rustup toolchain install "$toolchain" --profile minimal --component miri --component rust-src
           echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+          echo "CARGO_HOME=$HOME/.cargo" >> "$GITHUB_ENV"
 
       # Built from the fresh checkout, whose files are newer than anything restored: nothing stale is reused.
       - name: Build Miri's sysroot and the tests
@@ -378,11 +382,24 @@ jobs:
           # A name in a shard that no test has (a renamed test) would silently drop it from the run.
           python3 scripts/ci/miri_build.py --check-names --matrix "$MATRIX"
 
-      # The commit the build is of: a shard refuses a build that is not of its own checkout.
-      - name: Pack the target directory and the sysroot
+      # The commit the build is of: a shard refuses a build that is not of its own checkout. The Cargo registry index
+      # (and crate archive cache when present) travels with target/miri and the sysroot so every shard runs offline.
+      - name: Pack the target directory, sysroot, and Cargo registry
         run: |
           git rev-parse HEAD > target/miri/built-from-commit
-          tar --use-compress-program="zstd -T0 -3" -C / -cf "$RUNNER_TEMP/miri-build.tar.zst" "${GITHUB_WORKSPACE#/}/target/miri" "${HOME#/}/.cache/miri"
+          case "$GITHUB_WORKSPACE:$HOME" in /*:/*) ;; *) echo "expected absolute GITHUB_WORKSPACE and HOME"; exit 1 ;; esac
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          test "$cargo_home" = "$HOME/.cargo" || { echo "CARGO_HOME must be $HOME/.cargo, got $cargo_home"; exit 1; }
+          test -d "$cargo_home/registry/index" || { echo "missing Cargo registry index at $cargo_home/registry/index"; exit 1; }
+          paths=(
+            "${GITHUB_WORKSPACE#/}/target/miri"
+            "${HOME#/}/.cache/miri"
+            "${cargo_home#/}/registry/index"
+          )
+          if [ -d "$cargo_home/registry/cache" ]; then
+            paths+=("${cargo_home#/}/registry/cache")
+          fi
+          tar --use-compress-program="zstd -T0 -3" -C / -cf "$RUNNER_TEMP/miri-build.tar.zst" "${paths[@]}"
 
       # Gitea's artifact backend takes the v3 actions; v4 refuses a server that is not github.com.
       - name: Upload the build (gitea)
@@ -435,11 +452,14 @@ jobs:
           rustc --version
           cargo --version
 
+      # CARGO_HOME is pinned to $HOME/.cargo after rustup installs the nightly toolchain into the runner's RUSTUP_HOME,
+      # matching `miri-build` and keeping unpacked registry files private to this shard job.
       - name: Install the pinned nightly toolchain with Miri
         run: |
           toolchain=$(cat scripts/ci/miri-toolchain)
           rustup toolchain install "$toolchain" --profile minimal --component miri --component rust-src
           echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+          echo "CARGO_HOME=$HOME/.cargo" >> "$GITHUB_ENV"
 
       # Cargo rebuilds what a source newer than its output may have changed. The build job built from this commit, so
       # the sources are dated before its outputs, which are then used as they are.
@@ -452,14 +472,20 @@ jobs:
           name: miri-build
           path: ${{ runner.temp }}
 
-      - name: Unpack the target directory and the sysroot
+      - name: Unpack the target directory, sysroot, and Cargo registry
         run: |
-          tar --use-compress-program="zstd -T0" -C / -xf "$RUNNER_TEMP/miri-build.tar.zst"
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          test "$cargo_home" = "$HOME/.cargo" || { echo "CARGO_HOME must be $HOME/.cargo, got $cargo_home"; exit 1; }
+          tar --use-compress-program="zstd -T0" --no-same-owner -C / -xf "$RUNNER_TEMP/miri-build.tar.zst"
           built=$(cat target/miri/built-from-commit)
           test "$built" = "$(git rev-parse HEAD)" || { echo "the build is of $built, this checkout is $(git rev-parse HEAD): re-run the build job"; exit 1; }
+          test -d "$cargo_home/registry/index" || { echo "missing Cargo registry index at $cargo_home/registry/index after unpack"; exit 1; }
 
       # -e stops at the first failing command; -x logs each command as it starts.
+      # CARGO_NET_OFFLINE=true fails closed if any shard tries to contact crates.io instead of using the packed registry.
       - name: Miri
+        env:
+          CARGO_NET_OFFLINE: "true"
         run: bash -ex -c "$COMMANDS"
 
   # forge's conformance check of the build contracts (build/CONTRACTS.md), from forge's main, never from this checkout: the
