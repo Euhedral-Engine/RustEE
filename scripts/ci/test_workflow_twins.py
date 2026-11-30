@@ -952,6 +952,7 @@ CHECK_REPO_TOKEN_ENV_KEYS = {
     "Fetch forge's main (gitea)": "FORGE_TOKEN",
     "forge's repo check, C7 aside (gitea)": "FORGE_READ_TOKEN",
 }
+FORGE_TOKEN = re.compile(r"\b(?:github|gitea)\.token\b")
 
 
 def check_repo_safety_violations(job):
@@ -964,8 +965,8 @@ def check_repo_safety_violations(job):
         if key == "steps":
             continue
         raw = json.dumps(value)
-        if "github.token" in raw or SECRETS.search(raw):
-            violations.append(f"job key {key!r} must not reference github.token or secrets")
+        if FORGE_TOKEN.search(raw) or SECRETS.search(raw):
+            violations.append(f"job key {key!r} must not reference github.token, gitea.token, or secrets")
 
     job_steps = job.get("steps")
     if not isinstance(job_steps, list) or not job_steps:
@@ -988,15 +989,15 @@ def check_repo_safety_violations(job):
 
         allowed_token_key = CHECK_REPO_TOKEN_ENV_KEYS.get(s.get("name"))
         if allowed_token_key is None:
-            if "github.token" in json.dumps(s):
-                violations.append(f"{label}: unexpected github.token reference")
+            if (match := FORGE_TOKEN.search(json.dumps(s))):
+                violations.append(f"{label}: unexpected {match.group(0)} reference")
         else:
-            if "github.token" in s.get("run", ""):
-                violations.append(f"{label}: github.token must not appear in run script")
+            if (match := FORGE_TOKEN.search(s.get("run", ""))):
+                violations.append(f"{label}: {match.group(0)} must not appear in run script")
             if isinstance(env, dict):
                 for k, v in env.items():
-                    if k != allowed_token_key and "github.token" in str(v):
-                        violations.append(f"{label}: github.token in unexpected env key {k!r}")
+                    if k != allowed_token_key and (match := FORGE_TOKEN.search(str(v))):
+                        violations.append(f"{label}: {match.group(0)} in unexpected env key {k!r}")
 
     checkout = job_steps[0]
     if checkout.get("name") != "Check out the commit (gitea)":
@@ -1330,9 +1331,29 @@ class Bazel(unittest.TestCase):
                 "unexpected github.token",
             ),
             (
+                "gitea.token leaked to C7 step",
+                lambda j: j["steps"][2]["env"].__setitem__("EXTRA", "${{ gitea.token }}"),
+                "unexpected gitea.token",
+            ),
+            (
                 "token in job-level env",
                 lambda j: j["env"].__setitem__("TOKEN", "${{ github.token }}"),
                 "job key 'env'",
+            ),
+            (
+                "gitea.token in job-level env",
+                lambda j: j["env"].__setitem__("TOKEN", "${{ gitea.token }}"),
+                "job key 'env'",
+            ),
+            (
+                "gitea.token in token-holding step run script",
+                lambda j: j["steps"][0].__setitem__("run", j["steps"][0]["run"] + "echo '${{ gitea.token }}'\n"),
+                "gitea.token must not appear in run script",
+            ),
+            (
+                "gitea.token in unexpected env key of token-holding step",
+                lambda j: j["steps"][1]["env"].__setitem__("EXTRA", "${{ gitea.token }}"),
+                "gitea.token in unexpected env key",
             ),
             (
                 "secret referenced in checkout",

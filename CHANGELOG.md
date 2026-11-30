@@ -3,6 +3,26 @@
 Changes to the lattice's execution model, newest first. Each entry says what changed, why, how to use it, its exact
 semantics and the tests that pin it.
 
+## Spread `Station` key-frame routing hashes per owner and harden pending-order emission (`euhedral-net`, `euhedral-memory`, `euhedral-gpu`, `euhedral-graph`, `euhedral-io`, CI) (2026-11-30)
+
+**What.** `Station`'s key frame (`euhedral-net/src/station.rs`) now derives its `id_hash` and starting `Station::seed` from its owner's allocation address via `euhedral_hashing::hasher_api::mix_with_zero_check`, and `euhedral-net` depends directly on `euhedral-hashing` (with regenerated `euhedral-net/BUILD.bazel`). In `euhedral-memory/src/planner.rs`, `GiveBacks::emit` now decrements `orders_pending` only after `stop` accepts a frame through a single `Planner::order_emitted` helper instead of decrementing and re-incrementing via `hold_count(bool)`, and `orders_pending_never_underflows_when_drained_immediately_after_offer` captures a weak `Planner` reference. Accompanying test, doc, and CI check cleanups cover `gitea.token` rejection in `scripts/ci/test_workflow_twins.py`, combined storage-resize and stale-padding reuse testing in `euhedral-gpu/src/args.rs`, doc comments in `euhedral-gpu/src/graph_cache.rs` and `euhedral-graph/src/stage_graph.rs`, Miri shard coverage for `stage_graph::tests::start_refuses_an_external_edge`, monotonic `HandLane::completed` updates and inline retired-quantum identity checks in `euhedral-graph` allocation tests, `TestPeer::expect_closed` parity in `euhedral-net/src/server.rs`, and test imports in `euhedral-io`.
+
+**Why.** `Station`'s `Key<T>` previously shared one fixed `id_hash` (`0x5747_4154_494F_4E00`) and a zero-initialized `seed`, so distinct listeners and connections collided on identical routing-hash sequences in lockstep. Decrementing `orders_pending` before `stop` ran also exposed a transient undercount while `stop` inspected a refused frame and multiplexed add/subtract behind a boolean flag.
+
+**How to use.** No API changes. `Station` key frames remain unordered frames pushed only from `request`, and `Planner::orders_pending` continues to report queued orders not yet emitted.
+
+**Semantics.**
+- Each `Station<T>` assigns its `Key<T>` (and any replacement created on `Key::drop`) a non-zero `id_hash = mix_with_zero_check(owner_addr)` and initializes `Station::seed` to that `id_hash`, so distinct stations advance through independent routing-hash sequences without constant-XOR lockstep.
+- `GiveBacks::emit` checks `stop(&*frame)` before calling `Planner::order_emitted()`, leaving `orders_pending` unchanged whenever `stop` refuses a frame.
+- `check_repo_safety_violations` in `scripts/ci/test_workflow_twins.py` rejects `gitea.token` wherever `github.token` is rejected.
+
+**Tests.**
+- `euhedral-net`: `station::tests::two_stations_spread_key_frame_routing_hashes` (fails on the previous fixed-hash `Station` implementation).
+- `euhedral-memory`: `planner::tests::orders_pending_stays_unchanged_while_stop_refuses_frame` (fails when `orders_pending` is decremented before `stop`) and `planner::tests::orders_pending_never_underflows_when_drained_immediately_after_offer`.
+- `euhedral-gpu`: `args::tests::reused_args_growing_storage_zeroes_stale_padding`.
+- `euhedral-graph`: `stage_graph_alloc_threads::quanta_reuse_pools_single_threaded_and_across_8_workers`, `stage_graph_lane_less_alloc` inline retired-quantum identity assertions, and `scripts/ci/miri-shards.json` (`stage_graph::tests::start_refuses_an_external_edge`).
+- `scripts/ci/test_workflow_twins.py`: `gitea.token` rejection subtests in `Bazel::test_check_repo_safety_rejects_missing_guards_and_token_leaks` (fail on the previous checker).
+
 ## Miri shards transfer the Cargo registry from `miri-build` and run offline (build) (2026-11-29)
 
 **What.** Both `.github/workflows/ci.yml` and `.gitea/workflows/ci.yml` now pin `CARGO_HOME` to `$HOME/.cargo` after installing the nightly Miri toolchain in `miri-build` and `miri`, pack `$HOME/.cargo/registry/index` (and `$HOME/.cargo/registry/cache` when present) into `miri-build.tar.zst` alongside `target/miri` and `$HOME/.cache/miri`, unpack with `--no-same-owner`, and run every Miri shard's `Miri` step with `CARGO_NET_OFFLINE: "true"`. Updated `scripts/ci/miri_build.py`'s module docstring to match.
@@ -68,7 +88,7 @@ semantics and the tests that pin it.
 - When a waiting operation finishes, is canceled, or expires, its descriptor's epoll interest is updated or removed before the continuation frame is handed out (preventing stale registrations across `dup` or descriptor reuse); `EBADF`/`ENOENT` on removal or modification and `EEXIST` on addition are handled cleanly, and descriptors rejected by `epoll_ctl` (such as `EPERM` on a regular file or `EBADF` on a bad descriptor) fall through to `due` so their own syscalls report the OS error.
 - Dropping `Positional` closes the `epoll` descriptor and frees in-flight operations without running continuations.
 
-**Tests.** `euhedral-io`: `uring::tests::idle_reaps_with_many_waiting_operations_examine_zero_entries`, `uring::tests::completing_canceling_or_expiring_one_operation_on_a_shared_fd_keeps_the_other_armed`, and `uring::tests::deadline_expiry_and_cancel_wake_only_affected_operations_and_clean_up_epoll` (all three fail on the previous `poll(2)` implementation), plus `uring::tests::peer_close_hup_rdhup_and_error_wake_waiting_operations_and_clean_up_epoll`, `uring::tests::fd_reuse_regular_file_eperm_and_bad_fd_settle_cleanly`, `positional::tests::min_heap_maintains_order_and_positions_across_push_pop_and_remove`, and `positional::tests::epoll_sets_cloexec_and_closes_on_drop`.
+**Tests.** `euhedral-io`: `uring::tests::idle_reaps_with_many_waiting_operations_examine_zero_entries`, `uring::tests::completing_canceling_or_expiring_one_operation_on_a_shared_fd_keeps_the_other_armed`, and `uring::tests::deadline_expiry_and_cancel_wake_only_affected_operations_and_clean_up_epoll` (all three fail on the previous `poll(2)` implementation), plus `uring::tests::peer_close_hup_rdhup_and_error_wake_waiting_operations_and_clean_up_epoll`, `uring::tests::fd_reuse_regular_file_eperm_and_bad_fd_settle_cleanly`, `uring::tests::trailing_ready_recv_completes_before_multi_piece_sends_exhausting_attempt_budget`, `positional::tests::min_heap_maintains_order_and_positions_across_push_pop_and_remove`, `positional::tests::epoll_sets_cloexec_and_closes_on_drop`, `positional::tests::drain_non_epollable_and_sync_after_completion_do_not_leak_epoll_registration`, and `positional::tests::stale_buffered_event_with_mismatched_generation_is_skipped`.
 
 ## Document the retirement device-error contract and add an isolated CUDA fault test (`euhedral-gpu`) (2026-11-30)
 
@@ -158,7 +178,7 @@ semantics and the tests that pin it.
 - 8 workers run the same quanta; the allocations of the whole run are bounded by what the pools can ever be asked for: `BATCH` quanta in flight plus one lagging frame and run per worker, each at most what the first, cold quantum cost (measured by the test) plus 9 frames of 4 allocations each. No count of the interleaving is asserted.
 - Threaded waits fail fast on a worker panic or a generous shared deadline, and a drop guard stops the workers on unwind before `thread::scope` joins them.
 
-**Tests.** `quanta_run_by_8_workers_allocate_nothing_after_warm_up` (`euhedral-graph/tests/stage_graph_alloc_threads.rs`).
+**Tests.** `quanta_reuse_pools_single_threaded_and_across_8_workers` (`euhedral-graph/tests/stage_graph_alloc_threads.rs`).
 
 ## `AsyncIo` finishes reaped frames on drop and documents unbounded reaping (`euhedral-io`) (2026-11-29)
 

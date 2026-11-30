@@ -129,7 +129,7 @@ fn step(
     }
     for hand in hands {
         hand.completed
-            .store(hand.submitted.load(Ordering::Acquire), Ordering::Release);
+            .fetch_max(hand.submitted.load(Ordering::Acquire), Ordering::AcqRel);
     }
     false
 }
@@ -167,7 +167,7 @@ impl Drop for PanicFlagOnDrop<'_> {
 
 #[test]
 #[allow(clippy::disallowed_methods)] // The test's own threads run frames, as lattice workers do.
-fn quanta_run_by_8_workers_allocate_nothing_after_warm_up() {
+fn quanta_reuse_pools_single_threaded_and_across_8_workers() {
     let probe = ALLOCATIONS.load(Ordering::Relaxed);
     drop(black_box(Box::new(7u64)));
     assert!(

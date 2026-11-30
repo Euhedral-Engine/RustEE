@@ -747,7 +747,7 @@ enum Ends {
 /// **It pins the quantum:** a quantum retires only once its own stages are done *and* every clone
 /// of its `QuantumRef` has been dropped, so a later quantum that names it in an [`ExternalEdge`]
 /// can still use its results. Drop it at once when nothing will depend on the quantum (`let _ =
-/// graph.start(..)`); to keep quantum n's results for n+1, hold n's ref until n+1's
+/// graph.start(..)?;`); to keep quantum n's results for n+1, hold n's ref until n+1's
 /// [`StageGraph::start`] has taken its edge (the edge holds its own clone until its stage used it),
 /// and drop held refs on a kill or at the end of the stream, or that quantum never retires.
 ///

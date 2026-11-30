@@ -2020,6 +2020,10 @@ impl Engine for Positional {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
+
+    use crate::IoBuf;
+
     use super::*;
 
     /// Verifies `MinHeap` push, pop, arbitrary middle/tail removal, and position tracking.
@@ -2116,7 +2120,7 @@ mod tests {
         let reader_slot = state.slab.insert(Op {
             token: 1,
             kind: Kind::Recv { fd: reused_fd },
-            buf: Buf::Vec(crate::IoBuf::default()),
+            buf: Buf::Vec(IoBuf::default()),
             moved: 0,
             then: Then::Io(Box::new(|_| unreachable!())),
             limit: None,
@@ -2140,7 +2144,7 @@ mod tests {
 
         // Replace `reused_fd` with a regular file (`/dev/null` is non-epollable on Linux -> EPERM)
         // so `apply_interest` fails (`ENOENT` on MOD, then `EPERM` on ADD).
-        let dev_null = std::fs::File::open("/dev/null").unwrap();
+        let dev_null = File::open("/dev/null").unwrap();
         // SAFETY: both descriptors are valid and owned by this test; `sock_ours` continues owning `reused_fd`.
         let duped = unsafe { libc::dup2(dev_null.as_raw_fd(), reused_fd) };
         assert_eq!(duped, reused_fd);
@@ -2175,7 +2179,7 @@ mod tests {
         let slot = state.slab.insert(Op {
             token: 1,
             kind: Kind::Recv { fd },
-            buf: Buf::Vec(crate::IoBuf::default()),
+            buf: Buf::Vec(IoBuf::default()),
             moved: 0,
             then: Then::Io(Box::new(|_| unreachable!())),
             limit: None,

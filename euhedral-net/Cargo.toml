@@ -14,6 +14,8 @@ euhedral-data-structures = { path = "../euhedral-data-structures" }
 euhedral-io = { path = "../euhedral-io" }
 # `Completions`: the lattice's timer, for the back-off after a failed accept.
 euhedral-graph = { path = "../euhedral-graph" }
+# `mix_with_zero_check`, for per-station key-frame routing hashes.
+euhedral-hashing = { path = "../euhedral-hashing" }
 
 [dev-dependencies]
 # The loopback tests start a lattice on the CPUs this process may use.

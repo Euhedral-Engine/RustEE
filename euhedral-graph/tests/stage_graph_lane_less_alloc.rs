@@ -160,13 +160,14 @@ fn build_graph() -> Harness {
             retry_backstop: DEFAULT_RETRY_BACKSTOP,
         },
         move |quantum, outcome| {
+            let expected = counted.fetch_add(1, Ordering::Relaxed) as u64;
+            assert_eq!(quantum, expected, "unexpected retired quantum");
             let as_expected = match quantum % 3 {
                 0 => outcome == QuantumOutcome::Completed,
                 1 => outcome == QuantumOutcome::Killed,
                 _ => matches!(outcome, QuantumOutcome::Failed { .. }),
             };
             assert!(as_expected, "quantum {quantum}: {outcome:?}");
-            counted.fetch_add(1, Ordering::Relaxed);
         },
     )
     .expect("a valid graph");
