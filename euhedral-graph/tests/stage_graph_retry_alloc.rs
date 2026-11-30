@@ -1,8 +1,10 @@
 //! A stage that answers `StageError::Retry` allocates nothing when it runs again, after warm-up: its wake-up is pooled
-//! with its quantum's run, as the frames are. `RetryCounts` stay exact. This binary counts every allocation of the
-//! process, so it holds one test and runs alone.
+//! with its quantum's run, as the frames are. `RetryCounts` stay exact. This binary counts allocations only on threads
+//! that opt in via `CountGuard`, ignoring `libtest`'s harness thread and any unrelated threads; it still holds one test
+//! and runs alone.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -17,12 +19,37 @@ use euhedral_graph::{
 
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 
+thread_local! {
+    static COUNT_THIS_THREAD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Enables allocation counting on the current thread until dropped.
+struct CountGuard {
+    previous: bool,
+}
+
+impl CountGuard {
+    fn enable() -> Self {
+        let previous = COUNT_THIS_THREAD.with(|flag| flag.replace(true));
+        Self { previous }
+    }
+}
+
+impl Drop for CountGuard {
+    fn drop(&mut self) {
+        let _ = COUNT_THIS_THREAD.try_with(|flag| flag.set(self.previous));
+    }
+}
+
 struct Counting;
 
-// SAFETY: every call is forwarded unchanged to the system allocator; the counter is an atomic.
+// SAFETY: every call is forwarded unchanged to the system allocator; `COUNT_THIS_THREAD` uses
+// `const` static TLS and `try_with` so it never allocates or panics during thread teardown.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        if COUNT_THIS_THREAD.try_with(Cell::get).unwrap_or(false) {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        }
         // SAFETY: the caller's contract, forwarded.
         unsafe { System.alloc(layout) }
     }
@@ -33,7 +60,9 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        if COUNT_THIS_THREAD.try_with(Cell::get).unwrap_or(false) {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        }
         // SAFETY: the caller's contract, forwarded.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -233,7 +262,8 @@ fn retries_allocate_nothing(progress: bool) {
 
 #[test]
 fn a_retried_stage_allocates_nothing_when_it_runs_again() {
-    // The counter sees allocations at all.
+    let _count = CountGuard::enable();
+    // The counter sees allocations on a counted thread.
     let probe = ALLOCATIONS.load(Ordering::Relaxed);
     drop(std::hint::black_box(Box::new(7u64)));
     assert!(
