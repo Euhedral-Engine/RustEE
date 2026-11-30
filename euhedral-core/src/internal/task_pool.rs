@@ -304,6 +304,26 @@ mod tests {
         }
     }
 
+    #[allow(clippy::disallowed_methods, reason = "test hang guard")]
+    fn claim_when_all_parked<'a>(
+        shared: &'a Shared,
+        what: &str,
+    ) -> ClaimGuard<'a, Consumer<Task, Single>> {
+        let deadline = Instant::now() + HANG_GUARD;
+        loop {
+            if shared
+                .workers
+                .iter()
+                .all(|slot| slot.parked.load(Ordering::Acquire))
+                && let Some(guard) = shared.jobs_consumer.try_claim()
+            {
+                return guard;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::yield_now();
+        }
+    }
+
     #[test]
     fn runs_tasks_on_its_named_threads() {
         let pool = TaskPool::new("pool-test", 2);
@@ -557,22 +577,16 @@ mod tests {
     #[test]
     fn contended_consumer_claim_never_strands_submitted_tasks() {
         let pool = TaskPool::new("pool-contended", 2);
-        wait_until("both workers parked initially", || {
-            pool.shared
-                .workers
-                .iter()
-                .all(|slot| slot.parked.load(Ordering::Acquire))
-        });
 
         // Part 1: holder clears `needs_poll`, observes an empty queue, and pauses before
         // `release_seq_cst()` while a submitter offers a task and wakes a peer. The peer hits a
-        // contended `try_claim()`, sets `needs_poll = true`, and re-parks; releasing the claim
-        // leaves `needs_poll == true` so the holder re-polls instead of parking and stranding it.
-        let mut held = pool
-            .shared
-            .jobs_consumer
-            .try_claim()
-            .expect("jobs_consumer is free while workers are parked");
+        // contended `try_claim()`, sets `needs_poll = true`, and either wins its pre-park retry
+        // after release or parks leaving `needs_poll == true` for the holder's post-release
+        // re-check; in either interleaving the task runs instead of being stranded.
+        let mut held = claim_when_all_parked(
+            &pool.shared,
+            "both workers parked and jobs_consumer free initially",
+        );
         pool.shared.needs_poll.swap(false, Ordering::SeqCst);
         assert!(held.poll().is_none());
 
@@ -593,35 +607,21 @@ mod tests {
         );
 
         held.release_seq_cst();
-        assert!(
-            pool.shared.needs_poll.load(Ordering::SeqCst),
-            "Dekker re-check must observe needs_poll == true after release_seq_cst"
-        );
-        let guard = pool
-            .shared
-            .jobs_consumer
-            .try_claim()
-            .expect("jobs_consumer is free after release");
-        let PollOutcome::Task(t1) = poll_claimed(&pool.shared, guard) else {
-            panic!("re-poll must retrieve the task submitted under contention");
-        };
-        t1();
+        if pool.shared.needs_poll.load(Ordering::SeqCst)
+            && let Some(guard) = pool.shared.jobs_consumer.try_claim()
+            && let PollOutcome::Task(t1) = poll_claimed(&pool.shared, guard)
+        {
+            t1();
+        }
         assert_eq!(t1_rx.recv_timeout(HANG_GUARD).unwrap(), 1);
 
         // Part 2: two tasks are submitted while `jobs_consumer` is held and both woken workers
         // contend and re-park. When `poll_claimed` takes the first task, it sets `needs_poll` and
         // chain-wakes a parked pool worker, which drains and runs the second task without delay.
-        wait_until("both workers parked before chain-wake test", || {
-            pool.shared
-                .workers
-                .iter()
-                .all(|slot| slot.parked.load(Ordering::Acquire))
-        });
-        let held = pool
-            .shared
-            .jobs_consumer
-            .try_claim()
-            .expect("jobs_consumer is free");
+        let held = claim_when_all_parked(
+            &pool.shared,
+            "both workers parked and jobs_consumer free before chain-wake test",
+        );
         let (first_tx, first_rx) = mpsc::channel();
         let (second_tx, second_rx) = mpsc::channel();
         assert!(
