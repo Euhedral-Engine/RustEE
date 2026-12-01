@@ -1468,7 +1468,7 @@ impl Engine {
                 // Pieces of at most the write piece: a write that extends a file is synchronous on
                 // NTFS (the call returns when the data is written), so its size is the worker's
                 // wait.
-                let rest = &op.buf.bytes()[moved..op.buf.filled()];
+                let rest = &op.buf.write_bytes()[moved..];
                 let len = self.piece(rest.len().min(self.write_piece));
                 let buf = rest.as_ptr();
                 if let Route::Ring(ring) = &op.route {
@@ -1487,7 +1487,7 @@ impl Engine {
             }
             Kind::Send { sock, piece } => {
                 let sock = *sock;
-                let bytes = &op.buf.bytes()[moved..op.buf.filled()];
+                let bytes = &op.buf.write_bytes()[moved..];
                 let len = self.piece(bytes.len().min(*piece));
                 let buf = bytes.as_ptr();
                 reset(ov, 0);
@@ -1503,7 +1503,7 @@ impl Engine {
             }
             Kind::SendTo { sock } => {
                 let sock = *sock;
-                let bytes = &op.buf.bytes()[..op.buf.filled()];
+                let bytes = op.buf.write_bytes();
                 let len = self.piece(bytes.len());
                 let buf = bytes.as_ptr();
                 let to: *const SockAddr = op.addr.as_deref().expect("a datagram's address");
@@ -1593,7 +1593,7 @@ impl Engine {
         );
         let total = match op.kind {
             Kind::Read { .. } => op.buf.len(),
-            _ => op.buf.filled(),
+            _ => op.buf.write_len(),
         };
         // A read at the end of the data is a read of no bytes.
         let result = match (&op.kind, result) {
@@ -1631,7 +1631,7 @@ impl Engine {
                 }
             }
             (Kind::Write { .. }, Ok(0)) => Err(io::Error::from(io::ErrorKind::WriteZero)),
-            (Kind::Send { .. }, Ok(0)) if op.buf.filled() > 0 => {
+            (Kind::Send { .. }, Ok(0)) if op.buf.write_len() > 0 => {
                 Err(io::Error::from(io::ErrorKind::WriteZero))
             }
             (_, other) => other,
@@ -1901,9 +1901,16 @@ fn reset(ov: *mut Overlapped, offset: u64) {
 /// The continuation's frame for an ended operation.
 fn conclude(op: Op, result: io::Result<usize>) -> FrameBox {
     let Op {
-        kind, buf, then, ..
+        kind,
+        mut buf,
+        moved,
+        then,
+        ..
     } = op;
     let fills = matches!(kind, Kind::Read { .. } | Kind::Recv { .. });
+    if matches!(kind, Kind::Write { .. }) {
+        buf.set_owned_filled(moved);
+    }
     conclude_io(buf, then, fills, result)
 }
 

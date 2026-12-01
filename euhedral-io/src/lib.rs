@@ -15,8 +15,8 @@
 //! engine (macOS yet), the crate is empty.
 //!
 //! Unsafe code lives here and in the engines, nowhere else in the crate: the handle conversions, and
-//! the [`IoMemory`] contract that lets an operation read into memory the caller owns (`// SAFETY:` on
-//! every block).
+//! the [`IoMemory`] contract that lets an operation read into or write from memory the caller owns
+//! (`// SAFETY:` on every block).
 #![allow(unsafe_code)]
 #![cfg_attr(
     test,
@@ -328,16 +328,16 @@ impl fmt::Display for LimitPassed {
 
 impl std::error::Error for LimitPassed {}
 
-/// Memory the caller owns, that [`AsyncIo::read_into`] reads into: a pinned host arena, a mapped
-/// region, or any block the kernel may fill. The operation owns the value until it ends, and its
-/// continuation gets it back in an [`IoDoneOwned`].
+/// Memory the caller owns, that [`AsyncIo::read_into`] reads into or [`AsyncIo::write_from`] writes
+/// from: a pinned host arena, a mapped region, or any block the kernel may fill or read from. The
+/// operation owns the value until it ends, and its continuation gets it back in an [`IoDoneOwned`].
 ///
 /// # Safety
 ///
-/// The engine hands the region to the kernel, which writes it while the operation runs, at times
-/// the program cannot observe. So the implementor promises, for the whole time from the call of
-/// [`as_mut_ptr`](Self::as_mut_ptr) until the value is dropped or handed back in
-/// [`IoDoneOwned::buf`]:
+/// The engine hands the region to the kernel, which writes it (for `read_into`) or reads it (for
+/// `write_from`) while the operation runs, at times the program cannot observe. So the implementor
+/// promises, for the whole time from the call of [`as_mut_ptr`](Self::as_mut_ptr) until the value
+/// is dropped or handed back in [`IoDoneOwned::buf`]:
 ///
 /// - the pointer addresses [`len`](Self::len) bytes that are allocated, **initialized**, valid for
 ///   reads and writes, and not freed, remapped or reused;
@@ -352,8 +352,8 @@ impl std::error::Error for LimitPassed {}
 ///   itself touches it only through the pointer;
 /// - `len` returns the same value on every call.
 ///
-/// The engine calls `as_mut_ptr` and `len` once, when the read is submitted, and promises that the
-/// value is dropped or returned only after the kernel can no longer touch the region. When it
+/// The engine calls `as_mut_ptr` and `len` once, when the operation is submitted, and promises that
+/// the value is dropped or returned only after the kernel can no longer touch the region. When it
 /// cannot tell (a ring that broke), it **leaks** the value instead: the value is never dropped, the
 /// continuation still runs, and its [`IoDoneOwned::buf`] is `None`.
 pub unsafe trait IoMemory: Send + 'static {
@@ -363,7 +363,7 @@ pub unsafe trait IoMemory: Send + 'static {
     /// The region's length in bytes.
     fn len(&self) -> usize;
 
-    /// Whether the region has no bytes (a read into one is refused).
+    /// Whether the region has no bytes (a read into or write from an empty region is refused).
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -381,17 +381,21 @@ unsafe impl IoMemory for Vec<u8> {
     }
 }
 
-/// A finished read into caller-owned memory: the memory back, and the bytes moved or the error.
+/// A finished operation on caller-owned memory ([`AsyncIo::read_into`] or [`AsyncIo::write_from`]):
+/// the memory back, and the bytes moved or the error.
 #[derive(Debug)]
 pub struct IoDoneOwned<B> {
-    /// The memory, whether the read succeeded or failed. `None` only when the engine could not tell
-    /// that the kernel was done with it (a ring that broke) and leaked it instead: it is never
+    /// The memory, whether the operation succeeded or failed. `None` only when the engine could not
+    /// tell that the kernel was done with it (a ring that broke) and leaked it instead: it is never
     /// dropped, and `result` is then the ring's failure.
     pub buf: Option<B>,
     pub result: io::Result<usize>,
-    /// How many bytes at the start of the region arrived: `n` for `Ok(n)`. After an error it is
-    /// the bytes that arrived before it, which is non-zero only for a Windows read that failed with
-    /// a warning status (`ERROR_MORE_DATA` of a message-mode pipe) and moved bytes anyway.
+    /// How many bytes at the start of the region moved: `n` for `Ok(n)` (bytes read for
+    /// [`AsyncIo::read_into`], or total bytes written for [`AsyncIo::write_from`]). After an error,
+    /// for a write it holds the total bytes written before the failure (for example, before a
+    /// `WriteZero` or an error on a later piece); for a read it is non-zero only for a Windows read
+    /// that failed with a warning status (`ERROR_MORE_DATA` of a message-mode pipe) and moved bytes
+    /// anyway.
     pub filled: usize,
 }
 
@@ -675,8 +679,9 @@ pub(crate) enum Then {
     Unit(Continuation<io::Result<()>>),
     /// File length: the size in bytes of an open file.
     Len(Continuation<io::Result<u64>>),
-    /// A read into caller-owned memory: holds the [`IoMemory`] value and continuation so
-    /// completion returns the memory and refusal hands both back uncalled.
+    /// An operation on caller-owned memory (`read_into` or `write_from`): holds the [`IoMemory`]
+    /// value and continuation so completion returns the memory and refusal hands both back
+    /// uncalled.
     Owned(Box<dyn OwnedEnd>),
     /// Internal tests that pass simulated raw handle numbers without wrapping them in OS owned
     /// handles (which would close fake descriptors on drop).
@@ -690,7 +695,7 @@ impl Then {
     }
 }
 
-/// What ends a read into caller-owned memory: holds the [`IoMemory`] value and continuation so
+/// What ends an operation on caller-owned memory: holds the [`IoMemory`] value and continuation so
 /// completion calls the continuation with the memory back, and refusal hands both back uncalled.
 pub(crate) trait OwnedEnd: Send {
     fn conclude(
@@ -717,7 +722,7 @@ impl<B: Send + 'static> OwnedEnd for OwnedParts<B> {
     ) -> FrameBox {
         let Self { buf, then } = *self;
         let buf = if leaked {
-            // The kernel may still write the region: the value that owns it is never dropped.
+            // The kernel may still touch the region: the value that owns it is never dropped.
             forget(buf);
             None
         } else {
@@ -814,26 +819,45 @@ impl Buf {
         }
     }
 
-    pub(crate) fn bytes(&self) -> &[u8] {
+    /// Records the bytes moved for caller-owned memory without altering an [`IoBuf`]'s
+    /// caller-supplied `filled` count.
+    pub(crate) fn set_owned_filled(&mut self, filled: usize) {
+        if let Self::Region(region) = self {
+            region.filled = filled;
+        }
+    }
+
+    /// The bytes to write or send: `bytes[..filled]` for an [`IoBuf`], or the entire region for
+    /// caller-owned memory.
+    pub(crate) fn write_bytes(&self) -> &[u8] {
         match self {
-            Self::Vec(buf) => &buf.bytes,
+            Self::Vec(buf) => &buf.bytes[..buf.filled],
             // SAFETY: the `IoMemory` contract: `len` initialized bytes, exclusively the operation's,
             // alive while the operation's continuation holds the value.
             Self::Region(region) => unsafe { std::slice::from_raw_parts(region.ptr, region.len) },
         }
     }
 
+    /// The total bytes a write or send will move: `filled` for an [`IoBuf`], or `len` for
+    /// caller-owned memory.
+    pub(crate) fn write_len(&self) -> usize {
+        match self {
+            Self::Vec(buf) => buf.filled,
+            Self::Region(region) => region.len,
+        }
+    }
+
     pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
         match self {
             Self::Vec(buf) => &mut buf.bytes,
-            // SAFETY: as in `bytes`; `&mut self` makes the view unique.
+            // SAFETY: as in `write_bytes`; `&mut self` makes the view unique.
             Self::Region(region) => unsafe {
                 std::slice::from_raw_parts_mut(region.ptr, region.len)
             },
         }
     }
 
-    /// The kernel may still write the memory, so it must never be freed or returned: a buffer is
+    /// The kernel may still touch the memory, so it must never be freed or returned: a buffer is
     /// leaked and the operation ends with an empty one; caller-owned memory is marked, and its
     /// continuation is told to leak the value it holds.
     #[cfg_attr(
@@ -1452,12 +1476,12 @@ fn refused_owned<B: Send + 'static>(
     let SubmitRefused { error, buf, then } = refused;
     drop(buf);
     let Then::Owned(owned) = then else {
-        unreachable!("a read_into submission always carries Then::Owned")
+        unreachable!("an owned-memory submission always carries Then::Owned")
     };
     let OwnedParts { buf, then } = *owned
         .into_any()
         .downcast::<OwnedParts<B>>()
-        .unwrap_or_else(|_| unreachable!("a read_into submission always boxes OwnedParts<B>"));
+        .unwrap_or_else(|_| unreachable!("an owned-memory submission always boxes OwnedParts<B>"));
     Refused { error, then, buf }
 }
 
@@ -1841,6 +1865,60 @@ impl AsyncIo {
         let file = raw_file(file);
         self.submit(Request::Write { file, offset }, buf.into(), Then::Io(then))
             .map_err(refused_io)
+    }
+
+    /// Writes all `buf.len()` bytes from memory the caller owns at `offset` of `file`, straight
+    /// from the region `buf` addresses (a pinned host arena or mapped region, say), with no copy.
+    /// `buf` belongs to the operation until it ends and comes back in the [`IoDoneOwned`] that
+    /// `then` receives, whether the write succeeded or failed.
+    ///
+    /// The result is as [`write`](Self::write)'s: `Ok(n)` with `n == buf.len()` once every byte
+    /// moved, or an error (`WriteZero` if the kernel wrote nothing). [`IoDoneOwned::filled`] holds
+    /// the total bytes written (`n` on success, or the bytes written before the failure on error).
+    /// On the positional engine and on Windows the region is written in pieces of at most
+    /// [`AsyncIoOptions::write_piece`]; io_uring does not cut writes below [`MAX_PIECE`]. A
+    /// submission that returns `Err` started nothing: `buf` and `then` are returned intact in
+    /// [`Refused`] without running, and an empty region or an `offset + buf.len()` that overflows
+    /// `u64` is refused with `InvalidInput`. `then` runs once the write was submitted, unless the
+    /// `AsyncIo` is dropped with the write in flight (it never runs then). If the engine can no
+    /// longer tell whether the kernel still reads the region (a ring that broke), it leaks `buf`:
+    /// `then` runs with `buf` `None` and the ring's failure as the result (see [`IoMemory`]).
+    pub fn write_from<B: IoMemory>(
+        &self,
+        file: RawFile,
+        offset: u64,
+        mut buf: B,
+        then: Continuation<IoDoneOwned<B>>,
+    ) -> Result<(), Refused<Continuation<IoDoneOwned<B>>, B>> {
+        let len = buf.len();
+        if len == 0 {
+            return Err(Refused {
+                error: invalid("a write from an empty region"),
+                then,
+                buf,
+            });
+        }
+        if u64::try_from(len)
+            .ok()
+            .and_then(|n| offset.checked_add(n))
+            .is_none()
+        {
+            return Err(Refused {
+                error: io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("write offset {offset} + length {len} overflows u64"),
+                ),
+                then,
+                buf,
+            });
+        }
+        let region = Region::of(&mut buf);
+        let file = raw_file(file);
+        // `OwnedParts` keeps `buf` alive and in place until the operation ends, and unpacks both
+        // `buf` and `then` back out if the engine refuses the submission.
+        let then = Then::owned(buf, then);
+        self.submit(Request::Write { file, offset }, Buf::Region(region), then)
+            .map_err(refused_owned::<B>)
     }
 
     /// Sends `buf.bytes[..buf.filled]` on a connected socket.
@@ -3254,6 +3332,20 @@ mod tests {
             assert_eq!(io.pending(), 0);
             drop(refused);
 
+            // `write_from`
+            let (mem, mem_dropped) = OwnedMemory::new(202, vec![9; 16]);
+            let (then, then_dropped) = tracked_owned_then(40);
+            let refused = io.write_from(dummy_file(), 0, mem, then).unwrap_err();
+            assert!(!mem_dropped.load(Ordering::Acquire));
+            assert!(!then_dropped.load(Ordering::Acquire));
+            assert_eq!(refused.buf.tag, 202);
+            assert_eq!(refused.buf.bytes, vec![9; 16]);
+            assert_eq!(io.pending(), 0);
+            assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+            drop(refused);
+            assert!(mem_dropped.load(Ordering::Acquire));
+            assert!(then_dropped.load(Ordering::Acquire));
+
             // `send`, `send_with`, `recv`, `recv_with`, `send_to`
             let (then, dropped) = tracked_io_then(5);
             let refused = io
@@ -3472,6 +3564,35 @@ mod tests {
             assert_eq!(refused.buf.bytes, vec![1, 2, 3]);
             assert_eq!(refused.buf.filled, filled);
             drop(refused);
+        }
+
+        // Empty region and overflowing `offset + len` on `write_from`.
+        let (mem, mem_dropped) = OwnedMemory::new(340, Vec::new());
+        let (then, then_dropped) = tracked_owned_then(340);
+        let refused = io.write_from(dummy_file(), 0, mem, then).unwrap_err();
+        assert!(!mem_dropped.load(Ordering::Acquire));
+        assert!(!then_dropped.load(Ordering::Acquire));
+        assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(refused.buf.tag, 340);
+        drop(refused);
+        assert!(mem_dropped.load(Ordering::Acquire));
+        assert!(then_dropped.load(Ordering::Acquire));
+
+        for (offset, len) in [(u64::MAX - 10, 32usize), (u64::MAX, 1usize)] {
+            let (mem, mem_dropped) = OwnedMemory::new(341, vec![0x5A; len]);
+            let (then, then_dropped) = tracked_owned_then(341);
+            let refused = io.write_from(dummy_file(), offset, mem, then).unwrap_err();
+            assert!(!mem_dropped.load(Ordering::Acquire));
+            assert!(!then_dropped.load(Ordering::Acquire));
+            assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+            let msg = refused.error.to_string();
+            assert!(msg.contains(&offset.to_string()), "{msg}");
+            assert!(msg.contains(&len.to_string()), "{msg}");
+            assert_eq!(refused.buf.tag, 341);
+            assert_eq!(refused.buf.bytes, vec![0x5A; len]);
+            drop(refused);
+            assert!(mem_dropped.load(Ordering::Acquire));
+            assert!(then_dropped.load(Ordering::Acquire));
         }
 
         // Over-filled `send`, `send_with`, `send_to`.

@@ -77,6 +77,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2026-12-01 | io | `api` | Additive | Add `AsyncIo::write_from<B: IoMemory>` for zero-copy file writes from caller-owned memory across all engines | [Entry](docs/changelog/2026-12.md#direct-file-writes-from-caller-owned-memory-via-asynciowrite_from-euhedral-io-2026-12-01) |
 | 2026-12-01 | build, benchmarks, docs | `perf` | None | Enable fat LTO and codegen-units=1 in Cargo/Bazel release profiles, add target-CPU Bazel configs, and document PGO/BOLT | [Entry](docs/changelog/2026-12.md#fat-lto-single-codegen-unit-bazel-target-cpu-release-configs-and-pgobolt-workflow-docs-build-euhedral-benchmarks-2026-12-01) |
 
 ## 2026-11

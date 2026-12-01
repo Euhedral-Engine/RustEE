@@ -32,7 +32,7 @@ channels, `Condvar`, blocking `std::fs` or `std::net` calls.
 
 ## `AsyncIo`
 
-`AsyncIo` does file and socket I/O that holds no worker: `read`, `write`, `send`, `recv`, `accept`,
+`AsyncIo` does file and socket I/O that holds no worker: `read`, `read_into`, `write`, `write_from`, `send`, `recv`, `accept`,
 `open_path` (and `open_file` with raw flags on Linux), `rename`, `file_len`, `send_to` and `connect` each
 return at once, and the operation's `IoDone` (its buffer back, and the bytes moved or the error)
 reaches the `IoThen` continuation, which builds the frame the source emits. If a submission is refused
@@ -96,19 +96,24 @@ frame that was already reaped and not yet handed out (held or ready) finishes th
 order (panics in a finalizer or its payload drop are contained so remaining frames still finish and unwinding drops do
 not abort), while unreaped operations still in flight in the engine run no continuation.
 
-**Reads into memory you own.** `read_into(file, offset, buf, then)` reads straight into a region the
-caller owns, such as a pinned host arena, so the bytes land in place with no copy. `buf` is any
-`IoMemory`: an `unsafe` trait whose implementor promises that the region is initialized, stays put
-when the value moves (and the move claims no unique ownership of it, which excludes `Box<[u8]>`), and
-is exclusively the operation's from submission until `then` gets the value back in an
-`IoDoneOwned { buf, result, filled }` (`Vec<u8>` implements it). The result is a `read`'s: `Ok(n)` with
-`n` the region's length or less where the file ended, `UnexpectedEof` for a read that finds no bytes,
-and `filled` is the bytes that arrived (`n`; after a Windows warning status, the bytes moved anyway).
-The memory comes back whether the read succeeded or failed, and `then` always runs once submitted (on a
-refused submission, nothing starts and both `buf` and `then` come back uncalled in `Refused`). The one case where
-`buf` is `None` is a ring that broke while the kernel may still have been writing the region: the value
-is leaked (never dropped) and `result` is the ring's failure. The region is cut into pieces
-internally, each landing at its own offset. `read` stays as it was, for a `Vec`-backed `IoBuf`.
+**Reads and writes with memory you own.** `read_into(file, offset, buf, then)` reads straight into, and
+`write_from(file, offset, buf, then)` writes straight from, a region the caller owns, such as a pinned host
+arena or mapped region, so the bytes move in place with no copy. `buf` is any `IoMemory`: an `unsafe` trait
+whose implementor promises that the region is initialized, stays put when the value moves (and the move claims
+no unique ownership of it, which excludes `Box<[u8]>`), and is exclusively the operation's from submission
+until `then` gets the value back in an `IoDoneOwned { buf, result, filled }` (`Vec<u8>` implements it).
+For `read_into`, the result is a `read`'s: `Ok(n)` with `n` the region's length or less where the file ended,
+`UnexpectedEof` for a read that finds no bytes, and `filled` is the bytes that arrived (`n`; after a Windows
+warning status, the bytes moved anyway). For `write_from`, the result is a `write`'s: `Ok(n)` with `n == buf.len()`
+once every byte moved, or an error (`WriteZero` if the kernel wrote nothing), and `filled` is the total bytes
+written (`n` on success, or the bytes written before the failure on error). The memory comes back whether the
+operation succeeded or failed, and `then` always runs once submitted (on a refused submission, nothing starts
+and both `buf` and `then` come back uncalled in `Refused`; an empty region is refused). The one case where
+`buf` is `None` is a ring that broke while the kernel may still have been touching the region: the value is
+leaked (never dropped) and `result` is the ring's failure. Regions are cut into pieces internally according to
+the engine's piece settings (`read_piece` / `ReadOptions::piece` for reads; `write_piece` for writes on the
+positional engine and on Windows; io_uring does not cut writes below `MAX_PIECE`), each piece operating at its
+own offset. `read` and `write` stay as they were, for a `Vec`-backed `IoBuf`.
 
 - **Linux and Android:** io_uring (or the positional fallback, below), with one ring per submitting thread. An operation belongs to the
   thread that submitted it, and lattice workers live as long as the lattice.
@@ -189,7 +194,8 @@ assert_eq!(io.backend(), IoBackend::Iocp);
 - **What it costs.** There is no kernel queue: the calls run on the worker that reaps, one reap at a time, so a
   file operation holds a worker for the length of its piece, and path calls (`open_path`, `rename`) for as long
   as the file system takes. It is a correct fallback, not a fast one.
-- **Everything the io_uring engine offers is offered:** reads (into a `Vec` or caller memory), writes, sends,
+- **Everything the io_uring engine offers is offered:** reads (into a `Vec` or caller memory), writes (from a
+  `Vec` or caller memory), sends,
   receives, accept, connect, datagrams, `open_path`, `open_file`, `rename`, `file_len`, and `send_with`, `recv_with`,
   `accept_with`, `connect_with` with limits and `cancel`. A limit or cancel is looked at before every step, so it ends
   an operation that waits for a socket and one between two pieces. A connect makes a blocking socket non-blocking for its

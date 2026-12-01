@@ -1099,7 +1099,7 @@ impl Op {
                 }
             }
             Kind::Write { fd, offset } => {
-                let rest = &self.buf.bytes()[self.moved..self.buf.filled()];
+                let rest = &self.buf.write_bytes()[self.moved..];
                 let mut len = rest.len().min(piece);
                 let ptr = rest.as_ptr().cast();
                 let n = if self.stream {
@@ -1132,7 +1132,7 @@ impl Op {
                     Ok(0) => Step::Done(Err(io::Error::from(io::ErrorKind::WriteZero))),
                     Ok(n) => {
                         self.moved += n;
-                        if self.moved < self.buf.filled() {
+                        if self.moved < self.buf.write_len() {
                             Step::Again
                         } else {
                             Step::Done(Ok(self.moved))
@@ -1141,7 +1141,7 @@ impl Op {
                 }
             }
             Kind::Send { fd, piece: whole } => {
-                let rest = &self.buf.bytes()[self.moved..self.buf.filled()];
+                let rest = &self.buf.write_bytes()[self.moved..];
                 if rest.is_empty() {
                     return Step::Done(Ok(self.moved));
                 }
@@ -1161,7 +1161,7 @@ impl Op {
                     Ok(0) => Step::Done(Err(io::Error::from(io::ErrorKind::WriteZero))),
                     Ok(n) => {
                         self.moved += n;
-                        if self.moved < self.buf.filled() {
+                        if self.moved < self.buf.write_len() {
                             Step::Again
                         } else {
                             Step::Done(Ok(self.moved))
@@ -1211,7 +1211,7 @@ impl Op {
                 )
             }
             Kind::SendTo { fd, addr, len } => {
-                let bytes = &self.buf.bytes()[..self.buf.filled()];
+                let bytes = self.buf.write_bytes();
                 // SAFETY: `bytes` is a live, readable region; `addr` holds `len` bytes of address.
                 let n = unsafe {
                     libc::sendto(
@@ -1539,9 +1539,7 @@ impl Positional {
                     state.remove_deadline(slot);
                     let mut op = state.slab.remove(slot);
                     op.release();
-                    let fills = matches!(op.kind, Kind::Read { .. } | Kind::Recv { .. });
-                    let Op { buf, then, .. } = op;
-                    return offer(conclude_io(buf, then, fills, result));
+                    return offer(conclude(op, result));
                 }
                 Step::Again if turn < turns && !state.slab.get(slot).stream => continue,
                 Step::Again | Step::Idle => {
@@ -1613,9 +1611,7 @@ impl Positional {
                     state.remove_deadline(slot);
                     let mut op = state.slab.remove(slot);
                     op.release();
-                    let fills = matches!(op.kind, Kind::Read { .. } | Kind::Recv { .. });
-                    let Op { buf, then, .. } = op;
-                    return if offer(conclude_io(buf, then, fills, result)) {
+                    return if offer(conclude(op, result)) {
                         WaitStep::Progressed
                     } else {
                         WaitStep::Stop
@@ -1643,6 +1639,22 @@ impl Positional {
             }
         }
     }
+}
+
+/// The continuation's frame for an ended operation.
+fn conclude(op: Op, result: io::Result<usize>) -> FrameBox {
+    let Op {
+        kind,
+        mut buf,
+        moved,
+        then,
+        ..
+    } = op;
+    let fills = matches!(kind, Kind::Read { .. } | Kind::Recv { .. });
+    if matches!(kind, Kind::Write { .. }) {
+        buf.set_owned_filled(moved);
+    }
+    conclude_io(buf, then, fills, result)
 }
 
 impl Engine for Positional {
@@ -1997,5 +2009,163 @@ mod tests {
         assert_eq!(state.take_buffered_ready(), Some((slot, 1, Dir::Read)));
         assert_eq!(state.epoll.events_cursor, 2);
         assert_eq!(state.peek_buffered_ready(), None);
+    }
+
+    /// `Positional` writes `Buf::Region` in pieces of `write_piece` via `pwrite`, preserves
+    /// offsets, and reports `filled == len` with the memory intact.
+    #[test]
+    fn write_from_region_moves_multiple_write_pieces_and_returns_memory() {
+        use std::sync::{Arc, Mutex};
+
+        use euhedral_core::frames::RunnableFrame;
+
+        use crate::{IoDoneOwned, Region};
+
+        let dir = crate::test_scratch::test_scratch_dir(|| {
+            std::env::current_exe()
+                .expect("the test binary's path")
+                .parent()
+                .and_then(std::path::Path::parent)
+                .expect("a target directory")
+                .join("euhedral-graph-scratch")
+        });
+        let path = dir.join(format!(
+            "pos-write-from-pieces-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&path, [0xAAu8; 32]).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+
+        let engine = Positional::new(&AsyncIoOptions {
+            write_piece: 1024,
+            ..AsyncIoOptions::default()
+        })
+        .unwrap();
+        let payload: Vec<u8> = (0..3500usize).map(|i| (i * 13 + 7) as u8).collect();
+        let mut memory = payload.clone();
+        let region = Region::of(&mut memory);
+        let seen: Arc<Mutex<Option<IoDoneOwned<Vec<u8>>>>> = Arc::default();
+        let landing = seen.clone();
+        let then = Then::owned(
+            memory,
+            Box::new(move |done| {
+                *landing.lock().unwrap() = Some(done);
+                RunnableFrame::new(1, Arc::new(|| {})).into_box()
+            }),
+        );
+        let taken = Cell::new(false);
+        engine
+            .submit(
+                Request::Write {
+                    file: file.as_raw_fd() as usize,
+                    offset: 32,
+                },
+                Buf::Region(region),
+                then,
+                None,
+                &taken,
+            )
+            .unwrap();
+        assert!(taken.get());
+
+        let mut frames = 0usize;
+        while frames == 0 {
+            engine.poll(&mut || true, &mut |_| {
+                frames += 1;
+                true
+            });
+        }
+        assert_eq!(frames, 1);
+        assert_eq!(
+            engine.attempts.load(Ordering::Relaxed),
+            4,
+            "3500 bytes in 1024-byte write_piece takes 4 pwrite attempts"
+        );
+        let done = seen.lock().unwrap().take().expect("continuation ran");
+        assert_eq!(done.result.unwrap(), payload.len());
+        assert_eq!(done.filled, payload.len());
+        assert_eq!(done.buf.unwrap(), payload);
+
+        drop(file);
+        let on_disk = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(&on_disk[..32], &[0xAAu8; 32]);
+        assert_eq!(&on_disk[32..], &payload[..]);
+    }
+
+    /// `Positional` falls back to stream `write` after `ESPIPE` on a pipe for `Buf::Region`.
+    #[test]
+    fn write_from_region_on_pipe_switches_to_stream_and_moves_all_bytes() {
+        use std::io::Read;
+        use std::sync::{Arc, Mutex};
+
+        use euhedral_core::frames::RunnableFrame;
+
+        use crate::{IoDoneOwned, Region};
+
+        let mut fds = [0; 2];
+        // SAFETY: `fds` is a valid 2-element array for `pipe2`.
+        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+        assert_eq!(rc, 0);
+        // SAFETY: `pipe2` returned two fresh owned descriptors.
+        let (read_end, write_end) =
+            unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+
+        let engine = Positional::new(&AsyncIoOptions {
+            write_piece: 512,
+            ..AsyncIoOptions::default()
+        })
+        .unwrap();
+        let payload: Vec<u8> = (0..1200usize).map(|i| (i * 5 + 3) as u8).collect();
+        let mut memory = payload.clone();
+        let region = Region::of(&mut memory);
+        let seen: Arc<Mutex<Option<IoDoneOwned<Vec<u8>>>>> = Arc::default();
+        let landing = seen.clone();
+        let then = Then::owned(
+            memory,
+            Box::new(move |done| {
+                *landing.lock().unwrap() = Some(done);
+                RunnableFrame::new(1, Arc::new(|| {})).into_box()
+            }),
+        );
+        engine
+            .submit(
+                Request::Write {
+                    file: write_end.as_raw_fd() as usize,
+                    offset: 999,
+                },
+                Buf::Region(region),
+                then,
+                None,
+                &Cell::new(false),
+            )
+            .unwrap();
+
+        let mut frames = 0usize;
+        for _ in 0..32 {
+            engine.poll(&mut || true, &mut |_| {
+                frames += 1;
+                true
+            });
+            if frames > 0 {
+                break;
+            }
+        }
+        assert_eq!(frames, 1);
+        let done = seen.lock().unwrap().take().expect("continuation ran");
+        assert_eq!(done.result.unwrap(), payload.len());
+        assert_eq!(done.filled, payload.len());
+        assert_eq!(done.buf.unwrap(), payload);
+
+        drop(write_end);
+        let mut reader = File::from(read_end);
+        let mut received = Vec::new();
+        reader.read_to_end(&mut received).unwrap();
+        assert_eq!(received, payload);
     }
 }
