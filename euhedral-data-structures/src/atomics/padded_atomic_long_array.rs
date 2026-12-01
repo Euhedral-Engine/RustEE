@@ -145,6 +145,30 @@ impl PaddedAtomicLongArray {
         self.get_and_add_release(idx, val).wrapping_add(val)
     }
 
+    /// Applies `f` to slot `idx` with a relaxed load followed by a release store, returning the
+    /// stored value.
+    ///
+    /// Intended for single-writer slots (no concurrent writers), resolving `idx` once and avoiding
+    /// a locked read-modify-write instruction.
+    #[inline]
+    pub fn update_owned_release(&self, idx: usize, f: impl FnOnce(i64) -> i64) -> i64 {
+        let slot = self.slots.slot(idx);
+        let next = f(slot.load(Ordering::Relaxed));
+        slot.store(next, Ordering::Release);
+        next
+    }
+
+    /// Increments slot `idx` by 1 (wrapping) with a relaxed load followed by a release store.
+    ///
+    /// Intended for single-writer slots (no concurrent writers), resolving `idx` once and avoiding
+    /// a locked read-modify-write instruction.
+    #[inline]
+    pub fn increment_owned_release(&self, idx: usize) {
+        let slot = self.slots.slot(idx);
+        let next = slot.load(Ordering::Relaxed).wrapping_add(1);
+        slot.store(next, Ordering::Release);
+    }
+
     // ----- CAS -----
 
     #[inline]

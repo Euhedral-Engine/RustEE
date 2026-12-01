@@ -14,12 +14,11 @@ use std::ops::{Deref, DerefMut};
 /// A claimer that loses the compare-and-set never waits: it writes what it wants before it tries (a pending
 /// request), and the holder looks for it after it lets go.
 ///
-/// - [`try_claim`](Self::try_claim) is a compare-and-set (`SeqCst`), as a volatile one is.
+/// - [`try_claim`](Self::try_claim) is a compare-and-set (`SeqCst` on success, `Relaxed` on failure).
 /// - Dropping the guard stores `false` with release ordering, enough to hand the state to the next claimer.
-/// - [`ClaimGuard::release_seq_cst`] stores `false` sequentially consistently and then fences. A `SeqCst` store
-///   followed by a `SeqCst` load is ordered already; the fence orders the reads that are not `SeqCst` (a queue's
-///   emptiness, a completion flag) after the release, which Java's volatile write does for the reads that follow
-///   it.
+/// - [`ClaimGuard::release_seq_cst`] stores `false` with release ordering and then executes a
+///   `SeqCst` fence, issuing a single StoreLoad barrier that orders subsequent reads (a queue's
+///   emptiness, a completion flag) after the release across all architectures.
 pub struct ClaimCell<T> {
     claimed: AtomicBool,
     value: UnsafeCell<T>,
@@ -53,7 +52,7 @@ impl<T> ClaimCell<T> {
     #[inline]
     pub fn try_claim(&self) -> Option<ClaimGuard<'_, T>> {
         self.claimed
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
             .ok()
             .map(|_| ClaimGuard {
                 cell: self,
@@ -112,16 +111,16 @@ unsafe impl<T: Send> Send for ClaimGuard<'_, T> {}
 unsafe impl<T: Sync> Sync for ClaimGuard<'_, T> {}
 
 impl<T> ClaimGuard<'_, T> {
-    /// Gives the claim back with a sequentially consistent store, then a sequentially consistent
-    /// fence: the holder's next reads, `SeqCst` or not, are ordered after the release. A claimer that
-    /// lost to this holder wrote its wakeup first, so the holder's re-check finds it or the claimer
-    /// wins the next claim.
+    /// Gives the claim back with a release store followed by a sequentially consistent fence: the
+    /// holder's next reads, `SeqCst` or not, are ordered after the release with a single StoreLoad
+    /// barrier. A claimer that lost to this holder wrote its wakeup first, so the holder's re-check
+    /// finds it or the claimer wins the next claim.
     #[inline]
     pub fn release_seq_cst(self) {
         let cell = self.cell;
         // The guard has nothing else to drop.
         mem::forget(self);
-        cell.claimed.store(false, Ordering::SeqCst);
+        cell.claimed.store(false, Ordering::Release);
         fence(Ordering::SeqCst);
     }
 }

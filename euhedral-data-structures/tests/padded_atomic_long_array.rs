@@ -307,3 +307,24 @@ fn fill_leaves_the_padding_slots_untouched() {
     // Physical slots 0..7 are padding in front of element 0, and 8..15 sit between elements 0 and 1.
     assert!((0..7).chain(8..15).all(|physical| array.get(physical) == 0));
 }
+
+#[test]
+fn owned_release_updates_resolve_slot_once_and_wrap() {
+    let checked = PaddedAtomicLongArray::new(3);
+    assert_eq!(checked.update_owned_release(1, |v| v + 10), 10);
+    assert_eq!(checked.update_owned_release(1, |v| v * 3), 30);
+    checked.increment_owned_release(1);
+    assert_eq!(checked.get_acquire(1), 31);
+    assert_eq!(checked.get_acquire(0), 0);
+    assert_eq!(checked.get_acquire(2), 0);
+
+    checked.set_release(2, i64::MAX);
+    checked.increment_owned_release(2);
+    assert_eq!(checked.get_acquire(2), i64::MIN);
+
+    let unchecked = PaddedAtomicLongArray::with_options(3, false, true);
+    let physical = unchecked.physical_idx_for_raw(2);
+    assert_eq!(unchecked.update_owned_release(physical, |v| v + 5), 5);
+    unchecked.increment_owned_release(physical);
+    assert_eq!(unchecked.get_acquire(physical), 6);
+}

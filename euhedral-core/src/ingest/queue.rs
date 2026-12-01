@@ -4,8 +4,9 @@ use crate::generics::{
     AbstractExecutor, DownstreamSlot, FastReceiverRef, FrameSink, LatticeReceiver, LatticeSource,
 };
 use euhedral_data_structures::atomics::CachePadded;
+use euhedral_data_structures::queues::PointerSlot;
 use euhedral_data_structures::queues::partitioned::{
-    PartitionedConsumer, PartitionedMpscQueue, PartitionedProducer,
+    PartitionedConsumer, PartitionedPointerMpscQueue, PartitionedProducer,
 };
 use euhedral_data_structures::queues::queue::{Multi, Single};
 use euhedral_data_structures::sync::{ClaimCell, ClaimGuard, HotScope};
@@ -16,7 +17,8 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use std::sync::{Arc, OnceLock, Weak};
 
-type Consumer = PartitionedConsumer<FrameBox, Single>;
+type FrameProducer = PartitionedProducer<FrameBox, Multi, PointerSlot<FrameBox>>;
+type Consumer = PartitionedConsumer<FrameBox, Single, PointerSlot<FrameBox>>;
 
 /// The chunk size of the default queue. Under Miri it is small: initialising a chunk of the full size is most of what a
 /// test that builds a queue costs there, and a small chunk also makes the tests cross chunk boundaries.
@@ -58,8 +60,8 @@ pub(crate) struct QueueSource {
     downstream: DownstreamSlot,
     /// Demand asked for and not yet delivered (Java's padded `demand`).
     demand: CachePadded<AtomicU64>,
-    queue: PartitionedMpscQueue<FrameBox>,
-    producer: PartitionedProducer<FrameBox, Multi>,
+    queue: PartitionedPointerMpscQueue<FrameBox>,
+    producer: FrameProducer,
     consumer: ClaimCell<Consumer>,
     /// A request waiting for a drain: a wakeup, not outstanding demand, so an empty queue never
     /// spins (Java's `requestPending`).
@@ -75,7 +77,7 @@ pub(crate) struct QueueSource {
 
 impl QueueSource {
     pub(super) fn new(partitions: NonZeroUsize, chunk_size: usize, ending: Ending) -> Arc<Self> {
-        let queue = PartitionedMpscQueue::with_partitions(partitions.get(), chunk_size);
+        let queue = PartitionedPointerMpscQueue::with_partitions(partitions.get(), chunk_size);
         Arc::new_cyclic(|this: &Weak<Self>| Self {
             downstream: DownstreamSlot::new(),
             demand: CachePadded::new(AtomicU64::new(0)),
@@ -113,7 +115,7 @@ impl QueueSource {
     fn publish(
         &self,
         frame: FrameBox,
-        offer: impl FnOnce(&PartitionedProducer<FrameBox, Multi>, FrameBox) -> Result<(), FrameBox>,
+        offer: impl FnOnce(&FrameProducer, FrameBox) -> Result<(), FrameBox>,
     ) -> Result<(), FrameBox> {
         let _hot = HotScope::enter();
         if self.publication_closed.load(Ordering::Acquire) {

@@ -1,8 +1,9 @@
 /// Storage shared by the padded array types: logical element `i` lives at physical slot
-/// `(i + 1) * padding + i`, so every element has `padding` unused slots on each side.
+/// `((i + 1) << stride_shift) - 1`, so every element has `(1 << stride_shift) - 1` unused slots
+/// on each side.
 #[derive(Debug)]
 pub(crate) struct PaddedSlots<A> {
-    pub(crate) padding: usize,
+    pub(crate) stride_shift: u8,
     pub(crate) array: Box<[A]>,
     pub(crate) bounds_check: bool,
     pow2: bool,
@@ -10,34 +11,40 @@ pub(crate) struct PaddedSlots<A> {
 }
 
 impl<A: Default> PaddedSlots<A> {
-    /// Slots of padding that keep an 8-byte element on its own 64-byte line.
-    const MAX_PADDING: usize = 7;
+    /// Stride shift keeping an 8-byte element on its own 64-byte line (`1 << 3 = 8` slots).
+    const SHIFT_64: u8 = 3;
+    /// Stride shift keeping an 8-byte element on its own 128-byte pair (`1 << 4 = 16` slots).
+    const SHIFT_128: u8 = 4;
 
     pub(crate) fn new(length: usize, bounds_check: bool, pad128: bool) -> Self {
-        let mut padding = if pad128 {
-            Self::MAX_PADDING * 2 + 2
-        } else {
-            Self::MAX_PADDING + 1
-        };
-
-        // Shrink the padding until the backing array fits in an `int`, as upstream does.
-        let padded = loop {
-            padding -= 1;
-            assert!(padding > 0, "length {length} is too large to pad");
-            let padded = (length as u64 + 1) * padding as u64 + length as u64;
-            if padded <= i32::MAX as u64 {
-                break padded as usize;
-            }
-        };
-
+        let (stride_shift, padded) = compute_layout(length, pad128);
         Self {
-            padding,
+            stride_shift,
             array: (0..padded).map(|_| A::default()).collect(),
             bounds_check,
             pow2: length.is_power_of_two(),
             length,
         }
     }
+}
+
+/// Computes `(stride_shift, padded_len)`, stepping `stride_shift` down by 1 until the backing
+/// array fits in `i32::MAX`.
+fn compute_layout(length: usize, pad128: bool) -> (u8, usize) {
+    let mut stride_shift = if pad128 {
+        PaddedSlots::<()>::SHIFT_128
+    } else {
+        PaddedSlots::<()>::SHIFT_64
+    };
+    let padded = loop {
+        assert!(stride_shift > 0, "length {length} is too large to pad");
+        let padded = ((length as u64 + 1) << stride_shift) - 1;
+        if padded <= i32::MAX as u64 {
+            break padded as usize;
+        }
+        stride_shift -= 1;
+    };
+    (stride_shift, padded)
 }
 
 impl<A> PaddedSlots<A> {
@@ -54,7 +61,7 @@ impl<A> PaddedSlots<A> {
     /// Physical slot of logical element `idx`, ignoring `bounds_check`.
     #[inline]
     pub(crate) fn logical_to_physical(&self, idx: usize) -> usize {
-        (idx + 1) * self.padding + idx
+        ((idx + 1) << self.stride_shift) - 1
     }
 
     #[inline]
@@ -86,5 +93,58 @@ impl<A> PaddedSlots<A> {
             self.length
         );
         self.logical_to_physical(idx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stride_shift_layout_matches_64_and_128_byte_padding() {
+        let narrow = PaddedSlots::<u64>::new(4, true, false);
+        assert_eq!(narrow.stride_shift, 3);
+        assert_eq!(narrow.array.len(), ((4 + 1) << 3) - 1);
+        assert_eq!(narrow.logical_to_physical(0), 7);
+        assert_eq!(narrow.logical_to_physical(1), 15);
+        assert_eq!(narrow.logical_to_physical(3), 31);
+
+        let wide = PaddedSlots::<u64>::new(4, true, true);
+        assert_eq!(wide.stride_shift, 4);
+        assert_eq!(wide.array.len(), ((4 + 1) << 4) - 1);
+        assert_eq!(wide.logical_to_physical(0), 15);
+        assert_eq!(wide.logical_to_physical(1), 31);
+        assert_eq!(wide.logical_to_physical(3), 63);
+    }
+
+    #[test]
+    fn stride_shift_steps_down_when_padded_length_exceeds_i32_max() {
+        // Fits at shift 4 (16x): length = 100
+        assert_eq!(compute_layout(100, true), (4, ((100 + 1) << 4) - 1));
+        // Exceeds i32::MAX at shift 4, fits at shift 3 (8x): length = (i32::MAX / 16) + 1
+        let len_shift3 = (i32::MAX as usize / 16) + 1;
+        assert_eq!(
+            compute_layout(len_shift3, true),
+            (3, ((len_shift3 + 1) << 3) - 1)
+        );
+        // Exceeds i32::MAX at shift 3, fits at shift 2 (4x)
+        let len_shift2 = (i32::MAX as usize / 8) + 1;
+        assert_eq!(
+            compute_layout(len_shift2, false),
+            (2, ((len_shift2 + 1) << 2) - 1)
+        );
+        // Exceeds i32::MAX at shift 2, fits at shift 1 (2x)
+        let len_shift1 = (i32::MAX as usize / 4) + 1;
+        assert_eq!(
+            compute_layout(len_shift1, false),
+            (1, ((len_shift1 + 1) << 1) - 1)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "is too large to pad")]
+    fn stride_shift_panics_when_even_shift_1_exceeds_i32_max() {
+        let too_large = (i32::MAX as usize / 2) + 1;
+        let _ = compute_layout(too_large, false);
     }
 }

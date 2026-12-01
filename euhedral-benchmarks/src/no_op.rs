@@ -8,7 +8,9 @@ use crate::latency::Recorders;
 use euhedral_core::frames::{Frame, FrameBox, FrameHeader, TypedFrame};
 use euhedral_core::generics::{DownstreamSlot, LatticeReceiver, LatticeSource, SourceCell};
 use euhedral_data_structures::atomics::CachePadded;
-use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
+use euhedral_data_structures::queues::{
+    Consumer, Multi, PointerMpscQueue, PointerSlot, Producer, Single,
+};
 use euhedral_hardware_utils::affinity;
 use euhedral_hardware_utils::util::CpuSet;
 use std::cell::{Cell, UnsafeCell};
@@ -211,7 +213,7 @@ impl Tally {
 
 /// Where a finished frame goes back to: its source's queue. Leaked once per source, so that finishing a frame touches
 /// no reference count that every worker shares; a benchmark process builds a handful.
-type Home = &'static Producer<TypedFrame<NoOpFrame>, Multi>;
+type Home = &'static Producer<TypedFrame<NoOpFrame>, Multi, PointerSlot<TypedFrame<NoOpFrame>>>;
 
 /// A frame that does nothing, and counts itself when it finishes (`NoOpFrame` upstream).
 pub struct NoOpFrame {
@@ -426,7 +428,7 @@ pub fn generate(
 /// consumer, and the banked demand.
 struct Inner {
     /// The queue the finished frames come back to; `None` for a pooled source.
-    frames: Option<Consumer<TypedFrame<NoOpFrame>, Single>>,
+    frames: Option<Consumer<TypedFrame<NoOpFrame>, Single, PointerSlot<TypedFrame<NoOpFrame>>>>,
     /// Banked demand; `u64::MAX` is unbounded. The demand a request leaves unmet stays banked for the next one.
     demand: u64,
     /// The pushes made so far; every [`SAMPLE_EVERY`]th is timed, the first included.
@@ -474,7 +476,7 @@ impl RepeatingSource {
         // Many workers return frames; the one request or pull in progress takes them.
         // `length + 1` ensures the single-chunk window (`chunk_len - 1`) fits all `length` frames
         // without allocating a second chunk, and pooling 2 chunks absorbs any transient burst.
-        let queue = MpscQueue::with_pool((length + 1).next_power_of_two(), 2);
+        let queue = PointerMpscQueue::with_pool((length + 1).next_power_of_two(), 2);
         let home: Home = Box::leak(Box::new(queue.producer()));
         for frame in generate(id_hash, length, seed, tally, latency, home) {
             let _ = home.offer(frame);

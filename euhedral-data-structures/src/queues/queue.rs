@@ -4,6 +4,7 @@
 //! role handles instead: a *single* role has at most one live handle and takes `&mut self`; a *multi*
 //! role can be cloned freely. That keeps the whole API safe.
 
+use super::chunk::{PointerSlot, SlotStorage, TaggedSlot};
 use super::core::Core;
 use std::collections::VecDeque;
 use std::marker::PhantomData;
@@ -55,14 +56,14 @@ impl<T> Sink<T> for VecDeque<T> {
     }
 }
 
-impl<T> Sink<T> for Producer<T, Single> {
+impl<T, S: SlotStorage<T>> Sink<T> for Producer<T, Single, S> {
     #[inline]
     fn push(&mut self, item: T) -> Result<(), T> {
         self.offer(item)
     }
 }
 
-impl<T> Sink<T> for Producer<T, Multi> {
+impl<T, S: SlotStorage<T>> Sink<T> for Producer<T, Multi, S> {
     #[inline]
     fn push(&mut self, item: T) -> Result<(), T> {
         self.offer(item)
@@ -70,25 +71,35 @@ impl<T> Sink<T> for Producer<T, Multi> {
 }
 
 /// Single producer, single consumer.
-pub type SpscQueue<T> = Queue<T, Single, Single>;
+pub type SpscQueue<T> = Queue<T, Single, Single, TaggedSlot<T>>;
 /// Multiple producers, single consumer.
-pub type MpscQueue<T> = Queue<T, Multi, Single>;
+pub type MpscQueue<T> = Queue<T, Multi, Single, TaggedSlot<T>>;
 /// Single producer, multiple consumers.
-pub type SpmcQueue<T> = Queue<T, Single, Multi>;
+pub type SpmcQueue<T> = Queue<T, Single, Multi, TaggedSlot<T>>;
 /// Multiple producers, multiple consumers.
-pub type MpmcQueue<T> = Queue<T, Multi, Multi>;
+pub type MpmcQueue<T> = Queue<T, Multi, Multi, TaggedSlot<T>>;
 
-/// An unbounded or bounded FIFO queue, generic over its producer and consumer roles.
+/// Single producer, single consumer backed by 8-byte [`PointerSlot`]s.
+pub type PointerSpscQueue<T> = Queue<T, Single, Single, PointerSlot<T>>;
+/// Multiple producers, single consumer backed by 8-byte [`PointerSlot`]s.
+pub type PointerMpscQueue<T> = Queue<T, Multi, Single, PointerSlot<T>>;
+/// Single producer, multiple consumers backed by 8-byte [`PointerSlot`]s.
+pub type PointerSpmcQueue<T> = Queue<T, Single, Multi, PointerSlot<T>>;
+/// Multiple producers, multiple consumers backed by 8-byte [`PointerSlot`]s.
+pub type PointerMpmcQueue<T> = Queue<T, Multi, Multi, PointerSlot<T>>;
+
+/// An unbounded or bounded FIFO queue, generic over its producer and consumer roles and slot
+/// storage.
 ///
 /// The queue's tail, head, epoch, configuration and consumer lock each live alone in a 128-byte block,
 /// in the order and with the isolation upstream gets from its `TailPad`/`MidPad` chain; see
 /// the private `Core` in `queues/core.rs` for the layout.
-pub struct Queue<T, P: Role, C: Role> {
-    core: Arc<Core<T>>,
+pub struct Queue<T, P: Role, C: Role, S: SlotStorage<T> = TaggedSlot<T>> {
+    core: Arc<Core<T, S>>,
     roles: PhantomData<(P, C)>,
 }
 
-impl<T, P: Role, C: Role> Queue<T, P, C> {
+impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     /// An unbounded queue whose chunks hold `chunk_size` slots, rounded up to a power of two.
     pub fn new(chunk_size: usize) -> Self {
         Self::with_pool(chunk_size, 0)
@@ -108,7 +119,7 @@ impl<T, P: Role, C: Role> Queue<T, P, C> {
         Self::from_core(Core::bounded(capacity))
     }
 
-    fn from_core(core: Core<T>) -> Self {
+    fn from_core(core: Core<T, S>) -> Self {
         Self {
             core: Arc::new(core),
             roles: PhantomData,
@@ -120,7 +131,7 @@ impl<T, P: Role, C: Role> Queue<T, P, C> {
     /// # Panics
     ///
     /// For a [`Single`] producer, panics if its handle is still alive.
-    pub fn producer(&self) -> Producer<T, P> {
+    pub fn producer(&self) -> Producer<T, P, S> {
         if !P::MULTI {
             assert!(
                 self.core
@@ -142,7 +153,7 @@ impl<T, P: Role, C: Role> Queue<T, P, C> {
     /// # Panics
     ///
     /// For a [`Single`] consumer, panics if its handle is still alive.
-    pub fn consumer(&self) -> Consumer<T, C> {
+    pub fn consumer(&self) -> Consumer<T, C, S> {
         if !C::MULTI {
             assert!(
                 self.core
@@ -191,7 +202,7 @@ impl<T, P: Role, C: Role> Queue<T, P, C> {
     }
 }
 
-impl<T, P: Role> Queue<T, P, Multi> {
+impl<T, P: Role, S: SlotStorage<T>> Queue<T, P, Multi, S> {
     /// Caps how many elements one consumer takes per lock hold. A `drain` above the cap releases the
     /// lock between batches so other consumers can interleave.
     ///
@@ -212,12 +223,12 @@ impl<T, P: Role> Queue<T, P, Multi> {
 }
 
 /// The producing side of a [`Queue`].
-pub struct Producer<T, P: Role> {
-    core: Arc<Core<T>>,
+pub struct Producer<T, P: Role, S: SlotStorage<T> = TaggedSlot<T>> {
+    core: Arc<Core<T, S>>,
     role: PhantomData<P>,
 }
 
-impl<T, P: Role> Producer<T, P> {
+impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
     #[inline]
     pub fn size_long(&self) -> u64 {
         self.core.size_long()
@@ -234,7 +245,7 @@ impl<T, P: Role> Producer<T, P> {
     }
 }
 
-impl<T, P: Role> Drop for Producer<T, P> {
+impl<T, P: Role, S: SlotStorage<T>> Drop for Producer<T, P, S> {
     fn drop(&mut self) {
         if !P::MULTI {
             self.core
@@ -245,7 +256,7 @@ impl<T, P: Role> Drop for Producer<T, P> {
     }
 }
 
-impl<T> Producer<T, Single> {
+impl<T, S: SlotStorage<T>> Producer<T, Single, S> {
     /// Appends `item`, or returns it if a bounded queue is full.
     #[inline]
     pub fn offer(&mut self, item: T) -> Result<(), T> {
@@ -262,7 +273,7 @@ impl<T> Producer<T, Single> {
     }
 }
 
-impl<T> Clone for Producer<T, Multi> {
+impl<T, S: SlotStorage<T>> Clone for Producer<T, Multi, S> {
     fn clone(&self) -> Self {
         Self {
             core: Arc::clone(&self.core),
@@ -271,7 +282,7 @@ impl<T> Clone for Producer<T, Multi> {
     }
 }
 
-impl<T> Producer<T, Multi> {
+impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
     /// Appends `item`, or returns it if a bounded queue is full.
     #[inline]
     pub fn offer(&self, item: T) -> Result<(), T> {
@@ -289,12 +300,12 @@ impl<T> Producer<T, Multi> {
 }
 
 /// The consuming side of a [`Queue`].
-pub struct Consumer<T, C: Role> {
-    core: Arc<Core<T>>,
+pub struct Consumer<T, C: Role, S: SlotStorage<T> = TaggedSlot<T>> {
+    core: Arc<Core<T, S>>,
     role: PhantomData<C>,
 }
 
-impl<T, C: Role> Consumer<T, C> {
+impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
     #[inline]
     pub fn size_long(&self) -> u64 {
         self.core.size_long()
@@ -311,7 +322,7 @@ impl<T, C: Role> Consumer<T, C> {
     }
 }
 
-impl<T, C: Role> Drop for Consumer<T, C> {
+impl<T, C: Role, S: SlotStorage<T>> Drop for Consumer<T, C, S> {
     fn drop(&mut self) {
         if !C::MULTI {
             self.core
@@ -322,7 +333,7 @@ impl<T, C: Role> Drop for Consumer<T, C> {
     }
 }
 
-impl<T> Consumer<T, Single> {
+impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
     /// Removes and returns the oldest published element.
     #[inline]
     pub fn poll(&mut self) -> Option<T> {
@@ -389,7 +400,7 @@ impl<T> Consumer<T, Single> {
     }
 }
 
-impl<T> Clone for Consumer<T, Multi> {
+impl<T, S: SlotStorage<T>> Clone for Consumer<T, Multi, S> {
     fn clone(&self) -> Self {
         Self {
             core: Arc::clone(&self.core),
@@ -398,7 +409,7 @@ impl<T> Clone for Consumer<T, Multi> {
     }
 }
 
-impl<T> Consumer<T, Multi> {
+impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
     /// Removes and returns the oldest published element, or `None` if there is none or another
     /// consumer is active.
     #[inline]
