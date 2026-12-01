@@ -8,13 +8,19 @@
 //! value a view replaced is dropped by its reader; the last `Arc` to go ends the generation. Nothing is reclaimed by an
 //! epoch or a barrier.
 //!
-//! There are two kinds of reader, and no reader ever takes the lock to read:
-//! - A **worker** (or any thread that [`register_reader`](UpstreamRegistry::register_reader)s) is a *full* reader: its
-//!   view holds `Arc`s, so a read costs nothing, and it keeps the values it last saw until it drains again. A worker
-//!   drains at the start of every cycle, and its parks are timed, so a replaced generation waits at most one park.
-//! - Any other thread that reads gets a *light* mailbox and view on its first read, through the same queue, and
-//!   withdraws them when the thread exits. Its view holds `Weak`s: a read upgrades one for the length of the call (one
-//!   reference-count update), so a thread that reads once and goes idle never keeps a replaced generation alive.
+//! There are three reader states, and no reader ever takes the lock on its steady-state read path:
+//! - A **worker** (or any thread that calls [`register_reader`](UpstreamRegistry::register_reader)) is a *full* reader:
+//!   its view holds `Arc`s and direct typed pointers, so a read costs no lock, no atomic RMW, and no `Any` downcast.
+//!   A worker drains at the start of every cycle, and its parks are timed, so a replaced generation waits at most one
+//!   park.
+//! - Any other thread starts as a *light* reader on its first read, with a mailbox and view that hold `Weak`s: a read
+//!   upgrades each accessed cell for the length of the call, so a thread that reads a few times and goes idle never
+//!   keeps a replaced generation alive.
+//! - After [`PROMOTE_THRESHOLD`] consecutive reads, an unregistered thread promotes in place (with zero allocations) to
+//!   an *auto-full* reader (`ReaderKind::AutoFull`), gaining the same zero-RMW full-reader fast path as a worker.
+//!   Same-thread cell updates drain its view immediately, thread exit withdraws its mailbox and drops held values, and
+//!   if the thread goes idle while updates pile up past [`LIGHT_BACKLOG`], `Store::replace` evicts it just like a light
+//!   reader so it recovers cleanly on its next read.
 
 use super::registry::UpstreamRegistry;
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
@@ -23,8 +29,12 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicBool, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Weak};
+
+/// Process-wide monotonic cell epoch generator starting at 1 (0 is reserved for `Entry::EMPTY`),
+/// ensuring no two `Cell<T>` instances across any registries can share an epoch.
+static NEXT_CELL_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 type Value = Arc<dyn Any + Send + Sync>;
 type WeakValue = Weak<dyn Any + Send + Sync>;
@@ -101,7 +111,7 @@ impl Entry {
 
 struct Reader {
     id: u64,
-    light: bool,
+    kind: ReaderKind,
     mailbox: Producer<Update, Multi>,
     /// Shared view state carrying inline `dirty` and `evicted` atomic flags.
     state: Arc<ViewState>,
@@ -153,15 +163,16 @@ impl Store {
         let epoch = self.epochs[cell];
         let mut evicted = false;
         for reader in &self.readers {
-            if reader.light && reader.mailbox.size_long() > LIGHT_BACKLOG {
+            if reader.kind.is_evictable() && reader.mailbox.size_long() > LIGHT_BACKLOG {
                 reader.state.evicted.store(true, Ordering::Release);
+                reader.state.dirty.store(true, Ordering::Release);
                 evicted = true;
                 continue;
             }
             let _ = reader.mailbox.offer(Update {
                 cell,
                 epoch,
-                slot: Self::slot(&value, reader.light),
+                slot: Self::slot(&value, reader.kind.is_light()),
             });
             reader.state.dirty.store(true, Ordering::Release);
         }
@@ -188,21 +199,22 @@ impl Views {
         }
     }
 
-    /// An id for a new cell, and its epoch: a dropped cell's id (its epoch is one more than the dead cell's), or a new
-    /// one.
+    /// An id for a new cell, and its globally unique nonzero epoch: a dropped cell's id or a new
+    /// slot.
     fn allocate(&self) -> (usize, u64) {
         let _cold = HotScope::leave();
         let mut store = self.store.lock();
         match store.free.pop() {
             Some(id) => (id, store.epochs[id]),
             None => {
+                let epoch = NEXT_CELL_EPOCH.fetch_add(1, Ordering::Relaxed);
                 store.values.push(None);
-                store.epochs.push(0);
+                store.epochs.push(epoch);
                 let id = store.values.len() - 1;
                 // Readers get an (empty) entry for the new id at their next drain, so that a read of a cell nobody has
                 // set yet finds one; a read that began before the drain finds none and reads under the lock.
                 drop(store.replace(id, None));
-                (id, 0)
+                (id, epoch)
             }
         }
     }
@@ -222,9 +234,10 @@ impl Views {
         let _cold = HotScope::leave();
         let replaced = {
             let mut store = self.store.lock();
-            // The next cell of this id has the next epoch: a view that still holds the dead cell's value for the id
-            // (it cannot drain inside a read) sees that the epoch is not the new cell's.
-            store.epochs[id] += 1;
+            // The next cell of this id gets a fresh process-wide epoch: a view that still holds
+            // the dead cell's value for the id (it cannot drain inside a read) sees that the epoch
+            // is not the new cell's.
+            store.epochs[id] = NEXT_CELL_EPOCH.fetch_add(1, Ordering::Relaxed);
             let replaced = store.replace(id, None);
             store.free.push(id);
             replaced
@@ -249,6 +262,11 @@ impl ReaderKind {
     #[inline]
     const fn is_light(self) -> bool {
         matches!(self, Self::Light)
+    }
+
+    #[inline]
+    const fn is_evictable(self) -> bool {
+        matches!(self, Self::Light | Self::AutoFull)
     }
 }
 
@@ -424,6 +442,10 @@ impl ViewState {
                 let entry = Entry::from_slot(update.epoch, update.slot);
                 replaced.push(std::mem::replace(&mut values[update.cell], entry).slot);
             }
+            if self.evicted.load(Ordering::Acquire) {
+                // Keep `dirty` set so the next `with_view` notices eviction and re-registers.
+                self.dirty.store(true, Ordering::Release);
+            }
         }
         if !replaced.is_empty() {
             // The replaced values drop with no borrow held: the last holder of a generation ends
@@ -449,7 +471,15 @@ impl UpstreamRegistry {
 
     /// Stores `value` in `cell` and sends it to every registered reader. Lifecycle work, off the frame path. A
     /// replaced value is dropped once the store and every full reader have let go of it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `cell` was created by a different [`UpstreamRegistry`].
     pub fn set_cell<T: Send + Sync + 'static>(&self, cell: &Cell<T>, value: Option<Arc<T>>) {
+        assert!(
+            Arc::ptr_eq(&cell.views, self.views()),
+            "cell does not belong to this registry"
+        );
         let _cold = HotScope::leave();
         let value: Option<Value> = value.map(|value| value as Value);
         let replaced = self.views().store.lock().replace(cell.id, value);
@@ -461,12 +491,20 @@ impl UpstreamRegistry {
     /// Stores `value` in `cell` if `expected` accepts the value it holds now (decided under the lock), and sends it to
     /// the readers; returns whether it did. Java's compare-and-set of a reference to null, where the comparison is made
     /// on the value and not on an address that could be reused.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `cell` was created by a different [`UpstreamRegistry`].
     pub fn set_cell_if<T: Send + Sync + 'static>(
         &self,
         cell: &Cell<T>,
         expected: impl FnOnce(Option<&T>) -> bool,
         value: Option<Arc<T>>,
     ) -> bool {
+        assert!(
+            Arc::ptr_eq(&cell.views, self.views()),
+            "cell does not belong to this registry"
+        );
         let _cold = HotScope::leave();
         let value: Option<Value> = value.map(|value| value as Value);
         let replaced = {
@@ -503,7 +541,15 @@ impl UpstreamRegistry {
     }
 
     /// The current value of `cell`, read under the lock. For lifecycle code; a frame reads its view.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `cell` was created by a different [`UpstreamRegistry`].
     pub fn cell_value<T: Send + Sync + 'static>(&self, cell: &Cell<T>) -> Option<Arc<T>> {
+        assert!(
+            Arc::ptr_eq(&cell.views, self.views()),
+            "cell does not belong to this registry"
+        );
         let _cold = HotScope::leave();
         let store = self.views().store.lock();
         let value = store.values.get(cell.id)?.clone()?;
@@ -527,13 +573,24 @@ impl UpstreamRegistry {
             let mut views = views.borrow_mut();
             let (dead, alive): (Vec<_>, Vec<_>) = views.drain(..).partition(|v| {
                 v.registry.strong_count() == 0
-                    || (v.registry_id == self.id() && v.kind.is_light() && !light)
+                    || (v.registry_id == self.id()
+                        && (v.view.evicted.load(Ordering::Acquire)
+                            || (v.kind.is_light() && !light)))
             });
             *views = alive;
             doomed = dead;
             if let Some(existing) = views.iter_mut().find(|v| v.registry_id == self.id()) {
-                if !light && existing.kind == ReaderKind::AutoFull && kind == ReaderKind::Full {
-                    existing.kind = ReaderKind::Full;
+                if kind == ReaderKind::Full && existing.kind == ReaderKind::AutoFull {
+                    let _cold = HotScope::leave();
+                    let mut store = self.views().store.lock();
+                    if let Some(reader) = store
+                        .readers
+                        .iter_mut()
+                        .find(|r| r.id == existing.reader_id)
+                    {
+                        reader.kind = ReaderKind::Full;
+                        existing.kind = ReaderKind::Full;
+                    }
                 }
                 if !existing.kind.is_light() {
                     cache_state = Some(existing.view.clone());
@@ -555,7 +612,7 @@ impl UpstreamRegistry {
             });
             store.readers.push(Reader {
                 id: reader_id,
-                light,
+                kind,
                 mailbox: queue.producer(),
                 state: state.clone(),
             });
@@ -683,16 +740,25 @@ impl UpstreamRegistry {
     pub fn with_view<R>(self: &Arc<Self>, f: impl FnOnce(&View<'_>) -> R) -> R {
         let mut f = Some(f);
         let fast = FAST_VIEW.try_with(|fast| {
+            if FAST_VIEW_STALE.try_with(|s| s.get()).unwrap_or(false) {
+                return None;
+            }
             let _cleanup = FastViewCleanup;
             let borrow = fast.borrow();
             if let Some(cached) = borrow.as_ref()
                 && cached.registry_id == self.id()
             {
                 let state = &cached.state;
-                state.drain();
+                if state.dirty.load(Ordering::Acquire) {
+                    if state.evicted.load(Ordering::Acquire) {
+                        return None;
+                    }
+                    state.drain_slow();
+                }
                 let values = state.values.borrow();
                 let result = (f.take().expect("closure runs once"))(&View {
                     source: Source::Full(&values),
+                    views: self.views(),
                     cold: std::cell::Cell::new(None),
                 });
                 return Some(result);
@@ -735,7 +801,7 @@ impl UpstreamRegistry {
             let Some(reader) = store.readers.iter_mut().find(|r| r.id == reader_id) else {
                 return false;
             };
-            reader.light = false;
+            reader.kind = ReaderKind::AutoFull;
             while mailbox.poll().is_some() {}
             state.dirty.store(false, Ordering::Release);
             if values.len() < store.values.len() {
@@ -765,7 +831,9 @@ impl UpstreamRegistry {
     #[inline(never)]
     fn with_view_slow<R>(self: &Arc<Self>, f: impl FnOnce(&View<'_>) -> R) -> R {
         let local = match self.local_view_kind() {
-            Some((state, ReaderKind::Light)) if state.evicted.load(Ordering::Acquire) => {
+            Some((state, ReaderKind::Light | ReaderKind::AutoFull))
+                if state.evicted.load(Ordering::Acquire) =>
+            {
                 // The writer dropped this reader because it had stopped reading: register again, from the current
                 // values.
                 self.remove_reader();
@@ -794,10 +862,11 @@ impl UpstreamRegistry {
                 let values = state.values.borrow();
                 f(&View {
                     source: Source::Full(&values),
+                    views: self.views(),
                     cold: std::cell::Cell::new(None),
                 })
             }
-            Some((state, ReaderKind::Light)) => with_light_view(&state, f),
+            Some((state, ReaderKind::Light)) => with_light_view(&state, self.views(), f),
             None => self.with_view_exiting(f),
         }
     }
@@ -812,6 +881,7 @@ impl UpstreamRegistry {
         };
         f(&View {
             source: Source::Full(&snapshot),
+            views: self.views(),
             cold: std::cell::Cell::new(None),
         })
     }
@@ -820,7 +890,7 @@ impl UpstreamRegistry {
 /// Out-of-line light-reader execution so full-reader frames never allocate [`Held`] on their stack.
 #[cold]
 #[inline(never)]
-fn with_light_view<R>(state: &ViewState, f: impl FnOnce(&View<'_>) -> R) -> R {
+fn with_light_view<R>(state: &ViewState, views: &Views, f: impl FnOnce(&View<'_>) -> R) -> R {
     state.drain();
     // Declared first, so it ends after the view: the values this read upgraded are let go of in a reader
     // context.
@@ -828,6 +898,7 @@ fn with_light_view<R>(state: &ViewState, f: impl FnOnce(&View<'_>) -> R) -> R {
     let held = RefCell::new(Held::new());
     f(&View {
         source: Source::Light { state, held: &held },
+        views,
         cold: std::cell::Cell::new(None),
     })
 }
@@ -905,6 +976,9 @@ impl Drop for Held {
 /// The calling thread's view of the cells for one call of [`UpstreamRegistry::with_view`].
 pub struct View<'a> {
     source: Source<'a>,
+    /// The registry store this view belongs to, checked only on [`cold_get`](Self::cold_get) so
+    /// foreign-registry cells return `None` with zero hot-path overhead.
+    views: &'a Views,
     /// Values read under the lock for this call, where the view could not answer (see [`get`](Self::get)). One null
     /// word, and nothing allocated, on every read that stays on the view.
     cold: std::cell::Cell<Option<ColdValues>>,
@@ -980,6 +1054,9 @@ impl View<'_> {
     #[cold]
     #[inline(never)]
     fn cold_get<T: Send + Sync + 'static>(&self, cell: &Cell<T>) -> Option<&T> {
+        if !std::ptr::eq(Arc::as_ptr(&cell.views), self.views) {
+            return None;
+        }
         let mut cold = self.cold.take().unwrap_or_default();
         let existing = cold
             .iter()
@@ -1451,8 +1528,8 @@ mod tests {
                 let readers = registry.views().store.lock();
                 assert_eq!(readers.readers.len(), 1);
                 assert!(
-                    !readers.readers[0].light,
-                    "sustained external pusher promoted in place to full reader"
+                    readers.readers[0].kind == ReaderKind::AutoFull,
+                    "sustained external pusher promoted in place to auto-full reader"
                 );
             })
             .join()
@@ -1491,5 +1568,98 @@ mod tests {
         });
         assert!(!registry.is_reader());
         assert_eq!(registry.views().store.lock().readers.len(), 0);
+    }
+
+    #[test]
+    fn cross_registry_view_get_returns_none_without_type_confusion() {
+        let reg_a = registry();
+        let reg_b = registry();
+        let cell_a = reg_a.cell::<u64>();
+        let cell_b = reg_b.cell::<String>();
+        reg_a.set_cell(&cell_a, Some(Arc::new(0xdead_beef_u64)));
+        reg_b.set_cell(&cell_b, Some(Arc::new("hello".to_owned())));
+
+        reg_a.register_reader();
+        assert_eq!(
+            reg_a.with_view(|v| v.get(&cell_a).copied()),
+            Some(0xdead_beef_u64)
+        );
+        assert_eq!(reg_a.with_view(|v| v.get(&cell_b).cloned()), None);
+        reg_a.remove_reader();
+
+        // Also check from a light reader on reg_a.
+        assert_eq!(reg_a.with_view(|v| v.get(&cell_b).cloned()), None);
+        reg_a.remove_reader();
+    }
+
+    #[test]
+    #[should_panic(expected = "cell does not belong to this registry")]
+    fn set_cell_panics_on_foreign_registry_cell() {
+        let reg_a = registry();
+        let reg_b = registry();
+        let cell_b = reg_b.cell::<u64>();
+        reg_a.set_cell(&cell_b, Some(Arc::new(1)));
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Spawns a peer thread to test idle AutoFull eviction.
+    fn idle_auto_full_reader_is_evicted_on_mailbox_backlog_and_recovers() {
+        let registry = registry();
+        let cell = Arc::new(registry.cell::<u64>());
+        registry.set_cell(&cell, Some(Arc::new(0)));
+
+        let (promoted_tx, promoted_rx) = std::sync::mpsc::channel::<()>();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+        let reader_thread = {
+            let (registry, cell) = (registry.clone(), cell.clone());
+            thread::spawn(move || {
+                for _ in 0..=(PROMOTE_THRESHOLD + 4) {
+                    assert_eq!(registry.with_view(|v| v.get(&cell).copied()), Some(0));
+                }
+                promoted_tx.send(()).unwrap();
+                resume_rx.recv().unwrap();
+                // After eviction while idle, the next read recovers cleanly with the latest value.
+                assert_eq!(
+                    registry.with_view(|v| v.get(&cell).copied()),
+                    Some(LIGHT_BACKLOG + 10)
+                );
+            })
+        };
+
+        promoted_rx.recv().unwrap();
+        assert_eq!(registry.views().store.lock().readers.len(), 1);
+        for value in 1..=(LIGHT_BACKLOG + 10) {
+            registry.set_cell(&cell, Some(Arc::new(value)));
+        }
+        assert_eq!(
+            registry.views().store.lock().readers.len(),
+            0,
+            "idle AutoFull reader is evicted once its mailbox exceeds LIGHT_BACKLOG"
+        );
+        resume_tx.send(()).unwrap();
+        reader_thread.join().unwrap();
+        assert_eq!(registry.views().store.lock().readers.len(), 0);
+    }
+
+    #[test]
+    fn nested_with_view_after_remove_reader_does_not_hit_stale_fast_view() {
+        let registry = registry();
+        let cell = registry.cell::<u64>();
+        registry.set_cell(&cell, Some(Arc::new(10)));
+        registry.register_reader();
+        assert_eq!(registry.with_view(|v| v.get(&cell).copied()), Some(10));
+
+        registry.with_view(|outer| {
+            let held = outer.get(&cell).unwrap();
+            registry.remove_reader();
+            registry.set_cell(&cell, Some(Arc::new(20)));
+            // Nested read must not hit the stale FAST_VIEW holding 10; it re-registers and sees 20.
+            assert_eq!(
+                registry.with_view(|inner| inner.get(&cell).copied()),
+                Some(20)
+            );
+            assert_eq!(*held, 10);
+        });
+        registry.remove_reader();
     }
 }

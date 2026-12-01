@@ -1030,7 +1030,7 @@ fn drain_chunked(
             dispatch_batch(policy, output, batch);
         }
         total += pulled;
-        remaining -= pulled;
+        remaining = remaining.saturating_sub(pulled);
         if pulled < chunk {
             break;
         }
