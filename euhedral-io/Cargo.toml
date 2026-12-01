@@ -13,6 +13,8 @@ default = ["async-io"]
 async-io = ["dep:io-uring", "dep:windows-sys"]
 
 [dependencies]
+# Refcounted byte slices for vectored socket sends.
+bytes = { version = "1", default-features = false, features = ["std"] }
 euhedral-core = { path = "../euhedral-core" }
 # `MpscQueue`: any thread registers, the polling thread drains.
 euhedral-data-structures = { path = "../euhedral-data-structures" }

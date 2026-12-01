@@ -15,7 +15,12 @@ rust_lint_config(
     },
     rustc_check_cfg = {
         "docsrs": [],
-        "feature": [],
+        "feature": [
+            "default",
+            "http2",
+            "http3",
+            "tls",
+        ],
         "test": [],
     },
 )
@@ -50,6 +55,12 @@ rust_library(
         exclude = ["src/**/*.rs"],
         allow_empty = True,
     ),
+    crate_features = [
+        "default",
+        "http2",
+        "http3",
+        "tls",
+    ],
     crate_name = "euhedral_net",
     crate_root = "src/lib.rs",
     deps = [
@@ -58,6 +69,12 @@ rust_library(
         "//euhedral-graph:euhedral_graph",
         "//euhedral-hashing:euhedral_hashing",
         "//euhedral-io:euhedral_io",
+        "@crates//:aws-lc-rs",
+        "@crates//:bytes",
+        "@crates//:quinn-proto",
+        "@crates//:rustls",
+        "@crates//:rustls-pki-types",
+        "@crates//:rustls-webpki",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -77,6 +94,12 @@ rust_library(
         exclude = ["src/**/*.rs"],
         allow_empty = True,
     ),
+    crate_features = [
+        "default",
+        "http2",
+        "http3",
+        "tls",
+    ],
     crate_name = "euhedral_net",
     crate_root = "src/lib.rs",
     deps = [
@@ -85,6 +108,12 @@ rust_library(
         "//euhedral-graph:euhedral_graph_testing",
         "//euhedral-hashing:euhedral_hashing",
         "//euhedral-io:euhedral_io",
+        "@crates//:aws-lc-rs",
+        "@crates//:bytes",
+        "@crates//:quinn-proto",
+        "@crates//:rustls",
+        "@crates//:rustls-pki-types",
+        "@crates//:rustls-webpki",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -104,6 +133,12 @@ alias(
 rust_test(
     name = "unit_test",
     crate = ":euhedral_net_testing",
+    crate_features = [
+        "default",
+        "http2",
+        "http3",
+        "tls",
+    ],
     deps = ["//euhedral-hardware-utils:euhedral_hardware_utils"],
     edition = "2024",
     lint_config = ":lints",
@@ -114,6 +149,12 @@ rust_test(
 rust_doc_test(
     name = "doc_test",
     crate = ":euhedral_net_testing",
+    crate_features = [
+        "default",
+        "http2",
+        "http3",
+        "tls",
+    ],
     deps = ["//euhedral-hardware-utils:euhedral_hardware_utils"],
 )
 
@@ -127,6 +168,12 @@ rust_test(
         exclude = ["tests/**/*.rs"],
         allow_empty = True,
     ),
+    crate_features = [
+        "default",
+        "http2",
+        "http3",
+        "tls",
+    ],
     crate_name = "client",
     crate_root = "tests/client.rs",
     deps = [
@@ -137,6 +184,12 @@ rust_test(
         "//euhedral-hashing:euhedral_hashing",
         "//euhedral-io:euhedral_io",
         ":euhedral_net_testing",
+        "@crates//:aws-lc-rs",
+        "@crates//:bytes",
+        "@crates//:quinn-proto",
+        "@crates//:rustls",
+        "@crates//:rustls-pki-types",
+        "@crates//:rustls-webpki",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -163,6 +216,12 @@ rust_test(
         exclude = ["tests/**/*.rs"],
         allow_empty = True,
     ),
+    crate_features = [
+        "default",
+        "http2",
+        "http3",
+        "tls",
+    ],
     crate_name = "server",
     crate_root = "tests/server.rs",
     deps = [
@@ -173,6 +232,12 @@ rust_test(
         "//euhedral-hashing:euhedral_hashing",
         "//euhedral-io:euhedral_io",
         ":euhedral_net_testing",
+        "@crates//:aws-lc-rs",
+        "@crates//:bytes",
+        "@crates//:quinn-proto",
+        "@crates//:rustls",
+        "@crates//:rustls-pki-types",
+        "@crates//:rustls-webpki",
     ],
     edition = "2024",
     lint_config = ":lints",
