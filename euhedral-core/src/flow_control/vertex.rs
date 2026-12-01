@@ -12,7 +12,7 @@
 //! it, and the drop releases the downstreams no later generation routes to.
 
 use super::RoutingPolicy;
-use super::edge::{Downstream, FastNode, LatticeEdge, LatticeNode, Retirement, no_downstream};
+use super::edge::{Downstream, FastNode, LatticeEdge, LatticeNode, Retirement, fail_no_downstream};
 use super::placement::{Placement, SetBeforeStart};
 use super::registry::UpstreamRegistry;
 use super::upstream_queue::{Claim, UpstreamHandle, note_routed_push};
@@ -644,7 +644,7 @@ impl LatticeVertex {
         mut frame: FrameBox,
     ) {
         let Some(second) = shard.route_one(view, &mut frame, true) else {
-            frame.do_finally_with_error(unroutable());
+            fail_unroutable(frame);
             return;
         };
         match second {
@@ -665,7 +665,7 @@ impl LatticeVertex {
             Some(Downstream::CustomNode(node)) => node.push(frame),
             Some(Downstream::Vertex(vertex)) => Self::push_in_view_loop(view, vertex, frame),
             Some(Downstream::Edge(next)) => Self::push_edge_in_view_loop(view, next, frame),
-            None => frame.do_finally_with_error(no_downstream()),
+            None => fail_no_downstream(frame),
         }
     }
 
@@ -679,7 +679,7 @@ impl LatticeVertex {
     ) {
         loop {
             let Some(next) = vertex.route_one(view, &mut frame, true) else {
-                frame.do_finally_with_error(unroutable());
+                fail_unroutable(frame);
                 return;
             };
             match next {
@@ -706,7 +706,7 @@ impl LatticeVertex {
                                 return;
                             }
                             None => {
-                                frame.do_finally_with_error(no_downstream());
+                                fail_no_downstream(frame);
                                 return;
                             }
                         }
@@ -752,7 +752,7 @@ impl LatticeVertex {
                     return;
                 }
                 None => {
-                    frame.do_finally_with_error(no_downstream());
+                    fail_no_downstream(frame);
                     return;
                 }
             }
@@ -845,7 +845,7 @@ impl LatticeNode for LatticeVertex {
     /// Routes `frame`, or finishes it with an error if no downstream is active.
     fn push(&self, frame: FrameBox) {
         if let Err(frame) = self.try_push(frame) {
-            frame.do_finally_with_error(unroutable());
+            fail_unroutable(frame);
         }
     }
 
@@ -857,9 +857,9 @@ impl LatticeNode for LatticeVertex {
                 [] => {}
                 [only] => only.on_error(error),
                 _ => {
-                    let shared: Arc<dyn Error + Send + Sync> = Arc::from(error);
+                    let shared: Arc<dyn Error + Send + Sync> = Arc::from(error.into_boxed_error());
                     for target in targets {
-                        target.on_error(Box::new(SharedFailure(shared.clone())));
+                        target.on_error(Failure::from(SharedFailure(shared.clone())));
                     }
                 }
             }
@@ -938,6 +938,12 @@ fn thread_token() -> u64 {
 
 fn unroutable() -> FrameError {
     FrameError::failed("no active downstream to route the frame to")
+}
+
+#[cold]
+#[inline(never)]
+fn fail_unroutable(frame: FrameBox) {
+    frame.do_finally_with_error(unroutable());
 }
 
 /// One error handed to several downstreams.
@@ -1468,7 +1474,7 @@ impl UpstreamInterceptor {
                 Ok(()) => self.serving_pushed.store(2, Ordering::Relaxed),
                 Err(frame) => {
                     self.serving_pushed.store(1, Ordering::Relaxed);
-                    frame.do_finally_with_error(unroutable());
+                    fail_unroutable(frame);
                 }
             }
             return;
@@ -1481,7 +1487,7 @@ impl UpstreamInterceptor {
             Ok(()) => note_routed_push(self.claim_id, true),
             Err(frame) => {
                 note_routed_push(self.claim_id, false);
-                frame.do_finally_with_error(unroutable());
+                fail_unroutable(frame);
             }
         }
     }

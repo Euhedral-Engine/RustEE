@@ -352,3 +352,142 @@ fn a_panicking_pipeline_stage_still_reports_its_outcome() {
     );
     assert_eq!(chains.recycle_queue_size(), 1);
 }
+
+#[test]
+fn run_batch_handles_empty_batch() {
+    let executor = DefaultExecutor::new();
+    let mut batch: Vec<FrameBox> = Vec::with_capacity(4);
+    executor.run_batch(&mut batch);
+    assert!(batch.is_empty());
+    assert_eq!(batch.capacity(), 4);
+}
+
+#[test]
+fn run_batch_executes_normal_cancelled_failed_and_dead_frames_and_preserves_capacity() {
+    let executor = DefaultExecutor::new();
+    let log = log();
+    let mut batch = Vec::with_capacity(8);
+    batch.push(Scripted::new(Behaviour::Succeed, &log).into_box());
+    batch.push(Scripted::new(Behaviour::Cancel, &log).into_box());
+    batch.push(Scripted::new(Behaviour::Fail, &log).into_box());
+    batch.push(Scripted::dead(Behaviour::Succeed, &log).into_box());
+    batch.push(Scripted::new(Behaviour::Succeed, &log).into_box());
+
+    executor.run_batch(&mut batch);
+
+    assert!(batch.is_empty());
+    assert!(batch.capacity() >= 8);
+    assert_eq!(
+        events(&log),
+        [
+            "execute",
+            "finally",
+            "execute",
+            "finally",
+            "execute",
+            "finally with error: frame failed: scripted failure",
+            "finally",
+            "execute",
+            "finally",
+        ]
+    );
+}
+
+#[test]
+fn run_batch_recovers_from_mid_batch_execute_panic_and_runs_remaining_frames() {
+    let executor = DefaultExecutor::new();
+    let log = log();
+    let mut batch = vec![
+        Scripted::new(Behaviour::Succeed, &log).into_box(),
+        Scripted::new(Behaviour::Panic, &log).into_box(),
+        Scripted::new(Behaviour::Succeed, &log).into_box(),
+    ];
+
+    executor.run_batch(&mut batch);
+
+    assert!(batch.is_empty());
+    assert_eq!(
+        events(&log),
+        [
+            "execute",
+            "finally",
+            "execute",
+            "finally with error: frame failed: scripted panic",
+            "execute",
+            "finally",
+        ]
+    );
+}
+
+#[test]
+fn run_batch_recovers_from_mid_batch_finalizer_panic_and_runs_remaining_frames() {
+    let executor = DefaultExecutor::new();
+    let log = log();
+    let mut panicking_finalizer = Scripted::new(Behaviour::Succeed, &log);
+    panicking_finalizer.panic_in_finalizer = true;
+    let mut dead_panicking_finalizer = Scripted::dead(Behaviour::Succeed, &log);
+    dead_panicking_finalizer.panic_in_finalizer = true;
+
+    let mut batch = vec![
+        Scripted::new(Behaviour::Succeed, &log).into_box(),
+        panicking_finalizer.into_box(),
+        Scripted::new(Behaviour::Succeed, &log).into_box(),
+        dead_panicking_finalizer.into_box(),
+        Scripted::new(Behaviour::Succeed, &log).into_box(),
+    ];
+
+    executor.run_batch(&mut batch);
+
+    assert!(batch.is_empty());
+    assert_eq!(
+        events(&log),
+        [
+            "execute", "finally", "execute", "finally", "execute", "finally", "finally", "execute",
+            "finally",
+        ]
+    );
+}
+
+#[test]
+fn run_batch_recovers_when_both_execute_and_error_finalizer_panic() {
+    struct DoublePanic(Log);
+
+    impl Frame for DoublePanic {
+        fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
+            self.0.lock().unwrap().push("double-execute".into());
+            panic!("execute boom");
+        }
+
+        fn do_finally_with_error(frame: TypedFrame<Self>, error: FrameError) {
+            frame
+                .0
+                .lock()
+                .unwrap()
+                .push(format!("double-finally-error: {error}"));
+            panic!("error finalizer boom");
+        }
+    }
+
+    let executor = DefaultExecutor::new();
+    let log = log();
+    let mut batch = vec![
+        Scripted::new(Behaviour::Succeed, &log).into_box(),
+        FrameBox::new(FrameHeader::new(2), DoublePanic(log.clone())),
+        Scripted::new(Behaviour::Succeed, &log).into_box(),
+    ];
+
+    executor.run_batch(&mut batch);
+
+    assert!(batch.is_empty());
+    assert_eq!(
+        events(&log),
+        [
+            "execute",
+            "finally",
+            "double-execute",
+            "double-finally-error: frame failed: execute boom",
+            "execute",
+            "finally",
+        ]
+    );
+}

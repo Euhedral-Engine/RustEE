@@ -156,6 +156,12 @@ pub fn time_execute<R>(execute: impl FnOnce() -> R) -> R {
     if !SINKS_INSTALLED.load(Ordering::Relaxed) {
         return execute();
     }
+    time_execute_slow(execute)
+}
+
+#[cold]
+#[inline(never)]
+fn time_execute_slow<R>(execute: impl FnOnce() -> R) -> R {
     SINK.with_borrow(|sink| match sink {
         None => execute(),
         Some(metrics) => {

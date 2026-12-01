@@ -43,6 +43,23 @@ impl FastReceiver {
         }
     }
 
+    #[inline]
+    pub(crate) fn push_batch(&self, frames: &mut Vec<FrameBox>) {
+        match self {
+            Self::DefaultExec(executor) => executor.run_batch(frames),
+            Self::Interceptor(interceptor) => {
+                for frame in frames.drain(..) {
+                    interceptor.push_direct(frame);
+                }
+            }
+            Self::Custom(receiver) => {
+                for frame in frames.drain(..) {
+                    receiver.push(frame);
+                }
+            }
+        }
+    }
+
     pub(crate) fn on_complete(&self) {
         match self {
             Self::Interceptor(interceptor) => interceptor.on_complete(),

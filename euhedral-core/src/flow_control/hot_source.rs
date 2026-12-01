@@ -61,6 +61,20 @@ unsafe fn link_in<'a>(word: *mut Link) -> Option<&'a Link> {
 /// Runs the after-hook when dropped, so it follows the before-hook whether or not the push returns.
 struct AfterGuard<'a>(Option<&'a AfterEach>);
 
+#[cold]
+#[inline(never)]
+fn fail_no_downstream(frame: FrameBox) {
+    frame.do_finally_with_error(FrameError::failed("the source has no downstream"));
+}
+
+#[cold]
+#[inline(never)]
+fn fail_batch_no_downstream(frames: &mut Vec<FrameBox>) {
+    for frame in frames.drain(..) {
+        fail_no_downstream(frame);
+    }
+}
+
 impl Drop for AfterGuard<'_> {
     fn drop(&mut self) {
         let Some(after_each) = self.0 else {
@@ -125,20 +139,38 @@ impl LatticeHotSource {
         if self.before_each.is_none() && self.after_each.is_none() {
             match link {
                 Some(link) => link.receiver.push(frame),
-                None => {
-                    frame.do_finally_with_error(FrameError::failed("the source has no downstream"))
-                }
+                None => fail_no_downstream(frame),
             }
             return;
         }
         self.accept_with_hooks(frame, link);
     }
 
+    /// Pushes every frame in `frames` to the downstream in order, draining `frames` while
+    /// preserving its capacity. Without a downstream, or once the source is complete, each frame
+    /// is finished with an error instead.
+    #[inline]
+    pub fn accept_batch(&self, frames: &mut Vec<FrameBox>) {
+        if frames.is_empty() {
+            return;
+        }
+        // SAFETY: `&self` borrows the source.
+        let link = unsafe { link_in(self.downstream.load(Ordering::Acquire)) };
+        if self.before_each.is_none() && self.after_each.is_none() {
+            match link {
+                Some(link) => link.receiver.push_batch(frames),
+                None => fail_batch_no_downstream(frames),
+            }
+            return;
+        }
+        self.accept_batch_with_hooks(frames);
+    }
+
     #[cold]
     #[inline(never)]
     fn accept_with_hooks(&self, frame: FrameBox, link: Option<&Link>) {
         if link.is_none() {
-            frame.do_finally_with_error(FrameError::failed("the source has no downstream"));
+            fail_no_downstream(frame);
             return;
         }
         if let Some(before_each) = &self.before_each
@@ -152,7 +184,17 @@ impl LatticeHotSource {
         // SAFETY: `&self` borrows the source.
         match unsafe { link_in(self.downstream.load(Ordering::Acquire)) } {
             Some(link) => link.receiver.push(frame),
-            None => frame.do_finally_with_error(FrameError::failed("the source has no downstream")),
+            None => fail_no_downstream(frame),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn accept_batch_with_hooks(&self, frames: &mut Vec<FrameBox>) {
+        for frame in frames.drain(..) {
+            // SAFETY: `&self` borrows the source.
+            let link = unsafe { link_in(self.downstream.load(Ordering::Acquire)) };
+            self.accept_with_hooks(frame, link);
         }
     }
 
@@ -932,5 +974,35 @@ mod tests {
         hot.complete();
         assert!(hot.is_complete());
         assert!(interceptor.is_complete());
+    }
+
+    #[test]
+    fn accept_batch_pushes_all_frames_and_fails_without_downstream() {
+        use crate::generics::CloneableObject;
+        use crate::impls::DefaultExecutor;
+
+        let hot = Arc::new(LatticeHotSource::new());
+        Arc::new(DefaultExecutor::new()).input(hot.clone());
+        let fates = Fates::default();
+        let mut batch = Vec::with_capacity(4);
+        batch.push(Tracked::new(1, &fates));
+        batch.push(Tracked::new(2, &fates));
+        hot.accept_batch(&mut batch);
+        assert!(batch.is_empty());
+        assert!(batch.capacity() >= 4);
+        assert_eq!(
+            *fates.lock().unwrap(),
+            [(1, Fate::Finished), (2, Fate::Finished)]
+        );
+
+        hot.complete();
+        batch.push(Tracked::new(3, &fates));
+        batch.push(Tracked::new(4, &fates));
+        hot.accept_batch(&mut batch);
+        assert!(batch.is_empty());
+        let recorded = fates.lock().unwrap();
+        assert_eq!(recorded.len(), 4);
+        assert!(matches!(recorded[2], (3, Fate::Failed(_))));
+        assert!(matches!(recorded[3], (4, Fate::Failed(_))));
     }
 }
