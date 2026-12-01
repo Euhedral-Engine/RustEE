@@ -33,7 +33,7 @@ channels, `Condvar`, blocking `std::fs` or `std::net` calls.
 ## `AsyncIo`
 
 `AsyncIo` does file and socket I/O that holds no worker: `read`, `write`, `send`, `recv`, `accept`,
-`open_path` (and `open_file` with raw flags on Linux), `rename`, `file_len`, `send_to` and `connect` each
+`open_path` (and `open_file` with raw flags on Linux), `rename`, `rename_durable`, `file_len`, `send_to` and `connect` each
 return at once, and the operation's `IoDone` (its buffer back, and the bytes moved or the error)
 reaches the `IoThen` continuation, which builds the frame the source emits. If a submission is refused
 before anything starts (invalid arguments, a completed source, too many submitting threads, or an
@@ -74,6 +74,15 @@ buffers or plan its reads from it: `statx(2)` of the descriptor through the ring
 call does not wait on the file). `then` gets `io::Result<u64>`: the size at the moment the kernel looked, or the
 system's error (a bad descriptor ends with `EBADF` on Linux and Android, `ERROR_INVALID_HANDLE` (6) on Windows). The file must stay open until `then` runs. Where the length
 does not fit a `usize` (a 32-bit target) it ends with an overflow error.
+
+`rename_durable(from, to, then)` atomically replaces `to` with `from` and flushes the destination directory
+entry to stable storage. On Linux and Android it runs a four-step state machine (`renameat(2)`, `openat(2)` on
+`to`'s parent directory with `O_RDONLY | O_DIRECTORY | O_CLOEXEC`, full `fsync(2)` on that directory descriptor,
+and `close(2)`); on Windows it calls `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH` on
+the OS thread pool. Callers that want `from`'s data durable before the replacement becomes visible must still
+sync `from` before calling `rename_durable`. Paths containing an interior NUL byte are refused at entry with
+`InvalidInput` naming the rejected path and leaving `then` intact and uncalled. Use `rename` when parent
+directory durability is not needed.
 
 `socket_for(addr)` makes the socket a client's `connect` needs: a new, unconnected stream socket of the address's
 family (IPv4 or IPv6), owned by the result, so that dropping it closes it. The standard library cannot make one
@@ -117,7 +126,7 @@ internally, each landing at its own offset. `read` stays as it was, for a `Vec`-
   kernel ring for both (Windows 11 22H2 and later; not one emulated in user mode). The ring
   functions are looked up at run time, so the library still loads where they are missing. A file
   keeps its route: IoRing refuses a handle that belongs to a completion port. `AsyncIoOptions { windows_ioring: false, ..AsyncIoOptions::default() }` forces the port (`IoBackend::Iocp`; otherwise `backend()` returns `IoBackend::IoRing` when a kernel ring is active).
-  Windows has no asynchronous open, rename or file length, so those run on the OS thread pool and leave their
+  Windows has no asynchronous open, rename, durable rename or file length, so those run on the OS thread pool and leave their
   result in a queue the poll drains: the one place the crate uses threads it did not create. Handles must be
   opened for overlapped I/O (`open_path` does, and so do Rust's sockets) and must not skip the port
   on success; a handle that would block or never complete is refused. A handle joins the engine's
@@ -190,7 +199,7 @@ assert_eq!(io.backend(), IoBackend::Iocp);
   file operation holds a worker for the length of its piece, and path calls (`open_path`, `rename`) for as long
   as the file system takes. It is a correct fallback, not a fast one.
 - **Everything the io_uring engine offers is offered:** reads (into a `Vec` or caller memory), writes, sends,
-  receives, accept, connect, datagrams, `open_path`, `open_file`, `rename`, `file_len`, and `send_with`, `recv_with`,
+  receives, accept, connect, datagrams, `open_path`, `open_file`, `rename`, `rename_durable`, `file_len`, and `send_with`, `recv_with`,
   `accept_with`, `connect_with` with limits and `cancel`. A limit or cancel is looked at before every step, so it ends
   an operation that waits for a socket and one between two pieces. A connect makes a blocking socket non-blocking for its
   handshake and puts its flags back when it ends (also when the `AsyncIo` is dropped first). An accept on a

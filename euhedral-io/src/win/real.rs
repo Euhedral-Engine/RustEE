@@ -783,6 +783,19 @@ impl Sys for RealSys {
         if ok == 0 { Err(last_error()) } else { Ok(()) }
     }
 
+    fn rename_durable(&self, from: &Path, to: &Path) -> io::Result<()> {
+        let (from, to) = (wide(from)?, wide(to)?);
+        // SAFETY: NUL-terminated wide paths.
+        let ok = unsafe {
+            MoveFileExW(
+                from.as_ptr(),
+                to.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 { Err(last_error()) } else { Ok(()) }
+    }
+
     fn file_len(&self, file: Handle) -> io::Result<u64> {
         let mut len = 0i64;
         // SAFETY: `len` is a live `i64`; the handle is the caller's open file.

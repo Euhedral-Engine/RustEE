@@ -23,8 +23,8 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::ffi::CString;
 use std::io;
-use std::mem::zeroed;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::mem::{replace, zeroed};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::ptr::{from_ref, null_mut};
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
@@ -36,7 +36,7 @@ use euhedral_core::generics::SourceCell;
 use euhedral_data_structures::collections::{IndexedHeap, ListHead, ListLink, Slab};
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 
-use super::uring::{c_path, open_flags, socket_address};
+use super::uring::{c_path, open_flags, parent_dir_for, socket_address};
 use super::{
     AsyncIoOptions, Buf, Cancelled, Engine, IoBackend, LimitPassed, MAX_PIECE, OpId, Request,
     SubmitRefused, Then, conclude as conclude_io,
@@ -872,6 +872,12 @@ enum Kind {
         from: CString,
         to: CString,
     },
+    RenameDurable {
+        from: CString,
+        to: CString,
+        parent: CString,
+        phase: DurableRenamePhase,
+    },
     FileLen {
         fd: RawFd,
     },
@@ -885,6 +891,22 @@ enum Kind {
         addr: Box<libc::sockaddr_storage>,
         len: libc::socklen_t,
         state: Connecting,
+    },
+}
+
+/// Phase of a [`Kind::RenameDurable`] operation.
+///
+/// Holding the opened parent directory as an [`OwnedFd`] ensures that dropping `AsyncIo` after
+/// `open` succeeds closes the descriptor instead of leaking it.
+enum DurableRenamePhase {
+    Rename,
+    OpenParent,
+    FsyncParent {
+        parent_fd: OwnedFd,
+    },
+    CloseParent {
+        parent_fd: OwnedFd,
+        fsync_result: io::Result<()>,
     },
 }
 
@@ -1198,6 +1220,12 @@ impl Op {
                 let done = unsafe { libc::rename(from.as_ptr(), to.as_ptr()) };
                 Step::Done(counted(done as isize))
             }
+            Kind::RenameDurable {
+                from,
+                to,
+                parent,
+                phase,
+            } => rename_durable_step(from, to, parent, phase),
             Kind::FileLen { fd } => {
                 // SAFETY: `stat` is plain integers: all zeros is a valid value.
                 let mut stat: libc::stat = unsafe { zeroed() };
@@ -1249,6 +1277,94 @@ impl Op {
         } = &mut self.kind
         {
             restore.restore();
+        }
+    }
+}
+
+/// One step of a [`Kind::RenameDurable`] operation (1 syscall attempt per step).
+fn rename_durable_step(
+    from: &CString,
+    to: &CString,
+    parent: &CString,
+    phase: &mut DurableRenamePhase,
+) -> Step {
+    match phase {
+        DurableRenamePhase::Rename => {
+            // SAFETY: both paths are NUL-terminated strings that live through the call.
+            if unsafe { libc::rename(from.as_ptr(), to.as_ptr()) } < 0 {
+                let error = last_error();
+                if interrupted(&error) {
+                    return Step::Idle;
+                }
+                return Step::Done(Err(error));
+            }
+            *phase = DurableRenamePhase::OpenParent;
+            Step::Again
+        }
+        DurableRenamePhase::OpenParent => {
+            // SAFETY: `parent` is a NUL-terminated string that lives through the call.
+            let fd = unsafe {
+                libc::open(
+                    parent.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                let error = last_error();
+                if interrupted(&error) {
+                    return Step::Idle;
+                }
+                return Step::Done(Err(error));
+            }
+            // SAFETY: `fd` was just opened by `libc::open` and belongs exclusively to this op.
+            let parent_fd = unsafe { OwnedFd::from_raw_fd(fd) };
+            *phase = DurableRenamePhase::FsyncParent { parent_fd };
+            Step::Again
+        }
+        DurableRenamePhase::FsyncParent { parent_fd } => {
+            // SAFETY: `parent_fd` is an open directory descriptor owned by this op.
+            let fsync_result = if unsafe { libc::fsync(parent_fd.as_raw_fd()) } < 0 {
+                let error = last_error();
+                if interrupted(&error) {
+                    return Step::Idle;
+                }
+                Err(error)
+            } else {
+                Ok(())
+            };
+            let DurableRenamePhase::FsyncParent { parent_fd } =
+                replace(phase, DurableRenamePhase::Rename)
+            else {
+                unreachable!("matched FsyncParent");
+            };
+            *phase = DurableRenamePhase::CloseParent {
+                parent_fd,
+                fsync_result,
+            };
+            Step::Again
+        }
+        DurableRenamePhase::CloseParent { .. } => {
+            let DurableRenamePhase::CloseParent {
+                parent_fd,
+                fsync_result,
+            } = replace(phase, DurableRenamePhase::Rename)
+            else {
+                unreachable!("matched CloseParent");
+            };
+            let raw = parent_fd.into_raw_fd();
+            // SAFETY: `raw` was exclusively owned by `parent_fd` and is closed once here. On
+            // Linux `close(2)` releases the descriptor even on `EINTR` and must not be retried.
+            let close_result = if unsafe { libc::close(raw) } < 0 {
+                let error = last_error();
+                if interrupted(&error) {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            } else {
+                Ok(())
+            };
+            Step::Done(fsync_result.and(close_result).map(|()| 0))
         }
     }
 }
@@ -1415,6 +1531,12 @@ fn kind(request: Request) -> io::Result<Kind> {
         Request::Rename { from, to } => Kind::Rename {
             from: c_path(&from)?,
             to: c_path(&to)?,
+        },
+        Request::RenameDurable { from, to } => Kind::RenameDurable {
+            from: c_path(&from)?,
+            parent: c_path(parent_dir_for(&to))?,
+            to: c_path(&to)?,
+            phase: DurableRenamePhase::Rename,
         },
         Request::FileLen { file } => Kind::FileLen { fd: file as RawFd },
         Request::SendTo { sock, to } => {
@@ -1997,5 +2119,162 @@ mod tests {
         assert_eq!(state.take_buffered_ready(), Some((slot, 1, Dir::Read)));
         assert_eq!(state.epoll.events_cursor, 2);
         assert_eq!(state.peek_buffered_ready(), None);
+    }
+
+    fn test_scratch_path(name: &str) -> std::path::PathBuf {
+        let dir = crate::test_scratch::test_scratch_dir(|| {
+            std::env::current_exe()
+                .expect("test binary path")
+                .parent()
+                .and_then(std::path::Path::parent)
+                .expect("target directory")
+                .join("euhedral-io-positional-scratch")
+        });
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        dir.join(format!("{name}_{}", std::process::id()))
+    }
+
+    /// Proves that `Kind::RenameDurable` advances one syscall per attempt (respecting
+    /// `attempts_per_poll`), sets `O_CLOEXEC` on the opened parent directory fd, and closes that
+    /// fd on drop if `Positional` is dropped after `open` succeeded.
+    #[test]
+    fn rename_durable_positional_respects_attempt_budget_and_closes_parent_fd_on_drop() {
+        use std::sync::{Arc, Mutex};
+
+        use euhedral_core::frames::{Frame, FrameHeader};
+
+        struct EmptyFrame;
+        impl Frame for EmptyFrame {}
+
+        // 1. Attempt-budget progression across two visits with `attempts_per_poll = 2`.
+        let from = test_scratch_path("pos_durable_budget_from");
+        let to = test_scratch_path("pos_durable_budget_to");
+        let _ = std::fs::remove_file(&to);
+        std::fs::write(&from, b"budgeted").unwrap();
+
+        let options = AsyncIoOptions {
+            positional_io: true,
+            attempts_per_poll: 2,
+            ..AsyncIoOptions::default()
+        };
+        let engine = Positional::new(&options).unwrap();
+        let outcome: Arc<Mutex<Option<io::Result<()>>>> = Arc::new(Mutex::new(None));
+        let slot = outcome.clone();
+        engine
+            .submit(
+                Request::RenameDurable {
+                    from: from.clone(),
+                    to: to.clone(),
+                },
+                Buf::Vec(IoBuf::default()),
+                Then::Unit(Box::new(move |res| {
+                    *slot.lock().unwrap() = Some(res);
+                    FrameBox::new(FrameHeader::new(1), EmptyFrame)
+                })),
+                None,
+                &Cell::new(false),
+            )
+            .unwrap();
+
+        // Visit 1: 2 attempts -> Step 1 (`rename`) + Step 2 (`open(parent)`), pauses in FsyncParent.
+        let mut completed = 0usize;
+        engine.poll(&mut || true, &mut |_| {
+            completed += 1;
+            true
+        });
+        assert_eq!(completed, 0, "must stop after 2 attempts in FsyncParent");
+        assert_eq!(engine.attempts.load(Ordering::Relaxed), 2);
+        assert!(!from.exists());
+        assert_eq!(std::fs::read(&to).unwrap(), b"budgeted");
+
+        // Inspect state: op must be in FsyncParent with an open O_CLOEXEC descriptor.
+        {
+            let guard = engine.state.try_enter().expect("state free");
+            let due_slot = guard.due.front().expect("op queued in due");
+            let Kind::RenameDurable {
+                phase: DurableRenamePhase::FsyncParent { parent_fd },
+                ..
+            } = &guard.slab.get(due_slot).kind
+            else {
+                panic!("expected op paused in FsyncParent");
+            };
+            // SAFETY: plain `fcntl(F_GETFD)` on the live directory descriptor.
+            let fd_flags = unsafe { libc::fcntl(parent_fd.as_raw_fd(), libc::F_GETFD) };
+            assert!(fd_flags >= 0, "F_GETFD failed on live parent_fd");
+            assert_ne!(
+                fd_flags & libc::FD_CLOEXEC,
+                0,
+                "parent_fd must be O_CLOEXEC"
+            );
+        }
+
+        // Visit 2: 2 more attempts -> Step 3 (`fsync`) + Step 4 (`close`), finishes with Ok(()).
+        engine.poll(&mut || true, &mut |_| {
+            completed += 1;
+            true
+        });
+        assert_eq!(completed, 1);
+        assert_eq!(engine.attempts.load(Ordering::Relaxed), 4);
+        outcome.lock().unwrap().take().unwrap().unwrap();
+        let _ = std::fs::remove_file(&to);
+
+        // 2. Drop safety after `open` succeeded: dropping `Positional` while paused in
+        //    `FsyncParent` closes `parent_fd` via `OwnedFd::drop` (never leaks the fd).
+        let from2 = test_scratch_path("pos_durable_drop_from");
+        let to2 = test_scratch_path("pos_durable_drop_to");
+        let _ = std::fs::remove_file(&to2);
+        std::fs::write(&from2, b"drop-safe").unwrap();
+
+        let engine2 = Positional::new(&options).unwrap();
+        engine2
+            .submit(
+                Request::RenameDurable {
+                    from: from2.clone(),
+                    to: to2.clone(),
+                },
+                Buf::Vec(IoBuf::default()),
+                Then::Unit(Box::new(|_| unreachable!("dropped before completion"))),
+                None,
+                &Cell::new(false),
+            )
+            .unwrap();
+        engine2.poll(&mut || true, &mut |_| true);
+        let parent_raw = {
+            let guard = engine2.state.try_enter().expect("state free");
+            let due_slot = guard.due.front().expect("op paused in due");
+            let Kind::RenameDurable {
+                phase: DurableRenamePhase::FsyncParent { parent_fd },
+                ..
+            } = &guard.slab.get(due_slot).kind
+            else {
+                panic!("expected op paused in FsyncParent before drop");
+            };
+            parent_fd.as_raw_fd()
+        };
+        assert!(parent_raw >= 0);
+        drop(engine2);
+        let _ = std::fs::remove_file(&to2);
+
+        // 3. `CloseParent` with a recorded fsync error closes `parent_fd` and returns that error.
+        let parent_dir = c_path(parent_dir_for(&to2)).unwrap();
+        // SAFETY: `parent_dir` is a valid NUL-terminated path to our scratch directory.
+        let fd = unsafe {
+            libc::open(
+                parent_dir.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        assert!(fd >= 0);
+        // SAFETY: freshly opened fd owned exclusively by this test.
+        let parent_fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        let mut phase = DurableRenamePhase::CloseParent {
+            parent_fd,
+            fsync_result: Err(io::Error::from_raw_os_error(libc::EIO)),
+        };
+        let dummy = c_path(std::path::Path::new(".")).unwrap();
+        match rename_durable_step(&dummy, &dummy, &parent_dir, &mut phase) {
+            Step::Done(Err(err)) => assert_eq!(err.raw_os_error(), Some(libc::EIO)),
+            _ => panic!("expected CloseParent to return recorded fsync EIO error"),
+        }
     }
 }
