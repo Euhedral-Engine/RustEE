@@ -1459,6 +1459,21 @@ fn invalid(what: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, what)
 }
 
+/// Validates that `offset + len` fits in `u64`, refusing arithmetic overflow at entry.
+fn validate_offset_len(offset: u64, len: usize) -> io::Result<()> {
+    if u64::try_from(len)
+        .ok()
+        .and_then(|n| offset.checked_add(n))
+        .is_none()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("offset {offset} + length {len} overflows u64"),
+        ));
+    }
+    Ok(())
+}
+
 fn refused_io(refused: SubmitRefused) -> Refused<IoThen, IoBuf> {
     let SubmitRefused { error, buf, then } = refused;
     let Buf::Vec(buf) = buf else {
@@ -1729,6 +1744,9 @@ impl AsyncIo {
                 buf,
             });
         }
+        if let Err(error) = validate_offset_len(offset, buf.bytes.len()) {
+            return Err(Refused { error, then, buf });
+        }
         let file = raw_file(file);
         let piece = self.read_piece;
         self.submit(
@@ -1762,6 +1780,9 @@ impl AsyncIo {
                 then,
                 buf,
             });
+        }
+        if let Err(error) = validate_offset_len(offset, buf.bytes.len()) {
+            return Err(Refused { error, then, buf });
         }
         let piece = match self.read_piece_of(options) {
             Ok(piece) => piece,
@@ -1824,6 +1845,9 @@ impl AsyncIo {
                 buf,
             });
         }
+        if let Err(error) = validate_offset_len(offset, buf.len()) {
+            return Err(Refused { error, then, buf });
+        }
         let piece = match self.read_piece_of(options) {
             Ok(piece) => piece,
             Err(error) => return Err(Refused { error, then, buf }),
@@ -1861,6 +1885,9 @@ impl AsyncIo {
                 then,
                 buf,
             });
+        }
+        if let Err(error) = validate_offset_len(offset, buf.filled) {
+            return Err(Refused { error, then, buf });
         }
         let file = raw_file(file);
         self.submit(Request::Write { file, offset }, buf.into(), Then::Io(then))
@@ -3723,5 +3750,230 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::Other);
         assert!(err.to_string().contains("complete"));
         assert_eq!(io.pending(), 0);
+    }
+
+    #[test]
+    fn offset_overflow_refuses_reads_and_writes_at_entry_and_allows_u64_max_boundary() {
+        let overflow_cases = [(u64::MAX - 10, 32usize), (u64::MAX, 1usize)];
+
+        for io in all_backends() {
+            for (offset, len) in overflow_cases {
+                // `read`
+                let (then, dropped) = tracked_io_then(100);
+                let refused = io
+                    .read(
+                        dummy_file(),
+                        offset,
+                        IoBuf {
+                            bytes: vec![0x5A; len],
+                            filled: 0,
+                        },
+                        then,
+                    )
+                    .unwrap_err();
+                assert!(!dropped.load(Ordering::Acquire));
+                assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+                let msg = refused.error.to_string();
+                assert!(msg.contains(&offset.to_string()), "msg={msg}");
+                assert!(msg.contains(&len.to_string()), "msg={msg}");
+                assert_eq!(refused.buf.bytes, vec![0x5A; len]);
+                assert_eq!(io.pending(), 0);
+                assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+                let frame = downcast_recovered((refused.then)(IoDone {
+                    buf: refused.buf,
+                    result: Err(refused.error),
+                }));
+                assert_eq!(frame.guard_id, 100);
+                assert!(dropped.load(Ordering::Acquire));
+
+                // `read_with`
+                let (then, dropped) = tracked_io_then(101);
+                let refused = io
+                    .read_with(
+                        dummy_file(),
+                        offset,
+                        IoBuf {
+                            bytes: vec![0x6B; len],
+                            filled: 0,
+                        },
+                        ReadOptions::with_piece(16),
+                        then,
+                    )
+                    .unwrap_err();
+                assert!(!dropped.load(Ordering::Acquire));
+                assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+                let msg = refused.error.to_string();
+                assert!(msg.contains(&offset.to_string()), "msg={msg}");
+                assert!(msg.contains(&len.to_string()), "msg={msg}");
+                assert_eq!(refused.buf.bytes, vec![0x6B; len]);
+                assert_eq!(io.pending(), 0);
+                assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+                drop(refused);
+                assert!(dropped.load(Ordering::Acquire));
+
+                // `read_into`
+                let (mem, mem_dropped) = OwnedMemory::new(102, vec![0x7C; len]);
+                let (then, then_dropped) = tracked_owned_then(102);
+                let refused = io.read_into(dummy_file(), offset, mem, then).unwrap_err();
+                assert!(!mem_dropped.load(Ordering::Acquire));
+                assert!(!then_dropped.load(Ordering::Acquire));
+                assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+                let msg = refused.error.to_string();
+                assert!(msg.contains(&offset.to_string()), "msg={msg}");
+                assert!(msg.contains(&len.to_string()), "msg={msg}");
+                assert_eq!(refused.buf.tag, 102);
+                assert_eq!(refused.buf.bytes, vec![0x7C; len]);
+                assert_eq!(io.pending(), 0);
+                assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+                drop(refused);
+                assert!(mem_dropped.load(Ordering::Acquire));
+                assert!(then_dropped.load(Ordering::Acquire));
+
+                // `read_into_with`
+                let (mem, mem_dropped) = OwnedMemory::new(103, vec![0x8D; len]);
+                let (then, then_dropped) = tracked_owned_then(103);
+                let refused = io
+                    .read_into_with(dummy_file(), offset, mem, ReadOptions::with_piece(16), then)
+                    .unwrap_err();
+                assert!(!mem_dropped.load(Ordering::Acquire));
+                assert!(!then_dropped.load(Ordering::Acquire));
+                assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+                let msg = refused.error.to_string();
+                assert!(msg.contains(&offset.to_string()), "msg={msg}");
+                assert!(msg.contains(&len.to_string()), "msg={msg}");
+                assert_eq!(refused.buf.tag, 103);
+                assert_eq!(refused.buf.bytes, vec![0x8D; len]);
+                assert_eq!(io.pending(), 0);
+                assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+                drop(refused);
+                assert!(mem_dropped.load(Ordering::Acquire));
+                assert!(then_dropped.load(Ordering::Acquire));
+
+                // `write`
+                let (then, dropped) = tracked_io_then(104);
+                let refused = io
+                    .write(
+                        dummy_file(),
+                        offset,
+                        IoBuf {
+                            bytes: vec![0x9E; len],
+                            filled: len,
+                        },
+                        then,
+                    )
+                    .unwrap_err();
+                assert!(!dropped.load(Ordering::Acquire));
+                assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+                let msg = refused.error.to_string();
+                assert!(msg.contains(&offset.to_string()), "msg={msg}");
+                assert!(msg.contains(&len.to_string()), "msg={msg}");
+                assert_eq!(refused.buf.bytes, vec![0x9E; len]);
+                assert_eq!(refused.buf.filled, len);
+                assert_eq!(io.pending(), 0);
+                assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+                drop(refused);
+                assert!(dropped.load(Ordering::Acquire));
+            }
+
+            // On a completed source, overflowing (offset, len) is still refused at entry with
+            // `InvalidInput`, while the exact boundary `offset + len == u64::MAX` passes entry
+            // validation and reaches `submit` (refused as complete with `ErrorKind::Other`).
+            io.complete();
+
+            for len in [1usize, 32usize] {
+                let boundary = u64::MAX - len as u64;
+
+                let (then, dropped) = tracked_io_then(110);
+                let refused = io
+                    .read(
+                        dummy_file(),
+                        boundary,
+                        IoBuf {
+                            bytes: vec![1; len],
+                            filled: 0,
+                        },
+                        then,
+                    )
+                    .unwrap_err();
+                assert!(!dropped.load(Ordering::Acquire));
+                assert_eq!(refused.error.kind(), io::ErrorKind::Other);
+                drop(refused);
+
+                let (then, dropped) = tracked_io_then(111);
+                let refused = io
+                    .read_with(
+                        dummy_file(),
+                        boundary,
+                        IoBuf {
+                            bytes: vec![2; len],
+                            filled: 0,
+                        },
+                        ReadOptions::with_piece(16),
+                        then,
+                    )
+                    .unwrap_err();
+                assert!(!dropped.load(Ordering::Acquire));
+                assert_eq!(refused.error.kind(), io::ErrorKind::Other);
+                drop(refused);
+
+                let (mem, mem_dropped) = OwnedMemory::new(112, vec![3; len]);
+                let (then, then_dropped) = tracked_owned_then(112);
+                let refused = io.read_into(dummy_file(), boundary, mem, then).unwrap_err();
+                assert!(!mem_dropped.load(Ordering::Acquire));
+                assert!(!then_dropped.load(Ordering::Acquire));
+                assert_eq!(refused.error.kind(), io::ErrorKind::Other);
+                drop(refused);
+
+                let (mem, mem_dropped) = OwnedMemory::new(113, vec![4; len]);
+                let (then, then_dropped) = tracked_owned_then(113);
+                let refused = io
+                    .read_into_with(
+                        dummy_file(),
+                        boundary,
+                        mem,
+                        ReadOptions::with_piece(16),
+                        then,
+                    )
+                    .unwrap_err();
+                assert!(!mem_dropped.load(Ordering::Acquire));
+                assert!(!then_dropped.load(Ordering::Acquire));
+                assert_eq!(refused.error.kind(), io::ErrorKind::Other);
+                drop(refused);
+
+                let (then, dropped) = tracked_io_then(114);
+                let refused = io
+                    .write(
+                        dummy_file(),
+                        boundary,
+                        IoBuf {
+                            bytes: vec![5; len],
+                            filled: len,
+                        },
+                        then,
+                    )
+                    .unwrap_err();
+                assert!(!dropped.load(Ordering::Acquire));
+                assert_eq!(refused.error.kind(), io::ErrorKind::Other);
+                drop(refused);
+            }
+
+            // `write` checks `buf.filled`, not `buf.bytes.len()`: `offset + filled == u64::MAX`
+            // passes entry validation even if `offset + bytes.len()` would wrap.
+            let (then, dropped) = tracked_io_then(115);
+            let refused = io
+                .write(
+                    dummy_file(),
+                    u64::MAX - 10,
+                    IoBuf {
+                        bytes: vec![6; 32],
+                        filled: 10,
+                    },
+                    then,
+                )
+                .unwrap_err();
+            assert!(!dropped.load(Ordering::Acquire));
+            assert_eq!(refused.error.kind(), io::ErrorKind::Other);
+            drop(refused);
+        }
     }
 }
