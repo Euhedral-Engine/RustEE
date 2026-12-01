@@ -16,13 +16,13 @@ pub type PartitionedSpmcQueue<T> = PartitionedQueue<T, Single, Multi, TaggedSlot
 /// Multiple producers, multiple consumers.
 pub type PartitionedMpmcQueue<T> = PartitionedQueue<T, Multi, Multi, TaggedSlot<T>>;
 
-/// Single producer, single consumer backed by 8-byte [`PointerSlot`]s.
+/// Single producer, single consumer backed by single-word [`PointerSlot`]s.
 pub type PartitionedPointerSpscQueue<T> = PartitionedQueue<T, Single, Single, PointerSlot<T>>;
-/// Multiple producers, single consumer backed by 8-byte [`PointerSlot`]s.
+/// Multiple producers, single consumer backed by single-word [`PointerSlot`]s.
 pub type PartitionedPointerMpscQueue<T> = PartitionedQueue<T, Multi, Single, PointerSlot<T>>;
-/// Single producer, multiple consumers backed by 8-byte [`PointerSlot`]s.
+/// Single producer, multiple consumers backed by single-word [`PointerSlot`]s.
 pub type PartitionedPointerSpmcQueue<T> = PartitionedQueue<T, Single, Multi, PointerSlot<T>>;
-/// Multiple producers, multiple consumers backed by 8-byte [`PointerSlot`]s.
+/// Multiple producers, multiple consumers backed by single-word [`PointerSlot`]s.
 pub type PartitionedPointerMpmcQueue<T> = PartitionedQueue<T, Multi, Multi, PointerSlot<T>>;
 
 /// An unbounded queue made of independent partitions.

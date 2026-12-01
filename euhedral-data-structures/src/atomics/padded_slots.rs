@@ -31,6 +31,10 @@ impl<A: Default> PaddedSlots<A> {
 /// Computes `(stride_shift, padded_len)`, stepping `stride_shift` down by 1 until the backing
 /// array fits in `i32::MAX`.
 fn compute_layout(length: usize, pad128: bool) -> (u8, usize) {
+    assert!(
+        length <= i32::MAX as usize,
+        "length {length} is too large to pad"
+    );
     let mut stride_shift = if pad128 {
         PaddedSlots::<()>::SHIFT_128
     } else {
@@ -146,5 +150,21 @@ mod tests {
     fn stride_shift_panics_when_even_shift_1_exceeds_i32_max() {
         let too_large = (i32::MAX as usize / 2) + 1;
         let _ = compute_layout(too_large, false);
+    }
+
+    #[test]
+    fn compute_layout_rejects_huge_lengths_without_shift_overflow() {
+        for (length, pad128) in [
+            (1usize << 60, true),
+            (1usize << 61, false),
+            (usize::MAX, false),
+            (usize::MAX, true),
+        ] {
+            let result = std::panic::catch_unwind(|| compute_layout(length, pad128));
+            assert!(
+                result.is_err(),
+                "expected panic for length={length} pad128={pad128}"
+            );
+        }
     }
 }

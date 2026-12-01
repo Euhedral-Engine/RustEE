@@ -28,7 +28,8 @@ use std::sync::atomic::{AtomicUsize, Ordering, fence};
 /// State that only a source's `pull` and `request` (and actions `serialize` runs) touch.
 ///
 /// Entry takes a claim, a compare-and-set of the entering thread's token into `inside` (`SeqCst` on
-/// success, `Relaxed` on failure), and the guard's drop gives it back (`Release` store of 0;
+/// success and failure, so a failed claim participates in the `SeqCst` total order for Dekker
+/// wakeups), and the guard's drop gives it back (`Release` store of 0;
 /// [`SourceGuard::release_seq_cst`] uses a `Release` store and `SeqCst` fence for Dekker wakeups).
 /// The state is reached only through a guard, so at most one `&mut T` exists at a time in every
 /// build.
@@ -79,7 +80,7 @@ impl<T> SourceCell<T> {
         let token = thread_token();
         match self
             .inside
-            .compare_exchange(0, token, Ordering::SeqCst, Ordering::Relaxed)
+            .compare_exchange(0, token, Ordering::SeqCst, Ordering::SeqCst)
         {
             Ok(_) => Ok(SourceGuard {
                 cell: self,

@@ -21,7 +21,8 @@ pub(crate) const LINK: u8 = 2;
 /// and at least 2-byte aligned, so it can never collide with `null_mut()` (`EMPTY`) or `LINK_PTR`.
 const LINK_PTR: *mut u8 = ptr::without_provenance_mut(1);
 
-/// A pointer-sized owned type that can be stored directly inside an 8-byte [`PointerSlot`].
+/// A pointer-sized owned type that can be stored directly inside a single-word (8-byte on 64-bit)
+/// [`PointerSlot`].
 ///
 /// # Safety
 ///

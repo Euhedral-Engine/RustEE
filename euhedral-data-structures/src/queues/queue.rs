@@ -79,13 +79,13 @@ pub type SpmcQueue<T> = Queue<T, Single, Multi, TaggedSlot<T>>;
 /// Multiple producers, multiple consumers.
 pub type MpmcQueue<T> = Queue<T, Multi, Multi, TaggedSlot<T>>;
 
-/// Single producer, single consumer backed by 8-byte [`PointerSlot`]s.
+/// Single producer, single consumer backed by single-word [`PointerSlot`]s.
 pub type PointerSpscQueue<T> = Queue<T, Single, Single, PointerSlot<T>>;
-/// Multiple producers, single consumer backed by 8-byte [`PointerSlot`]s.
+/// Multiple producers, single consumer backed by single-word [`PointerSlot`]s.
 pub type PointerMpscQueue<T> = Queue<T, Multi, Single, PointerSlot<T>>;
-/// Single producer, multiple consumers backed by 8-byte [`PointerSlot`]s.
+/// Single producer, multiple consumers backed by single-word [`PointerSlot`]s.
 pub type PointerSpmcQueue<T> = Queue<T, Single, Multi, PointerSlot<T>>;
-/// Multiple producers, multiple consumers backed by 8-byte [`PointerSlot`]s.
+/// Multiple producers, multiple consumers backed by single-word [`PointerSlot`]s.
 pub type PointerMpmcQueue<T> = Queue<T, Multi, Multi, PointerSlot<T>>;
 
 /// An unbounded or bounded FIFO queue, generic over its producer and consumer roles and slot

@@ -14,7 +14,8 @@ use std::ops::{Deref, DerefMut};
 /// A claimer that loses the compare-and-set never waits: it writes what it wants before it tries (a pending
 /// request), and the holder looks for it after it lets go.
 ///
-/// - [`try_claim`](Self::try_claim) is a compare-and-set (`SeqCst` on success, `Relaxed` on failure).
+/// - [`try_claim`](Self::try_claim) is a compare-and-set (`SeqCst` on success and failure, so a
+///   failed claim still participates in the `SeqCst` total order for Dekker wakeups).
 /// - Dropping the guard stores `false` with release ordering, enough to hand the state to the next claimer.
 /// - [`ClaimGuard::release_seq_cst`] stores `false` with release ordering and then executes a
 ///   `SeqCst` fence, issuing a single StoreLoad barrier that orders subsequent reads (a queue's
@@ -52,7 +53,7 @@ impl<T> ClaimCell<T> {
     #[inline]
     pub fn try_claim(&self) -> Option<ClaimGuard<'_, T>> {
         self.claimed
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .ok()
             .map(|_| ClaimGuard {
                 cell: self,
