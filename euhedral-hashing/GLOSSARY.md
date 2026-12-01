@@ -13,12 +13,23 @@ and hashes are unsigned `u64`.
 **BASE_SEED** ([`hasher_api::BASE_SEED`](src/hasher_api.rs)): the default seed, `0x9e37_79b9_7f4a_7c15`.
 `mix_with_zero_check` returns it in place of zero.
 
+**BASE_SEED32** ([`hasher_api::BASE_SEED32`](src/hasher_api.rs)): the 32-bit golden ratio constant,
+`0x9E37_79B9` (the top 32 bits of `BASE_SEED`). `mix32_with_zero_check` returns it in place of zero.
+
 **mix** ([`hasher_api::mix`](src/hasher_api.rs)): the XXH64 avalanche step on its own.
 
 **mix_with_zero_check** ([`hasher_api::mix_with_zero_check`](src/hasher_api.rs)): `mix`, except that it
 never returns `0` (it returns `BASE_SEED` instead), for places where zero means "unset".
 `FrameHeader::randomize_hash` XORs it with the id hash, so a randomized routing hash never equals the id
 hash.
+
+**mix32** ([`hasher_api::mix32`](src/hasher_api.rs)): the 32-bit XXH32 avalanche step on its own
+(`const fn`). It is an exact bijection over all `u32` values with `mix32(0) == 0`, suitable for
+dispersing 32-bit integer keys into power-of-two hash table buckets.
+
+**mix32_with_zero_check** ([`hasher_api::mix32_with_zero_check`](src/hasher_api.rs)): `mix32`, except
+that it never returns `0` (it maps `0` to `BASE_SEED32` instead), for 32-bit callers where zero means
+"unset".
 
 **combine** ([`hasher_api::combine`](src/hasher_api.rs)): mixes two hashes into one. It is order-sensitive:
 `combine(1, 2)` differs from `combine(2, 1)`.

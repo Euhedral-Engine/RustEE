@@ -5,7 +5,7 @@
 use crate::primitives::{self, P1, P2, P5, merge, round, tail1};
 use crate::{byte_hasher, string_hasher};
 
-pub use crate::primitives::{BASE_SEED, combine};
+pub use crate::primitives::{BASE_SEED, BASE_SEED32, combine};
 
 #[inline]
 pub fn hash_bytes(data: &[u8]) -> u64 {
@@ -88,4 +88,25 @@ pub fn mix_with_zero_check(hash: u64) -> u64 {
 #[inline]
 pub fn mix(hash: u64) -> u64 {
     primitives::mix(hash)
+}
+
+/// Applies the 32-bit xxHash (`XXH32`) avalanche finalizer to `hash`.
+///
+/// This is a bijection over all `u32` values with `mix32(0) == 0`, so `0` is the unique input
+/// whose mixed output is `0`. All arithmetic wraps.
+#[inline]
+pub const fn mix32(hash: u32) -> u32 {
+    primitives::mix32(hash)
+}
+
+/// Like [`mix32`], but never returns `0` so the result can be used where zero means "unset".
+///
+/// Maps `0` (the unique input whose [`mix32`] output is `0`) to [`BASE_SEED32`] and returns
+/// `mix32(hash)` for every other input.
+#[inline]
+pub const fn mix32_with_zero_check(hash: u32) -> u32 {
+    match mix32(hash) {
+        0 => BASE_SEED32,
+        mixed => mixed,
+    }
 }
