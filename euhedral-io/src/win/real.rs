@@ -35,10 +35,11 @@ use windows_sys::Win32::Networking::WinSock::{
     WSASend, WSASendTo, WSASocketW, WSAStartup, bind, closesocket, getsockname, setsockopt,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CREATE_ALWAYS, CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OVERLAPPED, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_FLAGS, FILE_WRITE_FLAGS_NONE, FindClose,
-    FindFirstFileW, FindNextFileW, GetFileAttributesW, GetFileSizeEx, HIORING,
+    BY_HANDLE_FILE_INFORMATION, CREATE_ALWAYS, CREATE_NEW, CreateDirectoryW, CreateFileW,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_WRITE_FLAGS, FILE_WRITE_FLAGS_NONE, FindClose, FindFirstFileW,
+    FindNextFileW, GetFileAttributesW, GetFileInformationByHandle, GetFileSizeEx, HIORING,
     INVALID_FILE_ATTRIBUTES, IORING_BUFFER_REF, IORING_BUFFER_REF_0, IORING_CAPABILITIES,
     IORING_CQE, IORING_CREATE_ADVISORY_FLAGS_NONE, IORING_CREATE_FLAGS,
     IORING_CREATE_REQUIRED_FLAGS_NONE, IORING_FEATURE_UM_EMULATION, IORING_HANDLE_REF,
@@ -78,6 +79,51 @@ impl Drop for FindGuard {
         // SAFETY: `self.0` is a valid search handle returned by `FindFirstFileW` and closed once.
         unsafe { FindClose(self.0) };
     }
+}
+
+/// Closes a Win32 `HANDLE` on drop.
+struct HandleGuard(HANDLE);
+
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is a valid handle returned by `CreateFileW` and closed once.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Returns whether `path_wide` resolves to an existing directory, following reparse points so
+/// dangling directory symlinks return `false`.
+fn is_existing_dir(path_wide: &[u16]) -> bool {
+    // SAFETY: `path_wide` is a NUL-terminated wide path.
+    let attrs = unsafe { GetFileAttributesW(path_wide.as_ptr()) };
+    if attrs == INVALID_FILE_ATTRIBUTES {
+        return false;
+    }
+    if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        // Follow the reparse point (omitting `FILE_FLAG_OPEN_REPARSE_POINT`): a dangling symlink
+        // fails to open, and a symlink targeting a non-directory lacks `FILE_ATTRIBUTE_DIRECTORY`.
+        // SAFETY: `path_wide` is NUL-terminated; default security; no template file.
+        let handle = unsafe {
+            CreateFileW(
+                path_wide.as_ptr(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let guard = HandleGuard(handle);
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: `guard.0` is a live handle and `info` is valid for writing.
+        let ok = unsafe { GetFileInformationByHandle(guard.0, &raw mut info) };
+        return ok != 0 && info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+    }
+    attrs & FILE_ATTRIBUTE_DIRECTORY != 0
 }
 
 /// A `Result` from the thread's last system error, for a call that reported failure.
@@ -815,8 +861,10 @@ impl Sys for RealSys {
         }
         let mut pattern = wide(path)?;
         pattern.pop();
-        if !matches!(pattern.last().copied(), Some(c) if c == u16::from(b'\\') || c == u16::from(b'/'))
-        {
+        if !matches!(
+            pattern.last().copied(),
+            Some(c) if c == u16::from(b'\\') || c == u16::from(b'/') || c == u16::from(b':')
+        ) {
             pattern.push(u16::from(b'\\'));
         }
         pattern.push(u16::from(b'*'));
@@ -918,9 +966,7 @@ impl Sys for RealSys {
                     if code == ERROR_ALREADY_EXISTS as i32
                         || code == ERROR_ACCESS_DENIED as i32 =>
                 {
-                    // SAFETY: `current_wide` is a NUL-terminated wide path.
-                    let attrs = unsafe { GetFileAttributesW(current_wide.as_ptr()) };
-                    if attrs != INVALID_FILE_ATTRIBUTES && attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                    if is_existing_dir(&current_wide) {
                         stack.pop();
                     } else {
                         return Err(error);

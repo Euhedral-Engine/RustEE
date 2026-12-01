@@ -1488,14 +1488,20 @@ pub(crate) fn check_path(path: &Path) -> io::Result<()> {
     {
         use std::os::unix::ffi::OsStrExt;
         if path.as_os_str().as_bytes().contains(&0) {
-            return Err(invalid("a path with a NUL byte"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("a path with a NUL byte: {path:?}"),
+            ));
         }
     }
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
         if path.as_os_str().encode_wide().any(|u| u == 0) {
-            return Err(invalid("a path with a NUL character"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("a path with a NUL character: {path:?}"),
+            ));
         }
     }
     Ok(())
@@ -3765,12 +3771,18 @@ mod tests {
     #[test]
     fn dir_ops_refuse_interior_nul_and_completed_source_with_then_untouched() {
         let nul_path = Path::new("dir\0entry");
+        let expected_path = format!("{nul_path:?}");
         for io in all_backends() {
             // Interior NUL is refused at entry for all three directory methods.
             let (then, dropped) = tracked_res_then::<Vec<DirEntry>>(70);
             let refused = io.list(nul_path, then).unwrap_err();
             assert!(!dropped.load(Ordering::Acquire));
             assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+            assert!(
+                refused.error.to_string().contains(&expected_path),
+                "expected error to name rejected path {expected_path}, got: {}",
+                refused.error
+            );
             let frame = downcast_recovered((refused.then)(Err(refused.error)));
             assert_eq!(frame.guard_id, 70);
             assert_eq!(frame.error_kind, io::ErrorKind::InvalidInput);
@@ -3779,6 +3791,11 @@ mod tests {
             let refused = io.create_dir(nul_path, then).unwrap_err();
             assert!(!dropped.load(Ordering::Acquire));
             assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+            assert!(
+                refused.error.to_string().contains(&expected_path),
+                "expected error to name rejected path {expected_path}, got: {}",
+                refused.error
+            );
             let frame = downcast_recovered((refused.then)(Err(refused.error)));
             assert_eq!(frame.guard_id, 71);
             assert_eq!(frame.error_kind, io::ErrorKind::InvalidInput);
@@ -3787,6 +3804,11 @@ mod tests {
             let refused = io.create_dir_all(nul_path, then).unwrap_err();
             assert!(!dropped.load(Ordering::Acquire));
             assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+            assert!(
+                refused.error.to_string().contains(&expected_path),
+                "expected error to name rejected path {expected_path}, got: {}",
+                refused.error
+            );
             let frame = downcast_recovered((refused.then)(Err(refused.error)));
             assert_eq!(frame.guard_id, 72);
             assert_eq!(frame.error_kind, io::ErrorKind::InvalidInput);
