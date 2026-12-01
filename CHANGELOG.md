@@ -73,6 +73,12 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 | 2026-10-26 | graph | Add Windows IoRing/IOCP engine, open_path, AsyncIoOptions, and rename default feature to async-io | Update Cargo feature references from `io-uring` to `async-io` -- [Details](docs/changelog/2026-10.md#asyncio-on-windows-2026-10-26) |
 | 2026-10-23 | core | Rename ControlPlaneCache::drain and drain_while to greedy and greedy_while | Rename `cache.drain(..)` / `cache.drain_while(..)` to `cache.greedy(..)` / `cache.greedy_while(..)` -- [Details](docs/changelog/2026-10.md#greedy-not-drain-for-holding-a-partition-while-its-frames-run-2026-10-23) |
 
+## 2026-12
+
+| Date | Crates | Label | Upgrade Impact | Summary | Details |
+|---|---|---|---|---|---|
+| 2026-12-01 | build, benchmarks, docs | `perf` | None | Enable fat LTO and codegen-units=1 in Cargo/Bazel release profiles, add target-CPU Bazel configs, and document PGO/BOLT | [Entry](docs/changelog/2026-12.md#fat-lto-single-codegen-unit-bazel-target-cpu-release-configs-and-pgobolt-workflow-docs-build-euhedral-benchmarks-2026-12-01) |
+
 ## 2026-11
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
