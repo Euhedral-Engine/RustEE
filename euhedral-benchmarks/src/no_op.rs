@@ -53,7 +53,7 @@ pub struct Slot {
 /// no locked instruction); only the shared fallback keeps the add.
 pub struct Tally {
     id: u64,
-    counters: Box<[CachePadded<AtomicI64>]>,
+    counters: Arc<[CachePadded<AtomicI64>]>,
     cpus: usize,
     workers: CpuSet,
     claimed: Vec<AtomicBool>,
@@ -122,9 +122,9 @@ impl Tally {
         })
     }
 
-    /// The value of cell `index`, read with sequential consistency.
+    /// The value of cell `index`, read with acquire ordering.
     pub fn get(&self, index: usize) -> i64 {
-        self.counters[index].load(Ordering::SeqCst)
+        self.counters[index].load(Ordering::Acquire)
     }
 
     /// Adds `value` to cell `index` with release ordering.
@@ -196,9 +196,9 @@ impl Tally {
     pub fn increment(&self) {
         let entry = self.resolved();
         // SAFETY: `entry.tally_id == self.id` guarantees `entry.cell` was derived from
-        // `self.counters` (a heap-allocated `Box<[CachePadded<AtomicI64>]>` whose backing slice is
-        // never reallocated or replaced), and `&self` keeps `self.counters` live for the duration
-        // of this call.
+        // `self.counters` (a heap-allocated `Arc<[CachePadded<AtomicI64>]>` with shared
+        // provenance that is never reallocated and is not invalidated by moving `Tally` by value),
+        // and `&self` keeps `self.counters` live for the duration of this call.
         let cell = unsafe { &*entry.cell };
         if entry.slot.owned {
             let count = cell.load(Ordering::Relaxed);
@@ -288,7 +288,7 @@ impl Frame for NoOpFrame {
 /// and the next request on that thread takes it, so a frame crosses no core between two uses unless the work moved.
 const POOL_CAP: usize = 4096;
 
-/// Fixed-capacity single-threaded LIFO stack without `RefCell` borrow flags or dynamic growth.
+/// Fixed-capacity single-threaded LIFO stack backed by `Cell` and `UnsafeCell`.
 ///
 /// Invariant: slots `0..len` are initialized and slots `len..CAP` are uninitialized.
 struct LocalPool<T, const CAP: usize> {
@@ -733,6 +733,18 @@ mod tests {
             t2.increment();
             assert_eq!(t2.sum(), 1);
         }
+    }
+
+    #[test]
+    fn tally_cached_pointer_remains_valid_after_moving_tally_by_value() {
+        let tally = Tally::new(128, CpuSet::range(100, 101));
+        tally.increment();
+        assert_eq!(tally.sum(), 1);
+
+        let moved = Arc::new(tally);
+        moved.increment();
+        moved.increment();
+        assert_eq!(moved.sum(), 3);
     }
 
     #[test]
