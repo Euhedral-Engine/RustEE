@@ -2796,3 +2796,38 @@ fn request_serving_pushed_preserves_last_push_decides_and_panic_containment() {
     assert!(single_interceptor.is_complete());
     assert!(single.is_complete());
 }
+
+#[test]
+fn active_fast_routes_sparse_downstream_ids_for_builtin_and_custom_routers() {
+    let registry = registry();
+    registry.register_reader();
+    let (e1, r1) = receiving_edge(&registry);
+    let (e3, r3) = receiving_edge(&registry);
+
+    // Sparse active slots [1, 3] out of downstream_count = 5 on ByHash.
+    let by_hash = LatticeVertex::new(&registry, "sparse-hash", 5);
+    assert!(map(
+        &by_hash,
+        &[3, 1],
+        &[None, Some(e1.clone()), None, Some(e3.clone()), None]
+    ));
+    for id in 0..32_u64 {
+        by_hash.push(frame(id));
+    }
+    assert_eq!(r1.received().len() + r3.received().len(), 32);
+
+    // Custom router selecting active index 1 routes directly to sparse slot 3.
+    let (c1, cr1) = receiving_edge(&registry);
+    let (c3, cr3) = receiving_edge(&registry);
+    let custom = LatticeVertex::with_routing(&registry, "sparse-custom", 5, |_, _| 1);
+    assert!(map(
+        &custom,
+        &[1, 3],
+        &[None, Some(c1), None, Some(c3), None]
+    ));
+    custom.push(frame(77));
+    assert!(cr1.received().is_empty());
+    assert_eq!(cr3.received(), [77]);
+
+    registry.remove_reader();
+}

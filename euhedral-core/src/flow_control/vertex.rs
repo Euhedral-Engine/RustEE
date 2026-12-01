@@ -49,18 +49,6 @@ pub(crate) enum Router {
     Custom(RoutingFunction),
 }
 
-impl Router {
-    #[inline(always)]
-    fn route(&self, frame: &FrameBox, state: &RoutingState) -> usize {
-        match self {
-            Self::ByHash => route_by_hash(frame, state.len()),
-            Self::Socket => route_to_socket(frame, state),
-            Self::ShardCore => route_to_core(frame, state),
-            Self::Custom(route) => route(frame, state),
-        }
-    }
-}
-
 /// Routes to the origin's socket for a socket-local or tighter frame whose socket is active,
 /// otherwise by hash.
 #[inline]
@@ -120,7 +108,9 @@ struct Table {
     mappings: Vec<usize>,
     active_indexes: Vec<Option<usize>>,
     handles: Vec<Option<Arc<dyn LatticeNode>>>,
-    fast_handles: Vec<Option<FastNode>>,
+    /// Dense array of active downstream dispatch handles indexed directly by routing index
+    /// (`0..mappings.len()`), matching `mappings` order without double-indexing or `Option`.
+    active_fast: Box<[FastNode]>,
 }
 
 impl Table {
@@ -129,7 +119,7 @@ impl Table {
             mappings: Vec::new(),
             active_indexes: vec![None; downstream_count],
             handles: vec![None; downstream_count],
-            fast_handles: vec![None; downstream_count],
+            active_fast: Box::new([]),
         }
     }
 
@@ -448,12 +438,14 @@ impl LatticeVertex {
         }
 
         let mut table = Table::empty(self.downstream_count);
+        let mut active_fast = Vec::with_capacity(mappings.len());
         for (index, &id) in mappings.iter().enumerate() {
             let handle = handles[id].clone().expect("validated above");
             table.active_indexes[id] = Some(index);
-            table.fast_handles[id] = Some(FastNode::from_node(handle.clone()));
+            active_fast.push(FastNode::from_node(handle.clone()));
             table.handles[id] = Some(handle);
         }
+        table.active_fast = active_fast.into_boxed_slice();
         table.mappings = mappings;
 
         {
@@ -595,21 +587,29 @@ impl LatticeVertex {
         {
             placement.apply_in(view, frame);
         }
-        if state.is_empty() {
+        let active_fast = &state.table().active_fast;
+        if active_fast.is_empty() {
             return None;
         }
-        let index = self.router.route(frame, state);
-        assert!(
-            index < state.len(),
-            "the routing function chose index {index} of {} active downstreams",
-            state.len()
-        );
-        let table = state.table();
-        Some(
-            table.fast_handles[table.mappings[index]]
-                .as_ref()
-                .expect("an active downstream has a handle"),
-        )
+        let index = match &self.router {
+            Router::ByHash => route_by_hash(frame, active_fast.len()),
+            Router::Socket => route_to_socket(frame, state),
+            Router::ShardCore => route_to_core(frame, state),
+            Router::Custom(route) => {
+                let index = route(frame, state);
+                assert!(
+                    index < active_fast.len(),
+                    "the routing function chose index {index} of {} active downstreams",
+                    active_fast.len()
+                );
+                index
+            }
+        };
+        debug_assert!(index < active_fast.len());
+        // SAFETY: `active_fast` is non-empty; built-in routers return either a stored
+        // `active_index` in `0..active_fast.len()` or `unsigned_multiply_high(h, len) < len`,
+        // and `Router::Custom` asserted `index < active_fast.len()` above.
+        Some(unsafe { active_fast.get_unchecked(index) })
     }
 
     /// Picks the active downstream for `frame` in `view`, returning `None` if this vertex is

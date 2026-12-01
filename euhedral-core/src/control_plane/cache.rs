@@ -1,5 +1,7 @@
 use crate::config::{CacheConfig, CloneConfig};
-use crate::flow_control::{Cell, LatticeEdge, LatticeNode, RoutingPolicy, UpstreamRegistry};
+use crate::flow_control::{
+    Cell, LatticeEdge, LatticeNode, RoutingPolicy, UpstreamQueue, UpstreamRegistry,
+};
 use crate::frames::{DummyFrame, Failure, FrameBox, FrameError};
 use crate::metrics::{CacheMetrics, Meter, MeterSource};
 use crate::utils::FlowContext;
@@ -382,27 +384,48 @@ impl ControlPlaneCache {
     /// routing policy keeps off this core ([`RoutingPolicy`]): those go through the lattice's
     /// routing instead.
     #[inline]
-    pub fn upstream_pull(&self, mut consume: impl FnMut(FrameBox), limit: u64) -> u64 {
+    pub fn upstream_pull(&self, consume: impl FnMut(FrameBox), limit: u64) -> u64 {
+        if limit == 0 {
+            return 0;
+        }
+        self.directory
+            .registry()
+            .with_thread_queue(|queue| self.upstream_pull_on(queue, consume, limit))
+            .unwrap_or(0)
+    }
+
+    /// Like [`upstream_pull`](Self::upstream_pull), using an already-borrowed worker
+    /// [`UpstreamQueue`].
+    #[inline]
+    pub(crate) fn upstream_pull_on(
+        &self,
+        queue: &mut UpstreamQueue,
+        mut consume: impl FnMut(FrameBox),
+        limit: u64,
+    ) -> u64 {
         if limit == 0 {
             return 0;
         }
         let here = (self.core, self.socket);
-        self.directory
-            .registry()
-            .with_thread_queue(|queue| {
-                queue.pull_generic(
-                    &mut consume,
-                    |frame| frame.header().is_ordered() || !locality_allows(frame, here, None),
-                    limit,
-                )
-            })
-            .unwrap_or(0)
+        queue.pull_generic(
+            &mut consume,
+            |frame| frame.header().is_ordered() || !locality_allows(frame, here, None),
+            limit,
+        )
     }
 
     /// Asks the calling worker's upstreams for a batch: `batch_size` scaled by the socket's size,
     /// capped at what the cache currently asks for, from every socket. Resets the worker's
     /// [`FlowContext`] counters and records the demand as its original request.
     pub fn request(&self, batch_size: u64) {
+        self.directory
+            .registry()
+            .with_thread_queue(|queue| self.request_on(queue, batch_size));
+    }
+
+    /// Like [`request`](Self::request), using an already-borrowed worker [`UpstreamQueue`].
+    #[inline]
+    pub(crate) fn request_on(&self, queue: &mut UpstreamQueue, batch_size: u64) {
         let demand = batch_size
             .saturating_mul(self.pull_multiplier)
             .min(self.max_local_cache_count());
@@ -413,9 +436,7 @@ impl ControlPlaneCache {
             }
         });
         let demand = demand.saturating_mul(self.socket_count);
-        self.directory
-            .registry()
-            .with_thread_queue(|queue| queue.request(demand));
+        queue.request(demand);
     }
 
     /// Moves up to `limit` frames into `consume`, partition by partition, and returns how many,
