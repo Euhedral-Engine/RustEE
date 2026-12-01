@@ -275,11 +275,16 @@ impl<L: DeviceQueue + ?Sized> StageHarness<L> {
         }
     }
 
-    /// Calls `stage.abandoned(quantum, home)` with the queue of lane `home` of the harness's pool, as the graph passes
-    /// its home lane. What the hook enqueued is read from the test's own device. (`Stage::retired` takes nothing the
-    /// harness holds: call it on the stage.)
+    /// Calls `stage.abandoned(quantum, home)` with `Some` holding the queue of lane `home` of the
+    /// harness's pool when the harness has a lane configured ([`on_lane`](Self::on_lane)) and
+    /// `stage.abandoned_may_enqueue()` returns `true`, or `None` for a host-only (no-lane) or
+    /// opted-out stage, matching [`StageGraph`](crate::StageGraph). What the hook enqueued is read
+    /// from the test's own device. (`Stage::retired` takes nothing the harness holds: call it on
+    /// the stage.)
     pub fn abandoned<Q>(&self, stage: &dyn Stage<Q, L>, quantum: &Q, home: LaneId) {
-        stage.abandoned(quantum, &**self.lanes.lane(home));
+        let home = (self.lane.is_some() && stage.abandoned_may_enqueue())
+            .then(|| &**self.lanes.lane(home));
+        stage.abandoned(quantum, home);
     }
 
     /// How the gates the stage took so far were spent, in order. A gate still held is not in it.
@@ -353,8 +358,11 @@ mod tests {
             }
         }
 
-        fn abandoned(&self, _: &u64, home: &dyn DeviceQueue) {
-            assert_eq!(home.name(), "b");
+        fn abandoned(&self, _: &u64, home: Option<&dyn DeviceQueue>) {
+            assert_eq!(
+                home.expect("lane-naming default stage gets Some").name(),
+                "b"
+            );
             self.abandoned.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -475,6 +483,58 @@ mod tests {
     fn the_abandoned_hook_gets_the_lane_it_is_given_not_another() {
         let (harness, probe, _) = harness();
         harness.abandoned(&probe, &1, LaneId(0));
+    }
+
+    #[test]
+    fn abandoned_passes_some_for_lane_default_and_none_for_host_only_or_optout() {
+        struct RecordHome {
+            may_enqueue: bool,
+            seen: Mutex<Vec<Option<String>>>,
+        }
+
+        impl Stage<u64> for RecordHome {
+            fn run(&self, _: &u64, _: &StageCx<'_>) -> Result<Submitted, StageError> {
+                Ok(Submitted::done())
+            }
+
+            fn abandoned(&self, _: &u64, home: Option<&dyn DeviceQueue>) {
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push(home.map(|q| q.name().to_owned()));
+            }
+
+            fn abandoned_may_enqueue(&self) -> bool {
+                self.may_enqueue
+            }
+        }
+
+        let (lanes, _) = FakeDevice::pool(&["a", "b"]);
+
+        let default_stage = RecordHome {
+            may_enqueue: true,
+            seen: Mutex::new(Vec::new()),
+        };
+        // Lane configured + default `true` -> `Some(home)`.
+        StageHarness::new(lanes.clone())
+            .on_lane(LaneId(0))
+            .abandoned(&default_stage, &1, LaneId(1));
+        // Host-only (no lane configured) + `true` -> `None`.
+        StageHarness::new(lanes.clone()).abandoned(&default_stage, &2, LaneId(1));
+        assert_eq!(
+            *default_stage.seen.lock().unwrap(),
+            vec![Some("b".to_owned()), None]
+        );
+
+        let optout_stage = RecordHome {
+            may_enqueue: false,
+            seen: Mutex::new(Vec::new()),
+        };
+        // Lane configured + opted out `false` -> `None`.
+        StageHarness::new(lanes)
+            .on_lane(LaneId(0))
+            .abandoned(&optout_stage, &3, LaneId(1));
+        assert_eq!(*optout_stage.seen.lock().unwrap(), vec![None]);
     }
 
     #[test]

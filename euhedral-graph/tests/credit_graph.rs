@@ -345,7 +345,7 @@ impl Stage<Item> for Fetch {
         Ok(Submitted::marker(marker))
     }
 
-    fn abandoned(&self, item: &Item, _home: &dyn DeviceQueue) {
+    fn abandoned(&self, item: &Item, _home: Option<&dyn DeviceQueue>) {
         item.drop_slot();
     }
 }
@@ -363,7 +363,7 @@ impl Stage<Item> for Parse {
         Ok(Submitted::marker(marker))
     }
 
-    fn abandoned(&self, item: &Item, _home: &dyn DeviceQueue) {
+    fn abandoned(&self, item: &Item, _home: Option<&dyn DeviceQueue>) {
         item.drop_slot();
     }
 }
@@ -398,7 +398,7 @@ impl Stage<Item> for Compute {
         Ok(Submitted::marker(marker))
     }
 
-    fn abandoned(&self, item: &Item, _home: &dyn DeviceQueue) {
+    fn abandoned(&self, item: &Item, _home: Option<&dyn DeviceQueue>) {
         item.drop_slot();
     }
 }
