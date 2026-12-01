@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use euhedral_hashing::hasher_api::{hash_bytes, hash_bytes_with_seed};
 
 use crate::api::{over_shared_limit, validate_occupancy_block_threads};
-use crate::{CompileOptions, Gpu, GpuError, Kernel, KernelOptions, Launch, Module};
+use crate::{Args, CompileOptions, Gpu, GpuError, Kernel, KernelOptions, Launch, Module};
 
-use super::{FakeGpu, FakeKernelFn, FakeOccupancyFn};
+use super::{FakeGpu, FakeKernelFn, FakeOccupancyFn, QOp};
 
 /// The dynamic shared memory, in bytes, a fake kernel allows a launch without an opt-in: what the fake device
 /// models, not a fact about any real one.
@@ -66,6 +66,17 @@ impl FakeKernel {
         }
         Ok(())
     }
+
+    /// Builds a queued launch holding only the kernel name and body so `FakeGpu::state` never
+    /// retains a strong `Arc<FakeGpu>` reference cycle.
+    pub(crate) fn queued_launch(&self, launch: Launch, args: Args) -> QOp {
+        QOp::Launch {
+            name: Arc::clone(&self.name),
+            f: Arc::clone(&self.f),
+            launch,
+            args,
+        }
+    }
 }
 
 impl fmt::Debug for FakeKernel {
@@ -105,14 +116,10 @@ impl Kernel for FakeKernel {
             return Ok(0);
         }
         let by_threads = attrs.max_threads_per_multiprocessor / block_threads;
-        let sm_shared = usize::try_from(
-            attrs
-                .max_shared_memory_per_block_optin
-                .max(kernel_shared_limit),
-        )
-        .unwrap_or(usize::MAX);
+        let sm_shared =
+            usize::try_from(attrs.max_shared_memory_per_block_optin).unwrap_or(usize::MAX);
         match sm_shared.checked_div(dynamic_shared_bytes) {
-            Some(blocks) => Ok(by_threads.min(blocks.min(u32::MAX as usize) as u32)),
+            Some(blocks) => Ok(by_threads.min(u32::try_from(blocks).unwrap_or(u32::MAX))),
             None => Ok(by_threads),
         }
     }

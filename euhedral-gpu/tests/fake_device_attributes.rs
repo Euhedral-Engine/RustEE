@@ -2,11 +2,11 @@
 #![cfg(feature = "fake")]
 
 use euhedral_gpu::fake::{
-    DEFAULT_ATTRIBUTES, DEFAULT_DYNAMIC_SHARED_BYTES, FakeFault, FakeGpu, FakeModule,
+    DEFAULT_ATTRIBUTES, DEFAULT_DYNAMIC_SHARED_BYTES, FakeContext, FakeFault, FakeGpu, FakeModule,
 };
 use euhedral_gpu::{
-    Args, CompileOptions, DeviceAttributes, Gpu, GpuError, Kernel, KernelOptions, LaneEnqueue,
-    Launch, Module, Stream, StreamOptions,
+    Args, CompileOptions, DeviceAttributes, Gpu, GpuError, Kernel, KernelOptions, Lane,
+    LaneEnqueue, Launch, Module, Stream, StreamOptions,
 };
 
 #[test]
@@ -309,4 +309,75 @@ fn fake_occupancy_returns_poisoned_on_poisoned_device() {
     ));
     // Entry validation still rejects invalid block_threads before poison check.
     assert!(matches!(boom.occupancy(0, 0), Err(GpuError::Invalid(_))));
+}
+
+#[test]
+fn unstepped_launch_does_not_leak_fake_gpu_context() {
+    let ctx = FakeContext::new();
+    let gpu = ctx.open();
+    gpu.define("noop", |_, _, _| Ok(()));
+    let module = FakeModule::from_source(&gpu, "", &CompileOptions::default()).unwrap();
+    let kernel = module.kernel("noop").unwrap();
+
+    let (pool, mut streams) = gpu.open_lanes(&["a"], StreamOptions::default()).unwrap();
+    let shared = streams[0].shared();
+    streams[0]
+        .submit(|q| {
+            // SAFETY: fake kernel performs no memory access.
+            unsafe { q.launch(&kernel, Launch::linear(1, 1), &Args::new()) }
+        })
+        .unwrap();
+    shared
+        .submit(|q| {
+            // SAFETY: fake kernel performs no memory access.
+            unsafe { q.launch(&kernel, Launch::linear(1, 1), &Args::new()) }
+        })
+        .unwrap();
+
+    // Drop every handle except the kernel without stepping the queued launches.
+    drop(shared);
+    drop(streams);
+    drop(pool);
+    drop(module);
+    drop(gpu);
+    assert!(ctx.active(), "live kernel handle keeps fake context active");
+    assert_eq!(ctx.released(), 0);
+
+    // Dropping the last kernel handle releases the context with no reference cycle.
+    drop(kernel);
+    assert!(!ctx.active(), "unstepped launch must not leak FakeGpu");
+    assert_eq!(ctx.released(), 1);
+}
+
+#[test]
+fn fake_occupancy_handles_zero_device_attributes_without_panicking() {
+    let gpu = FakeGpu::new();
+    gpu.define("k", |_, _, _| Ok(()));
+    let module = FakeModule::from_source(&gpu, "", &CompileOptions::default()).unwrap();
+    let k = module.kernel("k").unwrap();
+
+    gpu.set_attributes(DeviceAttributes {
+        multiprocessors: 4,
+        max_shared_memory_per_block_optin: 64 * 1024,
+        max_threads_per_multiprocessor: 0,
+    });
+    assert_eq!(k.occupancy(256, 0).unwrap(), 0);
+    assert_eq!(k.occupancy(256, 4096).unwrap(), 0);
+
+    gpu.set_attributes(DeviceAttributes {
+        multiprocessors: 4,
+        max_shared_memory_per_block_optin: 0,
+        max_threads_per_multiprocessor: 1024,
+    });
+    assert_eq!(k.occupancy(256, 0).unwrap(), 4);
+    assert_eq!(k.occupancy(256, 1).unwrap(), 0);
+    assert_eq!(k.occupancy(256, 4096).unwrap(), 0);
+
+    gpu.set_attributes(DeviceAttributes {
+        multiprocessors: 4,
+        max_shared_memory_per_block_optin: 0,
+        max_threads_per_multiprocessor: 0,
+    });
+    assert_eq!(k.occupancy(256, 0).unwrap(), 0);
+    assert_eq!(k.occupancy(256, 4096).unwrap(), 0);
 }

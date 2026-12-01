@@ -99,11 +99,7 @@ impl FakeGraph {
                     kernel,
                     launch,
                     arg,
-                } => QOp::Launch {
-                    kernel: kernel.clone(),
-                    launch: *launch,
-                    args: self.args[*arg].clone(),
-                },
+                } => kernel.queued_launch(*launch, self.args[*arg].clone()),
                 RecOp::ToDevice { dst, src, bytes } => QOp::ToDevice {
                     dst: *dst,
                     src: *src,

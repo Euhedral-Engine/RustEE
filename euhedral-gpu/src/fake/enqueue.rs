@@ -190,11 +190,7 @@ impl LaneEnqueue for FakeEnqueue<'_> {
             }
             rec.launches += 1;
         }
-        self.push(QOp::Launch {
-            kernel: kernel.clone(),
-            launch,
-            args: args.clone(),
-        });
+        self.push(kernel.queued_launch(launch, args.clone()));
         Ok(())
     }
 

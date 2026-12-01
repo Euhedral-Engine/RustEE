@@ -42,8 +42,8 @@ use euhedral_hardware_utils::affinity;
 use crate::retire::RetireSink;
 
 use crate::{
-    Args, DeviceAttributes, Fingerprint, Gpu, GpuError, GraphHold, Kernel, Launch, POISONED_STATUS,
-    Poison, Rerecorded, StreamOptions, StreamPriority,
+    Args, DeviceAttributes, Fingerprint, Gpu, GpuError, GraphHold, Launch, POISONED_STATUS, Poison,
+    Rerecorded, StreamOptions, StreamPriority,
 };
 
 pub use enqueue::FakeEnqueue;
@@ -269,7 +269,8 @@ pub enum FakeMemoryEvent {
 /// A queued operation.
 pub(crate) enum QOp {
     Launch {
-        kernel: FakeKernel,
+        name: Arc<str>,
+        f: FakeKernelFn,
         launch: Launch,
         args: Args,
     },
@@ -922,16 +923,17 @@ impl FakeGpu {
                 Ok(())
             }
             QOp::Launch {
-                kernel,
+                name,
+                f,
                 launch,
                 args,
             } => {
                 st.record(FakeOp::Launch {
                     lane,
-                    kernel: kernel.name().to_owned(),
+                    kernel: name.to_string(),
                     programmatic: launch.programmatic,
                 });
-                (kernel.f)(&mut st.memory, &launch, &args)
+                f(&mut st.memory, &launch, &args)
             }
             QOp::ToDevice { dst, src, bytes } => {
                 st.record(FakeOp::Copy { lane });
