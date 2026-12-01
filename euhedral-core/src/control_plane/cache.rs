@@ -123,8 +123,9 @@ impl CacheDirectory {
 /// takes a frame out, so a frame that blocks leaves the unordered frames behind it to stealers.
 ///
 /// With SMT, the two hardware threads of a core each run a cache, and the first takes the core's
-/// frames for both: [`pair_with`](Self::pair_with) sends those with an odd routing hash to the
-/// second.
+/// frames for both: [`pair_with`](Self::pair_with) prefers the sibling whose CPU matches
+/// `origin.cpu` for [`RoutingPolicy::CacheLocal`] frames with an origin, and splits all other
+/// frames by `routing_hash & 1 == 1` (odd hashes to the second).
 ///
 /// Build the cache on its owner's CPU and call [`first_touch`](Self::first_touch) there before it
 /// receives work, so its queue's memory lands on that CPU's NUMA node.
@@ -328,9 +329,11 @@ impl ControlPlaneCache {
         self.cap_factor.store(1.0f64.to_bits(), Ordering::Release);
     }
 
-    /// Sends the frames that reach this cache with an odd routing hash to `sibling`, the cache of
-    /// the core's other SMT thread, which takes no frames of its own. Call it before the cache is
-    /// attached.
+    /// Pairs this cache with `sibling`, the cache of the core's other SMT thread, which takes no
+    /// frames of its own. [`RoutingPolicy::CacheLocal`] frames whose `origin.cpu` matches one of
+    /// the two CPUs land on that sibling's cache (while the other SMT buddy may still work-steal
+    /// them); all other frames split by odd routing hash (`routing_hash & 1 == 1`) to `sibling`.
+    /// Call it before the cache is attached.
     ///
     /// # Panics
     ///
@@ -648,14 +651,37 @@ impl ControlPlaneCache {
         }
     }
 
-    /// Queues `frame` in its partition of this cache or, on the odd lane, of the sibling, and
-    /// returns the cache that took it. Fails the frame once either cache is retired.
+    /// Queues `frame` in its partition of this cache or its SMT sibling, and returns the cache
+    /// that took it.
+    ///
+    /// When paired with a sibling cache, a [`RoutingPolicy::CacheLocal`] frame with an origin
+    /// prefers the cache whose owning CPU matches `origin.cpu` (leaving the SMT buddy on the same
+    /// physical core free to work-steal it). Frames with a looser policy, no origin, or an origin
+    /// CPU matching neither sibling split by `routing_hash & 1 == 1`. Fails the frame once either
+    /// cache is retired.
     #[inline]
     fn offer(&self, frame: FrameBox) -> Option<&ControlPlaneCache> {
-        let hash = frame.header().routing_hash();
+        let header = frame.header();
+        let hash = header.routing_hash();
         let lane = match self.sibling.get() {
-            Some(sibling) if hash & 1 == 1 => sibling,
-            _ => self,
+            Some(sibling) => {
+                if header.routing_policy() >= RoutingPolicy::CacheLocal
+                    && let Some(origin) = header.origin()
+                {
+                    if origin.cpu == self.cpu {
+                        self
+                    } else if origin.cpu == sibling.cpu || hash & 1 == 1 {
+                        sibling
+                    } else {
+                        self
+                    }
+                } else if hash & 1 == 1 {
+                    sibling
+                } else {
+                    self
+                }
+            }
+            None => self,
         };
         if self.retired.load(Ordering::Acquire) || lane.retired.load(Ordering::Acquire) {
             frame.do_finally_with_error(FrameError::failed("the cache retired"));

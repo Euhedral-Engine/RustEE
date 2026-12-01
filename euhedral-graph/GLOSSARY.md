@@ -146,3 +146,17 @@ list a seal returned, or refused. A stage graph keeps the external edges waiting
 any lane of the pool made progress, or after this deadline (20 ms by default) for a resource outside the
 pool. The deadline is checked by a `Completions` poll. Set it longer than any one pass on your devices, so
 that it fires only when no lane completed anything for that long.
+
+**stage routing policy** ([`StageGraphSpec::set_routing_policy`](src/stage_graph.rs),
+[`StageGraphSpec::routing_policy`](src/stage_graph.rs),
+[`GraphError::OrderedRoutingPolicy`](src/stage_graph.rs)): the `RoutingPolicy` stamped on frames published
+for an unordered stage. Every stage defaults to `RoutingPolicy::Anywhere` (randomized hash, `origin = None`,
+no `current_cpu_info` lookup). Configuring `RoutingPolicy::CacheLocal` or `RoutingPolicy::SocketLocal` on an
+unordered stage stamps the publishing thread's `CpuInfo` as the frame's origin alongside the policy on offer,
+retry re-offer, and gate release (`publish_or_run`), keeping dependent unordered chains on the predecessor's
+core or socket without pinning or ordering them (on SMT cores, `CacheLocal` prefers the publishing worker's
+CPU while still allowing its SMT buddy on the same physical core to work-steal it). Combining a non-`Anywhere` policy with an ordered stage
+(`StageSpec::ordered == Some(_)`) is structurally refused at `set_routing_policy` and during `validate` /
+`StageGraph::new` because multiple publishing threads would stamp different origins and split one ordered
+stream across cores. Internal graph frames (`Retire`, `Retry`, `Boundary`, `Completions`, `External`,
+`DeviceWork`, `HostWork`, `Retired`) always remain `RoutingPolicy::Anywhere` with `origin = None`.

@@ -131,9 +131,11 @@ pinned.set_origin(Topology::system().cpu_info(0).copied());
 pinned.set_routing_policy(RoutingPolicy::CacheLocal);
 ```
 
-`CacheLocal` falls back to a hashed core on the origin's socket when the origin's core is
-inactive, and `SocketLocal` to any socket when the origin's socket is inactive, so a frame is never
-left without a worker. See the [changelog](../CHANGELOG.md) for the exact rules.
+`CacheLocal` prefers the SMT sibling cache whose CPU matches `origin.cpu` (leaving the SMT buddy
+on the same physical core free to work-steal it), and falls back to a hashed core on the origin's
+socket when the origin's core is inactive. `SocketLocal` falls back to any socket when the origin's
+socket is inactive, so a frame is never left without a worker. See the [changelog](../CHANGELOG.md)
+for the exact rules.
 
 ### Build and start a lattice, attach an ingest sink
 
@@ -286,7 +288,9 @@ lattice.close();
 - On each core, a **fragment** runs a worker thread pinned to the core's first CPU, and with SMT a
   second worker, its **SMT buddy**, on the second CPU. Each worker owns a **`ControlPlaneCache`**:
   a queue split into **partitions** by routing hash. The core's frames reach the first cache, which
-  hands those with an odd routing hash to the buddy's cache.
+  routes `CacheLocal` frames with an origin to the sibling whose CPU matches `origin.cpu` (leaving
+  the SMT buddy free to work-steal them) and hands all other frames with an odd routing hash to the
+  buddy's cache.
 - Clones are built, and their caches first touched, on their own CPU, so the queues' memory lands
   on that CPU's NUMA node.
 
