@@ -875,6 +875,19 @@ enum Kind {
     FileLen {
         fd: RawFd,
     },
+    SyncData {
+        fd: RawFd,
+    },
+    SyncAll {
+        fd: RawFd,
+    },
+    Truncate {
+        fd: RawFd,
+        len: u64,
+    },
+    Unlink {
+        path: CString,
+    },
     SendTo {
         fd: RawFd,
         addr: Box<libc::sockaddr_storage>,
@@ -1210,6 +1223,36 @@ impl Op {
                         .map_err(|_| io::Error::from_raw_os_error(libc::EOVERFLOW)),
                 )
             }
+            Kind::SyncData { fd } => {
+                // SAFETY: `fd` is the caller's open file descriptor.
+                let done = unsafe { libc::fdatasync(*fd) };
+                match counted(done as isize) {
+                    Err(error) if interrupted(&error) => Step::Idle,
+                    other => Step::Done(other),
+                }
+            }
+            Kind::SyncAll { fd } => {
+                // SAFETY: `fd` is the caller's open file descriptor.
+                let done = unsafe { libc::fsync(*fd) };
+                match counted(done as isize) {
+                    Err(error) if interrupted(&error) => Step::Idle,
+                    other => Step::Done(other),
+                }
+            }
+            Kind::Truncate { fd, len } => {
+                // SAFETY: `fd` is the caller's open file descriptor and `len <= i64::MAX as u64`
+                // was validated at entry.
+                let done = unsafe { libc::ftruncate64(*fd, *len as libc::off64_t) };
+                match counted(done as isize) {
+                    Err(error) if interrupted(&error) => Step::Idle,
+                    other => Step::Done(other),
+                }
+            }
+            Kind::Unlink { path } => {
+                // SAFETY: `path` is a NUL-terminated string that lives through the call.
+                let done = unsafe { libc::unlink(path.as_ptr()) };
+                Step::Done(counted(done as isize))
+            }
             Kind::SendTo { fd, addr, len } => {
                 let bytes = self.buf.write_bytes();
                 // SAFETY: `bytes` is a live, readable region; `addr` holds `len` bytes of address.
@@ -1417,6 +1460,15 @@ fn kind(request: Request) -> io::Result<Kind> {
             to: c_path(&to)?,
         },
         Request::FileLen { file } => Kind::FileLen { fd: file as RawFd },
+        Request::SyncData { file } => Kind::SyncData { fd: file as RawFd },
+        Request::SyncAll { file } => Kind::SyncAll { fd: file as RawFd },
+        Request::Truncate { file, len } => Kind::Truncate {
+            fd: file as RawFd,
+            len,
+        },
+        Request::Unlink { path } => Kind::Unlink {
+            path: c_path(&path)?,
+        },
         Request::SendTo { sock, to } => {
             let (addr, len) = socket_address(to);
             Kind::SendTo {
@@ -2167,5 +2219,116 @@ mod tests {
         let mut received = Vec::new();
         reader.read_to_end(&mut received).unwrap();
         assert_eq!(received, payload);
+    }
+
+    /// `sync_data`, `sync_all`, `truncate`, and `unlink` each take one attempt against the
+    /// positional engine's per-poll attempt budget.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Test fixture writes a scratch file outside any lattice.
+    fn sync_truncate_and_unlink_each_count_as_one_attempt() {
+        use euhedral_core::frames::{Frame, FrameHeader};
+
+        struct UnitFrame(io::Result<()>);
+        impl Frame for UnitFrame {}
+
+        let dir = crate::test_scratch::test_scratch_dir(|| {
+            std::env::current_exe()
+                .expect("the test binary's path")
+                .parent()
+                .and_then(std::path::Path::parent)
+                .expect("a target directory")
+                .join("euhedral-graph-scratch")
+        });
+        let path = dir.join(format!(
+            "pos-attempts-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&path, b"0123456789").unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+
+        let engine = Positional::new(&AsyncIoOptions::default()).unwrap();
+        let unit_then = |tag: u64| {
+            Then::Unit(Box::new(move |res| {
+                FrameBox::new(FrameHeader::new(tag), UnitFrame(res))
+            }))
+        };
+        let taken = Cell::new(false);
+        engine
+            .submit(
+                Request::SyncData {
+                    file: file.as_raw_fd() as usize,
+                },
+                IoBuf::default().into(),
+                unit_then(1),
+                None,
+                &taken,
+            )
+            .unwrap();
+        engine
+            .submit(
+                Request::SyncAll {
+                    file: file.as_raw_fd() as usize,
+                },
+                IoBuf::default().into(),
+                unit_then(2),
+                None,
+                &taken,
+            )
+            .unwrap();
+        engine
+            .submit(
+                Request::Truncate {
+                    file: file.as_raw_fd() as usize,
+                    len: 4,
+                },
+                IoBuf::default().into(),
+                unit_then(3),
+                None,
+                &taken,
+            )
+            .unwrap();
+
+        let mut frames = Vec::new();
+        engine.poll(&mut || true, &mut |frame| {
+            frames.push(frame);
+            true
+        });
+        assert_eq!(frames.len(), 3);
+        assert_eq!(engine.attempts.load(Ordering::Relaxed), 3);
+        for frame in frames {
+            let typed = frame.downcast::<UnitFrame>().expect("unit frame");
+            typed.0.as_ref().unwrap();
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"0123");
+        drop(file);
+
+        engine
+            .submit(
+                Request::Unlink { path: path.clone() },
+                IoBuf::default().into(),
+                unit_then(4),
+                None,
+                &taken,
+            )
+            .unwrap();
+        let mut unlinked = Vec::new();
+        engine.poll(&mut || true, &mut |frame| {
+            unlinked.push(frame);
+            true
+        });
+        assert_eq!(unlinked.len(), 1);
+        assert_eq!(engine.attempts.load(Ordering::Relaxed), 4);
+        let typed = unlinked
+            .pop()
+            .unwrap()
+            .downcast::<UnitFrame>()
+            .expect("unit frame");
+        typed.0.as_ref().unwrap();
+        assert!(!path.exists());
     }
 }

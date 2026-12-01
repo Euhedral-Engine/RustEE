@@ -879,6 +879,40 @@ impl Sys for Sim {
         }
     }
 
+    fn sync_file(&self, file: Handle) -> io::Result<()> {
+        let mut s = self.s();
+        s.log.push(format!("sync_file {file}"));
+        if s.files.contains_key(&file) {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(6))
+        }
+    }
+
+    fn truncate_file(&self, file: Handle, len: i64) -> io::Result<()> {
+        let mut s = self.s();
+        s.log.push(format!("truncate_file {file} {len}"));
+        let Ok(new_len) = usize::try_from(len) else {
+            return Err(io::Error::from_raw_os_error(87));
+        };
+        match s.files.get_mut(&file) {
+            Some(file) => {
+                file.data.resize(new_len, 0);
+                Ok(())
+            }
+            None => Err(io::Error::from_raw_os_error(6)),
+        }
+    }
+
+    fn unlink(&self, path: &Path) -> io::Result<()> {
+        let mut s = self.s();
+        s.log.push(format!("unlink {}", path.display()));
+        match s.fs.remove(path) {
+            Some(_) => Ok(()),
+            None => Err(io::Error::from_raw_os_error(2)),
+        }
+    }
+
     fn run_on_pool(&self, job: Box<dyn FnOnce() + Send + 'static>) -> io::Result<()> {
         if self.s().pool_fail {
             return Err(io::Error::from_raw_os_error(8));

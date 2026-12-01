@@ -317,6 +317,14 @@ pub(crate) trait Sys: Send + Sync + 'static {
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
     /// `GetFileSizeEx`. Blocks: the engine calls it on the pool.
     fn file_len(&self, file: Handle) -> io::Result<u64>;
+    /// `FlushFileBuffers` (flushes both data and metadata on Windows). Blocks: the engine calls it
+    /// on the pool.
+    fn sync_file(&self, file: Handle) -> io::Result<()>;
+    /// `SetFileInformationByHandle` with `FileEndOfFileInfo` (does not alter the file pointer).
+    /// Blocks: the engine calls it on the pool.
+    fn truncate_file(&self, file: Handle, len: i64) -> io::Result<()>;
+    /// `DeleteFileW` (removes a file, never a directory). Blocks: the engine calls it on the pool.
+    fn unlink(&self, path: &Path) -> io::Result<()>;
     /// Runs `job` once on the OS thread pool.
     fn run_on_pool(&self, job: Box<dyn FnOnce() + Send + 'static>) -> io::Result<()>;
 

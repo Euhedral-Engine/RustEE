@@ -694,6 +694,254 @@ fn file_len_runs_on_the_pool_and_comes_out_of_the_poll() {
 }
 
 #[test]
+fn sync_data_and_sync_all_run_on_the_pool_and_account_pending() {
+    let h = Harness::new();
+    let file = h.sim.file(&content(64));
+
+    h.submit(Request::SyncData { file }, IoBuf::default(), raw_then(1))
+        .unwrap();
+    assert_eq!(h.pending(), 1);
+    assert!(h.one().raw.take().unwrap().is_ok());
+    assert_eq!(h.pending(), 0);
+
+    h.submit(Request::SyncAll { file }, IoBuf::default(), raw_then(2))
+        .unwrap();
+    assert_eq!(h.pending(), 1);
+    assert!(h.one().raw.take().unwrap().is_ok());
+    assert_eq!(h.pending(), 0);
+
+    let expected_entry = format!("sync_file {file}");
+    assert_eq!(
+        h.sim
+            .log()
+            .iter()
+            .filter(|entry| *entry == &expected_entry)
+            .count(),
+        2
+    );
+
+    // Invalid handles are not refused at submit; they end in completion with ERROR_INVALID_HANDLE (6).
+    for (tag, request) in [
+        (3, Request::SyncData { file: 0xdead }),
+        (4, Request::SyncAll { file: 0xdead }),
+    ] {
+        h.submit(request, IoBuf::default(), raw_then(tag)).unwrap();
+        assert_eq!(h.pending(), 1);
+        assert_eq!(
+            h.one().raw.take().unwrap().unwrap_err().raw_os_error(),
+            Some(6)
+        );
+        assert_eq!(h.pending(), 0);
+    }
+
+    // A pool that refuses the job ends the operation in completion with an error.
+    h.sim.fail_pool();
+    h.submit(Request::SyncData { file }, IoBuf::default(), raw_then(5))
+        .unwrap();
+    assert!(h.one().raw.take().unwrap().is_err());
+    assert_eq!(h.pending(), 0);
+}
+
+#[test]
+fn truncate_shrinks_grows_zeroes_and_handles_errors_on_the_pool() {
+    let h = Harness::new();
+    let file = h.sim.file(b"0123456789abcdef");
+
+    // Shrink.
+    h.submit(
+        Request::Truncate { file, len: 5 },
+        IoBuf::default(),
+        raw_then(1),
+    )
+    .unwrap();
+    assert_eq!(h.pending(), 1);
+    assert!(h.one().raw.take().unwrap().is_ok());
+    assert_eq!(h.sim.file_data(file), b"01234");
+    assert_eq!(h.pending(), 0);
+
+    // Grow: zero-extended.
+    h.submit(
+        Request::Truncate { file, len: 10 },
+        IoBuf::default(),
+        raw_then(2),
+    )
+    .unwrap();
+    assert_eq!(h.pending(), 1);
+    assert!(h.one().raw.take().unwrap().is_ok());
+    assert_eq!(h.sim.file_data(file), b"01234\0\0\0\0\0");
+    assert_eq!(h.pending(), 0);
+
+    // Truncate to zero.
+    h.submit(
+        Request::Truncate { file, len: 0 },
+        IoBuf::default(),
+        raw_then(3),
+    )
+    .unwrap();
+    assert_eq!(h.pending(), 1);
+    assert!(h.one().raw.take().unwrap().is_ok());
+    assert!(h.sim.file_data(file).is_empty());
+    assert_eq!(h.pending(), 0);
+
+    // Invalid handle completes with ERROR_INVALID_HANDLE (6), never refused at submit.
+    h.submit(
+        Request::Truncate {
+            file: 0xdead,
+            len: 0,
+        },
+        IoBuf::default(),
+        raw_then(4),
+    )
+    .unwrap();
+    assert_eq!(h.pending(), 1);
+    assert_eq!(
+        h.one().raw.take().unwrap().unwrap_err().raw_os_error(),
+        Some(6)
+    );
+    assert_eq!(h.pending(), 0);
+
+    // `len > i64::MAX as u64` is refused at submit with `then` untouched and `pending() == 0`.
+    let bad_len = i64::MAX as u64 + 1;
+    let taken = Cell::new(false);
+    let (then, dropped) = tracked_win_raw_then(5);
+    let refused = h
+        .engine
+        .submit(
+            Request::Truncate { file, len: bad_len },
+            IoBuf::default().into(),
+            then,
+            None,
+            &taken,
+        )
+        .unwrap_err();
+    assert!(!taken.get());
+    assert!(!dropped.load(Ordering::Acquire));
+    assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+    assert!(refused.error.to_string().contains(&bad_len.to_string()));
+    assert_eq!(h.pending(), 0);
+    drop(refused);
+    assert!(dropped.load(Ordering::Acquire));
+}
+
+#[test]
+fn unlink_removes_file_reports_missing_and_refuses_nul_paths() {
+    let h = Harness::new();
+    let path = Path::new("work").join("stale.bin");
+    h.sim.put_file(&path, b"old data");
+    assert!(h.sim.path_exists(&path));
+
+    h.submit(
+        Request::Unlink { path: path.clone() },
+        IoBuf::default(),
+        raw_then(1),
+    )
+    .unwrap();
+    assert_eq!(h.pending(), 1);
+    assert!(h.one().raw.take().unwrap().is_ok());
+    assert!(!h.sim.path_exists(&path));
+    assert_eq!(h.pending(), 0);
+
+    // Missing file completes with ERROR_FILE_NOT_FOUND (2), never refused at submit.
+    h.submit(
+        Request::Unlink { path: path.clone() },
+        IoBuf::default(),
+        raw_then(2),
+    )
+    .unwrap();
+    assert_eq!(h.pending(), 1);
+    assert_eq!(
+        h.one().raw.take().unwrap().unwrap_err().raw_os_error(),
+        Some(2)
+    );
+    assert_eq!(h.pending(), 0);
+
+    // Path with an interior NUL is refused at submit with `then` untouched and `pending() == 0`.
+    let taken = Cell::new(false);
+    let (then, dropped) = tracked_win_raw_then(3);
+    let refused = h
+        .engine
+        .submit(
+            Request::Unlink {
+                path: Path::new("bad\0path").to_path_buf(),
+            },
+            IoBuf::default().into(),
+            then,
+            None,
+            &taken,
+        )
+        .unwrap_err();
+    assert!(!taken.get());
+    assert!(!dropped.load(Ordering::Acquire));
+    assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(h.pending(), 0);
+    drop(refused);
+    assert!(dropped.load(Ordering::Acquire));
+}
+
+#[cfg(windows)]
+#[test]
+fn completed_simulated_async_io_refuses_sync_truncate_and_unlink() {
+    use euhedral_core::generics::LatticeSource;
+
+    let sim = Arc::new(Sim::new());
+    let file = sim.file(b"abc");
+    let options = AsyncIoOptions::default();
+    let engine = Engine::new(sim, options, MAX_PIECE).unwrap();
+    let io = crate::AsyncIo::from_engine_with(engine, &options);
+    io.complete();
+
+    let raw = file as crate::RawFile;
+    let unit = |tag: u64| {
+        let dropped = Arc::new(AtomicBool::new(false));
+        struct Guard(Arc<AtomicBool>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let guard = Guard(dropped.clone());
+        let then: crate::Continuation<io::Result<()>> = Box::new(move |_| {
+            let _guard = &guard;
+            FrameBox::new(
+                FrameHeader::new(tag),
+                Done {
+                    done: None,
+                    raw: None,
+                    owned: None,
+                },
+            )
+        });
+        (then, dropped)
+    };
+
+    let (then, dropped) = unit(1);
+    let refused = io.sync_data(raw, then).unwrap_err();
+    assert!(!dropped.load(Ordering::Acquire));
+    assert!(refused.error.to_string().contains("complete"));
+    drop(refused);
+
+    let (then, dropped) = unit(2);
+    let refused = io.sync_all(raw, then).unwrap_err();
+    assert!(!dropped.load(Ordering::Acquire));
+    assert!(refused.error.to_string().contains("complete"));
+    drop(refused);
+
+    let (then, dropped) = unit(3);
+    let refused = io.truncate(raw, 1, then).unwrap_err();
+    assert!(!dropped.load(Ordering::Acquire));
+    assert!(refused.error.to_string().contains("complete"));
+    drop(refused);
+
+    let (then, dropped) = unit(4);
+    let refused = io.unlink(Path::new("x"), then).unwrap_err();
+    assert!(!dropped.load(Ordering::Acquire));
+    assert!(refused.error.to_string().contains("complete"));
+    drop(refused);
+
+    assert_eq!(io.pending(), 0);
+}
+
+#[test]
 fn a_pool_that_refuses_the_job_ends_the_operation_with_an_error() {
     let h = Harness::new();
     h.sim.fail_pool();
