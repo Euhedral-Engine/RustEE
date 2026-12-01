@@ -10,6 +10,7 @@ Asynchronous I/O (`AsyncIo`) is in [`euhedral-io`](../euhedral-io/README.md).
 
 **Where it sits.** It depends on [`euhedral-core`](../euhedral-core), on
 [`euhedral-data-structures`](../euhedral-data-structures), on
+[`euhedral-hardware-utils`](../euhedral-hardware-utils), on
 [`euhedral-hashing`](../euhedral-hashing) and, on Linux and Android, on `libc`.
 `euhedral-memory` and `euhedral-gpu` build on it, and so do applications. It adds
 `LatticeSource`s that the lattice's own polls drive, and plain structures that frame callbacks run,
@@ -314,7 +315,14 @@ and its derivation from `euhedral-core` and `euhedral-data-structures` guarantee
 runs again when a lane of the pool made progress, or after `GraphRuntime::retry_backstop` (default
 `DEFAULT_RETRY_BACKSTOP`, 20 ms: set it longer than any one pass on your devices). A stage can be
 **ordered** (`StageSpec::ordered`): its frames then run in the order they were published, on one
-lane of the lattice. The graph's **kill switch** goes on every stage frame of a quantum; a killed
+lane of the lattice. An unordered stage defaults to `RoutingPolicy::Anywhere` and may configure a
+tighter locality policy via `StageGraphSpec::set_routing_policy` (for example
+`RoutingPolicy::CacheLocal` or `RoutingPolicy::SocketLocal`): when a non-`Anywhere` policy is set,
+the graph stamps the publishing thread's `CpuInfo` as the frame's origin alongside the policy so
+dependent unordered chains stay on the predecessor's core or socket without pinning or ordering
+them. Ordered stages must stay `RoutingPolicy::Anywhere`; setting a tighter policy on an ordered
+stage is refused with `GraphError::OrderedRoutingPolicy` without mutating the spec. The graph's
+**kill switch** goes on every stage frame of a quantum; a killed
 quantum's unrun stages are `abandoned`, once everything it started has ended. A stage's host completion holds the
 quantum live until it is ready, also on a kill: the kill ends the completion's entry in `Completions` at the source's
 next visit (an ordered stage's chain goes on), the host completion stays in a slot of the completion's pooled frame (the entry only polls it), and the quantum's count passes
