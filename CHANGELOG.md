@@ -77,6 +77,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2026-12-01 | graph | `api` | Additive | Add `Stage::abandoned_may_enqueue` opt-out for home-lane retirement on host-only `abandoned` hooks | [Entry](docs/changelog/2026-12.md#opt-out-of-home-lane-retirement-for-host-only-stageabandoned-hooks-euhedral-graph-2026-12-01) |
 | 2026-12-01 | gpu | `api` | Additive | Add backend-neutral `Kernel::occupancy` query across CUDA and fake backends | [Entry](docs/changelog/2026-12.md#kernel-occupancy-query-on-kernel-euhedral-gpu-2026-12-01) |
 | 2026-12-01 | io | `api` | Additive | Add async directory listing (`list`) and creation (`create_dir`, `create_dir_all`) to `AsyncIo` across all engines | [Entry](docs/changelog/2026-12.md#asynchronous-directory-listing-and-creation-on-asyncio-euhedral-io-2026-12-01) |
 | 2026-12-01 | io | `api` | Additive | Add AsyncIo::rename_durable to atomically replace a file and sync its parent directory across io_uring, positional, and Windows engines | [Entry](docs/changelog/2026-12.md#durable-atomic-rename-via-asynciorename_durable-euhedral-io-2026-12-01) |
