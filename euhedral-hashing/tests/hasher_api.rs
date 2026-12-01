@@ -1,6 +1,6 @@
 use euhedral_hashing::hasher_api::{
-    BASE_SEED, combine, hash_bytes, hash_bytes_pair, hash_bytes_with_seed, hash_str, hash_str_pair,
-    hash_str_with_seed, mix, mix_with_zero_check,
+    BASE_SEED, BASE_SEED32, combine, hash_bytes, hash_bytes_pair, hash_bytes_with_seed, hash_str,
+    hash_str_pair, hash_str_with_seed, mix, mix_with_zero_check, mix32, mix32_with_zero_check,
 };
 
 fn utf16le_bytes(s: &str) -> Vec<u8> {
@@ -126,4 +126,87 @@ fn mix_and_combine_match_upstream_through_the_public_api() {
     assert_eq!(mix(0x123456789abcdef0), 0xf3f28b660e840ce1);
     assert_eq!(combine(1, 2), 0x653da2852392b6ee);
     assert_eq!(combine(2, 1), 0x3644b2eb76fefa1c);
+}
+
+#[test]
+fn base_seed32_is_the_nonzero_32bit_golden_ratio_constant() {
+    assert_eq!(BASE_SEED32, 0x9E37_79B9);
+    assert_ne!(BASE_SEED32, 0);
+}
+
+#[test]
+fn mix32_matches_known_answer_vectors_through_the_public_api() {
+    const ZERO: u32 = mix32(0);
+    const ONE: u32 = mix32(1);
+    assert_eq!(ZERO, 0);
+    assert_eq!(ONE, 0x606d_18a8);
+    assert_eq!(mix32(u32::MAX), 0x0173_fb23);
+    assert_eq!(mix32(0x1234_5678), 0x7979_f230);
+}
+
+#[test]
+fn mix32_with_zero_check_replaces_zero_and_matches_mix32_for_nonzero() {
+    const ZERO_CHECKED: u32 = mix32_with_zero_check(0);
+    assert_eq!(mix32(0), 0);
+    assert_eq!(ZERO_CHECKED, BASE_SEED32);
+    assert_ne!(ZERO_CHECKED, 0);
+
+    for input in [
+        1,
+        u32::MAX,
+        i32::MAX as u32,
+        i32::MIN as u32,
+        0x1234_5678,
+        BASE_SEED32,
+    ] {
+        let mixed = mix32_with_zero_check(input);
+        assert_ne!(mixed, 0);
+        assert_eq!(mixed, mix32(input));
+    }
+}
+
+#[test]
+fn mix32_disperses_sequential_and_odd_keys_across_power_of_two_buckets() {
+    const BUCKETS: usize = 256;
+    const MASK: usize = BUCKETS - 1;
+
+    let mut seq_counts = [0usize; BUCKETS];
+    for key in 0..1024u32 {
+        seq_counts[(mix32(key) as usize) & MASK] += 1;
+    }
+    let seq_occupied = seq_counts.iter().filter(|&&c| c > 0).count();
+    let seq_max = *seq_counts.iter().max().expect("non-empty buckets");
+    assert!(
+        seq_occupied >= 240,
+        "sequential keys should hit nearly all 256 buckets, hit {seq_occupied}"
+    );
+    assert!(
+        seq_max <= 16,
+        "sequential keys should not pile up in one bucket, max {seq_max}"
+    );
+
+    let mut odd_counts = [0usize; BUCKETS];
+    for i in 0..1024u32 {
+        let key = i * 2 + 1;
+        odd_counts[(mix32(key) as usize) & MASK] += 1;
+    }
+    let odd_occupied = odd_counts.iter().filter(|&&c| c > 0).count();
+    let odd_even_buckets = odd_counts
+        .iter()
+        .enumerate()
+        .filter(|&(idx, &c)| idx % 2 == 0 && c > 0)
+        .count();
+    let odd_max = *odd_counts.iter().max().expect("non-empty buckets");
+    assert!(
+        odd_occupied >= 240,
+        "odd keys should hit nearly all 256 buckets, hit {odd_occupied}"
+    );
+    assert!(
+        odd_even_buckets >= 115,
+        "odd keys must disperse into even buckets as well, hit {odd_even_buckets}"
+    );
+    assert!(
+        odd_max <= 16,
+        "odd keys should not pile up in one bucket, max {odd_max}"
+    );
 }
