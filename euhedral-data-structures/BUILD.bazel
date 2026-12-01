@@ -531,3 +531,31 @@ rust_test(
     ),
     version = "0.1.0",
 )
+
+rust_test(
+    name = "u32_slot_map_alloc_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_name = "u32_slot_map_alloc",
+    crate_root = "tests/u32_slot_map_alloc.rs",
+    deps = [":euhedral_data_structures"],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/u32_slot_map_alloc.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)

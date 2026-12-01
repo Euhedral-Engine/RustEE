@@ -79,6 +79,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2026-12-01 | data-structures | `api` | Additive | Add fixed power-of-two `U32SlotMap` (`u32 -> usize`) with bitmask indexing and backward-shift deletion to `collections` | [Entry](docs/changelog/2026-12.md#fixed-capacity-open-addressing-u32slotmap-euhedral-data-structures-2026-12-01) |
 | 2026-12-01 | graph | `breaking` | Breaking | Change `Stage::abandoned` `home` parameter to `Option<&L>` and add `Stage::abandoned_may_enqueue` opt-out | [Entry](docs/changelog/2026-12.md#opt-out-of-home-lane-retirement-for-host-only-stageabandoned-hooks-euhedral-graph-2026-12-01) |
 | 2026-12-01 | core, graph | `api` | Breaking | Add `StageGraphSpec::set_routing_policy` / `routing_policy`, `GraphError::OrderedRoutingPolicy`, and SMT `origin.cpu` preference in `ControlPlaneCache::offer` for `CacheLocal` frames | [Entry](docs/changelog/2026-12.md#per-stage-routingpolicy-on-stagegraphspec-and-smt-origin-cpu-preference-euhedral-core-euhedral-graph-2026-12-01) |
 | 2026-12-01 | gpu | `api` | Additive | Add backend-neutral `Kernel::occupancy` query across CUDA and fake backends | [Entry](docs/changelog/2026-12.md#kernel-occupancy-query-on-kernel-euhedral-gpu-2026-12-01) |
