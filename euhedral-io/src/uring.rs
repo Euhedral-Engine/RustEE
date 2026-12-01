@@ -16,6 +16,7 @@ mod backlog;
 mod ops;
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::ffi::{CStr, CString};
 use std::io;
 use std::os::fd::RawFd;
@@ -31,9 +32,14 @@ use io_uring::{IoUring, Submitter, opcode, squeue, types};
 
 use self::backlog::{Backlog, WaitingItem};
 use self::ops::{CancelAction, MAX_OPS, OpSlab};
+use super::linux::{
+    CreateDirAllStack, GETDENTS_BUF_LEN, dir_entry_kind_from_mode, getdents64_chunk,
+    parse_getdents64,
+};
 use super::{
-    AsyncIo, Buf, Cancelled, Create, Engine, IoBackend, LimitPassed, MAX_PIECE, OpId, OpenSpec,
-    Request, SubmitRefused, Then, conclude as conclude_io, note_stray,
+    AsyncIo, Buf, Cancelled, Create, DirEntry, DirEntryKind, Engine, IoBackend, LimitPassed,
+    MAX_PIECE, OpId, OpenSpec, Request, SubmitRefused, Then, conclude as conclude_io,
+    conclude_dir_list, note_stray,
 };
 
 /// Entries of each ring's submission queue (its completion queue has twice as many).
@@ -150,6 +156,218 @@ enum End {
 /// The empty path of a `statx` of a descriptor.
 static EMPTY_PATH: &CStr = c"";
 
+/// Allocates a zeroed `libc::statx` result block on the heap so its address stays stable across
+/// io_uring submissions.
+fn zeroed_statx() -> Box<libc::statx> {
+    // SAFETY: `libc::statx` is plain integers; all zeros is a valid value.
+    Box::new(unsafe { std::mem::zeroed() })
+}
+
+/// Phase of a multi-step `create_dir_all` state machine in io_uring.
+enum CreateDirAllPhase {
+    Mkdir,
+    Statx(Box<libc::statx>),
+}
+
+/// State of a multi-step `create_dir_all` operation in io_uring.
+struct CreateDirAllState {
+    stack: CreateDirAllStack,
+    phase: CreateDirAllPhase,
+}
+
+impl CreateDirAllState {
+    /// Advances the state machine for a completion `result`, returning `Some(outcome)` when done or
+    /// `None` when the caller should resubmit the next SQE.
+    fn step(&mut self, result: i32) -> Option<io::Result<usize>> {
+        if result == -libc::EINTR {
+            return None;
+        }
+        match &self.phase {
+            CreateDirAllPhase::Mkdir => {
+                if result == 0 {
+                    if self.stack.pop() { Some(Ok(0)) } else { None }
+                } else if result == -libc::EEXIST || result == -libc::EISDIR {
+                    self.phase = CreateDirAllPhase::Statx(zeroed_statx());
+                    None
+                } else if result == -libc::ENOENT {
+                    if self.stack.push_parent() {
+                        None
+                    } else {
+                        Some(Err(io::Error::from_raw_os_error(libc::ENOENT)))
+                    }
+                } else {
+                    Some(Err(io::Error::from_raw_os_error(-result)))
+                }
+            }
+            CreateDirAllPhase::Statx(out) => {
+                let is_dir = result == 0
+                    && (out.stx_mask & libc::STATX_TYPE) != 0
+                    && dir_entry_kind_from_mode(libc::mode_t::from(out.stx_mode))
+                        == DirEntryKind::Dir;
+                if is_dir {
+                    self.phase = CreateDirAllPhase::Mkdir;
+                    if self.stack.pop() { Some(Ok(0)) } else { None }
+                } else {
+                    let code = if self.stack.is_final() {
+                        libc::EEXIST
+                    } else {
+                        libc::ENOTDIR
+                    };
+                    Some(Err(io::Error::from_raw_os_error(code)))
+                }
+            }
+        }
+    }
+}
+
+/// Phase of an asynchronous directory listing in io_uring.
+enum ListPhase {
+    /// Phase 1: `OpenAt(O_RDONLY | O_DIRECTORY | O_CLOEXEC)` in flight.
+    Opening { path: CString },
+    /// Phase 2a: `fd` is open; a `Nop` SQE yields between `getdents64` chunks.
+    Reading { fd: RawFd },
+    /// Phase 2b: `fd` is open; `Statx(fd, name, AT_SYMLINK_NOFOLLOW, STATX_TYPE)` resolves a
+    /// `DT_UNKNOWN` entry.
+    StatUnknown {
+        fd: RawFd,
+        current_index: usize,
+        current_name: CString,
+        out: Box<libc::statx>,
+        eof: bool,
+    },
+    /// Phase 3: `Close(fd)` in flight before concluding with `outcome`.
+    Closing {
+        fd: RawFd,
+        outcome: Option<io::Result<Vec<DirEntry>>>,
+    },
+}
+
+/// State of an asynchronous directory listing in io_uring.
+struct ListState {
+    phase: ListPhase,
+    entries: Vec<DirEntry>,
+    unknown: VecDeque<(usize, CString)>,
+    scratch: Vec<u8>,
+}
+
+impl ListState {
+    fn new(path: CString) -> Self {
+        Self {
+            phase: ListPhase::Opening { path },
+            entries: Vec::new(),
+            unknown: VecDeque::new(),
+            scratch: Vec::new(),
+        }
+    }
+
+    /// Reads one `getdents64` chunk from `fd` and transitions to `StatUnknown`, `Reading`, or
+    /// `Closing` for the next SQE.
+    fn read_chunk(&mut self, fd: RawFd) {
+        match getdents64_chunk(fd, &mut self.scratch) {
+            Err(error) if error.raw_os_error() == Some(libc::EINTR) => {
+                self.phase = ListPhase::Reading { fd };
+            }
+            Err(error) => {
+                self.phase = ListPhase::Closing {
+                    fd,
+                    outcome: Some(Err(error)),
+                };
+            }
+            Ok(0) => self.advance_after_unknowns(fd, true),
+            Ok(n) => {
+                if let Err(error) =
+                    parse_getdents64(&self.scratch[..n], &mut self.entries, &mut self.unknown)
+                {
+                    self.phase = ListPhase::Closing {
+                        fd,
+                        outcome: Some(Err(error)),
+                    };
+                    return;
+                }
+                self.advance_after_unknowns(fd, false);
+            }
+        }
+    }
+
+    fn advance_after_unknowns(&mut self, fd: RawFd, eof: bool) {
+        if let Some((current_index, current_name)) = self.unknown.pop_front() {
+            self.phase = ListPhase::StatUnknown {
+                fd,
+                current_index,
+                current_name,
+                out: zeroed_statx(),
+                eof,
+            };
+        } else if eof {
+            let entries = std::mem::take(&mut self.entries);
+            self.phase = ListPhase::Closing {
+                fd,
+                outcome: Some(Ok(entries)),
+            };
+        } else {
+            self.phase = ListPhase::Reading { fd };
+        }
+    }
+
+    /// Advances the listing state machine for a completion `result`, returning `Some(outcome)` when
+    /// finished or `None` when the caller should resubmit the next SQE.
+    fn step(&mut self, result: i32) -> Option<io::Result<Vec<DirEntry>>> {
+        match &mut self.phase {
+            ListPhase::Opening { .. } => {
+                if result == -libc::EINTR {
+                    return None;
+                }
+                if result < 0 {
+                    return Some(Err(io::Error::from_raw_os_error(-result)));
+                }
+                let fd = result as RawFd;
+                self.scratch = vec![0u8; GETDENTS_BUF_LEN];
+                self.read_chunk(fd);
+                None
+            }
+            ListPhase::Reading { fd } => {
+                let fd = *fd;
+                self.read_chunk(fd);
+                None
+            }
+            ListPhase::StatUnknown {
+                fd,
+                current_index,
+                out,
+                eof,
+                ..
+            } => {
+                if result == -libc::EINTR {
+                    return None;
+                }
+                let (fd, index, eof) = (*fd, *current_index, *eof);
+                if result == 0 {
+                    let kind = if (out.stx_mask & libc::STATX_TYPE) != 0 {
+                        dir_entry_kind_from_mode(libc::mode_t::from(out.stx_mode))
+                    } else {
+                        DirEntryKind::Other
+                    };
+                    self.entries[index].kind = kind;
+                } else if result == -libc::ENOENT {
+                    self.entries[index].kind = DirEntryKind::Other;
+                } else {
+                    self.phase = ListPhase::Closing {
+                        fd,
+                        outcome: Some(Err(io::Error::from_raw_os_error(-result))),
+                    };
+                    return None;
+                }
+                self.advance_after_unknowns(fd, eof);
+                None
+            }
+            ListPhase::Closing { outcome, .. } => {
+                // Never retry `Close` on `EINTR`; the descriptor is closed either way.
+                Some(outcome.take().expect("closing list op holds outcome"))
+            }
+        }
+    }
+}
+
 enum Kind {
     Read {
         fd: RawFd,
@@ -188,6 +406,14 @@ enum Kind {
         fd: RawFd,
         out: Box<libc::statx>,
     },
+    /// Single directory creation via `IORING_OP_MKDIRAT`.
+    MkDirAt {
+        path: CString,
+    },
+    /// Recursive directory creation via `IORING_OP_MKDIRAT` and `IORING_OP_STATX`.
+    CreateDirAll(Box<CreateDirAllState>),
+    /// Directory listing via `OpenAt` -> `getdents64` chunks + `Nop`/`Statx` -> `Close`.
+    ListDir(Box<ListState>),
     /// The address is boxed so that it stays where the kernel reads it.
     SendTo {
         fd: RawFd,
@@ -339,6 +565,50 @@ impl Op {
             .flags(libc::AT_EMPTY_PATH)
             .mask(libc::STATX_SIZE)
             .build(),
+            Kind::MkDirAt { path } => {
+                opcode::MkDirAt::new(types::Fd(libc::AT_FDCWD), path.as_ptr())
+                    .mode(0o777)
+                    .build()
+            }
+            Kind::CreateDirAll(state) => match &mut state.phase {
+                CreateDirAllPhase::Mkdir => opcode::MkDirAt::new(
+                    types::Fd(libc::AT_FDCWD),
+                    state.stack.current_cstr().as_ptr(),
+                )
+                .mode(0o777)
+                .build(),
+                CreateDirAllPhase::Statx(out) => opcode::Statx::new(
+                    types::Fd(libc::AT_FDCWD),
+                    state.stack.current_cstr().as_ptr(),
+                    (&raw mut **out).cast(),
+                )
+                .flags(0)
+                .mask(libc::STATX_TYPE)
+                .build(),
+            },
+            Kind::ListDir(state) => match &mut state.phase {
+                ListPhase::Opening { path } => {
+                    opcode::OpenAt::new(types::Fd(libc::AT_FDCWD), path.as_ptr())
+                        .flags(libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
+                        .mode(0)
+                        .build()
+                }
+                ListPhase::Reading { .. } => opcode::Nop::new().build(),
+                ListPhase::StatUnknown {
+                    fd,
+                    current_name,
+                    out,
+                    ..
+                } => opcode::Statx::new(
+                    types::Fd(*fd),
+                    current_name.as_ptr(),
+                    (&raw mut **out).cast(),
+                )
+                .flags(libc::AT_SYMLINK_NOFOLLOW)
+                .mask(libc::STATX_TYPE)
+                .build(),
+                ListPhase::Closing { fd, .. } => opcode::Close::new(types::Fd(*fd)).build(),
+            },
             Kind::SendTo { fd, addr, len } => {
                 let bytes = &self.buf.bytes()[..self.buf.filled()];
                 opcode::Send::new(types::Fd(*fd), bytes.as_ptr(), piece(bytes.len()))
@@ -354,6 +624,36 @@ impl Op {
         };
         entry.user_data(user_data)
     }
+
+    /// Closes an open directory descriptor held by an in-flight `ListDir` during `Ring::drop` when
+    /// no kernel SQE references that descriptor.
+    fn close_safe_fd(&mut self, not_in_kernel: bool) {
+        let Kind::ListDir(state) = &mut self.kind else {
+            return;
+        };
+        let fd = match &mut state.phase {
+            ListPhase::Reading { fd } => Some(fd),
+            ListPhase::StatUnknown { fd, .. } | ListPhase::Closing { fd, .. } if not_in_kernel => {
+                Some(fd)
+            }
+            _ => None,
+        };
+        if let Some(fd) = fd
+            && *fd >= 0
+        {
+            // SAFETY: either `ListPhase::Reading` (whose only SQE is a `Nop`, never referencing
+            // `fd`) or the SQE referencing `fd` is still in user space and was never handed to the
+            // kernel; `Ring::drop` holds exclusive ownership of the ring.
+            unsafe { libc::close(*fd) };
+            *fd = -1;
+        }
+    }
+}
+
+/// Completed operation payload handed from `reap_one` to `conclude`.
+enum Outcome {
+    Int(io::Result<usize>),
+    DirList(io::Result<Vec<DirEntry>>),
 }
 
 /// What reached an operation: a completion, or the end of an operation whose next piece never went
@@ -365,19 +665,32 @@ enum Arrival {
 
 /// Decision made while holding exclusive `Busy` access to an operation's payload.
 enum Step {
-    End(io::Result<usize>),
+    End(Outcome),
     Resubmit(Item, usize),
 }
 
 /// What a reaped completion means for its operation.
 enum Reaped {
     /// It ended: its continuation's frame goes out.
-    Ended(Op, io::Result<usize>),
-    /// A short read, write, or send: the next piece was offered to the ring's queue (coordinated
-    /// through the slot's atomic state word so any cancel queues behind it); the caller flushes.
+    Ended(Op, Outcome),
+    /// A short read, write, send, or multi-step directory operation: the next step was offered to
+    /// the ring's queue (coordinated through the slot's atomic state word so any cancel queues
+    /// behind it); the caller flushes.
     Again,
     /// A completion of no operation (never expected).
     Stray,
+}
+
+impl Drop for Ring {
+    fn drop(&mut self) {
+        if let Some(mut queue) = self.sq.try_claim() {
+            Self::drain_incoming(&mut queue);
+            self.ops.for_each_active_mut(|user_data, op| {
+                let not_in_kernel = queue.backlog.has_waiting(user_data);
+                op.close_safe_fd(not_in_kernel);
+            });
+        }
+    }
 }
 
 impl Ring {
@@ -610,9 +923,26 @@ impl Ring {
                         End::LimitPassed if !cell.is_cancelled() => LimitPassed::error(op.moved),
                         _ => Cancelled::error(op.moved),
                     };
-                    Step::End(Err(error))
+                    Step::End(Outcome::Int(Err(error)))
                 }
-                Arrival::Completion(result) => match op.kind {
+                Arrival::Completion(result) => match &mut op.kind {
+                    Kind::MkDirAt { .. } => {
+                        if result == -libc::EINTR {
+                            Step::Resubmit(op.item(user_data, max_piece), 0)
+                        } else if result < 0 {
+                            Step::End(Outcome::Int(Err(io::Error::from_raw_os_error(-result))))
+                        } else {
+                            Step::End(Outcome::Int(Ok(0)))
+                        }
+                    }
+                    Kind::CreateDirAll(state) => match state.step(result) {
+                        Some(done) => Step::End(Outcome::Int(done)),
+                        None => Step::Resubmit(op.item(user_data, max_piece), 0),
+                    },
+                    Kind::ListDir(state) => match state.step(result) {
+                        Some(done) => Step::End(Outcome::DirList(done)),
+                        None => Step::Resubmit(op.item(user_data, max_piece), 0),
+                    },
                     Kind::Read { .. } | Kind::Write { .. } | Kind::Send { .. } if result > 0 => {
                         op.moved += result as usize;
                         let total = if matches!(op.kind, Kind::Read { .. }) {
@@ -624,59 +954,61 @@ impl Ring {
                             if cell.is_cancelled() {
                                 // The cancel found the operation between two pieces: nothing in
                                 // the kernel was left to cancel, so this is where it ends.
-                                Step::End(Err(Cancelled::error(op.moved)))
+                                Step::End(Outcome::Int(Err(Cancelled::error(op.moved))))
                             } else if op.limit.as_ref().is_some_and(|l| l.passed()) {
                                 // The whole operation is bound by the limit: no piece starts after
                                 // it.
-                                Step::End(Err(LimitPassed::error(op.moved)))
+                                Step::End(Outcome::Int(Err(LimitPassed::error(op.moved))))
                             } else {
                                 Step::Resubmit(op.item(user_data, max_piece), op.moved)
                             }
                         } else {
-                            Step::End(Ok(op.moved))
+                            Step::End(Outcome::Int(Ok(op.moved)))
                         }
                     }
                     Kind::Read { .. } if result == 0 => {
                         if op.moved == 0 {
-                            Step::End(Err(io::Error::new(
+                            Step::End(Outcome::Int(Err(io::Error::new(
                                 io::ErrorKind::UnexpectedEof,
                                 "the read is at or past the end of the file",
-                            )))
+                            ))))
                         } else {
-                            Step::End(Ok(op.moved))
+                            Step::End(Outcome::Int(Ok(op.moved)))
                         }
                     }
                     Kind::Write { .. } if result == 0 => {
-                        Step::End(Err(io::Error::from(io::ErrorKind::WriteZero)))
+                        Step::End(Outcome::Int(Err(io::Error::from(io::ErrorKind::WriteZero))))
                     }
                     Kind::Send { .. } if result == 0 && op.buf.filled() > 0 => {
-                        Step::End(Err(io::Error::from(io::ErrorKind::WriteZero)))
+                        Step::End(Outcome::Int(Err(io::Error::from(io::ErrorKind::WriteZero))))
                     }
                     // Ended by the cancel (`ECANCELED`), or interrupted while it was being
                     // cancelled.
                     _ if (result == -libc::ECANCELED || result == -libc::EINTR)
                         && cell.is_cancelled() =>
                     {
-                        Step::End(Err(Cancelled::error(op.moved)))
+                        Step::End(Outcome::Int(Err(Cancelled::error(op.moved))))
                     }
                     // The linked timeout cancelled it: the clock it counted on has reached the
                     // limit.
                     _ if (result == -libc::ECANCELED || result == -libc::EINTR)
                         && op.limit.as_ref().is_some_and(|l| l.passed()) =>
                     {
-                        Step::End(Err(LimitPassed::error(op.moved)))
+                        Step::End(Outcome::Int(Err(LimitPassed::error(op.moved))))
                     }
-                    _ if result < 0 => Step::End(Err(io::Error::from_raw_os_error(-result))),
-                    Kind::Statx { ref out, .. } => {
+                    _ if result < 0 => {
+                        Step::End(Outcome::Int(Err(io::Error::from_raw_os_error(-result))))
+                    }
+                    Kind::Statx { out, .. } => {
                         let len = if out.stx_mask & libc::STATX_SIZE == 0 {
                             Err(io::Error::other("the file system gave no size"))
                         } else {
                             usize::try_from(out.stx_size)
                                 .map_err(|_| io::Error::from_raw_os_error(libc::EOVERFLOW))
                         };
-                        Step::End(len)
+                        Step::End(Outcome::Int(len))
                     }
-                    _ => Step::End(Ok(result as usize)),
+                    _ => Step::End(Outcome::Int(Ok(result as usize))),
                 },
             })
         };
@@ -694,7 +1026,7 @@ impl Ring {
                     // unoffered item and end as cancelled here.
                     drop(item);
                     let op = self.ops.complete(slot, cell);
-                    Reaped::Ended(op, Err(Cancelled::error(moved)))
+                    Reaped::Ended(op, Outcome::Int(Err(Cancelled::error(moved))))
                 }
             },
             Step::End(ended) => {
@@ -706,12 +1038,17 @@ impl Ring {
 }
 
 /// The continuation's frame for an ended operation.
-fn conclude(op: Op, result: io::Result<usize>) -> FrameBox {
+fn conclude(op: Op, outcome: Outcome) -> FrameBox {
     let Op {
         kind, buf, then, ..
     } = op;
-    let fills = matches!(kind, Kind::Read { .. } | Kind::Recv { .. });
-    conclude_io(buf, then, fills, result)
+    match outcome {
+        Outcome::Int(result) => {
+            let fills = matches!(kind, Kind::Read { .. } | Kind::Recv { .. });
+            conclude_io(buf, then, fills, result)
+        }
+        Outcome::DirList(result) => conclude_dir_list(then, result),
+    }
 }
 
 pub(super) fn c_path(path: &std::path::Path) -> io::Result<CString> {
@@ -891,9 +1228,16 @@ impl Uring {
             },
             Request::FileLen { file } => Kind::Statx {
                 fd: file as RawFd,
-                // SAFETY: `statx` is plain integers: all zeros is a valid value.
-                out: Box::new(unsafe { std::mem::zeroed() }),
+                out: zeroed_statx(),
             },
+            Request::ListDir { path } => Kind::ListDir(Box::new(ListState::new(c_path(&path)?))),
+            Request::CreateDir { path } => Kind::MkDirAt {
+                path: c_path(&path)?,
+            },
+            Request::CreateDirAll { path } => Kind::CreateDirAll(Box::new(CreateDirAllState {
+                stack: CreateDirAllStack::new(&path)?,
+                phase: CreateDirAllPhase::Mkdir,
+            })),
             Request::SendTo { sock, to } => {
                 let (addr, len) = socket_address(to);
                 Kind::SendTo {
@@ -5154,5 +5498,459 @@ mod tests {
         assert!(!queue.unsubmitted);
         assert!(!ring.needs_flush.load(Ordering::Acquire));
         assert_eq!(ring.in_kernel.load(Ordering::Acquire), op_limit);
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            static SEQ: AtomicUsize = AtomicUsize::new(0);
+            let root = crate::test_scratch::test_scratch_dir(|| {
+                std::env::current_exe()
+                    .expect("the test binary's path")
+                    .parent()
+                    .and_then(std::path::Path::parent)
+                    .expect("a target directory")
+                    .join("euhedral-graph-scratch")
+            });
+            let path = root.join(format!(
+                "{name}-{}-{}-{:?}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn linux_backends() -> [Arc<AsyncIo>; 2] {
+        let uring = AsyncIo::open().unwrap();
+        assert_eq!(uring.backend(), IoBackend::IoUring);
+        let positional = AsyncIo::open_with_options(AsyncIoOptions {
+            positional_io: true,
+            ..AsyncIoOptions::default()
+        })
+        .unwrap();
+        assert_eq!(positional.backend(), IoBackend::Positional);
+        [uring, positional]
+    }
+
+    fn drive_unit(
+        io: &AsyncIo,
+        submit: impl FnOnce(Continuation<io::Result<()>>),
+    ) -> io::Result<()> {
+        let slot: Arc<Mutex<Option<io::Result<()>>>> = Arc::default();
+        let store = slot.clone();
+        submit(Box::new(move |res| {
+            *lock_test(&store) = Some(res);
+            RunnableFrame::new(1, Arc::new(|| {})).into_box()
+        }));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while io.pending() > 0 {
+            assert!(Instant::now() < deadline, "dir unit op did not complete");
+            io.reap();
+            io.pull(&mut drop, &mut |_| false, u64::MAX);
+        }
+        lock_test(&slot).take().expect("dir unit continuation ran")
+    }
+
+    fn drive_list(io: &AsyncIo, path: &std::path::Path) -> io::Result<Vec<DirEntry>> {
+        let slot: Arc<Mutex<Option<io::Result<Vec<DirEntry>>>>> = Arc::default();
+        let store = slot.clone();
+        io.list(
+            path,
+            Box::new(move |res| {
+                *lock_test(&store) = Some(res);
+                RunnableFrame::new(1, Arc::new(|| {})).into_box()
+            }),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while io.pending() > 0 {
+            assert!(Instant::now() < deadline, "list op did not complete");
+            io.reap();
+            io.pull(&mut drop, &mut |_| false, u64::MAX);
+        }
+        lock_test(&slot).take().expect("list continuation ran")
+    }
+
+    #[test]
+    fn create_dir_creates_single_directory_and_reports_exists_and_missing_parent() {
+        for io in linux_backends() {
+            let root = TempDir::new("create-dir");
+            let target = root.0.join("single");
+
+            drive_unit(&io, |then| io.create_dir(&target, then).unwrap()).unwrap();
+            assert!(target.is_dir());
+
+            let exists = drive_unit(&io, |then| io.create_dir(&target, then).unwrap()).unwrap_err();
+            assert_eq!(exists.kind(), io::ErrorKind::AlreadyExists);
+
+            let missing_parent = root.0.join("no-such-parent").join("child");
+            let missing =
+                drive_unit(&io, |then| io.create_dir(&missing_parent, then).unwrap()).unwrap_err();
+            assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+
+            let empty = drive_unit(&io, |then| {
+                io.create_dir(std::path::Path::new(""), then).unwrap()
+            })
+            .unwrap_err();
+            assert_eq!(empty.kind(), io::ErrorKind::NotFound);
+            assert_eq!(io.pending(), 0);
+        }
+    }
+
+    #[test]
+    fn create_dir_all_creates_nested_is_idempotent_handles_symlinks_and_rejects_files() {
+        for io in linux_backends() {
+            let root = TempDir::new("create-dir-all");
+
+            // Nested creation when missing.
+            let nested = root.0.join("a").join("b").join("c");
+            drive_unit(&io, |then| io.create_dir_all(&nested, then).unwrap()).unwrap();
+            assert!(nested.is_dir());
+
+            // Idempotent on an already-existing directory.
+            drive_unit(&io, |then| io.create_dir_all(&nested, then).unwrap()).unwrap();
+
+            // Trailing slash and `.` components normalize cleanly.
+            let dotted = root.0.join("d").join(".").join("e").join(".");
+            drive_unit(&io, |then| io.create_dir_all(&dotted, then).unwrap()).unwrap();
+            assert!(root.0.join("d").join("e").is_dir());
+
+            // Root `/` and current `.` succeed.
+            drive_unit(&io, |then| {
+                io.create_dir_all(std::path::Path::new("/"), then).unwrap()
+            })
+            .unwrap();
+            drive_unit(&io, |then| {
+                io.create_dir_all(std::path::Path::new("."), then).unwrap()
+            })
+            .unwrap();
+
+            // Symlink to an existing directory succeeds (both as target and as ancestor).
+            let real_dir = root.0.join("real-dir");
+            std::fs::create_dir(&real_dir).unwrap();
+            let dir_link = root.0.join("link-to-dir");
+            std::os::unix::fs::symlink(&real_dir, &dir_link).unwrap();
+            drive_unit(&io, |then| io.create_dir_all(&dir_link, then).unwrap()).unwrap();
+            let through_link = dir_link.join("sub1").join("sub2");
+            drive_unit(&io, |then| io.create_dir_all(&through_link, then).unwrap()).unwrap();
+            assert!(real_dir.join("sub1").join("sub2").is_dir());
+
+            // Existing regular file at target fails.
+            let file_path = root.0.join("regular-file");
+            std::fs::write(&file_path, b"x").unwrap();
+            let target_file =
+                drive_unit(&io, |then| io.create_dir_all(&file_path, then).unwrap()).unwrap_err();
+            assert_eq!(target_file.kind(), io::ErrorKind::AlreadyExists);
+
+            // Regular file as intermediate component fails.
+            let under_file = file_path.join("child").join("grandchild");
+            let mid_file =
+                drive_unit(&io, |then| io.create_dir_all(&under_file, then).unwrap()).unwrap_err();
+            assert_eq!(mid_file.kind(), io::ErrorKind::NotADirectory);
+
+            // Empty path fails with NotFound.
+            let empty = drive_unit(&io, |then| {
+                io.create_dir_all(std::path::Path::new(""), then).unwrap()
+            })
+            .unwrap_err();
+            assert_eq!(empty.kind(), io::ErrorKind::NotFound);
+
+            // Concurrent create_dir_all submissions targeting the same nested path all succeed.
+            let race_target = root.0.join("race").join("x").join("y").join("z");
+            let outcomes: Arc<Mutex<Vec<io::Result<()>>>> = Arc::default();
+            for _ in 0..8 {
+                let store = outcomes.clone();
+                io.create_dir_all(
+                    &race_target,
+                    Box::new(move |res| {
+                        lock_test(&store).push(res);
+                        RunnableFrame::new(1, Arc::new(|| {})).into_box()
+                    }),
+                )
+                .unwrap();
+            }
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while io.pending() > 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "concurrent create_dir_all stalled"
+                );
+                io.reap();
+                io.pull(&mut drop, &mut |_| false, u64::MAX);
+            }
+            let results = std::mem::take(&mut *lock_test(&outcomes));
+            assert_eq!(results.len(), 8);
+            for res in results {
+                res.unwrap();
+            }
+            assert!(race_target.is_dir());
+            assert_eq!(io.pending(), 0);
+        }
+    }
+
+    #[test]
+    fn list_enumerates_empty_mixed_multi_chunk_and_reports_errors() {
+        use std::collections::HashMap;
+        use std::ffi::OsString;
+
+        for io in linux_backends() {
+            let root = TempDir::new("list-dir");
+
+            // Empty directory.
+            let empty_dir = root.0.join("empty");
+            std::fs::create_dir(&empty_dir).unwrap();
+            let listed = drive_list(&io, &empty_dir).unwrap();
+            assert!(listed.is_empty());
+
+            // Mixed directory: files, subdirectories, symlinks (excludes `.` and `..`).
+            let mixed = root.0.join("mixed");
+            std::fs::create_dir(&mixed).unwrap();
+            std::fs::write(mixed.join("alpha.txt"), b"hello").unwrap();
+            std::fs::create_dir(mixed.join("sub")).unwrap();
+            std::os::unix::fs::symlink(mixed.join("alpha.txt"), mixed.join("link_file")).unwrap();
+            std::os::unix::fs::symlink(mixed.join("sub"), mixed.join("link_dir")).unwrap();
+
+            let entries = drive_list(&io, &mixed).unwrap();
+            let by_name: HashMap<OsString, DirEntryKind> =
+                entries.into_iter().map(|e| (e.name, e.kind)).collect();
+            assert_eq!(by_name.len(), 4);
+            assert!(!by_name.contains_key(&OsString::from(".")));
+            assert!(!by_name.contains_key(&OsString::from("..")));
+            assert_eq!(
+                by_name.get(&OsString::from("alpha.txt")),
+                Some(&DirEntryKind::File)
+            );
+            assert_eq!(
+                by_name.get(&OsString::from("sub")),
+                Some(&DirEntryKind::Dir)
+            );
+            assert_eq!(
+                by_name.get(&OsString::from("link_file")),
+                Some(&DirEntryKind::Symlink)
+            );
+            assert_eq!(
+                by_name.get(&OsString::from("link_dir")),
+                Some(&DirEntryKind::Symlink)
+            );
+
+            // Large directory spanning multiple 32 KiB `getdents64` chunks:
+            // 240 entries with ~185-byte names (~208 bytes per dirent64 = ~50 KiB > 32 KiB).
+            let large = root.0.join("large");
+            std::fs::create_dir(&large).unwrap();
+            let prefix = "x".repeat(175);
+            let mut expected = HashMap::new();
+            for i in 0..240usize {
+                let name = format!("{prefix}-{i:04}");
+                if i % 10 == 0 {
+                    std::fs::create_dir(large.join(&name)).unwrap();
+                    expected.insert(OsString::from(name), DirEntryKind::Dir);
+                } else {
+                    std::fs::write(large.join(&name), b"").unwrap();
+                    expected.insert(OsString::from(name), DirEntryKind::File);
+                }
+            }
+            let large_entries = drive_list(&io, &large).unwrap();
+            let got: HashMap<OsString, DirEntryKind> = large_entries
+                .into_iter()
+                .map(|e| (e.name, e.kind))
+                .collect();
+            assert_eq!(got, expected);
+
+            // Missing path fails with NotFound.
+            let missing = drive_list(&io, &root.0.join("missing")).unwrap_err();
+            assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+
+            // Regular file fails with NotADirectory.
+            let not_dir = drive_list(&io, &mixed.join("alpha.txt")).unwrap_err();
+            assert_eq!(not_dir.kind(), io::ErrorKind::NotADirectory);
+
+            // Empty path fails with NotFound.
+            let empty = drive_list(&io, std::path::Path::new("")).unwrap_err();
+            assert_eq!(empty.kind(), io::ErrorKind::NotFound);
+            assert_eq!(io.pending(), 0);
+        }
+    }
+
+    #[test]
+    fn uring_list_drop_closes_only_safe_directory_descriptors() {
+        let root = TempDir::new("drop-mid-list");
+        let prefix = "y".repeat(175);
+        for i in 0..220usize {
+            std::fs::write(root.0.join(format!("{prefix}-{i:04}")), b"").unwrap();
+        }
+        // Allow only the first submit (`OpenAt`) through; subsequent submits (`Nop` for chunk 2)
+        // are refused with EBUSY so dropping `AsyncIo` after the first reap exercises `Ring::drop`
+        // while `ListDir` is in `ListPhase::Reading`.
+        let submits = Arc::new(AtomicUsize::new(0));
+        let counter = submits.clone();
+        let io = AsyncIo::open_with(
+            Box::new(move |submitter: &Submitter<'_>| {
+                if counter.fetch_add(1, Ordering::AcqRel) == 0 {
+                    submitter.submit()
+                } else {
+                    Err(io::Error::from_raw_os_error(libc::EBUSY))
+                }
+            }),
+            MAX_PIECE,
+        )
+        .unwrap();
+        io.list(
+            &root.0,
+            Box::new(|_| unreachable!("dropped before completion")),
+        )
+        .unwrap();
+        // Wait until `OpenAt` completes and `reap` transitions to `Reading` (whose `Nop` is held).
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while submits.load(Ordering::Acquire) < 2 {
+            assert!(Instant::now() < deadline, "OpenAt did not complete");
+            io.reap();
+        }
+        assert_eq!(io.pending(), 1);
+        drop(io);
+
+        // Unit check of `close_safe_fd`: closes `Reading` regardless of `not_in_kernel`, closes
+        // `StatUnknown`/`Closing` only when `not_in_kernel == true`.
+        let open_dir_fd = || {
+            let p = c_path(&root.0).unwrap();
+            // SAFETY: `p` is a valid NUL-terminated path.
+            let fd = unsafe {
+                libc::open(
+                    p.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            assert!(fd >= 0);
+            fd
+        };
+
+        let mut reading_op = Op {
+            kind: Kind::ListDir(Box::new(ListState {
+                phase: ListPhase::Reading { fd: open_dir_fd() },
+                entries: Vec::new(),
+                unknown: VecDeque::new(),
+                scratch: Vec::new(),
+            })),
+            buf: IoBuf::default().into(),
+            moved: 0,
+            then: Then::DirList(Box::new(|_| unreachable!())),
+            limit: None,
+        };
+        reading_op.close_safe_fd(false);
+        assert!(matches!(
+            reading_op.kind,
+            Kind::ListDir(ref s) if matches!(s.phase, ListPhase::Reading { fd: -1 })
+        ));
+
+        let stat_fd = open_dir_fd();
+        let mut stat_op = Op {
+            kind: Kind::ListDir(Box::new(ListState {
+                phase: ListPhase::StatUnknown {
+                    fd: stat_fd,
+                    current_index: 0,
+                    current_name: CString::new("a").unwrap(),
+                    out: zeroed_statx(),
+                    eof: false,
+                },
+                entries: Vec::new(),
+                unknown: VecDeque::new(),
+                scratch: Vec::new(),
+            })),
+            buf: IoBuf::default().into(),
+            moved: 0,
+            then: Then::DirList(Box::new(|_| unreachable!())),
+            limit: None,
+        };
+        stat_op.close_safe_fd(false);
+        assert!(matches!(
+            stat_op.kind,
+            Kind::ListDir(ref s) if matches!(s.phase, ListPhase::StatUnknown { fd, .. } if fd == stat_fd)
+        ));
+        stat_op.close_safe_fd(true);
+        assert!(matches!(
+            stat_op.kind,
+            Kind::ListDir(ref s) if matches!(s.phase, ListPhase::StatUnknown { fd: -1, .. })
+        ));
+    }
+
+    #[test]
+    fn list_state_resolves_dt_unknown_via_statx_including_enoent_and_eintr() {
+        use std::ffi::OsString;
+
+        let mut state = ListState {
+            phase: ListPhase::StatUnknown {
+                fd: 99,
+                current_index: 0,
+                current_name: CString::new("a").unwrap(),
+                out: zeroed_statx(),
+                eof: true,
+            },
+            entries: vec![
+                DirEntry {
+                    name: OsString::from("a"),
+                    kind: DirEntryKind::Other,
+                },
+                DirEntry {
+                    name: OsString::from("b"),
+                    kind: DirEntryKind::Other,
+                },
+                DirEntry {
+                    name: OsString::from("gone"),
+                    kind: DirEntryKind::Other,
+                },
+            ],
+            unknown: VecDeque::from([
+                (1, CString::new("b").unwrap()),
+                (2, CString::new("gone").unwrap()),
+            ]),
+            scratch: Vec::new(),
+        };
+
+        // EINTR retries the same entry without advancing.
+        assert!(state.step(-libc::EINTR).is_none());
+        assert!(matches!(
+            state.phase,
+            ListPhase::StatUnknown {
+                current_index: 0,
+                ..
+            }
+        ));
+
+        // Entry 0 resolves as regular file.
+        if let ListPhase::StatUnknown { ref mut out, .. } = state.phase {
+            out.stx_mask = libc::STATX_TYPE;
+            out.stx_mode = libc::S_IFREG as u16;
+        }
+        assert!(state.step(0).is_none());
+        assert_eq!(state.entries[0].kind, DirEntryKind::File);
+
+        // Entry 1 resolves as symlink.
+        if let ListPhase::StatUnknown { ref mut out, .. } = state.phase {
+            out.stx_mask = libc::STATX_TYPE;
+            out.stx_mode = libc::S_IFLNK as u16;
+        }
+        assert!(state.step(0).is_none());
+        assert_eq!(state.entries[1].kind, DirEntryKind::Symlink);
+
+        // Entry 2 vanished (`ENOENT`) -> falls back to `Other` and transitions to `Closing`.
+        assert!(state.step(-libc::ENOENT).is_none());
+        assert!(matches!(state.phase, ListPhase::Closing { fd: 99, .. }));
+
+        // `Close` completion delivers all three entries (even if `Close` returned `-EINTR`).
+        let entries = state.step(-libc::EINTR).unwrap().unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].kind, DirEntryKind::File);
+        assert_eq!(entries[1].kind, DirEntryKind::Symlink);
+        assert_eq!(entries[2].kind, DirEntryKind::Other);
     }
 }

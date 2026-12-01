@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::super::OpenSpec;
+use super::super::{DirEntry, OpenSpec};
 
 /// A Windows `HANDLE` or `SOCKET`, as its value.
 pub(crate) type Handle = usize;
@@ -317,6 +317,13 @@ pub(crate) trait Sys: Send + Sync + 'static {
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
     /// `GetFileSizeEx`. Blocks: the engine calls it on the pool.
     fn file_len(&self, file: Handle) -> io::Result<u64>;
+    /// Lists the entries of the directory at `path` (excluding `.` and `..`). Blocks: the engine
+    /// calls it on the pool.
+    fn list_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>>;
+    /// `CreateDirectoryW`. Blocks: the engine calls it on the pool.
+    fn create_dir(&self, path: &Path) -> io::Result<()>;
+    /// Creates `path` and any missing parent directories. Blocks: the engine calls it on the pool.
+    fn create_dir_all(&self, path: &Path) -> io::Result<()>;
     /// Runs `job` once on the OS thread pool.
     fn run_on_pool(&self, job: Box<dyn FnOnce() + Send + 'static>) -> io::Result<()>;
 

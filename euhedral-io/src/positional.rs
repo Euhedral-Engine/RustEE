@@ -19,8 +19,8 @@
 #![allow(unsafe_code)]
 
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
 use std::io;
 use std::mem::zeroed;
@@ -36,10 +36,14 @@ use euhedral_core::generics::SourceCell;
 use euhedral_data_structures::collections::{IndexedHeap, ListHead, ListLink, Slab};
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 
+use super::linux::{
+    CreateDirAllStack, GETDENTS_BUF_LEN, dir_entry_kind_from_mode, getdents64_chunk,
+    parse_getdents64,
+};
 use super::uring::{c_path, open_flags, socket_address};
 use super::{
-    AsyncIoOptions, Buf, Cancelled, Engine, IoBackend, LimitPassed, MAX_PIECE, OpId, Request,
-    SubmitRefused, Then, conclude as conclude_io,
+    AsyncIoOptions, Buf, Cancelled, DirEntry, DirEntryKind, Engine, IoBackend, LimitPassed,
+    MAX_PIECE, OpId, Request, SubmitRefused, Then, conclude as conclude_io, conclude_dir_list,
 };
 
 /// Slots per chunk of the queue of messages.
@@ -843,6 +847,30 @@ enum Message {
     Cancel(u64),
 }
 
+enum CreateDirAllPhase {
+    Mkdir,
+    Stat,
+}
+
+struct PosCreateDirAll {
+    stack: CreateDirAllStack,
+    phase: CreateDirAllPhase,
+}
+
+enum PosListPhase {
+    Opening {
+        path: CString,
+    },
+    Reading {
+        dir: OwnedFd,
+        entries: Vec<DirEntry>,
+        unknown: VecDeque<(usize, CString)>,
+        scratch: Vec<u8>,
+        eof: bool,
+    },
+    Closed,
+}
+
 enum Kind {
     Read {
         fd: RawFd,
@@ -875,6 +903,11 @@ enum Kind {
     FileLen {
         fd: RawFd,
     },
+    CreateDir {
+        path: CString,
+    },
+    CreateDirAll(Box<PosCreateDirAll>),
+    ListDir(Box<PosListPhase>),
     SendTo {
         fd: RawFd,
         addr: Box<libc::sockaddr_storage>,
@@ -962,13 +995,32 @@ enum WaitStep {
     Stop,
 }
 
+/// Completed payload of a positional operation.
+enum Outcome {
+    Int(io::Result<usize>),
+    DirList(io::Result<Vec<DirEntry>>),
+}
+
 /// What one step of an operation came to.
 enum Step {
-    Done(io::Result<usize>),
+    Done(Outcome),
     /// Moved forward, and has more to do.
     Again,
     /// Could not move: the descriptor is not ready, or the open has no peer yet.
     Idle,
+}
+
+fn conclude(op: Op, outcome: Outcome) -> FrameBox {
+    let Op {
+        kind, buf, then, ..
+    } = op;
+    let fills = matches!(kind, Kind::Read { .. } | Kind::Recv { .. });
+    // Drop `kind` before running the continuation so any open directory descriptor is closed first.
+    drop(kind);
+    match outcome {
+        Outcome::Int(result) => conclude_io(buf, then, fills, result),
+        Outcome::DirList(result) => conclude_dir_list(then, result),
+    }
 }
 
 fn last_error() -> io::Error {
@@ -1050,10 +1102,10 @@ impl Op {
     /// One step: ends early for a cancel or a passed limit, else does the operation's next piece or attempt.
     fn step(&mut self, now: Instant, max_piece: usize, write_piece: usize) -> Step {
         if self.cancelled {
-            return Step::Done(Err(Cancelled::error(self.moved)));
+            return Step::Done(Outcome::Int(Err(Cancelled::error(self.moved))));
         }
         if self.limit.is_some_and(|at| now >= at) {
-            return Step::Done(Err(LimitPassed::error(self.moved)));
+            return Step::Done(Outcome::Int(Err(LimitPassed::error(self.moved))));
         }
         let piece = max_piece.min(write_piece);
         match &mut self.kind {
@@ -1082,18 +1134,18 @@ impl Op {
                     Err(error) if interrupted(&error) || (self.stream && would_block(&error)) => {
                         Step::Idle
                     }
-                    Err(error) => Step::Done(Err(error)),
-                    Ok(0) if self.moved == 0 => Step::Done(Err(io::Error::new(
+                    Err(error) => Step::Done(Outcome::Int(Err(error))),
+                    Ok(0) if self.moved == 0 => Step::Done(Outcome::Int(Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "the read is at or past the end of the file",
-                    ))),
-                    Ok(0) => Step::Done(Ok(self.moved)),
+                    )))),
+                    Ok(0) => Step::Done(Outcome::Int(Ok(self.moved))),
                     Ok(n) => {
                         self.moved += n;
                         if self.moved < self.buf.len() {
                             Step::Again
                         } else {
-                            Step::Done(Ok(self.moved))
+                            Step::Done(Outcome::Int(Ok(self.moved)))
                         }
                     }
                 }
@@ -1128,14 +1180,16 @@ impl Op {
                     Err(error) if interrupted(&error) || (self.stream && would_block(&error)) => {
                         Step::Idle
                     }
-                    Err(error) => Step::Done(Err(error)),
-                    Ok(0) => Step::Done(Err(io::Error::from(io::ErrorKind::WriteZero))),
+                    Err(error) => Step::Done(Outcome::Int(Err(error))),
+                    Ok(0) => {
+                        Step::Done(Outcome::Int(Err(io::Error::from(io::ErrorKind::WriteZero))))
+                    }
                     Ok(n) => {
                         self.moved += n;
                         if self.moved < self.buf.filled() {
                             Step::Again
                         } else {
-                            Step::Done(Ok(self.moved))
+                            Step::Done(Outcome::Int(Ok(self.moved)))
                         }
                     }
                 }
@@ -1143,7 +1197,7 @@ impl Op {
             Kind::Send { fd, piece: whole } => {
                 let rest = &self.buf.bytes()[self.moved..self.buf.filled()];
                 if rest.is_empty() {
-                    return Step::Done(Ok(self.moved));
+                    return Step::Done(Outcome::Int(Ok(self.moved)));
                 }
                 let len = rest.len().min(max_piece.min(*whole));
                 // SAFETY: `rest` is a live, readable region of at least `len` bytes.
@@ -1157,14 +1211,16 @@ impl Op {
                 };
                 match counted(n) {
                     Err(error) if would_block(&error) || interrupted(&error) => Step::Idle,
-                    Err(error) => Step::Done(Err(error)),
-                    Ok(0) => Step::Done(Err(io::Error::from(io::ErrorKind::WriteZero))),
+                    Err(error) => Step::Done(Outcome::Int(Err(error))),
+                    Ok(0) => {
+                        Step::Done(Outcome::Int(Err(io::Error::from(io::ErrorKind::WriteZero))))
+                    }
                     Ok(n) => {
                         self.moved += n;
                         if self.moved < self.buf.filled() {
                             Step::Again
                         } else {
-                            Step::Done(Ok(self.moved))
+                            Step::Done(Outcome::Int(Ok(self.moved)))
                         }
                     }
                 }
@@ -1177,8 +1233,8 @@ impl Op {
                     unsafe { libc::recv(*fd, bytes.as_mut_ptr().cast(), len, libc::MSG_DONTWAIT) };
                 match counted(n) {
                     Err(error) if would_block(&error) || interrupted(&error) => Step::Idle,
-                    Err(error) => Step::Done(Err(error)),
-                    Ok(n) => Step::Done(Ok(n)),
+                    Err(error) => Step::Done(Outcome::Int(Err(error))),
+                    Ok(n) => Step::Done(Outcome::Int(Ok(n))),
                 }
             }
             Kind::Accept { fd } => {
@@ -1188,28 +1244,31 @@ impl Op {
                 });
                 match accepted {
                     Err(error) if would_block(&error) || interrupted(&error) => Step::Idle,
-                    Err(error) => Step::Done(Err(error)),
-                    Ok(fd) => Step::Done(Ok(fd)),
+                    Err(error) => Step::Done(Outcome::Int(Err(error))),
+                    Ok(fd) => Step::Done(Outcome::Int(Ok(fd))),
                 }
             }
             Kind::Open { path, flags, mode } => open_step(path, *flags, *mode),
             Kind::Rename { from, to } => {
                 // SAFETY: both paths are NUL-terminated strings that live through the call.
                 let done = unsafe { libc::rename(from.as_ptr(), to.as_ptr()) };
-                Step::Done(counted(done as isize))
+                Step::Done(Outcome::Int(counted(done as isize)))
             }
             Kind::FileLen { fd } => {
                 // SAFETY: `stat` is plain integers: all zeros is a valid value.
                 let mut stat: libc::stat = unsafe { zeroed() };
                 // SAFETY: `stat` is a valid `stat` for the call to write.
                 if unsafe { libc::fstat(*fd, &raw mut stat) } < 0 {
-                    return Step::Done(Err(last_error()));
+                    return Step::Done(Outcome::Int(Err(last_error())));
                 }
-                Step::Done(
+                Step::Done(Outcome::Int(
                     usize::try_from(stat.st_size)
                         .map_err(|_| io::Error::from_raw_os_error(libc::EOVERFLOW)),
-                )
+                ))
             }
+            Kind::CreateDir { path } => create_dir_step(path),
+            Kind::CreateDirAll(state) => create_dir_all_step(state),
+            Kind::ListDir(phase) => list_dir_step(phase),
             Kind::SendTo { fd, addr, len } => {
                 let bytes = &self.buf.bytes()[..self.buf.filled()];
                 // SAFETY: `bytes` is a live, readable region; `addr` holds `len` bytes of address.
@@ -1225,8 +1284,8 @@ impl Op {
                 };
                 match counted(n) {
                     Err(error) if would_block(&error) || interrupted(&error) => Step::Idle,
-                    Err(error) => Step::Done(Err(error)),
-                    Ok(n) => Step::Done(Ok(n)),
+                    Err(error) => Step::Done(Outcome::Int(Err(error))),
+                    Ok(n) => Step::Done(Outcome::Int(Ok(n))),
                 }
             }
             Kind::Connect {
@@ -1280,7 +1339,7 @@ fn open_step(path: &CString, flags: i32, mode: libc::mode_t) -> Step {
         if interrupted(&error) {
             return Step::Idle;
         }
-        return Step::Done(Err(error));
+        return Step::Done(Outcome::Int(Err(error)));
     }
     if flags & libc::O_NONBLOCK == 0 {
         // SAFETY: plain `fcntl` calls of the descriptor just opened.
@@ -1292,10 +1351,188 @@ fn open_step(path: &CString, flags: i32, mode: libc::mode_t) -> Step {
             let error = last_error();
             // SAFETY: `fd` was just opened and nothing else owns it.
             unsafe { libc::close(fd) };
-            return Step::Done(Err(error));
+            return Step::Done(Outcome::Int(Err(error)));
         }
     }
-    Step::Done(Ok(fd as usize))
+    Step::Done(Outcome::Int(Ok(fd as usize)))
+}
+
+/// One step of `create_dir` on the positional engine (1 attempt).
+fn create_dir_step(path: &CString) -> Step {
+    // SAFETY: `path` is a NUL-terminated string that lives through the call.
+    let rc = unsafe { libc::mkdir(path.as_ptr(), 0o777) };
+    if rc == 0 {
+        return Step::Done(Outcome::Int(Ok(0)));
+    }
+    let error = last_error();
+    if interrupted(&error) {
+        Step::Idle
+    } else {
+        Step::Done(Outcome::Int(Err(error)))
+    }
+}
+
+/// One step of `create_dir_all` on the positional engine (1 `mkdir` or `stat` attempt).
+fn create_dir_all_step(state: &mut PosCreateDirAll) -> Step {
+    match state.phase {
+        CreateDirAllPhase::Mkdir => {
+            // SAFETY: `current_cstr` is a NUL-terminated string that lives through the call.
+            let rc = unsafe { libc::mkdir(state.stack.current_cstr().as_ptr(), 0o777) };
+            if rc == 0 {
+                return if state.stack.pop() {
+                    Step::Done(Outcome::Int(Ok(0)))
+                } else {
+                    Step::Again
+                };
+            }
+            let error = last_error();
+            match error.raw_os_error() {
+                Some(libc::EINTR) => Step::Idle,
+                Some(libc::EEXIST | libc::EISDIR) => {
+                    state.phase = CreateDirAllPhase::Stat;
+                    Step::Again
+                }
+                Some(libc::ENOENT) => {
+                    if state.stack.push_parent() {
+                        Step::Again
+                    } else {
+                        Step::Done(Outcome::Int(Err(error)))
+                    }
+                }
+                _ => Step::Done(Outcome::Int(Err(error))),
+            }
+        }
+        CreateDirAllPhase::Stat => {
+            // SAFETY: `stat` is plain integers; all zeros is a valid value.
+            let mut stat: libc::stat = unsafe { zeroed() };
+            // SAFETY: `current_cstr` is NUL-terminated and `stat` is valid for writing.
+            let rc = unsafe { libc::stat(state.stack.current_cstr().as_ptr(), &raw mut stat) };
+            if rc < 0 {
+                let error = last_error();
+                if interrupted(&error) {
+                    return Step::Idle;
+                }
+                let code = if state.stack.is_final() {
+                    libc::EEXIST
+                } else {
+                    libc::ENOTDIR
+                };
+                return Step::Done(Outcome::Int(Err(io::Error::from_raw_os_error(code))));
+            }
+            if dir_entry_kind_from_mode(stat.st_mode) == DirEntryKind::Dir {
+                state.phase = CreateDirAllPhase::Mkdir;
+                if state.stack.pop() {
+                    Step::Done(Outcome::Int(Ok(0)))
+                } else {
+                    Step::Again
+                }
+            } else {
+                let code = if state.stack.is_final() {
+                    libc::EEXIST
+                } else {
+                    libc::ENOTDIR
+                };
+                Step::Done(Outcome::Int(Err(io::Error::from_raw_os_error(code))))
+            }
+        }
+    }
+}
+
+/// One step of `list` on the positional engine (1 `open`, `getdents64`, or `fstatat` attempt).
+fn list_dir_step(phase: &mut PosListPhase) -> Step {
+    match phase {
+        PosListPhase::Opening { path } => {
+            // SAFETY: `path` is a NUL-terminated string that lives through the call.
+            let fd = unsafe {
+                libc::open(
+                    path.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                let error = last_error();
+                return if interrupted(&error) {
+                    Step::Idle
+                } else {
+                    Step::Done(Outcome::DirList(Err(error)))
+                };
+            }
+            // SAFETY: `fd` was just opened by `open(2)` and nothing else owns it.
+            let dir = unsafe { OwnedFd::from_raw_fd(fd) };
+            *phase = PosListPhase::Reading {
+                dir,
+                entries: Vec::new(),
+                unknown: VecDeque::new(),
+                scratch: vec![0u8; GETDENTS_BUF_LEN],
+                eof: false,
+            };
+            Step::Again
+        }
+        PosListPhase::Reading {
+            dir,
+            entries,
+            unknown,
+            scratch,
+            eof,
+        } => {
+            if let Some((index, name)) = unknown.pop_front() {
+                // SAFETY: `stat` is plain integers; all zeros is a valid value.
+                let mut stat: libc::stat = unsafe { zeroed() };
+                // SAFETY: `dir` is our live directory fd, `name` is NUL-terminated, and `stat` is
+                // valid for writing.
+                let rc = unsafe {
+                    libc::fstatat(
+                        dir.as_raw_fd(),
+                        name.as_ptr(),
+                        &raw mut stat,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                };
+                if rc == 0 {
+                    entries[index].kind = dir_entry_kind_from_mode(stat.st_mode);
+                } else {
+                    let error = last_error();
+                    if interrupted(&error) {
+                        unknown.push_front((index, name));
+                        return Step::Idle;
+                    }
+                    if error.raw_os_error() == Some(libc::ENOENT) {
+                        entries[index].kind = DirEntryKind::Other;
+                    } else {
+                        *phase = PosListPhase::Closed;
+                        return Step::Done(Outcome::DirList(Err(error)));
+                    }
+                }
+                if unknown.is_empty() && *eof {
+                    let out = std::mem::take(entries);
+                    *phase = PosListPhase::Closed;
+                    return Step::Done(Outcome::DirList(Ok(out)));
+                }
+                return Step::Again;
+            }
+            match getdents64_chunk(dir.as_raw_fd(), scratch) {
+                Err(error) if interrupted(&error) => Step::Idle,
+                Err(error) => {
+                    *phase = PosListPhase::Closed;
+                    Step::Done(Outcome::DirList(Err(error)))
+                }
+                Ok(0) => {
+                    *eof = true;
+                    let out = std::mem::take(entries);
+                    *phase = PosListPhase::Closed;
+                    Step::Done(Outcome::DirList(Ok(out)))
+                }
+                Ok(n) => {
+                    if let Err(error) = parse_getdents64(&scratch[..n], entries, unknown) {
+                        *phase = PosListPhase::Closed;
+                        return Step::Done(Outcome::DirList(Err(error)));
+                    }
+                    Step::Again
+                }
+            }
+        }
+        PosListPhase::Closed => unreachable!("closed list op was stepped again"),
+    }
 }
 
 fn is_regular(path: &CString) -> bool {
@@ -1328,7 +1565,7 @@ fn connect_start(
     // SAFETY: a plain `fcntl` of the caller's socket.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 {
-        return Step::Done(Err(last_error()));
+        return Step::Done(Outcome::Int(Err(last_error())));
     }
     let blocking = flags & libc::O_NONBLOCK == 0;
     let mut restore = Restore {
@@ -1339,20 +1576,20 @@ fn connect_start(
         // SAFETY: as above.
         if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
             restore.flags = None;
-            return Step::Done(Err(last_error()));
+            return Step::Done(Outcome::Int(Err(last_error())));
         }
     }
     // SAFETY: `addr` holds `len` bytes of address.
     let done = unsafe { libc::connect(fd, from_ref(addr).cast(), len) };
     if done == 0 {
-        return Step::Done(Ok(0));
+        return Step::Done(Outcome::Int(Ok(0)));
     }
     let error = last_error();
     if error.raw_os_error() == Some(libc::EINPROGRESS) || interrupted(&error) {
         *state = Connecting::Under(restore);
         Step::Idle
     } else {
-        Step::Done(Err(error))
+        Step::Done(Outcome::Int(Err(error)))
     }
 }
 
@@ -1371,11 +1608,11 @@ fn connect_check(fd: RawFd) -> Step {
         )
     };
     if got < 0 {
-        Step::Done(Err(last_error()))
+        Step::Done(Outcome::Int(Err(last_error())))
     } else if code != 0 {
-        Step::Done(Err(io::Error::from_raw_os_error(code)))
+        Step::Done(Outcome::Int(Err(io::Error::from_raw_os_error(code))))
     } else {
-        Step::Done(Ok(0))
+        Step::Done(Outcome::Int(Ok(0)))
     }
 }
 
@@ -1417,6 +1654,16 @@ fn kind(request: Request) -> io::Result<Kind> {
             to: c_path(&to)?,
         },
         Request::FileLen { file } => Kind::FileLen { fd: file as RawFd },
+        Request::ListDir { path } => Kind::ListDir(Box::new(PosListPhase::Opening {
+            path: c_path(&path)?,
+        })),
+        Request::CreateDir { path } => Kind::CreateDir {
+            path: c_path(&path)?,
+        },
+        Request::CreateDirAll { path } => Kind::CreateDirAll(Box::new(PosCreateDirAll {
+            stack: CreateDirAllStack::new(&path)?,
+            phase: CreateDirAllPhase::Mkdir,
+        })),
         Request::SendTo { sock, to } => {
             let (addr, len) = socket_address(to);
             Kind::SendTo {
@@ -1535,13 +1782,11 @@ impl Positional {
                 .get_mut(slot)
                 .step(now, self.max_piece, self.write_piece);
             match step {
-                Step::Done(result) => {
+                Step::Done(outcome) => {
                     state.remove_deadline(slot);
                     let mut op = state.slab.remove(slot);
                     op.release();
-                    let fills = matches!(op.kind, Kind::Read { .. } | Kind::Recv { .. });
-                    let Op { buf, then, .. } = op;
-                    return offer(conclude_io(buf, then, fills, result));
+                    return offer(conclude(op, outcome));
                 }
                 Step::Again if turn < turns && !state.slab.get(slot).stream => continue,
                 Step::Again | Step::Idle => {
@@ -1602,7 +1847,7 @@ impl Positional {
                 .get_mut(slot)
                 .step(now, self.max_piece, self.write_piece);
             match step {
-                Step::Done(result) => {
+                Step::Done(outcome) => {
                     let list = state
                         .fd_table
                         .get_mut(&fd)
@@ -1613,9 +1858,7 @@ impl Positional {
                     state.remove_deadline(slot);
                     let mut op = state.slab.remove(slot);
                     op.release();
-                    let fills = matches!(op.kind, Kind::Read { .. } | Kind::Recv { .. });
-                    let Op { buf, then, .. } = op;
-                    return if offer(conclude_io(buf, then, fills, result)) {
+                    return if offer(conclude(op, outcome)) {
                         WaitStep::Progressed
                     } else {
                         WaitStep::Stop
@@ -1997,5 +2240,153 @@ mod tests {
         assert_eq!(state.take_buffered_ready(), Some((slot, 1, Dir::Read)));
         assert_eq!(state.epoll.events_cursor, 2);
         assert_eq!(state.peek_buffered_ready(), None);
+    }
+
+    #[test]
+    fn positional_dir_ops_respect_attempts_per_poll_and_close_fd_on_drop() {
+        use euhedral_core::frames::RunnableFrame;
+        use euhedral_core::generics::LatticeSource;
+        use std::sync::{Arc, Mutex};
+
+        let scratch = crate::test_scratch::test_scratch_dir(|| {
+            std::env::current_exe()
+                .expect("the test binary's path")
+                .parent()
+                .and_then(std::path::Path::parent)
+                .expect("a target directory")
+                .join("euhedral-graph-scratch")
+        });
+        let base = scratch.join(format!(
+            "pos-dir-attempts-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let io = crate::AsyncIo::open_with_options(AsyncIoOptions {
+            positional_io: true,
+            attempts_per_poll: 1,
+            pieces_per_turn: 1,
+            ..AsyncIoOptions::default()
+        })
+        .unwrap();
+
+        // `create_dir_all` with 3 missing components needs multiple single-attempt polls.
+        let nested = base.join("p1").join("p2").join("p3");
+        let done: Arc<Mutex<Option<io::Result<()>>>> = Arc::default();
+        let store = done.clone();
+        io.create_dir_all(
+            &nested,
+            Box::new(move |res| {
+                *store.lock().unwrap() = Some(res);
+                RunnableFrame::new(1, Arc::new(|| {})).into_box()
+            }),
+        )
+        .unwrap();
+        let mut polls = 0usize;
+        while io.pending() > 0 {
+            polls += 1;
+            io.reap();
+            io.pull(&mut drop, &mut |_| false, u64::MAX);
+            assert!(polls < 64, "positional create_dir_all did not finish");
+        }
+        assert!(
+            polls >= 4,
+            "expected >= 4 single-attempt polls, got {polls}"
+        );
+        done.lock().unwrap().take().unwrap().unwrap();
+        assert!(nested.is_dir());
+
+        // Dropping `AsyncIo` after 1 attempt of `list` (just opened `OwnedFd`) drops `OwnedFd`
+        // cleanly without running the continuation.
+        io.list(
+            &base,
+            Box::new(|_| unreachable!("dropped before list completed")),
+        )
+        .unwrap();
+        io.reap();
+        assert_eq!(io.pending(), 1);
+        drop(io);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn positional_list_resolves_dt_unknown_via_fstatat_including_enoent() {
+        use std::ffi::OsString;
+
+        let scratch = crate::test_scratch::test_scratch_dir(|| {
+            std::env::current_exe()
+                .expect("the test binary's path")
+                .parent()
+                .and_then(std::path::Path::parent)
+                .expect("a target directory")
+                .join("euhedral-graph-scratch")
+        });
+        let base = scratch.join(format!(
+            "pos-dt-unknown-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        std::fs::write(base.join("file.txt"), b"x").unwrap();
+        std::os::unix::fs::symlink(base.join("file.txt"), base.join("link")).unwrap();
+
+        let base_c = c_path(&base).unwrap();
+        // SAFETY: `base_c` is a valid NUL-terminated path.
+        let fd = unsafe {
+            libc::open(
+                base_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        assert!(fd >= 0);
+        // SAFETY: `fd` was just opened and is owned here.
+        let dir = unsafe { OwnedFd::from_raw_fd(fd) };
+
+        let mut phase = PosListPhase::Reading {
+            dir,
+            entries: vec![
+                DirEntry {
+                    name: OsString::from("file.txt"),
+                    kind: DirEntryKind::Other,
+                },
+                DirEntry {
+                    name: OsString::from("sub"),
+                    kind: DirEntryKind::Other,
+                },
+                DirEntry {
+                    name: OsString::from("link"),
+                    kind: DirEntryKind::Other,
+                },
+                DirEntry {
+                    name: OsString::from("vanished"),
+                    kind: DirEntryKind::Other,
+                },
+            ],
+            unknown: VecDeque::from([
+                (0, CString::new("file.txt").unwrap()),
+                (1, CString::new("sub").unwrap()),
+                (2, CString::new("link").unwrap()),
+                (3, CString::new("vanished").unwrap()),
+            ]),
+            scratch: Vec::new(),
+            eof: true,
+        };
+
+        assert!(matches!(list_dir_step(&mut phase), Step::Again));
+        assert!(matches!(list_dir_step(&mut phase), Step::Again));
+        assert!(matches!(list_dir_step(&mut phase), Step::Again));
+        let Step::Done(Outcome::DirList(Ok(entries))) = list_dir_step(&mut phase) else {
+            panic!("expected completed DirList after resolving final unknown entry");
+        };
+        assert_eq!(entries[0].kind, DirEntryKind::File);
+        assert_eq!(entries[1].kind, DirEntryKind::Dir);
+        assert_eq!(entries[2].kind, DirEntryKind::Symlink);
+        assert_eq!(entries[3].kind, DirEntryKind::Other);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

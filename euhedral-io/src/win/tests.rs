@@ -22,8 +22,8 @@ use super::sys::{
 use super::{Engine, Join, JoinClaim, MAX_PIECE};
 use crate::DEFAULT_PIECE;
 use crate::{
-    AsyncIoOptions, Buf, Cancelled, Create, Engine as EngineTrait, Front, IoBackend, IoBuf, IoDone,
-    IoDoneOwned, LimitPassed, OpId, OpenSpec, Region, Request, Then,
+    AsyncIoOptions, Buf, Cancelled, Create, DirEntry, DirEntryKind, Engine as EngineTrait, Front,
+    IoBackend, IoBuf, IoDone, IoDoneOwned, LimitPassed, OpId, OpenSpec, Region, Request, Then,
 };
 
 /// A completion frame: carries what the operation ended with.
@@ -3263,4 +3263,263 @@ fn slab_full_refusal_hands_back_continuation_and_closes_accept_socket() {
     );
     drop(refused);
     assert!(dropped.load(Ordering::Acquire));
+}
+
+#[test]
+fn dir_ops_create_dir_ok_exists_missing_parent_and_empty_path() {
+    let h = Harness::new();
+    h.sim.put_dir(Path::new("/root"));
+
+    let run_create = |path: &Path| -> io::Result<()> {
+        let out: Arc<Mutex<Option<io::Result<()>>>> = Arc::default();
+        let store = out.clone();
+        h.submit(
+            Request::CreateDir {
+                path: path.to_owned(),
+            },
+            IoBuf::default(),
+            Then::Unit(Box::new(move |res| {
+                *store.lock().unwrap() = Some(res);
+                FrameBox::new(
+                    FrameHeader::new(1),
+                    Done {
+                        done: None,
+                        raw: None,
+                        owned: None,
+                    },
+                )
+            })),
+        )
+        .unwrap();
+        assert_eq!(h.front.pending(), 1);
+        let frames = h.pull_n(10);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(h.front.pending(), 0);
+        out.lock().unwrap().take().unwrap()
+    };
+
+    run_create(Path::new("/root/sub")).unwrap();
+    assert!(h.sim.dir_exists(Path::new("/root/sub")));
+
+    let exists = run_create(Path::new("/root/sub")).unwrap_err();
+    assert_eq!(exists.kind(), io::ErrorKind::AlreadyExists);
+
+    let missing_parent = run_create(Path::new("/root/missing/child")).unwrap_err();
+    assert_eq!(missing_parent.kind(), io::ErrorKind::NotFound);
+
+    let empty = run_create(Path::new("")).unwrap_err();
+    assert_eq!(empty.kind(), io::ErrorKind::NotFound);
+}
+
+#[test]
+fn dir_ops_create_dir_all_nested_idempotent_symlink_file_conflict_and_empty_path() {
+    let h = Harness::new();
+    h.sim.put_dir(Path::new("/root"));
+    h.sim.put_file(Path::new("/root/file.txt"), b"hello");
+    h.sim.put_dir(Path::new("/root/target_dir"));
+    h.sim
+        .put_symlink(Path::new("/root/dir_link"), Path::new("/root/target_dir"));
+
+    let run_create_all = |path: &Path| -> io::Result<()> {
+        let out: Arc<Mutex<Option<io::Result<()>>>> = Arc::default();
+        let store = out.clone();
+        h.submit(
+            Request::CreateDirAll {
+                path: path.to_owned(),
+            },
+            IoBuf::default(),
+            Then::Unit(Box::new(move |res| {
+                *store.lock().unwrap() = Some(res);
+                FrameBox::new(
+                    FrameHeader::new(1),
+                    Done {
+                        done: None,
+                        raw: None,
+                        owned: None,
+                    },
+                )
+            })),
+        )
+        .unwrap();
+        assert_eq!(h.front.pending(), 1);
+        let frames = h.pull_n(10);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(h.front.pending(), 0);
+        out.lock().unwrap().take().unwrap()
+    };
+
+    run_create_all(Path::new("/root/a/b/c")).unwrap();
+    assert!(h.sim.dir_exists(Path::new("/root/a/b/c")));
+
+    // Idempotent on existing directory and symlink to directory.
+    run_create_all(Path::new("/root/a/b/c")).unwrap();
+    run_create_all(Path::new("/root/dir_link")).unwrap();
+
+    // File conflict at target and at intermediate ancestor.
+    let target_file = run_create_all(Path::new("/root/file.txt")).unwrap_err();
+    assert_eq!(target_file.kind(), io::ErrorKind::AlreadyExists);
+
+    let mid_file = run_create_all(Path::new("/root/file.txt/sub")).unwrap_err();
+    assert_eq!(mid_file.kind(), io::ErrorKind::NotADirectory);
+
+    // Empty path fails in completion with NotFound.
+    let empty = run_create_all(Path::new("")).unwrap_err();
+    assert_eq!(empty.kind(), io::ErrorKind::NotFound);
+}
+
+#[test]
+fn dir_ops_list_empty_mixed_missing_file_and_empty_path() {
+    use std::collections::HashMap;
+    use std::ffi::OsString;
+
+    let h = Harness::new();
+    h.sim.put_dir(Path::new("/empty"));
+    h.sim.put_dir(Path::new("/mixed/sub"));
+    h.sim.put_file(Path::new("/mixed/a.txt"), b"data");
+    h.sim
+        .put_symlink(Path::new("/mixed/link"), Path::new("/mixed/a.txt"));
+
+    let run_list = |path: &Path| -> io::Result<Vec<DirEntry>> {
+        let out: Arc<Mutex<Option<io::Result<Vec<DirEntry>>>>> = Arc::default();
+        let store = out.clone();
+        h.submit(
+            Request::ListDir {
+                path: path.to_owned(),
+            },
+            IoBuf::default(),
+            Then::DirList(Box::new(move |res| {
+                *store.lock().unwrap() = Some(res);
+                FrameBox::new(
+                    FrameHeader::new(1),
+                    Done {
+                        done: None,
+                        raw: None,
+                        owned: None,
+                    },
+                )
+            })),
+        )
+        .unwrap();
+        assert_eq!(h.front.pending(), 1);
+        let frames = h.pull_n(10);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(h.front.pending(), 0);
+        out.lock().unwrap().take().unwrap()
+    };
+
+    assert!(run_list(Path::new("/empty")).unwrap().is_empty());
+
+    let by_name: HashMap<OsString, DirEntryKind> = run_list(Path::new("/mixed"))
+        .unwrap()
+        .into_iter()
+        .map(|e| (e.name, e.kind))
+        .collect();
+    assert_eq!(by_name.len(), 3);
+    assert_eq!(
+        by_name.get(&OsString::from("a.txt")),
+        Some(&DirEntryKind::File)
+    );
+    assert_eq!(
+        by_name.get(&OsString::from("sub")),
+        Some(&DirEntryKind::Dir)
+    );
+    assert_eq!(
+        by_name.get(&OsString::from("link")),
+        Some(&DirEntryKind::Symlink)
+    );
+
+    let missing = run_list(Path::new("/missing")).unwrap_err();
+    assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+
+    let not_dir = run_list(Path::new("/mixed/a.txt")).unwrap_err();
+    assert_eq!(not_dir.kind(), io::ErrorKind::NotADirectory);
+
+    let empty = run_list(Path::new("")).unwrap_err();
+    assert_eq!(empty.kind(), io::ErrorKind::NotFound);
+}
+
+#[test]
+fn dir_ops_refusals_and_pool_failure_keep_pending_exact_and_return_then_uncalled() {
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let h = Harness::new();
+    let taken = Cell::new(false);
+
+    // NUL byte in path refused at submit with continuation untouched and uncalled.
+    for (req, is_list) in [
+        (
+            Request::ListDir {
+                path: Path::new("bad\0dir").to_owned(),
+            },
+            true,
+        ),
+        (
+            Request::CreateDir {
+                path: Path::new("bad\0dir").to_owned(),
+            },
+            false,
+        ),
+        (
+            Request::CreateDirAll {
+                path: Path::new("bad\0dir").to_owned(),
+            },
+            false,
+        ),
+    ] {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let flag = DropFlag(dropped.clone());
+        let then = if is_list {
+            Then::DirList(Box::new(move |_| {
+                let _ = &flag;
+                unreachable!("refused continuation must not run")
+            }))
+        } else {
+            Then::Unit(Box::new(move |_| {
+                let _ = &flag;
+                unreachable!("refused continuation must not run")
+            }))
+        };
+        let refused = h
+            .engine
+            .submit(req, IoBuf::default().into(), then, None, &taken)
+            .unwrap_err();
+        assert!(!taken.get());
+        assert!(!dropped.load(Ordering::Acquire));
+        assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+        drop(refused);
+        assert!(dropped.load(Ordering::Acquire));
+    }
+    assert_eq!(h.front.pending(), 0);
+
+    // Pool refusal delivers error in completion for `list` and leaves pending == 0.
+    h.sim.fail_pool();
+    let out: Arc<Mutex<Option<io::Result<Vec<DirEntry>>>>> = Arc::default();
+    let store = out.clone();
+    h.submit(
+        Request::ListDir {
+            path: Path::new("/any").to_owned(),
+        },
+        IoBuf::default(),
+        Then::DirList(Box::new(move |res| {
+            *store.lock().unwrap() = Some(res);
+            FrameBox::new(
+                FrameHeader::new(1),
+                Done {
+                    done: None,
+                    raw: None,
+                    owned: None,
+                },
+            )
+        })),
+    )
+    .unwrap();
+    assert_eq!(h.front.pending(), 1);
+    assert_eq!(h.pull_n(10).len(), 1);
+    assert_eq!(h.front.pending(), 0);
+    assert!(out.lock().unwrap().take().unwrap().is_err());
 }

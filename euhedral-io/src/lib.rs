@@ -35,6 +35,7 @@ use std::any::Any;
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::error::Error;
+use std::ffi::OsString;
 use std::fmt;
 use std::io;
 use std::mem::forget;
@@ -117,6 +118,22 @@ pub struct IoDone {
 
 /// What continues an operation once it ended.
 pub type IoThen = Continuation<IoDone>;
+
+/// The kind of a directory entry returned by [`AsyncIo::list`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DirEntryKind {
+    File,
+    Dir,
+    Symlink,
+    Other,
+}
+
+/// One entry in a directory listed by [`AsyncIo::list`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirEntry {
+    pub name: OsString,
+    pub kind: DirEntryKind,
+}
 
 /// Why an [`AsyncIo`] submission was refused without starting anything, handing the caller's
 /// continuation (and buffer, for operations that take one) back uncalled.
@@ -654,6 +671,18 @@ pub(crate) enum Request {
     FileLen {
         file: usize,
     },
+    /// Lists the entries of the directory at `path` (excluding `.` and `..`).
+    ListDir {
+        path: PathBuf,
+    },
+    /// Creates a single directory at `path`.
+    CreateDir {
+        path: PathBuf,
+    },
+    /// Creates `path` and any missing parent directories.
+    CreateDirAll {
+        path: PathBuf,
+    },
     /// `open(2)` with raw flags (Linux and Android).
     #[cfg(any(target_os = "linux", target_os = "android"))]
     OpenAt {
@@ -675,6 +704,8 @@ pub(crate) enum Then {
     Unit(Continuation<io::Result<()>>),
     /// File length: the size in bytes of an open file.
     Len(Continuation<io::Result<u64>>),
+    /// Directory listing: the directory's entries (excluding `.` and `..`).
+    DirList(Continuation<io::Result<Vec<DirEntry>>>),
     /// A read into caller-owned memory: holds the [`IoMemory`] value and continuation so
     /// completion returns the memory and refusal hands both back uncalled.
     Owned(Box<dyn OwnedEnd>),
@@ -856,6 +887,16 @@ impl Buf {
     }
 }
 
+fn catch_continuation(f: impl FnOnce() -> FrameBox) -> FrameBox {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(frame) => frame,
+        Err(_) => {
+            LOST.with(|lost| lost.set(lost.get() + 1));
+            FrameBox::new(FrameHeader::new(0), Lost)
+        }
+    }
+}
+
 /// The continuation's frame for an ended operation, the part the engines share. `fills` says the
 /// operation was a read or receive, whose success `Ok(n)` is how many bytes arrived.
 ///
@@ -864,15 +905,17 @@ impl Buf {
 /// nothing, and the reap drops it (no consumer sees it). The thread counts it for the [`AsyncIo::reap`] that is
 /// running ([`take_lost`]).
 pub(crate) fn conclude(buf: Buf, then: Then, fills: bool, result: io::Result<usize>) -> FrameBox {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_continuation(buf, then, fills, result)
-    })) {
-        Ok(frame) => frame,
-        Err(_) => {
-            LOST.with(|lost| lost.set(lost.get() + 1));
-            FrameBox::new(FrameHeader::new(0), Lost)
-        }
-    }
+    catch_continuation(|| run_continuation(buf, then, fills, result))
+}
+
+/// The continuation's frame for an ended directory listing, containing panics as [`conclude`] does.
+pub(crate) fn conclude_dir_list(then: Then, result: io::Result<Vec<DirEntry>>) -> FrameBox {
+    catch_continuation(|| {
+        let Then::DirList(then) = then else {
+            unreachable!("a list submission always carries Then::DirList")
+        };
+        then(result)
+    })
 }
 
 thread_local! {
@@ -927,6 +970,10 @@ fn run_continuation(mut buf: Buf, then: Then, fills: bool, result: io::Result<us
         Then::File(then) => then(result.map(owned_file)),
         Then::Unit(then) => then(result.map(|_| ())),
         Then::Len(then) => then(result.map(|len| len as u64)),
+        Then::DirList(then) => match result {
+            Err(error) => then(Err(error)),
+            Ok(_) => unreachable!("a list completion must go through conclude_dir_list"),
+        },
         Then::Owned(then) => {
             if fills && let Ok(n) = result {
                 buf.set_filled(n);
@@ -1435,6 +1482,25 @@ fn invalid(what: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, what)
 }
 
+/// Rejects paths containing interior NUL bytes or code units at entry.
+pub(crate) fn check_path(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        if path.as_os_str().as_bytes().contains(&0) {
+            return Err(invalid("a path with a NUL byte"));
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        if path.as_os_str().encode_wide().any(|u| u == 0) {
+            return Err(invalid("a path with a NUL character"));
+        }
+    }
+    Ok(())
+}
+
 fn refused_io(refused: SubmitRefused) -> Refused<IoThen, IoBuf> {
     let SubmitRefused { error, buf, then } = refused;
     let Buf::Vec(buf) = buf else {
@@ -1501,6 +1567,18 @@ fn refused_len(refused: SubmitRefused) -> Refused<Continuation<io::Result<u64>>>
     let SubmitRefused { error, then, .. } = refused;
     let Then::Len(then) = then else {
         unreachable!("a file_len submission always carries Then::Len")
+    };
+    Refused {
+        error,
+        then,
+        buf: (),
+    }
+}
+
+fn refused_dir_list(refused: SubmitRefused) -> Refused<Continuation<io::Result<Vec<DirEntry>>>> {
+    let SubmitRefused { error, then, .. } = refused;
+    let Then::DirList(then) = then else {
+        unreachable!("a list submission always carries Then::DirList")
     };
     Refused {
         error,
@@ -2089,6 +2167,86 @@ impl AsyncIo {
         .map_err(refused_len)
     }
 
+    /// Lists the entries of the directory at `path`, excluding `.` and `..`.
+    ///
+    /// Entry order is filesystem order and is unspecified. An empty path is accepted and fails in
+    /// completion with `NotFound`. A path containing an interior NUL is refused at entry with
+    /// `InvalidInput`, returning `then` uncalled in [`Refused`].
+    ///
+    /// On refusal nothing starts, and `then` is returned intact in [`Refused`].
+    pub fn list(
+        &self,
+        path: &Path,
+        then: Continuation<io::Result<Vec<DirEntry>>>,
+    ) -> Result<(), Refused<Continuation<io::Result<Vec<DirEntry>>>>> {
+        if let Err(error) = check_path(path) {
+            return Err(Refused {
+                error,
+                then,
+                buf: (),
+            });
+        }
+        let request = Request::ListDir {
+            path: path.to_owned(),
+        };
+        self.submit(request, IoBuf::default().into(), Then::DirList(then))
+            .map_err(refused_dir_list)
+    }
+
+    /// Creates a single directory at `path`.
+    ///
+    /// Fails in completion if the parent does not exist (`NotFound`) or if `path` already exists
+    /// (`AlreadyExists`). An empty path is accepted and fails in completion with `NotFound`. A path
+    /// containing an interior NUL is refused at entry with `InvalidInput`, returning `then`
+    /// uncalled in [`Refused`].
+    ///
+    /// On refusal nothing starts, and `then` is returned intact in [`Refused`].
+    pub fn create_dir(
+        &self,
+        path: &Path,
+        then: Continuation<io::Result<()>>,
+    ) -> Result<(), Refused<Continuation<io::Result<()>>>> {
+        if let Err(error) = check_path(path) {
+            return Err(Refused {
+                error,
+                then,
+                buf: (),
+            });
+        }
+        let request = Request::CreateDir {
+            path: path.to_owned(),
+        };
+        self.submit(request, IoBuf::default().into(), Then::Unit(then))
+            .map_err(refused_unit)
+    }
+
+    /// Creates the directory at `path` and any missing parent directories.
+    ///
+    /// Succeeds if `path` already exists and is a directory (including a symlink to a directory).
+    /// Fails in completion if `path` or an existing ancestor is not a directory, or if `path` is
+    /// empty (`NotFound`). A path containing an interior NUL is refused at entry with
+    /// `InvalidInput`, returning `then` uncalled in [`Refused`].
+    ///
+    /// On refusal nothing starts, and `then` is returned intact in [`Refused`].
+    pub fn create_dir_all(
+        &self,
+        path: &Path,
+        then: Continuation<io::Result<()>>,
+    ) -> Result<(), Refused<Continuation<io::Result<()>>>> {
+        if let Err(error) = check_path(path) {
+            return Err(Refused {
+                error,
+                then,
+                buf: (),
+            });
+        }
+        let request = Request::CreateDirAll {
+            path: path.to_owned(),
+        };
+        self.submit(request, IoBuf::default().into(), Then::Unit(then))
+            .map_err(refused_unit)
+    }
+
     /// Sends one datagram to `to`.
     ///
     /// On refusal nothing starts, and `then` and `buf` are returned intact in [`Refused`].
@@ -2275,9 +2433,9 @@ mod tests {
     use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 
     use super::{
-        AsyncIo, AsyncIoOptions, Buf, Continuation, Engine, Front, IoBackend, IoBuf, IoDone,
-        IoDoneOwned, IoMemory, MAX_PIECE, OpId, OpOptions, OpenSpec, RawFile, RawSock, ReadOptions,
-        Refused, Region, Request, SubmitRefused, Then,
+        AsyncIo, AsyncIoOptions, Buf, Continuation, DirEntry, Engine, Front, IoBackend, IoBuf,
+        IoDone, IoDoneOwned, IoMemory, MAX_PIECE, OpId, OpOptions, OpenSpec, RawFile, RawSock,
+        ReadOptions, Refused, Region, Request, SubmitRefused, Then,
     };
 
     #[derive(Default)]
@@ -3602,5 +3760,89 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::Other);
         assert!(err.to_string().contains("complete"));
         assert_eq!(io.pending(), 0);
+    }
+
+    #[test]
+    fn dir_ops_refuse_interior_nul_and_completed_source_with_then_untouched() {
+        let nul_path = Path::new("dir\0entry");
+        for io in all_backends() {
+            // Interior NUL is refused at entry for all three directory methods.
+            let (then, dropped) = tracked_res_then::<Vec<DirEntry>>(70);
+            let refused = io.list(nul_path, then).unwrap_err();
+            assert!(!dropped.load(Ordering::Acquire));
+            assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+            let frame = downcast_recovered((refused.then)(Err(refused.error)));
+            assert_eq!(frame.guard_id, 70);
+            assert_eq!(frame.error_kind, io::ErrorKind::InvalidInput);
+
+            let (then, dropped) = tracked_res_then::<()>(71);
+            let refused = io.create_dir(nul_path, then).unwrap_err();
+            assert!(!dropped.load(Ordering::Acquire));
+            assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+            let frame = downcast_recovered((refused.then)(Err(refused.error)));
+            assert_eq!(frame.guard_id, 71);
+            assert_eq!(frame.error_kind, io::ErrorKind::InvalidInput);
+
+            let (then, dropped) = tracked_res_then::<()>(72);
+            let refused = io.create_dir_all(nul_path, then).unwrap_err();
+            assert!(!dropped.load(Ordering::Acquire));
+            assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+            let frame = downcast_recovered((refused.then)(Err(refused.error)));
+            assert_eq!(frame.guard_id, 72);
+            assert_eq!(frame.error_kind, io::ErrorKind::InvalidInput);
+
+            assert_eq!(io.pending(), 0);
+            assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+
+            // A completed AsyncIo refuses all three methods with `then` untouched.
+            io.complete();
+
+            let (then, dropped) = tracked_res_then::<Vec<DirEntry>>(73);
+            let refused = io.list(Path::new("."), then).unwrap_err();
+            assert!(!dropped.load(Ordering::Acquire));
+            let frame = downcast_recovered((refused.then)(Err(refused.error)));
+            assert_eq!(frame.guard_id, 73);
+
+            let (then, dropped) = tracked_res_then::<()>(74);
+            let refused = io.create_dir(Path::new("some_dir"), then).unwrap_err();
+            assert!(!dropped.load(Ordering::Acquire));
+            let frame = downcast_recovered((refused.then)(Err(refused.error)));
+            assert_eq!(frame.guard_id, 74);
+
+            let (then, dropped) = tracked_res_then::<()>(75);
+            let refused = io.create_dir_all(Path::new("some/dir"), then).unwrap_err();
+            assert!(!dropped.load(Ordering::Acquire));
+            let frame = downcast_recovered((refused.then)(Err(refused.error)));
+            assert_eq!(frame.guard_id, 75);
+
+            assert_eq!(io.pending(), 0);
+            assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[test]
+    fn dir_list_continuation_panic_is_contained_and_counted() {
+        for io in all_backends() {
+            io.list(
+                Path::new("."),
+                Box::new(|_res| panic!("list continuation panic")),
+            )
+            .unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while io.pending() > 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "list did not complete"
+                );
+                io.reap();
+                io.pull(
+                    &mut |_| panic!("lost frame must not be handed out"),
+                    &mut |_| false,
+                    u64::MAX,
+                );
+            }
+            assert_eq!(io.panicked(), 1);
+            assert_eq!(io.pending(), 0);
+        }
     }
 }

@@ -60,8 +60,9 @@ use self::sys::{
     is_nt_warning,
 };
 use super::{
-    AsyncIo, AsyncIoOptions, Buf, Cancelled, Engine as EngineTrait, IoBackend, LimitPassed,
-    MAX_PIECE, OpId, OpenSpec, Request, SubmitRefused, Then, conclude as conclude_io, invalid,
+    AsyncIo, AsyncIoOptions, Buf, Cancelled, DirEntry, Engine as EngineTrait, IoBackend,
+    LimitPassed, MAX_PIECE, OpId, OpenSpec, Request, SubmitRefused, Then, check_path,
+    conclude as conclude_io, conclude_dir_list, invalid,
 };
 
 mod handles;
@@ -155,6 +156,15 @@ enum Kind {
     },
     FileLen {
         file: Handle,
+    },
+    ListDir {
+        path: PathBuf,
+    },
+    CreateDir {
+        path: PathBuf,
+    },
+    CreateDirAll {
+        path: PathBuf,
     },
 }
 
@@ -304,11 +314,17 @@ enum Join {
     Refused(io::Error),
 }
 
-/// What the pool left for an open, a rename or a file length.
+/// Payload produced by a thread-pool job.
+enum PoolOutcome {
+    Int(usize),
+    DirList(Vec<DirEntry>),
+}
+
+/// What the pool left for an open, rename, file length, or directory operation.
 struct PoolDone {
     slot: u32,
     generation: u32,
-    result: io::Result<usize>,
+    result: io::Result<PoolOutcome>,
 }
 
 /// Delivers a pool job's result, or, if the job is dropped or panics first, an error.
@@ -316,13 +332,18 @@ struct Delivery {
     queue: Producer<PoolDone, Multi>,
     slot: u32,
     generation: u32,
-    result: Option<io::Result<usize>>,
+    result: Option<io::Result<PoolOutcome>>,
 }
 
 impl Delivery {
     /// The job's result; the delivery then goes out as it is dropped.
     fn deliver(mut self, result: io::Result<usize>) {
-        self.result = Some(result);
+        self.result = Some(result.map(PoolOutcome::Int));
+    }
+
+    /// A directory listing job's result; the delivery then goes out as it is dropped.
+    fn deliver_dir_list(mut self, result: io::Result<Vec<DirEntry>>) {
+        self.result = Some(result.map(PoolOutcome::DirList));
     }
 }
 
@@ -1561,6 +1582,30 @@ impl Engine {
                     delivery.deliver(sys.rename(&from, &to).map(|()| 0));
                 }))
             }
+            Kind::ListDir { path } => {
+                let path = path.clone();
+                let sys = self.sys.clone();
+                let delivery = self.delivery(held);
+                Call::Pool(Box::new(move || {
+                    delivery.deliver_dir_list(sys.list_dir(&path));
+                }))
+            }
+            Kind::CreateDir { path } => {
+                let path = path.clone();
+                let sys = self.sys.clone();
+                let delivery = self.delivery(held);
+                Call::Pool(Box::new(move || {
+                    delivery.deliver(sys.create_dir(&path).map(|()| 0));
+                }))
+            }
+            Kind::CreateDirAll { path } => {
+                let path = path.clone();
+                let sys = self.sys.clone();
+                let delivery = self.delivery(held);
+                Call::Pool(Box::new(move || {
+                    delivery.deliver(sys.create_dir_all(&path).map(|()| 0));
+                }))
+            }
         }
     }
 
@@ -2010,6 +2055,24 @@ impl EngineTrait for Engine {
                 Self::op(Kind::Rename { from, to }, Route::Pool, buf, then)
             }
             Request::FileLen { file } => Self::op(Kind::FileLen { file }, Route::Pool, buf, then),
+            Request::ListDir { path } => {
+                if let Err(error) = check_path(&path) {
+                    return Err(SubmitRefused { error, buf, then });
+                }
+                Self::op(Kind::ListDir { path }, Route::Pool, buf, then)
+            }
+            Request::CreateDir { path } => {
+                if let Err(error) = check_path(&path) {
+                    return Err(SubmitRefused { error, buf, then });
+                }
+                Self::op(Kind::CreateDir { path }, Route::Pool, buf, then)
+            }
+            Request::CreateDirAll { path } => {
+                if let Err(error) = check_path(&path) {
+                    return Err(SubmitRefused { error, buf, then });
+                }
+                Self::op(Kind::CreateDirAll { path }, Route::Pool, buf, then)
+            }
             #[cfg(any(target_os = "linux", target_os = "android"))]
             Request::OpenAt { .. } => {
                 return Err(SubmitRefused {
@@ -2056,7 +2119,7 @@ impl EngineTrait for Engine {
         if !self.poll_failed(poller, room, offer) {
             return;
         }
-        // What open, rename and file length jobs left.
+        // What open, rename, file length, and directory jobs left.
         while room() {
             let Some(done) = poller.pool_done.poll() else {
                 break;
@@ -2065,7 +2128,18 @@ impl EngineTrait for Engine {
                 self.stray();
                 continue;
             };
-            if let Some(frame) = self.advance(poller, held, done.result, 0)
+            let frame = match done.result {
+                Ok(PoolOutcome::Int(n)) => self.advance(poller, held, Ok(n), 0),
+                Err(error) => self.advance(poller, held, Err(error), 0),
+                Ok(PoolOutcome::DirList(entries)) => {
+                    // SAFETY: the slot is `Busy`: this thread has the record.
+                    let rec = unsafe { &mut *held.rec.as_ptr() };
+                    let op = rec.op.take().expect("an operation in flight");
+                    self.release(poller, held, op.deadline);
+                    Some(conclude_dir_list(op.then, Ok(entries)))
+                }
+            };
+            if let Some(frame) = frame
                 && !offer(frame)
             {
                 return;
