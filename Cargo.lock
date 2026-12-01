@@ -137,6 +137,7 @@ dependencies = [
 name = "euhedral-data-structures"
 version = "0.1.0"
 dependencies = [
+ "euhedral-hashing",
  "loom",
 ]
 

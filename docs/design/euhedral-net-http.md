@@ -1,7 +1,7 @@
 # Unified HTTP/1.1, HTTP/2, and HTTP/3 Architecture for `euhedral-net` (Design)
 
 Date: 2026-12-01. Status: approved architectural direction, ready for staged implementation.
-Target crates: `euhedral-data-structures` (layer 0), `euhedral-io` (layer 3), and `euhedral-net` (layer 4).
+Target crates: `euhedral-data-structures` (layer 1), `euhedral-io` (layer 4), and `euhedral-net` (layer 5).
 
 ## Purpose and Scope
 
@@ -122,33 +122,35 @@ Every module, public signature, and test in this design is bound by five workspa
 `euhedral-gpu/tests/layering.rs` enforces a strict DAG across all workspace manifests (`theirs < own`):
 
 ```text
-Layer 6: euhedral-benchmarks
-Layer 5: euhedral-gpu
-Layer 4: euhedral-net          euhedral-memory
+Layer 7: euhedral-benchmarks
+Layer 6: euhedral-gpu
+Layer 5: euhedral-net          euhedral-memory
             |    |    \
-Layer 3: euhedral-io   euhedral-graph
+Layer 4: euhedral-io   euhedral-graph
             |            /
-Layer 2: euhedral-core
+Layer 3: euhedral-core
             |
-Layer 1: euhedral-hardware-utils
+Layer 2: euhedral-hardware-utils
             |
-Layer 0: euhedral-data-structures   euhedral-hashing
+Layer 1: euhedral-data-structures
+            |
+Layer 0: euhedral-hashing
 ```
 
 Key consequences enforced by `layering.rs`:
 
-- `euhedral-net` (layer 4) depends on `euhedral-data-structures` (0), `euhedral-hashing` (0),
-  `euhedral-hardware-utils` (1, dev-dependency and optional placement helpers), `euhedral-core` (2),
-  `euhedral-graph` (3, `Completions` and `Sequencer`), and `euhedral-io` (3, `AsyncIo` and
+- `euhedral-net` (layer 5) depends on `euhedral-hashing` (0), `euhedral-data-structures` (1),
+  `euhedral-hardware-utils` (2, dev-dependency and optional placement helpers), `euhedral-core` (3),
+  `euhedral-graph` (4, `Completions` and `Sequencer`), and `euhedral-io` (4, `AsyncIo` and
   `IoMemory`).
-- `euhedral-net` **cannot** depend on `euhedral-memory` (also layer 4). Instead, `euhedral-net`
+- `euhedral-net` **cannot** depend on `euhedral-memory` (also layer 5). Instead, `euhedral-net`
   uses `euhedral-data-structures`'s lock-free queues (`MpscQueue`, `MpmcQueue`, `SpscQueue`),
   single-owner collections (`Slab`, `IndexedHeap`, `ListHead`, `ListLink`, `IndexPool`, plus a new
-  reusable power-of-two backward-shift `U32SlotMap`), its own bounded `BufferPool` of `Bytes`
-  slabs, and `euhedral-io::OwnedSlice::from_io_memory` so higher-layer callers holding
-  `euhedral-memory` arenas can wrap regions in `Piece::from_owned_memory(...)` without a reverse
-  crate dependency or `unsafe` in `euhedral-net`.
-- `euhedral-io` (layer 3) gains zero upward dependencies; its new socket, UDP, vectored, and kTLS
+  reusable power-of-two backward-shift `U32SlotMap` using `euhedral_hashing::hasher_api::mix32`),
+  its own bounded `BufferPool` of `Bytes` slabs, and `euhedral-io::OwnedSlice::from_io_memory` so
+  higher-layer callers holding `euhedral-memory` arenas can wrap regions in
+  `Piece::from_owned_memory(...)` without a reverse crate dependency or `unsafe` in `euhedral-net`.
+- `euhedral-io` (layer 4) gains zero upward dependencies; its new socket, UDP, vectored, and kTLS
   operations depend only on `bytes` and its existing `libc`, `io-uring`, and `windows-sys` crates.
 
 ### 2.2 External Dependency Audit and Selection
@@ -210,7 +212,7 @@ with the exact same features as the `production` world. Therefore:
 
 ---
 
-## 3. `euhedral-io` Layer-3 Extensions
+## 3. `euhedral-io` Layer-4 Extensions
 
 All operating-system socket calls, `msghdr`/`iovec`/`cmsghdr` pointers, `WSABUF` arrays, `SOL_TLS`
 kernel structures, and overlapped handle states live inside `euhedral-io` (`src/lib.rs`,
@@ -298,8 +300,8 @@ pub struct IoDoneVectored {
 }
 ```
 
-Sharing `bytes` (`1.x`, zero transitive dependencies, pure Rust, no `build.rs`) at layer 3
-(`euhedral-io`) and layer 4 (`euhedral-net`) lets `OwnedSlice` wrap `Bytes` directly with zero
+Sharing `bytes` (`1.x`, zero transitive dependencies, pure Rust, no `build.rs`) at layer 4
+(`euhedral-io`) and layer 5 (`euhedral-net`) lets `OwnedSlice` wrap `Bytes` directly with zero
 trait-object erasure and adds zero extra packages to `Cargo.lock` because `quinn-proto` already
 depends on `bytes` `1.x`.
 
@@ -1365,8 +1367,9 @@ pub trait ErrorReplyFormatter: Send + Sync + 'static {
   - Active streams live in `Slab<H2Stream>` capped by `max_concurrent_streams`, indexed in O(1) by
     `euhedral_data_structures::collections::U32SlotMap` -- a reusable fixed-capacity open-addressing
     `u32 -> usize` (`stream_id -> slab_key`) table pre-sized to
-    `(2 * max_concurrent_streams).checked_next_power_of_two()` using bitmask indexing (`hash & mask`)
-    and **backward-shift deletion** (zero tombstones, preventing probe-chain degradation across
+    `(2 * max_concurrent_streams).checked_next_power_of_two()` hashing keys via
+    `euhedral_hashing::hasher_api::mix32` with bitmask indexing (`hash & mask`) and
+    **backward-shift deletion** (zero tombstones, preventing probe-chain degradation across
     millions of streams on long-lived connections).
   - Streams with outbound `HEADERS`/`DATA`/trailers queued and `send_window > 0` sit in an
     intrusive `ListHead` round-robin ring (`ListLink` inside `H2Stream`). Each write pass pops the
@@ -1976,7 +1979,7 @@ Every safety, protocol, security, and concurrency invariant is enforced structur
 |---|---|---|
 | Zero `unsafe` in `euhedral-net` | `#![forbid(unsafe_code)]` in `euhedral-net/Cargo.toml` and `src/lib.rs` (plus `OwnedSlice::from_io_memory` bridge in `euhedral-io`) | Compile failure on any `unsafe` block, fn, or trait impl in `euhedral-net`. |
 | Zero locks or blocking calls on hot paths | Workspace `clippy.toml` + `euhedral-core/tests/lock_scanner.rs` + `HotScope` | CI compile/test failure on `Mutex`/`RwLock`/threads; debug abort if `LifecycleMutex` taken in `HotScope`. |
-| Crate DAG acyclicity (`euhedral-net` layer 4, `euhedral-io` layer 3, `euhedral-data-structures` layer 0) | `euhedral-gpu/tests/layering.rs` | Test failure if any manifest introduces a same-layer or upward dependency. |
+| Crate DAG acyclicity (`euhedral-net` layer 5, `euhedral-io` layer 4, `euhedral-data-structures` layer 1, `euhedral-hashing` layer 0) | `euhedral-gpu/tests/layering.rs` | Test failure if any manifest introduces a same-layer or upward dependency. |
 | Single-writer access & lock-free config reload (`ReloadTls`, `ReloadDns`) | `euhedral_core::generics::SourceCell<T>` + non-refusable `ControlInbox` (zero `AtomicPtr`) | Runtime CAS check panics on concurrent entry; `Arc` config swaps happen inside `SourceCell` with zero UAF risk. |
 | Refused submissions never drop or mutate caller frames/options/buffers | `euhedral_io::Refused<T, B>` and `euhedral_net::Refused<T>` (including `CallOptions`) | Ownership moves into `Err(Refused { error, .. })` before any state mutation (`Uncount` guard reverts counts). |
 | Shared `FrameManager` reuse never randomizes ordered streams | `FrameManager::get()` checkout without `FrameFactory::replace` + explicit `*frame.header_mut() = FrameHeader::with_kill_switch(...)` | Every checkout overwrites `id_hash`, `ordered`, `origin`, and `kill_switch`; `randomize_hash` runs only when `!ordered`. |
@@ -2116,7 +2119,7 @@ breaking them; Milestone 9c atomically cuts over `lib.rs`, `README.md` doctests,
 - **Scope:** Add `U32SlotMap` (`u32 -> usize` fixed power-of-two open-addressing hash map with
   bitmask indexing and tombstone-free backward-shift deletion) to
   `euhedral-data-structures::collections` alongside `Slab`, `ListHead`, and `IndexedHeap`.
-  **Governance note:** Because `euhedral-data-structures` is a foundational layer-0 crate, this PR
+  **Governance note:** Because `euhedral-data-structures` is a foundational layer-1 crate, this PR
   requires explicit user review and merge approval.
 - **Depends on:** None.
 - **Verification Gate:** Exhaustive insert/remove/wraparound probe-chain invariants, zero-allocation

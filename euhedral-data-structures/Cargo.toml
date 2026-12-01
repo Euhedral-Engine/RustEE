@@ -7,6 +7,7 @@ readme = "README.md"
 license = "Apache-2.0"
 
 [dependencies]
+euhedral-hashing = { path = "../euhedral-hashing" }
 
 [target.'cfg(loom)'.dependencies]
 loom = "0.7"

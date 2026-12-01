@@ -7,16 +7,17 @@ fields in the same order.
 
 **Terms.** The [top-level glossary](../GLOSSARY.md) covers the terms a user meets; this crate's [`GLOSSARY.md`](GLOSSARY.md) covers its implementation-level terms.
 
-**Where it sits.** No dependencies except `loom` under `--cfg loom`. It holds the padded atomics, the chunked
-queues in the four producer/consumer role pairs (single or multiple on each side), partitioned queues, the
-cells and claims that threads meet at (`sync`), and plain zero-steady-state-allocation collections
+**Where it sits.** Depends on `euhedral-hashing` (for 32-bit key mixing in `U32SlotMap`), plus
+`loom` under `--cfg loom`. It holds the padded atomics, the chunked queues in the four
+producer/consumer role pairs (single or multiple on each side), partitioned queues, the cells and
+claims that threads meet at (`sync`), and plain zero-steady-state-allocation collections
 (`collections`).
 
 ## Modules
 
 | Module | Main types |
 |---|---|
-| [`collections`](src/collections/README.md) | `IndexedHeap<K>` (tombstone-free indexed binary min-heap), `Slab<T>` (dense slot table with intrusive free list), `ListHead` / `ListLink` / `SlotStore` (intrusive doubly-linked lists), and `IndexPool` (fixed-capacity free-index stack with double-release guard). |
+| [`collections`](src/collections/README.md) | `IndexedHeap<K>` (tombstone-free indexed binary min-heap), `Slab<T>` (dense slot table with intrusive free list), `ListHead` / `ListLink` / `SlotStore` (intrusive doubly-linked lists), `IndexPool` (fixed-capacity free-index stack with double-release guard), and `U32SlotMap` (fixed power-of-two `u32 -> usize` open-addressing map with backward-shift deletion). |
 | [`queues::queue`](src/queues/queue.rs) | `Queue<T, P, C>` and its aliases `SpscQueue`, `MpscQueue`, `SpmcQueue`, `MpmcQueue`; the role handles `Producer` and `Consumer`; the roles `Single` and `Multi`; `Sink`, which a consumer can drain into. |
 | [`queues::partitioned`](src/queues/partitioned.rs) | `PartitionedQueue` (and its four aliases): independent queues behind one handle pair, with `PartitionedProducer` and `PartitionedConsumer`. |
 | `queues::PlainQueue` ([source](src/queues/plain_queue.rs)) | A single-thread FIFO with the same batch API and no synchronisation. |
@@ -99,11 +100,14 @@ steady-state heap allocations once warmed up or preallocated:
   `Slab<T>`, `Vec<T>`, or slice (`SlotStore`). Multiple lists can share one backing store.
 - **`IndexPool`**: a preallocated fixed-capacity free-index stack over `0..capacity` guarded by a
   compact occupancy bitset so duplicate or out-of-bounds releases are refused in `O(1)`.
+- **`U32SlotMap`**: a fixed power-of-two capacity open-addressing `u32 -> usize` hash map sized to
+  `(2 * max_entries).next_power_of_two()`, hashing keys with `euhedral_hashing::hasher_api::mix32`
+  (32-bit `XXH32` avalanche), bitmask indexing, and tombstone-free backward-shift deletion.
 
 ```rust
 use std::cmp::Reverse;
 use euhedral_data_structures::collections::{
-    IndexPool, IndexedHeap, ListHead, ListLink, Slab,
+    IndexPool, IndexedHeap, ListHead, ListLink, Slab, U32SlotMap,
 };
 
 struct Item {
@@ -131,6 +135,11 @@ let mut pool = IndexPool::new(2);
 let slot = pool.acquire().unwrap();
 assert!(pool.release(slot));
 assert!(!pool.release(slot));
+
+let mut slots_by_id = U32SlotMap::with_max_entries(4).unwrap();
+assert_eq!(slots_by_id.insert(1, first), Ok(None));
+assert_eq!(slots_by_id.get(1), Some(first));
+assert_eq!(slots_by_id.remove(1), Some(first));
 ```
 
 ### Padded atomics
