@@ -396,7 +396,7 @@ impl LatticeEdge {
                     return;
                 }
                 None => {
-                    frame.do_finally_with_error(no_downstream());
+                    fail_no_downstream(frame);
                     return;
                 }
             }
@@ -415,7 +415,7 @@ impl LatticeEdge {
             Some(Downstream::Edge(next)) => {
                 LatticeVertex::push_edge_in_view_loop(view, next, frame)
             }
-            None => frame.do_finally_with_error(no_downstream()),
+            None => fail_no_downstream(frame),
         }
     }
 
@@ -514,6 +514,12 @@ impl LatticeNode for LatticeEdge {
 
 pub(crate) fn no_downstream() -> FrameError {
     FrameError::failed("the edge has no downstream")
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn fail_no_downstream(frame: FrameBox) {
+    frame.do_finally_with_error(no_downstream());
 }
 
 fn already_attached() -> Failure {

@@ -68,14 +68,144 @@ use std::any::{Any, TypeId};
 use std::error::Error;
 use std::fmt;
 use std::marker::PhantomData;
-use std::mem::ManuallyDrop;
+use std::mem::{ManuallyDrop, offset_of};
 use std::ops::{Deref, DerefMut};
-use std::ptr::NonNull;
+use std::ptr::{self, NonNull};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// An error raised while running a frame.
-pub type Failure = Box<dyn Error + Send + Sync + 'static>;
+type FailureInner = Box<dyn Error + Send + Sync + 'static>;
+
+/// An error raised while running a frame, stored behind an 8-byte thin pointer so [`FrameError`]
+/// and frame execution results stay register-sized.
+pub struct Failure(Box<FailureInner>);
+
+impl Failure {
+    /// Unwraps the inner boxed trait object.
+    pub fn into_boxed_error(self) -> Box<dyn Error + Send + Sync + 'static> {
+        *self.0
+    }
+
+    /// Consumes `self` and returns the raw pointer to its inner boxed error.
+    #[inline]
+    fn into_raw(self) -> *mut FailureInner {
+        Box::into_raw(self.0)
+    }
+
+    /// Reconstructs a `Failure` from a pointer returned by [`into_raw`](Self::into_raw).
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must have come from `Failure::into_raw` and not yet been reclaimed.
+    #[inline]
+    unsafe fn from_raw(ptr: *mut FailureInner) -> Self {
+        // SAFETY: caller guarantees `ptr` came from `Box::into_raw` on `Box<FailureInner>`.
+        Self(unsafe { Box::from_raw(ptr) })
+    }
+}
+
+impl Deref for Failure {
+    type Target = dyn Error + Send + Sync + 'static;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &**self.0
+    }
+}
+
+impl AsRef<dyn Error + Send + Sync + 'static> for Failure {
+    #[inline]
+    fn as_ref(&self) -> &(dyn Error + Send + Sync + 'static) {
+        &**self.0
+    }
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&**self.0, f)
+    }
+}
+
+impl fmt::Debug for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&**self.0, f)
+    }
+}
+
+impl<T: Into<Box<dyn Error + Send + Sync + 'static>>> From<T> for Failure {
+    fn from(error: T) -> Self {
+        Self(Box::new(error.into()))
+    }
+}
+
+/// Compact 8-byte register representation of `Result<(), FrameError>` returned by
+/// `FrameVTable::execute` without stack `sret` spilling.
+///
+/// Encoding:
+/// - null: `Ok(())`
+/// - `1` (without provenance): `Err(FrameError::Cancelled)`
+/// - any other pointer: non-null, pointer-aligned `*mut FailureInner` owning a [`Failure`]
+#[repr(transparent)]
+pub(crate) struct RawExecResult(*mut FailureInner);
+
+impl RawExecResult {
+    const OK: *mut FailureInner = ptr::null_mut();
+    const CANCELLED: *mut FailureInner = ptr::without_provenance_mut(1);
+
+    #[inline]
+    pub(crate) fn from_result(result: Result<(), FrameError>) -> Self {
+        match result {
+            Ok(()) => Self(Self::OK),
+            Err(error) => Self::from_error(error),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn from_error(error: FrameError) -> Self {
+        match error {
+            FrameError::Cancelled => Self(Self::CANCELLED),
+            FrameError::Failed(failure) => {
+                let raw = failure.into_raw();
+                debug_assert!(!raw.is_null() && raw != Self::CANCELLED);
+                Self(raw)
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn into_result(self) -> Result<(), FrameError> {
+        let raw = self.0;
+        std::mem::forget(self);
+        if raw.is_null() {
+            Ok(())
+        } else {
+            Err(Self::decode_error(raw))
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn decode_error(raw: *mut FailureInner) -> FrameError {
+        if raw == Self::CANCELLED {
+            FrameError::Cancelled
+        } else {
+            // SAFETY: `raw` came from `Failure::into_raw` and `self` was forgotten in
+            // `into_result`, transferring ownership of the boxed error cleanly.
+            FrameError::Failed(unsafe { Failure::from_raw(raw) })
+        }
+    }
+}
+
+impl Drop for RawExecResult {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != Self::CANCELLED {
+            // SAFETY: `self.0` came from `Failure::into_raw` and was not consumed by `into_result`.
+            drop(unsafe { Failure::from_raw(self.0) });
+        }
+    }
+}
 
 /// Why [`Frame::execute`] stopped early.
 #[derive(Debug)]
@@ -116,21 +246,104 @@ impl Error for FrameError {
     }
 }
 
+const POLICY_MASK: u8 = 0b0000_0011;
+const OWNER_POLICY_SHIFT: u8 = 2;
+const OWNER_POLICY_MASK: u8 = 0b0000_1100;
+const POLICY_MARKED_BIT: u8 = 0b0001_0000;
+const ORIGIN_MARKED_BIT: u8 = 0b0010_0000;
+const PLACEMENT_MASK: u8 = OWNER_POLICY_MASK | POLICY_MARKED_BIT | ORIGIN_MARKED_BIT;
+
+#[inline]
+const fn routing_policy_from_bits(bits: u8) -> RoutingPolicy {
+    match bits & POLICY_MASK {
+        1 => RoutingPolicy::SocketLocal,
+        2 => RoutingPolicy::CacheLocal,
+        _ => RoutingPolicy::Anywhere,
+    }
+}
+
+/// Compact representation of `Option<CpuInfo>` for inline storage in [`FrameHeader`].
+///
+/// `cpu == PlacementMark::NO_CPU` (`u16::MAX`) represents `None`. Supports up to 65,535 CPUs,
+/// 65,536 cores, and 256 sockets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CompactOrigin {
+    cpu: u16,
+    core: u16,
+    socket: u8,
+}
+
+impl CompactOrigin {
+    pub(crate) const NONE: Self = Self {
+        cpu: PlacementMark::NO_CPU,
+        core: 0,
+        socket: 0,
+    };
+
+    #[inline]
+    pub(crate) fn from_option(origin: Option<CpuInfo>) -> Self {
+        match origin {
+            None => Self::NONE,
+            Some(info) => {
+                debug_assert!(
+                    info.cpu < PlacementMark::NO_CPU as usize,
+                    "origin cpu {} exceeds CompactOrigin capacity",
+                    info.cpu
+                );
+                debug_assert!(
+                    info.core <= u16::MAX as usize,
+                    "origin core {} exceeds CompactOrigin capacity",
+                    info.core
+                );
+                debug_assert!(
+                    info.socket <= u8::MAX as usize,
+                    "origin socket {} exceeds CompactOrigin capacity",
+                    info.socket
+                );
+                Self {
+                    cpu: info.cpu.min((PlacementMark::NO_CPU - 1) as usize) as u16,
+                    core: info.core.min(u16::MAX as usize) as u16,
+                    socket: info.socket.min(u8::MAX as usize) as u8,
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn to_option(self) -> Option<CpuInfo> {
+        if self.cpu == PlacementMark::NO_CPU {
+            None
+        } else {
+            Some(CpuInfo {
+                cpu: self.cpu as usize,
+                core: self.core as usize,
+                socket: self.socket as usize,
+            })
+        }
+    }
+}
+
 /// The state every frame carries: identity and routing hashes, origin, routing policy and kill
 /// switch.
+///
+/// Packed to 32 bytes so [`FrameHead`] (header plus vtable pointer) is 40 bytes, leaving 24 bytes
+/// of the first 64-byte cache line for the frame body.
 #[derive(Debug)]
 pub struct FrameHeader {
     id_hash: u64,
     routing_hash: u64,
-    origin: Option<CpuInfo>,
-    routing_policy: RoutingPolicy,
-    placement: PlacementMark,
     kill_switch: Option<Arc<AtomicBool>>,
+    origin_cpu: u16,
+    origin_core: u16,
+    owner_cpu: u16,
+    origin_socket: u8,
+    /// Bits `0..2`: `routing_policy`, `2..4`: `owner_policy`, bit `4`: `policy_marked`,
+    /// bit `5`: `origin_marked`.
+    flags: u8,
 }
 
 /// What a placement policy overwrote, and which fields it wrote last. The owner's public setters clear the flag of
-/// the field they write, so a later placement restores only fields still carrying the policy's own mark. It sits in the
-/// padding of the header.
+/// the field they write, so a later placement restores only fields still carrying the policy's own mark.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PlacementMark {
     /// The routing policy the owner had, valid while `policy_marked`.
@@ -144,12 +357,6 @@ pub(crate) struct PlacementMark {
 impl PlacementMark {
     /// The `owner_cpu` of a frame with no origin.
     pub(crate) const NO_CPU: u16 = u16::MAX;
-    const NONE: Self = Self {
-        owner_policy: RoutingPolicy::Anywhere,
-        owner_cpu: Self::NO_CPU,
-        policy_marked: false,
-        origin_marked: false,
-    };
 }
 
 impl FrameHeader {
@@ -158,10 +365,12 @@ impl FrameHeader {
         Self {
             id_hash,
             routing_hash: id_hash,
-            origin: None,
-            routing_policy: RoutingPolicy::Anywhere,
-            placement: PlacementMark::NONE,
             kill_switch: None,
+            origin_cpu: PlacementMark::NO_CPU,
+            origin_core: 0,
+            owner_cpu: PlacementMark::NO_CPU,
+            origin_socket: 0,
+            flags: 0,
         }
     }
 
@@ -210,45 +419,76 @@ impl FrameHeader {
     /// The CPU the frame was made on, if known.
     #[inline]
     pub fn origin(&self) -> Option<CpuInfo> {
-        self.origin
+        CompactOrigin {
+            cpu: self.origin_cpu,
+            core: self.origin_core,
+            socket: self.origin_socket,
+        }
+        .to_option()
     }
 
     /// Sets the origin as the owner's: a placement policy no longer treats it as its own mark.
     #[inline]
     pub fn set_origin(&mut self, origin: Option<CpuInfo>) {
-        self.origin = origin;
-        self.placement.origin_marked = false;
+        let compact = CompactOrigin::from_option(origin);
+        self.origin_cpu = compact.cpu;
+        self.origin_core = compact.core;
+        self.origin_socket = compact.socket;
+        self.flags &= !ORIGIN_MARKED_BIT;
     }
 
     #[inline]
     pub fn routing_policy(&self) -> RoutingPolicy {
-        self.routing_policy
+        routing_policy_from_bits(self.flags)
     }
 
     /// Sets the routing policy as the owner's: a placement policy no longer treats it as its own mark.
     #[inline]
     pub fn set_routing_policy(&mut self, routing_policy: RoutingPolicy) {
-        self.routing_policy = routing_policy;
-        self.placement.policy_marked = false;
+        self.flags = (self.flags & !(POLICY_MASK | POLICY_MARKED_BIT)) | routing_policy.level();
     }
 
     /// Writes the fields a placement policy chose, keeping `mark` (what it overwrote) for the next placement.
     #[inline]
     pub(crate) fn place(&mut self, mark: PlacementMark, origin: CpuInfo, policy: RoutingPolicy) {
-        self.placement = mark;
-        self.origin = Some(origin);
-        self.routing_policy = policy;
+        let compact = CompactOrigin::from_option(Some(origin));
+        self.origin_cpu = compact.cpu;
+        self.origin_core = compact.core;
+        self.origin_socket = compact.socket;
+        self.owner_cpu = mark.owner_cpu;
+        self.flags = policy.level()
+            | (mark.owner_policy.level() << OWNER_POLICY_SHIFT)
+            | if mark.policy_marked {
+                POLICY_MARKED_BIT
+            } else {
+                0
+            }
+            | if mark.origin_marked {
+                ORIGIN_MARKED_BIT
+            } else {
+                0
+            };
     }
 
     /// Puts back the fields a placement policy marked, given the origin to restore.
     #[inline]
     pub(crate) fn unplace(&mut self, origin: impl FnOnce(u16) -> Option<CpuInfo>) {
-        let mark = std::mem::replace(&mut self.placement, PlacementMark::NONE);
-        if mark.policy_marked {
-            self.routing_policy = mark.owner_policy;
+        let flags = self.flags;
+        if flags & (POLICY_MARKED_BIT | ORIGIN_MARKED_BIT) == 0 {
+            return;
         }
-        if mark.origin_marked {
-            self.origin = origin(mark.owner_cpu);
+        let owner_cpu = self.owner_cpu;
+        self.owner_cpu = PlacementMark::NO_CPU;
+        self.flags &= !PLACEMENT_MASK;
+        if flags & POLICY_MARKED_BIT != 0 {
+            let owner_policy = (flags >> OWNER_POLICY_SHIFT) & POLICY_MASK;
+            self.flags = (self.flags & !POLICY_MASK) | owner_policy;
+        }
+        if flags & ORIGIN_MARKED_BIT != 0 {
+            let compact = CompactOrigin::from_option(origin(owner_cpu));
+            self.origin_cpu = compact.cpu;
+            self.origin_core = compact.core;
+            self.origin_socket = compact.socket;
         }
     }
 
@@ -306,7 +546,7 @@ pub trait Frame: Any + Send + Sized {
 
 struct FrameVTable {
     type_id: TypeId,
-    execute: unsafe fn(NonNull<FrameHead>) -> Result<(), FrameError>,
+    execute: unsafe fn(NonNull<FrameHead>) -> RawExecResult,
     do_finally: unsafe fn(NonNull<FrameHead>),
     do_finally_with_error: unsafe fn(NonNull<FrameHead>, FrameError),
     recycle: unsafe fn(NonNull<FrameHead>),
@@ -340,11 +580,11 @@ struct FrameInner<F> {
     body: F,
 }
 
-unsafe fn execute_erased<F: Frame>(ptr: NonNull<FrameHead>) -> Result<(), FrameError> {
+unsafe fn execute_erased<F: Frame>(ptr: NonNull<FrameHead>) -> RawExecResult {
     // SAFETY: `ptr` was allocated as `Box<FrameInner<F>>` with full provenance and the caller
     // holds `&mut FrameBox`, guaranteeing exclusive access.
     let inner = unsafe { &mut *ptr.as_ptr().cast::<FrameInner<F>>() };
-    inner.body.execute(&mut inner.head.header)
+    RawExecResult::from_result(inner.body.execute(&mut inner.head.header))
 }
 
 unsafe fn do_finally_erased<F: Frame>(ptr: NonNull<FrameHead>) {
@@ -442,7 +682,7 @@ impl FrameBox {
     pub fn execute(&mut self) -> Result<(), FrameError> {
         let f = self.vtable().execute;
         // SAFETY: `self.ptr` has full `FrameInner<F>` provenance and `&mut self` grants exclusive access.
-        unsafe { f(self.ptr) }
+        unsafe { f(self.ptr) }.into_result()
     }
 
     /// Runs [`Frame::do_finally`] on the inner frame, consuming `self`.
@@ -695,8 +935,17 @@ impl<F: Frame + fmt::Debug> fmt::Debug for TypedFrame<F> {
 
 const _: () = {
     const fn assert_send<T: Send>() {}
+    const fn assert_send_sync<T: Send + Sync>() {}
     assert_send::<FrameHeader>();
     assert_send::<FrameBox>();
+    assert_send_sync::<Failure>();
+    assert!(size_of::<Failure>() == size_of::<usize>());
+    assert!(size_of::<Option<Failure>>() == size_of::<usize>());
+    assert!(size_of::<FrameError>() == size_of::<usize>());
+    assert!(size_of::<RawExecResult>() == size_of::<usize>());
+    assert!(size_of::<FrameHeader>() <= 32);
+    assert!(offset_of!(FrameHead, vtable) == 32);
+    assert!(size_of::<FrameHead>() == 40);
     assert!(size_of::<FrameBox>() == size_of::<usize>());
     assert!(size_of::<Option<FrameBox>>() == size_of::<usize>());
     assert!(size_of::<TypedFrame<DummyFrame>>() == size_of::<usize>());

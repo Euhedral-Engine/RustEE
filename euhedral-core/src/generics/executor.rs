@@ -55,6 +55,43 @@ pub trait AbstractExecutor: Sized + Send + Sync + 'static {
             Err(panic) => finish_panic(frame, panic),
         }
     }
+
+    /// Runs every frame in `frames` in order under a single outer `catch_unwind` boundary,
+    /// draining `frames` while preserving its capacity for reuse.
+    ///
+    /// On the non-panicking path, the entire batch executes and finalizes with one unwind boundary
+    /// instead of two per frame. If a frame panics in [`execute`](Self::execute) or in its
+    /// finalizer, recovery matches [`run`](Self::run) frame-for-frame and resumes with the
+    /// remaining frames in `frames`.
+    #[inline]
+    fn run_batch(&self, frames: &mut Vec<FrameBox>) {
+        if frames.is_empty() {
+            return;
+        }
+        let mut iter = frames.drain(..);
+        let mut active: Option<FrameBox> = None;
+        loop {
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                for frame in iter.by_ref() {
+                    if !frame.is_alive() {
+                        frame.do_finally();
+                        continue;
+                    }
+                    let slot = active.insert(frame);
+                    let result = time_execute(|| self.execute(slot));
+                    let frame = active.take().expect("active holds the frame just inserted");
+                    match result {
+                        Ok(()) | Err(FrameError::Cancelled) => frame.do_finally(),
+                        Err(error) => finish_error_unchecked(frame, error),
+                    }
+                }
+            }));
+            match outcome {
+                Ok(()) => return,
+                Err(panic) => recover_batch_panic(active.take(), panic),
+            }
+        }
+    }
 }
 
 impl<E: AbstractExecutor> CloneableObject for E {
@@ -111,6 +148,22 @@ fn finalize_dead(frame: FrameBox) {
 fn finish_error(frame: FrameBox, error: FrameError) {
     log::error!("Uncaught error while executing frame: {error}");
     finalize(|| frame.do_finally_with_error(error));
+}
+
+#[cold]
+#[inline(never)]
+fn finish_error_unchecked(frame: FrameBox, error: FrameError) {
+    log::error!("Uncaught error while executing frame: {error}");
+    frame.do_finally_with_error(error);
+}
+
+#[cold]
+#[inline(never)]
+fn recover_batch_panic(active: Option<FrameBox>, panic: Box<dyn Any + Send>) {
+    match active {
+        Some(frame) => finish_panic(frame, panic),
+        None => log_finalizer_panic(panic),
+    }
 }
 
 #[cold]

@@ -269,7 +269,7 @@ mod tests {
 
     #[test]
     fn the_header_does_not_grow() {
-        assert_eq!(std::mem::size_of::<FrameHeader>(), 64);
+        assert_eq!(std::mem::size_of::<FrameHeader>(), 32);
     }
 
     #[test]

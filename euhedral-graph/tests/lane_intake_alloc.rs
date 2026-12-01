@@ -112,7 +112,7 @@ impl LatticeTerminal for Discard {
 impl LatticeReceiver for Discard {
     fn push(&self, _frame: FrameBox) {}
     fn on_complete(&self) {}
-    fn on_error(&self, _error: Box<dyn std::error::Error + Send + Sync>) {}
+    fn on_error(&self, _error: euhedral_core::frames::Failure) {}
 }
 
 const BATCH: usize = 64;

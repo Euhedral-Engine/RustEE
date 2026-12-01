@@ -467,3 +467,88 @@ fn frame_box_handles_over_aligned_body_layout_and_drop() {
     drop(dropped_direct);
     assert_eq!(drops.load(Ordering::Acquire), 2);
 }
+
+#[test]
+fn layout_and_size_invariants_hold() {
+    assert_eq!(size_of::<Failure>(), 8);
+    assert_eq!(size_of::<Option<Failure>>(), 8);
+    assert_eq!(size_of::<FrameError>(), 8);
+    assert_eq!(size_of::<RawExecResult>(), 8);
+    assert!(size_of::<FrameHeader>() <= 32);
+    assert_eq!(offset_of!(FrameHead, vtable), 32);
+    assert_eq!(size_of::<FrameHead>(), 40);
+}
+
+#[test]
+fn raw_exec_result_round_trips_ok_cancelled_failed_and_drops_without_leak() {
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Debug)]
+    struct DropError(Arc<AtomicUsize>);
+
+    impl fmt::Display for DropError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("drop error")
+        }
+    }
+
+    impl Error for DropError {}
+
+    impl Drop for DropError {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    assert!(RawExecResult::from_result(Ok(())).into_result().is_ok());
+
+    let cancelled = RawExecResult::from_result(Err(FrameError::Cancelled)).into_result();
+    assert!(matches!(cancelled, Err(FrameError::Cancelled)));
+
+    let drops = Arc::new(AtomicUsize::new(0));
+    let failed =
+        RawExecResult::from_result(Err(FrameError::failed(DropError(drops.clone())))).into_result();
+    match failed {
+        Err(FrameError::Failed(failure)) => {
+            assert_eq!(failure.to_string(), "drop error");
+            assert_eq!(drops.load(Ordering::Acquire), 0);
+            drop(failure);
+            assert_eq!(drops.load(Ordering::Acquire), 1);
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
+
+    // Dropping RawExecResult without calling into_result must free the Failure allocation.
+    let unconsumed = RawExecResult::from_result(Err(FrameError::failed(DropError(drops.clone()))));
+    assert_eq!(drops.load(Ordering::Acquire), 1);
+    drop(unconsumed);
+    assert_eq!(drops.load(Ordering::Acquire), 2);
+}
+
+#[test]
+fn compact_origin_round_trips_none_and_some() {
+    assert_eq!(CompactOrigin::from_option(None).to_option(), None);
+
+    for info in [
+        CpuInfo {
+            cpu: 0,
+            core: 0,
+            socket: 0,
+        },
+        CpuInfo {
+            cpu: 17,
+            core: 8,
+            socket: 1,
+        },
+        CpuInfo {
+            cpu: (PlacementMark::NO_CPU - 1) as usize,
+            core: u16::MAX as usize,
+            socket: u8::MAX as usize,
+        },
+    ] {
+        assert_eq!(
+            CompactOrigin::from_option(Some(info)).to_option(),
+            Some(info)
+        );
+    }
+}
