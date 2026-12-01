@@ -295,6 +295,56 @@ fn a_write_lands_at_its_offset_in_pieces() {
     });
 }
 
+/// Writes from memory the caller owns: cut into pieces at a non-zero offset, returning the
+/// memory intact on completion, and refusing an empty region without starting anything.
+#[test]
+fn a_write_from_owned_memory_lands_at_its_offset_in_pieces_and_returns_the_memory() {
+    both(|io| {
+        let (path, file) = overlapped_file("write-owned", &[7; 16]);
+        let data = content(2 * 256 * 1024 + 11, 6);
+        let landed = Arc::new(Mutex::new(None::<IoDoneOwned<Vec<u8>>>));
+        let slot = landed.clone();
+        io.write_from(
+            file.as_raw_handle(),
+            16,
+            data.clone(),
+            Box::new(move |done| {
+                *slot.lock().unwrap() = Some(done);
+                FrameBox::new(
+                    FrameHeader::new(1),
+                    Done {
+                        done: None,
+                        raw: None,
+                    },
+                )
+            }),
+        )
+        .unwrap();
+        poll(io, 1);
+        let done = landed.lock().unwrap().take().expect("write_from ended");
+        assert_eq!(done.result.unwrap(), data.len());
+        assert_eq!(done.filled, data.len());
+        assert_eq!(done.buf.as_deref(), Some(&data[..]));
+
+        let refused = io
+            .write_from(
+                file.as_raw_handle(),
+                0,
+                Vec::<u8>::new(),
+                Box::new(|_| unreachable!("empty write_from is refused")),
+            )
+            .unwrap_err();
+        assert_eq!(refused.error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(refused.buf.is_empty());
+
+        drop(file);
+        let on_disk = std::fs::read(&path).unwrap();
+        assert_eq!(&on_disk[..16], &[7; 16]);
+        assert_eq!(&on_disk[16..], &data[..]);
+        std::fs::remove_file(path).unwrap();
+    });
+}
+
 #[test]
 fn a_handle_opened_without_overlapped_io_is_refused() {
     both(|io| {

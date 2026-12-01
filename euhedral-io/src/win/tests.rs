@@ -185,6 +185,22 @@ impl Harness {
         self.submit(Request::Write { file, offset }, buf, io_then(tag))
     }
 
+    fn write_owned(&self, file: Handle, offset: u64, memory: Vec<u8>, tag: u64) -> io::Result<()> {
+        let (buf, then) = owned_read(memory, tag);
+        self.front.pending.fetch_add(1, Ordering::AcqRel);
+        let started = self.engine.submit(
+            Request::Write { file, offset },
+            buf,
+            then,
+            None,
+            &Cell::new(false),
+        );
+        if started.is_err() {
+            self.front.pending.fetch_sub(1, Ordering::AcqRel);
+        }
+        started.map(|_| ()).map_err(|refused| refused.error)
+    }
+
     /// One poll with `stop`.
     fn pull_with(&self, stop: &mut dyn FnMut(&FrameBox) -> bool) -> Vec<TypedFrame<Done>> {
         let mut out = Vec::new();
@@ -1900,6 +1916,332 @@ fn an_owned_read_whose_ring_broke_leaks_its_memory_and_its_continuation_says_so(
         "the memory the kernel may still write was not dropped"
     );
     assert_eq!(h.pending(), 0);
+}
+
+// ---- writes from caller-owned memory
+
+#[test]
+fn an_owned_write_is_cut_into_pieces_and_lands_at_its_offset() {
+    for ioring in [false, true] {
+        let options = AsyncIoOptions {
+            windows_ioring: ioring,
+            write_piece: 4096,
+            ..AsyncIoOptions::default()
+        };
+        let h = Harness::with_options(Some(full_probe()), options, MAX_PIECE);
+        let file = h.sim.file(&[0x55; 16]);
+        let data = content(3 * 4096 + 123);
+        h.write_owned(file, 16, data.clone(), 1).unwrap();
+        let done = owned(h.one());
+        assert_eq!(done.result.unwrap(), data.len());
+        assert_eq!(done.filled, data.len());
+        assert_eq!(done.buf.unwrap(), data);
+        let writes = h
+            .sim
+            .log()
+            .iter()
+            .filter(|l| l.starts_with("write"))
+            .count();
+        assert_eq!(writes, 4, "ioring = {ioring}");
+        let mut expected = vec![0x55; 16];
+        expected.extend_from_slice(&data);
+        assert_eq!(h.sim.file_data(file), expected);
+        assert_eq!(h.pending(), 0);
+    }
+}
+
+#[test]
+fn an_owned_write_short_transfer_resubmits_until_complete() {
+    for ioring in [false, true] {
+        let h = Harness::with(Some(full_probe()), ioring, MAX_PIECE);
+        h.sim.cap_transfers(1000);
+        let file = h.sim.file(&[0x77; 10]);
+        let data = content(2500);
+        h.write_owned(file, 10, data.clone(), 1).unwrap();
+        let done = owned(h.one());
+        assert_eq!(done.result.unwrap(), data.len());
+        assert_eq!(done.filled, data.len());
+        assert_eq!(done.buf.unwrap(), data);
+        let writes = h
+            .sim
+            .log()
+            .iter()
+            .filter(|l| l.starts_with("write"))
+            .count();
+        assert_eq!(writes, 3, "ioring = {ioring}");
+        let mut expected = vec![0x77; 10];
+        expected.extend_from_slice(&data);
+        assert_eq!(h.sim.file_data(file), expected);
+        assert_eq!(h.pending(), 0);
+    }
+}
+
+#[test]
+fn an_owned_write_zero_returns_memory_and_bytes_written_before_failure() {
+    for ioring in [false, true] {
+        let h = Harness::with(Some(full_probe()), ioring, MAX_PIECE);
+        h.sim.script_write_cap(100);
+        h.sim.script_write_cap(0);
+        let file = h.sim.file(&[0x33; 16]);
+        let data = content(250);
+        h.write_owned(file, 16, data.clone(), 1).unwrap();
+        let done = owned(h.one());
+        assert_eq!(
+            done.result.unwrap_err().kind(),
+            io::ErrorKind::WriteZero,
+            "ioring = {ioring}"
+        );
+        assert_eq!(
+            done.filled, 100,
+            "filled reports bytes written before WriteZero (ioring = {ioring})"
+        );
+        assert_eq!(done.buf.unwrap(), data);
+        let mut expected = vec![0x33; 16];
+        expected.extend_from_slice(&data[..100]);
+        assert_eq!(h.sim.file_data(file), expected);
+        assert_eq!(h.pending(), 0);
+    }
+}
+
+#[test]
+fn an_owned_write_failure_and_handle_refusals_preserve_memory() {
+    for ioring in [false, true] {
+        let h = Harness::with(Some(full_probe()), ioring, MAX_PIECE);
+        let file = h.sim.file(&content(64));
+        h.sim
+            .fail_next_completion(Op::Write, io::Error::from_raw_os_error(112));
+        let data = content(64);
+        h.write_owned(file, 0, data.clone(), 1).unwrap();
+        let done = owned(h.one());
+        assert_eq!(done.result.unwrap_err().raw_os_error(), Some(112));
+        assert_eq!(done.filled, 0);
+        assert_eq!(done.buf.unwrap(), data);
+        assert_eq!(h.pending(), 0);
+    }
+
+    // A handle on another port is accepted at submit and fails in completion with memory intact.
+    let h = Harness::new();
+    let other_port_file = h.sim.file(&content(64));
+    h.sim.joined_elsewhere(other_port_file);
+    let data = content(32);
+    h.write_owned(other_port_file, 0, data.clone(), 2).unwrap();
+    let done = owned(h.one());
+    assert_eq!(done.result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(done.filled, 0);
+    assert_eq!(done.buf.unwrap(), data);
+    assert_eq!(h.pending(), 0);
+
+    // A synchronous handle is refused at submit with both `buf` and `then` returned uncalled.
+    let sync_file = h.sim.synchronous_file(&content(32));
+    let called = Arc::new(AtomicBool::new(false));
+    let called_in = called.clone();
+    let mut memory = vec![0xAB; 16];
+    let region = Region::of(&mut memory);
+    let then = Then::owned(
+        memory,
+        Box::new(move |_| {
+            called_in.store(true, Ordering::Release);
+            FrameBox::new(
+                FrameHeader::new(3),
+                Done {
+                    done: None,
+                    raw: None,
+                    owned: None,
+                },
+            )
+        }),
+    );
+    let refused = h
+        .engine
+        .submit(
+            Request::Write {
+                file: sync_file,
+                offset: 0,
+            },
+            Buf::Region(region),
+            then,
+            None,
+            &Cell::new(false),
+        )
+        .unwrap_err();
+    assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+    assert!(!called.load(Ordering::Acquire));
+    assert_eq!(h.pending(), 0);
+}
+
+#[test]
+fn an_owned_write_whose_ring_broke_leaks_its_memory_and_its_continuation_says_so() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct Watched(Vec<u8>, Arc<AtomicUsize>);
+    impl Drop for Watched {
+        fn drop(&mut self) {
+            self.1.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    // 1. Ring breaks via `pop` failure (`break_ring`) while write is in flight.
+    let h = Harness::with(Some(full_probe()), true, MAX_PIECE);
+    let file = h.sim.file(&content(100));
+    h.sim.hold(true);
+    let drops = Arc::new(AtomicUsize::new(0));
+    let ran: Arc<Mutex<Option<(bool, bool, usize)>>> = Arc::default();
+    let mut memory = Watched(vec![0x42; 32], drops.clone());
+    let region = Region::of(&mut memory.0);
+    let ran_with = ran.clone();
+    let then = Then::owned(
+        memory,
+        Box::new(move |done| {
+            *ran_with.lock().unwrap() =
+                Some((done.result.is_err(), done.buf.is_none(), done.filled));
+            FrameBox::new(
+                FrameHeader::new(1),
+                Done {
+                    done: None,
+                    raw: None,
+                    owned: None,
+                },
+            )
+        }),
+    );
+    h.front.pending.fetch_add(1, Ordering::AcqRel);
+    h.engine
+        .submit(
+            Request::Write { file, offset: 0 },
+            Buf::Region(region),
+            then,
+            None,
+            &Cell::new(false),
+        )
+        .unwrap();
+    h.sim.fail_pops(5);
+    h.drain(1);
+    assert_eq!(
+        *ran.lock().unwrap(),
+        Some((true, true, 0)),
+        "continuation ran with ring failure and buf: None"
+    );
+    assert_eq!(
+        drops.load(Ordering::Acquire),
+        0,
+        "memory the kernel may still read was leaked"
+    );
+    assert_eq!(h.pending(), 0);
+
+    // 2. Ring breaks before issuer's `end_if_broken` recheck.
+    h.sim.fail_pops(0);
+    h.sim.hold(false);
+    h.sim.release();
+    h.read(file, 0, 10, 2).unwrap(); // makes a fresh ring
+    h.drain(1);
+    let ring = h.engine.ring().unwrap();
+    let drops2 = Arc::new(AtomicUsize::new(0));
+    let ran2: Arc<Mutex<Option<(bool, bool)>>> = Arc::default();
+    let mut memory2 = Watched(vec![0x24; 16], drops2.clone());
+    let region2 = Region::of(&mut memory2.0);
+    let ran2_with = ran2.clone();
+    let then2 = Then::owned(
+        memory2,
+        Box::new(move |done| {
+            *ran2_with.lock().unwrap() = Some((done.result.is_err(), done.buf.is_none()));
+            FrameBox::new(
+                FrameHeader::new(3),
+                Done {
+                    done: None,
+                    raw: None,
+                    owned: None,
+                },
+            )
+        }),
+    );
+    let op = Engine::op(
+        super::Kind::Write { file, offset: 0 },
+        super::Route::Ring(ring.clone()),
+        Buf::Region(region2),
+        then2,
+    );
+    let held = h.engine.begin(op, super::State::Issuing).unwrap();
+    h.front.pending.fetch_add(1, Ordering::AcqRel);
+    h.engine.set_state(held, super::State::InFlight);
+    let entry = super::Entry {
+        write: true,
+        file,
+        // SAFETY: the slot is `InFlight` with nothing else touching the record in this test.
+        buf: unsafe {
+            (*held.rec.as_ptr())
+                .op
+                .as_ref()
+                .unwrap()
+                .buf
+                .write_bytes()
+                .as_ptr() as usize
+        },
+        len: 16,
+        offset: 0,
+        user_data: super::token(held.slot, held.generation),
+    };
+    assert!(ring.incoming.offer(entry).is_ok());
+    h.engine.flush_ring(&ring);
+    ring.broken.store(true, Ordering::Release);
+    h.engine.end_if_broken(&ring, entry.user_data);
+    h.drain(1);
+    assert_eq!(*ran2.lock().unwrap(), Some((true, true)));
+    assert_eq!(drops2.load(Ordering::Acquire), 0);
+    assert_eq!(h.pending(), 0);
+}
+
+#[test]
+fn dropping_windows_engine_with_in_flight_owned_write_leaks_memory_without_calling_then() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct Watched(Vec<u8>, Arc<AtomicUsize>);
+    impl Drop for Watched {
+        fn drop(&mut self) {
+            self.1.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    for ioring in [false, true] {
+        let h = Harness::with(Some(full_probe()), ioring, MAX_PIECE);
+        let file = h.sim.file(&content(64));
+        h.sim.hold(true);
+        let drops = Arc::new(AtomicUsize::new(0));
+        let called = Arc::new(AtomicBool::new(false));
+        let called_in = called.clone();
+        let mut memory = Watched(vec![0x99; 32], drops.clone());
+        let region = Region::of(&mut memory.0);
+        let then = Then::owned(
+            memory,
+            Box::new(move |_| {
+                called_in.store(true, Ordering::Release);
+                FrameBox::new(
+                    FrameHeader::new(1),
+                    Done {
+                        done: None,
+                        raw: None,
+                        owned: None,
+                    },
+                )
+            }),
+        );
+        h.front.pending.fetch_add(1, Ordering::AcqRel);
+        h.engine
+            .submit(
+                Request::Write { file, offset: 0 },
+                Buf::Region(region),
+                then,
+                None,
+                &Cell::new(false),
+            )
+            .unwrap();
+        drop(h);
+        assert_eq!(
+            drops.load(Ordering::Acquire),
+            0,
+            "in-flight write memory must be leaked on drop (ioring = {ioring})"
+        );
+        assert!(!called.load(Ordering::Acquire));
+    }
 }
 
 // ---- time limits and cancel of socket operations

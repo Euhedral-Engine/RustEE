@@ -18,14 +18,17 @@ mod common;
 
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use euhedral_core::frames::{Frame, FrameBox, FrameHeader};
 use euhedral_core::generics::LatticeSource;
-use euhedral_io::{AsyncIo, Create, IoBackend, IoDoneOwned, OpenSpec, OwnedFile, RawFile};
+use euhedral_io::{
+    AsyncIo, AsyncIoOptions, Create, IoBackend, IoDoneOwned, IoMemory, OpenSpec, OwnedFile, RawFile,
+};
 #[cfg(target_os = "linux")]
-use euhedral_io::{IoMemory, MAX_PIECE, ReadOptions};
+use euhedral_io::{MAX_PIECE, ReadOptions};
 
 /// The default piece (`DEFAULT_PIECE`): a read of more is cut.
 const PIECE: usize = 256 * 1024;
@@ -516,4 +519,318 @@ fn backend_is_queryable_portably() {
     assert_eq!(IoBackend::from_u8(backend.as_u8()), Some(backend));
     assert_eq!(u8::from(backend), backend.as_u8());
     assert!(!backend.to_string().is_empty());
+}
+
+/// Opens a scratch file with `spec` through `io`, returning its scratch guard, path, and handle.
+fn open_file_with(
+    io: &AsyncIo,
+    name: &str,
+    bytes: &[u8],
+    spec: OpenSpec,
+) -> (Scratch, PathBuf, OwnedFile) {
+    let path = common::scratch::test_scratch_dir(|| PathBuf::from(env!("CARGO_TARGET_TMPDIR")))
+        .join(format!(
+            "io-owned-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+    std::fs::write(&path, bytes).unwrap();
+    let scratch = Scratch(path.clone());
+    let slot = Arc::new(Mutex::new(None));
+    let landing = slot.clone();
+    io.open_path(
+        &path,
+        spec,
+        Box::new(move |file| {
+            *landing.lock().unwrap() = Some(file);
+            Ended::frame(1)
+        }),
+    )
+    .unwrap();
+    drain(io);
+    let file = slot.lock().unwrap().take().expect("the open ended");
+    (scratch, path, file.unwrap())
+}
+
+/// Custom `IoMemory` implementation with a drop counter to verify ownership and drop semantics.
+struct TrackedMemory {
+    bytes: Vec<u8>,
+    drops: Arc<AtomicUsize>,
+}
+
+impl TrackedMemory {
+    fn new(bytes: Vec<u8>) -> (Self, Arc<AtomicUsize>) {
+        let drops = Arc::new(AtomicUsize::new(0));
+        (
+            Self {
+                bytes,
+                drops: drops.clone(),
+            },
+            drops,
+        )
+    }
+}
+
+impl Drop for TrackedMemory {
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+// SAFETY: `bytes` is a `Vec<u8>`, whose heap allocation stays at the same address when the value
+// moves and holds `len` initialized bytes exclusively owned by this value.
+unsafe impl IoMemory for TrackedMemory {
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.bytes.as_mut_ptr()
+    }
+
+    fn len(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
+fn write_from<B: IoMemory>(io: &AsyncIo, file: RawFile, offset: u64, memory: B) -> IoDoneOwned<B> {
+    let slot = Arc::new(Mutex::new(None));
+    let landing = slot.clone();
+    io.write_from(
+        file,
+        offset,
+        memory,
+        Box::new(move |done| {
+            *landing.lock().unwrap() = Some(done);
+            Ended::frame(2)
+        }),
+    )
+    .unwrap();
+    drain(io);
+    slot.lock().unwrap().take().expect("the write ended")
+}
+
+fn write_from_vec_and_custom_memory_at_zero_and_nonzero_offset_on(open: fn() -> Arc<AsyncIo>) {
+    let io = open();
+    let rw = OpenSpec {
+        read: true,
+        write: true,
+        create: Create::Never,
+        ..OpenSpec::default()
+    };
+
+    // 1. `Vec<u8>` at offset 0.
+    let (_scratch0, path0, file0) = open_file_with(&io, "write-vec-zero", &[], rw);
+    let data0 = content(64 * 1024 + 19);
+    let memory0 = data0.clone();
+    let ptr0 = memory0.as_ptr();
+    let done0 = write_from(&io, raw(&file0), 0, memory0);
+    assert_eq!(done0.result.unwrap(), data0.len());
+    assert_eq!(done0.filled, data0.len());
+    let returned0 = done0.buf.expect("memory back");
+    assert_eq!(returned0, data0);
+    assert_eq!(
+        returned0.as_ptr(),
+        ptr0,
+        "the caller's own allocation came back without a copy"
+    );
+    drop(file0);
+    assert_eq!(std::fs::read(&path0).unwrap(), data0);
+
+    // 2. Custom `TrackedMemory` at non-zero offset with drop counter.
+    let prefix = vec![SENTINEL; 128];
+    let (_scratch1, path1, file1) = open_file_with(&io, "write-custom-offset", &prefix, rw);
+    let data1 = content(16 * 1024 + 73);
+    let (memory1, drops1) = TrackedMemory::new(data1.clone());
+    let ptr1 = memory1.bytes.as_ptr();
+    let done1 = write_from(&io, raw(&file1), prefix.len() as u64, memory1);
+    assert_eq!(done1.result.unwrap(), data1.len());
+    assert_eq!(done1.filled, data1.len());
+    assert_eq!(drops1.load(Ordering::Acquire), 0);
+    let returned1 = done1.buf.expect("memory back");
+    assert_eq!(returned1.bytes.as_ptr(), ptr1);
+    assert_eq!(returned1.bytes, data1);
+    drop(returned1);
+    assert_eq!(drops1.load(Ordering::Acquire), 1);
+    drop(file1);
+    let on_disk = std::fs::read(&path1).unwrap();
+    assert_eq!(&on_disk[..prefix.len()], &prefix[..]);
+    assert_eq!(&on_disk[prefix.len()..], &data1[..]);
+    assert_eq!(io.pending(), 0);
+}
+
+#[test]
+fn write_from_vec_and_custom_memory_at_zero_and_nonzero_offset() {
+    for open in common::engines() {
+        write_from_vec_and_custom_memory_at_zero_and_nonzero_offset_on(open);
+    }
+}
+
+fn write_from_multi_piece_preserves_offsets_with_small_write_piece_on(positional_io: bool) {
+    let small_piece = 4096;
+    let io = AsyncIo::open_with_options(AsyncIoOptions {
+        positional_io,
+        write_piece: small_piece,
+        ..AsyncIoOptions::default()
+    })
+    .unwrap();
+    let rw = OpenSpec {
+        read: true,
+        write: true,
+        create: Create::Never,
+        ..OpenSpec::default()
+    };
+    let (_scratch, path, file) = open_file_with(&io, "write-multi-piece", &[SENTINEL; 5000], rw);
+
+    // Multi-piece write from offset 0.
+    let data0 = content(3 * small_piece + 777);
+    let done0 = write_from(&io, raw(&file), 0, data0.clone());
+    assert_eq!(done0.result.unwrap(), data0.len());
+    assert_eq!(done0.filled, data0.len());
+    assert_eq!(done0.buf.unwrap(), data0);
+
+    // Multi-piece write from a non-zero, unaligned offset.
+    let offset = 5000usize;
+    let data1 = content(2 * small_piece + 13);
+    let (mem1, drops1) = TrackedMemory::new(data1.clone());
+    let done1 = write_from(&io, raw(&file), offset as u64, mem1);
+    assert_eq!(done1.result.unwrap(), data1.len());
+    assert_eq!(done1.filled, data1.len());
+    assert_eq!(drops1.load(Ordering::Acquire), 0);
+    let returned1 = done1.buf.unwrap();
+    assert_eq!(returned1.bytes, data1);
+    drop(returned1);
+    assert_eq!(drops1.load(Ordering::Acquire), 1);
+
+    drop(file);
+    let mut expected = data0;
+    if expected.len() < offset + data1.len() {
+        expected.resize(offset + data1.len(), 0);
+    }
+    expected[offset..offset + data1.len()].copy_from_slice(&data1);
+    assert_eq!(std::fs::read(&path).unwrap(), expected);
+    assert_eq!(io.pending(), 0);
+}
+
+#[test]
+fn write_from_multi_piece_preserves_offsets_with_small_write_piece() {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let modes = [false, true];
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let modes = [false];
+    for positional_io in modes {
+        write_from_multi_piece_preserves_offsets_with_small_write_piece_on(positional_io);
+    }
+}
+
+fn write_from_refusals_return_memory_and_continuation_untouched_on(open: fn() -> Arc<AsyncIo>) {
+    let io = open();
+    let rw = OpenSpec {
+        read: true,
+        write: true,
+        create: Create::Never,
+        ..OpenSpec::default()
+    };
+    let (_scratch, _path, file) = open_file_with(&io, "write-refusal", &[0; 16], rw);
+
+    // 1. Empty `IoMemory` is refused at entry with `buf` and `then` untouched and uncalled.
+    let (empty_mem, empty_drops) = TrackedMemory::new(Vec::new());
+    let called = Arc::new(AtomicBool::new(false));
+    let called_in = called.clone();
+    let refused = io
+        .write_from(
+            raw(&file),
+            0,
+            empty_mem,
+            Box::new(move |_| {
+                called_in.store(true, Ordering::Release);
+                Ended::frame(10)
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+    assert!(!called.load(Ordering::Acquire));
+    assert_eq!(empty_drops.load(Ordering::Acquire), 0);
+    assert!(refused.buf.bytes.is_empty());
+    drop(refused);
+    assert_eq!(empty_drops.load(Ordering::Acquire), 1);
+    assert_eq!(io.pending(), 0);
+
+    // 2. Submitting to a completed `AsyncIo` returns `buf` and `then` untouched and uncalled.
+    io.complete();
+    let (mem, drops) = TrackedMemory::new(vec![0x42; 64]);
+    let ptr = mem.bytes.as_ptr();
+    let called2 = Arc::new(AtomicBool::new(false));
+    let called2_in = called2.clone();
+    let refused = io
+        .write_from(
+            raw(&file),
+            0,
+            mem,
+            Box::new(move |_| {
+                called2_in.store(true, Ordering::Release);
+                Ended::frame(11)
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(refused.error.kind(), io::ErrorKind::Other);
+    assert!(!called2.load(Ordering::Acquire));
+    assert_eq!(drops.load(Ordering::Acquire), 0);
+    assert_eq!(refused.buf.bytes.as_ptr(), ptr);
+    assert_eq!(refused.buf.bytes, vec![0x42; 64]);
+    drop(refused);
+    assert_eq!(drops.load(Ordering::Acquire), 1);
+    assert_eq!(io.pending(), 0);
+}
+
+#[test]
+fn write_from_refusals_return_memory_and_continuation_untouched() {
+    for open in common::engines() {
+        write_from_refusals_return_memory_and_continuation_untouched_on(open);
+    }
+}
+
+fn write_from_error_returns_memory_intact_on(open: fn() -> Arc<AsyncIo>) {
+    let io = open();
+    let ro = OpenSpec {
+        read: true,
+        write: false,
+        create: Create::Never,
+        ..OpenSpec::default()
+    };
+    let (_scratch, _path, file) = open_file_with(&io, "write-ro-err", &[0; 32], ro);
+    let payload = vec![0x7E; 64];
+    let (mem, drops) = TrackedMemory::new(payload.clone());
+    let done = write_from(&io, raw(&file), 0, mem);
+    assert!(
+        done.result.is_err(),
+        "writing to a read-only handle must fail"
+    );
+    assert_eq!(done.filled, 0);
+    assert_eq!(drops.load(Ordering::Acquire), 0);
+    let returned = done.buf.expect("memory back on error");
+    assert_eq!(returned.bytes, payload);
+    drop(returned);
+    assert_eq!(drops.load(Ordering::Acquire), 1);
+
+    #[cfg(unix)]
+    {
+        let (bad_mem, bad_drops) = TrackedMemory::new(payload.clone());
+        let done = write_from(&io, -1, 0, bad_mem);
+        assert_eq!(
+            done.result.unwrap_err().raw_os_error(),
+            Some(libc::EBADF),
+            "invalid fd fails with EBADF"
+        );
+        assert_eq!(done.filled, 0);
+        assert_eq!(bad_drops.load(Ordering::Acquire), 0);
+        let returned = done.buf.expect("memory back on EBADF");
+        assert_eq!(returned.bytes, payload);
+        drop(returned);
+        assert_eq!(bad_drops.load(Ordering::Acquire), 1);
+    }
+    assert_eq!(io.pending(), 0);
+}
+
+#[test]
+fn write_from_error_returns_memory_intact() {
+    for open in common::engines() {
+        write_from_error_returns_memory_intact_on(open);
+    }
 }

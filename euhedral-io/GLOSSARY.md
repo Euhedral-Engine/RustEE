@@ -14,15 +14,16 @@ platform where `AsyncIo` builds; macOS has no engine yet, where the crate is emp
 **pieces**: a read or a send is cut into pieces of at most the size the caller sets (`AsyncIoOptions::read_piece`,
 `send_piece`, or `ReadOptions::piece` for one read; 256 KiB by default), each piece's completion submitting the
 next. On the positional engine and on Windows a write goes in pieces of at most `AsyncIoOptions::write_piece`
-(256 KiB by default; a write that extends a file is synchronous on NTFS). A
-region read with `read_into` is cut internally too, each piece landing at its own offset.
+(256 KiB by default; a write that extends a file is synchronous on NTFS). Regions read with `read_into` or
+written with `write_from` are cut internally too, each piece operating at its own offset.
 
 **IoMemory** ([`IoMemory`](src/lib.rs)): an `unsafe` trait for memory the caller owns, that
-`AsyncIo::read_into` reads into. The implementor promises that the region is initialized, stays put when the
-value moves, and is exclusively the operation's from submission until the continuation gets the value back
-in an `IoDoneOwned`. The memory comes back whether the read succeeded or failed (or uncalled in `Refused`
-if the submission was refused before starting). The one exception is a ring
-that broke while the kernel may still have been writing the region: the value is leaked and the result is
+`AsyncIo::read_into` reads into or `AsyncIo::write_from` writes from. The implementor promises that the region
+is initialized, stays put when the value moves, and is exclusively the operation's from submission until the
+continuation gets the value back in an `IoDoneOwned` (`filled` holds the total bytes moved on completion, or
+for a failed write the bytes written before the failure). The memory comes back whether the operation succeeded
+or failed (or uncalled in `Refused` if the submission was refused before starting). The one exception is a ring
+that broke while the kernel may still have been touching the region: the value is leaked and the result is
 the ring's failure.
 
 **Refused** ([`Refused`](src/lib.rs)): the error returned when an `AsyncIo` submission is refused before

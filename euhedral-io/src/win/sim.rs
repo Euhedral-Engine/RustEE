@@ -72,6 +72,8 @@ struct State {
     partial: usize,
     held_cqes: Vec<(Handle, Cqe)>,
     cap: usize,
+    /// Per-call byte caps for upcoming writes (including `0` to simulate a zero-byte write).
+    write_caps: VecDeque<usize>,
     fail_issue: VecDeque<(Op, io::Error)>,
     fail_result: VecDeque<(Op, io::Error)>,
     log: Vec<String>,
@@ -311,6 +313,11 @@ impl Sim {
         self.s().cap = bytes;
     }
 
+    /// Caps the next write call to at most `bytes` (including `0` to simulate a zero-byte write).
+    pub(super) fn script_write_cap(&self, bytes: usize) {
+        self.s().write_caps.push_back(bytes);
+    }
+
     pub(super) fn fail_next_call(&self, op: Op, error: io::Error) {
         self.s().fail_issue.push_back((op, error));
     }
@@ -401,20 +408,28 @@ impl Sim {
         let result = if let Some(at) = s.fail_result.iter().position(|(o, _)| *o == op) {
             Err(s.fail_result.remove(at).unwrap().1)
         } else {
-            let cap = if s.cap == 0 { usize::MAX } else { s.cap };
+            let cap = if write && let Some(next_cap) = s.write_caps.pop_front() {
+                next_cap
+            } else if s.cap == 0 {
+                usize::MAX
+            } else {
+                s.cap
+            };
             let len = (len as usize).min(cap);
             let offset = offset as usize;
             let Some(f) = s.files.get_mut(&file) else {
                 return Err(io::Error::from_raw_os_error(6));
             };
             if write {
-                if f.data.len() < offset + len {
-                    f.data.resize(offset + len, 0);
+                if len > 0 {
+                    if f.data.len() < offset + len {
+                        f.data.resize(offset + len, 0);
+                    }
+                    // SAFETY: the engine's contract: `buf` is valid for `len` bytes of the record's
+                    // buffer until the completion is handled.
+                    let src = unsafe { std::slice::from_raw_parts(buf as *const u8, len) };
+                    f.data[offset..offset + len].copy_from_slice(src);
                 }
-                // SAFETY: the engine's contract: `buf` is valid for `len` bytes of the record's
-                // buffer until the completion is handled.
-                let src = unsafe { std::slice::from_raw_parts(buf as *const u8, len) };
-                f.data[offset..offset + len].copy_from_slice(src);
                 Ok(len)
             } else if offset >= f.data.len() {
                 // ERROR_HANDLE_EOF

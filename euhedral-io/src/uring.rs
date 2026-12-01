@@ -292,14 +292,14 @@ impl Op {
                     .build()
             }
             Kind::Write { fd, offset } => {
-                let rest = &self.buf.bytes()[self.moved..self.buf.filled()];
+                let rest = &self.buf.write_bytes()[self.moved..];
                 opcode::Write::new(types::Fd(*fd), rest.as_ptr(), piece(rest.len()))
                     .offset(*offset + self.moved as u64)
                     .build()
             }
             Kind::Send { fd, piece: whole } => {
                 // Pieces of at most the caller's size, as reads.
-                let bytes = &self.buf.bytes()[self.moved..self.buf.filled()];
+                let bytes = &self.buf.write_bytes()[self.moved..];
                 opcode::Send::new(
                     types::Fd(*fd),
                     bytes.as_ptr(),
@@ -340,7 +340,7 @@ impl Op {
             .mask(libc::STATX_SIZE)
             .build(),
             Kind::SendTo { fd, addr, len } => {
-                let bytes = &self.buf.bytes()[..self.buf.filled()];
+                let bytes = self.buf.write_bytes();
                 opcode::Send::new(types::Fd(*fd), bytes.as_ptr(), piece(bytes.len()))
                     .flags(libc::MSG_NOSIGNAL)
                     .dest_addr(std::ptr::from_ref(&**addr).cast())
@@ -618,7 +618,7 @@ impl Ring {
                         let total = if matches!(op.kind, Kind::Read { .. }) {
                             op.buf.len()
                         } else {
-                            op.buf.filled()
+                            op.buf.write_len()
                         };
                         if op.moved < total {
                             if cell.is_cancelled() {
@@ -649,7 +649,7 @@ impl Ring {
                     Kind::Write { .. } if result == 0 => {
                         Step::End(Err(io::Error::from(io::ErrorKind::WriteZero)))
                     }
-                    Kind::Send { .. } if result == 0 && op.buf.filled() > 0 => {
+                    Kind::Send { .. } if result == 0 && op.buf.write_len() > 0 => {
                         Step::End(Err(io::Error::from(io::ErrorKind::WriteZero)))
                     }
                     // Ended by the cancel (`ECANCELED`), or interrupted while it was being
@@ -665,6 +665,9 @@ impl Ring {
                         && op.limit.as_ref().is_some_and(|l| l.passed()) =>
                     {
                         Step::End(Err(LimitPassed::error(op.moved)))
+                    }
+                    Kind::Write { .. } if result == -libc::EINTR => {
+                        Step::Resubmit(op.item(user_data, max_piece), op.moved)
                     }
                     _ if result < 0 => Step::End(Err(io::Error::from_raw_os_error(-result))),
                     Kind::Statx { ref out, .. } => {
@@ -708,9 +711,16 @@ impl Ring {
 /// The continuation's frame for an ended operation.
 fn conclude(op: Op, result: io::Result<usize>) -> FrameBox {
     let Op {
-        kind, buf, then, ..
+        kind,
+        mut buf,
+        moved,
+        then,
+        ..
     } = op;
     let fills = matches!(kind, Kind::Read { .. } | Kind::Recv { .. });
+    if matches!(kind, Kind::Write { .. }) {
+        buf.set_owned_filled(moved);
+    }
     conclude_io(buf, then, fills, result)
 }
 
@@ -1353,6 +1363,244 @@ mod tests {
         assert_eq!(arena[..4096], data[2 * 4096..]);
         assert!(arena[4096..4096 + 100].iter().all(|&b| b == 0xEE));
         assert_eq!(arena[4096 + 100..], data[..4096]);
+    }
+
+    /// Two writes from disjoint parts of one arena, each cut into short pieces, land at their own
+    /// offsets on disk without a copy and return their memory intact.
+    #[test]
+    fn writes_from_parts_of_one_arena_land_in_place_across_short_pieces() {
+        let initial = vec![0xCC; 3 * 4096];
+        let (guard, file) = temp_file("arena-write", &initial);
+        let io = AsyncIo::open_with(Box::new(|s: &Submitter<'_>| s.submit()), 1000).unwrap();
+        let src = content(2 * 4096 + 100, 17);
+        let arena = Arc::new(Arena::new(src.clone()));
+        let returned = Arc::new(Mutex::new(Vec::new()));
+        for (arena_offset, len, file_offset) in [(0, 4096, 2 * 4096), (4096 + 100, 4096, 0)] {
+            let part = ArenaPart {
+                arena: arena.clone(),
+                offset: arena_offset,
+                len,
+            };
+            let returned = returned.clone();
+            io.write_from(
+                file.as_raw_fd(),
+                file_offset,
+                part,
+                Box::new(move |done: IoDoneOwned<ArenaPart>| {
+                    lock_test(&returned).push((
+                        done.buf.expect("memory back"),
+                        done.result.unwrap(),
+                        done.filled,
+                    ));
+                    RunnableFrame::new(1, Arc::new(|| {})).into_box()
+                }),
+            )
+            .unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while io.pending() > 0 {
+            assert!(Instant::now() < deadline, "the writes did not complete");
+            io.reap();
+            io.pull(&mut drop, &mut |_| false, u64::MAX);
+        }
+        let returned = std::mem::take(&mut *lock_test(&returned));
+        assert_eq!(returned.len(), 2);
+        assert!(
+            returned
+                .iter()
+                .all(|(_, n, filled)| *n == 4096 && *filled == 4096)
+        );
+        drop(returned);
+        let on_disk = std::fs::read(&guard.0).unwrap();
+        assert_eq!(on_disk[..4096], src[4096 + 100..]);
+        assert!(on_disk[4096..2 * 4096].iter().all(|&b| b == 0xCC));
+        assert_eq!(on_disk[2 * 4096..], src[..4096]);
+    }
+
+    /// `Ring::reap_one` on `Kind::Write` with `Buf::Region` advances on short writes, retries
+    /// `-EINTR`, and turns a 0-byte write into `WriteZero` while returning `buf: Some(b)` and
+    /// `filled` equal to the bytes written before the 0-byte write.
+    #[test]
+    fn write_from_reap_one_handles_short_write_eintr_retry_and_write_zero() {
+        let ring = Ring::new(0, RING_ENTRIES).unwrap();
+        let data = content(250, 23);
+        let mut memory = data.clone();
+        let region = crate::Region::of(&mut memory);
+        let seen: Arc<Mutex<Option<IoDoneOwned<Vec<u8>>>>> = Arc::default();
+        let landing = seen.clone();
+        let then = Then::owned(
+            memory,
+            Box::new(move |done| {
+                *lock_test(&landing) = Some(done);
+                RunnableFrame::new(1, Arc::new(|| {})).into_box()
+            }),
+        );
+        let slot = ring.ops.alloc().unwrap();
+        let op = Op {
+            kind: Kind::Write { fd: -1, offset: 16 },
+            buf: Buf::Region(region),
+            moved: 0,
+            then,
+            limit: None,
+        };
+        let (user_data, generation, piece, _first_item) =
+            ring.ops.open(slot, op, |ud, op| op.item(ud, MAX_PIECE));
+        assert!(!ring.ops.finish_issue(slot, generation, piece));
+
+        // Short write of 100 bytes resubmits remaining 150 bytes.
+        assert!(matches!(
+            ring.reap_one(user_data, Arrival::Completion(100), MAX_PIECE),
+            Reaped::Again
+        ));
+        // EINTR retries without losing the 100 bytes already moved.
+        assert!(matches!(
+            ring.reap_one(user_data, Arrival::Completion(-libc::EINTR), MAX_PIECE),
+            Reaped::Again
+        ));
+        // A 0-byte write ends with WriteZero and reports filled == 100.
+        let Reaped::Ended(op, result) = ring.reap_one(user_data, Arrival::Completion(0), MAX_PIECE)
+        else {
+            panic!("expected 0-byte write to end the operation");
+        };
+        assert_eq!(
+            result.as_ref().unwrap_err().kind(),
+            io::ErrorKind::WriteZero
+        );
+        drop(conclude(op, result));
+        let done = lock_test(&seen).take().expect("continuation ran");
+        assert_eq!(done.result.unwrap_err().kind(), io::ErrorKind::WriteZero);
+        assert_eq!(done.filled, 100);
+        assert_eq!(done.buf.unwrap(), data);
+    }
+
+    /// Memory implementing `IoMemory` that counts drops to verify leak vs cleanup contracts.
+    struct DropCountedMemory {
+        bytes: Vec<u8>,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for DropCountedMemory {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    // SAFETY: delegates to `Vec<u8>`, whose heap block stays in place on move.
+    unsafe impl IoMemory for DropCountedMemory {
+        fn as_mut_ptr(&mut self) -> *mut u8 {
+            self.bytes.as_mut_ptr()
+        }
+
+        fn len(&self) -> usize {
+            self.bytes.len()
+        }
+    }
+
+    /// Dropping an io_uring `AsyncIo` with an in-flight `write_from` leaks the `IoMemory` (the
+    /// kernel may still read it) and never calls its continuation.
+    #[test]
+    fn dropping_uring_with_in_flight_write_from_leaks_memory_without_calling_then() {
+        let (_guard, file) = temp_file("drop-uring-write-from", &[0; 64]);
+        let io = AsyncIo::open_with(
+            Box::new(|_: &Submitter<'_>| Err(io::Error::from_raw_os_error(libc::EBUSY))),
+            MAX_PIECE,
+        )
+        .unwrap();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let called = Arc::new(AtomicBool::new(false));
+        let called_in = called.clone();
+        io.write_from(
+            file.as_raw_fd(),
+            0,
+            DropCountedMemory {
+                bytes: vec![0x5A; 64],
+                drops: drops.clone(),
+            },
+            Box::new(move |_| {
+                called_in.store(true, Ordering::Release);
+                RunnableFrame::new(1, Arc::new(|| {})).into_box()
+            }),
+        )
+        .unwrap();
+        assert_eq!(io.pending(), 1);
+        drop(io);
+        assert_eq!(
+            drops.load(Ordering::Acquire),
+            0,
+            "in-flight io_uring write_from memory must be leaked on drop"
+        );
+        assert!(!called.load(Ordering::Acquire), "continuation must not run");
+    }
+
+    /// Dropping a positional `AsyncIo` with in-flight `write_from` operations drops their
+    /// `IoMemory` cleanly (nothing is in a kernel) without calling their continuations.
+    #[test]
+    fn dropping_positional_with_in_flight_write_from_drops_memory_without_calling_then() {
+        let io = positional();
+        let (_guard, file) = temp_file("drop-pos-write-from", &[0; 64]);
+        // Create a pipe filled to capacity so a positional stream write sits waiting in epoll.
+        let mut fds = [0; 2];
+        // SAFETY: `fds` is a valid 2-element array for `pipe2`.
+        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
+        assert_eq!(rc, 0);
+        // SAFETY: `pipe2` returned two fresh owned descriptors.
+        let (_read_end, write_end) =
+            unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        let fill = [0xFFu8; 4096];
+        loop {
+            // SAFETY: `write_end` is a live non-blocking pipe write end.
+            let n = unsafe { libc::write(write_end.as_raw_fd(), fill.as_ptr().cast(), fill.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let called = Arc::new(AtomicBool::new(false));
+        let called_a = called.clone();
+        // 1. Submitted and stepped once so it waits in `fd_table` (stream mode after ESPIPE).
+        io.write_from(
+            write_end.as_raw_fd(),
+            0,
+            DropCountedMemory {
+                bytes: vec![0x33; 128],
+                drops: drops.clone(),
+            },
+            Box::new(move |_| {
+                called_a.store(true, Ordering::Release);
+                RunnableFrame::new(1, Arc::new(|| {})).into_box()
+            }),
+        )
+        .unwrap();
+        assert_eq!(io.reap(), 0);
+
+        // 2. Submitted and still queued in `incoming` (not yet polled).
+        let called_b = called.clone();
+        io.write_from(
+            file.as_raw_fd(),
+            0,
+            DropCountedMemory {
+                bytes: vec![0x44; 64],
+                drops: drops.clone(),
+            },
+            Box::new(move |_| {
+                called_b.store(true, Ordering::Release);
+                RunnableFrame::new(2, Arc::new(|| {})).into_box()
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(drops.load(Ordering::Acquire), 0);
+        drop(io);
+        assert_eq!(
+            drops.load(Ordering::Acquire),
+            2,
+            "positional engine drops in-flight write_from memory cleanly"
+        );
+        assert!(
+            !called.load(Ordering::Acquire),
+            "continuations must not run"
+        );
     }
 
     /// Reads from many threads each complete once: 8 threads submit on rings of their own;
