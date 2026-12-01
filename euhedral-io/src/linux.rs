@@ -1,15 +1,197 @@
 //! Linux and Android: which engine an [`AsyncIo`] runs on, io_uring or the positional fallback.
 
 use std::cell::Cell;
+use std::collections::VecDeque;
+use std::ffi::{CString, OsString};
 use std::io;
+use std::os::fd::RawFd;
+use std::os::unix::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use euhedral_core::frames::FrameBox;
 
 use super::positional::Positional;
-use super::uring::Uring;
-use super::{AsyncIo, AsyncIoOptions, Buf, Engine, IoBackend, OpId, Request, SubmitRefused, Then};
+use super::uring::{Uring, c_path};
+use super::{
+    AsyncIo, AsyncIoOptions, Buf, DirEntry, DirEntryKind, Engine, IoBackend, OpId, Request,
+    SubmitRefused, Then,
+};
+
+/// Scratch buffer size (32 KiB) for each `getdents64(2)` chunk.
+pub(super) const GETDENTS_BUF_LEN: usize = 32 * 1024;
+
+/// Fixed header layout of Linux's `struct linux_dirent64`:
+/// `d_ino: u64` (0..8), `d_off: i64` (8..16), `d_reclen: u16` (16..18), `d_type: u8` (18), `d_name[]` (19..).
+const DIRENT64_RECLEN_OFFSET: usize = 16;
+const DIRENT64_TYPE_OFFSET: usize = 18;
+const DIRENT64_NAME_OFFSET: usize = 19;
+const DIRENT64_HEADER_LEN: usize = DIRENT64_NAME_OFFSET;
+
+const _: () = assert!(std::mem::offset_of!(libc::dirent64, d_reclen) == DIRENT64_RECLEN_OFFSET);
+const _: () = assert!(std::mem::offset_of!(libc::dirent64, d_type) == DIRENT64_TYPE_OFFSET);
+const _: () = assert!(std::mem::offset_of!(libc::dirent64, d_name) == DIRENT64_NAME_OFFSET);
+
+/// Maps a `dirent64` `d_type` byte to [`DirEntryKind`], returning `None` for `DT_UNKNOWN`.
+pub(super) fn dir_entry_kind_from_d_type(d_type: u8) -> Option<DirEntryKind> {
+    match d_type {
+        libc::DT_REG => Some(DirEntryKind::File),
+        libc::DT_DIR => Some(DirEntryKind::Dir),
+        libc::DT_LNK => Some(DirEntryKind::Symlink),
+        libc::DT_UNKNOWN => None,
+        _ => Some(DirEntryKind::Other),
+    }
+}
+
+/// Maps `st_mode` / `stx_mode` file-type bits to [`DirEntryKind`].
+pub(super) fn dir_entry_kind_from_mode(mode: libc::mode_t) -> DirEntryKind {
+    match mode & libc::S_IFMT {
+        libc::S_IFREG => DirEntryKind::File,
+        libc::S_IFDIR => DirEntryKind::Dir,
+        libc::S_IFLNK => DirEntryKind::Symlink,
+        _ => DirEntryKind::Other,
+    }
+}
+
+/// Reads one chunk of `linux_dirent64` records from an open directory descriptor `fd` into `buf`.
+///
+/// Returns `Ok(0)` at end of directory, `Ok(n)` with `n <= buf.len()` bytes filled, or the OS
+/// error (including `EINTR` for caller-driven retry).
+pub(super) fn getdents64_chunk(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
+    // SAFETY: `buf` is a live writable slice of `buf.len()` bytes; `SYS_getdents64` writes at most
+    // `buf.len()` bytes into it and returns the byte count or -1 with errno set.
+    let n = unsafe { libc::syscall(libc::SYS_getdents64, fd, buf.as_mut_ptr(), buf.len()) };
+    if n < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(n as usize)
+    }
+}
+
+/// Parses `linux_dirent64` records from `data` without unaligned references, skipping `.` and `..`.
+///
+/// Entries with `DT_UNKNOWN` are pushed into `entries` with placeholder kind [`DirEntryKind::Other`]
+/// and recorded in `unknown` as `(index, c_name)` for follow-up `statx`/`fstatat` resolution.
+pub(super) fn parse_getdents64(
+    data: &[u8],
+    entries: &mut Vec<DirEntry>,
+    unknown: &mut VecDeque<(usize, CString)>,
+) -> io::Result<()> {
+    let mut offset = 0usize;
+    while offset < data.len() {
+        if data.len() - offset < DIRENT64_HEADER_LEN {
+            return Err(io::Error::other("truncated getdents64 record"));
+        }
+        let reclen = u16::from_ne_bytes([
+            data[offset + DIRENT64_RECLEN_OFFSET],
+            data[offset + DIRENT64_RECLEN_OFFSET + 1],
+        ]) as usize;
+        if reclen < DIRENT64_HEADER_LEN || reclen > data.len() - offset {
+            return Err(io::Error::other("invalid getdents64 record length"));
+        }
+        let d_type = data[offset + DIRENT64_TYPE_OFFSET];
+        let name_region = &data[offset + DIRENT64_NAME_OFFSET..offset + reclen];
+        let Some(nul) = name_region.iter().position(|&b| b == 0) else {
+            return Err(io::Error::other("unterminated getdents64 entry name"));
+        };
+        let name_bytes = &name_region[..nul];
+        offset += reclen;
+
+        if name_bytes.is_empty() || name_bytes == b"." || name_bytes == b".." {
+            continue;
+        }
+        let name = OsString::from_vec(name_bytes.to_vec());
+        match dir_entry_kind_from_d_type(d_type) {
+            Some(kind) => entries.push(DirEntry { name, kind }),
+            None => {
+                let index = entries.len();
+                entries.push(DirEntry {
+                    name,
+                    kind: DirEntryKind::Other,
+                });
+                let c_name = CString::new(name_bytes)
+                    .expect("getdents64 name slice stops at first NUL byte");
+                unknown.push_back((index, c_name));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Iterative bottom-up directory stack for `create_dir_all` on Linux and Android.
+///
+/// Starts at the normalized target path; on `ENOENT`, pushes the missing parent so creation
+/// proceeds from the shallowest missing ancestor back down to the target.
+pub(super) struct CreateDirAllStack {
+    pending: Vec<(PathBuf, CString)>,
+    parent_pushes_left: usize,
+}
+
+impl CreateDirAllStack {
+    /// Builds the initial stack for `path`. Rejects interior NUL bytes; accepts empty paths (which
+    /// fail with `ENOENT` on the first `mkdir` attempt).
+    pub(super) fn new(path: &Path) -> io::Result<Self> {
+        let raw = c_path(path)?;
+        if path.as_os_str().is_empty() {
+            return Ok(Self {
+                pending: vec![(PathBuf::new(), raw)],
+                parent_pushes_left: 0,
+            });
+        }
+        let normalized: PathBuf = path.components().collect();
+        let depth = normalized.components().count();
+        let cstr = c_path(&normalized)?;
+        Ok(Self {
+            pending: vec![(normalized, cstr)],
+            parent_pushes_left: depth.saturating_add(16),
+        })
+    }
+
+    /// The NUL-terminated path at the top of the stack.
+    pub(super) fn current_cstr(&self) -> &CString {
+        &self
+            .pending
+            .last()
+            .expect("create_dir_all stack is non-empty")
+            .1
+    }
+
+    /// Whether the current top is the final requested target path.
+    pub(super) fn is_final(&self) -> bool {
+        self.pending.len() == 1
+    }
+
+    /// Pops the completed top entry. Returns `true` when all directories are complete.
+    pub(super) fn pop(&mut self) -> bool {
+        self.pending.pop();
+        self.pending.is_empty()
+    }
+
+    /// Pushes the parent of the current top path if one exists and the push budget allows it.
+    pub(super) fn push_parent(&mut self) -> bool {
+        if self.parent_pushes_left == 0 {
+            return false;
+        }
+        let (current, _) = self
+            .pending
+            .last()
+            .expect("create_dir_all stack is non-empty");
+        let Some(parent) = current.parent() else {
+            return false;
+        };
+        if parent.as_os_str().is_empty() || parent == current.as_path() {
+            return false;
+        }
+        let parent_buf = parent.to_path_buf();
+        let Ok(parent_cstr) = c_path(&parent_buf) else {
+            return false;
+        };
+        self.parent_pushes_left -= 1;
+        self.pending.push((parent_buf, parent_cstr));
+        true
+    }
+}
 
 /// The engine of an [`AsyncIo`].
 pub(crate) enum Platform {
@@ -165,5 +347,96 @@ mod tests {
         // These tests run where io_uring works: the default is io_uring.
         let io = AsyncIo::open().unwrap();
         assert_eq!(io.backend(), IoBackend::IoUring);
+    }
+
+    fn make_dirent64(d_type: u8, name: &[u8]) -> Vec<u8> {
+        let raw_len = DIRENT64_NAME_OFFSET + name.len() + 1;
+        let reclen = (raw_len + 7) & !7;
+        let mut record = vec![0u8; reclen];
+        record[DIRENT64_RECLEN_OFFSET..DIRENT64_RECLEN_OFFSET + 2]
+            .copy_from_slice(&(reclen as u16).to_ne_bytes());
+        record[DIRENT64_TYPE_OFFSET] = d_type;
+        record[DIRENT64_NAME_OFFSET..DIRENT64_NAME_OFFSET + name.len()].copy_from_slice(name);
+        record
+    }
+
+    #[test]
+    fn parse_getdents64_skips_dots_maps_kinds_and_queues_unknown() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&make_dirent64(libc::DT_DIR, b"."));
+        buf.extend_from_slice(&make_dirent64(libc::DT_DIR, b".."));
+        buf.extend_from_slice(&make_dirent64(libc::DT_REG, b"file.txt"));
+        buf.extend_from_slice(&make_dirent64(libc::DT_DIR, b"subdir"));
+        buf.extend_from_slice(&make_dirent64(libc::DT_LNK, b"link"));
+        buf.extend_from_slice(&make_dirent64(libc::DT_FIFO, b"pipe"));
+        buf.extend_from_slice(&make_dirent64(libc::DT_UNKNOWN, b"mystery"));
+
+        let mut entries = Vec::new();
+        let mut unknown = VecDeque::new();
+        parse_getdents64(&buf, &mut entries, &mut unknown).unwrap();
+
+        assert_eq!(entries.len(), 5);
+        assert_eq!(entries[0].name, "file.txt");
+        assert_eq!(entries[0].kind, DirEntryKind::File);
+        assert_eq!(entries[1].name, "subdir");
+        assert_eq!(entries[1].kind, DirEntryKind::Dir);
+        assert_eq!(entries[2].name, "link");
+        assert_eq!(entries[2].kind, DirEntryKind::Symlink);
+        assert_eq!(entries[3].name, "pipe");
+        assert_eq!(entries[3].kind, DirEntryKind::Other);
+        assert_eq!(entries[4].name, "mystery");
+        assert_eq!(entries[4].kind, DirEntryKind::Other);
+        assert_eq!(unknown.len(), 1);
+        assert_eq!(unknown[0].0, 4);
+        assert_eq!(unknown[0].1.as_bytes(), b"mystery");
+    }
+
+    #[test]
+    fn parse_getdents64_rejects_truncated_and_malformed_records() {
+        let mut entries = Vec::new();
+        let mut unknown = VecDeque::new();
+        // Truncated header (< 19 bytes).
+        assert!(parse_getdents64(&[0u8; 10], &mut entries, &mut unknown).is_err());
+
+        // `d_reclen` smaller than header.
+        let mut bad_small = vec![0u8; 24];
+        bad_small[DIRENT64_RECLEN_OFFSET..DIRENT64_RECLEN_OFFSET + 2]
+            .copy_from_slice(&8u16.to_ne_bytes());
+        assert!(parse_getdents64(&bad_small, &mut entries, &mut unknown).is_err());
+
+        // `d_reclen` exceeding remaining buffer.
+        let mut bad_large = vec![0u8; 24];
+        bad_large[DIRENT64_RECLEN_OFFSET..DIRENT64_RECLEN_OFFSET + 2]
+            .copy_from_slice(&64u16.to_ne_bytes());
+        assert!(parse_getdents64(&bad_large, &mut entries, &mut unknown).is_err());
+
+        // Unterminated entry name (no NUL in name region).
+        let mut bad_nul = vec![b'a'; 24];
+        bad_nul[DIRENT64_RECLEN_OFFSET..DIRENT64_RECLEN_OFFSET + 2]
+            .copy_from_slice(&24u16.to_ne_bytes());
+        assert!(parse_getdents64(&bad_nul, &mut entries, &mut unknown).is_err());
+    }
+
+    #[test]
+    fn create_dir_all_stack_normalizes_and_walks_parents() {
+        let mut empty = CreateDirAllStack::new(Path::new("")).unwrap();
+        assert_eq!(empty.current_cstr().as_bytes(), b"");
+        assert!(!empty.push_parent());
+
+        let mut stack = CreateDirAllStack::new(Path::new("/a/./b/c/")).unwrap();
+        assert_eq!(stack.current_cstr().as_bytes(), b"/a/b/c");
+        assert!(stack.is_final());
+        assert!(stack.push_parent());
+        assert_eq!(stack.current_cstr().as_bytes(), b"/a/b");
+        assert!(!stack.is_final());
+        assert!(stack.push_parent());
+        assert_eq!(stack.current_cstr().as_bytes(), b"/a");
+        assert!(stack.push_parent());
+        assert_eq!(stack.current_cstr().as_bytes(), b"/");
+        assert!(!stack.push_parent());
+        assert!(!stack.pop());
+        assert!(!stack.pop());
+        assert!(!stack.pop());
+        assert!(stack.pop());
     }
 }

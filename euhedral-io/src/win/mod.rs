@@ -10,9 +10,10 @@
 //!   supported: Windows 11 22H2 and later). A full
 //!   submission queue goes to the ring's backlog and is handed over by a later submission or poll.
 //!   A file keeps its route: IoRing refuses a handle that belongs to a completion port.
-//! - **Open, rename and file length** have no asynchronous call. They run on the OS thread pool and
-//!   leave their result in a queue the poll drains, so a job that panics or is dropped still ends
-//!   its operation, with an error. It is the one place the crate uses threads it did not create.
+//! - **Open, rename, file length, sync, truncate and unlink** have no asynchronous call. They run
+//!   on the OS thread pool and leave their result in a queue the poll drains, so a job that panics
+//!   or is dropped still ends its operation, with an error. It is the one place the crate uses
+//!   threads it did not create.
 //!
 //! # Records and identity
 //!
@@ -60,8 +61,9 @@ use self::sys::{
     is_nt_warning,
 };
 use super::{
-    AsyncIo, AsyncIoOptions, Buf, Cancelled, Engine as EngineTrait, IoBackend, LimitPassed,
-    MAX_PIECE, OpId, OpenSpec, Request, SubmitRefused, Then, conclude as conclude_io, invalid,
+    AsyncIo, AsyncIoOptions, Buf, Cancelled, DirEntry, Engine as EngineTrait, IoBackend,
+    LimitPassed, MAX_PIECE, OpId, OpenSpec, Request, SubmitRefused, Then, check_path,
+    conclude as conclude_io, conclude_dir_list, invalid, path_has_nul,
 };
 
 mod handles;
@@ -153,8 +155,32 @@ enum Kind {
         from: PathBuf,
         to: PathBuf,
     },
+    RenameDurable {
+        from: PathBuf,
+        to: PathBuf,
+    },
     FileLen {
         file: Handle,
+    },
+    /// Both `sync_data` and `sync_all` flush data and metadata via `FlushFileBuffers` on Windows.
+    SyncFile {
+        file: Handle,
+    },
+    Truncate {
+        file: Handle,
+        len: i64,
+    },
+    Unlink {
+        path: PathBuf,
+    },
+    ListDir {
+        path: PathBuf,
+    },
+    CreateDir {
+        path: PathBuf,
+    },
+    CreateDirAll {
+        path: PathBuf,
     },
 }
 
@@ -304,11 +330,17 @@ enum Join {
     Refused(io::Error),
 }
 
-/// What the pool left for an open, a rename or a file length.
+/// Payload produced by a thread-pool job.
+enum PoolOutcome {
+    Int(usize),
+    DirList(Vec<DirEntry>),
+}
+
+/// What the pool left for an open, rename, file length, or directory operation.
 struct PoolDone {
     slot: u32,
     generation: u32,
-    result: io::Result<usize>,
+    result: io::Result<PoolOutcome>,
 }
 
 /// Delivers a pool job's result, or, if the job is dropped or panics first, an error.
@@ -316,13 +348,18 @@ struct Delivery {
     queue: Producer<PoolDone, Multi>,
     slot: u32,
     generation: u32,
-    result: Option<io::Result<usize>>,
+    result: Option<io::Result<PoolOutcome>>,
 }
 
 impl Delivery {
     /// The job's result; the delivery then goes out as it is dropped.
     fn deliver(mut self, result: io::Result<usize>) {
-        self.result = Some(result);
+        self.result = Some(result.map(PoolOutcome::Int));
+    }
+
+    /// A directory listing job's result; the delivery then goes out as it is dropped.
+    fn deliver_dir_list(mut self, result: io::Result<Vec<DirEntry>>) {
+        self.result = Some(result.map(PoolOutcome::DirList));
     }
 }
 
@@ -1468,7 +1505,7 @@ impl Engine {
                 // Pieces of at most the write piece: a write that extends a file is synchronous on
                 // NTFS (the call returns when the data is written), so its size is the worker's
                 // wait.
-                let rest = &op.buf.bytes()[moved..op.buf.filled()];
+                let rest = &op.buf.write_bytes()[moved..];
                 let len = self.piece(rest.len().min(self.write_piece));
                 let buf = rest.as_ptr();
                 if let Route::Ring(ring) = &op.route {
@@ -1487,7 +1524,7 @@ impl Engine {
             }
             Kind::Send { sock, piece } => {
                 let sock = *sock;
-                let bytes = &op.buf.bytes()[moved..op.buf.filled()];
+                let bytes = &op.buf.write_bytes()[moved..];
                 let len = self.piece(bytes.len().min(*piece));
                 let buf = bytes.as_ptr();
                 reset(ov, 0);
@@ -1503,7 +1540,7 @@ impl Engine {
             }
             Kind::SendTo { sock } => {
                 let sock = *sock;
-                let bytes = &op.buf.bytes()[..op.buf.filled()];
+                let bytes = op.buf.write_bytes();
                 let len = self.piece(bytes.len());
                 let buf = bytes.as_ptr();
                 let to: *const SockAddr = op.addr.as_deref().expect("a datagram's address");
@@ -1561,6 +1598,62 @@ impl Engine {
                     delivery.deliver(sys.rename(&from, &to).map(|()| 0));
                 }))
             }
+            Kind::SyncFile { file } => {
+                let file = *file;
+                let sys = self.sys.clone();
+                let delivery = self.delivery(held);
+                Call::Pool(Box::new(move || {
+                    delivery.deliver(sys.sync_file(file).map(|()| 0));
+                }))
+            }
+            Kind::Truncate { file, len } => {
+                let (file, len) = (*file, *len);
+                let sys = self.sys.clone();
+                let delivery = self.delivery(held);
+                Call::Pool(Box::new(move || {
+                    delivery.deliver(sys.truncate_file(file, len).map(|()| 0));
+                }))
+            }
+            Kind::Unlink { path } => {
+                let path = path.clone();
+                let sys = self.sys.clone();
+                let delivery = self.delivery(held);
+                Call::Pool(Box::new(move || {
+                    delivery.deliver(sys.unlink(&path).map(|()| 0));
+                }))
+            }
+            Kind::RenameDurable { from, to } => {
+                let (from, to) = (from.clone(), to.clone());
+                let sys = self.sys.clone();
+                let delivery = self.delivery(held);
+                Call::Pool(Box::new(move || {
+                    delivery.deliver(sys.rename_durable(&from, &to).map(|()| 0));
+                }))
+            }
+            Kind::ListDir { path } => {
+                let path = path.clone();
+                let sys = self.sys.clone();
+                let delivery = self.delivery(held);
+                Call::Pool(Box::new(move || {
+                    delivery.deliver_dir_list(sys.list_dir(&path));
+                }))
+            }
+            Kind::CreateDir { path } => {
+                let path = path.clone();
+                let sys = self.sys.clone();
+                let delivery = self.delivery(held);
+                Call::Pool(Box::new(move || {
+                    delivery.deliver(sys.create_dir(&path).map(|()| 0));
+                }))
+            }
+            Kind::CreateDirAll { path } => {
+                let path = path.clone();
+                let sys = self.sys.clone();
+                let delivery = self.delivery(held);
+                Call::Pool(Box::new(move || {
+                    delivery.deliver(sys.create_dir_all(&path).map(|()| 0));
+                }))
+            }
         }
     }
 
@@ -1593,7 +1686,7 @@ impl Engine {
         );
         let total = match op.kind {
             Kind::Read { .. } => op.buf.len(),
-            _ => op.buf.filled(),
+            _ => op.buf.write_len(),
         };
         // A read at the end of the data is a read of no bytes.
         let result = match (&op.kind, result) {
@@ -1631,7 +1724,7 @@ impl Engine {
                 }
             }
             (Kind::Write { .. }, Ok(0)) => Err(io::Error::from(io::ErrorKind::WriteZero)),
-            (Kind::Send { .. }, Ok(0)) if op.buf.filled() > 0 => {
+            (Kind::Send { .. }, Ok(0)) if op.buf.write_len() > 0 => {
                 Err(io::Error::from(io::ErrorKind::WriteZero))
             }
             (_, other) => other,
@@ -1901,9 +1994,16 @@ fn reset(ov: *mut Overlapped, offset: u64) {
 /// The continuation's frame for an ended operation.
 fn conclude(op: Op, result: io::Result<usize>) -> FrameBox {
     let Op {
-        kind, buf, then, ..
+        kind,
+        mut buf,
+        moved,
+        then,
+        ..
     } = op;
     let fills = matches!(kind, Kind::Read { .. } | Kind::Recv { .. });
+    if matches!(kind, Kind::Write { .. }) {
+        buf.set_owned_filled(moved);
+    }
     conclude_io(buf, then, fills, result)
 }
 
@@ -2009,7 +2109,57 @@ impl EngineTrait for Engine {
             Request::Rename { from, to } => {
                 Self::op(Kind::Rename { from, to }, Route::Pool, buf, then)
             }
+            Request::RenameDurable { from, to } => {
+                Self::op(Kind::RenameDurable { from, to }, Route::Pool, buf, then)
+            }
             Request::FileLen { file } => Self::op(Kind::FileLen { file }, Route::Pool, buf, then),
+            Request::SyncData { file } | Request::SyncAll { file } => {
+                Self::op(Kind::SyncFile { file }, Route::Pool, buf, then)
+            }
+            Request::Truncate { file, len } => {
+                let Ok(len) = i64::try_from(len) else {
+                    return Err(SubmitRefused {
+                        error: io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "truncate length {len} exceeds maximum supported file length ({})",
+                                i64::MAX
+                            ),
+                        ),
+                        buf,
+                        then,
+                    });
+                };
+                Self::op(Kind::Truncate { file, len }, Route::Pool, buf, then)
+            }
+            Request::Unlink { path } => {
+                if path_has_nul(&path) {
+                    return Err(SubmitRefused {
+                        error: invalid("a path with a NUL byte"),
+                        buf,
+                        then,
+                    });
+                }
+                Self::op(Kind::Unlink { path }, Route::Pool, buf, then)
+            }
+            Request::ListDir { path } => {
+                if let Err(error) = check_path(&path) {
+                    return Err(SubmitRefused { error, buf, then });
+                }
+                Self::op(Kind::ListDir { path }, Route::Pool, buf, then)
+            }
+            Request::CreateDir { path } => {
+                if let Err(error) = check_path(&path) {
+                    return Err(SubmitRefused { error, buf, then });
+                }
+                Self::op(Kind::CreateDir { path }, Route::Pool, buf, then)
+            }
+            Request::CreateDirAll { path } => {
+                if let Err(error) = check_path(&path) {
+                    return Err(SubmitRefused { error, buf, then });
+                }
+                Self::op(Kind::CreateDirAll { path }, Route::Pool, buf, then)
+            }
             #[cfg(any(target_os = "linux", target_os = "android"))]
             Request::OpenAt { .. } => {
                 return Err(SubmitRefused {
@@ -2056,7 +2206,7 @@ impl EngineTrait for Engine {
         if !self.poll_failed(poller, room, offer) {
             return;
         }
-        // What open, rename and file length jobs left.
+        // What open, rename, file length, and directory jobs left.
         while room() {
             let Some(done) = poller.pool_done.poll() else {
                 break;
@@ -2065,7 +2215,18 @@ impl EngineTrait for Engine {
                 self.stray();
                 continue;
             };
-            if let Some(frame) = self.advance(poller, held, done.result, 0)
+            let frame = match done.result {
+                Ok(PoolOutcome::Int(n)) => self.advance(poller, held, Ok(n), 0),
+                Err(error) => self.advance(poller, held, Err(error), 0),
+                Ok(PoolOutcome::DirList(entries)) => {
+                    // SAFETY: the slot is `Busy`: this thread has the record.
+                    let rec = unsafe { &mut *held.rec.as_ptr() };
+                    let op = rec.op.take().expect("an operation in flight");
+                    self.release(poller, held, op.deadline);
+                    Some(conclude_dir_list(op.then, Ok(entries)))
+                }
+            };
+            if let Some(frame) = frame
                 && !offer(frame)
             {
                 return;

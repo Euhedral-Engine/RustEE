@@ -19,7 +19,7 @@ from there. Like the rest of the control plane it owns no thread and nothing in 
 | Item | What it is |
 |---|---|
 | [`AsyncIo`](src/lib.rs) | A `LatticeSource` of continuations behind file and socket operations, with `AsyncIoOptions` and `IoBackend`. |
-| `IoBuf`, `IoDone`, `IoThen`, `IoMemory`, `IoDoneOwned`, `Refused`, `OpenSpec` (`Create`) | The buffer, the result, the continuation, the refusal error (handing the continuation and buffer back), and the owned-memory contract of an operation. |
+| `IoBuf`, `IoDone`, `IoThen`, `IoMemory`, `IoDoneOwned`, `Refused`, `OpenSpec` (`Create`), `DirEntry`, `DirEntryKind` | The buffer, the result, the continuation, the refusal error (handing the continuation and buffer back), the owned-memory contract, and directory entry types. |
 | `RawFile`, `RawSock`, `OwnedFile`, `OwnedSock` | The handle aliases of the platform. |
 | `Continuation` | What turns a completed operation's result into the next frame. |
 | [`uring`](src/uring.rs) | The io_uring engine, on Linux and Android. |
@@ -32,8 +32,9 @@ channels, `Condvar`, blocking `std::fs` or `std::net` calls.
 
 ## `AsyncIo`
 
-`AsyncIo` does file and socket I/O that holds no worker: `read`, `write`, `send`, `recv`, `accept`,
-`open_path` (and `open_file` with raw flags on Linux), `rename`, `file_len`, `send_to` and `connect` each
+`AsyncIo` does file, directory and socket I/O that holds no worker: `read`, `read_into`, `write`, `write_from`, `send`, `recv`, `accept`,
+`open_path` (and `open_file` with raw flags on Linux), `rename`, `rename_durable`, `file_len`, `sync_data`, `sync_all`,
+`truncate`, `unlink`, `list`, `create_dir`, `create_dir_all`, `send_to` and `connect` each
 return at once, and the operation's `IoDone` (its buffer back, and the bytes moved or the error)
 reaches the `IoThen` continuation, which builds the frame the source emits. If a submission is refused
 before anything starts (invalid arguments, a completed source, too many submitting threads, or an
@@ -75,6 +76,41 @@ call does not wait on the file). `then` gets `io::Result<u64>`: the size at the 
 system's error (a bad descriptor ends with `EBADF` on Linux and Android, `ERROR_INVALID_HANDLE` (6) on Windows). The file must stay open until `then` runs. Where the length
 does not fit a `usize` (a 32-bit target) it ends with an overflow error.
 
+`sync_data(file, then)` and `sync_all(file, then)` flush an open file to storage without blocking the submitting
+worker (`IORING_OP_FSYNC` with or without `DATASYNC` on io_uring, `fdatasync(2)` / `fsync(2)` on the positional
+engine, `FlushFileBuffers` on the OS thread pool on Windows, where both flush data and metadata).
+`truncate(file, len, then)` shrinks or zero-extends an open file to `len` bytes (`IORING_OP_FTRUNCATE` on Linux
+6.9+ io_uring or a `ftruncate64(2)` fallback on older kernels and the positional engine;
+`SetFileInformationByHandle` with `FileEndOfFileInfo` on the OS thread pool on Windows, without moving the file
+pointer). Lengths above `i64::MAX` are refused at entry with `InvalidInput`, returning `then` intact in `Refused`.
+`unlink(path, then)` removes a file without removing directories (`IORING_OP_UNLINKAT` with flags 0 on io_uring,
+`unlink(2)` on the positional engine, `DeleteFileW` on the OS thread pool on Windows); paths containing an interior
+NUL byte are refused at entry. For `sync_data`, `sync_all` and `truncate`, `file` must stay open until `then` runs,
+and a bad handle ends in completion with the system error (`EBADF` on Linux and Android, `ERROR_INVALID_HANDLE` (6)
+on Windows) rather than failing at submission.
+
+`rename_durable(from, to, then)` atomically replaces `to` with `from` and flushes the destination directory
+entry to stable storage. On Linux and Android it runs a four-step state machine (`renameat(2)`, `openat(2)` on
+`to`'s parent directory with `O_RDONLY | O_DIRECTORY | O_CLOEXEC`, full `fsync(2)` on that directory descriptor,
+and `close(2)`); on Windows it calls `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH` on
+the OS thread pool. Callers that want `from`'s data durable before the replacement becomes visible must still
+sync `from` before calling `rename_durable`. Paths containing an interior NUL byte are refused at entry with
+`InvalidInput` naming the rejected path and leaving `then` intact and uncalled. Use `rename` when parent
+directory durability is not needed.
+
+`list(path, then)`, `create_dir(path, then)` and `create_dir_all(path, then)` enumerate and create directories
+asynchronously across every engine. `list` delivers `io::Result<Vec<DirEntry>>` with each entry's `OsString` name and
+`DirEntryKind` (`File`, `Dir`, `Symlink`, or `Other`), excluding `.` and `..`, in unspecified filesystem order.
+`create_dir` creates one directory (`AlreadyExists` if it exists, `NotFound` if its parent is missing); `create_dir_all`
+creates any missing parents, succeeds if `path` is already a directory or a symlink to one, and fails if an existing
+component is not a directory. Paths containing interior NUL bytes or code units are refused at entry with `InvalidInput`
+and `then` untouched; an empty path is accepted and fails in completion with `NotFound`. On Linux `uring`, `create_dir`
+uses `IORING_OP_MKDIRAT`, `create_dir_all` uses a multi-step `IORING_OP_MKDIRAT` and `IORING_OP_STATX` state machine,
+and `list` opens with `IORING_OP_OPENAT` (`O_DIRECTORY | O_CLOEXEC`), reads bounded 32 KiB `getdents64` chunks separated
+by `IORING_OP_NOP` yields (resolving `DT_UNKNOWN` via `IORING_OP_STATX` with `AT_SYMLINK_NOFOLLOW`), and closes via
+`IORING_OP_CLOSE`. On Windows, all three run on the OS thread pool (`FindFirstFileW`/`FindNextFileW`/`FindClose` and
+`CreateDirectoryW`/`CreateFileW`/`GetFileInformationByHandle`).
+
 `socket_for(addr)` makes the socket a client's `connect` needs: a new, unconnected stream socket of the address's
 family (IPv4 or IPv6), owned by the result, so that dropping it closes it. The standard library cannot make one
 (its connect blocks), and a caller should not need `unsafe` or a platform crate to get one. It is made as the engine
@@ -96,19 +132,24 @@ frame that was already reaped and not yet handed out (held or ready) finishes th
 order (panics in a finalizer or its payload drop are contained so remaining frames still finish and unwinding drops do
 not abort), while unreaped operations still in flight in the engine run no continuation.
 
-**Reads into memory you own.** `read_into(file, offset, buf, then)` reads straight into a region the
-caller owns, such as a pinned host arena, so the bytes land in place with no copy. `buf` is any
-`IoMemory`: an `unsafe` trait whose implementor promises that the region is initialized, stays put
-when the value moves (and the move claims no unique ownership of it, which excludes `Box<[u8]>`), and
-is exclusively the operation's from submission until `then` gets the value back in an
-`IoDoneOwned { buf, result, filled }` (`Vec<u8>` implements it). The result is a `read`'s: `Ok(n)` with
-`n` the region's length or less where the file ended, `UnexpectedEof` for a read that finds no bytes,
-and `filled` is the bytes that arrived (`n`; after a Windows warning status, the bytes moved anyway).
-The memory comes back whether the read succeeded or failed, and `then` always runs once submitted (on a
-refused submission, nothing starts and both `buf` and `then` come back uncalled in `Refused`). The one case where
-`buf` is `None` is a ring that broke while the kernel may still have been writing the region: the value
-is leaked (never dropped) and `result` is the ring's failure. The region is cut into pieces
-internally, each landing at its own offset. `read` stays as it was, for a `Vec`-backed `IoBuf`.
+**Reads and writes with memory you own.** `read_into(file, offset, buf, then)` reads straight into, and
+`write_from(file, offset, buf, then)` writes straight from, a region the caller owns, such as a pinned host
+arena or mapped region, so the bytes move in place with no copy. `buf` is any `IoMemory`: an `unsafe` trait
+whose implementor promises that the region is initialized, stays put when the value moves (and the move claims
+no unique ownership of it, which excludes `Box<[u8]>`), and is exclusively the operation's from submission
+until `then` gets the value back in an `IoDoneOwned { buf, result, filled }` (`Vec<u8>` implements it).
+For `read_into`, the result is a `read`'s: `Ok(n)` with `n` the region's length or less where the file ended,
+`UnexpectedEof` for a read that finds no bytes, and `filled` is the bytes that arrived (`n`; after a Windows
+warning status, the bytes moved anyway). For `write_from`, the result is a `write`'s: `Ok(n)` with `n == buf.len()`
+once every byte moved, or an error (`WriteZero` if the kernel wrote nothing), and `filled` is the total bytes
+written (`n` on success, or the bytes written before the failure on error). The memory comes back whether the
+operation succeeded or failed, and `then` always runs once submitted (on a refused submission, nothing starts
+and both `buf` and `then` come back uncalled in `Refused`; an empty region is refused). The one case where
+`buf` is `None` is a ring that broke while the kernel may still have been touching the region: the value is
+leaked (never dropped) and `result` is the ring's failure. Regions are cut into pieces internally according to
+the engine's piece settings (`read_piece` / `ReadOptions::piece` for reads; `write_piece` for writes on the
+positional engine and on Windows; io_uring does not cut writes below `MAX_PIECE`), each piece operating at its
+own offset. `read` and `write` stay as they were, for a `Vec`-backed `IoBuf`.
 
 - **Linux and Android:** io_uring (or the positional fallback, below), with one ring per submitting thread. An operation belongs to the
   thread that submitted it, and lattice workers live as long as the lattice.
@@ -117,7 +158,7 @@ internally, each landing at its own offset. `read` stays as it was, for a `Vec`-
   kernel ring for both (Windows 11 22H2 and later; not one emulated in user mode). The ring
   functions are looked up at run time, so the library still loads where they are missing. A file
   keeps its route: IoRing refuses a handle that belongs to a completion port. `AsyncIoOptions { windows_ioring: false, ..AsyncIoOptions::default() }` forces the port (`IoBackend::Iocp`; otherwise `backend()` returns `IoBackend::IoRing` when a kernel ring is active).
-  Windows has no asynchronous open, rename or file length, so those run on the OS thread pool and leave their
+  Windows has no asynchronous open, rename, durable rename, file length, flush, truncate or delete, so those run on the OS thread pool and leave their
   result in a queue the poll drains: the one place the crate uses threads it did not create. Handles must be
   opened for overlapped I/O (`open_path` does, and so do Rust's sockets) and must not skip the port
   on success; a handle that would block or never complete is refused. A handle joins the engine's
@@ -172,8 +213,8 @@ assert_eq!(io.backend(), IoBackend::Iocp);
   interest). Each visit makes at most one non-blocking `epoll_wait(2)` call with a zero timeout and examines only the
   operations whose descriptors report ready (`O(ready)` per reap; idle reaps examine zero waiting operations).
   Deadlines and open retries sit in indexed min-heaps checked in `O(1)` when nothing is due. An attempt is one piece of a read or write
-  (`pread`, `pwrite`, at most the read, write or send piece, 256 KiB by default), one non-blocking socket call, or the whole of an open, a rename or a length
-  (`fstat`). A visit makes at most `attempts_per_poll` attempts (64 by default), and every attempt counts against that. An operation that is the only
+  (`pread`, `pwrite`, at most the read, write or send piece, 256 KiB by default), one non-blocking socket call, or the whole of an open, a rename, a length
+  (`fstat`), a sync (`fdatasync`/`fsync`), a truncate (`ftruncate64`) or an unlink (`unlink`). A visit makes at most `attempts_per_poll` attempts (64 by default), and every attempt counts against that. An operation that is the only
   one due in a visit (the others wait for a descriptor that is not ready, back off, or were canceled) goes on until
   the attempts are used, so a lone long read moves up to 64 pieces (16 MiB at the default size) a visit; with two or
   more due, each moves at most `pieces_per_turn` (4) pieces in a row.
@@ -189,8 +230,10 @@ assert_eq!(io.backend(), IoBackend::Iocp);
 - **What it costs.** There is no kernel queue: the calls run on the worker that reaps, one reap at a time, so a
   file operation holds a worker for the length of its piece, and path calls (`open_path`, `rename`) for as long
   as the file system takes. It is a correct fallback, not a fast one.
-- **Everything the io_uring engine offers is offered:** reads (into a `Vec` or caller memory), writes, sends,
-  receives, accept, connect, datagrams, `open_path`, `open_file`, `rename`, `file_len`, and `send_with`, `recv_with`,
+- **Everything the io_uring engine offers is offered:** reads (into a `Vec` or caller memory), writes (from a
+  `Vec` or caller memory), sends,
+  receives, accept, connect, datagrams, `open_path`, `open_file`, `rename`, `rename_durable`, `file_len`, `sync_data`, `sync_all`,
+  `truncate`, `unlink`, and `send_with`, `recv_with`,
   `accept_with`, `connect_with` with limits and `cancel`. A limit or cancel is looked at before every step, so it ends
   an operation that waits for a socket and one between two pieces. A connect makes a blocking socket non-blocking for its
   handshake and puts its flags back when it ends (also when the `AsyncIo` is dropped first). An accept on a
@@ -284,8 +327,8 @@ mise exec -- cargo test -p euhedral-io
 The Windows engine's state machines run on every platform against a simulated `Sys` (the seam over
 the Windows calls, in `src/win/sim.rs`). Its real calls (`src/win/real.rs`) compile on Windows only;
 `.github/workflows/ci.yml` runs formatting, Clippy and the tests of the whole workspace on Ubuntu and
-Windows; on its `windows-2025` runner `src/win/live.rs` exercises files, loopback sockets, open and rename,
-each twice: with IoRing and forced onto the completion port.
+Windows; on its `windows-2025` runner `src/win/live.rs` exercises files, loopback sockets, open, rename,
+sync, truncate and unlink, each twice: with IoRing and forced onto the completion port.
 
 The tests are unit tests in each module (they drive the source by hand) and `tests/io_owned.rs`.
 `AsyncIo`'s tests use a scratch directory beside the test binary, under `target/`.

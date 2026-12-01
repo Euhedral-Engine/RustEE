@@ -22,8 +22,8 @@ use super::sys::{
 use super::{Engine, Join, JoinClaim, MAX_PIECE};
 use crate::DEFAULT_PIECE;
 use crate::{
-    AsyncIoOptions, Buf, Cancelled, Create, Engine as EngineTrait, Front, IoBackend, IoBuf, IoDone,
-    IoDoneOwned, LimitPassed, OpId, OpenSpec, Region, Request, Then,
+    AsyncIoOptions, Buf, Cancelled, Create, DirEntry, DirEntryKind, Engine as EngineTrait, Front,
+    IoBackend, IoBuf, IoDone, IoDoneOwned, LimitPassed, OpId, OpenSpec, Region, Request, Then,
 };
 
 /// A completion frame: carries what the operation ended with.
@@ -48,8 +48,9 @@ fn io_then(tag: u64) -> Then {
     }))
 }
 
-/// A read into caller-owned memory: the region of `memory`, and the continuation that holds it.
-fn owned_read(mut memory: Vec<u8>, tag: u64) -> (Buf, Then) {
+/// An operation on caller-owned memory: the region of `memory`, and the continuation that holds
+/// it.
+fn owned_op(mut memory: Vec<u8>, tag: u64) -> (Buf, Then) {
     let region = Region::of(&mut memory);
     let then = Then::owned(
         memory,
@@ -158,7 +159,7 @@ impl Harness {
     }
 
     fn read_owned(&self, file: Handle, offset: u64, memory: Vec<u8>, tag: u64) -> io::Result<()> {
-        let (buf, then) = owned_read(memory, tag);
+        let (buf, then) = owned_op(memory, tag);
         self.front.pending.fetch_add(1, Ordering::AcqRel);
         let started = self.engine.submit(
             Request::Read {
@@ -183,6 +184,22 @@ impl Harness {
             filled: bytes.len(),
         };
         self.submit(Request::Write { file, offset }, buf, io_then(tag))
+    }
+
+    fn write_owned(&self, file: Handle, offset: u64, memory: Vec<u8>, tag: u64) -> io::Result<()> {
+        let (buf, then) = owned_op(memory, tag);
+        self.front.pending.fetch_add(1, Ordering::AcqRel);
+        let started = self.engine.submit(
+            Request::Write { file, offset },
+            buf,
+            then,
+            None,
+            &Cell::new(false),
+        );
+        if started.is_err() {
+            self.front.pending.fetch_sub(1, Ordering::AcqRel);
+        }
+        started.map(|_| ()).map_err(|refused| refused.error)
     }
 
     /// One poll with `stop`.
@@ -674,6 +691,254 @@ fn file_len_runs_on_the_pool_and_comes_out_of_the_poll() {
         Some(6)
     );
     assert_eq!(h.pending(), 0);
+}
+
+#[test]
+fn sync_data_and_sync_all_run_on_the_pool_and_account_pending() {
+    let h = Harness::new();
+    let file = h.sim.file(&content(64));
+
+    h.submit(Request::SyncData { file }, IoBuf::default(), raw_then(1))
+        .unwrap();
+    assert_eq!(h.pending(), 1);
+    assert!(h.one().raw.take().unwrap().is_ok());
+    assert_eq!(h.pending(), 0);
+
+    h.submit(Request::SyncAll { file }, IoBuf::default(), raw_then(2))
+        .unwrap();
+    assert_eq!(h.pending(), 1);
+    assert!(h.one().raw.take().unwrap().is_ok());
+    assert_eq!(h.pending(), 0);
+
+    let expected_entry = format!("sync_file {file}");
+    assert_eq!(
+        h.sim
+            .log()
+            .iter()
+            .filter(|entry| *entry == &expected_entry)
+            .count(),
+        2
+    );
+
+    // Invalid handles are not refused at submit; they end in completion with ERROR_INVALID_HANDLE (6).
+    for (tag, request) in [
+        (3, Request::SyncData { file: 0xdead }),
+        (4, Request::SyncAll { file: 0xdead }),
+    ] {
+        h.submit(request, IoBuf::default(), raw_then(tag)).unwrap();
+        assert_eq!(h.pending(), 1);
+        assert_eq!(
+            h.one().raw.take().unwrap().unwrap_err().raw_os_error(),
+            Some(6)
+        );
+        assert_eq!(h.pending(), 0);
+    }
+
+    // A pool that refuses the job ends the operation in completion with an error.
+    h.sim.fail_pool();
+    h.submit(Request::SyncData { file }, IoBuf::default(), raw_then(5))
+        .unwrap();
+    assert!(h.one().raw.take().unwrap().is_err());
+    assert_eq!(h.pending(), 0);
+}
+
+#[test]
+fn truncate_shrinks_grows_zeroes_and_handles_errors_on_the_pool() {
+    let h = Harness::new();
+    let file = h.sim.file(b"0123456789abcdef");
+
+    // Shrink.
+    h.submit(
+        Request::Truncate { file, len: 5 },
+        IoBuf::default(),
+        raw_then(1),
+    )
+    .unwrap();
+    assert_eq!(h.pending(), 1);
+    assert!(h.one().raw.take().unwrap().is_ok());
+    assert_eq!(h.sim.file_data(file), b"01234");
+    assert_eq!(h.pending(), 0);
+
+    // Grow: zero-extended.
+    h.submit(
+        Request::Truncate { file, len: 10 },
+        IoBuf::default(),
+        raw_then(2),
+    )
+    .unwrap();
+    assert_eq!(h.pending(), 1);
+    assert!(h.one().raw.take().unwrap().is_ok());
+    assert_eq!(h.sim.file_data(file), b"01234\0\0\0\0\0");
+    assert_eq!(h.pending(), 0);
+
+    // Truncate to zero.
+    h.submit(
+        Request::Truncate { file, len: 0 },
+        IoBuf::default(),
+        raw_then(3),
+    )
+    .unwrap();
+    assert_eq!(h.pending(), 1);
+    assert!(h.one().raw.take().unwrap().is_ok());
+    assert!(h.sim.file_data(file).is_empty());
+    assert_eq!(h.pending(), 0);
+
+    // Invalid handle completes with ERROR_INVALID_HANDLE (6), never refused at submit.
+    h.submit(
+        Request::Truncate {
+            file: 0xdead,
+            len: 0,
+        },
+        IoBuf::default(),
+        raw_then(4),
+    )
+    .unwrap();
+    assert_eq!(h.pending(), 1);
+    assert_eq!(
+        h.one().raw.take().unwrap().unwrap_err().raw_os_error(),
+        Some(6)
+    );
+    assert_eq!(h.pending(), 0);
+
+    // `len > i64::MAX as u64` is refused at submit with `then` untouched and `pending() == 0`.
+    let bad_len = i64::MAX as u64 + 1;
+    let taken = Cell::new(false);
+    let (then, dropped) = tracked_win_raw_then(5);
+    let refused = h
+        .engine
+        .submit(
+            Request::Truncate { file, len: bad_len },
+            IoBuf::default().into(),
+            then,
+            None,
+            &taken,
+        )
+        .unwrap_err();
+    assert!(!taken.get());
+    assert!(!dropped.load(Ordering::Acquire));
+    assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+    assert!(refused.error.to_string().contains(&bad_len.to_string()));
+    assert_eq!(h.pending(), 0);
+    drop(refused);
+    assert!(dropped.load(Ordering::Acquire));
+}
+
+#[test]
+fn unlink_removes_file_reports_missing_and_refuses_nul_paths() {
+    let h = Harness::new();
+    let path = Path::new("work").join("stale.bin");
+    h.sim.put_file(&path, b"old data");
+    assert!(h.sim.path_exists(&path));
+
+    h.submit(
+        Request::Unlink { path: path.clone() },
+        IoBuf::default(),
+        raw_then(1),
+    )
+    .unwrap();
+    assert_eq!(h.pending(), 1);
+    assert!(h.one().raw.take().unwrap().is_ok());
+    assert!(!h.sim.path_exists(&path));
+    assert_eq!(h.pending(), 0);
+
+    // Missing file completes with ERROR_FILE_NOT_FOUND (2), never refused at submit.
+    h.submit(
+        Request::Unlink { path: path.clone() },
+        IoBuf::default(),
+        raw_then(2),
+    )
+    .unwrap();
+    assert_eq!(h.pending(), 1);
+    assert_eq!(
+        h.one().raw.take().unwrap().unwrap_err().raw_os_error(),
+        Some(2)
+    );
+    assert_eq!(h.pending(), 0);
+
+    // Path with an interior NUL is refused at submit with `then` untouched and `pending() == 0`.
+    let taken = Cell::new(false);
+    let (then, dropped) = tracked_win_raw_then(3);
+    let refused = h
+        .engine
+        .submit(
+            Request::Unlink {
+                path: Path::new("bad\0path").to_path_buf(),
+            },
+            IoBuf::default().into(),
+            then,
+            None,
+            &taken,
+        )
+        .unwrap_err();
+    assert!(!taken.get());
+    assert!(!dropped.load(Ordering::Acquire));
+    assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(h.pending(), 0);
+    drop(refused);
+    assert!(dropped.load(Ordering::Acquire));
+}
+
+#[cfg(windows)]
+#[test]
+fn completed_simulated_async_io_refuses_sync_truncate_and_unlink() {
+    use euhedral_core::generics::LatticeSource;
+
+    let sim = Arc::new(Sim::new());
+    let file = sim.file(b"abc");
+    let options = AsyncIoOptions::default();
+    let engine = Engine::new(sim, options, MAX_PIECE).unwrap();
+    let io = crate::AsyncIo::from_engine_with(engine, &options);
+    io.complete();
+
+    let raw = file as crate::RawFile;
+    let unit = |tag: u64| {
+        let dropped = Arc::new(AtomicBool::new(false));
+        struct Guard(Arc<AtomicBool>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let guard = Guard(dropped.clone());
+        let then: crate::Continuation<io::Result<()>> = Box::new(move |_| {
+            let _guard = &guard;
+            FrameBox::new(
+                FrameHeader::new(tag),
+                Done {
+                    done: None,
+                    raw: None,
+                    owned: None,
+                },
+            )
+        });
+        (then, dropped)
+    };
+
+    let (then, dropped) = unit(1);
+    let refused = io.sync_data(raw, then).unwrap_err();
+    assert!(!dropped.load(Ordering::Acquire));
+    assert!(refused.error.to_string().contains("complete"));
+    drop(refused);
+
+    let (then, dropped) = unit(2);
+    let refused = io.sync_all(raw, then).unwrap_err();
+    assert!(!dropped.load(Ordering::Acquire));
+    assert!(refused.error.to_string().contains("complete"));
+    drop(refused);
+
+    let (then, dropped) = unit(3);
+    let refused = io.truncate(raw, 1, then).unwrap_err();
+    assert!(!dropped.load(Ordering::Acquire));
+    assert!(refused.error.to_string().contains("complete"));
+    drop(refused);
+
+    let (then, dropped) = unit(4);
+    let refused = io.unlink(Path::new("x"), then).unwrap_err();
+    assert!(!dropped.load(Ordering::Acquire));
+    assert!(refused.error.to_string().contains("complete"));
+    drop(refused);
+
+    assert_eq!(io.pending(), 0);
 }
 
 #[test]
@@ -1900,6 +2165,332 @@ fn an_owned_read_whose_ring_broke_leaks_its_memory_and_its_continuation_says_so(
         "the memory the kernel may still write was not dropped"
     );
     assert_eq!(h.pending(), 0);
+}
+
+// ---- writes from caller-owned memory
+
+#[test]
+fn an_owned_write_is_cut_into_pieces_and_lands_at_its_offset() {
+    for ioring in [false, true] {
+        let options = AsyncIoOptions {
+            windows_ioring: ioring,
+            write_piece: 4096,
+            ..AsyncIoOptions::default()
+        };
+        let h = Harness::with_options(Some(full_probe()), options, MAX_PIECE);
+        let file = h.sim.file(&[0x55; 16]);
+        let data = content(3 * 4096 + 123);
+        h.write_owned(file, 16, data.clone(), 1).unwrap();
+        let done = owned(h.one());
+        assert_eq!(done.result.unwrap(), data.len());
+        assert_eq!(done.filled, data.len());
+        assert_eq!(done.buf.unwrap(), data);
+        let writes = h
+            .sim
+            .log()
+            .iter()
+            .filter(|l| l.starts_with("write"))
+            .count();
+        assert_eq!(writes, 4, "ioring = {ioring}");
+        let mut expected = vec![0x55; 16];
+        expected.extend_from_slice(&data);
+        assert_eq!(h.sim.file_data(file), expected);
+        assert_eq!(h.pending(), 0);
+    }
+}
+
+#[test]
+fn an_owned_write_short_transfer_resubmits_until_complete() {
+    for ioring in [false, true] {
+        let h = Harness::with(Some(full_probe()), ioring, MAX_PIECE);
+        h.sim.cap_transfers(1000);
+        let file = h.sim.file(&[0x77; 10]);
+        let data = content(2500);
+        h.write_owned(file, 10, data.clone(), 1).unwrap();
+        let done = owned(h.one());
+        assert_eq!(done.result.unwrap(), data.len());
+        assert_eq!(done.filled, data.len());
+        assert_eq!(done.buf.unwrap(), data);
+        let writes = h
+            .sim
+            .log()
+            .iter()
+            .filter(|l| l.starts_with("write"))
+            .count();
+        assert_eq!(writes, 3, "ioring = {ioring}");
+        let mut expected = vec![0x77; 10];
+        expected.extend_from_slice(&data);
+        assert_eq!(h.sim.file_data(file), expected);
+        assert_eq!(h.pending(), 0);
+    }
+}
+
+#[test]
+fn an_owned_write_zero_returns_memory_and_bytes_written_before_failure() {
+    for ioring in [false, true] {
+        let h = Harness::with(Some(full_probe()), ioring, MAX_PIECE);
+        h.sim.script_write_cap(100);
+        h.sim.script_write_cap(0);
+        let file = h.sim.file(&[0x33; 16]);
+        let data = content(250);
+        h.write_owned(file, 16, data.clone(), 1).unwrap();
+        let done = owned(h.one());
+        assert_eq!(
+            done.result.unwrap_err().kind(),
+            io::ErrorKind::WriteZero,
+            "ioring = {ioring}"
+        );
+        assert_eq!(
+            done.filled, 100,
+            "filled reports bytes written before WriteZero (ioring = {ioring})"
+        );
+        assert_eq!(done.buf.unwrap(), data);
+        let mut expected = vec![0x33; 16];
+        expected.extend_from_slice(&data[..100]);
+        assert_eq!(h.sim.file_data(file), expected);
+        assert_eq!(h.pending(), 0);
+    }
+}
+
+#[test]
+fn an_owned_write_failure_and_handle_refusals_preserve_memory() {
+    for ioring in [false, true] {
+        let h = Harness::with(Some(full_probe()), ioring, MAX_PIECE);
+        let file = h.sim.file(&content(64));
+        h.sim
+            .fail_next_completion(Op::Write, io::Error::from_raw_os_error(112));
+        let data = content(64);
+        h.write_owned(file, 0, data.clone(), 1).unwrap();
+        let done = owned(h.one());
+        assert_eq!(done.result.unwrap_err().raw_os_error(), Some(112));
+        assert_eq!(done.filled, 0);
+        assert_eq!(done.buf.unwrap(), data);
+        assert_eq!(h.pending(), 0);
+    }
+
+    // A handle on another port is accepted at submit and fails in completion with memory intact.
+    let h = Harness::new();
+    let other_port_file = h.sim.file(&content(64));
+    h.sim.joined_elsewhere(other_port_file);
+    let data = content(32);
+    h.write_owned(other_port_file, 0, data.clone(), 2).unwrap();
+    let done = owned(h.one());
+    assert_eq!(done.result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(done.filled, 0);
+    assert_eq!(done.buf.unwrap(), data);
+    assert_eq!(h.pending(), 0);
+
+    // A synchronous handle is refused at submit with both `buf` and `then` returned uncalled.
+    let sync_file = h.sim.synchronous_file(&content(32));
+    let called = Arc::new(AtomicBool::new(false));
+    let called_in = called.clone();
+    let mut memory = vec![0xAB; 16];
+    let region = Region::of(&mut memory);
+    let then = Then::owned(
+        memory,
+        Box::new(move |_| {
+            called_in.store(true, Ordering::Release);
+            FrameBox::new(
+                FrameHeader::new(3),
+                Done {
+                    done: None,
+                    raw: None,
+                    owned: None,
+                },
+            )
+        }),
+    );
+    let refused = h
+        .engine
+        .submit(
+            Request::Write {
+                file: sync_file,
+                offset: 0,
+            },
+            Buf::Region(region),
+            then,
+            None,
+            &Cell::new(false),
+        )
+        .unwrap_err();
+    assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+    assert!(!called.load(Ordering::Acquire));
+    assert_eq!(h.pending(), 0);
+}
+
+#[test]
+fn an_owned_write_whose_ring_broke_leaks_its_memory_and_its_continuation_says_so() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct Watched(Vec<u8>, Arc<AtomicUsize>);
+    impl Drop for Watched {
+        fn drop(&mut self) {
+            self.1.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    // 1. Ring breaks via `pop` failure (`break_ring`) while write is in flight.
+    let h = Harness::with(Some(full_probe()), true, MAX_PIECE);
+    let file = h.sim.file(&content(100));
+    h.sim.hold(true);
+    let drops = Arc::new(AtomicUsize::new(0));
+    let ran: Arc<Mutex<Option<(bool, bool, usize)>>> = Arc::default();
+    let mut memory = Watched(vec![0x42; 32], drops.clone());
+    let region = Region::of(&mut memory.0);
+    let ran_with = ran.clone();
+    let then = Then::owned(
+        memory,
+        Box::new(move |done| {
+            *ran_with.lock().unwrap() =
+                Some((done.result.is_err(), done.buf.is_none(), done.filled));
+            FrameBox::new(
+                FrameHeader::new(1),
+                Done {
+                    done: None,
+                    raw: None,
+                    owned: None,
+                },
+            )
+        }),
+    );
+    h.front.pending.fetch_add(1, Ordering::AcqRel);
+    h.engine
+        .submit(
+            Request::Write { file, offset: 0 },
+            Buf::Region(region),
+            then,
+            None,
+            &Cell::new(false),
+        )
+        .unwrap();
+    h.sim.fail_pops(5);
+    h.drain(1);
+    assert_eq!(
+        *ran.lock().unwrap(),
+        Some((true, true, 0)),
+        "continuation ran with ring failure and buf: None"
+    );
+    assert_eq!(
+        drops.load(Ordering::Acquire),
+        0,
+        "memory the kernel may still read was leaked"
+    );
+    assert_eq!(h.pending(), 0);
+
+    // 2. Ring breaks before issuer's `end_if_broken` recheck.
+    h.sim.fail_pops(0);
+    h.sim.hold(false);
+    h.sim.release();
+    h.read(file, 0, 10, 2).unwrap(); // makes a fresh ring
+    h.drain(1);
+    let ring = h.engine.ring().unwrap();
+    let drops2 = Arc::new(AtomicUsize::new(0));
+    let ran2: Arc<Mutex<Option<(bool, bool)>>> = Arc::default();
+    let mut memory2 = Watched(vec![0x24; 16], drops2.clone());
+    let region2 = Region::of(&mut memory2.0);
+    let ran2_with = ran2.clone();
+    let then2 = Then::owned(
+        memory2,
+        Box::new(move |done| {
+            *ran2_with.lock().unwrap() = Some((done.result.is_err(), done.buf.is_none()));
+            FrameBox::new(
+                FrameHeader::new(3),
+                Done {
+                    done: None,
+                    raw: None,
+                    owned: None,
+                },
+            )
+        }),
+    );
+    let op = Engine::op(
+        super::Kind::Write { file, offset: 0 },
+        super::Route::Ring(ring.clone()),
+        Buf::Region(region2),
+        then2,
+    );
+    let held = h.engine.begin(op, super::State::Issuing).unwrap();
+    h.front.pending.fetch_add(1, Ordering::AcqRel);
+    h.engine.set_state(held, super::State::InFlight);
+    let entry = super::Entry {
+        write: true,
+        file,
+        // SAFETY: the slot is `InFlight` with nothing else touching the record in this test.
+        buf: unsafe {
+            (*held.rec.as_ptr())
+                .op
+                .as_ref()
+                .unwrap()
+                .buf
+                .write_bytes()
+                .as_ptr() as usize
+        },
+        len: 16,
+        offset: 0,
+        user_data: super::token(held.slot, held.generation),
+    };
+    assert!(ring.incoming.offer(entry).is_ok());
+    h.engine.flush_ring(&ring);
+    ring.broken.store(true, Ordering::Release);
+    h.engine.end_if_broken(&ring, entry.user_data);
+    h.drain(1);
+    assert_eq!(*ran2.lock().unwrap(), Some((true, true)));
+    assert_eq!(drops2.load(Ordering::Acquire), 0);
+    assert_eq!(h.pending(), 0);
+}
+
+#[test]
+fn dropping_windows_engine_with_in_flight_owned_write_leaks_memory_without_calling_then() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct Watched(Vec<u8>, Arc<AtomicUsize>);
+    impl Drop for Watched {
+        fn drop(&mut self) {
+            self.1.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    for ioring in [false, true] {
+        let h = Harness::with(Some(full_probe()), ioring, MAX_PIECE);
+        let file = h.sim.file(&content(64));
+        h.sim.hold(true);
+        let drops = Arc::new(AtomicUsize::new(0));
+        let called = Arc::new(AtomicBool::new(false));
+        let called_in = called.clone();
+        let mut memory = Watched(vec![0x99; 32], drops.clone());
+        let region = Region::of(&mut memory.0);
+        let then = Then::owned(
+            memory,
+            Box::new(move |_| {
+                called_in.store(true, Ordering::Release);
+                FrameBox::new(
+                    FrameHeader::new(1),
+                    Done {
+                        done: None,
+                        raw: None,
+                        owned: None,
+                    },
+                )
+            }),
+        );
+        h.front.pending.fetch_add(1, Ordering::AcqRel);
+        h.engine
+            .submit(
+                Request::Write { file, offset: 0 },
+                Buf::Region(region),
+                then,
+                None,
+                &Cell::new(false),
+            )
+            .unwrap();
+        drop(h);
+        assert_eq!(
+            drops.load(Ordering::Acquire),
+            0,
+            "in-flight write memory must be leaked on drop (ioring = {ioring})"
+        );
+        assert!(!called.load(Ordering::Acquire));
+    }
 }
 
 // ---- time limits and cancel of socket operations
@@ -3263,4 +3854,411 @@ fn slab_full_refusal_hands_back_continuation_and_closes_accept_socket() {
     );
     drop(refused);
     assert!(dropped.load(Ordering::Acquire));
+}
+
+#[test]
+fn rename_durable_routes_through_durable_sys_path_and_accounts_pending() {
+    for h in [
+        Harness::new(),
+        Harness::with(Some(full_probe()), true, MAX_PIECE),
+    ] {
+        let dir = Path::new("scratch");
+        let a = dir.join("a.part");
+        let b = dir.join("target.bin");
+        let c = dir.join("c.part");
+        h.sim.put_file(&a, b"first");
+        h.sim.put_file(&c, b"replacement");
+
+        // Move into place when `b` does not exist.
+        h.submit(
+            Request::RenameDurable {
+                from: a.clone(),
+                to: b.clone(),
+            },
+            IoBuf::default(),
+            raw_then(1),
+        )
+        .unwrap();
+        assert_eq!(h.pending(), 1);
+        assert!(h.one().raw.take().unwrap().is_ok());
+        assert_eq!(h.pending(), 0);
+        assert!(!h.sim.path_exists(&a));
+        assert_eq!(h.sim.path_data(&b).as_deref(), Some(b"first".as_slice()));
+        assert_eq!(h.sim.durable_renames(), 1);
+        let log = h.sim.log();
+        assert!(
+            log.iter().any(|entry| entry.starts_with("rename_durable ")),
+            "expected rename_durable log entry, got {log:?}"
+        );
+        assert!(
+            !log.iter().any(|entry| entry.starts_with("rename ")),
+            "rename_durable must not call plain Sys::rename, got {log:?}"
+        );
+
+        // Atomically replace existing destination `b`.
+        h.submit(
+            Request::RenameDurable {
+                from: c.clone(),
+                to: b.clone(),
+            },
+            IoBuf::default(),
+            raw_then(2),
+        )
+        .unwrap();
+        assert_eq!(h.pending(), 1);
+        assert!(h.one().raw.take().unwrap().is_ok());
+        assert_eq!(h.pending(), 0);
+        assert!(!h.sim.path_exists(&c));
+        assert_eq!(
+            h.sim.path_data(&b).as_deref(),
+            Some(b"replacement".as_slice())
+        );
+        assert_eq!(h.sim.durable_renames(), 2);
+
+        // Missing source fails with NotFound without touching destination.
+        h.submit(
+            Request::RenameDurable {
+                from: dir.join("missing.part"),
+                to: b.clone(),
+            },
+            IoBuf::default(),
+            raw_then(3),
+        )
+        .unwrap();
+        assert_eq!(h.pending(), 1);
+        let err = h.one().raw.take().unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(h.pending(), 0);
+        assert_eq!(
+            h.sim.path_data(&b).as_deref(),
+            Some(b"replacement".as_slice())
+        );
+
+        // Pool failure ends the operation with an error and clears pending.
+        h.sim.fail_pool();
+        h.submit(
+            Request::RenameDurable {
+                from: b.clone(),
+                to: dir.join("other.bin"),
+            },
+            IoBuf::default(),
+            raw_then(4),
+        )
+        .unwrap();
+        assert_eq!(h.pending(), 1);
+        assert!(h.one().raw.take().unwrap().is_err());
+        assert_eq!(h.pending(), 0);
+    }
+}
+
+#[test]
+fn rename_durable_slab_full_refusal_hands_back_continuation_uncalled() {
+    let sim = Arc::new(Sim::new());
+    sim.set_probe(None);
+    sim.hold(true);
+    let engine =
+        Engine::with_capacity(sim.clone(), AsyncIoOptions::default(), MAX_PIECE, 1).unwrap();
+    let file = sim.file(&content(32));
+
+    // Occupy the only slab slot.
+    let taken_first = Cell::new(false);
+    engine
+        .submit(
+            Request::Read {
+                file,
+                offset: 0,
+                piece: DEFAULT_PIECE,
+            },
+            IoBuf {
+                bytes: vec![0; 16],
+                filled: 0,
+            }
+            .into(),
+            io_then(1),
+            None,
+            &taken_first,
+        )
+        .unwrap();
+    assert!(taken_first.get());
+
+    // A RenameDurable submission against a full slab is refused without calling or dropping `then`.
+    let taken = Cell::new(false);
+    let (then, dropped) = tracked_win_raw_then(2);
+    let refused = engine
+        .submit(
+            Request::RenameDurable {
+                from: Path::new("a").to_path_buf(),
+                to: Path::new("b").to_path_buf(),
+            },
+            IoBuf::default().into(),
+            then,
+            None,
+            &taken,
+        )
+        .unwrap_err();
+    assert!(!taken.get());
+    assert!(!dropped.load(Ordering::Acquire));
+    assert!(refused.error.to_string().contains("too many operations"));
+    drop(refused);
+    assert!(dropped.load(Ordering::Acquire));
+    assert_eq!(sim.durable_renames(), 0);
+}
+
+#[test]
+fn dir_ops_create_dir_ok_exists_missing_parent_and_empty_path() {
+    let h = Harness::new();
+    h.sim.put_dir(Path::new("/root"));
+
+    let run_create = |path: &Path| -> io::Result<()> {
+        let out: Arc<Mutex<Option<io::Result<()>>>> = Arc::default();
+        let store = out.clone();
+        h.submit(
+            Request::CreateDir {
+                path: path.to_owned(),
+            },
+            IoBuf::default(),
+            Then::Unit(Box::new(move |res| {
+                *store.lock().unwrap() = Some(res);
+                FrameBox::new(
+                    FrameHeader::new(1),
+                    Done {
+                        done: None,
+                        raw: None,
+                        owned: None,
+                    },
+                )
+            })),
+        )
+        .unwrap();
+        assert_eq!(h.front.pending(), 1);
+        let frames = h.pull_n(10);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(h.front.pending(), 0);
+        out.lock().unwrap().take().unwrap()
+    };
+
+    run_create(Path::new("/root/sub")).unwrap();
+    assert!(h.sim.dir_exists(Path::new("/root/sub")));
+
+    let exists = run_create(Path::new("/root/sub")).unwrap_err();
+    assert_eq!(exists.kind(), io::ErrorKind::AlreadyExists);
+
+    let missing_parent = run_create(Path::new("/root/missing/child")).unwrap_err();
+    assert_eq!(missing_parent.kind(), io::ErrorKind::NotFound);
+
+    let empty = run_create(Path::new("")).unwrap_err();
+    assert_eq!(empty.kind(), io::ErrorKind::NotFound);
+}
+
+#[test]
+fn dir_ops_create_dir_all_nested_idempotent_symlink_file_conflict_and_empty_path() {
+    let h = Harness::new();
+    h.sim.put_dir(Path::new("/root"));
+    h.sim.put_file(Path::new("/root/file.txt"), b"hello");
+    h.sim.put_dir(Path::new("/root/target_dir"));
+    h.sim
+        .put_symlink(Path::new("/root/dir_link"), Path::new("/root/target_dir"));
+
+    let run_create_all = |path: &Path| -> io::Result<()> {
+        let out: Arc<Mutex<Option<io::Result<()>>>> = Arc::default();
+        let store = out.clone();
+        h.submit(
+            Request::CreateDirAll {
+                path: path.to_owned(),
+            },
+            IoBuf::default(),
+            Then::Unit(Box::new(move |res| {
+                *store.lock().unwrap() = Some(res);
+                FrameBox::new(
+                    FrameHeader::new(1),
+                    Done {
+                        done: None,
+                        raw: None,
+                        owned: None,
+                    },
+                )
+            })),
+        )
+        .unwrap();
+        assert_eq!(h.front.pending(), 1);
+        let frames = h.pull_n(10);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(h.front.pending(), 0);
+        out.lock().unwrap().take().unwrap()
+    };
+
+    run_create_all(Path::new("/root/a/b/c")).unwrap();
+    assert!(h.sim.dir_exists(Path::new("/root/a/b/c")));
+
+    // Idempotent on existing directory and symlink to directory.
+    run_create_all(Path::new("/root/a/b/c")).unwrap();
+    run_create_all(Path::new("/root/dir_link")).unwrap();
+
+    // File conflict at target and at intermediate ancestor.
+    let target_file = run_create_all(Path::new("/root/file.txt")).unwrap_err();
+    assert_eq!(target_file.kind(), io::ErrorKind::AlreadyExists);
+
+    let mid_file = run_create_all(Path::new("/root/file.txt/sub")).unwrap_err();
+    assert_eq!(mid_file.kind(), io::ErrorKind::NotADirectory);
+
+    // Empty path fails in completion with NotFound.
+    let empty = run_create_all(Path::new("")).unwrap_err();
+    assert_eq!(empty.kind(), io::ErrorKind::NotFound);
+}
+
+#[test]
+fn dir_ops_list_empty_mixed_missing_file_and_empty_path() {
+    use std::collections::HashMap;
+    use std::ffi::OsString;
+
+    let h = Harness::new();
+    h.sim.put_dir(Path::new("/empty"));
+    h.sim.put_dir(Path::new("/mixed/sub"));
+    h.sim.put_file(Path::new("/mixed/a.txt"), b"data");
+    h.sim
+        .put_symlink(Path::new("/mixed/link"), Path::new("/mixed/a.txt"));
+
+    let run_list = |path: &Path| -> io::Result<Vec<DirEntry>> {
+        let out: Arc<Mutex<Option<io::Result<Vec<DirEntry>>>>> = Arc::default();
+        let store = out.clone();
+        h.submit(
+            Request::ListDir {
+                path: path.to_owned(),
+            },
+            IoBuf::default(),
+            Then::DirList(Box::new(move |res| {
+                *store.lock().unwrap() = Some(res);
+                FrameBox::new(
+                    FrameHeader::new(1),
+                    Done {
+                        done: None,
+                        raw: None,
+                        owned: None,
+                    },
+                )
+            })),
+        )
+        .unwrap();
+        assert_eq!(h.front.pending(), 1);
+        let frames = h.pull_n(10);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(h.front.pending(), 0);
+        out.lock().unwrap().take().unwrap()
+    };
+
+    assert!(run_list(Path::new("/empty")).unwrap().is_empty());
+
+    let by_name: HashMap<OsString, DirEntryKind> = run_list(Path::new("/mixed"))
+        .unwrap()
+        .into_iter()
+        .map(|e| (e.name, e.kind))
+        .collect();
+    assert_eq!(by_name.len(), 3);
+    assert_eq!(
+        by_name.get(&OsString::from("a.txt")),
+        Some(&DirEntryKind::File)
+    );
+    assert_eq!(
+        by_name.get(&OsString::from("sub")),
+        Some(&DirEntryKind::Dir)
+    );
+    assert_eq!(
+        by_name.get(&OsString::from("link")),
+        Some(&DirEntryKind::Symlink)
+    );
+
+    let missing = run_list(Path::new("/missing")).unwrap_err();
+    assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+
+    let not_dir = run_list(Path::new("/mixed/a.txt")).unwrap_err();
+    assert_eq!(not_dir.kind(), io::ErrorKind::NotADirectory);
+
+    let empty = run_list(Path::new("")).unwrap_err();
+    assert_eq!(empty.kind(), io::ErrorKind::NotFound);
+}
+
+#[test]
+fn dir_ops_refusals_and_pool_failure_keep_pending_exact_and_return_then_uncalled() {
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let h = Harness::new();
+    let taken = Cell::new(false);
+
+    // NUL byte in path refused at submit with continuation untouched and uncalled.
+    for (req, is_list) in [
+        (
+            Request::ListDir {
+                path: Path::new("bad\0dir").to_owned(),
+            },
+            true,
+        ),
+        (
+            Request::CreateDir {
+                path: Path::new("bad\0dir").to_owned(),
+            },
+            false,
+        ),
+        (
+            Request::CreateDirAll {
+                path: Path::new("bad\0dir").to_owned(),
+            },
+            false,
+        ),
+    ] {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let flag = DropFlag(dropped.clone());
+        let then = if is_list {
+            Then::DirList(Box::new(move |_| {
+                let _ = &flag;
+                unreachable!("refused continuation must not run")
+            }))
+        } else {
+            Then::Unit(Box::new(move |_| {
+                let _ = &flag;
+                unreachable!("refused continuation must not run")
+            }))
+        };
+        let refused = h
+            .engine
+            .submit(req, IoBuf::default().into(), then, None, &taken)
+            .unwrap_err();
+        assert!(!taken.get());
+        assert!(!dropped.load(Ordering::Acquire));
+        assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+        drop(refused);
+        assert!(dropped.load(Ordering::Acquire));
+    }
+    assert_eq!(h.front.pending(), 0);
+
+    // Pool refusal delivers error in completion for `list` and leaves pending == 0.
+    h.sim.fail_pool();
+    let out: Arc<Mutex<Option<io::Result<Vec<DirEntry>>>>> = Arc::default();
+    let store = out.clone();
+    h.submit(
+        Request::ListDir {
+            path: Path::new("/any").to_owned(),
+        },
+        IoBuf::default(),
+        Then::DirList(Box::new(move |res| {
+            *store.lock().unwrap() = Some(res);
+            FrameBox::new(
+                FrameHeader::new(1),
+                Done {
+                    done: None,
+                    raw: None,
+                    owned: None,
+                },
+            )
+        })),
+    )
+    .unwrap();
+    assert_eq!(h.front.pending(), 1);
+    assert_eq!(h.pull_n(10).len(), 1);
+    assert_eq!(h.front.pending(), 0);
+    assert!(out.lock().unwrap().take().unwrap().is_err());
 }

@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::super::OpenSpec;
+use super::super::{DirEntry, OpenSpec};
 
 /// A Windows `HANDLE` or `SOCKET`, as its value.
 pub(crate) type Handle = usize;
@@ -315,8 +315,26 @@ pub(crate) trait Sys: Send + Sync + 'static {
     fn open_file(&self, path: &Path, spec: OpenSpec) -> io::Result<Handle>;
     /// `MoveFileExW`, replacing. Blocks: the engine calls it on the pool.
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
+    /// `MoveFileExW`, replacing and flushing to disk (`MOVEFILE_REPLACE_EXISTING |
+    /// MOVEFILE_WRITE_THROUGH`). Blocks: the engine calls it on the pool.
+    fn rename_durable(&self, from: &Path, to: &Path) -> io::Result<()>;
     /// `GetFileSizeEx`. Blocks: the engine calls it on the pool.
     fn file_len(&self, file: Handle) -> io::Result<u64>;
+    /// `FlushFileBuffers` (flushes both data and metadata on Windows). Blocks: the engine calls it
+    /// on the pool.
+    fn sync_file(&self, file: Handle) -> io::Result<()>;
+    /// `SetFileInformationByHandle` with `FileEndOfFileInfo` (does not alter the file pointer).
+    /// Blocks: the engine calls it on the pool.
+    fn truncate_file(&self, file: Handle, len: i64) -> io::Result<()>;
+    /// `DeleteFileW` (removes a file, never a directory). Blocks: the engine calls it on the pool.
+    fn unlink(&self, path: &Path) -> io::Result<()>;
+    /// Lists the entries of the directory at `path` (excluding `.` and `..`). Blocks: the engine
+    /// calls it on the pool.
+    fn list_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>>;
+    /// `CreateDirectoryW`. Blocks: the engine calls it on the pool.
+    fn create_dir(&self, path: &Path) -> io::Result<()>;
+    /// Creates `path` and any missing parent directories. Blocks: the engine calls it on the pool.
+    fn create_dir_all(&self, path: &Path) -> io::Result<()>;
     /// Runs `job` once on the OS thread pool.
     fn run_on_pool(&self, job: Box<dyn FnOnce() + Send + 'static>) -> io::Result<()>;
 

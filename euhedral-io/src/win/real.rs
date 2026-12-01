@@ -8,11 +8,11 @@
 //! - **`AcceptEx` and `ConnectEx`** come from `WSAIoctl`, as Winsock extensions are meant to.
 //! - Every `unsafe` block is one call, with the reason it is sound.
 
-use std::ffi::c_void;
+use std::ffi::{OsString, c_void};
 use std::io;
 use std::mem::MaybeUninit;
-use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -23,8 +23,9 @@ use windows_sys::Wdk::Storage::FileSystem::{
     FileIoCompletionNotificationInformation, FileModeInformation, NtQueryInformationFile,
 };
 use windows_sys::Win32::Foundation::{
-    CloseHandle, FARPROC, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
-    IORING_E_SUBMISSION_QUEUE_FULL, RtlNtStatusToDosError, WAIT_TIMEOUT,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_DIRECTORY, ERROR_FILE_NOT_FOUND,
+    ERROR_NO_MORE_FILES, ERROR_PATH_NOT_FOUND, FARPROC, GENERIC_READ, GENERIC_WRITE, HANDLE,
+    INVALID_HANDLE_VALUE, IORING_E_SUBMISSION_QUEUE_FULL, RtlNtStatusToDosError, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Networking::WinSock::{
     AF_INET, AF_INET6, INVALID_SOCKET, IPPROTO_TCP, LPFN_ACCEPTEX, LPFN_CONNECTEX,
@@ -34,15 +35,19 @@ use windows_sys::Win32::Networking::WinSock::{
     WSASend, WSASendTo, WSASocketW, WSAStartup, bind, closesocket, getsockname, setsockopt,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CREATE_ALWAYS, CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_FLAGS, FILE_WRITE_FLAGS_NONE,
-    GetFileSizeEx, HIORING, IORING_BUFFER_REF, IORING_BUFFER_REF_0, IORING_CAPABILITIES,
-    IORING_CQE, IORING_CREATE_ADVISORY_FLAGS_NONE, IORING_CREATE_FLAGS,
-    IORING_CREATE_REQUIRED_FLAGS_NONE, IORING_FEATURE_UM_EMULATION, IORING_HANDLE_REF,
-    IORING_HANDLE_REF_0, IORING_OP_CODE, IORING_OP_READ, IORING_OP_WRITE, IORING_REF_RAW,
-    IORING_SQE_FLAGS, IORING_VERSION, IORING_VERSION_1, IORING_VERSION_3 as WIN_IORING_VERSION_3,
-    IOSQE_FLAGS_NONE, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_ALWAYS,
-    OPEN_EXISTING, ReadFile, WriteFile,
+    BY_HANDLE_FILE_INFORMATION, CREATE_ALWAYS, CREATE_NEW, CreateDirectoryW, CreateFileW,
+    DeleteFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_END_OF_FILE_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_FLAGS, FILE_WRITE_FLAGS_NONE, FileEndOfFileInfo,
+    FindClose, FindFirstFileW, FindNextFileW, FlushFileBuffers, GetFileAttributesW,
+    GetFileInformationByHandle, GetFileSizeEx, HIORING, INVALID_FILE_ATTRIBUTES, IORING_BUFFER_REF,
+    IORING_BUFFER_REF_0, IORING_CAPABILITIES, IORING_CQE, IORING_CREATE_ADVISORY_FLAGS_NONE,
+    IORING_CREATE_FLAGS, IORING_CREATE_REQUIRED_FLAGS_NONE, IORING_FEATURE_UM_EMULATION,
+    IORING_HANDLE_REF, IORING_HANDLE_REF_0, IORING_OP_CODE, IORING_OP_READ, IORING_OP_WRITE,
+    IORING_REF_RAW, IORING_SQE_FLAGS, IORING_VERSION, IORING_VERSION_1,
+    IORING_VERSION_3 as WIN_IORING_VERSION_3, IOSQE_FLAGS_NONE, MOVEFILE_REPLACE_EXISTING,
+    MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_ALWAYS, OPEN_EXISTING, ReadFile,
+    SetFileInformationByHandle, WIN32_FIND_DATAW, WriteFile,
 };
 use windows_sys::Win32::System::IO::{
     CancelIoEx, CreateIoCompletionPort, GetQueuedCompletionStatusEx, IO_STATUS_BLOCK, OVERLAPPED,
@@ -53,7 +58,7 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 use windows_sys::Win32::System::Threading::{PTP_CALLBACK_INSTANCE, TrySubmitThreadpoolCallback};
 
-use super::super::{Create, OpenSpec};
+use super::super::{Create, DirEntry, DirEntryKind, OpenSpec};
 use super::sys::{
     ACCEPT_BUF, BuildError, Cqe, Handle, HandleMode, Overlapped, Packet, RingProbe, SockAddr, Sys,
     hresult_error, is_nt_warning, socket_status_error, verbatim_path,
@@ -64,6 +69,63 @@ const _: () = assert!(align_of::<Overlapped>() == align_of::<OVERLAPPED>());
 
 const ERROR_IO_PENDING: i32 = 997;
 const WSAEINVAL: i32 = 10022;
+const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+
+/// Closes a `FindFirstFileW` search handle on drop.
+struct FindGuard(HANDLE);
+
+impl Drop for FindGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is a valid search handle returned by `FindFirstFileW` and closed once.
+        unsafe { FindClose(self.0) };
+    }
+}
+
+/// Closes a Win32 `HANDLE` on drop.
+struct HandleGuard(HANDLE);
+
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is a valid handle returned by `CreateFileW` and closed once.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Returns whether `path_wide` resolves to an existing directory, following reparse points so
+/// dangling directory symlinks return `false`.
+fn is_existing_dir(path_wide: &[u16]) -> bool {
+    // SAFETY: `path_wide` is a NUL-terminated wide path.
+    let attrs = unsafe { GetFileAttributesW(path_wide.as_ptr()) };
+    if attrs == INVALID_FILE_ATTRIBUTES {
+        return false;
+    }
+    if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        // Follow the reparse point (omitting `FILE_FLAG_OPEN_REPARSE_POINT`): a dangling symlink
+        // fails to open, and a symlink targeting a non-directory lacks `FILE_ATTRIBUTE_DIRECTORY`.
+        // SAFETY: `path_wide` is NUL-terminated; default security; no template file.
+        let handle = unsafe {
+            CreateFileW(
+                path_wide.as_ptr(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let guard = HandleGuard(handle);
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: `guard.0` is a live handle and `info` is valid for writing.
+        let ok = unsafe { GetFileInformationByHandle(guard.0, &raw mut info) };
+        return ok != 0 && info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+    }
+    attrs & FILE_ATTRIBUTE_DIRECTORY != 0
+}
 
 /// A `Result` from the thread's last system error, for a call that reported failure.
 fn last_error() -> io::Error {
@@ -783,6 +845,19 @@ impl Sys for RealSys {
         if ok == 0 { Err(last_error()) } else { Ok(()) }
     }
 
+    fn rename_durable(&self, from: &Path, to: &Path) -> io::Result<()> {
+        let (from, to) = (wide(from)?, wide(to)?);
+        // SAFETY: NUL-terminated wide paths.
+        let ok = unsafe {
+            MoveFileExW(
+                from.as_ptr(),
+                to.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 { Err(last_error()) } else { Ok(()) }
+    }
+
     fn file_len(&self, file: Handle) -> io::Result<u64> {
         let mut len = 0i64;
         // SAFETY: `len` is a live `i64`; the handle is the caller's open file.
@@ -794,6 +869,173 @@ impl Sys for RealSys {
         }
     }
 
+    fn sync_file(&self, file: Handle) -> io::Result<()> {
+        // SAFETY: `file` is the caller's open file handle; `FlushFileBuffers` reads no user buffer.
+        let ok = unsafe { FlushFileBuffers(file as HANDLE) };
+        if ok == 0 { Err(last_error()) } else { Ok(()) }
+    }
+
+    fn truncate_file(&self, file: Handle, len: i64) -> io::Result<()> {
+        let info = FILE_END_OF_FILE_INFO { EndOfFile: len };
+        // SAFETY: `info` is a live `FILE_END_OF_FILE_INFO` valid for its byte size; `file` is the
+        // caller's open handle. `FileEndOfFileInfo` updates only the end-of-file position and
+        // leaves the file pointer unchanged.
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                file as HANDLE,
+                FileEndOfFileInfo,
+                std::ptr::from_ref(&info).cast(),
+                size_of::<FILE_END_OF_FILE_INFO>() as u32,
+            )
+        };
+        if ok == 0 { Err(last_error()) } else { Ok(()) }
+    }
+
+    fn unlink(&self, path: &Path) -> io::Result<()> {
+        let path = wide(path)?;
+        // SAFETY: a NUL-terminated wide path.
+        let ok = unsafe { DeleteFileW(path.as_ptr()) };
+        if ok == 0 { Err(last_error()) } else { Ok(()) }
+    }
+
+    fn list_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>> {
+        if path.as_os_str().is_empty() {
+            return Err(io::Error::from_raw_os_error(ERROR_PATH_NOT_FOUND as i32));
+        }
+        let mut pattern = wide(path)?;
+        pattern.pop();
+        if !matches!(
+            pattern.last().copied(),
+            Some(c) if c == u16::from(b'\\') || c == u16::from(b'/') || c == u16::from(b':')
+        ) {
+            pattern.push(u16::from(b'\\'));
+        }
+        pattern.push(u16::from(b'*'));
+        pattern.push(0);
+
+        let mut data = WIN32_FIND_DATAW::default();
+        // SAFETY: `pattern` is NUL-terminated and `data` is valid for writing.
+        let handle = unsafe { FindFirstFileW(pattern.as_ptr(), &raw mut data) };
+        if handle == INVALID_HANDLE_VALUE {
+            let error = last_error();
+            let dir_wide = wide(path)?;
+            // SAFETY: `dir_wide` is a NUL-terminated wide path.
+            let attrs = unsafe { GetFileAttributesW(dir_wide.as_ptr()) };
+            if attrs == INVALID_FILE_ATTRIBUTES {
+                return Err(last_error());
+            }
+            if attrs & FILE_ATTRIBUTE_DIRECTORY == 0 {
+                return Err(io::Error::from_raw_os_error(ERROR_DIRECTORY as i32));
+            }
+            if matches!(
+                error.raw_os_error(),
+                Some(code)
+                    if code == ERROR_FILE_NOT_FOUND as i32
+                        || code == ERROR_NO_MORE_FILES as i32
+            ) {
+                return Ok(Vec::new());
+            }
+            return Err(error);
+        }
+
+        let guard = FindGuard(handle);
+        let mut entries = Vec::new();
+        loop {
+            let len = data
+                .cFileName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(data.cFileName.len());
+            let name_u16 = &data.cFileName[..len];
+            if name_u16 != [u16::from(b'.')].as_slice()
+                && name_u16 != [u16::from(b'.'), u16::from(b'.')].as_slice()
+            {
+                let kind = if data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                    && matches!(
+                        data.dwReserved0,
+                        IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT
+                    ) {
+                    DirEntryKind::Symlink
+                } else if data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                    DirEntryKind::Dir
+                } else {
+                    DirEntryKind::File
+                };
+                entries.push(DirEntry {
+                    name: OsString::from_wide(name_u16),
+                    kind,
+                });
+            }
+            // SAFETY: `guard.0` is a live search handle and `data` is valid for writing.
+            if unsafe { FindNextFileW(guard.0, &raw mut data) } == 0 {
+                let error = last_error();
+                if error.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
+                    break;
+                }
+                return Err(error);
+            }
+        }
+        Ok(entries)
+    }
+
+    fn create_dir(&self, path: &Path) -> io::Result<()> {
+        if path.as_os_str().is_empty() {
+            return Err(io::Error::from_raw_os_error(ERROR_PATH_NOT_FOUND as i32));
+        }
+        let path = wide(path)?;
+        // SAFETY: `path` is a NUL-terminated wide string and security attributes are null.
+        let ok = unsafe { CreateDirectoryW(path.as_ptr(), null()) };
+        if ok == 0 { Err(last_error()) } else { Ok(()) }
+    }
+
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        if path.as_os_str().is_empty() {
+            return Err(io::Error::from_raw_os_error(ERROR_PATH_NOT_FOUND as i32));
+        }
+        let _ = wide(path)?;
+        let normalized: PathBuf = path.components().collect();
+        let mut parent_pushes_left = normalized.components().count().saturating_add(16);
+        let mut stack = vec![normalized];
+        while !stack.is_empty() {
+            let current_wide = wide(&stack[stack.len() - 1])?;
+            // SAFETY: `current_wide` is a NUL-terminated wide string and security attributes are null.
+            if unsafe { CreateDirectoryW(current_wide.as_ptr(), null()) } != 0 {
+                stack.pop();
+                continue;
+            }
+            let error = last_error();
+            match error.raw_os_error() {
+                Some(code)
+                    if code == ERROR_ALREADY_EXISTS as i32
+                        || code == ERROR_ACCESS_DENIED as i32 =>
+                {
+                    if is_existing_dir(&current_wide) {
+                        stack.pop();
+                    } else {
+                        return Err(error);
+                    }
+                }
+                Some(code) if code == ERROR_PATH_NOT_FOUND as i32 => {
+                    let parent = stack.last().and_then(|current| {
+                        current
+                            .parent()
+                            .filter(|p| !p.as_os_str().is_empty() && *p != current.as_path())
+                            .map(Path::to_path_buf)
+                    });
+                    if parent_pushes_left > 0
+                        && let Some(parent) = parent
+                    {
+                        parent_pushes_left -= 1;
+                        stack.push(parent);
+                    } else {
+                        return Err(error);
+                    }
+                }
+                _ => return Err(error),
+            }
+        }
+        Ok(())
+    }
     fn run_on_pool(&self, job: Box<dyn FnOnce() + Send + 'static>) -> io::Result<()> {
         type Job = Box<dyn FnOnce() + Send + 'static>;
 

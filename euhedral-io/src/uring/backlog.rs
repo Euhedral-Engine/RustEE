@@ -179,6 +179,18 @@ impl Backlog {
         Some((idx, &self.nodes[idx].item))
     }
 
+    /// Whether `user_data` currently has an unsubmitted item waiting in `ops`.
+    pub(super) fn has_waiting(&self, user_data: u64) -> bool {
+        let slot = slot_of(user_data);
+        slot < MAX_OPS
+            && self
+                .waiting_by_slot
+                .get(slot as usize)
+                .is_some_and(|&node_idx| {
+                    node_idx != NO_NODE && self.nodes[node_idx].user_data == user_data
+                })
+    }
+
     /// Removes the front waiting operation item (`expected_idx` from [`front_op`](Self::front_op))
     /// after it has been pushed into the submission queue.
     pub(super) fn pop_front_op(&mut self, expected_idx: usize) {

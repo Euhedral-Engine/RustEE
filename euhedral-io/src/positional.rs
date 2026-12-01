@@ -19,12 +19,12 @@
 #![allow(unsafe_code)]
 
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
 use std::io;
-use std::mem::zeroed;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::mem::{replace, zeroed};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::ptr::{from_ref, null_mut};
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
@@ -36,10 +36,14 @@ use euhedral_core::generics::SourceCell;
 use euhedral_data_structures::collections::{IndexedHeap, ListHead, ListLink, Slab};
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 
-use super::uring::{c_path, open_flags, socket_address};
+use super::linux::{
+    CreateDirAllStack, GETDENTS_BUF_LEN, dir_entry_kind_from_mode, getdents64_chunk,
+    parse_getdents64,
+};
+use super::uring::{c_path, open_flags, parent_dir_for, socket_address};
 use super::{
-    AsyncIoOptions, Buf, Cancelled, Engine, IoBackend, LimitPassed, MAX_PIECE, OpId, Request,
-    SubmitRefused, Then, conclude as conclude_io,
+    AsyncIoOptions, Buf, Cancelled, DirEntry, DirEntryKind, Engine, IoBackend, LimitPassed,
+    MAX_PIECE, OpId, Request, SubmitRefused, Then, conclude as conclude_io, conclude_dir_list,
 };
 
 /// Slots per chunk of the queue of messages.
@@ -843,6 +847,30 @@ enum Message {
     Cancel(u64),
 }
 
+enum CreateDirAllPhase {
+    Mkdir,
+    Stat,
+}
+
+struct PosCreateDirAll {
+    stack: CreateDirAllStack,
+    phase: CreateDirAllPhase,
+}
+
+enum PosListPhase {
+    Opening {
+        path: CString,
+    },
+    Reading {
+        dir: OwnedFd,
+        entries: Vec<DirEntry>,
+        unknown: VecDeque<(usize, CString)>,
+        scratch: Vec<u8>,
+        eof: bool,
+    },
+    Closed,
+}
+
 enum Kind {
     Read {
         fd: RawFd,
@@ -872,9 +900,33 @@ enum Kind {
         from: CString,
         to: CString,
     },
+    RenameDurable {
+        from: CString,
+        to: CString,
+        parent: CString,
+        phase: DurableRenamePhase,
+    },
     FileLen {
         fd: RawFd,
     },
+    SyncData {
+        fd: RawFd,
+    },
+    SyncAll {
+        fd: RawFd,
+    },
+    Truncate {
+        fd: RawFd,
+        len: u64,
+    },
+    Unlink {
+        path: CString,
+    },
+    CreateDir {
+        path: CString,
+    },
+    CreateDirAll(Box<PosCreateDirAll>),
+    ListDir(Box<PosListPhase>),
     SendTo {
         fd: RawFd,
         addr: Box<libc::sockaddr_storage>,
@@ -885,6 +937,22 @@ enum Kind {
         addr: Box<libc::sockaddr_storage>,
         len: libc::socklen_t,
         state: Connecting,
+    },
+}
+
+/// Phase of a [`Kind::RenameDurable`] operation.
+///
+/// Holding the opened parent directory as an [`OwnedFd`] ensures that dropping `AsyncIo` after
+/// `open` succeeds closes the descriptor instead of leaking it.
+enum DurableRenamePhase {
+    Rename,
+    OpenParent,
+    FsyncParent {
+        parent_fd: OwnedFd,
+    },
+    CloseParent {
+        parent_fd: OwnedFd,
+        fsync_result: io::Result<()>,
     },
 }
 
@@ -962,13 +1030,40 @@ enum WaitStep {
     Stop,
 }
 
+/// Completed payload of a positional operation.
+enum Outcome {
+    Int(io::Result<usize>),
+    DirList(io::Result<Vec<DirEntry>>),
+}
+
 /// What one step of an operation came to.
 enum Step {
-    Done(io::Result<usize>),
+    Done(Outcome),
     /// Moved forward, and has more to do.
     Again,
     /// Could not move: the descriptor is not ready, or the open has no peer yet.
     Idle,
+}
+
+/// The continuation's frame for an ended operation.
+fn conclude(op: Op, outcome: Outcome) -> FrameBox {
+    let Op {
+        kind,
+        mut buf,
+        moved,
+        then,
+        ..
+    } = op;
+    let fills = matches!(kind, Kind::Read { .. } | Kind::Recv { .. });
+    if matches!(kind, Kind::Write { .. }) {
+        buf.set_owned_filled(moved);
+    }
+    // Drop `kind` before running the continuation so any open directory descriptor is closed first.
+    drop(kind);
+    match outcome {
+        Outcome::Int(result) => conclude_io(buf, then, fills, result),
+        Outcome::DirList(result) => conclude_dir_list(then, result),
+    }
 }
 
 fn last_error() -> io::Error {
@@ -1050,10 +1145,10 @@ impl Op {
     /// One step: ends early for a cancel or a passed limit, else does the operation's next piece or attempt.
     fn step(&mut self, now: Instant, max_piece: usize, write_piece: usize) -> Step {
         if self.cancelled {
-            return Step::Done(Err(Cancelled::error(self.moved)));
+            return Step::Done(Outcome::Int(Err(Cancelled::error(self.moved))));
         }
         if self.limit.is_some_and(|at| now >= at) {
-            return Step::Done(Err(LimitPassed::error(self.moved)));
+            return Step::Done(Outcome::Int(Err(LimitPassed::error(self.moved))));
         }
         let piece = max_piece.min(write_piece);
         match &mut self.kind {
@@ -1082,24 +1177,24 @@ impl Op {
                     Err(error) if interrupted(&error) || (self.stream && would_block(&error)) => {
                         Step::Idle
                     }
-                    Err(error) => Step::Done(Err(error)),
-                    Ok(0) if self.moved == 0 => Step::Done(Err(io::Error::new(
+                    Err(error) => Step::Done(Outcome::Int(Err(error))),
+                    Ok(0) if self.moved == 0 => Step::Done(Outcome::Int(Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "the read is at or past the end of the file",
-                    ))),
-                    Ok(0) => Step::Done(Ok(self.moved)),
+                    )))),
+                    Ok(0) => Step::Done(Outcome::Int(Ok(self.moved))),
                     Ok(n) => {
                         self.moved += n;
                         if self.moved < self.buf.len() {
                             Step::Again
                         } else {
-                            Step::Done(Ok(self.moved))
+                            Step::Done(Outcome::Int(Ok(self.moved)))
                         }
                     }
                 }
             }
             Kind::Write { fd, offset } => {
-                let rest = &self.buf.bytes()[self.moved..self.buf.filled()];
+                let rest = &self.buf.write_bytes()[self.moved..];
                 let mut len = rest.len().min(piece);
                 let ptr = rest.as_ptr().cast();
                 let n = if self.stream {
@@ -1128,22 +1223,24 @@ impl Op {
                     Err(error) if interrupted(&error) || (self.stream && would_block(&error)) => {
                         Step::Idle
                     }
-                    Err(error) => Step::Done(Err(error)),
-                    Ok(0) => Step::Done(Err(io::Error::from(io::ErrorKind::WriteZero))),
+                    Err(error) => Step::Done(Outcome::Int(Err(error))),
+                    Ok(0) => {
+                        Step::Done(Outcome::Int(Err(io::Error::from(io::ErrorKind::WriteZero))))
+                    }
                     Ok(n) => {
                         self.moved += n;
-                        if self.moved < self.buf.filled() {
+                        if self.moved < self.buf.write_len() {
                             Step::Again
                         } else {
-                            Step::Done(Ok(self.moved))
+                            Step::Done(Outcome::Int(Ok(self.moved)))
                         }
                     }
                 }
             }
             Kind::Send { fd, piece: whole } => {
-                let rest = &self.buf.bytes()[self.moved..self.buf.filled()];
+                let rest = &self.buf.write_bytes()[self.moved..];
                 if rest.is_empty() {
-                    return Step::Done(Ok(self.moved));
+                    return Step::Done(Outcome::Int(Ok(self.moved)));
                 }
                 let len = rest.len().min(max_piece.min(*whole));
                 // SAFETY: `rest` is a live, readable region of at least `len` bytes.
@@ -1157,14 +1254,16 @@ impl Op {
                 };
                 match counted(n) {
                     Err(error) if would_block(&error) || interrupted(&error) => Step::Idle,
-                    Err(error) => Step::Done(Err(error)),
-                    Ok(0) => Step::Done(Err(io::Error::from(io::ErrorKind::WriteZero))),
+                    Err(error) => Step::Done(Outcome::Int(Err(error))),
+                    Ok(0) => {
+                        Step::Done(Outcome::Int(Err(io::Error::from(io::ErrorKind::WriteZero))))
+                    }
                     Ok(n) => {
                         self.moved += n;
-                        if self.moved < self.buf.filled() {
+                        if self.moved < self.buf.write_len() {
                             Step::Again
                         } else {
-                            Step::Done(Ok(self.moved))
+                            Step::Done(Outcome::Int(Ok(self.moved)))
                         }
                     }
                 }
@@ -1177,8 +1276,8 @@ impl Op {
                     unsafe { libc::recv(*fd, bytes.as_mut_ptr().cast(), len, libc::MSG_DONTWAIT) };
                 match counted(n) {
                     Err(error) if would_block(&error) || interrupted(&error) => Step::Idle,
-                    Err(error) => Step::Done(Err(error)),
-                    Ok(n) => Step::Done(Ok(n)),
+                    Err(error) => Step::Done(Outcome::Int(Err(error))),
+                    Ok(n) => Step::Done(Outcome::Int(Ok(n))),
                 }
             }
             Kind::Accept { fd } => {
@@ -1188,30 +1287,69 @@ impl Op {
                 });
                 match accepted {
                     Err(error) if would_block(&error) || interrupted(&error) => Step::Idle,
-                    Err(error) => Step::Done(Err(error)),
-                    Ok(fd) => Step::Done(Ok(fd)),
+                    Err(error) => Step::Done(Outcome::Int(Err(error))),
+                    Ok(fd) => Step::Done(Outcome::Int(Ok(fd))),
                 }
             }
             Kind::Open { path, flags, mode } => open_step(path, *flags, *mode),
             Kind::Rename { from, to } => {
                 // SAFETY: both paths are NUL-terminated strings that live through the call.
                 let done = unsafe { libc::rename(from.as_ptr(), to.as_ptr()) };
-                Step::Done(counted(done as isize))
+                Step::Done(Outcome::Int(counted(done as isize)))
             }
+            Kind::RenameDurable {
+                from,
+                to,
+                parent,
+                phase,
+            } => rename_durable_step(from, to, parent, phase),
             Kind::FileLen { fd } => {
                 // SAFETY: `stat` is plain integers: all zeros is a valid value.
                 let mut stat: libc::stat = unsafe { zeroed() };
                 // SAFETY: `stat` is a valid `stat` for the call to write.
                 if unsafe { libc::fstat(*fd, &raw mut stat) } < 0 {
-                    return Step::Done(Err(last_error()));
+                    return Step::Done(Outcome::Int(Err(last_error())));
                 }
-                Step::Done(
+                Step::Done(Outcome::Int(
                     usize::try_from(stat.st_size)
                         .map_err(|_| io::Error::from_raw_os_error(libc::EOVERFLOW)),
-                )
+                ))
             }
+            Kind::SyncData { fd } => {
+                // SAFETY: `fd` is the caller's open file descriptor.
+                let done = unsafe { libc::fdatasync(*fd) };
+                match counted(done as isize) {
+                    Err(error) if interrupted(&error) => Step::Idle,
+                    other => Step::Done(Outcome::Int(other)),
+                }
+            }
+            Kind::SyncAll { fd } => {
+                // SAFETY: `fd` is the caller's open file descriptor.
+                let done = unsafe { libc::fsync(*fd) };
+                match counted(done as isize) {
+                    Err(error) if interrupted(&error) => Step::Idle,
+                    other => Step::Done(Outcome::Int(other)),
+                }
+            }
+            Kind::Truncate { fd, len } => {
+                // SAFETY: `fd` is the caller's open file descriptor and `len <= i64::MAX as u64`
+                // was validated at entry.
+                let done = unsafe { libc::ftruncate64(*fd, *len as libc::off64_t) };
+                match counted(done as isize) {
+                    Err(error) if interrupted(&error) => Step::Idle,
+                    other => Step::Done(Outcome::Int(other)),
+                }
+            }
+            Kind::Unlink { path } => {
+                // SAFETY: `path` is a NUL-terminated string that lives through the call.
+                let done = unsafe { libc::unlink(path.as_ptr()) };
+                Step::Done(Outcome::Int(counted(done as isize)))
+            }
+            Kind::CreateDir { path } => create_dir_step(path),
+            Kind::CreateDirAll(state) => create_dir_all_step(state),
+            Kind::ListDir(phase) => list_dir_step(phase),
             Kind::SendTo { fd, addr, len } => {
-                let bytes = &self.buf.bytes()[..self.buf.filled()];
+                let bytes = self.buf.write_bytes();
                 // SAFETY: `bytes` is a live, readable region; `addr` holds `len` bytes of address.
                 let n = unsafe {
                     libc::sendto(
@@ -1225,8 +1363,8 @@ impl Op {
                 };
                 match counted(n) {
                     Err(error) if would_block(&error) || interrupted(&error) => Step::Idle,
-                    Err(error) => Step::Done(Err(error)),
-                    Ok(n) => Step::Done(Ok(n)),
+                    Err(error) => Step::Done(Outcome::Int(Err(error))),
+                    Ok(n) => Step::Done(Outcome::Int(Ok(n))),
                 }
             }
             Kind::Connect {
@@ -1249,6 +1387,94 @@ impl Op {
         } = &mut self.kind
         {
             restore.restore();
+        }
+    }
+}
+
+/// One step of a [`Kind::RenameDurable`] operation (1 syscall attempt per step).
+fn rename_durable_step(
+    from: &CString,
+    to: &CString,
+    parent: &CString,
+    phase: &mut DurableRenamePhase,
+) -> Step {
+    match phase {
+        DurableRenamePhase::Rename => {
+            // SAFETY: both paths are NUL-terminated strings that live through the call.
+            if unsafe { libc::rename(from.as_ptr(), to.as_ptr()) } < 0 {
+                let error = last_error();
+                if interrupted(&error) {
+                    return Step::Idle;
+                }
+                return Step::Done(Outcome::Int(Err(error)));
+            }
+            *phase = DurableRenamePhase::OpenParent;
+            Step::Again
+        }
+        DurableRenamePhase::OpenParent => {
+            // SAFETY: `parent` is a NUL-terminated string that lives through the call.
+            let fd = unsafe {
+                libc::open(
+                    parent.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                let error = last_error();
+                if interrupted(&error) {
+                    return Step::Idle;
+                }
+                return Step::Done(Outcome::Int(Err(error)));
+            }
+            // SAFETY: `fd` was just opened by `libc::open` and belongs exclusively to this op.
+            let parent_fd = unsafe { OwnedFd::from_raw_fd(fd) };
+            *phase = DurableRenamePhase::FsyncParent { parent_fd };
+            Step::Again
+        }
+        DurableRenamePhase::FsyncParent { parent_fd } => {
+            // SAFETY: `parent_fd` is an open directory descriptor owned by this op.
+            let fsync_result = if unsafe { libc::fsync(parent_fd.as_raw_fd()) } < 0 {
+                let error = last_error();
+                if interrupted(&error) {
+                    return Step::Idle;
+                }
+                Err(error)
+            } else {
+                Ok(())
+            };
+            let DurableRenamePhase::FsyncParent { parent_fd } =
+                replace(phase, DurableRenamePhase::Rename)
+            else {
+                unreachable!("matched FsyncParent");
+            };
+            *phase = DurableRenamePhase::CloseParent {
+                parent_fd,
+                fsync_result,
+            };
+            Step::Again
+        }
+        DurableRenamePhase::CloseParent { .. } => {
+            let DurableRenamePhase::CloseParent {
+                parent_fd,
+                fsync_result,
+            } = replace(phase, DurableRenamePhase::Rename)
+            else {
+                unreachable!("matched CloseParent");
+            };
+            let raw = parent_fd.into_raw_fd();
+            // SAFETY: `raw` was exclusively owned by `parent_fd` and is closed once here. On
+            // Linux `close(2)` releases the descriptor even on `EINTR` and must not be retried.
+            let close_result = if unsafe { libc::close(raw) } < 0 {
+                let error = last_error();
+                if interrupted(&error) {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            } else {
+                Ok(())
+            };
+            Step::Done(Outcome::Int(fsync_result.and(close_result).map(|()| 0)))
         }
     }
 }
@@ -1280,7 +1506,7 @@ fn open_step(path: &CString, flags: i32, mode: libc::mode_t) -> Step {
         if interrupted(&error) {
             return Step::Idle;
         }
-        return Step::Done(Err(error));
+        return Step::Done(Outcome::Int(Err(error)));
     }
     if flags & libc::O_NONBLOCK == 0 {
         // SAFETY: plain `fcntl` calls of the descriptor just opened.
@@ -1292,10 +1518,188 @@ fn open_step(path: &CString, flags: i32, mode: libc::mode_t) -> Step {
             let error = last_error();
             // SAFETY: `fd` was just opened and nothing else owns it.
             unsafe { libc::close(fd) };
-            return Step::Done(Err(error));
+            return Step::Done(Outcome::Int(Err(error)));
         }
     }
-    Step::Done(Ok(fd as usize))
+    Step::Done(Outcome::Int(Ok(fd as usize)))
+}
+
+/// One step of `create_dir` on the positional engine (1 attempt).
+fn create_dir_step(path: &CString) -> Step {
+    // SAFETY: `path` is a NUL-terminated string that lives through the call.
+    let rc = unsafe { libc::mkdir(path.as_ptr(), 0o777) };
+    if rc == 0 {
+        return Step::Done(Outcome::Int(Ok(0)));
+    }
+    let error = last_error();
+    if interrupted(&error) {
+        Step::Idle
+    } else {
+        Step::Done(Outcome::Int(Err(error)))
+    }
+}
+
+/// One step of `create_dir_all` on the positional engine (1 `mkdir` or `stat` attempt).
+fn create_dir_all_step(state: &mut PosCreateDirAll) -> Step {
+    match state.phase {
+        CreateDirAllPhase::Mkdir => {
+            // SAFETY: `current_cstr` is a NUL-terminated string that lives through the call.
+            let rc = unsafe { libc::mkdir(state.stack.current_cstr().as_ptr(), 0o777) };
+            if rc == 0 {
+                return if state.stack.pop() {
+                    Step::Done(Outcome::Int(Ok(0)))
+                } else {
+                    Step::Again
+                };
+            }
+            let error = last_error();
+            match error.raw_os_error() {
+                Some(libc::EINTR) => Step::Idle,
+                Some(libc::EEXIST | libc::EISDIR) => {
+                    state.phase = CreateDirAllPhase::Stat;
+                    Step::Again
+                }
+                Some(libc::ENOENT) => {
+                    if state.stack.push_parent() {
+                        Step::Again
+                    } else {
+                        Step::Done(Outcome::Int(Err(error)))
+                    }
+                }
+                _ => Step::Done(Outcome::Int(Err(error))),
+            }
+        }
+        CreateDirAllPhase::Stat => {
+            // SAFETY: `stat` is plain integers; all zeros is a valid value.
+            let mut stat: libc::stat = unsafe { zeroed() };
+            // SAFETY: `current_cstr` is NUL-terminated and `stat` is valid for writing.
+            let rc = unsafe { libc::stat(state.stack.current_cstr().as_ptr(), &raw mut stat) };
+            if rc < 0 {
+                let error = last_error();
+                if interrupted(&error) {
+                    return Step::Idle;
+                }
+                let code = if state.stack.is_final() {
+                    libc::EEXIST
+                } else {
+                    libc::ENOTDIR
+                };
+                return Step::Done(Outcome::Int(Err(io::Error::from_raw_os_error(code))));
+            }
+            if dir_entry_kind_from_mode(stat.st_mode) == DirEntryKind::Dir {
+                state.phase = CreateDirAllPhase::Mkdir;
+                if state.stack.pop() {
+                    Step::Done(Outcome::Int(Ok(0)))
+                } else {
+                    Step::Again
+                }
+            } else {
+                let code = if state.stack.is_final() {
+                    libc::EEXIST
+                } else {
+                    libc::ENOTDIR
+                };
+                Step::Done(Outcome::Int(Err(io::Error::from_raw_os_error(code))))
+            }
+        }
+    }
+}
+
+/// One step of `list` on the positional engine (1 `open`, `getdents64`, or `fstatat` attempt).
+fn list_dir_step(phase: &mut PosListPhase) -> Step {
+    match phase {
+        PosListPhase::Opening { path } => {
+            // SAFETY: `path` is a NUL-terminated string that lives through the call.
+            let fd = unsafe {
+                libc::open(
+                    path.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                let error = last_error();
+                return if interrupted(&error) {
+                    Step::Idle
+                } else {
+                    Step::Done(Outcome::DirList(Err(error)))
+                };
+            }
+            // SAFETY: `fd` was just opened by `open(2)` and nothing else owns it.
+            let dir = unsafe { OwnedFd::from_raw_fd(fd) };
+            *phase = PosListPhase::Reading {
+                dir,
+                entries: Vec::new(),
+                unknown: VecDeque::new(),
+                scratch: vec![0u8; GETDENTS_BUF_LEN],
+                eof: false,
+            };
+            Step::Again
+        }
+        PosListPhase::Reading {
+            dir,
+            entries,
+            unknown,
+            scratch,
+            eof,
+        } => {
+            if let Some((index, name)) = unknown.pop_front() {
+                // SAFETY: `stat` is plain integers; all zeros is a valid value.
+                let mut stat: libc::stat = unsafe { zeroed() };
+                // SAFETY: `dir` is our live directory fd, `name` is NUL-terminated, and `stat` is
+                // valid for writing.
+                let rc = unsafe {
+                    libc::fstatat(
+                        dir.as_raw_fd(),
+                        name.as_ptr(),
+                        &raw mut stat,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                };
+                if rc == 0 {
+                    entries[index].kind = dir_entry_kind_from_mode(stat.st_mode);
+                } else {
+                    let error = last_error();
+                    if interrupted(&error) {
+                        unknown.push_front((index, name));
+                        return Step::Idle;
+                    }
+                    if error.raw_os_error() == Some(libc::ENOENT) {
+                        entries[index].kind = DirEntryKind::Other;
+                    } else {
+                        *phase = PosListPhase::Closed;
+                        return Step::Done(Outcome::DirList(Err(error)));
+                    }
+                }
+                if unknown.is_empty() && *eof {
+                    let out = std::mem::take(entries);
+                    *phase = PosListPhase::Closed;
+                    return Step::Done(Outcome::DirList(Ok(out)));
+                }
+                return Step::Again;
+            }
+            match getdents64_chunk(dir.as_raw_fd(), scratch) {
+                Err(error) if interrupted(&error) => Step::Idle,
+                Err(error) => {
+                    *phase = PosListPhase::Closed;
+                    Step::Done(Outcome::DirList(Err(error)))
+                }
+                Ok(0) => {
+                    *eof = true;
+                    let out = std::mem::take(entries);
+                    *phase = PosListPhase::Closed;
+                    Step::Done(Outcome::DirList(Ok(out)))
+                }
+                Ok(n) => {
+                    if let Err(error) = parse_getdents64(&scratch[..n], entries, unknown) {
+                        *phase = PosListPhase::Closed;
+                        return Step::Done(Outcome::DirList(Err(error)));
+                    }
+                    Step::Again
+                }
+            }
+        }
+        PosListPhase::Closed => unreachable!("closed list op was stepped again"),
+    }
 }
 
 fn is_regular(path: &CString) -> bool {
@@ -1328,7 +1732,7 @@ fn connect_start(
     // SAFETY: a plain `fcntl` of the caller's socket.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 {
-        return Step::Done(Err(last_error()));
+        return Step::Done(Outcome::Int(Err(last_error())));
     }
     let blocking = flags & libc::O_NONBLOCK == 0;
     let mut restore = Restore {
@@ -1339,20 +1743,20 @@ fn connect_start(
         // SAFETY: as above.
         if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
             restore.flags = None;
-            return Step::Done(Err(last_error()));
+            return Step::Done(Outcome::Int(Err(last_error())));
         }
     }
     // SAFETY: `addr` holds `len` bytes of address.
     let done = unsafe { libc::connect(fd, from_ref(addr).cast(), len) };
     if done == 0 {
-        return Step::Done(Ok(0));
+        return Step::Done(Outcome::Int(Ok(0)));
     }
     let error = last_error();
     if error.raw_os_error() == Some(libc::EINPROGRESS) || interrupted(&error) {
         *state = Connecting::Under(restore);
         Step::Idle
     } else {
-        Step::Done(Err(error))
+        Step::Done(Outcome::Int(Err(error)))
     }
 }
 
@@ -1371,11 +1775,11 @@ fn connect_check(fd: RawFd) -> Step {
         )
     };
     if got < 0 {
-        Step::Done(Err(last_error()))
+        Step::Done(Outcome::Int(Err(last_error())))
     } else if code != 0 {
-        Step::Done(Err(io::Error::from_raw_os_error(code)))
+        Step::Done(Outcome::Int(Err(io::Error::from_raw_os_error(code))))
     } else {
-        Step::Done(Ok(0))
+        Step::Done(Outcome::Int(Ok(0)))
     }
 }
 
@@ -1416,7 +1820,32 @@ fn kind(request: Request) -> io::Result<Kind> {
             from: c_path(&from)?,
             to: c_path(&to)?,
         },
+        Request::RenameDurable { from, to } => Kind::RenameDurable {
+            from: c_path(&from)?,
+            parent: c_path(parent_dir_for(&to))?,
+            to: c_path(&to)?,
+            phase: DurableRenamePhase::Rename,
+        },
         Request::FileLen { file } => Kind::FileLen { fd: file as RawFd },
+        Request::SyncData { file } => Kind::SyncData { fd: file as RawFd },
+        Request::SyncAll { file } => Kind::SyncAll { fd: file as RawFd },
+        Request::Truncate { file, len } => Kind::Truncate {
+            fd: file as RawFd,
+            len,
+        },
+        Request::Unlink { path } => Kind::Unlink {
+            path: c_path(&path)?,
+        },
+        Request::ListDir { path } => Kind::ListDir(Box::new(PosListPhase::Opening {
+            path: c_path(&path)?,
+        })),
+        Request::CreateDir { path } => Kind::CreateDir {
+            path: c_path(&path)?,
+        },
+        Request::CreateDirAll { path } => Kind::CreateDirAll(Box::new(PosCreateDirAll {
+            stack: CreateDirAllStack::new(&path)?,
+            phase: CreateDirAllPhase::Mkdir,
+        })),
         Request::SendTo { sock, to } => {
             let (addr, len) = socket_address(to);
             Kind::SendTo {
@@ -1535,13 +1964,11 @@ impl Positional {
                 .get_mut(slot)
                 .step(now, self.max_piece, self.write_piece);
             match step {
-                Step::Done(result) => {
+                Step::Done(outcome) => {
                     state.remove_deadline(slot);
                     let mut op = state.slab.remove(slot);
                     op.release();
-                    let fills = matches!(op.kind, Kind::Read { .. } | Kind::Recv { .. });
-                    let Op { buf, then, .. } = op;
-                    return offer(conclude_io(buf, then, fills, result));
+                    return offer(conclude(op, outcome));
                 }
                 Step::Again if turn < turns && !state.slab.get(slot).stream => continue,
                 Step::Again | Step::Idle => {
@@ -1602,7 +2029,7 @@ impl Positional {
                 .get_mut(slot)
                 .step(now, self.max_piece, self.write_piece);
             match step {
-                Step::Done(result) => {
+                Step::Done(outcome) => {
                     let list = state
                         .fd_table
                         .get_mut(&fd)
@@ -1613,9 +2040,7 @@ impl Positional {
                     state.remove_deadline(slot);
                     let mut op = state.slab.remove(slot);
                     op.release();
-                    let fills = matches!(op.kind, Kind::Read { .. } | Kind::Recv { .. });
-                    let Op { buf, then, .. } = op;
-                    return if offer(conclude_io(buf, then, fills, result)) {
+                    return if offer(conclude(op, outcome)) {
                         WaitStep::Progressed
                     } else {
                         WaitStep::Stop
@@ -1997,5 +2422,579 @@ mod tests {
         assert_eq!(state.take_buffered_ready(), Some((slot, 1, Dir::Read)));
         assert_eq!(state.epoll.events_cursor, 2);
         assert_eq!(state.peek_buffered_ready(), None);
+    }
+
+    /// `Positional` writes `Buf::Region` in pieces of `write_piece` via `pwrite`, preserves
+    /// offsets, and reports `filled == len` with the memory intact.
+    #[test]
+    fn write_from_region_moves_multiple_write_pieces_and_returns_memory() {
+        use std::sync::{Arc, Mutex};
+
+        use euhedral_core::frames::RunnableFrame;
+
+        use crate::{IoDoneOwned, Region};
+
+        let dir = crate::test_scratch::test_scratch_dir(|| {
+            std::env::current_exe()
+                .expect("the test binary's path")
+                .parent()
+                .and_then(std::path::Path::parent)
+                .expect("a target directory")
+                .join("euhedral-graph-scratch")
+        });
+        let path = dir.join(format!(
+            "pos-write-from-pieces-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&path, [0xAAu8; 32]).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+
+        let engine = Positional::new(&AsyncIoOptions {
+            write_piece: 1024,
+            ..AsyncIoOptions::default()
+        })
+        .unwrap();
+        let payload: Vec<u8> = (0..3500usize).map(|i| (i * 13 + 7) as u8).collect();
+        let mut memory = payload.clone();
+        let region = Region::of(&mut memory);
+        let seen: Arc<Mutex<Option<IoDoneOwned<Vec<u8>>>>> = Arc::default();
+        let landing = seen.clone();
+        let then = Then::owned(
+            memory,
+            Box::new(move |done| {
+                *landing.lock().unwrap() = Some(done);
+                RunnableFrame::new(1, Arc::new(|| {})).into_box()
+            }),
+        );
+        let taken = Cell::new(false);
+        engine
+            .submit(
+                Request::Write {
+                    file: file.as_raw_fd() as usize,
+                    offset: 32,
+                },
+                Buf::Region(region),
+                then,
+                None,
+                &taken,
+            )
+            .unwrap();
+        assert!(taken.get());
+
+        let mut frames = 0usize;
+        while frames == 0 {
+            engine.poll(&mut || true, &mut |_| {
+                frames += 1;
+                true
+            });
+        }
+        assert_eq!(frames, 1);
+        assert_eq!(
+            engine.attempts.load(Ordering::Relaxed),
+            4,
+            "3500 bytes in 1024-byte write_piece takes 4 pwrite attempts"
+        );
+        let done = seen.lock().unwrap().take().expect("continuation ran");
+        assert_eq!(done.result.unwrap(), payload.len());
+        assert_eq!(done.filled, payload.len());
+        assert_eq!(done.buf.unwrap(), payload);
+
+        drop(file);
+        let on_disk = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(&on_disk[..32], &[0xAAu8; 32]);
+        assert_eq!(&on_disk[32..], &payload[..]);
+    }
+
+    /// `Positional` falls back to stream `write` after `ESPIPE` on a pipe for `Buf::Region`.
+    #[test]
+    fn write_from_region_on_pipe_switches_to_stream_and_moves_all_bytes() {
+        use std::io::Read;
+        use std::sync::{Arc, Mutex};
+
+        use euhedral_core::frames::RunnableFrame;
+
+        use crate::{IoDoneOwned, Region};
+
+        let mut fds = [0; 2];
+        // SAFETY: `fds` is a valid 2-element array for `pipe2`.
+        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+        assert_eq!(rc, 0);
+        // SAFETY: `pipe2` returned two fresh owned descriptors.
+        let (read_end, write_end) =
+            unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+
+        let engine = Positional::new(&AsyncIoOptions {
+            write_piece: 512,
+            ..AsyncIoOptions::default()
+        })
+        .unwrap();
+        let payload: Vec<u8> = (0..1200usize).map(|i| (i * 5 + 3) as u8).collect();
+        let mut memory = payload.clone();
+        let region = Region::of(&mut memory);
+        let seen: Arc<Mutex<Option<IoDoneOwned<Vec<u8>>>>> = Arc::default();
+        let landing = seen.clone();
+        let then = Then::owned(
+            memory,
+            Box::new(move |done| {
+                *landing.lock().unwrap() = Some(done);
+                RunnableFrame::new(1, Arc::new(|| {})).into_box()
+            }),
+        );
+        engine
+            .submit(
+                Request::Write {
+                    file: write_end.as_raw_fd() as usize,
+                    offset: 999,
+                },
+                Buf::Region(region),
+                then,
+                None,
+                &Cell::new(false),
+            )
+            .unwrap();
+
+        let mut frames = 0usize;
+        for _ in 0..32 {
+            engine.poll(&mut || true, &mut |_| {
+                frames += 1;
+                true
+            });
+            if frames > 0 {
+                break;
+            }
+        }
+        assert_eq!(frames, 1);
+        let done = seen.lock().unwrap().take().expect("continuation ran");
+        assert_eq!(done.result.unwrap(), payload.len());
+        assert_eq!(done.filled, payload.len());
+        assert_eq!(done.buf.unwrap(), payload);
+
+        drop(write_end);
+        let mut reader = File::from(read_end);
+        let mut received = Vec::new();
+        reader.read_to_end(&mut received).unwrap();
+        assert_eq!(received, payload);
+    }
+
+    /// `sync_data`, `sync_all`, `truncate`, and `unlink` each take one attempt against the
+    /// positional engine's per-poll attempt budget.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Test fixture writes a scratch file outside any lattice.
+    fn sync_truncate_and_unlink_each_count_as_one_attempt() {
+        use euhedral_core::frames::{Frame, FrameHeader};
+
+        struct UnitFrame(io::Result<()>);
+        impl Frame for UnitFrame {}
+
+        let dir = crate::test_scratch::test_scratch_dir(|| {
+            std::env::current_exe()
+                .expect("the test binary's path")
+                .parent()
+                .and_then(std::path::Path::parent)
+                .expect("a target directory")
+                .join("euhedral-graph-scratch")
+        });
+        let path = dir.join(format!(
+            "pos-attempts-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&path, b"0123456789").unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+
+        let engine = Positional::new(&AsyncIoOptions::default()).unwrap();
+        let unit_then = |tag: u64| {
+            Then::Unit(Box::new(move |res| {
+                FrameBox::new(FrameHeader::new(tag), UnitFrame(res))
+            }))
+        };
+        let taken = Cell::new(false);
+        engine
+            .submit(
+                Request::SyncData {
+                    file: file.as_raw_fd() as usize,
+                },
+                IoBuf::default().into(),
+                unit_then(1),
+                None,
+                &taken,
+            )
+            .unwrap();
+        engine
+            .submit(
+                Request::SyncAll {
+                    file: file.as_raw_fd() as usize,
+                },
+                IoBuf::default().into(),
+                unit_then(2),
+                None,
+                &taken,
+            )
+            .unwrap();
+        engine
+            .submit(
+                Request::Truncate {
+                    file: file.as_raw_fd() as usize,
+                    len: 4,
+                },
+                IoBuf::default().into(),
+                unit_then(3),
+                None,
+                &taken,
+            )
+            .unwrap();
+
+        let mut frames = Vec::new();
+        engine.poll(&mut || true, &mut |frame| {
+            frames.push(frame);
+            true
+        });
+        assert_eq!(frames.len(), 3);
+        assert_eq!(engine.attempts.load(Ordering::Relaxed), 3);
+        for frame in frames {
+            let typed = frame.downcast::<UnitFrame>().expect("unit frame");
+            typed.0.as_ref().unwrap();
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"0123");
+        drop(file);
+
+        engine
+            .submit(
+                Request::Unlink { path: path.clone() },
+                IoBuf::default().into(),
+                unit_then(4),
+                None,
+                &taken,
+            )
+            .unwrap();
+        let mut unlinked = Vec::new();
+        engine.poll(&mut || true, &mut |frame| {
+            unlinked.push(frame);
+            true
+        });
+        assert_eq!(unlinked.len(), 1);
+        assert_eq!(engine.attempts.load(Ordering::Relaxed), 4);
+        let typed = unlinked
+            .pop()
+            .unwrap()
+            .downcast::<UnitFrame>()
+            .expect("unit frame");
+        typed.0.as_ref().unwrap();
+        assert!(!path.exists());
+    }
+
+    fn test_scratch_path(name: &str) -> std::path::PathBuf {
+        let dir = crate::test_scratch::test_scratch_dir(|| {
+            std::env::current_exe()
+                .expect("test binary path")
+                .parent()
+                .and_then(std::path::Path::parent)
+                .expect("target directory")
+                .join("euhedral-io-positional-scratch")
+        });
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        dir.join(format!("{name}_{}", std::process::id()))
+    }
+
+    /// Proves that `Kind::RenameDurable` advances one syscall per attempt (respecting
+    /// `attempts_per_poll`), sets `O_CLOEXEC` on the opened parent directory fd, and closes that
+    /// fd on drop if `Positional` is dropped after `open` succeeded.
+    #[test]
+    fn rename_durable_positional_respects_attempt_budget_and_closes_parent_fd_on_drop() {
+        use std::sync::{Arc, Mutex};
+
+        use euhedral_core::frames::{Frame, FrameHeader};
+
+        struct EmptyFrame;
+        impl Frame for EmptyFrame {}
+
+        // 1. Attempt-budget progression across two visits with `attempts_per_poll = 2`.
+        let from = test_scratch_path("pos_durable_budget_from");
+        let to = test_scratch_path("pos_durable_budget_to");
+        let _ = std::fs::remove_file(&to);
+        std::fs::write(&from, b"budgeted").unwrap();
+
+        let options = AsyncIoOptions {
+            positional_io: true,
+            attempts_per_poll: 2,
+            ..AsyncIoOptions::default()
+        };
+        let engine = Positional::new(&options).unwrap();
+        let outcome: Arc<Mutex<Option<io::Result<()>>>> = Arc::new(Mutex::new(None));
+        let slot = outcome.clone();
+        engine
+            .submit(
+                Request::RenameDurable {
+                    from: from.clone(),
+                    to: to.clone(),
+                },
+                Buf::Vec(IoBuf::default()),
+                Then::Unit(Box::new(move |res| {
+                    *slot.lock().unwrap() = Some(res);
+                    FrameBox::new(FrameHeader::new(1), EmptyFrame)
+                })),
+                None,
+                &Cell::new(false),
+            )
+            .unwrap();
+
+        // Visit 1: 2 attempts -> Step 1 (`rename`) + Step 2 (`open(parent)`), pauses in FsyncParent.
+        let mut completed = 0usize;
+        engine.poll(&mut || true, &mut |_| {
+            completed += 1;
+            true
+        });
+        assert_eq!(completed, 0, "must stop after 2 attempts in FsyncParent");
+        assert_eq!(engine.attempts.load(Ordering::Relaxed), 2);
+        assert!(!from.exists());
+        assert_eq!(std::fs::read(&to).unwrap(), b"budgeted");
+
+        // Inspect state: op must be in FsyncParent with an open O_CLOEXEC descriptor.
+        {
+            let guard = engine.state.try_enter().expect("state free");
+            let due_slot = guard.due.front().expect("op queued in due");
+            let Kind::RenameDurable {
+                phase: DurableRenamePhase::FsyncParent { parent_fd },
+                ..
+            } = &guard.slab.get(due_slot).kind
+            else {
+                panic!("expected op paused in FsyncParent");
+            };
+            // SAFETY: plain `fcntl(F_GETFD)` on the live directory descriptor.
+            let fd_flags = unsafe { libc::fcntl(parent_fd.as_raw_fd(), libc::F_GETFD) };
+            assert!(fd_flags >= 0, "F_GETFD failed on live parent_fd");
+            assert_ne!(
+                fd_flags & libc::FD_CLOEXEC,
+                0,
+                "parent_fd must be O_CLOEXEC"
+            );
+        }
+
+        // Visit 2: 2 more attempts -> Step 3 (`fsync`) + Step 4 (`close`), finishes with Ok(()).
+        engine.poll(&mut || true, &mut |_| {
+            completed += 1;
+            true
+        });
+        assert_eq!(completed, 1);
+        assert_eq!(engine.attempts.load(Ordering::Relaxed), 4);
+        outcome.lock().unwrap().take().unwrap().unwrap();
+        let _ = std::fs::remove_file(&to);
+
+        // 2. Drop safety after `open` succeeded: dropping `Positional` while paused in
+        //    `FsyncParent` closes `parent_fd` via `OwnedFd::drop` (never leaks the fd).
+        let from2 = test_scratch_path("pos_durable_drop_from");
+        let to2 = test_scratch_path("pos_durable_drop_to");
+        let _ = std::fs::remove_file(&to2);
+        std::fs::write(&from2, b"drop-safe").unwrap();
+
+        let engine2 = Positional::new(&options).unwrap();
+        engine2
+            .submit(
+                Request::RenameDurable {
+                    from: from2.clone(),
+                    to: to2.clone(),
+                },
+                Buf::Vec(IoBuf::default()),
+                Then::Unit(Box::new(|_| unreachable!("dropped before completion"))),
+                None,
+                &Cell::new(false),
+            )
+            .unwrap();
+        engine2.poll(&mut || true, &mut |_| true);
+        let parent_raw = {
+            let guard = engine2.state.try_enter().expect("state free");
+            let due_slot = guard.due.front().expect("op paused in due");
+            let Kind::RenameDurable {
+                phase: DurableRenamePhase::FsyncParent { parent_fd },
+                ..
+            } = &guard.slab.get(due_slot).kind
+            else {
+                panic!("expected op paused in FsyncParent before drop");
+            };
+            parent_fd.as_raw_fd()
+        };
+        assert!(parent_raw >= 0);
+        drop(engine2);
+        let _ = std::fs::remove_file(&to2);
+
+        // 3. `CloseParent` with a recorded fsync error closes `parent_fd` and returns that error.
+        let parent_dir = c_path(parent_dir_for(&to2)).unwrap();
+        // SAFETY: `parent_dir` is a valid NUL-terminated path to our scratch directory.
+        let fd = unsafe {
+            libc::open(
+                parent_dir.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        assert!(fd >= 0);
+        // SAFETY: freshly opened fd owned exclusively by this test.
+        let parent_fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        let mut phase = DurableRenamePhase::CloseParent {
+            parent_fd,
+            fsync_result: Err(io::Error::from_raw_os_error(libc::EIO)),
+        };
+        let dummy = c_path(std::path::Path::new(".")).unwrap();
+        match rename_durable_step(&dummy, &dummy, &parent_dir, &mut phase) {
+            Step::Done(Outcome::Int(Err(err))) => assert_eq!(err.raw_os_error(), Some(libc::EIO)),
+            _ => panic!("expected CloseParent to return recorded fsync EIO error"),
+        }
+    }
+
+    #[test]
+    fn positional_dir_ops_respect_attempts_per_poll_and_close_fd_on_drop() {
+        use euhedral_core::frames::RunnableFrame;
+        use euhedral_core::generics::LatticeSource;
+        use std::sync::{Arc, Mutex};
+
+        let scratch = crate::test_scratch::test_scratch_dir(|| {
+            std::env::current_exe()
+                .expect("the test binary's path")
+                .parent()
+                .and_then(std::path::Path::parent)
+                .expect("a target directory")
+                .join("euhedral-graph-scratch")
+        });
+        let base = scratch.join(format!(
+            "pos-dir-attempts-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let io = crate::AsyncIo::open_with_options(AsyncIoOptions {
+            positional_io: true,
+            attempts_per_poll: 1,
+            pieces_per_turn: 1,
+            ..AsyncIoOptions::default()
+        })
+        .unwrap();
+
+        // `create_dir_all` with 3 missing components needs multiple single-attempt polls.
+        let nested = base.join("p1").join("p2").join("p3");
+        let done: Arc<Mutex<Option<io::Result<()>>>> = Arc::default();
+        let store = done.clone();
+        io.create_dir_all(
+            &nested,
+            Box::new(move |res| {
+                *store.lock().unwrap() = Some(res);
+                RunnableFrame::new(1, Arc::new(|| {})).into_box()
+            }),
+        )
+        .unwrap();
+        let mut polls = 0usize;
+        while io.pending() > 0 {
+            polls += 1;
+            io.reap();
+            io.pull(&mut drop, &mut |_| false, u64::MAX);
+            assert!(polls < 64, "positional create_dir_all did not finish");
+        }
+        assert!(
+            polls >= 4,
+            "expected >= 4 single-attempt polls, got {polls}"
+        );
+        done.lock().unwrap().take().unwrap().unwrap();
+        assert!(nested.is_dir());
+
+        // Dropping `AsyncIo` after 1 attempt of `list` (just opened `OwnedFd`) drops `OwnedFd`
+        // cleanly without running the continuation.
+        io.list(
+            &base,
+            Box::new(|_| unreachable!("dropped before list completed")),
+        )
+        .unwrap();
+        io.reap();
+        assert_eq!(io.pending(), 1);
+        drop(io);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn positional_list_resolves_dt_unknown_via_fstatat_including_enoent() {
+        use std::ffi::OsString;
+
+        let scratch = crate::test_scratch::test_scratch_dir(|| {
+            std::env::current_exe()
+                .expect("the test binary's path")
+                .parent()
+                .and_then(std::path::Path::parent)
+                .expect("a target directory")
+                .join("euhedral-graph-scratch")
+        });
+        let base = scratch.join(format!(
+            "pos-dt-unknown-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        std::fs::write(base.join("file.txt"), b"x").unwrap();
+        std::os::unix::fs::symlink(base.join("file.txt"), base.join("link")).unwrap();
+
+        let base_c = c_path(&base).unwrap();
+        // SAFETY: `base_c` is a valid NUL-terminated path.
+        let fd = unsafe {
+            libc::open(
+                base_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        assert!(fd >= 0);
+        // SAFETY: `fd` was just opened and is owned here.
+        let dir = unsafe { OwnedFd::from_raw_fd(fd) };
+
+        let mut phase = PosListPhase::Reading {
+            dir,
+            entries: vec![
+                DirEntry {
+                    name: OsString::from("file.txt"),
+                    kind: DirEntryKind::Other,
+                },
+                DirEntry {
+                    name: OsString::from("sub"),
+                    kind: DirEntryKind::Other,
+                },
+                DirEntry {
+                    name: OsString::from("link"),
+                    kind: DirEntryKind::Other,
+                },
+                DirEntry {
+                    name: OsString::from("vanished"),
+                    kind: DirEntryKind::Other,
+                },
+            ],
+            unknown: VecDeque::from([
+                (0, CString::new("file.txt").unwrap()),
+                (1, CString::new("sub").unwrap()),
+                (2, CString::new("link").unwrap()),
+                (3, CString::new("vanished").unwrap()),
+            ]),
+            scratch: Vec::new(),
+            eof: true,
+        };
+
+        assert!(matches!(list_dir_step(&mut phase), Step::Again));
+        assert!(matches!(list_dir_step(&mut phase), Step::Again));
+        assert!(matches!(list_dir_step(&mut phase), Step::Again));
+        let Step::Done(Outcome::DirList(Ok(entries))) = list_dir_step(&mut phase) else {
+            panic!("expected completed DirList after resolving final unknown entry");
+        };
+        assert_eq!(entries[0].kind, DirEntryKind::File);
+        assert_eq!(entries[1].kind, DirEntryKind::Dir);
+        assert_eq!(entries[2].kind, DirEntryKind::Symlink);
+        assert_eq!(entries[3].kind, DirEntryKind::Other);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

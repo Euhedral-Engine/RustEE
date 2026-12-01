@@ -20,8 +20,8 @@ use super::real::RealSys;
 use super::sys::Sys;
 use crate::Continuation;
 use crate::{
-    AsyncIo, AsyncIoOptions, Create, IoBackend, IoBuf, IoDone, IoDoneOwned, IoThen, OpenSpec,
-    OwnedFile, OwnedSock,
+    AsyncIo, AsyncIoOptions, Create, DirEntry, DirEntryKind, IoBackend, IoBuf, IoDone, IoDoneOwned,
+    IoThen, OpenSpec, OwnedFile, OwnedSock,
 };
 
 const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
@@ -295,6 +295,56 @@ fn a_write_lands_at_its_offset_in_pieces() {
     });
 }
 
+/// Writes from memory the caller owns: cut into pieces at a non-zero offset, returning the
+/// memory intact on completion, and refusing an empty region without starting anything.
+#[test]
+fn a_write_from_owned_memory_lands_at_its_offset_in_pieces_and_returns_the_memory() {
+    both(|io| {
+        let (path, file) = overlapped_file("write-owned", &[7; 16]);
+        let data = content(2 * 256 * 1024 + 11, 6);
+        let landed = Arc::new(Mutex::new(None::<IoDoneOwned<Vec<u8>>>));
+        let slot = landed.clone();
+        io.write_from(
+            file.as_raw_handle(),
+            16,
+            data.clone(),
+            Box::new(move |done| {
+                *slot.lock().unwrap() = Some(done);
+                FrameBox::new(
+                    FrameHeader::new(1),
+                    Done {
+                        done: None,
+                        raw: None,
+                    },
+                )
+            }),
+        )
+        .unwrap();
+        poll(io, 1);
+        let done = landed.lock().unwrap().take().expect("write_from ended");
+        assert_eq!(done.result.unwrap(), data.len());
+        assert_eq!(done.filled, data.len());
+        assert_eq!(done.buf.as_deref(), Some(&data[..]));
+
+        let refused = io
+            .write_from(
+                file.as_raw_handle(),
+                0,
+                Vec::<u8>::new(),
+                Box::new(|_| unreachable!("empty write_from is refused")),
+            )
+            .unwrap_err();
+        assert_eq!(refused.error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(refused.buf.is_empty());
+
+        drop(file);
+        let on_disk = std::fs::read(&path).unwrap();
+        assert_eq!(&on_disk[..16], &[7; 16]);
+        assert_eq!(&on_disk[16..], &data[..]);
+        std::fs::remove_file(path).unwrap();
+    });
+}
+
 #[test]
 fn a_handle_opened_without_overlapped_io_is_refused() {
     both(|io| {
@@ -400,6 +450,108 @@ fn open_write_and_rename_make_an_atomic_save() {
         .unwrap();
         let error = one(io).raw.unwrap().unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    });
+}
+
+#[test]
+fn sync_data_and_sync_all_flush_open_file_and_fail_on_invalid_handle() {
+    both(|io| {
+        let (path, file) = overlapped_file("sync-live", b"initial");
+        let payload = b"flushed payload".to_vec();
+        io.write(
+            file.as_raw_handle(),
+            0,
+            IoBuf {
+                filled: payload.len(),
+                bytes: payload.clone(),
+            },
+            then(1),
+        )
+        .unwrap();
+        assert_eq!(one(io).done.unwrap().result.unwrap(), payload.len());
+
+        io.sync_data(file.as_raw_handle(), unit_then(2)).unwrap();
+        assert!(one(io).raw.unwrap().is_ok());
+
+        io.sync_all(file.as_raw_handle(), unit_then(3)).unwrap();
+        assert!(one(io).raw.unwrap().is_ok());
+
+        // Null handle is never a valid file handle: fails in completion with ERROR_INVALID_HANDLE (6).
+        let bad_handle = std::ptr::null_mut();
+        io.sync_data(bad_handle, unit_then(4)).unwrap();
+        assert_eq!(one(io).raw.unwrap().unwrap_err().raw_os_error(), Some(6));
+
+        io.sync_all(bad_handle, unit_then(5)).unwrap();
+        assert_eq!(one(io).raw.unwrap().unwrap_err().raw_os_error(), Some(6));
+
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+    });
+}
+
+#[test]
+fn truncate_shrinks_grows_zeroes_and_fails_on_bad_or_readonly_handle() {
+    both(|io| {
+        let (path, file) = overlapped_file("trunc-live", b"0123456789abcdef");
+
+        // Shrink.
+        io.truncate(file.as_raw_handle(), 5, unit_then(1)).unwrap();
+        assert!(one(io).raw.unwrap().is_ok());
+        assert_eq!(std::fs::read(&path).unwrap(), b"01234");
+
+        // Grow: zero-extended.
+        io.truncate(file.as_raw_handle(), 12, unit_then(2)).unwrap();
+        assert!(one(io).raw.unwrap().is_ok());
+        let mut expected = b"01234".to_vec();
+        expected.resize(12, 0);
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+
+        // Truncate to zero.
+        io.truncate(file.as_raw_handle(), 0, unit_then(3)).unwrap();
+        assert!(one(io).raw.unwrap().is_ok());
+        assert!(std::fs::read(&path).unwrap().is_empty());
+
+        // Invalid handle fails in completion with ERROR_INVALID_HANDLE (6).
+        io.truncate(std::ptr::null_mut(), 0, unit_then(4)).unwrap();
+        assert_eq!(one(io).raw.unwrap().unwrap_err().raw_os_error(), Some(6));
+
+        // Read-only handle fails in completion with ERROR_ACCESS_DENIED (5).
+        let readonly = std::fs::File::open(&path).unwrap();
+        io.truncate(readonly.as_raw_handle(), 4, unit_then(5))
+            .unwrap();
+        assert_eq!(one(io).raw.unwrap().unwrap_err().raw_os_error(), Some(5));
+
+        drop(readonly);
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+    });
+}
+
+#[test]
+fn unlink_removes_file_and_fails_on_missing_path_or_directory() {
+    both(|io| {
+        let path = scratch("unlink-live");
+        std::fs::write(&path, b"remove me").unwrap();
+
+        io.unlink(&path, unit_then(1)).unwrap();
+        assert!(one(io).raw.unwrap().is_ok());
+        assert_eq!(
+            std::fs::metadata(&path).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+
+        // Missing file completes with NotFound (ERROR_FILE_NOT_FOUND = 2).
+        io.unlink(&path, unit_then(2)).unwrap();
+        let err = one(io).raw.unwrap().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+
+        // Directory fails in completion and remains intact.
+        let dir = path.with_extension("dir");
+        std::fs::create_dir(&dir).unwrap();
+        io.unlink(&dir, unit_then(3)).unwrap();
+        assert!(one(io).raw.unwrap().is_err());
+        assert!(dir.is_dir());
+        std::fs::remove_dir(&dir).unwrap();
     });
 }
 
@@ -784,5 +936,232 @@ fn a_path_past_the_ordinary_limit_opens_as_a_verbatim_path() {
         let file = opened.lock().unwrap().take().unwrap().unwrap();
         io.read(file.as_raw_handle(), 0, buf(9), then(2)).unwrap();
         assert_eq!(one(io).done.unwrap().buf.bytes, b"long path");
+    });
+}
+
+#[test]
+fn rename_durable_moves_replaces_propagates_errors_and_refuses_bad_inputs() {
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    both(|io| {
+        let target = scratch("durable_target");
+        let temp1 = scratch("durable_temp1");
+        let temp2 = scratch("durable_temp2");
+        let _ = std::fs::remove_file(&target);
+        std::fs::write(&temp1, b"initial durable").unwrap();
+
+        // Move into place when target does not yet exist.
+        io.rename_durable(&temp1, &target, unit_then(1)).unwrap();
+        assert!(one(io).raw.unwrap().is_ok());
+        assert!(!temp1.exists());
+        assert_eq!(std::fs::read(&target).unwrap(), b"initial durable");
+
+        // Atomically replace existing target.
+        std::fs::write(&temp2, b"replaced durable contents").unwrap();
+        io.rename_durable(&temp2, &target, unit_then(2)).unwrap();
+        assert!(one(io).raw.unwrap().is_ok());
+        assert!(!temp2.exists());
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"replaced durable contents"
+        );
+
+        // Missing source fails with NotFound without touching target.
+        let missing = scratch("durable_missing");
+        let _ = std::fs::remove_file(&missing);
+        io.rename_durable(&missing, &target, unit_then(3)).unwrap();
+        let err = one(io).raw.unwrap().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"replaced durable contents"
+        );
+
+        // Interior NUL byte in `from` or `to` is refused without calling `then`.
+        for (from, to) in [
+            (Path::new("bad\0from"), target.as_path()),
+            (target.as_path(), Path::new("bad\0to")),
+        ] {
+            let called = Arc::new(AtomicBool::new(false));
+            let called_ref = called.clone();
+            let refused = io
+                .rename_durable(
+                    from,
+                    to,
+                    Box::new(move |_| {
+                        called_ref.store(true, Ordering::Release);
+                        FrameBox::new(
+                            FrameHeader::new(4),
+                            Done {
+                                done: None,
+                                raw: None,
+                            },
+                        )
+                    }),
+                )
+                .unwrap_err();
+            assert_eq!(refused.error.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(!called.load(Ordering::Acquire));
+            drop(refused);
+            assert!(!called.load(Ordering::Acquire));
+        }
+
+        std::fs::remove_file(&target).unwrap();
+    });
+
+    // Completed source refuses `rename_durable` on both IoRing and IOCP modes.
+    for windows_ioring in [true, false] {
+        let io = AsyncIo::open_with_options(AsyncIoOptions {
+            windows_ioring,
+            ..AsyncIoOptions::default()
+        })
+        .unwrap();
+        io.complete();
+        let called = Arc::new(AtomicBool::new(false));
+        let called_ref = called.clone();
+        let refused = io
+            .rename_durable(
+                Path::new("a"),
+                Path::new("b"),
+                Box::new(move |_| {
+                    called_ref.store(true, Ordering::Release);
+                    FrameBox::new(
+                        FrameHeader::new(5),
+                        Done {
+                            done: None,
+                            raw: None,
+                        },
+                    )
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(refused.error.kind(), std::io::ErrorKind::Other);
+        assert!(!called.load(Ordering::Acquire));
+        drop(refused);
+        assert!(!called.load(Ordering::Acquire));
+    }
+}
+
+#[test]
+fn create_dir_and_create_dir_all_work_and_report_errors() {
+    both(|io| {
+        let root = scratch("dir-ops-create");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let single = root.join("single");
+        io.create_dir(&single, unit_then(1)).unwrap();
+        one(io).raw.unwrap().unwrap();
+        assert!(single.is_dir());
+
+        io.create_dir(&single, unit_then(2)).unwrap();
+        assert_eq!(
+            one(io).raw.unwrap().unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+
+        let missing_parent = root.join("missing").join("child");
+        io.create_dir(&missing_parent, unit_then(3)).unwrap();
+        assert_eq!(
+            one(io).raw.unwrap().unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+
+        let nested = root.join("a").join("b").join("c");
+        io.create_dir_all(&nested, unit_then(4)).unwrap();
+        one(io).raw.unwrap().unwrap();
+        assert!(nested.is_dir());
+
+        // Idempotent on existing directory.
+        io.create_dir_all(&nested, unit_then(5)).unwrap();
+        one(io).raw.unwrap().unwrap();
+
+        // Fails on file target and intermediate file.
+        let file = root.join("file.bin");
+        std::fs::write(&file, b"data").unwrap();
+        io.create_dir_all(&file, unit_then(6)).unwrap();
+        assert!(one(io).raw.unwrap().is_err());
+
+        io.create_dir_all(&file.join("sub"), unit_then(7)).unwrap();
+        assert!(one(io).raw.unwrap().is_err());
+
+        // Empty path fails with NotFound.
+        io.create_dir_all(std::path::Path::new(""), unit_then(8))
+            .unwrap();
+        assert_eq!(
+            one(io).raw.unwrap().unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    });
+}
+
+#[test]
+fn list_enumerates_empty_and_mixed_directories_and_reports_errors() {
+    use std::collections::HashMap;
+    use std::ffi::OsString;
+
+    both(|io| {
+        let root = scratch("dir-ops-list");
+        let _ = std::fs::remove_dir_all(&root);
+        let empty = root.join("empty");
+        let mixed = root.join("mixed");
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::create_dir_all(mixed.join("subdir")).unwrap();
+        std::fs::write(mixed.join("alpha.txt"), b"abc").unwrap();
+
+        let run_list = |path: &std::path::Path| -> std::io::Result<Vec<DirEntry>> {
+            let slot: Arc<Mutex<Option<std::io::Result<Vec<DirEntry>>>>> = Arc::default();
+            let store = slot.clone();
+            io.list(
+                path,
+                Box::new(move |res| {
+                    *store.lock().unwrap() = Some(res);
+                    FrameBox::new(
+                        FrameHeader::new(1),
+                        Done {
+                            done: None,
+                            raw: Some(Ok(())),
+                        },
+                    )
+                }),
+            )
+            .unwrap();
+            let _ = one(io);
+            slot.lock().unwrap().take().unwrap()
+        };
+
+        assert!(run_list(&empty).unwrap().is_empty());
+
+        let by_name: HashMap<OsString, DirEntryKind> = run_list(&mixed)
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.name, e.kind))
+            .collect();
+        assert_eq!(by_name.len(), 2);
+        assert!(!by_name.contains_key(&OsString::from(".")));
+        assert!(!by_name.contains_key(&OsString::from("..")));
+        assert_eq!(
+            by_name.get(&OsString::from("alpha.txt")),
+            Some(&DirEntryKind::File)
+        );
+        assert_eq!(
+            by_name.get(&OsString::from("subdir")),
+            Some(&DirEntryKind::Dir)
+        );
+
+        assert_eq!(
+            run_list(&root.join("no-such-dir")).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert!(run_list(&mixed.join("alpha.txt")).is_err());
+        assert_eq!(
+            run_list(std::path::Path::new("")).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     });
 }

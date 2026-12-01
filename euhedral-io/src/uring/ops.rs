@@ -434,6 +434,29 @@ impl<T> OpSlab<T> {
         op
     }
 
+    /// Visits every active (non-idle) operation mutably during exclusive teardown, passing its
+    /// packed `(slot, generation)` `user_data` token and payload.
+    pub(super) fn for_each_active_mut(&mut self, mut f: impl FnMut(u64, &mut T)) {
+        for (chunk, entry) in self.chunks.iter().enumerate() {
+            let base = entry.load(Ordering::Acquire);
+            if base.is_null() {
+                continue;
+            }
+            let (start, len) = chunk_span(chunk);
+            // SAFETY: `&mut self` grants exclusive access to all `len` cells in this chunk.
+            let cells = unsafe { from_raw_parts_mut(base, len as usize) };
+            for (offset, cell) in cells.iter_mut().enumerate() {
+                let word = cell.load();
+                if word.state() != State::Idle
+                    && let Some(op) = cell.op.get_mut().as_mut()
+                {
+                    let slot = start + offset as u32;
+                    f(pack_user_data(slot, word.generation()), op);
+                }
+            }
+        }
+    }
+
     /// Records a cancellation request for `user_data` from any thread without blocking.
     pub(super) fn request_cancel(&self, user_data: u64) -> CancelAction {
         let (slot, expected_gen) = unpack_user_data(user_data);
@@ -805,5 +828,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn for_each_active_mut_visits_only_active_slots() {
+        let mut slab: OpSlab<usize> = OpSlab::new(8);
+        let s0 = slab.alloc().unwrap();
+        let s1 = slab.alloc().unwrap();
+        let s2 = slab.alloc().unwrap();
+        let (u0, g0, p0, ()) = slab.open(s0, 10, |_, _| ());
+        let (u1, g1, p1, ()) = slab.open(s1, 20, |_, _| ());
+        let (u2, g2, p2, ()) = slab.open(s2, 30, |_, _| ());
+        slab.finish_issue(s0, g0, p0);
+        slab.finish_issue(s1, g1, p1);
+        slab.finish_issue(s2, g2, p2);
+
+        // Complete s1 so it is Idle and must not be visited.
+        let (slot, _, cell) = slab.take_busy(u1).unwrap();
+        assert_eq!(slab.complete(slot, cell), 20);
+
+        let mut seen = Vec::new();
+        slab.for_each_active_mut(|user_data, value| {
+            *value += 1;
+            seen.push((user_data, *value));
+        });
+        assert_eq!(seen, vec![(u0, 11), (u2, 31)]);
     }
 }

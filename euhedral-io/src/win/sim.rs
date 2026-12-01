@@ -12,7 +12,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use super::super::{Create, OpenSpec};
+use super::super::{Create, DirEntry, DirEntryKind, OpenSpec};
 use super::sys::{
     BuildError, Cqe, Handle, HandleMode, Overlapped, Packet, RingProbe, STATUS_CANCELLED,
     STATUS_END_OF_FILE, STATUS_PENDING, SockAddr, Sys,
@@ -65,6 +65,8 @@ struct State {
     files: HashMap<Handle, SimFile>,
     socks: HashMap<Handle, SimSock>,
     fs: HashMap<PathBuf, Vec<u8>>,
+    dirs: HashSet<PathBuf>,
+    symlinks: HashMap<PathBuf, PathBuf>,
     port: VecDeque<Packet>,
     hold: bool,
     held_packets: Vec<(Packet, i32)>,
@@ -72,6 +74,8 @@ struct State {
     partial: usize,
     held_cqes: Vec<(Handle, Cqe)>,
     cap: usize,
+    /// Per-call byte caps for upcoming writes (including `0` to simulate a zero-byte write).
+    write_caps: VecDeque<usize>,
     fail_issue: VecDeque<(Op, io::Error)>,
     fail_result: VecDeque<(Op, io::Error)>,
     log: Vec<String>,
@@ -101,6 +105,8 @@ struct State {
     fail_bind_any: Option<i32>,
     /// The clock of [`Sys::now_ns`].
     clock: u64,
+    /// Number of `Sys::rename_durable` calls observed.
+    durable_renames: usize,
 }
 
 type Hook = std::sync::Arc<dyn Fn() + Send + Sync>;
@@ -299,16 +305,52 @@ impl Sim {
     }
 
     pub(super) fn put_file(&self, path: &Path, data: &[u8]) {
-        self.s().fs.insert(path.to_owned(), data.to_vec());
+        let mut s = self.s();
+        let norm = normalize_sim_path(path);
+        ensure_ancestors(&mut s.dirs, &norm);
+        s.fs.insert(norm, data.to_vec());
+    }
+
+    pub(super) fn put_dir(&self, path: &Path) {
+        let mut s = self.s();
+        let norm = normalize_sim_path(path);
+        ensure_ancestors(&mut s.dirs, &norm);
+        s.dirs.insert(norm);
+    }
+
+    pub(super) fn put_symlink(&self, path: &Path, target: &Path) {
+        let mut s = self.s();
+        let norm = normalize_sim_path(path);
+        ensure_ancestors(&mut s.dirs, &norm);
+        s.symlinks.insert(norm, normalize_sim_path(target));
     }
 
     pub(super) fn path_exists(&self, path: &Path) -> bool {
-        self.s().fs.contains_key(path)
+        let norm = normalize_sim_path(path);
+        self.s().fs.contains_key(&norm)
+    }
+
+    pub(super) fn dir_exists(&self, path: &Path) -> bool {
+        let norm = normalize_sim_path(path);
+        self.s().dirs.contains(&norm)
+    }
+
+    pub(super) fn path_data(&self, path: &Path) -> Option<Vec<u8>> {
+        self.s().fs.get(path).cloned()
+    }
+
+    pub(super) fn durable_renames(&self) -> usize {
+        self.s().durable_renames
     }
 
     /// At most `bytes` move per read, write, send or receive (0: no limit).
     pub(super) fn cap_transfers(&self, bytes: usize) {
         self.s().cap = bytes;
+    }
+
+    /// Caps the next write call to at most `bytes` (including `0` to simulate a zero-byte write).
+    pub(super) fn script_write_cap(&self, bytes: usize) {
+        self.s().write_caps.push_back(bytes);
     }
 
     pub(super) fn fail_next_call(&self, op: Op, error: io::Error) {
@@ -401,20 +443,28 @@ impl Sim {
         let result = if let Some(at) = s.fail_result.iter().position(|(o, _)| *o == op) {
             Err(s.fail_result.remove(at).unwrap().1)
         } else {
-            let cap = if s.cap == 0 { usize::MAX } else { s.cap };
+            let cap = if write && let Some(next_cap) = s.write_caps.pop_front() {
+                next_cap
+            } else if s.cap == 0 {
+                usize::MAX
+            } else {
+                s.cap
+            };
             let len = (len as usize).min(cap);
             let offset = offset as usize;
             let Some(f) = s.files.get_mut(&file) else {
                 return Err(io::Error::from_raw_os_error(6));
             };
             if write {
-                if f.data.len() < offset + len {
-                    f.data.resize(offset + len, 0);
+                if len > 0 {
+                    if f.data.len() < offset + len {
+                        f.data.resize(offset + len, 0);
+                    }
+                    // SAFETY: the engine's contract: `buf` is valid for `len` bytes of the record's
+                    // buffer until the completion is handled.
+                    let src = unsafe { std::slice::from_raw_parts(buf as *const u8, len) };
+                    f.data[offset..offset + len].copy_from_slice(src);
                 }
-                // SAFETY: the engine's contract: `buf` is valid for `len` bytes of the record's
-                // buffer until the completion is handled.
-                let src = unsafe { std::slice::from_raw_parts(buf as *const u8, len) };
-                f.data[offset..offset + len].copy_from_slice(src);
                 Ok(len)
             } else if offset >= f.data.len() {
                 // ERROR_HANDLE_EOF
@@ -820,16 +870,18 @@ impl Sys for Sim {
             panic!("the simulated open panicked");
         }
         s.log.push(format!("open {}", path.display()));
-        let exists = s.fs.contains_key(path);
+        let norm = normalize_sim_path(path);
+        let exists = s.fs.contains_key(&norm);
         match (spec.create, exists) {
             (Create::Never, false) => return Err(io::Error::from_raw_os_error(2)),
             (Create::New, true) => return Err(io::Error::from_raw_os_error(80)),
             (Create::IfMissing | Create::New, false) | (Create::Truncate, _) => {
-                s.fs.insert(path.to_owned(), Vec::new());
+                ensure_ancestors(&mut s.dirs, &norm);
+                s.fs.insert(norm.clone(), Vec::new());
             }
             _ => {}
         }
-        let data = s.fs[path].clone();
+        let data = s.fs[&norm].clone();
         let handle = Self::new_handle(&mut s);
         s.files.insert(
             handle,
@@ -846,6 +898,26 @@ impl Sys for Sim {
         let mut s = self.s();
         s.log
             .push(format!("rename {} {}", from.display(), to.display()));
+        let from_norm = normalize_sim_path(from);
+        let to_norm = normalize_sim_path(to);
+        match s.fs.remove(&from_norm) {
+            Some(data) => {
+                ensure_ancestors(&mut s.dirs, &to_norm);
+                s.fs.insert(to_norm, data);
+                Ok(())
+            }
+            None => Err(io::Error::from_raw_os_error(2)),
+        }
+    }
+
+    fn rename_durable(&self, from: &Path, to: &Path) -> io::Result<()> {
+        let mut s = self.s();
+        s.durable_renames = s.durable_renames.saturating_add(1);
+        s.log.push(format!(
+            "rename_durable {} {}",
+            from.display(),
+            to.display()
+        ));
         match s.fs.remove(from) {
             Some(data) => {
                 s.fs.insert(to.to_owned(), data);
@@ -862,6 +934,155 @@ impl Sys for Sim {
             Some(file) => Ok(file.data.len() as u64),
             None => Err(io::Error::from_raw_os_error(6)),
         }
+    }
+
+    fn sync_file(&self, file: Handle) -> io::Result<()> {
+        let mut s = self.s();
+        s.log.push(format!("sync_file {file}"));
+        if s.files.contains_key(&file) {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(6))
+        }
+    }
+
+    fn truncate_file(&self, file: Handle, len: i64) -> io::Result<()> {
+        let mut s = self.s();
+        s.log.push(format!("truncate_file {file} {len}"));
+        let Ok(new_len) = usize::try_from(len) else {
+            return Err(io::Error::from_raw_os_error(87));
+        };
+        match s.files.get_mut(&file) {
+            Some(file) => {
+                file.data.resize(new_len, 0);
+                Ok(())
+            }
+            None => Err(io::Error::from_raw_os_error(6)),
+        }
+    }
+
+    fn unlink(&self, path: &Path) -> io::Result<()> {
+        let mut s = self.s();
+        s.log.push(format!("unlink {}", path.display()));
+        match s.fs.remove(path) {
+            Some(_) => Ok(()),
+            None => Err(io::Error::from_raw_os_error(2)),
+        }
+    }
+
+    fn list_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>> {
+        let mut s = self.s();
+        s.log.push(format!("list_dir {}", path.display()));
+        if path.as_os_str().is_empty() {
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        }
+        let norm = normalize_sim_path(path);
+        let resolved = resolve_sim_symlink(&s.symlinks, &norm);
+        if s.fs.contains_key(&resolved) {
+            return Err(io::Error::from(io::ErrorKind::NotADirectory));
+        }
+        if !s.dirs.contains(&resolved) {
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        }
+        let mut entries = Vec::new();
+        for child in s.fs.keys() {
+            if child.parent() == Some(resolved.as_path())
+                && child != &resolved
+                && let Some(name) = child.file_name()
+            {
+                entries.push(DirEntry {
+                    name: name.to_os_string(),
+                    kind: DirEntryKind::File,
+                });
+            }
+        }
+        for child in &s.dirs {
+            if child.parent() == Some(resolved.as_path())
+                && child != &resolved
+                && let Some(name) = child.file_name()
+            {
+                entries.push(DirEntry {
+                    name: name.to_os_string(),
+                    kind: DirEntryKind::Dir,
+                });
+            }
+        }
+        for child in s.symlinks.keys() {
+            if child.parent() == Some(resolved.as_path())
+                && child != &resolved
+                && let Some(name) = child.file_name()
+            {
+                entries.push(DirEntry {
+                    name: name.to_os_string(),
+                    kind: DirEntryKind::Symlink,
+                });
+            }
+        }
+        Ok(entries)
+    }
+
+    fn create_dir(&self, path: &Path) -> io::Result<()> {
+        let mut s = self.s();
+        s.log.push(format!("create_dir {}", path.display()));
+        if path.as_os_str().is_empty() {
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        }
+        let norm = normalize_sim_path(path);
+        if s.fs.contains_key(&norm) || s.dirs.contains(&norm) || s.symlinks.contains_key(&norm) {
+            return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+        }
+        if let Some(parent) = norm.parent()
+            && !parent.as_os_str().is_empty()
+            && parent != norm.as_path()
+        {
+            let resolved_parent = resolve_sim_symlink(&s.symlinks, parent);
+            if s.fs.contains_key(&resolved_parent) {
+                return Err(io::Error::from(io::ErrorKind::NotADirectory));
+            }
+            if !s.dirs.contains(&resolved_parent) {
+                return Err(io::Error::from(io::ErrorKind::NotFound));
+            }
+        }
+        s.dirs.insert(norm);
+        Ok(())
+    }
+
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        let mut s = self.s();
+        s.log.push(format!("create_dir_all {}", path.display()));
+        if path.as_os_str().is_empty() {
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        }
+        let norm = normalize_sim_path(path);
+        let mut chain: Vec<PathBuf> = norm
+            .ancestors()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .collect();
+        chain.reverse();
+        for (index, prefix) in chain.iter().enumerate() {
+            let is_final = index + 1 == chain.len();
+            if s.fs.contains_key(prefix) {
+                return Err(io::Error::from(if is_final {
+                    io::ErrorKind::AlreadyExists
+                } else {
+                    io::ErrorKind::NotADirectory
+                }));
+            }
+            if s.symlinks.contains_key(prefix) {
+                let target = resolve_sim_symlink(&s.symlinks, prefix);
+                if s.dirs.contains(&target) {
+                    continue;
+                }
+                return Err(io::Error::from(if is_final {
+                    io::ErrorKind::AlreadyExists
+                } else {
+                    io::ErrorKind::NotADirectory
+                }));
+            }
+            s.dirs.insert(prefix.clone());
+        }
+        Ok(())
     }
 
     fn run_on_pool(&self, job: Box<dyn FnOnce() + Send + 'static>) -> io::Result<()> {
@@ -1000,4 +1221,34 @@ impl Sim {
         });
         Ok(())
     }
+}
+
+fn normalize_sim_path(path: &Path) -> PathBuf {
+    path.components().collect()
+}
+
+fn ensure_ancestors(dirs: &mut HashSet<PathBuf>, path: &Path) {
+    let mut cur = path.parent();
+    while let Some(parent) = cur {
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        dirs.insert(parent.to_path_buf());
+        let next = parent.parent();
+        if next == Some(parent) {
+            break;
+        }
+        cur = next;
+    }
+}
+
+fn resolve_sim_symlink(symlinks: &HashMap<PathBuf, PathBuf>, path: &Path) -> PathBuf {
+    let mut cur = path.to_path_buf();
+    for _ in 0..16 {
+        let Some(target) = symlinks.get(&cur) else {
+            break;
+        };
+        cur = target.clone();
+    }
+    cur
 }
