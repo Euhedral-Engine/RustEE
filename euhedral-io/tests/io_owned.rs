@@ -752,7 +752,32 @@ fn write_from_refusals_return_memory_and_continuation_untouched_on(open: fn() ->
     assert_eq!(empty_drops.load(Ordering::Acquire), 1);
     assert_eq!(io.pending(), 0);
 
-    // 2. Submitting to a completed `AsyncIo` returns `buf` and `then` untouched and uncalled.
+    // 2. Overflowing `offset + buf.len()` is refused at entry with `buf` and `then` untouched.
+    let (ovf_mem, ovf_drops) = TrackedMemory::new(vec![0x11; 32]);
+    let ovf_ptr = ovf_mem.bytes.as_ptr();
+    let ovf_called = Arc::new(AtomicBool::new(false));
+    let ovf_called_in = ovf_called.clone();
+    let refused = io
+        .write_from(
+            raw(&file),
+            u64::MAX - 10,
+            ovf_mem,
+            Box::new(move |_| {
+                ovf_called_in.store(true, Ordering::Release);
+                Ended::frame(12)
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+    assert!(!ovf_called.load(Ordering::Acquire));
+    assert_eq!(ovf_drops.load(Ordering::Acquire), 0);
+    assert_eq!(refused.buf.bytes.as_ptr(), ovf_ptr);
+    assert_eq!(refused.buf.bytes, vec![0x11; 32]);
+    drop(refused);
+    assert_eq!(ovf_drops.load(Ordering::Acquire), 1);
+    assert_eq!(io.pending(), 0);
+
+    // 3. Submitting to a completed `AsyncIo` returns `buf` and `then` untouched and uncalled.
     io.complete();
     let (mem, drops) = TrackedMemory::new(vec![0x42; 64]);
     let ptr = mem.bytes.as_ptr();

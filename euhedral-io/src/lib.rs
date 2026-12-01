@@ -1878,11 +1878,11 @@ impl AsyncIo {
     /// On the positional engine and on Windows the region is written in pieces of at most
     /// [`AsyncIoOptions::write_piece`]; io_uring does not cut writes below [`MAX_PIECE`]. A
     /// submission that returns `Err` started nothing: `buf` and `then` are returned intact in
-    /// [`Refused`] without running, and an empty region is refused. `then` runs once the write was
-    /// submitted, unless the `AsyncIo` is dropped with the write in flight (it never runs then). If
-    /// the engine can no longer tell whether the kernel still reads the region (a ring that broke),
-    /// it leaks `buf`: `then` runs with `buf` `None` and the ring's failure as the result (see
-    /// [`IoMemory`]).
+    /// [`Refused`] without running, and an empty region or an `offset + buf.len()` that overflows
+    /// `u64` is refused with `InvalidInput`. `then` runs once the write was submitted, unless the
+    /// `AsyncIo` is dropped with the write in flight (it never runs then). If the engine can no
+    /// longer tell whether the kernel still reads the region (a ring that broke), it leaks `buf`:
+    /// `then` runs with `buf` `None` and the ring's failure as the result (see [`IoMemory`]).
     pub fn write_from<B: IoMemory>(
         &self,
         file: RawFile,
@@ -1890,9 +1890,24 @@ impl AsyncIo {
         mut buf: B,
         then: Continuation<IoDoneOwned<B>>,
     ) -> Result<(), Refused<Continuation<IoDoneOwned<B>>, B>> {
-        if buf.is_empty() {
+        let len = buf.len();
+        if len == 0 {
             return Err(Refused {
                 error: invalid("a write from an empty region"),
+                then,
+                buf,
+            });
+        }
+        if u64::try_from(len)
+            .ok()
+            .and_then(|n| offset.checked_add(n))
+            .is_none()
+        {
+            return Err(Refused {
+                error: io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("write offset {offset} + length {len} overflows u64"),
+                ),
                 then,
                 buf,
             });
@@ -3551,7 +3566,7 @@ mod tests {
             drop(refused);
         }
 
-        // Empty region on `write_from`.
+        // Empty region and overflowing `offset + len` on `write_from`.
         let (mem, mem_dropped) = OwnedMemory::new(340, Vec::new());
         let (then, then_dropped) = tracked_owned_then(340);
         let refused = io.write_from(dummy_file(), 0, mem, then).unwrap_err();
@@ -3562,6 +3577,23 @@ mod tests {
         drop(refused);
         assert!(mem_dropped.load(Ordering::Acquire));
         assert!(then_dropped.load(Ordering::Acquire));
+
+        for (offset, len) in [(u64::MAX - 10, 32usize), (u64::MAX, 1usize)] {
+            let (mem, mem_dropped) = OwnedMemory::new(341, vec![0x5A; len]);
+            let (then, then_dropped) = tracked_owned_then(341);
+            let refused = io.write_from(dummy_file(), offset, mem, then).unwrap_err();
+            assert!(!mem_dropped.load(Ordering::Acquire));
+            assert!(!then_dropped.load(Ordering::Acquire));
+            assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+            let msg = refused.error.to_string();
+            assert!(msg.contains(&offset.to_string()), "{msg}");
+            assert!(msg.contains(&len.to_string()), "{msg}");
+            assert_eq!(refused.buf.tag, 341);
+            assert_eq!(refused.buf.bytes, vec![0x5A; len]);
+            drop(refused);
+            assert!(mem_dropped.load(Ordering::Acquire));
+            assert!(then_dropped.load(Ordering::Acquire));
+        }
 
         // Over-filled `send`, `send_with`, `send_to`.
         let (then, dropped) = tracked_io_then(35);

@@ -48,8 +48,9 @@ fn io_then(tag: u64) -> Then {
     }))
 }
 
-/// A read into caller-owned memory: the region of `memory`, and the continuation that holds it.
-fn owned_read(mut memory: Vec<u8>, tag: u64) -> (Buf, Then) {
+/// An operation on caller-owned memory: the region of `memory`, and the continuation that holds
+/// it.
+fn owned_op(mut memory: Vec<u8>, tag: u64) -> (Buf, Then) {
     let region = Region::of(&mut memory);
     let then = Then::owned(
         memory,
@@ -158,7 +159,7 @@ impl Harness {
     }
 
     fn read_owned(&self, file: Handle, offset: u64, memory: Vec<u8>, tag: u64) -> io::Result<()> {
-        let (buf, then) = owned_read(memory, tag);
+        let (buf, then) = owned_op(memory, tag);
         self.front.pending.fetch_add(1, Ordering::AcqRel);
         let started = self.engine.submit(
             Request::Read {
@@ -186,7 +187,7 @@ impl Harness {
     }
 
     fn write_owned(&self, file: Handle, offset: u64, memory: Vec<u8>, tag: u64) -> io::Result<()> {
-        let (buf, then) = owned_read(memory, tag);
+        let (buf, then) = owned_op(memory, tag);
         self.front.pending.fetch_add(1, Ordering::AcqRel);
         let started = self.engine.submit(
             Request::Write { file, offset },
