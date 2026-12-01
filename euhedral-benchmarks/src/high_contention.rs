@@ -10,7 +10,6 @@ use crate::no_op::{FRAMES_PER_SOURCE, RepeatingSource, Tally};
 use euhedral_core::config::LatticeConfig;
 use euhedral_core::control_plane::{ControlPlaneLattice, LatticeError};
 use euhedral_core::impls::DefaultExecutor;
-use euhedral_data_structures::atomics::PaddedLongAdder;
 use euhedral_hardware_utils::affinity;
 use euhedral_hardware_utils::topology::Topology;
 use euhedral_hardware_utils::util::CpuSet;
@@ -69,7 +68,7 @@ impl fmt::Display for AwaitTimeout {
 impl std::error::Error for AwaitTimeout {}
 
 /// The sum of the counter, as the monotonic completion count.
-pub fn completed(counters: &PaddedLongAdder) -> u64 {
+pub fn completed(counters: &Tally) -> u64 {
     counters.sum() as u64
 }
 
@@ -81,7 +80,7 @@ pub fn completed(counters: &PaddedLongAdder) -> u64 {
     reason = "JAVA-BACKOFF: the harness thread waits for the lattice as the upstream harness does, spinning and yielding"
 )]
 pub fn await_completions(
-    counters: &PaddedLongAdder,
+    counters: &Tally,
     target: u64,
     timeout: Duration,
     poll_spins: u32,
@@ -279,7 +278,7 @@ impl fmt::Display for ForkError {
 impl std::error::Error for ForkError {}
 
 /// One invocation: waits for `tasks` more completions.
-fn invoke(counters: &PaddedLongAdder, tasks: u64, poll_spins: u32) -> Result<(), ForkError> {
+fn invoke(counters: &Tally, tasks: u64, poll_spins: u32) -> Result<(), ForkError> {
     let target = completed(counters)
         .checked_add(tasks)
         .ok_or(ForkError::Wrapped)?;
@@ -288,7 +287,7 @@ fn invoke(counters: &PaddedLongAdder, tasks: u64, poll_spins: u32) -> Result<(),
 
 /// One iteration: invocations for at least `time`, as the harness counts them.
 fn iterate(
-    counters: &PaddedLongAdder,
+    counters: &Tally,
     recorders: Option<&Recorders>,
     tasks: u64,
     poll_spins: u32,
@@ -360,7 +359,7 @@ pub fn run_fork(
         .cpu_span()
         .max(std::thread::available_parallelism().map_or(1, usize::from));
     let tally = Arc::new(Tally::new(cpus, isolation.workers.clone()));
-    let counters = tally.adder();
+    let counters = tally.as_ref();
     let recorders = options
         .latency
         .then(|| Arc::new(Recorders::new(tally.cells())));
@@ -524,13 +523,13 @@ mod tests {
     /// Verifies waits succeed at the target and fail rather than returning partial work.
     #[test]
     fn the_completion_wait_is_bounded() {
-        let counters = PaddedLongAdder::with_options(1, true, false);
+        let counters = Tally::new(1, CpuSet::new());
         counters.add_at(0, 32_000_123);
         assert_eq!(
             await_completions(&counters, 32_000_123, Duration::from_millis(1), 32),
             Ok(())
         );
-        let empty = PaddedLongAdder::with_options(1, true, false);
+        let empty = Tally::new(1, CpuSet::new());
         assert_eq!(
             await_completions(&empty, 32_000_000, Duration::ZERO, 32),
             Err(AwaitTimeout {
