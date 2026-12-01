@@ -4,7 +4,6 @@ use crate::config::{CloneConfig, CloneLivenessRegistry, FragmentConfig};
 use crate::flow_control::{
     LatticeEdge, LatticeHotSource, ThreadQueueHandle, UpstreamQueue, UpstreamRegistry, ViewHandle,
 };
-use crate::frames::FrameBox;
 use crate::generics::{CloneableObject, LatticeSource};
 use crate::metrics::{
     ExecutionMetrics, FlowStats, Meter, MeterSource, MetricsRegistry, ServiceTimeSink,
@@ -34,8 +33,6 @@ const EMPTY_PARK: Duration = Duration::from_micros(15);
 const NO_SNAPSHOT: i64 = i64::MIN;
 /// How often [`ControlPlaneFragment::reset`] checks on the worker.
 const RESET_POLL: Duration = Duration::from_micros(5);
-/// Maximum frames buffered per chunk before handing them to [`LatticeHotSource::accept_batch`].
-const EXEC_BATCH_CAP: usize = 64;
 
 /// Why a fragment could not be built.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -397,13 +394,11 @@ impl ControlPlaneFragment {
         let polls = self.config.polls();
         if limit > 0 && !self.cache.is_drained() {
             let count = self.timed(&mut run, cycle, policy, |policy, output| {
+                let mut accept = |frame| policy.timed_body(|| output.accept(frame));
                 if polls {
-                    let mut accept = |frame| policy.timed_body(|| output.accept(frame));
                     self.cache.poll(&mut accept, limit)
                 } else {
-                    drain_chunked(&mut worker.batch, limit, policy, output, |batch, chunk| {
-                        self.cache.greedy(|frame| batch.push(frame), chunk)
-                    })
+                    self.cache.greedy(&mut accept, limit)
                 }
             });
             limit -= count;
@@ -436,19 +431,15 @@ impl ControlPlaneFragment {
             ExecutionPath::Direct => {
                 if limit > 0 {
                     self.timed(&mut run, cycle, policy, |policy, output| {
-                        let registry = &self.registry;
-                        let queue_handle = &worker.queue;
-                        drain_chunked(&mut worker.batch, limit, policy, output, |batch, chunk| {
-                            with_worker_queue(queue_handle, registry, |queue| {
-                                self.cache.upstream_pull_batch_on(
+                        worker
+                            .with_queue(&self.registry, |queue| {
+                                self.cache.upstream_pull_on(
                                     queue,
-                                    batch,
-                                    EXEC_BATCH_CAP,
-                                    chunk,
+                                    |frame| policy.timed_body(|| output.accept(frame)),
+                                    limit,
                                 )
                             })
                             .unwrap_or(0)
-                        })
                     });
                 }
                 if run.processed == 0 {
@@ -472,14 +463,11 @@ impl ControlPlaneFragment {
             let cursor = cycle.neighbor_cursor;
             cycle.neighbor_cursor = cursor.wrapping_add(1);
             self.timed(&mut run, cycle, policy, |policy, output| {
+                let mut accept = |frame| policy.timed_body(|| output.accept(frame));
                 if polls {
-                    let mut accept = |frame| policy.timed_body(|| output.accept(frame));
                     self.cache.work_steal_polled(&mut accept, limit, cursor)
                 } else {
-                    drain_chunked(&mut worker.batch, limit, policy, output, |batch, chunk| {
-                        self.cache
-                            .work_steal(|frame| batch.push(frame), chunk, cursor)
-                    })
+                    self.cache.work_steal(&mut accept, limit, cursor)
                 }
             });
         }
@@ -964,11 +952,11 @@ impl Drop for InProgress<'_> {
     }
 }
 
-/// Worker-local handles and reusable execution buffer resolved once at worker startup.
+/// Worker-local handles resolved once at worker startup so hot cycles avoid per-call TLS and
+/// registry-list scans while remaining re-entrancy safe.
 struct WorkerContext {
     queue: Option<ThreadQueueHandle>,
     view: Option<ViewHandle>,
-    batch: Vec<FrameBox>,
 }
 
 impl WorkerContext {
@@ -976,7 +964,6 @@ impl WorkerContext {
         Self {
             queue: registry.thread_queue_handle(),
             view: registry.view_handle(),
-            batch: Vec::with_capacity(EXEC_BATCH_CAP),
         }
     }
 
@@ -994,70 +981,10 @@ impl WorkerContext {
         registry: &Arc<UpstreamRegistry>,
         f: impl FnOnce(&mut UpstreamQueue) -> R,
     ) -> Option<R> {
-        with_worker_queue(&self.queue, registry, f)
-    }
-}
-
-#[inline]
-fn with_worker_queue<R>(
-    handle: &Option<ThreadQueueHandle>,
-    registry: &Arc<UpstreamRegistry>,
-    f: impl FnOnce(&mut UpstreamQueue) -> R,
-) -> Option<R> {
-    match handle {
-        Some(handle) => handle.with(f),
-        None => registry.with_thread_queue(f),
-    }
-}
-
-/// Drains up to `limit` frames in chunks of at most [`EXEC_BATCH_CAP`] into `batch` and executes
-/// each chunk through [`dispatch_batch`].
-#[inline]
-fn drain_chunked(
-    batch: &mut Vec<FrameBox>,
-    limit: u64,
-    policy: &mut DecisionTree,
-    output: &LatticeHotSource,
-    mut fill: impl FnMut(&mut Vec<FrameBox>, u64) -> u64,
-) -> u64 {
-    let mut total = 0;
-    let mut remaining = limit;
-    while remaining > 0 {
-        batch.clear();
-        let chunk = remaining.min(EXEC_BATCH_CAP as u64);
-        let pulled = fill(batch, chunk);
-        if !batch.is_empty() {
-            dispatch_batch(policy, output, batch);
+        match &self.queue {
+            Some(handle) => handle.with(f),
+            None => registry.with_thread_queue(f),
         }
-        total += pulled;
-        remaining = remaining.saturating_sub(pulled);
-        if pulled < chunk {
-            break;
-        }
-    }
-    total
-}
-
-/// Executes `batch` through `output`, using [`LatticeHotSource::accept_batch`] when none of the
-/// frames falls on a body-cost sample, and falling back to per-frame timed dispatch otherwise.
-#[inline]
-fn dispatch_batch(policy: &mut DecisionTree, output: &LatticeHotSource, batch: &mut Vec<FrameBox>) {
-    if policy.try_skip_batch(batch.len() as u64) {
-        output.accept_batch(batch);
-    } else {
-        dispatch_batch_sampled(policy, output, batch);
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn dispatch_batch_sampled(
-    policy: &mut DecisionTree,
-    output: &LatticeHotSource,
-    batch: &mut Vec<FrameBox>,
-) {
-    for frame in batch.drain(..) {
-        policy.timed_body(|| output.accept(frame));
     }
 }
 

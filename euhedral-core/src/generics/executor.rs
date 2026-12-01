@@ -72,17 +72,7 @@ pub trait AbstractExecutor: Sized + Send + Sync + 'static {
         let mut active: Option<FrameBox> = None;
         loop {
             let outcome = catch_unwind(AssertUnwindSafe(|| {
-                while let Some(frame) = iter.next() {
-                    #[cfg(all(target_arch = "x86_64", not(miri)))]
-                    if let Some(ahead) = iter.as_slice().get(1) {
-                        // SAFETY: `_mm_prefetch` is a non-faulting cache hint; `ahead.header()`
-                        // points to a live `FrameHead` owned by the remaining drain slice.
-                        unsafe {
-                            std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
-                                std::ptr::from_ref(ahead.header()).cast::<i8>(),
-                            );
-                        }
-                    }
+                for frame in iter.by_ref() {
                     if !frame.is_alive() {
                         frame.do_finally();
                         continue;

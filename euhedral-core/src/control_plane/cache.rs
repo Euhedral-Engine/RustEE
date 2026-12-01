@@ -3,7 +3,6 @@ use crate::flow_control::{
     Cell, LatticeEdge, LatticeNode, RoutingPolicy, UpstreamQueue, UpstreamRegistry,
 };
 use crate::frames::{DummyFrame, Failure, FrameBox, FrameError};
-use crate::generics::{PullBuffer, StopFilter};
 use crate::metrics::{CacheMetrics, Meter, MeterSource};
 use crate::utils::FlowContext;
 use crate::utils::math::{ewma, unsigned_multiply_high};
@@ -385,43 +384,34 @@ impl ControlPlaneCache {
     /// routing policy keeps off this core ([`RoutingPolicy`]): those go through the lattice's
     /// routing instead.
     #[inline]
-    pub fn upstream_pull(&self, mut consume: impl FnMut(FrameBox), limit: u64) -> u64 {
+    pub fn upstream_pull(&self, consume: impl FnMut(FrameBox), limit: u64) -> u64 {
         if limit == 0 {
             return 0;
         }
-        let here = (self.core, self.socket);
         self.directory
             .registry()
-            .with_thread_queue(|queue| {
-                queue.pull_generic(
-                    &mut consume,
-                    |frame| frame.header().is_ordered() || !locality_allows(frame, here, None),
-                    limit,
-                )
-            })
+            .with_thread_queue(|queue| self.upstream_pull_on(queue, consume, limit))
             .unwrap_or(0)
     }
 
-    /// Pulls up to `limit` frames (capped by `cap`) from `queue` straight into `batch`, stopping
-    /// before the first ordered frame or the first frame whose routing policy keeps it off this
-    /// core.
+    /// Like [`upstream_pull`](Self::upstream_pull), using an already-borrowed worker
+    /// [`UpstreamQueue`].
     #[inline]
-    pub(crate) fn upstream_pull_batch_on(
+    pub(crate) fn upstream_pull_on(
         &self,
         queue: &mut UpstreamQueue,
-        batch: &mut Vec<FrameBox>,
-        cap: usize,
+        mut consume: impl FnMut(FrameBox),
         limit: u64,
     ) -> u64 {
         if limit == 0 {
             return 0;
         }
-        let mut buffer = PullBuffer::new(
-            batch,
-            cap,
-            StopFilter::unordered_for(self.core, self.socket),
-        );
-        queue.pull_batch(&mut buffer, limit)
+        let here = (self.core, self.socket);
+        queue.pull_generic(
+            &mut consume,
+            |frame| frame.header().is_ordered() || !locality_allows(frame, here, None),
+            limit,
+        )
     }
 
     /// Asks the calling worker's upstreams for a batch: `batch_size` scaled by the socket's size,

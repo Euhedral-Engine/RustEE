@@ -50,19 +50,6 @@ impl StopWatch {
         }
     }
 
-    /// Consumes `count` skipped pairs without starting the clock; returns `true` when all `count`
-    /// pairs fall inside the skip window and `false` when at least one pair must be timed (or a
-    /// measurement is already running).
-    #[inline]
-    pub(crate) fn try_skip_n(&mut self, count: u64) -> bool {
-        if self.started.is_none() && self.skip >= count {
-            self.skip -= count;
-            true
-        } else {
-            false
-        }
-    }
-
     /// Starts the clock if this pair is the one to time; otherwise only counts the pair. Does
     /// nothing while the clock is running.
     #[inline]
@@ -218,37 +205,5 @@ mod tests {
         assert!(!watch.try_skip());
         assert!(watch.stop().is_some());
         assert!(watch.try_skip());
-    }
-
-    #[test]
-    fn try_skip_n_matches_single_step_cadence() {
-        let mut batched = every(5);
-        let mut single = every(5);
-        let mut batched_pattern = Vec::new();
-        let mut single_pattern = Vec::new();
-
-        for chunk in [1_u64, 2, 3, 4, 2, 5, 1] {
-            if batched.try_skip_n(chunk) {
-                batched_pattern.extend(std::iter::repeat_n(false, chunk as usize));
-            } else {
-                for _ in 0..chunk {
-                    if batched.try_skip() {
-                        batched_pattern.push(false);
-                    } else {
-                        batched.start();
-                        batched_pattern.push(batched.stop().is_some());
-                    }
-                }
-            }
-            for _ in 0..chunk {
-                if single.try_skip() {
-                    single_pattern.push(false);
-                } else {
-                    single.start();
-                    single_pattern.push(single.stop().is_some());
-                }
-            }
-        }
-        assert_eq!(batched_pattern, single_pattern);
     }
 }

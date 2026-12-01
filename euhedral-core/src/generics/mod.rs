@@ -13,9 +13,7 @@ pub use downstream_slot::{AlreadyAttached, DownstreamSlot};
 pub(crate) use downstream_slot::{FastReceiver, FastReceiverRef};
 pub use executor::AbstractExecutor;
 pub use key_slot::{KeyPacing, KeySlot};
-pub use lattice::{
-    LatticeInterceptor, LatticeReceiver, LatticeSource, LatticeTerminal, PullBuffer, StopFilter,
-};
+pub use lattice::{LatticeInterceptor, LatticeReceiver, LatticeSource, LatticeTerminal};
 pub use source_cell::{SourceCell, SourceGuard};
 
 use crate::frames::FrameBox;

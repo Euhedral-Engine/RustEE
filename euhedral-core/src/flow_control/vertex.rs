@@ -20,7 +20,7 @@ use super::views::Cell;
 use super::views::View;
 use crate::control_plane::locality_allows;
 use crate::frames::{Failure, FrameBox, FrameError};
-use crate::generics::{LatticeReceiver, LatticeSource, LatticeTerminal, PullBuffer, SourceCell};
+use crate::generics::{LatticeReceiver, LatticeSource, LatticeTerminal, SourceCell};
 use crate::ingest::{QueueSource, SingleUseSource};
 use crate::utils::math::unsigned_multiply_high;
 use euhedral_data_structures::atomics::CachePadded;
@@ -1003,15 +1003,6 @@ impl FastSource {
     }
 
     #[inline]
-    fn pull_batch(&self, out: &mut PullBuffer<'_>, max: u64) -> u64 {
-        match self {
-            Self::Queue(queue) => queue.pull_batch_direct(out, max),
-            Self::SingleUse(single) => single.pull_batch_direct(out, max),
-            Self::Custom(source) => source.pull_batch(out, max),
-        }
-    }
-
-    #[inline]
     fn request(&self, demand: u64) {
         match self {
             Self::Queue(queue) => queue.request_direct(demand),
@@ -1428,79 +1419,6 @@ impl UpstreamInterceptor {
                 upstream.pull(consumer, stop, demand)
             }
         }));
-        match pulled {
-            Ok(pulled) => Some(pulled),
-            Err(_) => {
-                log::error!(target: &self.log_target, "an upstream panicked during a pull");
-                self.complete();
-                None
-            }
-        }
-    }
-
-    /// Concrete batch pull path used by `UpstreamQueue::pull_batch` for built-in interceptors,
-    /// avoiding per-frame `&mut dyn FnMut` calls when no custom placement policy is installed.
-    #[inline]
-    pub(crate) fn pull_batch_direct(
-        &self,
-        claim: &mut Claim,
-        out: &mut PullBuffer<'_>,
-        demand: u64,
-    ) -> Option<u64> {
-        self.assert_own(claim);
-        let vertex = self.serviceable(demand)?;
-        // SAFETY: `claim` proves this caller holds the claim: it is the only one, so no action
-        // runs and no other `pull` or `request` is in progress.
-        let upstream = unsafe { self.upstream.get() }?;
-        if *vertex.custom.get()
-            && let Some(placement) = &vertex.placement
-        {
-            let limit = demand.min(out.remaining() as u64);
-            if limit == 0 {
-                return Some(0);
-            }
-            let stop = out.stop_filter();
-            let mut stopped = false;
-            let pulled = panic::catch_unwind(AssertUnwindSafe(|| {
-                let registry = vertex.edge.registry();
-                let here = registry.worker_location();
-                placement.within(registry, |placement| {
-                    let mut place_or_route = |mut frame: FrameBox| {
-                        if placement.apply(&mut frame)
-                            && !here.is_some_and(|here| locality_allows(&frame, here, None))
-                        {
-                            match vertex.route_frame(frame, false) {
-                                Ok(()) => note_routed_push(self.claim_id, true),
-                                Err(frame) => {
-                                    note_routed_push(self.claim_id, false);
-                                    frame.do_finally_with_error(unroutable());
-                                }
-                            }
-                        } else {
-                            out.frames_mut().push(frame);
-                        }
-                    };
-                    let mut stop_fn = |frame: &FrameBox| {
-                        let matched = stop.matches(frame);
-                        stopped |= matched;
-                        matched
-                    };
-                    upstream.pull(&mut place_or_route, &mut stop_fn, limit)
-                })
-            }));
-            if stopped {
-                out.mark_stopped();
-            }
-            return match pulled {
-                Ok(pulled) => Some(pulled),
-                Err(_) => {
-                    log::error!(target: &self.log_target, "an upstream panicked during a pull");
-                    self.complete();
-                    None
-                }
-            };
-        }
-        let pulled = panic::catch_unwind(AssertUnwindSafe(|| upstream.pull_batch(out, demand)));
         match pulled {
             Ok(pulled) => Some(pulled),
             Err(_) => {

@@ -19,7 +19,7 @@
 )]
 
 use crate::frames::{Failure, FrameBox, FrameError};
-use crate::generics::{AlreadyAttached, FastReceiver, LatticeReceiver, LatticeSource, PullBuffer};
+use crate::generics::{AlreadyAttached, FastReceiver, LatticeReceiver, LatticeSource};
 use std::panic::{self, AssertUnwindSafe};
 use std::ptr;
 use std::sync::Arc;
@@ -279,11 +279,6 @@ impl LatticeSource for LatticeHotSource {
         _stop: &mut dyn FnMut(&FrameBox) -> bool,
         _demand: u64,
     ) -> u64 {
-        0
-    }
-
-    #[inline]
-    fn pull_batch(&self, _out: &mut PullBuffer<'_>, _max: u64) -> u64 {
         0
     }
 

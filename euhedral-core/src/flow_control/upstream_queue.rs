@@ -1,6 +1,5 @@
 use super::vertex::UpstreamInterceptor;
 use crate::frames::FrameBox;
-use crate::generics::PullBuffer;
 use crate::utils::math::unsigned_multiply_high;
 use crate::utils::{ACQUIRE_CONTENTION_SCALE, AverageFlow, FlowContext};
 use euhedral_data_structures::atomics::PaddedAtomicLong;
@@ -232,35 +231,6 @@ impl FastHandle {
                 interceptor.pull_direct(claim, consumer, stop, demand)
             }
             Self::Custom(handle) => handle.pull(claim, consumer, stop, demand),
-        }
-    }
-
-    #[inline]
-    fn pull_batch(&self, claim: &mut Claim, out: &mut PullBuffer<'_>, demand: u64) -> Option<u64> {
-        match self {
-            Self::Interceptor(interceptor) => interceptor.pull_batch_direct(claim, out, demand),
-            Self::Custom(handle) => {
-                let limit = demand.min(out.remaining() as u64);
-                if limit == 0 {
-                    return Some(0);
-                }
-                let stop = out.stop_filter();
-                let mut stopped = false;
-                let result = handle.pull(
-                    claim,
-                    &mut |frame| out.frames_mut().push(frame),
-                    &mut |frame| {
-                        let matched = stop.matches(frame);
-                        stopped |= matched;
-                        matched
-                    },
-                    limit,
-                );
-                if stopped {
-                    out.mark_stopped();
-                }
-                result
-            }
         }
     }
 }
@@ -625,70 +595,6 @@ impl UpstreamQueue {
         )
     }
 
-    /// Pulls up to `demand` frames (capped by `out.remaining()`) straight into `out` via
-    /// [`LatticeSource::pull_batch`](crate::generics::LatticeSource::pull_batch), avoiding
-    /// per-frame `&mut dyn FnMut` calls.
-    #[inline]
-    pub(crate) fn pull_batch(&mut self, out: &mut PullBuffer<'_>, demand: u64) -> u64 {
-        let _hot = HotScope::enter();
-        let demand = demand.min(out.remaining() as u64);
-        self.true_upstream_count();
-        if demand == 0 {
-            return 0;
-        }
-        if self.cached_up_count == 0 {
-            self.remove_completed_handles();
-            return 0;
-        }
-
-        if !self.pending_stopped
-            && let Some(entry) = self.pending_request.take()
-        {
-            if entry.handle.is_complete() {
-                self.observe_removal(&entry);
-            } else {
-                self.offer(entry);
-            }
-        }
-
-        let bucket = self.pull_buckets(demand);
-        let mut attempts = 0;
-        let mut failed = 0;
-        let mut total = 0;
-        let mut limit = demand;
-        let mut cycles = 0;
-        while cycles < self.cached_up_count && limit > 0 {
-            let Some(entry) = self.handles.poll() else {
-                if self.shuffle.is_empty() {
-                    cycles += 1;
-                } else {
-                    self.flush_shuffle();
-                }
-                continue;
-            };
-            if entry.handle.is_complete() {
-                self.observe_removal(&entry);
-                continue;
-            }
-
-            attempts += 1;
-            let Some(claim) = entry.handle.try_acquire() else {
-                failed += 1;
-                self.buffer_for_requeue(entry);
-                cycles += 1;
-                continue;
-            };
-
-            let request = limit.min(bucket);
-            limit -= request;
-            total += Acquired::new(self, entry, claim).service_batch(out, request);
-            cycles = 0;
-        }
-        self.record_acquisition_cycle(attempts, failed);
-        self.flush_shuffle();
-        total
-    }
-
     #[inline]
     fn service<C, S>(&mut self, mut pull: Option<Pull<'_, C, S>>, demand: u64) -> u64
     where
@@ -1020,40 +926,6 @@ impl<'a> Acquired<'a> {
                 (0, productive)
             }
         };
-        drop(observing);
-        FlowContext::with(|context| {
-            if let Some(context) = context {
-                context.add_satisfied_pull(pulled);
-            }
-        });
-        queue.reclassify(entry, productive);
-        pulled
-    }
-
-    #[inline]
-    fn service_batch(mut self, out: &mut PullBuffer<'_>, demand: u64) -> u64 {
-        let Self {
-            queue,
-            entry,
-            claim,
-            hold_for_request,
-            stopped: pull_stopped,
-        } = &mut self;
-        let entry = entry.as_mut().expect("the entry is held until dropped");
-        let claim = claim.as_mut().expect("the claim is held until dropped");
-        let was_productive = entry.productive;
-        let observing = Observing::begin(claim.owner());
-        out.reset_stopped();
-        let result = entry.handle.pull_batch(claim, out, demand);
-        let stopped = out.was_stopped();
-        *pull_stopped = stopped;
-        *hold_for_request = stopped || result.unwrap_or(0) == 0;
-        let productive = match result {
-            Some(0) if !stopped => observing.pushed(),
-            Some(0) | None => was_productive,
-            Some(_) => true,
-        };
-        let pulled = result.unwrap_or(0);
         drop(observing);
         FlowContext::with(|context| {
             if let Some(context) = context {
