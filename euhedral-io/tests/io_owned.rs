@@ -23,9 +23,11 @@ use std::time::{Duration, Instant};
 
 use euhedral_core::frames::{Frame, FrameBox, FrameHeader};
 use euhedral_core::generics::LatticeSource;
-use euhedral_io::{AsyncIo, Create, IoBackend, IoDoneOwned, OpenSpec, OwnedFile, RawFile};
+use euhedral_io::{
+    AsyncIo, Create, IoBackend, IoDoneOwned, OpenSpec, OwnedFile, RawFile, ReadOptions,
+};
 #[cfg(target_os = "linux")]
-use euhedral_io::{IoMemory, MAX_PIECE, ReadOptions};
+use euhedral_io::{IoMemory, MAX_PIECE};
 
 /// The default piece (`DEFAULT_PIECE`): a read of more is cut.
 const PIECE: usize = 256 * 1024;
@@ -516,4 +518,70 @@ fn backend_is_queryable_portably() {
     assert_eq!(IoBackend::from_u8(backend.as_u8()), Some(backend));
     assert_eq!(u8::from(backend), backend.as_u8());
     assert!(!backend.to_string().is_empty());
+}
+
+fn read_into_offset_overflow_refused_and_boundary_accepted_on(open: fn() -> Arc<AsyncIo>) {
+    let io = open();
+    let data = content(64);
+    let (_scratch, file) = open_file(&io, "offset-overflow", &data);
+
+    for (offset, len) in [(u64::MAX - 10, 32usize), (u64::MAX, 1usize)] {
+        let refused = io
+            .read_into(
+                raw(&file),
+                offset,
+                vec![SENTINEL; len],
+                Box::new(|_| unreachable!("overflowing read_into must not start")),
+            )
+            .unwrap_err();
+        assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+        let msg = refused.error.to_string();
+        assert!(msg.contains(&offset.to_string()), "msg={msg}");
+        assert!(msg.contains(&len.to_string()), "msg={msg}");
+        assert_eq!(refused.buf, vec![SENTINEL; len]);
+        assert_eq!(io.pending(), 0);
+
+        let refused = io
+            .read_into_with(
+                raw(&file),
+                offset,
+                vec![SENTINEL; len],
+                ReadOptions::with_piece(16),
+                Box::new(|_| unreachable!("overflowing read_into_with must not start")),
+            )
+            .unwrap_err();
+        assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+        let msg = refused.error.to_string();
+        assert!(msg.contains(&offset.to_string()), "msg={msg}");
+        assert!(msg.contains(&len.to_string()), "msg={msg}");
+        assert_eq!(refused.buf, vec![SENTINEL; len]);
+        assert_eq!(io.pending(), 0);
+    }
+
+    // Exact boundary `offset + len == u64::MAX` is not refused at entry for overflow.
+    let boundary = u64::MAX - 32;
+    let slot = Arc::new(Mutex::new(None));
+    let landing = slot.clone();
+    io.read_into(
+        raw(&file),
+        boundary,
+        vec![SENTINEL; 32],
+        Box::new(move |done| {
+            *landing.lock().unwrap() = Some(done);
+            Ended::frame(3)
+        }),
+    )
+    .expect("exact u64::MAX boundary must not be refused at entry");
+    drain(&io);
+    let done = slot.lock().unwrap().take().expect("the read ended");
+    assert!(done.result.is_err());
+    assert_eq!(done.buf.unwrap(), vec![SENTINEL; 32]);
+    assert_eq!(io.pending(), 0);
+}
+
+#[test]
+fn read_into_offset_overflow_refused_and_boundary_accepted() {
+    for open in common::engines() {
+        read_into_offset_overflow_refused_and_boundary_accepted_on(open);
+    }
 }
