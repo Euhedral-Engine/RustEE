@@ -1,9 +1,15 @@
-//! xxHash64 building blocks shared by every hasher (`AbstractHasher` upstream).
+//! xxHash64 (`XXH64`) hasher building blocks (`AbstractHasher` upstream) and the standalone
+//! xxHash32 (`XXH32`) avalanche mixer.
 //!
-//! All arithmetic wraps, matching Java `long` overflow semantics, and hashes are unsigned so `>>>`
-//! becomes a plain `>>`.
+//! All arithmetic wraps, matching Java `long` / `int` overflow semantics, and hashes are unsigned
+//! so `>>>` becomes a plain `>>`.
 
 pub const BASE_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// 32-bit golden ratio constant (`0x9E37_79B9`, the top 32 bits of [`BASE_SEED`]).
+///
+/// Returned by [`crate::hasher_api::mix32_with_zero_check`] when [`crate::hasher_api::mix32`]
+/// produces `0`.
 pub const BASE_SEED32: u32 = 0x9E37_79B9;
 
 // xxHash64 primes
