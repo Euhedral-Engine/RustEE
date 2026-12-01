@@ -8,7 +8,9 @@ use crate::latency::Recorders;
 use euhedral_core::frames::{Frame, FrameBox, FrameHeader, TypedFrame};
 use euhedral_core::generics::{DownstreamSlot, LatticeReceiver, LatticeSource, SourceCell};
 use euhedral_data_structures::atomics::CachePadded;
-use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
+use euhedral_data_structures::queues::{
+    Consumer, Multi, PointerMpscQueue, PointerSlot, Producer, Single,
+};
 use euhedral_hardware_utils::affinity;
 use euhedral_hardware_utils::util::CpuSet;
 use std::cell::{Cell, UnsafeCell};
@@ -211,7 +213,7 @@ impl Tally {
 
 /// Where a finished frame goes back to: its source's queue. Leaked once per source, so that finishing a frame touches
 /// no reference count that every worker shares; a benchmark process builds a handful.
-type Home = &'static Producer<TypedFrame<NoOpFrame>, Multi>;
+type Home = &'static Producer<TypedFrame<NoOpFrame>, Multi, PointerSlot<TypedFrame<NoOpFrame>>>;
 
 /// A frame that does nothing, and counts itself when it finishes (`NoOpFrame` upstream).
 pub struct NoOpFrame {
@@ -275,13 +277,18 @@ impl Frame for NoOpFrame {
     #[inline]
     fn recycle(frame: TypedFrame<Self>) {
         match frame.home {
-            // The queue is unbounded: a frame always fits.
-            Some(home) => {
-                let _ = home.offer(frame);
-            }
             None => pool_put(frame),
+            // Outlined so the pooled path stays compact and avoids jumping over inlined `mp_reserve`.
+            Some(home) => offer_home(home, frame),
         }
     }
+}
+
+/// Returns a circulating frame to its source's unbounded MPSC queue.
+#[inline(never)]
+fn offer_home(home: Home, frame: TypedFrame<NoOpFrame>) {
+    // The queue is unbounded: a frame always fits.
+    let _ = home.offer(frame);
 }
 
 /// The finished frames of a pooled source, per thread: a frame goes back to the pool of the thread that finished it
@@ -426,23 +433,11 @@ pub fn generate(
 /// consumer, and the banked demand.
 struct Inner {
     /// The queue the finished frames come back to; `None` for a pooled source.
-    frames: Option<Consumer<TypedFrame<NoOpFrame>, Single>>,
+    frames: Option<Consumer<TypedFrame<NoOpFrame>, Single, PointerSlot<TypedFrame<NoOpFrame>>>>,
     /// Banked demand; `u64::MAX` is unbounded. The demand a request leaves unmet stays banked for the next one.
     demand: u64,
     /// The pushes made so far; every [`SAMPLE_EVERY`]th is timed, the first included.
     pushes: u64,
-}
-
-impl Inner {
-    /// Whether the next push is timed, and counts it. Which pushes are timed is the source's to decide: a frame that
-    /// was timed once is not timed again, because a pooled source pushes the frames that came back last, not the ones
-    /// it made first, so what a frame is does not say how often it runs.
-    #[inline]
-    fn next_push_is_timed(&mut self) -> bool {
-        let timed = self.pushes.is_multiple_of(SAMPLE_EVERY);
-        self.pushes = self.pushes.wrapping_add(1);
-        timed
-    }
 }
 
 /// A source that pushes a fixed set of [`NoOpFrame`]s over and over (`RepeatingSink` upstream): a request or pull takes
@@ -474,7 +469,7 @@ impl RepeatingSource {
         // Many workers return frames; the one request or pull in progress takes them.
         // `length + 1` ensures the single-chunk window (`chunk_len - 1`) fits all `length` frames
         // without allocating a second chunk, and pooling 2 chunks absorbs any transient burst.
-        let queue = MpscQueue::with_pool((length + 1).next_power_of_two(), 2);
+        let queue = PointerMpscQueue::with_pool((length + 1).next_power_of_two(), 2);
         let home: Home = Box::leak(Box::new(queue.producer()));
         for frame in generate(id_hash, length, seed, tally, latency, home) {
             let _ = home.offer(frame);
@@ -519,47 +514,121 @@ impl RepeatingSource {
         })
     }
 
-    /// The next frame to push, if there is one.
-    #[inline]
-    fn next_frame(&self, inner: &mut Inner) -> Option<TypedFrame<NoOpFrame>> {
-        match (&mut inner.frames, &self.maker) {
-            (Some(frames), _) => frames.poll(),
-            (None, Some(maker)) => Some(pool_take().unwrap_or_else(|| maker.fresh())),
-            (None, None) => None,
-        }
-    }
-
-    /// Gives back a frame the source took and did not push.
-    #[inline]
-    fn give_back(&self, frame: TypedFrame<NoOpFrame>) {
-        match self.home {
-            Some(home) => {
-                let _ = home.offer(frame);
-            }
-            None => pool_put(frame),
-        }
-    }
-
     /// Pushes frames to the receiver while demand is banked and frames are back.
     #[inline]
     fn push_banked(&self, inner: &mut Inner) {
         let Some(receiver) = self.downstream.receiver() else {
             return;
         };
+        if let Some(frames) = inner.frames.as_mut() {
+            self.push_banked_queued(frames, &mut inner.demand, &mut inner.pushes, receiver);
+        } else if let Some(maker) = &self.maker {
+            self.push_banked_pooled(maker, &mut inner.demand, &mut inner.pushes, receiver);
+        }
+    }
+
+    #[inline(never)]
+    fn push_banked_queued(
+        &self,
+        frames: &mut Consumer<TypedFrame<NoOpFrame>, Single, PointerSlot<TypedFrame<NoOpFrame>>>,
+        demand: &mut u64,
+        pushes: &mut u64,
+        receiver: &Arc<dyn LatticeReceiver>,
+    ) {
         while !self.downstream.is_complete() {
-            if inner.demand == 0 {
+            if *demand == 0 {
                 return;
             }
-            let Some(mut frame) = self.next_frame(inner) else {
+            let Some(mut frame) = frames.poll() else {
                 return;
             };
-            if inner.demand != u64::MAX {
-                inner.demand -= 1;
+            if *demand != u64::MAX {
+                *demand -= 1;
             }
-            frame.stamp(inner.next_push_is_timed());
+            frame.stamp(take_timed_push(pushes));
             receiver.push(frame.into_box());
         }
     }
+
+    #[inline(never)]
+    fn push_banked_pooled(
+        &self,
+        maker: &Maker,
+        demand: &mut u64,
+        pushes: &mut u64,
+        receiver: &Arc<dyn LatticeReceiver>,
+    ) {
+        while !self.downstream.is_complete() {
+            if *demand == 0 {
+                return;
+            }
+            let mut frame = pool_take().unwrap_or_else(|| maker.fresh());
+            if *demand != u64::MAX {
+                *demand -= 1;
+            }
+            frame.stamp(take_timed_push(pushes));
+            receiver.push(frame.into_box());
+        }
+    }
+
+    #[inline(never)]
+    fn pull_queued(
+        &self,
+        frames: &mut Consumer<TypedFrame<NoOpFrame>, Single, PointerSlot<TypedFrame<NoOpFrame>>>,
+        pushes: &mut u64,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
+        demand: u64,
+    ) -> u64 {
+        let mut taken = 0;
+        while taken < demand && !self.downstream.is_complete() {
+            let Some(mut frame) = frames.poll() else {
+                break;
+            };
+            if stop(frame.as_box()) {
+                // Left in the source, behind the others: the frames of this source are interchangeable.
+                if let Some(home) = self.home {
+                    offer_home(home, frame);
+                }
+                break;
+            }
+            frame.stamp(take_timed_push(pushes));
+            consumer(frame.into_box());
+            taken += 1;
+        }
+        taken
+    }
+
+    #[inline(never)]
+    fn pull_pooled(
+        &self,
+        maker: &Maker,
+        pushes: &mut u64,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
+        demand: u64,
+    ) -> u64 {
+        let mut taken = 0;
+        while taken < demand && !self.downstream.is_complete() {
+            let mut frame = pool_take().unwrap_or_else(|| maker.fresh());
+            if stop(frame.as_box()) {
+                pool_put(frame);
+                break;
+            }
+            frame.stamp(take_timed_push(pushes));
+            consumer(frame.into_box());
+            taken += 1;
+        }
+        taken
+    }
+}
+
+/// Whether the next push is timed, advancing `pushes`.
+#[inline]
+fn take_timed_push(pushes: &mut u64) -> bool {
+    let timed = (*pushes).is_multiple_of(SAMPLE_EVERY);
+    *pushes = pushes.wrapping_add(1);
+    timed
 }
 
 impl LatticeSource for RepeatingSource {
@@ -574,22 +643,15 @@ impl LatticeSource for RepeatingSource {
         stop: &mut dyn FnMut(&FrameBox) -> bool,
         demand: u64,
     ) -> u64 {
-        let mut inner = self.inner.enter();
-        let mut taken = 0;
-        while taken < demand && !self.downstream.is_complete() {
-            let Some(mut frame) = self.next_frame(&mut inner) else {
-                break;
-            };
-            if stop(frame.as_box()) {
-                // Left in the source, behind the others: the frames of this source are interchangeable.
-                self.give_back(frame);
-                break;
-            }
-            frame.stamp(inner.next_push_is_timed());
-            consumer(frame.into_box());
-            taken += 1;
+        let mut guard = self.inner.enter();
+        let inner = &mut *guard;
+        if let Some(frames) = inner.frames.as_mut() {
+            self.pull_queued(frames, &mut inner.pushes, consumer, stop, demand)
+        } else if let Some(maker) = &self.maker {
+            self.pull_pooled(maker, &mut inner.pushes, consumer, stop, demand)
+        } else {
+            0
         }
-        taken
     }
 
     fn request(&self, demand: u64) {

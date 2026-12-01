@@ -7,7 +7,7 @@
 //! Every method is `unsafe` because it relies on a role contract that the handles in `queue.rs`
 //! enforce: one single-producer (`sp_*`) caller at a time, one single-consumer (`sc_*`) caller at a time.
 
-use super::chunk::{Chunk, ChunkPool, FULL, LINK, Slot};
+use super::chunk::{Chunk, ChunkPool, FULL, LINK, SlotStorage, TaggedSlot};
 use super::queue::Sink;
 use super::queue_utils::{INCREMENT, MAX_SIZE, RESIZING, SHIFT, round_chunk_size};
 use crate::atomics::CachePadded;
@@ -16,15 +16,15 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 /// State only the consumer writes; producers read `head` to learn how much room there is.
-struct ConsumerState<T> {
+struct ConsumerState<T, S: SlotStorage<T> = TaggedSlot<T>> {
     head: AtomicU64,
-    head_chunk: UnsafeCell<*mut Chunk<T>>,
+    head_chunk: UnsafeCell<*mut Chunk<T, S>>,
 }
 
 /// State only the producer (or, for multiple producers, the one resizing) writes.
-struct ProducerState<T> {
+struct ProducerState<T, S: SlotStorage<T> = TaggedSlot<T>> {
     epoch: AtomicU64,
-    tail_chunk: AtomicPtr<Chunk<T>>,
+    tail_chunk: AtomicPtr<Chunk<T, S>>,
 }
 
 /// Fixed at construction and read by every operation.
@@ -41,8 +41,8 @@ struct Config {
 
 /// Written only occasionally: the pool at chunk boundaries, the role flags when a handle is made, and
 /// the statistics. Kept off the hot lines so that traffic never invalidates them.
-pub(crate) struct Shared<T> {
-    pool: ChunkPool<T>,
+pub(crate) struct Shared<T, S: SlotStorage<T> = TaggedSlot<T>> {
+    pool: ChunkPool<T, S>,
     chunks_allocated: AtomicUsize,
     pub(crate) producer_taken: AtomicBool,
     pub(crate) consumer_taken: AtomicBool,
@@ -71,20 +71,20 @@ pub(crate) struct Shared<T> {
 /// | 5     | `shared`: pool, statistics, role flags | the allocator, which is its own padded queue upstream |
 /// | 6     | `mc_lock`                       | `mcFlag` + the `MultiConsumer` padding |
 #[repr(C)]
-pub(crate) struct Core<T> {
+pub(crate) struct Core<T, S: SlotStorage<T> = TaggedSlot<T>> {
     tail: CachePadded<AtomicU64>,
-    consumer: CachePadded<ConsumerState<T>>,
-    producer: CachePadded<ProducerState<T>>,
+    consumer: CachePadded<ConsumerState<T, S>>,
+    producer: CachePadded<ProducerState<T, S>>,
     config: CachePadded<Config>,
-    pub(crate) shared: CachePadded<Shared<T>>,
+    pub(crate) shared: CachePadded<Shared<T, S>>,
     /// Zero, or the token of the thread currently acting as the consumer of a multi-consumer queue.
     mc_lock: CachePadded<AtomicU64>,
 }
 
-unsafe impl<T: Send> Send for Core<T> {}
-unsafe impl<T: Send> Sync for Core<T> {}
+unsafe impl<T: Send, S: SlotStorage<T>> Send for Core<T, S> {}
+unsafe impl<T: Send, S: SlotStorage<T>> Sync for Core<T, S> {}
 
-impl<T> Core<T> {
+impl<T, S: SlotStorage<T>> Core<T, S> {
     /// An unbounded queue whose chunks hold `round_chunk_size(chunk_size)` ring slots.
     pub(crate) fn new(chunk_size: usize, max_pooled_chunks: usize) -> Self {
         let chunk_len = round_chunk_size(chunk_size.max(2) as u64) as usize;
@@ -222,7 +222,21 @@ impl<T> Core<T> {
         ((position & self.config.chunk_mask) >> SHIFT) as usize
     }
 
-    fn allocate_chunk(&self) -> *mut Chunk<T> {
+    /// Returns a reference to the slot at `position` in `chunk` without bounds checking.
+    ///
+    /// # Safety
+    ///
+    /// `chunk` must belong to this `Core` so `chunk.slots.len() == self.config.chunk_len`.
+    #[inline]
+    unsafe fn slot_at<'a>(&self, chunk: &'a Chunk<T, S>, position: u64) -> &'a S {
+        let idx = self.index(position);
+        debug_assert!(idx < chunk.slots.len());
+        // SAFETY: `self.config.chunk_mask == ((chunk_len - 1) << SHIFT)` with `chunk_len` a power
+        // of two, so `idx = ((position & chunk_mask) >> SHIFT) < chunk_len == chunk.slots.len()`.
+        unsafe { chunk.slots.get_unchecked(idx) }
+    }
+
+    fn allocate_chunk(&self) -> *mut Chunk<T, S> {
         let chunk = self.shared.pool.pop().unwrap_or_else(|| {
             self.shared.chunks_allocated.fetch_add(1, Ordering::Relaxed);
             Chunk::new(self.config.chunk_len)
@@ -236,7 +250,7 @@ impl<T> Core<T> {
     ///
     /// `chunk` must be a chunk of this queue whose slots are all `EMPTY` and whose `next` is null, and
     /// the caller must not touch it afterwards: a producer may reuse it at once.
-    unsafe fn release_chunk(&self, chunk: *mut Chunk<T>) {
+    unsafe fn release_chunk(&self, chunk: *mut Chunk<T, S>) {
         self.shared.pool.push(unsafe { Box::from_raw(chunk) });
     }
 
@@ -245,11 +259,11 @@ impl<T> Core<T> {
     /// # Safety
     ///
     /// The caller must own that slot, which is free, and `next` must be a fresh chunk.
-    unsafe fn link(&self, old: *mut Chunk<T>, next: *mut Chunk<T>, position: u64) {
+    unsafe fn link(&self, old: *mut Chunk<T, S>, next: *mut Chunk<T, S>, position: u64) {
         let old = unsafe { &*old };
         // Published by the release store on the slot just below.
         old.next.store(next, Ordering::Relaxed);
-        unsafe { old.slots[self.index(position)].link() };
+        unsafe { self.slot_at(old, position).link() };
     }
 
     // ----- Single producer -----
@@ -268,7 +282,7 @@ impl<T> Core<T> {
             }
         }
         let chunk = unsafe { &*self.producer.tail_chunk.load(Ordering::Relaxed) };
-        unsafe { chunk.slots[self.index(tail)].publish(item) };
+        unsafe { self.slot_at(chunk, tail).publish(item) };
         self.tail.store(tail + INCREMENT, Ordering::Release);
         Ok(())
     }
@@ -299,7 +313,7 @@ impl<T> Core<T> {
             for _ in 0..count {
                 // SAFETY: `count <= drain.remaining()`, so the cursor stays below `original_len`.
                 let item = unsafe { drain.take_next() };
-                unsafe { chunk.slots[self.index(position)].publish(item) };
+                unsafe { self.slot_at(chunk, position).publish(item) };
                 position += INCREMENT;
             }
             self.tail.store(position, Ordering::Release);
@@ -343,7 +357,7 @@ impl<T> Core<T> {
     pub(crate) unsafe fn mp_offer(&self, item: T) -> Result<(), T> {
         match unsafe { self.mp_reserve(INCREMENT) } {
             Reservation::Reserved { chunk, tail, .. } => {
-                unsafe { (*chunk).slots[self.index(tail)].publish(item) };
+                unsafe { self.slot_at(&*chunk, tail).publish(item) };
                 Ok(())
             }
             Reservation::Full => Err(item),
@@ -374,7 +388,7 @@ impl<T> Core<T> {
                         // `count <= drain.remaining()`.
                         let item = unsafe { drain.take_next() };
                         let position = tail + (i as u64) * INCREMENT;
-                        unsafe { chunk.slots[self.index(position)].publish(item) };
+                        unsafe { self.slot_at(chunk, position).publish(item) };
                     }
                 }
             }
@@ -385,7 +399,8 @@ impl<T> Core<T> {
     /// Claims between one slot and `wanted` counter units of room at the tail, never more than the
     /// current epoch allows. Starts a new chunk when the ring is full and the queue is unbounded; that
     /// producer claims the first slot of the new chunk.
-    unsafe fn mp_reserve(&self, wanted: u64) -> Reservation<T> {
+    #[inline]
+    unsafe fn mp_reserve(&self, wanted: u64) -> Reservation<T, S> {
         loop {
             let tail = self.tail.load(Ordering::Acquire);
             if tail & RESIZING != 0 {
@@ -447,7 +462,9 @@ impl<T> Core<T> {
 
     /// Installs a new tail chunk. The caller has set the resizing flag in the tail, which keeps every
     /// other producer out, and `old` is the tail chunk: the tail has not moved since it was read.
-    unsafe fn mp_resize(&self, old: *mut Chunk<T>, tail: u64) -> Reservation<T> {
+    #[cold]
+    #[inline(never)]
+    unsafe fn mp_resize(&self, old: *mut Chunk<T, S>, tail: u64) -> Reservation<T, S> {
         let next = self.allocate_chunk();
         self.producer.tail_chunk.store(next, Ordering::Relaxed);
         self.producer
@@ -569,25 +586,40 @@ impl<T> Core<T> {
     }
 
     /// The slot at `head` if it holds a published element, retiring finished chunks on the way.
-    unsafe fn sc_slot(&self, head: u64) -> Option<&Slot<T>> {
+    #[inline]
+    unsafe fn sc_slot(&self, head: u64) -> Option<&S> {
         loop {
             let chunk_ptr = unsafe { *self.consumer.head_chunk.get() };
             let chunk = unsafe { &*chunk_ptr };
-            let slot = &chunk.slots[self.index(head)];
+            let slot = unsafe { self.slot_at(chunk, head) };
             match slot.state() {
                 FULL => return Some(slot),
-                LINK => {
-                    // `next` was stored before the slot was published as LINK.
-                    let next = chunk.next.load(Ordering::Acquire);
-                    unsafe { slot.clear_link() };
-                    chunk.next.store(std::ptr::null_mut(), Ordering::Relaxed);
-                    unsafe { *self.consumer.head_chunk.get() = next };
-                    unsafe { self.release_chunk(chunk_ptr) };
-                }
+                LINK => unsafe { self.sc_advance_chunk(chunk_ptr, head) },
                 // EMPTY: nothing has been published here yet.
                 _ => return None,
             }
         }
+    }
+
+    /// Follows a `LINK` slot to the next chunk and retires the finished chunk.
+    ///
+    /// # Safety
+    ///
+    /// `chunk_ptr` must be the current `head_chunk`, its slot at `head` must be `LINK`, and the
+    /// caller must be the sole consumer.
+    #[cold]
+    #[inline(never)]
+    unsafe fn sc_advance_chunk(&self, chunk_ptr: *mut Chunk<T, S>, head: u64) {
+        let next = {
+            let chunk = unsafe { &*chunk_ptr };
+            // `next` was stored before the slot was published as LINK.
+            let next = chunk.next.load(Ordering::Acquire);
+            unsafe { self.slot_at(chunk, head).clear_link() };
+            chunk.next.store(std::ptr::null_mut(), Ordering::Relaxed);
+            next
+        };
+        unsafe { *self.consumer.head_chunk.get() = next };
+        unsafe { self.release_chunk(chunk_ptr) };
     }
 }
 
@@ -613,10 +645,10 @@ fn thread_token() -> u64 {
 }
 
 /// What a producer got from [`Core::mp_reserve`].
-enum Reservation<T> {
+enum Reservation<T, S: SlotStorage<T>> {
     /// `count` counter units starting at `tail`, all in `chunk`.
     Reserved {
-        chunk: *mut Chunk<T>,
+        chunk: *mut Chunk<T, S>,
         tail: u64,
         count: u64,
     },
@@ -717,7 +749,7 @@ impl Drop for HeadCommit<'_> {
     }
 }
 
-impl<T> Drop for Core<T> {
+impl<T, S: SlotStorage<T>> Drop for Core<T, S> {
     fn drop(&mut self) {
         // Only the chain from the head chunk is live; the chunk drop drops any elements still in it.
         let mut chunk = *self.consumer.head_chunk.get_mut();

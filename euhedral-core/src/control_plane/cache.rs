@@ -8,7 +8,10 @@ use crate::utils::FlowContext;
 use crate::utils::math::{ewma, unsigned_multiply_high};
 use crate::utils::spin_wait;
 use euhedral_data_structures::atomics::CachePadded;
-use euhedral_data_structures::queues::partitioned::{PartitionedMpscQueue, PartitionedProducer};
+use euhedral_data_structures::queues::PointerSlot;
+use euhedral_data_structures::queues::partitioned::{
+    PartitionedPointerMpscQueue, PartitionedProducer,
+};
 use euhedral_data_structures::queues::queue::{Consumer, Multi, Single};
 use euhedral_data_structures::sync::{ClaimCell, ClaimGuard, HotScope};
 use euhedral_hardware_utils::monitor::CoreSnapshot;
@@ -19,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::{fmt, mem, ptr};
 
-type Partition = Consumer<FrameBox, Single>;
+type Partition = Consumer<FrameBox, Single, PointerSlot<FrameBox>>;
 
 /// The smallest chunk, in frames, a partition is sized to.
 const MIN_CHUNK: usize = 512;
@@ -137,8 +140,8 @@ pub struct ControlPlaneCache {
     config: CacheConfig,
     directory: Arc<CacheDirectory>,
     edge: LatticeEdge,
-    queue: PartitionedMpscQueue<FrameBox>,
-    producer: PartitionedProducer<FrameBox, Multi>,
+    queue: PartitionedPointerMpscQueue<FrameBox>,
+    producer: PartitionedProducer<FrameBox, Multi, PointerSlot<FrameBox>>,
     /// One claim per partition, as Java's `pLocks`: a consumer holds a partition while it takes from it, and
     /// another that finds it held passes it over.
     partitions: Box<[CachePadded<ClaimCell<Partition>>]>,
@@ -173,7 +176,7 @@ impl ControlPlaneCache {
         let topology = directory.topology();
         let partitions = config.partitions().get();
         let chunk_size = chunk_size(config, topology.cache_layout(cpu), smt_enabled);
-        let queue = PartitionedMpscQueue::<FrameBox>::with_pool(
+        let queue = PartitionedPointerMpscQueue::<FrameBox>::with_pool(
             partitions,
             chunk_size,
             config.max_pooled_chunks(),

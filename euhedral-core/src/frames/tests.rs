@@ -552,3 +552,74 @@ fn compact_origin_round_trips_none_and_some() {
         );
     }
 }
+
+#[test]
+fn pointer_queues_carry_frame_box_and_typed_frame_with_8_byte_slots() {
+    use euhedral_data_structures::queues::{
+        PartitionedPointerMpscQueue, PointerMpscQueue, PointerSlot,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    assert_eq!(size_of::<PointerSlot<FrameBox>>(), 8);
+    assert_eq!(size_of::<PointerSlot<TypedFrame<DummyFrame>>>(), 8);
+
+    struct Tracked {
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for Tracked {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    impl Frame for Tracked {}
+
+    let drops = Arc::new(AtomicUsize::new(0));
+    let queue = PointerMpscQueue::<TypedFrame<Tracked>>::with_pool(4, 2);
+    let producer = queue.producer();
+    let mut consumer = queue.consumer();
+
+    for id in 0..10_u64 {
+        let frame = TypedFrame::new(
+            FrameHeader::new(id),
+            Tracked {
+                drops: drops.clone(),
+            },
+        );
+        assert!(producer.offer(frame).is_ok());
+    }
+    assert_eq!(consumer.peek().unwrap().header().id_hash(), 0);
+    for expected in 0..7_u64 {
+        let frame = consumer.poll().expect("typed frame");
+        assert_eq!(frame.header().id_hash(), expected);
+        drop(frame);
+    }
+    assert_eq!(drops.load(Ordering::Acquire), 7);
+    // Drop with 3 TypedFrames remaining in the queue.
+    drop(consumer);
+    drop(producer);
+    drop(queue);
+    assert_eq!(drops.load(Ordering::Acquire), 10);
+
+    // PartitionedPointerMpscQueue with FrameBox across multiple partitions and chunks.
+    let pqueue = PartitionedPointerMpscQueue::<FrameBox>::with_pool(2, 4, 1);
+    let pprod = pqueue.producer();
+    let mut pcons = pqueue.consumer();
+    for id in 0..12_u64 {
+        let frame = FrameBox::new(
+            FrameHeader::new(id),
+            Tracked {
+                drops: drops.clone(),
+            },
+        );
+        assert!(pprod.offer_to((id as usize) % 2, frame).is_ok());
+    }
+    assert_eq!(pcons.peek_partition(0).unwrap().header().id_hash(), 0);
+    assert_eq!(pcons.peek_partition(1).unwrap().header().id_hash(), 1);
+    let mut drained = Vec::new();
+    pcons.drain_all(|frame| drained.push(frame.header().id_hash()));
+    drained.sort_unstable();
+    assert_eq!(drained, (0..12).collect::<Vec<_>>());
+    assert_eq!(drops.load(Ordering::Acquire), 22);
+}

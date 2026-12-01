@@ -27,10 +27,12 @@ use std::sync::atomic::{AtomicUsize, Ordering, fence};
 
 /// State that only a source's `pull` and `request` (and actions `serialize` runs) touch.
 ///
-/// Entry takes a claim, a compare-and-set of the entering thread's token into `inside` (`SeqCst`),
-/// and the guard's drop gives it back (`Release` store of 0; [`SourceGuard::release_seq_cst`] uses
-/// a `SeqCst` store and fence for Dekker wakeups). The state is reached only through a guard, so
-/// at most one `&mut T` exists at a time in every build.
+/// Entry takes a claim, a compare-and-set of the entering thread's token into `inside` (`SeqCst` on
+/// success and failure, so a failed claim participates in the `SeqCst` total order for Dekker
+/// wakeups), and the guard's drop gives it back (`Release` store of 0;
+/// [`SourceGuard::release_seq_cst`] uses a `Release` store and `SeqCst` fence for Dekker wakeups).
+/// The state is reached only through a guard, so at most one `&mut T` exists at a time in every
+/// build.
 pub struct SourceCell<T> {
     value: UnsafeCell<T>,
     /// The token of the thread inside, or 0.
@@ -144,15 +146,15 @@ unsafe impl<T: Send> Send for SourceGuard<'_, T> {}
 unsafe impl<T: Sync> Sync for SourceGuard<'_, T> {}
 
 impl<T> SourceGuard<'_, T> {
-    /// Gives the claim back like a drop, then fences: reads of other state that follow (`Acquire`
-    /// loads of a queue's counters, a completion flag) are ordered after the release, as they are
-    /// after a Java volatile write. A holder that goes on to look for work a refused caller left
-    /// for it (a pending request) releases this way.
+    /// Gives the claim back with a release store followed by a sequentially consistent fence: reads
+    /// of other state that follow (`Acquire` loads of a queue's counters, a completion flag) are
+    /// ordered after the release with a single StoreLoad barrier. A holder that goes on to look for
+    /// work a refused caller left for it (a pending request) releases this way.
     #[inline]
     pub fn release_seq_cst(self) {
         let cell = self.cell;
         mem::forget(self);
-        cell.inside.store(0, Ordering::SeqCst);
+        cell.inside.store(0, Ordering::Release);
         fence(Ordering::SeqCst);
     }
 }

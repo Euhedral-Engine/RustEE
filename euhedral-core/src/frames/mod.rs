@@ -62,6 +62,7 @@ pub use pipeline::{Completion, Outcome, PipelineBuilder, PipelineFrame, Status};
 pub use runnable::{RunnableFrame, Task};
 
 use crate::flow_control::RoutingPolicy;
+use euhedral_data_structures::queues::{CompactPointer, PointerSlot};
 use euhedral_hardware_utils::topology::CpuInfo;
 use euhedral_hashing::hasher_api;
 use std::any::{Any, TypeId};
@@ -620,12 +621,32 @@ unsafe fn drop_erased<F: Frame>(ptr: NonNull<FrameHead>) {
 ///
 /// The [`FrameHeader`] sits at offset 0 of the allocation so routing, liveness checks, and
 /// placement read or mutate it with no virtual dispatch.
+#[repr(transparent)]
 pub struct FrameBox {
     ptr: NonNull<FrameHead>,
 }
 
 // SAFETY: `FrameBox` owns a `FrameInner<F>` where `F: Frame` requires `Send` and `FrameHeader: Send`.
 unsafe impl Send for FrameBox {}
+
+// SAFETY: `FrameBox` is `#[repr(transparent)]` over `NonNull<FrameHead>` and
+// `align_of::<FrameHead>() >= 2`, so `into_raw` returns a non-null, at-least-2-byte-aligned
+// pointer with full `FrameInner<F>` provenance matching `FrameBox`'s in-memory representation.
+unsafe impl CompactPointer for FrameBox {
+    #[inline]
+    fn into_raw(self) -> *mut u8 {
+        let this = ManuallyDrop::new(self);
+        this.ptr.as_ptr().cast::<u8>()
+    }
+
+    #[inline]
+    unsafe fn from_raw(ptr: *mut u8) -> Self {
+        // SAFETY: caller guarantees `ptr` came from `FrameBox::into_raw` and is non-null.
+        Self {
+            ptr: unsafe { NonNull::new_unchecked(ptr.cast::<FrameHead>()) },
+        }
+    }
+}
 
 impl FrameBox {
     /// Allocates a new frame with `header` and `body`.
@@ -777,9 +798,29 @@ impl fmt::Debug for FrameBox {
 /// Converting between `TypedFrame<F>` and [`FrameBox`] moves the 8-byte pointer with zero
 /// reallocation, so pooled frames recycle back to their pool as `TypedFrame<F>` and are
 /// re-dispatched as `FrameBox` without allocating.
+#[repr(transparent)]
 pub struct TypedFrame<F> {
     raw: FrameBox,
     _marker: PhantomData<F>,
+}
+
+// SAFETY: `TypedFrame<F>` is `#[repr(transparent)]` over `FrameBox` (plus zero-sized
+// `PhantomData<F>`), preserving the same non-null, at-least-2-byte-aligned pointer representation
+// and provenance.
+unsafe impl<F: Frame> CompactPointer for TypedFrame<F> {
+    #[inline]
+    fn into_raw(self) -> *mut u8 {
+        self.raw.into_raw()
+    }
+
+    #[inline]
+    unsafe fn from_raw(ptr: *mut u8) -> Self {
+        // SAFETY: caller guarantees `ptr` came from `TypedFrame::<F>::into_raw`.
+        Self {
+            raw: unsafe { FrameBox::from_raw(ptr) },
+            _marker: PhantomData,
+        }
+    }
 }
 
 impl<F: Frame> TypedFrame<F> {
@@ -948,10 +989,13 @@ const _: () = {
     assert!(size_of::<FrameHeader>() <= 32);
     assert!(offset_of!(FrameHead, vtable) == 32);
     assert!(size_of::<FrameHead>() == 40);
+    assert!(align_of::<FrameHead>() >= 2);
     assert!(size_of::<FrameBox>() == size_of::<usize>());
     assert!(size_of::<Option<FrameBox>>() == size_of::<usize>());
+    assert!(size_of::<PointerSlot<FrameBox>>() == 8);
     assert!(size_of::<TypedFrame<DummyFrame>>() == size_of::<usize>());
     assert!(size_of::<Option<TypedFrame<DummyFrame>>>() == size_of::<usize>());
+    assert!(size_of::<PointerSlot<TypedFrame<DummyFrame>>>() == 8);
 };
 
 /// The routing hash [`FrameHeader::randomize_hash`] gives a frame with `id_hash` and `seed`.

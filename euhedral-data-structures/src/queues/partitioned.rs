@@ -2,28 +2,38 @@
 //!
 //! Producers pick a partition; consumers visit them in order. There is no ordering between partitions.
 
+use super::chunk::{PointerSlot, SlotStorage, TaggedSlot};
 use super::queue::{Consumer, Multi, Producer, Queue, Role, Single};
 use super::queue_utils::unsigned_multiply_high;
 use crate::atomics::thread_random;
 
 /// Single producer, single consumer.
-pub type PartitionedSpscQueue<T> = PartitionedQueue<T, Single, Single>;
+pub type PartitionedSpscQueue<T> = PartitionedQueue<T, Single, Single, TaggedSlot<T>>;
 /// Multiple producers, single consumer.
-pub type PartitionedMpscQueue<T> = PartitionedQueue<T, Multi, Single>;
+pub type PartitionedMpscQueue<T> = PartitionedQueue<T, Multi, Single, TaggedSlot<T>>;
 /// Single producer, multiple consumers.
-pub type PartitionedSpmcQueue<T> = PartitionedQueue<T, Single, Multi>;
+pub type PartitionedSpmcQueue<T> = PartitionedQueue<T, Single, Multi, TaggedSlot<T>>;
 /// Multiple producers, multiple consumers.
-pub type PartitionedMpmcQueue<T> = PartitionedQueue<T, Multi, Multi>;
+pub type PartitionedMpmcQueue<T> = PartitionedQueue<T, Multi, Multi, TaggedSlot<T>>;
+
+/// Single producer, single consumer backed by single-word [`PointerSlot`]s.
+pub type PartitionedPointerSpscQueue<T> = PartitionedQueue<T, Single, Single, PointerSlot<T>>;
+/// Multiple producers, single consumer backed by single-word [`PointerSlot`]s.
+pub type PartitionedPointerMpscQueue<T> = PartitionedQueue<T, Multi, Single, PointerSlot<T>>;
+/// Single producer, multiple consumers backed by single-word [`PointerSlot`]s.
+pub type PartitionedPointerSpmcQueue<T> = PartitionedQueue<T, Single, Multi, PointerSlot<T>>;
+/// Multiple producers, multiple consumers backed by single-word [`PointerSlot`]s.
+pub type PartitionedPointerMpmcQueue<T> = PartitionedQueue<T, Multi, Multi, PointerSlot<T>>;
 
 /// An unbounded queue made of independent partitions.
 ///
 /// Every partition is a separate [`Queue`] with its own allocation and its own padded state, so
 /// partitions never share a cache line with each other.
-pub struct PartitionedQueue<T, P: Role, C: Role> {
-    queues: Vec<Queue<T, P, C>>,
+pub struct PartitionedQueue<T, P: Role, C: Role, S: SlotStorage<T> = TaggedSlot<T>> {
+    queues: Vec<Queue<T, P, C, S>>,
 }
 
-impl<T, P: Role, C: Role> PartitionedQueue<T, P, C> {
+impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
     /// One partition whose chunks hold `chunk_size` slots, with no chunk pooling.
     pub fn new(chunk_size: usize) -> Self {
         Self::with_pool(1, chunk_size, 0)
@@ -50,19 +60,19 @@ impl<T, P: Role, C: Role> PartitionedQueue<T, P, C> {
 
     /// The queue behind one partition, for a producer or consumer that owns just that partition.
     #[inline]
-    pub fn partition(&self, partition: usize) -> &Queue<T, P, C> {
+    pub fn partition(&self, partition: usize) -> &Queue<T, P, C, S> {
         &self.queues[partition]
     }
 
     /// A producer for every partition. For a [`Single`] producer this takes every partition's role.
-    pub fn producer(&self) -> PartitionedProducer<T, P> {
+    pub fn producer(&self) -> PartitionedProducer<T, P, S> {
         PartitionedProducer {
             producers: self.queues.iter().map(Queue::producer).collect(),
         }
     }
 
     /// A consumer for every partition. For a [`Single`] consumer this takes every partition's role.
-    pub fn consumer(&self) -> PartitionedConsumer<T, C> {
+    pub fn consumer(&self) -> PartitionedConsumer<T, C, S> {
         PartitionedConsumer {
             consumers: self.queues.iter().map(Queue::consumer).collect(),
         }
@@ -106,13 +116,13 @@ impl<T, P: Role, C: Role> PartitionedQueue<T, P, C> {
 }
 
 /// The producing side of a [`PartitionedQueue`].
-pub struct PartitionedProducer<T, P: Role> {
-    producers: Vec<Producer<T, P>>,
+pub struct PartitionedProducer<T, P: Role, S: SlotStorage<T> = TaggedSlot<T>> {
+    producers: Vec<Producer<T, P, S>>,
 }
 
 macro_rules! partitioned_producer {
     ($role:ty, $recv:ty) => {
-        impl<T> PartitionedProducer<T, $role> {
+        impl<T, S: SlotStorage<T>> PartitionedProducer<T, $role, S> {
             /// Appends `item` to the named partition.
             #[inline]
             pub fn offer_to(self: $recv, partition: usize, item: T) -> Result<(), T> {
@@ -140,7 +150,7 @@ macro_rules! partitioned_producer {
 partitioned_producer!(Single, &mut Self);
 partitioned_producer!(Multi, &Self);
 
-impl<T> Clone for PartitionedProducer<T, Multi> {
+impl<T, S: SlotStorage<T>> Clone for PartitionedProducer<T, Multi, S> {
     fn clone(&self) -> Self {
         Self {
             producers: self.producers.clone(),
@@ -149,13 +159,13 @@ impl<T> Clone for PartitionedProducer<T, Multi> {
 }
 
 /// The consuming side of a [`PartitionedQueue`].
-pub struct PartitionedConsumer<T, C: Role> {
-    consumers: Vec<Consumer<T, C>>,
+pub struct PartitionedConsumer<T, C: Role, S: SlotStorage<T> = TaggedSlot<T>> {
+    consumers: Vec<Consumer<T, C, S>>,
 }
 
 macro_rules! partitioned_consumer {
     ($role:ty, $recv:ty) => {
-        impl<T> PartitionedConsumer<T, $role> {
+        impl<T, S: SlotStorage<T>> PartitionedConsumer<T, $role, S> {
             /// Removes the oldest published element of one partition.
             #[inline]
             pub fn poll_partition(self: $recv, partition: usize) -> Option<T> {
@@ -268,7 +278,7 @@ macro_rules! partitioned_consumer {
 partitioned_consumer!(Single, &mut Self);
 partitioned_consumer!(Multi, &Self);
 
-impl<T> PartitionedConsumer<T, Single> {
+impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
     /// The oldest published element of one partition, left in place.
     #[inline]
     pub fn peek_partition(&mut self, partition: usize) -> Option<&T> {
@@ -284,7 +294,7 @@ impl<T> PartitionedConsumer<T, Single> {
     }
 }
 
-impl<T> PartitionedConsumer<T, Multi> {
+impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
     /// Runs `look` on the oldest published element of one partition.
     #[inline]
     pub fn peek_partition_with<R>(
@@ -310,7 +320,7 @@ impl<T> PartitionedConsumer<T, Multi> {
     }
 }
 
-impl<T> Clone for PartitionedConsumer<T, Multi> {
+impl<T, S: SlotStorage<T>> Clone for PartitionedConsumer<T, Multi, S> {
     fn clone(&self) -> Self {
         Self {
             consumers: self.consumers.clone(),
