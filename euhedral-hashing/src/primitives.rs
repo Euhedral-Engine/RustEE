@@ -4,6 +4,7 @@
 //! becomes a plain `>>`.
 
 pub const BASE_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
+pub const BASE_SEED32: u32 = 0x9E37_79B9;
 
 // xxHash64 primes
 pub(crate) const P1: u64 = 0x9E37_79B1_85EB_CA87;
@@ -11,6 +12,10 @@ pub(crate) const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
 pub(crate) const P3: u64 = 0x1656_67B1_9E37_79F9;
 pub(crate) const P4: u64 = 0x85EB_CA77_C2B2_AE63;
 pub(crate) const P5: u64 = 0x27D4_EB2F_1656_67C5;
+
+// xxHash32 avalanche primes
+pub(crate) const P32_2: u32 = 0x85EB_CA77;
+pub(crate) const P32_3: u32 = 0xC2B2_AE3D;
 
 #[inline]
 pub(crate) fn merge(v1: u64, v2: u64, v3: u64, v4: u64) -> u64 {
@@ -68,6 +73,16 @@ pub(crate) fn mix(hash: u64) -> u64 {
     h ^= h >> 29;
     h = h.wrapping_mul(P3);
     h ^ (h >> 32)
+}
+
+#[inline]
+pub(crate) const fn mix32(hash: u32) -> u32 {
+    let mut h = hash;
+    h ^= h >> 15;
+    h = h.wrapping_mul(P32_2);
+    h ^= h >> 13;
+    h = h.wrapping_mul(P32_3);
+    h ^ (h >> 16)
 }
 
 #[inline]
@@ -166,5 +181,67 @@ mod tests {
         assert_eq!(combine(1, 2), 0x653da2852392b6ee);
         assert_eq!(combine(2, 1), 0x3644b2eb76fefa1c);
         assert_eq!(combine(u64::MAX, i64::MIN as u64), 0x88055b16556ec944);
+    }
+
+    #[test]
+    fn constants_match_xxhash32_primes_and_base_seed() {
+        assert_eq!(P32_2, 2_246_822_519);
+        assert_eq!(P32_3, 3_266_489_917);
+        assert_eq!(BASE_SEED32, 2_654_435_769);
+        assert_eq!(BASE_SEED32, (BASE_SEED >> 32) as u32);
+    }
+
+    #[test]
+    fn mix32_matches_known_answer_vectors() {
+        const ZERO: u32 = mix32(0);
+        const ONE: u32 = mix32(1);
+        assert_eq!(ZERO, 0);
+        assert_eq!(ONE, 0x606d_18a8);
+        assert_eq!(mix32(u32::MAX), 0x0173_fb23);
+        assert_eq!(mix32(i32::MAX as u32), 0x39ad_c485);
+        assert_eq!(mix32(i32::MIN as u32), 0x22cc_2014);
+        assert_eq!(mix32(0x1234_5678), 0x7979_f230);
+    }
+
+    #[test]
+    fn mix32_is_invertible_over_u32() {
+        // Exact modular inverses mod 2^32 of P32_2 and P32_3.
+        const P32_2_INV: u32 = 0xB6C9_2F47;
+        const P32_3_INV: u32 = 0xA89E_D915;
+
+        assert_eq!(P32_2.wrapping_mul(P32_2_INV), 1);
+        assert_eq!(P32_3.wrapping_mul(P32_3_INV), 1);
+
+        let unmix32 = |hash: u32| -> u32 {
+            let mut h = hash;
+            h ^= h >> 16;
+            h = h.wrapping_mul(P32_3_INV);
+            h ^= h >> 13;
+            h ^= h >> 26;
+            h = h.wrapping_mul(P32_2_INV);
+            h ^= h >> 15;
+            h ^ (h >> 30)
+        };
+
+        for edge in [
+            0,
+            1,
+            u32::MAX,
+            u32::MAX - 1,
+            i32::MAX as u32,
+            i32::MIN as u32,
+            0x1234_5678,
+            BASE_SEED32,
+            P32_2,
+            P32_3,
+        ] {
+            assert_eq!(unmix32(mix32(edge)), edge);
+            assert_eq!(mix32(unmix32(edge)), edge);
+        }
+
+        for x in 0..65_536u32 {
+            assert_eq!(unmix32(mix32(x)), x);
+            assert_eq!(mix32(unmix32(x)), x);
+        }
     }
 }
