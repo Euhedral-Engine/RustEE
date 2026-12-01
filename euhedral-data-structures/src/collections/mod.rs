@@ -7,16 +7,20 @@
 //!   [`Slab`], `Vec`, or slice via [`SlotStore`].
 //! - [`IndexPool`]: preallocated fixed-capacity free-index stack with `O(1)` double-release
 //!   protection.
+//! - [`U32SlotMap`]: fixed power-of-two capacity open-addressing `u32 -> usize` hash map with
+//!   bitmask indexing and tombstone-free backward-shift deletion.
 
 mod index_pool;
 mod indexed_heap;
 mod intrusive_list;
 mod slab;
+mod u32_slot_map;
 
 pub use index_pool::IndexPool;
 pub use indexed_heap::{IndexedHeap, IndexedHeapIter};
 pub use intrusive_list::{ListHead, ListIter, ListLink, SlotStore};
 pub use slab::{Slab, SlabDrain, SlabIter, SlabIterMut};
+pub use u32_slot_map::{SlotMapCapacityError, SlotMapFull, U32SlotMap, U32SlotMapIter};
 
 /// Compiles and runs the examples in the module README as doctests.
 #[cfg(doctest)]

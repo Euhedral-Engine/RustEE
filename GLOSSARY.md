@@ -13,16 +13,16 @@ frames, sources and receivers, ingest sources, edges, the lattice, metrics.
 
 | Layer | Crate | What it gives you | Implementation terms |
 |---|---|---|---|
-| 0 | [`euhedral-data-structures`](euhedral-data-structures/README.md) | Lock-free queues with safe role handles, plain hot-path collections (`IndexedHeap`, `Slab`, intrusive `ListHead`/`ListLink`, `IndexPool`), claim cells, padded atomics, the lifecycle locks that keep locks off the frame path. | [glossary](euhedral-data-structures/GLOSSARY.md) |
-| 0 | [`euhedral-hashing`](euhedral-hashing/README.md) | xxHash64 hashes for ids, routing keys and fingerprints, equal to the Java port's. | [glossary](euhedral-hashing/GLOSSARY.md) |
-| 1 | [`euhedral-hardware-utils`](euhedral-hardware-utils/README.md) | The machine's topology, CPU sets, thread pinning and a monitor of CPU pressure. | [glossary](euhedral-hardware-utils/GLOSSARY.md) |
-| 2 | [`euhedral-core`](euhedral-core/README.md) | Frames and their lifecycle, sources and receivers, the lattice that runs each frame on one pinned worker, ingest sources, executors, metrics. | [glossary](euhedral-core/GLOSSARY.md) |
-| 3 | [`euhedral-graph`](euhedral-graph/README.md) | No-wait dataflow on the lattice: completions, in-order conclusion, lakes, device lanes, stage graphs. | [glossary](euhedral-graph/GLOSSARY.md) |
-| 3 | [`euhedral-io`](euhedral-io/README.md) | File and socket I/O whose completions are frames. | [glossary](euhedral-io/GLOSSARY.md) |
-| 4 | [`euhedral-net`](euhedral-net/README.md) | HTTP/1.1 messages, a strict incremental request and response parser and a writer, a server and a client. A reply can be streamed piece by piece. | [glossary](euhedral-net/GLOSSARY.md) |
-| 4 | [`euhedral-memory`](euhedral-memory/README.md) | Planned memory: budgets, owners, claims, admission, arenas, tiers, a leak check. | [glossary](euhedral-memory/GLOSSARY.md) |
-| 5 | [`euhedral-gpu`](euhedral-gpu/README.md) | GPU streams as lanes, markers, retirement as frames, kernels loaded at run time, recorded graphs. | [glossary](euhedral-gpu/GLOSSARY.md) |
-| 6 | [`euhedral-benchmarks`](euhedral-benchmarks/README.md) | End-to-end benchmarks of the control plane. | [glossary](euhedral-benchmarks/GLOSSARY.md) |
+| 0 | [`euhedral-hashing`](euhedral-hashing/README.md) | xxHash64 and 32-bit `XXH32` avalanche mixing for ids, routing keys, slot maps, and fingerprints, equal to the Java port's. | [glossary](euhedral-hashing/GLOSSARY.md) |
+| 1 | [`euhedral-data-structures`](euhedral-data-structures/README.md) | Lock-free queues with safe role handles, plain hot-path collections (`IndexedHeap`, `Slab`, intrusive `ListHead`/`ListLink`, `IndexPool`, `U32SlotMap`), claim cells, padded atomics, the lifecycle locks that keep locks off the frame path. | [glossary](euhedral-data-structures/GLOSSARY.md) |
+| 2 | [`euhedral-hardware-utils`](euhedral-hardware-utils/README.md) | The machine's topology, CPU sets, thread pinning and a monitor of CPU pressure. | [glossary](euhedral-hardware-utils/GLOSSARY.md) |
+| 3 | [`euhedral-core`](euhedral-core/README.md) | Frames and their lifecycle, sources and receivers, the lattice that runs each frame on one pinned worker, ingest sources, executors, metrics. | [glossary](euhedral-core/GLOSSARY.md) |
+| 4 | [`euhedral-graph`](euhedral-graph/README.md) | No-wait dataflow on the lattice: completions, in-order conclusion, lakes, device lanes, stage graphs. | [glossary](euhedral-graph/GLOSSARY.md) |
+| 4 | [`euhedral-io`](euhedral-io/README.md) | File and socket I/O whose completions are frames. | [glossary](euhedral-io/GLOSSARY.md) |
+| 5 | [`euhedral-net`](euhedral-net/README.md) | HTTP/1.1 messages, a strict incremental request and response parser and a writer, a server and a client. A reply can be streamed piece by piece. | [glossary](euhedral-net/GLOSSARY.md) |
+| 5 | [`euhedral-memory`](euhedral-memory/README.md) | Planned memory: budgets, owners, claims, admission, arenas, tiers, a leak check. | [glossary](euhedral-memory/GLOSSARY.md) |
+| 6 | [`euhedral-gpu`](euhedral-gpu/README.md) | GPU streams as lanes, markers, retirement as frames, kernels loaded at run time, recorded graphs. | [glossary](euhedral-gpu/GLOSSARY.md) |
+| 7 | [`euhedral-benchmarks`](euhedral-benchmarks/README.md) | End-to-end benchmarks of the control plane. | [glossary](euhedral-benchmarks/GLOSSARY.md) |
 
 ## What RustEE handles for you
 
@@ -247,7 +247,15 @@ A lane is a `LaneSource`, and the source owns the lane's submitter.
 
 ## Terms, by layer
 
-### Layer 0: queues, claims, locks, hashing
+### Layer 0: hashing
+
+**hashing** ([`euhedral-hashing`](euhedral-hashing/src/lib.rs)): xxHash64 and 32-bit `XXH32` avalanche
+mixing for routing keys, ordered-chain ids, slot maps, and vectors, matching the Java hashers. Strings
+hash as UTF-16, `_pair` functions chain multi-part keys, `mix_with_zero_check` never returns zero (which
+is what `randomize_hash` mixes a seed with), and `mix32` provides 32-bit bijective avalanche mixing.
+Details: [`euhedral-hashing` glossary](euhedral-hashing/GLOSSARY.md).
+
+### Layer 1: queues, collections, claims, locks
 
 **queue** ([`queues::queue`](euhedral-data-structures/src/queues/queue.rs)): the lock-free FIFO
 `Queue<T, P, C>` (`SpscQueue`, `MpscQueue`, `SpmcQueue`, `MpmcQueue`). It hands out role handles: a
@@ -278,12 +286,7 @@ for its guard's lifetime; `leave()` suspends the scopes for a lifecycle step a f
 nothing in a release build. Tests that provoke a violation on purpose install
 `HotScope::install_violation_hook`.
 
-**hashing** ([`euhedral-hashing`](euhedral-hashing/src/lib.rs)): xxHash64 for routing keys, ordered-chain
-ids and vectors, identical to the Java hashers. Strings hash as UTF-16, `_pair` functions chain multi-part
-keys, and `mix_with_zero_check` never returns zero, which is what `randomize_hash` mixes a seed with.
-Details: [`euhedral-hashing` glossary](euhedral-hashing/GLOSSARY.md).
-
-### Layer 1: the machine
+### Layer 2: the machine
 
 **topology** ([`Topology`](euhedral-hardware-utils/src/topology/mod.rs)): the machine's logical CPUs,
 cores, sockets and caches. Logical CPU ids are the OS ids and may be sparse; `cpu_span()` is the highest id
@@ -298,7 +301,7 @@ monitor: [`euhedral-hardware-utils` glossary](euhedral-hardware-utils/GLOSSARY.m
 **CPU set** ([`CpuSet`](euhedral-hardware-utils/src/util/cpu_set.rs)): an immutable set of logical CPU ids.
 `LatticeConfig::allowed_cpus` is one.
 
-### Layer 2: `euhedral-core`
+### Layer 3: `euhedral-core`
 
 #### Frames
 
@@ -543,7 +546,7 @@ to return: the body of the work, not `do_finally` and not the time from ingest t
 `time_execute` to opt in. Upstream named a smoothed per-cycle form `.execution.latency`; RustEE does not
 use that name.
 
-### Layer 3: dataflow
+### Layer 4: dataflow
 
 #### Completions and I/O
 
@@ -676,7 +679,7 @@ quantum from retiring while any clone lives, so a later quantum's external edge 
 Drop it when nothing will depend on the quantum, and drop held refs on a kill or at the end of the stream,
 or that quantum never retires.
 
-### Layer 4: memory
+### Layer 5: memory
 
 **planner** ([`Planner`](euhedral-memory/src/planner.rs)): one process's accounting of memory by location
 and owner. It decides; it never allocates and never waits. Budgets and owner totals are atomics, owner
@@ -726,7 +729,7 @@ asynchronous copy of a resident to another tier: the destination slot is claimed
 released once the copy retired. Spills (to make room or on a give-back order) and bring-backs are moves the
 mover plans itself. Completions are frames of the `Moves` source.
 
-### Layer 4: HTTP/1.1
+### Layer 5: HTTP/1.1
 
 **message parser** ([`RequestParser`, `ResponseParser`](euhedral-net/src/parse.rs)): a pure state machine that is fed
 bytes in any split and yields one message at a time. It consumes only the current message and returns how many bytes
@@ -749,7 +752,7 @@ out, so one piece is in flight at most and the producer sets the pace; the serve
 chunked on HTTP/1.1, ended by the close on HTTP/1.0 and absent for HEAD. A stream dropped before its end is cut, and the
 connection closes. A held stream keeps the server from reporting its stop, as an unanswered request does.
 
-### Layer 5: the GPU
+### Layer 6: the GPU
 
 **GPU stream** ([`Stream`](euhedral-gpu/src/api.rs), [`CudaStream`](euhedral-gpu/src/cuda/stream.rs)): an
 ordered queue of device work and a lane of a `LanePool`, split in two. Its **queue** (`DeviceQueue`, shared
