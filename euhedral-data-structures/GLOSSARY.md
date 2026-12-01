@@ -52,9 +52,10 @@ free-index stack over `0..capacity` with a 1-bit-per-slot occupancy bitset that 
 out-of-bounds releases in `O(1)`.
 
 **u32 slot map** ([`U32SlotMap`](src/collections/u32_slot_map.rs)): a fixed power-of-two capacity
-open-addressing `u32 -> usize` hash map sized to `(2 * max_entries).next_power_of_two()` with
-bitmask indexing, full `u32` x `usize` key/value support (no sentinels), and tombstone-free
-backward-shift deletion so steady-state operations allocate nothing and probe chains do not degrade.
+open-addressing `u32 -> usize` hash map sized to `(2 * max_entries).next_power_of_two()`, hashing
+keys with `euhedral_hashing::hasher_api::mix32` (32-bit `XXH32` avalanche) and bitmask indexing,
+with full `u32` x `usize` key/value support (no sentinels) and tombstone-free backward-shift
+deletion so steady-state operations allocate nothing and probe chains do not degrade.
 
 ## Lock policy
 

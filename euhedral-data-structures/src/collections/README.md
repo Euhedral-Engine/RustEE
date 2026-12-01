@@ -11,7 +11,7 @@ in steady state once capacity is established.
 | [`Slab`](slab.rs) | Dense slot table with stable `usize` indices and an intrusive free list stored inside vacant slots (no separate free-list allocation). |
 | [`ListHead`, `ListLink`, `SlotStore`](intrusive_list.rs) | Intrusive doubly-linked lists indexing into a `Slab`, `Vec`, or slice; multiple lists can share one backing store, and nodes can embed multiple `ListLink`s. |
 | [`IndexPool`](index_pool.rs) | Fixed-capacity free-index stack over `0..capacity` with a compact bitset refusing duplicate or out-of-bounds releases in `O(1)`. |
-| [`U32SlotMap`](u32_slot_map.rs) | Fixed power-of-two capacity open-addressing `u32 -> usize` hash map with bitmask indexing and tombstone-free backward-shift deletion (`<= 50%` load factor, zero steady-state allocations). |
+| [`U32SlotMap`](u32_slot_map.rs) | Fixed power-of-two capacity open-addressing `u32 -> usize` hash map hashed with `euhedral_hashing::hasher_api::mix32` (32-bit `XXH32` avalanche), bitmask indexing, and tombstone-free backward-shift deletion (`<= 50%` load factor, zero steady-state allocations). |
 
 ## Examples
 

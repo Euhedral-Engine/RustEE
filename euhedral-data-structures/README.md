@@ -7,9 +7,10 @@ fields in the same order.
 
 **Terms.** The [top-level glossary](../GLOSSARY.md) covers the terms a user meets; this crate's [`GLOSSARY.md`](GLOSSARY.md) covers its implementation-level terms.
 
-**Where it sits.** No dependencies except `loom` under `--cfg loom`. It holds the padded atomics, the chunked
-queues in the four producer/consumer role pairs (single or multiple on each side), partitioned queues, the
-cells and claims that threads meet at (`sync`), and plain zero-steady-state-allocation collections
+**Where it sits.** Depends on `euhedral-hashing` (for 32-bit key mixing in `U32SlotMap`), plus
+`loom` under `--cfg loom`. It holds the padded atomics, the chunked queues in the four
+producer/consumer role pairs (single or multiple on each side), partitioned queues, the cells and
+claims that threads meet at (`sync`), and plain zero-steady-state-allocation collections
 (`collections`).
 
 ## Modules
@@ -100,8 +101,8 @@ steady-state heap allocations once warmed up or preallocated:
 - **`IndexPool`**: a preallocated fixed-capacity free-index stack over `0..capacity` guarded by a
   compact occupancy bitset so duplicate or out-of-bounds releases are refused in `O(1)`.
 - **`U32SlotMap`**: a fixed power-of-two capacity open-addressing `u32 -> usize` hash map sized to
-  `(2 * max_entries).next_power_of_two()` with bitmask indexing and tombstone-free backward-shift
-  deletion.
+  `(2 * max_entries).next_power_of_two()`, hashing keys with `euhedral_hashing::hasher_api::mix32`
+  (32-bit `XXH32` avalanche), bitmask indexing, and tombstone-free backward-shift deletion.
 
 ```rust
 use std::cmp::Reverse;

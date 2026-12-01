@@ -7,6 +7,8 @@ use std::iter::FusedIterator;
 use std::mem::size_of;
 use std::slice::Iter;
 
+use euhedral_hashing::hasher_api::mix32;
+
 /// One table entry storing a `(u32, usize)` pair with an explicit occupancy flag so the full
 /// `u32` key domain and full `usize` value domain are valid without reserved sentinels.
 #[derive(Clone, Copy, Debug)]
@@ -25,7 +27,7 @@ const EMPTY_SLOT: Slot = Slot {
 /// Largest power-of-two slot table supported on this target.
 ///
 /// Bounded by both Rust's allocation limit (`isize::MAX` bytes) and the 32-bit output range of
-/// `mix32` so every bucket index bit receives mixed entropy.
+/// [`mix32`] so every bucket index bit receives mixed entropy.
 const fn max_supported_table_capacity() -> usize {
     let max_by_layout = (isize::MAX as usize) / size_of::<Slot>();
     let layout_pow2 = 1usize << (usize::BITS - 1 - max_by_layout.leading_zeros());
@@ -39,18 +41,6 @@ const fn max_supported_table_capacity() -> usize {
     } else {
         layout_pow2
     }
-}
-
-/// Bijective 32-bit finalizer (Murmur3 `fmix32`) spreading sequential odd or even keys uniformly
-/// across power-of-two bucket masks.
-#[inline]
-fn mix32(mut x: u32) -> u32 {
-    x ^= x >> 16;
-    x = x.wrapping_mul(0x85EB_CA6B);
-    x ^= x >> 13;
-    x = x.wrapping_mul(0xC2B2_AE35);
-    x ^= x >> 16;
-    x
 }
 
 /// Error returned when [`U32SlotMap::with_max_entries`] receives an invalid entry limit.
@@ -104,8 +94,9 @@ impl Error for SlotMapFull {}
 ///
 /// Preallocates a single `Box<[Slot]>` sized to `(2 * max_entries).next_power_of_two()` at
 /// construction so the load factor never exceeds `50%` and at least half the table remains vacant.
-/// All keys in `0..=u32::MAX` and all values in `0..=usize::MAX` are supported without reserved
-/// sentinels.
+/// Keys are hashed with [`euhedral_hashing::hasher_api::mix32`] (the 32-bit `XXH32` avalanche
+/// finalizer) and masked to the power-of-two table size. All keys in `0..=u32::MAX` and all values
+/// in `0..=usize::MAX` are supported without reserved sentinels.
 ///
 /// Removals restore contiguous linear-probe chains by shifting displaced successors backward
 /// (Knuth Algorithm R) instead of leaving tombstones, so probe chains do not degrade under
@@ -620,13 +611,31 @@ mod tests {
         let via_into_iter: HashMap<u32, usize> = (&map).into_iter().collect();
         assert_eq!(via_into_iter, expected);
 
-        // FusedIterator check after exhaustion.
+        // ExactSizeIterator, mid-iteration Clone, and FusedIterator checks.
         let mut iter = map.iter();
         assert_eq!(iter.len(), 4);
-        for _ in 0..4 {
-            assert!(iter.next().is_some());
+        let first = iter.next().unwrap();
+        assert_eq!(iter.len(), 3);
+        let second = iter.next().unwrap();
+        assert_eq!(iter.len(), 2);
+
+        let mid_clone = iter.clone();
+        assert_eq!(mid_clone.len(), 2);
+        let remaining_from_clone: Vec<(u32, usize)> = mid_clone.collect();
+
+        let mut remaining_from_orig = Vec::with_capacity(2);
+        for expected_remaining in [1usize, 0] {
+            remaining_from_orig.push(iter.next().unwrap());
+            assert_eq!(iter.len(), expected_remaining);
         }
-        assert_eq!(iter.len(), 0);
+        assert_eq!(remaining_from_clone, remaining_from_orig);
+
+        let mut combined = vec![first, second];
+        combined.extend(remaining_from_orig);
+        assert_eq!(
+            combined.into_iter().collect::<HashMap<u32, usize>>(),
+            expected
+        );
         assert_eq!(iter.next(), None);
         assert_eq!(iter.next(), None);
 

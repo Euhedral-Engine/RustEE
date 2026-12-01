@@ -8,19 +8,21 @@
 
 use std::path::PathBuf;
 
-/// Layer 0 holds the lock-free data structures and the hashing; the hardware utilities use the data structures'
-/// lifecycle locks, so they are layer 1. Each layer builds on the ones below it.
+/// Layer 0 holds hashing (`euhedral-hashing`, zero workspace dependencies); layer 1 holds the
+/// lock-free data structures (`euhedral-data-structures`, which uses `euhedral-hashing` for
+/// `U32SlotMap`); layer 2 holds the hardware utilities (which use the data structures' lifecycle
+/// locks). Each higher layer builds only on layers below it.
 const LAYERS: &[(&str, u8)] = &[
-    ("euhedral-data-structures", 0),
     ("euhedral-hashing", 0),
-    ("euhedral-hardware-utils", 1),
-    ("euhedral-core", 2),
-    ("euhedral-graph", 3),
-    ("euhedral-io", 3),
-    ("euhedral-memory", 4),
-    ("euhedral-net", 4),
-    ("euhedral-gpu", 5),
-    ("euhedral-benchmarks", 6),
+    ("euhedral-data-structures", 1),
+    ("euhedral-hardware-utils", 2),
+    ("euhedral-core", 3),
+    ("euhedral-graph", 4),
+    ("euhedral-io", 4),
+    ("euhedral-memory", 5),
+    ("euhedral-net", 5),
+    ("euhedral-gpu", 6),
+    ("euhedral-benchmarks", 7),
 ];
 
 fn layer(name: &str) -> Option<u8> {
