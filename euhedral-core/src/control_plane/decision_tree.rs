@@ -118,6 +118,12 @@ impl BodyCost {
         self.reset();
     }
 
+    /// Consumes `count` unsampled frame bodies in one step if none of them falls on a sample.
+    #[inline]
+    pub(super) fn try_skip_batch(&mut self, count: u64) -> bool {
+        self.watch.try_skip_n(count)
+    }
+
     /// Runs `body`, which is one body's execution, and records its time when the watch times this
     /// one. The time is taken also when `body` panics.
     #[inline]
@@ -391,6 +397,12 @@ impl DecisionTree {
     #[cfg(test)]
     pub(super) fn body_cost_mut(&mut self) -> &mut BodyCost {
         &mut self.body_cost
+    }
+
+    /// Consumes `count` unsampled frame bodies in one step if none of them falls on a sample.
+    #[inline]
+    pub(super) fn try_skip_batch(&mut self, count: u64) -> bool {
+        self.body_cost.try_skip_batch(count)
     }
 
     /// Runs `body`, one frame body's execution, timing a sample of them into the cost estimate.

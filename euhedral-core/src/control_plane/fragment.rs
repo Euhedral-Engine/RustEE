@@ -1,7 +1,10 @@
 use super::cache::{CacheDirectory, ControlPlaneCache};
 use super::decision_tree::{BodyCost, BodyCostView, DecisionTree, ExecutionPath};
 use crate::config::{CloneConfig, CloneLivenessRegistry, FragmentConfig};
-use crate::flow_control::{LatticeEdge, LatticeHotSource, UpstreamQueue, UpstreamRegistry};
+use crate::flow_control::{
+    LatticeEdge, LatticeHotSource, ThreadQueueHandle, UpstreamQueue, UpstreamRegistry, ViewHandle,
+};
+use crate::frames::FrameBox;
 use crate::generics::{CloneableObject, LatticeSource};
 use crate::metrics::{
     ExecutionMetrics, FlowStats, Meter, MeterSource, MetricsRegistry, ServiceTimeSink,
@@ -31,6 +34,8 @@ const EMPTY_PARK: Duration = Duration::from_micros(15);
 const NO_SNAPSHOT: i64 = i64::MIN;
 /// How often [`ControlPlaneFragment::reset`] checks on the worker.
 const RESET_POLL: Duration = Duration::from_micros(5);
+/// Maximum frames buffered per chunk before handing them to [`LatticeHotSource::accept_batch`].
+const EXEC_BATCH_CAP: usize = 64;
 
 /// Why a fragment could not be built.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -353,27 +358,28 @@ impl ControlPlaneFragment {
             BodyCost::publishing_to(self.body_cost.clone()),
         );
         let mut cycle = Cycle::new(self.cpu.wrapping_add(1), self.execution_metrics());
+        let mut worker = WorkerContext::new(&self.registry);
         FlowContext::initialize();
         // The executors this worker pushes to time each frame's execute into its summary.
         let _service_time = self.metrics.clone().map(ServiceTimeSink::install);
         self.initialized.store(true, Ordering::Release);
         while self.running.load(Ordering::Acquire) && !affinity::is_interrupted() {
-            self.run_cycle(&mut policy, &mut cycle);
+            self.run_cycle(&mut policy, &mut cycle, &mut worker);
         }
     }
 
-    fn run_cycle(&self, policy: &mut DecisionTree, cycle: &mut Cycle) {
+    fn run_cycle(&self, policy: &mut DecisionTree, cycle: &mut Cycle, worker: &mut WorkerContext) {
         // A reset is lifecycle work; the cycle proper is the hot path.
-        self.handle_reset_request(policy, cycle);
+        self.handle_reset_request(policy, cycle, worker);
         let _hot = HotScope::enter();
         // The cycle's drain: what the lattice's cells changed to since the last cycle (a new routing generation, a
         // parent, a cache) reaches this worker's view now, and the values it replaced are let go of. One load when
         // nothing changed.
-        self.registry.refresh_view();
+        worker.refresh_view(&self.registry);
 
         let half_life = policy.idle_policy().contention_half_life();
-        let (contention, upstreams) = self
-            .with_queue(|queue| {
+        let (contention, upstreams) = worker
+            .with_queue(&self.registry, |queue| {
                 (
                     queue.adaptive_contention(cycle.now, half_life),
                     queue.cached_upstream_count(),
@@ -391,18 +397,20 @@ impl ControlPlaneFragment {
         let polls = self.config.polls();
         if limit > 0 && !self.cache.is_drained() {
             let count = self.timed(&mut run, cycle, policy, |policy, output| {
-                let mut accept = |frame| policy.timed_body(|| output.accept(frame));
                 if polls {
+                    let mut accept = |frame| policy.timed_body(|| output.accept(frame));
                     self.cache.poll(&mut accept, limit)
                 } else {
-                    self.cache.greedy(&mut accept, limit)
+                    drain_chunked(&mut worker.batch, limit, policy, output, |batch, chunk| {
+                        self.cache.greedy(|frame| batch.push(frame), chunk)
+                    })
                 }
             });
             limit -= count;
         }
 
-        let (productive, upstreams) = self
-            .with_queue(|queue| {
+        let (productive, upstreams) = worker
+            .with_queue(&self.registry, |queue| {
                 (
                     queue.productive_handle_count(),
                     queue.cached_upstream_count(),
@@ -428,20 +436,33 @@ impl ControlPlaneFragment {
             ExecutionPath::Direct => {
                 if limit > 0 {
                     self.timed(&mut run, cycle, policy, |policy, output| {
-                        self.cache.upstream_pull(
-                            |frame| policy.timed_body(|| output.accept(frame)),
-                            limit,
-                        )
+                        let registry = &self.registry;
+                        let queue_handle = &worker.queue;
+                        drain_chunked(&mut worker.batch, limit, policy, output, |batch, chunk| {
+                            with_worker_queue(queue_handle, registry, |queue| {
+                                self.cache.upstream_pull_batch_on(
+                                    queue,
+                                    batch,
+                                    EXEC_BATCH_CAP,
+                                    chunk,
+                                )
+                            })
+                            .unwrap_or(0)
+                        })
                     });
                 }
                 if run.processed == 0 {
-                    self.cache.request(cycle.batch_size);
+                    worker.with_queue(&self.registry, |queue| {
+                        self.cache.request_on(queue, cycle.batch_size)
+                    });
                 }
             }
             ExecutionPath::Staged
                 if limit > 0 && self.cache.local_cache_count() <= cycle.batch_size =>
             {
-                self.cache.request(cycle.batch_size);
+                worker.with_queue(&self.registry, |queue| {
+                    self.cache.request_on(queue, cycle.batch_size)
+                });
                 cycle.now = Instant::now();
             }
             _ => {}
@@ -451,19 +472,24 @@ impl ControlPlaneFragment {
             let cursor = cycle.neighbor_cursor;
             cycle.neighbor_cursor = cursor.wrapping_add(1);
             self.timed(&mut run, cycle, policy, |policy, output| {
-                let mut accept = |frame| policy.timed_body(|| output.accept(frame));
                 if polls {
+                    let mut accept = |frame| policy.timed_body(|| output.accept(frame));
                     self.cache.work_steal_polled(&mut accept, limit, cursor)
                 } else {
-                    self.cache.work_steal(&mut accept, limit, cursor)
+                    drain_chunked(&mut worker.batch, limit, policy, output, |batch, chunk| {
+                        self.cache
+                            .work_steal(|frame| batch.push(frame), chunk, cursor)
+                    })
                 }
             });
         }
 
         if run.processed == 0 {
             if path == ExecutionPath::Idle {
-                let park = self
-                    .with_queue(|queue| policy.idle_park(queue, cycle.now, registered, productive))
+                let park = worker
+                    .with_queue(&self.registry, |queue| {
+                        policy.idle_park(queue, cycle.now, registered, productive)
+                    })
                     .unwrap_or(policy.idle_policy().idle_park());
                 #[allow(clippy::disallowed_methods, reason = "JAVA-BACKOFF")]
                 thread::park_timeout(park);
@@ -474,7 +500,8 @@ impl ControlPlaneFragment {
             }
             let park = policy.idle_policy().unproductive_park();
             if !park.is_zero()
-                && self.with_queue(|queue| queue.productive_handle_count()) == Some(0)
+                && worker.with_queue(&self.registry, |queue| queue.productive_handle_count())
+                    == Some(0)
             {
                 #[allow(clippy::disallowed_methods, reason = "JAVA-BACKOFF")]
                 thread::park_timeout(park);
@@ -524,18 +551,19 @@ impl ControlPlaneFragment {
         self.metrics.as_deref().map(|metrics| &**metrics)
     }
 
-    fn with_queue<R>(&self, f: impl FnOnce(&mut UpstreamQueue) -> R) -> Option<R> {
-        self.registry.with_thread_queue(f)
-    }
-
-    fn handle_reset_request(&self, policy: &mut DecisionTree, cycle: &mut Cycle) {
+    fn handle_reset_request(
+        &self,
+        policy: &mut DecisionTree,
+        cycle: &mut Cycle,
+        worker: &mut WorkerContext,
+    ) {
         let requested = self.reset_requested.load(Ordering::Acquire);
         if requested <= self.reset_completed.load(Ordering::Relaxed) {
             return;
         }
         let cleared = self.reset_shared_state();
         *cycle = Cycle::new(cycle.neighbor_cursor, self.execution_metrics());
-        self.with_queue(|queue| queue.reset_for_next_trial());
+        worker.with_queue(&self.registry, |queue| queue.reset_for_next_trial());
         policy.reset();
         FlowContext::with(|context| {
             if let Some(context) = context {
@@ -933,6 +961,103 @@ impl Drop for InProgress<'_> {
     fn drop(&mut self) {
         self.0
             .store(self.0.load(Ordering::Relaxed) - 1, Ordering::Release);
+    }
+}
+
+/// Worker-local handles and reusable execution buffer resolved once at worker startup.
+struct WorkerContext {
+    queue: Option<ThreadQueueHandle>,
+    view: Option<ViewHandle>,
+    batch: Vec<FrameBox>,
+}
+
+impl WorkerContext {
+    fn new(registry: &Arc<UpstreamRegistry>) -> Self {
+        Self {
+            queue: registry.thread_queue_handle(),
+            view: registry.view_handle(),
+            batch: Vec::with_capacity(EXEC_BATCH_CAP),
+        }
+    }
+
+    #[inline]
+    fn refresh_view(&self, registry: &Arc<UpstreamRegistry>) {
+        match &self.view {
+            Some(view) => view.refresh(),
+            None => registry.refresh_view(),
+        }
+    }
+
+    #[inline]
+    fn with_queue<R>(
+        &self,
+        registry: &Arc<UpstreamRegistry>,
+        f: impl FnOnce(&mut UpstreamQueue) -> R,
+    ) -> Option<R> {
+        with_worker_queue(&self.queue, registry, f)
+    }
+}
+
+#[inline]
+fn with_worker_queue<R>(
+    handle: &Option<ThreadQueueHandle>,
+    registry: &Arc<UpstreamRegistry>,
+    f: impl FnOnce(&mut UpstreamQueue) -> R,
+) -> Option<R> {
+    match handle {
+        Some(handle) => handle.with(f),
+        None => registry.with_thread_queue(f),
+    }
+}
+
+/// Drains up to `limit` frames in chunks of at most [`EXEC_BATCH_CAP`] into `batch` and executes
+/// each chunk through [`dispatch_batch`].
+#[inline]
+fn drain_chunked(
+    batch: &mut Vec<FrameBox>,
+    limit: u64,
+    policy: &mut DecisionTree,
+    output: &LatticeHotSource,
+    mut fill: impl FnMut(&mut Vec<FrameBox>, u64) -> u64,
+) -> u64 {
+    let mut total = 0;
+    let mut remaining = limit;
+    while remaining > 0 {
+        batch.clear();
+        let chunk = remaining.min(EXEC_BATCH_CAP as u64);
+        let pulled = fill(batch, chunk);
+        if !batch.is_empty() {
+            dispatch_batch(policy, output, batch);
+        }
+        total += pulled;
+        remaining -= pulled;
+        if pulled < chunk {
+            break;
+        }
+    }
+    total
+}
+
+/// Executes `batch` through `output`, using [`LatticeHotSource::accept_batch`] when none of the
+/// frames falls on a body-cost sample, and falling back to per-frame timed dispatch otherwise.
+#[inline]
+fn dispatch_batch(policy: &mut DecisionTree, output: &LatticeHotSource, batch: &mut Vec<FrameBox>) {
+    if policy.try_skip_batch(batch.len() as u64) {
+        output.accept_batch(batch);
+    } else {
+        dispatch_batch_sampled(policy, output, batch);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn dispatch_batch_sampled(
+    policy: &mut DecisionTree,
+    output: &LatticeHotSource,
+    batch: &mut Vec<FrameBox>,
+) {
+    for frame in batch.drain(..) {
+        policy.timed_body(|| output.accept(frame));
     }
 }
 

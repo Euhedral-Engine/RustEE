@@ -20,7 +20,7 @@ use super::views::Cell;
 use super::views::View;
 use crate::control_plane::locality_allows;
 use crate::frames::{Failure, FrameBox, FrameError};
-use crate::generics::{LatticeReceiver, LatticeSource, LatticeTerminal, SourceCell};
+use crate::generics::{LatticeReceiver, LatticeSource, LatticeTerminal, PullBuffer, SourceCell};
 use crate::ingest::{QueueSource, SingleUseSource};
 use crate::utils::math::unsigned_multiply_high;
 use euhedral_data_structures::atomics::CachePadded;
@@ -47,18 +47,6 @@ pub(crate) enum Router {
     Socket,
     ShardCore,
     Custom(RoutingFunction),
-}
-
-impl Router {
-    #[inline(always)]
-    fn route(&self, frame: &FrameBox, state: &RoutingState) -> usize {
-        match self {
-            Self::ByHash => route_by_hash(frame, state.len()),
-            Self::Socket => route_to_socket(frame, state),
-            Self::ShardCore => route_to_core(frame, state),
-            Self::Custom(route) => route(frame, state),
-        }
-    }
 }
 
 /// Routes to the origin's socket for a socket-local or tighter frame whose socket is active,
@@ -120,7 +108,9 @@ struct Table {
     mappings: Vec<usize>,
     active_indexes: Vec<Option<usize>>,
     handles: Vec<Option<Arc<dyn LatticeNode>>>,
-    fast_handles: Vec<Option<FastNode>>,
+    /// Dense array of active downstream dispatch handles indexed directly by routing index
+    /// (`0..mappings.len()`), matching `mappings` order without double-indexing or `Option`.
+    active_fast: Box<[FastNode]>,
 }
 
 impl Table {
@@ -129,7 +119,7 @@ impl Table {
             mappings: Vec::new(),
             active_indexes: vec![None; downstream_count],
             handles: vec![None; downstream_count],
-            fast_handles: vec![None; downstream_count],
+            active_fast: Box::new([]),
         }
     }
 
@@ -448,12 +438,14 @@ impl LatticeVertex {
         }
 
         let mut table = Table::empty(self.downstream_count);
+        let mut active_fast = Vec::with_capacity(mappings.len());
         for (index, &id) in mappings.iter().enumerate() {
             let handle = handles[id].clone().expect("validated above");
             table.active_indexes[id] = Some(index);
-            table.fast_handles[id] = Some(FastNode::from_node(handle.clone()));
+            active_fast.push(FastNode::from_node(handle.clone()));
             table.handles[id] = Some(handle);
         }
+        table.active_fast = active_fast.into_boxed_slice();
         table.mappings = mappings;
 
         {
@@ -595,21 +587,29 @@ impl LatticeVertex {
         {
             placement.apply_in(view, frame);
         }
-        if state.is_empty() {
+        let active_fast = &state.table().active_fast;
+        if active_fast.is_empty() {
             return None;
         }
-        let index = self.router.route(frame, state);
-        assert!(
-            index < state.len(),
-            "the routing function chose index {index} of {} active downstreams",
-            state.len()
-        );
-        let table = state.table();
-        Some(
-            table.fast_handles[table.mappings[index]]
-                .as_ref()
-                .expect("an active downstream has a handle"),
-        )
+        let index = match &self.router {
+            Router::ByHash => route_by_hash(frame, active_fast.len()),
+            Router::Socket => route_to_socket(frame, state),
+            Router::ShardCore => route_to_core(frame, state),
+            Router::Custom(route) => {
+                let index = route(frame, state);
+                assert!(
+                    index < active_fast.len(),
+                    "the routing function chose index {index} of {} active downstreams",
+                    active_fast.len()
+                );
+                index
+            }
+        };
+        debug_assert!(index < active_fast.len());
+        // SAFETY: `active_fast` is non-empty; built-in routers return either a stored
+        // `active_index` in `0..active_fast.len()` or `unsigned_multiply_high(h, len) < len`,
+        // and `Router::Custom` asserted `index < active_fast.len()` above.
+        Some(unsafe { active_fast.get_unchecked(index) })
     }
 
     /// Picks the active downstream for `frame` in `view`, returning `None` if this vertex is
@@ -999,6 +999,15 @@ impl FastSource {
             Self::Queue(queue) => queue.pull_generic(consumer, stop, demand),
             Self::SingleUse(single) => single.pull_generic(consumer, stop, demand),
             Self::Custom(source) => source.pull(consumer, stop, demand),
+        }
+    }
+
+    #[inline]
+    fn pull_batch(&self, out: &mut PullBuffer<'_>, max: u64) -> u64 {
+        match self {
+            Self::Queue(queue) => queue.pull_batch_direct(out, max),
+            Self::SingleUse(single) => single.pull_batch_direct(out, max),
+            Self::Custom(source) => source.pull_batch(out, max),
         }
     }
 
@@ -1419,6 +1428,79 @@ impl UpstreamInterceptor {
                 upstream.pull(consumer, stop, demand)
             }
         }));
+        match pulled {
+            Ok(pulled) => Some(pulled),
+            Err(_) => {
+                log::error!(target: &self.log_target, "an upstream panicked during a pull");
+                self.complete();
+                None
+            }
+        }
+    }
+
+    /// Concrete batch pull path used by `UpstreamQueue::pull_batch` for built-in interceptors,
+    /// avoiding per-frame `&mut dyn FnMut` calls when no custom placement policy is installed.
+    #[inline]
+    pub(crate) fn pull_batch_direct(
+        &self,
+        claim: &mut Claim,
+        out: &mut PullBuffer<'_>,
+        demand: u64,
+    ) -> Option<u64> {
+        self.assert_own(claim);
+        let vertex = self.serviceable(demand)?;
+        // SAFETY: `claim` proves this caller holds the claim: it is the only one, so no action
+        // runs and no other `pull` or `request` is in progress.
+        let upstream = unsafe { self.upstream.get() }?;
+        if *vertex.custom.get()
+            && let Some(placement) = &vertex.placement
+        {
+            let limit = demand.min(out.remaining() as u64);
+            if limit == 0 {
+                return Some(0);
+            }
+            let stop = out.stop_filter();
+            let mut stopped = false;
+            let pulled = panic::catch_unwind(AssertUnwindSafe(|| {
+                let registry = vertex.edge.registry();
+                let here = registry.worker_location();
+                placement.within(registry, |placement| {
+                    let mut place_or_route = |mut frame: FrameBox| {
+                        if placement.apply(&mut frame)
+                            && !here.is_some_and(|here| locality_allows(&frame, here, None))
+                        {
+                            match vertex.route_frame(frame, false) {
+                                Ok(()) => note_routed_push(self.claim_id, true),
+                                Err(frame) => {
+                                    note_routed_push(self.claim_id, false);
+                                    frame.do_finally_with_error(unroutable());
+                                }
+                            }
+                        } else {
+                            out.frames_mut().push(frame);
+                        }
+                    };
+                    let mut stop_fn = |frame: &FrameBox| {
+                        let matched = stop.matches(frame);
+                        stopped |= matched;
+                        matched
+                    };
+                    upstream.pull(&mut place_or_route, &mut stop_fn, limit)
+                })
+            }));
+            if stopped {
+                out.mark_stopped();
+            }
+            return match pulled {
+                Ok(pulled) => Some(pulled),
+                Err(_) => {
+                    log::error!(target: &self.log_target, "an upstream panicked during a pull");
+                    self.complete();
+                    None
+                }
+            };
+        }
+        let pulled = panic::catch_unwind(AssertUnwindSafe(|| upstream.pull_batch(out, demand)));
         match pulled {
             Ok(pulled) => Some(pulled),
             Err(_) => {

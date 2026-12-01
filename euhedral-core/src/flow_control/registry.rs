@@ -23,6 +23,22 @@ thread_local! {
     static THREAD_QUEUES: RefCell<Vec<ThreadQueue>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Thread-bound handle to the calling worker's [`UpstreamQueue`] for one [`UpstreamRegistry`],
+/// resolved once at worker startup so hot cycles avoid per-call TLS and registry-list scans while
+/// remaining re-entrancy safe via `RefCell::try_borrow_mut`.
+pub(crate) struct ThreadQueueHandle {
+    queue: Rc<RefCell<UpstreamQueue>>,
+}
+
+impl ThreadQueueHandle {
+    /// Runs `f` with the worker's queue, returning `None` if already borrowed further up the stack.
+    #[inline]
+    pub(crate) fn with<R>(&self, f: impl FnOnce(&mut UpstreamQueue) -> R) -> Option<R> {
+        let mut queue = self.queue.try_borrow_mut().ok()?;
+        Some(f(&mut queue))
+    }
+}
+
 /// This thread's queue for one registry. Dropping it, when the thread exits or
 /// [`UpstreamRegistry::remove_thread`] runs, withdraws the thread from the registry.
 struct ThreadQueue {
@@ -134,6 +150,14 @@ impl UpstreamRegistry {
         let queue = self.thread_queue(affinity::current_cpu, |queue| queue.queue.clone())?;
         let mut queue = queue.try_borrow_mut().ok()?;
         Some(f(&mut queue))
+    }
+
+    /// Resolves and returns a thread-bound handle to the calling thread's [`UpstreamQueue`],
+    /// creating the queue on first use. Returns `None` while the thread is exiting.
+    pub(crate) fn thread_queue_handle(self: &Arc<Self>) -> Option<ThreadQueueHandle> {
+        self.thread_queue(affinity::current_cpu, |queue| ThreadQueueHandle {
+            queue: queue.queue.clone(),
+        })
     }
 
     pub(super) fn id(&self) -> u64 {
@@ -676,6 +700,29 @@ mod tests {
         assert!(
             live.iter()
                 .all(|handle| handle.requested.load(Ordering::Relaxed) == 1)
+        );
+    }
+
+    #[test]
+    fn thread_queue_handle_reuses_queue_and_rejects_reentrant_borrow() {
+        let registry = registry();
+        let handle = registry.thread_queue_handle().unwrap();
+        let via_handle = handle.with(|q| q as *mut UpstreamQueue as usize).unwrap();
+        let via_registry = queue_address(&registry);
+        assert_eq!(via_handle, via_registry);
+
+        // Re-entrant borrows through either the handle or the registry return `None` without panicking.
+        let nested = handle.with(|_| {
+            let inner_handle = handle.with(|_| ());
+            let inner_registry = registry.with_thread_queue(|_| ());
+            (inner_handle, inner_registry)
+        });
+        assert_eq!(nested, Some((None, None)));
+
+        // After the outer borrow ends, both paths borrow cleanly again.
+        assert_eq!(
+            handle.with(|q| q as *mut UpstreamQueue as usize),
+            Some(via_handle)
         );
     }
 }

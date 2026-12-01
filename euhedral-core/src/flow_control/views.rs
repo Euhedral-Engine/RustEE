@@ -23,7 +23,6 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering, fence};
 use std::sync::{Arc, Weak};
 
@@ -68,35 +67,55 @@ struct Update {
     slot: Slot,
 }
 
-/// What a view holds for one cell id: the value, and the epoch of the cell that value belongs to.
+/// What a view holds for one cell id: the value, a direct data pointer for `Slot::Full` reads,
+/// and the epoch of the cell that value belongs to.
 #[derive(Clone)]
 struct Entry {
     epoch: u64,
+    /// Data pointer derived from `Arc::as_ptr(&value).cast::<()>()` when `slot` is `Slot::Full`,
+    /// or null for `Slot::Empty` and `Slot::Light`.
+    raw_ptr: *const (),
     slot: Slot,
 }
 
 impl Entry {
     const EMPTY: Entry = Entry {
         epoch: 0,
+        raw_ptr: std::ptr::null(),
         slot: Slot::Empty,
     };
+
+    #[inline]
+    fn from_slot(epoch: u64, slot: Slot) -> Self {
+        let raw_ptr = match &slot {
+            Slot::Full(value) => Arc::as_ptr(value).cast::<()>(),
+            Slot::Empty | Slot::Light(_) => std::ptr::null(),
+        };
+        Self {
+            epoch,
+            raw_ptr,
+            slot,
+        }
+    }
 }
 
 struct Reader {
     id: u64,
     light: bool,
     mailbox: Producer<Update, Multi>,
-    /// Set by the writer after offering an update so readers skip draining an empty mailbox.
-    dirty: Arc<AtomicBool>,
-    /// Set by the writer when it drops a light reader whose mailbox backed up; the reader registers again at its next
-    /// read.
-    evicted: Arc<AtomicBool>,
+    /// Shared view state carrying inline `dirty` and `evicted` atomic flags.
+    state: Arc<ViewState>,
 }
 
 /// How many updates a light reader's mailbox may hold before the writer drops the reader. A light reader that stops
 /// reading (a thread that pushed once and went elsewhere) would otherwise collect an update for every change of the
 /// lattice for as long as it lives.
 const LIGHT_BACKLOG: u64 = 1024;
+
+/// How many consecutive reads an unregistered thread performs as a light reader before
+/// automatically promoting to a full reader (eliminating per-read `Weak::upgrade` and `Arc::drop`
+/// atomic RMWs for sustained external pushers).
+const PROMOTE_THRESHOLD: u32 = 64;
 
 /// The authoritative values, and the mailboxes to keep up to date. Changed under the lock only.
 #[derive(Default)]
@@ -124,10 +143,7 @@ impl Store {
         self.values
             .iter()
             .zip(&self.epochs)
-            .map(|(value, &epoch)| Entry {
-                epoch,
-                slot: Self::slot(value, light),
-            })
+            .map(|(value, &epoch)| Entry::from_slot(epoch, Self::slot(value, light)))
             .collect()
     }
 
@@ -138,7 +154,7 @@ impl Store {
         let mut evicted = false;
         for reader in &self.readers {
             if reader.light && reader.mailbox.size_long() > LIGHT_BACKLOG {
-                reader.evicted.store(true, Ordering::Release);
+                reader.state.evicted.store(true, Ordering::Release);
                 evicted = true;
                 continue;
             }
@@ -147,11 +163,11 @@ impl Store {
                 epoch,
                 slot: Self::slot(&value, reader.light),
             });
-            reader.dirty.store(true, Ordering::Release);
+            reader.state.dirty.store(true, Ordering::Release);
         }
         if evicted {
             self.readers
-                .retain(|reader| !reader.evicted.load(Ordering::Relaxed));
+                .retain(|reader| !reader.state.evicted.load(Ordering::Relaxed));
         }
         replaced
     }
@@ -218,22 +234,73 @@ impl Views {
     }
 }
 
+/// How a thread is registered as a reader of a registry.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReaderKind {
+    /// Explicitly registered via [`UpstreamRegistry::register_reader`] (workers).
+    Full,
+    /// Automatically promoted from [`Self::Light`] after sustained reading.
+    AutoFull,
+    /// Unregistered thread before reaching [`PROMOTE_THRESHOLD`].
+    Light,
+}
+
+impl ReaderKind {
+    #[inline]
+    const fn is_light(self) -> bool {
+        matches!(self, Self::Light)
+    }
+}
+
 /// This thread's view for one registry.
 struct ThreadView {
     registry: Weak<UpstreamRegistry>,
     registry_id: u64,
     reader_id: u64,
-    light: bool,
-    view: Rc<ViewState>,
+    kind: ReaderKind,
+    view: Arc<ViewState>,
+}
+
+/// 1-entry fast TLS cache for the most recently read full-reader view on this thread.
+struct FastView {
+    registry_id: u64,
+    state: Arc<ViewState>,
 }
 
 struct ViewState {
-    values: RefCell<Vec<Entry>>,
-    mailbox: RefCell<Consumer<Update, Single>>,
     /// Set by the writer after offering to `mailbox`; cleared when `drain_slow` drains it.
-    dirty: Arc<AtomicBool>,
+    dirty: AtomicBool,
     /// Whether the writer dropped this (light) reader for a mailbox that backed up.
-    evicted: Arc<AtomicBool>,
+    evicted: AtomicBool,
+    /// Number of reads completed while light; promotes to [`ReaderKind::AutoFull`] at
+    /// [`PROMOTE_THRESHOLD`]. Only touched by the owning reader thread.
+    light_reads: std::cell::Cell<u32>,
+    /// Reader-thread-only cell values; never touched by writers.
+    values: RefCell<Vec<Entry>>,
+    /// Reader-thread-only mailbox consumer; never touched by writers.
+    mailbox: RefCell<Consumer<Update, Single>>,
+}
+
+// SAFETY: Writers only ever access the atomic fields `dirty` and `evicted`.
+// `light_reads`, `values`, and `mailbox` are only ever accessed by the single owning reader thread.
+// `ThreadView::drop` removes the `Reader` from `Store::readers` and clears `values` and `mailbox`
+// on the owning thread before `ThreadView` drops its `Arc<ViewState>`.
+unsafe impl Send for ViewState {}
+unsafe impl Sync for ViewState {}
+
+/// Thread-bound handle to a worker's full-reader view, resolved once at worker startup so
+/// `run_cycle` refreshes the view without TLS or `THREAD_VIEWS` lookups.
+pub(crate) struct ViewHandle {
+    state: Arc<ViewState>,
+    _not_send_sync: PhantomData<*const ()>,
+}
+
+impl ViewHandle {
+    /// Applies any queued cell updates to the worker's view. One `Acquire` load when clean.
+    #[inline]
+    pub(crate) fn refresh(&self) {
+        self.state.drain();
+    }
 }
 
 impl Drop for ThreadView {
@@ -263,7 +330,46 @@ impl Drop for ThreadView {
 
 thread_local! {
     static THREAD_VIEWS: RefCell<Vec<ThreadView>> = const { RefCell::new(Vec::new()) };
+    static FAST_VIEW: RefCell<Option<FastView>> = const { RefCell::new(None) };
+    static FAST_VIEW_STALE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static READER_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Clears `FAST_VIEW` immediately if unborrowed, otherwise marks it stale so the active
+/// `with_view` clears it upon exit.
+fn invalidate_fast_view() {
+    let _ = FAST_VIEW.try_with(|fast| match fast.try_borrow_mut() {
+        Ok(mut slot) => {
+            *slot = None;
+            let _ = FAST_VIEW_STALE.try_with(|stale| stale.set(false));
+        }
+        Err(_) => {
+            let _ = FAST_VIEW_STALE.try_with(|stale| stale.set(true));
+        }
+    });
+}
+
+#[cold]
+#[inline(never)]
+fn clear_fast_view_if_stale() {
+    let _ = FAST_VIEW.try_with(|fast| {
+        if let Ok(mut slot) = fast.try_borrow_mut() {
+            *slot = None;
+            let _ = FAST_VIEW_STALE.try_with(|stale| stale.set(false));
+        }
+    });
+}
+
+/// Ensures `FAST_VIEW` is cleared on scope exit (including unwind) if invalidated during a read.
+struct FastViewCleanup;
+
+impl Drop for FastViewCleanup {
+    #[inline]
+    fn drop(&mut self) {
+        if FAST_VIEW_STALE.try_with(|s| s.get()).unwrap_or(false) {
+            clear_fast_view_if_stale();
+        }
+    }
 }
 
 /// Marks the code a reader runs while it lets go of values it held: the last holder of a replaced generation releases
@@ -315,10 +421,7 @@ impl ViewState {
                 if values.len() <= update.cell {
                     values.resize(update.cell + 1, Entry::EMPTY);
                 }
-                let entry = Entry {
-                    epoch: update.epoch,
-                    slot: update.slot,
-                };
+                let entry = Entry::from_slot(update.epoch, update.slot);
                 replaced.push(std::mem::replace(&mut values[update.cell], entry).slot);
             }
         }
@@ -352,6 +455,7 @@ impl UpstreamRegistry {
         let replaced = self.views().store.lock().replace(cell.id, value);
         // Outside the lock: dropping the last holder of a generation may take lifecycle locks of its own.
         drop(replaced);
+        self.drain_auto_full();
     }
 
     /// Stores `value` in `cell` if `expected` accepts the value it holds now (decided under the lock), and sends it to
@@ -376,7 +480,26 @@ impl UpstreamRegistry {
             store.replace(cell.id, value)
         };
         drop(replaced);
+        self.drain_auto_full();
         true
+    }
+
+    /// Drains this thread's view if it was auto-promoted to full, so a thread that pushed many
+    /// frames and then updates or closes a cell sees the replaced generation drop immediately.
+    fn drain_auto_full(&self) {
+        let state = THREAD_VIEWS
+            .try_with(|views| {
+                views
+                    .borrow()
+                    .iter()
+                    .find(|v| v.registry_id == self.id() && v.kind == ReaderKind::AutoFull)
+                    .map(|v| v.view.clone())
+            })
+            .ok()
+            .flatten();
+        if let Some(state) = state {
+            state.drain();
+        }
     }
 
     /// The current value of `cell`, read under the lock. For lifecycle code; a frame reads its view.
@@ -392,56 +515,87 @@ impl UpstreamRegistry {
     /// A reader drains its mailbox when it starts a cycle ([`refresh_view`](Self::refresh_view)) and when it starts a
     /// read.
     pub fn register_reader(self: &Arc<Self>) {
-        self.register_as(false);
+        self.register_as(ReaderKind::Full);
     }
 
-    fn register_as(self: &Arc<Self>, light: bool) {
+    fn register_as(self: &Arc<Self>, kind: ReaderKind) {
+        let light = kind.is_light();
         // Views dropped here are dropped after the thread's list is released: their last values may read it.
         let mut doomed: Vec<ThreadView> = Vec::new();
+        let mut cache_state: Option<Arc<ViewState>> = None;
         let _ = THREAD_VIEWS.try_with(|views| {
             let mut views = views.borrow_mut();
             let (dead, alive): (Vec<_>, Vec<_>) = views.drain(..).partition(|v| {
-                v.registry.strong_count() == 0 || (v.registry_id == self.id() && v.light && !light)
+                v.registry.strong_count() == 0
+                    || (v.registry_id == self.id() && v.kind.is_light() && !light)
             });
             *views = alive;
             doomed = dead;
-            if views.iter().any(|v| v.registry_id == self.id()) {
+            if let Some(existing) = views.iter_mut().find(|v| v.registry_id == self.id()) {
+                if !light && existing.kind == ReaderKind::AutoFull && kind == ReaderKind::Full {
+                    existing.kind = ReaderKind::Full;
+                }
+                if !existing.kind.is_light() {
+                    cache_state = Some(existing.view.clone());
+                }
                 return;
             }
             let _cold = HotScope::leave();
             let queue = MpscQueue::new(64);
-            let dirty = Arc::new(AtomicBool::new(false));
-            let evicted = Arc::new(AtomicBool::new(false));
             let mut store = self.views().store.lock();
             let reader_id = store.next_reader;
             store.next_reader += 1;
             let slots = store.slots(light);
+            let state = Arc::new(ViewState {
+                dirty: AtomicBool::new(false),
+                evicted: AtomicBool::new(false),
+                light_reads: std::cell::Cell::new(0),
+                values: RefCell::new(slots),
+                mailbox: RefCell::new(queue.consumer()),
+            });
             store.readers.push(Reader {
                 id: reader_id,
                 light,
                 mailbox: queue.producer(),
-                dirty: dirty.clone(),
-                evicted: evicted.clone(),
+                state: state.clone(),
             });
             drop(store);
+            if !light {
+                cache_state = Some(state.clone());
+            }
             views.push(ThreadView {
                 registry: Arc::downgrade(self),
                 registry_id: self.id(),
                 reader_id,
-                light,
-                view: Rc::new(ViewState {
-                    values: RefCell::new(slots),
-                    mailbox: RefCell::new(queue.consumer()),
-                    dirty,
-                    evicted,
-                }),
+                kind,
+                view: state,
             });
         });
+        if !doomed.is_empty() {
+            invalidate_fast_view();
+        }
+        if let Some(state) = cache_state {
+            self.cache_fast_view(state);
+        }
         drop(doomed);
+    }
+
+    #[inline]
+    fn cache_fast_view(&self, state: Arc<ViewState>) {
+        let _ = FAST_VIEW.try_with(|fast| {
+            if let Ok(mut slot) = fast.try_borrow_mut() {
+                *slot = Some(FastView {
+                    registry_id: self.id(),
+                    state,
+                });
+                let _ = FAST_VIEW_STALE.try_with(|stale| stale.set(false));
+            }
+        });
     }
 
     /// Withdraws the calling thread as a reader: its mailbox and view go, and the values it held are let go of.
     pub fn remove_reader(&self) {
+        invalidate_fast_view();
         let removed: Vec<ThreadView> = THREAD_VIEWS
             .try_with(|views| {
                 let mut views = views.borrow_mut();
@@ -467,53 +621,175 @@ impl UpstreamRegistry {
         self.local_view().is_some()
     }
 
+    /// Resolves and returns a thread-bound handle to the calling worker's full-reader view.
+    pub(crate) fn view_handle(&self) -> Option<ViewHandle> {
+        let (state, kind) = self.local_view_kind()?;
+        if kind.is_light() {
+            return None;
+        }
+        Some(ViewHandle {
+            state,
+            _not_send_sync: PhantomData,
+        })
+    }
+
     /// Applies what the calling reader's mailbox holds. A worker calls it at the start of each cycle, so a generation
     /// it no longer routes by is let go of promptly, also when it reads nothing.
     pub fn refresh_view(self: &Arc<Self>) {
-        if let Some((view, false)) = self.local_view_kind() {
+        let refreshed = FAST_VIEW
+            .try_with(|fast| {
+                let borrow = fast.borrow();
+                if let Some(cached) = borrow.as_ref()
+                    && cached.registry_id == self.id()
+                {
+                    cached.state.drain();
+                    return true;
+                }
+                false
+            })
+            .unwrap_or(false);
+        if !refreshed
+            && let Some((view, kind)) = self.local_view_kind()
+            && !kind.is_light()
+        {
             view.drain();
         }
     }
 
-    /// The calling thread's view and whether it is a light one, if it is a reader of this registry.
+    /// The calling thread's view and its kind, if it is a reader of this registry.
     #[inline]
-    fn local_view_kind(&self) -> Option<(Rc<ViewState>, bool)> {
+    fn local_view_kind(&self) -> Option<(Arc<ViewState>, ReaderKind)> {
         THREAD_VIEWS
             .try_with(|views| {
                 views
                     .borrow()
                     .iter()
                     .find(|v| v.registry_id == self.id())
-                    .map(|v| (v.view.clone(), v.light))
+                    .map(|v| (v.view.clone(), v.kind))
             })
             .ok()
             .flatten()
     }
 
-    fn local_view(&self) -> Option<Rc<ViewState>> {
+    fn local_view(&self) -> Option<Arc<ViewState>> {
         self.local_view_kind().map(|(view, _)| view)
     }
 
     /// Runs `f` with the calling thread's view of the cells. A thread that is not yet a reader becomes a light one
-    /// first (its first read takes the lock once to register; every later read is lock-free).
+    /// first (its first read takes the lock once to register; every later read is lock-free), and promotes to a full
+    /// reader after [`PROMOTE_THRESHOLD`] consecutive reads so sustained external pushers incur zero per-read atomic
+    /// RMWs.
     #[inline]
     pub fn with_view<R>(self: &Arc<Self>, f: impl FnOnce(&View<'_>) -> R) -> R {
+        let mut f = Some(f);
+        let fast = FAST_VIEW.try_with(|fast| {
+            let _cleanup = FastViewCleanup;
+            let borrow = fast.borrow();
+            if let Some(cached) = borrow.as_ref()
+                && cached.registry_id == self.id()
+            {
+                let state = &cached.state;
+                state.drain();
+                let values = state.values.borrow();
+                let result = (f.take().expect("closure runs once"))(&View {
+                    source: Source::Full(&values),
+                    cold: std::cell::Cell::new(None),
+                });
+                return Some(result);
+            }
+            None
+        });
+        match fast {
+            Ok(Some(result)) => result,
+            Ok(None) => self.with_view_slow(f.take().expect("closure not yet run")),
+            Err(_) => self.with_view_exiting(f.take().expect("closure not yet run")),
+        }
+    }
+
+    /// Promotes an existing light reader on this thread to [`ReaderKind::AutoFull`] in place,
+    /// reusing its mailbox, `ViewState`, and `values` buffer with zero heap allocations.
+    /// Returns `true` if promotion succeeded.
+    fn promote_light_in_place(&self, state: &Arc<ViewState>) -> bool {
+        let Ok(mut values) = state.values.try_borrow_mut() else {
+            return false;
+        };
+        let Ok(mut mailbox) = state.mailbox.try_borrow_mut() else {
+            return false;
+        };
+        let reader_id = THREAD_VIEWS
+            .try_with(|views| {
+                views
+                    .borrow()
+                    .iter()
+                    .find(|v| v.registry_id == self.id() && v.kind == ReaderKind::Light)
+                    .map(|v| v.reader_id)
+            })
+            .ok()
+            .flatten();
+        let Some(reader_id) = reader_id else {
+            return false;
+        };
+        {
+            let _cold = HotScope::leave();
+            let mut store = self.views().store.lock();
+            let Some(reader) = store.readers.iter_mut().find(|r| r.id == reader_id) else {
+                return false;
+            };
+            reader.light = false;
+            while mailbox.poll().is_some() {}
+            state.dirty.store(false, Ordering::Release);
+            if values.len() < store.values.len() {
+                values.resize(store.values.len(), Entry::EMPTY);
+            }
+            for (entry, (val, &epoch)) in values
+                .iter_mut()
+                .zip(store.values.iter().zip(&store.epochs))
+            {
+                *entry = Entry::from_slot(epoch, Store::slot(val, false));
+            }
+        }
+        drop(mailbox);
+        drop(values);
+        let _ = THREAD_VIEWS.try_with(|views| {
+            if let Ok(mut views) = views.try_borrow_mut()
+                && let Some(tv) = views.iter_mut().find(|v| v.registry_id == self.id())
+            {
+                tv.kind = ReaderKind::AutoFull;
+            }
+        });
+        self.cache_fast_view(state.clone());
+        true
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn with_view_slow<R>(self: &Arc<Self>, f: impl FnOnce(&View<'_>) -> R) -> R {
         let local = match self.local_view_kind() {
-            Some((state, true)) if state.evicted.load(Ordering::Acquire) => {
+            Some((state, ReaderKind::Light)) if state.evicted.load(Ordering::Acquire) => {
                 // The writer dropped this reader because it had stopped reading: register again, from the current
                 // values.
                 self.remove_reader();
-                self.register_as(true);
+                self.register_as(ReaderKind::Light);
                 self.local_view_kind()
+            }
+            Some((state, ReaderKind::Light)) => {
+                let reads = state.light_reads.get().saturating_add(1);
+                state.light_reads.set(reads);
+                if reads >= PROMOTE_THRESHOLD && self.promote_light_in_place(&state) {
+                    Some((state, ReaderKind::AutoFull))
+                } else {
+                    Some((state, ReaderKind::Light))
+                }
             }
             Some(local) => Some(local),
             None => {
-                self.register_as(true);
+                self.register_as(ReaderKind::Light);
                 self.local_view_kind()
             }
         };
         match local {
-            Some((state, false)) => {
+            Some((state, ReaderKind::Full | ReaderKind::AutoFull)) => {
+                self.cache_fast_view(state.clone());
                 state.drain();
                 let values = state.values.borrow();
                 f(&View {
@@ -521,44 +797,47 @@ impl UpstreamRegistry {
                     cold: std::cell::Cell::new(None),
                 })
             }
-            Some((state, true)) => {
-                state.drain();
-                // Declared first, so it ends after the view: the values this read upgraded are let go of in a reader
-                // context.
-                let _reader = ReaderContext::enter();
-                f(&View {
-                    source: Source::Light {
-                        state: &state,
-                        held: RefCell::new(Held::new()),
-                    },
-                    cold: std::cell::Cell::new(None),
-                })
-            }
-            None => {
-                // The thread's local storage is already gone (the thread is exiting): read a snapshot, under the lock.
-                let snapshot = {
-                    let _cold = HotScope::leave();
-                    self.views().store.lock().slots(false)
-                };
-                f(&View {
-                    source: Source::Full(&snapshot),
-                    cold: std::cell::Cell::new(None),
-                })
-            }
+            Some((state, ReaderKind::Light)) => with_light_view(&state, f),
+            None => self.with_view_exiting(f),
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn with_view_exiting<R>(self: &Arc<Self>, f: impl FnOnce(&View<'_>) -> R) -> R {
+        // The thread's local storage is already gone (the thread is exiting): read a snapshot, under the lock.
+        let snapshot = {
+            let _cold = HotScope::leave();
+            self.views().store.lock().slots(false)
+        };
+        f(&View {
+            source: Source::Full(&snapshot),
+            cold: std::cell::Cell::new(None),
+        })
     }
 }
 
-#[allow(
-    clippy::large_enum_variant,
-    reason = "a stack value made once per read; boxing the light variant would allocate on the frame path"
-)]
+/// Out-of-line light-reader execution so full-reader frames never allocate [`Held`] on their stack.
+#[cold]
+#[inline(never)]
+fn with_light_view<R>(state: &ViewState, f: impl FnOnce(&View<'_>) -> R) -> R {
+    state.drain();
+    // Declared first, so it ends after the view: the values this read upgraded are let go of in a reader
+    // context.
+    let _reader = ReaderContext::enter();
+    let held = RefCell::new(Held::new());
+    f(&View {
+        source: Source::Light { state, held: &held },
+        cold: std::cell::Cell::new(None),
+    })
+}
+
 enum Source<'a> {
     Full(&'a [Entry]),
     /// A light reader's view: values upgraded during this call, kept until it ends.
     Light {
         state: &'a ViewState,
-        held: RefCell<Held>,
+        held: &'a RefCell<Held>,
     },
 }
 
@@ -651,35 +930,55 @@ impl View<'_> {
     pub fn get<T: Send + Sync + 'static>(&self, cell: &Cell<T>) -> Option<&T> {
         match &self.source {
             Source::Full(entries) => match entries.get(cell.id) {
-                Some(entry) if entry.epoch == cell.epoch => match &entry.slot {
-                    Slot::Full(value) => value.downcast_ref::<T>(),
-                    Slot::Empty | Slot::Light(_) => None,
-                },
+                Some(entry) if entry.epoch == cell.epoch => {
+                    if entry.raw_ptr.is_null() {
+                        None
+                    } else {
+                        // SAFETY: `entry.epoch == cell.epoch` guarantees this slot was written
+                        // exclusively through a `Cell<T>` (every freed cell id increments its
+                        // epoch), `entry.raw_ptr` came from `Arc::as_ptr(&value).cast::<()>()` on
+                        // the `Arc` stored in `entry.slot` (`Slot::Full`), and `entries` is
+                        // borrowed for the lifetime of `self`, keeping that `Arc` and its shared
+                        // provenance alive.
+                        Some(unsafe { &*entry.raw_ptr.cast::<T>() })
+                    }
+                }
                 _ => self.cold_get(cell),
             },
-            Source::Light { state, held } => {
-                let existing = held.borrow().find(cell.id);
-                let pointer = match existing {
-                    Some(pointer) => pointer,
-                    None => match Self::upgrade(state, cell) {
-                        Found::Value(value) => {
-                            let pointer = Arc::as_ptr(&value);
-                            held.borrow_mut().push(cell.id, value);
-                            pointer
-                        }
-                        Found::Cold => return self.cold_get(cell),
-                        Found::Nothing => return None,
-                    },
-                };
-                // SAFETY: `held` keeps a clone of the `Arc` for the whole call, so the value lives as long as `self`;
-                // an entry is only ever added, and a value is an `Arc` allocation, which does not move.
-                let value: &(dyn Any + Send + Sync) = unsafe { &*pointer };
-                value.downcast_ref::<T>()
-            }
+            Source::Light { state, held } => self.light_get(state, held, cell),
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn light_get<T: Send + Sync + 'static>(
+        &self,
+        state: &ViewState,
+        held: &RefCell<Held>,
+        cell: &Cell<T>,
+    ) -> Option<&T> {
+        let existing = held.borrow().find(cell.id);
+        let pointer = match existing {
+            Some(pointer) => pointer,
+            None => match Self::upgrade(state, cell) {
+                Found::Value(value) => {
+                    let pointer = Arc::as_ptr(&value);
+                    held.borrow_mut().push(cell.id, value);
+                    pointer
+                }
+                Found::Cold => return self.cold_get(cell),
+                Found::Nothing => return None,
+            },
+        };
+        // SAFETY: `held` keeps a clone of the `Arc` for the whole call, so the value lives as long as `self`;
+        // an entry is only ever added, and a value is an `Arc` allocation, which does not move.
+        let value: &(dyn Any + Send + Sync) = unsafe { &*pointer };
+        value.downcast_ref::<T>()
+    }
+
     /// The cell's current value under the lock, kept for the rest of the call.
+    #[cold]
+    #[inline(never)]
     fn cold_get<T: Send + Sync + 'static>(&self, cell: &Cell<T>) -> Option<&T> {
         let mut cold = self.cold.take().unwrap_or_default();
         let existing = cold
@@ -725,6 +1024,7 @@ impl View<'_> {
                 Some(Entry {
                     epoch,
                     slot: Slot::Light(now),
+                    ..
                 }) if epoch == cell.epoch && !Weak::ptr_eq(&now, &dead) => {}
                 _ if state.evicted.load(Ordering::Acquire) => {
                     // The writer dropped this reader and skipped the offer that replaced the value.
@@ -736,6 +1036,10 @@ impl View<'_> {
         }
     }
 }
+
+const _: () = {
+    assert!(size_of::<View<'_>>() <= 40);
+};
 
 #[cfg(test)]
 mod tests {
@@ -1104,5 +1408,88 @@ mod tests {
             GENERATIONS + 1,
             "every generation dropped exactly once"
         );
+    }
+
+    #[test]
+    fn raw_ptr_full_read_handles_type_change_on_reused_cell_id_and_empty_cells() {
+        let registry = registry();
+        registry.register_reader();
+        let first = registry.cell::<u64>();
+        assert_eq!(registry.with_view(|v| v.get(&first).copied()), None);
+        registry.set_cell(&first, Some(Arc::new(42)));
+        assert_eq!(registry.with_view(|v| v.get(&first).copied()), Some(42));
+        let reused_id = first.id;
+        drop(first);
+
+        let second = registry.cell::<String>();
+        assert_eq!(second.id, reused_id);
+        assert_eq!(registry.with_view(|v| v.get(&second).cloned()), None);
+        registry.set_cell(&second, Some(Arc::new("reused".to_owned())));
+        assert_eq!(
+            registry.with_view(|v| v.get(&second).cloned()),
+            Some("reused".to_owned())
+        );
+        registry.remove_reader();
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Spawns a peer thread to test external-pusher promotion and exit reclamation.
+    fn sustained_external_pusher_promotes_in_place_and_reclaims_on_update_and_exit() {
+        let registry = registry();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let cell = Arc::new(registry.cell::<Counted>());
+        registry.set_cell(&cell, Some(Arc::new(Counted(1, drops.clone()))));
+
+        // Spawned external pusher exceeds PROMOTE_THRESHOLD, promotes to full in place, sees updates,
+        // and releases its mailbox and held generation on thread exit.
+        {
+            let (registry, cell) = (registry.clone(), cell.clone());
+            thread::spawn(move || {
+                for _ in 0..=(PROMOTE_THRESHOLD + 4) {
+                    assert_eq!(registry.with_view(|v| v.get(&cell).map(|c| c.0)), Some(1));
+                }
+                let readers = registry.views().store.lock();
+                assert_eq!(readers.readers.len(), 1);
+                assert!(
+                    !readers.readers[0].light,
+                    "sustained external pusher promoted in place to full reader"
+                );
+            })
+            .join()
+            .unwrap();
+        }
+        assert_eq!(registry.views().store.lock().readers.len(), 0);
+        registry.set_cell(&cell, Some(Arc::new(Counted(2, drops.clone()))));
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        // Same-thread promoted reader reclaims immediately when this thread updates the cell.
+        for _ in 0..=(PROMOTE_THRESHOLD + 4) {
+            assert_eq!(registry.with_view(|v| v.get(&cell).map(|c| c.0)), Some(2));
+        }
+        registry.set_cell(&cell, None);
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            2,
+            "same-thread update drains auto-promoted reader immediately"
+        );
+        registry.remove_reader();
+        assert_eq!(registry.views().store.lock().readers.len(), 0);
+    }
+
+    #[test]
+    fn remove_reader_inside_with_view_clears_fast_view_on_exit() {
+        let registry = registry();
+        let cell = registry.cell::<u64>();
+        registry.set_cell(&cell, Some(Arc::new(99)));
+        registry.register_reader();
+        // Prime FAST_VIEW.
+        assert_eq!(registry.with_view(|v| v.get(&cell).copied()), Some(99));
+        registry.with_view(|v| {
+            let held = v.get(&cell).unwrap();
+            registry.remove_reader();
+            assert_eq!(*held, 99);
+        });
+        assert!(!registry.is_reader());
+        assert_eq!(registry.views().store.lock().readers.len(), 0);
     }
 }

@@ -1,6 +1,9 @@
 use crate::config::{CacheConfig, CloneConfig};
-use crate::flow_control::{Cell, LatticeEdge, LatticeNode, RoutingPolicy, UpstreamRegistry};
+use crate::flow_control::{
+    Cell, LatticeEdge, LatticeNode, RoutingPolicy, UpstreamQueue, UpstreamRegistry,
+};
 use crate::frames::{DummyFrame, Failure, FrameBox, FrameError};
+use crate::generics::{PullBuffer, StopFilter};
 use crate::metrics::{CacheMetrics, Meter, MeterSource};
 use crate::utils::FlowContext;
 use crate::utils::math::{ewma, unsigned_multiply_high};
@@ -399,10 +402,40 @@ impl ControlPlaneCache {
             .unwrap_or(0)
     }
 
+    /// Pulls up to `limit` frames (capped by `cap`) from `queue` straight into `batch`, stopping
+    /// before the first ordered frame or the first frame whose routing policy keeps it off this
+    /// core.
+    #[inline]
+    pub(crate) fn upstream_pull_batch_on(
+        &self,
+        queue: &mut UpstreamQueue,
+        batch: &mut Vec<FrameBox>,
+        cap: usize,
+        limit: u64,
+    ) -> u64 {
+        if limit == 0 {
+            return 0;
+        }
+        let mut buffer = PullBuffer::new(
+            batch,
+            cap,
+            StopFilter::unordered_for(self.core, self.socket),
+        );
+        queue.pull_batch(&mut buffer, limit)
+    }
+
     /// Asks the calling worker's upstreams for a batch: `batch_size` scaled by the socket's size,
     /// capped at what the cache currently asks for, from every socket. Resets the worker's
     /// [`FlowContext`] counters and records the demand as its original request.
     pub fn request(&self, batch_size: u64) {
+        self.directory
+            .registry()
+            .with_thread_queue(|queue| self.request_on(queue, batch_size));
+    }
+
+    /// Like [`request`](Self::request), using an already-borrowed worker [`UpstreamQueue`].
+    #[inline]
+    pub(crate) fn request_on(&self, queue: &mut UpstreamQueue, batch_size: u64) {
         let demand = batch_size
             .saturating_mul(self.pull_multiplier)
             .min(self.max_local_cache_count());
@@ -413,9 +446,7 @@ impl ControlPlaneCache {
             }
         });
         let demand = demand.saturating_mul(self.socket_count);
-        self.directory
-            .registry()
-            .with_thread_queue(|queue| queue.request(demand));
+        queue.request(demand);
     }
 
     /// Moves up to `limit` frames into `consume`, partition by partition, and returns how many,

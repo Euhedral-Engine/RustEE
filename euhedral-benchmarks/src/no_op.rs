@@ -6,7 +6,9 @@
 
 use crate::latency::Recorders;
 use euhedral_core::frames::{Frame, FrameBox, FrameHeader, TypedFrame};
-use euhedral_core::generics::{DownstreamSlot, LatticeReceiver, LatticeSource, SourceCell};
+use euhedral_core::generics::{
+    DownstreamSlot, LatticeReceiver, LatticeSource, PullBuffer, SourceCell,
+};
 use euhedral_data_structures::atomics::CachePadded;
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_hardware_utils::affinity;
@@ -592,6 +594,30 @@ impl LatticeSource for RepeatingSource {
         taken
     }
 
+    #[inline]
+    fn pull_batch(&self, out: &mut PullBuffer<'_>, max: u64) -> u64 {
+        let limit = max.min(out.remaining() as u64);
+        if limit == 0 {
+            return 0;
+        }
+        let mut inner = self.inner.enter();
+        let mut taken = 0;
+        while taken < limit && !self.downstream.is_complete() {
+            let Some(mut frame) = self.next_frame(&mut inner) else {
+                break;
+            };
+            if out.should_stop(frame.as_box()) {
+                // Left in the source, behind the others: the frames of this source are interchangeable.
+                self.give_back(frame);
+                break;
+            }
+            frame.stamp(inner.next_push_is_timed());
+            out.push(frame.into_box());
+            taken += 1;
+        }
+        taken
+    }
+
     fn request(&self, demand: u64) {
         let mut inner = self.inner.enter();
         inner.demand = inner.demand.saturating_add(demand);
@@ -929,5 +955,29 @@ mod tests {
         source.request(200);
         assert_eq!(collector.finish_all(), 200);
         assert_eq!(tally.sum(), 200);
+    }
+
+    #[test]
+    fn repeating_source_pull_batch_respects_cap_and_stop_filter() {
+        use euhedral_core::generics::StopFilter;
+
+        let tally = Arc::new(Tally::new(128, CpuSet::range(100, 101)));
+        let source = RepeatingSource::new(1, 16, 2, &tally, None);
+        let mut batch = Vec::with_capacity(8);
+        let mut buf = PullBuffer::new(&mut batch, 8, StopFilter::unordered_for(0, 0));
+        let pulled = source.pull_batch(&mut buf, 64);
+        assert_eq!(pulled, 8);
+        assert!(!buf.was_stopped());
+        assert_eq!(batch.len(), 8);
+        for mut frame in batch.drain(..) {
+            frame.execute().unwrap();
+            frame.do_finally();
+        }
+        assert_eq!(tally.sum(), 8);
+
+        // Zero max is a no-op.
+        let mut buf = PullBuffer::new(&mut batch, 8, StopFilter::none());
+        assert_eq!(source.pull_batch(&mut buf, 0), 0);
+        assert!(batch.is_empty());
     }
 }

@@ -2,6 +2,7 @@ use super::IngestSink;
 use crate::frames::{FrameBox, FrameError};
 use crate::generics::{
     AbstractExecutor, DownstreamSlot, FastReceiverRef, FrameSink, LatticeReceiver, LatticeSource,
+    PullBuffer,
 };
 use euhedral_data_structures::atomics::CachePadded;
 use euhedral_data_structures::queues::partitioned::{
@@ -432,6 +433,30 @@ impl QueueSource {
         pulled
     }
 
+    /// Monomorphized batch pull path used by concrete internal dispatch.
+    #[inline]
+    pub(crate) fn pull_batch_direct(&self, out: &mut PullBuffer<'_>, max: u64) -> u64 {
+        let limit = max.min(out.remaining() as u64);
+        if limit == 0 {
+            return 0;
+        }
+        let stop = out.stop_filter();
+        let mut stopped = false;
+        let pulled = self.pull_generic(
+            &mut |frame| out.frames_mut().push(frame),
+            &mut |frame| {
+                let matched = stop.matches(frame);
+                stopped |= matched;
+                matched
+            },
+            limit,
+        );
+        if stopped {
+            out.mark_stopped();
+        }
+        pulled
+    }
+
     /// Concrete request path used by internal dispatch.
     #[inline]
     pub(crate) fn request_direct(&self, demand: u64) {
@@ -510,6 +535,11 @@ impl LatticeSource for QueueSource {
             &mut |frame| stop(frame),
             demand,
         )
+    }
+
+    #[inline]
+    fn pull_batch(&self, out: &mut PullBuffer<'_>, max: u64) -> u64 {
+        self.pull_batch_direct(out, max)
     }
 
     /// Adds `demand` and delivers queued frames up to the total demand.

@@ -7,8 +7,9 @@ use crate::frames::{Failure, FrameBox, FrameError};
 use crate::generics::LatticeReceiver;
 use crate::utils::spin_wait;
 use std::any::Any;
-use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering, fence};
+use std::cell::UnsafeCell;
+use std::mem::MaybeUninit;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering, fence};
 use std::sync::{Arc, Weak};
 
 /// Work to run once a retiring edge can no longer receive frames.
@@ -123,6 +124,10 @@ impl Downstream {
 /// its parent alive. [`LatticeEdge::parent`] upgrades it and returns `None` once the parent has dropped.
 pub(crate) struct ParentRef(Weak<dyn LatticeNode>);
 
+const DOWNSTREAM_EMPTY: u8 = 0;
+const DOWNSTREAM_INSTALLING: u8 = 1;
+const DOWNSTREAM_READY: u8 = 2;
+
 /// The link every lattice node is built on, and the plain node that only links.
 ///
 /// An edge has at most one downstream: a receiver, which is the floor of the edge's branch, or
@@ -144,14 +149,21 @@ pub struct LatticeEdge {
     /// concrete internal dispatch.
     self_edge: Weak<LatticeEdge>,
     parent: Cell<ParentRef>,
-    /// The downstream, a leaked `Box` installed once by a compare-and-set and freed when the edge drops (Java's
-    /// `DOWNSTREAM`); null until then.
-    downstream: AtomicPtr<Downstream>,
+    /// Publication state for the inline `downstream` slot (`EMPTY` -> `INSTALLING` -> `READY`).
+    downstream_state: AtomicU8,
+    /// Inline downstream installed once by `install_downstream` and dropped when the edge drops.
+    downstream: UnsafeCell<MaybeUninit<Downstream>>,
     closed: AtomicBool,
     /// Whether the receiver below was told the edge completed: the closing thread and an attach that finds the
     /// edge closed both try, and the first to take the flag tells.
     told: AtomicBool,
 }
+
+// SAFETY: `downstream` is written once by the single thread that transitions `downstream_state`
+// from `DOWNSTREAM_EMPTY` to `DOWNSTREAM_INSTALLING`, published via a `SeqCst` store of
+// `DOWNSTREAM_READY`, and thereafter only read through shared references after an `Acquire` load
+// observes `DOWNSTREAM_READY`. `Downstream` is `Send + Sync`.
+unsafe impl Sync for LatticeEdge {}
 
 impl LatticeEdge {
     /// A plain edge in `registry`, ignoring demand while `drain` is set.
@@ -175,34 +187,54 @@ impl LatticeEdge {
             node,
             self_edge: Weak::new(),
             parent: registry.cell(),
-            downstream: AtomicPtr::new(ptr::null_mut()),
+            downstream_state: AtomicU8::new(DOWNSTREAM_EMPTY),
+            downstream: UnsafeCell::new(MaybeUninit::uninit()),
             closed: AtomicBool::new(false),
             told: AtomicBool::new(false),
         }
     }
 
-    /// Installs `downstream` unless one is installed already, in which case it is handed back. Sequentially
-    /// consistent, as Java's `compareAndSet` is: [`close_edge`](Self::close_edge) pairs with it.
+    /// Installs `downstream` unless one is installed already, in which case it is handed back
+    /// after the winning installation finishes publishing. Sequentially consistent, as Java's
+    /// `compareAndSet` is: [`close_edge`](Self::close_edge) pairs with it.
     fn install_downstream(&self, downstream: Downstream) -> Result<(), Downstream> {
-        let raw = Box::into_raw(Box::new(downstream));
-        match self.downstream.compare_exchange(
-            ptr::null_mut(),
-            raw,
-            Ordering::SeqCst,
-            Ordering::SeqCst,
+        match self.downstream_state.compare_exchange(
+            DOWNSTREAM_EMPTY,
+            DOWNSTREAM_INSTALLING,
+            Ordering::Acquire,
+            Ordering::Acquire,
         ) {
-            Ok(_) => Ok(()),
-            // SAFETY: `raw` came from `Box::into_raw` just above and was not published.
-            Err(_) => Err(*unsafe { Box::from_raw(raw) }),
+            Ok(_) => {
+                // SAFETY: winning `EMPTY -> INSTALLING` grants exclusive write access to
+                // `downstream`; no reader accesses it until `DOWNSTREAM_READY` is stored below.
+                unsafe {
+                    (*self.downstream.get()).write(downstream);
+                }
+                self.downstream_state
+                    .store(DOWNSTREAM_READY, Ordering::SeqCst);
+                Ok(())
+            }
+            Err(_) => {
+                spin_wait::await_while(|| {
+                    self.downstream_state.load(Ordering::Acquire) == DOWNSTREAM_INSTALLING
+                });
+                Err(downstream)
+            }
         }
     }
 
-    /// The downstream, if one is installed (Java's `getAcquire`). It lives as long as the edge: nothing replaces or
-    /// frees it before the edge drops.
+    /// The downstream, if one is installed (Java's `getAcquire`). It lives as long as the edge:
+    /// nothing replaces or frees it before the edge drops.
+    #[inline]
     fn downstream(&self) -> Option<&Downstream> {
-        // SAFETY: a non-null pointer came from `Box::into_raw` in `install_downstream`, is never replaced, and is
-        // freed only in `drop`, which the borrow of `self` rules out.
-        unsafe { self.downstream.load(Ordering::Acquire).as_ref() }
+        if self.downstream_state.load(Ordering::Acquire) == DOWNSTREAM_READY {
+            // SAFETY: `DOWNSTREAM_READY` is stored with `SeqCst` (Release) only after
+            // `downstream` is initialized, and nothing mutates it again before `Drop`, which the
+            // borrow of `self` rules out.
+            Some(unsafe { (*self.downstream.get()).assume_init_ref() })
+        } else {
+            None
+        }
     }
 
     pub fn registry(&self) -> &Arc<UpstreamRegistry> {
@@ -475,10 +507,12 @@ impl LatticeEdge {
 
 impl Drop for LatticeEdge {
     fn drop(&mut self) {
-        let raw = *self.downstream.get_mut();
-        if !raw.is_null() {
-            // SAFETY: as in `downstream`; `&mut self` rules out any reader.
-            drop(unsafe { Box::from_raw(raw) });
+        if *self.downstream_state.get_mut() == DOWNSTREAM_READY {
+            // SAFETY: `&mut self` rules out any concurrent access, and `DOWNSTREAM_READY` proves
+            // `downstream` was initialized and not yet dropped.
+            unsafe {
+                self.downstream.get_mut().assume_init_drop();
+            }
         }
     }
 }

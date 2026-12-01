@@ -19,7 +19,7 @@
 )]
 
 use crate::frames::{Failure, FrameBox, FrameError};
-use crate::generics::{AlreadyAttached, FastReceiver, LatticeReceiver, LatticeSource};
+use crate::generics::{AlreadyAttached, FastReceiver, LatticeReceiver, LatticeSource, PullBuffer};
 use std::panic::{self, AssertUnwindSafe};
 use std::ptr;
 use std::sync::Arc;
@@ -279,6 +279,11 @@ impl LatticeSource for LatticeHotSource {
         _stop: &mut dyn FnMut(&FrameBox) -> bool,
         _demand: u64,
     ) -> u64 {
+        0
+    }
+
+    #[inline]
+    fn pull_batch(&self, _out: &mut PullBuffer<'_>, _max: u64) -> u64 {
         0
     }
 
@@ -1004,5 +1009,44 @@ mod tests {
         assert_eq!(recorded.len(), 4);
         assert!(matches!(recorded[2], (3, Fate::Failed(_))));
         assert!(matches!(recorded[3], (4, Fate::Failed(_))));
+    }
+
+    #[test]
+    fn accept_batch_runs_before_and_after_hooks_in_order_and_preserves_capacity() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (before, after) = (log.clone(), log.clone());
+        let source = Arc::new(
+            LatticeHotSource::new()
+                .before_each(move |frame| {
+                    before
+                        .lock()
+                        .unwrap()
+                        .push(format!("before {}", frame.header().id_hash()))
+                })
+                .after_each(move || after.lock().unwrap().push("after".to_string())),
+        );
+        let receiver = TestReceiver::new();
+        source.clone().add_downstream(receiver.clone());
+
+        let mut batch = Vec::with_capacity(8);
+        batch.push(frame(10));
+        batch.push(frame(20));
+        batch.push(frame(30));
+        source.accept_batch(&mut batch);
+
+        assert!(batch.is_empty());
+        assert!(batch.capacity() >= 8);
+        assert_eq!(receiver.received(), [10, 20, 30]);
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                "before 10",
+                "after",
+                "before 20",
+                "after",
+                "before 30",
+                "after"
+            ]
+        );
     }
 }

@@ -1281,6 +1281,7 @@ struct Sitting {
     handle: Arc<Entered>,
     policy: DecisionTree,
     cycle: Cycle,
+    context: WorkerContext,
     release: mpsc::Sender<()>,
     anchor: Option<thread::JoinHandle<()>>,
 }
@@ -1336,19 +1337,22 @@ impl Sitting {
         assert!(policy.should_idle(0, 0, 2, Some(2)));
         handle.entries.store(0, Ordering::Release);
 
+        let context = WorkerContext::new(&registry);
         Some(Self {
             fixture,
             worker,
             handle,
             policy,
             cycle,
+            context,
             release,
             anchor: Some(anchor),
         })
     }
 
     fn cycle(&mut self) {
-        self.worker.run_cycle(&mut self.policy, &mut self.cycle);
+        self.worker
+            .run_cycle(&mut self.policy, &mut self.cycle, &mut self.context);
     }
 
     fn entries(&self) -> u64 {
@@ -1535,12 +1539,15 @@ fn a_worker_over_idle_handles_reaches_the_unproductive_park_whatever_their_numbe
         );
         let mut cycle = Cycle::new(0, None);
         cycle.registered_workers = 1;
+        let mut context = WorkerContext::new(&registry);
 
         // The bound: one cycle per handle services each handle once, a second round makes sure.
         let bound = 2 * count;
         let mut parked_at = None;
         for index in 1..=bound {
-            fixture.fragment.run_cycle(&mut policy, &mut cycle);
+            fixture
+                .fragment
+                .run_cycle(&mut policy, &mut cycle, &mut context);
             let productive = registry
                 .with_thread_queue(|queue| queue.productive_handle_count())
                 .unwrap();

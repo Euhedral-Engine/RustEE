@@ -7,7 +7,7 @@
 #![allow(unsafe_code, reason = "the compare-and-set winner owns the frame")]
 
 use crate::frames::{FrameBox, FrameError};
-use crate::generics::{DownstreamSlot, LatticeReceiver, LatticeSource};
+use crate::generics::{DownstreamSlot, LatticeReceiver, LatticeSource, PullBuffer};
 use std::any::Any;
 use std::cell::UnsafeCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -116,6 +116,29 @@ impl SingleUseSource {
         1
     }
 
+    /// Monomorphized batch pull path used by concrete internal dispatch.
+    #[inline]
+    pub(crate) fn pull_batch_direct(&self, out: &mut PullBuffer<'_>, max: u64) -> u64 {
+        if max == 0 || out.is_full() {
+            return 0;
+        }
+        let stop = out.stop_filter();
+        let mut stopped = false;
+        let pulled = self.pull_generic(
+            &mut |frame| out.frames_mut().push(frame),
+            &mut |frame| {
+                let matched = stop.matches(frame);
+                stopped |= matched;
+                matched
+            },
+            1,
+        );
+        if stopped {
+            out.mark_stopped();
+        }
+        pulled
+    }
+
     /// Concrete request path used by internal dispatch.
     #[inline]
     pub(crate) fn request_direct(&self, demand: u64) {
@@ -201,6 +224,11 @@ impl LatticeSource for SingleUseSource {
             &mut |frame| stop(frame),
             demand,
         )
+    }
+
+    #[inline]
+    fn pull_batch(&self, out: &mut PullBuffer<'_>, max: u64) -> u64 {
+        self.pull_batch_direct(out, max)
     }
 
     /// Pushes the frame to the attached receiver, then completes.

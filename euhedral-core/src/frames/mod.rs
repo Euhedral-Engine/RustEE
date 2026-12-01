@@ -939,6 +939,8 @@ const _: () = {
     assert_send::<FrameHeader>();
     assert_send::<FrameBox>();
     assert_send_sync::<Failure>();
+    assert_send_sync::<FrameError>();
+    assert!(align_of::<FailureInner>() >= 2);
     assert!(size_of::<Failure>() == size_of::<usize>());
     assert!(size_of::<Option<Failure>>() == size_of::<usize>());
     assert!(size_of::<FrameError>() == size_of::<usize>());
