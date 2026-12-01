@@ -938,3 +938,107 @@ fn a_path_past_the_ordinary_limit_opens_as_a_verbatim_path() {
         assert_eq!(one(io).done.unwrap().buf.bytes, b"long path");
     });
 }
+
+#[test]
+fn rename_durable_moves_replaces_propagates_errors_and_refuses_bad_inputs() {
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    both(|io| {
+        let target = scratch("durable_target");
+        let temp1 = scratch("durable_temp1");
+        let temp2 = scratch("durable_temp2");
+        let _ = std::fs::remove_file(&target);
+        std::fs::write(&temp1, b"initial durable").unwrap();
+
+        // Move into place when target does not yet exist.
+        io.rename_durable(&temp1, &target, unit_then(1)).unwrap();
+        assert!(one(io).raw.unwrap().is_ok());
+        assert!(!temp1.exists());
+        assert_eq!(std::fs::read(&target).unwrap(), b"initial durable");
+
+        // Atomically replace existing target.
+        std::fs::write(&temp2, b"replaced durable contents").unwrap();
+        io.rename_durable(&temp2, &target, unit_then(2)).unwrap();
+        assert!(one(io).raw.unwrap().is_ok());
+        assert!(!temp2.exists());
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"replaced durable contents"
+        );
+
+        // Missing source fails with NotFound without touching target.
+        let missing = scratch("durable_missing");
+        let _ = std::fs::remove_file(&missing);
+        io.rename_durable(&missing, &target, unit_then(3)).unwrap();
+        let err = one(io).raw.unwrap().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"replaced durable contents"
+        );
+
+        // Interior NUL byte in `from` or `to` is refused without calling `then`.
+        for (from, to) in [
+            (Path::new("bad\0from"), target.as_path()),
+            (target.as_path(), Path::new("bad\0to")),
+        ] {
+            let called = Arc::new(AtomicBool::new(false));
+            let called_ref = called.clone();
+            let refused = io
+                .rename_durable(
+                    from,
+                    to,
+                    Box::new(move |_| {
+                        called_ref.store(true, Ordering::Release);
+                        FrameBox::new(
+                            FrameHeader::new(4),
+                            Done {
+                                done: None,
+                                raw: None,
+                            },
+                        )
+                    }),
+                )
+                .unwrap_err();
+            assert_eq!(refused.error.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(!called.load(Ordering::Acquire));
+            drop(refused);
+            assert!(!called.load(Ordering::Acquire));
+        }
+
+        std::fs::remove_file(&target).unwrap();
+    });
+
+    // Completed source refuses `rename_durable` on both IoRing and IOCP modes.
+    for windows_ioring in [true, false] {
+        let io = AsyncIo::open_with_options(AsyncIoOptions {
+            windows_ioring,
+            ..AsyncIoOptions::default()
+        })
+        .unwrap();
+        io.complete();
+        let called = Arc::new(AtomicBool::new(false));
+        let called_ref = called.clone();
+        let refused = io
+            .rename_durable(
+                Path::new("a"),
+                Path::new("b"),
+                Box::new(move |_| {
+                    called_ref.store(true, Ordering::Release);
+                    FrameBox::new(
+                        FrameHeader::new(5),
+                        Done {
+                            done: None,
+                            raw: None,
+                        },
+                    )
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(refused.error.kind(), std::io::ErrorKind::Other);
+        assert!(!called.load(Ordering::Acquire));
+        drop(refused);
+        assert!(!called.load(Ordering::Acquire));
+    }
+}

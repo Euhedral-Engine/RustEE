@@ -155,6 +155,10 @@ enum Kind {
         from: PathBuf,
         to: PathBuf,
     },
+    RenameDurable {
+        from: PathBuf,
+        to: PathBuf,
+    },
     FileLen {
         file: Handle,
     },
@@ -1598,6 +1602,14 @@ impl Engine {
                     delivery.deliver(sys.unlink(&path).map(|()| 0));
                 }))
             }
+            Kind::RenameDurable { from, to } => {
+                let (from, to) = (from.clone(), to.clone());
+                let sys = self.sys.clone();
+                let delivery = self.delivery(held);
+                Call::Pool(Box::new(move || {
+                    delivery.deliver(sys.rename_durable(&from, &to).map(|()| 0));
+                }))
+            }
         }
     }
 
@@ -2052,6 +2064,9 @@ impl EngineTrait for Engine {
             }
             Request::Rename { from, to } => {
                 Self::op(Kind::Rename { from, to }, Route::Pool, buf, then)
+            }
+            Request::RenameDurable { from, to } => {
+                Self::op(Kind::RenameDurable { from, to }, Route::Pool, buf, then)
             }
             Request::FileLen { file } => Self::op(Kind::FileLen { file }, Route::Pool, buf, then),
             Request::SyncData { file } | Request::SyncAll { file } => {

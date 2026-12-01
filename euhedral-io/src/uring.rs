@@ -19,6 +19,7 @@ use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, CString};
 use std::io;
 use std::os::fd::RawFd;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
@@ -185,6 +186,14 @@ enum Kind {
         from: CString,
         to: CString,
     },
+    /// Multi-step durable rename: `renameat` -> `openat(parent)` -> `fsync(parent)` -> `close(parent)`.
+    /// All three `CString`s stay heap-pinned while SQEs reference them.
+    RenameDurable {
+        from: CString,
+        to: CString,
+        parent: CString,
+        phase: DurableRenamePhase,
+    },
     /// `statx(2)` of the descriptor itself (an empty path with `AT_EMPTY_PATH`). The result block
     /// is boxed so that it stays where the kernel writes it.
     Statx {
@@ -226,6 +235,23 @@ enum Kind {
         fd: RawFd,
         addr: Box<libc::sockaddr_storage>,
         len: libc::socklen_t,
+    },
+}
+
+/// Phase of a [`Kind::RenameDurable`] io_uring state machine.
+///
+/// Drop safety relies on [`OpSlab::drop`] forgetting active in-flight operations when a ring
+/// drops, so `parent_fd` is never closed while an `Fsync` or `Close` SQE referencing it is still
+/// in flight in the kernel.
+enum DurableRenamePhase {
+    Rename,
+    OpenParent,
+    FsyncParent {
+        parent_fd: RawFd,
+    },
+    CloseParent {
+        parent_fd: RawFd,
+        fsync_result: io::Result<()>,
     },
 }
 
@@ -357,6 +383,31 @@ impl Op {
                 to.as_ptr(),
             )
             .build(),
+            Kind::RenameDurable {
+                from,
+                to,
+                parent,
+                phase,
+            } => match phase {
+                DurableRenamePhase::Rename => opcode::RenameAt::new(
+                    types::Fd(libc::AT_FDCWD),
+                    from.as_ptr(),
+                    types::Fd(libc::AT_FDCWD),
+                    to.as_ptr(),
+                )
+                .build(),
+                DurableRenamePhase::OpenParent => {
+                    opcode::OpenAt::new(types::Fd(libc::AT_FDCWD), parent.as_ptr())
+                        .flags(libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
+                        .build()
+                }
+                DurableRenamePhase::FsyncParent { parent_fd } => {
+                    opcode::Fsync::new(types::Fd(*parent_fd)).build()
+                }
+                DurableRenamePhase::CloseParent { parent_fd, .. } => {
+                    opcode::Close::new(types::Fd(*parent_fd)).build()
+                }
+            },
             Kind::Statx { fd, out } => opcode::Statx::new(
                 types::Fd(*fd),
                 EMPTY_PATH.as_ptr(),
@@ -649,6 +700,12 @@ impl Ring {
                     Step::End(Err(error))
                 }
                 Arrival::Completion(result) => match op.kind {
+                    Kind::RenameDurable { ref mut phase, .. } => {
+                        match step_durable_rename(phase, result) {
+                            None => Step::Resubmit(op.item(user_data, max_piece), 0),
+                            Some(ended) => Step::End(ended),
+                        }
+                    }
                     Kind::Read { .. } | Kind::Write { .. } | Kind::Send { .. } if result > 0 => {
                         op.moved += result as usize;
                         let total = if matches!(op.kind, Kind::Read { .. }) {
@@ -751,6 +808,64 @@ impl Ring {
     }
 }
 
+/// Advances a [`Kind::RenameDurable`] operation on CQE `result`.
+///
+/// Returns `None` when another SQE must be submitted for the current or next phase, or
+/// `Some(outcome)` when the operation is complete.
+fn step_durable_rename(phase: &mut DurableRenamePhase, result: i32) -> Option<io::Result<usize>> {
+    match phase {
+        DurableRenamePhase::Rename => {
+            if result == -libc::EINTR {
+                return None;
+            }
+            if result < 0 {
+                return Some(Err(io::Error::from_raw_os_error(-result)));
+            }
+            *phase = DurableRenamePhase::OpenParent;
+            None
+        }
+        DurableRenamePhase::OpenParent => {
+            if result == -libc::EINTR {
+                return None;
+            }
+            if result < 0 {
+                return Some(Err(io::Error::from_raw_os_error(-result)));
+            }
+            *phase = DurableRenamePhase::FsyncParent {
+                parent_fd: result as RawFd,
+            };
+            None
+        }
+        DurableRenamePhase::FsyncParent { parent_fd } => {
+            if result == -libc::EINTR {
+                return None;
+            }
+            let fsync_result = if result < 0 {
+                Err(io::Error::from_raw_os_error(-result))
+            } else {
+                Ok(())
+            };
+            let fd = *parent_fd;
+            *phase = DurableRenamePhase::CloseParent {
+                parent_fd: fd,
+                fsync_result,
+            };
+            None
+        }
+        DurableRenamePhase::CloseParent { fsync_result, .. } => {
+            // On Linux, `close(2)` releases the descriptor even on `EINTR`; retrying would risk
+            // closing a descriptor reused by another thread.
+            let close_result = if result < 0 && result != -libc::EINTR {
+                Err(io::Error::from_raw_os_error(-result))
+            } else {
+                Ok(())
+            };
+            let fsync_result = std::mem::replace(fsync_result, Ok(()));
+            Some(fsync_result.and(close_result).map(|()| 0))
+        }
+    }
+}
+
 /// The continuation's frame for an ended operation.
 fn conclude(op: Op, result: io::Result<usize>) -> FrameBox {
     let Op {
@@ -767,10 +882,22 @@ fn conclude(op: Op, result: io::Result<usize>) -> FrameBox {
     conclude_io(buf, then, fills, result)
 }
 
-pub(super) fn c_path(path: &std::path::Path) -> io::Result<CString> {
+pub(super) fn c_path(path: &Path) -> io::Result<CString> {
     use std::os::unix::ffi::OsStrExt;
     CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a path with a NUL byte"))
+}
+
+/// Parent directory of `path` to open and `fsync` after renaming to `path`.
+///
+/// A bare relative filename (whose [`Path::parent`] is `Some("")`) resolves to `"."`, and a path
+/// with no parent (such as `"/"`) resolves to `"/"`.
+pub(super) fn parent_dir_for(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        Some(_) => Path::new("."),
+        None => Path::new("/"),
+    }
 }
 
 pub(super) fn socket_address(
@@ -943,6 +1070,12 @@ impl Uring {
             Request::Rename { from, to } => Kind::RenameAt {
                 from: c_path(&from)?,
                 to: c_path(&to)?,
+            },
+            Request::RenameDurable { from, to } => Kind::RenameDurable {
+                from: c_path(&from)?,
+                parent: c_path(parent_dir_for(&to))?,
+                to: c_path(&to)?,
+                phase: DurableRenamePhase::Rename,
             },
             Request::FileLen { file } => Kind::Statx {
                 fd: file as RawFd,
@@ -4564,6 +4697,8 @@ mod tests {
         a_send_to_a_closed_peer_fails_without_a_signal,
         a_datagram_goes_to_its_address,
         an_atomic_save_opens_a_temporary_file_writes_it_and_renames_it_over_the_old_one,
+        rename_durable_moves_new_file_and_atomically_replaces_existing_file,
+        rename_durable_missing_source_or_parent_fails_with_not_found_without_touching_destination,
         file_len_gives_the_size_of_an_open_file_and_the_kernels_error_for_a_bad_descriptor,
         sync_data_and_sync_all_flush_an_open_file_and_fail_in_completion_for_a_bad_descriptor,
         truncate_shrinks_grows_zeroes_and_fails_in_completion_for_bad_or_readonly_fd,
@@ -5625,5 +5760,223 @@ mod tests {
         assert!(!queue.unsubmitted);
         assert!(!ring.needs_flush.load(Ordering::Acquire));
         assert_eq!(ring.in_kernel.load(Ordering::Acquire), op_limit);
+    }
+
+    fn run_rename_durable(io: &AsyncIo, from: &Path, to: &Path) -> io::Result<()> {
+        let slot = Arc::new(Mutex::new(None));
+        let put = slot.clone();
+        io.rename_durable(
+            from,
+            to,
+            Box::new(move |result| {
+                *lock_test(&put) = Some(result);
+                FrameBox::new(
+                    FrameHeader::new(1),
+                    Done {
+                        done: None,
+                        accepted: None,
+                    },
+                )
+            }),
+        )
+        .unwrap();
+        poll(io, 1);
+        lock_test(&slot).take().unwrap()
+    }
+
+    fn rename_durable_moves_new_file_and_atomically_replaces_existing_file(io: Arc<AsyncIo>) {
+        let (src1, _f1) = temp_file("durable_src1", b"first durable payload");
+        let dst = TempFile(src1.0.with_extension("target"));
+        let _ = std::fs::remove_file(&dst.0);
+
+        // Move into place when destination does not yet exist.
+        run_rename_durable(&io, &src1.0, &dst.0).unwrap();
+        assert!(!src1.0.exists(), "source was moved into destination");
+        assert_eq!(std::fs::read(&dst.0).unwrap(), b"first durable payload");
+        assert_eq!(io.pending(), 0);
+
+        // Atomically replace existing destination.
+        let (src2, _f2) = temp_file("durable_src2", b"second durable payload, longer");
+        run_rename_durable(&io, &src2.0, &dst.0).unwrap();
+        assert!(!src2.0.exists(), "replacement source was moved");
+        assert_eq!(
+            std::fs::read(&dst.0).unwrap(),
+            b"second durable payload, longer"
+        );
+        assert_eq!(io.pending(), 0);
+    }
+
+    fn rename_durable_missing_source_or_parent_fails_with_not_found_without_touching_destination(
+        io: Arc<AsyncIo>,
+    ) {
+        // Missing `from` fails with NotFound and leaves existing `to` untouched.
+        let (existing_to, _f) = temp_file("durable_untouched", b"keep me");
+        let missing_from = existing_to.0.with_extension("missing");
+        let _ = std::fs::remove_file(&missing_from);
+        let err = run_rename_durable(&io, &missing_from, &existing_to.0).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(std::fs::read(&existing_to.0).unwrap(), b"keep me");
+
+        // Missing parent directory of `to` fails with NotFound and leaves `from` untouched.
+        let (existing_from, _f2) = temp_file("durable_from_stays", b"still here");
+        let missing_parent_to = Path::new("/nonexistent-euhedral-dir/durable_target");
+        let err = run_rename_durable(&io, &existing_from.0, missing_parent_to).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(std::fs::read(&existing_from.0).unwrap(), b"still here");
+        assert_eq!(io.pending(), 0);
+    }
+
+    #[test]
+    fn parent_dir_for_resolves_nested_bare_relative_and_root_paths() {
+        assert_eq!(parent_dir_for(Path::new("/a/b/c")), Path::new("/a/b"));
+        assert_eq!(parent_dir_for(Path::new("/a")), Path::new("/"));
+        assert_eq!(parent_dir_for(Path::new("dir/file.bin")), Path::new("dir"));
+        assert_eq!(parent_dir_for(Path::new("target.bin")), Path::new("."));
+        assert_eq!(parent_dir_for(Path::new("./target.bin")), Path::new("."));
+        assert_eq!(parent_dir_for(Path::new("/")), Path::new("/"));
+        assert_eq!(parent_dir_for(Path::new("")), Path::new("/"));
+    }
+
+    #[test]
+    fn rename_durable_state_machine_handles_eintr_and_preserves_fsync_error() {
+        // 1. Rename failure concludes immediately without advancing to OpenParent.
+        let mut phase = DurableRenamePhase::Rename;
+        assert!(step_durable_rename(&mut phase, -libc::EINTR).is_none());
+        assert!(matches!(phase, DurableRenamePhase::Rename));
+        let err = step_durable_rename(&mut phase, -libc::ENOENT)
+            .expect("rename error ends op")
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
+        assert!(matches!(phase, DurableRenamePhase::Rename));
+
+        // 2. OpenParent error after Rename succeeds concludes without advancing to FsyncParent.
+        let mut phase = DurableRenamePhase::Rename;
+        assert!(step_durable_rename(&mut phase, 0).is_none());
+        assert!(matches!(phase, DurableRenamePhase::OpenParent));
+        assert!(step_durable_rename(&mut phase, -libc::EINTR).is_none());
+        assert!(matches!(phase, DurableRenamePhase::OpenParent));
+        let err = step_durable_rename(&mut phase, -libc::EACCES)
+            .expect("open error ends op")
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EACCES));
+
+        // 3. Fsync failure still transitions to CloseParent and preserves the Fsync error even if
+        //    Close also fails.
+        let mut phase = DurableRenamePhase::FsyncParent { parent_fd: 17 };
+        assert!(step_durable_rename(&mut phase, -libc::EINTR).is_none());
+        assert!(matches!(
+            phase,
+            DurableRenamePhase::FsyncParent { parent_fd: 17 }
+        ));
+        assert!(step_durable_rename(&mut phase, -libc::EIO).is_none());
+        assert!(matches!(
+            phase,
+            DurableRenamePhase::CloseParent { parent_fd: 17, .. }
+        ));
+        let err = step_durable_rename(&mut phase, -libc::EBADF)
+            .expect("close ends op")
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EIO));
+
+        // 4. EINTR on Close is never retried and completes cleanly when Fsync succeeded.
+        let mut phase = DurableRenamePhase::CloseParent {
+            parent_fd: 17,
+            fsync_result: Ok(()),
+        };
+        assert_eq!(
+            step_durable_rename(&mut phase, -libc::EINTR)
+                .expect("EINTR on close must not retry")
+                .unwrap(),
+            0
+        );
+
+        // 5. Real non-EINTR error on Close is propagated when Fsync succeeded.
+        let mut phase = DurableRenamePhase::CloseParent {
+            parent_fd: 17,
+            fsync_result: Ok(()),
+        };
+        let err = step_durable_rename(&mut phase, -libc::EIO)
+            .expect("close error ends op")
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EIO));
+    }
+
+    /// Drives a `Kind::RenameDurable` operation through `Ring::reap_one` with synthetic `EINTR`
+    /// retries and an `EIO` failure on `Fsync`, then flushes the queued `opcode::Close` SQE to
+    /// the real kernel to prove `parent_fd` is actually closed and the `Fsync` error is returned.
+    #[test]
+    fn rename_durable_uring_closes_real_parent_fd_after_fsync_failure() {
+        let (scratch_file, _f) = temp_file("durable_uring_close_check", b"x");
+        let parent_path = parent_dir_for(&scratch_file.0);
+        let parent_c = c_path(parent_path).unwrap();
+
+        // Open a real directory fd that the `CloseParent` SQE must close in the kernel.
+        // SAFETY: `parent_c` is a NUL-terminated path to an existing directory.
+        let raw_dir_fd = unsafe {
+            libc::open(
+                parent_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        assert!(raw_dir_fd >= 0, "failed to open scratch parent directory");
+
+        let ring = Ring::new(0, 8).unwrap();
+        let slot = ring.ops.alloc().expect("free slot");
+        let op = Op {
+            kind: Kind::RenameDurable {
+                from: c_path(&scratch_file.0).unwrap(),
+                to: c_path(&scratch_file.0).unwrap(),
+                parent: parent_c,
+                phase: DurableRenamePhase::Rename,
+            },
+            buf: Buf::Vec(IoBuf::default()),
+            moved: 0,
+            then: Then::Unit(Box::new(|_| unreachable!("not concluded"))),
+            limit: None,
+        };
+        let (user_data, generation, piece, _initial_item) =
+            ring.ops.open(slot, op, |ud, op| op.item(ud, MAX_PIECE));
+        assert!(!ring.ops.finish_issue(slot, generation, piece));
+
+        // Drive Rename (-EINTR -> 0), OpenParent (-EINTR -> raw_dir_fd), FsyncParent (-EINTR).
+        for result in [-libc::EINTR, 0, -libc::EINTR, raw_dir_fd, -libc::EINTR] {
+            assert!(matches!(
+                ring.reap_one(user_data, Arrival::Completion(result), MAX_PIECE),
+                Reaped::Again
+            ));
+        }
+
+        // Drain the synthetic intermediate items offered above so only the real Close SQE enters
+        // the kernel on the next step.
+        {
+            let mut queue = ring.sq.try_claim().expect("sq free");
+            queue.incoming.drain_all(|_| {});
+        }
+
+        // Fsync fails with -EIO: must transition to CloseParent and offer a real Close(raw_dir_fd).
+        assert!(matches!(
+            ring.reap_one(user_data, Arrival::Completion(-libc::EIO), MAX_PIECE),
+            Reaped::Again
+        ));
+
+        let submit_and_wait: &Enter = &|submitter: &Submitter<'_>| submitter.submit_and_wait(1);
+        ring.flush_waiting(submit_and_wait);
+
+        let (cqe_ud, cqe_res) = {
+            // SAFETY: sole consumer of this test ring's completion queue.
+            let mut cq = unsafe { ring.uring.completion_shared() };
+            let cqe = cq.next().expect("kernel completed Close SQE");
+            (cqe.user_data(), cqe.result())
+        };
+        ring.in_kernel.fetch_sub(1, Ordering::AcqRel);
+        assert_eq!(cqe_ud, user_data);
+        assert_eq!(cqe_res, 0, "kernel Close SQE must succeed on raw_dir_fd");
+
+        match ring.reap_one(cqe_ud, Arrival::Completion(cqe_res), MAX_PIECE) {
+            Reaped::Ended(_op, Err(err)) => {
+                assert_eq!(err.raw_os_error(), Some(libc::EIO));
+            }
+            _ => panic!("expected Reaped::Ended with Fsync EIO error"),
+        }
     }
 }

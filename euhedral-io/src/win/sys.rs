@@ -315,6 +315,9 @@ pub(crate) trait Sys: Send + Sync + 'static {
     fn open_file(&self, path: &Path, spec: OpenSpec) -> io::Result<Handle>;
     /// `MoveFileExW`, replacing. Blocks: the engine calls it on the pool.
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
+    /// `MoveFileExW`, replacing and flushing to disk (`MOVEFILE_REPLACE_EXISTING |
+    /// MOVEFILE_WRITE_THROUGH`). Blocks: the engine calls it on the pool.
+    fn rename_durable(&self, from: &Path, to: &Path) -> io::Result<()>;
     /// `GetFileSizeEx`. Blocks: the engine calls it on the pool.
     fn file_len(&self, file: Handle) -> io::Result<u64>;
     /// `FlushFileBuffers` (flushes both data and metadata on Windows). Blocks: the engine calls it

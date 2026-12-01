@@ -654,6 +654,10 @@ pub(crate) enum Request {
         from: PathBuf,
         to: PathBuf,
     },
+    RenameDurable {
+        from: PathBuf,
+        to: PathBuf,
+    },
     /// The size in bytes of an open file.
     FileLen {
         file: usize,
@@ -1505,6 +1509,15 @@ pub(crate) fn path_has_nul(path: &Path) -> bool {
     }
 }
 
+fn validate_path_no_nul(role: &str, path: &Path) -> io::Result<()> {
+    if path_has_nul(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{role} path contains an interior NUL byte: {path:?}"),
+        ));
+    }
+    Ok(())
+}
 fn refused_io(refused: SubmitRefused) -> Refused<IoThen, IoBuf> {
     let SubmitRefused { error, buf, then } = refused;
     let Buf::Vec(buf) = buf else {
@@ -2198,6 +2211,47 @@ impl AsyncIo {
         then: Continuation<io::Result<()>>,
     ) -> Result<(), Refused<Continuation<io::Result<()>>>> {
         let request = Request::Rename {
+            from: from.to_owned(),
+            to: to.to_owned(),
+        };
+        self.submit(request, IoBuf::default().into(), Then::Unit(then))
+            .map_err(refused_unit)
+    }
+
+    /// Atomically replaces `to` with `from` and flushes the destination directory entry to stable
+    /// storage.
+    ///
+    /// On Linux and Android, runs `renameat(2)` followed by `openat` of `to`'s parent directory
+    /// (`O_RDONLY | O_DIRECTORY | O_CLOEXEC`), full `fsync(2)` of that directory descriptor, and
+    /// `close(2)`. On Windows, runs `MoveFileExW` with
+    /// `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH` on the OS thread pool.
+    ///
+    /// Callers must still sync `from`'s file contents before calling `rename_durable` if the file
+    /// data must be durable before the rename becomes visible.
+    ///
+    /// On refusal (an interior NUL byte in `from` or `to`, a completed source, or an engine
+    /// refusal), nothing starts and `then` is returned intact and uncalled in [`Refused`].
+    pub fn rename_durable(
+        &self,
+        from: &Path,
+        to: &Path,
+        then: Continuation<io::Result<()>>,
+    ) -> Result<(), Refused<Continuation<io::Result<()>>>> {
+        if let Err(error) = validate_path_no_nul("from", from) {
+            return Err(Refused {
+                error,
+                then,
+                buf: (),
+            });
+        }
+        if let Err(error) = validate_path_no_nul("to", to) {
+            return Err(Refused {
+                error,
+                then,
+                buf: (),
+            });
+        }
+        let request = Request::RenameDurable {
             from: from.to_owned(),
             to: to.to_owned(),
         };
@@ -3635,6 +3689,14 @@ mod tests {
             assert!(!dropped.load(Ordering::Acquire));
             drop(refused);
 
+            let (then, dropped) = tracked_res_then(18);
+            let refused = io
+                .rename_durable(Path::new("a"), Path::new("b"), then)
+                .unwrap_err();
+            assert!(!dropped.load(Ordering::Acquire));
+            let frame = downcast_recovered((refused.then)(Err(refused.error)));
+            assert_eq!(frame.guard_id, 18);
+
             let (then, dropped) = tracked_res_then(17);
             let refused = io.file_len(dummy_file(), then).unwrap_err();
             assert!(!dropped.load(Ordering::Acquire));
@@ -3874,6 +3936,25 @@ mod tests {
         assert_eq!(frame.guard_id, 40);
         assert_eq!(frame.error_kind, io::ErrorKind::InvalidInput);
 
+        // `rename_durable` with an interior NUL byte in `from` or `to`.
+        for (id, from, to, expected_fragment) in [
+            (41, Path::new("bad\0from"), Path::new("ok_to"), "bad\\0from"),
+            (42, Path::new("ok_from"), Path::new("bad\0to"), "bad\\0to"),
+        ] {
+            let (then, dropped) = tracked_res_then(id);
+            let refused = io.rename_durable(from, to, then).unwrap_err();
+            assert!(!dropped.load(Ordering::Acquire));
+            assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+            assert!(
+                refused.error.to_string().contains(expected_fragment),
+                "refusal message must name the rejected path, got: {}",
+                refused.error
+            );
+            let frame = downcast_recovered((refused.then)(Err(refused.error)));
+            assert_eq!(frame.guard_id, id);
+            assert_eq!(frame.error_kind, io::ErrorKind::InvalidInput);
+            assert!(dropped.load(Ordering::Acquire));
+        }
         assert_eq!(io.pending(), 0);
         assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
     }

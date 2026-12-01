@@ -103,6 +103,8 @@ struct State {
     fail_bind_any: Option<i32>,
     /// The clock of [`Sys::now_ns`].
     clock: u64,
+    /// Number of `Sys::rename_durable` calls observed.
+    durable_renames: usize,
 }
 
 type Hook = std::sync::Arc<dyn Fn() + Send + Sync>;
@@ -306,6 +308,14 @@ impl Sim {
 
     pub(super) fn path_exists(&self, path: &Path) -> bool {
         self.s().fs.contains_key(path)
+    }
+
+    pub(super) fn path_data(&self, path: &Path) -> Option<Vec<u8>> {
+        self.s().fs.get(path).cloned()
+    }
+
+    pub(super) fn durable_renames(&self) -> usize {
+        self.s().durable_renames
     }
 
     /// At most `bytes` move per read, write, send or receive (0: no limit).
@@ -861,6 +871,23 @@ impl Sys for Sim {
         let mut s = self.s();
         s.log
             .push(format!("rename {} {}", from.display(), to.display()));
+        match s.fs.remove(from) {
+            Some(data) => {
+                s.fs.insert(to.to_owned(), data);
+                Ok(())
+            }
+            None => Err(io::Error::from_raw_os_error(2)),
+        }
+    }
+
+    fn rename_durable(&self, from: &Path, to: &Path) -> io::Result<()> {
+        let mut s = self.s();
+        s.durable_renames = s.durable_renames.saturating_add(1);
+        s.log.push(format!(
+            "rename_durable {} {}",
+            from.display(),
+            to.display()
+        ));
         match s.fs.remove(from) {
             Some(data) => {
                 s.fs.insert(to.to_owned(), data);

@@ -3855,3 +3855,151 @@ fn slab_full_refusal_hands_back_continuation_and_closes_accept_socket() {
     drop(refused);
     assert!(dropped.load(Ordering::Acquire));
 }
+
+#[test]
+fn rename_durable_routes_through_durable_sys_path_and_accounts_pending() {
+    for h in [
+        Harness::new(),
+        Harness::with(Some(full_probe()), true, MAX_PIECE),
+    ] {
+        let dir = Path::new("scratch");
+        let a = dir.join("a.part");
+        let b = dir.join("target.bin");
+        let c = dir.join("c.part");
+        h.sim.put_file(&a, b"first");
+        h.sim.put_file(&c, b"replacement");
+
+        // Move into place when `b` does not exist.
+        h.submit(
+            Request::RenameDurable {
+                from: a.clone(),
+                to: b.clone(),
+            },
+            IoBuf::default(),
+            raw_then(1),
+        )
+        .unwrap();
+        assert_eq!(h.pending(), 1);
+        assert!(h.one().raw.take().unwrap().is_ok());
+        assert_eq!(h.pending(), 0);
+        assert!(!h.sim.path_exists(&a));
+        assert_eq!(h.sim.path_data(&b).as_deref(), Some(b"first".as_slice()));
+        assert_eq!(h.sim.durable_renames(), 1);
+        let log = h.sim.log();
+        assert!(
+            log.iter().any(|entry| entry.starts_with("rename_durable ")),
+            "expected rename_durable log entry, got {log:?}"
+        );
+        assert!(
+            !log.iter().any(|entry| entry.starts_with("rename ")),
+            "rename_durable must not call plain Sys::rename, got {log:?}"
+        );
+
+        // Atomically replace existing destination `b`.
+        h.submit(
+            Request::RenameDurable {
+                from: c.clone(),
+                to: b.clone(),
+            },
+            IoBuf::default(),
+            raw_then(2),
+        )
+        .unwrap();
+        assert_eq!(h.pending(), 1);
+        assert!(h.one().raw.take().unwrap().is_ok());
+        assert_eq!(h.pending(), 0);
+        assert!(!h.sim.path_exists(&c));
+        assert_eq!(
+            h.sim.path_data(&b).as_deref(),
+            Some(b"replacement".as_slice())
+        );
+        assert_eq!(h.sim.durable_renames(), 2);
+
+        // Missing source fails with NotFound without touching destination.
+        h.submit(
+            Request::RenameDurable {
+                from: dir.join("missing.part"),
+                to: b.clone(),
+            },
+            IoBuf::default(),
+            raw_then(3),
+        )
+        .unwrap();
+        assert_eq!(h.pending(), 1);
+        let err = h.one().raw.take().unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(h.pending(), 0);
+        assert_eq!(
+            h.sim.path_data(&b).as_deref(),
+            Some(b"replacement".as_slice())
+        );
+
+        // Pool failure ends the operation with an error and clears pending.
+        h.sim.fail_pool();
+        h.submit(
+            Request::RenameDurable {
+                from: b.clone(),
+                to: dir.join("other.bin"),
+            },
+            IoBuf::default(),
+            raw_then(4),
+        )
+        .unwrap();
+        assert_eq!(h.pending(), 1);
+        assert!(h.one().raw.take().unwrap().is_err());
+        assert_eq!(h.pending(), 0);
+    }
+}
+
+#[test]
+fn rename_durable_slab_full_refusal_hands_back_continuation_uncalled() {
+    let sim = Arc::new(Sim::new());
+    sim.set_probe(None);
+    sim.hold(true);
+    let engine =
+        Engine::with_capacity(sim.clone(), AsyncIoOptions::default(), MAX_PIECE, 1).unwrap();
+    let file = sim.file(&content(32));
+
+    // Occupy the only slab slot.
+    let taken_first = Cell::new(false);
+    engine
+        .submit(
+            Request::Read {
+                file,
+                offset: 0,
+                piece: DEFAULT_PIECE,
+            },
+            IoBuf {
+                bytes: vec![0; 16],
+                filled: 0,
+            }
+            .into(),
+            io_then(1),
+            None,
+            &taken_first,
+        )
+        .unwrap();
+    assert!(taken_first.get());
+
+    // A RenameDurable submission against a full slab is refused without calling or dropping `then`.
+    let taken = Cell::new(false);
+    let (then, dropped) = tracked_win_raw_then(2);
+    let refused = engine
+        .submit(
+            Request::RenameDurable {
+                from: Path::new("a").to_path_buf(),
+                to: Path::new("b").to_path_buf(),
+            },
+            IoBuf::default().into(),
+            then,
+            None,
+            &taken,
+        )
+        .unwrap_err();
+    assert!(!taken.get());
+    assert!(!dropped.load(Ordering::Acquire));
+    assert!(refused.error.to_string().contains("too many operations"));
+    drop(refused);
+    assert!(dropped.load(Ordering::Acquire));
+    assert_eq!(sim.durable_renames(), 0);
+}

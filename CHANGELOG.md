@@ -77,6 +77,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2026-12-01 | io | `api` | Additive | Add AsyncIo::rename_durable to atomically replace a file and sync its parent directory across io_uring, positional, and Windows engines | [Entry](docs/changelog/2026-12.md#durable-atomic-rename-via-asynciorename_durable-euhedral-io-2026-12-01) |
 | 2026-12-01 | io | `api` | Additive | Add asynchronous sync_data, sync_all, truncate, and unlink operations to AsyncIo across io_uring, positional, and Windows engines | [Entry](docs/changelog/2026-12.md#asynchronous-sync-truncate-and-unlink-on-asyncio-euhedral-io-2026-12-01) |
 | 2026-12-01 | io | `fix` | Behavior | Refuse AsyncIo read/read_with/read_into/read_into_with/write submissions at entry when offset + len overflows u64 | [Entry](docs/changelog/2026-12.md#refuse-overflowing-offset-plus-length-at-asyncio-read-and-write-entry-euhedral-io-2026-12-01) |
 | 2026-12-01 | io | `api` | Additive | Add `AsyncIo::write_from<B: IoMemory>` for zero-copy file writes from caller-owned memory across all engines | [Entry](docs/changelog/2026-12.md#direct-file-writes-from-caller-owned-memory-via-asynciowrite_from-euhedral-io-2026-12-01) |
