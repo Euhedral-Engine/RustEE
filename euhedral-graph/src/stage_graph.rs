@@ -138,7 +138,8 @@ impl StageGraphSpec {
     /// (such as [`RoutingPolicy::CacheLocal`] or [`RoutingPolicy::SocketLocal`]) stamps the
     /// publishing thread's [`CpuInfo`](euhedral_hardware_utils::topology::CpuInfo) as the frame's
     /// origin alongside `policy`, keeping dependent unordered chains on the predecessor's core or
-    /// socket without pinning or ordering them.
+    /// socket without pinning or ordering them (on SMT cores, `CacheLocal` prefers the publishing
+    /// worker's CPU while leaving its SMT buddy on the same physical core free to work-steal it).
     ///
     /// Returns [`GraphError::UnknownStage`] if `stage` names no stage in this spec, or
     /// [`GraphError::OrderedRoutingPolicy`] if `stage` is ordered and `policy` is not

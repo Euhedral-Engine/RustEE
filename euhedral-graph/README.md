@@ -320,8 +320,10 @@ tighter locality policy via `StageGraphSpec::set_routing_policy` (for example
 `RoutingPolicy::CacheLocal` or `RoutingPolicy::SocketLocal`): when a non-`Anywhere` policy is set,
 the graph stamps the publishing thread's `CpuInfo` as the frame's origin alongside the policy so
 dependent unordered chains stay on the predecessor's core or socket without pinning or ordering
-them. Ordered stages must stay `RoutingPolicy::Anywhere`; setting a tighter policy on an ordered
-stage is refused with `GraphError::OrderedRoutingPolicy` without mutating the spec. The graph's
+them (on SMT cores, `CacheLocal` prefers the publishing worker's CPU while leaving its SMT buddy on
+the same physical core free to work-steal the frame). Ordered stages must stay
+`RoutingPolicy::Anywhere`; setting a tighter policy on an ordered stage is refused with
+`GraphError::OrderedRoutingPolicy` without mutating the spec. The graph's
 **kill switch** goes on every stage frame of a quantum; a killed
 quantum's unrun stages are `abandoned`, once everything it started has ended. A stage's host completion holds the
 quantum live until it is ready, also on a kill: the kill ends the completion's entry in `Completions` at the source's

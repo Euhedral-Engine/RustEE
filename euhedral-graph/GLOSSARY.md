@@ -154,7 +154,8 @@ for an unordered stage. Every stage defaults to `RoutingPolicy::Anywhere` (rando
 no `current_cpu_info` lookup). Configuring `RoutingPolicy::CacheLocal` or `RoutingPolicy::SocketLocal` on an
 unordered stage stamps the publishing thread's `CpuInfo` as the frame's origin alongside the policy on offer,
 retry re-offer, and gate release (`publish_or_run`), keeping dependent unordered chains on the predecessor's
-core or socket without pinning or ordering them. Combining a non-`Anywhere` policy with an ordered stage
+core or socket without pinning or ordering them (on SMT cores, `CacheLocal` prefers the publishing worker's
+CPU while still allowing its SMT buddy on the same physical core to work-steal it). Combining a non-`Anywhere` policy with an ordered stage
 (`StageSpec::ordered == Some(_)`) is structurally refused at `set_routing_policy` and during `validate` /
 `StageGraph::new` because multiple publishing threads would stamp different origins and split one ordered
 stream across cores. Internal graph frames (`Retire`, `Retry`, `Boundary`, `Completions`, `External`,
