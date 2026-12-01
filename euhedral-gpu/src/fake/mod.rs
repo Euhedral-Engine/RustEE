@@ -42,8 +42,8 @@ use euhedral_hardware_utils::affinity;
 use crate::retire::RetireSink;
 
 use crate::{
-    Args, DeviceAttributes, Fingerprint, Gpu, GpuError, GraphHold, Kernel, Launch, POISONED_STATUS,
-    Poison, Rerecorded, StreamOptions, StreamPriority,
+    Args, DeviceAttributes, Fingerprint, Gpu, GpuError, GraphHold, Launch, POISONED_STATUS, Poison,
+    Rerecorded, StreamOptions, StreamPriority,
 };
 
 pub use enqueue::FakeEnqueue;
@@ -63,6 +63,10 @@ pub const FAKE_GREATEST_PRIORITY: i32 = -1;
 /// A fake kernel: runs on the fake memory with the launch geometry and arguments.
 pub type FakeKernelFn =
     Arc<dyn Fn(&mut FakeMemory, &Launch, &Args) -> Result<(), FakeFault> + Send + Sync>;
+
+/// A custom occupancy model for a fake kernel: takes `(block_threads, dynamic_shared_bytes)` and returns active blocks
+/// per multiprocessor.
+pub type FakeOccupancyFn = Arc<dyn Fn(u32, usize) -> u32 + Send + Sync>;
 
 /// A registered fake kernel and its static per-thread local memory footprint.
 #[derive(Clone)]
@@ -265,7 +269,8 @@ pub enum FakeMemoryEvent {
 /// A queued operation.
 pub(crate) enum QOp {
     Launch {
-        kernel: FakeKernel,
+        name: Arc<str>,
+        f: FakeKernelFn,
         launch: Launch,
         args: Args,
     },
@@ -489,6 +494,7 @@ pub struct FakeGpu {
     pub(crate) state: Mutex<State>,
     pub(crate) poison: Poison,
     kernels: Mutex<HashMap<String, FakeKernelDef>>,
+    occupancies: Mutex<HashMap<String, FakeOccupancyFn>>,
     attributes: Mutex<DeviceAttributes>,
     /// A test hook: how the next recording fails (0: it does not; 1: after its work ran; 2: before the body ran).
     fail_recording: std::sync::atomic::AtomicU8,
@@ -523,6 +529,7 @@ impl FakeGpu {
             }),
             poison: Poison::new(),
             kernels: Mutex::new(HashMap::new()),
+            occupancies: Mutex::new(HashMap::new()),
             attributes: Mutex::new(DEFAULT_ATTRIBUTES),
             fail_recording: std::sync::atomic::AtomicU8::new(0),
         }
@@ -585,6 +592,30 @@ impl FakeGpu {
                     local_bytes_per_thread,
                 },
             );
+    }
+
+    /// Registers a custom occupancy model for kernel `name`, captured by subsequent lookups
+    /// (`Module::kernel` / `Module::kernel_with`) on this fake device.
+    ///
+    /// May be called before or after [`define`](Self::define) or
+    /// [`define_with_local_bytes`](Self::define_with_local_bytes); replaces any prior override for `name`.
+    pub fn set_kernel_occupancy(
+        &self,
+        name: &str,
+        f: impl Fn(u32, usize) -> u32 + Send + Sync + 'static,
+    ) {
+        self.occupancies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(name.to_owned(), Arc::new(f));
+    }
+
+    pub(crate) fn kernel_occupancy(&self, name: &str) -> Option<FakeOccupancyFn> {
+        self.occupancies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(name)
+            .cloned()
     }
 
     /// A new id for a span edge.
@@ -892,16 +923,17 @@ impl FakeGpu {
                 Ok(())
             }
             QOp::Launch {
-                kernel,
+                name,
+                f,
                 launch,
                 args,
             } => {
                 st.record(FakeOp::Launch {
                     lane,
-                    kernel: kernel.name().to_owned(),
+                    kernel: name.to_string(),
                     programmatic: launch.programmatic,
                 });
-                (kernel.f)(&mut st.memory, &launch, &args)
+                f(&mut st.memory, &launch, &args)
             }
             QOp::ToDevice { dst, src, bytes } => {
                 st.record(FakeOp::Copy { lane });

@@ -9,7 +9,7 @@ use euhedral_data_structures::sync::{HotScope, LifecycleMutex};
 use euhedral_hashing::hasher_api::{hash_bytes, hash_bytes_with_seed};
 use euhedral_memory::cuda::Device;
 
-use crate::api::over_shared_limit;
+use crate::api::{over_shared_limit, validate_occupancy_block_threads};
 use crate::{
     CompileOptions, Gpu, GpuError, Kernel, KernelOptions, KeyMaterial, Launch, Module, ModuleCache,
     cache_key,
@@ -104,7 +104,6 @@ unsafe impl Sync for Func {}
 #[derive(Clone, Debug)]
 pub struct CudaKernel {
     func: Func,
-    #[allow(dead_code, reason = "keeps the module loaded while the kernel lives")]
     module: Arc<ModuleInner>,
     name: Arc<str>,
     id: u64,
@@ -176,6 +175,32 @@ impl Kernel for CudaKernel {
 
     fn local_bytes_per_thread(&self) -> u64 {
         self.local_bytes_per_thread
+    }
+
+    fn occupancy(&self, block_threads: u32, dynamic_shared_bytes: usize) -> Result<u32, GpuError> {
+        let block_size = validate_occupancy_block_threads(&self.name, block_threads)?;
+        let gpu = &self.module.gpu;
+        gpu.poison.check()?;
+        let _c = gpu.device().enter().map_err(from_cuda)?;
+        let mut blocks: c_int = 0;
+        // SAFETY: `blocks` is a valid out pointer, `self.func.0` is a function of a loaded module
+        // kept alive by `self.module`, `block_size` is positive and fits in `c_int`, and the
+        // device context is current.
+        let code = unsafe {
+            (gpu.fns.occupancy_max_active_blocks_per_multiprocessor)(
+                &mut blocks,
+                self.func.0,
+                block_size,
+                dynamic_shared_bytes,
+            )
+        };
+        gpu.check("cuOccupancyMaxActiveBlocksPerMultiprocessor", code)?;
+        u32::try_from(blocks).map_err(|_| {
+            GpuError::Invalid(format!(
+                "{}: driver reported negative occupancy ({blocks} blocks per multiprocessor)",
+                self.name
+            ))
+        })
     }
 }
 

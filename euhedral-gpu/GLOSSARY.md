@@ -53,6 +53,14 @@ launch. Compute capability 9.0 or newer.
 most dynamic shared memory a launch may ask for; CUDA sets it once with `cuFuncSetAttribute`. The limit is per kernel of
 the module, shared by its handles, and a repeated lookup only raises it. A launch above it is `GpuError::Invalid`.
 
+**kernel occupancy** (`Kernel::occupancy`): the maximum number of active blocks of `(block_threads, dynamic_shared_bytes)`
+that can reside concurrently on one multiprocessor. CUDA calls `cuOccupancyMaxActiveBlocksPerMultiprocessor` (entering the
+device context; intended for setup or planning time rather than the hot submission path). Returns `Ok(0)` when a block
+configuration cannot reside on a multiprocessor (including oversized `block_threads` or dynamic shared memory above the
+kernel's opted-in limit) and `Err(GpuError::Invalid(_))` for `0` or `> i32::MAX` threads. The fake models it
+deterministically from `DeviceAttributes` and the kernel's dynamic shared limit, or uses a per-kernel override set with
+`FakeGpu::set_kernel_occupancy`.
+
 **shape and fingerprint** ([`ShapeHasher`, `Fingerprint`](src/shape.rs)): the shape of a sequence is its
 operations in order with their streams, order edges, kernels, geometry, programmatic flag, argument layouts and copy
 parameters; the fingerprint is 128 bits of it. A changed shape is `GpuError::ShapeChanged`.

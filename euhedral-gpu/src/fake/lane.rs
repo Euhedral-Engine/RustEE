@@ -40,11 +40,7 @@ impl LaneEnqueue for FakeLaneEnqueue<'_> {
         args: &Args,
     ) -> Result<(), GpuError> {
         kernel.check_shared(&launch)?;
-        self.push(QOp::Launch {
-            kernel: kernel.clone(),
-            launch,
-            args: args.clone(),
-        });
+        self.push(kernel.queued_launch(launch, args.clone()));
         Ok(())
     }
 

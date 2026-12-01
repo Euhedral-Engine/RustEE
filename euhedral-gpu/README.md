@@ -172,6 +172,14 @@ Asynchronous, backend-neutral GPU access for the RustEE control plane. A lattice
     `Kernel::local_bytes_per_thread()` reports static per-thread local memory (`CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES`,
     read once at kernel lookup with no driver call on the hot path). On the fake backend, `FakeGpu::define_with_local_bytes`
     configures a kernel's per-thread local memory footprint.
+  - `Kernel::occupancy(block_threads, dynamic_shared_bytes)` queries the maximum number of active blocks that can
+    reside concurrently on one multiprocessor (`cuOccupancyMaxActiveBlocksPerMultiprocessor` on CUDA). It returns
+    `Ok(0)` when a configuration cannot reside on a multiprocessor (such as oversized `block_threads` or dynamic shared
+    memory above the kernel's opted-in limit before `Module::kernel_with`) and refuses `block_threads == 0` or
+    `block_threads > i32::MAX as u32` with `Err(GpuError::Invalid(_))`. On CUDA it enters the device context and calls
+    the driver, so callers should query it at setup or planning time rather than on the hot submission path. On the
+    fake backend it models occupancy deterministically from `DeviceAttributes` and the kernel's dynamic shared limit,
+    and `FakeGpu::set_kernel_occupancy` overrides the model per kernel name for tests.
 - **Recurring sequences.**
   - `Gpu::record(&mut [&mut a, &mut b], |q| ...)` runs the closure once for real and records it. The same code path then serves
     `fingerprint` (a probe: nothing reaches the device) and `update` (new argument values: launch *n* of the update
