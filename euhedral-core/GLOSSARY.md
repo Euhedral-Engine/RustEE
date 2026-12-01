@@ -93,7 +93,9 @@ partitions of its cache; one consumer holds a partition at a time, and the other
 **SMT buddy, sibling cache** ([`ControlPlaneFragment::smt_buddy`](src/control_plane/fragment.rs),
 [`ControlPlaneCache::pair_with`](src/control_plane/cache.rs)): with SMT enabled and two effective CPUs on a
 core, the fragment runs a second worker, its SMT buddy, on the second CPU, with its own cache (the sibling
-cache). The core's frames reach the first cache, which hands those with an odd routing hash to the sibling.
+cache). The core's frames reach the first cache, which prefers the sibling whose CPU matches `origin.cpu` for
+`CacheLocal` frames with an origin (leaving the SMT buddy on the same physical core free to work-steal them)
+and hands all other frames with an odd routing hash to the sibling.
 
 **CacheDirectory** ([`CacheDirectory`](src/control_plane/cache.rs)): a lattice's caches by CPU, which work
 stealing walks, with the upstream registry and topology they share. Each slot is a cell holding a weak

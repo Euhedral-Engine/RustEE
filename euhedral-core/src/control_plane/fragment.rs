@@ -74,8 +74,10 @@ impl Error for FragmentError {}
 /// pressure rises.
 ///
 /// With SMT enabled and two effective CPUs, the fragment runs a second worker, its SMT buddy, on
-/// the core's second CPU. The core's frames reach this fragment's cache, which hands those with an
-/// odd routing hash to the buddy's. The buddy follows this fragment through its lifecycle and has
+/// the core's second CPU. The core's frames reach this fragment's cache, which steers
+/// [`CacheLocal`](crate::flow_control::RoutingPolicy::CacheLocal) frames whose origin CPU matches
+/// either sibling directly to that sibling's cache, and hands remaining frames with an odd routing
+/// hash to the buddy's. The buddy follows this fragment through its lifecycle and has
 /// its own [`output`](CloneableObject::output).
 ///
 /// Build fragments by cloning a [`FragmentConfig`] onto a core.

@@ -1399,3 +1399,85 @@ fn a_polling_thief_never_takes_a_frame_that_arrived_after_its_look() {
         assert_eq!(ids(&left), [2], "the {kind} frame waits for the victim");
     }
 }
+
+/// An unordered frame with an explicit routing hash, routing policy, and optional origin.
+fn routed(id: u64, hash: u64, policy: RoutingPolicy, origin: Option<CpuInfo>) -> FrameBox {
+    let mut frame = unordered(id, hash);
+    let header = frame.header_mut();
+    header.set_routing_policy(policy);
+    header.set_origin(origin);
+    frame
+}
+
+#[test]
+fn cache_local_prefers_origin_cpu_on_smt_pair_and_falls_back_by_hash() {
+    let directory = directory();
+    let (first, second) = smt_pair(&directory);
+    let cpu0 = CpuInfo {
+        cpu: first.cpu(),
+        core: 0,
+        socket: 0,
+    };
+    let cpu1 = CpuInfo {
+        cpu: second.cpu(),
+        core: 0,
+        socket: 0,
+    };
+    let other_core = CpuInfo {
+        cpu: 4,
+        core: 2,
+        socket: 0,
+    };
+
+    // CacheLocal + origin.cpu == first.cpu with odd routing hash still lands on first.
+    first.push(routed(1, 7, RoutingPolicy::CacheLocal, Some(cpu0)));
+    // CacheLocal + origin.cpu == second.cpu with even routing hash still lands on second.
+    first.push(routed(2, 8, RoutingPolicy::CacheLocal, Some(cpu1)));
+    assert_eq!(first.local_cache_count(), 1);
+    assert_eq!(second.local_cache_count(), 1);
+    assert_eq!(taken_ids(&first), [1]);
+    assert_eq!(taken_ids(&second), [2]);
+
+    // CacheLocal without an origin still splits by routing_hash & 1.
+    first.push(routed(3, 10, RoutingPolicy::CacheLocal, None));
+    first.push(routed(4, 11, RoutingPolicy::CacheLocal, None));
+    assert_eq!(taken_ids(&first), [3]);
+    assert_eq!(taken_ids(&second), [4]);
+
+    // CacheLocal whose origin is on another core (inactive-core fallback) splits by routing_hash & 1.
+    first.push(routed(5, 12, RoutingPolicy::CacheLocal, Some(other_core)));
+    first.push(routed(6, 13, RoutingPolicy::CacheLocal, Some(other_core)));
+    assert_eq!(taken_ids(&first), [5]);
+    assert_eq!(taken_ids(&second), [6]);
+
+    // Looser policies (Anywhere, SocketLocal) keep hash & 1 splitting even when origin.cpu matches.
+    first.push(routed(7, 15, RoutingPolicy::Anywhere, Some(cpu0)));
+    first.push(routed(8, 16, RoutingPolicy::Anywhere, Some(cpu1)));
+    first.push(routed(9, 17, RoutingPolicy::SocketLocal, Some(cpu0)));
+    first.push(routed(10, 18, RoutingPolicy::SocketLocal, Some(cpu1)));
+    assert_eq!(taken_ids(&first), [8, 10]);
+    assert_eq!(taken_ids(&second), [7, 9]);
+    assert!(first.is_drained() && second.is_drained());
+}
+
+#[test]
+fn smt_buddy_can_still_steal_cache_local_frame_from_origin_cpu() {
+    let directory = directory();
+    let (first, second) = smt_pair(&directory);
+    let cpu0 = CpuInfo {
+        cpu: first.cpu(),
+        core: 0,
+        socket: 0,
+    };
+
+    // Odd hash + CacheLocal + origin.cpu == first.cpu lands on first.
+    first.push(routed(1, 9, RoutingPolicy::CacheLocal, Some(cpu0)));
+    assert_eq!(first.local_cache_count(), 1);
+    assert_eq!(second.local_cache_count(), 0);
+
+    // SMT buddy on the same physical core can still steal it when first is not consuming it.
+    let mut stolen = Vec::new();
+    second.work_steal(|frame| stolen.push(frame), 10, first.cpu());
+    assert_eq!(ids(&stolen), [1]);
+    assert!(first.is_drained());
+}

@@ -71,8 +71,10 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
+use euhedral_core::flow_control::RoutingPolicy;
 use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::generics::FrameSink;
+use euhedral_hardware_utils::affinity;
 
 use crate::completions::{Completions, Ready, Wake};
 use crate::lanes::{DeviceQueue, LaneId, LanePool, Marker, RetireCell};
@@ -107,11 +109,12 @@ pub struct StageSpec {
     pub lanes: Vec<LaneId>,
 }
 
-/// The shape of a graph: stages and edges, validated once (acyclic, ids in range) and reused for
-/// every quantum.
+/// The shape of a graph: stages, per-stage routing policies, and edges, validated once (acyclic,
+/// ids in range, no ordered stage with a locality routing policy) and reused for every quantum.
 #[derive(Clone, Debug, Default)]
 pub struct StageGraphSpec {
     stages: Vec<StageSpec>,
+    routing: Vec<RoutingPolicy>,
     edges: Vec<(StageId, StageId, EdgeKind)>,
 }
 
@@ -120,12 +123,46 @@ impl StageGraphSpec {
         Self::default()
     }
 
-    /// Adds a stage and returns its index in this spec. The stage count is unbounded (memory is the
-    /// caller's responsibility).
+    /// Adds a stage (defaulting to [`RoutingPolicy::Anywhere`]) and returns its index in this
+    /// spec. The stage count is unbounded (memory is the caller's responsibility).
     pub fn stage(&mut self, spec: StageSpec) -> StageId {
         let id = StageId(self.stages.len());
         self.stages.push(spec);
+        self.routing.push(RoutingPolicy::Anywhere);
         id
+    }
+
+    /// Sets the [`RoutingPolicy`] stamped on frames published for `stage`.
+    ///
+    /// Defaults to [`RoutingPolicy::Anywhere`]. For an unordered stage, a non-`Anywhere` policy
+    /// (such as [`RoutingPolicy::CacheLocal`] or [`RoutingPolicy::SocketLocal`]) stamps the
+    /// publishing thread's [`CpuInfo`](euhedral_hardware_utils::topology::CpuInfo) as the frame's
+    /// origin alongside `policy`, keeping dependent unordered chains on the predecessor's core or
+    /// socket without pinning or ordering them (on SMT cores, `CacheLocal` prefers the publishing
+    /// worker's CPU while leaving its SMT buddy on the same physical core free to work-steal it).
+    ///
+    /// Returns [`GraphError::UnknownStage`] if `stage` names no stage in this spec, or
+    /// [`GraphError::OrderedRoutingPolicy`] if `stage` is ordered and `policy` is not
+    /// [`RoutingPolicy::Anywhere`], leaving the spec unchanged in either case.
+    pub fn set_routing_policy(
+        &mut self,
+        stage: StageId,
+        policy: RoutingPolicy,
+    ) -> Result<&mut Self, GraphError> {
+        let Some(spec) = self.stages.get(stage.0) else {
+            return Err(GraphError::UnknownStage(stage));
+        };
+        if policy != RoutingPolicy::Anywhere && spec.ordered.is_some() {
+            return Err(GraphError::OrderedRoutingPolicy { stage, policy });
+        }
+        self.routing[stage.0] = policy;
+        Ok(self)
+    }
+
+    /// Returns the [`RoutingPolicy`] configured for `stage`, or `None` if `stage` names no stage
+    /// in this spec.
+    pub fn routing_policy(&self, stage: StageId) -> Option<RoutingPolicy> {
+        self.routing.get(stage.0).copied()
     }
 
     /// Adds an edge from `from` to `to`. Returns [`GraphError::UnknownStage`] if either id names no
@@ -155,7 +192,7 @@ impl StageGraphSpec {
         &self.edges
     }
 
-    /// Checks the ids and that the graph is acyclic.
+    /// Checks the ids, routing policies, and that the graph is acyclic.
     pub fn validate(&self) -> Result<(), GraphError> {
         Topology::of(self).map(|_| ())
     }
@@ -816,6 +853,12 @@ pub enum GraphError {
         spec: usize,
         given: usize,
     },
+    /// An ordered stage cannot combine with a non-`Anywhere` routing policy because different
+    /// publishing threads would stamp different origins and split one ordered stream across cores.
+    OrderedRoutingPolicy {
+        stage: StageId,
+        policy: RoutingPolicy,
+    },
 }
 
 impl fmt::Display for GraphError {
@@ -830,6 +873,11 @@ impl fmt::Display for GraphError {
             Self::StageCount { spec, given } => {
                 write!(f, "{given} stages given for a spec of {spec}")
             }
+            Self::OrderedRoutingPolicy { stage, policy } => write!(
+                f,
+                "ordered stage {} cannot use routing policy {policy:?}",
+                stage.0
+            ),
         }
     }
 }
@@ -1044,6 +1092,15 @@ struct Topology {
 impl Topology {
     fn of(spec: &StageGraphSpec) -> Result<Self, GraphError> {
         let n = spec.stages.len();
+        debug_assert_eq!(n, spec.routing.len());
+        for (idx, (stage, &policy)) in spec.stages.iter().zip(&spec.routing).enumerate() {
+            if policy != RoutingPolicy::Anywhere && stage.ordered.is_some() {
+                return Err(GraphError::OrderedRoutingPolicy {
+                    stage: StageId(idx),
+                    policy,
+                });
+            }
+        }
         let mut successors = vec![Vec::new(); n];
         let mut submission_predecessors: Vec<Vec<usize>> = vec![Vec::new(); n];
         let mut predecessors: Vec<Vec<StageId>> = vec![Vec::new(); n];
@@ -2039,6 +2096,20 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         }
     }
 
+    /// Builds the header for a stage frame, stamping the stage's [`RoutingPolicy`] and the
+    /// publishing thread's CPU origin when an unordered stage requests locality.
+    fn stage_header(&self, stage: StageId) -> FrameHeader {
+        let ordered = self.core.spec.stages[stage.0].ordered;
+        let policy = self.core.spec.routing[stage.0];
+        let mut header = self.header(ordered, true);
+        debug_assert!(ordered.is_none() || policy == RoutingPolicy::Anywhere);
+        if ordered.is_none() && policy != RoutingPolicy::Anywhere {
+            header.set_routing_policy(policy);
+            header.set_origin(affinity::current_cpu_info().copied());
+        }
+        header
+    }
+
     /// Offers `frame`; a refused one (the sink completed or is full) ends in place, contained.
     fn offer_frame(&self, frame: TypedFrame<GraphFrame<Q, L>>) {
         if let Err(frame) = self.core.runtime.stages.offer(frame.into_box()) {
@@ -2067,10 +2138,9 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
 
     /// Publishes `stage`, whose last incoming edge arrived (its live count is already taken).
     fn offer(self: &Arc<Self>, stage: StageId) {
-        let ordered = self.core.spec.stages[stage.0].ordered;
         let frame = self
             .core
-            .frame(self, Kind::Stage(stage), self.header(ordered, true));
+            .frame(self, Kind::Stage(stage), self.stage_header(stage));
         if let Err(frame) = self.core.runtime.stages.offer(frame.into_box()) {
             self.fail(
                 stage,
@@ -2094,7 +2164,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         }
         let frame = self
             .core
-            .frame(self, Kind::Stage(stage), self.header(None, true));
+            .frame(self, Kind::Stage(stage), self.stage_header(stage));
         if let Err(frame) = self.core.runtime.stages.offer(frame.into_box()) {
             self.end_refused(frame, true);
         }
@@ -3948,6 +4018,8 @@ mod tests {
 
     use euhedral_core::generics::LatticeSource;
     use euhedral_core::ingest::{IngestSink, QueueIngestSink};
+    use euhedral_hardware_utils::affinity::AffinityCapability;
+    use euhedral_hardware_utils::topology::CpuInfo;
 
     use super::*;
     use crate::{ControlError, DeviceQueue, LaneControl, QueueId};
@@ -11140,5 +11212,482 @@ mod tests {
             4,
             "reused run must visit only quantum 3's 2 external edges (twice each)"
         );
+    }
+
+    #[test]
+    fn routing_policy_spec_defaults_configures_and_refuses_invalid_inputs() {
+        let mut spec = StageGraphSpec::new();
+        let u0 = spec.stage(StageSpec {
+            name: "u0",
+            ordered: None,
+            lanes: vec![],
+        });
+        let u1 = spec.stage(StageSpec {
+            name: "u1",
+            ordered: None,
+            lanes: vec![],
+        });
+        let o0 = spec.stage(StageSpec {
+            name: "o0",
+            ordered: Some(0x11),
+            lanes: vec![],
+        });
+
+        assert_eq!(spec.routing_policy(u0), Some(RoutingPolicy::Anywhere));
+        assert_eq!(spec.routing_policy(u1), Some(RoutingPolicy::Anywhere));
+        assert_eq!(spec.routing_policy(o0), Some(RoutingPolicy::Anywhere));
+        assert_eq!(spec.routing_policy(StageId(3)), None);
+        assert_eq!(spec.routing_policy(StageId(usize::MAX)), None);
+
+        spec.set_routing_policy(u0, RoutingPolicy::CacheLocal)
+            .unwrap()
+            .set_routing_policy(u1, RoutingPolicy::SocketLocal)
+            .unwrap()
+            .set_routing_policy(o0, RoutingPolicy::Anywhere)
+            .unwrap();
+        assert_eq!(spec.routing_policy(u0), Some(RoutingPolicy::CacheLocal));
+        assert_eq!(spec.routing_policy(u1), Some(RoutingPolicy::SocketLocal));
+        assert_eq!(spec.routing_policy(o0), Some(RoutingPolicy::Anywhere));
+
+        for bad_id in [StageId(3), StageId(usize::MAX)] {
+            assert_eq!(
+                spec.set_routing_policy(bad_id, RoutingPolicy::CacheLocal)
+                    .unwrap_err(),
+                GraphError::UnknownStage(bad_id)
+            );
+        }
+        assert_eq!(spec.routing_policy(u0), Some(RoutingPolicy::CacheLocal));
+        assert_eq!(spec.routing_policy(u1), Some(RoutingPolicy::SocketLocal));
+        assert_eq!(spec.routing_policy(o0), Some(RoutingPolicy::Anywhere));
+
+        for policy in [RoutingPolicy::CacheLocal, RoutingPolicy::SocketLocal] {
+            let err = spec.set_routing_policy(o0, policy).unwrap_err();
+            assert_eq!(err, GraphError::OrderedRoutingPolicy { stage: o0, policy });
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&o0.0.to_string()),
+                "display must name stage index: {msg}"
+            );
+            assert!(
+                msg.contains(&format!("{policy:?}")),
+                "display must name policy: {msg}"
+            );
+            assert_eq!(
+                spec.routing_policy(o0),
+                Some(RoutingPolicy::Anywhere),
+                "refusal must leave the spec unchanged"
+            );
+        }
+        assert_eq!(spec.validate(), Ok(()));
+
+        // Structural invariant in Topology::of: validate() and StageGraph::new() refuse an ordered
+        // stage with a non-Anywhere policy even if spec fields are constructed directly.
+        let harness = Harness::new(1);
+        for policy in [RoutingPolicy::CacheLocal, RoutingPolicy::SocketLocal] {
+            let mut invalid = spec.clone();
+            invalid.routing[o0.0] = policy;
+            let expected = GraphError::OrderedRoutingPolicy { stage: o0, policy };
+            assert_eq!(invalid.validate(), Err(expected.clone()));
+            let impls: Vec<Arc<dyn Stage<u64>>> = (0..3)
+                .map(|i| {
+                    Arc::new(Named(
+                        i,
+                        Probe {
+                            act: Act::Cpu,
+                            gate: GateAct::Pass,
+                            log: harness.log.clone(),
+                            hands: harness.hands.clone(),
+                        },
+                    )) as Arc<dyn Stage<u64>>
+                })
+                .collect();
+            let err = StageGraph::<u64>::new(invalid, impls, harness.runtime.clone(), |_, _| {})
+                .unwrap_err();
+            assert_eq!(err, expected);
+        }
+    }
+
+    #[test]
+    fn routing_policy_stamps_unordered_stage_headers_across_offer_retry_and_gate_release() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct RecordedHeader {
+            ordered: bool,
+            id_hash: u64,
+            policy: RoutingPolicy,
+            origin: Option<CpuInfo>,
+        }
+
+        impl RecordedHeader {
+            fn from_frame(frame: &FrameBox) -> Self {
+                let h = frame.header();
+                Self {
+                    ordered: h.is_ordered(),
+                    id_hash: h.id_hash(),
+                    policy: h.routing_policy(),
+                    origin: h.origin(),
+                }
+            }
+        }
+
+        #[derive(Default)]
+        struct RecordingSink {
+            frames: Mutex<VecDeque<FrameBox>>,
+            headers: Mutex<Vec<RecordedHeader>>,
+        }
+
+        impl RecordingSink {
+            fn pop(&self) -> Option<FrameBox> {
+                lock(&self.frames).pop_front()
+            }
+
+            fn take_headers(&self) -> Vec<RecordedHeader> {
+                std::mem::take(&mut *lock(&self.headers))
+            }
+        }
+
+        impl FrameSink for RecordingSink {
+            fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
+                lock(&self.headers).push(RecordedHeader::from_frame(&frame));
+                lock(&self.frames).push_back(frame);
+                Ok(())
+            }
+        }
+
+        struct PinGuard(bool);
+        impl Drop for PinGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    affinity::release_affinity();
+                }
+            }
+        }
+
+        struct CpuStage;
+        impl Stage<u64> for CpuStage {
+            fn run(&self, _q: &u64, _cx: &StageCx<'_>) -> Result<Submitted, StageError> {
+                Ok(Submitted::done())
+            }
+        }
+
+        struct RetryOnceStage {
+            retried: AtomicBool,
+            lane: Arc<HandLane>,
+        }
+        impl Stage<u64> for RetryOnceStage {
+            fn run(&self, _q: &u64, cx: &StageCx<'_>) -> Result<Submitted, StageError> {
+                if !self.retried.swap(true, Ordering::AcqRel) {
+                    return Err(StageError::Retry);
+                }
+                let lane = cx.lane.expect("stage has lane 0");
+                let value = self.lane.submit();
+                Ok(Submitted::marker(Marker::new(self.lane.id(), lane, value)))
+            }
+        }
+
+        struct PassGateHoldStage {
+            gate: Mutex<Option<Gate>>,
+        }
+        impl Stage<u64> for PassGateHoldStage {
+            fn pass_gate(&self, _q: &u64, gate: GateRef<'_>) -> bool {
+                *lock(&self.gate) = Some(gate.hold());
+                false
+            }
+            fn run(&self, _q: &u64, _cx: &StageCx<'_>) -> Result<Submitted, StageError> {
+                Ok(Submitted::done())
+            }
+        }
+
+        struct RunHoldOnceStage {
+            held: AtomicBool,
+            gate: Mutex<Option<Gate>>,
+        }
+        impl Stage<u64> for RunHoldOnceStage {
+            fn run(&self, _q: &u64, cx: &StageCx<'_>) -> Result<Submitted, StageError> {
+                if !self.held.swap(true, Ordering::AcqRel) {
+                    *lock(&self.gate) = Some(cx.hold());
+                    return Err(StageError::Held);
+                }
+                Ok(Submitted::done())
+            }
+        }
+
+        let pinned = affinity::set_affinity_current();
+        let _pin = PinGuard(pinned);
+        let exact_origin = pinned && affinity::capability() == AffinityCapability::Exact;
+        let expected_origin = affinity::current_cpu_info().copied();
+        let assert_origin = |actual: Option<CpuInfo>, label: &str| {
+            if exact_origin {
+                assert_eq!(actual, expected_origin, "{label}: exact origin mismatch");
+            } else {
+                assert_eq!(
+                    actual.is_some(),
+                    expected_origin.is_some(),
+                    "{label}: origin presence mismatch"
+                );
+            }
+        };
+
+        let lane0 = Arc::new(HandLane::with(false));
+        let pool = Arc::new(LanePool::new(vec![lane0.clone() as Arc<dyn DeviceQueue>]));
+        let completions = Completions::new(&pool);
+        let sink = Arc::new(RecordingSink::default());
+        let runtime = GraphRuntime {
+            stages: sink.clone(),
+            completions: completions.clone(),
+            lanes: pool.clone(),
+            retries: Arc::default(),
+            retry_backstop: Duration::from_secs(60),
+        };
+
+        // Graph 1: default unordered root (s0), ordered root (s1), CacheLocal retry successor (s2),
+        // SocketLocal pass_gate-held successor (s3), CacheLocal run-held successor (s4),
+        // SocketLocal successor (s5).
+        let mut spec = StageGraphSpec::new();
+        let s0 = spec.stage(StageSpec {
+            name: "default-root",
+            ordered: None,
+            lanes: vec![],
+        });
+        let s1 = spec.stage(StageSpec {
+            name: "ordered-root",
+            ordered: Some(0xBEEF),
+            lanes: vec![],
+        });
+        let s2 = spec.stage(StageSpec {
+            name: "retry-cache-local",
+            ordered: None,
+            lanes: vec![LaneId(0)],
+        });
+        let s3 = spec.stage(StageSpec {
+            name: "gate-socket-local",
+            ordered: None,
+            lanes: vec![],
+        });
+        let s4 = spec.stage(StageSpec {
+            name: "run-hold-cache-local",
+            ordered: None,
+            lanes: vec![],
+        });
+        let s5 = spec.stage(StageSpec {
+            name: "tail-socket-local",
+            ordered: None,
+            lanes: vec![],
+        });
+        assert_eq!(spec.routing_policy(s0), Some(RoutingPolicy::Anywhere));
+        assert_eq!(spec.routing_policy(s1), Some(RoutingPolicy::Anywhere));
+        spec.set_routing_policy(s2, RoutingPolicy::CacheLocal)
+            .unwrap()
+            .set_routing_policy(s3, RoutingPolicy::SocketLocal)
+            .unwrap()
+            .set_routing_policy(s4, RoutingPolicy::CacheLocal)
+            .unwrap()
+            .set_routing_policy(s5, RoutingPolicy::SocketLocal)
+            .unwrap();
+        spec.edge(s0, s2, Submission)
+            .unwrap()
+            .edge(s2, s3, Submission)
+            .unwrap()
+            .edge(s3, s4, Submission)
+            .unwrap()
+            .edge(s4, s5, Submission)
+            .unwrap();
+
+        let pass_gate_stage = Arc::new(PassGateHoldStage {
+            gate: Mutex::new(None),
+        });
+        let run_hold_stage = Arc::new(RunHoldOnceStage {
+            held: AtomicBool::new(false),
+            gate: Mutex::new(None),
+        });
+        let retired = Arc::new(Mutex::new(Vec::new()));
+        let retired_cb = retired.clone();
+        let graph = StageGraph::<u64>::new(
+            spec,
+            vec![
+                Arc::new(CpuStage),
+                Arc::new(CpuStage),
+                Arc::new(RetryOnceStage {
+                    retried: AtomicBool::new(false),
+                    lane: lane0.clone(),
+                }),
+                pass_gate_stage.clone(),
+                run_hold_stage.clone(),
+                Arc::new(CpuStage),
+            ],
+            runtime,
+            move |q, outcome| lock(&retired_cb).push((q, outcome)),
+        )
+        .unwrap();
+
+        let qref = graph.start(1, alive(), Vec::new()).unwrap();
+        drop(qref);
+
+        // Roots s0 (default Anywhere) and s1 (ordered 0xBEEF) were offered.
+        let root_headers = sink.take_headers();
+        assert_eq!(root_headers.len(), 2);
+        assert!(!root_headers[0].ordered);
+        assert_eq!(root_headers[0].policy, RoutingPolicy::Anywhere);
+        assert_eq!(root_headers[0].origin, None);
+        assert!(root_headers[1].ordered);
+        assert_eq!(root_headers[1].id_hash, 0xBEEF);
+        assert_eq!(root_headers[1].policy, RoutingPolicy::Anywhere);
+        assert_eq!(root_headers[1].origin, None);
+
+        // Run s0 (publishes s2 with CacheLocal) and s1.
+        run_frame(sink.pop().unwrap());
+        run_frame(sink.pop().unwrap());
+        let s2_first = sink.take_headers();
+        assert_eq!(s2_first.len(), 1);
+        assert!(!s2_first[0].ordered);
+        assert_eq!(s2_first[0].policy, RoutingPolicy::CacheLocal);
+        assert_origin(s2_first[0].origin, "s2 initial offer");
+
+        // Run s2: returns Retry, scheduling an internal Kind::Retry frame on completions.
+        run_frame(sink.pop().unwrap());
+        assert!(sink.take_headers().is_empty());
+        // Advance lane 0 with an unrelated submission (marker 1) so the retry wakes while s2's
+        // subsequent submission gets marker 2 (unreached until `lane0.finish()`).
+        assert_eq!(lane0.submit(), 1);
+        lane0.reach(1);
+        completions.reap();
+        let mut retry_frame = None;
+        completions.pull(&mut |f| retry_frame = Some(f), &mut |_| false, 1);
+        let retry_frame = retry_frame.expect("retry wake frame must be emitted");
+        let retry_hdr = RecordedHeader::from_frame(&retry_frame);
+        assert!(!retry_hdr.ordered);
+        assert_eq!(retry_hdr.policy, RoutingPolicy::Anywhere);
+        assert_eq!(retry_hdr.origin, None);
+
+        // Run Kind::Retry -> retry_woke re-offers s2 with CacheLocal.
+        run_frame(retry_frame);
+        let s2_retry = sink.take_headers();
+        assert_eq!(s2_retry.len(), 1);
+        assert!(!s2_retry[0].ordered);
+        assert_eq!(s2_retry[0].policy, RoutingPolicy::CacheLocal);
+        assert_origin(s2_retry[0].origin, "s2 retry re-offer");
+
+        // Run s2 second attempt -> submits on lane 0 and arrives at s3, which holds its pass_gate.
+        run_frame(sink.pop().unwrap());
+        assert!(sink.take_headers().is_empty());
+        let gate3 = lock(&pass_gate_stage.gate)
+            .take()
+            .expect("s3 must hold its gate");
+        // Release s3 gate -> publish_or_run offers s3 with SocketLocal.
+        gate3.release();
+        let s3_hdr = sink.take_headers();
+        assert_eq!(s3_hdr.len(), 1);
+        assert!(!s3_hdr[0].ordered);
+        assert_eq!(s3_hdr[0].policy, RoutingPolicy::SocketLocal);
+        assert_origin(s3_hdr[0].origin, "s3 pass_gate release");
+
+        // Run s3 -> offers s4 with CacheLocal.
+        run_frame(sink.pop().unwrap());
+        let s4_first = sink.take_headers();
+        assert_eq!(s4_first.len(), 1);
+        assert!(!s4_first[0].ordered);
+        assert_eq!(s4_first[0].policy, RoutingPolicy::CacheLocal);
+        assert_origin(s4_first[0].origin, "s4 initial offer");
+
+        // Run s4 -> holds from inside run.
+        run_frame(sink.pop().unwrap());
+        assert!(sink.take_headers().is_empty());
+        let gate4 = lock(&run_hold_stage.gate)
+            .take()
+            .expect("s4 must hold from run");
+        // Release s4 gate -> publish_or_run re-offers s4 with CacheLocal.
+        gate4.release();
+        let s4_held = sink.take_headers();
+        assert_eq!(s4_held.len(), 1);
+        assert!(!s4_held[0].ordered);
+        assert_eq!(s4_held[0].policy, RoutingPolicy::CacheLocal);
+        assert_origin(s4_held[0].origin, "s4 run-hold release");
+
+        // Run s4 second attempt -> offers s5 with SocketLocal.
+        run_frame(sink.pop().unwrap());
+        let s5_hdr = sink.take_headers();
+        assert_eq!(s5_hdr.len(), 1);
+        assert!(!s5_hdr[0].ordered);
+        assert_eq!(s5_hdr[0].policy, RoutingPolicy::SocketLocal);
+        assert_origin(s5_hdr[0].origin, "s5 successor offer");
+
+        // Run s5 -> arms Kind::Boundary on completions (must stay Anywhere / origin None).
+        run_frame(sink.pop().unwrap());
+        lane0.finish();
+        completions.reap();
+        let mut boundary_frame = None;
+        completions.pull(&mut |f| boundary_frame = Some(f), &mut |_| false, 1);
+        let boundary_frame = boundary_frame.expect("boundary frame must be emitted");
+        let boundary_hdr = RecordedHeader::from_frame(&boundary_frame);
+        assert!(!boundary_hdr.ordered);
+        assert_eq!(boundary_hdr.policy, RoutingPolicy::Anywhere);
+        assert_eq!(boundary_hdr.origin, None);
+        run_frame(boundary_frame);
+
+        assert_eq!(*lock(&retired), [(1, QuantumOutcome::Completed)]);
+        assert_eq!(graph.live(), 0);
+
+        // Graph 2: lane-less CacheLocal stage followed by a held QuantumRef drop so Kind::Retire
+        // is offered to the stage sink; also verify pooled frames clear origin/policy on reuse.
+        let mut spec2 = StageGraphSpec::new();
+        let a = spec2.stage(StageSpec {
+            name: "a",
+            ordered: None,
+            lanes: vec![],
+        });
+        let b = spec2.stage(StageSpec {
+            name: "b",
+            ordered: None,
+            lanes: vec![],
+        });
+        spec2
+            .set_routing_policy(a, RoutingPolicy::CacheLocal)
+            .unwrap()
+            .edge(a, b, Submission)
+            .unwrap();
+        let retired2 = Arc::new(Mutex::new(Vec::new()));
+        let retired2_cb = retired2.clone();
+        let graph2 = StageGraph::<u64>::new(
+            spec2,
+            vec![Arc::new(CpuStage), Arc::new(CpuStage)],
+            GraphRuntime {
+                stages: sink.clone(),
+                completions: completions.clone(),
+                lanes: pool,
+                retries: Arc::default(),
+                retry_backstop: Duration::from_secs(60),
+            },
+            move |q, outcome| lock(&retired2_cb).push((q, outcome)),
+        )
+        .unwrap();
+
+        let hold_ref = graph2.start(2, alive(), Vec::new()).unwrap();
+        let a_hdr = sink.take_headers();
+        assert_eq!(a_hdr.len(), 1);
+        assert!(!a_hdr[0].ordered);
+        assert_eq!(a_hdr[0].policy, RoutingPolicy::CacheLocal);
+        assert_origin(a_hdr[0].origin, "graph2 stage a");
+
+        // Run a -> offers b (Anywhere, reuses frame pool cleanly).
+        run_frame(sink.pop().unwrap());
+        let b_hdr = sink.take_headers();
+        assert_eq!(b_hdr.len(), 1);
+        assert!(!b_hdr[0].ordered);
+        assert_eq!(b_hdr[0].policy, RoutingPolicy::Anywhere);
+        assert_eq!(b_hdr[0].origin, None);
+
+        run_frame(sink.pop().unwrap());
+        assert!(lock(&retired2).is_empty(), "QuantumRef holds the quantum");
+
+        // Dropping QuantumRef offers an internal Kind::Retire frame (must stay Anywhere / None).
+        drop(hold_ref);
+        let retire_hdr = sink.take_headers();
+        assert_eq!(retire_hdr.len(), 1);
+        assert!(!retire_hdr[0].ordered);
+        assert_eq!(retire_hdr[0].policy, RoutingPolicy::Anywhere);
+        assert_eq!(retire_hdr[0].origin, None);
+        run_frame(sink.pop().unwrap());
+
+        assert_eq!(*lock(&retired2), [(2, QuantumOutcome::Completed)]);
+        assert_eq!(graph2.live(), 0);
     }
 }

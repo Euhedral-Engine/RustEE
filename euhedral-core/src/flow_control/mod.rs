@@ -52,8 +52,10 @@ pub enum RoutingPolicy {
     /// A CPU on the origin's socket; if that socket is inactive, routing falls back to another
     /// socket and the frame goes anywhere.
     SocketLocal,
-    /// A CPU of the origin's core (its SMT threads); if that core is inactive, routing falls back
-    /// to a hashed core and the frame keeps to the origin's socket.
+    /// A CPU of the origin's core (its SMT threads): on SMT cores, routing prefers the sibling
+    /// cache whose CPU matches `origin.cpu` while leaving the SMT buddy on the same physical core
+    /// free to work-steal it. If that core is inactive, routing falls back to a hashed core and
+    /// the frame keeps to the origin's socket.
     CacheLocal,
 }
 

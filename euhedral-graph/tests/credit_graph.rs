@@ -59,14 +59,15 @@
 // The fake consumer is test harness, not a frame: it waits in real time for the ledger to reach zero.
 #![allow(clippy::disallowed_methods)]
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use euhedral_core::config::{FragmentConfig, IdlePolicy, LatticeConfig};
 use euhedral_core::control_plane::ControlPlaneLattice;
+use euhedral_core::flow_control::RoutingPolicy;
 use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::generics::LatticeSource;
@@ -79,6 +80,7 @@ use euhedral_graph::{
     StageGraphSpec, StageSpec, Submitted, Ticket,
 };
 use euhedral_hardware_utils::affinity;
+use euhedral_hardware_utils::topology::Topology;
 
 const FPS: u64 = 120;
 const END: u64 = 6 * FPS;
@@ -1460,4 +1462,164 @@ fn a_pack_slower_than_the_consumer_makes_items_late() {
             seek_latency: 268_000_000,
         },
     );
+}
+
+/// A serial chain of unordered stages where root stage 0 uses `RoutingPolicy::Anywhere` and
+/// successor stages `1..STAGES` use `RoutingPolicy::CacheLocal`: roots spread across active cores
+/// while every successor stays on its predecessor's physical core without ordering the stages.
+#[test]
+fn cache_local_unordered_chain_stays_on_predecessors_core() {
+    const QUANTA: usize = 64;
+    const STAGES: usize = 4;
+    const NO_CORE: usize = usize::MAX;
+
+    struct RecordCoreStage {
+        stage: usize,
+        recorded: Arc<Vec<[AtomicUsize; STAGES]>>,
+    }
+
+    impl Stage<usize> for RecordCoreStage {
+        fn run(&self, &quantum: &usize, _cx: &StageCx<'_>) -> Result<Submitted, StageError> {
+            let core = affinity::current_cpu_info().map_or(NO_CORE, |info| info.core);
+            self.recorded[quantum][self.stage].store(core, Ordering::Release);
+            Ok(Submitted::done())
+        }
+    }
+
+    let _one = lock(&ONE_AT_A_TIME);
+    let cpus = cpus();
+    let allowed = affinity::base_mask();
+    if !cpus.iter().all(|&cpu| allowed.contains(cpu)) {
+        return;
+    }
+
+    let topology = Topology::system();
+    let physical_cores: BTreeSet<usize> = cpus
+        .iter()
+        .filter_map(|&cpu| topology.cpu_info(cpu).map(|info| info.core))
+        .collect();
+
+    let lattice = lattice(&cpus);
+    let stages_lake = Lake::new(lattice.clone(), STAGE_SINKS, Duration::ZERO);
+    let unit = stages_lake.admit().unwrap();
+    let (lanes, _devices) = FakeDevice::pool(&["unused"]);
+    let completions = Completions::without_lanes();
+    lattice.add_upstream(completions.clone()).unwrap();
+
+    let mut spec = StageGraphSpec::new();
+    let mut ids = Vec::with_capacity(STAGES);
+    for stage in 0..STAGES {
+        let id = spec.stage(StageSpec {
+            name: "chain",
+            ordered: None,
+            lanes: vec![],
+        });
+        if stage > 0 {
+            spec.set_routing_policy(id, RoutingPolicy::CacheLocal)
+                .unwrap();
+        }
+        ids.push(id);
+    }
+    for pair in ids.windows(2) {
+        spec.edge(pair[0], pair[1], EdgeKind::Submission).unwrap();
+    }
+
+    let recorded: Arc<Vec<[AtomicUsize; STAGES]>> = Arc::new(
+        (0..QUANTA)
+            .map(|_| std::array::from_fn(|_| AtomicUsize::new(NO_CORE)))
+            .collect(),
+    );
+    let stage_impls: Vec<Arc<dyn Stage<usize>>> = (0..STAGES)
+        .map(|stage| {
+            Arc::new(RecordCoreStage {
+                stage,
+                recorded: recorded.clone(),
+            }) as Arc<dyn Stage<usize>>
+        })
+        .collect();
+
+    let retired = Arc::new(AtomicUsize::new(0));
+    let non_completed = Arc::new(AtomicUsize::new(0));
+    let waiter = std::thread::current();
+    let retired_cb = retired.clone();
+    let non_completed_cb = non_completed.clone();
+
+    let runtime = GraphRuntime {
+        stages: stages_lake.clone(),
+        completions: completions.clone(),
+        lanes,
+        retries: Default::default(),
+        retry_backstop: DEFAULT_RETRY_BACKSTOP,
+    };
+    let graph = StageGraph::new(spec, stage_impls, runtime, move |_q, outcome| {
+        if outcome != QuantumOutcome::Completed {
+            non_completed_cb.fetch_add(1, Ordering::Relaxed);
+        }
+        if retired_cb.fetch_add(1, Ordering::AcqRel) + 1 == QUANTA {
+            waiter.unpark();
+        }
+    })
+    .expect("a valid cache-local chain graph");
+
+    for q in 0..QUANTA {
+        let kill = Arc::new(AtomicBool::new(false));
+        let qref = graph.start(q, kill, Vec::new()).expect("start succeeds");
+        drop(qref);
+    }
+
+    let deadline = Instant::now() + HANG_GUARD;
+    while retired.load(Ordering::Acquire) < QUANTA {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for {QUANTA} cache-local quanta to retire ({} retired, {} live)",
+            retired.load(Ordering::Acquire),
+            graph.live()
+        );
+        std::thread::park_timeout(remaining);
+    }
+    // `Run::conclude` invokes the `retire` callback before decrementing `core.live`, so wait for
+    // the final live-count decrement under the same deadline before asserting `graph.live() == 0`.
+    while graph.live() > 0 {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for graph.live() to reach 0 ({} live)",
+            graph.live()
+        );
+        std::thread::yield_now();
+    }
+
+    assert_eq!(graph.live(), 0, "all quanta retired");
+    assert_eq!(
+        non_completed.load(Ordering::Relaxed),
+        0,
+        "every quantum completed"
+    );
+
+    let mut observed_roots = BTreeSet::new();
+    for (q, slots) in recorded.iter().enumerate() {
+        let root_core = slots[0].load(Ordering::Acquire);
+        assert_ne!(root_core, NO_CORE, "quantum {q} stage 0 recorded a core");
+        observed_roots.insert(root_core);
+        for (stage, slot) in slots.iter().enumerate().skip(1) {
+            let core = slot.load(Ordering::Acquire);
+            assert_ne!(core, NO_CORE, "quantum {q} stage {stage} recorded a core");
+            assert_eq!(
+                core, root_core,
+                "quantum {q} stage {stage} hopped from core {root_core} to core {core} \
+                 (active physical cores: {physical_cores:?})"
+            );
+        }
+    }
+    println!(
+        "cache-local chain: {QUANTA} quanta x {STAGES} stages across {} active physical cores \
+         (root cores observed: {observed_roots:?})",
+        physical_cores.len()
+    );
+
+    drop(graph);
+    drop(unit);
+    stages_lake.complete_gracefully();
+    LatticeSource::complete(&*completions);
+    lattice.close();
 }
