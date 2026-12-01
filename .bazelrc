@@ -45,8 +45,15 @@ test:ci --keep_going
 test:ci --test_output=errors
 common:ci --color=no
 
-# Release optimization profile matching Cargo's [profile.release] (opt-level=3, thin LTO).
+# Release optimization profile matching Cargo's [profile.release] (opt-level=3, fat LTO, single codegen unit).
 build:release --compilation_mode=opt
-build:release --@rules_rust//rust/settings:lto=thin
+build:release --@rules_rust//rust/settings:lto=fat
+build:release --@rules_rust//rust/settings:codegen_units=1
+
+# Optional target-CPU release configs (portable x86-64-v3 or host-native ISA).
+build:release-x86-64-v3 --config=release
+build:release-x86-64-v3 --@rules_rust//rust/settings:extra_rustc_flag=-Ctarget-cpu=x86-64-v3
+build:release-native --config=release
+build:release-native --@rules_rust//rust/settings:extra_rustc_flag=-Ctarget-cpu=native
 
 try-import %workspace%/user.bazelrc

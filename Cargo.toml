@@ -3,4 +3,5 @@ members = ["euhedral-hashing", "euhedral-data-structures", "euhedral-hardware-ut
 resolver = "3"
 
 [profile.release]
-lto = "thin"
+lto = "fat"
+codegen-units = 1
