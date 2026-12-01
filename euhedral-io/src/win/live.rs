@@ -403,6 +403,108 @@ fn open_write_and_rename_make_an_atomic_save() {
     });
 }
 
+#[test]
+fn sync_data_and_sync_all_flush_open_file_and_fail_on_invalid_handle() {
+    both(|io| {
+        let (path, file) = overlapped_file("sync-live", b"initial");
+        let payload = b"flushed payload".to_vec();
+        io.write(
+            file.as_raw_handle(),
+            0,
+            IoBuf {
+                filled: payload.len(),
+                bytes: payload.clone(),
+            },
+            then(1),
+        )
+        .unwrap();
+        assert_eq!(one(io).done.unwrap().result.unwrap(), payload.len());
+
+        io.sync_data(file.as_raw_handle(), unit_then(2)).unwrap();
+        assert!(one(io).raw.unwrap().is_ok());
+
+        io.sync_all(file.as_raw_handle(), unit_then(3)).unwrap();
+        assert!(one(io).raw.unwrap().is_ok());
+
+        // Null handle is never a valid file handle: fails in completion with ERROR_INVALID_HANDLE (6).
+        let bad_handle = std::ptr::null_mut();
+        io.sync_data(bad_handle, unit_then(4)).unwrap();
+        assert_eq!(one(io).raw.unwrap().unwrap_err().raw_os_error(), Some(6));
+
+        io.sync_all(bad_handle, unit_then(5)).unwrap();
+        assert_eq!(one(io).raw.unwrap().unwrap_err().raw_os_error(), Some(6));
+
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+    });
+}
+
+#[test]
+fn truncate_shrinks_grows_zeroes_and_fails_on_bad_or_readonly_handle() {
+    both(|io| {
+        let (path, file) = overlapped_file("trunc-live", b"0123456789abcdef");
+
+        // Shrink.
+        io.truncate(file.as_raw_handle(), 5, unit_then(1)).unwrap();
+        assert!(one(io).raw.unwrap().is_ok());
+        assert_eq!(std::fs::read(&path).unwrap(), b"01234");
+
+        // Grow: zero-extended.
+        io.truncate(file.as_raw_handle(), 12, unit_then(2)).unwrap();
+        assert!(one(io).raw.unwrap().is_ok());
+        let mut expected = b"01234".to_vec();
+        expected.resize(12, 0);
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+
+        // Truncate to zero.
+        io.truncate(file.as_raw_handle(), 0, unit_then(3)).unwrap();
+        assert!(one(io).raw.unwrap().is_ok());
+        assert!(std::fs::read(&path).unwrap().is_empty());
+
+        // Invalid handle fails in completion with ERROR_INVALID_HANDLE (6).
+        io.truncate(std::ptr::null_mut(), 0, unit_then(4)).unwrap();
+        assert_eq!(one(io).raw.unwrap().unwrap_err().raw_os_error(), Some(6));
+
+        // Read-only handle fails in completion with ERROR_ACCESS_DENIED (5).
+        let readonly = std::fs::File::open(&path).unwrap();
+        io.truncate(readonly.as_raw_handle(), 4, unit_then(5))
+            .unwrap();
+        assert_eq!(one(io).raw.unwrap().unwrap_err().raw_os_error(), Some(5));
+
+        drop(readonly);
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+    });
+}
+
+#[test]
+fn unlink_removes_file_and_fails_on_missing_path_or_directory() {
+    both(|io| {
+        let path = scratch("unlink-live");
+        std::fs::write(&path, b"remove me").unwrap();
+
+        io.unlink(&path, unit_then(1)).unwrap();
+        assert!(one(io).raw.unwrap().is_ok());
+        assert_eq!(
+            std::fs::metadata(&path).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+
+        // Missing file completes with NotFound (ERROR_FILE_NOT_FOUND = 2).
+        io.unlink(&path, unit_then(2)).unwrap();
+        let err = one(io).raw.unwrap().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+
+        // Directory fails in completion and remains intact.
+        let dir = path.with_extension("dir");
+        std::fs::create_dir(&dir).unwrap();
+        io.unlink(&dir, unit_then(3)).unwrap();
+        assert!(one(io).raw.unwrap().is_err());
+        assert!(dir.is_dir());
+        std::fs::remove_dir(&dir).unwrap();
+    });
+}
+
 fn loopback_pair() -> (TcpStream, TcpStream) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();

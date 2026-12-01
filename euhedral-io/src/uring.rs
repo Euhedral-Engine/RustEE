@@ -27,7 +27,7 @@ use euhedral_core::frames::FrameBox;
 use euhedral_core::generics::SourceCell;
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::ClaimCell;
-use io_uring::{IoUring, Submitter, opcode, squeue, types};
+use io_uring::{IoUring, Probe, Submitter, opcode, squeue, types};
 
 use self::backlog::{Backlog, WaitingItem};
 use self::ops::{CancelAction, MAX_OPS, OpSlab};
@@ -61,6 +61,9 @@ pub(super) struct Uring {
     /// The most bytes one read, write or send hands the kernel; a test's stand-in lowers it to
     /// force short ones.
     max_piece: usize,
+    /// Whether this kernel supports `IORING_OP_FTRUNCATE` (Linux 6.9+). When false, truncate
+    /// submits a no-op through the ring and runs `ftruncate64(2)` on reap.
+    supports_ftruncate: bool,
 }
 
 /// The user data of entries whose completion means nothing to an operation: an async cancel, and a
@@ -187,6 +190,30 @@ enum Kind {
     Statx {
         fd: RawFd,
         out: Box<libc::statx>,
+    },
+    /// `IORING_OP_FSYNC` with `IORING_FSYNC_DATASYNC`.
+    SyncData {
+        fd: RawFd,
+    },
+    /// `IORING_OP_FSYNC` without `DATASYNC` (full data and metadata flush).
+    SyncAll {
+        fd: RawFd,
+    },
+    /// `IORING_OP_FTRUNCATE` (Linux 6.9+).
+    Ftruncate {
+        fd: RawFd,
+        len: u64,
+    },
+    /// Truncate fallback for kernels lacking `IORING_OP_FTRUNCATE`: submits a no-op to the ring
+    /// and executes `ftruncate64(2)` when reaped.
+    FtruncateFallback {
+        fd: RawFd,
+        len: u64,
+    },
+    /// `IORING_OP_UNLINKAT` with `AT_FDCWD` and flags 0. The path stays in its own heap block
+    /// (`CString`) where the kernel reads it until completion.
+    UnlinkAt {
+        path: CString,
     },
     /// The address is boxed so that it stays where the kernel reads it.
     SendTo {
@@ -339,6 +366,15 @@ impl Op {
             .flags(libc::AT_EMPTY_PATH)
             .mask(libc::STATX_SIZE)
             .build(),
+            Kind::SyncData { fd } => opcode::Fsync::new(types::Fd(*fd))
+                .flags(types::FsyncFlags::DATASYNC)
+                .build(),
+            Kind::SyncAll { fd } => opcode::Fsync::new(types::Fd(*fd)).build(),
+            Kind::Ftruncate { fd, len } => opcode::Ftruncate::new(types::Fd(*fd), *len).build(),
+            Kind::FtruncateFallback { .. } => opcode::Nop::new().build(),
+            Kind::UnlinkAt { path } => {
+                opcode::UnlinkAt::new(types::Fd(libc::AT_FDCWD), path.as_ptr()).build()
+            }
             Kind::SendTo { fd, addr, len } => {
                 let bytes = &self.buf.bytes()[..self.buf.filled()];
                 opcode::Send::new(types::Fd(*fd), bytes.as_ptr(), piece(bytes.len()))
@@ -676,6 +712,13 @@ impl Ring {
                         };
                         Step::End(len)
                     }
+                    Kind::FtruncateFallback { fd, len } => match ftruncate_fallback(fd, len) {
+                        Ok(()) => Step::End(Ok(0)),
+                        Err(error) if error.raw_os_error() == Some(libc::EINTR) => {
+                            Step::Resubmit(op.item(user_data, max_piece), 0)
+                        }
+                        Err(error) => Step::End(Err(error)),
+                    },
                     _ => Step::End(Ok(result as usize)),
                 },
             })
@@ -806,8 +849,9 @@ impl Uring {
     /// As [`with`](Self::with), with rings of `ring_entries` submission-queue entries.
     fn sized(enter: Box<Enter>, max_piece: usize, ring_entries: u32) -> io::Result<Self> {
         // A ring proves the kernel allows io_uring before anything relies on it.
-        let probe: IoUring = IoUring::builder().setup_clamp().build(ring_entries)?;
-        drop(probe);
+        let probe_ring: IoUring = IoUring::builder().setup_clamp().build(ring_entries)?;
+        let supports_ftruncate = probe_opcode(&probe_ring, opcode::Ftruncate::CODE);
+        drop(probe_ring);
         Ok(Self {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             rings: (0..MAX_RINGS).map(|_| OnceLock::new()).collect(),
@@ -815,6 +859,7 @@ impl Uring {
             enter,
             ring_entries,
             max_piece: max_piece.clamp(1, MAX_PIECE),
+            supports_ftruncate,
         })
     }
 
@@ -852,7 +897,7 @@ impl Uring {
         })
     }
 
-    fn kind(request: Request) -> io::Result<Kind> {
+    fn kind(&self, request: Request) -> io::Result<Kind> {
         Ok(match request {
             Request::Read {
                 file,
@@ -894,6 +939,24 @@ impl Uring {
                 // SAFETY: `statx` is plain integers: all zeros is a valid value.
                 out: Box::new(unsafe { std::mem::zeroed() }),
             },
+            Request::SyncData { file } => Kind::SyncData { fd: file as RawFd },
+            Request::SyncAll { file } => Kind::SyncAll { fd: file as RawFd },
+            Request::Truncate { file, len } => {
+                if self.supports_ftruncate {
+                    Kind::Ftruncate {
+                        fd: file as RawFd,
+                        len,
+                    }
+                } else {
+                    Kind::FtruncateFallback {
+                        fd: file as RawFd,
+                        len,
+                    }
+                }
+            }
+            Request::Unlink { path } => Kind::UnlinkAt {
+                path: c_path(&path)?,
+            },
             Request::SendTo { sock, to } => {
                 let (addr, len) = socket_address(to);
                 Kind::SendTo {
@@ -911,6 +974,28 @@ impl Uring {
                 }
             }
         })
+    }
+}
+
+/// Returns whether the kernel backing `uring` advertises support for `op` via
+/// `IORING_REGISTER_PROBE`.
+fn probe_opcode(uring: &IoUring, op: u8) -> bool {
+    let mut probe = Probe::new();
+    uring
+        .submitter()
+        .register_probe(&mut probe)
+        .is_ok_and(|()| probe.is_supported(op))
+}
+
+/// Truncates `fd` to `len` bytes when the kernel lacks `IORING_OP_FTRUNCATE`.
+fn ftruncate_fallback(fd: RawFd, len: u64) -> io::Result<()> {
+    // SAFETY: `fd` is the caller's open descriptor and `len <= i64::MAX as u64` was validated at
+    // entry.
+    let rc = unsafe { libc::ftruncate64(fd, len as libc::off64_t) };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
     }
 }
 
@@ -939,7 +1024,7 @@ impl Engine for Uring {
         limit: Option<Duration>,
         taken: &Cell<bool>,
     ) -> Result<OpId, SubmitRefused> {
-        let kind = match Self::kind(request) {
+        let kind = match self.kind(request) {
             Ok(kind) => kind,
             Err(error) => return Err(SubmitRefused { error, buf, then }),
         };
@@ -1096,6 +1181,15 @@ impl AsyncIo {
             max_piece,
             ring_entries,
         )?)))
+    }
+
+    /// Native io_uring engine with `supports_ftruncate` forced off (tests: exercises the
+    /// pre-Linux-6.9 fallback path on newer kernels).
+    #[cfg(test)]
+    fn open_uring_without_ftruncate() -> io::Result<Arc<Self>> {
+        let mut engine = Uring::native()?;
+        engine.supports_ftruncate = false;
+        Ok(Self::from_engine(Platform::Uring(engine)))
     }
 }
 
@@ -1987,6 +2081,123 @@ mod tests {
         assert_eq!(file_len_of(&io, empty.as_raw_fd()).unwrap(), 0);
         let error = file_len_of(&io, -1).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EBADF));
+    }
+
+    /// Runs a unit-returning `AsyncIo` submission and polls to its completion result.
+    fn unit_op_of(
+        io: &AsyncIo,
+        submit: impl FnOnce(
+            Continuation<io::Result<()>>,
+        ) -> Result<(), crate::Refused<Continuation<io::Result<()>>>>,
+    ) -> io::Result<()> {
+        let slot = Arc::new(Mutex::new(None));
+        let put = slot.clone();
+        submit(Box::new(move |result| {
+            *lock_test(&put) = Some(result);
+            FrameBox::new(
+                FrameHeader::new(1),
+                Done {
+                    done: None,
+                    accepted: None,
+                },
+            )
+        }))
+        .unwrap();
+        poll(io, 1);
+        lock_test(&slot).take().unwrap()
+    }
+
+    fn sync_data_and_sync_all_flush_an_open_file_and_fail_in_completion_for_a_bad_descriptor(
+        io: Arc<AsyncIo>,
+    ) {
+        let (_path, file) = temp_file("sync", b"initial");
+        let payload = b"durable payload".to_vec();
+        io.write(
+            file.as_raw_fd(),
+            0,
+            IoBuf {
+                filled: payload.len(),
+                bytes: payload.clone(),
+            },
+            then(1),
+        )
+        .unwrap();
+        assert_eq!(
+            poll(&io, 1).pop().unwrap().1.done.unwrap().result.unwrap(),
+            payload.len()
+        );
+        unit_op_of(&io, |c| io.sync_data(file.as_raw_fd(), c)).unwrap();
+        unit_op_of(&io, |c| io.sync_all(file.as_raw_fd(), c)).unwrap();
+        assert_eq!(io.pending(), 0);
+
+        // Bad descriptors are never refused at submit; they end in completion with `EBADF`.
+        let err = unit_op_of(&io, |c| io.sync_data(-1, c)).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+        let err = unit_op_of(&io, |c| io.sync_all(-1, c)).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+        assert_eq!(io.pending(), 0);
+    }
+
+    fn truncate_shrinks_grows_zeroes_and_fails_in_completion_for_bad_or_readonly_fd(
+        io: Arc<AsyncIo>,
+    ) {
+        let (path, file) = temp_file("trunc", b"0123456789abcdef");
+
+        // Shrink: tail bytes are discarded.
+        unit_op_of(&io, |c| io.truncate(file.as_raw_fd(), 5, c)).unwrap();
+        assert_eq!(std::fs::read(&path.0).unwrap(), b"01234");
+        assert_eq!(file_len_of(&io, file.as_raw_fd()).unwrap(), 5);
+
+        // Grow: extended region is zero-filled.
+        unit_op_of(&io, |c| io.truncate(file.as_raw_fd(), 12, c)).unwrap();
+        let mut expected = b"01234".to_vec();
+        expected.resize(12, 0);
+        assert_eq!(std::fs::read(&path.0).unwrap(), expected);
+        assert_eq!(file_len_of(&io, file.as_raw_fd()).unwrap(), 12);
+
+        // Truncate to zero.
+        unit_op_of(&io, |c| io.truncate(file.as_raw_fd(), 0, c)).unwrap();
+        assert!(std::fs::read(&path.0).unwrap().is_empty());
+        assert_eq!(file_len_of(&io, file.as_raw_fd()).unwrap(), 0);
+
+        // Bad descriptor fails in completion with `EBADF`.
+        let err = unit_op_of(&io, |c| io.truncate(-1, 0, c)).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+
+        // Read-only descriptor fails in completion with `EINVAL` or `EACCES`.
+        let readonly = std::fs::File::open(&path.0).unwrap();
+        let err = unit_op_of(&io, |c| io.truncate(readonly.as_raw_fd(), 4, c)).unwrap_err();
+        assert!(
+            matches!(err.raw_os_error(), Some(libc::EINVAL | libc::EACCES)),
+            "expected EINVAL or EACCES on read-only fd, got: {err:?}"
+        );
+        assert_eq!(io.pending(), 0);
+    }
+
+    fn unlink_removes_file_and_fails_in_completion_for_missing_path_or_directory(io: Arc<AsyncIo>) {
+        let (path, file) = temp_file("unlink", b"remove me");
+        drop(file);
+        unit_op_of(&io, |c| io.unlink(&path.0, c)).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path.0).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+
+        // Unlinking a missing path completes with `NotFound`.
+        let err = unit_op_of(&io, |c| io.unlink(&path.0, c)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+        // Unlinking a directory fails in completion and leaves the directory intact.
+        let dir = path.0.with_extension("dir");
+        std::fs::create_dir(&dir).unwrap();
+        let err = unit_op_of(&io, |c| io.unlink(&dir, c)).unwrap_err();
+        assert!(
+            matches!(err.raw_os_error(), Some(libc::EISDIR | libc::EPERM)),
+            "expected EISDIR or EPERM when unlinking a directory, got: {err:?}"
+        );
+        assert!(dir.is_dir(), "directory must remain intact after unlink");
+        std::fs::remove_dir(&dir).unwrap();
+        assert_eq!(io.pending(), 0);
     }
 
     fn umask() -> u32 {
@@ -4106,9 +4317,20 @@ mod tests {
         a_datagram_goes_to_its_address,
         an_atomic_save_opens_a_temporary_file_writes_it_and_renames_it_over_the_old_one,
         file_len_gives_the_size_of_an_open_file_and_the_kernels_error_for_a_bad_descriptor,
+        sync_data_and_sync_all_flush_an_open_file_and_fail_in_completion_for_a_bad_descriptor,
+        truncate_shrinks_grows_zeroes_and_fails_in_completion_for_bad_or_readonly_fd,
+        unlink_removes_file_and_fails_in_completion_for_missing_path_or_directory,
         opening_or_renaming_what_is_not_there_fails_with_the_kernels_error,
         requests_push_completions_downstream,
     );
+
+    /// Exercises the `Uring` truncate fallback path (`supports_ftruncate = false`) used on
+    /// kernels older than Linux 6.9 that do not advertise `IORING_OP_FTRUNCATE`.
+    #[test]
+    fn uring_ftruncate_fallback_truncates_and_reports_errors_without_ftruncate_opcode() {
+        let io = AsyncIo::open_uring_without_ftruncate().unwrap();
+        truncate_shrinks_grows_zeroes_and_fails_in_completion_for_bad_or_readonly_fd(io);
+    }
 
     /// A completion that belongs to no operation (the `debug_assert!` of the poll fails in a debug build) does not
     /// stop the ring's reaping for good: the next poll reaps it, and an operation submitted after it completes.
@@ -4396,6 +4618,7 @@ mod tests {
             enter: Box::new(|submitter: &Submitter<'_>| submitter.submit()),
             ring_entries: 0,
             max_piece: MAX_PIECE,
+            supports_ftruncate: false,
         };
         assert!(
             failing_uring.ring().is_err(),

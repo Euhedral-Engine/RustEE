@@ -34,15 +34,16 @@ use windows_sys::Win32::Networking::WinSock::{
     WSASend, WSASendTo, WSASocketW, WSAStartup, bind, closesocket, getsockname, setsockopt,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CREATE_ALWAYS, CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_FLAGS, FILE_WRITE_FLAGS_NONE,
+    CREATE_ALWAYS, CREATE_NEW, CreateFileW, DeleteFileW, FILE_ATTRIBUTE_NORMAL,
+    FILE_END_OF_FILE_INFO, FILE_FLAG_OVERLAPPED, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_WRITE_FLAGS, FILE_WRITE_FLAGS_NONE, FileEndOfFileInfo, FlushFileBuffers,
     GetFileSizeEx, HIORING, IORING_BUFFER_REF, IORING_BUFFER_REF_0, IORING_CAPABILITIES,
     IORING_CQE, IORING_CREATE_ADVISORY_FLAGS_NONE, IORING_CREATE_FLAGS,
     IORING_CREATE_REQUIRED_FLAGS_NONE, IORING_FEATURE_UM_EMULATION, IORING_HANDLE_REF,
     IORING_HANDLE_REF_0, IORING_OP_CODE, IORING_OP_READ, IORING_OP_WRITE, IORING_REF_RAW,
     IORING_SQE_FLAGS, IORING_VERSION, IORING_VERSION_1, IORING_VERSION_3 as WIN_IORING_VERSION_3,
     IOSQE_FLAGS_NONE, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_ALWAYS,
-    OPEN_EXISTING, ReadFile, WriteFile,
+    OPEN_EXISTING, ReadFile, SetFileInformationByHandle, WriteFile,
 };
 use windows_sys::Win32::System::IO::{
     CancelIoEx, CreateIoCompletionPort, GetQueuedCompletionStatusEx, IO_STATUS_BLOCK, OVERLAPPED,
@@ -792,6 +793,35 @@ impl Sys for RealSys {
         } else {
             Ok(len as u64)
         }
+    }
+
+    fn sync_file(&self, file: Handle) -> io::Result<()> {
+        // SAFETY: `file` is the caller's open file handle; `FlushFileBuffers` reads no user buffer.
+        let ok = unsafe { FlushFileBuffers(file as HANDLE) };
+        if ok == 0 { Err(last_error()) } else { Ok(()) }
+    }
+
+    fn truncate_file(&self, file: Handle, len: i64) -> io::Result<()> {
+        let info = FILE_END_OF_FILE_INFO { EndOfFile: len };
+        // SAFETY: `info` is a live `FILE_END_OF_FILE_INFO` valid for its byte size; `file` is the
+        // caller's open handle. `FileEndOfFileInfo` updates only the end-of-file position and
+        // leaves the file pointer unchanged.
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                file as HANDLE,
+                FileEndOfFileInfo,
+                std::ptr::from_ref(&info).cast(),
+                size_of::<FILE_END_OF_FILE_INFO>() as u32,
+            )
+        };
+        if ok == 0 { Err(last_error()) } else { Ok(()) }
+    }
+
+    fn unlink(&self, path: &Path) -> io::Result<()> {
+        let path = wide(path)?;
+        // SAFETY: a NUL-terminated wide path.
+        let ok = unsafe { DeleteFileW(path.as_ptr()) };
+        if ok == 0 { Err(last_error()) } else { Ok(()) }
     }
 
     fn run_on_pool(&self, job: Box<dyn FnOnce() + Send + 'static>) -> io::Result<()> {

@@ -10,9 +10,10 @@
 //!   supported: Windows 11 22H2 and later). A full
 //!   submission queue goes to the ring's backlog and is handed over by a later submission or poll.
 //!   A file keeps its route: IoRing refuses a handle that belongs to a completion port.
-//! - **Open, rename and file length** have no asynchronous call. They run on the OS thread pool and
-//!   leave their result in a queue the poll drains, so a job that panics or is dropped still ends
-//!   its operation, with an error. It is the one place the crate uses threads it did not create.
+//! - **Open, rename, file length, sync, truncate and unlink** have no asynchronous call. They run
+//!   on the OS thread pool and leave their result in a queue the poll drains, so a job that panics
+//!   or is dropped still ends its operation, with an error. It is the one place the crate uses
+//!   threads it did not create.
 //!
 //! # Records and identity
 //!
@@ -62,6 +63,7 @@ use self::sys::{
 use super::{
     AsyncIo, AsyncIoOptions, Buf, Cancelled, Engine as EngineTrait, IoBackend, LimitPassed,
     MAX_PIECE, OpId, OpenSpec, Request, SubmitRefused, Then, conclude as conclude_io, invalid,
+    path_has_nul,
 };
 
 mod handles;
@@ -155,6 +157,17 @@ enum Kind {
     },
     FileLen {
         file: Handle,
+    },
+    /// Both `sync_data` and `sync_all` flush data and metadata via `FlushFileBuffers` on Windows.
+    SyncFile {
+        file: Handle,
+    },
+    Truncate {
+        file: Handle,
+        len: i64,
+    },
+    Unlink {
+        path: PathBuf,
     },
 }
 
@@ -1561,6 +1574,30 @@ impl Engine {
                     delivery.deliver(sys.rename(&from, &to).map(|()| 0));
                 }))
             }
+            Kind::SyncFile { file } => {
+                let file = *file;
+                let sys = self.sys.clone();
+                let delivery = self.delivery(held);
+                Call::Pool(Box::new(move || {
+                    delivery.deliver(sys.sync_file(file).map(|()| 0));
+                }))
+            }
+            Kind::Truncate { file, len } => {
+                let (file, len) = (*file, *len);
+                let sys = self.sys.clone();
+                let delivery = self.delivery(held);
+                Call::Pool(Box::new(move || {
+                    delivery.deliver(sys.truncate_file(file, len).map(|()| 0));
+                }))
+            }
+            Kind::Unlink { path } => {
+                let path = path.clone();
+                let sys = self.sys.clone();
+                let delivery = self.delivery(held);
+                Call::Pool(Box::new(move || {
+                    delivery.deliver(sys.unlink(&path).map(|()| 0));
+                }))
+            }
         }
     }
 
@@ -2010,6 +2047,35 @@ impl EngineTrait for Engine {
                 Self::op(Kind::Rename { from, to }, Route::Pool, buf, then)
             }
             Request::FileLen { file } => Self::op(Kind::FileLen { file }, Route::Pool, buf, then),
+            Request::SyncData { file } | Request::SyncAll { file } => {
+                Self::op(Kind::SyncFile { file }, Route::Pool, buf, then)
+            }
+            Request::Truncate { file, len } => {
+                let Ok(len) = i64::try_from(len) else {
+                    return Err(SubmitRefused {
+                        error: io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "truncate length {len} exceeds maximum supported file length ({})",
+                                i64::MAX
+                            ),
+                        ),
+                        buf,
+                        then,
+                    });
+                };
+                Self::op(Kind::Truncate { file, len }, Route::Pool, buf, then)
+            }
+            Request::Unlink { path } => {
+                if path_has_nul(&path) {
+                    return Err(SubmitRefused {
+                        error: invalid("a path with a NUL byte"),
+                        buf,
+                        then,
+                    });
+                }
+                Self::op(Kind::Unlink { path }, Route::Pool, buf, then)
+            }
             #[cfg(any(target_os = "linux", target_os = "android"))]
             Request::OpenAt { .. } => {
                 return Err(SubmitRefused {

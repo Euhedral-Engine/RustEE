@@ -654,6 +654,23 @@ pub(crate) enum Request {
     FileLen {
         file: usize,
     },
+    /// Flushes modified data of an open file to storage without guaranteeing metadata sync.
+    SyncData {
+        file: usize,
+    },
+    /// Flushes modified data and metadata of an open file to storage.
+    SyncAll {
+        file: usize,
+    },
+    /// Sets the length in bytes of an open file (`len <= i64::MAX as u64`, validated at entry).
+    Truncate {
+        file: usize,
+        len: u64,
+    },
+    /// Removes a file path (never a directory).
+    Unlink {
+        path: PathBuf,
+    },
     /// `open(2)` with raw flags (Linux and Android).
     #[cfg(any(target_os = "linux", target_os = "android"))]
     OpenAt {
@@ -671,7 +688,7 @@ pub(crate) enum Then {
     Sock(Continuation<io::Result<OwnedSock>>),
     /// Open: a newly opened file.
     File(Continuation<io::Result<OwnedFile>>),
-    /// Connect and rename: completion with no payload.
+    /// Connect, rename, sync, truncate and unlink: completion with no payload.
     Unit(Continuation<io::Result<()>>),
     /// File length: the size in bytes of an open file.
     Len(Continuation<io::Result<u64>>),
@@ -1435,6 +1452,20 @@ fn invalid(what: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, what)
 }
 
+/// Whether `path` contains an interior NUL code unit, which OS path calls reject.
+pub(crate) fn path_has_nul(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().contains(&0)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        path.as_os_str().encode_wide().any(|unit| unit == 0)
+    }
+}
+
 fn refused_io(refused: SubmitRefused) -> Refused<IoThen, IoBuf> {
     let SubmitRefused { error, buf, then } = refused;
     let Buf::Vec(buf) = buf else {
@@ -2087,6 +2118,109 @@ impl AsyncIo {
             Then::Len(then),
         )
         .map_err(refused_len)
+    }
+
+    /// Flushes modified data of `file` to storage without guaranteeing metadata sync
+    /// (`IORING_OP_FSYNC` with `DATASYNC` on io_uring, `fdatasync(2)` on the positional engine,
+    /// `FlushFileBuffers` on the OS thread pool on Windows, which flushes both data and metadata).
+    /// `file` must stay open until the continuation runs; a bad handle completes with an OS error
+    /// rather than failing at submission.
+    ///
+    /// On refusal nothing starts, and `then` is returned intact in [`Refused`].
+    pub fn sync_data(
+        &self,
+        file: RawFile,
+        then: Continuation<io::Result<()>>,
+    ) -> Result<(), Refused<Continuation<io::Result<()>>>> {
+        let file = raw_file(file);
+        self.submit(
+            Request::SyncData { file },
+            IoBuf::default().into(),
+            Then::Unit(then),
+        )
+        .map_err(refused_unit)
+    }
+
+    /// Flushes modified data and metadata of `file` to storage (`IORING_OP_FSYNC` on io_uring,
+    /// `fsync(2)` on the positional engine, `FlushFileBuffers` on the OS thread pool on Windows).
+    /// `file` must stay open until the continuation runs; a bad handle completes with an OS error
+    /// rather than failing at submission.
+    ///
+    /// On refusal nothing starts, and `then` is returned intact in [`Refused`].
+    pub fn sync_all(
+        &self,
+        file: RawFile,
+        then: Continuation<io::Result<()>>,
+    ) -> Result<(), Refused<Continuation<io::Result<()>>>> {
+        let file = raw_file(file);
+        self.submit(
+            Request::SyncAll { file },
+            IoBuf::default().into(),
+            Then::Unit(then),
+        )
+        .map_err(refused_unit)
+    }
+
+    /// Sets the length in bytes of an open file (`IORING_OP_FTRUNCATE` on Linux 6.9+ io_uring or
+    /// `ftruncate64(2)` fallback on older kernels and the positional engine;
+    /// `SetFileInformationByHandle` with `FileEndOfFileInfo` on the OS thread pool on Windows,
+    /// leaving the file pointer unchanged). Shrinking discards bytes past `len`; growing
+    /// zero-extends the file to `len`. `file` must stay open until the continuation runs; a bad or
+    /// read-only handle completes with an OS error rather than failing at submission.
+    ///
+    /// Refuses `len > i64::MAX as u64` with [`io::ErrorKind::InvalidInput`]. On refusal nothing
+    /// starts, and `then` is returned intact in [`Refused`].
+    pub fn truncate(
+        &self,
+        file: RawFile,
+        len: u64,
+        then: Continuation<io::Result<()>>,
+    ) -> Result<(), Refused<Continuation<io::Result<()>>>> {
+        if len > i64::MAX as u64 {
+            return Err(Refused {
+                error: io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "truncate length {len} exceeds maximum supported file length ({})",
+                        i64::MAX
+                    ),
+                ),
+                then,
+                buf: (),
+            });
+        }
+        let file = raw_file(file);
+        self.submit(
+            Request::Truncate { file, len },
+            IoBuf::default().into(),
+            Then::Unit(then),
+        )
+        .map_err(refused_unit)
+    }
+
+    /// Removes the file at `path` (`IORING_OP_UNLINKAT` with flags 0 on io_uring, `unlink(2)` on
+    /// the positional engine, `DeleteFileW` on the OS thread pool on Windows). Never removes
+    /// directories: passing a directory path completes with an OS error.
+    ///
+    /// Refuses a path containing an interior NUL byte with [`io::ErrorKind::InvalidInput`]. On
+    /// refusal nothing starts, and `then` is returned intact in [`Refused`].
+    pub fn unlink(
+        &self,
+        path: &Path,
+        then: Continuation<io::Result<()>>,
+    ) -> Result<(), Refused<Continuation<io::Result<()>>>> {
+        if path_has_nul(path) {
+            return Err(Refused {
+                error: invalid("a path with a NUL byte"),
+                then,
+                buf: (),
+            });
+        }
+        let request = Request::Unlink {
+            path: path.to_owned(),
+        };
+        self.submit(request, IoBuf::default().into(), Then::Unit(then))
+            .map_err(refused_unit)
     }
 
     /// Sends one datagram to `to`.
@@ -3388,6 +3522,34 @@ mod tests {
             let frame = downcast_recovered((refused.then)(Err(refused.error)));
             assert_eq!(frame.guard_id, 17);
 
+            let (then, dropped) = tracked_res_then(18);
+            let refused = io.sync_data(dummy_file(), then).unwrap_err();
+            assert!(!dropped.load(Ordering::Acquire));
+            assert!(refused.error.to_string().contains("complete"));
+            let frame = downcast_recovered((refused.then)(Err(refused.error)));
+            assert_eq!(frame.guard_id, 18);
+
+            let (then, dropped) = tracked_res_then(19);
+            let refused = io.sync_all(dummy_file(), then).unwrap_err();
+            assert!(!dropped.load(Ordering::Acquire));
+            assert!(refused.error.to_string().contains("complete"));
+            let frame = downcast_recovered((refused.then)(Err(refused.error)));
+            assert_eq!(frame.guard_id, 19);
+
+            let (then, dropped) = tracked_res_then(20);
+            let refused = io.truncate(dummy_file(), 0, then).unwrap_err();
+            assert!(!dropped.load(Ordering::Acquire));
+            assert!(refused.error.to_string().contains("complete"));
+            let frame = downcast_recovered((refused.then)(Err(refused.error)));
+            assert_eq!(frame.guard_id, 20);
+
+            let (then, dropped) = tracked_res_then(21);
+            let refused = io.unlink(Path::new("x"), then).unwrap_err();
+            assert!(!dropped.load(Ordering::Acquire));
+            assert!(refused.error.to_string().contains("complete"));
+            let frame = downcast_recovered((refused.then)(Err(refused.error)));
+            assert_eq!(frame.guard_id, 21);
+
             assert_eq!(io.pending(), 0);
             assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
         }
@@ -3539,6 +3701,31 @@ mod tests {
         assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
         drop(refused);
 
+        // `truncate` with `len > i64::MAX as u64` refuses at entry and names the rejected value.
+        for bad_len in [i64::MAX as u64 + 1, u64::MAX] {
+            let (then, dropped) = tracked_res_then(39);
+            let refused = io.truncate(dummy_file(), bad_len, then).unwrap_err();
+            assert!(!dropped.load(Ordering::Acquire));
+            assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+            assert!(
+                refused.error.to_string().contains(&bad_len.to_string()),
+                "error should name rejected value {bad_len}, got: {}",
+                refused.error
+            );
+            let frame = downcast_recovered((refused.then)(Err(refused.error)));
+            assert_eq!(frame.guard_id, 39);
+            assert_eq!(frame.error_kind, io::ErrorKind::InvalidInput);
+        }
+
+        // `unlink` with an interior NUL byte refuses at entry without dropping `then`.
+        let (then, dropped) = tracked_res_then(40);
+        let refused = io.unlink(Path::new("bad\0path"), then).unwrap_err();
+        assert!(!dropped.load(Ordering::Acquire));
+        assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+        let frame = downcast_recovered((refused.then)(Err(refused.error)));
+        assert_eq!(frame.guard_id, 40);
+        assert_eq!(frame.error_kind, io::ErrorKind::InvalidInput);
+
         assert_eq!(io.pending(), 0);
         assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
     }
@@ -3574,6 +3761,14 @@ mod tests {
             let refused = io
                 .rename(Path::new("a"), Path::new("b\0c"), then)
                 .unwrap_err();
+            assert!(!dropped.load(Ordering::Acquire));
+            assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(io.pending(), 0);
+            assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+            drop(refused);
+
+            let (then, dropped) = tracked_res_then(53);
+            let refused = io.unlink(Path::new("bad\0path"), then).unwrap_err();
             assert!(!dropped.load(Ordering::Acquire));
             assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
             assert_eq!(io.pending(), 0);
