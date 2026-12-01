@@ -1464,8 +1464,9 @@ fn a_pack_slower_than_the_consumer_makes_items_late() {
     );
 }
 
-/// A serial chain of unordered stages configured with `RoutingPolicy::CacheLocal` stays on each
-/// quantum's predecessor physical core across a multi-core lattice without ordering the stages.
+/// A serial chain of unordered stages where root stage 0 uses `RoutingPolicy::Anywhere` and
+/// successor stages `1..STAGES` use `RoutingPolicy::CacheLocal`: roots spread across active cores
+/// while every successor stays on its predecessor's physical core without ordering the stages.
 #[test]
 fn cache_local_unordered_chain_stays_on_predecessors_core() {
     const QUANTA: usize = 64;
@@ -1507,14 +1508,16 @@ fn cache_local_unordered_chain_stays_on_predecessors_core() {
 
     let mut spec = StageGraphSpec::new();
     let mut ids = Vec::with_capacity(STAGES);
-    for _ in 0..STAGES {
+    for stage in 0..STAGES {
         let id = spec.stage(StageSpec {
             name: "chain",
             ordered: None,
             lanes: vec![],
         });
-        spec.set_routing_policy(id, RoutingPolicy::CacheLocal)
-            .unwrap();
+        if stage > 0 {
+            spec.set_routing_policy(id, RoutingPolicy::CacheLocal)
+                .unwrap();
+        }
         ids.push(id);
     }
     for pair in ids.windows(2) {
@@ -1574,6 +1577,16 @@ fn cache_local_unordered_chain_stays_on_predecessors_core() {
             graph.live()
         );
         std::thread::park_timeout(remaining);
+    }
+    // `Run::conclude` invokes the `retire` callback before decrementing `core.live`, so wait for
+    // the final live-count decrement under the same deadline before asserting `graph.live() == 0`.
+    while graph.live() > 0 {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for graph.live() to reach 0 ({} live)",
+            graph.live()
+        );
+        std::thread::yield_now();
     }
 
     assert_eq!(graph.live(), 0, "all quanta retired");

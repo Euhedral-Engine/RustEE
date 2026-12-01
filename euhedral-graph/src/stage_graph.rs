@@ -4017,6 +4017,7 @@ mod tests {
 
     use euhedral_core::generics::LatticeSource;
     use euhedral_core::ingest::{IngestSink, QueueIngestSink};
+    use euhedral_hardware_utils::affinity::AffinityCapability;
     use euhedral_hardware_utils::topology::CpuInfo;
 
     use super::*;
@@ -11409,8 +11410,21 @@ mod tests {
             }
         }
 
-        let _pin = PinGuard(affinity::set_affinity_current());
+        let pinned = affinity::set_affinity_current();
+        let _pin = PinGuard(pinned);
+        let exact_origin = pinned && affinity::capability() == AffinityCapability::Exact;
         let expected_origin = affinity::current_cpu_info().copied();
+        let assert_origin = |actual: Option<CpuInfo>, label: &str| {
+            if exact_origin {
+                assert_eq!(actual, expected_origin, "{label}: exact origin mismatch");
+            } else {
+                assert_eq!(
+                    actual.is_some(),
+                    expected_origin.is_some(),
+                    "{label}: origin presence mismatch"
+                );
+            }
+        };
 
         let lane0 = Arc::new(HandLane::with(false));
         let pool = Arc::new(LanePool::new(vec![lane0.clone() as Arc<dyn DeviceQueue>]));
@@ -11525,7 +11539,7 @@ mod tests {
         assert_eq!(s2_first.len(), 1);
         assert!(!s2_first[0].ordered);
         assert_eq!(s2_first[0].policy, RoutingPolicy::CacheLocal);
-        assert_eq!(s2_first[0].origin, expected_origin);
+        assert_origin(s2_first[0].origin, "s2 initial offer");
 
         // Run s2: returns Retry, scheduling an internal Kind::Retry frame on completions.
         run_frame(sink.pop().unwrap());
@@ -11549,7 +11563,7 @@ mod tests {
         assert_eq!(s2_retry.len(), 1);
         assert!(!s2_retry[0].ordered);
         assert_eq!(s2_retry[0].policy, RoutingPolicy::CacheLocal);
-        assert_eq!(s2_retry[0].origin, expected_origin);
+        assert_origin(s2_retry[0].origin, "s2 retry re-offer");
 
         // Run s2 second attempt -> submits on lane 0 and arrives at s3, which holds its pass_gate.
         run_frame(sink.pop().unwrap());
@@ -11563,7 +11577,7 @@ mod tests {
         assert_eq!(s3_hdr.len(), 1);
         assert!(!s3_hdr[0].ordered);
         assert_eq!(s3_hdr[0].policy, RoutingPolicy::SocketLocal);
-        assert_eq!(s3_hdr[0].origin, expected_origin);
+        assert_origin(s3_hdr[0].origin, "s3 pass_gate release");
 
         // Run s3 -> offers s4 with CacheLocal.
         run_frame(sink.pop().unwrap());
@@ -11571,7 +11585,7 @@ mod tests {
         assert_eq!(s4_first.len(), 1);
         assert!(!s4_first[0].ordered);
         assert_eq!(s4_first[0].policy, RoutingPolicy::CacheLocal);
-        assert_eq!(s4_first[0].origin, expected_origin);
+        assert_origin(s4_first[0].origin, "s4 initial offer");
 
         // Run s4 -> holds from inside run.
         run_frame(sink.pop().unwrap());
@@ -11585,7 +11599,7 @@ mod tests {
         assert_eq!(s4_held.len(), 1);
         assert!(!s4_held[0].ordered);
         assert_eq!(s4_held[0].policy, RoutingPolicy::CacheLocal);
-        assert_eq!(s4_held[0].origin, expected_origin);
+        assert_origin(s4_held[0].origin, "s4 run-hold release");
 
         // Run s4 second attempt -> offers s5 with SocketLocal.
         run_frame(sink.pop().unwrap());
@@ -11593,7 +11607,7 @@ mod tests {
         assert_eq!(s5_hdr.len(), 1);
         assert!(!s5_hdr[0].ordered);
         assert_eq!(s5_hdr[0].policy, RoutingPolicy::SocketLocal);
-        assert_eq!(s5_hdr[0].origin, expected_origin);
+        assert_origin(s5_hdr[0].origin, "s5 successor offer");
 
         // Run s5 -> arms Kind::Boundary on completions (must stay Anywhere / origin None).
         run_frame(sink.pop().unwrap());
@@ -11650,7 +11664,7 @@ mod tests {
         assert_eq!(a_hdr.len(), 1);
         assert!(!a_hdr[0].ordered);
         assert_eq!(a_hdr[0].policy, RoutingPolicy::CacheLocal);
-        assert_eq!(a_hdr[0].origin, expected_origin);
+        assert_origin(a_hdr[0].origin, "graph2 stage a");
 
         // Run a -> offers b (Anywhere, reuses frame pool cleanly).
         run_frame(sink.pop().unwrap());
