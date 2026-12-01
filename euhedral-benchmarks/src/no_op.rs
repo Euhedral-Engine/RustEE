@@ -7,13 +7,14 @@
 use crate::latency::Recorders;
 use euhedral_core::frames::{Frame, FrameBox, FrameHeader, TypedFrame};
 use euhedral_core::generics::{DownstreamSlot, LatticeReceiver, LatticeSource, SourceCell};
-use euhedral_data_structures::atomics::PaddedLongAdder;
+use euhedral_data_structures::atomics::CachePadded;
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_hardware_utils::affinity;
 use euhedral_hardware_utils::util::CpuSet;
-use std::cell::Cell;
+use std::cell::{Cell, UnsafeCell};
+use std::mem::MaybeUninit;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 /// One push in this many, counted by each source, is stamped and timed.
@@ -31,19 +32,18 @@ pub struct Slot {
     pub owned: bool,
 }
 
-/// The completion counter: a [`PaddedLongAdder`] (Java's `PaddedLongAdder(availableProcessors, true, true)`: checked
-/// indexes, and each cell padded to two cache lines so the adjacent-line prefetcher never couples two cells) with one
-/// cell per CPU id.
+/// The completion counter: one 128-byte-padded [`AtomicI64`] cell per CPU id followed by an equal number of shared
+/// fallback cells, so adjacent-line prefetchers never couple two cells.
 ///
 /// A worker is pinned to its own CPU, so the cell of the CPU it runs on has exactly one writer and finishing a frame
 /// is a load and a store, not a read-modify-write. The CPU is read once, when the thread first finishes a frame, from
-/// the worker's affinity, and the cell is cached for the thread; nothing asks the OS per increment. The cell is
-/// claimed on that first use, so two threads that resolve to the same CPU (workers that share one, an unpinned thread)
-/// cannot both own it: the second one, and any thread whose CPU is not in the worker set or is unknown (a platform that
-/// does not pin), takes a shared cell by its arrival order, which is a `fetch_add`, and says so once on stderr. The
-/// harness thread never counts.
+/// the worker's affinity, and the resolved slot and direct cell pointer are cached in thread-local storage; nothing
+/// asks the OS or re-indexes the backing slice per increment. The cell is claimed on that first use, so two threads
+/// that resolve to the same CPU (workers that share one, an unpinned thread) cannot both own it: the second one, and
+/// any thread whose CPU is not in the worker set or is unknown (a platform that does not pin), takes a shared cell by
+/// its arrival order, which is a `fetch_add`, and says so once on stderr. The harness thread never counts.
 ///
-/// The cells after the first `cpus` are those shared cells. The harness sums all of them with loads.
+/// The cells after the first `cpus` are those shared cells. The harness sums all of them with acquire loads.
 ///
 /// A claimed cell stays claimed: a tally lives for one fork (one lattice), and its worker threads end with it, so
 /// nothing is released on a worker's exit.
@@ -53,7 +53,7 @@ pub struct Slot {
 /// no locked instruction); only the shared fallback keeps the add.
 pub struct Tally {
     id: u64,
-    adder: PaddedLongAdder,
+    counters: Box<[CachePadded<AtomicI64>]>,
     cpus: usize,
     workers: CpuSet,
     claimed: Vec<AtomicBool>,
@@ -61,13 +61,33 @@ pub struct Tally {
 }
 
 /// Distinguishes tallies, so that a thread-local cell of an earlier tally is never taken for this one's.
-static NEXT_TALLY: AtomicU64 = AtomicU64::new(0);
+/// Starts at `1` so `0` can serve as the empty sentinel in [`Resolved`].
+static NEXT_TALLY: AtomicU64 = AtomicU64::new(1);
 /// Whether the fallback was already reported.
 static FALLBACK_REPORTED: AtomicBool = AtomicBool::new(false);
 
+/// Thread-local cache entry binding a [`Tally`] id to the calling thread's resolved [`Slot`] and direct cell pointer.
+#[derive(Clone, Copy)]
+struct Resolved {
+    tally_id: u64,
+    slot: Slot,
+    cell: *const AtomicI64,
+}
+
+impl Resolved {
+    const EMPTY: Self = Self {
+        tally_id: 0,
+        slot: Slot {
+            index: 0,
+            owned: false,
+        },
+        cell: std::ptr::null(),
+    };
+}
+
 thread_local! {
-    /// The calling thread's cell, as `(tally id, slot)`.
-    static RESOLVED: Cell<Option<(u64, Slot)>> = const { Cell::new(None) };
+    /// The calling thread's cached tally cell, keyed by tally id (`0` means uninitialized).
+    static RESOLVED: Cell<Resolved> = const { Cell::new(Resolved::EMPTY) };
 }
 
 impl Tally {
@@ -85,7 +105,9 @@ impl Tally {
         Self {
             id: NEXT_TALLY.fetch_add(1, Ordering::Relaxed),
             // One cell per CPU id, then as many shared cells as there are CPU ids.
-            adder: PaddedLongAdder::with_options(cpus * 2, true, true),
+            counters: (0..cpus * 2)
+                .map(|_| CachePadded::new(AtomicI64::new(0)))
+                .collect(),
             cpus,
             workers,
             claimed: (0..cpus).map(|_| AtomicBool::new(false)).collect(),
@@ -93,28 +115,56 @@ impl Tally {
         }
     }
 
-    /// The cells, for the harness to sum.
-    pub fn adder(&self) -> &PaddedLongAdder {
-        &self.adder
+    /// The wrapping sum of all counter cells, read with acquire loads.
+    pub fn sum(&self) -> i64 {
+        self.counters.iter().fold(0_i64, |sum, cell| {
+            sum.wrapping_add(cell.load(Ordering::Acquire))
+        })
     }
 
-    /// The number of cells that record latency: one per cell of the adder.
+    /// The value of cell `index`, read with sequential consistency.
+    pub fn get(&self, index: usize) -> i64 {
+        self.counters[index].load(Ordering::SeqCst)
+    }
+
+    /// Adds `value` to cell `index` with release ordering.
+    pub fn add_at(&self, index: usize, value: i64) {
+        self.counters[index].fetch_add(value, Ordering::Release);
+    }
+
+    /// The number of cells that record latency: one per cell of the tally.
     pub fn cells(&self) -> usize {
-        self.cpus * 2
+        self.counters.len()
+    }
+
+    #[inline]
+    fn resolved(&self) -> Resolved {
+        RESOLVED.with(|resolved| {
+            let cached = resolved.get();
+            if cached.tally_id == self.id {
+                return cached;
+            }
+            self.resolve_slow(resolved)
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resolve_slow(&self, resolved: &Cell<Resolved>) -> Resolved {
+        let slot = self.resolve();
+        let entry = Resolved {
+            tally_id: self.id,
+            slot,
+            cell: std::ptr::from_ref::<AtomicI64>(&self.counters[slot.index]),
+        };
+        resolved.set(entry);
+        entry
     }
 
     /// The calling thread's cell, resolved on its first call.
+    #[inline]
     pub fn slot(&self) -> Slot {
-        RESOLVED.with(|resolved| {
-            if let Some((id, slot)) = resolved.get()
-                && id == self.id
-            {
-                return slot;
-            }
-            let slot = self.resolve();
-            resolved.set(Some((self.id, slot)));
-            slot
-        })
+        self.resolved().slot
     }
 
     fn resolve(&self) -> Slot {
@@ -144,12 +194,17 @@ impl Tally {
     /// Counts one completion in the calling thread's cell.
     #[inline]
     pub fn increment(&self) {
-        let slot = self.slot();
-        if slot.owned {
-            let count = self.adder.get_opaque(slot.index);
-            self.adder.set_release(slot.index, count + 1);
+        let entry = self.resolved();
+        // SAFETY: `entry.tally_id == self.id` guarantees `entry.cell` was derived from
+        // `self.counters` (a heap-allocated `Box<[CachePadded<AtomicI64>]>` whose backing slice is
+        // never reallocated or replaced), and `&self` keeps `self.counters` live for the duration
+        // of this call.
+        let cell = unsafe { &*entry.cell };
+        if entry.slot.owned {
+            let count = cell.load(Ordering::Relaxed);
+            cell.store(count + 1, Ordering::Release);
         } else {
-            self.adder.increment_at(slot.index);
+            cell.fetch_add(1, Ordering::Release);
         }
     }
 }
@@ -173,17 +228,20 @@ pub struct NoOpFrame {
 impl NoOpFrame {
     /// Notes, as a source hands the frame out, the time of a push that is timed, and that a push that is not is not
     /// (the stamp of a frame that was never executed, a killed one, is not the next push's).
+    ///
+    /// Untimed pushes leave `self.stamp` untouched when it is already `None`, avoiding a heap write on the common path.
+    #[inline]
     fn stamp(&mut self, timed: bool) {
-        self.stamp = (timed && self.latency.is_some()).then(Instant::now);
+        if timed && self.latency.is_some() {
+            self.stamp = Some(Instant::now());
+        } else if self.stamp.is_some() {
+            self.stamp = None;
+        }
     }
-}
 
-impl Frame for NoOpFrame {
-    /// Records the time since a timed push left its source, on the worker that runs it.
-    fn execute(
-        &mut self,
-        _header: &mut FrameHeader,
-    ) -> Result<(), euhedral_core::frames::FrameError> {
+    #[cold]
+    #[inline(never)]
+    fn record_stamp_slow(&mut self) {
         if let Some(stamp) = self.stamp.take()
             && let Some(recorders) = &self.latency
         {
@@ -191,15 +249,30 @@ impl Frame for NoOpFrame {
             let slot = self.tally.slot();
             recorders.slot(slot.index).record(nanos, slot.owned);
         }
+    }
+}
+
+impl Frame for NoOpFrame {
+    /// Records the time since a timed push left its source, on the worker that runs it.
+    #[inline]
+    fn execute(
+        &mut self,
+        _header: &mut FrameHeader,
+    ) -> Result<(), euhedral_core::frames::FrameError> {
+        if self.stamp.is_some() {
+            self.record_stamp_slow();
+        }
         Ok(())
     }
 
     /// Counts the completion, then returns the frame to its source.
+    #[inline]
     fn do_finally(frame: TypedFrame<Self>) {
         frame.tally.increment();
         frame.recycle();
     }
 
+    #[inline]
     fn recycle(frame: TypedFrame<Self>) {
         match frame.home {
             // The queue is unbounded: a frame always fits.
@@ -215,21 +288,85 @@ impl Frame for NoOpFrame {
 /// and the next request on that thread takes it, so a frame crosses no core between two uses unless the work moved.
 const POOL_CAP: usize = 4096;
 
-thread_local! {
-    static POOL: std::cell::RefCell<Vec<TypedFrame<NoOpFrame>>> = const { std::cell::RefCell::new(Vec::new()) };
+/// Fixed-capacity single-threaded LIFO stack without `RefCell` borrow flags or dynamic growth.
+///
+/// Invariant: slots `0..len` are initialized and slots `len..CAP` are uninitialized.
+struct LocalPool<T, const CAP: usize> {
+    len: Cell<usize>,
+    slots: UnsafeCell<Box<[MaybeUninit<T>; CAP]>>,
 }
 
-fn pool_put(frame: TypedFrame<NoOpFrame>) {
-    let _ = POOL.try_with(|pool| {
-        let mut pool = pool.borrow_mut();
-        if pool.len() < POOL_CAP {
-            pool.push(frame);
+impl<T, const CAP: usize> LocalPool<T, CAP> {
+    fn new() -> Self {
+        let slots: Box<[MaybeUninit<T>; CAP]> = Box::<[T]>::new_uninit_slice(CAP)
+            .try_into()
+            .expect("uninit slice length matches CAP");
+        Self {
+            len: Cell::new(0),
+            slots: UnsafeCell::new(slots),
         }
-    });
+    }
+
+    #[inline]
+    fn push(&self, item: T) {
+        let len = self.len.get();
+        if len < CAP {
+            // SAFETY: `LocalPool` is `!Sync`, so only the owning thread accesses `slots`.
+            // `len < CAP` guarantees slot `len` is in bounds and uninitialized. No user code runs
+            // while the raw pointer is in use, so no re-entrant access can alias `slots`.
+            unsafe {
+                (*self.slots.get())
+                    .as_mut_ptr()
+                    .add(len)
+                    .write(MaybeUninit::new(item));
+            }
+            self.len.set(len + 1);
+        }
+        // When full, `item` drops here after all accesses to `self.slots` have ended.
+    }
+
+    #[inline]
+    fn pop(&self) -> Option<T> {
+        let len = self.len.get();
+        if len == 0 {
+            return None;
+        }
+        let next = len - 1;
+        self.len.set(next);
+        // SAFETY: `LocalPool` is `!Sync`, so only the owning thread accesses `slots`.
+        // `next < len <= CAP` guarantees slot `next` is initialized, and decrementing `len` first
+        // transfers ownership out so it cannot be read or dropped again.
+        unsafe { Some((*self.slots.get()).get_unchecked(next).assume_init_read()) }
+    }
 }
 
+impl<T, const CAP: usize> Drop for LocalPool<T, CAP> {
+    fn drop(&mut self) {
+        let len = self.len.get();
+        self.len.set(0);
+        let slots = self.slots.get_mut();
+        for slot in &mut slots[..len] {
+            // SAFETY: slots `0..len` are initialized and `len` has been reset to 0, so each
+            // initialized element is dropped exactly once.
+            unsafe {
+                slot.assume_init_drop();
+            }
+        }
+    }
+}
+
+thread_local! {
+    static POOL: LocalPool<TypedFrame<NoOpFrame>, POOL_CAP> = LocalPool::new();
+}
+
+#[inline]
+fn pool_put(frame: TypedFrame<NoOpFrame>) {
+    let _ = POOL.try_with(|pool| pool.push(frame));
+}
+
+#[inline]
 fn pool_take() -> Option<TypedFrame<NoOpFrame>> {
-    POOL.try_with(|pool| pool.borrow_mut().pop()).ok().flatten()
+    POOL.try_with(LocalPool::pop).ok().flatten()
 }
 
 /// Makes frames for a pooled source when its thread's pool is empty.
@@ -300,6 +437,7 @@ impl Inner {
     /// Whether the next push is timed, and counts it. Which pushes are timed is the source's to decide: a frame that
     /// was timed once is not timed again, because a pooled source pushes the frames that came back last, not the ones
     /// it made first, so what a frame is does not say how often it runs.
+    #[inline]
     fn next_push_is_timed(&mut self) -> bool {
         let timed = self.pushes.is_multiple_of(SAMPLE_EVERY);
         self.pushes = self.pushes.wrapping_add(1);
@@ -334,7 +472,9 @@ impl RepeatingSource {
         latency: Option<&Arc<Recorders>>,
     ) -> Arc<Self> {
         // Many workers return frames; the one request or pull in progress takes them.
-        let queue = MpscQueue::new(length.next_power_of_two());
+        // `length + 1` ensures the single-chunk window (`chunk_len - 1`) fits all `length` frames
+        // without allocating a second chunk, and pooling 2 chunks absorbs any transient burst.
+        let queue = MpscQueue::with_pool((length + 1).next_power_of_two(), 2);
         let home: Home = Box::leak(Box::new(queue.producer()));
         for frame in generate(id_hash, length, seed, tally, latency, home) {
             let _ = home.offer(frame);
@@ -380,6 +520,7 @@ impl RepeatingSource {
     }
 
     /// The next frame to push, if there is one.
+    #[inline]
     fn next_frame(&self, inner: &mut Inner) -> Option<TypedFrame<NoOpFrame>> {
         match (&mut inner.frames, &self.maker) {
             (Some(frames), _) => frames.poll(),
@@ -389,6 +530,7 @@ impl RepeatingSource {
     }
 
     /// Gives back a frame the source took and did not push.
+    #[inline]
     fn give_back(&self, frame: TypedFrame<NoOpFrame>) {
         match self.home {
             Some(home) => {
@@ -399,6 +541,7 @@ impl RepeatingSource {
     }
 
     /// Pushes frames to the receiver while demand is banked and frames are back.
+    #[inline]
     fn push_banked(&self, inner: &mut Inner) {
         let Some(receiver) = self.downstream.receiver() else {
             return;
@@ -504,8 +647,8 @@ mod tests {
                 owned: true
             }
         );
-        assert_eq!(tally.adder().get(first), 1000);
-        assert_eq!(tally.adder().sum(), 1000);
+        assert_eq!(tally.get(first), 1000);
+        assert_eq!(tally.sum(), 1000);
     }
 
     #[test]
@@ -530,7 +673,7 @@ mod tests {
             shared.index >= 64,
             "a shared cell comes after the CPU cells"
         );
-        assert_eq!(tally.adder().sum(), 2);
+        assert_eq!(tally.sum(), 2);
     }
 
     #[test]
@@ -547,7 +690,7 @@ mod tests {
                 });
             }
         });
-        assert_eq!(tally.adder().sum(), 40_000);
+        assert_eq!(tally.sum(), 40_000);
     }
 
     #[test]
@@ -556,8 +699,132 @@ mod tests {
         let second = Tally::new(128, CpuSet::range(100, 101));
         first.increment();
         second.increment();
-        assert_eq!(first.adder().sum(), 1);
-        assert_eq!(second.adder().sum(), 1);
+        first.increment();
+        second.increment();
+        second.increment();
+        assert_eq!(first.sum(), 2);
+        assert_eq!(second.sum(), 3);
+    }
+
+    #[test]
+    fn tally_invalidates_cached_cell_pointer_across_dropped_and_new_instances() {
+        let Some((first, _)) = two_cpus() else { return };
+        let result = pinned(first, || {
+            let t1 = Tally::new(64, CpuSet::range(first, first + 1));
+            t1.increment();
+            t1.increment();
+            assert_eq!(t1.get(first), 2);
+            assert!(t1.slot().owned);
+            drop(t1);
+
+            let t2 = Tally::new(64, CpuSet::range(first, first + 1));
+            t2.increment();
+            assert_eq!(t2.get(first), 1);
+            assert_eq!(t2.sum(), 1);
+            assert!(t2.slot().owned);
+        });
+        if result.is_none() {
+            let t1 = Tally::new(128, CpuSet::range(100, 101));
+            t1.increment();
+            assert_eq!(t1.sum(), 1);
+            drop(t1);
+
+            let t2 = Tally::new(128, CpuSet::range(100, 101));
+            t2.increment();
+            assert_eq!(t2.sum(), 1);
+        }
+    }
+
+    #[test]
+    fn local_pool_push_pop_lifo_cap_overflow_and_drop_cleanup() {
+        use std::rc::Rc;
+
+        struct DropToken {
+            id: usize,
+            drops: Rc<Cell<usize>>,
+        }
+
+        impl Drop for DropToken {
+            fn drop(&mut self) {
+                self.drops.set(self.drops.get() + 1);
+            }
+        }
+
+        let drops = Rc::new(Cell::new(0));
+        let pool: LocalPool<DropToken, 3> = LocalPool::new();
+        assert!(pool.pop().is_none());
+
+        for id in 0..3 {
+            pool.push(DropToken {
+                id,
+                drops: Rc::clone(&drops),
+            });
+        }
+        assert_eq!(drops.get(), 0);
+
+        // Overflow drops immediately without disturbing stored items.
+        pool.push(DropToken {
+            id: 99,
+            drops: Rc::clone(&drops),
+        });
+        assert_eq!(drops.get(), 1);
+
+        // LIFO pop returns the last pushed item within capacity.
+        let popped = pool.pop().expect("top element");
+        assert_eq!(popped.id, 2);
+        drop(popped);
+        assert_eq!(drops.get(), 2);
+
+        // Dropping the pool drops the remaining two initialized items and ignores the empty slot.
+        drop(pool);
+        assert_eq!(drops.get(), 4);
+    }
+
+    #[test]
+    fn no_op_frame_stamp_transitions_and_execute_recording() {
+        let tally = Arc::new(Tally::new(128, CpuSet::range(100, 101)));
+        let recorders = Arc::new(Recorders::new(tally.cells()));
+        let mut header = FrameHeader::new(1);
+
+        let mut frame = NoOpFrame {
+            tally: Arc::clone(&tally),
+            home: None,
+            latency: Some(Arc::clone(&recorders)),
+            stamp: None,
+        };
+
+        // Untimed stamp when already None stays None, and execute records nothing.
+        frame.stamp(false);
+        assert!(frame.stamp.is_none());
+        frame.execute(&mut header).unwrap();
+        assert!(frame.stamp.is_none());
+        assert_eq!(recorders.snapshot().count(), 0);
+
+        // Timed stamp sets Instant; untimed stamp before execute clears stale stamp.
+        frame.stamp(true);
+        assert!(frame.stamp.is_some());
+        frame.stamp(false);
+        assert!(frame.stamp.is_none());
+        frame.execute(&mut header).unwrap();
+        assert_eq!(recorders.snapshot().count(), 0);
+
+        // Timed stamp followed by execute records one sample and clears the stamp.
+        frame.stamp(true);
+        assert!(frame.stamp.is_some());
+        frame.execute(&mut header).unwrap();
+        assert!(frame.stamp.is_none());
+        assert_eq!(recorders.snapshot().count(), 1);
+
+        // Without recorders, timed stamp leaves stamp None.
+        let mut unrecorded = NoOpFrame {
+            tally,
+            home: None,
+            latency: None,
+            stamp: None,
+        };
+        unrecorded.stamp(true);
+        assert!(unrecorded.stamp.is_none());
+        unrecorded.execute(&mut header).unwrap();
     }
 
     use crate::latency::Recorders;
@@ -649,6 +916,6 @@ mod tests {
         source.clone().add_downstream(collector.clone());
         source.request(200);
         assert_eq!(collector.finish_all(), 200);
-        assert_eq!(tally.adder().sum(), 200);
+        assert_eq!(tally.sum(), 200);
     }
 }

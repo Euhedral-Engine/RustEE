@@ -23,6 +23,7 @@ const MAX_SHIFT: usize = 29;
 pub const BUCKETS: usize = SUB_BUCKETS + (MAX_SHIFT + 1) * SUB_BUCKETS;
 
 /// The bucket of `value` nanoseconds.
+#[inline]
 pub fn bucket_of(value: u64) -> usize {
     if value < SUB_BUCKETS as u64 {
         return value as usize;
@@ -189,6 +190,7 @@ impl Recorder {
     }
 
     /// Counts `nanos`. An `owned` recorder has one writing thread, so the count is a load and a store.
+    #[inline]
     pub fn record(&self, nanos: u64, owned: bool) {
         let count = &self.counts[bucket_of(nanos)];
         if owned {
@@ -220,6 +222,7 @@ impl Recorders {
         }
     }
 
+    #[inline]
     pub fn slot(&self, index: usize) -> &Recorder {
         &self.slots[index % self.slots.len()]
     }

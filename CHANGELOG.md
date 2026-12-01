@@ -76,6 +76,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2026-11-30 | benchmarks | `perf` | None | Fix RepeatingSource chunk churn, zero-write untimed stamps, cell-based frame pool, direct Tally TLS pointer, and hot inlining | [Entry](docs/changelog/2026-11.md#benchmark-hot-path-cleanup-chunk-sizing-zero-write-untimed-stamps-cell-based-pool-and-direct-tally-cache-euhedral-benchmarks-2026-11-30) |
 | 2026-11-30 | data-structures, hashing | `perf` | None | Add `#[inline]` to remaining hot-path methods in atomics, collections, queues, sync, and hashing | [Entry](docs/changelog/2026-11.md#hot-path-inlining-across-data-structures-and-hashing-euhedral-data-structures-euhedral-hashing-2026-11-30) |
 | 2026-11-30 | core, graph, io, net, memory, gpu, benchmarks | `breaking` | Breaking | Replace Box<dyn Frame> with thin 8-byte FrameBox and TypedFrame<F> and remove header methods from Frame | [Entry](docs/changelog/2026-11.md#thin-8-byte-framebox-and-typedframe-replace-boxed-trait-object-frames-euhedral-core-euhedral-graph-euhedral-io-euhedral-net-euhedral-memory-euhedral-gpu-euhedral-benchmarks-2026-11-30) |
 | 2026-11-30 | core | `perf` | None | Concrete ingest-to-lattice and output-to-executor dispatch, monomorphized upstream pull, and hot-path inlining | [Entry](docs/changelog/2026-11.md#concrete-ingest-to-lattice-dispatch-monomorphized-upstream-pull-and-hot-path-inlining-euhedral-core-2026-11-30) |
