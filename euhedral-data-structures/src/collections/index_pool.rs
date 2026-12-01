@@ -30,6 +30,7 @@ impl IndexPool {
     }
 
     /// Acquires one free index in `O(1)` time, or returns `None` when all indices are in use.
+    #[inline]
     pub fn acquire(&mut self) -> Option<usize> {
         let index = self.free.pop()?;
         self.in_use[index >> 6] |= 1u64 << (index & 63);
@@ -40,6 +41,7 @@ impl IndexPool {
     ///
     /// Returns `true` if `index` was in use and is now free, or `false` without mutating the pool
     /// if `index >= capacity` or `index` was already free.
+    #[inline]
     pub fn release(&mut self, index: usize) -> bool {
         if index >= self.capacity {
             return false;
@@ -55,6 +57,7 @@ impl IndexPool {
     }
 
     /// Returns `true` if `index` is within `0..capacity` and currently acquired.
+    #[inline]
     pub fn is_in_use(&self, index: usize) -> bool {
         if index >= self.capacity {
             return false;
@@ -63,16 +66,19 @@ impl IndexPool {
     }
 
     /// Returns the number of indices currently available to [`acquire`](Self::acquire).
+    #[inline]
     pub fn available(&self) -> usize {
         self.free.len()
     }
 
     /// Returns the number of indices currently acquired.
+    #[inline]
     pub fn in_use(&self) -> usize {
         self.capacity - self.free.len()
     }
 
     /// Returns the fixed total capacity of the pool.
+    #[inline]
     pub fn capacity(&self) -> usize {
         self.capacity
     }

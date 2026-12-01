@@ -146,6 +146,7 @@ impl<T> Core<T> {
         }
     }
 
+    #[inline]
     pub(crate) fn capacity(&self) -> u64 {
         self.config.capacity
     }
@@ -162,6 +163,7 @@ impl<T> Core<T> {
         self.shared.chunks_allocated.load(Ordering::Relaxed)
     }
 
+    #[inline]
     pub(crate) fn max_consume_batch(&self) -> u64 {
         self.config.max_consume_batch
     }
@@ -174,6 +176,7 @@ impl<T> Core<T> {
     // ----- Consumer lock (multiple consumers) -----
 
     /// Becomes the active consumer unless another one is, without waiting.
+    #[inline]
     pub(crate) fn try_lock_consumers(&self) -> Option<ConsumerLock<'_>> {
         let token = thread_token();
         self.mc_lock
@@ -205,6 +208,7 @@ impl<T> Core<T> {
     }
 
     /// Reserved positions, which can include slots a producer has claimed but not yet published.
+    #[inline]
     pub(crate) fn size_long(&self) -> u64 {
         // `head` first: it only grows, so a later `tail` is never behind it.
         let head = self.consumer.head.load(Ordering::Acquire);
@@ -213,6 +217,7 @@ impl<T> Core<T> {
     }
 
     /// The ring slot a counter position maps to.
+    #[inline]
     fn index(&self, position: u64) -> usize {
         ((position & self.config.chunk_mask) >> SHIFT) as usize
     }
@@ -254,6 +259,7 @@ impl<T> Core<T> {
     /// # Safety
     ///
     /// At most one thread may call the `sp_*` methods at a time, and none may call the `mp_*` ones.
+    #[inline]
     pub(crate) unsafe fn sp_offer(&self, item: T) -> Result<(), T> {
         let tail = self.tail.load(Ordering::Relaxed);
         while self.producer.epoch.load(Ordering::Relaxed) <= tail {
@@ -333,6 +339,7 @@ impl<T> Core<T> {
     ///
     /// The `mp_*` methods may run on any number of threads at once, but never on a queue that is also
     /// used through the `sp_*` methods.
+    #[inline]
     pub(crate) unsafe fn mp_offer(&self, item: T) -> Result<(), T> {
         match unsafe { self.mp_reserve(INCREMENT) } {
             Reservation::Reserved { chunk, tail, .. } => {
@@ -465,6 +472,7 @@ impl<T> Core<T> {
     ///
     /// At most one thread may call the `sc_*` methods at a time, and the references they return must
     /// not be used after the next `sc_*` call.
+    #[inline]
     pub(crate) unsafe fn sc_poll(&self) -> Option<T> {
         let head = self.consumer.head.load(Ordering::Relaxed);
         let slot = unsafe { self.sc_slot(head) }?;
@@ -480,6 +488,7 @@ impl<T> Core<T> {
     /// # Safety
     ///
     /// As for [`sc_poll`](Self::sc_poll).
+    #[inline]
     pub(crate) unsafe fn sc_peek(&self) -> Option<&T> {
         let head = self.consumer.head.load(Ordering::Relaxed);
         let slot = unsafe { self.sc_slot(head) }?;
@@ -494,6 +503,7 @@ impl<T> Core<T> {
     /// # Safety
     ///
     /// As for [`sc_poll`](Self::sc_poll).
+    #[inline]
     pub(crate) unsafe fn sc_drain(
         &self,
         consume: &mut impl FnMut(T),
@@ -525,6 +535,7 @@ impl<T> Core<T> {
     /// # Safety
     ///
     /// As for [`sc_poll`](Self::sc_poll).
+    #[inline]
     pub(crate) unsafe fn sc_transfer(
         &self,
         sink: &mut impl Sink<T>,
@@ -586,6 +597,7 @@ pub(crate) struct ConsumerLock<'a> {
 }
 
 impl Drop for ConsumerLock<'_> {
+    #[inline]
     fn drop(&mut self) {
         self.cell.store(0, Ordering::Release);
     }
@@ -699,6 +711,7 @@ struct HeadCommit<'a> {
 }
 
 impl Drop for HeadCommit<'_> {
+    #[inline]
     fn drop(&mut self) {
         self.cell.store(self.head, Ordering::Release);
     }

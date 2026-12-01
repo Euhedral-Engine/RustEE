@@ -49,6 +49,7 @@ impl<T, P: Role, C: Role> PartitionedQueue<T, P, C> {
     }
 
     /// The queue behind one partition, for a producer or consumer that owns just that partition.
+    #[inline]
     pub fn partition(&self, partition: usize) -> &Queue<T, P, C> {
         &self.queues[partition]
     }
@@ -67,11 +68,13 @@ impl<T, P: Role, C: Role> PartitionedQueue<T, P, C> {
         }
     }
 
+    #[inline]
     pub fn partitions(&self) -> usize {
         self.queues.len()
     }
 
     /// Always `u64::MAX`: partitions are unbounded.
+    #[inline]
     pub fn capacity(&self) -> u64 {
         u64::MAX
     }
@@ -154,11 +157,13 @@ macro_rules! partitioned_consumer {
     ($role:ty, $recv:ty) => {
         impl<T> PartitionedConsumer<T, $role> {
             /// Removes the oldest published element of one partition.
+            #[inline]
             pub fn poll_partition(self: $recv, partition: usize) -> Option<T> {
                 self.consumers[partition].poll()
             }
 
             /// Removes the oldest published element of the first partition that has one.
+            #[inline]
             pub fn poll(self: $recv) -> Option<T> {
                 for index in 0..self.consumers.len() {
                     if let Some(item) = self.consumers[index].poll() {
@@ -169,17 +174,20 @@ macro_rules! partitioned_consumer {
             }
 
             /// Hands up to `limit` elements to `consume`, partition by partition, and returns how many.
+            #[inline]
             pub fn drain(self: $recv, consume: impl FnMut(T), limit: u64) -> u64 {
                 self.drain_while(consume, |_| false, limit)
             }
 
             /// [`drain`](Self::drain) without a limit.
+            #[inline]
             pub fn drain_all(self: $recv, consume: impl FnMut(T)) -> u64 {
                 self.drain(consume, u64::MAX)
             }
 
             /// Like [`drain`](Self::drain). Each partition stops at its first element for which `stop`
             /// returns true, leaving it queued, and the budget carries on into the next partition.
+            #[inline]
             pub fn drain_while(
                 self: $recv,
                 mut consume: impl FnMut(T),
@@ -199,6 +207,7 @@ macro_rules! partitioned_consumer {
 
             /// Like [`drain`](Self::drain), but starts at `start_partition` (wrapped to the partition
             /// count) and visits each partition once.
+            #[inline]
             pub fn drain_from(
                 self: $recv,
                 mut consume: impl FnMut(T),
@@ -219,6 +228,7 @@ macro_rules! partitioned_consumer {
             }
 
             /// Hands up to `limit` elements of one partition to `consume`.
+            #[inline]
             pub fn drain_partition(
                 self: $recv,
                 partition: usize,
@@ -229,6 +239,7 @@ macro_rules! partitioned_consumer {
             }
 
             /// [`drain_partition`](Self::drain_partition) with a stop condition.
+            #[inline]
             pub fn drain_partition_while(
                 self: $recv,
                 partition: usize,
@@ -259,11 +270,13 @@ partitioned_consumer!(Multi, &Self);
 
 impl<T> PartitionedConsumer<T, Single> {
     /// The oldest published element of one partition, left in place.
+    #[inline]
     pub fn peek_partition(&mut self, partition: usize) -> Option<&T> {
         self.consumers[partition].peek()
     }
 
     /// The oldest published element of the first partition that has one, left in place.
+    #[inline]
     pub fn peek(&mut self) -> Option<&T> {
         let index =
             (0..self.consumers.len()).find(|&index| self.consumers[index].peek().is_some())?;
@@ -273,6 +286,7 @@ impl<T> PartitionedConsumer<T, Single> {
 
 impl<T> PartitionedConsumer<T, Multi> {
     /// Runs `look` on the oldest published element of one partition.
+    #[inline]
     pub fn peek_partition_with<R>(
         &self,
         partition: usize,
@@ -282,6 +296,7 @@ impl<T> PartitionedConsumer<T, Multi> {
     }
 
     /// Runs `look` on the oldest published element of the first partition that has one.
+    #[inline]
     pub fn peek_with<R>(&self, look: impl FnOnce(&T) -> R) -> Option<R> {
         // `look` runs at most once: only a partition that has an element calls it.
         let mut look = Some(look);

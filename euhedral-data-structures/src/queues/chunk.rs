@@ -29,6 +29,7 @@ impl<T> Slot<T> {
         }
     }
 
+    #[inline]
     pub(crate) fn state(&self) -> u8 {
         self.state.load(Ordering::Acquire)
     }
@@ -38,6 +39,7 @@ impl<T> Slot<T> {
     /// # Safety
     ///
     /// The caller must own this slot: it reserved the position and the slot is `EMPTY`.
+    #[inline]
     pub(crate) unsafe fn publish(&self, value: T) {
         unsafe { (*self.value.get()).write(value) };
         self.state.store(FULL, Ordering::Release);
@@ -48,6 +50,7 @@ impl<T> Slot<T> {
     /// # Safety
     ///
     /// The caller must own this slot, as for [`publish`](Self::publish).
+    #[inline]
     pub(crate) unsafe fn link(&self) {
         self.state.store(LINK, Ordering::Release);
     }
@@ -57,6 +60,7 @@ impl<T> Slot<T> {
     /// # Safety
     ///
     /// The slot must be `FULL` and the caller the sole consumer.
+    #[inline]
     pub(crate) unsafe fn peek(&self) -> &T {
         unsafe { (*self.value.get()).assume_init_ref() }
     }
@@ -66,6 +70,7 @@ impl<T> Slot<T> {
     /// # Safety
     ///
     /// The slot must be `FULL` and the caller the sole consumer.
+    #[inline]
     pub(crate) unsafe fn take(&self) -> T {
         let value = unsafe { (*self.value.get()).assume_init_read() };
         // Producers reuse the slot only after they acquire a head that the consumer has release-stored
@@ -79,6 +84,7 @@ impl<T> Slot<T> {
     /// # Safety
     ///
     /// The caller must be the sole consumer.
+    #[inline]
     pub(crate) unsafe fn clear_link(&self) {
         self.state.store(EMPTY, Ordering::Relaxed);
     }
@@ -146,11 +152,13 @@ impl<T> ChunkPool<T> {
         }
     }
 
+    #[inline]
     pub(crate) fn max(&self) -> usize {
         self.max
     }
 
     /// A retired chunk, if one is waiting. The allocating side only.
+    #[inline]
     pub(crate) fn pop(&self) -> Option<Box<Chunk<T>>> {
         if self.max == 0 {
             return None;
@@ -169,6 +177,7 @@ impl<T> ChunkPool<T> {
 
     /// Keeps `chunk` for reuse if there is room, otherwise drops it. All of the chunk's slots must be `EMPTY` and
     /// its `next` null. The freeing side only.
+    #[inline]
     pub(crate) fn push(&self, chunk: Box<Chunk<T>>) {
         if self.max == 0 {
             return;

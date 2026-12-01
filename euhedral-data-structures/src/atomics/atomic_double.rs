@@ -18,75 +18,92 @@ impl AtomicDouble {
 
     // ----- Get -----
 
+    #[inline]
     pub fn get(&self) -> f64 {
         f64::from_bits(self.bits.load(Ordering::SeqCst))
     }
 
+    #[inline]
     pub fn get_acquire(&self) -> f64 {
         f64::from_bits(self.bits.load(Ordering::Acquire))
     }
 
+    #[inline]
     pub fn get_opaque(&self) -> f64 {
         f64::from_bits(self.bits.load(Ordering::Relaxed))
     }
 
+    #[inline]
     pub fn set_opaque(&self, val: f64) {
         self.bits.store(val.to_bits(), Ordering::Relaxed);
     }
 
+    #[inline]
     pub fn get_plain(&self) -> f64 {
         f64::from_bits(self.bits.load(Ordering::Relaxed))
     }
 
     // ----- Set -----
 
+    #[inline]
     pub fn set_plain(&self, val: f64) {
         self.bits.store(val.to_bits(), Ordering::Relaxed);
     }
 
+    #[inline]
     pub fn get_and_set(&self, val: f64) -> f64 {
         f64::from_bits(self.bits.swap(val.to_bits(), Ordering::SeqCst))
     }
 
+    #[inline]
     pub fn set(&self, val: f64) {
         self.bits.store(val.to_bits(), Ordering::SeqCst);
     }
 
+    #[inline]
     pub fn lazy_set(&self, val: f64) {
         self.set_release(val);
     }
 
+    #[inline]
     pub fn set_release(&self, val: f64) {
         self.bits.store(val.to_bits(), Ordering::Release);
     }
 
     // ----- RMW -----
 
+    #[inline]
     pub fn get_and_increment(&self) -> f64 {
         self.get_and_add(1.0)
     }
 
+    #[inline]
     pub fn get_and_decrement(&self) -> f64 {
         self.get_and_add(-1.0)
     }
 
+    #[inline]
     pub fn increment_and_get(&self) -> f64 {
         self.add_and_get(1.0)
     }
 
+    #[inline]
     pub fn decrement_and_get(&self) -> f64 {
         self.add_and_get(-1.0)
     }
 
+    #[inline]
     pub fn get_and_add(&self, val: f64) -> f64 {
         self.add_with(val, Ordering::SeqCst)
     }
 
     /// Add with release ordering on success. Only the padded arrays and adders use it.
+    #[inline]
     pub(crate) fn get_and_add_release(&self, val: f64) -> f64 {
         self.add_with(val, Ordering::Release)
     }
 
+    #[inline]
     fn add_with(&self, val: f64, success: Ordering) -> f64 {
         let mut prev = self.bits.load(Ordering::Relaxed);
         loop {
@@ -101,12 +118,14 @@ impl AtomicDouble {
         }
     }
 
+    #[inline]
     pub fn add_and_get(&self, val: f64) -> f64 {
         self.get_and_add(val) + val
     }
 
     // ----- CAS -----
 
+    #[inline]
     pub fn get_and_update(&self, mut update: impl FnMut(f64) -> f64) -> f64 {
         loop {
             let prev = self.get();
@@ -116,6 +135,7 @@ impl AtomicDouble {
         }
     }
 
+    #[inline]
     pub fn update_and_get(&self, mut update: impl FnMut(f64) -> f64) -> f64 {
         loop {
             let prev = self.get();
@@ -126,6 +146,7 @@ impl AtomicDouble {
         }
     }
 
+    #[inline]
     pub fn get_and_accumulate(
         &self,
         val: f64,
@@ -139,6 +160,7 @@ impl AtomicDouble {
         }
     }
 
+    #[inline]
     pub fn accumulate_and_get(
         &self,
         val: f64,
@@ -153,6 +175,7 @@ impl AtomicDouble {
         }
     }
 
+    #[inline]
     pub fn compare_and_set(&self, curr: f64, next: f64) -> bool {
         self.bits
             .compare_exchange(
@@ -164,6 +187,7 @@ impl AtomicDouble {
             .is_ok()
     }
 
+    #[inline]
     pub fn weak_compare_and_set(&self, curr: f64, next: f64) -> bool {
         self.bits
             .compare_exchange_weak(
@@ -176,6 +200,7 @@ impl AtomicDouble {
     }
 
     /// Returns the witness value: bitwise equal to `curr` exactly when the exchange happened.
+    #[inline]
     pub fn compare_and_exchange(&self, curr: f64, next: f64) -> f64 {
         let witness = match self.bits.compare_exchange(
             curr.to_bits(),

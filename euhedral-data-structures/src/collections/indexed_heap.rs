@@ -78,31 +78,37 @@ impl<K> IndexedHeap<K> {
     }
 
     /// Returns the number of entries currently in the heap.
+    #[inline]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
     /// Returns `true` if the heap contains no entries.
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
     /// Returns the number of heap entries that can be stored without reallocating the heap array.
+    #[inline]
     pub fn capacity(&self) -> usize {
         self.entries.capacity()
     }
 
     /// Returns the slot index capacity of the internal position table before reallocation.
+    #[inline]
     pub fn slot_capacity(&self) -> usize {
         self.positions.capacity()
     }
 
     /// Returns `true` if `slot` is currently in the heap.
+    #[inline]
     pub fn contains(&self, slot: usize) -> bool {
         self.positions.get(slot).is_some_and(|&pos| pos != NONE)
     }
 
     /// Returns a reference to the key associated with `slot`, or `None` if `slot` is absent.
+    #[inline]
     pub fn get(&self, slot: usize) -> Option<&K> {
         let pos = *self.positions.get(slot)?;
         if pos == NONE {
@@ -112,6 +118,7 @@ impl<K> IndexedHeap<K> {
     }
 
     /// Returns the smallest `(slot, &key)` pair without removing it, or `None` if empty.
+    #[inline]
     pub fn peek(&self) -> Option<(usize, &K)> {
         self.entries.first().map(|(slot, key)| (*slot, key))
     }
@@ -144,6 +151,7 @@ impl<K: Ord> IndexedHeap<K> {
     ///
     /// Panics if `slot == usize::MAX` (reserved sentinel) or if growing the position table exceeds
     /// allocation limits.
+    #[inline]
     pub fn push(&mut self, slot: usize, key: K) -> Result<(), K> {
         assert!(
             slot != NONE,
@@ -159,6 +167,7 @@ impl<K: Ord> IndexedHeap<K> {
     /// Replaces the key for an already-present `slot`, restoring heap order.
     ///
     /// Returns `Ok(previous_key)` if `slot` was present, or `Err(key)` if `slot` is absent.
+    #[inline]
     pub fn update(&mut self, slot: usize, key: K) -> Result<K, K> {
         let Some(&idx) = self.positions.get(slot) else {
             return Err(key);
@@ -178,6 +187,7 @@ impl<K: Ord> IndexedHeap<K> {
     ///
     /// Panics if `slot == usize::MAX` (reserved sentinel) or if growing the position table exceeds
     /// allocation limits.
+    #[inline]
     pub fn set(&mut self, slot: usize, key: K) -> Option<K> {
         assert!(
             slot != NONE,
@@ -193,6 +203,7 @@ impl<K: Ord> IndexedHeap<K> {
     }
 
     /// Removes and returns the minimum `(slot, key)` pair, or `None` if empty.
+    #[inline]
     pub fn pop(&mut self) -> Option<(usize, K)> {
         if self.entries.is_empty() {
             return None;
@@ -201,6 +212,7 @@ impl<K: Ord> IndexedHeap<K> {
     }
 
     /// Removes `slot` from the heap and returns its key, or `None` if `slot` is absent.
+    #[inline]
     pub fn remove(&mut self, slot: usize) -> Option<K> {
         let idx = *self.positions.get(slot)?;
         if idx == NONE {
@@ -209,6 +221,7 @@ impl<K: Ord> IndexedHeap<K> {
         Some(self.remove_at(idx).1)
     }
 
+    #[inline]
     fn insert_absent(&mut self, slot: usize, key: K) {
         if slot >= self.positions.len() {
             self.positions.resize(slot + 1, NONE);
@@ -219,6 +232,7 @@ impl<K: Ord> IndexedHeap<K> {
         self.sift_up(idx);
     }
 
+    #[inline]
     fn replace_at(&mut self, idx: usize, key: K) -> K {
         let old = replace(&mut self.entries[idx].1, key);
         match self.entries[idx].1.cmp(&old) {
@@ -233,6 +247,7 @@ impl<K: Ord> IndexedHeap<K> {
         old
     }
 
+    #[inline]
     fn remove_at(&mut self, idx: usize) -> (usize, K) {
         let removed = self.entries.swap_remove(idx);
         self.positions[removed.0] = NONE;
@@ -247,6 +262,7 @@ impl<K: Ord> IndexedHeap<K> {
         removed
     }
 
+    #[inline]
     fn sift_up(&mut self, mut idx: usize) -> usize {
         while idx > 0 {
             let parent = (idx - 1) >> 1;
@@ -262,6 +278,7 @@ impl<K: Ord> IndexedHeap<K> {
         idx
     }
 
+    #[inline]
     fn sift_down(&mut self, mut idx: usize) {
         let len = self.entries.len();
         loop {

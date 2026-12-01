@@ -10,6 +10,7 @@ pub(crate) const INCREMENT: u64 = 1 << SHIFT;
 pub(crate) const RESIZING: u64 = INCREMENT >> 1;
 
 /// The high 64 bits of the unsigned 128-bit product, used to map a random seed onto `0..n`.
+#[inline]
 pub fn unsigned_multiply_high(a: u64, b: u64) -> u64 {
     ((u128::from(a) * u128::from(b)) >> 64) as u64
 }
@@ -19,6 +20,7 @@ pub fn unsigned_multiply_high(a: u64, b: u64) -> u64 {
 /// # Panics
 ///
 /// Panics if `chunk_size` is zero.
+#[inline]
 pub fn round_chunk_size(chunk_size: u64) -> u64 {
     assert!(chunk_size > 0, "chunk size must be positive");
     if chunk_size >= MAX_SIZE {
@@ -28,6 +30,7 @@ pub fn round_chunk_size(chunk_size: u64) -> u64 {
 }
 
 /// The mask that wraps a counter onto a ring of `round_chunk_size(chunk_size)` slots, in counter units.
+#[inline]
 pub fn chunk_mask(chunk_size: u64) -> u64 {
     (round_chunk_size(chunk_size) - 1) << SHIFT
 }

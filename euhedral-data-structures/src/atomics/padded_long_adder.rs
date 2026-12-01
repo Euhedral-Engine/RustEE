@@ -104,6 +104,7 @@ impl PaddedLongAdder {
     }
 
     /// A uniformly chosen slot, reached by physical index so it works with or without bounds checks.
+    #[inline]
     fn random_slot(&self) -> &AtomicI64 {
         let slots = &self.array.slots;
         &slots.array[slots.physical_idx_for_raw(thread_random::next_u64() as i64)]
@@ -119,6 +120,7 @@ impl Default for PaddedLongAdder {
 impl Deref for PaddedLongAdder {
     type Target = PaddedAtomicLongArray;
 
+    #[inline]
     fn deref(&self) -> &PaddedAtomicLongArray {
         &self.array
     }

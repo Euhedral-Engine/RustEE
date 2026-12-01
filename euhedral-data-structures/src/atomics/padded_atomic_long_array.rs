@@ -147,6 +147,7 @@ impl PaddedAtomicLongArray {
 
     // ----- CAS -----
 
+    #[inline]
     pub fn get_and_update(&self, idx: usize, mut update: impl FnMut(i64) -> i64) -> i64 {
         let slot = self.slots.slot(idx);
         loop {
@@ -161,6 +162,7 @@ impl PaddedAtomicLongArray {
         }
     }
 
+    #[inline]
     pub fn update_and_get(&self, idx: usize, mut update: impl FnMut(i64) -> i64) -> i64 {
         let slot = self.slots.slot(idx);
         loop {
@@ -175,6 +177,7 @@ impl PaddedAtomicLongArray {
         }
     }
 
+    #[inline]
     pub fn get_and_accumulate(
         &self,
         idx: usize,
@@ -194,6 +197,7 @@ impl PaddedAtomicLongArray {
         }
     }
 
+    #[inline]
     pub fn accumulate_and_get(
         &self,
         idx: usize,
@@ -213,6 +217,7 @@ impl PaddedAtomicLongArray {
         }
     }
 
+    #[inline]
     pub fn compare_and_set(&self, idx: usize, expect: i64, update: i64) -> bool {
         self.slots
             .slot(idx)
@@ -220,6 +225,7 @@ impl PaddedAtomicLongArray {
             .is_ok()
     }
 
+    #[inline]
     pub fn weak_compare_and_set(&self, idx: usize, expect: i64, update: i64) -> bool {
         self.slots
             .slot(idx)
@@ -228,6 +234,7 @@ impl PaddedAtomicLongArray {
     }
 
     /// Returns the witness value: equal to `expect` exactly when the exchange happened.
+    #[inline]
     pub fn compare_and_exchange(&self, idx: usize, expect: i64, update: i64) -> i64 {
         match self.slots.slot(idx).compare_exchange(
             expect,
@@ -240,10 +247,12 @@ impl PaddedAtomicLongArray {
     }
 
     /// Maps a hash or counter onto the physical slot of one of the elements.
+    #[inline]
     pub fn physical_idx_for_raw(&self, raw_idx: i64) -> usize {
         self.slots.physical_idx_for_raw(raw_idx)
     }
 
+    #[inline]
     pub fn length(&self) -> usize {
         self.slots.length()
     }
