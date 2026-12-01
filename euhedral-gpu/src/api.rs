@@ -31,6 +31,8 @@
 //! [`retire_into`](crate::retire_into) does.
 
 use std::any::Any;
+#[cfg(any(feature = "fake", feature = "cuda"))]
+use std::ffi::c_int;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -603,6 +605,24 @@ pub trait Kernel: Clone + Send + Sync + fmt::Debug {
     fn local_bytes_per_thread(&self) -> u64 {
         0
     }
+
+    /// Maximum number of active blocks of `block_threads` threads and `dynamic_shared_bytes` bytes of dynamic shared
+    /// memory that can reside concurrently on one multiprocessor (`cuOccupancyMaxActiveBlocksPerMultiprocessor`).
+    ///
+    /// Returns `Ok(0)` when the block configuration cannot reside on a multiprocessor (for example, oversized
+    /// `block_threads` or `dynamic_shared_bytes` above the kernel's opted-in limit before [`Module::kernel_with`]).
+    /// Refuses `block_threads == 0` or `block_threads > i32::MAX as u32` with `Err(GpuError::Invalid(_))` naming the
+    /// kernel and rejected value.
+    ///
+    /// On CUDA this enters the device context and calls the driver, so callers should query it at setup or planning
+    /// time rather than on the hot submission path.
+    fn occupancy(&self, block_threads: u32, dynamic_shared_bytes: usize) -> Result<u32, GpuError> {
+        let _ = (block_threads, dynamic_shared_bytes);
+        Err(GpuError::Invalid(format!(
+            "{}: occupancy query is not supported by this backend",
+            self.name()
+        )))
+    }
 }
 
 /// Code loaded at run time. Loading is a long call: it blocks (compile, file reads, the driver's load), so it runs in
@@ -670,6 +690,25 @@ pub(crate) fn over_shared_limit(kernel: &str, asked: u32, limit: u32) -> GpuErro
         "{kernel}: a launch asks for {asked} bytes of dynamic shared memory, the kernel allows {limit} \
          (look it up with `Module::kernel_with` to raise the limit)"
     ))
+}
+
+/// Validates `block_threads` at entry to [`Kernel::occupancy`], refusing `0` and values above `i32::MAX`.
+#[cfg(any(feature = "fake", feature = "cuda"))]
+pub(crate) fn validate_occupancy_block_threads(
+    kernel: &str,
+    block_threads: u32,
+) -> Result<c_int, GpuError> {
+    if block_threads == 0 {
+        return Err(GpuError::Invalid(format!(
+            "{kernel}: block_threads must be positive, got {block_threads}"
+        )));
+    }
+    c_int::try_from(block_threads).map_err(|_| {
+        GpuError::Invalid(format!(
+            "{kernel}: block_threads {block_threads} exceeds maximum {}",
+            c_int::MAX
+        ))
+    })
 }
 
 /// A recurring sequence of submissions over a fixed set of streams, run as a recording, a probe or an update.
