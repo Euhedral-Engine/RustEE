@@ -419,22 +419,25 @@ pub trait Stage<Q, L: DeviceQueue + ?Sized = dyn DeviceQueue>: Send + Sync {
 
     /// The quantum ended without this stage submitting: it never ran (the quantum was killed, or a predecessor failed),
     /// or it ran and failed (Java `StageFrame.abandoned(home)`). Called once, at the quantum's boundary, in stage order,
-    /// after the quantum's other lanes joined the `home` lane (when the lanes have control: a query-only lane cannot
-    /// join, and the hook then runs without the join, and a hook given a query-only lane has nothing to enqueue on it) and
-    /// before the retirement is armed on it (the retirement of a quantum with an unsubmitted stage that names a lane and
-    /// returns `true` from [`abandoned_may_enqueue`](Self::abandoned_may_enqueue) is armed on `home`; a stage that names
-    /// no lane or opts out by returning `false` does host work only, and `home` does not cover it). If that retirement
-    /// cannot be armed on a home lane that has control, the quantum
+    /// after the quantum's other lanes joined the retire lane (the `home` lane when an unsubmitted stage may enqueue on
+    /// it; when the lanes have control: a query-only lane cannot join, and the hook then runs without the join, and a
+    /// hook given a query-only lane has nothing to enqueue on it) and before the retirement is armed on it (the
+    /// retirement of a quantum with an unsubmitted stage that names a lane and returns `true` from
+    /// [`abandoned_may_enqueue`](Self::abandoned_may_enqueue) is armed on `home`; a stage that names no lane or opts
+    /// out by returning `false` does host work only, and `home` does not cover it). If that retirement cannot be armed
+    /// on a home lane that has control, the quantum
     /// is noted as `DeviceFailed` (a quantum whose hook ran already has an earlier cause, which stands: the first cause
     /// wins), because what the hooks submitted is not covered, and the quantum still retires. So what the hook submits
     /// to `home` is ordered after the quantum's device work and covered by its retirement: a stage that enqueued part of
     /// its work and then failed releases its buffers here, behind work that may still read them.
     ///
-    /// The retirement covers the hooks of stages that name a lane ([`StageSpec::lanes`]) and return `true` from
-    /// [`abandoned_may_enqueue`](Self::abandoned_may_enqueue) (the default). The hook of a stage that names none, or
-    /// opts out by returning `false`, is host work: it still runs at the same place with the same arguments, and when no
-    /// unsubmitted stage may enqueue on `home`, a quantum that touched no lane concludes without arming a retirement
-    /// (and one that touched other lanes retires on a lane it used instead of joining `home`).
+    /// The `home` argument structurally enforces this contract: stages that name a lane ([`StageSpec::lanes`]) and
+    /// return `true` from [`abandoned_may_enqueue`](Self::abandoned_may_enqueue) (the default) receive `Some(home)`,
+    /// covered by a home-lane retirement. Stages that name no lane or opt out by returning `false` receive `None`,
+    /// preventing an uncovered hook from enqueuing device work on `home`: the hook still runs at the same place for
+    /// host-only cleanup, and when no unsubmitted stage may enqueue on `home`, a quantum that touched no lane concludes
+    /// without arming a retirement (and one that touched other lanes retires on a lane it used instead of joining
+    /// `home`).
     ///
     /// # Ordering with external edges
     ///
@@ -473,22 +476,23 @@ pub trait Stage<Q, L: DeviceQueue + ?Sized = dyn DeviceQueue>: Send + Sync {
     ///   `1 -> 0` transition (once `hold_killed_work` has no unreached device markers left to hold). Every write before
     ///   an upstream stage submits or finishes its own `abandoned` hooks therefore happens-before `abandoned` on the
     ///   target quantum.
-    fn abandoned(&self, quantum: &Q, home: &L) {
+    fn abandoned(&self, quantum: &Q, home: Option<&L>) {
         let _ = (quantum, home);
     }
 
     /// Whether [`abandoned`](Self::abandoned) may enqueue device work on `home`.
     ///
-    /// Defaults to `true` so a stage that names a lane ([`StageSpec::lanes`]) keeps a home-lane
-    /// retirement covering its `abandoned` hook unless it opts out. Returning `false` declares
-    /// that `abandoned` enqueues nothing on `home` (host-only cleanup or the default no-op):
-    /// the hook still runs, and when no unsubmitted stage may enqueue on `home`, the graph does
-    /// not force a home-lane retirement (a quantum that touched no lane concludes without arming
-    /// a retirement; one that touched other lanes retires on a lane it used instead of joining
-    /// `home`).
+    /// Defaults to `true` so a stage that names a lane ([`StageSpec::lanes`]) receives `Some(home)`
+    /// in [`abandoned`](Self::abandoned) and keeps a home-lane retirement covering it unless it
+    /// opts out. Returning `false` declares that `abandoned` enqueues nothing on `home` (host-only
+    /// cleanup or the default no-op): `abandoned` still runs but receives `None` for `home`
+    /// (structurally preventing uncovered device enqueues), and when no unsubmitted stage may
+    /// enqueue on `home`, the graph does not force a home-lane retirement (a quantum that touched
+    /// no lane concludes without arming a retirement; one that touched other lanes retires on a
+    /// lane it used instead of joining `home`).
     ///
     /// Read once when the [`StageGraph`] is built. Ignored when [`StageSpec::lanes`] is empty (a
-    /// host-only stage already enqueues nothing on any lane).
+    /// host-only stage always receives `None` and enqueues nothing on any lane).
     fn abandoned_may_enqueue(&self) -> bool {
         true
     }
@@ -3066,9 +3070,10 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
     }
 
     /// Java `abandonUnsubmitted(home)`: every stage that never submitted (it never ran, or ran and failed) gets its hook,
-    /// in stage order, once, with the home lane. A hook that panics fails the quantum and the others still run. Returns
-    /// whether any unsubmitted stage's `abandoned` hook may have enqueued device work on the home lane (the stage names a
-    /// lane and did not opt out via [`Stage::abandoned_may_enqueue`]).
+    /// in stage order, once, receiving `Some(home)` when the stage names a lane and did not opt out via
+    /// [`Stage::abandoned_may_enqueue`], and `None` otherwise (structurally preventing uncovered device enqueues). A hook
+    /// that panics fails the quantum and the others still run. Returns whether any unsubmitted stage's `abandoned` hook
+    /// may have enqueued device work on the home lane.
     fn abandon_unsubmitted(&self) -> bool {
         let home = self.core.runtime.lanes.lane(self.home_lane);
         let mut any = false;
@@ -3080,9 +3085,11 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
                     if state.submitted.get() {
                         continue;
                     }
-                    any |= self.core.abandoned_may_enqueue[index];
+                    let may_enqueue = self.core.abandoned_may_enqueue[index];
+                    any |= may_enqueue;
+                    let hook_home = may_enqueue.then_some(&**home);
                     let hook = catch_unwind(AssertUnwindSafe(|| {
-                        self.core.stages[index].abandoned(quantum, &**home);
+                        self.core.stages[index].abandoned(quantum, hook_home);
                     }));
                     if hook.is_err() {
                         self.note(QuantumOutcome::Failed {
@@ -4234,7 +4241,7 @@ mod tests {
             }
         }
 
-        fn abandoned(&self, q: &u64, _home: &dyn DeviceQueue) {
+        fn abandoned(&self, q: &u64, _home: Option<&dyn DeviceQueue>) {
             lock(&self.1.log).push(Event::Abandoned {
                 q: *q,
                 stage: self.0,
@@ -8852,7 +8859,7 @@ mod tests {
             true
         }
 
-        fn abandoned(&self, q: &u64, _home: &dyn DeviceQueue) {
+        fn abandoned(&self, q: &u64, _home: Option<&dyn DeviceQueue>) {
             lock(&self.log).push(Event::Abandoned {
                 q: *q,
                 stage: self.id,
@@ -9958,7 +9965,7 @@ mod tests {
             fn run(&self, _: &u64, _: &StageCx<'_>) -> Result<Submitted, StageError> {
                 Ok(Submitted::done())
             }
-            fn abandoned(&self, _: &u64, _: &dyn DeviceQueue) {
+            fn abandoned(&self, _: &u64, _: Option<&dyn DeviceQueue>) {
                 self.0.store(true, Ordering::Release);
                 panic!("abandoned panic at 65536");
             }
@@ -10107,7 +10114,7 @@ mod tests {
             }
         }
 
-        fn abandoned(&self, q: &u64, _home: &dyn DeviceQueue) {
+        fn abandoned(&self, q: &u64, _home: Option<&dyn DeviceQueue>) {
             lock(&self.probe.log).push(Event::Abandoned {
                 q: *q,
                 stage: self.id,
@@ -10154,7 +10161,7 @@ mod tests {
             }
         }
 
-        fn abandoned(&self, q: &u64, _home: &dyn DeviceQueue) {
+        fn abandoned(&self, q: &u64, _home: Option<&dyn DeviceQueue>) {
             lock(&self.probe.log).push(Event::Abandoned {
                 q: *q,
                 stage: self.id,
@@ -11173,13 +11180,17 @@ mod tests {
         );
     }
 
+    type AbandonedHomes = Arc<Mutex<Vec<(u64, Option<QueueId>)>>>;
+
     /// Test stage with configurable `abandoned_may_enqueue`, optional panic inside `abandoned`,
-    /// and a counter recording how many times `abandoned_may_enqueue` is queried.
+    /// a counter recording how many times `abandoned_may_enqueue` is queried, and the `Option<QueueId>`
+    /// passed to each `abandoned` call.
     struct OptOutStage {
         inner: Named,
         may_enqueue: bool,
         panic_on_abandoned: bool,
         queries: Arc<AtomicUsize>,
+        homes: AbandonedHomes,
     }
 
     impl Stage<u64> for OptOutStage {
@@ -11191,7 +11202,8 @@ mod tests {
             self.inner.pass_gate(q, gate)
         }
 
-        fn abandoned(&self, q: &u64, home: &(dyn DeviceQueue + 'static)) {
+        fn abandoned(&self, q: &u64, home: Option<&(dyn DeviceQueue + 'static)>) {
+            lock(&self.homes).push((*q, home.map(DeviceQueue::id)));
             self.inner.abandoned(q, home);
             if self.panic_on_abandoned {
                 panic!("abandoned hook panicked");
@@ -11208,14 +11220,41 @@ mod tests {
         }
     }
 
+    /// Test stage that inherits the default `abandoned_may_enqueue` (`true`) and records the
+    /// `Option<QueueId>` passed to `abandoned`.
+    struct DefaultTrackStage {
+        inner: Named,
+        homes: AbandonedHomes,
+    }
+
+    impl Stage<u64> for DefaultTrackStage {
+        fn run(&self, q: &u64, cx: &StageCx<'_>) -> Result<Submitted, StageError> {
+            self.inner.run(q, cx)
+        }
+
+        fn pass_gate(&self, q: &u64, gate: GateRef<'_>) -> bool {
+            self.inner.pass_gate(q, gate)
+        }
+
+        fn abandoned(&self, q: &u64, home: Option<&(dyn DeviceQueue + 'static)>) {
+            lock(&self.homes).push((*q, home.map(DeviceQueue::id)));
+            self.inner.abandoned(q, home);
+        }
+
+        fn retired(&self, q: &u64, committed: bool) {
+            self.inner.retired(q, committed);
+        }
+    }
+
     fn optout_stage(
         h: &Harness,
         id: usize,
         act: Act,
         may_enqueue: bool,
         panic_on_abandoned: bool,
-    ) -> (Arc<dyn Stage<u64>>, Arc<AtomicUsize>) {
+    ) -> (Arc<dyn Stage<u64>>, Arc<AtomicUsize>, AbandonedHomes) {
         let queries = Arc::new(AtomicUsize::new(0));
+        let homes: AbandonedHomes = Arc::default();
         let stage = Arc::new(OptOutStage {
             inner: Named(
                 id,
@@ -11229,8 +11268,31 @@ mod tests {
             may_enqueue,
             panic_on_abandoned,
             queries: queries.clone(),
+            homes: homes.clone(),
         }) as Arc<dyn Stage<u64>>;
-        (stage, queries)
+        (stage, queries, homes)
+    }
+
+    fn default_track_stage(
+        h: &Harness,
+        id: usize,
+        act: Act,
+        gate: GateAct,
+    ) -> (Arc<dyn Stage<u64>>, AbandonedHomes) {
+        let homes: AbandonedHomes = Arc::default();
+        let stage = Arc::new(DefaultTrackStage {
+            inner: Named(
+                id,
+                Probe {
+                    act,
+                    gate,
+                    log: h.log.clone(),
+                    hands: h.hands.clone(),
+                },
+            ),
+            homes: homes.clone(),
+        }) as Arc<dyn Stage<u64>>;
+        (stage, homes)
     }
 
     fn custom_graph(
@@ -11260,8 +11322,8 @@ mod tests {
     #[test]
     fn abandoned_optout_killed_quantum_skips_home_retirement_and_still_runs_hooks() {
         let h = Harness::controlled(1, usize::from);
-        let (s0, q0) = optout_stage(&h, 0, Act::Submit, false, false);
-        let (s1, q1) = optout_stage(&h, 1, Act::Submit, false, false);
+        let (s0, q0, homes0) = optout_stage(&h, 0, Act::Submit, false, false);
+        let (s1, q1, homes1) = optout_stage(&h, 1, Act::Submit, false, false);
         let graph = custom_graph(
             &h,
             &[&[0], &[0]],
@@ -11274,12 +11336,15 @@ mod tests {
             "abandoned_may_enqueue must be queried once per lane-naming stage at graph build"
         );
 
-        // Killed before any stage submits (`used == 0`): hooks run, no retirement is armed on home.
+        // Killed before any stage submits (`used == 0`): hooks run with `None`, no retirement is
+        // armed on home.
         let _ = graph
             .start(1, Arc::new(AtomicBool::new(true)), Vec::new())
             .unwrap();
         h.pump();
         assert_eq!(h.abandoned(1), [0, 1]);
+        assert_eq!(*lock(&homes0), [(1, None)]);
+        assert_eq!(*lock(&homes1), [(1, None)]);
         assert_eq!(h.hands[0].armed(), 0);
         assert!(lock(&h.hands[0].awaits).is_empty());
         assert_eq!(h.retired(1), [QuantumOutcome::Killed]);
@@ -11292,6 +11357,8 @@ mod tests {
             .unwrap();
         h.pump();
         assert_eq!(h.abandoned(2), [0, 1]);
+        assert_eq!(*lock(&homes0), [(1, None), (2, None)]);
+        assert_eq!(*lock(&homes1), [(1, None), (2, None)]);
         assert_eq!(h.hands[0].armed(), 0);
         assert!(h.retired(2).is_empty());
         assert_eq!(graph.live(), 1);
@@ -11311,9 +11378,13 @@ mod tests {
     #[test]
     fn abandoned_default_killed_quantum_still_arms_home_retirement() {
         let h = Harness::controlled(1, usize::from);
-        // `Named` does not override `abandoned_may_enqueue`, so it keeps the default `true`.
-        let graph = h.graph(
-            &[(None, &[0], Act::Submit), (None, &[0], Act::Submit)],
+        // `DefaultTrackStage` does not override `abandoned_may_enqueue`, so it keeps default `true`.
+        let (s0, homes0) = default_track_stage(&h, 0, Act::Submit, GateAct::Pass);
+        let (s1, homes1) = default_track_stage(&h, 1, Act::Submit, GateAct::Pass);
+        let graph = custom_graph(
+            &h,
+            &[&[0], &[0]],
+            vec![s0, s1],
             &[(0, 1, EdgeKind::Submission)],
         );
         let _ = graph
@@ -11321,6 +11392,8 @@ mod tests {
             .unwrap();
         h.pump();
         assert_eq!(h.abandoned(1), [0, 1]);
+        assert_eq!(*lock(&homes0), [(1, Some(h.hands[0].id))]);
+        assert_eq!(*lock(&homes1), [(1, Some(h.hands[0].id))]);
         assert_eq!(h.hands[0].armed(), 1);
         assert!(h.retired(1).is_empty());
 
@@ -11333,16 +11406,8 @@ mod tests {
     #[test]
     fn abandoned_mixed_optout_and_default_unsubmitted_still_arms_home_retirement() {
         let h = Harness::controlled(1, usize::from);
-        let (s0, _) = optout_stage(&h, 0, Act::Submit, false, false);
-        let s1 = Arc::new(Named(
-            1,
-            Probe {
-                act: Act::Submit,
-                gate: GateAct::Pass,
-                log: h.log.clone(),
-                hands: h.hands.clone(),
-            },
-        )) as Arc<dyn Stage<u64>>;
+        let (s0, _, homes0) = optout_stage(&h, 0, Act::Submit, false, false);
+        let (s1, homes1) = default_track_stage(&h, 1, Act::Submit, GateAct::Pass);
         let graph = custom_graph(
             &h,
             &[&[0], &[0]],
@@ -11354,6 +11419,16 @@ mod tests {
             .unwrap();
         h.pump();
         assert_eq!(h.abandoned(1), [0, 1]);
+        assert_eq!(
+            *lock(&homes0),
+            [(1, None)],
+            "opted-out stage 0 must receive None even when another stage keeps home retirement"
+        );
+        assert_eq!(
+            *lock(&homes1),
+            [(1, Some(h.hands[0].id))],
+            "default stage 1 must receive Some(home)"
+        );
         assert_eq!(
             h.hands[0].armed(),
             1,
@@ -11371,18 +11446,10 @@ mod tests {
     fn abandoned_mixed_optout_unsubmitted_retires_on_used_lane_without_touching_home() {
         // Case A: Stage 0 (default `true`) submits on lane 1; Stage 1 (names lanes 0 and 1, opts
         // out with `false`) fails without submitting. Home is lane 0; retirement must land on lane
-        // 1 without joining or arming lane 0.
+        // 1 without joining or arming lane 0, and Stage 1 receives `None`.
         let h = Harness::controlled(2, usize::from);
-        let s0 = Arc::new(Named(
-            0,
-            Probe {
-                act: Act::Submit,
-                gate: GateAct::Pass,
-                log: h.log.clone(),
-                hands: h.hands.clone(),
-            },
-        )) as Arc<dyn Stage<u64>>;
-        let (s1, _) = optout_stage(&h, 1, Act::Fail, false, false);
+        let (s0, homes0) = default_track_stage(&h, 0, Act::Submit, GateAct::Pass);
+        let (s1, _, homes1) = optout_stage(&h, 1, Act::Fail, false, false);
         let graph = custom_graph(
             &h,
             &[&[1], &[0, 1]],
@@ -11392,6 +11459,8 @@ mod tests {
         let _ = graph.start(1, alive(), Vec::new()).unwrap();
         h.pump();
         assert_eq!(h.abandoned(1), [1]);
+        assert!(lock(&homes0).is_empty());
+        assert_eq!(*lock(&homes1), [(1, None)]);
         assert_eq!(h.hands[0].armed(), 0, "home lane 0 must not be armed");
         assert!(
             lock(&h.hands[0].awaits).is_empty(),
@@ -11424,16 +11493,8 @@ mod tests {
         // is killed before Stage 1 runs. Home is lane 0; retirement must land on lane 1 alone.
         let h2 = Harness::controlled(2, usize::from);
         let token = Token::default();
-        let s0 = Arc::new(Named(
-            0,
-            Probe {
-                act: Act::Host(token.clone()),
-                gate: GateAct::Pass,
-                log: h2.log.clone(),
-                hands: h2.hands.clone(),
-            },
-        )) as Arc<dyn Stage<u64>>;
-        let (s1, _) = optout_stage(&h2, 1, Act::Submit, false, false);
+        let (s0, homes0) = default_track_stage(&h2, 0, Act::Host(token.clone()), GateAct::Pass);
+        let (s1, _, homes1) = optout_stage(&h2, 1, Act::Submit, false, false);
         let graph2 = custom_graph(
             &h2,
             &[&[1], &[0, 1]],
@@ -11452,6 +11513,8 @@ mod tests {
         h2.pump();
         h2.pump();
         assert_eq!(h2.abandoned(1), [1]);
+        assert!(lock(&homes0).is_empty());
+        assert_eq!(*lock(&homes1), [(1, None)]);
         assert_eq!(h2.hands[0].armed(), 0, "home lane 0 must not be armed");
         assert!(
             lock(&h2.hands[0].awaits).is_empty(),
@@ -11471,11 +11534,87 @@ mod tests {
     }
 
     #[test]
+    fn abandoned_optout_quiesce_pinned_then_covered_on_other_lane_retires_there_without_home() {
+        // Quantum 1 (home lane 0) has a lane-naming opt-out stage and is killed so it quiesces
+        // with `used == 0` while pinned by Quantum 2's external edge. Quantum 2 then submits on
+        // lane 1, covering Quantum 1 on lane 1 (`L != home`) and releasing the last pin. Quantum 1
+        // must receive `None` in `abandoned` and retire on lane 1 without touching home lane 0.
+        let h = Harness::controlled(2, usize::from);
+        let (q1_stage, _, q1_homes) = optout_stage(&h, 0, Act::Submit, false, false);
+        let g1 = custom_graph(&h, &[&[0, 1]], vec![q1_stage], &[]);
+
+        let held_gates: Arc<Mutex<Vec<Gate>>> = Arc::default();
+        let (q2_stage, _) =
+            default_track_stage(&h, 0, Act::Submit, GateAct::Hold(held_gates.clone()));
+        let g2 = custom_graph(&h, &[&[1]], vec![q2_stage], &[]);
+
+        let q1 = g1
+            .start(1, Arc::new(AtomicBool::new(true)), Vec::new())
+            .unwrap();
+        let q2 = g2
+            .start(
+                2,
+                alive(),
+                [ExternalEdge {
+                    from: q1.clone(),
+                    from_stage: StageId(0),
+                    to_stage: StageId(0),
+                    kind: EdgeKind::Submission,
+                }],
+            )
+            .unwrap();
+        // Drop local handle so Quantum 2's external edge slot is the sole pin on Quantum 1.
+        drop(q1);
+
+        // Pump: Quantum 1 quiesces with `used == 0`, abandons with `None`, sweeps waiters, and
+        // Quantum 2's stage holds at its gate (keeping Quantum 1 pinned).
+        h.pump();
+        assert_eq!(h.abandoned(1), [0]);
+        assert_eq!(*lock(&q1_homes), [(1, None)]);
+        assert_eq!(h.hands[0].armed(), 0);
+        assert_eq!(h.hands[1].armed(), 0);
+        assert!(h.retired(1).is_empty(), "quantum 1 is still pinned");
+        assert_eq!(lock(&held_gates).len(), 1);
+
+        // Release Quantum 2's gate: Quantum 2 submits on lane 1, covers Quantum 1 on lane 1, and
+        // drops the last pin on Quantum 1 (while `q2` still pins Quantum 2).
+        lock(&held_gates).pop().unwrap().release();
+        h.pump();
+        assert_eq!(h.hands[0].armed(), 0, "home lane 0 must not be armed");
+        assert!(
+            lock(&h.hands[0].awaits).is_empty(),
+            "home lane 0 must not join lane 1"
+        );
+        assert_eq!(
+            h.hands[1].armed(),
+            1,
+            "quantum 1 must retire on covered lane 1"
+        );
+        assert!(lock(&h.hands[1].awaits).is_empty());
+        assert!(h.retired(1).is_empty());
+
+        // Finishing lane 1 alone retires Quantum 1; home lane 0 stays untouched.
+        h.hands[1].finish();
+        h.pump();
+        assert_eq!(h.retired(1), [QuantumOutcome::Killed]);
+        assert_eq!(g1.live(), 0);
+
+        // Clean up Quantum 2.
+        drop(q2);
+        h.pump();
+        h.hands[1].finish();
+        h.pump();
+        assert_eq!(h.retired(2), [QuantumOutcome::Completed]);
+        assert_eq!(g2.live(), 0);
+        assert_eq!(h.hands[0].armed(), 0);
+    }
+
+    #[test]
     fn abandoned_optout_hook_panic_is_contained_runs_remaining_hooks_and_skips_home_retirement() {
         let h = Harness::controlled(1, usize::from);
-        let (s0, _) = optout_stage(&h, 0, Act::Fail, false, false);
-        let (s1, _) = optout_stage(&h, 1, Act::Submit, false, true);
-        let (s2, _) = optout_stage(&h, 2, Act::Submit, false, false);
+        let (s0, _, homes0) = optout_stage(&h, 0, Act::Fail, false, false);
+        let (s1, _, homes1) = optout_stage(&h, 1, Act::Submit, false, true);
+        let (s2, _, homes2) = optout_stage(&h, 2, Act::Submit, false, false);
         let graph = custom_graph(
             &h,
             &[&[0], &[0], &[0]],
@@ -11484,10 +11623,14 @@ mod tests {
         );
 
         // Failing root (`used == 0`): stage 1's `abandoned` panics, panic is caught, stage 2 still
-        // gets `abandoned`, no home-lane retirement is armed, and the quantum concludes as Failed.
+        // gets `abandoned`, all receive `None`, no home-lane retirement is armed, and the quantum
+        // concludes as Failed.
         let _ = graph.start(1, alive(), Vec::new()).unwrap();
         h.pump();
         assert_eq!(h.abandoned(1), [0, 1, 2]);
+        assert_eq!(*lock(&homes0), [(1, None)]);
+        assert_eq!(*lock(&homes1), [(1, None)]);
+        assert_eq!(*lock(&homes2), [(1, None)]);
         assert_eq!(h.hands[0].armed(), 0);
         assert!(
             matches!(&h.retired(1)[..], [QuantumOutcome::Failed { .. }]),
@@ -11497,13 +11640,16 @@ mod tests {
         assert_eq!(graph.live(), 0);
 
         // Killed quantum (`used == 0`): stage 1's `abandoned` panics, panic is caught, stage 2
-        // still gets `abandoned`, no home-lane retirement is armed, and the first cause (`Killed`)
-        // stands.
+        // still gets `abandoned`, all receive `None`, no home-lane retirement is armed, and the
+        // first cause (`Killed`) stands.
         let _ = graph
             .start(2, Arc::new(AtomicBool::new(true)), Vec::new())
             .unwrap();
         h.pump();
         assert_eq!(h.abandoned(2), [0, 1, 2]);
+        assert_eq!(*lock(&homes0), [(1, None), (2, None)]);
+        assert_eq!(*lock(&homes1), [(1, None), (2, None)]);
+        assert_eq!(*lock(&homes2), [(1, None), (2, None)]);
         assert_eq!(h.hands[0].armed(), 0);
         assert_eq!(h.retired(2), [QuantumOutcome::Killed]);
         assert_eq!(graph.live(), 0);
@@ -11512,16 +11658,8 @@ mod tests {
     #[test]
     fn abandoned_host_only_stage_still_arms_no_retirement_even_with_default_true() {
         let h = Harness::controlled(1, usize::from);
-        let (s0, q0) = optout_stage(&h, 0, Act::Cpu, true, false);
-        let s1 = Arc::new(Named(
-            1,
-            Probe {
-                act: Act::Cpu,
-                gate: GateAct::Pass,
-                log: h.log.clone(),
-                hands: h.hands.clone(),
-            },
-        )) as Arc<dyn Stage<u64>>;
+        let (s0, q0, homes0) = optout_stage(&h, 0, Act::Cpu, true, false);
+        let (s1, homes1) = default_track_stage(&h, 1, Act::Cpu, GateAct::Pass);
         let graph = custom_graph(
             &h,
             &[&[], &[]],
@@ -11539,6 +11677,16 @@ mod tests {
             .unwrap();
         h.pump();
         assert_eq!(h.abandoned(1), [0, 1]);
+        assert_eq!(
+            *lock(&homes0),
+            [(1, None)],
+            "host-only stage must receive None even when abandoned_may_enqueue returns true"
+        );
+        assert_eq!(
+            *lock(&homes1),
+            [(1, None)],
+            "host-only default stage must receive None"
+        );
         assert_eq!(h.hands[0].armed(), 0);
         assert_eq!(h.retired(1), [QuantumOutcome::Killed]);
         assert_eq!(graph.live(), 0);

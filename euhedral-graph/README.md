@@ -305,11 +305,12 @@ the host (`GateRef::hold` consumes the reference: a stage takes one gate). A wai
 and the state it needs is not ready) holds the stage from `run`: it takes the gate with `cx.hold()` and answers
 `StageError::Held`; the release runs it again exactly once, with no retry and no allocation (the contract is on `Stage::run`:
 who may release, a release before `run` returns, a kill, `Gate::fail` and a dropped gate). A stage that never submitted is abandoned
-(`Stage::abandoned(quantum, home)`) at quiesce, after the quantum's lanes joined the home lane (when an unsubmitted stage
-names a lane and returns `true` from `Stage::abandoned_may_enqueue`, the default) and before later quanta are released
-and the retirement is armed on home, so what such a hook submits to home is covered by the retirement; a stage that
-names no lane, or that opts out by returning `false` from `Stage::abandoned_may_enqueue`, does host work only, and its
-hook's `home` is not covered (the hook still runs). None
+(`Stage::abandoned(quantum, home: Option<&L>)`) at quiesce, after the quantum's lanes joined the retire lane (the home
+lane when an unsubmitted stage names a lane and returns `true` from `Stage::abandoned_may_enqueue`, the default) and
+before later quanta are released and the retirement is armed, so what such a hook submits to `Some(home)` is covered by
+the home-lane retirement; a stage that names no lane, or that opts out by returning `false` from
+`Stage::abandoned_may_enqueue`, receives `None` (structurally preventing uncovered device enqueues) and runs host-only
+cleanup. None
 of a quantum's `Stage::abandoned` hooks run while any `ExternalEdge` targeting that quantum is still outstanding -- even
 if the quantum is already killed or an earlier stage failed (see `Stage::abandoned` and `ExternalEdge` for the contract
 and its derivation from `euhedral-core` and `euhedral-data-structures` guarantees). A stage that finds its resources busy answers `StageError::Retry` and
