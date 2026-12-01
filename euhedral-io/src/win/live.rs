@@ -20,8 +20,8 @@ use super::real::RealSys;
 use super::sys::Sys;
 use crate::Continuation;
 use crate::{
-    AsyncIo, AsyncIoOptions, Create, IoBackend, IoBuf, IoDone, IoDoneOwned, IoThen, OpenSpec,
-    OwnedFile, OwnedSock,
+    AsyncIo, AsyncIoOptions, Create, DirEntry, DirEntryKind, IoBackend, IoBuf, IoDone, IoDoneOwned,
+    IoThen, OpenSpec, OwnedFile, OwnedSock,
 };
 
 const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
@@ -1041,4 +1041,127 @@ fn rename_durable_moves_replaces_propagates_errors_and_refuses_bad_inputs() {
         drop(refused);
         assert!(!called.load(Ordering::Acquire));
     }
+}
+
+#[test]
+fn create_dir_and_create_dir_all_work_and_report_errors() {
+    both(|io| {
+        let root = scratch("dir-ops-create");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let single = root.join("single");
+        io.create_dir(&single, unit_then(1)).unwrap();
+        one(io).raw.unwrap().unwrap();
+        assert!(single.is_dir());
+
+        io.create_dir(&single, unit_then(2)).unwrap();
+        assert_eq!(
+            one(io).raw.unwrap().unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+
+        let missing_parent = root.join("missing").join("child");
+        io.create_dir(&missing_parent, unit_then(3)).unwrap();
+        assert_eq!(
+            one(io).raw.unwrap().unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+
+        let nested = root.join("a").join("b").join("c");
+        io.create_dir_all(&nested, unit_then(4)).unwrap();
+        one(io).raw.unwrap().unwrap();
+        assert!(nested.is_dir());
+
+        // Idempotent on existing directory.
+        io.create_dir_all(&nested, unit_then(5)).unwrap();
+        one(io).raw.unwrap().unwrap();
+
+        // Fails on file target and intermediate file.
+        let file = root.join("file.bin");
+        std::fs::write(&file, b"data").unwrap();
+        io.create_dir_all(&file, unit_then(6)).unwrap();
+        assert!(one(io).raw.unwrap().is_err());
+
+        io.create_dir_all(&file.join("sub"), unit_then(7)).unwrap();
+        assert!(one(io).raw.unwrap().is_err());
+
+        // Empty path fails with NotFound.
+        io.create_dir_all(std::path::Path::new(""), unit_then(8))
+            .unwrap();
+        assert_eq!(
+            one(io).raw.unwrap().unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    });
+}
+
+#[test]
+fn list_enumerates_empty_and_mixed_directories_and_reports_errors() {
+    use std::collections::HashMap;
+    use std::ffi::OsString;
+
+    both(|io| {
+        let root = scratch("dir-ops-list");
+        let _ = std::fs::remove_dir_all(&root);
+        let empty = root.join("empty");
+        let mixed = root.join("mixed");
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::create_dir_all(mixed.join("subdir")).unwrap();
+        std::fs::write(mixed.join("alpha.txt"), b"abc").unwrap();
+
+        let run_list = |path: &std::path::Path| -> std::io::Result<Vec<DirEntry>> {
+            let slot: Arc<Mutex<Option<std::io::Result<Vec<DirEntry>>>>> = Arc::default();
+            let store = slot.clone();
+            io.list(
+                path,
+                Box::new(move |res| {
+                    *store.lock().unwrap() = Some(res);
+                    FrameBox::new(
+                        FrameHeader::new(1),
+                        Done {
+                            done: None,
+                            raw: Some(Ok(())),
+                        },
+                    )
+                }),
+            )
+            .unwrap();
+            let _ = one(io);
+            slot.lock().unwrap().take().unwrap()
+        };
+
+        assert!(run_list(&empty).unwrap().is_empty());
+
+        let by_name: HashMap<OsString, DirEntryKind> = run_list(&mixed)
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.name, e.kind))
+            .collect();
+        assert_eq!(by_name.len(), 2);
+        assert!(!by_name.contains_key(&OsString::from(".")));
+        assert!(!by_name.contains_key(&OsString::from("..")));
+        assert_eq!(
+            by_name.get(&OsString::from("alpha.txt")),
+            Some(&DirEntryKind::File)
+        );
+        assert_eq!(
+            by_name.get(&OsString::from("subdir")),
+            Some(&DirEntryKind::Dir)
+        );
+
+        assert_eq!(
+            run_list(&root.join("no-such-dir")).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert!(run_list(&mixed.join("alpha.txt")).is_err());
+        assert_eq!(
+            run_list(std::path::Path::new("")).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    });
 }

@@ -24,12 +24,12 @@ use std::time::{Duration, Instant};
 
 use euhedral_core::frames::{Frame, FrameBox, FrameHeader};
 use euhedral_core::generics::LatticeSource;
+#[cfg(target_os = "linux")]
+use euhedral_io::MAX_PIECE;
 use euhedral_io::{
     AsyncIo, AsyncIoOptions, Create, IoBackend, IoDoneOwned, IoMemory, OpenSpec, OwnedFile,
     RawFile, ReadOptions,
 };
-#[cfg(target_os = "linux")]
-use euhedral_io::MAX_PIECE;
 
 /// The default piece (`DEFAULT_PIECE`): a read of more is cut.
 const PIECE: usize = 256 * 1024;
@@ -522,7 +522,6 @@ fn backend_is_queryable_portably() {
     assert!(!backend.to_string().is_empty());
 }
 
-<<<<<<< HEAD
 /// Opens a scratch file with `spec` through `io`, returning its scratch guard, path, and handle.
 fn open_file_with(
     io: &AsyncIo,

@@ -19,7 +19,7 @@ from there. Like the rest of the control plane it owns no thread and nothing in 
 | Item | What it is |
 |---|---|
 | [`AsyncIo`](src/lib.rs) | A `LatticeSource` of continuations behind file and socket operations, with `AsyncIoOptions` and `IoBackend`. |
-| `IoBuf`, `IoDone`, `IoThen`, `IoMemory`, `IoDoneOwned`, `Refused`, `OpenSpec` (`Create`) | The buffer, the result, the continuation, the refusal error (handing the continuation and buffer back), and the owned-memory contract of an operation. |
+| `IoBuf`, `IoDone`, `IoThen`, `IoMemory`, `IoDoneOwned`, `Refused`, `OpenSpec` (`Create`), `DirEntry`, `DirEntryKind` | The buffer, the result, the continuation, the refusal error (handing the continuation and buffer back), the owned-memory contract, and directory entry types. |
 | `RawFile`, `RawSock`, `OwnedFile`, `OwnedSock` | The handle aliases of the platform. |
 | `Continuation` | What turns a completed operation's result into the next frame. |
 | [`uring`](src/uring.rs) | The io_uring engine, on Linux and Android. |
@@ -32,9 +32,9 @@ channels, `Condvar`, blocking `std::fs` or `std::net` calls.
 
 ## `AsyncIo`
 
-`AsyncIo` does file and socket I/O that holds no worker: `read`, `read_into`, `write`, `write_from`, `send`, `recv`, `accept`,
+`AsyncIo` does file, directory and socket I/O that holds no worker: `read`, `read_into`, `write`, `write_from`, `send`, `recv`, `accept`,
 `open_path` (and `open_file` with raw flags on Linux), `rename`, `rename_durable`, `file_len`, `sync_data`, `sync_all`,
-`truncate`, `unlink`, `send_to` and `connect` each
+`truncate`, `unlink`, `list`, `create_dir`, `create_dir_all`, `send_to` and `connect` each
 return at once, and the operation's `IoDone` (its buffer back, and the bytes moved or the error)
 reaches the `IoThen` continuation, which builds the frame the source emits. If a submission is refused
 before anything starts (invalid arguments, a completed source, too many submitting threads, or an
@@ -97,6 +97,19 @@ the OS thread pool. Callers that want `from`'s data durable before the replaceme
 sync `from` before calling `rename_durable`. Paths containing an interior NUL byte are refused at entry with
 `InvalidInput` naming the rejected path and leaving `then` intact and uncalled. Use `rename` when parent
 directory durability is not needed.
+
+`list(path, then)`, `create_dir(path, then)` and `create_dir_all(path, then)` enumerate and create directories
+asynchronously across every engine. `list` delivers `io::Result<Vec<DirEntry>>` with each entry's `OsString` name and
+`DirEntryKind` (`File`, `Dir`, `Symlink`, or `Other`), excluding `.` and `..`, in unspecified filesystem order.
+`create_dir` creates one directory (`AlreadyExists` if it exists, `NotFound` if its parent is missing); `create_dir_all`
+creates any missing parents, succeeds if `path` is already a directory or a symlink to one, and fails if an existing
+component is not a directory. Paths containing interior NUL bytes or code units are refused at entry with `InvalidInput`
+and `then` untouched; an empty path is accepted and fails in completion with `NotFound`. On Linux `uring`, `create_dir`
+uses `IORING_OP_MKDIRAT`, `create_dir_all` uses a multi-step `IORING_OP_MKDIRAT` and `IORING_OP_STATX` state machine,
+and `list` opens with `IORING_OP_OPENAT` (`O_DIRECTORY | O_CLOEXEC`), reads bounded 32 KiB `getdents64` chunks separated
+by `IORING_OP_NOP` yields (resolving `DT_UNKNOWN` via `IORING_OP_STATX` with `AT_SYMLINK_NOFOLLOW`), and closes via
+`IORING_OP_CLOSE`. On Windows, all three run on the OS thread pool (`FindFirstFileW`/`FindNextFileW`/`FindClose` and
+`CreateDirectoryW`/`CreateFileW`/`GetFileInformationByHandle`).
 
 `socket_for(addr)` makes the socket a client's `connect` needs: a new, unconnected stream socket of the address's
 family (IPv4 or IPv6), owned by the result, so that dropping it closes it. The standard library cannot make one
