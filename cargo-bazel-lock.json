@@ -1,5 +1,5 @@
 {
-  "checksum": "0bf479aea505597dc28283f5def58334518e8e8d4b5f35efe2cb41e826344906",
+  "checksum": "bdd7f23e09997139c2005ea4303ec8624d16e0324483731cba39c146c113e849",
   "conditions": {
     "aarch64-pc-windows-gnullvm": [],
     "cfg(all(all(target_arch = \"aarch64\", target_endian = \"little\"), target_os = \"windows\"))": [],
@@ -148,21 +148,13 @@
       },
       "common_attrs": {
         "crate_features": [
-          "alloc",
           "aws-lc-sys",
-          "default",
-          "prebuilt-nasm",
-          "ring-io",
-          "ring-sig-verify"
+          "prebuilt-nasm"
         ],
         "deps": [
           {
             "id": "aws-lc-sys 0.47.0",
             "target": "aws_lc_sys"
-          },
-          {
-            "id": "untrusted 0.7.1",
-            "target": "untrusted"
           },
           {
             "id": "zeroize 1.9.2",
@@ -3281,34 +3273,6 @@
         }
       ],
       "version": "1.0.27"
-    },
-    "untrusted 0.7.1": {
-      "common_attrs": {
-        "edition": "2018"
-      },
-      "library_target_name": "untrusted",
-      "license": "ISC",
-      "license_file": "LICENSE.txt",
-      "license_ids": [
-        "ISC"
-      ],
-      "name": "untrusted",
-      "package_url": "https://github.com/briansmith/untrusted",
-      "repository": {
-        "Http": {
-          "sha256": "a156c684c91ea7d62626509bce3cb4e1d9ed5c4d978f7b4352658f96a4c26b4a",
-          "url": "https://static.crates.io/crates/untrusted/0.7.1/download"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "untrusted",
-            "crate_root": "src/untrusted.rs"
-          }
-        }
-      ],
-      "version": "0.7.1"
     },
     "untrusted 0.9.0": {
       "common_attrs": {

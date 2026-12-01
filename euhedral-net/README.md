@@ -2,8 +2,10 @@
 
 HTTP/1.1 for programs built on RustEE. The crate is an HTTP/1.1 server and a minimal client over
 [`euhedral-io`](../euhedral-io/README.md)'s `AsyncIo`: a request line and headers, bodies with `Content-Length`,
-keep-alive, `Expect: 100-continue`, size limits, time limits and a connection cap. Out of scope for the crate:
-TLS, HTTP/2, chunked request bodies (answered 411), compression, routing and JSON.
+keep-alive, `Expect: 100-continue`, size limits, time limits and a connection cap. Optional default
+features (`tls`, `http2`, `http3`) wire the sans-IO TLS (`rustls` + `aws-lc-rs`) and QUIC
+(`quinn-proto`) dependencies for incremental protocol support; chunked request bodies are currently
+answered 411, and compression, routing and JSON are out of scope for the crate.
 
 **This part.** The messages, a parser and a writer (pure: no I/O), the server and the client on `euhedral-io`. See the
 [top-level glossary](../GLOSSARY.md) for the terms a user meets and [`GLOSSARY.md`](GLOSSARY.md) for this crate's.
@@ -19,6 +21,7 @@ TLS, HTTP/2, chunked request bodies (answered 411), compression, routing and JSO
 | [`request`, `ClientConfig`, `NetError`, `CallStage`](src/client.rs) | The client: one request to a socket address, answered through a continuation. Linux, Android and Windows. |
 | [`Responder`](src/connection.rs) | The one reply of one request, and its cancel flag. `Responder::stream` answers with a reply whose body is sent piece by piece. |
 | [`ReplyStream`, `PieceSent`, `StreamError`](src/connection.rs) | The right to send the rest of a streamed reply, one piece at a time; a piece written; why a stream did not start or went no further. |
+| [`tls::provider`](src/tls.rs) | Shared process-wide `Arc<rustls::crypto::CryptoProvider>` initialized once via `OnceLock` (`feature = "tls"`, enabled by default). |
 
 ## The parser
 
