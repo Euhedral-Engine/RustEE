@@ -25,44 +25,54 @@ impl PaddedAtomicDoubleArray {
 
     // ----- Get -----
 
+    #[inline]
     pub fn get(&self, idx: usize) -> f64 {
         self.slots.slot(idx).get()
     }
 
+    #[inline]
     pub fn get_acquire(&self, idx: usize) -> f64 {
         self.slots.slot(idx).get_acquire()
     }
 
+    #[inline]
     pub fn get_opaque(&self, idx: usize) -> f64 {
         self.slots.slot(idx).get_opaque()
     }
 
+    #[inline]
     pub fn get_plain(&self, idx: usize) -> f64 {
         self.slots.slot(idx).get_plain()
     }
 
+    #[inline]
     pub fn get_and_set(&self, idx: usize, val: f64) -> f64 {
         self.slots.slot(idx).get_and_set(val)
     }
 
     // ----- Set -----
 
+    #[inline]
     pub fn set(&self, idx: usize, val: f64) {
         self.slots.slot(idx).set(val);
     }
 
+    #[inline]
     pub fn lazy_set(&self, idx: usize, val: f64) {
         self.set_release(idx, val);
     }
 
+    #[inline]
     pub fn set_release(&self, idx: usize, val: f64) {
         self.slots.slot(idx).set_release(val);
     }
 
+    #[inline]
     pub fn set_opaque(&self, idx: usize, val: f64) {
         self.slots.slot(idx).set_opaque(val);
     }
 
+    #[inline]
     pub fn set_plain(&self, idx: usize, val: f64) {
         self.slots.slot(idx).set_plain(val);
     }
@@ -95,40 +105,49 @@ impl PaddedAtomicDoubleArray {
 
     // ----- RMW -----
 
+    #[inline]
     pub fn get_and_increment(&self, idx: usize) -> f64 {
         self.get_and_add(idx, 1.0)
     }
 
+    #[inline]
     pub fn get_and_decrement(&self, idx: usize) -> f64 {
         self.get_and_add(idx, -1.0)
     }
 
+    #[inline]
     pub fn increment_and_get(&self, idx: usize) -> f64 {
         self.add_and_get(idx, 1.0)
     }
 
+    #[inline]
     pub fn decrement_and_get(&self, idx: usize) -> f64 {
         self.add_and_get(idx, -1.0)
     }
 
+    #[inline]
     pub fn get_and_add(&self, idx: usize, val: f64) -> f64 {
         self.slots.slot(idx).get_and_add(val)
     }
 
+    #[inline]
     pub fn add_and_get(&self, idx: usize, val: f64) -> f64 {
         self.get_and_add(idx, val) + val
     }
 
+    #[inline]
     pub fn get_and_add_release(&self, idx: usize, val: f64) -> f64 {
         self.slots.slot(idx).get_and_add_release(val)
     }
 
+    #[inline]
     pub fn add_release_and_get(&self, idx: usize, val: f64) -> f64 {
         self.get_and_add_release(idx, val) + val
     }
 
     // ----- CAS -----
 
+    #[inline]
     pub fn get_and_update(&self, idx: usize, mut update: impl FnMut(f64) -> f64) -> f64 {
         let slot = self.slots.slot(idx);
         loop {
@@ -139,6 +158,7 @@ impl PaddedAtomicDoubleArray {
         }
     }
 
+    #[inline]
     pub fn update_and_get(&self, idx: usize, mut update: impl FnMut(f64) -> f64) -> f64 {
         let slot = self.slots.slot(idx);
         loop {
@@ -150,6 +170,7 @@ impl PaddedAtomicDoubleArray {
         }
     }
 
+    #[inline]
     pub fn get_and_accumulate(
         &self,
         idx: usize,
@@ -165,6 +186,7 @@ impl PaddedAtomicDoubleArray {
         }
     }
 
+    #[inline]
     pub fn accumulate_and_get(
         &self,
         idx: usize,
@@ -181,24 +203,29 @@ impl PaddedAtomicDoubleArray {
         }
     }
 
+    #[inline]
     pub fn compare_and_set(&self, idx: usize, expect: f64, update: f64) -> bool {
         self.slots.slot(idx).compare_and_set(expect, update)
     }
 
+    #[inline]
     pub fn weak_compare_and_set(&self, idx: usize, expect: f64, update: f64) -> bool {
         self.slots.slot(idx).weak_compare_and_set(expect, update)
     }
 
     /// Returns the witness value: bitwise equal to `expect` exactly when the exchange happened.
+    #[inline]
     pub fn compare_and_exchange(&self, idx: usize, expect: f64, update: f64) -> f64 {
         self.slots.slot(idx).compare_and_exchange(expect, update)
     }
 
     /// Maps a hash or counter onto the physical slot of one of the elements.
+    #[inline]
     pub fn physical_idx_for_raw(&self, raw_idx: i64) -> usize {
         self.slots.physical_idx_for_raw(raw_idx)
     }
 
+    #[inline]
     pub fn length(&self) -> usize {
         self.slots.length()
     }

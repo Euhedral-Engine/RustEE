@@ -7,32 +7,39 @@ use crate::{byte_hasher, string_hasher};
 
 pub use crate::primitives::{BASE_SEED, combine};
 
+#[inline]
 pub fn hash_bytes(data: &[u8]) -> u64 {
     byte_hasher::get_hash(data)
 }
 
+#[inline]
 pub fn hash_bytes_with_seed(data: &[u8], seed: u64) -> u64 {
     byte_hasher::get_hash_with_seed(data, seed)
 }
 
+#[inline]
 pub fn hash_bytes_pair(data1: &[u8], data2: &[u8]) -> u64 {
     byte_hasher::get_hash_pair(data1, data2)
 }
 
+#[inline]
 pub fn hash_str(s: &str) -> u64 {
     string_hasher::get_hash(s)
 }
 
+#[inline]
 pub fn hash_str_with_seed(s: &str, seed: u64) -> u64 {
     string_hasher::get_hash_with_seed(s, seed)
 }
 
+#[inline]
 pub fn hash_str_pair(s1: &str, s2: &str) -> u64 {
     string_hasher::get_hash_pair(s1, s2)
 }
 
 /// Hashes the raw IEEE-754 representation of an `f64` slice without allocating an intermediate byte
 /// buffer. The result equals [`hash_bytes`] over the little-endian bytes of the same values.
+#[inline]
 pub fn hash_f64s(data: &[f64]) -> u64 {
     hash_f64s_with_seed(data, BASE_SEED)
 }

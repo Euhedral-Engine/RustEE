@@ -68,11 +68,13 @@ impl<T> ClaimCell<T> {
     }
 
     /// The state, for the cell's exclusive owner.
+    #[inline]
     pub fn get_mut(&mut self) -> &mut T {
         self.value.get_mut()
     }
 
     /// The state, for the cell's owner.
+    #[inline]
     pub fn into_inner(self) -> T {
         self.value.into_inner()
     }
@@ -114,6 +116,7 @@ impl<T> ClaimGuard<'_, T> {
     /// fence: the holder's next reads, `SeqCst` or not, are ordered after the release. A claimer that
     /// lost to this holder wrote its wakeup first, so the holder's re-check finds it or the claimer
     /// wins the next claim.
+    #[inline]
     pub fn release_seq_cst(self) {
         let cell = self.cell;
         // The guard has nothing else to drop.

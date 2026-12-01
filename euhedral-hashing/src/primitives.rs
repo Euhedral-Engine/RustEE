@@ -12,6 +12,7 @@ pub(crate) const P3: u64 = 0x1656_67B1_9E37_79F9;
 pub(crate) const P4: u64 = 0x85EB_CA77_C2B2_AE63;
 pub(crate) const P5: u64 = 0x27D4_EB2F_1656_67C5;
 
+#[inline]
 pub(crate) fn merge(v1: u64, v2: u64, v3: u64, v4: u64) -> u64 {
     let mut h64 = v1
         .rotate_left(1)
@@ -24,16 +25,19 @@ pub(crate) fn merge(v1: u64, v2: u64, v3: u64, v4: u64) -> u64 {
     merge_round(h64, v4)
 }
 
+#[inline]
 fn merge_round(acc: u64, val: u64) -> u64 {
     (acc ^ round(0, val)).wrapping_mul(P1).wrapping_add(P4)
 }
 
+#[inline]
 pub(crate) fn round(acc: u64, input: u64) -> u64 {
     acc.wrapping_add(input.wrapping_mul(P2))
         .rotate_left(31)
         .wrapping_mul(P1)
 }
 
+#[inline]
 pub(crate) fn tail1(h64: u64, val: u64) -> u64 {
     (h64 ^ round(0, val))
         .rotate_left(27)
@@ -41,6 +45,7 @@ pub(crate) fn tail1(h64: u64, val: u64) -> u64 {
         .wrapping_add(P4)
 }
 
+#[inline]
 pub(crate) fn tail2(h64: u64, val: u64) -> u64 {
     (h64 ^ (val & 0xFFFF_FFFF).wrapping_mul(P1))
         .rotate_left(23)
@@ -48,6 +53,7 @@ pub(crate) fn tail2(h64: u64, val: u64) -> u64 {
         .wrapping_add(P3)
 }
 
+#[inline]
 pub(crate) fn tail3(h64: u64, val: u64) -> u64 {
     (h64 ^ (val & 0xFF).wrapping_mul(P5))
         .rotate_left(11)

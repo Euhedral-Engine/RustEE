@@ -15,6 +15,7 @@ impl PaddedAtomicDouble {
 impl Deref for PaddedAtomicDouble {
     type Target = AtomicDouble;
 
+    #[inline]
     fn deref(&self) -> &AtomicDouble {
         &self.0
     }

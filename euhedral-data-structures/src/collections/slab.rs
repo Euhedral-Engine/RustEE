@@ -65,16 +65,19 @@ impl<T> Slab<T> {
     }
 
     /// Returns the number of currently occupied slots.
+    #[inline]
     pub fn len(&self) -> usize {
         self.len
     }
 
     /// Returns `true` if no slots are occupied.
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
     /// Returns the total number of slots the backing vector can hold without reallocating.
+    #[inline]
     pub fn capacity(&self) -> usize {
         self.slots.capacity()
     }
@@ -89,6 +92,7 @@ impl<T> Slab<T> {
     }
 
     /// Returns the slot index that the next [`insert`](Self::insert) will assign.
+    #[inline]
     pub fn next_index(&self) -> usize {
         if self.free_head != NONE {
             self.free_head
@@ -98,6 +102,7 @@ impl<T> Slab<T> {
     }
 
     /// Inserts `value` into a vacant slot (or appends a new slot) and returns its stable index.
+    #[inline]
     pub fn insert(&mut self, value: T) -> usize {
         self.insert_with(|_| value)
     }
@@ -106,6 +111,7 @@ impl<T> Slab<T> {
     /// index.
     ///
     /// If `f` panics, the slab is left unchanged.
+    #[inline]
     pub fn insert_with(&mut self, f: impl FnOnce(usize) -> T) -> usize {
         let index = self.next_index();
         let value = f(index);
@@ -123,6 +129,7 @@ impl<T> Slab<T> {
     }
 
     /// Removes and returns the value at `index`, or `None` if `index` is out of bounds or vacant.
+    #[inline]
     pub fn remove(&mut self, index: usize) -> Option<T> {
         let slot = self.slots.get_mut(index)?;
         if matches!(slot, Slot::Vacant { .. }) {
@@ -143,6 +150,7 @@ impl<T> Slab<T> {
     }
 
     /// Returns a reference to the value at `index`, or `None` if out of bounds or vacant.
+    #[inline]
     pub fn get(&self, index: usize) -> Option<&T> {
         match self.slots.get(index)? {
             Slot::Occupied(value) => Some(value),
@@ -151,6 +159,7 @@ impl<T> Slab<T> {
     }
 
     /// Returns a mutable reference to the value at `index`, or `None` if out of bounds or vacant.
+    #[inline]
     pub fn get_mut(&mut self, index: usize) -> Option<&mut T> {
         match self.slots.get_mut(index)? {
             Slot::Occupied(value) => Some(value),
@@ -159,6 +168,7 @@ impl<T> Slab<T> {
     }
 
     /// Returns `true` if `index` refers to an occupied slot.
+    #[inline]
     pub fn contains(&self, index: usize) -> bool {
         matches!(self.slots.get(index), Some(Slot::Occupied(_)))
     }
@@ -206,6 +216,7 @@ impl<T> Slab<T> {
 impl<T> Index<usize> for Slab<T> {
     type Output = T;
 
+    #[inline]
     fn index(&self, index: usize) -> &Self::Output {
         self.get(index)
             .unwrap_or_else(|| panic!("slab index {index} is vacant or out of bounds"))
@@ -213,6 +224,7 @@ impl<T> Index<usize> for Slab<T> {
 }
 
 impl<T> IndexMut<usize> for Slab<T> {
+    #[inline]
     fn index_mut(&mut self, index: usize) -> &mut Self::Output {
         self.get_mut(index)
             .unwrap_or_else(|| panic!("slab index {index} is vacant or out of bounds"))

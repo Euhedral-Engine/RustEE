@@ -110,6 +110,7 @@ impl PaddedAtomicLong {
 
     // ----- CAS -----
 
+    #[inline]
     pub fn get_and_update(&self, mut update: impl FnMut(i64) -> i64) -> i64 {
         loop {
             let prev = self.get();
@@ -119,6 +120,7 @@ impl PaddedAtomicLong {
         }
     }
 
+    #[inline]
     pub fn update_and_get(&self, mut update: impl FnMut(i64) -> i64) -> i64 {
         loop {
             let prev = self.get();
@@ -129,6 +131,7 @@ impl PaddedAtomicLong {
         }
     }
 
+    #[inline]
     pub fn get_and_accumulate(
         &self,
         val: i64,
@@ -142,6 +145,7 @@ impl PaddedAtomicLong {
         }
     }
 
+    #[inline]
     pub fn accumulate_and_get(
         &self,
         val: i64,
@@ -156,12 +160,14 @@ impl PaddedAtomicLong {
         }
     }
 
+    #[inline]
     pub fn compare_and_set(&self, curr: i64, next: i64) -> bool {
         self.value
             .compare_exchange(curr, next, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
     }
 
+    #[inline]
     pub fn weak_compare_and_set(&self, curr: i64, next: i64) -> bool {
         self.value
             .compare_exchange_weak(curr, next, Ordering::SeqCst, Ordering::SeqCst)
@@ -169,6 +175,7 @@ impl PaddedAtomicLong {
     }
 
     /// Returns the witness value: equal to `curr` exactly when the exchange happened.
+    #[inline]
     pub fn compare_and_exchange(&self, curr: i64, next: i64) -> i64 {
         match self
             .value

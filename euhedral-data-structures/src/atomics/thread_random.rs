@@ -15,6 +15,7 @@ fn seed() -> u64 {
 
 /// The next value of a per-thread SplitMix64 stream, standing in for `ThreadLocalRandom.nextLong()`. Not for
 /// anything secret.
+#[inline]
 pub fn next_u64() -> u64 {
     STATE.with(|state| {
         let next = state.get().wrapping_add(0x9e37_79b9_7f4a_7c15);

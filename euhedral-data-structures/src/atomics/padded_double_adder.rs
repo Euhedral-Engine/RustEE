@@ -27,26 +27,32 @@ impl PaddedDoubleAdder {
     }
 
     /// Adds to a randomly chosen slot.
+    #[inline]
     pub fn increment(&self) {
         self.add(1.0);
     }
 
+    #[inline]
     pub fn increment_at(&self, idx: usize) {
         self.add_at(idx, 1.0);
     }
 
+    #[inline]
     pub fn decrement(&self) {
         self.add(-1.0);
     }
 
+    #[inline]
     pub fn decrement_at(&self, idx: usize) {
         self.add_at(idx, -1.0);
     }
 
+    #[inline]
     pub fn add(&self, value: f64) {
         self.random_slot().get_and_add_release(value);
     }
 
+    #[inline]
     pub fn add_at(&self, idx: usize, value: f64) {
         self.array.get_and_add_release(idx, value);
     }
@@ -101,6 +107,7 @@ impl PaddedDoubleAdder {
     }
 
     /// A uniformly chosen slot, reached by physical index so it works with or without bounds checks.
+    #[inline]
     fn random_slot(&self) -> &AtomicDouble {
         let slots = &self.array.slots;
         &slots.array[slots.physical_idx_for_raw(thread_random::next_u64() as i64)]
@@ -116,6 +123,7 @@ impl Default for PaddedDoubleAdder {
 impl Deref for PaddedDoubleAdder {
     type Target = PaddedAtomicDoubleArray;
 
+    #[inline]
     fn deref(&self) -> &PaddedAtomicDoubleArray {
         &self.array
     }

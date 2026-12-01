@@ -40,6 +40,7 @@ pub trait Sink<T> {
 }
 
 impl<T> Sink<T> for Vec<T> {
+    #[inline]
     fn push(&mut self, item: T) -> Result<(), T> {
         Vec::push(self, item);
         Ok(())
@@ -47,6 +48,7 @@ impl<T> Sink<T> for Vec<T> {
 }
 
 impl<T> Sink<T> for VecDeque<T> {
+    #[inline]
     fn push(&mut self, item: T) -> Result<(), T> {
         self.push_back(item);
         Ok(())
@@ -54,12 +56,14 @@ impl<T> Sink<T> for VecDeque<T> {
 }
 
 impl<T> Sink<T> for Producer<T, Single> {
+    #[inline]
     fn push(&mut self, item: T) -> Result<(), T> {
         self.offer(item)
     }
 }
 
 impl<T> Sink<T> for Producer<T, Multi> {
+    #[inline]
     fn push(&mut self, item: T) -> Result<(), T> {
         self.offer(item)
     }
@@ -156,15 +160,18 @@ impl<T, P: Role, C: Role> Queue<T, P, C> {
     }
 
     /// Reserved slots, including any a producer has claimed but not yet published.
+    #[inline]
     pub fn size_long(&self) -> u64 {
         self.core.size_long()
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.size_long() == 0
     }
 
     /// `u64::MAX` for an unbounded queue.
+    #[inline]
     pub fn capacity(&self) -> u64 {
         self.core.capacity()
     }
@@ -211,14 +218,17 @@ pub struct Producer<T, P: Role> {
 }
 
 impl<T, P: Role> Producer<T, P> {
+    #[inline]
     pub fn size_long(&self) -> u64 {
         self.core.size_long()
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.size_long() == 0
     }
 
+    #[inline]
     pub fn capacity(&self) -> u64 {
         self.core.capacity()
     }
@@ -285,14 +295,17 @@ pub struct Consumer<T, C: Role> {
 }
 
 impl<T, C: Role> Consumer<T, C> {
+    #[inline]
     pub fn size_long(&self) -> u64 {
         self.core.size_long()
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.size_long() == 0
     }
 
+    #[inline]
     pub fn capacity(&self) -> u64 {
         self.core.capacity()
     }
@@ -357,12 +370,14 @@ impl<T> Consumer<T, Single> {
 
     /// Moves up to `limit` elements, oldest first, into `sink` and returns how many moved. Stops at the
     /// first element the sink rejects, which stays at the front of this queue.
+    #[inline]
     pub fn drain_to(&mut self, sink: &mut impl Sink<T>, limit: u64) -> u64 {
         self.drain_to_inspect(sink, |_| {}, limit)
     }
 
     /// Like [`drain_to`](Self::drain_to), calling `inspect` on each element just before it is pushed.
     /// An element the sink rejects has been inspected already and is inspected again on the next call.
+    #[inline]
     pub fn drain_to_inspect(
         &mut self,
         sink: &mut impl Sink<T>,
@@ -386,6 +401,7 @@ impl<T> Clone for Consumer<T, Multi> {
 impl<T> Consumer<T, Multi> {
     /// Removes and returns the oldest published element, or `None` if there is none or another
     /// consumer is active.
+    #[inline]
     pub fn poll(&self) -> Option<T> {
         let _lock = self.core.try_lock_consumers()?;
         // SAFETY: the lock makes this thread the only consumer until `_lock` drops.
@@ -394,6 +410,7 @@ impl<T> Consumer<T, Multi> {
 
     /// Runs `look` on the oldest published element, leaving it queued. Returns `None` if there is none
     /// or another consumer is active.
+    #[inline]
     pub fn peek_with<R>(&self, look: impl FnOnce(&T) -> R) -> Option<R> {
         let _lock = self.core.try_lock_consumers()?;
         // SAFETY: as for `poll`; the borrow ends inside `look`, before the lock is released.
@@ -402,17 +419,20 @@ impl<T> Consumer<T, Multi> {
 
     /// Hands up to `limit` elements to `consume`, oldest first, and returns how many. It stops early if
     /// another consumer is active.
+    #[inline]
     pub fn drain(&self, consume: impl FnMut(T), limit: u64) -> u64 {
         self.drain_while(consume, |_| false, limit)
     }
 
     /// [`drain`](Self::drain) without a limit.
+    #[inline]
     pub fn drain_all(&self, consume: impl FnMut(T)) -> u64 {
         self.drain(consume, u64::MAX)
     }
 
     /// Like [`drain`](Self::drain), but stops before the first element for which `stop` returns true,
     /// leaving it queued.
+    #[inline]
     pub fn drain_while(
         &self,
         mut consume: impl FnMut(T),

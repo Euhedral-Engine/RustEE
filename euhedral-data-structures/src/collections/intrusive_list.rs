@@ -38,10 +38,12 @@ pub trait SlotStore {
 impl<T> SlotStore for Slab<T> {
     type Item = T;
 
+    #[inline]
     fn get_slot(&self, index: usize) -> Option<&T> {
         self.get(index)
     }
 
+    #[inline]
     fn get_slot_mut(&mut self, index: usize) -> Option<&mut T> {
         self.get_mut(index)
     }
@@ -50,10 +52,12 @@ impl<T> SlotStore for Slab<T> {
 impl<T> SlotStore for [T] {
     type Item = T;
 
+    #[inline]
     fn get_slot(&self, index: usize) -> Option<&T> {
         self.get(index)
     }
 
+    #[inline]
     fn get_slot_mut(&mut self, index: usize) -> Option<&mut T> {
         self.get_mut(index)
     }
@@ -62,10 +66,12 @@ impl<T> SlotStore for [T] {
 impl<T> SlotStore for Vec<T> {
     type Item = T;
 
+    #[inline]
     fn get_slot(&self, index: usize) -> Option<&T> {
         self.as_slice().get(index)
     }
 
+    #[inline]
     fn get_slot_mut(&mut self, index: usize) -> Option<&mut T> {
         self.as_mut_slice().get_mut(index)
     }
@@ -102,11 +108,13 @@ impl ListLink {
     }
 
     /// Returns `true` if this link is currently part of a list.
+    #[inline]
     pub const fn is_linked(&self) -> bool {
         self.owner != NO_OWNER
     }
 
     /// Returns the slot index of the predecessor node, or `None` if unlinked or at the head.
+    #[inline]
     pub const fn prev(&self) -> Option<usize> {
         if self.prev >= NONE {
             None
@@ -116,6 +124,7 @@ impl ListLink {
     }
 
     /// Returns the slot index of the successor node, or `None` if unlinked or at the tail.
+    #[inline]
     pub const fn next(&self) -> Option<usize> {
         if self.next >= NONE {
             None
@@ -124,6 +133,7 @@ impl ListLink {
         }
     }
 
+    #[inline]
     fn reset(&mut self) {
         self.prev = UNLINKED;
         self.next = UNLINKED;
@@ -189,6 +199,7 @@ impl ListHead {
     }
 
     /// Returns the slot index at the front of the list, or `None` if empty.
+    #[inline]
     pub const fn front(&self) -> Option<usize> {
         if self.head == NONE {
             None
@@ -198,6 +209,7 @@ impl ListHead {
     }
 
     /// Returns the slot index at the back of the list, or `None` if empty.
+    #[inline]
     pub const fn back(&self) -> Option<usize> {
         if self.tail == NONE {
             None
@@ -207,11 +219,13 @@ impl ListHead {
     }
 
     /// Returns the number of linked nodes.
+    #[inline]
     pub const fn len(&self) -> usize {
         self.len
     }
 
     /// Returns `true` if the list contains no nodes.
+    #[inline]
     pub const fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -224,6 +238,7 @@ impl ListHead {
     /// # Panics
     ///
     /// Panics if the list is non-empty and its tail slot does not match `store`.
+    #[inline]
     pub fn push_back<S: SlotStore + ?Sized>(
         &mut self,
         store: &mut S,
@@ -283,6 +298,7 @@ impl ListHead {
     /// # Panics
     ///
     /// Panics if the list is non-empty and its head slot does not match `store`.
+    #[inline]
     pub fn push_front<S: SlotStore + ?Sized>(
         &mut self,
         store: &mut S,
@@ -339,6 +355,7 @@ impl ListHead {
     /// # Panics
     ///
     /// Panics if the list is non-empty and its front slot cannot be unlinked from `store`.
+    #[inline]
     pub fn pop_front<S: SlotStore + ?Sized>(
         &mut self,
         store: &mut S,
@@ -355,6 +372,7 @@ impl ListHead {
     /// # Panics
     ///
     /// Panics if the list is non-empty and its back slot cannot be unlinked from `store`.
+    #[inline]
     pub fn pop_back<S: SlotStore + ?Sized>(
         &mut self,
         store: &mut S,
@@ -371,6 +389,7 @@ impl ListHead {
     /// Returns `true` if `slot` was unlinked, or `false` without modifying anything if the list is
     /// empty, `slot` is absent or unlinked, `slot` belongs to another list, or its
     /// boundary/neighbor links disagree with this list.
+    #[inline]
     pub fn unlink<S: SlotStore + ?Sized>(
         &mut self,
         store: &mut S,
@@ -460,6 +479,7 @@ impl ListHead {
     /// # Panics
     ///
     /// Panics if `slot` unlinks cleanly but cannot be pushed back into `store`.
+    #[inline]
     pub fn move_to_back<S: SlotStore + ?Sized>(
         &mut self,
         store: &mut S,
@@ -491,6 +511,7 @@ impl ListHead {
     /// # Panics
     ///
     /// Panics if `slot` unlinks cleanly but cannot be pushed to the front of `store`.
+    #[inline]
     pub fn move_to_front<S: SlotStore + ?Sized>(
         &mut self,
         store: &mut S,
