@@ -63,7 +63,8 @@ impl DeadLetterHandle {
     /// A handle whose letters go to `sink`, to be passed to `handler` on a worker.
     ///
     /// A handler that captures its own sink, or a handle to it, makes a reference cycle while letters
-    /// are queued; `clear()`, or completing the sink and dropping the handles, breaks it.
+    /// are queued; only `clear()`, or `complete_gracefully()` once the lattice has drained the queue,
+    /// breaks it.
     pub fn new(
         sink: Arc<QueueIngestSink>,
         handler: impl Fn(FrameBox, DeadLetterReason) + Send + Sync + 'static,
