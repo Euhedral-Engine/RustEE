@@ -9,14 +9,15 @@ fields in the same order.
 
 **Where it sits.** Depends on `euhedral-hashing` (for 32-bit key mixing in `U32SlotMap`), plus
 `loom` under `--cfg loom`. It holds the padded atomics, the chunked queues in the four
-producer/consumer role pairs (single or multiple on each side), partitioned queues, the cells and
-claims that threads meet at (`sync`), and plain zero-steady-state-allocation collections
-(`collections`).
+producer/consumer role pairs (single or multiple on each side), partitioned queues, bounded
+lock-free object pools (`pool`), the cells and claims that threads meet at (`sync`), and plain
+zero-steady-state-allocation collections (`collections`).
 
 ## Modules
 
 | Module | Main types |
 |---|---|
+| [`pool`](src/pool/README.md) | `SinglePool<T>` (single-consumer batch-drained bounded pool), `SharedPool<T>` (multi-consumer bounded pool with bounded contention retry), `PoolRecycler<T>` (weak return handle), `Pooled<T>` (auto-recycling `Box<T>` guard that is `Send` when `T: Send` and `Sync` when `T: Send + Sync`), and `PoolCapacityError`. |
 | [`collections`](src/collections/README.md) | `IndexedHeap<K>` (tombstone-free indexed binary min-heap), `Slab<T>` (dense slot table with intrusive free list), `ListHead` / `ListLink` / `SlotStore` (intrusive doubly-linked lists), `IndexPool` (fixed-capacity free-index stack with double-release guard), and `U32SlotMap` (fixed power-of-two `u32 -> usize` open-addressing map with backward-shift deletion). |
 | [`queues::queue`](src/queues/queue.rs) | `Queue<T, P, C>` and its aliases `SpscQueue`, `MpscQueue`, `SpmcQueue`, `MpmcQueue`; the role handles `Producer` and `Consumer`; the roles `Single` and `Multi`; `Sink`, which a consumer can drain into. |
 | [`queues::partitioned`](src/queues/partitioned.rs) | `PartitionedQueue` (and its four aliases): independent queues behind one handle pair, with `PartitionedProducer` and `PartitionedConsumer`. |
@@ -140,6 +141,40 @@ let mut slots_by_id = U32SlotMap::with_max_entries(4).unwrap();
 assert_eq!(slots_by_id.insert(1, first), Ok(None));
 assert_eq!(slots_by_id.get(1), Some(first));
 assert_eq!(slots_by_id.remove(1), Some(first));
+```
+
+### Bounded object pools
+
+[`pool`](src/pool/README.md) provides `#![forbid(unsafe_code)]` bounded lock-free object pools over
+the crate's queues so boxed state (`Box<T>`) can be recycled across threads without keeping the pool
+alive or sacrificing `Sync` when `T: Send + Sync`:
+
+- **`SinglePool<T>`**: single-owner (`&mut self`) checkout backed by a preallocated local `Vec<T>`
+  batch buffer (`capacity.min(MAX_BATCH)`) in front of a bounded `MpscQueue<T>` return queue.
+- **`SharedPool<T>`**: concurrent (`&self`) checkout and return backed by a bounded `MpmcQueue<T>`,
+  retrying `Consumer::poll` up to `TAKE_TRIES` times while the queue is non-empty.
+- **`PoolRecycler<T>`** and **`Pooled<T>`**: weak return handles (`Weak<Producer<T, Multi>>`, with
+  `try_recycle` returning `Err(item)` untouched when full or dropped and `recycle` dropping excess
+  items) and an auto-recycling `Box<T>` guard (`Deref` / `DerefMut` / `Drop` / `into_box` /
+  `recycle`) that runs `reset: fn(&mut T)` before returning the allocation and drops dirty
+  allocations without pooling if `reset` panics.
+
+```rust
+use std::sync::Arc;
+use euhedral_data_structures::pool::{SharedPool, SinglePool};
+
+let mut single = SinglePool::<Box<Vec<u8>>>::with_capacity(4).unwrap();
+{
+    let mut item = single.get_or_create_pooled(|| Vec::with_capacity(32), Vec::clear);
+    item.extend_from_slice(b"frame-free");
+}
+assert!(single.take_pooled(Vec::clear).unwrap().is_empty());
+
+let shared = SharedPool::<Box<Vec<u64>>>::with_capacity(8).unwrap();
+let shared_item = Arc::new(shared.get_or_create_pooled(|| vec![10, 20], Vec::clear));
+assert_eq!(shared_item.len(), 2);
+drop(shared_item);
+assert!(shared.take_pooled(Vec::clear).unwrap().is_empty());
 ```
 
 ### Padded atomics

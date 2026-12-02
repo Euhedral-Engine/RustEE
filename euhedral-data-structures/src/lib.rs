@@ -19,6 +19,7 @@
 
 pub mod atomics;
 pub mod collections;
+pub mod pool;
 pub mod queues;
 pub mod sync;
 
