@@ -75,9 +75,11 @@ fn a_default_pool_holds_8192_frames() {
 
 #[test]
 fn capacity_rounds_up_to_a_power_of_two() {
-    for (requested, actual) in [(0, 1), (1, 1), (2, 2), (3, 4), (8, 8), (1000, 1024)] {
+    for (requested, actual) in [(1, 1), (2, 2), (3, 4), (8, 8), (1000, 1024)] {
         assert_eq!(
-            FrameManager::<u64, Pooled>::with_capacity(requested).capacity(),
+            FrameManager::<u64, Pooled>::with_capacity(requested)
+                .unwrap()
+                .capacity(),
             actual,
             "capacity {requested}"
         );
@@ -85,9 +87,50 @@ fn capacity_rounds_up_to_a_power_of_two() {
 }
 
 #[test]
-#[should_panic(expected = "overflows")]
-fn a_capacity_past_the_largest_power_of_two_panics() {
-    FrameManager::<u64, Pooled>::with_capacity(usize::MAX / 2 + 2);
+fn capacity_refuses_zero_and_capacities_past_the_pool_maximum() {
+    for requested in [0, MAX_CAPACITY + 1, 1 << 30, usize::MAX] {
+        let error = match FrameManager::<u64, Pooled>::with_capacity(requested) {
+            Ok(_) => panic!("capacity {requested} was accepted"),
+            Err(error) => error,
+        };
+        assert_eq!(error.requested, requested);
+    }
+}
+
+#[test]
+fn the_largest_pool_capacity_is_accepted_and_the_next_power_is_refused() {
+    // Checked through the rounding helper: building a pool at MAX_CAPACITY would allocate 2^29 slots.
+    assert_eq!(rounded_capacity(MAX_CAPACITY - 1), Ok(MAX_CAPACITY));
+    assert_eq!(rounded_capacity(MAX_CAPACITY), Ok(MAX_CAPACITY));
+    assert_eq!(
+        rounded_capacity(MAX_CAPACITY + 1),
+        Err(PoolCapacityError {
+            requested: MAX_CAPACITY + 1
+        })
+    );
+}
+
+#[test]
+fn a_refill_moves_at_most_the_capacity() {
+    let mut manager = FrameManager::<u64, Pooled>::with_capacity(4).unwrap();
+    for i in 0..4 {
+        assert!(manager.recycle(Pooled::new(i, i)));
+    }
+    assert!(manager.get().is_some());
+    assert_eq!(manager.total_recycled(), 4);
+    assert_eq!(manager.buffered(), 3);
+    assert_eq!(manager.recycle_queue_size(), 0);
+}
+
+#[test]
+fn a_refill_moves_at_most_max_batch_frames() {
+    let mut manager = FrameManager::<u64, Pooled>::with_capacity(512).unwrap();
+    for i in 0..512 {
+        assert!(manager.recycle(Pooled::new(i, i)));
+    }
+    assert!(manager.get().is_some());
+    assert_eq!(manager.total_recycled(), MAX_BATCH as u64);
+    assert_eq!(manager.recycle_queue_size(), 512 - MAX_BATCH as u64);
 }
 
 #[test]
@@ -103,7 +146,7 @@ fn a_pool_takes_one_factory_for_life() {
 
 #[test]
 fn recycle_accepts_frames_until_the_queue_is_full() {
-    let manager = FrameManager::<u64, Pooled>::with_capacity(4);
+    let manager = FrameManager::<u64, Pooled>::with_capacity(4).unwrap();
     for i in 0..4 {
         assert!(manager.recycle(Pooled::new(i, i)));
     }
@@ -113,7 +156,7 @@ fn recycle_accepts_frames_until_the_queue_is_full() {
 
 #[test]
 fn close_discards_queued_and_buffered_frames() {
-    let mut manager = FrameManager::<u64, Pooled>::with_capacity(4);
+    let mut manager = FrameManager::<u64, Pooled>::with_capacity(4).unwrap();
     for i in 0..4 {
         manager.recycle(Pooled::new(i, i));
     }
@@ -140,7 +183,7 @@ fn get_on_an_empty_pool_is_none() {
 
 #[test]
 fn get_moves_the_queue_into_the_buffer_and_counts_it() {
-    let mut manager = FrameManager::<u64, Pooled>::with_capacity(8);
+    let mut manager = FrameManager::<u64, Pooled>::with_capacity(8).unwrap();
     for i in 0..3 {
         manager.recycle(Pooled::new(i, i));
     }
@@ -193,7 +236,7 @@ fn get_or_create_refills_a_returned_frame() {
 #[test]
 fn a_raw_checkout_keeps_the_last_run_and_a_refill_resets_it() {
     let kill_switch = Arc::new(AtomicBool::new(false));
-    let mut manager = FrameManager::<u64, Pooled>::with_capacity(8);
+    let mut manager = FrameManager::<u64, Pooled>::with_capacity(8).unwrap();
     let recycler = manager.recycler();
     let switch = kill_switch.clone();
     manager
@@ -268,7 +311,7 @@ fn a_raw_checkout_keeps_the_last_run_and_a_refill_resets_it() {
 
 #[test]
 fn dump_drops_buffered_frames_then_queued_ones() {
-    let mut manager = FrameManager::<u64, Pooled>::with_capacity(8);
+    let mut manager = FrameManager::<u64, Pooled>::with_capacity(8).unwrap();
     for i in 0..4 {
         manager.recycle(Pooled::new(i, i));
     }
@@ -291,7 +334,7 @@ fn dump_drops_buffered_frames_then_queued_ones() {
 
 #[test]
 fn copy_empty_keeps_the_capacity_only() {
-    let mut manager = FrameManager::<u64, Pooled>::with_capacity(16);
+    let mut manager = FrameManager::<u64, Pooled>::with_capacity(16).unwrap();
     manager.set_factory(factory()).unwrap();
     manager.recycle(Pooled::new(1, 1));
 
@@ -340,7 +383,7 @@ fn frames_returned_after_the_pool_is_gone_are_dropped() {
 #[test]
 fn dropping_the_pool_drops_the_frames_it_holds() {
     let drops = Arc::new(AtomicUsize::new(0));
-    let mut manager = FrameManager::with_capacity(8);
+    let mut manager = FrameManager::with_capacity(8).unwrap();
     for i in 0..5 {
         let mut frame = Pooled::managed(i, i, &manager);
         frame._drops = Some(DropCounter(drops.clone()));
