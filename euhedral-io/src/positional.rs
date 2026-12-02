@@ -43,7 +43,8 @@ use super::linux::{
 use super::uring::{c_path, open_flags, parent_dir_for, socket_address};
 use super::{
     AsyncIoOptions, Buf, Cancelled, DirEntry, DirEntryKind, Engine, IoBackend, LimitPassed,
-    MAX_PIECE, OpId, Request, SubmitRefused, Then, conclude as conclude_io, conclude_dir_list,
+    MAX_IO_SLICES, MAX_PIECE, OpId, Request, SubmitRefused, Then, VectoredCursor,
+    conclude as conclude_io, conclude_dir_list,
 };
 
 /// Slots per chunk of the queue of messages.
@@ -885,6 +886,11 @@ enum Kind {
         fd: RawFd,
         piece: usize,
     },
+    SendVectored {
+        fd: RawFd,
+        piece: usize,
+        cursor: VectoredCursor,
+    },
     Recv {
         fd: RawFd,
     },
@@ -1132,7 +1138,9 @@ impl Op {
             Kind::Read { fd, .. } if self.stream => Some((*fd, Dir::Read)),
             Kind::Write { fd, .. } if self.stream => Some((*fd, Dir::Write)),
             Kind::Recv { fd } | Kind::Accept { fd } => Some((*fd, Dir::Read)),
-            Kind::Send { fd, .. } | Kind::SendTo { fd, .. } => Some((*fd, Dir::Write)),
+            Kind::Send { fd, .. } | Kind::SendVectored { fd, .. } | Kind::SendTo { fd, .. } => {
+                Some((*fd, Dir::Write))
+            }
             Kind::Connect {
                 fd,
                 state: Connecting::Under(_),
@@ -1261,6 +1269,58 @@ impl Op {
                     Ok(n) => {
                         self.moved += n;
                         if self.moved < self.buf.write_len() {
+                            Step::Again
+                        } else {
+                            Step::Done(Outcome::Int(Ok(self.moved)))
+                        }
+                    }
+                }
+            }
+            Kind::SendVectored {
+                fd,
+                piece: whole,
+                cursor,
+            } => {
+                let Buf::Vectored(vbuf) = &self.buf else {
+                    unreachable!("Kind::SendVectored always carries Buf::Vectored");
+                };
+                let total = vbuf.total_bytes();
+                if self.moved >= total {
+                    return Step::Done(Outcome::Int(Ok(self.moved)));
+                }
+                let window = max_piece.min(*whole);
+                let mut iovecs = [libc::iovec {
+                    iov_base: null_mut(),
+                    iov_len: 0,
+                }; MAX_IO_SLICES];
+                let mut count = 0usize;
+                cursor.for_each_window_segment(vbuf, window, |ptr, len| {
+                    iovecs[count] = libc::iovec {
+                        iov_base: ptr.cast_mut().cast(),
+                        iov_len: len,
+                    };
+                    count += 1;
+                });
+                debug_assert!(count > 0, "vectored send window must cover at least 1 byte");
+                // SAFETY: `libc::msghdr` is a C struct of pointers and integers; all zeros is valid.
+                let mut hdr: libc::msghdr = unsafe { zeroed() };
+                hdr.msg_iov = iovecs.as_mut_ptr();
+                hdr.msg_iovlen = count as _;
+                // SAFETY: `hdr.msg_iov` points to `count` valid `iovec` entries referencing live
+                // readable slices inside `vbuf` for the duration of this non-blocking `sendmsg`.
+                let n = unsafe {
+                    libc::sendmsg(*fd, &raw const hdr, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL)
+                };
+                match counted(n) {
+                    Err(error) if would_block(&error) || interrupted(&error) => Step::Idle,
+                    Err(error) => Step::Done(Outcome::Int(Err(error))),
+                    Ok(0) => {
+                        Step::Done(Outcome::Int(Err(io::Error::from(io::ErrorKind::WriteZero))))
+                    }
+                    Ok(n) => {
+                        self.moved += n;
+                        if self.moved < total {
+                            cursor.advance(vbuf, n);
                             Step::Again
                         } else {
                             Step::Done(Outcome::Int(Ok(self.moved)))
@@ -1801,6 +1861,11 @@ fn kind(request: Request) -> io::Result<Kind> {
         Request::Send { sock, piece } => Kind::Send {
             fd: sock as RawFd,
             piece,
+        },
+        Request::SendVectored { sock, piece } => Kind::SendVectored {
+            fd: sock as RawFd,
+            piece,
+            cursor: VectoredCursor::default(),
         },
         Request::Recv { sock } => Kind::Recv { fd: sock as RawFd },
         Request::Accept { listener } => Kind::Accept {

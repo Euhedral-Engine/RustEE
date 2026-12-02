@@ -57,13 +57,13 @@ use self::handles::{Claim, ClaimToken, HandleStates, RouteState};
 use self::slab::{Asked, End, RouteTag, Slab, SlotCell, State};
 use self::sys::{
     ACCEPT_BUF, BuildError, Cqe, Handle, IORING_VERSION_3, Overlapped, Packet, STATUS_CANCELLED,
-    STATUS_END_OF_FILE, STATUS_PENDING, SockAddr, Sys, hresult_error, is_end_of_file,
+    STATUS_END_OF_FILE, STATUS_PENDING, SockAddr, Sys, WsaBuf, hresult_error, is_end_of_file,
     is_nt_warning,
 };
 use super::{
-    AsyncIo, AsyncIoOptions, Buf, Cancelled, DirEntry, Engine as EngineTrait, IoBackend,
-    LimitPassed, MAX_PIECE, OpId, OpenSpec, Request, SubmitRefused, Then, check_path,
-    conclude as conclude_io, conclude_dir_list, invalid, path_has_nul,
+    AsyncIo, AsyncIoOptions, Buf, Cancelled, DirEntry, Engine as EngineTrait, INLINE_IO_SLICES,
+    IoBackend, LimitPassed, MAX_PIECE, OpId, OpenSpec, Request, SubmitRefused, Then,
+    VectoredCursor, check_path, conclude as conclude_io, conclude_dir_list, invalid, path_has_nul,
 };
 
 mod handles;
@@ -120,6 +120,35 @@ impl Drop for Port {
     }
 }
 
+/// Scatter-gather `WSABUF` storage owned by one in-flight `SendVectored` `Op` inside its pinned
+/// `Rec` slot.
+enum WsaBufStorage {
+    Inline([WsaBuf; INLINE_IO_SLICES]),
+    Heap(Box<[WsaBuf]>),
+}
+
+// SAFETY: `WsaBufStorage` is owned exclusively by one `Op` in its `SlotCell<Rec>` and mutated
+// only while the slot is `Issuing` or `Busy`; pointers point solely into `Op::buf` (`VectoredBuf`),
+// which stays alive until completion (or is leaked on teardown).
+unsafe impl Send for WsaBufStorage {}
+
+impl WsaBufStorage {
+    fn for_len(len: usize) -> Self {
+        if len <= INLINE_IO_SLICES {
+            Self::Inline([WsaBuf::default(); INLINE_IO_SLICES])
+        } else {
+            Self::Heap(vec![WsaBuf::default(); len].into_boxed_slice())
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [WsaBuf] {
+        match self {
+            Self::Inline(arr) => arr,
+            Self::Heap(boxed) => boxed,
+        }
+    }
+}
+
 /// What an operation does, with the handles it uses.
 enum Kind {
     Read {
@@ -134,6 +163,12 @@ enum Kind {
     Send {
         sock: Handle,
         piece: usize,
+    },
+    SendVectored {
+        sock: Handle,
+        piece: usize,
+        cursor: VectoredCursor,
+        wsabufs: WsaBufStorage,
     },
     Recv {
         sock: Handle,
@@ -190,6 +225,7 @@ impl Kind {
         matches!(
             self,
             Self::Send { .. }
+                | Self::SendVectored { .. }
                 | Self::Recv { .. }
                 | Self::SendTo { .. }
                 | Self::Accept { .. }
@@ -252,6 +288,7 @@ impl Op {
             (
                 Route::Port,
                 Kind::Send { sock: handle, .. }
+                | Kind::SendVectored { sock: handle, .. }
                 | Kind::Recv { sock: handle }
                 | Kind::SendTo { sock: handle }
                 | Kind::Accept { listener: handle }
@@ -398,6 +435,12 @@ enum Call {
         sock: Handle,
         buf: *const u8,
         len: u32,
+        ov: *mut Overlapped,
+    },
+    SendVectored {
+        sock: Handle,
+        bufs: *const WsaBuf,
+        count: u32,
         ov: *mut Overlapped,
     },
     Recv {
@@ -620,6 +663,11 @@ impl Engine {
         // The system made the value new: whatever closed with it before is not this socket.
         self.forget(socket);
         Ok(socket)
+    }
+
+    /// Sets `IPPROTO_TCP` / `TCP_NODELAY` on `socket`.
+    pub(super) fn set_tcp_nodelay(&self, socket: Handle, nodelay: bool) -> io::Result<()> {
+        self.sys.set_tcp_nodelay(socket, nodelay)
     }
 
     /// An engine over `sys`. Fails if there is no completion port.
@@ -1405,6 +1453,17 @@ impl Engine {
                 // SAFETY: as for a read, on a connected socket.
                 unsafe { sys.send(sock, buf, len, ov) }
             }
+            Call::SendVectored {
+                sock,
+                bufs,
+                count,
+                ov,
+            } => {
+                // SAFETY: the socket is overlapped and joined to the port; `bufs` (`count`
+                // entries) live inside the pinned slot record (or its heap slice) and reference
+                // live `VectoredBuf` slices until completion or teardown.
+                unsafe { sys.send_vectored(sock, bufs, count, ov) }
+            }
             Call::Recv { sock, buf, len, ov } => {
                 // SAFETY: as for a read, on a connected socket.
                 unsafe { sys.recv(sock, buf, len, ov) }
@@ -1472,14 +1531,14 @@ impl Engine {
         let op = rec.op.as_mut().expect("a started operation");
         let moved = op.moved;
         let user_data = token(held.slot, held.generation);
-        match &op.kind {
+        match &mut op.kind {
             Kind::Read {
                 file,
                 offset,
                 piece,
             } => {
                 let file = *file;
-                let at = offset + moved as u64;
+                let at = *offset + moved as u64;
                 // Pieces of at most the caller's size, each piece's completion submitting the
                 // next.
                 let rest = &mut op.buf.bytes_mut()[moved..];
@@ -1501,7 +1560,7 @@ impl Engine {
             }
             Kind::Write { file, offset } => {
                 let file = *file;
-                let at = offset + moved as u64;
+                let at = *offset + moved as u64;
                 // Pieces of at most the write piece: a write that extends a file is synchronous on
                 // NTFS (the call returns when the data is written), so its size is the worker's
                 // wait.
@@ -1529,6 +1588,37 @@ impl Engine {
                 let buf = bytes.as_ptr();
                 reset(ov, 0);
                 Call::Send { sock, buf, len, ov }
+            }
+            Kind::SendVectored {
+                sock,
+                piece,
+                cursor,
+                wsabufs,
+            } => {
+                let sock = *sock;
+                let Buf::Vectored(vbuf) = &op.buf else {
+                    unreachable!("Kind::SendVectored always carries Buf::Vectored");
+                };
+                let window = (*piece).min(self.max_piece);
+                let slice = wsabufs.as_mut_slice();
+                let mut count = 0usize;
+                cursor.for_each_window_segment(vbuf, window, |ptr, len| {
+                    slice[count] = WsaBuf {
+                        len: u32::try_from(len).expect("window segment fits u32"),
+                        buf: ptr.cast_mut(),
+                    };
+                    count += 1;
+                });
+                debug_assert!(count > 0, "vectored send window must cover at least 1 byte");
+                let bufs = slice.as_ptr();
+                let count = u32::try_from(count).expect("vectored slice count fits u32");
+                reset(ov, 0);
+                Call::SendVectored {
+                    sock,
+                    bufs,
+                    count,
+                    ov,
+                }
             }
             Kind::Recv { sock } => {
                 let sock = *sock;
@@ -1682,7 +1772,7 @@ impl Engine {
         let op = rec.op.as_mut().expect("an operation in flight");
         let piecewise = matches!(
             op.kind,
-            Kind::Read { .. } | Kind::Write { .. } | Kind::Send { .. }
+            Kind::Read { .. } | Kind::Write { .. } | Kind::Send { .. } | Kind::SendVectored { .. }
         );
         let total = match op.kind {
             Kind::Read { .. } => op.buf.len(),
@@ -1697,10 +1787,16 @@ impl Engine {
         if let (Kind::Open { .. }, Ok(file)) = (&op.kind, &result) {
             self.forget(*file);
         }
-        let ended = match (&op.kind, result) {
-            (_, Ok(n)) if piecewise && n > 0 => {
+        let ended = match (&mut op.kind, result) {
+            (kind, Ok(n)) if piecewise && n > 0 => {
                 op.moved += n;
                 if op.moved < total {
+                    if let Kind::SendVectored { cursor, .. } = kind {
+                        let Buf::Vectored(vbuf) = &op.buf else {
+                            unreachable!("Kind::SendVectored always carries Buf::Vectored");
+                        };
+                        cursor.advance(vbuf, n);
+                    }
                     match self.rebegin(held, State::Issuing) {
                         Ok(held) => {
                             self.launch(held);
@@ -1724,7 +1820,7 @@ impl Engine {
                 }
             }
             (Kind::Write { .. }, Ok(0)) => Err(io::Error::from(io::ErrorKind::WriteZero)),
-            (Kind::Send { .. }, Ok(0)) if op.buf.write_len() > 0 => {
+            (Kind::Send { .. } | Kind::SendVectored { .. }, Ok(0)) if op.buf.write_len() > 0 => {
                 Err(io::Error::from(io::ErrorKind::WriteZero))
             }
             (_, other) => other,
@@ -2051,6 +2147,28 @@ impl EngineTrait for Engine {
                 }
                 let join = self.join_port(sock, true);
                 Self::op(Kind::Send { sock, piece }, Route::Port, buf, then).after(join, sock)
+            }
+            Request::SendVectored { sock, piece } => {
+                if let Err(error) = self.check_handle(sock, true) {
+                    return Err(SubmitRefused { error, buf, then });
+                }
+                let join = self.join_port(sock, true);
+                let slice_count = match &buf {
+                    Buf::Vectored(vbuf) => vbuf.len(),
+                    _ => unreachable!("Request::SendVectored always carries Buf::Vectored"),
+                };
+                Self::op(
+                    Kind::SendVectored {
+                        sock,
+                        piece,
+                        cursor: VectoredCursor::default(),
+                        wsabufs: WsaBufStorage::for_len(slice_count),
+                    },
+                    Route::Port,
+                    buf,
+                    then,
+                )
+                .after(join, sock)
             }
             Request::Recv { sock } => {
                 if let Err(error) = self.check_handle(sock, true) {

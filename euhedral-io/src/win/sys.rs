@@ -15,6 +15,23 @@ use super::super::{DirEntry, OpenSpec};
 /// A Windows `HANDLE` or `SOCKET`, as its value.
 pub(crate) type Handle = usize;
 
+/// Portable layout matching Win32 `WSABUF` (`len: u32`, `buf: *mut u8`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WsaBuf {
+    pub len: u32,
+    pub buf: *mut u8,
+}
+
+impl Default for WsaBuf {
+    fn default() -> Self {
+        Self {
+            len: 0,
+            buf: std::ptr::null_mut(),
+        }
+    }
+}
+
 /// `IORING_VERSION_3`: the version that adds file writes.
 pub(crate) const IORING_VERSION_3: u32 = 300;
 
@@ -249,6 +266,19 @@ pub(crate) trait Sys: Send + Sync + 'static {
         len: u32,
         ov: *mut Overlapped,
     ) -> io::Result<()>;
+    /// Vectored send (`WSASend` with `count` [`WsaBuf`] descriptors).
+    ///
+    /// # Safety
+    /// As [`read_file`](Self::read_file), for a connected socket; `bufs` points to `count` valid
+    /// [`WsaBuf`] entries whose backing byte slices and `ov` stay valid until the packet is
+    /// dequeued (or the call failed).
+    unsafe fn send_vectored(
+        &self,
+        sock: Handle,
+        bufs: *const WsaBuf,
+        count: u32,
+        ov: *mut Overlapped,
+    ) -> io::Result<()>;
     /// # Safety
     /// As [`read_file`](Self::read_file), for a connected socket.
     unsafe fn recv(
@@ -309,6 +339,8 @@ pub(crate) trait Sys: Send + Sync + 'static {
     fn bind_any(&self, sock: Handle, to: &SockAddr) -> io::Result<()>;
     fn update_accept(&self, accepted: Handle, listener: Handle) -> io::Result<()>;
     fn update_connect(&self, sock: Handle) -> io::Result<()>;
+    /// Sets `IPPROTO_TCP` / `TCP_NODELAY` on `sock`.
+    fn set_tcp_nodelay(&self, sock: Handle, nodelay: bool) -> io::Result<()>;
 
     // ---- files, on the OS thread pool
     /// `CreateFileW`, for overlapped I/O. Blocks: the engine calls it on the pool.

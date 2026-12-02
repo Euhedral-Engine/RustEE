@@ -57,12 +57,21 @@ use euhedral_hashing::hasher_api::mix_with_zero_check;
 /// What turns a completed operation's result into the frame that continues the work.
 pub type Continuation<T> = Box<dyn FnOnce(T) -> FrameBox + Send>;
 
+/// A reusable frame that receives an [`AsyncIo`] operation's outcome directly on reap without
+/// allocating a boxed closure.
+pub trait IoFrame<Outcome>: Frame {
+    /// Stores `outcome` into `self` inside [`AsyncIo::reap`] right before `AsyncIo` queues this
+    /// frame for hand-out. Must be O(1), non-blocking, and non-panicking.
+    fn complete_io(&mut self, header: &mut FrameHeader, outcome: Outcome);
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod positional;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod uring;
+mod vectored;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use linux::Platform;
 #[cfg(test)]
@@ -71,6 +80,11 @@ mod test_scratch;
 // Windows runs the engine; every other platform compiles it for its simulated tests.
 #[cfg(any(windows, test))]
 mod win;
+
+pub(crate) use vectored::VectoredCursor;
+pub use vectored::{
+    INLINE_IO_SLICES, IoDoneVectored, MAX_IO_SLICES, OwnedSlice, VectoredBuf, VectoredBufIter,
+};
 
 /// The platform's file handle, borrowed: what `AsyncIo` reads, writes and renames through.
 #[cfg(unix)]
@@ -649,6 +663,11 @@ pub(crate) enum Request {
         /// The most bytes of one piece (1 to [`MAX_PIECE`], checked where it was chosen).
         piece: usize,
     },
+    SendVectored {
+        sock: usize,
+        /// The most bytes of one piece (1 to [`MAX_PIECE`], checked where it was chosen).
+        piece: usize,
+    },
     Recv {
         sock: usize,
     },
@@ -717,10 +736,90 @@ pub(crate) enum Request {
     },
 }
 
+/// Which standard outcome a [`Then::Frame`] expects from [`conclude`].
+#[derive(Clone, Copy)]
+pub(crate) enum FrameOutcomeKind {
+    Io,
+    Vectored,
+    Sock,
+    Unit,
+}
+
+/// Raw completion outcome passed to a monomorphized [`IoFrame`] delivery function.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "transient stack argument to deliver fn pointer; keeping IoDoneVectored inline avoids heap allocation on hot-path reap"
+)]
+pub(crate) enum RawOutcome {
+    Io(IoDone),
+    Vectored(IoDoneVectored),
+    Sock(io::Result<OwnedSock>),
+    Unit(io::Result<()>),
+}
+
+fn deliver_io_frame<F: IoFrame<IoDone>>(frame: FrameBox, outcome: RawOutcome) -> FrameBox {
+    let RawOutcome::Io(done) = outcome else {
+        unreachable!("IoFrame<IoDone> always receives RawOutcome::Io");
+    };
+    let mut typed = frame
+        .downcast::<F>()
+        .unwrap_or_else(|_| unreachable!("FrameBox concrete type matches deliver_io_frame::<F>"));
+    let (header, body) = typed.parts_mut();
+    body.complete_io(header, done);
+    typed.into_box()
+}
+
+fn deliver_vectored_frame<F: IoFrame<IoDoneVectored>>(
+    frame: FrameBox,
+    outcome: RawOutcome,
+) -> FrameBox {
+    let RawOutcome::Vectored(done) = outcome else {
+        unreachable!("IoFrame<IoDoneVectored> always receives RawOutcome::Vectored");
+    };
+    let mut typed = frame.downcast::<F>().unwrap_or_else(|_| {
+        unreachable!("FrameBox concrete type matches deliver_vectored_frame::<F>")
+    });
+    let (header, body) = typed.parts_mut();
+    body.complete_io(header, done);
+    typed.into_box()
+}
+
+fn deliver_sock_frame<F: IoFrame<io::Result<OwnedSock>>>(
+    frame: FrameBox,
+    outcome: RawOutcome,
+) -> FrameBox {
+    let RawOutcome::Sock(done) = outcome else {
+        unreachable!("IoFrame<io::Result<OwnedSock>> always receives RawOutcome::Sock");
+    };
+    let mut typed = frame
+        .downcast::<F>()
+        .unwrap_or_else(|_| unreachable!("FrameBox concrete type matches deliver_sock_frame::<F>"));
+    let (header, body) = typed.parts_mut();
+    body.complete_io(header, done);
+    typed.into_box()
+}
+
+fn deliver_unit_frame<F: IoFrame<io::Result<()>>>(
+    frame: FrameBox,
+    outcome: RawOutcome,
+) -> FrameBox {
+    let RawOutcome::Unit(done) = outcome else {
+        unreachable!("IoFrame<io::Result<()>> always receives RawOutcome::Unit");
+    };
+    let mut typed = frame
+        .downcast::<F>()
+        .unwrap_or_else(|_| unreachable!("FrameBox concrete type matches deliver_unit_frame::<F>"));
+    let (header, body) = typed.parts_mut();
+    body.complete_io(header, done);
+    typed.into_box()
+}
+
 /// What continues an operation, as an engine sees it.
 pub(crate) enum Then {
     /// Reads, writes, sends and receives: the buffer and the bytes moved.
     Io(IoThen),
+    /// Vectored socket sends: the [`VectoredBuf`] and the bytes moved.
+    Vectored(Continuation<IoDoneVectored>),
     /// Accept: a newly accepted socket.
     Sock(Continuation<io::Result<OwnedSock>>),
     /// Open: a newly opened file.
@@ -735,6 +834,12 @@ pub(crate) enum Then {
     /// value and continuation so completion returns the memory and refusal hands both back
     /// uncalled.
     Owned(Box<dyn OwnedEnd>),
+    /// Zero-allocation reusable [`IoFrame`] completion.
+    Frame {
+        frame: FrameBox,
+        kind: FrameOutcomeKind,
+        deliver: fn(FrameBox, RawOutcome) -> FrameBox,
+    },
     /// Internal tests that pass simulated raw handle numbers without wrapping them in OS owned
     /// handles (which would close fake descriptors on drop).
     #[cfg(test)]
@@ -744,6 +849,38 @@ pub(crate) enum Then {
 impl Then {
     pub(crate) fn owned<B: Send + 'static>(buf: B, then: Continuation<IoDoneOwned<B>>) -> Self {
         Self::Owned(Box::new(OwnedParts { buf, then }))
+    }
+
+    pub(crate) fn io_frame<F: IoFrame<IoDone>>(frame: TypedFrame<F>) -> Self {
+        Self::Frame {
+            frame: frame.into_box(),
+            kind: FrameOutcomeKind::Io,
+            deliver: deliver_io_frame::<F>,
+        }
+    }
+
+    pub(crate) fn vectored_frame<F: IoFrame<IoDoneVectored>>(frame: TypedFrame<F>) -> Self {
+        Self::Frame {
+            frame: frame.into_box(),
+            kind: FrameOutcomeKind::Vectored,
+            deliver: deliver_vectored_frame::<F>,
+        }
+    }
+
+    pub(crate) fn sock_frame<F: IoFrame<io::Result<OwnedSock>>>(frame: TypedFrame<F>) -> Self {
+        Self::Frame {
+            frame: frame.into_box(),
+            kind: FrameOutcomeKind::Sock,
+            deliver: deliver_sock_frame::<F>,
+        }
+    }
+
+    pub(crate) fn unit_frame<F: IoFrame<io::Result<()>>>(frame: TypedFrame<F>) -> Self {
+        Self::Frame {
+            frame: frame.into_box(),
+            kind: FrameOutcomeKind::Unit,
+            deliver: deliver_unit_frame::<F>,
+        }
     }
 }
 
@@ -809,16 +946,28 @@ impl fmt::Debug for SubmitRefused {
 }
 
 /// The memory of an operation, as an engine sees it.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "stored inline in preallocated op slabs so steady-state vectored sends allocate zero times"
+)]
 pub(crate) enum Buf {
     /// The buffer of [`IoBuf`], owned here.
     Vec(IoBuf),
     /// Caller-owned memory, owned by the operation's [`Then::Owned`].
     Region(Region),
+    /// Non-contiguous scatter-gather buffer list for vectored sends.
+    Vectored(VectoredBuf),
 }
 
 impl From<IoBuf> for Buf {
     fn from(buf: IoBuf) -> Self {
         Self::Vec(buf)
+    }
+}
+
+impl From<VectoredBuf> for Buf {
+    fn from(buf: VectoredBuf) -> Self {
+        Self::Vectored(buf)
     }
 }
 
@@ -854,6 +1003,7 @@ impl Buf {
         match self {
             Self::Vec(buf) => buf.bytes.len(),
             Self::Region(region) => region.len,
+            Self::Vectored(buf) => buf.total_bytes(),
         }
     }
 
@@ -861,6 +1011,7 @@ impl Buf {
         match self {
             Self::Vec(buf) => buf.filled,
             Self::Region(region) => region.filled,
+            Self::Vectored(_) => 0,
         }
     }
 
@@ -868,6 +1019,7 @@ impl Buf {
         match self {
             Self::Vec(buf) => buf.filled = filled,
             Self::Region(region) => region.filled = filled,
+            Self::Vectored(_) => {}
         }
     }
 
@@ -887,15 +1039,17 @@ impl Buf {
             // SAFETY: the `IoMemory` contract: `len` initialized bytes, exclusively the operation's,
             // alive while the operation's continuation holds the value.
             Self::Region(region) => unsafe { std::slice::from_raw_parts(region.ptr, region.len) },
+            Self::Vectored(_) => unreachable!("vectored buffers are non-contiguous"),
         }
     }
 
-    /// The total bytes a write or send will move: `filled` for an [`IoBuf`], or `len` for
-    /// caller-owned memory.
+    /// The total bytes a write or send will move: `filled` for an [`IoBuf`], `len` for
+    /// caller-owned memory, or `total_bytes` for a [`VectoredBuf`].
     pub(crate) fn write_len(&self) -> usize {
         match self {
             Self::Vec(buf) => buf.filled,
             Self::Region(region) => region.len,
+            Self::Vectored(buf) => buf.total_bytes(),
         }
     }
 
@@ -906,14 +1060,16 @@ impl Buf {
             Self::Region(region) => unsafe {
                 std::slice::from_raw_parts_mut(region.ptr, region.len)
             },
+            Self::Vectored(_) => unreachable!("vectored buffers are read-only"),
         }
     }
 
     /// The kernel may still touch the memory, so it must never be freed or returned: a buffer is
     /// leaked and the operation ends with an empty one; caller-owned memory is marked, and its
-    /// continuation is told to leak the value it holds.
+    /// continuation is told to leak the value it holds; a vectored buffer leaks all of its slice
+    /// references without dropping them.
     #[cfg_attr(
-        not(windows),
+        not(any(windows, test)),
         allow(
             dead_code,
             reason = "only the Windows engine ends operations that may still be in the kernel"
@@ -923,6 +1079,7 @@ impl Buf {
         match self {
             Self::Vec(buf) => std::mem::forget(std::mem::take(&mut buf.bytes)),
             Self::Region(region) => region.leaked = true,
+            Self::Vectored(buf) => std::mem::forget(std::mem::take(buf)),
         }
     }
 
@@ -1011,6 +1168,12 @@ fn run_continuation(mut buf: Buf, then: Then, fills: bool, result: io::Result<us
             };
             then(IoDone { buf, result })
         }
+        Then::Vectored(then) => {
+            let Buf::Vectored(buf) = buf else {
+                unreachable!("a Then::Vectored is paired with a VectoredBuf")
+            };
+            then(IoDoneVectored { buf, result })
+        }
         Then::Sock(then) => then(result.map(owned_sock)),
         Then::File(then) => then(result.map(owned_file)),
         Then::Unit(then) => then(result.map(|_| ())),
@@ -1026,6 +1189,34 @@ fn run_continuation(mut buf: Buf, then: Then, fills: bool, result: io::Result<us
             let leaked = buf.is_leaked();
             then.conclude(result, buf.filled(), leaked)
         }
+        Then::Frame {
+            frame,
+            kind,
+            deliver,
+        } => {
+            let outcome = match kind {
+                FrameOutcomeKind::Io => {
+                    if fills && let Ok(n) = result {
+                        buf.set_filled(n);
+                    }
+                    let Buf::Vec(buf) = buf else {
+                        unreachable!("a FrameOutcomeKind::Io submission carries an IoBuf")
+                    };
+                    RawOutcome::Io(IoDone { buf, result })
+                }
+                FrameOutcomeKind::Vectored => {
+                    let Buf::Vectored(buf) = buf else {
+                        unreachable!(
+                            "a FrameOutcomeKind::Vectored submission carries a VectoredBuf"
+                        )
+                    };
+                    RawOutcome::Vectored(IoDoneVectored { buf, result })
+                }
+                FrameOutcomeKind::Sock => RawOutcome::Sock(result.map(owned_sock)),
+                FrameOutcomeKind::Unit => RawOutcome::Unit(result.map(|_| ())),
+            };
+            deliver(frame, outcome)
+        }
         #[cfg(test)]
         Then::Raw(then) => then(result),
     }
@@ -1040,6 +1231,10 @@ pub(crate) trait Engine: Send + Sync {
     ///
     /// `taken` is set the moment the engine holds the operation (it will be reaped): an unwind after that is not a
     /// refusal, and the caller keeps the operation's counts.
+    #[allow(
+        clippy::result_large_err,
+        reason = "SubmitRefused returns Buf inline so both hot-path submissions and refusals avoid heap allocation"
+    )]
     fn submit(
         &self,
         request: Request,
@@ -1587,6 +1782,89 @@ fn refused_io(refused: SubmitRefused) -> Refused<IoThen, IoBuf> {
     Refused { error, then, buf }
 }
 
+fn refused_vectored(refused: SubmitRefused) -> Refused<Continuation<IoDoneVectored>, VectoredBuf> {
+    let SubmitRefused { error, buf, then } = refused;
+    let Buf::Vectored(buf) = buf else {
+        unreachable!("a vectored send submission always carries a VectoredBuf")
+    };
+    let Then::Vectored(then) = then else {
+        unreachable!("a vectored send submission always carries Then::Vectored")
+    };
+    Refused { error, then, buf }
+}
+
+fn refused_frame_io<F: Frame>(refused: SubmitRefused) -> Refused<TypedFrame<F>, IoBuf> {
+    let SubmitRefused { error, buf, then } = refused;
+    let Buf::Vec(buf) = buf else {
+        unreachable!("a frame IoBuf submission always carries an IoBuf")
+    };
+    let Then::Frame { frame, .. } = then else {
+        unreachable!("a frame submission always carries Then::Frame")
+    };
+    let then = frame
+        .downcast::<F>()
+        .unwrap_or_else(|_| unreachable!("FrameBox concrete type matches refused_frame_io::<F>"));
+    Refused { error, then, buf }
+}
+
+fn refused_frame_vectored<F: Frame>(refused: SubmitRefused) -> Refused<TypedFrame<F>, VectoredBuf> {
+    let SubmitRefused { error, buf, then } = refused;
+    let Buf::Vectored(buf) = buf else {
+        unreachable!("a frame vectored submission always carries a VectoredBuf")
+    };
+    let Then::Frame { frame, .. } = then else {
+        unreachable!("a frame submission always carries Then::Frame")
+    };
+    let then = frame.downcast::<F>().unwrap_or_else(|_| {
+        unreachable!("FrameBox concrete type matches refused_frame_vectored::<F>")
+    });
+    Refused { error, then, buf }
+}
+
+fn refused_frame_unit<F: Frame>(refused: SubmitRefused) -> Refused<TypedFrame<F>> {
+    let SubmitRefused { error, then, .. } = refused;
+    let Then::Frame { frame, .. } = then else {
+        unreachable!("a frame submission always carries Then::Frame")
+    };
+    let then = frame
+        .downcast::<F>()
+        .unwrap_or_else(|_| unreachable!("FrameBox concrete type matches refused_frame_unit::<F>"));
+    Refused {
+        error,
+        then,
+        buf: (),
+    }
+}
+
+/// Validates a [`VectoredBuf`] before touching the engine.
+fn validate_vectored_buf(buf: &VectoredBuf) -> io::Result<()> {
+    if buf.is_empty() || buf.total_bytes() == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a vectored send requires at least 1 byte",
+        ));
+    }
+    if buf.len() > MAX_IO_SLICES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "vectored send slice count {} exceeds maximum {MAX_IO_SLICES}",
+                buf.len()
+            ),
+        ));
+    }
+    if buf.total_bytes() > MAX_PIECE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "vectored send total length {} exceeds maximum {MAX_PIECE}",
+                buf.total_bytes()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn refused_owned<B: Send + 'static>(
     refused: SubmitRefused,
 ) -> Refused<Continuation<IoDoneOwned<B>>, B> {
@@ -1800,10 +2078,18 @@ impl AsyncIo {
         downstream.push(key.into_box());
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "SubmitRefused returns Buf inline so both hot-path submissions and refusals avoid heap allocation"
+    )]
     fn submit(&self, request: Request, buf: Buf, then: Then) -> Result<(), SubmitRefused> {
         self.submit_with(request, buf, then, None).map(|_| ())
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "SubmitRefused returns Buf inline so both hot-path submissions and refusals avoid heap allocation"
+    )]
     fn submit_with(
         &self,
         request: Request,
@@ -2131,6 +2417,101 @@ impl AsyncIo {
         .map_err(refused_io)
     }
 
+    /// As [`send_with`](Self::send_with), delivering [`IoDone`] directly into a reusable
+    /// [`IoFrame`] without allocating a boxed closure.
+    ///
+    /// On refusal nothing starts, and `frame` and `buf` are returned intact in [`Refused`].
+    pub fn send_frame_with<F: IoFrame<IoDone>>(
+        &self,
+        socket: RawSock,
+        buf: IoBuf,
+        options: OpOptions,
+        frame: TypedFrame<F>,
+    ) -> Result<OpId, Refused<TypedFrame<F>, IoBuf>> {
+        if buf.filled > buf.bytes.len() {
+            return Err(Refused {
+                error: invalid("filled is beyond the buffer"),
+                then: frame,
+                buf,
+            });
+        }
+        let piece = self.send_piece;
+        let sock = raw_sock(socket);
+        self.submit_with(
+            Request::Send { sock, piece },
+            buf.into(),
+            Then::io_frame(frame),
+            options.limit,
+        )
+        .map_err(refused_frame_io::<F>)
+    }
+
+    /// Sends all non-contiguous slices in `buf` on a connected socket, bounded by `options`,
+    /// returning the [`OpId`] that [`cancel`](Self::cancel) takes.
+    ///
+    /// Each individual kernel submission window is clamped to at most
+    /// [`AsyncIoOptions::send_piece`] bytes, advancing across short writes until all bytes move,
+    /// an error occurs, the limit passes, or the operation is cancelled. Refuses an empty buffer,
+    /// more than [`MAX_IO_SLICES`] slices, or a total byte length above [`MAX_PIECE`] before
+    /// touching the engine, returning `then` and `buf` untouched in [`Refused`].
+    #[allow(
+        clippy::result_large_err,
+        reason = "Refused returns the caller's inline VectoredBuf by value with zero allocation on refusal"
+    )]
+    pub fn send_vectored_with(
+        &self,
+        socket: RawSock,
+        buf: VectoredBuf,
+        options: OpOptions,
+        then: Continuation<IoDoneVectored>,
+    ) -> Result<OpId, Refused<Continuation<IoDoneVectored>, VectoredBuf>> {
+        if let Err(error) = validate_vectored_buf(&buf) {
+            return Err(Refused { error, then, buf });
+        }
+        let piece = self.send_piece;
+        let sock = raw_sock(socket);
+        self.submit_with(
+            Request::SendVectored { sock, piece },
+            buf.into(),
+            Then::Vectored(then),
+            options.limit,
+        )
+        .map_err(refused_vectored)
+    }
+
+    /// As [`send_vectored_with`](Self::send_vectored_with), delivering [`IoDoneVectored`] directly
+    /// into a reusable [`IoFrame`] without allocating a boxed closure.
+    ///
+    /// On refusal nothing starts, and `frame` and `buf` are returned intact in [`Refused`].
+    #[allow(
+        clippy::result_large_err,
+        reason = "Refused returns the caller's inline VectoredBuf and TypedFrame by value with zero allocation on refusal"
+    )]
+    pub fn send_vectored_frame_with<F: IoFrame<IoDoneVectored>>(
+        &self,
+        socket: RawSock,
+        buf: VectoredBuf,
+        options: OpOptions,
+        frame: TypedFrame<F>,
+    ) -> Result<OpId, Refused<TypedFrame<F>, VectoredBuf>> {
+        if let Err(error) = validate_vectored_buf(&buf) {
+            return Err(Refused {
+                error,
+                then: frame,
+                buf,
+            });
+        }
+        let piece = self.send_piece;
+        let sock = raw_sock(socket);
+        self.submit_with(
+            Request::SendVectored { sock, piece },
+            buf.into(),
+            Then::vectored_frame(frame),
+            options.limit,
+        )
+        .map_err(refused_frame_vectored::<F>)
+    }
+
     /// As [`recv`](Self::recv), bounded by `options`, and returning the [`OpId`] that
     /// [`cancel`](Self::cancel) takes. A receive that ends early (limit or cancel) took no bytes
     /// from the socket (`filled` is 0, and the error's byte count is 0), and the socket is usable
@@ -2154,6 +2535,27 @@ impl AsyncIo {
         .map_err(refused_io)
     }
 
+    /// As [`recv_with`](Self::recv_with), delivering [`IoDone`] directly into a reusable
+    /// [`IoFrame`] without allocating a boxed closure.
+    ///
+    /// On refusal nothing starts, and `frame` and `buf` are returned intact in [`Refused`].
+    pub fn recv_frame_with<F: IoFrame<IoDone>>(
+        &self,
+        socket: RawSock,
+        buf: IoBuf,
+        options: OpOptions,
+        frame: TypedFrame<F>,
+    ) -> Result<OpId, Refused<TypedFrame<F>, IoBuf>> {
+        let sock = raw_sock(socket);
+        self.submit_with(
+            Request::Recv { sock },
+            buf.into(),
+            Then::io_frame(frame),
+            options.limit,
+        )
+        .map_err(refused_frame_io::<F>)
+    }
+
     /// As [`accept`](Self::accept), bounded by `options`, and returning the [`OpId`] that
     /// [`cancel`](Self::cancel) takes. The listener accepts again afterwards.
     ///
@@ -2172,6 +2574,26 @@ impl AsyncIo {
             options.limit,
         )
         .map_err(refused_sock)
+    }
+
+    /// As [`accept_with`](Self::accept_with), delivering `io::Result<OwnedSock>` directly into a
+    /// reusable [`IoFrame`] without allocating a boxed closure.
+    ///
+    /// On refusal nothing starts, and `frame` is returned intact in [`Refused`].
+    pub fn accept_frame_with<F: IoFrame<io::Result<OwnedSock>>>(
+        &self,
+        listener: RawSock,
+        options: OpOptions,
+        frame: TypedFrame<F>,
+    ) -> Result<OpId, Refused<TypedFrame<F>>> {
+        let listener = raw_sock(listener);
+        self.submit_with(
+            Request::Accept { listener },
+            IoBuf::default().into(),
+            Then::sock_frame(frame),
+            options.limit,
+        )
+        .map_err(refused_frame_unit::<F>)
     }
 
     /// As [`connect`](Self::connect), bounded by `options`, and returning the [`OpId`] that
@@ -2194,6 +2616,27 @@ impl AsyncIo {
             options.limit,
         )
         .map_err(refused_unit)
+    }
+
+    /// As [`connect_with`](Self::connect_with), delivering `io::Result<()>` directly into a
+    /// reusable [`IoFrame`] without allocating a boxed closure.
+    ///
+    /// On refusal nothing starts, and `frame` is returned intact in [`Refused`].
+    pub fn connect_frame_with<F: IoFrame<io::Result<()>>>(
+        &self,
+        socket: RawSock,
+        to: SocketAddr,
+        options: OpOptions,
+        frame: TypedFrame<F>,
+    ) -> Result<OpId, Refused<TypedFrame<F>>> {
+        let sock = raw_sock(socket);
+        self.submit_with(
+            Request::Connect { sock, to },
+            IoBuf::default().into(),
+            Then::unit_frame(frame),
+            options.limit,
+        )
+        .map_err(refused_frame_unit::<F>)
     }
 
     /// Asks for the operation `id` names to end early. A request: it returns at once, from any
@@ -2604,6 +3047,42 @@ impl AsyncIo {
         #[cfg(windows)]
         {
             self.engine.new_socket(to).map(owned_sock)
+        }
+    }
+
+    /// Enables or disables Nagle's algorithm (`IPPROTO_TCP` / `TCP_NODELAY`) on `socket`.
+    ///
+    /// This is a synchronous socket option call; nothing is enqueued and [`pending`](Self::pending)
+    /// is unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns the operating system's error if `socket` is invalid or does not support
+    /// `TCP_NODELAY`.
+    pub fn set_tcp_nodelay(&self, socket: RawSock, nodelay: bool) -> io::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let value: libc::c_int = libc::c_int::from(nodelay);
+            // SAFETY: `value` is a live `c_int` of size `size_of::<libc::c_int>()` for
+            // `IPPROTO_TCP` / `TCP_NODELAY`.
+            let rc = unsafe {
+                libc::setsockopt(
+                    socket,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_NODELAY,
+                    std::ptr::from_ref(&value).cast(),
+                    size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+            if rc < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        }
+        #[cfg(windows)]
+        {
+            self.engine.set_tcp_nodelay(raw_sock(socket), nodelay)
         }
     }
 
@@ -4500,6 +4979,318 @@ mod tests {
             }
             assert_eq!(io.panicked(), 1);
             assert_eq!(io.pending(), 0);
+        }
+    }
+
+    #[test]
+    fn io_frame_conclude_delivers_all_outcome_kinds_and_contains_panics() {
+        use super::{
+            IoDoneVectored, IoFrame, OwnedSlice, OwnedSock, VectoredBuf, conclude, is_lost,
+            take_lost,
+        };
+        use bytes::Bytes;
+
+        struct CaptureFrame<O> {
+            tag: u64,
+            outcome: Option<O>,
+        }
+        impl<O: Send + 'static> Frame for CaptureFrame<O> {}
+        impl<O: Send + 'static> IoFrame<O> for CaptureFrame<O> {
+            fn complete_io(&mut self, header: &mut FrameHeader, outcome: O) {
+                assert_eq!(header.id_hash(), self.tag);
+                self.outcome = Some(outcome);
+            }
+        }
+
+        // IoDone with fills = true (recv path).
+        let frame = TypedFrame::new(
+            FrameHeader::new(11),
+            CaptureFrame::<IoDone> {
+                tag: 11,
+                outcome: None,
+            },
+        );
+        let out = conclude(
+            IoBuf {
+                bytes: vec![0xAA; 8],
+                filled: 0,
+            }
+            .into(),
+            Then::io_frame(frame),
+            true,
+            Ok(5),
+        );
+        let typed = out
+            .downcast::<CaptureFrame<IoDone>>()
+            .expect("IoDone frame");
+        let done = typed.into_inner().1.outcome.expect("outcome stored");
+        assert_eq!(done.result.unwrap(), 5);
+        assert_eq!(done.buf.filled, 5);
+        assert_eq!(done.buf.bytes.len(), 8);
+
+        // IoDoneVectored.
+        let mut vbuf = VectoredBuf::new();
+        vbuf.push(OwnedSlice::from_bytes(Bytes::from_static(b"abc")))
+            .unwrap();
+        vbuf.push(OwnedSlice::from_bytes(Bytes::from_static(b"defg")))
+            .unwrap();
+        let frame = TypedFrame::new(
+            FrameHeader::new(22),
+            CaptureFrame::<IoDoneVectored> {
+                tag: 22,
+                outcome: None,
+            },
+        );
+        let out = conclude(vbuf.into(), Then::vectored_frame(frame), false, Ok(7));
+        let typed = out
+            .downcast::<CaptureFrame<IoDoneVectored>>()
+            .expect("IoDoneVectored frame");
+        let done = typed.into_inner().1.outcome.expect("outcome stored");
+        assert_eq!(done.result.unwrap(), 7);
+        assert_eq!(done.buf.len(), 2);
+        assert_eq!(done.buf.total_bytes(), 7);
+
+        // io::Result<OwnedSock> (error path, no fake fd closed).
+        let frame = TypedFrame::new(
+            FrameHeader::new(33),
+            CaptureFrame::<io::Result<OwnedSock>> {
+                tag: 33,
+                outcome: None,
+            },
+        );
+        let out = conclude(
+            IoBuf::default().into(),
+            Then::sock_frame(frame),
+            false,
+            Err(io::Error::from(io::ErrorKind::ConnectionAborted)),
+        );
+        let typed = out
+            .downcast::<CaptureFrame<io::Result<OwnedSock>>>()
+            .expect("sock frame");
+        let err = typed
+            .into_inner()
+            .1
+            .outcome
+            .expect("outcome stored")
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+
+        // io::Result<()>.
+        let frame = TypedFrame::new(
+            FrameHeader::new(44),
+            CaptureFrame::<io::Result<()>> {
+                tag: 44,
+                outcome: None,
+            },
+        );
+        let out = conclude(
+            IoBuf::default().into(),
+            Then::unit_frame(frame),
+            false,
+            Ok(0),
+        );
+        let typed = out
+            .downcast::<CaptureFrame<io::Result<()>>>()
+            .expect("unit frame");
+        assert!(
+            typed
+                .into_inner()
+                .1
+                .outcome
+                .expect("outcome stored")
+                .is_ok()
+        );
+
+        // Panicking complete_io is contained as a Lost frame.
+        struct PanicIoFrame;
+        impl Frame for PanicIoFrame {}
+        impl IoFrame<io::Result<()>> for PanicIoFrame {
+            fn complete_io(&mut self, _header: &mut FrameHeader, _outcome: io::Result<()>) {
+                panic!("boom inside complete_io");
+            }
+        }
+        take_lost();
+        let out = conclude(
+            IoBuf::default().into(),
+            Then::unit_frame(TypedFrame::new(FrameHeader::new(55), PanicIoFrame)),
+            false,
+            Ok(0),
+        );
+        assert!(is_lost(&out));
+        assert_eq!(take_lost(), 1);
+    }
+
+    #[test]
+    fn io_frame_and_vectored_refusals_return_exact_frame_and_buf_untouched() {
+        use super::{IoDoneVectored, IoFrame, OwnedSlice, OwnedSock, VectoredBuf};
+        use bytes::Bytes;
+
+        struct TagIoFrame<O> {
+            token: u64,
+            called: Arc<AtomicBool>,
+            _marker: std::marker::PhantomData<O>,
+        }
+        impl<O: Send + 'static> Frame for TagIoFrame<O> {}
+        impl<O: Send + 'static> IoFrame<O> for TagIoFrame<O> {
+            fn complete_io(&mut self, _header: &mut FrameHeader, _outcome: O) {
+                self.called.store(true, Ordering::Release);
+            }
+        }
+        fn mk_frame<O: Send + 'static>(token: u64) -> (TypedFrame<TagIoFrame<O>>, Arc<AtomicBool>) {
+            let called = Arc::new(AtomicBool::new(false));
+            let frame = TypedFrame::new(
+                FrameHeader::new(token),
+                TagIoFrame {
+                    token,
+                    called: called.clone(),
+                    _marker: std::marker::PhantomData,
+                },
+            );
+            (frame, called)
+        }
+
+        let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9));
+
+        for io in all_backends() {
+            // Empty VectoredBuf refused at entry for both closure and frame variants.
+            let called = Arc::new(AtomicBool::new(false));
+            let c = called.clone();
+            let refused = io
+                .send_vectored_with(
+                    dummy_sock(),
+                    VectoredBuf::new(),
+                    OpOptions::default(),
+                    Box::new(move |_| {
+                        c.store(true, Ordering::Release);
+                        unreachable!()
+                    }),
+                )
+                .unwrap_err();
+            assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+            assert!(refused.buf.is_empty());
+            assert!(!called.load(Ordering::Acquire));
+
+            let (frame, fcalled) = mk_frame::<IoDoneVectored>(101);
+            let refused = io
+                .send_vectored_frame_with(
+                    dummy_sock(),
+                    VectoredBuf::new(),
+                    OpOptions::default(),
+                    frame,
+                )
+                .unwrap_err();
+            assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+            assert!(refused.buf.is_empty());
+            assert_eq!(refused.then.header().id_hash(), 101);
+            assert_eq!(refused.then.into_inner().1.token, 101);
+            assert!(!fcalled.load(Ordering::Acquire));
+
+            // Total length > MAX_PIECE refused at entry using 64 clones of one 34 MiB Bytes.
+            let chunk = Bytes::from(vec![0x5A; 34 * 1024 * 1024]);
+            let mut oversized = VectoredBuf::new();
+            for _ in 0..super::MAX_IO_SLICES {
+                oversized
+                    .push(OwnedSlice::from_bytes(chunk.clone()))
+                    .unwrap();
+            }
+            assert!(oversized.total_bytes() > MAX_PIECE);
+            let (frame, fcalled) = mk_frame::<IoDoneVectored>(102);
+            let refused = io
+                .send_vectored_frame_with(dummy_sock(), oversized, OpOptions::default(), frame)
+                .unwrap_err();
+            assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+            assert!(refused.error.to_string().contains(&MAX_PIECE.to_string()));
+            assert_eq!(refused.buf.len(), super::MAX_IO_SLICES);
+            assert_eq!(refused.then.into_inner().1.token, 102);
+            assert!(!fcalled.load(Ordering::Acquire));
+
+            // send_frame_with refuses filled > bytes.len() at entry.
+            let (frame, fcalled) = mk_frame::<IoDone>(103);
+            let refused = io
+                .send_frame_with(
+                    dummy_sock(),
+                    IoBuf {
+                        bytes: vec![1, 2, 3],
+                        filled: 4,
+                    },
+                    OpOptions::default(),
+                    frame,
+                )
+                .unwrap_err();
+            assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(refused.buf.bytes, vec![1, 2, 3]);
+            assert_eq!(refused.buf.filled, 4);
+            assert_eq!(refused.then.into_inner().1.token, 103);
+            assert!(!fcalled.load(Ordering::Acquire));
+
+            // Completed source refuses every *_frame_with and send_vectored_with untouched.
+            io.complete();
+
+            let (frame, fcalled) = mk_frame::<IoDone>(201);
+            let refused = io
+                .recv_frame_with(
+                    dummy_sock(),
+                    IoBuf {
+                        bytes: vec![0; 16],
+                        filled: 0,
+                    },
+                    OpOptions::default(),
+                    frame,
+                )
+                .unwrap_err();
+            assert_eq!(refused.error.kind(), io::ErrorKind::Other);
+            assert_eq!(refused.buf.bytes.len(), 16);
+            assert_eq!(refused.then.into_inner().1.token, 201);
+            assert!(!fcalled.load(Ordering::Acquire));
+
+            let (frame, fcalled) = mk_frame::<IoDone>(202);
+            let refused = io
+                .send_frame_with(
+                    dummy_sock(),
+                    IoBuf {
+                        bytes: vec![9; 4],
+                        filled: 4,
+                    },
+                    OpOptions::default(),
+                    frame,
+                )
+                .unwrap_err();
+            assert_eq!(refused.error.kind(), io::ErrorKind::Other);
+            assert_eq!(refused.buf.bytes, vec![9; 4]);
+            assert_eq!(refused.then.into_inner().1.token, 202);
+            assert!(!fcalled.load(Ordering::Acquire));
+
+            let mut small = VectoredBuf::new();
+            small
+                .push(OwnedSlice::from_bytes(Bytes::from_static(b"hi")))
+                .unwrap();
+            let (frame, fcalled) = mk_frame::<IoDoneVectored>(203);
+            let refused = io
+                .send_vectored_frame_with(dummy_sock(), small, OpOptions::default(), frame)
+                .unwrap_err();
+            assert_eq!(refused.error.kind(), io::ErrorKind::Other);
+            assert_eq!(refused.buf.get(0), Some(b"hi".as_slice()));
+            assert_eq!(refused.then.into_inner().1.token, 203);
+            assert!(!fcalled.load(Ordering::Acquire));
+
+            let (frame, fcalled) = mk_frame::<io::Result<OwnedSock>>(204);
+            let refused = io
+                .accept_frame_with(dummy_sock(), OpOptions::default(), frame)
+                .unwrap_err();
+            assert_eq!(refused.error.kind(), io::ErrorKind::Other);
+            assert_eq!(refused.then.into_inner().1.token, 204);
+            assert!(!fcalled.load(Ordering::Acquire));
+
+            let (frame, fcalled) = mk_frame::<io::Result<()>>(205);
+            let refused = io
+                .connect_frame_with(dummy_sock(), addr, OpOptions::default(), frame)
+                .unwrap_err();
+            assert_eq!(refused.error.kind(), io::ErrorKind::Other);
+            assert_eq!(refused.then.into_inner().1.token, 205);
+            assert!(!fcalled.load(Ordering::Acquire));
+
+            assert_eq!(io.pending(), 0);
+            assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
         }
     }
 }

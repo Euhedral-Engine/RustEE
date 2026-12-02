@@ -19,9 +19,9 @@ from there. Like the rest of the control plane it owns no thread and nothing in 
 | Item | What it is |
 |---|---|
 | [`AsyncIo`](src/lib.rs) | A `LatticeSource` of continuations behind file and socket operations, with `AsyncIoOptions` and `IoBackend`. |
-| `IoBuf`, `IoDone`, `IoThen`, `IoMemory`, `IoDoneOwned`, `Refused`, `OpenSpec` (`Create`), `DirEntry`, `DirEntryKind` | The buffer, the result, the continuation, the refusal error (handing the continuation and buffer back), the owned-memory contract, and directory entry types. |
+| `IoBuf`, `IoDone`, `IoThen`, `IoMemory`, `IoDoneOwned`, `OwnedSlice`, `VectoredBuf`, `IoDoneVectored`, `Refused`, `OpenSpec` (`Create`), `DirEntry`, `DirEntryKind` | The buffer, vectored scatter-gather buffer, result, continuation, refusal error (handing the continuation and buffer back), owned-memory contract, and directory entry types. |
 | `RawFile`, `RawSock`, `OwnedFile`, `OwnedSock` | The handle aliases of the platform. |
-| `Continuation` | What turns a completed operation's result into the next frame. |
+| `Continuation`, `IoFrame` | Closure-based and zero-allocation reusable-frame continuations for completed operations. |
 | [`uring`](src/uring.rs) | The io_uring engine, on Linux and Android. |
 | [`positional`](src/positional.rs) | The fallback engine, on Linux and Android, for a system that refuses io_uring. |
 | [`win`](src/win/mod.rs) | The Windows engines: IoRing and completion ports. |

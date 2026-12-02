@@ -30,9 +30,10 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Networking::WinSock::{
     AF_INET, AF_INET6, INVALID_SOCKET, IPPROTO_TCP, LPFN_ACCEPTEX, LPFN_CONNECTEX,
     SIO_GET_EXTENSION_FUNCTION_POINTER, SO_UPDATE_ACCEPT_CONTEXT, SO_UPDATE_CONNECT_CONTEXT,
-    SOCK_STREAM, SOCKADDR, SOCKADDR_STORAGE, SOCKET, SOL_SOCKET, WSA_FLAG_NO_HANDLE_INHERIT,
-    WSA_FLAG_OVERLAPPED, WSABUF, WSADATA, WSAID_ACCEPTEX, WSAID_CONNECTEX, WSAIoctl, WSARecv,
-    WSASend, WSASendTo, WSASocketW, WSAStartup, bind, closesocket, getsockname, setsockopt,
+    SOCK_STREAM, SOCKADDR, SOCKADDR_STORAGE, SOCKET, SOL_SOCKET, TCP_NODELAY,
+    WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED, WSABUF, WSADATA, WSAID_ACCEPTEX,
+    WSAID_CONNECTEX, WSAIoctl, WSARecv, WSASend, WSASendTo, WSASocketW, WSAStartup, bind,
+    closesocket, getsockname, setsockopt,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CREATE_ALWAYS, CREATE_NEW, CreateDirectoryW, CreateFileW,
@@ -61,11 +62,15 @@ use windows_sys::Win32::System::Threading::{PTP_CALLBACK_INSTANCE, TrySubmitThre
 use super::super::{Create, DirEntry, DirEntryKind, OpenSpec};
 use super::sys::{
     ACCEPT_BUF, BuildError, Cqe, Handle, HandleMode, Overlapped, Packet, RingProbe, SockAddr, Sys,
-    hresult_error, is_nt_warning, socket_status_error, verbatim_path,
+    WsaBuf, hresult_error, is_nt_warning, socket_status_error, verbatim_path,
 };
 
 const _: () = assert!(size_of::<Overlapped>() == size_of::<OVERLAPPED>());
 const _: () = assert!(align_of::<Overlapped>() == align_of::<OVERLAPPED>());
+const _: () = assert!(size_of::<WsaBuf>() == size_of::<WSABUF>());
+const _: () = assert!(align_of::<WsaBuf>() == align_of::<WSABUF>());
+const _: () = assert!(std::mem::offset_of!(WsaBuf, len) == std::mem::offset_of!(WSABUF, len));
+const _: () = assert!(std::mem::offset_of!(WsaBuf, buf) == std::mem::offset_of!(WSABUF, buf));
 
 const ERROR_IO_PENDING: i32 = 997;
 const WSAEINVAL: i32 = 10022;
@@ -598,6 +603,30 @@ impl Sys for RealSys {
         started(status == 0, ov)
     }
 
+    unsafe fn send_vectored(
+        &self,
+        sock: Handle,
+        bufs: *const WsaBuf,
+        count: u32,
+        ov: *mut Overlapped,
+    ) -> io::Result<()> {
+        // SAFETY: `WsaBuf` matches `WSABUF` layout (statically asserted above); the caller
+        // guarantees `bufs` (`count` entries), their backing slices, and `ov` stay valid until the
+        // overlapped completion arrives.
+        let status = unsafe {
+            WSASend(
+                sock as SOCKET,
+                bufs.cast::<WSABUF>(),
+                count,
+                null_mut(),
+                0,
+                ov.cast(),
+                None,
+            )
+        };
+        started(status == 0, ov)
+    }
+
     unsafe fn recv(
         &self,
         sock: Handle,
@@ -799,6 +828,22 @@ impl Sys for RealSys {
                 SO_UPDATE_CONNECT_CONTEXT,
                 null(),
                 0,
+            )
+        };
+        io_status(status)
+    }
+
+    fn set_tcp_nodelay(&self, sock: Handle, nodelay: bool) -> io::Result<()> {
+        let value: i32 = i32::from(nodelay);
+        // SAFETY: `value` is a live `i32` (`BOOL` / `int`) of size `size_of::<i32>()` for
+        // `IPPROTO_TCP` / `TCP_NODELAY`.
+        let status = unsafe {
+            setsockopt(
+                sock as SOCKET,
+                IPPROTO_TCP,
+                TCP_NODELAY,
+                std::ptr::from_ref(&value).cast(),
+                size_of::<i32>() as i32,
             )
         };
         io_status(status)

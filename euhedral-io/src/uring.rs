@@ -38,9 +38,9 @@ use super::linux::{
     parse_getdents64,
 };
 use super::{
-    AsyncIo, Buf, Cancelled, Create, DirEntry, DirEntryKind, Engine, IoBackend, LimitPassed,
-    MAX_PIECE, OpId, OpenSpec, Request, SubmitRefused, Then, conclude as conclude_io,
-    conclude_dir_list, note_stray,
+    AsyncIo, Buf, Cancelled, Create, DirEntry, DirEntryKind, Engine, INLINE_IO_SLICES, IoBackend,
+    LimitPassed, MAX_PIECE, OpId, OpenSpec, Request, SubmitRefused, Then, VectoredBuf,
+    VectoredCursor, conclude as conclude_io, conclude_dir_list, note_stray,
 };
 
 /// Entries of each ring's submission queue (its completion queue has twice as many).
@@ -372,6 +372,81 @@ impl ListState {
     }
 }
 
+/// Scatter-gather `iovec` backing for `IORING_OP_SENDMSG`, stored inline up to
+/// [`INLINE_IO_SLICES`] and heap-allocated for overflow counts (`9..=MAX_IO_SLICES`).
+enum IovecStorage {
+    Inline([libc::iovec; INLINE_IO_SLICES]),
+    Heap(Box<[libc::iovec]>),
+}
+
+impl IovecStorage {
+    fn for_len(len: usize) -> Self {
+        let zero = libc::iovec {
+            iov_base: std::ptr::null_mut(),
+            iov_len: 0,
+        };
+        if len <= INLINE_IO_SLICES {
+            Self::Inline([zero; INLINE_IO_SLICES])
+        } else {
+            Self::Heap(vec![zero; len].into_boxed_slice())
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [libc::iovec] {
+        match self {
+            Self::Inline(arr) => arr,
+            Self::Heap(boxed) => boxed,
+        }
+    }
+}
+
+/// `msghdr` and `iovec` storage owned exclusively by one in-flight `SendVectored` `Op`.
+///
+/// Never self-referential before `OpSlab::open` moves `Op` into its stable `OpCell` address;
+/// [`prepare`](Self::prepare) populates `iovecs` and `msghdr` in place inside `OpSlab::open`'s
+/// `build` callback and `reap_one`'s `with_op_mut` closure.
+struct SendMsgBuf {
+    iovecs: IovecStorage,
+    msghdr: libc::msghdr,
+}
+
+// SAFETY: `SendMsgBuf` is owned exclusively by one `Op` inside its `OpCell` (mutated only under
+// `State::Idle` before publication and `State::Busy` on reap); its pointers are populated only
+// once `Op` rests at its stable `OpCell` address and refer only to `self.iovecs` and `Op::buf`.
+unsafe impl Send for SendMsgBuf {}
+
+impl SendMsgBuf {
+    fn new(slice_count: usize) -> Self {
+        Self {
+            iovecs: IovecStorage::for_len(slice_count),
+            // SAFETY: `libc::msghdr` is a C struct of pointers and integers; all zeros is a valid
+            // empty message header.
+            msghdr: unsafe { std::mem::zeroed() },
+        }
+    }
+
+    fn prepare(
+        &mut self,
+        buf: &VectoredBuf,
+        cursor: VectoredCursor,
+        window_limit: usize,
+    ) -> *const libc::msghdr {
+        let iov_slice = self.iovecs.as_mut_slice();
+        let mut count = 0usize;
+        cursor.for_each_window_segment(buf, window_limit, |ptr, len| {
+            iov_slice[count] = libc::iovec {
+                iov_base: ptr.cast_mut().cast(),
+                iov_len: len,
+            };
+            count += 1;
+        });
+        debug_assert!(count > 0, "vectored send window must cover at least 1 byte");
+        self.msghdr.msg_iov = iov_slice.as_mut_ptr();
+        self.msghdr.msg_iovlen = count as _;
+        std::ptr::from_ref(&self.msghdr)
+    }
+}
+
 enum Kind {
     Read {
         fd: RawFd,
@@ -387,6 +462,13 @@ enum Kind {
         fd: RawFd,
         /// The most bytes of one piece.
         piece: usize,
+    },
+    SendVectored {
+        fd: RawFd,
+        /// The most bytes of one piece.
+        piece: usize,
+        cursor: VectoredCursor,
+        msg: SendMsgBuf,
     },
     Recv {
         fd: RawFd,
@@ -587,6 +669,21 @@ impl Op {
                 .flags(libc::MSG_NOSIGNAL)
                 .build()
             }
+            Kind::SendVectored {
+                fd,
+                piece: whole,
+                cursor,
+                msg,
+            } => {
+                let Buf::Vectored(vbuf) = &self.buf else {
+                    unreachable!("Kind::SendVectored always carries Buf::Vectored");
+                };
+                let window = (*whole).min(max_piece);
+                let msghdr_ptr = msg.prepare(vbuf, *cursor, window);
+                opcode::SendMsg::new(types::Fd(*fd), msghdr_ptr)
+                    .flags(libc::MSG_NOSIGNAL as u32)
+                    .build()
+            }
             Kind::Recv { fd } => {
                 let bytes = self.buf.bytes_mut();
                 opcode::Recv::new(types::Fd(*fd), bytes.as_mut_ptr(), piece(bytes.len())).build()
@@ -757,6 +854,10 @@ enum Step {
 }
 
 /// What a reaped completion means for its operation.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "transient stack return from reap_one; keeping Op inline avoids heap allocation on hot-path completion"
+)]
 enum Reaped {
     /// It ended: its continuation's frame goes out.
     Ended(Op, Outcome),
@@ -1057,6 +1158,26 @@ impl Ring {
                             Step::End(Outcome::Int(Ok(op.moved)))
                         }
                     }
+                    Kind::SendVectored { cursor, .. } if result > 0 => {
+                        let moved_now = result as usize;
+                        op.moved += moved_now;
+                        let Buf::Vectored(vbuf) = &op.buf else {
+                            unreachable!("Kind::SendVectored always carries Buf::Vectored");
+                        };
+                        let total = vbuf.total_bytes();
+                        if op.moved < total {
+                            cursor.advance(vbuf, moved_now);
+                            if cell.is_cancelled() {
+                                Step::End(Outcome::Int(Err(Cancelled::error(op.moved))))
+                            } else if op.limit.as_ref().is_some_and(|l| l.passed()) {
+                                Step::End(Outcome::Int(Err(LimitPassed::error(op.moved))))
+                            } else {
+                                Step::Resubmit(op.item(user_data, max_piece), op.moved)
+                            }
+                        } else {
+                            Step::End(Outcome::Int(Ok(op.moved)))
+                        }
+                    }
                     Kind::Read { .. } if result == 0 => {
                         if op.moved == 0 {
                             Step::End(Outcome::Int(Err(io::Error::new(
@@ -1070,7 +1191,9 @@ impl Ring {
                     Kind::Write { .. } if result == 0 => {
                         Step::End(Outcome::Int(Err(io::Error::from(io::ErrorKind::WriteZero))))
                     }
-                    Kind::Send { .. } if result == 0 && op.buf.write_len() > 0 => {
+                    Kind::Send { .. } | Kind::SendVectored { .. }
+                        if result == 0 && op.buf.write_len() > 0 =>
+                    {
                         Step::End(Outcome::Int(Err(io::Error::from(io::ErrorKind::WriteZero))))
                     }
                     // Ended by the cancel (`ECANCELED`), or interrupted while it was being
@@ -1369,7 +1492,7 @@ impl Uring {
         })
     }
 
-    fn kind(&self, request: Request) -> io::Result<Kind> {
+    fn kind(&self, request: Request, slice_count: usize) -> io::Result<Kind> {
         Ok(match request {
             Request::Read {
                 file,
@@ -1387,6 +1510,12 @@ impl Uring {
             Request::Send { sock, piece } => Kind::Send {
                 fd: sock as RawFd,
                 piece,
+            },
+            Request::SendVectored { sock, piece } => Kind::SendVectored {
+                fd: sock as RawFd,
+                piece,
+                cursor: VectoredCursor::default(),
+                msg: SendMsgBuf::new(slice_count),
             },
             Request::Recv { sock } => Kind::Recv { fd: sock as RawFd },
             Request::Accept { listener } => Kind::Accept {
@@ -1509,7 +1638,11 @@ impl Engine for Uring {
         limit: Option<Duration>,
         taken: &Cell<bool>,
     ) -> Result<OpId, SubmitRefused> {
-        let kind = match self.kind(request) {
+        let slice_count = match &buf {
+            Buf::Vectored(vbuf) => vbuf.len(),
+            _ => 0,
+        };
+        let kind = match self.kind(request, slice_count) {
             Ok(kind) => kind,
             Err(error) => return Err(SubmitRefused { error, buf, then }),
         };

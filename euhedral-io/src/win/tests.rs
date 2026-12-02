@@ -4262,3 +4262,383 @@ fn dir_ops_refusals_and_pool_failure_keep_pending_exact_and_return_then_uncalled
     assert_eq!(h.front.pending(), 0);
     assert!(out.lock().unwrap().take().unwrap().is_err());
 }
+
+#[test]
+fn vectored_send_completes_inline_and_overflow_with_short_writes_and_piece_clamping() {
+    use crate::{INLINE_IO_SLICES, IoDoneVectored, OwnedSlice, VectoredBuf};
+    use bytes::Bytes;
+
+    struct VecDone(Option<IoDoneVectored>);
+    impl Frame for VecDone {}
+
+    let h = Harness::new();
+    let sock = h.sim.sock();
+
+    // Part 1: 3 inline slices with send_piece = 10 and scripted short writes crossing boundaries.
+    let mut vbuf = VectoredBuf::new();
+    vbuf.push(OwnedSlice::from_bytes(Bytes::from_static(b"012345")))
+        .unwrap(); // 6
+    vbuf.push(OwnedSlice::from_bytes(Bytes::from_static(b"ABCDEFGHIJK")))
+        .unwrap(); // 11
+    vbuf.push(OwnedSlice::from_bytes(Bytes::from_static(b"abcdefgh")))
+        .unwrap(); // 8 (total 25)
+
+    // First window is [6, 4] (clamped to 10); script short write of 8 -> crosses slice 0 into
+    // slice 1 offset 2. Next window is [9, 1] (clamped to 10); script full 10 -> crosses into
+    // slice 2 offset 1. Final window is [7]; finishes all 25 bytes.
+    h.sim.script_send_cap(8);
+    h.sim.script_send_cap(10);
+
+    h.front.pending.fetch_add(1, Ordering::AcqRel);
+    h.engine
+        .submit(
+            Request::SendVectored { sock, piece: 10 },
+            vbuf.into(),
+            Then::Vectored(Box::new(|done| {
+                FrameBox::new(FrameHeader::new(1), VecDone(Some(done)))
+            })),
+            None,
+            &Cell::new(false),
+        )
+        .unwrap();
+
+    let mut frames = Vec::new();
+    for _ in 0..10 {
+        h.front.reap(
+            &*h.engine,
+            &mut |f| frames.push(f),
+            &mut |_| false,
+            u64::MAX,
+        );
+        if !frames.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(frames.len(), 1);
+    let done = frames
+        .pop()
+        .unwrap()
+        .downcast::<VecDone>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .unwrap();
+    assert_eq!(done.result.unwrap(), 25);
+    assert_eq!(done.buf.len(), 3);
+    assert_eq!(done.buf.total_bytes(), 25);
+    assert_eq!(h.sim.sent(sock), b"012345ABCDEFGHIJKabcdefgh");
+    assert_eq!(
+        h.sim.vectored_windows(),
+        vec![vec![6, 4], vec![9, 1], vec![7]]
+    );
+    assert_eq!(h.front.pending(), 0);
+
+    // Part 2: overflow (> INLINE_IO_SLICES) with 12 slices in a single large window.
+    let sock2 = h.sim.sock();
+    let mut big = VectoredBuf::new();
+    let mut expected = Vec::new();
+    for i in 0..(INLINE_IO_SLICES + 4) {
+        let piece = vec![b'a' + i as u8; 3];
+        expected.extend_from_slice(&piece);
+        big.push(OwnedSlice::from_bytes(Bytes::from(piece)))
+            .unwrap();
+    }
+    h.front.pending.fetch_add(1, Ordering::AcqRel);
+    h.engine
+        .submit(
+            Request::SendVectored {
+                sock: sock2,
+                piece: 1024,
+            },
+            big.into(),
+            Then::Vectored(Box::new(|done| {
+                FrameBox::new(FrameHeader::new(2), VecDone(Some(done)))
+            })),
+            None,
+            &Cell::new(false),
+        )
+        .unwrap();
+    h.front.reap(
+        &*h.engine,
+        &mut |f| frames.push(f),
+        &mut |_| false,
+        u64::MAX,
+    );
+    assert_eq!(frames.len(), 1);
+    let done = frames
+        .pop()
+        .unwrap()
+        .downcast::<VecDone>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .unwrap();
+    assert_eq!(done.result.unwrap(), expected.len());
+    assert_eq!(h.sim.sent(sock2), expected);
+
+    // Part 3: 0-byte send ends with WriteZero.
+    let sock3 = h.sim.sock();
+    h.sim.script_send_cap(0);
+    let mut one = VectoredBuf::new();
+    one.push(OwnedSlice::from_bytes(Bytes::from_static(b"hello")))
+        .unwrap();
+    h.front.pending.fetch_add(1, Ordering::AcqRel);
+    h.engine
+        .submit(
+            Request::SendVectored {
+                sock: sock3,
+                piece: 1024,
+            },
+            one.into(),
+            Then::Vectored(Box::new(|done| {
+                FrameBox::new(FrameHeader::new(3), VecDone(Some(done)))
+            })),
+            None,
+            &Cell::new(false),
+        )
+        .unwrap();
+    h.front.reap(
+        &*h.engine,
+        &mut |f| frames.push(f),
+        &mut |_| false,
+        u64::MAX,
+    );
+    let done = frames
+        .pop()
+        .unwrap()
+        .downcast::<VecDone>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .unwrap();
+    assert_eq!(done.result.unwrap_err().kind(), io::ErrorKind::WriteZero);
+    assert_eq!(done.buf.total_bytes(), 5);
+}
+
+#[test]
+fn vectored_send_cancel_and_limit_passed_and_buf_leak_and_nodelay_and_io_frame() {
+    use std::sync::atomic::AtomicUsize;
+
+    use crate::{IoDoneVectored, IoFrame, IoMemory, OwnedSlice, VectoredBuf};
+    use bytes::Bytes;
+
+    struct FrameOutcome<O>(Option<O>);
+    impl<O: Send + 'static> Frame for FrameOutcome<O> {}
+    impl<O: Send + 'static> IoFrame<O> for FrameOutcome<O> {
+        fn complete_io(&mut self, _header: &mut FrameHeader, outcome: O) {
+            self.0 = Some(outcome);
+        }
+    }
+
+    let h = Harness::new();
+
+    // 1. Cancel in-flight vectored send via CancelIoEx (held packet) + IoFrame delivery.
+    let sock = h.sim.sock();
+    h.sim.hold(true);
+    let mut vbuf = VectoredBuf::new();
+    vbuf.push(OwnedSlice::from_bytes(Bytes::from_static(b"part1")))
+        .unwrap();
+    vbuf.push(OwnedSlice::from_bytes(Bytes::from_static(b"part2")))
+        .unwrap();
+    let frame = TypedFrame::new(FrameHeader::new(10), FrameOutcome::<IoDoneVectored>(None));
+    h.front.pending.fetch_add(1, Ordering::AcqRel);
+    let id = h
+        .engine
+        .submit(
+            Request::SendVectored { sock, piece: 4 },
+            vbuf.into(),
+            Then::vectored_frame(frame),
+            None,
+            &Cell::new(false),
+        )
+        .unwrap();
+    h.engine.cancel(id);
+    let mut frames = Vec::new();
+    h.front.reap(
+        &*h.engine,
+        &mut |f| frames.push(f),
+        &mut |_| false,
+        u64::MAX,
+    );
+    assert_eq!(frames.len(), 1);
+    let done = frames
+        .pop()
+        .unwrap()
+        .downcast::<FrameOutcome<IoDoneVectored>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .unwrap();
+    let err = done.result.unwrap_err();
+    assert!(Cancelled::is(&err));
+    assert_eq!(Cancelled::moved_of(&err), Some(0));
+    assert_eq!(done.buf.total_bytes(), 10);
+
+    // 2. LimitPassed between pieces reports exact bytes moved before deadline.
+    let sock2 = h.sim.sock();
+    h.sim.hold(true);
+    let mut vbuf2 = VectoredBuf::new();
+    vbuf2
+        .push(OwnedSlice::from_bytes(Bytes::from_static(b"aaaa")))
+        .unwrap();
+    vbuf2
+        .push(OwnedSlice::from_bytes(Bytes::from_static(b"bbbb")))
+        .unwrap();
+    let frame2 = TypedFrame::new(FrameHeader::new(11), FrameOutcome::<IoDoneVectored>(None));
+    h.front.pending.fetch_add(1, Ordering::AcqRel);
+    let _id2 = h
+        .engine
+        .submit(
+            Request::SendVectored {
+                sock: sock2,
+                piece: 4,
+            },
+            vbuf2.into(),
+            Then::vectored_frame(frame2),
+            Some(Duration::from_millis(50)),
+            &Cell::new(false),
+        )
+        .unwrap();
+    // Advance clock past deadline while piece 1 is held, then release piece 1 so piece 1 succeeds
+    // (4 bytes moved) and piece 2 sees the expired deadline before submitting.
+    h.sim.release();
+    h.sim.advance(Duration::from_millis(100));
+    h.front.reap(
+        &*h.engine,
+        &mut |f| frames.push(f),
+        &mut |_| false,
+        u64::MAX,
+    );
+    assert_eq!(frames.len(), 1);
+    let done2 = frames
+        .pop()
+        .unwrap()
+        .downcast::<FrameOutcome<IoDoneVectored>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .unwrap();
+    let err2 = done2.result.unwrap_err();
+    assert!(LimitPassed::is(&err2));
+    assert_eq!(LimitPassed::moved_of(&err2), Some(4));
+    assert_eq!(done2.buf.total_bytes(), 8);
+
+    // 3. recv + connect frame_with completions through Windows Engine.
+    let sock3 = h.sim.sock();
+    h.sim.feed(sock3, b"ping");
+    let recv_frame = TypedFrame::new(FrameHeader::new(12), FrameOutcome::<IoDone>(None));
+    h.front.pending.fetch_add(1, Ordering::AcqRel);
+    h.engine
+        .submit(
+            Request::Recv { sock: sock3 },
+            IoBuf {
+                bytes: vec![0; 8],
+                filled: 0,
+            }
+            .into(),
+            Then::io_frame(recv_frame),
+            None,
+            &Cell::new(false),
+        )
+        .unwrap();
+    h.front.reap(
+        &*h.engine,
+        &mut |f| frames.push(f),
+        &mut |_| false,
+        u64::MAX,
+    );
+    let recv_done = frames
+        .pop()
+        .unwrap()
+        .downcast::<FrameOutcome<IoDone>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .unwrap();
+    assert_eq!(recv_done.result.unwrap(), 4);
+    assert_eq!(&recv_done.buf.bytes[..recv_done.buf.filled], b"ping");
+
+    let sock4 = h.sim.sock();
+    let conn_frame = TypedFrame::new(FrameHeader::new(13), FrameOutcome::<io::Result<()>>(None));
+    let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+    h.front.pending.fetch_add(1, Ordering::AcqRel);
+    h.engine
+        .submit(
+            Request::Connect {
+                sock: sock4,
+                to: addr,
+            },
+            IoBuf::default().into(),
+            Then::unit_frame(conn_frame),
+            None,
+            &Cell::new(false),
+        )
+        .unwrap();
+    h.front.reap(
+        &*h.engine,
+        &mut |f| frames.push(f),
+        &mut |_| false,
+        u64::MAX,
+    );
+    let conn_done = frames
+        .pop()
+        .unwrap()
+        .downcast::<FrameOutcome<io::Result<()>>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .unwrap();
+    assert!(conn_done.is_ok());
+
+    // 4. set_tcp_nodelay records true/false and rejects unknown socket.
+    assert_eq!(h.sim.tcp_nodelay(sock3), None);
+    h.engine.set_tcp_nodelay(sock3, true).unwrap();
+    assert_eq!(h.sim.tcp_nodelay(sock3), Some(true));
+    h.engine.set_tcp_nodelay(sock3, false).unwrap();
+    assert_eq!(h.sim.tcp_nodelay(sock3), Some(false));
+    assert!(h.engine.set_tcp_nodelay(0xDEAD_BEEF, true).is_err());
+
+    // 5. Buf::Vectored leak forgets backing IoMemory owners so the kernel never reads freed memory.
+    struct LeakTrack {
+        data: Vec<u8>,
+        drops: Arc<AtomicUsize>,
+    }
+    impl Drop for LeakTrack {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    // SAFETY: `Vec<u8>` heap allocation does not move or retag uniquely when moved.
+    unsafe impl IoMemory for LeakTrack {
+        fn as_mut_ptr(&mut self) -> *mut u8 {
+            self.data.as_mut_ptr()
+        }
+        fn len(&self) -> usize {
+            self.data.len()
+        }
+    }
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mut leak_vbuf = VectoredBuf::new();
+    leak_vbuf
+        .push(OwnedSlice::from_io_memory(LeakTrack {
+            data: vec![1, 2, 3, 4],
+            drops: drops.clone(),
+        }))
+        .unwrap();
+    let mut buf = Buf::Vectored(leak_vbuf);
+    buf.leak();
+    drop(buf);
+    assert_eq!(
+        drops.load(Ordering::Relaxed),
+        0,
+        "leaked VectoredBuf must not drop backing slice memory"
+    );
+    assert_eq!(h.front.pending(), 0);
+}

@@ -35,7 +35,6 @@
 //! This module makes no system calls, so all of its tests run under Miri.
 
 use std::cell::UnsafeCell;
-use std::mem::forget;
 use std::ptr::{null_mut, slice_from_raw_parts_mut};
 use std::slice::from_raw_parts_mut;
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
@@ -490,17 +489,13 @@ impl<T> Drop for OpSlab<T> {
             let (_, len) = chunk_span(chunk);
             // SAFETY: `&mut self` grants exclusive access to the `len` cells in this chunk.
             let cells = unsafe { from_raw_parts_mut(base, len as usize) };
-            for cell in cells {
-                // The kernel may still write into heap-owned buffers of operations still in
-                // flight while the ring tears down: leak their payloads and free the chunk shell.
-                if cell.load().state() != State::Idle
-                    && let Some(op) = cell.op.get_mut().take()
-                {
-                    forget(op);
-                }
+            // The kernel may still read or write inline descriptors (`msghdr`, `iovec`) and
+            // heap-owned buffers of operations still in flight while the ring tears down: free
+            // only chunks whose cells are all idle, and leak any chunk with an active cell.
+            if cells.iter().all(|cell| cell.load().state() == State::Idle) {
+                // SAFETY: allocated by `Box::into_raw` as a slice of `len` cells, all idle.
+                drop(unsafe { Box::from_raw(slice_from_raw_parts_mut(base, len as usize)) });
             }
-            // SAFETY: allocated by `Box::into_raw` as a slice of `len` cells.
-            drop(unsafe { Box::from_raw(slice_from_raw_parts_mut(base, len as usize)) });
         }
     }
 }
@@ -508,6 +503,7 @@ impl<T> Drop for OpSlab<T> {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::mem::forget;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::thread;
 
@@ -853,5 +849,11 @@ mod tests {
             seen.push((user_data, *value));
         });
         assert_eq!(seen, vec![(u0, 11), (u2, 31)]);
+
+        // Complete the remaining slots so all chunks are idle on drop under Miri.
+        let (slot, _, cell) = slab.take_busy(u0).unwrap();
+        assert_eq!(slab.complete(slot, cell), 11);
+        let (slot, _, cell) = slab.take_busy(u2).unwrap();
+        assert_eq!(slab.complete(slot, cell), 31);
     }
 }

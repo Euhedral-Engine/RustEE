@@ -15,7 +15,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use super::super::{Create, DirEntry, DirEntryKind, OpenSpec};
 use super::sys::{
     BuildError, Cqe, Handle, HandleMode, Overlapped, Packet, RingProbe, STATUS_CANCELLED,
-    STATUS_END_OF_FILE, STATUS_PENDING, SockAddr, Sys,
+    STATUS_END_OF_FILE, STATUS_PENDING, SockAddr, Sys, WsaBuf,
 };
 
 /// The calls a script can make fail.
@@ -41,6 +41,7 @@ struct SimSock {
     sent: Vec<u8>,
     incoming: VecDeque<u8>,
     synchronous: bool,
+    nodelay: Option<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -76,6 +77,10 @@ struct State {
     cap: usize,
     /// Per-call byte caps for upcoming writes (including `0` to simulate a zero-byte write).
     write_caps: VecDeque<usize>,
+    /// Per-call byte caps for upcoming vectored sends (including `0` to simulate `WriteZero`).
+    send_caps: VecDeque<usize>,
+    /// Segment lengths passed to each `send_vectored` call (for piece-clamping assertions).
+    vectored_windows: Vec<Vec<u32>>,
     fail_issue: VecDeque<(Op, io::Error)>,
     fail_result: VecDeque<(Op, io::Error)>,
     log: Vec<String>,
@@ -302,6 +307,20 @@ impl Sim {
 
     pub(super) fn sent(&self, sock: Handle) -> Vec<u8> {
         self.s().socks[&sock].sent.clone()
+    }
+
+    pub(super) fn tcp_nodelay(&self, sock: Handle) -> Option<bool> {
+        self.s().socks.get(&sock).and_then(|s| s.nodelay)
+    }
+
+    /// Caps the next `send_vectored` call to at most `bytes` (including `0` for `WriteZero`).
+    pub(super) fn script_send_cap(&self, bytes: usize) {
+        self.s().send_caps.push_back(bytes);
+    }
+
+    /// Segment lengths submitted to each `send_vectored` call, in call order.
+    pub(super) fn vectored_windows(&self) -> Vec<Vec<u32>> {
+        self.s().vectored_windows.clone()
     }
 
     pub(super) fn put_file(&self, path: &Path, data: &[u8]) {
@@ -740,6 +759,72 @@ impl Sys for Sim {
         Ok(())
     }
 
+    unsafe fn send_vectored(
+        &self,
+        sock: Handle,
+        bufs: *const WsaBuf,
+        count: u32,
+        ov: *mut Overlapped,
+    ) -> io::Result<()> {
+        let mut s = self.s();
+        Self::scripted(&mut s, Op::Send, ov)?;
+        assert!(count > 0, "send_vectored called with zero WsaBuf entries");
+        assert!(
+            !bufs.is_null(),
+            "send_vectored called with null bufs pointer"
+        );
+        // SAFETY: caller guarantees `bufs` points to `count` valid `WsaBuf` entries.
+        let descriptors = unsafe { std::slice::from_raw_parts(bufs, count as usize) };
+        let mut lengths = Vec::with_capacity(descriptors.len());
+        let mut total_window = 0usize;
+        for desc in descriptors {
+            if desc.len > 0 {
+                assert!(
+                    !desc.buf.is_null(),
+                    "send_vectored descriptor has null buf with len {}",
+                    desc.len
+                );
+            }
+            lengths.push(desc.len);
+            total_window += desc.len as usize;
+        }
+        s.vectored_windows.push(lengths);
+
+        let result = if let Some(at) = s.fail_result.iter().position(|(o, _)| *o == Op::Send) {
+            Err(s.fail_result.remove(at).unwrap().1)
+        } else {
+            let cap = if let Some(next_cap) = s.send_caps.pop_front() {
+                next_cap
+            } else if s.cap == 0 {
+                usize::MAX
+            } else {
+                s.cap
+            };
+            let to_move = total_window.min(cap);
+            let sock_state = s.socks.get_mut(&sock).expect("a simulated socket");
+            let mut moved = 0usize;
+            for desc in descriptors {
+                if moved >= to_move {
+                    break;
+                }
+                let take = (desc.len as usize).min(to_move - moved);
+                if take > 0 {
+                    // SAFETY: caller guarantees `desc.buf` is valid for `desc.len` readable bytes
+                    // until the overlapped completion arrives.
+                    let src = unsafe { std::slice::from_raw_parts(desc.buf.cast_const(), take) };
+                    sock_state.sent.extend_from_slice(src);
+                    moved += take;
+                }
+            }
+            s.log.push(format!(
+                "SendVectored {sock:#x} bufs {count} window {total_window} -> {moved}"
+            ));
+            Ok(moved)
+        };
+        Self::finish(&mut s, ov, result);
+        Ok(())
+    }
+
     unsafe fn recv(
         &self,
         sock: Handle,
@@ -860,6 +945,16 @@ impl Sys for Sim {
         if s.fail_update {
             return Err(io::Error::from_raw_os_error(10038));
         }
+        Ok(())
+    }
+
+    fn set_tcp_nodelay(&self, sock: Handle, nodelay: bool) -> io::Result<()> {
+        let mut s = self.s();
+        let Some(sim_sock) = s.socks.get_mut(&sock) else {
+            return Err(io::Error::from_raw_os_error(10038));
+        };
+        sim_sock.nodelay = Some(nodelay);
+        s.log.push(format!("set_tcp_nodelay {sock:#x} {nodelay}"));
         Ok(())
     }
 
