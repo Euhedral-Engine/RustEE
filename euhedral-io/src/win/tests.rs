@@ -4262,3 +4262,1114 @@ fn dir_ops_refusals_and_pool_failure_keep_pending_exact_and_return_then_uncalled
     assert_eq!(h.front.pending(), 0);
     assert!(out.lock().unwrap().take().unwrap().is_err());
 }
+
+#[test]
+fn vectored_send_completes_inline_and_overflow_with_short_writes_and_piece_clamping() {
+    use crate::{INLINE_IO_SLICES, IoDoneVectored, OwnedSlice, VectoredBuf};
+    use bytes::Bytes;
+
+    struct VecDone(Option<IoDoneVectored>);
+    impl Frame for VecDone {}
+
+    let h = Harness::new();
+    let sock = h.sim.sock();
+
+    // Part 1: 3 inline slices with send_piece = 10 and scripted short writes crossing boundaries.
+    let mut vbuf = VectoredBuf::new();
+    vbuf.push(OwnedSlice::from_bytes(Bytes::from_static(b"012345")))
+        .unwrap(); // 6
+    vbuf.push(OwnedSlice::from_bytes(Bytes::from_static(b"ABCDEFGHIJK")))
+        .unwrap(); // 11
+    vbuf.push(OwnedSlice::from_bytes(Bytes::from_static(b"abcdefgh")))
+        .unwrap(); // 8 (total 25)
+
+    // First window is [6, 4] (clamped to 10); script short write of 8 -> crosses slice 0 into
+    // slice 1 offset 2. Next window is [9, 1] (clamped to 10); script full 10 -> crosses into
+    // slice 2 offset 1. Final window is [7]; finishes all 25 bytes.
+    h.sim.script_send_cap(8);
+    h.sim.script_send_cap(10);
+
+    h.front.pending.fetch_add(1, Ordering::AcqRel);
+    h.engine
+        .submit(
+            Request::SendVectored { sock, piece: 10 },
+            vbuf.into(),
+            Then::Vectored(Box::new(|done| {
+                FrameBox::new(FrameHeader::new(1), VecDone(Some(done)))
+            })),
+            None,
+            &Cell::new(false),
+        )
+        .unwrap();
+
+    let mut frames = Vec::new();
+    for _ in 0..10 {
+        h.front.reap(
+            &*h.engine,
+            &mut |f| frames.push(f),
+            &mut |_| false,
+            u64::MAX,
+        );
+        if !frames.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(frames.len(), 1);
+    let done = frames
+        .pop()
+        .unwrap()
+        .downcast::<VecDone>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .unwrap();
+    assert_eq!(done.result.unwrap(), 25);
+    assert_eq!(done.buf.len(), 3);
+    assert_eq!(done.buf.total_bytes(), 25);
+    assert_eq!(h.sim.sent(sock), b"012345ABCDEFGHIJKabcdefgh");
+    assert_eq!(
+        h.sim.vectored_windows(),
+        vec![vec![6, 4], vec![9, 1], vec![7]]
+    );
+    assert_eq!(h.front.pending(), 0);
+
+    // Part 2: overflow (> INLINE_IO_SLICES) with 12 slices in a single large window.
+    let sock2 = h.sim.sock();
+    let mut big = VectoredBuf::new();
+    let mut expected = Vec::new();
+    for i in 0..(INLINE_IO_SLICES + 4) {
+        let piece = vec![b'a' + i as u8; 3];
+        expected.extend_from_slice(&piece);
+        big.push(OwnedSlice::from_bytes(Bytes::from(piece)))
+            .unwrap();
+    }
+    h.front.pending.fetch_add(1, Ordering::AcqRel);
+    h.engine
+        .submit(
+            Request::SendVectored {
+                sock: sock2,
+                piece: 1024,
+            },
+            big.into(),
+            Then::Vectored(Box::new(|done| {
+                FrameBox::new(FrameHeader::new(2), VecDone(Some(done)))
+            })),
+            None,
+            &Cell::new(false),
+        )
+        .unwrap();
+    h.front.reap(
+        &*h.engine,
+        &mut |f| frames.push(f),
+        &mut |_| false,
+        u64::MAX,
+    );
+    assert_eq!(frames.len(), 1);
+    let done = frames
+        .pop()
+        .unwrap()
+        .downcast::<VecDone>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .unwrap();
+    assert_eq!(done.result.unwrap(), expected.len());
+    assert_eq!(h.sim.sent(sock2), expected);
+
+    // Part 3: 0-byte send ends with WriteZero.
+    let sock3 = h.sim.sock();
+    h.sim.script_send_cap(0);
+    let mut one = VectoredBuf::new();
+    one.push(OwnedSlice::from_bytes(Bytes::from_static(b"hello")))
+        .unwrap();
+    h.front.pending.fetch_add(1, Ordering::AcqRel);
+    h.engine
+        .submit(
+            Request::SendVectored {
+                sock: sock3,
+                piece: 1024,
+            },
+            one.into(),
+            Then::Vectored(Box::new(|done| {
+                FrameBox::new(FrameHeader::new(3), VecDone(Some(done)))
+            })),
+            None,
+            &Cell::new(false),
+        )
+        .unwrap();
+    h.front.reap(
+        &*h.engine,
+        &mut |f| frames.push(f),
+        &mut |_| false,
+        u64::MAX,
+    );
+    let done = frames
+        .pop()
+        .unwrap()
+        .downcast::<VecDone>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .unwrap();
+    assert_eq!(done.result.unwrap_err().kind(), io::ErrorKind::WriteZero);
+    assert_eq!(done.buf.total_bytes(), 5);
+}
+
+#[test]
+fn vectored_send_cancel_and_limit_passed_and_buf_leak_and_nodelay_and_io_frame() {
+    use std::sync::atomic::AtomicUsize;
+
+    use crate::{IoDoneVectored, IoFrame, IoMemory, OwnedSlice, VectoredBuf};
+    use bytes::Bytes;
+
+    struct FrameOutcome<O>(Option<O>);
+    impl<O: Send + 'static> Frame for FrameOutcome<O> {}
+    impl<O: Send + 'static> IoFrame<O> for FrameOutcome<O> {
+        fn complete_io(&mut self, _header: &mut FrameHeader, outcome: O) {
+            self.0 = Some(outcome);
+        }
+    }
+
+    let h = Harness::new();
+
+    // 1. Cancel in-flight vectored send via CancelIoEx (held packet) + IoFrame delivery.
+    let sock = h.sim.sock();
+    h.sim.hold(true);
+    let mut vbuf = VectoredBuf::new();
+    vbuf.push(OwnedSlice::from_bytes(Bytes::from_static(b"part1")))
+        .unwrap();
+    vbuf.push(OwnedSlice::from_bytes(Bytes::from_static(b"part2")))
+        .unwrap();
+    let frame = TypedFrame::new(FrameHeader::new(10), FrameOutcome::<IoDoneVectored>(None));
+    h.front.pending.fetch_add(1, Ordering::AcqRel);
+    let id = h
+        .engine
+        .submit(
+            Request::SendVectored { sock, piece: 4 },
+            vbuf.into(),
+            Then::vectored_frame(frame),
+            None,
+            &Cell::new(false),
+        )
+        .unwrap();
+    h.engine.cancel(id);
+    let mut frames = Vec::new();
+    h.front.reap(
+        &*h.engine,
+        &mut |f| frames.push(f),
+        &mut |_| false,
+        u64::MAX,
+    );
+    assert_eq!(frames.len(), 1);
+    let done = frames
+        .pop()
+        .unwrap()
+        .downcast::<FrameOutcome<IoDoneVectored>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .unwrap();
+    let err = done.result.unwrap_err();
+    assert!(Cancelled::is(&err));
+    assert_eq!(Cancelled::moved_of(&err), Some(0));
+    assert_eq!(done.buf.total_bytes(), 10);
+
+    // 2. LimitPassed between pieces reports exact bytes moved before deadline.
+    let sock2 = h.sim.sock();
+    h.sim.hold(true);
+    let mut vbuf2 = VectoredBuf::new();
+    vbuf2
+        .push(OwnedSlice::from_bytes(Bytes::from_static(b"aaaa")))
+        .unwrap();
+    vbuf2
+        .push(OwnedSlice::from_bytes(Bytes::from_static(b"bbbb")))
+        .unwrap();
+    let frame2 = TypedFrame::new(FrameHeader::new(11), FrameOutcome::<IoDoneVectored>(None));
+    h.front.pending.fetch_add(1, Ordering::AcqRel);
+    let _id2 = h
+        .engine
+        .submit(
+            Request::SendVectored {
+                sock: sock2,
+                piece: 4,
+            },
+            vbuf2.into(),
+            Then::vectored_frame(frame2),
+            Some(Duration::from_millis(50)),
+            &Cell::new(false),
+        )
+        .unwrap();
+    // Advance clock past deadline while piece 1 is held, then release piece 1 so piece 1 succeeds
+    // (4 bytes moved) and piece 2 sees the expired deadline before submitting.
+    h.sim.release();
+    h.sim.advance(Duration::from_millis(100));
+    h.front.reap(
+        &*h.engine,
+        &mut |f| frames.push(f),
+        &mut |_| false,
+        u64::MAX,
+    );
+    assert_eq!(frames.len(), 1);
+    let done2 = frames
+        .pop()
+        .unwrap()
+        .downcast::<FrameOutcome<IoDoneVectored>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .unwrap();
+    let err2 = done2.result.unwrap_err();
+    assert!(LimitPassed::is(&err2));
+    assert_eq!(LimitPassed::moved_of(&err2), Some(4));
+    assert_eq!(done2.buf.total_bytes(), 8);
+
+    // 3. recv + connect frame_with completions through Windows Engine.
+    let sock3 = h.sim.sock();
+    h.sim.feed(sock3, b"ping");
+    let recv_frame = TypedFrame::new(FrameHeader::new(12), FrameOutcome::<IoDone>(None));
+    h.front.pending.fetch_add(1, Ordering::AcqRel);
+    h.engine
+        .submit(
+            Request::Recv { sock: sock3 },
+            IoBuf {
+                bytes: vec![0; 8],
+                filled: 0,
+            }
+            .into(),
+            Then::io_frame(recv_frame),
+            None,
+            &Cell::new(false),
+        )
+        .unwrap();
+    h.front.reap(
+        &*h.engine,
+        &mut |f| frames.push(f),
+        &mut |_| false,
+        u64::MAX,
+    );
+    let recv_done = frames
+        .pop()
+        .unwrap()
+        .downcast::<FrameOutcome<IoDone>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .unwrap();
+    assert_eq!(recv_done.result.unwrap(), 4);
+    assert_eq!(&recv_done.buf.bytes[..recv_done.buf.filled], b"ping");
+
+    let sock4 = h.sim.sock();
+    let conn_frame = TypedFrame::new(FrameHeader::new(13), FrameOutcome::<io::Result<()>>(None));
+    let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+    h.front.pending.fetch_add(1, Ordering::AcqRel);
+    h.engine
+        .submit(
+            Request::Connect {
+                sock: sock4,
+                to: addr,
+            },
+            IoBuf::default().into(),
+            Then::unit_frame(conn_frame),
+            None,
+            &Cell::new(false),
+        )
+        .unwrap();
+    h.front.reap(
+        &*h.engine,
+        &mut |f| frames.push(f),
+        &mut |_| false,
+        u64::MAX,
+    );
+    let conn_done = frames
+        .pop()
+        .unwrap()
+        .downcast::<FrameOutcome<io::Result<()>>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .unwrap();
+    assert!(conn_done.is_ok());
+
+    // 4. set_tcp_nodelay records true/false and rejects unknown socket.
+    assert_eq!(h.sim.tcp_nodelay(sock3), None);
+    h.engine.set_tcp_nodelay(sock3, true).unwrap();
+    assert_eq!(h.sim.tcp_nodelay(sock3), Some(true));
+    h.engine.set_tcp_nodelay(sock3, false).unwrap();
+    assert_eq!(h.sim.tcp_nodelay(sock3), Some(false));
+    assert!(h.engine.set_tcp_nodelay(0xDEAD_BEEF, true).is_err());
+
+    // 5. Buf::Vectored leak forgets backing IoMemory owners so the kernel never reads freed memory.
+    struct LeakTrack {
+        data: Vec<u8>,
+        drops: Arc<AtomicUsize>,
+    }
+    impl Drop for LeakTrack {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    // SAFETY: `Vec<u8>` heap allocation does not move or retag uniquely when moved.
+    unsafe impl IoMemory for LeakTrack {
+        fn as_mut_ptr(&mut self) -> *mut u8 {
+            self.data.as_mut_ptr()
+        }
+        fn len(&self) -> usize {
+            self.data.len()
+        }
+    }
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mut leak_vbuf = VectoredBuf::new();
+    leak_vbuf
+        .push(OwnedSlice::from_io_memory(LeakTrack {
+            data: vec![1, 2, 3, 4],
+            drops: drops.clone(),
+        }))
+        .unwrap();
+    let mut buf = Buf::Vectored(leak_vbuf);
+    buf.leak();
+    drop(buf);
+    assert_eq!(
+        drops.load(Ordering::Relaxed),
+        0,
+        "leaked VectoredBuf must not drop backing slice memory"
+    );
+    assert_eq!(h.front.pending(), 0);
+}
+
+#[test]
+fn udp_send_recv_pktinfo_ecn_gso_gro_ctrunc_cancel_limit_and_io_frame() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::num::NonZeroU16;
+
+    use super::sim::SimUdpDatagram;
+    use crate::{
+        EcnCodepoint, IoFrame, UdpGsoRejected, UdpRecvDone, UdpSendDone, UdpSendMeta,
+        UdpSocketOptions,
+    };
+
+    struct UdpFrame<O>(Option<O>);
+    impl<O: Send + 'static> Frame for UdpFrame<O> {}
+    impl<O: Send + 'static> IoFrame<O> for UdpFrame<O> {
+        fn complete_io(&mut self, _header: &mut FrameHeader, outcome: O) {
+            self.0 = Some(outcome);
+        }
+    }
+
+    let h = Harness::new();
+    let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let (sock, caps) = h
+        .engine
+        .udp_socket_bind(bind, UdpSocketOptions::default())
+        .unwrap();
+    assert_eq!(caps.max_gso_segments, 64);
+    assert!(caps.gro_supported);
+    assert!(caps.pktinfo_supported);
+    assert!(caps.ecn_supported);
+
+    // 1. Send UDP with PKTINFO, ECN, and GSO stride via IoFrame.
+    let peer: SocketAddr = "127.0.0.1:9000".parse().unwrap();
+    let meta = UdpSendMeta {
+        peer,
+        local_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        ecn: Some(EcnCodepoint::Ect0),
+        gso_stride: NonZeroU16::new(1200),
+    };
+    let send_frame = TypedFrame::new(FrameHeader::new(1), UdpFrame::<UdpSendDone>(None));
+    h.front.pending.fetch_add(1, Ordering::AcqRel);
+    h.engine
+        .submit(
+            Request::SendUdp { sock, meta },
+            IoBuf {
+                bytes: vec![0xAB; 2400],
+                filled: 2400,
+            }
+            .into(),
+            Then::udp_send_frame(send_frame),
+            None,
+            &Cell::new(false),
+        )
+        .unwrap();
+    let mut frames = Vec::new();
+    h.front.reap(
+        &*h.engine,
+        &mut |f| frames.push(f),
+        &mut |_| false,
+        u64::MAX,
+    );
+    let done = frames
+        .pop()
+        .unwrap()
+        .downcast::<UdpFrame<UdpSendDone>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .unwrap();
+    assert_eq!(done.result.unwrap(), 2400);
+    let sent = h.sim.udp_sent(sock);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].peer, peer);
+    assert_eq!(sent[0].local_ip, Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    assert_eq!(sent[0].ecn, Some(EcnCodepoint::Ect0));
+    assert_eq!(sent[0].gso_stride, Some(1200));
+
+    // 2. Kernel GSO rejection maps to UdpGsoRejected.
+    h.sim.reject_next_gso();
+    let gso_frame = TypedFrame::new(FrameHeader::new(2), UdpFrame::<UdpSendDone>(None));
+    h.front.pending.fetch_add(1, Ordering::AcqRel);
+    h.engine
+        .submit(
+            Request::SendUdp { sock, meta },
+            IoBuf {
+                bytes: vec![0xCD; 2400],
+                filled: 2400,
+            }
+            .into(),
+            Then::udp_send_frame(gso_frame),
+            None,
+            &Cell::new(false),
+        )
+        .unwrap();
+    h.front.reap(
+        &*h.engine,
+        &mut |f| frames.push(f),
+        &mut |_| false,
+        u64::MAX,
+    );
+    let gso_done = frames
+        .pop()
+        .unwrap()
+        .downcast::<UdpFrame<UdpSendDone>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .unwrap();
+    let gso_err = gso_done.result.unwrap_err();
+    assert!(
+        UdpGsoRejected::is(&gso_err),
+        "expected UdpGsoRejected, got {gso_err:?}"
+    );
+
+    // 3. Receive coalesced GRO datagram with IPv6 PKTINFO and ECN via IoFrame.
+    let v6_peer: SocketAddr = "[::1]:4433".parse().unwrap();
+    h.sim.feed_udp(
+        sock,
+        SimUdpDatagram {
+            data: vec![0x55; 2400],
+            peer: v6_peer,
+            local_ip: Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+            ecn: Some(EcnCodepoint::Ce),
+            gro_stride: Some(1200),
+            ctrunc: false,
+        },
+    );
+    let recv_frame = TypedFrame::new(FrameHeader::new(3), UdpFrame::<UdpRecvDone>(None));
+    h.front.pending.fetch_add(1, Ordering::AcqRel);
+    h.engine
+        .submit(
+            Request::RecvUdp { sock },
+            IoBuf {
+                bytes: vec![0u8; 4096],
+                filled: 0,
+            }
+            .into(),
+            Then::udp_recv_frame(recv_frame),
+            None,
+            &Cell::new(false),
+        )
+        .unwrap();
+    h.front.reap(
+        &*h.engine,
+        &mut |f| frames.push(f),
+        &mut |_| false,
+        u64::MAX,
+    );
+    let recv_done = frames
+        .pop()
+        .unwrap()
+        .downcast::<UdpFrame<UdpRecvDone>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .unwrap();
+    let rmeta = recv_done.result.unwrap();
+    assert_eq!(rmeta.peer, v6_peer);
+    assert_eq!(rmeta.local_ip, Some(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+    assert_eq!(rmeta.ecn, Some(EcnCodepoint::Ce));
+    assert_eq!(rmeta.gro_stride, 1200);
+    assert_eq!(rmeta.bytes_received, 2400);
+    assert_eq!(recv_done.buf.filled, 2400);
+
+    // 4. MSG_CTRUNC fails closed.
+    h.sim.feed_udp(
+        sock,
+        SimUdpDatagram {
+            data: b"trunc".to_vec(),
+            peer,
+            local_ip: None,
+            ecn: None,
+            gro_stride: None,
+            ctrunc: true,
+        },
+    );
+    let ctrunc_frame = TypedFrame::new(FrameHeader::new(4), UdpFrame::<UdpRecvDone>(None));
+    h.front.pending.fetch_add(1, Ordering::AcqRel);
+    h.engine
+        .submit(
+            Request::RecvUdp { sock },
+            IoBuf {
+                bytes: vec![0u8; 64],
+                filled: 0,
+            }
+            .into(),
+            Then::udp_recv_frame(ctrunc_frame),
+            None,
+            &Cell::new(false),
+        )
+        .unwrap();
+    h.front.reap(
+        &*h.engine,
+        &mut |f| frames.push(f),
+        &mut |_| false,
+        u64::MAX,
+    );
+    let ctrunc_done = frames
+        .pop()
+        .unwrap()
+        .downcast::<UdpFrame<UdpRecvDone>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .unwrap();
+    assert!(
+        ctrunc_done
+            .result
+            .unwrap_err()
+            .to_string()
+            .contains("MSG_CTRUNC")
+    );
+
+    // 5. Cancel and LimitPassed on recv_udp_frame.
+    h.sim.hold(true);
+    h.sim.feed_udp(
+        sock,
+        SimUdpDatagram {
+            data: b"late".to_vec(),
+            peer,
+            local_ip: None,
+            ecn: None,
+            gro_stride: None,
+            ctrunc: false,
+        },
+    );
+    let cancel_frame = TypedFrame::new(FrameHeader::new(5), UdpFrame::<UdpRecvDone>(None));
+    h.front.pending.fetch_add(1, Ordering::AcqRel);
+    let id = h
+        .engine
+        .submit(
+            Request::RecvUdp { sock },
+            IoBuf {
+                bytes: vec![0u8; 64],
+                filled: 0,
+            }
+            .into(),
+            Then::udp_recv_frame(cancel_frame),
+            None,
+            &Cell::new(false),
+        )
+        .unwrap();
+    h.engine.cancel(id);
+    h.front.reap(
+        &*h.engine,
+        &mut |f| frames.push(f),
+        &mut |_| false,
+        u64::MAX,
+    );
+    let cancelled = frames
+        .pop()
+        .unwrap()
+        .downcast::<UdpFrame<UdpRecvDone>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .unwrap();
+    assert!(Cancelled::is(&cancelled.result.unwrap_err()));
+
+    h.sim.feed_udp(
+        sock,
+        SimUdpDatagram {
+            data: b"timeout".to_vec(),
+            peer,
+            local_ip: None,
+            ecn: None,
+            gro_stride: None,
+            ctrunc: false,
+        },
+    );
+    let lim_frame = TypedFrame::new(FrameHeader::new(6), UdpFrame::<UdpRecvDone>(None));
+    h.front.pending.fetch_add(1, Ordering::AcqRel);
+    let _id2 = h
+        .engine
+        .submit(
+            Request::RecvUdp { sock },
+            IoBuf {
+                bytes: vec![0u8; 64],
+                filled: 0,
+            }
+            .into(),
+            Then::udp_recv_frame(lim_frame),
+            Some(Duration::from_millis(10)),
+            &Cell::new(false),
+        )
+        .unwrap();
+    h.sim.advance(Duration::from_millis(50));
+    h.front.reap(
+        &*h.engine,
+        &mut |f| frames.push(f),
+        &mut |_| false,
+        u64::MAX,
+    );
+    let timed_out = frames
+        .pop()
+        .unwrap()
+        .downcast::<UdpFrame<UdpRecvDone>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .unwrap();
+    assert!(LimitPassed::is(&timed_out.result.unwrap_err()));
+    assert_eq!(h.front.pending(), 0);
+}
+
+#[test]
+fn ktls_recv_control_demux_eof_ctrunc_missing_cmsg_cancel_limit_and_send_control() {
+    use super::super::{IoFrame, TlsRecordType, TlsRecvDone};
+    use super::sim::SimTlsRecord;
+
+    struct TlsFrame<O: Send + 'static>(Option<O>);
+    impl<O: Send + 'static> Frame for TlsFrame<O> {}
+    impl<O: Send + 'static> IoFrame<O> for TlsFrame<O> {
+        fn complete_io(&mut self, _header: &mut FrameHeader, outcome: O) {
+            self.0 = Some(outcome);
+        }
+    }
+
+    let h = Harness::new();
+    let sock = h.sim.sock();
+    let mut frames = Vec::new();
+
+    // 1. RecvTls APPLICATION_DATA (23), HANDSHAKE (22), ALERT (21), and clean EOF.
+    h.sim.feed_tls(
+        sock,
+        SimTlsRecord {
+            data: b"app-payload".to_vec(),
+            record_type: Some(TlsRecordType::APPLICATION_DATA),
+            ctrunc: false,
+        },
+    );
+    h.sim.feed_tls(
+        sock,
+        SimTlsRecord {
+            data: vec![4, 0, 0, 1, 9],
+            record_type: Some(TlsRecordType::HANDSHAKE),
+            ctrunc: false,
+        },
+    );
+    h.sim.feed_tls(
+        sock,
+        SimTlsRecord {
+            data: vec![1, 0],
+            record_type: Some(TlsRecordType::ALERT),
+            ctrunc: false,
+        },
+    );
+    h.sim.feed_tls(
+        sock,
+        SimTlsRecord {
+            data: Vec::new(),
+            record_type: None,
+            ctrunc: false,
+        },
+    );
+
+    // First via closure (Then::TlsRecv).
+    h.front.pending.fetch_add(1, Ordering::AcqRel);
+    let captured = Arc::new(Mutex::new(None));
+    let cap_clone = captured.clone();
+    h.engine
+        .submit(
+            Request::RecvTls { sock },
+            IoBuf {
+                bytes: vec![0u8; 64],
+                filled: 0,
+            }
+            .into(),
+            Then::TlsRecv(Box::new(move |done| {
+                *cap_clone.lock().unwrap() = Some(done);
+                FrameBox::new(FrameHeader::new(1), TlsFrame::<TlsRecvDone>(None))
+            })),
+            None,
+            &Cell::new(false),
+        )
+        .unwrap();
+    h.front.reap(
+        &*h.engine,
+        &mut |f| frames.push(f),
+        &mut |_| false,
+        u64::MAX,
+    );
+    frames.clear();
+    let app = captured.lock().unwrap().take().unwrap();
+    assert_eq!(app.result.unwrap(), (11, TlsRecordType::APPLICATION_DATA));
+    assert_eq!(app.buf.filled, 11);
+    assert_eq!(&app.buf.bytes[..11], b"app-payload");
+
+    // Next three via zero-alloc Then::tls_recv_frame.
+    for (tag, expected_len, expected_ty, expected_bytes) in [
+        (
+            2u64,
+            5usize,
+            TlsRecordType::HANDSHAKE,
+            &b"\x04\x00\x00\x01\x09"[..],
+        ),
+        (3u64, 2usize, TlsRecordType::ALERT, &b"\x01\x00"[..]),
+        (4u64, 0usize, TlsRecordType::APPLICATION_DATA, &b""[..]),
+    ] {
+        let frame = TypedFrame::new(FrameHeader::new(tag), TlsFrame::<TlsRecvDone>(None));
+        h.front.pending.fetch_add(1, Ordering::AcqRel);
+        h.engine
+            .submit(
+                Request::RecvTls { sock },
+                IoBuf {
+                    bytes: vec![0u8; 64],
+                    filled: 0,
+                }
+                .into(),
+                Then::tls_recv_frame(frame),
+                None,
+                &Cell::new(false),
+            )
+            .unwrap();
+        h.front.reap(
+            &*h.engine,
+            &mut |f| frames.push(f),
+            &mut |_| false,
+            u64::MAX,
+        );
+        let done = frames
+            .pop()
+            .unwrap()
+            .downcast::<TlsFrame<TlsRecvDone>>()
+            .unwrap()
+            .into_inner()
+            .1
+            .0
+            .unwrap();
+        assert_eq!(done.result.unwrap(), (expected_len, expected_ty));
+        assert_eq!(done.buf.filled, expected_len);
+        assert_eq!(&done.buf.bytes[..expected_len], expected_bytes);
+    }
+
+    // 2. MSG_CTRUNC fails closed.
+    h.sim.feed_tls(
+        sock,
+        SimTlsRecord {
+            data: b"trunc".to_vec(),
+            record_type: Some(TlsRecordType::APPLICATION_DATA),
+            ctrunc: true,
+        },
+    );
+    let ctrunc_frame = TypedFrame::new(FrameHeader::new(5), TlsFrame::<TlsRecvDone>(None));
+    h.front.pending.fetch_add(1, Ordering::AcqRel);
+    h.engine
+        .submit(
+            Request::RecvTls { sock },
+            IoBuf {
+                bytes: vec![0u8; 64],
+                filled: 0,
+            }
+            .into(),
+            Then::tls_recv_frame(ctrunc_frame),
+            None,
+            &Cell::new(false),
+        )
+        .unwrap();
+    h.front.reap(
+        &*h.engine,
+        &mut |f| frames.push(f),
+        &mut |_| false,
+        u64::MAX,
+    );
+    let ctrunc_done = frames
+        .pop()
+        .unwrap()
+        .downcast::<TlsFrame<TlsRecvDone>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .unwrap();
+    assert!(
+        ctrunc_done
+            .result
+            .unwrap_err()
+            .to_string()
+            .contains("MSG_CTRUNC")
+    );
+
+    // 3. Missing TLS_GET_RECORD_TYPE on non-EOF fails closed with InvalidData.
+    h.sim.feed_tls(
+        sock,
+        SimTlsRecord {
+            data: b"no-cmsg".to_vec(),
+            record_type: None,
+            ctrunc: false,
+        },
+    );
+    let missing_frame = TypedFrame::new(FrameHeader::new(6), TlsFrame::<TlsRecvDone>(None));
+    h.front.pending.fetch_add(1, Ordering::AcqRel);
+    h.engine
+        .submit(
+            Request::RecvTls { sock },
+            IoBuf {
+                bytes: vec![0u8; 64],
+                filled: 0,
+            }
+            .into(),
+            Then::tls_recv_frame(missing_frame),
+            None,
+            &Cell::new(false),
+        )
+        .unwrap();
+    h.front.reap(
+        &*h.engine,
+        &mut |f| frames.push(f),
+        &mut |_| false,
+        u64::MAX,
+    );
+    let missing_done = frames
+        .pop()
+        .unwrap()
+        .downcast::<TlsFrame<TlsRecvDone>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .unwrap();
+    assert_eq!(
+        missing_done.result.unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+
+    // 4. SendTlsControl (ALERT close_notify [1, 0]) via Then::io_frame.
+    let send_frame = TypedFrame::new(FrameHeader::new(7), TlsFrame::<IoDone>(None));
+    h.front.pending.fetch_add(1, Ordering::AcqRel);
+    h.engine
+        .submit(
+            Request::SendTlsControl {
+                sock,
+                record_type: TlsRecordType::ALERT,
+            },
+            IoBuf {
+                bytes: vec![1, 0],
+                filled: 2,
+            }
+            .into(),
+            Then::io_frame(send_frame),
+            None,
+            &Cell::new(false),
+        )
+        .unwrap();
+    h.front.reap(
+        &*h.engine,
+        &mut |f| frames.push(f),
+        &mut |_| false,
+        u64::MAX,
+    );
+    let send_done = frames
+        .pop()
+        .unwrap()
+        .downcast::<TlsFrame<IoDone>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .unwrap();
+    assert_eq!(send_done.result.unwrap(), 2);
+    assert_eq!(
+        h.sim.tls_control_sent(sock),
+        vec![(TlsRecordType::ALERT, vec![1, 0])]
+    );
+
+    // 5. Cancel and LimitPassed on RecvTls.
+    h.sim.hold(true);
+    h.sim.feed_tls(
+        sock,
+        SimTlsRecord {
+            data: b"late".to_vec(),
+            record_type: Some(TlsRecordType::APPLICATION_DATA),
+            ctrunc: false,
+        },
+    );
+    let cancel_frame = TypedFrame::new(FrameHeader::new(8), TlsFrame::<TlsRecvDone>(None));
+    h.front.pending.fetch_add(1, Ordering::AcqRel);
+    let id = h
+        .engine
+        .submit(
+            Request::RecvTls { sock },
+            IoBuf {
+                bytes: vec![0u8; 64],
+                filled: 0,
+            }
+            .into(),
+            Then::tls_recv_frame(cancel_frame),
+            None,
+            &Cell::new(false),
+        )
+        .unwrap();
+    h.engine.cancel(id);
+    h.front.reap(
+        &*h.engine,
+        &mut |f| frames.push(f),
+        &mut |_| false,
+        u64::MAX,
+    );
+    let cancelled = frames
+        .pop()
+        .unwrap()
+        .downcast::<TlsFrame<TlsRecvDone>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .unwrap();
+    assert!(Cancelled::is(&cancelled.result.unwrap_err()));
+
+    h.sim.feed_tls(
+        sock,
+        SimTlsRecord {
+            data: b"timeout".to_vec(),
+            record_type: Some(TlsRecordType::APPLICATION_DATA),
+            ctrunc: false,
+        },
+    );
+    let lim_frame = TypedFrame::new(FrameHeader::new(9), TlsFrame::<TlsRecvDone>(None));
+    h.front.pending.fetch_add(1, Ordering::AcqRel);
+    let _id2 = h
+        .engine
+        .submit(
+            Request::RecvTls { sock },
+            IoBuf {
+                bytes: vec![0u8; 64],
+                filled: 0,
+            }
+            .into(),
+            Then::tls_recv_frame(lim_frame),
+            Some(Duration::from_millis(10)),
+            &Cell::new(false),
+        )
+        .unwrap();
+    h.sim.advance(Duration::from_millis(50));
+    h.front.reap(
+        &*h.engine,
+        &mut |f| frames.push(f),
+        &mut |_| false,
+        u64::MAX,
+    );
+    let timed_out = frames
+        .pop()
+        .unwrap()
+        .downcast::<TlsFrame<TlsRecvDone>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .unwrap();
+    assert!(LimitPassed::is(&timed_out.result.unwrap_err()));
+    assert_eq!(h.front.pending(), 0);
+}
+
+#[test]
+fn win_udp_cmsg_unmaps_ipv4_mapped_ipv6_to_ip_pktinfo_and_ip_ecn() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    use super::super::udp::UDP_CMSG_WORDS;
+    use super::super::{EcnCodepoint, UdpSendMeta};
+    use super::sys::{
+        WIN_IP_ECN, WIN_IP_PKTINFO, WIN_IPPROTO_IP, WIN_IPPROTO_IPV6, WIN_IPV6_ECN,
+        WIN_IPV6_PKTINFO, WsaCmsgHdr, encode_win_udp_send_cmsg,
+    };
+
+    let collect_win_cmsgs = |meta: &UdpSendMeta| -> Vec<(i32, i32)> {
+        let mut buf = [0u64; UDP_CMSG_WORDS];
+        let total = encode_win_udp_send_cmsg(&mut buf, meta) as usize;
+        let align = size_of::<usize>();
+        let hdr_len = (size_of::<WsaCmsgHdr>() + align - 1) & !(align - 1);
+        let base = buf.as_ptr().cast::<u8>();
+        let mut off = 0usize;
+        let mut out = Vec::new();
+        while off + hdr_len <= total {
+            // SAFETY: `off + size_of::<WsaCmsgHdr>() <= total <= UDP_CMSG_BYTES`.
+            let chdr = unsafe { std::ptr::read_unaligned(base.add(off).cast::<WsaCmsgHdr>()) };
+            out.push((chdr.cmsg_level, chdr.cmsg_type));
+            if chdr.cmsg_level == WIN_IPPROTO_IP && chdr.cmsg_type == WIN_IP_PKTINFO {
+                let mut octets = [0u8; 4];
+                // SAFETY: `WIN_IP_PKTINFO` payload starts with 4-byte IPv4 address.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(base.add(off + hdr_len), octets.as_mut_ptr(), 4);
+                }
+                assert_eq!(octets, Ipv4Addr::LOCALHOST.octets());
+            }
+            off += (chdr.cmsg_len + align - 1) & !(align - 1);
+        }
+        out
+    };
+
+    let mapped_ip = IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped());
+    let mapped_peer = SocketAddr::new(mapped_ip, 5555);
+    assert_eq!(
+        collect_win_cmsgs(&UdpSendMeta {
+            peer: mapped_peer,
+            local_ip: Some(mapped_ip),
+            ecn: Some(EcnCodepoint::Ect0),
+            gso_stride: None,
+        }),
+        vec![
+            (WIN_IPPROTO_IP, WIN_IP_PKTINFO),
+            (WIN_IPPROTO_IP, WIN_IP_ECN),
+        ]
+    );
+    assert_eq!(
+        collect_win_cmsgs(&UdpSendMeta {
+            peer: mapped_peer,
+            local_ip: None,
+            ecn: Some(EcnCodepoint::Ce),
+            gso_stride: None,
+        }),
+        vec![(WIN_IPPROTO_IP, WIN_IP_ECN)]
+    );
+    assert_eq!(
+        collect_win_cmsgs(&UdpSendMeta {
+            peer: SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 5555),
+            local_ip: Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+            ecn: Some(EcnCodepoint::Ect1),
+            gso_stride: None,
+        }),
+        vec![
+            (WIN_IPPROTO_IPV6, WIN_IPV6_PKTINFO),
+            (WIN_IPPROTO_IPV6, WIN_IPV6_ECN),
+        ]
+    );
+}
