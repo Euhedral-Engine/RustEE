@@ -594,11 +594,10 @@ pub struct AsyncIoOptions {
     /// due, so none moves more pieces than this in a row while another waits. Default 4.
     pub pieces_per_turn: usize,
     /// Where the last drop of the [`AsyncIo`] sends the alive continuation frames it reaped and
-    /// never handed out, with [`DeadLetterReason::SourceDropped`]; the queue's handler then owns
+    /// never handed out, with [`DeadLetterReason::SourceDropped`]; the handle's handler then owns
     /// each on a lattice worker. Default `None`: such frames are dropped plainly. A frame that is
     /// not alive is always dropped plainly. Either way no lifecycle method of the frame runs on
-    /// the dropping thread. The handle holds its queue weakly, so setting it never keeps the
-    /// queue alive.
+    /// the dropping thread.
     pub dead_letters: Option<DeadLetterHandle>,
 }
 
@@ -1550,7 +1549,7 @@ type Platform = win::Engine;
 ///   nothing in a kernel, so it frees them. Every continuation frame that was already reaped and
 ///   not yet handed out (held back by a pull's `stop` or waiting in the ready queue) is given up in
 ///   hand-out order when the last reference to the `AsyncIo` drops: an alive one goes to the
-///   [`AsyncIoOptions::dead_letters`] queue if one is set (its handler runs on a lattice worker, with
+///   [`AsyncIoOptions::dead_letters`] handle if one is set (its handler runs on a lattice worker, with
 ///   [`DeadLetterReason::SourceDropped`]), and any other is dropped plainly. No `execute`, `do_finally`,
 ///   `do_finally_with_error` or `recycle` runs on the dropping thread, so a finalizer that does forward
 ///   work when alive never runs at teardown. A panic in a frame's `Drop` (or in dropping its panic
@@ -3872,7 +3871,7 @@ mod tests {
         AbstractExecutor, LatticeReceiver, LatticeSource, LatticeTerminal,
     };
     use euhedral_core::impls::DefaultExecutor;
-    use euhedral_core::ingest::{DeadLetterHandle, DeadLetterQueue, DeadLetterReason};
+    use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason, IngestSink, QueueIngestSink};
 
     use super::{
         AsyncIo, AsyncIoOptions, Buf, Continuation, DirEntry, Engine, Front, IoBackend, IoBuf,
@@ -4164,17 +4163,19 @@ mod tests {
         fn on_error(&self, _error: Failure) {}
     }
 
-    /// A dead-letter queue whose handler records the frame and the reason, then drops the frame; the
-    /// test drives it by hand with `request`.
-    fn recording_queue() -> (Arc<DeadLetterQueue>, DeadLetterHandle, Seen) {
+    /// A sink behind a dead-letter handle whose handler records the frame and the reason, then
+    /// drops the frame; the test drives the sink by hand with `request`.
+    fn recording_queue() -> (Arc<QueueIngestSink>, DeadLetterHandle, Seen) {
         let seen = Seen::default();
-        let sink = seen.clone();
-        let (queue, handle) = DeadLetterQueue::new(move |frame, reason| {
-            sink.lock()
+        let record = seen.clone();
+        let queue = Arc::new(QueueIngestSink::new());
+        let handle = DeadLetterHandle::new(queue.clone(), move |frame, reason| {
+            record
+                .lock()
                 .unwrap()
                 .push((frame.header().id_hash(), reason));
         });
-        queue.clone().add_downstream(Arc::new(RunInline));
+        queue.delegate().add_downstream(Arc::new(RunInline));
         (queue, handle, seen)
     }
 
@@ -4228,7 +4229,7 @@ mod tests {
         drop(source);
 
         assert!(record.dropped().is_empty(), "the frames wait for a worker");
-        queue.request(u64::MAX);
+        queue.delegate().request(u64::MAX);
         let reason = DeadLetterReason::SourceDropped;
         assert_eq!(
             *seen.lock().unwrap(),
@@ -4256,7 +4257,7 @@ mod tests {
 
         drop(source);
 
-        queue.request(u64::MAX);
+        queue.delegate().request(u64::MAX);
         assert_eq!(
             *seen.lock().unwrap(),
             vec![(42, DeadLetterReason::SourceDropped)]
@@ -4276,8 +4277,8 @@ mod tests {
         assert_eq!(pulled, 0);
 
         drop(source);
-        queue.request(u64::MAX);
-        queue.request(u64::MAX);
+        queue.delegate().request(u64::MAX);
+        queue.delegate().request(u64::MAX);
 
         let reason = DeadLetterReason::SourceDropped;
         assert_eq!(
@@ -4302,7 +4303,7 @@ mod tests {
         drop(source);
 
         assert_eq!(record.dropped(), vec![1], "the dead frame drops at once");
-        queue.request(u64::MAX);
+        queue.delegate().request(u64::MAX);
         assert_eq!(
             *seen.lock().unwrap(),
             vec![(2, DeadLetterReason::SourceDropped)]
@@ -4311,13 +4312,13 @@ mod tests {
     }
 
     #[test]
-    fn dropping_front_drops_alive_frames_plainly_once_the_queue_is_gone() {
+    fn dropping_front_drops_alive_frames_plainly_once_the_queue_is_complete() {
         let record = Arc::new(Record::default());
         let engine = FakeEngine::default();
         let (queue, handle, seen) = recording_queue();
         let source = FakeSource::with_dead_letters(handle);
         enqueue_and_reap(&source, &engine, vec![TrackedFrame::boxed(5, &record)]);
-        drop(queue);
+        queue.complete();
 
         drop(source);
 

@@ -7,7 +7,8 @@
 //! - [`PipelineRunner`]: runs typed [`PipelineFrame`](crate::frames::PipelineFrame) chains, with
 //!   admission that completes gracefully once every accepted chain has finished.
 //! - [`SingleUseSource`]: one frame.
-//! - [`DeadLetterQueue`]: runs a handler, on a worker, on alive frames a component could not deliver.
+//! - [`DeadLetterHandle`]: runs a handler, on a worker, on alive frames a component could not deliver,
+//!   through a [`QueueIngestSink`].
 
 mod array;
 mod dead_letter;
@@ -16,10 +17,7 @@ mod queue;
 mod single_use;
 
 pub use array::ArrayIngestSink;
-pub use dead_letter::{
-    DeadLetterHandle, DeadLetterQueue, DeadLetterReason, DeadLetterSettings,
-    DeadLetterSettingsError,
-};
+pub use dead_letter::{DeadLetterHandle, DeadLetterReason};
 pub use pipeline_runner::{AdmissionClosed, OutcomeSlot, PipelineControl, PipelineRunner};
 pub use queue::QueueIngestSink;
 pub(crate) use queue::QueueSource;
