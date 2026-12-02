@@ -13,6 +13,8 @@ pub mod parse;
 pub mod server;
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 mod station;
+#[cfg(feature = "tls")]
+pub mod tls;
 pub mod write;
 
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
