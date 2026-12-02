@@ -721,33 +721,7 @@ impl LatticeSource for IdleWatch {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
-    use euhedral_core::frames::Failure;
-    use euhedral_core::generics::AbstractExecutor;
-    use euhedral_core::generics::LatticeTerminal;
-    use euhedral_core::impls::DefaultExecutor;
-
     use super::*;
-
-    #[derive(Default)]
-    struct Capture {
-        frames: Mutex<Vec<FrameBox>>,
-    }
-
-    impl LatticeTerminal for Capture {
-        fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
-    }
-
-    impl LatticeReceiver for Capture {
-        fn push(&self, frame: FrameBox) {
-            self.frames.lock().unwrap().push(frame);
-        }
-
-        fn on_complete(&self) {}
-
-        fn on_error(&self, _error: Failure) {}
-    }
 
     #[test]
     fn two_idle_watches_spread_detach_frame_routing_hashes() {

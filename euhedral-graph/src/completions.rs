@@ -1986,10 +1986,11 @@ impl LatticeSource for Completions {
     ///
     /// A completed source ignores `request` and pushes no poll frame. Entries already pending ahead of
     /// the `Closed` marker stay pending until polled by hand (`reap` and `pull`) or canceled when the
-    /// last reference to the source drops (via `do_finally` without running `execute`, leaking
-    /// unreached markers and unarrived retirement cells, and dropping `Pending`). Entries behind the
-    /// `Closed` marker (registrations that raced `complete`) are canceled through `do_finally` without
-    /// running `execute` by the next poll (`reap`), a sweep, or the last drop. Registering *after*
+    /// last reference to the source drops (their frames are given up: sent to the source's dead-letter queue
+    /// while alive, else dropped plainly, with no lifecycle method run; unreached markers and unarrived
+    /// retirement cells are leaked, and a `Pending` is dropped). Entries behind the `Closed` marker
+    /// (registrations that raced `complete`) end the same way by the next poll (`reap`), a sweep, or the
+    /// last drop. Registering *after*
     /// `complete` is visible is a bug: it cancels the entry immediately and panics in debug builds.
     ///
     /// # Why every registration ends exactly one way, whatever races this
@@ -2052,6 +2053,7 @@ mod tests {
     use euhedral_core::frames::FrameHeader;
     use euhedral_core::generics::AbstractExecutor;
     use euhedral_core::impls::DefaultExecutor;
+    use euhedral_core::ingest::DeadLetterQueue;
 
     use super::*;
     use crate::{DeviceQueue, LaneId, QueueId};
@@ -2128,12 +2130,12 @@ mod tests {
         }
     }
 
-    /// One poll by hand: what the poll frame does, then a pull of what it found.
     thread_local! {
         /// The frames `poll` took out, held until the test's thread ends: a frame emitted is not a frame ended.
         static EMITTED: RefCell<Vec<FrameBox>> = const { RefCell::new(Vec::new()) };
     }
 
+    /// One poll by hand: what the poll frame does, then a pull of what it found.
     fn poll(completions: &Completions) -> Vec<u64> {
         completions.reap();
         let mut out = Vec::new();
@@ -3702,6 +3704,97 @@ mod tests {
         );
     }
 
+    /// What became of the probe frames of a test: the four lifecycle methods and `Drop` counted apart.
+    #[derive(Default)]
+    struct Ends {
+        lifecycle: AtomicUsize,
+        dropped: AtomicUsize,
+    }
+
+    struct Lifecycle {
+        ends: Arc<Ends>,
+    }
+
+    impl Frame for Lifecycle {
+        fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
+            self.ends.lifecycle.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn do_finally(frame: TypedFrame<Self>) {
+            frame.ends.lifecycle.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn do_finally_with_error(frame: TypedFrame<Self>, _error: FrameError) {
+            frame.ends.lifecycle.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn recycle(frame: TypedFrame<Self>) {
+            frame.ends.lifecycle.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl Drop for Lifecycle {
+        fn drop(&mut self) {
+            self.ends.dropped.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Drops a source that absorbed one `Lifecycle` frame (killed before the drop when `killed`) and had a dead-letter queue.
+    /// Returns what the frame went through and how many frames the queue's handler received.
+    fn drop_a_source_holding_a_probe(killed: bool) -> (Arc<Ends>, usize) {
+        let received = Arc::new(AtomicUsize::new(0));
+        let handled = received.clone();
+        let (queue, handle) = DeadLetterQueue::new(move |_frame, reason| {
+            assert_eq!(reason, DeadLetterReason::SourceDropped);
+            handled.fetch_add(1, Ordering::SeqCst);
+        });
+        let lane = Arc::new(HandLane::default());
+        let pool = Arc::new(LanePool::new(vec![lane as Arc<dyn DeviceQueue>]));
+        let completions = Completions::with_dead_letters(Some(&pool), handle);
+        let ends = Arc::new(Ends::default());
+        let switch = Arc::new(AtomicBool::new(false));
+        let frame = FrameBox::new(
+            FrameHeader::with_kill_switch(1, Some(switch.clone())),
+            Lifecycle { ends: ends.clone() },
+        );
+        completions.after(Box::new(Token::default()), frame);
+        assert!(poll(&completions).is_empty(), "absorbed, in flight");
+        switch.store(killed, Ordering::Release);
+        drop(completions);
+        let mut taken = Vec::new();
+        queue.pull(&mut |frame| taken.push(frame), &mut |_| false, u64::MAX);
+        let executor = DefaultExecutor::new();
+        for frame in taken {
+            executor.run(frame);
+        }
+        (ends, received.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn dropping_the_source_sends_an_alive_absorbed_frame_to_the_dead_letters_unfinalized() {
+        let (ends, received) = drop_a_source_holding_a_probe(false);
+        assert_eq!(received, 1, "the handler owned the frame once");
+        assert_eq!(ends.dropped.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            ends.lifecycle.load(Ordering::SeqCst),
+            0,
+            "no lifecycle method ran"
+        );
+    }
+
+    #[test]
+    fn dropping_the_source_drops_a_dead_absorbed_frame_plainly_and_sends_nothing() {
+        let (ends, received) = drop_a_source_holding_a_probe(true);
+        assert_eq!(received, 0, "a dead frame is not a dead letter");
+        assert_eq!(ends.dropped.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            ends.lifecycle.load(Ordering::SeqCst),
+            0,
+            "no lifecycle method ran"
+        );
+    }
+
     #[test]
     fn a_consumer_that_panics_leaves_a_request_refused_meanwhile_to_the_next_request() {
         let (completions, _rig) = setup();
@@ -4895,7 +4988,7 @@ mod tests {
         assert!(finalized.lock().unwrap().is_empty());
         assert_eq!(completions.pending(), 3);
 
-        // Entry 4 behind the `Closed` marker: canceled by `reap` via `do_finally` without `execute`.
+        // Entry 4 behind the `Closed` marker: canceled by `reap` and given up without a lifecycle method.
         queue_behind_the_marker(
             &completions,
             drop_probe_frame(4, &executed, &finalized, FinalizerPanic::None),
@@ -4905,7 +4998,7 @@ mod tests {
         assert_eq!(completions.pending(), 3);
 
         // Entry 5 behind the `Closed` marker with no further poll, plus entries 1..=3 still pending:
-        // dropping the last reference cancels all of them via `do_finally` without `execute`.
+        // dropping the last reference gives them all up without a lifecycle method.
         queue_behind_the_marker(
             &completions,
             drop_probe_frame(5, &executed, &finalized, FinalizerPanic::None),

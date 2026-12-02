@@ -20,7 +20,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use euhedral_core::frames::{FrameBox, FrameError};
+use euhedral_core::frames::FrameBox;
 use euhedral_core::generics::{FrameSink, LatticeSource};
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_gpu::cuda::{CudaGpu, CudaKernel, CudaModule, CudaQueue};

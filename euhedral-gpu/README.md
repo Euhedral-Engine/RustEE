@@ -217,7 +217,8 @@ Asynchronous, backend-neutral GPU access for the RustEE control plane. A lattice
 ```rust
 use std::sync::{Arc, Mutex};
 
-use euhedral_core::generics::LatticeSource;
+use euhedral_core::generics::{AbstractExecutor, LatticeSource};
+use euhedral_core::impls::DefaultExecutor;
 use euhedral_gpu::fake::{FakeGpu, FakeModule};
 use euhedral_gpu::{
     Args, CompileOptions, Enqueue, LaneEnqueue, Gpu, Launch, Module, OnceFrame, Stream, StreamOptions, retire_into,
@@ -277,10 +278,7 @@ gpu.run_until_idle();
 while completions.pending() > 0 {
     completions.reap();
     completions.pull(
-        &mut |mut frame| {
-            frame.execute().unwrap();
-            frame.do_finally();
-        },
+        &mut |frame| DefaultExecutor::new().run(frame),
         &mut |_| false,
         u64::MAX,
     );

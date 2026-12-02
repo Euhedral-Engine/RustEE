@@ -109,7 +109,7 @@ which ends what it holds. An entry whose condition never arrives while the sourc
 frame is not killed) stays pending indefinitely and keeps its frame and held resources alive; nothing
 times it out. `complete()` sets the complete flag, offers one `Closed` marker into the incoming queue,
 notifies downstream once, and stops further poll-frame pushes: entries behind the marker (racing
-`complete()`) are canceled through `do_finally` without running `execute` by the next `reap`, a sweep,
+`complete()`) are given up (no lifecycle method runs: sent to the dead-letter queue given to `Completions::with_dead_letters` while alive, else dropped plainly) by the next `reap`, a sweep,
 or the last drop, and any entries still pending ahead of it stay until polled by hand or canceled when
 the last reference to the source drops (leaking unreached markers and unarrived retirement cells, and
 dropping `Pending`). Registering *after* `complete()` is a bug that cancels the entry immediately and
@@ -136,7 +136,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use euhedral_core::frames::{Frame, RunnableFrame};
-use euhedral_core::generics::LatticeSource;
+use euhedral_core::generics::{AbstractExecutor, LatticeSource};
+use euhedral_core::impls::DefaultExecutor;
 use euhedral_graph::testing::FakeDevice;
 use euhedral_graph::{Completions, Sequencer};
 
@@ -178,10 +179,7 @@ for seq in [1u32, 2, 0] {
     while completions.pending() > 0 {
         completions.reap();
         completions.pull(
-            &mut |mut frame| {
-                frame.execute().unwrap();
-                frame.do_finally();
-            },
+            &mut |frame| DefaultExecutor::new().run(frame),
             &mut |_| false, // never stop before a frame
             u64::MAX,
         );
@@ -369,6 +367,15 @@ one, newest first, so a chain of 100,000 held references or any number of self-r
 one and allocates nothing. A panic of a stage run or of an end there is contained (the quantum is failed, or has
 concluded, and its count dropped) and counted: `StageGraph::contained_panics()` is the number since the graph was built,
 for an owner that wants to see it (the payload is dropped; there is no hook).
+
+A refused frame that is not the graph's own (a sink handed back another frame) is dropped plainly: no lifecycle method of
+it runs here. The graph's own frames end through private methods of its frame type, not through `Frame`'s lifecycle methods.
+Outside `euhedral-core` nothing calls `execute`, `do_finally`, `do_finally_with_error` or `recycle` (Clippy refuses it).
+A source that has to give up frames no worker will take, a `Completions` that is dropped or completed with entries
+still waiting and a `LaneSource` dropped with frames its items made and no worker took, drops them plainly, or sends the
+alive ones to a `DeadLetterHandle` with `DeadLetterReason::SourceDropped` (`Completions` also sends a late registration's
+frame with `SourceCompleted`, and a panicked query's with `QueryPanicked`) when one is set at construction
+(`Completions::with_dead_letters`, `LaneSource::with_dead_letters`; the default is none).
 
 **A closed `Completions` source.** A quantum that waits for a retirement or a marker registers a frame with the
 `Completions` source. A source that is closed refuses the registration and leaks the frame, as it documents (device work

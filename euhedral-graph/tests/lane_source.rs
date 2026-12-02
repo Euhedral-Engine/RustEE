@@ -9,12 +9,14 @@
 mod common;
 
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 
 use common::{Job, Rig, lock};
 use euhedral_core::frames::FrameBox;
-use euhedral_core::generics::LatticeSource;
+use euhedral_core::generics::{AbstractExecutor, LatticeSource};
+use euhedral_core::impls::DefaultExecutor;
+use euhedral_core::ingest::{DeadLetterQueue, DeadLetterReason};
 use euhedral_graph::testing::{FakeLanes, FakeOp};
 use euhedral_graph::{Deliver, GroupId, LaneId, LaneIntakes, LanePoolBuilder};
 
@@ -244,6 +246,40 @@ fn dropping_the_source_ends_every_item_it_still_holds() {
         probe.ends.lifecycle.load(Ordering::SeqCst),
         0,
         "no lifecycle method of the unpushed frame ran"
+    );
+}
+
+#[test]
+fn dropping_the_source_sends_the_frames_no_worker_took_to_the_dead_letters_unfinalized() {
+    let sent = Arc::new(AtomicUsize::new(0));
+    let handled = sent.clone();
+    let (queue, handle) = DeadLetterQueue::new(move |_frame, reason| {
+        assert_eq!(reason, DeadLetterReason::SourceDropped);
+        handled.fetch_add(1, Ordering::SeqCst);
+    });
+    let rig = Rig::with_dead_letters(1, &[], Some(handle));
+    let probe = rig.probe.clone();
+    rig.deliver(rig.job(10).frame(), rig.lane(0));
+    rig.deliver(rig.job(11).frame(), rig.lane(0));
+    rig.sources[0].request(1);
+    assert_eq!(rig.received(0), vec![10]);
+    assert_eq!(rig.sources[0].ready_len(), 1);
+    drop(rig);
+    assert_eq!(
+        probe.ends.lifecycle.load(Ordering::SeqCst),
+        0,
+        "the unpushed frame was not finalized by the drop"
+    );
+    let mut taken = Vec::new();
+    queue.pull(&mut |frame| taken.push(frame), &mut |_| false, u64::MAX);
+    let executor = DefaultExecutor::new();
+    for frame in taken {
+        executor.run(frame);
+    }
+    assert_eq!(
+        sent.load(Ordering::SeqCst),
+        1,
+        "the unpushed frame reached the queue's handler once"
     );
 }
 

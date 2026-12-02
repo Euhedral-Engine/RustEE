@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use euhedral_core::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
+use euhedral_core::ingest::DeadLetterHandle;
 use euhedral_graph::LaneSubmit as _;
 use euhedral_graph::testing::{FakeLane, FakeLaneError, FakeLanes};
 use euhedral_graph::{
@@ -376,6 +377,15 @@ pub struct Rig {
 impl Rig {
     /// `count` lanes; `groups` list lane indexes. Every source has a receiver.
     pub fn new(count: usize, groups: &[&[u16]]) -> Self {
+        Self::with_dead_letters(count, groups, None)
+    }
+
+    /// As [`new`](Self::new), the sources sending the alive frames they hold at their drop to `dead_letters`.
+    pub fn with_dead_letters(
+        count: usize,
+        groups: &[&[u16]],
+        dead_letters: Option<DeadLetterHandle>,
+    ) -> Self {
         let mut builder = LanePoolBuilder::new();
         let first = builder.reserve(count);
         let (fake, lanes, queues) = FakeLanes::open(first, count);
@@ -394,7 +404,17 @@ impl Rig {
         let mut gates = Vec::new();
         for (lane, input) in lanes.into_iter().zip(inputs) {
             let gate = Gate::default();
-            let source = LaneSource::new(lane, gate.clone(), input, intakes.clone());
+            let source = match &dead_letters {
+                Some(handle) => LaneSource::with_dead_letters(
+                    lane,
+                    gate.clone(),
+                    input,
+                    intakes.clone(),
+                    1024,
+                    handle.clone(),
+                ),
+                None => LaneSource::new(lane, gate.clone(), input, intakes.clone()),
+            };
             let receiver = Collect::new();
             source.clone().add_downstream(receiver.clone());
             sources.push(source);
