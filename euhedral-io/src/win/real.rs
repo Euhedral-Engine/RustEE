@@ -357,7 +357,8 @@ struct Extensions {
     ) -> i32,
 }
 
-/// The Winsock UDP message extension functions, loaded once on first UDP socket use.
+/// The Winsock UDP message extension functions, loaded once on first valid UDP socket use.
+#[derive(Clone, Copy)]
 struct UdpExtensions {
     recv_msg: LPFN_WSARECVMSG,
     send_msg: LPFN_WSASENDMSG,
@@ -422,24 +423,29 @@ impl RealSys {
         Ok(EXTENSIONS.get_or_init(|| Extensions { accept, connect }))
     }
 
-    fn udp_extensions(&self, sock: Handle) -> &'static UdpExtensions {
-        UDP_EXTENSIONS.get_or_init(|| {
-            let recv_msg = extension_pointer(sock, &WSAID_WSARECVMSG)
-                .ok()
-                .and_then(|addr| {
-                    // SAFETY: `WSAID_WSARECVMSG` returns `LPFN_WSARECVMSG` (non-zero checked in
-                    // `extension_pointer`).
-                    unsafe { std::mem::transmute::<usize, LPFN_WSARECVMSG>(addr) }
-                });
-            let send_msg = extension_pointer(sock, &WSAID_WSASENDMSG)
-                .ok()
-                .and_then(|addr| {
-                    // SAFETY: `WSAID_WSASENDMSG` returns `LPFN_WSASENDMSG` (non-zero checked in
-                    // `extension_pointer`).
-                    unsafe { std::mem::transmute::<usize, LPFN_WSASENDMSG>(addr) }
-                });
-            UdpExtensions { recv_msg, send_msg }
-        })
+    fn udp_extensions(&self, sock: Handle) -> UdpExtensions {
+        if let Some(ext) = UDP_EXTENSIONS.get() {
+            return *ext;
+        }
+        let recv_msg = extension_pointer(sock, &WSAID_WSARECVMSG)
+            .ok()
+            .and_then(|addr| {
+                // SAFETY: `WSAID_WSARECVMSG` returns `LPFN_WSARECVMSG` (non-zero checked in
+                // `extension_pointer`).
+                unsafe { std::mem::transmute::<usize, LPFN_WSARECVMSG>(addr) }
+            });
+        let send_msg = extension_pointer(sock, &WSAID_WSASENDMSG)
+            .ok()
+            .and_then(|addr| {
+                // SAFETY: `WSAID_WSASENDMSG` returns `LPFN_WSASENDMSG` (non-zero checked in
+                // `extension_pointer`).
+                unsafe { std::mem::transmute::<usize, LPFN_WSASENDMSG>(addr) }
+            });
+        let loaded = UdpExtensions { recv_msg, send_msg };
+        if recv_msg.is_some() && send_msg.is_some() {
+            let _ = UDP_EXTENSIONS.set(loaded);
+        }
+        loaded
     }
 }
 
@@ -1070,13 +1076,13 @@ impl Sys for RealSys {
             }
         }
         if let Some(size) = opts.recv_buf_bytes {
-            let clamped = u32::try_from(size).unwrap_or(i32::MAX as u32);
+            let clamped = i32::try_from(size).unwrap_or(i32::MAX) as u32;
             if let Err(err) = set_sockopt_u32(sock, SOL_SOCKET, SO_RCVBUF, clamped) {
                 return Err(close_on_err(err));
             }
         }
         if let Some(size) = opts.send_buf_bytes {
-            let clamped = u32::try_from(size).unwrap_or(i32::MAX as u32);
+            let clamped = i32::try_from(size).unwrap_or(i32::MAX) as u32;
             if let Err(err) = set_sockopt_u32(sock, SOL_SOCKET, SO_SNDBUF, clamped) {
                 return Err(close_on_err(err));
             }

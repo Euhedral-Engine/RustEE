@@ -2793,7 +2793,7 @@ impl AsyncIo {
             return Err(Refused { error, then, buf });
         }
         let piece = self.send_piece;
-        let sock = socket.as_raw_tx_sock();
+        let sock = ktls::raw_tx_sock(&socket);
         self.submit_with(
             Request::SendVectored { sock, piece },
             buf.into(),
@@ -2826,7 +2826,7 @@ impl AsyncIo {
             });
         }
         let piece = self.send_piece;
-        let sock = socket.as_raw_tx_sock();
+        let sock = ktls::raw_tx_sock(&socket);
         self.submit_with(
             Request::SendVectored { sock, piece },
             buf.into(),
@@ -3592,7 +3592,9 @@ impl AsyncIo {
     /// in a move-only [`KtlsSock`].
     ///
     /// Both `tx` and `rx` key structs (and any temporary C copies) are zeroized before return.
-    /// On failure, returns `(error, sock)` with `sock` untouched. Returns `Unsupported` on Windows.
+    /// On failure, returns `(error, sock)`; note that if `TLS_TX` succeeded and `TLS_RX` failed,
+    /// `TLS_TX` remains installed on `sock`, so the caller should close `sock` on error rather
+    /// than reusing it as a plain TCP socket. Returns `Unsupported` on Windows.
     ///
     /// # Errors
     ///

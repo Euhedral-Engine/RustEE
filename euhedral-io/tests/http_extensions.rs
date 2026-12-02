@@ -709,6 +709,120 @@ fn udp_bind_send_recv_pktinfo_ecn_gso_and_refusals_over_loopback() {
             }
         }
 
+        // Dual-stack IPv6 <-> IPv4 loopback test verifying IPv4-mapped IPv6 peer ECN + PKTINFO.
+        if let (Ok((dual_sock, dual_caps)), Ok((v4_peer, v4_peer_caps))) = (
+            io.udp_socket_bind(
+                "[::]:0".parse().unwrap(),
+                UdpSocketOptions {
+                    dual_stack: true,
+                    ..UdpSocketOptions::default()
+                },
+            ),
+            io.udp_socket_bind("127.0.0.1:0".parse().unwrap(), UdpSocketOptions::default()),
+        ) {
+            let dual_port = local_sock_addr(dual_sock.as_raw_fd()).port();
+            let dual_v4_target = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), dual_port);
+            let req = b"v4-to-dual".to_vec();
+            io.recv_udp_frame_with(
+                dual_sock.as_raw_fd(),
+                IoBuf {
+                    bytes: vec![0; 128],
+                    filled: 0,
+                },
+                OpOptions::default(),
+                OutcomeFrame::<UdpRecvDone>::new(30),
+            )
+            .expect("submit dual recv");
+            io.send_udp_frame_with(
+                v4_peer.as_raw_fd(),
+                IoBuf {
+                    filled: req.len(),
+                    bytes: req.clone(),
+                },
+                UdpSendMeta {
+                    peer: dual_v4_target,
+                    local_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                    ecn: Some(EcnCodepoint::Ect1),
+                    gso_stride: None,
+                },
+                OpOptions::default(),
+                OutcomeFrame::<UdpSendDone>::new(31),
+            )
+            .expect("submit v4->dual send");
+
+            let mut mapped_sender = None;
+            let mut mapped_local = None;
+            for frame in pull_until(&io, 2) {
+                if frame.header().id_hash() == 30 {
+                    let done = frame
+                        .downcast::<OutcomeFrame<UdpRecvDone>>()
+                        .unwrap()
+                        .into_inner()
+                        .1
+                        .outcome
+                        .unwrap();
+                    let meta = done.result.expect("dual recv ok");
+                    assert_eq!(&done.buf.bytes[..meta.bytes_received], req.as_slice());
+                    if dual_caps.ecn_supported {
+                        assert_eq!(meta.ecn, Some(EcnCodepoint::Ect1));
+                    }
+                    mapped_sender = Some(meta.peer);
+                    mapped_local = meta.local_ip;
+                }
+            }
+            let reply_peer = mapped_sender.expect("dual recv saw mapped peer");
+            assert!(
+                matches!(reply_peer.ip(), IpAddr::V6(v6) if v6.to_ipv4_mapped() == Some(Ipv4Addr::LOCALHOST)),
+                "expected IPv4-mapped IPv6 peer, got {reply_peer}"
+            );
+
+            // Reply from dual-stack socket to the IPv4-mapped IPv6 peer with ECN + local_ip.
+            let reply = b"dual-to-v4".to_vec();
+            io.recv_udp_frame_with(
+                v4_peer.as_raw_fd(),
+                IoBuf {
+                    bytes: vec![0; 128],
+                    filled: 0,
+                },
+                OpOptions::default(),
+                OutcomeFrame::<UdpRecvDone>::new(32),
+            )
+            .expect("submit v4 reply recv");
+            io.send_udp_frame_with(
+                dual_sock.as_raw_fd(),
+                IoBuf {
+                    filled: reply.len(),
+                    bytes: reply.clone(),
+                },
+                UdpSendMeta {
+                    peer: reply_peer,
+                    local_ip: mapped_local,
+                    ecn: Some(EcnCodepoint::Ect0),
+                    gso_stride: None,
+                },
+                OpOptions::default(),
+                OutcomeFrame::<UdpSendDone>::new(33),
+            )
+            .expect("submit dual->v4 reply");
+
+            for frame in pull_until(&io, 2) {
+                if frame.header().id_hash() == 32 {
+                    let done = frame
+                        .downcast::<OutcomeFrame<UdpRecvDone>>()
+                        .unwrap()
+                        .into_inner()
+                        .1
+                        .outcome
+                        .unwrap();
+                    let meta = done.result.expect("v4 reply recv ok");
+                    assert_eq!(&done.buf.bytes[..meta.bytes_received], reply.as_slice());
+                    if v4_peer_caps.ecn_supported {
+                        assert_eq!(meta.ecn, Some(EcnCodepoint::Ect0));
+                    }
+                }
+            }
+        }
+
         assert_eq!(io.pending(), 0);
     }
 }

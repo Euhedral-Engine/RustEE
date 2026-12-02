@@ -5300,3 +5300,76 @@ fn ktls_recv_control_demux_eof_ctrunc_missing_cmsg_cancel_limit_and_send_control
     assert!(LimitPassed::is(&timed_out.result.unwrap_err()));
     assert_eq!(h.front.pending(), 0);
 }
+
+#[test]
+fn win_udp_cmsg_unmaps_ipv4_mapped_ipv6_to_ip_pktinfo_and_ip_ecn() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    use super::super::udp::UDP_CMSG_WORDS;
+    use super::super::{EcnCodepoint, UdpSendMeta};
+    use super::sys::{
+        WIN_IP_ECN, WIN_IP_PKTINFO, WIN_IPPROTO_IP, WIN_IPPROTO_IPV6, WIN_IPV6_ECN,
+        WIN_IPV6_PKTINFO, WsaCmsgHdr, encode_win_udp_send_cmsg,
+    };
+
+    let collect_win_cmsgs = |meta: &UdpSendMeta| -> Vec<(i32, i32)> {
+        let mut buf = [0u64; UDP_CMSG_WORDS];
+        let total = encode_win_udp_send_cmsg(&mut buf, meta) as usize;
+        let align = size_of::<usize>();
+        let hdr_len = (size_of::<WsaCmsgHdr>() + align - 1) & !(align - 1);
+        let base = buf.as_ptr().cast::<u8>();
+        let mut off = 0usize;
+        let mut out = Vec::new();
+        while off + hdr_len <= total {
+            // SAFETY: `off + size_of::<WsaCmsgHdr>() <= total <= UDP_CMSG_BYTES`.
+            let chdr = unsafe { std::ptr::read_unaligned(base.add(off).cast::<WsaCmsgHdr>()) };
+            out.push((chdr.cmsg_level, chdr.cmsg_type));
+            if chdr.cmsg_level == WIN_IPPROTO_IP && chdr.cmsg_type == WIN_IP_PKTINFO {
+                let mut octets = [0u8; 4];
+                // SAFETY: `WIN_IP_PKTINFO` payload starts with 4-byte IPv4 address.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(base.add(off + hdr_len), octets.as_mut_ptr(), 4);
+                }
+                assert_eq!(octets, Ipv4Addr::LOCALHOST.octets());
+            }
+            off += (chdr.cmsg_len + align - 1) & !(align - 1);
+        }
+        out
+    };
+
+    let mapped_ip = IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped());
+    let mapped_peer = SocketAddr::new(mapped_ip, 5555);
+    assert_eq!(
+        collect_win_cmsgs(&UdpSendMeta {
+            peer: mapped_peer,
+            local_ip: Some(mapped_ip),
+            ecn: Some(EcnCodepoint::Ect0),
+            gso_stride: None,
+        }),
+        vec![
+            (WIN_IPPROTO_IP, WIN_IP_PKTINFO),
+            (WIN_IPPROTO_IP, WIN_IP_ECN),
+        ]
+    );
+    assert_eq!(
+        collect_win_cmsgs(&UdpSendMeta {
+            peer: mapped_peer,
+            local_ip: None,
+            ecn: Some(EcnCodepoint::Ce),
+            gso_stride: None,
+        }),
+        vec![(WIN_IPPROTO_IP, WIN_IP_ECN)]
+    );
+    assert_eq!(
+        collect_win_cmsgs(&UdpSendMeta {
+            peer: SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 5555),
+            local_ip: Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+            ecn: Some(EcnCodepoint::Ect1),
+            gso_stride: None,
+        }),
+        vec![
+            (WIN_IPPROTO_IPV6, WIN_IPV6_PKTINFO),
+            (WIN_IPPROTO_IPV6, WIN_IPV6_ECN),
+        ]
+    );
+}

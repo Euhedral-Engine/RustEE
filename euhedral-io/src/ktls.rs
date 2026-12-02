@@ -190,6 +190,15 @@ impl Drop for KtlsCipherInfo {
 ///     let _ = io.recv_with(sock, buf, OpOptions::default(), Box::new(|_| unreachable!()));
 /// }
 /// ```
+///
+/// External callers also cannot extract a raw socket handle through [`AsTxSock`]:
+///
+/// ```compile_fail
+/// use euhedral_io::{AsTxSock, KtlsSock};
+/// fn cannot_extract_raw_tx_sock(sock: &KtlsSock) -> usize {
+///     (&sock).as_raw_tx_sock()
+/// }
+/// ```
 #[derive(Debug)]
 pub struct KtlsSock(OwnedSock);
 
@@ -246,29 +255,35 @@ impl KtlsSock {
 }
 
 mod sealed {
-    pub trait Sealed {}
+    pub trait Sealed {
+        fn as_raw_tx_sock(&self) -> usize;
+    }
 }
 
 /// Sockets that accept application-layer vectored TX (`RawSock` and `&KtlsSock`).
-pub trait AsTxSock: sealed::Sealed {
-    #[doc(hidden)]
-    fn as_raw_tx_sock(&self) -> usize;
-}
+///
+/// This trait is sealed and exposes no public methods so callers cannot extract a raw descriptor
+/// from [`KtlsSock`] and bypass [`AsyncIo::recv_tls_with`](crate::AsyncIo::recv_tls_with).
+pub trait AsTxSock: sealed::Sealed {}
 
-impl sealed::Sealed for RawSock {}
-
-impl AsTxSock for RawSock {
+impl sealed::Sealed for RawSock {
     fn as_raw_tx_sock(&self) -> usize {
         *self as usize
     }
 }
 
-impl sealed::Sealed for &KtlsSock {}
+impl AsTxSock for RawSock {}
 
-impl AsTxSock for &KtlsSock {
+impl sealed::Sealed for &KtlsSock {
     fn as_raw_tx_sock(&self) -> usize {
         self.raw_tx()
     }
+}
+
+impl AsTxSock for &KtlsSock {}
+
+pub(crate) fn raw_tx_sock(sock: &impl AsTxSock) -> usize {
+    sock.as_raw_tx_sock()
 }
 
 /// Result of probing kernel TLS (`SOL_TLS`) cipher support on this machine.
@@ -412,7 +427,7 @@ pub(crate) mod unix {
         optname: libc::c_int,
         cipher: &KtlsCipherInfo,
     ) -> io::Result<()> {
-        match cipher.inner {
+        match &cipher.inner {
             KtlsCipherInner::Tls12Aes128Gcm { key, salt, iv, seq }
             | KtlsCipherInner::Tls13Aes128Gcm { key, salt, iv, seq } => {
                 let version = if matches!(cipher.inner, KtlsCipherInner::Tls12Aes128Gcm { .. }) {
@@ -425,9 +440,9 @@ pub(crate) mod unix {
                         version,
                         cipher_type: TLS_CIPHER_AES_GCM_128,
                     },
-                    iv,
-                    key,
-                    salt,
+                    iv: *iv,
+                    key: *key,
+                    salt: *salt,
                     rec_seq: seq.to_be_bytes(),
                 };
                 // SAFETY: `info` matches `struct tls12_crypto_info_aes_gcm_128` in
@@ -461,9 +476,9 @@ pub(crate) mod unix {
                         version,
                         cipher_type: TLS_CIPHER_AES_GCM_256,
                     },
-                    iv,
-                    key,
-                    salt,
+                    iv: *iv,
+                    key: *key,
+                    salt: *salt,
                     rec_seq: seq.to_be_bytes(),
                 };
                 // SAFETY: `info` matches `struct tls12_crypto_info_aes_gcm_256` in
@@ -498,8 +513,8 @@ pub(crate) mod unix {
                         version,
                         cipher_type: TLS_CIPHER_CHACHA20_POLY1305,
                     },
-                    iv,
-                    key,
+                    iv: *iv,
+                    key: *key,
                     rec_seq: seq.to_be_bytes(),
                 };
                 // SAFETY: `info` matches `struct tls12_crypto_info_chacha20_poly1305` in
@@ -525,7 +540,8 @@ pub(crate) mod unix {
     }
 
     /// Installs bidirectional `SOL_TLS` (`TLS_TX` and `TLS_RX`) on `sock` and wraps it in
-    /// [`KtlsSock`], returning `(error, sock)` untouched if either `setsockopt` fails.
+    /// [`KtlsSock`]. If `TLS_TX` succeeds and `TLS_RX` fails, `TLS_TX` remains installed on the
+    /// returned `OwnedFd`, so callers should close it on error rather than reusing it as plain TCP.
     pub(crate) fn configure(
         sock: OwnedFd,
         tx: KtlsCipherInfo,

@@ -327,7 +327,14 @@ pub(crate) mod unix {
         hdr.msg_controllen = 0;
         let mut written = 0usize;
 
-        if let Some(local_ip) = meta.local_ip {
+        let unmap_ipv4 = |ip: IpAddr| -> IpAddr {
+            match ip {
+                IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+                IpAddr::V4(v4) => IpAddr::V4(v4),
+            }
+        };
+
+        if let Some(local_ip) = meta.local_ip.map(unmap_ipv4) {
             match local_ip {
                 IpAddr::V4(v4) => {
                     let pkt = libc::in_pktinfo {
@@ -367,12 +374,11 @@ pub(crate) mod unix {
 
         if let Some(ecn) = meta.ecn {
             let tos: libc::c_int = i32::from(ecn.to_tos_bits());
-            let is_v4 = match meta.local_ip {
-                Some(IpAddr::V4(_)) => true,
-                Some(IpAddr::V6(_)) => false,
-                None => meta.peer.is_ipv4(),
-            };
-            if is_v4 {
+            let effective_ip = meta
+                .local_ip
+                .map(unmap_ipv4)
+                .unwrap_or_else(|| unmap_ipv4(meta.peer.ip()));
+            if effective_ip.is_ipv4() {
                 push_cmsg(
                     hdr,
                     cmsg_buf,
@@ -722,5 +728,91 @@ mod tests {
         assert!(opts.enable_gro);
         assert_eq!(opts.recv_buf_bytes, None);
         assert_eq!(opts.send_buf_bytes, None);
+    }
+
+    #[cfg(all(any(target_os = "linux", target_os = "android"), not(miri)))]
+    #[test]
+    fn ipv4_mapped_ipv6_udp_encodes_ip_pktinfo_and_ip_tos_not_ipv6_cmsgs() {
+        use std::mem::zeroed;
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+        use super::{UDP_CMSG_WORDS, UdpSendMeta, unix::encode_send_cmsgs};
+
+        let collect_cmsgs = |meta: &UdpSendMeta| -> Vec<(libc::c_int, libc::c_int)> {
+            let mut cmsg_buf = [0u64; UDP_CMSG_WORDS];
+            // SAFETY: `libc::msghdr` is a C POD struct.
+            let mut hdr: libc::msghdr = unsafe { zeroed() };
+            encode_send_cmsgs(&mut hdr, &mut cmsg_buf, meta);
+            let mut found = Vec::new();
+            // SAFETY: `hdr` points into live `cmsg_buf`.
+            let mut ptr = unsafe { libc::CMSG_FIRSTHDR(&hdr) };
+            while !ptr.is_null() {
+                // SAFETY: `ptr` is valid within `cmsg_buf`.
+                let chdr = unsafe { *ptr };
+                found.push((chdr.cmsg_level, chdr.cmsg_type));
+                if chdr.cmsg_level == libc::IPPROTO_IP && chdr.cmsg_type == libc::IP_PKTINFO {
+                    // SAFETY: `libc::in_pktinfo` is a C POD struct.
+                    let mut pkt: libc::in_pktinfo = unsafe { zeroed() };
+                    // SAFETY: `IP_PKTINFO` carries `libc::in_pktinfo`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            libc::CMSG_DATA(ptr),
+                            std::ptr::from_mut(&mut pkt).cast::<u8>(),
+                            size_of::<libc::in_pktinfo>(),
+                        );
+                    }
+                    assert_eq!(
+                        pkt.ipi_spec_dst.s_addr.to_ne_bytes(),
+                        Ipv4Addr::LOCALHOST.octets()
+                    );
+                }
+                // SAFETY: advancing to next cmsg in `hdr`.
+                ptr = unsafe { libc::CMSG_NXTHDR(&hdr, ptr) };
+            }
+            found
+        };
+
+        let mapped_ip = IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped());
+        let mapped_peer = SocketAddr::new(mapped_ip, 5555);
+
+        // IPv4-mapped IPv6 peer + mapped local_ip -> IP_PKTINFO + IP_TOS (never IPV6_*).
+        let mapped_both = collect_cmsgs(&UdpSendMeta {
+            peer: mapped_peer,
+            local_ip: Some(mapped_ip),
+            ecn: Some(EcnCodepoint::Ect0),
+            gso_stride: None,
+        });
+        assert_eq!(
+            mapped_both,
+            vec![
+                (libc::IPPROTO_IP, libc::IP_PKTINFO),
+                (libc::IPPROTO_IP, libc::IP_TOS),
+            ]
+        );
+
+        // IPv4-mapped IPv6 peer with local_ip = None -> IP_TOS (never IPV6_TCLASS).
+        let mapped_peer_only = collect_cmsgs(&UdpSendMeta {
+            peer: mapped_peer,
+            local_ip: None,
+            ecn: Some(EcnCodepoint::Ce),
+            gso_stride: None,
+        });
+        assert_eq!(mapped_peer_only, vec![(libc::IPPROTO_IP, libc::IP_TOS)]);
+
+        // Native IPv6 peer + local_ip -> IPV6_PKTINFO + IPV6_TCLASS.
+        let v6_peer = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 5555);
+        let native_v6 = collect_cmsgs(&UdpSendMeta {
+            peer: v6_peer,
+            local_ip: Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+            ecn: Some(EcnCodepoint::Ect1),
+            gso_stride: None,
+        });
+        assert_eq!(
+            native_v6,
+            vec![
+                (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO),
+                (libc::IPPROTO_IPV6, libc::IPV6_TCLASS),
+            ]
+        );
     }
 }

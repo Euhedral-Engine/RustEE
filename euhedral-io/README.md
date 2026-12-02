@@ -147,7 +147,8 @@ Linux, `WSAEINVAL`/31 on Windows when `gso_stride` is set) map to `UdpGsoRejecte
 using ephemeral loopback TCP pairs (one fresh socket per cipher family). Callers run `attach_ktls_ulp(&sock)`
 first while userspace TLS state is still intact, then `configure_ktls(sock, tx, rx)` with move-only
 `KtlsCipherInfo` (private fields, redacted `Debug`, volatile zeroization on `Drop` and on temporary C structs) to
-produce a move-only `KtlsSock` (returning `(error, sock)` untouched on failure). `KtlsSock` intentionally cannot
+produce a move-only `KtlsSock` (returning `(error, sock)` on failure; if `TLS_TX` succeeded before `TLS_RX`
+failed, close `sock` rather than reusing it as plain TCP). `KtlsSock` intentionally cannot
 be passed to plain `recv_with` / `recv_frame_with`, structurally enforcing `recv_tls_with` / `recv_tls_frame_with`
 (which demuxes `SOL_TLS` / `TLS_GET_RECORD_TYPE` into `TlsRecvDone`, failing closed on `MSG_CTRUNC` or missing
 record type on non-EOF reads). Outbound TLS control records (such as `TlsRecordType::ALERT` `close_notify`) use

@@ -130,7 +130,14 @@ pub(crate) fn encode_win_udp_send_cmsg(
     cmsg_buf.fill(0);
     let mut written = 0usize;
 
-    if let Some(local_ip) = meta.local_ip {
+    let unmap_ipv4 = |ip: IpAddr| -> IpAddr {
+        match ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+            IpAddr::V4(v4) => IpAddr::V4(v4),
+        }
+    };
+
+    if let Some(local_ip) = meta.local_ip.map(unmap_ipv4) {
         match local_ip {
             IpAddr::V4(v4) => {
                 #[repr(C)]
@@ -173,12 +180,11 @@ pub(crate) fn encode_win_udp_send_cmsg(
 
     if let Some(ecn) = meta.ecn {
         let val = i32::from(ecn.to_tos_bits());
-        let is_v4 = match meta.local_ip {
-            Some(IpAddr::V4(_)) => true,
-            Some(IpAddr::V6(_)) => false,
-            None => meta.peer.is_ipv4(),
-        };
-        if is_v4 {
+        let effective_ip = meta
+            .local_ip
+            .map(unmap_ipv4)
+            .unwrap_or_else(|| unmap_ipv4(meta.peer.ip()));
+        if effective_ip.is_ipv4() {
             push_win_cmsg(cmsg_buf, &mut written, WIN_IPPROTO_IP, WIN_IP_ECN, val);
         } else {
             push_win_cmsg(cmsg_buf, &mut written, WIN_IPPROTO_IPV6, WIN_IPV6_ECN, val);
