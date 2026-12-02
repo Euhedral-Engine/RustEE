@@ -2728,7 +2728,7 @@ impl AsyncIo {
         options.check()?;
         let sys: Arc<dyn Sys> = Arc::new(real::RealSys::new());
         Ok(Self::from_engine_with(
-            Engine::new(sys, options, MAX_PIECE)?,
+            Engine::new(sys, options.clone(), MAX_PIECE)?,
             &options,
         ))
     }

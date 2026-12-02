@@ -117,7 +117,7 @@ impl Harness {
         Self {
             sim,
             engine: Arc::new(engine),
-            front: Arc::new(Front::new()),
+            front: Arc::new(Front::new(None)),
         }
     }
 
@@ -886,7 +886,7 @@ fn completed_simulated_async_io_refuses_sync_truncate_and_unlink() {
     let sim = Arc::new(Sim::new());
     let file = sim.file(b"abc");
     let options = AsyncIoOptions::default();
-    let engine = Engine::new(sim, options, MAX_PIECE).unwrap();
+    let engine = Engine::new(sim, options.clone(), MAX_PIECE).unwrap();
     let io = crate::AsyncIo::from_engine_with(engine, &options);
     io.complete();
 

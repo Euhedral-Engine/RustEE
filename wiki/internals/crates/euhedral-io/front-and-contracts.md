@@ -10,7 +10,7 @@
    - While `pending() > 0` and the reap `KeySlot` (paced by `KeyPacing`) is at home, `request` pushes the unordered reap key frame (`pull` never pushes or hands out the reap frame).
    - `ReapFrame::execute` calls `AsyncIo::reap()`, draining **all** completed kernel operations into `Front::ready` regardless of banked demand so kernel completion rings never back up, multi-piece reads/writes advance immediately, and manual `reap()` + `pull()` loops stay live. `Front::ready` remains naturally bounded by in-flight submissions.
 3. **Final `AsyncIo` drop contract:**
-   - Continuation frames already reaped into `held` or `ready` finish in hand-out order via `Frame::do_finally` (wrapping both the finalizer and payload drop in `catch_unwind` so a panicking frame never aborts or strands remaining frames).
+   - Continuation frames already reaped into `held` or `ready` are given up in hand-out order: an alive frame goes to `AsyncIoOptions::dead_letters` (a `DeadLetterHandle`) when set, any other is dropped plainly, and no lifecycle method runs on the dropping thread (each drop or send is wrapped in `catch_unwind` so a panicking frame never aborts or strands remaining frames).
    - Unreaped operations still in flight in a kernel engine (`uring` or `win`) run **no** continuation and deliberately leak (`mem::forget`) their buffers so in-flight kernel DMA never writes into freed heap memory (`positional` frees its buffers because no kernel async DMA is active).
 
 ## Zero-Allocation `IoFrame<Outcome>` and `IoMemory` Contracts

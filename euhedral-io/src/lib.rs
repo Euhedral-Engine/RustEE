@@ -50,6 +50,7 @@ use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame
 use euhedral_core::generics::{
     DownstreamSlot, KeyPacing, KeySlot, LatticeReceiver, LatticeSource, SourceCell,
 };
+use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason};
 use euhedral_data_structures::queues::{Consumer, Producer, Single, SpscQueue};
 use euhedral_data_structures::sync::HotScope;
 use euhedral_hashing::hasher_api::mix_with_zero_check;
@@ -537,8 +538,8 @@ impl fmt::Display for IoBackend {
     }
 }
 
-/// How [`AsyncIo::open_with_options`] chooses its engine.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How [`AsyncIo::open_with_options`] chooses its engine, and the sizes and hand-offs its operations use.
+#[derive(Clone, Debug)]
 pub struct AsyncIoOptions {
     /// On Windows, use IoRing for file reads and writes where the OS has a kernel ring (Windows 11 22H2 and
     /// later, which has file reads and writes); `false` forces completion ports everywhere. Ignored on other platforms.
@@ -592,6 +593,13 @@ pub struct AsyncIoOptions {
     /// instead. When a visit's attempts run out inside a turn, the operation goes behind the others
     /// due, so none moves more pieces than this in a row while another waits. Default 4.
     pub pieces_per_turn: usize,
+    /// Where the last drop of the [`AsyncIo`] sends the alive continuation frames it reaped and
+    /// never handed out, with [`DeadLetterReason::SourceDropped`]; the queue's handler then owns
+    /// each on a lattice worker. Default `None`: such frames are dropped plainly. A frame that is
+    /// not alive is always dropped plainly. Either way no lifecycle method of the frame runs on
+    /// the dropping thread. The handle holds its queue weakly, so setting it never keeps the
+    /// queue alive.
+    pub dead_letters: Option<DeadLetterHandle>,
 }
 
 impl Default for AsyncIoOptions {
@@ -604,6 +612,7 @@ impl Default for AsyncIoOptions {
             write_piece: DEFAULT_PIECE,
             attempts_per_poll: DEFAULT_ATTEMPTS_PER_POLL,
             pieces_per_turn: DEFAULT_PIECES_PER_TURN,
+            dead_letters: None,
         }
     }
 }
@@ -1539,10 +1548,13 @@ type Platform = win::Engine;
 /// - **Dropping** an `AsyncIo` with unreaped operations still in flight in the engine leaks their
 ///   buffers (the kernel may still write them) and runs no continuation; the positional engine has
 ///   nothing in a kernel, so it frees them. Every continuation frame that was already reaped and
-///   not yet handed out (held back by a pull's `stop` or waiting in the ready queue) is finished
-///   through [`Frame::do_finally`] in hand-out order when the last reference to the `AsyncIo`
-///   drops, without running `execute`; any panic in a frame's finalizer (or in dropping its panic
-///   payload) is contained so remaining frames still finalize and unwinding drops do not abort.
+///   not yet handed out (held back by a pull's `stop` or waiting in the ready queue) is given up in
+///   hand-out order when the last reference to the `AsyncIo` drops: an alive one goes to the
+///   [`AsyncIoOptions::dead_letters`] queue if one is set (its handler runs on a lattice worker, with
+///   [`DeadLetterReason::SourceDropped`]), and any other is dropped plainly. No `execute`, `do_finally`,
+///   `do_finally_with_error` or `recycle` runs on the dropping thread, so a finalizer that does forward
+///   work when alive never runs at teardown. A panic in a frame's `Drop` (or in dropping its panic
+///   payload) is contained so remaining frames still drain and unwinding drops do not abort.
 ///
 /// **Who does what.** `request` and `pull` run at every visit of a worker, and reaping asks the kernel (a system call)
 /// and calls the application's continuations, which is heavy and high-frequency work. So they only hand
@@ -1638,6 +1650,9 @@ pub(crate) struct Front {
     /// A request waiting for the holder of `out`; its demand is already banked.
     request_pending: AtomicBool,
     downstream: DownstreamSlot,
+    /// Where the last drop sends the alive frames it never handed out (see
+    /// [`AsyncIoOptions::dead_letters`]); fixed at construction.
+    dead_letters: Option<DeadLetterHandle>,
 }
 
 /// What only the hand-out side touches.
@@ -1649,31 +1664,41 @@ struct Out {
     held: VecDeque<FrameBox>,
 }
 
-fn finish_on_drop(frame: FrameBox) {
-    if let Err(panic) = catch_unwind(AssertUnwindSafe(|| frame.do_finally())) {
+/// Gives up a reaped frame that was never handed out: sent to `dead_letters` while it is alive, dropped plainly
+/// otherwise (a frame that is not alive, or no queue configured). No lifecycle method of the frame runs.
+/// A panic from the frame's `Drop` (or from dropping its payload) is contained.
+fn give_up(frame: FrameBox, dead_letters: Option<&DeadLetterHandle>) {
+    let result = catch_unwind(AssertUnwindSafe(|| match dead_letters {
+        Some(handle) if frame.is_alive() => handle.send(frame, DeadLetterReason::SourceDropped),
+        _ => drop(frame),
+    }));
+    if let Err(panic) = result {
         let _ = catch_unwind(AssertUnwindSafe(|| drop(panic)));
     }
 }
 
 impl Drop for Front {
-    /// Finishes every reaped continuation frame that was never handed out (`held`, then `ready`)
-    /// through [`Frame::do_finally`], in hand-out order, so no reaped frame is dropped without
-    /// running its finalizer. Any panic raised by a frame's finalizer (or by dropping its panic
-    /// payload) is caught and contained so remaining frames still finalize and dropping during an
-    /// unwind cannot abort the process.
+    /// Gives up every reaped continuation frame that was never handed out (`held`, then `ready`), in
+    /// hand-out order: an alive frame goes to the dead-letter queue if one is configured
+    /// ([`AsyncIoOptions::dead_letters`]), and any other frame is dropped plainly. No `execute`,
+    /// `do_finally`, `do_finally_with_error` or `recycle` runs on the dropping thread: the frame's
+    /// finalizer, if it is to run, runs on a lattice worker, from the queue's handler. A panic from a
+    /// frame's `Drop` (or from dropping its payload) is caught, so the remaining frames still
+    /// drain and dropping during an unwind cannot abort the process.
     fn drop(&mut self) {
         let out = self.out.get_mut();
+        let dead_letters = self.dead_letters.as_ref();
         while let Some(frame) = out.held.pop_front() {
-            finish_on_drop(frame);
+            give_up(frame, dead_letters);
         }
         while let Some(frame) = out.ready.poll() {
-            finish_on_drop(frame);
+            give_up(frame, dead_letters);
         }
     }
 }
 
 impl Front {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(dead_letters: Option<DeadLetterHandle>) -> Self {
         let queue = SpscQueue::<FrameBox>::with_pool(64, 2);
         Self {
             reaper: SourceCell::new(queue.producer()),
@@ -1685,6 +1710,7 @@ impl Front {
             demand: AtomicU64::new(0),
             request_pending: AtomicBool::new(false),
             downstream: DownstreamSlot::new(),
+            dead_letters,
         }
     }
 
@@ -1709,7 +1735,7 @@ impl Front {
     ///   demand would stall both and push the key frame into empty-poll backoff while completions
     ///   wait in the engine.
     /// - Queued frames in `ready` and `held` are bounded by the caller's own in-flight submissions
-    ///   (`pending`), and `Front`'s `Drop` finishes any un-handed-out frame through `do_finally`.
+    ///   (`pending`), and `Front`'s `Drop` gives up any un-handed-out frame (to the dead-letter queue, or a plain drop).
     ///
     /// This is the work of the reap frame; it is never done by `request` or `pull`.
     pub(crate) fn reap_ready(&self, engine: &dyn Engine) -> usize {
@@ -2309,7 +2335,7 @@ impl AsyncIo {
     /// As `from_engine`, with the piece sizes of `options` (already checked).
     fn from_engine_with(engine: Platform, options: &AsyncIoOptions) -> Arc<Self> {
         Arc::new_cyclic(|me| Self {
-            front: Front::new(),
+            front: Front::new(options.dead_letters.clone()),
             engine,
             unreaped: AtomicUsize::new(0),
             key: KeySlot::with_key(ReapFrame::new(me.clone())),
@@ -3842,7 +3868,11 @@ mod tests {
     use std::time::Duration;
 
     use euhedral_core::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
-    use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
+    use euhedral_core::generics::{
+        AbstractExecutor, LatticeReceiver, LatticeSource, LatticeTerminal,
+    };
+    use euhedral_core::impls::DefaultExecutor;
+    use euhedral_core::ingest::{DeadLetterHandle, DeadLetterQueue, DeadLetterReason};
 
     use super::{
         AsyncIo, AsyncIoOptions, Buf, Continuation, DirEntry, Engine, Front, IoBackend, IoBuf,
@@ -3855,6 +3885,7 @@ mod tests {
         executed: Mutex<Vec<u64>>,
         finished: Mutex<Vec<u64>>,
         failed: Mutex<Vec<u64>>,
+        dropped: Mutex<Vec<u64>>,
     }
 
     impl Record {
@@ -3869,12 +3900,23 @@ mod tests {
         fn failed(&self) -> Vec<u64> {
             self.failed.lock().unwrap().clone()
         }
+
+        fn dropped(&self) -> Vec<u64> {
+            self.dropped.lock().unwrap().clone()
+        }
+
+        /// No lifecycle method ran on any frame.
+        fn assert_no_lifecycle_call(&self) {
+            assert!(self.executed().is_empty(), "execute ran");
+            assert!(self.finished().is_empty(), "do_finally ran");
+            assert!(self.failed().is_empty(), "do_finally_with_error ran");
+        }
     }
 
-    enum FinallyPanic {
+    enum DropPanic {
         None,
         Message(&'static str),
-        PanickingPayloadDrop,
+        PanickingPayload,
     }
 
     struct PanickingPayload;
@@ -3886,39 +3928,54 @@ mod tests {
     }
 
     struct TrackedFrame {
+        id: u64,
         record: Arc<Record>,
-        finally_panic: FinallyPanic,
+        drop_panic: DropPanic,
+    }
+
+    impl Drop for TrackedFrame {
+        fn drop(&mut self) {
+            self.record.dropped.lock().unwrap().push(self.id);
+            match self.drop_panic {
+                DropPanic::None => {}
+                DropPanic::Message(msg) => panic!("{msg}"),
+                DropPanic::PanickingPayload => panic_any(PanickingPayload),
+            }
+        }
     }
 
     impl TrackedFrame {
+        fn with(header: FrameHeader, record: &Arc<Record>, drop_panic: DropPanic) -> FrameBox {
+            let id = header.id_hash();
+            FrameBox::new(
+                header,
+                Self {
+                    id,
+                    record: record.clone(),
+                    drop_panic,
+                },
+            )
+        }
+
         fn boxed(id: u64, record: &Arc<Record>) -> FrameBox {
-            FrameBox::new(
-                FrameHeader::new(id),
-                Self {
-                    record: record.clone(),
-                    finally_panic: FinallyPanic::None,
-                },
-            )
+            Self::with(FrameHeader::new(id), record, DropPanic::None)
         }
 
-        fn panicking_on_finally(id: u64, record: &Arc<Record>) -> FrameBox {
-            FrameBox::new(
-                FrameHeader::new(id),
-                Self {
-                    record: record.clone(),
-                    finally_panic: FinallyPanic::Message("frame finalizer panicked"),
-                },
-            )
+        /// A frame whose kill switch is already set.
+        fn killed(id: u64, record: &Arc<Record>) -> FrameBox {
+            let switch = Arc::new(AtomicBool::new(true));
+            let header = FrameHeader::with_kill_switch(id, Some(switch));
+            Self::with(header, record, DropPanic::None)
         }
 
-        fn panicking_payload_on_finally(id: u64, record: &Arc<Record>) -> FrameBox {
-            FrameBox::new(
-                FrameHeader::new(id),
-                Self {
-                    record: record.clone(),
-                    finally_panic: FinallyPanic::PanickingPayloadDrop,
-                },
-            )
+        fn panicking_on_drop(id: u64, record: &Arc<Record>) -> FrameBox {
+            let panic = DropPanic::Message("frame drop panicked");
+            Self::with(FrameHeader::new(id), record, panic)
+        }
+
+        fn panicking_payload_on_drop(id: u64, record: &Arc<Record>) -> FrameBox {
+            let panic = DropPanic::PanickingPayload;
+            Self::with(FrameHeader::new(id), record, panic)
         }
     }
 
@@ -3935,11 +3992,6 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(frame.header().id_hash());
-            match frame.finally_panic {
-                FinallyPanic::None => {}
-                FinallyPanic::Message(msg) => panic!("{msg}"),
-                FinallyPanic::PanickingPayloadDrop => panic_any(PanickingPayload),
-            }
         }
 
         fn do_finally_with_error(frame: TypedFrame<Self>, _error: FrameError) {
@@ -4013,7 +4065,13 @@ mod tests {
     impl FakeSource {
         fn new() -> Arc<Self> {
             Arc::new(Self {
-                front: Front::new(),
+                front: Front::new(None),
+            })
+        }
+
+        fn with_dead_letters(handle: DeadLetterHandle) -> Arc<Self> {
+            Arc::new(Self {
+                front: Front::new(Some(handle)),
             })
         }
 
@@ -4086,15 +4144,55 @@ mod tests {
         fn on_error(&self, _error: Failure) {}
     }
 
+    /// What a dead-letter handler saw, in the order it saw it.
+    type Seen = Arc<Mutex<Vec<(u64, DeadLetterReason)>>>;
+
+    /// Pushes each frame through the default executor on the calling thread.
+    struct RunInline;
+
+    impl LatticeTerminal for RunInline {
+        fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
+    }
+
+    impl LatticeReceiver for RunInline {
+        fn push(&self, frame: FrameBox) {
+            DefaultExecutor::new().run(frame);
+        }
+
+        fn on_complete(&self) {}
+
+        fn on_error(&self, _error: Failure) {}
+    }
+
+    /// A dead-letter queue whose handler records the frame and the reason, then drops the frame; the
+    /// test drives it by hand with `request`.
+    fn recording_queue() -> (Arc<DeadLetterQueue>, DeadLetterHandle, Seen) {
+        let seen = Seen::default();
+        let sink = seen.clone();
+        let (queue, handle) = DeadLetterQueue::new(move |frame, reason| {
+            sink.lock()
+                .unwrap()
+                .push((frame.header().id_hash(), reason));
+        });
+        queue.clone().add_downstream(Arc::new(RunInline));
+        (queue, handle, seen)
+    }
+
+    fn enqueue_and_reap(source: &FakeSource, engine: &FakeEngine, frames: Vec<FrameBox>) {
+        let count = frames.len();
+        for frame in frames {
+            source.enqueue_completed(engine, frame);
+        }
+        assert_eq!(source.front.reap_ready(engine), count);
+    }
+
     #[test]
-    fn dropping_front_finishes_held_and_ready_frames_in_hand_out_order() {
+    fn dropping_front_without_a_queue_drops_held_and_ready_frames_plainly_in_hand_out_order() {
         let record = Arc::new(Record::default());
         let engine = FakeEngine::default();
         let source = FakeSource::new();
-        for id in [1, 2, 3, 4] {
-            source.enqueue_completed(&engine, TrackedFrame::boxed(id, &record));
-        }
-        assert_eq!(source.front.reap_ready(&engine), 4);
+        let frames = [1, 2, 3, 4].map(|id| TrackedFrame::boxed(id, &record));
+        enqueue_and_reap(&source, &engine, frames.into());
 
         // Pull frame 1 and stop on frame 2: frame 2 moves into `out.held`, while 3 and 4 stay in
         // `out.ready`.
@@ -4106,43 +4204,47 @@ mod tests {
         );
         assert_eq!(pulled, 1);
         assert_eq!(handed[0].header().id_hash(), 1);
-        assert!(record.finished().is_empty());
+        assert!(record.dropped().is_empty());
 
         drop(source);
 
         assert_eq!(
-            record.finished(),
+            record.dropped(),
             vec![2, 3, 4],
-            "Front::drop must finish held then ready frames via do_finally in hand-out order"
+            "Front::drop must drop held then ready frames in hand-out order"
         );
-        assert!(record.executed().is_empty());
-        assert!(record.failed().is_empty());
+        record.assert_no_lifecycle_call();
     }
 
     #[test]
-    fn dropping_front_finishes_ready_frames_when_none_are_held() {
+    fn dropping_front_sends_alive_ready_frames_to_the_queue_when_none_are_held() {
         let record = Arc::new(Record::default());
         let engine = FakeEngine::default();
-        let source = FakeSource::new();
-        for id in [10, 20, 30] {
-            source.enqueue_completed(&engine, TrackedFrame::boxed(id, &record));
-        }
-        assert_eq!(source.front.reap_ready(&engine), 3);
+        let (queue, handle, seen) = recording_queue();
+        let source = FakeSource::with_dead_letters(handle);
+        let frames = [10, 20, 30].map(|id| TrackedFrame::boxed(id, &record));
+        enqueue_and_reap(&source, &engine, frames.into());
 
         drop(source);
 
-        assert_eq!(record.finished(), vec![10, 20, 30]);
-        assert!(record.executed().is_empty());
-        assert!(record.failed().is_empty());
+        assert!(record.dropped().is_empty(), "the frames wait for a worker");
+        queue.request(u64::MAX);
+        let reason = DeadLetterReason::SourceDropped;
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(10, reason), (20, reason), (30, reason)]
+        );
+        assert_eq!(record.dropped(), vec![10, 20, 30]);
+        record.assert_no_lifecycle_call();
     }
 
     #[test]
-    fn dropping_front_finishes_held_frame_when_ready_is_empty() {
+    fn dropping_front_sends_an_alive_held_frame_to_the_queue_when_ready_is_empty() {
         let record = Arc::new(Record::default());
         let engine = FakeEngine::default();
-        let source = FakeSource::new();
-        source.enqueue_completed(&engine, TrackedFrame::boxed(42, &record));
-        assert_eq!(source.front.reap_ready(&engine), 1);
+        let (queue, handle, seen) = recording_queue();
+        let source = FakeSource::with_dead_letters(handle);
+        enqueue_and_reap(&source, &engine, vec![TrackedFrame::boxed(42, &record)]);
 
         let pulled = source.pull(
             &mut |_| panic!("stop matched the only frame"),
@@ -4150,13 +4252,78 @@ mod tests {
             8,
         );
         assert_eq!(pulled, 0);
-        assert!(record.finished().is_empty());
+        assert!(seen.lock().unwrap().is_empty());
 
         drop(source);
 
-        assert_eq!(record.finished(), vec![42]);
-        assert!(record.executed().is_empty());
-        assert!(record.failed().is_empty());
+        queue.request(u64::MAX);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(42, DeadLetterReason::SourceDropped)]
+        );
+        record.assert_no_lifecycle_call();
+    }
+
+    #[test]
+    fn dropping_front_sends_held_then_ready_alive_frames_once_each_in_hand_out_order() {
+        let record = Arc::new(Record::default());
+        let engine = FakeEngine::default();
+        let (queue, handle, seen) = recording_queue();
+        let source = FakeSource::with_dead_letters(handle);
+        let frames = [1, 2, 3, 4].map(|id| TrackedFrame::boxed(id, &record));
+        enqueue_and_reap(&source, &engine, frames.into());
+        let pulled = source.pull(&mut |_| {}, &mut |frame| frame.header().id_hash() == 1, 8);
+        assert_eq!(pulled, 0);
+
+        drop(source);
+        queue.request(u64::MAX);
+        queue.request(u64::MAX);
+
+        let reason = DeadLetterReason::SourceDropped;
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(1, reason), (2, reason), (3, reason), (4, reason)]
+        );
+        record.assert_no_lifecycle_call();
+    }
+
+    #[test]
+    fn dropping_front_drops_a_killed_frame_plainly_without_reaching_the_queue() {
+        let record = Arc::new(Record::default());
+        let engine = FakeEngine::default();
+        let (queue, handle, seen) = recording_queue();
+        let source = FakeSource::with_dead_letters(handle);
+        let frames = vec![
+            TrackedFrame::killed(1, &record),
+            TrackedFrame::boxed(2, &record),
+        ];
+        enqueue_and_reap(&source, &engine, frames);
+
+        drop(source);
+
+        assert_eq!(record.dropped(), vec![1], "the dead frame drops at once");
+        queue.request(u64::MAX);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(2, DeadLetterReason::SourceDropped)]
+        );
+        record.assert_no_lifecycle_call();
+    }
+
+    #[test]
+    fn dropping_front_drops_alive_frames_plainly_once_the_queue_is_gone() {
+        let record = Arc::new(Record::default());
+        let engine = FakeEngine::default();
+        let (queue, handle, seen) = recording_queue();
+        let source = FakeSource::with_dead_letters(handle);
+        enqueue_and_reap(&source, &engine, vec![TrackedFrame::boxed(5, &record)]);
+        drop(queue);
+
+        drop(source);
+
+        assert_eq!(record.dropped(), vec![5]);
+        assert!(seen.lock().unwrap().is_empty());
+        record.assert_no_lifecycle_call();
     }
 
     #[test]
@@ -4214,26 +4381,26 @@ mod tests {
         assert_eq!(pulled_ids, vec![3, 4]);
         assert_eq!(source.front.pending(), 3);
 
-        // Dropping the source finishes the remaining reaped frames (5, 6, 7) via do_finally.
+        // The pulled frames (3, 4) were dropped by the consumer; dropping the source drops the
+        // remaining reaped frames (5, 6, 7) plainly after them.
+        assert_eq!(record.dropped(), vec![3, 4]);
         drop(source);
-        assert_eq!(record.finished(), vec![5, 6, 7]);
-        assert!(record.executed().is_empty());
-        assert!(record.failed().is_empty());
+        assert_eq!(record.dropped(), vec![3, 4, 5, 6, 7]);
+        record.assert_no_lifecycle_call();
     }
 
     #[test]
-    fn dropping_front_contains_finalizer_panics_across_held_and_ready() {
+    fn dropping_front_contains_frame_drop_panics_across_held_and_ready() {
         let record = Arc::new(Record::default());
         let engine = FakeEngine::default();
         let source = FakeSource::new();
-        source.enqueue_completed(&engine, TrackedFrame::panicking_on_finally(1, &record));
-        source.enqueue_completed(&engine, TrackedFrame::boxed(2, &record));
-        source.enqueue_completed(
-            &engine,
-            TrackedFrame::panicking_payload_on_finally(3, &record),
-        );
-        source.enqueue_completed(&engine, TrackedFrame::boxed(4, &record));
-        assert_eq!(source.front.reap_ready(&engine), 4);
+        let frames = vec![
+            TrackedFrame::panicking_on_drop(1, &record),
+            TrackedFrame::boxed(2, &record),
+            TrackedFrame::panicking_payload_on_drop(3, &record),
+            TrackedFrame::boxed(4, &record),
+        ];
+        enqueue_and_reap(&source, &engine, frames);
 
         // Hold frame 1 in `out.held` while frames 2, 3, and 4 wait in `out.ready`.
         let pulled = source.pull(
@@ -4246,27 +4413,25 @@ mod tests {
         drop(source);
 
         assert_eq!(
-            record.finished(),
+            record.dropped(),
             vec![1, 2, 3, 4],
-            "a panic in do_finally or its payload drop must not skip remaining queued frames"
+            "a panic in a frame's drop or its payload's drop must not skip remaining queued frames"
         );
-        assert!(record.executed().is_empty());
-        assert!(record.failed().is_empty());
+        record.assert_no_lifecycle_call();
     }
 
     #[test]
-    fn dropping_front_during_unwind_contains_finalizer_panics_without_aborting() {
+    fn dropping_front_during_unwind_contains_frame_drop_panics_without_aborting() {
         let record = Arc::new(Record::default());
         let engine = FakeEngine::default();
         let source = FakeSource::new();
-        source.enqueue_completed(&engine, TrackedFrame::panicking_on_finally(10, &record));
-        source.enqueue_completed(&engine, TrackedFrame::boxed(20, &record));
-        source.enqueue_completed(
-            &engine,
-            TrackedFrame::panicking_payload_on_finally(30, &record),
-        );
-        source.enqueue_completed(&engine, TrackedFrame::boxed(40, &record));
-        assert_eq!(source.front.reap_ready(&engine), 4);
+        let frames = vec![
+            TrackedFrame::panicking_on_drop(10, &record),
+            TrackedFrame::boxed(20, &record),
+            TrackedFrame::panicking_payload_on_drop(30, &record),
+            TrackedFrame::boxed(40, &record),
+        ];
+        enqueue_and_reap(&source, &engine, frames);
 
         let pulled = source.pull(
             &mut |_| panic!("stop matched frame 10"),
@@ -4282,12 +4447,11 @@ mod tests {
         let err = outer.expect_err("outer panic should unwind past Front::drop");
         assert_eq!(err.downcast_ref::<&str>().copied(), Some("outer unwind"));
         assert_eq!(
-            record.finished(),
+            record.dropped(),
             vec![10, 20, 30, 40],
-            "dropping Front during unwind must finalize every held and ready frame in order"
+            "dropping Front during unwind must drop every held and ready frame in order"
         );
-        assert!(record.executed().is_empty());
-        assert!(record.failed().is_empty());
+        record.assert_no_lifecycle_call();
     }
 
     #[test]
@@ -4353,7 +4517,7 @@ mod tests {
             windows_ioring: false,
             ..AsyncIoOptions::default()
         };
-        let a = AsyncIo::open_with_options(options).unwrap();
+        let a = AsyncIo::open_with_options(options.clone()).unwrap();
         let b = AsyncIo::open_with_options(options).unwrap();
         let cap_a = Arc::new(Capture::default());
         let cap_b = Arc::new(Capture::default());
