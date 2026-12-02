@@ -1,9 +1,11 @@
-//! Sans-IO wire protocol engines (`h1`, with `h2` and `h3` to follow).
+//! Sans-IO wire protocol engines (`h1` and `h2`, with `h3` to follow).
 //!
 //! Every codec in `proto` is a pure, deterministic state machine with no socket, clock, or lock
 //! dependencies: arbitrary buffer splits produce identical protocol events and error offsets.
 
 pub mod h1;
+#[cfg(feature = "http2")]
+pub mod h2;
 
 /// How a transport stream reached EOF, used to distinguish authenticated TLS shutdown from raw
 /// TCP truncation on read-to-close HTTP/1.x responses.
