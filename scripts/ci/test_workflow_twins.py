@@ -1441,26 +1441,23 @@ class Bazel(unittest.TestCase):
 
 class WikiSync(unittest.TestCase):
     def test_wiki_sync_workflows_are_hardened_and_forge_agnostic(self):
-        # The Gitea publish step pushes with the WIKI_PUSH_TOKEN secret; the Actions job token cannot reach the
-        # wiki repository. The GitHub twin's job token does reach its own wiki.
+        # Both steps use the job token. The Gitea job's token needs the `wiki` permission to push the wiki repository.
         specs = [
-            (".gitea/workflows/wiki-sync.yml", "sync-gitea-wiki", "arbiter-docker", False, "${{ secrets.WIKI_PUSH_TOKEN }}"),
-            (".github/workflows/wiki-sync.yml", "sync-github-wiki", "ubuntu-latest", True, "${{ github.token }}"),
+            (".gitea/workflows/wiki-sync.yml", "sync-gitea-wiki", "arbiter-docker", False, {"contents": "write", "wiki": "write"}),
+            (".github/workflows/wiki-sync.yml", "sync-github-wiki", "ubuntu-latest", True, {"contents": "write"}),
         ]
-        for path, job_name, runner, has_timeout, publish_token in specs:
+        for path, job_name, runner, has_timeout, permissions in specs:
             with self.subTest(path):
                 with open(os.path.join(ROOT, path), encoding="ascii") as f:
                     raw = f.read()
                 self.assertNotIn("localhost", raw)
                 self.assertEqual([u for u in re.findall(r"[\w+.-]*://\S*", raw)], [])
                 self.assertNotRegex(raw, r":(8929|18929|2224|12224|3002|13002)\b")
-                # The one allowed secret reference is the publish step's push credential, and nothing else.
-                self.assertIsNone(SECRETS.search(raw.replace("${{ secrets.WIKI_PUSH_TOKEN }}", "")))
-                self.assertEqual(raw.count("secrets.WIKI_PUSH_TOKEN"), 1 if path.startswith(".gitea/") else 0)
+                self.assertIsNone(SECRETS.search(raw))
 
                 doc = load(path)
                 self.assertEqual(doc["name"], "wiki-sync")
-                self.assertEqual(doc["permissions"], {"contents": "write"})
+                self.assertEqual(doc["permissions"], permissions)
                 self.assertEqual(doc["on"]["push"]["branches"], ["main"])
                 self.assertIn("wiki/**", doc["on"]["push"]["paths"])
                 self.assertIn("scripts/ci/publish_wiki.py", doc["on"]["push"]["paths"])
@@ -1484,9 +1481,8 @@ class WikiSync(unittest.TestCase):
                     self.assertNotIn("git config", s["run"], s["name"])
                 self.assertEqual(checkout["env"], CHECK_REPO_CHECKOUT_ENV)
                 self.assertEqual(checkout["run"], CHECK_REPO_CHECKOUT_RUN)
-                # Checkout reads the repository with the job token; publish pushes with the publish credential.
                 self.assertEqual(checkout["env"]["FORGE_TOKEN"], "${{ github.token }}")
-                self.assertEqual(publish["env"]["FORGE_TOKEN"], publish_token)
+                self.assertEqual(publish["env"]["FORGE_TOKEN"], "${{ github.token }}")
 
 
 if __name__ == "__main__":
