@@ -4,6 +4,8 @@
 //! All arithmetic wraps, matching Java `long` / `int` overflow semantics, and hashes are unsigned
 //! so `>>>` becomes a plain `>>`.
 
+/// Default 64-bit golden-ratio seed (`0x9e37_79b9_7f4a_7c15`), also returned by
+/// [`crate::hasher_api::mix_with_zero_check`] when [`crate::hasher_api::mix`] produces `0`.
 pub const BASE_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
 
 /// 32-bit golden ratio constant (`0x9E37_79B9`, the top 32 bits of [`BASE_SEED`]).
@@ -91,6 +93,7 @@ pub(crate) const fn mix32(hash: u32) -> u32 {
     h ^ (h >> 16)
 }
 
+/// Combines two 64-bit hashes into one in order (`combine(a, b) != combine(b, a)` when `a != b`).
 #[inline]
 pub fn combine(h1: u64, h2: u64) -> u64 {
     mix(h1 ^ h2.wrapping_mul(P1))

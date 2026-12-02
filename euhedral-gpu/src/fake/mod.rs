@@ -54,9 +54,9 @@ pub use module::{DEFAULT_DYNAMIC_SHARED_BYTES, FakeKernel, FakeModule, MAX_DYNAM
 use stream::Placement;
 pub use stream::{FakeQueue, FakeStream};
 
-/// The priority a fake stream of [`StreamPriority::Normal`](crate::StreamPriority::Normal) reports.
+/// The priority a fake stream of [`StreamPriority::Normal`] reports.
 pub const FAKE_NORMAL_PRIORITY: i32 = 0;
-/// The priority a fake stream of [`StreamPriority::High`](crate::StreamPriority::High) reports: the greatest the fake
+/// The priority a fake stream of [`StreamPriority::High`] reports: the greatest the fake
 /// device offers, numerically lower than the normal one, as a driver's.
 pub const FAKE_GREATEST_PRIORITY: i32 = -1;
 

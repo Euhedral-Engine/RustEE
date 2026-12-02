@@ -1,7 +1,7 @@
 //! Static stage DAGs run per quantum, with submission, completion and external edges
 //! (the upstream Java `StageGraph`).
 //!
-//! A started quantum is a pooled [`Run`]: the state of one quantum, recycled when the quantum retires, as the graph's
+//! A started quantum is a pooled `Run`: the state of one quantum, recycled when the quantum retires, as the graph's
 //! frames are recycled through their pool. After warm-up a quantum allocates nothing and takes no lock of its own (the
 //! pools are queues whose consumer claim is a try-claim, retried and never waited on):
 //!
@@ -973,7 +973,7 @@ impl<Q> std::error::Error for StartError<Q> {
 ///   (the one on the longest submission path through it; the first listed on ties). A stage with
 ///   device lanes continues the lane of the predecessor it is the critical successor of, when
 ///   allowed; a root continues its run's home lane (taken in turn over the compute lanes), and every other branch of
-///   a fan-out takes a lane by the pool's [`Placement`] ([`LanePool::choose`]). A join continues a predecessor's lane only if it is that
+///   a fan-out takes a lane by the pool's [`Placement`](crate::lanes::Placement) ([`LanePool::choose`]). A join continues a predecessor's lane only if it is that
 ///   predecessor's critical successor, and waits on the markers of its other predecessors.
 /// - **Waits:** a stage's [`StageCx::waits`] hold, per lane, the latest marker of its submission
 ///   predecessors and external edges, minus its own lane's. A stage that submitted no marker

@@ -6,10 +6,14 @@
 
 use crate::primitives::{BASE_SEED, P1, P2, P5, merge, mix, round, tail1, tail2, tail3};
 
+/// Hashes `s` over its UTF-16 code units with [`BASE_SEED`], matching
+/// [`crate::byte_hasher::get_hash`] over the UTF-16LE bytes of `s`.
 pub fn get_hash(s: &str) -> u64 {
     get_hash_with_seed(s, BASE_SEED)
 }
 
+/// Hashes `s` over its UTF-16 code units with `seed`, matching
+/// [`crate::byte_hasher::get_hash_with_seed`] over the UTF-16LE bytes of `s`.
 pub fn get_hash_with_seed(s: &str, seed: u64) -> u64 {
     let units: Vec<u16> = s.encode_utf16().collect();
     get_hash_utf16_with_seed(&units, seed)
@@ -20,10 +24,13 @@ pub fn get_hash_pair(s1: &str, s2: &str) -> u64 {
     get_hash_with_seed(s2, get_hash(s1))
 }
 
+/// Hashes raw UTF-16 code units (including lone surrogates) with [`BASE_SEED`].
 pub fn get_hash_utf16(units: &[u16]) -> u64 {
     get_hash_utf16_with_seed(units, BASE_SEED)
 }
 
+/// Hashes raw UTF-16 code units (including lone surrogates) with `seed` using little-endian lane
+/// packing.
 pub fn get_hash_utf16_with_seed(units: &[u16], seed: u64) -> u64 {
     let char_len = units.len();
     let byte_len = char_len * 2;

@@ -49,6 +49,8 @@ impl CacheConfig {
         self.memory_budget
     }
 
+    /// Returns this config with `memory_budget` (the fraction of core L1 + L2 capacity in `(0, 1]`),
+    /// or [`Err(InvalidMemoryBudget)`](InvalidMemoryBudget) when outside `(0, 1]`.
     pub fn with_memory_budget(self, memory_budget: f64) -> Result<Self, InvalidMemoryBudget> {
         if !(memory_budget > 0.0 && memory_budget <= 1.0) {
             return Err(InvalidMemoryBudget(memory_budget));
@@ -64,6 +66,7 @@ impl CacheConfig {
         self.partitions
     }
 
+    /// Returns this config with `partitions` independent cache-line-isolated queues per cache.
     pub fn with_partitions(self, partitions: NonZeroUsize) -> Self {
         Self { partitions, ..self }
     }
@@ -73,6 +76,7 @@ impl CacheConfig {
         self.max_pooled_chunks
     }
 
+    /// Returns this config keeping up to `max_pooled_chunks` retired chunks per partition for reuse.
     pub fn with_max_pooled_chunks(self, max_pooled_chunks: usize) -> Self {
         Self {
             max_pooled_chunks,
@@ -86,6 +90,8 @@ impl CacheConfig {
         self.ring_walk_reset_threshold
     }
 
+    /// Returns this config with `ring_walk_reset_threshold` as the minimum frames collected in one
+    /// partition sweep required to trigger another greedy sweep.
     pub fn with_ring_walk_reset_threshold(self, ring_walk_reset_threshold: u64) -> Self {
         Self {
             ring_walk_reset_threshold,
@@ -98,6 +104,7 @@ impl CacheConfig {
         self.work_steal
     }
 
+    /// Returns this config with cross-cache stealing of unordered frames enabled or disabled.
     pub fn with_work_steal(self, work_steal: bool) -> Self {
         Self { work_steal, ..self }
     }

@@ -27,9 +27,13 @@ impl fmt::Display for ZeroHalfLife {
 impl Error for ZeroHalfLife {}
 
 impl IdlePolicy {
+    /// Default fallback park duration on the Idle execution path (`15 us`).
     pub const DEFAULT_IDLE_PARK: Duration = Duration::from_micros(15);
+    /// Default park duration when all upstream handles appear unproductive (`15 us`).
     pub const DEFAULT_UNPRODUCTIVE_PARK: Duration = Duration::from_micros(15);
+    /// Default exponential decay half-life for upstream acquisition contention (`1 ms`).
     pub const DEFAULT_CONTENTION_HALF_LIFE: Duration = Duration::from_millis(1);
+    /// Default maximum interval a worker sits out on the Idle path before probing an upstream (`1 ms`).
     pub const DEFAULT_PROBE_INTERVAL: Duration = Duration::from_millis(1);
 
     /// A policy whose park and half-life `function` picks, falling back to `idle_park` and

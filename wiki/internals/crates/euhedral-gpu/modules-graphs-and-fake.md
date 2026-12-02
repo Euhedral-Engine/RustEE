@@ -1,0 +1,53 @@
+# Modules, Graph Capture/Cache & `FakeGpu`
+
+## Runtime NVRTC, `ModuleCache`, Kernels, Textures & TMA `TensorMap`
+
+- **Runtime NVRTC loading & search order ([`src/cuda/nvrtc.rs`](../../../../euhedral-gpu/src/cuda/nvrtc.rs)):** Loaded dynamically without build-time linking (processes without NVRTC still load prebuilt PTX/cubin/fatbin via `Module::from_image`):
+  - **Linux:** `CompileOptions::compiler` -> `EUHEDRAL_NVRTC` -> dynamic linker default -> `$CUDA_HOME/lib64`, `$CUDA_PATH/lib64`, `/usr/local/cuda/lib64`, `/usr/local/cuda-*/lib64`.
+  - **Windows:** `CompileOptions::compiler` -> `EUHEDRAL_NVRTC` -> `nvrtc64_130_0.dll` / `nvrtc64_120_0.dll` across **absolute** entries of `PATH` (**never** searching the current working directory!) -> `bin\x64` and `bin` under `%CUDA_HOME%` and `%CUDA_PATH%`. Absolute library paths search their own parent directory first so NVRTC locates its companion builtins library.
+  - **Architecture target (`arch_specific`):** Compiles for the device's exact `compute_XY`/`sm_XY` (or PTX for the newest architecture NVRTC knows when the GPU is newer than NVRTC). Setting `CompileOptions::arch_specific = true` requests architecture-accelerated `sm_XYa` machine code and **fails explicitly naming the architecture** if NVRTC lacks it (never silently falling back to non-`a` cubin or PTX, which cannot assemble `sm_90a` TMA/WGMMA instructions).
+- **Atomic `ModuleCache` ([`src/module_cache.rs`](../../../../euhedral-gpu/src/module_cache.rs)):** Keys compiled artifacts by a **128-bit content hash** covering CUDA C source, options, in-memory headers, include-path file contents, target architecture, and NVRTC version. Cache writes use atomic temp-file renames, and corrupted cache entries that fail driver load are automatically rebuilt. Module loads and unloads block (and `cuModuleLoadDataEx` stalls peer streams' markers; `CudaModule::drop` routes `cuModuleUnload` through `DeferredCalls` when attached).
+- **`Args`, `KernelOptions`, and `occupancy` ([`src/args.rs`](../../../../euhedral-gpu/src/args.rs), [`src/cuda/module.rs`](../../../../euhedral-gpu/src/cuda/module.rs)):**
+  - `Args` aligns each scalar/pointer argument (`KernelArg`) and checks total/per-parameter sizes against driver metadata where reported, returning `Err(GpuError::Args)` before invoking the driver.
+  - `Module::kernel_with(name, KernelOptions { max_dynamic_shared_bytes })` calls `cuFuncSetAttribute` once at lookup (monotonically raising the per-module kernel limit; launches exceeding the limit fail upfront with `Err(Invalid)`). `local_bytes_per_thread()` caches `CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES` at lookup (`0` hot-path driver calls).
+  - `Kernel::occupancy(block_threads, dynamic_shared_bytes)` calls `cuOccupancyMaxActiveBlocksPerMultiprocessor` (entering the device context -- call at planning/setup time, not per launch; returns `Ok(0)` for unachievable block/shared sizes and `Err(Invalid)` for `0` or `> i32::MAX` threads).
+- **`TexObject` & Hopper+ `TensorMap` ([`src/cuda/texture.rs`](../../../../euhedral-gpu/src/cuda/texture.rs), [`src/tensor_map.rs`](../../../../euhedral-gpu/src/tensor_map.rs)):** `TexObject` validates base/pitch alignment and `pitch >= row_bytes` before calling `cuTexObjectCreate` (borrows memory conceptually without owning it). `TensorMap` (`128` bytes, `#[repr(align(64))]` `CUtensorMap` passed to kernels by value on `sm_90+` for Tensor Memory Accelerator tile transfers) validates rank/strides/box bounds in `TiledMap::check` before calling `cuTensorMapEncodeTiled` (`TensorMap::fake` stands in without a driver). `Launch::programmatic` (`sm_90+`) invokes `cuLaunchKernelEx` with programmatic stream serialization (captured as programmatic graph edges).
+
+---
+
+## Three-Pass `Sequence` Capture, `GraphCache`, and `SharedGraphCache`
+
+### Shadow-Stream `Sequence` Recording & `ShapeHasher` (`src/shape.rs`, `src/cuda/graph.rs`)
+
+`Gpu::record(&mut [&mut s0, &mut s1], |seq| ...)` executes the closure once for real while simultaneously capturing onto **shadow streams** forked from and joined back to the real streams via events:
+- Real streams **never** enter CUDA stream-capture mode, so a failed capture (`Err(GpuError::Capture)`) or closure panic ends capture cleanly without disturbing the real streams or stranding kept buffers.
+- The exact same closure drives **probe** (`fingerprint`: computes a 128-bit [`Fingerprint`](../../../../euhedral-gpu/src/shape.rs) over operation order, stream indices, cross-stream `order` edges, kernel identities, launch geometry, `programmatic` flag, argument layouts, and copy/memset shapes with zero driver calls) and **update** (`Gpu::update`: patches kernel parameters launch `n` -> launch `n` in place, returning `Err(GpuError::ShapeChanged)` with zero side effects on any shape mismatch; `Gpu::rerecord` updates the `CUgraphExec` in place via `cuGraphExecUpdate` when supported or instantiates a new executable).
+
+### Owned `GraphCache` vs. Lock-Free 8-Way `SharedGraphCache` (`src/graph_cache.rs`, `src/instances.rs`)
+
+- **Owned `GraphCache<K, G>`:** Single-owner (`&mut self`) cache backed by a preallocated `HashMap`, `Slab`, and intrusive LRU `ListHead` (`capacity = 128` default). Hits run in `O(1)` with zero allocations; evictions move the LRU entry to a stale list freed on `free_stale`.
+- **Multi-worker `SharedGraphCache<K, G>` & [`InstancePool`](../../../../euhedral-gpu/src/instances.rs) (Loom-modeled):** Because a `CUgraphExec` can only be updated/launched by one thread at a time, concurrent workers running the same key `K` lease distinct graph instances from a fixed **8-way set-associative table** (`WAY = 8`; single global LRU set when `capacity <= 8`):
+  - Each slot packs `(tag_62bit << 2) | state` (`EMPTY = 0`, `FREE = 1`, `BUSY = 2`, `RECORDING = 3`) in one `AtomicU64` plus a relaxed coarse `stamp` tick (incremented only when filling a slot, so hits perform **zero** shared clock RMWs!).
+  - Workers CAS a matching `FREE` slot in `K`'s home set to `BUSY` (`Acquire`), confirm key equality (`Lease` auto-returns to `FREE` on `Drop`), update, enqueue replay, and return the `Lease` immediately -- moving the recording's kept host buffers into the caller's [`GraphHold`](../../../../euhedral-gpu/src/hold.rs) (dropped in `Stage::retired`).
+  - Keys record on their **second sighting**; if no `FREE` instance is available, a worker reserves an `EMPTY` or oldest `FREE` slot (`RECORDING`) and records its own instance without waiting on peers.
+  - Keys failing capture `MAX_FAILED_RECORDINGS` times consecutively (or requesting `raw_stream()`) enter a fixed lock-free unrecordable table and automatically age out after `failed_age_out_uses` completed cache uses (`GraphStats::aged_out_unrecordable`).
+  - `set_replay_as_recorded(true)` skips running the body closure on hits in release builds when `K` completely determines all arguments, while **still running a full verification pass in debug builds** and panicking on any mismatch!
+
+### Private-Stream Fork/Join Workaround on Shared CUDA Lanes (`src/cuda/stream.rs`, `src/handles.rs`)
+
+Under multi-threaded concurrent submission to a single `CUstream`, NVIDIA's CUDA 13.4 driver (`615.71.09`) exhibits an ordering hazard where `cuGraphLaunch` can overtake a `cuStreamWaitEvent` issued immediately before it on the **same OS thread**.
+
+Therefore, replaying a graph on a shared `CudaQueue` **never** calls `cuGraphLaunch` directly on the shared `CUstream`:
+1. The worker pops a private `CUstream` from the lane's lock-free handle stock ([`src/handles.rs`](../../../../euhedral-gpu/src/handles.rs), Loom-modeled; same stock used for shadow capture streams).
+2. Records a fork event on the shared lane and awaits it on the private stream.
+3. Enqueues cross-lane marker waits and `cuGraphLaunch` exclusively on that single-caller private stream.
+4. Records a join event on the private stream, awaits it back on the shared lane, returns the private stream to the stock, and records the shared lane's output `Marker` after the join.
+
+---
+
+## `FakeGpu`, `FakeContext`, and `FakeCaller` (`src/fake/`)
+
+[`FakeGpu`](../../../../euhedral-gpu/src/fake/mod.rs) (feature `fake`; exempt in `lock_scanner.rs` because its internal `Mutex` models physical GPU hardware serialization rather than a host hot path) executes registered host-closure kernels deterministically when stepped (`step` / `run_until_idle`) with zero wall-clock dependencies:
+- **Residency & fault injection:** `bytes_held()`, `peak_bytes()`, `free_sized(addr, bytes)` (panics on live/size mismatch without mutating state), `set_capacity(Some(bytes))` (`try_alloc` fails with code `2`, `"OUT_OF_MEMORY"`), `fail_allocs(skip, count)`, and `fail_module_loads(skip, count)`.
+- **Caller attribution (`calls()`, `memory_log()`):** Records `FakeCaller` (thread ID/name, logical CPU ID via `euhedral-hardware-utils`, and nested thread-local `FakeGpu::label_caller("stage")` guards) at **submission** time rather than step time.
+- **`FakeContext` vs. real CUDA primary context:** Counts retains/releases across re-opens (`FakeContext::hold() -> FakeContextHold` simulates a `PinnedHost` / `DeviceMemory` backend holding `Arc<Device>` after `FakeGpu` drops). Note one intentional difference: two simultaneous `FakeContext::open` calls get isolated address spaces, whereas two simultaneous `Device::open` retains on real CUDA share one primary context's memory.

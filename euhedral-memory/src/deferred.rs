@@ -8,7 +8,7 @@
 //! call that stalls has to be made when no lane has work in flight.
 //!
 //! [`DeferredCalls`] is a [`LatticeSource`] that holds such calls until that moment. It belongs to a device
-//! ([`Device::attach_deferral`](crate::cuda::Device::attach_deferral) in the `cuda` feature), and what the device
+//! (`cuda::Device::attach_deferral` in the `cuda` feature), and what the device
 //! allocates and loads (`DeviceMemory::free`, `PinnedHost::trim`, dropping an `Imported`, euhedral-gpu's module unload)
 //! queues its call through a [`Deferral`], the producer handle, instead of making it where the memory is dropped.
 //!

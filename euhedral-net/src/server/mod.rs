@@ -2,14 +2,14 @@
 //!
 //! Runs over `ControlPlaneLattice`, `AsyncIo`, and `Completions` with `#![forbid(unsafe_code)]`
 //! and zero locks on steady-state request/stream paths:
-//! - TCP connections are distributed by [`listener`] across pre-attached `ConnGroupSource<H>`
+//! - TCP connections are distributed by `listener` across pre-attached `ConnGroupSource<H>`
 //!   shards (`ConnectionSharding::PerWorker` / `Fixed`) or per-connection sources
 //!   (`ConnectionSharding::PerConnection`), supporting plain HTTP/1.1, `h2c` prior knowledge,
 //!   userspace TLS, and race-free Linux kTLS (`SOL_TLS`) cutover.
-//! - QUIC / HTTP/3 connections run inside [`quic::QuicEndpointSource`] over `AsyncIo` UDP
+//! - QUIC / HTTP/3 connections run inside `quic::QuicEndpointSource` over `AsyncIo` UDP
 //!   sockets with GSO fallback, GRO splitting, and a single `Completions` timer multiplexed via
 //!   `H3EndpointCore`'s `IndexedHeap<Instant>`.
-//! - Shutdown follows a deterministic four-phase [`StopPolicy`] cascade (`ES-6`), offering the
+//! - Shutdown follows a deterministic four-phase [`StopPolicy`] cascade, offering the
 //!   caller's `stopped` frame only after every `AsyncIo` operation has reaped and every server
 //!   `LatticeSource` has completed.
 

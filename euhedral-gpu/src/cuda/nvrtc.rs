@@ -1,7 +1,7 @@
 //! NVRTC, the run-time compiler for kernel source, loaded at run time through the memory crate's loader (`dlopen`
 //! on Linux, `LoadLibrary` on Windows; no link-time dependency).
 //!
-//! The library is found through a search order ([`candidates`]); the first load serves the process. A machine without
+//! The library is found through a search order (`candidates`); the first load serves the process. A machine without
 //! NVRTC can still load prebuilt images.
 
 use std::ffi::{CStr, CString, OsString, c_char, c_int, c_void};

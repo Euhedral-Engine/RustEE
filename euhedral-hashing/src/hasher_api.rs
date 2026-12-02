@@ -7,31 +7,42 @@ use crate::{byte_hasher, string_hasher};
 
 pub use crate::primitives::{BASE_SEED, BASE_SEED32, combine};
 
+/// Hashes `data` with [`BASE_SEED`] using the 64-bit xxHash (`XXH64`) lane layout.
 #[inline]
 pub fn hash_bytes(data: &[u8]) -> u64 {
     byte_hasher::get_hash(data)
 }
 
+/// Hashes `data` with `seed` using 64-bit xxHash (`XXH64`). Passing `seed == 0` produces standard
+/// `XXH64`.
 #[inline]
 pub fn hash_bytes_with_seed(data: &[u8], seed: u64) -> u64 {
     byte_hasher::get_hash_with_seed(data, seed)
 }
 
+/// Hashes a two-part byte key in order by hashing `data2` seeded with `hash_bytes(data1)`
+/// (`hash_bytes_with_seed(data2, hash_bytes(data1))`).
 #[inline]
 pub fn hash_bytes_pair(data1: &[u8], data2: &[u8]) -> u64 {
     byte_hasher::get_hash_pair(data1, data2)
 }
 
+/// Hashes `s` over its UTF-16 code units with [`BASE_SEED`], producing the same 64-bit value as
+/// [`hash_bytes`] over the UTF-16LE encoding of `s` (matching Java `String` hashing).
 #[inline]
 pub fn hash_str(s: &str) -> u64 {
     string_hasher::get_hash(s)
 }
 
+/// Hashes `s` over its UTF-16 code units with `seed`, matching [`hash_bytes_with_seed`] over the
+/// UTF-16LE encoding of `s`.
 #[inline]
 pub fn hash_str_with_seed(s: &str, seed: u64) -> u64 {
     string_hasher::get_hash_with_seed(s, seed)
 }
 
+/// Hashes a two-part string key in order by hashing `s2` seeded with `hash_str(s1)`
+/// (`hash_str_with_seed(s2, hash_str(s1))`).
 #[inline]
 pub fn hash_str_pair(s1: &str, s2: &str) -> u64 {
     string_hasher::get_hash_pair(s1, s2)
@@ -76,7 +87,8 @@ pub fn hash_f64s_with_seed(data: &[f64], seed: u64) -> u64 {
     primitives::mix(hash)
 }
 
-/// Like [`mix`], but never returns `0` so the result can be used where zero means "unset".
+/// Like [`mix`], but never returns `0` (substituting [`BASE_SEED`] when `mix(hash) == 0`) so the
+/// result can be used where zero means "unset" or "unrandomized".
 #[inline]
 pub fn mix_with_zero_check(hash: u64) -> u64 {
     match mix(hash) {
@@ -85,6 +97,7 @@ pub fn mix_with_zero_check(hash: u64) -> u64 {
     }
 }
 
+/// Applies the standalone 64-bit xxHash (`XXH64`) avalanche finalizer to `hash` (`mix(0) == 0`).
 #[inline]
 pub fn mix(hash: u64) -> u64 {
     primitives::mix(hash)

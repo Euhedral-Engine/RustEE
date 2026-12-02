@@ -7521,11 +7521,14 @@ impl<P: RetryPolicy> EuhedralHttpClient<P> {
         }
     }
 
-    /// Executes a unary request -> single response call (delivering response pieces incrementally
-    /// to `handler`).
+    /// Executes a unary request-response call (`CommunicationMethod::SingleResponse`), delivering
+    /// response headers, incremental body [`PieceChain`] chunks, and optional trailers (or a
+    /// terminal [`NetError`]) to `handler` on lattice worker frames.
     ///
-    /// Refusal contract (`ES-8`): if the client has been stopped, returns caller inputs untouched
-    /// with zero side effects.
+    /// Returns a [`CancelHandle`] that aborts in-flight DNS lookup, connection acquisition,
+    /// backoff timers, or stream execution immediately when canceled. If [`stop`](Self::stop) has
+    /// already been called, returns `Err(Refused)` carrying `(request, body, options, handler)`
+    /// untouched with zero side effects.
     #[allow(
         clippy::result_large_err,
         reason = "refusal contract returns untouched caller request, body, options, and handler by value"
@@ -7546,8 +7549,12 @@ impl<P: RetryPolicy> EuhedralHttpClient<P> {
         )
     }
 
-    /// Executes a server-streaming call (single request -> incremental response pieces delivered
-    /// to `handler`).
+    /// Executes a server-streaming call (`CommunicationMethod::ServerStream`), sending `request`
+    /// and `body` once and streaming incremental response [`PieceChain`] chunks and optional
+    /// trailers to `handler`.
+    ///
+    /// Returns a [`CancelHandle`] for mid-stream cancellation, or `Err(Refused)` carrying
+    /// `(request, body, options, handler)` untouched if [`stop`](Self::stop) has been called.
     #[allow(
         clippy::result_large_err,
         reason = "refusal contract returns untouched caller request, body, options, and handler by value"
@@ -7568,8 +7575,13 @@ impl<P: RetryPolicy> EuhedralHttpClient<P> {
         )
     }
 
-    /// Executes a client-streaming call (incremental request pieces via [`ClientStreamHandle`] ->
-    /// single response delivered to `handler`).
+    /// Executes a client-streaming call (`CommunicationMethod::ClientStream`), returning a
+    /// non-blocking [`ClientStreamHandle`] for streaming request [`PieceChain`] chunks and
+    /// optional trailers while delivering the server's response to `handler`.
+    ///
+    /// Streaming request bodies are non-replayable across transport retries. If
+    /// [`stop`](Self::stop) has been called, returns `Err(Refused)` carrying
+    /// `(request, options, handler)` untouched with zero side effects.
     #[allow(
         clippy::result_large_err,
         reason = "refusal contract returns untouched caller request, options, and handler by value"
@@ -7583,8 +7595,13 @@ impl<P: RetryPolicy> EuhedralHttpClient<P> {
         self.start_client_stream(CommunicationMethod::ClientStream, request, options, handler)
     }
 
-    /// Executes a full-duplex bidirectional streaming call (incremental request pieces via
-    /// [`ClientStreamHandle`] <-> incremental response pieces delivered to `handler`).
+    /// Executes a full-duplex bidirectional streaming call (`CommunicationMethod::Bidi`),
+    /// returning a [`ClientStreamHandle`] for outbound request [`PieceChain`] chunks and trailers
+    /// while concurrently delivering inbound response chunks and trailers to `handler`.
+    ///
+    /// Streaming request bodies are non-replayable across transport retries. If
+    /// [`stop`](Self::stop) has been called, returns `Err(Refused)` carrying
+    /// `(request, options, handler)` untouched with zero side effects.
     #[allow(
         clippy::result_large_err,
         reason = "refusal contract returns untouched caller request, options, and handler by value"
@@ -7598,8 +7615,13 @@ impl<P: RetryPolicy> EuhedralHttpClient<P> {
         self.start_client_stream(CommunicationMethod::Bidi, request, options, handler)
     }
 
-    /// Executes a server-streaming call returning a demand-driven [`ClientResponseSource`]
-    /// (`LatticeSource`) wired to `handler` so downstream `request(demand)` controls execution.
+    /// Executes a demand-driven server-streaming call, returning both a [`CancelHandle`] and an
+    /// `Arc<ClientResponseSource>` (`LatticeSource`) whose downstream `request(demand)` governs
+    /// delivery of response events through `handler` and replenishes HTTP/2 and HTTP/3 receive
+    /// flow-control credit as emitted frames finish.
+    ///
+    /// If [`stop`](Self::stop) has been called, returns `Err(Refused)` carrying
+    /// `(request, body, options, handler)` untouched with zero side effects.
     #[allow(
         clippy::result_large_err,
         clippy::type_complexity,
@@ -7676,8 +7698,13 @@ impl<P: RetryPolicy> EuhedralHttpClient<P> {
         Ok((cancel_handle, source))
     }
 
-    /// Executes a bidirectional streaming call returning both a [`ClientStreamHandle`] and a
-    /// demand-driven [`ClientResponseSource`] (`LatticeSource`) emitting [`ClientResponseFrame`]s.
+    /// Executes a demand-driven full-duplex bidirectional streaming call, returning both a
+    /// [`ClientStreamHandle`] for outbound request chunks/trailers and an
+    /// `Arc<ClientResponseSource>` (`LatticeSource`) emitting [`ClientResponseFrame`]s whose
+    /// completion replenishes HTTP/2 and HTTP/3 receive flow-control credit.
+    ///
+    /// If [`stop`](Self::stop) has been called, returns `Err(Refused)` carrying
+    /// `(request, options)` untouched with zero side effects.
     #[allow(
         clippy::result_large_err,
         clippy::type_complexity,

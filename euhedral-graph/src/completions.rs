@@ -178,7 +178,7 @@ pub trait Pending: Send {
 /// polled before it), a bell that rang (`after_retired`: the lane's callback rings the source's bell when it fills the
 /// cell, so the wait costs nothing until then), or, for a wait that can only be polled blind (a marker, a `Ready`, a
 /// `Wake`, a `Pending`), the end of a window of time after an empty poll (16 us, doubling to 100 us:
-/// [`KeyPacing`](euhedral_core::generics::KeyPacing)). A find ends the window.
+/// [`KeyPacing`]). A find ends the window.
 /// If a query panics (a `Ready`, a `Wake`, a `Pending`), its entry is finished without running (or dropped), counted
 /// ([`panicked`](Self::panicked)) and logged, and the entries behind it are queried all the same. So an operation's query is measured as the frame's cost, and nothing is pushed while
 /// nothing waits.
