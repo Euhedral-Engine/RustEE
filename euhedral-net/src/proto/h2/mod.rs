@@ -461,6 +461,7 @@ struct H2Stream {
     remaining_content_length: Option<u64>,
     received_body_bytes: u64,
     is_head_request: bool,
+    no_body_expected: bool,
     interim_responses_seen: usize,
     final_head_received: bool,
     local_head_sent: bool,
@@ -485,6 +486,7 @@ impl H2Stream {
             remaining_content_length: None,
             received_body_bytes: 0,
             is_head_request,
+            no_body_expected: is_head_request,
             interim_responses_seen: 0,
             final_head_received: false,
             local_head_sent: false,
@@ -622,8 +624,11 @@ pub struct H2Conn {
     // Stream ID tracking.
     next_local_stream_id: u32,
     last_peer_stream_id: u32,
+    highest_refused_peer_stream_id: u32,
 
-    // Peer-negotiated limits.
+    // Peer-negotiated and active local limits (local limits take effect on SETTINGS ACK).
+    local_settings_acked: bool,
+    active_local_initial_window_size: u32,
     peer_max_frame_size: u32,
     peer_max_concurrent_streams: u32,
     peer_initial_window_size: u32,
@@ -736,8 +741,10 @@ impl H2Conn {
             handshake,
             parser,
             encoder,
+            // Keep RFC 9113 default HPACK table size (4096) and stream initial window (65_535)
+            // active until the peer acknowledges our opening SETTINGS frame.
             hpack_dec: HpackDecoder::new(
-                config.max_hpack_table_bytes,
+                DEFAULT_HEADER_TABLE_SIZE,
                 config.max_header_list_bytes,
                 config.max_header_count,
             ),
@@ -749,6 +756,9 @@ impl H2Conn {
             writable: ListHead::new(),
             next_local_stream_id,
             last_peer_stream_id: 0,
+            highest_refused_peer_stream_id: 0,
+            local_settings_acked: false,
+            active_local_initial_window_size: DEFAULT_INITIAL_WINDOW_SIZE,
             peer_max_frame_size: DEFAULT_MAX_FRAME_SIZE,
             peer_max_concurrent_streams: u32::MAX,
             peer_initial_window_size: DEFAULT_INITIAL_WINDOW_SIZE,
@@ -943,10 +953,17 @@ impl H2Conn {
                 .recv_window_pending_credit
                 .saturating_add(consumed_bytes);
             if stream.recv_window_pending_credit >= self.config.stream_window_update_threshold {
-                let inc = stream.recv_window_pending_credit.min(MAX_WINDOW_SIZE);
-                stream.recv_window_pending_credit -= inc;
-                stream.recv_window = stream.recv_window.saturating_add(inc as i32);
-                Some(inc)
+                let headroom = (i64::from(MAX_WINDOW_SIZE) - i64::from(stream.recv_window))
+                    .clamp(0, i64::from(MAX_WINDOW_SIZE)) as u32;
+                let inc = stream.recv_window_pending_credit.min(headroom);
+                if inc > 0 {
+                    stream.recv_window_pending_credit -= inc;
+                    stream.recv_window = (i64::from(stream.recv_window) + i64::from(inc)) as i32;
+                    Some(inc)
+                } else {
+                    stream.recv_window_pending_credit = 0;
+                    None
+                }
             } else {
                 None
             }
@@ -1021,7 +1038,7 @@ impl H2Conn {
         let mut stream = H2Stream::new(
             stream_id,
             self.peer_initial_window_size as i32,
-            self.config.initial_stream_window_bytes as i32,
+            self.active_local_initial_window_size as i32,
             is_head,
         );
         stream.local_head_sent = true;
@@ -1263,6 +1280,12 @@ impl H2Conn {
                 Ok(None) => return Ok(()),
                 Err(err) => {
                     if let Some(stream_id) = err.stream_id {
+                        if self.handshake == HandshakeState::AwaitingPeerSettings {
+                            return Err(self.fail_connection(
+                                H2ErrorCode::ProtocolError,
+                                "expected initial peer SETTINGS frame",
+                            ));
+                        }
                         self.reset_active_stream(stream_id, err.code, events);
                         continue;
                     }
@@ -1574,12 +1597,18 @@ impl H2Conn {
         // padding) to the connection accumulator so one paused stream never starves siblings.
         self.conn_recv_window_credit = self.conn_recv_window_credit.saturating_add(flow_len);
         if self.conn_recv_window_credit >= self.config.conn_window_update_threshold {
-            let inc = self.conn_recv_window_credit.min(MAX_WINDOW_SIZE);
-            self.conn_recv_window_credit -= inc;
-            self.conn_recv_window = self.conn_recv_window.saturating_add(inc as i32);
-            let _ = self
-                .encoder
-                .encode_window_update(0, inc, &mut self.control_out);
+            let headroom = (i64::from(MAX_WINDOW_SIZE) - i64::from(self.conn_recv_window))
+                .clamp(0, i64::from(MAX_WINDOW_SIZE)) as u32;
+            let inc = self.conn_recv_window_credit.min(headroom);
+            if inc > 0 {
+                self.conn_recv_window_credit -= inc;
+                self.conn_recv_window = (i64::from(self.conn_recv_window) + i64::from(inc)) as i32;
+                let _ = self
+                    .encoder
+                    .encode_window_update(0, inc, &mut self.control_out);
+            } else {
+                self.conn_recv_window_credit = 0;
+            }
         }
 
         // Empty non-END_STREAM DATA flood defense.
@@ -1596,6 +1625,11 @@ impl H2Conn {
         }
 
         let Some(slot) = self.stream_map.get(stream_id) else {
+            if self.is_post_goaway_peer_stream(stream_id) {
+                // RFC 9113 s6.8: ignore in-flight frames for peer streams > GOAWAY last_stream_id
+                // (connection flow control has already been accounted above).
+                return Ok(());
+            }
             if self.is_idle_stream_id(stream_id) {
                 return Err(self
                     .fail_connection(H2ErrorCode::ProtocolError, "DATA received on idle stream"));
@@ -1630,19 +1664,33 @@ impl H2Conn {
                         if stream.recv_window_pending_credit
                             >= self.config.stream_window_update_threshold
                         {
-                            let inc = stream.recv_window_pending_credit.min(MAX_WINDOW_SIZE);
-                            stream.recv_window_pending_credit -= inc;
-                            stream.recv_window = stream.recv_window.saturating_add(inc as i32);
-                            stream_window_update = Some(inc);
+                            let headroom = (i64::from(MAX_WINDOW_SIZE)
+                                - i64::from(stream.recv_window))
+                            .clamp(0, i64::from(MAX_WINDOW_SIZE))
+                                as u32;
+                            let inc = stream.recv_window_pending_credit.min(headroom);
+                            if inc > 0 {
+                                stream.recv_window_pending_credit -= inc;
+                                stream.recv_window =
+                                    (i64::from(stream.recv_window) + i64::from(inc)) as i32;
+                                stream_window_update = Some(inc);
+                            } else {
+                                stream.recv_window_pending_credit = 0;
+                            }
                         }
                     }
 
-                    // Enforce max_body_bytes and declared content-length strictly.
+                    // Enforce max_body_bytes, no-body responses (HEAD/204/304), and content-length.
                     let next_body = stream
                         .received_body_bytes
                         .saturating_add(payload.len() as u64);
                     if next_body > self.config.max_body_bytes {
                         reset_code = Some(H2ErrorCode::EnhanceYourCalm);
+                    } else if self.role == H2Role::Client
+                        && stream.no_body_expected
+                        && !payload.is_empty()
+                    {
+                        reset_code = Some(H2ErrorCode::ProtocolError);
                     } else if let Some(rem) = &mut stream.remaining_content_length {
                         let plen = payload.len() as u64;
                         if plen > *rem {
@@ -1653,11 +1701,6 @@ impl H2Conn {
                                 reset_code = Some(H2ErrorCode::ProtocolError);
                             }
                         }
-                    } else if self.role == H2Role::Client
-                        && stream.is_head_request
-                        && !payload.is_empty()
-                    {
-                        reset_code = Some(H2ErrorCode::ProtocolError);
                     }
 
                     if reset_code.is_none() {
@@ -1862,6 +1905,7 @@ impl H2Conn {
                 let now_closed = {
                     let s = self.streams.get_mut(slot).expect("slot exists");
                     s.final_head_received = true;
+                    s.no_body_expected = is_head_or_no_body;
                     s.remaining_content_length = if is_head_or_no_body {
                         None
                     } else {
@@ -1918,15 +1962,19 @@ impl H2Conn {
             ));
         }
 
-        // Two-phase GOAWAY Phase 2: refuse streams strictly above final `last_stream_id`.
+        // Two-phase GOAWAY Phase 2: refuse streams strictly above final `last_stream_id` and
+        // ignore any follow-up HEADERS (e.g. trailers) on already-refused streams.
         if let GoAwayPhase::Phase2FinalSent { last_stream_id } = self.goaway_phase
             && stream_id > last_stream_id
         {
-            let _ = self.encoder.encode_rst_stream(
-                stream_id,
-                H2ErrorCode::RefusedStream as u32,
-                &mut self.control_out,
-            );
+            if stream_id > self.highest_refused_peer_stream_id {
+                self.highest_refused_peer_stream_id = stream_id;
+                let _ = self.encoder.encode_rst_stream(
+                    stream_id,
+                    H2ErrorCode::RefusedStream as u32,
+                    &mut self.control_out,
+                );
+            }
             return Ok(());
         }
 
@@ -1978,7 +2026,7 @@ impl H2Conn {
         let mut stream = H2Stream::new(
             stream_id,
             self.peer_initial_window_size as i32,
-            self.config.initial_stream_window_bytes as i32,
+            self.active_local_initial_window_size as i32,
             is_head,
         );
         stream.final_head_received = true;
@@ -2017,6 +2065,9 @@ impl H2Conn {
         error_code: u32,
         events: &mut Vec<H2Event>,
     ) -> Result<(), H2ConnError> {
+        if self.is_post_goaway_peer_stream(stream_id) {
+            return Ok(());
+        }
         if self.is_idle_stream_id(stream_id) {
             return Err(self.fail_connection(
                 H2ErrorCode::ProtocolError,
@@ -2057,6 +2108,23 @@ impl H2Conn {
         events: &mut Vec<H2Event>,
     ) -> Result<(), H2ConnError> {
         if ack {
+            if !self.local_settings_acked {
+                self.local_settings_acked = true;
+                self.hpack_dec
+                    .set_max_table_size(self.config.max_hpack_table_bytes);
+                let delta = i64::from(self.config.initial_stream_window_bytes)
+                    - i64::from(self.active_local_initial_window_size);
+                self.active_local_initial_window_size = self.config.initial_stream_window_bytes;
+                if delta != 0 {
+                    for (_, stream) in self.streams.iter_mut() {
+                        if stream.state.can_recv() {
+                            stream.recv_window = (i64::from(stream.recv_window) + delta)
+                                .clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+                                as i32;
+                        }
+                    }
+                }
+            }
             events.push(H2Event::SettingsAcknowledged);
             return Ok(());
         }
@@ -2079,10 +2147,10 @@ impl H2Conn {
                     self.hpack_enc.update_max_table_size(setting.value as usize);
                 }
                 SettingId::EnablePush => {
-                    if setting.value > 1 {
+                    if setting.value > 1 || (self.role == H2Role::Client && setting.value != 0) {
                         return Err(self.fail_connection(
                             H2ErrorCode::ProtocolError,
-                            "SETTINGS_ENABLE_PUSH must be 0 or 1",
+                            "invalid SETTINGS_ENABLE_PUSH value",
                         ));
                     }
                 }
@@ -2260,6 +2328,9 @@ impl H2Conn {
             return Ok(());
         }
 
+        if self.is_post_goaway_peer_stream(stream_id) {
+            return Ok(());
+        }
         if self.is_idle_stream_id(stream_id) {
             return Err(self.fail_connection(
                 H2ErrorCode::ProtocolError,
@@ -2301,6 +2372,15 @@ impl H2Conn {
     // ------------------------------------------------------------------------
     // Internal helpers
     // ------------------------------------------------------------------------
+
+    #[inline]
+    fn is_post_goaway_peer_stream(&self, stream_id: u32) -> bool {
+        matches!(
+            self.goaway_phase,
+            GoAwayPhase::Phase2FinalSent { last_stream_id }
+                if self.role.is_peer_initiated(stream_id) && stream_id > last_stream_id
+        )
+    }
 
     #[inline]
     fn is_idle_stream_id(&self, stream_id: u32) -> bool {
@@ -2923,6 +3003,8 @@ mod tests {
         let mut wire = PieceChain::empty();
         enc.encode_preface(&mut wire);
         enc.encode_settings(&[], &mut wire).unwrap();
+        // Acknowledge server opening SETTINGS so the custom 1000-byte stream window is active.
+        enc.encode_settings_ack(&mut wire);
         let hblock = hpack.encode_request(&make_request(Method::Post, "/pad"));
         enc.encode_headers(1, hblock, false, 16_384, &mut wire)
             .unwrap();
@@ -3613,5 +3695,288 @@ mod tests {
             if head.target.as_slice() == b"/kept"
                 && head.headers.get_str("x-kept").map(HeaderValue::as_str) == Some("still-valid")
         )));
+    }
+
+    #[test]
+    fn post_goaway_phase2_in_flight_frames_for_refused_streams_are_ignored_cleanly() {
+        let mut server = H2Conn::new(H2Role::Server, H2Config::default()).unwrap();
+        let mut s_ev = Vec::new();
+        let mut enc = FrameEncoder::new();
+        let mut hpack = super::hpack::HpackEncoder::new(4096, 4096);
+
+        // Handshake + stream 1 open.
+        let mut wire = PieceChain::empty();
+        enc.encode_preface(&mut wire);
+        enc.encode_settings(&[], &mut wire).unwrap();
+        enc.encode_settings_ack(&mut wire);
+        let h1 = hpack.encode_request(&make_request(Method::Post, "/active"));
+        enc.encode_headers(1, h1, false, 16_384, &mut wire).unwrap();
+        for seg in wire.iter() {
+            server.feed(seg.clone(), &mut s_ev).unwrap();
+        }
+        let _ = drain_wire(&mut server, 65_536);
+
+        // Complete two-phase GOAWAY (final last_stream_id = 1).
+        server.start_graceful_shutdown();
+        let out1 = drain_wire(&mut server, 65_536);
+        let ping_opaque = parse_all_frames(&out1)
+            .into_iter()
+            .find_map(|f| match f {
+                Frame::Ping { ack: false, opaque } => Some(opaque),
+                _ => None,
+            })
+            .expect("graceful shutdown PING");
+        let mut ack_wire = PieceChain::empty();
+        enc.encode_ping(true, ping_opaque, &mut ack_wire);
+        for seg in ack_wire.iter() {
+            server.feed(seg.clone(), &mut s_ev).unwrap();
+        }
+        let _ = drain_wire(&mut server, 65_536);
+
+        let conn_win_before = server.conn_recv_window();
+
+        // Client had stream 3 in flight (HEADERS + DATA + WINDOW_UPDATE + trailers + RST_STREAM).
+        let mut inflight = PieceChain::empty();
+        let h3 = hpack.encode_request(&make_request(Method::Post, "/refused"));
+        enc.encode_headers(3, h3, false, 16_384, &mut inflight)
+            .unwrap();
+        enc.encode_data(
+            3,
+            PieceChain::single(Piece::from_static(b"in-flight-body")),
+            false,
+            &mut inflight,
+        )
+        .unwrap();
+        enc.encode_window_update(3, 1024, &mut inflight).unwrap();
+        let trailers = HeaderList::new();
+        let t3 = hpack.encode_trailers(&trailers);
+        enc.encode_headers(3, t3, true, 16_384, &mut inflight)
+            .unwrap();
+        enc.encode_rst_stream(3, H2ErrorCode::Cancel as u32, &mut inflight)
+            .unwrap();
+
+        for seg in inflight.iter() {
+            server.feed(seg.clone(), &mut s_ev).unwrap();
+        }
+        assert!(
+            !server.is_closed(),
+            "post-GOAWAY in-flight frames must not abort connection"
+        );
+        // Connection receive window MUST still account for the 14-byte DATA frame.
+        assert_eq!(server.conn_recv_window(), conn_win_before - 14);
+
+        // Stream 1 must remain healthy and able to finish.
+        server
+            .send_response(
+                1,
+                &ResponseHead::new(200).with_version(Version::Http2),
+                true,
+            )
+            .unwrap();
+        let mut finish1 = PieceChain::empty();
+        enc.encode_data(1, PieceChain::empty(), true, &mut finish1)
+            .unwrap();
+        for seg in finish1.iter() {
+            server.feed(seg.clone(), &mut s_ev).unwrap();
+        }
+        let _ = drain_wire(&mut server, 65_536);
+        assert!(server.is_drained());
+    }
+
+    #[test]
+    fn rfc_default_hpack_and_stream_window_apply_until_opening_settings_acked() {
+        let cfg = H2Config {
+            max_hpack_table_bytes: 128,
+            initial_stream_window_bytes: 1024,
+            stream_window_update_threshold: 512,
+            ..H2Config::default()
+        };
+        let mut server = H2Conn::new(H2Role::Server, cfg).unwrap();
+        let mut s_ev = Vec::new();
+        let mut enc = FrameEncoder::new();
+        // Client sends first-flight request using RFC default 4096-byte HPACK table and 4096-byte
+        // DATA payload BEFORE acknowledging server's smaller opening SETTINGS.
+        let mut hpack = super::hpack::HpackEncoder::new(4096, 4096);
+
+        let mut req = make_request(Method::Post, "/first-flight");
+        req.headers.push(
+            HeaderName::from_static("x-big-first-flight").unwrap(),
+            HeaderValue::from_bytes(&vec![b'a'; 256]).unwrap(),
+        );
+        let h1 = hpack.encode_request(&req);
+        let mut req2 = make_request(Method::Post, "/first-flight-2");
+        req2.headers.push(
+            HeaderName::from_static("x-big-first-flight").unwrap(),
+            HeaderValue::from_bytes(&vec![b'a'; 256]).unwrap(),
+        );
+        let h3 = hpack.encode_request(&req2);
+
+        let mut flight1 = PieceChain::empty();
+        enc.encode_preface(&mut flight1);
+        enc.encode_settings(&[], &mut flight1).unwrap();
+        enc.encode_headers(1, h1, false, 16_384, &mut flight1)
+            .unwrap();
+        enc.encode_data(
+            1,
+            PieceChain::single(Piece::from(vec![b'x'; 4096])),
+            false,
+            &mut flight1,
+        )
+        .unwrap();
+        enc.encode_headers(3, h3, true, 16_384, &mut flight1)
+            .unwrap();
+
+        for seg in flight1.iter() {
+            server.feed(seg.clone(), &mut s_ev).unwrap();
+        }
+        assert!(
+            !server.is_closed(),
+            "first-flight RFC-default HPACK and stream DATA must succeed before SETTINGS ACK"
+        );
+        assert_eq!(server.stream_recv_window(1), Some(65_535 - 4096));
+        assert!(s_ev.iter().any(|e| matches!(
+            e,
+            H2Event::RequestHeaders { stream_id: 3, head, .. }
+            if head.headers.get_str("x-big-first-flight").map(|v| v.as_str().len()) == Some(256)
+        )));
+
+        // Now client acknowledges server's SETTINGS -> 1024-byte initial window delta applies to
+        // existing stream 1 (making recv_window negative), and new stream 5 starts at 1024.
+        let mut ack_and_s5 = PieceChain::empty();
+        enc.encode_settings_ack(&mut ack_and_s5);
+        hpack.update_max_table_size(128);
+        let h5 = hpack.encode_request(&make_request(Method::Post, "/post-ack"));
+        enc.encode_headers(5, h5, false, 16_384, &mut ack_and_s5)
+            .unwrap();
+        for seg in ack_and_s5.iter() {
+            server.feed(seg.clone(), &mut s_ev).unwrap();
+        }
+        assert_eq!(server.stream_recv_window(1), Some(1024 - 4096));
+        assert_eq!(server.stream_recv_window(5), Some(1024));
+
+        // After SETTINGS ACK, a Dynamic Table Size Update > 128 MUST fail with COMPRESSION_ERROR.
+        let mut bad_hpack = PieceChain::empty();
+        // Raw HPACK Dynamic Table Size Update to 256 (exceeds acked 128).
+        let mut bad_block = Vec::new();
+        super::super::huffman::encode_prefix_int(0x20, 5, 256, &mut bad_block);
+        enc.encode_headers(7, Piece::from(bad_block), true, 16_384, &mut bad_hpack)
+            .unwrap();
+        let mut err = None;
+        for seg in bad_hpack.iter() {
+            if let Err(e) = server.feed(seg.clone(), &mut s_ev) {
+                err = Some(e);
+                break;
+            }
+        }
+        assert_eq!(err.unwrap().code, H2ErrorCode::CompressionError);
+    }
+
+    #[test]
+    fn client_rejects_non_empty_data_on_204_and_304_responses() {
+        for status in [204u16, 304u16] {
+            let mut client = H2Conn::new(H2Role::Client, H2Config::default()).unwrap();
+            let mut c_ev = Vec::new();
+            let _ = drain_wire(&mut client, 65_536);
+
+            let sid = client
+                .open_request(&make_request(Method::Get, "/no-body"), true)
+                .unwrap();
+            let _ = drain_wire(&mut client, 65_536);
+
+            let mut enc = FrameEncoder::new();
+            let mut hpack = super::hpack::HpackEncoder::new(4096, 4096);
+            let mut wire = PieceChain::empty();
+            enc.encode_settings(&[], &mut wire).unwrap();
+            enc.encode_settings_ack(&mut wire);
+            let rblock =
+                hpack.encode_response(&ResponseHead::new(status).with_version(Version::Http2));
+            enc.encode_headers(sid, rblock, false, 16_384, &mut wire)
+                .unwrap();
+            enc.encode_data(
+                sid,
+                PieceChain::single(Piece::from_static(b"forbidden-body")),
+                true,
+                &mut wire,
+            )
+            .unwrap();
+
+            for seg in wire.iter() {
+                client.feed(seg.clone(), &mut c_ev).unwrap();
+            }
+            assert!(
+                c_ev.iter().any(|e| matches!(
+                    e,
+                    H2Event::StreamReset { stream_id, raw_code, .. }
+                    if *stream_id == sid && *raw_code == H2ErrorCode::ProtocolError as u32
+                )),
+                "status {status} with non-empty DATA must reset stream with PROTOCOL_ERROR"
+            );
+            assert!(
+                !c_ev
+                    .iter()
+                    .any(|e| matches!(e, H2Event::Data { stream_id, .. } if *stream_id == sid)),
+                "forbidden DATA for status {status} must not be delivered"
+            );
+        }
+    }
+
+    #[test]
+    fn client_rejects_enable_push_1_malformed_initial_priority_and_caps_window_update() {
+        // 1. Server SETTINGS_ENABLE_PUSH = 1 rejected by client with PROTOCOL_ERROR.
+        let mut client = H2Conn::new(H2Role::Client, H2Config::default()).unwrap();
+        let mut ev = Vec::new();
+        let mut enc = FrameEncoder::new();
+        let mut wire = PieceChain::empty();
+        enc.encode_settings(&[Setting::known(SettingId::EnablePush, 1)], &mut wire)
+            .unwrap();
+        let err = client
+            .feed(wire.iter().next().unwrap().clone(), &mut ev)
+            .unwrap_err();
+        assert_eq!(err.code, H2ErrorCode::ProtocolError);
+
+        // 2. Malformed PRIORITY (len != 5) during AwaitingPeerSettings fails with PROTOCOL_ERROR.
+        let mut client2 = H2Conn::new(H2Role::Client, H2Config::default()).unwrap();
+        let mut bad_prio = FrameHeader {
+            length: 4,
+            frame_type: FrameType::Priority as u8,
+            flags: 0,
+            stream_id: 1,
+        }
+        .encode()
+        .to_vec();
+        bad_prio.extend_from_slice(&[0u8; 4]);
+        let err2 = client2.feed(Piece::from(bad_prio), &mut ev).unwrap_err();
+        assert_eq!(err2.code, H2ErrorCode::ProtocolError);
+
+        // 3. Duplicate/excess credit_stream_recv caps WINDOW_UPDATE at MAX_WINDOW_SIZE - recv_window.
+        let mut server = H2Conn::new(H2Role::Server, H2Config::default()).unwrap();
+        let mut s_ev = Vec::new();
+        let mut hpack = super::hpack::HpackEncoder::new(4096, 4096);
+        let mut w3 = PieceChain::empty();
+        enc.encode_preface(&mut w3);
+        enc.encode_settings(&[], &mut w3).unwrap();
+        enc.encode_settings_ack(&mut w3);
+        let h1 = hpack.encode_request(&make_request(Method::Post, "/cap"));
+        enc.encode_headers(1, h1, false, 16_384, &mut w3).unwrap();
+        for seg in w3.iter() {
+            server.feed(seg.clone(), &mut s_ev).unwrap();
+        }
+        let _ = drain_wire(&mut server, 65_536);
+
+        server.credit_stream_recv(1, u32::MAX);
+        assert_eq!(server.stream_recv_window(1), Some(MAX_WINDOW_SIZE as i32));
+        let out1 = drain_wire(&mut server, 65_536);
+        let frames1 = parse_all_frames(&out1);
+        assert!(frames1.iter().any(|f| matches!(
+            f,
+            Frame::WindowUpdate { stream_id: 1, increment }
+            if *increment == MAX_WINDOW_SIZE - DEFAULT_INITIAL_WINDOW_SIZE
+        )));
+
+        // Calling credit_stream_recv again at MAX_WINDOW_SIZE must emit NO WINDOW_UPDATE.
+        server.credit_stream_recv(1, u32::MAX);
+        assert_eq!(server.stream_recv_window(1), Some(MAX_WINDOW_SIZE as i32));
+        let out2 = drain_wire(&mut server, 65_536);
+        assert!(out2.is_empty());
     }
 }

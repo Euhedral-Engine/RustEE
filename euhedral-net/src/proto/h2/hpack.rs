@@ -1109,6 +1109,7 @@ pub fn validate_request_headers(
         std::str::from_utf8(method_bytes).map_err(|_| HeaderValidationError::InvalidMethod)?;
     let method = Method::from_token(method_str);
 
+    let has_pseudo_authority = authority_raw.is_some();
     let authority = match authority_raw {
         Some(raw_auth) => {
             let parsed =
@@ -1126,6 +1127,9 @@ pub fn validate_request_headers(
     let (scheme, target) = if method.as_str() == "CONNECT" {
         if scheme_raw.is_some() || path_raw.is_some() {
             return Err(HeaderValidationError::InvalidPath);
+        }
+        if !has_pseudo_authority {
+            return Err(HeaderValidationError::MissingPseudoHeader);
         }
         let auth = authority
             .as_ref()
@@ -1790,6 +1794,16 @@ mod tests {
         assert_eq!(
             validate_request_headers(&bad_conn),
             Err(HeaderValidationError::InvalidPath)
+        );
+
+        // CONNECT with host header only and missing :authority -> refused (RFC 9113 s8.5).
+        let conn_host_only = vec![
+            raw(":method", "CONNECT"),
+            raw("host", "proxy.example.com:443"),
+        ];
+        assert_eq!(
+            validate_request_headers(&conn_host_only),
+            Err(HeaderValidationError::MissingPseudoHeader)
         );
 
         // Uppercase header name -> refused.

@@ -447,6 +447,13 @@ pub enum H3Event {
     /// Remote half of `stream_id` finished cleanly (QUIC FIN after valid framing and
     /// `content-length` verification).
     StreamFinished { stream_id: u64 },
+    /// Peer sent `STOP_SENDING` for `stream_id`: local send half has been stopped, while the
+    /// receive half remains open so the peer's response (for example `413`) can still arrive.
+    SendStopped {
+        stream_id: u64,
+        error: ProtocolError,
+        raw_code: u64,
+    },
     /// Stream was reset or rejected. `guaranteed_unprocessed` is `true` when caused by inclusive
     /// HTTP/3 `GOAWAY` (`stream_id >= goaway_id`) or `H3_REQUEST_REJECTED`.
     StreamReset {
@@ -481,6 +488,7 @@ struct H3Stream {
     remaining_content_length: Option<u64>,
     received_body_bytes: u64,
     is_head_request: bool,
+    no_body_expected: bool,
     is_early_data: bool,
     interim_responses_seen: usize,
     local_head_sent: bool,
@@ -510,6 +518,7 @@ impl H3Stream {
             remaining_content_length: None,
             received_body_bytes: 0,
             is_head_request,
+            no_body_expected: is_head_request,
             is_early_data,
             interim_responses_seen: 0,
             local_head_sent: false,
@@ -707,9 +716,9 @@ impl H3Conn {
         {
             return Err(H3SendError::ConnectionClosed);
         }
-        if self.config.enable_0rtt
-            && quic.is_handshaking()
-            && !matches!(head.method, Method::Get | Method::Head | Method::Options)
+        if quic.is_handshaking()
+            && (!self.config.enable_0rtt
+                || !matches!(head.method, Method::Get | Method::Head | Method::Options))
         {
             return Err(H3SendError::InvalidStreamState(0));
         }
@@ -721,9 +730,9 @@ impl H3Conn {
             .ok_or(H3SendError::StreamsExhausted)?;
 
         self.qpack_enc_stream_scratch.clear();
-        let header_block = self
-            .qpack_enc
-            .encode_request(head, &mut self.qpack_enc_stream_scratch);
+        let header_block =
+            self.qpack_enc
+                .encode_request(id.into(), head, &mut self.qpack_enc_stream_scratch);
         self.push_qpack_encoder_bytes();
 
         let is_head = head.method.as_str() == "HEAD";
@@ -779,9 +788,9 @@ impl H3Conn {
         };
 
         self.qpack_enc_stream_scratch.clear();
-        let block = self
-            .qpack_enc
-            .encode_response(head, &mut self.qpack_enc_stream_scratch);
+        let block =
+            self.qpack_enc
+                .encode_response(stream_id, head, &mut self.qpack_enc_stream_scratch);
         self.push_qpack_encoder_bytes();
 
         let stream = self.streams.get_mut(slot).expect("slot exists");
@@ -824,9 +833,9 @@ impl H3Conn {
         };
 
         self.qpack_enc_stream_scratch.clear();
-        let block = self
-            .qpack_enc
-            .encode_response(head, &mut self.qpack_enc_stream_scratch);
+        let block =
+            self.qpack_enc
+                .encode_response(stream_id, head, &mut self.qpack_enc_stream_scratch);
         self.push_qpack_encoder_bytes();
 
         let stream = self.streams.get_mut(slot).expect("slot exists");
@@ -893,9 +902,9 @@ impl H3Conn {
             stream.stream_id
         };
         self.qpack_enc_stream_scratch.clear();
-        let block = self
-            .qpack_enc
-            .encode_trailers(trailers, &mut self.qpack_enc_stream_scratch);
+        let block =
+            self.qpack_enc
+                .encode_trailers(stream_id, trailers, &mut self.qpack_enc_stream_scratch);
         self.push_qpack_encoder_bytes();
 
         let stream = self.streams.get_mut(slot).expect("slot exists");
@@ -1054,17 +1063,28 @@ impl H3Conn {
                     self.close_with_error(quic, now, H3ErrorCode::ClosedCriticalStream, events);
                     return;
                 }
-                if self.stream_map.contains_key(&u64::from(id)) {
+                // RFC 9114 s4.1: STOP_SENDING stops only our local send half; keep the receive
+                // half open so an early server response (e.g. 413 with H3_NO_ERROR) can still be
+                // received cleanly.
+                if let Some(&slot) = self.stream_map.get(&u64::from(id)) {
                     let raw_code = error_code.into_inner();
                     let err = ProtocolError::from_h3_code(raw_code)
                         .unwrap_or(ProtocolError::ProtocolViolation);
-                    let guaranteed_unprocessed = raw_code == H3ErrorCode::RequestRejected as u64;
-                    self.remove_stream(id);
-                    events.push(H3Event::StreamReset {
+                    let fully_closed = {
+                        let stream = self.streams.get_mut(slot).expect("slot exists");
+                        stream.outbound = PieceChain::empty();
+                        stream.local_end_stream_queued = true;
+                        stream.local_finished = true;
+                        stream.is_fully_closed()
+                    };
+                    let _ = quic.send_stream(id).reset(error_code);
+                    if fully_closed {
+                        self.remove_stream(id);
+                    }
+                    events.push(H3Event::SendStopped {
                         stream_id: id.into(),
                         error: err,
                         raw_code,
-                        guaranteed_unprocessed,
                     });
                 }
             }
@@ -1341,8 +1361,9 @@ impl H3Conn {
                         self.peer_settings_received = true;
                         self.peer_settings = settings;
                         self.qpack_enc_stream_scratch.clear();
-                        self.qpack_enc.set_peer_table_capacity(
+                        self.qpack_enc.set_peer_settings(
                             settings.qpack_max_table_capacity as usize,
+                            settings.qpack_blocked_streams as usize,
                             &mut self.qpack_enc_stream_scratch,
                         );
                         self.push_qpack_encoder_bytes();
@@ -1445,7 +1466,16 @@ impl H3Conn {
                 if self.closed_error.is_some() {
                     return;
                 }
+                // Drain any frames already buffered in `recv_parser` behind the blocked HEADERS
+                // before reading further QUIC stream chunks or EOF.
+                self.drain_bidi_parser(quic, sid, now, events);
+                if self.closed_error.is_some() {
+                    return;
+                }
                 self.read_bidi_stream(quic, sid, now, events);
+                if self.closed_error.is_some() {
+                    return;
+                }
             }
         }
     }
@@ -1578,6 +1608,11 @@ impl H3Conn {
                             let next_body = s.received_body_bytes.saturating_add(data.len() as u64);
                             if next_body > self.config.max_body_bytes {
                                 Err(H3ErrorCode::ExcessiveLoad)
+                            } else if self.role == H3Role::Client
+                                && s.no_body_expected
+                                && !data.is_empty()
+                            {
+                                Err(H3ErrorCode::MessageError)
                             } else if let Some(rem) = &mut s.remaining_content_length {
                                 let plen = data.len() as u64;
                                 if plen > *rem {
@@ -1587,11 +1622,6 @@ impl H3Conn {
                                     s.received_body_bytes = next_body;
                                     Ok(())
                                 }
-                            } else if self.role == H3Role::Client
-                                && s.is_head_request
-                                && !data.is_empty()
-                            {
-                                Err(H3ErrorCode::MessageError)
                             } else {
                                 s.received_body_bytes = next_body;
                                 Ok(())
@@ -1762,6 +1792,7 @@ impl H3Conn {
                     let s = self.streams.get_mut(slot).expect("slot exists");
                     let no_body = s.is_head_request || status_has_no_body(validated.head.status);
                     s.final_head_received = true;
+                    s.no_body_expected = no_body;
                     s.remaining_content_length = if no_body {
                         None
                     } else {
@@ -2586,7 +2617,9 @@ mod tests {
     use crate::piece::{Piece, PieceChain};
     use crate::tls::provider;
 
+    use super::H3SendError;
     use super::frame::{H3ErrorCode, H3FrameEncoder, H3UniStreamType, encode_varint};
+    use super::qpack::QpackEncoder;
     use super::{
         AltSvcDecision, AltSvcError, AltSvcPolicy, AltSvcRecord, H3Config, H3ConfigError,
         H3EndpointCore, H3EndpointEvent, H3Event, H3Role, H3Transmit, IgnoreAltSvcPolicy,
@@ -3931,5 +3964,493 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn qpack_unblock_drains_buffered_data_and_trailers_before_reading_fin() {
+        let cfg = H3Config {
+            qpack_max_table_capacity: 4096,
+            qpack_blocked_streams: 4,
+            ..H3Config::default()
+        };
+        let (mut client, mut server, client_cfg) = make_quic_pair(cfg.clone(), cfg);
+        let mut now = Instant::now();
+        let mut c_tx = Vec::new();
+        let mut s_tx = Vec::new();
+        let mut c_ev = Vec::new();
+        let mut s_ev = Vec::new();
+
+        let ch = client
+            .connect(
+                now,
+                client_cfg,
+                SERVER_ADDR,
+                "localhost",
+                &mut c_ev,
+                &mut c_tx,
+            )
+            .unwrap();
+        pump_udp(
+            &mut client,
+            &mut server,
+            &mut now,
+            &mut c_tx,
+            &mut s_tx,
+            &mut c_ev,
+            &mut s_ev,
+            None,
+            false,
+        );
+        s_ev.clear();
+
+        // Build a QPACK-blocked request header block (RIC=1) + DATA + trailers using a standalone
+        // encoder, and transmit the entire bidi stream BEFORE sending the QPACK encoder stream
+        // bytes so `DATA` and `trailers` sit buffered in `recv_parser` behind the blocked HEADERS.
+        let mut qenc = QpackEncoder::new(4096);
+        let mut qenc_stream_bytes = Vec::new();
+        qenc.set_peer_settings(4096, 4, &mut qenc_stream_bytes);
+        let mut req = make_h3_request(Method::Post, "/unblock-buffered");
+        req.headers.push(
+            HeaderName::from_static("x-unblock-hdr").unwrap(),
+            HeaderValue::from_static("arrived-late").unwrap(),
+        );
+        let raw_bi = client
+            .quic_conn_mut(ch)
+            .unwrap()
+            .streams()
+            .open(Dir::Bi)
+            .unwrap();
+        let hblock = qenc.encode_request(raw_bi.into(), &req, &mut qenc_stream_bytes);
+        let mut tr = HeaderList::new();
+        tr.push(
+            HeaderName::from_static("x-tail").unwrap(),
+            HeaderValue::from_static("ok").unwrap(),
+        );
+        let tblock = qenc.encode_trailers(raw_bi.into(), &tr, &mut qenc_stream_bytes);
+
+        let mut fenc = H3FrameEncoder::new();
+        let mut chain = PieceChain::empty();
+        fenc.encode_headers(hblock, &mut chain).unwrap();
+        fenc.encode_data(
+            PieceChain::single(Piece::from_static(b"buffered-behind-blocked")),
+            &mut chain,
+        )
+        .unwrap();
+        fenc.encode_headers(tblock, &mut chain).unwrap();
+        let wire: Vec<u8> = chain
+            .iter()
+            .flat_map(|p| p.as_slice().iter().copied())
+            .collect();
+
+        {
+            let q = client.quic_conn_mut(ch).unwrap();
+            q.send_stream(raw_bi).write(&wire).unwrap();
+            q.send_stream(raw_bi).finish().unwrap();
+        }
+        client.drive_connection(ch, now, 1, &mut c_ev, &mut c_tx);
+        pump_udp(
+            &mut client,
+            &mut server,
+            &mut now,
+            &mut c_tx,
+            &mut s_tx,
+            &mut c_ev,
+            &mut s_ev,
+            None,
+            false,
+        );
+
+        // Server must be blocked on QPACK and have NOT delivered RequestHeaders or Data yet.
+        assert!(!s_ev.iter().any(|e| matches!(
+            e,
+            H3EndpointEvent::H3 {
+                event: H3Event::RequestHeaders { .. }
+                    | H3Event::Data { .. }
+                    | H3Event::ConnectionClosed { .. },
+                ..
+            }
+        )));
+
+        // Now deliver the QPACK encoder stream bytes on the client's QPACK encoder uni stream.
+        let qenc_id = client.h3_conn(ch).unwrap().local_qpack_enc.unwrap();
+        client
+            .quic_conn_mut(ch)
+            .unwrap()
+            .send_stream(qenc_id)
+            .write(&qenc_stream_bytes)
+            .unwrap();
+        client.drive_connection(ch, now, 1, &mut c_ev, &mut c_tx);
+        pump_udp(
+            &mut client,
+            &mut server,
+            &mut now,
+            &mut c_tx,
+            &mut s_tx,
+            &mut c_ev,
+            &mut s_ev,
+            None,
+            false,
+        );
+
+        let sid: u64 = raw_bi.into();
+        assert!(s_ev.iter().any(|e| matches!(
+            e,
+            H3EndpointEvent::H3 {
+                event: H3Event::RequestHeaders { stream_id, head },
+                ..
+            } if *stream_id == sid
+                && head.headers.get_str("x-unblock-hdr").map(HeaderValue::as_str) == Some("arrived-late")
+        )));
+        assert!(s_ev.iter().any(|e| matches!(
+            e,
+            H3EndpointEvent::H3 {
+                event: H3Event::Data { stream_id, data },
+                ..
+            } if *stream_id == sid && data.as_slice() == b"buffered-behind-blocked"
+        )));
+        assert!(s_ev.iter().any(|e| matches!(
+            e,
+            H3EndpointEvent::H3 {
+                event: H3Event::Trailers { stream_id, trailers },
+                ..
+            } if *stream_id == sid && trailers.get_str("x-tail").map(HeaderValue::as_str) == Some("ok")
+        )));
+        assert!(s_ev.iter().any(|e| matches!(
+            e,
+            H3EndpointEvent::H3 {
+                event: H3Event::StreamFinished { stream_id },
+                ..
+            } if *stream_id == sid
+        )));
+        assert!(!s_ev.iter().any(|e| matches!(
+            e,
+            H3EndpointEvent::H3 {
+                event: H3Event::ConnectionClosed { .. },
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn stop_sending_stops_only_send_half_and_preserves_early_413_response() {
+        let (mut client, mut server, client_cfg) =
+            make_quic_pair(H3Config::default(), H3Config::default());
+        let mut now = Instant::now();
+        let mut c_tx = Vec::new();
+        let mut s_tx = Vec::new();
+        let mut c_ev = Vec::new();
+        let mut s_ev = Vec::new();
+
+        let ch = client
+            .connect(
+                now,
+                client_cfg,
+                SERVER_ADDR,
+                "localhost",
+                &mut c_ev,
+                &mut c_tx,
+            )
+            .unwrap();
+        pump_udp(
+            &mut client,
+            &mut server,
+            &mut now,
+            &mut c_tx,
+            &mut s_tx,
+            &mut c_ev,
+            &mut s_ev,
+            None,
+            false,
+        );
+        let sh = s_ev
+            .iter()
+            .find_map(|e| match e {
+                H3EndpointEvent::Connected { handle } => Some(*handle),
+                _ => None,
+            })
+            .unwrap();
+        c_ev.clear();
+        s_ev.clear();
+
+        // Client starts streaming upload (end_stream = false).
+        let s0 = client
+            .open_request(
+                ch,
+                now,
+                &make_h3_request(Method::Post, "/upload"),
+                false,
+                &mut c_ev,
+                &mut c_tx,
+            )
+            .unwrap();
+        client
+            .send_data(
+                ch,
+                now,
+                s0,
+                PieceChain::single(Piece::from_static(b"partial-upload")),
+                false,
+                &mut c_ev,
+                &mut c_tx,
+            )
+            .unwrap();
+        pump_udp(
+            &mut client,
+            &mut server,
+            &mut now,
+            &mut c_tx,
+            &mut s_tx,
+            &mut c_ev,
+            &mut s_ev,
+            None,
+            false,
+        );
+
+        // Server rejects upload early: sends STOP_SENDING(H3_NO_ERROR) on recv half PLUS a 413
+        // response + body on send half!
+        let srv_stream_id = {
+            let h3 = server.h3_conn(sh).unwrap();
+            let slot = *h3.stream_map.get(&s0).unwrap();
+            h3.streams.get(slot).unwrap().stream_id
+        };
+        server
+            .quic_conn_mut(sh)
+            .unwrap()
+            .recv_stream(srv_stream_id)
+            .stop(H3ErrorCode::NoError.to_varint())
+            .unwrap();
+        server
+            .send_response(
+                sh,
+                now,
+                s0,
+                &ResponseHead::new(413).with_version(Version::Http3),
+                false,
+                &mut s_ev,
+                &mut s_tx,
+            )
+            .unwrap();
+        server
+            .send_data(
+                sh,
+                now,
+                s0,
+                PieceChain::single(Piece::from_static(b"payload too large")),
+                true,
+                &mut s_ev,
+                &mut s_tx,
+            )
+            .unwrap();
+
+        pump_udp(
+            &mut client,
+            &mut server,
+            &mut now,
+            &mut c_tx,
+            &mut s_tx,
+            &mut c_ev,
+            &mut s_ev,
+            None,
+            false,
+        );
+
+        // Client MUST report SendStopped AND still receive the complete 413 response + body + FIN!
+        assert!(c_ev.iter().any(|e| matches!(
+            e,
+            H3EndpointEvent::H3 {
+                event: H3Event::SendStopped {
+                    stream_id,
+                    raw_code: 0x0100,
+                    ..
+                },
+                ..
+            } if *stream_id == s0
+        )));
+        assert!(c_ev.iter().any(|e| matches!(
+            e,
+            H3EndpointEvent::H3 {
+                event: H3Event::ResponseHeaders { stream_id, head },
+                ..
+            } if *stream_id == s0 && head.status == 413
+        )));
+        assert!(c_ev.iter().any(|e| matches!(
+            e,
+            H3EndpointEvent::H3 {
+                event: H3Event::Data { stream_id, data },
+                ..
+            } if *stream_id == s0 && data.as_slice() == b"payload too large"
+        )));
+        assert!(c_ev.iter().any(|e| matches!(
+            e,
+            H3EndpointEvent::H3 {
+                event: H3Event::StreamFinished { stream_id },
+                ..
+            } if *stream_id == s0
+        )));
+    }
+
+    #[test]
+    fn client_rejects_non_empty_data_on_204_and_304_responses() {
+        for status in [204u16, 304u16] {
+            let (mut client, mut server, client_cfg) =
+                make_quic_pair(H3Config::default(), H3Config::default());
+            let mut now = Instant::now();
+            let mut c_tx = Vec::new();
+            let mut s_tx = Vec::new();
+            let mut c_ev = Vec::new();
+            let mut s_ev = Vec::new();
+
+            let ch = client
+                .connect(
+                    now,
+                    client_cfg,
+                    SERVER_ADDR,
+                    "localhost",
+                    &mut c_ev,
+                    &mut c_tx,
+                )
+                .unwrap();
+            pump_udp(
+                &mut client,
+                &mut server,
+                &mut now,
+                &mut c_tx,
+                &mut s_tx,
+                &mut c_ev,
+                &mut s_ev,
+                None,
+                false,
+            );
+            let sh = s_ev
+                .iter()
+                .find_map(|e| match e {
+                    H3EndpointEvent::Connected { handle } => Some(*handle),
+                    _ => None,
+                })
+                .unwrap();
+            c_ev.clear();
+
+            let s0 = client
+                .open_request(
+                    ch,
+                    now,
+                    &make_h3_request(Method::Get, "/no-body"),
+                    true,
+                    &mut c_ev,
+                    &mut c_tx,
+                )
+                .unwrap();
+            pump_udp(
+                &mut client,
+                &mut server,
+                &mut now,
+                &mut c_tx,
+                &mut s_tx,
+                &mut c_ev,
+                &mut s_ev,
+                None,
+                false,
+            );
+
+            // Server writes raw 204/304 HEADERS + illegal non-empty DATA directly onto the stream.
+            let srv_stream_id = {
+                let h3 = server.h3_conn(sh).unwrap();
+                let slot = *h3.stream_map.get(&s0).unwrap();
+                h3.streams.get(slot).unwrap().stream_id
+            };
+            let mut qenc = QpackEncoder::new(0);
+            let mut enc_out = Vec::new();
+            let rblock = qenc.encode_response(
+                s0,
+                &ResponseHead::new(status).with_version(Version::Http3),
+                &mut enc_out,
+            );
+            let mut fenc = H3FrameEncoder::new();
+            let mut chain = PieceChain::empty();
+            fenc.encode_headers(rblock, &mut chain).unwrap();
+            fenc.encode_data(
+                PieceChain::single(Piece::from_static(b"forbidden-body")),
+                &mut chain,
+            )
+            .unwrap();
+            let wire: Vec<u8> = chain
+                .iter()
+                .flat_map(|p| p.as_slice().iter().copied())
+                .collect();
+            {
+                let q = server.quic_conn_mut(sh).unwrap();
+                q.send_stream(srv_stream_id).write(&wire).unwrap();
+                q.send_stream(srv_stream_id).finish().unwrap();
+            }
+            server.drive_connection(sh, now, 1, &mut s_ev, &mut s_tx);
+            pump_udp(
+                &mut client,
+                &mut server,
+                &mut now,
+                &mut c_tx,
+                &mut s_tx,
+                &mut c_ev,
+                &mut s_ev,
+                None,
+                false,
+            );
+
+            assert!(
+                c_ev.iter().any(|e| matches!(
+                    e,
+                    H3EndpointEvent::H3 {
+                        event: H3Event::StreamReset {
+                            stream_id,
+                            raw_code,
+                            ..
+                        },
+                        ..
+                    } if *stream_id == s0 && *raw_code == H3ErrorCode::MessageError as u64
+                )),
+                "status {status} with non-empty DATA must reset stream with H3_MESSAGE_ERROR"
+            );
+            assert!(
+                !c_ev.iter().any(|e| matches!(
+                    e,
+                    H3EndpointEvent::H3 {
+                        event: H3Event::Data { stream_id, .. },
+                        ..
+                    } if *stream_id == s0
+                )),
+                "forbidden DATA for status {status} must not be delivered"
+            );
+        }
+    }
+
+    #[test]
+    fn open_request_rejected_while_handshaking_when_0rtt_disabled() {
+        let (mut client, _server, client_cfg) =
+            make_quic_pair(H3Config::default(), H3Config::default());
+        let now = Instant::now();
+        let mut c_tx = Vec::new();
+        let mut c_ev = Vec::new();
+
+        let ch = client
+            .connect(
+                now,
+                client_cfg,
+                SERVER_ADDR,
+                "localhost",
+                &mut c_ev,
+                &mut c_tx,
+            )
+            .unwrap();
+        assert!(client.quic_conn_mut(ch).unwrap().is_handshaking());
+        assert_eq!(
+            client.open_request(
+                ch,
+                now,
+                &make_h3_request(Method::Get, "/before-handshake"),
+                true,
+                &mut c_ev,
+                &mut c_tx,
+            ),
+            Err(H3SendError::InvalidStreamState(0))
+        );
     }
 }
