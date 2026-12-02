@@ -1,0 +1,971 @@
+//! Loopback integration tests for `euhedral_net::dns::AsyncDnsResolver` on a real
+//! `ControlPlaneLattice`, `AsyncIo`, and `Completions`.
+//!
+//! All upstream DNS behavior is driven by an in-process loopback UDP + TCP mock nameserver bound
+//! to `127.0.0.1:0` with zero external network access and zero `thread::sleep` synchronization.
+#![cfg(any(target_os = "linux", target_os = "android", windows))]
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test fixtures: the mock DNS server and test thread are not lattice workers; they use sockets and channels"
+)]
+
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use euhedral_core::config::{FragmentConfig, IdlePolicy, LatticeConfig};
+use euhedral_core::control_plane::ControlPlaneLattice;
+use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader};
+use euhedral_core::generics::LatticeSource;
+use euhedral_core::impls::{BaseCloneableObject, DefaultExecutor};
+use euhedral_core::ingest::{IngestSink, QueueIngestSink};
+use euhedral_graph::Completions;
+use euhedral_hardware_utils::affinity;
+use euhedral_io::AsyncIo;
+use euhedral_net::dns::{
+    AsyncDnsResolver, DnsConfigSnapshot, DnsError, DnsResolver, DnsResolverConfig,
+    IpFamilyPreference, RecordType, decode_name,
+};
+use euhedral_net::error::RefuseReason;
+
+const PATIENCE: Duration = Duration::from_secs(20);
+
+fn start_lattice() -> Arc<ControlPlaneLattice> {
+    let allowed = affinity::base_mask();
+    let cpus: Vec<usize> = allowed.iter().take(4).collect();
+    assert!(!cpus.is_empty(), "this process must have at least one CPU");
+    let park = Duration::from_micros(100);
+    let idle = IdlePolicy::fixed(park, IdlePolicy::DEFAULT_CONTENTION_HALF_LIFE)
+        .unwrap()
+        .with_unproductive_park(park);
+    let fragment = FragmentConfig::default().with_idle_policy(idle);
+    let mut config = LatticeConfig::new(Arc::new(BaseCloneableObject::new(
+        fragment,
+        DefaultExecutor::new(),
+    )));
+    config.name = "net-dns-test".into();
+    config.shard_name = "net-dns-test".into();
+    config.allowed_cpus = cpus.into_iter().collect();
+    config.shutdown_timeout = Duration::from_secs(5);
+    config.startup_timeout = Duration::from_secs(10);
+    let lattice = ControlPlaneLattice::new(config).unwrap();
+    lattice.start().unwrap();
+    lattice
+}
+
+struct NotifyFrame {
+    tx: Option<Sender<()>>,
+}
+
+impl Frame for NotifyFrame {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(());
+        }
+        Ok(())
+    }
+}
+
+fn signal_frame() -> (FrameBox, Receiver<()>) {
+    let (tx, rx) = channel();
+    (
+        FrameBox::new(FrameHeader::new(7), NotifyFrame { tx: Some(tx) }),
+        rx,
+    )
+}
+
+struct Fixture {
+    lattice: Arc<ControlPlaneLattice>,
+    io: Arc<AsyncIo>,
+    sink: Arc<QueueIngestSink>,
+    timers: Arc<Completions>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let lattice = start_lattice();
+        let io = AsyncIo::open().unwrap();
+        let sink = Arc::new(QueueIngestSink::new());
+        let timers = Completions::without_lanes();
+        lattice.add_upstream(io.clone()).unwrap();
+        lattice.add_upstream(sink.delegate()).unwrap();
+        lattice.add_upstream(timers.clone()).unwrap();
+        Self {
+            lattice,
+            io,
+            sink,
+            timers,
+        }
+    }
+
+    fn start_resolver(&self, config: DnsResolverConfig) -> AsyncDnsResolver {
+        AsyncDnsResolver::start(&self.lattice, &self.io, &self.sink, &self.timers, config)
+            .expect("start AsyncDnsResolver")
+    }
+
+    fn resolve(
+        &self,
+        resolver: &AsyncDnsResolver,
+        host: &str,
+        port: u16,
+        cancel: &Arc<AtomicBool>,
+        deadline: Option<Instant>,
+    ) -> (
+        euhedral_net::dns::DnsCancelHandle,
+        Receiver<Result<Vec<SocketAddr>, DnsError>>,
+    ) {
+        let (tx, rx) = channel();
+        let handle = resolver
+            .resolve(
+                host,
+                port,
+                cancel,
+                deadline,
+                Box::new(move |outcome| {
+                    let (frame_tx, _) = (tx, ());
+                    FrameBox::new(
+                        FrameHeader::new(13),
+                        DeliverOutcome {
+                            tx: Some(frame_tx),
+                            outcome: Some(outcome),
+                        },
+                    )
+                }),
+            )
+            .unwrap_or_else(|r| panic!("resolve refused unexpectedly: {}", r.reason));
+        (handle, rx)
+    }
+
+    fn finish(self, resolver: AsyncDnsResolver) {
+        let (stop_frame, stopped_rx) = signal_frame();
+        resolver.stop(stop_frame);
+        stopped_rx
+            .recv_timeout(PATIENCE)
+            .expect("DNS resolver stopped within patience");
+        drop(resolver);
+        assert_eq!(
+            self.io.pending(),
+            0,
+            "no AsyncIo operations left pending after resolver stop"
+        );
+        self.io.complete();
+        self.timers.complete();
+        self.sink.complete_gracefully();
+        self.lattice.close();
+    }
+}
+
+struct DeliverOutcome {
+    tx: Option<Sender<Result<Vec<SocketAddr>, DnsError>>>,
+    outcome: Option<Result<Vec<SocketAddr>, DnsError>>,
+}
+
+impl Frame for DeliverOutcome {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
+        if let (Some(tx), Some(outcome)) = (self.tx.take(), self.outcome.take()) {
+            let _ = tx.send(outcome);
+        }
+        Ok(())
+    }
+}
+
+/// Wire helpers for the mock DNS server.
+fn encode_labels(host: &str, out: &mut Vec<u8>) {
+    for label in host.split('.') {
+        out.push(label.len() as u8);
+        out.extend_from_slice(label.as_bytes());
+    }
+    out.push(0);
+}
+
+fn parse_query_packet(pkt: &[u8]) -> Option<(u16, String, u16)> {
+    if pkt.len() < 12 {
+        return None;
+    }
+    let txid = u16::from_be_bytes([pkt[0], pkt[1]]);
+    let (qname, after) = decode_name(pkt, 12).ok()?;
+    if after + 4 > pkt.len() {
+        return None;
+    }
+    let qtype = u16::from_be_bytes([pkt[after], pkt[after + 1]]);
+    Some((txid, qname.to_ascii_lowercase(), qtype))
+}
+
+fn build_dns_reply(
+    txid: u16,
+    qname: &str,
+    qtype: u16,
+    rcode: u8,
+    truncated: bool,
+    cnames: &[(&str, &str, u32)],
+    ips: &[(&str, IpAddr, u32)],
+) -> Vec<u8> {
+    let mut flags: u16 = 0x8180 | u16::from(rcode & 0x0F);
+    if truncated {
+        flags |= 0x0200;
+    }
+    let ancount = (cnames.len() + ips.len()) as u16;
+    let mut out = Vec::new();
+    out.extend_from_slice(&txid.to_be_bytes());
+    out.extend_from_slice(&flags.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
+    out.extend_from_slice(&ancount.to_be_bytes()); // ANCOUNT
+    out.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
+    out.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
+    encode_labels(qname, &mut out);
+    out.extend_from_slice(&qtype.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes()); // QCLASS = IN
+
+    for &(owner, target, ttl) in cnames {
+        let mut rdata = Vec::new();
+        encode_labels(target, &mut rdata);
+        encode_labels(owner, &mut out);
+        out.extend_from_slice(&RecordType::Cname.as_u16().to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&ttl.to_be_bytes());
+        out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        out.extend_from_slice(&rdata);
+    }
+
+    for &(owner, ip, ttl) in ips {
+        encode_labels(owner, &mut out);
+        match ip {
+            IpAddr::V4(v4) => {
+                out.extend_from_slice(&RecordType::A.as_u16().to_be_bytes());
+                out.extend_from_slice(&1u16.to_be_bytes());
+                out.extend_from_slice(&ttl.to_be_bytes());
+                out.extend_from_slice(&4u16.to_be_bytes());
+                out.extend_from_slice(&v4.octets());
+            }
+            IpAddr::V6(v6) => {
+                out.extend_from_slice(&RecordType::Aaaa.as_u16().to_be_bytes());
+                out.extend_from_slice(&1u16.to_be_bytes());
+                out.extend_from_slice(&ttl.to_be_bytes());
+                out.extend_from_slice(&16u16.to_be_bytes());
+                out.extend_from_slice(&v6.octets());
+            }
+        }
+    }
+    out
+}
+
+enum UdpBehavior {
+    Reply(Vec<u8>),
+    SpoofThenReply { spoofed: Vec<u8>, real: Vec<u8> },
+    SilentDrop,
+}
+
+type UdpHandler = Box<dyn Fn(u16, &str, u16) -> UdpBehavior + Send + Sync>;
+type TcpHandler = Box<dyn Fn(u16, &str, u16) -> Vec<u8> + Send + Sync>;
+
+/// In-process loopback UDP + TCP mock DNS server bound to the exact same `127.0.0.1:port`.
+struct MockDnsServer {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    udp_queries: Arc<AtomicUsize>,
+    tcp_queries: Arc<AtomicUsize>,
+    udp_thread: Option<JoinHandle<()>>,
+    tcp_thread: Option<JoinHandle<()>>,
+}
+
+impl MockDnsServer {
+    fn start(udp_handler: UdpHandler, tcp_handler: Option<TcpHandler>) -> Self {
+        let mut bound = None;
+        for _ in 0..64 {
+            let tcp = TcpListener::bind("127.0.0.1:0").expect("bind mock TCP listener");
+            let addr = tcp.local_addr().unwrap();
+            if let Ok(udp) = UdpSocket::bind(addr) {
+                bound = Some((addr, udp, tcp));
+                break;
+            }
+        }
+        let (addr, udp, tcp) = bound.expect("bind matching loopback UDP+TCP port");
+        udp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let udp_queries = Arc::new(AtomicUsize::new(0));
+        let tcp_queries = Arc::new(AtomicUsize::new(0));
+
+        let udp_stop = stop.clone();
+        let udp_count = udp_queries.clone();
+        let spoof_sock = UdpSocket::bind("127.0.0.1:0").expect("bind spoof UDP socket");
+        let udp_thread = thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while !udp_stop.load(Ordering::Acquire) {
+                let Ok((n, peer)) = udp.recv_from(&mut buf) else {
+                    continue;
+                };
+                if udp_stop.load(Ordering::Acquire) || n == 0 {
+                    break;
+                }
+                let Some((txid, qname, qtype)) = parse_query_packet(&buf[..n]) else {
+                    continue;
+                };
+                udp_count.fetch_add(1, Ordering::AcqRel);
+                match udp_handler(txid, &qname, qtype) {
+                    UdpBehavior::Reply(pkt) => {
+                        let _ = udp.send_to(&pkt, peer);
+                    }
+                    UdpBehavior::SpoofThenReply { spoofed, real } => {
+                        // Send poisoned packet from an unrelated ephemeral port FIRST, then
+                        // the real server's reply from `udp` (`addr`).
+                        let _ = spoof_sock.send_to(&spoofed, peer);
+                        let _ = udp.send_to(&real, peer);
+                    }
+                    UdpBehavior::SilentDrop => {}
+                }
+            }
+        });
+
+        let tcp_thread = if let Some(handler) = tcp_handler {
+            let tcp_stop = stop.clone();
+            let tcp_count = tcp_queries.clone();
+            Some(thread::spawn(move || {
+                while !tcp_stop.load(Ordering::Acquire) {
+                    let Ok((mut stream, _)) = tcp.accept() else {
+                        break;
+                    };
+                    if tcp_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut len_buf = [0u8; 2];
+                    if stream.read_exact(&mut len_buf).is_err() {
+                        continue;
+                    }
+                    let msg_len = usize::from(u16::from_be_bytes(len_buf));
+                    let mut query_buf = vec![0u8; msg_len];
+                    if stream.read_exact(&mut query_buf).is_err() {
+                        continue;
+                    }
+                    let Some((txid, qname, qtype)) = parse_query_packet(&query_buf) else {
+                        continue;
+                    };
+                    tcp_count.fetch_add(1, Ordering::AcqRel);
+                    let reply = handler(txid, &qname, qtype);
+                    let reply_len = u16::try_from(reply.len()).expect("reply fits u16");
+                    let mut framed = Vec::with_capacity(2 + reply.len());
+                    framed.extend_from_slice(&reply_len.to_be_bytes());
+                    framed.extend_from_slice(&reply);
+                    // Deliver in two writes to exercise incremental TCP reassembly.
+                    let split = framed.len().min(5);
+                    let _ = stream.write_all(&framed[..split]);
+                    let _ = stream.write_all(&framed[split..]);
+                }
+            }))
+        } else {
+            drop(tcp);
+            None
+        };
+
+        Self {
+            addr,
+            stop,
+            udp_queries,
+            tcp_queries,
+            udp_thread: Some(udp_thread),
+            tcp_thread,
+        }
+    }
+
+    fn udp_count(&self) -> usize {
+        self.udp_queries.load(Ordering::Acquire)
+    }
+
+    fn tcp_count(&self) -> usize {
+        self.tcp_queries.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for MockDnsServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let wake_bind = if self.addr.is_ipv4() {
+            "127.0.0.1:0"
+        } else {
+            "[::1]:0"
+        };
+        if let Ok(wake_udp) = UdpSocket::bind(wake_bind) {
+            let _ = wake_udp.send_to(b"!", self.addr);
+        }
+        if self.tcp_thread.is_some() {
+            let _ = TcpStream::connect(self.addr);
+        }
+        if let Some(h) = self.udp_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.tcp_thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[test]
+fn resolves_ip_literals_and_static_hosts_without_network_io() {
+    let mock = MockDnsServer::start(Box::new(|_, _, _| UdpBehavior::SilentDrop), None);
+    let fixture = Fixture::new();
+
+    let mut config = DnsResolverConfig {
+        servers: vec![mock.addr],
+        family_preference: IpFamilyPreference::DualStackPreferV6,
+        ..DnsResolverConfig::default()
+    };
+    config.static_hosts.insert(
+        "MyHost.LOCAL.".to_owned(),
+        vec![
+            IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ],
+    );
+    let resolver = fixture.start_resolver(config);
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    // IPv4 literal.
+    let (_, rx) = fixture.resolve(&resolver, "127.0.0.1", 8080, &cancel, None);
+    assert_eq!(
+        rx.recv_timeout(PATIENCE).unwrap().unwrap(),
+        vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080)]
+    );
+
+    // Plain IPv6 literal.
+    let (_, rx) = fixture.resolve(&resolver, "::1", 443, &cancel, None);
+    assert_eq!(
+        rx.recv_timeout(PATIENCE).unwrap().unwrap(),
+        vec![SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443)]
+    );
+
+    // Bracketed IPv6 literal.
+    let (_, rx) = fixture.resolve(&resolver, "[2001:db8::9]", 8443, &cancel, None);
+    assert_eq!(
+        rx.recv_timeout(PATIENCE).unwrap().unwrap(),
+        vec![SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 9)),
+            8443
+        )]
+    );
+
+    // Static host: DualStackPreferV6 orders IPv6 ahead of IPv4, case-insensitive.
+    let (_, rx) = fixture.resolve(&resolver, "myhost.local", 9000, &cancel, None);
+    assert_eq!(
+        rx.recv_timeout(PATIENCE).unwrap().unwrap(),
+        vec![
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 9000),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)), 9000),
+        ]
+    );
+
+    // Zero network packets sent to mock server.
+    assert_eq!(mock.udp_count(), 0);
+    fixture.finish(resolver);
+}
+
+#[test]
+fn resolves_a_and_aaaa_and_serves_second_query_from_ttl_cache() {
+    let v4 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+    let v6 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 10));
+    let mock = MockDnsServer::start(
+        Box::new(move |txid, qname, qtype| {
+            let ips = match RecordType::from_u16(qtype) {
+                Some(RecordType::A) => vec![(qname, v4, 120)],
+                Some(RecordType::Aaaa) => vec![(qname, v6, 120)],
+                _ => vec![],
+            };
+            UdpBehavior::Reply(build_dns_reply(txid, qname, qtype, 0, false, &[], &ips))
+        }),
+        None,
+    );
+
+    let fixture = Fixture::new();
+    let config = DnsResolverConfig {
+        servers: vec![mock.addr],
+        family_preference: IpFamilyPreference::DualStackPreferV6,
+        cache_capacity: 64,
+        ..DnsResolverConfig::default()
+    };
+    let resolver = fixture.start_resolver(config);
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    // First lookup sends A + AAAA queries (2 UDP packets).
+    let (_, rx1) = fixture.resolve(&resolver, "dual.example.test", 443, &cancel, None);
+    let addrs1 = rx1.recv_timeout(PATIENCE).unwrap().unwrap();
+    assert_eq!(
+        addrs1,
+        vec![SocketAddr::new(v6, 443), SocketAddr::new(v4, 443)]
+    );
+    assert_eq!(mock.udp_count(), 2);
+
+    // Second lookup hits TTL cache and sends 0 additional UDP packets!
+    let (_, rx2) = fixture.resolve(&resolver, "DUAL.example.test.", 8443, &cancel, None);
+    let addrs2 = rx2.recv_timeout(PATIENCE).unwrap().unwrap();
+    assert_eq!(
+        addrs2,
+        vec![SocketAddr::new(v6, 8443), SocketAddr::new(v4, 8443)]
+    );
+    assert_eq!(mock.udp_count(), 2);
+
+    fixture.finish(resolver);
+}
+
+#[test]
+fn discards_spoofed_peer_datagram_and_accepts_real_server_reply() {
+    let poisoned_ip = IpAddr::V4(Ipv4Addr::new(6, 6, 6, 6));
+    let real_ip = IpAddr::V4(Ipv4Addr::new(10, 20, 30, 40));
+    let mock = MockDnsServer::start(
+        Box::new(move |txid, qname, qtype| {
+            // Matching txid + matching question from an attacker's unrelated UDP port!
+            let spoofed = build_dns_reply(
+                txid,
+                qname,
+                qtype,
+                0,
+                false,
+                &[],
+                &[(qname, poisoned_ip, 300)],
+            );
+            let real = build_dns_reply(txid, qname, qtype, 0, false, &[], &[(qname, real_ip, 300)]);
+            UdpBehavior::SpoofThenReply { spoofed, real }
+        }),
+        None,
+    );
+
+    let fixture = Fixture::new();
+    let config = DnsResolverConfig {
+        servers: vec![mock.addr],
+        family_preference: IpFamilyPreference::V4Only,
+        ..DnsResolverConfig::default()
+    };
+    let resolver = fixture.start_resolver(config);
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    let (_, rx) = fixture.resolve(&resolver, "spoof.test", 80, &cancel, None);
+    let addrs = rx.recv_timeout(PATIENCE).unwrap().unwrap();
+    assert_eq!(addrs, vec![SocketAddr::new(real_ip, 80)]);
+
+    fixture.finish(resolver);
+}
+
+#[test]
+fn falls_back_to_tcp_when_udp_response_sets_tc_bit() {
+    let real_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 55));
+    let mock = MockDnsServer::start(
+        Box::new(move |txid, qname, qtype| {
+            // Truncated UDP response with TC = 1.
+            UdpBehavior::Reply(build_dns_reply(txid, qname, qtype, 0, true, &[], &[]))
+        }),
+        Some(Box::new(move |txid, qname, qtype| {
+            // Full TCP response with CNAME chain -> A record.
+            build_dns_reply(
+                txid,
+                qname,
+                qtype,
+                0,
+                false,
+                &[(qname, "target.tcp.test", 60)],
+                &[("target.tcp.test", real_ip, 120)],
+            )
+        })),
+    );
+
+    let fixture = Fixture::new();
+    let config = DnsResolverConfig {
+        servers: vec![mock.addr],
+        family_preference: IpFamilyPreference::V4Only,
+        ..DnsResolverConfig::default()
+    };
+    let resolver = fixture.start_resolver(config);
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    let (_, rx) = fixture.resolve(&resolver, "large.tcp.test", 443, &cancel, None);
+    let addrs = rx.recv_timeout(PATIENCE).unwrap().unwrap();
+    assert_eq!(addrs, vec![SocketAddr::new(real_ip, 443)]);
+    assert_eq!(mock.udp_count(), 1);
+    assert_eq!(mock.tcp_count(), 1);
+
+    fixture.finish(resolver);
+}
+
+#[test]
+fn returns_nxdomain_without_retrying_fallback_server() {
+    let primary = MockDnsServer::start(
+        Box::new(|txid, qname, qtype| {
+            // RCODE 3 = NXDOMAIN.
+            UdpBehavior::Reply(build_dns_reply(txid, qname, qtype, 3, false, &[], &[]))
+        }),
+        None,
+    );
+    let fallback = MockDnsServer::start(
+        Box::new(|txid, qname, qtype| {
+            UdpBehavior::Reply(build_dns_reply(
+                txid,
+                qname,
+                qtype,
+                0,
+                false,
+                &[],
+                &[(qname, IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 60)],
+            ))
+        }),
+        None,
+    );
+
+    let fixture = Fixture::new();
+    let config = DnsResolverConfig {
+        servers: vec![primary.addr, fallback.addr],
+        family_preference: IpFamilyPreference::V4Only,
+        max_attempts_per_server: 3,
+        ..DnsResolverConfig::default()
+    };
+    let resolver = fixture.start_resolver(config);
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    let (_, rx) = fixture.resolve(&resolver, "does-not-exist.test", 80, &cancel, None);
+    let err = rx.recv_timeout(PATIENCE).unwrap().unwrap_err();
+    assert!(
+        matches!(err, DnsError::NxDomain),
+        "expected NxDomain, got {err:?}"
+    );
+    assert_eq!(primary.udp_count(), 1);
+    assert_eq!(fallback.udp_count(), 0);
+
+    fixture.finish(resolver);
+}
+
+#[test]
+fn cancels_in_flight_query_immediately_against_silent_drop_server() {
+    let (seen_tx, seen_rx) = channel::<()>();
+    let seen_tx = Mutex::new(Some(seen_tx));
+    let silent = MockDnsServer::start(
+        Box::new(move |_, _, _| {
+            if let Some(tx) = seen_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            UdpBehavior::SilentDrop
+        }),
+        None,
+    );
+
+    let fixture = Fixture::new();
+    // Deliberately very long timeout (60s) so only immediate cancel can complete promptly.
+    let config = DnsResolverConfig {
+        servers: vec![silent.addr],
+        family_preference: IpFamilyPreference::DualStackPreferV6,
+        query_timeout: Duration::from_secs(60),
+        max_attempts_per_server: 3,
+        ..DnsResolverConfig::default()
+    };
+    let resolver = fixture.start_resolver(config);
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    let (handle, outcome_rx) = fixture.resolve(&resolver, "silent.drop.test", 443, &cancel, None);
+
+    // Wait deterministically until the mock server has received a UDP datagram (proving the
+    // lookup is genuinely in flight on AsyncIo).
+    seen_rx
+        .recv_timeout(PATIENCE)
+        .expect("mock server received in-flight DNS UDP query");
+
+    handle.cancel();
+    assert!(handle.is_canceled());
+    assert!(cancel.load(Ordering::Acquire));
+
+    let err = outcome_rx
+        .recv_timeout(PATIENCE)
+        .expect("canceled query delivered promptly")
+        .unwrap_err();
+    assert!(
+        matches!(err, DnsError::Canceled),
+        "expected Canceled, got {err:?}"
+    );
+
+    fixture.finish(resolver);
+}
+
+#[test]
+fn retries_across_attempts_and_falls_back_to_second_server() {
+    let failing = MockDnsServer::start(
+        Box::new(|txid, qname, qtype| {
+            // RCODE 2 = SERVFAIL.
+            UdpBehavior::Reply(build_dns_reply(txid, qname, qtype, 2, false, &[], &[]))
+        }),
+        None,
+    );
+    let healthy_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+    let healthy = MockDnsServer::start(
+        Box::new(move |txid, qname, qtype| {
+            UdpBehavior::Reply(build_dns_reply(
+                txid,
+                qname,
+                qtype,
+                0,
+                false,
+                &[],
+                &[(qname, healthy_ip, 60)],
+            ))
+        }),
+        None,
+    );
+
+    let fixture = Fixture::new();
+    let config = DnsResolverConfig {
+        servers: vec![failing.addr, healthy.addr],
+        family_preference: IpFamilyPreference::V4Only,
+        max_attempts_per_server: 2,
+        ..DnsResolverConfig::default()
+    };
+    let resolver = fixture.start_resolver(config);
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    let (_, rx) = fixture.resolve(&resolver, "fallback.test", 8080, &cancel, None);
+    let addrs = rx.recv_timeout(PATIENCE).unwrap().unwrap();
+    assert_eq!(addrs, vec![SocketAddr::new(healthy_ip, 8080)]);
+    assert_eq!(failing.udp_count(), 2);
+    assert_eq!(healthy.udp_count(), 1);
+
+    fixture.finish(resolver);
+}
+
+#[test]
+fn live_reload_config_switches_static_hosts_and_upstream_server() {
+    let ip_a = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+    let ip_b = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+    let server_a = MockDnsServer::start(
+        Box::new(move |txid, qname, qtype| {
+            UdpBehavior::Reply(build_dns_reply(
+                txid,
+                qname,
+                qtype,
+                0,
+                false,
+                &[],
+                &[(qname, ip_a, 300)],
+            ))
+        }),
+        None,
+    );
+    let server_b = MockDnsServer::start(
+        Box::new(move |txid, qname, qtype| {
+            UdpBehavior::Reply(build_dns_reply(
+                txid,
+                qname,
+                qtype,
+                0,
+                false,
+                &[],
+                &[(qname, ip_b, 300)],
+            ))
+        }),
+        None,
+    );
+
+    let fixture = Fixture::new();
+    let mut cfg1 = DnsResolverConfig {
+        servers: vec![server_a.addr],
+        family_preference: IpFamilyPreference::V4Only,
+        ..DnsResolverConfig::default()
+    };
+    cfg1.static_hosts.insert(
+        "static.reload.test".to_owned(),
+        vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))],
+    );
+    let resolver = fixture.start_resolver(cfg1);
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    let (_, rx) = fixture.resolve(&resolver, "static.reload.test", 80, &cancel, None);
+    assert_eq!(
+        rx.recv_timeout(PATIENCE).unwrap().unwrap(),
+        vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 80)]
+    );
+
+    let (_, rx) = fixture.resolve(&resolver, "upstream.reload.test", 80, &cancel, None);
+    assert_eq!(
+        rx.recv_timeout(PATIENCE).unwrap().unwrap(),
+        vec![SocketAddr::new(ip_a, 80)]
+    );
+    assert_eq!(server_a.udp_count(), 1);
+    assert_eq!(server_b.udp_count(), 0);
+
+    // Live reload via non-refusable ControlInbox: switch static host and upstream server, and
+    // clear cache so subsequent query hits server_b.
+    let mut cfg2 = DnsResolverConfig {
+        servers: vec![server_b.addr],
+        family_preference: IpFamilyPreference::V4Only,
+        clear_cache_on_reload: true,
+        ..DnsResolverConfig::default()
+    };
+    cfg2.static_hosts.insert(
+        "static.reload.test".to_owned(),
+        vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))],
+    );
+    let snapshot = DnsConfigSnapshot::new(cfg2).expect("valid reload snapshot");
+    resolver.reload_config(snapshot);
+
+    let (_, rx) = fixture.resolve(&resolver, "static.reload.test", 80, &cancel, None);
+    assert_eq!(
+        rx.recv_timeout(PATIENCE).unwrap().unwrap(),
+        vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 80)]
+    );
+
+    let (_, rx) = fixture.resolve(&resolver, "upstream.reload.test", 80, &cancel, None);
+    assert_eq!(
+        rx.recv_timeout(PATIENCE).unwrap().unwrap(),
+        vec![SocketAddr::new(ip_b, 80)]
+    );
+    assert_eq!(server_b.udp_count(), 1);
+
+    fixture.finish(resolver);
+}
+
+#[test]
+fn refuses_new_queries_after_stop_returning_continuation_untouched_and_reports_no_servers() {
+    let fixture = Fixture::new();
+    let config = DnsResolverConfig::default(); // empty servers
+    let resolver = fixture.start_resolver(config);
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    // Uncached hostname with empty server list returns NoServers.
+    let (_, rx) = fixture.resolve(&resolver, "uncached.test", 443, &cancel, None);
+    let err = rx.recv_timeout(PATIENCE).unwrap().unwrap_err();
+    assert!(
+        matches!(err, DnsError::NoServers),
+        "expected NoServers, got {err:?}"
+    );
+
+    // Stop resolver and verify refusal contract returns continuation untouched.
+    let (stop_frame, stopped_rx) = signal_frame();
+    resolver.stop(stop_frame);
+    stopped_rx.recv_timeout(PATIENCE).expect("resolver stopped");
+    assert!(resolver.is_stopped());
+
+    let invoked = Arc::new(AtomicBool::new(false));
+    let invoked_clone = invoked.clone();
+    let refused = resolver
+        .resolve(
+            "after-stop.test",
+            443,
+            &cancel,
+            None,
+            Box::new(move |_| {
+                invoked_clone.store(true, Ordering::Release);
+                FrameBox::new(FrameHeader::new(1), NotifyFrame { tx: None })
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(refused.reason, RefuseReason::Closed);
+    assert!(
+        !invoked.load(Ordering::Acquire),
+        "refused continuation must never be invoked"
+    );
+    drop(refused.into_payload());
+
+    fixture.finish(resolver);
+}
+
+#[test]
+fn cancels_in_flight_tcp_fallback_immediately() {
+    let (tcp_seen_tx, tcp_seen_rx) = channel::<()>();
+    let (release_tx, release_rx) = channel::<()>();
+    let tcp_seen_tx = Mutex::new(Some(tcp_seen_tx));
+    let release_rx = Mutex::new(release_rx);
+
+    let mock = MockDnsServer::start(
+        Box::new(|txid, qname, qtype| {
+            // Force TCP fallback via TC = 1.
+            UdpBehavior::Reply(build_dns_reply(txid, qname, qtype, 0, true, &[], &[]))
+        }),
+        Some(Box::new(move |txid, qname, qtype| {
+            if let Some(tx) = tcp_seen_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            // Hold the TCP connection open until the test signals teardown.
+            let _ = release_rx.lock().unwrap().recv_timeout(PATIENCE);
+            build_dns_reply(txid, qname, qtype, 0, false, &[], &[])
+        })),
+    );
+
+    let fixture = Fixture::new();
+    let config = DnsResolverConfig {
+        servers: vec![mock.addr],
+        family_preference: IpFamilyPreference::V4Only,
+        query_timeout: Duration::from_secs(60),
+        ..DnsResolverConfig::default()
+    };
+    let resolver = fixture.start_resolver(config);
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    let (handle, outcome_rx) = fixture.resolve(&resolver, "tcp-cancel.test", 443, &cancel, None);
+
+    tcp_seen_rx
+        .recv_timeout(PATIENCE)
+        .expect("mock TCP server received fallback DNS query");
+
+    handle.cancel();
+    let err = outcome_rx
+        .recv_timeout(PATIENCE)
+        .expect("canceled TCP fallback delivered promptly")
+        .unwrap_err();
+    assert!(
+        matches!(err, DnsError::Canceled),
+        "expected Canceled, got {err:?}"
+    );
+
+    let _ = release_tx.send(());
+    fixture.finish(resolver);
+}
+
+#[test]
+fn resolves_over_ipv6_loopback_upstream_when_available() {
+    let Ok(udp) = UdpSocket::bind("[::1]:0") else {
+        // Container/host without IPv6 loopback.
+        return;
+    };
+    let server_addr = udp.local_addr().unwrap();
+    udp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let server_stop = stop.clone();
+    let expected_v6 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x77));
+    let server_thread = thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while !server_stop.load(Ordering::Acquire) {
+            let Ok((n, peer)) = udp.recv_from(&mut buf) else {
+                continue;
+            };
+            if server_stop.load(Ordering::Acquire) || n == 0 {
+                break;
+            }
+            if let Some((txid, qname, qtype)) = parse_query_packet(&buf[..n]) {
+                let ips = if qtype == RecordType::Aaaa.as_u16() {
+                    vec![(qname.as_str(), expected_v6, 60)]
+                } else {
+                    vec![]
+                };
+                let reply = build_dns_reply(txid, &qname, qtype, 0, false, &[], &ips);
+                let _ = udp.send_to(&reply, peer);
+            }
+        }
+    });
+
+    let fixture = Fixture::new();
+    let config = DnsResolverConfig {
+        servers: vec![server_addr],
+        family_preference: IpFamilyPreference::V6Only,
+        ..DnsResolverConfig::default()
+    };
+    let resolver = fixture.start_resolver(config);
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    let (_, rx) = fixture.resolve(&resolver, "ipv6-upstream.test", 443, &cancel, None);
+    let addrs = rx.recv_timeout(PATIENCE).unwrap().unwrap();
+    assert_eq!(addrs, vec![SocketAddr::new(expected_v6, 443)]);
+
+    stop.store(true, Ordering::Release);
+    if let Ok(wake) = UdpSocket::bind("[::1]:0") {
+        let _ = wake.send_to(b"!", server_addr);
+    }
+    let _ = server_thread.join();
+    fixture.finish(resolver);
+}

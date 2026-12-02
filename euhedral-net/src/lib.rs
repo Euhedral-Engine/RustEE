@@ -9,6 +9,7 @@
 pub mod client;
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 mod connection;
+pub mod dns;
 pub mod error;
 pub mod frame;
 pub mod message;
