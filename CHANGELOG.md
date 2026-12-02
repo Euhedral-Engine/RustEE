@@ -20,7 +20,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 - `build` -- Bazel, Cargo, toolchain, or dependency build change
 - `ci` -- CI workflows, Miri/Loom shards, or runner checks
 - `tests` -- test-only additions, determinism fixes, or test harnesses
-- `docs` -- documentation, glossary, README, or changelog organization
+- `docs` -- documentation, wiki, README, or changelog organization
 
 **Upgrade Impact:**
 - `Breaking` -- callers may fail to compile or must update call sites, types, or trait bounds

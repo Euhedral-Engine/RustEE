@@ -5,7 +5,7 @@ Java `euhedral-data-structures`, padded the same way: where Java pads with dead 
 `#[repr(align(128))]` wrapper ([`CachePadded`](src/atomics/padding.rs)) pads the same groups of
 fields in the same order.
 
-**Terms.** The [top-level glossary](../GLOSSARY.md) covers the terms a user meets; this crate's [`GLOSSARY.md`](GLOSSARY.md) covers its implementation-level terms.
+**Documentation.** See [`../wiki/using/INDEX.md`](../wiki/using/INDEX.md#primitive-selection-matrix) for selecting primitives in application code and [`../wiki/internals/crates/euhedral-data-structures/INDEX.md`](../wiki/internals/crates/euhedral-data-structures/INDEX.md) for this crate's implementation internals.
 
 **Where it sits.** Depends on `euhedral-hashing` (for 32-bit key mixing in `U32SlotMap`), plus
 `loom` under `--cfg loom`. It holds the padded atomics, the chunked queues in the four

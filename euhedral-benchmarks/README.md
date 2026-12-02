@@ -1,6 +1,6 @@
 # euhedral-benchmarks
 
-End-to-end benchmarks of the control plane. Nothing depends on this crate. Its terms are in [`GLOSSARY.md`](GLOSSARY.md); the layers it measures are in the [top-level glossary](../GLOSSARY.md).
+End-to-end benchmarks of the control plane. Nothing depends on this crate. See [`../wiki/optimizing/observability-and-builds.md`](../wiki/optimizing/observability-and-builds.md) for running and interpreting benchmarks, [`../wiki/internals/crates/euhedral-benchmarks.md`](../wiki/internals/crates/euhedral-benchmarks.md) for harness internals, and [`../wiki/INDEX.md`](../wiki/INDEX.md#workspace-crate-layers) for the layers it measures.
 
 ## High-contention throughput
 

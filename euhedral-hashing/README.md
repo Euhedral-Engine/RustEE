@@ -5,7 +5,7 @@ vector fingerprints and 32-bit integer hash tables. The 64-bit hashers are a por
 Java `AbstractHasher`, `ByteHasher`, `StringHasher` and `HasherApi`, and give the same hashes as
 the Java code for the same input.
 
-**Terms.** The [top-level glossary](../GLOSSARY.md) covers the terms a user meets; this crate's [`GLOSSARY.md`](GLOSSARY.md) covers its implementation-level terms.
+**Documentation.** See [`../wiki/using/execution-model.md`](../wiki/using/execution-model.md#deterministic-routing-keys-euhedral-hashing) for routing-key usage and [`../wiki/internals/crates/euhedral-hashing.md`](../wiki/internals/crates/euhedral-hashing.md) for this crate's implementation internals.
 
 **Where it sits.** No dependencies. It hashes bytes, strings and float slices, and mixes and combines hashes
 (`mix`, `mix_with_zero_check`, `combine`, `mix32`, `mix32_with_zero_check`), which is what a caller needs to

@@ -2,9 +2,7 @@
 
 No-wait dataflow on the RustEE lattice: completions, in-order release, joins,
 device lanes and per-item stage graphs. Its dataflow has no waits by design (a stage graph's tagged locks, below,
-are the exception) and nothing in it owns a thread. See
-the [top-level glossary](../GLOSSARY.md) for the terms a user meets and [`GLOSSARY.md`](GLOSSARY.md) for this
-crate's implementation-level terms.
+are the exception) and nothing in it owns a thread. See [`../wiki/using/dataflow/INDEX.md`](../wiki/using/dataflow/INDEX.md) for application usage and contracts, and [`../wiki/internals/crates/euhedral-graph/INDEX.md`](../wiki/internals/crates/euhedral-graph/INDEX.md) for this crate's implementation internals.
 
 Asynchronous I/O (`AsyncIo`) is in [`euhedral-io`](../euhedral-io/README.md).
 
@@ -486,7 +484,7 @@ Windows.
 The tests are unit tests in each module (the stage graph's drives its sources by hand), the fake
 device's, and `tests/credit_graph.rs`: one lattice of 4 workers, with a per-item
 stage graph, a `Sequencer`, a two-end count as the pool lease, credit-bounded admission, a jump to a new generation and a
-pause, and a timing executor that reports every frame callback over 200 µs that the OS did not preempt,
+pause, and a timing executor that reports every frame callback over 200 us that the OS did not preempt,
 and fails the test on one only when `EUHEDRAL_TEST_TIMING` is set (run with `-- --nocapture` to
 see the report). It takes a few seconds and runs on the CPUs in `EUHEDRAL_TEST_CPUS` (default
 `0,1,2,3`); as with `euhedral-core`'s tests that need particular hardware, it passes without

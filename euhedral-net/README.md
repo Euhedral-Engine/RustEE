@@ -10,8 +10,7 @@ wire protocol engines (HTTP/1.1 with bidirectional chunked transfer coding, HTTP
 HTTP/3 + QPACK over `quinn-proto`), TLS 1.2/1.3 with race-free Linux kTLS (`SOL_TLS`) cutover,
 cancellable non-blocking RFC 1035/EDNS0 DNS (`AsyncDnsResolver`), a multi-protocol lattice server
 (`EuhedralHttpServer`), and a streaming, pooling, redirecting, policy-hooked client
-(`EuhedralHttpClient<P>`). See the [top-level glossary](../GLOSSARY.md) for workspace terms and
-[`GLOSSARY.md`](GLOSSARY.md) for this crate's implementation terms.
+(`EuhedralHttpClient<P>`). See [`../wiki/using/io-and-networking/INDEX.md`](../wiki/using/io-and-networking/INDEX.md) for application usage and contracts, and [`../wiki/internals/crates/euhedral-net/INDEX.md`](../wiki/internals/crates/euhedral-net/INDEX.md) for this crate's implementation internals.
 
 | Item | What it is |
 |---|---|

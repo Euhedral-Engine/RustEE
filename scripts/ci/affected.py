@@ -95,7 +95,14 @@ BUILD_FILES = ("BUILD.bazel", "BUILD")
 CI_WORKFLOWS = [".github/workflows/ci.yml", ".gitea/workflows/ci.yml"]
 SHARDS_FILE = "scripts/ci/miri-shards.json"
 TOOLCHAIN_FILE = "scripts/ci/miri-toolchain"
-CI_NO_CRATES = [".github/workflows/cache-warm.yml", ".github/actionlint.yaml", "scripts/ci/*.py", SHARDS_FILE, TOOLCHAIN_FILE]
+CI_NO_CRATES = [
+    ".github/workflows/cache-warm.yml",
+    ".gitea/workflows/wiki-sync.yml",
+    ".github/actionlint.yaml",
+    "scripts/ci/*.py",
+    SHARDS_FILE,
+    TOOLCHAIN_FILE,
+]
 
 # The vendored euhedral_build module and the script that compares it with the published one: the Bazel job runs that
 # comparison, so a change to either runs the workspace jobs in full, even for a file the lists above would skip.
