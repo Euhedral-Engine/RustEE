@@ -3,12 +3,18 @@
 //! The messages, the parsers and the writer do no I/O: see the module notes of [`parse`] for what is refused and
 //! why. The server and the client (`server`, `client`, on Linux, Android and Windows) run on `AsyncIo` and a lattice.
 
+#![forbid(unsafe_code)]
+
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 pub mod client;
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 mod connection;
+pub mod error;
+pub mod frame;
 pub mod message;
 pub mod parse;
+pub mod piece;
+pub mod proto;
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 pub mod server;
 #[cfg(any(target_os = "linux", target_os = "android", windows))]

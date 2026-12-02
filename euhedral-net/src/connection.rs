@@ -837,7 +837,9 @@ impl Conn {
         let mode = match (keep, version) {
             (false, _) => ConnectionMode::Close,
             (true, Version::Http10) => ConnectionMode::KeepAlive,
-            (true, Version::Http11) => ConnectionMode::Unspecified,
+            (true, Version::Http11 | Version::Http2 | Version::Http3) => {
+                ConnectionMode::Unspecified
+            }
         };
         let mut out = Vec::new();
         let mut status = response.status;
@@ -986,7 +988,7 @@ impl Conn {
         };
         let framing = match (is_head, version) {
             (true, _) => Framing::None,
-            (false, Version::Http11) => Framing::Chunked,
+            (false, Version::Http11 | Version::Http2 | Version::Http3) => Framing::Chunked,
             (false, Version::Http10) => Framing::Close,
         };
         // A body that ends with the connection leaves nothing to keep.
@@ -998,7 +1000,9 @@ impl Conn {
         let mode = match (keep, version) {
             (false, _) => ConnectionMode::Close,
             (true, Version::Http10) => ConnectionMode::KeepAlive,
-            (true, Version::Http11) => ConnectionMode::Unspecified,
+            (true, Version::Http11 | Version::Http2 | Version::Http3) => {
+                ConnectionMode::Unspecified
+            }
         };
         let status = head.status;
         let first = take(&mut head.body);
