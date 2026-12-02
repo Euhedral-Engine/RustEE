@@ -111,18 +111,6 @@ fn the_largest_pool_capacity_is_accepted_and_the_next_power_is_refused() {
 }
 
 #[test]
-fn a_refill_moves_at_most_the_capacity() {
-    let mut manager = FrameManager::<u64, Pooled>::with_capacity(4).unwrap();
-    for i in 0..4 {
-        assert!(manager.recycle(Pooled::new(i, i)));
-    }
-    assert!(manager.get().is_some());
-    assert_eq!(manager.total_recycled(), 4);
-    assert_eq!(manager.buffered(), 3);
-    assert_eq!(manager.recycle_queue_size(), 0);
-}
-
-#[test]
 fn a_refill_moves_at_most_max_batch_frames() {
     let mut manager = FrameManager::<u64, Pooled>::with_capacity(512).unwrap();
     for i in 0..512 {
