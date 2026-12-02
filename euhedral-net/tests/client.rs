@@ -1936,18 +1936,22 @@ fn client_resolves_hostname_via_owned_async_dns_resolver_and_shuts_down_cleanly(
 
 struct TestDownstreamReceiver {
     tx: mpsc::Sender<FrameBox>,
+    done_tx: mpsc::Sender<()>,
     completed: AtomicUsize,
 }
 
 impl TestDownstreamReceiver {
-    fn pair() -> (Arc<Self>, mpsc::Receiver<FrameBox>) {
+    fn pair() -> (Arc<Self>, mpsc::Receiver<FrameBox>, mpsc::Receiver<()>) {
         let (tx, rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
         (
             Arc::new(Self {
                 tx,
+                done_tx,
                 completed: AtomicUsize::new(0),
             }),
             rx,
+            done_rx,
         )
     }
 }
@@ -1963,6 +1967,7 @@ impl LatticeReceiver for TestDownstreamReceiver {
 
     fn on_complete(&self) {
         self.completed.fetch_add(1, Ordering::AcqRel);
+        let _ = self.done_tx.send(());
     }
 
     fn on_error(&self, _error: Failure) {}
@@ -2016,7 +2021,7 @@ fn client_response_source_delivers_all_events_via_lattice_downstream_after_compl
         "source must not mark downstream complete while queued response frames remain"
     );
 
-    let (receiver, frame_rx) = TestDownstreamReceiver::pair();
+    let (receiver, frame_rx, done_rx) = TestDownstreamReceiver::pair();
     source.clone().add_downstream(receiver.clone());
     assert_eq!(receiver.completed.load(Ordering::Acquire), 0);
 
@@ -2046,6 +2051,7 @@ fn client_response_source_delivers_all_events_via_lattice_downstream_after_compl
             ClientResponseEvent::InterimHead(_) => {}
         }
     }
+    recv_patience(&done_rx, "downstream on_complete after drain");
     assert!(got_head);
     assert_eq!(body, b"DRAIN-AFTER-FINISH");
     assert!(source.is_complete());
@@ -2111,7 +2117,7 @@ fn client_response_source_small_queue_capacity_backpressures_without_dropping_fr
         .expect("bidi_stream_source accepted");
     stream.complete().unwrap();
 
-    let (receiver, frame_rx) = TestDownstreamReceiver::pair();
+    let (receiver, frame_rx, done_rx) = TestDownstreamReceiver::pair();
     source.clone().add_downstream(receiver.clone());
 
     let mut got_head = false;
@@ -2138,6 +2144,7 @@ fn client_response_source_small_queue_capacity_backpressures_without_dropping_fr
             ClientResponseEvent::InterimHead(_) => {}
         }
     }
+    recv_patience(&done_rx, "small-cap downstream on_complete");
     assert!(got_head);
     assert_eq!(body, expected_body);
     assert!(source.is_complete());

@@ -693,11 +693,12 @@ impl ClientResponseSource {
         self.inner.enqueue(frame)
     }
 
-    /// Marks the response producer finished so queued frames drain cleanly under downstream demand
-    /// before signaling `on_complete`.
+    /// Enqueues the final response frame and marks the producer finished in one step so downstream
+    /// completes once this frame drains.
+    #[cfg(any(target_os = "linux", target_os = "android", windows))]
     #[inline]
-    pub(crate) fn finish(&self) {
-        self.inner.finish();
+    pub(crate) fn enqueue_final(&self, frame: FrameBox) -> Result<(), FrameBox> {
+        self.inner.enqueue_final(frame)
     }
 }
 

@@ -1426,6 +1426,24 @@ impl StreamSourceHandle {
         Ok(())
     }
 
+    /// Offers the final [`FrameBox`] into the bounded queue and marks the producer side finished
+    /// before delivering (`SE-1`).
+    ///
+    /// Returns `Err(frame)` untouched without marking the source finished when the bounded queue
+    /// is full or the source is already finished or complete.
+    #[inline]
+    pub fn enqueue_final(&self, frame: FrameBox) -> Result<(), FrameBox> {
+        if self.closed.load(Ordering::Acquire) || self.downstream.is_complete() {
+            return Err(frame);
+        }
+        self.producer.offer(frame)?;
+        self.queued.fetch_add(1, Ordering::AcqRel);
+        self.closed.store(true, Ordering::Release);
+        fence(Ordering::SeqCst);
+        let _ = self.deliver_ready();
+        Ok(())
+    }
+
     /// Returns the currently banked frame demand requested by downstream.
     #[inline]
     pub fn banked_demand(&self) -> u64 {
@@ -1537,6 +1555,14 @@ impl LatticeSource for StreamSourceHandle {
             self.downstream.complete();
         }
         local.release_seq_cst();
+        // Dekker re-check pairing with `finish()` / `enqueue_final()` and `request()`: if a
+        // producer marked `closed` or downstream banked demand while `pull()` held `local`, drive
+        // `deliver_ready()` now so completion or buffered frames never strand.
+        if !self.downstream.is_complete()
+            && (self.closed.load(Ordering::SeqCst) || self.demand.load(Ordering::SeqCst) > 0)
+        {
+            let _ = self.deliver_ready();
+        }
         if pulled > 0
             && !self.downstream.is_complete()
             && let Some(wake) = &self.wake
@@ -2872,5 +2898,52 @@ mod tests {
         assert!(rx_consumer.poll().is_none());
         assert!(source.is_complete());
         assert_eq!(receiver.completed.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn stream_source_handle_enqueue_final_handles_full_queue_and_drains_cleanly() {
+        let source = StreamSourceHandle::new(
+            StreamToken::new(8, 3),
+            NonZeroUsize::new(1).unwrap(),
+            None,
+            None,
+        );
+        source
+            .enqueue(BenchmarkFrame::new(301, None).into_box())
+            .expect("slot 1");
+        // Full queue: enqueue_final returns frame untouched and leaves source unfinished.
+        let refused = source
+            .enqueue_final(BenchmarkFrame::new(302, None).into_box())
+            .expect_err("queue full");
+        assert_eq!(refused.header().id_hash(), 302);
+        assert!(!source.is_finished());
+        assert!(!source.is_complete());
+
+        // Pull frees the slot; enqueue_final now succeeds and marks finished.
+        let mut pulled = Vec::new();
+        assert_eq!(
+            source.pull(
+                &mut |f| pulled.push(f.header().id_hash()),
+                &mut |_| false,
+                1
+            ),
+            1
+        );
+        assert_eq!(pulled, vec![301]);
+        source.enqueue_final(refused).expect("final slot");
+        assert!(source.is_finished());
+        assert!(!source.is_complete());
+
+        // Final pull drains 302 and transitions is_complete() to true.
+        assert_eq!(
+            source.pull(
+                &mut |f| pulled.push(f.header().id_hash()),
+                &mut |_| false,
+                1
+            ),
+            1
+        );
+        assert_eq!(pulled, vec![301, 302]);
+        assert!(source.is_complete());
     }
 }

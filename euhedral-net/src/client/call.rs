@@ -419,17 +419,15 @@ impl<R: ClientResponseHandler> SourceHandlerDelivery<R> {
         }
         let _ = self.flush_pending();
         if self.pending.is_empty() {
-            match self.source.enqueue(frame) {
-                Ok(()) => {
-                    if is_terminal {
-                        self.source.finish();
-                    }
-                }
-                Err(returned) => {
-                    if !self.source.is_complete() {
-                        self.pending.push_back((returned, is_terminal));
-                    }
-                }
+            let res = if is_terminal {
+                self.source.enqueue_final(frame)
+            } else {
+                self.source.enqueue(frame)
+            };
+            if let Err(returned) = res
+                && !self.source.is_complete()
+            {
+                self.pending.push_back((returned, is_terminal));
             }
         } else {
             self.pending.push_back((frame, is_terminal));
@@ -459,20 +457,18 @@ impl<R: ClientResponseHandler> ResponseDelivery for SourceHandlerDelivery<R> {
             return true;
         }
         while let Some((frame, is_terminal)) = self.pending.pop_front() {
-            match self.source.enqueue(frame) {
-                Ok(()) => {
-                    if is_terminal {
-                        self.source.finish();
-                    }
+            let res = if is_terminal {
+                self.source.enqueue_final(frame)
+            } else {
+                self.source.enqueue(frame)
+            };
+            if let Err(returned) = res {
+                if !self.source.is_complete() {
+                    self.pending.push_front((returned, is_terminal));
+                } else {
+                    self.pending.clear();
                 }
-                Err(returned) => {
-                    if !self.source.is_complete() {
-                        self.pending.push_front((returned, is_terminal));
-                    } else {
-                        self.pending.clear();
-                    }
-                    break;
-                }
+                break;
             }
         }
         self.pending.is_empty()
@@ -503,17 +499,15 @@ impl RawSourceDelivery {
         }
         let _ = self.flush_pending();
         if self.pending.is_empty() {
-            match self.source.enqueue(frame) {
-                Ok(()) => {
-                    if is_terminal {
-                        self.source.finish();
-                    }
-                }
-                Err(returned) => {
-                    if !self.source.is_complete() {
-                        self.pending.push_back((returned, is_terminal));
-                    }
-                }
+            let res = if is_terminal {
+                self.source.enqueue_final(frame)
+            } else {
+                self.source.enqueue(frame)
+            };
+            if let Err(returned) = res
+                && !self.source.is_complete()
+            {
+                self.pending.push_back((returned, is_terminal));
             }
         } else {
             self.pending.push_back((frame, is_terminal));
@@ -540,20 +534,18 @@ impl ResponseDelivery for RawSourceDelivery {
             return true;
         }
         while let Some((frame, is_terminal)) = self.pending.pop_front() {
-            match self.source.enqueue(frame) {
-                Ok(()) => {
-                    if is_terminal {
-                        self.source.finish();
-                    }
+            let res = if is_terminal {
+                self.source.enqueue_final(frame)
+            } else {
+                self.source.enqueue(frame)
+            };
+            if let Err(returned) = res {
+                if !self.source.is_complete() {
+                    self.pending.push_front((returned, is_terminal));
+                } else {
+                    self.pending.clear();
                 }
-                Err(returned) => {
-                    if !self.source.is_complete() {
-                        self.pending.push_front((returned, is_terminal));
-                    } else {
-                        self.pending.clear();
-                    }
-                    break;
-                }
+                break;
             }
         }
         self.pending.is_empty()
@@ -1463,6 +1455,7 @@ struct ClientState<P: RetryPolicy> {
 struct ClientActor<P: RetryPolicy> {
     stopped: AtomicBool,
     stop_completed: AtomicBool,
+    stop_drained: AtomicBool,
     handles_dropped: AtomicBool,
     notify_sink: Arc<QueueIngestSink>,
     stop_waiters_prod: Producer<FrameBox, Multi, PointerSlot<FrameBox>>,
@@ -1495,8 +1488,7 @@ impl<P: RetryPolicy> ClientActor<P> {
 
     #[inline]
     fn maybe_close_notify_sink(&self) {
-        if self.stop_completed.load(Ordering::SeqCst) && self.handles_dropped.load(Ordering::SeqCst)
-        {
+        if self.stop_drained.load(Ordering::SeqCst) && self.handles_dropped.load(Ordering::SeqCst) {
             self.notify_sink.complete_gracefully();
         }
     }
@@ -7163,6 +7155,7 @@ impl<P: RetryPolicy> ClientActor<P> {
         state.completed = true;
         self.stop_completed.store(true, Ordering::SeqCst);
         self.drain_stop_waiters();
+        self.stop_drained.store(true, Ordering::SeqCst);
         self.station.complete();
         self.maybe_close_notify_sink();
     }
@@ -7450,6 +7443,7 @@ impl<P: RetryPolicy> EuhedralHttpClient<P> {
             ClientActor {
                 stopped: AtomicBool::new(false),
                 stop_completed: AtomicBool::new(false),
+                stop_drained: AtomicBool::new(false),
                 handles_dropped: AtomicBool::new(false),
                 notify_sink: Arc::clone(&notify_sink),
                 stop_waiters_prod,
