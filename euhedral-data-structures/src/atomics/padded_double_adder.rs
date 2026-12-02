@@ -16,10 +16,14 @@ impl PaddedDoubleAdder {
         Self::with_length(cpus)
     }
 
+    /// Creates a striped `f64` counter with `length` slots, bounds checks on, and 64-byte slot
+    /// spacing.
     pub fn with_length(length: usize) -> Self {
         Self::with_options(length, true, false)
     }
 
+    /// Creates a striped `f64` counter with `length` slots (`bounds_check`: logical vs. physical
+    /// indexing; `pad128`: 128-byte vs. 64-byte slot stride).
     pub fn with_options(length: usize, bounds_check: bool, pad128: bool) -> Self {
         Self {
             array: PaddedAtomicDoubleArray::with_options(length, bounds_check, pad128),
@@ -32,26 +36,31 @@ impl PaddedDoubleAdder {
         self.add(1.0);
     }
 
+    /// Adds `1.0` (`Release` CAS loop) to slot `idx`.
     #[inline]
     pub fn increment_at(&self, idx: usize) {
         self.add_at(idx, 1.0);
     }
 
+    /// Subtracts `1.0` (`Release` CAS loop) from a randomly chosen slot.
     #[inline]
     pub fn decrement(&self) {
         self.add(-1.0);
     }
 
+    /// Subtracts `1.0` (`Release` CAS loop) from slot `idx`.
     #[inline]
     pub fn decrement_at(&self, idx: usize) {
         self.add_at(idx, -1.0);
     }
 
+    /// Adds `value` (`Release` CAS loop) to a uniformly chosen slot.
     #[inline]
     pub fn add(&self, value: f64) {
         self.random_slot().get_and_add_release(value);
     }
 
+    /// Adds `value` (`Release` CAS loop) to slot `idx`.
     #[inline]
     pub fn add_at(&self, idx: usize, value: f64) {
         self.array.get_and_add_release(idx, value);
@@ -94,6 +103,7 @@ impl PaddedDoubleAdder {
             .fold(0.0, |sum, value| sum + value)
     }
 
+    /// Stores `0.0` (`Release`) into every logical slot.
     pub fn reset(&self) {
         self.array.fill_release(0.0);
     }

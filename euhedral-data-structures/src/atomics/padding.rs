@@ -7,6 +7,7 @@ use std::ops::{Deref, DerefMut};
 pub struct CachePadded<T>(pub T);
 
 impl<T> CachePadded<T> {
+    /// Wraps `value` in a 128-byte aligned cache-line pad.
     #[inline]
     pub const fn new(value: T) -> Self {
         Self(value)

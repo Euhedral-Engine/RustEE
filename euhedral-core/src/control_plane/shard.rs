@@ -64,8 +64,9 @@ struct State {
 ///
 /// Frames arrive through the edge the shard is [started](Self::start) with, and a core distributor
 /// (a [`LatticeVertex`]) routes them to the edge of one core, below which that core's clone sits.
-/// Frames route by hash, except that a frame with a [`CacheLocal`](RoutingPolicy::CacheLocal)
-/// policy goes to its origin's core while that core is active.
+/// Frames route by hash, except that a frame with a
+/// [`CacheLocal`](crate::flow_control::RoutingPolicy::CacheLocal) policy goes to its origin's core
+/// while that core is active.
 ///
 /// When the socket's topology changes, the shard stops ingest, spawns clones for new cores, drains
 /// every existing clone, closes those whose cores are gone or that fail to drain in time (replacing

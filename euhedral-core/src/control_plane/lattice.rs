@@ -269,7 +269,8 @@ impl Drop for ResetGuard<'_> {
 /// keeps the shards in line with the host's effective topology.
 ///
 /// A global distributor (a [`LatticeVertex`]) routes each frame to the shard of one active socket:
-/// a frame with a [`SocketLocal`](RoutingPolicy::SocketLocal) or tighter policy goes to its
+/// a frame with a [`SocketLocal`](crate::flow_control::RoutingPolicy::SocketLocal) or tighter
+/// policy goes to its
 /// origin's socket while that socket is active, the rest by routing hash. A socket is active while
 /// it has an effective CPU; frames never route to one that has none.
 ///

@@ -19,10 +19,13 @@ impl PaddedLongAdder {
         Self::with_length(cpus)
     }
 
+    /// Creates a striped counter with `length` slots, bounds checks on, and 64-byte slot spacing.
     pub fn with_length(length: usize) -> Self {
         Self::with_options(length, true, false)
     }
 
+    /// Creates a striped counter with `length` slots (`bounds_check`: logical vs. physical
+    /// indexing; `pad128`: 128-byte vs. 64-byte slot stride).
     pub fn with_options(length: usize, bounds_check: bool, pad128: bool) -> Self {
         Self {
             array: PaddedAtomicLongArray::with_options(length, bounds_check, pad128),
@@ -35,26 +38,31 @@ impl PaddedLongAdder {
         self.add(1);
     }
 
+    /// Wrapping `Release` increment of slot `idx` by `1`.
     #[inline]
     pub fn increment_at(&self, idx: usize) {
         self.add_at(idx, 1);
     }
 
+    /// Wrapping `Release` decrement of a randomly chosen slot by `1`.
     #[inline]
     pub fn decrement(&self) {
         self.add(-1);
     }
 
+    /// Wrapping `Release` decrement of slot `idx` by `1`.
     #[inline]
     pub fn decrement_at(&self, idx: usize) {
         self.add_at(idx, -1);
     }
 
+    /// Wrapping `Release` add of `value` to a uniformly chosen slot.
     #[inline]
     pub fn add(&self, value: i64) {
         self.random_slot().fetch_add(value, Ordering::Release);
     }
 
+    /// Wrapping `Release` add of `value` to slot `idx`.
     #[inline]
     pub fn add_at(&self, idx: usize, value: i64) {
         self.array.get_and_add_release(idx, value);
@@ -86,12 +94,15 @@ impl PaddedLongAdder {
         self.slots().fold(0, i64::wrapping_add)
     }
 
+    /// Atomically swaps `0` (`SeqCst`) into each logical slot and returns their wrapping sum (not a
+    /// point-in-time snapshot across concurrent writers).
     pub fn sum_and_reset(&self) -> i64 {
         self.array.slots.logical_slots().fold(0, |sum, slot| {
             sum.wrapping_add(slot.swap(0, Ordering::SeqCst))
         })
     }
 
+    /// Stores `0` (`Release`) into every logical slot.
     pub fn reset(&self) {
         self.array.fill_release(0);
     }

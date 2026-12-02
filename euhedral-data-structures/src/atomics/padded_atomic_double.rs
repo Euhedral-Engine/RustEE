@@ -7,6 +7,7 @@ use std::ops::Deref;
 pub struct PaddedAtomicDouble(CachePadded<AtomicDouble>);
 
 impl PaddedAtomicDouble {
+    /// Creates a 128-byte cache-padded [`AtomicDouble`] initialized to `value`.
     pub fn new(value: f64) -> Self {
         Self(CachePadded::new(AtomicDouble::new(value)))
     }

@@ -734,7 +734,7 @@ impl UpstreamRegistry {
 
     /// Runs `f` with the calling thread's view of the cells. A thread that is not yet a reader becomes a light one
     /// first (its first read takes the lock once to register; every later read is lock-free), and promotes to a full
-    /// reader after [`PROMOTE_THRESHOLD`] consecutive reads so sustained external pushers incur zero per-read atomic
+    /// reader after `PROMOTE_THRESHOLD` consecutive reads so sustained external pushers incur zero per-read atomic
     /// RMWs.
     #[inline]
     pub fn with_view<R>(self: &Arc<Self>, f: impl FnOnce(&View<'_>) -> R) -> R {

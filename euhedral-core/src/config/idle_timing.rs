@@ -124,6 +124,8 @@ pub struct IdleTimingFunction {
 }
 
 impl IdleTimingFunction {
+    /// Validates `model` bounds, normalization scales, and finite log-time reach, returning an
+    /// [`IdleTimingFunction`] or [`Err(InvalidTimingModel)`](InvalidTimingModel).
     pub fn new(model: TimingModel) -> Result<Self, InvalidTimingModel> {
         if model.normalization_version.trim().is_empty() {
             return Err(InvalidTimingModel::UnnamedVersion);
@@ -215,6 +217,7 @@ impl IdleTimingFunction {
         .expect("the built-in model is valid")
     }
 
+    /// Returns the validated [`TimingModel`] backing this function.
     pub fn model(&self) -> &TimingModel {
         &self.model
     }

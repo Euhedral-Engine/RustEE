@@ -118,6 +118,8 @@ impl AffinityController {
         Ok(controller)
     }
 
+    /// Returns the effective [`AffinityCapability`] (`Exact`, `LocalityHint`, or `Unsupported`) of
+    /// this controller.
     pub fn capability(&self) -> AffinityCapability {
         self.capability
     }
@@ -128,10 +130,12 @@ impl AffinityController {
         &self.base_mask
     }
 
+    /// Returns the set of logical CPU IDs that affinity requests on this controller may target.
     pub fn supported(&self) -> &CpuSet {
         &self.supported
     }
 
+    /// Returns the exclusive upper bound on logical CPU IDs (`highest_id + 1`, holes included).
     pub fn span(&self) -> usize {
         self.span
     }
@@ -157,11 +161,14 @@ impl AffinityController {
         }
     }
 
+    /// Binds the calling thread to `cpus` (capturing a lease on first request); returns `false` if
+    /// `cpus` is empty, contains unsupported IDs, or the provider refuses.
     pub fn set_affinity_set(&self, cpus: &CpuSet) -> bool {
         !cpus.is_empty() && cpus.span() <= MAX_BITS && self.set_affinity_mask(cpus.words())
     }
 
-    /// `false` when the list is empty or names an unsupported CPU.
+    /// Binds the calling thread to `cpus`; returns `false` when the slice is empty, exceeds
+    /// [`MAX_BITS`], or names an unsupported CPU.
     pub fn set_affinity_cpus(&self, cpus: &[usize]) -> bool {
         if cpus.is_empty()
             || cpus.len() > MAX_BITS
@@ -172,6 +179,8 @@ impl AffinityController {
         self.set_affinity_set(&cpus.iter().copied().collect())
     }
 
+    /// Pins the calling thread to a single logical `cpu` (capturing a lease on first request);
+    /// returns `false` if `cpu` is unsupported or the provider refuses.
     pub fn set_affinity(&self, cpu: usize) -> bool {
         self.is_supported(cpu) && self.set_affinity_set(&CpuSet::range(cpu, cpu + 1))
     }

@@ -178,8 +178,9 @@ impl Drop for KtlsCipherInfo {
 
 /// Owned socket typestate proving bidirectional `SOL_TLS` (`TLS_TX` + `TLS_RX`) is installed.
 ///
-/// `KtlsSock` deliberately does not expose a [`RawSock`] to plain [`AsyncIo::recv_with`] or
-/// [`AsyncIo::recv_frame_with`], structurally enforcing
+/// `KtlsSock` deliberately does not expose a [`RawSock`] to plain
+/// [`AsyncIo::recv_with`](crate::AsyncIo::recv_with) or
+/// [`AsyncIo::recv_frame_with`](crate::AsyncIo::recv_frame_with), structurally enforcing
 /// [`AsyncIo::recv_tls_with`](crate::AsyncIo::recv_tls_with) /
 /// [`AsyncIo::recv_tls_frame_with`](crate::AsyncIo::recv_tls_frame_with) so post-handshake TLS
 /// control records are always demuxed.

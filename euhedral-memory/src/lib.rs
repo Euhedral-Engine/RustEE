@@ -19,10 +19,10 @@
 //!   every stream's enqueue wait for the running kernels.
 //! - [`host`]: probing effective physical host memory limits and availability ([`HostMemory`],
 //!   [`probe_host_memory`]) via `euhedral-hardware-utils`.
-//! - `fake` (feature `fake`): [`fake::FakePinnedHost`], a deterministic pinned-host [`Backend`] backed by real
+//! - `fake` (feature `fake`): `fake::FakePinnedHost`, a deterministic pinned-host [`Backend`] backed by real
 //!   host memory with `PinnedHost` size-class rounding, live/held/peak accounting, capacity limits, failure
 //!   injection, and address/size checks on free.
-//! - `io` (feature `io`): [`HostSlotLease`] and [`HostAllocation`], host-backed wrappers over [`SlotLease`] and
+//! - `io` (feature `io`): `HostSlotLease` and `HostAllocation`, host-backed wrappers over [`SlotLease`] and
 //!   [`Allocation`] that implement `euhedral_io::IoMemory` for direct `AsyncIo::read_into` reads without an extra copy.
 //! - `cuda` (feature `cuda`): the CUDA driver backends: device memory (`cuMemAlloc`), the stream-ordered pool
 //!   (`cuMemAllocAsync`), VMM allocations exportable as POSIX file descriptors (`cuMemCreate`, imported by Vulkan as

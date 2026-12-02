@@ -4,10 +4,13 @@
 
 use crate::primitives::{BASE_SEED, P1, P2, P5, merge, mix, round, tail1, tail2, tail3};
 
+/// Hashes `data` with [`BASE_SEED`], reading words in little-endian order.
 pub fn get_hash(data: &[u8]) -> u64 {
     get_hash_with_seed(data, BASE_SEED)
 }
 
+/// Hashes `data` with `seed` using 64-bit xxHash (`XXH64`), reading words little-endian (`seed == 0`
+/// yields standard `XXH64`).
 pub fn get_hash_with_seed(data: &[u8], seed: u64) -> u64 {
     let len = data.len();
     let mut h64;

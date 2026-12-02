@@ -10,6 +10,7 @@ pub struct AtomicDouble {
 }
 
 impl AtomicDouble {
+    /// Creates an [`AtomicDouble`] initialized to the raw IEEE-754 bits of `value`.
     pub fn new(value: f64) -> Self {
         Self {
             bits: AtomicU64::new(value.to_bits()),
@@ -18,26 +19,31 @@ impl AtomicDouble {
 
     // ----- Get -----
 
+    /// Loads the current value with `SeqCst` ordering (Java volatile read).
     #[inline]
     pub fn get(&self) -> f64 {
         f64::from_bits(self.bits.load(Ordering::SeqCst))
     }
 
+    /// Loads the current value with `Acquire` ordering.
     #[inline]
     pub fn get_acquire(&self) -> f64 {
         f64::from_bits(self.bits.load(Ordering::Acquire))
     }
 
+    /// Loads the current value with `Relaxed` ordering (Java opaque read).
     #[inline]
     pub fn get_opaque(&self) -> f64 {
         f64::from_bits(self.bits.load(Ordering::Relaxed))
     }
 
+    /// Stores `val` with `Relaxed` ordering (Java opaque write).
     #[inline]
     pub fn set_opaque(&self, val: f64) {
         self.bits.store(val.to_bits(), Ordering::Relaxed);
     }
 
+    /// Loads the current value with `Relaxed` ordering (standing in for Java plain read on `&self`).
     #[inline]
     pub fn get_plain(&self) -> f64 {
         f64::from_bits(self.bits.load(Ordering::Relaxed))
@@ -45,26 +51,31 @@ impl AtomicDouble {
 
     // ----- Set -----
 
+    /// Stores `val` with `Relaxed` ordering (standing in for Java plain write on `&self`).
     #[inline]
     pub fn set_plain(&self, val: f64) {
         self.bits.store(val.to_bits(), Ordering::Relaxed);
     }
 
+    /// Atomically swaps in `val` with `SeqCst` ordering and returns the previous value.
     #[inline]
     pub fn get_and_set(&self, val: f64) -> f64 {
         f64::from_bits(self.bits.swap(val.to_bits(), Ordering::SeqCst))
     }
 
+    /// Stores `val` with `SeqCst` ordering (Java volatile write).
     #[inline]
     pub fn set(&self, val: f64) {
         self.bits.store(val.to_bits(), Ordering::SeqCst);
     }
 
+    /// Stores `val` with `Release` ordering (Java `lazySet` alias for [`set_release`](Self::set_release)).
     #[inline]
     pub fn lazy_set(&self, val: f64) {
         self.set_release(val);
     }
 
+    /// Stores `val` with `Release` ordering.
     #[inline]
     pub fn set_release(&self, val: f64) {
         self.bits.store(val.to_bits(), Ordering::Release);
@@ -72,26 +83,31 @@ impl AtomicDouble {
 
     // ----- RMW -----
 
+    /// Atomically adds `1.0` (`SeqCst` CAS loop) and returns the previous value.
     #[inline]
     pub fn get_and_increment(&self) -> f64 {
         self.get_and_add(1.0)
     }
 
+    /// Atomically subtracts `1.0` (`SeqCst` CAS loop) and returns the previous value.
     #[inline]
     pub fn get_and_decrement(&self) -> f64 {
         self.get_and_add(-1.0)
     }
 
+    /// Atomically adds `1.0` (`SeqCst` CAS loop) and returns the updated value.
     #[inline]
     pub fn increment_and_get(&self) -> f64 {
         self.add_and_get(1.0)
     }
 
+    /// Atomically subtracts `1.0` (`SeqCst` CAS loop) and returns the updated value.
     #[inline]
     pub fn decrement_and_get(&self) -> f64 {
         self.add_and_get(-1.0)
     }
 
+    /// Atomically adds `val` (`SeqCst` CAS loop) and returns the previous value.
     #[inline]
     pub fn get_and_add(&self, val: f64) -> f64 {
         self.add_with(val, Ordering::SeqCst)
@@ -118,6 +134,7 @@ impl AtomicDouble {
         }
     }
 
+    /// Atomically adds `val` (`SeqCst` CAS loop) and returns `prev + val`.
     #[inline]
     pub fn add_and_get(&self, val: f64) -> f64 {
         self.get_and_add(val) + val
@@ -125,6 +142,7 @@ impl AtomicDouble {
 
     // ----- CAS -----
 
+    /// Atomically updates the value with `update` (`SeqCst` CAS loop) and returns the previous value.
     #[inline]
     pub fn get_and_update(&self, mut update: impl FnMut(f64) -> f64) -> f64 {
         loop {
@@ -135,6 +153,7 @@ impl AtomicDouble {
         }
     }
 
+    /// Atomically updates the value with `update` (`SeqCst` CAS loop) and returns the new value.
     #[inline]
     pub fn update_and_get(&self, mut update: impl FnMut(f64) -> f64) -> f64 {
         loop {
@@ -146,6 +165,8 @@ impl AtomicDouble {
         }
     }
 
+    /// Atomically combines the current value with `val` via `accumulator` (`SeqCst` CAS loop) and
+    /// returns the previous value.
     #[inline]
     pub fn get_and_accumulate(
         &self,
@@ -160,6 +181,8 @@ impl AtomicDouble {
         }
     }
 
+    /// Atomically combines the current value with `val` via `accumulator` (`SeqCst` CAS loop) and
+    /// returns the updated value.
     #[inline]
     pub fn accumulate_and_get(
         &self,
@@ -175,6 +198,8 @@ impl AtomicDouble {
         }
     }
 
+    /// Bitwise `SeqCst` compare-and-exchange: stores `next` iff current bits equal `curr.to_bits()`
+    /// (`NaN` matches identical `NaN` bits; `0.0` does not match `-0.0`).
     #[inline]
     pub fn compare_and_set(&self, curr: f64, next: f64) -> bool {
         self.bits
@@ -187,6 +212,7 @@ impl AtomicDouble {
             .is_ok()
     }
 
+    /// Weak bitwise `SeqCst` compare-and-exchange that may fail spuriously inside retry loops.
     #[inline]
     pub fn weak_compare_and_set(&self, curr: f64, next: f64) -> bool {
         self.bits

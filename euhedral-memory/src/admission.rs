@@ -54,6 +54,8 @@ pub struct Tiers {
 }
 
 impl PlanItem {
+    /// Builds a required item (`Priority(u16::MAX)`) needing `bytes` at `location`; if it cannot
+    /// fit (even after spilling), [`Planner::admit`] refuses the plan rather than dropping it.
     pub fn required(consumer: impl Into<String>, location: LocationId, bytes: u64) -> Self {
         PlanItem {
             consumer: consumer.into(),
@@ -65,6 +67,8 @@ impl PlanItem {
         }
     }
 
+    /// Builds an optional item at `priority` needing `bytes` at `location`; dropped lowest-priority
+    /// first if the plan still overflows after spilling all eligible items.
     pub fn optional(
         consumer: impl Into<String>,
         priority: Priority,
@@ -108,6 +112,8 @@ impl PlanItem {
         }
     }
 
+    /// Attaches a fallback `spill` placement (`(LocationId, bytes)` pairs) used before any optional
+    /// item is dropped when preferred placements exceed capacity.
     pub fn spills_to(mut self, spill: Vec<(LocationId, u64)>) -> Self {
         self.spill = Some(spill);
         self
@@ -145,6 +151,7 @@ pub struct Admission {
 }
 
 impl Admission {
+    /// Yields the indices of request items whose placement is [`Placed::Dropped`].
     pub fn dropped(&self) -> impl Iterator<Item = usize> + '_ {
         self.placed
             .iter()

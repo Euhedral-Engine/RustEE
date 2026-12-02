@@ -31,6 +31,7 @@ impl Default for FragmentConfig {
 }
 
 impl FragmentConfig {
+    /// Default maximum batch size per worker cycle (`4096` frames, selecting greedy mode).
     pub const DEFAULT_MAX_BATCH_SIZE: NonZeroU64 = NonZeroU64::new(4096).unwrap();
 
     /// The config of each fragment's core-local cache.
@@ -38,6 +39,7 @@ impl FragmentConfig {
         &self.cache_config
     }
 
+    /// Returns this config with `cache_config` for each fragment's core-local cache.
     pub fn with_cache_config(self, cache_config: CacheConfig) -> Self {
         Self {
             cache_config,
@@ -64,6 +66,8 @@ impl FragmentConfig {
         self.max_batch_size
     }
 
+    /// Returns this config with `max_batch_size` (`<= 2` selects poll mode; `> 2` selects greedy
+    /// mode).
     pub fn with_max_batch_size(self, max_batch_size: NonZeroU64) -> Self {
         Self {
             max_batch_size,
@@ -77,6 +81,8 @@ impl FragmentConfig {
         self.smt_enabled
     }
 
+    /// Returns this config with second-sibling SMT workers enabled or disabled on hyperthreaded
+    /// cores.
     pub fn with_smt_enabled(self, smt_enabled: bool) -> Self {
         Self {
             smt_enabled,
@@ -89,6 +95,7 @@ impl FragmentConfig {
         &self.idle_policy
     }
 
+    /// Returns this config with `idle_policy` governing worker idle and unproductive parks.
     pub fn with_idle_policy(self, idle_policy: IdlePolicy) -> Self {
         Self {
             idle_policy,

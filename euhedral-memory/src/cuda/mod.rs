@@ -3,7 +3,7 @@
 //!
 //! - [`Driver`]: the entry points this crate uses, and [`Device`]: a device's primary context, made current around
 //!   each call.
-//! - Backends ([`backends`]): [`DeviceMemory`] (`cuMemAlloc`), [`StreamPool`] (`cuMemAllocAsync` from the device's
+//! - Backends (`backends`): [`DeviceMemory`] (`cuMemAlloc`), [`StreamPool`] (`cuMemAllocAsync` from the device's
 //!   default pool, kept by a release threshold), [`Vmm`] (`cuMemCreate` + `cuMemMap`, exportable as a
 //!   [`ShareableHandle`]: a POSIX fd that Vulkan imports with `VK_KHR_external_memory_fd`, or a Win32 handle for
 //!   `VK_KHR_external_memory_win32`) and [`PinnedHost`] (`cuMemHostAlloc`, released buffers kept by

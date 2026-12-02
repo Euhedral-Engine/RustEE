@@ -940,7 +940,7 @@ impl Sightings {
 ///
 /// The owned [`GraphCache`] is one lane's: its graphs are replayed with `&mut`, by the lane's owner. A stage on a shared
 /// [`Lane`] runs on whichever worker the lattice gives it, and a key can be running on several at once, so the graphs
-/// are *instances*, pooled by key ([`InstancePool`](crate::instances)):
+/// are *instances*, pooled by key in `InstancePool`:
 ///
 /// - **First sighting of a key**: the body runs directly (as Java's `StageGraph` runs a quantum stage by stage the first
 ///   time it sees its capture key). **Second sighting**: it is recorded (the recording runs the work for real). A

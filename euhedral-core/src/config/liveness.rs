@@ -17,6 +17,7 @@ pub struct CloneLivenessRegistry {
 }
 
 impl CloneLivenessRegistry {
+    /// Creates a registry with one publication slot for each CPU in `effective_cpus`.
     pub fn new(effective_cpus: &CpuSet) -> Self {
         let mut slots: Vec<Option<WorkerSlot>> = (0..effective_cpus.span()).map(|_| None).collect();
         for cpu in effective_cpus.iter() {
@@ -84,6 +85,7 @@ impl WorkerSlot {
         self.lock().clone()
     }
 
+    /// Returns `true` (`Acquire` load) while a worker thread is published as running in this slot.
     pub fn running(&self) -> bool {
         self.running.load(Ordering::Acquire)
     }

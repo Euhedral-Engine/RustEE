@@ -1,3 +1,9 @@
+//! Cache-line padded `i64` and `f64` atomics, arrays, and striped adders.
+//!
+//! Access-mode suffixes match Java `VarHandle` orderings: unsuffixed `get`/`set` and default RMW/CAS
+//! methods use [`Ordering::SeqCst`](std::sync::atomic::Ordering::SeqCst), `*_acquire` and
+//! `*_release` (`lazy_set`) use `Acquire`/`Release`, and `*_opaque`/`*_plain` use `Relaxed`.
+
 mod atomic_double;
 mod padded_atomic_double;
 mod padded_atomic_double_array;

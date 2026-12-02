@@ -27,9 +27,13 @@ pub struct LatticeConfig {
 }
 
 impl LatticeConfig {
+    /// Default lattice name (`"EuhedralLattice"`).
     pub const DEFAULT_NAME: &str = "EuhedralLattice";
+    /// Default per-socket shard name prefix (`"EuhedralShard"`).
     pub const DEFAULT_SHARD_NAME: &str = "EuhedralShard";
+    /// Default timeout waiting for shards and clones to drain on shutdown or rebalance (`60 s`).
     pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(60);
+    /// Default timeout waiting for active shards to become ready at startup (`60 s`).
     pub const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 
     /// The default names and timeouts, clones of `cloneable` on every CPU of the host.

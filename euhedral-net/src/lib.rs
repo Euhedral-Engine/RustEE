@@ -2,7 +2,7 @@
 //!
 //! Provides zero-copy non-contiguous message bodies ([`Piece`], [`PieceChain`]), strict sans-IO
 //! HTTP/1.1, HTTP/2 (HPACK), and HTTP/3 (QPACK/QUIC) wire engines ([`proto`], [`parse`],
-//! [`write`]), TLS 1.2/1.3 with race-free Linux kTLS cutover ([`tls`]), cancellable non-blocking
+//! [`mod@write`]), TLS 1.2/1.3 with race-free Linux kTLS cutover ([`tls`]), cancellable non-blocking
 //! DNS resolution ([`dns`]), and lattice-native multi-protocol server ([`server`]) and streaming
 //! client ([`client`]) runtimes over `euhedral-io` (`AsyncIo`) and `euhedral-core`
 //! (`ControlPlaneLattice`) with `#![forbid(unsafe_code)]`.

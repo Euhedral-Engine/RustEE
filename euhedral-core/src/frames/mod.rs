@@ -327,7 +327,7 @@ impl CompactOrigin {
 /// The state every frame carries: identity and routing hashes, origin, routing policy and kill
 /// switch.
 ///
-/// Packed to 32 bytes so [`FrameHead`] (header plus vtable pointer) is 40 bytes, leaving 24 bytes
+/// Packed to 32 bytes so `FrameHead` (header plus vtable pointer) is 40 bytes, leaving 24 bytes
 /// of the first 64-byte cache line for the frame body.
 #[derive(Debug)]
 pub struct FrameHeader {
