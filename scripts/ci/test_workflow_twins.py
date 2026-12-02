@@ -1173,6 +1173,7 @@ class Bazel(unittest.TestCase):
         # Only checkout, forge fetch, and the repo check (FORGE_READ_TOKEN for C5 and C13) hold the job token.
         self.assertEqual(check["env"], SYSTEM_PATH | {
             "GITHUB_SERVER_URL": "${{ github.server_url }}", "CHECK_PINS_BASE": "${{ github.server_url }}",
+            "CHECK_PINS_MIRROR_TARGETS": "${{ vars.MIRROR_TARGETS }}",
             "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "FORGE_READ_TOKEN": "${{ github.token }}"})
         # The exact script: the output is kept under pipefail and each required pass line fails the step when missing.
         out = '"$RUNNER_TEMP/check-repo.out"'

@@ -575,6 +575,7 @@ jobs:
           PATH: /usr/bin:/bin
           GITHUB_SERVER_URL: ${{ github.server_url }}
           CHECK_PINS_BASE: ${{ github.server_url }}
+          CHECK_PINS_MIRROR_TARGETS: ${{ vars.MIRROR_TARGETS }}
           GIT_CONFIG_NOSYSTEM: "1"
           GIT_CONFIG_GLOBAL: /dev/null
           FORGE_READ_TOKEN: ${{ github.token }}
