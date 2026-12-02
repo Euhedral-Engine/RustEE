@@ -74,6 +74,20 @@ class RepoWikiPublishTest(unittest.TestCase):
                     if frag:
                         self.assertIn(frag, slug_to_headings[slug_part], f"{fname}:{ln}: bad anchor '{url}'")
 
+        # Verify `_Sidebar.md` uses concise labels and CommonMark-compliant `<details>` blocks
+        # (blank line after `<summary>` and blank line before `</details>`).
+        sidebar_lines = gh_rendered["_Sidebar.md"].splitlines()
+        self.assertIn("<details>", sidebar_lines)
+        for idx, line in enumerate(sidebar_lines):
+            if line.startswith("<summary>"):
+                self.assertEqual(sidebar_lines[idx + 1], "", "blank line required after <summary>")
+            if line == "</details>":
+                self.assertEqual(sidebar_lines[idx - 1], "", "blank line required before </details>")
+            for _s, _e, _bang, label, _inner in W.iter_inline_links(line):
+                self.assertLessEqual(
+                    len(label), 28, f"_Sidebar.md label '{label}' exceeds 28-char conciseness budget"
+                )
+
 
 class WikiTransformTest(unittest.TestCase):
     def _make_tree(self, files: dict[str, bytes | str]) -> pathlib.Path:
@@ -148,7 +162,7 @@ class WikiTransformTest(unittest.TestCase):
         self.assertIn("[not rewritten](../../does-not-exist.md)", rendered["Using-Execution-Model.md"])
         self.assertIn("[model]: Using-Execution-Model#core-rules", rendered["Internals.md"])
         self.assertLess(
-            rendered["_Sidebar.md"].index("### [Using RustEE](Using)"),
+            rendered["_Sidebar.md"].index("### [Using](Using)"),
             rendered["_Sidebar.md"].index("### [Internals](Internals)"),
         )
 

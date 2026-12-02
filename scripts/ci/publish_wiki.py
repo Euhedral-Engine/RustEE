@@ -54,9 +54,67 @@ LINE_FRAGMENT_RE = re.compile(r"^L([1-9]\d*)(?:-L?([1-9]\d*))?$")
 SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 
 SHORT_PILLAR_TITLES: dict[str, str] = {
-    "using": "Using RustEE",
+    "using": "Using",
     "optimizing": "Optimizing",
     "internals": "Internals",
+}
+
+ACRONYM_WORDS: dict[str, str] = {
+    "and": "&",
+    "api": "API",
+    "ci": "CI",
+    "cpu": "CPU",
+    "cuda": "CUDA",
+    "dma": "DMA",
+    "dns": "DNS",
+    "gpu": "GPU",
+    "hol": "HOL",
+    "http": "HTTP",
+    "io": "I/O",
+    "ktls": "kTLS",
+    "numa": "NUMA",
+    "pgo": "PGO",
+    "smt": "SMT",
+    "tls": "TLS",
+}
+
+SIDEBAR_LABELS: dict[str, str] = {
+    # Using
+    "using/execution-model.md": "Execution Model",
+    "using/frames-and-lattice.md": "Frames & Lattice",
+    "using/dataflow": "Dataflow",
+    "using/dataflow/completions-and-sequencing.md": "Completions & Sequencing",
+    "using/dataflow/lakes-and-lanes.md": "Lakes & Lanes",
+    "using/dataflow/stage-graphs.md": "Stage Graphs",
+    "using/io-and-networking": "I/O & Networking",
+    "using/io-and-networking/async-io.md": "Async I/O",
+    "using/io-and-networking/http-server.md": "HTTP Server",
+    "using/io-and-networking/http-client-and-dns.md": "HTTP Client & DNS",
+    "using/memory-and-gpu": "Memory & GPU",
+    "using/memory-and-gpu/memory-planning.md": "Memory Planning",
+    "using/memory-and-gpu/gpu-streams-and-kernels.md": "Streams & Kernels",
+    "using/memory-and-gpu/device-lifecycle-and-testing.md": "Lifecycle & Testing",
+    # Optimizing
+    "optimizing/locality-and-sharding.md": "Locality & Sharding",
+    "optimizing/batching-and-hol-blocking.md": "Batching & HOL",
+    "optimizing/zero-allocation-steady-state.md": "Zero Allocation",
+    "optimizing/io-and-network-offloads.md": "I/O & Net Offloads",
+    "optimizing/gpu-and-memory-transfers.md": "GPU & DMA",
+    "optimizing/idling-and-power.md": "Idling & Power",
+    "optimizing/observability-and-builds.md": "Metrics & Builds",
+    # Internals
+    "internals/architecture": "Architecture",
+    "internals/architecture/layering-and-dependencies.md": "Layering",
+    "internals/architecture/standing-contracts.md": "Standing Contracts",
+    "internals/concurrency": "Concurrency",
+    "internals/concurrency/lock-policy-and-hot-scope.md": "Lock Policy",
+    "internals/concurrency/synchronization-primitives.md": "Sync Primitives",
+    "internals/concurrency/cells-and-views.md": "Cells & Views",
+    "internals/build-and-testing": "Build & Testing",
+    "internals/build-and-testing/cargo-and-bazel.md": "Cargo & Bazel",
+    "internals/build-and-testing/deterministic-testing.md": "Deterministic Tests",
+    "internals/build-and-testing/benchmarks-and-profiling.md": "Benchmarks",
+    "internals/crates": "Crates",
 }
 
 
@@ -281,13 +339,18 @@ def split_target_and_title(inner: str) -> tuple[str, str]:
     return stripped, ""
 
 
-def clean_sidebar_title(raw_h1: str, fallback: str) -> str:
-    """Format an `# H1` heading concisely for `_Sidebar.md`."""
-    title = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", raw_h1)
-    title = title.replace("`", "").strip()
-    # Strip trailing parentheticals like `(euhedral-net)` or `(Layer 3)`.
-    title = re.sub(r"\s*\([^)]*\)\s*$", "", title).strip()
-    return title or fallback
+def sidebar_label_for_entry(rel_entry: str) -> str:
+    """Return a concise 1-3 word sidebar label for a `wiki/`-relative file or directory."""
+    if rel_entry in SIDEBAR_LABELS:
+        return SIDEBAR_LABELS[rel_entry]
+    name = rel_entry.rsplit("/", 1)[-1]
+    if name.endswith(".md"):
+        name = name[:-3]
+    if rel_entry.startswith("internals/crates/") and name.startswith("euhedral-"):
+        return name[len("euhedral-") :]
+    words = [w for w in re.split(r"[-_]+", name) if w]
+    formatted = [ACRONYM_WORDS.get(w.lower(), w.capitalize()) for w in words]
+    return " ".join(formatted) or name
 
 
 def _index_child_order(
@@ -327,9 +390,8 @@ def _index_child_order(
 
 
 def build_sidebar(pages_by_rel: dict[str, SourcePage], wiki_root: pathlib.Path) -> str:
-    """Generate `_Sidebar.md` reflecting `wiki/`'s progressive-disclosure hierarchy."""
+    """Generate a compact `_Sidebar.md` using short labels and collapsible `<details>` groups."""
     lines: list[str] = ["**[Home](Home)**"]
-    root_index = pages_by_rel["INDEX.md"]
 
     def ordered_entries(rel_dir: str) -> list[str]:
         dir_abs = wiki_root if not rel_dir else wiki_root / rel_dir
@@ -359,37 +421,45 @@ def build_sidebar(pages_by_rel: dict[str, SourcePage], wiki_root: pathlib.Path) 
         top_path = wiki_root / top_entry
         if top_path.is_file():
             page = pages_by_rel[top_entry]
-            title = clean_sidebar_title(page.title, page.slug)
-            lines.append(f"- [{title}]({page.slug})")
+            lines.append(f"- [{sidebar_label_for_entry(top_entry)}]({page.slug})")
             continue
 
         pillar_idx = pages_by_rel[f"{top_entry}/INDEX.md"]
-        pillar_title = SHORT_PILLAR_TITLES.get(
-            top_entry, clean_sidebar_title(pillar_idx.title, pillar_idx.slug)
-        )
+        pillar_title = SHORT_PILLAR_TITLES.get(top_entry, sidebar_label_for_entry(top_entry))
         lines.append("")
         lines.append(f"### [{pillar_title}]({pillar_idx.slug})")
 
+        prev_was_bullet = False
         for sec_entry in ordered_entries(top_entry):
             sec_rel = f"{top_entry}/{sec_entry}"
             sec_path = wiki_root / sec_rel
             if sec_path.is_file():
                 page = pages_by_rel[sec_rel]
-                title = clean_sidebar_title(page.title, page.slug)
-                lines.append(f"- [{title}]({page.slug})")
+                lines.append(f"- [{sidebar_label_for_entry(sec_rel)}]({page.slug})")
+                prev_was_bullet = True
             else:
                 sec_idx = pages_by_rel[f"{sec_rel}/INDEX.md"]
-                sec_title = clean_sidebar_title(sec_idx.title, sec_idx.slug)
-                lines.append(f"- **[{sec_title}]({sec_idx.slug})**")
+                sec_title = sidebar_label_for_entry(sec_rel)
+                if prev_was_bullet or lines[-1] == "</details>":
+                    lines.append("")
+                else:
+                    lines.append("")
+                lines.append("<details>")
+                lines.append(f"<summary><b>{sec_title}</b></summary>")
+                lines.append("")
+                lines.append(f"- [Overview]({sec_idx.slug})")
                 for leaf_entry in ordered_entries(sec_rel):
                     leaf_rel = f"{sec_rel}/{leaf_entry}"
                     leaf_path = wiki_root / leaf_rel
-                    if leaf_path.is_file():
-                        leaf_page = pages_by_rel[leaf_rel]
-                    else:
-                        leaf_page = pages_by_rel[f"{leaf_rel}/INDEX.md"]
-                    leaf_title = clean_sidebar_title(leaf_page.title, leaf_page.slug)
-                    lines.append(f"  - [{leaf_title}]({leaf_page.slug})")
+                    leaf_page = (
+                        pages_by_rel[leaf_rel]
+                        if leaf_path.is_file()
+                        else pages_by_rel[f"{leaf_rel}/INDEX.md"]
+                    )
+                    lines.append(f"- [{sidebar_label_for_entry(leaf_rel)}]({leaf_page.slug})")
+                lines.append("")
+                lines.append("</details>")
+                prev_was_bullet = False
 
     return "\n".join(lines) + "\n"
 
@@ -1002,20 +1072,22 @@ def _resolve_target_urls(repo_root: pathlib.Path, target: str, branch: str = "ma
         )
 
     # target == "github"
-    repo_slug = "Euhedral-Engine/RustEE"
-    wiki_remote = f"git@github.com:{repo_slug}.wiki.git"
+    server = (os.environ.get("FORGE_URL") or os.environ.get("GITHUB_SERVER_URL") or "https://github.com").rstrip("/")
+    repo_slug = os.environ.get("THIS_REPO") or os.environ.get("GITHUB_REPOSITORY") or "Euhedral-Engine/RustEE"
+    has_http_token = bool(os.environ.get("FORGE_TOKEN"))
+    wiki_remote = f"{server}/{repo_slug}.wiki.git" if has_http_token else f"git@github.com:{repo_slug}.wiki.git"
     if raw:
         ssh_match = re.match(r"^git@github\.com:([^/\s]+/[^/\s]+?)(?:\.git)?/?$", raw)
         https_match = re.match(r"^https://github\.com/([^/\s]+/[^/\s]+?)(?:\.git)?/?$", raw)
         if ssh_match:
             repo_slug = ssh_match.group(1)
-            wiki_remote = f"git@github.com:{repo_slug}.wiki.git"
+            wiki_remote = f"{server}/{repo_slug}.wiki.git" if has_http_token else f"git@github.com:{repo_slug}.wiki.git"
         elif https_match:
             repo_slug = https_match.group(1)
             wiki_remote = f"https://github.com/{repo_slug}.wiki.git"
     return {
-        "blob_base_url": f"https://github.com/{repo_slug}/blob/{branch}",
-        "tree_base_url": f"https://github.com/{repo_slug}/tree/{branch}",
+        "blob_base_url": f"{server}/{repo_slug}/blob/{branch}",
+        "tree_base_url": f"{server}/{repo_slug}/tree/{branch}",
         "remote_url": wiki_remote,
     }
 

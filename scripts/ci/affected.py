@@ -97,6 +97,7 @@ SHARDS_FILE = "scripts/ci/miri-shards.json"
 TOOLCHAIN_FILE = "scripts/ci/miri-toolchain"
 CI_NO_CRATES = [
     ".github/workflows/cache-warm.yml",
+    ".github/workflows/wiki-sync.yml",
     ".gitea/workflows/wiki-sync.yml",
     ".github/actionlint.yaml",
     "scripts/ci/*.py",
