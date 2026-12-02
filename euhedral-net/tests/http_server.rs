@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 #[cfg(feature = "http3")]
 use std::net::UdpSocket;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -28,7 +28,7 @@ use euhedral_graph::Completions;
 use euhedral_graph::testing::StepClock;
 use euhedral_hardware_utils::affinity;
 use euhedral_io::AsyncIo;
-use euhedral_net::error::{ErrorReply, ErrorReplyContext, ErrorReplyFormatter};
+use euhedral_net::error::{ErrorReply, ErrorReplyContext, ErrorReplyFormatter, ProtocolError};
 use euhedral_net::frame::{
     CommunicationMethod, HttpService, RouteDecision, ServerInbound, ServerResponder,
     ServerStreamSender, StreamToken,
@@ -480,7 +480,7 @@ impl HttpService for TestService {
                     max_body_bytes: None,
                 }
             }
-            "/bidi" => RouteDecision::Handle {
+            "/bidi" | "/bidi-reset" | "/bidi-early-done" => RouteDecision::Handle {
                 method: CommunicationMethod::Bidi,
                 ordered: true,
                 max_body_bytes: None,
@@ -688,15 +688,27 @@ impl HttpService for TestService {
                     }
                 }
             }
-            (CommunicationMethod::Bidi, ServerInbound::StreamOpen { .. }) => {
+            (CommunicationMethod::Bidi, ServerInbound::StreamOpen { head }) => {
                 let sender = responder
                     .open_stream(ResponseHead::new(200))
                     .expect("open bidi stream");
-                self.inner
-                    .bidi_senders
-                    .lock()
-                    .unwrap()
-                    .insert(token, sender);
+                match head_path(head) {
+                    "/bidi-reset" => {
+                        let _ = sender.reset(ProtocolError::Canceled);
+                    }
+                    "/bidi-early-done" => {
+                        let _ =
+                            sender.send_pieces(PieceChain::single(Piece::from_static(b"early-ok")));
+                        let _ = sender.complete();
+                    }
+                    _ => {
+                        self.inner
+                            .bidi_senders
+                            .lock()
+                            .unwrap()
+                            .insert(token, sender);
+                    }
+                }
                 Ok(())
             }
             (CommunicationMethod::Bidi, ServerInbound::StreamData { pieces, end_stream }) => {
@@ -1497,12 +1509,14 @@ fn live_reload_tls_switches_new_connections_while_keeping_existing_alive() {
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "http2")]
+#[derive(Default)]
 struct H2StreamState {
     status: Option<u16>,
     headers: HeaderList,
     body: Vec<u8>,
     trailers: Option<HeaderList>,
     ended: bool,
+    reset: bool,
 }
 
 #[cfg(feature = "http2")]
@@ -1558,16 +1572,7 @@ impl<S: Read + Write> H2LoopbackClient<S> {
                     head,
                     end_stream,
                 } => {
-                    let st = self
-                        .streams
-                        .entry(stream_id)
-                        .or_insert_with(|| H2StreamState {
-                            status: None,
-                            headers: HeaderList::new(),
-                            body: Vec::new(),
-                            trailers: None,
-                            ended: false,
-                        });
+                    let st = self.streams.entry(stream_id).or_default();
                     st.status = Some(head.status);
                     st.headers = head.headers;
                     if end_stream {
@@ -1580,16 +1585,7 @@ impl<S: Read + Write> H2LoopbackClient<S> {
                     end_stream,
                 } => {
                     let len = data.len() as u32;
-                    let st = self
-                        .streams
-                        .entry(stream_id)
-                        .or_insert_with(|| H2StreamState {
-                            status: None,
-                            headers: HeaderList::new(),
-                            body: Vec::new(),
-                            trailers: None,
-                            ended: false,
-                        });
+                    let st = self.streams.entry(stream_id).or_default();
                     st.body.extend_from_slice(data.as_slice());
                     if end_stream {
                         st.ended = true;
@@ -1602,17 +1598,13 @@ impl<S: Read + Write> H2LoopbackClient<S> {
                     stream_id,
                     trailers,
                 } => {
-                    let st = self
-                        .streams
-                        .entry(stream_id)
-                        .or_insert_with(|| H2StreamState {
-                            status: None,
-                            headers: HeaderList::new(),
-                            body: Vec::new(),
-                            trailers: None,
-                            ended: false,
-                        });
+                    let st = self.streams.entry(stream_id).or_default();
                     st.trailers = Some(trailers);
+                    st.ended = true;
+                }
+                H2Event::StreamReset { stream_id, .. } => {
+                    let st = self.streams.entry(stream_id).or_default();
+                    st.reset = true;
                     st.ended = true;
                 }
                 H2Event::GoAway { .. } => {
@@ -1830,11 +1822,13 @@ fn h2_tls_alpn_four_shapes_and_sibling_non_starvation() {
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "http3")]
+#[derive(Default)]
 struct H3StreamState {
     status: Option<u16>,
     body: Vec<u8>,
     trailers: Option<HeaderList>,
     ended: bool,
+    reset: bool,
 }
 
 #[cfg(feature = "http3")]
@@ -1930,28 +1924,12 @@ impl H3LoopbackClient {
                 }
                 H3EndpointEvent::H3 { event, .. } => match event {
                     H3Event::ResponseHeaders { stream_id, head } => {
-                        let st = self
-                            .streams
-                            .entry(stream_id)
-                            .or_insert_with(|| H3StreamState {
-                                status: None,
-                                body: Vec::new(),
-                                trailers: None,
-                                ended: false,
-                            });
+                        let st = self.streams.entry(stream_id).or_default();
                         st.status = Some(head.status);
                     }
                     H3Event::Data { stream_id, data } => {
                         let len = data.len();
-                        let st = self
-                            .streams
-                            .entry(stream_id)
-                            .or_insert_with(|| H3StreamState {
-                                status: None,
-                                body: Vec::new(),
-                                trailers: None,
-                                ended: false,
-                            });
+                        let st = self.streams.entry(stream_id).or_default();
                         st.body.extend_from_slice(data.as_slice());
                         if len > 0 {
                             let mut sub_ev = Vec::new();
@@ -1971,27 +1949,16 @@ impl H3LoopbackClient {
                         stream_id,
                         trailers,
                     } => {
-                        let st = self
-                            .streams
-                            .entry(stream_id)
-                            .or_insert_with(|| H3StreamState {
-                                status: None,
-                                body: Vec::new(),
-                                trailers: None,
-                                ended: false,
-                            });
+                        let st = self.streams.entry(stream_id).or_default();
                         st.trailers = Some(trailers);
                     }
                     H3Event::StreamFinished { stream_id } => {
-                        let st = self
-                            .streams
-                            .entry(stream_id)
-                            .or_insert_with(|| H3StreamState {
-                                status: None,
-                                body: Vec::new(),
-                                trailers: None,
-                                ended: false,
-                            });
+                        let st = self.streams.entry(stream_id).or_default();
+                        st.ended = true;
+                    }
+                    H3Event::StreamReset { stream_id, .. } => {
+                        let st = self.streams.entry(stream_id).or_default();
+                        st.reset = true;
                         st.ended = true;
                     }
                     H3Event::GoAway { .. } => {
@@ -2364,4 +2331,352 @@ fn step_clock_stop_policy_escalates_hung_stream_at_exact_drain_limit() {
 
     drop(tcp);
     rig.teardown_after_stopped();
+}
+
+// ---------------------------------------------------------------------------
+// Regression Tests for Review Findings (Half-Close, Bidi Reset/Early-Done,
+// Dropped Handle After Stop, Burst Cap, Partial Startup Rollback)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn h1_client_half_close_after_complete_request_delivers_response_and_cleans_up() {
+    let service = TestService::new();
+    let cfg = tcp_config(loopback_ephemeral());
+    let rig = ServerRig::start(cfg, service);
+
+    let mut tcp = TcpStream::connect(rig.tcp_addr()).unwrap();
+    tcp.set_nodelay(true).unwrap();
+    tcp.set_read_timeout(Some(PATIENCE)).unwrap();
+    tcp.set_write_timeout(Some(PATIENCE)).unwrap();
+
+    // Send complete HTTP/1.1 request and immediately half-close the client write half.
+    write_all_eintr(
+        &mut tcp,
+        b"POST /unary HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\nhalf-close",
+    )
+    .unwrap();
+    tcp.shutdown(Shutdown::Write).expect("client half-close");
+
+    let mut buf = Vec::new();
+    let head = h1_read_head(&mut tcp, &mut buf);
+    assert_eq!(head.status, 200);
+    let cl: usize = head.header("content-length").unwrap().parse().unwrap();
+    let body = h1_read_exact_body(&mut tcp, &mut buf, cl);
+    assert_eq!(body, b"unary:half-close");
+
+    // Server closes cleanly after flushing the response.
+    let mut eof_buf = [0u8; 16];
+    let n = read_eintr(&mut tcp, &mut eof_buf).expect("read server EOF");
+    assert_eq!(n, 0, "expected clean EOF after half-closed H1 response");
+    drop(tcp);
+
+    // Wait for server active_tcp_connections to drop back to 0 without leaking.
+    let deadline = Instant::now() + PATIENCE;
+    while rig.handle.counters().active_tcp_connections() != 0 {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for active_tcp_connections to return to 0 after half-close"
+        );
+        std::thread::yield_now();
+    }
+
+    rig.stop_now_and_verify();
+}
+
+#[cfg(feature = "http2")]
+#[test]
+fn h2_bidi_early_response_and_server_reset_drain_cleanly() {
+    let service = TestService::new();
+    let mut cfg = tcp_config(loopback_ephemeral());
+    cfg.h2.enable_h2c_prior_knowledge = true;
+    cfg.stop_policy = StopPolicy {
+        drain_limit: Some(Duration::from_secs(10)),
+        goaway_rtt_grace: Duration::ZERO,
+        stop_linger_limit: Duration::ZERO,
+        signal_active_streams: true,
+    };
+    let rig = ServerRig::start(cfg, service);
+
+    let tcp = TcpStream::connect(rig.tcp_addr()).unwrap();
+    tcp.set_nodelay(true).unwrap();
+    tcp.set_read_timeout(Some(PATIENCE)).unwrap();
+    tcp.set_write_timeout(Some(PATIENCE)).unwrap();
+    let mut client = H2LoopbackClient::new(tcp);
+
+    // 1. Server resets a Bidi stream BEFORE client sends END_STREAM.
+    let s_reset = client.send_request(Method::Post, "/bidi-reset", false);
+    client.drive_until("h2 bidi-reset receives StreamReset", |c| {
+        c.streams.get(&s_reset).is_some_and(|s| s.reset)
+    });
+
+    // 2. Server completes response on a Bidi stream BEFORE client sends END_STREAM.
+    let s_early = client.send_request(Method::Post, "/bidi-early-done", false);
+    client.drive_until("h2 bidi-early-done response finishes", |c| {
+        c.streams
+            .get(&s_early)
+            .is_some_and(|s| s.ended && s.body == b"early-ok")
+    });
+    // Client now sends trailing END_STREAM on its half; server must remove the stream cleanly.
+    client
+        .h2
+        .send_data(s_early, PieceChain::empty(), true)
+        .unwrap();
+    client.flush_out();
+
+    // Graceful stop must drain immediately without hitting the 10s drain_limit.
+    let (stopped_frame, stopped_rx) = SignalFrame::pair();
+    rig.handle.stop(stopped_frame);
+    client.drive_until("h2 graceful stop GOAWAY", |c| c.goaway_seen);
+    drop(client);
+
+    recv_patience(
+        &stopped_rx,
+        "h2 graceful stop after bidi reset + early done",
+    );
+    rig.teardown_after_stopped();
+}
+
+#[cfg(feature = "http3")]
+#[test]
+fn h3_bidi_early_response_and_server_reset_drain_cleanly() {
+    let (ca, leaf, key) =
+        make_test_ca_and_leaf_cert([0x71; 32], [0x72; 32], b"EuhedralTestCA-Bidi");
+    let quic_tls = make_quic_tls_server_config(ca.clone(), leaf, key);
+    let service = TestService::new();
+    let mut cfg = udp_config(loopback_ephemeral(), quic_tls);
+    cfg.stop_policy = StopPolicy {
+        drain_limit: Some(Duration::from_secs(10)),
+        goaway_rtt_grace: Duration::ZERO,
+        stop_linger_limit: Duration::ZERO,
+        signal_active_streams: true,
+    };
+    let rig = ServerRig::start(cfg, service);
+    let mut client = H3LoopbackClient::connect(rig.udp_addr(), ca);
+
+    // 1. Server resets a Bidi stream BEFORE client sends FIN.
+    let s_reset = client.send_request(Method::Post, "/bidi-reset", false);
+    client.drive_until("h3 bidi-reset receives StreamReset", |c| {
+        c.streams.get(&s_reset).is_some_and(|s| s.reset)
+    });
+
+    // 2. Server completes response on a Bidi stream BEFORE client sends FIN.
+    let s_early = client.send_request(Method::Post, "/bidi-early-done", false);
+    client.drive_until("h3 bidi-early-done response finishes", |c| {
+        c.streams
+            .get(&s_early)
+            .is_some_and(|s| s.ended && s.body == b"early-ok")
+    });
+    // Client closes its send half after server already completed response.
+    client.send_data(s_early, b"", true);
+
+    // Confirm server processed client FIN by completing one tiny unary request, then call
+    // graceful stop: because neither Bidi stream leaked in QuicState.streams, stop completes
+    // immediately without waiting for the 10s drain_limit!
+    let s_sync = client.send_request(Method::Post, "/unary", false);
+    client.send_data(s_sync, b"sync", true);
+    client.drive_until("h3 sync unary completes", |c| {
+        c.streams.get(&s_sync).is_some_and(|s| s.ended)
+    });
+
+    let (stopped_frame, stopped_rx) = SignalFrame::pair();
+    rig.handle.stop(stopped_frame);
+    client.drive_until("h3 graceful stop GOAWAY", |c| c.goaway_seen);
+    drop(client);
+
+    recv_patience(
+        &stopped_rx,
+        "h3 graceful stop after bidi reset + early done",
+    );
+    rig.teardown_after_stopped();
+}
+
+#[test]
+fn dropping_handle_after_stop_still_delivers_stopped_frame_on_drain_complete() {
+    let clock = StepClock::new();
+    let service = TestService::new();
+    let sender_rx = service.set_server_stream_gate();
+
+    let mut cfg = tcp_config(loopback_ephemeral());
+    cfg.header_read_limit = None;
+    cfg.idle_limit = None;
+    cfg.body_read_limit = None;
+    cfg.stop_policy = StopPolicy {
+        drain_limit: Some(Duration::from_secs(10)),
+        goaway_rtt_grace: Duration::ZERO,
+        stop_linger_limit: Duration::ZERO,
+        signal_active_streams: true,
+    };
+    let rig = ServerRig::start_stepped(cfg, service, Arc::clone(&clock));
+
+    let mut tcp = TcpStream::connect(rig.tcp_addr()).unwrap();
+    tcp.set_nodelay(true).unwrap();
+    tcp.set_read_timeout(Some(PATIENCE)).unwrap();
+    write_all_eintr(
+        &mut tcp,
+        b"GET /server-stream HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .unwrap();
+
+    let sender = recv_patience(&sender_rx, "server stream open + sender");
+    let mut buf = Vec::new();
+    let head = h1_read_head(&mut tcp, &mut buf);
+    assert_eq!(head.status, 200);
+    let (c1, _) = h1_read_next_chunk(&mut tcp, &mut buf);
+    assert_eq!(c1.as_deref(), Some(b"chunk-1:".as_slice()));
+
+    // Decompose rig so we can drop `handle` IMMEDIATELY after calling `stop(stopped_frame)`,
+    // BEFORE the active stream finishes draining!
+    let ServerRig {
+        lattice,
+        io,
+        completions,
+        subgraph_sink,
+        handle,
+    } = rig;
+
+    let (stopped_frame, stopped_rx) = SignalFrame::pair();
+    handle.stop(stopped_frame);
+    drop(handle);
+
+    // Wait for drain_limit timer to arm on Completions (proving server is still draining after
+    // handle drop).
+    let wait_deadline = Instant::now() + PATIENCE;
+    while completions.pending() == 0 {
+        assert!(
+            Instant::now() < wait_deadline,
+            "timed out waiting for drain_limit timer while handle dropped"
+        );
+        std::thread::yield_now();
+    }
+    assert!(
+        stopped_rx.try_recv().is_err(),
+        "stopped must not fire before active stream completes"
+    );
+
+    // Now finish the active stream and verify stopped_frame is still delivered cleanly!
+    sender
+        .send_pieces(PieceChain::single(Piece::from_static(b"chunk-2:")))
+        .expect("send chunk 2");
+    sender.complete().expect("complete stream");
+
+    let (c2, _) = h1_read_next_chunk(&mut tcp, &mut buf);
+    assert_eq!(c2.as_deref(), Some(b"chunk-2:".as_slice()));
+    let (end, _) = h1_read_next_chunk(&mut tcp, &mut buf);
+    assert!(end.is_none());
+
+    recv_patience(
+        &stopped_rx,
+        "stopped frame must still fire after handle was dropped",
+    );
+    assert_eq!(io.pending(), 0);
+    drop(tcp);
+    io.complete();
+    completions.complete();
+    subgraph_sink.complete_gracefully();
+    lattice.close();
+}
+
+#[test]
+fn tcp_max_connections_burst_never_exceeds_cap() {
+    let service = TestService::new();
+    let mut cfg = tcp_config(loopback_ephemeral());
+    cfg.max_connections = 2;
+    cfg.sharding = ConnectionSharding::PerWorker;
+    let rig = ServerRig::start(cfg, service);
+
+    // Hold 2 active connections at the cap.
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let mut s = TcpStream::connect(rig.tcp_addr()).unwrap();
+        s.set_read_timeout(Some(PATIENCE)).unwrap();
+        let mut buf = Vec::new();
+        let (head, body) = h1_exchange_fixed(
+            &mut s,
+            &mut buf,
+            b"POST /unary HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nhi",
+        );
+        assert_eq!(head.status, 200);
+        assert_eq!(body, b"unary:hi");
+        held.push(s);
+    }
+    assert_eq!(rig.handle.counters().active_tcp_connections(), 2);
+
+    // Burst 6 additional simultaneous connections; every single one must be rejected at the cap
+    // and active_tcp_connections must NEVER exceed 2.
+    let mut burst = Vec::new();
+    for _ in 0..6 {
+        let s = TcpStream::connect(rig.tcp_addr()).unwrap();
+        s.set_read_timeout(Some(PATIENCE)).unwrap();
+        burst.push(s);
+        assert!(
+            rig.handle.counters().active_tcp_connections() <= 2,
+            "active_tcp_connections exceeded cap during burst"
+        );
+    }
+    for mut s in burst {
+        let mut tmp = [0u8; 16];
+        let res = read_eintr(&mut s, &mut tmp);
+        assert!(
+            matches!(res, Ok(0) | Err(_)),
+            "burst excess connection must be closed, got {res:?}"
+        );
+        assert!(rig.handle.counters().active_tcp_connections() <= 2);
+    }
+    assert!(
+        rig.handle.counters().rejected_at_cap() >= 6,
+        "expected at least 6 rejected_at_cap, got {}",
+        rig.handle.counters().rejected_at_cap()
+    );
+
+    drop(held);
+    let deadline = Instant::now() + PATIENCE;
+    while rig.handle.counters().active_tcp_connections() != 0 {
+        assert!(
+            Instant::now() < deadline,
+            "active_tcp_connections never returned to 0 after closing held sockets"
+        );
+        std::thread::yield_now();
+    }
+
+    rig.stop_now_and_verify();
+}
+
+#[cfg(feature = "http3")]
+#[test]
+fn partial_startup_udp_bind_failure_leaks_no_tcp_listener_or_ops() {
+    // Occupy a loopback UDP port so QUIC bind fails deterministically while TCP bind succeeds.
+    let occupied_udp = UdpSocket::bind(loopback_ephemeral()).expect("bind occupied udp");
+    let occupied_addr = occupied_udp.local_addr().unwrap();
+
+    let (ca, leaf, key) =
+        make_test_ca_and_leaf_cert([0x81; 32], [0x82; 32], b"EuhedralTestCA-Fail");
+    let quic_tls = make_quic_tls_server_config(ca, leaf, key);
+
+    let lattice = start_lattice();
+    let io = AsyncIo::open().expect("open AsyncIo");
+    let completions = Completions::without_lanes();
+    lattice.add_upstream(io.clone()).unwrap();
+    lattice.add_upstream(completions.clone()).unwrap();
+
+    let cfg = HttpServerConfig {
+        tcp_bind: Some(loopback_ephemeral()),
+        udp_bind: Some(occupied_addr),
+        quic_tls: Some(quic_tls),
+        ..HttpServerConfig::default()
+    };
+    let err = EuhedralHttpServer::serve(cfg, &lattice, &io, &completions, TestService::new())
+        .expect_err("serve must fail when udp_bind is already occupied");
+    assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+
+    // Zero AsyncIo ops may be pending (no leaked TCP accept op or listener).
+    assert_eq!(
+        io.pending(),
+        0,
+        "partial startup failure must leave zero pending AsyncIo ops"
+    );
+
+    drop(occupied_udp);
+    io.complete();
+    completions.complete();
+    lattice.close();
 }

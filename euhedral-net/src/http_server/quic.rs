@@ -952,14 +952,14 @@ impl<H: HttpService> QuicEndpointSource<H> {
             match ev {
                 H3EndpointEvent::Connected { .. } => {
                     state.counters.inc_accepted();
-                    state.counters.inc_active_connections();
+                    state.counters.inc_quic_connection();
                 }
                 H3EndpointEvent::ConnectionLost { handle, .. } => {
                     self.abort_connection_streams(state, handle, StreamAbortReason::PeerClosed);
                 }
                 H3EndpointEvent::ConnectionDrained { handle } => {
                     self.abort_connection_streams(state, handle, StreamAbortReason::PeerClosed);
-                    state.counters.dec_active_connections();
+                    state.counters.dec_quic_connection();
                 }
                 H3EndpointEvent::H3 { handle, event } => {
                     self.handle_h3_event(state, handle, event);
@@ -1163,6 +1163,17 @@ impl<H: HttpService> QuicEndpointSource<H> {
                         true,
                         0,
                     );
+                    if state
+                        .streams
+                        .get(&key)
+                        .is_some_and(|s| s.request_ended && s.response_done)
+                        && let Some(s) = state.streams.remove(&key)
+                    {
+                        state.token_to_stream.remove(&s.token);
+                        if let Some(src) = &s.subgraph_source {
+                            src.complete();
+                        }
+                    }
                 } else if let Some(stream) = state.streams.get_mut(&key) {
                     stream.buffered_trailers = Some(trailers);
                 }
@@ -1191,6 +1202,17 @@ impl<H: HttpService> QuicEndpointSource<H> {
                             true,
                             0,
                         );
+                    }
+                    if state
+                        .streams
+                        .get(&key)
+                        .is_some_and(|s| s.request_ended && s.response_done)
+                        && let Some(s) = state.streams.remove(&key)
+                    {
+                        state.token_to_stream.remove(&s.token);
+                        if let Some(src) = &s.subgraph_source {
+                            src.complete();
+                        }
                     }
                 } else if let Some(stream) = state.streams.get_mut(&key) {
                     stream.request_ended = true;
@@ -1429,6 +1451,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
         };
 
         let mut finished = false;
+        let mut force_remove = false;
         match cmd {
             OutboundCmd::Respond {
                 head,
@@ -1520,6 +1543,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
                 self.flush_transmits(state, &mut transmits);
                 self.process_endpoint_events(state, &mut events);
                 finished = true;
+                force_remove = true;
             }
             OutboundCmd::SendError {
                 status,
@@ -1541,12 +1565,16 @@ impl<H: HttpService> QuicEndpointSource<H> {
             if let Some(s) = state.streams.get_mut(&key) {
                 s.response_done = true;
             }
-            let can_remove = state
-                .streams
-                .get(&key)
-                .is_some_and(|s| s.request_ended || !s.method.is_client_streaming());
+            let can_remove = force_remove
+                || state
+                    .streams
+                    .get(&key)
+                    .is_some_and(|s| s.request_ended || !s.method.is_client_streaming());
             if can_remove && let Some(s) = state.streams.remove(&key) {
                 state.token_to_stream.remove(&s.token);
+                if force_remove {
+                    s.cancel_handle.cancel();
+                }
                 if let Some(src) = &s.subgraph_source {
                     src.complete();
                 }

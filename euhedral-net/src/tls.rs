@@ -672,7 +672,7 @@ impl TlsServerConfig {
         let rustls = build_rustls_server_config(&options, false)?;
         #[cfg(feature = "http3")]
         let quic = if options.tls_versions.contains(&TlsProtocolVersion::Tls13) {
-            let mut quic_opts = TlsServerOptions {
+            let quic_opts = TlsServerOptions {
                 cert_source: match &options.cert_source {
                     ServerCertSource::Single { certs, key } => ServerCertSource::Single {
                         certs: certs.clone(),
@@ -690,7 +690,6 @@ impl TlsServerConfig {
                 handshake_limit: options.handshake_limit,
                 offload: TlsOffloadMode::UserspaceOnly,
             };
-            quic_opts.alpn_protocols = vec![AlpnProtocol::Http3];
             Self::new_quic(quic_opts).ok().map(Arc::new)
         } else {
             None

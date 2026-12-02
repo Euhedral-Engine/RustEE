@@ -41,7 +41,7 @@ use crate::frame::{
     StreamCredit, StreamSourceHandle, StreamToken, checkout_http_frame,
 };
 use crate::message::{KnownHeader, RequestHead, ResponseHead, Version};
-use crate::piece::{BufferPool, Piece, PieceChain};
+use crate::piece::{Piece, PieceChain};
 use crate::proto::h1::{H1ParseError, H1RequestEvent, H1ServerConn, RequestBodyFraming};
 #[cfg(feature = "http2")]
 use crate::proto::h2::frame::{CLIENT_PREFACE, H2ErrorCode};
@@ -470,18 +470,12 @@ impl TcpTransport {
                 }
             }
             #[cfg(feature = "tls")]
-            Self::Tls { sock, driver, .. } => {
+            Self::Tls { sock, .. } => {
                 if let Some(s) = sock.take() {
                     if let Some(io) = io {
                         io.forget_socket(raw_sock(&s));
                     }
                     drop(s);
-                }
-                if let Some(ktls) = driver.ktls_sock()
-                    && let Some(io) = io
-                {
-                    let _ = ktls;
-                    let _ = io;
                 }
             }
         }
@@ -635,8 +629,6 @@ struct ShardState<H: HttpService> {
     outbound_rx: Consumer<OutboundCmd, Single>,
     conns: Slab<TcpConnState>,
     frame_manager: FrameManager<(), HttpFrame<H>>,
-    #[allow(dead_code)]
-    buffer_pool: BufferPool,
     ready_frames: VecDeque<FrameBox>,
     next_conn_gen: u32,
     rng_seed: u64,
@@ -732,7 +724,6 @@ impl<H: HttpService> ConnGroupSource<H> {
         let wake: Arc<dyn ShardWake> = Arc::new(ShardWakeImpl {
             events_pending: Arc::clone(&events_pending),
         });
-        let chunk_nz = NonZeroUsize::new(config.read_chunk.max(1)).expect("validated non-zero");
         #[cfg(feature = "tls")]
         let current_tls = config.tls.clone();
 
@@ -772,7 +763,6 @@ impl<H: HttpService> ConnGroupSource<H> {
                     } else {
                         64
                     }),
-                    buffer_pool: BufferPool::new(chunk_nz, if single_connection { 4 } else { 32 }),
                     ready_frames: VecDeque::new(),
                     next_conn_gen: 1,
                     rng_seed: seed,
@@ -962,6 +952,7 @@ impl<H: HttpService> ConnGroupSource<H> {
             if let Some(io) = state.io.upgrade() {
                 io.forget_socket(raw_sock(&sock));
             }
+            state.counters.release_tcp_connection();
             drop(sock);
             return None;
         }
@@ -986,6 +977,7 @@ impl<H: HttpService> ConnGroupSource<H> {
                     if let Some(io) = state.io.upgrade() {
                         io.forget_socket(raw_sock(&sock));
                     }
+                    state.counters.release_tcp_connection();
                     drop(sock);
                     return None;
                 }
@@ -1026,7 +1018,6 @@ impl<H: HttpService> ConnGroupSource<H> {
         if let Some(conn) = state.conns.get_mut(conn_slot) {
             conn.conn_slot = conn_slot;
         }
-        state.counters.inc_active_connections();
         Some(conn_slot)
     }
 
@@ -1475,10 +1466,9 @@ impl<H: HttpService> ConnGroupSource<H> {
                     if !stream.request_ended {
                         // Peer dropped before finishing request body: cancel and abort.
                         self.abort_conn(state, conn_slot, StreamAbortReason::PeerClosed);
-                        return;
                     }
-                    // Half-close after complete request: let response finish and then close.
-                    stream.cancel_handle.cancel();
+                    // Half-close after a complete request: let the in-flight response finish
+                    // without canceling the stream; `h1.mark_closing()` closes after TX flushes.
                 } else {
                     conn.closing_after_tx = true;
                 }
@@ -2293,6 +2283,20 @@ impl<H: HttpService> ConnGroupSource<H> {
                         end_stream,
                         data_len as u32,
                     );
+                    if end_stream
+                        && let Some(conn) = state.conns.get_mut(conn_slot)
+                        && conn
+                            .streams
+                            .get(&gen_id)
+                            .is_some_and(|s| s.request_ended && s.response_done)
+                    {
+                        conn.h2_id_to_gen.remove(&stream_id);
+                        if let Some(s) = conn.streams.remove(&gen_id)
+                            && let Some(src) = &s.subgraph_source
+                        {
+                            src.complete();
+                        }
+                    }
                 } else {
                     // For buffered unary/ServerStream requests, credit the H2 stream window as
                     // bounded bytes are accepted so bodies larger than initial_stream_window_bytes
@@ -2370,6 +2374,19 @@ impl<H: HttpService> ConnGroupSource<H> {
                         true,
                         0,
                     );
+                    if let Some(conn) = state.conns.get_mut(conn_slot)
+                        && conn
+                            .streams
+                            .get(&gen_id)
+                            .is_some_and(|s| s.request_ended && s.response_done)
+                    {
+                        conn.h2_id_to_gen.remove(&stream_id);
+                        if let Some(s) = conn.streams.remove(&gen_id)
+                            && let Some(src) = &s.subgraph_source
+                        {
+                            src.complete();
+                        }
+                    }
                 } else {
                     let ready_unary = {
                         let Some(conn) = state.conns.get_mut(conn_slot) else {
@@ -2810,6 +2827,9 @@ impl<H: HttpService> ConnGroupSource<H> {
                 if let Some(conn) = state.conns.get_mut(conn_slot) {
                     if let Some(s) = conn.streams.remove(&gen_id) {
                         s.cancel_handle.cancel();
+                        if let Some(src) = &s.subgraph_source {
+                            src.complete();
+                        }
                     }
                     conn.h1_active_gen = None;
                     conn.closing_after_tx = true;
@@ -2857,6 +2877,9 @@ impl<H: HttpService> ConnGroupSource<H> {
                     src.complete();
                 }
                 conn.h1_active_gen = None;
+                if conn.peer_eof {
+                    conn.closing_after_tx = true;
+                }
                 !conn.closing_after_tx && !conn.rx_leftover.is_empty()
             };
             if should_pump_next {
@@ -2883,6 +2906,7 @@ impl<H: HttpService> ConnGroupSource<H> {
         };
 
         let mut finished = false;
+        let mut force_remove = false;
         match cmd {
             OutboundCmd::Respond {
                 mut head,
@@ -2952,6 +2976,7 @@ impl<H: HttpService> ConnGroupSource<H> {
                     let _ = h2.reset_stream(stream_id, H2ErrorCode::from_protocol_error(error));
                 }
                 finished = true;
+                force_remove = true;
             }
             OutboundCmd::SendError {
                 status,
@@ -2973,16 +2998,20 @@ impl<H: HttpService> ConnGroupSource<H> {
             if let Some(s) = conn.streams.get_mut(&gen_id) {
                 s.response_done = true;
             }
-            let can_remove = conn
-                .streams
-                .get(&gen_id)
-                .is_some_and(|s| s.request_ended || !s.method.is_client_streaming());
+            let can_remove = force_remove
+                || conn
+                    .streams
+                    .get(&gen_id)
+                    .is_some_and(|s| s.request_ended || !s.method.is_client_streaming());
             if can_remove {
                 conn.h2_id_to_gen.remove(&stream_id);
-                if let Some(s) = conn.streams.remove(&gen_id)
-                    && let Some(src) = &s.subgraph_source
-                {
-                    src.complete();
+                if let Some(s) = conn.streams.remove(&gen_id) {
+                    if force_remove {
+                        s.cancel_handle.cancel();
+                    }
+                    if let Some(src) = &s.subgraph_source {
+                        src.complete();
+                    }
                 }
             }
         }
@@ -3108,7 +3137,7 @@ impl<H: HttpService> ConnGroupSource<H> {
         let Some(io) = state.io.upgrade() else {
             if let Some(mut conn) = state.conns.remove(conn_slot) {
                 conn.transport.close_socket(None);
-                state.counters.dec_active_connections();
+                state.counters.release_tcp_connection();
             }
             return;
         };
@@ -3174,7 +3203,7 @@ impl<H: HttpService> ConnGroupSource<H> {
                 }
             }
             conn.transport.close_socket(Some(&io));
-            state.counters.dec_active_connections();
+            state.counters.release_tcp_connection();
         }
     }
 
@@ -3239,6 +3268,7 @@ impl<H: HttpService> ConnGroupSource<H> {
                 if conn.closing_after_tx
                     && conn.tx_plain.is_empty()
                     && conn.tx_wire.is_empty()
+                    && conn.in_flight_tx.is_none()
                     && !*close_notify_sent
                     && pending_control_alert.is_none()
                 {
@@ -3314,6 +3344,7 @@ impl<H: HttpService> ConnGroupSource<H> {
             if let TcpTransport::Tls {
                 driver,
                 pending_control_alert,
+                close_notify_sent,
                 ..
             } = &mut conn.transport
                 && let Some(alert) = pending_control_alert.take()
@@ -3332,6 +3363,9 @@ impl<H: HttpService> ConnGroupSource<H> {
                     frame,
                 ) {
                     Ok(op_id) => {
+                        if alert == CLOSE_NOTIFY_ALERT {
+                            *close_notify_sent = true;
+                        }
                         conn.in_flight_tx = Some(op_id);
                         state.in_flight_ops += 1;
                     }
@@ -3505,6 +3539,18 @@ impl<H: HttpService> ConnGroupSource<H> {
         }
 
         state.completed = true;
+        // Release any unaccepted sockets that raced shard completion.
+        let io_ref = state.io.upgrade();
+        while let Some(ev) = state.control_rx.poll() {
+            if let ShardControl::AcceptSocket(sock) = ev {
+                if let Some(io) = &io_ref {
+                    io.forget_socket(raw_sock(&sock));
+                }
+                state.counters.release_tcp_connection();
+                drop(sock);
+            }
+        }
+        drop(io_ref);
         if let Some(t) = state.goaway_grace_timer.take() {
             t.cancel();
         }

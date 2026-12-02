@@ -294,8 +294,10 @@ impl<H: HttpService> TcpListenerSource<H> {
 
         match result {
             Ok(sock) => {
-                let active = state.counters.active_connections() as usize;
-                if active >= state.config.max_connections {
+                if !state
+                    .counters
+                    .try_reserve_tcp_connection(state.config.max_connections)
+                {
                     state.counters.inc_rejected_at_cap();
                     if let Some(io) = state.io.upgrade() {
                         io.forget_socket(raw_sock(&sock));
@@ -328,6 +330,7 @@ impl<H: HttpService> TcpListenerSource<H> {
                     if let Some(io) = state.io.upgrade() {
                         io.forget_socket(raw_sock(&sock));
                     }
+                    state.counters.release_tcp_connection();
                     return;
                 }
                 let idx = state.next_shard % state.shards.len();
@@ -345,6 +348,7 @@ impl<H: HttpService> TcpListenerSource<H> {
                     if let Some(io) = state.io.upgrade() {
                         io.forget_socket(raw_sock(&sock));
                     }
+                    state.counters.release_tcp_connection();
                     return;
                 };
 
@@ -371,6 +375,7 @@ impl<H: HttpService> TcpListenerSource<H> {
                     if let Some(io) = state.io.upgrade() {
                         io.forget_socket(raw_sock(&sock));
                     }
+                    state.counters.release_tcp_connection();
                     state.barrier.component_done();
                     return;
                 }
