@@ -76,9 +76,6 @@ impl DeadLetterSettings {
         if !(Self::MIN_CHUNK_SIZE..=Self::MAX_CHUNK_SIZE).contains(&self.chunk_size) {
             return Err(DeadLetterSettingsError::ChunkSize(self.chunk_size));
         }
-        if !(1..=Self::MAX_POOL_CAPACITY).contains(&self.pool_capacity) {
-            return Err(DeadLetterSettingsError::PoolCapacity(self.pool_capacity));
-        }
         Ok(())
     }
 }
@@ -335,6 +332,7 @@ impl DeadLetterQueue {
         handler: impl Fn(FrameBox, DeadLetterReason) + Send + Sync + 'static,
     ) -> (Arc<Self>, DeadLetterHandle) {
         Self::build(Arc::new(handler), DeadLetterSettings::default())
+            .expect("the default dead-letter settings are valid")
     }
 
     /// A queue with `settings`, or the error naming the setting that is out of range.
@@ -343,13 +341,18 @@ impl DeadLetterQueue {
         settings: DeadLetterSettings,
     ) -> Result<(Arc<Self>, DeadLetterHandle), DeadLetterSettingsError> {
         settings.validate()?;
-        Ok(Self::build(Arc::new(handler), settings))
+        Self::build(Arc::new(handler), settings)
     }
 
-    /// `settings` must be valid.
-    fn build(handler: Handler, settings: DeadLetterSettings) -> (Arc<Self>, DeadLetterHandle) {
+    /// `settings.chunk_size` must already be valid. The pool capacity is refused by
+    /// [`FrameManager::with_capacity`] before any queue is allocated.
+    fn build(
+        handler: Handler,
+        settings: DeadLetterSettings,
+    ) -> Result<(Arc<Self>, DeadLetterHandle), DeadLetterSettingsError> {
+        let mut wrappers = FrameManager::with_capacity(settings.pool_capacity)
+            .map_err(|error| DeadLetterSettingsError::PoolCapacity(error.requested))?;
         let queue = MpscQueue::new(settings.chunk_size);
-        let mut wrappers = FrameManager::with_capacity(settings.pool_capacity);
         let recycler = wrappers.recycler();
         let created = FrameFactory::new(
             move |id_hash, letter| {
@@ -385,7 +388,7 @@ impl DeadLetterQueue {
             inbox,
             downstream: DownstreamSlot::new(),
         });
-        (source, handle)
+        Ok((source, handle))
     }
 
     #[inline]
