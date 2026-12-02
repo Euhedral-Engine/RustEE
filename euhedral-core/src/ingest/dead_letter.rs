@@ -17,6 +17,7 @@ use crate::frames::{Frame, FrameBox, FrameError, FrameHeader};
 use crate::ingest::QueueIngestSink;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 type Handler = Arc<dyn Fn(FrameBox, DeadLetterReason) + Send + Sync>;
 
@@ -80,7 +81,8 @@ impl DeadLetterHandle {
         if !frame.is_alive() {
             return;
         }
-        let mut header = FrameHeader::new(0);
+        // The wrapper's own switch, never the frame's: killing a wrapper must not kill the frame's job.
+        let mut header = FrameHeader::with_kill_switch(0, Some(Arc::new(AtomicBool::new(false))));
         header.set_routing_hash(frame.header().routing_hash());
         let wrapper = FrameBox::new(
             header,
