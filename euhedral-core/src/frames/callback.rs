@@ -132,7 +132,7 @@ mod tests {
         receiver: CallbackReceiver<u64, String>,
         calls: Arc<AtomicUsize>,
     ) -> FrameManager<u64, Frame64> {
-        let mut manager = FrameManager::with_capacity(8);
+        let mut manager = FrameManager::with_capacity(8).unwrap();
         let recycler = manager.recycler();
         let function: Callback<u64, String> = Arc::new(move |value| {
             calls.fetch_add(1, Ordering::Relaxed);
@@ -222,7 +222,7 @@ mod tests {
     #[test]
     fn a_failed_frame_goes_back_to_its_pool_without_a_result() {
         let (receiver, received) = channel();
-        let mut manager = FrameManager::<u64, Frame64>::with_capacity(8);
+        let mut manager = FrameManager::<u64, Frame64>::with_capacity(8).unwrap();
         let mut frame =
             CallbackFrame::with_recycler(1, 7, label(), receiver, Some(manager.recycler()), None);
         frame.execute().unwrap();

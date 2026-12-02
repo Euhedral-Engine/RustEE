@@ -2133,7 +2133,7 @@ mod tests {
 
     #[test]
     fn frame_manager_checkout_resets_header_so_unordered_never_sticks() {
-        let mut manager = FrameManager::<(), HttpFrame<TestBehavior>>::with_capacity(4);
+        let mut manager = FrameManager::<(), HttpFrame<TestBehavior>>::with_capacity(4).unwrap();
         let outbound = MpscQueue::<OutboundCmd>::bounded(8);
         let mut out_rx = outbound.consumer();
         let control = MpscQueue::<ControlEvent>::with_pool(8, 2);
@@ -2246,7 +2246,7 @@ mod tests {
 
     #[test]
     fn http_frame_lifecycle_auto_500_error_path_credit_wakeup_and_header_reuse() {
-        let mut manager = FrameManager::<(), HttpFrame<TestBehavior>>::with_capacity(4);
+        let mut manager = FrameManager::<(), HttpFrame<TestBehavior>>::with_capacity(4).unwrap();
         let outbound = MpscQueue::<OutboundCmd>::bounded(8);
         let mut out_rx = outbound.consumer();
         let control = MpscQueue::<ControlEvent>::with_pool(8, 2);
@@ -2574,7 +2574,7 @@ mod tests {
 
     #[test]
     fn fail_from_frame_delivers_via_control_inbox_even_when_outbound_is_full() {
-        let mut manager = FrameManager::<(), HttpFrame<TestBehavior>>::with_capacity(2);
+        let mut manager = FrameManager::<(), HttpFrame<TestBehavior>>::with_capacity(2).unwrap();
         let outbound = MpscQueue::<OutboundCmd>::bounded(1);
         let control = MpscQueue::<ControlEvent>::with_pool(8, 2);
         let mut ctrl_rx = control.consumer();
