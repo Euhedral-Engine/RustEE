@@ -562,7 +562,13 @@ fn a_reused_wrapper_is_rebuilt_from_its_new_frame() {
     wrappers[0]
         .header_mut()
         .set_routing_policy(RoutingPolicy::CacheLocal);
+    let cloned_switch = wrappers[0]
+        .header()
+        .kill_switch()
+        .cloned()
+        .expect("a switch");
     wrappers[0].kill();
+    assert!(cloned_switch.load(Ordering::SeqCst));
     run(wrappers);
 
     let mut header = FrameHeader::new(1);
@@ -581,6 +587,10 @@ fn a_reused_wrapper_is_rebuilt_from_its_new_frame() {
         RoutingPolicy::SocketLocal
     );
     assert!(wrappers[0].is_alive(), "a reused wrapper starts alive");
+    assert!(
+        cloned_switch.load(Ordering::SeqCst),
+        "reuse must not revive a switch someone cloned"
+    );
     run(wrappers);
     assert_eq!(seen.per_id[1].load(Ordering::SeqCst), 1);
 }
