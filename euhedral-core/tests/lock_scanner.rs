@@ -729,109 +729,19 @@ fn without_comments(text: &str) -> String {
         .join("\n")
 }
 
-/// The text an attribute that ends at `from` covers: the rest of the file for an inner attribute, else the next item (up
-/// to the `;` or through the matching `}`).
-fn attribute_scope(text: &str, from: usize, inner: bool) -> &str {
-    if inner {
-        return &text[from..];
-    }
-    let mut depth = 0_usize;
-    let mut braces = 0_usize;
-    for (at, character) in text[from..].char_indices() {
-        match character {
-            '(' | '[' => depth += 1,
-            ')' | ']' => depth = depth.saturating_sub(1),
-            '{' if depth == 0 => braces += 1,
-            '}' if depth == 0 && braces > 0 => {
-                braces -= 1;
-                if braces == 0 {
-                    return &text[from..from + at + 1];
-                }
-            }
-            ';' if depth == 0 && braces == 0 => return &text[from..from + at + 1],
-            _ => {}
-        }
-    }
-    &text[from..]
-}
-
 /// The lifecycle method `code` calls (`.name(` or `::name(`), if any. An executor's own `AbstractExecutor::execute(`
-/// runs a frame under a lattice executor, which the ban allows, so that spelling is not a call of the frame's.
+/// runs a frame under a lattice executor, which the ban allows, and a `BufferPool` is recycled with `pool.recycle(`,
+/// so neither spelling is a call of a frame's method.
 fn calls_lifecycle(code: &str) -> Option<&'static str> {
-    let code = code.replace("AbstractExecutor::execute(", "");
+    let code = code
+        .replace("AbstractExecutor::execute(", "")
+        .replace("pool.recycle(", "");
     LIFECYCLE_METHODS.iter().copied().find(|method| {
         [".", "::"].iter().any(|prefix| {
             code.contains(&format!("{prefix}{method}("))
                 || code.contains(&format!("{prefix}{method}::<"))
         })
     })
-}
-
-/// Where a source allows `clippy::disallowed_methods`, beyond the items it declares itself.
-#[derive(Default)]
-struct AllowReach {
-    /// Problems in the source's own text: an allow whose scope calls a lifecycle method.
-    problems: Vec<String>,
-    /// The source has an inner allow: it covers every file of the module (the crate, for a crate root).
-    inner: bool,
-    /// Out-of-line modules (`mod name;`) an allow covers.
-    modules: Vec<String>,
-}
-
-/// The `allow` or `expect` of `clippy::disallowed_methods` in a non-core source, and what each covers.
-fn allow_reach(path: &str, text: &str) -> AllowReach {
-    let mut reach = AllowReach::default();
-    let text = without_comments(text);
-    for keyword in ["allow(", "expect("] {
-        let mut from = 0;
-        while let Some(at) = text[from..].find(keyword) {
-            let start = from + at;
-            from = start + keyword.len();
-            let body = balanced(&text, start + keyword.len() - 1);
-            if !body.contains("clippy::disallowed_methods") {
-                continue;
-            }
-            // An inner attribute (also inside a `cfg_attr`) covers the rest of the file.
-            let before = &text[..start];
-            let inner = before.rfind("#![") > before.rfind("#[");
-            let after = text[start..]
-                .find(']')
-                .map_or(start, |close| start + close + 1);
-            let scope = attribute_scope(&text, after, inner);
-            reach.inner |= inner;
-            if let Some(method) = calls_lifecycle(scope) {
-                let line = before.matches('\n').count() + 1;
-                reach.problems.push(format!(
-                    "{path}:{line}: `{keyword}clippy::disallowed_methods)` covers a call of `{method}`: drive the frame with a lattice or DefaultExecutor"
-                ));
-            }
-            if let Some(declaration) = scope.trim().strip_suffix(';')
-                && let Some((_, name)) = declaration.rsplit_once("mod ")
-            {
-                reach.modules.push(name.trim().to_owned());
-            }
-        }
-    }
-    reach
-}
-
-/// The files an out-of-line module `name` declared in `file` is made of: its own file and everything below it.
-fn module_files(file: &Path, name: &str) -> Vec<PathBuf> {
-    let dir = file.parent().expect("a file has a directory");
-    let own = file.file_stem().map(PathBuf::from).unwrap_or_default();
-    let mut found = Vec::new();
-    for base in [dir.to_owned(), dir.join(own)] {
-        for candidate in [
-            base.join(format!("{name}.rs")),
-            base.join(name).join("mod.rs"),
-        ] {
-            if candidate.is_file() {
-                found.push(candidate);
-            }
-        }
-        collect_all(&base.join(name), &mut found);
-    }
-    found
 }
 
 #[test]
@@ -883,7 +793,7 @@ fn no_other_clippy_configuration_can_shadow_the_files() {
 }
 
 #[test]
-fn no_source_outside_core_allows_a_lifecycle_call() {
+fn no_source_outside_core_calls_a_lifecycle_method() {
     let manifest =
         fs::read_to_string(workspace().join("Cargo.toml")).expect("the workspace manifest");
     let mut found = Vec::new();
@@ -899,47 +809,44 @@ fn no_source_outside_core_allows_a_lifecycle_call() {
         for dir in ["src", "tests", "examples", "benches"] {
             collect_all(&root.join(dir), &mut files);
         }
-        let relative = |file: &Path| {
-            let inside = file.strip_prefix(&root).expect("under the member");
-            format!("{member}/{}", inside.to_string_lossy().replace('\\', "/"))
-        };
-        for file in &files {
-            let text = fs::read_to_string(file).expect("a readable source file");
-            let path = relative(file);
-            let reach = allow_reach(&path, &text);
-            found.extend(reach.problems);
-            // What an allow reaches beyond the file's own text: the modules it covers, and for a crate root the crate.
-            let mut covered: Vec<PathBuf> = reach
-                .modules
-                .iter()
-                .flat_map(|name| module_files(file, name))
-                .collect();
-            let is_crate_root = file.parent() == Some(root.join("src").as_path())
-                && matches!(
-                    file.file_name().and_then(|name| name.to_str()),
-                    Some("lib.rs" | "main.rs")
-                );
-            if reach.inner && is_crate_root {
-                collect_all(&root.join("src"), &mut covered);
-            }
-            for other in covered.into_iter().filter(|other| other != file) {
-                let text = fs::read_to_string(&other).expect("a readable source file");
-                if let Some(method) = calls_lifecycle(&without_comments(&text)) {
-                    found.push(format!(
-                        "{}: a call of `{method}` is covered by an allow of clippy::disallowed_methods in {path}",
-                        relative(&other)
-                    ));
-                }
+        for file in files {
+            let text = fs::read_to_string(&file).expect("a readable source file");
+            if let Some(method) = calls_lifecycle(&without_comments(&text)) {
+                let inside = file.strip_prefix(&root).expect("under the member");
+                found.push(format!(
+                    "{member}/{}: a call of `{method}`: drive the frame with a lattice or DefaultExecutor",
+                    inside.to_string_lossy().replace('\\', "/")
+                ));
             }
         }
     }
     found.sort();
-    found.dedup();
     assert!(found.is_empty(), "{}", found.join("\n"));
 }
 
 #[test]
-fn the_clippy_check_finds_a_dropped_path_a_ruined_core_file_and_a_covering_allow() {
+fn a_lifecycle_call_is_found_whatever_allows_surround_it() {
+    for call in [
+        "f.execute(h)",
+        "Frame::do_finally(f)",
+        "x.do_finally_with_error(e)",
+        "T::recycle(f)",
+        "f.execute::<T>(h)",
+    ] {
+        assert!(calls_lifecycle(call).is_some(), "{call}");
+    }
+    for fine in [
+        "AbstractExecutor::execute(e, f)",
+        "fn execute(&mut self)",
+        "// f.execute(h)",
+        "executed(f)",
+    ] {
+        assert!(calls_lifecycle(&without_comments(fine)).is_none(), "{fine}");
+    }
+}
+
+#[test]
+fn the_clippy_check_finds_a_dropped_path_and_a_ruined_core_file() {
     let ban: String = lifecycle_paths()
         .iter()
         .map(|path| format!("    {{ path = \"{path}\", reason = \"r\" }},\n"))
@@ -966,29 +873,4 @@ fn the_clippy_check_finds_a_dropped_path_a_ruined_core_file_and_a_covering_allow
     let thin_core = [member(CORE, Some("disallowed-methods = [\n]\n"))];
     assert_eq!(clippy_problems(&root, &thin_core).len(), 1);
     assert_eq!(clippy_problems(&root, &[member(CORE, None)]).len(), 1);
-
-    let allow = "#[allow(clippy::disallowed_methods, reason = \"x\")]\nfn run(f: &mut F) {\n    f.execute();\n}\n";
-    assert_eq!(allow_reach("a.rs", allow).problems.len(), 1);
-    let file_level = "#![allow(clippy::disallowed_methods)]\nfn run() { Self::recycle(f); }\n";
-    assert_eq!(allow_reach("a.rs", file_level).problems.len(), 1);
-    let test_level = "#![cfg_attr(\n    test,\n    allow(clippy::disallowed_methods)\n)]\nmod a;\nfn run() { f.execute(); }\n";
-    assert_eq!(allow_reach("a.rs", test_level).problems.len(), 1);
-    let crate_wide = allow_reach(
-        "lib.rs",
-        "#![cfg_attr(test, allow(clippy::disallowed_methods))]\nmod a;\n",
-    );
-    assert!(crate_wide.inner && crate_wide.problems.is_empty());
-    let module = allow_reach(
-        "lib.rs",
-        "#[allow(clippy::disallowed_methods, reason = \"x\")]\nmod tests;\nmod b;\n",
-    );
-    assert_eq!(module.modules, ["tests"]);
-    assert!(!module.inner);
-    let elsewhere = "#[allow(clippy::disallowed_methods, reason = \"x\")]\nfn a() { park(); }\nfn b(f: F) { f.do_finally(); }\n";
-    assert!(allow_reach("a.rs", elsewhere).problems.is_empty());
-    let executor = "#[allow(clippy::disallowed_methods)]\nfn a(e: &E, f: &mut F) { AbstractExecutor::execute(e, f); }\n";
-    assert!(allow_reach("a.rs", executor).problems.is_empty());
-    let mut commented = String::from("#[allow(clippy::disallowed_methods)]\nfn a() {}\n");
-    commented.push_str("// f.execute();\n");
-    assert!(allow_reach("a.rs", &commented).problems.is_empty());
 }

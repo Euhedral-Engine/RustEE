@@ -748,6 +748,7 @@ impl Drop for EndingScope {
     }
 }
 
+// The one place outside a worker that ends a frame the graph itself built; it is removed later.
 /// Ends a frame in place, on the thread that found its sink refusing it, with a flat stack. The end may conclude a
 /// quantum, whose `retire` may drop the last reference of another quantum, whose frame the sink refuses in turn, and
 /// so on, and a stage may release its own gate on every run. The outermost call on a thread drains a list instead:
@@ -1011,13 +1012,14 @@ impl<Q> std::error::Error for StartError<Q> {
 ///   owner must complete the `Completions` first. A [`GraphRuntime`] clone someone else holds keeps the pool; a stage's
 ///   host completion, and any other operation the application registered, is the application's own; and
 ///   [`Completions::pending`] is no signal (it drops when a frame is handed out, which can be before the frame ends).
-pub struct StageGraph<Q, L: DeviceQueue + ?Sized = dyn DeviceQueue> {
+pub struct StageGraph<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static = dyn DeviceQueue>
+{
     core: Arc<Core<Q, L>>,
     /// Retired runs, for the next quanta.
     runs: Pool<Arc<Run<Q, L>>>,
 }
 
-impl<Q, L: DeviceQueue + ?Sized> fmt::Debug for StageGraph<Q, L> {
+impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> fmt::Debug for StageGraph<Q, L> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StageGraph")
             .field("stages", &self.core.spec.stages.len())
@@ -1032,7 +1034,7 @@ impl<Q, L: DeviceQueue + ?Sized> fmt::Debug for StageGraph<Q, L> {
 /// Field order is a guarantee: fields drop in declaration order, and `runtime` (which holds the lane pool) is first, so
 /// it is released before `stages` drop. Whatever a stage's own state does as it drops (an owner's token that starts
 /// tearing the lanes down) finds the graph holding none of the runtime's lanes through `Core`.
-struct Core<Q, L: DeviceQueue + ?Sized> {
+struct Core<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
     runtime: GraphRuntime<L>,
     spec: StageGraphSpec,
     stages: Vec<Arc<dyn Stage<Q, L>>>,
@@ -1480,6 +1482,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Core<Q, L> {
             .unwrap_or_else(|| GraphFrame::new(self.frames.returns()));
         frame.run = Some(run.clone());
         frame.kind = kind;
+        frame.kill_switch = header.kill_switch().cloned();
         *frame.header_mut() = header;
         frame
     }
@@ -1834,7 +1837,7 @@ impl LaneTable {
 /// Field order is a guarantee: fields drop in declaration order, and `retry_wakes` (each holds the lane pool) comes
 /// before `core`, whose drop (when this is the last run) drops the stages. A run's own lane references are therefore
 /// released before any stage state drops.
-struct Run<Q, L: DeviceQueue + ?Sized> {
+struct Run<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
     /// Each stage's wake-up for when it answers `Retry`.
     retry_wakes: Box<[Arc<RetryWake<L>>]>,
     core: Arc<Core<Q, L>>,
@@ -3572,8 +3575,50 @@ enum Kind {
     Retired,
 }
 
+/// How a frame's run ends once the frame is back in the pool.
+enum Ending {
+    /// The run's count of the frame is dropped if `finish` says so.
+    Stage {
+        finish: bool,
+    },
+    /// The count is dropped.
+    Finish,
+    /// The quantum may be concluded.
+    Conclude,
+    /// The boundary is settled, then the quantum may be concluded.
+    SettleBoundaryAndConclude,
+    /// A host completion a kill ended before it was ready: the quantum's live count passes to the wait for it.
+    HostWork(StageId, Box<dyn Ready>, Option<Marker>),
+    /// The marker of a stage's work holds the quantum until it is reached.
+    DeviceWork(StageId, Marker),
+    Nothing,
+}
+
+impl Ending {
+    fn settle<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static>(
+        self,
+        run: &Arc<Run<Q, L>>,
+    ) {
+        match self {
+            Self::Stage { finish: false } | Self::Nothing => {}
+            Self::Stage { finish: true } | Self::Finish => run.finish_one(Ends::OwnFrame),
+            Self::Conclude => run.conclude(),
+            Self::SettleBoundaryAndConclude => {
+                run.settle_boundary();
+                run.conclude();
+            }
+            Self::HostWork(stage, host, holds) => run.hold_host_work(stage, host, holds),
+            Self::DeviceWork(stage, marker) => {
+                if !run.hold_device_work(stage, marker, false) {
+                    run.finish_one(Ends::OwnFrame);
+                }
+            }
+        }
+    }
+}
+
 /// The one frame type of a graph, pooled: a stage, an arrival, a boundary or a retirement, by its [`Kind`].
-struct GraphFrame<Q, L: DeviceQueue + ?Sized> {
+struct GraphFrame<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
     /// The run it serves, while it is in flight.
     run: Option<Arc<Run<Q, L>>>,
     kind: Kind,
@@ -3591,6 +3636,8 @@ struct GraphFrame<Q, L: DeviceQueue + ?Sized> {
     host: Arc<HostBack>,
     /// Set on a stage frame the sink refused and that runs in place: its execute comes before its end.
     runs_first: bool,
+    /// The frame's kill switch, kept for a drop that settles the run without the header.
+    kill_switch: Option<Arc<AtomicBool>>,
     /// The next frame of the thread's pending list while this one waits there (see [`end_in_place`]).
     next: Option<Box<dyn EndsInPlace + Send>>,
     pool: Weak<Producer<TypedFrame<GraphFrame<Q, L>>, Multi>>,
@@ -3610,6 +3657,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GraphFrame<Q, 
                 holds: None,
                 host: Arc::new(HostBack::new()),
                 runs_first: false,
+                kill_switch: None,
                 next: None,
                 pool,
             },
@@ -3628,71 +3676,65 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GraphFrame<Q, 
     /// Ends a frame that ran, or was skipped dead: settles its run, then returns the frame to the pool.
     fn finish(mut frame: TypedFrame<Self>) {
         let alive = frame.is_alive();
-        let Some(run) = frame.run.take() else {
-            Self::return_to_pool(frame);
-            return;
-        };
-        // A completion a kill ended, and the marker of its stage's work: the quantum is held until it is reached.
-        let mut device_work = None;
-        // A host completion a kill ended before it was ready, with the marker of its stage's work.
-        let mut host_work = None;
-        let finish = match frame.kind {
-            Kind::Stage(stage) => {
-                let held = frame.held.load(Ordering::Relaxed);
-                run.stage_ended(stage, frame.result.take(), &frame.inputs, alive, held)
-            }
+        let ending = frame.take_ending(alive);
+        // Recycled first, so the wait the ending may make can take this frame from the pool.
+        Self::return_to_pool(frame);
+        if let Some((run, ending)) = ending {
+            ending.settle(&run);
+        }
+    }
+
+    /// Takes the run out of the frame and says how it ends (see [`Ending`]); `None` for a frame serving no run.
+    fn take_ending(&mut self, alive: bool) -> Option<(Arc<Run<Q, L>>, Ending)> {
+        let run = self.run.take()?;
+        let ending = match self.kind {
+            Kind::Stage(stage) => Ending::Stage {
+                finish: run.stage_ended(
+                    stage,
+                    self.result.take(),
+                    &self.inputs,
+                    alive,
+                    self.held.load(Ordering::Relaxed),
+                ),
+            },
             Kind::Completions(stage) => {
                 run.completed(stage, alive);
-                if !alive {
-                    match frame.host.take() {
-                        Some(host) => host_work = Some((stage, host, frame.holds)),
-                        None => device_work = frame.holds.map(|marker| (stage, marker)),
-                    }
+                // A completion a kill ended: the quantum is held until what it waited for is reached.
+                if alive {
+                    Ending::Finish
+                } else if let Some(host) = self.host.take() {
+                    Ending::HostWork(stage, host, self.holds)
+                } else {
+                    self.device_ending(stage)
                 }
-                true
             }
-            Kind::HostWork(stage) => {
-                device_work = frame.holds.map(|marker| (stage, marker));
-                true
-            }
-            Kind::DeviceWork => true,
-            Kind::External(index) => run.external_reached(index, alive),
-            Kind::Retry(stage) => run.retry_woke(stage, alive),
+            Kind::HostWork(stage) => self.device_ending(stage),
+            Kind::DeviceWork => Ending::Finish,
+            Kind::External(index) => Ending::Stage {
+                finish: run.external_reached(index, alive),
+            },
+            Kind::Retry(stage) => Ending::Stage {
+                finish: run.retry_woke(stage, alive),
+            },
             Kind::Boundary => {
-                let last = run.boundary_left.fetch_sub(1, Ordering::AcqRel) == 1;
-                Self::return_to_pool(frame);
-                if last {
-                    run.conclude();
+                if run.boundary_left.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    Ending::Conclude
+                } else {
+                    Ending::Nothing
                 }
-                return;
             }
-            Kind::Retire => {
-                Self::return_to_pool(frame);
-                run.conclude();
-                return;
-            }
-            Kind::Retired => {
-                Self::return_to_pool(frame);
-                run.settle_boundary();
-                run.conclude();
-                return;
-            }
-            Kind::Idle => false,
+            Kind::Retire => Ending::Conclude,
+            Kind::Retired => Ending::SettleBoundaryAndConclude,
+            Kind::Idle => Ending::Nothing,
         };
-        // Recycled first, so the wait below can take this frame from the pool.
-        Self::return_to_pool(frame);
-        if let Some((stage, host, holds)) = host_work {
-            // The quantum's live count passes to the wait.
-            run.hold_host_work(stage, host, holds);
-            return;
-        }
-        if let Some((stage, marker)) = device_work
-            && run.hold_device_work(stage, marker, false)
-        {
-            return;
-        }
-        if finish {
-            run.finish_one(Ends::OwnFrame);
+        Some((run, ending))
+    }
+
+    /// The ending of a frame whose stage's work marker (`holds`) may still hold the quantum.
+    fn device_ending(&self, stage: StageId) -> Ending {
+        match self.holds {
+            Some(marker) => Ending::DeviceWork(stage, marker),
+            None => Ending::Finish,
         }
     }
 
@@ -3721,10 +3763,29 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GraphFrame<Q, 
         body.holds = None;
         drop(body.host.take());
         body.runs_first = false;
+        body.kill_switch = None;
         body.held.store(false, Ordering::Relaxed);
         *header = FrameHeader::new(0);
         if let Some(pool) = body.pool.upgrade() {
             let _ = pool.offer(frame);
+        }
+    }
+}
+
+/// A frame dropped while it still serves a run (its source gave it up, or a sink lost it) settles the run as finishing
+/// it does, by its kill switch, so the quantum retires. A frame that went back to the pool serves none.
+impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Drop for GraphFrame<Q, L> {
+    fn drop(&mut self) {
+        let alive = self
+            .kill_switch
+            .as_ref()
+            .is_none_or(|switch| !switch.load(Ordering::Acquire));
+        let Some((run, ending)) = self.take_ending(alive) else {
+            return;
+        };
+        // Contained: a panic of the settling must not unwind out of a drop, and its payload's drop is guarded too.
+        if let Err(panic) = catch_unwind(AssertUnwindSafe(|| ending.settle(&run))) {
+            let _ = catch_unwind(AssertUnwindSafe(|| drop(panic)));
         }
     }
 }
@@ -4233,12 +4294,29 @@ mod tests {
     type RanWith = (Option<u16>, Vec<(u16, u64)>);
 
     #[derive(Clone, Default)]
-    struct Token(Arc<AtomicBool>);
+    struct Token(Arc<AtomicBool>, Arc<AtomicBool>);
 
     impl Ready for Token {
         fn is_ready(&mut self) -> bool {
+            assert!(!self.1.load(Ordering::Acquire), "the host query panics");
             self.0.load(Ordering::Acquire)
         }
+    }
+
+    #[test]
+    fn a_host_completion_whose_query_panics_still_retires_its_quantum() {
+        let h = Harness::new(1);
+        let token = Token::default();
+        token.1.store(true, Ordering::Release);
+        let graph = h.graph(&[(None, &[], Act::Host(token.clone()))], &[]);
+        let _ = graph.start(1, alive(), Vec::new());
+        h.pump();
+        assert_eq!(h.ran(1), [0]);
+        assert!(
+            !h.retired(1).is_empty(),
+            "the quantum never retired: live = {}",
+            graph.live()
+        );
     }
 
     #[derive(Clone)]
@@ -7917,10 +7995,12 @@ mod tests {
         )
         .unwrap();
         let _ = graph.start(1, alive(), Vec::new());
+        let refused = graph.refused_foreign();
+        assert!(refused >= 1, "the sink handed back a foreign frame");
         assert_eq!(
             counts.dropped.load(Ordering::Acquire),
-            1,
-            "the handed-back frame was dropped"
+            refused,
+            "every handed-back frame was dropped"
         );
         assert_eq!(
             counts.lifecycle.load(Ordering::Acquire),
@@ -7928,8 +8008,11 @@ mod tests {
             "no lifecycle method of the foreign frame ran"
         );
         assert_eq!(graph.contained_panics(), 0);
-        assert_eq!(graph.refused_foreign(), 1);
-        assert_eq!(graph.live(), 1, "the graph's own frame is lost");
+        assert_eq!(
+            graph.live(),
+            0,
+            "the graph's own frame, lost by the sink, settled its run when it dropped"
+        );
     }
 
     /// A later quantum's stage that submitted on a lane after this one ran covers its marker with this quantum's
