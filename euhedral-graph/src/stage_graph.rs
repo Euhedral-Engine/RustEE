@@ -1482,7 +1482,6 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Core<Q, L> {
             .unwrap_or_else(|| GraphFrame::new(self.frames.returns()));
         frame.run = Some(run.clone());
         frame.kind = kind;
-        frame.kill_switch = header.kill_switch().cloned();
         *frame.header_mut() = header;
         frame
     }
@@ -3636,8 +3635,6 @@ struct GraphFrame<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
     host: Arc<HostBack>,
     /// Set on a stage frame the sink refused and that runs in place: its execute comes before its end.
     runs_first: bool,
-    /// The frame's kill switch, kept for a drop that settles the run without the header.
-    kill_switch: Option<Arc<AtomicBool>>,
     /// The next frame of the thread's pending list while this one waits there (see [`end_in_place`]).
     next: Option<Box<dyn EndsInPlace + Send>>,
     pool: Weak<Producer<TypedFrame<GraphFrame<Q, L>>, Multi>>,
@@ -3657,7 +3654,6 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GraphFrame<Q, 
                 holds: None,
                 host: Arc::new(HostBack::new()),
                 runs_first: false,
-                kill_switch: None,
                 next: None,
                 pool,
             },
@@ -3763,7 +3759,6 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GraphFrame<Q, 
         body.holds = None;
         drop(body.host.take());
         body.runs_first = false;
-        body.kill_switch = None;
         body.held.store(false, Ordering::Relaxed);
         *header = FrameHeader::new(0);
         if let Some(pool) = body.pool.upgrade() {
@@ -3772,16 +3767,18 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GraphFrame<Q, 
     }
 }
 
-/// A frame dropped while it still serves a run (its source gave it up, or a sink lost it) settles the run as finishing
-/// it does, by its kill switch, so the quantum retires. A frame that went back to the pool serves none.
+/// A frame dropped while it still serves a run (its source gave it up, or a sink lost it) is only cleaned up: it ends
+/// the run's quantum as failed, never alive, and registers no wait and offers no next stage, so that the quantum retires
+/// without any forward work on the dropping thread. A frame that went back to the pool serves no run.
 impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Drop for GraphFrame<Q, L> {
     fn drop(&mut self) {
-        let alive = self
-            .kill_switch
-            .as_ref()
-            .is_none_or(|switch| !switch.load(Ordering::Acquire));
-        let Some((run, ending)) = self.take_ending(alive) else {
+        let Some((run, ending)) = self.take_ending(false) else {
             return;
+        };
+        let ending = match ending {
+            // No wait is registered: the quantum ends now, and the wait it would have held is dropped.
+            Ending::HostWork(..) | Ending::DeviceWork(..) => Ending::Finish,
+            other => other,
         };
         // Contained: a panic of the settling must not unwind out of a drop, and its payload's drop is guarded too.
         if let Err(panic) = catch_unwind(AssertUnwindSafe(|| ending.settle(&run))) {
@@ -7995,11 +7992,14 @@ mod tests {
         )
         .unwrap();
         let _ = graph.start(1, alive(), Vec::new());
-        let refused = graph.refused_foreign();
-        assert!(refused >= 1, "the sink handed back a foreign frame");
+        assert_eq!(
+            graph.refused_foreign(),
+            2,
+            "only the first stage and the retirement that concludes its quantum reached the sink: the lost frame offered no next stage"
+        );
         assert_eq!(
             counts.dropped.load(Ordering::Acquire),
-            refused,
+            2,
             "every handed-back frame was dropped"
         );
         assert_eq!(
@@ -8011,7 +8011,7 @@ mod tests {
         assert_eq!(
             graph.live(),
             0,
-            "the graph's own frame, lost by the sink, settled its run when it dropped"
+            "the graph's own frame, lost by the sink, retired its quantum when it dropped, without forward work"
         );
     }
 
