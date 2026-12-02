@@ -1,6 +1,6 @@
 # `euhedral-memory` (Layer 5)
 
-[`euhedral-memory`](../../../../euhedral-memory/src/lib.rs) sits at Layer 5, building on `euhedral-core`, `euhedral-graph`, `euhedral-hardware-utils`, `euhedral-data-structures`, and `euhedral-hashing` (plus optional `euhedral-io` under feature `io`, and runtime `libc`/`windows-sys` dynamic loading under feature `cuda`). It cleanly separates **policy-free accounting and residency planning** (`Planner`, `admit`, `SlotArena`, `ScratchArena`, `TierPool`, `Mover`—none of which touches an allocator or blocks) from **physical allocation backends and driver call deferral** (`Backend`, `Reaper`, `cuda::*`, `DeferredCalls`, `FakePinnedHost`).
+[`euhedral-memory`](../../../../euhedral-memory/src/lib.rs) sits at Layer 5, building on `euhedral-core`, `euhedral-graph`, `euhedral-hardware-utils`, `euhedral-data-structures`, and `euhedral-hashing` (plus optional `euhedral-io` under feature `io`, and runtime `libc`/`windows-sys` dynamic loading under feature `cuda`). It cleanly separates **policy-free accounting and residency planning** (`Planner`, `admit`, `SlotArena`, `ScratchArena`, `TierPool`, `Mover` -- none of which touches an allocator or blocks) from **physical allocation backends and driver call deferral** (`Backend`, `Reaper`, `cuda::*`, `DeferredCalls`, `FakePinnedHost`).
 
 ## Sub-pages
 

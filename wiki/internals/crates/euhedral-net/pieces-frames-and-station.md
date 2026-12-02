@@ -44,7 +44,7 @@ Every connection/endpoint shard separates caller data queues from internal contr
 
 1. **Bounded refusable `OutboundCmd` (`MpscQueue::bounded(max_outbound_cmds)`):** Carries caller `respond`, `send_pieces`, `send_trailers`, and `reset` commands. When full or closed, `ServerResponder` / `ServerStreamSender` / `ClientStreamHandle` immediately returns `Err(Refused { ... })` with the caller's `PieceChain` / `HeaderList` untouched.
 2. **Unbounded non-refusable `ControlInbox` (`MpscQueue::with_pool`):** Carries only bounded-cardinality internal events (`StreamCreditReplenished`, `ReloadTls`, `ReloadDns`, `DrainOrStop`).
-3. **Cross-worker `StreamCredit` wakeup:** When `HttpFrame::do_finally` finishes on any worker, it adds `consumed_bytes` to the stream's `recycled_bytes: AtomicU32`. Once accumulated bytes cross `window_update_threshold` and CAS `credit_queued: AtomicBool` (`false -> true`), the worker posts `ControlEvent::StreamCreditReplenished` to `ControlInbox` and wakes the shard's `KeySlot`—guaranteeing HTTP/2 `WINDOW_UPDATE` and HTTP/3 `RecvStream` reads progress even when `OutboundCmd` is completely full.
+3. **Cross-worker `StreamCredit` wakeup:** When `HttpFrame::do_finally` finishes on any worker, it adds `consumed_bytes` to the stream's `recycled_bytes: AtomicU32`. Once accumulated bytes cross `window_update_threshold` and CAS `credit_queued: AtomicBool` (`false -> true`), the worker posts `ControlEvent::StreamCreditReplenished` to `ControlInbox` and wakes the shard's `KeySlot` -- guaranteeing HTTP/2 `WINDOW_UPDATE` and HTTP/3 `RecvStream` reads progress even when `OutboundCmd` is completely full.
 
 ## `Station<T>` and Drop-Safe `Post<T>` (`src/station.rs`)
 

@@ -15,12 +15,12 @@ Under feature `cuda`, [`src/cuda/loader.rs`](../../../../euhedral-memory/src/cud
 
 - **One `Driver` and one primary context per GPU (`src/cuda/mod.rs`):**
   - `Driver::shared()` loads the driver table once for the process and exposes `Driver::symbol` so `euhedral-gpu` resolves additional CUDA 13+ entry points against the **exact same** library handle.
-  - `Driver::primary_context_active(ordinal)` queries `cuDevicePrimaryCtxGetState` without retaining or creating a context—the authoritative test for complete context teardown.
+  - `Driver::primary_context_active(ordinal)` queries `cuDevicePrimaryCtxGetState` without retaining or creating a context -- the authoritative test for complete context teardown.
   - `Device::open(ordinal)` calls `cuDevicePrimaryCtxRetain`, and `Device::drop` calls `cuDevicePrimaryCtxRelease`: the primary context lives iff at least one `Arc<Device>` exists in the process. `Device::enter(&self)` pushes/sets the primary context on the calling thread for a driver call.
 - **Four CUDA `Backend` implementations ([`src/cuda/backends.rs`](../../../../euhedral-memory/src/cuda/backends.rs)):**
   1. **`DeviceMemory`:** `cuMemAlloc` / `cuMemFree`. Synchronous context-stalling free; intended for session-lived arenas or routed through `DeferredCalls`.
-  2. **`StreamPool`:** `cuMemAllocAsync` / `cuMemFreeAsync` (`~0.2 µs`) on a non-blocking stream pool (`MEMPOOL_ATTR_RELEASE_THRESHOLD`); safe on per-frame paths without stalling peer streams.
-  3. **`Vmm`:** CUDA Virtual Memory Management (`cuMemCreate`, `cuMemAddressReserve`, `cuMemMap`, `cuMemSetAccess`, `~20–65 µs` unmap/destroy, non-stalling) with cross-API shareable handle export (`MEM_HANDLE_TYPE_SHAREABLE`: POSIX fd on Linux, Win32 NT `HANDLE` with 48-byte `OBJECT_ATTRIBUTES` on Windows) and `Device::import_fd` for Vulkan/external interop.
+  2. **`StreamPool`:** `cuMemAllocAsync` / `cuMemFreeAsync` (`~0.2 us`) on a non-blocking stream pool (`MEMPOOL_ATTR_RELEASE_THRESHOLD`); safe on per-frame paths without stalling peer streams.
+  3. **`Vmm`:** CUDA Virtual Memory Management (`cuMemCreate`, `cuMemAddressReserve`, `cuMemMap`, `cuMemSetAccess`, `~20-65 us` unmap/destroy, non-stalling) with cross-API shareable handle export (`MEM_HANDLE_TYPE_SHAREABLE`: POSIX fd on Linux, Win32 NT `HANDLE` with 48-byte `OBJECT_ATTRIBUTES` on Windows) and `Device::import_fd` for Vulkan/external interop.
   4. **`PinnedHost`:** Page-locked host memory (`cuMemHostAlloc`) cached by power-of-two size class (`>= 64 KiB`) across lock-free `MpmcQueue`s up to a byte limit (`max(machine_ram / 256, 64 MiB)` by default). Releases within the cap push onto the class's `MpmcQueue` (`0` driver calls); releases exceeding the cap push onto an excess queue freed only on `PinnedHost::trim()` or `Drop`.
 
 ---
@@ -29,7 +29,7 @@ Under feature `cuda`, [`src/cuda/loader.rs`](../../../../euhedral-memory/src/cud
 
 ### Empirical Driver Stall Measurements
 
-On NVIDIA's CUDA driver, four calls synchronize running kernels across the primary context and block **every other thread's `cuEventRecord`** (marker recording) on unrelated streams for the duration of the longest running kernel (measured at `249 ms – 1.25 s` on RTX 5070 Ti, driver `615.71`; reproduced by `euhedral-gpu/tests/cuda_marker_ring.rs`):
+On NVIDIA's CUDA driver, four calls synchronize running kernels across the primary context and block **every other thread's `cuEventRecord`** (marker recording) on unrelated streams for the duration of the longest running kernel (measured at `249 ms to 1.25 s` on RTX 5070 Ti, driver `615.71`; reproduced by `euhedral-gpu/tests/cuda_marker_ring.rs`):
 
 | Driver Call Category | Examples | Stalls Other Streams' `cuEventRecord`? | Required Placement |
 |---|---|---|---|

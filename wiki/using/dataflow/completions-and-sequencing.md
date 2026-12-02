@@ -24,11 +24,11 @@ When driving `Completions` outside a lattice (for example in unit tests), call `
 
 ### Required Teardown Order (`Completions` vs. `LanePool`)
 
-`Completions::new(&lanes)` holds its [`LanePool`](../../../euhedral-graph/src/lanes.rs) **weakly** so the pool's owner—not whichever worker drops the source last—destroys device lanes on its own thread. Follow this exact shutdown sequence:
+`Completions::new(&lanes)` holds its [`LanePool`](../../../euhedral-graph/src/lanes.rs) **weakly** so the pool's owner -- not whichever worker drops the source last -- destroys device lanes on its own thread. Follow this exact shutdown sequence:
 
 1. Stop submitting new marker registrations and let existing ones emit until `completions.pending() == 0`.
 2. Call `completions.complete()`. This appends a `Closed` marker and stops pushing poll frames: registrations racing behind `Closed` cancel via `do_finally`, while any registrations still ahead of `Closed` are no longer polled automatically. Registering *after* `complete()` cancels the entry immediately and panics in debug builds.
-3. Drop the `LanePool` (when using a typed `LanePool<L>`, bind `let queues = typed_pool.as_queues();` and keep `queues` alive alongside `typed_pool` until `completions.complete()`—never pass a temporary `&typed_pool.as_queues()` to `Completions::new`, as `as_queues()` allocates a fresh `Arc<LanePool>` whose immediate drop expires `Completions`'s `Weak<LanePool>` and leaks every marker registration).
+3. Drop the `LanePool` (when using a typed `LanePool<L>`, bind `let queues = typed_pool.as_queues();` and keep `queues` alive alongside `typed_pool` until `completions.complete()` -- never pass a temporary `&typed_pool.as_queues()` to `Completions::new`, as `as_queues()` allocates a fresh `Arc<LanePool>` whose immediate drop expires `Completions`'s `Weak<LanePool>` and leaks every marker registration).
 4. Release the underlying device.
 
 > [!WARNING]

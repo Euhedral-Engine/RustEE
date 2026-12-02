@@ -1,6 +1,6 @@
 # RustEE Documentation
 
-RustEE is a lock-free asynchronous scheduler and dataflow runtime for Rust, combining event-driven execution with non-blocking device timelines. Work executes as **Frames** (`Box`-owned units of work) pulled or requested from programmable **`LatticeSource`** streams by one pinned worker per CPU core. Timers, file and socket operations, HTTP/1.1–HTTP/3 streams, memory residency moves, and GPU stream retirements all surface as ordinary continuation frames—without helper threads, channels, or hot-path locks.
+RustEE is a lock-free asynchronous scheduler and dataflow runtime for Rust, combining event-driven execution with non-blocking device timelines. Work executes as **Frames** (`Box`-owned units of work) pulled or requested from programmable **`LatticeSource`** streams by one pinned worker per CPU core. Timers, file and socket operations, HTTP/1.1-HTTP/3 streams, memory residency moves, and GPU stream retirements all surface as ordinary continuation frames -- without helper threads, channels, or hot-path locks.
 
 ## Documentation Map
 

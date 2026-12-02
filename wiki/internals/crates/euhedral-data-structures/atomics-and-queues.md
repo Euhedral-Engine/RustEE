@@ -4,7 +4,7 @@
 
 ## 128-Byte Cache Padding & Padded Atomics (`src/atomics/`)
 
-[`CachePadded<T>`](../../../../euhedral-data-structures/src/atomics/padding.rs) wraps `T` in `#[repr(align(128))]`—two 64-byte x86/ARM cache lines—preventing both direct false sharing and Intel/AMD spatial-prefetcher adjacent-line interference (matching upstream Java's 128-byte runs of dead `long` padding fields).
+[`CachePadded<T>`](../../../../euhedral-data-structures/src/atomics/padding.rs) wraps `T` in `#[repr(align(128))]` -- two 64-byte x86/ARM cache lines -- preventing both direct false sharing and Intel/AMD spatial-prefetcher adjacent-line interference (matching upstream Java's 128-byte runs of dead `long` padding fields).
 
 | Type | File | Semantics & Invariants |
 |---|---|---|
@@ -40,7 +40,7 @@
 | 1 | `tail: CachePadded<AtomicU64>` | Written by producers (`SHIFT`-scaled counter + `RESIZING` flag bit); read by `size_long()`. |
 | 2 | `consumer: CachePadded<ConsumerState<T, S>>` | `head: AtomicU64` + `head_chunk: UnsafeCell<*mut Chunk<T, S>>`; mutated only by the active consumer, read by producers only when `tail` catches `epoch`. |
 | 3 | `producer: CachePadded<ProducerState<T, S>>` | `epoch: AtomicU64` + `tail_chunk: AtomicPtr<Chunk<T, S>>`; mutated on window refresh or chunk growth. |
-| 4 | `config: CachePadded<Config>` | Read-only after construction (`chunk_len`, `chunk_mask`, `window`, `bounded`, `capacity`, `max_consume_batch`)—never invalidated by traffic. |
+| 4 | `config: CachePadded<Config>` | Read-only after construction (`chunk_len`, `chunk_mask`, `window`, `bounded`, `capacity`, `max_consume_batch`) -- never invalidated by traffic. |
 | 5 | `shared: CachePadded<Shared<T, S>>` | Cold/boundary state: `ChunkPool`, `chunks_allocated`, `producer_taken`, `consumer_taken`. |
 | 6 | `mc_lock: CachePadded<AtomicU64>` | Touched only by `SpmcQueue` / `MpmcQueue` consumers. |
 
@@ -50,7 +50,7 @@
   - `Queue::bounded(capacity)` (`0 < capacity < MAX_SIZE`) allocates one ring of `round_chunk_size(capacity + 1)` slots (leaving one spare slot to distinguish full from empty) and never allocates again; `offer` returns `Err(item)` untouched when full.
   - `Queue::new(chunk_size)` / `Queue::with_pool(chunk_size, max_pooled_chunks)` links a new power-of-two `Chunk` when the current ring fills: the producer claims the `RESIZING` bit on `tail` (concurrent multi-producers spin briefly in a CAS loop until the linking producer clears `RESIZING`), stores `Chunk::next`, and marks the transition slot `LINK` (`Release`). When the consumer reaches `LINK`, it follows `Chunk::next`, clears the link, and returns the spent chunk to `ChunkPool`.
 - **`ChunkPool` ([`queues/chunk.rs`](../../../../euhedral-data-structures/src/queues/chunk.rs)):** A lock-free ring of retired `*mut Chunk` pointers guarded by try-claims (`pop` and `push` never wait; if a push races or the pool is at `max_pooled_chunks`, the retired chunk is simply freed). Loom-modeled under `queues::chunk::loom`.
-- **Drain semantics:** In `euhedral-data-structures`, `drain(limit, sink)`, `drain_while(stop, limit, sink)` (leaves the first matching element queued), `drain_all`, and `drain_to` mean *removing items from a queue*—distinct from `euhedral-core`'s lattice *drain* (stop accepting new work and finish in-flight frames).
+- **Drain semantics:** In `euhedral-data-structures`, `drain(limit, sink)`, `drain_while(stop, limit, sink)` (leaves the first matching element queued), `drain_all`, and `drain_to` mean *removing items from a queue* -- distinct from `euhedral-core`'s lattice *drain* (stop accepting new work and finish in-flight frames).
 
 ### Slot Representations: `TaggedSlot<T>` vs. `PointerSlot<T>` (`CompactPointer`)
 

@@ -12,7 +12,7 @@ Every GPU stream opened via `Gpu::open_lanes` / `open_lanes_at` (`open_lane_sour
 | Kept Host Buffers | Owns a `PlainQueue` (`Enqueue::keep`) released lock-free in `confirm_retired(ticket)`. | Keeps **zero** host buffers; the calling `Stage` holds buffers in its quantum and releases them in `Stage::retired` so another party's retirement never frees them early. |
 | External Library Access | `LaneSubmit::raw` lends raw `CUstream` (item enters context via `Device::enter`). | `LaneStream::raw_stream()` lends `RawStream<'_, R>` (`!Send`, confined to closure and thread); marker claim still precedes the closure. |
 
-**Cross-stream ordering boundary:** Streams only order on the device against markers from lanes opened in the **same** `open_lanes` / `open_lanes_at` call (`QueueId` membership check). Markers from another `open_lanes_at` call—even on the same GPU—return `Err(GpuError::Invalid)` on `await_marker` (and route to `LaneCx::bridges` in `LaneSource`).
+**Cross-stream ordering boundary:** Streams only order on the device against markers from lanes opened in the **same** `open_lanes` / `open_lanes_at` call (`QueueId` membership check). Markers from another `open_lanes_at` call -- even on the same GPU -- return `Err(GpuError::Invalid)` on `await_marker` (and route to `LaneCx::bridges` in `LaneSource`).
 
 ---
 

@@ -18,7 +18,7 @@ Every frame pairs a payload implementing [`Frame`](../../euhedral-core/src/frame
 `RoutingPolicy` ([`euhedral-core/src/flow_control/mod.rs`](../../euhedral-core/src/flow_control/mod.rs)) has three levels:
 - `Anywhere` (default): routes across all active sockets and cores by `routing_hash`.
 - `SocketLocal`: restricts routing, direct pulls, and stealing to active CPUs on `origin.socket` (falling back to `Anywhere` if the entire socket is inactive).
-- `CacheLocal`: restricts execution to the physical core of `origin`—preferring the SMT thread matching `origin.cpu` while allowing its SMT sibling on the same physical core to steal unordered frames (falling back to a hashed core on `origin.socket` if `origin`'s core is inactive).
+- `CacheLocal`: restricts execution to the physical core of `origin` -- preferring the SMT thread matching `origin.cpu` while allowing its SMT sibling on the same physical core to steal unordered frames (falling back to a hashed core on `origin.socket` if `origin`'s core is inactive).
 
 ### Execution and Finalization Outcomes
 
@@ -32,7 +32,7 @@ When a worker's [`AbstractExecutor::run`](../../euhedral-core/src/generics/execu
 | Queued frame canceled by `QueueIngestSink::{clear, drop}`, `SingleUseSource::complete`, or `PipelineRunner::complete` | No | `do_finally_with_error(frame, FrameError::Cancelled)` |
 | Frame reaches an unattached/closed `LatticeEdge`, `LatticeVertex` with no active route, retired cache, or `LatticeHotSource` with no receiver | No | `do_finally_with_error(frame, FrameError::Failed(...))` |
 | Late `Completions` registration behind `complete()` | No | `do_finally(frame)` |
-| Frame sitting in a worker's `ControlPlaneCache` during `ControlPlaneLattice::clear` or clone close | No | **None** — frame is dropped in place |
+| Frame sitting in a worker's `ControlPlaneCache` during `ControlPlaneLattice::clear` or clone close | No | **None** -- frame is dropped in place |
 
 Finalizers receive `TypedFrame<Self>` by value on the worker thread. Chaining frames into a dynamic dataflow graph means mutating `frame` inside `do_finally` and offering `frame.into_box()` to the next sink. By default, both finalizers call `Frame::recycle`, which returns pooled frames to their [`FrameManager`](../../euhedral-core/src/impls/frame_manager.rs) and drops unpooled frames.
 

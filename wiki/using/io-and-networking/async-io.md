@@ -9,7 +9,7 @@ On Linux and Android, `AsyncIo::open()` probes `io_uring` (`IoBackend::IoUring`)
 Every `AsyncIo` submission upholds a strict two-outcome contract:
 
 1. **Refused before start (`Err(Refused { error, then, buf })`):** Returned when validation fails (interior NUL in a path, empty `IoMemory` or `VectoredBuf`, `truncate` length `> i64::MAX`, completed `AsyncIo`, slab/thread limit, or unusable handle). Nothing entered the kernel, and both `then` and `buf` are returned untouched (`Refused` implements `Into<io::Error>` for `?`).
-2. **Accepted (`Ok(())` or `Ok(OpId)`):** The continuation runs **exactly once** upon completion—whether the OS operation succeeded, failed, timed out, or was canceled—handing ownership of the buffer back to the caller.
+2. **Accepted (`Ok(())` or `Ok(OpId)`):** The continuation runs **exactly once** upon completion -- whether the OS operation succeeded, failed, timed out, or was canceled -- handing ownership of the buffer back to the caller.
 
 Choose between two continuation forms:
 - **Closure-based (`Continuation<T>` / `IoThen`):** `Box<dyn FnOnce(T) -> FrameBox + Send>`, convenient for one-off or cold file/directory operations.
@@ -26,7 +26,7 @@ Choose between two continuation forms:
 ## File and Directory Operations
 
 - **Descriptor lifetime:** For `read*`, `write*`, `file_len`, `sync_data`, `sync_all`, and `truncate`, the caller must keep `RawFile` open until the continuation runs. Bad descriptors complete asynchronously with `EBADF` / `ERROR_INVALID_HANDLE` rather than refusing at entry.
-- **Durable rename (`rename_durable` vs. `rename`):** `rename_durable(from, to, then)` atomically replaces `to` with `from` and flushes the destination parent directory (`renameat` -> `openat(parent)` -> `fsync` -> `close` on Linux; `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH` on Windows). **Caller contract:** `rename_durable` flushes the directory entry, *not* `from`'s data blocks—call `sync_data` or `sync_all` on `from` first if file contents must be durable before replacement becomes visible.
+- **Durable rename (`rename_durable` vs. `rename`):** `rename_durable(from, to, then)` atomically replaces `to` with `from` and flushes the destination parent directory (`renameat` -> `openat(parent)` -> `fsync` -> `close` on Linux; `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH` on Windows). **Caller contract:** `rename_durable` flushes the directory entry, *not* `from`'s data blocks -- call `sync_data` or `sync_all` on `from` first if file contents must be durable before replacement becomes visible.
 - **Directories:** `list` returns `Vec<DirEntry>` (`File`, `Dir`, `Symlink`, `Other`), excluding `.` and `..`, in filesystem order. `create_dir_all` creates missing parents iteratively and succeeds if the target already exists as a directory or symlink to a directory.
 
 ## Sockets, Deadlines, Cancellation, and UDP Offloads
@@ -41,7 +41,7 @@ Choose between two continuation forms:
 
 1. Probe kernel cipher support once via `io.ktls_probe()` (`KtlsProbe::Supported { tls12_gcm, tls13_gcm, chacha20 }` or `Unsupported`).
 2. Complete the TLS 1.2/1.3 handshake in userspace, then call `io.attach_ktls_ulp(&sock)` **before** extracting secrets from `rustls` (because secret extraction consumes the userspace TLS state).
-3. Extract move-only [`KtlsCipherInfo`](../../../euhedral-io/src/ktls.rs) keys (volatile-zeroized on drop, redacted `Debug`) and call `io.configure_ktls(sock, tx, rx) -> Result<KtlsSock, (io::Error, OwnedSock)>`. **Failure contract:** if `configure_ktls` fails (for example `TLS_TX` installed before `TLS_RX` failed), close the returned `OwnedSock` immediately—never reuse it as plaintext TCP.
+3. Extract move-only [`KtlsCipherInfo`](../../../euhedral-io/src/ktls.rs) keys (volatile-zeroized on drop, redacted `Debug`) and call `io.configure_ktls(sock, tx, rx) -> Result<KtlsSock, (io::Error, OwnedSock)>`. **Failure contract:** if `configure_ktls` fails (for example `TLS_TX` installed before `TLS_RX` failed), close the returned `OwnedSock` immediately -- never reuse it as plaintext TCP.
 4. [`KtlsSock`](../../../euhedral-io/src/ktls.rs) cannot be passed to `recv_with`; receive via `recv_tls_with` / `recv_tls_frame_with` (which demuxes `TLS_GET_RECORD_TYPE` into `TlsRecvDone` and fails closed on `MSG_CTRUNC` or missing record type), send application data via `send_vectored_*(&ktls_sock, ...)`, and send TLS alerts (`close_notify`) via `send_tls_control_*`.
 
 ## Windows Handle Rules and `AsyncIo` Teardown

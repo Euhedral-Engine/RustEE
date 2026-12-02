@@ -8,14 +8,14 @@
 - **RAII `Claim`s & leak verification:** Budgets and per-owner totals update via lock-free atomic CAS loops. `Claim` is a move-only value whose `Drop` atomically returns its bytes to both its owner and location, so claims travel inside the arenas, reservations, or allocations they account for. `end_owner(id)` and `end_scope(scope)` end an owner subtree and return a `LeakReport` listing any live claims still outstanding; `snapshot()` and `check_baseline(&snap)` verify zero net drift across epochs.
 - **Elastic reclamation (`Elastic` & `GiveBacks`):**
   - Lower-priority caches, tier pools, and leases register `Elastic` holdings.
-  - When a higher-priority caller runs `claim_or_reclaim`, the planner never invokes callbacks inline or waits: it selects victim elastic holders **lowest `Priority` first, breaking ties by largest byte holder**, enqueues `GiveBack` orders, and exposes them through its `GiveBacks` `LatticeSource` (backed by a `SourceCell` consumer and banked `demand`—producers only enqueue, never pushing directly outside `request`/`pull`).
+  - When a higher-priority caller runs `claim_or_reclaim`, the planner never invokes callbacks inline or waits: it selects victim elastic holders **lowest `Priority` first, breaking ties by largest byte holder**, enqueues `GiveBack` orders, and exposes them through its `GiveBacks` `LatticeSource` (backed by a `SourceCell` consumer and banked `demand` -- producers only enqueue, never pushing directly outside `request`/`pull`).
 
 ## Whole-Plan `admit` and `PlanItem::tiered` (`src/admission.rs`)
 
 [`Planner::admit`](../../../../euhedral-memory/src/admission.rs) places an entire working set (`PlanRequest`) atomically before a single backend byte is allocated:
 
 1. **Preferred placement:** Attempts to place all required and optional items at their preferred `LocationId`.
-2. **Spill (`Placed::Spilled`):** If preferred room is short, spills `spills_to(...)` items—**lowest item priority first**—to the first fallback `(LocationId, bytes)` that fits.
+2. **Spill (`Placed::Spilled`):** If preferred room is short, spills `spills_to(...)` items -- **lowest item priority first** -- to the first fallback `(LocationId, bytes)` that fits.
 3. **Cut optional (`Placed::Dropped`):** If still short, drops optional items **lowest priority first**.
 4. **Refuse (`Err(Shortfall)`):** If required items still cannot fit, aborts with zero budget side effects and reports the shortfall.
 5. **Tiered items (`PlanItem::tiered`):** Expresses `N` equal-sized units across an ordered location list `[fastest, ..., slowest]`: required units claim the fastest tier (or fail); remaining units fill free headroom from fastest to slowest in descending priority order, omitting only units that fit nowhere (`Admission::tiers`).

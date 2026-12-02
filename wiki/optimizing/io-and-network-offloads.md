@@ -1,6 +1,6 @@
 # Kernel, Transport, and Crypto Offloads
 
-Pushing framing, encryption, segmentation, and completion delivery into kernel rings or NIC hardware frees lattice CPU cycles for application frames—provided container policies, socket options, and connection lifetimes match the offload's setup cost.
+Pushing framing, encryption, segmentation, and completion delivery into kernel rings or NIC hardware frees lattice CPU cycles for application frames -- provided container policies, socket options, and connection lifetimes match the offload's setup cost.
 
 ## Verifying and Tuning the `AsyncIo` Engine
 
@@ -9,7 +9,7 @@ Always inspect `io.backend()` ([`IoBackend`](../../euhedral-io/src/lib.rs)) at p
 | Platform & Engine | Selection / Fallback Condition | Performance Profile & Deployment Check |
 |---|---|---|
 | `IoBackend::IoUring` (Linux/Android) | Default when `io_uring_setup` and `io_uring_enter` succeed. | One independent ring per submitting worker thread (zero submission lock contention); completion queues reaped in userspace without syscalls. Kernels `< 5.12` charge rings against `RLIMIT_MEMLOCK` (`ENOMEM` fails `open`); kernels `>= 6.9` enable native `IORING_OP_FTRUNCATE`. |
-| `IoBackend::Positional` (Linux/Android) | Automatic fallback on `EPERM`, `EACCES`, or `ENOSYS` (Docker/Podman/Kubernetes `RuntimeDefault` seccomp, gVisor, `kernel.io_uring_disabled`), or forced via `AsyncIoOptions::positional_io: true`. | Uses non-blocking `epoll_wait(..., 0)` (`O(ready)` socket scan) plus synchronous `pread`/`pwrite` inside `AsyncIo::reap`. Functional fallback, **not** high-throughput storage I/O—grant `io_uring` syscalls in production container profiles. |
+| `IoBackend::Positional` (Linux/Android) | Automatic fallback on `EPERM`, `EACCES`, or `ENOSYS` (Docker/Podman/Kubernetes `RuntimeDefault` seccomp, gVisor, `kernel.io_uring_disabled`), or forced via `AsyncIoOptions::positional_io: true`. | Uses non-blocking `epoll_wait(..., 0)` (`O(ready)` socket scan) plus synchronous `pread`/`pwrite` inside `AsyncIo::reap`. Functional fallback, **not** high-throughput storage I/O -- grant `io_uring` syscalls in production container profiles. |
 | `IoBackend::IoRing` (Windows 11 22H2+) | Default when a genuine kernel `IoRing` (not user-mode emulated) is present (`windows_ioring: true`). | Per-submitting-thread kernel `IoRing` for file reads/writes paired with zero-timeout IOCP for sockets and OS thread pool for metadata/path ops. |
 | `IoBackend::Iocp` (Windows) | Windows `< 11 22H2` or `AsyncIoOptions::windows_ioring: false`. | Routes all overlapped file and socket operations through the shared zero-timeout completion port. |
 
@@ -38,4 +38,4 @@ High-throughput QUIC in [`euhedral-net/src/server/quic.rs`](../../euhedral-net/s
 
 ## Eliminating TCP Nagle + Delayed-ACK Stalls
 
-Both [`HttpServerConfig::tcp_nodelay`](../../euhedral-net/src/server/mod.rs) and [`ClientConfig::tcp_nodelay`](../../euhedral-net/src/client/mod.rs) default to `true` (calling [`AsyncIo::set_tcp_nodelay`](../../euhedral-io/src/lib.rs)). Leave `tcp_nodelay: true` whenever streaming chunked HTTP/1.1 pieces, small unary responses, or multiplexed HTTP/2 frames; disabling it introduces 40 ms–200 ms tail-latency spikes when sub-MSS trailing chunks interact with peer TCP delayed ACKs, while `PieceChain` + `VectoredBuf` already coalesce headers and body slices before hitting the socket.
+Both [`HttpServerConfig::tcp_nodelay`](../../euhedral-net/src/server/mod.rs) and [`ClientConfig::tcp_nodelay`](../../euhedral-net/src/client/mod.rs) default to `true` (calling [`AsyncIo::set_tcp_nodelay`](../../euhedral-io/src/lib.rs)). Leave `tcp_nodelay: true` whenever streaming chunked HTTP/1.1 pieces, small unary responses, or multiplexed HTTP/2 frames; disabling it introduces 40 ms to 200 ms tail-latency spikes when sub-MSS trailing chunks interact with peer TCP delayed ACKs, while `PieceChain` + `VectoredBuf` already coalesce headers and body slices before hitting the socket.

@@ -2,7 +2,7 @@
 
 ## The Exact-Once Retirement Device-Error Contract (`src/retire.rs`, `src/cuda/retire.rs`)
 
-Every armed retirement—whether on an owned `Stream` (`notify_retired`, `arm_retirement`, `retire_into`) or on a shared `Lane` (`LaneControl::notify_retired` with `RetireCell`)—must deliver **exactly one** callback or completion carrying `0` on success or a non-zero backend error status on a stream/context fault, **never hanging unanswered**.
+Every armed retirement -- whether on an owned `Stream` (`notify_retired`, `arm_retirement`, `retire_into`) or on a shared `Lane` (`LaneControl::notify_retired` with `RetireCell`) -- must deliver **exactly one** callback or completion carrying `0` on success or a non-zero backend error status on a stream/context fault, **never hanging unanswered**.
 
 ### Why `cuStreamAddCallback` Is Mandatory (Never `cuLaunchHostFunc`)
 
@@ -13,7 +13,7 @@ On CUDA, `euhedral-gpu` deliberately requires and uses `cuStreamAddCallback` (ex
 ### Owned Stream MPSC Retirement Queue vs. Shared `RetireCell`
 
 - **Owned `Stream` retirement queue:** Each stream owns one unbounded `MpscQueue` (`euhedral-data-structures`) pre-seeded with pooled chunks (`ChunkPool`) sized for `UNPOLLED_RETIREMENTS` (`252`) statuses.
-  - **Inside the CUDA driver callback:** Pushes the `i32` status onto `Producer<i32, Multi>` and returns immediately—**zero driver calls** (forbidden by CUDA inside stream callbacks), **zero locks**, **zero frees**, **zero listener touches**, and **zero heap allocations** while `< 252` statuses wait unpolled (`tests/cuda_alloc.rs` verifies `0` allocations across `5,600` retirements).
+  - **Inside the CUDA driver callback:** Pushes the `i32` status onto `Producer<i32, Multi>` and returns immediately -- **zero driver calls** (forbidden by CUDA inside stream callbacks), **zero locks**, **zero frees**, **zero listener touches**, and **zero heap allocations** while `< 252` statuses wait unpolled (`tests/cuda_alloc.rs` verifies `0` allocations across `5,600` retirements).
   - **Implicit FIFO numbering:** Because stream callbacks fire strictly in enqueue order, no sequence number is transmitted; the `n`-th status popped by `poll_retired()` (called inside the owning `LatticeSource`'s serialized `request`/`pull`) matches the `n`-th entry in the owner's `PlainQueue`.
   - **1 ms cross-lane fault probe:** If lane B awaits a marker from lane A and lane A faults, lane B's stream callback might stall behind the faulted wait. When `poll_retired()` finds its queue empty while retirements are outstanding, it performs at most one non-blocking event query per millisecond: a context fault poisons the device, and `poll_retired()` synthesizes `POISONED_STATUS` for all outstanding owned retirements (dropping any late post-poison arrivals; an unexpected arrival when zero retirements are armed poisons the device with `Invalid`).
   - **`retire_into` / `retire_into_with`:** Moves the `Stream` by value into the `Completions` registration (`Stream::poll_retired`) and hands `(stream, ticket)` back to the continuation frame closure (refusing upfront if `outstanding_tickets() > 0` so a listener-free ticket never mismatches).

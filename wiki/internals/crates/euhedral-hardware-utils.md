@@ -1,6 +1,6 @@
 # `euhedral-hardware-utils` (Layer 2)
 
-[`euhedral-hardware-utils`](../../../euhedral-hardware-utils/src/lib.rs) sits at Layer 2, depending on `euhedral-data-structures` (for `ClaimCell`, `HotScope`, and `LifecycleMutex`), `log`, `libc` (Unix), and `windows-sys` (Windows). Unlike the upstream Java module—which extracts and loads a JNI shared library at run time—this crate invokes OS system calls directly and compiles its Linux, macOS, and Windows topology/resource parsers on every host platform so cross-platform parsing and pressure math are unit-tested everywhere.
+[`euhedral-hardware-utils`](../../../euhedral-hardware-utils/src/lib.rs) sits at Layer 2, depending on `euhedral-data-structures` (for `ClaimCell`, `HotScope`, and `LifecycleMutex`), `log`, `libc` (Unix), and `windows-sys` (Windows). Unlike the upstream Java module -- which extracts and loads a JNI shared library at run time -- this crate invokes OS system calls directly and compiles its Linux, macOS, and Windows topology/resource parsers on every host platform so cross-platform parsing and pressure math are unit-tested everywhere.
 
 ## Module & Platform Architecture
 
@@ -34,7 +34,7 @@ OS logical CPU IDs can be sparse (for example, offline hyperthreads or partition
 
 ### 2. Lock-Free `TopologyMapper` (`src/topology/mapper.rs`)
 
-`TopologyMapper` computes the **effective topology**: `monitor_effective_cpus ∩ topology.cpu_set() ∩ allowed_cpus`. Any core or socket with zero effective CPUs becomes `None` in `EffectiveSystemTopology::socket_topologies` / `EffectiveSocketTopology::effective_core_to_cpu`.
+`TopologyMapper` computes the **effective topology**: `monitor_effective_cpus & topology.cpu_set() & allowed_cpus`. Any core or socket with zero effective CPUs becomes `None` in `EffectiveSystemTopology::socket_topologies` / `EffectiveSocketTopology::effective_core_to_cpu`.
 
 Because `TopologyMapper::update` runs on the periodic tick path (classified hot), updates are completely lock-free:
 1. Each caller stamps a monotonic `seq = next_seq.fetch_add(1)` and CASes a boxed `PendingUpdate { seq, effective_cpus }` into `pending: AtomicPtr<PendingUpdate>` only if its `seq` exceeds any already-installed pending update (dropping superseded updates immediately).
@@ -48,7 +48,7 @@ Because `TopologyMapper::update` runs on the periodic tick path (classified hot)
 - **Refcounted per-CPU `PinnedThreadExecutor` (`executor.rs`):** Maintains a process-wide registry with at most **one** live executor per logical CPU ID, shared across lattices or fragments pinned to that CPU:
   - `get_or_create(cpu, name)` returns a handle representing one *use* (`Clone` increments the use count; `release()` or `Drop` decrements it).
   - Each `submit` / `submit_interruptible` spawns a dedicated OS thread that pins itself to `cpu` before running the task.
-  - **Cooperative per-task vs. global interruption:** `submit_interruptible` returns a `TaskInterrupt` handle that sets the interrupt flag for **that single task** (`affinity::is_interrupted()` reads the calling task's flag). Calling `release()` (or dropping the handle) ends only this caller's use, closing the executor only when the last handle drops—allowing two lattices sharing a CPU in tests or multi-tenant processes to shut down independently. By contrast, `close()` / `shutdown_now()` interrupts *every* user on that CPU.
+  - **Cooperative per-task vs. global interruption:** `submit_interruptible` returns a `TaskInterrupt` handle that sets the interrupt flag for **that single task** (`affinity::is_interrupted()` reads the calling task's flag). Calling `release()` (or dropping the handle) ends only this caller's use, closing the executor only when the last handle drops -- allowing two lattices sharing a CPU in tests or multi-tenant processes to shut down independently. By contrast, `close()` / `shutdown_now()` interrupts *every* user on that CPU.
 
 ### 4. `ResourceMonitor`, Signal Validity, and `LatestValueDispatcher` (`src/monitor/`)
 

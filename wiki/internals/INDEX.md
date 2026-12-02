@@ -21,4 +21,4 @@ For the top-level workspace overview, see [`../INDEX.md`](../INDEX.md). For appl
 - **Implementing or modifying a `LatticeSource`:** read [Standing Contracts](architecture/standing-contracts.md) and [Synchronization Primitives](concurrency/synchronization-primitives.md) (`SourceCell`, `DownstreamSlot`, `KeySlot`, `KeyPacing`).
 - **Touching synchronization, `#[allow(clippy::disallowed_*)]`, or lifecycle state:** read [Lock Policy & HotScope](concurrency/lock-policy-and-hot-scope.md) and [Cells & Views](concurrency/cells-and-views.md).
 - **Modifying device streams, markers, stage graphs, or CUDA memory:** read [`euhedral-graph`](crates/euhedral-graph/INDEX.md), [`euhedral-memory`](crates/euhedral-memory/INDEX.md), and [`euhedral-gpu`](crates/euhedral-gpu/INDEX.md), paying close attention to weak-pool teardown order and `DeferredCalls`.
-- **Modifying async I/O or HTTP/1.1–HTTP/3:** read [`euhedral-io`](crates/euhedral-io/INDEX.md) and [`euhedral-net`](crates/euhedral-net/INDEX.md).
+- **Modifying async I/O or HTTP/1.1-HTTP/3:** read [`euhedral-io`](crates/euhedral-io/INDEX.md) and [`euhedral-net`](crates/euhedral-net/INDEX.md).

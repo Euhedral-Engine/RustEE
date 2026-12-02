@@ -1,6 +1,6 @@
 # Deterministic Testing, Loom & Miri
 
-Tests in RustEE never use `thread::sleep` or wall-clock timing thresholds to decide correctness. Generous timeouts (`10–20 s`) exist solely as hang guards so livelocks fail with a diagnostic rather than stalling CI. Ordering, timeouts, hardware faults, OOM paths, and protocol framing splits are driven deterministically through virtual clocks, stepped fake backends, counting allocators, Loom exhaustively explored schedules, and Miri.
+Tests in RustEE never use `thread::sleep` or wall-clock timing thresholds to decide correctness. Generous timeouts (`10-20 s`) exist solely as hang guards so livelocks fail with a diagnostic rather than stalling CI. Ordering, timeouts, hardware faults, OOM paths, and protocol framing splits are driven deterministically through virtual clocks, stepped fake backends, counting allocators, Loom exhaustively explored schedules, and Miri.
 
 ## Deterministic Test Doubles Across the Stack
 
@@ -56,7 +56,7 @@ RUSTFLAGS="--cfg loom" mise exec -- cargo test -p euhedral-gpu --release --lib -
 
 [`scripts/ci/miri-shards.json`](../../../scripts/ci/miri-shards.json) defines every unit and integration test run under Miri (both single-seed deterministic checks and multi-seed preemptive concurrency checks with `-Zmiri-many-seeds`).
 
-- **Renaming or deleting a Miri-covered test:** [`scripts/ci/miri_build.py`](../../../scripts/ci/miri_build.py) (`--check-names`) lists every test binary and fails CI if any filter or `--skip` in `miri-shards.json` matches zero tests. Update `scripts/ci/miri-shards.json` whenever you rename or move a covered test, and keep loop counts `#[cfg(miri)]`-scaled (`10–50` iterations instead of `10,000+`) so shards finish well inside their lease.
+- **Renaming or deleting a Miri-covered test:** [`scripts/ci/miri_build.py`](../../../scripts/ci/miri_build.py) (`--check-names`) lists every test binary and fails CI if any filter or `--skip` in `miri-shards.json` matches zero tests. Update `scripts/ci/miri-shards.json` whenever you rename or move a covered test, and keep loop counts `#[cfg(miri)]`-scaled (`10-50` iterations instead of `10,000+`) so shards finish well inside their lease.
 - **Running Miri locally:**
   ```sh
   TOOLCHAIN=$(cat scripts/ci/miri-toolchain)
@@ -65,7 +65,7 @@ RUSTFLAGS="--cfg loom" mise exec -- cargo test -p euhedral-gpu --release --lib -
 
 ## Hardware-Dependent and GPU Device Test Conventions
 
-1. **CPU topology tests (`euhedral-core`, `euhedral-graph`):** Tests requiring an SMT sibling pair, two distinct physical cores, or `EUHEDRAL_TEST_CPUS` (default `0,1,2,3` in `credit_graph`, `lane_source_lattice`, `lane_source_liveness`) check `affinity::base_mask()` / `Topology` up front and return early cleanly when run in a restricted container. In `credit_graph.rs`, `ThreadUsage` (`clock_gettime(CLOCK_THREAD_CPUTIME_ID)` + `getrusage(RUSAGE_THREAD)` `ru_nivcsw`) distinguishes OS preemption from slow callbacks, failing on >200 µs callbacks only when `EUHEDRAL_TEST_TIMING=1` is set.
+1. **CPU topology tests (`euhedral-core`, `euhedral-graph`):** Tests requiring an SMT sibling pair, two distinct physical cores, or `EUHEDRAL_TEST_CPUS` (default `0,1,2,3` in `credit_graph`, `lane_source_lattice`, `lane_source_liveness`) check `affinity::base_mask()` / `Topology` up front and return early cleanly when run in a restricted container. In `credit_graph.rs`, `ThreadUsage` (`clock_gettime(CLOCK_THREAD_CPUTIME_ID)` + `getrusage(RUSAGE_THREAD)` `ru_nivcsw`) distinguishes OS preemption from slow callbacks, failing on >200 us callbacks only when `EUHEDRAL_TEST_TIMING=1` is set.
 2. **GPU device skip helpers (`euhedral-memory`, `euhedral-gpu`):**
    - Never write a silent `return;` when `Driver::shared()`, `CudaGpu::open`, `Nvrtc::shared()`, or a driver version/architecture check is unmet.
    - Missing driver, card, or NVRTC must call `skip(...)` ([`euhedral-gpu/tests/common/skip.rs`](../../../euhedral-gpu/tests/common/skip.rs) or `euhedral-memory/tests/cuda.rs`), which prints `DEVICE-TEST-SKIPPED: <reason>`.

@@ -11,7 +11,7 @@ A [`Lake`](../../../euhedral-graph/src/lake.rs) wraps `N` single-partition [`Que
 A lake accepts frames **only** while at least one work unit is admitted:
 
 1. **Admit before offering:** Call `let guard: UnitGuard = lake.admit()?;` before offering frames for a unit (such as a `StageGraph` quantum). If admission is closed, `admit()` returns `Err(LakeClosed)`. Offering a frame when zero units are active or after closure returns `Err(frame)` untouched.
-2. **Forking sub-units:** While a unit is running—even after `complete_gracefully()` has closed new external admissions—an existing `UnitGuard` can call `guard.fork()` to admit child work before dropping itself.
+2. **Forking sub-units:** While a unit is running -- even after `complete_gracefully()` has closed new external admissions -- an existing `UnitGuard` can call `guard.fork()` to admit child work before dropping itself.
 3. **Idle detach:** The first `admit()` of a busy period attaches the lake's sinks to the lattice. After `idle_release` elapses with zero active `UnitGuard`s, the lake emits a single key frame that detaches all sinks so idle lakes impose zero polling overhead on workers. Passing `Duration::ZERO` for `idle_release` keeps sinks attached for the lifetime of the lake.
 4. **Graceful completion:** Drop every `UnitGuard` inside the terminal callback of its unit (such as `StageGraph`'s `retire`). Calling `lake.complete_gracefully()` closes external admission; once all live `UnitGuard`s drop, the sinks drain queued frames, complete, and detach.
 

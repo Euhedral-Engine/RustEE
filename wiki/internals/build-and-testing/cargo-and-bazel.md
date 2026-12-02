@@ -80,4 +80,4 @@ MSVC `link.exe` refuses input paths of `260` characters or longer. Doctests link
 6. **`windows`:** Runs Cargo Windows tests (`live.rs` with both `IoRing` and forced `Iocp`) and `bazel test //... --config=ci` on `windows_x86_64`.
 7. **`ci-ok`:** Single required branch-protection check; fails if any dependency failed or was canceled.
 
-**Git history contract:** Repository history is semi-linear (`branch` must contain `main`). Update feature branches via `git fetch gitea && git merge gitea/main`—never rebase or force-push an open PR branch.
+**Git history contract:** Repository history is semi-linear (`branch` must contain `main`). Update feature branches via `git fetch gitea && git merge gitea/main` -- never rebase or force-push an open PR branch.

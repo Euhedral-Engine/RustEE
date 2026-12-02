@@ -19,7 +19,7 @@ Each `AsyncIo` instance delegates OS operations to one internal `Engine` impleme
 ### Multi-Step Kernel State Machines on `uring`
 
 - **Capability probes:** At open, `Uring` enters a ring with `IORING_OP_NOP` (catching seccomp filters that allow `io_uring_setup` yet block `io_uring_enter` with `EPERM`/`EACCES`/`ENOSYS`, while still failing hard on `< 5.12` memlock `ENOMEM`) and probes `IORING_OP_FTRUNCATE` via `IORING_REGISTER_PROBE` (using native `Ftruncate` on Linux `6.9+` and a `NOP` SQE + `ftruncate64(2)` reap fallback on older kernels).
-- **`rename_durable`:** Runs a 4-phase state machine (`renameat` -> `openat` destination parent with `O_RDONLY | O_DIRECTORY | O_CLOEXEC` -> full `fsync` -> `close`), retrying `EINTR` on phases 1–3, **never** retrying `close(2)` on `EINTR` (POSIX fd table already closed it), and always closing the parent fd even if `fsync` fails.
+- **`rename_durable`:** Runs a 4-phase state machine (`renameat` -> `openat` destination parent with `O_RDONLY | O_DIRECTORY | O_CLOEXEC` -> full `fsync` -> `close`), retrying `EINTR` on phases 1-3, **never** retrying `close(2)` on `EINTR` (POSIX fd table already closed it), and always closing the parent fd even if `fsync` fails.
 - **Directory `list` & `create_dir_all`:** `list` runs `IORING_OP_OPENAT` -> bounded `32 KiB` `getdents64` chunks separated by `IORING_OP_NOP` yields (resolving `DT_UNKNOWN` entries via `IORING_OP_STATX` with `AT_SYMLINK_NOFOLLOW`) -> `IORING_OP_CLOSE`. `create_dir_all` steps an iterative parent path stack (`linux::CreateDirAllStack`) through `IORING_OP_MKDIRAT` and `IORING_OP_STATX`.
 
 ---
@@ -28,7 +28,7 @@ Each `AsyncIo` instance delegates OS operations to one internal `Engine` impleme
 
 Selected automatically when `io_uring` setup or NOP probe returns `EPERM`, `EACCES`, or `ENOSYS` (containers/gVisor), or explicitly via `AsyncIoOptions { positional_io: true, .. }`:
 
-- **Zero-timeout `epoll` + budgeted attempts:** Socket/pipe descriptors register once in an engine-owned `epoll(7)` fd (union of read/write interest). Each `reap` performs at most **one** `epoll_wait(..., 0)` (`O(ready)` work; `0` waiting ops scanned when idle), checks `IndexedHeap` deadlines/retries in `O(1)`, and executes at most `attempts_per_poll` (`64`) synchronous piece/syscall attempts—capping each operation at `pieces_per_turn` (`4`) consecutive pieces when multiple operations are ready, or up to `64` pieces for a lone file transfer.
+- **Zero-timeout `epoll` + budgeted attempts:** Socket/pipe descriptors register once in an engine-owned `epoll(7)` fd (union of read/write interest). Each `reap` performs at most **one** `epoll_wait(..., 0)` (`O(ready)` work; `0` waiting ops scanned when idle), checks `IndexedHeap` deadlines/retries in `O(1)`, and executes at most `attempts_per_poll` (`64`) synchronous piece/syscall attempts -- capping each operation at `pieces_per_turn` (`4`) consecutive pieces when multiple operations are ready, or up to `64` pieces for a lone file transfer.
 - **Special file semantics:** Offsets failing with `ESPIPE` (pipes, TTYs, char devices) transparently switch to stream `read`/`write`; FIFO `open_path` opens with `O_NONBLOCK` then clears the flag (retrying write-opens failing with `ENXIO` at exponential `1, 2, 4 .. 64` visit gaps so `open_path` never blocks on a missing reader); `F_SETLEASE` `EWOULDBLOCK` retries up to `45 s` (or operation `limit`); blocking `connect` / `accept4` sockets toggle `O_NONBLOCK` and restore flags on every exit/drop path.
 
 ---

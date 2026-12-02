@@ -20,7 +20,7 @@
 
 ### Origin-Isolated `ConnectionPool` and `CleanH1Conn` Typestate (`client/pool.rs`)
 
-- **Strict origin key (`PoolKey`):** `(Scheme, Host, u16 port, TlsProfileId, AlpnPreference)`—never coalescing distinct hostnames onto a shared H2/H3 TLS session. Enforces both per-origin (`max_connections_per_origin`, `max_idle_per_origin`) and global (`max_total_connections`, `max_total_idle`) caps.
+- **Strict origin key (`PoolKey`):** `(Scheme, Host, u16 port, TlsProfileId, AlpnPreference)` -- never coalescing distinct hostnames onto a shared H2/H3 TLS session. Enforces both per-origin (`max_connections_per_origin`, `max_idle_per_origin`) and global (`max_total_connections`, `max_total_idle`) caps.
 - **Least-loaded H2/H3 multiplexing:** Orders active H2/H3 connections per origin in `IndexedHeap<u32>` by active stream count (`O(log K)` selection) and retires `GOAWAY` connections cleanly.
 - **Compile-time H1 cleanliness (`CleanH1Conn` vs. `DirtyH1Close`):** `ConnectionPool::release_h1` accepts **only** the move-only `CleanH1Conn` token, constructible solely via `H1ActiveConn::into_clean_idle(self) -> Result<CleanH1Conn, DirtyH1Close>` when request body completed, response framing ended at exact byte `0` (`Content-Length` or `0\r\n\r\n`), `keep_alive` holds, and `ReadBuf` has **zero** trailing overrun bytes. Early drops, cancellations, short/long bodies, or read-to-close responses (which over TLS also require authenticated `close_notify` unless `allow_unauthenticated_eof` is set) consume `H1ActiveConn` without producing `CleanH1Conn`, making socket-tainting pool bugs a compile error. Stale idle sockets failing their idle watch `recv` reconnect transparently before committing bytes without burning a retry attempt.
 

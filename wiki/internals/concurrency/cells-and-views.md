@@ -1,12 +1,12 @@
 # Cells & Views
 
-Control-plane topology and routing structures—a `LatticeVertex`'s `RoutingState`, a `LatticeEdge`'s `ParentRef`, a CPU's `CacheRef` in `CacheDirectory`, and a `Lake`'s attached `Generation`—are read by every worker on every frame and mutated only during cold lifecycle events (startup, topology rebalance, attach/detach, shutdown). In the upstream Java runtime, writers publish replacements with `setRelease` or `volatile` writes while the garbage collector keeps superseded objects alive for in-flight readers.
+Control-plane topology and routing structures -- a `LatticeVertex`'s `RoutingState`, a `LatticeEdge`'s `ParentRef`, a CPU's `CacheRef` in `CacheDirectory`, and a `Lake`'s attached `Generation` -- are read by every worker on every frame and mutated only during cold lifecycle events (startup, topology rebalance, attach/detach, shutdown). In the upstream Java runtime, writers publish replacements with `setRelease` or `volatile` writes while the garbage collector keeps superseded objects alive for in-flight readers.
 
 RustEE replaces GC-backed volatile fields with **cells and views** ([`euhedral-core/src/flow_control/views.rs`](../../../euhedral-core/src/flow_control/views.rs); design rationale in [`docs/superpowers/specs/2026-10-29-cells-and-views.md`](../../../docs/superpowers/specs/2026-10-29-cells-and-views.md)): wherever threads meet to hand off changing state, a lock-free MPSC queue per reader carries the update into a thread-local view.
 
 ## Why Epoch Reclamation Was Rejected
 
-An epoch-based `Published<T>` cell with per-thread announcements and process-wide memory barriers was prototyped and benchmarked (`412–414 M ops/s` in `high_contention_throughput`), then discarded: it required ~1,500 lines of subtle `unsafe` platform barrier and retirement-list code. Per-reader MPSC mailboxes with `Arc` reclamation achieve zero read-side locks, zero atomic RMWs, zero fences, and trivial soundness through standard `Arc`/`Weak` ownership.
+An epoch-based `Published<T>` cell with per-thread announcements and process-wide memory barriers was prototyped and benchmarked (`412-414 M ops/s` in `high_contention_throughput`), then discarded: it required ~1,500 lines of subtle `unsafe` platform barrier and retirement-list code. Per-reader MPSC mailboxes with `Arc` reclamation achieve zero read-side locks, zero atomic RMWs, zero fences, and trivial soundness through standard `Arc`/`Weak` ownership.
 
 ## Architecture of `Views` and `Cell<T>`
 

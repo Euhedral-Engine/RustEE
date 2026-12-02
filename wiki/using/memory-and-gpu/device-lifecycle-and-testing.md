@@ -1,6 +1,6 @@
 # Device Teardown Order and Deterministic GPU Testing
 
-A process can completely release a CUDA GPU—destroying its driver primary context so `euhedral_memory::cuda::Driver::primary_context_active(ordinal)` returns `false` and zero VRAM remains held—and re-open it cleanly any number of times, provided every strong holder of `Arc<Device>` drops in outward-in order.
+A process can completely release a CUDA GPU -- destroying its driver primary context so `euhedral_memory::cuda::Driver::primary_context_active(ordinal)` returns `false` and zero VRAM remains held -- and re-open it cleanly any number of times, provided every strong holder of `Arc<Device>` drops in outward-in order.
 
 ## Strong Context Holders vs. Non-Holders
 

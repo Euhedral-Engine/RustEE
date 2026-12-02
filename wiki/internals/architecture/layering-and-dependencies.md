@@ -1,6 +1,6 @@
 # Layering & Dependencies
 
-Every workspace crate belongs to a numbered layer from `0` to `7`. A crate may depend only on crates in strictly lower layers (`theirs < own`)—never on a peer in the same layer and never upward, even through `[dev-dependencies]`, `[build-dependencies]`, `[target.*.dependencies]`, or optional features. [`euhedral-gpu/tests/layering.rs`](../../../euhedral-gpu/tests/layering.rs) parses [`Cargo.toml`](../../../Cargo.toml) and every member's manifest (resolving `package = "..."` renames and dotted `[dependencies.*]` headers) to enforce both `every_member_has_a_layer` and `crates_depend_only_on_lower_layers`. The sole permitted self-reference is a crate naming itself in `[dev-dependencies]` to enable its own test features (`euhedral-graph`, `euhedral-memory`, `euhedral-gpu`).
+Every workspace crate belongs to a numbered layer from `0` to `7`. A crate may depend only on crates in strictly lower layers (`theirs < own`) -- never on a peer in the same layer and never upward, even through `[dev-dependencies]`, `[build-dependencies]`, `[target.*.dependencies]`, or optional features. [`euhedral-gpu/tests/layering.rs`](../../../euhedral-gpu/tests/layering.rs) parses [`Cargo.toml`](../../../Cargo.toml) and every member's manifest (resolving `package = "..."` renames and dotted `[dependencies.*]` headers) to enforce both `every_member_has_a_layer` and `crates_depend_only_on_lower_layers`. The sole permitted self-reference is a crate naming itself in `[dev-dependencies]` to enable its own test features (`euhedral-graph`, `euhedral-memory`, `euhedral-gpu`).
 
 ## Workspace Layer DAG
 
@@ -49,5 +49,5 @@ When two crates sit at the same layer, shared abstractions must live in a lower 
 
 External dependencies are restricted to runtime-free, sans-IO, or OS-binding crates that build cleanly on `x86_64-unknown-linux-gnu`, `aarch64`, and `x86_64-pc-windows-msvc` under both Cargo and `rules_rust` `crate_universe`:
 
-- **Forbidden:** External async runtimes and reactor-coupled protocol stacks (`tokio`, `mio`, `hyper`, `h2`, `h3`, `quinn`), external lock crates (`parking_lot`, `spin`, `lock_api`—all banned in [`clippy.toml`](../../../clippy.toml)), and heavy utility trees where a small first-party module suffices.
+- **Forbidden:** External async runtimes and reactor-coupled protocol stacks (`tokio`, `mio`, `hyper`, `h2`, `h3`, `quinn`), external lock crates (`parking_lot`, `spin`, `lock_api` -- all banned in [`clippy.toml`](../../../clippy.toml)), and heavy utility trees where a small first-party module suffices.
 - **Permitted:** Minimal OS bindings (`libc`, `io-uring`, `windows-sys`), `log`, refcounted buffers (`bytes`), sans-IO TLS and QUIC state machines (`rustls`, `rustls-pki-types`, `rustls-webpki`, `aws-lc-rs`, `quinn-proto` in `euhedral-net`), `loom` behind `[target.'cfg(loom)'.dependencies]`, and `ash` in `euhedral-memory` `[dev-dependencies]` for the standalone `alloc_sweep` comparison example.

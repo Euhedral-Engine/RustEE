@@ -45,9 +45,9 @@ The numbers are the layers of `layering.rs`, and the [glossary](GLOSSARY.md) ord
 
 The [`wiki/`](wiki/INDEX.md) organizes RustEE's architecture, contracts, and tuning guides into three pillars:
 
-- [`wiki/using/`](wiki/using/INDEX.md): building applications on RustEE — runtime guarantees, frame and source wiring, dataflow, async I/O, HTTP/1.1–HTTP/3, memory planning, GPU streams, and teardown contracts.
-- [`wiki/optimizing/`](wiki/optimizing/INDEX.md): workload tuning by trade-off — cache/SMT/NUMA locality, batching vs. head-of-line blocking, zero-allocation steady state, kernel/NIC offloads, GPU/DMA pipelining, worker idling, observability, and PGO/BOLT builds.
-- [`wiki/internals/`](wiki/internals/INDEX.md): contributor reference — crate layering, lock-free hot-path enforcement, internal memory orderings, per-crate architecture, deterministic test harnesses, and Cargo/Bazel rules.
+- [`wiki/using/`](wiki/using/INDEX.md): building applications on RustEE (runtime guarantees, frame and source wiring, dataflow, async I/O, HTTP/1.1-HTTP/3, memory planning, GPU streams, and teardown contracts).
+- [`wiki/optimizing/`](wiki/optimizing/INDEX.md): workload tuning by trade-off (cache/SMT/NUMA locality, batching vs. head-of-line blocking, zero-allocation steady state, kernel/NIC offloads, GPU/DMA pipelining, worker idling, observability, and PGO/BOLT builds).
+- [`wiki/internals/`](wiki/internals/INDEX.md): contributor reference (crate layering, lock-free hot-path enforcement, internal memory orderings, per-crate architecture, deterministic test harnesses, and Cargo/Bazel rules).
 
 For symbol-level API reference, build and open workspace `rustdoc`:
 

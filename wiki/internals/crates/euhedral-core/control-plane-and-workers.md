@@ -6,12 +6,12 @@
 
 ```text
 ControlPlaneLattice (process / allowed_cpus)
-  ├── TaskPool (lock-free MpscQueue + ClaimCell off-worker pool for socket ticks & shard drains)
-  ├── CacheDirectory (cpu_span cells of Weak<ControlPlaneCache> for work stealing)
-  └── ControlPlaneShard [per active socket]
-        └── CloneableObject (BaseCloneableObject) [per active physical core]
-              ├── ControlPlaneFragment (primary worker pinned to core's 1st CPU) -> ControlPlaneCache (even hashes + matching CacheLocal)
-              └── SMT Buddy Fragment (optional 2nd worker on core's 2nd CPU)     -> Sibling ControlPlaneCache (odd hashes + matching CacheLocal)
+  |-- TaskPool (lock-free MpscQueue + ClaimCell off-worker pool for socket ticks & shard drains)
+  |-- CacheDirectory (cpu_span cells of Weak<ControlPlaneCache> for work stealing)
+  +-- ControlPlaneShard [per active socket]
+        +-- CloneableObject (BaseCloneableObject) [per active physical core]
+              |-- ControlPlaneFragment (primary worker pinned to core's 1st CPU) -> ControlPlaneCache (even hashes + matching CacheLocal)
+              +-- SMT Buddy Fragment (optional 2nd worker on core's 2nd CPU)     -> Sibling ControlPlaneCache (odd hashes + matching CacheLocal)
 ```
 
 ### `ControlPlaneLattice` (`control_plane/lattice.rs`)
@@ -24,7 +24,7 @@ ControlPlaneLattice (process / allowed_cpus)
 
 ### `ControlPlaneShard` (`control_plane/shard.rs`)
 
-- **Zero-allocation steady-state ticks:** Cold start/rebalance mutations update `State` under `LifecycleMutex` and publish a boxed `[(usize, Arc<dyn CloneableObject>)]` slice into `pending_clones: Mailbox`. Periodic `shard.update(socket_snapshot)` claims `tick_view: ClaimCell` (`try_claim`—returning immediately on contention), drains `pending_clones` if present, and updates active clones with zero heap allocations (verified by [`tests/shard_tick_alloc.rs`](../../../../euhedral-core/tests/shard_tick_alloc.rs)).
+- **Zero-allocation steady-state ticks:** Cold start/rebalance mutations update `State` under `LifecycleMutex` and publish a boxed `[(usize, Arc<dyn CloneableObject>)]` slice into `pending_clones: Mailbox`. Periodic `shard.update(socket_snapshot)` claims `tick_view: ClaimCell` (`try_claim` -- returning immediately on contention), drains `pending_clones` if present, and updates active clones with zero heap allocations (verified by [`tests/shard_tick_alloc.rs`](../../../../euhedral-core/tests/shard_tick_alloc.rs)).
 - **Clone drain & timeout replacement:** During rebalance, removed or remapped clones are drained up to `shutdown_timeout`; a clone wedged in a blocking call past `shutdown_timeout` is forcibly closed (dropping remaining cached frames) and replaced so rebalance never hangs indefinitely.
 
 ### `ControlPlaneFragment` & SMT Buddy Routing (`control_plane/fragment.rs`, `cache.rs`)
@@ -56,13 +56,13 @@ Each iteration of `ControlPlaneFragment::run_cycle` executes four steps (for cal
 1. **Refresh thread view (`ViewHandle::refresh`) & run cached frames** up to the current batch size (`greedy` or `poll`).
 2. **Consult [`DecisionTree`](../../../../euhedral-core/src/control_plane/decision_tree.rs) (`Direct`, `Staged`, or `Idle`):**
    - **Body-cost estimator (`BodyCost`):** Periodically samples frame push durations using a plain single-owner `StopWatch` (`BodyCost::timed`, panic-safe). Every window of `32` samples extracts the **second-smallest** sample (filtering single-sample outliers): a *lower* cost updates the estimate immediately, whereas a *higher* cost requires **two consecutive windows** to confirm, publishing a `BodyCostView` snapshot once per window.
-   - **Batch sizing:** Computes the power-of-two batch filling the path's target duration (`250 µs` for `Direct`, `8 ms` for `Staged`) at the estimated body cost, clamped to `[2, batch_cap]` and stepping by at most `2x` or `0.5x` per cycle.
+   - **Batch sizing:** Computes the power-of-two batch filling the path's target duration (`250 us` for `Direct`, `8 ms` for `Staged`) at the estimated body cost, clamped to `[2, batch_cap]` and stepping by at most `2x` or `0.5x` per cycle.
    - **Path selection:**
-     - `Idle` is **never** chosen for the first-ranked or lone worker, before `BodyCost` is calibrated, or when `productive_handles >= active_workers`. For higher-ranked workers when handles are scarce, a fitted participation model ([`control_plane/participation.rs`](../../../../euhedral-core/src/control_plane/participation.rs)) sits surplus workers out—**except** once every `IdlePolicy::probe_interval` (`1 ms` default), when the worker forces a `Direct` cycle so sources never go unvisited if the first-ranked worker is occupied in a long frame!
+     - `Idle` is **never** chosen for the first-ranked or lone worker, before `BodyCost` is calibrated, or when `productive_handles >= active_workers`. For higher-ranked workers when handles are scarce, a fitted participation model ([`control_plane/participation.rs`](../../../../euhedral-core/src/control_plane/participation.rs)) sits surplus workers out -- **except** once every `IdlePolicy::probe_interval` (`1 ms` default), when the worker forces a `Direct` cycle so sources never go unvisited if the first-ranked worker is occupied in a long frame!
      - `Direct` (`upstream_pull` straight to executor, stopping at ordered or foreign-locality frames, plus fallback `request`) is chosen when there are no handles, one worker, uncalibrated body cost, `>= 1` productive handle per worker, or cheap frames under moderate contention (`<= 85%`).
      - `Staged` (`cache.request` batch into cache for next cycle) is chosen under high multi-worker contention on expensive frames.
-3. **Work-steal** from peer caches if steps 1–2 ran zero frames.
-4. **Park or yield** if still zero frames (`JAVA-BACKOFF`): fixed `EMPTY_PARK` (`15 µs`) when no upstreams and cache empty; `idle_park` on the `Idle` path (adaptive fitted `IdleTimingFunction` by default, or deterministic `IdlePolicy::fixed`); `unproductive_park` (`15 µs` default) when no upstream handle was productive; else `thread::yield_now()`.
+3. **Work-steal** from peer caches if steps 1-2 ran zero frames.
+4. **Park or yield** if still zero frames (`JAVA-BACKOFF`): fixed `EMPTY_PARK` (`15 us`) when no upstreams and cache empty; `idle_park` on the `Idle` path (adaptive fitted `IdleTimingFunction` by default, or deterministic `IdlePolicy::fixed`); `unproductive_park` (`15 us` default) when no upstream handle was productive; else `thread::yield_now()`.
 
 ---
 
