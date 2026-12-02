@@ -533,7 +533,7 @@ impl<T> H1ActiveConn<T> {
     ///
     /// ```
     /// use std::time::Instant;
-    /// use euhedral_net::client_engines::pool::{
+    /// use euhedral_net::client::pool::{
     ///     AlpnPreference, ConnectionPool, H1AcquireOutcome, PoolConfig, PoolKey, TlsProfileId,
     /// };
     /// use euhedral_net::message::Scheme;
@@ -1022,7 +1022,7 @@ impl<T, W> ConnectionPool<T, W> {
     ///
     /// ```compile_fail
     /// use std::time::Instant;
-    /// use euhedral_net::client_engines::pool::{
+    /// use euhedral_net::client::pool::{
     ///     AlpnPreference, ConnectionPool, H1AcquireOutcome, PoolConfig, PoolKey, TlsProfileId,
     /// };
     /// use euhedral_net::message::Scheme;

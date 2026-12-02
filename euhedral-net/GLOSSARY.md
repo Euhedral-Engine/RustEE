@@ -1,90 +1,128 @@
 # euhedral-net glossary
 
-The implementation-level terms of [`euhedral-net`](README.md). What a user needs to know is in the
+Implementation-level terms of [`euhedral-net`](README.md). User-facing summaries sit in the
 [top-level glossary](../GLOSSARY.md). Paths are relative to this crate.
 
-**Head reader** ([`parse`](src/parse.rs)): the part both parsers share. It collects one line at a time, checks the
-line against the budget of its section (the start line, or what is left of the header bytes) before it copies the
-bytes, and so holds at most a limit's worth. It ends at the empty line.
+## Zero-copy pieces, messages, and frames
 
-**Budget**: the bytes a section may still take. The check is on the chunk about to be copied, so the parser fails on
-the first byte past a limit and never buffers it.
+**`Piece`, `PieceChain`, `BufferPool`** ([`piece.rs`](src/piece.rs)): immutable refcounted byte
+slices (`Piece`, zero-copy `slice`/`split_to` over `bytes::Bytes` or `&'static [u8]`), an
+inline-first ordered chain (`PieceChain` with 2 inline `Piece` slots and a capacity-preserving
+overflow `Vec`, draining directly into `euhedral_io::VectoredBuf`), and a single-owner slab pool
+(`BufferPool`) that carves frozen `Piece` slices from reusable `BytesMut` chunks via `try_reclaim`.
 
-**Stage**: where a parser is: reading the head, reading a body (with the bytes still pending) or failed. A failed
-parser returns its error for every later call and holds nothing.
+**`KnownHeader`, `CustomHeaderName`, `HeaderList`** ([`message.rs`](src/message.rs)): 64
+standard lowercase RFC header variants (`KnownHeader`) matched in O(1), encapsulated lowercase
+token validation (`CustomHeaderName`), `HeaderValue` with `is_sensitive()` (forcing never-indexed
+HPACK/QPACK encoding and cross-origin redirect stripping), and capacity-preserving `HeaderList`
+recycled across requests and frames to avoid steady-state `Vec` reallocations.
 
-**Framing**: where a message ends: by `Content-Length`, or, for a streamed reply, by the chunked coding, or by the close
-of the connection (see Framing of a stream). Everything strict in the parser is about framing,
-because two parsers that frame differently can be made to read one request as two (request smuggling).
+**`RequestHead`, `ResponseHead`, `Authority`, `TargetForm`** ([`message.rs`](src/message.rs)):
+protocol-neutral HTTP/1.1, HTTP/2, and HTTP/3 message heads, validated host/port authorities
+(`Authority`), RFC 9112 section 3.2 target forms (`Origin`, `Absolute`, `Authority`, `Asterisk`),
+`RetryAfter`, `RangeSpec`, and `ContentRange`.
 
-**Reserved header**: `Content-Length`, `Transfer-Encoding` and `Connection`, which the writer sets itself; a caller's
-line with one of these names is refused ([`write`](src/write.rs)).
+**`ProtocolError`, `ErrorReplyFormatter`** ([`error.rs`](src/error.rs)): unified protocol error
+enum mapped losslessly between HTTP/2 (RFC 9113) and HTTP/3 (RFC 9114 / RFC 9204) wire codes, and
+a caller-supplied panic-isolated response formatter for server protocol and handler errors.
 
-**Connection mode** ([`ConnectionMode`](src/message.rs)): what the writer says about the connection: nothing, `keep-alive` or `close`.
+**`HttpFrame`, `CommunicationMethod`, `StreamToken`** ([`frame.rs`](src/frame.rs)): recycled
+per-stream execution frames (`HttpFrame<C>`) backed by `FrameManager`, carrying `ServerInbound`,
+`Responder`, `CancelHandle`, `DrainHandle`, and optional `StreamCredit` across all four streaming
+shapes (`SingleResponse`, `ClientStream`, `ServerStream`, `BidiStream`). `StreamToken` pairs a
+connection identifier with a stream identifier for deterministic per-stream ordered routing.
 
-**Target form** ([`TargetForm`](src/message.rs)): origin, absolute, authority or asterisk, the four request-target shapes of RFC 9112 section 3.2. The parser checks the form against the method.
+**`Responder`, `ServerStreamSender`, `ClientStreamHandle`, `StreamSourceHandle`**
+([`frame.rs`](src/frame.rs)): bounded non-blocking outbound handles backed by lock-free MPSC
+command queues (`OutboundCmd`) and non-refusable `ControlInbox` error channels (`ControlEvent`).
+Every refused call returns caller inputs untouched in `Refused<T>`. `StreamSourceHandle` (and
+`ClientResponseSource`) implements `LatticeSource` with banked demand and non-stranding enqueue.
 
-**Pending head** ([`PendingHead`](src/parse.rs)): the request head a parser holds while its body is still arriving, readable through `pending_head`.
+**`StreamCredit`** ([`frame.rs`](src/frame.rs)): cross-worker atomic byte counter credited inside
+`HttpFrame::do_finally` and coalesced into `ControlEvent::StreamCreditReplenished` to replenish
+HTTP/2 `WINDOW_UPDATE` and HTTP/3 demand-driven `RecvStream` credit without locks.
 
-**Authority** ([`Request::authority`](src/message.rs)): the host and optional port a request is for: the authority of an absolute-form or authority-form target when it has one, else the `Host` value. A server routes on it.
+**`Station`** ([`station.rs`](src/station.rs)): shared lock-free `LatticeSource` harness used by
+listeners, connection groups, QUIC endpoints, `AsyncDnsResolver`, and `EuhedralHttpClient`
+(MPSC inbox + single reusable `KeySlot` frame + `DownstreamSlot`), keeping all shard/actor state
+plain single-owner data.
 
-**Interim response**: a 1xx response. The writer never puts a `Connection` line on one, whatever the mode.
+## Sans-IO protocol engines and TLS
 
-**Station** ([`station`](src/station.rs)): the part of a source that the listener and every connection share: an inbox
-(an MPSC queue), one key frame, and the downstream. Anything pushes an event into the inbox and returns; the source's
-`request` pushes the key when the inbox holds something; the key drains the inbox and runs the events one at a time,
-so the owner's state is plain.
+**strict HTTP/1.1 parser & writer** ([`proto/h1.rs`](src/proto/h1.rs),
+[`parse.rs`](src/parse.rs), [`write.rs`](src/write.rs)): split-invariant RFC 9112/9110 incremental
+request, response, chunked body, and trailer parsers (`H1RequestParser`, `H1ResponseParser`,
+`ChunkedDecoder`), zero-copy vectored encoders (`encode_request_fixed`, `encode_response_fixed`,
+`encode_chunk`, `encode_final_chunk_and_trailers`), and `H1ServerConn` / `H1ClientConn` state
+machines. Refuses request-smuggling constructs (bare LF, obsolete line folding, whitespace before
+colon, conflicting `Content-Length`, `Transfer-Encoding` with `Content-Length`, unsigned or
+non-`close_notify` TLS truncation). Reusable scratch slabs and `recycle_headers` give zero
+steady-state heap allocations.
 
-**Connection source** ([`connection`](src/connection.rs)): each connection is a source of its own, attached to the
-lattice when it is accepted and completed (detached) when it ends. Its state (parser, buffers, socket, the pending
-`recv`) is plain data that only its key frame touches; different connections run in parallel.
+**`TlsDriver`, `TlsServerConn`, `TlsClientConn`, `KtlsCutover`** ([`tls.rs`](src/tls.rs), feature
+`tls`): sans-IO TLS 1.2/1.3 wrapper over `rustls` and `aws-lc-rs` (`euhedral_net::tls::provider()`)
+with ALPN (`h2`, `http/1.1`), SNI callback, dynamic certificate reload, mTLS client verification,
+OCSP stapling, session ticket rotation, 0-RTT early-data gating, and race-free Linux kTLS key
+extraction (`try_extract_ktls_keys`) handing sockets off into `euhedral_io::KtlsSock`.
 
-**Event**: one thing that happened to a connection (started, bytes or an end arrived, a send ended, a reply was given,
-the server stopped), pushed into its inbox. The `Responder` pushes the reply the same way.
+**`H2Conn`, `FrameParser`, `FrameEncoder`, HPACK** ([`proto/h2/mod.rs`](src/proto/h2/mod.rs),
+[`proto/h2/frame.rs`](src/proto/h2/frame.rs), [`proto/h2/hpack.rs`](src/proto/h2/hpack.rs),
+[`proto/huffman.rs`](src/proto/huffman.rs), feature `http2`): sans-IO RFC 9113 HTTP/2 multiplexer
+and RFC 7541 HPACK codec. Stores active streams in `Slab<H2Stream>` indexed by `U32SlotMap` and
+schedules writable streams via an intrusive `ListHead` with `fair_quantum_bytes` round-robin
+fairness. Enforces modal `CONTINUATION` lock, signed `i32` send windows, decoupled connection and
+stream receive windows, never-indexed sensitive headers, `H2FloodConfig` sliding-credit budgets,
+and two-phase graceful `GOAWAY`. Reusable scratch buffers, inline single-header queueing, and
+`recycle_headers` give zero steady-state allocations.
 
-**Watch `recv`**: the one `recv` kept pending while a request is handled (and while its reply is streamed), so that the
-peer leaving is seen and sets the request's cancel flag. Bytes it reads are kept for the next request; no new one is
-issued until the reply is out. It is cancelled when the reply is sent, or when the stream ends cleanly.
+**`H3Conn`, `H3EndpointCore`, QPACK, `Alt-Svc`** ([`proto/h3/mod.rs`](src/proto/h3/mod.rs),
+[`proto/h3/frame.rs`](src/proto/h3/frame.rs), [`proto/h3/qpack.rs`](src/proto/h3/qpack.rs),
+feature `http3`): sans-IO RFC 9114 HTTP/3 and RFC 9204 QPACK engine layered over `quinn-proto`.
+Defaults to zero-HOL static-only QPACK (`max_table_capacity = 0`) with optional bounded dynamic
+table mode, enforces critical unidirectional streams (`H3_CLOSED_CRITICAL_STREAM`), demand-driven
+`RecvStream` credit, inclusive (`>=`) two-phase `GOAWAY`, 0-RTT gating, and `Alt-Svc` parsing.
+`H3EndpointCore` stores QUIC connections in `Vec<Option<...>>` indexed by `ConnectionHandle` and
+multiplexes all connection deadlines in a zero-allocation `IndexedHeap<Instant>`.
 
-**Linger**: after a final reply that closes the connection, the server shuts its writing side and reads and discards
-what the peer sends (up to a budget of the size limits) until the peer closes, the one deadline of the linger passes
-(`linger_limit`, or `stop_linger_limit` if shorter while the server stops) or the budget is spent.
-Closing at once with unread input would reset the connection and could lose the reply.
+## Server, DNS, and client runtime
 
-**Discarded reply**: a reply given for a request whose connection was gone or ended; counted, never an error to the
-handler.
+**`EuhedralHttpServer`, `ConnectionSharding`, `StopPolicy`**
+([`server/mod.rs`](src/server/mod.rs), [`server/listener.rs`](src/server/listener.rs),
+[`server/conn.rs`](src/server/conn.rs), [`server/quic.rs`](src/server/quic.rs)): lock-free
+multi-protocol server over `AsyncIo` and `Completions`. `TcpListenerSource` accepts sockets and
+assigns them to `ConnGroupSource<H>` shards according to `ConnectionSharding` (`PerWorker`,
+`Fixed`, `PerConnection`); `QuicEndpointSource<H>` drives `H3EndpointCore` over non-blocking UDP
+with GRO splitting and GSO fallback. `HttpServerHandle` supports live `reload_tls` /
+`reload_quic_tls` via `ControlInbox` and idempotent `stop` / `stop_with` / `stop_now` following
+`StopPolicy` (graceful drain + `GOAWAY`, deterministic timeout escalation via `kill_switch` and
+`on_cancel`, and `stopped` notification only after all server `AsyncIo` ops drain).
 
-**Registry**: the listener's slab of open connections, in the listener's plain state, used to tell each one of a stop. A connection enters it when the listener accepts it and leaves it by an event the connection sends when it ends.
+**`AsyncDnsResolver`, `DnsCache`, `DnsConfigSnapshot`** ([`dns.rs`](src/dns.rs)): non-blocking
+RFC 1035 / EDNS0 DNS resolver over `AsyncIo` UDP + length-prefixed TCP fallback on `TC=1`, with
+monotonic compression-pointer loop defense, `meta.peer` spoofing rejection, bounded LRU TTL cache,
+dual-stack `A`/`AAAA` queries without caching degraded single-family results, `/etc/hosts` and
+validated `static_hosts` support, immediate cancelability, and live `reload_config`.
 
-**Cancel frame**: the frame a handler gives `Responder::on_cancel`; the connection offers it to the sink once if the peer goes while the request is handled.
+**`EuhedralHttpClient`, `ClientConfig`, `CallOptions`** ([`client/mod.rs`](src/client/mod.rs),
+[`client/call.rs`](src/client/call.rs)): lock-free multi-protocol HTTP/1.1, HTTP/2, and HTTP/3
+client parameterized over a caller-supplied `RetryPolicy` (`NoRetryPolicy` default). Exposes all
+four shapes (`unary`, `client_stream`, `server_stream`, `bidi_stream`) plus `LatticeSource`
+`server_stream_source` / `bidi_stream_source` (`ClientResponseSource`), streaming response pieces
+incrementally as they arrive and returning caller inputs untouched on refusal.
 
-**Call** ([`client`](src/client.rs)): one request of the client, from `request` to its `then`. Its state is passed by
-ownership from the continuation of one operation to the step frame it returns and on into the next operation, so
-that one place owns it at a time and it needs no synchronisation.
+**`ConnectionPool`, `CleanH1Conn`, `DirtyH1Close`** ([`client/pool.rs`](src/client/pool.rs)):
+origin-isolated `(scheme, host, port, tls_profile, alpn_pref)` connection pool. Enforces at
+compile time that only a proven clean-idle HTTP/1.1 connection (`CleanH1Conn`) returns to the idle
+pool while tainted, canceled, or read-to-close connections terminate through `DirtyH1Close`.
+Multiplexes HTTP/2 and HTTP/3 connections by least active stream load in an `IndexedHeap` and
+retires `GOAWAY`-draining connections cleanly.
 
-**Step frame** ([`client`](src/client.rs)): the frame an operation's continuation returns for a call: it carries the
-call and what the operation brought, and its `execute` handles that and starts the next operation.
-
-**Call stage** ([`CallStage`](src/client.rs)): which part of a call was going on: connecting, sending, reading the head
-or reading the body. Errors that depend on where they happened carry it.
-
-**Overall limit** ([`ClientConfig::time_limit`](src/client.rs)): the one deadline of a call, from the call of `request`;
-each operation is issued with what is left of it.
-
-**Reply stream** ([`ReplyStream`](src/connection.rs)): the right to send the rest of one streamed reply, handed to the
-handler when the head is written. It is owned by whoever holds it; sending a piece moves it into the piece in flight
-and `PieceSent` gives it back, so one piece is in flight at most. The connection's phase `Streaming` is the other side.
-Dropped without `end`, it posts an abort event: the stream is cut.
-
-**Piece**: one part of a streamed body, in a caller's `Vec`. It is copied into the stream's send buffer (framed as one
-chunk on HTTP/1.1), and the `Vec` comes back emptied with its capacity.
-
-**Framing of a stream** (`Framing`, in [`connection`](src/connection.rs)): how the body of a streamed reply is
-delimited: `Chunked` (HTTP/1.1: chunks and a last chunk), `Close` (HTTP/1.0: no length, the end of the body is the
-close) or `None` (HEAD: the head only; pieces are dropped).
-
-**Awaited continuation** (`Waiting`, in [`connection`](src/connection.rs)): the `then` of the head or piece whose send is
-in flight, with the piece's buffer. It is run when the send ends; a guard delivers `StreamError::Closed` to it if it is
-dropped unrun.
-
-**Last chunk**: `0`, CRLF, CRLF, which ends a chunked body. A stream cut before it leaves the peer a truncated body.
+**`RedirectSanitizer`, `RetryPolicy`, range validation**
+([`client/redirect.rs`](src/client/redirect.rs), [`client/retry.rs`](src/client/retry.rs),
+[`client/range.rs`](src/client/range.rs)): RFC 3986 redirect target resolution and method
+rewriting (`301`/`302`/`303`/`307`/`308`) with default `https` -> `http` downgrade refusal and
+cross-origin credential scrubbing (`Authorization`, `Proxy-Authorization`, `Cookie`, sensitive
+headers); monomorphized caller retry evaluation with `Retry-After` parsing, replayability and
+deadline guards, and cancellable `Completions` backoff timers; and strict `Range` / `Content-Range`
+validation (`206` matching, `200` fallback policy, `416` unsatisfiable, and corrupt-range
+rejection).

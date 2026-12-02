@@ -2,7 +2,7 @@
 name = "euhedral-net"
 version = "0.1.0"
 edition = "2024"
-description = "HTTP/1.1 for programs built on RustEE: the message types, a strict incremental parser, a writer, the server and a client"
+description = "HTTP/1.1, HTTP/2, and HTTP/3 transport for RustEE: zero-copy pieces, sans-IO wire engines, TLS/kTLS, async DNS, streaming server and client"
 readme = "README.md"
 license = "Apache-2.0"
 
@@ -39,7 +39,7 @@ euhedral-graph = { path = "../euhedral-graph", features = ["testing"] }
 euhedral-hardware-utils = { path = "../euhedral-hardware-utils" }
 
 [lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
 missing_debug_implementations = "warn"
 
 [lints.clippy]

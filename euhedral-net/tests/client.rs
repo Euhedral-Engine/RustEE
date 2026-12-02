@@ -1,44 +1,82 @@
-//! The client over loopback, on a real lattice and a real `AsyncIo`.
-//!
-//! A well-behaved peer is the crate's own server; a misbehaving one is a plain blocking socket on the test thread
-//! (the test thread is not a lattice worker). Order is driven by what the peers do and by channels that `then`
-//! frames and handlers send on; nothing sleeps to synchronise. A time-limit test asserts a lower bound (the call
-//! did not end before its limit) and the error, never an upper bound; the receive timeouts are a failsafe against
-//! a hang. Every test ends with `Fixture::finish`: no operation is pending, and `then` ran exactly once per call.
 #![cfg(any(target_os = "linux", target_os = "android", windows))]
+#![forbid(unsafe_code)]
 #![allow(
     clippy::disallowed_types,
     clippy::disallowed_methods,
-    reason = "test fixtures: the test thread is not a lattice worker; it accepts, reads and waits on channels"
+    reason = "integration tests use std::sync channels, Mutex, and loopback test servers"
 )]
 
-use std::io::{ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, channel};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::Duration;
 
+#[cfg(feature = "tls")]
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 use euhedral_core::config::{FragmentConfig, IdlePolicy, LatticeConfig};
 use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader};
-use euhedral_core::generics::LatticeSource;
+use euhedral_core::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader};
+use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_core::impls::{BaseCloneableObject, DefaultExecutor};
-use euhedral_core::ingest::{IngestSink, QueueIngestSink};
 use euhedral_graph::Completions;
+use euhedral_graph::testing::StepClock;
 use euhedral_hardware_utils::affinity;
 use euhedral_io::AsyncIo;
-use euhedral_net::{
-    CallStage, ClientConfig, Limits, Method, NetError, Request, Responder, Response, ServerConfig,
-    ServerHandle, WriteError, no_work, request, serve,
+use euhedral_net::client::{
+    AlpnPreference, CallOptions, ClientConfig, ClientResponseEvent, ClientResponseFrame,
+    ClientResponseHandler, CredentialStripRule, EuhedralHttpClient, NetError, NoRetryPolicy,
+    PoolConfig, RangeFallbackPolicy, RedirectConfig, RetryContext, RetryDecision, RetryPolicy,
+    RetryTrigger,
 };
+use euhedral_net::dns::DnsResolverConfig;
+use euhedral_net::error::{ErrorReply, ErrorReplyContext, ErrorReplyFormatter, RefuseReason};
+use euhedral_net::frame::{
+    CommunicationMethod, HttpService, RouteDecision, ServerInbound, ServerResponder,
+    ServerStreamSender, StreamToken,
+};
+use euhedral_net::message::{
+    Authority, ByteRange, HeaderList, HeaderName, HeaderValue, KnownHeader, Method, RequestHead,
+    ResponseHead, RetryAfter, Scheme,
+};
+use euhedral_net::piece::{Piece, PieceChain};
+use euhedral_net::proto::h1::{H1Limits, TrailerPolicy};
+use euhedral_net::server::{EuhedralHttpServer, HttpServerConfig, HttpServerHandle};
+#[cfg(feature = "tls")]
+use euhedral_net::tls::{
+    AlpnProtocol, ClientTrust, ServerCertSource, TlsClientConfig, TlsClientOptions, TlsOffloadMode,
+    TlsProtocolVersion, TlsServerConfig, TlsServerOptions,
+};
+#[cfg(feature = "tls")]
+use rustls::RootCertStore;
+#[cfg(feature = "tls")]
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
 const PATIENCE: Duration = Duration::from_secs(20);
 
-fn lattice() -> Arc<ControlPlaneLattice> {
+fn loopback_ephemeral() -> SocketAddr {
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+}
+
+fn chain_to_vec(chain: &PieceChain) -> Vec<u8> {
+    let mut out = Vec::with_capacity(chain.len_bytes());
+    for piece in chain.iter() {
+        out.extend_from_slice(piece.as_slice());
+    }
+    out
+}
+
+fn recv_patience<T>(rx: &mpsc::Receiver<T>, what: &str) -> T {
+    rx.recv_timeout(PATIENCE)
+        .unwrap_or_else(|err| panic!("timed out waiting for {what}: {err}"))
+}
+
+fn start_lattice() -> Arc<ControlPlaneLattice> {
     let allowed = affinity::base_mask();
-    let cpus: Vec<usize> = allowed.iter().take(4).collect();
-    assert!(!cpus.is_empty(), "this process may run on some CPU");
+    let cpus: Vec<usize> = allowed.iter().take(2).collect();
+    assert!(!cpus.is_empty(), "process must have at least one CPU");
     let park = Duration::from_micros(100);
     let idle = IdlePolicy::fixed(park, IdlePolicy::DEFAULT_CONTENTION_HALF_LIFE)
         .unwrap()
@@ -58,604 +96,2152 @@ fn lattice() -> Arc<ControlPlaneLattice> {
     lattice
 }
 
-/// A frame that runs a closure once: what a test offers to do something on a worker, and what `then` returns.
-struct Run {
-    work: Option<Box<dyn FnOnce() + Send>>,
+struct SignalFrame {
+    tx: Option<mpsc::Sender<()>>,
 }
 
-impl Run {
-    fn frame(work: impl FnOnce() + Send + 'static) -> FrameBox {
-        FrameBox::new(
-            FrameHeader::new(9),
-            Run {
-                work: Some(Box::new(work)),
-            },
-        )
+impl SignalFrame {
+    fn pair() -> (FrameBox, mpsc::Receiver<()>) {
+        let (tx, rx) = mpsc::channel();
+        let frame = FrameBox::new(FrameHeader::new(42), Self { tx: Some(tx) });
+        (frame, rx)
     }
 }
 
-impl Frame for Run {
+impl Frame for SignalFrame {
     fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
-        if let Some(work) = self.work.take() {
-            work();
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(());
         }
         Ok(())
     }
 }
 
-/// What a case expects of its error.
-type Expect = fn(&NetError) -> bool;
+// ---------------------------------------------------------------------------
+// Deterministic Ed25519 CA + leaf certificate for TLS / H2 / H3 loopback
+// ---------------------------------------------------------------------------
 
-type Outcome = Result<Response, NetError>;
-
-struct Fixture {
-    lattice: Arc<ControlPlaneLattice>,
-    io: Arc<AsyncIo>,
-    sink: Arc<QueueIngestSink>,
-    /// How many times a `then` ran.
-    thens: Arc<AtomicUsize>,
-    /// How many calls were made.
-    calls: usize,
+#[cfg(feature = "tls")]
+fn der_wrap(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    let len = content.len();
+    if len < 0x80 {
+        out.push(len as u8);
+    } else if len <= 0xff {
+        out.push(0x81);
+        out.push(len as u8);
+    } else {
+        out.push(0x82);
+        out.push((len >> 8) as u8);
+        out.push((len & 0xff) as u8);
+    }
+    out.extend_from_slice(content);
+    out
 }
 
-impl Fixture {
-    fn new() -> Fixture {
-        let lattice = lattice();
-        let io = AsyncIo::open().unwrap();
-        let sink = Arc::new(QueueIngestSink::new());
-        lattice.add_upstream(io.clone()).unwrap();
-        lattice.add_upstream(sink.delegate()).unwrap();
-        Fixture {
-            lattice,
-            io,
-            sink,
-            thens: Arc::new(AtomicUsize::new(0)),
-            calls: 0,
+#[cfg(feature = "tls")]
+fn der_seq(parts: &[Vec<u8>]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for p in parts {
+        body.extend_from_slice(p);
+    }
+    der_wrap(0x30, &body)
+}
+
+#[cfg(feature = "tls")]
+fn der_bit_string(bytes: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(bytes.len() + 1);
+    body.push(0x00);
+    body.extend_from_slice(bytes);
+    der_wrap(0x03, &body)
+}
+
+#[cfg(feature = "tls")]
+fn make_test_certs() -> (
+    CertificateDer<'static>,
+    CertificateDer<'static>,
+    PrivateKeyDer<'static>,
+) {
+    let ca_kp = Ed25519KeyPair::from_seed_unchecked(&[0x11u8; 32]).expect("ca seed");
+    let leaf_kp = Ed25519KeyPair::from_seed_unchecked(&[0x22u8; 32]).expect("leaf seed");
+    let leaf_pkcs8 = leaf_kp.to_pkcs8v1().expect("pkcs8 v1");
+
+    let ed25519_alg = der_seq(&[der_wrap(0x06, &[0x2b, 0x65, 0x70])]);
+    let version = der_wrap(0xa0, &der_wrap(0x02, &[0x02]));
+    let validity = der_seq(&[
+        der_wrap(0x17, b"200101000000Z"),
+        der_wrap(0x17, b"491231235959Z"),
+    ]);
+
+    let make_name = |cn: &[u8]| {
+        let attr = der_seq(&[der_wrap(0x06, &[0x55, 0x04, 0x03]), der_wrap(0x0c, cn)]);
+        der_seq(&[der_wrap(0x31, &attr)])
+    };
+    let ca_name = make_name(b"TestCA");
+    let leaf_name = make_name(b"localhost");
+
+    let ca_spki = der_seq(&[
+        ed25519_alg.clone(),
+        der_bit_string(ca_kp.public_key().as_ref()),
+    ]);
+    let bc_ca_val = der_seq(&[der_wrap(0x01, &[0xff])]);
+    let bc_ca_ext = der_seq(&[
+        der_wrap(0x06, &[0x55, 0x1d, 0x13]),
+        der_wrap(0x01, &[0xff]),
+        der_wrap(0x04, &bc_ca_val),
+    ]);
+    let ku_ca_val = der_wrap(0x03, &[0x02, 0x04]);
+    let ku_ca_ext = der_seq(&[
+        der_wrap(0x06, &[0x55, 0x1d, 0x0f]),
+        der_wrap(0x01, &[0xff]),
+        der_wrap(0x04, &ku_ca_val),
+    ]);
+    let ca_exts = der_wrap(0xa3, &der_seq(&[bc_ca_ext, ku_ca_ext]));
+    let ca_tbs = der_seq(&[
+        version.clone(),
+        der_wrap(0x02, &[0x01]),
+        ed25519_alg.clone(),
+        ca_name.clone(),
+        validity.clone(),
+        ca_name.clone(),
+        ca_spki,
+        ca_exts,
+    ]);
+    let ca_sig = ca_kp.sign(&ca_tbs);
+    let ca_der = der_seq(&[ca_tbs, ed25519_alg.clone(), der_bit_string(ca_sig.as_ref())]);
+
+    let leaf_spki = der_seq(&[
+        ed25519_alg.clone(),
+        der_bit_string(leaf_kp.public_key().as_ref()),
+    ]);
+    let bc_leaf_val = der_seq(&[]);
+    let bc_leaf_ext = der_seq(&[
+        der_wrap(0x06, &[0x55, 0x1d, 0x13]),
+        der_wrap(0x01, &[0xff]),
+        der_wrap(0x04, &bc_leaf_val),
+    ]);
+    let ku_leaf_val = der_wrap(0x03, &[0x07, 0x80]);
+    let ku_leaf_ext = der_seq(&[
+        der_wrap(0x06, &[0x55, 0x1d, 0x0f]),
+        der_wrap(0x01, &[0xff]),
+        der_wrap(0x04, &ku_leaf_val),
+    ]);
+    let san_val = der_seq(&[der_wrap(0x82, b"localhost")]);
+    let san_ext = der_seq(&[
+        der_wrap(0x06, &[0x55, 0x1d, 0x11]),
+        der_wrap(0x04, &san_val),
+    ]);
+    let leaf_exts = der_wrap(0xa3, &der_seq(&[bc_leaf_ext, ku_leaf_ext, san_ext]));
+    let leaf_tbs = der_seq(&[
+        version,
+        der_wrap(0x02, &[0x02]),
+        ed25519_alg.clone(),
+        ca_name,
+        validity,
+        leaf_name,
+        leaf_spki,
+        leaf_exts,
+    ]);
+    let leaf_sig = ca_kp.sign(&leaf_tbs);
+    let leaf_der = der_seq(&[leaf_tbs, ed25519_alg, der_bit_string(leaf_sig.as_ref())]);
+
+    (
+        CertificateDer::from(ca_der),
+        CertificateDer::from(leaf_der),
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_pkcs8.as_ref().to_vec())),
+    )
+}
+
+#[cfg(feature = "tls")]
+fn make_tls_pair(
+    alpn: Vec<AlpnProtocol>,
+    offload: TlsOffloadMode,
+) -> (Arc<TlsServerConfig>, Arc<TlsClientConfig>) {
+    let (ca, leaf, key) = make_test_certs();
+    let mut roots = RootCertStore::empty();
+    roots.add(ca.clone()).expect("add CA");
+
+    let mut srv_opts = TlsServerOptions::new(ServerCertSource::Single {
+        certs: vec![leaf, ca],
+        key,
+    });
+    srv_opts.alpn_protocols = alpn.clone();
+    srv_opts.offload = offload;
+    let server_tls = Arc::new(TlsServerConfig::new(srv_opts).expect("TlsServerConfig"));
+
+    let mut cli_opts = TlsClientOptions::new(ClientTrust::RootStore(Arc::new(roots)));
+    cli_opts.alpn_protocols = alpn;
+    cli_opts.offload = offload;
+    let client_tls = Arc::new(TlsClientConfig::new(cli_opts).expect("TlsClientConfig"));
+
+    (server_tls, client_tls)
+}
+
+#[cfg(feature = "http3")]
+fn make_quic_tls_pair() -> (
+    Arc<TlsServerConfig>,
+    Arc<euhedral_net::tls::QuicClientConfig>,
+) {
+    let (ca, leaf, key) = make_test_certs();
+    let mut roots = RootCertStore::empty();
+    roots.add(ca.clone()).expect("add CA");
+
+    let mut srv_opts = TlsServerOptions::new(ServerCertSource::Single {
+        certs: vec![leaf, ca],
+        key,
+    });
+    srv_opts.alpn_protocols = vec![AlpnProtocol::Http3];
+    srv_opts.tls_versions = vec![TlsProtocolVersion::Tls13];
+    let server_tls = Arc::new(TlsServerConfig::new_for_quic(srv_opts).expect("QUIC server TLS"));
+
+    let mut cli_opts = TlsClientOptions::new(ClientTrust::RootStore(Arc::new(roots)));
+    cli_opts.alpn_protocols = vec![AlpnProtocol::Http3];
+    cli_opts.tls_versions = vec![TlsProtocolVersion::Tls13];
+    let client_quic = Arc::new(TlsClientConfig::new_quic(cli_opts).expect("QUIC client TLS"));
+
+    (server_tls, client_quic)
+}
+
+// ---------------------------------------------------------------------------
+// Collecting ClientResponseHandler + Gate Support
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct CollectedResponse {
+    status: u16,
+    headers: HeaderList,
+    body: Vec<u8>,
+    trailers: Option<HeaderList>,
+}
+
+#[derive(Debug)]
+struct CollectHandler {
+    status: u16,
+    headers: HeaderList,
+    body: Vec<u8>,
+    on_piece: Option<mpsc::Sender<Vec<u8>>>,
+    done_tx: Option<mpsc::Sender<Result<CollectedResponse, NetError>>>,
+}
+
+impl CollectHandler {
+    fn pair() -> (Self, mpsc::Receiver<Result<CollectedResponse, NetError>>) {
+        let (tx, rx) = mpsc::channel();
+        (
+            Self {
+                status: 0,
+                headers: HeaderList::new(),
+                body: Vec::new(),
+                on_piece: None,
+                done_tx: Some(tx),
+            },
+            rx,
+        )
+    }
+
+    fn with_piece_channel() -> (
+        Self,
+        mpsc::Receiver<Vec<u8>>,
+        mpsc::Receiver<Result<CollectedResponse, NetError>>,
+    ) {
+        let (piece_tx, piece_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        (
+            Self {
+                status: 0,
+                headers: HeaderList::new(),
+                body: Vec::new(),
+                on_piece: Some(piece_tx),
+                done_tx: Some(done_tx),
+            },
+            piece_rx,
+            done_rx,
+        )
+    }
+}
+
+impl ClientResponseHandler for CollectHandler {
+    fn on_head(&mut self, head: ResponseHead, _header: &mut FrameHeader) -> Result<(), FrameError> {
+        self.status = head.status;
+        self.headers = head.headers;
+        Ok(())
+    }
+
+    fn on_pieces(
+        &mut self,
+        pieces: PieceChain,
+        _header: &mut FrameHeader,
+    ) -> Result<(), FrameError> {
+        let bytes = chain_to_vec(&pieces);
+        if !bytes.is_empty() {
+            self.body.extend_from_slice(&bytes);
+            if let Some(tx) = &self.on_piece {
+                let _ = tx.send(bytes);
+            }
+        }
+        Ok(())
+    }
+
+    fn on_complete(
+        &mut self,
+        trailers: Option<HeaderList>,
+        _header: &mut FrameHeader,
+    ) -> Result<(), FrameError> {
+        if let Some(tx) = self.done_tx.take() {
+            let _ = tx.send(Ok(CollectedResponse {
+                status: self.status,
+                headers: std::mem::take(&mut self.headers),
+                body: std::mem::take(&mut self.body),
+                trailers,
+            }));
+        }
+        Ok(())
+    }
+
+    fn on_error(&mut self, error: NetError) {
+        if let Some(tx) = self.done_tx.take() {
+            let _ = tx.send(Err(error));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-shape Test HttpService
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct ServiceState {
+    client_bufs: Mutex<HashMap<StreamToken, Vec<u8>>>,
+    bidi_senders: Mutex<HashMap<StreamToken, ServerStreamSender>>,
+    gated_sender: Mutex<Option<mpsc::Sender<ServerStreamSender>>>,
+    parked_opened: Mutex<Option<mpsc::Sender<()>>>,
+    parked_senders: Mutex<Vec<ServerStreamSender>>,
+    retry_counter: AtomicUsize,
+    redirect_target: Mutex<Option<String>>,
+    seen_auth_headers: Mutex<Vec<Option<String>>>,
+    seen_cookie_headers: Mutex<Vec<Option<String>>>,
+}
+
+#[derive(Clone, Default)]
+struct ClientTestService {
+    inner: Arc<ServiceState>,
+}
+
+impl HttpService for ClientTestService {
+    fn classify(&self, head: &RequestHead) -> RouteDecision {
+        let path = std::str::from_utf8(head.target.as_slice()).unwrap_or("/");
+        match path {
+            "/client-stream" => RouteDecision::Handle {
+                method: CommunicationMethod::ClientStream,
+                ordered: true,
+                max_body_bytes: None,
+            },
+            "/server-stream" | "/gated-stream" | "/parked-stream" => RouteDecision::Handle {
+                method: CommunicationMethod::ServerStream,
+                ordered: true,
+                max_body_bytes: None,
+            },
+            "/bidi" => RouteDecision::Handle {
+                method: CommunicationMethod::Bidi,
+                ordered: true,
+                max_body_bytes: None,
+            },
+            "/small-limit" => RouteDecision::Handle {
+                method: CommunicationMethod::SingleResponse,
+                ordered: true,
+                max_body_bytes: Some(8),
+            },
+            _ => RouteDecision::Handle {
+                method: CommunicationMethod::SingleResponse,
+                ordered: true,
+                max_body_bytes: None,
+            },
         }
     }
 
-    /// Makes a call; its outcome arrives on the channel.
-    fn call(&mut self, to: SocketAddr, req: &Request, config: ClientConfig) -> Receiver<Outcome> {
-        self.calls += 1;
-        let (tx, rx) = channel();
-        let thens = self.thens.clone();
-        request(
-            &self.io,
-            &self.sink,
-            to,
-            req,
-            config,
-            Box::new(move |outcome| {
-                thens.fetch_add(1, Ordering::SeqCst);
-                Run::frame(move || {
-                    let _ = tx.send(outcome);
-                })
-            }),
+    fn execute_frame(
+        &self,
+        _header: &mut FrameHeader,
+        method: CommunicationMethod,
+        inbound: &mut ServerInbound,
+        responder: &mut ServerResponder,
+    ) -> Result<(), FrameError> {
+        let token = responder.token();
+        match (method, inbound) {
+            (CommunicationMethod::SingleResponse, ServerInbound::Request { head, body, .. }) => {
+                let path = std::str::from_utf8(head.target.as_slice()).unwrap_or("/");
+                match path {
+                    "/echo" => {
+                        let data = std::mem::take(body);
+                        let _ = responder.respond(ResponseHead::new(200), data);
+                    }
+                    "/redirect-302" => {
+                        let target = self
+                            .inner
+                            .redirect_target
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .expect("redirect target configured");
+                        let mut resp = ResponseHead::new(302);
+                        resp.headers.push(
+                            KnownHeader::Location,
+                            HeaderValue::from_bytes(target.as_bytes()).unwrap(),
+                        );
+                        let _ = responder.respond(resp, PieceChain::empty());
+                    }
+                    "/redirect-307" => {
+                        let target = self
+                            .inner
+                            .redirect_target
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .expect("redirect target configured");
+                        let mut resp = ResponseHead::new(307);
+                        resp.headers.push(
+                            KnownHeader::Location,
+                            HeaderValue::from_bytes(target.as_bytes()).unwrap(),
+                        );
+                        let _ = responder.respond(resp, PieceChain::empty());
+                    }
+                    "/inspect-creds" => {
+                        let auth = head
+                            .headers
+                            .get_known(KnownHeader::Authorization)
+                            .map(|v| v.as_str().to_owned());
+                        let cookie = head
+                            .headers
+                            .get_known(KnownHeader::Cookie)
+                            .map(|v| v.as_str().to_owned());
+                        self.inner.seen_auth_headers.lock().unwrap().push(auth);
+                        self.inner.seen_cookie_headers.lock().unwrap().push(cookie);
+                        let reply = std::mem::take(body);
+                        let payload = if reply.is_empty() {
+                            PieceChain::single(Piece::from_static(b"dest-ok"))
+                        } else {
+                            reply
+                        };
+                        let _ = responder.respond(ResponseHead::new(200), payload);
+                    }
+                    "/flaky-429" => {
+                        let n = self.inner.retry_counter.fetch_add(1, Ordering::AcqRel);
+                        if n == 0 {
+                            let mut resp = ResponseHead::new(429);
+                            resp.headers.push(
+                                KnownHeader::RetryAfter,
+                                HeaderValue::from_static("1").unwrap(),
+                            );
+                            let _ = responder.respond(resp, PieceChain::empty());
+                        } else {
+                            let _ = responder.respond(
+                                ResponseHead::new(200),
+                                PieceChain::single(Piece::from_static(b"retried-ok")),
+                            );
+                        }
+                    }
+                    "/auth-refresh" => {
+                        let auth_count = head
+                            .headers
+                            .get_all_known(KnownHeader::Authorization)
+                            .count();
+                        let auth_val = head
+                            .headers
+                            .get_known(KnownHeader::Authorization)
+                            .map(HeaderValue::as_str);
+                        if auth_val == Some("Bearer refreshed") && auth_count == 1 {
+                            let _ = responder.respond(
+                                ResponseHead::new(200),
+                                PieceChain::single(Piece::from_static(b"auth-ok")),
+                            );
+                        } else {
+                            let _ = responder.respond(ResponseHead::new(401), PieceChain::empty());
+                        }
+                    }
+                    "/range-206" => {
+                        let mut resp = ResponseHead::new(206);
+                        resp.headers.push(
+                            KnownHeader::ContentRange,
+                            HeaderValue::from_static("bytes 0-3/10").unwrap(),
+                        );
+                        let _ = responder
+                            .respond(resp, PieceChain::single(Piece::from_static(b"abcd")));
+                    }
+                    "/range-200" => {
+                        let _ = responder.respond(
+                            ResponseHead::new(200),
+                            PieceChain::single(Piece::from_static(b"0123456789")),
+                        );
+                    }
+                    "/range-416" => {
+                        let mut resp = ResponseHead::new(416);
+                        resp.headers.push(
+                            KnownHeader::ContentRange,
+                            HeaderValue::from_static("bytes */10").unwrap(),
+                        );
+                        let _ = responder.respond(resp, PieceChain::empty());
+                    }
+                    "/range-bad-206" => {
+                        // Declares 4-byte span 0-3/10 but sends 2 bytes ("ab") -> Content-Length 2 != 4!
+                        let mut resp = ResponseHead::new(206);
+                        resp.headers.push(
+                            KnownHeader::ContentRange,
+                            HeaderValue::from_static("bytes 0-3/10").unwrap(),
+                        );
+                        let _ =
+                            responder.respond(resp, PieceChain::single(Piece::from_static(b"ab")));
+                    }
+                    _ => {
+                        let _ = responder.respond(
+                            ResponseHead::new(200),
+                            PieceChain::single(Piece::from_static(b"ok")),
+                        );
+                    }
+                }
+                Ok(())
+            }
+            (CommunicationMethod::ClientStream, ServerInbound::StreamOpen { .. }) => {
+                self.inner
+                    .client_bufs
+                    .lock()
+                    .unwrap()
+                    .insert(token, Vec::new());
+                Ok(())
+            }
+            (
+                CommunicationMethod::ClientStream,
+                ServerInbound::StreamData { pieces, end_stream },
+            ) => {
+                let bytes = chain_to_vec(pieces);
+                let mut map = self.inner.client_bufs.lock().unwrap();
+                if let Some(buf) = map.get_mut(&token) {
+                    buf.extend_from_slice(&bytes);
+                }
+                if *end_stream {
+                    let full = map.remove(&token).unwrap_or_default();
+                    drop(map);
+                    let _ = responder.respond(
+                        ResponseHead::new(200),
+                        PieceChain::single(Piece::from(full)),
+                    );
+                }
+                Ok(())
+            }
+            (CommunicationMethod::ClientStream, ServerInbound::StreamTrailers { .. }) => {
+                let full = self
+                    .inner
+                    .client_bufs
+                    .lock()
+                    .unwrap()
+                    .remove(&token)
+                    .unwrap_or_default();
+                let _ = responder.respond(
+                    ResponseHead::new(200),
+                    PieceChain::single(Piece::from(full)),
+                );
+                Ok(())
+            }
+            (CommunicationMethod::ServerStream, ServerInbound::Request { head, .. }) => {
+                let path = std::str::from_utf8(head.target.as_slice()).unwrap_or("/");
+                let sender = responder
+                    .open_stream(ResponseHead::new(200))
+                    .expect("open server stream");
+                match path {
+                    "/gated-stream" => {
+                        let _ =
+                            sender.send_pieces(PieceChain::single(Piece::from_static(b"part-1:")));
+                        if let Some(tx) = self.inner.gated_sender.lock().unwrap().take() {
+                            let _ = tx.send(sender);
+                        } else {
+                            let _ = sender.complete();
+                        }
+                    }
+                    "/parked-stream" => {
+                        let _ =
+                            sender.send_pieces(PieceChain::single(Piece::from_static(b"held:")));
+                        self.inner.parked_senders.lock().unwrap().push(sender);
+                        if let Some(tx) = self.inner.parked_opened.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                    }
+                    _ => {
+                        let _ = sender.send_pieces(PieceChain::single(Piece::from_static(b"s1:")));
+                        let _ = sender.send_pieces(PieceChain::single(Piece::from_static(b"s2")));
+                        let mut trailers = HeaderList::new();
+                        trailers.push(
+                            HeaderName::from_bytes(b"x-stream-end").unwrap(),
+                            HeaderValue::from_static("true").unwrap(),
+                        );
+                        let _ = sender.send_trailers(trailers);
+                    }
+                }
+                Ok(())
+            }
+            (CommunicationMethod::Bidi, ServerInbound::StreamOpen { .. }) => {
+                let sender = responder
+                    .open_stream(ResponseHead::new(200))
+                    .expect("open bidi stream");
+                self.inner
+                    .bidi_senders
+                    .lock()
+                    .unwrap()
+                    .insert(token, sender);
+                Ok(())
+            }
+            (CommunicationMethod::Bidi, ServerInbound::StreamData { pieces, end_stream }) => {
+                let payload = chain_to_vec(pieces);
+                if !payload.is_empty() {
+                    let upper: Vec<u8> = payload.iter().map(u8::to_ascii_uppercase).collect();
+                    if let Some(sender) = self.inner.bidi_senders.lock().unwrap().get(&token) {
+                        let _ = sender.send_pieces(PieceChain::single(Piece::from(upper)));
+                    }
+                }
+                if *end_stream
+                    && let Some(sender) = self.inner.bidi_senders.lock().unwrap().remove(&token)
+                {
+                    let _ = sender.complete();
+                }
+                Ok(())
+            }
+            (CommunicationMethod::Bidi, ServerInbound::StreamTrailers { .. }) => {
+                if let Some(sender) = self.inner.bidi_senders.lock().unwrap().remove(&token) {
+                    let _ = sender.complete();
+                }
+                Ok(())
+            }
+            (_, ServerInbound::StreamAborted { .. }) => {
+                self.inner.client_bufs.lock().unwrap().remove(&token);
+                self.inner.bidi_senders.lock().unwrap().remove(&token);
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+struct JsonErrorFormatter;
+
+impl ErrorReplyFormatter for JsonErrorFormatter {
+    fn format_error(&self, ctx: &ErrorReplyContext<'_>) -> ErrorReply {
+        let mut headers = HeaderList::new();
+        headers.push(
+            KnownHeader::ContentType,
+            HeaderValue::from_static("application/json").unwrap(),
         );
-        rx
+        let body = format!("{{\"status\":{}}}", ctx.status);
+        ErrorReply {
+            status: ctx.status,
+            headers,
+            body: PieceChain::single(Piece::from(body.into_bytes())),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared Client + Server Rig verifying io.pending() == 0 at shutdown
+// ---------------------------------------------------------------------------
+
+struct Rig<P: RetryPolicy = NoRetryPolicy> {
+    lattice: Arc<ControlPlaneLattice>,
+    io: Arc<AsyncIo>,
+    completions: Arc<Completions>,
+    servers: Vec<HttpServerHandle>,
+    client: EuhedralHttpClient<P>,
+}
+
+impl<P: RetryPolicy> Rig<P> {
+    fn start(
+        server_cfgs: Vec<(HttpServerConfig, ClientTestService)>,
+        client_cfg: ClientConfig<P>,
+        completions: Arc<Completions>,
+    ) -> Self {
+        let lattice = start_lattice();
+        let io = AsyncIo::open().expect("open AsyncIo");
+        lattice.add_upstream(io.clone()).unwrap();
+        lattice.add_upstream(completions.clone()).unwrap();
+        let mut servers = Vec::with_capacity(server_cfgs.len());
+        for (cfg, svc) in server_cfgs {
+            let h = EuhedralHttpServer::serve(cfg, &lattice, &io, &completions, svc)
+                .expect("serve EuhedralHttpServer");
+            servers.push(h);
+        }
+        let client = EuhedralHttpClient::start(client_cfg, &lattice, &io, &completions)
+            .expect("start EuhedralHttpClient");
+        Self {
+            lattice,
+            io,
+            completions,
+            servers,
+            client,
+        }
     }
 
-    fn get(&mut self, to: SocketAddr, config: ClientConfig) -> Receiver<Outcome> {
-        self.call(to, &get("/x"), config)
-    }
+    fn shutdown_and_verify(self) {
+        let (cli_frame, cli_rx) = SignalFrame::pair();
+        self.client.stop(cli_frame);
+        recv_patience(&cli_rx, "client stop");
 
-    /// Nothing is left: the outcome of every call came, once, and no operation is pending.
-    fn finish(self) {
+        for srv in &self.servers {
+            let (srv_frame, srv_rx) = SignalFrame::pair();
+            srv.stop_now(srv_frame);
+            recv_patience(&srv_rx, "server stop");
+        }
+
         assert_eq!(
-            self.thens.load(Ordering::SeqCst),
-            self.calls,
-            "`then` runs once per call"
+            self.io.pending(),
+            0,
+            "AsyncIo must have zero pending operations after client and server stop"
         );
-        assert_eq!(self.io.pending(), 0, "an operation is still pending");
-        self.sink.complete_gracefully();
+        drop(self.client);
+        drop(self.servers);
+        self.io.complete();
+        self.completions.complete();
         self.lattice.close();
     }
 }
 
-fn get(target: &str) -> Request {
-    Request::new(Method::Get, target).header("Host", "t")
-}
-
-fn config() -> ClientConfig {
-    ClientConfig {
-        time_limit: Some(PATIENCE),
-        ..ClientConfig::default()
-    }
-}
-
-fn outcome(rx: &Receiver<Outcome>) -> Outcome {
-    rx.recv_timeout(PATIENCE).expect("the call did not end")
-}
-
-/// A raw peer: a listener whose accepted stream the test thread drives.
-struct Peer {
-    listener: TcpListener,
-}
-
-impl Peer {
-    fn new() -> Peer {
-        Peer {
-            listener: TcpListener::bind("127.0.0.1:0").unwrap(),
-        }
-    }
-
-    fn addr(&self) -> SocketAddr {
-        self.listener.local_addr().unwrap()
-    }
-
-    /// Accepts the call's connection and reads its request head.
-    fn accept(&self) -> (TcpStream, String) {
-        let (mut stream, _) = self.listener.accept().unwrap();
-        stream.set_read_timeout(Some(PATIENCE)).unwrap();
-        let mut head = Vec::new();
-        let mut byte = [0u8; 1];
-        while !head.ends_with(b"\r\n\r\n") {
-            // A read that goes on after it was interrupted (see the server tests).
-            let n = match stream.read(&mut byte) {
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                other => other.unwrap(),
-            };
-            assert_eq!(n, 1, "the client closed before its request was whole");
-            head.push(byte[0]);
-        }
-        (stream, String::from_utf8(head).unwrap())
-    }
-}
-
-/// A server that answers every request at once: the target as the body; HEAD gets its head.
-fn echo(request: Request, reply: Responder) -> FrameBox {
-    let body = request.target.clone().into_bytes();
-    reply.send(Response::with_status(200).with_body(body));
-    no_work()
-}
-
-struct Served {
-    lattice: Arc<ControlPlaneLattice>,
-    io: Arc<AsyncIo>,
-    handle: ServerHandle,
+fn run_four_shapes<P: RetryPolicy>(
+    client: &EuhedralHttpClient<P>,
     addr: SocketAddr,
-}
-
-fn serve_on(
-    fixture: &Fixture,
-    handler: impl Fn(Request, Responder) -> FrameBox + Send + Sync + 'static,
-) -> Served {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let timers = Completions::without_lanes();
-    fixture.lattice.add_upstream(timers.clone()).unwrap();
-    let handle = serve(
-        fixture.lattice.clone(),
-        fixture.io.clone(),
-        fixture.sink.clone(),
-        listener,
-        ServerConfig {
-            read_limit: None,
-            idle_limit: None,
-            write_limit: None,
-            ..ServerConfig::default()
-        },
-        Arc::new(handler),
-        timers,
-    )
-    .unwrap();
-    Served {
-        lattice: fixture.lattice.clone(),
-        io: fixture.io.clone(),
-        handle,
-        addr,
-    }
-}
-
-impl Served {
-    fn stop(self) {
-        let (tx, rx) = channel();
-        self.handle.stop(Run::frame(move || {
-            let _ = tx.send(());
-        }));
-        rx.recv_timeout(PATIENCE).expect("the server did not stop");
-        let _ = (&self.lattice, &self.io);
-    }
-}
-
-#[test]
-fn a_response_with_a_body_arrives() {
-    let mut f = Fixture::new();
-    let server = serve_on(&f, echo);
-    let rx = f.call(server.addr, &get("/hello"), config());
-    let response = outcome(&rx).unwrap();
-    assert_eq!(response.status, 200);
-    assert_eq!(response.body, b"/hello");
-    assert_eq!(response.headers.get("content-length"), Some("6"));
-    server.stop();
-    f.finish();
-}
-
-#[test]
-fn an_empty_body_arrives_as_an_empty_body() {
-    let mut f = Fixture::new();
-    let server = serve_on(&f, |_: Request, reply: Responder| {
-        reply.send(Response::with_status(200));
-        no_work()
-    });
-    let response = outcome(&f.get(server.addr, config())).unwrap();
-    assert_eq!((response.status, response.body.len()), (200, 0));
-    server.stop();
-    f.finish();
-}
-
-#[test]
-fn a_head_request_reads_no_body() {
-    let mut f = Fixture::new();
-    let server = serve_on(&f, echo);
-    let head = Request::new(Method::Head, "/hello").header("Host", "t");
-    let response = outcome(&f.call(server.addr, &head, config())).unwrap();
-    assert_eq!(response.status, 200);
-    // The length the body would have, and no body.
-    assert_eq!(response.headers.get("content-length"), Some("6"));
-    assert!(response.body.is_empty());
-    server.stop();
-    f.finish();
-}
-
-#[test]
-fn the_request_is_sent_whole_with_connection_close() {
-    let mut f = Fixture::new();
-    let peer = Peer::new();
-    let post = Request::new(Method::Post, "/p")
-        .header("Host", "t")
-        .with_body("abc");
-    let rx = f.call(peer.addr(), &post, config());
-    let (mut stream, head) = peer.accept();
-    assert!(head.starts_with("POST /p HTTP/1.1\r\n"));
-    assert!(head.contains("Connection: close\r\n") && head.contains("Content-Length: 3\r\n"));
-    let mut body = [0u8; 3];
-    stream.read_exact(&mut body).unwrap();
-    assert_eq!(&body, b"abc");
-    stream
-        .write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nok")
-        .unwrap();
-    let response = outcome(&rx).unwrap();
-    assert_eq!(
-        (response.status, response.body.as_slice()),
-        (201, &b"ok"[..])
-    );
-    // The client closed its end.
-    let mut rest = [0u8; 8];
-    assert_eq!(stream.read(&mut rest).unwrap_or(0), 0);
-    f.finish();
-}
-
-#[test]
-fn a_refused_connection_keeps_the_io_error() {
-    let mut f = Fixture::new();
-    // A listener of this test holds the port, so no other test can take it, and it does not answer at the address
-    // used: a listener of 127.0.0.1 is not one of 127.0.0.2, which is loopback too, so the connect is refused.
-    let reserved = Peer::new();
-    let addr = SocketAddr::from(([127, 0, 0, 2], reserved.addr().port()));
-    let error = outcome(&f.get(addr, config())).unwrap_err();
-    match error {
-        NetError::Connect(e) => assert_eq!(e.kind(), ErrorKind::ConnectionRefused),
-        other => panic!("{other}"),
-    }
-    f.finish();
-}
-
-#[test]
-fn a_request_the_writer_refuses_is_reported_and_nothing_is_sent() {
-    let mut f = Fixture::new();
-    let peer = Peer::new();
-    peer.listener.set_nonblocking(true).unwrap();
-    let no_host = Request::new(Method::Get, "/");
-    let error = outcome(&f.call(peer.addr(), &no_host, config())).unwrap_err();
-    assert!(
-        matches!(error, NetError::Write(WriteError::BadHost)),
-        "{error}"
-    );
-    // No connection was made.
-    assert_eq!(
-        peer.listener.accept().unwrap_err().kind(),
-        ErrorKind::WouldBlock
-    );
-    f.finish();
-}
-
-#[test]
-fn a_server_that_never_answers_ends_the_call_at_its_limit_in_the_head() {
-    let mut f = Fixture::new();
-    let peer = Peer::new();
-    let limit = Duration::from_secs(1);
-    let started = Instant::now();
-    let rx = f.get(
-        peer.addr(),
-        ClientConfig {
-            time_limit: Some(limit),
-            ..config()
-        },
-    );
-    let (_stream, _head) = peer.accept();
-    let error = outcome(&rx).unwrap_err();
-    assert!(started.elapsed() >= limit);
-    assert!(
-        matches!(error, NetError::TimedOut(CallStage::ReceiveHead)),
-        "{error}"
-    );
-    f.finish();
-}
-
-#[test]
-fn a_server_that_stalls_in_the_body_ends_the_call_at_its_limit_in_the_body() {
-    let mut f = Fixture::new();
-    let peer = Peer::new();
-    let limit = Duration::from_secs(1);
-    let started = Instant::now();
-    let rx = f.get(
-        peer.addr(),
-        ClientConfig {
-            time_limit: Some(limit),
-            ..config()
-        },
-    );
-    let (mut stream, _head) = peer.accept();
-    stream
-        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc")
-        .unwrap();
-    let error = outcome(&rx).unwrap_err();
-    assert!(started.elapsed() >= limit);
-    assert!(
-        matches!(error, NetError::TimedOut(CallStage::ReceiveBody)),
-        "{error}"
-    );
-    f.finish();
-}
-
-#[test]
-fn a_time_limit_already_passed_ends_the_call_before_it_connects() {
-    let mut f = Fixture::new();
-    let peer = Peer::new();
-    peer.listener.set_nonblocking(true).unwrap();
-    let rx = f.get(
-        peer.addr(),
-        ClientConfig {
-            time_limit: Some(Duration::ZERO),
-            ..config()
-        },
-    );
-    let error = outcome(&rx).unwrap_err();
-    assert!(
-        matches!(error, NetError::TimedOut(CallStage::Connect)),
-        "{error}"
-    );
-    f.finish();
-}
-
-fn peer_sends_then_closes(bytes: &[u8]) -> NetError {
-    let mut f = Fixture::new();
-    let peer = Peer::new();
-    let rx = f.get(peer.addr(), config());
-    let (mut stream, _head) = peer.accept();
-    stream.write_all(bytes).unwrap();
-    drop(stream);
-    let error = outcome(&rx).unwrap_err();
-    f.finish();
-    error
-}
-
-#[test]
-fn a_peer_that_closes_in_the_head_is_reported_in_the_head() {
-    let error = peer_sends_then_closes(b"HTTP/1.1 200 OK\r\nContent-Le");
-    assert!(
-        matches!(error, NetError::PeerClosed(CallStage::ReceiveHead)),
-        "{error}"
-    );
-    let error = peer_sends_then_closes(b"");
-    assert!(
-        matches!(error, NetError::PeerClosed(CallStage::ReceiveHead)),
-        "{error}"
-    );
-}
-
-#[test]
-fn a_peer_that_closes_in_the_body_is_reported_in_the_body() {
-    let error = peer_sends_then_closes(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc");
-    assert!(
-        matches!(error, NetError::PeerClosed(CallStage::ReceiveBody)),
-        "{error}"
-    );
-}
-
-#[test]
-fn a_response_over_the_limits_is_reported_as_over_the_limits() {
-    let mut f = Fixture::new();
-    let peer = Peer::new();
-    let small = ClientConfig {
-        limits: Limits {
-            max_header_bytes: 64,
-            max_body: 10,
-            ..Limits::default()
-        },
-        ..config()
+    scheme: Scheme,
+    authority: &'static str,
+    alpn: AlpnPreference,
+) {
+    let base_opts = || {
+        CallOptions::default()
+            .with_explicit_addr(addr)
+            .with_scheme(scheme)
+            .with_alpn(alpn)
     };
-    // A head over its limit.
-    let rx = f.get(peer.addr(), small);
-    let (mut stream, _) = peer.accept();
-    let long = "x".repeat(200);
-    stream
-        .write_all(format!("HTTP/1.1 200 OK\r\nX: {long}\r\nContent-Length: 0\r\n\r\n").as_bytes())
-        .unwrap();
-    let error = outcome(&rx).unwrap_err();
-    assert!(matches!(error, NetError::OverLimit(_)), "{error}");
-    // A body over its limit, refused at the head.
-    let rx = f.get(peer.addr(), small);
-    let (mut stream, _) = peer.accept();
-    stream
-        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
-        .unwrap();
-    let error = outcome(&rx).unwrap_err();
-    assert!(matches!(error, NetError::OverLimit(_)), "{error}");
-    f.finish();
-}
 
-#[test]
-fn a_malformed_or_unsupported_response_is_reported_as_such() {
-    let mut f = Fixture::new();
-    let peer = Peer::new();
-    let cases: [(&[u8], Expect); 3] = [
-        (b"this is not http\r\n\r\n", |e| {
-            matches!(e, NetError::Malformed(_))
-        }),
-        (b"HTTP/1.1 200 OK\r\n\r\nbody until close", |e| {
-            matches!(e, NetError::Unsupported(_))
-        }),
-        (
-            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
-            |e| matches!(e, NetError::Unsupported(_)),
-        ),
-    ];
-    for (bytes, expect) in cases {
-        let rx = f.get(peer.addr(), config());
-        let (mut stream, _) = peer.accept();
-        stream.write_all(bytes).unwrap();
-        let error = outcome(&rx).unwrap_err();
-        assert!(expect(&error), "{error}");
-    }
-    f.finish();
-}
+    // 1. Unary
+    let (h, rx) = CollectHandler::pair();
+    let req = RequestHead::new(Method::Post, Piece::from_static(b"/echo"))
+        .with_scheme(scheme)
+        .with_authority(Authority::parse_static(authority).unwrap());
+    let mut body = PieceChain::empty();
+    body.push(Piece::from_static(b"hello-"));
+    body.push(Piece::from_static(b"unary"));
+    let _cancel = client
+        .unary(req, body, base_opts(), h)
+        .expect("unary accepted");
+    let resp = recv_patience(&rx, "unary response").expect("unary ok");
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, b"hello-unary");
 
-#[test]
-fn an_interim_response_is_skipped_and_a_switch_of_protocol_is_refused() {
-    let mut f = Fixture::new();
-    let peer = Peer::new();
-    let rx = f.get(peer.addr(), config());
-    let (mut stream, _) = peer.accept();
-    // The interim and the final response in two writes, the head split too.
+    // 2. ClientStream
+    let (h, rx) = CollectHandler::pair();
+    let req = RequestHead::new(Method::Post, Piece::from_static(b"/client-stream"))
+        .with_scheme(scheme)
+        .with_authority(Authority::parse_static(authority).unwrap());
+    let stream = client
+        .client_stream(req, base_opts(), h)
+        .expect("client_stream accepted");
     stream
-        .write_all(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a>; rel=preload\r\n\r\nHTTP/1.1 200 O")
-        .unwrap();
+        .send_pieces(PieceChain::single(Piece::from_static(b"cs-1:")))
+        .expect("send cs-1");
     stream
-        .write_all(b"K\r\nContent-Length: 2\r\n\r\nhi")
-        .unwrap();
-    let response = outcome(&rx).unwrap();
+        .send_pieces(PieceChain::single(Piece::from_static(b"cs-2")))
+        .expect("send cs-2");
+    stream.complete().expect("complete client stream");
+    let resp = recv_patience(&rx, "client_stream response").expect("client_stream ok");
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, b"cs-1:cs-2");
+
+    // 3. ServerStream (with trailers)
+    let (h, rx) = CollectHandler::pair();
+    let req = RequestHead::new(Method::Get, Piece::from_static(b"/server-stream"))
+        .with_scheme(scheme)
+        .with_authority(Authority::parse_static(authority).unwrap());
+    let _cancel = client
+        .server_stream(req, PieceChain::empty(), base_opts(), h)
+        .expect("server_stream accepted");
+    let resp = recv_patience(&rx, "server_stream response").expect("server_stream ok");
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, b"s1:s2");
+    let trailers = resp.trailers.expect("trailers delivered");
     assert_eq!(
-        (response.status, response.body.as_slice()),
-        (200, &b"hi"[..])
+        trailers.get_str("x-stream-end").map(HeaderValue::as_str),
+        Some("true")
     );
 
-    let rx = f.get(peer.addr(), config());
-    let (mut stream, _) = peer.accept();
+    // 4. Bidi (true full-duplex round-trip: wait for echo of "one" before sending "two")
+    let (h, piece_rx, rx) = CollectHandler::with_piece_channel();
+    let req = RequestHead::new(Method::Post, Piece::from_static(b"/bidi"))
+        .with_scheme(scheme)
+        .with_authority(Authority::parse_static(authority).unwrap());
+    let stream = client
+        .bidi_stream(req, base_opts(), h)
+        .expect("bidi_stream accepted");
     stream
-        .write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
-        .unwrap();
-    let error = outcome(&rx).unwrap_err();
-    assert!(matches!(error, NetError::UnexpectedInterim(101)), "{error}");
+        .send_pieces(PieceChain::single(Piece::from_static(b"one:")))
+        .expect("send bidi one");
+    let first_echo = recv_patience(&piece_rx, "bidi first round-trip echo");
+    assert_eq!(first_echo, b"ONE:");
+    stream
+        .send_pieces(PieceChain::single(Piece::from_static(b"two")))
+        .expect("send bidi two");
+    stream.complete().expect("complete bidi");
+    let resp = recv_patience(&rx, "bidi response").expect("bidi ok");
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, b"ONE:TWO");
+}
 
-    let rx = f.get(peer.addr(), config());
-    let (mut stream, _) = peer.accept();
-    stream
-        .write_all("HTTP/1.1 102 Processing\r\n\r\n".repeat(9).as_bytes())
+// ---------------------------------------------------------------------------
+// 4-Shape x 3-Protocol Integration Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn http1_plain_four_shapes_and_keep_alive_reuse() {
+    let mut srv_cfg = HttpServerConfig {
+        tcp_bind: Some(loopback_ephemeral()),
+        ..HttpServerConfig::default()
+    };
+    srv_cfg.h1.trailer_policy = TrailerPolicy::Accept {
+        max_bytes: 4096,
+        max_headers: 16,
+    };
+    let mut cli_cfg = ClientConfig::default();
+    cli_cfg.h1.trailer_policy = TrailerPolicy::Accept {
+        max_bytes: 4096,
+        max_headers: 16,
+    };
+
+    let rig = Rig::start(
+        vec![(srv_cfg, ClientTestService::default())],
+        cli_cfg,
+        Completions::without_lanes(),
+    );
+    let addr = rig.servers[0].tcp_addr().unwrap();
+
+    run_four_shapes(
+        &rig.client,
+        addr,
+        Scheme::Http,
+        "localhost",
+        AlpnPreference::Http1Only,
+    );
+
+    // All 4 sequential clean H1 exchanges reuse the single pooled keep-alive connection.
+    assert_eq!(rig.client.counters().connections_opened(), 1);
+    assert_eq!(rig.client.counters().connections_reused(), 3);
+    assert_eq!(rig.client.counters().calls_completed(), 4);
+
+    rig.shutdown_and_verify();
+}
+
+#[cfg(feature = "tls")]
+#[test]
+fn http1_tls_userspace_and_auto_ktls_four_shapes() {
+    for offload in [TlsOffloadMode::UserspaceOnly, TlsOffloadMode::Auto] {
+        let (server_tls, client_tls) = make_tls_pair(vec![AlpnProtocol::Http11], offload);
+        let mut srv_cfg = HttpServerConfig {
+            tcp_bind: Some(loopback_ephemeral()),
+            tls: Some(server_tls),
+            ..HttpServerConfig::default()
+        };
+        srv_cfg.h1.trailer_policy = TrailerPolicy::Accept {
+            max_bytes: 4096,
+            max_headers: 16,
+        };
+        let mut cli_cfg = ClientConfig {
+            tls: Some(client_tls),
+            ..ClientConfig::default()
+        };
+        cli_cfg.h1.trailer_policy = TrailerPolicy::Accept {
+            max_bytes: 4096,
+            max_headers: 16,
+        };
+
+        let rig = Rig::start(
+            vec![(srv_cfg, ClientTestService::default())],
+            cli_cfg,
+            Completions::without_lanes(),
+        );
+        let addr = rig.servers[0].tcp_addr().unwrap();
+        run_four_shapes(
+            &rig.client,
+            addr,
+            Scheme::Https,
+            "localhost",
+            AlpnPreference::Http1Only,
+        );
+        assert_eq!(rig.client.counters().connections_opened(), 1);
+        assert_eq!(rig.client.counters().connections_reused(), 3);
+        rig.shutdown_and_verify();
+    }
+}
+
+#[cfg(all(feature = "tls", feature = "http2"))]
+#[test]
+fn http2_tls_four_shapes_and_single_connection_multiplexing() {
+    let (server_tls, client_tls) = make_tls_pair(
+        vec![AlpnProtocol::Http2, AlpnProtocol::Http11],
+        TlsOffloadMode::Auto,
+    );
+    let srv_cfg = HttpServerConfig {
+        tcp_bind: Some(loopback_ephemeral()),
+        tls: Some(server_tls),
+        ..HttpServerConfig::default()
+    };
+    let cli_cfg = ClientConfig {
+        tls: Some(client_tls),
+        ..ClientConfig::default()
+    };
+
+    let rig = Rig::start(
+        vec![(srv_cfg, ClientTestService::default())],
+        cli_cfg,
+        Completions::without_lanes(),
+    );
+    let addr = rig.servers[0].tcp_addr().unwrap();
+
+    run_four_shapes(
+        &rig.client,
+        addr,
+        Scheme::Https,
+        "localhost",
+        AlpnPreference::Http2Only,
+    );
+
+    // Multiplex 4 concurrent unary streams over the same already-pooled H2 connection.
+    let mut rxs = Vec::new();
+    for i in 0..4u32 {
+        let (h, rx) = CollectHandler::pair();
+        let req = RequestHead::new(Method::Post, Piece::from_static(b"/echo"))
+            .with_scheme(Scheme::Https)
+            .with_authority(Authority::parse_static("localhost").unwrap());
+        let body = PieceChain::single(Piece::from(format!("mux-{i}").into_bytes()));
+        let opts = CallOptions::default()
+            .with_explicit_addr(addr)
+            .with_scheme(Scheme::Https)
+            .with_alpn(AlpnPreference::Http2Only);
+        let _c = rig.client.unary(req, body, opts, h).unwrap();
+        rxs.push((i, rx));
+    }
+    for (i, rx) in rxs {
+        let resp = recv_patience(&rx, "h2 mux response").expect("h2 mux ok");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, format!("mux-{i}").as_bytes());
+    }
+
+    assert_eq!(rig.client.counters().connections_opened(), 1);
+    assert!(rig.client.counters().connections_reused() >= 7);
+    assert_eq!(rig.client.counters().calls_completed(), 8);
+
+    rig.shutdown_and_verify();
+}
+
+#[cfg(feature = "http3")]
+#[test]
+fn http3_quic_four_shapes_and_single_connection_multiplexing() {
+    let (server_tls, client_quic) = make_quic_tls_pair();
+    let srv_cfg = HttpServerConfig {
+        udp_bind: Some(loopback_ephemeral()),
+        quic_tls: Some(server_tls),
+        ..HttpServerConfig::default()
+    };
+    let cli_cfg = ClientConfig {
+        quic_tls: Some(client_quic),
+        ..ClientConfig::default()
+    };
+
+    let rig = Rig::start(
+        vec![(srv_cfg, ClientTestService::default())],
+        cli_cfg,
+        Completions::without_lanes(),
+    );
+    let addr = rig.servers[0].udp_addr().unwrap();
+
+    run_four_shapes(
+        &rig.client,
+        addr,
+        Scheme::Https,
+        "localhost",
+        AlpnPreference::Http3Only,
+    );
+
+    // Multiplex 4 concurrent unary streams over the same QUIC connection.
+    let mut rxs = Vec::new();
+    for i in 0..4u32 {
+        let (h, rx) = CollectHandler::pair();
+        let req = RequestHead::new(Method::Post, Piece::from_static(b"/echo"))
+            .with_scheme(Scheme::Https)
+            .with_authority(Authority::parse_static("localhost").unwrap());
+        let body = PieceChain::single(Piece::from(format!("h3-mux-{i}").into_bytes()));
+        let opts = CallOptions::default()
+            .with_explicit_addr(addr)
+            .with_scheme(Scheme::Https)
+            .with_alpn(AlpnPreference::Http3Only);
+        let _c = rig.client.unary(req, body, opts, h).unwrap();
+        rxs.push((i, rx));
+    }
+    for (i, rx) in rxs {
+        let resp = recv_patience(&rx, "h3 mux response").expect("h3 mux ok");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, format!("h3-mux-{i}").as_bytes());
+    }
+
+    assert_eq!(rig.client.counters().connections_opened(), 1);
+    assert!(rig.client.counters().connections_reused() >= 7);
+    assert_eq!(rig.client.counters().calls_completed(), 8);
+
+    rig.shutdown_and_verify();
+}
+
+// ---------------------------------------------------------------------------
+// Incremental Streaming Delivery & Read-To-Close Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn incremental_piece_delivery_arrives_before_server_sends_second_chunk() {
+    let svc = ClientTestService::default();
+    let (sender_tx, sender_rx) = mpsc::channel();
+    *svc.inner.gated_sender.lock().unwrap() = Some(sender_tx);
+
+    let srv_cfg = HttpServerConfig {
+        tcp_bind: Some(loopback_ephemeral()),
+        ..HttpServerConfig::default()
+    };
+    let rig = Rig::start(
+        vec![(srv_cfg, svc)],
+        ClientConfig::default(),
+        Completions::without_lanes(),
+    );
+    let addr = rig.servers[0].tcp_addr().unwrap();
+
+    let (handler, first_piece_rx, done_rx) = CollectHandler::with_piece_channel();
+    let req = RequestHead::new(Method::Get, Piece::from_static(b"/gated-stream"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").unwrap());
+    let _c = rig
+        .client
+        .server_stream(
+            req,
+            PieceChain::empty(),
+            CallOptions::default()
+                .with_explicit_addr(addr)
+                .with_alpn(AlpnPreference::Http1Only),
+            handler,
+        )
         .unwrap();
-    let error = outcome(&rx).unwrap_err();
-    assert!(matches!(error, NetError::UnexpectedInterim(102)), "{error}");
-    f.finish();
+
+    // Server opened the stream and sent ONLY "part-1:".
+    let sender = recv_patience(&sender_rx, "gated server sender");
+    // Client MUST deliver "part-1:" incrementally while piece 2 has not even been written!
+    let first = recv_patience(&first_piece_rx, "incremental first piece");
+    assert_eq!(first, b"part-1:");
+
+    // Now release piece 2 and finish the stream.
+    sender
+        .send_pieces(PieceChain::single(Piece::from_static(b"part-2")))
+        .unwrap();
+    sender.complete().unwrap();
+
+    let resp = recv_patience(&done_rx, "gated stream completion").expect("stream ok");
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, b"part-1:part-2");
+
+    rig.shutdown_and_verify();
 }
 
 #[test]
-fn a_time_limit_too_long_for_the_clock_is_no_limit() {
-    let mut f = Fixture::new();
-    let peer = Peer::new();
-    let rx = f.get(
-        peer.addr(),
-        ClientConfig {
-            time_limit: Some(Duration::MAX),
-            ..config()
-        },
-    );
-    let (mut stream, _) = peer.accept();
-    stream
-        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")
-        .unwrap();
-    assert_eq!(outcome(&rx).unwrap().body, b"hi");
-    f.finish();
-}
+fn http1_read_to_close_streams_incrementally_and_is_never_pooled() {
+    let listener = TcpListener::bind(loopback_ephemeral()).expect("bind raw listener");
+    let addr = listener.local_addr().unwrap();
+    let (gate_tx, gate_rx) = mpsc::channel::<()>();
 
-#[test]
-fn a_head_split_into_single_bytes_is_read() {
-    let mut f = Fixture::new();
-    let peer = Peer::new();
-    let rx = f.get(
-        peer.addr(),
-        ClientConfig {
-            read_chunk: 1,
-            ..config()
-        },
-    );
-    let (mut stream, _) = peer.accept();
-    stream
-        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc")
-        .unwrap();
-    let response = outcome(&rx).unwrap();
-    assert_eq!(response.body, b"abc");
-    f.finish();
-}
-
-#[test]
-fn calls_in_flight_together_complete_independently() {
-    const CALLS: usize = 8;
-    let mut f = Fixture::new();
-    // The handler parks every request until all of them have arrived, then the test answers them in reverse.
-    let (tx, parked) = channel::<(String, Responder)>();
-    let tx = Mutex::new(tx);
-    let server = serve_on(&f, move |request: Request, reply: Responder| {
-        let _ = tx.lock().unwrap().send((request.target, reply));
-        no_work()
-    });
-    let calls: Vec<(String, Receiver<Outcome>)> = (0..CALLS)
-        .map(|i| {
-            let target = format!("/call-{i}");
-            let rx = f.call(server.addr, &get(&target), config());
-            (target, rx)
-        })
-        .collect();
-    let mut held: Vec<(String, Responder)> = (0..CALLS)
-        .map(|_| parked.recv_timeout(PATIENCE).expect("a request arrived"))
-        .collect();
-    // All are in flight: none has an outcome yet.
-    assert!(calls.iter().all(|(_, rx)| rx.try_recv().is_err()));
-    held.reverse();
-    for (target, reply) in held {
-        let (done_tx, done) = channel();
-        let body = target.clone().into_bytes();
-        f.sink
-            .offer(Run::frame(move || {
-                reply.send(Response::with_status(200).with_body(body));
-                let _ = done_tx.send(());
-            }))
-            .ok()
+    let server_thread = thread::spawn(move || {
+        // Accept 1st connection: ReadToClose response in two gated pieces.
+        let (mut sock, _) = listener.accept().expect("accept 1");
+        let mut req_buf = [0u8; 512];
+        let _ = sock.read(&mut req_buf).unwrap();
+        sock.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nalpha-")
             .unwrap();
-        done.recv_timeout(PATIENCE).unwrap();
-        // The call whose request was answered ends, with its own response.
-        let (_, rx) = calls.iter().find(|(t, _)| *t == target).unwrap();
-        let response = outcome(rx).unwrap();
-        assert_eq!(response.body, target.as_bytes());
+        sock.flush().unwrap();
+        recv_patience(&gate_rx, "read-to-close part 2 gate");
+        sock.write_all(b"omega").unwrap();
+        sock.flush().unwrap();
+        let _ = sock.shutdown(Shutdown::Both);
+        drop(sock);
+
+        // Accept 2nd connection: proves client opened a NEW socket instead of pooling the RTC one.
+        let (mut sock2, _) = listener.accept().expect("accept 2");
+        let _ = sock2.read(&mut req_buf).unwrap();
+        sock2
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .unwrap();
+        sock2.flush().unwrap();
+    });
+
+    let rig = Rig::start(
+        vec![],
+        ClientConfig::default(),
+        Completions::without_lanes(),
+    );
+
+    let (h1, first_rx, done1_rx) = CollectHandler::with_piece_channel();
+    let req1 = RequestHead::new(Method::Get, Piece::from_static(b"/rtc"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").unwrap());
+    let _c1 = rig
+        .client
+        .server_stream(
+            req1,
+            PieceChain::empty(),
+            CallOptions::default()
+                .with_explicit_addr(addr)
+                .with_alpn(AlpnPreference::Http1Only),
+            h1,
+        )
+        .unwrap();
+
+    let first = recv_patience(&first_rx, "rtc first piece");
+    assert_eq!(first, b"alpha-");
+    gate_tx.send(()).unwrap();
+
+    let resp1 = recv_patience(&done1_rx, "rtc complete").expect("rtc ok");
+    assert_eq!(resp1.status, 200);
+    assert_eq!(resp1.body, b"alpha-omega");
+
+    // Second request MUST open a brand-new connection (connections_reused == 0).
+    let (h2, done2_rx) = CollectHandler::pair();
+    let req2 = RequestHead::new(Method::Get, Piece::from_static(b"/after-rtc"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").unwrap());
+    let _c2 = rig
+        .client
+        .unary(
+            req2,
+            PieceChain::empty(),
+            CallOptions::default()
+                .with_explicit_addr(addr)
+                .with_alpn(AlpnPreference::Http1Only),
+            h2,
+        )
+        .unwrap();
+    let resp2 = recv_patience(&done2_rx, "after rtc").expect("second ok");
+    assert_eq!(resp2.body, b"ok");
+    assert_eq!(rig.client.counters().connections_opened(), 2);
+    assert_eq!(rig.client.counters().connections_reused(), 0);
+
+    server_thread.join().unwrap();
+    rig.shutdown_and_verify();
+}
+
+// ---------------------------------------------------------------------------
+// Redirects + Cross-Origin Credential Stripping
+// ---------------------------------------------------------------------------
+
+#[test]
+fn redirect_follows_cross_origin_and_strips_authorization_and_cookie() {
+    let svc_a = ClientTestService::default();
+    let svc_b = ClientTestService::default();
+
+    let rig = Rig::start(
+        vec![
+            (
+                HttpServerConfig {
+                    tcp_bind: Some(loopback_ephemeral()),
+                    ..HttpServerConfig::default()
+                },
+                svc_a.clone(),
+            ),
+            (
+                HttpServerConfig {
+                    tcp_bind: Some(loopback_ephemeral()),
+                    ..HttpServerConfig::default()
+                },
+                svc_b.clone(),
+            ),
+        ],
+        ClientConfig {
+            redirect: RedirectConfig {
+                max_redirects: 5,
+                allow_https_to_http: false,
+                credential_rule: CredentialStripRule::CrossOriginOrSchemeDowngrade,
+                extra_sensitive_headers: Vec::new(),
+            },
+            ..ClientConfig::default()
+        },
+        Completions::without_lanes(),
+    );
+    let addr_a = rig.servers[0].tcp_addr().unwrap();
+    let addr_b = rig.servers[1].tcp_addr().unwrap();
+
+    // Server A redirects cross-origin (different port on 127.0.0.1) to Server B /inspect-creds.
+    *svc_a.inner.redirect_target.lock().unwrap() =
+        Some(format!("http://127.0.0.1:{}/inspect-creds", addr_b.port()));
+
+    // 1. 302 cross-origin GET strips Authorization & Cookie.
+    let (h, rx) = CollectHandler::pair();
+    let mut req = RequestHead::new(Method::Get, Piece::from_static(b"/redirect-302"))
+        .with_scheme(Scheme::Http)
+        .with_authority(
+            Authority::parse(Piece::from(
+                format!("127.0.0.1:{}", addr_a.port()).into_bytes(),
+            ))
+            .unwrap(),
+        );
+    req.headers.push(
+        KnownHeader::Authorization,
+        HeaderValue::from_static("Bearer top-secret").unwrap(),
+    );
+    req.headers.push(
+        KnownHeader::Cookie,
+        HeaderValue::from_static("session=abc123").unwrap(),
+    );
+    let _c = rig
+        .client
+        .unary(
+            req,
+            PieceChain::empty(),
+            CallOptions::default().with_alpn(AlpnPreference::Http1Only),
+            h,
+        )
+        .unwrap();
+    let resp = recv_patience(&rx, "302 redirect response").expect("redirect ok");
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, b"dest-ok");
+    assert_eq!(*svc_b.inner.seen_auth_headers.lock().unwrap(), vec![None]);
+    assert_eq!(*svc_b.inner.seen_cookie_headers.lock().unwrap(), vec![None]);
+    assert_eq!(rig.client.counters().redirects_followed(), 1);
+
+    // 2. 307 cross-origin POST preserves body while still stripping credentials.
+    let (h2, rx2) = CollectHandler::pair();
+    let mut req2 = RequestHead::new(Method::Post, Piece::from_static(b"/redirect-307"))
+        .with_scheme(Scheme::Http)
+        .with_authority(
+            Authority::parse(Piece::from(
+                format!("127.0.0.1:{}", addr_a.port()).into_bytes(),
+            ))
+            .unwrap(),
+        );
+    req2.headers.push(
+        KnownHeader::Authorization,
+        HeaderValue::from_static("Bearer secret-2").unwrap(),
+    );
+    let _c2 = rig
+        .client
+        .unary(
+            req2,
+            PieceChain::single(Piece::from_static(b"replayed-body")),
+            CallOptions::default().with_alpn(AlpnPreference::Http1Only),
+            h2,
+        )
+        .unwrap();
+    let resp2 = recv_patience(&rx2, "307 redirect response").expect("307 ok");
+    assert_eq!(resp2.status, 200);
+    assert_eq!(resp2.body, b"replayed-body");
+    assert_eq!(
+        *svc_b.inner.seen_auth_headers.lock().unwrap(),
+        vec![None, None]
+    );
+
+    rig.shutdown_and_verify();
+}
+
+// ---------------------------------------------------------------------------
+// Caller-Supplied RetryPolicy (429 Retry-After with StepClock, 401 refresh, PeerClosed)
+// ---------------------------------------------------------------------------
+
+struct TestRetryPolicy {
+    retry_429_armed: Option<mpsc::Sender<()>>,
+}
+
+impl RetryPolicy for TestRetryPolicy {
+    fn decide(&self, ctx: &RetryContext<'_>) -> RetryDecision {
+        if ctx.attempt >= 3 {
+            return RetryDecision::DoNotRetry;
+        }
+        match ctx.trigger {
+            RetryTrigger::Response {
+                status: 429,
+                retry_after,
+                ..
+            } => {
+                let delay = match retry_after {
+                    Some(RetryAfter::DelaySeconds(secs)) => Duration::from_secs(secs),
+                    _ => Duration::from_millis(50),
+                };
+                if let Some(tx) = &self.retry_429_armed {
+                    let _ = tx.send(());
+                }
+                RetryDecision::Retry {
+                    delay,
+                    header_updates: None,
+                }
+            }
+            RetryTrigger::Response { status: 401, .. } => {
+                let mut updates = HeaderList::new();
+                updates.push(
+                    KnownHeader::Authorization,
+                    HeaderValue::from_static("Bearer refreshed")
+                        .unwrap()
+                        .with_sensitive(true),
+                );
+                RetryDecision::Retry {
+                    delay: Duration::ZERO,
+                    header_updates: Some(updates),
+                }
+            }
+            RetryTrigger::Transport { .. } if ctx.is_idempotent_method => RetryDecision::Retry {
+                delay: Duration::ZERO,
+                header_updates: None,
+            },
+            _ => RetryDecision::DoNotRetry,
+        }
     }
-    server.stop();
-    f.finish();
 }
 
 #[test]
-fn an_operation_the_engine_refuses_delivers_the_real_io_error() {
-    let mut f = Fixture::new();
-    let peer = Peer::new();
-    peer.listener.set_nonblocking(true).unwrap();
-    // A completed `AsyncIo` refuses the start and hands the continuation back with the real error.
-    f.io.complete();
-    let error = outcome(&f.get(peer.addr(), config())).unwrap_err();
-    match error {
-        NetError::Connect(e) => {
-            assert_eq!(e.kind(), ErrorKind::Other);
-            assert!(e.to_string().contains("complete"), "{e}");
-        }
-        other => panic!("expected NetError::Connect with the real io::Error, got {other}"),
+fn retry_policy_handles_429_retry_after_with_step_clock_and_401_header_replacement() {
+    let clock = StepClock::new();
+    let completions = Completions::with_step_clock(None, Arc::clone(&clock));
+    let (retry_armed_tx, retry_armed_rx) = mpsc::channel();
+
+    let policy = TestRetryPolicy {
+        retry_429_armed: Some(retry_armed_tx),
+    };
+    let srv_cfg = HttpServerConfig {
+        tcp_bind: Some(loopback_ephemeral()),
+        ..HttpServerConfig::default()
+    };
+    let rig = Rig::start(
+        vec![(srv_cfg, ClientTestService::default())],
+        ClientConfig::with_retry_policy(policy),
+        completions,
+    );
+    let addr = rig.servers[0].tcp_addr().unwrap();
+
+    // 1. 429 with `Retry-After: 1` driven deterministically via StepClock (zero sleeps).
+    let (h, rx) = CollectHandler::pair();
+    let req = RequestHead::new(Method::Get, Piece::from_static(b"/flaky-429"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").unwrap());
+    let _c = rig
+        .client
+        .unary(
+            req,
+            PieceChain::empty(),
+            CallOptions::default()
+                .with_explicit_addr(addr)
+                .with_alpn(AlpnPreference::Http1Only),
+            h,
+        )
+        .unwrap();
+
+    // Wait until RetryPolicy observed 429 AND the backoff timer is registered in Completions,
+    // then advance virtual time deterministically (zero sleeps).
+    recv_patience(&retry_armed_rx, "429 retry decision");
+    let wait_deadline = std::time::Instant::now() + PATIENCE;
+    while rig.completions.pending() == 0 {
+        assert!(
+            std::time::Instant::now() < wait_deadline,
+            "timed out waiting for retry backoff timer registration"
+        );
+        thread::yield_now();
     }
-    f.finish();
+    clock.advance_by(Duration::from_secs(2));
+    rig.completions.reap();
+
+    let resp = recv_patience(&rx, "429 retried response").expect("retried ok");
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, b"retried-ok");
+
+    // 2. 401 token refresh replaces stale duplicate Authorization headers cleanly.
+    let (h2, rx2) = CollectHandler::pair();
+    let mut req2 = RequestHead::new(Method::Get, Piece::from_static(b"/auth-refresh"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").unwrap());
+    req2.headers.push(
+        KnownHeader::Authorization,
+        HeaderValue::from_static("Bearer expired-1").unwrap(),
+    );
+    req2.headers.push(
+        KnownHeader::Authorization,
+        HeaderValue::from_static("Bearer expired-2").unwrap(),
+    );
+    let _c2 = rig
+        .client
+        .unary(
+            req2,
+            PieceChain::empty(),
+            CallOptions::default()
+                .with_explicit_addr(addr)
+                .with_alpn(AlpnPreference::Http1Only),
+            h2,
+        )
+        .unwrap();
+    let resp2 = recv_patience(&rx2, "401 refreshed response").expect("auth refresh ok");
+    assert_eq!(resp2.status, 200);
+    assert_eq!(resp2.body, b"auth-ok");
+    assert_eq!(rig.client.counters().retries_attempted(), 2);
+
+    rig.shutdown_and_verify();
+}
+
+#[test]
+fn retry_policy_recovers_from_connection_reset_on_idempotent_get() {
+    let listener = TcpListener::bind(loopback_ephemeral()).expect("bind reset server");
+    let addr = listener.local_addr().unwrap();
+
+    let srv_thread = thread::spawn(move || {
+        // 1st attempt: accept and immediately close without writing a response.
+        let (mut s1, _) = listener.accept().expect("accept 1");
+        let mut buf = [0u8; 256];
+        let _ = s1.read(&mut buf);
+        drop(s1);
+
+        // 2nd attempt: succeed with 200 OK.
+        let (mut s2, _) = listener.accept().expect("accept 2");
+        let _ = s2.read(&mut buf);
+        s2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nrecovered")
+            .unwrap();
+        s2.flush().unwrap();
+    });
+
+    let rig = Rig::start(
+        vec![],
+        ClientConfig::with_retry_policy(TestRetryPolicy {
+            retry_429_armed: None,
+        }),
+        Completions::without_lanes(),
+    );
+
+    let (h, rx) = CollectHandler::pair();
+    let req = RequestHead::new(Method::Get, Piece::from_static(b"/reset-once"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").unwrap());
+    let _c = rig
+        .client
+        .unary(
+            req,
+            PieceChain::empty(),
+            CallOptions::default()
+                .with_explicit_addr(addr)
+                .with_alpn(AlpnPreference::Http1Only),
+            h,
+        )
+        .unwrap();
+
+    let resp = recv_patience(&rx, "reset retry response").expect("recovered ok");
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, b"recovered");
+    assert_eq!(rig.client.counters().retries_attempted(), 1);
+
+    srv_thread.join().unwrap();
+    rig.shutdown_and_verify();
+}
+
+// ---------------------------------------------------------------------------
+// Range Requests (206, 200 fallback Accept vs Abort, 416, bad 206)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn range_requests_validate_206_200_fallback_416_and_mismatched_length() {
+    let srv_cfg = HttpServerConfig {
+        tcp_bind: Some(loopback_ephemeral()),
+        ..HttpServerConfig::default()
+    };
+    let rig = Rig::start(
+        vec![(srv_cfg, ClientTestService::default())],
+        ClientConfig::default(),
+        Completions::without_lanes(),
+    );
+    let addr = rig.servers[0].tcp_addr().unwrap();
+    let range = ByteRange::from_to(0, 3).unwrap();
+
+    // 1. Valid 206 Partial Content
+    let (h, rx) = CollectHandler::pair();
+    let req = RequestHead::new(Method::Get, Piece::from_static(b"/range-206"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").unwrap());
+    let _c = rig
+        .client
+        .unary(
+            req,
+            PieceChain::empty(),
+            CallOptions::default()
+                .with_explicit_addr(addr)
+                .with_alpn(AlpnPreference::Http1Only)
+                .with_range(range, RangeFallbackPolicy::AcceptFullBody),
+            h,
+        )
+        .unwrap();
+    let r = recv_patience(&rx, "206 range").expect("206 ok");
+    assert_eq!(r.status, 206);
+    assert_eq!(r.body, b"abcd");
+
+    // 2. 200 OK fallback accepted when AcceptFullBody
+    let (h, rx) = CollectHandler::pair();
+    let req = RequestHead::new(Method::Get, Piece::from_static(b"/range-200"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").unwrap());
+    let _c = rig
+        .client
+        .unary(
+            req,
+            PieceChain::empty(),
+            CallOptions::default()
+                .with_explicit_addr(addr)
+                .with_alpn(AlpnPreference::Http1Only)
+                .with_range(range, RangeFallbackPolicy::AcceptFullBody),
+            h,
+        )
+        .unwrap();
+    let r = recv_patience(&rx, "200 range accept").expect("200 fallback ok");
+    assert_eq!(r.status, 200);
+    assert_eq!(r.body, b"0123456789");
+
+    // 3. 200 OK rejected when AbortOnFullBody
+    let (h, rx) = CollectHandler::pair();
+    let req = RequestHead::new(Method::Get, Piece::from_static(b"/range-200"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").unwrap());
+    let _c = rig
+        .client
+        .unary(
+            req,
+            PieceChain::empty(),
+            CallOptions::default()
+                .with_explicit_addr(addr)
+                .with_alpn(AlpnPreference::Http1Only)
+                .with_range(range, RangeFallbackPolicy::AbortOnFullBody),
+            h,
+        )
+        .unwrap();
+    let err = recv_patience(&rx, "200 range abort").expect_err("must abort");
+    assert!(matches!(err, NetError::Range(_)), "got {err:?}");
+
+    // 4. 416 Range Not Satisfiable delivered cleanly
+    let (h, rx) = CollectHandler::pair();
+    let req = RequestHead::new(Method::Get, Piece::from_static(b"/range-416"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").unwrap());
+    let _c = rig
+        .client
+        .unary(
+            req,
+            PieceChain::empty(),
+            CallOptions::default()
+                .with_explicit_addr(addr)
+                .with_alpn(AlpnPreference::Http1Only)
+                .with_range(range, RangeFallbackPolicy::AcceptFullBody),
+            h,
+        )
+        .unwrap();
+    let r = recv_patience(&rx, "416 range").expect("416 delivered");
+    assert_eq!(r.status, 416);
+
+    // 5. Mismatched 206 Content-Length vs Content-Range rejected
+    let (h, rx) = CollectHandler::pair();
+    let req = RequestHead::new(Method::Get, Piece::from_static(b"/range-bad-206"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").unwrap());
+    let _c = rig
+        .client
+        .unary(
+            req,
+            PieceChain::empty(),
+            CallOptions::default()
+                .with_explicit_addr(addr)
+                .with_alpn(AlpnPreference::Http1Only)
+                .with_range(range, RangeFallbackPolicy::AcceptFullBody),
+            h,
+        )
+        .unwrap();
+    let err = recv_patience(&rx, "bad 206 range").expect_err("must fail mismatch");
+    assert!(matches!(err, NetError::Range(_)), "got {err:?}");
+
+    rig.shutdown_and_verify();
+}
+
+// ---------------------------------------------------------------------------
+// Mid-Flight Cancellation, Demand-Driven Sources, Custom ErrorReplyFormatter, Refusal
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mid_flight_cancel_aborts_stream_and_evicts_dirty_h1_socket() {
+    let svc = ClientTestService::default();
+    let (opened_tx, opened_rx) = mpsc::channel();
+    *svc.inner.parked_opened.lock().unwrap() = Some(opened_tx);
+
+    let srv_cfg = HttpServerConfig {
+        tcp_bind: Some(loopback_ephemeral()),
+        ..HttpServerConfig::default()
+    };
+    let rig = Rig::start(
+        vec![(srv_cfg, svc.clone())],
+        ClientConfig::default(),
+        Completions::without_lanes(),
+    );
+    let addr = rig.servers[0].tcp_addr().unwrap();
+
+    let (handler, first_rx, done_rx) = CollectHandler::with_piece_channel();
+    let req = RequestHead::new(Method::Get, Piece::from_static(b"/parked-stream"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").unwrap());
+    let cancel = rig
+        .client
+        .server_stream(
+            req,
+            PieceChain::empty(),
+            CallOptions::default()
+                .with_explicit_addr(addr)
+                .with_alpn(AlpnPreference::Http1Only),
+            handler,
+        )
+        .unwrap();
+
+    recv_patience(&opened_rx, "parked stream opened");
+    let first = recv_patience(&first_rx, "parked stream first piece");
+    assert_eq!(first, b"held:");
+
+    // Cancel mid-stream!
+    cancel.cancel();
+    let err = recv_patience(&done_rx, "canceled stream error").expect_err("must cancel");
+    assert!(matches!(err, NetError::Canceled), "got {err:?}");
+    assert_eq!(rig.client.counters().calls_canceled(), 1);
+
+    // Subsequent clean request MUST NOT reuse the canceled/dirty H1 socket.
+    let (h2, rx2) = CollectHandler::pair();
+    let req2 = RequestHead::new(Method::Get, Piece::from_static(b"/echo"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").unwrap());
+    let _c2 = rig
+        .client
+        .unary(
+            req2,
+            PieceChain::empty(),
+            CallOptions::default()
+                .with_explicit_addr(addr)
+                .with_alpn(AlpnPreference::Http1Only),
+            h2,
+        )
+        .unwrap();
+    let r2 = recv_patience(&rx2, "post-cancel request").expect("post-cancel ok");
+    assert_eq!(r2.status, 200);
+    assert_eq!(rig.client.counters().connections_opened(), 2);
+    assert_eq!(rig.client.counters().connections_reused(), 0);
+
+    // Release parked sender before shutdown so server drains cleanly.
+    svc.inner.parked_senders.lock().unwrap().clear();
+    rig.shutdown_and_verify();
+}
+
+#[test]
+fn bidi_stream_source_delivers_events_via_lattice_source_pull() {
+    let srv_cfg = HttpServerConfig {
+        tcp_bind: Some(loopback_ephemeral()),
+        ..HttpServerConfig::default()
+    };
+    let rig = Rig::start(
+        vec![(srv_cfg, ClientTestService::default())],
+        ClientConfig::default(),
+        Completions::without_lanes(),
+    );
+    let addr = rig.servers[0].tcp_addr().unwrap();
+
+    let req = RequestHead::new(Method::Post, Piece::from_static(b"/bidi"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").unwrap());
+    let (stream, source) = rig
+        .client
+        .bidi_stream_source(
+            req,
+            CallOptions::default()
+                .with_explicit_addr(addr)
+                .with_alpn(AlpnPreference::Http1Only),
+        )
+        .expect("bidi_stream_source accepted");
+
+    let cancel_after_complete = stream.cancel_handle();
+    assert!(!cancel_after_complete.is_canceled());
+    stream
+        .send_pieces(PieceChain::single(Piece::from_static(b"pull-me")))
+        .unwrap();
+    stream.complete().unwrap();
+
+    // Pull events deterministically from `ClientResponseSource` (`LatticeSource::pull`).
+    let mut got_head = false;
+    let mut body = Vec::new();
+    let mut got_complete = false;
+    let deadline = std::time::Instant::now() + PATIENCE;
+    while !got_complete {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out pulling ClientResponseSource frames"
+        );
+        let pulled = source.pull(
+            &mut |frame| {
+                let mut typed = frame
+                    .downcast::<ClientResponseFrame>()
+                    .expect("ClientResponseFrame");
+                match typed.take_event().expect("event present") {
+                    ClientResponseEvent::Head { head, .. } => {
+                        assert_eq!(head.status, 200);
+                        got_head = true;
+                    }
+                    ClientResponseEvent::Pieces(pieces) => {
+                        body.extend_from_slice(&chain_to_vec(&pieces));
+                    }
+                    ClientResponseEvent::Complete { .. } => {
+                        got_complete = true;
+                    }
+                    ClientResponseEvent::Error(err) => panic!("unexpected error: {err}"),
+                    ClientResponseEvent::InterimHead(_) => {}
+                }
+            },
+            &mut |_| false,
+            16,
+        );
+        if pulled == 0 {
+            thread::yield_now();
+        }
+    }
+    assert!(got_head);
+    assert_eq!(body, b"PULL-ME");
+
+    rig.shutdown_and_verify();
+}
+
+#[test]
+fn client_receives_custom_server_error_reply_formatter_json_body() {
+    let h1 = H1Limits {
+        max_body_bytes: 8,
+        ..H1Limits::default()
+    };
+    let srv_cfg = HttpServerConfig {
+        tcp_bind: Some(loopback_ephemeral()),
+        h1,
+        error_formatter: Arc::new(JsonErrorFormatter),
+        ..HttpServerConfig::default()
+    };
+    let rig = Rig::start(
+        vec![(srv_cfg, ClientTestService::default())],
+        ClientConfig::default(),
+        Completions::without_lanes(),
+    );
+    let addr = rig.servers[0].tcp_addr().unwrap();
+
+    let (h, rx) = CollectHandler::pair();
+    let req = RequestHead::new(Method::Post, Piece::from_static(b"/echo"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").unwrap());
+    let big_body = PieceChain::single(Piece::from_static(b"this-exceeds-8-bytes"));
+    let _c = rig
+        .client
+        .unary(
+            req,
+            big_body,
+            CallOptions::default()
+                .with_explicit_addr(addr)
+                .with_alpn(AlpnPreference::Http1Only),
+            h,
+        )
+        .unwrap();
+
+    let resp = recv_patience(&rx, "413 custom error reply").expect("413 delivered");
+    assert_eq!(resp.status, 413);
+    assert_eq!(
+        resp.headers
+            .get_known(KnownHeader::ContentType)
+            .map(HeaderValue::as_str),
+        Some("application/json")
+    );
+    assert_eq!(resp.body, b"{\"status\":413}");
+
+    rig.shutdown_and_verify();
+}
+
+#[test]
+fn stopped_client_refuses_calls_returning_caller_inputs_untouched() {
+    let rig = Rig::start(
+        vec![],
+        ClientConfig {
+            pool: PoolConfig::default(),
+            ..ClientConfig::default()
+        },
+        Completions::without_lanes(),
+    );
+
+    let (stopped_frame, stopped_rx) = SignalFrame::pair();
+    rig.client.stop(stopped_frame);
+    recv_patience(&stopped_rx, "client stopped");
+    assert!(rig.client.is_stopped());
+
+    let (h, _rx) = CollectHandler::pair();
+    let req = RequestHead::new(Method::Get, Piece::from_static(b"/untouched"));
+    let body = PieceChain::single(Piece::from_static(b"keep-me"));
+    let refused = rig
+        .client
+        .unary(req.clone(), body.clone(), CallOptions::default(), h)
+        .expect_err("stopped client must refuse");
+    assert_eq!(refused.reason, RefuseReason::Closed);
+    let (returned_req, returned_body, _, _) = refused.into_payload();
+    assert_eq!(returned_req, req);
+    assert_eq!(returned_body, body);
+
+    assert_eq!(rig.io.pending(), 0);
+    drop(rig.client);
+    rig.io.complete();
+    rig.completions.complete();
+    rig.lattice.close();
+}
+
+#[test]
+fn client_resolves_hostname_via_owned_async_dns_resolver_and_shuts_down_cleanly() {
+    let srv_cfg = HttpServerConfig {
+        tcp_bind: Some(loopback_ephemeral()),
+        ..HttpServerConfig::default()
+    };
+    let mut dns_cfg = DnsResolverConfig::default();
+    dns_cfg.static_hosts.insert(
+        "service.internal".to_owned(),
+        vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+    );
+    let cli_cfg = ClientConfig {
+        dns_config: Some(dns_cfg),
+        ..ClientConfig::default()
+    };
+
+    let rig = Rig::start(
+        vec![(srv_cfg, ClientTestService::default())],
+        cli_cfg,
+        Completions::without_lanes(),
+    );
+    let port = rig.servers[0].tcp_addr().unwrap().port();
+
+    let (h, rx) = CollectHandler::pair();
+    let authority_str = format!("service.internal:{port}");
+    let req = RequestHead::new(Method::Post, Piece::from_static(b"/echo"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse(Piece::from(authority_str.into_bytes())).unwrap());
+    let _c = rig
+        .client
+        .unary(
+            req,
+            PieceChain::single(Piece::from_static(b"via-dns")),
+            CallOptions::default().with_alpn(AlpnPreference::Http1Only),
+            h,
+        )
+        .unwrap();
+
+    let resp = recv_patience(&rx, "dns-resolved response").expect("dns call ok");
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, b"via-dns");
+
+    rig.shutdown_and_verify();
+}
+
+struct TestDownstreamReceiver {
+    tx: mpsc::Sender<FrameBox>,
+    done_tx: mpsc::Sender<()>,
+    completed: AtomicUsize,
+}
+
+impl TestDownstreamReceiver {
+    fn pair() -> (Arc<Self>, mpsc::Receiver<FrameBox>, mpsc::Receiver<()>) {
+        let (tx, rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        (
+            Arc::new(Self {
+                tx,
+                done_tx,
+                completed: AtomicUsize::new(0),
+            }),
+            rx,
+            done_rx,
+        )
+    }
+}
+
+impl LatticeTerminal for TestDownstreamReceiver {
+    fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
+}
+
+impl LatticeReceiver for TestDownstreamReceiver {
+    fn push(&self, frame: FrameBox) {
+        let _ = self.tx.send(frame);
+    }
+
+    fn on_complete(&self) {
+        self.completed.fetch_add(1, Ordering::AcqRel);
+        let _ = self.done_tx.send(());
+    }
+
+    fn on_error(&self, _error: Failure) {}
+}
+
+#[test]
+fn client_response_source_delivers_all_events_via_lattice_downstream_after_completion() {
+    let srv_cfg = HttpServerConfig {
+        tcp_bind: Some(loopback_ephemeral()),
+        ..HttpServerConfig::default()
+    };
+    let rig = Rig::start(
+        vec![(srv_cfg, ClientTestService::default())],
+        ClientConfig::default(),
+        Completions::without_lanes(),
+    );
+    let addr = rig.servers[0].tcp_addr().unwrap();
+
+    let req = RequestHead::new(Method::Post, Piece::from_static(b"/bidi"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").unwrap());
+    let (stream, source) = rig
+        .client
+        .bidi_stream_source(
+            req,
+            CallOptions::default()
+                .with_explicit_addr(addr)
+                .with_alpn(AlpnPreference::Http1Only),
+        )
+        .expect("bidi_stream_source accepted");
+
+    stream
+        .send_pieces(PieceChain::single(Piece::from_static(
+            b"drain-after-finish",
+        )))
+        .unwrap();
+    stream.complete().unwrap();
+
+    // Wait deterministically until the HTTP exchange itself has completed on the client side
+    // BEFORE attaching a downstream `LatticeReceiver` or issuing `request(demand)`.
+    let deadline = std::time::Instant::now() + PATIENCE;
+    while rig.client.counters().calls_completed() < 1 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for server response before downstream attach"
+        );
+        thread::yield_now();
+    }
+    assert!(
+        !source.is_complete(),
+        "source must not mark downstream complete while queued response frames remain"
+    );
+
+    let (receiver, frame_rx, done_rx) = TestDownstreamReceiver::pair();
+    source.clone().add_downstream(receiver.clone());
+    assert_eq!(receiver.completed.load(Ordering::Acquire), 0);
+
+    // Issue incremental demand via `LatticeSource::request` and verify every event arrives in
+    // order, followed by exactly one `on_complete` once drained.
+    let mut got_head = false;
+    let mut body = Vec::new();
+    let mut got_complete = false;
+    while !got_complete {
+        source.request(1);
+        let frame = recv_patience(&frame_rx, "downstream ClientResponseFrame");
+        let mut typed = frame
+            .downcast::<ClientResponseFrame>()
+            .expect("ClientResponseFrame");
+        match typed.take_event().expect("event present") {
+            ClientResponseEvent::Head { head, .. } => {
+                assert_eq!(head.status, 200);
+                got_head = true;
+            }
+            ClientResponseEvent::Pieces(pieces) => {
+                body.extend_from_slice(&chain_to_vec(&pieces));
+            }
+            ClientResponseEvent::Complete { .. } => {
+                got_complete = true;
+            }
+            ClientResponseEvent::Error(err) => panic!("unexpected error: {err}"),
+            ClientResponseEvent::InterimHead(_) => {}
+        }
+    }
+    recv_patience(&done_rx, "downstream on_complete after drain");
+    assert!(got_head);
+    assert_eq!(body, b"DRAIN-AFTER-FINISH");
+    assert!(source.is_complete());
+    assert_eq!(receiver.completed.load(Ordering::Acquire), 1);
+
+    rig.shutdown_and_verify();
+}
+
+#[test]
+fn client_response_source_small_queue_capacity_backpressures_without_dropping_frames() {
+    // Raw loopback HTTP/1.1 chunked server emitting 10 distinct chunks -> 12 events
+    // (`Head` + 10 `Pieces` + `Complete`), well above `source_queue_capacity = 2`.
+    let listener = TcpListener::bind(loopback_ephemeral()).expect("bind chunked server");
+    let addr = listener.local_addr().unwrap();
+    let mut expected_body = Vec::new();
+    for idx in 0..10u8 {
+        expected_body.extend_from_slice(format!("chunk-{idx:02}-payload;").as_bytes());
+    }
+    let server_thread = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().expect("accept");
+        let mut req_buf = [0u8; 1024];
+        let mut filled = 0usize;
+        while filled < req_buf.len() {
+            let n = sock.read(&mut req_buf[filled..]).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            filled += n;
+            if req_buf[..filled].windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+            .unwrap();
+        for idx in 0..10u8 {
+            let payload = format!("chunk-{idx:02}-payload;");
+            let chunk = format!("{:x}\r\n{}\r\n", payload.len(), payload);
+            sock.write_all(chunk.as_bytes()).unwrap();
+            sock.flush().unwrap();
+        }
+        sock.write_all(b"0\r\n\r\n").unwrap();
+        sock.flush().unwrap();
+        let _ = sock.shutdown(Shutdown::Write);
+    });
+
+    let cli_cfg = ClientConfig {
+        source_queue_capacity: 2,
+        ..ClientConfig::default()
+    };
+    let rig = Rig::start(vec![], cli_cfg, Completions::without_lanes());
+
+    let req = RequestHead::new(Method::Post, Piece::from_static(b"/chunks"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").unwrap());
+    let (stream, source) = rig
+        .client
+        .bidi_stream_source(
+            req,
+            CallOptions::default()
+                .with_explicit_addr(addr)
+                .with_alpn(AlpnPreference::Http1Only),
+        )
+        .expect("bidi_stream_source accepted");
+    stream.complete().unwrap();
+
+    let (receiver, frame_rx, done_rx) = TestDownstreamReceiver::pair();
+    source.clone().add_downstream(receiver.clone());
+
+    let mut got_head = false;
+    let mut body = Vec::new();
+    let mut got_complete = false;
+    while !got_complete {
+        source.request(1);
+        let frame = recv_patience(&frame_rx, "small-cap ClientResponseFrame");
+        let mut typed = frame
+            .downcast::<ClientResponseFrame>()
+            .expect("ClientResponseFrame");
+        match typed.take_event().expect("event present") {
+            ClientResponseEvent::Head { head, .. } => {
+                assert_eq!(head.status, 200);
+                got_head = true;
+            }
+            ClientResponseEvent::Pieces(pieces) => {
+                body.extend_from_slice(&chain_to_vec(&pieces));
+            }
+            ClientResponseEvent::Complete { .. } => {
+                got_complete = true;
+            }
+            ClientResponseEvent::Error(err) => panic!("unexpected error: {err}"),
+            ClientResponseEvent::InterimHead(_) => {}
+        }
+    }
+    recv_patience(&done_rx, "small-cap downstream on_complete");
+    assert!(got_head);
+    assert_eq!(body, expected_body);
+    assert!(source.is_complete());
+    assert_eq!(receiver.completed.load(Ordering::Acquire), 1);
+
+    server_thread.join().unwrap();
+    rig.shutdown_and_verify();
+}
+
+#[test]
+fn client_stop_then_drop_with_in_flight_call_delivers_error_and_stop_waiter() {
+    let svc = ClientTestService::default();
+    let (opened_tx, opened_rx) = mpsc::channel();
+    *svc.inner.parked_opened.lock().unwrap() = Some(opened_tx);
+
+    let srv_cfg = HttpServerConfig {
+        tcp_bind: Some(loopback_ephemeral()),
+        ..HttpServerConfig::default()
+    };
+    let rig = Rig::start(
+        vec![(srv_cfg, svc.clone())],
+        ClientConfig::default(),
+        Completions::without_lanes(),
+    );
+    let addr = rig.servers[0].tcp_addr().unwrap();
+
+    let (handler, first_rx, done_rx) = CollectHandler::with_piece_channel();
+    let req = RequestHead::new(Method::Get, Piece::from_static(b"/parked-stream"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").unwrap());
+    let _cancel = rig
+        .client
+        .server_stream(
+            req,
+            PieceChain::empty(),
+            CallOptions::default()
+                .with_explicit_addr(addr)
+                .with_alpn(AlpnPreference::Http1Only),
+            handler,
+        )
+        .unwrap();
+
+    recv_patience(&opened_rx, "parked stream opened");
+    let first = recv_patience(&first_rx, "parked stream first piece");
+    assert_eq!(first, b"held:");
+
+    // Pattern shown in README: `client.stop(done); drop(client);` while a call is in flight.
+    let (stopped_frame, stopped_rx) = SignalFrame::pair();
+    rig.client.stop(stopped_frame);
+    drop(rig.client);
+
+    let err = recv_patience(&done_rx, "in-flight call stopped error").expect_err("must stop");
+    assert!(
+        matches!(err, NetError::ClientStopped),
+        "expected NetError::ClientStopped, got {err:?}"
+    );
+    recv_patience(&stopped_rx, "client stop waiter after drop");
+
+    // Shut down server and lattice cleanly.
+    svc.inner.parked_senders.lock().unwrap().clear();
+    for server in &rig.servers {
+        let (srv_done, srv_rx) = SignalFrame::pair();
+        server.stop_now(srv_done);
+        recv_patience(&srv_rx, "server stopped");
+    }
+    assert_eq!(rig.io.pending(), 0);
+    rig.io.complete();
+    rig.completions.complete();
+    rig.lattice.close();
+}
+
+#[test]
+fn client_repeated_stop_after_completion_delivers_second_waiter_immediately() {
+    let rig = Rig::start(
+        vec![],
+        ClientConfig::default(),
+        Completions::without_lanes(),
+    );
+
+    let (done1, rx1) = SignalFrame::pair();
+    rig.client.stop(done1);
+    recv_patience(&rx1, "first stop waiter");
+    assert!(rig.client.is_stopped());
+
+    // Calling `stop` a second time AFTER the client actor and station already completed must still
+    // deliver the waiter frame immediately without hanging.
+    let (done2, rx2) = SignalFrame::pair();
+    rig.client.stop(done2);
+    recv_patience(&rx2, "second stop waiter after completion");
+
+    let (done3, rx3) = SignalFrame::pair();
+    rig.client.stop(done3);
+    recv_patience(&rx3, "third stop waiter after completion");
+
+    assert_eq!(rig.io.pending(), 0);
+    drop(rig.client);
+    rig.io.complete();
+    rig.completions.complete();
+    rig.lattice.close();
 }

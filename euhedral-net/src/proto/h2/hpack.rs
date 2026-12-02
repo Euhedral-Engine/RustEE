@@ -23,7 +23,7 @@ use crate::message::{
     Authority, HeaderField, HeaderList, HeaderName, HeaderValue, KnownHeader, Method, RequestHead,
     ResponseHead, Scheme, Version, is_tchar, is_valid_header_value_byte,
 };
-use crate::piece::Piece;
+use crate::piece::{BufferPool, Piece};
 use crate::proto::h1::is_forbidden_trailer_header;
 #[cfg(test)]
 use crate::proto::huffman::HUFFMAN_TABLE;
@@ -418,6 +418,28 @@ impl DynamicTable {
     }
 }
 
+const HPACK_SCRATCH_CHUNK_SIZE: usize = 4096;
+
+#[inline]
+fn carve_bytes(scratch: &mut BytesMut, bytes: &[u8]) -> Piece {
+    if bytes.is_empty() {
+        return Piece::default();
+    }
+    let needed = bytes.len();
+    if scratch.is_empty() && scratch.capacity() < HPACK_SCRATCH_CHUNK_SIZE {
+        let _ = scratch.try_reclaim(HPACK_SCRATCH_CHUNK_SIZE);
+    }
+    if scratch.capacity() < needed {
+        let _ = scratch.try_reclaim(needed);
+        if scratch.capacity() < needed {
+            let target = needed.max(HPACK_SCRATCH_CHUNK_SIZE);
+            *scratch = BytesMut::with_capacity(target);
+        }
+    }
+    scratch.put_slice(bytes);
+    BufferPool::carve_piece(scratch, needed)
+}
+
 /// Stateful RFC 7541 HPACK decoder bounded by negotiated table size and header list limits.
 #[derive(Debug)]
 pub struct HpackDecoder {
@@ -426,6 +448,7 @@ pub struct HpackDecoder {
     max_header_list_bytes: usize,
     max_header_count: usize,
     huff_scratch: Vec<u8>,
+    string_scratch: BytesMut,
 }
 
 impl HpackDecoder {
@@ -442,6 +465,7 @@ impl HpackDecoder {
             max_header_list_bytes,
             max_header_count,
             huff_scratch: Vec::new(),
+            string_scratch: BytesMut::with_capacity(HPACK_SCRATCH_CHUNK_SIZE),
         }
     }
 
@@ -617,12 +641,12 @@ impl HpackDecoder {
             if slice.len() > self.max_header_list_bytes {
                 return Err(HpackError::HeaderListTooLarge);
             }
-            return Ok(Piece::from(slice.to_vec()));
+            return Ok(carve_bytes(&mut self.string_scratch, slice));
         }
 
         self.huff_scratch.clear();
         huffman_decode(slice, &mut self.huff_scratch, self.max_header_list_bytes)?;
-        Ok(Piece::from(self.huff_scratch.clone()))
+        Ok(carve_bytes(&mut self.string_scratch, &self.huff_scratch))
     }
 }
 
@@ -657,6 +681,7 @@ pub struct HpackEncoder {
     pending_min_size: Option<usize>,
     pending_final_size: Option<usize>,
     scratch: Vec<u8>,
+    out_scratch: BytesMut,
 }
 
 impl HpackEncoder {
@@ -670,6 +695,7 @@ impl HpackEncoder {
             pending_min_size: None,
             pending_final_size: None,
             scratch: Vec::with_capacity(512),
+            out_scratch: BytesMut::with_capacity(HPACK_SCRATCH_CHUNK_SIZE),
         }
     }
 
@@ -861,9 +887,7 @@ impl HpackEncoder {
     }
 
     fn finish_piece(&mut self) -> Piece {
-        let mut out = BytesMut::with_capacity(self.scratch.len());
-        out.put_slice(&self.scratch);
-        Piece::from_bytes(out.freeze())
+        carve_bytes(&mut self.out_scratch, &self.scratch)
     }
 }
 
@@ -1024,12 +1048,21 @@ fn record_content_length(
 pub fn validate_request_headers(
     raw: &[RawHeader],
 ) -> Result<ValidatedRequestHead, HeaderValidationError> {
+    validate_request_headers_into(raw, HeaderList::new())
+}
+
+/// Validates decoded request headers per RFC 9113 section 8.1-8.3 into a caller-supplied reusable
+/// [`HeaderList`] so steady-state callers avoid heap allocations.
+pub fn validate_request_headers_into(
+    raw: &[RawHeader],
+    mut headers: HeaderList,
+) -> Result<ValidatedRequestHead, HeaderValidationError> {
+    headers.clear();
     let mut seen_regular = false;
     let mut method_raw: Option<Piece> = None;
     let mut scheme_raw: Option<Piece> = None;
     let mut authority_raw: Option<Piece> = None;
     let mut path_raw: Option<Piece> = None;
-    let mut headers = HeaderList::with_capacity(raw.len());
     let mut content_length: Option<u64> = None;
     let mut host_header: Option<Authority> = None;
 
@@ -1177,9 +1210,18 @@ pub fn validate_request_headers(
 pub fn validate_response_headers(
     raw: &[RawHeader],
 ) -> Result<ValidatedResponseHead, HeaderValidationError> {
+    validate_response_headers_into(raw, HeaderList::new())
+}
+
+/// Validates decoded response headers per RFC 9113 section 8.1-8.3 into a caller-supplied reusable
+/// [`HeaderList`] so steady-state callers avoid heap allocations.
+pub fn validate_response_headers_into(
+    raw: &[RawHeader],
+    mut headers: HeaderList,
+) -> Result<ValidatedResponseHead, HeaderValidationError> {
+    headers.clear();
     let mut seen_regular = false;
     let mut status_raw: Option<Piece> = None;
-    let mut headers = HeaderList::with_capacity(raw.len());
     let mut content_length: Option<u64> = None;
 
     for field in raw {

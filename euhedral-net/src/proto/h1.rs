@@ -18,7 +18,7 @@ use crate::message::{
     Method, RequestHead, ResponseHead, Scheme, TargetForm, Version, WriteError, is_tchar,
     is_valid_header_value_byte, reason_phrase, status_has_no_body, target_form, valid_host_value,
 };
-use crate::piece::{Piece, PieceChain};
+use crate::piece::{BufferPool, Piece, PieceChain};
 use crate::proto::TlsCloseKind;
 
 /// Policy governing HTTP/1.1 chunked trailing header sections after `0\r\n`.
@@ -312,7 +312,49 @@ const fn hex_digit(b: u8) -> Option<u64> {
     }
 }
 
-fn parse_header_field(content: &[u8]) -> Result<HeaderField, H1ParseError> {
+const H1_SCRATCH_CHUNK_SIZE: usize = 4096;
+
+#[inline]
+fn carve_bytes(scratch: &mut BytesMut, bytes: &[u8]) -> Piece {
+    if bytes.is_empty() {
+        return Piece::default();
+    }
+    let needed = bytes.len();
+    if scratch.is_empty() && scratch.capacity() < H1_SCRATCH_CHUNK_SIZE {
+        let _ = scratch.try_reclaim(H1_SCRATCH_CHUNK_SIZE);
+    }
+    if scratch.capacity() < needed {
+        let _ = scratch.try_reclaim(needed);
+        if scratch.capacity() < needed {
+            let target = needed.max(H1_SCRATCH_CHUNK_SIZE);
+            *scratch = BytesMut::with_capacity(target);
+        }
+    }
+    scratch.put_slice(bytes);
+    BufferPool::carve_piece(scratch, needed)
+}
+
+#[inline]
+fn prepare_encode_scratch(scratch: &mut BytesMut) {
+    if scratch.is_empty() && scratch.capacity() < H1_SCRATCH_CHUNK_SIZE {
+        let _ = scratch.try_reclaim(H1_SCRATCH_CHUNK_SIZE);
+    }
+}
+
+#[inline]
+fn finish_encode_scratch(scratch: &mut BytesMut, start_len: usize) -> Piece {
+    if start_len == 0 {
+        let written = scratch.len();
+        BufferPool::carve_piece(scratch, written)
+    } else {
+        Piece::from_bytes(scratch.split_off(start_len).freeze())
+    }
+}
+
+fn parse_header_field(
+    content: &[u8],
+    value_scratch: Option<&mut BytesMut>,
+) -> Result<HeaderField, H1ParseError> {
     if content.first().copied().is_some_and(is_ows) {
         return Err(H1ParseError::ObsoleteFolding);
     }
@@ -328,7 +370,16 @@ fn parse_header_field(content: &[u8]) -> Result<HeaderField, H1ParseError> {
     }
     let name = HeaderName::from_bytes(raw_name).map_err(|_| H1ParseError::BadHeaderName)?;
     let raw_val = trim_ows(rest.get(1..).unwrap_or_default());
-    let mut value = HeaderValue::from_bytes(raw_val).map_err(|_| H1ParseError::BadHeaderValue)?;
+    let mut value = match value_scratch {
+        Some(scratch) => {
+            if !raw_val.iter().all(|&b| is_valid_header_value_byte(b)) {
+                return Err(H1ParseError::BadHeaderValue);
+            }
+            HeaderValue::from_piece(carve_bytes(scratch, raw_val))
+                .map_err(|_| H1ParseError::BadHeaderValue)?
+        }
+        None => HeaderValue::from_bytes(raw_val).map_err(|_| H1ParseError::BadHeaderValue)?,
+    };
     if let HeaderName::Known(k) = &name
         && k.is_sensitive_by_default()
     {
@@ -818,7 +869,7 @@ impl ChunkedDecoder {
                         if self.trailer_count > max_headers {
                             return Err(self.fail(H1ParseError::TrailersTooLarge));
                         }
-                        let field = match parse_header_field(&self.trailer_line) {
+                        let field = match parse_header_field(&self.trailer_line, None) {
                             Ok(f) => f,
                             Err(err) => return Err(self.fail(err)),
                         };
@@ -876,8 +927,11 @@ struct HeadLineReader {
     bad_start: H1ParseError,
     line: Vec<u8>,
     saw_cr: bool,
-    start_line: Option<Vec<u8>>,
+    start_line: Vec<u8>,
+    has_start_line: bool,
     headers: HeaderList,
+    recycled_headers: Option<HeaderList>,
+    value_scratch: BytesMut,
     start_line_bytes: usize,
     header_bytes: usize,
     leading_empty: usize,
@@ -895,30 +949,35 @@ impl HeadLineReader {
             skip_leading,
             start_too_long,
             bad_start,
-            line: Vec::new(),
+            line: Vec::with_capacity(256),
             saw_cr: false,
-            start_line: None,
+            start_line: Vec::with_capacity(256),
+            has_start_line: false,
             headers: HeaderList::new(),
+            recycled_headers: None,
+            value_scratch: BytesMut::with_capacity(H1_SCRATCH_CHUNK_SIZE),
             start_line_bytes: 0,
             header_bytes: 0,
             leading_empty: 0,
         }
     }
 
-    fn reset(&mut self) {
-        self.line.clear();
-        self.saw_cr = false;
-        self.start_line = None;
-        self.headers.clear();
-        self.start_line_bytes = 0;
-        self.header_bytes = 0;
-        self.leading_empty = 0;
+    #[inline]
+    fn recycle_headers(&mut self, mut headers: HeaderList) {
+        headers.clear();
+        if headers.capacity() > 0 {
+            if self.headers.capacity() == 0 && self.headers.is_empty() {
+                self.headers = headers;
+            } else {
+                self.recycled_headers = Some(headers);
+            }
+        }
     }
 
     fn has_buffered_bytes(&self) -> bool {
         !self.line.is_empty()
             || self.saw_cr
-            || self.start_line.is_some()
+            || self.has_start_line
             || !self.headers.is_empty()
             || self.leading_empty > 0
     }
@@ -934,7 +993,7 @@ impl HeadLineReader {
         let mut pos = 0usize;
         while pos < input.len() {
             let b = input[pos];
-            let reading_start = self.start_line.is_none();
+            let reading_start = !self.has_start_line;
 
             if reading_start {
                 let next_len = self.start_line_bytes.saturating_add(1);
@@ -973,7 +1032,9 @@ impl HeadLineReader {
                         }
                         return Err(self.bad_start);
                     }
-                    self.start_line = Some(take(&mut self.line));
+                    self.start_line.clear();
+                    std::mem::swap(&mut self.start_line, &mut self.line);
+                    self.has_start_line = true;
                     self.start_line_bytes = 0;
                 }
             } else {
@@ -1009,7 +1070,7 @@ impl HeadLineReader {
                     if self.headers.len() >= self.limits.max_headers {
                         return Err(H1ParseError::TooManyHeaders);
                     }
-                    let field = parse_header_field(&self.line)?;
+                    let field = parse_header_field(&self.line, Some(&mut self.value_scratch))?;
                     self.headers.push_field(field);
                     self.line.clear();
                 }
@@ -1018,11 +1079,20 @@ impl HeadLineReader {
         Ok((pos, false))
     }
 
-    fn take_head(&mut self) -> (Vec<u8>, HeaderList) {
-        let start = self.start_line.take().unwrap_or_default();
-        let headers = take(&mut self.headers);
-        self.reset();
-        (start, headers)
+    fn take_headers(&mut self) -> HeaderList {
+        let replacement = self.recycled_headers.take().unwrap_or_default();
+        std::mem::replace(&mut self.headers, replacement)
+    }
+
+    fn finish_and_reset(&mut self) {
+        self.line.clear();
+        self.saw_cr = false;
+        self.start_line.clear();
+        self.has_start_line = false;
+        self.headers.clear();
+        self.start_line_bytes = 0;
+        self.header_bytes = 0;
+        self.leading_empty = 0;
     }
 }
 
@@ -1112,6 +1182,13 @@ impl H1RequestParser {
         matches!(self.state, RequestState::Head) && !self.head_reader.has_buffered_bytes()
     }
 
+    /// Returns a cleared [`HeaderList`] back to the parser so the next parsed request reuses its
+    /// backing `Vec` capacity with zero allocation.
+    #[inline]
+    pub fn recycle_headers(&mut self, headers: HeaderList) {
+        self.head_reader.recycle_headers(headers);
+    }
+
     #[cold]
     #[inline(never)]
     fn fail(&mut self, err: H1ParseError) -> H1ParseError {
@@ -1134,8 +1211,10 @@ impl H1RequestParser {
                 if !done {
                     return Ok((used, H1RequestEvent::NeedMore));
                 }
-                let (start, headers) = self.head_reader.take_head();
-                match self.finish_head(&start, headers) {
+                let headers = self.head_reader.take_headers();
+                let res = self.finish_head(headers);
+                self.head_reader.finish_and_reset();
+                match res {
                     Ok(event) => Ok((used, event)),
                     Err(err) => Err(self.fail(err)),
                 }
@@ -1188,11 +1267,8 @@ impl H1RequestParser {
         }
     }
 
-    fn finish_head(
-        &mut self,
-        start: &[u8],
-        headers: HeaderList,
-    ) -> Result<H1RequestEvent, H1ParseError> {
+    fn finish_head(&mut self, headers: HeaderList) -> Result<H1RequestEvent, H1ParseError> {
+        let start = self.head_reader.start_line.as_slice();
         let Some(sp1) = start.iter().position(|&b| b == b' ') else {
             return Err(H1ParseError::BadRequestLine);
         };
@@ -1244,8 +1320,8 @@ impl H1RequestParser {
         // RFC 9112 section 3.2.2: target authority wins over Host header for routing.
         let (scheme, target_authority) = match form {
             TargetForm::Authority => {
-                let auth =
-                    Authority::parse_bytes(target_bytes).map_err(|_| H1ParseError::BadTarget)?;
+                let auth_piece = carve_bytes(&mut self.head_reader.value_scratch, target_bytes);
+                let auth = Authority::parse(auth_piece).map_err(|_| H1ParseError::BadTarget)?;
                 (None, Some(auth))
             }
             TargetForm::Absolute => {
@@ -1254,8 +1330,9 @@ impl H1RequestParser {
                     .ok_or(H1ParseError::BadTarget)?;
                 let scheme = Scheme::from_bytes_ignore_ascii_case(scheme_str.as_bytes());
                 let auth_str = after_scheme.split(['/', '?']).next().unwrap_or_default();
-                let auth = Authority::parse_bytes(auth_str.as_bytes())
-                    .map_err(|_| H1ParseError::BadTarget)?;
+                let auth_piece =
+                    carve_bytes(&mut self.head_reader.value_scratch, auth_str.as_bytes());
+                let auth = Authority::parse(auth_piece).map_err(|_| H1ParseError::BadTarget)?;
                 (scheme, Some(auth))
             }
             TargetForm::Origin | TargetForm::Asterisk => (None, None),
@@ -1307,11 +1384,12 @@ impl H1RequestParser {
             }
         };
 
+        let target = carve_bytes(&mut self.head_reader.value_scratch, target_bytes);
         let head = RequestHead {
             method,
             scheme,
             authority,
-            target: Piece::from(target_bytes.to_vec()),
+            target,
             version,
             headers,
             early_data: false,
@@ -1424,6 +1502,13 @@ impl H1ResponseParser {
         matches!(self.state, ResponseState::Head) && !self.head_reader.has_buffered_bytes()
     }
 
+    /// Returns a cleared [`HeaderList`] back to the parser so the next parsed response reuses its
+    /// backing `Vec` capacity with zero allocation.
+    #[inline]
+    pub fn recycle_headers(&mut self, headers: HeaderList) {
+        self.head_reader.recycle_headers(headers);
+    }
+
     #[cold]
     #[inline(never)]
     fn fail(&mut self, err: H1ParseError) -> H1ParseError {
@@ -1446,8 +1531,10 @@ impl H1ResponseParser {
                 if !done {
                     return Ok((used, H1ResponseEvent::NeedMore));
                 }
-                let (start, headers) = self.head_reader.take_head();
-                match self.finish_head(&start, headers) {
+                let headers = self.head_reader.take_headers();
+                let res = self.finish_head(headers);
+                self.head_reader.finish_and_reset();
+                match res {
                     Ok(event) => Ok((used, event)),
                     Err(err) => Err(self.fail(err)),
                 }
@@ -1556,11 +1643,8 @@ impl H1ResponseParser {
         }
     }
 
-    fn finish_head(
-        &mut self,
-        start: &[u8],
-        headers: HeaderList,
-    ) -> Result<H1ResponseEvent, H1ParseError> {
+    fn finish_head(&mut self, headers: HeaderList) -> Result<H1ResponseEvent, H1ParseError> {
+        let start = self.head_reader.start_line.as_slice();
         // Status line: `HTTP/1.x SP 3DIGIT SP reason`
         let Some(sp1) = start.iter().position(|&b| b == b' ') else {
             return Err(H1ParseError::BadStatusLine);
@@ -1792,6 +1876,7 @@ pub fn encode_request_fixed(
     out: &mut PieceChain,
 ) -> Result<(), WriteError> {
     let extra_host = validate_request_head(head)?;
+    prepare_encode_scratch(scratch);
     let start_len = scratch.len();
 
     scratch.put_slice(head.method.as_str().as_bytes());
@@ -1808,7 +1893,7 @@ pub fn encode_request_fixed(
         connection,
     );
 
-    let head_piece = Piece::from_bytes(scratch.split_off(start_len).freeze());
+    let head_piece = finish_encode_scratch(scratch, start_len);
     out.push(head_piece);
     out.push_chain(body);
     Ok(())
@@ -1823,6 +1908,7 @@ pub fn encode_request_chunked_head(
     out: &mut PieceChain,
 ) -> Result<(), WriteError> {
     let extra_host = validate_request_head(head)?;
+    prepare_encode_scratch(scratch);
     let start_len = scratch.len();
 
     scratch.put_slice(head.method.as_str().as_bytes());
@@ -1831,7 +1917,7 @@ pub fn encode_request_chunked_head(
     scratch.put_slice(b" HTTP/1.1\r\n");
     write_header_block(scratch, &head.headers, extra_host, None, true, connection);
 
-    out.push(Piece::from_bytes(scratch.split_off(start_len).freeze()));
+    out.push(finish_encode_scratch(scratch, start_len));
     Ok(())
 }
 
@@ -1862,6 +1948,7 @@ pub fn encode_response_fixed(
     } else {
         connection
     };
+    prepare_encode_scratch(scratch);
     let start_len = scratch.len();
     scratch.put_slice(b"HTTP/1.1 ");
     push_decimal_bytes(scratch, u64::from(head.status));
@@ -1872,7 +1959,7 @@ pub fn encode_response_fixed(
     let length = (!no_body_status).then_some(body.len_bytes() as u64);
     write_header_block(scratch, &head.headers, None, length, false, mode);
 
-    out.push(Piece::from_bytes(scratch.split_off(start_len).freeze()));
+    out.push(finish_encode_scratch(scratch, start_len));
     if !is_head_request && !no_body_status {
         out.push_chain(body);
     }
@@ -1895,6 +1982,7 @@ pub fn encode_response_chunked_head(
     }
     validate_outgoing_headers(&head.headers)?;
 
+    prepare_encode_scratch(scratch);
     let start_len = scratch.len();
     scratch.put_slice(b"HTTP/1.1 ");
     push_decimal_bytes(scratch, u64::from(head.status));
@@ -1903,7 +1991,7 @@ pub fn encode_response_chunked_head(
     scratch.put_slice(b"\r\n");
     write_header_block(scratch, &head.headers, None, None, true, connection);
 
-    out.push(Piece::from_bytes(scratch.split_off(start_len).freeze()));
+    out.push(finish_encode_scratch(scratch, start_len));
     Ok(())
 }
 
@@ -1918,10 +2006,11 @@ pub fn encode_chunk(pieces: PieceChain, scratch: &mut BytesMut, out: &mut PieceC
         if piece.is_empty() {
             continue;
         }
+        prepare_encode_scratch(scratch);
         let start_len = scratch.len();
         push_hex_bytes(scratch, piece.len());
         scratch.put_slice(b"\r\n");
-        out.push(Piece::from_bytes(scratch.split_off(start_len).freeze()));
+        out.push(finish_encode_scratch(scratch, start_len));
         out.push(piece.clone());
         out.push(CRLF.clone());
     }
@@ -1944,6 +2033,7 @@ pub fn encode_final_chunk_and_trailers(
             return Err(H1ParseError::ForbiddenTrailerHeader);
         }
     }
+    prepare_encode_scratch(scratch);
     let start_len = scratch.len();
     scratch.put_slice(b"0\r\n");
     for field in list.iter() {
@@ -1953,7 +2043,7 @@ pub fn encode_final_chunk_and_trailers(
         scratch.put_slice(b"\r\n");
     }
     scratch.put_slice(b"\r\n");
-    out.push(Piece::from_bytes(scratch.split_off(start_len).freeze()));
+    out.push(finish_encode_scratch(scratch, start_len));
     Ok(())
 }
 
@@ -2042,8 +2132,15 @@ impl H1ServerConn {
             active_request: false,
             current_is_head: false,
             current_version: Version::Http11,
-            head_scratch: BytesMut::with_capacity(512),
+            head_scratch: BytesMut::with_capacity(H1_SCRATCH_CHUNK_SIZE),
         })
+    }
+
+    /// Returns a cleared [`HeaderList`] back to the underlying request parser for zero-allocation
+    /// steady-state reuse.
+    #[inline]
+    pub fn recycle_headers(&mut self, headers: HeaderList) {
+        self.parser.recycle_headers(headers);
     }
 
     /// Marks the connection to close after any in-flight response finishes.
@@ -2221,8 +2318,15 @@ impl H1ClientConn {
             response_complete: true,
             response_keep_alive: true,
             tainted: false,
-            head_scratch: BytesMut::with_capacity(512),
+            head_scratch: BytesMut::with_capacity(H1_SCRATCH_CHUNK_SIZE),
         })
+    }
+
+    /// Returns a cleared [`HeaderList`] back to the underlying response parser for zero-allocation
+    /// steady-state reuse.
+    #[inline]
+    pub fn recycle_headers(&mut self, headers: HeaderList) {
+        self.parser.recycle_headers(headers);
     }
 
     /// Marks this connection tainted so it can never be returned to an idle pool.

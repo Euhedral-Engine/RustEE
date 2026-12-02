@@ -35,8 +35,8 @@ use self::frame::{
     MAX_MAX_FRAME_SIZE, MAX_STREAM_ID, Setting, SettingId,
 };
 use self::hpack::{
-    DEFAULT_HEADER_TABLE_SIZE, HpackDecoder, HpackEncoder, RawHeader, validate_request_headers,
-    validate_response_headers, validate_trailers,
+    DEFAULT_HEADER_TABLE_SIZE, HpackDecoder, HpackEncoder, RawHeader,
+    validate_request_headers_into, validate_response_headers_into, validate_trailers,
 };
 
 /// Default RFC 9113 initial flow-control window size (65,535 bytes).
@@ -468,7 +468,8 @@ struct H2Stream {
     wire_opened: bool,
     local_end_stream_queued: bool,
     local_end_stream_sent: bool,
-    outbound_headers: VecDeque<QueuedHeaderBlock>,
+    outbound_head: Option<QueuedHeaderBlock>,
+    extra_outbound_headers: VecDeque<QueuedHeaderBlock>,
     outbound_data: PieceChain,
     outbound_trailers: Option<HeaderList>,
     writable_link: ListLink,
@@ -493,18 +494,41 @@ impl H2Stream {
             wire_opened: false,
             local_end_stream_queued: false,
             local_end_stream_sent: false,
-            outbound_headers: VecDeque::new(),
+            outbound_head: None,
+            extra_outbound_headers: VecDeque::new(),
             outbound_data: PieceChain::empty(),
             outbound_trailers: None,
             writable_link: ListLink::new(),
         }
     }
 
+    #[inline]
+    fn has_outbound_headers(&self) -> bool {
+        self.outbound_head.is_some() || !self.extra_outbound_headers.is_empty()
+    }
+
+    #[inline]
+    fn push_outbound_header(&mut self, block: QueuedHeaderBlock) {
+        if self.outbound_head.is_none() && self.extra_outbound_headers.is_empty() {
+            self.outbound_head = Some(block);
+        } else {
+            self.extra_outbound_headers.push_back(block);
+        }
+    }
+
+    #[inline]
+    fn pop_outbound_header(&mut self) -> Option<QueuedHeaderBlock> {
+        if let Some(first) = self.outbound_head.take() {
+            return Some(first);
+        }
+        self.extra_outbound_headers.pop_front()
+    }
+
     /// Returns `true` when this stream has non-flow-controlled frames queued (`HEADERS`,
     /// `trailers` after empty data, or an empty `DATA(END_STREAM)`).
     #[inline]
     fn has_non_windowed_work(&self) -> bool {
-        if !self.outbound_headers.is_empty() {
+        if self.has_outbound_headers() {
             return true;
         }
         if self.outbound_data.is_empty() {
@@ -614,6 +638,7 @@ pub struct H2Conn {
     hpack_dec: HpackDecoder,
     hpack_enc: HpackEncoder,
     raw_headers_scratch: Vec<RawHeader>,
+    recycled_headers: Option<HeaderList>,
     pending_headers: Option<PendingHeaderBlock>,
 
     // Zero-allocation stream multiplexing structures.
@@ -750,6 +775,7 @@ impl H2Conn {
             ),
             hpack_enc: HpackEncoder::new(DEFAULT_HEADER_TABLE_SIZE, config.max_hpack_table_bytes),
             raw_headers_scratch: Vec::with_capacity(32),
+            recycled_headers: None,
             pending_headers: None,
             streams: Slab::with_capacity(cap),
             stream_map,
@@ -778,6 +804,16 @@ impl H2Conn {
     #[inline]
     pub const fn role(&self) -> H2Role {
         self.role
+    }
+
+    /// Returns a cleared [`HeaderList`] back to this connection so the next decoded request or
+    /// response head can reuse its backing `Vec` capacity with zero allocation.
+    #[inline]
+    pub fn recycle_headers(&mut self, mut headers: HeaderList) {
+        headers.clear();
+        if headers.capacity() > 0 {
+            self.recycled_headers = Some(headers);
+        }
     }
 
     /// Returns the validated [`H2Config`].
@@ -1073,12 +1109,10 @@ impl H2Conn {
         );
         stream.local_head_sent = true;
         stream.local_end_stream_queued = end_stream;
-        stream
-            .outbound_headers
-            .push_back(QueuedHeaderBlock::Request {
-                head: head.clone(),
-                end_stream,
-            });
+        stream.push_outbound_header(QueuedHeaderBlock::Request {
+            head: head.clone(),
+            end_stream,
+        });
 
         let slot = self.streams.insert(stream);
         self.stream_map
@@ -1120,12 +1154,10 @@ impl H2Conn {
             .streams
             .get_mut(slot)
             .expect("validated slot must exist");
-        stream
-            .outbound_headers
-            .push_back(QueuedHeaderBlock::Response {
-                head: head.clone(),
-                end_stream: false,
-            });
+        stream.push_outbound_header(QueuedHeaderBlock::Response {
+            head: head.clone(),
+            end_stream: false,
+        });
         self.link_writable(slot);
         Ok(())
     }
@@ -1166,12 +1198,10 @@ impl H2Conn {
             .expect("validated slot must exist");
         stream.local_head_sent = true;
         stream.local_end_stream_queued = effective_end_stream;
-        stream
-            .outbound_headers
-            .push_back(QueuedHeaderBlock::Response {
-                head: head.clone(),
-                end_stream: effective_end_stream,
-            });
+        stream.push_outbound_header(QueuedHeaderBlock::Response {
+            head: head.clone(),
+            end_stream: effective_end_stream,
+        });
         self.link_writable(slot);
         Ok(())
     }
@@ -1398,7 +1428,7 @@ impl H2Conn {
                     .expect("writable list slot must exist");
                 (
                     s.stream_id,
-                    !s.outbound_headers.is_empty(),
+                    s.has_outbound_headers(),
                     !s.outbound_data.is_empty(),
                     s.send_window,
                     s.outbound_trailers.is_some(),
@@ -1411,8 +1441,7 @@ impl H2Conn {
                     .streams
                     .get_mut(slot)
                     .expect("slot exists")
-                    .outbound_headers
-                    .pop_front()
+                    .pop_outbound_header()
                     .expect("checked non-empty");
                 // Encode HPACK strictly at wire-emission time so dynamic table order matches
                 // exact wire frame order across multiplexed streams and cancellations.
@@ -1891,13 +1920,16 @@ impl H2Conn {
 
             // Client receiving response headers (interim 1xx or final 2xx..5xx).
             if self.role == H2Role::Client {
-                let validated = match validate_response_headers(&self.raw_headers_scratch) {
-                    Ok(v) => v,
-                    Err(_) => {
-                        self.reset_active_stream(stream_id, H2ErrorCode::ProtocolError, events);
-                        return Ok(());
-                    }
-                };
+                let target_headers = self.recycled_headers.take().unwrap_or_default();
+                let validated =
+                    match validate_response_headers_into(&self.raw_headers_scratch, target_headers)
+                    {
+                        Ok(v) => v,
+                        Err(_) => {
+                            self.reset_active_stream(stream_id, H2ErrorCode::ProtocolError, events);
+                            return Ok(());
+                        }
+                    };
 
                 if (100..200).contains(&validated.head.status) {
                     if end_stream {
@@ -2021,22 +2053,24 @@ impl H2Conn {
             return Ok(());
         }
 
-        let validated = match validate_request_headers(&self.raw_headers_scratch) {
-            Ok(v) => v,
-            Err(_) => {
-                let _ = self.encoder.encode_rst_stream(
-                    stream_id,
-                    H2ErrorCode::ProtocolError as u32,
-                    &mut self.control_out,
-                );
-                events.push(H2Event::StreamReset {
-                    stream_id,
-                    error: ProtocolError::ProtocolViolation,
-                    raw_code: H2ErrorCode::ProtocolError as u32,
-                });
-                return Ok(());
-            }
-        };
+        let target_headers = self.recycled_headers.take().unwrap_or_default();
+        let validated =
+            match validate_request_headers_into(&self.raw_headers_scratch, target_headers) {
+                Ok(v) => v,
+                Err(_) => {
+                    let _ = self.encoder.encode_rst_stream(
+                        stream_id,
+                        H2ErrorCode::ProtocolError as u32,
+                        &mut self.control_out,
+                    );
+                    events.push(H2Event::StreamReset {
+                        stream_id,
+                        error: ProtocolError::ProtocolViolation,
+                        raw_code: H2ErrorCode::ProtocolError as u32,
+                    });
+                    return Ok(());
+                }
+            };
 
         if end_stream && validated.content_length.is_some_and(|cl| cl != 0) {
             let _ = self.encoder.encode_rst_stream(

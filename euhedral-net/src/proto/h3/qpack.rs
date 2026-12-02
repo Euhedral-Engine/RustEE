@@ -21,7 +21,7 @@ use crate::message::{
     Authority, HeaderField, HeaderList, HeaderName, HeaderValue, KnownHeader, Method, RequestHead,
     ResponseHead, Scheme, Version, is_tchar, is_valid_header_value_byte,
 };
-use crate::piece::Piece;
+use crate::piece::{BufferPool, Piece};
 use crate::proto::h1::is_forbidden_trailer_header;
 use crate::proto::huffman::{
     HuffmanError, PrefixIntError, decode_prefix_int, encode_prefix_int, huffman_decode,
@@ -589,6 +589,28 @@ impl QpackDynamicTable {
     }
 }
 
+const QPACK_SCRATCH_CHUNK_SIZE: usize = 4096;
+
+#[inline]
+fn carve_bytes(scratch: &mut BytesMut, bytes: &[u8]) -> Piece {
+    if bytes.is_empty() {
+        return Piece::default();
+    }
+    let needed = bytes.len();
+    if scratch.is_empty() && scratch.capacity() < QPACK_SCRATCH_CHUNK_SIZE {
+        let _ = scratch.try_reclaim(QPACK_SCRATCH_CHUNK_SIZE);
+    }
+    if scratch.capacity() < needed {
+        let _ = scratch.try_reclaim(needed);
+        if scratch.capacity() < needed {
+            let target = needed.max(QPACK_SCRATCH_CHUNK_SIZE);
+            *scratch = BytesMut::with_capacity(target);
+        }
+    }
+    scratch.put_slice(bytes);
+    BufferPool::carve_piece(scratch, needed)
+}
+
 /// Stateful RFC 9204 QPACK decoder supporting both static-only (`capacity = 0`) and bounded dynamic
 /// table modes.
 #[derive(Debug)]
@@ -598,6 +620,7 @@ pub struct QpackDecoder {
     known_received_count: u64,
     encoder_stream_buf: Vec<u8>,
     huff_scratch: Vec<u8>,
+    string_scratch: BytesMut,
 }
 
 impl QpackDecoder {
@@ -609,6 +632,7 @@ impl QpackDecoder {
             known_received_count: 0,
             encoder_stream_buf: Vec::new(),
             huff_scratch: Vec::new(),
+            string_scratch: BytesMut::with_capacity(QPACK_SCRATCH_CHUNK_SIZE),
         }
     }
 
@@ -715,6 +739,7 @@ impl QpackDecoder {
                     0x80,
                     max_val_len,
                     &mut self.huff_scratch,
+                    &mut self.string_scratch,
                 ) {
                     Ok(Some(v)) => v,
                     Ok(None) => break,
@@ -739,6 +764,7 @@ impl QpackDecoder {
                     0x20,
                     max_entry_payload,
                     &mut self.huff_scratch,
+                    &mut self.string_scratch,
                 ) {
                     Ok(Some(v)) => v,
                     Ok(None) => break,
@@ -754,6 +780,7 @@ impl QpackDecoder {
                     0x80,
                     max_val_len,
                     &mut self.huff_scratch,
+                    &mut self.string_scratch,
                 ) {
                     Ok(Some(v)) => v,
                     Ok(None) => break,
@@ -918,6 +945,7 @@ impl QpackDecoder {
                     0x80,
                     self.config.max_field_section_size,
                     &mut self.huff_scratch,
+                    &mut self.string_scratch,
                 )?
                 .ok_or(QpackError::DecompressionFailed)?;
                 (name, value, never_indexed)
@@ -931,6 +959,7 @@ impl QpackDecoder {
                     0x08,
                     self.config.max_field_section_size,
                     &mut self.huff_scratch,
+                    &mut self.string_scratch,
                 )?
                 .ok_or(QpackError::DecompressionFailed)?;
                 let value = decode_qpack_string(
@@ -940,6 +969,7 @@ impl QpackDecoder {
                     0x80,
                     self.config.max_field_section_size,
                     &mut self.huff_scratch,
+                    &mut self.string_scratch,
                 )?
                 .ok_or(QpackError::DecompressionFailed)?;
                 (name, value, never_indexed)
@@ -984,6 +1014,7 @@ impl QpackDecoder {
                     0x80,
                     self.config.max_field_section_size,
                     &mut self.huff_scratch,
+                    &mut self.string_scratch,
                 )?
                 .ok_or(QpackError::DecompressionFailed)?;
                 (name, value, never_indexed)
@@ -1051,6 +1082,7 @@ impl QpackDecoder {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_qpack_string(
     block: &[u8],
     pos: &mut usize,
@@ -1058,6 +1090,7 @@ fn decode_qpack_string(
     huff_bit_mask: u8,
     max_len: usize,
     huff_scratch: &mut Vec<u8>,
+    string_scratch: &mut BytesMut,
 ) -> Result<Option<Piece>, QpackError> {
     let Some(&first) = block.get(*pos) else {
         return Ok(None);
@@ -1094,14 +1127,14 @@ fn decode_qpack_string(
         if slice.len() > max_len {
             return Err(QpackError::FieldSectionTooLarge);
         }
-        return Ok(Some(Piece::from(slice.to_vec())));
+        return Ok(Some(carve_bytes(string_scratch, slice)));
     }
     huff_scratch.clear();
     huffman_decode(slice, huff_scratch, max_len).map_err(|e| match e {
         HuffmanError::InvalidEncoding => QpackError::DecompressionFailed,
         HuffmanError::OutputTooLarge => QpackError::FieldSectionTooLarge,
     })?;
-    Ok(Some(Piece::from(huff_scratch.clone())))
+    Ok(Some(carve_bytes(string_scratch, huff_scratch)))
 }
 
 #[derive(Clone, Debug)]
@@ -1126,6 +1159,8 @@ pub struct QpackEncoder {
     stream_refs: HashMap<u64, VecDeque<StreamSectionRefs>>,
     decoder_stream_buf: Vec<u8>,
     scratch: Vec<u8>,
+    lines_scratch: Vec<u8>,
+    out_scratch: BytesMut,
     use_huffman: bool,
 }
 
@@ -1141,6 +1176,8 @@ impl QpackEncoder {
             stream_refs: HashMap::new(),
             decoder_stream_buf: Vec::new(),
             scratch: Vec::with_capacity(512),
+            lines_scratch: Vec::with_capacity(256),
+            out_scratch: BytesMut::with_capacity(QPACK_SCRATCH_CHUNK_SIZE),
             use_huffman: true,
         }
     }
@@ -1303,7 +1340,39 @@ impl QpackEncoder {
         head: &RequestHead,
         encoder_stream_out: &mut Vec<u8>,
     ) -> Piece {
-        let mut fields: Vec<(&[u8], &[u8], bool)> = Vec::with_capacity(head.headers.len() + 4);
+        const INLINE_CAP: usize = 32;
+        let max_fields = head.headers.len() + 4;
+        if max_fields <= INLINE_CAP {
+            let mut stack: [(&[u8], &[u8], bool); INLINE_CAP] = [(b"", b"", false); INLINE_CAP];
+            let mut len = 0usize;
+            stack[len] = (b":method", head.method.as_str().as_bytes(), false);
+            len += 1;
+            if head.method.as_str() != "CONNECT" {
+                let scheme = head.scheme.unwrap_or(Scheme::Https).as_str().as_bytes();
+                stack[len] = (b":scheme", scheme, false);
+                len += 1;
+                let path = if head.target.is_empty() {
+                    b"/".as_slice()
+                } else {
+                    head.target.as_slice()
+                };
+                stack[len] = (b":path", path, false);
+                len += 1;
+            }
+            if let Some(auth) = &head.authority {
+                stack[len] = (b":authority", auth.as_str().as_bytes(), false);
+                len += 1;
+            }
+            for field in head.headers.iter() {
+                let sensitive = field.value.is_sensitive()
+                    || matches!(field.name, HeaderName::Known(k) if k.is_sensitive_by_default());
+                stack[len] = (field.name.as_bytes(), field.value.as_bytes(), sensitive);
+                len += 1;
+            }
+            return self.encode_raw_impl(stream_id, &stack[..len], encoder_stream_out);
+        }
+
+        let mut fields: Vec<(&[u8], &[u8], bool)> = Vec::with_capacity(max_fields);
         fields.push((b":method", head.method.as_str().as_bytes(), false));
         if head.method.as_str() != "CONNECT" {
             let scheme = head.scheme.unwrap_or(Scheme::Https).as_str().as_bytes();
@@ -1323,7 +1392,7 @@ impl QpackEncoder {
                 || matches!(field.name, HeaderName::Known(k) if k.is_sensitive_by_default());
             fields.push((field.name.as_bytes(), field.value.as_bytes(), sensitive));
         }
-        self.encode_raw(stream_id, fields, encoder_stream_out)
+        self.encode_raw_impl(stream_id, &fields, encoder_stream_out)
     }
 
     /// Encodes a [`ResponseHead`] for `stream_id` into a QPACK field section [`Piece`].
@@ -1333,19 +1402,33 @@ impl QpackEncoder {
         head: &ResponseHead,
         encoder_stream_out: &mut Vec<u8>,
     ) -> Piece {
+        const INLINE_CAP: usize = 32;
         let status_buf = [
             b'0' + ((head.status / 100) % 10) as u8,
             b'0' + ((head.status / 10) % 10) as u8,
             b'0' + (head.status % 10) as u8,
         ];
-        let mut fields: Vec<(&[u8], &[u8], bool)> = Vec::with_capacity(head.headers.len() + 1);
+        let max_fields = head.headers.len() + 1;
+        if max_fields <= INLINE_CAP {
+            let mut stack: [(&[u8], &[u8], bool); INLINE_CAP] = [(b"", b"", false); INLINE_CAP];
+            stack[0] = (b":status", &status_buf, false);
+            let mut len = 1usize;
+            for field in head.headers.iter() {
+                let sensitive = field.value.is_sensitive()
+                    || matches!(field.name, HeaderName::Known(k) if k.is_sensitive_by_default());
+                stack[len] = (field.name.as_bytes(), field.value.as_bytes(), sensitive);
+                len += 1;
+            }
+            return self.encode_raw_impl(stream_id, &stack[..len], encoder_stream_out);
+        }
+        let mut fields: Vec<(&[u8], &[u8], bool)> = Vec::with_capacity(max_fields);
         fields.push((b":status", &status_buf, false));
         for field in head.headers.iter() {
             let sensitive = field.value.is_sensitive()
                 || matches!(field.name, HeaderName::Known(k) if k.is_sensitive_by_default());
             fields.push((field.name.as_bytes(), field.value.as_bytes(), sensitive));
         }
-        self.encode_raw(stream_id, fields, encoder_stream_out)
+        self.encode_raw_impl(stream_id, &fields, encoder_stream_out)
     }
 
     /// Encodes trailer [`HeaderList`] fields (no pseudo-headers) for `stream_id` into a QPACK field
@@ -1356,13 +1439,25 @@ impl QpackEncoder {
         trailers: &HeaderList,
         encoder_stream_out: &mut Vec<u8>,
     ) -> Piece {
+        const INLINE_CAP: usize = 32;
+        if trailers.len() <= INLINE_CAP {
+            let mut stack: [(&[u8], &[u8], bool); INLINE_CAP] = [(b"", b"", false); INLINE_CAP];
+            let mut len = 0usize;
+            for field in trailers.iter() {
+                let sensitive = field.value.is_sensitive()
+                    || matches!(field.name, HeaderName::Known(k) if k.is_sensitive_by_default());
+                stack[len] = (field.name.as_bytes(), field.value.as_bytes(), sensitive);
+                len += 1;
+            }
+            return self.encode_raw_impl(stream_id, &stack[..len], encoder_stream_out);
+        }
         let mut fields: Vec<(&[u8], &[u8], bool)> = Vec::with_capacity(trailers.len());
         for field in trailers.iter() {
             let sensitive = field.value.is_sensitive()
                 || matches!(field.name, HeaderName::Known(k) if k.is_sensitive_by_default());
             fields.push((field.name.as_bytes(), field.value.as_bytes(), sensitive));
         }
-        self.encode_raw(stream_id, fields, encoder_stream_out)
+        self.encode_raw_impl(stream_id, &fields, encoder_stream_out)
     }
 
     /// Encodes an arbitrary sequence of `(name, value, sensitive)` pairs for `stream_id` into a
@@ -1455,7 +1550,8 @@ impl QpackEncoder {
         };
         let mut required_insert_count: u64 = 0;
         let mut referenced_entries: Vec<u64> = Vec::new();
-        let mut lines = Vec::with_capacity(256);
+        let mut lines = std::mem::take(&mut self.lines_scratch);
+        lines.clear();
 
         for &(name, value, caller_sensitive) in items {
             let sensitive = caller_sensitive || is_sensitive_header_name(name);
@@ -1528,10 +1624,9 @@ impl QpackEncoder {
             encode_prefix_int(0x00, 7, delta_base, &mut self.scratch);
         }
         self.scratch.extend_from_slice(&lines);
+        self.lines_scratch = lines;
 
-        let mut out = BytesMut::with_capacity(self.scratch.len());
-        out.put_slice(&self.scratch);
-        Piece::from_bytes(out.freeze())
+        carve_bytes(&mut self.out_scratch, &self.scratch)
     }
 
     fn encode_string_with_mask(

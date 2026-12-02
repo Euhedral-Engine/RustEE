@@ -10,8 +10,9 @@ Its operations are reads, writes, sends, receives, accepts and connects.
 **Where it sits.** It depends on [`euhedral-core`](../euhedral-core),
 [`euhedral-data-structures`](../euhedral-data-structures) (`MpscQueue`),
 [`euhedral-hashing`](../euhedral-hashing) and, for the engines, on
-`io-uring` and `libc` (Linux and Android) or `windows-sys` (Windows). Nothing in the workspace depends
-on it; applications do. It does not re-export `euhedral-core`: import `Frame`, `LatticeSource` and the rest
+`io-uring` and `libc` (Linux and Android) or `windows-sys` (Windows). `euhedral-net` builds on it
+for TCP, UDP, and kTLS transport, and `euhedral-memory` integrates with `IoMemory` under its optional `io`
+feature. It does not re-export `euhedral-core`: import `Frame`, `LatticeSource` and the rest
 from there. Like the rest of the control plane it owns no thread and nothing in it waits.
 
 ## Contents
@@ -367,5 +368,6 @@ the Windows calls, in `src/win/sim.rs`). Its real calls (`src/win/real.rs`) comp
 Windows; on its `windows-2025` runner `src/win/live.rs` exercises files, loopback sockets, open, rename,
 sync, truncate and unlink, each twice: with IoRing and forced onto the completion port.
 
-The tests are unit tests in each module (they drive the source by hand) and `tests/io_owned.rs`.
+The tests are unit tests in each module (they drive the source by hand) and integration suites in
+`tests/io_owned.rs`, `tests/http_extensions.rs`, `tests/frame_io_alloc.rs`, and `tests/uring_poll_alloc.rs`.
 `AsyncIo`'s tests use a scratch directory beside the test binary, under `target/`.

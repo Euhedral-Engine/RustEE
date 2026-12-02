@@ -303,11 +303,11 @@
   ]
  },
  {
-  "name": "net: dns and client engines",
+  "name": "net: frames, dns, and client engines",
   "crate": "euhedral-net",
   "seeds": 1,
   "commands": [
-   "cargo miri test -p euhedral-net --lib -- dns::tests:: client_engines::pool::tests:: client_engines::redirect::tests:: client_engines::retry::tests:: client_engines::range::tests::"
+   "cargo miri test -p euhedral-net --lib -- frame::tests:: write::tests:: dns::tests:: client::tests:: client::pool::tests:: client::redirect::tests:: client::retry::tests:: client::range::tests::"
   ]
  }
 ]
