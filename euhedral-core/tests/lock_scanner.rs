@@ -624,3 +624,367 @@ fn the_audit_names_findings_by_row() {
     assert!(!is_a_finding(audit, "C"));
     assert!(!is_a_finding(audit, ""));
 }
+
+// The frame lifecycle ban. Only `euhedral-core` calls `execute`, `do_finally`, `do_finally_with_error` or `recycle` on
+// `Frame`, `FrameBox` or `TypedFrame`. Clippy reads only the first `clippy.toml` found walking up from a crate and does
+// not merge, so every file a crate resolves to must carry the ban, and `euhedral-core`'s own file must carry the lock
+// rules the root has.
+
+const CORE: &str = "euhedral-core";
+const LIFECYCLE_TYPES: [&str; 3] = ["Frame", "FrameBox", "TypedFrame"];
+const LIFECYCLE_METHODS: [&str; 4] = ["execute", "do_finally", "do_finally_with_error", "recycle"];
+
+/// The twelve disallowed method paths of the frame lifecycle.
+fn lifecycle_paths() -> Vec<String> {
+    LIFECYCLE_TYPES
+        .iter()
+        .flat_map(|kind| {
+            LIFECYCLE_METHODS
+                .iter()
+                .map(move |method| format!("euhedral_core::frames::{kind}::{method}"))
+        })
+        .collect()
+}
+
+/// The entries of a `clippy.toml` as `section:path` (`methods:std::thread::park`, `types:std::sync::Mutex`), comments
+/// dropped.
+fn clippy_entries(toml: &str) -> BTreeSet<String> {
+    let mut section = "";
+    let mut entries = BTreeSet::new();
+    for line in toml.lines().map(strip_comment) {
+        let line = line.trim_start();
+        if line.starts_with("disallowed-methods") {
+            section = "methods";
+        } else if line.starts_with("disallowed-types") {
+            section = "types";
+        } else if let Some(after) = line.split_once("path = \"")
+            && let Some((path, _)) = after.1.split_once('"')
+        {
+            entries.insert(format!("{section}:{path}"));
+        }
+    }
+    entries
+}
+
+/// What is wrong with the clippy files of the workspace: `members` pairs each member with the text of its own
+/// `clippy.toml`, if it has one.
+fn clippy_problems(root: &str, members: &[(String, Option<String>)]) -> Vec<String> {
+    let mut found = Vec::new();
+    let ban: BTreeSet<String> = lifecycle_paths()
+        .into_iter()
+        .map(|path| format!("methods:{path}"))
+        .collect();
+    let root_entries = clippy_entries(root);
+    let carries_ban = |name: &str, entries: &BTreeSet<String>, found: &mut Vec<String>| {
+        for path in ban.difference(entries) {
+            let path = path.trim_start_matches("methods:");
+            found.push(format!(
+                "{name}/clippy.toml lacks the lifecycle ban `{path}`"
+            ));
+        }
+    };
+    carries_ban("<root>", &root_entries, &mut found);
+    for (member, own) in members {
+        match (member == CORE, own) {
+            (true, None) => found.push(format!(
+                "{CORE} has no clippy.toml: it would resolve to the root file and its own lattice would meet the ban"
+            )),
+            (true, Some(text)) => {
+                let entries = clippy_entries(text);
+                for path in entries.intersection(&ban) {
+                    found.push(format!("{CORE}/clippy.toml carries the lifecycle ban `{path}`"));
+                }
+                for path in root_entries.difference(&ban).filter(|p| !entries.contains(*p)) {
+                    found.push(format!("{CORE}/clippy.toml lacks the root entry `{path}`"));
+                }
+            }
+            // A member without a file resolves to the root, which was checked above.
+            (false, None) => {}
+            (false, Some(text)) => carries_ban(member, &clippy_entries(text), &mut found),
+        }
+    }
+    found
+}
+
+/// Every `.rs` file under `dir`, test directories included.
+fn collect_all(dir: &Path, found: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_all(&path, found);
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            found.push(path);
+        }
+    }
+}
+
+/// The code of `text` without `//` comments.
+fn without_comments(text: &str) -> String {
+    text.lines()
+        .map(|line| line.split("//").next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The text an attribute that ends at `from` covers: the rest of the file for an inner attribute, else the next item (up
+/// to the `;` or through the matching `}`).
+fn attribute_scope(text: &str, from: usize, inner: bool) -> &str {
+    if inner {
+        return &text[from..];
+    }
+    let mut depth = 0_usize;
+    let mut braces = 0_usize;
+    for (at, character) in text[from..].char_indices() {
+        match character {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            '{' if depth == 0 => braces += 1,
+            '}' if depth == 0 && braces > 0 => {
+                braces -= 1;
+                if braces == 0 {
+                    return &text[from..from + at + 1];
+                }
+            }
+            ';' if depth == 0 && braces == 0 => return &text[from..from + at + 1],
+            _ => {}
+        }
+    }
+    &text[from..]
+}
+
+/// The lifecycle method `code` calls (`.name(` or `::name(`), if any.
+fn calls_lifecycle(code: &str) -> Option<&'static str> {
+    LIFECYCLE_METHODS.iter().copied().find(|method| {
+        [".", "::"].iter().any(|prefix| {
+            code.contains(&format!("{prefix}{method}("))
+                || code.contains(&format!("{prefix}{method}::<"))
+        })
+    })
+}
+
+/// Where a source allows `clippy::disallowed_methods`, beyond the items it declares itself.
+#[derive(Default)]
+struct AllowReach {
+    /// Problems in the source's own text: an allow whose scope calls a lifecycle method.
+    problems: Vec<String>,
+    /// The source has an inner allow: it covers every file of the module (the crate, for a crate root).
+    inner: bool,
+    /// Out-of-line modules (`mod name;`) an allow covers.
+    modules: Vec<String>,
+}
+
+/// The `allow` or `expect` of `clippy::disallowed_methods` in a non-core source, and what each covers.
+fn allow_reach(path: &str, text: &str) -> AllowReach {
+    let mut reach = AllowReach::default();
+    let text = without_comments(text);
+    for keyword in ["allow(", "expect("] {
+        let mut from = 0;
+        while let Some(at) = text[from..].find(keyword) {
+            let start = from + at;
+            from = start + keyword.len();
+            let body = balanced(&text, start + keyword.len() - 1);
+            if !body.contains("clippy::disallowed_methods") {
+                continue;
+            }
+            // An inner attribute (also inside a `cfg_attr`) covers the rest of the file.
+            let before = &text[..start];
+            let inner = before.rfind("#![") > before.rfind("#[");
+            let after = text[start..]
+                .find(']')
+                .map_or(start, |close| start + close + 1);
+            let scope = attribute_scope(&text, after, inner);
+            reach.inner |= inner;
+            if let Some(method) = calls_lifecycle(scope) {
+                let line = before.matches('\n').count() + 1;
+                reach.problems.push(format!(
+                    "{path}:{line}: `{keyword}clippy::disallowed_methods)` covers a call of `{method}`: drive the frame with a lattice or DefaultExecutor"
+                ));
+            }
+            if let Some(declaration) = scope.trim().strip_suffix(';')
+                && let Some((_, name)) = declaration.rsplit_once("mod ")
+            {
+                reach.modules.push(name.trim().to_owned());
+            }
+        }
+    }
+    reach
+}
+
+/// The files an out-of-line module `name` declared in `file` is made of: its own file and everything below it.
+fn module_files(file: &Path, name: &str) -> Vec<PathBuf> {
+    let dir = file.parent().expect("a file has a directory");
+    let own = file.file_stem().map(PathBuf::from).unwrap_or_default();
+    let mut found = Vec::new();
+    for base in [dir.to_owned(), dir.join(own)] {
+        for candidate in [
+            base.join(format!("{name}.rs")),
+            base.join(name).join("mod.rs"),
+        ] {
+            if candidate.is_file() {
+                found.push(candidate);
+            }
+        }
+        collect_all(&base.join(name), &mut found);
+    }
+    found
+}
+
+#[test]
+fn the_frame_lifecycle_ban_is_in_every_clippy_file_but_cores() {
+    let manifest =
+        fs::read_to_string(workspace().join("Cargo.toml")).expect("the workspace manifest");
+    let root = fs::read_to_string(workspace().join("clippy.toml")).expect("the root clippy.toml");
+    let members: Vec<(String, Option<String>)> = parse_members(&manifest)
+        .expect("a plain member list")
+        .into_iter()
+        .map(|member| {
+            let own = fs::read_to_string(workspace().join(&member).join("clippy.toml")).ok();
+            (member, own)
+        })
+        .collect();
+    assert!(
+        members.iter().any(|(member, _)| member == CORE),
+        "the workspace has no `{CORE}` member"
+    );
+    let found = clippy_problems(&root, &members);
+    assert!(found.is_empty(), "{}", found.join("\n"));
+}
+
+#[test]
+fn no_other_clippy_configuration_can_shadow_the_files() {
+    let manifest =
+        fs::read_to_string(workspace().join("Cargo.toml")).expect("the workspace manifest");
+    let mut found = Vec::new();
+    for member in parse_members(&manifest).expect("a plain member list") {
+        let dir = workspace().join(&member);
+        if dir.join(".clippy.toml").exists() {
+            found.push(format!("{member}/.clippy.toml shadows clippy.toml"));
+        }
+        let cargo = fs::read_to_string(dir.join("Cargo.toml")).expect("a member manifest");
+        if cargo.contains("disallowed_methods") {
+            found.push(format!(
+                "{member}/Cargo.toml sets the disallowed_methods lint level"
+            ));
+        }
+    }
+    if workspace().join(".clippy.toml").exists() {
+        found.push("the root .clippy.toml shadows clippy.toml".to_owned());
+    }
+    let root = fs::read_to_string(workspace().join("Cargo.toml")).expect("the workspace manifest");
+    if root.contains("disallowed_methods") {
+        found.push("the root Cargo.toml sets the disallowed_methods lint level".to_owned());
+    }
+    assert!(found.is_empty(), "{}", found.join("\n"));
+}
+
+#[test]
+fn no_source_outside_core_allows_a_lifecycle_call() {
+    let manifest =
+        fs::read_to_string(workspace().join("Cargo.toml")).expect("the workspace manifest");
+    let mut found = Vec::new();
+    for member in parse_members(&manifest).expect("a plain member list") {
+        let cargo = fs::read_to_string(workspace().join(&member).join("Cargo.toml"))
+            .expect("a member manifest");
+        // A crate below core cannot name a frame, so its `execute` and `recycle` are its own.
+        if member == CORE || !cargo.contains(CORE) {
+            continue;
+        }
+        let root = workspace().join(&member);
+        let mut files = Vec::new();
+        for dir in ["src", "tests", "examples", "benches"] {
+            collect_all(&root.join(dir), &mut files);
+        }
+        let relative = |file: &Path| {
+            let inside = file.strip_prefix(&root).expect("under the member");
+            format!("{member}/{}", inside.to_string_lossy().replace('\\', "/"))
+        };
+        for file in &files {
+            let text = fs::read_to_string(file).expect("a readable source file");
+            let path = relative(file);
+            let reach = allow_reach(&path, &text);
+            found.extend(reach.problems);
+            // What an allow reaches beyond the file's own text: the modules it covers, and for a crate root the crate.
+            let mut covered: Vec<PathBuf> = reach
+                .modules
+                .iter()
+                .flat_map(|name| module_files(file, name))
+                .collect();
+            let is_crate_root = file.parent() == Some(root.join("src").as_path())
+                && matches!(
+                    file.file_name().and_then(|name| name.to_str()),
+                    Some("lib.rs" | "main.rs")
+                );
+            if reach.inner && is_crate_root {
+                collect_all(&root.join("src"), &mut covered);
+            }
+            for other in covered.into_iter().filter(|other| other != file) {
+                let text = fs::read_to_string(&other).expect("a readable source file");
+                if let Some(method) = calls_lifecycle(&without_comments(&text)) {
+                    found.push(format!(
+                        "{}: a call of `{method}` is covered by an allow of clippy::disallowed_methods in {path}",
+                        relative(&other)
+                    ));
+                }
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    assert!(found.is_empty(), "{}", found.join("\n"));
+}
+
+#[test]
+fn the_clippy_check_finds_a_dropped_path_a_ruined_core_file_and_a_covering_allow() {
+    let ban: String = lifecycle_paths()
+        .iter()
+        .map(|path| format!("    {{ path = \"{path}\", reason = \"r\" }},\n"))
+        .collect();
+    let locks = "    { path = \"std::thread::park\", reason = \"p\" },\n";
+    let root = format!("disallowed-methods = [\n{ban}{locks}]\n");
+    let core = format!("disallowed-methods = [\n{locks}]\n");
+    let member = |name: &str, text: Option<&str>| (name.to_owned(), text.map(str::to_owned));
+    let good = [
+        member(CORE, Some(&core)),
+        member("a", Some(&root)),
+        member("b", None),
+    ];
+    assert!(clippy_problems(&root, &good).is_empty());
+
+    let one_short = root.replacen("euhedral_core::frames::FrameBox::recycle", "x::y", 1);
+    let found = clippy_problems(&root, &[member("a", Some(&one_short))]);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("FrameBox::recycle"), "{found:?}");
+    assert_eq!(clippy_problems(&one_short, &[]).len(), 1);
+
+    let banned_core = [member(CORE, Some(&root))];
+    assert_eq!(clippy_problems(&root, &banned_core).len(), 12);
+    let thin_core = [member(CORE, Some("disallowed-methods = [\n]\n"))];
+    assert_eq!(clippy_problems(&root, &thin_core).len(), 1);
+    assert_eq!(clippy_problems(&root, &[member(CORE, None)]).len(), 1);
+
+    let allow = "#[allow(clippy::disallowed_methods, reason = \"x\")]\nfn run(f: &mut F) {\n    f.execute();\n}\n";
+    assert_eq!(allow_reach("a.rs", allow).problems.len(), 1);
+    let file_level = "#![allow(clippy::disallowed_methods)]\nfn run() { Self::recycle(f); }\n";
+    assert_eq!(allow_reach("a.rs", file_level).problems.len(), 1);
+    let test_level = "#![cfg_attr(\n    test,\n    allow(clippy::disallowed_methods)\n)]\nmod a;\nfn run() { f.execute(); }\n";
+    assert_eq!(allow_reach("a.rs", test_level).problems.len(), 1);
+    let crate_wide = allow_reach(
+        "lib.rs",
+        "#![cfg_attr(test, allow(clippy::disallowed_methods))]\nmod a;\n",
+    );
+    assert!(crate_wide.inner && crate_wide.problems.is_empty());
+    let module = allow_reach(
+        "lib.rs",
+        "#[allow(clippy::disallowed_methods, reason = \"x\")]\nmod tests;\nmod b;\n",
+    );
+    assert_eq!(module.modules, ["tests"]);
+    assert!(!module.inner);
+    let elsewhere = "#[allow(clippy::disallowed_methods, reason = \"x\")]\nfn a() { park(); }\nfn b(f: F) { f.do_finally(); }\n";
+    assert!(allow_reach("a.rs", elsewhere).problems.is_empty());
+    let mut commented = String::from("#[allow(clippy::disallowed_methods)]\nfn a() {}\n");
+    commented.push_str("// f.execute();\n");
+    assert!(allow_reach("a.rs", &commented).problems.is_empty());
+}

@@ -14,6 +14,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
+use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason};
 use euhedral_core::generics::{
     DownstreamSlot, KeyPacing, KeySlot, LatticeReceiver, LatticeSource, SourceCell, SourceGuard,
 };
@@ -63,7 +64,7 @@ impl TimerHandle {
     ///
     /// Returns `true` if this call won the cancellation: on the next poll or reap, the timer is
     /// removed from the timer heap in `O(log T)` without waiting for its deadline, its frame is
-    /// finalized through `do_finally` without running `execute`, and `pending` is decremented.
+    /// dropped plainly (no lifecycle method runs: the caller asked for the end), and `pending` is decremented.
     ///
     /// Returns `false` with no side effects if the timer was already canceled, already fired, or
     /// its [`Completions`] source has already completed or been dropped.
@@ -208,7 +209,7 @@ pub trait Pending: Send {
 /// of the source (a poll, which a registration or a bell causes): it does not wake the source, and an entry that no
 /// poll visits (one behind a head in a chain) ends when it becomes the head. A [`Pending`] has no frame to cancel.
 /// A cancelled entry is not queried: its `do_finally` may run before its marker is reached, its retirement arrived or
-/// its `Ready` got ready (the `Ready` is dropped, before the frame's `do_finally` runs). A consumer whose frame stands
+/// its `Ready` got ready. A consumer whose frame stands
 /// for work that may still use what it holds keeps that hold itself, past the cancellation: [`StageGraph`](crate::StageGraph)
 /// hands a marker to a wait whose frame has no kill switch and no order, and keeps a host completion's `Ready` in the
 /// frame (the entry only polls it) to register it again the same way, so no chain holds it and no cancellation ends it.
@@ -223,26 +224,27 @@ pub trait Pending: Send {
 /// poll frame:
 /// - Entries already pending ahead of the `Closed` marker are not canceled by `complete` itself. A manual
 ///   [`reap`](Self::reap) and [`pull`](LatticeSource::pull) can still emit them once ready, and any still
-///   waiting or unpulled when the last reference to the source drops are canceled through `do_finally`
-///   without running `execute` (or leaked and counted in [`leaked_unreached`](Self::leaked_unreached) if
+///   waiting or unpulled when the last reference to the source drops are given up (an alive frame goes to the
+///   source's dead-letter queue as `SourceDropped`, if it has one, and any other frame is dropped plainly; no lifecycle
+///   method runs) (or leaked and counted in [`leaked_unreached`](Self::leaked_unreached) if
 ///   they wait on an unreached marker or an unarrived retirement cell; a [`Pending`] is dropped). Callers
 ///   that want in-flight registrations (such as device markers before dropping a [`LanePool`]) emitted by
 ///   the lattice before shutdown wait for [`pending`](Self::pending) to reach zero before calling
 ///   `complete`, though `complete` itself does not require it.
 /// - Entries behind the `Closed` marker (registrations that raced `complete` before the flag was visible)
 ///   are canceled by the next poll ([`reap`](Self::reap): the poll frame, or a registration's own sweep) or
-///   by the last drop of the source through `do_finally` without running `execute` (again leaking unreached
+///   by the last drop of the source, given up the same way (again leaking unreached
 ///   markers and unarrived retirement cells, and dropping [`Pending`]). That cancellation does not panic:
 ///   only the polling or dropping thread sees it, and it cannot tell a misuse from a poll that was late. A
 ///   `request` or `pull` of a completed source cancels nothing (it runs no application code of its own).
 ///
-/// Registering *after* `complete` is visible is a bug that fails visibly: its frame finishes at once
-/// through `do_finally` without running `execute` (or is leaked if waiting on an unreached marker or
-/// unarrived retirement cell), so whatever it holds still ends, and debug builds then panic. (An ingest
+/// Registering *after* `complete` is visible is a bug that fails visibly: its frame is given up at once
+/// (to the dead-letter queue as `SourceCompleted` while it is alive, else dropped plainly; or leaked if waiting on an
+/// unreached marker or unarrived retirement cell), and debug builds then panic. (An ingest
 /// queue that has completed behaves differently: its `offer` hands the refused frame back to the caller as
 /// `Err(frame)`, and a frame is canceled only when the queue is cleared or dropped. These registration
 /// methods return nothing, so there is no caller to hand the frame back to.) A [`Pending`] registered
-/// after completion has no frame to finish: it is dropped.
+/// after completion has no frame to give up: it is dropped.
 pub struct Completions {
     /// The lanes polled for markers, held weakly: the pool's owner decides where the lanes are destroyed, and the
     /// source never keeps them alive for a frame it has emitted (a scan holds an upgrade only for one marker entry's
@@ -297,8 +299,10 @@ pub struct Completions {
     next_at: AtomicU64,
     /// Some waiting entry can only be polled blind (a query that has no deadline and rings no bell).
     blind: AtomicBool,
-    /// Entries whose query panicked: finished without running (their frame) or dropped, and counted.
+    /// Entries whose query panicked: given up (their frame) or dropped, and counted.
     panicked: AtomicUsize,
+    /// Where an alive frame goes when the source gives it up (see [`give_up`](Self::give_up)); none drops it plainly.
+    dead_letters: Option<DeadLetterHandle>,
     /// Structural counters for unit tests verifying reap complexity without wall-clock timing.
     #[cfg(test)]
     reap_polled_visits: AtomicUsize,
@@ -738,17 +742,29 @@ fn log_and_drop_panic(label: &str, panic: Box<dyn Any + Send>) {
     }
 }
 
+/// Gives up a frame its source can no longer carry: sent to `dead_letters` with `reason` while it is alive, dropped
+/// plainly otherwise (not alive, no queue, or no `reason`: the frame's owner asked for the end). No lifecycle method
+/// of the frame runs. Runs inside `catch_unwind` (also guarding the panic payload's drop), so a panicking `Drop` never
+/// skips remaining frames and never aborts an active unwind.
+fn give_up(
+    frame: FrameBox,
+    dead_letters: Option<&DeadLetterHandle>,
+    reason: Option<DeadLetterReason>,
+) {
+    run_guarded(
+        || match (dead_letters, reason) {
+            (Some(handle), Some(reason)) if frame.is_alive() => handle.send(frame, reason),
+            _ => drop(frame),
+        },
+        "Completions frame give-up",
+    );
+}
+
 /// Runs `action` inside `catch_unwind`, logging any panic and guarding the payload's drop.
 fn run_guarded(action: impl FnOnce(), label: &str) {
     if let Err(panic) = panic::catch_unwind(AssertUnwindSafe(action)) {
         log_and_drop_panic(label, panic);
     }
-}
-
-/// Runs `frame.do_finally()` inside `catch_unwind` (also guarding the panic payload's drop), so a
-/// panicking finalizer never skips remaining frames and never aborts an active unwind.
-fn finalize_frame(frame: FrameBox) {
-    run_guarded(|| frame.do_finally(), "Completions frame finalizer");
 }
 
 impl Drop for Completions {
@@ -764,14 +780,15 @@ impl Drop for Completions {
         let mut ends = Self::absorb(poll, events);
         poll.lists.take_all(&mut ends);
         for what in ends {
-            self.cancel(what);
+            self.cancel(what, Some(DeadLetterReason::SourceDropped));
         }
+        let dead_letters = self.dead_letters.as_ref();
         let out = self.out.get_mut();
         while let Some(frame) = out.held.pop_front() {
-            finalize_frame(frame);
+            give_up(frame, dead_letters, Some(DeadLetterReason::SourceDropped));
         }
         while let Some(frame) = out.ready.poll() {
-            finalize_frame(frame);
+            give_up(frame, dead_letters, Some(DeadLetterReason::SourceDropped));
         }
     }
 }
@@ -841,7 +858,7 @@ impl Completions {
     /// leaks and counts what is left): assert `pending() == 0` before dropping the pool. Registrations that do not name a lane ([`at`](Self::at),
     /// [`register`](Self::register), [`after`](Self::after), [`after_retired`](Self::after_retired)) are unaffected.
     pub fn new(lanes: &Arc<LanePool>) -> Arc<Self> {
-        Self::build(Some(Arc::downgrade(lanes)), Clock::wall())
+        Self::build(Some(Arc::downgrade(lanes)), Clock::wall(), None)
     }
 
     /// A source with no device lanes: for a program with no device open (or between closing one and opening the
@@ -851,7 +868,13 @@ impl Completions {
     /// [`after_marker`](Self::after_marker) refuses its frame (see there). Everything else, the poll frame, the bell
     /// and the reap, is as on a source built by [`new`](Self::new).
     pub fn without_lanes() -> Arc<Self> {
-        Self::build(None, Clock::wall())
+        Self::build(None, Clock::wall(), None)
+    }
+
+    /// A source like [`new`](Self::new) (or like [`without_lanes`](Self::without_lanes) for `None`) that sends the alive
+    /// frames it gives up to `dead_letters` (see [`give_up`](Self::give_up)) instead of dropping them.
+    pub fn with_dead_letters(lanes: Option<&Arc<LanePool>>, dead_letters: DeadLetterHandle) -> Arc<Self> {
+        Self::build(lanes.map(Arc::downgrade), Clock::wall(), Some(dead_letters))
     }
 
     /// A source whose clock is driven by `clock` instead of the wall clock (feature `testing`).
@@ -862,7 +885,7 @@ impl Completions {
     /// stepped timeline.
     #[cfg(feature = "testing")]
     pub fn with_step_clock(lanes: Option<&Arc<LanePool>>, clock: Arc<StepClock>) -> Arc<Self> {
-        Self::build(lanes.map(Arc::downgrade), Clock::stepped(clock))
+        Self::build(lanes.map(Arc::downgrade), Clock::stepped(clock), None)
     }
 
     /// The current instant according to this source's clock (the wall clock by default, or the
@@ -871,7 +894,11 @@ impl Completions {
         self.clock.now()
     }
 
-    fn build(lanes: Option<Weak<LanePool>>, clock: Clock) -> Arc<Self> {
+    fn build(
+        lanes: Option<Weak<LanePool>>,
+        clock: Clock,
+        dead_letters: Option<DeadLetterHandle>,
+    ) -> Arc<Self> {
         let queue: MpscQueue<Slot> = MpscQueue::with_pool(INCOMING_CHUNK, 2);
         let arrived: MpscQueue<usize> = MpscQueue::with_pool(INCOMING_CHUNK, 2);
         let ready: SpscQueue<FrameBox> = SpscQueue::with_pool(INCOMING_CHUNK, 2);
@@ -907,6 +934,7 @@ impl Completions {
             next_at: AtomicU64::new(u64::MAX),
             blind: AtomicBool::new(false),
             panicked: AtomicUsize::new(0),
+            dead_letters,
             #[cfg(test)]
             reap_polled_visits: AtomicUsize::new(0),
             #[cfg(test)]
@@ -939,7 +967,7 @@ impl Completions {
         // Only a speed-up and the visible failure: a registration that misses the flag takes the
         // queue and is told apart by its position behind `Slot::Closed`.
         if self.complete.load(Ordering::SeqCst) {
-            self.cancel(what);
+            self.cancel(what, Some(DeadLetterReason::SourceCompleted));
             debug_assert!(
                 false,
                 "a completion registered after Completions::complete (its frame was cancelled)"
@@ -962,7 +990,7 @@ impl Completions {
             // Unreachable for the unbounded queue; ends the frame rather than losing it.
             self.pending.fetch_sub(1, Ordering::AcqRel);
             self.waiting.fetch_sub(1, Ordering::AcqRel);
-            self.cancel(what);
+            self.cancel(what, Some(DeadLetterReason::SourceCompleted));
             return;
         }
         // Published: tell the poll frame. The deadline first, the count last: a visit that sees the count move sees
@@ -979,8 +1007,9 @@ impl Completions {
         }
     }
 
-    /// Ends what a refused, late or abandoned registration holds: its frame is finished without
-    /// running; a [`Pending`] has no frame, so it is dropped.
+    /// Ends what a refused, late or abandoned registration holds: its frame is given up (see [`give_up`]: sent to the
+    /// source's dead-letter queue with `reason` while it is alive, else dropped plainly, with no lifecycle method
+    /// run); a [`Pending`] has no frame, so it is dropped. `None` says the frame's owner asked for the end.
     ///
     /// A registration that waits for a lane's marker the lane has still not reached is **leaked**
     /// instead (`mem::forget`) and counted in [`leaked_unreached`](Completions::leaked_unreached):
@@ -991,7 +1020,7 @@ impl Completions {
     /// A frame whose kill switch is set is ended by the reap before its marker is reached (see
     /// [`after_marker`](Self::after_marker)). A consumer whose frame stands for work that may still use what it holds
     /// registers a frame with no kill switch, or keeps the hold itself.
-    fn cancel(&self, what: Waits) {
+    fn cancel(&self, what: Waits, reason: Option<DeadLetterReason>) {
         let unreached = match &what {
             Waits::Marker(marker, _) => {
                 !panic::catch_unwind(AssertUnwindSafe(|| self.reached(*marker))).unwrap_or_else(
@@ -1011,25 +1040,32 @@ impl Completions {
         }
         match what {
             Waits::Ready(ready, frame) => {
-                // Dropped first: a `Ready` that hands its work on to the frame's `do_finally` has done so by then.
+                // Dropped first: a `Ready` that hands its work on to its frame has done so by then.
                 run_guarded(|| drop(ready), "Completions Ready drop");
-                finalize_frame(frame);
+                give_up(frame, self.dead_letters.as_ref(), reason);
             }
             Waits::Wake(wake, frame) => {
                 run_guarded(|| drop(wake), "Completions Wake drop");
-                finalize_frame(frame);
+                give_up(frame, self.dead_letters.as_ref(), reason);
             }
             Waits::Marker(_, frame) | Waits::Retired(_, frame) => {
-                finalize_frame(frame);
+                give_up(frame, self.dead_letters.as_ref(), reason);
             }
             Waits::At { frame, state, .. } => {
-                let _ = state.compare_exchange(
-                    TIMER_ARMED,
-                    TIMER_CANCELED,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
+                // A timer its owner already cancelled is dropped plainly: the owner asked for its end.
+                let armed = state
+                    .compare_exchange(
+                        TIMER_ARMED,
+                        TIMER_CANCELED,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok();
+                give_up(
+                    frame,
+                    self.dead_letters.as_ref(),
+                    reason.filter(|_| armed),
                 );
-                finalize_frame(frame);
             }
             Waits::Pending(pending) => {
                 run_guarded(|| drop(pending), "Completions Pending drop");
@@ -1076,7 +1112,7 @@ impl Completions {
         }
         let count = late.len();
         for what in late {
-            self.cancel(what);
+            self.cancel(what, Some(DeadLetterReason::SourceCompleted));
         }
         self.pending.fetch_sub(count, Ordering::AcqRel);
         self.waiting.fetch_sub(count, Ordering::AcqRel);
@@ -1238,7 +1274,7 @@ impl Completions {
     /// counted by [`pending`](Self::pending), and debug builds panic.
     pub fn after_marker(&self, marker: Marker, frame: FrameBox) {
         if self.lanes.is_none() {
-            self.cancel(Waits::Marker(marker, frame));
+            self.cancel(Waits::Marker(marker, frame), Some(DeadLetterReason::SourceCompleted));
             debug_assert!(
                 false,
                 "a marker registered on a Completions without lanes (its frame was cancelled)"
@@ -1426,7 +1462,7 @@ impl Completions {
                     .slab
                     .remove(slot)
                     .expect("canceled due timer slot must exist in slab");
-                self.cancel(node.waiting.what);
+                self.cancel(node.waiting.what, None);
                 self.pending.fetch_sub(1, Ordering::AcqRel);
                 self.waiting.fetch_sub(1, Ordering::AcqRel);
                 continue;
@@ -1506,7 +1542,7 @@ impl Completions {
                                 .slab
                                 .remove(slot)
                                 .expect("canceled killable timer slot must exist in slab");
-                            self.cancel(node.waiting.what);
+                            self.cancel(node.waiting.what, None);
                             self.pending.fetch_sub(1, Ordering::AcqRel);
                             self.waiting.fetch_sub(1, Ordering::AcqRel);
                             kill_cursor = next;
@@ -1630,7 +1666,7 @@ impl Completions {
             let node = lists.slab.remove(slot).expect("polled slot must exist");
             let chain = node.waiting.what.chain();
             drop(pool);
-            self.cancel(node.waiting.what);
+            self.cancel(node.waiting.what, Some(DeadLetterReason::SourceDropped));
             self.pending.fetch_sub(1, Ordering::AcqRel);
             self.waiting.fetch_sub(1, Ordering::AcqRel);
             return chain.map_or(0, |chain| {
@@ -1656,7 +1692,7 @@ impl Completions {
                 debug_assert!(ok, "polled slot must unlink cleanly");
                 let node = lists.slab.remove(slot).expect("polled slot must exist");
                 let chain = node.waiting.what.chain();
-                self.cancel(node.waiting.what);
+                self.cancel(node.waiting.what, Some(DeadLetterReason::QueryPanicked));
                 self.pending.fetch_sub(1, Ordering::AcqRel);
                 self.waiting.fetch_sub(1, Ordering::AcqRel);
                 return chain.map_or(0, |chain| {
@@ -1738,7 +1774,7 @@ impl Completions {
             if pool_gone {
                 let node = lists.slab.remove(slot).expect("promoted slot must exist");
                 drop(pool);
-                self.cancel(node.waiting.what);
+                self.cancel(node.waiting.what, Some(DeadLetterReason::SourceDropped));
                 self.pending.fetch_sub(1, Ordering::AcqRel);
                 self.waiting.fetch_sub(1, Ordering::AcqRel);
                 continue;
@@ -1761,7 +1797,7 @@ impl Completions {
                     log_and_drop_panic("Completions query", panic);
                     drop(pool);
                     let node = lists.slab.remove(slot).expect("promoted slot must exist");
-                    self.cancel(node.waiting.what);
+                    self.cancel(node.waiting.what, Some(DeadLetterReason::QueryPanicked));
                     self.pending.fetch_sub(1, Ordering::AcqRel);
                     self.waiting.fetch_sub(1, Ordering::AcqRel);
                     continue;

@@ -2156,6 +2156,9 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
     /// Ends a frame a sink handed back. A sink is to hand back the frame it was given; one that hands back another
     /// has lost the graph's frame (its quantum never retires), and the frame it did hand back is finished in place
     /// and counted as a contained panic if that panics.
+    ///
+    /// A frame that is not the graph's is dropped plainly: no lifecycle method of it runs here, as it is not the graph's
+    /// to finish.
     fn end_refused(&self, frame: FrameBox, runs_first: bool) {
         match frame.downcast::<GraphFrame<Q, L>>() {
             Ok(mut frame) => {
@@ -2164,7 +2167,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
             }
             Err(frame) => {
                 self.core.refused_foreign.fetch_add(1, Ordering::Relaxed);
-                if let Err(panic) = catch_unwind(AssertUnwindSafe(|| frame.do_finally())) {
+                if let Err(panic) = catch_unwind(AssertUnwindSafe(|| drop(frame))) {
                     self.core.contained_panics.fetch_add(1, Ordering::Relaxed);
                     let _ = catch_unwind(AssertUnwindSafe(|| drop(panic)));
                 }
@@ -3614,18 +3617,19 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GraphFrame<Q, 
     }
 }
 
-impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Frame for GraphFrame<Q, L> {
-    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
+impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GraphFrame<Q, L> {
+    /// Does a stage frame's work: runs its stage and keeps the result for the end.
+    fn run_body(&mut self) {
         if let (Kind::Stage(stage), Some(run)) = (self.kind, &self.run) {
             self.result = run.run_stage(stage, &mut self.inputs, &mut self.waits, &self.held);
         }
-        Ok(())
     }
 
-    fn do_finally(mut frame: TypedFrame<Self>) {
+    /// Ends a frame that ran, or was skipped dead: settles its run, then returns the frame to the pool.
+    fn finish(mut frame: TypedFrame<Self>) {
         let alive = frame.is_alive();
         let Some(run) = frame.run.take() else {
-            frame.recycle();
+            Self::return_to_pool(frame);
             return;
         };
         // A completion a kill ended, and the marker of its stage's work: the quantum is held until it is reached.
@@ -3656,19 +3660,19 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Frame for Grap
             Kind::Retry(stage) => run.retry_woke(stage, alive),
             Kind::Boundary => {
                 let last = run.boundary_left.fetch_sub(1, Ordering::AcqRel) == 1;
-                frame.recycle();
+                Self::return_to_pool(frame);
                 if last {
                     run.conclude();
                 }
                 return;
             }
             Kind::Retire => {
-                frame.recycle();
+                Self::return_to_pool(frame);
                 run.conclude();
                 return;
             }
             Kind::Retired => {
-                frame.recycle();
+                Self::return_to_pool(frame);
                 run.settle_boundary();
                 run.conclude();
                 return;
@@ -3676,7 +3680,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Frame for Grap
             Kind::Idle => false,
         };
         // Recycled first, so the wait below can take this frame from the pool.
-        frame.recycle();
+        Self::return_to_pool(frame);
         if let Some((stage, host, holds)) = host_work {
             // The quantum's live count passes to the wait.
             run.hold_host_work(stage, host, holds);
@@ -3692,23 +3696,24 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Frame for Grap
         }
     }
 
-    fn do_finally_with_error(mut frame: TypedFrame<Self>, error: FrameError) {
+    /// Ends a stage frame whose run failed (any other kind ends as [`finish`](Self::finish) does).
+    fn finish_with_error(mut frame: TypedFrame<Self>, error: FrameError) {
         let Kind::Stage(stage) = frame.kind else {
-            return frame.do_finally();
+            return Self::finish(frame);
         };
         let Some(run) = frame.run.take() else {
-            return frame.recycle();
+            return Self::return_to_pool(frame);
         };
         let held = frame.held.load(Ordering::Relaxed);
         let finish = run.stage_errored(stage, error, held);
-        frame.recycle();
+        Self::return_to_pool(frame);
         if finish {
             run.finish_one(Ends::OwnFrame);
         }
     }
 
     /// Back to the graph's pool, serving no run.
-    fn recycle(mut frame: TypedFrame<Self>) {
+    fn return_to_pool(mut frame: TypedFrame<Self>) {
         let (header, body) = frame.parts_mut();
         body.run = None;
         body.kind = Kind::Idle;
@@ -3721,6 +3726,25 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Frame for Grap
         if let Some(pool) = body.pool.upgrade() {
             let _ = pool.offer(frame);
         }
+    }
+}
+
+impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Frame for GraphFrame<Q, L> {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
+        self.run_body();
+        Ok(())
+    }
+
+    fn do_finally(frame: TypedFrame<Self>) {
+        Self::finish(frame);
+    }
+
+    fn do_finally_with_error(frame: TypedFrame<Self>, error: FrameError) {
+        Self::finish_with_error(frame, error);
+    }
+
+    fn recycle(frame: TypedFrame<Self>) {
+        Self::return_to_pool(frame);
     }
 }
 
@@ -3748,9 +3772,8 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> EndsInPlace
         };
         let mut outcome = Ok(());
         if frame.runs_first && frame.is_alive() {
-            match catch_unwind(AssertUnwindSafe(|| frame.execute())) {
-                Ok(Err(FrameError::Cancelled) | Ok(())) => {}
-                Ok(Err(error)) => outcome = Err(error),
+            match catch_unwind(AssertUnwindSafe(|| frame.run_body())) {
+                Ok(()) => {}
                 Err(panic) => {
                     let message = panic
                         .downcast_ref::<&str>()
@@ -3763,8 +3786,8 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> EndsInPlace
             }
         }
         let ended = catch_unwind(AssertUnwindSafe(|| match outcome {
-            Ok(()) => frame.do_finally(),
-            Err(error) => frame.do_finally_with_error(error),
+            Ok(()) => GraphFrame::finish(frame),
+            Err(error) => GraphFrame::finish_with_error(frame, error),
         }));
         if let Err(panic) = ended {
             count(panic);

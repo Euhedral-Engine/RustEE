@@ -10,7 +10,15 @@
 # `Once`, `OnceLock` and `LazyLock` are lifecycle state (the audit's C34 and H11): they are set at build or attach time
 # or on first use before any frame, and a read of an initialised cell is one acquire load. They are not listed.
 #
-# A crate with a `clippy.toml` of its own repeats the entries (`euhedral-graph`, `euhedral-io`, `euhedral-gpu`).
+# A crate with a `clippy.toml` of its own repeats the entries (`euhedral-graph`, `euhedral-io`, `euhedral-gpu`), because Clippy
+# reads only the first `clippy.toml` found walking up from a crate and does not merge. `euhedral-core` has its own file too: the
+# same entries without the frame-lifecycle ban below.
+#
+# Frame lifecycle: only `euhedral-core` calls `execute`, `do_finally`, `do_finally_with_error` or `recycle` on `Frame`, `FrameBox`
+# or `TypedFrame` (the lattice's workers run and finalize frames). Every other crate's `clippy.toml` lists all twelve paths and
+# no `allow(clippy::disallowed_methods)` covers one. A crate that needs its frames run uses `DefaultExecutor` or a lattice, and
+# a frame type with its own pool keeps a private helper for it. The root entries are `allow-invalid` because the lower crates
+# (hashing, data-structures, hardware-utils) do not depend on `euhedral-core`.
 disallowed-types = [
     { path = "std::sync::Mutex", reason = "no locks on the hot path: use LifecycleMutex for start, stop and rebalance" },
     { path = "std::sync::RwLock", reason = "no locks on the hot path: use LifecycleRwLock for start, stop and rebalance" },
@@ -32,6 +40,19 @@ disallowed-types = [
     { path = "lock_api::ReentrantMutex", reason = "no locks on the hot path", allow-invalid = true },
 ]
 disallowed-methods = [
+    # Frame lifecycle: only the lattice's workers run or finalize a frame (`euhedral-core/tests/lock_scanner.rs` checks every crate but core carries these).
+    { path = "euhedral_core::frames::Frame::execute", reason = "only the lattice's workers run or finalize a frame: drive it with a lattice or DefaultExecutor", allow-invalid = true },
+    { path = "euhedral_core::frames::Frame::do_finally", reason = "only the lattice's workers run or finalize a frame: drive it with a lattice or DefaultExecutor", allow-invalid = true },
+    { path = "euhedral_core::frames::Frame::do_finally_with_error", reason = "only the lattice's workers run or finalize a frame: drive it with a lattice or DefaultExecutor", allow-invalid = true },
+    { path = "euhedral_core::frames::Frame::recycle", reason = "only the lattice's workers run or finalize a frame: drive it with a lattice or DefaultExecutor", allow-invalid = true },
+    { path = "euhedral_core::frames::FrameBox::execute", reason = "only the lattice's workers run or finalize a frame: drive it with a lattice or DefaultExecutor", allow-invalid = true },
+    { path = "euhedral_core::frames::FrameBox::do_finally", reason = "only the lattice's workers run or finalize a frame: drive it with a lattice or DefaultExecutor", allow-invalid = true },
+    { path = "euhedral_core::frames::FrameBox::do_finally_with_error", reason = "only the lattice's workers run or finalize a frame: drive it with a lattice or DefaultExecutor", allow-invalid = true },
+    { path = "euhedral_core::frames::FrameBox::recycle", reason = "only the lattice's workers run or finalize a frame: drive it with a lattice or DefaultExecutor", allow-invalid = true },
+    { path = "euhedral_core::frames::TypedFrame::execute", reason = "only the lattice's workers run or finalize a frame: drive it with a lattice or DefaultExecutor", allow-invalid = true },
+    { path = "euhedral_core::frames::TypedFrame::do_finally", reason = "only the lattice's workers run or finalize a frame: drive it with a lattice or DefaultExecutor", allow-invalid = true },
+    { path = "euhedral_core::frames::TypedFrame::do_finally_with_error", reason = "only the lattice's workers run or finalize a frame: drive it with a lattice or DefaultExecutor", allow-invalid = true },
+    { path = "euhedral_core::frames::TypedFrame::recycle", reason = "only the lattice's workers run or finalize a frame: drive it with a lattice or DefaultExecutor", allow-invalid = true },
     { path = "std::thread::park", reason = "nothing on the hot path parks" },
     { path = "std::thread::park_timeout", reason = "nothing on the hot path parks" },
     { path = "std::thread::sleep", reason = "nothing on the hot path sleeps" },
