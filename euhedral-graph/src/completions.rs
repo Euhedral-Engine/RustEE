@@ -742,8 +742,8 @@ fn log_and_drop_panic(label: &str, panic: Box<dyn Any + Send>) {
     }
 }
 
-/// Gives up a frame its source can no longer carry: sent to `dead_letters` with `reason` while it is alive, dropped
-/// plainly otherwise (not alive, no queue, or no `reason`: the frame's owner asked for the end). No lifecycle method
+/// Gives up a frame its source can no longer carry: sent to `dead_letters` with `reason` (which drops a dead frame plainly), dropped
+/// plainly when there is no queue or no `reason` (the frame's owner asked for the end). No lifecycle method
 /// of the frame runs. Runs inside `catch_unwind` (also guarding the panic payload's drop), so a panicking `Drop` never
 /// skips remaining frames and never aborts an active unwind.
 fn give_up(
@@ -753,7 +753,7 @@ fn give_up(
 ) {
     run_guarded(
         || match (dead_letters, reason) {
-            (Some(handle), Some(reason)) if frame.is_alive() => handle.send(frame, reason),
+            (Some(handle), Some(reason)) => handle.send(frame, reason),
             _ => drop(frame),
         },
         "Completions frame give-up",
@@ -2053,7 +2053,7 @@ mod tests {
     use euhedral_core::frames::FrameHeader;
     use euhedral_core::generics::AbstractExecutor;
     use euhedral_core::impls::DefaultExecutor;
-    use euhedral_core::ingest::DeadLetterQueue;
+    use euhedral_core::ingest::{IngestSink, QueueIngestSink};
 
     use super::*;
     use crate::{DeviceQueue, LaneId, QueueId};
@@ -3704,6 +3704,23 @@ mod tests {
         );
     }
 
+    /// Runs each frame pushed to it through the default executor on the calling thread.
+    struct RunInline;
+
+    impl euhedral_core::generics::LatticeTerminal for RunInline {
+        fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
+    }
+
+    impl LatticeReceiver for RunInline {
+        fn push(&self, frame: FrameBox) {
+            DefaultExecutor::new().run(frame);
+        }
+
+        fn on_complete(&self) {}
+
+        fn on_error(&self, _: euhedral_core::frames::Failure) {}
+    }
+
     /// What became of the probe frames of a test: the four lifecycle methods and `Drop` counted apart.
     #[derive(Default)]
     struct Ends {
@@ -3745,10 +3762,12 @@ mod tests {
     fn drop_a_source_holding_a_probe(killed: bool) -> (Arc<Ends>, usize) {
         let received = Arc::new(AtomicUsize::new(0));
         let handled = received.clone();
-        let (queue, handle) = DeadLetterQueue::new(move |_frame, reason| {
+        let queue = Arc::new(QueueIngestSink::new());
+        let handle = DeadLetterHandle::new(queue.clone(), move |_frame, reason| {
             assert_eq!(reason, DeadLetterReason::SourceDropped);
             handled.fetch_add(1, Ordering::SeqCst);
         });
+        queue.delegate().add_downstream(Arc::new(RunInline));
         let lane = Arc::new(HandLane::default());
         let pool = Arc::new(LanePool::new(vec![lane as Arc<dyn DeviceQueue>]));
         let completions = Completions::with_dead_letters(Some(&pool), handle);
@@ -3762,12 +3781,7 @@ mod tests {
         assert!(poll(&completions).is_empty(), "absorbed, in flight");
         switch.store(killed, Ordering::Release);
         drop(completions);
-        let mut taken = Vec::new();
-        queue.pull(&mut |frame| taken.push(frame), &mut |_| false, u64::MAX);
-        let executor = DefaultExecutor::new();
-        for frame in taken {
-            executor.run(frame);
-        }
+        queue.delegate().request(u64::MAX);
         (ends, received.load(Ordering::SeqCst))
     }
 

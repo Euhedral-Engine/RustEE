@@ -108,10 +108,8 @@ impl<S: LaneSubmit, X: LaneState, W> Drop for Inner<S, X, W> {
         while let Some(frame) = self.ready.pop_front() {
             let dead_letters = self.dead_letters.as_ref();
             let sent = panic::catch_unwind(AssertUnwindSafe(|| match dead_letters {
-                Some(handle) if frame.is_alive() => {
-                    handle.send(frame, DeadLetterReason::SourceDropped);
-                }
-                _ => drop(frame),
+                Some(handle) => handle.send(frame, DeadLetterReason::SourceDropped),
+                None => drop(frame),
             }));
             if given.is_ok() {
                 given = sent;
