@@ -7,7 +7,7 @@ Asynchronous, backend-neutral GPU access for the RustEE control plane. A lattice
 - load kernels the application brings with it, from source or from a prebuilt image;
 - record a recurring sequence of submissions once and replay it.
 
-**Terms.** The [top-level glossary](../GLOSSARY.md) covers the terms a user meets; this crate's [`GLOSSARY.md`](GLOSSARY.md) covers its implementation-level terms.
+**Documentation.** See [`../wiki/using/memory-and-gpu/INDEX.md`](../wiki/using/memory-and-gpu/INDEX.md) for application usage and teardown contracts, and [`../wiki/internals/crates/euhedral-gpu/INDEX.md`](../wiki/internals/crates/euhedral-gpu/INDEX.md) for this crate's implementation internals.
 
 **Where it sits.** It is the top layer of the workspace. It builds on [`euhedral-core`](../euhedral-core) (frames),
 [`euhedral-graph`](../euhedral-graph) (`DeviceQueue`, `Marker`, `LanePool` and `Completions`),
@@ -118,7 +118,7 @@ Asynchronous, backend-neutral GPU access for the RustEE control plane. A lattice
     callback or completion, carrying `0` on success or the backend's non-zero device error status on a stream or context
     fault rather than hanging unanswered. On an owned `Stream`, `poll_retired` also synthesizes `POISONED_STATUS` for
     still-outstanding retirements once the device is observed poisoned; shared-lane `RetireCell`s have no host-side
-    queue or poison sweep—their callback stores the backend's error status directly (on CUDA, the driver's `CUresult`),
+    queue or poison sweep -- their callback stores the backend's error status directly (on CUDA, the driver's `CUresult`),
     and `LaneControl::notify_retired` refuses new arms once the device is poisoned. Both the CUDA backend and the `fake`
     backend uphold this contract.
   - On CUDA, retirement deliberately uses `cuStreamAddCallback` instead of `cuLaunchHostFunc`. `cuStreamAddCallback`

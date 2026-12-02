@@ -4,7 +4,7 @@ CPU topology, thread affinity, pinned executors and resource-pressure monitoring
 a port of the upstream Java `euhedral-hardware-utils`. The Java native library is replaced by direct
 system calls, so there is nothing to extract or load at run time.
 
-**Terms.** The [top-level glossary](../GLOSSARY.md) covers the terms a user meets; this crate's [`GLOSSARY.md`](GLOSSARY.md) covers its implementation-level terms.
+**Documentation.** See [`../wiki/using/execution-model.md`](../wiki/using/execution-model.md) and [`../wiki/optimizing/locality-and-sharding.md`](../wiki/optimizing/locality-and-sharding.md) for application usage and tuning, and [`../wiki/internals/crates/euhedral-hardware-utils.md`](../wiki/internals/crates/euhedral-hardware-utils.md) for this crate's implementation internals.
 
 **Where it sits.** Depends only on `log` and `euhedral-data-structures` (for its lifecycle locks), plus `libc` on Unix and
 `windows-sys` on Windows. A `ResourceMonitor` samples the machine's pressure, a `TopologyMapper` places work on cores,

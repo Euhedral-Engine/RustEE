@@ -2,8 +2,7 @@
 
 Asynchronous file and socket I/O on the RustEE lattice. `AsyncIo` is a `LatticeSource` of
 continuations: each operation returns at once, a frame the source pushes (its reap frame) reaps the completions on a
-worker, and the source hands out the continuation frames. See the [top-level glossary](../GLOSSARY.md) for the terms a user meets and
-[`GLOSSARY.md`](GLOSSARY.md) for this crate's implementation-level terms.
+worker, and the source hands out the continuation frames. See [`../wiki/using/io-and-networking/async-io.md`](../wiki/using/io-and-networking/async-io.md) for application usage and contracts, and [`../wiki/internals/crates/euhedral-io/INDEX.md`](../wiki/internals/crates/euhedral-io/INDEX.md) for this crate's implementation internals.
 
 Its operations are reads, writes, sends, receives, accepts and connects.
 

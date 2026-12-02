@@ -1,8 +1,7 @@
 # euhedral-core
 
 The RustEE runtime: frames, the lattice that runs them, and the sources that feed it. It is a port
-of the upstream Java `euhedral-core`. See the [top-level glossary](../GLOSSARY.md) for the terms a user
-meets and [`GLOSSARY.md`](GLOSSARY.md) for this crate's implementation-level terms.
+of the upstream Java `euhedral-core`. See [`../wiki/using/frames-and-lattice.md`](../wiki/using/frames-and-lattice.md) for application usage and contracts, and [`../wiki/internals/crates/euhedral-core/INDEX.md`](../wiki/internals/crates/euhedral-core/INDEX.md) for this crate's implementation internals.
 
 **Where it sits.** It depends on the other three crates of the workspace and on `log`:
 
@@ -341,7 +340,7 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
 
-// A lattice for blocking work: poll mode, a fixed 15 µs idle park, on CPUs 2 and 3.
+// A lattice for blocking work: poll mode, a fixed 15 us idle park, on CPUs 2 and 3.
 let fragment = FragmentConfig::default()
     .with_max_batch_size(NonZeroU64::new(FragmentConfig::POLL_MODE_MAX_BATCH).unwrap())
     .with_idle_policy(

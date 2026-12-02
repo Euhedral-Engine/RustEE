@@ -36,10 +36,7 @@ not even through a dev-dependency or a feature (`euhedral-gpu/tests/layering.rs`
 6. `euhedral-gpu`, on `euhedral-core`, `euhedral-graph`, `euhedral-memory` and `euhedral-hashing`.
 7. `euhedral-benchmarks`, on `euhedral-core` and the utilities.
 
-The numbers are the layers of `layering.rs`, and the [glossary](GLOSSARY.md) orders its terms by them.
-
-- [`GLOSSARY.md`](GLOSSARY.md): the layers, what RustEE handles for you, the lifecycles and invariants, and every term a user of RustEE meets, with links to the code. Each crate's own `GLOSSARY.md` holds its implementation-level terms.
-- [`CHANGELOG.md`](CHANGELOG.md): changes to the lattice's execution model, newest first.
+The numbers are the layers enforced by `euhedral-gpu/tests/layering.rs` (see [`wiki/internals/architecture/layering-and-dependencies.md`](wiki/internals/architecture/layering-and-dependencies.md)). Execution-model and API history is tracked in [`CHANGELOG.md`](CHANGELOG.md), newest first.
 
 ## Documentation
 

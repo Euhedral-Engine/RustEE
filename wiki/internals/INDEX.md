@@ -13,7 +13,7 @@ For the top-level workspace overview, see [`../INDEX.md`](../INDEX.md). For appl
 | [Architecture](architecture/INDEX.md) | Strict 8-layer crate DAG, feature worlds, unsafe-code boundaries, standing refusal/ownership invariants, and Java-port parity rules. | [architecture/INDEX.md](architecture/INDEX.md) |
 | [Concurrency & Synchronization](concurrency/INDEX.md) | Hot-path lock ban, `HotScope` and `LifecycleMutex`, `SourceCell` / `ClaimCell` / `DownstreamSlot` / `KeySlot` memory orderings, and the cells-and-views reclamation model. | [concurrency/INDEX.md](concurrency/INDEX.md) |
 | [Build, Testing & Benchmarks](build-and-testing/INDEX.md) | Dual Cargo + Bazel (`bazel-gen`) workflow, deterministic virtual-time/fake-backend harnesses, Loom, Miri shards, GPU skip enforcement, and control-plane benchmarking. | [build-and-testing/INDEX.md](build-and-testing/INDEX.md) |
-| [Crate Deep Dives](crates/INDEX.md) | Implementation internals, data layouts, state machines, drop orders, and internal glossaries for all 10 workspace crates (Layers 0 through 7). | [crates/INDEX.md](crates/INDEX.md) |
+| [Crate Deep Dives](crates/INDEX.md) | Implementation internals, data layouts, state machines, and drop orders for all 10 workspace crates (Layers 0 through 7). | [crates/INDEX.md](crates/INDEX.md) |
 
 ## Quick Routing by Task
 
