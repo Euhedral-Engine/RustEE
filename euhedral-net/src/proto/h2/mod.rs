@@ -1653,7 +1653,7 @@ impl H2Conn {
                 reset_code = Some(H2ErrorCode::StreamClosed);
             } else {
                 stream.recv_window -= flow_len as i32;
-                if stream.recv_window < 0 {
+                if flow_len > 0 && stream.recv_window < 0 {
                     reset_code = Some(H2ErrorCode::FlowControlError);
                 } else {
                     // Immediately credit `1 + pad_len` padding bytes to stream accumulator so
@@ -3853,6 +3853,22 @@ mod tests {
         }
         assert_eq!(server.stream_recv_window(1), Some(1024 - 4096));
         assert_eq!(server.stream_recv_window(5), Some(1024));
+
+        // A legal 0-byte DATA(END_STREAM) on stream 1 with negative recv_window must succeed.
+        let mut eos1 = PieceChain::empty();
+        enc.encode_data(1, PieceChain::empty(), true, &mut eos1)
+            .unwrap();
+        for seg in eos1.iter() {
+            server.feed(seg.clone(), &mut s_ev).unwrap();
+        }
+        assert!(s_ev.iter().any(|e| matches!(
+            e,
+            H2Event::Data {
+                stream_id: 1,
+                data,
+                end_stream: true
+            } if data.is_empty()
+        )));
 
         // After SETTINGS ACK, a Dynamic Table Size Update > 128 MUST fail with COMPRESSION_ERROR.
         let mut bad_hpack = PieceChain::empty();

@@ -1637,7 +1637,7 @@ fn validate_regular_name(name: &Piece) -> Result<HeaderName, H3HeaderValidationE
     if let Some(known) = KnownHeader::from_lowercase_bytes(bytes) {
         return Ok(HeaderName::Known(known));
     }
-    Ok(HeaderName::Custom(name.clone()))
+    HeaderName::from_piece(name.clone()).map_err(|_| H3HeaderValidationError::InvalidHeaderName)
 }
 
 fn check_connection_specific(
