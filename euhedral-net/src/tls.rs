@@ -627,9 +627,11 @@ impl fmt::Debug for TlsServerOptions {
 }
 
 /// Validated, immutable server TLS configuration.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct TlsServerConfig {
     rustls: Arc<ServerConfig>,
+    #[cfg(feature = "http3")]
+    quic: Option<Arc<QuicServerConfig>>,
     alpn_protocols: Vec<AlpnProtocol>,
     enable_0rtt: bool,
     max_post_handshake_tickets: usize,
@@ -638,12 +640,64 @@ pub struct TlsServerConfig {
     offload: TlsOffloadMode,
 }
 
+impl fmt::Debug for TlsServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("TlsServerConfig");
+        s.field("alpn_protocols", &self.alpn_protocols)
+            .field("enable_0rtt", &self.enable_0rtt)
+            .field(
+                "max_post_handshake_tickets",
+                &self.max_post_handshake_tickets,
+            )
+            .field(
+                "ktls_tx_rekey_retire_records",
+                &self.ktls_tx_rekey_retire_records,
+            )
+            .field("handshake_limit", &self.handshake_limit)
+            .field("offload", &self.offload);
+        #[cfg(feature = "http3")]
+        s.field("has_quic", &self.quic.is_some());
+        s.finish_non_exhaustive()
+    }
+}
+
 impl TlsServerConfig {
     /// Validates `options` and constructs a TCP [`TlsServerConfig`].
+    ///
+    /// When the `http3` feature is enabled and `options.tls_versions` includes TLS 1.3, an
+    /// accompanying QUIC (`h3`) [`QuicServerConfig`] sharing the same certificate source and
+    /// client verifier is also pre-built so one `Arc<TlsServerConfig>` can live-reload both TCP
+    /// and HTTP/3 listeners atomically.
     pub fn new(options: TlsServerOptions) -> Result<Self, TlsConfigError> {
         let rustls = build_rustls_server_config(&options, false)?;
+        #[cfg(feature = "http3")]
+        let quic = if options.tls_versions.contains(&TlsProtocolVersion::Tls13) {
+            let quic_opts = TlsServerOptions {
+                cert_source: match &options.cert_source {
+                    ServerCertSource::Single { certs, key } => ServerCertSource::Single {
+                        certs: certs.clone(),
+                        key: key.clone_key(),
+                    },
+                    ServerCertSource::Resolver(r) => ServerCertSource::Resolver(Arc::clone(r)),
+                },
+                alpn_protocols: vec![AlpnProtocol::Http3],
+                tls_versions: vec![TlsProtocolVersion::Tls13],
+                client_verifier: options.client_verifier.clone(),
+                session_resumption_capacity: options.session_resumption_capacity,
+                enable_0rtt: options.enable_0rtt,
+                max_post_handshake_tickets: options.max_post_handshake_tickets,
+                ktls_tx_rekey_retire_records: options.ktls_tx_rekey_retire_records,
+                handshake_limit: options.handshake_limit,
+                offload: TlsOffloadMode::UserspaceOnly,
+            };
+            Self::new_quic(quic_opts).ok().map(Arc::new)
+        } else {
+            None
+        };
         Ok(Self {
             rustls: Arc::new(rustls),
+            #[cfg(feature = "http3")]
+            quic,
             alpn_protocols: options.alpn_protocols,
             enable_0rtt: options.enable_0rtt,
             max_post_handshake_tickets: options.max_post_handshake_tickets,
@@ -653,12 +707,40 @@ impl TlsServerConfig {
         })
     }
 
+    /// Validates QUIC/HTTP/3 `options` (`AlpnProtocol::Http3` and TLS 1.3 only) and wraps the
+    /// resulting [`QuicServerConfig`] in a [`TlsServerConfig`] suitable for
+    /// `HttpServerConfig::quic_tls` and `HttpServerHandle::reload_quic_tls`.
+    #[cfg(feature = "http3")]
+    pub fn new_for_quic(options: TlsServerOptions) -> Result<Self, TlsConfigError> {
+        let rustls = build_rustls_server_config(&options, true)?;
+        let rustls = Arc::new(rustls);
+        let quic = QuicServerConfig::try_from(Arc::clone(&rustls))
+            .map_err(|err| TlsConfigError::QuicCrypto(err.to_string()))?;
+        Ok(Self {
+            rustls,
+            quic: Some(Arc::new(quic)),
+            alpn_protocols: options.alpn_protocols,
+            enable_0rtt: options.enable_0rtt,
+            max_post_handshake_tickets: options.max_post_handshake_tickets,
+            ktls_tx_rekey_retire_records: options.ktls_tx_rekey_retire_records,
+            handshake_limit: options.handshake_limit,
+            offload: TlsOffloadMode::UserspaceOnly,
+        })
+    }
+
     /// Validates `options` and builds a QUIC [`QuicServerConfig`] sharing [`provider`].
     #[cfg(feature = "http3")]
     pub fn new_quic(options: TlsServerOptions) -> Result<QuicServerConfig, TlsConfigError> {
         let rustls = build_rustls_server_config(&options, true)?;
         QuicServerConfig::try_from(Arc::new(rustls))
             .map_err(|err| TlsConfigError::QuicCrypto(err.to_string()))
+    }
+
+    /// Returns the pre-built QUIC [`QuicServerConfig`] if TLS 1.3 is enabled on this config.
+    #[cfg(feature = "http3")]
+    #[inline]
+    pub fn quic_server_config(&self) -> Option<Arc<QuicServerConfig>> {
+        self.quic.clone()
     }
 
     /// Returns the underlying immutable `rustls::ServerConfig`.

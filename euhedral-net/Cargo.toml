@@ -33,6 +33,8 @@ aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys",
 quinn-proto = { version = "0.11", default-features = false, features = ["rustls-aws-lc-rs"], optional = true }
 
 [dev-dependencies]
+# `StepClock` for deterministic virtual-time `StopPolicy` tests.
+euhedral-graph = { path = "../euhedral-graph", features = ["testing"] }
 # The loopback tests start a lattice on the CPUs this process may use.
 euhedral-hardware-utils = { path = "../euhedral-hardware-utils" }
 

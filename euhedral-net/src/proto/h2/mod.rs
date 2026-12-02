@@ -975,10 +975,16 @@ impl H2Conn {
         }
     }
 
+    /// Returns the IDs of all currently active streams on this connection.
+    pub fn active_stream_ids(&self) -> Vec<u32> {
+        self.streams.iter().map(|(_, s)| s.stream_id).collect()
+    }
+
     /// Initiates RFC 9113 section 6.8 two-phase graceful `GOAWAY` shutdown (idempotent).
     ///
     /// Phase 1 queues `GOAWAY(last_stream_id = (1 << 31) - 1, NO_ERROR)` followed by a sentinel
-    /// `PING`. Upon receiving the matching `PING ACK`, Phase 2 queues the final
+    /// `PING`. Upon receiving the matching `PING ACK` (or calling
+    /// [`finalize_graceful_shutdown`](Self::finalize_graceful_shutdown)), Phase 2 queues the final
     /// `GOAWAY(last_stream_id = last_peer_stream_id, NO_ERROR)` and refuses higher streams with
     /// `RST_STREAM(REFUSED_STREAM)`.
     pub fn start_graceful_shutdown(&mut self) {
@@ -996,6 +1002,30 @@ impl H2Conn {
         self.goaway_phase = GoAwayPhase::Phase1PingSent {
             ping_opaque: GRACEFUL_SHUTDOWN_PING_OPAQUE,
         };
+    }
+
+    /// Completes Phase 2 of graceful `GOAWAY` shutdown (for example when `goaway_rtt_grace`
+    /// expires before the peer's `PING ACK` arrives), queuing final
+    /// `GOAWAY(last_peer_stream_id, NO_ERROR)` and refusing higher streams with `REFUSED_STREAM`.
+    ///
+    /// Idempotent: returns the frozen `last_stream_id` if Phase 2 was already sent.
+    pub fn finalize_graceful_shutdown(&mut self) -> u32 {
+        if let GoAwayPhase::Phase2FinalSent { last_stream_id } = self.goaway_phase {
+            return last_stream_id;
+        }
+        let final_last = self.last_peer_stream_id;
+        if self.fatal_error.is_none() {
+            let _ = self.encoder.encode_goaway(
+                final_last,
+                H2ErrorCode::NoError as u32,
+                Piece::default(),
+                &mut self.control_out,
+            );
+        }
+        self.goaway_phase = GoAwayPhase::Phase2FinalSent {
+            last_stream_id: final_last,
+        };
+        final_last
     }
 
     /// Queues an outbound `PING` frame with caller-chosen `opaque` payload.
