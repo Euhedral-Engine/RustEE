@@ -10,9 +10,21 @@ A complete RustEE service snaps together five components without helper threads,
 ## Complete Startup-to-Shutdown Skeleton
 
 ```rust,no_run
-use std::{num::NonZeroUsize, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::Duration};
-use euhedral_core::{config::LatticeConfig, control_plane::ControlPlaneLattice, generics::LatticeSource};
-use euhedral_core::frames::{FrameError, FrameHeader, RunnableFrame};
+use std::{
+    num::NonZeroUsize,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use euhedral_core::{
+    config::LatticeConfig,
+    control_plane::ControlPlaneLattice,
+    frames::{FrameError, FrameHeader, RunnableFrame},
+    generics::LatticeSource,
+};
 use euhedral_graph::{
     Completions, DEFAULT_RETRY_BACKSTOP, DeviceQueue, GraphRuntime, Lake, LanePool, QuantumOutcome,
     QueueId, RetryCounts, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageSpec,
@@ -27,63 +39,162 @@ use euhedral_net::{
 
 #[derive(Debug)]
 struct HostLane(QueueId);
+
 impl DeviceQueue for HostLane {
-    fn id(&self) -> QueueId { self.0 }
-    fn completed(&self) -> u64 { 0 }
-    fn name(&self) -> &str { "host" }
+    fn id(&self) -> QueueId {
+        self.0
+    }
+
+    fn completed(&self) -> u64 {
+        0
+    }
+
+    fn name(&self) -> &str {
+        "host"
+    }
 }
 
-struct Quantum { _unit: UnitGuard, sender: ServerStreamSender, body: PieceChain }
+struct Quantum {
+    _unit: UnitGuard,
+    sender: ServerStreamSender,
+    body: PieceChain,
+}
+
 struct EchoStage;
+
 impl Stage<Quantum> for EchoStage {
-    fn run(&self, _q: &Quantum, _cx: &StageCx<'_>) -> Result<Submitted, StageError> { Ok(Submitted::done()) }
+    fn run(&self, _quantum: &Quantum, _cx: &StageCx<'_>) -> Result<Submitted, StageError> {
+        Ok(Submitted::done())
+    }
 }
 
+// HTTP Server handler: admit a work unit, open the stream, and launch a Quantum.
 #[derive(Clone)]
-struct AppService { lake: Arc<Lake>, graph: Arc<StageGraph<Quantum>> }
+struct AppService {
+    lake: Arc<Lake>,
+    graph: Arc<StageGraph<Quantum>>,
+}
+
 impl HttpService for AppService {
     fn classify(&self, _head: &RequestHead) -> RouteDecision {
-        RouteDecision::Handle { method: CommunicationMethod::ServerStream, ordered: false, max_body_bytes: Some(64 << 10) }
+        RouteDecision::Handle {
+            method: CommunicationMethod::ServerStream,
+            ordered: false,
+            max_body_bytes: Some(64 << 10),
+        }
     }
-    fn execute_frame(&self, _h: &mut FrameHeader, _m: CommunicationMethod, inbound: &mut ServerInbound, resp: &mut ServerResponder) -> Result<(), FrameError> {
+
+    fn execute_frame(
+        &self,
+        _header: &mut FrameHeader,
+        _method: CommunicationMethod,
+        inbound: &mut ServerInbound,
+        responder: &mut ServerResponder,
+    ) -> Result<(), FrameError> {
         if let ServerInbound::Request { body, .. } = inbound {
             let unit = self.lake.admit().map_err(FrameError::failed)?;
-            let sender = resp.open_stream(ResponseHead::new(200)).map_err(|r| FrameError::failed(r.reason))?;
+            let sender = responder
+                .open_stream(ResponseHead::new(200))
+                .map_err(|rej| FrameError::failed(rej.reason))?;
             let kill = sender.cancel_handle().kill_switch().clone();
-            let q = Quantum { _unit: unit, sender, body: std::mem::take(body) };
-            drop(self.graph.start(q, kill, None).map_err(|e| FrameError::failed(e.error))?);
+            let quantum = Quantum {
+                _unit: unit,
+                sender,
+                body: std::mem::take(body),
+            };
+            let qref = self
+                .graph
+                .start(quantum, kill, None)
+                .map_err(|err| FrameError::failed(err.error))?;
+            drop(qref);
         }
         Ok(())
     }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let lattice = ControlPlaneLattice::new(LatticeConfig::default()).map_err(|e| format!("{e:?}"))?;
-    let (io, lanes) = (AsyncIo::open()?, Arc::new(LanePool::new(vec![Arc::new(HostLane(QueueId::next()))])));
+    // 1. Lattice & I/O: start pinned worker threads and attach OS readiness.
+    let lattice =
+        ControlPlaneLattice::new(LatticeConfig::default()).map_err(|err| format!("{err:?}"))?;
+    let io = AsyncIo::open()?;
+    lattice
+        .add_upstream(io.clone())
+        .map_err(|err| format!("{err:?}"))?;
+
+    // 2. Completions & Lake: wire lane readiness and active-unit admission.
+    let lanes = Arc::new(LanePool::new(vec![Arc::new(HostLane(QueueId::next()))]));
     let completions = Completions::new(&lanes);
-    lattice.add_upstream(io.clone()).map_err(|e| format!("{e:?}"))?;
-    lattice.add_upstream(completions.clone()).map_err(|e| format!("{e:?}"))?;
+    lattice
+        .add_upstream(completions.clone())
+        .map_err(|err| format!("{err:?}"))?;
 
-    let lake = Lake::new(lattice.clone(), NonZeroUsize::new(4).unwrap(), Duration::from_secs(1));
+    let max_active_units = NonZeroUsize::new(4).unwrap();
+    let lake = Lake::new(lattice.clone(), max_active_units, Duration::from_secs(1));
+
+    // 3. StageGraph: assemble the per-request DAG and retirement callback.
     let mut spec = StageGraphSpec::new();
-    spec.stage(StageSpec { name: "echo", ordered: None, lanes: vec![] });
-    let runtime = GraphRuntime { stages: lake.clone(), completions: completions.clone(), lanes: lanes.clone(), retries: Arc::new(RetryCounts::default()), retry_backstop: DEFAULT_RETRY_BACKSTOP };
-    let graph = StageGraph::new(spec, vec![Arc::new(EchoStage)], runtime, |q: Quantum, out| {
-        if out == QuantumOutcome::Completed && q.sender.send_pieces(q.body).is_ok() { let _ = q.sender.complete(); }
-        else { let _ = q.sender.reset(ProtocolError::InternalError); }
-    })?;
+    spec.stage(StageSpec {
+        name: "echo",
+        ordered: None,
+        lanes: vec![],
+    });
+    let runtime = GraphRuntime {
+        stages: lake.clone(),
+        completions: completions.clone(),
+        lanes: lanes.clone(),
+        retries: Arc::new(RetryCounts::default()),
+        retry_backstop: DEFAULT_RETRY_BACKSTOP,
+    };
+    let graph = StageGraph::new(
+        spec,
+        vec![Arc::new(EchoStage)],
+        runtime,
+        |quantum: Quantum, outcome| {
+            if outcome == QuantumOutcome::Completed
+                && quantum.sender.send_pieces(quantum.body).is_ok()
+            {
+                let _ = quantum.sender.complete();
+            } else {
+                let _ = quantum.sender.reset(ProtocolError::InternalError);
+            }
+        },
+    )?;
 
-    let cfg = HttpServerConfig { tcp_bind: Some("127.0.0.1:0".parse()?), ..HttpServerConfig::default() };
-    let server = EuhedralHttpServer::serve(cfg, &lattice, &io, &completions, AppService { lake: lake.clone(), graph: graph.clone() })?;
+    // 4. HTTP Server: bind listeners and dispatch frames to AppService.
+    let cfg = HttpServerConfig {
+        tcp_bind: Some("127.0.0.1:0".parse()?),
+        ..HttpServerConfig::default()
+    };
+    let service = AppService {
+        lake: lake.clone(),
+        graph: graph.clone(),
+    };
+    let server = EuhedralHttpServer::serve(cfg, &lattice, &io, &completions, service)?;
 
-    let (stopped, done) = { let f = Arc::new(AtomicBool::new(false)); (f.clone(), f) };
-    server.stop(RunnableFrame::new(1, Arc::new(move || done.store(true, Ordering::Release))).into_box());
-    while !stopped.load(Ordering::Acquire) { std::thread::sleep(Duration::from_millis(1)); }
+    // 5. Outward-in shutdown: stop intake, drain work, complete sources, close lattice.
+    let stopped = Arc::new(AtomicBool::new(false));
+    let stopped_flag = stopped.clone();
+    let on_stop = RunnableFrame::new(
+        1,
+        Arc::new(move || stopped_flag.store(true, Ordering::Release)),
+    )
+    .into_box();
+    server.stop(on_stop);
+    while !stopped.load(Ordering::Acquire) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
     lake.complete_gracefully();
-    while graph.live() > 0 || completions.pending() > 0 || io.pending() > 0 { std::thread::sleep(Duration::from_millis(1)); }
+    while graph.live() > 0 || completions.pending() > 0 || io.pending() > 0 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
     completions.complete();
     io.complete();
-    while !lattice.is_drained() { std::thread::sleep(Duration::from_millis(1)); }
+    while !lattice.is_drained() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
     lattice.close();
     drop((graph, lanes));
     Ok(())

@@ -79,18 +79,45 @@ class RepoWikiPublishTest(unittest.TestCase):
                         self.assertIn(frag, slug_to_headings[slug_part], f"{fname}:{ln}: bad anchor '{url}'")
 
         # Verify `_Sidebar.md` uses concise labels and CommonMark-compliant `<details>` blocks
-        # (blank line after `<summary>` and blank line before `</details>`).
-        sidebar_lines = gh_rendered["_Sidebar.md"].splitlines()
-        self.assertIn("<details>", sidebar_lines)
+        # (including nested `<details>` inside `Internals`, collapsible `Optimizing Performance`,
+        # top-level `Home` and `Using`, no 4-space code-block indentation, and blank lines around
+        # `<details>`, `<summary>`, and `</details>`).
+        sidebar_text = gh_rendered["_Sidebar.md"]
+        sidebar_lines = sidebar_text.splitlines()
+        self.assertEqual(sidebar_lines[0], "**[Home](Home)**")
+        self.assertIn("### [Using](Using)", sidebar_lines)
+        self.assertNotIn("### [Optimizing](Optimizing)", sidebar_lines)
+        self.assertNotIn("### [Internals](Internals)", sidebar_lines)
+        self.assertIn("<summary><b>Optimizing Performance</b></summary>", sidebar_lines)
+        self.assertIn("<summary><b>Internals</b></summary>", sidebar_lines)
+        for sub_sec in ("Architecture", "Concurrency", "Build & Testing", "Crates"):
+            self.assertIn(f"<summary><b>{sub_sec}</b></summary>", sidebar_lines)
+
+        details_depth = 0
+        max_details_depth = 0
         for idx, line in enumerate(sidebar_lines):
+            self.assertFalse(
+                line.startswith("    "),
+                f"_Sidebar.md:{idx + 1}: 4-space indent creates a CommonMark code block: {line!r}",
+            )
+            if line == "<details>":
+                self.assertEqual(sidebar_lines[idx - 1], "", "blank line required before <details>")
+                details_depth += 1
+                max_details_depth = max(max_details_depth, details_depth)
             if line.startswith("<summary>"):
                 self.assertEqual(sidebar_lines[idx + 1], "", "blank line required after <summary>")
             if line == "</details>":
                 self.assertEqual(sidebar_lines[idx - 1], "", "blank line required before </details>")
+                if idx + 1 < len(sidebar_lines):
+                    self.assertEqual(sidebar_lines[idx + 1], "", "blank line required after </details>")
+                details_depth -= 1
+                self.assertGreaterEqual(details_depth, 0, "unmatched </details>")
             for _s, _e, _bang, label, _inner in W.iter_inline_links(line):
                 self.assertLessEqual(
                     len(label), 28, f"_Sidebar.md label '{label}' exceeds 28-char conciseness budget"
                 )
+        self.assertEqual(details_depth, 0, "unclosed <details> block in _Sidebar.md")
+        self.assertEqual(max_details_depth, 2, "expected nested <details> depth 2 for Internals")
 
 
 class WikiTransformTest(unittest.TestCase):
@@ -167,8 +194,9 @@ class WikiTransformTest(unittest.TestCase):
         self.assertIn("[model]: Using-Execution-Model#core-rules", rendered["Internals.md"])
         self.assertLess(
             rendered["_Sidebar.md"].index("### [Using](Using)"),
-            rendered["_Sidebar.md"].index("### [Internals](Internals)"),
+            rendered["_Sidebar.md"].index("<summary><b>Internals</b></summary>"),
         )
+        self.assertIn("- [Overview](Internals)", rendered["_Sidebar.md"])
 
     def test_rejects_broken_links_anchors_line_bounds_and_escapes(self) -> None:
         cases = [
