@@ -65,17 +65,23 @@ class Repo:
             self.write(extra, "added by the merge")
         return self.commit("merge")
 
-    def run(self, sha, head=None, before=None, pull=None, status=None):
+    def run(self, sha, head=None, before=None, pull=None, runs=None, jobs=None):
         """decide() for a push of `sha`, with the forge answering `pull` and `status` (defaults: all good)."""
         head = head or self.head
         pull = pull if pull is not None else {
             "number": 7, "merged": True, "merge_commit_sha": sha, "base": {"ref": "main"}, "head": {"sha": head}}
-        status = status if status is not None else {"statuses": [{"context": M.CI_CONTEXT, "status": "success"}]}
+        run = {"id": 5, "path": "ci.yml@refs/pull/7/head", "event": "pull_request", "head_sha": head,
+               "status": "completed", "conclusion": "success"}
+        job = {"id": 9, "name": "ci-ok", "run_id": 5, "head_sha": head, "status": "completed", "conclusion": "success"}
+        runs = runs if runs is not None else {"workflow_runs": [run]}
+        jobs = jobs if jobs is not None else {"jobs": [job]}
         urls = []
 
         def get(url, token):
             urls.append(url)
-            return (200, pull) if url.endswith("/pull") else (200, status)
+            if url.endswith("/pull"):
+                return 200, pull
+            return (200, jobs) if "/jobs" in url else (200, runs)
 
         env = {**ENV, "GITHUB_SHA": sha, "BEFORE": before or self.before}
         skip, reason = M.decide(env, get, lambda *a: self.git(*a))
@@ -94,7 +100,9 @@ class Decide(unittest.TestCase):
         self.assertTrue(skip, reason)
         self.assertIn("#7", reason)
         self.assertEqual(urls[0], f"http://forge.example/api/v1/repos/euhedral/RustEE/commits/{merge}/pull")
-        self.assertTrue(urls[1].startswith(f"http://forge.example/api/v1/repos/euhedral/RustEE/commits/{self.repo.head}/status"))
+        actions = "http://forge.example/api/v1/repos/euhedral/RustEE/actions"
+        self.assertTrue(urls[1].startswith(f"{actions}/runs?head_sha={self.repo.head}&event=pull_request"))
+        self.assertTrue(urls[2].startswith(f"{actions}/runs/5/jobs"))
 
     def test_a_merge_that_adds_a_file_of_its_own_runs(self):
         skip, reason, _ = self.repo.run(self.repo.merge(extra="evil"))
@@ -109,16 +117,35 @@ class Decide(unittest.TestCase):
         self.repo.git("checkout", "-q", "topic")
         self.assertFalse(self.repo.run(self.repo.head, before=self.repo.git("rev-parse", "HEAD~1"))[0])
 
-    def test_a_head_without_a_passing_ci_ok_runs(self):
+    def test_a_head_without_a_passing_ci_ok_run_runs(self):
         merge = self.repo.merge()
-        ok = M.CI_CONTEXT
-        for status in ({"statuses": []}, {"statuses": [{"context": ok, "status": "failure"}]},
-                       {"statuses": [{"context": ok, "status": "success"}, {"context": ok, "status": "pending"}]},
-                       {"statuses": [{"context": "ci / workspace (pull_request)", "status": "success"}]},
-                       {"statuses": None}, {}):
-            skip, reason, _ = self.repo.run(merge, status=status)
-            self.assertFalse(skip, status)
-            self.assertIn("passing", reason)
+        head = self.repo.head
+        run = {"id": 5, "path": "ci.yml@refs/pull/7/head", "event": "pull_request", "head_sha": head,
+               "status": "completed", "conclusion": "success"}
+        job = {"id": 9, "name": "ci-ok", "run_id": 5, "head_sha": head, "status": "completed", "conclusion": "success"}
+        cases = {
+            "no run": ({"workflow_runs": []}, None),
+            "run failed": ({"workflow_runs": [{**run, "conclusion": "failure"}]}, None),
+            "run still running": ({"workflow_runs": [{**run, "status": "in_progress", "conclusion": None}]}, None),
+            "wrong event": ({"workflow_runs": [{**run, "event": "push"}]}, None),
+            "wrong sha": ({"workflow_runs": [{**run, "head_sha": OTHER}]}, None),
+            "another workflow": ({"workflow_runs": [{**run, "path": "wiki-sync.yml@refs/heads/main"}]}, None),
+            "newest run failed": ({"workflow_runs": [run, {**run, "id": 6, "conclusion": "failure"}]},
+                                   {"jobs": [{**job, "run_id": 6}]}),
+            "no run list": ({}, None),
+            "ci-ok failed": (None, {"jobs": [{**job, "conclusion": "failure"}]}),
+            "ci-ok skipped": (None, {"jobs": [{**job, "conclusion": "skipped"}]}),
+            "ci-ok running": (None, {"jobs": [{**job, "status": "in_progress", "conclusion": None}]}),
+            "ci-ok of another run": (None, {"jobs": [{**job, "run_id": 4}]}),
+            "ci-ok at another sha": (None, {"jobs": [{**job, "head_sha": OTHER}]}),
+            "another job passed": (None, {"jobs": [{**job, "name": "workspace"}]}),
+            "no jobs": (None, {"jobs": []}),
+            "no job list": (None, {}),
+        }
+        for name, (runs, jobs) in cases.items():
+            skip, reason, _ = self.repo.run(merge, runs=runs, jobs=jobs)
+            self.assertFalse(skip, name)
+            self.assertIn("ci.yml", reason, name)
 
     def test_the_forge_not_naming_this_merge_runs(self):
         merge = self.repo.merge()

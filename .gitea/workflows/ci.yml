@@ -79,7 +79,7 @@ jobs:
 
       # Decides, before anything is installed, whether this push only merges a pull request that passed CI (the forge names
       # it, the merge commit has the previous main and the pull request head as its parents and adds nothing to their
-      # merge, and the head's `ci-ok` passed). Only then are the steps below skipped (and, as `any` is then `false`, every
+      # merge, and the head's `ci.yml` run and its `ci-ok` job succeeded). Only then are the steps below skipped (and, as `any` is then `false`, every
       # later job); any error or doubt runs the pipeline. A direct push to main is not a merge and runs it.
       - name: Skip the push that merges a pull request (gitea)
         id: merge
