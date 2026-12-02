@@ -79,6 +79,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2026-12-01 | io, ci | `api` | Additive | Add zero-allocation `IoFrame` completions, `OwnedSlice`/`VectoredBuf` vectored sends, `set_tcp_nodelay`, UDP `PKTINFO`/ECN/GSO/GRO offload, Linux `SOL_TLS` (`KtlsSock`), and Miri shard | [Entry](docs/changelog/2026-12.md#zero-allocation-ioframe-completions-vectored-sends-udp-offload-and-linux-kernel-tls-on-asyncio-euhedral-io-ci-2026-12-01) |
 | 2026-12-01 | io, net, build | `api` | Additive | Pin sans-IO `bytes`, `rustls`, `aws-lc-rs`, and `quinn-proto` dependencies, update Bazel locks and `BUILD.bazel`, and add `euhedral_net::tls::provider()` | [Entry](docs/changelog/2026-12.md#sans-io-tls-quic-and-bytes-dependencies-and-euhedral_nettlsprovider-euhedral-io-euhedral-net-build-2026-12-01) |
 | 2026-12-01 | data-structures | `api` | Additive | Add fixed power-of-two `U32SlotMap` (`u32 -> usize`) with bitmask indexing and backward-shift deletion to `collections` | [Entry](docs/changelog/2026-12.md#fixed-capacity-open-addressing-u32slotmap-euhedral-data-structures-2026-12-01) |
 | 2026-12-01 | hashing | `api` | Additive | Add 32-bit `XXH32` avalanche mixer (`mix32`, `mix32_with_zero_check`) and `BASE_SEED32` to `hasher_api` | [Entry](docs/changelog/2026-12.md#32-bit-xxhash-avalanche-mixer-mix32-mix32_with_zero_check-and-base_seed32-euhedral-hashing-2026-12-01) |
