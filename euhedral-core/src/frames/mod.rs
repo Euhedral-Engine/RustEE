@@ -498,12 +498,6 @@ impl FrameHeader {
         self.kill_switch.as_ref()
     }
 
-    /// Replaces the kill switch.
-    #[inline]
-    pub(crate) fn set_kill_switch(&mut self, kill_switch: Option<Arc<AtomicBool>>) {
-        self.kill_switch = kill_switch;
-    }
-
     /// False once the kill switch is set. A frame without one is always alive.
     #[inline]
     pub fn is_alive(&self) -> bool {
