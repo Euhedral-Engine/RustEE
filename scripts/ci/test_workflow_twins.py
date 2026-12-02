@@ -1468,11 +1468,12 @@ class Bazel(unittest.TestCase):
 
 class WikiSync(unittest.TestCase):
     def test_wiki_sync_workflows_are_hardened_and_forge_agnostic(self):
+        # Both steps use the job token. The Gitea job's token needs the `wiki` permission to push the wiki repository.
         specs = [
-            (".gitea/workflows/wiki-sync.yml", "sync-gitea-wiki", "arbiter-docker", False),
-            (".github/workflows/wiki-sync.yml", "sync-github-wiki", "ubuntu-latest", True),
+            (".gitea/workflows/wiki-sync.yml", "sync-gitea-wiki", "arbiter-docker", False, {"contents": "write", "wiki": "write"}),
+            (".github/workflows/wiki-sync.yml", "sync-github-wiki", "ubuntu-latest", True, {"contents": "write"}),
         ]
-        for path, job_name, runner, has_timeout in specs:
+        for path, job_name, runner, has_timeout, permissions in specs:
             with self.subTest(path):
                 with open(os.path.join(ROOT, path), encoding="ascii") as f:
                     raw = f.read()
@@ -1483,7 +1484,7 @@ class WikiSync(unittest.TestCase):
 
                 doc = load(path)
                 self.assertEqual(doc["name"], "wiki-sync")
-                self.assertEqual(doc["permissions"], {"contents": "write"})
+                self.assertEqual(doc["permissions"], permissions)
                 self.assertEqual(doc["on"]["push"]["branches"], ["main"])
                 self.assertIn("wiki/**", doc["on"]["push"]["paths"])
                 self.assertIn("scripts/ci/publish_wiki.py", doc["on"]["push"]["paths"])
@@ -1507,6 +1508,8 @@ class WikiSync(unittest.TestCase):
                     self.assertNotIn("git config", s["run"], s["name"])
                 self.assertEqual(checkout["env"], CHECK_REPO_CHECKOUT_ENV)
                 self.assertEqual(checkout["run"], CHECK_REPO_CHECKOUT_RUN)
+                self.assertEqual(checkout["env"]["FORGE_TOKEN"], "${{ github.token }}")
+                self.assertEqual(publish["env"]["FORGE_TOKEN"], "${{ github.token }}")
 
 
 if __name__ == "__main__":
