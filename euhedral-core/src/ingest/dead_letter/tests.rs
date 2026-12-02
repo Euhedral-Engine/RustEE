@@ -164,6 +164,20 @@ fn an_alive_frame_reaches_the_handler_with_its_reason() {
 }
 
 #[test]
+fn a_wrapper_takes_the_routing_hash_of_its_frame_and_is_unordered() {
+    let (counts, seen, sink) = (Arc::default(), Seen::new(8), new_sink());
+    let handle = handle_for(&sink, &seen);
+    let inner = probe(7, &counts, None);
+    let expected = inner.header().routing_hash();
+    assert_ne!(expected, 0);
+    handle.send(inner, DeadLetterReason::SourceDropped);
+    let wrappers = pull_all(&sink);
+    assert_eq!(wrappers.len(), 1);
+    assert_eq!(wrappers[0].header().routing_hash(), expected);
+    assert!(!wrappers[0].header().is_ordered());
+}
+
+#[test]
 fn a_frame_killed_after_send_is_dropped_without_the_handler() {
     let (counts, seen, sink) = (Arc::default(), Seen::new(1), new_sink());
     let handle = handle_for(&sink, &seen);
