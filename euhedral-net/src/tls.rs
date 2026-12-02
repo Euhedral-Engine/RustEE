@@ -789,9 +789,6 @@ pub fn ktls_probe_supports_suite(probe: KtlsProbe, suite: SupportedCipherSuite) 
     }
 }
 
-/// Converts a single direction's `rustls` traffic secrets into [`KtlsCipherInfo`], splitting the
-/// 12-byte AES-GCM IV into `salt: [u8; 4]` + `iv: [u8; 8]` per `/usr/include/linux/tls.h`.
-#[cfg(any(target_os = "linux", target_os = "android", windows))]
 /// Computes a disjoint starting 8-byte explicit IV for Linux kTLS TLS 1.2 AES-GCM TX.
 ///
 /// `rustls` seals TLS 1.2 handshake records (such as `Finished` at seq 0) by XORing `seq` with
@@ -2565,8 +2562,8 @@ mod tests {
 
         // Coalesced [NST, NST] pushes total tickets to 3 > max 2 -> TooManyTlsTickets!
         let two_more_tickets = [
-            4, 0, 0, 1, 0x01, // ticket #2 (ok)
-            4, 0, 0, 1, 0x02, // ticket #3 (exceeds cap 2)
+            4, 0, 0, 1, 0x01, // ticket 2 (ok)
+            4, 0, 0, 1, 0x02, // ticket 3 (exceeds cap 2)
         ];
         assert!(matches!(
             driver.handle_ktls_record(TlsRecordType::HANDSHAKE, &two_more_tickets),
