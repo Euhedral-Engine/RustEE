@@ -166,7 +166,7 @@ ready queue stays bounded by in-flight submissions, while `request` and `pull` e
 that finds a hand-out running banks its demand and leaves a wakeup, which the next `request` serves (a `pull` pushes
 nothing, so it does not serve it as it lets go). When the last reference to an `AsyncIo` drops, every continuation
 frame that was already reaped and not yet handed out (held or ready) is given up in hand-out order: an alive one goes to
-the `AsyncIoOptions::dead_letters` queue if one is set, and any other is dropped plainly, with no lifecycle method run on
+the `AsyncIoOptions::dead_letters` handle if one is set, and any other is dropped plainly, with no lifecycle method run on
 the dropping thread (panics in a frame's `Drop` are contained so remaining frames still drain and unwinding drops do not
 abort), while unreaped operations still in flight in the engine run no continuation.
 
@@ -285,7 +285,7 @@ assert_eq!(io.backend(), IoBackend::Iocp);
   is in a kernel that could still write them (the io_uring engine leaks them instead). Any continuation frames already
   reaped and waiting in the source (held by a pull's `stop`, or ready) are given up in hand-out order on drop, and none
   is finalized there: an alive frame goes to the `DeadLetterHandle` in `AsyncIoOptions::dead_letters` (its
-  `DeadLetterQueue` runs a handler on a lattice worker with `DeadLetterReason::SourceDropped`), and a frame that is not
+  handler runs on a lattice worker with `DeadLetterReason::SourceDropped`), and a frame that is not
   alive, or any frame when no handle is set (the default), is dropped plainly. `execute`, `do_finally`,
   `do_finally_with_error` and `recycle` never run for them on the dropping thread, so a frame whose `do_finally` does
   forward work when alive does not run it at teardown. A panic in a frame's `Drop` is contained.
