@@ -915,6 +915,38 @@ impl H3Conn {
         Ok(())
     }
 
+    /// Locally resets both halves of an active HTTP/3 request stream (`RESET_STREAM` +
+    /// `STOP_SENDING`) with `code` and removes it from the connection stream table.
+    pub fn reset_stream(
+        &mut self,
+        quic: &mut QuinnConnection,
+        stream_id: u64,
+        code: H3ErrorCode,
+    ) -> Result<(), H3SendError> {
+        if self.closed_error.is_some() {
+            return Err(H3SendError::ConnectionClosed);
+        }
+        let slot = *self
+            .stream_map
+            .get(&stream_id)
+            .ok_or(H3SendError::StreamNotFound(stream_id))?;
+        let id = self
+            .streams
+            .get(slot)
+            .ok_or(H3SendError::StreamNotFound(stream_id))?
+            .stream_id;
+        let varint = code.to_varint();
+        let _ = quic.send_stream(id).reset(varint);
+        let _ = quic.recv_stream(id).stop(varint);
+        self.remove_stream(id);
+        Ok(())
+    }
+
+    /// Returns the IDs of all currently active HTTP/3 request streams on this connection.
+    pub fn active_stream_ids(&self) -> Vec<u64> {
+        self.stream_map.keys().copied().collect()
+    }
+
     /// Replenishes demand-driven read credit for `stream_id` and immediately resumes reading from
     /// `quinn_proto::RecvStream` (emitting `MAX_STREAM_DATA` only as bytes are actually read).
     pub fn credit_stream_recv(
@@ -2387,6 +2419,43 @@ impl H3EndpointCore {
         };
         self.drive_connection(handle, now, 1, events, transmits);
         Some(reject_ge_id)
+    }
+
+    /// Updates the QUIC [`quinn_proto::ServerConfig`] used for future accepted connections while
+    /// leaving existing connections untouched (`ES-7`).
+    pub fn set_server_config(&mut self, server_config: Option<Arc<QuinnServerConfig>>) {
+        self.endpoint.set_server_config(server_config.clone());
+        self.server_config = server_config;
+    }
+
+    /// Returns all currently active [`ConnectionHandle`]s.
+    pub fn active_handles(&self) -> Vec<ConnectionHandle> {
+        self.conns
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, slot)| slot.as_ref().map(|_| ConnectionHandle(idx)))
+            .collect()
+    }
+
+    /// Locally resets one HTTP/3 request stream on `handle` with `code` and flushes transmits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reset_stream(
+        &mut self,
+        handle: ConnectionHandle,
+        now: Instant,
+        stream_id: u64,
+        code: H3ErrorCode,
+        events: &mut Vec<H3EndpointEvent>,
+        transmits: &mut Vec<H3Transmit>,
+    ) -> Result<(), H3SendError> {
+        let slot = self
+            .conns
+            .get_mut(handle.0)
+            .and_then(Option::as_mut)
+            .ok_or(H3SendError::ConnectionClosed)?;
+        slot.h3.reset_stream(&mut slot.quic, stream_id, code)?;
+        self.drive_connection(handle, now, 1, events, transmits);
+        Ok(())
     }
 
     /// Explicitly closes a QUIC connection with an HTTP/3 error code and drives its drain.

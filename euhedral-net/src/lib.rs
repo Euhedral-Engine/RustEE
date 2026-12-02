@@ -12,6 +12,8 @@ mod connection;
 pub mod dns;
 pub mod error;
 pub mod frame;
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
+pub mod http_server;
 pub mod message;
 pub mod parse;
 pub mod piece;

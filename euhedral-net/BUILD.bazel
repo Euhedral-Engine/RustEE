@@ -255,6 +255,54 @@ rust_test(
 )
 
 rust_test(
+    name = "http_server_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_features = [
+        "default",
+        "http2",
+        "http3",
+        "tls",
+    ],
+    crate_name = "http_server",
+    crate_root = "tests/http_server.rs",
+    deps = [
+        "//euhedral-core:euhedral_core",
+        "//euhedral-data-structures:euhedral_data_structures",
+        "//euhedral-graph:euhedral_graph_testing",
+        "//euhedral-hardware-utils:euhedral_hardware_utils",
+        "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-io:euhedral_io",
+        ":euhedral_net_testing",
+        "@crates//:aws-lc-rs",
+        "@crates//:bytes",
+        "@crates//:quinn-proto",
+        "@crates//:rustls",
+        "@crates//:rustls-pki-types",
+        "@crates//:rustls-webpki",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/http_server.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
     name = "server_test",
     compile_data = glob(
         [
