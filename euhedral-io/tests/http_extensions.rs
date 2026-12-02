@@ -10,7 +10,8 @@
 )]
 
 use std::io::{self, Read};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+use std::num::NonZeroU16;
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -21,8 +22,10 @@ use bytes::Bytes;
 use euhedral_core::frames::{Frame, FrameBox, FrameHeader, TypedFrame};
 use euhedral_core::generics::LatticeSource;
 use euhedral_io::{
-    AsyncIo, AsyncIoOptions, Cancelled, INLINE_IO_SLICES, IoBackend, IoBuf, IoDone, IoDoneVectored,
-    IoFrame, IoMemory, LimitPassed, MAX_IO_SLICES, OpOptions, OwnedSlice, OwnedSock, VectoredBuf,
+    AsyncIo, AsyncIoOptions, Cancelled, EcnCodepoint, INLINE_IO_SLICES, IoBackend, IoBuf, IoDone,
+    IoDoneVectored, IoFrame, IoMemory, LimitPassed, MAX_IO_SLICES, OpOptions, OwnedSlice,
+    OwnedSock, UdpGsoRejected, UdpRecvDone, UdpSendDone, UdpSendMeta, UdpSocketOptions,
+    VectoredBuf,
 };
 
 struct OutcomeFrame<O> {
@@ -423,6 +426,289 @@ fn zero_limit_recv_frame_with_on_silent_peer_ends_with_limit_passed() {
         );
         assert_eq!(done.buf.bytes.len(), 16);
         assert_eq!(done.buf.filled, 0);
+        assert_eq!(io.pending(), 0);
+    }
+}
+
+fn local_sock_addr(fd: RawFd) -> SocketAddr {
+    // SAFETY: `sockaddr_storage` is plain old data; all zeros is valid.
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut len = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    // SAFETY: `storage` is writable for `len` bytes.
+    let rc =
+        unsafe { libc::getsockname(fd, std::ptr::from_mut(&mut storage).cast(), &raw mut len) };
+    assert_eq!(rc, 0, "getsockname failed: {}", io::Error::last_os_error());
+    match i32::from(storage.ss_family) {
+        libc::AF_INET => {
+            // SAFETY: `AF_INET` storage holds `sockaddr_in`.
+            let sin = unsafe { *std::ptr::from_ref(&storage).cast::<libc::sockaddr_in>() };
+            SocketAddr::from((
+                Ipv4Addr::from(sin.sin_addr.s_addr.to_ne_bytes()),
+                u16::from_be(sin.sin_port),
+            ))
+        }
+        libc::AF_INET6 => {
+            // SAFETY: `AF_INET6` storage holds `sockaddr_in6`.
+            let sin6 = unsafe { *std::ptr::from_ref(&storage).cast::<libc::sockaddr_in6>() };
+            SocketAddr::from((
+                Ipv6Addr::from(sin6.sin6_addr.s6_addr),
+                u16::from_be(sin6.sin6_port),
+            ))
+        }
+        other => panic!("unexpected family {other}"),
+    }
+}
+
+#[test]
+fn udp_bind_send_recv_pktinfo_ecn_gso_and_refusals_over_loopback() {
+    for io in backends_with(euhedral_io::DEFAULT_PIECE) {
+        let (sock_a, caps_a) = io
+            .udp_socket_bind("127.0.0.1:0".parse().unwrap(), UdpSocketOptions::default())
+            .expect("bind UDP v4 A");
+        let (sock_b, caps_b) = io
+            .udp_socket_bind("127.0.0.1:0".parse().unwrap(), UdpSocketOptions::default())
+            .expect("bind UDP v4 B");
+        let addr_a = local_sock_addr(sock_a.as_raw_fd());
+        let addr_b = local_sock_addr(sock_b.as_raw_fd());
+
+        // Refusal: filled > bytes.len() and empty GSO send return frame + buf untouched.
+        let bad_frame = OutcomeFrame::<UdpSendDone>::new(901);
+        let refused = io
+            .send_udp_frame_with(
+                sock_a.as_raw_fd(),
+                IoBuf {
+                    bytes: vec![1, 2],
+                    filled: 3,
+                },
+                UdpSendMeta {
+                    peer: addr_b,
+                    local_ip: None,
+                    ecn: None,
+                    gso_stride: None,
+                },
+                OpOptions::default(),
+                bad_frame,
+            )
+            .unwrap_err();
+        assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(refused.buf.bytes, vec![1, 2]);
+        assert_eq!(refused.then.header().id_hash(), 901);
+
+        let gso_empty = OutcomeFrame::<UdpSendDone>::new(902);
+        let refused = io
+            .send_udp_frame_with(
+                sock_a.as_raw_fd(),
+                IoBuf {
+                    bytes: vec![0; 16],
+                    filled: 0,
+                },
+                UdpSendMeta {
+                    peer: addr_b,
+                    local_ip: None,
+                    ecn: None,
+                    gso_stride: NonZeroU16::new(1200),
+                },
+                OpOptions::default(),
+                gso_empty,
+            )
+            .unwrap_err();
+        assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(refused.then.header().id_hash(), 902);
+
+        // IPv4 send + recv with PKTINFO and ECN via *_frame_with.
+        let payload = b"udp-v4-pktinfo-ecn".to_vec();
+        io.recv_udp_frame_with(
+            sock_b.as_raw_fd(),
+            IoBuf {
+                bytes: vec![0; 256],
+                filled: 0,
+            },
+            OpOptions::default(),
+            OutcomeFrame::<UdpRecvDone>::new(10),
+        )
+        .expect("submit recv_udp_frame_with");
+        io.send_udp_frame_with(
+            sock_a.as_raw_fd(),
+            IoBuf {
+                filled: payload.len(),
+                bytes: payload.clone(),
+            },
+            UdpSendMeta {
+                peer: addr_b,
+                local_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                ecn: Some(EcnCodepoint::Ect0),
+                gso_stride: None,
+            },
+            OpOptions::default(),
+            OutcomeFrame::<UdpSendDone>::new(11),
+        )
+        .expect("submit send_udp_frame_with");
+
+        let mut got_send = false;
+        let mut got_recv = false;
+        for frame in pull_until(&io, 2) {
+            match frame.header().id_hash() {
+                10 => {
+                    let done = frame
+                        .downcast::<OutcomeFrame<UdpRecvDone>>()
+                        .unwrap()
+                        .into_inner()
+                        .1
+                        .outcome
+                        .unwrap();
+                    let meta = done.result.expect("recv_udp ok");
+                    assert_eq!(meta.peer, addr_a);
+                    assert_eq!(meta.bytes_received, payload.len());
+                    assert_eq!(meta.gro_stride, payload.len() as u16);
+                    assert_eq!(&done.buf.bytes[..done.buf.filled], payload.as_slice());
+                    if caps_b.pktinfo_supported {
+                        assert_eq!(meta.local_ip, Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+                    }
+                    if caps_b.ecn_supported {
+                        assert_eq!(meta.ecn, Some(EcnCodepoint::Ect0));
+                    }
+                    got_recv = true;
+                }
+                11 => {
+                    let done = frame
+                        .downcast::<OutcomeFrame<UdpSendDone>>()
+                        .unwrap()
+                        .into_inner()
+                        .1
+                        .outcome
+                        .unwrap();
+                    assert_eq!(done.result.expect("send_udp ok"), payload.len());
+                    got_send = true;
+                }
+                other => panic!("unexpected tag {other}"),
+            }
+        }
+        assert!(got_send && got_recv);
+
+        // GSO batch test (gracefully gated if kernel reports max_gso_segments <= 1 or loopback
+        // rejects GSO with UdpGsoRejected).
+        if caps_a.max_gso_segments > 1 {
+            let batch_len = 2400usize;
+            let batch: Vec<u8> = (0..batch_len).map(|i| (i & 0xFF) as u8).collect();
+            io.send_udp_frame_with(
+                sock_a.as_raw_fd(),
+                IoBuf {
+                    filled: batch_len,
+                    bytes: batch.clone(),
+                },
+                UdpSendMeta {
+                    peer: addr_b,
+                    local_ip: None,
+                    ecn: Some(EcnCodepoint::Ect1),
+                    gso_stride: NonZeroU16::new(1200),
+                },
+                OpOptions::default(),
+                OutcomeFrame::<UdpSendDone>::new(12),
+            )
+            .expect("submit GSO send_udp_frame_with");
+            let send_frame = pull_until(&io, 1).pop().unwrap();
+            let send_done = send_frame
+                .downcast::<OutcomeFrame<UdpSendDone>>()
+                .unwrap()
+                .into_inner()
+                .1
+                .outcome
+                .unwrap();
+            match send_done.result {
+                Ok(sent) => {
+                    assert_eq!(sent, batch_len);
+                    let mut received = Vec::with_capacity(batch_len);
+                    while received.len() < batch_len {
+                        io.recv_udp_frame_with(
+                            sock_b.as_raw_fd(),
+                            IoBuf {
+                                bytes: vec![0; 4096],
+                                filled: 0,
+                            },
+                            OpOptions::default(),
+                            OutcomeFrame::<UdpRecvDone>::new(13),
+                        )
+                        .expect("submit GSO recv");
+                        let rf = pull_until(&io, 1).pop().unwrap();
+                        let rd = rf
+                            .downcast::<OutcomeFrame<UdpRecvDone>>()
+                            .unwrap()
+                            .into_inner()
+                            .1
+                            .outcome
+                            .unwrap();
+                        let rmeta = rd.result.expect("GSO recv ok");
+                        received.extend_from_slice(&rd.buf.bytes[..rmeta.bytes_received]);
+                    }
+                    assert_eq!(received, batch);
+                }
+                Err(err) => {
+                    assert!(
+                        UdpGsoRejected::is(&err),
+                        "unexpected GSO error on {:?}: {err:?}",
+                        io.backend()
+                    );
+                }
+            }
+        }
+
+        // IPv6 loopback test when IPv6 loopback is available on the host.
+        if let (Ok((v6_a, _)), Ok((v6_b, v6_caps_b))) = (
+            io.udp_socket_bind("[::1]:0".parse().unwrap(), UdpSocketOptions::default()),
+            io.udp_socket_bind("[::1]:0".parse().unwrap(), UdpSocketOptions::default()),
+        ) {
+            let v6_addr_a = local_sock_addr(v6_a.as_raw_fd());
+            let v6_addr_b = local_sock_addr(v6_b.as_raw_fd());
+            let msg = b"udp-v6-ecn".to_vec();
+            io.recv_udp_frame_with(
+                v6_b.as_raw_fd(),
+                IoBuf {
+                    bytes: vec![0; 128],
+                    filled: 0,
+                },
+                OpOptions::default(),
+                OutcomeFrame::<UdpRecvDone>::new(20),
+            )
+            .expect("submit v6 recv");
+            io.send_udp_frame_with(
+                v6_a.as_raw_fd(),
+                IoBuf {
+                    filled: msg.len(),
+                    bytes: msg.clone(),
+                },
+                UdpSendMeta {
+                    peer: v6_addr_b,
+                    local_ip: Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+                    ecn: Some(EcnCodepoint::Ce),
+                    gso_stride: None,
+                },
+                OpOptions::default(),
+                OutcomeFrame::<UdpSendDone>::new(21),
+            )
+            .expect("submit v6 send");
+
+            for frame in pull_until(&io, 2) {
+                if frame.header().id_hash() == 20 {
+                    let done = frame
+                        .downcast::<OutcomeFrame<UdpRecvDone>>()
+                        .unwrap()
+                        .into_inner()
+                        .1
+                        .outcome
+                        .unwrap();
+                    let meta = done.result.expect("v6 recv ok");
+                    assert_eq!(meta.peer, v6_addr_a);
+                    assert_eq!(&done.buf.bytes[..meta.bytes_received], msg.as_slice());
+                    if v6_caps_b.pktinfo_supported {
+                        assert_eq!(meta.local_ip, Some(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+                    }
+                    if v6_caps_b.ecn_supported {
+                        assert_eq!(meta.ecn, Some(EcnCodepoint::Ce));
+                    }
+                }
+            }
+        }
+
         assert_eq!(io.pending(), 0);
     }
 }

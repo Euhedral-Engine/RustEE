@@ -9,13 +9,19 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use super::super::{Create, DirEntry, DirEntryKind, OpenSpec};
+use super::super::udp::{UDP_CMSG_BYTES, UDP_CMSG_WORDS};
+use super::super::{
+    Create, DirEntry, DirEntryKind, EcnCodepoint, OpenSpec, UdpCapabilities, UdpSocketOptions,
+};
 use super::sys::{
     BuildError, Cqe, Handle, HandleMode, Overlapped, Packet, RingProbe, STATUS_CANCELLED,
-    STATUS_END_OF_FILE, STATUS_PENDING, SockAddr, Sys, WsaBuf,
+    STATUS_END_OF_FILE, STATUS_PENDING, SockAddr, Sys, WIN_IP_ECN, WIN_IP_PKTINFO, WIN_IPPROTO_IP,
+    WIN_IPPROTO_IPV6, WIN_IPPROTO_UDP, WIN_IPV6_ECN, WIN_IPV6_PKTINFO, WIN_MSG_CTRUNC,
+    WIN_UDP_COALESCED_INFO, WIN_UDP_SEND_MSG_SIZE, WsaBuf, WsaCmsgHdr, WsaMsg, push_win_cmsg,
 };
 
 /// The calls a script can make fail.
@@ -36,10 +42,32 @@ struct SimFile {
     skips_port: bool,
 }
 
+/// Scripted incoming UDP datagram (or GRO coalesced batch) for `Sim::feed_udp`.
+pub(super) struct SimUdpDatagram {
+    pub data: Vec<u8>,
+    pub peer: SocketAddr,
+    pub local_ip: Option<IpAddr>,
+    pub ecn: Option<EcnCodepoint>,
+    pub gro_stride: Option<u16>,
+    pub ctrunc: bool,
+}
+
+/// Recorded outbound UDP send captured by `Sim::send_udp`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SimUdpSent {
+    pub data: Vec<u8>,
+    pub peer: SocketAddr,
+    pub local_ip: Option<IpAddr>,
+    pub ecn: Option<EcnCodepoint>,
+    pub gso_stride: Option<u16>,
+}
+
 #[derive(Default)]
 struct SimSock {
     sent: Vec<u8>,
     incoming: VecDeque<u8>,
+    udp_incoming: VecDeque<SimUdpDatagram>,
+    udp_sent: Vec<SimUdpSent>,
     synchronous: bool,
     nodelay: Option<bool>,
 }
@@ -112,6 +140,10 @@ struct State {
     clock: u64,
     /// Number of `Sys::rename_durable` calls observed.
     durable_renames: usize,
+    /// Capabilities returned by `Sim::udp_socket_bind` (defaults to full support).
+    udp_caps: Option<UdpCapabilities>,
+    /// Rejects the next UDP send carrying a GSO stride with `WSAEINVAL` (10022).
+    reject_next_gso: bool,
 }
 
 type Hook = std::sync::Arc<dyn Fn() + Send + Sync>;
@@ -321,6 +353,27 @@ impl Sim {
     /// Segment lengths submitted to each `send_vectored` call, in call order.
     pub(super) fn vectored_windows(&self) -> Vec<Vec<u32>> {
         self.s().vectored_windows.clone()
+    }
+
+    pub(super) fn feed_udp(&self, sock: Handle, dgram: SimUdpDatagram) {
+        self.s()
+            .socks
+            .get_mut(&sock)
+            .expect("a simulated socket")
+            .udp_incoming
+            .push_back(dgram);
+    }
+
+    pub(super) fn udp_sent(&self, sock: Handle) -> Vec<SimUdpSent> {
+        self.s().socks[&sock].udp_sent.clone()
+    }
+
+    pub(super) fn set_udp_caps(&self, caps: UdpCapabilities) {
+        self.s().udp_caps = Some(caps);
+    }
+
+    pub(super) fn reject_next_gso(&self) {
+        self.s().reject_next_gso = true;
     }
 
     pub(super) fn put_file(&self, path: &Path, data: &[u8]) {
@@ -857,6 +910,250 @@ impl Sys for Sim {
         Ok(())
     }
 
+    unsafe fn send_udp(
+        &self,
+        sock: Handle,
+        msg: *const WsaMsg,
+        ov: *mut Overlapped,
+    ) -> io::Result<()> {
+        let mut s = self.s();
+        Self::scripted(&mut s, Op::SendTo, ov)?;
+        // SAFETY: `msg` is valid per trait contract.
+        let m = unsafe { &*msg };
+        assert!(m.buffer_count == 1 && !m.buffers.is_null());
+        // SAFETY: `m.buffers` points to 1 valid `WsaBuf`.
+        let wbuf = unsafe { *m.buffers };
+        let data = if wbuf.len > 0 {
+            assert!(!wbuf.buf.is_null());
+            // SAFETY: `wbuf.buf` is valid for `wbuf.len` bytes.
+            unsafe { std::slice::from_raw_parts(wbuf.buf.cast_const(), wbuf.len as usize) }.to_vec()
+        } else {
+            Vec::new()
+        };
+        assert!(!m.name.is_null() && m.namelen > 0);
+        let mut sa = SockAddr::empty();
+        // SAFETY: `m.name` holds `m.namelen` bytes of sockaddr.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                m.name.cast_const(),
+                sa.as_mut_ptr(),
+                (m.namelen as usize).min(128),
+            );
+        }
+        let peer = sa.to_socket_addr(m.namelen)?;
+
+        // Parse outbound cmsgs (PKTINFO, ECN, UDP_SEND_MSG_SIZE).
+        let mut local_ip = None;
+        let mut ecn = None;
+        let mut gso_stride = None;
+        let align = size_of::<usize>();
+        let hdr_len = (size_of::<WsaCmsgHdr>() + align - 1) & !(align - 1);
+        let total_ctrl = m.control.len as usize;
+        if !m.control.buf.is_null() && total_ctrl >= hdr_len {
+            let base = m.control.buf.cast_const();
+            let mut off = 0usize;
+            while off + hdr_len <= total_ctrl {
+                // SAFETY: within `m.control.len`.
+                let chdr = unsafe { std::ptr::read_unaligned(base.add(off).cast::<WsaCmsgHdr>()) };
+                if chdr.cmsg_len < hdr_len || off + chdr.cmsg_len > total_ctrl {
+                    break;
+                }
+                let data_len = chdr.cmsg_len - hdr_len;
+                // SAFETY: within `m.control.len`.
+                let cdata = unsafe { base.add(off + hdr_len) };
+                match (chdr.cmsg_level, chdr.cmsg_type) {
+                    (WIN_IPPROTO_IP, WIN_IP_PKTINFO) if data_len >= 4 => {
+                        let mut o = [0u8; 4];
+                        // SAFETY: `data_len >= 4`.
+                        unsafe { std::ptr::copy_nonoverlapping(cdata, o.as_mut_ptr(), 4) };
+                        local_ip = Some(IpAddr::V4(std::net::Ipv4Addr::from(o)));
+                    }
+                    (WIN_IPPROTO_IPV6, WIN_IPV6_PKTINFO) if data_len >= 16 => {
+                        let mut o = [0u8; 16];
+                        // SAFETY: `data_len >= 16`.
+                        unsafe { std::ptr::copy_nonoverlapping(cdata, o.as_mut_ptr(), 16) };
+                        local_ip = Some(IpAddr::V6(std::net::Ipv6Addr::from(o)));
+                    }
+                    (WIN_IPPROTO_IP, WIN_IP_ECN) | (WIN_IPPROTO_IPV6, WIN_IPV6_ECN)
+                        if data_len >= 4 =>
+                    {
+                        let mut val = 0i32;
+                        // SAFETY: `data_len >= 4`.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                cdata,
+                                std::ptr::from_mut(&mut val).cast::<u8>(),
+                                4,
+                            );
+                        }
+                        ecn = EcnCodepoint::from_tos_bits((val & 0xFF) as u8);
+                    }
+                    (WIN_IPPROTO_UDP, WIN_UDP_SEND_MSG_SIZE) if data_len >= 4 => {
+                        let mut val = 0u32;
+                        // SAFETY: `data_len >= 4`.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                cdata,
+                                std::ptr::from_mut(&mut val).cast::<u8>(),
+                                4,
+                            );
+                        }
+                        gso_stride = Some(val as u16);
+                    }
+                    _ => {}
+                }
+                off += (chdr.cmsg_len + align - 1) & !(align - 1);
+            }
+        }
+
+        let result = if gso_stride.is_some() && std::mem::take(&mut s.reject_next_gso) {
+            Err(io::Error::from_raw_os_error(10022))
+        } else if let Some(at) = s.fail_result.iter().position(|(o, _)| *o == Op::SendTo) {
+            Err(s.fail_result.remove(at).unwrap().1)
+        } else {
+            let len = data.len();
+            let sock_state = s.socks.get_mut(&sock).expect("a simulated socket");
+            sock_state.udp_sent.push(SimUdpSent {
+                data,
+                peer,
+                local_ip,
+                ecn,
+                gso_stride,
+            });
+            s.log.push(format!("SendUdp {sock:#x} len {len}"));
+            Ok(len)
+        };
+        Self::finish(&mut s, ov, result);
+        Ok(())
+    }
+
+    unsafe fn recv_udp(
+        &self,
+        sock: Handle,
+        msg: *mut WsaMsg,
+        ov: *mut Overlapped,
+    ) -> io::Result<()> {
+        let mut s = self.s();
+        Self::scripted(&mut s, Op::Recv, ov)?;
+        let result = if let Some(at) = s.fail_result.iter().position(|(o, _)| *o == Op::Recv) {
+            Err(s.fail_result.remove(at).unwrap().1)
+        } else {
+            let dgram = s
+                .socks
+                .get_mut(&sock)
+                .expect("a simulated socket")
+                .udp_incoming
+                .pop_front()
+                .expect("scripted UDP datagram for recv_udp");
+            // SAFETY: `msg` is valid writable `WsaMsg` per trait contract.
+            let m = unsafe { &mut *msg };
+            assert!(m.buffer_count == 1 && !m.buffers.is_null());
+            // SAFETY: `m.buffers` points to 1 valid `WsaBuf`.
+            let wbuf = unsafe { *m.buffers };
+            let copy_len = dgram.data.len().min(wbuf.len as usize);
+            if copy_len > 0 {
+                assert!(!wbuf.buf.is_null());
+                // SAFETY: `wbuf.buf` is writable for `wbuf.len >= copy_len` bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(dgram.data.as_ptr(), wbuf.buf, copy_len);
+                }
+            }
+            let sa = SockAddr::new(dgram.peer);
+            // SAFETY: `m.name` has room for `SockAddr` (`m.namelen >= sa.len()`).
+            unsafe {
+                std::ptr::copy_nonoverlapping(sa.as_ptr(), m.name, sa.len() as usize);
+            }
+            m.namelen = sa.len();
+
+            let mut cmsg_buf = [0u64; UDP_CMSG_WORDS];
+            let mut written = 0usize;
+            if let Some(ip) = dgram.local_ip {
+                match ip {
+                    IpAddr::V4(v4) => {
+                        #[repr(C)]
+                        #[derive(Clone, Copy)]
+                        struct WinInPktinfo {
+                            addr: [u8; 4],
+                            ifindex: u32,
+                        }
+                        push_win_cmsg(
+                            &mut cmsg_buf,
+                            &mut written,
+                            WIN_IPPROTO_IP,
+                            WIN_IP_PKTINFO,
+                            WinInPktinfo {
+                                addr: v4.octets(),
+                                ifindex: 0,
+                            },
+                        );
+                    }
+                    IpAddr::V6(v6) => {
+                        #[repr(C)]
+                        #[derive(Clone, Copy)]
+                        struct WinIn6Pktinfo {
+                            addr: [u8; 16],
+                            ifindex: u32,
+                        }
+                        push_win_cmsg(
+                            &mut cmsg_buf,
+                            &mut written,
+                            WIN_IPPROTO_IPV6,
+                            WIN_IPV6_PKTINFO,
+                            WinIn6Pktinfo {
+                                addr: v6.octets(),
+                                ifindex: 0,
+                            },
+                        );
+                    }
+                }
+            }
+            if let Some(ecn) = dgram.ecn {
+                let val = i32::from(ecn.to_tos_bits());
+                if dgram.peer.is_ipv4() {
+                    push_win_cmsg(&mut cmsg_buf, &mut written, WIN_IPPROTO_IP, WIN_IP_ECN, val);
+                } else {
+                    push_win_cmsg(
+                        &mut cmsg_buf,
+                        &mut written,
+                        WIN_IPPROTO_IPV6,
+                        WIN_IPV6_ECN,
+                        val,
+                    );
+                }
+            }
+            if let Some(stride) = dgram.gro_stride {
+                push_win_cmsg(
+                    &mut cmsg_buf,
+                    &mut written,
+                    WIN_IPPROTO_UDP,
+                    WIN_UDP_COALESCED_INFO,
+                    u32::from(stride),
+                );
+            }
+            if dgram.ctrunc || written > m.control.len as usize {
+                m.flags |= WIN_MSG_CTRUNC;
+                m.control.len = 0;
+            } else if written > 0 {
+                assert!(written <= UDP_CMSG_BYTES && !m.control.buf.is_null());
+                // SAFETY: `m.control.buf` is writable for `m.control.len >= written` bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        cmsg_buf.as_ptr().cast::<u8>(),
+                        m.control.buf,
+                        written,
+                    );
+                }
+                m.control.len = written as u32;
+            } else {
+                m.control.len = 0;
+            }
+            s.log.push(format!("RecvUdp {sock:#x} len {copy_len}"));
+            Ok(copy_len)
+        };
+        Self::finish(&mut s, ov, result);
+        Ok(())
+    }
+
     unsafe fn accept(
         &self,
         listener: Handle,
@@ -956,6 +1253,24 @@ impl Sys for Sim {
         sim_sock.nodelay = Some(nodelay);
         s.log.push(format!("set_tcp_nodelay {sock:#x} {nodelay}"));
         Ok(())
+    }
+
+    fn udp_socket_bind(
+        &self,
+        bind: SocketAddr,
+        opts: UdpSocketOptions,
+    ) -> io::Result<(Handle, UdpCapabilities)> {
+        let mut s = self.s();
+        let sock = Self::new_handle(&mut s);
+        s.socks.insert(sock, SimSock::default());
+        let caps = s.udp_caps.unwrap_or(UdpCapabilities {
+            max_gso_segments: 64,
+            gro_supported: opts.enable_gro,
+            pktinfo_supported: opts.enable_pktinfo,
+            ecn_supported: opts.enable_ecn,
+        });
+        s.log.push(format!("udp_socket_bind {sock:#x} {bind}"));
+        Ok((sock, caps))
     }
 
     fn open_file(&self, path: &Path, spec: OpenSpec) -> io::Result<Handle> {

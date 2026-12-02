@@ -69,6 +69,7 @@ pub trait IoFrame<Outcome>: Frame {
 mod linux;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod positional;
+mod udp;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod uring;
 mod vectored;
@@ -81,6 +82,10 @@ mod test_scratch;
 #[cfg(any(windows, test))]
 mod win;
 
+pub use udp::{
+    EcnCodepoint, UdpCapabilities, UdpGsoRejected, UdpRecvDone, UdpRecvMeta, UdpSendDone,
+    UdpSendMeta, UdpSocketOptions,
+};
 pub(crate) use vectored::VectoredCursor;
 pub use vectored::{
     INLINE_IO_SLICES, IoDoneVectored, MAX_IO_SLICES, OwnedSlice, VectoredBuf, VectoredBufIter,
@@ -678,6 +683,13 @@ pub(crate) enum Request {
         sock: usize,
         to: std::net::SocketAddr,
     },
+    SendUdp {
+        sock: usize,
+        meta: UdpSendMeta,
+    },
+    RecvUdp {
+        sock: usize,
+    },
     Connect {
         sock: usize,
         to: std::net::SocketAddr,
@@ -741,6 +753,8 @@ pub(crate) enum Request {
 pub(crate) enum FrameOutcomeKind {
     Io,
     Vectored,
+    UdpSend,
+    UdpRecv,
     Sock,
     Unit,
 }
@@ -753,6 +767,8 @@ pub(crate) enum FrameOutcomeKind {
 pub(crate) enum RawOutcome {
     Io(IoDone),
     Vectored(IoDoneVectored),
+    UdpSend(UdpSendDone),
+    UdpRecv(UdpRecvDone),
     Sock(io::Result<OwnedSock>),
     Unit(io::Result<()>),
 }
@@ -814,12 +830,46 @@ fn deliver_unit_frame<F: IoFrame<io::Result<()>>>(
     typed.into_box()
 }
 
+fn deliver_udp_send_frame<F: IoFrame<UdpSendDone>>(
+    frame: FrameBox,
+    outcome: RawOutcome,
+) -> FrameBox {
+    let RawOutcome::UdpSend(done) = outcome else {
+        unreachable!("IoFrame<UdpSendDone> always receives RawOutcome::UdpSend");
+    };
+    let mut typed = frame.downcast::<F>().unwrap_or_else(|_| {
+        unreachable!("FrameBox concrete type matches deliver_udp_send_frame::<F>")
+    });
+    let (header, body) = typed.parts_mut();
+    body.complete_io(header, done);
+    typed.into_box()
+}
+
+fn deliver_udp_recv_frame<F: IoFrame<UdpRecvDone>>(
+    frame: FrameBox,
+    outcome: RawOutcome,
+) -> FrameBox {
+    let RawOutcome::UdpRecv(done) = outcome else {
+        unreachable!("IoFrame<UdpRecvDone> always receives RawOutcome::UdpRecv");
+    };
+    let mut typed = frame.downcast::<F>().unwrap_or_else(|_| {
+        unreachable!("FrameBox concrete type matches deliver_udp_recv_frame::<F>")
+    });
+    let (header, body) = typed.parts_mut();
+    body.complete_io(header, done);
+    typed.into_box()
+}
+
 /// What continues an operation, as an engine sees it.
 pub(crate) enum Then {
     /// Reads, writes, sends and receives: the buffer and the bytes moved.
     Io(IoThen),
     /// Vectored socket sends: the [`VectoredBuf`] and the bytes moved.
     Vectored(Continuation<IoDoneVectored>),
+    /// UDP datagram or GSO batch send: the buffer and bytes sent.
+    UdpSend(Continuation<UdpSendDone>),
+    /// UDP datagram or GRO batch receive: the buffer and received metadata.
+    UdpRecv(Continuation<UdpRecvDone>),
     /// Accept: a newly accepted socket.
     Sock(Continuation<io::Result<OwnedSock>>),
     /// Open: a newly opened file.
@@ -880,6 +930,22 @@ impl Then {
             frame: frame.into_box(),
             kind: FrameOutcomeKind::Unit,
             deliver: deliver_unit_frame::<F>,
+        }
+    }
+
+    pub(crate) fn udp_send_frame<F: IoFrame<UdpSendDone>>(frame: TypedFrame<F>) -> Self {
+        Self::Frame {
+            frame: frame.into_box(),
+            kind: FrameOutcomeKind::UdpSend,
+            deliver: deliver_udp_send_frame::<F>,
+        }
+    }
+
+    pub(crate) fn udp_recv_frame<F: IoFrame<UdpRecvDone>>(frame: TypedFrame<F>) -> Self {
+        Self::Frame {
+            frame: frame.into_box(),
+            kind: FrameOutcomeKind::UdpRecv,
+            deliver: deliver_udp_recv_frame::<F>,
         }
     }
 }
@@ -1120,6 +1186,34 @@ pub(crate) fn conclude_dir_list(then: Then, result: io::Result<Vec<DirEntry>>) -
     })
 }
 
+/// The continuation's frame for an ended UDP receive, containing panics as [`conclude`] does.
+pub(crate) fn conclude_udp_recv(
+    mut buf: Buf,
+    then: Then,
+    result: io::Result<UdpRecvMeta>,
+) -> FrameBox {
+    catch_continuation(|| {
+        if let Ok(meta) = &result {
+            buf.set_filled(meta.bytes_received);
+        }
+        let Buf::Vec(buf) = buf else {
+            unreachable!("a UDP receive submission always carries an IoBuf")
+        };
+        let done = UdpRecvDone { buf, result };
+        match then {
+            Then::UdpRecv(then) => then(done),
+            Then::Frame {
+                frame,
+                kind: FrameOutcomeKind::UdpRecv,
+                deliver,
+            } => deliver(frame, RawOutcome::UdpRecv(done)),
+            _ => unreachable!(
+                "a UDP receive submission carries Then::UdpRecv or FrameOutcomeKind::UdpRecv"
+            ),
+        }
+    })
+}
+
 thread_local! {
     /// The first completion of no operation a poll met on this thread, until the reap that ran it checks it.
     #[cfg(debug_assertions)]
@@ -1174,6 +1268,24 @@ fn run_continuation(mut buf: Buf, then: Then, fills: bool, result: io::Result<us
             };
             then(IoDoneVectored { buf, result })
         }
+        Then::UdpSend(then) => {
+            let Buf::Vec(buf) = buf else {
+                unreachable!("a Then::UdpSend is paired with an IoBuf")
+            };
+            then(UdpSendDone { buf, result })
+        }
+        Then::UdpRecv(then) => {
+            let Buf::Vec(buf) = buf else {
+                unreachable!("a Then::UdpRecv is paired with an IoBuf")
+            };
+            match result {
+                Err(error) => then(UdpRecvDone {
+                    buf,
+                    result: Err(error),
+                }),
+                Ok(_) => unreachable!("a successful UDP receive must go through conclude_udp_recv"),
+            }
+        }
         Then::Sock(then) => then(result.map(owned_sock)),
         Then::File(then) => then(result.map(owned_file)),
         Then::Unit(then) => then(result.map(|_| ())),
@@ -1211,6 +1323,28 @@ fn run_continuation(mut buf: Buf, then: Then, fills: bool, result: io::Result<us
                         )
                     };
                     RawOutcome::Vectored(IoDoneVectored { buf, result })
+                }
+                FrameOutcomeKind::UdpSend => {
+                    let Buf::Vec(buf) = buf else {
+                        unreachable!("a FrameOutcomeKind::UdpSend submission carries an IoBuf")
+                    };
+                    RawOutcome::UdpSend(UdpSendDone { buf, result })
+                }
+                FrameOutcomeKind::UdpRecv => {
+                    let Buf::Vec(buf) = buf else {
+                        unreachable!("a FrameOutcomeKind::UdpRecv submission carries an IoBuf")
+                    };
+                    match result {
+                        Err(error) => RawOutcome::UdpRecv(UdpRecvDone {
+                            buf,
+                            result: Err(error),
+                        }),
+                        Ok(_) => {
+                            unreachable!(
+                                "a successful UDP receive must go through conclude_udp_recv"
+                            )
+                        }
+                    }
                 }
                 FrameOutcomeKind::Sock => RawOutcome::Sock(result.map(owned_sock)),
                 FrameOutcomeKind::Unit => RawOutcome::Unit(result.map(|_| ())),
@@ -1791,6 +1925,60 @@ fn refused_vectored(refused: SubmitRefused) -> Refused<Continuation<IoDoneVector
         unreachable!("a vectored send submission always carries Then::Vectored")
     };
     Refused { error, then, buf }
+}
+
+fn refused_udp_send(refused: SubmitRefused) -> Refused<Continuation<UdpSendDone>, IoBuf> {
+    let SubmitRefused { error, buf, then } = refused;
+    let Buf::Vec(buf) = buf else {
+        unreachable!("a UDP send submission always carries an IoBuf")
+    };
+    let Then::UdpSend(then) = then else {
+        unreachable!("a UDP send submission always carries Then::UdpSend")
+    };
+    Refused { error, then, buf }
+}
+
+fn refused_udp_recv(refused: SubmitRefused) -> Refused<Continuation<UdpRecvDone>, IoBuf> {
+    let SubmitRefused { error, buf, then } = refused;
+    let Buf::Vec(buf) = buf else {
+        unreachable!("a UDP receive submission always carries an IoBuf")
+    };
+    let Then::UdpRecv(then) = then else {
+        unreachable!("a UDP receive submission always carries Then::UdpRecv")
+    };
+    Refused { error, then, buf }
+}
+
+fn validate_udp_send(buf: &IoBuf, meta: &UdpSendMeta) -> io::Result<()> {
+    if buf.filled > buf.bytes.len() {
+        return Err(invalid("filled is beyond the buffer"));
+    }
+    if buf.filled > MAX_PIECE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("UDP send length {} exceeds maximum {MAX_PIECE}", buf.filled),
+        ));
+    }
+    if meta.gso_stride.is_some() && buf.filled == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a UDP GSO send requires at least 1 byte",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_udp_recv(buf: &IoBuf) -> io::Result<()> {
+    if buf.bytes.len() > MAX_PIECE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "UDP receive buffer length {} exceeds maximum {MAX_PIECE}",
+                buf.bytes.len()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn refused_frame_io<F: Frame>(refused: SubmitRefused) -> Refused<TypedFrame<F>, IoBuf> {
@@ -3048,6 +3236,140 @@ impl AsyncIo {
         {
             self.engine.new_socket(to).map(owned_sock)
         }
+    }
+
+    /// Creates, configures, probes, and binds a non-blocking-ready UDP socket on `bind`, returning
+    /// the owned socket and the kernel offload/ancillary capabilities probed on it.
+    ///
+    /// Nothing is in flight on the returned socket and [`pending`](Self::pending) is unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns the operating system's error if socket creation, required option configuration, or
+    /// binding fails.
+    pub fn udp_socket_bind(
+        &self,
+        bind: SocketAddr,
+        opts: UdpSocketOptions,
+    ) -> io::Result<(OwnedSock, UdpCapabilities)> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            udp::unix::bind_udp_socket(bind, opts)
+        }
+        #[cfg(windows)]
+        {
+            let (raw, caps) = self.engine.udp_socket_bind(bind, opts)?;
+            Ok((owned_sock(raw), caps))
+        }
+    }
+
+    /// Sends one UDP datagram or GSO batch (`buf.bytes[..buf.filled]`) with ancillary metadata
+    /// `meta`, bounded by `options`, returning the [`OpId`] that [`cancel`](Self::cancel) takes.
+    ///
+    /// When `meta.gso_stride` is `Some` and the kernel rejects GSO segmentation, the completion's
+    /// error carries [`UdpGsoRejected`]. On refusal nothing starts, and `then` and `buf` are
+    /// returned intact in [`Refused`].
+    pub fn send_udp_with(
+        &self,
+        socket: RawSock,
+        buf: IoBuf,
+        meta: UdpSendMeta,
+        options: OpOptions,
+        then: Continuation<UdpSendDone>,
+    ) -> Result<OpId, Refused<Continuation<UdpSendDone>, IoBuf>> {
+        if let Err(error) = validate_udp_send(&buf, &meta) {
+            return Err(Refused { error, then, buf });
+        }
+        let sock = raw_sock(socket);
+        self.submit_with(
+            Request::SendUdp { sock, meta },
+            buf.into(),
+            Then::UdpSend(then),
+            options.limit,
+        )
+        .map_err(refused_udp_send)
+    }
+
+    /// As [`send_udp_with`](Self::send_udp_with), delivering [`UdpSendDone`] directly into a
+    /// reusable [`IoFrame`] without allocating a boxed closure.
+    ///
+    /// On refusal nothing starts, and `frame` and `buf` are returned intact in [`Refused`].
+    pub fn send_udp_frame_with<F: IoFrame<UdpSendDone>>(
+        &self,
+        socket: RawSock,
+        buf: IoBuf,
+        meta: UdpSendMeta,
+        options: OpOptions,
+        frame: TypedFrame<F>,
+    ) -> Result<OpId, Refused<TypedFrame<F>, IoBuf>> {
+        if let Err(error) = validate_udp_send(&buf, &meta) {
+            return Err(Refused {
+                error,
+                then: frame,
+                buf,
+            });
+        }
+        let sock = raw_sock(socket);
+        self.submit_with(
+            Request::SendUdp { sock, meta },
+            buf.into(),
+            Then::udp_send_frame(frame),
+            options.limit,
+        )
+        .map_err(refused_frame_io::<F>)
+    }
+
+    /// Receives one UDP datagram (or GRO coalesced batch) into `buf.bytes` along with peer
+    /// address, optional `PKTINFO` local IP, ECN codepoint, and GRO stride, bounded by `options`.
+    ///
+    /// Fails closed if the kernel reports ancillary control-message truncation (`MSG_CTRUNC`). On
+    /// refusal nothing starts, and `then` and `buf` are returned intact in [`Refused`].
+    pub fn recv_udp_with(
+        &self,
+        socket: RawSock,
+        buf: IoBuf,
+        options: OpOptions,
+        then: Continuation<UdpRecvDone>,
+    ) -> Result<OpId, Refused<Continuation<UdpRecvDone>, IoBuf>> {
+        if let Err(error) = validate_udp_recv(&buf) {
+            return Err(Refused { error, then, buf });
+        }
+        let sock = raw_sock(socket);
+        self.submit_with(
+            Request::RecvUdp { sock },
+            buf.into(),
+            Then::UdpRecv(then),
+            options.limit,
+        )
+        .map_err(refused_udp_recv)
+    }
+
+    /// As [`recv_udp_with`](Self::recv_udp_with), delivering [`UdpRecvDone`] directly into a
+    /// reusable [`IoFrame`] without allocating a boxed closure.
+    ///
+    /// On refusal nothing starts, and `frame` and `buf` are returned intact in [`Refused`].
+    pub fn recv_udp_frame_with<F: IoFrame<UdpRecvDone>>(
+        &self,
+        socket: RawSock,
+        buf: IoBuf,
+        options: OpOptions,
+        frame: TypedFrame<F>,
+    ) -> Result<OpId, Refused<TypedFrame<F>, IoBuf>> {
+        if let Err(error) = validate_udp_recv(&buf) {
+            return Err(Refused {
+                error,
+                then: frame,
+                buf,
+            });
+        }
+        let sock = raw_sock(socket);
+        self.submit_with(
+            Request::RecvUdp { sock },
+            buf.into(),
+            Then::udp_recv_frame(frame),
+            options.limit,
+        )
+        .map_err(refused_frame_io::<F>)
     }
 
     /// Enables or disables Nagle's algorithm (`IPPROTO_TCP` / `TCP_NODELAY`) on `socket`.

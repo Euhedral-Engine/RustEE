@@ -6,11 +6,14 @@
 //! engine and its simulated tests build on any platform.
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::super::{DirEntry, OpenSpec};
+use super::super::udp::{UDP_CMSG_BYTES, UDP_CMSG_WORDS};
+use super::super::{
+    DirEntry, EcnCodepoint, OpenSpec, UdpCapabilities, UdpRecvMeta, UdpSendMeta, UdpSocketOptions,
+};
 
 /// A Windows `HANDLE` or `SOCKET`, as its value.
 pub(crate) type Handle = usize;
@@ -30,6 +33,273 @@ impl Default for WsaBuf {
             buf: std::ptr::null_mut(),
         }
     }
+}
+
+/// Portable layout matching Win32 `CMSGHDR` (`cmsg_len: usize`, `cmsg_level: i32`, `cmsg_type: i32`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct WsaCmsgHdr {
+    pub cmsg_len: usize,
+    pub cmsg_level: i32,
+    pub cmsg_type: i32,
+}
+
+/// Portable layout matching Win32 `WSAMSG`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WsaMsg {
+    pub name: *mut u8,
+    pub namelen: i32,
+    pub buffers: *mut WsaBuf,
+    pub buffer_count: u32,
+    pub control: WsaBuf,
+    pub flags: u32,
+}
+
+impl Default for WsaMsg {
+    fn default() -> Self {
+        Self {
+            name: std::ptr::null_mut(),
+            namelen: 0,
+            buffers: std::ptr::null_mut(),
+            buffer_count: 0,
+            control: WsaBuf::default(),
+            flags: 0,
+        }
+    }
+}
+
+pub(crate) const WIN_IPPROTO_IP: i32 = 0;
+pub(crate) const WIN_IPPROTO_IPV6: i32 = 41;
+pub(crate) const WIN_IPPROTO_UDP: i32 = 17;
+pub(crate) const WIN_IP_PKTINFO: i32 = 19;
+pub(crate) const WIN_IPV6_PKTINFO: i32 = 19;
+pub(crate) const WIN_IP_TOS: i32 = 3;
+pub(crate) const WIN_IP_ECN: i32 = 50;
+pub(crate) const WIN_IPV6_TCLASS: i32 = 39;
+pub(crate) const WIN_IPV6_ECN: i32 = 50;
+pub(crate) const WIN_UDP_SEND_MSG_SIZE: i32 = 2;
+pub(crate) const WIN_UDP_COALESCED_INFO: i32 = 3;
+pub(crate) const WIN_MSG_CTRUNC: u32 = 512;
+
+const WIN_CMSG_ALIGN: usize = size_of::<usize>();
+
+const fn win_cmsg_align(n: usize) -> usize {
+    (n + WIN_CMSG_ALIGN - 1) & !(WIN_CMSG_ALIGN - 1)
+}
+
+const WIN_CMSG_HDR_LEN: usize = win_cmsg_align(size_of::<WsaCmsgHdr>());
+
+pub(crate) fn push_win_cmsg<T: Copy>(
+    cmsg_buf: &mut [u64; UDP_CMSG_WORDS],
+    written: &mut usize,
+    level: i32,
+    ty: i32,
+    value: T,
+) {
+    let data_len = size_of::<T>();
+    let cmsg_len = WIN_CMSG_HDR_LEN + data_len;
+    let space = win_cmsg_align(cmsg_len);
+    debug_assert!(
+        *written + space <= UDP_CMSG_BYTES,
+        "Windows UDP cmsg buffer overflow: {} + {space} > {UDP_CMSG_BYTES}",
+        *written
+    );
+    let base = cmsg_buf.as_mut_ptr().cast::<u8>();
+    // SAFETY: `*written + space <= UDP_CMSG_BYTES`, `cmsg_buf` is 8-byte aligned, and `space`
+    // maintains `usize` alignment for `WsaCmsgHdr`.
+    unsafe {
+        let hdr_ptr = base.add(*written).cast::<WsaCmsgHdr>();
+        hdr_ptr.write(WsaCmsgHdr {
+            cmsg_len,
+            cmsg_level: level,
+            cmsg_type: ty,
+        });
+        let data_ptr = base.add(*written + WIN_CMSG_HDR_LEN);
+        std::ptr::copy_nonoverlapping(std::ptr::from_ref(&value).cast::<u8>(), data_ptr, data_len);
+    }
+    *written += space;
+}
+
+/// Encodes `UdpSendMeta` into a Windows `WSACMSGHDR` control buffer, returning bytes written.
+pub(crate) fn encode_win_udp_send_cmsg(
+    cmsg_buf: &mut [u64; UDP_CMSG_WORDS],
+    meta: &UdpSendMeta,
+) -> u32 {
+    cmsg_buf.fill(0);
+    let mut written = 0usize;
+
+    if let Some(local_ip) = meta.local_ip {
+        match local_ip {
+            IpAddr::V4(v4) => {
+                #[repr(C)]
+                #[derive(Clone, Copy)]
+                struct WinInPktinfo {
+                    addr: [u8; 4],
+                    ifindex: u32,
+                }
+                push_win_cmsg(
+                    cmsg_buf,
+                    &mut written,
+                    WIN_IPPROTO_IP,
+                    WIN_IP_PKTINFO,
+                    WinInPktinfo {
+                        addr: v4.octets(),
+                        ifindex: 0,
+                    },
+                );
+            }
+            IpAddr::V6(v6) => {
+                #[repr(C)]
+                #[derive(Clone, Copy)]
+                struct WinIn6Pktinfo {
+                    addr: [u8; 16],
+                    ifindex: u32,
+                }
+                push_win_cmsg(
+                    cmsg_buf,
+                    &mut written,
+                    WIN_IPPROTO_IPV6,
+                    WIN_IPV6_PKTINFO,
+                    WinIn6Pktinfo {
+                        addr: v6.octets(),
+                        ifindex: 0,
+                    },
+                );
+            }
+        }
+    }
+
+    if let Some(ecn) = meta.ecn {
+        let val = i32::from(ecn.to_tos_bits());
+        let is_v4 = match meta.local_ip {
+            Some(IpAddr::V4(_)) => true,
+            Some(IpAddr::V6(_)) => false,
+            None => meta.peer.is_ipv4(),
+        };
+        if is_v4 {
+            push_win_cmsg(cmsg_buf, &mut written, WIN_IPPROTO_IP, WIN_IP_ECN, val);
+        } else {
+            push_win_cmsg(cmsg_buf, &mut written, WIN_IPPROTO_IPV6, WIN_IPV6_ECN, val);
+        }
+    }
+
+    if let Some(stride) = meta.gso_stride {
+        push_win_cmsg(
+            cmsg_buf,
+            &mut written,
+            WIN_IPPROTO_UDP,
+            WIN_UDP_SEND_MSG_SIZE,
+            u32::from(stride.get()),
+        );
+    }
+
+    written as u32
+}
+
+/// Decodes a completed Windows `WSAMSG` UDP receive, failing closed on `MSG_CTRUNC`.
+pub(crate) fn decode_win_udp_recv_msg(
+    addr: &SockAddr,
+    cmsg_buf: &[u64; UDP_CMSG_WORDS],
+    msg: &WsaMsg,
+    bytes_received: usize,
+) -> io::Result<UdpRecvMeta> {
+    if (msg.flags & WIN_MSG_CTRUNC) != 0 {
+        return Err(io::Error::other(
+            "UDP control message buffer truncated (MSG_CTRUNC)",
+        ));
+    }
+    let peer = addr.to_socket_addr(msg.namelen)?;
+    let mut local_ip: Option<IpAddr> = None;
+    let mut ecn: Option<EcnCodepoint> = None;
+    let mut gro_stride: Option<u16> = None;
+
+    let total = (msg.control.len as usize).min(UDP_CMSG_BYTES);
+    if total >= WIN_CMSG_HDR_LEN {
+        let base = cmsg_buf.as_ptr().cast::<u8>();
+        let mut offset = 0usize;
+        while offset + WIN_CMSG_HDR_LEN <= total {
+            // SAFETY: `offset + size_of::<WsaCmsgHdr>() <= total <= UDP_CMSG_BYTES` and `offset`
+            // is `usize`-aligned within `cmsg_buf`.
+            let chdr = unsafe { std::ptr::read_unaligned(base.add(offset).cast::<WsaCmsgHdr>()) };
+            if chdr.cmsg_len < WIN_CMSG_HDR_LEN || offset + chdr.cmsg_len > total {
+                break;
+            }
+            let data_len = chdr.cmsg_len - WIN_CMSG_HDR_LEN;
+            // SAFETY: `offset + WIN_CMSG_HDR_LEN + data_len <= total <= UDP_CMSG_BYTES`.
+            let data = unsafe { base.add(offset + WIN_CMSG_HDR_LEN) };
+            match (chdr.cmsg_level, chdr.cmsg_type) {
+                (WIN_IPPROTO_IP, WIN_IP_PKTINFO) if data_len >= 4 => {
+                    let mut octets = [0u8; 4];
+                    // SAFETY: `data_len >= 4`.
+                    unsafe { std::ptr::copy_nonoverlapping(data, octets.as_mut_ptr(), 4) };
+                    local_ip = Some(IpAddr::V4(Ipv4Addr::from(octets)));
+                }
+                (WIN_IPPROTO_IPV6, WIN_IPV6_PKTINFO) if data_len >= 16 => {
+                    let mut octets = [0u8; 16];
+                    // SAFETY: `data_len >= 16`.
+                    unsafe { std::ptr::copy_nonoverlapping(data, octets.as_mut_ptr(), 16) };
+                    local_ip = Some(IpAddr::V6(Ipv6Addr::from(octets)));
+                }
+                (WIN_IPPROTO_IP, WIN_IP_ECN | WIN_IP_TOS) if data_len >= 1 => {
+                    let tos = if data_len >= 4 {
+                        let mut val = 0i32;
+                        // SAFETY: `data_len >= 4`.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                data,
+                                std::ptr::from_mut(&mut val).cast::<u8>(),
+                                4,
+                            );
+                        }
+                        (val & 0xFF) as u8
+                    } else {
+                        // SAFETY: `data_len >= 1`.
+                        unsafe { *data }
+                    };
+                    ecn = EcnCodepoint::from_tos_bits(tos);
+                }
+                (WIN_IPPROTO_IPV6, WIN_IPV6_ECN | WIN_IPV6_TCLASS) if data_len >= 4 => {
+                    let mut val = 0i32;
+                    // SAFETY: `data_len >= 4`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            data,
+                            std::ptr::from_mut(&mut val).cast::<u8>(),
+                            4,
+                        );
+                    }
+                    ecn = EcnCodepoint::from_tos_bits((val & 0xFF) as u8);
+                }
+                (WIN_IPPROTO_UDP, WIN_UDP_COALESCED_INFO) if data_len >= 4 => {
+                    let mut val = 0u32;
+                    // SAFETY: `data_len >= 4`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            data,
+                            std::ptr::from_mut(&mut val).cast::<u8>(),
+                            4,
+                        );
+                    }
+                    gro_stride = Some(u16::try_from(val).unwrap_or(u16::MAX));
+                }
+                _ => {}
+            }
+            let step = win_cmsg_align(chdr.cmsg_len);
+            if step == 0 {
+                break;
+            }
+            offset += step;
+        }
+    }
+
+    Ok(UdpRecvMeta {
+        peer,
+        local_ip,
+        ecn,
+        gro_stride: gro_stride.unwrap_or_else(|| u16::try_from(bytes_received).unwrap_or(u16::MAX)),
+        bytes_received,
+    })
 }
 
 /// `IORING_VERSION_3`: the version that adds file writes.
@@ -103,6 +373,13 @@ pub(crate) struct SockAddr {
 }
 
 impl SockAddr {
+    pub(crate) fn empty() -> Self {
+        Self {
+            bytes: [0u8; 128],
+            len: 128,
+        }
+    }
+
     pub(crate) fn new(to: SocketAddr) -> Self {
         let mut bytes = [0u8; 128];
         let len = match to {
@@ -139,8 +416,68 @@ impl SockAddr {
         self.bytes.as_ptr()
     }
 
+    pub(crate) fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.bytes.as_mut_ptr()
+    }
+
     pub(crate) fn len(&self) -> i32 {
         self.len
+    }
+
+    pub(crate) fn to_socket_addr(&self, actual_len: i32) -> io::Result<SocketAddr> {
+        if actual_len < 2 || actual_len as usize > self.bytes.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid Windows sockaddr length {actual_len}"),
+            ));
+        }
+        let family = u16::from_ne_bytes([self.bytes[0], self.bytes[1]]);
+        match family {
+            2 => {
+                if actual_len < 16 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("truncated IPv4 sockaddr length {actual_len}"),
+                    ));
+                }
+                let port = u16::from_be_bytes([self.bytes[2], self.bytes[3]]);
+                let ip = Ipv4Addr::new(self.bytes[4], self.bytes[5], self.bytes[6], self.bytes[7]);
+                Ok(SocketAddr::V4(SocketAddrV4::new(ip, port)))
+            }
+            23 => {
+                if actual_len < 28 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("truncated IPv6 sockaddr length {actual_len}"),
+                    ));
+                }
+                let port = u16::from_be_bytes([self.bytes[2], self.bytes[3]]);
+                let flowinfo = u32::from_ne_bytes([
+                    self.bytes[4],
+                    self.bytes[5],
+                    self.bytes[6],
+                    self.bytes[7],
+                ]);
+                let mut octets = [0u8; 16];
+                octets.copy_from_slice(&self.bytes[8..24]);
+                let scope_id = u32::from_ne_bytes([
+                    self.bytes[24],
+                    self.bytes[25],
+                    self.bytes[26],
+                    self.bytes[27],
+                ]);
+                Ok(SocketAddr::V6(SocketAddrV6::new(
+                    Ipv6Addr::from(octets),
+                    port,
+                    flowinfo,
+                    scope_id,
+                )))
+            }
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported Windows sockaddr family {other}"),
+            )),
+        }
     }
 
     #[cfg(test)]
@@ -298,6 +635,29 @@ pub(crate) trait Sys: Send + Sync + 'static {
         to: *const SockAddr,
         ov: *mut Overlapped,
     ) -> io::Result<()>;
+    /// `WSASendMsg` (or `WSASendTo` fallback when no control data is set and `WSASendMsg` is
+    /// unavailable).
+    ///
+    /// # Safety
+    /// As [`read_file`](Self::read_file); `msg` and the buffers/address/control buffer it points
+    /// to remain valid until the packet is dequeued (or the call failed).
+    unsafe fn send_udp(
+        &self,
+        sock: Handle,
+        msg: *const WsaMsg,
+        ov: *mut Overlapped,
+    ) -> io::Result<()>;
+    /// `WSARecvMsg` (or `WSARecvFrom` fallback when `WSARecvMsg` is unavailable).
+    ///
+    /// # Safety
+    /// As [`read_file`](Self::read_file); `msg` and the writable buffers/address/control buffer it
+    /// points to remain valid until the packet is dequeued (or the call failed).
+    unsafe fn recv_udp(
+        &self,
+        sock: Handle,
+        msg: *mut WsaMsg,
+        ov: *mut Overlapped,
+    ) -> io::Result<()>;
     /// `AcceptEx` into `accepted`, with `addr_buf` ([`ACCEPT_BUF`] bytes) for the two addresses.
     ///
     /// # Safety
@@ -341,6 +701,12 @@ pub(crate) trait Sys: Send + Sync + 'static {
     fn update_connect(&self, sock: Handle) -> io::Result<()>;
     /// Sets `IPPROTO_TCP` / `TCP_NODELAY` on `sock`.
     fn set_tcp_nodelay(&self, sock: Handle, nodelay: bool) -> io::Result<()>;
+    /// Creates, configures, probes, and binds an overlapped UDP socket on `bind`.
+    fn udp_socket_bind(
+        &self,
+        bind: SocketAddr,
+        opts: UdpSocketOptions,
+    ) -> io::Result<(Handle, UdpCapabilities)>;
 
     // ---- files, on the OS thread pool
     /// `CreateFileW`, for overlapped I/O. Blocks: the engine calls it on the pool.

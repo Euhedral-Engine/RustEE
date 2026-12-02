@@ -37,10 +37,11 @@ use super::linux::{
     CreateDirAllStack, GETDENTS_BUF_LEN, dir_entry_kind_from_mode, getdents64_chunk,
     parse_getdents64,
 };
+use super::udp::{self, UDP_CMSG_BYTES, UDP_CMSG_WORDS, UdpRecvMeta, UdpSendMeta};
 use super::{
     AsyncIo, Buf, Cancelled, Create, DirEntry, DirEntryKind, Engine, INLINE_IO_SLICES, IoBackend,
     LimitPassed, MAX_PIECE, OpId, OpenSpec, Request, SubmitRefused, Then, VectoredBuf,
-    VectoredCursor, conclude as conclude_io, conclude_dir_list, note_stray,
+    VectoredCursor, conclude as conclude_io, conclude_dir_list, conclude_udp_recv, note_stray,
 };
 
 /// Entries of each ring's submission queue (its completion queue has twice as many).
@@ -447,6 +448,74 @@ impl SendMsgBuf {
     }
 }
 
+/// Inline address, `iovec`, 256-byte aligned `cmsg`, and `msghdr` storage for one UDP `sendmsg` or
+/// `recvmsg` operation inside an `OpCell`.
+///
+/// Populated in place inside `OpSlab::open`'s `build` callback once `Op` rests at its stable
+/// `OpCell` address; never self-referential before insertion into `OpSlab`.
+struct UdpMsgBuf {
+    addr: libc::sockaddr_storage,
+    iovec: libc::iovec,
+    cmsg: [u64; UDP_CMSG_WORDS],
+    msghdr: libc::msghdr,
+}
+
+// SAFETY: `UdpMsgBuf` is owned exclusively by one `Op` inside its `OpCell` (mutated only under
+// `State::Idle` before publication and `State::Busy` on reap); its raw pointers are set only once
+// `Op` rests at its stable `OpCell` address and refer only to fields of `self` and `Op::buf`.
+unsafe impl Send for UdpMsgBuf {}
+
+impl UdpMsgBuf {
+    fn new() -> Self {
+        // SAFETY: `sockaddr_storage`, `iovec`, and `msghdr` are C POD structs; all zeros is valid.
+        unsafe {
+            Self {
+                addr: std::mem::zeroed(),
+                iovec: std::mem::zeroed(),
+                cmsg: [0u64; UDP_CMSG_WORDS],
+                msghdr: std::mem::zeroed(),
+            }
+        }
+    }
+
+    fn prepare_send(&mut self, bytes: &[u8], meta: &UdpSendMeta) -> *const libc::msghdr {
+        let (addr, addr_len) = udp::unix::sockaddr_from_addr(meta.peer);
+        self.addr = addr;
+        self.iovec = libc::iovec {
+            iov_base: bytes.as_ptr().cast_mut().cast(),
+            iov_len: bytes.len(),
+        };
+        // SAFETY: `libc::msghdr` is a C POD struct; all zeros is valid.
+        self.msghdr = unsafe { std::mem::zeroed() };
+        self.msghdr.msg_name = std::ptr::from_mut(&mut self.addr).cast();
+        self.msghdr.msg_namelen = addr_len;
+        self.msghdr.msg_iov = std::ptr::from_mut(&mut self.iovec);
+        self.msghdr.msg_iovlen = 1 as _;
+        udp::unix::encode_send_cmsgs(&mut self.msghdr, &mut self.cmsg, meta);
+        std::ptr::from_ref(&self.msghdr)
+    }
+
+    fn prepare_recv(&mut self, bytes: &mut [u8]) -> *mut libc::msghdr {
+        // SAFETY: `sockaddr_storage` and `msghdr` are C POD structs; all zeros is valid.
+        unsafe {
+            self.addr = std::mem::zeroed();
+            self.msghdr = std::mem::zeroed();
+        }
+        self.cmsg.fill(0);
+        self.iovec = libc::iovec {
+            iov_base: bytes.as_mut_ptr().cast(),
+            iov_len: bytes.len(),
+        };
+        self.msghdr.msg_name = std::ptr::from_mut(&mut self.addr).cast();
+        self.msghdr.msg_namelen = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        self.msghdr.msg_iov = std::ptr::from_mut(&mut self.iovec);
+        self.msghdr.msg_iovlen = 1 as _;
+        self.msghdr.msg_control = self.cmsg.as_mut_ptr().cast();
+        self.msghdr.msg_controllen = UDP_CMSG_BYTES as _;
+        std::ptr::from_mut(&mut self.msghdr)
+    }
+}
+
 enum Kind {
     Read {
         fd: RawFd,
@@ -537,6 +606,17 @@ enum Kind {
         fd: RawFd,
         addr: Box<libc::sockaddr_storage>,
         len: libc::socklen_t,
+    },
+    /// UDP datagram or GSO batch send via `IORING_OP_SENDMSG` with inline cmsg buffer.
+    SendUdp {
+        fd: RawFd,
+        meta: UdpSendMeta,
+        msg: UdpMsgBuf,
+    },
+    /// UDP datagram or GRO batch receive via `IORING_OP_RECVMSG` with inline cmsg buffer.
+    RecvUdp {
+        fd: RawFd,
+        msg: UdpMsgBuf,
     },
     /// As `SendTo`, the address is boxed.
     Connect {
@@ -801,6 +881,18 @@ impl Op {
                     .dest_addr_len(*len)
                     .build()
             }
+            Kind::SendUdp { fd, meta, msg } => {
+                let bytes = self.buf.write_bytes();
+                let msghdr_ptr = msg.prepare_send(bytes, meta);
+                opcode::SendMsg::new(types::Fd(*fd), msghdr_ptr)
+                    .flags(libc::MSG_NOSIGNAL as u32)
+                    .build()
+            }
+            Kind::RecvUdp { fd, msg } => {
+                let bytes = self.buf.bytes_mut();
+                let msghdr_ptr = msg.prepare_recv(bytes);
+                opcode::RecvMsg::new(types::Fd(*fd), msghdr_ptr).build()
+            }
             Kind::Connect { fd, addr, len } => {
                 opcode::Connect::new(types::Fd(*fd), std::ptr::from_ref(&**addr).cast(), *len)
                     .build()
@@ -838,6 +930,7 @@ impl Op {
 enum Outcome {
     Int(io::Result<usize>),
     DirList(io::Result<Vec<DirEntry>>),
+    UdpRecv(io::Result<UdpRecvMeta>),
 }
 
 /// What reached an operation: a completion, or the end of an operation whose next piece never went
@@ -1213,8 +1306,20 @@ impl Ring {
                     Kind::Write { .. } if result == -libc::EINTR => {
                         Step::Resubmit(op.item(user_data, max_piece), op.moved)
                     }
+                    Kind::SendUdp { meta, .. } if result < 0 => {
+                        let error = udp::unix::map_send_error(
+                            io::Error::from_raw_os_error(-result),
+                            meta.gso_stride.is_some(),
+                        );
+                        Step::End(Outcome::Int(Err(error)))
+                    }
                     _ if result < 0 => {
                         Step::End(Outcome::Int(Err(io::Error::from_raw_os_error(-result))))
+                    }
+                    Kind::RecvUdp { msg, .. } => {
+                        let decoded =
+                            udp::unix::decode_recv_msg(&msg.addr, &msg.msghdr, result as usize);
+                        Step::End(Outcome::UdpRecv(decoded))
                     }
                     Kind::Statx { out, .. } => {
                         let len = if out.stx_mask & libc::STATX_SIZE == 0 {
@@ -1337,6 +1442,7 @@ fn conclude(op: Op, outcome: Outcome) -> FrameBox {
             conclude_io(buf, then, fills, result)
         }
         Outcome::DirList(result) => conclude_dir_list(then, result),
+        Outcome::UdpRecv(result) => conclude_udp_recv(buf, then, result),
     }
 }
 
@@ -1579,6 +1685,15 @@ impl Uring {
                     len,
                 }
             }
+            Request::SendUdp { sock, meta } => Kind::SendUdp {
+                fd: sock as RawFd,
+                meta,
+                msg: UdpMsgBuf::new(),
+            },
+            Request::RecvUdp { sock } => Kind::RecvUdp {
+                fd: sock as RawFd,
+                msg: UdpMsgBuf::new(),
+            },
             Request::Connect { sock, to } => {
                 let (addr, len) = socket_address(to);
                 Kind::Connect {

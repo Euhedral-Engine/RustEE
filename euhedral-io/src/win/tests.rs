@@ -4642,3 +4642,313 @@ fn vectored_send_cancel_and_limit_passed_and_buf_leak_and_nodelay_and_io_frame()
     );
     assert_eq!(h.front.pending(), 0);
 }
+
+#[test]
+fn udp_send_recv_pktinfo_ecn_gso_gro_ctrunc_cancel_limit_and_io_frame() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::num::NonZeroU16;
+
+    use super::sim::SimUdpDatagram;
+    use crate::{
+        EcnCodepoint, IoFrame, UdpGsoRejected, UdpRecvDone, UdpSendDone, UdpSendMeta,
+        UdpSocketOptions,
+    };
+
+    struct UdpFrame<O>(Option<O>);
+    impl<O: Send + 'static> Frame for UdpFrame<O> {}
+    impl<O: Send + 'static> IoFrame<O> for UdpFrame<O> {
+        fn complete_io(&mut self, _header: &mut FrameHeader, outcome: O) {
+            self.0 = Some(outcome);
+        }
+    }
+
+    let h = Harness::new();
+    let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let (sock, caps) = h
+        .engine
+        .udp_socket_bind(bind, UdpSocketOptions::default())
+        .unwrap();
+    assert_eq!(caps.max_gso_segments, 64);
+    assert!(caps.gro_supported);
+    assert!(caps.pktinfo_supported);
+    assert!(caps.ecn_supported);
+
+    // 1. Send UDP with PKTINFO, ECN, and GSO stride via IoFrame.
+    let peer: SocketAddr = "127.0.0.1:9000".parse().unwrap();
+    let meta = UdpSendMeta {
+        peer,
+        local_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        ecn: Some(EcnCodepoint::Ect0),
+        gso_stride: NonZeroU16::new(1200),
+    };
+    let send_frame = TypedFrame::new(FrameHeader::new(1), UdpFrame::<UdpSendDone>(None));
+    h.front.pending.fetch_add(1, Ordering::AcqRel);
+    h.engine
+        .submit(
+            Request::SendUdp { sock, meta },
+            IoBuf {
+                bytes: vec![0xAB; 2400],
+                filled: 2400,
+            }
+            .into(),
+            Then::udp_send_frame(send_frame),
+            None,
+            &Cell::new(false),
+        )
+        .unwrap();
+    let mut frames = Vec::new();
+    h.front.reap(
+        &*h.engine,
+        &mut |f| frames.push(f),
+        &mut |_| false,
+        u64::MAX,
+    );
+    let done = frames
+        .pop()
+        .unwrap()
+        .downcast::<UdpFrame<UdpSendDone>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .unwrap();
+    assert_eq!(done.result.unwrap(), 2400);
+    let sent = h.sim.udp_sent(sock);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].peer, peer);
+    assert_eq!(sent[0].local_ip, Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    assert_eq!(sent[0].ecn, Some(EcnCodepoint::Ect0));
+    assert_eq!(sent[0].gso_stride, Some(1200));
+
+    // 2. Kernel GSO rejection maps to UdpGsoRejected.
+    h.sim.reject_next_gso();
+    let gso_frame = TypedFrame::new(FrameHeader::new(2), UdpFrame::<UdpSendDone>(None));
+    h.front.pending.fetch_add(1, Ordering::AcqRel);
+    h.engine
+        .submit(
+            Request::SendUdp { sock, meta },
+            IoBuf {
+                bytes: vec![0xCD; 2400],
+                filled: 2400,
+            }
+            .into(),
+            Then::udp_send_frame(gso_frame),
+            None,
+            &Cell::new(false),
+        )
+        .unwrap();
+    h.front.reap(
+        &*h.engine,
+        &mut |f| frames.push(f),
+        &mut |_| false,
+        u64::MAX,
+    );
+    let gso_done = frames
+        .pop()
+        .unwrap()
+        .downcast::<UdpFrame<UdpSendDone>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .unwrap();
+    let gso_err = gso_done.result.unwrap_err();
+    assert!(
+        UdpGsoRejected::is(&gso_err),
+        "expected UdpGsoRejected, got {gso_err:?}"
+    );
+
+    // 3. Receive coalesced GRO datagram with IPv6 PKTINFO and ECN via IoFrame.
+    let v6_peer: SocketAddr = "[::1]:4433".parse().unwrap();
+    h.sim.feed_udp(
+        sock,
+        SimUdpDatagram {
+            data: vec![0x55; 2400],
+            peer: v6_peer,
+            local_ip: Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+            ecn: Some(EcnCodepoint::Ce),
+            gro_stride: Some(1200),
+            ctrunc: false,
+        },
+    );
+    let recv_frame = TypedFrame::new(FrameHeader::new(3), UdpFrame::<UdpRecvDone>(None));
+    h.front.pending.fetch_add(1, Ordering::AcqRel);
+    h.engine
+        .submit(
+            Request::RecvUdp { sock },
+            IoBuf {
+                bytes: vec![0u8; 4096],
+                filled: 0,
+            }
+            .into(),
+            Then::udp_recv_frame(recv_frame),
+            None,
+            &Cell::new(false),
+        )
+        .unwrap();
+    h.front.reap(
+        &*h.engine,
+        &mut |f| frames.push(f),
+        &mut |_| false,
+        u64::MAX,
+    );
+    let recv_done = frames
+        .pop()
+        .unwrap()
+        .downcast::<UdpFrame<UdpRecvDone>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .unwrap();
+    let rmeta = recv_done.result.unwrap();
+    assert_eq!(rmeta.peer, v6_peer);
+    assert_eq!(rmeta.local_ip, Some(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+    assert_eq!(rmeta.ecn, Some(EcnCodepoint::Ce));
+    assert_eq!(rmeta.gro_stride, 1200);
+    assert_eq!(rmeta.bytes_received, 2400);
+    assert_eq!(recv_done.buf.filled, 2400);
+
+    // 4. MSG_CTRUNC fails closed.
+    h.sim.feed_udp(
+        sock,
+        SimUdpDatagram {
+            data: b"trunc".to_vec(),
+            peer,
+            local_ip: None,
+            ecn: None,
+            gro_stride: None,
+            ctrunc: true,
+        },
+    );
+    let ctrunc_frame = TypedFrame::new(FrameHeader::new(4), UdpFrame::<UdpRecvDone>(None));
+    h.front.pending.fetch_add(1, Ordering::AcqRel);
+    h.engine
+        .submit(
+            Request::RecvUdp { sock },
+            IoBuf {
+                bytes: vec![0u8; 64],
+                filled: 0,
+            }
+            .into(),
+            Then::udp_recv_frame(ctrunc_frame),
+            None,
+            &Cell::new(false),
+        )
+        .unwrap();
+    h.front.reap(
+        &*h.engine,
+        &mut |f| frames.push(f),
+        &mut |_| false,
+        u64::MAX,
+    );
+    let ctrunc_done = frames
+        .pop()
+        .unwrap()
+        .downcast::<UdpFrame<UdpRecvDone>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .unwrap();
+    assert!(
+        ctrunc_done
+            .result
+            .unwrap_err()
+            .to_string()
+            .contains("MSG_CTRUNC")
+    );
+
+    // 5. Cancel and LimitPassed on recv_udp_frame.
+    h.sim.hold(true);
+    h.sim.feed_udp(
+        sock,
+        SimUdpDatagram {
+            data: b"late".to_vec(),
+            peer,
+            local_ip: None,
+            ecn: None,
+            gro_stride: None,
+            ctrunc: false,
+        },
+    );
+    let cancel_frame = TypedFrame::new(FrameHeader::new(5), UdpFrame::<UdpRecvDone>(None));
+    h.front.pending.fetch_add(1, Ordering::AcqRel);
+    let id = h
+        .engine
+        .submit(
+            Request::RecvUdp { sock },
+            IoBuf {
+                bytes: vec![0u8; 64],
+                filled: 0,
+            }
+            .into(),
+            Then::udp_recv_frame(cancel_frame),
+            None,
+            &Cell::new(false),
+        )
+        .unwrap();
+    h.engine.cancel(id);
+    h.front.reap(
+        &*h.engine,
+        &mut |f| frames.push(f),
+        &mut |_| false,
+        u64::MAX,
+    );
+    let cancelled = frames
+        .pop()
+        .unwrap()
+        .downcast::<UdpFrame<UdpRecvDone>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .unwrap();
+    assert!(Cancelled::is(&cancelled.result.unwrap_err()));
+
+    h.sim.feed_udp(
+        sock,
+        SimUdpDatagram {
+            data: b"timeout".to_vec(),
+            peer,
+            local_ip: None,
+            ecn: None,
+            gro_stride: None,
+            ctrunc: false,
+        },
+    );
+    let lim_frame = TypedFrame::new(FrameHeader::new(6), UdpFrame::<UdpRecvDone>(None));
+    h.front.pending.fetch_add(1, Ordering::AcqRel);
+    let _id2 = h
+        .engine
+        .submit(
+            Request::RecvUdp { sock },
+            IoBuf {
+                bytes: vec![0u8; 64],
+                filled: 0,
+            }
+            .into(),
+            Then::udp_recv_frame(lim_frame),
+            Some(Duration::from_millis(10)),
+            &Cell::new(false),
+        )
+        .unwrap();
+    h.sim.advance(Duration::from_millis(50));
+    h.front.reap(
+        &*h.engine,
+        &mut |f| frames.push(f),
+        &mut |_| false,
+        u64::MAX,
+    );
+    let timed_out = frames
+        .pop()
+        .unwrap()
+        .downcast::<UdpFrame<UdpRecvDone>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .unwrap();
+    assert!(LimitPassed::is(&timed_out.result.unwrap_err()));
+    assert_eq!(h.front.pending(), 0);
+}

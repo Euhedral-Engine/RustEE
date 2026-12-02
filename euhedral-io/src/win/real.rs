@@ -28,12 +28,15 @@ use windows_sys::Win32::Foundation::{
     INVALID_HANDLE_VALUE, IORING_E_SUBMISSION_QUEUE_FULL, RtlNtStatusToDosError, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Networking::WinSock::{
-    AF_INET, AF_INET6, INVALID_SOCKET, IPPROTO_TCP, LPFN_ACCEPTEX, LPFN_CONNECTEX,
-    SIO_GET_EXTENSION_FUNCTION_POINTER, SO_UPDATE_ACCEPT_CONTEXT, SO_UPDATE_CONNECT_CONTEXT,
-    SOCK_STREAM, SOCKADDR, SOCKADDR_STORAGE, SOCKET, SOL_SOCKET, TCP_NODELAY,
+    AF_INET, AF_INET6, CMSGHDR, INVALID_SOCKET, IP_DONTFRAGMENT, IP_ECN, IP_PKTINFO, IP_RECVTOS,
+    IPPROTO_IP, IPPROTO_IPV6, IPPROTO_TCP, IPPROTO_UDP, IPV6_DONTFRAG, IPV6_ECN, IPV6_PKTINFO,
+    IPV6_RECVTCLASS, IPV6_V6ONLY, LPFN_ACCEPTEX, LPFN_CONNECTEX, LPFN_WSARECVMSG, LPFN_WSASENDMSG,
+    SIO_GET_EXTENSION_FUNCTION_POINTER, SO_RCVBUF, SO_SNDBUF, SO_UPDATE_ACCEPT_CONTEXT,
+    SO_UPDATE_CONNECT_CONTEXT, SOCK_DGRAM, SOCK_STREAM, SOCKADDR, SOCKADDR_STORAGE, SOCKET,
+    SOL_SOCKET, TCP_NODELAY, UDP_RECV_MAX_COALESCED_SIZE, UDP_SEND_MSG_SIZE,
     WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED, WSABUF, WSADATA, WSAID_ACCEPTEX,
-    WSAID_CONNECTEX, WSAIoctl, WSARecv, WSASend, WSASendTo, WSASocketW, WSAStartup, bind,
-    closesocket, getsockname, setsockopt,
+    WSAID_CONNECTEX, WSAID_WSARECVMSG, WSAID_WSASENDMSG, WSAIoctl, WSAMSG, WSARecv, WSARecvFrom,
+    WSASend, WSASendTo, WSASocketW, WSAStartup, bind, closesocket, getsockname, setsockopt,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CREATE_ALWAYS, CREATE_NEW, CreateDirectoryW, CreateFileW,
@@ -59,10 +62,10 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 use windows_sys::Win32::System::Threading::{PTP_CALLBACK_INSTANCE, TrySubmitThreadpoolCallback};
 
-use super::super::{Create, DirEntry, DirEntryKind, OpenSpec};
+use super::super::{Create, DirEntry, DirEntryKind, OpenSpec, UdpCapabilities, UdpSocketOptions};
 use super::sys::{
     ACCEPT_BUF, BuildError, Cqe, Handle, HandleMode, Overlapped, Packet, RingProbe, SockAddr, Sys,
-    WsaBuf, hresult_error, is_nt_warning, socket_status_error, verbatim_path,
+    WsaBuf, WsaCmsgHdr, WsaMsg, hresult_error, is_nt_warning, socket_status_error, verbatim_path,
 };
 
 const _: () = assert!(size_of::<Overlapped>() == size_of::<OVERLAPPED>());
@@ -71,6 +74,21 @@ const _: () = assert!(size_of::<WsaBuf>() == size_of::<WSABUF>());
 const _: () = assert!(align_of::<WsaBuf>() == align_of::<WSABUF>());
 const _: () = assert!(std::mem::offset_of!(WsaBuf, len) == std::mem::offset_of!(WSABUF, len));
 const _: () = assert!(std::mem::offset_of!(WsaBuf, buf) == std::mem::offset_of!(WSABUF, buf));
+const _: () = assert!(size_of::<WsaCmsgHdr>() == size_of::<CMSGHDR>());
+const _: () = assert!(align_of::<WsaCmsgHdr>() == align_of::<CMSGHDR>());
+const _: () = assert!(size_of::<WsaMsg>() == size_of::<WSAMSG>());
+const _: () = assert!(align_of::<WsaMsg>() == align_of::<WSAMSG>());
+const _: () = assert!(std::mem::offset_of!(WsaMsg, name) == std::mem::offset_of!(WSAMSG, name));
+const _: () =
+    assert!(std::mem::offset_of!(WsaMsg, namelen) == std::mem::offset_of!(WSAMSG, namelen));
+const _: () =
+    assert!(std::mem::offset_of!(WsaMsg, buffers) == std::mem::offset_of!(WSAMSG, lpBuffers));
+const _: () = assert!(
+    std::mem::offset_of!(WsaMsg, buffer_count) == std::mem::offset_of!(WSAMSG, dwBufferCount)
+);
+const _: () =
+    assert!(std::mem::offset_of!(WsaMsg, control) == std::mem::offset_of!(WSAMSG, Control));
+const _: () = assert!(std::mem::offset_of!(WsaMsg, flags) == std::mem::offset_of!(WSAMSG, dwFlags));
 
 const ERROR_IO_PENDING: i32 = 997;
 const WSAEINVAL: i32 = 10022;
@@ -339,12 +357,20 @@ struct Extensions {
     ) -> i32,
 }
 
+/// The Winsock UDP message extension functions, loaded once on first UDP socket use.
+struct UdpExtensions {
+    recv_msg: LPFN_WSARECVMSG,
+    send_msg: LPFN_WSASENDMSG,
+}
+
 /// The IoRing entry points, found once for the process.
 static RING: OnceLock<Option<RingApi>> = OnceLock::new();
 /// The ring version the probe created, for the rings the engine creates.
 static RING_VERSION: AtomicI32 = AtomicI32::new(IORING_VERSION_1);
 /// The Winsock extension functions, found once for the process.
 static EXTENSIONS: OnceLock<Extensions> = OnceLock::new();
+/// The Winsock UDP message extension functions, found once for the process.
+static UDP_EXTENSIONS: OnceLock<UdpExtensions> = OnceLock::new();
 /// Winsock 2.2 version word (`MAKEWORD(2, 2)`).
 const WINSOCK_VERSION: u16 = 0x0202;
 /// Process-wide Winsock initialization status (`0` on success, or the `WSAStartup` error code).
@@ -395,6 +421,40 @@ impl RealSys {
         };
         Ok(EXTENSIONS.get_or_init(|| Extensions { accept, connect }))
     }
+
+    fn udp_extensions(&self, sock: Handle) -> &'static UdpExtensions {
+        UDP_EXTENSIONS.get_or_init(|| {
+            let recv_msg = extension_pointer(sock, &WSAID_WSARECVMSG)
+                .ok()
+                .and_then(|addr| {
+                    // SAFETY: `WSAID_WSARECVMSG` returns `LPFN_WSARECVMSG` (non-zero checked in
+                    // `extension_pointer`).
+                    unsafe { std::mem::transmute::<usize, LPFN_WSARECVMSG>(addr) }
+                });
+            let send_msg = extension_pointer(sock, &WSAID_WSASENDMSG)
+                .ok()
+                .and_then(|addr| {
+                    // SAFETY: `WSAID_WSASENDMSG` returns `LPFN_WSASENDMSG` (non-zero checked in
+                    // `extension_pointer`).
+                    unsafe { std::mem::transmute::<usize, LPFN_WSASENDMSG>(addr) }
+                });
+            UdpExtensions { recv_msg, send_msg }
+        })
+    }
+}
+
+fn set_sockopt_u32(sock: SOCKET, level: i32, optname: i32, value: u32) -> io::Result<()> {
+    // SAFETY: `value` is a live `u32` of size `size_of::<u32>()`.
+    let status = unsafe {
+        setsockopt(
+            sock,
+            level,
+            optname,
+            std::ptr::from_ref(&value).cast(),
+            size_of::<u32>() as i32,
+        )
+    };
+    io_status(status)
 }
 
 /// A Winsock extension function's address for `sock`.
@@ -682,6 +742,100 @@ impl Sys for RealSys {
         started(status == 0, ov)
     }
 
+    unsafe fn send_udp(
+        &self,
+        sock: Handle,
+        msg: *const WsaMsg,
+        ov: *mut Overlapped,
+    ) -> io::Result<()> {
+        let ext = self.udp_extensions(sock);
+        if let Some(send_msg) = ext.send_msg {
+            // SAFETY: `WsaMsg` matches `WSAMSG` layout (statically asserted above); caller
+            // guarantees `msg`, its buffers, address, control buffer, and `ov` stay valid until
+            // completion.
+            let status = unsafe {
+                send_msg(
+                    sock as SOCKET,
+                    msg.cast::<WSAMSG>(),
+                    0,
+                    null_mut(),
+                    ov.cast(),
+                    None,
+                )
+            };
+            return started(status == 0, ov);
+        }
+        // Fallback to `WSASendTo` when `WSASendMsg` is unavailable and no control metadata is set.
+        // SAFETY: `msg` is valid per trait contract.
+        let m = unsafe { &*msg };
+        if m.control.len > 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Winsock WSASendMsg is unavailable for ancillary UDP metadata",
+            ));
+        }
+        // SAFETY: `m.buffers` (`m.buffer_count`), `m.name` (`m.namelen`), and `ov` stay valid
+        // until completion per trait contract.
+        let status = unsafe {
+            WSASendTo(
+                sock as SOCKET,
+                m.buffers.cast::<WSABUF>(),
+                m.buffer_count,
+                null_mut(),
+                0,
+                m.name.cast(),
+                m.namelen,
+                ov.cast(),
+                None,
+            )
+        };
+        started(status == 0, ov)
+    }
+
+    unsafe fn recv_udp(
+        &self,
+        sock: Handle,
+        msg: *mut WsaMsg,
+        ov: *mut Overlapped,
+    ) -> io::Result<()> {
+        let ext = self.udp_extensions(sock);
+        if let Some(recv_msg) = ext.recv_msg {
+            // SAFETY: `WsaMsg` matches `WSAMSG` layout (statically asserted above); caller
+            // guarantees `msg` and its writable buffers/address/control buffer stay valid until
+            // completion.
+            let status = unsafe {
+                recv_msg(
+                    sock as SOCKET,
+                    msg.cast::<WSAMSG>(),
+                    null_mut(),
+                    ov.cast(),
+                    None,
+                )
+            };
+            return started(status == 0, ov);
+        }
+        // Fallback to `WSARecvFrom` when `WSARecvMsg` is unavailable.
+        // SAFETY: `msg` is valid per trait contract.
+        let m = unsafe { &mut *msg };
+        m.control.len = 0;
+        // SAFETY: `m.buffers`, `m.name`, `m.namelen`, `m.flags`, and `ov` stay valid until
+        // completion per trait contract.
+        let status = unsafe {
+            WSARecvFrom(
+                sock as SOCKET,
+                m.buffers.cast::<WSABUF>(),
+                m.buffer_count,
+                null_mut(),
+                &raw mut m.flags,
+                m.name.cast(),
+                &raw mut m.namelen,
+                ov.cast(),
+                None,
+            )
+        };
+        started(status == 0, ov)
+    }
+
     unsafe fn accept(
         &self,
         listener: Handle,
@@ -847,6 +1001,134 @@ impl Sys for RealSys {
             )
         };
         io_status(status)
+    }
+
+    fn udp_socket_bind(
+        &self,
+        bind_addr: std::net::SocketAddr,
+        opts: UdpSocketOptions,
+    ) -> io::Result<(Handle, UdpCapabilities)> {
+        ensure_winsock()?;
+        let family = if bind_addr.is_ipv4() {
+            AF_INET
+        } else {
+            AF_INET6
+        };
+        // SAFETY: creates an overlapped, non-inheritable UDP socket.
+        let sock = unsafe {
+            WSASocketW(
+                i32::from(family),
+                SOCK_DGRAM,
+                IPPROTO_UDP,
+                null(),
+                0,
+                WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT,
+            )
+        };
+        if sock == INVALID_SOCKET {
+            return Err(last_error());
+        }
+        let close_on_err = |err: io::Error| -> io::Error {
+            // SAFETY: `sock` was just opened above and not yet returned.
+            unsafe { closesocket(sock) };
+            err
+        };
+
+        if bind_addr.is_ipv6() {
+            let v6only = u32::from(!opts.dual_stack);
+            if let Err(err) = set_sockopt_u32(sock, IPPROTO_IPV6, IPV6_V6ONLY, v6only) {
+                return Err(close_on_err(err));
+            }
+        }
+        if let Some(size) = opts.recv_buf_bytes {
+            let clamped = u32::try_from(size).unwrap_or(i32::MAX as u32);
+            if let Err(err) = set_sockopt_u32(sock, SOL_SOCKET, SO_RCVBUF, clamped) {
+                return Err(close_on_err(err));
+            }
+        }
+        if let Some(size) = opts.send_buf_bytes {
+            let clamped = u32::try_from(size).unwrap_or(i32::MAX as u32);
+            if let Err(err) = set_sockopt_u32(sock, SOL_SOCKET, SO_SNDBUF, clamped) {
+                return Err(close_on_err(err));
+            }
+        }
+        if opts.dont_fragment {
+            if bind_addr.is_ipv4() {
+                let _ = set_sockopt_u32(sock, IPPROTO_IP, IP_DONTFRAGMENT, 1);
+            } else {
+                let _ = set_sockopt_u32(sock, IPPROTO_IPV6, IPV6_DONTFRAG, 1);
+                if opts.dual_stack {
+                    let _ = set_sockopt_u32(sock, IPPROTO_IP, IP_DONTFRAGMENT, 1);
+                }
+            }
+        }
+
+        let pktinfo_supported = if opts.enable_pktinfo {
+            if bind_addr.is_ipv4() {
+                set_sockopt_u32(sock, IPPROTO_IP, IP_PKTINFO, 1).is_ok()
+            } else {
+                let v6 = set_sockopt_u32(sock, IPPROTO_IPV6, IPV6_PKTINFO, 1).is_ok();
+                if opts.dual_stack {
+                    let v4 = set_sockopt_u32(sock, IPPROTO_IP, IP_PKTINFO, 1).is_ok();
+                    v6 && v4
+                } else {
+                    v6
+                }
+            }
+        } else {
+            false
+        };
+
+        let ecn_supported = if opts.enable_ecn {
+            if bind_addr.is_ipv4() {
+                set_sockopt_u32(sock, IPPROTO_IP, IP_RECVTOS, 1).is_ok()
+                    || set_sockopt_u32(sock, IPPROTO_IP, IP_ECN, 1).is_ok()
+            } else {
+                let v6 = set_sockopt_u32(sock, IPPROTO_IPV6, IPV6_RECVTCLASS, 1).is_ok()
+                    || set_sockopt_u32(sock, IPPROTO_IPV6, IPV6_ECN, 1).is_ok();
+                if opts.dual_stack {
+                    let v4 = set_sockopt_u32(sock, IPPROTO_IP, IP_RECVTOS, 1).is_ok()
+                        || set_sockopt_u32(sock, IPPROTO_IP, IP_ECN, 1).is_ok();
+                    v6 && v4
+                } else {
+                    v6
+                }
+            }
+        } else {
+            false
+        };
+
+        let gro_supported = if opts.enable_gro {
+            set_sockopt_u32(sock, IPPROTO_UDP, UDP_RECV_MAX_COALESCED_SIZE, 65536).is_ok()
+        } else {
+            false
+        };
+
+        let max_gso_segments = if set_sockopt_u32(sock, IPPROTO_UDP, UDP_SEND_MSG_SIZE, 0).is_ok() {
+            64
+        } else {
+            1
+        };
+
+        let addr = SockAddr::new(bind_addr);
+        // SAFETY: `addr` holds a valid sockaddr of `addr.len()` bytes.
+        let status = unsafe { bind(sock, addr.as_ptr().cast(), addr.len()) };
+        if status != 0 {
+            return Err(close_on_err(last_error()));
+        }
+
+        // Warm up UDP extension function pointers once on this UDP socket.
+        let _ = self.udp_extensions(sock);
+
+        Ok((
+            sock,
+            UdpCapabilities {
+                max_gso_segments,
+                gro_supported,
+                pktinfo_supported,
+                ecn_supported,
+            },
+        ))
     }
 
     fn open_file(&self, path: &Path, spec: OpenSpec) -> io::Result<Handle> {

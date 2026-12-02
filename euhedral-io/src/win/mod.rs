@@ -57,13 +57,15 @@ use self::handles::{Claim, ClaimToken, HandleStates, RouteState};
 use self::slab::{Asked, End, RouteTag, Slab, SlotCell, State};
 use self::sys::{
     ACCEPT_BUF, BuildError, Cqe, Handle, IORING_VERSION_3, Overlapped, Packet, STATUS_CANCELLED,
-    STATUS_END_OF_FILE, STATUS_PENDING, SockAddr, Sys, WsaBuf, hresult_error, is_end_of_file,
-    is_nt_warning,
+    STATUS_END_OF_FILE, STATUS_PENDING, SockAddr, Sys, WsaBuf, WsaMsg, decode_win_udp_recv_msg,
+    encode_win_udp_send_cmsg, hresult_error, is_end_of_file, is_nt_warning,
 };
+use super::udp::{UDP_CMSG_BYTES, UDP_CMSG_WORDS};
 use super::{
     AsyncIo, AsyncIoOptions, Buf, Cancelled, DirEntry, Engine as EngineTrait, INLINE_IO_SLICES,
     IoBackend, LimitPassed, MAX_PIECE, OpId, OpenSpec, Request, SubmitRefused, Then,
-    VectoredCursor, check_path, conclude as conclude_io, conclude_dir_list, invalid, path_has_nul,
+    UdpCapabilities, UdpGsoRejected, UdpSendMeta, UdpSocketOptions, VectoredCursor, check_path,
+    conclude as conclude_io, conclude_dir_list, conclude_udp_recv, invalid, path_has_nul,
 };
 
 mod handles;
@@ -149,6 +151,77 @@ impl WsaBufStorage {
     }
 }
 
+/// Inline Windows `WSAMSG` + `SockAddr` + `WsaBuf` + 256-byte aligned cmsg buffer stored inside
+/// the pinned `Rec` slot for one `SendUdp` or `RecvUdp` operation.
+struct WinUdpState {
+    addr: SockAddr,
+    wsabuf: WsaBuf,
+    cmsg: [u64; UDP_CMSG_WORDS],
+    msg: WsaMsg,
+}
+
+// SAFETY: `WinUdpState` is owned exclusively by one `Op` in its pinned `SlotCell<Rec>` and
+// mutated only while the slot is `Issuing` or `Busy`; pointers inside `msg` refer only to fields
+// of `self` and `Op::buf`.
+unsafe impl Send for WinUdpState {}
+
+impl WinUdpState {
+    fn new() -> Self {
+        Self {
+            addr: SockAddr::empty(),
+            wsabuf: WsaBuf::default(),
+            cmsg: [0u64; UDP_CMSG_WORDS],
+            msg: WsaMsg::default(),
+        }
+    }
+
+    fn prepare_send(&mut self, bytes: &[u8], meta: &UdpSendMeta) -> *const WsaMsg {
+        self.addr = SockAddr::new(meta.peer);
+        self.wsabuf = WsaBuf {
+            len: u32::try_from(bytes.len()).expect("UDP send len fits u32"),
+            buf: bytes.as_ptr().cast_mut(),
+        };
+        let control_len = encode_win_udp_send_cmsg(&mut self.cmsg, meta);
+        self.msg = WsaMsg {
+            name: self.addr.as_mut_ptr(),
+            namelen: self.addr.len(),
+            buffers: std::ptr::from_mut(&mut self.wsabuf),
+            buffer_count: 1,
+            control: WsaBuf {
+                len: control_len,
+                buf: if control_len > 0 {
+                    self.cmsg.as_mut_ptr().cast::<u8>()
+                } else {
+                    std::ptr::null_mut()
+                },
+            },
+            flags: 0,
+        };
+        std::ptr::from_ref(&self.msg)
+    }
+
+    fn prepare_recv(&mut self, bytes: &mut [u8]) -> *mut WsaMsg {
+        self.addr = SockAddr::empty();
+        self.cmsg.fill(0);
+        self.wsabuf = WsaBuf {
+            len: u32::try_from(bytes.len()).expect("UDP recv len fits u32"),
+            buf: bytes.as_mut_ptr(),
+        };
+        self.msg = WsaMsg {
+            name: self.addr.as_mut_ptr(),
+            namelen: self.addr.len(),
+            buffers: std::ptr::from_mut(&mut self.wsabuf),
+            buffer_count: 1,
+            control: WsaBuf {
+                len: UDP_CMSG_BYTES as u32,
+                buf: self.cmsg.as_mut_ptr().cast::<u8>(),
+            },
+            flags: 0,
+        };
+        std::ptr::from_mut(&mut self.msg)
+    }
+}
+
 /// What an operation does, with the handles it uses.
 enum Kind {
     Read {
@@ -175,6 +248,15 @@ enum Kind {
     },
     SendTo {
         sock: Handle,
+    },
+    SendUdp {
+        sock: Handle,
+        meta: UdpSendMeta,
+        state: WinUdpState,
+    },
+    RecvUdp {
+        sock: Handle,
+        state: WinUdpState,
     },
     Accept {
         listener: Handle,
@@ -228,6 +310,8 @@ impl Kind {
                 | Self::SendVectored { .. }
                 | Self::Recv { .. }
                 | Self::SendTo { .. }
+                | Self::SendUdp { .. }
+                | Self::RecvUdp { .. }
                 | Self::Accept { .. }
                 | Self::Connect { .. }
         )
@@ -291,6 +375,8 @@ impl Op {
                 | Kind::SendVectored { sock: handle, .. }
                 | Kind::Recv { sock: handle }
                 | Kind::SendTo { sock: handle }
+                | Kind::SendUdp { sock: handle, .. }
+                | Kind::RecvUdp { sock: handle, .. }
                 | Kind::Accept { listener: handle }
                 | Kind::Connect { sock: handle },
             ) => Some(*handle),
@@ -454,6 +540,16 @@ enum Call {
         buf: *const u8,
         len: u32,
         to: *const SockAddr,
+        ov: *mut Overlapped,
+    },
+    SendUdp {
+        sock: Handle,
+        msg: *const WsaMsg,
+        ov: *mut Overlapped,
+    },
+    RecvUdp {
+        sock: Handle,
+        msg: *mut WsaMsg,
         ov: *mut Overlapped,
     },
     Accept {
@@ -668,6 +764,17 @@ impl Engine {
     /// Sets `IPPROTO_TCP` / `TCP_NODELAY` on `socket`.
     pub(super) fn set_tcp_nodelay(&self, socket: Handle, nodelay: bool) -> io::Result<()> {
         self.sys.set_tcp_nodelay(socket, nodelay)
+    }
+
+    /// Creates, configures, probes, and binds an overlapped UDP socket on `bind`.
+    pub(super) fn udp_socket_bind(
+        &self,
+        bind: std::net::SocketAddr,
+        opts: UdpSocketOptions,
+    ) -> io::Result<(Handle, UdpCapabilities)> {
+        let (sock, caps) = self.sys.udp_socket_bind(bind, opts)?;
+        self.forget(sock);
+        Ok((sock, caps))
     }
 
     /// An engine over `sys`. Fails if there is no completion port.
@@ -1478,6 +1585,16 @@ impl Engine {
                 // SAFETY: as for a read; `to` points at the record's boxed address.
                 unsafe { sys.send_to(sock, buf, len, to, ov) }
             }
+            Call::SendUdp { sock, msg, ov } => {
+                // SAFETY: the UDP socket is overlapped and joined to the port; `msg` and its
+                // inline address, `WsaBuf`, and cmsg storage live inside the pinned record until
+                // completion.
+                unsafe { sys.send_udp(sock, msg, ov) }
+            }
+            Call::RecvUdp { sock, msg, ov } => {
+                // SAFETY: as for `SendUdp`, with writable payload, address, and cmsg buffers.
+                unsafe { sys.recv_udp(sock, msg, ov) }
+            }
             Call::Accept {
                 listener,
                 accepted,
@@ -1642,6 +1759,20 @@ impl Engine {
                     to,
                     ov,
                 }
+            }
+            Kind::SendUdp { sock, meta, state } => {
+                let sock = *sock;
+                let bytes = op.buf.write_bytes();
+                let msg = state.prepare_send(bytes, meta);
+                reset(ov, 0);
+                Call::SendUdp { sock, msg, ov }
+            }
+            Kind::RecvUdp { sock, state } => {
+                let sock = *sock;
+                let bytes = op.buf.bytes_mut();
+                let msg = state.prepare_recv(bytes);
+                reset(ov, 0);
+                Call::RecvUdp { sock, msg, ov }
             }
             Kind::Accept { listener } => {
                 let listener = *listener;
@@ -1825,8 +1956,9 @@ impl Engine {
             }
             (_, other) => other,
         };
-        let ended = match op.kind {
+        let ended = match &op.kind {
             Kind::Accept { listener } => {
+                let listener = *listener;
                 let accepting = op.accepting.take().expect("an accept's socket");
                 let accepted = ended.and_then(|_| {
                     self.sys.update_accept(accepting.socket, listener)?;
@@ -1840,12 +1972,35 @@ impl Engine {
                     }
                 }
             }
-            Kind::Connect { sock } => ended.and_then(|_| {
-                self.sys.update_connect(sock)?;
-                Ok(0)
-            }),
+            Kind::Connect { sock } => {
+                let sock = *sock;
+                ended.and_then(|_| {
+                    self.sys.update_connect(sock)?;
+                    Ok(0)
+                })
+            }
+            Kind::SendUdp { meta, .. } => match ended {
+                Err(error)
+                    if meta.gso_stride.is_some()
+                        && matches!(error.raw_os_error(), Some(10022 | 31)) =>
+                {
+                    Err(UdpGsoRejected::error())
+                }
+                other => other,
+            },
             _ => ended,
         };
+        if let Kind::RecvUdp { ref state, .. } = op.kind {
+            let udp_res = ended
+                .and_then(|n| decode_win_udp_recv_msg(&state.addr, &state.cmsg, &state.msg, n));
+            let mut op = rec.op.take().expect("an operation in flight");
+            if udp_res.is_err() && partial > 0 {
+                let filled = (op.moved + partial).min(op.buf.len());
+                op.buf.set_filled(filled);
+            }
+            self.release(poller, held, op.deadline);
+            return Some(conclude_udp_recv(op.buf, op.then, udp_res));
+        }
         let mut op = rec.op.take().expect("an operation in flight");
         // A receive or read that failed with a warning (`ERROR_MORE_DATA`, `WSAEMSGSIZE`) still
         // moved bytes: they are in the buffer, and `filled` says how many.
@@ -2186,6 +2341,39 @@ impl EngineTrait for Engine {
                     Self::op(Kind::SendTo { sock }, Route::Port, buf, then).after(join, sock);
                 op.addr = Some(Box::new(SockAddr::new(to)));
                 op
+            }
+            Request::SendUdp { sock, meta } => {
+                if let Err(error) = self.check_handle(sock, true) {
+                    return Err(SubmitRefused { error, buf, then });
+                }
+                let join = self.join_port(sock, true);
+                Self::op(
+                    Kind::SendUdp {
+                        sock,
+                        meta,
+                        state: WinUdpState::new(),
+                    },
+                    Route::Port,
+                    buf,
+                    then,
+                )
+                .after(join, sock)
+            }
+            Request::RecvUdp { sock } => {
+                if let Err(error) = self.check_handle(sock, true) {
+                    return Err(SubmitRefused { error, buf, then });
+                }
+                let join = self.join_port(sock, true);
+                Self::op(
+                    Kind::RecvUdp {
+                        sock,
+                        state: WinUdpState::new(),
+                    },
+                    Route::Port,
+                    buf,
+                    then,
+                )
+                .after(join, sock)
             }
             Request::Accept { listener } => {
                 if let Err(error) = self.check_handle(listener, true) {
