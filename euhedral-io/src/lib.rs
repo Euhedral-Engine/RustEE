@@ -1681,7 +1681,7 @@ impl Drop for Front {
     /// hand-out order: an alive frame goes to the dead-letter queue if one is configured
     /// ([`AsyncIoOptions::dead_letters`]), and any other frame is dropped plainly. No `execute`,
     /// `do_finally`, `do_finally_with_error` or `recycle` runs on the dropping thread: the frame's
-    /// finalizer, if it is to run, runs on a lattice worker, from the queue's handler. A panic from a
+    /// finalizer, if it is to run, runs on a lattice worker, from the handle's handler. A panic from a
     /// frame's `Drop` (or from dropping its payload) is caught, so the remaining frames still
     /// drain and dropping during an unwind cannot abort the process.
     fn drop(&mut self) {

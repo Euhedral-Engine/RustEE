@@ -1,5 +1,5 @@
-//! A dead-letter handle: runs a handler, on a lattice worker, on alive frames a component could not
-//! deliver.
+//! A dead-letter handle. When a component cannot deliver an alive frame, the handle runs a handler
+//! on that frame on a lattice worker.
 //!
 //! A component that holds frames it can no longer hand on (its owner dropped, or completed, with
 //! frames still held) must not finalize them on the thread that happens to drop it. It sends them to
@@ -17,6 +17,7 @@ use crate::frames::{Frame, FrameBox, FrameError, FrameHeader};
 use crate::ingest::QueueIngestSink;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 type Handler = Arc<dyn Fn(FrameBox, DeadLetterReason) + Send + Sync>;
 
@@ -60,6 +61,10 @@ pub struct DeadLetterHandle {
 
 impl DeadLetterHandle {
     /// A handle whose letters go to `sink`, to be passed to `handler` on a worker.
+    ///
+    /// A handler that captures its own sink, or a handle to it, makes a reference cycle while letters
+    /// are queued; only `clear()`, or `complete_gracefully()` once the lattice has drained the queue,
+    /// breaks it.
     pub fn new(
         sink: Arc<QueueIngestSink>,
         handler: impl Fn(FrameBox, DeadLetterReason) + Send + Sync + 'static,
@@ -80,7 +85,8 @@ impl DeadLetterHandle {
         if !frame.is_alive() {
             return;
         }
-        let mut header = FrameHeader::new(0);
+        // The wrapper's own switch, never the frame's: killing a wrapper must not kill the frame's job.
+        let mut header = FrameHeader::with_kill_switch(0, Some(Arc::new(AtomicBool::new(false))));
         header.set_routing_hash(frame.header().routing_hash());
         let wrapper = FrameBox::new(
             header,
