@@ -5,6 +5,11 @@
 # push to main. What the GitHub one has and this lacks: the Windows matrix leg, the `bazel-windows` job (which that
 # workflow runs there), rust-cache, and the manual run's `only_os`.
 #
+# A push to main that is the merge commit of a merged pull request is not run again: `changes` checks first
+# (scripts/ci/merge_push.py: the forge names it, it adds nothing to its parents, the pull request head passed `ci-ok`),
+# skips its own steps and publishes what a change affecting nothing does, so every job skips and `ci-ok` passes. A
+# direct push to main, and any doubt, runs everything.
+#
 # `changes` runs scripts/ci/affected.py and publishes the affected crates; every other job is gated on its outputs, so a
 # change to documentation alone runs `changes` and `ci-ok` only. `ci-ok` always runs and fails only if a job failed or
 # was cancelled (a skipped job counts as passed): it is the one check to require, as `ci / ci-ok (pull_request)`. The
@@ -51,29 +56,45 @@ jobs:
       ARBITER_ARGS: "--threads 2 --mem 8G"
       ARBITER_EST: "120"
     outputs:
-      any: ${{ steps.affected.outputs.any }}
-      everything: ${{ steps.affected.outputs.everything }}
-      args: ${{ steps.affected.outputs.args }}
-      miri: ${{ steps.affected.outputs.miri }}
-      miri_matrix: ${{ steps.affected.outputs.miri_matrix }}
-      euhedral_data_structures: ${{ steps.affected.outputs.euhedral_data_structures }}
-      euhedral_hashing: ${{ steps.affected.outputs.euhedral_hashing }}
-      euhedral_hardware_utils: ${{ steps.affected.outputs.euhedral_hardware_utils }}
-      euhedral_core: ${{ steps.affected.outputs.euhedral_core }}
-      euhedral_graph: ${{ steps.affected.outputs.euhedral_graph }}
-      euhedral_io: ${{ steps.affected.outputs.euhedral_io }}
-      euhedral_memory: ${{ steps.affected.outputs.euhedral_memory }}
-      euhedral_net: ${{ steps.affected.outputs.euhedral_net }}
-      euhedral_gpu: ${{ steps.affected.outputs.euhedral_gpu }}
-      euhedral_benchmarks: ${{ steps.affected.outputs.euhedral_benchmarks }}
+      # A skipped merge push publishes what a change that affects nothing does (the `merge` step writes it).
+      any: ${{ steps.merge.outputs.any || steps.affected.outputs.any }}
+      everything: ${{ steps.merge.outputs.everything || steps.affected.outputs.everything }}
+      args: ${{ steps.merge.outputs.args || steps.affected.outputs.args }}
+      miri: ${{ steps.merge.outputs.miri || steps.affected.outputs.miri }}
+      miri_matrix: ${{ steps.merge.outputs.miri_matrix || steps.affected.outputs.miri_matrix }}
+      euhedral_data_structures: ${{ steps.merge.outputs.euhedral_data_structures || steps.affected.outputs.euhedral_data_structures }}
+      euhedral_hashing: ${{ steps.merge.outputs.euhedral_hashing || steps.affected.outputs.euhedral_hashing }}
+      euhedral_hardware_utils: ${{ steps.merge.outputs.euhedral_hardware_utils || steps.affected.outputs.euhedral_hardware_utils }}
+      euhedral_core: ${{ steps.merge.outputs.euhedral_core || steps.affected.outputs.euhedral_core }}
+      euhedral_graph: ${{ steps.merge.outputs.euhedral_graph || steps.affected.outputs.euhedral_graph }}
+      euhedral_io: ${{ steps.merge.outputs.euhedral_io || steps.affected.outputs.euhedral_io }}
+      euhedral_memory: ${{ steps.merge.outputs.euhedral_memory || steps.affected.outputs.euhedral_memory }}
+      euhedral_net: ${{ steps.merge.outputs.euhedral_net || steps.affected.outputs.euhedral_net }}
+      euhedral_gpu: ${{ steps.merge.outputs.euhedral_gpu || steps.affected.outputs.euhedral_gpu }}
+      euhedral_benchmarks: ${{ steps.merge.outputs.euhedral_benchmarks || steps.affected.outputs.euhedral_benchmarks }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
+      # Decides, before anything is installed, whether this push only merges a pull request that passed CI (the forge names
+      # it, the merge commit has the previous main and the pull request head as its parents and adds nothing to their
+      # merge, and the head's `ci.yml` run and its `ci-ok` job succeeded). Only then are the steps below skipped (and, as `any` is then `false`, every
+      # later job); any error or doubt runs the pipeline. A direct push to main is not a merge and runs it.
+      - name: Skip the push that merges a pull request (gitea)
+        id: merge
+        env:
+          # The image's own interpreter, isolated, with the token in its environment: no directory of a cache on PATH.
+          PATH: /usr/bin:/bin
+          GITEA_TOKEN: ${{ github.token }}
+          API_URL: ${{ github.server_url }}/api/v1
+          BEFORE: ${{ github.event.before }}
+        run: /usr/bin/python3 -I scripts/ci/merge_push.py --github-output "$GITHUB_OUTPUT"
+
       # mise installs the toolchain; the later steps get its environment (rustup's directories, its toolchain) and its
       # directories on PATH through the files the runner reads between steps.
       - name: Install the toolchain pinned in mise.toml (gitea)
+        if: steps.merge.outputs.skip != 'true'
         run: |
           mise install rust >/dev/null
           mise env --json | python3 -c '
@@ -96,6 +117,7 @@ jobs:
       # `cargo metadata` needs cargo, which the Gitea runner's image does not carry: the toolchain pinned in mise.toml.
       # (GitHub's runner has cargo already, so the twin has no such step.)
       - name: Test the scripts
+        if: steps.merge.outputs.skip != 'true'
         run: |
           python3 scripts/ci/test_affected.py
           python3 scripts/ci/test_miri_build.py
@@ -104,9 +126,11 @@ jobs:
           python3 scripts/ci/test_device_check.py
           python3 scripts/ci/test_check_vendored_module.py
           python3 scripts/ci/test_publish_wiki.py
+          python3 scripts/ci/test_merge_push.py
 
       - name: Compute the affected crates
         id: affected
+        if: steps.merge.outputs.skip != 'true'
         env:
           EVENT: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}

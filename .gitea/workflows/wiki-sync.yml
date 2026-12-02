@@ -22,6 +22,7 @@ concurrency:
 
 permissions:
   contents: write
+  wiki: write
 
 jobs:
   sync-gitea-wiki:

@@ -13,3 +13,6 @@ paths:
   .gitea/workflows/*.yml:
     ignore:
       - 'the runner of "actions/(upload|download)-artifact@v3" action is too old'
+      # The wiki-sync workflow grants the `wiki` permission key, which GitHub's scope list does not have. Only this
+      # message, only in Gitea's workflows.
+      - 'unknown permission scope "wiki"'

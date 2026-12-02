@@ -64,9 +64,10 @@ def forge_only(step):
 
 
 def shared(doc, job):
-    """The steps of `job` both files must have, with every key."""
+    """The steps of `job` both files must have, with every key but the one Gitea-only condition `MERGE_SKIP_IF`."""
     return [
-        dict(s)  # every key: a step that differs in any (`if`, `continue-on-error`, `with`, ...) is not a twin
+        {k: v for k, v in s.items() if not (k == "if" and v == MERGE_SKIP_IF and doc is GITEA and job == "changes")}
+        # every other key: a step that differs in any (`if`, `continue-on-error`, `with`, ...) is not a twin
         for s in steps(doc, job)
         if "uses" not in s and not forge_only(s)
     ]
@@ -76,6 +77,9 @@ def runs(doc, job):
     return [s["run"] for s in steps(doc, job) if "run" in s]
 
 
+# The one condition Gitea's `changes` steps carry that GitHub's do not: the push merging a pull request skips them.
+MERGE_SKIP_IF = "steps.merge.outputs.skip != 'true'"
+MERGE_STEP = "Skip the push that merges a pull request (gitea)"
 MISE_TOOLCHAIN_STEP = "Install the toolchain pinned in mise.toml (gitea)"
 MIRI_TOOLCHAIN_STEP = "Install the pinned nightly toolchain with Miri"
 MIRI_BUILD_STEP = "Build Miri's sysroot and the tests"
@@ -322,7 +326,7 @@ class Twins(unittest.TestCase):
         for doc in (GITEA, GITHUB):
             text = "\n".join(runs(doc, "changes"))
             for test in ["test_affected", "test_miri_build", "test_workflow_twins", "test_changelog_index",
-                         "test_device_check", "test_check_vendored_module", "test_publish_wiki"]:
+                         "test_device_check", "test_check_vendored_module", "test_publish_wiki", "test_merge_push"]:
                 self.assertIn(f"scripts/ci/{test}.py", text)
 
     def test_a_push_diffs_against_the_commit_before_it(self):
@@ -709,6 +713,29 @@ class Gitea(unittest.TestCase):
             "ci-ok": "always()",
         }
         self.assertEqual({j: b["if"] for j, b in GITEA["jobs"].items() if "if" in b}, conditions)
+
+    def test_a_push_that_merges_a_pull_request_skips_every_step_after_the_decision(self):
+        changes = steps(GITEA, "changes")
+        names = [s.get("name") for s in changes]
+        decision = names.index(MERGE_STEP)
+        self.assertEqual(changes[decision]["id"], "merge")
+        self.assertIn("merge_push.py", changes[decision]["run"])
+        self.assertEqual(changes[decision]["env"], {
+            "PATH": "/usr/bin:/bin",  # the token is in this step's environment: the image's interpreter, isolated
+            "GITEA_TOKEN": "${{ github.token }}",
+            "API_URL": "${{ github.server_url }}/api/v1",
+            "BEFORE": "${{ github.event.before }}",
+        })
+        self.assertTrue(changes[decision]["run"].startswith("/usr/bin/python3 -I "))
+        # Only checkout comes before it; every later step waits on the decision, and `any` is `false` when it skips.
+        self.assertEqual([s for s in changes[:decision] if "uses" not in s], [])
+        for s in changes[decision + 1:]:
+            self.assertEqual(s.get("if"), MERGE_SKIP_IF, s.get("name"))
+        # A skip publishes every output as a run affecting nothing does: the `merge` step's value, else `affected`'s.
+        for name, value in GITEA["jobs"]["changes"]["outputs"].items():
+            self.assertEqual(value, f"${{{{ steps.merge.outputs.{name} || steps.affected.outputs.{name} }}}}")
+        self.assertNotIn("steps.merge", json.dumps(GITHUB["jobs"]["changes"]))
+        self.assertNotIn(MERGE_STEP, json.dumps(GITHUB["jobs"]["changes"]))
 
     def test_ci_ok_fails_when_changes_published_nothing(self):
         # If `changes` passed but its outputs did not arrive, every later job is skipped: not a pass.
@@ -1441,11 +1468,12 @@ class Bazel(unittest.TestCase):
 
 class WikiSync(unittest.TestCase):
     def test_wiki_sync_workflows_are_hardened_and_forge_agnostic(self):
+        # Both steps use the job token. The Gitea job's token needs the `wiki` permission to push the wiki repository.
         specs = [
-            (".gitea/workflows/wiki-sync.yml", "sync-gitea-wiki", "arbiter-docker", False),
-            (".github/workflows/wiki-sync.yml", "sync-github-wiki", "ubuntu-latest", True),
+            (".gitea/workflows/wiki-sync.yml", "sync-gitea-wiki", "arbiter-docker", False, {"contents": "write", "wiki": "write"}),
+            (".github/workflows/wiki-sync.yml", "sync-github-wiki", "ubuntu-latest", True, {"contents": "write"}),
         ]
-        for path, job_name, runner, has_timeout in specs:
+        for path, job_name, runner, has_timeout, permissions in specs:
             with self.subTest(path):
                 with open(os.path.join(ROOT, path), encoding="ascii") as f:
                     raw = f.read()
@@ -1456,7 +1484,7 @@ class WikiSync(unittest.TestCase):
 
                 doc = load(path)
                 self.assertEqual(doc["name"], "wiki-sync")
-                self.assertEqual(doc["permissions"], {"contents": "write"})
+                self.assertEqual(doc["permissions"], permissions)
                 self.assertEqual(doc["on"]["push"]["branches"], ["main"])
                 self.assertIn("wiki/**", doc["on"]["push"]["paths"])
                 self.assertIn("scripts/ci/publish_wiki.py", doc["on"]["push"]["paths"])
@@ -1480,6 +1508,8 @@ class WikiSync(unittest.TestCase):
                     self.assertNotIn("git config", s["run"], s["name"])
                 self.assertEqual(checkout["env"], CHECK_REPO_CHECKOUT_ENV)
                 self.assertEqual(checkout["run"], CHECK_REPO_CHECKOUT_RUN)
+                self.assertEqual(checkout["env"]["FORGE_TOKEN"], "${{ github.token }}")
+                self.assertEqual(publish["env"]["FORGE_TOKEN"], "${{ github.token }}")
 
 
 if __name__ == "__main__":
