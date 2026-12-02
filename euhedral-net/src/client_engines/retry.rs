@@ -241,7 +241,7 @@ pub fn replace_headers(headers: &mut HeaderList, updates: HeaderList) {
 /// - Otherwise, if `header_updates` is `Some(updates)`, [`replace_headers`] removes all prior
 ///   occurrences of every updated `HeaderName` before inserting `updates`, and
 ///   [`RetryAction::Retry`] is returned.
-pub fn evaluate_retry<P: RetryPolicy>(
+pub fn evaluate_retry<P: RetryPolicy + ?Sized>(
     policy: &P,
     ctx: &RetryContext<'_>,
     request: &mut RequestHead,
@@ -597,5 +597,48 @@ mod tests {
         ));
         assert!(should_drain_h1_for_retry(Some(0), 0));
         assert!(!should_drain_h1_for_retry(Some(1), 0));
+    }
+
+    #[test]
+    fn evaluate_retry_accepts_dyn_retry_policy() {
+        let mut req = sample_request();
+        let resp_headers = HeaderList::new();
+        let ctx = RetryContext {
+            attempt: 1,
+            elapsed: Duration::from_millis(15),
+            remaining_deadline: Some(Duration::from_secs(2)),
+            method: &Method::Get,
+            is_idempotent_method: true,
+            body_replayable: true,
+            bytes_committed_to_wire: true,
+            trigger: RetryTrigger::Response {
+                status: 401,
+                retry_after: None,
+                headers: &resp_headers,
+            },
+        };
+
+        let no_retry: &dyn RetryPolicy = &NoRetryPolicy;
+        assert_eq!(
+            evaluate_retry(no_retry, &ctx, &mut req),
+            RetryAction::DoNotRetry
+        );
+
+        let refresh_concrete = RefreshAuthPolicy {
+            delay: Duration::from_millis(50),
+        };
+        let refresh: &dyn RetryPolicy = &refresh_concrete;
+        assert_eq!(
+            evaluate_retry(refresh, &ctx, &mut req),
+            RetryAction::Retry {
+                delay: Duration::from_millis(50),
+            }
+        );
+        assert_eq!(
+            req.headers
+                .get_known(KnownHeader::Authorization)
+                .map(HeaderValue::as_str),
+            Some("Bearer fresh-token")
+        );
     }
 }

@@ -1592,9 +1592,13 @@ impl<T, W> ConnectionPool<T, W> {
         if let Some(&origin_id) = self.origin_index.get(key)
             && self.origins[origin_id].total_conns >= self.config.max_connections_per_origin
         {
-            // Try freeing an idle H1 socket on this origin if one exists (for mux acquires).
-            let evicted = self.evict_one_origin_idle_h1(origin_id)?;
-            on_evict(evicted);
+            // Try freeing an idle H1 socket, then an idle mux connection on this origin.
+            if let Some(evicted) = self.evict_one_origin_idle_h1(origin_id) {
+                on_evict(evicted);
+            } else {
+                let evicted = self.evict_one_origin_idle_mux(origin_id)?;
+                on_evict(evicted);
+            }
         }
 
         if self.total_conns >= self.config.max_total_connections {
@@ -1675,6 +1679,32 @@ impl<T, W> ConnectionPool<T, W> {
     fn evict_one_origin_idle_h1(&mut self, origin_id: usize) -> Option<T> {
         let slot = self.origins.get(origin_id)?.idle_h1.back()?;
         Some(self.remove_idle_h1_slot(slot))
+    }
+
+    fn evict_one_origin_idle_mux(&mut self, origin_id: usize) -> Option<T> {
+        let origin = self.origins.get_mut(origin_id)?;
+        let mut victim: Option<(usize, Instant)> = None;
+        for (slot, entry) in origin.mux_slab.iter() {
+            if entry.active_streams == 0 {
+                let replace = match victim {
+                    None => true,
+                    Some((_, oldest)) => entry.last_activity_at < oldest,
+                };
+                if replace {
+                    victim = Some((slot, entry.last_activity_at));
+                }
+            }
+        }
+        let (slot, _) = victim?;
+        let _ = origin.mux_heap.remove(slot);
+        let removed = origin
+            .mux_slab
+            .remove(slot)
+            .expect("selected idle mux slot must exist");
+        origin.total_conns -= 1;
+        self.total_conns -= 1;
+        self.cleanup_origin_if_empty(origin_id);
+        Some(removed.conn)
     }
 
     fn evict_one_idle_mux_conn(&mut self) -> Option<T> {
@@ -2596,5 +2626,85 @@ mod tests {
         assert_eq!(pool.release_mux_stream(s1, t0), None);
         assert_eq!(pool.release_mux_stream(s2, t0), None);
         assert_eq!(pool.retire_mux(id), Some((99, false)));
+    }
+
+    #[test]
+    fn per_origin_cap_evicts_oldest_idle_mux_when_no_idle_h1_exists() {
+        let cfg = PoolConfig {
+            max_idle_per_origin: 2,
+            max_total_idle: 4,
+            max_connections_per_origin: 2,
+            max_total_connections: 4,
+            idle_timeout: None,
+            max_connection_age: None,
+            ..PoolConfig::default()
+        };
+        let mut pool: ConnectionPool<u32> = ConnectionPool::new(cfg).expect("valid");
+        let k = key(
+            Scheme::Https,
+            "per-origin-mux.example",
+            None,
+            1,
+            AlpnPreference::Http2OrHttp1,
+        );
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(5);
+
+        // Open 2 H2 connections on the same origin, filling max_connections_per_origin == 2.
+        // conn 10 has older last_activity_at (t0) and peer_max_streams = 0 (unusable for new mux);
+        // conn 20 has newer last_activity_at (t1) and peer_max_streams = 0.
+        let p1 = match pool.acquire_mux_stream(&k, t0, |_| {}) {
+            MuxAcquireOutcome::ConnectNew(p) => p,
+            other => panic!("expected ConnectNew 1, got {other:?}"),
+        };
+        let id1 = pool.activate_mux(p1, MuxProtocol::Http2, 10, 0, t0);
+
+        let p2 = match pool.acquire_mux_stream(&k, t1, |_| {}) {
+            MuxAcquireOutcome::ConnectNew(p) => p,
+            other => panic!("expected ConnectNew 2, got {other:?}"),
+        };
+        let id2 = pool.activate_mux(p2, MuxProtocol::Http2, 20, 0, t1);
+        assert_eq!(pool.origin_connections(&k), 2);
+        assert_eq!(pool.origin_idle_h1(&k), 0);
+
+        // Acquiring a fresh connection at the per-origin cap evicts oldest idle mux conn (10).
+        let mut evicted = Vec::new();
+        let p3 = match pool.acquire_mux_stream(&k, t1, |c| evicted.push(c)) {
+            MuxAcquireOutcome::ConnectNew(p) => p,
+            other => panic!("expected ConnectNew after per-origin idle mux evict, got {other:?}"),
+        };
+        assert_eq!(evicted, vec![10]);
+        assert_eq!(pool.mux_conn(id1), None);
+        assert_eq!(pool.mux_conn(id2), Some(&20));
+
+        // Activate conn 30 with an active stream, and acquire H1 on the same origin -> evicts
+        // remaining idle mux conn 20 while preserving active conn 30.
+        let id3 = pool.activate_mux(p3, MuxProtocol::Http2, 30, 1, t1);
+        let s3 = match pool.acquire_mux_stream(&k, t1, |_| {}) {
+            MuxAcquireOutcome::Stream(s) => s,
+            other => panic!("expected Stream on 30, got {other:?}"),
+        };
+        assert_eq!(s3.conn_id(), id3);
+
+        evicted.clear();
+        let p_h1 = match pool.acquire_h1(&k, t1, |_| false, |c| evicted.push(c)) {
+            H1AcquireOutcome::ConnectNew(p) => p,
+            other => panic!("expected ConnectNew H1 after idle mux evict, got {other:?}"),
+        };
+        assert_eq!(evicted, vec![20]);
+        assert_eq!(pool.mux_conn(id2), None);
+        assert_eq!(pool.mux_active_streams(id3), Some(1));
+
+        // Now both slots on the origin are busy (active mux 30 + connecting H1), so a 3rd acquire
+        // returns AtCapacity without disturbing active conn 30.
+        assert!(matches!(
+            pool.acquire_mux_stream(&k, t1, |_| {}),
+            MuxAcquireOutcome::AtCapacity
+        ));
+
+        pool.abort_connect(p_h1);
+        assert_eq!(pool.release_mux_stream(s3, t1), None);
+        assert_eq!(pool.retire_mux(id3), Some(30));
+        assert_eq!(pool.total_connections(), 0);
     }
 }
