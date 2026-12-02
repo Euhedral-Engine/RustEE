@@ -230,6 +230,8 @@ pub enum DnsConfigError {
         min_ttl: Duration,
         max_ttl: Duration,
     },
+    /// A key in `static_hosts` failed RFC 1035 hostname validation.
+    InvalidStaticHost(String),
     /// Upstream `servers` list was empty when network servers were explicitly required.
     NoServers,
     /// Attaching the resolver source to the `ControlPlaneLattice` failed.
@@ -251,6 +253,9 @@ impl fmt::Display for DnsConfigError {
                 f,
                 "max_ttl ({max_ttl:?}) must be greater than or equal to min_ttl ({min_ttl:?})"
             ),
+            Self::InvalidStaticHost(host) => {
+                write!(f, "invalid static_hosts hostname: {host:?}")
+            }
             Self::NoServers => f.write_str("DNS resolver requires at least one upstream server"),
             Self::LatticeAttachFailed => {
                 f.write_str("failed to attach DNS resolver source to control-plane lattice")
@@ -772,6 +777,11 @@ impl DnsResolverConfig {
                 max_ttl: self.max_ttl,
             });
         }
+        for raw_host in self.static_hosts.keys() {
+            if normalize_host(raw_host).is_err() {
+                return Err(DnsConfigError::InvalidStaticHost(raw_host.clone()));
+            }
+        }
         Ok(())
     }
 
@@ -800,9 +810,8 @@ impl DnsConfigSnapshot {
         config.validate()?;
         let mut normalized_static_hosts: BTreeMap<String, Vec<IpAddr>> = BTreeMap::new();
         for (raw_host, ips) in &config.static_hosts {
-            let Ok(normalized) = normalize_host(raw_host) else {
-                continue;
-            };
+            let normalized = normalize_host(raw_host)
+                .map_err(|_| DnsConfigError::InvalidStaticHost(raw_host.clone()))?;
             let entry = normalized_static_hosts.entry(normalized).or_default();
             for &ip in ips {
                 if !entry.contains(&ip) {
@@ -2956,7 +2965,6 @@ mod async_resolver {
                 let mut raw_ips: Vec<IpAddr> = Vec::new();
                 let mut min_ttl_secs: Option<u32> = None;
                 let mut saw_nxdomain = false;
-                let mut saw_noerror = false;
                 let mut first_error: Option<DnsError> = None;
 
                 let ordered_outcomes = match pref {
@@ -2971,7 +2979,6 @@ mod async_resolver {
                 for outcome in ordered_outcomes.into_iter().flatten() {
                     match outcome {
                         SubQueryOutcome::Records(recs) => {
-                            saw_noerror = true;
                             for rec in recs {
                                 min_ttl_secs =
                                     Some(min_ttl_secs.map_or(rec.ttl, |m| m.min(rec.ttl)));
@@ -2993,9 +3000,13 @@ mod async_resolver {
 
                 if !raw_ips.is_empty() {
                     let ordered = filter_and_order_ips(&raw_ips, pref);
-                    // Only cache if config generation matches (prevents stale-server answers
-                    // from polluting a freshly reloaded cache).
-                    if !state.stopping && query.config_gen == state.config_gen {
+                    // Only cache when config generation matches and no family failed (prevents
+                    // stale-server answers or degraded single-family results from poisoning the
+                    // dual-stack cache for max_ttl).
+                    if !state.stopping
+                        && query.config_gen == state.config_gen
+                        && first_error.is_none()
+                    {
                         let ttl = Duration::from_secs(u64::from(min_ttl_secs.unwrap_or(0)));
                         let now = state.now();
                         state
@@ -3008,10 +3019,10 @@ mod async_resolver {
                         .collect())
                 } else if saw_nxdomain {
                     Err(DnsError::NxDomain)
-                } else if saw_noerror {
-                    Err(DnsError::NoRecords)
+                } else if let Some(err) = first_error {
+                    Err(err)
                 } else {
-                    Err(first_error.unwrap_or(DnsError::NoRecords))
+                    Err(DnsError::NoRecords)
                 }
             };
 
@@ -3978,6 +3989,20 @@ fe80::1%eth0 scoped-ignored.host
                 min_ttl: Duration::from_secs(10),
                 max_ttl: Duration::from_secs(5),
             })
+        );
+
+        let mut bad_static = cfg.clone();
+        bad_static.static_hosts.insert(
+            "bad..host".to_owned(),
+            vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        );
+        assert_eq!(
+            bad_static.validate(),
+            Err(DnsConfigError::InvalidStaticHost("bad..host".to_owned()))
+        );
+        assert_eq!(
+            DnsConfigSnapshot::new(bad_static),
+            Err(DnsConfigError::InvalidStaticHost("bad..host".to_owned()))
         );
 
         // Snapshot normalizes static hosts keys.

@@ -969,3 +969,131 @@ fn resolves_over_ipv6_loopback_upstream_when_available() {
     let _ = server_thread.join();
     fixture.finish(resolver);
 }
+
+#[test]
+fn dual_stack_empty_noerror_plus_family_error_returns_error_not_no_records() {
+    let mock = MockDnsServer::start(
+        Box::new(|txid, qname, qtype| {
+            if qtype == RecordType::A.as_u16() {
+                // Empty NOERROR for A.
+                UdpBehavior::Reply(build_dns_reply(txid, qname, qtype, 0, false, &[], &[]))
+            } else {
+                // SERVFAIL (RCODE = 2) for AAAA.
+                UdpBehavior::Reply(build_dns_reply(txid, qname, qtype, 2, false, &[], &[]))
+            }
+        }),
+        None,
+    );
+
+    let fixture = Fixture::new();
+    let config = DnsResolverConfig {
+        servers: vec![mock.addr],
+        family_preference: IpFamilyPreference::DualStackPreferV6,
+        max_attempts_per_server: 1,
+        ..DnsResolverConfig::default()
+    };
+    let resolver = fixture.start_resolver(config);
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    let (_, rx) = fixture.resolve(&resolver, "empty-plus-err.test", 443, &cancel, None);
+    let err = rx
+        .recv_timeout(PATIENCE)
+        .expect("lookup completes within patience")
+        .unwrap_err();
+    assert!(
+        matches!(err, DnsError::ServerFailure),
+        "empty NOERROR on A plus SERVFAIL on AAAA must return ServerFailure, got {err:?}"
+    );
+
+    fixture.finish(resolver);
+}
+
+#[test]
+fn dual_stack_partial_success_with_family_error_is_returned_but_not_cached() {
+    let v4 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+    let v6 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x10));
+    let aaaa_fails = Arc::new(AtomicBool::new(true));
+    let aaaa_fails_srv = aaaa_fails.clone();
+
+    let mock = MockDnsServer::start(
+        Box::new(move |txid, qname, qtype| {
+            if qtype == RecordType::A.as_u16() {
+                UdpBehavior::Reply(build_dns_reply(
+                    txid,
+                    qname,
+                    qtype,
+                    0,
+                    false,
+                    &[],
+                    &[(qname, v4, 60)],
+                ))
+            } else if aaaa_fails_srv.load(Ordering::Acquire) {
+                UdpBehavior::Reply(build_dns_reply(txid, qname, qtype, 2, false, &[], &[]))
+            } else {
+                UdpBehavior::Reply(build_dns_reply(
+                    txid,
+                    qname,
+                    qtype,
+                    0,
+                    false,
+                    &[],
+                    &[(qname, v6, 60)],
+                ))
+            }
+        }),
+        None,
+    );
+
+    let fixture = Fixture::new();
+    let config = DnsResolverConfig {
+        servers: vec![mock.addr],
+        family_preference: IpFamilyPreference::DualStackPreferV6,
+        max_attempts_per_server: 1,
+        cache_capacity: 64,
+        ..DnsResolverConfig::default()
+    };
+    let resolver = fixture.start_resolver(config);
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    // First lookup: A succeeds, AAAA returns SERVFAIL. Caller gets partial v4, NOT cached.
+    let (_, rx1) = fixture.resolve(&resolver, "partial-cache.test", 443, &cancel, None);
+    let addrs1 = rx1
+        .recv_timeout(PATIENCE)
+        .expect("first lookup completes")
+        .expect("partial dual-stack result succeeds for caller");
+    assert_eq!(addrs1, vec![SocketAddr::new(v4, 443)]);
+    let queries_after_first = mock.udp_queries.load(Ordering::Acquire);
+    assert!(queries_after_first >= 2);
+
+    // Recover AAAA; second lookup must NOT hit a poisoned single-family cache entry.
+    aaaa_fails.store(false, Ordering::Release);
+    let (_, rx2) = fixture.resolve(&resolver, "partial-cache.test", 443, &cancel, None);
+    let addrs2 = rx2
+        .recv_timeout(PATIENCE)
+        .expect("second lookup completes")
+        .expect("recovered dual-stack result succeeds");
+    assert_eq!(
+        addrs2,
+        vec![SocketAddr::new(v6, 443), SocketAddr::new(v4, 443)]
+    );
+    let queries_after_second = mock.udp_queries.load(Ordering::Acquire);
+    assert!(
+        queries_after_second > queries_after_first,
+        "partial single-family result must not have been cached"
+    );
+
+    // Third lookup after clean dual-stack response MUST be served from cache.
+    let (_, rx3) = fixture.resolve(&resolver, "partial-cache.test", 443, &cancel, None);
+    let addrs3 = rx3
+        .recv_timeout(PATIENCE)
+        .expect("third lookup completes")
+        .expect("cached dual-stack result succeeds");
+    assert_eq!(addrs3, addrs2);
+    assert_eq!(
+        mock.udp_queries.load(Ordering::Acquire),
+        queries_after_second,
+        "healthy dual-stack lookup should be cached"
+    );
+
+    fixture.finish(resolver);
+}
