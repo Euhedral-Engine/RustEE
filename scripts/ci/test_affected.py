@@ -34,7 +34,7 @@ def run(*files):
 
 class Affected(unittest.TestCase):
     def test_docs_only_is_nothing(self):
-        for f in ["README.md", "CHANGELOG.md", "docs/x/y.md", "LICENSE", "euhedral-core/GLOSSARY.md", ".gitignore"]:
+        for f in ["README.md", "CHANGELOG.md", "docs/x/y.md", "LICENSE", "euhedral-core/NOTES.md", ".gitignore"]:
             self.assertEqual(run(f), ([], False), f)
 
     def test_no_files_is_nothing(self):
@@ -93,8 +93,10 @@ class Affected(unittest.TestCase):
 
     def test_ci_files_that_select_no_crate(self):
         for f in [
-            ".github/workflows/cache-warm.yml", ".github/actionlint.yaml", "scripts/ci/affected.py",
-            "scripts/ci/test_affected.py", "scripts/ci/miri_build.py", "scripts/ci/miri-shards.json", "scripts/ci/miri-toolchain",
+            ".github/workflows/cache-warm.yml", ".gitea/workflows/wiki-sync.yml", ".github/actionlint.yaml",
+            "scripts/ci/affected.py", "scripts/ci/test_affected.py", "scripts/ci/publish_wiki.py",
+            "scripts/ci/test_publish_wiki.py", "scripts/ci/miri_build.py", "scripts/ci/miri-shards.json",
+            "scripts/ci/miri-toolchain",
         ]:
             self.assertEqual(run(f), ([], False), f)
 
@@ -114,7 +116,7 @@ class Affected(unittest.TestCase):
 
     def test_crate_readme_counts_but_other_md_does_not(self):
         self.assertEqual(run("euhedral-ds/README.md")[0], sorted(set(NAMES) - {"hash", "net"}))
-        self.assertEqual(run("euhedral-ds/GLOSSARY.md"), ([], False))
+        self.assertEqual(run("euhedral-ds/NOTES.md"), ([], False))
 
     def test_a_md_under_a_crates_target_directories_counts(self):
         # The BUILD globs take it as compile data (`src/**`, `tests/**`), so it is an input of the crate's targets.

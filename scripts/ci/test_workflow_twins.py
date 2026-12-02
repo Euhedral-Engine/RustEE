@@ -1439,5 +1439,36 @@ class Bazel(unittest.TestCase):
         self.assertEqual(GITEA["jobs"]["check-repo"]["if"], "needs.changes.outputs.any == 'true'")
 
 
+class WikiSync(unittest.TestCase):
+    def test_wiki_sync_workflow_is_hardened_and_forge_agnostic(self):
+        path = ".gitea/workflows/wiki-sync.yml"
+        with open(os.path.join(ROOT, path), encoding="ascii") as f:
+            raw = f.read()
+        self.assertNotIn("localhost", raw)
+        self.assertNotRegex(raw, r":(8929|18929|2224|12224|3002|13002)\b")
+        self.assertIsNone(SECRETS.search(raw))
+
+        doc = load(path)
+        self.assertEqual(doc["name"], "wiki-sync")
+        self.assertEqual(doc["permissions"], {"contents": "write"})
+        self.assertEqual(doc["on"]["push"]["branches"], ["main"])
+        self.assertIn("workflow_dispatch", doc["on"])
+
+        job = doc["jobs"]["sync-gitea-wiki"]
+        self.assertEqual(job["runs-on"], "arbiter-docker")
+        self.assertEqual(job["defaults"], {"run": {"shell": ABSOLUTE_SHELL}})
+        self.assertNotIn("timeout-minutes", job)
+
+        checkout, publish = job["steps"]
+        for s in (checkout, publish):
+            self.assertEqual(set(s), {"name", "env", "run"}, s["name"])
+            self.assertEqual(s["env"]["PATH"], "/usr/bin:/bin", s["name"])
+            self.assertNotIn("${{", s["run"], s["name"])
+            self.assertIsNone(FORGE_TOKEN.search(s["run"]), s["name"])
+            self.assertNotIn("git config", s["run"], s["name"])
+        self.assertEqual(checkout["env"], CHECK_REPO_CHECKOUT_ENV)
+        self.assertEqual(checkout["run"], CHECK_REPO_CHECKOUT_RUN)
+
+
 if __name__ == "__main__":
     unittest.main()
