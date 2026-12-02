@@ -151,8 +151,6 @@ struct State {
     clock: u64,
     /// Number of `Sys::rename_durable` calls observed.
     durable_renames: usize,
-    /// Capabilities returned by `Sim::udp_socket_bind` (defaults to full support).
-    udp_caps: Option<UdpCapabilities>,
     /// Rejects the next UDP send carrying a GSO stride with `WSAEINVAL` (10022).
     reject_next_gso: bool,
 }
@@ -377,10 +375,6 @@ impl Sim {
 
     pub(super) fn udp_sent(&self, sock: Handle) -> Vec<SimUdpSent> {
         self.s().socks[&sock].udp_sent.clone()
-    }
-
-    pub(super) fn set_udp_caps(&self, caps: UdpCapabilities) {
-        self.s().udp_caps = Some(caps);
     }
 
     pub(super) fn reject_next_gso(&self) {
@@ -1376,12 +1370,12 @@ impl Sys for Sim {
         let mut s = self.s();
         let sock = Self::new_handle(&mut s);
         s.socks.insert(sock, SimSock::default());
-        let caps = s.udp_caps.unwrap_or(UdpCapabilities {
+        let caps = UdpCapabilities {
             max_gso_segments: 64,
             gro_supported: opts.enable_gro,
             pktinfo_supported: opts.enable_pktinfo,
             ecn_supported: opts.enable_ecn,
-        });
+        };
         s.log.push(format!("udp_socket_bind {sock:#x} {bind}"));
         Ok((sock, caps))
     }
