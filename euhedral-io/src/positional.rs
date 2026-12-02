@@ -36,14 +36,17 @@ use euhedral_core::generics::SourceCell;
 use euhedral_data_structures::collections::{IndexedHeap, ListHead, ListLink, Slab};
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 
+use super::ktls::{self, TLS_CMSG_BYTES, TLS_CMSG_WORDS, TlsRecordType};
 use super::linux::{
     CreateDirAllStack, GETDENTS_BUF_LEN, dir_entry_kind_from_mode, getdents64_chunk,
     parse_getdents64,
 };
+use super::udp::{self, UDP_CMSG_BYTES, UDP_CMSG_WORDS, UdpRecvMeta, UdpSendMeta};
 use super::uring::{c_path, open_flags, parent_dir_for, socket_address};
 use super::{
     AsyncIoOptions, Buf, Cancelled, DirEntry, DirEntryKind, Engine, IoBackend, LimitPassed,
-    MAX_PIECE, OpId, Request, SubmitRefused, Then, conclude as conclude_io, conclude_dir_list,
+    MAX_IO_SLICES, MAX_PIECE, OpId, Request, SubmitRefused, Then, VectoredCursor,
+    conclude as conclude_io, conclude_dir_list, conclude_tls_recv, conclude_udp_recv,
 };
 
 /// Slots per chunk of the queue of messages.
@@ -885,6 +888,11 @@ enum Kind {
         fd: RawFd,
         piece: usize,
     },
+    SendVectored {
+        fd: RawFd,
+        piece: usize,
+        cursor: VectoredCursor,
+    },
     Recv {
         fd: RawFd,
     },
@@ -931,6 +939,20 @@ enum Kind {
         fd: RawFd,
         addr: Box<libc::sockaddr_storage>,
         len: libc::socklen_t,
+    },
+    SendUdp {
+        fd: RawFd,
+        meta: UdpSendMeta,
+    },
+    RecvUdp {
+        fd: RawFd,
+    },
+    RecvTls {
+        fd: RawFd,
+    },
+    SendTlsControl {
+        fd: RawFd,
+        record_type: TlsRecordType,
     },
     Connect {
         fd: RawFd,
@@ -1034,6 +1056,8 @@ enum WaitStep {
 enum Outcome {
     Int(io::Result<usize>),
     DirList(io::Result<Vec<DirEntry>>),
+    UdpRecv(io::Result<UdpRecvMeta>),
+    TlsRecv(io::Result<(usize, TlsRecordType)>),
 }
 
 /// What one step of an operation came to.
@@ -1063,6 +1087,8 @@ fn conclude(op: Op, outcome: Outcome) -> FrameBox {
     match outcome {
         Outcome::Int(result) => conclude_io(buf, then, fills, result),
         Outcome::DirList(result) => conclude_dir_list(then, result),
+        Outcome::UdpRecv(result) => conclude_udp_recv(buf, then, result),
+        Outcome::TlsRecv(result) => conclude_tls_recv(buf, then, result),
     }
 }
 
@@ -1131,8 +1157,15 @@ impl Op {
         match &self.kind {
             Kind::Read { fd, .. } if self.stream => Some((*fd, Dir::Read)),
             Kind::Write { fd, .. } if self.stream => Some((*fd, Dir::Write)),
-            Kind::Recv { fd } | Kind::Accept { fd } => Some((*fd, Dir::Read)),
-            Kind::Send { fd, .. } | Kind::SendTo { fd, .. } => Some((*fd, Dir::Write)),
+            Kind::Recv { fd }
+            | Kind::RecvUdp { fd }
+            | Kind::RecvTls { fd }
+            | Kind::Accept { fd } => Some((*fd, Dir::Read)),
+            Kind::Send { fd, .. }
+            | Kind::SendVectored { fd, .. }
+            | Kind::SendTo { fd, .. }
+            | Kind::SendUdp { fd, .. }
+            | Kind::SendTlsControl { fd, .. } => Some((*fd, Dir::Write)),
             Kind::Connect {
                 fd,
                 state: Connecting::Under(_),
@@ -1268,6 +1301,58 @@ impl Op {
                     }
                 }
             }
+            Kind::SendVectored {
+                fd,
+                piece: whole,
+                cursor,
+            } => {
+                let Buf::Vectored(vbuf) = &self.buf else {
+                    unreachable!("Kind::SendVectored always carries Buf::Vectored");
+                };
+                let total = vbuf.total_bytes();
+                if self.moved >= total {
+                    return Step::Done(Outcome::Int(Ok(self.moved)));
+                }
+                let window = max_piece.min(*whole);
+                let mut iovecs = [libc::iovec {
+                    iov_base: null_mut(),
+                    iov_len: 0,
+                }; MAX_IO_SLICES];
+                let mut count = 0usize;
+                cursor.for_each_window_segment(vbuf, window, |ptr, len| {
+                    iovecs[count] = libc::iovec {
+                        iov_base: ptr.cast_mut().cast(),
+                        iov_len: len,
+                    };
+                    count += 1;
+                });
+                debug_assert!(count > 0, "vectored send window must cover at least 1 byte");
+                // SAFETY: `libc::msghdr` is a C struct of pointers and integers; all zeros is valid.
+                let mut hdr: libc::msghdr = unsafe { zeroed() };
+                hdr.msg_iov = iovecs.as_mut_ptr();
+                hdr.msg_iovlen = count as _;
+                // SAFETY: `hdr.msg_iov` points to `count` valid `iovec` entries referencing live
+                // readable slices inside `vbuf` for the duration of this non-blocking `sendmsg`.
+                let n = unsafe {
+                    libc::sendmsg(*fd, &raw const hdr, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL)
+                };
+                match counted(n) {
+                    Err(error) if would_block(&error) || interrupted(&error) => Step::Idle,
+                    Err(error) => Step::Done(Outcome::Int(Err(error))),
+                    Ok(0) => {
+                        Step::Done(Outcome::Int(Err(io::Error::from(io::ErrorKind::WriteZero))))
+                    }
+                    Ok(n) => {
+                        self.moved += n;
+                        if self.moved < total {
+                            cursor.advance(vbuf, n);
+                            Step::Again
+                        } else {
+                            Step::Done(Outcome::Int(Ok(self.moved)))
+                        }
+                    }
+                }
+            }
             Kind::Recv { fd } => {
                 let bytes = self.buf.bytes_mut();
                 let len = bytes.len().min(max_piece);
@@ -1364,6 +1449,113 @@ impl Op {
                 match counted(n) {
                     Err(error) if would_block(&error) || interrupted(&error) => Step::Idle,
                     Err(error) => Step::Done(Outcome::Int(Err(error))),
+                    Ok(n) => Step::Done(Outcome::Int(Ok(n))),
+                }
+            }
+            Kind::SendUdp { fd, meta } => {
+                let bytes = self.buf.write_bytes();
+                let (mut addr, addr_len) = udp::unix::sockaddr_from_addr(meta.peer);
+                let mut iovec = libc::iovec {
+                    iov_base: bytes.as_ptr().cast_mut().cast(),
+                    iov_len: bytes.len(),
+                };
+                let mut cmsg = [0u64; UDP_CMSG_WORDS];
+                // SAFETY: `libc::msghdr` is a C POD struct; all zeros is valid.
+                let mut hdr: libc::msghdr = unsafe { zeroed() };
+                hdr.msg_name = std::ptr::from_mut(&mut addr).cast();
+                hdr.msg_namelen = addr_len;
+                hdr.msg_iov = std::ptr::from_mut(&mut iovec);
+                hdr.msg_iovlen = 1 as _;
+                udp::unix::encode_send_cmsgs(&mut hdr, &mut cmsg, meta);
+                // SAFETY: `hdr` references stack-local `addr`, `iovec`, `cmsg`, and live `bytes`
+                // for the duration of this non-blocking `sendmsg` call.
+                let n = unsafe {
+                    libc::sendmsg(*fd, &raw const hdr, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL)
+                };
+                match counted(n) {
+                    Err(error) if would_block(&error) || interrupted(&error) => Step::Idle,
+                    Err(error) => {
+                        let mapped = udp::unix::map_send_error(error, meta.gso_stride.is_some());
+                        Step::Done(Outcome::Int(Err(mapped)))
+                    }
+                    Ok(n) => Step::Done(Outcome::Int(Ok(n))),
+                }
+            }
+            Kind::RecvUdp { fd } => {
+                let bytes = self.buf.bytes_mut();
+                // SAFETY: `libc::sockaddr_storage` and `libc::msghdr` are C POD structs.
+                let mut addr: libc::sockaddr_storage = unsafe { zeroed() };
+                let mut iovec = libc::iovec {
+                    iov_base: bytes.as_mut_ptr().cast(),
+                    iov_len: bytes.len(),
+                };
+                let mut cmsg = [0u64; UDP_CMSG_WORDS];
+                // SAFETY: as above.
+                let mut hdr: libc::msghdr = unsafe { zeroed() };
+                hdr.msg_name = std::ptr::from_mut(&mut addr).cast();
+                hdr.msg_namelen = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+                hdr.msg_iov = std::ptr::from_mut(&mut iovec);
+                hdr.msg_iovlen = 1 as _;
+                hdr.msg_control = cmsg.as_mut_ptr().cast();
+                hdr.msg_controllen = UDP_CMSG_BYTES as _;
+                // SAFETY: `hdr` references live writable buffers for this non-blocking `recvmsg`.
+                let n = unsafe { libc::recvmsg(*fd, &raw mut hdr, libc::MSG_DONTWAIT) };
+                match counted(n) {
+                    Err(error) if would_block(&error) || interrupted(&error) => Step::Idle,
+                    Err(error) => Step::Done(Outcome::UdpRecv(Err(error))),
+                    Ok(n) => {
+                        let decoded = udp::unix::decode_recv_msg(&addr, &hdr, n);
+                        Step::Done(Outcome::UdpRecv(decoded))
+                    }
+                }
+            }
+            Kind::RecvTls { fd } => {
+                let bytes = self.buf.bytes_mut();
+                let mut iovec = libc::iovec {
+                    iov_base: bytes.as_mut_ptr().cast(),
+                    iov_len: bytes.len(),
+                };
+                let mut cmsg = [0u64; TLS_CMSG_WORDS];
+                // SAFETY: `libc::msghdr` is a C POD struct; all zeros is valid.
+                let mut hdr: libc::msghdr = unsafe { zeroed() };
+                hdr.msg_iov = std::ptr::from_mut(&mut iovec);
+                hdr.msg_iovlen = 1 as _;
+                hdr.msg_control = cmsg.as_mut_ptr().cast();
+                hdr.msg_controllen = TLS_CMSG_BYTES as _;
+                // SAFETY: `hdr` references live writable buffers for this non-blocking `recvmsg`.
+                let n = unsafe { libc::recvmsg(*fd, &raw mut hdr, libc::MSG_DONTWAIT) };
+                match counted(n) {
+                    Err(error) if would_block(&error) || interrupted(&error) => Step::Idle,
+                    Err(error) => Step::Done(Outcome::TlsRecv(Err(error))),
+                    Ok(n) => {
+                        let decoded = ktls::unix::decode_tls_recv_msg(&hdr, n);
+                        Step::Done(Outcome::TlsRecv(decoded))
+                    }
+                }
+            }
+            Kind::SendTlsControl { fd, record_type } => {
+                let bytes = self.buf.write_bytes();
+                let mut iovec = libc::iovec {
+                    iov_base: bytes.as_ptr().cast_mut().cast(),
+                    iov_len: bytes.len(),
+                };
+                let mut cmsg = [0u64; TLS_CMSG_WORDS];
+                // SAFETY: `libc::msghdr` is a C POD struct; all zeros is valid.
+                let mut hdr: libc::msghdr = unsafe { zeroed() };
+                hdr.msg_iov = std::ptr::from_mut(&mut iovec);
+                hdr.msg_iovlen = 1 as _;
+                ktls::unix::encode_tls_set_record_type(&mut hdr, &mut cmsg, *record_type);
+                // SAFETY: `hdr` references stack-local `iovec`, `cmsg`, and live `bytes` for this
+                // non-blocking `sendmsg`.
+                let n = unsafe {
+                    libc::sendmsg(*fd, &raw const hdr, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL)
+                };
+                match counted(n) {
+                    Err(error) if would_block(&error) || interrupted(&error) => Step::Idle,
+                    Err(error) => Step::Done(Outcome::Int(Err(error))),
+                    Ok(0) => {
+                        Step::Done(Outcome::Int(Err(io::Error::from(io::ErrorKind::WriteZero))))
+                    }
                     Ok(n) => Step::Done(Outcome::Int(Ok(n))),
                 }
             }
@@ -1802,6 +1994,11 @@ fn kind(request: Request) -> io::Result<Kind> {
             fd: sock as RawFd,
             piece,
         },
+        Request::SendVectored { sock, piece } => Kind::SendVectored {
+            fd: sock as RawFd,
+            piece,
+            cursor: VectoredCursor::default(),
+        },
         Request::Recv { sock } => Kind::Recv { fd: sock as RawFd },
         Request::Accept { listener } => Kind::Accept {
             fd: listener as RawFd,
@@ -1854,6 +2051,16 @@ fn kind(request: Request) -> io::Result<Kind> {
                 len,
             }
         }
+        Request::SendUdp { sock, meta } => Kind::SendUdp {
+            fd: sock as RawFd,
+            meta,
+        },
+        Request::RecvUdp { sock } => Kind::RecvUdp { fd: sock as RawFd },
+        Request::RecvTls { sock } => Kind::RecvTls { fd: sock as RawFd },
+        Request::SendTlsControl { sock, record_type } => Kind::SendTlsControl {
+            fd: sock as RawFd,
+            record_type,
+        },
         Request::Connect { sock, to } => {
             let (addr, len) = socket_address(to);
             Kind::Connect {

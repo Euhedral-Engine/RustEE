@@ -33,14 +33,17 @@ use io_uring::{IoUring, Probe, Submitter, opcode, squeue, types};
 
 use self::backlog::{Backlog, WaitingItem};
 use self::ops::{CancelAction, MAX_OPS, OpSlab};
+use super::ktls::{self, TLS_CMSG_BYTES, TLS_CMSG_WORDS, TlsRecordType};
 use super::linux::{
     CreateDirAllStack, GETDENTS_BUF_LEN, dir_entry_kind_from_mode, getdents64_chunk,
     parse_getdents64,
 };
+use super::udp::{self, UDP_CMSG_BYTES, UDP_CMSG_WORDS, UdpRecvMeta, UdpSendMeta};
 use super::{
-    AsyncIo, Buf, Cancelled, Create, DirEntry, DirEntryKind, Engine, IoBackend, LimitPassed,
-    MAX_PIECE, OpId, OpenSpec, Request, SubmitRefused, Then, conclude as conclude_io,
-    conclude_dir_list, note_stray,
+    AsyncIo, Buf, Cancelled, Create, DirEntry, DirEntryKind, Engine, INLINE_IO_SLICES, IoBackend,
+    LimitPassed, MAX_PIECE, OpId, OpenSpec, Request, SubmitRefused, Then, VectoredBuf,
+    VectoredCursor, conclude as conclude_io, conclude_dir_list, conclude_tls_recv,
+    conclude_udp_recv, note_stray,
 };
 
 /// Entries of each ring's submission queue (its completion queue has twice as many).
@@ -372,6 +375,207 @@ impl ListState {
     }
 }
 
+/// Scatter-gather `iovec` backing for `IORING_OP_SENDMSG`, stored inline up to
+/// [`INLINE_IO_SLICES`] and heap-allocated for overflow counts (`9..=MAX_IO_SLICES`).
+enum IovecStorage {
+    Inline([libc::iovec; INLINE_IO_SLICES]),
+    Heap(Box<[libc::iovec]>),
+}
+
+impl IovecStorage {
+    fn for_len(len: usize) -> Self {
+        let zero = libc::iovec {
+            iov_base: std::ptr::null_mut(),
+            iov_len: 0,
+        };
+        if len <= INLINE_IO_SLICES {
+            Self::Inline([zero; INLINE_IO_SLICES])
+        } else {
+            Self::Heap(vec![zero; len].into_boxed_slice())
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [libc::iovec] {
+        match self {
+            Self::Inline(arr) => arr,
+            Self::Heap(boxed) => boxed,
+        }
+    }
+}
+
+/// `msghdr` and `iovec` storage owned exclusively by one in-flight `SendVectored` `Op`.
+///
+/// Never self-referential before `OpSlab::open` moves `Op` into its stable `OpCell` address;
+/// [`prepare`](Self::prepare) populates `iovecs` and `msghdr` in place inside `OpSlab::open`'s
+/// `build` callback and `reap_one`'s `with_op_mut` closure.
+struct SendMsgBuf {
+    iovecs: IovecStorage,
+    msghdr: libc::msghdr,
+}
+
+// SAFETY: `SendMsgBuf` is owned exclusively by one `Op` inside its `OpCell` (mutated only under
+// `State::Idle` before publication and `State::Busy` on reap); its pointers are populated only
+// once `Op` rests at its stable `OpCell` address and refer only to `self.iovecs` and `Op::buf`.
+unsafe impl Send for SendMsgBuf {}
+
+impl SendMsgBuf {
+    fn new(slice_count: usize) -> Self {
+        Self {
+            iovecs: IovecStorage::for_len(slice_count),
+            // SAFETY: `libc::msghdr` is a C struct of pointers and integers; all zeros is a valid
+            // empty message header.
+            msghdr: unsafe { std::mem::zeroed() },
+        }
+    }
+
+    fn prepare(
+        &mut self,
+        buf: &VectoredBuf,
+        cursor: VectoredCursor,
+        window_limit: usize,
+    ) -> *const libc::msghdr {
+        let iov_slice = self.iovecs.as_mut_slice();
+        let mut count = 0usize;
+        cursor.for_each_window_segment(buf, window_limit, |ptr, len| {
+            iov_slice[count] = libc::iovec {
+                iov_base: ptr.cast_mut().cast(),
+                iov_len: len,
+            };
+            count += 1;
+        });
+        debug_assert!(count > 0, "vectored send window must cover at least 1 byte");
+        self.msghdr.msg_iov = iov_slice.as_mut_ptr();
+        self.msghdr.msg_iovlen = count as _;
+        std::ptr::from_ref(&self.msghdr)
+    }
+}
+
+/// Inline address, `iovec`, 256-byte aligned `cmsg`, and `msghdr` storage for one UDP `sendmsg` or
+/// `recvmsg` operation inside an `OpCell`.
+///
+/// Populated in place inside `OpSlab::open`'s `build` callback once `Op` rests at its stable
+/// `OpCell` address; never self-referential before insertion into `OpSlab`.
+struct UdpMsgBuf {
+    addr: libc::sockaddr_storage,
+    iovec: libc::iovec,
+    cmsg: [u64; UDP_CMSG_WORDS],
+    msghdr: libc::msghdr,
+}
+
+// SAFETY: `UdpMsgBuf` is owned exclusively by one `Op` inside its `OpCell` (mutated only under
+// `State::Idle` before publication and `State::Busy` on reap); its raw pointers are set only once
+// `Op` rests at its stable `OpCell` address and refer only to fields of `self` and `Op::buf`.
+unsafe impl Send for UdpMsgBuf {}
+
+impl UdpMsgBuf {
+    fn new() -> Self {
+        // SAFETY: `sockaddr_storage`, `iovec`, and `msghdr` are C POD structs; all zeros is valid.
+        unsafe {
+            Self {
+                addr: std::mem::zeroed(),
+                iovec: std::mem::zeroed(),
+                cmsg: [0u64; UDP_CMSG_WORDS],
+                msghdr: std::mem::zeroed(),
+            }
+        }
+    }
+
+    fn prepare_send(&mut self, bytes: &[u8], meta: &UdpSendMeta) -> *const libc::msghdr {
+        let (addr, addr_len) = udp::unix::sockaddr_from_addr(meta.peer);
+        self.addr = addr;
+        self.iovec = libc::iovec {
+            iov_base: bytes.as_ptr().cast_mut().cast(),
+            iov_len: bytes.len(),
+        };
+        // SAFETY: `libc::msghdr` is a C POD struct; all zeros is valid.
+        self.msghdr = unsafe { std::mem::zeroed() };
+        self.msghdr.msg_name = std::ptr::from_mut(&mut self.addr).cast();
+        self.msghdr.msg_namelen = addr_len;
+        self.msghdr.msg_iov = std::ptr::from_mut(&mut self.iovec);
+        self.msghdr.msg_iovlen = 1 as _;
+        udp::unix::encode_send_cmsgs(&mut self.msghdr, &mut self.cmsg, meta);
+        std::ptr::from_ref(&self.msghdr)
+    }
+
+    fn prepare_recv(&mut self, bytes: &mut [u8]) -> *mut libc::msghdr {
+        // SAFETY: `sockaddr_storage` and `msghdr` are C POD structs; all zeros is valid.
+        unsafe {
+            self.addr = std::mem::zeroed();
+            self.msghdr = std::mem::zeroed();
+        }
+        self.cmsg.fill(0);
+        self.iovec = libc::iovec {
+            iov_base: bytes.as_mut_ptr().cast(),
+            iov_len: bytes.len(),
+        };
+        self.msghdr.msg_name = std::ptr::from_mut(&mut self.addr).cast();
+        self.msghdr.msg_namelen = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        self.msghdr.msg_iov = std::ptr::from_mut(&mut self.iovec);
+        self.msghdr.msg_iovlen = 1 as _;
+        self.msghdr.msg_control = self.cmsg.as_mut_ptr().cast();
+        self.msghdr.msg_controllen = UDP_CMSG_BYTES as _;
+        std::ptr::from_mut(&mut self.msghdr)
+    }
+}
+
+/// Inline `iovec`, 64-byte aligned `cmsg`, and `msghdr` storage for one kTLS `sendmsg` or
+/// `recvmsg` operation inside an `OpCell`.
+struct TlsMsgBuf {
+    iovec: libc::iovec,
+    cmsg: [u64; TLS_CMSG_WORDS],
+    msghdr: libc::msghdr,
+}
+
+// SAFETY: `TlsMsgBuf` is owned exclusively by one `Op` inside its `OpCell` (mutated only under
+// `State::Idle` before publication and `State::Busy` on reap); its raw pointers are set only once
+// `Op` rests at its stable `OpCell` address and refer only to fields of `self` and `Op::buf`.
+unsafe impl Send for TlsMsgBuf {}
+
+impl TlsMsgBuf {
+    fn new() -> Self {
+        // SAFETY: `iovec` and `msghdr` are C POD structs; all zeros is valid.
+        unsafe {
+            Self {
+                iovec: std::mem::zeroed(),
+                cmsg: [0u64; TLS_CMSG_WORDS],
+                msghdr: std::mem::zeroed(),
+            }
+        }
+    }
+
+    fn prepare_recv(&mut self, bytes: &mut [u8]) -> *mut libc::msghdr {
+        // SAFETY: `msghdr` is a C POD struct; all zeros is valid.
+        self.msghdr = unsafe { std::mem::zeroed() };
+        self.cmsg.fill(0);
+        self.iovec = libc::iovec {
+            iov_base: bytes.as_mut_ptr().cast(),
+            iov_len: bytes.len(),
+        };
+        self.msghdr.msg_iov = std::ptr::from_mut(&mut self.iovec);
+        self.msghdr.msg_iovlen = 1 as _;
+        self.msghdr.msg_control = self.cmsg.as_mut_ptr().cast();
+        self.msghdr.msg_controllen = TLS_CMSG_BYTES as _;
+        std::ptr::from_mut(&mut self.msghdr)
+    }
+
+    fn prepare_send_control(
+        &mut self,
+        bytes: &[u8],
+        record_type: TlsRecordType,
+    ) -> *const libc::msghdr {
+        // SAFETY: `msghdr` is a C POD struct; all zeros is valid.
+        self.msghdr = unsafe { std::mem::zeroed() };
+        self.iovec = libc::iovec {
+            iov_base: bytes.as_ptr().cast_mut().cast(),
+            iov_len: bytes.len(),
+        };
+        self.msghdr.msg_iov = std::ptr::from_mut(&mut self.iovec);
+        self.msghdr.msg_iovlen = 1 as _;
+        ktls::unix::encode_tls_set_record_type(&mut self.msghdr, &mut self.cmsg, record_type);
+        std::ptr::from_ref(&self.msghdr)
+    }
+}
+
 enum Kind {
     Read {
         fd: RawFd,
@@ -387,6 +591,13 @@ enum Kind {
         fd: RawFd,
         /// The most bytes of one piece.
         piece: usize,
+    },
+    SendVectored {
+        fd: RawFd,
+        /// The most bytes of one piece.
+        piece: usize,
+        cursor: VectoredCursor,
+        msg: SendMsgBuf,
     },
     Recv {
         fd: RawFd,
@@ -455,6 +666,28 @@ enum Kind {
         fd: RawFd,
         addr: Box<libc::sockaddr_storage>,
         len: libc::socklen_t,
+    },
+    /// UDP datagram or GSO batch send via `IORING_OP_SENDMSG` with inline cmsg buffer.
+    SendUdp {
+        fd: RawFd,
+        meta: UdpSendMeta,
+        msg: UdpMsgBuf,
+    },
+    /// UDP datagram or GRO batch receive via `IORING_OP_RECVMSG` with inline cmsg buffer.
+    RecvUdp {
+        fd: RawFd,
+        msg: UdpMsgBuf,
+    },
+    /// Kernel TLS record receive via `IORING_OP_RECVMSG` with inline `SOL_TLS` cmsg buffer.
+    RecvTls {
+        fd: RawFd,
+        msg: TlsMsgBuf,
+    },
+    /// Outbound TLS control record via `IORING_OP_SENDMSG` with `TLS_SET_RECORD_TYPE` cmsg.
+    SendTlsControl {
+        fd: RawFd,
+        record_type: TlsRecordType,
+        msg: TlsMsgBuf,
     },
     /// As `SendTo`, the address is boxed.
     Connect {
@@ -587,6 +820,21 @@ impl Op {
                 .flags(libc::MSG_NOSIGNAL)
                 .build()
             }
+            Kind::SendVectored {
+                fd,
+                piece: whole,
+                cursor,
+                msg,
+            } => {
+                let Buf::Vectored(vbuf) = &self.buf else {
+                    unreachable!("Kind::SendVectored always carries Buf::Vectored");
+                };
+                let window = (*whole).min(max_piece);
+                let msghdr_ptr = msg.prepare(vbuf, *cursor, window);
+                opcode::SendMsg::new(types::Fd(*fd), msghdr_ptr)
+                    .flags(libc::MSG_NOSIGNAL as u32)
+                    .build()
+            }
             Kind::Recv { fd } => {
                 let bytes = self.buf.bytes_mut();
                 opcode::Recv::new(types::Fd(*fd), bytes.as_mut_ptr(), piece(bytes.len())).build()
@@ -704,6 +952,34 @@ impl Op {
                     .dest_addr_len(*len)
                     .build()
             }
+            Kind::SendUdp { fd, meta, msg } => {
+                let bytes = self.buf.write_bytes();
+                let msghdr_ptr = msg.prepare_send(bytes, meta);
+                opcode::SendMsg::new(types::Fd(*fd), msghdr_ptr)
+                    .flags(libc::MSG_NOSIGNAL as u32)
+                    .build()
+            }
+            Kind::RecvUdp { fd, msg } => {
+                let bytes = self.buf.bytes_mut();
+                let msghdr_ptr = msg.prepare_recv(bytes);
+                opcode::RecvMsg::new(types::Fd(*fd), msghdr_ptr).build()
+            }
+            Kind::RecvTls { fd, msg } => {
+                let bytes = self.buf.bytes_mut();
+                let msghdr_ptr = msg.prepare_recv(bytes);
+                opcode::RecvMsg::new(types::Fd(*fd), msghdr_ptr).build()
+            }
+            Kind::SendTlsControl {
+                fd,
+                record_type,
+                msg,
+            } => {
+                let bytes = self.buf.write_bytes();
+                let msghdr_ptr = msg.prepare_send_control(bytes, *record_type);
+                opcode::SendMsg::new(types::Fd(*fd), msghdr_ptr)
+                    .flags(libc::MSG_NOSIGNAL as u32)
+                    .build()
+            }
             Kind::Connect { fd, addr, len } => {
                 opcode::Connect::new(types::Fd(*fd), std::ptr::from_ref(&**addr).cast(), *len)
                     .build()
@@ -741,6 +1017,8 @@ impl Op {
 enum Outcome {
     Int(io::Result<usize>),
     DirList(io::Result<Vec<DirEntry>>),
+    UdpRecv(io::Result<UdpRecvMeta>),
+    TlsRecv(io::Result<(usize, TlsRecordType)>),
 }
 
 /// What reached an operation: a completion, or the end of an operation whose next piece never went
@@ -757,6 +1035,10 @@ enum Step {
 }
 
 /// What a reaped completion means for its operation.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "transient stack return from reap_one; keeping Op inline avoids heap allocation on hot-path completion"
+)]
 enum Reaped {
     /// It ended: its continuation's frame goes out.
     Ended(Op, Outcome),
@@ -1057,6 +1339,26 @@ impl Ring {
                             Step::End(Outcome::Int(Ok(op.moved)))
                         }
                     }
+                    Kind::SendVectored { cursor, .. } if result > 0 => {
+                        let moved_now = result as usize;
+                        op.moved += moved_now;
+                        let Buf::Vectored(vbuf) = &op.buf else {
+                            unreachable!("Kind::SendVectored always carries Buf::Vectored");
+                        };
+                        let total = vbuf.total_bytes();
+                        if op.moved < total {
+                            cursor.advance(vbuf, moved_now);
+                            if cell.is_cancelled() {
+                                Step::End(Outcome::Int(Err(Cancelled::error(op.moved))))
+                            } else if op.limit.as_ref().is_some_and(|l| l.passed()) {
+                                Step::End(Outcome::Int(Err(LimitPassed::error(op.moved))))
+                            } else {
+                                Step::Resubmit(op.item(user_data, max_piece), op.moved)
+                            }
+                        } else {
+                            Step::End(Outcome::Int(Ok(op.moved)))
+                        }
+                    }
                     Kind::Read { .. } if result == 0 => {
                         if op.moved == 0 {
                             Step::End(Outcome::Int(Err(io::Error::new(
@@ -1070,7 +1372,9 @@ impl Ring {
                     Kind::Write { .. } if result == 0 => {
                         Step::End(Outcome::Int(Err(io::Error::from(io::ErrorKind::WriteZero))))
                     }
-                    Kind::Send { .. } if result == 0 && op.buf.write_len() > 0 => {
+                    Kind::Send { .. } | Kind::SendVectored { .. } | Kind::SendTlsControl { .. }
+                        if result == 0 && op.buf.write_len() > 0 =>
+                    {
                         Step::End(Outcome::Int(Err(io::Error::from(io::ErrorKind::WriteZero))))
                     }
                     // Ended by the cancel (`ECANCELED`), or interrupted while it was being
@@ -1090,8 +1394,24 @@ impl Ring {
                     Kind::Write { .. } if result == -libc::EINTR => {
                         Step::Resubmit(op.item(user_data, max_piece), op.moved)
                     }
+                    Kind::SendUdp { meta, .. } if result < 0 => {
+                        let error = udp::unix::map_send_error(
+                            io::Error::from_raw_os_error(-result),
+                            meta.gso_stride.is_some(),
+                        );
+                        Step::End(Outcome::Int(Err(error)))
+                    }
                     _ if result < 0 => {
                         Step::End(Outcome::Int(Err(io::Error::from_raw_os_error(-result))))
+                    }
+                    Kind::RecvUdp { msg, .. } => {
+                        let decoded =
+                            udp::unix::decode_recv_msg(&msg.addr, &msg.msghdr, result as usize);
+                        Step::End(Outcome::UdpRecv(decoded))
+                    }
+                    Kind::RecvTls { msg, .. } => {
+                        let decoded = ktls::unix::decode_tls_recv_msg(&msg.msghdr, result as usize);
+                        Step::End(Outcome::TlsRecv(decoded))
                     }
                     Kind::Statx { out, .. } => {
                         let len = if out.stx_mask & libc::STATX_SIZE == 0 {
@@ -1214,6 +1534,8 @@ fn conclude(op: Op, outcome: Outcome) -> FrameBox {
             conclude_io(buf, then, fills, result)
         }
         Outcome::DirList(result) => conclude_dir_list(then, result),
+        Outcome::UdpRecv(result) => conclude_udp_recv(buf, then, result),
+        Outcome::TlsRecv(result) => conclude_tls_recv(buf, then, result),
     }
 }
 
@@ -1369,7 +1691,7 @@ impl Uring {
         })
     }
 
-    fn kind(&self, request: Request) -> io::Result<Kind> {
+    fn kind(&self, request: Request, slice_count: usize) -> io::Result<Kind> {
         Ok(match request {
             Request::Read {
                 file,
@@ -1387,6 +1709,12 @@ impl Uring {
             Request::Send { sock, piece } => Kind::Send {
                 fd: sock as RawFd,
                 piece,
+            },
+            Request::SendVectored { sock, piece } => Kind::SendVectored {
+                fd: sock as RawFd,
+                piece,
+                cursor: VectoredCursor::default(),
+                msg: SendMsgBuf::new(slice_count),
             },
             Request::Recv { sock } => Kind::Recv { fd: sock as RawFd },
             Request::Accept { listener } => Kind::Accept {
@@ -1450,6 +1778,24 @@ impl Uring {
                     len,
                 }
             }
+            Request::SendUdp { sock, meta } => Kind::SendUdp {
+                fd: sock as RawFd,
+                meta,
+                msg: UdpMsgBuf::new(),
+            },
+            Request::RecvUdp { sock } => Kind::RecvUdp {
+                fd: sock as RawFd,
+                msg: UdpMsgBuf::new(),
+            },
+            Request::RecvTls { sock } => Kind::RecvTls {
+                fd: sock as RawFd,
+                msg: TlsMsgBuf::new(),
+            },
+            Request::SendTlsControl { sock, record_type } => Kind::SendTlsControl {
+                fd: sock as RawFd,
+                record_type,
+                msg: TlsMsgBuf::new(),
+            },
             Request::Connect { sock, to } => {
                 let (addr, len) = socket_address(to);
                 Kind::Connect {
@@ -1509,7 +1855,11 @@ impl Engine for Uring {
         limit: Option<Duration>,
         taken: &Cell<bool>,
     ) -> Result<OpId, SubmitRefused> {
-        let kind = match self.kind(request) {
+        let slice_count = match &buf {
+            Buf::Vectored(vbuf) => vbuf.len(),
+            _ => 0,
+        };
+        let kind = match self.kind(request, slice_count) {
             Ok(kind) => kind,
             Err(error) => return Err(SubmitRefused { error, buf, then }),
         };
@@ -6785,5 +7135,177 @@ mod tests {
         assert_eq!(entries[0].kind, DirEntryKind::File);
         assert_eq!(entries[1].kind, DirEntryKind::Symlink);
         assert_eq!(entries[2].kind, DirEntryKind::Other);
+    }
+
+    #[test]
+    fn ktls_uring_msgbuf_and_reap_one_handle_record_types_ctrunc_missing_and_send_control() {
+        use euhedral_core::frames::{Frame, FrameHeader, TypedFrame};
+
+        use super::super::{IoFrame, TlsRecvDone};
+
+        struct TlsTestFrame<O: Send + 'static>(Option<O>);
+        impl<O: Send + 'static> Frame for TlsTestFrame<O> {}
+        impl<O: Send + 'static> IoFrame<O> for TlsTestFrame<O> {
+            fn complete_io(&mut self, _header: &mut FrameHeader, outcome: O) {
+                self.0 = Some(outcome);
+            }
+        }
+
+        // Unconditional `TlsMsgBuf` check (works even if kernel blocks `io_uring_setup`).
+        let mut msg = TlsMsgBuf::new();
+        let payload = [1u8, 0u8];
+        let hdr_ptr = msg.prepare_send_control(&payload, TlsRecordType::ALERT);
+        // SAFETY: `hdr_ptr` points to `msg.msghdr` with `msg.cmsg` populated.
+        unsafe {
+            let hdr = &*hdr_ptr;
+            let first = libc::CMSG_FIRSTHDR(hdr);
+            assert!(!first.is_null());
+            assert_eq!((*first).cmsg_level, libc::SOL_TLS);
+            assert_eq!((*first).cmsg_type, ktls::unix::TLS_SET_RECORD_TYPE);
+            assert_eq!(*libc::CMSG_DATA(first), TlsRecordType::ALERT.0);
+        }
+
+        // Full `Ring::ops` + `Ring::reap_one` path when `io_uring_setup` is available.
+        let Ok(ring) = Ring::new(0, 16) else {
+            return;
+        };
+
+        let run_recv_case = |fill_cmsg: &dyn Fn(&mut TlsMsgBuf), cqe_res: i32| -> TlsRecvDone {
+            let frame = TypedFrame::new(FrameHeader::new(1), TlsTestFrame::<TlsRecvDone>(None));
+            let op = Op {
+                kind: Kind::RecvTls {
+                    fd: 7,
+                    msg: TlsMsgBuf::new(),
+                },
+                buf: IoBuf {
+                    bytes: vec![0xAA; 32],
+                    filled: 0,
+                }
+                .into(),
+                moved: 0,
+                then: Then::tls_recv_frame(frame),
+                limit: None,
+            };
+            let slot = ring.ops.alloc().expect("alloc RecvTls slot");
+            let (user_data, generation, piece, _item) = ring.ops.open(slot, op, |user_data, op| {
+                let item = op.item(user_data, MAX_PIECE);
+                let Kind::RecvTls { msg, .. } = &mut op.kind else {
+                    unreachable!();
+                };
+                fill_cmsg(msg);
+                item
+            });
+            let _ = ring.ops.finish_issue(slot, generation, piece);
+            let Reaped::Ended(done_op, outcome) =
+                ring.reap_one(user_data, Arrival::Completion(cqe_res), MAX_PIECE)
+            else {
+                panic!("expected Reaped::Ended");
+            };
+            conclude(done_op, outcome)
+                .downcast::<TlsTestFrame<TlsRecvDone>>()
+                .unwrap()
+                .into_inner()
+                .1
+                .0
+                .unwrap()
+        };
+
+        for ty in [
+            TlsRecordType::APPLICATION_DATA,
+            TlsRecordType::HANDSHAKE,
+            TlsRecordType::ALERT,
+        ] {
+            let done = run_recv_case(
+                &|msg| {
+                    ktls::unix::encode_tls_set_record_type(&mut msg.msghdr, &mut msg.cmsg, ty);
+                    // SAFETY: `CMSG_FIRSTHDR` points into `msg.cmsg`.
+                    unsafe {
+                        let ptr = libc::CMSG_FIRSTHDR(&msg.msghdr);
+                        (*ptr).cmsg_type = ktls::unix::TLS_GET_RECORD_TYPE;
+                    }
+                },
+                5,
+            );
+            assert_eq!(done.result.unwrap(), (5, ty));
+            assert_eq!(done.buf.filled, 5);
+        }
+
+        // Clean EOF with no cmsg.
+        let eof = run_recv_case(
+            &|msg| {
+                msg.msghdr.msg_controllen = 0;
+            },
+            0,
+        );
+        assert_eq!(eof.result.unwrap(), (0, TlsRecordType::APPLICATION_DATA));
+
+        // Missing cmsg on non-EOF fails closed with InvalidData.
+        let missing = run_recv_case(
+            &|msg| {
+                msg.msghdr.msg_controllen = 0;
+            },
+            4,
+        );
+        assert_eq!(
+            missing.result.unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // MSG_CTRUNC fails closed.
+        let ctrunc = run_recv_case(
+            &|msg| {
+                msg.msghdr.msg_flags = libc::MSG_CTRUNC;
+            },
+            4,
+        );
+        assert!(
+            ctrunc
+                .result
+                .unwrap_err()
+                .to_string()
+                .contains("MSG_CTRUNC")
+        );
+
+        // SendTlsControl success and WriteZero.
+        for (cqe_res, expect_ok) in [(2, true), (0, false)] {
+            let frame = TypedFrame::new(FrameHeader::new(2), TlsTestFrame::<IoDone>(None));
+            let op = Op {
+                kind: Kind::SendTlsControl {
+                    fd: 7,
+                    record_type: TlsRecordType::ALERT,
+                    msg: TlsMsgBuf::new(),
+                },
+                buf: IoBuf {
+                    bytes: vec![1, 0],
+                    filled: 2,
+                }
+                .into(),
+                moved: 0,
+                then: Then::io_frame(frame),
+                limit: None,
+            };
+            let slot = ring.ops.alloc().expect("alloc SendTlsControl slot");
+            let (user_data, generation, piece, _item) = ring
+                .ops
+                .open(slot, op, |user_data, op| op.item(user_data, MAX_PIECE));
+            let _ = ring.ops.finish_issue(slot, generation, piece);
+            let Reaped::Ended(done_op, outcome) =
+                ring.reap_one(user_data, Arrival::Completion(cqe_res), MAX_PIECE)
+            else {
+                panic!("expected Reaped::Ended");
+            };
+            let done = conclude(done_op, outcome)
+                .downcast::<TlsTestFrame<IoDone>>()
+                .unwrap()
+                .into_inner()
+                .1
+                .0
+                .unwrap();
+            if expect_ok {
+                assert_eq!(done.result.unwrap(), 2);
+            } else {
+                assert_eq!(done.result.unwrap_err().kind(), io::ErrorKind::WriteZero);
+            }
+        }
     }
 }

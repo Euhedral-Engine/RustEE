@@ -431,7 +431,7 @@ pub fn is_forbidden_error_reply_header(name: &HeaderName) -> bool {
                 | KnownHeader::Upgrade
                 | KnownHeader::Te
         ),
-        HeaderName::Custom(piece) => piece.as_slice().starts_with(b":"),
+        HeaderName::Custom(custom) => custom.as_bytes().starts_with(b":"),
     }
 }
 

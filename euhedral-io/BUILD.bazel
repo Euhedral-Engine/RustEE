@@ -119,6 +119,96 @@ rust_doc_test(
 )
 
 rust_test(
+    name = "frame_io_alloc_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_features = [
+        "async-io",
+        "default",
+    ],
+    crate_name = "frame_io_alloc",
+    crate_root = "tests/frame_io_alloc.rs",
+    deps = [
+        "//euhedral-core:euhedral_core",
+        "//euhedral-data-structures:euhedral_data_structures",
+        "//euhedral-hashing:euhedral_hashing",
+        ":euhedral_io",
+        "@crates//:bytes",
+    ] + select({
+        "@platforms//os:linux": [
+            "@crates//:io-uring",
+            "@crates//:libc",
+        ],
+        "@platforms//os:windows": ["@crates//:windows-sys"],
+        "//conditions:default": [],
+    }),
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/frame_io_alloc.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
+    name = "http_extensions_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_features = [
+        "async-io",
+        "default",
+    ],
+    crate_name = "http_extensions",
+    crate_root = "tests/http_extensions.rs",
+    deps = [
+        "//euhedral-core:euhedral_core",
+        "//euhedral-data-structures:euhedral_data_structures",
+        "//euhedral-hashing:euhedral_hashing",
+        ":euhedral_io",
+        "@crates//:bytes",
+    ] + select({
+        "@platforms//os:linux": [
+            "@crates//:io-uring",
+            "@crates//:libc",
+        ],
+        "@platforms//os:windows": ["@crates//:windows-sys"],
+        "//conditions:default": [],
+    }),
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/http_extensions.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
     name = "io_owned_test",
     compile_data = glob(
         [

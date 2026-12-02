@@ -57,13 +57,17 @@ use self::handles::{Claim, ClaimToken, HandleStates, RouteState};
 use self::slab::{Asked, End, RouteTag, Slab, SlotCell, State};
 use self::sys::{
     ACCEPT_BUF, BuildError, Cqe, Handle, IORING_VERSION_3, Overlapped, Packet, STATUS_CANCELLED,
-    STATUS_END_OF_FILE, STATUS_PENDING, SockAddr, Sys, hresult_error, is_end_of_file,
+    STATUS_END_OF_FILE, STATUS_PENDING, SockAddr, Sys, WsaBuf, WsaMsg, decode_win_tls_recv,
+    decode_win_udp_recv_msg, encode_win_udp_send_cmsg, hresult_error, is_end_of_file,
     is_nt_warning,
 };
+use super::udp::{UDP_CMSG_BYTES, UDP_CMSG_WORDS};
 use super::{
-    AsyncIo, AsyncIoOptions, Buf, Cancelled, DirEntry, Engine as EngineTrait, IoBackend,
-    LimitPassed, MAX_PIECE, OpId, OpenSpec, Request, SubmitRefused, Then, check_path,
-    conclude as conclude_io, conclude_dir_list, invalid, path_has_nul,
+    AsyncIo, AsyncIoOptions, Buf, Cancelled, DirEntry, Engine as EngineTrait, INLINE_IO_SLICES,
+    IoBackend, LimitPassed, MAX_PIECE, OpId, OpenSpec, Request, SubmitRefused, Then, TlsRecordType,
+    UdpCapabilities, UdpGsoRejected, UdpSendMeta, UdpSocketOptions, VectoredCursor, check_path,
+    conclude as conclude_io, conclude_dir_list, conclude_tls_recv, conclude_udp_recv, invalid,
+    path_has_nul,
 };
 
 mod handles;
@@ -120,6 +124,113 @@ impl Drop for Port {
     }
 }
 
+/// Scatter-gather `WSABUF` storage owned by one in-flight `SendVectored` `Op` inside its pinned
+/// `Rec` slot.
+enum WsaBufStorage {
+    Inline([WsaBuf; INLINE_IO_SLICES]),
+    Heap(Box<[WsaBuf]>),
+}
+
+// SAFETY: `WsaBufStorage` is owned exclusively by one `Op` in its `SlotCell<Rec>` and mutated
+// only while the slot is `Issuing` or `Busy`; pointers point solely into `Op::buf` (`VectoredBuf`),
+// which stays alive until completion (or is leaked on teardown).
+unsafe impl Send for WsaBufStorage {}
+
+impl WsaBufStorage {
+    fn for_len(len: usize) -> Self {
+        if len <= INLINE_IO_SLICES {
+            Self::Inline([WsaBuf::default(); INLINE_IO_SLICES])
+        } else {
+            Self::Heap(vec![WsaBuf::default(); len].into_boxed_slice())
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [WsaBuf] {
+        match self {
+            Self::Inline(arr) => arr,
+            Self::Heap(boxed) => boxed,
+        }
+    }
+}
+
+/// Inline Windows `WSAMSG` + `SockAddr` + `WsaBuf` + 256-byte aligned cmsg buffer stored inside
+/// the pinned `Rec` slot for one `SendUdp` or `RecvUdp` operation.
+struct WinUdpState {
+    addr: SockAddr,
+    wsabuf: WsaBuf,
+    cmsg: [u64; UDP_CMSG_WORDS],
+    msg: WsaMsg,
+}
+
+// SAFETY: `WinUdpState` is owned exclusively by one `Op` in its pinned `SlotCell<Rec>` and
+// mutated only while the slot is `Issuing` or `Busy`; pointers inside `msg` refer only to fields
+// of `self` and `Op::buf`.
+unsafe impl Send for WinUdpState {}
+
+impl WinUdpState {
+    fn new() -> Self {
+        Self {
+            addr: SockAddr::empty(),
+            wsabuf: WsaBuf::default(),
+            cmsg: [0u64; UDP_CMSG_WORDS],
+            msg: WsaMsg::default(),
+        }
+    }
+
+    fn prepare_send(&mut self, bytes: &[u8], meta: &UdpSendMeta) -> *const WsaMsg {
+        self.addr = SockAddr::new(meta.peer);
+        self.wsabuf = WsaBuf {
+            len: u32::try_from(bytes.len()).expect("UDP send len fits u32"),
+            buf: bytes.as_ptr().cast_mut(),
+        };
+        let control_len = encode_win_udp_send_cmsg(&mut self.cmsg, meta);
+        self.msg = WsaMsg {
+            name: self.addr.as_mut_ptr(),
+            namelen: self.addr.len(),
+            buffers: std::ptr::from_mut(&mut self.wsabuf),
+            buffer_count: 1,
+            control: WsaBuf {
+                len: control_len,
+                buf: if control_len > 0 {
+                    self.cmsg.as_mut_ptr().cast::<u8>()
+                } else {
+                    std::ptr::null_mut()
+                },
+            },
+            flags: 0,
+        };
+        std::ptr::from_ref(&self.msg)
+    }
+
+    fn prepare_recv(&mut self, bytes: &mut [u8]) -> *mut WsaMsg {
+        self.addr = SockAddr::empty();
+        self.cmsg.fill(0);
+        self.wsabuf = WsaBuf {
+            len: u32::try_from(bytes.len()).expect("UDP recv len fits u32"),
+            buf: bytes.as_mut_ptr(),
+        };
+        self.msg = WsaMsg {
+            name: self.addr.as_mut_ptr(),
+            namelen: self.addr.len(),
+            buffers: std::ptr::from_mut(&mut self.wsabuf),
+            buffer_count: 1,
+            control: WsaBuf {
+                len: UDP_CMSG_BYTES as u32,
+                buf: self.cmsg.as_mut_ptr().cast::<u8>(),
+            },
+            flags: 0,
+        };
+        std::ptr::from_mut(&mut self.msg)
+    }
+}
+
+/// Inline kTLS receive metadata storage inside the pinned `Rec` slot.
+#[derive(Default)]
+struct WinTlsState {
+    record_type: u8,
+    flags: u32,
+}
+
 /// What an operation does, with the handles it uses.
 enum Kind {
     Read {
@@ -135,11 +246,34 @@ enum Kind {
         sock: Handle,
         piece: usize,
     },
+    SendVectored {
+        sock: Handle,
+        piece: usize,
+        cursor: VectoredCursor,
+        wsabufs: WsaBufStorage,
+    },
     Recv {
         sock: Handle,
     },
     SendTo {
         sock: Handle,
+    },
+    SendUdp {
+        sock: Handle,
+        meta: UdpSendMeta,
+        state: WinUdpState,
+    },
+    RecvUdp {
+        sock: Handle,
+        state: WinUdpState,
+    },
+    RecvTls {
+        sock: Handle,
+        state: WinTlsState,
+    },
+    SendTlsControl {
+        sock: Handle,
+        record_type: TlsRecordType,
     },
     Accept {
         listener: Handle,
@@ -190,8 +324,13 @@ impl Kind {
         matches!(
             self,
             Self::Send { .. }
+                | Self::SendVectored { .. }
                 | Self::Recv { .. }
                 | Self::SendTo { .. }
+                | Self::SendUdp { .. }
+                | Self::RecvUdp { .. }
+                | Self::RecvTls { .. }
+                | Self::SendTlsControl { .. }
                 | Self::Accept { .. }
                 | Self::Connect { .. }
         )
@@ -252,8 +391,13 @@ impl Op {
             (
                 Route::Port,
                 Kind::Send { sock: handle, .. }
+                | Kind::SendVectored { sock: handle, .. }
                 | Kind::Recv { sock: handle }
                 | Kind::SendTo { sock: handle }
+                | Kind::SendUdp { sock: handle, .. }
+                | Kind::RecvUdp { sock: handle, .. }
+                | Kind::RecvTls { sock: handle, .. }
+                | Kind::SendTlsControl { sock: handle, .. }
                 | Kind::Accept { listener: handle }
                 | Kind::Connect { sock: handle },
             ) => Some(*handle),
@@ -400,6 +544,12 @@ enum Call {
         len: u32,
         ov: *mut Overlapped,
     },
+    SendVectored {
+        sock: Handle,
+        bufs: *const WsaBuf,
+        count: u32,
+        ov: *mut Overlapped,
+    },
     Recv {
         sock: Handle,
         buf: *mut u8,
@@ -411,6 +561,31 @@ enum Call {
         buf: *const u8,
         len: u32,
         to: *const SockAddr,
+        ov: *mut Overlapped,
+    },
+    SendUdp {
+        sock: Handle,
+        msg: *const WsaMsg,
+        ov: *mut Overlapped,
+    },
+    RecvUdp {
+        sock: Handle,
+        msg: *mut WsaMsg,
+        ov: *mut Overlapped,
+    },
+    RecvTls {
+        sock: Handle,
+        buf: *mut u8,
+        len: u32,
+        record_type_out: *mut u8,
+        flags_out: *mut u32,
+        ov: *mut Overlapped,
+    },
+    SendTlsControl {
+        sock: Handle,
+        record_type: u8,
+        buf: *const u8,
+        len: u32,
         ov: *mut Overlapped,
     },
     Accept {
@@ -620,6 +795,22 @@ impl Engine {
         // The system made the value new: whatever closed with it before is not this socket.
         self.forget(socket);
         Ok(socket)
+    }
+
+    /// Sets `IPPROTO_TCP` / `TCP_NODELAY` on `socket`.
+    pub(super) fn set_tcp_nodelay(&self, socket: Handle, nodelay: bool) -> io::Result<()> {
+        self.sys.set_tcp_nodelay(socket, nodelay)
+    }
+
+    /// Creates, configures, probes, and binds an overlapped UDP socket on `bind`.
+    pub(super) fn udp_socket_bind(
+        &self,
+        bind: std::net::SocketAddr,
+        opts: UdpSocketOptions,
+    ) -> io::Result<(Handle, UdpCapabilities)> {
+        let (sock, caps) = self.sys.udp_socket_bind(bind, opts)?;
+        self.forget(sock);
+        Ok((sock, caps))
     }
 
     /// An engine over `sys`. Fails if there is no completion port.
@@ -1405,6 +1596,17 @@ impl Engine {
                 // SAFETY: as for a read, on a connected socket.
                 unsafe { sys.send(sock, buf, len, ov) }
             }
+            Call::SendVectored {
+                sock,
+                bufs,
+                count,
+                ov,
+            } => {
+                // SAFETY: the socket is overlapped and joined to the port; `bufs` (`count`
+                // entries) live inside the pinned slot record (or its heap slice) and reference
+                // live `VectoredBuf` slices until completion or teardown.
+                unsafe { sys.send_vectored(sock, bufs, count, ov) }
+            }
             Call::Recv { sock, buf, len, ov } => {
                 // SAFETY: as for a read, on a connected socket.
                 unsafe { sys.recv(sock, buf, len, ov) }
@@ -1418,6 +1620,38 @@ impl Engine {
             } => {
                 // SAFETY: as for a read; `to` points at the record's boxed address.
                 unsafe { sys.send_to(sock, buf, len, to, ov) }
+            }
+            Call::SendUdp { sock, msg, ov } => {
+                // SAFETY: the UDP socket is overlapped and joined to the port; `msg` and its
+                // inline address, `WsaBuf`, and cmsg storage live inside the pinned record until
+                // completion.
+                unsafe { sys.send_udp(sock, msg, ov) }
+            }
+            Call::RecvUdp { sock, msg, ov } => {
+                // SAFETY: as for `SendUdp`, with writable payload, address, and cmsg buffers.
+                unsafe { sys.recv_udp(sock, msg, ov) }
+            }
+            Call::RecvTls {
+                sock,
+                buf,
+                len,
+                record_type_out,
+                flags_out,
+                ov,
+            } => {
+                // SAFETY: `buf`, `record_type_out`, `flags_out`, and `ov` live inside the pinned
+                // slot record until completion.
+                unsafe { sys.recv_tls(sock, buf, len, record_type_out, flags_out, ov) }
+            }
+            Call::SendTlsControl {
+                sock,
+                record_type,
+                buf,
+                len,
+                ov,
+            } => {
+                // SAFETY: `buf` (`len` readable bytes) and `ov` stay valid until completion.
+                unsafe { sys.send_tls_control(sock, record_type, buf, len, ov) }
             }
             Call::Accept {
                 listener,
@@ -1472,14 +1706,14 @@ impl Engine {
         let op = rec.op.as_mut().expect("a started operation");
         let moved = op.moved;
         let user_data = token(held.slot, held.generation);
-        match &op.kind {
+        match &mut op.kind {
             Kind::Read {
                 file,
                 offset,
                 piece,
             } => {
                 let file = *file;
-                let at = offset + moved as u64;
+                let at = *offset + moved as u64;
                 // Pieces of at most the caller's size, each piece's completion submitting the
                 // next.
                 let rest = &mut op.buf.bytes_mut()[moved..];
@@ -1501,7 +1735,7 @@ impl Engine {
             }
             Kind::Write { file, offset } => {
                 let file = *file;
-                let at = offset + moved as u64;
+                let at = *offset + moved as u64;
                 // Pieces of at most the write piece: a write that extends a file is synchronous on
                 // NTFS (the call returns when the data is written), so its size is the worker's
                 // wait.
@@ -1530,6 +1764,37 @@ impl Engine {
                 reset(ov, 0);
                 Call::Send { sock, buf, len, ov }
             }
+            Kind::SendVectored {
+                sock,
+                piece,
+                cursor,
+                wsabufs,
+            } => {
+                let sock = *sock;
+                let Buf::Vectored(vbuf) = &op.buf else {
+                    unreachable!("Kind::SendVectored always carries Buf::Vectored");
+                };
+                let window = (*piece).min(self.max_piece);
+                let slice = wsabufs.as_mut_slice();
+                let mut count = 0usize;
+                cursor.for_each_window_segment(vbuf, window, |ptr, len| {
+                    slice[count] = WsaBuf {
+                        len: u32::try_from(len).expect("window segment fits u32"),
+                        buf: ptr.cast_mut(),
+                    };
+                    count += 1;
+                });
+                debug_assert!(count > 0, "vectored send window must cover at least 1 byte");
+                let bufs = slice.as_ptr();
+                let count = u32::try_from(count).expect("vectored slice count fits u32");
+                reset(ov, 0);
+                Call::SendVectored {
+                    sock,
+                    bufs,
+                    count,
+                    ov,
+                }
+            }
             Kind::Recv { sock } => {
                 let sock = *sock;
                 let bytes = op.buf.bytes_mut();
@@ -1550,6 +1815,54 @@ impl Engine {
                     buf,
                     len,
                     to,
+                    ov,
+                }
+            }
+            Kind::SendUdp { sock, meta, state } => {
+                let sock = *sock;
+                let bytes = op.buf.write_bytes();
+                let msg = state.prepare_send(bytes, meta);
+                reset(ov, 0);
+                Call::SendUdp { sock, msg, ov }
+            }
+            Kind::RecvUdp { sock, state } => {
+                let sock = *sock;
+                let bytes = op.buf.bytes_mut();
+                let msg = state.prepare_recv(bytes);
+                reset(ov, 0);
+                Call::RecvUdp { sock, msg, ov }
+            }
+            Kind::RecvTls { sock, state } => {
+                let sock = *sock;
+                state.record_type = 0;
+                state.flags = 0;
+                let bytes = op.buf.bytes_mut();
+                let len = self.piece(bytes.len());
+                let buf = bytes.as_mut_ptr();
+                let record_type_out = std::ptr::from_mut(&mut state.record_type);
+                let flags_out = std::ptr::from_mut(&mut state.flags);
+                reset(ov, 0);
+                Call::RecvTls {
+                    sock,
+                    buf,
+                    len,
+                    record_type_out,
+                    flags_out,
+                    ov,
+                }
+            }
+            Kind::SendTlsControl { sock, record_type } => {
+                let sock = *sock;
+                let record_type = record_type.0;
+                let bytes = op.buf.write_bytes();
+                let len = self.piece(bytes.len());
+                let buf = bytes.as_ptr();
+                reset(ov, 0);
+                Call::SendTlsControl {
+                    sock,
+                    record_type,
+                    buf,
+                    len,
                     ov,
                 }
             }
@@ -1682,7 +1995,7 @@ impl Engine {
         let op = rec.op.as_mut().expect("an operation in flight");
         let piecewise = matches!(
             op.kind,
-            Kind::Read { .. } | Kind::Write { .. } | Kind::Send { .. }
+            Kind::Read { .. } | Kind::Write { .. } | Kind::Send { .. } | Kind::SendVectored { .. }
         );
         let total = match op.kind {
             Kind::Read { .. } => op.buf.len(),
@@ -1697,10 +2010,16 @@ impl Engine {
         if let (Kind::Open { .. }, Ok(file)) = (&op.kind, &result) {
             self.forget(*file);
         }
-        let ended = match (&op.kind, result) {
-            (_, Ok(n)) if piecewise && n > 0 => {
+        let ended = match (&mut op.kind, result) {
+            (kind, Ok(n)) if piecewise && n > 0 => {
                 op.moved += n;
                 if op.moved < total {
+                    if let Kind::SendVectored { cursor, .. } = kind {
+                        let Buf::Vectored(vbuf) = &op.buf else {
+                            unreachable!("Kind::SendVectored always carries Buf::Vectored");
+                        };
+                        cursor.advance(vbuf, n);
+                    }
                     match self.rebegin(held, State::Issuing) {
                         Ok(held) => {
                             self.launch(held);
@@ -1724,13 +2043,15 @@ impl Engine {
                 }
             }
             (Kind::Write { .. }, Ok(0)) => Err(io::Error::from(io::ErrorKind::WriteZero)),
-            (Kind::Send { .. }, Ok(0)) if op.buf.write_len() > 0 => {
-                Err(io::Error::from(io::ErrorKind::WriteZero))
-            }
+            (
+                Kind::Send { .. } | Kind::SendVectored { .. } | Kind::SendTlsControl { .. },
+                Ok(0),
+            ) if op.buf.write_len() > 0 => Err(io::Error::from(io::ErrorKind::WriteZero)),
             (_, other) => other,
         };
-        let ended = match op.kind {
+        let ended = match &op.kind {
             Kind::Accept { listener } => {
+                let listener = *listener;
                 let accepting = op.accepting.take().expect("an accept's socket");
                 let accepted = ended.and_then(|_| {
                     self.sys.update_accept(accepting.socket, listener)?;
@@ -1744,12 +2065,46 @@ impl Engine {
                     }
                 }
             }
-            Kind::Connect { sock } => ended.and_then(|_| {
-                self.sys.update_connect(sock)?;
-                Ok(0)
-            }),
+            Kind::Connect { sock } => {
+                let sock = *sock;
+                ended.and_then(|_| {
+                    self.sys.update_connect(sock)?;
+                    Ok(0)
+                })
+            }
+            Kind::SendUdp { meta, .. } => match ended {
+                Err(error)
+                    if meta.gso_stride.is_some()
+                        && matches!(error.raw_os_error(), Some(10022 | 31)) =>
+                {
+                    Err(UdpGsoRejected::error())
+                }
+                other => other,
+            },
             _ => ended,
         };
+        if let Kind::RecvUdp { ref state, .. } = op.kind {
+            let udp_res = ended
+                .and_then(|n| decode_win_udp_recv_msg(&state.addr, &state.cmsg, &state.msg, n));
+            let mut op = rec.op.take().expect("an operation in flight");
+            if udp_res.is_err() && partial > 0 {
+                let filled = (op.moved + partial).min(op.buf.len());
+                op.buf.set_filled(filled);
+            }
+            self.release(poller, held, op.deadline);
+            return Some(conclude_udp_recv(op.buf, op.then, udp_res));
+        }
+        if let Kind::RecvTls { ref state, .. } = op.kind {
+            let tls_res =
+                ended.and_then(|n| decode_win_tls_recv(state.record_type, state.flags, n));
+            let mut op = rec.op.take().expect("an operation in flight");
+            if tls_res.is_err() && partial > 0 {
+                let filled = (op.moved + partial).min(op.buf.len());
+                op.buf.set_filled(filled);
+            }
+            self.release(poller, held, op.deadline);
+            return Some(conclude_tls_recv(op.buf, op.then, tls_res));
+        }
         let mut op = rec.op.take().expect("an operation in flight");
         // A receive or read that failed with a warning (`ERROR_MORE_DATA`, `WSAEMSGSIZE`) still
         // moved bytes: they are in the buffer, and `filled` says how many.
@@ -2052,6 +2407,28 @@ impl EngineTrait for Engine {
                 let join = self.join_port(sock, true);
                 Self::op(Kind::Send { sock, piece }, Route::Port, buf, then).after(join, sock)
             }
+            Request::SendVectored { sock, piece } => {
+                if let Err(error) = self.check_handle(sock, true) {
+                    return Err(SubmitRefused { error, buf, then });
+                }
+                let join = self.join_port(sock, true);
+                let slice_count = match &buf {
+                    Buf::Vectored(vbuf) => vbuf.len(),
+                    _ => unreachable!("Request::SendVectored always carries Buf::Vectored"),
+                };
+                Self::op(
+                    Kind::SendVectored {
+                        sock,
+                        piece,
+                        cursor: VectoredCursor::default(),
+                        wsabufs: WsaBufStorage::for_len(slice_count),
+                    },
+                    Route::Port,
+                    buf,
+                    then,
+                )
+                .after(join, sock)
+            }
             Request::Recv { sock } => {
                 if let Err(error) = self.check_handle(sock, true) {
                     return Err(SubmitRefused { error, buf, then });
@@ -2068,6 +2445,68 @@ impl EngineTrait for Engine {
                     Self::op(Kind::SendTo { sock }, Route::Port, buf, then).after(join, sock);
                 op.addr = Some(Box::new(SockAddr::new(to)));
                 op
+            }
+            Request::SendUdp { sock, meta } => {
+                if let Err(error) = self.check_handle(sock, true) {
+                    return Err(SubmitRefused { error, buf, then });
+                }
+                let join = self.join_port(sock, true);
+                Self::op(
+                    Kind::SendUdp {
+                        sock,
+                        meta,
+                        state: WinUdpState::new(),
+                    },
+                    Route::Port,
+                    buf,
+                    then,
+                )
+                .after(join, sock)
+            }
+            Request::RecvUdp { sock } => {
+                if let Err(error) = self.check_handle(sock, true) {
+                    return Err(SubmitRefused { error, buf, then });
+                }
+                let join = self.join_port(sock, true);
+                Self::op(
+                    Kind::RecvUdp {
+                        sock,
+                        state: WinUdpState::new(),
+                    },
+                    Route::Port,
+                    buf,
+                    then,
+                )
+                .after(join, sock)
+            }
+            Request::RecvTls { sock } => {
+                if let Err(error) = self.check_handle(sock, true) {
+                    return Err(SubmitRefused { error, buf, then });
+                }
+                let join = self.join_port(sock, true);
+                Self::op(
+                    Kind::RecvTls {
+                        sock,
+                        state: WinTlsState::default(),
+                    },
+                    Route::Port,
+                    buf,
+                    then,
+                )
+                .after(join, sock)
+            }
+            Request::SendTlsControl { sock, record_type } => {
+                if let Err(error) = self.check_handle(sock, true) {
+                    return Err(SubmitRefused { error, buf, then });
+                }
+                let join = self.join_port(sock, true);
+                Self::op(
+                    Kind::SendTlsControl { sock, record_type },
+                    Route::Port,
+                    buf,
+                    then,
+                )
+                .after(join, sock)
             }
             Request::Accept { listener } => {
                 if let Err(error) = self.check_handle(listener, true) {

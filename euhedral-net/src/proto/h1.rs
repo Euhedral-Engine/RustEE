@@ -18,7 +18,7 @@ use crate::message::{
     Method, RequestHead, ResponseHead, Scheme, TargetForm, Version, WriteError, is_tchar,
     is_valid_header_value_byte, reason_phrase, status_has_no_body, target_form, valid_host_value,
 };
-use crate::piece::{BufferPool, Piece, PieceChain};
+use crate::piece::{Piece, PieceChain};
 use crate::proto::TlsCloseKind;
 
 /// Policy governing HTTP/1.1 chunked trailing header sections after `0\r\n`.
@@ -279,7 +279,7 @@ pub fn is_forbidden_trailer_header(name: &HeaderName) -> bool {
                 | KnownHeader::CacheControl
                 | KnownHeader::MaxForwards
         ),
-        HeaderName::Custom(piece) => piece.as_slice().starts_with(b":"),
+        HeaderName::Custom(custom) => custom.as_bytes().starts_with(b":"),
     }
 }
 
@@ -1503,21 +1503,22 @@ impl H1ResponseParser {
                 if piece.is_empty() {
                     return Ok((0, H1ResponseEvent::NeedMore));
                 }
-                let len = piece.len();
-                let Some(next_total) = received.checked_add(len as u64) else {
-                    return Err(self.fail(H1ParseError::BodyTooLarge));
-                };
-                if next_total > self.limits.max_body_bytes {
+                if received >= self.limits.max_body_bytes {
                     return Err(self.fail(H1ParseError::BodyTooLarge));
                 }
-                self.consumed_wire_bytes += len as u64;
+                let allowed = self.limits.max_body_bytes - received;
+                let take_len = usize::try_from(allowed)
+                    .unwrap_or(usize::MAX)
+                    .min(piece.len());
+                let slice = piece.slice(..take_len);
+                self.consumed_wire_bytes += take_len as u64;
                 self.state = ResponseState::ReadToClose {
-                    received: next_total,
+                    received: received + take_len as u64,
                 };
                 Ok((
-                    len,
+                    take_len,
                     H1ResponseEvent::BodyPiece {
-                        piece: piece.clone(),
+                        piece: slice,
                         end_stream: false,
                     },
                 ))
@@ -1618,7 +1619,8 @@ impl H1ResponseParser {
             }
         };
 
-        let framing = if self.response_to_head || status_has_no_body(status) {
+        let response_to_head = take(&mut self.response_to_head);
+        let framing = if response_to_head || status_has_no_body(status) {
             self.interim_count = 0;
             self.state = ResponseState::Head;
             ResponseBodyFraming::None
@@ -1806,8 +1808,7 @@ pub fn encode_request_fixed(
         connection,
     );
 
-    let head_len = scratch.len() - start_len;
-    let head_piece = BufferPool::carve_piece(scratch, head_len);
+    let head_piece = Piece::from_bytes(scratch.split_off(start_len).freeze());
     out.push(head_piece);
     out.push_chain(body);
     Ok(())
@@ -1830,8 +1831,7 @@ pub fn encode_request_chunked_head(
     scratch.put_slice(b" HTTP/1.1\r\n");
     write_header_block(scratch, &head.headers, extra_host, None, true, connection);
 
-    let head_len = scratch.len() - start_len;
-    out.push(BufferPool::carve_piece(scratch, head_len));
+    out.push(Piece::from_bytes(scratch.split_off(start_len).freeze()));
     Ok(())
 }
 
@@ -1872,8 +1872,7 @@ pub fn encode_response_fixed(
     let length = (!no_body_status).then_some(body.len_bytes() as u64);
     write_header_block(scratch, &head.headers, None, length, false, mode);
 
-    let head_len = scratch.len() - start_len;
-    out.push(BufferPool::carve_piece(scratch, head_len));
+    out.push(Piece::from_bytes(scratch.split_off(start_len).freeze()));
     if !is_head_request && !no_body_status {
         out.push_chain(body);
     }
@@ -1904,8 +1903,7 @@ pub fn encode_response_chunked_head(
     scratch.put_slice(b"\r\n");
     write_header_block(scratch, &head.headers, None, None, true, connection);
 
-    let head_len = scratch.len() - start_len;
-    out.push(BufferPool::carve_piece(scratch, head_len));
+    out.push(Piece::from_bytes(scratch.split_off(start_len).freeze()));
     Ok(())
 }
 
@@ -1923,8 +1921,7 @@ pub fn encode_chunk(pieces: PieceChain, scratch: &mut BytesMut, out: &mut PieceC
         let start_len = scratch.len();
         push_hex_bytes(scratch, piece.len());
         scratch.put_slice(b"\r\n");
-        let prefix_len = scratch.len() - start_len;
-        out.push(BufferPool::carve_piece(scratch, prefix_len));
+        out.push(Piece::from_bytes(scratch.split_off(start_len).freeze()));
         out.push(piece.clone());
         out.push(CRLF.clone());
     }
@@ -1956,8 +1953,7 @@ pub fn encode_final_chunk_and_trailers(
         scratch.put_slice(b"\r\n");
     }
     scratch.put_slice(b"\r\n");
-    let len = scratch.len() - start_len;
-    out.push(BufferPool::carve_piece(scratch, len));
+    out.push(Piece::from_bytes(scratch.split_off(start_len).freeze()));
     Ok(())
 }
 
@@ -1970,6 +1966,58 @@ pub fn encode_continue(out: &mut PieceChain) {
 // ============================================================================
 // Sans-IO H1ServerConn and H1ClientConn state machines
 // ============================================================================
+
+/// Error returned by [`H1ServerConn`] or [`H1ClientConn`] when an operation violates HTTP/1.1
+/// connection state or wire-encoding rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum H1ConnError {
+    /// Underlying HTTP/1.1 header/framing encoder refused the message.
+    Write(WriteError),
+    /// Chunked transfer coding is forbidden on HTTP/1.0 responses (RFC 9112 section 6.1).
+    ChunkedNotAllowedOnHttp10,
+    /// Cannot start a new client request while a prior request/response exchange is in flight.
+    RequestAlreadyInFlight,
+    /// Connection was tainted by a parse error or EOF and cannot be reused.
+    ConnectionTainted,
+    /// Connection negotiated `Connection: close` and cannot carry another request.
+    ConnectionClosed,
+}
+
+impl From<WriteError> for H1ConnError {
+    #[inline]
+    fn from(err: WriteError) -> Self {
+        Self::Write(err)
+    }
+}
+
+impl fmt::Display for H1ConnError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Write(err) => write!(f, "HTTP/1.1 write error: {err}"),
+            Self::ChunkedNotAllowedOnHttp10 => {
+                f.write_str("chunked transfer coding is not allowed on HTTP/1.0")
+            }
+            Self::RequestAlreadyInFlight => {
+                f.write_str("cannot start a new request while one is already in flight")
+            }
+            Self::ConnectionTainted => {
+                f.write_str("cannot start a request on a tainted HTTP/1.1 connection")
+            }
+            Self::ConnectionClosed => {
+                f.write_str("cannot start a request on a closed HTTP/1.1 connection")
+            }
+        }
+    }
+}
+
+impl Error for H1ConnError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Write(err) => Some(err),
+            _ => None,
+        }
+    }
+}
 
 /// Pure sans-IO HTTP/1.1 server connection state machine tracking keep-alive, `100 Continue`,
 /// `HEAD` body suppression, and vectored response framing.
@@ -2057,7 +2105,8 @@ impl H1ServerConn {
         }
     }
 
-    /// Encodes a complete fixed-length response and finishes the active request.
+    /// Encodes a fixed-length response. Interim `1xx` responses keep the active request open;
+    /// final (`200..=599`) responses finish the active request.
     pub fn encode_response(
         &mut self,
         head: &ResponseHead,
@@ -2073,19 +2122,27 @@ impl H1ServerConn {
             &mut self.head_scratch,
             out,
         )?;
-        self.active_request = false;
-        self.current_is_head = false;
+        if head.status >= 200 {
+            self.active_request = false;
+            self.current_is_head = false;
+        }
         Ok(())
     }
 
     /// Encodes a chunked response head (`Transfer-Encoding: chunked`) for a streaming response.
+    ///
+    /// Refuses HTTP/1.0 requests with [`H1ConnError::ChunkedNotAllowedOnHttp10`].
     pub fn encode_chunked_response_head(
         &mut self,
         head: &ResponseHead,
         out: &mut PieceChain,
-    ) -> Result<(), WriteError> {
+    ) -> Result<(), H1ConnError> {
+        if self.current_version == Version::Http10 {
+            return Err(H1ConnError::ChunkedNotAllowedOnHttp10);
+        }
         let mode = self.connection_mode(false);
-        encode_response_chunked_head(head, mode, &mut self.head_scratch, out)
+        encode_response_chunked_head(head, mode, &mut self.head_scratch, out)?;
+        Ok(())
     }
 
     /// Encodes response body chunks (suppressed automatically when answering `HEAD`).
@@ -2175,6 +2232,19 @@ impl H1ClientConn {
         self.response_keep_alive = false;
     }
 
+    fn guard_can_start_request(&self) -> Result<(), H1ConnError> {
+        if self.tainted {
+            return Err(H1ConnError::ConnectionTainted);
+        }
+        if self.request_in_flight || !self.request_body_done || !self.response_complete {
+            return Err(H1ConnError::RequestAlreadyInFlight);
+        }
+        if !self.response_keep_alive {
+            return Err(H1ConnError::ConnectionClosed);
+        }
+        Ok(())
+    }
+
     /// Starts a fixed-length request on this connection, encoding head + body into `out`.
     pub fn start_request_fixed(
         &mut self,
@@ -2182,7 +2252,8 @@ impl H1ClientConn {
         body: PieceChain,
         connection: ConnectionMode,
         out: &mut PieceChain,
-    ) -> Result<(), WriteError> {
+    ) -> Result<(), H1ConnError> {
+        self.guard_can_start_request()?;
         encode_request_fixed(head, body, connection, &mut self.head_scratch, out)?;
         self.parser
             .set_response_to_head(head.method == Method::Head);
@@ -2199,7 +2270,8 @@ impl H1ClientConn {
         head: &RequestHead,
         connection: ConnectionMode,
         out: &mut PieceChain,
-    ) -> Result<(), WriteError> {
+    ) -> Result<(), H1ConnError> {
+        self.guard_can_start_request()?;
         encode_request_chunked_head(head, connection, &mut self.head_scratch, out)?;
         self.parser
             .set_response_to_head(head.method == Method::Head);
@@ -2307,9 +2379,9 @@ mod tests {
     use crate::proto::TlsCloseKind;
 
     use super::{
-        ChunkedDecoder, ChunkedProgress, H1ClientConn, H1Limits, H1LimitsError, H1ParseError,
-        H1RequestEvent, H1RequestParser, H1ResponseEvent, H1ResponseParser, H1ServerConn,
-        RequestBodyFraming, ResponseBodyFraming, TrailerPolicy, encode_chunk,
+        ChunkedDecoder, ChunkedProgress, H1ClientConn, H1ConnError, H1Limits, H1LimitsError,
+        H1ParseError, H1RequestEvent, H1RequestParser, H1ResponseEvent, H1ResponseParser,
+        H1ServerConn, RequestBodyFraming, ResponseBodyFraming, TrailerPolicy, encode_chunk,
         encode_final_chunk_and_trailers, encode_request_chunked_head, encode_request_fixed,
         encode_response_chunked_head, encode_response_fixed,
     };
@@ -3211,5 +3283,239 @@ mod tests {
             s.ends_with("\r\n\r\n"),
             "HEAD error reply must omit body bytes"
         );
+    }
+
+    #[test]
+    fn encoders_preserve_non_empty_scratch_prefix_across_all_six_functions() {
+        let mut scratch = BytesMut::from(&b"KEEPME"[..]);
+        let mut out = PieceChain::empty();
+        let req_head = RequestHead::new(Method::Post, Piece::from_static(b"/p"))
+            .with_authority(Authority::parse_static("example.com").unwrap());
+        let resp_head = ResponseHead::new(200);
+
+        encode_request_fixed(
+            &req_head,
+            PieceChain::single(Piece::from_static(b"hi")),
+            ConnectionMode::Unspecified,
+            &mut scratch,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(scratch.as_ref(), b"KEEPME");
+        assert!(
+            out.iter()
+                .next()
+                .unwrap()
+                .as_slice()
+                .starts_with(b"POST /p HTTP/1.1\r\n")
+        );
+
+        out.clear();
+        encode_request_chunked_head(
+            &req_head,
+            ConnectionMode::Unspecified,
+            &mut scratch,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(scratch.as_ref(), b"KEEPME");
+        assert!(
+            out.iter()
+                .next()
+                .unwrap()
+                .as_slice()
+                .starts_with(b"POST /p HTTP/1.1\r\n")
+        );
+
+        out.clear();
+        encode_response_fixed(
+            &resp_head,
+            PieceChain::single(Piece::from_static(b"ok")),
+            false,
+            ConnectionMode::Unspecified,
+            &mut scratch,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(scratch.as_ref(), b"KEEPME");
+        assert!(
+            out.iter()
+                .next()
+                .unwrap()
+                .as_slice()
+                .starts_with(b"HTTP/1.1 200 OK\r\n")
+        );
+
+        out.clear();
+        encode_response_chunked_head(
+            &resp_head,
+            ConnectionMode::Unspecified,
+            &mut scratch,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(scratch.as_ref(), b"KEEPME");
+        assert!(
+            out.iter()
+                .next()
+                .unwrap()
+                .as_slice()
+                .starts_with(b"HTTP/1.1 200 OK\r\n")
+        );
+
+        out.clear();
+        encode_chunk(
+            PieceChain::single(Piece::from_static(b"abc")),
+            &mut scratch,
+            &mut out,
+        );
+        assert_eq!(scratch.as_ref(), b"KEEPME");
+        assert_eq!(out.iter().next().unwrap().as_slice(), b"3\r\n");
+
+        out.clear();
+        let mut trailers = HeaderList::new();
+        trailers.push(
+            HeaderName::from_static("x-t").unwrap(),
+            HeaderValue::from_static("1").unwrap(),
+        );
+        encode_final_chunk_and_trailers(Some(&trailers), &mut scratch, &mut out).unwrap();
+        assert_eq!(scratch.as_ref(), b"KEEPME");
+        assert_eq!(
+            out.iter().next().unwrap().as_slice(),
+            b"0\r\nx-t: 1\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn read_to_close_body_limit_overflow_is_split_invariant() {
+        let limits = H1Limits {
+            max_body_bytes: 5,
+            ..H1Limits::default()
+        };
+        let wire = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabcdefgh";
+        let head_len = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".len() as u64;
+
+        let (_, err) = assert_response_split_invariance(limits, false, wire, None);
+        assert_eq!(err, Some((H1ParseError::BodyTooLarge, head_len + 5)));
+    }
+
+    #[test]
+    fn h1_server_and_client_conn_enforce_http10_chunked_interim_and_inflight_guards() {
+        // 1. H1ServerConn rejects chunked response on HTTP/1.0.
+        let mut server = H1ServerConn::new(H1Limits::default()).unwrap();
+        let (_, _) = server
+            .feed(&Piece::from_static(b"GET / HTTP/1.0\r\n\r\n"))
+            .unwrap();
+        let mut out = PieceChain::empty();
+        assert_eq!(
+            server.encode_chunked_response_head(&ResponseHead::new(200), &mut out),
+            Err(H1ConnError::ChunkedNotAllowedOnHttp10)
+        );
+        assert!(out.is_empty());
+
+        // 2. H1ServerConn keeps active_request and HEAD state across interim 1xx responses.
+        let mut server_head = H1ServerConn::new(H1Limits::default()).unwrap();
+        let (_, _) = server_head
+            .feed(&Piece::from_static(b"HEAD /r HTTP/1.1\r\nHost: a\r\n\r\n"))
+            .unwrap();
+        server_head
+            .encode_response(&ResponseHead::new(103), PieceChain::empty(), &mut out)
+            .unwrap();
+        assert!(
+            !server_head.is_idle(),
+            "interim 1xx must not clear active_request"
+        );
+        out.clear();
+        server_head
+            .encode_response(
+                &ResponseHead::new(200),
+                PieceChain::single(Piece::from_static(b"secret-body")),
+                &mut out,
+            )
+            .unwrap();
+        assert!(server_head.is_idle());
+        let mut final_bytes = Vec::new();
+        for p in out.iter() {
+            final_bytes.extend_from_slice(p.as_slice());
+        }
+        assert!(
+            final_bytes.ends_with(b"\r\n\r\n"),
+            "HEAD body suppression must survive interim 1xx"
+        );
+
+        // 3. H1ClientConn rejects concurrent in-flight, closed, and tainted requests.
+        let req = RequestHead::new(Method::Get, Piece::from_static(b"/"))
+            .with_authority(Authority::parse_static("localhost").unwrap());
+        let mut client = H1ClientConn::new(H1Limits::default()).unwrap();
+        out.clear();
+        client
+            .start_request_fixed(&req, PieceChain::empty(), ConnectionMode::Close, &mut out)
+            .unwrap();
+        assert_eq!(
+            client.start_request_fixed(
+                &req,
+                PieceChain::empty(),
+                ConnectionMode::Unspecified,
+                &mut out
+            ),
+            Err(H1ConnError::RequestAlreadyInFlight)
+        );
+        // Complete the Connection: close exchange -> next request must be refused as closed.
+        let (_, _) = client
+            .feed_response(&Piece::from_static(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ))
+            .unwrap();
+        assert_eq!(
+            client.start_request_fixed(
+                &req,
+                PieceChain::empty(),
+                ConnectionMode::Unspecified,
+                &mut out
+            ),
+            Err(H1ConnError::ConnectionClosed)
+        );
+
+        let mut tainted_client = H1ClientConn::new(H1Limits::default()).unwrap();
+        tainted_client.mark_tainted();
+        assert_eq!(
+            tainted_client.start_request_chunked(&req, ConnectionMode::Unspecified, &mut out),
+            Err(H1ConnError::ConnectionTainted)
+        );
+
+        // 4. H1ResponseParser resets response_to_head after one final response.
+        let mut rp = H1ResponseParser::new(H1Limits::default()).unwrap();
+        rp.set_response_to_head(true);
+        let wire = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody"
+        );
+        let mut rest = Piece::from_static(wire.as_bytes());
+        let (u1, ev1) = rp.feed(&rest).unwrap();
+        let _ = rest.split_to(u1);
+        assert!(matches!(
+            ev1,
+            H1ResponseEvent::Head {
+                framing: ResponseBodyFraming::None,
+                end_stream: true,
+                ..
+            }
+        ));
+        let (u2, ev2) = rp.feed(&rest).unwrap();
+        let _ = rest.split_to(u2);
+        assert!(matches!(
+            ev2,
+            H1ResponseEvent::Head {
+                framing: ResponseBodyFraming::Fixed(4),
+                end_stream: false,
+                ..
+            }
+        ));
+        let (u3, ev3) = rp.feed(&rest).unwrap();
+        assert_eq!(u3, 4);
+        assert!(matches!(
+            ev3,
+            H1ResponseEvent::BodyPiece { piece, end_stream: true } if piece.as_slice() == b"body"
+        ));
     }
 }

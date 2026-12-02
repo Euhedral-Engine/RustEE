@@ -11,6 +11,8 @@ use std::num::NonZeroUsize;
 use std::ops::RangeBounds;
 
 use bytes::{Bytes, BytesMut};
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
+use euhedral_io::{IoMemory, MAX_IO_SLICES, OwnedSlice, VectoredBuf};
 
 /// An immutable, O(1)-clonable byte slice backed by [`bytes::Bytes`].
 ///
@@ -79,6 +81,27 @@ impl Piece {
     #[inline]
     pub fn into_bytes(self) -> Bytes {
         self.0
+    }
+
+    /// Wraps a caller-owned [`IoMemory`] region without copying payload bytes.
+    #[cfg(any(target_os = "linux", target_os = "android", windows))]
+    #[inline]
+    pub fn from_owned_memory<M: IoMemory>(mem: M) -> Self {
+        Self(OwnedSlice::from_io_memory(mem).into_bytes())
+    }
+
+    /// Converts this piece into an [`OwnedSlice`] for vectored `AsyncIo` submission with zero copy.
+    #[cfg(any(target_os = "linux", target_os = "android", windows))]
+    #[inline]
+    pub fn into_owned_slice(self) -> OwnedSlice {
+        OwnedSlice::from_bytes(self.0)
+    }
+
+    /// Clones a zero-copy [`OwnedSlice`] handle sharing this piece's backing storage.
+    #[cfg(any(target_os = "linux", target_os = "android", windows))]
+    #[inline]
+    pub fn as_owned_slice(&self) -> OwnedSlice {
+        OwnedSlice::from_bytes(self.0.clone())
     }
 }
 
@@ -342,6 +365,52 @@ impl PieceChain {
         }
 
         out
+    }
+
+    /// Moves up to `max_bytes` (and at most the remaining [`MAX_IO_SLICES`] slots in `out`) from
+    /// the front of this chain into `out` without copying payload bytes, returning the number of
+    /// bytes moved.
+    ///
+    /// A `max_bytes` of `0`, an empty chain, or a full `out` (`out.len() >= MAX_IO_SLICES`) is a
+    /// no-op returning `0`. When `max_bytes` ends inside a segment, that segment is split via
+    /// [`Piece::split_to`] and its unread suffix remains at the front of `self`.
+    #[cfg(any(target_os = "linux", target_os = "android", windows))]
+    #[inline]
+    pub fn drain_into_vectored(&mut self, out: &mut VectoredBuf, max_bytes: usize) -> usize {
+        let slots_left = MAX_IO_SLICES.saturating_sub(out.len());
+        if max_bytes == 0 || self.total_bytes == 0 || slots_left == 0 {
+            return 0;
+        }
+        let mut budget = max_bytes;
+        let mut out_total = out.total_bytes();
+        let mut drain_bytes = 0usize;
+        for piece in self.iter().take(slots_left) {
+            let take_len = piece.len().min(budget);
+            let Some(next_out_total) = out_total.checked_add(take_len) else {
+                break;
+            };
+            out_total = next_out_total;
+            drain_bytes += take_len;
+            budget -= take_len;
+            if budget == 0 {
+                break;
+            }
+        }
+        if drain_bytes == 0 {
+            return 0;
+        }
+        let mut prefix = self.take_prefix(drain_bytes);
+        let inline_len = prefix.inline_len as usize;
+        for slot in &mut prefix.inline[..inline_len] {
+            let piece = take(slot);
+            let _ = out.push(piece.into_owned_slice());
+        }
+        for piece in prefix.overflow.drain(..) {
+            let _ = out.push(piece.into_owned_slice());
+        }
+        prefix.inline_len = 0;
+        prefix.total_bytes = 0;
+        drain_bytes
     }
 
     /// Compacts `inline` and shifts from `overflow` after consuming `inline_consumed` inline slots.
@@ -728,5 +797,66 @@ mod tests {
         assert!(buf.capacity() >= 32);
         pool.recycle(buf);
         assert_eq!(pool.pooled_len(), 0);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", windows))]
+    #[test]
+    fn piece_from_owned_memory_and_drain_into_vectored_are_zero_copy() {
+        use euhedral_io::{MAX_IO_SLICES, VectoredBuf};
+
+        let raw = b"zero-copy-io-memory-payload".to_vec();
+        let raw_addr = raw.as_ptr().addr();
+        let piece = Piece::from_owned_memory(raw);
+        assert_eq!(piece.as_slice(), b"zero-copy-io-memory-payload");
+        assert_eq!(piece.as_slice().as_ptr().addr(), raw_addr);
+
+        let owned = piece.as_owned_slice();
+        assert_eq!(owned.as_slice().as_ptr().addr(), raw_addr);
+
+        // Partial drain splitting inside a segment.
+        let mut chain = PieceChain::empty();
+        chain.push(piece);
+        chain.push(Piece::from_static(b"-tail"));
+
+        let mut vbuf = VectoredBuf::new();
+        assert_eq!(chain.drain_into_vectored(&mut vbuf, 0), 0);
+        assert!(vbuf.is_empty());
+
+        let moved = chain.drain_into_vectored(&mut vbuf, 9);
+        assert_eq!(moved, 9);
+        assert_eq!(vbuf.len(), 1);
+        assert_eq!(vbuf.get(0), Some(&b"zero-copy"[..]));
+        assert_eq!(vbuf.get(0).unwrap().as_ptr().addr(), raw_addr);
+        assert_eq!(collect_bytes(&chain), b"-io-memory-payload-tail");
+        assert_invariants(&chain);
+
+        // Drain the rest into the same VectoredBuf.
+        let moved2 = chain.drain_into_vectored(&mut vbuf, 1024);
+        assert_eq!(moved2, b"-io-memory-payload-tail".len());
+        assert!(chain.is_empty());
+        assert_eq!(vbuf.len(), 3);
+        assert_eq!(
+            vbuf.total_bytes(),
+            b"zero-copy-io-memory-payload-tail".len()
+        );
+        assert_invariants(&chain);
+
+        // Empty chain drain is a no-op.
+        assert_eq!(chain.drain_into_vectored(&mut vbuf, 64), 0);
+
+        // MAX_IO_SLICES cap stops cleanly and leaves remaining segments in chain.
+        let mut big = PieceChain::empty();
+        for _ in 0..(MAX_IO_SLICES + 10) {
+            big.push(Piece::from_static(b"ab"));
+        }
+        let mut capped = VectoredBuf::new();
+        let drained = big.drain_into_vectored(&mut capped, usize::MAX);
+        assert_eq!(capped.len(), MAX_IO_SLICES);
+        assert_eq!(drained, MAX_IO_SLICES * 2);
+        assert_eq!(big.segment_count(), 10);
+        assert_eq!(big.len_bytes(), 20);
+        assert_invariants(&big);
+        // Full VectoredBuf drains 0.
+        assert_eq!(big.drain_into_vectored(&mut capped, 100), 0);
     }
 }
