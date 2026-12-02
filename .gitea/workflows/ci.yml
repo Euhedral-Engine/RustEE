@@ -5,8 +5,9 @@
 # push to main. What the GitHub one has and this lacks: the Windows matrix leg, the `bazel-windows` job (which that
 # workflow runs there), rust-cache, and the manual run's `only_os`.
 #
-# A push to main that is the merge commit of a merged pull request is not run again: `changes` asks the forge first
-# (scripts/ci/merge_push.py), skips its own steps and publishes `any=false`, so every job skips and `ci-ok` passes. A
+# A push to main that is the merge commit of a merged pull request is not run again: `changes` checks first
+# (scripts/ci/merge_push.py: the forge names it, it adds nothing to its parents, the pull request head passed `ci-ok`),
+# skips its own steps and publishes what a change affecting nothing does, so every job skips and `ci-ok` passes. A
 # direct push to main, and any doubt, runs everything.
 #
 # `changes` runs scripts/ci/affected.py and publishes the affected crates; every other job is gated on its outputs, so a
@@ -55,35 +56,40 @@ jobs:
       ARBITER_ARGS: "--threads 2 --mem 8G"
       ARBITER_EST: "120"
     outputs:
-      # A pull request's merge push affects nothing: the pull request ran the pipeline already.
-      any: ${{ steps.merge.outputs.skip == 'true' && 'false' || steps.affected.outputs.any }}
-      everything: ${{ steps.affected.outputs.everything }}
-      args: ${{ steps.affected.outputs.args }}
-      miri: ${{ steps.affected.outputs.miri }}
-      miri_matrix: ${{ steps.affected.outputs.miri_matrix }}
-      euhedral_data_structures: ${{ steps.affected.outputs.euhedral_data_structures }}
-      euhedral_hashing: ${{ steps.affected.outputs.euhedral_hashing }}
-      euhedral_hardware_utils: ${{ steps.affected.outputs.euhedral_hardware_utils }}
-      euhedral_core: ${{ steps.affected.outputs.euhedral_core }}
-      euhedral_graph: ${{ steps.affected.outputs.euhedral_graph }}
-      euhedral_io: ${{ steps.affected.outputs.euhedral_io }}
-      euhedral_memory: ${{ steps.affected.outputs.euhedral_memory }}
-      euhedral_net: ${{ steps.affected.outputs.euhedral_net }}
-      euhedral_gpu: ${{ steps.affected.outputs.euhedral_gpu }}
-      euhedral_benchmarks: ${{ steps.affected.outputs.euhedral_benchmarks }}
+      # A skipped merge push publishes what a change that affects nothing does (the `merge` step writes it).
+      any: ${{ steps.merge.outputs.any || steps.affected.outputs.any }}
+      everything: ${{ steps.merge.outputs.everything || steps.affected.outputs.everything }}
+      args: ${{ steps.merge.outputs.args || steps.affected.outputs.args }}
+      miri: ${{ steps.merge.outputs.miri || steps.affected.outputs.miri }}
+      miri_matrix: ${{ steps.merge.outputs.miri_matrix || steps.affected.outputs.miri_matrix }}
+      euhedral_data_structures: ${{ steps.merge.outputs.euhedral_data_structures || steps.affected.outputs.euhedral_data_structures }}
+      euhedral_hashing: ${{ steps.merge.outputs.euhedral_hashing || steps.affected.outputs.euhedral_hashing }}
+      euhedral_hardware_utils: ${{ steps.merge.outputs.euhedral_hardware_utils || steps.affected.outputs.euhedral_hardware_utils }}
+      euhedral_core: ${{ steps.merge.outputs.euhedral_core || steps.affected.outputs.euhedral_core }}
+      euhedral_graph: ${{ steps.merge.outputs.euhedral_graph || steps.affected.outputs.euhedral_graph }}
+      euhedral_io: ${{ steps.merge.outputs.euhedral_io || steps.affected.outputs.euhedral_io }}
+      euhedral_memory: ${{ steps.merge.outputs.euhedral_memory || steps.affected.outputs.euhedral_memory }}
+      euhedral_net: ${{ steps.merge.outputs.euhedral_net || steps.affected.outputs.euhedral_net }}
+      euhedral_gpu: ${{ steps.merge.outputs.euhedral_gpu || steps.affected.outputs.euhedral_gpu }}
+      euhedral_benchmarks: ${{ steps.merge.outputs.euhedral_benchmarks || steps.affected.outputs.euhedral_benchmarks }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      # Asks the forge, before anything is installed, whether this push is the merge commit of a merged pull request.
-      # Only a positive answer for exactly this commit skips the steps below (and, as `any` is then `false`, every
+      # Decides, before anything is installed, whether this push only merges a pull request that passed CI (the forge names
+      # it, the merge commit has the previous main and the pull request head as its parents and adds nothing to their
+      # merge, and the head's `ci-ok` passed). Only then are the steps below skipped (and, as `any` is then `false`, every
       # later job); any error or doubt runs the pipeline. A direct push to main is not a merge and runs it.
       - name: Skip the push that merges a pull request (gitea)
         id: merge
         env:
+          # The image's own interpreter, isolated, with the token in its environment: no directory of a cache on PATH.
+          PATH: /usr/bin:/bin
           GITEA_TOKEN: ${{ github.token }}
-        run: python3 scripts/ci/merge_push.py --github-output "$GITHUB_OUTPUT"
+          API_URL: ${{ github.server_url }}/api/v1
+          BEFORE: ${{ github.event.before }}
+        run: /usr/bin/python3 -I scripts/ci/merge_push.py --github-output "$GITHUB_OUTPUT"
 
       # mise installs the toolchain; the later steps get its environment (rustup's directories, its toolchain) and its
       # directories on PATH through the files the runner reads between steps.

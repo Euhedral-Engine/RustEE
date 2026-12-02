@@ -66,7 +66,7 @@ def forge_only(step):
 def shared(doc, job):
     """The steps of `job` both files must have, with every key but the one Gitea-only condition `MERGE_SKIP_IF`."""
     return [
-        {k: v for k, v in s.items() if not (k == "if" and v == MERGE_SKIP_IF and doc is GITEA)}
+        {k: v for k, v in s.items() if not (k == "if" and v == MERGE_SKIP_IF and doc is GITEA and job == "changes")}
         # every other key: a step that differs in any (`if`, `continue-on-error`, `with`, ...) is not a twin
         for s in steps(doc, job)
         if "uses" not in s and not forge_only(s)
@@ -720,16 +720,22 @@ class Gitea(unittest.TestCase):
         decision = names.index(MERGE_STEP)
         self.assertEqual(changes[decision]["id"], "merge")
         self.assertIn("merge_push.py", changes[decision]["run"])
-        self.assertEqual(changes[decision]["env"], {"GITEA_TOKEN": "${{ github.token }}"})
+        self.assertEqual(changes[decision]["env"], {
+            "PATH": "/usr/bin:/bin",  # the token is in this step's environment: the image's interpreter, isolated
+            "GITEA_TOKEN": "${{ github.token }}",
+            "API_URL": "${{ github.server_url }}/api/v1",
+            "BEFORE": "${{ github.event.before }}",
+        })
+        self.assertTrue(changes[decision]["run"].startswith("/usr/bin/python3 -I "))
         # Only checkout comes before it; every later step waits on the decision, and `any` is `false` when it skips.
         self.assertEqual([s for s in changes[:decision] if "uses" not in s], [])
         for s in changes[decision + 1:]:
             self.assertEqual(s.get("if"), MERGE_SKIP_IF, s.get("name"))
-        self.assertEqual(
-            GITEA["jobs"]["changes"]["outputs"]["any"],
-            "${{ steps.merge.outputs.skip == 'true' && 'false' || steps.affected.outputs.any }}",
-        )
-        self.assertNotIn("merge", json.dumps(GITHUB["jobs"]["changes"]))
+        # A skip publishes every output as a run affecting nothing does: the `merge` step's value, else `affected`'s.
+        for name, value in GITEA["jobs"]["changes"]["outputs"].items():
+            self.assertEqual(value, f"${{{{ steps.merge.outputs.{name} || steps.affected.outputs.{name} }}}}")
+        self.assertNotIn("steps.merge", json.dumps(GITHUB["jobs"]["changes"]))
+        self.assertNotIn(MERGE_STEP, json.dumps(GITHUB["jobs"]["changes"]))
 
     def test_ci_ok_fails_when_changes_published_nothing(self):
         # If `changes` passed but its outputs did not arrive, every later job is skipped: not a pass.
