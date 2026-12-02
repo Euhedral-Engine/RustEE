@@ -285,5 +285,13 @@
   "commands": [
    "cargo miri test -p euhedral-io --lib -- uring::ops::tests::"
   ]
+ },
+ {
+  "name": "io: vectored, udp, and ktls",
+  "crate": "euhedral-io",
+  "seeds": 1,
+  "commands": [
+   "cargo miri test -p euhedral-io --lib -- vectored::tests:: udp::tests:: ktls::tests::"
+  ]
  }
 ]

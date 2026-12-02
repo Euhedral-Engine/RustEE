@@ -20,6 +20,8 @@ from there. Like the rest of the control plane it owns no thread and nothing in 
 |---|---|
 | [`AsyncIo`](src/lib.rs) | A `LatticeSource` of continuations behind file and socket operations, with `AsyncIoOptions` and `IoBackend`. |
 | `IoBuf`, `IoDone`, `IoThen`, `IoMemory`, `IoDoneOwned`, `OwnedSlice`, `VectoredBuf`, `IoDoneVectored`, `Refused`, `OpenSpec` (`Create`), `DirEntry`, `DirEntryKind` | The buffer, vectored scatter-gather buffer, result, continuation, refusal error (handing the continuation and buffer back), owned-memory contract, and directory entry types. |
+| `EcnCodepoint`, `UdpSocketOptions`, `UdpCapabilities`, `UdpSendMeta`, `UdpRecvMeta`, `UdpSendDone`, `UdpRecvDone`, `UdpGsoRejected` | Non-blocking UDP socket options, probed offload capabilities, ancillary metadata (`PKTINFO`, ECN, GSO/GRO), and completion types. |
+| `KtlsCipherInfo`, `KtlsSock`, `AsTxSock`, `KtlsProbe`, `TlsRecordType`, `TlsRecvDone` | Linux hardware/kernel TLS (`SOL_TLS`) key material, move-only socket typestate, capability probe, and TLS control-record types. |
 | `RawFile`, `RawSock`, `OwnedFile`, `OwnedSock` | The handle aliases of the platform. |
 | `Continuation`, `IoFrame` | Closure-based and zero-allocation reusable-frame continuations for completed operations. |
 | [`uring`](src/uring.rs) | The io_uring engine, on Linux and Android. |
@@ -117,6 +119,40 @@ family (IPv4 or IPv6), owned by the result, so that dropping it closes it. The s
 wants it (close-on-exec on Linux and Android; overlapped and not inheritable on Windows) and the engine does the rest
 when it connects (the bind and the join to the completion port on Windows). It is no operation: nothing is in
 flight on it and `pending` does not count it. A connect that ended early leaves it in an unknown state: drop it.
+
+**Zero-allocation `IoFrame` completions, vectored sends, and `set_tcp_nodelay`.** Alongside the closure-based
+`*_with` methods, `AsyncIo` provides `send_frame_with`, `recv_frame_with`, `send_vectored_frame_with`,
+`accept_frame_with`, `connect_frame_with`, `send_udp_frame_with`, `recv_udp_frame_with`, `recv_tls_frame_with`,
+and `send_tls_control_frame_with`. Each takes a reusable `TypedFrame<F>` where `F: IoFrame<Outcome>` and invokes
+`F::complete_io(&mut self, header: &mut FrameHeader, outcome: Outcome)` directly inside `reap` via a static
+monomorphized delivery function pointer, eliminating per-operation closure allocation on steady-state loops and
+recovering `TypedFrame<F>` untouched in `Refused` on refusal. `VectoredBuf` holds up to `INLINE_IO_SLICES` (8)
+`OwnedSlice` entries inline (spilling to a `Vec` up to `MAX_IO_SLICES` = 64); `OwnedSlice` wraps `bytes::Bytes`
+or any `IoMemory` (`OwnedSlice::from_io_memory`). `send_vectored_with` and `send_vectored_frame_with` accept
+`impl AsTxSock` (`RawSock` or `&KtlsSock`) and transmit scatter-gather buffers via `IORING_OP_SENDMSG` (`uring`),
+`sendmsg` (`positional`), or `WSASend` (`win`), clamping each submission window to `send_piece` and advancing
+across short writes. `set_tcp_nodelay(socket, nodelay)` synchronously sets `IPPROTO_TCP` / `TCP_NODELAY`.
+
+**Non-blocking UDP with `PKTINFO`, ECN, and GSO/GRO.** `udp_socket_bind(bind, opts)` creates, configures
+(`IPV6_V6ONLY`, `SO_RCVBUF`/`SO_SNDBUF`, don't-fragment, `PKTINFO`, ECN, GRO), probes (`UdpCapabilities`), and
+binds an overlapped/non-blocking UDP socket. `send_udp_with` / `send_udp_frame_with` and `recv_udp_with` /
+`recv_udp_frame_with` use `IORING_OP_SENDMSG` / `IORING_OP_RECVMSG` (`uring`), `sendmsg` / `recvmsg`
+(`positional`), or `WSASendMsg` / `WSARecvMsg` (`win`, loaded once via `WSAIoctl`, falling back to
+`WSASendTo` / `WSARecvFrom` when unavailable and metadata is off) with an inline 256-byte aligned ancillary
+control-message buffer (`[u64; 32]`). Receives fail closed on `MSG_CTRUNC`; GSO rejections (`EIO`/`EINVAL` on
+Linux, `WSAEINVAL`/31 on Windows when `gso_stride` is set) map to `UdpGsoRejected`.
+
+**Linux kernel TLS (`SOL_TLS`) and `KtlsSock`.** `ktls_probe()` caches kernel cipher family availability
+(`KtlsProbe::Supported { tls12_gcm, tls13_gcm, chacha20 }` or `Unsupported`, always `Unsupported` on Windows)
+using ephemeral loopback TCP pairs (one fresh socket per cipher family). Callers run `attach_ktls_ulp(&sock)`
+first while userspace TLS state is still intact, then `configure_ktls(sock, tx, rx)` with move-only
+`KtlsCipherInfo` (private fields, redacted `Debug`, volatile zeroization on `Drop` and on temporary C structs) to
+produce a move-only `KtlsSock` (returning `(error, sock)` untouched on failure). `KtlsSock` intentionally cannot
+be passed to plain `recv_with` / `recv_frame_with`, structurally enforcing `recv_tls_with` / `recv_tls_frame_with`
+(which demuxes `SOL_TLS` / `TLS_GET_RECORD_TYPE` into `TlsRecvDone`, failing closed on `MSG_CTRUNC` or missing
+record type on non-EOF reads). Outbound TLS control records (such as `TlsRecordType::ALERT` `close_notify`) use
+`send_tls_control_with` / `send_tls_control_frame_with` (`TLS_SET_RECORD_TYPE`), while vectored application TX
+writes directly into `&KtlsSock` via `send_vectored_with` / `send_vectored_frame_with`.
 
 The source side takes no lock: the continuations a pull's `stop` held back are plain state of the hand-out,
 and the downstream is a `DownstreamSlot`. **Reaping is a frame's work** (it asks the kernel and calls the

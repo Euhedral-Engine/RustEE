@@ -836,6 +836,35 @@ impl Sys for RealSys {
         started(status == 0, ov)
     }
 
+    unsafe fn recv_tls(
+        &self,
+        _sock: Handle,
+        _buf: *mut u8,
+        _len: u32,
+        _record_type_out: *mut u8,
+        _flags_out: *mut u32,
+        _ov: *mut Overlapped,
+    ) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "kernel TLS is not supported on Windows",
+        ))
+    }
+
+    unsafe fn send_tls_control(
+        &self,
+        _sock: Handle,
+        _record_type: u8,
+        _buf: *const u8,
+        _len: u32,
+        _ov: *mut Overlapped,
+    ) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "kernel TLS is not supported on Windows",
+        ))
+    }
+
     unsafe fn accept(
         &self,
         listener: Handle,

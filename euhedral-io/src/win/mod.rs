@@ -57,15 +57,17 @@ use self::handles::{Claim, ClaimToken, HandleStates, RouteState};
 use self::slab::{Asked, End, RouteTag, Slab, SlotCell, State};
 use self::sys::{
     ACCEPT_BUF, BuildError, Cqe, Handle, IORING_VERSION_3, Overlapped, Packet, STATUS_CANCELLED,
-    STATUS_END_OF_FILE, STATUS_PENDING, SockAddr, Sys, WsaBuf, WsaMsg, decode_win_udp_recv_msg,
-    encode_win_udp_send_cmsg, hresult_error, is_end_of_file, is_nt_warning,
+    STATUS_END_OF_FILE, STATUS_PENDING, SockAddr, Sys, WsaBuf, WsaMsg, decode_win_tls_recv,
+    decode_win_udp_recv_msg, encode_win_udp_send_cmsg, hresult_error, is_end_of_file,
+    is_nt_warning,
 };
 use super::udp::{UDP_CMSG_BYTES, UDP_CMSG_WORDS};
 use super::{
     AsyncIo, AsyncIoOptions, Buf, Cancelled, DirEntry, Engine as EngineTrait, INLINE_IO_SLICES,
-    IoBackend, LimitPassed, MAX_PIECE, OpId, OpenSpec, Request, SubmitRefused, Then,
+    IoBackend, LimitPassed, MAX_PIECE, OpId, OpenSpec, Request, SubmitRefused, Then, TlsRecordType,
     UdpCapabilities, UdpGsoRejected, UdpSendMeta, UdpSocketOptions, VectoredCursor, check_path,
-    conclude as conclude_io, conclude_dir_list, conclude_udp_recv, invalid, path_has_nul,
+    conclude as conclude_io, conclude_dir_list, conclude_tls_recv, conclude_udp_recv, invalid,
+    path_has_nul,
 };
 
 mod handles;
@@ -222,6 +224,13 @@ impl WinUdpState {
     }
 }
 
+/// Inline kTLS receive metadata storage inside the pinned `Rec` slot.
+#[derive(Default)]
+struct WinTlsState {
+    record_type: u8,
+    flags: u32,
+}
+
 /// What an operation does, with the handles it uses.
 enum Kind {
     Read {
@@ -257,6 +266,14 @@ enum Kind {
     RecvUdp {
         sock: Handle,
         state: WinUdpState,
+    },
+    RecvTls {
+        sock: Handle,
+        state: WinTlsState,
+    },
+    SendTlsControl {
+        sock: Handle,
+        record_type: TlsRecordType,
     },
     Accept {
         listener: Handle,
@@ -312,6 +329,8 @@ impl Kind {
                 | Self::SendTo { .. }
                 | Self::SendUdp { .. }
                 | Self::RecvUdp { .. }
+                | Self::RecvTls { .. }
+                | Self::SendTlsControl { .. }
                 | Self::Accept { .. }
                 | Self::Connect { .. }
         )
@@ -377,6 +396,8 @@ impl Op {
                 | Kind::SendTo { sock: handle }
                 | Kind::SendUdp { sock: handle, .. }
                 | Kind::RecvUdp { sock: handle, .. }
+                | Kind::RecvTls { sock: handle, .. }
+                | Kind::SendTlsControl { sock: handle, .. }
                 | Kind::Accept { listener: handle }
                 | Kind::Connect { sock: handle },
             ) => Some(*handle),
@@ -550,6 +571,21 @@ enum Call {
     RecvUdp {
         sock: Handle,
         msg: *mut WsaMsg,
+        ov: *mut Overlapped,
+    },
+    RecvTls {
+        sock: Handle,
+        buf: *mut u8,
+        len: u32,
+        record_type_out: *mut u8,
+        flags_out: *mut u32,
+        ov: *mut Overlapped,
+    },
+    SendTlsControl {
+        sock: Handle,
+        record_type: u8,
+        buf: *const u8,
+        len: u32,
         ov: *mut Overlapped,
     },
     Accept {
@@ -1595,6 +1631,28 @@ impl Engine {
                 // SAFETY: as for `SendUdp`, with writable payload, address, and cmsg buffers.
                 unsafe { sys.recv_udp(sock, msg, ov) }
             }
+            Call::RecvTls {
+                sock,
+                buf,
+                len,
+                record_type_out,
+                flags_out,
+                ov,
+            } => {
+                // SAFETY: `buf`, `record_type_out`, `flags_out`, and `ov` live inside the pinned
+                // slot record until completion.
+                unsafe { sys.recv_tls(sock, buf, len, record_type_out, flags_out, ov) }
+            }
+            Call::SendTlsControl {
+                sock,
+                record_type,
+                buf,
+                len,
+                ov,
+            } => {
+                // SAFETY: `buf` (`len` readable bytes) and `ov` stay valid until completion.
+                unsafe { sys.send_tls_control(sock, record_type, buf, len, ov) }
+            }
             Call::Accept {
                 listener,
                 accepted,
@@ -1774,6 +1832,40 @@ impl Engine {
                 reset(ov, 0);
                 Call::RecvUdp { sock, msg, ov }
             }
+            Kind::RecvTls { sock, state } => {
+                let sock = *sock;
+                state.record_type = 0;
+                state.flags = 0;
+                let bytes = op.buf.bytes_mut();
+                let len = self.piece(bytes.len());
+                let buf = bytes.as_mut_ptr();
+                let record_type_out = std::ptr::from_mut(&mut state.record_type);
+                let flags_out = std::ptr::from_mut(&mut state.flags);
+                reset(ov, 0);
+                Call::RecvTls {
+                    sock,
+                    buf,
+                    len,
+                    record_type_out,
+                    flags_out,
+                    ov,
+                }
+            }
+            Kind::SendTlsControl { sock, record_type } => {
+                let sock = *sock;
+                let record_type = record_type.0;
+                let bytes = op.buf.write_bytes();
+                let len = self.piece(bytes.len());
+                let buf = bytes.as_ptr();
+                reset(ov, 0);
+                Call::SendTlsControl {
+                    sock,
+                    record_type,
+                    buf,
+                    len,
+                    ov,
+                }
+            }
             Kind::Accept { listener } => {
                 let listener = *listener;
                 let accepting = op.accepting.as_mut().expect("an accept's socket");
@@ -1951,9 +2043,10 @@ impl Engine {
                 }
             }
             (Kind::Write { .. }, Ok(0)) => Err(io::Error::from(io::ErrorKind::WriteZero)),
-            (Kind::Send { .. } | Kind::SendVectored { .. }, Ok(0)) if op.buf.write_len() > 0 => {
-                Err(io::Error::from(io::ErrorKind::WriteZero))
-            }
+            (
+                Kind::Send { .. } | Kind::SendVectored { .. } | Kind::SendTlsControl { .. },
+                Ok(0),
+            ) if op.buf.write_len() > 0 => Err(io::Error::from(io::ErrorKind::WriteZero)),
             (_, other) => other,
         };
         let ended = match &op.kind {
@@ -2000,6 +2093,17 @@ impl Engine {
             }
             self.release(poller, held, op.deadline);
             return Some(conclude_udp_recv(op.buf, op.then, udp_res));
+        }
+        if let Kind::RecvTls { ref state, .. } = op.kind {
+            let tls_res =
+                ended.and_then(|n| decode_win_tls_recv(state.record_type, state.flags, n));
+            let mut op = rec.op.take().expect("an operation in flight");
+            if tls_res.is_err() && partial > 0 {
+                let filled = (op.moved + partial).min(op.buf.len());
+                op.buf.set_filled(filled);
+            }
+            self.release(poller, held, op.deadline);
+            return Some(conclude_tls_recv(op.buf, op.then, tls_res));
         }
         let mut op = rec.op.take().expect("an operation in flight");
         // A receive or read that failed with a warning (`ERROR_MORE_DATA`, `WSAEMSGSIZE`) still
@@ -2369,6 +2473,35 @@ impl EngineTrait for Engine {
                         sock,
                         state: WinUdpState::new(),
                     },
+                    Route::Port,
+                    buf,
+                    then,
+                )
+                .after(join, sock)
+            }
+            Request::RecvTls { sock } => {
+                if let Err(error) = self.check_handle(sock, true) {
+                    return Err(SubmitRefused { error, buf, then });
+                }
+                let join = self.join_port(sock, true);
+                Self::op(
+                    Kind::RecvTls {
+                        sock,
+                        state: WinTlsState::default(),
+                    },
+                    Route::Port,
+                    buf,
+                    then,
+                )
+                .after(join, sock)
+            }
+            Request::SendTlsControl { sock, record_type } => {
+                if let Err(error) = self.check_handle(sock, true) {
+                    return Err(SubmitRefused { error, buf, then });
+                }
+                let join = self.join_port(sock, true);
+                Self::op(
+                    Kind::SendTlsControl { sock, record_type },
                     Route::Port,
                     buf,
                     then,

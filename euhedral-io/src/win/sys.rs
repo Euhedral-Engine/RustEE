@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::super::udp::{UDP_CMSG_BYTES, UDP_CMSG_WORDS};
 use super::super::{
-    DirEntry, EcnCodepoint, OpenSpec, UdpCapabilities, UdpRecvMeta, UdpSendMeta, UdpSocketOptions,
+    DirEntry, EcnCodepoint, OpenSpec, TlsRecordType, UdpCapabilities, UdpRecvMeta, UdpSendMeta,
+    UdpSocketOptions,
 };
 
 /// A Windows `HANDLE` or `SOCKET`, as its value.
@@ -300,6 +301,35 @@ pub(crate) fn decode_win_udp_recv_msg(
         gro_stride: gro_stride.unwrap_or_else(|| u16::try_from(bytes_received).unwrap_or(u16::MAX)),
         bytes_received,
     })
+}
+
+/// Flag indicating TLS ancillary control-message truncation (`MSG_CTRUNC`).
+pub(crate) const WIN_TLS_FLAG_CTRUNC: u32 = 1 << 0;
+/// Flag indicating a valid `TLS_GET_RECORD_TYPE` control message was populated.
+pub(crate) const WIN_TLS_FLAG_HAS_RECORD_TYPE: u32 = 1 << 1;
+
+/// Decodes a completed kTLS receive, failing closed on `MSG_CTRUNC` or missing record type on a
+/// non-EOF read.
+pub(crate) fn decode_win_tls_recv(
+    record_type: u8,
+    flags: u32,
+    bytes_received: usize,
+) -> io::Result<(usize, TlsRecordType)> {
+    if (flags & WIN_TLS_FLAG_CTRUNC) != 0 {
+        return Err(io::Error::other(
+            "TLS control message buffer truncated (MSG_CTRUNC)",
+        ));
+    }
+    if bytes_received == 0 {
+        return Ok((0, TlsRecordType::APPLICATION_DATA));
+    }
+    if (flags & WIN_TLS_FLAG_HAS_RECORD_TYPE) == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing SOL_TLS TLS_GET_RECORD_TYPE control message on non-EOF kTLS receive",
+        ));
+    }
+    Ok((bytes_received, TlsRecordType(record_type)))
 }
 
 /// `IORING_VERSION_3`: the version that adds file writes.
@@ -656,6 +686,32 @@ pub(crate) trait Sys: Send + Sync + 'static {
         &self,
         sock: Handle,
         msg: *mut WsaMsg,
+        ov: *mut Overlapped,
+    ) -> io::Result<()>;
+    /// Receives one kTLS record (`Unsupported` on real Windows; simulated in tests).
+    ///
+    /// # Safety
+    /// As [`read_file`](Self::read_file); `record_type_out` and `flags_out` remain valid until the
+    /// packet is dequeued (or the call failed).
+    unsafe fn recv_tls(
+        &self,
+        sock: Handle,
+        buf: *mut u8,
+        len: u32,
+        record_type_out: *mut u8,
+        flags_out: *mut u32,
+        ov: *mut Overlapped,
+    ) -> io::Result<()>;
+    /// Sends one outbound kTLS control record (`Unsupported` on real Windows; simulated in tests).
+    ///
+    /// # Safety
+    /// As [`read_file`](Self::read_file).
+    unsafe fn send_tls_control(
+        &self,
+        sock: Handle,
+        record_type: u8,
+        buf: *const u8,
+        len: u32,
         ov: *mut Overlapped,
     ) -> io::Result<()>;
     /// `AcceptEx` into `accepted`, with `addr_buf` ([`ACCEPT_BUF`] bytes) for the two addresses.

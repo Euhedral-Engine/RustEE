@@ -65,6 +65,7 @@ pub trait IoFrame<Outcome>: Frame {
     fn complete_io(&mut self, header: &mut FrameHeader, outcome: Outcome);
 }
 
+mod ktls;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux;
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -82,6 +83,7 @@ mod test_scratch;
 #[cfg(any(windows, test))]
 mod win;
 
+pub use ktls::{AsTxSock, KtlsCipherInfo, KtlsProbe, KtlsSock, TlsRecordType, TlsRecvDone};
 pub use udp::{
     EcnCodepoint, UdpCapabilities, UdpGsoRejected, UdpRecvDone, UdpRecvMeta, UdpSendDone,
     UdpSendMeta, UdpSocketOptions,
@@ -690,6 +692,13 @@ pub(crate) enum Request {
     RecvUdp {
         sock: usize,
     },
+    RecvTls {
+        sock: usize,
+    },
+    SendTlsControl {
+        sock: usize,
+        record_type: TlsRecordType,
+    },
     Connect {
         sock: usize,
         to: std::net::SocketAddr,
@@ -755,6 +764,7 @@ pub(crate) enum FrameOutcomeKind {
     Vectored,
     UdpSend,
     UdpRecv,
+    TlsRecv,
     Sock,
     Unit,
 }
@@ -769,6 +779,7 @@ pub(crate) enum RawOutcome {
     Vectored(IoDoneVectored),
     UdpSend(UdpSendDone),
     UdpRecv(UdpRecvDone),
+    TlsRecv(TlsRecvDone),
     Sock(io::Result<OwnedSock>),
     Unit(io::Result<()>),
 }
@@ -860,6 +871,21 @@ fn deliver_udp_recv_frame<F: IoFrame<UdpRecvDone>>(
     typed.into_box()
 }
 
+fn deliver_tls_recv_frame<F: IoFrame<TlsRecvDone>>(
+    frame: FrameBox,
+    outcome: RawOutcome,
+) -> FrameBox {
+    let RawOutcome::TlsRecv(done) = outcome else {
+        unreachable!("IoFrame<TlsRecvDone> always receives RawOutcome::TlsRecv");
+    };
+    let mut typed = frame.downcast::<F>().unwrap_or_else(|_| {
+        unreachable!("FrameBox concrete type matches deliver_tls_recv_frame::<F>")
+    });
+    let (header, body) = typed.parts_mut();
+    body.complete_io(header, done);
+    typed.into_box()
+}
+
 /// What continues an operation, as an engine sees it.
 pub(crate) enum Then {
     /// Reads, writes, sends and receives: the buffer and the bytes moved.
@@ -870,6 +896,8 @@ pub(crate) enum Then {
     UdpSend(Continuation<UdpSendDone>),
     /// UDP datagram or GRO batch receive: the buffer and received metadata.
     UdpRecv(Continuation<UdpRecvDone>),
+    /// Kernel TLS receive: the buffer and `(bytes_read, TlsRecordType)`.
+    TlsRecv(Continuation<TlsRecvDone>),
     /// Accept: a newly accepted socket.
     Sock(Continuation<io::Result<OwnedSock>>),
     /// Open: a newly opened file.
@@ -946,6 +974,14 @@ impl Then {
             frame: frame.into_box(),
             kind: FrameOutcomeKind::UdpRecv,
             deliver: deliver_udp_recv_frame::<F>,
+        }
+    }
+
+    pub(crate) fn tls_recv_frame<F: IoFrame<TlsRecvDone>>(frame: TypedFrame<F>) -> Self {
+        Self::Frame {
+            frame: frame.into_box(),
+            kind: FrameOutcomeKind::TlsRecv,
+            deliver: deliver_tls_recv_frame::<F>,
         }
     }
 }
@@ -1214,6 +1250,34 @@ pub(crate) fn conclude_udp_recv(
     })
 }
 
+/// The continuation's frame for an ended kTLS receive, containing panics as [`conclude`] does.
+pub(crate) fn conclude_tls_recv(
+    mut buf: Buf,
+    then: Then,
+    result: io::Result<(usize, TlsRecordType)>,
+) -> FrameBox {
+    catch_continuation(|| {
+        if let Ok((n, _)) = &result {
+            buf.set_filled(*n);
+        }
+        let Buf::Vec(buf) = buf else {
+            unreachable!("a TLS receive submission always carries an IoBuf")
+        };
+        let done = TlsRecvDone { buf, result };
+        match then {
+            Then::TlsRecv(then) => then(done),
+            Then::Frame {
+                frame,
+                kind: FrameOutcomeKind::TlsRecv,
+                deliver,
+            } => deliver(frame, RawOutcome::TlsRecv(done)),
+            _ => unreachable!(
+                "a TLS receive submission carries Then::TlsRecv or FrameOutcomeKind::TlsRecv"
+            ),
+        }
+    })
+}
+
 thread_local! {
     /// The first completion of no operation a poll met on this thread, until the reap that ran it checks it.
     #[cfg(debug_assertions)]
@@ -1286,6 +1350,18 @@ fn run_continuation(mut buf: Buf, then: Then, fills: bool, result: io::Result<us
                 Ok(_) => unreachable!("a successful UDP receive must go through conclude_udp_recv"),
             }
         }
+        Then::TlsRecv(then) => {
+            let Buf::Vec(buf) = buf else {
+                unreachable!("a Then::TlsRecv is paired with an IoBuf")
+            };
+            match result {
+                Err(error) => then(TlsRecvDone {
+                    buf,
+                    result: Err(error),
+                }),
+                Ok(_) => unreachable!("a successful TLS receive must go through conclude_tls_recv"),
+            }
+        }
         Then::Sock(then) => then(result.map(owned_sock)),
         Then::File(then) => then(result.map(owned_file)),
         Then::Unit(then) => then(result.map(|_| ())),
@@ -1342,6 +1418,22 @@ fn run_continuation(mut buf: Buf, then: Then, fills: bool, result: io::Result<us
                         Ok(_) => {
                             unreachable!(
                                 "a successful UDP receive must go through conclude_udp_recv"
+                            )
+                        }
+                    }
+                }
+                FrameOutcomeKind::TlsRecv => {
+                    let Buf::Vec(buf) = buf else {
+                        unreachable!("a FrameOutcomeKind::TlsRecv submission carries an IoBuf")
+                    };
+                    match result {
+                        Err(error) => RawOutcome::TlsRecv(TlsRecvDone {
+                            buf,
+                            result: Err(error),
+                        }),
+                        Ok(_) => {
+                            unreachable!(
+                                "a successful TLS receive must go through conclude_tls_recv"
                             )
                         }
                     }
@@ -1947,6 +2039,49 @@ fn refused_udp_recv(refused: SubmitRefused) -> Refused<Continuation<UdpRecvDone>
         unreachable!("a UDP receive submission always carries Then::UdpRecv")
     };
     Refused { error, then, buf }
+}
+
+fn refused_tls_recv(refused: SubmitRefused) -> Refused<Continuation<TlsRecvDone>, IoBuf> {
+    let SubmitRefused { error, buf, then } = refused;
+    let Buf::Vec(buf) = buf else {
+        unreachable!("a TLS receive submission always carries an IoBuf")
+    };
+    let Then::TlsRecv(then) = then else {
+        unreachable!("a TLS receive submission always carries Then::TlsRecv")
+    };
+    Refused { error, then, buf }
+}
+
+fn validate_tls_recv(buf: &IoBuf) -> io::Result<()> {
+    if buf.bytes.is_empty() {
+        return Err(invalid("a TLS receive into an empty buffer"));
+    }
+    if buf.bytes.len() > MAX_PIECE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "TLS receive buffer length {} exceeds maximum {MAX_PIECE}",
+                buf.bytes.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_tls_control(buf: &IoBuf) -> io::Result<()> {
+    if buf.filled == 0 || buf.filled > buf.bytes.len() {
+        return Err(invalid("a TLS control record needs 1..=bytes.len() bytes"));
+    }
+    if buf.filled > MAX_PIECE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "TLS control record length {} exceeds maximum {MAX_PIECE}",
+                buf.filled
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_udp_send(buf: &IoBuf, meta: &UdpSendMeta) -> io::Result<()> {
@@ -2634,8 +2769,9 @@ impl AsyncIo {
         .map_err(refused_frame_io::<F>)
     }
 
-    /// Sends all non-contiguous slices in `buf` on a connected socket, bounded by `options`,
-    /// returning the [`OpId`] that [`cancel`](Self::cancel) takes.
+    /// Sends all non-contiguous slices in `buf` on a connected socket (either a plain [`RawSock`]
+    /// or a `&`[`KtlsSock`]), bounded by `options`, returning the [`OpId`] that
+    /// [`cancel`](Self::cancel) takes.
     ///
     /// Each individual kernel submission window is clamped to at most
     /// [`AsyncIoOptions::send_piece`] bytes, advancing across short writes until all bytes move,
@@ -2648,7 +2784,7 @@ impl AsyncIo {
     )]
     pub fn send_vectored_with(
         &self,
-        socket: RawSock,
+        socket: impl AsTxSock,
         buf: VectoredBuf,
         options: OpOptions,
         then: Continuation<IoDoneVectored>,
@@ -2657,7 +2793,7 @@ impl AsyncIo {
             return Err(Refused { error, then, buf });
         }
         let piece = self.send_piece;
-        let sock = raw_sock(socket);
+        let sock = socket.as_raw_tx_sock();
         self.submit_with(
             Request::SendVectored { sock, piece },
             buf.into(),
@@ -2677,7 +2813,7 @@ impl AsyncIo {
     )]
     pub fn send_vectored_frame_with<F: IoFrame<IoDoneVectored>>(
         &self,
-        socket: RawSock,
+        socket: impl AsTxSock,
         buf: VectoredBuf,
         options: OpOptions,
         frame: TypedFrame<F>,
@@ -2690,7 +2826,7 @@ impl AsyncIo {
             });
         }
         let piece = self.send_piece;
-        let sock = raw_sock(socket);
+        let sock = socket.as_raw_tx_sock();
         self.submit_with(
             Request::SendVectored { sock, piece },
             buf.into(),
@@ -3406,6 +3542,194 @@ impl AsyncIo {
         {
             self.engine.set_tcp_nodelay(raw_sock(socket), nodelay)
         }
+    }
+
+    /// Probes kernel TLS (`SOL_TLS`) cipher family support on this machine.
+    ///
+    /// On Linux and Android, runs a cached `OnceLock` probe against ephemeral connected loopback
+    /// TCP sockets (one fresh socket per cipher family). On Windows, returns
+    /// [`KtlsProbe::Unsupported`] with zero syscalls.
+    pub fn ktls_probe(&self) -> KtlsProbe {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            ktls::unix::probe()
+        }
+        #[cfg(windows)]
+        {
+            KtlsProbe::Unsupported
+        }
+    }
+
+    /// Attaches the Linux `"tls"` TCP Upper Layer Protocol (`IPPROTO_TCP` / `TCP_ULP`) to `sock`
+    /// without consuming TLS handshake state.
+    ///
+    /// Call this before extracting secrets from the userspace TLS handshake; if the kernel refuses
+    /// `TCP_ULP`, the caller still owns the intact handshake state and can remain on userspace TLS.
+    /// Returns [`io::ErrorKind::Unsupported`] on Windows.
+    ///
+    /// # Errors
+    ///
+    /// Returns the operating system's error if the socket is not a connected TCP socket, the
+    /// kernel lacks the `tls` ULP module, or the platform does not support kTLS.
+    pub fn attach_ktls_ulp(&self, sock: &OwnedSock) -> io::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            use std::os::fd::AsRawFd;
+            ktls::unix::attach_ulp(sock.as_raw_fd())
+        }
+        #[cfg(windows)]
+        {
+            let _ = sock;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "kernel TLS is not supported on Windows",
+            ))
+        }
+    }
+
+    /// Installs bidirectional kernel TLS (`SOL_TLS` `TLS_TX` and `TLS_RX`) on `sock` (which must
+    /// already have `"tls"` attached via [`attach_ktls_ulp`](Self::attach_ktls_ulp)) and wraps it
+    /// in a move-only [`KtlsSock`].
+    ///
+    /// Both `tx` and `rx` key structs (and any temporary C copies) are zeroized before return.
+    /// On failure, returns `(error, sock)` with `sock` untouched. Returns `Unsupported` on Windows.
+    ///
+    /// # Errors
+    ///
+    /// Returns `(error, sock)` if either `TLS_TX` or `TLS_RX` `setsockopt` fails or the platform
+    /// does not support kTLS.
+    pub fn configure_ktls(
+        &self,
+        sock: OwnedSock,
+        tx: KtlsCipherInfo,
+        rx: KtlsCipherInfo,
+    ) -> Result<KtlsSock, (io::Error, OwnedSock)> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            ktls::unix::configure(sock, tx, rx)
+        }
+        #[cfg(windows)]
+        {
+            let _ = (tx, rx);
+            Err((
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "kernel TLS is not supported on Windows",
+                ),
+                sock,
+            ))
+        }
+    }
+
+    /// Receives one kernel-decrypted TLS record from `sock` into `buf.bytes`, returning
+    /// `(bytes_read, TlsRecordType)` in [`TlsRecvDone`], bounded by `options`.
+    ///
+    /// Fails closed if the kernel reports ancillary control-message truncation (`MSG_CTRUNC`) or
+    /// omits the `SOL_TLS` / `TLS_GET_RECORD_TYPE` control message on a non-EOF read. Clean TCP
+    /// EOF completes with `Ok((0, TlsRecordType::APPLICATION_DATA))`.
+    ///
+    /// On refusal nothing starts, and `then` and `buf` are returned intact in [`Refused`].
+    pub fn recv_tls_with(
+        &self,
+        sock: &KtlsSock,
+        buf: IoBuf,
+        options: OpOptions,
+        then: Continuation<TlsRecvDone>,
+    ) -> Result<OpId, Refused<Continuation<TlsRecvDone>, IoBuf>> {
+        if let Err(error) = validate_tls_recv(&buf) {
+            return Err(Refused { error, then, buf });
+        }
+        let sock = sock.raw_tx();
+        self.submit_with(
+            Request::RecvTls { sock },
+            buf.into(),
+            Then::TlsRecv(then),
+            options.limit,
+        )
+        .map_err(refused_tls_recv)
+    }
+
+    /// As [`recv_tls_with`](Self::recv_tls_with), delivering [`TlsRecvDone`] directly into a
+    /// reusable [`IoFrame`] without allocating a boxed closure.
+    ///
+    /// On refusal nothing starts, and `frame` and `buf` are returned intact in [`Refused`].
+    pub fn recv_tls_frame_with<F: IoFrame<TlsRecvDone>>(
+        &self,
+        sock: &KtlsSock,
+        buf: IoBuf,
+        options: OpOptions,
+        frame: TypedFrame<F>,
+    ) -> Result<OpId, Refused<TypedFrame<F>, IoBuf>> {
+        if let Err(error) = validate_tls_recv(&buf) {
+            return Err(Refused {
+                error,
+                then: frame,
+                buf,
+            });
+        }
+        let sock = sock.raw_tx();
+        self.submit_with(
+            Request::RecvTls { sock },
+            buf.into(),
+            Then::tls_recv_frame(frame),
+            options.limit,
+        )
+        .map_err(refused_frame_io::<F>)
+    }
+
+    /// Sends one outbound TLS control record of `record_type` (for example [`TlsRecordType::ALERT`]
+    /// carrying a 2-byte `[1, 0]` `close_notify` alert) on `sock` using `SOL_TLS` /
+    /// `TLS_SET_RECORD_TYPE`, bounded by `options`.
+    ///
+    /// On refusal nothing starts, and `then` and `buf` are returned intact in [`Refused`].
+    pub fn send_tls_control_with(
+        &self,
+        sock: &KtlsSock,
+        record_type: TlsRecordType,
+        buf: IoBuf,
+        options: OpOptions,
+        then: IoThen,
+    ) -> Result<OpId, Refused<IoThen, IoBuf>> {
+        if let Err(error) = validate_tls_control(&buf) {
+            return Err(Refused { error, then, buf });
+        }
+        let sock = sock.raw_tx();
+        self.submit_with(
+            Request::SendTlsControl { sock, record_type },
+            buf.into(),
+            Then::Io(then),
+            options.limit,
+        )
+        .map_err(refused_io)
+    }
+
+    /// As [`send_tls_control_with`](Self::send_tls_control_with), delivering [`IoDone`] directly
+    /// into a reusable [`IoFrame`] without allocating a boxed closure.
+    ///
+    /// On refusal nothing starts, and `frame` and `buf` are returned intact in [`Refused`].
+    pub fn send_tls_control_frame_with<F: IoFrame<IoDone>>(
+        &self,
+        sock: &KtlsSock,
+        record_type: TlsRecordType,
+        buf: IoBuf,
+        options: OpOptions,
+        frame: TypedFrame<F>,
+    ) -> Result<OpId, Refused<TypedFrame<F>, IoBuf>> {
+        if let Err(error) = validate_tls_control(&buf) {
+            return Err(Refused {
+                error,
+                then: frame,
+                buf,
+            });
+        }
+        let sock = sock.raw_tx();
+        self.submit_with(
+            Request::SendTlsControl { sock, record_type },
+            buf.into(),
+            Then::io_frame(frame),
+            options.limit,
+        )
+        .map_err(refused_frame_io::<F>)
     }
 
     /// Tells the engine that a socket the caller made is about to be closed, with nothing in flight on it. On

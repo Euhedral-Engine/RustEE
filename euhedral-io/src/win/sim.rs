@@ -15,13 +15,15 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use super::super::udp::{UDP_CMSG_BYTES, UDP_CMSG_WORDS};
 use super::super::{
-    Create, DirEntry, DirEntryKind, EcnCodepoint, OpenSpec, UdpCapabilities, UdpSocketOptions,
+    Create, DirEntry, DirEntryKind, EcnCodepoint, OpenSpec, TlsRecordType, UdpCapabilities,
+    UdpSocketOptions,
 };
 use super::sys::{
     BuildError, Cqe, Handle, HandleMode, Overlapped, Packet, RingProbe, STATUS_CANCELLED,
     STATUS_END_OF_FILE, STATUS_PENDING, SockAddr, Sys, WIN_IP_ECN, WIN_IP_PKTINFO, WIN_IPPROTO_IP,
     WIN_IPPROTO_IPV6, WIN_IPPROTO_UDP, WIN_IPV6_ECN, WIN_IPV6_PKTINFO, WIN_MSG_CTRUNC,
-    WIN_UDP_COALESCED_INFO, WIN_UDP_SEND_MSG_SIZE, WsaBuf, WsaCmsgHdr, WsaMsg, push_win_cmsg,
+    WIN_TLS_FLAG_CTRUNC, WIN_TLS_FLAG_HAS_RECORD_TYPE, WIN_UDP_COALESCED_INFO,
+    WIN_UDP_SEND_MSG_SIZE, WsaBuf, WsaCmsgHdr, WsaMsg, push_win_cmsg,
 };
 
 /// The calls a script can make fail.
@@ -62,12 +64,21 @@ pub(super) struct SimUdpSent {
     pub gso_stride: Option<u16>,
 }
 
+/// Scripted incoming kTLS record for `Sim::feed_tls`.
+pub(super) struct SimTlsRecord {
+    pub data: Vec<u8>,
+    pub record_type: Option<TlsRecordType>,
+    pub ctrunc: bool,
+}
+
 #[derive(Default)]
 struct SimSock {
     sent: Vec<u8>,
     incoming: VecDeque<u8>,
     udp_incoming: VecDeque<SimUdpDatagram>,
     udp_sent: Vec<SimUdpSent>,
+    tls_incoming: VecDeque<SimTlsRecord>,
+    tls_control_sent: Vec<(TlsRecordType, Vec<u8>)>,
     synchronous: bool,
     nodelay: Option<bool>,
 }
@@ -498,6 +509,26 @@ impl Sim {
 
     pub(super) fn rings_made(&self) -> usize {
         self.s().rings.len()
+    }
+
+    /// Enqueues a scripted kTLS record for `recv_tls` on `sock`.
+    pub(super) fn feed_tls(&self, sock: Handle, record: SimTlsRecord) {
+        self.s()
+            .socks
+            .get_mut(&sock)
+            .expect("a simulated socket")
+            .tls_incoming
+            .push_back(record);
+    }
+
+    /// Returns all outbound kTLS control records sent on `sock`.
+    pub(super) fn tls_control_sent(&self, sock: Handle) -> Vec<(TlsRecordType, Vec<u8>)> {
+        self.s()
+            .socks
+            .get(&sock)
+            .expect("a simulated socket")
+            .tls_control_sent
+            .clone()
     }
 
     // ---- the work of a call
@@ -1149,6 +1180,88 @@ impl Sys for Sim {
             }
             s.log.push(format!("RecvUdp {sock:#x} len {copy_len}"));
             Ok(copy_len)
+        };
+        Self::finish(&mut s, ov, result);
+        Ok(())
+    }
+
+    unsafe fn recv_tls(
+        &self,
+        sock: Handle,
+        buf: *mut u8,
+        len: u32,
+        record_type_out: *mut u8,
+        flags_out: *mut u32,
+        ov: *mut Overlapped,
+    ) -> io::Result<()> {
+        let mut s = self.s();
+        Self::scripted(&mut s, Op::Recv, ov)?;
+        let result = if let Some(at) = s.fail_result.iter().position(|(o, _)| *o == Op::Recv) {
+            Err(s.fail_result.remove(at).unwrap().1)
+        } else {
+            let record = s
+                .socks
+                .get_mut(&sock)
+                .expect("a simulated socket")
+                .tls_incoming
+                .pop_front()
+                .unwrap_or(SimTlsRecord {
+                    data: Vec::new(),
+                    record_type: None,
+                    ctrunc: false,
+                });
+            let copy_len = record.data.len().min(len as usize);
+            if copy_len > 0 {
+                assert!(!buf.is_null());
+                // SAFETY: `buf` is writable for `len >= copy_len` bytes per trait contract.
+                unsafe { std::ptr::copy_nonoverlapping(record.data.as_ptr(), buf, copy_len) };
+            }
+            let mut flags = 0u32;
+            if record.ctrunc {
+                flags |= WIN_TLS_FLAG_CTRUNC;
+            }
+            if let Some(rt) = record.record_type {
+                flags |= WIN_TLS_FLAG_HAS_RECORD_TYPE;
+                // SAFETY: `record_type_out` is valid writable memory per trait contract.
+                unsafe { *record_type_out = rt.0 };
+            }
+            // SAFETY: `flags_out` is valid writable memory per trait contract.
+            unsafe { *flags_out = flags };
+            s.log.push(format!("RecvTls {sock:#x} len {copy_len}"));
+            Ok(copy_len)
+        };
+        Self::finish(&mut s, ov, result);
+        Ok(())
+    }
+
+    unsafe fn send_tls_control(
+        &self,
+        sock: Handle,
+        record_type: u8,
+        buf: *const u8,
+        len: u32,
+        ov: *mut Overlapped,
+    ) -> io::Result<()> {
+        let mut s = self.s();
+        Self::scripted(&mut s, Op::Send, ov)?;
+        let result = if let Some(at) = s.fail_result.iter().position(|(o, _)| *o == Op::Send) {
+            Err(s.fail_result.remove(at).unwrap().1)
+        } else {
+            let payload = if len > 0 {
+                assert!(!buf.is_null());
+                // SAFETY: `buf` is readable for `len` bytes per trait contract.
+                unsafe { std::slice::from_raw_parts(buf, len as usize) }.to_vec()
+            } else {
+                Vec::new()
+            };
+            let sock_state = s.socks.get_mut(&sock).expect("a simulated socket");
+            sock_state
+                .tls_control_sent
+                .push((TlsRecordType(record_type), payload));
+            s.log.push(format!(
+                "SendTlsControl {sock:#x} type {record_type} len {len}"
+            ));
+            Ok(len as usize)
         };
         Self::finish(&mut s, ov, result);
         Ok(())

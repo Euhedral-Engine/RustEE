@@ -4952,3 +4952,351 @@ fn udp_send_recv_pktinfo_ecn_gso_gro_ctrunc_cancel_limit_and_io_frame() {
     assert!(LimitPassed::is(&timed_out.result.unwrap_err()));
     assert_eq!(h.front.pending(), 0);
 }
+
+#[test]
+fn ktls_recv_control_demux_eof_ctrunc_missing_cmsg_cancel_limit_and_send_control() {
+    use super::super::{IoFrame, TlsRecordType, TlsRecvDone};
+    use super::sim::SimTlsRecord;
+
+    struct TlsFrame<O: Send + 'static>(Option<O>);
+    impl<O: Send + 'static> Frame for TlsFrame<O> {}
+    impl<O: Send + 'static> IoFrame<O> for TlsFrame<O> {
+        fn complete_io(&mut self, _header: &mut FrameHeader, outcome: O) {
+            self.0 = Some(outcome);
+        }
+    }
+
+    let h = Harness::new();
+    let sock = h.sim.sock();
+    let mut frames = Vec::new();
+
+    // 1. RecvTls APPLICATION_DATA (23), HANDSHAKE (22), ALERT (21), and clean EOF.
+    h.sim.feed_tls(
+        sock,
+        SimTlsRecord {
+            data: b"app-payload".to_vec(),
+            record_type: Some(TlsRecordType::APPLICATION_DATA),
+            ctrunc: false,
+        },
+    );
+    h.sim.feed_tls(
+        sock,
+        SimTlsRecord {
+            data: vec![4, 0, 0, 1, 9],
+            record_type: Some(TlsRecordType::HANDSHAKE),
+            ctrunc: false,
+        },
+    );
+    h.sim.feed_tls(
+        sock,
+        SimTlsRecord {
+            data: vec![1, 0],
+            record_type: Some(TlsRecordType::ALERT),
+            ctrunc: false,
+        },
+    );
+    h.sim.feed_tls(
+        sock,
+        SimTlsRecord {
+            data: Vec::new(),
+            record_type: None,
+            ctrunc: false,
+        },
+    );
+
+    // First via closure (Then::TlsRecv).
+    h.front.pending.fetch_add(1, Ordering::AcqRel);
+    let captured = Arc::new(Mutex::new(None));
+    let cap_clone = captured.clone();
+    h.engine
+        .submit(
+            Request::RecvTls { sock },
+            IoBuf {
+                bytes: vec![0u8; 64],
+                filled: 0,
+            }
+            .into(),
+            Then::TlsRecv(Box::new(move |done| {
+                *cap_clone.lock().unwrap() = Some(done);
+                FrameBox::new(FrameHeader::new(1), TlsFrame::<TlsRecvDone>(None))
+            })),
+            None,
+            &Cell::new(false),
+        )
+        .unwrap();
+    h.front.reap(
+        &*h.engine,
+        &mut |f| frames.push(f),
+        &mut |_| false,
+        u64::MAX,
+    );
+    frames.clear();
+    let app = captured.lock().unwrap().take().unwrap();
+    assert_eq!(app.result.unwrap(), (11, TlsRecordType::APPLICATION_DATA));
+    assert_eq!(app.buf.filled, 11);
+    assert_eq!(&app.buf.bytes[..11], b"app-payload");
+
+    // Next three via zero-alloc Then::tls_recv_frame.
+    for (tag, expected_len, expected_ty, expected_bytes) in [
+        (
+            2u64,
+            5usize,
+            TlsRecordType::HANDSHAKE,
+            &b"\x04\x00\x00\x01\x09"[..],
+        ),
+        (3u64, 2usize, TlsRecordType::ALERT, &b"\x01\x00"[..]),
+        (4u64, 0usize, TlsRecordType::APPLICATION_DATA, &b""[..]),
+    ] {
+        let frame = TypedFrame::new(FrameHeader::new(tag), TlsFrame::<TlsRecvDone>(None));
+        h.front.pending.fetch_add(1, Ordering::AcqRel);
+        h.engine
+            .submit(
+                Request::RecvTls { sock },
+                IoBuf {
+                    bytes: vec![0u8; 64],
+                    filled: 0,
+                }
+                .into(),
+                Then::tls_recv_frame(frame),
+                None,
+                &Cell::new(false),
+            )
+            .unwrap();
+        h.front.reap(
+            &*h.engine,
+            &mut |f| frames.push(f),
+            &mut |_| false,
+            u64::MAX,
+        );
+        let done = frames
+            .pop()
+            .unwrap()
+            .downcast::<TlsFrame<TlsRecvDone>>()
+            .unwrap()
+            .into_inner()
+            .1
+            .0
+            .unwrap();
+        assert_eq!(done.result.unwrap(), (expected_len, expected_ty));
+        assert_eq!(done.buf.filled, expected_len);
+        assert_eq!(&done.buf.bytes[..expected_len], expected_bytes);
+    }
+
+    // 2. MSG_CTRUNC fails closed.
+    h.sim.feed_tls(
+        sock,
+        SimTlsRecord {
+            data: b"trunc".to_vec(),
+            record_type: Some(TlsRecordType::APPLICATION_DATA),
+            ctrunc: true,
+        },
+    );
+    let ctrunc_frame = TypedFrame::new(FrameHeader::new(5), TlsFrame::<TlsRecvDone>(None));
+    h.front.pending.fetch_add(1, Ordering::AcqRel);
+    h.engine
+        .submit(
+            Request::RecvTls { sock },
+            IoBuf {
+                bytes: vec![0u8; 64],
+                filled: 0,
+            }
+            .into(),
+            Then::tls_recv_frame(ctrunc_frame),
+            None,
+            &Cell::new(false),
+        )
+        .unwrap();
+    h.front.reap(
+        &*h.engine,
+        &mut |f| frames.push(f),
+        &mut |_| false,
+        u64::MAX,
+    );
+    let ctrunc_done = frames
+        .pop()
+        .unwrap()
+        .downcast::<TlsFrame<TlsRecvDone>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .unwrap();
+    assert!(
+        ctrunc_done
+            .result
+            .unwrap_err()
+            .to_string()
+            .contains("MSG_CTRUNC")
+    );
+
+    // 3. Missing TLS_GET_RECORD_TYPE on non-EOF fails closed with InvalidData.
+    h.sim.feed_tls(
+        sock,
+        SimTlsRecord {
+            data: b"no-cmsg".to_vec(),
+            record_type: None,
+            ctrunc: false,
+        },
+    );
+    let missing_frame = TypedFrame::new(FrameHeader::new(6), TlsFrame::<TlsRecvDone>(None));
+    h.front.pending.fetch_add(1, Ordering::AcqRel);
+    h.engine
+        .submit(
+            Request::RecvTls { sock },
+            IoBuf {
+                bytes: vec![0u8; 64],
+                filled: 0,
+            }
+            .into(),
+            Then::tls_recv_frame(missing_frame),
+            None,
+            &Cell::new(false),
+        )
+        .unwrap();
+    h.front.reap(
+        &*h.engine,
+        &mut |f| frames.push(f),
+        &mut |_| false,
+        u64::MAX,
+    );
+    let missing_done = frames
+        .pop()
+        .unwrap()
+        .downcast::<TlsFrame<TlsRecvDone>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .unwrap();
+    assert_eq!(
+        missing_done.result.unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+
+    // 4. SendTlsControl (ALERT close_notify [1, 0]) via Then::io_frame.
+    let send_frame = TypedFrame::new(FrameHeader::new(7), TlsFrame::<IoDone>(None));
+    h.front.pending.fetch_add(1, Ordering::AcqRel);
+    h.engine
+        .submit(
+            Request::SendTlsControl {
+                sock,
+                record_type: TlsRecordType::ALERT,
+            },
+            IoBuf {
+                bytes: vec![1, 0],
+                filled: 2,
+            }
+            .into(),
+            Then::io_frame(send_frame),
+            None,
+            &Cell::new(false),
+        )
+        .unwrap();
+    h.front.reap(
+        &*h.engine,
+        &mut |f| frames.push(f),
+        &mut |_| false,
+        u64::MAX,
+    );
+    let send_done = frames
+        .pop()
+        .unwrap()
+        .downcast::<TlsFrame<IoDone>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .unwrap();
+    assert_eq!(send_done.result.unwrap(), 2);
+    assert_eq!(
+        h.sim.tls_control_sent(sock),
+        vec![(TlsRecordType::ALERT, vec![1, 0])]
+    );
+
+    // 5. Cancel and LimitPassed on RecvTls.
+    h.sim.hold(true);
+    h.sim.feed_tls(
+        sock,
+        SimTlsRecord {
+            data: b"late".to_vec(),
+            record_type: Some(TlsRecordType::APPLICATION_DATA),
+            ctrunc: false,
+        },
+    );
+    let cancel_frame = TypedFrame::new(FrameHeader::new(8), TlsFrame::<TlsRecvDone>(None));
+    h.front.pending.fetch_add(1, Ordering::AcqRel);
+    let id = h
+        .engine
+        .submit(
+            Request::RecvTls { sock },
+            IoBuf {
+                bytes: vec![0u8; 64],
+                filled: 0,
+            }
+            .into(),
+            Then::tls_recv_frame(cancel_frame),
+            None,
+            &Cell::new(false),
+        )
+        .unwrap();
+    h.engine.cancel(id);
+    h.front.reap(
+        &*h.engine,
+        &mut |f| frames.push(f),
+        &mut |_| false,
+        u64::MAX,
+    );
+    let cancelled = frames
+        .pop()
+        .unwrap()
+        .downcast::<TlsFrame<TlsRecvDone>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .unwrap();
+    assert!(Cancelled::is(&cancelled.result.unwrap_err()));
+
+    h.sim.feed_tls(
+        sock,
+        SimTlsRecord {
+            data: b"timeout".to_vec(),
+            record_type: Some(TlsRecordType::APPLICATION_DATA),
+            ctrunc: false,
+        },
+    );
+    let lim_frame = TypedFrame::new(FrameHeader::new(9), TlsFrame::<TlsRecvDone>(None));
+    h.front.pending.fetch_add(1, Ordering::AcqRel);
+    let _id2 = h
+        .engine
+        .submit(
+            Request::RecvTls { sock },
+            IoBuf {
+                bytes: vec![0u8; 64],
+                filled: 0,
+            }
+            .into(),
+            Then::tls_recv_frame(lim_frame),
+            Some(Duration::from_millis(10)),
+            &Cell::new(false),
+        )
+        .unwrap();
+    h.sim.advance(Duration::from_millis(50));
+    h.front.reap(
+        &*h.engine,
+        &mut |f| frames.push(f),
+        &mut |_| false,
+        u64::MAX,
+    );
+    let timed_out = frames
+        .pop()
+        .unwrap()
+        .downcast::<TlsFrame<TlsRecvDone>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .unwrap();
+    assert!(LimitPassed::is(&timed_out.result.unwrap_err()));
+    assert_eq!(h.front.pending(), 0);
+}

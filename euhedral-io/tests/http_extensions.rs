@@ -23,9 +23,9 @@ use euhedral_core::frames::{Frame, FrameBox, FrameHeader, TypedFrame};
 use euhedral_core::generics::LatticeSource;
 use euhedral_io::{
     AsyncIo, AsyncIoOptions, Cancelled, EcnCodepoint, INLINE_IO_SLICES, IoBackend, IoBuf, IoDone,
-    IoDoneVectored, IoFrame, IoMemory, LimitPassed, MAX_IO_SLICES, OpOptions, OwnedSlice,
-    OwnedSock, UdpGsoRejected, UdpRecvDone, UdpSendDone, UdpSendMeta, UdpSocketOptions,
-    VectoredBuf,
+    IoDoneVectored, IoFrame, IoMemory, KtlsCipherInfo, KtlsProbe, LimitPassed, MAX_IO_SLICES,
+    OpOptions, OwnedSlice, OwnedSock, TlsRecordType, TlsRecvDone, UdpGsoRejected, UdpRecvDone,
+    UdpSendDone, UdpSendMeta, UdpSocketOptions, VectoredBuf,
 };
 
 struct OutcomeFrame<O> {
@@ -708,6 +708,345 @@ fn udp_bind_send_recv_pktinfo_ecn_gso_and_refusals_over_loopback() {
                 }
             }
         }
+
+        assert_eq!(io.pending(), 0);
+    }
+}
+
+#[test]
+fn ktls_probe_attach_refusals_and_live_loopback_roundtrip_on_uring_and_positional() {
+    let io_uring = AsyncIo::open_with_options(AsyncIoOptions::default()).expect("open default");
+    let io_pos = AsyncIo::open_with_options(AsyncIoOptions {
+        positional_io: true,
+        ..AsyncIoOptions::default()
+    })
+    .expect("open positional");
+
+    // 1. ktls_probe is cached and consistent across instances.
+    let probe = io_uring.ktls_probe();
+    assert_eq!(probe, io_pos.ktls_probe());
+
+    // 2. attach_ktls_ulp on an unconnected TCP socket fails cleanly without panicking.
+    let unconnected = io_uring
+        .socket_for("127.0.0.1:80".parse().unwrap())
+        .expect("create unconnected tcp socket");
+    assert!(io_uring.attach_ktls_ulp(&unconnected).is_err());
+
+    // 3. On both IoUring and Positional, exercise TCP connect -> attach_ktls_ulp -> configure_ktls.
+    let engines = if io_uring.backend() == IoBackend::IoUring {
+        vec![io_uring, io_pos]
+    } else {
+        vec![io_pos]
+    };
+
+    for io in engines {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("listener addr");
+        let client_sock = io.socket_for(addr).expect("create client tcp socket");
+
+        io.accept_frame_with(
+            listener.as_raw_fd(),
+            OpOptions::default(),
+            OutcomeFrame::<io::Result<OwnedSock>>::new(100),
+        )
+        .expect("submit accept");
+        io.connect_frame_with(
+            client_sock.as_raw_fd(),
+            addr,
+            OpOptions::default(),
+            OutcomeFrame::<io::Result<()>>::new(101),
+        )
+        .expect("submit connect");
+
+        let mut server_sock = None;
+        for frame in pull_until(&io, 2) {
+            match frame.header().id_hash() {
+                100 => {
+                    let done = frame
+                        .downcast::<OutcomeFrame<io::Result<OwnedSock>>>()
+                        .unwrap()
+                        .into_inner()
+                        .1
+                        .outcome
+                        .unwrap();
+                    server_sock = Some(done.expect("accept ok"));
+                }
+                101 => {
+                    let done = frame
+                        .downcast::<OutcomeFrame<io::Result<()>>>()
+                        .unwrap()
+                        .into_inner()
+                        .1
+                        .outcome
+                        .unwrap();
+                    done.expect("connect ok");
+                }
+                other => panic!("unexpected frame {other}"),
+            }
+        }
+        let server_sock = server_sock.expect("accepted server socket");
+
+        let (use_tls13, live_supported) = match probe {
+            KtlsProbe::Supported {
+                tls13_gcm: true, ..
+            } => (true, true),
+            KtlsProbe::Supported {
+                tls12_gcm: true, ..
+            } => (false, true),
+            _ => (false, false),
+        };
+
+        if !live_supported {
+            let c2s = KtlsCipherInfo::tls13_aes128_gcm([0x11; 16], [0x22; 4], [0x33; 8], 0);
+            let s2c = KtlsCipherInfo::tls13_aes128_gcm([0x44; 16], [0x55; 4], [0x66; 8], 0);
+            let (_err, returned) = io
+                .configure_ktls(client_sock, c2s, s2c)
+                .expect_err("configure_ktls fails without ULP");
+            assert!(returned.as_raw_fd() >= 0);
+            assert_eq!(io.pending(), 0);
+            continue;
+        }
+
+        io.attach_ktls_ulp(&client_sock)
+            .expect("attach_ktls_ulp on client");
+        io.attach_ktls_ulp(&server_sock)
+            .expect("attach_ktls_ulp on server");
+
+        let mk_cipher = |key: [u8; 16], salt: [u8; 4], iv: [u8; 8]| {
+            if use_tls13 {
+                KtlsCipherInfo::tls13_aes128_gcm(key, salt, iv, 0)
+            } else {
+                KtlsCipherInfo::tls12_aes128_gcm(key, salt, iv, 0)
+            }
+        };
+        let c2s_key = [0x11; 16];
+        let c2s_salt = [0x22; 4];
+        let c2s_iv = [0x33; 8];
+        let s2c_key = [0x44; 16];
+        let s2c_salt = [0x55; 4];
+        let s2c_iv = [0x66; 8];
+
+        let client_ktls = io
+            .configure_ktls(
+                client_sock,
+                mk_cipher(c2s_key, c2s_salt, c2s_iv),
+                mk_cipher(s2c_key, s2c_salt, s2c_iv),
+            )
+            .expect("configure_ktls client");
+        let server_ktls = io
+            .configure_ktls(
+                server_sock,
+                mk_cipher(s2c_key, s2c_salt, s2c_iv),
+                mk_cipher(c2s_key, c2s_salt, c2s_iv),
+            )
+            .expect("configure_ktls server");
+
+        assert_eq!(
+            client_ktls.local_addr().expect("client local_addr"),
+            server_ktls.peer_addr().expect("server peer_addr")
+        );
+        assert_eq!(
+            client_ktls.peer_addr().expect("client peer_addr"),
+            server_ktls.local_addr().expect("server local_addr")
+        );
+
+        // Verify entry refusal contracts return (then, buf) untouched.
+        let refused_recv = io
+            .recv_tls_frame_with(
+                &server_ktls,
+                IoBuf {
+                    bytes: Vec::new(),
+                    filled: 0,
+                },
+                OpOptions::default(),
+                OutcomeFrame::<TlsRecvDone>::new(900),
+            )
+            .unwrap_err();
+        assert_eq!(refused_recv.error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(refused_recv.then.header().id_hash(), 900);
+
+        let refused_ctrl = io
+            .send_tls_control_frame_with(
+                &client_ktls,
+                TlsRecordType::ALERT,
+                IoBuf {
+                    bytes: vec![1, 0],
+                    filled: 0,
+                },
+                OpOptions::default(),
+                OutcomeFrame::<IoDone>::new(901),
+            )
+            .unwrap_err();
+        assert_eq!(refused_ctrl.error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(refused_ctrl.then.header().id_hash(), 901);
+        assert_eq!(refused_ctrl.buf.bytes, vec![1, 0]);
+
+        // Vectored application-data TX directly into &KtlsSock (AsTxSock) -> recv_tls_frame_with.
+        let mut vbuf = VectoredBuf::new();
+        vbuf.push(OwnedSlice::from_bytes(Bytes::from_static(
+            b"HTTP/1.1 200 OK\r\n",
+        )))
+        .expect("push slice 1");
+        vbuf.push(OwnedSlice::from_bytes(Bytes::from_static(
+            b"Content-Length: 5\r\n\r\nhello",
+        )))
+        .expect("push slice 2");
+        let expected_app = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+
+        io.recv_tls_frame_with(
+            &server_ktls,
+            IoBuf {
+                bytes: vec![0u8; 256],
+                filled: 0,
+            },
+            OpOptions::default(),
+            OutcomeFrame::<TlsRecvDone>::new(200),
+        )
+        .expect("submit recv_tls_frame_with");
+        io.send_vectored_frame_with(
+            &client_ktls,
+            vbuf,
+            OpOptions::default(),
+            OutcomeFrame::<IoDoneVectored>::new(201),
+        )
+        .expect("submit send_vectored_frame_with on &KtlsSock");
+
+        let mut app_received = Vec::new();
+        for frame in pull_until(&io, 2) {
+            match frame.header().id_hash() {
+                200 => {
+                    let done = frame
+                        .downcast::<OutcomeFrame<TlsRecvDone>>()
+                        .unwrap()
+                        .into_inner()
+                        .1
+                        .outcome
+                        .unwrap();
+                    let (n, record_type) = done.result.expect("recv_tls ok");
+                    assert_eq!(record_type, TlsRecordType::APPLICATION_DATA);
+                    assert_eq!(done.buf.filled, n);
+                    app_received.extend_from_slice(&done.buf.bytes[..n]);
+                }
+                201 => {
+                    let done = frame
+                        .downcast::<OutcomeFrame<IoDoneVectored>>()
+                        .unwrap()
+                        .into_inner()
+                        .1
+                        .outcome
+                        .unwrap();
+                    assert_eq!(done.result.expect("vectored send ok"), expected_app.len());
+                }
+                other => panic!("unexpected frame {other}"),
+            }
+        }
+        while app_received.len() < expected_app.len() {
+            io.recv_tls_frame_with(
+                &server_ktls,
+                IoBuf {
+                    bytes: vec![0u8; 256],
+                    filled: 0,
+                },
+                OpOptions::default(),
+                OutcomeFrame::<TlsRecvDone>::new(202),
+            )
+            .expect("submit follow-up recv_tls");
+            let frame = pull_until(&io, 1).pop().unwrap();
+            let done = frame
+                .downcast::<OutcomeFrame<TlsRecvDone>>()
+                .unwrap()
+                .into_inner()
+                .1
+                .outcome
+                .unwrap();
+            let (n, record_type) = done.result.expect("follow-up recv_tls ok");
+            assert_eq!(record_type, TlsRecordType::APPLICATION_DATA);
+            assert!(n > 0);
+            app_received.extend_from_slice(&done.buf.bytes[..n]);
+        }
+        assert_eq!(app_received.as_slice(), expected_app);
+
+        // Outbound TLS control record (ALERT close_notify [1, 0]) -> recv_tls_frame_with.
+        io.recv_tls_frame_with(
+            &server_ktls,
+            IoBuf {
+                bytes: vec![0u8; 64],
+                filled: 0,
+            },
+            OpOptions::default(),
+            OutcomeFrame::<TlsRecvDone>::new(203),
+        )
+        .expect("submit alert recv_tls");
+        io.send_tls_control_frame_with(
+            &client_ktls,
+            TlsRecordType::ALERT,
+            IoBuf {
+                bytes: vec![1, 0],
+                filled: 2,
+            },
+            OpOptions::default(),
+            OutcomeFrame::<IoDone>::new(204),
+        )
+        .expect("submit send_tls_control_frame_with");
+
+        for frame in pull_until(&io, 2) {
+            match frame.header().id_hash() {
+                203 => {
+                    let done = frame
+                        .downcast::<OutcomeFrame<TlsRecvDone>>()
+                        .unwrap()
+                        .into_inner()
+                        .1
+                        .outcome
+                        .unwrap();
+                    let (n, record_type) = done.result.expect("recv alert ok");
+                    assert_eq!(record_type, TlsRecordType::ALERT);
+                    assert_eq!(n, 2);
+                    assert_eq!(&done.buf.bytes[..2], &[1, 0]);
+                }
+                204 => {
+                    let done = frame
+                        .downcast::<OutcomeFrame<IoDone>>()
+                        .unwrap()
+                        .into_inner()
+                        .1
+                        .outcome
+                        .unwrap();
+                    assert_eq!(done.result.expect("send alert ok"), 2);
+                }
+                other => panic!("unexpected frame {other}"),
+            }
+        }
+
+        // Clean TCP EOF after closing client_ktls completes with Ok((0, APPLICATION_DATA)).
+        drop(client_ktls);
+        io.recv_tls_with(
+            &server_ktls,
+            IoBuf {
+                bytes: vec![0u8; 64],
+                filled: 0,
+            },
+            OpOptions::default(),
+            Box::new(|done| {
+                let mut frame = OutcomeFrame::<TlsRecvDone>::new(205);
+                frame.parts_mut().1.outcome = Some(done);
+                frame.into_box()
+            }),
+        )
+        .expect("submit eof recv_tls_with");
+        let eof_frame = pull_until(&io, 1).pop().unwrap();
+        let eof_done = eof_frame
+            .downcast::<OutcomeFrame<TlsRecvDone>>()
+            .unwrap()
+            .into_inner()
+            .1
+            .outcome
+            .unwrap();
+        assert_eq!(
+            eof_done.result.expect("eof ok"),
+            (0, TlsRecordType::APPLICATION_DATA)
+        );
+        assert_eq!(eof_done.buf.filled, 0);
 
         assert_eq!(io.pending(), 0);
     }
