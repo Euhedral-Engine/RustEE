@@ -55,9 +55,11 @@ SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 
 SHORT_PILLAR_TITLES: dict[str, str] = {
     "using": "Using",
-    "optimizing": "Optimizing",
+    "optimizing": "Optimizing Performance",
     "internals": "Internals",
 }
+
+COLLAPSIBLE_PILLARS: frozenset[str] = frozenset({"optimizing", "internals"})
 
 ACRONYM_WORDS: dict[str, str] = {
     "and": "&",
@@ -418,49 +420,65 @@ def build_sidebar(pages_by_rel: dict[str, SourcePage], wiki_root: pathlib.Path) 
                 ordered.append(name)
         return ordered
 
-    for top_entry in ordered_entries(""):
-        top_path = wiki_root / top_entry
-        if top_path.is_file():
-            page = pages_by_rel[top_entry]
-            lines.append(f"- [{sidebar_label_for_entry(top_entry)}]({page.slug})")
-            continue
-
-        pillar_idx = pages_by_rel[f"{top_entry}/INDEX.md"]
-        pillar_title = SHORT_PILLAR_TITLES.get(top_entry, sidebar_label_for_entry(top_entry))
+    def append_section_details(sec_rel: str) -> None:
+        sec_idx = pages_by_rel[f"{sec_rel}/INDEX.md"]
+        sec_title = sidebar_label_for_entry(sec_rel)
+        if lines and lines[-1] != "":
+            lines.append("")
+        lines.append("<details>")
+        lines.append(f"<summary><b>{sec_title}</b></summary>")
         lines.append("")
-        lines.append(f"### [{pillar_title}]({pillar_idx.slug})")
+        lines.append(f"- [Overview]({sec_idx.slug})")
+        for leaf_entry in ordered_entries(sec_rel):
+            leaf_rel = f"{sec_rel}/{leaf_entry}"
+            leaf_path = wiki_root / leaf_rel
+            leaf_page = (
+                pages_by_rel[leaf_rel]
+                if leaf_path.is_file()
+                else pages_by_rel[f"{leaf_rel}/INDEX.md"]
+            )
+            lines.append(f"- [{sidebar_label_for_entry(leaf_rel)}]({leaf_page.slug})")
+        lines.append("")
+        lines.append("</details>")
 
-        prev_was_bullet = False
+    def append_pillar_children(top_entry: str) -> None:
         for sec_entry in ordered_entries(top_entry):
             sec_rel = f"{top_entry}/{sec_entry}"
             sec_path = wiki_root / sec_rel
             if sec_path.is_file():
                 page = pages_by_rel[sec_rel]
+                if lines and lines[-1] == "</details>":
+                    lines.append("")
                 lines.append(f"- [{sidebar_label_for_entry(sec_rel)}]({page.slug})")
-                prev_was_bullet = True
             else:
-                sec_idx = pages_by_rel[f"{sec_rel}/INDEX.md"]
-                sec_title = sidebar_label_for_entry(sec_rel)
-                if prev_was_bullet or lines[-1] == "</details>":
-                    lines.append("")
-                else:
-                    lines.append("")
-                lines.append("<details>")
-                lines.append(f"<summary><b>{sec_title}</b></summary>")
+                append_section_details(sec_rel)
+
+    for top_entry in ordered_entries(""):
+        top_path = wiki_root / top_entry
+        if top_path.is_file():
+            page = pages_by_rel[top_entry]
+            if lines and lines[-1] == "</details>":
                 lines.append("")
-                lines.append(f"- [Overview]({sec_idx.slug})")
-                for leaf_entry in ordered_entries(sec_rel):
-                    leaf_rel = f"{sec_rel}/{leaf_entry}"
-                    leaf_path = wiki_root / leaf_rel
-                    leaf_page = (
-                        pages_by_rel[leaf_rel]
-                        if leaf_path.is_file()
-                        else pages_by_rel[f"{leaf_rel}/INDEX.md"]
-                    )
-                    lines.append(f"- [{sidebar_label_for_entry(leaf_rel)}]({leaf_page.slug})")
+            lines.append(f"- [{sidebar_label_for_entry(top_entry)}]({page.slug})")
+            continue
+
+        pillar_idx = pages_by_rel[f"{top_entry}/INDEX.md"]
+        pillar_title = SHORT_PILLAR_TITLES.get(top_entry, sidebar_label_for_entry(top_entry))
+        if top_entry in COLLAPSIBLE_PILLARS:
+            if lines and lines[-1] != "":
                 lines.append("")
-                lines.append("</details>")
-                prev_was_bullet = False
+            lines.append("<details>")
+            lines.append(f"<summary><b>{pillar_title}</b></summary>")
+            lines.append("")
+            lines.append(f"- [Overview]({pillar_idx.slug})")
+            append_pillar_children(top_entry)
+            if lines[-1] != "":
+                lines.append("")
+            lines.append("</details>")
+        else:
+            lines.append("")
+            lines.append(f"### [{pillar_title}]({pillar_idx.slug})")
+            append_pillar_children(top_entry)
 
     return "\n".join(lines) + "\n"
 
