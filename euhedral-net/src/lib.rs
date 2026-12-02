@@ -1,20 +1,18 @@
-//! HTTP/1.1 for programs built on RustEE: the message types, a strict incremental parser, a writer, a server and a client.
+//! Unified HTTP/1.1, HTTP/2, and HTTP/3 transport crate for RustEE.
 //!
-//! The messages, the parsers and the writer do no I/O: see the module notes of [`parse`] for what is refused and
-//! why. The server and the client (`server`, `client`, on Linux, Android and Windows) run on `AsyncIo` and a lattice.
+//! Provides zero-copy non-contiguous message bodies ([`Piece`], [`PieceChain`]), strict sans-IO
+//! HTTP/1.1, HTTP/2 (HPACK), and HTTP/3 (QPACK/QUIC) wire engines ([`proto`], [`parse`],
+//! [`write`]), TLS 1.2/1.3 with race-free Linux kTLS cutover ([`tls`]), cancellable non-blocking
+//! DNS resolution ([`dns`]), and lattice-native multi-protocol server ([`server`]) and streaming
+//! client ([`client`]) runtimes over `euhedral-io` (`AsyncIo`) and `euhedral-core`
+//! (`ControlPlaneLattice`) with `#![forbid(unsafe_code)]`.
 
 #![forbid(unsafe_code)]
 
-#[cfg(any(target_os = "linux", target_os = "android", windows))]
 pub mod client;
-pub mod client_engines;
-#[cfg(any(target_os = "linux", target_os = "android", windows))]
-mod connection;
 pub mod dns;
 pub mod error;
 pub mod frame;
-#[cfg(any(target_os = "linux", target_os = "android", windows))]
-pub mod http_server;
 pub mod message;
 pub mod parse;
 pub mod piece;
@@ -28,16 +26,44 @@ pub mod tls;
 pub mod write;
 
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
-pub use client::{CallStage, ClientConfig, MAX_INTERIM_RESPONSES, NetError, request};
+pub use client::EuhedralHttpClient;
+pub use client::{
+    AlpnPreference, CallOptions, CallStage, CleanH1Conn, ClientConfig, ClientConfigError,
+    ClientCounters, ClientResponseEvent, ClientResponseFrame, ClientResponseHandler,
+    ClientResponseSource, ConnectionPool, CredentialStripRule, NetError, NoRetryPolicy, PoolConfig,
+    PoolKey, RangeFallbackPolicy, RangeOutcome, RedirectConfig, RedirectSanitizer, RetryContext,
+    RetryDecision, RetryPolicy, RetryTrigger,
+};
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
-pub use connection::{PieceSent, ReplyStream, Responder, StreamError};
+pub use dns::AsyncDnsResolver;
+pub use dns::{DnsCancelHandle, DnsConfigError, DnsError, DnsResolver, DnsResolverConfig};
+pub use error::{
+    DefaultErrorReplyFormatter, ErrorReply, ErrorReplyContext, ErrorReplyFormatter, ProtocolError,
+    RefuseReason, Refused, ServerErrorOrigin, StreamAbortReason, StreamClientError,
+};
+pub use frame::{
+    CancelHandle, ClientStreamHandle, CommunicationMethod, DrainHandle, HttpFrame, HttpService,
+    RouteDecision, ServerInbound, ServerResponder, ServerStreamSender, StreamSourceHandle,
+    StreamToken,
+};
 pub use message::{
-    ConnectionMode, Headers, Method, ParseError, Request, Response, TargetForm, Version,
-    WriteError, reason_phrase, status_has_no_body,
+    Authority, ByteRange, ConnectionMode, ContentRange, HeaderField, HeaderList, HeaderName,
+    HeaderValue, Headers, KnownHeader, Method, ParseError, Request, RequestHead, Response,
+    ResponseHead, RetryAfter, Scheme, TargetForm, Version, WriteError, reason_phrase,
+    status_has_no_body,
 };
 pub use parse::{Limits, PendingHead, Progress, RequestParser, ResponseParser, State};
+pub use piece::{BufferPool, Piece, PieceChain};
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
-pub use server::{Counters, Handler, ServerConfig, ServerHandle, no_work, serve};
+pub use server::{
+    ConnectionSharding, EuhedralHttpServer, HttpServerConfig, HttpServerConfigError,
+    HttpServerCounters, HttpServerHandle, ServerConfig, ServerCounters, ServerHandle, StopPolicy,
+};
+#[cfg(feature = "tls")]
+pub use tls::{
+    AlpnProtocol, ClientTrust, ServerCertSource, TlsClientConfig, TlsClientOptions, TlsOffloadMode,
+    TlsServerConfig, TlsServerOptions,
+};
 pub use write::{
     write_chunk, write_chunked_head, write_continue, write_last_chunk, write_request,
     write_response, write_response_head,

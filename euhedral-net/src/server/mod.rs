@@ -786,6 +786,15 @@ impl FrameSink for QueueFrameSink {
     }
 }
 
+/// Type alias for [`HttpServerConfig`].
+pub type ServerConfig = HttpServerConfig;
+
+/// Type alias for [`HttpServerHandle`].
+pub type ServerHandle = HttpServerHandle;
+
+/// Type alias for [`HttpServerCounters`].
+pub type ServerCounters = HttpServerCounters;
+
 /// Entry point for starting a multi-protocol HTTP/1.1, HTTP/2, and HTTP/3 lattice server.
 #[derive(Debug)]
 pub struct EuhedralHttpServer;

@@ -108,18 +108,6 @@ impl<T: Drive> Station<T> {
     pub(crate) fn is_complete(&self) -> bool {
         self.downstream.is_complete()
     }
-
-    /// The next event of the inbox, taken by the test that stands in for the key.
-    #[cfg(test)]
-    pub(crate) fn take_event(&self) -> Option<T::Event> {
-        self.inbox.enter().poll()
-    }
-
-    /// Whether the inbox holds an event.
-    #[cfg(test)]
-    pub(crate) fn has_event(&self) -> bool {
-        !self.producer.is_empty()
-    }
 }
 
 /// The key frame of a station: its `execute` runs the owner's events. Its id hash and the

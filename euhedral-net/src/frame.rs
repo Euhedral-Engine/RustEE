@@ -11,7 +11,7 @@ use std::fmt;
 use std::mem::{offset_of, size_of, take};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 
 use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::generics::{
@@ -1065,6 +1065,58 @@ impl fmt::Debug for ServerStreamSender {
     }
 }
 
+/// Lock-free pending outbound byte budget shared between [`ClientStreamHandle`] and the client
+/// actor draining `OutboundCmd::SendPieces`.
+#[derive(Debug)]
+pub struct PendingByteBudget {
+    pending: AtomicUsize,
+    limit: usize,
+}
+
+impl PendingByteBudget {
+    /// Creates a byte budget capping queued outbound pieces at `limit` bytes.
+    #[inline]
+    pub const fn new(limit: usize) -> Self {
+        Self {
+            pending: AtomicUsize::new(0),
+            limit,
+        }
+    }
+
+    /// Returns the configured byte cap.
+    #[inline]
+    pub const fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// Returns currently reserved pending bytes.
+    #[inline]
+    pub fn pending(&self) -> usize {
+        self.pending.load(Ordering::Relaxed)
+    }
+
+    /// Atomically reserves `bytes` if `pending + bytes <= limit`.
+    #[inline]
+    pub fn try_reserve(&self, bytes: usize) -> bool {
+        self.pending
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                let next = cur.checked_add(bytes)?;
+                if next <= self.limit { Some(next) } else { None }
+            })
+            .is_ok()
+    }
+
+    /// Releases `bytes` after the owning actor drains them from the outbound queue.
+    #[inline]
+    pub fn release(&self, bytes: usize) {
+        let _ = self
+            .pending
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(bytes))
+            });
+    }
+}
+
 /// Client-side handle for sending streaming request bodies (`ClientStream` and `Bidi`) and
 /// canceling or aborting an in-flight call.
 pub struct ClientStreamHandle {
@@ -1073,6 +1125,7 @@ pub struct ClientStreamHandle {
     wake: Option<Arc<dyn ShardWake>>,
     cancel: CancelHandle,
     half_closed: Arc<AtomicBool>,
+    byte_budget: Option<Arc<PendingByteBudget>>,
 }
 
 impl ClientStreamHandle {
@@ -1089,6 +1142,25 @@ impl ClientStreamHandle {
             wake,
             cancel,
             half_closed: Arc::new(AtomicBool::new(false)),
+            byte_budget: None,
+        }
+    }
+
+    /// Constructs a new [`ClientStreamHandle`] with an explicit pending outbound byte budget.
+    pub fn with_byte_budget(
+        token: StreamToken,
+        outbound: Producer<OutboundCmd, Multi>,
+        cancel: CancelHandle,
+        wake: Option<Arc<dyn ShardWake>>,
+        byte_budget: Arc<PendingByteBudget>,
+    ) -> Self {
+        Self {
+            token,
+            outbound,
+            wake,
+            cancel,
+            half_closed: Arc::new(AtomicBool::new(false)),
+            byte_budget: Some(byte_budget),
         }
     }
 
@@ -1113,8 +1185,8 @@ impl ClientStreamHandle {
 
     /// Enqueues request body `pieces` onto the bounded outbound queue.
     ///
-    /// Empty chains are a no-op returning `Ok(())`. On refusal (canceled, half-closed, or bounded
-    /// outbound queue full), returns `pieces` untouched.
+    /// Empty chains are a no-op returning `Ok(())`. On refusal (canceled, half-closed, pending
+    /// byte budget exceeded, or bounded outbound queue full), returns `pieces` untouched.
     pub fn send_pieces(&self, pieces: PieceChain) -> Result<(), Refused<PieceChain>> {
         if self.is_canceled() {
             return Err(Refused::new(RefuseReason::Canceled, pieces));
@@ -1125,6 +1197,12 @@ impl ClientStreamHandle {
         if pieces.is_empty() {
             return Ok(());
         }
+        let piece_bytes = pieces.len_bytes();
+        if let Some(budget) = &self.byte_budget
+            && !budget.try_reserve(piece_bytes)
+        {
+            return Err(Refused::new(RefuseReason::QueueFull, pieces));
+        }
         match self.outbound.offer(OutboundCmd::SendPieces {
             token: self.token,
             pieces,
@@ -1134,6 +1212,9 @@ impl ClientStreamHandle {
                 Ok(())
             }
             Err(OutboundCmd::SendPieces { pieces, .. }) => {
+                if let Some(budget) = &self.byte_budget {
+                    budget.release(piece_bytes);
+                }
                 Err(Refused::new(RefuseReason::QueueFull, pieces))
             }
             Err(_) => unreachable!("offered SendPieces command"),

@@ -17,7 +17,7 @@ use bytes::{Buf, BytesMut};
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 use euhedral_io::{AsyncIo, KtlsCipherInfo, KtlsProbe, KtlsSock, OwnedSock, TlsRecordType};
 #[cfg(feature = "http3")]
-use quinn_proto::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+pub use quinn_proto::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use rustls::client::Resumption;
 use rustls::client::danger::ServerCertVerifier;
 use rustls::crypto::{CryptoProvider, aws_lc_rs};
