@@ -322,7 +322,7 @@ class Twins(unittest.TestCase):
         for doc in (GITEA, GITHUB):
             text = "\n".join(runs(doc, "changes"))
             for test in ["test_affected", "test_miri_build", "test_workflow_twins", "test_changelog_index",
-                         "test_device_check", "test_check_vendored_module"]:
+                         "test_device_check", "test_check_vendored_module", "test_publish_wiki"]:
                 self.assertIn(f"scripts/ci/{test}.py", text)
 
     def test_a_push_diffs_against_the_commit_before_it(self):
@@ -1440,34 +1440,46 @@ class Bazel(unittest.TestCase):
 
 
 class WikiSync(unittest.TestCase):
-    def test_wiki_sync_workflow_is_hardened_and_forge_agnostic(self):
-        path = ".gitea/workflows/wiki-sync.yml"
-        with open(os.path.join(ROOT, path), encoding="ascii") as f:
-            raw = f.read()
-        self.assertNotIn("localhost", raw)
-        self.assertNotRegex(raw, r":(8929|18929|2224|12224|3002|13002)\b")
-        self.assertIsNone(SECRETS.search(raw))
+    def test_wiki_sync_workflows_are_hardened_and_forge_agnostic(self):
+        specs = [
+            (".gitea/workflows/wiki-sync.yml", "sync-gitea-wiki", "arbiter-docker", False),
+            (".github/workflows/wiki-sync.yml", "sync-github-wiki", "ubuntu-latest", True),
+        ]
+        for path, job_name, runner, has_timeout in specs:
+            with self.subTest(path):
+                with open(os.path.join(ROOT, path), encoding="ascii") as f:
+                    raw = f.read()
+                self.assertNotIn("localhost", raw)
+                self.assertEqual([u for u in re.findall(r"[\w+.-]*://\S*", raw)], [])
+                self.assertNotRegex(raw, r":(8929|18929|2224|12224|3002|13002)\b")
+                self.assertIsNone(SECRETS.search(raw))
 
-        doc = load(path)
-        self.assertEqual(doc["name"], "wiki-sync")
-        self.assertEqual(doc["permissions"], {"contents": "write"})
-        self.assertEqual(doc["on"]["push"]["branches"], ["main"])
-        self.assertIn("workflow_dispatch", doc["on"])
+                doc = load(path)
+                self.assertEqual(doc["name"], "wiki-sync")
+                self.assertEqual(doc["permissions"], {"contents": "write"})
+                self.assertEqual(doc["on"]["push"]["branches"], ["main"])
+                self.assertIn("wiki/**", doc["on"]["push"]["paths"])
+                self.assertIn("scripts/ci/publish_wiki.py", doc["on"]["push"]["paths"])
+                self.assertIn(path, doc["on"]["push"]["paths"])
+                self.assertIn("workflow_dispatch", doc["on"])
 
-        job = doc["jobs"]["sync-gitea-wiki"]
-        self.assertEqual(job["runs-on"], "arbiter-docker")
-        self.assertEqual(job["defaults"], {"run": {"shell": ABSOLUTE_SHELL}})
-        self.assertNotIn("timeout-minutes", job)
+                job = doc["jobs"][job_name]
+                self.assertEqual(job["runs-on"], runner)
+                self.assertEqual(job["defaults"], {"run": {"shell": ABSOLUTE_SHELL}})
+                if has_timeout:
+                    self.assertIn("timeout-minutes", job)
+                else:
+                    self.assertNotIn("timeout-minutes", job)
 
-        checkout, publish = job["steps"]
-        for s in (checkout, publish):
-            self.assertEqual(set(s), {"name", "env", "run"}, s["name"])
-            self.assertEqual(s["env"]["PATH"], "/usr/bin:/bin", s["name"])
-            self.assertNotIn("${{", s["run"], s["name"])
-            self.assertIsNone(FORGE_TOKEN.search(s["run"]), s["name"])
-            self.assertNotIn("git config", s["run"], s["name"])
-        self.assertEqual(checkout["env"], CHECK_REPO_CHECKOUT_ENV)
-        self.assertEqual(checkout["run"], CHECK_REPO_CHECKOUT_RUN)
+                checkout, publish = job["steps"]
+                for s in (checkout, publish):
+                    self.assertEqual(set(s), {"name", "env", "run"}, s["name"])
+                    self.assertEqual(s["env"]["PATH"], "/usr/bin:/bin", s["name"])
+                    self.assertNotIn("${{", s["run"], s["name"])
+                    self.assertIsNone(FORGE_TOKEN.search(s["run"]), s["name"])
+                    self.assertNotIn("git config", s["run"], s["name"])
+                self.assertEqual(checkout["env"], CHECK_REPO_CHECKOUT_ENV)
+                self.assertEqual(checkout["run"], CHECK_REPO_CHECKOUT_RUN)
 
 
 if __name__ == "__main__":

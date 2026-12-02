@@ -6,9 +6,9 @@ RustEE is a lock-free asynchronous scheduler and dataflow runtime for Rust, comb
 
 | Guide | Audience & Focus |
 |---|---|
-| [`using/`](using/INDEX.md) | **Application developers and agents building on RustEE.** Runtime guarantees, composition patterns across frames, dataflow graphs, I/O, HTTP, planned memory, and GPUs, plus caller ownership, refusal, and teardown contracts. |
-| [`optimizing/`](optimizing/INDEX.md) | **Performance engineering and workload tuning.** Trade-offs and concrete tuning knobs organized by bottleneck: cache/SMT/NUMA locality, batching vs. head-of-line blocking, zero-allocation steady state, kernel/NIC offloads, GPU/DMA pipelining, CPU idling, observability, and PGO/BOLT builds. |
-| [`internals/`](internals/INDEX.md) | **Contributors and agents modifying RustEE crates.** Workspace layering, lock-free hot-path enforcement, internal synchronization and memory orderings, per-crate engine architecture, deterministic test harnesses, and Cargo/Bazel build rules. |
+| [`using`](using/INDEX.md) | **Application developers and agents building on RustEE.** Runtime guarantees, composition patterns across frames, dataflow graphs, I/O, HTTP, planned memory, and GPUs, plus caller ownership, refusal, and teardown contracts. |
+| [`optimizing`](optimizing/INDEX.md) | **Performance engineering and workload tuning.** Trade-offs and concrete tuning knobs organized by bottleneck: cache/SMT/NUMA locality, batching vs. head-of-line blocking, zero-allocation steady state, kernel/NIC offloads, GPU/DMA pipelining, CPU idling, observability, and PGO/BOLT builds. |
+| [`internals`](internals/INDEX.md) | **Contributors and agents modifying RustEE crates.** Workspace layering, lock-free hot-path enforcement, internal synchronization and memory orderings, per-crate engine architecture, deterministic test harnesses, and Cargo/Bazel build rules. |
 
 ## Workspace Crate Layers
 
@@ -29,7 +29,7 @@ Crates form a strict acyclic dependency hierarchy enforced across all manifests 
 
 ## API Reference (`rustdoc`)
 
-Pages under [`using/`](using/INDEX.md) explain mental models, cross-crate composition, and lifecycle contracts rather than duplicating method signatures. Generate searchable symbol-level documentation directly from workspace sources:
+Pages under [`using`](using/INDEX.md) explain mental models, cross-crate composition, and lifecycle contracts rather than duplicating method signatures. Generate searchable symbol-level documentation directly from workspace sources:
 
 ```sh
 mise exec -- cargo doc --no-deps --workspace

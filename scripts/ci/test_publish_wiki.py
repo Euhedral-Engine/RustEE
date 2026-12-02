@@ -62,6 +62,10 @@ class RepoWikiPublishTest(unittest.TestCase):
                     if url.startswith(("https://", "http://", "mailto:")):
                         continue
                     self.assertFalse(
+                        _label.strip().strip("`").endswith("/"),
+                        f"{fname}:{ln}: intra-wiki link label '{_label}' has trailing slash",
+                    )
+                    self.assertFalse(
                         url.startswith("../") or url.endswith(".md"),
                         f"{fname}:{ln}: unrewritten markdown link '{url}'",
                     )
@@ -73,6 +77,20 @@ class RepoWikiPublishTest(unittest.TestCase):
                     self.assertIn(slug_part, slug_to_headings, f"{fname}:{ln}: missing wiki page '{slug_part}'")
                     if frag:
                         self.assertIn(frag, slug_to_headings[slug_part], f"{fname}:{ln}: bad anchor '{url}'")
+
+        # Verify `_Sidebar.md` uses concise labels and CommonMark-compliant `<details>` blocks
+        # (blank line after `<summary>` and blank line before `</details>`).
+        sidebar_lines = gh_rendered["_Sidebar.md"].splitlines()
+        self.assertIn("<details>", sidebar_lines)
+        for idx, line in enumerate(sidebar_lines):
+            if line.startswith("<summary>"):
+                self.assertEqual(sidebar_lines[idx + 1], "", "blank line required after <summary>")
+            if line == "</details>":
+                self.assertEqual(sidebar_lines[idx - 1], "", "blank line required before </details>")
+            for _s, _e, _bang, label, _inner in W.iter_inline_links(line):
+                self.assertLessEqual(
+                    len(label), 28, f"_Sidebar.md label '{label}' exceeds 28-char conciseness budget"
+                )
 
 
 class WikiTransformTest(unittest.TestCase):
@@ -137,7 +155,7 @@ class WikiTransformTest(unittest.TestCase):
                 "_Sidebar.md",
             ],
         )
-        self.assertIn("[`using/`](Using)", rendered["Home.md"])
+        self.assertIn("[`using`](Using)", rendered["Home.md"])
         self.assertIn("(https://github.com/Example/Repo/blob/main/src/lib.rs#L1-L2)", rendered["Home.md"])
         self.assertIn("(https://github.com/Example/Repo/tree/main/src)", rendered["Home.md"])
         self.assertIn("[`Home`](Home)", rendered["Using.md"])
@@ -148,7 +166,7 @@ class WikiTransformTest(unittest.TestCase):
         self.assertIn("[not rewritten](../../does-not-exist.md)", rendered["Using-Execution-Model.md"])
         self.assertIn("[model]: Using-Execution-Model#core-rules", rendered["Internals.md"])
         self.assertLess(
-            rendered["_Sidebar.md"].index("### [Using RustEE](Using)"),
+            rendered["_Sidebar.md"].index("### [Using](Using)"),
             rendered["_Sidebar.md"].index("### [Internals](Internals)"),
         )
 

@@ -93,10 +93,10 @@ class Affected(unittest.TestCase):
 
     def test_ci_files_that_select_no_crate(self):
         for f in [
-            ".github/workflows/cache-warm.yml", ".gitea/workflows/wiki-sync.yml", ".github/actionlint.yaml",
-            "scripts/ci/affected.py", "scripts/ci/test_affected.py", "scripts/ci/publish_wiki.py",
-            "scripts/ci/test_publish_wiki.py", "scripts/ci/miri_build.py", "scripts/ci/miri-shards.json",
-            "scripts/ci/miri-toolchain",
+            ".github/workflows/cache-warm.yml", ".github/workflows/wiki-sync.yml", ".gitea/workflows/wiki-sync.yml",
+            ".github/actionlint.yaml", "scripts/ci/affected.py", "scripts/ci/test_affected.py",
+            "scripts/ci/publish_wiki.py", "scripts/ci/test_publish_wiki.py", "scripts/ci/miri_build.py",
+            "scripts/ci/miri-shards.json", "scripts/ci/miri-toolchain",
         ]:
             self.assertEqual(run(f), ([], False), f)
 

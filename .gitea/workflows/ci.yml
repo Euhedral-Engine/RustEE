@@ -103,9 +103,7 @@ jobs:
           python3 scripts/ci/test_changelog_index.py
           python3 scripts/ci/test_device_check.py
           python3 scripts/ci/test_check_vendored_module.py
-
-      - name: Test the wiki publisher (gitea)
-        run: python3 scripts/ci/test_publish_wiki.py
+          python3 scripts/ci/test_publish_wiki.py
 
       - name: Compute the affected crates
         id: affected
