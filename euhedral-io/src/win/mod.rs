@@ -816,7 +816,7 @@ impl Engine {
     /// An engine over `sys`. Fails if there is no completion port.
     pub(super) fn new(
         sys: Arc<dyn Sys>,
-        options: AsyncIoOptions,
+        options: &AsyncIoOptions,
         max_piece: usize,
     ) -> io::Result<Self> {
         Self::with_capacity(sys, options, max_piece, MAX_OPS as u32)
@@ -824,7 +824,7 @@ impl Engine {
 
     pub(super) fn with_capacity(
         sys: Arc<dyn Sys>,
-        options: AsyncIoOptions,
+        options: &AsyncIoOptions,
         max_piece: usize,
         max_ops: u32,
     ) -> io::Result<Self> {
@@ -2728,7 +2728,7 @@ impl AsyncIo {
         options.check()?;
         let sys: Arc<dyn Sys> = Arc::new(real::RealSys::new());
         Ok(Self::from_engine_with(
-            Engine::new(sys, options.clone(), MAX_PIECE)?,
+            Engine::new(sys, &options, MAX_PIECE)?,
             &options,
         ))
     }

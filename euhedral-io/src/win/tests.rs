@@ -113,7 +113,7 @@ impl Harness {
     fn with_options(probe: Option<RingProbe>, options: AsyncIoOptions, max_piece: usize) -> Self {
         let sim = Arc::new(Sim::new());
         sim.set_probe(probe);
-        let engine = Engine::new(sim.clone(), options, max_piece).unwrap();
+        let engine = Engine::new(sim.clone(), &options, max_piece).unwrap();
         Self {
             sim,
             engine: Arc::new(engine),
@@ -886,7 +886,7 @@ fn completed_simulated_async_io_refuses_sync_truncate_and_unlink() {
     let sim = Arc::new(Sim::new());
     let file = sim.file(b"abc");
     let options = AsyncIoOptions::default();
-    let engine = Engine::new(sim, options.clone(), MAX_PIECE).unwrap();
+    let engine = Engine::new(sim, &options, MAX_PIECE).unwrap();
     let io = crate::AsyncIo::from_engine_with(engine, &options);
     io.complete();
 
@@ -3776,7 +3776,7 @@ fn slab_full_refusal_hands_back_continuation_and_closes_accept_socket() {
     sim.set_probe(None);
     sim.hold(true);
     let engine =
-        Engine::with_capacity(sim.clone(), AsyncIoOptions::default(), MAX_PIECE, 1).unwrap();
+        Engine::with_capacity(sim.clone(), &AsyncIoOptions::default(), MAX_PIECE, 1).unwrap();
     let file = sim.file(&content(32));
     let listener = sim.sock();
     let taken = Cell::new(false);
@@ -3957,7 +3957,7 @@ fn rename_durable_slab_full_refusal_hands_back_continuation_uncalled() {
     sim.set_probe(None);
     sim.hold(true);
     let engine =
-        Engine::with_capacity(sim.clone(), AsyncIoOptions::default(), MAX_PIECE, 1).unwrap();
+        Engine::with_capacity(sim.clone(), &AsyncIoOptions::default(), MAX_PIECE, 1).unwrap();
     let file = sim.file(&content(32));
 
     // Occupy the only slab slot.

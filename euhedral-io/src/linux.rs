@@ -212,15 +212,15 @@ impl Platform {
     /// Chooses the engine: the positional one if `options` force it, else io_uring from `uring` (the setup
     /// of the first ring), and the positional one if that setup was refused.
     pub(crate) fn choose(
-        options: AsyncIoOptions,
+        options: &AsyncIoOptions,
         uring: impl FnOnce() -> io::Result<Uring>,
     ) -> io::Result<Self> {
         if options.positional_io {
-            return Ok(Self::Positional(Positional::new(&options)?));
+            return Ok(Self::Positional(Positional::new(options)?));
         }
         match uring() {
             Ok(uring) => Ok(Self::Uring(uring)),
-            Err(error) if refused(&error) => Ok(Self::Positional(Positional::new(&options)?)),
+            Err(error) if refused(&error) => Ok(Self::Positional(Positional::new(options)?)),
             Err(error) => Err(error),
         }
     }
@@ -273,7 +273,7 @@ impl AsyncIo {
     /// As [`open`](Self::open), with options: [`AsyncIoOptions::positional_io`] forces the fallback.
     pub fn open_with_options(options: AsyncIoOptions) -> io::Result<Arc<Self>> {
         options.check()?;
-        let engine = Platform::choose(options.clone(), Uring::native)?;
+        let engine = Platform::choose(&options, Uring::native)?;
         Ok(Self::from_engine_with(engine, &options))
     }
 }
@@ -284,7 +284,7 @@ mod tests {
 
     fn with_setup_error(code: i32) -> io::Result<Arc<AsyncIo>> {
         Ok(AsyncIo::from_engine(Platform::choose(
-            AsyncIoOptions::default(),
+            &AsyncIoOptions::default(),
             || Err(io::Error::from_raw_os_error(code)),
         )?))
     }
@@ -302,7 +302,7 @@ mod tests {
     fn an_enter_the_system_refuses_selects_the_positional_engine() {
         use io_uring::Submitter;
         for code in [libc::EPERM, libc::EACCES, libc::ENOSYS] {
-            let engine = Platform::choose(AsyncIoOptions::default(), || {
+            let engine = Platform::choose(&AsyncIoOptions::default(), || {
                 Uring::probed(
                     Box::new(move |_: &Submitter<'_>| Err(io::Error::from_raw_os_error(code))),
                     super::super::MAX_PIECE,
@@ -311,7 +311,7 @@ mod tests {
             .unwrap();
             assert_eq!(engine.backend(), IoBackend::Positional, "errno {code}");
         }
-        let refused = Platform::choose(AsyncIoOptions::default(), || {
+        let refused = Platform::choose(&AsyncIoOptions::default(), || {
             Uring::probed(
                 Box::new(|_: &Submitter<'_>| Err(io::Error::from_raw_os_error(libc::ENOMEM))),
                 super::super::MAX_PIECE,
@@ -336,7 +336,7 @@ mod tests {
             positional_io: true,
             ..AsyncIoOptions::default()
         };
-        let engine = Platform::choose(options.clone(), || panic!("io_uring was tried")).unwrap();
+        let engine = Platform::choose(&options, || panic!("io_uring was tried")).unwrap();
         assert_eq!(engine.backend(), IoBackend::Positional);
         let io = AsyncIo::open_with_options(options).unwrap();
         assert_eq!(io.backend(), IoBackend::Positional);
