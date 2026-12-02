@@ -22,6 +22,7 @@
 
 use std::error::Error;
 use std::fmt;
+use std::mem::forget;
 use std::ops::{Deref, DerefMut};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, Weak};
@@ -35,11 +36,15 @@ pub const DEFAULT_CAPACITY: usize = 8_192;
 
 /// Maximum batch drained from [`SinglePool`]'s return queue into its local checkout buffer per
 /// refill.
-pub const MIN_BATCH: usize = 256;
+pub const MAX_BATCH: usize = 256;
 
 /// Maximum poll attempts [`SharedPool::take`] makes while the return queue is non-empty before
 /// treating an unpollable head as unavailable.
 pub const TAKE_TRIES: usize = 1 << 16;
+
+/// Largest power-of-two capacity supported by [`SinglePool::with_capacity`] and
+/// [`SharedPool::with_capacity`].
+pub const MAX_CAPACITY: usize = (MAX_SIZE / 2) as usize;
 
 /// Error returned when `with_capacity` receives zero or a capacity whose power-of-two ring exceeds
 /// [`MAX_SIZE`].
@@ -61,8 +66,7 @@ impl fmt::Display for PoolCapacityError {
             write!(
                 f,
                 "pool capacity {} rounds above maximum bounded pool capacity {}",
-                self.requested,
-                MAX_SIZE / 2
+                self.requested, MAX_CAPACITY
             )
         }
     }
@@ -86,9 +90,33 @@ fn validate_capacity(requested: usize) -> Result<usize, PoolCapacityError> {
     Ok(capacity)
 }
 
+#[cold]
+fn drop_quietly<U>(value: U) {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(move || drop(value)))
+        && let Err(secondary) = catch_unwind(AssertUnwindSafe(move || drop(payload)))
+    {
+        forget(secondary);
+    }
+}
+
+#[inline]
+fn recycle_outcome<T>(result: Result<(), T>) -> bool {
+    match result {
+        Ok(()) => true,
+        Err(rejected) => {
+            if panicking() {
+                drop_quietly(rejected);
+            } else {
+                drop(rejected);
+            }
+            false
+        }
+    }
+}
+
 /// Single-consumer bounded object pool (`&mut self` checkout, multi-producer return).
 ///
-/// Checkout pops from an owner-local `Vec<T>` and drains up to `capacity.min(MIN_BATCH)` returned
+/// Checkout pops from an owner-local `Vec<T>` and drains up to `capacity.min(MAX_BATCH)` returned
 /// items at a time from a bounded [`MpscQueue<T>`] when the local buffer is empty. Any thread may
 /// return items through [`recycle`](Self::recycle) or a cloned [`PoolRecycler<T>`].
 pub struct SinglePool<T> {
@@ -115,7 +143,7 @@ impl<T> SinglePool<T> {
     pub fn with_capacity(requested: usize) -> Result<Self, PoolCapacityError> {
         let capacity = validate_capacity(requested)?;
         let queue = MpscQueue::bounded(capacity);
-        let batch = capacity.min(MIN_BATCH);
+        let batch = capacity.min(MAX_BATCH);
         Ok(Self {
             consumer: queue.consumer(),
             producer: Arc::new(queue.producer()),
@@ -159,11 +187,18 @@ impl<T> SinglePool<T> {
         }
     }
 
+    /// Attempts to return `item` directly to the return queue, returning `Err(item)` untouched
+    /// when the return queue is full.
+    #[inline]
+    pub fn try_recycle(&self, item: T) -> Result<(), T> {
+        self.producer.offer(item)
+    }
+
     /// Returns `item` directly to the return queue, or drops `item` and returns `false` if the
     /// return queue is full.
     #[inline]
     pub fn recycle(&self, item: T) -> bool {
-        self.producer.offer(item).is_ok()
+        recycle_outcome(self.try_recycle(item))
     }
 
     /// Checks out one recycled item if available, refilling the local buffer from the return queue
@@ -297,11 +332,18 @@ impl<T> SharedPool<T> {
         }
     }
 
+    /// Attempts to return `item` directly to the pool, returning `Err(item)` untouched when the
+    /// pool is full.
+    #[inline]
+    pub fn try_recycle(&self, item: T) -> Result<(), T> {
+        self.producer.offer(item)
+    }
+
     /// Returns `item` directly to the pool, or drops `item` and returns `false` if the pool is
     /// full.
     #[inline]
     pub fn recycle(&self, item: T) -> bool {
-        self.producer.offer(item).is_ok()
+        recycle_outcome(self.try_recycle(item))
     }
 
     /// Checks out one recycled item if available, retrying up to [`TAKE_TRIES`] times while the
@@ -389,14 +431,21 @@ pub struct PoolRecycler<T> {
 }
 
 impl<T> PoolRecycler<T> {
+    /// Attempts to return `item` to the pool, returning `Err(item)` untouched when the pool is
+    /// full or has been dropped.
+    #[inline]
+    pub fn try_recycle(&self, item: T) -> Result<(), T> {
+        match self.producer.upgrade() {
+            Some(producer) => producer.offer(item),
+            None => Err(item),
+        }
+    }
+
     /// Returns `item` to the pool, or drops `item` and returns `false` when the pool is full or
     /// has been dropped.
     #[inline]
     pub fn recycle(&self, item: T) -> bool {
-        match self.producer.upgrade() {
-            Some(producer) => producer.offer(item).is_ok(),
-            None => false,
-        }
+        recycle_outcome(self.try_recycle(item))
     }
 
     /// Reports whether the target pool is still alive.
@@ -475,15 +524,27 @@ impl<T> Pooled<T> {
     ///
     /// # Panics
     ///
-    /// Propagates any panic thrown by `reset` after dropping the `Box<T>` without recycling it.
+    /// Propagates any panic thrown by `reset` (when not already unwinding) after quietly dropping
+    /// the `Box<T>` without recycling it.
     #[inline]
     pub fn recycle(mut self) -> bool {
         let mut boxed = self
             .value
             .take()
             .expect("Pooled holds a value until consumed or dropped");
-        (self.reset)(&mut boxed);
-        self.recycler.recycle(boxed)
+        let reset = self.reset;
+        match catch_unwind(AssertUnwindSafe(|| reset(&mut boxed))) {
+            Ok(()) => self.recycler.recycle(boxed),
+            Err(panic) => {
+                drop_quietly(boxed);
+                if panicking() {
+                    drop_quietly(panic);
+                    false
+                } else {
+                    resume_unwind(panic)
+                }
+            }
+        }
     }
 }
 
@@ -535,12 +596,12 @@ impl<T> Drop for Pooled<T> {
         let reset = self.reset;
         match catch_unwind(AssertUnwindSafe(|| reset(&mut boxed))) {
             Ok(()) => {
-                self.recycler.recycle(boxed);
+                let _ = self.recycler.recycle(boxed);
             }
             Err(panic) => {
-                let _ = catch_unwind(AssertUnwindSafe(|| drop(boxed)));
+                drop_quietly(boxed);
                 if panicking() {
-                    let _ = catch_unwind(AssertUnwindSafe(|| drop(panic)));
+                    drop_quietly(panic);
                 } else {
                     resume_unwind(panic);
                 }
@@ -553,3 +614,38 @@ impl<T> Drop for Pooled<T> {
 #[cfg(doctest)]
 #[doc = include_str!("README.md")]
 struct ReadmeDoctests;
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_capacity_exact_boundaries() {
+        assert_eq!(
+            validate_capacity(0),
+            Err(PoolCapacityError { requested: 0 })
+        );
+        assert_eq!(validate_capacity(1), Ok(1));
+        assert_eq!(validate_capacity(MAX_CAPACITY - 1), Ok(MAX_CAPACITY));
+        assert_eq!(validate_capacity(MAX_CAPACITY), Ok(MAX_CAPACITY));
+        assert_eq!(
+            validate_capacity(MAX_CAPACITY + 1),
+            Err(PoolCapacityError {
+                requested: MAX_CAPACITY + 1,
+            })
+        );
+        let max_ring = usize::try_from(MAX_SIZE).unwrap();
+        assert_eq!(
+            validate_capacity(max_ring - 1),
+            Err(PoolCapacityError {
+                requested: max_ring - 1,
+            })
+        );
+        assert_eq!(
+            validate_capacity(max_ring),
+            Err(PoolCapacityError {
+                requested: max_ring,
+            })
+        );
+    }
+}

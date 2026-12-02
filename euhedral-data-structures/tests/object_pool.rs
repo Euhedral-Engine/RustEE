@@ -19,8 +19,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use euhedral_data_structures::pool::{
-    DEFAULT_CAPACITY, MIN_BATCH, PoolCapacityError, PoolRecycler, Pooled, SharedPool, SinglePool,
-    TAKE_TRIES,
+    DEFAULT_CAPACITY, MAX_BATCH, MAX_CAPACITY, PoolCapacityError, PoolRecycler, Pooled, SharedPool,
+    SinglePool, TAKE_TRIES,
 };
 use euhedral_data_structures::queues::MpscQueue;
 use euhedral_data_structures::queues::queue_utils::MAX_SIZE;
@@ -164,15 +164,22 @@ fn pooled_and_pool_auto_traits_preserve_send_and_sync_contracts() {
 #[test]
 fn invalid_capacities_return_error_naming_requested_value_without_panicking() {
     assert_eq!(DEFAULT_CAPACITY, 8_192);
-    assert_eq!(MIN_BATCH, 256);
+    assert_eq!(MAX_BATCH, 256);
     assert_eq!(TAKE_TRIES, 1 << 16);
 
     let max_ring = usize::try_from(MAX_SIZE).unwrap();
+    assert_eq!(MAX_CAPACITY, max_ring / 2);
+
+    // Every value above `MAX_CAPACITY` (`max_ring / 2`), including `max_ring - 1`, rounds up via
+    // `checked_next_power_of_two` to `>= max_ring` (`MAX_SIZE`) or overflows `usize` and is
+    // refused without panicking.
     let rejected = [
         0usize,
-        (max_ring / 2) + 1,
+        MAX_CAPACITY + 1,
+        max_ring - 1,
         max_ring,
         max_ring.saturating_add(1),
+        (usize::MAX >> 1) + 1,
         (usize::MAX >> 1) + 2,
         usize::MAX,
     ];
@@ -239,12 +246,12 @@ fn single_pool_drains_in_batches_and_tracks_buffered_queued_and_total_recycled()
     assert_eq!(pool.buffered(), 0);
     assert_eq!(pool.total_recycled(), 0);
 
-    // First take drains MIN_BATCH (256) items into the local buffer and pops one.
+    // First take drains MAX_BATCH (256) items into the local buffer and pops one.
     let first = pool.take().unwrap();
     assert!(first < 256);
-    assert_eq!(pool.buffered(), MIN_BATCH - 1);
-    assert_eq!(pool.queued(), 400 - MIN_BATCH as u64);
-    assert_eq!(pool.total_recycled(), MIN_BATCH as u64);
+    assert_eq!(pool.buffered(), MAX_BATCH - 1);
+    assert_eq!(pool.queued(), 400 - MAX_BATCH as u64);
+    assert_eq!(pool.total_recycled(), MAX_BATCH as u64);
 
     let mut seen = HashSet::new();
     seen.insert(first);
@@ -437,13 +444,219 @@ fn panicking_reset_drops_item_without_recycling_dirty_state() {
 }
 
 #[test]
+fn try_recycle_returns_rejected_item_untouched_when_pool_is_full_or_dropped() {
+    let drops = Arc::new(AtomicUsize::new(0));
+
+    // Full SinglePool and PoolRecycler preserve rejected items intact without dropping them.
+    let recycler = {
+        let pool = SinglePool::with_capacity(2).unwrap();
+        let recycler = pool.recycler();
+        assert!(pool.try_recycle(DropTracker::new(1, &drops)).is_ok());
+        assert!(recycler.try_recycle(DropTracker::new(2, &drops)).is_ok());
+
+        let rejected_by_pool = pool.try_recycle(DropTracker::new(3, &drops)).unwrap_err();
+        assert_eq!(rejected_by_pool.id, 3);
+        assert!(rejected_by_pool.dirty);
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        drop(rejected_by_pool);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+
+        let rejected_by_recycler = recycler
+            .try_recycle(DropTracker::new(4, &drops))
+            .unwrap_err();
+        assert_eq!(rejected_by_recycler.id, 4);
+        assert!(rejected_by_recycler.dirty);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        drop(rejected_by_recycler);
+        assert_eq!(drops.load(Ordering::Relaxed), 2);
+
+        recycler
+    };
+
+    // Pool is now dropped (2 queued items dropped -> drops == 4); try_recycle returns Err(item) intact.
+    assert_eq!(drops.load(Ordering::Relaxed), 4);
+    let rejected_dead = recycler
+        .try_recycle(DropTracker::new(99, &drops))
+        .unwrap_err();
+    assert_eq!(rejected_dead.id, 99);
+    assert!(rejected_dead.dirty);
+    assert_eq!(drops.load(Ordering::Relaxed), 4);
+    drop(rejected_dead);
+    assert_eq!(drops.load(Ordering::Relaxed), 5);
+
+    // Full SharedPool also returns Err(item) intact.
+    let shared = SharedPool::with_capacity(1).unwrap();
+    assert!(shared.try_recycle(DropTracker::new(10, &drops)).is_ok());
+    let rejected_shared = shared
+        .try_recycle(DropTracker::new(11, &drops))
+        .unwrap_err();
+    assert_eq!(rejected_shared.id, 11);
+    assert_eq!(drops.load(Ordering::Relaxed), 5);
+    drop(rejected_shared);
+    assert_eq!(drops.load(Ordering::Relaxed), 6);
+}
+
+#[test]
+fn panicking_reset_with_panicking_item_drop_propagates_reset_panic_without_abort() {
+    static TORN_DROPS: AtomicUsize = AtomicUsize::new(0);
+
+    struct SecondaryPayload;
+    impl Drop for SecondaryPayload {
+        fn drop(&mut self) {
+            panic!("secondary payload drop panicked");
+        }
+    }
+
+    struct TornItem {
+        torn: bool,
+    }
+    impl Drop for TornItem {
+        fn drop(&mut self) {
+            TORN_DROPS.fetch_add(1, Ordering::Relaxed);
+            if self.torn {
+                panic_any(SecondaryPayload);
+            }
+        }
+    }
+
+    fn tear_and_panic(item: &mut TornItem) {
+        item.torn = true;
+        panic!("reset tore item");
+    }
+
+    TORN_DROPS.store(0, Ordering::Relaxed);
+    let pool = SharedPool::<Box<TornItem>>::with_capacity(4).unwrap();
+
+    // 1. Pooled::drop when reset panics AND TornItem::drop panics with an explosive payload.
+    let drop_err = catch_unwind(AssertUnwindSafe(|| {
+        let _item = pool.get_or_create_pooled(|| TornItem { torn: false }, tear_and_panic);
+    }))
+    .expect_err("Pooled::drop must propagate original reset panic without aborting");
+    assert_eq!(panic_message(drop_err), "reset tore item");
+    assert_eq!(TORN_DROPS.load(Ordering::Relaxed), 1);
+    assert_eq!(pool.queued(), 0);
+
+    // 2. Pooled::recycle when reset panics AND TornItem::drop panics with an explosive payload.
+    let recycle_err = catch_unwind(AssertUnwindSafe(|| {
+        let item = pool.get_or_create_pooled(|| TornItem { torn: false }, tear_and_panic);
+        let _ = item.recycle();
+    }))
+    .expect_err("Pooled::recycle must propagate original reset panic without aborting");
+    assert_eq!(panic_message(recycle_err), "reset tore item");
+    assert_eq!(TORN_DROPS.load(Ordering::Relaxed), 2);
+    assert_eq!(pool.queued(), 0);
+
+    // 3. Explicit Pooled::recycle invoked from a destructor during an active unwind.
+    struct RecycleOnDrop(Option<Pooled<TornItem>>);
+    impl Drop for RecycleOnDrop {
+        fn drop(&mut self) {
+            if let Some(item) = self.0.take() {
+                assert!(!item.recycle());
+            }
+        }
+    }
+
+    let unwind_err = catch_unwind(AssertUnwindSafe(|| {
+        let _guard = RecycleOnDrop(Some(
+            pool.get_or_create_pooled(|| TornItem { torn: false }, tear_and_panic),
+        ));
+        panic!("outer panic around explicit recycle");
+    }))
+    .expect_err("outer unwind must complete without aborting");
+    assert_eq!(
+        panic_message(unwind_err),
+        "outer panic around explicit recycle"
+    );
+    assert_eq!(TORN_DROPS.load(Ordering::Relaxed), 3);
+    assert_eq!(pool.queued(), 0);
+}
+
+#[test]
+fn active_unwind_drop_with_full_or_dropped_pool_and_panicking_item_drop_never_aborts() {
+    static REJECTED_DROPS: AtomicUsize = AtomicUsize::new(0);
+
+    struct SecondaryPayload;
+    impl Drop for SecondaryPayload {
+        fn drop(&mut self) {
+            panic!("secondary payload drop panicked");
+        }
+    }
+
+    struct ExplosiveRejected {
+        explode_on_drop: bool,
+    }
+    impl Drop for ExplosiveRejected {
+        fn drop(&mut self) {
+            if self.explode_on_drop {
+                REJECTED_DROPS.fetch_add(1, Ordering::Relaxed);
+                panic_any(SecondaryPayload);
+            }
+        }
+    }
+
+    fn ok_reset(_: &mut ExplosiveRejected) {}
+
+    REJECTED_DROPS.store(0, Ordering::Relaxed);
+
+    // Case 1: full pool rejects recycled box during an active unwind while T::drop panics.
+    let full_pool = SharedPool::<Box<ExplosiveRejected>>::with_capacity(1).unwrap();
+    assert!(full_pool.recycle(Box::new(ExplosiveRejected {
+        explode_on_drop: false,
+    })));
+    assert_eq!(full_pool.queued(), 1);
+
+    let full_err = catch_unwind(AssertUnwindSafe(|| {
+        let _extra = Pooled::new(
+            Box::new(ExplosiveRejected {
+                explode_on_drop: true,
+            }),
+            full_pool.recycler(),
+            ok_reset,
+        );
+        panic!("outer unwind on full pool");
+    }))
+    .expect_err("outer unwind on full pool must complete without aborting");
+    assert_eq!(panic_message(full_err), "outer unwind on full pool");
+    assert_eq!(REJECTED_DROPS.load(Ordering::Relaxed), 1);
+    assert_eq!(full_pool.queued(), 1);
+
+    // Case 2: dropped pool rejects recycled box during an active unwind while T::drop panics.
+    let dead_recycler = {
+        let temp_pool = SinglePool::<Box<ExplosiveRejected>>::with_capacity(2).unwrap();
+        temp_pool.recycler()
+    };
+    assert!(!dead_recycler.is_alive());
+
+    let dead_err = catch_unwind(AssertUnwindSafe(|| {
+        let _orphaned = Pooled::new(
+            Box::new(ExplosiveRejected {
+                explode_on_drop: true,
+            }),
+            dead_recycler,
+            ok_reset,
+        );
+        panic!("outer unwind on dropped pool");
+    }))
+    .expect_err("outer unwind on dropped pool must complete without aborting");
+    assert_eq!(panic_message(dead_err), "outer unwind on dropped pool");
+    assert_eq!(REJECTED_DROPS.load(Ordering::Relaxed), 2);
+}
+
+#[test]
 fn panicking_reset_during_active_unwind_drops_item_and_never_aborts() {
     static DROPS: AtomicUsize = AtomicUsize::new(0);
+
+    struct SecondaryPayloadWhoseDropPanics;
+    impl Drop for SecondaryPayloadWhoseDropPanics {
+        fn drop(&mut self) {
+            panic!("secondary panic payload drop also panicked");
+        }
+    }
 
     struct PayloadWhoseDropPanics;
     impl Drop for PayloadWhoseDropPanics {
         fn drop(&mut self) {
-            panic!("panic payload drop also panicked");
+            panic_any(SecondaryPayloadWhoseDropPanics);
         }
     }
 

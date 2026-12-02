@@ -8,9 +8,9 @@ and zero steady-state heap allocations once warmed up.
 
 | Type | What it provides |
 |---|---|
-| [`SinglePool<T>`](mod.rs) | Single-consumer (`&mut self`) checkout backed by a preallocated local `Vec<T>` batch buffer (`capacity.min(MIN_BATCH)`) in front of a bounded `MpscQueue<T>` return queue so returns may come from any thread while steady-state checkouts avoid per-item shared atomics. |
+| [`SinglePool<T>`](mod.rs) | Single-consumer (`&mut self`) checkout backed by a preallocated local `Vec<T>` batch buffer (`capacity.min(MAX_BATCH)`) in front of a bounded `MpscQueue<T>` return queue so returns may come from any thread while steady-state checkouts avoid per-item shared atomics. |
 | [`SharedPool<T>`](mod.rs) | Multi-consumer (`&self`) checkout and return backed by a bounded `MpmcQueue<T>`, retrying `Consumer::poll` up to `TAKE_TRIES` times while the queue reports remaining items so contended try-locks or in-flight producer publications retry instead of allocating. |
-| [`PoolRecycler<T>`](mod.rs) | Cloneable weak return handle (`Weak<Producer<T, Multi>>`) that returns items from any thread without keeping the pool alive, dropping excess items and returning `false` when the pool is full or dropped. |
+| [`PoolRecycler<T>`](mod.rs) | Cloneable weak return handle (`Weak<Producer<T, Multi>>`) that returns items from any thread without keeping the pool alive (`try_recycle` returns `Err(item)` untouched when full or dropped; `recycle` drops rejected items and returns `false`). |
 | [`Pooled<T>`](mod.rs) | Auto-recycling `Box<T>` guard (`Deref`, `DerefMut`, `AsRef`, `AsMut`, `Debug`) that runs a `fn(&mut T)` reset hook and returns the box on `Drop` (or `recycle`), detaches cleanly via `into_box`, drops dirty allocations without recycling if `reset` panics, and is automatically `Send` when `T: Send` and `Sync` when `T: Send + Sync`. |
 | [`PoolCapacityError`](mod.rs) | Capacity validation error naming `requested` when `with_capacity` receives `0` or a value whose rounded power-of-two ring exceeds `MAX_SIZE`. |
 
@@ -50,4 +50,12 @@ assert_eq!(
     SinglePool::<u64>::with_capacity(0).unwrap_err(),
     PoolCapacityError { requested: 0 }
 );
+
+// `try_recycle` hands back the rejected item untouched when a pool is full or dropped.
+let tiny = SharedPool::<u64>::with_capacity(1).unwrap();
+let recycler = tiny.recycler();
+assert_eq!(recycler.try_recycle(10), Ok(()));
+assert_eq!(recycler.try_recycle(20), Err(20));
+drop(tiny);
+assert_eq!(recycler.try_recycle(30), Err(30));
 ```

@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use euhedral_data_structures::pool::{SharedPool, SinglePool};
+use euhedral_data_structures::pool::{Pooled, SharedPool, SinglePool};
 
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 
@@ -66,6 +66,26 @@ impl ReusablePayload {
     fn reset(&mut self) {
         self.words.clear();
         self.generation = 0;
+    }
+}
+
+fn take_pooled_bounded(
+    shared: &SharedPool<Box<ReusablePayload>>,
+    stop: &AtomicBool,
+    deadline: Instant,
+) -> Option<Pooled<ReusablePayload>> {
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return None;
+        }
+        if let Some(item) = shared.take_pooled(ReusablePayload::reset) {
+            return Some(item);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "worker timed out taking item from warmed SharedPool"
+        );
+        spin_loop();
     }
 }
 
@@ -179,9 +199,9 @@ fn single_and_shared_pool_steady_state_churn_allocates_nothing() {
                 (&shared, &stop, &warmed, &go, &finished, &release_exit);
             scope.spawn(move || {
                 // Warm thread-local consumer token before measurement starts.
-                let warm_item = shared
-                    .take_pooled(ReusablePayload::reset)
-                    .expect("warmed SharedPool has items");
+                let Some(warm_item) = take_pooled_bounded(shared, stop, deadline) else {
+                    return;
+                };
                 assert!(warm_item.recycle());
 
                 warmed.fetch_add(1, Ordering::AcqRel);
@@ -194,11 +214,9 @@ fn single_and_shared_pool_steady_state_churn_allocates_nothing() {
                 }
 
                 for step in 0..10_000u64 {
-                    if stop.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let mut item =
-                        shared.get_or_create_pooled(ReusablePayload::new, ReusablePayload::reset);
+                    let Some(mut item) = take_pooled_bounded(shared, stop, deadline) else {
+                        return;
+                    };
                     for k in 0..4u64 {
                         item.words.push(step ^ k);
                     }
