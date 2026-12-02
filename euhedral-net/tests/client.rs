@@ -18,8 +18,8 @@ use std::time::Duration;
 use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 use euhedral_core::config::{FragmentConfig, IdlePolicy, LatticeConfig};
 use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader};
-use euhedral_core::generics::LatticeSource;
+use euhedral_core::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader};
+use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_core::impls::{BaseCloneableObject, DefaultExecutor};
 use euhedral_graph::Completions;
 use euhedral_graph::testing::StepClock;
@@ -1932,4 +1932,309 @@ fn client_resolves_hostname_via_owned_async_dns_resolver_and_shuts_down_cleanly(
     assert_eq!(resp.body, b"via-dns");
 
     rig.shutdown_and_verify();
+}
+
+struct TestDownstreamReceiver {
+    tx: mpsc::Sender<FrameBox>,
+    completed: AtomicUsize,
+}
+
+impl TestDownstreamReceiver {
+    fn pair() -> (Arc<Self>, mpsc::Receiver<FrameBox>) {
+        let (tx, rx) = mpsc::channel();
+        (
+            Arc::new(Self {
+                tx,
+                completed: AtomicUsize::new(0),
+            }),
+            rx,
+        )
+    }
+}
+
+impl LatticeTerminal for TestDownstreamReceiver {
+    fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
+}
+
+impl LatticeReceiver for TestDownstreamReceiver {
+    fn push(&self, frame: FrameBox) {
+        let _ = self.tx.send(frame);
+    }
+
+    fn on_complete(&self) {
+        self.completed.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn on_error(&self, _error: Failure) {}
+}
+
+#[test]
+fn client_response_source_delivers_all_events_via_lattice_downstream_after_completion() {
+    let srv_cfg = HttpServerConfig {
+        tcp_bind: Some(loopback_ephemeral()),
+        ..HttpServerConfig::default()
+    };
+    let rig = Rig::start(
+        vec![(srv_cfg, ClientTestService::default())],
+        ClientConfig::default(),
+        Completions::without_lanes(),
+    );
+    let addr = rig.servers[0].tcp_addr().unwrap();
+
+    let req = RequestHead::new(Method::Post, Piece::from_static(b"/bidi"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").unwrap());
+    let (stream, source) = rig
+        .client
+        .bidi_stream_source(
+            req,
+            CallOptions::default()
+                .with_explicit_addr(addr)
+                .with_alpn(AlpnPreference::Http1Only),
+        )
+        .expect("bidi_stream_source accepted");
+
+    stream
+        .send_pieces(PieceChain::single(Piece::from_static(
+            b"drain-after-finish",
+        )))
+        .unwrap();
+    stream.complete().unwrap();
+
+    // Wait deterministically until the HTTP exchange itself has completed on the client side
+    // BEFORE attaching a downstream `LatticeReceiver` or issuing `request(demand)`.
+    let deadline = std::time::Instant::now() + PATIENCE;
+    while rig.client.counters().calls_completed() < 1 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for server response before downstream attach"
+        );
+        thread::yield_now();
+    }
+    assert!(
+        !source.is_complete(),
+        "source must not mark downstream complete while queued response frames remain"
+    );
+
+    let (receiver, frame_rx) = TestDownstreamReceiver::pair();
+    source.clone().add_downstream(receiver.clone());
+    assert_eq!(receiver.completed.load(Ordering::Acquire), 0);
+
+    // Issue incremental demand via `LatticeSource::request` and verify every event arrives in
+    // order, followed by exactly one `on_complete` once drained.
+    let mut got_head = false;
+    let mut body = Vec::new();
+    let mut got_complete = false;
+    while !got_complete {
+        source.request(1);
+        let frame = recv_patience(&frame_rx, "downstream ClientResponseFrame");
+        let mut typed = frame
+            .downcast::<ClientResponseFrame>()
+            .expect("ClientResponseFrame");
+        match typed.take_event().expect("event present") {
+            ClientResponseEvent::Head { head, .. } => {
+                assert_eq!(head.status, 200);
+                got_head = true;
+            }
+            ClientResponseEvent::Pieces(pieces) => {
+                body.extend_from_slice(&chain_to_vec(&pieces));
+            }
+            ClientResponseEvent::Complete { .. } => {
+                got_complete = true;
+            }
+            ClientResponseEvent::Error(err) => panic!("unexpected error: {err}"),
+            ClientResponseEvent::InterimHead(_) => {}
+        }
+    }
+    assert!(got_head);
+    assert_eq!(body, b"DRAIN-AFTER-FINISH");
+    assert!(source.is_complete());
+    assert_eq!(receiver.completed.load(Ordering::Acquire), 1);
+
+    rig.shutdown_and_verify();
+}
+
+#[test]
+fn client_response_source_small_queue_capacity_backpressures_without_dropping_frames() {
+    // Raw loopback HTTP/1.1 chunked server emitting 10 distinct chunks -> 12 events
+    // (`Head` + 10 `Pieces` + `Complete`), well above `source_queue_capacity = 2`.
+    let listener = TcpListener::bind(loopback_ephemeral()).expect("bind chunked server");
+    let addr = listener.local_addr().unwrap();
+    let mut expected_body = Vec::new();
+    for idx in 0..10u8 {
+        expected_body.extend_from_slice(format!("chunk-{idx:02}-payload;").as_bytes());
+    }
+    let server_thread = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().expect("accept");
+        let mut req_buf = [0u8; 1024];
+        let mut filled = 0usize;
+        while filled < req_buf.len() {
+            let n = sock.read(&mut req_buf[filled..]).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            filled += n;
+            if req_buf[..filled].windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+            .unwrap();
+        for idx in 0..10u8 {
+            let payload = format!("chunk-{idx:02}-payload;");
+            let chunk = format!("{:x}\r\n{}\r\n", payload.len(), payload);
+            sock.write_all(chunk.as_bytes()).unwrap();
+            sock.flush().unwrap();
+        }
+        sock.write_all(b"0\r\n\r\n").unwrap();
+        sock.flush().unwrap();
+        let _ = sock.shutdown(Shutdown::Write);
+    });
+
+    let cli_cfg = ClientConfig {
+        source_queue_capacity: 2,
+        ..ClientConfig::default()
+    };
+    let rig = Rig::start(vec![], cli_cfg, Completions::without_lanes());
+
+    let req = RequestHead::new(Method::Post, Piece::from_static(b"/chunks"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").unwrap());
+    let (stream, source) = rig
+        .client
+        .bidi_stream_source(
+            req,
+            CallOptions::default()
+                .with_explicit_addr(addr)
+                .with_alpn(AlpnPreference::Http1Only),
+        )
+        .expect("bidi_stream_source accepted");
+    stream.complete().unwrap();
+
+    let (receiver, frame_rx) = TestDownstreamReceiver::pair();
+    source.clone().add_downstream(receiver.clone());
+
+    let mut got_head = false;
+    let mut body = Vec::new();
+    let mut got_complete = false;
+    while !got_complete {
+        source.request(1);
+        let frame = recv_patience(&frame_rx, "small-cap ClientResponseFrame");
+        let mut typed = frame
+            .downcast::<ClientResponseFrame>()
+            .expect("ClientResponseFrame");
+        match typed.take_event().expect("event present") {
+            ClientResponseEvent::Head { head, .. } => {
+                assert_eq!(head.status, 200);
+                got_head = true;
+            }
+            ClientResponseEvent::Pieces(pieces) => {
+                body.extend_from_slice(&chain_to_vec(&pieces));
+            }
+            ClientResponseEvent::Complete { .. } => {
+                got_complete = true;
+            }
+            ClientResponseEvent::Error(err) => panic!("unexpected error: {err}"),
+            ClientResponseEvent::InterimHead(_) => {}
+        }
+    }
+    assert!(got_head);
+    assert_eq!(body, expected_body);
+    assert!(source.is_complete());
+    assert_eq!(receiver.completed.load(Ordering::Acquire), 1);
+
+    server_thread.join().unwrap();
+    rig.shutdown_and_verify();
+}
+
+#[test]
+fn client_stop_then_drop_with_in_flight_call_delivers_error_and_stop_waiter() {
+    let svc = ClientTestService::default();
+    let (opened_tx, opened_rx) = mpsc::channel();
+    *svc.inner.parked_opened.lock().unwrap() = Some(opened_tx);
+
+    let srv_cfg = HttpServerConfig {
+        tcp_bind: Some(loopback_ephemeral()),
+        ..HttpServerConfig::default()
+    };
+    let rig = Rig::start(
+        vec![(srv_cfg, svc.clone())],
+        ClientConfig::default(),
+        Completions::without_lanes(),
+    );
+    let addr = rig.servers[0].tcp_addr().unwrap();
+
+    let (handler, first_rx, done_rx) = CollectHandler::with_piece_channel();
+    let req = RequestHead::new(Method::Get, Piece::from_static(b"/parked-stream"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").unwrap());
+    let _cancel = rig
+        .client
+        .server_stream(
+            req,
+            PieceChain::empty(),
+            CallOptions::default()
+                .with_explicit_addr(addr)
+                .with_alpn(AlpnPreference::Http1Only),
+            handler,
+        )
+        .unwrap();
+
+    recv_patience(&opened_rx, "parked stream opened");
+    let first = recv_patience(&first_rx, "parked stream first piece");
+    assert_eq!(first, b"held:");
+
+    // Pattern shown in README: `client.stop(done); drop(client);` while a call is in flight.
+    let (stopped_frame, stopped_rx) = SignalFrame::pair();
+    rig.client.stop(stopped_frame);
+    drop(rig.client);
+
+    let err = recv_patience(&done_rx, "in-flight call stopped error").expect_err("must stop");
+    assert!(
+        matches!(err, NetError::ClientStopped),
+        "expected NetError::ClientStopped, got {err:?}"
+    );
+    recv_patience(&stopped_rx, "client stop waiter after drop");
+
+    // Shut down server and lattice cleanly.
+    svc.inner.parked_senders.lock().unwrap().clear();
+    for server in &rig.servers {
+        let (srv_done, srv_rx) = SignalFrame::pair();
+        server.stop_now(srv_done);
+        recv_patience(&srv_rx, "server stopped");
+    }
+    assert_eq!(rig.io.pending(), 0);
+    rig.io.complete();
+    rig.completions.complete();
+    rig.lattice.close();
+}
+
+#[test]
+fn client_repeated_stop_after_completion_delivers_second_waiter_immediately() {
+    let rig = Rig::start(
+        vec![],
+        ClientConfig::default(),
+        Completions::without_lanes(),
+    );
+
+    let (done1, rx1) = SignalFrame::pair();
+    rig.client.stop(done1);
+    recv_patience(&rx1, "first stop waiter");
+    assert!(rig.client.is_stopped());
+
+    // Calling `stop` a second time AFTER the client actor and station already completed must still
+    // deliver the waiter frame immediately without hanging.
+    let (done2, rx2) = SignalFrame::pair();
+    rig.client.stop(done2);
+    recv_patience(&rx2, "second stop waiter after completion");
+
+    let (done3, rx3) = SignalFrame::pair();
+    rig.client.stop(done3);
+    recv_patience(&rx3, "third stop waiter after completion");
+
+    assert_eq!(rig.io.pending(), 0);
+    drop(rig.client);
+    rig.io.complete();
+    rig.completions.complete();
+    rig.lattice.close();
 }

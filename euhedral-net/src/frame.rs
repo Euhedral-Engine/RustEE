@@ -1341,6 +1341,9 @@ pub struct StreamSourceHandle {
     token: StreamToken,
     downstream: DownstreamSlot,
     demand: AtomicU64,
+    closed: AtomicBool,
+    queued: AtomicUsize,
+    capacity: usize,
     producer: Producer<FrameBox, Multi, PointerSlot<FrameBox>>,
     local: SourceCell<StreamSourceLocal>,
     credit: Option<Arc<StreamCredit>>,
@@ -1355,11 +1358,15 @@ impl StreamSourceHandle {
         credit: Option<Arc<StreamCredit>>,
         wake: Option<Arc<dyn ShardWake>>,
     ) -> Arc<Self> {
-        let queue = PointerMpscQueue::<FrameBox>::bounded(queue_capacity.get());
+        let cap = queue_capacity.get();
+        let queue = PointerMpscQueue::<FrameBox>::bounded(cap);
         Arc::new(Self {
             token,
             downstream: DownstreamSlot::new(),
             demand: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
+            queued: AtomicUsize::new(0),
+            capacity: cap,
             producer: queue.producer(),
             local: SourceCell::new(StreamSourceLocal {
                 consumer: queue.consumer(),
@@ -1376,16 +1383,40 @@ impl StreamSourceHandle {
         self.token
     }
 
+    /// Returns `true` when the bounded ready queue currently has no free slots.
+    #[inline]
+    pub fn is_full(&self) -> bool {
+        self.queued.load(Ordering::Acquire) >= self.capacity
+    }
+
+    /// Returns `true` once the producer has called [`finish`](Self::finish) or
+    /// [`complete`](LatticeSource::complete).
+    #[inline]
+    pub fn is_finished(&self) -> bool {
+        self.closed.load(Ordering::Acquire) || self.downstream.is_complete()
+    }
+
+    /// Marks the producer side finished so no further frames may be enqueued, while continuing to
+    /// drain all already-queued frames under downstream `request`/`pull` demand and signaling
+    /// downstream completion only after the queue empties.
+    pub fn finish(&self) {
+        self.closed.store(true, Ordering::Release);
+        fence(Ordering::SeqCst);
+        self.deliver_ready();
+    }
+
     /// Offers a ready [`FrameBox`] into the source's bounded queue without blocking, and delivers
     /// immediately if downstream already has banked demand (`SE-1`).
     ///
-    /// Returns `Err(frame)` untouched when the bounded queue is full or the source is complete.
+    /// Returns `Err(frame)` untouched when the bounded queue is full or the source is finished or
+    /// complete.
     #[inline]
     pub fn enqueue(&self, frame: FrameBox) -> Result<(), FrameBox> {
-        if self.downstream.is_complete() {
+        if self.closed.load(Ordering::Acquire) || self.downstream.is_complete() {
             return Err(frame);
         }
         self.producer.offer(frame)?;
+        self.queued.fetch_add(1, Ordering::AcqRel);
         // Dekker `SeqCst` fence pairing with `deliver_ready()`'s `release_seq_cst()` so a
         // concurrent `request(n)` and `enqueue()` can never strand a ready frame.
         fence(Ordering::SeqCst);
@@ -1407,48 +1438,63 @@ impl StreamSourceHandle {
         self.credit.as_ref()
     }
 
-    /// Drains ready frames up to banked demand into the attached downstream receiver.
-    fn deliver_ready(&self) {
+    /// Drains ready frames up to banked demand into the attached downstream receiver, and
+    /// completes downstream once the producer finished and every queued frame has been drained.
+    ///
+    /// Returns the number of frames delivered to downstream.
+    fn deliver_ready(&self) -> usize {
+        let mut total_delivered = 0usize;
         loop {
             let Some(mut local) = self.local.try_enter() else {
-                return;
+                break;
             };
-            let Some(downstream) = self.downstream.receiver() else {
-                return;
-            };
-            loop {
-                let current = self.demand.load(Ordering::Acquire);
-                if current == 0 || self.downstream.is_complete() {
-                    break;
+            if let Some(downstream) = self.downstream.receiver() {
+                loop {
+                    let current = self.demand.load(Ordering::Acquire);
+                    if current == 0 || self.downstream.is_complete() {
+                        break;
+                    }
+                    let next = local.peeked.take().or_else(|| local.consumer.poll());
+                    let Some(frame) = next else {
+                        break;
+                    };
+                    self.queued.fetch_sub(1, Ordering::AcqRel);
+                    if current != u64::MAX {
+                        let _ = self
+                            .demand
+                            .try_update(Ordering::AcqRel, Ordering::Acquire, |d| {
+                                Some(if d == u64::MAX {
+                                    u64::MAX
+                                } else {
+                                    d.saturating_sub(1)
+                                })
+                            });
+                    }
+                    downstream.push(frame);
+                    total_delivered += 1;
                 }
-                let next = local.peeked.take().or_else(|| local.consumer.poll());
-                let Some(frame) = next else {
-                    break;
-                };
-                if current != u64::MAX {
-                    let _ = self
-                        .demand
-                        .try_update(Ordering::AcqRel, Ordering::Acquire, |d| {
-                            Some(if d == u64::MAX {
-                                u64::MAX
-                            } else {
-                                d.saturating_sub(1)
-                            })
-                        });
-                }
-                downstream.push(frame);
+            }
+            let drained_empty = local.peeked.is_none() && local.consumer.is_empty();
+            if self.closed.load(Ordering::Acquire) && drained_empty {
+                self.downstream.complete();
             }
             let has_peeked = local.peeked.is_some();
-            // Release guard with SeqCst fence (Dekker pattern): if another thread offered a frame
-            // or banked demand right before release, re-enter and deliver so nothing stalls.
+            // Release guard with SeqCst fence (Dekker pattern): if another thread offered a frame,
+            // banked demand, or marked `closed` right before release, re-enter so nothing stalls.
             local.release_seq_cst();
-            if self.downstream.is_complete()
-                || self.demand.load(Ordering::SeqCst) == 0
-                || (!has_peeked && self.producer.is_empty())
-            {
+            if self.downstream.is_complete() {
+                break;
+            }
+            let has_queued = has_peeked || !self.producer.is_empty();
+            let should_finish = self.closed.load(Ordering::SeqCst) && !has_queued;
+            let should_deliver = has_queued
+                && self.demand.load(Ordering::SeqCst) > 0
+                && self.downstream.receiver().is_some();
+            if !should_finish && !should_deliver {
                 break;
             }
         }
+        total_delivered
     }
 }
 
@@ -1480,8 +1526,22 @@ impl LatticeSource for StreamSourceHandle {
                 local.peeked = Some(frame);
                 break;
             }
+            self.queued.fetch_sub(1, Ordering::AcqRel);
             consumer(frame);
             pulled += 1;
+        }
+        if self.closed.load(Ordering::Acquire)
+            && local.peeked.is_none()
+            && local.consumer.is_empty()
+        {
+            self.downstream.complete();
+        }
+        local.release_seq_cst();
+        if pulled > 0
+            && !self.downstream.is_complete()
+            && let Some(wake) = &self.wake
+        {
+            wake.wake();
         }
         pulled
     }
@@ -1495,8 +1555,9 @@ impl LatticeSource for StreamSourceHandle {
             .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                 Some(cur.saturating_add(demand))
             });
-        self.deliver_ready();
-        if self.demand.load(Ordering::Acquire) > 0
+        let delivered = self.deliver_ready();
+        if (delivered > 0 || self.demand.load(Ordering::Acquire) > 0)
+            && !self.downstream.is_complete()
             && let Some(wake) = &self.wake
         {
             wake.wake();
@@ -1504,6 +1565,7 @@ impl LatticeSource for StreamSourceHandle {
     }
 
     fn complete(&self) {
+        self.closed.store(true, Ordering::Release);
         self.downstream.complete();
     }
 
@@ -2720,14 +2782,19 @@ mod tests {
         assert_eq!(n, 1);
         assert_eq!(pulled_ids, vec![101]);
         assert_eq!(source.banked_demand(), 0, "pull must never bank demand");
+        assert_eq!(
+            wake.wakes.load(Ordering::Acquire),
+            1,
+            "pull freeing queue capacity wakes producer"
+        );
 
-        // request(3) delivers the remaining ready frame (102), banks 2 demand, and wakes shard.
+        // request(3) delivers the remaining ready frame (102), banks 2 demand, and wakes shard once.
         source.request(3);
         let pushed = rx_consumer.poll().expect("frame 102 pushed");
         assert_eq!(pushed.header().id_hash(), 102);
         assert!(rx_consumer.poll().is_none());
         assert_eq!(source.banked_demand(), 2);
-        assert_eq!(wake.wakes.load(Ordering::Acquire), 1);
+        assert_eq!(wake.wakes.load(Ordering::Acquire), 2);
 
         // Enqueue while demand (2) is already banked delivers immediately without stranding!
         source
@@ -2751,5 +2818,59 @@ mod tests {
                 .enqueue(BenchmarkFrame::new(104, None).into_box())
                 .is_err()
         );
+    }
+
+    #[test]
+    fn stream_source_handle_finish_drains_queued_frames_before_completing() {
+        let wake = Arc::new(CountingWake::default());
+        let source = StreamSourceHandle::new(
+            StreamToken::new(7, 2),
+            NonZeroUsize::new(3).unwrap(),
+            None,
+            Some(wake.clone()),
+        );
+        // Enqueue 3 frames and mark producer finished BEFORE downstream attaches or demands!
+        source
+            .enqueue(BenchmarkFrame::new(201, None).into_box())
+            .expect("slot 1");
+        source
+            .enqueue(BenchmarkFrame::new(202, None).into_box())
+            .expect("slot 2");
+        source
+            .enqueue(BenchmarkFrame::new(203, None).into_box())
+            .expect("slot 3");
+        assert!(source.is_full());
+        source.finish();
+        assert!(source.is_finished());
+        assert!(
+            !source.is_complete(),
+            "finish must not mark downstream complete while queued frames remain"
+        );
+        assert!(
+            source
+                .enqueue(BenchmarkFrame::new(204, None).into_box())
+                .is_err(),
+            "enqueue after finish must refuse untouched"
+        );
+
+        let receiver = RecordingReceiver::new(8);
+        let mut rx_consumer = receiver.pushed.consumer();
+        source.clone().add_downstream(receiver.clone());
+        assert_eq!(receiver.completed.load(Ordering::Acquire), 0);
+
+        // Demand 2 frames: delivers 201 and 202, still NOT complete because 203 remains.
+        source.request(2);
+        assert_eq!(rx_consumer.poll().unwrap().header().id_hash(), 201);
+        assert_eq!(rx_consumer.poll().unwrap().header().id_hash(), 202);
+        assert!(rx_consumer.poll().is_none());
+        assert!(!source.is_complete());
+        assert_eq!(receiver.completed.load(Ordering::Acquire), 0);
+
+        // Demand final frame: delivers 203 and triggers on_complete exactly once!
+        source.request(1);
+        assert_eq!(rx_consumer.poll().unwrap().header().id_hash(), 203);
+        assert!(rx_consumer.poll().is_none());
+        assert!(source.is_complete());
+        assert_eq!(receiver.completed.load(Ordering::Acquire), 1);
     }
 }

@@ -655,6 +655,19 @@ impl ClientResponseSource {
         })
     }
 
+    /// Creates a bounded [`ClientResponseSource`] with a shard wakeup hook invoked whenever
+    /// downstream demand or consumption frees queue space.
+    #[cfg(any(target_os = "linux", target_os = "android", windows))]
+    pub(crate) fn with_wake(
+        token: StreamToken,
+        queue_capacity: NonZeroUsize,
+        wake: Option<Arc<dyn crate::frame::ShardWake>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            inner: StreamSourceHandle::new(token, queue_capacity, None, wake),
+        })
+    }
+
     /// Returns this stream's [`StreamToken`].
     #[inline]
     pub fn token(&self) -> StreamToken {
@@ -667,16 +680,24 @@ impl ClientResponseSource {
         self.inner.banked_demand()
     }
 
+    /// Returns `true` when the bounded response queue is currently full.
+    #[cfg(any(target_os = "linux", target_os = "android", windows))]
+    #[inline]
+    pub(crate) fn is_full(&self) -> bool {
+        self.inner.is_full()
+    }
+
     /// Enqueues a ready response frame into the bounded source queue.
     #[inline]
     pub(crate) fn enqueue(&self, frame: FrameBox) -> Result<(), FrameBox> {
         self.inner.enqueue(frame)
     }
 
-    /// Marks the response source complete.
+    /// Marks the response producer finished so queued frames drain cleanly under downstream demand
+    /// before signaling `on_complete`.
     #[inline]
     pub(crate) fn finish(&self) {
-        self.inner.complete();
+        self.inner.finish();
     }
 }
 

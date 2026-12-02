@@ -30,7 +30,9 @@ use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame
 use euhedral_core::generics::{FrameSink, LatticeReceiver, LatticeSource, SourceCell};
 use euhedral_core::ingest::{IngestSink, QueueIngestSink};
 use euhedral_data_structures::collections::Slab;
-use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
+use euhedral_data_structures::queues::{
+    Consumer, MpscQueue, Multi, PointerMpscQueue, PointerSlot, Producer, Single,
+};
 use euhedral_graph::{Completions, TimerHandle};
 use euhedral_hashing::hasher_api::mix_with_zero_check;
 use euhedral_io::{
@@ -78,8 +80,8 @@ use crate::proto::h3::{H3EndpointCore, H3EndpointEvent, H3Event, H3Role, H3Trans
 use crate::station::{Drive, Post, Station};
 #[cfg(feature = "tls")]
 use crate::tls::{
-    AlpnProtocol, CLOSE_NOTIFY_ALERT, CutoverOutcome, KtlsRecordAction, TlsDriver, TlsPhase,
-    UNEXPECTED_MESSAGE_ALERT,
+    AlpnProtocol, CLOSE_NOTIFY_ALERT, CutoverOutcome, KtlsRecordAction, TlsDriver, TlsError,
+    TlsPhase, UNEXPECTED_MESSAGE_ALERT,
 };
 
 use super::pool::{
@@ -170,7 +172,26 @@ enum PoolConnRef {
 /// Type-erased call delivery sink owned by `CallState`; each implementation monomorphizes over the
 /// caller's concrete `R: ClientResponseHandler`.
 trait ResponseDelivery: Send {
-    fn deliver(&self, event: ClientResponseEvent);
+    fn deliver(&mut self, event: ClientResponseEvent);
+
+    /// Attempts to flush any buffered frames into a bounded `ClientResponseSource`.
+    /// Returns `true` when no buffered frames remain.
+    #[inline]
+    fn flush_pending(&mut self) -> bool {
+        true
+    }
+
+    /// Returns `true` when downstream backpressure should pause further RX / flow-control credit.
+    #[inline]
+    fn is_backpressured(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` when buffered frames are still awaiting queue space in `ClientResponseSource`.
+    #[inline]
+    fn has_pending(&self) -> bool {
+        false
+    }
 }
 
 struct HandlerShared<R: ClientResponseHandler> {
@@ -292,7 +313,7 @@ struct DirectHandlerDelivery<R: ClientResponseHandler> {
 
 impl<R: ClientResponseHandler> ResponseDelivery for DirectHandlerDelivery<R> {
     #[inline]
-    fn deliver(&self, event: ClientResponseEvent) {
+    fn deliver(&mut self, event: ClientResponseEvent) {
         let _ = self.shared.events_tx.offer(event);
         fence(Ordering::SeqCst);
         if self
@@ -387,10 +408,37 @@ impl<R: ClientResponseHandler> Frame for SourceEventFrame<R> {
 struct SourceHandlerDelivery<R: ClientResponseHandler> {
     shared: Arc<SourceHandlerShared<R>>,
     source: Arc<ClientResponseSource>,
+    pending: VecDeque<(FrameBox, bool)>,
+}
+
+impl<R: ClientResponseHandler> SourceHandlerDelivery<R> {
+    fn enqueue_or_buffer(&mut self, frame: FrameBox, is_terminal: bool) {
+        if self.source.is_complete() {
+            self.pending.clear();
+            return;
+        }
+        let _ = self.flush_pending();
+        if self.pending.is_empty() {
+            match self.source.enqueue(frame) {
+                Ok(()) => {
+                    if is_terminal {
+                        self.source.finish();
+                    }
+                }
+                Err(returned) => {
+                    if !self.source.is_complete() {
+                        self.pending.push_back((returned, is_terminal));
+                    }
+                }
+            }
+        } else {
+            self.pending.push_back((frame, is_terminal));
+        }
+    }
 }
 
 impl<R: ClientResponseHandler> ResponseDelivery for SourceHandlerDelivery<R> {
-    fn deliver(&self, event: ClientResponseEvent) {
+    fn deliver(&mut self, event: ClientResponseEvent) {
         let is_terminal = matches!(
             event,
             ClientResponseEvent::Complete { .. } | ClientResponseEvent::Error(_)
@@ -402,20 +450,79 @@ impl<R: ClientResponseHandler> ResponseDelivery for SourceHandlerDelivery<R> {
                 event: Some(event),
             },
         );
-        let _ = self.source.enqueue(frame);
-        if is_terminal {
-            self.source.finish();
+        self.enqueue_or_buffer(frame, is_terminal);
+    }
+
+    fn flush_pending(&mut self) -> bool {
+        if self.source.is_complete() {
+            self.pending.clear();
+            return true;
         }
+        while let Some((frame, is_terminal)) = self.pending.pop_front() {
+            match self.source.enqueue(frame) {
+                Ok(()) => {
+                    if is_terminal {
+                        self.source.finish();
+                    }
+                }
+                Err(returned) => {
+                    if !self.source.is_complete() {
+                        self.pending.push_front((returned, is_terminal));
+                    } else {
+                        self.pending.clear();
+                    }
+                    break;
+                }
+            }
+        }
+        self.pending.is_empty()
+    }
+
+    #[inline]
+    fn is_backpressured(&self) -> bool {
+        !self.source.is_complete() && (!self.pending.is_empty() || self.source.is_full())
+    }
+
+    #[inline]
+    fn has_pending(&self) -> bool {
+        !self.pending.is_empty() && !self.source.is_complete()
     }
 }
 
 struct RawSourceDelivery {
     call_hash: u64,
     source: Arc<ClientResponseSource>,
+    pending: VecDeque<(FrameBox, bool)>,
+}
+
+impl RawSourceDelivery {
+    fn enqueue_or_buffer(&mut self, frame: FrameBox, is_terminal: bool) {
+        if self.source.is_complete() {
+            self.pending.clear();
+            return;
+        }
+        let _ = self.flush_pending();
+        if self.pending.is_empty() {
+            match self.source.enqueue(frame) {
+                Ok(()) => {
+                    if is_terminal {
+                        self.source.finish();
+                    }
+                }
+                Err(returned) => {
+                    if !self.source.is_complete() {
+                        self.pending.push_back((returned, is_terminal));
+                    }
+                }
+            }
+        } else {
+            self.pending.push_back((frame, is_terminal));
+        }
+    }
 }
 
 impl ResponseDelivery for RawSourceDelivery {
-    fn deliver(&self, event: ClientResponseEvent) {
+    fn deliver(&mut self, event: ClientResponseEvent) {
         let is_terminal = matches!(
             event,
             ClientResponseEvent::Complete { .. } | ClientResponseEvent::Error(_)
@@ -424,10 +531,42 @@ impl ResponseDelivery for RawSourceDelivery {
             FrameHeader::new(self.call_hash),
             ClientResponseFrame::new(event),
         );
-        let _ = self.source.enqueue(frame);
-        if is_terminal {
-            self.source.finish();
+        self.enqueue_or_buffer(frame, is_terminal);
+    }
+
+    fn flush_pending(&mut self) -> bool {
+        if self.source.is_complete() {
+            self.pending.clear();
+            return true;
         }
+        while let Some((frame, is_terminal)) = self.pending.pop_front() {
+            match self.source.enqueue(frame) {
+                Ok(()) => {
+                    if is_terminal {
+                        self.source.finish();
+                    }
+                }
+                Err(returned) => {
+                    if !self.source.is_complete() {
+                        self.pending.push_front((returned, is_terminal));
+                    } else {
+                        self.pending.clear();
+                    }
+                    break;
+                }
+            }
+        }
+        self.pending.is_empty()
+    }
+
+    #[inline]
+    fn is_backpressured(&self) -> bool {
+        !self.source.is_complete() && (!self.pending.is_empty() || self.source.is_full())
+    }
+
+    #[inline]
+    fn has_pending(&self) -> bool {
+        !self.pending.is_empty() && !self.source.is_complete()
     }
 }
 
@@ -1109,7 +1248,7 @@ enum ClientEvent {
     },
     #[cfg(feature = "http3")]
     QuicTimeoutFired(UdpFamily),
-    Stop(FrameBox),
+    Stop,
     OwnedDnsStopped,
 }
 
@@ -1279,6 +1418,8 @@ struct CallState {
     body_replayable: bool,
     bytes_committed_to_wire: bool,
     head_delivered: bool,
+    #[cfg(any(feature = "http2", feature = "http3"))]
+    deferred_recv_credit_bytes: usize,
     phase: CallPhase,
 }
 
@@ -1300,7 +1441,6 @@ struct ClientState<P: RetryPolicy> {
     counters: Arc<ClientCounters>,
     io: Weak<AsyncIo>,
     timers: Option<Arc<Completions>>,
-    notify_sink: Arc<QueueIngestSink>,
     dns: Option<Arc<dyn DnsResolver>>,
     owned_dns: Option<AsyncDnsResolver>,
     owned_dns_stopping: bool,
@@ -1312,16 +1452,21 @@ struct ClientState<P: RetryPolicy> {
     #[cfg(feature = "http3")]
     h3_v6: Option<H3ClientEndpoint>,
     calls: BTreeMap<u64, CallState>,
+    draining_deliveries: BTreeMap<u64, Box<dyn ResponseDelivery>>,
     in_flight_ops: usize,
     stopping: bool,
     completed: bool,
-    stop_waiters: Vec<FrameBox>,
     #[cfg(feature = "http2")]
     h2_events_scratch: Vec<H2Event>,
 }
 
 struct ClientActor<P: RetryPolicy> {
     stopped: AtomicBool,
+    stop_completed: AtomicBool,
+    handles_dropped: AtomicBool,
+    notify_sink: Arc<QueueIngestSink>,
+    stop_waiters_prod: Producer<FrameBox, Multi, PointerSlot<FrameBox>>,
+    stop_waiters_cons: SourceCell<Consumer<FrameBox, Single, PointerSlot<FrameBox>>>,
     next_call_id: AtomicU64,
     frame_seed: AtomicU64,
     counters: Arc<ClientCounters>,
@@ -1330,6 +1475,44 @@ struct ClientActor<P: RetryPolicy> {
     source_queue_capacity: NonZeroUsize,
     state: SourceCell<ClientState<P>>,
     station: Station<Self>,
+}
+
+impl<P: RetryPolicy> ClientActor<P> {
+    fn drain_stop_waiters(&self) {
+        loop {
+            let Some(mut cons) = self.stop_waiters_cons.try_enter() else {
+                return;
+            };
+            while let Some(waiter) = cons.poll() {
+                let _ = self.notify_sink.offer(waiter);
+            }
+            cons.release_seq_cst();
+            if self.stop_waiters_prod.is_empty() {
+                break;
+            }
+        }
+    }
+
+    #[inline]
+    fn maybe_close_notify_sink(&self) {
+        if self.stop_completed.load(Ordering::SeqCst) && self.handles_dropped.load(Ordering::SeqCst)
+        {
+            self.notify_sink.complete_gracefully();
+        }
+    }
+
+    #[inline]
+    fn deliver_terminal(
+        state: &mut ClientState<P>,
+        call_id: u64,
+        mut delivery: Box<dyn ResponseDelivery>,
+        event: ClientResponseEvent,
+    ) {
+        delivery.deliver(event);
+        if delivery.has_pending() {
+            state.draining_deliveries.insert(call_id, delivery);
+        }
+    }
 }
 
 impl<P: RetryPolicy> Drive for ClientActor<P> {
@@ -1397,7 +1580,7 @@ impl<P: RetryPolicy> Drive for ClientActor<P> {
             ClientEvent::QuicTimeoutFired(family) => {
                 self.on_quic_timeout(&mut state, family);
             }
-            ClientEvent::Stop(stopped) => self.on_stop(&mut state, stopped),
+            ClientEvent::Stop => self.on_stop(&mut state),
             ClientEvent::OwnedDnsStopped => {
                 state.owned_dns_stopping = false;
                 state.owned_dns = None;
@@ -1519,6 +1702,8 @@ impl<P: RetryPolicy> ClientActor<P> {
                 body_replayable,
                 bytes_committed_to_wire: false,
                 head_delivered: false,
+                #[cfg(any(feature = "http2", feature = "http3"))]
+                deferred_recv_credit_bytes: 0,
                 phase: CallPhase::Init,
             },
         );
@@ -1527,6 +1712,13 @@ impl<P: RetryPolicy> ClientActor<P> {
     }
 
     fn on_call_wake(self: &Arc<Self>, state: &mut ClientState<P>, call_id: u64) {
+        if let Some(mut draining) = state.draining_deliveries.remove(&call_id) {
+            let _ = draining.flush_pending();
+            if draining.has_pending() {
+                state.draining_deliveries.insert(call_id, draining);
+            }
+            return;
+        }
         let Some(canceled) = state
             .calls
             .get(&call_id)
@@ -1537,6 +1729,74 @@ impl<P: RetryPolicy> ClientActor<P> {
         if canceled {
             self.cancel_active_call(state, call_id, NetError::Canceled);
             return;
+        }
+        // Flush any buffered `ClientResponseSource` frames and resume RX / flow-control credit
+        // once downstream frees space in the bounded source queue.
+        let mut resume_h1_slot: Option<usize> = None;
+        #[cfg(feature = "http2")]
+        let mut resume_h2: Option<(usize, u32, usize)> = None;
+        #[cfg(feature = "http3")]
+        let mut resume_h3: Option<(UdpFamily, ConnectionHandle, u64, usize)> = None;
+        if let Some(call) = state.calls.get_mut(&call_id) {
+            let _ = call.delivery.flush_pending();
+            if !call.delivery.is_backpressured() {
+                match &call.phase {
+                    CallPhase::ActiveH1 { conn_slot, .. } => {
+                        resume_h1_slot = Some(*conn_slot);
+                    }
+                    #[cfg(feature = "http2")]
+                    CallPhase::ActiveH2 {
+                        conn_slot,
+                        stream_id,
+                        ..
+                    } if call.deferred_recv_credit_bytes > 0 => {
+                        let credit = take(&mut call.deferred_recv_credit_bytes);
+                        resume_h2 = Some((*conn_slot, *stream_id, credit));
+                    }
+                    #[cfg(feature = "http3")]
+                    CallPhase::ActiveH3 {
+                        family,
+                        handle,
+                        stream_id,
+                        ..
+                    } if call.deferred_recv_credit_bytes > 0 => {
+                        let credit = take(&mut call.deferred_recv_credit_bytes);
+                        resume_h3 = Some((*family, *handle, *stream_id, credit));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(conn_slot) = resume_h1_slot {
+            self.drive_tcp_io(state, conn_slot);
+        }
+        #[cfg(feature = "http2")]
+        if let Some((conn_slot, stream_id, credit)) = resume_h2 {
+            if let Some(conn) = state.tcp_conns.get_mut(conn_slot)
+                && let TcpProto::Http2(h2) = &mut conn.proto
+            {
+                h2.credit_stream_recv(stream_id, credit.min(u32::MAX as usize) as u32);
+            }
+            self.flush_h2_to_tx_plain(state, conn_slot);
+            self.drive_tcp_io(state, conn_slot);
+        }
+        #[cfg(feature = "http3")]
+        if let Some((family, handle, stream_id, credit)) = resume_h3 {
+            let now = self.now(state);
+            let mut extra_ev = Vec::new();
+            let mut extra_tx = Vec::new();
+            if let Some(ep) = h3_endpoint_mut(state, family) {
+                ep.core.credit_stream_recv(
+                    handle,
+                    now,
+                    stream_id,
+                    credit,
+                    &mut extra_ev,
+                    &mut extra_tx,
+                );
+            }
+            self.flush_h3_transmits(state, family, &mut extra_tx);
+            self.process_h3_events(state, family, &mut extra_ev);
         }
         self.drain_call_outbound(state, call_id);
     }
@@ -2015,6 +2275,7 @@ impl<P: RetryPolicy> ClientActor<P> {
         let Some(io) = state.io.upgrade() else {
             state.pool.abort_connect(permit);
             self.finish_call_error(state, call_id, NetError::ClientStopped);
+            self.wake_next_waiter(state, &pool_key);
             return;
         };
 
@@ -2030,6 +2291,7 @@ impl<P: RetryPolicy> ClientActor<P> {
                     TransportFailure::Connect,
                     NetError::Connect(err),
                 );
+                self.wake_next_waiter(state, &pool_key);
                 return;
             }
         };
@@ -2047,6 +2309,7 @@ impl<P: RetryPolicy> ClientActor<P> {
                 call_id,
                 NetError::DeadlineExceeded(CallStage::Connect),
             );
+            self.wake_next_waiter(state, &pool_key);
             return;
         }
 
@@ -2054,7 +2317,7 @@ impl<P: RetryPolicy> ClientActor<P> {
         let raw = raw_sock(&sock);
         let conn_slot = state.tcp_conns.insert(TcpConn {
             conn_gen,
-            pool_key,
+            pool_key: pool_key.clone(),
             transport: TcpTransport::Plain(Some(sock)),
             proto: TcpProto::Pending,
             connecting: Some(PendingConnectInfo {
@@ -2109,6 +2372,7 @@ impl<P: RetryPolicy> ClientActor<P> {
                     TransportFailure::Connect,
                     NetError::Connect(refused.error),
                 );
+                self.wake_next_waiter(state, &pool_key);
             }
         }
     }
@@ -2850,11 +3114,13 @@ impl<P: RetryPolicy> ClientActor<P> {
     }
 
     fn prepare_tcp_tx(
-        &self,
+        self: &Arc<Self>,
         state: &mut ClientState<P>,
         conn_slot: usize,
         #[cfg_attr(not(feature = "tls"), allow(unused_variables))] io: &AsyncIo,
     ) {
+        #[cfg(feature = "tls")]
+        let mut ktls_cutover_err: Option<TlsError> = None;
         let Some(conn) = state.tcp_conns.get_mut(conn_slot) else {
             return;
         };
@@ -2901,10 +3167,9 @@ impl<P: RetryPolicy> ClientActor<P> {
                             Ok(CutoverOutcome::NotReady(returned_sock)) => {
                                 *sock = Some(returned_sock);
                             }
-                            Err((_, returned_sock)) => {
+                            Err((err, returned_sock)) => {
                                 *sock = Some(returned_sock);
-                                conn.abort_now = true;
-                                conn.closing = true;
+                                ktls_cutover_err = Some(err);
                             }
                         }
                     }
@@ -2934,6 +3199,16 @@ impl<P: RetryPolicy> ClientActor<P> {
                 }
                 TlsPhase::CuttingOver => {}
             },
+        }
+        #[cfg(feature = "tls")]
+        if let Some(err) = ktls_cutover_err {
+            self.abort_tcp_conn_calls(
+                state,
+                conn_slot,
+                CallStage::TlsHandshake,
+                TransportFailure::Tls,
+                NetError::Tls(err),
+            );
         }
     }
 
@@ -2996,8 +3271,24 @@ impl<P: RetryPolicy> ClientActor<P> {
                 _ => {
                     let mut frame = frame;
                     frame.disarm();
-                    conn.abort_now = true;
-                    conn.closing = true;
+                    let stage = if conn.connecting.is_some() {
+                        CallStage::TlsHandshake
+                    } else {
+                        CallStage::SendHead
+                    };
+                    self.abort_tcp_conn_calls(
+                        state,
+                        conn_slot,
+                        stage,
+                        TransportFailure::Io,
+                        NetError::Io {
+                            stage,
+                            error: io::Error::new(
+                                io::ErrorKind::NotConnected,
+                                "TCP socket unavailable for transmit",
+                            ),
+                        },
+                    );
                     return;
                 }
             };
@@ -3028,8 +3319,25 @@ impl<P: RetryPolicy> ClientActor<P> {
                 }
                 Err(mut refused) => {
                     refused.then.disarm();
-                    state.tcp_conns[conn_slot].abort_now = true;
-                    state.tcp_conns[conn_slot].closing = true;
+                    let stage = if state
+                        .tcp_conns
+                        .get(conn_slot)
+                        .is_some_and(|c| c.connecting.is_some())
+                    {
+                        CallStage::TlsHandshake
+                    } else {
+                        CallStage::SendHead
+                    };
+                    self.abort_tcp_conn_calls(
+                        state,
+                        conn_slot,
+                        stage,
+                        TransportFailure::Io,
+                        NetError::Io {
+                            stage,
+                            error: refused.error,
+                        },
+                    );
                 }
             }
         } else {
@@ -3067,8 +3375,16 @@ impl<P: RetryPolicy> ClientActor<P> {
                     }
                     Err(mut refused) => {
                         refused.then.disarm();
-                        conn.abort_now = true;
-                        conn.closing = true;
+                        self.abort_tcp_conn_calls(
+                            state,
+                            conn_slot,
+                            CallStage::SendHead,
+                            TransportFailure::Tls,
+                            NetError::Io {
+                                stage: CallStage::SendHead,
+                                error: refused.error,
+                            },
+                        );
                     }
                 }
             }
@@ -3084,6 +3400,17 @@ impl<P: RetryPolicy> ClientActor<P> {
         let read_chunk = state.config.read_chunk;
         let read_timeout = state.config.read_timeout;
         let tls_timeout = state.config.tls_handshake_timeout;
+        // Demand-driven RX backpressure: pause arming H1 `recv` while the active call's
+        // `ClientResponseSource` is full, resuming automatically on `CallWake`.
+        let h1_backpressured = state
+            .tcp_conns
+            .get(conn_slot)
+            .and_then(|c| c.h1_call_id)
+            .and_then(|cid| state.calls.get(&cid))
+            .is_some_and(|call| call.delivery.is_backpressured());
+        if h1_backpressured {
+            return;
+        }
         let Some(conn) = state.tcp_conns.get_mut(conn_slot) else {
             return;
         };
@@ -3091,7 +3418,8 @@ impl<P: RetryPolicy> ClientActor<P> {
             return;
         }
         let conn_gen = conn.conn_gen;
-        let has_active_work = conn.connecting.is_some() || conn.h1_call_id.is_some() || {
+        let is_connecting = conn.connecting.is_some();
+        let has_active_work = is_connecting || conn.h1_call_id.is_some() || {
             #[cfg(feature = "http2")]
             {
                 !conn.h2_streams.is_empty()
@@ -3101,14 +3429,23 @@ impl<P: RetryPolicy> ClientActor<P> {
                 false
             }
         };
+        let rx_stage = if is_connecting {
+            CallStage::TlsHandshake
+        } else {
+            CallStage::ReceiveHead
+        };
         // Idle watch `recv` uses no read timeout so pool idle timeout governs idle eviction.
-        let limit = if conn.connecting.is_some() {
+        let limit = if is_connecting {
             tls_timeout
         } else if has_active_work {
             read_timeout
         } else {
             None
         };
+
+        let mut rx_io_err: Option<io::Error> = None;
+        #[cfg(feature = "tls")]
+        let mut rx_tls_err: Option<TlsError> = None;
 
         match &conn.transport {
             TcpTransport::Plain(Some(sock)) => {
@@ -3124,8 +3461,7 @@ impl<P: RetryPolicy> ClientActor<P> {
                     }
                     Err(mut refused) => {
                         refused.then.disarm();
-                        conn.abort_now = true;
-                        conn.closing = true;
+                        rx_io_err = Some(refused.error);
                     }
                 }
             }
@@ -3141,29 +3477,29 @@ impl<P: RetryPolicy> ClientActor<P> {
                     match driver.missing_record_bytes() {
                         Ok(Some(missing)) if missing > 0 => missing,
                         Ok(_) => return,
-                        Err(_) => {
-                            conn.abort_now = true;
-                            conn.closing = true;
-                            return;
+                        Err(err) => {
+                            rx_tls_err = Some(err);
+                            0
                         }
                     }
                 } else {
                     read_chunk
                 };
-                let buf = IoBuf {
-                    bytes: vec![0u8; cap],
-                    filled: 0,
-                };
-                let frame = ClientRecvIoFrame::new(self, conn_slot, conn_gen);
-                match io.recv_frame_with(raw_sock(sock), buf, OpOptions { limit }, frame) {
-                    Ok(op_id) => {
-                        conn.in_flight_rx = Some(op_id);
-                        state.in_flight_ops += 1;
-                    }
-                    Err(mut refused) => {
-                        refused.then.disarm();
-                        conn.abort_now = true;
-                        conn.closing = true;
+                if cap > 0 {
+                    let buf = IoBuf {
+                        bytes: vec![0u8; cap],
+                        filled: 0,
+                    };
+                    let frame = ClientRecvIoFrame::new(self, conn_slot, conn_gen);
+                    match io.recv_frame_with(raw_sock(sock), buf, OpOptions { limit }, frame) {
+                        Ok(op_id) => {
+                            conn.in_flight_rx = Some(op_id);
+                            state.in_flight_ops += 1;
+                        }
+                        Err(mut refused) => {
+                            refused.then.disarm();
+                            rx_io_err = Some(refused.error);
+                        }
                     }
                 }
             }
@@ -3189,12 +3525,35 @@ impl<P: RetryPolicy> ClientActor<P> {
                     }
                     Err(mut refused) => {
                         refused.then.disarm();
-                        conn.abort_now = true;
-                        conn.closing = true;
+                        rx_io_err = Some(refused.error);
                     }
                 }
             }
             _ => {}
+        }
+
+        #[cfg(feature = "tls")]
+        if let Some(err) = rx_tls_err {
+            self.abort_tcp_conn_calls(
+                state,
+                conn_slot,
+                rx_stage,
+                TransportFailure::Tls,
+                NetError::Tls(err),
+            );
+            return;
+        }
+        if let Some(error) = rx_io_err {
+            self.abort_tcp_conn_calls(
+                state,
+                conn_slot,
+                rx_stage,
+                TransportFailure::Io,
+                NetError::Io {
+                    stage: rx_stage,
+                    error,
+                },
+            );
         }
     }
 
@@ -3591,10 +3950,16 @@ impl<P: RetryPolicy> ClientActor<P> {
                             conn.idle_stale = true;
                             return;
                         }
-                        #[cfg(feature = "http2")]
-                        if let Some(mux_id) = conn.mux_id {
-                            let _ = state.pool.retire_mux(mux_id);
-                        }
+                        self.abort_tcp_conn_calls(
+                            state,
+                            conn_slot,
+                            CallStage::ReceiveBody,
+                            TransportFailure::Tls,
+                            NetError::Tls(TlsError::InvalidState(
+                                "kTLS peer initiated TLS 1.3 KeyUpdate",
+                            )),
+                        );
+                        return;
                     }
                     Ok(KtlsRecordAction::SendUnexpectedMessageAndClose(_)) => {
                         if let TcpTransport::Tls {
@@ -4004,7 +4369,7 @@ impl<P: RetryPolicy> ClientActor<P> {
         }
 
         if !piece.is_empty()
-            && let Some(call) = state.calls.get(&call_id)
+            && let Some(call) = state.calls.get_mut(&call_id)
         {
             call.delivery
                 .deliver(ClientResponseEvent::Pieces(PieceChain::single(piece)));
@@ -4055,8 +4420,12 @@ impl<P: RetryPolicy> ClientActor<P> {
             let _ = state.pool.close_dirty_h1(dirty);
             self.close_tcp_conn(state, conn_slot);
             state.counters.inc_calls_failed();
-            call.delivery
-                .deliver(ClientResponseEvent::Error(NetError::BodyAccounting(err)));
+            Self::deliver_terminal(
+                state,
+                call_id,
+                call.delivery,
+                ClientResponseEvent::Error(NetError::BodyAccounting(err)),
+            );
             return;
         }
 
@@ -4067,8 +4436,12 @@ impl<P: RetryPolicy> ClientActor<P> {
                 let _ = state.pool.close_dirty_h1(dirty);
                 self.close_tcp_conn(state, conn_slot);
                 state.counters.inc_calls_failed();
-                call.delivery
-                    .deliver(ClientResponseEvent::Error(NetError::BodyAccounting(err)));
+                Self::deliver_terminal(
+                    state,
+                    call_id,
+                    call.delivery,
+                    ClientResponseEvent::Error(NetError::BodyAccounting(err)),
+                );
                 return;
             }
         };
@@ -4120,8 +4493,12 @@ impl<P: RetryPolicy> ClientActor<P> {
         }
 
         state.counters.inc_calls_completed();
-        call.delivery
-            .deliver(ClientResponseEvent::Complete { trailers });
+        Self::deliver_terminal(
+            state,
+            call_id,
+            call.delivery,
+            ClientResponseEvent::Complete { trailers },
+        );
 
         if let Some(key) = pool_key {
             self.wake_next_waiter(state, &key);
@@ -4390,11 +4767,24 @@ impl<P: RetryPolicy> ClientActor<P> {
             | H2Event::PingAck { .. }
             | H2Event::RequestHeaders { .. } => {}
             H2Event::RemoteSettingsUpdated => {
-                // Keep pool peer max streams synchronized if updated.
-                let mux_id = state.tcp_conns.get(conn_slot).and_then(|c| c.mux_id);
-                if let Some(id) = mux_id {
-                    let cap = state.config.pool.max_h2_streams_per_conn;
-                    state.pool.update_mux_peer_max_streams(id, cap);
+                // Keep pool peer max streams synchronized with the peer's advertised
+                // `SETTINGS_MAX_CONCURRENT_STREAMS` (clamped by local config cap) and wake waiters
+                // if capacity grew.
+                let info = state.tcp_conns.get(conn_slot).and_then(|c| {
+                    let mux_id = c.mux_id?;
+                    let peer_max = match &c.proto {
+                        TcpProto::Http2(h2) => h2.peer_max_concurrent_streams(),
+                        _ => return None,
+                    };
+                    Some((mux_id, c.pool_key.clone(), peer_max))
+                });
+                if let Some((id, pool_key, peer_max)) = info {
+                    let local_cap = state.config.pool.max_h2_streams_per_conn;
+                    let effective = peer_max.min(local_cap);
+                    state.pool.update_mux_peer_max_streams(id, effective);
+                    if effective > 0 {
+                        self.wake_next_waiter(state, &pool_key);
+                    }
                 }
             }
             H2Event::InterimResponse { stream_id, head } => {
@@ -4569,18 +4959,18 @@ impl<P: RetryPolicy> ClientActor<P> {
                 data,
                 end_stream,
             } => {
-                // Immediately credit stream receive window for delivered bytes.
-                if !data.is_empty()
-                    && let Some(conn) = state.tcp_conns.get_mut(conn_slot)
-                    && let TcpProto::Http2(h2) = &mut conn.proto
-                {
-                    h2.credit_stream_recv(stream_id, data.len() as u32);
-                }
+                let data_len = data.len();
                 let Some(call_id) = state
                     .tcp_conns
                     .get(conn_slot)
                     .and_then(|c| c.h2_streams.get(&stream_id).copied())
                 else {
+                    if data_len > 0
+                        && let Some(conn) = state.tcp_conns.get_mut(conn_slot)
+                        && let TcpProto::Http2(h2) = &mut conn.proto
+                    {
+                        h2.credit_stream_recv(stream_id, data_len as u32);
+                    }
                     return;
                 };
                 let rec = {
@@ -4590,7 +4980,7 @@ impl<P: RetryPolicy> ClientActor<P> {
                     let CallPhase::ActiveH2 { accounting, .. } = &mut call.phase else {
                         return;
                     };
-                    accounting.record_bytes(data.len() as u64)
+                    accounting.record_bytes(data_len as u64)
                 };
                 if let Err(err) = rec {
                     self.reset_and_fail_h2_stream(
@@ -4603,11 +4993,27 @@ impl<P: RetryPolicy> ClientActor<P> {
                     );
                     return;
                 }
-                if !data.is_empty()
-                    && let Some(call) = state.calls.get(&call_id)
+                let defer_credit = if data_len > 0
+                    && let Some(call) = state.calls.get_mut(&call_id)
                 {
                     call.delivery
                         .deliver(ClientResponseEvent::Pieces(PieceChain::single(data)));
+                    if call.delivery.is_backpressured() {
+                        call.deferred_recv_credit_bytes =
+                            call.deferred_recv_credit_bytes.saturating_add(data_len);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if data_len > 0
+                    && !defer_credit
+                    && let Some(conn) = state.tcp_conns.get_mut(conn_slot)
+                    && let TcpProto::Http2(h2) = &mut conn.proto
+                {
+                    h2.credit_stream_recv(stream_id, data_len as u32);
                 }
                 if end_stream {
                     self.finish_h2_stream_complete(state, conn_slot, stream_id, call_id, None);
@@ -4738,12 +5144,20 @@ impl<P: RetryPolicy> ClientActor<P> {
 
         if let Err(err) = accounting.finish_eof() {
             state.counters.inc_calls_failed();
-            call.delivery
-                .deliver(ClientResponseEvent::Error(NetError::BodyAccounting(err)));
+            Self::deliver_terminal(
+                state,
+                call_id,
+                call.delivery,
+                ClientResponseEvent::Error(NetError::BodyAccounting(err)),
+            );
         } else {
             state.counters.inc_calls_completed();
-            call.delivery
-                .deliver(ClientResponseEvent::Complete { trailers });
+            Self::deliver_terminal(
+                state,
+                call_id,
+                call.delivery,
+                ClientResponseEvent::Complete { trailers },
+            );
         }
         if let Some(key) = pool_key {
             self.wake_next_waiter(state, &key);
@@ -4909,6 +5323,7 @@ impl<P: RetryPolicy> ClientActor<P> {
                 TransportFailure::Connect,
                 NetError::Connect(err),
             );
+            self.wake_next_waiter(state, &pool_key);
             return;
         }
         let Some(quic_tls) = state.config.quic_tls.clone() else {
@@ -4918,6 +5333,7 @@ impl<P: RetryPolicy> ClientActor<P> {
                 call_id,
                 NetError::TlsUnavailable("HTTP/3 requires ClientConfig::quic_tls"),
             );
+            self.wake_next_waiter(state, &pool_key);
             return;
         };
 
@@ -4934,6 +5350,15 @@ impl<P: RetryPolicy> ClientActor<P> {
         let connect_res = {
             let Some(ep) = h3_endpoint_mut(state, family) else {
                 state.pool.abort_connect(permit);
+                self.finish_call_error(
+                    state,
+                    call_id,
+                    NetError::Connect(io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "HTTP/3 UDP endpoint unavailable",
+                    )),
+                );
+                self.wake_next_waiter(state, &pool_key);
                 return;
             };
             ep.core.connect(
@@ -4958,6 +5383,7 @@ impl<P: RetryPolicy> ClientActor<P> {
                     TransportFailure::Connect,
                     NetError::Connect(io::Error::new(io::ErrorKind::InvalidInput, err.to_string())),
                 );
+                self.wake_next_waiter(state, &pool_key);
                 return;
             }
         };
@@ -5673,26 +6099,27 @@ impl<P: RetryPolicy> ClientActor<P> {
                 }
             }
             H3Event::Data { stream_id, data } => {
-                if !data.is_empty() {
-                    let now = self.now(state);
-                    let mut extra_ev = Vec::new();
-                    let mut extra_tx = Vec::new();
-                    if let Some(ep) = h3_endpoint_mut(state, family) {
-                        ep.core.credit_stream_recv(
-                            handle,
-                            now,
-                            stream_id,
-                            data.len(),
-                            &mut extra_ev,
-                            &mut extra_tx,
-                        );
-                    }
-                    self.flush_h3_transmits(state, family, &mut extra_tx);
-                    self.process_h3_events(state, family, &mut extra_ev);
-                }
+                let data_len = data.len();
                 let Some(call_id) = h3_endpoint_mut(state, family)
                     .and_then(|ep| ep.streams.get(&(handle.0, stream_id)).copied())
                 else {
+                    if data_len > 0 {
+                        let now = self.now(state);
+                        let mut extra_ev = Vec::new();
+                        let mut extra_tx = Vec::new();
+                        if let Some(ep) = h3_endpoint_mut(state, family) {
+                            ep.core.credit_stream_recv(
+                                handle,
+                                now,
+                                stream_id,
+                                data_len,
+                                &mut extra_ev,
+                                &mut extra_tx,
+                            );
+                        }
+                        self.flush_h3_transmits(state, family, &mut extra_tx);
+                        self.process_h3_events(state, family, &mut extra_ev);
+                    }
                     return;
                 };
                 let rec = {
@@ -5702,7 +6129,7 @@ impl<P: RetryPolicy> ClientActor<P> {
                     let CallPhase::ActiveH3 { accounting, .. } = &mut call.phase else {
                         return;
                     };
-                    accounting.record_bytes(data.len() as u64)
+                    accounting.record_bytes(data_len as u64)
                 };
                 if let Err(err) = rec {
                     self.reset_and_fail_h3_stream(
@@ -5716,11 +6143,37 @@ impl<P: RetryPolicy> ClientActor<P> {
                     );
                     return;
                 }
-                if !data.is_empty()
-                    && let Some(call) = state.calls.get(&call_id)
+                let defer_credit = if data_len > 0
+                    && let Some(call) = state.calls.get_mut(&call_id)
                 {
                     call.delivery
                         .deliver(ClientResponseEvent::Pieces(PieceChain::single(data)));
+                    if call.delivery.is_backpressured() {
+                        call.deferred_recv_credit_bytes =
+                            call.deferred_recv_credit_bytes.saturating_add(data_len);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if data_len > 0 && !defer_credit {
+                    let now = self.now(state);
+                    let mut extra_ev = Vec::new();
+                    let mut extra_tx = Vec::new();
+                    if let Some(ep) = h3_endpoint_mut(state, family) {
+                        ep.core.credit_stream_recv(
+                            handle,
+                            now,
+                            stream_id,
+                            data_len,
+                            &mut extra_ev,
+                            &mut extra_tx,
+                        );
+                    }
+                    self.flush_h3_transmits(state, family, &mut extra_tx);
+                    self.process_h3_events(state, family, &mut extra_ev);
                 }
             }
             H3Event::Trailers {
@@ -5764,13 +6217,22 @@ impl<P: RetryPolicy> ClientActor<P> {
                 }
                 if let Err(err) = accounting.finish_eof() {
                     state.counters.inc_calls_failed();
-                    call.delivery
-                        .deliver(ClientResponseEvent::Error(NetError::BodyAccounting(err)));
+                    Self::deliver_terminal(
+                        state,
+                        call_id,
+                        call.delivery,
+                        ClientResponseEvent::Error(NetError::BodyAccounting(err)),
+                    );
                 } else {
                     state.counters.inc_calls_completed();
-                    call.delivery.deliver(ClientResponseEvent::Complete {
-                        trailers: pending_trailers,
-                    });
+                    Self::deliver_terminal(
+                        state,
+                        call_id,
+                        call.delivery,
+                        ClientResponseEvent::Complete {
+                            trailers: pending_trailers,
+                        },
+                    );
                 }
                 if let Some(key) = pool_key {
                     self.wake_next_waiter(state, &key);
@@ -5966,7 +6428,9 @@ impl<P: RetryPolicy> ClientActor<P> {
             (pending, mux_id, pool_key, cids)
         };
 
+        let mut pending_wake_key: Option<PoolKey> = None;
         if let Some(mut p) = pending {
+            pending_wake_key = Some(p.pool_key);
             if let Some(permit) = p.permit.take() {
                 state.pool.abort_connect(permit);
             }
@@ -6004,7 +6468,7 @@ impl<P: RetryPolicy> ClientActor<P> {
                 );
             }
         }
-        if let Some(key) = pool_key {
+        if let Some(key) = pool_key.or(pending_wake_key) {
             self.wake_next_waiter(state, &key);
         }
     }
@@ -6082,11 +6546,23 @@ impl<P: RetryPolicy> ClientActor<P> {
             call.request = next_request;
             if !keep_body {
                 call.body = PieceChain::empty();
+                call.body_replayable = true;
+                call.outbound_rx = None;
+                call.byte_budget = None;
+                call.method = match call.method {
+                    CommunicationMethod::ClientStream => CommunicationMethod::SingleResponse,
+                    CommunicationMethod::Bidi => CommunicationMethod::ServerStream,
+                    other => other,
+                };
             }
             call.redirect_hops += 1;
             call.attempt = 1;
             call.interim_seen = 0;
             call.bytes_committed_to_wire = false;
+            #[cfg(any(feature = "http2", feature = "http3"))]
+            {
+                call.deferred_recv_credit_bytes = 0;
+            }
             call.phase = CallPhase::Init;
         }
         self.begin_call_attempt(state, call_id);
@@ -6387,7 +6863,12 @@ impl<P: RetryPolicy> ClientActor<P> {
         } else {
             state.counters.inc_calls_failed();
         }
-        call.delivery.deliver(ClientResponseEvent::Error(err));
+        Self::deliver_terminal(
+            state,
+            call_id,
+            call.delivery,
+            ClientResponseEvent::Error(err),
+        );
 
         if let Some(key) = wake_key {
             self.wake_next_waiter(state, &key);
@@ -6404,7 +6885,12 @@ impl<P: RetryPolicy> ClientActor<P> {
         } else {
             state.counters.inc_calls_failed();
         }
-        call.delivery.deliver(ClientResponseEvent::Error(err));
+        Self::deliver_terminal(
+            state,
+            call_id,
+            call.delivery,
+            ClientResponseEvent::Error(err),
+        );
     }
 
     fn cleanup_failed_connecting_tcp(
@@ -6500,14 +6986,21 @@ impl<P: RetryPolicy> ClientActor<P> {
             self.handle_transport_failure(state, cid, stage, false, failure, net_err);
         } else {
             #[cfg(feature = "http2")]
-            for (idx, cid) in h2_cids.into_iter().enumerate() {
-                let err_for_call = if idx == 0 {
-                    // Use a fresh NetError for sibling streams since NetError isn't Clone.
-                    NetError::PeerClosed(stage)
-                } else {
-                    NetError::PeerClosed(stage)
-                };
-                self.handle_transport_failure(state, cid, stage, false, failure, err_for_call);
+            {
+                let mut primary_err = Some(net_err);
+                let mut sibling_iter = h2_cids.into_iter().peekable();
+                while let Some(cid) = sibling_iter.next() {
+                    let err_for_call = if sibling_iter.peek().is_none() {
+                        primary_err
+                            .take()
+                            .unwrap_or_else(|| NetError::PeerClosed(stage))
+                    } else if let Some(ref e) = primary_err {
+                        clone_net_error_lossy(e, stage)
+                    } else {
+                        NetError::PeerClosed(stage)
+                    };
+                    self.handle_transport_failure(state, cid, stage, false, failure, err_for_call);
+                }
             }
             #[cfg(not(feature = "http2"))]
             let _ = net_err;
@@ -6597,8 +7090,7 @@ impl<P: RetryPolicy> ClientActor<P> {
         }
     }
 
-    fn on_stop(self: &Arc<Self>, state: &mut ClientState<P>, stopped: FrameBox) {
-        state.stop_waiters.push(stopped);
+    fn on_stop(self: &Arc<Self>, state: &mut ClientState<P>) {
         if state.stopping {
             return;
         }
@@ -6663,13 +7155,53 @@ impl<P: RetryPolicy> ClientActor<P> {
             state.h3_v4 = None;
             state.h3_v6 = None;
         }
+        for (_, mut d) in std::mem::take(&mut state.draining_deliveries) {
+            let _ = d.flush_pending();
+        }
         state.timers = None;
         state.dns = None;
         state.completed = true;
-        for waiter in state.stop_waiters.drain(..) {
-            let _ = state.notify_sink.offer(waiter);
-        }
+        self.stop_completed.store(true, Ordering::SeqCst);
+        self.drain_stop_waiters();
         self.station.complete();
+        self.maybe_close_notify_sink();
+    }
+}
+
+#[cfg(feature = "http2")]
+fn clone_net_error_lossy(err: &NetError, fallback_stage: CallStage) -> NetError {
+    match err {
+        NetError::InvalidRequest(msg) => NetError::InvalidRequest(msg.clone()),
+        NetError::Connect(e) => NetError::Connect(io::Error::new(e.kind(), e.to_string())),
+        NetError::Io { stage, error } => NetError::Io {
+            stage: *stage,
+            error: io::Error::new(error.kind(), error.to_string()),
+        },
+        NetError::PeerClosed(stage) => NetError::PeerClosed(*stage),
+        NetError::Protocol { stage, error } => NetError::Protocol {
+            stage: *stage,
+            error: *error,
+        },
+        NetError::H1Parse(e) => NetError::H1Parse(*e),
+        NetError::H1Encode(e) => NetError::H1Encode(*e),
+        #[cfg(feature = "tls")]
+        NetError::Tls(e) => NetError::Tls(TlsError::KtlsUnavailable(e.to_string())),
+        NetError::TlsUnavailable(msg) => NetError::TlsUnavailable(msg),
+        NetError::TlsTruncated => NetError::TlsTruncated,
+        NetError::TooManyInterimResponses { max } => {
+            NetError::TooManyInterimResponses { max: *max }
+        }
+        NetError::UnexpectedInterim(s) => NetError::UnexpectedInterim(*s),
+        NetError::Redirect(e) => NetError::Redirect(e.clone()),
+        NetError::Range(e) => NetError::Range(*e),
+        NetError::BodyAccounting(e) => NetError::BodyAccounting(*e),
+        NetError::RetryNotReplayable => NetError::RetryNotReplayable,
+        NetError::DeadlineExceeded(stage) => NetError::DeadlineExceeded(*stage),
+        NetError::TimedOut(stage) => NetError::TimedOut(*stage),
+        NetError::Canceled => NetError::Canceled,
+        NetError::PoolExhausted => NetError::PoolExhausted,
+        NetError::ClientStopped => NetError::ClientStopped,
+        NetError::Dns(_) => NetError::PeerClosed(fallback_stage),
     }
 }
 
@@ -6836,15 +7368,12 @@ struct ClientInner<P: RetryPolicy> {
 impl<P: RetryPolicy> Drop for ClientInner<P> {
     fn drop(&mut self) {
         if !self.actor.stopped.swap(true, Ordering::AcqRel) {
-            let noop = FrameBox::new(FrameHeader::new(0x434C_4944_524F_5000), NoopFrame);
-            self.actor.station.post(ClientEvent::Stop(noop));
+            self.actor.station.post(ClientEvent::Stop);
         }
-        self.notify_sink.complete_gracefully();
+        self.actor.handles_dropped.store(true, Ordering::SeqCst);
+        self.actor.maybe_close_notify_sink();
     }
 }
-
-struct NoopFrame;
-impl Frame for NoopFrame {}
 
 /// Multi-protocol HTTP/1.1, HTTP/2, and HTTP/3 lattice client parameterized over a caller-supplied
 /// [`RetryPolicy`] (defaulting to [`NoRetryPolicy`]).
@@ -6888,9 +7417,19 @@ impl<P: RetryPolicy> EuhedralHttpClient<P> {
             if let Some(ext) = config.dns_resolver.clone() {
                 (Some(ext), None)
             } else if let Some(dns_cfg) = config.dns_config.clone() {
-                let resolver =
-                    AsyncDnsResolver::start(lattice, io, &notify_sink, completions, dns_cfg)
-                        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+                let resolver = match AsyncDnsResolver::start(
+                    lattice,
+                    io,
+                    &notify_sink,
+                    completions,
+                    dns_cfg,
+                ) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        notify_sink.complete_gracefully();
+                        return Err(io::Error::new(io::ErrorKind::InvalidInput, err));
+                    }
+                };
                 let dyn_res: Arc<dyn DnsResolver> = Arc::new(resolver.clone());
                 (Some(dyn_res), Some(resolver))
             } else {
@@ -6902,11 +7441,19 @@ impl<P: RetryPolicy> EuhedralHttpClient<P> {
         let max_pending_send_bytes = config.max_pending_send_bytes;
         let source_queue_capacity =
             NonZeroUsize::new(config.source_queue_capacity).expect("validated > 0");
+        let stop_waiters_q = PointerMpscQueue::<FrameBox>::with_pool(16, 4);
+        let stop_waiters_prod = stop_waiters_q.producer();
+        let stop_waiters_cons = SourceCell::new(stop_waiters_q.consumer());
 
         let actor = Arc::new_cyclic(|me: &Weak<ClientActor<P>>| {
             let addr_seed = mix_with_zero_check(me.as_ptr().cast::<()>().addr() as u64);
             ClientActor {
                 stopped: AtomicBool::new(false),
+                stop_completed: AtomicBool::new(false),
+                handles_dropped: AtomicBool::new(false),
+                notify_sink: Arc::clone(&notify_sink),
+                stop_waiters_prod,
+                stop_waiters_cons,
                 next_call_id: AtomicU64::new(1),
                 frame_seed: AtomicU64::new(addr_seed),
                 counters: Arc::clone(&counters),
@@ -6918,7 +7465,6 @@ impl<P: RetryPolicy> EuhedralHttpClient<P> {
                     counters,
                     io: Arc::downgrade(io),
                     timers: Some(Arc::clone(completions)),
-                    notify_sink: Arc::clone(&notify_sink),
                     dns,
                     owned_dns,
                     owned_dns_stopping: false,
@@ -6930,10 +7476,10 @@ impl<P: RetryPolicy> EuhedralHttpClient<P> {
                     #[cfg(feature = "http3")]
                     h3_v6: None,
                     calls: BTreeMap::new(),
+                    draining_deliveries: BTreeMap::new(),
                     in_flight_ops: 0,
                     stopping: false,
                     completed: false,
-                    stop_waiters: Vec::new(),
                     #[cfg(feature = "http2")]
                     h2_events_scratch: Vec::with_capacity(16),
                 }),
@@ -6968,10 +7514,17 @@ impl<P: RetryPolicy> EuhedralHttpClient<P> {
     /// Stops intake, cancels all active calls and connections, stops any client-owned
     /// `AsyncDnsResolver`, and offers `stopped` once every `AsyncIo` operation has reaped (`ES-6`).
     ///
-    /// Idempotent: calling `stop` multiple times delivers each `stopped` frame cleanly.
+    /// Idempotent: calling `stop` multiple times (including after stop has already completed)
+    /// delivers each `stopped` frame cleanly without hanging.
     pub fn stop(&self, stopped: FrameBox) {
-        self.inner.actor.stopped.store(true, Ordering::Release);
-        self.inner.actor.station.post(ClientEvent::Stop(stopped));
+        let _ = self.inner.actor.stop_waiters_prod.offer(stopped);
+        let first = !self.inner.actor.stopped.swap(true, Ordering::AcqRel);
+        fence(Ordering::SeqCst);
+        if self.inner.actor.stop_completed.load(Ordering::SeqCst) {
+            self.inner.actor.drain_stop_waiters();
+        } else if first {
+            self.inner.actor.station.post(ClientEvent::Stop);
+        }
     }
 
     /// Executes a unary request -> single response call (delivering response pieces incrementally
@@ -7092,10 +7645,14 @@ impl<P: RetryPolicy> EuhedralHttpClient<P> {
             token,
             Arc::clone(&kill_switch),
             None,
-            Some(wake),
+            Some(Arc::clone(&wake)),
             Some(sink),
         );
-        let source = ClientResponseSource::new(token, self.inner.actor.source_queue_capacity);
+        let source = ClientResponseSource::with_wake(
+            token,
+            self.inner.actor.source_queue_capacity,
+            Some(wake),
+        );
         let shared = Arc::new(SourceHandlerShared {
             handler: SourceCell::new(Some(handler)),
             finished: AtomicBool::new(false),
@@ -7106,6 +7663,7 @@ impl<P: RetryPolicy> EuhedralHttpClient<P> {
         let delivery: Box<dyn ResponseDelivery> = Box::new(SourceHandlerDelivery {
             shared,
             source: Arc::clone(&source),
+            pending: VecDeque::new(),
         });
         self.inner
             .actor
@@ -7175,13 +7733,18 @@ impl<P: RetryPolicy> EuhedralHttpClient<P> {
             token,
             outbound_q.producer(),
             cancel_handle.clone(),
-            Some(wake),
+            Some(Arc::clone(&wake)),
             Arc::clone(&budget),
         );
-        let source = ClientResponseSource::new(token, self.inner.actor.source_queue_capacity);
+        let source = ClientResponseSource::with_wake(
+            token,
+            self.inner.actor.source_queue_capacity,
+            Some(wake),
+        );
         let delivery: Box<dyn ResponseDelivery> = Box::new(RawSourceDelivery {
             call_hash,
             source: Arc::clone(&source),
+            pending: VecDeque::new(),
         });
         self.inner
             .actor
