@@ -792,8 +792,30 @@ pub fn ktls_probe_supports_suite(probe: KtlsProbe, suite: SupportedCipherSuite) 
 /// Converts a single direction's `rustls` traffic secrets into [`KtlsCipherInfo`], splitting the
 /// 12-byte AES-GCM IV into `salt: [u8; 4]` + `iv: [u8; 8]` per `/usr/include/linux/tls.h`.
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
+/// Computes a disjoint starting 8-byte explicit IV for Linux kTLS TLS 1.2 AES-GCM TX.
+///
+/// `rustls` seals TLS 1.2 handshake records (such as `Finished` at seq 0) by XORing `seq` with
+/// `iv_tail` (`iv_raw[4..12]`), so every handshake explicit nonce shares `iv_tail`'s MSB (bit 63)
+/// for `seq < 2^63`. Linux kTLS uses `info.iv` for its first TX record before incrementing by 1.
+/// Flipping bit 63 and zeroing the lower 63 bits guarantees the kTLS TX counter stays disjoint
+/// from all `rustls`-generated nonces for `2^63` records.
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
+#[inline]
+pub(crate) const fn tls12_gcm_tx_explicit_iv(iv_tail: [u8; 8]) -> [u8; 8] {
+    let orig = u64::from_be_bytes(iv_tail);
+    let flipped = (!orig) & (1u64 << 63);
+    flipped.to_be_bytes()
+}
+
+/// Converts a single direction's `rustls` traffic secrets into [`KtlsCipherInfo`], splitting the
+/// 12-byte AES-GCM IV into `salt: [u8; 4]` + `iv: [u8; 8]` per `/usr/include/linux/tls.h`.
+///
+/// For TLS 1.2 AES-GCM TX (`!is_tls13 && is_tx`), flips the MSB via [`tls12_gcm_tx_explicit_iv`]
+/// so Linux kTLS never reuses the explicit nonce `rustls` already consumed for `Finished`.
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
 fn direction_secret_to_ktls(
     version: ProtocolVersion,
+    is_tx: bool,
     seq: u64,
     secret: ConnectionTrafficSecrets,
 ) -> Result<KtlsCipherInfo, TlsError> {
@@ -820,10 +842,15 @@ fn direction_secret_to_ktls(
                 ));
             }
             let salt: [u8; 4] = iv_raw[0..4].try_into().expect("4-byte salt slice");
-            let explicit_iv: [u8; 8] = iv_raw[4..12].try_into().expect("8-byte iv slice");
+            let iv_tail: [u8; 8] = iv_raw[4..12].try_into().expect("8-byte iv slice");
             Ok(if is_tls13 {
-                KtlsCipherInfo::tls13_aes128_gcm(key_bytes, salt, explicit_iv, seq)
+                KtlsCipherInfo::tls13_aes128_gcm(key_bytes, salt, iv_tail, seq)
             } else {
+                let explicit_iv = if is_tx {
+                    tls12_gcm_tx_explicit_iv(iv_tail)
+                } else {
+                    iv_tail
+                };
                 KtlsCipherInfo::tls12_aes128_gcm(key_bytes, salt, explicit_iv, seq)
             })
         }
@@ -839,10 +866,15 @@ fn direction_secret_to_ktls(
                 ));
             }
             let salt: [u8; 4] = iv_raw[0..4].try_into().expect("4-byte salt slice");
-            let explicit_iv: [u8; 8] = iv_raw[4..12].try_into().expect("8-byte iv slice");
+            let iv_tail: [u8; 8] = iv_raw[4..12].try_into().expect("8-byte iv slice");
             Ok(if is_tls13 {
-                KtlsCipherInfo::tls13_aes256_gcm(key_bytes, salt, explicit_iv, seq)
+                KtlsCipherInfo::tls13_aes256_gcm(key_bytes, salt, iv_tail, seq)
             } else {
+                let explicit_iv = if is_tx {
+                    tls12_gcm_tx_explicit_iv(iv_tail)
+                } else {
+                    iv_tail
+                };
                 KtlsCipherInfo::tls12_aes256_gcm(key_bytes, salt, explicit_iv, seq)
             })
         }
@@ -873,8 +905,8 @@ pub fn extracted_secrets_to_ktls(
     version: ProtocolVersion,
     secrets: ExtractedSecrets,
 ) -> Result<(KtlsCipherInfo, KtlsCipherInfo), TlsError> {
-    let tx = direction_secret_to_ktls(version, secrets.tx.0, secrets.tx.1)?;
-    let rx = direction_secret_to_ktls(version, secrets.rx.0, secrets.rx.1)?;
+    let tx = direction_secret_to_ktls(version, true, secrets.tx.0, secrets.tx.1)?;
+    let rx = direction_secret_to_ktls(version, false, secrets.rx.0, secrets.rx.1)?;
     Ok((tx, rx))
 }
 
@@ -1290,8 +1322,10 @@ impl<K> TlsDriver<K> {
         Piece::from_bytes(self.plaintext_buf.split().freeze())
     }
 
-    /// Encrypts application `plaintext` through `rustls` (valid in `Userspace` or during
-    /// `Handshaking` when 0-RTT early data is enabled).
+    /// Encrypts application `plaintext` through `rustls` while in [`TlsPhase::Userspace`].
+    ///
+    /// Rejects writes during [`TlsPhase::Handshaking`] or any non-userspace phase with
+    /// [`TlsError::InvalidState`].
     pub fn write_plaintext(&mut self, plaintext: &[u8]) -> Result<usize, TlsError> {
         let tls = match &mut self.state {
             TlsState::Userspace(tls) => tls,
@@ -1440,28 +1474,54 @@ impl<K> TlsDriver<K> {
                 }
             }
             TlsRecordType::HANDSHAKE => {
-                let Some(&msg_type) = payload.first() else {
+                if payload.is_empty() {
                     return Ok(KtlsRecordAction::SendUnexpectedMessageAndClose(
                         record_type.0,
                     ));
-                };
-                match msg_type {
-                    TLS13_HANDSHAKE_NEW_SESSION_TICKET => {
-                        self.tickets_seen += 1;
-                        if self.tickets_seen > self.max_post_handshake_tickets {
-                            return Err(TlsError::TooManyTlsTickets {
-                                max: self.max_post_handshake_tickets,
-                            });
+                }
+                let mut offset = 0usize;
+                let mut saw_key_update = false;
+                while offset < payload.len() {
+                    if payload.len() - offset < 4 {
+                        return Err(TlsError::Alert(50)); // decode_error
+                    }
+                    let msg_type = payload[offset];
+                    let msg_len = ((payload[offset + 1] as usize) << 16)
+                        | ((payload[offset + 2] as usize) << 8)
+                        | (payload[offset + 3] as usize);
+                    let Some(next_offset) =
+                        offset.checked_add(4).and_then(|v| v.checked_add(msg_len))
+                    else {
+                        return Err(TlsError::Alert(50)); // decode_error
+                    };
+                    if next_offset > payload.len() {
+                        return Err(TlsError::Alert(50)); // decode_error
+                    }
+                    match msg_type {
+                        TLS13_HANDSHAKE_NEW_SESSION_TICKET => {
+                            self.tickets_seen += 1;
+                            if self.tickets_seen > self.max_post_handshake_tickets {
+                                return Err(TlsError::TooManyTlsTickets {
+                                    max: self.max_post_handshake_tickets,
+                                });
+                            }
                         }
-                        Ok(KtlsRecordAction::NewSessionTicket)
+                        TLS13_HANDSHAKE_KEY_UPDATE => {
+                            saw_key_update = true;
+                            self.rx_stopped_on_key_update = true;
+                        }
+                        _ => {
+                            return Ok(KtlsRecordAction::SendUnexpectedMessageAndClose(
+                                record_type.0,
+                            ));
+                        }
                     }
-                    TLS13_HANDSHAKE_KEY_UPDATE => {
-                        self.rx_stopped_on_key_update = true;
-                        Ok(KtlsRecordAction::RetireOnKeyUpdate)
-                    }
-                    _ => Ok(KtlsRecordAction::SendUnexpectedMessageAndClose(
-                        record_type.0,
-                    )),
+                    offset = next_offset;
+                }
+                if saw_key_update {
+                    Ok(KtlsRecordAction::RetireOnKeyUpdate)
+                } else {
+                    Ok(KtlsRecordAction::NewSessionTicket)
                 }
             }
             other => Ok(KtlsRecordAction::SendUnexpectedMessageAndClose(other.0)),
@@ -1521,14 +1581,29 @@ fn feed_one_record(
     plaintext_buf: &mut BytesMut,
     received_close_notify: &mut bool,
 ) -> Result<(), TlsError> {
-    let mut cursor = Cursor::new(&raw_cipher_buf[..rec_len]);
-    let read = tls.read_tls(&mut cursor).map_err(TlsError::Io)?;
-    raw_cipher_buf.advance(read);
-    let io_state = tls.process_new_packets().map_err(TlsError::Rustls)?;
-    if io_state.peer_has_closed() {
-        *received_close_notify = true;
+    let mut remaining = rec_len;
+    while remaining > 0 {
+        let mut cursor = Cursor::new(&raw_cipher_buf[..remaining]);
+        let read = tls.read_tls(&mut cursor).map_err(TlsError::Io)?;
+        if read == 0 {
+            let record_type = raw_cipher_buf[0];
+            raw_cipher_buf.advance(remaining);
+            if *received_close_notify {
+                return Err(TlsError::UnexpectedTlsRecord(record_type));
+            }
+            return Err(TlsError::InvalidState(
+                "rustls refused ciphertext bytes before completing TLS record",
+            ));
+        }
+        raw_cipher_buf.advance(read);
+        remaining -= read;
+        let io_state = tls.process_new_packets().map_err(TlsError::Rustls)?;
+        if io_state.peer_has_closed() {
+            *received_close_notify = true;
+        }
+        drain_rustls_reader(tls, plaintext_buf, received_close_notify)?;
     }
-    drain_rustls_reader(tls, plaintext_buf, received_close_notify)
+    Ok(())
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
@@ -1561,6 +1636,11 @@ fn drain_userspace_records(
         let mut cursor = Cursor::new(raw_cipher_buf.as_ref());
         let read = tls.read_tls(&mut cursor).map_err(TlsError::Io)?;
         if read == 0 {
+            if *received_close_notify {
+                let record_type = raw_cipher_buf[0];
+                raw_cipher_buf.clear();
+                return Err(TlsError::UnexpectedTlsRecord(record_type));
+            }
             break;
         }
         raw_cipher_buf.advance(read);
@@ -1612,7 +1692,7 @@ mod tests {
         KtlsRecordAction, MAX_KTLS_TX_REKEY_RETIRE_RECORDS, ServerCertSource, TlsClientConfig,
         TlsClientOptions, TlsConfigError, TlsDriver, TlsError, TlsOffloadMode, TlsPhase,
         TlsProtocolVersion, TlsServerConfig, TlsServerOptions, extracted_secrets_to_ktls,
-        ktls_probe_supports_suite, provider,
+        ktls_probe_supports_suite, provider, tls12_gcm_tx_explicit_iv,
     };
 
     // ---- minimal deterministic DER builder for ephemeral self-signed localhost test certs ----
@@ -2166,18 +2246,18 @@ mod tests {
         // Two NewSessionTicket records succeed; 3rd trips max_post_handshake_tickets = 2.
         assert_eq!(
             driver
-                .handle_ktls_record(TlsRecordType::HANDSHAKE, &[4, 0, 0, 1])
+                .handle_ktls_record(TlsRecordType::HANDSHAKE, &[4, 0, 0, 1, 0xaa])
                 .unwrap(),
             KtlsRecordAction::NewSessionTicket
         );
         assert_eq!(
             driver
-                .handle_ktls_record(TlsRecordType::HANDSHAKE, &[4, 0, 0, 1])
+                .handle_ktls_record(TlsRecordType::HANDSHAKE, &[4, 0, 0, 1, 0xbb])
                 .unwrap(),
             KtlsRecordAction::NewSessionTicket
         );
         assert!(matches!(
-            driver.handle_ktls_record(TlsRecordType::HANDSHAKE, &[4, 0, 0, 1]),
+            driver.handle_ktls_record(TlsRecordType::HANDSHAKE, &[4, 0, 0, 1, 0xcc]),
             Err(TlsError::TooManyTlsTickets { max: 2 })
         ));
 
@@ -2377,5 +2457,130 @@ mod tests {
             }
         }
         assert!(saw_alpn_err, "unconfigured ALPN must fail closed");
+    }
+
+    #[test]
+    fn large_over_4096b_tls_record_and_trailing_record_after_close_notify_do_not_corrupt_or_loop() {
+        let (cert, key, roots) = generate_test_cert();
+        let mut s_opts = TlsServerOptions::new(ServerCertSource::Single {
+            certs: vec![cert],
+            key,
+        });
+        s_opts.tls_versions = vec![TlsProtocolVersion::Tls13];
+        s_opts.offload = TlsOffloadMode::Auto;
+        let s_cfg = TlsServerConfig::new(s_opts).unwrap();
+
+        let mut c_opts = TlsClientOptions::new(ClientTrust::RootStore(roots));
+        c_opts.tls_versions = vec![TlsProtocolVersion::Tls13];
+        c_opts.offload = TlsOffloadMode::UserspaceOnly;
+        let c_cfg = TlsClientConfig::new(c_opts).unwrap();
+
+        let mut client = c_cfg
+            .new_driver::<FakeKtlsSock>(ServerName::try_from("localhost").unwrap())
+            .unwrap();
+        let mut server = s_cfg.new_driver::<FakeKtlsSock>().unwrap();
+
+        // Handshake up to server Waiting for Client Finished.
+        let mut buf = Vec::new();
+        client.drain_outbound_ciphertext(&mut buf).unwrap();
+        server.feed_ciphertext(&buf, ALL_KTLS).unwrap();
+        buf.clear();
+        server.drain_outbound_ciphertext(&mut buf).unwrap();
+        client
+            .feed_ciphertext(&buf, KtlsProbe::Unsupported)
+            .unwrap();
+        assert_eq!(client.phase(), TlsPhase::Userspace);
+
+        // Coalesce Client Finished + a 10 KiB plaintext message (>4096B single TLS record!).
+        let big_payload = vec![b'Z'; 10 * 1024];
+        client.write_plaintext(&big_payload).unwrap();
+        let mut coalesced = Vec::new();
+        client.drain_outbound_ciphertext(&mut coalesced).unwrap();
+        assert!(coalesced.len() > 10 * 1024);
+
+        let step = server.feed_ciphertext(&coalesced, ALL_KTLS).unwrap();
+        assert_eq!(step.phase, TlsPhase::DrainingForKtls);
+        assert_eq!(step.missing_record_bytes, None);
+        assert_eq!(server.drain_plaintext().as_slice(), big_payload.as_slice());
+
+        // Now send close_notify followed immediately by a trailing fake TLS record in the same
+        // buffer during DrainingForKtls: must fail cleanly without spinning forever.
+        client.queue_close_notify();
+        let mut trailing = Vec::new();
+        client.drain_outbound_ciphertext(&mut trailing).unwrap();
+        // Append a valid-header trailing TLS application-data record after close_notify.
+        trailing.extend_from_slice(&[23, 0x03, 0x03, 0x00, 0x04, 1, 2, 3, 4]);
+        let err = server
+            .feed_ciphertext(&trailing, ALL_KTLS)
+            .expect_err("trailing record after close_notify must fail cleanly");
+        assert!(matches!(err, TlsError::UnexpectedTlsRecord(23)));
+        assert!(server.received_close_notify());
+    }
+
+    #[test]
+    fn tls12_gcm_tx_explicit_iv_flips_msb_to_prevent_finished_nonce_reuse() {
+        // MSB = 0 -> flipped to 0x8000_0000_0000_0000 (bit 63 = 1, lower 63 bits = 0).
+        let msb0 = [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0];
+        let flipped0 = tls12_gcm_tx_explicit_iv(msb0);
+        assert_eq!(flipped0, [0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        let orig0 = u64::from_be_bytes(msb0);
+        let start0 = u64::from_be_bytes(flipped0);
+        for seq in 0..16u64 {
+            assert_ne!(orig0 ^ seq, start0.wrapping_add(seq));
+        }
+
+        // MSB = 1 -> flipped to 0x0000_0000_0000_0000 (bit 63 = 0, lower 63 bits = 0).
+        let msb1 = [0x92, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0];
+        let flipped1 = tls12_gcm_tx_explicit_iv(msb1);
+        assert_eq!(flipped1, [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        let orig1 = u64::from_be_bytes(msb1);
+        let start1 = u64::from_be_bytes(flipped1);
+        for seq in 0..16u64 {
+            assert_ne!(orig1 ^ seq, start1.wrapping_add(seq));
+        }
+    }
+
+    #[test]
+    fn ktls_coalesced_handshake_records_enforce_key_update_and_ticket_cap() {
+        let (_, _, roots) = generate_test_cert();
+        let mut opts = TlsClientOptions::new(ClientTrust::RootStore(Arc::clone(&roots)));
+        opts.max_post_handshake_tickets = 2;
+        let cfg = TlsClientConfig::new(opts).unwrap();
+        let mut driver = cfg
+            .new_driver::<FakeKtlsSock>(ServerName::try_from("localhost").unwrap())
+            .unwrap();
+
+        // Coalesced [NewSessionTicket(len=2), KeyUpdate(len=1)] in a single HANDSHAKE record!
+        let coalesced_ku = [
+            4, 0, 0, 2, 0xaa, 0xbb, // NewSessionTicket
+            24, 0, 0, 1, 0x00, // KeyUpdate
+        ];
+        assert_eq!(
+            driver
+                .handle_ktls_record(TlsRecordType::HANDSHAKE, &coalesced_ku)
+                .unwrap(),
+            KtlsRecordAction::RetireOnKeyUpdate
+        );
+        assert!(driver.is_rx_stopped_on_key_update());
+
+        // Coalesced [NST, NST] pushes total tickets to 3 > max 2 -> TooManyTlsTickets!
+        let two_more_tickets = [
+            4, 0, 0, 1, 0x01, // ticket #2 (ok)
+            4, 0, 0, 1, 0x02, // ticket #3 (exceeds cap 2)
+        ];
+        assert!(matches!(
+            driver.handle_ktls_record(TlsRecordType::HANDSHAKE, &two_more_tickets),
+            Err(TlsError::TooManyTlsTickets { max: 2 })
+        ));
+
+        // Truncated handshake header or truncated body returns Alert(50) (decode_error).
+        assert!(matches!(
+            driver.handle_ktls_record(TlsRecordType::HANDSHAKE, &[4, 0]),
+            Err(TlsError::Alert(50))
+        ));
+        assert!(matches!(
+            driver.handle_ktls_record(TlsRecordType::HANDSHAKE, &[4, 0, 0, 5, 0x01]),
+            Err(TlsError::Alert(50))
+        ));
     }
 }

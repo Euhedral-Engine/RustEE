@@ -11,7 +11,7 @@ use std::fmt;
 use std::mem::{offset_of, size_of, take};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 
 use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::generics::{
@@ -241,11 +241,6 @@ pub enum OutboundCmd {
         headers: HeaderList,
         body: PieceChain,
     },
-    /// Emit a server-formatted `500` if headers were not yet sent, or reset the stream otherwise.
-    FailFromFrame {
-        token: StreamToken,
-        origin: ServerErrorOrigin,
-    },
 }
 
 /// Non-refusable internal control event queued in a shard's `ControlInbox` (`MpscQueue::with_pool`).
@@ -257,6 +252,12 @@ pub enum ControlEvent {
     DrainOrStop { immediate: bool },
     /// A stream's cancellation or lifecycle state changed.
     StreamStateChanged { token: StreamToken },
+    /// Frame execution failed or a terminal responder finished unanswered; shard emits a formatted
+    /// `500` if response headers were not yet sent, or resets the stream otherwise.
+    FailFromFrame {
+        token: StreamToken,
+        origin: ServerErrorOrigin,
+    },
 }
 
 /// Lock-free wake hook notifying a connection shard (e.g., poking its `KeySlot` event counter).
@@ -374,6 +375,9 @@ impl fmt::Debug for StreamCredit {
 
 /// Lock-free one-shot notification slot delivering a registered [`FrameBox`] to a [`FrameSink`]
 /// when `flag` becomes `true`.
+///
+/// Backed by a 1-slot bounded MPMC queue so at most one pending frame can be held at a time,
+/// paired with a `SeqCst` Dekker fence between `register` and `trigger`.
 struct FrameNotifySlot {
     flag: Arc<AtomicBool>,
     producer: Producer<FrameBox, Multi, PointerSlot<FrameBox>>,
@@ -383,7 +387,7 @@ struct FrameNotifySlot {
 
 impl FrameNotifySlot {
     fn new(flag: Arc<AtomicBool>, sink: Option<Arc<dyn FrameSink>>) -> Self {
-        let queue = PointerMpmcQueue::<FrameBox>::bounded(2);
+        let queue = PointerMpmcQueue::<FrameBox>::bounded(1);
         Self {
             flag,
             producer: queue.producer(),
@@ -408,17 +412,20 @@ impl FrameNotifySlot {
         if self.flag.load(Ordering::Acquire) {
             return self.dispatch(frame);
         }
-        // Replace any previously queued frame before storing the new registration.
-        while let Some(old) = self.consumer.poll() {
-            drop(old);
+        // Replace any previously queued frame in the 1-slot queue; retry once if another thread
+        // concurrently raced a replacement, returning `Err(frame)` untouched if still contended.
+        drop(self.consumer.poll());
+        if let Err(frame) = self.producer.offer(frame) {
+            drop(self.consumer.poll());
+            self.producer.offer(frame)?;
         }
-        self.producer.offer(frame)?;
-        // `SeqCst` Dekker re-check against `trigger()` so a concurrent trigger cannot miss the
-        // frame we just offered.
-        if self.flag.load(Ordering::SeqCst) {
-            while let Some(queued) = self.consumer.poll() {
-                let _ = self.dispatch(queued);
-            }
+        // Dekker `SeqCst` fence: pairs with `trigger()`'s `flag.swap(true, SeqCst)` so neither
+        // side can miss a concurrent registration/trigger.
+        fence(Ordering::SeqCst);
+        if self.flag.load(Ordering::SeqCst)
+            && let Some(queued) = self.consumer.poll()
+        {
+            return self.dispatch(queued);
         }
         Ok(())
     }
@@ -584,6 +591,7 @@ pub struct ServerResponder {
     token: StreamToken,
     method: CommunicationMethod,
     outbound: Producer<OutboundCmd, Multi>,
+    control_inbox: Producer<ControlEvent, Multi>,
     wake: Option<Arc<dyn ShardWake>>,
     cancel: CancelHandle,
     drain: DrainHandle,
@@ -592,10 +600,18 @@ pub struct ServerResponder {
 
 impl ServerResponder {
     /// Constructs a new [`ServerResponder`] sharing `state` across all frames of one stream.
+    ///
+    /// Caller responses go through bounded `outbound`, while frame failure signals route through
+    /// non-refusable `control_inbox` so failures are never silently dropped when `outbound` is full.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "responder binds per-stream handles at frame dispatch without heap allocation"
+    )]
     pub fn new(
         token: StreamToken,
         method: CommunicationMethod,
         outbound: Producer<OutboundCmd, Multi>,
+        control_inbox: Producer<ControlEvent, Multi>,
         wake: Option<Arc<dyn ShardWake>>,
         cancel: CancelHandle,
         drain: DrainHandle,
@@ -605,6 +621,7 @@ impl ServerResponder {
             token,
             method,
             outbound,
+            control_inbox,
             wake,
             cancel,
             drain,
@@ -821,8 +838,9 @@ impl ServerResponder {
 
     /// Invoked from [`HttpFrame::do_finally_with_error`] when frame execution fails or panics.
     ///
-    /// Transitions pending or open-stream state to failed and queues [`OutboundCmd::FailFromFrame`],
-    /// returning `true` when the failure command was queued.
+    /// Transitions pending or open-stream state to failed and pushes
+    /// [`ControlEvent::FailFromFrame`] into the shard's non-refusable `ControlInbox`, returning
+    /// `true` when this call won the transition.
     #[cold]
     #[inline(never)]
     pub fn fail_from_frame(&mut self, _error: &FrameError) -> bool {
@@ -837,21 +855,18 @@ impl ServerResponder {
         {
             return false;
         }
-        let queued = self
-            .outbound
-            .offer(OutboundCmd::FailFromFrame {
-                token: self.token,
-                origin: ServerErrorOrigin::HandlerFailed,
-            })
-            .is_ok();
-        if queued {
-            self.notify_wake();
-        }
-        queued
+        // `ControlInbox` is an unbounded pooled MPSC queue; failure notification never refuses.
+        let _ = self.control_inbox.offer(ControlEvent::FailFromFrame {
+            token: self.token,
+            origin: ServerErrorOrigin::HandlerFailed,
+        });
+        self.notify_wake();
+        true
     }
 
-    /// Automatically queues a `500` [`ServerErrorOrigin::ResponderDropped`] failure if a terminal
-    /// `SingleResponse` or `ClientStream` frame finished alive without sending a response.
+    /// Automatically enqueues a non-refusable [`ControlEvent::FailFromFrame`] with
+    /// [`ServerErrorOrigin::ResponderDropped`] if a terminal `SingleResponse` or `ClientStream`
+    /// frame finished alive without sending a response.
     #[cold]
     #[inline(never)]
     fn auto_error_if_unanswered(&mut self) -> bool {
@@ -867,17 +882,12 @@ impl ServerResponder {
         {
             return false;
         }
-        let queued = self
-            .outbound
-            .offer(OutboundCmd::FailFromFrame {
-                token: self.token,
-                origin: ServerErrorOrigin::ResponderDropped,
-            })
-            .is_ok();
-        if queued {
-            self.notify_wake();
-        }
-        queued
+        let _ = self.control_inbox.offer(ControlEvent::FailFromFrame {
+            token: self.token,
+            origin: ServerErrorOrigin::ResponderDropped,
+        });
+        self.notify_wake();
+        true
     }
 
     #[inline]
@@ -992,12 +1002,15 @@ impl ServerStreamSender {
     }
 
     /// Completes the outbound response stream cleanly without trailers.
-    pub fn complete(self) -> Result<(), RefuseReason> {
+    ///
+    /// On refusal (canceled, already closed, or bounded outbound queue full), returns `self`
+    /// untouched without mutating stream state.
+    pub fn complete(self) -> Result<(), Refused<Self>> {
         if self.is_canceled() {
-            return Err(RefuseReason::Canceled);
+            return Err(Refused::new(RefuseReason::Canceled, self));
         }
         if self.closed.swap(true, Ordering::AcqRel) {
-            return Err(RefuseReason::Closed);
+            return Err(Refused::new(RefuseReason::Closed, self));
         }
         if self
             .outbound
@@ -1005,16 +1018,18 @@ impl ServerStreamSender {
             .is_err()
         {
             self.closed.store(false, Ordering::Release);
-            return Err(RefuseReason::QueueFull);
+            return Err(Refused::new(RefuseReason::QueueFull, self));
         }
         self.notify_wake();
         Ok(())
     }
 
     /// Aborts the outbound response stream with `error`.
-    pub fn reset(self, error: ProtocolError) -> Result<(), RefuseReason> {
+    ///
+    /// On refusal (already closed or bounded outbound queue full), returns `self` untouched.
+    pub fn reset(self, error: ProtocolError) -> Result<(), Refused<Self>> {
         if self.closed.swap(true, Ordering::AcqRel) {
-            return Err(RefuseReason::Closed);
+            return Err(Refused::new(RefuseReason::Closed, self));
         }
         if self
             .outbound
@@ -1025,7 +1040,7 @@ impl ServerStreamSender {
             .is_err()
         {
             self.closed.store(false, Ordering::Release);
-            return Err(RefuseReason::QueueFull);
+            return Err(Refused::new(RefuseReason::QueueFull, self));
         }
         self.notify_wake();
         Ok(())
@@ -1152,12 +1167,15 @@ impl ClientStreamHandle {
     }
 
     /// Half-closes the outbound request stream cleanly without trailers.
-    pub fn complete(self) -> Result<(), RefuseReason> {
+    ///
+    /// On refusal (canceled, already half-closed, or bounded outbound queue full), returns `self`
+    /// untouched without mutating stream state.
+    pub fn complete(self) -> Result<(), Refused<Self>> {
         if self.is_canceled() {
-            return Err(RefuseReason::Canceled);
+            return Err(Refused::new(RefuseReason::Canceled, self));
         }
         if self.half_closed.swap(true, Ordering::AcqRel) {
-            return Err(RefuseReason::Closed);
+            return Err(Refused::new(RefuseReason::Closed, self));
         }
         if self
             .outbound
@@ -1165,7 +1183,7 @@ impl ClientStreamHandle {
             .is_err()
         {
             self.half_closed.store(false, Ordering::Release);
-            return Err(RefuseReason::QueueFull);
+            return Err(Refused::new(RefuseReason::QueueFull, self));
         }
         self.notify_wake();
         Ok(())
@@ -1189,9 +1207,10 @@ impl ClientStreamHandle {
     }
 
     /// Aborts the stream with an explicit [`StreamClientError`] and sets the shared `kill_switch`.
-    pub fn error(self, cause: StreamClientError) -> Result<(), RefuseReason> {
-        self.half_closed.store(true, Ordering::Release);
-        self.cancel.cancel();
+    ///
+    /// On refusal (`QueueFull`), returns `self` completely untouched without setting `half_closed`
+    /// or tripping `kill_switch`.
+    pub fn error(self, cause: StreamClientError) -> Result<(), Refused<Self>> {
         if self
             .outbound
             .offer(OutboundCmd::Reset {
@@ -1200,8 +1219,10 @@ impl ClientStreamHandle {
             })
             .is_err()
         {
-            return Err(RefuseReason::QueueFull);
+            return Err(Refused::new(RefuseReason::QueueFull, self));
         }
+        self.half_closed.store(true, Ordering::Release);
+        self.cancel.cancel();
         self.notify_wake();
         Ok(())
     }
@@ -1274,7 +1295,8 @@ impl StreamSourceHandle {
         self.token
     }
 
-    /// Offers a ready [`FrameBox`] into the source's bounded queue without blocking.
+    /// Offers a ready [`FrameBox`] into the source's bounded queue without blocking, and delivers
+    /// immediately if downstream already has banked demand (`SE-1`).
     ///
     /// Returns `Err(frame)` untouched when the bounded queue is full or the source is complete.
     #[inline]
@@ -1282,7 +1304,14 @@ impl StreamSourceHandle {
         if self.downstream.is_complete() {
             return Err(frame);
         }
-        self.producer.offer(frame)
+        self.producer.offer(frame)?;
+        // Dekker `SeqCst` fence pairing with `deliver_ready()`'s `release_seq_cst()` so a
+        // concurrent `request(n)` and `enqueue()` can never strand a ready frame.
+        fence(Ordering::SeqCst);
+        if self.demand.load(Ordering::SeqCst) > 0 {
+            self.deliver_ready();
+        }
+        Ok(())
     }
 
     /// Returns the currently banked frame demand requested by downstream.
@@ -1299,33 +1328,45 @@ impl StreamSourceHandle {
 
     /// Drains ready frames up to banked demand into the attached downstream receiver.
     fn deliver_ready(&self) {
-        let Some(mut local) = self.local.try_enter() else {
-            return;
-        };
-        let Some(downstream) = self.downstream.receiver() else {
-            return;
-        };
         loop {
-            let current = self.demand.load(Ordering::Acquire);
-            if current == 0 || self.downstream.is_complete() {
-                break;
-            }
-            let next = local.peeked.take().or_else(|| local.consumer.poll());
-            let Some(frame) = next else {
-                break;
+            let Some(mut local) = self.local.try_enter() else {
+                return;
             };
-            if current != u64::MAX {
-                let _ = self
-                    .demand
-                    .try_update(Ordering::AcqRel, Ordering::Acquire, |d| {
-                        Some(if d == u64::MAX {
-                            u64::MAX
-                        } else {
-                            d.saturating_sub(1)
-                        })
-                    });
+            let Some(downstream) = self.downstream.receiver() else {
+                return;
+            };
+            loop {
+                let current = self.demand.load(Ordering::Acquire);
+                if current == 0 || self.downstream.is_complete() {
+                    break;
+                }
+                let next = local.peeked.take().or_else(|| local.consumer.poll());
+                let Some(frame) = next else {
+                    break;
+                };
+                if current != u64::MAX {
+                    let _ = self
+                        .demand
+                        .try_update(Ordering::AcqRel, Ordering::Acquire, |d| {
+                            Some(if d == u64::MAX {
+                                u64::MAX
+                            } else {
+                                d.saturating_sub(1)
+                            })
+                        });
+                }
+                downstream.push(frame);
             }
-            downstream.push(frame);
+            let has_peeked = local.peeked.is_some();
+            // Release guard with SeqCst fence (Dekker pattern): if another thread offered a frame
+            // or banked demand right before release, re-enter and deliver so nothing stalls.
+            local.release_seq_cst();
+            if self.downstream.is_complete()
+                || self.demand.load(Ordering::SeqCst) == 0
+                || (!has_peeked && self.producer.is_empty())
+            {
+                break;
+            }
         }
     }
 }
@@ -1881,23 +1922,22 @@ mod tests {
         token: StreamToken,
         method: CommunicationMethod,
         outbound: &MpscQueue<OutboundCmd>,
+        control: &MpscQueue<ControlEvent>,
         wake: Option<Arc<dyn ShardWake>>,
         kill: Arc<AtomicBool>,
-        drain: Arc<AtomicBool>,
-        sink: Option<Arc<dyn FrameSink>>,
-    ) -> (ServerResponder, CancelHandle, DrainHandle) {
-        let cancel = CancelHandle::with_control(token, kill, None, wake.clone(), sink.clone());
-        let drain_h = DrainHandle::new(drain, sink);
-        let responder = ServerResponder::new(
+    ) -> ServerResponder {
+        let cancel = CancelHandle::with_control(token, kill, None, wake.clone(), None);
+        let drain_h = DrainHandle::new(Arc::new(AtomicBool::new(false)), None);
+        ServerResponder::new(
             token,
             method,
             outbound.producer(),
+            control.producer(),
             wake,
-            cancel.clone(),
-            drain_h.clone(),
+            cancel,
+            drain_h,
             ServerResponder::new_shared_state(),
-        );
-        (responder, cancel, drain_h)
+        )
     }
 
     #[test]
@@ -1927,18 +1967,18 @@ mod tests {
         let mut manager = FrameManager::<(), HttpFrame<TestBehavior>>::with_capacity(4);
         let outbound = MpscQueue::<OutboundCmd>::bounded(8);
         let mut out_rx = outbound.consumer();
+        let control = MpscQueue::<ControlEvent>::with_pool(8, 2);
         let token = StreamToken::new(1, 1);
 
         // 1. Ordered checkout.
         let kill1 = Arc::new(AtomicBool::new(false));
-        let (r1, _, _) = make_responder(
+        let r1 = make_responder(
             token,
             CommunicationMethod::SingleResponse,
             &outbound,
+            &control,
             None,
             kill1.clone(),
-            Arc::new(AtomicBool::new(false)),
-            None,
         );
         let mut f1 = checkout_http_frame(
             &mut manager,
@@ -1966,14 +2006,13 @@ mod tests {
 
         // 2. Re-checkout same pooled frame as UNORDERED (different stream hash).
         let kill2 = Arc::new(AtomicBool::new(false));
-        let (r2, _, _) = make_responder(
+        let r2 = make_responder(
             token,
             CommunicationMethod::SingleResponse,
             &outbound,
+            &control,
             None,
             kill2.clone(),
-            Arc::new(AtomicBool::new(false)),
-            None,
         );
         let mut f2 = checkout_http_frame(
             &mut manager,
@@ -2001,14 +2040,13 @@ mod tests {
 
         // 3. Re-checkout same pooled frame as ORDERED again: unordered MUST NOT stick!
         let kill3 = Arc::new(AtomicBool::new(false));
-        let (r3, _, _) = make_responder(
+        let r3 = make_responder(
             token,
             CommunicationMethod::SingleResponse,
             &outbound,
+            &control,
             None,
             kill3.clone(),
-            Arc::new(AtomicBool::new(false)),
-            None,
         );
         let f3 = checkout_http_frame(
             &mut manager,
@@ -2054,15 +2092,14 @@ mod tests {
         ));
 
         // 1. Terminal SingleResponse that does NOT respond -> auto-emits ResponderDropped 500
-        //    and credits 60 bytes (below threshold 100 -> no wakeup yet).
-        let (r1, _, _) = make_responder(
+        //    onto non-refusable ControlInbox and credits 60 bytes (below threshold 100 -> no credit wakeup yet).
+        let r1 = make_responder(
             token,
             CommunicationMethod::SingleResponse,
             &outbound,
+            &control,
             Some(wake.clone()),
             Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(false)),
-            None,
         );
         let mut req_head = RequestHead::new(Method::Get, Piece::from_static(b"/test"));
         req_head.headers = HeaderList::with_capacity(16);
@@ -2093,26 +2130,26 @@ mod tests {
         assert!(f1.execute().is_ok());
         f1.do_finally();
 
-        match out_rx.poll() {
-            Some(OutboundCmd::FailFromFrame {
-                token: t,
+        assert!(out_rx.poll().is_none());
+        assert_eq!(
+            ctrl_rx.poll(),
+            Some(ControlEvent::FailFromFrame {
+                token,
                 origin: ServerErrorOrigin::ResponderDropped,
-            }) => assert_eq!(t, token),
-            other => panic!("expected ResponderDropped FailFromFrame, got {other:?}"),
-        }
+            })
+        );
         assert_eq!(credit.pending_bytes(), 60);
         assert!(ctrl_rx.poll().is_none());
 
         // 2. Next checkout reuses warm HeaderList capacity (>= 16) and runs FailFrame ->
         //    do_finally_with_error emits HandlerFailed and credits 50 more bytes (110 >= 100 -> wakeup!).
-        let (r2, _, _) = make_responder(
+        let r2 = make_responder(
             token,
             CommunicationMethod::SingleResponse,
             &outbound,
+            &control,
             Some(wake.clone()),
             Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(false)),
-            None,
         );
         let mut reused_cap = 0usize;
         let mut f2 = checkout_http_frame_reuse_headers(
@@ -2143,13 +2180,14 @@ mod tests {
         let err = f2.execute().expect_err("FailFrame returns Err");
         f2.do_finally_with_error(err);
 
-        match out_rx.poll() {
-            Some(OutboundCmd::FailFromFrame {
-                token: t,
+        assert!(out_rx.poll().is_none());
+        assert_eq!(
+            ctrl_rx.poll(),
+            Some(ControlEvent::FailFromFrame {
+                token,
                 origin: ServerErrorOrigin::HandlerFailed,
-            }) => assert_eq!(t, token),
-            other => panic!("expected HandlerFailed FailFromFrame, got {other:?}"),
-        }
+            })
+        );
         assert_eq!(
             ctrl_rx.poll(),
             Some(ControlEvent::StreamCreditReplenished { token })
@@ -2167,14 +2205,13 @@ mod tests {
 
         // 3. Dead frame (kill_switch set) running do_finally must NOT emit auto-500.
         let dead_kill = Arc::new(AtomicBool::new(true));
-        let (r3, _, _) = make_responder(
+        let r3 = make_responder(
             token,
             CommunicationMethod::SingleResponse,
             &outbound,
+            &control,
             None,
             dead_kill.clone(),
-            Arc::new(AtomicBool::new(false)),
-            None,
         );
         let f3 = checkout_http_frame(
             &mut manager,
@@ -2195,7 +2232,7 @@ mod tests {
         );
         f3.do_finally();
         assert!(
-            out_rx.poll().is_none(),
+            out_rx.poll().is_none() && ctrl_rx.poll().is_none(),
             "dead frame do_finally must not emit auto-500"
         );
     }
@@ -2204,31 +2241,30 @@ mod tests {
     fn bounded_outbound_refusal_returns_payload_untouched_and_allows_retry() {
         let outbound = MpscQueue::<OutboundCmd>::bounded(1);
         let mut out_rx = outbound.consumer();
+        let control = MpscQueue::<ControlEvent>::with_pool(8, 2);
         let token = StreamToken::new(3, 9);
 
         // Fill the 1-slot bounded outbound queue.
-        let (mut r_fill, _, _) = make_responder(
+        let mut r_fill = make_responder(
             token,
             CommunicationMethod::SingleResponse,
             &outbound,
+            &control,
             None,
             Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(false)),
-            None,
         );
         r_fill
             .respond(ResponseHead::new(200), PieceChain::empty())
             .expect("first slot fits");
 
         // Second responder's respond() is refused with QueueFull, returning (head, body) untouched.
-        let (mut r2, _, _) = make_responder(
+        let mut r2 = make_responder(
             token,
             CommunicationMethod::SingleResponse,
             &outbound,
+            &control,
             None,
             Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(false)),
-            None,
         );
         let body = PieceChain::single(Piece::from_static(b"precious"));
         let err = r2
@@ -2269,28 +2305,43 @@ mod tests {
         assert_eq!(t_err.reason, RefuseReason::QueueFull);
         assert_eq!(t_err.into_payload(), trailers);
 
+        // ClientStreamHandle::complete returns self untouched on QueueFull and succeeds on retry.
+        let c_err = handle.complete().expect_err("queue is full");
+        assert_eq!(c_err.reason, RefuseReason::QueueFull);
+        let handle = c_err.into_payload();
+
         // Drain and verify cancel_handle() remains usable AFTER complete(self).
         let _ = out_rx.poll();
         let cancel_copy = handle.cancel_handle();
-        handle.complete().expect("complete succeeds");
+        handle.complete().expect("complete succeeds on retry");
         assert!(!cancel_copy.is_canceled());
         cancel_copy.cancel();
         assert!(cancel_copy.is_canceled());
         assert!(matches!(out_rx.poll(), Some(OutboundCmd::Complete { .. })));
 
-        // ServerStreamSender open_stream + reset + ClientStreamHandle::error paths.
-        let (mut r_stream, _, _) = make_responder(
+        // ServerStreamSender open_stream + complete/reset refusal returns self untouched.
+        let mut r_stream = make_responder(
             token,
             CommunicationMethod::ServerStream,
             &outbound,
+            &control,
             None,
             Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(false)),
-            None,
         );
         let sender = r_stream
             .open_stream(ResponseHead::new(200))
             .expect("open_stream succeeds");
+        // Outbound queue is still full with OpenStream (capacity 1): complete() and reset() must
+        // both return Refused(QueueFull, self) without altering sender state.
+        let s_comp_err = sender.complete().expect_err("queue is full");
+        assert_eq!(s_comp_err.reason, RefuseReason::QueueFull);
+        let sender = s_comp_err.into_payload();
+        let s_rst_err = sender
+            .reset(ProtocolError::InternalError)
+            .expect_err("queue is full");
+        assert_eq!(s_rst_err.reason, RefuseReason::QueueFull);
+        let sender = s_rst_err.into_payload();
+
         assert!(matches!(
             out_rx.poll(),
             Some(OutboundCmd::OpenStream { .. })
@@ -2304,7 +2355,7 @@ mod tests {
         ));
         sender
             .reset(ProtocolError::InternalError)
-            .expect("reset succeeds");
+            .expect("reset succeeds on retry");
         assert!(matches!(
             out_rx.poll(),
             Some(OutboundCmd::Reset {
@@ -2313,12 +2364,35 @@ mod tests {
             })
         ));
 
+        // ClientStreamHandle::error returns self untouched without tripping cancel on QueueFull.
+        let mut r_fill2 = make_responder(
+            token,
+            CommunicationMethod::SingleResponse,
+            &outbound,
+            &control,
+            None,
+            Arc::new(AtomicBool::new(false)),
+        );
+        r_fill2
+            .respond(ResponseHead::new(200), PieceChain::empty())
+            .expect("fill 1-slot queue");
+
         let client_cancel2 = CancelHandle::new(Arc::new(AtomicBool::new(false)));
         let handle2 = ClientStreamHandle::new(token, outbound.producer(), client_cancel2, None);
         let cancel_copy2 = handle2.cancel_handle();
+        let e_err = handle2
+            .error(StreamClientError::Internal)
+            .expect_err("queue is full");
+        assert_eq!(e_err.reason, RefuseReason::QueueFull);
+        assert!(
+            !cancel_copy2.is_canceled(),
+            "refused ClientStreamHandle::error must not trip kill_switch"
+        );
+        let handle2 = e_err.into_payload();
+        let _ = out_rx.poll();
         handle2
             .error(StreamClientError::Internal)
-            .expect("error succeeds");
+            .expect("error succeeds on retry");
         assert!(cancel_copy2.is_canceled());
         assert!(matches!(
             out_rx.poll(),
@@ -2327,6 +2401,105 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn fail_from_frame_delivers_via_control_inbox_even_when_outbound_is_full() {
+        let mut manager = FrameManager::<(), HttpFrame<TestBehavior>>::with_capacity(2);
+        let outbound = MpscQueue::<OutboundCmd>::bounded(1);
+        let control = MpscQueue::<ControlEvent>::with_pool(8, 2);
+        let mut ctrl_rx = control.consumer();
+        let wake = Arc::new(CountingWake::default());
+        let token = StreamToken::new(9, 4);
+
+        // Fill the 1-slot bounded outbound queue completely so no OutboundCmd can fit.
+        let mut filler = make_responder(
+            token,
+            CommunicationMethod::SingleResponse,
+            &outbound,
+            &control,
+            None,
+            Arc::new(AtomicBool::new(false)),
+        );
+        filler
+            .respond(ResponseHead::new(200), PieceChain::empty())
+            .expect("fill outbound");
+
+        // 1. Auto-500 on ResponderDropped must still enqueue into non-refusable ControlInbox.
+        let r1 = make_responder(
+            token,
+            CommunicationMethod::SingleResponse,
+            &outbound,
+            &control,
+            Some(wake.clone()),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let mut f1 = checkout_http_frame(
+            &mut manager,
+            HttpFrameDispatch {
+                context: TestBehavior::NoResponse,
+                method: CommunicationMethod::SingleResponse,
+                stream_token: token,
+                stream_id_hash: 1,
+                ordered: true,
+                end_of_stream: true,
+                consumed_bytes: 0,
+                kill_switch: None,
+                rng_seed: 1,
+                inbound: ServerInbound::Empty,
+                responder: r1,
+                credit: None,
+            },
+        );
+        assert!(f1.execute().is_ok());
+        f1.do_finally();
+
+        assert_eq!(
+            ctrl_rx.poll(),
+            Some(ControlEvent::FailFromFrame {
+                token,
+                origin: ServerErrorOrigin::ResponderDropped,
+            })
+        );
+        assert_eq!(wake.wakes.load(Ordering::Acquire), 1);
+
+        // 2. HandlerFailed via do_finally_with_error must also bypass full outbound queue.
+        let r2 = make_responder(
+            token,
+            CommunicationMethod::SingleResponse,
+            &outbound,
+            &control,
+            Some(wake.clone()),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let mut f2 = checkout_http_frame(
+            &mut manager,
+            HttpFrameDispatch {
+                context: TestBehavior::FailFrame,
+                method: CommunicationMethod::SingleResponse,
+                stream_token: token,
+                stream_id_hash: 2,
+                ordered: true,
+                end_of_stream: true,
+                consumed_bytes: 0,
+                kill_switch: None,
+                rng_seed: 2,
+                inbound: ServerInbound::Empty,
+                responder: r2,
+                credit: None,
+            },
+        );
+        let err = f2.execute().expect_err("FailFrame returns Err");
+        f2.do_finally_with_error(err);
+
+        assert_eq!(
+            ctrl_rx.poll(),
+            Some(ControlEvent::FailFromFrame {
+                token,
+                origin: ServerErrorOrigin::HandlerFailed,
+            })
+        );
+        assert_eq!(wake.wakes.load(Ordering::Acquire), 2);
     }
 
     #[test]
@@ -2352,6 +2525,11 @@ mod tests {
             .expect("registered");
         assert_eq!(sink.count.load(Ordering::Acquire), 0);
 
+        // Replacing before trigger keeps only the latest frame (bounded(1) slot).
+        cancel
+            .on_cancel(BenchmarkFrame::new(11, None).into_box())
+            .expect("replaced");
+
         // Drain does NOT trigger cancel.
         drain_h.trigger_drain();
         assert!(drain_h.is_draining());
@@ -2362,16 +2540,37 @@ mod tests {
         drain_h.trigger_drain();
         assert_eq!(sink.count.load(Ordering::Acquire), 1);
 
-        // Cancel fires its registered frame.
+        // Cancel fires only the replacement frame (id 11), never the replaced frame (id 10).
         cancel.cancel();
         assert!(cancel.is_canceled());
         assert_eq!(sink.count.load(Ordering::Acquire), 2);
+        let mut sink_rx = sink.frames.consumer();
+        assert_eq!(sink_rx.poll().unwrap().header().id_hash(), 20);
+        assert_eq!(sink_rx.poll().unwrap().header().id_hash(), 11);
+        assert!(sink_rx.poll().is_none());
 
         // Registering after cancel fires immediately.
         cancel
             .on_cancel(BenchmarkFrame::new(30, None).into_box())
             .expect("immediate dispatch");
         assert_eq!(sink.count.load(Ordering::Acquire), 3);
+
+        // Sink refusal on full FrameSink returns Err(frame) instead of silently dropping it.
+        let full_sink = RecordingSink::new(1);
+        full_sink
+            .offer(BenchmarkFrame::new(99, None).into_box())
+            .expect("fill 1-slot sink");
+        let full_cancel = CancelHandle::with_control(
+            StreamToken::new(1, 3),
+            Arc::new(AtomicBool::new(true)),
+            None,
+            None,
+            Some(full_sink),
+        );
+        let refused = full_cancel
+            .on_cancel(BenchmarkFrame::new(40, None).into_box())
+            .expect_err("full sink must return frame untouched");
+        assert_eq!(refused.header().id_hash(), 40);
     }
 
     struct RecordingReceiver {
@@ -2448,6 +2647,18 @@ mod tests {
         assert!(rx_consumer.poll().is_none());
         assert_eq!(source.banked_demand(), 2);
         assert_eq!(wake.wakes.load(Ordering::Acquire), 1);
+
+        // Enqueue while demand (2) is already banked delivers immediately without stranding!
+        source
+            .enqueue(BenchmarkFrame::new(105, None).into_box())
+            .expect("delivers against banked demand 1");
+        source
+            .enqueue(BenchmarkFrame::new(106, None).into_box())
+            .expect("delivers against banked demand 2");
+        assert_eq!(rx_consumer.poll().unwrap().header().id_hash(), 105);
+        assert_eq!(rx_consumer.poll().unwrap().header().id_hash(), 106);
+        assert!(rx_consumer.poll().is_none());
+        assert_eq!(source.banked_demand(), 0);
 
         // Complete delivers on_complete exactly once and refuses further enqueues.
         source.complete();

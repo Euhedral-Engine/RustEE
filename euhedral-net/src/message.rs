@@ -1143,14 +1143,43 @@ impl fmt::Display for HeaderError {
 
 impl Error for HeaderError {}
 
+/// A validated, lowercase, non-known RFC 9110 header name token.
+///
+/// Constructible only through [`HeaderName`] constructors, which enforce non-empty `tchar` bytes,
+/// normalize ASCII uppercase to lowercase, and promote known names to [`HeaderName::Known`]. This
+/// prevents forging reserved framing headers (such as `content-length`), pseudo-headers, CRLF
+/// bytes, or non-UTF-8 bytes via [`HeaderName::Custom`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CustomHeaderName(Piece);
+
+impl CustomHeaderName {
+    /// Returns the validated lowercase ASCII header name bytes.
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+
+    /// Returns the validated lowercase ASCII header name as a `&str`.
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(self.0.as_slice()).expect("CustomHeaderName bytes are validated ASCII")
+    }
+
+    /// Borrows the backing [`Piece`].
+    #[inline]
+    pub fn as_piece(&self) -> &Piece {
+        &self.0
+    }
+}
+
 /// A validated, lowercase ASCII HTTP header name.
 ///
 /// Standard headers are stored inline as [`KnownHeader`]; non-standard headers keep their
-/// validated lowercase bytes in a [`Piece`].
+/// validated lowercase bytes in a [`CustomHeaderName`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum HeaderName {
     Known(KnownHeader),
-    Custom(Piece),
+    Custom(CustomHeaderName),
 }
 
 impl HeaderName {
@@ -1172,7 +1201,7 @@ impl HeaderName {
         for &b in bytes {
             lower.push(b.to_ascii_lowercase());
         }
-        Ok(Self::Custom(Piece::from(lower)))
+        Ok(Self::Custom(CustomHeaderName(Piece::from(lower))))
     }
 
     /// Validates `piece` as an RFC 9110 token. Returns [`HeaderName::Known`] for known names,
@@ -1187,13 +1216,13 @@ impl HeaderName {
             return Ok(Self::Known(known));
         }
         if !bytes.iter().any(|b| b.is_ascii_uppercase()) {
-            return Ok(Self::Custom(piece));
+            return Ok(Self::Custom(CustomHeaderName(piece)));
         }
         let mut lower = Vec::with_capacity(bytes.len());
         for &b in bytes {
             lower.push(b.to_ascii_lowercase());
         }
-        Ok(Self::Custom(Piece::from(lower)))
+        Ok(Self::Custom(CustomHeaderName(Piece::from(lower))))
     }
 
     /// Validates a `'static` string slice as a header name with zero allocation when lowercase or
@@ -1207,7 +1236,7 @@ impl HeaderName {
     pub fn as_bytes(&self) -> &[u8] {
         match self {
             Self::Known(k) => k.as_bytes(),
-            Self::Custom(p) => p.as_slice(),
+            Self::Custom(c) => c.as_bytes(),
         }
     }
 
@@ -1216,9 +1245,7 @@ impl HeaderName {
     pub fn as_str(&self) -> &str {
         match self {
             Self::Known(k) => k.as_str(),
-            Self::Custom(p) => {
-                std::str::from_utf8(p.as_slice()).expect("HeaderName bytes are validated ASCII")
-            }
+            Self::Custom(c) => c.as_str(),
         }
     }
 
@@ -2361,9 +2388,28 @@ mod unit_tests {
         let addr = piece.as_slice().as_ptr().addr();
         let name = HeaderName::from_piece(piece).expect("valid");
         match &name {
-            HeaderName::Custom(stored) => assert_eq!(stored.as_slice().as_ptr().addr(), addr),
+            HeaderName::Custom(stored) => assert_eq!(stored.as_bytes().as_ptr().addr(), addr),
             HeaderName::Known(_) => panic!("expected custom header"),
         }
+
+        // Known names always promote to HeaderName::Known regardless of case or constructor,
+        // and invalid / non-UTF-8 / pseudo-header bytes are refused.
+        assert_eq!(
+            HeaderName::from_piece(Piece::from_static(b"content-length")).expect("known"),
+            HeaderName::Known(KnownHeader::ContentLength)
+        );
+        assert_eq!(
+            HeaderName::from_static("TRANSFER-ENCODING").expect("known"),
+            HeaderName::Known(KnownHeader::TransferEncoding)
+        );
+        assert_eq!(
+            HeaderName::from_bytes(b":path"),
+            Err(HeaderError::InvalidName)
+        );
+        assert_eq!(
+            HeaderName::from_bytes(&[0xff, 0xfe]),
+            Err(HeaderError::InvalidName)
+        );
 
         // Invalid names.
         assert_eq!(HeaderName::from_bytes(b""), Err(HeaderError::InvalidName));
