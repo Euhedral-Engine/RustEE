@@ -14,10 +14,10 @@ use std::time::Duration;
 use std::time::Instant;
 
 use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
-use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason};
 use euhedral_core::generics::{
     DownstreamSlot, KeyPacing, KeySlot, LatticeReceiver, LatticeSource, SourceCell, SourceGuard,
 };
+use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason};
 use euhedral_data_structures::collections::{IndexedHeap, ListHead, ListLink, Slab};
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single, SpscQueue};
 use euhedral_data_structures::sync::HotScope;
@@ -873,7 +873,10 @@ impl Completions {
 
     /// A source like [`new`](Self::new) (or like [`without_lanes`](Self::without_lanes) for `None`) that sends the alive
     /// frames it gives up to `dead_letters` (see [`give_up`](Self::give_up)) instead of dropping them.
-    pub fn with_dead_letters(lanes: Option<&Arc<LanePool>>, dead_letters: DeadLetterHandle) -> Arc<Self> {
+    pub fn with_dead_letters(
+        lanes: Option<&Arc<LanePool>>,
+        dead_letters: DeadLetterHandle,
+    ) -> Arc<Self> {
         Self::build(lanes.map(Arc::downgrade), Clock::wall(), Some(dead_letters))
     }
 
@@ -1061,11 +1064,7 @@ impl Completions {
                         Ordering::Acquire,
                     )
                     .is_ok();
-                give_up(
-                    frame,
-                    self.dead_letters.as_ref(),
-                    reason.filter(|_| armed),
-                );
+                give_up(frame, self.dead_letters.as_ref(), reason.filter(|_| armed));
             }
             Waits::Pending(pending) => {
                 run_guarded(|| drop(pending), "Completions Pending drop");
@@ -1274,7 +1273,10 @@ impl Completions {
     /// counted by [`pending`](Self::pending), and debug builds panic.
     pub fn after_marker(&self, marker: Marker, frame: FrameBox) {
         if self.lanes.is_none() {
-            self.cancel(Waits::Marker(marker, frame), Some(DeadLetterReason::SourceCompleted));
+            self.cancel(
+                Waits::Marker(marker, frame),
+                Some(DeadLetterReason::SourceCompleted),
+            );
             debug_assert!(
                 false,
                 "a marker registered on a Completions without lanes (its frame was cancelled)"
@@ -2041,12 +2043,15 @@ impl LatticeSource for Completions {
 // The tests' own threads register, complete and poll, as lattice workers would.
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 mod tests {
+    use std::cell::RefCell;
     use std::sync::atomic::AtomicU64;
     use std::sync::{Mutex, OnceLock, PoisonError};
     use std::thread::{self, ThreadId};
     use std::time::Duration;
 
     use euhedral_core::frames::FrameHeader;
+    use euhedral_core::generics::AbstractExecutor;
+    use euhedral_core::impls::DefaultExecutor;
 
     use super::*;
     use crate::{DeviceQueue, LaneId, QueueId};
@@ -2124,11 +2129,19 @@ mod tests {
     }
 
     /// One poll by hand: what the poll frame does, then a pull of what it found.
+    thread_local! {
+        /// The frames `poll` took out, held until the test's thread ends: a frame emitted is not a frame ended.
+        static EMITTED: RefCell<Vec<FrameBox>> = const { RefCell::new(Vec::new()) };
+    }
+
     fn poll(completions: &Completions) -> Vec<u64> {
         completions.reap();
         let mut out = Vec::new();
         completions.pull(
-            &mut |frame| out.push(frame.header().id_hash()),
+            &mut |frame| {
+                out.push(frame.header().id_hash());
+                EMITTED.with_borrow_mut(|kept| kept.push(frame));
+            },
             &mut |_| false,
             u64::MAX,
         );
@@ -2218,19 +2231,20 @@ mod tests {
     }
 
     /// A continuation of one ordered chain (the routing hash `chain`), told apart by its `tag`: it adds the tag to
-    /// `ran` when it ends, which is how the order it was handed out in shows.
+    /// `ran` when it is dropped, which is how the order it was handed out in shows.
     struct Linked {
         tag: u64,
         ran: Arc<Mutex<Vec<u64>>>,
     }
 
-    impl Frame for Linked {
-        fn do_finally(frame: TypedFrame<Self>) {
-            frame
-                .ran
+    impl Frame for Linked {}
+
+    impl Drop for Linked {
+        fn drop(&mut self) {
+            self.ran
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .push(frame.tag);
+                .push(self.tag);
         }
     }
 
@@ -2274,7 +2288,11 @@ mod tests {
     /// One poll by hand, ending each continuation that comes out.
     fn poll_ending(completions: &Completions) {
         completions.reap();
-        completions.pull(&mut |frame| frame.do_finally(), &mut |_| false, u64::MAX);
+        completions.pull(
+            &mut |frame| DefaultExecutor::new().run(frame),
+            &mut |_| false,
+            u64::MAX,
+        );
     }
 
     /// A lane that moves on between two reads of it: the first read says nothing is done, every later one says
@@ -2734,7 +2752,7 @@ mod tests {
         assert_eq!(poll(&completions), [5]);
     }
 
-    /// A frame that records that its `do_finally` ran.
+    /// A frame that records that it ended (was dropped).
     struct Finished {
         executed: Arc<AtomicBool>,
         finished: Arc<AtomicBool>,
@@ -2748,9 +2766,11 @@ mod tests {
             self.executed.store(true, Ordering::Release);
             Ok(())
         }
+    }
 
-        fn do_finally(frame: TypedFrame<Self>) {
-            frame.finished.store(true, Ordering::Release);
+    impl Drop for Finished {
+        fn drop(&mut self) {
+            self.finished.store(true, Ordering::Release);
         }
     }
 
@@ -3180,15 +3200,17 @@ mod tests {
         assert_eq!(leaks.load(Ordering::Acquire), 0);
     }
 
-    /// A frame whose lifecycle ends are counted (`do_finally`), and who got it: a test's `ends`
+    /// A frame whose ends are counted (its drop), and who got it: a test's `ends`
     /// must come to exactly one per frame, whichever of emitted or cancelled it was.
     struct Counted {
         ends: Arc<AtomicUsize>,
     }
 
-    impl Frame for Counted {
-        fn do_finally(frame: TypedFrame<Self>) {
-            frame.ends.fetch_add(1, Ordering::AcqRel);
+    impl Frame for Counted {}
+
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            self.ends.fetch_add(1, Ordering::AcqRel);
         }
     }
 
@@ -3216,7 +3238,7 @@ mod tests {
         completions.pull(
             &mut |frame| {
                 emitted += 1;
-                frame.do_finally();
+                DefaultExecutor::new().run(frame);
             },
             &mut |_| false,
             u64::MAX,
@@ -3254,7 +3276,7 @@ mod tests {
         completions.pull(
             &mut |frame| {
                 seen.push(frame.header().id_hash());
-                frame.do_finally();
+                DefaultExecutor::new().run(frame);
             },
             &mut |_| false,
             u64::MAX,
@@ -3440,9 +3462,8 @@ mod tests {
     }
 
     impl LatticeReceiver for Finisher {
-        fn push(&self, mut frame: FrameBox) {
-            frame.execute().unwrap();
-            frame.do_finally();
+        fn push(&self, frame: FrameBox) {
+            DefaultExecutor::new().run(frame);
         }
 
         fn on_complete(&self) {}
@@ -3896,12 +3917,10 @@ mod tests {
         fn run(&self) -> usize {
             let frames = std::mem::take(&mut *self.frames.lock().unwrap());
             let n = frames.len();
-            for mut frame in frames {
+            for frame in frames {
                 IN_FRAME.set(true);
-                let ran = frame.execute();
+                DefaultExecutor::new().run(frame);
                 IN_FRAME.set(false);
-                ran.unwrap();
-                frame.do_finally();
             }
             n
         }
@@ -4499,7 +4518,11 @@ mod tests {
                 .recv_timeout(Duration::from_secs(10))
                 .expect("the scan reached the blocking entry");
             // The scan is inside the second entry's query: the first entry's frame was emitted before it.
-            completions.pull(&mut |frame| frame.do_finally(), &mut |_| false, 1);
+            completions.pull(
+                &mut |frame| DefaultExecutor::new().run(frame),
+                &mut |_| false,
+                1,
+            );
             let ran_with = seen.load(Ordering::Acquire);
             // Moved into this closure, so a failed assertion above drops it and the scan's wait ends at once.
             drop(go_tx);
@@ -4528,7 +4551,7 @@ mod tests {
         PayloadDrop(Arc<AtomicUsize>),
     }
 
-    /// A frame that records `execute` and `do_finally` order, optionally panicking in `do_finally`.
+    /// A frame that records `execute` and drop order, optionally panicking in its drop.
     struct DropProbeFrame {
         tag: u64,
         executed: Arc<AtomicUsize>,
@@ -4541,16 +4564,17 @@ mod tests {
             self.executed.fetch_add(1, Ordering::AcqRel);
             Ok(())
         }
+    }
 
-        fn do_finally(frame: TypedFrame<Self>) {
-            frame
-                .finalized
+    impl Drop for DropProbeFrame {
+        fn drop(&mut self) {
+            self.finalized
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .push(frame.tag);
-            match &frame.panic_kind {
+                .push(self.tag);
+            match &self.panic_kind {
                 FinalizerPanic::None => {}
-                FinalizerPanic::Message => panic!("finalizer {} panicked", frame.tag),
+                FinalizerPanic::Message => panic!("finalizer {} panicked", self.tag),
                 FinalizerPanic::PayloadDrop(drops) => {
                     panic::panic_any(PanicOnDropPayload {
                         drops: drops.clone(),
@@ -4952,7 +4976,7 @@ mod tests {
             &mut |frame| {
                 emitted.push(frame.header().id_hash());
                 alive.push(frame.header().is_alive());
-                frame.do_finally();
+                DefaultExecutor::new().run(frame);
             },
             &mut |_| false,
             u64::MAX,
@@ -4982,54 +5006,23 @@ mod tests {
         const PUSHES: usize = 8;
         let a = Completions::without_lanes();
         let b = Completions::without_lanes();
-        let hands_a = Arc::new(Hands::default());
-        let hands_b = Arc::new(Hands::default());
-        a.clone().add_downstream(hands_a.clone());
-        b.clone().add_downstream(hands_b.clone());
-
-        a.after(Box::new(Token::default()), tagged(1));
-        b.after(Box::new(Token::default()), tagged(2));
-
-        let mut seq_a = Vec::with_capacity(PUSHES);
-        let mut seq_b = Vec::with_capacity(PUSHES);
-        let mut id_a = None;
-        let mut id_b = None;
-
-        for _ in 0..PUSHES {
-            a.request(1);
-            b.request(1);
-            let mut frames_a = std::mem::take(&mut *hands_a.frames.lock().unwrap());
-            let mut frames_b = std::mem::take(&mut *hands_b.frames.lock().unwrap());
-            assert_eq!(frames_a.len(), 1);
-            assert_eq!(frames_b.len(), 1);
-            let fa = frames_a.remove(0);
-            let fb = frames_b.remove(0);
-
-            assert!(!fa.header().is_ordered(), "poll frame must be unordered");
-            assert!(!fb.header().is_ordered(), "poll frame must be unordered");
-            if let Some(expected) = id_a {
-                assert_eq!(fa.header().id_hash(), expected);
-            } else {
-                id_a = Some(fa.header().id_hash());
-            }
-            if let Some(expected) = id_b {
-                assert_eq!(fb.header().id_hash(), expected);
-            } else {
-                id_b = Some(fb.header().id_hash());
-            }
-            seq_a.push(fa.header().routing_hash());
-            seq_b.push(fb.header().routing_hash());
-
-            // Recycling homes the key frame without executing a reap or entering pacing back-off.
-            fa.do_finally();
-            fb.do_finally();
-        }
+        let mut key_a = PollFrame::new(Arc::downgrade(&a));
+        let mut key_b = PollFrame::new(Arc::downgrade(&b));
 
         assert_ne!(
-            id_a.unwrap(),
-            id_b.unwrap(),
+            key_a.header().id_hash(),
+            key_b.header().id_hash(),
             "distinct Completions sources must not share a key-frame id hash"
         );
+        let (mut seq_a, mut seq_b) = (Vec::with_capacity(PUSHES), Vec::with_capacity(PUSHES));
+        for _ in 0..PUSHES {
+            PollFrame::arm(&mut key_a);
+            PollFrame::arm(&mut key_b);
+            seq_a.push(key_a.header().routing_hash());
+            seq_b.push(key_b.header().routing_hash());
+        }
+        assert!(!key_a.header().is_ordered(), "poll frame must be unordered");
+        assert!(!key_b.header().is_ordered(), "poll frame must be unordered");
         for k in 0..PUSHES {
             assert_ne!(
                 seq_a[k], seq_b[k],
@@ -5265,23 +5258,22 @@ mod tests {
             self.executes.fetch_add(1, Ordering::AcqRel);
             Ok(())
         }
+    }
 
-        fn do_finally(frame: TypedFrame<Self>) {
-            frame.finals.fetch_add(1, Ordering::AcqRel);
+    impl Drop for TimerProbe {
+        fn drop(&mut self) {
+            self.finals.fetch_add(1, Ordering::AcqRel);
         }
     }
 
-    /// Reaps once, pulls all ready frames, and runs `execute` + `do_finally` on each.
+    /// Reaps once, pulls all ready frames, and runs each through an executor.
     fn reap_and_run(completions: &Completions) -> Vec<u64> {
         completions.reap();
         let mut ids = Vec::new();
         completions.pull(
-            &mut |mut frame| {
+            &mut |frame| {
                 ids.push(frame.header().id_hash());
-                if frame.header().is_alive() {
-                    let _ = frame.execute();
-                }
-                frame.do_finally();
+                DefaultExecutor::new().run(frame);
             },
             &mut |_| false,
             u64::MAX,

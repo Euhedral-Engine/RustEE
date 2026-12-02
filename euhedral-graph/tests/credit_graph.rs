@@ -71,7 +71,7 @@ use euhedral_core::flow_control::RoutingPolicy;
 use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::generics::LatticeSource;
-use euhedral_core::impls::BaseCloneableObject;
+use euhedral_core::impls::{BaseCloneableObject, DefaultExecutor};
 use euhedral_core::ingest::{IngestSink, QueueIngestSink};
 use euhedral_graph::testing::{FakeDevice, StepClock};
 use euhedral_graph::{
@@ -162,25 +162,17 @@ impl AbstractExecutor for TimingExecutor {
     }
 
     fn execute(&self, frame: &mut FrameBox) -> Result<(), FrameError> {
-        frame.execute()
+        AbstractExecutor::execute(&DefaultExecutor::new(), frame)
     }
 
     fn hook_on_clone(&self, cpu: Option<usize>) -> Self {
         Self { cpu }
     }
 
-    fn run(&self, mut frame: FrameBox) {
+    fn run(&self, frame: FrameBox) {
         let (v0, i0) = switches();
         let started = Instant::now();
-        if !frame.is_alive() {
-            frame.do_finally();
-        } else {
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| frame.execute())) {
-                Ok(Ok(())) | Ok(Err(FrameError::Cancelled)) => frame.do_finally(),
-                Ok(Err(error)) => frame.do_finally_with_error(error),
-                Err(_) => frame.do_finally_with_error(FrameError::failed("the frame panicked")),
-            }
-        }
+        DefaultExecutor::new().run(frame);
         let took = started.elapsed();
         let (v1, i1) = switches();
         let s = stats();
@@ -565,7 +557,7 @@ impl Ctx {
 
     fn offer(&self, frame: FrameBox) {
         if let Err(frame) = self.stages.offer(frame) {
-            frame.do_finally();
+            drop(frame);
         }
     }
 

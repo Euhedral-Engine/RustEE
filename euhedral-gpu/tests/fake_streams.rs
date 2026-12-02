@@ -9,6 +9,8 @@
     reason = "peer threads stand in for the lattice's workers, each owning a stream"
 )]
 
+use euhedral_core::generics::AbstractExecutor;
+use euhedral_core::impls::DefaultExecutor;
 use std::sync::{Arc, Mutex};
 
 use euhedral_gpu::fake::{FakeFault, FakeGpu, FakeOp, FakeStream};
@@ -359,9 +361,8 @@ fn a_poisoned_device_still_emits_retire_into_continuations() {
         }
         completions.reap();
         emitted += completions.pull(
-            &mut |mut frame| {
-                frame.execute().unwrap();
-                frame.do_finally();
+            &mut |frame| {
+                DefaultExecutor::new().run(frame);
             },
             &mut |_| false,
             u64::MAX,

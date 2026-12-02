@@ -15,6 +15,8 @@
 
 mod common;
 
+use euhedral_core::generics::AbstractExecutor;
+use euhedral_core::impls::DefaultExecutor;
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -41,12 +43,10 @@ impl Keep {
     fn run(&self) -> usize {
         let frames = std::mem::take(&mut *self.frames.lock().unwrap());
         let n = frames.len();
-        for mut frame in frames {
+        for frame in frames {
             IN_FRAME.set(true);
-            let ran = frame.execute();
+            DefaultExecutor::new().run(frame);
             IN_FRAME.set(false);
-            ran.unwrap();
-            frame.do_finally();
         }
         n
     }

@@ -10,12 +10,14 @@
 
 mod common;
 
+use euhedral_core::generics::AbstractExecutor;
+use euhedral_core::impls::DefaultExecutor;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex, PoisonError};
 use std::time::Duration;
 
 use common::cuda_support::{Pinned, device_word, gpu, module, wait_until, zero};
-use euhedral_core::frames::{FrameBox, FrameError};
+use euhedral_core::frames::FrameBox;
 use euhedral_core::generics::{FrameSink, LatticeSource};
 use euhedral_data_structures::queues::{Consumer, MpmcQueue, Multi, Producer};
 use euhedral_gpu::cuda::{CudaGpu, CudaKernel, CudaQueue};
@@ -128,15 +130,8 @@ impl FrameSink for Sink {
     }
 }
 
-fn run_frame(mut frame: FrameBox) {
-    if !frame.is_alive() {
-        frame.do_finally();
-        return;
-    }
-    match frame.execute() {
-        Ok(()) | Err(FrameError::Cancelled) => frame.do_finally(),
-        Err(error) => frame.do_finally_with_error(error),
-    }
+fn run_frame(frame: FrameBox) {
+    DefaultExecutor::new().run(frame);
 }
 
 /// A quantum: the device word its stages work on, and what they hold for their work.

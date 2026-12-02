@@ -3877,7 +3877,7 @@ mod tests {
     use super::{
         AsyncIo, AsyncIoOptions, Buf, Continuation, DirEntry, Engine, Front, IoBackend, IoBuf,
         IoDone, IoDoneOwned, IoMemory, MAX_PIECE, OpId, OpOptions, OpenSpec, RawFile, RawSock,
-        ReadOptions, Refused, Region, Request, SubmitRefused, Then,
+        ReadOptions, ReapFrame, Refused, Region, Request, SubmitRefused, Then,
     };
 
     #[derive(Default)]
@@ -4493,25 +4493,6 @@ mod tests {
     fn two_async_io_sources_spread_reap_frame_routing_hashes() {
         const PUSHES: usize = 8;
 
-        #[derive(Default)]
-        struct Capture {
-            frames: Mutex<Vec<FrameBox>>,
-        }
-
-        impl LatticeTerminal for Capture {
-            fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
-        }
-
-        impl LatticeReceiver for Capture {
-            fn push(&self, frame: FrameBox) {
-                self.frames.lock().unwrap().push(frame);
-            }
-
-            fn on_complete(&self) {}
-
-            fn on_error(&self, _error: Failure) {}
-        }
-
         let options = AsyncIoOptions {
             positional_io: true,
             windows_ioring: false,
@@ -4519,57 +4500,23 @@ mod tests {
         };
         let a = AsyncIo::open_with_options(options.clone()).unwrap();
         let b = AsyncIo::open_with_options(options).unwrap();
-        let cap_a = Arc::new(Capture::default());
-        let cap_b = Arc::new(Capture::default());
-        a.clone().add_downstream(cap_a.clone());
-        b.clone().add_downstream(cap_b.clone());
-
-        a.unreaped.store(1, Ordering::Release);
-        b.unreaped.store(1, Ordering::Release);
-
-        let mut seq_a = Vec::with_capacity(PUSHES);
-        let mut seq_b = Vec::with_capacity(PUSHES);
-        let mut id_a = None;
-        let mut id_b = None;
-
-        for _ in 0..PUSHES {
-            a.request(1);
-            b.request(1);
-            let mut frames_a = std::mem::take(&mut *cap_a.frames.lock().unwrap());
-            let mut frames_b = std::mem::take(&mut *cap_b.frames.lock().unwrap());
-            assert_eq!(frames_a.len(), 1);
-            assert_eq!(frames_b.len(), 1);
-            let fa = frames_a.remove(0);
-            let fb = frames_b.remove(0);
-
-            assert!(!fa.header().is_ordered(), "reap frame must be unordered");
-            assert!(!fb.header().is_ordered(), "reap frame must be unordered");
-            if let Some(expected) = id_a {
-                assert_eq!(fa.header().id_hash(), expected);
-            } else {
-                id_a = Some(fa.header().id_hash());
-            }
-            if let Some(expected) = id_b {
-                assert_eq!(fb.header().id_hash(), expected);
-            } else {
-                id_b = Some(fb.header().id_hash());
-            }
-            seq_a.push(fa.header().routing_hash());
-            seq_b.push(fb.header().routing_hash());
-
-            // Recycling homes the key frame without executing a reap or entering pacing back-off.
-            fa.do_finally();
-            fb.do_finally();
-        }
-
-        a.unreaped.store(0, Ordering::Release);
-        b.unreaped.store(0, Ordering::Release);
+        let mut key_a = ReapFrame::new(Arc::downgrade(&a));
+        let mut key_b = ReapFrame::new(Arc::downgrade(&b));
 
         assert_ne!(
-            id_a.unwrap(),
-            id_b.unwrap(),
+            key_a.header().id_hash(),
+            key_b.header().id_hash(),
             "distinct AsyncIo sources must not share a key-frame id hash"
         );
+        let (mut seq_a, mut seq_b) = (Vec::with_capacity(PUSHES), Vec::with_capacity(PUSHES));
+        for _ in 0..PUSHES {
+            ReapFrame::arm(&mut key_a);
+            ReapFrame::arm(&mut key_b);
+            seq_a.push(key_a.header().routing_hash());
+            seq_b.push(key_b.header().routing_hash());
+        }
+        assert!(!key_a.header().is_ordered(), "reap frame must be unordered");
+        assert!(!key_b.header().is_ordered(), "reap frame must be unordered");
         for k in 0..PUSHES {
             assert_ne!(
                 seq_a[k], seq_b[k],

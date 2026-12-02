@@ -228,6 +228,7 @@ fn dropping_the_source_ends_every_item_it_still_holds() {
     assert_eq!(rig.received(0), vec![10, 11]);
     assert_eq!(rig.sources[0].ready_len(), 1);
     assert_eq!(probe.ran(), vec![1, 10, 11, 12, 3], "item 4 never ran");
+    let pushed = rig.received(0).len();
     drop(rig);
     assert_eq!(
         probe.dropped.load(Ordering::SeqCst),
@@ -235,9 +236,14 @@ fn dropping_the_source_ends_every_item_it_still_holds() {
         "every item was dropped"
     );
     assert_eq!(
-        probe.errored.load(Ordering::SeqCst),
-        1,
-        "the unpushed frame was ended"
+        probe.ends.dropped.load(Ordering::SeqCst),
+        pushed + 1,
+        "the pushed frames went with their receiver, and the unpushed frame was dropped"
+    );
+    assert_eq!(
+        probe.ends.lifecycle.load(Ordering::SeqCst),
+        0,
+        "no lifecycle method of the unpushed frame ran"
     );
 }
 
@@ -907,9 +913,14 @@ fn complete_while_a_request_is_inside_an_item_completes_once_and_pushes_nothing(
     let probe = rig.probe.clone();
     drop(rig);
     assert_eq!(
-        probe.errored.load(Ordering::SeqCst),
+        probe.ends.dropped.load(Ordering::SeqCst),
         1,
-        "the unpushed frame was ended"
+        "the unpushed frame was dropped"
+    );
+    assert_eq!(
+        probe.ends.lifecycle.load(Ordering::SeqCst),
+        0,
+        "no lifecycle method of the unpushed frame ran"
     );
 }
 
@@ -983,13 +994,19 @@ fn a_panicking_submitter_shutdown_still_ends_the_items_and_ready_frames() {
     rig.deliver(rig.job(3).need(9), rig.lane(0));
     rig.sources[0].request(1);
     assert_eq!(rig.sources[0].ready_len(), 1);
+    let pushed = rig.received(0).len();
     rig.fake.panic_on_drop(LaneId(0));
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(rig)));
     assert!(result.is_err(), "the shutdown's panic still surfaces");
     assert_eq!(
-        probe.errored.load(Ordering::SeqCst),
-        1,
-        "the ready frame was ended"
+        probe.ends.dropped.load(Ordering::SeqCst),
+        pushed + 1,
+        "the pushed frame went with its receiver, and the ready frame was dropped"
+    );
+    assert_eq!(
+        probe.ends.lifecycle.load(Ordering::SeqCst),
+        0,
+        "no lifecycle method of the ready frame ran"
     );
     assert_eq!(
         probe.dropped.load(Ordering::SeqCst),

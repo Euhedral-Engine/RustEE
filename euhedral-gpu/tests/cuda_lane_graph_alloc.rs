@@ -14,6 +14,8 @@
 #[path = "common/skip.rs"]
 mod skip;
 
+use euhedral_core::generics::AbstractExecutor;
+use euhedral_core::impls::DefaultExecutor;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -86,15 +88,8 @@ impl FrameSink for Sink {
     }
 }
 
-fn run_frame(mut frame: FrameBox) {
-    if !frame.is_alive() {
-        frame.do_finally();
-        return;
-    }
-    match frame.execute() {
-        Ok(()) | Err(FrameError::Cancelled) => frame.do_finally(),
-        Err(error) => frame.do_finally_with_error(error),
-    }
+fn run_frame(frame: FrameBox) {
+    DefaultExecutor::new().run(frame);
 }
 
 thread_local! {

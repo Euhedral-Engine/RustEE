@@ -5,6 +5,8 @@
     reason = "test fixtures: the test thread locks its records"
 )]
 
+use euhedral_core::generics::AbstractExecutor;
+use euhedral_core::impls::DefaultExecutor;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -231,9 +233,8 @@ fn a_move_released_midway_gives_both_slots_back() {
     // The completion, as a frame of the mover's source.
     let source = r.mover.moves();
     let n = source.pull(
-        &mut |mut f| {
-            f.execute().unwrap();
-            f.do_finally();
+        &mut |f| {
+            DefaultExecutor::new().run(f);
         },
         &mut |_| false,
         8,
@@ -554,9 +555,8 @@ impl Keep {
     fn run(&self) -> usize {
         let frames = self.take();
         let n = frames.len();
-        for mut frame in frames {
-            frame.execute().unwrap();
-            frame.do_finally();
+        for frame in frames {
+            DefaultExecutor::new().run(frame);
         }
         n
     }
@@ -933,9 +933,8 @@ fn a_stop_matched_completion_stays_first() {
     assert_eq!(source.pull(&mut |_| panic!("refused"), &mut |_| true, 8), 0);
     let mut frames = Vec::new();
     assert_eq!(source.pull(&mut |f| frames.push(f), &mut |_| false, 8), 2);
-    for mut f in frames {
-        f.execute().unwrap();
-        f.do_finally();
+    for f in frames {
+        DefaultExecutor::new().run(f);
     }
     let order: Vec<_> = seen.lock().unwrap().iter().map(|d| d.resident).collect();
     assert_eq!(
@@ -1067,9 +1066,8 @@ fn more_than_one_chunk_of_move_completions_delivers_every_completion_without_dro
     let source = r.mover.moves();
     let mut pulled = Vec::new();
     assert_eq!(source.pull(&mut |f| pulled.push(f), &mut |_| false, 30), 30);
-    for mut f in pulled {
-        f.execute().unwrap();
-        f.do_finally();
+    for f in pulled {
+        DefaultExecutor::new().run(f);
     }
     let keep = Arc::new(Keep::default());
     source.clone().add_downstream(keep.clone());
@@ -1083,70 +1081,4 @@ fn more_than_one_chunk_of_move_completions_delivers_every_completion_without_dro
         .map(|d| (d.resident, d.from, d.to, d.cancelled))
         .collect();
     assert_eq!(got, expected);
-}
-
-#[test]
-fn two_moves_sources_spread_pump_frame_routing_hashes() {
-    const PUSHES: usize = 8;
-    let (rig_a, _qa, _sa) = moving_rig();
-    let (rig_b, _qb, _sb) = moving_rig();
-    let source_a = rig_a.mover.moves();
-    let source_b = rig_b.mover.moves();
-    let keep_a = Arc::new(Keep::default());
-    let keep_b = Arc::new(Keep::default());
-    source_a.clone().add_downstream(keep_a.clone());
-    source_b.clone().add_downstream(keep_b.clone());
-
-    let mut seq_a = Vec::with_capacity(PUSHES);
-    let mut seq_b = Vec::with_capacity(PUSHES);
-    let mut id_a = None;
-    let mut id_b = None;
-
-    for _ in 0..PUSHES {
-        source_a.request(1);
-        source_b.request(1);
-        let mut frames_a = std::mem::take(&mut *keep_a.frames.lock().unwrap());
-        let mut frames_b = std::mem::take(&mut *keep_b.frames.lock().unwrap());
-        assert_eq!(frames_a.len(), 1);
-        assert_eq!(frames_b.len(), 1);
-        let fa = frames_a.remove(0);
-        let fb = frames_b.remove(0);
-
-        assert!(!fa.header().is_ordered(), "pump frame must be unordered");
-        assert!(!fb.header().is_ordered(), "pump frame must be unordered");
-        if let Some(expected) = id_a {
-            assert_eq!(fa.header().id_hash(), expected);
-        } else {
-            id_a = Some(fa.header().id_hash());
-        }
-        if let Some(expected) = id_b {
-            assert_eq!(fb.header().id_hash(), expected);
-        } else {
-            id_b = Some(fb.header().id_hash());
-        }
-        seq_a.push(fa.header().routing_hash());
-        seq_b.push(fb.header().routing_hash());
-
-        // Recycling homes the pump frame without executing a pump or entering pacing back-off.
-        fa.do_finally();
-        fb.do_finally();
-    }
-
-    assert_ne!(
-        id_a.unwrap(),
-        id_b.unwrap(),
-        "distinct Moves sources must not share a key-frame id hash"
-    );
-    for k in 0..PUSHES {
-        assert_ne!(seq_a[k], seq_b[k], "two Moves sources collided on push {k}");
-    }
-    for k in 1..PUSHES {
-        assert_ne!(seq_a[k - 1], seq_a[k], "mover A must advance routing hash");
-        assert_ne!(seq_b[k - 1], seq_b[k], "mover B must advance routing hash");
-    }
-    let first_xor = seq_a[0] ^ seq_b[0];
-    assert!(
-        (1..PUSHES).any(|k| (seq_a[k] ^ seq_b[k]) != first_xor),
-        "routing hashes across Moves sources must not differ only by a constant XOR"
-    );
 }

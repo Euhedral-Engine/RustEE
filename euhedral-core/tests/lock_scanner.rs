@@ -755,8 +755,10 @@ fn attribute_scope(text: &str, from: usize, inner: bool) -> &str {
     &text[from..]
 }
 
-/// The lifecycle method `code` calls (`.name(` or `::name(`), if any.
+/// The lifecycle method `code` calls (`.name(` or `::name(`), if any. An executor's own `AbstractExecutor::execute(`
+/// runs a frame under a lattice executor, which the ban allows, so that spelling is not a call of the frame's.
 fn calls_lifecycle(code: &str) -> Option<&'static str> {
+    let code = code.replace("AbstractExecutor::execute(", "");
     LIFECYCLE_METHODS.iter().copied().find(|method| {
         [".", "::"].iter().any(|prefix| {
             code.contains(&format!("{prefix}{method}("))
@@ -984,6 +986,8 @@ fn the_clippy_check_finds_a_dropped_path_a_ruined_core_file_and_a_covering_allow
     assert!(!module.inner);
     let elsewhere = "#[allow(clippy::disallowed_methods, reason = \"x\")]\nfn a() { park(); }\nfn b(f: F) { f.do_finally(); }\n";
     assert!(allow_reach("a.rs", elsewhere).problems.is_empty());
+    let executor = "#[allow(clippy::disallowed_methods)]\nfn a(e: &E, f: &mut F) { AbstractExecutor::execute(e, f); }\n";
+    assert!(allow_reach("a.rs", executor).problems.is_empty());
     let mut commented = String::from("#[allow(clippy::disallowed_methods)]\nfn a() {}\n");
     commented.push_str("// f.execute();\n");
     assert!(allow_reach("a.rs", &commented).problems.is_empty());

@@ -218,7 +218,8 @@ impl<T: Drive> Frame for Post<T> {
 #[cfg(test)]
 mod tests {
     use euhedral_core::frames::Failure;
-    use euhedral_core::generics::LatticeTerminal;
+    use euhedral_core::generics::{AbstractExecutor, LatticeTerminal};
+    use euhedral_core::impls::DefaultExecutor;
 
     use super::*;
 
@@ -320,15 +321,15 @@ mod tests {
         a.clone().add_downstream(cap_a);
         b.clone().add_downstream(cap_b);
 
-        a.station.post(1);
-        b.station.post(2);
-
         let mut seq_a = Vec::with_capacity(PUSHES);
         let mut seq_b = Vec::with_capacity(PUSHES);
         let mut id_a = None;
         let mut id_b = None;
 
         for _ in 0..PUSHES {
+            // Running a key frame drains its inbox, so each round has an event of its own.
+            a.station.post(1);
+            b.station.post(2);
             a.request(1);
             b.request(1);
             let fa = rx_a.poll().expect("station A pushed its key frame");
@@ -353,9 +354,9 @@ mod tests {
             seq_a.push(fa.header().routing_hash());
             seq_b.push(fb.header().routing_hash());
 
-            // Recycling homes each key frame without draining its inbox.
-            fa.do_finally();
-            fb.do_finally();
+            // Running a key frame homes it.
+            DefaultExecutor::new().run(fa);
+            DefaultExecutor::new().run(fb);
         }
 
         assert_ne!(
@@ -385,12 +386,13 @@ mod tests {
         );
 
         // Dropping a key frame without running homes a replacement keeping the station's id hash.
+        a.station.post(1);
         a.request(1);
         let dropped = rx_a.poll().expect("station A pushed key frame");
         drop(dropped);
         a.request(1);
         let replacement = rx_a.poll().expect("station A pushed replacement key frame");
         assert_eq!(replacement.header().id_hash(), id_a.unwrap());
-        replacement.do_finally();
+        DefaultExecutor::new().run(replacement);
     }
 }
