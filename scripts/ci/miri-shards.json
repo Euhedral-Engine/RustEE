@@ -293,5 +293,13 @@
   "commands": [
    "cargo miri test -p euhedral-io --lib -- vectored::tests:: udp::tests:: ktls::tests::"
   ]
+ },
+ {
+  "name": "net: core, h1, h2, and h3 codecs",
+  "crate": "euhedral-net",
+  "seeds": 1,
+  "commands": [
+   "cargo miri test -p euhedral-net --lib -- piece::tests:: message::unit_tests:: error::tests:: proto::tests:: proto::h1::tests:: proto::h2::frame::tests:: proto::h2::hpack::tests:: proto::h2::tests:: proto::h3::frame::tests:: proto::h3::qpack::tests::"
+  ]
  }
 ]
