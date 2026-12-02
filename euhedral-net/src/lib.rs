@@ -14,6 +14,7 @@ pub mod frame;
 pub mod message;
 pub mod parse;
 pub mod piece;
+pub mod proto;
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 pub mod server;
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
