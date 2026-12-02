@@ -20,13 +20,13 @@
 //! drops the frame plainly.
 
 use crate::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
-use crate::generics::{DownstreamSlot, LatticeReceiver, LatticeSource, SourceCell};
+use crate::generics::{DownstreamSlot, LatticeReceiver, LatticeSource, SourceCell, SourceGuard};
 use crate::impls::{FrameFactory, FrameManager, Recycler};
 use euhedral_data_structures::queues::queue_utils::MAX_SIZE;
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use std::error::Error;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering, fence};
 use std::sync::{Arc, Weak};
 
 type Handler = Arc<dyn Fn(FrameBox, DeadLetterReason) + Send + Sync>;
@@ -129,11 +129,45 @@ struct DeadLetter {
     reason: DeadLetterReason,
 }
 
-/// The producer side of the queue, shared with handles only weakly.
+/// The queue's shared state; handles hold it only weakly.
 struct Inbox {
     producer: Producer<DeadLetter, Multi>,
     /// Set once the queue completes: handles then drop what they are sent.
     closed: AtomicBool,
+    /// The consumer side, entered by workers (and by whoever finds the queue closed, to discard).
+    intake: SourceCell<Intake>,
+}
+
+impl Inbox {
+    #[inline]
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    /// Drops every waiting letter plainly if the queue is closed and nobody is inside the intake. A
+    /// holder that is inside does the same when it lets go (see [`leave`](Self::leave)).
+    fn discard_if_closed(&self) {
+        if self.is_closed()
+            && let Some(mut intake) = self.intake.try_enter()
+        {
+            intake.discard();
+            self.leave(intake);
+        }
+    }
+
+    /// Lets go of the intake and, if the queue closed meanwhile, discards what a closer or sender
+    /// could not reach because this holder was inside. The fence orders the release before the read
+    /// of `closed`, as the closer's store of `closed` is ordered before its entry attempt.
+    fn leave(&self, intake: SourceGuard<'_, Intake>) {
+        intake.release_seq_cst();
+        if self.is_closed()
+            && let Some(mut intake) = self.intake.try_enter()
+        {
+            intake.discard();
+            // Anything offered after this discard was offered after `closed`: its sender discards it.
+            intake.release_seq_cst();
+        }
+    }
 }
 
 /// Sends frames to a [`DeadLetterQueue`]. Clone it freely: it is `Send + Sync`, and it holds the queue
@@ -162,6 +196,9 @@ impl DeadLetterHandle {
         }
         // The queue is unbounded: a refusal cannot happen, and the item would be dropped plainly.
         let _ = inbox.producer.offer(DeadLetter { frame, reason });
+        // A queue that closed since the check above may already have discarded: discard this letter.
+        fence(Ordering::SeqCst);
+        inbox.discard_if_closed();
     }
 }
 
@@ -184,7 +221,10 @@ struct DeadLetterFrame {
 impl Frame for DeadLetterFrame {
     fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         if let Some(DeadLetter { frame, reason }) = self.letter.take() {
-            (self.handler)(frame, reason);
+            // A frame killed since it was sent is dropped plainly, as `send` drops a dead frame.
+            if frame.is_alive() {
+                (self.handler)(frame, reason);
+            }
         }
         Ok(())
     }
@@ -193,7 +233,6 @@ impl Frame for DeadLetterFrame {
     /// handler did not take is dropped plainly, and the wrapper goes home.
     fn recycle(mut frame: TypedFrame<Self>) {
         frame.letter = None;
-        frame.header_mut().set_kill_switch(None);
         Recycler::recycle_owned(frame, |wrapper| Some(&wrapper.recycler));
     }
 }
@@ -214,8 +253,9 @@ impl Intake {
             .saturating_add(u64::from(self.held.is_some()))
     }
 
-    /// The next wrapper: the held one, or the oldest letter in a pooled wrapper that shares its
-    /// frame's routing hash, origin and kill switch.
+    /// The next wrapper: the held one, or the oldest letter in a pooled wrapper whose header is
+    /// rebuilt from the frame's routing hash, origin and routing policy. The wrapper has a kill
+    /// switch of its own, cleared here.
     fn next(&mut self) -> Option<TypedFrame<DeadLetterFrame>> {
         if let Some(wrapper) = self.held.take() {
             return Some(wrapper);
@@ -224,12 +264,18 @@ impl Intake {
         let header = letter.frame.header();
         let routing_hash = header.routing_hash();
         let origin = header.origin();
-        let kill_switch = header.kill_switch().cloned();
+        let policy = header.routing_policy();
         let mut wrapper = self.wrappers.get_or_create(letter);
-        let header = wrapper.header_mut();
+        let old = wrapper.header();
+        let switch = old.kill_switch().cloned();
+        if let Some(switch) = &switch {
+            switch.store(false, Ordering::Release);
+        }
+        let mut header = FrameHeader::with_kill_switch(old.id_hash(), switch);
         header.set_routing_hash(routing_hash);
         header.set_origin(origin);
-        header.set_kill_switch(kill_switch);
+        header.set_routing_policy(policy);
+        *wrapper.header_mut() = header;
         Some(wrapper)
     }
 
@@ -252,10 +298,12 @@ impl Intake {
 ///
 /// **Completion.** [`complete`](LatticeSource::complete) closes the queue: later
 /// [`send`](DeadLetterHandle::send) calls drop their frame plainly, and the letters still waiting
-/// are dropped plainly, with no handler call. A letter offered while `complete` runs, or one waiting
-/// while a worker is inside the source, is dropped by the next visit or when the queue drops, at the
-/// latest. Dropping the queue does the same; a handle then finds the queue gone and drops what it is
-/// sent.
+/// are dropped plainly, with no handler call. A letter that `complete` cannot reach because a worker
+/// is inside the source (or a sender is offering at that moment) is dropped by that worker as it lets
+/// go (or by that sender as it returns), so none outlives the call that raced `complete`. After
+/// completion `pull` and `request` hand out nothing, so the handler does not start on a letter
+/// taken after it; a wrapper already pushed still runs. Dropping the queue drops what is left; a
+/// handle then finds the queue gone and drops what it is sent.
 ///
 /// ```no_run
 /// use euhedral_core::frames::FrameBox;
@@ -277,7 +325,6 @@ impl Intake {
 /// ```
 pub struct DeadLetterQueue {
     inbox: Arc<Inbox>,
-    intake: SourceCell<Intake>,
     downstream: DownstreamSlot,
 }
 
@@ -306,8 +353,9 @@ impl DeadLetterQueue {
         let recycler = wrappers.recycler();
         let created = FrameFactory::new(
             move |id_hash, letter| {
+                let own_switch = Arc::new(AtomicBool::new(false));
                 TypedFrame::new(
-                    FrameHeader::new(id_hash),
+                    FrameHeader::with_kill_switch(id_hash, Some(own_switch)),
                     DeadLetterFrame {
                         letter: Some(letter),
                         handler: handler.clone(),
@@ -324,17 +372,17 @@ impl DeadLetterQueue {
         let inbox = Arc::new(Inbox {
             producer: queue.producer(),
             closed: AtomicBool::new(false),
+            intake: SourceCell::new(Intake {
+                consumer: queue.consumer(),
+                wrappers,
+                held: None,
+            }),
         });
         let handle = DeadLetterHandle {
             inbox: Arc::downgrade(&inbox),
         };
         let source = Arc::new(Self {
             inbox,
-            intake: SourceCell::new(Intake {
-                consumer: queue.consumer(),
-                wrappers,
-                held: None,
-            }),
             downstream: DownstreamSlot::new(),
         });
         (source, handle)
@@ -342,7 +390,7 @@ impl DeadLetterQueue {
 
     #[inline]
     fn is_closed(&self) -> bool {
-        self.inbox.closed.load(Ordering::Acquire)
+        self.inbox.is_closed()
     }
 }
 
@@ -360,7 +408,8 @@ impl LatticeSource for DeadLetterQueue {
     }
 
     /// Hands the wrappers waiting at entry to `consumer`, up to `demand`, stopping before the first
-    /// one `stop` matches and keeping it for the next visit.
+    /// one `stop` matches and keeping it for the next visit. Once the queue is closed it hands out
+    /// nothing more and drops the waiting letters plainly.
     fn pull(
         &self,
         consumer: &mut dyn FnMut(FrameBox),
@@ -370,16 +419,12 @@ impl LatticeSource for DeadLetterQueue {
         if demand == 0 {
             return 0;
         }
-        let Some(mut intake) = self.intake.try_enter() else {
+        let Some(mut intake) = self.inbox.intake.try_enter() else {
             return 0;
         };
-        if self.is_closed() {
-            intake.discard();
-            return 0;
-        }
         let limit = demand.min(intake.pending());
         let mut taken = 0;
-        while taken < limit {
+        while taken < limit && !self.is_closed() {
             let Some(wrapper) = intake.next() else {
                 break;
             };
@@ -390,42 +435,43 @@ impl LatticeSource for DeadLetterQueue {
             consumer(wrapper.into_box());
             taken += 1;
         }
+        self.inbox.leave(intake);
         taken
     }
 
     /// Pushes up to `demand` of the wrappers waiting at entry downstream. With no live downstream, or
-    /// while another thread is inside the source, it does nothing and the letters wait.
+    /// while another thread is inside the source, it does nothing and the letters wait. Once the
+    /// queue is closed it pushes nothing and drops the waiting letters plainly.
     fn request(&self, demand: u64) {
+        if self.is_closed() {
+            self.inbox.discard_if_closed();
+            return;
+        }
         if demand == 0 {
             return;
         }
         let Some(receiver) = self.downstream.fast_receiver() else {
             return;
         };
-        let Some(mut intake) = self.intake.try_enter() else {
+        let Some(mut intake) = self.inbox.intake.try_enter() else {
             return;
         };
         let mut left = demand.min(intake.pending());
-        while left > 0 {
-            if self.is_closed() {
-                intake.discard();
-                return;
-            }
+        while left > 0 && !self.is_closed() {
             let Some(wrapper) = intake.next() else {
-                return;
+                break;
             };
             receiver.push(wrapper.into_box());
             left -= 1;
         }
+        self.inbox.leave(intake);
     }
 
     /// Closes the queue and completes the downstream; waiting letters are dropped plainly.
     fn complete(&self) {
         self.inbox.closed.store(true, Ordering::SeqCst);
         self.downstream.complete();
-        if let Some(mut intake) = self.intake.try_enter() {
-            intake.discard();
-        }
+        self.inbox.discard_if_closed();
     }
 
     fn is_complete(&self) -> bool {

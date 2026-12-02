@@ -1,8 +1,9 @@
 use super::*;
+use crate::flow_control::RoutingPolicy;
 use crate::frames::{Failure, Frame, FrameHeader};
 use crate::generics::{AbstractExecutor, LatticeTerminal};
 use crate::impls::DefaultExecutor;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, fence};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -15,6 +16,7 @@ struct Counts {
     executed: AtomicUsize,
     finalized: AtomicUsize,
     failed: AtomicUsize,
+    recycled: AtomicUsize,
     dropped: AtomicUsize,
 }
 
@@ -36,6 +38,7 @@ impl Counts {
             0,
             "do_finally_with_error ran on a dead letter"
         );
+        assert_eq!(Self::get(&self.recycled), 0, "recycle ran on a dead letter");
     }
 }
 
@@ -56,6 +59,10 @@ impl Frame for Probe {
 
     fn do_finally_with_error(frame: TypedFrame<Self>, _error: FrameError) {
         frame.counts.failed.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn recycle(frame: TypedFrame<Self>) {
+        frame.counts.recycled.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -167,7 +174,7 @@ fn inner_id(wrapper: &FrameBox) -> u64 {
 }
 
 fn recycle_queue_size(source: &DeadLetterQueue) -> u64 {
-    let intake = source.intake.try_enter().expect("nobody is inside");
+    let intake = source.inbox.intake.try_enter().expect("nobody is inside");
     intake.wrappers.recycle_queue_size()
 }
 
@@ -265,7 +272,11 @@ fn a_wrapper_dispatched_dead_drops_its_frame_and_goes_home() {
     );
     let wrappers = pull_all(&source);
     assert_eq!(wrappers.len(), 1);
-    switch.store(true, Ordering::SeqCst);
+    wrappers[0].kill();
+    assert!(
+        !switch.load(Ordering::SeqCst),
+        "killing a wrapper must not kill its frame's job"
+    );
 
     run(wrappers);
 
@@ -350,7 +361,7 @@ fn wrappers_are_recycled_for_the_next_round() {
         }
         let wrappers = pull_all(&source);
         assert_eq!(wrappers.len(), 3);
-        let intake = source.intake.try_enter().expect("nobody is inside");
+        let intake = source.inbox.intake.try_enter().expect("nobody is inside");
         if round == 1 {
             assert_eq!(intake.wrappers.total_recycled(), 3);
             assert_eq!(intake.wrappers.recycle_queue_size(), 0);
@@ -516,4 +527,140 @@ fn every_frame_from_several_senders_reaches_the_handler_exactly_once() {
     }
     assert_eq!(Counts::get(&counts.dropped), total);
     counts.assert_untouched();
+}
+
+#[test]
+fn a_frame_killed_after_send_never_reaches_the_handler() {
+    let counts = Arc::new(Counts::default());
+    let seen = Seen::new(2);
+    let (source, handle) = recording_queue(&seen, small_settings());
+    let switch = Arc::new(AtomicBool::new(false));
+    handle.send(
+        killable_probe(0, &counts, &switch),
+        DeadLetterReason::SourceDropped,
+    );
+    handle.send(
+        killable_probe(1, &counts, &switch),
+        DeadLetterReason::SourceDropped,
+    );
+    let wrappers = pull_all(&source);
+    switch.store(true, Ordering::SeqCst);
+    run(wrappers);
+    assert_eq!(seen.calls(), 0);
+    assert_eq!(Counts::get(&counts.dropped), 2);
+    counts.assert_untouched();
+    assert_eq!(recycle_queue_size(&source), 2);
+}
+
+#[test]
+fn a_reused_wrapper_is_rebuilt_from_its_new_frame() {
+    let counts = Arc::new(Counts::default());
+    let seen = Seen::new(2);
+    let (source, handle) = recording_queue(&seen, small_settings());
+    handle.send(probe(0, &counts), DeadLetterReason::SourceDropped);
+    let mut wrappers = pull_all(&source);
+    wrappers[0]
+        .header_mut()
+        .set_routing_policy(RoutingPolicy::CacheLocal);
+    wrappers[0].kill();
+    run(wrappers);
+
+    let mut header = FrameHeader::new(1);
+    header.set_routing_policy(RoutingPolicy::SocketLocal);
+    let frame = FrameBox::new(
+        header,
+        Probe {
+            id: 1,
+            counts: counts.clone(),
+        },
+    );
+    handle.send(frame, DeadLetterReason::SourceDropped);
+    let wrappers = pull_all(&source);
+    assert_eq!(
+        wrappers[0].header().routing_policy(),
+        RoutingPolicy::SocketLocal
+    );
+    assert!(wrappers[0].is_alive(), "a reused wrapper starts alive");
+    run(wrappers);
+    assert_eq!(seen.per_id[1].load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_letter_queued_while_a_worker_is_inside_is_dropped_when_it_leaves() {
+    let counts = Arc::new(Counts::default());
+    let seen = Seen::new(1);
+    let (source, handle) = recording_queue(&seen, small_settings());
+    let inside = source.inbox.intake.try_enter().expect("nobody is inside");
+    handle.send(probe(0, &counts), DeadLetterReason::SourceDropped);
+    source.complete();
+    assert_eq!(
+        Counts::get(&counts.dropped),
+        0,
+        "the worker is still inside"
+    );
+    source.inbox.leave(inside);
+    assert_eq!(Counts::get(&counts.dropped), 1);
+    assert_eq!(seen.calls(), 0);
+    counts.assert_untouched();
+}
+
+#[test]
+fn a_request_after_completion_drops_what_a_closer_could_not_reach() {
+    let counts = Arc::new(Counts::default());
+    let seen = Seen::new(1);
+    let (source, _handle) = recording_queue(&seen, small_settings());
+    // A sender that read `closed == false` offers after `complete` discarded.
+    source.complete();
+    let _ = source.inbox.producer.offer(DeadLetter {
+        frame: probe(0, &counts),
+        reason: DeadLetterReason::SourceDropped,
+    });
+    assert_eq!(Counts::get(&counts.dropped), 0);
+    source.request(u64::MAX);
+    assert_eq!(Counts::get(&counts.dropped), 1);
+    assert_eq!(seen.calls(), 0);
+    counts.assert_untouched();
+}
+
+#[test]
+fn a_send_that_raced_completion_discards_its_own_letter() {
+    let counts = Arc::new(Counts::default());
+    let seen = Seen::new(1);
+    let (source, _handle) = recording_queue(&seen, small_settings());
+    // The sender passed its `closed` check, `complete` ran, then the sender offers.
+    let inbox = source.inbox.clone();
+    source.complete();
+    let _ = inbox.producer.offer(DeadLetter {
+        frame: probe(0, &counts),
+        reason: DeadLetterReason::SourceDropped,
+    });
+    fence(Ordering::SeqCst);
+    inbox.discard_if_closed();
+    assert_eq!(Counts::get(&counts.dropped), 1);
+}
+
+#[test]
+fn a_pull_stops_handing_out_letters_once_the_queue_is_closed() {
+    let counts = Arc::new(Counts::default());
+    let seen = Seen::new(2);
+    let (source, handle) = recording_queue(&seen, small_settings());
+    handle.send(probe(0, &counts), DeadLetterReason::SourceDropped);
+    handle.send(probe(1, &counts), DeadLetterReason::SourceDropped);
+    let mut taken = Vec::new();
+    let closing = source.clone();
+    source.pull(
+        &mut |frame| {
+            taken.push(frame);
+            closing.complete();
+        },
+        &mut |_| false,
+        2,
+    );
+    assert_eq!(taken.len(), 1);
+    assert_eq!(
+        Counts::get(&counts.dropped),
+        1,
+        "the second letter is dropped"
+    );
+    assert!(pull_all(&source).is_empty());
 }
