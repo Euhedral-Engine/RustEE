@@ -4,6 +4,7 @@
 //! All upstream DNS behavior is driven by an in-process loopback UDP + TCP mock nameserver bound
 //! to `127.0.0.1:0` with zero external network access and zero `thread::sleep` synchronization.
 #![cfg(any(target_os = "linux", target_os = "android", windows))]
+#![forbid(unsafe_code)]
 #![allow(
     clippy::disallowed_types,
     clippy::disallowed_methods,

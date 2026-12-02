@@ -19,8 +19,8 @@ arm64 (Linux, macOS and Windows back ends) and is untested on mobile.
 | [`euhedral-hashing`](euhedral-hashing/README.md) | xxHash64 and 32-bit `XXH32` avalanche mixing for routing keys, ordered-chain ids, slot maps, and vectors. |
 | [`euhedral-memory`](euhedral-memory/README.md) | A location-agnostic memory and residency planner: budgets, owners with lifetimes, claims with priorities, give-back as frames, admission, arenas and a leak check; CUDA allocation backends (feature `cuda`). |
 | [`euhedral-graph`](euhedral-graph/README.md) | No-wait dataflow on the lattice: completions, a sequencer, joins, device lanes and stage graphs. |
-| [`euhedral-io`](euhedral-io/README.md) | Asynchronous file and socket I/O whose completions are frames: `AsyncIo` (io_uring on Linux and Android; IoRing and completion ports on Windows). |
-| [`euhedral-net`](euhedral-net/README.md) | HTTP/1.1: the message types, a strict incremental request and response parser and a writer, with no I/O (the server and a minimal client are to follow, over `euhedral-io`). |
+| [`euhedral-io`](euhedral-io/README.md) | Asynchronous file, directory, and socket I/O whose completions are frames: `AsyncIo` (io_uring and positional fallback on Linux/Android; IoRing and completion ports on Windows), reusable `IoFrame` completions, `VectoredBuf`, UDP `PKTINFO`/ECN/GSO/GRO, and Linux `SOL_TLS` kTLS. |
+| [`euhedral-net`](euhedral-net/README.md) | Unified HTTP/1.1, HTTP/2, and HTTP/3 transport on the lattice: zero-copy `Piece`/`PieceChain`, sans-IO codecs, TLS 1.2/1.3 + kTLS, `AsyncDnsResolver`, `EuhedralHttpServer`, and `EuhedralHttpClient` across all four streaming shapes. |
 | [`euhedral-gpu`](euhedral-gpu/README.md) | Asynchronous, backend-neutral GPU access: streams as device lanes, markers, retirement as frames, kernels loaded at run time, graph record and replay (CUDA backend, feature `cuda`). |
 | [`euhedral-benchmarks`](euhedral-benchmarks/README.md) | End-to-end benchmarks of the control plane: the high-contention throughput benchmark. |
 
@@ -32,7 +32,7 @@ not even through a dev-dependency or a feature (`euhedral-gpu/tests/layering.rs`
 2. `euhedral-hardware-utils`, on `euhedral-data-structures` (its lifecycle locks).
 3. `euhedral-core`, on the lower utility layers.
 4. `euhedral-graph` and `euhedral-io`, on `euhedral-core` (and the utilities they use).
-5. `euhedral-memory`, on `euhedral-core`, `euhedral-graph` and the utilities; and `euhedral-net`, which sits on `euhedral-io`.
+5. `euhedral-memory`, on `euhedral-core`, `euhedral-graph` and the utilities; and `euhedral-net`, which sits on `euhedral-io` and `euhedral-graph`.
 6. `euhedral-gpu`, on `euhedral-core`, `euhedral-graph`, `euhedral-memory` and `euhedral-hashing`.
 7. `euhedral-benchmarks`, on `euhedral-core` and the utilities.
 

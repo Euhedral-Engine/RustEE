@@ -1105,6 +1105,9 @@ impl H3FrameEncoder {
 
     #[inline]
     fn ensure_scratch(&mut self, needed: usize) {
+        if self.scratch.is_empty() && self.scratch.capacity() < self.scratch_chunk_size {
+            let _ = self.scratch.try_reclaim(self.scratch_chunk_size);
+        }
         if self.scratch.capacity() < needed {
             let _ = self.scratch.try_reclaim(needed);
             if self.scratch.capacity() < needed {

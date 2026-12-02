@@ -39,7 +39,7 @@ euhedral-graph = { path = "../euhedral-graph", features = ["testing"] }
 euhedral-hardware-utils = { path = "../euhedral-hardware-utils" }
 
 [lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
 missing_debug_implementations = "warn"
 
 [lints.clippy]
