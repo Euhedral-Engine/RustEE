@@ -145,24 +145,27 @@ impl Inbox {
     /// holder that is inside does the same when it lets go (see [`leave`](Self::leave)).
     fn discard_if_closed(&self) {
         if self.is_closed()
-            && let Some(mut intake) = self.intake.try_enter()
+            && let Some(intake) = self.intake.try_enter()
         {
-            intake.discard();
             self.leave(intake);
         }
     }
 
-    /// Lets go of the intake and, if the queue closed meanwhile, discards what a closer or sender
-    /// could not reach because this holder was inside. The fence orders the release before the read
-    /// of `closed`, as the closer's store of `closed` is ordered before its entry attempt.
+    /// Lets go of the intake and, if the queue is closed, discards what a closer or sender could not
+    /// reach because this holder was inside. After each release (a release and a fence, ordering it
+    /// before the reads below) it stops when the queue is open, when another thread has entered (it
+    /// takes over), or, after one discard, when nothing is queued: a sender that offered during the
+    /// discard and failed to enter leaves a letter this loop then sees.
     fn leave(&self, intake: SourceGuard<'_, Intake>) {
         intake.release_seq_cst();
-        if self.is_closed()
-            && let Some(mut intake) = self.intake.try_enter()
-        {
+        let mut first = true;
+        while self.is_closed() && (first || !self.producer.is_empty()) {
+            let Some(mut intake) = self.intake.try_enter() else {
+                return;
+            };
             intake.discard();
-            // Anything offered after this discard was offered after `closed`: its sender discards it.
             intake.release_seq_cst();
+            first = false;
         }
     }
 }
@@ -252,7 +255,7 @@ impl Intake {
 
     /// The next wrapper: the held one, or the oldest letter in a pooled wrapper whose header is
     /// rebuilt from the frame's routing hash, origin and routing policy. The wrapper has a kill
-    /// switch of its own, cleared here.
+    /// switch of its own, replaced here if it was set.
     fn next(&mut self) -> Option<TypedFrame<DeadLetterFrame>> {
         if let Some(wrapper) = self.held.take() {
             return Some(wrapper);
@@ -264,11 +267,12 @@ impl Intake {
         let policy = header.routing_policy();
         let mut wrapper = self.wrappers.get_or_create(letter);
         let old = wrapper.header();
-        let switch = old.kill_switch().cloned();
-        if let Some(switch) = &switch {
-            switch.store(false, Ordering::Release);
-        }
-        let mut header = FrameHeader::with_kill_switch(old.id_hash(), switch);
+        // A switch that was set stays set for whoever cloned it: the wrapper gets a fresh one.
+        let switch = match old.kill_switch() {
+            Some(switch) if !switch.load(Ordering::Acquire) => switch.clone(),
+            _ => Arc::new(AtomicBool::new(false)),
+        };
+        let mut header = FrameHeader::with_kill_switch(old.id_hash(), Some(switch));
         header.set_routing_hash(routing_hash);
         header.set_origin(origin);
         header.set_routing_policy(policy);
