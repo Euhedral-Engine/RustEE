@@ -128,8 +128,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .add_upstream(completions.clone())
         .map_err(|err| format!("{err:?}"))?;
 
-    let max_active_units = NonZeroUsize::new(4).unwrap();
-    let lake = Lake::new(lattice.clone(), max_active_units, Duration::from_secs(1));
+    let sinks = NonZeroUsize::new(4).unwrap();
+    let lake = Lake::new(lattice.clone(), sinks, Duration::from_secs(1));
 
     // 3. StageGraph: assemble the per-request DAG and retirement callback.
     let mut spec = StageGraphSpec::new();
