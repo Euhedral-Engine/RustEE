@@ -7,6 +7,7 @@
 
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 pub mod client;
+pub mod client_engines;
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 mod connection;
 pub mod error;
