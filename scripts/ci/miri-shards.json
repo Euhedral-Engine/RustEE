@@ -95,6 +95,7 @@
   "seeds": 1,
   "commands": [
    "cargo miri test -p euhedral-core --lib -- ingest::single_use --skip ingest::single_use::tests::a_frame_is_delivered_or_cancelled_exactly_once --skip ingest::single_use::tests::a_pull_that_stops_gives_the_frame_back_and_a_racing_complete_still_cancels_it",
+   "cargo miri test -p euhedral-core --lib -- ingest::dead_letter --skip ingest::dead_letter::tests::every_frame_from_several_senders_reaches_the_handler_exactly_once",
    "cargo miri test -p euhedral-core --lib -- generics::key_slot --skip generics::key_slot::tests::eight_threads_never_hold_the_key_at_once",
    "cargo miri test -p euhedral-core --lib -- flow_control::placement --skip flow_control::placement::tests::a_policy_set_before_the_threads_start_runs_on_every_thread_with_the_published_cpus",
    "cargo miri test -p euhedral-core --lib -- flow_control::hot_source --skip flow_control::hot_source::tests::attach_racing_complete_tells_every_receiver_exactly_once --skip flow_control::hot_source::tests::attaching_and_completing_from_many_threads_leaves_every_receiver_told_at_most_once --skip flow_control::hot_source::tests::complete_tells_the_old_receiver_on_complete_once --skip flow_control::hot_source::tests::complete_while_accepting_never_frees_the_receiver_in_use --skip flow_control::hot_source::tests::racing_attaches_install_one_receiver_and_refuse_the_rest"
@@ -143,6 +144,7 @@
   "seeds": 16,
   "commands": [
    "cargo miri test -p euhedral-core --lib -- --exact ingest::single_use::tests::a_frame_is_delivered_or_cancelled_exactly_once ingest::single_use::tests::a_pull_that_stops_gives_the_frame_back_and_a_racing_complete_still_cancels_it",
+   "cargo miri test -p euhedral-core --lib -- --exact ingest::dead_letter::tests::every_frame_from_several_senders_reaches_the_handler_exactly_once",
    "cargo miri test -p euhedral-core --lib -- --exact metrics::flow::tests::a_read_during_a_publish_returns_nothing_not_a_mix metrics::histogram::tests::a_reader_alongside_an_owner_sees_a_consistent_prefix flow_control::placement::tests::a_policy_set_before_the_threads_start_runs_on_every_thread_with_the_published_cpus flow_control::views::tests::a_thread_that_exits_withdraws_its_mailbox flow_control::views::tests::readers_see_every_generation_in_order_and_each_is_dropped_once"
   ]
  },

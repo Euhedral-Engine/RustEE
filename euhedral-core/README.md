@@ -32,7 +32,7 @@ and routing policy, and lets idle workers steal unordered work.
 |---|---|
 | [`frames`](src/frames/mod.rs) | `Frame`, `FrameHeader`, `FrameError`; stock frames: `RunnableFrame`, `CallbackFrame`, `ArrayFrame`, `CollectionFrame`, `DummyFrame`, `BenchmarkFrame`; typed pipelines: `PipelineFrame`, `PipelineBuilder`, `Outcome`, `Status`. |
 | [`generics`](src/generics/mod.rs) | The interfaces frames flow through: `LatticeSource`, `LatticeReceiver` (with `serialize`), `LatticeTerminal`, `LatticeInterceptor`, `FrameSink`, `FramePusher`; `SourceCell` and `SourceGuard` (a source's plain state), `DownstreamSlot` (a source's one receiver); `CloneableObject` (what a lattice clones onto each core) and `AbstractExecutor`. |
-| [`ingest`](src/ingest/mod.rs) | Ready-made `LatticeSource`s behind the `IngestSink` trait: `QueueIngestSink`, `ArrayIngestSink`, `PipelineRunner` (with `PipelineControl`, `AdmissionClosed`); and `SingleUseSource`. |
+| [`ingest`](src/ingest/mod.rs) | Ready-made `LatticeSource`s behind the `IngestSink` trait: `QueueIngestSink`, `ArrayIngestSink`, `PipelineRunner` (with `PipelineControl`, `AdmissionClosed`); `SingleUseSource`; and `DeadLetterQueue` (with `DeadLetterHandle`, `DeadLetterReason`, `DeadLetterSettings`). |
 | [`control_plane`](src/control_plane/mod.rs) | `ControlPlaneLattice` (with `LatticeError`, `UtilizationSource`), `ControlPlaneShard`, `ControlPlaneFragment`, `ControlPlaneCache`, `CacheDirectory`. |
 | [`config`](src/config/mod.rs) | `LatticeConfig`, `FragmentConfig`, `CacheConfig`, `IdlePolicy` with `FixedTiming` and `IdleTimingFunction` (`TimingProvider`, `TimingModel`), `CloneConfig`, `CloneLivenessRegistry`. |
 | [`flow_control`](src/flow_control/mod.rs) | `RoutingPolicy`; `LatticeEdge` and `LatticeNode`; `LatticeVertex` and its `RoutingState` generations (a push reads the one its worker's view holds; `with_routing_state` reads it); `UpstreamRegistry`, `UpstreamHandle`, `UpstreamQueue`; `LatticeHotSource`, `LatticeHotReceiver`. |
@@ -188,6 +188,15 @@ The ingest sinks, all ready-made `LatticeSource`s:
 - **`ArrayIngestSink`**: a fixed batch, delivered in order, complete once its last frame is taken.
 - **`SingleUseSource`**: one frame.
 - **`PipelineRunner`**: runs typed `PipelineFrame` chains (below).
+- **`DeadLetterQueue`**: takes alive frames a component could not deliver (its owner dropped or
+  completed with frames still held) and runs a handler on them on a worker, so nothing outside the
+  lattice's workers finalizes a frame. A component keeps a `DeadLetterHandle` (cloneable, weak) and
+  calls `send(frame, reason)`: a frame that is not alive, or that arrives after the queue completed
+  or dropped, is dropped plainly. The handler owns the frame it is given and re-offers it to a sink
+  or drops it; a wrapper dispatched dead, a handler panic, and letters still queued at completion
+  or drop all drop the frame plainly, and no lifecycle method is called on a dead-lettered frame.
+  `DeadLetterSettings` sets the queue's chunk size and the wrapper pool's capacity
+  (`DeadLetterQueue::with_settings` refuses a value out of range).
 
 `LatticeHotSource` is a simpler source its owner pushes into by hand, without waiting for demand. Its hooks are `Fn + Send + Sync`, and it takes no lock: the downstream is an atomic pointer to a receiver the source keeps until it drops.
 
