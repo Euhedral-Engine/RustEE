@@ -7,8 +7,8 @@
 //! - [`PipelineRunner`]: runs typed [`PipelineFrame`](crate::frames::PipelineFrame) chains, with
 //!   admission that completes gracefully once every accepted chain has finished.
 //! - [`SingleUseSource`]: one frame.
-//! - [`DeadLetterHandle`]: runs a handler, on a worker, on alive frames a component could not deliver,
-//!   through a [`QueueIngestSink`].
+//! - [`DeadLetterHandle`]: when a component cannot deliver an alive frame, runs a handler on that
+//!   frame on a lattice worker, through a [`QueueIngestSink`].
 
 mod array;
 mod dead_letter;

@@ -1,5 +1,5 @@
-//! A dead-letter handle: runs a handler, on a lattice worker, on alive frames a component could not
-//! deliver.
+//! A dead-letter handle. When a component cannot deliver an alive frame, the handle runs a handler
+//! on that frame on a lattice worker.
 //!
 //! A component that holds frames it can no longer hand on (its owner dropped, or completed, with
 //! frames still held) must not finalize them on the thread that happens to drop it. It sends them to
