@@ -5,6 +5,10 @@
 # push to main. What the GitHub one has and this lacks: the Windows matrix leg, the `bazel-windows` job (which that
 # workflow runs there), rust-cache, and the manual run's `only_os`.
 #
+# A push to main that is the merge commit of a merged pull request is not run again: `changes` asks the forge first
+# (scripts/ci/merge_push.py), skips its own steps and publishes `any=false`, so every job skips and `ci-ok` passes. A
+# direct push to main, and any doubt, runs everything.
+#
 # `changes` runs scripts/ci/affected.py and publishes the affected crates; every other job is gated on its outputs, so a
 # change to documentation alone runs `changes` and `ci-ok` only. `ci-ok` always runs and fails only if a job failed or
 # was cancelled (a skipped job counts as passed): it is the one check to require, as `ci / ci-ok (pull_request)`. The
@@ -51,7 +55,8 @@ jobs:
       ARBITER_ARGS: "--threads 2 --mem 8G"
       ARBITER_EST: "120"
     outputs:
-      any: ${{ steps.affected.outputs.any }}
+      # A pull request's merge push affects nothing: the pull request ran the pipeline already.
+      any: ${{ steps.merge.outputs.skip == 'true' && 'false' || steps.affected.outputs.any }}
       everything: ${{ steps.affected.outputs.everything }}
       args: ${{ steps.affected.outputs.args }}
       miri: ${{ steps.affected.outputs.miri }}
@@ -71,9 +76,19 @@ jobs:
         with:
           fetch-depth: 0
 
+      # Asks the forge, before anything is installed, whether this push is the merge commit of a merged pull request.
+      # Only a positive answer for exactly this commit skips the steps below (and, as `any` is then `false`, every
+      # later job); any error or doubt runs the pipeline. A direct push to main is not a merge and runs it.
+      - name: Skip the push that merges a pull request (gitea)
+        id: merge
+        env:
+          GITEA_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/merge_push.py --github-output "$GITHUB_OUTPUT"
+
       # mise installs the toolchain; the later steps get its environment (rustup's directories, its toolchain) and its
       # directories on PATH through the files the runner reads between steps.
       - name: Install the toolchain pinned in mise.toml (gitea)
+        if: steps.merge.outputs.skip != 'true'
         run: |
           mise install rust >/dev/null
           mise env --json | python3 -c '
@@ -96,6 +111,7 @@ jobs:
       # `cargo metadata` needs cargo, which the Gitea runner's image does not carry: the toolchain pinned in mise.toml.
       # (GitHub's runner has cargo already, so the twin has no such step.)
       - name: Test the scripts
+        if: steps.merge.outputs.skip != 'true'
         run: |
           python3 scripts/ci/test_affected.py
           python3 scripts/ci/test_miri_build.py
@@ -104,9 +120,11 @@ jobs:
           python3 scripts/ci/test_device_check.py
           python3 scripts/ci/test_check_vendored_module.py
           python3 scripts/ci/test_publish_wiki.py
+          python3 scripts/ci/test_merge_push.py
 
       - name: Compute the affected crates
         id: affected
+        if: steps.merge.outputs.skip != 'true'
         env:
           EVENT: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}

@@ -93,6 +93,7 @@ jobs:
           python3 scripts/ci/test_device_check.py
           python3 scripts/ci/test_check_vendored_module.py
           python3 scripts/ci/test_publish_wiki.py
+          python3 scripts/ci/test_merge_push.py
 
       - name: Compute the affected crates
         id: affected
