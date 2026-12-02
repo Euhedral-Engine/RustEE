@@ -5,6 +5,11 @@
 # zero third-party `uses:` actions, and zero `${{ }}` template expressions inside `run:` scripts.
 # HTTP credentials stay scoped strictly to `$FORGE_URL` on individual git commands and are never
 # persisted in git config or printed.
+#
+# The publish step pushes with the repository secret `WIKI_PUSH_TOKEN`, not the job token: the Actions
+# job token cannot reach the `.wiki.git` repository. The secret must be a token with write access to
+# this repository, which covers its wiki. The checkout step still reads the repository with the job token.
+# An unset secret fails the publish step before the publisher runs; it never skips the publish.
 name: wiki-sync
 
 on:
@@ -54,11 +59,12 @@ jobs:
       - name: Publish wiki to Gitea (gitea)
         env:
           FORGE_URL: ${{ github.server_url }}
-          FORGE_TOKEN: ${{ github.token }}
+          FORGE_TOKEN: ${{ secrets.WIKI_PUSH_TOKEN }}
           THIS_REPO: ${{ github.repository }}
           THIS_SHA: ${{ github.sha }}
           PATH: /usr/bin:/bin
         run: |
+          test -n "$FORGE_TOKEN" || { echo "the WIKI_PUSH_TOKEN secret is unset: add a repository secret with write access to this repository (it covers the wiki)"; exit 1; }
           test -n "$FORGE_URL" || { echo "the server URL is unset"; exit 1; }
           test -n "$THIS_REPO" || { echo "the repository slug is unset"; exit 1; }
           /usr/bin/python3 -I scripts/ci/publish_wiki.py \

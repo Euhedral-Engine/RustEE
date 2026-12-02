@@ -1441,18 +1441,22 @@ class Bazel(unittest.TestCase):
 
 class WikiSync(unittest.TestCase):
     def test_wiki_sync_workflows_are_hardened_and_forge_agnostic(self):
+        # The Gitea publish step pushes with the WIKI_PUSH_TOKEN secret; the Actions job token cannot reach the
+        # wiki repository. The GitHub twin's job token does reach its own wiki.
         specs = [
-            (".gitea/workflows/wiki-sync.yml", "sync-gitea-wiki", "arbiter-docker", False),
-            (".github/workflows/wiki-sync.yml", "sync-github-wiki", "ubuntu-latest", True),
+            (".gitea/workflows/wiki-sync.yml", "sync-gitea-wiki", "arbiter-docker", False, "${{ secrets.WIKI_PUSH_TOKEN }}"),
+            (".github/workflows/wiki-sync.yml", "sync-github-wiki", "ubuntu-latest", True, "${{ github.token }}"),
         ]
-        for path, job_name, runner, has_timeout in specs:
+        for path, job_name, runner, has_timeout, publish_token in specs:
             with self.subTest(path):
                 with open(os.path.join(ROOT, path), encoding="ascii") as f:
                     raw = f.read()
                 self.assertNotIn("localhost", raw)
                 self.assertEqual([u for u in re.findall(r"[\w+.-]*://\S*", raw)], [])
                 self.assertNotRegex(raw, r":(8929|18929|2224|12224|3002|13002)\b")
-                self.assertIsNone(SECRETS.search(raw))
+                # The one allowed secret reference is the publish step's push credential, and nothing else.
+                self.assertIsNone(SECRETS.search(raw.replace("${{ secrets.WIKI_PUSH_TOKEN }}", "")))
+                self.assertEqual(raw.count("secrets.WIKI_PUSH_TOKEN"), 1 if path.startswith(".gitea/") else 0)
 
                 doc = load(path)
                 self.assertEqual(doc["name"], "wiki-sync")
@@ -1480,6 +1484,9 @@ class WikiSync(unittest.TestCase):
                     self.assertNotIn("git config", s["run"], s["name"])
                 self.assertEqual(checkout["env"], CHECK_REPO_CHECKOUT_ENV)
                 self.assertEqual(checkout["run"], CHECK_REPO_CHECKOUT_RUN)
+                # Checkout reads the repository with the job token; publish pushes with the publish credential.
+                self.assertEqual(checkout["env"]["FORGE_TOKEN"], "${{ github.token }}")
+                self.assertEqual(publish["env"]["FORGE_TOKEN"], publish_token)
 
 
 if __name__ == "__main__":
