@@ -62,6 +62,10 @@ class RepoWikiPublishTest(unittest.TestCase):
                     if url.startswith(("https://", "http://", "mailto:")):
                         continue
                     self.assertFalse(
+                        _label.strip().strip("`").endswith("/"),
+                        f"{fname}:{ln}: intra-wiki link label '{_label}' has trailing slash",
+                    )
+                    self.assertFalse(
                         url.startswith("../") or url.endswith(".md"),
                         f"{fname}:{ln}: unrewritten markdown link '{url}'",
                     )
@@ -151,7 +155,7 @@ class WikiTransformTest(unittest.TestCase):
                 "_Sidebar.md",
             ],
         )
-        self.assertIn("[`using/`](Using)", rendered["Home.md"])
+        self.assertIn("[`using`](Using)", rendered["Home.md"])
         self.assertIn("(https://github.com/Example/Repo/blob/main/src/lib.rs#L1-L2)", rendered["Home.md"])
         self.assertIn("(https://github.com/Example/Repo/tree/main/src)", rendered["Home.md"])
         self.assertIn("[`Home`](Home)", rendered["Using.md"])

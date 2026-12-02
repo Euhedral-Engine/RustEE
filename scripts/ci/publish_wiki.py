@@ -80,6 +80,7 @@ ACRONYM_WORDS: dict[str, str] = {
 
 SIDEBAR_LABELS: dict[str, str] = {
     # Using
+    "using/end-to-end-wiring.md": "End-to-End Wiring",
     "using/execution-model.md": "Execution Model",
     "using/frames-and-lattice.md": "Frames & Lattice",
     "using/dataflow": "Dataflow",
@@ -722,9 +723,13 @@ def render_wiki_tree(
             if inner in (raw_url, path_only):
                 suffix = frag_suffix if inner == raw_url else ""
                 return f"`{wiki_slug}{suffix}`"
+            if inner.endswith("/") and len(inner) > 1:
+                return f"`{inner.rstrip('/')}`"
         elif stripped in (raw_url, path_only):
             suffix = frag_suffix if stripped == raw_url else ""
             return f"{wiki_slug}{suffix}"
+        elif stripped.endswith("/") and len(stripped) > 1:
+            return stripped.rstrip("/")
         return label
 
     rendered: dict[str, str] = {}

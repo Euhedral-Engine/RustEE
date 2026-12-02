@@ -2,18 +2,25 @@
 
 RustEE builds its lock-free state transitions out of eight small synchronization primitives rather than ad-hoc mutexes or channels. Each primitive enforces exclusive ownership or linearizable handoff with explicit memory orderings.
 
-## Quick Selection Matrix
+## Primitive Selection Matrix
 
-| Primitive | Location | Exclusive Access Mechanism | Primary Use Cases |
-|---|---|---|---|
-| [`SourceCell<T>`](../../../euhedral-core/src/generics/source_cell.rs) | `euhedral-core::generics` | Thread-token `SeqCst` CAS checked in **every** build (`enter` panics, `try_enter` returns `None`) | Plain mutable state inside a `LatticeSource`'s serialized `pull` / `request` (`AsyncIo`, `Completions`, `LaneSource`, `Station`, `DeferredCalls`). |
-| [`ClaimCell<T>`](../../../euhedral-data-structures/src/sync/claim_cell.rs) | `euhedral-data-structures::sync` | `AtomicBool` `SeqCst` try-CAS (`try_claim -> Option<ClaimGuard>`) | Contended single-consumer drain roles where losers leave a wakeup flag (`QueueSource`, `ControlPlaneCache` partitions, `Uring::sq`, `TaskPool`, `TopologyMapper`). |
-| [`DownstreamSlot`](../../../euhedral-core/src/generics/downstream_slot.rs) | `euhedral-core::generics` | `attached` / `complete` / `live` `AtomicBool` triad + cached `FastTarget` | Single-receiver attachment and exact-once `on_complete` delivery on `LatticeSource`s without `Arc` clones per push. |
-| [`KeySlot<K>`](../../../euhedral-core/src/generics/key_slot.rs) & [`KeyPacing`](../../../euhedral-core/src/generics/key_slot.rs) | `euhedral-core::generics` | Single `AtomicPtr<FrameHead>` (`take` `Acquire` swap, `home` `AcqRel` swap) | Reusable single-in-flight control/poll frame for heavy or OS/device work (`Completions::reap`, `AsyncIo::reap`, `Mover::pump`, `IdleWatch`, `Station`). |
-| [`Mailbox<T>`](../../../euhedral-core/src/internal/mailbox.rs) | `euhedral-core::internal` | `AtomicPtr<T>` `AcqRel` / `SeqCst` latest-wins swap | Coalescing superseded snapshots from cold writers to single-consumer readers (`ControlPlaneShard::pending_clones`). |
-| [`TaskPool`](../../../euhedral-core/src/internal/task_pool.rs) | `euhedral-core::internal` | `MpscQueue` + `ClaimCell` consumer + `SeqCst` Dekker worker unpark | Off-worker execution of socket utilization ticks and shard drain/shutdown tasks without lock contention. |
-| [`TakeAllStack<N>`](../../../euhedral-graph/src/take_all.rs) | `euhedral-graph::take_all` | Intrusive CAS push (`Release`/`Acquire`) + whole-list sentinel `seal` (`AcqRel`) | Zero-allocation waiter lists sealed once (`Submitted` vs. `Swept`) with zero ABA hazard (`StageGraph` external edges). |
-| [`Owned<T>`](../../../euhedral-graph/src/sync.rs) | `euhedral-graph::sync` | Loom-aware `UnsafeCell<T>` whose safety contract names external happens-before | Plain per-quantum/per-stage slots in `StageGraph` ordered by atomic arrival/live counts. |
+Replace hand-rolled locks, channels, and helper threads with the structural primitive matching the ownership and contention shape:
+
+| Requirement | Primitive | Mechanism & Guarantee |
+|---|---|---|
+| Mutable state inside a `LatticeSource` | [`SourceCell<T>`](../../../euhedral-core/src/generics/source_cell.rs) | Thread-token `SeqCst` CAS checked in **every** build (`enter` panics, `try_enter` returns `None`) inside serialized `pull` / `request`. |
+| Contended single-consumer drain with deferred work | [`ClaimCell<T>`](../../../euhedral-data-structures/src/sync/claim_cell.rs) | `AtomicBool` `SeqCst` `try_claim -> Option<ClaimGuard>`; losers set an atomic wakeup flag and return immediately (`release_seq_cst`). |
+| Single downstream receiver on a source | [`DownstreamSlot`](../../../euhedral-core/src/generics/downstream_slot.rs) | `attached` / `complete` / `live` `AtomicBool` triad + devirtualized `FastTarget`; second attach gets `on_error` and `on_complete` fires at most once. |
+| Periodic or heavy source maintenance | [`KeySlot<K>`](../../../euhedral-core/src/generics/key_slot.rs) & [`KeyPacing`](../../../euhedral-core/src/generics/key_slot.rs) | Single `AtomicPtr<FrameHead>` (`take` `Acquire` swap, `home` `AcqRel` swap) emitting at most one reusable control frame on `request`. |
+| Latest-wins snapshot handoff | [`Mailbox<T>`](../../../euhedral-core/src/internal/mailbox.rs) | `AtomicPtr<T>` `AcqRel` / `SeqCst` swap coalescing superseded snapshots from cold writers (`ControlPlaneShard::pending_clones`). |
+| Off-worker lifecycle/utilization tasks | [`TaskPool`](../../../euhedral-core/src/internal/task_pool.rs) | `MpscQueue` + `ClaimCell` consumer + `SeqCst` Dekker worker unpark for socket ticks and shard drains. |
+| Per-key sequential execution without locks | Ordered [`FrameHeader::new(id_hash)`](../../../euhedral-core/src/frames/mod.rs), [`QueueIngestSink`](../../../euhedral-core/src/ingest/queue.rs), [`Lake`](../../../euhedral-graph/src/lake.rs) | Frames sharing an ordered routing hash execute one at a time, in offer order, on one owning CPU, and are never stolen. |
+| Out-of-order execution, in-order conclusion | [`Sequencer`](../../../euhedral-graph/src/sequencer.rs) | Concurrent workers complete entries in any order; one `wip` drainer concludes the contiguous ready prefix in offer order. |
+| Multi-branch join without locks | Shared struct + `AtomicUsize` count | Arm with branch count before publishing; each branch writes disjoint fields and calls `fetch_sub(1, AcqRel)` in `do_finally`; the branch reading `1` continues. |
+| Lock-free one-shot result or waiter seal | [`OutcomeSlot`](../../../euhedral-core/src/ingest/pipeline_runner.rs), [`TakeAllStack<N>`](../../../euhedral-graph/src/take_all.rs), [`Owned<T>`](../../../euhedral-graph/src/sync.rs) | `Release`/`Acquire` one-shot publish (`OutcomeSlot`), ABA-free intrusive list `seal` (`TakeAllStack`), or loom-checked `UnsafeCell` (`Owned<T>`). |
+| Multi-producer -> single-consumer queue | [`MpscQueue<T>`](../../../euhedral-data-structures/src/queues/queue.rs) | Cloneable `Producer<T, Multi>` and move-only `&mut` `Consumer<T, Single>` enforced at compile and handle-creation time. |
+| Single-owner hot-path indexing/LRU/timers | [`Slab`](../../../euhedral-data-structures/src/collections/slab.rs), [`ListHead`](../../../euhedral-data-structures/src/collections/intrusive_list.rs), [`IndexedHeap`](../../../euhedral-data-structures/src/collections/indexed_heap.rs), [`IndexPool`](../../../euhedral-data-structures/src/collections/index_pool.rs), [`U32SlotMap`](../../../euhedral-data-structures/src/collections/u32_slot_map.rs) | Zero steady-state heap allocations once preallocated or warmed up. |
+| Cold startup, shutdown, or rebalance locks | [`LifecycleMutex`](../../../euhedral-data-structures/src/sync/lifecycle.rs), [`LifecycleRwLock`](../../../euhedral-data-structures/src/sync/lifecycle.rs) | Permitted strictly outside hot paths; debug builds abort immediately if acquired inside an active [`HotScope`](lock-policy-and-hot-scope.md). |
 
 ---
 
