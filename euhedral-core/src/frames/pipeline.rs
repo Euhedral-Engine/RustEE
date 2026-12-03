@@ -134,8 +134,10 @@ pub type PipelineFrame<I> = StepFrame<PipelineStepper<I>>;
 /// The stage state machine of a [`PipelineFrame`].
 pub struct PipelineStepper<I: Send + 'static> {
     definition: Arc<Definition>,
-    /// The routing hash of each stage; the first is current only while the chain is on another stage.
-    routing: Box<[u64]>,
+    /// The seed of the routing hashes of the stages after the first: stage `n` takes `routing_seed + n - 1`.
+    routing_seed: u64,
+    /// The first stage's routing hash, saved while the chain is on a later stage.
+    first_hash: u64,
     stage: usize,
     data: Option<Value>,
     filtered: bool,
@@ -165,8 +167,9 @@ impl<I: Send + 'static> PipelineFrame<I> {
         if !definition.stages[0].ordered {
             header.randomize_hash(ROOT_SEED);
         }
-        let mut stepper = PipelineStepper {
-            routing: vec![id_hash; definition.stages.len()].into(),
+        let stepper = PipelineStepper {
+            routing_seed,
+            first_hash: id_hash,
             definition,
             stage: 0,
             data: Some(Box::new(input)),
@@ -174,7 +177,6 @@ impl<I: Send + 'static> PipelineFrame<I> {
             cancelled: false,
             input: PhantomData,
         };
-        stepper.route(id_hash, routing_seed);
         StepFrame::new(header, stepper, recycler)
     }
 
@@ -190,22 +192,19 @@ impl<I: Send + 'static> PipelineFrame<I> {
 }
 
 impl<I: Send + 'static> PipelineStepper<I> {
-    /// Gives the stages after the first their routing hashes. The first stage's is the header's,
-    /// which the factory owns.
-    fn route(&mut self, id_hash: u64, routing_seed: u64) {
-        for (index, stage) in self.definition.stages.iter().enumerate().skip(1) {
-            let seed = routing_seed.wrapping_add(index as u64 - 1);
-            self.routing[index] = if stage.ordered {
-                id_hash
-            } else {
-                randomized_hash(id_hash, seed)
-            };
-        }
+    fn refill(&mut self, input: I, routing_seed: u64) {
+        self.data = Some(Box::new(input));
+        self.routing_seed = routing_seed;
     }
 
-    fn refill(&mut self, id_hash: u64, input: I, routing_seed: u64) {
-        self.data = Some(Box::new(input));
-        self.route(id_hash, routing_seed);
+    /// The routing hash of `stage`, which is after the first: the chain's id hash if the stage is
+    /// ordered, else the id hash randomized with the stage's seed.
+    fn routing_hash_of(&self, stage: usize, id_hash: u64) -> u64 {
+        if self.definition.stages[stage].ordered {
+            id_hash
+        } else {
+            randomized_hash(id_hash, self.routing_seed.wrapping_add(stage as u64 - 1))
+        }
     }
 
     fn is_terminal(&self) -> bool {
@@ -252,10 +251,12 @@ impl<I: Send + 'static> Stepper for PipelineStepper<I> {
         } else if self.is_terminal() {
             NextStep::Finish(Outcome::Success)
         } else {
-            self.routing[self.stage] = header.routing_hash();
+            if self.stage == 0 {
+                self.first_hash = header.routing_hash();
+            }
             self.stage += 1;
             NextStep::Advance {
-                routing_hash: self.routing[self.stage],
+                routing_hash: self.routing_hash_of(self.stage, header.id_hash()),
             }
         }
     }
@@ -285,7 +286,7 @@ impl<I: Send + 'static> Stepper for PipelineStepper<I> {
     fn reset(&mut self, header: &mut FrameHeader) {
         if self.stage != 0 {
             self.stage = 0;
-            header.set_routing_hash(self.routing[0]);
+            header.set_routing_hash(self.first_hash);
         }
         self.data = None;
         self.filtered = false;
@@ -465,10 +466,7 @@ impl<I: Send + 'static, O: Send + 'static> PipelineBuilder<I, O> {
                 )
             },
             move |input, chain: &mut TypedFrame<PipelineFrame<I>>| {
-                let id_hash = chain.header().id_hash();
-                chain
-                    .stepper
-                    .refill(id_hash, input, draw(&replace_seeds, span));
+                chain.stepper.refill(input, draw(&replace_seeds, span));
             },
         );
         manager

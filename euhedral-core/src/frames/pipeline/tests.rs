@@ -452,11 +452,10 @@ fn chains_of_one_pool_never_share_a_stage_seed() {
     let chains: Vec<_> = (0..4).map(|input| manager.get_or_create(input)).collect();
     let mut seen = HashSet::new();
     for chain in &chains {
-        for hash in &chain.stepper.routing[1..] {
-            assert!(
-                seen.insert(*hash),
-                "two stages share routing hash {hash:#x}"
-            );
+        let id_hash = chain.header().id_hash();
+        for stage in 1..chain.stage_count() {
+            let hash = chain.stepper.routing_hash_of(stage, id_hash);
+            assert!(seen.insert(hash), "two stages share routing hash {hash:#x}");
         }
     }
 }
