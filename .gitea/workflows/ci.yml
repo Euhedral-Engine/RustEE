@@ -2,7 +2,8 @@
 # together). The steps shared with it are identical; a step whose name ends in `(gitea)` exists only here, and one that
 # ends in `(github)` only there. What this file has and the GitHub one lacks: the `device` job (the machine's card), the
 # `check-repo` job (forge's conformance check, fetched from forge's main), the `windows-workspace` job (the Windows leg of
-# the workspace job, on forge's own Windows runner), the `windows` job (the Bazel test on windows_x86_64 only: GitHub's
+# the workspace job, on forge's own Windows runner: the tests and the Windows-only steps. Its format, lint, lock-scanner
+# and release stress steps are Linux-only, which proves them; one VM runs its steps one after another inside 30 minutes), the `windows` job (the Bazel test on windows_x86_64 only: GitHub's
 # runner builds it, through euhedral/ci's shared Windows workflow, until it moves to the Windows runner too) and a run on
 # a push to main. What the GitHub one has and this lacks: the Windows matrix leg, the `bazel-windows` job (which that
 # workflow runs there), rust-cache, and the manual run's `only_os`.
@@ -716,53 +717,23 @@ jobs:
           mise exec -- rustc --version
           mise exec -- cargo --version
 
-      - name: Format
-        run: mise exec -- cargo fmt --all --check
-
-      - name: Clippy
-        run: |
-          read -ra affected <<<"$AFFECTED"
-          mise exec -- cargo clippy "${affected[@]}" --all-targets -- -D warnings
-
-      - name: Clippy (production libraries, no dev features)
-        run: mise exec -- cargo clippy --workspace --lib -- -D warnings
-
       - name: Test
         run: |
           read -ra affected <<<"$AFFECTED"
           mise exec -- cargo test "${affected[@]}"
 
-      - name: Workspace lock scanner
-        if: needs.changes.outputs.euhedral_core != 'true'
-        run: mise exec -- cargo test -p euhedral-core --test lock_scanner
-
       - name: Which ring did the runner offer (euhedral-io on Windows)
         if: needs.changes.outputs.euhedral_io == 'true'
         run: mise exec -- cargo test -p euhedral-io --lib the_machines_ring_is_reported -- --nocapture
 
-      - name: Source-invariant stress tests in release (euhedral-core)
-        if: needs.changes.outputs.euhedral_core == 'true'
-        run: >
-          mise exec -- cargo test --release -p euhedral-core --lib --
-          flow_control::vertex generics:: ingest:: flow_control::hot_source utils::stop_watch flow_control::edge
-          control_plane::cache flow_control::views
-
-      - name: Source-invariant stress tests in release (euhedral-graph)
-        if: needs.changes.outputs.euhedral_graph == 'true'
-        run: |
-          mise exec -- cargo test --release -p euhedral-graph --lib -- sequencer completions::
-          mise exec -- cargo test --release -p euhedral-graph --test lake
-
       - name: CUDA backend (euhedral-memory)
         if: needs.changes.outputs.euhedral_memory == 'true'
         run: |
-          mise exec -- cargo clippy -p euhedral-memory --all-targets --features cuda -- -D warnings
           mise exec -- cargo test -p euhedral-memory --features cuda
 
       - name: CUDA backend (euhedral-gpu)
         if: needs.changes.outputs.euhedral_gpu == 'true'
         run: |
-          mise exec -- cargo clippy -p euhedral-gpu --all-targets --features cuda -- -D warnings
           mise exec -- cargo test -p euhedral-gpu --features cuda
 
   # Always runs, and fails only if a job failed or was cancelled: a job skipped because no crate it covers was affected

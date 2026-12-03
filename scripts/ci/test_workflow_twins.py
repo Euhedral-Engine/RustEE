@@ -870,25 +870,35 @@ class Gitea(unittest.TestCase):
         })
         self.assertIn("windows", GITEA["jobs"]["ci-ok"]["needs"])
 
-    def test_the_windows_workspace_job_runs_the_windows_leg_of_the_workspace_job(self):
-        # Each step of the job is a new shell with no cargo on PATH, so every cargo line goes through `mise exec`; apart
-        # from that its commands are the GitHub workspace job's, minus the Linux-only steps and the toolchain install.
+    def test_the_windows_workspace_job_runs_the_tests_and_the_windows_only_steps(self):
+        # Each step of the job is a new shell with no cargo on PATH, so every cargo line goes through `mise exec`. The
+        # format, lint, lock-scanner and release stress steps are Linux-only (Linux proves them, and one VM runs its
+        # steps one after another inside 30 minutes), so the job has the GitHub workspace job's other cargo steps, with
+        # the `cargo clippy` lines of the CUDA steps dropped.
+        linux_only = {
+            "Format", "Clippy", "Clippy (production libraries, no dev features)", "Workspace lock scanner",
+            "Source-invariant stress tests in release (euhedral-core)",
+            "Source-invariant stress tests in release (euhedral-graph)",
+        }
+
         def cargo_steps(doc, job):
-            return {
-                s["name"]: (s.get("if"), s["run"].replace("mise exec -- ", "").replace("\n", " ").split())
-                for s in steps(doc, job)
-                if "cargo" in s.get("run", "") and not forge_only(s) and "runner.os == 'Linux'" not in s.get("if", "")
-            }
+            found = {}
+            for s in steps(doc, job):
+                if "cargo" not in s.get("run", "") or forge_only(s) or "runner.os == 'Linux'" in s.get("if", ""):
+                    continue
+                lines = [l for l in s["run"].replace("mise exec -- ", "").splitlines() if "cargo clippy" not in l]
+                found[s["name"]] = (s.get("if"), " ".join(lines).split())
+            return found
 
         windows = cargo_steps(GITEA, "windows-workspace")
-        github = cargo_steps(GITHUB, "workspace")
+        github = {n: v for n, v in cargo_steps(GITHUB, "workspace").items() if n not in linux_only}
+        self.assertEqual(set(github), set(windows))
         for name, (condition, words) in windows.items():
-            self.assertIn(name, github, name)
             self.assertEqual(words, github[name][1], name)
             self.assertEqual((condition or "").replace("runner.os == 'Windows' && ", ""),
                              (github[name][0] or "").replace("runner.os == 'Windows' && ", ""), name)
-        self.assertEqual(set(github), set(windows))
         for step in steps(GITEA, "windows-workspace"):
+            self.assertNotIn(step.get("name"), linux_only)
             for line in step.get("run", "").splitlines():
                 if "cargo" in line and "read -ra" not in line:
                     self.assertIn("mise exec -- ", line, step["name"])
