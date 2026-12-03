@@ -292,12 +292,9 @@ drop(copy_lane); // a shutdown call: made here, in the source's stop path, never
 ## Lanes as sources
 
 A lane's work belongs to a `LatticeSource`: [`open_lane_sources`](src/lanes.rs) opens a device's streams as one pool, makes
-the intakes, and returns a `euhedral_graph::LaneSource` per lane. A source's heavy work runs in its key frame, which
-the lattice runs on whichever worker takes it, one pass at a time, so the submitter it owns is only used by one pass at a
-time and nothing is locked; a `request` only banks demand, hands out ready frames and pushes the key. A stream's
-retirement callback counts its arrivals (`LaneSubmit::retirement_events`), so a retirement that has arrived is polled at
-once. Dropping a source whose key held the last reference runs the stream's `quiesce` on that worker, a blocking device
-wait: complete the source and drop it off the lattice's workers when that must not happen.
+the intakes, and returns a `euhedral_graph::LaneSource` per lane. A lane's items run on one worker at a time, so the
+submitter a source owns is never used by two threads at once and nothing is locked. Dropping a source waits for its
+stream's work to end (`quiesce`), so drop it off the lattice's workers.
 Every stream is a `euhedral_graph::LaneSubmit`: `mark` returns `Ok(None)` for a full marker ring (the source stalls the
 lane and marks the item at its next entry), `arm_retirement` returns the retirement's number, `poll_retired` settles the
 ticket and reports the device failure, and `raw` lends the stream's handle (the `CUstream`; the queue id for the fake)
@@ -348,7 +345,7 @@ let lanes = vec![LaneSpec {
     state: (),
 }];
 let opened = open_lane_sources::<_, (), Fill>(&gpu, lanes, &[]).unwrap();
-// Attach a receiver to each source (`LatticeSource::add_downstream`); a worker's `request` then pushes the lane's key, and the worker that runs the key runs the item.
+// Attach a receiver to each source (`LatticeSource::add_downstream`); the lattice's workers then run the item.
 opened
     .intakes
     .deliver(Fill { at: word, waits: Vec::new() }, Deliver::Lane(LaneId(0)))
@@ -357,7 +354,7 @@ opened
 
 A pool of several backends is built by hand: `LanePoolBuilder::reserve` a range per backend, `Gpu::open_lanes_at` at the
 range's first lane, `LanePoolBuilder::set` each stream's `queue()`, then `LaneIntakes::new` and one `LaneSource::new`
-per lane (each returns an error, not a panic, for a lane or group it does not have, and hands the parts back). A stream refuses (`Err(Invalid)`) a marker of a lane its own opening call did not make; the lane source hands
+per lane. A stream refuses (`Err(Invalid)`) a marker of a lane its own opening call did not make; the lane source hands
 such a marker to the item (`LaneCx::bridges`) instead of awaiting it. So lanes of two `open_lanes_at` calls on one
 device cannot order on the device: open the lanes that must order each other in one call.
 

@@ -206,26 +206,13 @@ of the new work.
 
 A device lane's submitter has one owner, so a lane runs as one `LatticeSource`, a `LaneSource`. Work is
 **delivered** to a lane's own intake or to its group's shared intake (`LaneIntakes::deliver`), which only
-enqueues. A lane or group the pool lacks is an error, not a panic: `deliver` returns `Err(DeliveryRefused)` with the work untouched and the reason (`Closed`, `UnknownLane`, `UnknownGroup`), `LaneIntakes::new` returns `Err(LaneIntakesRefused)` (a lane the pool lacks or listed twice, too many groups) with the pool, and the `LaneSource` constructors return `Err(LaneSourceRefused)` with every part they were given (inputs of another lane or another set of intakes, a pool queue that is not the submitter's).
-
-The lane's heavy work runs in a **key frame**, as `Completions`' poll runs in its poll frame: a worker runs the key like any frame, so the executor times it and a `request` never runs an item. A `request`:
-
-1. banks the demand;
-2. hands out the ready frames within the banked demand;
-3. pushes the lane's one key when something is due: work waiting in an intake, or items the lane holds that a poll may release (a retirement armed, a waiting item, a stalled mark). A key that is away, or a source that completed, pushes nothing. After a pass that found nothing, the key is pushed again only after a time window (16 us, doubled after each further empty pass up to 100 us), unless the backend counted a retirement event since (`LaneSubmit::retirement_events`) or work is waiting in an intake of a lane that is not stalled.
-
-The key runs one pass:
-
-1. runs the continuations of the retirements that arrived;
-2. reads the lane's hardware state once (`LaneState::check`);
-3. runs every item that is ready, the released waiting items first, then the lane's own intake, then the group's
-   shared intake. There is no budget: the pass is long, and it is the key frame that is long, so the lattice's other frames keep going;
-4. hands out the frames the items made within the banked demand.
-
-While the key runs, a `request` banks its demand and a `pull` and a `request` hand out the frames that are ready already; the key's end serves what was banked.
+enqueues and is safe from any thread. The lane's items run on the lattice's workers, one at a time per lane, and
+`request(demand)` hands out the frames they made within the demand. A lane or group the pool lacks is an `Err` that
+hands the input back, not a panic.
 
 An item that cannot go on answers `Outcome::Wait`; it stays in the source and items of its order key wait behind it. An item that could not do its work (a submission the device refused) answers `Outcome::Failed(error)`: the source calls `failed` and delivers no successor.
-`pull` hands over ready frames and never submits work. The example drives one lane by hand with the stepped fake, running the frames it is pushed as a worker would:
+`pull` hands over ready frames and never submits work. The example drives one lane by hand with the stepped fake and a
+receiver that runs what it is pushed, as a worker would:
 
 ```rust
 use std::sync::Arc;
@@ -263,7 +250,7 @@ impl Frame for Out {
     }
 }
 
-/// A worker: it runs every frame it is pushed, the lane's key and the frames the key hands out.
+/// A worker: it runs every frame it is pushed.
 struct Worker;
 impl LatticeTerminal for Worker {
     fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
@@ -279,19 +266,19 @@ let first = builder.reserve(1);
 let (_fake, mut lanes, queues) = FakeLanes::open(first, 1);
 builder.set(first, queues.into_iter().next().unwrap());
 let (intakes, mut inputs) = LaneIntakes::<Item>::new(builder.build(), &[]).unwrap();
-let source = LaneSource::new(lanes.remove(0), (), inputs.remove(0), intakes.clone()).unwrap();
+let source = LaneSource::new(lanes.remove(0), (), inputs.remove(0), intakes.clone());
 source.clone().add_downstream(Arc::new(Worker));
 
 let ran = Arc::new(AtomicUsize::new(0));
 intakes.deliver(Item(1, ran.clone()), Deliver::Lane(LaneId(0))).unwrap();
 intakes.deliver(Item(2, ran.clone()), Deliver::Lane(LaneId(0))).unwrap();
-source.request(1); // demand for one frame: the key runs both items, and one frame goes out
+source.request(1); // demand for one frame: both items run, one frame goes out
 assert_eq!(ran.load(Ordering::SeqCst), 1);
 source.request(1); // the second frame goes out with the demand banked since
 assert_eq!(ran.load(Ordering::SeqCst), 2);
 ```
 
-The last owner to let go ends the lane: `LaneSubmit::quiesce` (a blocking device wait for a CUDA stream), then `LaneState::close`, then the submitter. When that owner is the key (the source was completed and dropped by the lattice while a pass held the last reference), the wait happens on the worker that runs the key; a caller that must not block a worker completes the source and drops its own handle off the lattice.
+Dropping a source waits for its lane's device work to end, so drop it off the lattice's workers.
 
 ### Stage graphs
 
@@ -426,7 +413,7 @@ else holds keeps the pool; the application's own operations (a stage's host comp
 `Completions::pending()` is no signal (it drops when a frame is handed out, before the frame ends).
 
 Quanta are **pooled**. `start` takes a retired quantum's state from a bounded pool and `retire` gives it back,
-as the graph's frames go back to theirs, so after warm-up a quantum allocates nothing and takes no lock of its own (a `start` whose pool take meets a concurrent take or return allocates one run instead). (A stage
+as the graph's frames go back to theirs, so after warm-up a quantum allocates nothing and takes no lock of its own. (A stage
 that returns a host completion allocates it, and a completion that waits for both a marker and a host completion
 allocates its wake-up; a retried stage's wake-up is pooled with its run, so a retry allocates nothing.) `start` takes its external edges as any iterator of `ExternalEdge`s, so
 an array or an `Option` needs no `Vec`.
@@ -547,7 +534,7 @@ an entry abandons it when it dies, or the order waits for it, and only a `Slot` 
 pools its entries allocates nothing on the whole path.
 For callers without an entry type of their own, `Sequencer::ordered(emit)` makes a sequencer of `Ticket`s that carry a
 value, and `register()` offers a ticket and returns its `Slot`: complete it with a value or abandon it (dropping it
-abandons it), from any thread. A concluded ticket goes back to a pool of `DEFAULT_TICKETS` (`ordered_with_capacity(emit, n)` sets it and refuses `0`), so after warm-up `register` allocates nothing; it allocates one ticket when the pool is empty or its take meets a concurrent take or return. A refused capacity hands `emit` back in `TicketsRefused`.
+abandons it), from any thread. Up to `DEFAULT_TICKETS` concluded tickets are kept for reuse (`ordered_with_capacity(emit, n)` sets it and refuses `0`), so after warm-up `register` rarely allocates. A refused capacity hands `emit` back in `TicketsRefused`.
 
 Fan-in needs no type of its own. The object the branches share (a record, a pair) carries a `pending` count and
 plain result fields: arming is one store of the branch count before the branches are published, each branch writes
