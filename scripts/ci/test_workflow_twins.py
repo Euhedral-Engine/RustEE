@@ -40,6 +40,7 @@ GITEA = load(".gitea/workflows/ci.yml")
 GITHUB = load(".github/workflows/ci.yml")
 TWIN_JOBS = ["changes", "workspace", "bazel", "miri-build", "miri", "ci-ok"]
 DOCKER_LABELS = {"arbiter-docker", "arbiter-docker-unconfined", "arbiter-docker-bazel", "arbiter-gpu"}
+WINDOWS_LABEL = "arbiter-windows"
 ABSOLUTE_SHELL = "/usr/bin/bash --noprofile --norc -eo pipefail {0}"
 SECRETS = re.compile(r"\bsecrets\b")  # `secrets.X`, `toJSON(secrets)` and `secrets[...]` alike
 CHANGES_OUTPUT = re.compile(r"needs\.changes\.outputs\.(\w+)")
@@ -291,7 +292,7 @@ class Twins(unittest.TestCase):
             self.assertIn(job, GITHUB["jobs"])
 
     def test_the_jobs_that_exist_in_one_file_only(self):
-        self.assertEqual(set(GITEA["jobs"]) - set(GITHUB["jobs"]), {"workflows", "check-repo", "device", "windows"})
+        self.assertEqual(set(GITEA["jobs"]) - set(GITHUB["jobs"]), {"workflows", "check-repo", "device", "windows", "windows-workspace"})
         self.assertEqual(set(GITHUB["jobs"]) - set(GITEA["jobs"]), {"bazel-windows"})
 
     def test_a_forge_only_step_is_in_its_own_forge(self):
@@ -698,6 +699,7 @@ class Gitea(unittest.TestCase):
             "miri-build": {"needs", "if", "runs-on", "env", "steps"},
             "miri": {"name", "needs", "if", "strategy", "runs-on", "env", "steps"},
             "windows": {"needs", "if", "uses", "with", "secrets"},
+            "windows-workspace": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "ci-ok": {"needs", "if", "runs-on", "env", "steps"},
         }
         self.assertEqual({j: set(b) for j, b in GITEA["jobs"].items()}, keys)
@@ -710,6 +712,7 @@ class Gitea(unittest.TestCase):
             "miri-build": "needs.changes.outputs.miri == 'true'",
             "miri": "needs.changes.outputs.miri == 'true'",
             "windows": "github.event_name == 'pull_request' && needs.changes.outputs.any == 'true'",
+            "windows-workspace": "needs.changes.outputs.any == 'true'",
             "ci-ok": "always()",
         }
         self.assertEqual({j: b["if"] for j, b in GITEA["jobs"].items() if "if" in b}, conditions)
@@ -796,6 +799,8 @@ class Gitea(unittest.TestCase):
 
     def test_every_docker_job_asks_for_what_it_uses(self):
         for job, body in local_jobs(GITEA).items():
+            if body["runs-on"] == WINDOWS_LABEL:
+                continue  # a VM: the runner holds it to its own 30 minutes, and the job asks the arbiter for nothing
             if body["runs-on"] not in DOCKER_LABELS:
                 self.fail(f"{job} runs on {body['runs-on']}, not one of the project's labels")
             if body.get("env", {}).get("ARBITER") == "off":
@@ -811,6 +816,7 @@ class Gitea(unittest.TestCase):
             "workspace": "arbiter-docker-unconfined",
             "miri-build": "arbiter-docker-unconfined", "miri": "arbiter-docker-unconfined", "device": "arbiter-gpu",
             "check-repo": "arbiter-docker", "bazel": "arbiter-docker-bazel",
+            "windows-workspace": WINDOWS_LABEL,
         }
         self.assertEqual({j: b["runs-on"] for j, b in local_jobs(GITEA).items()}, expected)
 
@@ -863,6 +869,29 @@ class Gitea(unittest.TestCase):
             "permissions": "contents:write,actions:write,workflows:write",
         })
         self.assertIn("windows", GITEA["jobs"]["ci-ok"]["needs"])
+
+    def test_the_windows_workspace_job_runs_the_windows_leg_of_the_workspace_job(self):
+        # Each step of the job is a new shell with no cargo on PATH, so every cargo line goes through `mise exec`; apart
+        # from that its commands are the GitHub workspace job's, minus the Linux-only steps and the toolchain install.
+        def cargo_steps(doc, job):
+            return {
+                s["name"]: (s.get("if"), s["run"].replace("mise exec -- ", "").replace("\n", " ").split())
+                for s in steps(doc, job)
+                if "cargo" in s.get("run", "") and not forge_only(s) and "runner.os == 'Linux'" not in s.get("if", "")
+            }
+
+        windows = cargo_steps(GITEA, "windows-workspace")
+        github = cargo_steps(GITHUB, "workspace")
+        for name, (condition, words) in windows.items():
+            self.assertIn(name, github, name)
+            self.assertEqual(words, github[name][1], name)
+            self.assertEqual((condition or "").replace("runner.os == 'Windows' && ", ""),
+                             (github[name][0] or "").replace("runner.os == 'Windows' && ", ""), name)
+        self.assertEqual(set(github), set(windows))
+        for step in steps(GITEA, "windows-workspace"):
+            for line in step.get("run", "").splitlines():
+                if "cargo" in line and "read -ra" not in line:
+                    self.assertIn("mise exec -- ", line, step["name"])
 
     def test_the_github_dispatch_runs_cargo_and_bazel_on_windows(self):
         # `only_os=windows-2025` keeps the workspace job's Windows leg and runs the Bazel test on the Windows platform.

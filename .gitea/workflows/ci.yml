@@ -1,8 +1,10 @@
 # The pipeline on Gitea's runners: the twin of .github/workflows/ci.yml (scripts/ci/test_workflow_twins.py pins the two
 # together). The steps shared with it are identical; a step whose name ends in `(gitea)` exists only here, and one that
 # ends in `(github)` only there. What this file has and the GitHub one lacks: the `device` job (the machine's card), the
-# `check-repo` job (forge's conformance check, fetched from forge's main), the `windows` job (GitHub's runner builds and tests Windows, through euhedral/ci's shared Windows workflow), and a run on a
-# push to main. What the GitHub one has and this lacks: the Windows matrix leg, the `bazel-windows` job (which that
+# `check-repo` job (forge's conformance check, fetched from forge's main), the `windows-workspace` job (the Windows leg of
+# the workspace job, on forge's own Windows runner), the `windows` job (the Bazel test on windows_x86_64 only: GitHub's
+# runner builds it, through euhedral/ci's shared Windows workflow, until it moves to the Windows runner too) and a run on
+# a push to main. What the GitHub one has and this lacks: the Windows matrix leg, the `bazel-windows` job (which that
 # workflow runs there), rust-cache, and the manual run's `only_os`.
 #
 # A push to main that is the merge commit of a merged pull request is not run again: `changes` checks first
@@ -19,7 +21,8 @@
 # the same with seccomp unconfined, which io_uring (euhedral-io) needs; `arbiter-gpu` is the same with the card attached
 # (the device nodes, the driver libraries and NVRTC come from that runner's configuration, not from this file);
 # `arbiter-docker-bazel` runs Bazel 9.3.3 with a CI-only Bazel store, gets the commit at /checkout and no token or
-# secret (the runner enforces all three). The lease of a job is its `ARBITER_ARGS` and `ARBITER_EST` (seconds, at most 600). A docker job sets no `timeout-minutes`:
+# secret (the runner enforces all three); `arbiter-windows` is a fresh Windows VM per job (one at a time, so Windows jobs
+# queue; 30 minutes at most; the public internet only through an egress proxy; no secret). The lease of a job is its `ARBITER_ARGS` and `ARBITER_EST` (seconds, at most 600). A docker job sets no `timeout-minutes`:
 # the runner holds it to its lease.
 name: ci
 
@@ -690,10 +693,80 @@ jobs:
       GH_APP_INSTALLATION_ID: ${{ secrets.GH_APP_INSTALLATION_ID }}
       GH_APP_PRIVATE_KEY_B64: ${{ secrets.GH_APP_PRIVATE_KEY_B64 }}
 
+  # Windows, on forge's own runner: a fresh VM per job, 30 minutes at most, the public internet only through the egress
+  # proxy, no secret. It runs what the GitHub workflow's Windows leg runs (a Linux-only step stays off), with cargo from
+  # `mise exec` because each step of the job is a new shell.
+  windows-workspace:
+    needs: changes
+    if: needs.changes.outputs.any == 'true'
+    runs-on: arbiter-windows
+    defaults:
+      run:
+        shell: bash
+    env:
+      AFFECTED: ${{ needs.changes.outputs.args }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the toolchain pinned in mise.toml (gitea)
+        run: |
+          mise install rust >/dev/null
+          mise exec -- rustc --version
+          mise exec -- cargo --version
+
+      - name: Format
+        run: mise exec -- cargo fmt --all --check
+
+      - name: Clippy
+        run: |
+          read -ra affected <<<"$AFFECTED"
+          mise exec -- cargo clippy "${affected[@]}" --all-targets -- -D warnings
+
+      - name: Clippy (production libraries, no dev features)
+        run: mise exec -- cargo clippy --workspace --lib -- -D warnings
+
+      - name: Test
+        run: |
+          read -ra affected <<<"$AFFECTED"
+          mise exec -- cargo test "${affected[@]}"
+
+      - name: Workspace lock scanner
+        if: needs.changes.outputs.euhedral_core != 'true'
+        run: mise exec -- cargo test -p euhedral-core --test lock_scanner
+
+      - name: Which ring did the runner offer (euhedral-io on Windows)
+        if: needs.changes.outputs.euhedral_io == 'true'
+        run: mise exec -- cargo test -p euhedral-io --lib the_machines_ring_is_reported -- --nocapture
+
+      - name: Source-invariant stress tests in release (euhedral-core)
+        if: needs.changes.outputs.euhedral_core == 'true'
+        run: >
+          mise exec -- cargo test --release -p euhedral-core --lib --
+          flow_control::vertex generics:: ingest:: flow_control::hot_source utils::stop_watch flow_control::edge
+          control_plane::cache flow_control::views
+
+      - name: Source-invariant stress tests in release (euhedral-graph)
+        if: needs.changes.outputs.euhedral_graph == 'true'
+        run: |
+          mise exec -- cargo test --release -p euhedral-graph --lib -- sequencer completions::
+          mise exec -- cargo test --release -p euhedral-graph --test lake
+
+      - name: CUDA backend (euhedral-memory)
+        if: needs.changes.outputs.euhedral_memory == 'true'
+        run: |
+          mise exec -- cargo clippy -p euhedral-memory --all-targets --features cuda -- -D warnings
+          mise exec -- cargo test -p euhedral-memory --features cuda
+
+      - name: CUDA backend (euhedral-gpu)
+        if: needs.changes.outputs.euhedral_gpu == 'true'
+        run: |
+          mise exec -- cargo clippy -p euhedral-gpu --all-targets --features cuda -- -D warnings
+          mise exec -- cargo test -p euhedral-gpu --features cuda
+
   # Always runs, and fails only if a job failed or was cancelled: a job skipped because no crate it covers was affected
   # counts as success. This is the one check to require on a branch.
   ci-ok:
-    needs: [changes, workflows, workspace, check-repo, bazel, device, miri-build, miri, windows]
+    needs: [changes, workflows, workspace, check-repo, bazel, device, miri-build, miri, windows, windows-workspace]
     if: always()
     runs-on: arbiter-docker
     env:
