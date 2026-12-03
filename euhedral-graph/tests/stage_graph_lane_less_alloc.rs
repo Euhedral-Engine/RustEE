@@ -12,8 +12,8 @@ use std::hint::black_box;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use euhedral_core::frames::FrameBox;
-use euhedral_core::generics::FrameSink;
+use euhedral_core::frames::{Failure, FrameBox};
+use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_graph::{
     Completions, DEFAULT_RETRY_BACKSTOP, DeviceQueue, EdgeKind, GraphRuntime, LanePool,
@@ -90,12 +90,35 @@ impl Stage<u64> for HostStage {
     }
 }
 
-struct Sink(Producer<FrameBox, Multi>);
+/// Where the graph's source delivers the frames a request makes: a bounded queue the test drains.
+struct Collect(Producer<FrameBox, Multi>);
 
-impl FrameSink for Sink {
-    fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
-        self.0.offer(frame)
+impl LatticeTerminal for Collect {
+    fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
+}
+
+impl LatticeReceiver for Collect {
+    fn push(&self, frame: FrameBox) {
+        assert!(self.0.offer(frame).is_ok(), "the delivered frames fit");
     }
+
+    fn on_complete(&self) {}
+
+    fn on_error(&self, _failure: Failure) {}
+}
+
+/// The next frame the graph's source holds, else one a request of it makes.
+fn next_frame(
+    source: &Arc<dyn LatticeSource>,
+    frames: &mut Consumer<FrameBox, Single>,
+) -> Option<FrameBox> {
+    let mut frame = None;
+    source.pull(&mut |f| frame = Some(f), &mut |_| false, 1);
+    if frame.is_none() {
+        source.request(1);
+        frame = frames.poll();
+    }
+    frame
 }
 
 fn run_frame(frame: FrameBox) {
@@ -103,9 +126,9 @@ fn run_frame(frame: FrameBox) {
 }
 
 /// Runs the frames queued, and counts them.
-fn drain(frames: &mut Consumer<FrameBox, Single>) -> usize {
+fn drain(world: &mut Harness) -> usize {
     let mut ran = 0;
-    while let Some(frame) = frames.poll() {
+    while let Some(frame) = next_frame(&world.source, &mut world.frames) {
         run_frame(frame);
         ran += 1;
     }
@@ -117,6 +140,7 @@ const MEASURED: u64 = 3_000;
 
 struct Harness {
     graph: Arc<StageGraph<u64>>,
+    source: Arc<dyn LatticeSource>,
     frames: Consumer<FrameBox, Single>,
     retired: Arc<AtomicUsize>,
 }
@@ -141,14 +165,13 @@ fn build_graph() -> Harness {
         .unwrap();
     let retired = Arc::new(AtomicUsize::new(0));
     let counted = retired.clone();
-    let graph = StageGraph::new(
+    let graph = StageGraph::new_unattached(
         spec,
         vec![
             Arc::new(HostStage) as Arc<dyn Stage<u64>>,
             Arc::new(HostStage),
         ],
         GraphRuntime {
-            stages: Arc::new(Sink(queue.producer())),
             completions: Completions::new(&pool),
             lanes: pool,
             retries: Arc::default(),
@@ -166,8 +189,13 @@ fn build_graph() -> Harness {
         },
     )
     .expect("a valid graph");
+    let source = graph.source().expect("an unattached graph has a source");
+    source
+        .clone()
+        .add_downstream(Arc::new(Collect(queue.producer())));
     Harness {
         graph,
+        source,
         frames,
         retired,
     }
@@ -176,29 +204,27 @@ fn build_graph() -> Harness {
 #[test]
 fn a_quantum_with_no_lane_allocates_nothing_after_warm_up_and_runs_only_its_stages_frames() {
     assert_counting_allocator_live();
-    let Harness {
-        graph,
-        mut frames,
-        retired,
-    } = build_graph();
+    let mut world = build_graph();
+    let graph = world.graph.clone();
+    let retired = world.retired.clone();
 
     let killed = Arc::new(AtomicBool::new(true));
     let alive = Arc::new(AtomicBool::new(false));
     // Per quantum number mod 3: run (2 stages, 2 frames), kill (the root's frame ends it: 1), abandon (the root fails:
     // 1 frame).
-    let round = |frames: &mut Consumer<FrameBox, Single>, q: u64| {
+    let round = |world: &mut Harness, q: u64| {
         let kill = if q % 3 == 1 { &killed } else { &alive };
         let _ = graph.start(q, kill.clone(), Vec::new());
-        let ran = drain(frames);
+        let ran = drain(world);
         let expected = if q.is_multiple_of(3) { 2 } else { 1 };
         assert_eq!(ran, expected, "frames of quantum {q}");
     };
     for q in 0..WARM_UP {
-        round(&mut frames, q);
+        round(&mut world, q);
     }
     let before = allocations();
     for q in WARM_UP..WARM_UP + MEASURED {
-        round(&mut frames, q);
+        round(&mut world, q);
     }
     let allocated = allocations() - before;
     assert_eq!(
@@ -216,22 +242,20 @@ fn a_quantum_with_no_lane_allocates_nothing_after_warm_up_and_runs_only_its_stag
 #[test]
 fn a_held_quantum_ref_retires_in_one_pooled_frame_with_no_allocations_after_warm_up() {
     assert_counting_allocator_live();
-    let Harness {
-        graph,
-        mut frames,
-        retired,
-    } = build_graph();
+    let mut world = build_graph();
+    let graph = world.graph.clone();
+    let retired = world.retired.clone();
 
     let killed = Arc::new(AtomicBool::new(true));
     let alive = Arc::new(AtomicBool::new(false));
     // Per quantum number mod 3: run (2 stage frames + 1 Retire frame), kill (1 + 1), abandon (1 + 1).
-    let round = |frames: &mut Consumer<FrameBox, Single>, q: u64| {
+    let round = |world: &mut Harness, q: u64| {
         let kill = if q % 3 == 1 { &killed } else { &alive };
         let retired_before = retired.load(Ordering::Relaxed);
         let hold = graph
             .start(q, kill.clone(), Vec::new())
             .expect("valid start");
-        let stage_frames = drain(frames);
+        let stage_frames = drain(world);
         let expected_stage_frames = if q.is_multiple_of(3) { 2 } else { 1 };
         assert_eq!(
             stage_frames, expected_stage_frames,
@@ -255,7 +279,7 @@ fn a_held_quantum_ref_retires_in_one_pooled_frame_with_no_allocations_after_warm
             "dropping QuantumRef offers a pooled Retire frame rather than retiring inline"
         );
 
-        let retire_frames = drain(frames);
+        let retire_frames = drain(world);
         assert_eq!(retire_frames, 1, "exactly one Retire frame for quantum {q}");
         assert_eq!(
             retired.load(Ordering::Relaxed),
@@ -271,7 +295,7 @@ fn a_held_quantum_ref_retires_in_one_pooled_frame_with_no_allocations_after_warm
 
     let before_warm_up = allocations();
     for q in 0..WARM_UP {
-        round(&mut frames, q);
+        round(&mut world, q);
     }
     assert!(
         allocations() > before_warm_up,
@@ -280,7 +304,7 @@ fn a_held_quantum_ref_retires_in_one_pooled_frame_with_no_allocations_after_warm
 
     let before = allocations();
     for q in WARM_UP..WARM_UP + MEASURED {
-        round(&mut frames, q);
+        round(&mut world, q);
     }
     let allocated = allocations() - before;
     assert_eq!(

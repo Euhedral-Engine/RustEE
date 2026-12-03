@@ -9,8 +9,8 @@ use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use euhedral_core::frames::FrameBox;
-use euhedral_core::generics::{FrameSink, LatticeSource};
+use euhedral_core::frames::{Failure, FrameBox};
+use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_graph::{
     Completions, DEFAULT_RETRY_BACKSTOP, DeviceQueue, EdgeKind, ExternalEdge, GraphRuntime, LaneId,
@@ -131,13 +131,21 @@ impl Stage<u64> for Probe {
     }
 }
 
-/// Where the graph's stage frames queue: a bounded queue the test drains.
-struct Sink(Producer<FrameBox, Multi>);
+/// Where the graph's source delivers the frames a request makes: a bounded queue the test drains.
+struct Collect(Producer<FrameBox, Multi>);
 
-impl FrameSink for Sink {
-    fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
-        self.0.offer(frame)
+impl LatticeTerminal for Collect {
+    fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
+}
+
+impl LatticeReceiver for Collect {
+    fn push(&self, frame: FrameBox) {
+        assert!(self.0.offer(frame).is_ok(), "the delivered frames fit");
     }
+
+    fn on_complete(&self) {}
+
+    fn on_error(&self, _failure: Failure) {}
 }
 
 fn run_frame(frame: FrameBox) {
@@ -149,6 +157,7 @@ struct World {
     completions: Arc<Completions>,
     frames: Consumer<FrameBox, Single>,
     graph: Arc<StageGraph<u64>>,
+    source: Arc<dyn LatticeSource>,
     retired: Arc<AtomicUsize>,
 }
 
@@ -164,7 +173,7 @@ impl World {
         let completions = Completions::new(&pool);
         let queue = MpscQueue::<FrameBox>::bounded(1024);
         let frames = queue.consumer();
-        let sink = Arc::new(Sink(queue.producer()));
+        let collect = Arc::new(Collect(queue.producer()));
         // Stage 0 on lane 0 feeds stage 1 on lane 1 (a device wait) and, through a completion edge, a CPU stage 2;
         // the join, stage 3 on lane 0, follows both.
         let mut spec = StageGraphSpec::new();
@@ -193,11 +202,10 @@ impl World {
                 }) as Arc<dyn Stage<u64>>
             })
             .collect();
-        let graph = StageGraph::new(
+        let graph = StageGraph::new_unattached(
             spec,
             stages,
             GraphRuntime {
-                stages: sink,
                 completions: completions.clone(),
                 lanes: pool,
                 retries: Arc::default(),
@@ -209,11 +217,14 @@ impl World {
             },
         )
         .expect("a valid graph");
+        let source = graph.source().expect("an unattached graph has a source");
+        source.clone().add_downstream(collect);
         Self {
             hands,
             completions,
             frames,
             graph,
+            source,
             retired,
         }
     }
@@ -225,10 +236,19 @@ impl World {
                 run_frame(frame);
             }
             let mut frame = None;
-            self.completions.reap();
-            self.completions
+            self.source
                 .pull(&mut |f| frame = Some(f), &mut |_| false, 1);
+            if frame.is_none() {
+                self.completions.reap();
+                self.completions
+                    .pull(&mut |f| frame = Some(f), &mut |_| false, 1);
+            }
             if let Some(frame) = frame {
+                run_frame(frame);
+                continue;
+            }
+            self.source.request(1);
+            if let Some(frame) = self.frames.poll() {
                 run_frame(frame);
                 continue;
             }
