@@ -1317,8 +1317,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
         let edges = match run.stage_externals(external) {
             Ok(edges) => edges,
             Err(error) => {
-                let pool = &self.runs;
-                let _ = pool.recycle(run);
+                let _ = self.runs.recycle(run);
                 return Err(StartError { quantum, error });
             }
         };
@@ -2124,8 +2123,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
             });
         }
         self.lanes.clear();
-        let pool = &self.home;
-        let _ = pool.recycle(self.clone());
+        let _ = self.home.recycle(self.clone());
     }
 
     /// Validates and stages `external` into this run's pooled slots before any frame or reference is published.
