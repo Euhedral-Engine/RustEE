@@ -1,18 +1,17 @@
 # pool
 
-Bounded, lock-free object pools (`SinglePool<T>` and `SharedPool<T>`), weak return handles
-(`PoolRecycler<T>`), and auto-recycling boxed smart pointers (`Pooled<T>`) with `#![forbid(unsafe_code)]`
-and zero steady-state heap allocations once warmed up.
+Bounded, lock-free object pools. Thread safe: any thread may return items; `SinglePool` checks
+out from its owner only, `SharedPool` from any thread.
 
 ## Types
 
 | Type | What it provides |
 |---|---|
-| [`SinglePool<T>`](mod.rs) | Single-consumer (`&mut self`) checkout backed by a preallocated local `Vec<T>` batch buffer (`capacity.min(MAX_BATCH)`) in front of a bounded `MpscQueue<T>` return queue so returns may come from any thread while steady-state checkouts avoid per-item shared atomics. |
-| [`SharedPool<T>`](mod.rs) | Multi-consumer (`&self`) checkout and return backed by a bounded `MpmcQueue<T>`, whose `take` polls once and returns `None` at once on an empty pool, a contended consumer try-lock or an in-flight producer publication, leaving the caller to construct a fresh item. |
-| [`PoolRecycler<T>`](mod.rs) | Cloneable weak return handle (`Weak<Producer<T, Multi>>`) that returns items from any thread without keeping the pool alive (`try_recycle` returns `Err(item)` untouched when full or dropped; `recycle` drops rejected items and returns `false`). |
-| [`Pooled<T>`](mod.rs) | Auto-recycling `Box<T>` guard (`Deref`, `DerefMut`, `AsRef`, `AsMut`, `Debug`) that runs a `fn(&mut T)` reset hook and returns the box on `Drop` (or `recycle`), detaches cleanly via `into_box`, drops dirty allocations without recycling if `reset` panics, and is automatically `Send` when `T: Send` and `Sync` when `T: Send + Sync`. |
-| [`PoolCapacityError`](mod.rs) | Capacity validation error naming `requested` when `with_capacity` receives `0` or a value whose rounded power-of-two ring exceeds `MAX_SIZE`. |
+| [`SinglePool<T>`](mod.rs) | Checkout by one owner (`&mut self`). |
+| [`SharedPool<T>`](mod.rs) | Checkout and return from any thread (`&self`); `take` polls once and returns `None` on a miss. |
+| [`PoolRecycler<T>`](mod.rs) | Cloneable weak return handle; `try_recycle` hands a rejected item back, `recycle` drops it and returns `false`. |
+| [`Pooled<T>`](mod.rs) | `Box<T>` guard that runs a `fn(&mut T)` reset and returns the box on drop or `recycle`; `into_box` detaches it. |
+| [`PoolCapacityError`](mod.rs) | Names the rejected `requested` capacity. |
 
 ## Examples
 

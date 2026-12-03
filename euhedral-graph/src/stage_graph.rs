@@ -8067,7 +8067,9 @@ mod tests {
             }
             h.pump();
             assert_eq!(h.retired(q), [QuantumOutcome::Completed], "quantum {q}");
-            assert_eq!(graph.runs.queued(), 1, "one run serves every quantum");
+            let run = graph.runs.take().expect("one run serves every quantum");
+            assert!(graph.runs.take().is_none(), "one run serves every quantum");
+            assert!(graph.runs.try_recycle(run).is_ok());
             assert_eq!(h.ran(q).len(), 4, "every stage ran in quantum {q}");
         }
     }
