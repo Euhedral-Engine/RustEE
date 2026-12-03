@@ -898,6 +898,23 @@ class Gitea(unittest.TestCase):
         self.assertEqual(steps(GITHUB, "bazel-windows")[0], {"uses": "actions/checkout@v4"})
         self.assertIn("bazel-windows", GITHUB["jobs"]["ci-ok"]["needs"])
 
+    def test_the_windows_bazel_job_runs_the_github_jobs_steps(self):
+        # The same checkout and commands as GitHub's `bazel-windows`: only the `(github)` steps change their suffix.
+        def renamed(s):
+            return {**s, "name": s["name"].replace("(github)", "(gitea)")} if "name" in s else s
+
+        self.assertEqual(steps(GITEA, "windows-bazel"), [renamed(s) for s in steps(GITHUB, "bazel-windows")])
+        self.assertNotIn("env", GITEA["jobs"]["windows-bazel"])
+
+    def test_the_windows_workspace_job_has_exactly_these_variables(self):
+        # A flag added here (RUSTFLAGS, a `cfg` that skips tests) would change what runs, so the set is pinned.
+        self.assertEqual(GITEA["jobs"]["windows-workspace"]["env"], {
+            "AFFECTED": "${{ needs.changes.outputs.args }}",
+            "IO": "${{ needs.changes.outputs.euhedral_io }}",
+            "MEMORY": "${{ needs.changes.outputs.euhedral_memory }}",
+            "GPU": "${{ needs.changes.outputs.euhedral_gpu }}",
+        })
+
     def test_the_windows_path_flags_are_in_bazelrc(self):
         # The Windows job's only machine-layer line is the output base; the rest of the path budget is the repository's.
         with open(os.path.join(ROOT, ".bazelrc")) as f:
