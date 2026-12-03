@@ -160,19 +160,75 @@ pub struct LaneSource<S: LaneSubmit, X: LaneState, W> {
     cell: SourceCell<Inner<S, X, W>>,
 }
 
+/// Why a [`LaneSource`] constructor refused its parts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaneSourceRefusal {
+    /// The inputs belong to another lane than the submitter's.
+    OtherLane = 0,
+    /// The inputs came from another set of intakes than the one given.
+    OtherIntakes = 1,
+    /// The pool's queue at the lane is not the submitter's.
+    OtherQueue = 2,
+}
+
+/// The parts a [`LaneSource`] constructor refused, handed back untouched, and why.
+///
+/// A refusal runs nothing on the parts and drops none of them: the caller decides what becomes of them.
+pub struct LaneSourceRefused<S, X, W> {
+    /// Why the parts were refused.
+    pub reason: LaneSourceRefusal,
+    pub submitter: S,
+    pub state: X,
+    pub inputs: LaneInputs<W>,
+    pub intakes: Arc<LaneIntakes<W>>,
+    /// The dead-letter handle [`LaneSource::with_dead_letters`] was given, if any.
+    pub dead_letters: Option<DeadLetterHandle>,
+}
+
+impl<S, X, W> LaneSourceRefused<S, X, W> {
+    /// Why the parts were refused.
+    pub fn reason(&self) -> LaneSourceRefusal {
+        self.reason
+    }
+}
+
+impl<S, X, W> std::fmt::Debug for LaneSourceRefused<S, X, W> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaneSourceRefused")
+            .field("reason", &self.reason)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<S, X, W> std::fmt::Display for LaneSourceRefused<S, X, W> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self.reason {
+            LaneSourceRefusal::OtherLane => {
+                "the inputs belong to another lane than the submitter's"
+            }
+            LaneSourceRefusal::OtherIntakes => {
+                "the inputs came from another set of intakes than the one given"
+            }
+            LaneSourceRefusal::OtherQueue => "the pool's queue at the lane is not the submitter's",
+        })
+    }
+}
+
+impl<S, X, W> std::error::Error for LaneSourceRefused<S, X, W> {}
+
 impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LaneSource<S, X, W> {
     /// The source of `submitter`'s lane, fed by `inputs`.
     ///
-    /// # Panics
-    ///
-    /// If `inputs` belongs to another lane than the submitter's. In debug builds also if `intakes`
-    /// is not the set `inputs` came from, or the pool's queue at the lane is not the submitter's.
+    /// `Err` hands every part back untouched: [`OtherLane`](LaneSourceRefusal::OtherLane) if `inputs` belongs to another
+    /// lane than the submitter's, [`OtherIntakes`](LaneSourceRefusal::OtherIntakes) if `intakes` is not the set `inputs`
+    /// came from, and [`OtherQueue`](LaneSourceRefusal::OtherQueue) if the pool's queue at the lane is not the
+    /// submitter's. All three are checked in every build, in that order.
     pub fn new(
         submitter: S,
         state: X,
         inputs: LaneInputs<W>,
         intakes: Arc<LaneIntakes<W>>,
-    ) -> Arc<Self> {
+    ) -> Result<Arc<Self>, LaneSourceRefused<S, X, W>> {
         Self::with_bound(submitter, state, inputs, intakes, DEFAULT_BOUND)
     }
 
@@ -180,16 +236,14 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LaneSource<S, X, W> {
     /// queues the source keeps for them are allocated for `bound` at construction, so a request allocates nothing
     /// while the lane stays within it.
     ///
-    /// # Panics
-    ///
-    /// As [`new`](Self::new).
+    /// `Err` as [`new`](Self::new).
     pub fn with_bound(
         submitter: S,
         state: X,
         inputs: LaneInputs<W>,
         intakes: Arc<LaneIntakes<W>>,
         bound: usize,
-    ) -> Arc<Self> {
+    ) -> Result<Arc<Self>, LaneSourceRefused<S, X, W>> {
         Self::build(submitter, state, inputs, intakes, bound, None)
     }
 
@@ -197,9 +251,7 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LaneSource<S, X, W> {
     /// (made by items, taken by no worker) to `dead_letters`. Without one (every other constructor) they are dropped
     /// plainly. Either way no lifecycle method of a frame runs on the dropping thread.
     ///
-    /// # Panics
-    ///
-    /// As [`new`](Self::new).
+    /// `Err` as [`new`](Self::new); the handle comes back in [`LaneSourceRefused::dead_letters`].
     pub fn with_dead_letters(
         submitter: S,
         state: X,
@@ -207,7 +259,7 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LaneSource<S, X, W> {
         intakes: Arc<LaneIntakes<W>>,
         bound: usize,
         dead_letters: DeadLetterHandle,
-    ) -> Arc<Self> {
+    ) -> Result<Arc<Self>, LaneSourceRefused<S, X, W>> {
         Self::build(submitter, state, inputs, intakes, bound, Some(dead_letters))
     }
 
@@ -218,25 +270,31 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LaneSource<S, X, W> {
         intakes: Arc<LaneIntakes<W>>,
         bound: usize,
         dead_letters: Option<DeadLetterHandle>,
-    ) -> Arc<Self> {
+    ) -> Result<Arc<Self>, LaneSourceRefused<S, X, W>> {
         let lane = submitter.lane();
-        assert_eq!(
-            inputs.lane(),
-            lane,
-            "a lane source takes the inputs of its own lane"
-        );
         let queue_id = submitter.id();
-        debug_assert_eq!(
-            inputs.intakes_id(),
-            intakes.id(),
-            "a lane source takes the inputs of the intakes it delivers through"
-        );
-        debug_assert_eq!(
-            intakes.pool().lane(lane).id(),
-            queue_id,
-            "the pool's queue at the lane is the submitter's"
-        );
-        Arc::new(Self {
+        // Each check comes before the one that relies on it: the pool is only indexed at a lane the inputs, and so the
+        // intakes, have.
+        let reason = if inputs.lane() != lane {
+            Some(LaneSourceRefusal::OtherLane)
+        } else if inputs.intakes_id() != intakes.id() || !intakes.has_lane(lane) {
+            Some(LaneSourceRefusal::OtherIntakes)
+        } else if intakes.pool().lane(lane).id() != queue_id {
+            Some(LaneSourceRefusal::OtherQueue)
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            return Err(LaneSourceRefused {
+                reason,
+                submitter,
+                state,
+                inputs,
+                intakes,
+                dead_letters,
+            });
+        }
+        Ok(Arc::new(Self {
             lane,
             complete: AtomicBool::new(false),
             demand: CachePadded::new(AtomicU64::new(0)),
@@ -259,7 +317,7 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LaneSource<S, X, W> {
                 blocked_keys: HashSet::with_capacity(bound),
                 dead_letters,
             }),
-        })
+        }))
     }
 
     pub fn lane(&self) -> LaneId {

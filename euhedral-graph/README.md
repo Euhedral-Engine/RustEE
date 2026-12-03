@@ -206,7 +206,7 @@ of the new work.
 
 A device lane's submitter has one owner, so a lane runs as one `LatticeSource`, a `LaneSource`. Work is
 **delivered** to a lane's own intake or to its group's shared intake (`LaneIntakes::deliver`), which only
-enqueues. The lattice enters the source, and each `request(demand)`:
+enqueues. A lane or group the pool lacks is an error, not a panic: `deliver` returns `Err(DeliveryRefused)` with the work untouched and the reason (`Closed`, `UnknownLane`, `UnknownGroup`), `LaneIntakes::new` returns `Err(LaneIntakesRefused)` (a lane the pool lacks or listed twice, too many groups) with the pool, and the `LaneSource` constructors return `Err(LaneSourceRefused)` with every part they were given (inputs of another lane or another set of intakes, a pool queue that is not the submitter's). The lattice enters the source, and each `request(demand)`:
 
 1. banks the demand;
 2. runs the continuations of the retirements that arrived;
@@ -262,13 +262,13 @@ let mut builder = LanePoolBuilder::new();
 let first = builder.reserve(1);
 let (_fake, mut lanes, queues) = FakeLanes::open(first, 1);
 builder.set(first, queues.into_iter().next().unwrap());
-let (intakes, mut inputs) = LaneIntakes::<Item>::new(builder.build(), &[]);
-let source = LaneSource::new(lanes.remove(0), (), inputs.remove(0), intakes.clone());
+let (intakes, mut inputs) = LaneIntakes::<Item>::new(builder.build(), &[]).unwrap();
+let source = LaneSource::new(lanes.remove(0), (), inputs.remove(0), intakes.clone()).unwrap();
 let out = Arc::new(Count::default());
 source.clone().add_downstream(out.clone());
 
-intakes.deliver(Item(1), Deliver::Lane(LaneId(0)));
-intakes.deliver(Item(2), Deliver::Lane(LaneId(0)));
+intakes.deliver(Item(1), Deliver::Lane(LaneId(0))).unwrap();
+intakes.deliver(Item(2), Deliver::Lane(LaneId(0))).unwrap();
 source.request(1); // demand for one frame: both items run, one frame is pushed
 assert_eq!(out.0.load(std::sync::atomic::Ordering::SeqCst), 1);
 source.request(1); // the second frame goes out with the demand banked since

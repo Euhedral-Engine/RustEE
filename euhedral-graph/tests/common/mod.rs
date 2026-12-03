@@ -398,7 +398,7 @@ impl Rig {
             .map(|g| g.iter().map(|&l| LaneId(l)).collect())
             .collect();
         let group_refs: Vec<&[LaneId]> = groups.iter().map(Vec::as_slice).collect();
-        let (intakes, inputs) = LaneIntakes::new(pool.clone(), &group_refs);
+        let (intakes, inputs) = LaneIntakes::new(pool.clone(), &group_refs).unwrap();
         let mut sources = Vec::new();
         let mut receivers = Vec::new();
         let mut gates = Vec::new();
@@ -412,8 +412,9 @@ impl Rig {
                     intakes.clone(),
                     1024,
                     handle.clone(),
-                ),
-                None => LaneSource::new(lane, gate.clone(), input, intakes.clone()),
+                )
+                .unwrap(),
+                None => LaneSource::new(lane, gate.clone(), input, intakes.clone()).unwrap(),
             };
             let receiver = Collect::new();
             source.clone().add_downstream(receiver.clone());

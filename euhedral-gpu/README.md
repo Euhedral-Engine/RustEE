@@ -353,7 +353,7 @@ opened
 
 A pool of several backends is built by hand: `LanePoolBuilder::reserve` a range per backend, `Gpu::open_lanes_at` at the
 range's first lane, `LanePoolBuilder::set` each stream's `queue()`, then `LaneIntakes::new` and one `LaneSource::new`
-per lane. A stream refuses (`Err(Invalid)`) a marker of a lane its own opening call did not make; the lane source hands
+per lane (each returns an error, not a panic, for a lane or group it does not have, and hands the parts back). A stream refuses (`Err(Invalid)`) a marker of a lane its own opening call did not make; the lane source hands
 such a marker to the item (`LaneCx::bridges`) instead of awaiting it. So lanes of two `open_lanes_at` calls on one
 device cannot order on the device: open the lanes that must order each other in one call.
 

@@ -61,8 +61,9 @@ pub use completions::{
 };
 pub use lake::{FrameLake, Lake, LakeClosed, LakeShard, UnitGuard};
 pub use lane_source::{
-    Deliver, GroupId, LaneClosed, LaneCx, LaneInputs, LaneIntakes, LaneMetrics, LaneSource,
-    LaneState, LaneSubmit, LaneWork, Outcome, Retired,
+    Deliver, DeliveryRefusal, DeliveryRefused, GroupId, LaneCx, LaneGroupsError, LaneInputs,
+    LaneIntakes, LaneIntakesRefused, LaneMetrics, LaneSource, LaneSourceRefusal, LaneSourceRefused,
+    LaneState, LaneSubmit, LaneWork, Outcome, Retired, UnknownGroup, UnknownLane,
 };
 pub use lanes::{
     ControlError, DeviceQueue, LaneControl, LaneId, LanePool, LanePoolBuilder, Marker, Placement,

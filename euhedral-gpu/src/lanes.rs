@@ -72,25 +72,6 @@ where
     if lanes.is_empty() || lanes.len() > 64 {
         return Err(GpuError::Invalid("a pool has 1 to 64 lanes".into()));
     }
-    let mut member = vec![false; lanes.len()];
-    for lane in groups.iter().flat_map(|group| group.iter()) {
-        match member.get_mut(usize::from(lane.0)) {
-            None => {
-                return Err(GpuError::Invalid(format!(
-                    "group lane {} is not one of the {} lanes",
-                    lane.0,
-                    lanes.len()
-                )));
-            }
-            Some(taken) if *taken => {
-                return Err(GpuError::Invalid(format!(
-                    "lane {} is in two groups",
-                    lane.0
-                )));
-            }
-            Some(taken) => *taken = true,
-        }
-    }
     let names: Vec<&str> = lanes.iter().map(|l| l.name.as_str()).collect();
     let options: Vec<StreamOptions> = lanes.iter().map(|l| l.options).collect();
     let mut builder = LanePoolBuilder::new();
@@ -100,13 +81,17 @@ where
         builder.set(Stream::lane(stream), Stream::queue(stream));
     }
     let pool = builder.build();
-    let (intakes, inputs) = LaneIntakes::new(pool.clone(), groups);
+    let (intakes, inputs) = LaneIntakes::new(pool.clone(), groups)
+        .map_err(|refused| GpuError::Invalid(refused.to_string()))?;
     let sources = streams
         .into_iter()
         .zip(lanes)
         .zip(inputs)
-        .map(|((stream, spec), input)| LaneSource::new(stream, spec.state, input, intakes.clone()))
-        .collect();
+        .map(|((stream, spec), input)| {
+            LaneSource::new(stream, spec.state, input, intakes.clone())
+                .map_err(|refused| GpuError::Invalid(refused.to_string()))
+        })
+        .collect::<Result<_, _>>()?;
     Ok(OpenedLanes {
         pool,
         intakes,

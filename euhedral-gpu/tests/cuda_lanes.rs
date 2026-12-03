@@ -332,12 +332,12 @@ fn a_foreign_lane_in_the_pool_is_bridged_not_awaited() {
         Stream::await_marker(&mut probe_stream[0], hole),
         Err(GpuError::Invalid(_))
     ));
-    let (intakes, inputs) = LaneIntakes::<CudaItem>::new(pool, &[]);
+    let (intakes, inputs) = LaneIntakes::<CudaItem>::new(pool, &[]).unwrap();
     // The foreign lane has no source; the inputs are in lane order, so the CUDA lanes' are the ones after it.
     let sources: Vec<_> = probe_stream
         .into_iter()
         .zip(inputs.into_iter().skip(1))
-        .map(|(stream, input)| LaneSource::new(stream, (), input, intakes.clone()))
+        .map(|(stream, input)| LaneSource::new(stream, (), input, intakes.clone()).unwrap())
         .collect();
     let collect = collect_all(&sources);
     // A chain of one step, then the read; the first item names the foreign marker among its inputs.

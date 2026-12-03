@@ -135,12 +135,13 @@ fn steady_state_delivery_and_requests_allocate_nothing() {
     for (i, queue) in queues.into_iter().enumerate() {
         builder.set(LaneId(i as u16), queue);
     }
-    let (intakes, inputs) = LaneIntakes::<Item>::new(builder.build(), &[&[LaneId(0), LaneId(1)]]);
+    let (intakes, inputs) =
+        LaneIntakes::<Item>::new(builder.build(), &[&[LaneId(0), LaneId(1)]]).unwrap();
     let sources: Vec<_> = submitters
         .into_iter()
         .zip(inputs)
         .map(|(submitter, input)| {
-            let source = LaneSource::new(submitter, (), input, intakes.clone());
+            let source = LaneSource::new(submitter, (), input, intakes.clone()).unwrap();
             source.clone().add_downstream(Arc::new(Discard));
             source
         })

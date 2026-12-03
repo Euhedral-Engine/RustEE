@@ -192,11 +192,11 @@ fn lane_sources_are_entered_while_the_first_ranked_worker_is_held_in_a_frame() {
     }
     let pool = builder.build();
     let group: Vec<LaneId> = (0..LANES as u16).map(LaneId).collect();
-    let (intakes, inputs) = LaneIntakes::<Item>::new(pool, &[&group]);
+    let (intakes, inputs) = LaneIntakes::<Item>::new(pool, &[&group]).unwrap();
     let sources: Vec<_> = submitters
         .into_iter()
         .zip(inputs)
-        .map(|(submitter, input)| LaneSource::new(submitter, (), input, intakes.clone()))
+        .map(|(submitter, input)| LaneSource::new(submitter, (), input, intakes.clone()).unwrap())
         .collect();
     for source in &sources {
         lattice

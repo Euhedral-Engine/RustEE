@@ -18,7 +18,10 @@ use euhedral_core::generics::{AbstractExecutor, LatticeReceiver, LatticeSource, 
 use euhedral_core::impls::DefaultExecutor;
 use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason, IngestSink, QueueIngestSink};
 use euhedral_graph::testing::{FakeLanes, FakeOp};
-use euhedral_graph::{Deliver, GroupId, LaneId, LaneIntakes, LanePoolBuilder};
+use euhedral_graph::{
+    Deliver, DeliveryRefusal, GroupId, LaneGroupsError, LaneId, LaneIntakes, LanePool,
+    LanePoolBuilder, LaneSourceRefusal, UnknownGroup, UnknownLane,
+};
 
 fn marks(rig: &Rig, lane: u16) -> usize {
     rig.fake
@@ -57,7 +60,7 @@ fn deliver_to_a_group_lands_in_its_shared_intake() {
     let rig = Rig::new(3, &[&[0, 1]]);
     rig.deliver(rig.job(1), Deliver::Group(GroupId(0)));
     rig.deliver(rig.job(2), Deliver::Group(GroupId(0)));
-    assert_eq!(rig.intakes.shared_len(GroupId(0)), 2);
+    assert_eq!(rig.intakes.shared_len(GroupId(0)), Ok(2));
     assert_eq!(rig.intakes.group_of(LaneId(1)), Some(GroupId(0)));
     assert_eq!(rig.intakes.group_of(LaneId(2)), None);
     rig.sources[2].request(10);
@@ -69,10 +72,119 @@ fn deliver_to_a_group_lands_in_its_shared_intake() {
     assert_eq!(rig.probe.ran(), vec![1, 2], "in delivery order");
 }
 
+/// A pool of `count` fake lanes, for the constructors the refusals test.
+fn pool_of(
+    count: usize,
+) -> (
+    FakeLanes,
+    Vec<euhedral_graph::testing::FakeLane>,
+    Arc<LanePool>,
+) {
+    let mut builder = LanePoolBuilder::new();
+    let first = builder.reserve(count);
+    let (fake, lanes, queues) = FakeLanes::open(first, count);
+    for (i, queue) in queues.into_iter().enumerate() {
+        builder.set(LaneId(first.0 + i as u16), queue);
+    }
+    (fake, lanes, builder.build())
+}
+
 #[test]
-#[should_panic(expected = "two groups")]
 fn a_lane_in_two_groups_is_refused() {
-    let _ = Rig::new(2, &[&[0, 1], &[1]]);
+    let (_fake, _lanes, pool) = pool_of(2);
+    let refused = LaneIntakes::<Job>::new(pool.clone(), &[&[LaneId(0), LaneId(1)], &[LaneId(1)]])
+        .unwrap_err();
+    assert_eq!(refused.reason, LaneGroupsError::InTwoGroups(LaneId(1)));
+    assert!(
+        Arc::ptr_eq(&refused.pool, &pool),
+        "the pool comes back to the caller"
+    );
+
+    let twice = LaneIntakes::<Job>::new(pool.clone(), &[&[LaneId(0), LaneId(0)]]).unwrap_err();
+    assert_eq!(twice.reason, LaneGroupsError::InTwoGroups(LaneId(0)));
+}
+
+#[test]
+fn groups_naming_a_lane_the_pool_lacks_or_too_many_groups_are_refused() {
+    let (_fake, _lanes, pool) = pool_of(2);
+    let refused = LaneIntakes::<Job>::new(pool.clone(), &[&[LaneId(0), LaneId(2)]]).unwrap_err();
+    assert_eq!(refused.reason, LaneGroupsError::NotInPool(LaneId(2)));
+    assert!(Arc::ptr_eq(&refused.pool, &pool));
+
+    let empty: &[LaneId] = &[];
+    let groups = vec![empty; usize::from(u16::MAX) + 2];
+    let refused = LaneIntakes::<Job>::new(pool, &groups).unwrap_err();
+    assert_eq!(
+        refused.reason,
+        LaneGroupsError::TooManyGroups(usize::from(u16::MAX) + 2)
+    );
+}
+
+#[test]
+fn a_delivery_to_an_unknown_lane_or_group_is_refused_untouched() {
+    let rig = Rig::new(2, &[&[0, 1]]);
+    let refused = rig
+        .intakes
+        .deliver(rig.job(7), Deliver::Lane(LaneId(9)))
+        .unwrap_err();
+    assert_eq!(refused.reason(), DeliveryRefusal::UnknownLane);
+    assert_eq!(
+        refused.into_inner().tag,
+        7,
+        "the work comes back as it went"
+    );
+
+    let refused = rig
+        .intakes
+        .deliver(rig.job(8), Deliver::Group(GroupId(4)))
+        .unwrap_err();
+    assert_eq!(refused.reason(), DeliveryRefusal::UnknownGroup);
+    assert_eq!(refused.into_inner().tag, 8);
+
+    // The refusals left the intakes empty and working.
+    assert_eq!(rig.intakes.own_len(LaneId(0)), Ok(0));
+    assert_eq!(rig.intakes.shared_len(GroupId(0)), Ok(0));
+    rig.deliver(rig.job(1).frame(), rig.lane(0));
+    rig.sources[0].request(1);
+    assert_eq!(rig.probe.ran(), vec![1]);
+}
+
+#[test]
+fn a_closed_lane_and_a_closed_group_still_refuse_as_closed() {
+    let rig = Rig::new(2, &[&[0, 1]]);
+    rig.sources[0].complete();
+    let refused = rig.intakes.deliver(rig.job(1), rig.lane(0)).unwrap_err();
+    assert_eq!(refused.reason(), DeliveryRefusal::Closed);
+    rig.intakes
+        .deliver(rig.job(2), Deliver::Group(GroupId(0)))
+        .unwrap();
+    rig.sources[1].complete();
+    let refused = rig
+        .intakes
+        .deliver(rig.job(3), Deliver::Group(GroupId(0)))
+        .unwrap_err();
+    assert_eq!(refused.reason(), DeliveryRefusal::Closed);
+}
+
+#[test]
+fn is_closed_of_an_unknown_lane_is_an_error() {
+    let rig = Rig::new(2, &[]);
+    assert_eq!(rig.intakes.is_closed(LaneId(1)), Ok(false));
+    rig.sources[1].complete();
+    assert_eq!(rig.intakes.is_closed(LaneId(1)), Ok(true));
+    assert_eq!(
+        rig.intakes.is_closed(LaneId(2)),
+        Err(UnknownLane(LaneId(2)))
+    );
+    assert_eq!(rig.intakes.own_len(LaneId(2)), Err(UnknownLane(LaneId(2))));
+    assert_eq!(
+        rig.intakes.shared_len(GroupId(3)),
+        Err(UnknownGroup(GroupId(3)))
+    );
+    assert_eq!(
+        rig.intakes.probe_shared(GroupId(3)).err(),
+        Some(UnknownGroup(GroupId(3)))
+    );
 }
 
 #[test]
@@ -174,13 +286,14 @@ fn nothing_is_pulled_before_a_receiver_is_attached() {
     let first = builder.reserve(1);
     let (_fake, mut lanes, queues) = FakeLanes::open(first, 1);
     builder.set(first, queues.into_iter().next().unwrap());
-    let (intakes, mut inputs) = LaneIntakes::<Job>::new(builder.build(), &[]);
+    let (intakes, mut inputs) = LaneIntakes::<Job>::new(builder.build(), &[]).unwrap();
     let source = euhedral_graph::LaneSource::new(
         lanes.remove(0),
         common::Gate::default(),
         inputs.remove(0),
         intakes.clone(),
-    );
+    )
+    .unwrap();
     let probe = common::Probe::new();
     intakes
         .deliver(Job::new(&probe, 1).frame(), Deliver::Lane(first))
@@ -438,13 +551,14 @@ fn a_foreign_marker_is_handed_to_the_item_not_awaited() {
     builder.set(b, queues_b.into_iter().next().unwrap());
     let pool = builder.build();
     let foreign = euhedral_graph::Marker::new(pool.lane(b).id(), b, 4);
-    let (intakes, mut inputs) = LaneIntakes::<Job>::new(pool, &[]);
+    let (intakes, mut inputs) = LaneIntakes::<Job>::new(pool, &[]).unwrap();
     let source = euhedral_graph::LaneSource::new(
         lanes_a.remove(0),
         common::Gate::default(),
         inputs.remove(0),
         intakes.clone(),
-    );
+    )
+    .unwrap();
     source.clone().add_downstream(common::Collect::new());
     let probe = common::Probe::new();
     intakes
@@ -979,7 +1093,7 @@ fn a_delivery_to_a_completed_or_dropped_lane_is_refused_and_handed_back() {
     let mut rig = Rig::new(2, &[]);
     rig.sources[0].complete();
     let refused = rig.intakes.deliver(rig.job(1), rig.lane(0));
-    assert_eq!(refused.expect_err("lane 0 completed").0.tag, 1);
+    assert_eq!(refused.expect_err("lane 0 completed").refused.tag, 1);
     assert!(
         rig.intakes.deliver(rig.job(2), rig.lane(1)).is_ok(),
         "other lanes take work"
@@ -987,7 +1101,7 @@ fn a_delivery_to_a_completed_or_dropped_lane_is_refused_and_handed_back() {
     let dropped = rig.sources.remove(1);
     drop(dropped);
     let refused = rig.intakes.deliver(rig.job(3), rig.lane(1));
-    assert_eq!(refused.expect_err("lane 1 was dropped").0.tag, 3);
+    assert_eq!(refused.expect_err("lane 1 was dropped").refused.tag, 3);
 }
 
 #[test]
@@ -1004,7 +1118,7 @@ fn a_group_whose_lanes_all_closed_refuses_work() {
     assert_eq!(
         refused
             .expect_err("every lane of the group is closed")
-            .0
+            .refused
             .tag,
         2
     );
@@ -1065,20 +1179,65 @@ fn a_panicking_submitter_shutdown_still_ends_the_items_and_ready_frames() {
     );
 }
 
-#[cfg(debug_assertions)]
 #[test]
-#[should_panic(expected = "inputs of the intakes")]
-fn inputs_of_other_intakes_are_refused_in_debug() {
-    let a = Rig::new(1, &[]);
-    let b = Rig::new(1, &[]);
-    let (_intakes, mut inputs) = LaneIntakes::<Job>::new(a.pool.clone(), &[]);
-    let (_fake, mut lanes, _queues) = FakeLanes::open(LaneId(0), 1);
-    let _ = euhedral_graph::LaneSource::new(
+fn a_source_given_another_lanes_inputs_is_refused_with_its_parts() {
+    let (_fake, mut lanes, pool) = pool_of(2);
+    let (intakes, mut inputs) = LaneIntakes::<Job>::new(pool, &[]).unwrap();
+    // Lane 1's inputs with lane 0's submitter.
+    let wrong = inputs.remove(1);
+    let lane0 = lanes.remove(0);
+    let queue = euhedral_graph::LaneSubmit::id(&lane0);
+    let refused =
+        euhedral_graph::LaneSource::new(lane0, common::Gate::default(), wrong, intakes.clone())
+            .unwrap_err();
+    assert_eq!(refused.reason, LaneSourceRefusal::OtherLane);
+    assert_eq!(
+        euhedral_graph::LaneSubmit::id(&refused.submitter),
+        queue,
+        "the submitter comes back"
+    );
+    assert_eq!(refused.inputs.lane(), LaneId(1), "and so do the inputs");
+    assert!(Arc::ptr_eq(&refused.intakes, &intakes));
+    assert!(refused.dead_letters.is_none());
+
+    // The parts are intact: lane 0's own inputs and submitter still make a source.
+    let source = euhedral_graph::LaneSource::new(
+        refused.submitter,
+        refused.state,
+        inputs.remove(0),
+        refused.intakes,
+    )
+    .unwrap();
+    assert_eq!(source.lane(), LaneId(0));
+}
+
+#[test]
+fn a_source_given_other_intakes_or_another_queue_is_refused_with_its_parts() {
+    let (_fake, mut lanes, pool) = pool_of(1);
+    let (_intakes, mut inputs) = LaneIntakes::<Job>::new(pool, &[]).unwrap();
+    let (_other_fake, _other_lanes, other_pool) = pool_of(1);
+    let (other_intakes, _other_inputs) = LaneIntakes::<Job>::new(other_pool, &[]).unwrap();
+    let refused = euhedral_graph::LaneSource::new(
         lanes.remove(0),
         common::Gate::default(),
         inputs.remove(0),
-        b.intakes.clone(),
-    );
+        other_intakes,
+    )
+    .unwrap_err();
+    assert_eq!(refused.reason, LaneSourceRefusal::OtherIntakes);
+
+    // The intakes are the inputs' own, but the pool's queue at the lane is not the submitter's.
+    let (_fake, _lanes, pool) = pool_of(1);
+    let (intakes, mut inputs) = LaneIntakes::<Job>::new(pool, &[]).unwrap();
+    let (_foreign_fake, mut foreign, _foreign_pool) = pool_of(1);
+    let refused = euhedral_graph::LaneSource::new(
+        foreign.remove(0),
+        common::Gate::default(),
+        inputs.remove(0),
+        intakes,
+    )
+    .unwrap_err();
+    assert_eq!(refused.reason, LaneSourceRefusal::OtherQueue);
 }
 
 // ---- groups --------------------------------------------------------------------------------
@@ -1143,7 +1302,7 @@ fn the_shared_intake_is_free_while_an_item_runs() {
         let long = scope.spawn(move || source.request(1));
         a.wait();
         // The source holds the item it took; the claim on the intake is not held across it.
-        let taken = rig.intakes.probe_shared(GroupId(0));
+        let taken = rig.intakes.probe_shared(GroupId(0)).unwrap();
         assert_eq!(taken.as_ref().map(|j| j.tag), Some(1));
         b.wait();
         long.join().unwrap();

@@ -31,9 +31,12 @@ use euhedral_core::frames::FrameBox;
 
 use crate::lanes::{DeviceQueue, LaneId, Marker, QueueId};
 
-pub use intake::{Deliver, GroupId, LaneClosed, LaneInputs, LaneIntakes};
+pub use intake::{
+    Deliver, DeliveryRefusal, DeliveryRefused, GroupId, LaneGroupsError, LaneInputs, LaneIntakes,
+    LaneIntakesRefused, UnknownGroup, UnknownLane,
+};
 pub use metrics::LaneMetrics;
-pub use source::LaneSource;
+pub use source::{LaneSource, LaneSourceRefusal, LaneSourceRefused};
 
 /// A retirement that arrived: the device finished the work submitted before it was armed.
 #[derive(Debug)]
@@ -237,8 +240,9 @@ impl<S: LaneSubmit, X, W: Send + 'static> LaneCx<'_, S, X, W> {
     }
 
     /// Delivers `work` to a lane or a group. Delivery only enqueues: it spends no demand and runs
-    /// nothing. A lane that completed or was dropped refuses the work and hands it back.
-    pub fn deliver(&self, work: W, to: Deliver) -> Result<(), LaneClosed<W>> {
+    /// nothing. A lane that completed or was dropped, an unknown lane and an unknown group refuse the work and hand
+    /// it back.
+    pub fn deliver(&self, work: W, to: Deliver) -> Result<(), DeliveryRefused<W>> {
         self.intakes.deliver(work, to)
     }
 

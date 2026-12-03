@@ -24,7 +24,7 @@ When a backend stream uses the single-owner submitter model (`Stream: Send + !Sy
 
 ### Intake Queues (`LaneIntakes` & `GroupId`)
 
-Any thread calls `LaneIntakes::deliver(work, target)`, which **only enqueues** and returns `Err(LaneClosed(work))` untouched if the target lane or group has completed or dropped:
+Any thread calls `LaneIntakes::deliver(work, target)`, which **only enqueues** and returns `Err(DeliveryRefused { reason, refused })` with the work untouched if the target lane or group has completed or dropped (`Closed`), or the lane or group does not exist (`UnknownLane`, `UnknownGroup`):
 - `Deliver::Lane(LaneId)`: pushes onto that lane's private `MpscQueue`, preserving strict per-lane delivery order.
 - `Deliver::Group(GroupId)`: pushes onto a `GroupId`'s shared `MpmcQueue`, allowing whichever `LaneSource` in the group a worker visits first to pop and run the item (a group may span multiple backends, and each lane belongs to at most one group).
 

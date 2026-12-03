@@ -28,7 +28,7 @@ When a device submitter has single-owner `&mut` semantics (such as `euhedral_gpu
 
 ### Delivery and Execution Contract
 
-- **Non-blocking delivery:** Any thread calls `intakes.deliver(item, Deliver::Lane(id))` (per-lane FIFO MPSC intake) or `Deliver::Group(group_id)` (shared MPMC intake across a lane group, popped by whichever lane worker enters first). Delivery only enqueues; if the target lane completed or dropped, `deliver` returns `Err(LaneClosed(item))` so the caller can clean `item` up.
+- **Non-blocking delivery:** Any thread calls `intakes.deliver(item, Deliver::Lane(id))` (per-lane FIFO MPSC intake) or `Deliver::Group(group_id)` (shared MPMC intake across a lane group, popped by whichever lane worker enters first). Delivery only enqueues; if the target lane completed or dropped, `deliver` returns `Err(DeliveryRefused)` (reason `Closed`) with `item` untouched so the caller can clean it up; an unknown lane or group is refused the same way (`UnknownLane`, `UnknownGroup`) instead of panicking.
 - **`request(demand)` execution sequence:** Each worker `request` visit (serialized by the lattice) banks `demand`, runs retirement continuations that arrived, checks hardware state once (`LaneState::check`), executes all ready [`LaneWork`](../../../euhedral-graph/src/lane_source/mod.rs) items (released waiting items -> per-lane intake -> group shared intake, with no artificial item budget), and pushes up to banked demand of emitted frames.
 - **`LaneWork::run` outcomes:**
   - `Outcome::Submitted { retire }`: the lane records a `Marker` (if needed), optionally arms a retirement when `retire == true`, and calls `then(marker, cx)` where the item delivers downstream work or queues output frames via `cx.ready(frame)`.

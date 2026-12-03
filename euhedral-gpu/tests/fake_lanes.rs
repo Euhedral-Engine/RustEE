@@ -201,8 +201,8 @@ fn a_marker_of_a_foreign_lane_in_the_pool_is_bridged() {
         !LaneSubmit::accepts(&stream, marker),
         "a lane of another backend is not this call's"
     );
-    let (intakes, mut inputs) = LaneIntakes::<Item1>::new(pool, &[]);
-    let source = LaneSource::new(stream, (), inputs.remove(0), intakes.clone());
+    let (intakes, mut inputs) = LaneIntakes::<Item1>::new(pool, &[]).unwrap();
+    let source = LaneSource::new(stream, (), inputs.remove(0), intakes.clone()).unwrap();
     let sources = [source];
     let collect = collect_all(&sources);
     let (plan, expected) = fold_plan(&gpu, 0, move |_| Deliver::Lane(first));
