@@ -49,6 +49,7 @@ rust_library(
         [
             "README.md",
             "src/**",
+            "tests/unit/lake.rs",
         ],
         exclude = ["src/**/*.rs"],
         allow_empty = True,
@@ -80,6 +81,7 @@ rust_library(
         [
             "README.md",
             "src/**",
+            "tests/unit/lake.rs",
         ],
         exclude = ["src/**/*.rs"],
         allow_empty = True,

@@ -3,7 +3,7 @@ use euhedral_core::frames::{Failure, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::generics::{AbstractExecutor, LatticeTerminal};
 use euhedral_core::impls::DefaultExecutor;
 use euhedral_data_structures::sync::LifecycleMutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// What the frames of a test did, by value.
 #[derive(Default)]
@@ -288,8 +288,15 @@ fn dropping_a_shard_drops_its_items_and_gives_up_its_undelivered_frames() {
     shard
         .offer(ready(100, &log))
         .expect("the shard takes frames");
-    let dead = ready(101, &log);
-    dead.kill();
+    let dead = TypedFrame::new(
+        FrameHeader::with_kill_switch(101, Some(Arc::new(AtomicBool::new(true)))),
+        Tag {
+            value: 101,
+            log: log.clone(),
+            recycler: None,
+        },
+    )
+    .into_box();
     shard.offer(dead).expect("the shard takes frames");
     drop(shard);
 

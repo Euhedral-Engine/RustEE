@@ -1348,13 +1348,11 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
         let reference = QuantumRef {
             run: Some(upstream),
         };
-        run.publishing(|next| {
-            for &root in &core.topology.roots {
-                if run.stages[root.0].pending.load(Ordering::Acquire) == 0 {
-                    run.gate_and_offer(root, next);
-                }
+        for &root in &core.topology.roots {
+            if run.stages[root.0].pending.load(Ordering::Acquire) == 0 {
+                run.publishing(|next| run.gate_and_offer(root, next));
             }
-        });
+        }
         for index in 0..edges {
             run.register_external(index);
         }
@@ -2631,7 +2629,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         unsafe { wake.prepare() };
         self.send(
             Kind::Stage(stage),
-            self.header(None, true),
+            self.stage_header(stage),
             Some(Wait::Wake(wake.clone())),
             None,
             None,
@@ -4249,6 +4247,8 @@ mod tests {
         refuse: AtomicBool,
         /// Makes the next query of what the lane completed panic.
         panics: AtomicBool,
+        /// Arrives each retirement as it is armed.
+        retire_at_once: AtomicBool,
     }
 
     impl Default for HandLane {
@@ -4489,16 +4489,12 @@ mod tests {
             let h = Harness::controlled(1, |_| 0);
             let leaks = h.runtime.completions.leaked_unreached();
             let graph = h.graph(&[(None, &[0], Act::Submit)], &[]);
-            let _ = graph.start(1, alive(), Vec::new());
-            // The stage ran and its boundary armed the retirement: both are still queued, not yet frames.
-            while h.hands[0].armed() == 0 {
-                assert!(h.pump_once(), "the retirement was never armed");
-            }
+            // The stage's frame arms the retirement and parks for it at once: the completions refuse it.
             h.runtime.completions.complete();
-            if arrived {
-                h.finish_lanes();
-            }
+            h.hands[0].retire_at_once.store(arrived, Ordering::Release);
+            let _ = graph.start(1, alive(), Vec::new());
             h.pump();
+            assert_eq!(h.hands[0].armed(), 1, "the retirement was armed");
             if arrived {
                 assert!(
                     matches!(h.retired(1)[..], [QuantumOutcome::DeviceFailed { .. }]),
@@ -4525,6 +4521,7 @@ mod tests {
                 status: AtomicI32::new(0),
                 refuse: AtomicBool::new(false),
                 panics: AtomicBool::new(false),
+                retire_at_once: AtomicBool::new(false),
             }
         }
 
@@ -4586,6 +4583,9 @@ mod tests {
             }
             self.armed.fetch_add(1, Ordering::AcqRel);
             lock(&self.cells).push(cell.clone());
+            if self.retire_at_once.load(Ordering::Acquire) {
+                self.finish();
+            }
             Ok(())
         }
 
@@ -4974,6 +4974,12 @@ mod tests {
         fn queue_view(&self) -> Arc<dyn Fn() -> u64 + Send + Sync> {
             let (graphs, delivered) = (self.graphs.clone(), self.delivered.clone());
             Arc::new(move || {
+                // Frames a source holds ready are moved to the delivered ones, which run first anyway.
+                let mut ready = Vec::new();
+                for (source, _) in lock(&graphs).iter() {
+                    source.pull(&mut |frame| ready.push(frame), &mut |_| false, u64::MAX);
+                }
+                lock(&delivered.0).extend(ready);
                 let waiting: u64 = lock(&graphs).iter().map(|(_, queued)| queued()).sum();
                 waiting + lock(&delivered.0).len() as u64
             })
@@ -5899,15 +5905,10 @@ mod tests {
         h.pump();
         h.finish_lanes();
         h.pump();
-        // The stage, the completion's frame going to wait, the same frame emitted, and the arrival.
+        // The stage, its frame emitted by the completion, and the arrival.
         assert_eq!(
-            lock(&h.headers)[..4],
-            [
-                (0x50e1, true),
-                (0x50e1, true),
-                (0x50e1, true),
-                (0xdec0, true)
-            ]
+            lock(&h.headers)[..3],
+            [(0x50e1, true), (0x50e1, true), (0xdec0, true)]
         );
     }
 
@@ -7461,8 +7462,8 @@ mod tests {
             let _ = graph.start(1, alive(), Vec::new());
             assert_eq!(
                 h.pump(),
-                2,
-                "the stage's frame, and the completion's going to wait"
+                1,
+                "the stage's frame, which parks as the completion"
             );
             assert!(h.retired(1).is_empty(), "the completion holds it live");
             token.0.store(true, Ordering::Release);
@@ -11788,15 +11789,9 @@ mod tests {
         assert_eq!(s2_first[0].policy, RoutingPolicy::CacheLocal);
         assert_origin(s2_first[0].origin, "s2 initial offer");
 
-        // Run s2: returns Retry, scheduling an internal Kind::Retry frame on completions.
+        // Run s2: returns Retry; its frame parks on the completions until the wake.
         run_frame(sink.pop().unwrap());
-        // The retry is a frame that waits for the wake: it parks on the completions.
-        let retry_wait = sink.take_headers();
-        assert_eq!(retry_wait.len(), 1);
-        assert!(!retry_wait[0].ordered);
-        assert_eq!(retry_wait[0].policy, RoutingPolicy::Anywhere);
-        assert_eq!(retry_wait[0].origin, None);
-        run_frame(sink.pop().unwrap());
+        assert!(sink.take_headers().is_empty(), "the retry offers nothing");
         // Advance lane 0 with an unrelated submission (marker 1) so the retry wakes while s2's
         // subsequent submission gets marker 2 (unreached until `lane0.finish()`).
         assert_eq!(lane0.submit(), 1);
@@ -11807,19 +11802,11 @@ mod tests {
         let retry_frame = retry_frame.expect("retry wake frame must be emitted");
         let retry_hdr = RecordedHeader::from_frame(&retry_frame);
         assert!(!retry_hdr.ordered);
-        assert_eq!(retry_hdr.policy, RoutingPolicy::Anywhere);
-        assert_eq!(retry_hdr.origin, None);
+        assert_eq!(retry_hdr.policy, RoutingPolicy::CacheLocal);
+        assert_origin(retry_hdr.origin, "s2 retry");
 
-        // Run Kind::Retry -> retry_woke re-offers s2 with CacheLocal.
+        // The woken frame runs s2 again -> submits on lane 0 and arrives at s3, which holds its pass_gate.
         run_frame(retry_frame);
-        let s2_retry = sink.take_headers();
-        assert_eq!(s2_retry.len(), 1);
-        assert!(!s2_retry[0].ordered);
-        assert_eq!(s2_retry[0].policy, RoutingPolicy::CacheLocal);
-        assert_origin(s2_retry[0].origin, "s2 retry re-offer");
-
-        // Run s2 second attempt -> submits on lane 0 and arrives at s3, which holds its pass_gate.
-        run_frame(sink.pop().unwrap());
         assert!(sink.take_headers().is_empty());
         let gate3 = lock(&pass_gate_stage.gate)
             .take()
@@ -11862,14 +11849,12 @@ mod tests {
         assert_eq!(s5_hdr[0].policy, RoutingPolicy::SocketLocal);
         assert_origin(s5_hdr[0].origin, "s5 successor offer");
 
-        // Run s5 -> arms Kind::Boundary on completions (must stay Anywhere / origin None).
+        // Run s5 -> its frame parks on completions as the boundary (must be Anywhere / origin None).
         run_frame(sink.pop().unwrap());
-        // The boundary is a frame that waits for the marker.
-        let boundary_wait = sink.take_headers();
-        assert_eq!(boundary_wait.len(), 1);
-        assert_eq!(boundary_wait[0].policy, RoutingPolicy::Anywhere);
-        assert_eq!(boundary_wait[0].origin, None);
-        run_frame(sink.pop().unwrap());
+        assert!(
+            sink.take_headers().is_empty(),
+            "the boundary offers nothing"
+        );
         lane0.finish();
         completions.reap();
         let mut boundary_frame = None;
