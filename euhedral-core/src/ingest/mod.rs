@@ -18,6 +18,8 @@ mod single_use;
 
 pub use array::ArrayIngestSink;
 pub use dead_letter::{DeadLetterHandle, DeadLetterReason};
+#[cfg(test)]
+pub(crate) use pipeline_runner::reusable_slot;
 pub use pipeline_runner::{AdmissionClosed, OutcomeSlot, PipelineControl, PipelineRunner};
 pub use queue::QueueIngestSink;
 pub(crate) use queue::QueueSource;

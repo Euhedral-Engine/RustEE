@@ -99,6 +99,12 @@ impl OutcomeSlot {
         }
     }
 
+    /// Publishes `outcome` and returns the slot to the runner's pool.
+    pub(crate) fn finish(self: Arc<Self>, outcome: Outcome) {
+        self.publish(outcome);
+        self.home.clone().recycle(self);
+    }
+
     /// Whether the chain has ended and its outcome has not been taken.
     #[inline]
     pub fn is_set(&self) -> bool {
@@ -112,14 +118,6 @@ impl OutcomeSlot {
         // SAFETY: a pointer from `publication` in `publish`; the swap handed its ownership to this call alone, and the acquire
         // makes the chain's writes to the outcome visible.
         (!outcome.is_null()).then(|| unsafe { adopt(outcome) })
-    }
-}
-
-impl OutcomeSlot {
-    /// Publishes `outcome` and returns the slot to the runner's pool.
-    pub(crate) fn finish(self: Arc<Self>, outcome: Outcome) {
-        self.publish(outcome);
-        self.home.clone().recycle(self);
     }
 }
 
@@ -137,21 +135,19 @@ impl fmt::Debug for OutcomeSlot {
     }
 }
 
-impl OutcomeSlot {
-    /// A slot from `slots` that no reader holds, emptied, or a new one that rejoins `slots` when its chain ends. A slot a
-    /// reader still holds is dropped from the pool.
-    pub(crate) fn reusable(slots: &mut SinglePool<Arc<OutcomeSlot>>) -> Arc<OutcomeSlot> {
-        while let Some(mut slot) = slots.take() {
-            if let Some(unshared) = Arc::get_mut(&mut slot) {
-                unshared.clear();
-                return slot;
-            }
+/// A slot from `slots` that no reader holds, emptied, or a new one that rejoins `slots` when its chain ends. A slot a reader
+/// still holds is dropped from the pool.
+pub(crate) fn reusable_slot(slots: &mut SinglePool<Arc<OutcomeSlot>>) -> Arc<OutcomeSlot> {
+    while let Some(mut slot) = slots.take() {
+        if let Some(unshared) = Arc::get_mut(&mut slot) {
+            unshared.clear();
+            return slot;
         }
-        Arc::new(OutcomeSlot {
-            outcome: AtomicPtr::new(ptr::null_mut()),
-            home: slots.recycler(),
-        })
     }
+    Arc::new(OutcomeSlot {
+        outcome: AtomicPtr::new(ptr::null_mut()),
+        home: slots.recycler(),
+    })
 }
 
 /// What a runner shares with its chains and with whoever closes it.
@@ -363,7 +359,7 @@ impl<I: Send + 'static> PipelineRunner<I> {
     /// An empty slot: one an ended chain returned and no reader holds any more, or a new one.
     #[inline]
     fn slot(&mut self) -> Arc<OutcomeSlot> {
-        OutcomeSlot::reusable(&mut self.slots)
+        reusable_slot(&mut self.slots)
     }
 
     #[inline]

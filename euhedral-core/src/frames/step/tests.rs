@@ -303,7 +303,7 @@ fn a_recycled_frame_is_refilled_through_its_stepper() {
 }
 
 #[test]
-fn finish_recycles_before_the_observer_and_the_observer_before_the_completion() {
+fn finish_recycles_before_after_recycle_runs() {
     let fixture = Fixture::new(false);
     let frame = fixture.frame(Plan::Finish, None);
     frame.do_finally();
