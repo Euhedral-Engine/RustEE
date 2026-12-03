@@ -24,15 +24,15 @@ When a backend stream uses the single-owner submitter model (`Stream: Send + !Sy
 
 ### Intake Queues (`LaneIntakes` & `GroupId`)
 
-Any thread calls `LaneIntakes::deliver(work, target)`, which **only enqueues** and returns `Err(DeliveryRefused { reason, refused })` with the work untouched if the target lane or group has completed or dropped, or does not exist:
+Any thread calls `LaneIntakes::deliver(work, target)`, which **only enqueues** and returns `Err(DeliveryRefused(work))` with the work untouched if the target lane or group has completed or dropped, or does not exist:
 - `Deliver::Lane(LaneId)`: pushes onto that lane's private `MpscQueue`, preserving strict per-lane delivery order.
 - `Deliver::Group(GroupId)`: pushes onto a `GroupId`'s shared `MpmcQueue`, allowing whichever `LaneSource` in the group a worker visits first to pop and run the item (a group may span multiple backends, and each lane belongs to at most one group).
 
 ### `LaneSource::request(demand)` and the Lane's Frame
 
-`request` runs no item: it banks `demand` (a `Release` `fetch_add`, saturating at `u64::MAX`, which is never decremented on spend), hands out ready output frames, and pushes the lane's own frame when an intake has work or retirements are outstanding. That frame runs steps 2 to 5 on a worker:
+`request` runs no item: a worker that enters adds `demand` to the lane's plain demand (one that cannot enter drops it), hands out ready output frames, and pushes the lane's own frame when an intake has work or retirements are outstanding. That frame runs steps 2 to 5 on a worker:
 
-1. **Bank `demand`** (in `request`).
+1. **Add `demand`** (in `request`).
 2. **Drain arrived retirements** (`submitter.poll_retired`) in order and invoke their `LaneWork::retired` callbacks.
 3. **Sample hardware state once** (`LaneState::check(&mut state, &mut submitter)`).
 4. **Execute all ready `LaneWork` items with no artificial batch budget** (a long submission runs on the visiting worker while other workers serve other lanes), strictly in priority order:
@@ -46,9 +46,9 @@ Any thread calls `LaneIntakes::deliver(work, target)`, which **only enqueues** a
      - `Outcome::Finished`: calls `item.then(None, &mut cx)` with no device marker.
      - `Outcome::Wait(cond)`: retains the item inside `SourceCell`; any subsequent items carrying the same `LaneWork::order(&self) -> Option<OrderKey>` queue behind it so per-key order is preserved across hardware waits.
      - `Outcome::Failed(err)`: invokes `item.failed(err, &mut cx)` and delivers no successors (`failed` also runs if ordering, marking, or arming retirement fails).
-5. **Push ready output frames** up to banked demand (decrementing non-`u64::MAX` banked demand via `AcqRel` CAS).
+5. **Push ready output frames** up to the demand left, if the frame can enter the output side.
 
-`LaneSource::pull` drains already-queued output frames up to `demand` (honoring `stop`) and **never** submits device work, pushes the lane's frame or touches banked demand.
+`LaneSource::pull` drains already-queued output frames up to `demand` (honoring `stop`) and **never** submits device work, pushes the lane's frame or touches the requested demand.
 
 ### Mandatory `LaneSource` Drop Order
 
