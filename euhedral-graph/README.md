@@ -21,7 +21,8 @@ so it needs no thread of its own. It does not re-export `euhedral-core`: import 
 |---|---|
 | [`completions`](src/completions.rs) | `Completions`, a `LatticeSource` of continuation frames behind completions: markers, timers (`TimerHandle`), `Ready` tokens and `Pending` operations. |
 | [`sequencer`](src/sequencer.rs) | `Sequencer`, `Entry`, `Progress`, `Ticket` and `Slot`: execute in any order, conclude in offer order (Java's order queue and work-in-progress drain; any thread offers, no lock, no refusal). |
-| [`lake`](src/lake.rs) | `Lake`, `UnitGuard` and `LakeClosed`: the pool of ready work of one kind, as several ingest sinks that attach to the lattice for a busy period; offering reads the attached set with no lock. A `FrameSink`. |
+| [`lake`](src/lake.rs) | `Lake<S: LakeShard>` (`FrameLake`, the default, over ingest sinks), `UnitGuard` and `LakeClosed`: the pool of ready work of one kind, as several shards that attach to the lattice for a busy period; offering reads the attached set with no lock. A `FrameSink`. |
+| [`work_lake`](src/work_lake.rs) | `WorkLake<W, F>` and `WorkShard`: a lake whose shards also take unmaterialized work items and make frames of them only for demand the ready frames leave over. |
 | [`lanes`](src/lanes.rs) | `LanePool`, `LanePoolBuilder`, `LaneId`, `Marker` and the trait `DeviceQueue`: device timelines that are queried, never waited on. |
 | [`lane_source`](src/lane_source/mod.rs) | `LaneSource`, a `LatticeSource` per device lane; the traits it drives (`LaneSubmit`, `LaneState`, `LaneWork` with `Outcome` and `LaneCx`); `LaneIntakes`, `LaneInputs`, `Deliver` and `GroupId` for delivery; `LaneMetrics`. |
 | [`stage_graph`](src/stage_graph.rs) | `StageGraph` and its spec (`StageGraphSpec`, `StageSpec`, `StageId`, `EdgeKind`), the `Stage` trait with `StageCx`, `Submitted` and `StageError`, `QuantumOutcome`, `ExternalEdge`, `QuantumRef`, `GraphRuntime`, `RetryCounts`, `GraphError`, `StartError` and `DEFAULT_RETRY_BACKSTOP`. |
@@ -451,6 +452,54 @@ while finished.load(Ordering::Acquire).is_null() {
 let ran = *unsafe { Box::from_raw(finished.swap(ptr::null_mut(), Ordering::Acquire)) };
 assert_eq!(ran, "ran");
 
+drop(unit);
+lake.complete_gracefully();
+lattice.close();
+```
+
+A lake is generic over its shard (`Lake<S: LakeShard>`): admission, the busy period, the idle watch and the routing by hash
+are the lake's, and the shard is what holds and delivers. `FrameLake` (`Lake`'s default, so `Lake::new` is unchanged) shards
+over queue ingest sinks. `WorkLake<W, F>` shards over `WorkShard`s, each a source with two lanes: frames that already exist
+(`Lake::offer`) go into a ready lane and are always delivered first, and work items `W` (`Lake::offer_work(routing_hash, w)`)
+wait in a queue until a worker's `request` asks for more than the ready lane holds, when the shard makes frames of the
+items through a pooled `FrameManager`. A `pull` hands out ready frames only. `WorkLake::with_factory` takes the
+`FrameFactory` of each shard's pool, given that pool's `Recycler`. A refused frame or item comes back untouched, as for any
+lake, and `complete_gracefully` makes a frame of every item still queued before the shards complete. Dropping a shard
+drops its queued items and finishes its undelivered frames as a queue ingest sink does.
+
+```rust,no_run
+use std::num::NonZeroUsize;
+use std::time::Duration;
+
+use euhedral_core::config::LatticeConfig;
+use euhedral_core::control_plane::ControlPlaneLattice;
+use euhedral_core::frames::{Frame, FrameError, FrameHeader, TypedFrame};
+use euhedral_core::impls::FrameFactory;
+use euhedral_graph::WorkLake;
+
+struct Square(u64);
+
+impl Frame for Square {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
+        self.0 *= self.0;
+        Ok(())
+    }
+}
+
+let lattice = ControlPlaneLattice::new(LatticeConfig::default()).unwrap();
+let lake: std::sync::Arc<WorkLake<u64, Square>> = WorkLake::with_factory(
+    lattice.clone(),
+    NonZeroUsize::new(2).unwrap(),
+    Duration::from_secs(1),
+    |_recycler| {
+        FrameFactory::new(
+            |id, n| TypedFrame::new(FrameHeader::new(id), Square(n)),
+            |n, frame: &mut TypedFrame<Square>| frame.0 = n,
+        )
+    },
+);
+let unit = lake.admit().unwrap();
+assert!(lake.offer_work(7, 3).is_ok()); // routing hash 7, work item 3
 drop(unit);
 lake.complete_gracefully();
 lattice.close();
