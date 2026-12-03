@@ -750,10 +750,44 @@ jobs:
         run: |
           mise exec -- cargo test -p euhedral-gpu --features cuda
 
+  # `bazel test //... --config=ci` on the Windows platform, on forge's Windows runner: what GitHub's `bazel-windows` job
+  # runs. MSVC's link.exe opens no path of 260 characters or more (docs/design/bazel.md, "Windows path budget"): the
+  # repository's .bazelrc holds the flags for that (`common:windows`), and the output base, a machine path, goes in
+  # user.bazelrc.
+  windows-bazel:
+    needs: changes
+    if: needs.changes.outputs.any == 'true'
+    runs-on: arbiter-windows
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Windows' revocation check does not use the egress proxy yet, so downloads fail; remove with euhedral/forge#739.
+      CARGO_HTTP_CHECK_REVOKE: "false"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Bazel is the version in .bazelversion
+        run: |
+          have=$(bazel --version)
+          test "$have" = "bazel $(cat .bazelversion)" || { echo "bazel is '$have', .bazelversion says $(cat .bazelversion)"; exit 1; }
+
+      - name: Short output base
+        run: echo "startup --output_base=C:/b" > user.bazelrc
+
+      - name: Bazel test on the Windows platform
+        env:
+          MSYS_NO_PATHCONV: "1" # Git Bash would rewrite the // in the labels as a path
+        run: bazel test //... --config=ci --platforms=@euhedral_build//platforms:windows_x86_64
+
+      - name: Stop the Bazel server
+        if: always()
+        run: bazel shutdown
+
   # Always runs, and fails only if a job failed or was cancelled: a job skipped because no crate it covers was affected
   # counts as success. This is the one check to require on a branch.
   ci-ok:
-    needs: [changes, workflows, workspace, check-repo, bazel, device, miri-build, miri, windows, windows-workspace]
+    needs: [changes, workflows, workspace, check-repo, bazel, device, miri-build, miri, windows, windows-workspace, windows-bazel]
     if: always()
     runs-on: arbiter-docker
     env:

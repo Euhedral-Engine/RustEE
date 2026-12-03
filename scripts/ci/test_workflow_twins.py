@@ -292,7 +292,7 @@ class Twins(unittest.TestCase):
             self.assertIn(job, GITHUB["jobs"])
 
     def test_the_jobs_that_exist_in_one_file_only(self):
-        self.assertEqual(set(GITEA["jobs"]) - set(GITHUB["jobs"]), {"workflows", "check-repo", "device", "windows", "windows-workspace"})
+        self.assertEqual(set(GITEA["jobs"]) - set(GITHUB["jobs"]), {"workflows", "check-repo", "device", "windows", "windows-workspace", "windows-bazel"})
         self.assertEqual(set(GITHUB["jobs"]) - set(GITEA["jobs"]), {"bazel-windows"})
 
     def test_a_forge_only_step_is_in_its_own_forge(self):
@@ -700,6 +700,7 @@ class Gitea(unittest.TestCase):
             "miri": {"name", "needs", "if", "strategy", "runs-on", "env", "steps"},
             "windows": {"needs", "if", "uses", "with", "secrets"},
             "windows-workspace": {"needs", "if", "runs-on", "defaults", "env", "steps"},
+            "windows-bazel": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "ci-ok": {"needs", "if", "runs-on", "env", "steps"},
         }
         self.assertEqual({j: set(b) for j, b in GITEA["jobs"].items()}, keys)
@@ -713,6 +714,7 @@ class Gitea(unittest.TestCase):
             "miri": "needs.changes.outputs.miri == 'true'",
             "windows": "github.event_name == 'pull_request' && needs.changes.outputs.any == 'true'",
             "windows-workspace": "needs.changes.outputs.any == 'true'",
+            "windows-bazel": "needs.changes.outputs.any == 'true'",
             "ci-ok": "always()",
         }
         self.assertEqual({j: b["if"] for j, b in GITEA["jobs"].items() if "if" in b}, conditions)
@@ -816,7 +818,7 @@ class Gitea(unittest.TestCase):
             "workspace": "arbiter-docker-unconfined",
             "miri-build": "arbiter-docker-unconfined", "miri": "arbiter-docker-unconfined", "device": "arbiter-gpu",
             "check-repo": "arbiter-docker", "bazel": "arbiter-docker-bazel",
-            "windows-workspace": WINDOWS_LABEL,
+            "windows-workspace": WINDOWS_LABEL, "windows-bazel": WINDOWS_LABEL,
         }
         self.assertEqual({j: b["runs-on"] for j, b in local_jobs(GITEA).items()}, expected)
 
