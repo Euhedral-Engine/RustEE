@@ -7,15 +7,20 @@
 )]
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
 use euhedral_data_structures::pool::{MAX_CAPACITY, PoolCapacityError};
-use euhedral_graph::Sequencer;
+use euhedral_graph::{Sequencer, Slot, Ticket};
 
 type Concluded = Arc<Mutex<Vec<u32>>>;
 
-fn recording(tickets: usize) -> (Arc<Sequencer<Arc<euhedral_graph::Ticket<u32>>>>, Concluded) {
+fn recorder() -> (Concluded, Concluded) {
+    let out: Concluded = Arc::new(Mutex::new(Vec::new()));
+    (out.clone(), out)
+}
+
+fn recording(tickets: usize) -> (Arc<Sequencer<Arc<Ticket<u32>>>>, Concluded) {
     let out: Concluded = Arc::new(Mutex::new(Vec::new()));
     let sink = out.clone();
     let sequencer =
@@ -105,10 +110,81 @@ fn a_ticket_reused_across_threads_concludes_in_order() {
 }
 
 #[test]
-fn ordered_with_capacity_refuses_a_capacity_the_pool_cannot_hold() {
-    let refused = Sequencer::ordered_with_capacity(|_: u32| {}, 0).unwrap_err();
-    assert_eq!(refused, PoolCapacityError { requested: 0 });
-    let too_large = MAX_CAPACITY + 1;
-    let refused = Sequencer::ordered_with_capacity(|_: u32| {}, too_large).unwrap_err();
-    assert_eq!(refused.requested, too_large);
+fn ordered_with_capacity_refuses_a_capacity_the_pool_cannot_hold_and_hands_emit_back_unused() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    for requested in [0, MAX_CAPACITY + 1] {
+        let counted = calls.clone();
+        let refused = Sequencer::ordered_with_capacity(
+            move |_: u32| {
+                counted.fetch_add(1, Ordering::Relaxed);
+            },
+            requested,
+        )
+        .unwrap_err();
+        assert_eq!(refused.capacity, PoolCapacityError { requested });
+        (refused.emit)(1);
+        assert_eq!(
+            calls.swap(0, Ordering::Relaxed),
+            1,
+            "the refused emit came back and is not consumed"
+        );
+    }
+}
+
+type Order = Sequencer<Arc<Ticket<u32>>>;
+
+#[test]
+fn an_emit_that_registers_and_completes_reuses_the_head_ticket_in_order() {
+    let (out, sink) = recorder();
+    let me: Arc<OnceLock<Arc<Order>>> = Arc::new(OnceLock::new());
+    let cell = me.clone();
+    let sequencer = Sequencer::ordered_with_capacity(
+        move |value: u32| {
+            sink.lock().unwrap().push(value);
+            if value < 5 {
+                let order = cell.get().unwrap().clone();
+                // The pool holds exactly the ticket still at the order's head.
+                let slot = order.register();
+                assert_eq!(
+                    order.len(),
+                    2,
+                    "the head and its reuse are both in the order"
+                );
+                slot.complete(value + 1);
+            }
+        },
+        1,
+    )
+    .unwrap();
+    me.set(sequencer.clone()).unwrap();
+    sequencer.register().complete(0);
+    assert_eq!(concluded(&out), vec![0, 1, 2, 3, 4, 5]);
+    assert!(sequencer.is_empty());
+}
+
+#[test]
+fn an_emit_that_registers_and_keeps_the_slot_holds_back_the_values_behind_it() {
+    let (out, sink) = recorder();
+    let me: Arc<OnceLock<Arc<Order>>> = Arc::new(OnceLock::new());
+    let held: Arc<Mutex<Option<Slot<u32>>>> = Arc::new(Mutex::new(None));
+    let (cell, keep) = (me.clone(), held.clone());
+    let sequencer = Sequencer::ordered_with_capacity(
+        move |value: u32| {
+            sink.lock().unwrap().push(value);
+            if value == 0 {
+                // Reuses the head ticket and keeps it pending.
+                *keep.lock().unwrap() = Some(cell.get().unwrap().register());
+            }
+        },
+        1,
+    )
+    .unwrap();
+    me.set(sequencer.clone()).unwrap();
+    sequencer.register().complete(0);
+    assert_eq!(sequencer.len(), 1, "only the reused slot is pending");
+    sequencer.register().complete(9);
+    assert_eq!(concluded(&out), vec![0], "9 waits for the kept slot");
+    held.lock().unwrap().take().unwrap().complete(7);
+    assert_eq!(concluded(&out), vec![0, 7, 9]);
+    assert!(sequencer.is_empty());
 }

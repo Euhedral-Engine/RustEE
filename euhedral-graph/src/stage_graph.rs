@@ -2,8 +2,9 @@
 //! (the upstream Java `StageGraph`).
 //!
 //! A started quantum is a pooled `Run`: the state of one quantum, recycled when the quantum retires, as the graph's
-//! frames are recycled through their pool. After warm-up a quantum allocates nothing and takes no lock of its own (the
-//! pools are queues whose consumer claim is a try-claim, retried and never waited on):
+//! frames are recycled through their pool. After warm-up a quantum allocates nothing and takes no lock of its own, except that a start
+//! whose pool take meets a concurrent take or return allocates a run instead (the pools are queues whose consumer claim is
+//! a single try-claim, never retried or waited on):
 //!
 //! - **The quantum, the cause, the markers** are plain fields of the run, handed from one stage to the next by the
 //!   counts that order the run's phases (the Java fields written before a volatile count and read after it).
@@ -1297,7 +1298,8 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
     /// names a stage that does not exist in this graph (`to_stage`) or in its upstream quantum
     /// (`from_stage`), or [`GraphError::Closed`] if the graph takes no new quantum.
     ///
-    /// The quantum is a pooled run: after warm-up, a start allocates nothing (the external edges are taken from
+    /// The quantum is a pooled run: after warm-up, a start allocates nothing unless its pool take meets a concurrent take or return, which
+    /// allocates one run (the external edges are taken from
     /// `external` one by one, and their records are pooled too).
     pub fn start(
         &self,

@@ -120,7 +120,8 @@ pub struct Sequencer<E: Entry + Send + 'static> {
     /// The work-in-progress count: the thread that raises it from 0 drains; the others leave their work to it.
     wip: CachePadded<AtomicUsize>,
     drained: Box<dyn Fn(&E) + Send + Sync>,
-    /// Concluded tickets waiting to be registered again: set by [`Sequencer::ordered`] only.
+    /// Concluded tickets waiting to be registered again: `Some` for a sequencer built by [`Sequencer::ordered`] or
+    /// [`Sequencer::ordered_with_capacity`], `None` for one built by [`Sequencer::new`].
     tickets: Option<SharedPool<E>>,
 }
 
@@ -334,7 +335,24 @@ impl<E: Entry + ?Sized> Entry for Arc<E> {
     }
 }
 
-/// The tickets an [`ordered`](Sequencer::ordered) sequencer keeps for reuse unless told otherwise.
+/// A capacity [`Sequencer::ordered_with_capacity`] refused, with the `emit` the caller passed, unused.
+pub struct TicketsRefused<F> {
+    /// Why the capacity was refused.
+    pub capacity: PoolCapacityError,
+    /// The function the caller passed, exactly as passed.
+    pub emit: F,
+}
+
+impl<F> fmt::Debug for TicketsRefused<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TicketsRefused")
+            .field("capacity", &self.capacity)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The tickets an [`ordered`](Sequencer::ordered) sequencer keeps for reuse unless told otherwise. Set the capacity to
+/// about the number of slots in flight at once: fewer makes `register` allocate, more holds idle tickets.
 pub const DEFAULT_TICKETS: usize = 64;
 
 impl<T: Send + 'static> Sequencer<Arc<Ticket<T>>> {
@@ -349,12 +367,15 @@ impl<T: Send + 'static> Sequencer<Arc<Ticket<T>>> {
 
     /// Like [`ordered`](Self::ordered), keeping up to `tickets` concluded tickets for reuse (rounded up to a power of
     /// two). A concluded ticket that finds the pool full is dropped. Refuses `0` and a capacity above
-    /// [`MAX_CAPACITY`](euhedral_data_structures::pool::MAX_CAPACITY).
-    pub fn ordered_with_capacity(
-        emit: impl Fn(T) + Send + Sync + 'static,
+    /// [`MAX_CAPACITY`](euhedral_data_structures::pool::MAX_CAPACITY); the refusal hands `emit` back unused.
+    pub fn ordered_with_capacity<F: Fn(T) + Send + Sync + 'static>(
+        emit: F,
         tickets: usize,
-    ) -> Result<Arc<Self>, PoolCapacityError> {
-        let pool = SharedPool::with_capacity(tickets)?;
+    ) -> Result<Arc<Self>, TicketsRefused<F>> {
+        let pool = match SharedPool::with_capacity(tickets) {
+            Ok(pool) => pool,
+            Err(capacity) => return Err(TicketsRefused { capacity, emit }),
+        };
         let tickets = pool.recycler();
         Ok(Self::build(
             move |ticket: &Arc<Ticket<T>>| {
