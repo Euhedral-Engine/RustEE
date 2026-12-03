@@ -65,12 +65,11 @@ use euhedral_data_structures::pool::{PoolRecycler, SharedPool};
 use euhedral_data_structures::sync::HotScope;
 use std::collections::VecDeque;
 use std::fmt;
-use std::marker::PhantomData;
 use std::mem;
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::ptr::NonNull;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
@@ -980,7 +979,7 @@ struct Core<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
     live: AtomicUsize,
     seeds: AtomicU64,
     /// Where the graph's work goes: its lake, whose lanes pool the frames of every run of the graph.
-    backend: Backend<Q, L>,
+    backend: Backend,
     /// Structural counter for unit tests verifying per-stage external-edge traversal complexity.
     #[cfg(test)]
     ext_visits: AtomicUsize,
@@ -1227,7 +1226,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
                 lattice,
                 shards,
                 idle_release,
-                frame_factory::<Q, L>,
+                frame_factory,
             ))
         })
     }
@@ -1248,7 +1247,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
         stages: Vec<Arc<dyn Stage<Q, L>>>,
         runtime: GraphRuntime<L>,
         retire: impl Fn(Q, QuantumOutcome) + Send + Sync + 'static,
-        backend: impl FnOnce() -> Backend<Q, L>,
+        backend: impl FnOnce() -> Backend,
     ) -> Result<Arc<Self>, GraphError> {
         if stages.len() != spec.stages.len() {
             return Err(GraphError::StageCount {
@@ -1364,6 +1363,15 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
         self.core.backend.source()
     }
 
+    /// The items queued in the graph's source, those not yet made into frames.
+    #[cfg(test)]
+    fn queued_work(&self) -> u64 {
+        match &self.core.backend {
+            Backend::Lake(_) => 0,
+            Backend::Bare(bare) => bare.shard.queued_work(),
+        }
+    }
+
     /// Takes no new quantum: [`start`](Self::start) fails with [`GraphError::Closed`] from now on. The quanta started
     /// run to their retirement, and the graph's lake (or source) completes once the last has retired.
     pub fn complete_gracefully(&self) {
@@ -1377,29 +1385,29 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Core<Q, L> {
     }
 
     /// Queues the frame of `work`. A lake that no longer takes it hands it back, and its drop gives its count up.
-    fn publish(&self, work: Work<Q, L>) {
+    fn publish(&self, work: Work) {
         let hash = work.header.routing_hash();
         drop(self.backend.offer_work(hash, StageWork::Frame(work)));
     }
 }
 
 /// Where a graph's work goes.
-enum Backend<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
+enum Backend {
     /// A lake of the graph's own, run by a lattice.
-    Lake(Arc<WorkLake<StageWork<Q, L>, GraphFrame<Q, L>>>),
+    Lake(Arc<WorkLake<StageWork, GraphFrame>>),
     /// One lane that the caller drives.
-    Bare(Arc<Bare<Q, L>>),
+    Bare(Arc<Bare>),
 }
 
 /// The lane of an unattached graph, and the quanta admitted to it.
-struct Bare<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
-    shard: GraphShard<Q, L>,
+struct Bare {
+    shard: GraphShard,
     admission: Admission,
 }
 
-impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Bare<Q, L> {
+impl Bare {
     fn new() -> Arc<Self> {
-        let lane = WorkLane::with_capacity(POOLED_FRAMES, frame_factory::<Q, L>)
+        let lane = WorkLane::with_capacity(POOLED_FRAMES, frame_factory)
             .expect("POOLED_FRAMES is a valid pool capacity");
         Arc::new(Self {
             shard: WorkShard::new(lane),
@@ -1410,15 +1418,15 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Bare<Q, L> {
 
 /// A quantum's place in a graph's lake: held from its start to its retirement, for its drop alone.
 #[expect(dead_code, reason = "the fields are held for their drop")]
-enum Unit<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
-    Lake(UnitGuard<GraphShard<Q, L>>),
-    Bare(BareUnit<Q, L>),
+enum Unit {
+    Lake(UnitGuard<GraphShard>),
+    Bare(BareUnit),
 }
 
 /// A unit of an unattached graph's lane; the last one out of a closed lane completes it.
-struct BareUnit<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static>(Arc<Bare<Q, L>>);
+struct BareUnit(Arc<Bare>);
 
-impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Drop for BareUnit<Q, L> {
+impl Drop for BareUnit {
     fn drop(&mut self) {
         if self.0.admission.leave() {
             self.0.shard.complete_gracefully();
@@ -1426,8 +1434,8 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Drop for BareU
     }
 }
 
-impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Backend<Q, L> {
-    fn admit(&self) -> Result<Unit<Q, L>, GraphError> {
+impl Backend {
+    fn admit(&self) -> Result<Unit, GraphError> {
         match self {
             Self::Lake(lake) => lake
                 .admit()
@@ -1444,7 +1452,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Backend<Q, L> 
     }
 
     /// Queues `work` where `hash` selects, or hands it back when no quantum is admitted or the lane has completed.
-    fn offer_work(&self, hash: u64, work: StageWork<Q, L>) -> Result<(), StageWork<Q, L>> {
+    fn offer_work(&self, hash: u64, work: StageWork) -> Result<(), StageWork> {
         match self {
             Self::Lake(lake) => lake.offer_work(hash, work),
             Self::Bare(bare) => {
@@ -1472,6 +1480,157 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Backend<Q, L> 
             Self::Lake(_) => None,
             Self::Bare(bare) => Some(bare.shard.delegate()),
         }
+    }
+}
+
+impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Stepping for Run<Q, L> {
+    fn end(self: Arc<Self>, step: &mut GraphStep, alive: bool) {
+        // A completion a kill ended, and the marker of its stage's work: the quantum is held until it is reached.
+        let mut device_work = None;
+        // A host completion a kill ended before it was ready, with the marker of its stage's work.
+        let mut host_work = None;
+        let finish = match step.kind {
+            Kind::Stage(stage) => {
+                let held = step.held.load(Ordering::Relaxed);
+                self.stage_ended(stage, step.result.take(), &step.inputs, alive, held)
+            }
+            Kind::Completions(stage) => {
+                self.completed(stage, alive);
+                if !alive {
+                    match step.host.take() {
+                        Some(host) => host_work = Some((stage, host, step.holds)),
+                        None => device_work = step.holds.map(|marker| (stage, marker)),
+                    }
+                }
+                true
+            }
+            Kind::HostWork(stage) => {
+                device_work = step.holds.map(|marker| (stage, marker));
+                true
+            }
+            Kind::DeviceWork => true,
+            Kind::External(index) => self.external_reached(index, alive),
+            Kind::Retry(stage) => self.retry_woke(stage, alive),
+            Kind::Boundary => {
+                if self.boundary_left.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    self.conclude();
+                }
+                return;
+            }
+            Kind::Retire => {
+                self.conclude();
+                return;
+            }
+            Kind::Retired => {
+                self.settle_boundary();
+                self.conclude();
+                return;
+            }
+            Kind::Release => true,
+            Kind::Idle => false,
+        };
+        if let Some((stage, host, holds)) = host_work {
+            // The quantum's live count passes to the wait.
+            self.hold_host_work(stage, host, holds);
+            return;
+        }
+        if let Some((stage, marker)) = device_work
+            && self.hold_device_work(stage, marker, false)
+        {
+            return;
+        }
+        if finish {
+            self.finish_one(Ends::OwnFrame);
+        }
+    }
+
+    fn run_stage(
+        &self,
+        stage: StageId,
+        inputs: &mut Vec<Marker>,
+        waits: &mut Vec<Marker>,
+        held: &AtomicBool,
+    ) -> Option<Result<Submitted, StageError>> {
+        Run::run_stage(self, stage, inputs, waits, held)
+    }
+
+    fn stage_failed(self: Arc<Self>, stage: StageId, error: FrameError, held: bool) {
+        if self.stage_errored(stage, error, held) {
+            self.finish_one(Ends::OwnFrame);
+        }
+    }
+
+    fn wait_refused(&self, step: &mut GraphStep) {
+        let completions = &self.core.runtime.completions;
+        // A marker not reached, or a retirement not arrived, means the device may still use what the frame holds: the
+        // frame's claim on the quantum is leaked, never dropped, and counted, as a source leaks one it ends.
+        let unreached = match &step.wait {
+            Some(Wait::Marker(marker)) => !completions.reached(*marker),
+            Some(Wait::Retired(cell)) => !cell.arrived(),
+            _ => false,
+        };
+        step.phase = Phase::Run;
+        if unreached {
+            completions
+                .leaked_unreached()
+                .fetch_add(1, Ordering::Relaxed);
+            mem::forget(mem::take(&mut step.live));
+            return;
+        }
+        self.fail_device("the completions source no longer takes frames".into());
+        step.end(false);
+    }
+
+    fn park(&self, wait: Wait, host: Arc<HostBack>, frame: FrameBox) -> Result<(), FrameBox> {
+        let completions = &self.core.runtime.completions;
+        match wait {
+            Wait::Marker(marker) => completions
+                .after_marker(marker, frame)
+                .map_err(|refused| refused.into_inner().1),
+            Wait::Retired(cell) => completions
+                .after_retired(cell, frame)
+                .map_err(|refused| refused.into_inner().1),
+            Wait::Wake(wake) => completions
+                .after_wake(wake, frame)
+                .map_err(|refused| refused.into_inner().1),
+            Wait::Host => completions
+                .after_wake(host, frame)
+                .map_err(|refused| refused.into_inner().1),
+            Wait::MarkerHost(marker) => completions
+                .after(
+                    Box::new(MarkerAndHost {
+                        lanes: self.core.runtime.lanes.clone(),
+                        marker,
+                        marker_reached: false,
+                        host,
+                        host_ready: false,
+                    }),
+                    frame,
+                )
+                .map_err(|refused| refused.into_inner().1),
+            Wait::RetiredHost(cell) => completions
+                .after(
+                    Box::new(RetiredAndHost {
+                        cell,
+                        host,
+                        host_ready: false,
+                    }),
+                    frame,
+                )
+                .map_err(|refused| refused.into_inner().1),
+            Wait::Now => completions
+                .at(completions.now(), frame)
+                .map(drop)
+                .map_err(|refused| refused.into_inner()),
+        }
+    }
+
+    fn give_up(self: Arc<Self>) {
+        Run::give_up(self);
+    }
+
+    fn release_header(&self) -> FrameHeader {
+        self.header(None, false)
     }
 }
 
@@ -1825,13 +1984,15 @@ impl LaneTable {
 /// before `core`, whose drop (when this is the last run) drops the stages. A run's own lane references are therefore
 /// released before any stage state drops.
 struct Run<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
+    /// The run's own handle, for the gates it hands out from inside a `&self` call.
+    me: Weak<Self>,
     /// Each stage's wake-up for when it answers `Retry`.
     retry_wakes: Box<[Arc<RetryWake<L>>]>,
     core: Arc<Core<Q, L>>,
     /// Where the run goes when its quantum retires.
     home: PoolRecycler<Arc<Run<Q, L>>>,
     /// The quantum's place in the graph's lake, held until it retires.
-    unit: Owned<Option<Unit<Q, L>>>,
+    unit: Owned<Option<Unit>>,
     /// The lane its roots continue in every quantum (Java `StageGraph.home`).
     home_lane: LaneId,
     /// Read while stages run (concurrently); taken by the retirement, after every stage is done.
@@ -1882,7 +2043,8 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
             })
             .collect();
         let lanes = LaneTable::new(core.runtime.lanes.len());
-        Arc::new(Self {
+        Arc::new_cyclic(|me| Self {
+            me: me.clone(),
             retry_wakes,
             core,
             home,
@@ -1906,7 +2068,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
     }
 
     /// Binds `quantum`.
-    fn bind(&self, quantum: Q, kill: Arc<AtomicBool>, unit: Unit<Q, L>) {
+    fn bind(&self, quantum: Q, kill: Arc<AtomicBool>, unit: Unit) {
         // SAFETY: this thread took the run out of the pool (or made it): nothing else holds it, and the pool's queue
         // handed over every earlier access.
         unsafe {
@@ -2206,7 +2368,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         let index = stage.0;
         let taken = std::cell::Cell::new(false);
         let gate = GateRef {
-            source: self,
+            source: &**self,
             stage,
             taken: &taken,
         };
@@ -2297,7 +2459,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
     /// Runs `stage` (in its frame's `execute`), unless the quantum stopped. `inputs` and `waits` are the frame's
     /// scratch: the markers the stage's predecessors and external edges brought, and those of them on other lanes.
     fn run_stage(
-        self: &Arc<Self>,
+        &self,
         stage: StageId,
         inputs: &mut Vec<Marker>,
         waits: &mut Vec<Marker>,
@@ -3200,13 +3362,20 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
     }
 }
 
-impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GateSource for Arc<Run<Q, L>> {
+impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
+    /// The run's own `Arc`: a run that is bound is held by a frame, a gate or a reference.
+    fn arc(&self) -> Arc<Self> {
+        self.me.upgrade().expect("a bound run is held by an Arc")
+    }
+}
+
+impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GateSource for Run<Q, L> {
     fn hold_gate(&self, stage: StageId) -> Gate {
         self.stages[stage.0]
             .gate
             .store(GATE_HELD, Ordering::Release);
         Gate {
-            held: Some((self.clone() as Arc<dyn GateTarget>, stage)),
+            held: Some((self.arc() as Arc<dyn GateTarget>, stage)),
         }
     }
 
@@ -3217,7 +3386,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GateSource for
             .gate
             .store(GATE_RUNNING, Ordering::Relaxed);
         Gate {
-            held: Some((self.clone() as Arc<dyn GateTarget>, stage)),
+            held: Some((self.arc() as Arc<dyn GateTarget>, stage)),
         }
     }
 }
@@ -3541,17 +3710,43 @@ impl Kind {
     }
 }
 
+/// What a graph's frame asks of its run, with the run's types erased: the frame, its pool and the lake that holds
+/// them are the same types for every quantum type, so no check of whether the quantum type is `Send` needs the lake
+/// (a quantum may hold the graph that runs it).
+trait Stepping: Send + Sync {
+    /// Ends the frame `step` served (see [`GraphStep::end`]).
+    fn end(self: Arc<Self>, step: &mut GraphStep, alive: bool);
+    /// Runs `stage`, in its frame's `execute`.
+    fn run_stage(
+        &self,
+        stage: StageId,
+        inputs: &mut Vec<Marker>,
+        waits: &mut Vec<Marker>,
+        held: &AtomicBool,
+    ) -> Option<Result<Submitted, StageError>>;
+    /// The frame of `stage` failed outside its stage.
+    fn stage_failed(self: Arc<Self>, stage: StageId, error: FrameError, held: bool);
+    /// The park sink refused `step`'s wait.
+    fn wait_refused(&self, step: &mut GraphStep);
+    /// Registers `wait` for `frame` with the completions: hands the frame back if they refuse.
+    fn park(&self, wait: Wait, host: Arc<HostBack>, frame: FrameBox) -> Result<(), FrameBox>;
+    /// A frame that held a live count was dropped without ending.
+    fn give_up(self: Arc<Self>);
+    /// The header of a [`Kind::Release`] frame.
+    fn release_header(&self) -> FrameHeader;
+}
+
 /// A frame's claim on its run, and on the quantum's live count when the frame holds one.
 ///
 /// Every normal end takes the run out first ([`take`](Self::take)), and then drops the count itself. A frame that is
 /// dropped while it still holds a count (a source gave it up, the lattice that held it closed) cannot drop the count
 /// where it is: the drop fails the quantum and hands the count to a [`StageWork::Release`], whose frame drops it.
-struct Live<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
-    run: Option<Arc<Run<Q, L>>>,
+struct Live {
+    run: Option<Arc<dyn Stepping>>,
     counted: bool,
 }
 
-impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Default for Live<Q, L> {
+impl Default for Live {
     fn default() -> Self {
         Self {
             run: None,
@@ -3560,26 +3755,26 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Default for Li
     }
 }
 
-impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Live<Q, L> {
-    fn new(run: Arc<Run<Q, L>>, counted: bool) -> Self {
+impl Live {
+    fn new(run: Arc<dyn Stepping>, counted: bool) -> Self {
         Self {
             run: Some(run),
             counted,
         }
     }
 
-    fn run(&self) -> Option<&Arc<Run<Q, L>>> {
+    fn run(&self) -> Option<&Arc<dyn Stepping>> {
         self.run.as_ref()
     }
 
     /// The run, with the count (if any) now the caller's to drop.
-    fn take(&mut self) -> Option<Arc<Run<Q, L>>> {
+    fn take(&mut self) -> Option<Arc<dyn Stepping>> {
         self.counted = false;
         self.run.take()
     }
 }
 
-impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Drop for Live<Q, L> {
+impl Drop for Live {
     fn drop(&mut self) {
         if self.counted
             && let Some(run) = self.run.take()
@@ -3620,9 +3815,9 @@ enum Phase {
 }
 
 /// What a graph's frame is made of: the frame's header, what it does and what it waits for.
-struct Work<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
+struct Work {
     header: FrameHeader,
-    live: Live<Q, L>,
+    live: Live,
     kind: Kind,
     wait: Option<Wait>,
     /// A completion's: the marker of its stage's work.
@@ -3632,28 +3827,23 @@ struct Work<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
 }
 
 /// The work items of a graph's lake.
-enum StageWork<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
+enum StageWork {
     /// A frame to make.
-    Frame(Work<Q, L>),
+    Frame(Work),
     /// The live count of a frame that was given up, as a plain value: dropping it drops nothing, so a lake that
     /// refuses it cannot loop.
-    Release(Arc<Run<Q, L>>),
+    Release(Arc<dyn Stepping>),
 }
 
-// SAFETY: a work item is a frame's header, plain values and `Send` boxes, and an `Arc` of a run, which the graph's
-// threads share. The compiler cannot see it by itself: a run holds its graph's lake, whose items are work items, and
-// the check of `Send` for the lake's shard loops through that cycle.
-unsafe impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Send for StageWork<Q, L> {}
-
 /// The one frame type of a graph, pooled: a stage, an arrival, a boundary or a retirement, by its [`Kind`].
-type GraphFrame<Q, L> = StepFrame<GraphStep<Q, L>>;
-type GraphShard<Q, L> = WorkShard<StageWork<Q, L>, GraphFrame<Q, L>>;
+type GraphFrame = StepFrame<GraphStep>;
+type GraphShard = WorkShard<StageWork, GraphFrame>;
 
 /// The steps of a graph's frame.
-struct GraphStep<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
+struct GraphStep {
     /// Where the frame goes to wait. Holds nothing of the graph.
     park: Arc<dyn FrameSink>,
-    live: Live<Q, L>,
+    live: Live,
     kind: Kind,
     phase: Phase,
     wait: Option<Wait>,
@@ -3671,7 +3861,7 @@ struct GraphStep<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
     host: Arc<HostBack>,
 }
 
-impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GraphStep<Q, L> {
+impl GraphStep {
     fn new(park: Arc<dyn FrameSink>) -> Self {
         Self {
             park,
@@ -3689,7 +3879,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GraphStep<Q, L
     }
 
     /// Makes the stepper serve `work`.
-    fn fill(&mut self, work: Work<Q, L>) {
+    fn fill(&mut self, work: Work) {
         self.live = work.live;
         self.kind = work.kind;
         self.phase = Phase::Run;
@@ -3702,96 +3892,20 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GraphStep<Q, L
 
     /// Ends a frame that ran, waited, or was skipped dead: settles its run.
     fn end(&mut self, alive: bool) {
-        let Some(run) = self.live.take() else {
-            return;
-        };
-        // A completion a kill ended, and the marker of its stage's work: the quantum is held until it is reached.
-        let mut device_work = None;
-        // A host completion a kill ended before it was ready, with the marker of its stage's work.
-        let mut host_work = None;
-        let finish = match self.kind {
-            Kind::Stage(stage) => {
-                let held = self.held.load(Ordering::Relaxed);
-                run.stage_ended(stage, self.result.take(), &self.inputs, alive, held)
-            }
-            Kind::Completions(stage) => {
-                run.completed(stage, alive);
-                if !alive {
-                    match self.host.take() {
-                        Some(host) => host_work = Some((stage, host, self.holds)),
-                        None => device_work = self.holds.map(|marker| (stage, marker)),
-                    }
-                }
-                true
-            }
-            Kind::HostWork(stage) => {
-                device_work = self.holds.map(|marker| (stage, marker));
-                true
-            }
-            Kind::DeviceWork => true,
-            Kind::External(index) => run.external_reached(index, alive),
-            Kind::Retry(stage) => run.retry_woke(stage, alive),
-            Kind::Boundary => {
-                if run.boundary_left.fetch_sub(1, Ordering::AcqRel) == 1 {
-                    run.conclude();
-                }
-                return;
-            }
-            Kind::Retire => {
-                run.conclude();
-                return;
-            }
-            Kind::Retired => {
-                run.settle_boundary();
-                run.conclude();
-                return;
-            }
-            Kind::Release => true,
-            Kind::Idle => false,
-        };
-        if let Some((stage, host, holds)) = host_work {
-            // The quantum's live count passes to the wait.
-            run.hold_host_work(stage, host, holds);
-            return;
-        }
-        if let Some((stage, marker)) = device_work
-            && run.hold_device_work(stage, marker, false)
-        {
-            return;
-        }
-        if finish {
-            run.finish_one(Ends::OwnFrame);
+        if let Some(run) = self.live.take() {
+            run.end(self, alive);
         }
     }
 
     /// The park sink handed the frame back: its wait could not be registered.
     fn wait_refused(&mut self) {
-        let Some(run) = self.live.run().cloned() else {
-            return;
-        };
-        let completions = &run.core.runtime.completions;
-        // A marker not reached, or a retirement not arrived, means the device may still use what the frame holds: the
-        // frame's claim on the quantum is leaked, never dropped, and counted, as a source leaks one it ends.
-        let unreached = match &self.wait {
-            Some(Wait::Marker(marker)) => !completions.reached(*marker),
-            Some(Wait::Retired(cell)) => !cell.arrived(),
-            _ => false,
-        };
-        self.phase = Phase::Run;
-        if unreached {
-            completions
-                .leaked_unreached()
-                .fetch_add(1, Ordering::Relaxed);
-            mem::forget(mem::take(&mut self.live));
-            return;
+        if let Some(run) = self.live.run().cloned() {
+            run.wait_refused(self);
         }
-        run.fail_device("the completions source no longer takes frames".into());
-        drop(run);
-        self.end(false);
     }
 }
 
-impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Stepper for GraphStep<Q, L> {
+impl Stepper for GraphStep {
     type Terminal = ();
 
     fn execute_step(&mut self) -> Result<(), FrameError> {
@@ -3834,10 +3948,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Stepper for Gr
         let Some(run) = self.live.take() else {
             return;
         };
-        let held = self.held.load(Ordering::Relaxed);
-        if run.stage_errored(stage, error, held) {
-            run.finish_one(Ends::OwnFrame);
-        }
+        run.stage_failed(stage, error, self.held.load(Ordering::Relaxed));
     }
 
     fn reset(&mut self, header: &mut FrameHeader) {
@@ -3857,64 +3968,23 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Stepper for Gr
 
 /// The sink a waiting frame goes to: registers its wait with the graph's completions, or hands it back untouched.
 /// Holds nothing, so the pooled frames that point at it keep nothing of the graph alive.
-struct Park<Q, L: ?Sized>(PhantomData<fn(&Q, &L)>);
+struct Park;
 
-impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> FrameSink for Park<Q, L> {
+impl FrameSink for Park {
     fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
-        let mut frame = match frame.downcast::<GraphFrame<Q, L>>() {
+        let mut frame = match frame.downcast::<GraphFrame>() {
             Ok(frame) => frame,
             Err(frame) => return Err(frame),
         };
         let step = frame.stepper_mut();
-        let (Some(run), Some(wait)) = (step.live.run(), step.wait.clone()) else {
+        let (Some(run), Some(wait)) = (step.live.run().cloned(), step.wait.clone()) else {
             return Err(frame.into_box());
         };
-        let completions = run.core.runtime.completions.clone();
-        let lanes = matches!(wait, Wait::MarkerHost(_)).then(|| run.core.runtime.lanes.clone());
         let host = step.host.clone();
         step.phase = Phase::Parked;
-        let outcome = match wait {
-            Wait::Marker(marker) => completions
-                .after_marker(marker, frame.into_box())
-                .map_err(|refused| refused.into_inner().1),
-            Wait::Retired(cell) => completions
-                .after_retired(cell, frame.into_box())
-                .map_err(|refused| refused.into_inner().1),
-            Wait::Wake(wake) => completions
-                .after_wake(wake, frame.into_box())
-                .map_err(|refused| refused.into_inner().1),
-            Wait::Host => completions
-                .after_wake(host, frame.into_box())
-                .map_err(|refused| refused.into_inner().1),
-            Wait::MarkerHost(marker) => completions
-                .after(
-                    Box::new(MarkerAndHost {
-                        lanes: lanes.expect("a marker and host wait took the lanes"),
-                        marker,
-                        marker_reached: false,
-                        host,
-                        host_ready: false,
-                    }),
-                    frame.into_box(),
-                )
-                .map_err(|refused| refused.into_inner().1),
-            Wait::RetiredHost(cell) => completions
-                .after(
-                    Box::new(RetiredAndHost {
-                        cell,
-                        host,
-                        host_ready: false,
-                    }),
-                    frame.into_box(),
-                )
-                .map_err(|refused| refused.into_inner().1),
-            Wait::Now => completions
-                .at(completions.now(), frame.into_box())
-                .map(drop)
-                .map_err(|refused| refused.into_inner()),
-        };
+        let outcome = run.park(wait, host, frame.into_box());
         outcome.map_err(|refused| {
-            match refused.downcast::<GraphFrame<Q, L>>() {
+            match refused.downcast::<GraphFrame>() {
                 Ok(mut frame) => {
                     frame.stepper_mut().phase = Phase::Parking;
                     frame.into_box()
@@ -3926,10 +3996,10 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> FrameSink for 
 }
 
 /// Makes the frames of a graph's work items, for one lane of the lake.
-fn frame_factory<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static>(
-    recycler: Recycler<GraphFrame<Q, L>>,
-) -> FrameFactory<StageWork<Q, L>, GraphFrame<Q, L>> {
-    let park: Arc<dyn FrameSink> = Arc::new(Park::<Q, L>(PhantomData));
+fn frame_factory(
+    recycler: Recycler<GraphFrame>,
+) -> FrameFactory<StageWork, GraphFrame> {
+    let park: Arc<dyn FrameSink> = Arc::new(Park);
     FrameFactory::without_origin(
         move |_, work| match work {
             StageWork::Frame(mut work) => {
@@ -3939,20 +4009,20 @@ fn frame_factory<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static>(
                 StepFrame::new(header, step, recycler.clone())
             }
             StageWork::Release(run) => {
-                let header = run.header(None, false);
+                let header = run.release_header();
                 let mut step = GraphStep::new(park.clone());
                 step.live = Live::new(run, false);
                 step.kind = Kind::Release;
                 StepFrame::new(header, step, recycler.clone())
             }
         },
-        |work, frame: &mut TypedFrame<GraphFrame<Q, L>>| match work {
+        |work, frame: &mut TypedFrame<GraphFrame>| match work {
             StageWork::Frame(mut work) => {
                 *frame.header_mut() = mem::replace(&mut work.header, FrameHeader::new(0));
                 frame.stepper_mut().fill(work);
             }
             StageWork::Release(run) => {
-                *frame.header_mut() = run.header(None, false);
+                *frame.header_mut() = run.release_header();
                 let step = frame.stepper_mut();
                 step.live = Live::new(run, false);
                 step.kind = Kind::Release;
@@ -4241,11 +4311,11 @@ mod loom_tests {
 #[cfg(all(test, not(loom)))]
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64};
-    use std::sync::{Barrier, Mutex, MutexGuard, OnceLock, PoisonError};
+    use std::sync::{Barrier, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
     use euhedral_core::generics::{AbstractExecutor, LatticeSource};
     use euhedral_core::impls::DefaultExecutor;
-    use euhedral_core::ingest::{IngestSink, QueueIngestSink};
+    
     use euhedral_hardware_utils::affinity::AffinityCapability;
     use euhedral_hardware_utils::topology::CpuInfo;
 
@@ -4281,76 +4351,69 @@ mod tests {
         }
     }
 
-    struct DropCount(Arc<AtomicUsize>);
+    /// A harness whose completions take no more frames, and the frame that waits on a marker of lane 0 is refused.
+    fn refusing_harness() -> (Harness, Arc<AtomicUsize>) {
+        let h = Harness::controlled(1, |_| 0);
+        let leaks = h.runtime.completions.leaked_unreached();
+        (h, leaks)
+    }
 
-    impl Frame for DropCount {}
-
-    impl Drop for DropCount {
-        fn drop(&mut self) {
-            self.0.fetch_add(1, Ordering::AcqRel);
+    #[test]
+    fn a_refused_marker_frame_is_leaked_only_while_its_marker_is_unreached() {
+        for reached in [false, true] {
+            let (h, leaks) = refusing_harness();
+            let graph = h.graph(&[(None, &[0], Act::Submit)], &[]);
+            h.runtime.completions.complete();
+            if reached {
+                h.hands[0].reach(u64::MAX);
+            }
+            let _ = graph.start(1, alive(), Vec::new());
+            h.pump();
+            if reached {
+                assert!(
+                    matches!(h.retired(1)[..], [QuantumOutcome::DeviceFailed { .. }]),
+                    "a reached marker's refusal fails the quantum, which still retires"
+                );
+                assert_eq!(leaks.load(Ordering::Acquire), 0, "and counts no leak");
+                assert_eq!(graph.live(), 0);
+            } else {
+                assert!(
+                    h.retired(1).is_empty(),
+                    "an unreached marker keeps its claim on the quantum"
+                );
+                assert_eq!(leaks.load(Ordering::Acquire), 1, "and counts it");
+                assert_eq!(graph.live(), 1);
+            }
         }
     }
 
     #[test]
     fn a_refused_retirement_frame_is_leaked_only_while_its_cell_has_not_arrived() {
-        let (completions, _lane_pool) = {
-            let lane = Arc::new(HandLane::default());
-            let pool = Arc::new(LanePool::new(vec![lane as Arc<dyn DeviceQueue>]));
-            (Completions::new(&pool), pool)
-        };
-        let leaks = completions.leaked_unreached();
-        completions.complete();
-        let drops = Arc::new(AtomicUsize::new(0));
-        let frame = || FrameBox::new(FrameHeader::new(1), DropCount(drops.clone()));
-
-        let arrived = Arc::new(RetireCell::new());
-        arrived.arrive(0);
-        keep_refused_cell(&completions, completions.after_retired(arrived, frame()));
-        assert_eq!(
-            drops.load(Ordering::Acquire),
-            1,
-            "an arrived cell's frame is dropped"
-        );
-        assert_eq!(leaks.load(Ordering::Acquire), 0, "and not counted");
-
-        let waiting = Arc::new(RetireCell::new());
-        keep_refused_cell(&completions, completions.after_retired(waiting, frame()));
-        assert_eq!(
-            drops.load(Ordering::Acquire),
-            1,
-            "a cell not arrived keeps its frame"
-        );
-        assert_eq!(leaks.load(Ordering::Acquire), 1, "and counts it");
-    }
-
-    #[test]
-    fn a_refused_marker_frame_is_leaked_only_while_its_marker_is_unreached() {
-        let lane = Arc::new(HandLane::default());
-        let pool = Arc::new(LanePool::new(vec![lane.clone() as Arc<dyn DeviceQueue>]));
-        let completions = Completions::new(&pool);
-        let leaks = completions.leaked_unreached();
-        completions.complete();
-        lane.completed.store(1, Ordering::Release);
-        let drops = Arc::new(AtomicUsize::new(0));
-        let frame = || FrameBox::new(FrameHeader::new(1), DropCount(drops.clone()));
-
-        let reached = Marker::new(lane.id, LaneId(0), 1);
-        keep_refused_marker(&completions, completions.after_marker(reached, frame()));
-        assert_eq!(
-            drops.load(Ordering::Acquire),
-            1,
-            "a reached marker's frame is dropped"
-        );
-        assert_eq!(leaks.load(Ordering::Acquire), 0, "and not counted");
-
-        let unreached = Marker::new(lane.id, LaneId(0), 9);
-        keep_refused_marker(&completions, completions.after_marker(unreached, frame()));
-        assert_eq!(
-            drops.load(Ordering::Acquire),
-            1,
-            "an unreached marker's frame is kept"
-        );
-        assert_eq!(leaks.load(Ordering::Acquire), 1, "and counted");
+        for arrived in [false, true] {
+            let (h, leaks) = refusing_harness();
+            let graph = h.graph(&[(None, &[0], Act::Submit)], &[]);
+            let _ = graph.start(1, alive(), Vec::new());
+            h.pump();
+            h.finish_lanes();
+            // The boundary is reached; the retirement it arms is the frame that is refused.
+            h.pump();
+            assert_eq!(h.hands[0].armed(), 1, "the retirement is armed");
+            h.runtime.completions.complete();
+            if arrived {
+                h.finish_lanes();
+            }
+            h.pump();
+            if arrived {
+                assert!(
+                    matches!(h.retired(1)[..], [QuantumOutcome::DeviceFailed { .. }]),
+                    "an arrived cell's refusal ends the quantum"
+                );
+                assert_eq!(leaks.load(Ordering::Acquire), 0, "and counts no leak");
+            } else {
+                assert!(h.retired(1).is_empty(), "a cell not arrived is kept");
+                assert_eq!(leaks.load(Ordering::Acquire), 1, "and counted");
+            }
+        }
     }
 
     impl HandLane {
@@ -4602,16 +4665,17 @@ mod tests {
         }
     }
 
-    /// A receiver that never asks for frames: the harness pulls them.
-    struct Unattended;
+    /// The receiver of every graph's source: it keeps the frames a `request` delivers, for the harness to run.
+    #[derive(Default)]
+    struct Collect(Mutex<VecDeque<FrameBox>>);
 
-    impl euhedral_core::generics::LatticeTerminal for Unattended {
+    impl euhedral_core::generics::LatticeTerminal for Collect {
         fn add_upstream(&self, _: Arc<dyn LatticeSource>) {}
     }
 
-    impl euhedral_core::generics::LatticeReceiver for Unattended {
+    impl euhedral_core::generics::LatticeReceiver for Collect {
         fn push(&self, frame: FrameBox) {
-            run_frame(frame);
+            lock(&self.0).push_back(frame);
         }
 
         fn on_complete(&self) {}
@@ -4619,19 +4683,15 @@ mod tests {
         fn on_error(&self, _: euhedral_core::frames::Failure) {}
     }
 
-    /// The stage sink of the harness: a queue its tests pull from.
-    struct QueueStages(Arc<QueueIngestSink>);
-
-    impl FrameSink for QueueStages {
-        fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
-            self.0.offer(frame)
-        }
-    }
+    /// The source of each graph made through `Harness::unattached`, and how many items it queues.
+    type Graphs = Mutex<Vec<(Arc<dyn LatticeSource>, Box<dyn Fn() -> u64 + Send + Sync>)>>;
 
     struct Harness {
         runtime: GraphRuntime,
-        /// Where the runtime's stage frames queue.
-        sink: Arc<QueueIngestSink>,
+        /// The frames the graphs' sources delivered.
+        delivered: Arc<Collect>,
+        /// The source of each graph made through `unattached`, and how many items it queues.
+        graphs: Arc<Graphs>,
         hands: Vec<Arc<HandLane>>,
         log: Log,
         /// The id hashes and orderedness of the stage frames run, in order.
@@ -4687,19 +4747,15 @@ mod tests {
                 )
                 .with_placement(placement),
             );
-            let stages = Arc::new(QueueIngestSink::new());
-            // A queue ingest sink hands out frames only once something is attached; this one asks
-            // for nothing.
-            stages.delegate().add_downstream(Arc::new(Unattended));
             Self {
                 runtime: GraphRuntime {
-                    stages: Arc::new(QueueStages(stages.clone())),
                     completions: Completions::new(&pool),
                     lanes: pool,
                     retries: Arc::default(),
                     retry_backstop,
                 },
-                sink: stages,
+                delivered: Arc::default(),
+                graphs: Arc::default(),
                 hands,
                 log: Arc::default(),
                 headers: Mutex::default(),
@@ -4742,7 +4798,7 @@ mod tests {
                 spec.edge(StageId(from), StageId(to), kind).unwrap();
             }
             let log = self.log.clone();
-            StageGraph::new(spec, impls, self.runtime.clone(), move |q, outcome| {
+            self.unattached(spec, impls, self.runtime.clone(), move |q, outcome| {
                 lock(&log).push(Event::Retired { q, outcome });
             })
             .unwrap()
@@ -4776,28 +4832,83 @@ mod tests {
                 spec.edge(StageId(from), StageId(to), kind).unwrap();
             }
             let log = self.log.clone();
-            StageGraph::new(spec, impls, self.runtime.clone(), move |q, outcome| {
+            self.unattached(spec, impls, self.runtime.clone(), move |q, outcome| {
                 lock(&log).push(Event::Retired { q, outcome });
                 retire(q);
             })
             .unwrap()
         }
 
-        /// Runs one frame, as an executor does, from the stage sink or else the completions.
-        fn pump_once(&self) -> bool {
-            let mut frame = None;
-            self.sink
-                .delegate()
-                .pull(&mut |f| frame = Some(f), &mut |_| false, 1);
+        /// Builds a graph with no lake whose source this harness runs frames from.
+        fn unattached<Q: Send + Sync + 'static>(
+            &self,
+            spec: StageGraphSpec,
+            stages: Vec<Arc<dyn Stage<Q>>>,
+            runtime: GraphRuntime,
+            retire: impl Fn(Q, QuantumOutcome) + Send + Sync + 'static,
+        ) -> Result<Arc<StageGraph<Q>>, GraphError> {
+            let graph = StageGraph::new_unattached(spec, stages, runtime, retire)?;
+            let source = graph.source().expect("an unattached graph has a source");
+            source.clone().add_downstream(self.delivered.clone());
+            let weak = Arc::downgrade(&graph);
+            lock(&self.graphs).push((
+                source,
+                Box::new(move || weak.upgrade().map_or(0, |graph| graph.queued_work())),
+            ));
+            Ok(graph)
+        }
+
+        /// How many items wait for a frame, and how many frames wait to run, in the graphs' sources.
+        fn queued(&self) -> u64 {
+            (self.queue_view())()
+        }
+
+        /// `queued`, for a stage to ask from inside a run.
+        fn queue_view(&self) -> Arc<dyn Fn() -> u64 + Send + Sync> {
+            let (graphs, delivered) = (self.graphs.clone(), self.delivered.clone());
+            Arc::new(move || {
+                let waiting: u64 = lock(&graphs).iter().map(|(_, queued)| queued()).sum();
+                waiting + lock(&delivered.0).len() as u64
+            })
+        }
+
+        /// The next frame to run: one a graph's source holds, else one of the completions, else one a graph's
+        /// queued work makes.
+        fn next_frame(&self) -> Option<FrameBox> {
+            let mut frame = lock(&self.delivered.0).pop_front();
+            if frame.is_none() {
+                for (source, _) in lock(&self.graphs).iter() {
+                    source.pull(&mut |f| frame = Some(f), &mut |_| false, 1);
+                    if frame.is_some() {
+                        break;
+                    }
+                }
+            }
             if frame.is_none() {
                 self.runtime.completions.reap();
                 self.runtime
                     .completions
                     .pull(&mut |f| frame = Some(f), &mut |_| false, 1);
             }
-            let Some(frame) = frame else { return false };
-            let header = frame.header();
+            if frame.is_none() {
+                for (source, _) in lock(&self.graphs).iter() {
+                    source.request(1);
+                    frame = lock(&self.delivered.0).pop_front();
+                    if frame.is_some() {
+                        break;
+                    }
+                }
+            }
+            let header = frame.as_ref()?.header();
             lock(&self.headers).push((header.id_hash(), header.is_ordered()));
+            frame
+        }
+
+        /// Runs one frame, as an executor does.
+        fn pump_once(&self) -> bool {
+            let Some(frame) = self.next_frame() else {
+                return false;
+            };
             run_frame(frame);
             true
         }
@@ -4908,7 +5019,7 @@ mod tests {
         );
         assert_eq!(unknown.edges(), spec.edges(), "refused edges are not added");
         let harness = Harness::new(1);
-        let result = StageGraph::<u64>::new(spec, Vec::new(), harness.runtime.clone(), |_, _| {});
+        let result = StageGraph::<u64>::new_unattached(spec, Vec::new(), harness.runtime.clone(), |_, _| {});
         assert_eq!(
             result.err(),
             Some(GraphError::StageCount { spec: 3, given: 0 })
@@ -4928,7 +5039,7 @@ mod tests {
             &[(0, 1, Submission), (1, 2, Submission)],
         );
         let _ = graph.start(7, alive(), Vec::new());
-        assert_eq!(h.sink.size(), 1, "only the root is published");
+        assert_eq!(h.queued(), 1, "only the root is published");
         for expected in [vec![0], vec![0, 1], vec![0, 1, 2]] {
             assert!(h.pump_once());
             assert_eq!(h.ran(7), expected);
@@ -5648,101 +5759,6 @@ mod tests {
         assert_eq!(h.retired(1), [QuantumOutcome::Killed]);
     }
 
-    /// StageGraphTest.rejectedStageFailsTheQuantumWithoutTouchingEuhedralsSharedRejection and
-    /// rejectedRetirementFrameStillRetiresTheQuantumOnce
-    #[test]
-    fn a_refused_stage_frame_fails_the_quantum_and_it_still_retires_once() {
-        let h = Harness::new(1);
-        let graph = h.graph(&[(None, &[], Act::Cpu)], &[]);
-        h.sink.complete();
-        let _ = graph.start(1, alive(), Vec::new());
-        let retired = h.retired(1);
-        assert!(
-            matches!(
-                &retired[..],
-                [QuantumOutcome::Failed {
-                    stage: StageId(0),
-                    error: StageError::Fatal(_)
-                }]
-            ),
-            "{retired:?}"
-        );
-        assert_eq!(graph.live(), 0);
-    }
-
-    /// A quantum started on a sink that already refuses frames concludes, whatever the graph's shape: every stage is
-    /// abandoned, it retires once as failed (the refusal is the cause), and `live` returns to 0.
-    #[test]
-    fn a_quantum_started_on_a_refusing_sink_retires_whatever_the_graphs_shape() {
-        type Shape = (
-            &'static str,
-            Vec<(Option<u64>, Vec<u16>)>,
-            Vec<(usize, usize, EdgeKind)>,
-        );
-        let shapes: Vec<Shape> = vec![
-            ("lane root", vec![(None, vec![0])], vec![]),
-            (
-                "two lane stages",
-                vec![(None, vec![0]), (None, vec![0])],
-                vec![(0, 1, Submission)],
-            ),
-            (
-                "completion edge",
-                vec![(None, vec![0]), (None, vec![0])],
-                vec![(0, 1, Completion)],
-            ),
-            ("ordered root", vec![(Some(7), vec![0])], vec![]),
-            ("two roots", vec![(None, vec![0]), (None, vec![])], vec![]),
-        ];
-        for (name, stages, edges) in shapes {
-            let h = Harness::new(1);
-            let stages: Vec<(Option<u64>, &[u16], Act)> = stages
-                .iter()
-                .map(|(o, l)| (*o, l.as_slice(), Act::Submit))
-                .collect();
-            let graph = h.graph(&stages, &edges);
-            h.sink.complete();
-            let _ = graph.start(1, alive(), Vec::new());
-            h.pump();
-            assert_eq!(graph.live(), 0, "{name}");
-            assert!(
-                matches!(
-                    &h.retired(1)[..],
-                    [QuantumOutcome::Failed {
-                        stage: StageId(0),
-                        error: StageError::Fatal(_)
-                    }]
-                ),
-                "{name}: {:?}",
-                h.retired(1)
-            );
-            assert_eq!(h.abandoned(1).len(), stages.len(), "{name}");
-        }
-    }
-
-    /// On a lane that takes retirements, the abandoned hooks' work is covered by a retirement, so the quantum retires
-    /// when the device reaches it (not before), even though the sink refused every stage.
-    #[test]
-    fn a_quantum_started_on_a_refusing_sink_retires_when_its_hooks_retirement_arrives() {
-        let h = Harness::controlled(1, |_| 0);
-        let graph = h.graph(&[(None, &[0], Act::Submit)], &[]);
-        h.sink.complete();
-        let _ = graph.start(1, alive(), Vec::new());
-        h.pump();
-        assert_eq!(h.hands[0].armed(), 1);
-        assert_eq!(graph.live(), 1, "the retirement has not arrived");
-        h.finish_lanes();
-        h.pump();
-        assert_eq!(graph.live(), 0);
-        assert!(matches!(
-            &h.retired(1)[..],
-            [QuantumOutcome::Failed {
-                error: StageError::Fatal(_),
-                ..
-            }]
-        ));
-    }
-
     #[test]
     fn ordered_stages_run_on_their_lane_and_the_others_are_unordered() {
         let h = Harness::new(1);
@@ -5804,13 +5820,10 @@ mod tests {
                     let (h, pull) = (h.clone(), pull.clone());
                     std::thread::spawn(move || {
                         loop {
-                            let mut frame = None;
-                            {
+                            let frame = {
                                 let _one = lock(&pull);
-                                h.sink
-                                    .delegate()
-                                    .pull(&mut |f| frame = Some(f), &mut |_| false, 1);
-                            }
+                                h.next_frame()
+                            };
                             let Some(frame) = frame else { return };
                             run_frame(frame);
                         }
@@ -5860,7 +5873,7 @@ mod tests {
         };
         let _ = graph.start(2, alive(), vec![edge]).unwrap();
         assert_eq!(
-            h.sink.size(),
+            h.queued(),
             1,
             "only the earlier quantum's root is published"
         );
@@ -6091,21 +6104,10 @@ mod tests {
                 std::thread::spawn(move || {
                     while !stop() {
                         assert!(Instant::now() < deadline, "the workers did not finish");
-                        let mut frame = None;
-                        {
+                        let frame = {
                             let _one = lock(&pull);
-                            h.sink
-                                .delegate()
-                                .pull(&mut |f| frame = Some(f), &mut |_| false, 1);
-                            if frame.is_none() {
-                                h.runtime.completions.reap();
-                                h.runtime.completions.pull(
-                                    &mut |f| frame = Some(f),
-                                    &mut |_| false,
-                                    1,
-                                );
-                            }
-                        }
+                            h.next_frame()
+                        };
                         match frame {
                             Some(frame) => run_frame(frame),
                             None => {
@@ -6144,8 +6146,6 @@ mod tests {
         // The source holds the pool weakly: this test holds it.
         let queues = pool.as_queues();
         let completions = Completions::new(&queues);
-        let sink = Arc::new(QueueIngestSink::new());
-        sink.delegate().add_downstream(Arc::new(Unattended));
         let mut spec = StageGraphSpec::new();
         let on_lane_one = spec.stage(StageSpec {
             name: "device",
@@ -6161,14 +6161,13 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let retired = Arc::new(Mutex::new(Vec::new()));
         let log = retired.clone();
-        let graph = StageGraph::new(
+        let graph = StageGraph::new_unattached(
             spec,
             vec![
                 Arc::new(Submits(seen.clone())) as Arc<dyn Stage<u64, HandLane>>,
                 Arc::new(Submits(seen.clone())),
             ],
             GraphRuntime {
-                stages: Arc::new(QueueStages(sink.clone())),
                 completions: completions.clone(),
                 lanes: pool,
                 retries: Arc::default(),
@@ -6178,13 +6177,21 @@ mod tests {
         )
         .unwrap();
         let _ = graph.start(1, alive(), Vec::new());
+        let source = graph.source().expect("an unattached graph has a source");
+        let delivered = Arc::new(Collect::default());
+        source.clone().add_downstream(delivered.clone());
         let pump = || loop {
-            let mut frame = None;
-            sink.delegate()
-                .pull(&mut |f| frame = Some(f), &mut |_| false, 1);
+            let mut frame = lock(&delivered.0).pop_front();
+            if frame.is_none() {
+                source.pull(&mut |f| frame = Some(f), &mut |_| false, 1);
+            }
             if frame.is_none() {
                 completions.reap();
                 completions.pull(&mut |f| frame = Some(f), &mut |_| false, 1);
+            }
+            if frame.is_none() {
+                source.request(1);
+                frame = lock(&delivered.0).pop_front();
             }
             match frame {
                 Some(frame) => run_frame(frame),
@@ -6970,7 +6977,7 @@ mod tests {
             lanes: vec![],
         });
         let log = h.log.clone();
-        StageGraph::new(spec, vec![stage], h.runtime.clone(), move |q, outcome| {
+        h.unattached(spec, vec![stage], h.runtime.clone(), move |q, outcome| {
             lock(&log).push(Event::Retired { q, outcome });
         })
         .unwrap()
@@ -7527,98 +7534,6 @@ mod tests {
         }
     }
 
-    /// The panic scenario with a sink that refuses the pooled frame: the frame ends in place on the thread that dropped the
-    /// hold (a later quantum's stage), and the panic of `retire` is contained there, so the later quantum still retires.
-    #[test]
-    fn a_quantum_that_used_no_lane_whose_retire_panics_in_place_on_a_refusing_sink_strands_nothing()
-    {
-        for mut h in both_kinds_of_lane() {
-            let sink = Arc::new(Refuses {
-                inner: h.sink.clone(),
-                refuse: AtomicBool::new(false),
-            });
-            h.runtime.stages = sink.clone();
-            let retires_of_one = Arc::new(AtomicU64::new(0));
-            let counted = retires_of_one.clone();
-            let earlier = h.graph_with_retire(&[(None, &[], Act::Cpu)], &[], &[], move |q| {
-                if q == 1 {
-                    counted.fetch_add(1, Ordering::AcqRel);
-                }
-                assert_ne!(q, 1, "the retire of quantum 1 panics");
-            });
-            let later = h.graph(&[(None, &[], Act::Cpu)], &[]);
-            let first = earlier.start(1, alive(), Vec::new()).unwrap();
-            assert_eq!(h.pump(), 1);
-            let edge = ExternalEdge {
-                from: first.clone(),
-                from_stage: StageId(0),
-                to_stage: StageId(0),
-                kind: Submission,
-            };
-            drop(first);
-            let _ = later.start(2, alive(), vec![edge]).unwrap();
-            sink.refuse.store(true, Ordering::Release);
-            let mut panics = 0;
-            loop {
-                match catch_unwind(AssertUnwindSafe(|| h.pump_once())) {
-                    Ok(true) => {}
-                    Ok(false) => break,
-                    Err(_) => panics += 1,
-                }
-            }
-            assert_eq!(panics, 0, "the panic stayed where the frame ended");
-            assert_eq!(h.retired(2), [QuantumOutcome::Completed], "not stranded");
-            let order: Vec<u64> = h
-                .events()
-                .into_iter()
-                .filter_map(|e| match e {
-                    Event::Retired { q, .. } => Some(q),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(
-                order,
-                [1, 2],
-                "quantum 1 retired in place, inside quantum 2's frame"
-            );
-            assert_eq!((earlier.live(), later.live()), (0, 0));
-        }
-    }
-
-    /// A gate released into a sink that refuses the stage's frame (the stage, ordered or not, ends in place on the
-    /// releasing thread): the quantum concludes there, and a panic of `retire` does not unwind into the releaser.
-    #[test]
-    fn a_quantum_that_used_no_lane_whose_retire_panics_after_a_gate_released_into_a_refusing_sink_returns_to_the_releaser()
-     {
-        for ordered in [None, Some(7)] {
-            for mut h in both_kinds_of_lane() {
-                let sink = Arc::new(Refuses {
-                    inner: h.sink.clone(),
-                    refuse: AtomicBool::new(false),
-                });
-                h.runtime.stages = sink.clone();
-                let held = Arc::new(Mutex::new(Vec::new()));
-                let graph = h.graph_with_retire(
-                    &[(ordered, &[], Act::Cpu)],
-                    &[],
-                    &[GateAct::Hold(held.clone())],
-                    |q| assert_ne!(q, 1, "the retire of quantum 1 panics"),
-                );
-                let _ = graph.start(1, alive(), Vec::new());
-                assert_eq!(h.pump(), 0, "the stage is held at its gate");
-                sink.refuse.store(true, Ordering::Release);
-                let gate = lock(&held).pop().unwrap();
-                let released = catch_unwind(AssertUnwindSafe(|| gate.release()));
-                assert!(
-                    released.is_ok(),
-                    "the panic of retire stayed in the frame's end"
-                );
-                assert_eq!(h.retired(1).len(), 1, "retired once, in place");
-                assert_eq!(graph.live(), 0);
-            }
-        }
-    }
-
     /// Quanta that hold each other: each quantum's state holds the reference of the one before. Dropping the last reference
     /// concludes the chain one pooled frame at a time, so the stack stays flat however long the chain is.
     #[test]
@@ -7649,7 +7564,7 @@ mod tests {
                 // The quanta retire in the reverse of the order they started.
                 let next = Arc::new(AtomicU64::new(length as u64));
                 let counted = next.clone();
-                let graph = StageGraph::new(
+                let graph = h.unattached(
                     spec,
                     vec![Arc::new(Host) as Arc<dyn Stage<Chain>>],
                     h.runtime.clone(),
@@ -7719,455 +7634,6 @@ mod tests {
         );
         assert!(h.retired(1).is_empty(), "{:?}", h.retired(1));
         assert_eq!(graph.live(), 1);
-    }
-
-    /// Quanta started after the sink closed (the completions source still takes registrations), each held by the next
-    /// one's state, retire one retirement frame at a time when the last reference is dropped: the stack stays flat.
-    #[test]
-    fn a_long_chain_of_lane_quanta_started_on_a_closed_sink_retires_in_a_flat_stack() {
-        struct Chain(Option<QuantumRef>);
-
-        struct Never;
-
-        impl Stage<Chain> for Never {
-            fn run(&self, _: &Chain, _: &StageCx<'_>) -> Result<Submitted, StageError> {
-                Ok(Submitted::done())
-            }
-        }
-
-        let length: usize = if cfg!(miri) { 40 } else { 100_000 };
-        let worker = std::thread::Builder::new()
-            .stack_size(256 * 1024)
-            .spawn(move || {
-                let h = Harness::controlled(1, |_| 0);
-                let mut spec = StageGraphSpec::new();
-                spec.stage(StageSpec {
-                    name: "never",
-                    ordered: None,
-                    lanes: vec![LaneId(0)],
-                });
-                let retired = Arc::new(AtomicU64::new(0));
-                let counted = retired.clone();
-                let graph = StageGraph::new(
-                    spec,
-                    vec![Arc::new(Never) as Arc<dyn Stage<Chain>>],
-                    h.runtime.clone(),
-                    move |link: Chain, _| {
-                        counted.fetch_add(1, Ordering::AcqRel);
-                        drop(link.0);
-                    },
-                )
-                .unwrap();
-                h.sink.complete();
-                let mut previous = None;
-                for _ in 0..length {
-                    previous = Some(
-                        graph
-                            .start(Chain(previous.take()), alive(), Vec::new())
-                            .unwrap(),
-                    );
-                }
-                assert_eq!(
-                    retired.load(Ordering::Acquire),
-                    0,
-                    "each is held by the next"
-                );
-                drop(previous);
-                while graph.live() > 0 {
-                    h.finish_lanes();
-                    assert!(h.pump() > 0, "a retirement frame is due");
-                }
-                assert_eq!(retired.load(Ordering::Acquire), length as u64);
-            })
-            .unwrap();
-        worker.join().expect("the chain ended in a flat stack");
-    }
-
-    /// The chain of held references again, with the sink refusing before the last reference is dropped: every Retire
-    /// frame ends in place, and the ends are drained in a loop, not nested one inside the other.
-    #[test]
-    fn a_long_chain_of_held_quanta_retires_in_a_flat_stack_when_the_sink_refuses_the_retirements() {
-        struct Chain(Option<QuantumRef>);
-
-        struct Host;
-
-        impl Stage<Chain> for Host {
-            fn run(&self, _: &Chain, _: &StageCx<'_>) -> Result<Submitted, StageError> {
-                Ok(Submitted::done())
-            }
-        }
-
-        let length: usize = if cfg!(miri) { 40 } else { 100_000 };
-        let worker = std::thread::Builder::new()
-            .stack_size(256 * 1024)
-            .spawn(move || {
-                let h = Harness::new(1);
-                let sink = Arc::new(Refuses {
-                    inner: h.sink.clone(),
-                    refuse: AtomicBool::new(false),
-                });
-                let mut runtime = h.runtime.clone();
-                runtime.stages = sink.clone();
-                let mut spec = StageGraphSpec::new();
-                spec.stage(StageSpec {
-                    name: "host",
-                    ordered: None,
-                    lanes: Vec::new(),
-                });
-                let retired = Arc::new(AtomicU64::new(0));
-                let counted = retired.clone();
-                let graph = StageGraph::new(
-                    spec,
-                    vec![Arc::new(Host) as Arc<dyn Stage<Chain>>],
-                    runtime,
-                    move |link: Chain, _| {
-                        counted.fetch_add(1, Ordering::AcqRel);
-                        drop(link.0);
-                    },
-                )
-                .unwrap();
-                let mut previous = None;
-                for _ in 0..length {
-                    previous = Some(
-                        graph
-                            .start(Chain(previous.take()), alive(), Vec::new())
-                            .unwrap(),
-                    );
-                    assert_eq!(h.pump(), 1, "a quantum runs its one frame");
-                }
-                assert_eq!(
-                    retired.load(Ordering::Acquire),
-                    0,
-                    "each is held by the next"
-                );
-                sink.refuse.store(true, Ordering::Release);
-                drop(previous);
-                assert_eq!(h.pump(), 0, "every retirement ended in place");
-                assert_eq!(retired.load(Ordering::Acquire), length as u64);
-                assert_eq!(graph.live(), 0);
-                assert_eq!(graph.contained_panics(), 0);
-            })
-            .unwrap();
-        worker.join().expect("the chain ended in a flat stack");
-    }
-
-    /// A stage that panics in the run a refusing sink had it do in place: the panic stays there and is counted, the stage
-    /// fails the quantum, and the quantum retires with its count dropped.
-    #[test]
-    fn a_stage_that_panics_in_an_in_place_run_on_a_refusing_sink_still_retires_its_quantum() {
-        for mut h in both_kinds_of_lane() {
-            let sink = Arc::new(Refuses {
-                inner: h.sink.clone(),
-                refuse: AtomicBool::new(false),
-            });
-            h.runtime.stages = sink.clone();
-            let held = Arc::new(Mutex::new(Vec::new()));
-            let graph = h.gated_graph(
-                &[(None, &[], Act::Panic)],
-                &[],
-                &[GateAct::Hold(held.clone())],
-            );
-            let _ = graph.start(1, alive(), Vec::new());
-            assert_eq!(h.pump(), 0, "the stage is held at its gate");
-            assert_eq!(graph.contained_panics(), 0);
-            sink.refuse.store(true, Ordering::Release);
-            let gate = lock(&held).pop().unwrap();
-            let released = catch_unwind(AssertUnwindSafe(|| gate.release()));
-            assert!(released.is_ok(), "the panic stayed where the stage ran");
-            assert!(
-                matches!(
-                    &h.retired(1)[..],
-                    [QuantumOutcome::Failed {
-                        stage: StageId(0),
-                        ..
-                    }]
-                ),
-                "{:?}",
-                h.retired(1)
-            );
-            assert_eq!(graph.live(), 0, "the count was dropped");
-            assert_eq!(graph.contained_panics(), 1);
-        }
-    }
-
-    /// A stage that takes its gate and releases it before it returns is published again by the end of its run, which a
-    /// refusing sink has run in place: the runs follow one another in a loop, not one inside the other.
-    #[test]
-    fn a_stage_that_releases_itself_on_a_refusing_sink_runs_again_in_a_flat_stack() {
-        let runs: u32 = if cfg!(miri) { 40 } else { 20_000 };
-        let worker = std::thread::Builder::new()
-            .stack_size(256 * 1024)
-            .spawn(move || {
-                let h = Harness::new(1);
-                let sink = Arc::new(Refuses {
-                    inner: h.sink.clone(),
-                    refuse: AtomicBool::new(false),
-                });
-                let mut runtime = h.runtime.clone();
-                runtime.stages = sink.clone();
-                let mid = Holds::new(&h, 1, HoldAct::ReleaseAtOnce(runs));
-                let mut spec = StageGraphSpec::new();
-                spec.stage(StageSpec {
-                    name: "g",
-                    ordered: None,
-                    lanes: vec![],
-                });
-                let log = h.log.clone();
-                let graph = StageGraph::new(
-                    spec,
-                    vec![mid.clone() as Arc<dyn Stage<u64>>],
-                    runtime,
-                    move |q, outcome| {
-                        lock(&log).push(Event::Retired { q, outcome });
-                    },
-                )
-                .unwrap();
-                let _ = graph.start(1, alive(), Vec::new());
-                sink.refuse.store(true, Ordering::Release);
-                h.pump();
-                assert_eq!(mid.runs(), runs + 1);
-                assert_eq!(h.retired(1), [QuantumOutcome::Completed]);
-                assert_eq!(graph.live(), 0);
-            })
-            .unwrap();
-        worker
-            .join()
-            .expect("the runs followed one another in a flat stack");
-    }
-
-    /// A quantum whose state holds the references of several others: the references drop in order inside one in-place
-    /// end, and the frames they cause end after it, newest first.
-    #[test]
-    fn a_fan_out_of_held_quanta_ends_in_place_newest_first_after_the_one_that_dropped_them() {
-        struct Fan(Vec<QuantumRef>, u64);
-
-        struct Host;
-
-        impl Stage<Fan> for Host {
-            fn run(&self, _: &Fan, _: &StageCx<'_>) -> Result<Submitted, StageError> {
-                Ok(Submitted::done())
-            }
-        }
-
-        let h = Harness::new(1);
-        let sink = Arc::new(Refuses {
-            inner: h.sink.clone(),
-            refuse: AtomicBool::new(false),
-        });
-        let mut runtime = h.runtime.clone();
-        runtime.stages = sink.clone();
-        let mut spec = StageGraphSpec::new();
-        spec.stage(StageSpec {
-            name: "host",
-            ordered: None,
-            lanes: Vec::new(),
-        });
-        let order = Arc::new(Mutex::new(Vec::new()));
-        let log = order.clone();
-        let graph = StageGraph::new(
-            spec,
-            vec![Arc::new(Host) as Arc<dyn Stage<Fan>>],
-            runtime,
-            move |fan: Fan, _| {
-                lock(&log).push(fan.1);
-                drop(fan.0);
-            },
-        )
-        .unwrap();
-        let mut held = Vec::new();
-        for id in 1..=3 {
-            held.push(
-                graph
-                    .start(Fan(Vec::new(), id), alive(), Vec::new())
-                    .unwrap(),
-            );
-            assert_eq!(h.pump(), 1);
-        }
-        let last = graph.start(Fan(held, 4), alive(), Vec::new()).unwrap();
-        assert_eq!(h.pump(), 1);
-        sink.refuse.store(true, Ordering::Release);
-        drop(last);
-        assert_eq!(*lock(&order), [4, 3, 2, 1]);
-        assert_eq!(graph.live(), 0);
-        assert_eq!(graph.contained_panics(), 0);
-    }
-
-    /// A stage whose drop panics, dropped with the last run inside an in-place end, while another frame waits on the
-    /// list: neither the panic nor the other frame is lost.
-    #[test]
-    fn a_last_run_whose_stage_drop_panics_in_an_in_place_end_leaves_no_frame_pending() {
-        struct Fan(Vec<QuantumRef>, u64);
-
-        struct Bomb(Arc<AtomicBool>);
-
-        impl Stage<Fan> for Bomb {
-            fn run(&self, _: &Fan, _: &StageCx<'_>) -> Result<Submitted, StageError> {
-                Ok(Submitted::done())
-            }
-        }
-
-        impl Drop for Bomb {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::Release);
-                if !std::thread::panicking() {
-                    panic!("the stage's drop broke");
-                }
-            }
-        }
-
-        let h = Harness::new(1);
-        let sink = Arc::new(Refuses {
-            inner: h.sink.clone(),
-            refuse: AtomicBool::new(false),
-        });
-        let mut runtime = h.runtime.clone();
-        runtime.stages = sink.clone();
-        let one = || {
-            let mut spec = StageGraphSpec::new();
-            spec.stage(StageSpec {
-                name: "host",
-                ordered: None,
-                lanes: Vec::new(),
-            });
-            spec
-        };
-        let order = Arc::new(Mutex::new(Vec::new()));
-        let retire = |order: &Arc<Mutex<Vec<u64>>>| {
-            let log = order.clone();
-            move |fan: Fan, _| {
-                lock(&log).push(fan.1);
-                drop(fan.0);
-            }
-        };
-        let dropped = Arc::new(AtomicBool::new(false));
-        let doomed = StageGraph::new(
-            one(),
-            vec![Arc::new(Bomb(dropped.clone())) as Arc<dyn Stage<Fan>>],
-            runtime.clone(),
-            retire(&order),
-        )
-        .unwrap();
-        let other = StageGraph::new(
-            one(),
-            vec![Arc::new(Bomb(Arc::new(AtomicBool::new(false)))) as Arc<dyn Stage<Fan>>],
-            runtime.clone(),
-            retire(&order),
-        )
-        .unwrap();
-        let holder = StageGraph::new(
-            one(),
-            vec![Arc::new(Bomb(Arc::new(AtomicBool::new(false)))) as Arc<dyn Stage<Fan>>],
-            runtime,
-            retire(&order),
-        )
-        .unwrap();
-        // 1 is the other graph's, 2 the doomed graph's, 3 holds them in this order: the doomed one ends first.
-        let first = other
-            .start(Fan(Vec::new(), 1), alive(), Vec::new())
-            .unwrap();
-        assert_eq!(h.pump(), 1);
-        let second = doomed
-            .start(Fan(Vec::new(), 2), alive(), Vec::new())
-            .unwrap();
-        assert_eq!(h.pump(), 1);
-        let third = holder
-            .start(Fan(vec![first, second], 3), alive(), Vec::new())
-            .unwrap();
-        assert_eq!(h.pump(), 1);
-        drop(doomed);
-        sink.refuse.store(true, Ordering::Release);
-        let dropped_ref = catch_unwind(AssertUnwindSafe(|| drop(third)));
-        assert!(dropped_ref.is_ok(), "nothing escaped the in-place ends");
-        assert!(dropped.load(Ordering::Acquire), "the last run dropped it");
-        assert_eq!(*lock(&order), [3, 2, 1], "the frame behind it still ended");
-        assert_eq!((other.live(), holder.live()), (0, 0));
-        // The frame ended on a thread that holds no list afterwards.
-        let _ = catch_unwind(AssertUnwindSafe(|| drop(other)));
-        let _ = catch_unwind(AssertUnwindSafe(|| drop(holder)));
-    }
-
-    /// A sink that hands back some other frame than the one it was given: nothing is cast, the frame it handed back is
-    /// dropped plainly (none of its lifecycle methods run), and the thread goes on.
-    #[test]
-    fn a_sink_that_hands_back_another_frame_has_that_frame_ended_and_nothing_else() {
-        /// Counts the frame's drop and each lifecycle method.
-        #[derive(Clone, Default)]
-        struct Counts {
-            dropped: Arc<AtomicU64>,
-            lifecycle: Arc<AtomicU64>,
-        }
-
-        struct Foreign(Counts);
-
-        impl Frame for Foreign {
-            fn execute(&mut self, _: &mut FrameHeader) -> Result<(), FrameError> {
-                self.0.lifecycle.fetch_add(1, Ordering::AcqRel);
-                Ok(())
-            }
-
-            fn do_finally(frame: TypedFrame<Self>) {
-                frame.0.lifecycle.fetch_add(1, Ordering::AcqRel);
-            }
-
-            fn do_finally_with_error(frame: TypedFrame<Self>, _: FrameError) {
-                frame.0.lifecycle.fetch_add(1, Ordering::AcqRel);
-            }
-
-            fn recycle(frame: TypedFrame<Self>) {
-                frame.0.lifecycle.fetch_add(1, Ordering::AcqRel);
-            }
-        }
-
-        impl Drop for Foreign {
-            fn drop(&mut self) {
-                self.0.dropped.fetch_add(1, Ordering::AcqRel);
-            }
-        }
-
-        struct Swaps(Counts);
-
-        impl FrameSink for Swaps {
-            fn offer(&self, _: FrameBox) -> Result<(), FrameBox> {
-                Err(FrameBox::new(FrameHeader::new(0), Foreign(self.0.clone())))
-            }
-        }
-
-        let h = Harness::new(1);
-        let counts = Counts::default();
-        let mut runtime = h.runtime.clone();
-        runtime.stages = Arc::new(Swaps(counts.clone()));
-        let mut spec = StageGraphSpec::new();
-        spec.stage(StageSpec {
-            name: "host",
-            ordered: None,
-            lanes: Vec::new(),
-        });
-        let graph = StageGraph::new(
-            spec,
-            vec![Arc::new(Probe {
-                act: Act::Cpu,
-                gate: GateAct::Pass,
-                log: h.log.clone(),
-                hands: Vec::new(),
-            }) as Arc<dyn Stage<u64>>],
-            runtime,
-            |_, _| {},
-        )
-        .unwrap();
-        let _ = graph.start(1, alive(), Vec::new());
-        assert_eq!(
-            counts.dropped.load(Ordering::Acquire),
-            1,
-            "the handed-back frame was dropped"
-        );
-        assert_eq!(
-            counts.lifecycle.load(Ordering::Acquire),
-            0,
-            "no lifecycle method of the foreign frame ran"
-        );
-        assert_eq!(graph.contained_panics(), 0);
-        assert_eq!(graph.refused_foreign(), 1);
-        assert_eq!(graph.live(), 1, "the graph's own frame is lost");
     }
 
     /// A later quantum's stage that submitted on a lane after this one ran covers its marker with this quantum's
@@ -8258,115 +7724,6 @@ mod tests {
         );
     }
 
-    /// A sink that takes frames until told to refuse them.
-    struct Refuses {
-        inner: Arc<QueueIngestSink>,
-        refuse: AtomicBool,
-    }
-
-    impl FrameSink for Refuses {
-        fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
-            if self.refuse.load(Ordering::Acquire) {
-                Err(frame)
-            } else {
-                self.inner.offer(frame)
-            }
-        }
-    }
-
-    /// Java `publishOrRun`: a lake that refuses the stage a gate held has it run right there, so the held count is dropped
-    /// and the stage still does its work.
-    #[test]
-    fn a_stage_released_into_a_sink_that_refuses_it_runs_where_it_was_released() {
-        let h = Harness::new(1);
-        let sink = Arc::new(Refuses {
-            inner: h.sink.clone(),
-            refuse: AtomicBool::new(false),
-        });
-        let mut runtime = h.runtime.clone();
-        runtime.stages = sink.clone();
-        let held = gates();
-        let mut spec = StageGraphSpec::new();
-        for _ in 0..2 {
-            spec.stage(StageSpec {
-                name: "g",
-                ordered: None,
-                lanes: vec![],
-            });
-        }
-        spec.edge(StageId(0), StageId(1), Submission).unwrap();
-        let log = h.log.clone();
-        let stages: Vec<Arc<dyn Stage<u64>>> = [GateAct::Pass, GateAct::Hold(held.clone())]
-            .into_iter()
-            .enumerate()
-            .map(|(i, gate)| {
-                Arc::new(Named(
-                    i,
-                    Probe {
-                        act: Act::Cpu,
-                        gate,
-                        log: h.log.clone(),
-                        hands: h.hands.clone(),
-                    },
-                )) as Arc<dyn Stage<u64>>
-            })
-            .collect();
-        let graph = StageGraph::new(spec, stages, runtime, move |q, outcome| {
-            lock(&log).push(Event::Retired { q, outcome });
-        })
-        .unwrap();
-        let _ = graph.start(1, alive(), Vec::new());
-        h.pump();
-        assert_eq!(h.ran(1), [0]);
-        sink.refuse.store(true, Ordering::Release);
-        lock(&held).pop().unwrap().release();
-        assert_eq!(h.ran(1), [0, 1], "the refused stage ran in place");
-        assert_eq!(h.retired(1), [QuantumOutcome::Completed]);
-        assert_eq!(graph.live(), 0);
-    }
-
-    /// An ordered stage cannot be run beside its sink (its order is the sink\'s to keep): a refused one fails the quantum
-    /// and drops its count.
-    #[test]
-    fn an_ordered_stage_released_into_a_sink_that_refuses_it_fails_the_quantum() {
-        let h = Harness::new(1);
-        let sink = Arc::new(Refuses {
-            inner: h.sink.clone(),
-            refuse: AtomicBool::new(false),
-        });
-        let mut runtime = h.runtime.clone();
-        runtime.stages = sink.clone();
-        let held: Arc<Mutex<Vec<Gate>>> = Arc::default();
-        let k = held.clone();
-        let mut spec = StageGraphSpec::new();
-        spec.stage(StageSpec {
-            name: "g",
-            ordered: Some(9),
-            lanes: vec![],
-        });
-        let log = h.log.clone();
-        let stage = Arc::new(GateFn(h.log.clone(), move |gate: GateRef<'_>| {
-            lock(&k).push(gate.hold());
-            false
-        }));
-        let graph = StageGraph::new(spec, vec![stage], runtime, move |q, outcome| {
-            lock(&log).push(Event::Retired { q, outcome });
-        })
-        .unwrap();
-        let _ = graph.start(1, alive(), Vec::new());
-        sink.refuse.store(true, Ordering::Release);
-        lock(&held).pop().unwrap().release();
-        assert!(h.ran(1).is_empty());
-        assert!(matches!(
-            &h.retired(1)[..],
-            [QuantumOutcome::Failed {
-                stage: StageId(0),
-                ..
-            }]
-        ));
-        assert_eq!(graph.live(), 0);
-    }
-
     /// Java `StageGraphTest.repeatedQuantaReuseTheSameGraphFramesAndResetReadiness`: quanta one after another reuse
     /// one run and the same frames, and each starts with its readiness reset.
     #[test]
@@ -8386,7 +7743,6 @@ mod tests {
                 (2, 3, Submission),
             ],
         );
-        let mut pooled = None;
         for q in 0..if cfg!(miri) { 4 } else { 20 } {
             let _ = graph.start(q, alive(), Vec::new());
             for _ in 0..4 {
@@ -8395,15 +7751,7 @@ mod tests {
             }
             h.pump();
             assert_eq!(h.retired(q), [QuantumOutcome::Completed], "quantum {q}");
-            let now = (
-                graph.runs.consumer.size_long(),
-                graph.core.frames.consumer.size_long(),
-            );
-            assert_eq!(now.0, 1, "one run serves every quantum");
-            match pooled {
-                None => pooled = Some(now),
-                Some(first) => assert_eq!(now, first, "no new frame after the first quantum"),
-            }
+            assert_eq!(graph.runs.queued(), 1, "one run serves every quantum");
             assert_eq!(h.ran(q).len(), 4, "every stage ran in quantum {q}");
         }
     }
@@ -8501,7 +7849,7 @@ mod tests {
             });
             spec
         };
-        let built = StageGraph::new(
+        let built = h.unattached(
             spec,
             vec![Arc::new(Named(
                 0,
@@ -8637,7 +7985,7 @@ mod tests {
                 },
             )),
         ];
-        let graph = StageGraph::new(spec, stages, h.runtime.clone(), move |q, outcome| {
+        let graph = h.unattached(spec, stages, h.runtime.clone(), move |q, outcome| {
             lock(&log).push(Event::Retired { q, outcome });
         })
         .unwrap();
@@ -8964,7 +8312,7 @@ mod tests {
                         },
                     )),
                 ];
-                let graph = StageGraph::new(spec, stages, h.runtime.clone(), move |q, outcome| {
+                let graph = h.unattached(spec, stages, h.runtime.clone(), move |q, outcome| {
                     lock(&log).push(Event::Retired { q, outcome });
                 })
                 .unwrap();
@@ -9012,7 +8360,7 @@ mod tests {
             lanes: Vec::new(),
         });
         let log = h.log.clone();
-        let graph = StageGraph::new(
+        let graph = h.unattached(
             spec,
             vec![Arc::new(ForeignWithHost(token.clone())) as Arc<dyn Stage<u64>>],
             h.runtime.clone(),
@@ -9128,8 +8476,8 @@ mod tests {
         act: HoldAct,
         log: Log,
         runs: AtomicU32,
-        /// The harness's stage sink: nothing is published there while a run goes on.
-        sink: Arc<QueueIngestSink>,
+        /// The harness's queued work: nothing is published there while a run goes on.
+        queued: Arc<dyn Fn() -> u64 + Send + Sync>,
     }
 
     impl Holds {
@@ -9139,7 +8487,7 @@ mod tests {
                 act,
                 log: h.log.clone(),
                 runs: AtomicU32::new(0),
-                sink: h.sink.clone(),
+                queued: h.queue_view(),
             })
         }
 
@@ -9165,15 +8513,15 @@ mod tests {
                 }
                 HoldAct::ReleaseAtOnce(times) if n < *times => {
                     cx.hold().release();
-                    assert_eq!(self.sink.size(), 0, "published while its run goes on");
+                    assert_eq!((self.queued)(), 0, "published while its run goes on");
                     return Err(StageError::Held);
                 }
                 HoldAct::ReleaseOnAThread if n == 0 => {
                     let gate = cx.hold();
-                    let sink = self.sink.clone();
+                    let queued = self.queued.clone();
                     std::thread::spawn(move || {
                         gate.release();
-                        assert_eq!(sink.size(), 0, "published while its run goes on");
+                        assert_eq!(queued(), 0, "published while its run goes on");
                     })
                     .join()
                     .unwrap();
@@ -9275,7 +8623,7 @@ mod tests {
             spec.edge(StageId(from), StageId(to), Submission).unwrap();
         }
         let log = h.log.clone();
-        StageGraph::new(spec, stages, h.runtime.clone(), move |q, outcome| {
+        h.unattached(spec, stages, h.runtime.clone(), move |q, outcome| {
             lock(&log).push(Event::Retired { q, outcome });
         })
         .unwrap()
@@ -9332,7 +8680,7 @@ mod tests {
         assert_eq!(h.ran(1), [0, 1], "nothing runs it again by itself");
         let gate = lock(&held).pop().unwrap();
         std::thread::spawn(move || gate.release()).join().unwrap();
-        assert_eq!(h.sink.size(), 1, "the release published the stage once");
+        assert_eq!(h.queued(), 1, "the release published the stage once");
         h.pump();
         assert_eq!(
             h.ran(1),
@@ -9366,7 +8714,7 @@ mod tests {
                 "stage 1: takes its gate, releases it, returns Held"
             );
             assert_eq!(mid.runs(), 1);
-            assert_eq!(h.sink.size(), 1, "published when run returned");
+            assert_eq!(h.queued(), 1, "published when run returned");
             assert_eq!(h.ran(1), [0, 1]);
             h.pump();
             assert_eq!(h.ran(1), [0, 1, 1, 2]);
@@ -9674,7 +9022,7 @@ mod tests {
             token: token.clone(),
             gates: held.clone(),
         };
-        let graph = StageGraph::new(
+        let graph = h.unattached(
             spec,
             vec![Arc::new(stage) as Arc<dyn Stage<u64>>],
             h.runtime.clone(),
@@ -9846,105 +9194,6 @@ mod tests {
         assert_no_retry(&h);
     }
 
-    /// A sink that refuses the stage when its gate is released: an unordered stage runs where it was released, the count is
-    /// dropped. Released before `run` returns, that is where `run` returns.
-    #[test]
-    fn a_gate_taken_in_run_and_released_into_a_sink_that_refuses_the_stage_runs_it_in_place() {
-        for before_return in [false, true] {
-            let h = Harness::new(1);
-            let sink = Arc::new(Refuses {
-                inner: h.sink.clone(),
-                refuse: AtomicBool::new(false),
-            });
-            let mut runtime = h.runtime.clone();
-            runtime.stages = sink.clone();
-            let held = gates();
-            let act = if before_return {
-                // Refuses from the moment the run starts, so the release at its end is refused.
-                HoldAct::ReleaseAtOnce(1)
-            } else {
-                HoldAct::Park(1, held.clone())
-            };
-            let mid = Holds::new(&h, 1, act);
-            let mut spec = StageGraphSpec::new();
-            spec.stage(StageSpec {
-                name: "g",
-                ordered: None,
-                lanes: vec![],
-            });
-            let log = h.log.clone();
-            let graph = StageGraph::new(
-                spec,
-                vec![mid.clone() as Arc<dyn Stage<u64>>],
-                runtime,
-                move |q, outcome| {
-                    lock(&log).push(Event::Retired { q, outcome });
-                },
-            )
-            .unwrap();
-            let _ = graph.start(1, alive(), Vec::new());
-            if before_return {
-                // The run asserts the sink is empty while it goes on; the sink refuses what is published at its end.
-                sink.refuse.store(true, Ordering::Release);
-            }
-            h.pump();
-            if !before_return {
-                assert_eq!(mid.runs(), 1);
-                sink.refuse.store(true, Ordering::Release);
-                lock(&held).pop().unwrap().release();
-            }
-            assert_eq!(mid.runs(), 2, "ran again where the refusal was found");
-            assert_eq!(h.retired(1), [QuantumOutcome::Completed]);
-            assert_eq!(graph.live(), 0);
-        }
-    }
-
-    /// An ordered stage cannot be run beside its sink: released into a sink that refuses it, the quantum fails and the
-    /// count is dropped, as for a gate taken in `pass_gate`.
-    #[test]
-    fn a_gate_taken_in_run_by_an_ordered_stage_and_released_into_a_refusing_sink_fails_the_quantum()
-    {
-        let h = Harness::new(1);
-        let sink = Arc::new(Refuses {
-            inner: h.sink.clone(),
-            refuse: AtomicBool::new(false),
-        });
-        let mut runtime = h.runtime.clone();
-        runtime.stages = sink.clone();
-        let held = gates();
-        let mid = Holds::new(&h, 0, HoldAct::Park(1, held.clone()));
-        let mut spec = StageGraphSpec::new();
-        spec.stage(StageSpec {
-            name: "g",
-            ordered: Some(9),
-            lanes: vec![],
-        });
-        let log = h.log.clone();
-        let graph = StageGraph::new(
-            spec,
-            vec![mid.clone() as Arc<dyn Stage<u64>>],
-            runtime,
-            move |q, outcome| {
-                lock(&log).push(Event::Retired { q, outcome });
-            },
-        )
-        .unwrap();
-        let _ = graph.start(1, alive(), Vec::new());
-        h.pump();
-        assert_eq!(mid.runs(), 1);
-        sink.refuse.store(true, Ordering::Release);
-        lock(&held).pop().unwrap().release();
-        assert_eq!(mid.runs(), 1, "an ordered stage is not run beside its sink");
-        assert!(matches!(
-            &h.retired(1)[..],
-            [QuantumOutcome::Failed {
-                stage: StageId(0),
-                ..
-            }]
-        ));
-        assert_eq!(graph.live(), 0);
-    }
-
     /// Four stages hold in one quantum and are released from four threads at once; the join behind them runs once, after all.
     #[test]
     fn a_gate_taken_in_run_by_four_stages_and_released_from_four_threads_at_once_runs_each_once_more_and_the_join_once()
@@ -10112,7 +9361,7 @@ mod tests {
         impls[0] = device.clone();
         impls[SINK] = device;
         let log = h.log.clone();
-        let graph = StageGraph::new(spec, impls, h.runtime.clone(), move |q, outcome| {
+        let graph = h.unattached(spec, impls, h.runtime.clone(), move |q, outcome| {
             lock(&log).push(Event::Retired { q, outcome });
         })
         .unwrap();
@@ -10380,7 +9629,7 @@ mod tests {
             let mut impls: Vec<Arc<dyn Stage<u64>>> = vec![noop; LAST];
             impls.push(Arc::new(Fails));
             let log = h.log.clone();
-            let graph = StageGraph::new(make_spec(false), impls, h.runtime.clone(), move |q, o| {
+            let graph = h.unattached(make_spec(false), impls, h.runtime.clone(), move |q, o| {
                 lock(&log).push(Event::Retired { q, outcome: o });
             })
             .unwrap();
@@ -10403,7 +9652,7 @@ mod tests {
             let mut impls: Vec<Arc<dyn Stage<u64>>> = vec![noop; LAST];
             impls.push(Arc::new(AbandonedPanics(ran.clone())));
             let log = h.log.clone();
-            let graph = StageGraph::new(make_spec(true), impls, h.runtime.clone(), move |q, o| {
+            let graph = h.unattached(make_spec(true), impls, h.runtime.clone(), move |q, o| {
                 lock(&log).push(Event::Retired { q, outcome: o });
             })
             .unwrap();
@@ -10425,7 +9674,7 @@ mod tests {
             let mut impls: Vec<Arc<dyn Stage<u64>>> = vec![noop; LAST];
             impls.push(Arc::new(RetiredPanics));
             let log = h.log.clone();
-            let graph = StageGraph::new(make_spec(true), impls, h.runtime.clone(), move |q, o| {
+            let graph = h.unattached(make_spec(true), impls, h.runtime.clone(), move |q, o| {
                 lock(&log).push(Event::Retired { q, outcome: o });
             })
             .unwrap();
@@ -10584,7 +9833,7 @@ mod tests {
             spec.edge(StageId(from), StageId(to), kind).unwrap();
         }
         let log = h.log.clone();
-        StageGraph::new(spec, impls, h.runtime.clone(), move |q, outcome| {
+        h.unattached(spec, impls, h.runtime.clone(), move |q, outcome| {
             lock(&log).push(Event::Retired { q, outcome });
         })
         .unwrap()
@@ -10628,7 +9877,7 @@ mod tests {
             spec.edge(StageId(from), StageId(to), kind).unwrap();
         }
         let log = h.log.clone();
-        StageGraph::new(spec, impls, h.runtime.clone(), move |q, outcome| {
+        h.unattached(spec, impls, h.runtime.clone(), move |q, outcome| {
             lock(&log).push(Event::Retired { q, outcome });
         })
         .unwrap()
@@ -11682,7 +10931,7 @@ mod tests {
             spec.edge(StageId(from), StageId(to), kind).unwrap();
         }
         let log = h.log.clone();
-        StageGraph::new(spec, stages, h.runtime.clone(), move |q, outcome| {
+        h.unattached(spec, stages, h.runtime.clone(), move |q, outcome| {
             lock(&log).push(Event::Retired { q, outcome });
         })
         .unwrap()
@@ -12127,7 +11376,7 @@ mod tests {
         }
         assert_eq!(spec.validate(), Ok(()));
 
-        // Structural invariant in Topology::of: validate() and StageGraph::new() refuse an ordered
+        // Structural invariant in Topology::of: validate() and h.unattached() refuse an ordered
         // stage with a non-Anywhere policy even if spec fields are constructed directly.
         let harness = Harness::new(1);
         for policy in [RoutingPolicy::CacheLocal, RoutingPolicy::SocketLocal] {
@@ -12148,7 +11397,7 @@ mod tests {
                     )) as Arc<dyn Stage<u64>>
                 })
                 .collect();
-            let err = StageGraph::<u64>::new(invalid, impls, harness.runtime.clone(), |_, _| {})
+            let err = StageGraph::<u64>::new_unattached(invalid, impls, harness.runtime.clone(), |_, _| {})
                 .unwrap_err();
             assert_eq!(err, expected);
         }
@@ -12176,27 +11425,44 @@ mod tests {
             }
         }
 
-        #[derive(Default)]
+        /// A graph's source, its frames made as they are asked for and their headers noted.
         struct RecordingSink {
+            source: Arc<dyn LatticeSource>,
+            delivered: Arc<Collect>,
             frames: Mutex<VecDeque<FrameBox>>,
             headers: Mutex<Vec<RecordedHeader>>,
         }
 
         impl RecordingSink {
+            fn of(graph: &StageGraph<u64>) -> Self {
+                let source = graph.source().expect("an unattached graph has a source");
+                let delivered = Arc::new(Collect::default());
+                source.clone().add_downstream(delivered.clone());
+                Self {
+                    source,
+                    delivered,
+                    frames: Mutex::default(),
+                    headers: Mutex::default(),
+                }
+            }
+
+            /// Makes frames of everything queued, noting their headers.
+            fn refill(&self) {
+                self.source.request(64);
+                while let Some(frame) = lock(&self.delivered.0).pop_front() {
+                    lock(&self.headers).push(RecordedHeader::from_frame(&frame));
+                    lock(&self.frames).push_back(frame);
+                }
+            }
+
             fn pop(&self) -> Option<FrameBox> {
+                self.refill();
                 lock(&self.frames).pop_front()
             }
 
             fn take_headers(&self) -> Vec<RecordedHeader> {
+                self.refill();
                 std::mem::take(&mut *lock(&self.headers))
-            }
-        }
-
-        impl FrameSink for RecordingSink {
-            fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
-                lock(&self.headers).push(RecordedHeader::from_frame(&frame));
-                lock(&self.frames).push_back(frame);
-                Ok(())
             }
         }
 
@@ -12277,9 +11543,7 @@ mod tests {
         let lane0 = Arc::new(HandLane::with(false));
         let pool = Arc::new(LanePool::new(vec![lane0.clone() as Arc<dyn DeviceQueue>]));
         let completions = Completions::new(&pool);
-        let sink = Arc::new(RecordingSink::default());
         let runtime = GraphRuntime {
-            stages: sink.clone(),
             completions: completions.clone(),
             lanes: pool.clone(),
             retries: Arc::default(),
@@ -12348,7 +11612,7 @@ mod tests {
         });
         let retired = Arc::new(Mutex::new(Vec::new()));
         let retired_cb = retired.clone();
-        let graph = StageGraph::<u64>::new(
+        let graph = StageGraph::<u64>::new_unattached(
             spec,
             vec![
                 Arc::new(CpuStage),
@@ -12366,6 +11630,7 @@ mod tests {
         )
         .unwrap();
 
+        let sink = RecordingSink::of(&graph);
         let qref = graph.start(1, alive(), Vec::new()).unwrap();
         drop(qref);
 
@@ -12391,7 +11656,13 @@ mod tests {
 
         // Run s2: returns Retry, scheduling an internal Kind::Retry frame on completions.
         run_frame(sink.pop().unwrap());
-        assert!(sink.take_headers().is_empty());
+        // The retry is a frame that waits for the wake: it parks on the completions.
+        let retry_wait = sink.take_headers();
+        assert_eq!(retry_wait.len(), 1);
+        assert!(!retry_wait[0].ordered);
+        assert_eq!(retry_wait[0].policy, RoutingPolicy::Anywhere);
+        assert_eq!(retry_wait[0].origin, None);
+        run_frame(sink.pop().unwrap());
         // Advance lane 0 with an unrelated submission (marker 1) so the retry wakes while s2's
         // subsequent submission gets marker 2 (unreached until `lane0.finish()`).
         assert_eq!(lane0.submit(), 1);
@@ -12419,7 +11690,7 @@ mod tests {
         let gate3 = lock(&pass_gate_stage.gate)
             .take()
             .expect("s3 must hold its gate");
-        // Release s3 gate -> publish_or_run offers s3 with SocketLocal.
+        // Release s3 gate -> releases offers s3 with SocketLocal.
         gate3.release();
         let s3_hdr = sink.take_headers();
         assert_eq!(s3_hdr.len(), 1);
@@ -12441,7 +11712,7 @@ mod tests {
         let gate4 = lock(&run_hold_stage.gate)
             .take()
             .expect("s4 must hold from run");
-        // Release s4 gate -> publish_or_run re-offers s4 with CacheLocal.
+        // Release s4 gate -> release re-offers s4 with CacheLocal.
         gate4.release();
         let s4_held = sink.take_headers();
         assert_eq!(s4_held.len(), 1);
@@ -12458,6 +11729,12 @@ mod tests {
         assert_origin(s5_hdr[0].origin, "s5 successor offer");
 
         // Run s5 -> arms Kind::Boundary on completions (must stay Anywhere / origin None).
+        run_frame(sink.pop().unwrap());
+        // The boundary is a frame that waits for the marker.
+        let boundary_wait = sink.take_headers();
+        assert_eq!(boundary_wait.len(), 1);
+        assert_eq!(boundary_wait[0].policy, RoutingPolicy::Anywhere);
+        assert_eq!(boundary_wait[0].origin, None);
         run_frame(sink.pop().unwrap());
         lane0.finish();
         completions.reap();
@@ -12493,12 +11770,11 @@ mod tests {
             .unwrap();
         let retired2 = Arc::new(Mutex::new(Vec::new()));
         let retired2_cb = retired2.clone();
-        let graph2 = StageGraph::<u64>::new(
+        let graph2 = StageGraph::<u64>::new_unattached(
             spec2,
             vec![Arc::new(CpuStage), Arc::new(CpuStage)],
             GraphRuntime {
-                stages: sink.clone(),
-                completions: completions.clone(),
+                    completions: completions.clone(),
                 lanes: pool,
                 retries: Arc::default(),
                 retry_backstop: Duration::from_secs(60),
@@ -12507,6 +11783,7 @@ mod tests {
         )
         .unwrap();
 
+        let sink = RecordingSink::of(&graph2);
         let hold_ref = graph2.start(2, alive(), Vec::new()).unwrap();
         let a_hdr = sink.take_headers();
         assert_eq!(a_hdr.len(), 1);
