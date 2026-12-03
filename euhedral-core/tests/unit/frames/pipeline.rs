@@ -64,3 +64,19 @@ fn a_routed_stage_stamps_its_policy_on_the_frame_it_advances() {
     assert_eq!(address(&reused), first_address);
     assert_eq!(reused.header().routing_policy(), RoutingPolicy::Anywhere);
 }
+
+#[test]
+fn a_reused_chain_starts_with_its_routed_first_stage_policy() {
+    let sink = TestSink::new();
+    let mut manager = PipelineFrame::<i32>::builder()
+        .fan_out_routed(RoutingPolicy::CacheLocal, |value| value + 1)
+        .compose_fanned_out(sink.clone(), |_| {}, switch());
+    let root = manager.get_or_create(1);
+    let first_address = address(&root);
+    assert_eq!(root.header().routing_policy(), RoutingPolicy::CacheLocal);
+    execute_pipeline(root, &sink);
+
+    let reused = manager.get_or_create(2);
+    assert_eq!(address(&reused), first_address);
+    assert_eq!(reused.header().routing_policy(), RoutingPolicy::CacheLocal);
+}

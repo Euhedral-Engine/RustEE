@@ -59,39 +59,50 @@ impl Outcome {
     }
 }
 
-/// The stages of a pipeline and the value each one made, held inline in every chain.
+/// The stages of a pipeline and the value each one made, held inline in every chain: `Input` is
+/// what the pipeline takes and `Output` what its last stage makes.
 ///
-/// `Option<I>` is the chain of no stages, holding the input; each [`ChainStep`] adds one stage.
-/// [`PipelineBuilder`] makes chains. A chain moves between threads with its frame and is used by
-/// one thread at a time.
-pub trait Chain: Send + 'static {
-    type Input: Send + 'static;
-    type Output: Send + 'static;
-    /// The number of stages.
-    const STAGES: usize;
+/// [`PipelineBuilder`] makes every chain; the trait is sealed. A chain moves between threads with
+/// its frame and is used by one thread at a time.
+pub trait Chain: sealed::Steps {}
 
-    /// A chain with the same stages and no values.
-    fn empty(&self) -> Self;
+impl<T: sealed::Steps> Chain for T {}
 
-    fn fill(&mut self, input: Self::Input);
+mod sealed {
+    use super::{FrameError, RoutingPolicy};
 
-    /// The value of the last stage, if the chain holds it.
-    fn output(&self) -> Option<&Self::Output>;
+    /// What a chain does; `Option<I>` is the chain of no stages, holding the input.
+    pub trait Steps: Send + 'static {
+        type Input: Send + 'static;
+        type Output: Send + 'static;
+        /// The number of stages.
+        const STAGES: usize;
 
-    fn take_output(&mut self) -> Option<Self::Output>;
+        /// A chain with the same stages and no values.
+        fn empty(&self) -> Self;
 
-    /// Runs `stage`, which is below [`STAGES`](Self::STAGES): `Ok(false)` if a filter dropped the
-    /// value it made.
-    fn run(&mut self, stage: usize) -> Result<bool, FrameError>;
+        fn fill(&mut self, input: Self::Input);
 
-    /// Whether `stage` is ordered, and the routing policy it was given.
-    fn route(&self, stage: usize) -> (bool, Option<RoutingPolicy>);
+        /// The value of the last stage, if the chain holds it.
+        fn output(&self) -> Option<&Self::Output>;
 
-    /// Drops every value.
-    fn clear(&mut self);
+        fn take_output(&mut self) -> Option<Self::Output>;
+
+        /// Runs `stage`, which is below [`STAGES`](Self::STAGES): `Ok(false)` if a filter dropped the
+        /// value it made.
+        fn run(&mut self, stage: usize) -> Result<bool, FrameError>;
+
+        /// Whether `stage` is ordered, and the routing policy it was given.
+        fn route(&self, stage: usize) -> (bool, Option<RoutingPolicy>);
+
+        /// Drops every value.
+        fn clear(&mut self);
+    }
 }
 
-impl<I: Send + 'static> Chain for Option<I> {
+use sealed::Steps;
+
+impl<I: Send + 'static> Steps for Option<I> {
     type Input = I;
     type Output = I;
     const STAGES: usize = 0;
@@ -146,7 +157,7 @@ impl<Prev: Chain, F, Out> ChainStep<Prev, F, Out> {
     }
 }
 
-impl<Prev, F, Out> Chain for ChainStep<Prev, F, Out>
+impl<Prev, F, Out> Steps for ChainStep<Prev, F, Out>
 where
     Prev: Chain,
     F: Fn(Prev::Output) -> Result<Out, FrameError> + Send + Sync + 'static,
@@ -469,7 +480,7 @@ impl<I: Send + 'static, C: Chain<Input = I>> Stepper for PipelineStepper<I, C> {
     fn reset(&mut self, header: &mut FrameHeader) {
         self.abandon();
         if self.stage != 0 {
-            if (1..=self.stage).any(|stage| self.chain.route(stage).1.is_some()) {
+            if (0..=self.stage).any(|stage| self.chain.route(stage).1.is_some()) {
                 header.set_routing_policy(self.chain.route(0).1.unwrap_or_default());
             }
             self.stage = 0;
