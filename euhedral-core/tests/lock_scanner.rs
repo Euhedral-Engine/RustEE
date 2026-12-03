@@ -626,9 +626,9 @@ fn the_audit_names_findings_by_row() {
 }
 
 // The frame lifecycle ban. Only `euhedral-core` calls `execute`, `do_finally`, `do_finally_with_error` or `recycle` on
-// `Frame`, `FrameBox` or `TypedFrame`. Clippy reads only the first `clippy.toml` found walking up from a crate and does
-// not merge, so every file a crate resolves to must carry the ban, and `euhedral-core`'s own file must carry the lock
-// rules the root has.
+// `Frame`, `FrameBox` or `TypedFrame`, and returns no frame to a frame pool by hand. Clippy reads only the first
+// `clippy.toml` found walking up from a crate and does not merge, so every file a crate resolves to must carry the ban,
+// and `euhedral-core`'s own file must carry the lock rules the root has.
 
 const CORE: &str = "euhedral-core";
 const LIFECYCLE_TYPES: [&str; 3] = ["Frame", "FrameBox", "TypedFrame"];
