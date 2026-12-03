@@ -128,7 +128,7 @@
   "crate": "euhedral-core",
   "seeds": 1,
   "commands": [
-   "cargo miri test -p euhedral-core --lib -- --exact ingest::pipeline_runner::tests::a_slot_is_reused_only_once_its_reader_let_go ingest::pipeline_runner::tests::a_failure_outcome_is_freed_whether_taken_or_left_for_the_next_chain"
+   "cargo miri test -p euhedral-core --lib -- --exact ingest::pipeline_runner::tests::a_slot_is_reused_only_once_its_reader_let_go ingest::pipeline_runner::tests::a_failure_outcome_is_freed_whether_taken_or_left_for_the_next_chain impls::frame_factory::tests::a_factory_without_origin_keeps_the_origin_the_frame_was_built_with"
   ]
  },
  {

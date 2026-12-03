@@ -1,6 +1,9 @@
 use super::*;
+use crate::flow_control::RoutingPolicy;
+use crate::frames::PlacementMark;
 use crate::frames::testing::run;
 use crate::frames::{Completion, FrameBox};
+use euhedral_hardware_utils::topology::CpuInfo;
 use std::collections::{HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
@@ -139,6 +142,37 @@ fn composes_ordinary_closures_across_types() {
     assert!(steps.iter().all(|step| !step.ordered));
     let distinct: HashSet<u64> = steps.iter().map(|step| step.routing_hash).collect();
     assert_eq!(distinct.len(), 4);
+}
+
+#[test]
+fn a_pipeline_advance_keeps_the_marks_of_a_placement_policy() {
+    let sink = TestSink::new();
+    let mut manager = PipelineFrame::<i32>::builder()
+        .fan_out(|value| value + 1)
+        .fan_out(|value| value + 1)
+        .compose_fanned_out(sink.clone(), |_| {}, switch());
+    let mut root = manager.get_or_create(1);
+    let cpu = |cpu| CpuInfo {
+        cpu,
+        core: cpu,
+        socket: 0,
+    };
+    root.header_mut().set_origin(Some(cpu(1)));
+    let mark = PlacementMark {
+        owner_policy: RoutingPolicy::Anywhere,
+        owner_cpu: 1,
+        policy_marked: true,
+        origin_marked: true,
+    };
+    root.header_mut()
+        .place(mark, cpu(5), RoutingPolicy::CacheLocal);
+
+    execute(root);
+
+    let mut next = sink.poll().unwrap();
+    next.header_mut().unplace(|_| Some(cpu(1)));
+    assert_eq!(next.header().routing_policy(), RoutingPolicy::Anywhere);
+    assert_eq!(next.header().origin(), Some(cpu(1)));
 }
 
 #[test]

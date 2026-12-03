@@ -291,6 +291,7 @@ impl<I: Send + 'static> Stepper for PipelineStepper<I> {
             self.stage += 1;
             NextStep::Advance {
                 routing_hash: self.routing_hash_of(self.stage, header.id_hash()),
+                placement: None,
             }
         }
     }

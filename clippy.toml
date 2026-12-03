@@ -15,7 +15,7 @@
 # same entries without the frame-lifecycle ban below.
 #
 # Frame lifecycle: only `euhedral-core` calls `execute`, `do_finally`, `do_finally_with_error` or `recycle` on `Frame`, `FrameBox`
-# or `TypedFrame` (the lattice's workers run and finalize frames). Every other crate's `clippy.toml` lists all twelve paths and
+# or `TypedFrame` (the lattice's workers run and finalize frames). Every other crate's `clippy.toml` lists all seventeen paths and
 # no `allow(clippy::disallowed_methods)` covers one. A crate that needs its frames run uses `DefaultExecutor` or a lattice, and
 # a frame type with its own pool keeps a private helper for it. The root entries are `allow-invalid` because the lower crates
 # (hashing, data-structures, hardware-utils) do not depend on `euhedral-core`.
@@ -53,6 +53,11 @@ disallowed-methods = [
     { path = "euhedral_core::frames::TypedFrame::do_finally", reason = "only the lattice's workers run or finalize a frame: drive it with a lattice or DefaultExecutor", allow-invalid = true },
     { path = "euhedral_core::frames::TypedFrame::do_finally_with_error", reason = "only the lattice's workers run or finalize a frame: drive it with a lattice or DefaultExecutor", allow-invalid = true },
     { path = "euhedral_core::frames::TypedFrame::recycle", reason = "only the lattice's workers run or finalize a frame: drive it with a lattice or DefaultExecutor", allow-invalid = true },
+    { path = "euhedral_core::frames::Stepper::execute_step", reason = "only the lattice runs a stepper's step methods: drive the frame with a lattice or DefaultExecutor", allow-invalid = true },
+    { path = "euhedral_core::frames::Stepper::next_step", reason = "only the lattice runs a stepper's step methods: drive the frame with a lattice or DefaultExecutor", allow-invalid = true },
+    { path = "euhedral_core::frames::Stepper::abandoned", reason = "only the lattice runs a stepper's step methods: drive the frame with a lattice or DefaultExecutor", allow-invalid = true },
+    { path = "euhedral_core::frames::Stepper::failed", reason = "only the lattice runs a stepper's step methods: drive the frame with a lattice or DefaultExecutor", allow-invalid = true },
+    { path = "euhedral_core::frames::Stepper::reset", reason = "only the lattice runs a stepper's step methods: drive the frame with a lattice or DefaultExecutor", allow-invalid = true },
     { path = "std::thread::park", reason = "nothing on the hot path parks" },
     { path = "std::thread::park_timeout", reason = "nothing on the hot path parks" },
     { path = "std::thread::sleep", reason = "nothing on the hot path sleeps" },
