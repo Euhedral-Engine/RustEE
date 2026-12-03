@@ -1658,7 +1658,7 @@ impl<P: RetryPolicy> ClientActor<P> {
         }
 
         let deadline_timer = deadline_at.and_then(|dl| {
-            state.timers.as_ref().map(|t| {
+            state.timers.as_ref().and_then(|t| {
                 t.at(
                     dl,
                     ClientTimerFrame::into_box(
@@ -1668,6 +1668,7 @@ impl<P: RetryPolicy> ClientActor<P> {
                         },
                     ),
                 )
+                .ok()
             })
         });
 
@@ -5846,20 +5847,22 @@ impl<P: RetryPolicy> ClientActor<P> {
                 if let Some((_, old)) = ep.quic_timer.take() {
                     old.cancel();
                 }
-                if let Some(t) = timers.as_ref() {
-                    let h = t.at(
+                if let Some(t) = timers.as_ref()
+                    && let Ok(h) = t.at(
                         deadline,
                         ClientTimerFrame::into_box(self, ClientTimerKind::QuicTimeout { family }),
-                    );
+                    )
+                {
                     ep.quic_timer = Some((deadline, h));
                 }
             }
             (Some(deadline), None) => {
-                if let Some(t) = timers.as_ref() {
-                    let h = t.at(
+                if let Some(t) = timers.as_ref()
+                    && let Ok(h) = t.at(
                         deadline,
                         ClientTimerFrame::into_box(self, ClientTimerKind::QuicTimeout { family }),
-                    );
+                    )
+                {
                     ep.quic_timer = Some((deadline, h));
                 }
             }
@@ -6692,7 +6695,7 @@ impl<P: RetryPolicy> ClientActor<P> {
             );
             return;
         };
-        let timer = timers.at(
+        let Ok(timer) = timers.at(
             fire_at,
             ClientTimerFrame::into_box(
                 self,
@@ -6701,7 +6704,10 @@ impl<P: RetryPolicy> ClientActor<P> {
                     attempt: next_attempt,
                 },
             ),
-        );
+        ) else {
+            self.finish_call_error(state, call_id, NetError::ClientStopped);
+            return;
+        };
         if let Some(call) = state.calls.get_mut(&call_id) {
             call.phase = CallPhase::WaitingRetry {
                 attempt: next_attempt,

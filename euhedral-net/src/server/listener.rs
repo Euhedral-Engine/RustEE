@@ -276,7 +276,7 @@ impl<H: HttpService> TcpListenerSource<H> {
         }
         if let Some(timers) = state.timers.as_ref() {
             let when = timers.now() + state.config.accept_backoff;
-            state.backoff_timer = Some(timers.at(when, BackoffTimerFrame::into_box(self)));
+            state.backoff_timer = timers.at(when, BackoffTimerFrame::into_box(self)).ok();
         }
     }
 

@@ -34,6 +34,63 @@ const TIMER_ARMED: u8 = 0;
 const TIMER_CANCELED: u8 = 1;
 const TIMER_FIRED: u8 = 2;
 
+/// Why a [`Completions`] registration was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompletionRefusal {
+    /// The source is complete: it takes no registration.
+    Complete = 0,
+    /// The source has no lanes ([`Completions::without_lanes`]): it takes no marker.
+    NoLanes = 1,
+}
+
+/// A registration [`Completions`] refused: what the caller passed, untouched, and why.
+///
+/// The refusal runs no lifecycle method on the frame and drops nothing: the caller decides what becomes of it.
+pub struct CompletionRefused<T> {
+    /// Why the registration was refused.
+    pub reason: CompletionRefusal,
+    /// What the caller passed, exactly as passed: the frame, with its `Ready`, `RetireCell`, marker or `Pending`
+    /// when the method took one (a tuple, frame last), and only the frame for [`Completions::at`].
+    pub refused: T,
+}
+
+impl<T> CompletionRefused<T> {
+    /// Why the registration was refused.
+    pub fn reason(&self) -> CompletionRefusal {
+        self.reason
+    }
+
+    /// Returns what the caller passed.
+    pub fn into_inner(self) -> T {
+        self.refused
+    }
+}
+
+impl<T> fmt::Debug for CompletionRefused<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompletionRefused")
+            .field("reason", &self.reason)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T> fmt::Display for CompletionRefused<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.reason {
+            CompletionRefusal::Complete => f.write_str("the completions source is complete"),
+            CompletionRefusal::NoLanes => f.write_str("the completions source has no lanes"),
+        }
+    }
+}
+
+impl<T> std::error::Error for CompletionRefused<T> {}
+
+/// What [`Completions::after`] hands back when it refuses.
+type ReadyAndFrame = (Box<dyn Ready>, FrameBox);
+
+/// What the crate's wake-up registration hands back when it refuses.
+type WakeAndFrame = (Arc<dyn Wake>, FrameBox);
+
 /// Handle returned by [`Completions::at`] that cancels the timer before it fires.
 ///
 /// Dropping a `TimerHandle` without calling [`cancel`](Self::cancel) leaves the timer armed.
@@ -238,13 +295,10 @@ pub trait Pending: Send {
 ///   only the polling or dropping thread sees it, and it cannot tell a misuse from a poll that was late. A
 ///   `request` or `pull` of a completed source cancels nothing (it runs no application code of its own).
 ///
-/// Registering *after* `complete` is visible is a bug that fails visibly: its frame is given up at once
-/// (to the dead-letter queue as `SourceCompleted` while it is alive, else dropped plainly; or leaked if waiting on an
-/// unreached marker or unarrived retirement cell), and debug builds then panic. (An ingest
-/// queue that has completed behaves differently: its `offer` hands the refused frame back to the caller as
-/// `Err(frame)`, and a frame is canceled only when the queue is cleared or dropped. These registration
-/// methods return nothing, so there is no caller to hand the frame back to.) A [`Pending`] registered
-/// after completion has no frame to give up: it is dropped.
+/// Registering *after* `complete` is visible is refused: the registration methods return
+/// [`CompletionRefused`], which hands back the frame and what came with it, untouched, with no lifecycle method run
+/// and nothing dropped or counted. A registration that raced `complete` (it passed the check before the flag was set)
+/// is given up as above. A [`Pending`] refused comes back to the caller as well.
 pub struct Completions {
     /// The lanes polled for markers, held weakly: the pool's owner decides where the lanes are destroyed, and the
     /// source never keeps them alive for a frame it has emitted (a scan holds an upgrade only for one marker entry's
@@ -965,16 +1019,11 @@ impl Completions {
     /// on [`LatticeSource::complete`]'s implementation below).
     fn add(&self, what: Waits) {
         let _hot = HotScope::enter();
-        // The fast path of the sequential case: the flag is set and visible (`complete` returned
-        // before this call, by any synchronisation), so nothing is queued and the frame ends here.
-        // Only a speed-up and the visible failure: a registration that misses the flag takes the
+        // A registration that raced `complete` (the public methods refuse one that sees the flag first): the flag
+        // is set and visible, so nothing is queued and the frame ends here. One that misses the flag takes the
         // queue and is told apart by its position behind `Slot::Closed`.
         if self.complete.load(Ordering::SeqCst) {
             self.cancel(what, Some(DeadLetterReason::SourceCompleted));
-            debug_assert!(
-                false,
-                "a completion registered after Completions::complete (its frame was cancelled)"
-            );
             return;
         }
         // Counted before it can be seen, so `pending` never reads zero while a registration is
@@ -1249,14 +1298,47 @@ impl Completions {
         downstream.push(key.into_box());
     }
 
+    /// Why a registration is refused now: the source is complete.
+    fn refusal(&self) -> Option<CompletionRefusal> {
+        self.complete
+            .load(Ordering::SeqCst)
+            .then_some(CompletionRefusal::Complete)
+    }
+
     /// Emits `frame` once `ready` reports completion.
-    pub fn after(&self, ready: Box<dyn Ready>, frame: FrameBox) {
+    ///
+    /// # Errors
+    ///
+    /// Refused once the source is complete: `ready` and `frame` come back untouched.
+    pub fn after(
+        &self,
+        ready: Box<dyn Ready>,
+        frame: FrameBox,
+    ) -> Result<(), CompletionRefused<ReadyAndFrame>> {
+        if let Some(reason) = self.refusal() {
+            return Err(CompletionRefused {
+                reason,
+                refused: (ready, frame),
+            });
+        }
         self.add(Waits::Ready(ready, frame));
+        Ok(())
     }
 
     /// Emits `frame` once `wake` holds. Nothing is allocated: the registration holds a clone of the `Arc`.
-    pub(crate) fn after_wake(&self, wake: Arc<dyn Wake>, frame: FrameBox) {
+    pub(crate) fn after_wake(
+        &self,
+        wake: Arc<dyn Wake>,
+        frame: FrameBox,
+    ) -> Result<(), CompletionRefused<WakeAndFrame>> {
+        if let Some(reason) = self.refusal() {
+            return Err(CompletionRefused {
+                reason,
+                refused: (wake, frame),
+            });
+        }
         self.add(Waits::Wake(wake, frame));
+        Ok(())
     }
 
     /// Emits `frame` once `marker`'s work completed (a completion edge on a device lane). A marker of a queue that
@@ -1266,42 +1348,76 @@ impl Completions {
     /// cancelled entry: a consumer that needs the marker reached before the frame ends registers a frame with no kill
     /// switch, or keeps the hold itself.
     ///
-    /// A source built [`without_lanes`](Self::without_lanes) has no lane for any marker, and refuses the registration
-    /// the way one after [`complete`](LatticeSource::complete) is refused, except for what the frame holds: the marker
-    /// names a lane somewhere, whose work may still be in flight, so the frame is leaked and counted in
-    /// [`leaked_unreached`](Self::leaked_unreached) (as for any refused marker not reached), not finished. It is not
-    /// counted by [`pending`](Self::pending), and debug builds panic.
-    pub fn after_marker(&self, marker: Marker, frame: FrameBox) {
-        if self.lanes.is_none() {
-            self.cancel(
-                Waits::Marker(marker, frame),
-                Some(DeadLetterReason::SourceCompleted),
-            );
-            debug_assert!(
-                false,
-                "a marker registered on a Completions without lanes (its frame was cancelled)"
-            );
-            return;
+    /// # Errors
+    ///
+    /// Refused once the source is complete, and always for a source built [`without_lanes`](Self::without_lanes)
+    /// (it has no lane for any marker): `marker` and `frame` come back untouched, and nothing is counted in
+    /// [`leaked_unreached`](Self::leaked_unreached) or [`pending`](Self::pending).
+    pub fn after_marker(
+        &self,
+        marker: Marker,
+        frame: FrameBox,
+    ) -> Result<(), CompletionRefused<(Marker, FrameBox)>> {
+        let reason = if self.lanes.is_none() {
+            Some(CompletionRefusal::NoLanes)
+        } else {
+            self.refusal()
+        };
+        if let Some(reason) = reason {
+            return Err(CompletionRefused {
+                reason,
+                refused: (marker, frame),
+            });
         }
         self.add(Waits::Marker(marker, frame));
+        Ok(())
     }
 
     /// Emits `frame` once a lane's retirement callback filled `cell` (see
     /// [`LaneControl::notify_retired`](crate::LaneControl::notify_retired)): the work submitted before the retirement was
     /// armed has ended, and `cell` holds its status. Nothing is allocated: the registration holds a clone of the `Arc`.
     /// A source dropped before the callback arrived leaks the registration, as it does for a marker not reached.
-    pub fn after_retired(&self, cell: Arc<RetireCell>, frame: FrameBox) {
+    ///
+    /// # Errors
+    ///
+    /// Refused once the source is complete: `cell` and `frame` come back untouched, and the cell is not rung.
+    pub fn after_retired(
+        &self,
+        cell: Arc<RetireCell>,
+        frame: FrameBox,
+    ) -> Result<(), CompletionRefused<(Arc<RetireCell>, FrameBox)>> {
+        if let Some(reason) = self.refusal() {
+            return Err(CompletionRefused {
+                reason,
+                refused: (cell, frame),
+            });
+        }
         // The callback rings this source's bell when it fills the cell: the wait costs nothing until then. (A cell
         // another source claimed is polled blind.) One look follows from the registration itself.
         cell.ring(&self.events);
         self.add(Waits::Retired(cell, frame));
+        Ok(())
     }
 
     /// Emits `frame` at or after `deadline` (timers: a periodic tick, a watchdog, a backoff).
     ///
     /// Returns a [`TimerHandle`] that cancels the timer before it fires. Dropping the handle
     /// without calling [`TimerHandle::cancel`] leaves the timer armed.
-    pub fn at(&self, deadline: Instant, frame: FrameBox) -> TimerHandle {
+    ///
+    /// # Errors
+    ///
+    /// Refused once the source is complete: `frame` comes back untouched.
+    pub fn at(
+        &self,
+        deadline: Instant,
+        frame: FrameBox,
+    ) -> Result<TimerHandle, CompletionRefused<FrameBox>> {
+        if let Some(reason) = self.refusal() {
+            return Err(CompletionRefused {
+                reason,
+                refused: frame,
+            });
+        }
         let timer_id = self.next_timer_id.fetch_add(1, Ordering::Relaxed);
         let state = Arc::new(AtomicU8::new(TIMER_ARMED));
         self.add(Waits::At {
@@ -1310,16 +1426,30 @@ impl Completions {
             timer_id,
             state: state.clone(),
         });
-        TimerHandle {
+        Ok(TimerHandle {
             state,
             timer_id,
             source: self.self_weak.clone(),
-        }
+        })
     }
 
     /// Polls `pending` until it yields its continuation.
-    pub fn register(&self, pending: Box<dyn Pending>) {
+    ///
+    /// # Errors
+    ///
+    /// Refused once the source is complete: `pending` comes back untouched.
+    pub fn register(
+        &self,
+        pending: Box<dyn Pending>,
+    ) -> Result<(), CompletionRefused<Box<dyn Pending>>> {
+        if let Some(reason) = self.refusal() {
+            return Err(CompletionRefused {
+                reason,
+                refused: pending,
+            });
+        }
         self.add(Waits::Pending(pending));
+        Ok(())
     }
 
     /// How many registrations the source leaked, instead of finishing them, because they were
@@ -1991,15 +2121,18 @@ impl LatticeSource for Completions {
     /// retirement cells are leaked, and a `Pending` is dropped). Entries behind the `Closed` marker
     /// (registrations that raced `complete`) end the same way by the next poll (`reap`), a sweep, or the
     /// last drop. Registering *after*
-    /// `complete` is visible is a bug: it cancels the entry immediately and panics in debug builds.
+    /// `complete` is visible is refused: the registration method returns the frame and its inputs in a
+    /// [`CompletionRefused`].
     ///
     /// # Why every registration ends exactly one way, whatever races this
     ///
     /// A registration is a frame (or a [`Pending`], which has none) and has three possible lives:
-    /// refused by `add` on the spot (`cancel`), emitted by a poll, or cancelled behind the marker.
+    /// refused on the spot (returned to the caller, or cancelled by `add` when `complete` won the race), emitted by a
+    /// poll, or cancelled behind the marker.
     ///
-    /// 1. `add` reads the flag once, before it queues anything. If it reads `true`, the frame is
-    ///    cancelled there and never reaches the queue. If `false`, it is queued, exactly once
+    /// 1. A registration method reads the flag before it takes the registration: if it reads `true`, it returns the
+    ///    registration to the caller. `add` reads the flag once more, before it queues anything. If it reads `true`,
+    ///    the frame is cancelled there and never reaches the queue. If `false`, it is queued, exactly once
     ///    (`offer` on the unbounded queue cannot fail; if it did, the frame is cancelled there and
     ///    was not queued). So no frame is both refused and queued.
     /// 2. The first `complete` (the `swap` that reads `false`) sets the flag and *then* appends one
@@ -2016,7 +2149,7 @@ impl LatticeSource for Completions {
     ///
     /// The flag's orderings matter only for promptness. `Acquire` on the load and `AcqRel` on the swap
     /// make a `complete` that happened before an `add` (by any synchronisation) visible to it, so the
-    /// sequential misuse is refused on the spot and fails visibly in debug builds. A load that misses
+    /// sequential misuse is refused on the spot. A load that misses
     /// the flag costs nothing in correctness: the frame is queued and handled by position, never
     /// stranded in a state with no owner.
     ///
@@ -2154,7 +2287,9 @@ mod tests {
     fn a_continuation_is_emitted_only_once_its_token_completed() {
         let (completions, _rig) = setup();
         let token = Token::default();
-        completions.after(Box::new(token.clone()), tagged(1));
+        completions
+            .after(Box::new(token.clone()), tagged(1))
+            .unwrap();
         assert_eq!(completions.pending(), 1);
         assert!(poll(&completions).is_empty(), "nothing is done at once");
         token.done.store(true, Ordering::Release);
@@ -2182,7 +2317,7 @@ mod tests {
         let (completions, _rig) = setup();
         let flag = Arc::new(Flag::default());
         for round in 1..=3u64 {
-            completions.after_wake(flag.clone(), tagged(round));
+            completions.after_wake(flag.clone(), tagged(round)).unwrap();
             assert_eq!(completions.pending(), 1);
             assert!(poll(&completions).is_empty(), "round {round}: not yet");
             assert_eq!(flag.queries.load(Ordering::Relaxed), 1, "queried once");
@@ -2206,7 +2341,9 @@ mod tests {
         let (completions, _rig) = setup();
         let tokens: Vec<Token> = (0..5).map(|_| Token::default()).collect();
         for (i, token) in tokens.iter().enumerate() {
-            completions.after(Box::new(token.clone()), tagged(i as u64));
+            completions
+                .after(Box::new(token.clone()), tagged(i as u64))
+                .unwrap();
         }
         for _ in 0..3 {
             poll(&completions);
@@ -2222,10 +2359,16 @@ mod tests {
     fn completed_operations_are_emitted_in_registration_order() {
         let (completions, lane) = setup();
         let late = Token::default();
-        completions.after_marker(Marker::new(lane.id, LaneId(0), 2), tagged(10));
-        completions.after(Box::new(late.clone()), tagged(11));
-        completions.after_marker(Marker::new(lane.id, LaneId(0), 1), tagged(12));
-        completions.at(Instant::now(), tagged(13));
+        completions
+            .after_marker(Marker::new(lane.id, LaneId(0), 2), tagged(10))
+            .unwrap();
+        completions
+            .after(Box::new(late.clone()), tagged(11))
+            .unwrap();
+        completions
+            .after_marker(Marker::new(lane.id, LaneId(0), 1), tagged(12))
+            .unwrap();
+        completions.at(Instant::now(), tagged(13)).unwrap();
         assert_eq!(poll(&completions), [13]);
         lane.completed.store(2, Ordering::Release);
         late.done.store(true, Ordering::Release);
@@ -2332,8 +2475,12 @@ mod tests {
         let pool = Arc::new(LanePool::new(vec![lane.clone() as Arc<dyn DeviceQueue>]));
         let completions = Completions::new(&pool);
         let ran = Arc::new(Mutex::new(Vec::new()));
-        completions.after_marker(Marker::new(lane.id, LaneId(0), 1), linked(7, 1, &ran));
-        completions.after_marker(Marker::new(lane.id, LaneId(0), 2), linked(7, 2, &ran));
+        completions
+            .after_marker(Marker::new(lane.id, LaneId(0), 1), linked(7, 1, &ran))
+            .unwrap();
+        completions
+            .after_marker(Marker::new(lane.id, LaneId(0), 2), linked(7, 2, &ran))
+            .unwrap();
         // The first query found marker 1 not done; marker 2, behind it in its chain, waits for it.
         poll_ending(&completions);
         assert!(
@@ -2351,10 +2498,16 @@ mod tests {
         let (first, second, other) = (Token::default(), Token::default(), Token::default());
         second.done.store(true, Ordering::Release);
         other.done.store(true, Ordering::Release);
-        completions.after(Box::new(first.clone()), linked(7, 1, &ran));
-        completions.after(Box::new(second.clone()), linked(7, 2, &ran));
+        completions
+            .after(Box::new(first.clone()), linked(7, 1, &ran))
+            .unwrap();
+        completions
+            .after(Box::new(second.clone()), linked(7, 2, &ran))
+            .unwrap();
         // Another chain is not held back by it.
-        completions.after(Box::new(other.clone()), linked(8, 3, &ran));
+        completions
+            .after(Box::new(other.clone()), linked(8, 3, &ran))
+            .unwrap();
         poll_ending(&completions);
         assert_eq!(*ran.lock().unwrap(), [3]);
         assert_eq!(
@@ -2377,8 +2530,10 @@ mod tests {
         let (completions, _rig) = setup();
         let ran = Arc::new(Mutex::new(Vec::new()));
         let now = Instant::now();
-        completions.at(now + Duration::from_secs(3600), linked(7, 1, &ran));
-        completions.at(now, linked(7, 2, &ran));
+        completions
+            .at(now + Duration::from_secs(3600), linked(7, 1, &ran))
+            .unwrap();
+        completions.at(now, linked(7, 2, &ran)).unwrap();
         poll_ending(&completions);
         assert_eq!(
             *ran.lock().unwrap(),
@@ -2396,8 +2551,12 @@ mod tests {
         let ran = Arc::new(Mutex::new(Vec::new()));
         let cell = Arc::new(RetireCell::new());
         // The head waits for a bell; the entry behind it could only be polled blind, and is not looked at.
-        completions.after_retired(cell.clone(), linked(7, 1, &ran));
-        completions.after(Box::new(Token::default()), linked(7, 2, &ran));
+        completions
+            .after_retired(cell.clone(), linked(7, 1, &ran))
+            .unwrap();
+        completions
+            .after(Box::new(Token::default()), linked(7, 2, &ran))
+            .unwrap();
         completions.request(8);
         assert_eq!(hands.run(), 1, "one look, from the registration");
         for visit in 0..20_000 {
@@ -2420,8 +2579,12 @@ mod tests {
         }
         let (completions, _rig) = setup();
         let ran = Arc::new(Mutex::new(Vec::new()));
-        completions.after(Box::new(Token::default()), linked(7, 1, &ran));
-        completions.register(Box::new(Yields(ran.clone(), false)));
+        completions
+            .after(Box::new(Token::default()), linked(7, 1, &ran))
+            .unwrap();
+        completions
+            .register(Box::new(Yields(ran.clone(), false)))
+            .unwrap();
         poll_ending(&completions);
         assert!(ran.lock().unwrap().is_empty());
         poll_ending(&completions);
@@ -2444,8 +2607,12 @@ mod tests {
         let ran = Arc::new(Mutex::new(Vec::new()));
         let done = Token::default();
         done.done.store(true, Ordering::Release);
-        completions.after(Box::new(Panics), linked(7, 1, &ran));
-        completions.after(Box::new(done), linked(7, 2, &ran));
+        completions
+            .after(Box::new(Panics), linked(7, 1, &ran))
+            .unwrap();
+        completions
+            .after(Box::new(done), linked(7, 2, &ran))
+            .unwrap();
         poll_ending(&completions);
         assert_eq!(
             *ran.lock().unwrap(),
@@ -2461,7 +2628,9 @@ mod tests {
         let ran = Arc::new(Mutex::new(Vec::new()));
         let tokens: Vec<Token> = (0..4).map(|_| Token::default()).collect();
         for (tag, token) in tokens.iter().enumerate() {
-            completions.after(Box::new(token.clone()), linked(7, tag as u64, &ran));
+            completions
+                .after(Box::new(token.clone()), linked(7, tag as u64, &ran))
+                .unwrap();
         }
         tokens[0].done.store(true, Ordering::Release);
         tokens[1].done.store(true, Ordering::Release);
@@ -2486,11 +2655,15 @@ mod tests {
         let done = Token::default();
         done.done.store(true, Ordering::Release);
         // A marker no lane will reach, and an operation behind it that is done.
-        completions.after_marker(
-            Marker::new(rig.id, LaneId(0), 99),
-            linked_killable(7, 1, &ran, &kill),
-        );
-        completions.after(Box::new(done), linked(7, 2, &ran));
+        completions
+            .after_marker(
+                Marker::new(rig.id, LaneId(0), 99),
+                linked_killable(7, 1, &ran, &kill),
+            )
+            .unwrap();
+        completions
+            .after(Box::new(done), linked(7, 2, &ran))
+            .unwrap();
         poll_ending(&completions);
         assert!(
             ran.lock().unwrap().is_empty(),
@@ -2518,22 +2691,30 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
         );
         // None is in a chain: one never ready, one an hour out, one on a marker never reached, one never killed.
-        completions.after(
-            Box::new(Token::default()),
-            linked_unordered(1, &ran, &kill_ready),
-        );
-        completions.at(
-            Instant::now() + Duration::from_secs(3600),
-            linked_unordered(2, &ran, &kill_timer),
-        );
-        completions.after_marker(
-            Marker::new(rig.id, LaneId(0), 99),
-            linked_unordered(3, &ran, &kill_marker),
-        );
-        completions.after(
-            Box::new(Token::default()),
-            linked_unordered(4, &ran, &kill_kept),
-        );
+        completions
+            .after(
+                Box::new(Token::default()),
+                linked_unordered(1, &ran, &kill_ready),
+            )
+            .unwrap();
+        completions
+            .at(
+                Instant::now() + Duration::from_secs(3600),
+                linked_unordered(2, &ran, &kill_timer),
+            )
+            .unwrap();
+        completions
+            .after_marker(
+                Marker::new(rig.id, LaneId(0), 99),
+                linked_unordered(3, &ran, &kill_marker),
+            )
+            .unwrap();
+        completions
+            .after(
+                Box::new(Token::default()),
+                linked_unordered(4, &ran, &kill_kept),
+            )
+            .unwrap();
         poll_ending(&completions);
         assert!(ran.lock().unwrap().is_empty());
         assert_eq!(completions.pending(), 4);
@@ -2557,8 +2738,12 @@ mod tests {
     #[test]
     fn a_timer_fires_at_or_after_its_deadline_and_its_lateness_is_measured() {
         let (completions, _rig) = setup();
-        completions.at(Instant::now() + Duration::from_secs(3600), tagged(1));
-        completions.at(Instant::now() - Duration::from_millis(5), tagged(2));
+        completions
+            .at(Instant::now() + Duration::from_secs(3600), tagged(1))
+            .unwrap();
+        completions
+            .at(Instant::now() - Duration::from_millis(5), tagged(2))
+            .unwrap();
         assert_eq!(poll(&completions), [2]);
         assert_eq!(completions.pending(), 1);
         let (p50, _, max) = completions.lateness_us();
@@ -2686,7 +2871,7 @@ mod tests {
             }
         }
         let (completions, _rig) = setup();
-        completions.register(Box::new(CountDown(3)));
+        completions.register(Box::new(CountDown(3))).unwrap();
         assert!(poll(&completions).is_empty());
         assert!(poll(&completions).is_empty());
         assert_eq!(poll(&completions), [7]);
@@ -2697,7 +2882,7 @@ mod tests {
     fn a_poll_emits_no_more_than_its_demand() {
         let (completions, _rig) = setup();
         for i in 0..5 {
-            completions.at(Instant::now(), tagged(i));
+            completions.at(Instant::now(), tagged(i)).unwrap();
         }
         completions.reap();
         let mut out = Vec::new();
@@ -2716,8 +2901,10 @@ mod tests {
         let (completions, _rig) = setup();
         let token = Token::default();
         token.done.store(true, Ordering::Release);
-        completions.after(Box::new(token.clone()), tagged(1));
-        completions.at(Instant::now(), tagged(2));
+        completions
+            .after(Box::new(token.clone()), tagged(1))
+            .unwrap();
+        completions.at(Instant::now(), tagged(2)).unwrap();
         completions.reap();
         let mut out = Vec::new();
         let pulled = completions.pull(
@@ -2747,68 +2934,13 @@ mod tests {
     fn a_dead_continuation_is_still_emitted_so_its_holdings_end() {
         let (completions, _rig) = setup();
         let kill = Arc::new(AtomicBool::new(true));
-        completions.at(
-            Instant::now(),
-            FrameBox::new(FrameHeader::with_kill_switch(5, Some(kill)), Tagged),
-        );
+        completions
+            .at(
+                Instant::now(),
+                FrameBox::new(FrameHeader::with_kill_switch(5, Some(kill)), Tagged),
+            )
+            .unwrap();
         assert_eq!(poll(&completions), [5]);
-    }
-
-    /// A frame that records that it ended (was dropped).
-    struct Finished {
-        executed: Arc<AtomicBool>,
-        finished: Arc<AtomicBool>,
-    }
-
-    impl Frame for Finished {
-        fn execute(
-            &mut self,
-            _header: &mut FrameHeader,
-        ) -> Result<(), euhedral_core::frames::FrameError> {
-            self.executed.store(true, Ordering::Release);
-            Ok(())
-        }
-    }
-
-    impl Drop for Finished {
-        fn drop(&mut self) {
-            self.finished.store(true, Ordering::Release);
-        }
-    }
-
-    #[test]
-    fn a_registration_after_complete_fails_visibly_and_still_finishes_its_frame() {
-        let (completions, _rig) = setup();
-        completions.complete();
-        let (executed, finished) = (
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(false)),
-        );
-        let frame = FrameBox::new(
-            FrameHeader::new(1),
-            Finished {
-                executed: executed.clone(),
-                finished: finished.clone(),
-            },
-        );
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            completions.at(Instant::now(), frame);
-        }));
-        assert!(
-            finished.load(Ordering::Acquire),
-            "its do_finally ran, so what it holds ends"
-        );
-        assert!(
-            !executed.load(Ordering::Acquire),
-            "it was cancelled, not run"
-        );
-        assert_eq!(
-            result.is_err(),
-            cfg!(debug_assertions),
-            "debug builds panic"
-        );
-        assert_eq!(completions.pending(), 0);
-        assert!(poll(&completions).is_empty());
     }
 
     /// A receiver that runs what it is pushed, recording the ids.
@@ -2841,7 +2973,7 @@ mod tests {
         let recorder = Arc::new(Recorder::default());
         completions.clone().add_downstream(recorder.clone());
         for i in 0..3 {
-            completions.at(Instant::now(), tagged(i));
+            completions.at(Instant::now(), tagged(i)).unwrap();
         }
         // Nothing is found yet (a request polls nothing), so each continuation waits: the poll frame is what the
         // request pushes, and it is not part of the demand.
@@ -2858,7 +2990,7 @@ mod tests {
         );
         completions.request(5);
         assert_eq!(*recorder.ids.lock().unwrap(), [key_id, 0, 1, 2]);
-        completions.at(Instant::now(), tagged(3));
+        completions.at(Instant::now(), tagged(3)).unwrap();
         completions.request(0);
         assert_eq!(
             recorder.ids.lock().unwrap().len(),
@@ -2877,10 +3009,18 @@ mod tests {
     fn due_timers_without_lanes_are_emitted_in_registration_order_and_none_before_its_deadline() {
         let completions = bare();
         let now = Instant::now();
-        completions.at(now + Duration::from_secs(3600), tagged(4));
-        completions.at(now - Duration::from_millis(10), tagged(1));
-        completions.at(now - Duration::from_millis(30), tagged(2));
-        completions.at(now - Duration::from_millis(20), tagged(3));
+        completions
+            .at(now + Duration::from_secs(3600), tagged(4))
+            .unwrap();
+        completions
+            .at(now - Duration::from_millis(10), tagged(1))
+            .unwrap();
+        completions
+            .at(now - Duration::from_millis(30), tagged(2))
+            .unwrap();
+        completions
+            .at(now - Duration::from_millis(20), tagged(3))
+            .unwrap();
         assert_eq!(completions.pending(), 4);
         assert_eq!(poll(&completions), [1, 2, 3], "not sorted by deadline");
         assert_eq!(completions.pending(), 1);
@@ -2899,7 +3039,7 @@ mod tests {
             }
         }
         let completions = bare();
-        completions.register(Box::new(CountDown(2)));
+        completions.register(Box::new(CountDown(2))).unwrap();
         assert!(poll(&completions).is_empty());
         assert_eq!(poll(&completions), [7]);
         assert_eq!(completions.pending(), 0);
@@ -2909,50 +3049,234 @@ mod tests {
     fn a_ready_token_registered_without_lanes_completes() {
         let completions = bare();
         let token = Token::default();
-        completions.after(Box::new(token.clone()), tagged(5));
+        completions
+            .after(Box::new(token.clone()), tagged(5))
+            .unwrap();
         assert!(poll(&completions).is_empty());
         token.done.store(true, Ordering::Release);
         assert_eq!(poll(&completions), [5]);
     }
 
-    #[test]
-    fn a_marker_without_lanes_is_refused_and_its_frame_is_leaked_and_counted() {
-        let completions = bare();
-        let (executed, finished) = (
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(false)),
-        );
-        let frame = FrameBox::new(
-            FrameHeader::new(1),
-            Finished {
-                executed: executed.clone(),
-                finished: finished.clone(),
-            },
-        );
-        let marker = Marker::new(QueueId::next(), LaneId(0), 1);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            completions.after_marker(marker, frame);
-        }));
+    /// What a refused registration must leave alone: the frame is neither run, finished nor dropped.
+    #[derive(Default)]
+    struct Probe {
+        executed: AtomicUsize,
+        finalized: AtomicUsize,
+        dropped: AtomicUsize,
+        polled: AtomicUsize,
+    }
+
+    impl Probe {
+        /// A frame whose lifecycle calls and drop are counted here, and its address.
+        fn frame(self: &Arc<Self>) -> (FrameBox, *const FrameHeader) {
+            let frame = FrameBox::new(
+                FrameHeader::new(7),
+                Probed {
+                    probe: self.clone(),
+                },
+            );
+            let address = frame.header() as *const FrameHeader;
+            (frame, address)
+        }
+
+        fn untouched(&self) -> bool {
+            [&self.executed, &self.finalized, &self.dropped, &self.polled]
+                .iter()
+                .all(|count| count.load(Ordering::Acquire) == 0)
+        }
+    }
+
+    struct Probed {
+        probe: Arc<Probe>,
+    }
+
+    impl Frame for Probed {
+        fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
+            self.probe.executed.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+
+        fn do_finally(frame: TypedFrame<Self>) {
+            frame.probe.finalized.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    impl Drop for Probed {
+        fn drop(&mut self) {
+            self.probe.dropped.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// A `Ready` or `Pending` that counts its polls and its drop in the probe.
+    struct Waiter {
+        probe: Arc<Probe>,
+    }
+
+    impl Ready for Waiter {
+        fn is_ready(&mut self) -> bool {
+            self.probe.polled.fetch_add(1, Ordering::AcqRel);
+            false
+        }
+    }
+
+    impl Pending for Waiter {
+        fn poll(&mut self) -> Option<FrameBox> {
+            self.probe.polled.fetch_add(1, Ordering::AcqRel);
+            None
+        }
+    }
+
+    impl Drop for Waiter {
+        fn drop(&mut self) {
+            self.probe.dropped.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// The refused frame is the one passed (same address), and nothing ran, finished or dropped.
+    fn assert_frame_returned(probe: &Probe, frame: &FrameBox, address: *const FrameHeader) {
         assert!(
-            !finished.load(Ordering::Acquire),
-            "its do_finally did not run: the lane may still use what it holds"
+            std::ptr::eq(frame.header(), address),
+            "the refusal returns the caller's frame"
         );
-        assert!(!executed.load(Ordering::Acquire), "it was not run");
+        assert_eq!(probe.executed.load(Ordering::Acquire), 0, "it was not run");
         assert_eq!(
-            result.is_err(),
-            cfg!(debug_assertions),
-            "debug builds panic"
+            probe.finalized.load(Ordering::Acquire),
+            0,
+            "no lifecycle method ran"
         );
+        assert_eq!(
+            probe.dropped.load(Ordering::Acquire),
+            0,
+            "it was not dropped"
+        );
+    }
+
+    /// A completed source with the registration counters at zero.
+    fn completed() -> (Arc<Completions>, Rig) {
+        let (completions, rig) = setup();
+        completions.complete();
+        (completions, rig)
+    }
+
+    fn assert_nothing_registered(completions: &Completions) {
         assert_eq!(completions.pending(), 0);
-        assert_eq!(completions.leaked_unreached().load(Ordering::Acquire), 1);
-        assert!(poll(&completions).is_empty());
+        assert_eq!(completions.leaked_unreached().load(Ordering::Acquire), 0);
+        assert!(poll(completions).is_empty());
+    }
+
+    #[test]
+    fn after_on_a_complete_source_refuses_the_ready_and_the_frame_untouched() {
+        let (completions, _rig) = completed();
+        let probe = Arc::new(Probe::default());
+        let (frame, address) = probe.frame();
+        let refused = completions
+            .after(
+                Box::new(Waiter {
+                    probe: probe.clone(),
+                }),
+                frame,
+            )
+            .unwrap_err();
+        assert_eq!(refused.reason(), CompletionRefusal::Complete);
+        let (ready, frame) = refused.into_inner();
+        assert_frame_returned(&probe, &frame, address);
+        assert_eq!(
+            probe.polled.load(Ordering::Acquire),
+            0,
+            "the Ready was not polled"
+        );
+        assert_eq!(
+            probe.dropped.load(Ordering::Acquire),
+            0,
+            "the Ready came back whole"
+        );
+        drop(ready);
+        assert_nothing_registered(&completions);
+    }
+
+    #[test]
+    fn after_marker_on_a_complete_source_refuses_the_marker_and_the_frame_untouched() {
+        let (completions, rig) = completed();
+        let probe = Arc::new(Probe::default());
+        let (frame, address) = probe.frame();
+        let marker = Marker::new(rig.id, LaneId(0), 9);
+        let refused = completions.after_marker(marker, frame).unwrap_err();
+        assert_eq!(refused.reason(), CompletionRefusal::Complete);
+        let (returned, frame) = refused.into_inner();
+        assert_eq!(returned, marker);
+        assert_frame_returned(&probe, &frame, address);
+        assert_nothing_registered(&completions);
+    }
+
+    #[test]
+    fn after_marker_without_lanes_refuses_the_marker_and_the_frame_untouched() {
+        let completions = bare();
+        let probe = Arc::new(Probe::default());
+        let (frame, address) = probe.frame();
+        let marker = Marker::new(QueueId::next(), LaneId(0), 1);
+        let refused = completions.after_marker(marker, frame).unwrap_err();
+        assert_eq!(refused.reason(), CompletionRefusal::NoLanes);
+        let (returned, frame) = refused.into_inner();
+        assert_eq!(returned, marker);
+        assert_frame_returned(&probe, &frame, address);
+        assert_nothing_registered(&completions);
+    }
+
+    #[test]
+    fn after_retired_on_a_complete_source_refuses_the_cell_and_the_frame_untouched() {
+        let (completions, _rig) = completed();
+        let probe = Arc::new(Probe::default());
+        let (frame, address) = probe.frame();
+        let cell = Arc::new(RetireCell::new());
+        let refused = completions.after_retired(cell.clone(), frame).unwrap_err();
+        assert_eq!(refused.reason(), CompletionRefusal::Complete);
+        let (returned, frame) = refused.into_inner();
+        assert!(Arc::ptr_eq(&returned, &cell));
+        assert_eq!(
+            Arc::strong_count(&cell),
+            2,
+            "the cell holds no claim of the source"
+        );
+        assert_frame_returned(&probe, &frame, address);
+        assert_nothing_registered(&completions);
+    }
+
+    #[test]
+    fn at_on_a_complete_source_refuses_the_frame_untouched() {
+        let (completions, _rig) = completed();
+        let probe = Arc::new(Probe::default());
+        let (frame, address) = probe.frame();
+        let refused = completions.at(Instant::now(), frame).unwrap_err();
+        assert_eq!(refused.reason(), CompletionRefusal::Complete);
+        let frame = refused.into_inner();
+        assert_frame_returned(&probe, &frame, address);
+        assert_nothing_registered(&completions);
+    }
+
+    #[test]
+    fn register_on_a_complete_source_refuses_the_pending_untouched() {
+        let (completions, _rig) = completed();
+        let probe = Arc::new(Probe::default());
+        let refused = completions
+            .register(Box::new(Waiter {
+                probe: probe.clone(),
+            }))
+            .unwrap_err();
+        assert_eq!(refused.reason(), CompletionRefusal::Complete);
+        assert!(
+            probe.untouched(),
+            "the Pending was neither polled nor dropped"
+        );
+        drop(refused.into_inner());
+        assert_eq!(probe.dropped.load(Ordering::Acquire), 1);
+        assert_nothing_registered(&completions);
     }
 
     #[test]
     fn a_retirement_cell_registered_without_lanes_completes_when_it_arrives() {
         let completions = bare();
         let cell = Arc::new(RetireCell::new());
-        completions.after_retired(cell.clone(), tagged(6));
+        completions.after_retired(cell.clone(), tagged(6)).unwrap();
         assert!(poll(&completions).is_empty());
         cell.arrive(0);
         assert_eq!(poll(&completions), [6]);
@@ -2964,8 +3288,12 @@ mod tests {
         let completions = bare();
         assert_eq!(completions.pending(), 0);
         assert_eq!(completions.reap(), 0);
-        completions.at(Instant::now() + Duration::from_secs(3600), tagged(1));
-        completions.at(Instant::now() - Duration::from_millis(1), tagged(2));
+        completions
+            .at(Instant::now() + Duration::from_secs(3600), tagged(1))
+            .unwrap();
+        completions
+            .at(Instant::now() - Duration::from_millis(1), tagged(2))
+            .unwrap();
         assert_eq!(completions.pending(), 2);
         assert_eq!(completions.reap(), 1, "reap counts what it found completed");
         assert_eq!(completions.pending(), 2, "found is not yet handed out");
@@ -3030,7 +3358,9 @@ mod tests {
     fn the_owner_dropping_the_pool_destroys_the_lanes_there_while_a_source_is_alive() {
         let (completions, pool, id, drops, dropped_on) = probed();
         // Something pending on the lane: the source is in use when the owner lets go.
-        completions.after_marker(Marker::new(id, LaneId(0), 3), tagged(1));
+        completions
+            .after_marker(Marker::new(id, LaneId(0), 3), tagged(1))
+            .unwrap();
         assert_eq!(drops.load(Ordering::Acquire), 0);
         drop(pool);
         assert_eq!(
@@ -3050,7 +3380,9 @@ mod tests {
     #[test]
     fn the_lanes_are_destroyed_on_the_owners_thread_not_the_one_that_drops_the_source() {
         let (completions, pool, id, drops, dropped_on) = probed();
-        completions.after_marker(Marker::new(id, LaneId(0), 3), tagged(1));
+        completions
+            .after_marker(Marker::new(id, LaneId(0), 3), tagged(1))
+            .unwrap();
         let owner = thread::current().id();
         // The owner drops the pool here; the source's last reference is dropped on another thread, as a worker's
         // release is. The scope joins it, so the order is fixed.
@@ -3084,11 +3416,13 @@ mod tests {
         }
         let (completions, pool, _, drops, _) = probed();
         let seen = Arc::new(AtomicUsize::new(0));
-        completions.register(Box::new(DropsPool {
-            pool: Some(pool),
-            drops: drops.clone(),
-            seen: seen.clone(),
-        }));
+        completions
+            .register(Box::new(DropsPool {
+                pool: Some(pool),
+                drops: drops.clone(),
+                seen: seen.clone(),
+            }))
+            .unwrap();
         completions.reap();
         assert_eq!(
             seen.load(Ordering::Acquire),
@@ -3128,10 +3462,14 @@ mod tests {
         let (reached, reached_ends) = counted(2);
         let token = Token::default();
         let (waits, waits_ends) = counted(3);
-        completions.after_marker(Marker::new(id, LaneId(0), 9), unreached);
+        completions
+            .after_marker(Marker::new(id, LaneId(0), 9), unreached)
+            .unwrap();
         // Not reached by a lane that is gone is not known reached, whatever the lane said before.
-        completions.after_marker(Marker::new(id, LaneId(0), 0), reached);
-        completions.after(Box::new(token.clone()), waits);
+        completions
+            .after_marker(Marker::new(id, LaneId(0), 0), reached)
+            .unwrap();
+        completions.after(Box::new(token.clone()), waits).unwrap();
         assert_eq!(completions.pending(), 3);
         drop(pool);
         assert_eq!(drops.load(Ordering::Acquire), 1);
@@ -3144,7 +3482,9 @@ mod tests {
         assert_eq!(completions.pending(), 1, "only the token still waits");
         // A marker registered after the pool went ends the same way, at the next poll.
         let (late, late_ends) = counted(4);
-        completions.after_marker(Marker::new(id, LaneId(0), 0), late);
+        completions
+            .after_marker(Marker::new(id, LaneId(0), 0), late)
+            .unwrap();
         assert!(poll(&completions).is_empty());
         assert_eq!(leaks.load(Ordering::Acquire), 3);
         // The token is not a marker: it completes as ever.
@@ -3175,7 +3515,9 @@ mod tests {
         let (completions, pool, id, _, _) = probed();
         let leaks = completions.leaked_unreached();
         let (frame, ends) = counted(1);
-        completions.after_marker(Marker::new(id, LaneId(0), 0), frame);
+        completions
+            .after_marker(Marker::new(id, LaneId(0), 0), frame)
+            .unwrap();
         drop(pool);
         drop(completions);
         assert_eq!(ends.load(Ordering::Acquire), 0);
@@ -3194,8 +3536,10 @@ mod tests {
         let (completions, pool, _, _, _) = probed();
         drop(pool);
         let leaks = completions.leaked_unreached();
-        completions.at(Instant::now() - Duration::from_millis(1), tagged(1));
-        completions.register(Box::new(CountDown(2)));
+        completions
+            .at(Instant::now() - Duration::from_millis(1), tagged(1))
+            .unwrap();
+        completions.register(Box::new(CountDown(2))).unwrap();
         assert_eq!(poll(&completions), [1]);
         assert_eq!(poll(&completions), [7]);
         assert_eq!(completions.pending(), 0);
@@ -3268,7 +3612,7 @@ mod tests {
     fn a_registration_ahead_of_the_marker_is_emitted_and_one_behind_it_is_cancelled() {
         let (completions, _rig) = setup();
         let (ahead, ahead_ends) = counted(1);
-        completions.at(Instant::now(), ahead);
+        completions.at(Instant::now(), ahead).unwrap();
         completions.complete();
         let (behind, behind_ends) = counted(2);
         queue_behind_the_marker(&completions, behind);
@@ -3360,12 +3704,9 @@ mod tests {
                     std::thread::spawn(move || {
                         go.wait();
                         for frame in frames {
-                            // Debug builds panic on a registration that sees the flag: that is
-                            // the visible failure, and the frame is cancelled all the same.
-                            let completions = &completions;
-                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                completions.at(Instant::now(), frame)
-                            }));
+                            // A registration that sees the flag is refused, and its frame comes back
+                            // here and is dropped.
+                            let _ = completions.at(Instant::now(), frame);
                         }
                     })
                 };
@@ -3421,7 +3762,7 @@ mod tests {
                     let completions = completions.clone();
                     std::thread::spawn(move || {
                         for i in 0..EACH {
-                            completions.at(Instant::now(), tagged(t << 32 | i));
+                            completions.at(Instant::now(), tagged(t << 32 | i)).unwrap();
                         }
                     })
                 })
@@ -3506,11 +3847,9 @@ mod tests {
                     handles.push(std::thread::spawn(move || {
                         go.wait();
                         for frame in frames {
-                            // A registration that sees the flag fails visibly in debug builds.
-                            let completions = &completions;
-                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                completions.after_marker(marker, frame)
-                            }));
+                            // A registration that sees the flag is refused: its frame comes back and is
+                            // dropped here.
+                            let _ = completions.after_marker(marker, frame);
                         }
                     }));
                 }
@@ -3553,8 +3892,8 @@ mod tests {
         let (completions, _rig) = setup();
         let recorder = Arc::new(Recorder::default());
         completions.clone().add_downstream(recorder.clone());
-        completions.at(Instant::now(), tagged(1));
-        completions.at(Instant::now(), tagged(2));
+        completions.at(Instant::now(), tagged(1)).unwrap();
+        completions.at(Instant::now(), tagged(2)).unwrap();
         completions.reap();
         let inside = std::sync::Barrier::new(2);
         let release = std::sync::Barrier::new(2);
@@ -3620,10 +3959,12 @@ mod tests {
             Arc::new(std::sync::Barrier::new(2)),
             Arc::new(std::sync::Barrier::new(2)),
         );
-        completions.register(Box::new(HeldPoll {
-            inside: inside.clone(),
-            release: release.clone(),
-        }));
+        completions
+            .register(Box::new(HeldPoll {
+                inside: inside.clone(),
+                release: release.clone(),
+            }))
+            .unwrap();
         let (behind, ends) = counted(9);
         std::thread::scope(|scope| {
             let poller = scope.spawn(|| completions.reap());
@@ -3662,10 +4003,9 @@ mod tests {
             let marker = Marker::new(lane.id, LaneId(0), 5);
             std::thread::scope(|scope| {
                 scope.spawn(|| {
-                    // A registration that sees the flag fails visibly in debug builds.
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        completions.after_marker(marker, frame)
-                    }));
+                    // A registration that sees the flag is refused: its frame comes back and is
+                    // dropped here.
+                    let _ = completions.after_marker(marker, frame);
                 });
                 scope.spawn(|| completions.complete());
             });
@@ -3693,7 +4033,7 @@ mod tests {
         let (completions, _rig) = setup();
         let token = Token::default();
         let (frame, ends) = counted(1);
-        completions.after(Box::new(token), frame);
+        completions.after(Box::new(token), frame).unwrap();
         assert!(poll(&completions).is_empty(), "absorbed, in flight");
         assert_eq!(ends.load(Ordering::Acquire), 0);
         drop(completions);
@@ -3777,7 +4117,9 @@ mod tests {
             FrameHeader::with_kill_switch(1, Some(switch.clone())),
             Lifecycle { ends: ends.clone() },
         );
-        completions.after(Box::new(Token::default()), frame);
+        completions
+            .after(Box::new(Token::default()), frame)
+            .unwrap();
         assert!(poll(&completions).is_empty(), "absorbed, in flight");
         switch.store(killed, Ordering::Release);
         drop(completions);
@@ -3814,8 +4156,8 @@ mod tests {
         let (completions, _rig) = setup();
         let recorder = Arc::new(Recorder::default());
         completions.clone().add_downstream(recorder.clone());
-        completions.at(Instant::now(), tagged(1));
-        completions.at(Instant::now(), tagged(2));
+        completions.at(Instant::now(), tagged(1)).unwrap();
+        completions.at(Instant::now(), tagged(2)).unwrap();
         completions.reap();
         let inside = std::sync::Barrier::new(2);
         let release = std::sync::Barrier::new(2);
@@ -3853,7 +4195,7 @@ mod tests {
     #[test]
     fn a_panicking_consumer_leaves_pending_exact() {
         let (completions, _rig) = setup();
-        completions.at(Instant::now(), tagged(1));
+        completions.at(Instant::now(), tagged(1)).unwrap();
         assert_eq!(completions.pending(), 1);
         completions.reap();
         let pulled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3904,8 +4246,8 @@ mod tests {
             ids: Mutex::default(),
         });
         completions.clone().add_downstream(receiver.clone());
-        completions.at(Instant::now(), tagged(1));
-        completions.at(Instant::now(), tagged(2));
+        completions.at(Instant::now(), tagged(1)).unwrap();
+        completions.at(Instant::now(), tagged(2)).unwrap();
         completions.reap();
         std::thread::scope(|scope| {
             let requester = scope.spawn(|| {
@@ -3935,8 +4277,12 @@ mod tests {
         let leaks = completions.leaked_unreached();
         let (unreached, unreached_ends) = counted(1);
         let (reached, reached_ends) = counted(2);
-        completions.after_marker(Marker::new(lane.id, LaneId(0), 9), unreached);
-        completions.after_marker(Marker::new(lane.id, LaneId(0), 1), reached);
+        completions
+            .after_marker(Marker::new(lane.id, LaneId(0), 9), unreached)
+            .unwrap();
+        completions
+            .after_marker(Marker::new(lane.id, LaneId(0), 1), reached)
+            .unwrap();
         lane.completed.store(1, Ordering::Release);
         drop(completions);
         assert_eq!(
@@ -3984,14 +4330,13 @@ mod tests {
         );
         assert_eq!(leaks.load(Ordering::Acquire), 1);
         assert_eq!(completions.pending(), 0);
-        // A registration refused on the spot is handled the same way (debug builds also panic).
+        // A registration refused on the spot comes back to the caller, and nothing is leaked for it.
         let (frame, refused) = counted(3);
         let marker = Marker::new(lane.id, LaneId(0), 9);
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            completions.after_marker(marker, frame)
-        }));
+        let returned = completions.after_marker(marker, frame).unwrap_err();
         assert_eq!(refused.load(Ordering::Acquire), 0);
-        assert_eq!(leaks.load(Ordering::Acquire), 2);
+        assert_eq!(leaks.load(Ordering::Acquire), 1);
+        drop(returned);
     }
 
     thread_local! {
@@ -4068,9 +4413,13 @@ mod tests {
         let hands = Arc::new(Hands::default());
         completions.clone().add_downstream(hands.clone());
         let token = Token::default();
-        completions.after(Box::new(token.clone()), tagged(1));
+        completions
+            .after(Box::new(token.clone()), tagged(1))
+            .unwrap();
         let polls = Arc::new(AtomicUsize::new(0));
-        completions.register(Box::new(PollsInAFrame(polls.clone())));
+        completions
+            .register(Box::new(PollsInAFrame(polls.clone())))
+            .unwrap();
 
         // Neither call looks at an operation, and nothing is ready to hand out. A pull hands out and pushes no poll
         // frame (it is long); a request pushes it.
@@ -4122,8 +4471,10 @@ mod tests {
         let (completions, _rig) = setup();
         let token = Token::default();
         token.done.store(true, Ordering::Release);
-        completions.after(Box::new(token.clone()), tagged(1));
-        completions.at(Instant::now(), tagged(2));
+        completions
+            .after(Box::new(token.clone()), tagged(1))
+            .unwrap();
+        completions.at(Instant::now(), tagged(2)).unwrap();
         assert_eq!(completions.reap(), 2);
         assert_eq!(completions.pending(), 2, "found, not yet handed out");
         let mut out = Vec::new();
@@ -4161,7 +4512,9 @@ mod tests {
         let (completions, _rig) = setup();
         let discard = Arc::new(Discard::default());
         completions.clone().add_downstream(discard.clone());
-        completions.at(Instant::now() + Duration::from_secs(3600), tagged(1));
+        completions
+            .at(Instant::now() + Duration::from_secs(3600), tagged(1))
+            .unwrap();
         completions.request(1);
         assert_eq!(discard.pushed.load(Ordering::Relaxed), 1);
         // The frame was dropped without running: a new one is at home, and the next request pushes it.
@@ -4174,7 +4527,9 @@ mod tests {
         let (completions, _rig) = setup();
         let hands = Arc::new(Hands::default());
         completions.clone().add_downstream(hands.clone());
-        completions.at(Instant::now() + Duration::from_secs(3600), tagged(1));
+        completions
+            .at(Instant::now() + Duration::from_secs(3600), tagged(1))
+            .unwrap();
         completions.request(1);
         assert_eq!(hands.kept(), 1);
         drop(completions);
@@ -4187,7 +4542,9 @@ mod tests {
         let (completions, _rig) = setup();
         let hands = Arc::new(Hands::default());
         completions.clone().add_downstream(hands.clone());
-        completions.at(Instant::now() + Duration::from_secs(3600), tagged(1));
+        completions
+            .at(Instant::now() + Duration::from_secs(3600), tagged(1))
+            .unwrap();
         completions.request(1);
         assert_eq!(hands.kept(), 1);
         assert_eq!(
@@ -4203,7 +4560,9 @@ mod tests {
         // A new registration is something new to look at, and the poll is wanted. A pull neither pushes the frame nor
         // hands it to its consumer: it is long (it queries every operation, with the application's code), and a frame a
         // worker runs from its pull keeps the worker in the handle meanwhile. A request pushes it.
-        completions.at(Instant::now() + Duration::from_secs(3600), tagged(2));
+        completions
+            .at(Instant::now() + Duration::from_secs(3600), tagged(2))
+            .unwrap();
         assert_eq!(
             completions.pull(
                 &mut |_| panic!("a key is not handed out by a pull"),
@@ -4245,7 +4604,9 @@ mod tests {
         let hands = Arc::new(Hands::default());
         completions.clone().add_downstream(hands.clone());
         let polls = Arc::new(AtomicUsize::new(0));
-        completions.register(Box::new(NeverReady(polls.clone())));
+        completions
+            .register(Box::new(NeverReady(polls.clone())))
+            .unwrap();
         let started = Instant::now();
         let mut visits = 0_u32;
         let mut pushes = 0;
@@ -4273,7 +4634,7 @@ mod tests {
         );
         // A new registration is polled at the next visit, however far the window had grown, and finding something
         // ends the back-off.
-        completions.at(Instant::now(), tagged(9));
+        completions.at(Instant::now(), tagged(9)).unwrap();
         completions.request(8);
         assert_eq!(hands.run(), 1, "a registration asks for a poll at once");
         assert_eq!(polls.load(Ordering::Relaxed), polled + 1);
@@ -4289,7 +4650,7 @@ mod tests {
         let hands = Arc::new(Hands::default());
         completions.clone().add_downstream(hands.clone());
         let deadline = Instant::now() + Duration::from_millis(3);
-        completions.at(deadline, tagged(5));
+        completions.at(deadline, tagged(5)).unwrap();
         // The registration is something new: one poll, which finds nothing and learns the deadline.
         completions.request(8);
         assert_eq!(hands.run(), 1);
@@ -4329,13 +4690,15 @@ mod tests {
         let (completions, _rig) = setup();
         let hands = Arc::new(Hands::default());
         completions.clone().add_downstream(hands.clone());
-        completions.at(Instant::now() + Duration::from_secs(3600), tagged(1));
+        completions
+            .at(Instant::now() + Duration::from_secs(3600), tagged(1))
+            .unwrap();
         completions.request(8);
         hands.run();
         completions.request(8);
         assert_eq!(hands.kept(), 0, "an hour away: nothing to look at");
         let soon = Instant::now() + Duration::from_millis(1);
-        completions.at(soon, tagged(2));
+        completions.at(soon, tagged(2)).unwrap();
         completions.request(8);
         assert_eq!(hands.run(), 1, "the new timer is something new to look at");
         while Instant::now() < soon {}
@@ -4353,7 +4716,7 @@ mod tests {
         let hands = Arc::new(Hands::default());
         completions.clone().add_downstream(hands.clone());
         let cell = Arc::new(RetireCell::new());
-        completions.after_retired(cell.clone(), tagged(8));
+        completions.after_retired(cell.clone(), tagged(8)).unwrap();
         completions.request(8);
         assert_eq!(hands.run(), 1, "one look, from the registration");
         for visit in 0..20_000 {
@@ -4382,7 +4745,7 @@ mod tests {
         completions.clone().add_downstream(hands.clone());
         let cell = Arc::new(RetireCell::new());
         cell.arrive(0);
-        completions.after_retired(cell.clone(), tagged(4));
+        completions.after_retired(cell.clone(), tagged(4)).unwrap();
         // The callback rang nothing (nobody had claimed the cell), and the wait is not blind: the registration is the
         // event that makes the key look, and the look finds the cell filled.
         completions.request(8);
@@ -4398,9 +4761,9 @@ mod tests {
         let hands = Arc::new(Hands::default());
         second.clone().add_downstream(hands.clone());
         let cell = Arc::new(RetireCell::new());
-        first.after_retired(cell.clone(), tagged(1));
+        first.after_retired(cell.clone(), tagged(1)).unwrap();
         // The cell rings the first source's bell, not this one's: this one cannot wait for a ring.
-        second.after_retired(cell.clone(), tagged(2));
+        second.after_retired(cell.clone(), tagged(2)).unwrap();
         second.request(8);
         hands.run();
         cell.arrive(0);
@@ -4418,14 +4781,18 @@ mod tests {
         let hands = Arc::new(Hands::default());
         completions.clone().add_downstream(hands.clone());
         let polls = Arc::new(AtomicUsize::new(0));
-        completions.register(Box::new(NeverReady(polls.clone())));
+        completions
+            .register(Box::new(NeverReady(polls.clone())))
+            .unwrap();
         completions.request(8);
         hands.run();
         // The key starts a poll; a registration arrives while it runs; the poll ends empty.
         completions
             .pacing
             .polling(completions.events.load(Ordering::Acquire));
-        completions.register(Box::new(NeverReady(polls.clone())));
+        completions
+            .register(Box::new(NeverReady(polls.clone())))
+            .unwrap();
         completions
             .pacing
             .empty(completions.events.load(Ordering::Acquire));
@@ -4460,11 +4827,13 @@ mod tests {
         let (completions, _rig) = setup();
         let (before, before_ends) = counted(1);
         let (panicking, panicking_ends) = counted(2);
-        completions.at(Instant::now(), tagged(0));
-        completions.after(Box::new(PanicsOnQuery), panicking);
-        completions.register(Box::new(PanicsOnPoll));
-        completions.at(Instant::now(), tagged(3));
-        completions.at(Instant::now(), before);
+        completions.at(Instant::now(), tagged(0)).unwrap();
+        completions
+            .after(Box::new(PanicsOnQuery), panicking)
+            .unwrap();
+        completions.register(Box::new(PanicsOnPoll)).unwrap();
+        completions.at(Instant::now(), tagged(3)).unwrap();
+        completions.at(Instant::now(), before).unwrap();
         // The reap does not unwind, and goes on to the entries behind the one that panicked.
         assert_eq!(completions.reap(), 3);
         assert_eq!(poll(&completions), [0, 3, 1]);
@@ -4486,7 +4855,9 @@ mod tests {
         let hands = Arc::new(Hands::default());
         completions.clone().add_downstream(hands.clone());
         let polls = Arc::new(AtomicUsize::new(0));
-        completions.register(Box::new(NeverReady(polls.clone())));
+        completions
+            .register(Box::new(NeverReady(polls.clone())))
+            .unwrap();
         // The poll is wanted (a registration) and the frame is home, and every pull, with whatever demand, hands out and
         // pushes nothing: only a request sends the poll frame.
         for demand in [1, 8, u64::MAX] {
@@ -4531,7 +4902,7 @@ mod tests {
         let done = |tag: u64| {
             let token = Token::default();
             token.done.store(true, Ordering::Release);
-            completions.after(Box::new(token), tagged(tag));
+            completions.after(Box::new(token), tagged(tag)).unwrap();
         };
         for tag in [1, 2, 3] {
             done(tag);
@@ -4600,25 +4971,29 @@ mod tests {
         let (completions, rig) = setup();
         let seen = Arc::new(AtomicUsize::new(UNSEEN));
         rig.lane.completed.store(1, Ordering::Release);
-        completions.after_marker(
-            Marker::new(rig.lane.id, LaneId(0), 1),
-            FrameBox::new(
-                FrameHeader::new(1),
-                CountsPool {
-                    pool: Arc::downgrade(&rig._pool),
-                    seen: seen.clone(),
-                },
-            ),
-        );
+        completions
+            .after_marker(
+                Marker::new(rig.lane.id, LaneId(0), 1),
+                FrameBox::new(
+                    FrameHeader::new(1),
+                    CountsPool {
+                        pool: Arc::downgrade(&rig._pool),
+                        seen: seen.clone(),
+                    },
+                ),
+            )
+            .unwrap();
         let (reached_tx, reached_rx) = std::sync::mpsc::channel();
         let (go_tx, go_rx) = std::sync::mpsc::channel();
-        completions.after(
-            Box::new(Blocks {
-                reached: reached_tx,
-                go: go_rx,
-            }),
-            tagged(2),
-        );
+        completions
+            .after(
+                Box::new(Blocks {
+                    reached: reached_tx,
+                    go: go_rx,
+                }),
+                tagged(2),
+            )
+            .unwrap();
         thread::scope(|scope| {
             let scan = scope.spawn(|| completions.reap());
             reached_rx
@@ -4791,53 +5166,69 @@ mod tests {
         let now = Instant::now();
 
         // Absorbed waiting entries (stay in `poll.lists` after the reap below).
-        completions.at(
-            now + Duration::from_secs(3600),
-            drop_probe_frame(
-                1,
-                &executed,
-                &finalized,
-                FinalizerPanic::PayloadDrop(payload_drops.clone()),
-            ),
-        );
-        completions.after(
-            Box::new(PanicsOnReadyDrop {
-                ready: false,
-                drops: ready_drops.clone(),
-            }),
-            drop_probe_frame(2, &executed, &finalized, FinalizerPanic::None),
-        );
-        completions.at(
-            now + Duration::from_secs(3600),
-            drop_probe_frame(3, &executed, &finalized, FinalizerPanic::Message),
-        );
-        completions.at(
-            now + Duration::from_secs(3600),
-            drop_probe_frame(4, &executed, &finalized, FinalizerPanic::None),
-        );
+        completions
+            .at(
+                now + Duration::from_secs(3600),
+                drop_probe_frame(
+                    1,
+                    &executed,
+                    &finalized,
+                    FinalizerPanic::PayloadDrop(payload_drops.clone()),
+                ),
+            )
+            .unwrap();
+        completions
+            .after(
+                Box::new(PanicsOnReadyDrop {
+                    ready: false,
+                    drops: ready_drops.clone(),
+                }),
+                drop_probe_frame(2, &executed, &finalized, FinalizerPanic::None),
+            )
+            .unwrap();
+        completions
+            .at(
+                now + Duration::from_secs(3600),
+                drop_probe_frame(3, &executed, &finalized, FinalizerPanic::Message),
+            )
+            .unwrap();
+        completions
+            .at(
+                now + Duration::from_secs(3600),
+                drop_probe_frame(4, &executed, &finalized, FinalizerPanic::None),
+            )
+            .unwrap();
 
         // Ready entries: 10 lands in `out.held`, 11..=13 stay in `out.ready`.
-        completions.at(
-            now - Duration::from_secs(1),
-            drop_probe_frame(10, &executed, &finalized, FinalizerPanic::Message),
-        );
-        completions.at(
-            now - Duration::from_secs(1),
-            drop_probe_frame(11, &executed, &finalized, FinalizerPanic::None),
-        );
-        completions.at(
-            now - Duration::from_secs(1),
-            drop_probe_frame(
-                12,
-                &executed,
-                &finalized,
-                FinalizerPanic::PayloadDrop(payload_drops.clone()),
-            ),
-        );
-        completions.at(
-            now - Duration::from_secs(1),
-            drop_probe_frame(13, &executed, &finalized, FinalizerPanic::None),
-        );
+        completions
+            .at(
+                now - Duration::from_secs(1),
+                drop_probe_frame(10, &executed, &finalized, FinalizerPanic::Message),
+            )
+            .unwrap();
+        completions
+            .at(
+                now - Duration::from_secs(1),
+                drop_probe_frame(11, &executed, &finalized, FinalizerPanic::None),
+            )
+            .unwrap();
+        completions
+            .at(
+                now - Duration::from_secs(1),
+                drop_probe_frame(
+                    12,
+                    &executed,
+                    &finalized,
+                    FinalizerPanic::PayloadDrop(payload_drops.clone()),
+                ),
+            )
+            .unwrap();
+        completions
+            .at(
+                now - Duration::from_secs(1),
+                drop_probe_frame(13, &executed, &finalized, FinalizerPanic::None),
+            )
+            .unwrap();
         assert_eq!(completions.reap(), 4);
         assert_eq!(
             completions.pull(&mut |_| unreachable!(), &mut |_| true, 1),
@@ -4845,14 +5236,18 @@ mod tests {
         );
 
         // Unabsorbed entries sitting in `incoming`.
-        completions.at(
-            now + Duration::from_secs(3600),
-            drop_probe_frame(5, &executed, &finalized, FinalizerPanic::Message),
-        );
-        completions.at(
-            now + Duration::from_secs(3600),
-            drop_probe_frame(6, &executed, &finalized, FinalizerPanic::None),
-        );
+        completions
+            .at(
+                now + Duration::from_secs(3600),
+                drop_probe_frame(5, &executed, &finalized, FinalizerPanic::Message),
+            )
+            .unwrap();
+        completions
+            .at(
+                now + Duration::from_secs(3600),
+                drop_probe_frame(6, &executed, &finalized, FinalizerPanic::None),
+            )
+            .unwrap();
 
         drop(completions);
 
@@ -4876,23 +5271,29 @@ mod tests {
             let now = Instant::now();
 
             // Ready entries: 10 in `out.held`, 11 and 12 in `out.ready`.
-            completions.at(
-                now - Duration::from_secs(1),
-                drop_probe_frame(
-                    10,
-                    &executed,
-                    &finalized,
-                    FinalizerPanic::PayloadDrop(payload_drops.clone()),
-                ),
-            );
-            completions.at(
-                now - Duration::from_secs(1),
-                drop_probe_frame(11, &executed, &finalized, FinalizerPanic::Message),
-            );
-            completions.at(
-                now - Duration::from_secs(1),
-                drop_probe_frame(12, &executed, &finalized, FinalizerPanic::None),
-            );
+            completions
+                .at(
+                    now - Duration::from_secs(1),
+                    drop_probe_frame(
+                        10,
+                        &executed,
+                        &finalized,
+                        FinalizerPanic::PayloadDrop(payload_drops.clone()),
+                    ),
+                )
+                .unwrap();
+            completions
+                .at(
+                    now - Duration::from_secs(1),
+                    drop_probe_frame(11, &executed, &finalized, FinalizerPanic::Message),
+                )
+                .unwrap();
+            completions
+                .at(
+                    now - Duration::from_secs(1),
+                    drop_probe_frame(12, &executed, &finalized, FinalizerPanic::None),
+                )
+                .unwrap();
             assert_eq!(completions.reap(), 3);
             assert_eq!(
                 completions.pull(&mut |_| unreachable!(), &mut |_| true, 1),
@@ -4900,23 +5301,29 @@ mod tests {
             );
 
             // Waiting entries in `ends`.
-            completions.at(
-                now + Duration::from_secs(3600),
-                drop_probe_frame(
-                    1,
-                    &executed,
-                    &finalized,
-                    FinalizerPanic::PayloadDrop(payload_drops.clone()),
-                ),
-            );
-            completions.at(
-                now + Duration::from_secs(3600),
-                drop_probe_frame(2, &executed, &finalized, FinalizerPanic::Message),
-            );
-            completions.at(
-                now + Duration::from_secs(3600),
-                drop_probe_frame(3, &executed, &finalized, FinalizerPanic::None),
-            );
+            completions
+                .at(
+                    now + Duration::from_secs(3600),
+                    drop_probe_frame(
+                        1,
+                        &executed,
+                        &finalized,
+                        FinalizerPanic::PayloadDrop(payload_drops.clone()),
+                    ),
+                )
+                .unwrap();
+            completions
+                .at(
+                    now + Duration::from_secs(3600),
+                    drop_probe_frame(2, &executed, &finalized, FinalizerPanic::Message),
+                )
+                .unwrap();
+            completions
+                .at(
+                    now + Duration::from_secs(3600),
+                    drop_probe_frame(3, &executed, &finalized, FinalizerPanic::None),
+                )
+                .unwrap();
 
             panic!("outer unwind");
         }));
@@ -4977,21 +5384,27 @@ mod tests {
         let now = Instant::now();
 
         // Entry 1: ready and reaped into `out.ready`.
-        completions.at(
-            now - Duration::from_secs(1),
-            drop_probe_frame(1, &executed, &finalized, FinalizerPanic::None),
-        );
+        completions
+            .at(
+                now - Duration::from_secs(1),
+                drop_probe_frame(1, &executed, &finalized, FinalizerPanic::None),
+            )
+            .unwrap();
         // Entry 2: condition never arrives; absorbed into `poll.lists`.
-        completions.after(
-            Box::new(Token::default()),
-            drop_probe_frame(2, &executed, &finalized, FinalizerPanic::None),
-        );
+        completions
+            .after(
+                Box::new(Token::default()),
+                drop_probe_frame(2, &executed, &finalized, FinalizerPanic::None),
+            )
+            .unwrap();
         assert_eq!(completions.reap(), 1);
         // Entry 3: still in `incoming` ahead of the `Closed` marker.
-        completions.at(
-            now + Duration::from_secs(3600),
-            drop_probe_frame(3, &executed, &finalized, FinalizerPanic::None),
-        );
+        completions
+            .at(
+                now + Duration::from_secs(3600),
+                drop_probe_frame(3, &executed, &finalized, FinalizerPanic::None),
+            )
+            .unwrap();
         assert_eq!(completions.pending(), 3);
 
         completions.complete();
@@ -5033,37 +5446,47 @@ mod tests {
         let future = now + Duration::from_secs(3600);
 
         // Completed `Ready` whose `Drop` panics.
-        completions.after(
-            Box::new(PanicsOnReadyDrop {
-                ready: true,
-                drops: ready_drops.clone(),
-            }),
-            tagged(1),
-        );
+        completions
+            .after(
+                Box::new(PanicsOnReadyDrop {
+                    ready: true,
+                    drops: ready_drops.clone(),
+                }),
+                tagged(1),
+            )
+            .unwrap();
         // Kill-switch-canceled `Ready` whose `Drop` panics.
         let kill = Arc::new(AtomicBool::new(true));
-        completions.after(
-            Box::new(PanicsOnReadyDrop {
-                ready: false,
-                drops: ready_drops.clone(),
-            }),
-            FrameBox::new(FrameHeader::with_kill_switch(2, Some(kill)), Tagged),
-        );
+        completions
+            .after(
+                Box::new(PanicsOnReadyDrop {
+                    ready: false,
+                    drops: ready_drops.clone(),
+                }),
+                FrameBox::new(FrameHeader::with_kill_switch(2, Some(kill)), Tagged),
+            )
+            .unwrap();
         // Completed `Wake` whose `Drop` panics.
-        completions.after_wake(
-            Arc::new(PanicsOnWakeDrop {
-                drops: wake_drops.clone(),
-            }),
-            tagged(3),
-        );
+        completions
+            .after_wake(
+                Arc::new(PanicsOnWakeDrop {
+                    drops: wake_drops.clone(),
+                }),
+                tagged(3),
+            )
+            .unwrap();
         // Completed `Pending` whose `Drop` panics after yielding its continuation frame.
-        completions.register(Box::new(PanicsOnPendingDrop {
-            frame: Some(tagged(4)),
-            drops: pending_drops.clone(),
-        }));
+        completions
+            .register(Box::new(PanicsOnPendingDrop {
+                frame: Some(tagged(4)),
+                drops: pending_drops.clone(),
+            }))
+            .unwrap();
         // Trailing due timer and future timer prove the scan finished and refreshed `next_at`/`blind`.
-        completions.at(now - Duration::from_secs(1), tagged(5));
-        completions.at(future, tagged(6));
+        completions
+            .at(now - Duration::from_secs(1), tagged(5))
+            .unwrap();
+        completions.at(future, tagged(6)).unwrap();
 
         assert_eq!(completions.reap(), 5);
         assert_eq!(ready_drops.load(Ordering::Acquire), 2);
@@ -5164,8 +5587,12 @@ mod tests {
             let hold = Token::default();
             let ready = Token::default();
             ready.done.store(true, Ordering::Release);
-            completions.after(Box::new(hold.clone()), tagged((i * 2) as u64));
-            completions.after(Box::new(ready), tagged((i * 2 + 1) as u64));
+            completions
+                .after(Box::new(hold.clone()), tagged((i * 2) as u64))
+                .unwrap();
+            completions
+                .after(Box::new(ready), tagged((i * 2 + 1) as u64))
+                .unwrap();
             unready.push(hold);
         }
 
@@ -5202,10 +5629,12 @@ mod tests {
         let earliest_future = now + Duration::from_secs(3600);
         // Register 1,000 future plain timers in reverse deadline order.
         for i in (0..FUTURE).rev() {
-            completions.at(
-                earliest_future + Duration::from_millis(i as u64),
-                tagged(1_000 + i as u64),
-            );
+            completions
+                .at(
+                    earliest_future + Duration::from_millis(i as u64),
+                    tagged(1_000 + i as u64),
+                )
+                .unwrap();
         }
 
         // First reap absorbs all 1,000 timers and stops on the single earliest peek.
@@ -5223,7 +5652,9 @@ mod tests {
 
         // Add one due timer and reap: only the 1 due timer pops; the 1,000 future timers are
         // untouched (2 peeks total: 1 due + 1 stop at earliest future timer).
-        completions.at(now - Duration::from_millis(1), tagged(42));
+        completions
+            .at(now - Duration::from_millis(1), tagged(42))
+            .unwrap();
         reset_reap_counters(&completions);
         assert_eq!(poll(&completions), [42]);
         assert_eq!(completions.reap_timer_pops.load(Ordering::Relaxed), 1);
@@ -5243,7 +5674,9 @@ mod tests {
         let completions = bare();
         let cells: Vec<Arc<RetireCell>> = (0..TOTAL).map(|_| Arc::new(RetireCell::new())).collect();
         for (i, cell) in cells.iter().enumerate() {
-            completions.after_retired(cell.clone(), tagged(i as u64));
+            completions
+                .after_retired(cell.clone(), tagged(i as u64))
+                .unwrap();
         }
 
         // Absorb all 1,000 unarrived cells: zero polled visits, zero killable visits, not blind.
@@ -5281,8 +5714,12 @@ mod tests {
         let cell_tail = Arc::new(RetireCell::new());
         cell_tail.arrive(0);
 
-        completions.after_retired(cell_head.clone(), linked_killable(7, 1, &ran, &kill));
-        completions.after_retired(cell_tail.clone(), linked(7, 2, &ran));
+        completions
+            .after_retired(cell_head.clone(), linked_killable(7, 1, &ran, &kill))
+            .unwrap();
+        completions
+            .after_retired(cell_tail.clone(), linked(7, 2, &ran))
+            .unwrap();
         poll_ending(&completions);
         assert!(ran.lock().unwrap().is_empty());
 
@@ -5296,7 +5733,9 @@ mod tests {
         assert_eq!(completions.pending(), 0);
 
         // Reusing `cell_head` after cancellation works because `unwatch` cleared its slot.
-        completions.after_retired(cell_head.clone(), tagged(99));
+        completions
+            .after_retired(cell_head.clone(), tagged(99))
+            .unwrap();
         assert_eq!(completions.reap(), 0);
         cell_head.arrive(0);
         assert_eq!(poll(&completions), [99]);
@@ -5311,13 +5750,17 @@ mod tests {
         let c3 = Arc::new(RetireCell::new());
         let c6 = Arc::new(RetireCell::new());
 
-        completions.at(now - Duration::from_millis(5), tagged(1));
-        completions.after(Box::new(r2.clone()), tagged(2));
-        completions.after_retired(c3.clone(), tagged(3));
+        completions
+            .at(now - Duration::from_millis(5), tagged(1))
+            .unwrap();
+        completions.after(Box::new(r2.clone()), tagged(2)).unwrap();
+        completions.after_retired(c3.clone(), tagged(3)).unwrap();
         // Earlier deadline than timer 1, but registered after 1..=3.
-        completions.at(now - Duration::from_millis(50), tagged(4));
-        completions.after(Box::new(r5.clone()), tagged(5));
-        completions.after_retired(c6.clone(), tagged(6));
+        completions
+            .at(now - Duration::from_millis(50), tagged(4))
+            .unwrap();
+        completions.after(Box::new(r5.clone()), tagged(5)).unwrap();
+        completions.after_retired(c6.clone(), tagged(6)).unwrap();
 
         r2.done.store(true, Ordering::Release);
         r5.done.store(true, Ordering::Release);
@@ -5331,8 +5774,8 @@ mod tests {
     fn duplicate_retirement_cell_on_same_source_emits_both_frames_in_order() {
         let completions = bare();
         let cell = Arc::new(RetireCell::new());
-        completions.after_retired(cell.clone(), tagged(1));
-        completions.after_retired(cell.clone(), tagged(2));
+        completions.after_retired(cell.clone(), tagged(1)).unwrap();
+        completions.after_retired(cell.clone(), tagged(2)).unwrap();
         assert_eq!(completions.reap(), 0);
         cell.arrive(0);
         assert_eq!(poll(&completions), [1, 2]);
@@ -5400,9 +5843,9 @@ mod tests {
         let (f3, exec3, fin3) = TimerProbe::pair(3);
 
         // Register out of deadline order: 10ms, 30ms, 20ms.
-        completions.at(t0 + Duration::from_millis(10), f1);
-        completions.at(t0 + Duration::from_millis(30), f2);
-        completions.at(t0 + Duration::from_millis(20), f3);
+        completions.at(t0 + Duration::from_millis(10), f1).unwrap();
+        completions.at(t0 + Duration::from_millis(30), f2).unwrap();
+        completions.at(t0 + Duration::from_millis(20), f3).unwrap();
 
         // Absorb into timer_heap; nothing fires at t0.
         assert!(reap_and_run(&completions).is_empty());
@@ -5455,8 +5898,8 @@ mod tests {
         let (f1, exec1, fin1) = TimerProbe::pair(1);
         let (f2, exec2, fin2) = TimerProbe::pair(2);
 
-        let h1 = completions.at(t0 + Duration::from_millis(10), f1);
-        let _h2 = completions.at(t0 + Duration::from_millis(50), f2);
+        let h1 = completions.at(t0 + Duration::from_millis(10), f1).unwrap();
+        let _h2 = completions.at(t0 + Duration::from_millis(50), f2).unwrap();
 
         // Absorb into timer_heap.
         assert_eq!(completions.reap(), 0);
@@ -5499,7 +5942,9 @@ mod tests {
         let t0 = completions.now();
 
         let (frame, executes, finals) = TimerProbe::pair(11);
-        let handle = completions.at(t0 + Duration::from_millis(10), frame);
+        let handle = completions
+            .at(t0 + Duration::from_millis(10), frame)
+            .unwrap();
 
         clock.advance_by(Duration::from_millis(10));
         assert_eq!(reap_and_run(&completions), [11]);
@@ -5523,7 +5968,9 @@ mod tests {
         clock.advance_by(Duration::from_secs(3600));
 
         let polls = Arc::new(AtomicUsize::new(0));
-        completions.register(Box::new(NeverReady(polls.clone())));
+        completions
+            .register(Box::new(NeverReady(polls.clone())))
+            .unwrap();
 
         completions.request(8);
         assert_eq!(hands.run(), 1, "initial registration schedules poll frame");
@@ -5577,7 +6024,9 @@ mod tests {
     fn timer_handle_cancel_before_deadline_removes_from_heap_and_finalizes_once() {
         let completions = bare();
         let (frame, executes, finals) = TimerProbe::pair(1);
-        let handle = completions.at(completions.now() + Duration::from_secs(3600), frame);
+        let handle = completions
+            .at(completions.now() + Duration::from_secs(3600), frame)
+            .unwrap();
 
         // Absorb into timer_heap first.
         assert_eq!(completions.reap(), 0);
@@ -5603,7 +6052,9 @@ mod tests {
     fn timer_handle_cancel_while_in_incoming_finalizes_once() {
         let completions = bare();
         let (frame, executes, finals) = TimerProbe::pair(2);
-        let handle = completions.at(completions.now() + Duration::from_secs(3600), frame);
+        let handle = completions
+            .at(completions.now() + Duration::from_secs(3600), frame)
+            .unwrap();
 
         // Cancel before any reap drains `incoming`.
         assert!(handle.cancel());
@@ -5620,7 +6071,7 @@ mod tests {
     fn dropping_timer_handle_leaves_timer_armed() {
         let completions = bare();
         let (frame, executes, finals) = TimerProbe::pair(3);
-        let handle = completions.at(completions.now(), frame);
+        let handle = completions.at(completions.now(), frame).unwrap();
         drop(handle);
 
         assert_eq!(reap_and_run(&completions), [3]);
@@ -5633,7 +6084,9 @@ mod tests {
     fn timer_handle_cancel_after_complete_or_drop_returns_false() {
         let completions = bare();
         let (frame, executes, finals) = TimerProbe::pair(4);
-        let handle = completions.at(completions.now() + Duration::from_secs(3600), frame);
+        let handle = completions
+            .at(completions.now() + Duration::from_secs(3600), frame)
+            .unwrap();
 
         completions.complete();
         assert!(
@@ -5670,7 +6123,7 @@ mod tests {
                 } else {
                     now + Duration::from_secs(3600)
                 };
-                handles.push(completions.at(deadline, frame));
+                handles.push(completions.at(deadline, frame).unwrap());
                 probes.push((executes, finals));
             }
 

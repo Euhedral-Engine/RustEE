@@ -42,5 +42,5 @@ Inside `Stage::run(&self, quantum: &Q, cx: &StageCx<'_, L>) -> Result<Submitted,
 
 ## Shutdown and Drop Contracts
 
-- **Drain `live() == 0` before completing `Completions`:** Stop starting new quanta and wait until `graph.live() == 0` **before** calling `Completions::complete()`. Completing `Completions` while quanta still need marker or retirement registrations causes `Completions` to refuse and leak those frames (`leaked_unreached`), leaving `live() > 0` permanently (and panicking in debug builds).
+- **Drain `live() == 0` before completing `Completions`:** Stop starting new quanta and wait until `graph.live() == 0` **before** calling `Completions::complete()`. Completing `Completions` while quanta still need marker or retirement registrations makes `Completions` refuse the registrations; the graph leaks those marker and retirement frames (`leaked_unreached`), leaving `live() > 0` permanently.
 - **Lane release precedes stage drop:** When `StageGraph` and all its in-flight runs drop, `StageGraph` drops its `GraphRuntime` (releasing its `Arc<LanePool>`) *before* dropping the `Stage` implementations. Stage owners can rely on stage fields dropping after the graph has released its strong `LanePool` references (subject to `Completions` having been completed first so no concurrent worker poll temporarily upgrades a weak pool pointer).

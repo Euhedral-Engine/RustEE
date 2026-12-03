@@ -694,7 +694,7 @@ impl Frame for Pack {
                 ready: Some(ready),
             },
         );
-        frame.ctx.completions.after_marker(marker, next);
+        frame.ctx.completions.after_marker(marker, next).unwrap();
         drop(frame);
         ledger.pay();
     }
@@ -726,7 +726,7 @@ impl Frame for Dispatch {
                 ready: Some(ready),
             },
         );
-        frame.ctx.completions.after_marker(marker, next);
+        frame.ctx.completions.after_marker(marker, next).unwrap();
         drop(frame);
         ledger.pay();
     }

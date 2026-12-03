@@ -135,7 +135,9 @@ pub fn retire_into_with<S: Stream, T: Send + 'static>(
             error,
         });
     }
-    completions.register(Box::new(StreamPending {
+    // A completed source refuses the registration, and the stream and state in the pending are dropped plainly (as
+    // documented above): the retirement is armed, so they cannot be handed back.
+    let _ = completions.register(Box::new(StreamPending {
         stream: Some(stream),
         state: Some(state),
         then: Some(Box::new(then)),

@@ -67,6 +67,7 @@ use std::any::Any;
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fmt;
+use std::mem;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::ptr::NonNull;
 use std::sync::atomic::AtomicBool;
@@ -78,7 +79,7 @@ use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame
 use euhedral_core::generics::FrameSink;
 use euhedral_hardware_utils::affinity;
 
-use crate::completions::{Completions, Ready, Wake};
+use crate::completions::{CompletionRefused, Completions, Ready, Wake};
 use crate::lanes::{DeviceQueue, LaneId, LanePool, Marker, RetireCell};
 use crate::sync::{AtomicU64, AtomicUsize, Ordering, Owned};
 use crate::take_all::{Link, Linked, Sealed, TakeAllStack};
@@ -1446,8 +1447,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
 
     /// Panics contained where a frame the stage sink refused ended in place, since the graph was built. A panic of the
     /// stage's run there counts, and so does any panic that leaves the frame's end: the `retire` of the quantum it
-    /// concludes, a stage or the runtime dropped with the last run, a debug assertion of a closed `Completions`
-    /// source. (A `retired` hook that panics is already contained by the quantum, which fails; it does not count.) The
+    /// concludes, a stage or the runtime dropped with the last run. (A `retired` hook that panics is already contained by the quantum, which fails; it does not count.) The
     /// frame still finished (the quantum concluded or failed, its count was dropped) and the thread went on. A
     /// payload whose own drop panics is contained and not counted again. The frame a sink handed back in place of the
     /// graph's own (see [`StageGraph::refused_foreign`]) counts here if it panics when it ends.
@@ -2315,10 +2315,11 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
             let frame = self
                 .core
                 .frame(self, Kind::DeviceWork, self.header(None, false));
-            self.core
-                .runtime
-                .completions
-                .after_marker(marker, frame.into_box());
+            let completions = &self.core.runtime.completions;
+            keep_refused(
+                completions,
+                completions.after_marker(marker, frame.into_box()),
+            );
         }
         true
     }
@@ -2553,7 +2554,8 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         let frame = self
             .core
             .frame(self, Kind::Retry(stage), self.header(None, true));
-        runtime
+        // It has not submitted: a refusal (the source is complete) drops the frame plainly.
+        let _ = runtime
             .completions
             .after_wake(wake.clone(), frame.into_box());
     }
@@ -2691,32 +2693,46 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         {
             let state = &self.stages[stage.0];
             match host {
-                None => completions.after_retired(state.edge_cell.clone(), frame.into_box()),
-                Some(host) => completions.after(
-                    Box::new(RetiredAndHost {
-                        cell: state.edge_cell.clone(),
-                        host,
-                        host_ready: false,
-                    }),
-                    frame.into_box(),
+                None => keep_refused(
+                    completions,
+                    completions.after_retired(state.edge_cell.clone(), frame.into_box()),
                 ),
+                // A `Ready` registration refused is dropped plainly, as an ended one is.
+                Some(host) => {
+                    let _ = completions.after(
+                        Box::new(RetiredAndHost {
+                            cell: state.edge_cell.clone(),
+                            host,
+                            host_ready: false,
+                        }),
+                        frame.into_box(),
+                    );
+                }
             }
             return;
         }
         match (marker, host) {
-            (Some(marker), None) => completions.after_marker(marker, frame.into_box()),
-            (None, Some(host)) => completions.after_wake(host, frame.into_box()),
-            (Some(marker), Some(host)) => completions.after(
-                Box::new(MarkerAndHost {
-                    lanes: self.core.runtime.lanes.clone(),
-                    marker,
-                    marker_reached: false,
-                    host,
-                    host_ready: false,
-                }),
-                frame.into_box(),
+            (Some(marker), None) => keep_refused(
+                completions,
+                completions.after_marker(marker, frame.into_box()),
             ),
-            // Nothing to wait for: the next poll emits it.
+            // A `Wake` or `Ready` registration refused is dropped plainly.
+            (None, Some(host)) => {
+                let _ = completions.after_wake(host, frame.into_box());
+            }
+            (Some(marker), Some(host)) => {
+                let _ = completions.after(
+                    Box::new(MarkerAndHost {
+                        lanes: self.core.runtime.lanes.clone(),
+                        marker,
+                        marker_reached: false,
+                        host,
+                        host_ready: false,
+                    }),
+                    frame.into_box(),
+                );
+            }
+            // Nothing to wait for: the next poll emits it. A refusal drops the frame plainly.
             (None, None) => {
                 let _ = completions.at(completions.now(), frame.into_box());
             }
@@ -2777,9 +2793,15 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
             .frame(self, Kind::DeviceWork, self.header(None, false));
         let completions = &self.core.runtime.completions;
         if armed {
-            completions.after_retired(state.edge_cell.clone(), frame.into_box());
+            keep_refused(
+                completions,
+                completions.after_retired(state.edge_cell.clone(), frame.into_box()),
+            );
         } else {
-            completions.after_marker(marker, frame.into_box());
+            keep_refused(
+                completions,
+                completions.after_marker(marker, frame.into_box()),
+            );
         }
         true
     }
@@ -2799,7 +2821,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
             .core
             .frame(self, Kind::HostWork(stage), self.header(None, false));
         frame.holds = holds;
-        self.core.runtime.completions.after(host, frame.into_box());
+        let _ = self.core.runtime.completions.after(host, frame.into_box());
     }
 
     /// A completion arrival of `stage`'s ended: its completion-edge successors arrive.
@@ -3078,10 +3100,11 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
             let frame = self
                 .core
                 .frame(self, Kind::Boundary, self.header(None, false));
-            self.core
-                .runtime
-                .completions
-                .after_marker(self.lane_marker(lane), frame.into_box());
+            let completions = &self.core.runtime.completions;
+            keep_refused(
+                completions,
+                completions.after_marker(self.lane_marker(lane), frame.into_box()),
+            );
         }
         if self.boundary_left.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.offer_retirement();
@@ -3136,10 +3159,11 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         let frame = self
             .core
             .frame(self, Kind::Retired, self.header(None, false));
-        self.core
-            .runtime
-            .completions
-            .after_retired(self.retire_cell.clone(), frame.into_box());
+        let completions = &self.core.runtime.completions;
+        keep_refused(
+            completions,
+            completions.after_retired(self.retire_cell.clone(), frame.into_box()),
+        );
         true
     }
 
@@ -3371,10 +3395,11 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Downstream for
                 let frame = self
                     .core
                     .frame(&self, Kind::External(index), self.header(None, true));
-                self.core
-                    .runtime
-                    .completions
-                    .after_marker(marker, frame.into_box());
+                let completions = &self.core.runtime.completions;
+                keep_refused(
+                    completions,
+                    completions.after_marker(marker, frame.into_box()),
+                );
             }
             return;
         }
@@ -3453,6 +3478,19 @@ impl Wake for HostBack {
                 }
             })
         }
+    }
+}
+
+/// What a refused marker or retirement registration becomes: the device may still use what its frame holds, so the
+/// frame (and what came back with it) is leaked, never finished or dropped, and counted in
+/// [`Completions::leaked_unreached`], as a source leaks one it ends. The quantum then never retires and `live()` keeps
+/// counting it.
+fn keep_refused<T>(completions: &Completions, outcome: Result<(), CompletionRefused<T>>) {
+    if let Err(refused) = outcome {
+        completions
+            .leaked_unreached()
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        mem::forget(refused.into_inner());
     }
 }
 

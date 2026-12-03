@@ -923,20 +923,22 @@ impl<H: HttpService> QuicEndpointSource<H> {
                 if let Some((_, old)) = state.quic_timer.take() {
                     old.cancel();
                 }
-                if let Some(timers) = state.timers.as_ref() {
-                    let h = timers.at(
+                if let Some(timers) = state.timers.as_ref()
+                    && let Ok(h) = timers.at(
                         deadline,
                         QuicTimerFrame::into_box(self, QuicTimerKind::EndpointTimeout),
-                    );
+                    )
+                {
                     state.quic_timer = Some((deadline, h));
                 }
             }
             (Some(deadline), None) => {
-                if let Some(timers) = state.timers.as_ref() {
-                    let h = timers.at(
+                if let Some(timers) = state.timers.as_ref()
+                    && let Ok(h) = timers.at(
                         deadline,
                         QuicTimerFrame::into_box(self, QuicTimerKind::EndpointTimeout),
-                    );
+                    )
+                {
                     state.quic_timer = Some((deadline, h));
                 }
             }
@@ -1734,10 +1736,12 @@ impl<H: HttpService> QuicEndpointSource<H> {
             && let Some(timers) = state.timers.as_ref()
         {
             let deadline = now + policy.goaway_rtt_grace;
-            state.goaway_grace_timer = Some(timers.at(
-                deadline,
-                QuicTimerFrame::into_box(self, QuicTimerKind::GoAwayGrace),
-            ));
+            state.goaway_grace_timer = timers
+                .at(
+                    deadline,
+                    QuicTimerFrame::into_box(self, QuicTimerKind::GoAwayGrace),
+                )
+                .ok();
         }
 
         if let Some(limit) = policy.drain_limit {
@@ -1747,10 +1751,12 @@ impl<H: HttpService> QuicEndpointSource<H> {
                 && let Some(timers) = state.timers.as_ref()
             {
                 let deadline = now + limit;
-                state.drain_limit_timer = Some(timers.at(
-                    deadline,
-                    QuicTimerFrame::into_box(self, QuicTimerKind::DrainLimit),
-                ));
+                state.drain_limit_timer = timers
+                    .at(
+                        deadline,
+                        QuicTimerFrame::into_box(self, QuicTimerKind::DrainLimit),
+                    )
+                    .ok();
             }
         }
     }
