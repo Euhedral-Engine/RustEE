@@ -4193,6 +4193,38 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_retirement_frame_is_leaked_only_while_its_cell_has_not_arrived() {
+        let (completions, _lane_pool) = {
+            let lane = Arc::new(HandLane::default());
+            let pool = Arc::new(LanePool::new(vec![lane as Arc<dyn DeviceQueue>]));
+            (Completions::new(&pool), pool)
+        };
+        let leaks = completions.leaked_unreached();
+        completions.complete();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let frame = || FrameBox::new(FrameHeader::new(1), DropCount(drops.clone()));
+
+        let arrived = Arc::new(RetireCell::new());
+        arrived.arrive(0);
+        keep_refused_cell(&completions, completions.after_retired(arrived, frame()));
+        assert_eq!(
+            drops.load(Ordering::Acquire),
+            1,
+            "an arrived cell's frame is dropped"
+        );
+        assert_eq!(leaks.load(Ordering::Acquire), 0, "and not counted");
+
+        let waiting = Arc::new(RetireCell::new());
+        keep_refused_cell(&completions, completions.after_retired(waiting, frame()));
+        assert_eq!(
+            drops.load(Ordering::Acquire),
+            1,
+            "a cell not arrived keeps its frame"
+        );
+        assert_eq!(leaks.load(Ordering::Acquire), 1, "and counts it");
+    }
+
+    #[test]
     fn a_refused_marker_frame_is_leaked_only_while_its_marker_is_unreached() {
         let lane = Arc::new(HandLane::default());
         let pool = Arc::new(LanePool::new(vec![lane.clone() as Arc<dyn DeviceQueue>]));
