@@ -142,6 +142,46 @@ rust_test(
 )
 
 rust_test(
+    name = "pipeline_alloc_test",
+    compile_data = [
+        "//:clippy.toml",
+        "//euhedral-gpu:clippy.toml",
+        "//euhedral-graph:clippy.toml",
+        "//euhedral-io:clippy.toml",
+    ] + glob(
+        [
+            "README.md",
+            "tests/**",
+            "clippy.toml",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_name = "pipeline_alloc",
+    crate_root = "tests/pipeline_alloc.rs",
+    deps = [
+        "//euhedral-data-structures:euhedral_data_structures",
+        "//euhedral-hardware-utils:euhedral_hardware_utils",
+        "//euhedral-hashing:euhedral_hashing",
+        ":euhedral_core",
+        "@crates//:log",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/pipeline_alloc.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
     name = "placement_alloc_test",
     compile_data = [
         "//:clippy.toml",

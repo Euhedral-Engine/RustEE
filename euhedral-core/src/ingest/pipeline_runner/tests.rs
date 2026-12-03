@@ -48,6 +48,17 @@ fn drive<I: Send + 'static>(runner: &PipelineRunner<I>, source: &Arc<dyn Lattice
     panic!("the runner never drained");
 }
 
+/// Runs queued chains on this thread, stage by stage, until none is queued; needs no executor, so no topology.
+fn run_queued<I: Send + 'static>(runner: &PipelineRunner<I>, source: &Arc<dyn LatticeSource>) {
+    while runner.size() > 0 {
+        let mut frame = hold(source);
+        match frame.execute() {
+            Ok(()) | Err(FrameError::Cancelled) => frame.do_finally(),
+            Err(error) => frame.do_finally_with_error(error),
+        }
+    }
+}
+
 /// Pulls the next queued chain and keeps it.
 fn hold(source: &Arc<dyn LatticeSource>) -> FrameBox {
     let mut held = None;
@@ -164,12 +175,12 @@ fn a_slot_is_reused_only_once_its_reader_let_go() {
         drop,
         true,
     );
-    let source = executed(&runner);
+    let source = recorded(&runner);
 
     let held = runner.submit(1).unwrap();
-    drive(&runner, &source);
+    run_queued(&runner, &source);
     let other = runner.submit(2).unwrap();
-    drive(&runner, &source);
+    run_queued(&runner, &source);
     assert!(
         !Arc::ptr_eq(&held, &other),
         "a held slot is never handed out again"
@@ -184,7 +195,7 @@ fn a_slot_is_reused_only_once_its_reader_let_go() {
         pending(&reused),
         "a reused slot starts empty, though its last outcome was never taken"
     );
-    drive(&runner, &source);
+    run_queued(&runner, &source);
     assert_eq!(Arc::as_ptr(&reused), address, "a released slot is reused");
     assert_eq!(status(reused), Status::Success);
     assert_eq!(status(held), Status::Success);
@@ -197,19 +208,19 @@ fn a_failure_outcome_is_freed_whether_taken_or_left_for_the_next_chain() {
         drop,
         true,
     );
-    let source = executed(&runner);
+    let source = recorded(&runner);
 
     let taken = runner.submit(1).unwrap();
-    drive(&runner, &source);
+    run_queued(&runner, &source);
     assert_eq!(status(taken), Status::Failed);
 
     let left = runner.submit(2).unwrap();
-    drive(&runner, &source);
+    run_queued(&runner, &source);
     assert!(left.is_set());
     drop(left);
     let reused = runner.submit(3).unwrap();
     assert!(pending(&reused), "the failure left in the slot is gone");
-    drive(&runner, &source);
+    run_queued(&runner, &source);
     assert_eq!(status(reused), Status::Failed);
 }
 
