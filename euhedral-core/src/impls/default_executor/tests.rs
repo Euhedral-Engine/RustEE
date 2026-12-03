@@ -1,5 +1,6 @@
 use super::*;
 use crate::config::CloneConfig;
+use crate::frames::testing::ObserveExt;
 use crate::frames::{Failure, Frame, FrameBox, FrameHeader, PipelineFrame, Status, TypedFrame};
 use crate::generics::{CloneableObject, FrameSink, LatticeReceiver, LatticeSource};
 use euhedral_hardware_utils::affinity::{self, PinnedThreadExecutor};

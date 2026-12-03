@@ -1,4 +1,5 @@
 use super::*;
+use crate::frames::testing::ObserveExt;
 use crate::frames::{FrameBox, PlacementMark};
 use crate::impls::{FrameFactory, FrameManager};
 use std::collections::VecDeque;

@@ -37,15 +37,8 @@ impl<I> fmt::Display for AdmissionClosed<I> {
 
 impl<I> Error for AdmissionClosed<I> {}
 
-/// How a submitted chain ended, as the submitter reads it: an [`Outcome`] behind an `AtomicPtr`, published once with release
-/// ordering by the chain's last frame and taken with acquire ordering by whoever checks (Java's `CompletableFuture` the chain
-/// completes, with one completer and one reader). Nothing waits: [`take`](Self::take) is `None` until the chain has ended.
-///
-/// An outcome that is not a failure is a pointer to a static, so publishing it allocates nothing; a failure is boxed. A slot whose
-/// chain has ended returns to its runner's pool, and the runner reuses it once no reader holds it any more. A slot a reader still
-/// holds is not reused: the runner drops it from the pool, and the next submission allocates a new one.
-///
-/// A reader can only check and take: nothing public publishes into a slot.
+/// How a submitted chain ended: an [`Outcome`] published once by the chain's last frame. Nothing
+/// waits: [`take`](Self::take) is `None` until the chain has ended. A reader can only check and take.
 ///
 /// ```compile_fail
 /// use euhedral_core::frames::Terminate;
@@ -240,12 +233,7 @@ impl Owner for Shared {
 
 /// Runs typed [`PipelineFrame`] chains through the lattice.
 ///
-/// Once its pools are warm, the runner and the pipeline allocate nothing for a chain that does not fail: chains, the slots that
-/// carry stage values between stages, and outcome slots are reused. A slot a reader still holds is not reused, so a submission
-/// then allocates a new one.
-///
-/// Each input checks a chain out of the runner's pool and queues it; the lattice runs the chain's
-/// stages, each re-queued here, until its consumer takes the output. One owner submits, through
+/// Once its pools are warm, a chain that does not fail allocates nothing. One owner submits, through
 /// `&mut self`; chains finish on whichever threads run them.
 ///
 /// [`complete_gracefully`](Self::complete_gracefully) stops admission and completes the runner

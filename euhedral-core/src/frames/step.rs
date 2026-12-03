@@ -9,7 +9,7 @@ use std::sync::Arc;
 /// The owner notification a [`StepFrame`] runs when it finishes.
 pub type Completion = Arc<dyn Fn() + Send + Sync>;
 
-/// A handle a [`StepFrame`] holds in place of a boxed observer, so installing it allocates nothing.
+/// The observer of a [`StepFrame`].
 pub(crate) trait Terminate<T>: Send + Sync {
     /// The frame ended with `terminal`. Runs after the frame is back in its pool.
     fn finish(self: Arc<Self>, terminal: T);
@@ -29,32 +29,11 @@ impl<T> Drop for Handle<T> {
     }
 }
 
-enum Observer<T> {
-    Once(Box<dyn FnOnce(T) + Send>),
-    Handle(Handle<T>),
-}
-
-impl<T> Observer<T> {
-    fn tell(self, terminal: T) {
-        match self {
-            Self::Once(observer) => observer(terminal),
-            Self::Handle(mut handle) => {
-                if let Some(handle) = handle.0.take() {
-                    handle.finish(terminal);
-                }
-            }
-        }
-    }
-}
-
 /// What a stepped frame does after its current step.
 pub enum NextStep<S: Stepper> {
     /// Re-offer the frame to the stepper's sink with `routing_hash` in its header.
     ///
-    /// `placement` is the routing policy and origin the next step wants. `None` keeps the header's
-    /// policy and origin, and any mark a placement policy left on them, untouched. `Some` writes them
-    /// as the owner's, through [`set_routing_policy`](FrameHeader::set_routing_policy) and
-    /// [`set_origin`](FrameHeader::set_origin).
+    /// `placement` is the routing policy and origin the next step wants; `None` keeps the header's.
     Advance {
         routing_hash: u64,
         placement: Option<(RoutingPolicy, Option<CpuInfo>)>,
@@ -78,38 +57,24 @@ pub trait Stepper: Sized + Send + 'static {
     /// The sink [`NextStep::Advance`] offers the frame to.
     fn sink(&self) -> Arc<dyn FrameSink>;
 
-    /// The terminal value of a frame that cannot go on: dead (`alive` false) when it reached
-    /// `do_finally`, or refused by its sink (`alive` is its state after the refusal).
+    /// The terminal value of a frame that cannot go on: dead, or refused by its sink.
     fn abandoned(&mut self, alive: bool) -> Self::Terminal;
 
     /// The terminal value of a frame whose step failed with `error`.
     fn failed(&mut self, error: FrameError) -> Self::Terminal;
 
     /// Puts the stepper and `header` back to their first-step state, before the frame returns to its
-    /// pool. A stepper that advanced with `Some(placement)` restores the owner's policy and origin
-    /// here: a factory made by `FrameFactory::without_origin` does not stamp them again.
+    /// pool.
     fn reset(&mut self, header: &mut FrameHeader);
 }
 
-/// A frame that runs one step of a [`Stepper`] each time a worker dispatches it, then offers itself
-/// to the stepper's sink for the next, or finishes.
-///
-/// A frame is touched only when a worker dispatches it, by [`execute`](Frame::execute) and then
-/// [`do_finally`](Frame::do_finally). `do_finally` asks the stepper what follows:
-/// - `Advance` rewrites the routing hash, and the policy and origin if the stepper gives them, in place and re-offers the same frame. A sink that refuses
-///   returns the frame untouched, and the frame then finishes here with the stepper's
-///   [`abandoned`](Stepper::abandoned) terminal.
-/// - `Finish` resets the stepper, returns the frame to its pool, then gives the terminal to the
-///   observer and runs the completion, in that order. The completion runs even if the observer
-///   panics. Nothing touches the frame after it is back in the pool.
-///
-/// A frame that is not alive when `do_finally` runs finishes the same way with the stepper's
-/// [`abandoned`](Stepper::abandoned) terminal: `next_step` is never asked and nothing is re-offered.
-///
-/// A dropped frame is only dropped: no observer, no completion.
+/// A frame that runs one step of a [`Stepper`] per dispatch, then offers itself to the stepper's sink
+/// for the next, or finishes. On finish it returns to its pool, then tells the observer, then runs the
+/// completion. A dead frame, or one its sink refuses, finishes with the stepper's
+/// [`abandoned`](Stepper::abandoned) terminal. A dropped frame runs neither.
 pub struct StepFrame<S: Stepper> {
     pub(super) stepper: S,
-    observer: Option<Observer<S::Terminal>>,
+    observer: Option<Handle<S::Terminal>>,
     completion: Option<Completion>,
     pub(super) recycler: Option<Recycler<StepFrame<S>>>,
 }
@@ -139,31 +104,17 @@ impl<S: Stepper> StepFrame<S> {
         &mut self.stepper
     }
 
-    /// Installs the observer that receives the terminal value. Install it before the frame is
-    /// dispatched.
-    ///
-    /// The observer runs on the thread that finishes the frame, after the frame is back in its pool,
-    /// so it may check the next frame out at once. It must not block.
-    pub fn observe(&mut self, observer: impl FnOnce(S::Terminal) + Send + 'static) {
-        self.observer = Some(Observer::Once(Box::new(observer)));
-    }
-
-    /// Installs `handle` as the observer, for a handle only the crate's own owner of the frame holds, so no other holder can end the
-    /// frame's observation: it receives the terminal value like
-    /// [`observe`](Self::observe)'s, without a box, and is told it was abandoned if the frame is
-    /// dropped or recycled before it ends.
+    /// Installs `handle` as the observer: it receives the terminal value, and is told it was
+    /// abandoned if the frame is dropped or recycled before it ends.
     pub(crate) fn observe_with(&mut self, handle: Arc<impl Terminate<S::Terminal> + 'static>) {
-        self.observer = Some(Observer::Handle(Handle(Some(handle))));
+        self.observer = Some(Handle(Some(handle)));
     }
 
-    /// Installs the owner notification, run after the observer when the frame finishes, even if the
-    /// observer panics. It must not block.
+    /// Installs the completion, run after the observer even if the observer panics. It must not block.
     pub fn on_completion(&mut self, completion: Completion) {
         self.completion = Some(completion);
     }
 
-    /// Offers the frame to the stepper's sink with the new routing hash and, if given, placement. A
-    /// refused frame comes back untouched and finishes here.
     fn advance(
         mut frame: TypedFrame<Self>,
         routing_hash: u64,
@@ -183,9 +134,6 @@ impl<S: Stepper> StepFrame<S> {
             panic!("a FrameSink handed back a different frame than it was offered")
         });
         let alive = frame.is_alive();
-        if alive && frame.observer.is_none() {
-            log::error!("Could not offer the next step of a frame");
-        }
         let terminal = frame.stepper.abandoned(alive);
         Self::finish(frame, terminal);
     }
@@ -195,8 +143,10 @@ impl<S: Stepper> StepFrame<S> {
         let observer = frame.observer.take();
         let notify = Notify(frame.completion.take());
         Self::recycle(frame);
-        if let Some(observer) = observer {
-            observer.tell(terminal);
+        if let Some(mut observer) = observer
+            && let Some(handle) = observer.0.take()
+        {
+            handle.finish(terminal);
         }
         drop(notify);
     }
@@ -238,8 +188,6 @@ impl<S: Stepper> Frame for StepFrame<S> {
         Self::finish(frame, terminal);
     }
 
-    /// Resets the stepper, drops any pending observer and completion, and returns the frame to its
-    /// pool.
     fn recycle(mut frame: TypedFrame<Self>) {
         let (header, body) = frame.parts_mut();
         body.stepper.reset(header);

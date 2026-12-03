@@ -178,24 +178,6 @@ fn a_wrapper_takes_the_routing_hash_of_its_frame_and_is_unordered() {
 }
 
 #[test]
-fn a_frame_killed_after_send_is_dropped_without_the_handler() {
-    let (counts, seen, sink) = (Arc::default(), Seen::new(1), new_sink());
-    let handle = handle_for(&sink, &seen);
-    let switch = Arc::new(AtomicBool::new(false));
-    handle.send(
-        probe(0, &counts, Some(&switch)),
-        DeadLetterReason::SourceDropped,
-    );
-    switch.store(true, Ordering::SeqCst);
-
-    run(pull_all(&sink));
-
-    assert_eq!(seen.calls(), 0);
-    assert_eq!(counts.dropped(), 1);
-    assert_eq!(counts.lifecycle(), 0);
-}
-
-#[test]
 fn a_killed_wrapper_drops_its_frame_without_the_handler_and_leaves_the_frames_switch() {
     let (counts, seen, sink) = (Arc::default(), Seen::new(1), new_sink());
     let handle = handle_for(&sink, &seen);

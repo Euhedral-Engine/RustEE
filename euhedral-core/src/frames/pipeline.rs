@@ -107,14 +107,9 @@ struct Definition {
 /// hands out chains: [`get_or_create`](FrameManager::get_or_create) takes the input, and the chain is
 /// then dispatched like any other frame.
 ///
-/// A chain is one frame that steps through its stages. Each execution runs the current stage. When
-/// it finishes, the chain moves to the next stage, takes that stage's routing hash, and offers itself
-/// to the sink, so each stage, and the final consumer, is scheduled separately. A fan-in stage keeps
-/// the chain's id hash and stays ordered with the other chains of its pipeline; a fan-out stage gets
-/// its own routing hash and may run in parallel with them.
-///
-/// A chain keeps the value between stages in one slot per stage, made with the chain, so passing a
-/// value from stage to stage allocates nothing once the chain is pooled.
+/// A chain is one frame that steps through its stages, offering itself to the sink after each. A
+/// fan-in stage stays ordered with the other chains of its pipeline; a fan-out stage may run in
+/// parallel with them.
 ///
 /// When the chain ends (consumed, filtered, cancelled or failed) it clears its payload and returns
 /// to its pool, then reports its [`Outcome`] to the observer and runs the completion, in that order.

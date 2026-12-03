@@ -1,7 +1,7 @@
 use super::*;
 use crate::flow_control::RoutingPolicy;
 use crate::frames::PlacementMark;
-use crate::frames::testing::run;
+use crate::frames::testing::{ObserveExt, run};
 use crate::frames::{Completion, FrameBox};
 use euhedral_hardware_utils::topology::CpuInfo;
 use std::collections::{HashSet, VecDeque};
