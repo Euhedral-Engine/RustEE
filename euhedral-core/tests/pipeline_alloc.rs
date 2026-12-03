@@ -85,11 +85,11 @@ fn allocations_of(runner: &mut PipelineRunner<u64>, chains: usize, submit: bool)
     let before = ALLOCATIONS.load(Ordering::Relaxed);
     for input in 0..chains as u64 {
         if submit {
-            let slot = runner.submit(input).ok().expect("admitted");
+            let slot = runner.submit(input).expect("admitted");
             drive(runner, &source);
             assert!(matches!(slot.take(), Some(outcome) if outcome.status() == Status::Success));
         } else {
-            runner.run(input).ok().expect("admitted");
+            runner.run(input).expect("admitted");
             drive(runner, &source);
         }
     }
