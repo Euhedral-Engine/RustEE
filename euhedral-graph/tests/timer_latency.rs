@@ -154,7 +154,7 @@ fn timers(label: &str, completions: &Arc<Completions>, dummies: &[Arc<Visits>]) 
             );
             f.header_mut().randomize_hash(i + 1);
             let deadline = Instant::now() + Duration::from_micros(d_us);
-            completions.at(deadline, f.into_box());
+            completions.at(deadline, f.into_box()).unwrap();
             let give_up = deadline + Duration::from_secs(2);
             let at = loop {
                 if let Some(at) = *ran.lock().unwrap() {

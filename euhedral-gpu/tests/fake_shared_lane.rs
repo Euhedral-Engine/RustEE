@@ -201,7 +201,9 @@ fn a_panicking_submission_gives_its_marker_slot_back() {
 
 /// Waits for a retirement cell to be filled: a frame emitted when the callback has run.
 fn after_retired(completions: &Arc<Completions>, cell: &Arc<RetireCell>) {
-    completions.after_retired(cell.clone(), DummyFrame::boxed());
+    completions
+        .after_retired(cell.clone(), DummyFrame::boxed())
+        .unwrap();
 }
 
 fn pull(completions: &Arc<Completions>) -> usize {

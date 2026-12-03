@@ -1084,10 +1084,12 @@ impl<H: HttpService> ConnGroupSource<H> {
 
         if any_h2_phase1 && let Some(timers) = state.timers.as_ref() {
             let deadline = timers.now() + policy.goaway_rtt_grace;
-            state.goaway_grace_timer = Some(timers.at(
-                deadline,
-                ShardTimerFrame::into_box(self, ShardTimerKind::GoAwayGrace),
-            ));
+            state.goaway_grace_timer = timers
+                .at(
+                    deadline,
+                    ShardTimerFrame::into_box(self, ShardTimerKind::GoAwayGrace),
+                )
+                .ok();
         }
 
         if let Some(limit) = policy.drain_limit {
@@ -1097,10 +1099,12 @@ impl<H: HttpService> ConnGroupSource<H> {
                 && let Some(timers) = state.timers.as_ref()
             {
                 let deadline = timers.now() + limit;
-                state.drain_limit_timer = Some(timers.at(
-                    deadline,
-                    ShardTimerFrame::into_box(self, ShardTimerKind::DrainLimit),
-                ));
+                state.drain_limit_timer = timers
+                    .at(
+                        deadline,
+                        ShardTimerFrame::into_box(self, ShardTimerKind::DrainLimit),
+                    )
+                    .ok();
             }
         }
     }

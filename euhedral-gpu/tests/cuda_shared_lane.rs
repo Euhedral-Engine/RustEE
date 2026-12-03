@@ -386,7 +386,9 @@ fn a_retirement_cell_is_settled_in_a_frame_after_the_work_before_it() {
     let cell = Arc::new(RetireCell::new());
     lane.notify_retired(&cell).unwrap();
     let completions = Completions::new(&lanes.queues);
-    completions.after_retired(cell.clone(), DummyFrame::boxed());
+    completions
+        .after_retired(cell.clone(), DummyFrame::boxed())
+        .unwrap();
     let mut frames = Vec::new();
     assert!(wait_until(Duration::from_secs(20), || {
         completions.reap();

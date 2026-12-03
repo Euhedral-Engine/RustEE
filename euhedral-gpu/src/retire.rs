@@ -25,6 +25,7 @@
 )]
 
 use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
+use euhedral_core::generics::LatticeSource;
 use euhedral_data_structures::queues::{Consumer, Multi, PlainQueue, Producer, Queue, Single};
 use euhedral_graph::{Completions, LaneId, Pending, QueueId};
 
@@ -92,7 +93,10 @@ pub struct RetireError<S, T = ()> {
 /// source's `request` and `pull` poll nothing), so the listeners and `then` run in a frame; there is no per-retirement cell. The
 /// stream must have no other listener-free retirement outstanding ([`Stream::outstanding_tickets`]): its ticket would
 /// reach this continuation in place of the one armed here, possibly before the work this retirement follows. In that
-/// case nothing is armed and the stream comes back in the error.
+/// case nothing is armed and the stream comes back in the error. So does a `completions` that is already complete:
+/// nothing is armed, and the stream and state come back in the error. A `completions` that completes between that check
+/// and the registration refuses it after the arming: the retirement is armed, so the stream and state are dropped
+/// there (the source's completion ends what it holds), and the call returns `Ok`.
 ///
 /// Every armed retirement delivers **exactly one** completion, carrying the backend's non-zero device error status on
 /// a stream or context fault rather than hanging unanswered. If the device is poisoned before the callback runs, the
@@ -128,6 +132,13 @@ pub fn retire_into_with<S: Stream, T: Send + 'static>(
             ),
         });
     }
+    if completions.is_complete() {
+        return Err(RetireError {
+            stream,
+            state,
+            error: GpuError::Invalid("the completions source is complete".into()),
+        });
+    }
     if let Err(error) = stream.arm_retirement() {
         return Err(RetireError {
             stream,
@@ -135,7 +146,9 @@ pub fn retire_into_with<S: Stream, T: Send + 'static>(
             error,
         });
     }
-    completions.register(Box::new(StreamPending {
+    // A source that completed since the check refuses the registration, and the stream and state in the pending are
+    // dropped plainly (as documented above): the retirement is armed, so they cannot be handed back.
+    let _ = completions.register(Box::new(StreamPending {
         stream: Some(stream),
         state: Some(state),
         then: Some(Box::new(then)),

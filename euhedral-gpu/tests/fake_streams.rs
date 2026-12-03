@@ -510,6 +510,31 @@ fn retire_into_refuses_a_stream_with_a_ticket_outstanding() {
     );
 }
 
+#[test]
+fn retire_into_with_a_complete_source_returns_the_stream_and_state() {
+    use euhedral_core::frames::RunnableFrame;
+    use euhedral_core::generics::LatticeSource;
+    let gpu = gpu_with_kernels();
+    let (pool, mut s) = lanes(&gpu, &["a"]);
+    let completions = euhedral_graph::Completions::new(&pool);
+    completions.complete();
+    let stream = s.remove(0);
+    let refused = euhedral_gpu::retire_into_with(stream, 41u32, &completions, |_, _, _| {
+        RunnableFrame::new(1, Arc::new(|| {})).into_box()
+    });
+    let Err(error) = refused else {
+        panic!("a complete source accepted a retirement")
+    };
+    assert!(
+        matches!(error.error, GpuError::Invalid(_)),
+        "{:?}",
+        error.error
+    );
+    assert_eq!(error.state, 41, "the state came back");
+    assert_eq!(error.stream.outstanding_tickets(), 0, "nothing was armed");
+    assert_eq!(completions.pending(), 0);
+}
+
 // ---- lanes at reserved ids, and the priority option -------------------------------------------------------------
 
 #[test]

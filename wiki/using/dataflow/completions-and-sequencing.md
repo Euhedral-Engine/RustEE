@@ -8,7 +8,7 @@ Attach `Arc<Completions>` to a lattice via `ControlPlaneLattice::add_upstream(co
 
 | Registration Method | Condition | Behavior |
 |---|---|---|
-| `after_marker(marker, frame)` | `LanePool::reached(marker)` | Emits `frame` once the device lane passes `marker`. Refused (frame leaked and counted in `leaked_unreached`, debug-panics) if constructed via `Completions::without_lanes()`. |
+| `after_marker(marker, frame)` | `LanePool::reached(marker)` | Emits `frame` once the device lane passes `marker`. Refused with `CompletionRefused` (reason `NoLanes`; marker and frame returned untouched) if constructed via `Completions::without_lanes()`. |
 | `at(deadline, frame) -> TimerHandle` | `Completions::now() >= deadline` | Emits `frame` on the first reap at or after `deadline`. Calling `TimerHandle::cancel()` removes the timer on the next poll; dropping `TimerHandle` without `cancel()` leaves the timer armed. |
 | `after(ready, frame)` | `Ready::is_ready()` | Queries a non-blocking [`Ready`](../../../euhedral-graph/src/completions.rs) token once per reap until ready. |
 | `register(pending)` | `Pending::poll() -> Option<FrameBox>` | Polls a stateful [`Pending`](../../../euhedral-graph/src/completions.rs) operation until it constructs and yields its continuation frame. |
@@ -27,7 +27,7 @@ When driving `Completions` outside a lattice (for example in unit tests), call `
 `Completions::new(&lanes)` holds its [`LanePool`](../../../euhedral-graph/src/lanes.rs) **weakly** so the pool's owner -- not whichever worker drops the source last -- destroys device lanes on its own thread. Follow this exact shutdown sequence:
 
 1. Stop submitting new marker registrations and let existing ones emit until `completions.pending() == 0`.
-2. Call `completions.complete()`. This appends a `Closed` marker and stops pushing poll frames: registrations racing behind `Closed` cancel via `do_finally`, while any registrations still ahead of `Closed` are no longer polled automatically. Registering *after* `complete()` cancels the entry immediately and panics in debug builds.
+2. Call `completions.complete()`. This appends a `Closed` marker and stops pushing poll frames: registrations racing behind `Closed` are given up (dead-letter queue or plain drop, no lifecycle method), while any registrations still ahead of `Closed` are no longer polled automatically. Registering *after* `complete()` is refused: `after`, `after_marker`, `after_retired`, `at` and `register` return `Err(CompletionRefused)` with the frame and inputs untouched.
 3. Drop the `LanePool` (when using a typed `LanePool<L>`, bind `let queues = typed_pool.as_queues();` and keep `queues` alive alongside `typed_pool` until `completions.complete()` -- never pass a temporary `&typed_pool.as_queues()` to `Completions::new`, as `as_queues()` allocates a fresh `Arc<LanePool>` whose immediate drop expires `Completions`'s `Weak<LanePool>` and leaks every marker registration).
 4. Release the underlying device.
 

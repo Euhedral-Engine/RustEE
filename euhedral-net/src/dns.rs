@@ -1933,11 +1933,13 @@ mod async_resolver {
             };
             let raw = raw_sock(&sock);
 
-            let timer = state.timers.as_ref().map(|timers| {
-                timers.at(
-                    attempt_deadline,
-                    AttemptTimerFrame::into_box(self, query_id, family_idx, attempt_gen),
-                )
+            let timer = state.timers.as_ref().and_then(|timers| {
+                timers
+                    .at(
+                        attempt_deadline,
+                        AttemptTimerFrame::into_box(self, query_id, family_idx, attempt_gen),
+                    )
+                    .ok()
             });
 
             {
@@ -2336,11 +2338,13 @@ mod async_resolver {
             };
             let raw = raw_sock(&sock);
             let attempt_gen = state.next_attempt_gen();
-            let timer = state.timers.as_ref().map(|timers| {
-                timers.at(
-                    attempt_deadline,
-                    AttemptTimerFrame::into_box(self, query_id, family_idx, attempt_gen),
-                )
+            let timer = state.timers.as_ref().and_then(|timers| {
+                timers
+                    .at(
+                        attempt_deadline,
+                        AttemptTimerFrame::into_box(self, query_id, family_idx, attempt_gen),
+                    )
+                    .ok()
             });
 
             {

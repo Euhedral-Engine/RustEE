@@ -81,16 +81,18 @@ fn start(device: &FakeContext, add: u32) -> (Round, Vec<u8>) {
     let copied = streams[1].mark().unwrap();
     let completions = Completions::new(&pool);
     let emitted = Arc::new(AtomicU32::new(0));
-    completions.after_marker(
-        copied,
-        RunnableFrame::new(1, {
-            let emitted = emitted.clone();
-            Arc::new(move || {
-                emitted.fetch_add(1, Ordering::AcqRel);
+    completions
+        .after_marker(
+            copied,
+            RunnableFrame::new(1, {
+                let emitted = emitted.clone();
+                Arc::new(move || {
+                    emitted.fetch_add(1, Ordering::AcqRel);
+                })
             })
-        })
-        .into_box(),
-    );
+            .into_box(),
+        )
+        .unwrap();
     gpu.run_until_idle();
     let round = Round {
         gpu,

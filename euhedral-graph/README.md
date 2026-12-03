@@ -88,9 +88,8 @@ before dropping the pool. `at`, `after`, `register` and `after_retired` do not n
 `Completions::without_lanes()` builds one with
 none, for a program with no device open (or between closing one and opening the next) that still runs frames at
 deadlines and registers its own pending work. On it `at`, `after`, `register` and `after_retired` work as on any other;
-`after_marker` has no lane to read and refuses its frame like a refused marker not reached: the frame is leaked and
-counted in `leaked_unreached` (the lane the marker names may still use what it holds), not counted by `pending`, and
-debug builds panic. `Completions::now()` reads the source's clock (the wall clock by default, or the `StepClock` given to `Completions::with_step_clock` under feature `testing` for deterministic timer tests with no wall-clock waits). A timer is never emitted before its deadline and goes out in the first reap at or after it; timers
+`after_marker` has no lane to read and refuses the registration with `CompletionRefusal::NoLanes`: the marker and the
+frame come back to the caller in the `CompletionRefused`, untouched, with nothing counted. `Completions::now()` reads the source's clock (the wall clock by default, or the `StepClock` given to `Completions::with_step_clock` under feature `testing` for deterministic timer tests with no wall-clock waits). A timer is never emitted before its deadline and goes out in the first reap at or after it; timers
 due in one reap go out in registration order, not sorted by deadline.
 
 Continuations are emitted in registration order, so frames on one ordered lane keep that order, whatever each waits on
@@ -112,8 +111,11 @@ notifies downstream once, and stops further poll-frame pushes: entries behind th
 `complete()`) are given up (no lifecycle method runs: sent to the dead-letter queue given to `Completions::with_dead_letters` while alive, else dropped plainly) by the next `reap`, a sweep,
 or the last drop, and any entries still pending ahead of it stay until polled by hand or canceled when
 the last reference to the source drops (leaking unreached markers and unarrived retirement cells, and
-dropping `Pending`). Registering *after* `complete()` is a bug that cancels the entry immediately and
-panics in debug builds. `lateness_us()` reports how late emissions were: the cost of finding completions
+dropping `Pending`). Registering *after* `complete()` is refused: `after`, `after_marker`, `after_retired`, `at` and
+`register` return `Err(CompletionRefused)` with `CompletionRefusal::Complete`, which holds exactly what the caller passed
+(the frame and its `Ready`, marker, `RetireCell` or `Pending`; `into_inner` takes it back). The refusal runs no lifecycle
+method, drops nothing and counts nothing: the caller decides what becomes of the frame. A registration that races
+`complete()` and sees the flag late is given up as above. `lateness_us()` reports how late emissions were: the cost of finding completions
 by polls.
 
 **Who does what.** `request` and `pull` hand out the continuations that are ready, within the demand, and query no
@@ -175,7 +177,7 @@ for seq in [1u32, 2, 0] {
     // One chain for each item (the id): frames of one chain come out in registration order, so items that may
     // finish in any order are not one chain.
     let continuation = RunnableFrame::new(7 + u64::from(seq), tasks[seq as usize].clone()).into_box();
-    completions.at(Instant::now(), continuation);
+    completions.at(Instant::now(), continuation).expect("the source is not complete");
     while completions.pending() > 0 {
         completions.reap();
         completions.pull(
@@ -378,11 +380,11 @@ frame with `SourceCompleted`, and a panicked query's with `QueryPanicked`) when 
 (`Completions::with_dead_letters`, `LaneSource::with_dead_letters`; the default is none).
 
 **A closed `Completions` source.** A quantum that waits for a retirement or a marker registers a frame with the
-`Completions` source. A source that is closed refuses the registration and leaks the frame, as it documents (device work
-may still read what the frame holds, so it is never freed under it): the quantum never retires and `live()` keeps counting
-it, and debug builds panic at the registration (`debug_assert!` in `Completions`), which unwinds into the frame's
-contained end or into the consumer's drop of a `QuantumRef`. This holds for a quantum started after the close as for one
-in flight, and it is the safety rule that stays. Whether quanta retire at shutdown is the consumer's policy, not
+`Completions` source. A source that is closed refuses the registration and hands the frame back; the graph leaks a
+refused marker or retirement frame and counts it in `leaked_unreached` (device work may still read what the frame holds,
+so it is never freed under it), and drops a refused `Ready` or wake-up registration plainly: the quantum never retires
+and `live()` keeps counting it. This holds for a quantum started after the close as for one in flight, and it is the
+safety rule that stays. Whether quanta retire at shutdown is the consumer's policy, not
 RustEE's: to have every quantum retire, stop starting quanta and complete `Completions` only after `live() == 0`.
 
 **Lanes at drop.** A graph lets go of the runtime's lanes before it drops its stages. The graph's shared state drops its
