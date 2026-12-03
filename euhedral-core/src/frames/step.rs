@@ -13,37 +13,28 @@ type Observer<T> = Box<dyn FnOnce(T) + Send>;
 pub enum NextStep<S: Stepper> {
     /// Re-offer the frame to the stepper's sink with `routing_hash` in its header.
     Advance { routing_hash: u64 },
-    /// Hand the frame to the parker.
-    Park(S::Parker),
     /// End the frame with this terminal value.
     Finish(S::Terminal),
 }
 
-/// Takes a parked [`StepFrame`]: the owner of the event the frame waits for.
-pub trait Parker<S: Stepper>: Send {
-    /// Takes the frame as it is. The parker offers it again, or ends it, when the event arrives.
-    fn park(self, frame: TypedFrame<StepFrame<S>>);
-}
-
 /// The step body and the state machine of a [`StepFrame`].
 pub trait Stepper: Sized + Send + 'static {
-    /// Who a parked frame is handed to.
-    type Parker: Parker<Self>;
     /// What the frame's observer receives when the frame ends.
     type Terminal: Send + 'static;
 
     /// Runs the current step.
     fn execute_step(&mut self) -> Result<(), FrameError>;
 
-    /// Decides what follows the step that just ran. `header` is the frame's own. A dead frame
-    /// (`alive` false) must finish: it gets no forward work.
-    fn next_step(&mut self, header: &FrameHeader, alive: bool) -> NextStep<Self>;
+    /// Decides what follows the step that just ran. `header` is the frame's own. Only called for a
+    /// frame that is alive.
+    fn next_step(&mut self, header: &FrameHeader) -> NextStep<Self>;
 
     /// The sink [`NextStep::Advance`] offers the frame to.
     fn sink(&self) -> Arc<dyn FrameSink>;
 
-    /// The terminal value of a frame its sink refused; `alive` is the frame's state after the refusal.
-    fn refused(&mut self, alive: bool) -> Self::Terminal;
+    /// The terminal value of a frame that cannot go on: dead (`alive` false) when it reached
+    /// `do_finally`, or refused by its sink (`alive` is its state after the refusal).
+    fn abandoned(&mut self, alive: bool) -> Self::Terminal;
 
     /// The terminal value of a frame whose step failed with `error`.
     fn failed(&mut self, error: FrameError) -> Self::Terminal;
@@ -60,11 +51,13 @@ pub trait Stepper: Sized + Send + 'static {
 /// [`do_finally`](Frame::do_finally). `do_finally` asks the stepper what follows:
 /// - `Advance` rewrites the routing hash in place and re-offers the same frame. A sink that refuses
 ///   returns the frame untouched, and the frame then finishes here with the stepper's
-///   [`refused`](Stepper::refused) terminal.
-/// - `Park` hands the typed frame to the parker.
+///   [`abandoned`](Stepper::abandoned) terminal.
 /// - `Finish` resets the stepper, returns the frame to its pool, then gives the terminal to the
 ///   observer and runs the completion, in that order. The completion runs even if the observer
 ///   panics. Nothing touches the frame after it is back in the pool.
+///
+/// A frame that is not alive when `do_finally` runs finishes the same way with the stepper's
+/// [`abandoned`](Stepper::abandoned) terminal: `next_step` is never asked and nothing is re-offered.
 ///
 /// A dropped frame is only dropped: no observer, no completion.
 pub struct StepFrame<S: Stepper> {
@@ -118,7 +111,7 @@ impl<S: Stepper> StepFrame<S> {
         if alive && frame.observer.is_none() {
             log::error!("Could not offer the next step of a frame");
         }
-        let terminal = frame.stepper.refused(alive);
+        let terminal = frame.stepper.abandoned(alive);
         Self::finish(frame, terminal);
     }
 
@@ -151,11 +144,13 @@ impl<S: Stepper> Frame for StepFrame<S> {
     }
 
     fn do_finally(mut frame: TypedFrame<Self>) {
-        let alive = frame.is_alive();
+        if !frame.is_alive() {
+            let terminal = frame.stepper.abandoned(false);
+            return Self::finish(frame, terminal);
+        }
         let (header, body) = frame.parts_mut();
-        match body.stepper.next_step(header, alive) {
+        match body.stepper.next_step(header) {
             NextStep::Advance { routing_hash } => Self::advance(frame, routing_hash),
-            NextStep::Park(parker) => parker.park(frame),
             NextStep::Finish(terminal) => Self::finish(frame, terminal),
         }
     }

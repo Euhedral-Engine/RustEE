@@ -50,11 +50,11 @@
 //! [`StepFrame`] is the one frame lifecycle for work done in steps, each step a separate dispatch.
 //! The work is a [`Stepper`]: [`execute_step`](Stepper::execute_step) runs a step, and
 //! [`next_step`](Stepper::next_step) returns a [`NextStep`] after it: `Advance` re-offers the same
-//! frame to the stepper's sink with a new routing hash and no pool traffic, `Park` hands the typed
-//! frame to a [`Parker`], and `Finish` returns the frame to its pool, gives the terminal value to the
-//! observer, then runs the completion. A dead frame gets `do_finally` too; its stepper must finish it.
-//! A sink that refuses an `Advance` returns the frame untouched, and the frame finishes in core with
-//! [`refused`](Stepper::refused). [`PipelineFrame`] is a `StepFrame` over [`PipelineStepper`].
+//! frame to the stepper's sink with a new routing hash and no pool traffic, and `Finish` returns the
+//! frame to its pool, gives the terminal value to the observer, then runs the completion. A dead
+//! frame gets `do_finally` too: core finishes it without asking for a next step. A sink that refuses
+//! an `Advance` returns the frame untouched, and the frame finishes in core too, with the stepper's
+//! [`abandoned`](Stepper::abandoned) terminal. [`PipelineFrame`] is a `StepFrame` over [`PipelineStepper`].
 
 mod array;
 mod benchmark;
@@ -70,9 +70,9 @@ pub use benchmark::BenchmarkFrame;
 pub use callback::{Callback, CallbackFrame, CallbackReceiver};
 pub use collection::CollectionFrame;
 pub use dummy::DummyFrame;
-pub use pipeline::{NoPark, Outcome, PipelineBuilder, PipelineFrame, PipelineStepper, Status};
+pub use pipeline::{Outcome, PipelineBuilder, PipelineFrame, PipelineStepper, Status};
 pub use runnable::{RunnableFrame, Task};
-pub use step::{Completion, NextStep, Parker, StepFrame, Stepper};
+pub use step::{Completion, NextStep, StepFrame, Stepper};
 
 use crate::flow_control::RoutingPolicy;
 use euhedral_data_structures::queues::{CompactPointer, PointerSlot};

@@ -1,6 +1,5 @@
 use super::{
-    Failure, FrameError, FrameHeader, NextStep, Parker, StepFrame, Stepper, TypedFrame,
-    randomized_hash,
+    Failure, FrameError, FrameHeader, NextStep, StepFrame, Stepper, TypedFrame, randomized_hash,
 };
 use crate::generics::FrameSink;
 use crate::impls::{FrameFactory, FrameManager, Recycler};
@@ -215,7 +214,6 @@ impl<I: Send + 'static> PipelineStepper<I> {
 }
 
 impl<I: Send + 'static> Stepper for PipelineStepper<I> {
-    type Parker = NoPark;
     type Terminal = Outcome;
 
     /// Runs the current stage: transforms the value, filters it, and passes it to the next stage or,
@@ -245,10 +243,9 @@ impl<I: Send + 'static> Stepper for PipelineStepper<I> {
         Ok(())
     }
 
-    /// Ends the chain if it was killed, cancelled, filtered or consumed; otherwise moves to the next
-    /// stage.
-    fn next_step(&mut self, header: &FrameHeader, alive: bool) -> NextStep<Self> {
-        if !alive || self.cancelled {
+    /// Ends the chain if it was cancelled, filtered or consumed; otherwise moves to the next stage.
+    fn next_step(&mut self, header: &FrameHeader) -> NextStep<Self> {
+        if self.cancelled {
             NextStep::Finish(Outcome::Cancelled)
         } else if self.filtered {
             NextStep::Finish(Outcome::Filtered)
@@ -267,8 +264,9 @@ impl<I: Send + 'static> Stepper for PipelineStepper<I> {
         Arc::clone(&self.definition.sink)
     }
 
-    /// A rejected chain ends as cancelled if it has been killed meanwhile, and as failed otherwise.
-    fn refused(&mut self, alive: bool) -> Outcome {
+    /// A dead chain, or a rejected one killed meanwhile, ends as cancelled; a rejected live one as
+    /// failed.
+    fn abandoned(&mut self, alive: bool) -> Outcome {
         if alive {
             Outcome::Failed("could not enqueue the next pipeline stage".into())
         } else {
@@ -292,15 +290,6 @@ impl<I: Send + 'static> Stepper for PipelineStepper<I> {
         self.data = None;
         self.filtered = false;
         self.cancelled = false;
-    }
-}
-
-/// The parker of a pipeline, which never parks.
-pub enum NoPark {}
-
-impl<I: Send + 'static> Parker<PipelineStepper<I>> for NoPark {
-    fn park(self, _frame: TypedFrame<PipelineFrame<I>>) {
-        match self {}
     }
 }
 
