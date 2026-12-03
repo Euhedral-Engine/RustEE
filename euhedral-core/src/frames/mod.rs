@@ -72,6 +72,7 @@ pub use collection::CollectionFrame;
 pub use dummy::DummyFrame;
 pub use pipeline::{Outcome, PipelineBuilder, PipelineFrame, PipelineStepper, Status};
 pub use runnable::{RunnableFrame, Task};
+pub(crate) use step::Terminate;
 pub use step::{Completion, NextStep, StepFrame, Stepper};
 
 use crate::flow_control::RoutingPolicy;
