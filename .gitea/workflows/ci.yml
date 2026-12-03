@@ -688,8 +688,6 @@ jobs:
       IO: ${{ needs.changes.outputs.euhedral_io }}
       MEMORY: ${{ needs.changes.outputs.euhedral_memory }}
       GPU: ${{ needs.changes.outputs.euhedral_gpu }}
-      # Windows' revocation check does not use the egress proxy yet, so cargo's downloads fail; remove with euhedral/forge#739.
-      CARGO_HTTP_CHECK_REVOKE: "false"
     steps:
       - uses: actions/checkout@v4
 
@@ -740,9 +738,6 @@ jobs:
     defaults:
       run:
         shell: bash
-    env:
-      # Windows' revocation check does not use the egress proxy yet, so downloads fail; remove with euhedral/forge#739.
-      CARGO_HTTP_CHECK_REVOKE: "false"
     steps:
       - uses: actions/checkout@v4
 
