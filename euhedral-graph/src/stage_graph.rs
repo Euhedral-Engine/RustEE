@@ -1626,8 +1626,8 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Stepping for R
         }
     }
 
-    fn give_up(self: Arc<Self>) {
-        Run::give_up(self);
+    fn give_up(self: Arc<Self>, lost: Kind) {
+        Run::give_up(self, lost);
     }
 
     fn release_header(&self) -> FrameHeader {
@@ -2316,7 +2316,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
     ) {
         self.core.publish(Work {
             header,
-            live: Live::new(self.clone(), kind.counted()),
+            live: Live::new(self.clone(), kind.lost().map(|_| kind)),
             kind,
             wait,
             holds,
@@ -2335,18 +2335,25 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         );
     }
 
-    /// A frame that held one of this run's live counts was dropped without ending (a source gave it up, or the lake
-    /// that held it closed): the quantum fails, and the count is dropped by a frame of its own, a work item that
-    /// holds it as a plain value. A lake that refuses that too (it is closed) loses the quantum: the item is leaked,
-    /// never dropped.
-    fn give_up(self: Arc<Self>) {
-        self.fail(
-            StageId(0),
-            StageError::Fatal("a frame holding the quantum's live count was given up".into()),
-        );
+    /// A frame of this run was dropped without ending (a source gave it up, or the lake that held it closed): the
+    /// quantum fails, and what the frame stood for (`lost`: the drop of its live count, or a step of the retirement)
+    /// is done by a frame of its own, a work item that holds the run as a plain value. The stage the frame worked for
+    /// is blamed when it worked for one; a frame of the quantum's end blames the device. A lake that refuses the item
+    /// too (it is closed) loses the quantum: the item is leaked, never dropped.
+    fn give_up(self: Arc<Self>, lost: Kind) {
+        match lost.stage() {
+            Some(stage) => self.fail(
+                stage,
+                StageError::Fatal("a frame of the stage was given up".into()),
+            ),
+            None => self.fail_device("a frame of the quantum was given up".into()),
+        }
         let core = self.core.clone();
         let hash = mix_with_zero_check(core.next_seed());
-        if let Err(work) = core.backend.offer_work(hash, StageWork::Release(self)) {
+        if let Err(work) = core.backend.offer_work(
+            hash,
+            StageWork::Release(self, lost.lost().unwrap_or(Kind::Release)),
+        ) {
             mem::forget(work);
         }
     }
@@ -3709,12 +3716,26 @@ enum Kind {
 }
 
 impl Kind {
-    /// Whether a frame of this kind holds one of its run's live counts.
-    fn counted(self) -> bool {
-        !matches!(
-            self,
-            Self::Idle | Self::Boundary | Self::Retire | Self::Retired | Self::Release
-        )
+    /// What a frame of this kind that is dropped without ending leaves undone, as a kind of frame that does it: the
+    /// drop of the live count a counted frame holds ([`Kind::Release`]), or the end of the quantum's retirement that
+    /// an uncounted frame stands for, which only that frame can reach. `None` for a frame that stands for nothing.
+    fn lost(self) -> Option<Self> {
+        match self {
+            Self::Idle | Self::Release => None,
+            Self::Boundary | Self::Retire | Self::Retired => Some(self),
+            _ => Some(Self::Release),
+        }
+    }
+
+    /// The stage a frame of this kind works for.
+    fn stage(self) -> Option<StageId> {
+        match self {
+            Self::Stage(stage)
+            | Self::Completions(stage)
+            | Self::HostWork(stage)
+            | Self::Retry(stage) => Some(stage),
+            _ => None,
+        }
     }
 }
 
@@ -3739,7 +3760,7 @@ trait Stepping: Send + Sync {
     /// Registers `wait` for `frame` with the completions: hands the frame back if they refuse.
     fn park(&self, wait: Wait, host: Arc<HostBack>, frame: FrameBox) -> Result<(), FrameBox>;
     /// A frame that held a live count was dropped without ending.
-    fn give_up(self: Arc<Self>);
+    fn give_up(self: Arc<Self>, lost: Kind);
     /// The header of a [`Kind::Release`] frame.
     fn release_header(&self) -> FrameHeader;
 }
@@ -3752,14 +3773,15 @@ trait Stepping: Send + Sync {
 #[derive(Default)]
 struct Live {
     run: Option<Arc<dyn Stepping>>,
-    counted: bool,
+    /// The kind of the frame, while the frame stands for something it has not done.
+    lost: Option<Kind>,
 }
 
 impl Live {
-    fn new(run: Arc<dyn Stepping>, counted: bool) -> Self {
+    fn new(run: Arc<dyn Stepping>, lost: Option<Kind>) -> Self {
         Self {
             run: Some(run),
-            counted,
+            lost,
         }
     }
 
@@ -3769,17 +3791,15 @@ impl Live {
 
     /// The run, with the count (if any) now the caller's to drop.
     fn take(&mut self) -> Option<Arc<dyn Stepping>> {
-        self.counted = false;
+        self.lost = None;
         self.run.take()
     }
 }
 
 impl Drop for Live {
     fn drop(&mut self) {
-        if self.counted
-            && let Some(run) = self.run.take()
-        {
-            run.give_up();
+        if let (Some(kind), Some(run)) = (self.lost.take(), self.run.take()) {
+            run.give_up(kind);
         }
     }
 }
@@ -3830,9 +3850,10 @@ struct Work {
 enum StageWork {
     /// A frame to make.
     Frame(Work),
-    /// The live count of a frame that was given up, as a plain value: dropping it drops nothing, so a lake that
+    /// What a frame that was given up stood for (its live count, or a step of the retirement), as a plain value:
+    /// dropping it drops nothing, so a lake that
     /// refuses it cannot loop.
-    Release(Arc<dyn Stepping>),
+    Release(Arc<dyn Stepping>, Kind),
 }
 
 /// The one frame type of a graph, pooled: a stage, an arrival, a boundary or a retirement, by its [`Kind`].
@@ -4001,11 +4022,11 @@ fn frame_factory(recycler: Recycler<GraphFrame>) -> FrameFactory<StageWork, Grap
                 step.fill(work);
                 StepFrame::new(header, step, recycler.clone())
             }
-            StageWork::Release(run) => {
+            StageWork::Release(run, kind) => {
                 let header = run.release_header();
                 let mut step = GraphStep::new(park.clone());
-                step.live = Live::new(run, false);
-                step.kind = Kind::Release;
+                step.live = Live::new(run, None);
+                step.kind = kind;
                 StepFrame::new(header, step, recycler.clone())
             }
         },
@@ -4014,11 +4035,11 @@ fn frame_factory(recycler: Recycler<GraphFrame>) -> FrameFactory<StageWork, Grap
                 *frame.header_mut() = mem::replace(&mut work.header, FrameHeader::new(0));
                 frame.stepper_mut().fill(work);
             }
-            StageWork::Release(run) => {
+            StageWork::Release(run, kind) => {
                 *frame.header_mut() = run.release_header();
                 let step = frame.stepper_mut();
-                step.live = Live::new(run, false);
-                step.kind = Kind::Release;
+                step.live = Live::new(run, None);
+                step.kind = kind;
             }
         },
     )
@@ -4418,6 +4439,26 @@ mod tests {
         }
         assert_eq!(graph.live(), 0);
         assert!(source.is_complete(), "the source never completed");
+    }
+
+    #[test]
+    fn a_boundary_wait_whose_marker_query_panics_still_retires_its_quantum() {
+        let h = Harness::new(1);
+        let graph = h.graph(&[(None, &[0], Act::Submit)], &[]);
+        let _ = graph.start(1, alive(), Vec::new());
+        // The stage ran, and the quantum's boundary waits for the lane's marker.
+        while h.runtime.completions.pending() == 0 {
+            assert!(h.pump_once(), "the boundary never waited");
+        }
+        h.hands[0].panics.store(true, Ordering::Release);
+        h.finish_lanes();
+        h.pump();
+        assert!(
+            !h.retired(1).is_empty(),
+            "the quantum never retired: live = {}",
+            graph.live()
+        );
+        assert_eq!(graph.live(), 0);
     }
 
     #[test]
