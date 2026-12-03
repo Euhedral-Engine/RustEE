@@ -17,8 +17,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use common::cuda_support::{Pinned, device_word, gpu, module, wait_until};
+use euhedral_core::frames::Failure;
 use euhedral_core::frames::{DummyFrame, FrameBox};
-use euhedral_core::generics::{FrameSink, LatticeSource};
+use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_data_structures::queues::{Consumer, MpmcQueue, Multi, Producer};
 use euhedral_gpu::cuda::{CudaKernel, CudaQueue};
 use euhedral_gpu::{
@@ -138,12 +139,36 @@ impl DeviceQueueExt for CudaQueue {
     }
 }
 
-struct Sink(Producer<FrameBox, Multi>);
+/// The receiver of the graph's source: the frames a `request` delivers wait in its queue for the workers.
+struct Collect(Producer<FrameBox, Multi>);
 
-impl FrameSink for Sink {
-    fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
-        self.0.offer(frame)
+impl LatticeTerminal for Collect {
+    fn add_upstream(&self, _: Arc<dyn LatticeSource>) {}
+}
+
+impl LatticeReceiver for Collect {
+    fn push(&self, frame: FrameBox) {
+        assert!(self.0.offer(frame).is_ok(), "the delivery queue has room");
     }
+
+    fn on_complete(&self) {}
+
+    fn on_error(&self, _: Failure) {}
+}
+
+/// A frame the graph's source holds, else one of the completions; else a request of the source, which delivers its
+/// frame to the receiver's queue.
+fn refill(source: &dyn LatticeSource, completions: &Completions) -> Option<FrameBox> {
+    let mut frame = None;
+    source.pull(&mut |f| frame = Some(f), &mut |_| false, 1);
+    if frame.is_none() {
+        completions.reap();
+        completions.pull(&mut |f| frame = Some(f), &mut |_| false, 1);
+    }
+    if frame.is_none() {
+        source.request(1);
+    }
+    frame
 }
 
 fn run_frame(frame: FrameBox) {
@@ -241,7 +266,7 @@ fn stages_submit_on_their_lanes_and_the_boundary_covers_both() {
     const QUANTA: usize = 64;
     let outcomes = Arc::new(Mutex::new(Vec::new()));
     let log = outcomes.clone();
-    let graph = StageGraph::new(
+    let graph = StageGraph::new_unattached(
         spec,
         vec![
             Arc::new(Steps {
@@ -256,7 +281,6 @@ fn stages_submit_on_their_lanes_and_the_boundary_covers_both() {
             }),
         ],
         GraphRuntime {
-            stages: Arc::new(Sink(queue.producer())),
             completions: completions.clone(),
             lanes: lanes.pool.clone(),
             retries: Arc::default(),
@@ -265,19 +289,32 @@ fn stages_submit_on_their_lanes_and_the_boundary_covers_both() {
         move |_work, outcome| lock(&log).push(outcome),
     )
     .unwrap();
+    let source = graph.source().expect("an unattached graph has a source");
+    source
+        .clone()
+        .add_downstream(Arc::new(Collect(queue.producer())));
+    let gate = Arc::new(Mutex::new(()));
     let done = Arc::new(AtomicBool::new(false));
     let workers: Vec<_> = (0..4)
         .map(|_| {
-            let (frames, completions, done) = (frames.clone(), completions.clone(), done.clone());
+            let (frames, completions, source, gate, done) = (
+                frames.clone(),
+                completions.clone(),
+                source.clone(),
+                gate.clone(),
+                done.clone(),
+            );
             std::thread::spawn(move || {
                 while !done.load(Ordering::Acquire) {
                     if let Some(frame) = frames.poll() {
                         run_frame(frame);
                         continue;
                     }
-                    let mut frame = None;
-                    completions.reap();
-                    completions.pull(&mut |f| frame = Some(f), &mut |_| false, 1);
+                    // One thread at a time is inside the source.
+                    let frame = {
+                        let _one = lock(&gate);
+                        refill(&*source, &completions)
+                    };
                     match frame {
                         Some(frame) => run_frame(frame),
                         None => std::thread::yield_now(),
@@ -475,11 +512,10 @@ fn what_stages_hold_is_released_by_their_hooks_once_per_quantum() {
             }) as Arc<dyn Stage<Held, CudaQueue>>
         })
         .collect();
-    let graph = StageGraph::new(
+    let graph = StageGraph::new_unattached(
         spec,
         stages,
         GraphRuntime {
-            stages: Arc::new(Sink(queue.producer())),
             completions: completions.clone(),
             lanes: lanes.pool.clone(),
             retries: Arc::default(),
@@ -488,19 +524,32 @@ fn what_stages_hold_is_released_by_their_hooks_once_per_quantum() {
         move |_held, outcome| lock(&log).push(outcome),
     )
     .unwrap();
+    let source = graph.source().expect("an unattached graph has a source");
+    source
+        .clone()
+        .add_downstream(Arc::new(Collect(queue.producer())));
+    let gate = Arc::new(Mutex::new(()));
     let done = Arc::new(AtomicBool::new(false));
     let workers: Vec<_> = (0..4)
         .map(|_| {
-            let (frames, completions, done) = (frames.clone(), completions.clone(), done.clone());
+            let (frames, completions, source, gate, done) = (
+                frames.clone(),
+                completions.clone(),
+                source.clone(),
+                gate.clone(),
+                done.clone(),
+            );
             std::thread::spawn(move || {
                 while !done.load(Ordering::Acquire) {
                     if let Some(frame) = frames.poll() {
                         run_frame(frame);
                         continue;
                     }
-                    let mut frame = None;
-                    completions.reap();
-                    completions.pull(&mut |f| frame = Some(f), &mut |_| false, 1);
+                    // One thread at a time is inside the source.
+                    let frame = {
+                        let _one = lock(&gate);
+                        refill(&*source, &completions)
+                    };
                     match frame {
                         Some(frame) => run_frame(frame),
                         None => std::thread::yield_now(),
