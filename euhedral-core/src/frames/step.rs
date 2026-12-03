@@ -8,7 +8,7 @@ use std::sync::Arc;
 pub type Completion = Arc<dyn Fn() + Send + Sync>;
 
 /// A handle a [`StepFrame`] holds in place of a boxed observer, so installing it allocates nothing.
-pub trait Terminate<T>: Send + Sync {
+pub(crate) trait Terminate<T>: Send + Sync {
     /// The frame ended with `terminal`. Runs after the frame is back in its pool.
     fn finish(self: Arc<Self>, terminal: T);
 
@@ -126,10 +126,11 @@ impl<S: Stepper> StepFrame<S> {
         self.observer = Some(Observer::Once(Box::new(observer)));
     }
 
-    /// Installs `handle` as the observer: it receives the terminal value like
+    /// Installs `handle` as the observer, for a handle only the crate's own owner of the frame holds, so no other holder can end the
+    /// frame's observation: it receives the terminal value like
     /// [`observe`](Self::observe)'s, without a box, and is told it was abandoned if the frame is
     /// dropped or recycled before it ends.
-    pub fn observe_with(&mut self, handle: Arc<impl Terminate<S::Terminal> + 'static>) {
+    pub(crate) fn observe_with(&mut self, handle: Arc<impl Terminate<S::Terminal> + 'static>) {
         self.observer = Some(Observer::Handle(Handle(Some(handle))));
     }
 

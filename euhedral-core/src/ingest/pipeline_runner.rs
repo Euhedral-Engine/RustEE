@@ -42,7 +42,14 @@ impl<I> Error for AdmissionClosed<I> {}
 /// completes, with one completer and one reader). Nothing waits: [`take`](Self::take) is `None` until the chain has ended.
 ///
 /// An outcome that is not a failure is a pointer to a static, so publishing it allocates nothing; a failure is boxed. A slot whose
-/// chain has ended returns to its runner's pool, and the runner reuses it once no reader holds it any more.
+/// chain has ended returns to its runner's pool, and the runner reuses it once no reader holds it any more. A slot a reader still
+/// holds is not reused: the runner drops it from the pool, and the next submission allocates a new one.
+///
+/// A reader can only check and take: nothing public publishes into a slot.
+///
+/// ```compile_fail
+/// use euhedral_core::frames::Terminate;
+/// ```
 ///
 /// A chain that is dropped without ending (a lattice closed under it) publishes [`Outcome::Cancelled`], so a reader never has to
 /// infer that nothing is coming.

@@ -118,7 +118,7 @@
   "seeds": 1,
   "commands": [
    "cargo miri test -p euhedral-core --lib -- frames::step",
-   "cargo miri test -p euhedral-core --lib -- --exact ingest::pipeline_runner::tests::a_slot_is_reused_only_once_its_reader_let_go",
+   "cargo miri test -p euhedral-core --lib -- --exact ingest::pipeline_runner::tests::a_slot_is_reused_only_once_its_reader_let_go ingest::pipeline_runner::tests::a_failure_outcome_is_freed_whether_taken_or_left_for_the_next_chain",
    "cargo miri test -p euhedral-core --lib -- flow_control::edge::tests::close_while_pushing flow_control::edge::tests::a_closed_edge_refuses flow_control::edge::tests::a_receiver_refused --skip flow_control::edge::tests::close_while_pushing_finishes_or_delivers_every_frame",
    "cargo miri test -p euhedral-core --lib -- flow_control::vertex::tests::pushes_racing --skip flow_control::vertex::tests::pushes_racing_remaps_always_reach_an_open_downstream --skip flow_control::vertex::tests::pushes_racing_remaps_reach_only_validated_downstreams",
    "cargo miri test -p euhedral-core --lib -- flow_control::vertex::tests::the_last_reader flow_control::vertex::tests::a_panicking_routing_function flow_control::vertex::tests::close_retirements --skip flow_control::vertex::tests::the_last_reader_of_a_retired_generation_closes_its_dropped_downstreams_once"
