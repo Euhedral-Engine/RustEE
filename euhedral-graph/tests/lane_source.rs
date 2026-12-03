@@ -9,10 +9,11 @@
 mod common;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier};
+use std::time::Duration;
 
-use common::{Job, Rig, lock};
+use common::{Job, Rendezvous, Rig, lock};
 use euhedral_core::frames::{Failure, FrameBox};
 use euhedral_core::generics::{AbstractExecutor, LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_core::impls::DefaultExecutor;
@@ -45,12 +46,12 @@ fn awaits(rig: &Rig, lane: u16) -> usize {
 fn deliver_to_a_lane_lands_in_that_lanes_own_intake_only() {
     let rig = Rig::new(2, &[]);
     rig.deliver(rig.job(1).frame(), rig.lane(1));
-    rig.sources[0].request(10);
+    rig.request(0, 10);
     assert!(
         rig.probe.ran().is_empty(),
         "lane 0 does not see lane 1's work"
     );
-    rig.sources[1].request(10);
+    rig.request(1, 10);
     assert_eq!(rig.probe.ran(), vec![1]);
     assert_eq!(rig.received(1), vec![1]);
 }
@@ -63,12 +64,12 @@ fn deliver_to_a_group_lands_in_its_shared_intake() {
     assert_eq!(rig.intakes.shared_len(GroupId(0)), Ok(2));
     assert_eq!(rig.intakes.group_of(LaneId(1)), Some(GroupId(0)));
     assert_eq!(rig.intakes.group_of(LaneId(2)), None);
-    rig.sources[2].request(10);
+    rig.request(2, 10);
     assert!(
         rig.probe.ran().is_empty(),
         "a lane outside the group does not take it"
     );
-    rig.sources[1].request(10);
+    rig.request(1, 10);
     assert_eq!(rig.probe.ran(), vec![1, 2], "in delivery order");
 }
 
@@ -145,7 +146,7 @@ fn a_delivery_to_an_unknown_lane_or_group_is_refused_untouched() {
     assert_eq!(rig.intakes.own_len(LaneId(0)), Ok(0));
     assert_eq!(rig.intakes.shared_len(GroupId(0)), Ok(0));
     rig.deliver(rig.job(1).frame(), rig.lane(0));
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     assert_eq!(rig.probe.ran(), vec![1]);
 }
 
@@ -232,7 +233,7 @@ fn pull_hands_over_ready_frames_up_to_its_demand_and_leaves_the_bank_alone() {
         rig.deliver(rig.job(tag).frame(), rig.lane(0));
     }
     // One frame is pushed; the other four are ready and unclaimed.
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     assert_eq!(rig.received(0), vec![0]);
     assert_eq!(rig.sources[0].banked(), 0);
     assert_eq!(rig.sources[0].ready_len(), 4);
@@ -262,7 +263,7 @@ fn pull_hands_over_ready_frames_up_to_its_demand_and_leaves_the_bank_alone() {
 fn pull_never_runs_items_or_drains_retirements() {
     let rig = Rig::new(1, &[]);
     rig.deliver(rig.job(1).submit(true), rig.lane(0));
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     rig.fake.retire_all();
     for tag in 2..5 {
         rig.deliver(rig.job(tag).frame(), rig.lane(0));
@@ -307,7 +308,7 @@ fn nothing_is_pulled_before_a_receiver_is_attached() {
 #[test]
 fn complete_tells_the_receiver_once_and_zeroes_the_bank() {
     let rig = Rig::new(1, &[]);
-    rig.sources[0].request(5);
+    rig.request(0, 5);
     assert_eq!(rig.sources[0].banked(), 5);
     assert!(!rig.sources[0].is_complete());
     rig.sources[0].complete();
@@ -315,7 +316,7 @@ fn complete_tells_the_receiver_once_and_zeroes_the_bank() {
     assert!(rig.sources[0].is_complete());
     assert_eq!(rig.sources[0].banked(), 0);
     assert_eq!(rig.receivers[0].completes.load(Ordering::SeqCst), 1);
-    rig.sources[0].request(5);
+    rig.request(0, 5);
     assert_eq!(
         rig.sources[0].banked(),
         0,
@@ -330,7 +331,7 @@ fn dropping_the_source_ends_every_item_it_still_holds() {
     // Item 1 is armed (its retirement is pending) and item 2 waits on the gate.
     rig.deliver(rig.job(1).submit(true), rig.lane(0));
     rig.deliver(rig.job(2).need(9), rig.lane(0));
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     // Items 10-12 make frames; the banked demand is 2 by now, so one frame stays ready. Item 3
     // cannot be marked (it is left unmarked), so item 4 stays in the intake.
     rig.fake.busy_marks(LaneId(0), 1);
@@ -339,7 +340,7 @@ fn dropping_the_source_ends_every_item_it_still_holds() {
     rig.deliver(rig.job(12).frame(), rig.lane(0));
     rig.deliver(rig.job(3).submit(false), rig.lane(0));
     rig.deliver(rig.job(4), rig.lane(0));
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     assert_eq!(rig.received(0), vec![10, 11]);
     assert_eq!(rig.sources[0].ready_len(), 1);
     assert_eq!(probe.ran(), vec![1, 10, 11, 12, 3], "item 4 never ran");
@@ -393,7 +394,7 @@ fn dropping_the_source_sends_the_frames_no_worker_took_to_the_dead_letters_unfin
     let probe = rig.probe.clone();
     rig.deliver(rig.job(10).frame(), rig.lane(0));
     rig.deliver(rig.job(11).frame(), rig.lane(0));
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     assert_eq!(rig.received(0), vec![10]);
     assert_eq!(rig.sources[0].ready_len(), 1);
     drop(rig);
@@ -416,14 +417,18 @@ fn metrics_record_service_items_and_intake_latency() {
     for tag in 0..4 {
         rig.deliver(rig.job(tag).frame(), rig.lane(0));
     }
-    rig.sources[0].request(2);
+    rig.request(0, 2);
     rig.sources[0].pull(&mut |_| {}, &mut |_| false, 1);
     let m = rig.sources[0].metrics();
     assert_eq!(m.service_ns.count(), 2, "one per request and per pull");
     assert_eq!(m.item_ns[0].count(), 4);
     assert_eq!(m.intake_to_run_ns.count(), 4);
     assert_eq!(m.ready_depth.count(), 1);
-    assert_eq!(m.ready_depth.snapshot().max, 2.0);
+    assert_eq!(
+        m.ready_depth.snapshot().max,
+        4.0,
+        "the depth at the end of the pass, before its frames go out"
+    );
 }
 
 // ---- request -----------------------------------------------------------------------------
@@ -468,12 +473,12 @@ fn a_source_driven_only_by_request_delivers_every_frame_within_demand() {
 #[test]
 fn demand_banked_before_the_work_is_ready_is_spent_when_it_becomes_ready() {
     let rig = Rig::new(1, &[]);
-    rig.sources[0].request(5);
+    rig.request(0, 5);
     assert!(rig.received(0).is_empty());
     for tag in 0..3 {
         rig.deliver(rig.job(tag).frame(), rig.lane(0));
     }
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     assert_eq!(rig.received(0), vec![0, 1, 2]);
     assert_eq!(rig.sources[0].banked(), 3);
 }
@@ -482,7 +487,7 @@ fn demand_banked_before_the_work_is_ready_is_spent_when_it_becomes_ready() {
 fn nothing_ready_pushes_nothing() {
     let rig = Rig::new(1, &[]);
     rig.deliver(rig.job(1).need(1).frame(), rig.lane(0));
-    rig.sources[0].request(10);
+    rig.request(0, 10);
     assert!(rig.received(0).is_empty());
     assert_eq!(rig.sources[0].ready_len(), 0);
     assert_eq!(rig.sources[0].banked(), 10, "the demand waits");
@@ -494,7 +499,7 @@ fn request_runs_every_ready_item_with_no_budget() {
     for tag in 0..500 {
         rig.deliver(rig.job(tag).submit(false), rig.lane(0));
     }
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     assert_eq!(marks(&rig, 0), 500);
     assert_eq!(rig.probe.ran().len(), 500);
 }
@@ -502,12 +507,12 @@ fn request_runs_every_ready_item_with_no_budget() {
 #[test]
 fn delivery_is_not_a_push_and_spends_no_demand() {
     let rig = Rig::new(1, &[]);
-    rig.sources[0].request(3);
+    rig.request(0, 3);
     for tag in 0..10 {
         rig.deliver(rig.job(tag), rig.lane(0));
     }
     assert_eq!(rig.sources[0].banked(), 3, "delivery spends nothing");
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     assert_eq!(
         rig.sources[0].banked(),
         4,
@@ -522,7 +527,7 @@ fn input_markers_of_the_own_lane_are_not_awaited() {
         rig.job(1).waits(&[rig.marker(0, 7)]).submit(false),
         rig.lane(0),
     );
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     assert_eq!(rig.probe.ran(), vec![1]);
     assert_eq!(awaits(&rig, 0), 0);
 }
@@ -532,7 +537,7 @@ fn input_markers_of_another_lane_are_awaited_on_the_device() {
     let rig = Rig::new(2, &[]);
     let m = rig.marker(1, 3);
     rig.deliver(rig.job(1).waits(&[m]).submit(false), rig.lane(0));
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     assert_eq!(
         rig.fake.log(LaneId(0))[0],
         FakeOp::Await(m),
@@ -559,7 +564,9 @@ fn a_foreign_marker_is_handed_to_the_item_not_awaited() {
         intakes.clone(),
     )
     .unwrap();
-    source.clone().add_downstream(common::Collect::new());
+    source
+        .clone()
+        .add_downstream(common::Collect::for_key(source.key_id()));
     let probe = common::Probe::new();
     intakes
         .deliver(
@@ -590,14 +597,14 @@ fn a_waiting_item_holds_back_its_order_key_and_lets_others_through() {
     rig.deliver(rig.job(2).key(7), rig.lane(0));
     rig.deliver(rig.job(3).key(8), rig.lane(0));
     rig.deliver(rig.job(4), rig.lane(0));
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     assert_eq!(
         rig.probe.ran(),
         vec![3, 4],
         "key 7 holds back; key 8 and unkeyed go"
     );
     rig.gates[0].value.store(1, Ordering::SeqCst);
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     assert_eq!(
         rig.probe.ran(),
         vec![3, 4, 1, 2],
@@ -609,13 +616,13 @@ fn a_waiting_item_holds_back_its_order_key_and_lets_others_through() {
 fn a_waiting_item_is_released_when_its_state_is_met() {
     let rig = Rig::new(1, &[]);
     rig.deliver(rig.job(1).need(5).frame(), rig.lane(0));
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     assert!(rig.received(0).is_empty());
     rig.gates[0].value.store(4, Ordering::SeqCst);
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     assert!(rig.received(0).is_empty(), "not yet");
     rig.gates[0].value.store(5, Ordering::SeqCst);
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     assert_eq!(rig.received(0), vec![1], "released at the next request");
     assert_eq!(
         rig.gates[0].checks.load(Ordering::SeqCst),
@@ -630,10 +637,10 @@ fn a_retirement_runs_the_items_continuation_in_arm_order() {
     for tag in 0..3 {
         rig.deliver(rig.job(tag).submit(true), rig.lane(0));
     }
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     assert!(lock(&rig.probe.retired).is_empty());
     rig.fake.retire_all();
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     let tags: Vec<u64> = lock(&rig.probe.retired).iter().map(|(t, _)| *t).collect();
     assert_eq!(tags, vec![0, 1, 2]);
 }
@@ -647,9 +654,9 @@ fn a_successor_delivered_by_a_continuation_runs_in_the_same_request() {
             .retired_deliver(rig.job(2).frame(), rig.lane(0)),
         rig.lane(0),
     );
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     rig.fake.retire_all();
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     assert_eq!(
         rig.received(0),
         vec![2],
@@ -664,13 +671,13 @@ fn a_busy_mark_stalls_the_lane_until_the_ring_frees() {
     for tag in 1..=3 {
         rig.deliver(rig.job(tag).submit(false), rig.lane(0));
     }
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     assert_eq!(rig.probe.ran(), vec![1]);
     assert_eq!(marks(&rig, 0), 0);
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     assert_eq!(rig.probe.ran(), vec![1], "still busy: nothing new runs");
     assert_eq!(marks(&rig, 0), 0);
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     assert_eq!(rig.probe.ran(), vec![1, 2, 3]);
     let values: Vec<u64> = rig
         .fake
@@ -693,10 +700,10 @@ fn a_failed_retirement_reaches_the_item_as_a_failure() {
     let rig = Rig::new(1, &[]);
     rig.deliver(rig.job(1).submit(true), rig.lane(0));
     rig.deliver(rig.job(2).submit(true), rig.lane(0));
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     rig.fake.fail_retirements(LaneId(0));
     rig.fake.retire_all();
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     let retired = lock(&rig.probe.retired).clone();
     assert_eq!(retired.len(), 2);
     assert!(retired.iter().all(|(_, failure)| failure.is_some()));
@@ -711,7 +718,7 @@ fn a_failed_await_ends_the_item_with_failed() {
         rig.lane(0),
     );
     rig.deliver(rig.job(2).submit(false), rig.lane(0));
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     assert_eq!(*lock(&rig.probe.failed), vec![1]);
     assert_eq!(
         rig.probe.ran(),
@@ -732,7 +739,7 @@ fn an_item_that_fails_in_run_ends_with_failed_and_delivers_no_successor() {
         rig.lane(0),
     );
     rig.deliver(rig.job(3).submit(false).frame(), rig.lane(0));
-    rig.sources[0].request(10);
+    rig.request(0, 10);
     assert_eq!(*lock(&rig.probe.failed), vec![1]);
     assert_eq!(
         rig.probe.ran(),
@@ -753,13 +760,13 @@ fn an_item_that_fails_in_run_ends_with_failed_and_delivers_no_successor() {
 
 #[test]
 fn an_item_that_requests_its_own_source_banks_the_demand_and_is_served_after_it() {
-    // The cell's claim is taken in every build: the nested request leaves a wakeup, the nested pull
-    // hands over nothing, and the outer call serves the wakeup when the item is done.
+    // The nested request banks its demand and leaves a wakeup; the key is away, so it pushes nothing. The key's end
+    // serves the wakeup, within the demand banked, and the lane's state is read once.
     let rig = Rig::new(1, &[]);
     let mut job = rig.job(1).frame();
     job.reenter = Some(rig.sources[0].clone());
     rig.deliver(job, rig.lane(0));
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     assert_eq!(rig.received(0), vec![1]);
     assert_eq!(
         rig.sources[0].banked(),
@@ -768,37 +775,53 @@ fn an_item_that_requests_its_own_source_banks_the_demand_and_is_served_after_it(
     );
     assert_eq!(
         rig.gates[0].checks.load(Ordering::SeqCst),
-        2,
-        "a second pass served the wakeup"
+        1,
+        "the key's end served the wakeup: no second pass ran"
     );
 }
 
 #[test]
-fn a_direct_request_while_the_lane_is_busy_is_served_when_it_lets_go() {
+fn a_pull_and_a_request_hand_out_ready_frames_while_the_key_runs_a_long_item() {
     let rig = Rig::new(1, &[]);
-    let (a, b) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
-    rig.deliver(rig.job(1).frame().hold(&a, &b), rig.lane(0));
-    let source = rig.sources[0].clone();
-    std::thread::scope(|scope| {
-        let inside = scope.spawn(move || source.request(1));
-        a.wait();
-        // The lane is inside an item: a second caller banks and leaves, and a pull hands nothing.
-        rig.sources[0].request(5);
-        assert_eq!(rig.sources[0].pull(&mut |_| {}, &mut |_| false, 5), 0);
-        assert_eq!(rig.sources[0].banked(), 6);
-        b.wait();
-        inside.join().unwrap();
-    });
+    let (a, b) = (Arc::new(Rendezvous::new(2)), Arc::new(Rendezvous::new(2)));
+    // Four frames are made at once; one is handed out, three stay ready.
+    for tag in [1, 2, 4, 5] {
+        rig.deliver(rig.job(tag).frame(), rig.lane(0));
+    }
+    rig.request(0, 1);
     assert_eq!(rig.received(0), vec![1]);
+    // A long item is delivered and the key that will run it is kept, then run on a thread.
+    rig.deliver(rig.job(3).frame().hold(&a, &b), rig.lane(0));
+    rig.receivers[0].hold_keys();
+    rig.request(0, 1);
+    assert_eq!(rig.received(0), vec![1, 2]);
+    assert_eq!(rig.receivers[0].held_keys(), 1);
+    std::thread::scope(|scope| {
+        let key = scope.spawn(|| rig.receivers[0].run_held());
+        a.wait();
+        // The key is inside the item: a request hands out a ready frame, a pull takes the other, and neither waits.
+        rig.request(0, 1);
+        assert_eq!(rig.received(0), vec![1, 2, 4]);
+        let mut pulled = Vec::new();
+        let n = rig.sources[0].pull(
+            &mut |frame| pulled.push(frame.header().id_hash()),
+            &mut |_| false,
+            5,
+        );
+        assert_eq!((n, pulled.len()), (1, 1), "the pull took the other frame");
+        assert_eq!(
+            rig.probe.ran(),
+            vec![1, 2, 4, 5],
+            "the long item has not finished"
+        );
+        b.wait();
+        key.join().unwrap();
+    });
+    assert_eq!(rig.probe.ran(), vec![1, 2, 4, 5, 3]);
     assert_eq!(
         rig.sources[0].banked(),
-        5,
-        "the extra demand waits for work"
-    );
-    assert_eq!(
-        rig.gates[0].checks.load(Ordering::SeqCst),
-        2,
-        "the holder served the wakeup"
+        0,
+        "the demand was spent on the frames out"
     );
 }
 
@@ -807,7 +830,7 @@ fn requests_racing_the_holders_release_are_all_served_and_none_is_lost() {
     // Many callers bank demand and leave a wakeup while whoever holds the claim serves and lets go: the flag is a
     // release store and the claim attempt after it is the caller's barrier, so a wakeup is either seen by the
     // holder after its release or the caller takes the claim itself. Every delivered frame must come out.
-    const ROUNDS: u64 = 40;
+    const ROUNDS: u64 = if cfg!(miri) { 2 } else { 40 };
     const THREADS: u64 = 4;
     const FRAMES: u64 = 64;
     for round in 0..ROUNDS {
@@ -815,13 +838,13 @@ fn requests_racing_the_holders_release_are_all_served_and_none_is_lost() {
         for frame in 0..FRAMES {
             rig.deliver(rig.job(round * 1000 + frame).frame(), rig.lane(0));
         }
-        let barrier = Barrier::new(THREADS as usize);
+        let barrier = Rendezvous::new(THREADS as usize);
         std::thread::scope(|scope| {
             for _ in 0..THREADS {
                 scope.spawn(|| {
                     barrier.wait();
                     for _ in 0..FRAMES {
-                        rig.sources[0].request(1);
+                        rig.request(0, 1);
                     }
                 });
             }
@@ -839,20 +862,20 @@ fn a_retirement_armed_from_inside_an_item_is_not_paired_with_a_continuation() {
     let rig = Rig::new(1, &[]);
     rig.deliver(rig.job(1).stray_arm().submit(true), rig.lane(0));
     rig.deliver(rig.job(2).submit(true), rig.lane(0));
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     // Armed in order: 0 (item 1's stray call), 1 (item 1), 2 (item 2). The stray one arrives first.
     rig.fake.retire_next(LaneId(0), 1);
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     assert!(
         lock(&rig.probe.retired).is_empty(),
         "the stray arrival is no item's"
     );
     rig.fake.retire_next(LaneId(0), 1);
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     let tags: Vec<u64> = lock(&rig.probe.retired).iter().map(|(t, _)| *t).collect();
     assert_eq!(tags, vec![1], "seq 1 is item 1's");
     rig.fake.retire_all();
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     let tags: Vec<u64> = lock(&rig.probe.retired).iter().map(|(t, _)| *t).collect();
     assert_eq!(tags, vec![1, 2]);
 }
@@ -861,15 +884,15 @@ fn a_retirement_armed_from_inside_an_item_is_not_paired_with_a_continuation() {
 fn a_retirement_taken_by_an_item_strands_only_that_continuation() {
     let rig = Rig::new(1, &[]);
     rig.deliver(rig.job(1).submit(true), rig.lane(0));
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     // Item 2 makes item 1's retirement arrive and polls it away, then arms its own.
     rig.deliver(rig.job(2).steal().submit(true), rig.lane(0));
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     rig.fake.retire_all();
     rig.deliver(rig.job(3).submit(true), rig.lane(0));
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     rig.fake.retire_all();
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     let tags: Vec<u64> = lock(&rig.probe.retired).iter().map(|(t, _)| *t).collect();
     assert_eq!(
         tags,
@@ -889,7 +912,7 @@ fn a_request_made_by_the_consumer_of_a_pull_is_served_by_the_next_request_and_th
     let rig = Rig::new(1, &[]);
     rig.deliver(rig.job(1).frame(), rig.lane(0));
     rig.deliver(rig.job(2).frame(), rig.lane(0));
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     assert_eq!(rig.received(0), vec![1]);
     rig.deliver(rig.job(3).frame(), rig.lane(0));
     let source = rig.sources[0].clone();
@@ -908,21 +931,20 @@ fn a_request_made_by_the_consumer_of_a_pull_is_served_by_the_next_request_and_th
     assert_eq!(
         rig.received(0),
         vec![1],
-        "the pull pushed nothing as it let go (it used to serve the wakeup and push item 3's frame)"
+        "the pull pushed nothing as it let go, and the key's end found the hand-out side held"
     );
     assert_eq!(
         rig.probe.ran(),
-        vec![1, 2],
-        "and ran no item: item 3 waits in its intake"
+        vec![1, 2, 3],
+        "the consumer's request pushed the key, which ran item 3 and left its frame ready"
     );
     assert_eq!(
         rig.sources[0].banked(),
         1,
         "the demand the consumer banked is kept"
     );
-    // The next request serves the wakeup: it runs item 3 and pushes its frame within the banked demand.
-    rig.sources[0].request(1);
-    assert_eq!(rig.probe.ran(), vec![1, 2, 3]);
+    // The next request serves the wakeup: it pushes item 3's frame within the banked demand.
+    rig.request(0, 1);
     assert_eq!(rig.received(0), vec![1, 3]);
 }
 
@@ -933,7 +955,7 @@ fn an_outside_delivery_while_a_pull_holds_the_lane_is_run_by_a_workers_next_requ
     let rig = Rig::new(1, &[]);
     rig.deliver(rig.job(1).frame(), rig.lane(0));
     rig.deliver(rig.job(2).frame(), rig.lane(0));
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     assert_eq!(rig.received(0), vec![1]);
     assert_eq!(rig.sources[0].banked(), 0);
     let mut pulled = Vec::new();
@@ -959,7 +981,7 @@ fn an_outside_delivery_while_a_pull_holds_the_lane_is_run_by_a_workers_next_requ
     }
     assert_eq!(rig.probe.ran(), vec![1, 2], "a pull never admits the item");
     // The worker's visit that found nothing in its pull requests the source: that serves the item.
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     assert_eq!(rig.probe.ran(), vec![1, 2, 3]);
     assert_eq!(rig.received(0), vec![1, 3]);
     assert_eq!(
@@ -975,7 +997,7 @@ fn a_failed_mark_ends_the_item_with_failed_and_the_lane_goes_on() {
     rig.fake.fail_marks(LaneId(0), 1);
     rig.deliver(rig.job(1).submit(false).frame(), rig.lane(0));
     rig.deliver(rig.job(2).submit(false).frame(), rig.lane(0));
-    rig.sources[0].request(5);
+    rig.request(0, 5);
     assert_eq!(*lock(&rig.probe.failed), vec![1]);
     assert_eq!(rig.probe.ran(), vec![1, 2]);
     assert_eq!(rig.received(0), vec![2], "the failed item made no frame");
@@ -986,10 +1008,10 @@ fn a_failed_retry_of_the_mark_ends_the_unmarked_item() {
     let rig = Rig::new(1, &[]);
     rig.fake.busy_marks(LaneId(0), 1);
     rig.deliver(rig.job(1).submit(false), rig.lane(0));
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     assert!(lock(&rig.probe.failed).is_empty(), "stalled, not failed");
     rig.fake.fail_marks(LaneId(0), 1);
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     assert_eq!(*lock(&rig.probe.failed), vec![1]);
 }
 
@@ -999,11 +1021,11 @@ fn a_failed_arm_ends_the_item_with_failed_and_arms_nothing() {
     rig.fake.fail_arms(LaneId(0), 1);
     rig.deliver(rig.job(1).submit(true), rig.lane(0));
     rig.deliver(rig.job(2).submit(true), rig.lane(0));
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     assert_eq!(*lock(&rig.probe.failed), vec![1]);
     assert_eq!(rig.fake.armed(LaneId(0)), 1, "only item 2 armed");
     rig.fake.retire_all();
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     let tags: Vec<u64> = lock(&rig.probe.retired).iter().map(|(t, _)| *t).collect();
     assert_eq!(tags, vec![2]);
 }
@@ -1016,18 +1038,18 @@ fn a_stall_in_the_waiting_pass_keeps_the_items_behind_it_in_order() {
     rig.deliver(rig.job(2).need(1).key(7).submit(false), rig.lane(0));
     rig.deliver(rig.job(3).key(7).submit(false), rig.lane(0));
     rig.deliver(rig.job(4).need(1).key(8).submit(false), rig.lane(0));
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     assert!(rig.probe.ran().is_empty());
     rig.gates[0].value.store(1, Ordering::SeqCst);
     rig.fake.busy_marks(LaneId(0), 1);
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     assert_eq!(
         rig.probe.ran(),
         vec![1],
         "item 1 ran and could not be marked: the lane stalls"
     );
     assert_eq!(marks(&rig, 0), 0);
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     assert_eq!(
         rig.probe.ran(),
         vec![1, 2, 3, 4],
@@ -1040,15 +1062,15 @@ fn a_stall_in_the_waiting_pass_keeps_the_items_behind_it_in_order() {
 fn a_group_item_that_waits_stays_bound_to_the_lane_that_took_it() {
     let rig = Rig::new(2, &[&[0, 1]]);
     rig.deliver(rig.job(1).need(1).submit(false), Deliver::Group(GroupId(0)));
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     rig.gates[1].value.store(1, Ordering::SeqCst);
-    rig.sources[1].request(1);
+    rig.request(1, 1);
     assert!(
         rig.probe.ran().is_empty(),
         "lane 1's gate is no concern of the item lane 0 holds"
     );
     rig.gates[0].value.store(1, Ordering::SeqCst);
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     assert_eq!(rig.probe.ran(), vec![1]);
     assert_eq!(marks(&rig, 0), 1);
     assert_eq!(marks(&rig, 1), 0);
@@ -1057,7 +1079,7 @@ fn a_group_item_that_waits_stays_bound_to_the_lane_that_took_it() {
 #[test]
 fn complete_while_a_request_is_inside_an_item_completes_once_and_pushes_nothing() {
     let rig = Rig::new(1, &[]);
-    let (a, b) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+    let (a, b) = (Arc::new(Rendezvous::new(2)), Arc::new(Rendezvous::new(2)));
     rig.deliver(rig.job(1).frame().hold(&a, &b), rig.lane(0));
     let source = rig.sources[0].clone();
     std::thread::scope(|scope| {
@@ -1130,7 +1152,7 @@ fn dropping_the_source_drops_the_submitter_before_the_items_it_holds() {
     let probe = rig.probe.clone();
     rig.deliver(rig.job(1).submit(true), rig.lane(0));
     rig.deliver(rig.job(2).need(9), rig.lane(0));
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     rig.deliver(rig.job(3), rig.lane(0));
     // Item 1 is armed, item 2 waits and item 3 is queued in the intake. Item 4 is refused by the
     // completed lane and dropped at once, while the submitter is alive.
@@ -1156,7 +1178,7 @@ fn a_panicking_submitter_shutdown_still_ends_the_items_and_ready_frames() {
     rig.deliver(rig.job(1).frame(), rig.lane(0));
     rig.deliver(rig.job(2).frame(), rig.lane(0));
     rig.deliver(rig.job(3).need(9), rig.lane(0));
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     assert_eq!(rig.sources[0].ready_len(), 1);
     let pushed = rig.received(0).len();
     rig.fake.panic_on_drop(LaneId(0));
@@ -1248,7 +1270,7 @@ fn group_work_runs_on_the_first_source_entered() {
     for tag in 0..10 {
         rig.deliver(rig.job(tag).submit(false), Deliver::Group(GroupId(0)));
     }
-    rig.sources[1].request(1);
+    rig.request(1, 1);
     assert_eq!(marks(&rig, 1), 10);
     assert_eq!(marks(&rig, 0), 0);
     assert_eq!(marks(&rig, 2), 0);
@@ -1261,7 +1283,7 @@ fn group_work_runs_on_the_first_source_entered() {
 )]
 fn a_source_inside_a_long_item_leaves_group_work_to_the_others() {
     let rig = Rig::new(2, &[&[0, 1]]);
-    let (a, b) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+    let (a, b) = (Arc::new(Rendezvous::new(2)), Arc::new(Rendezvous::new(2)));
     rig.deliver(
         rig.job(0).submit(false).hold(&a, &b),
         Deliver::Group(GroupId(0)),
@@ -1294,7 +1316,7 @@ fn a_source_inside_a_long_item_leaves_group_work_to_the_others() {
 )]
 fn the_shared_intake_is_free_while_an_item_runs() {
     let rig = Rig::new(1, &[&[0]]);
-    let (a, b) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+    let (a, b) = (Arc::new(Rendezvous::new(2)), Arc::new(Rendezvous::new(2)));
     rig.deliver(rig.job(0).hold(&a, &b), Deliver::Group(GroupId(0)));
     rig.deliver(rig.job(1), Deliver::Group(GroupId(0)));
     let source = rig.sources[0].clone();
@@ -1343,7 +1365,7 @@ fn many_distinct_blocked_order_keys_preserve_per_key_fifo_order() {
     }
     rig.deliver(rig.job(10_000).key(KEYS + 10), rig.lane(0));
 
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     assert_eq!(
         rig.probe.ran(),
         vec![10_000],
@@ -1351,12 +1373,12 @@ fn many_distinct_blocked_order_keys_preserve_per_key_fifo_order() {
     );
 
     // A second poll while still blocked keeps all followers parked.
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     assert_eq!(rig.probe.ran(), vec![10_000]);
 
     // Release the gate: every key's first item runs before its follower.
     rig.gates[0].value.store(1, Ordering::SeqCst);
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     let ran = rig.probe.ran();
     assert_eq!(ran.len(), (KEYS * 2 + 1) as usize);
     let mut pos = HashMap::with_capacity(ran.len());
@@ -1381,15 +1403,15 @@ fn out_of_front_and_self_armed_retirements_pair_across_wrapped_armed_queue() {
     for tag in 0..20 {
         rig.deliver(rig.job(tag).submit(true), rig.lane(0));
     }
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     rig.fake.retire_all();
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     lock(&rig.probe.retired).clear();
 
     // Arm 16 items with interleaved self-armed retirements (`stray_arm`), plus steal the front
     // retirement so the next arrival hits an out-of-front entry.
     rig.deliver(rig.job(100).submit(true), rig.lane(0));
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     // Item 101 steals item 100's retirement, arms a stray retirement, and arms its own.
     rig.deliver(rig.job(101).steal().stray_arm().submit(true), rig.lane(0));
     for tag in 102..116 {
@@ -1400,9 +1422,9 @@ fn out_of_front_and_self_armed_retirements_pair_across_wrapped_armed_queue() {
         };
         rig.deliver(job, rig.lane(0));
     }
-    rig.sources[0].request(1);
+    rig.request(0, 1);
     rig.fake.retire_all();
-    rig.sources[0].request(1);
+    rig.request(0, 1);
 
     let tags: Vec<u64> = lock(&rig.probe.retired).iter().map(|(t, _)| *t).collect();
     let expected: Vec<u64> = (101..116).collect();
@@ -1415,4 +1437,217 @@ fn out_of_front_and_self_armed_retirements_pair_across_wrapped_armed_queue() {
         1,
         "exactly one stranded entry was counted"
     );
+}
+
+/// A second of the sources' time passes: the pacing windows that are open when a test starts are over.
+fn an_hour_passes(rig: &Rig) {
+    rig.clock.advance_by(Duration::from_secs(3600));
+}
+
+#[test]
+fn a_request_runs_no_item_and_pushes_only_the_key() {
+    let rig = Rig::new(1, &[]);
+    rig.receivers[0].hold_keys();
+    rig.deliver(rig.job(1).frame(), rig.lane(0));
+    rig.request(0, 1);
+    assert!(rig.probe.ran().is_empty(), "no item ran in the request");
+    assert_eq!(rig.gates[0].checks.load(Ordering::SeqCst), 0);
+    assert!(rig.received(0).is_empty(), "no frame was made to push");
+    assert_eq!(rig.receivers[0].keys_pushed(), 1);
+    assert_eq!(rig.receivers[0].held_keys(), 1);
+}
+
+#[test]
+fn the_key_runs_the_pass_and_its_frames_go_out_within_the_banked_demand() {
+    let rig = Rig::new(1, &[]);
+    rig.receivers[0].hold_keys();
+    for tag in 1..=3 {
+        rig.deliver(rig.job(tag).frame(), rig.lane(0));
+    }
+    rig.request(0, 2);
+    rig.receivers[0].run_held();
+    assert_eq!(rig.probe.ran(), vec![1, 2, 3], "the pass ran every item");
+    assert_eq!(
+        rig.received(0),
+        vec![1, 2],
+        "two frames went out: the demand"
+    );
+    assert_eq!(rig.sources[0].banked(), 0);
+    rig.request(0, 1);
+    assert_eq!(
+        rig.received(0),
+        vec![1, 2, 3],
+        "the third waited as a ready frame"
+    );
+}
+
+#[test]
+fn a_second_request_while_the_key_is_away_pushes_nothing() {
+    let rig = Rig::new(1, &[]);
+    rig.receivers[0].hold_keys();
+    rig.deliver(rig.job(1).frame(), rig.lane(0));
+    rig.deliver(rig.job(2).frame(), rig.lane(0));
+    rig.request(0, 1);
+    rig.request(0, 1);
+    assert_eq!(rig.receivers[0].keys_pushed(), 1, "the key is away");
+    assert_eq!(rig.sources[0].banked(), 2, "the demand is banked");
+    rig.receivers[0].run_held();
+    assert_eq!(rig.received(0), vec![1, 2], "the key's end served both");
+    assert_eq!(rig.gates[0].checks.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_key_dropped_unrun_goes_home_and_its_work_runs_once() {
+    let rig = Rig::new(1, &[]);
+    rig.receivers[0].hold_keys();
+    rig.deliver(rig.job(1).frame(), rig.lane(0));
+    rig.request(0, 1);
+    drop(rig.receivers[0].take_held());
+    assert!(rig.probe.ran().is_empty());
+    rig.request(0, 1);
+    assert_eq!(
+        rig.receivers[0].keys_pushed(),
+        2,
+        "the key went home and was pushed again"
+    );
+    rig.receivers[0].run_held();
+    assert_eq!(rig.probe.ran(), vec![1], "the work ran once");
+    assert_eq!(rig.received(0), vec![1]);
+}
+
+#[test]
+fn an_empty_pass_with_retirements_outstanding_paces_the_key_and_a_delivery_does_not_wait() {
+    let rig = Rig::new(1, &[]);
+    an_hour_passes(&rig);
+    let keys = || rig.receivers[0].keys_pushed();
+    rig.deliver(rig.job(1).submit(true), rig.lane(0));
+    rig.sources[0].request(1);
+    assert_eq!(keys(), 1);
+    // The pass found work, so the next poll is due at once; it finds nothing and opens the pacing window.
+    rig.sources[0].request(1);
+    assert_eq!(keys(), 2);
+    rig.sources[0].request(1);
+    assert_eq!(
+        keys(),
+        2,
+        "the window of an empty pass is open: nothing is pushed"
+    );
+    // Work in the intake does not wait for the window.
+    rig.deliver(rig.job(2), rig.lane(0));
+    rig.sources[0].request(1);
+    assert_eq!(keys(), 3, "a delivery is due at once");
+    assert_eq!(rig.probe.ran(), vec![1, 2]);
+    rig.sources[0].request(1);
+    assert_eq!(
+        keys(),
+        4,
+        "the pass that ran an item found something, so the poll is due"
+    );
+    rig.sources[0].request(1);
+    assert_eq!(keys(), 4, "and the empty one that followed paces again");
+    rig.clock.advance_by(Duration::from_millis(1));
+    rig.sources[0].request(1);
+    assert_eq!(keys(), 5, "the window is over");
+}
+
+#[test]
+fn a_stalled_lane_with_work_in_its_intake_paces_the_key() {
+    let rig = Rig::new(1, &[]);
+    an_hour_passes(&rig);
+    let keys = || rig.receivers[0].keys_pushed();
+    rig.fake.busy_marks(LaneId(0), 2);
+    rig.deliver(rig.job(1).submit(false), rig.lane(0));
+    rig.sources[0].request(1);
+    assert_eq!(
+        rig.probe.ran(),
+        vec![1],
+        "item 1 ran and could not be marked: the lane stalls"
+    );
+    assert_eq!(keys(), 1);
+    rig.deliver(rig.job(2), rig.lane(0));
+    rig.sources[0].request(1);
+    assert_eq!(
+        keys(),
+        2,
+        "the pass that made progress left the next poll due"
+    );
+    assert_eq!(
+        rig.probe.ran(),
+        vec![1],
+        "the retry of the mark failed again"
+    );
+    // The lane is stalled with work in its intake: the key waits out the window, as the intake is not looked at.
+    rig.sources[0].request(1);
+    assert_eq!(
+        keys(),
+        2,
+        "a stalled lane does not spin on the work behind it"
+    );
+    rig.clock.advance_by(Duration::from_millis(1));
+    rig.sources[0].request(1);
+    assert_eq!(keys(), 3);
+    assert_eq!(
+        rig.probe.ran(),
+        vec![1, 2],
+        "the mark went through and the item behind it ran"
+    );
+}
+
+#[test]
+fn complete_while_the_key_is_out_runs_no_pass() {
+    let rig = Rig::new(1, &[]);
+    rig.receivers[0].hold_keys();
+    rig.deliver(rig.job(1).frame(), rig.lane(0));
+    rig.request(0, 1);
+    assert_eq!(rig.receivers[0].held_keys(), 1);
+    rig.sources[0].complete();
+    rig.receivers[0].run_held();
+    assert!(
+        rig.probe.ran().is_empty(),
+        "no item ran for a source that completed"
+    );
+    assert_eq!(rig.gates[0].checks.load(Ordering::SeqCst), 0);
+    assert!(rig.received(0).is_empty());
+    assert_eq!(rig.receivers[0].completes.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_pass_that_panics_still_publishes_the_items_the_lane_holds() {
+    let rig = Rig::new(1, &[]);
+    an_hour_passes(&rig);
+    // Item 1 arms a retirement; item 2 panics in the same pass.
+    rig.deliver(rig.job(1).submit(true), rig.lane(0));
+    rig.deliver(rig.job(2).panics(), rig.lane(0));
+    rig.sources[0].request(1);
+    assert_eq!(rig.probe.ran(), vec![1]);
+    rig.fake.retire_all();
+    rig.request(0, 1);
+    let tags: Vec<u64> = lock(&rig.probe.retired).iter().map(|(t, _)| *t).collect();
+    assert_eq!(
+        tags,
+        vec![1],
+        "the key was pushed for the retirement the panicked pass left armed"
+    );
+}
+
+#[test]
+fn a_retirement_that_arrives_after_an_empty_pass_is_polled_before_its_window_ends() {
+    let rig = Rig::new(1, &[]);
+    an_hour_passes(&rig);
+    rig.deliver(rig.job(1).submit(true), rig.lane(0));
+    rig.sources[0].request(1);
+    rig.sources[0].request(1);
+    assert_eq!(
+        rig.receivers[0].keys_pushed(),
+        2,
+        "the second pass found nothing"
+    );
+    rig.sources[0].request(1);
+    assert_eq!(rig.receivers[0].keys_pushed(), 2, "the window is open");
+    // No time passes: the backend counts the arrival, and that is what makes the key due.
+    rig.fake.retire_all();
+    rig.sources[0].request(1);
+    assert_eq!(rig.receivers[0].keys_pushed(), 3);
+    let tags: Vec<u64> = lock(&rig.probe.retired).iter().map(|(t, _)| *t).collect();
+    assert_eq!(tags, vec![1]);
 }

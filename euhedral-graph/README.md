@@ -206,29 +206,40 @@ of the new work.
 
 A device lane's submitter has one owner, so a lane runs as one `LatticeSource`, a `LaneSource`. Work is
 **delivered** to a lane's own intake or to its group's shared intake (`LaneIntakes::deliver`), which only
-enqueues. A lane or group the pool lacks is an error, not a panic: `deliver` returns `Err(DeliveryRefused)` with the work untouched and the reason (`Closed`, `UnknownLane`, `UnknownGroup`), `LaneIntakes::new` returns `Err(LaneIntakesRefused)` (a lane the pool lacks or listed twice, too many groups) with the pool, and the `LaneSource` constructors return `Err(LaneSourceRefused)` with every part they were given (inputs of another lane or another set of intakes, a pool queue that is not the submitter's). The lattice enters the source, and each `request(demand)`:
+enqueues. A lane or group the pool lacks is an error, not a panic: `deliver` returns `Err(DeliveryRefused)` with the work untouched and the reason (`Closed`, `UnknownLane`, `UnknownGroup`), `LaneIntakes::new` returns `Err(LaneIntakesRefused)` (a lane the pool lacks or listed twice, too many groups) with the pool, and the `LaneSource` constructors return `Err(LaneSourceRefused)` with every part they were given (inputs of another lane or another set of intakes, a pool queue that is not the submitter's).
+
+The lane's heavy work runs in a **key frame**, as `Completions`' poll runs in its poll frame: a worker runs the key like any frame, so the executor times it and a `request` never runs an item. A `request`:
 
 1. banks the demand;
-2. runs the continuations of the retirements that arrived;
-3. reads the lane's hardware state once (`LaneState::check`);
-4. runs every item that is ready, the released waiting items first, then the lane's own intake, then the group's
-   shared intake. There is no budget: a long item runs on the worker that needs it;
-5. pushes at most the banked demand of the frames the items made.
+2. hands out the ready frames within the banked demand;
+3. pushes the lane's one key when something is due: work waiting in an intake, or items the lane holds that a poll may release (a retirement armed, a waiting item, a stalled mark). A key that is away, or a source that completed, pushes nothing. After a pass that found nothing, the key is pushed again only after a time window (16 us, doubled after each further empty pass up to 100 us), unless the backend counted a retirement event since (`LaneSubmit::retirement_events`) or work is waiting in an intake of a lane that is not stalled.
+
+The key runs one pass:
+
+1. runs the continuations of the retirements that arrived;
+2. reads the lane's hardware state once (`LaneState::check`);
+3. runs every item that is ready, the released waiting items first, then the lane's own intake, then the group's
+   shared intake. There is no budget: the pass is long, and it is the key frame that is long, so the lattice's other frames keep going;
+4. hands out the frames the items made within the banked demand.
+
+While the key runs, a `request` banks its demand and a `pull` and a `request` hand out the frames that are ready already; the key's end serves what was banked.
 
 An item that cannot go on answers `Outcome::Wait`; it stays in the source and items of its order key wait behind it. An item that could not do its work (a submission the device refused) answers `Outcome::Failed(error)`: the source calls `failed` and delivers no successor.
-`pull` hands over ready frames and never submits work. The example drives one lane by hand with the stepped fake:
+`pull` hands over ready frames and never submits work. The example drives one lane by hand with the stepped fake, running the frames it is pushed as a worker would:
 
 ```rust
 use std::sync::Arc;
-use euhedral_core::frames::{Failure, Frame, FrameBox, FrameHeader};
-use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use euhedral_core::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader};
+use euhedral_core::generics::{AbstractExecutor, LatticeReceiver, LatticeSource, LatticeTerminal};
+use euhedral_core::impls::DefaultExecutor;
 use euhedral_graph::testing::{FakeLane, FakeLaneError, FakeLanes};
 use euhedral_graph::{
     Deliver, LaneCx, LaneId, LaneIntakes, LanePoolBuilder, LaneSource, LaneWork, Marker, Outcome,
 };
 
 /// An item that submits, then queues one frame.
-struct Item(u64);
+struct Item(u64, Arc<AtomicUsize>);
 
 impl LaneWork<FakeLane, ()> for Item {
     const KINDS: &'static [&'static str] = &["item"];
@@ -238,22 +249,27 @@ impl LaneWork<FakeLane, ()> for Item {
         Outcome::Submitted { retire: false }
     }
     fn then(&mut self, _marker: Option<Marker>, cx: &mut LaneCx<'_, FakeLane, (), Self>) {
-        cx.ready(FrameBox::new(FrameHeader::new(self.0), Out));
+        cx.ready(FrameBox::new(FrameHeader::new(self.0), Out(self.1.clone())));
     }
     fn failed(self, _error: FakeLaneError, _cx: &mut LaneCx<'_, FakeLane, (), Self>) {}
 }
 
-struct Out;
-impl Frame for Out {}
+/// The frame an item makes: it counts when it runs.
+struct Out(Arc<AtomicUsize>);
+impl Frame for Out {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
 
-/// Counts what it is pushed.
-#[derive(Default)]
-struct Count(std::sync::atomic::AtomicUsize);
-impl LatticeTerminal for Count {
+/// A worker: it runs every frame it is pushed, the lane's key and the frames the key hands out.
+struct Worker;
+impl LatticeTerminal for Worker {
     fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
 }
-impl LatticeReceiver for Count {
-    fn push(&self, _frame: FrameBox) { self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
+impl LatticeReceiver for Worker {
+    fn push(&self, frame: FrameBox) { DefaultExecutor::new().run(frame); }
     fn on_complete(&self) {}
     fn on_error(&self, _error: Failure) {}
 }
@@ -264,16 +280,18 @@ let (_fake, mut lanes, queues) = FakeLanes::open(first, 1);
 builder.set(first, queues.into_iter().next().unwrap());
 let (intakes, mut inputs) = LaneIntakes::<Item>::new(builder.build(), &[]).unwrap();
 let source = LaneSource::new(lanes.remove(0), (), inputs.remove(0), intakes.clone()).unwrap();
-let out = Arc::new(Count::default());
-source.clone().add_downstream(out.clone());
+source.clone().add_downstream(Arc::new(Worker));
 
-intakes.deliver(Item(1), Deliver::Lane(LaneId(0))).unwrap();
-intakes.deliver(Item(2), Deliver::Lane(LaneId(0))).unwrap();
-source.request(1); // demand for one frame: both items run, one frame is pushed
-assert_eq!(out.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+let ran = Arc::new(AtomicUsize::new(0));
+intakes.deliver(Item(1, ran.clone()), Deliver::Lane(LaneId(0))).unwrap();
+intakes.deliver(Item(2, ran.clone()), Deliver::Lane(LaneId(0))).unwrap();
+source.request(1); // demand for one frame: the key runs both items, and one frame goes out
+assert_eq!(ran.load(Ordering::SeqCst), 1);
 source.request(1); // the second frame goes out with the demand banked since
-assert_eq!(out.0.load(std::sync::atomic::Ordering::SeqCst), 2);
+assert_eq!(ran.load(Ordering::SeqCst), 2);
 ```
+
+The last owner to let go ends the lane: `LaneSubmit::quiesce` (a blocking device wait for a CUDA stream), then `LaneState::close`, then the submitter. When that owner is the key (the source was completed and dropped by the lattice while a pass held the last reference), the wait happens on the worker that runs the key; a caller that must not block a worker completes the source and drops its own handle off the lattice.
 
 ### Stage graphs
 

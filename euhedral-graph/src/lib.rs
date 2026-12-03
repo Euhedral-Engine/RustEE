@@ -44,6 +44,7 @@
         reason = "test fixtures lock their records and run peer threads"
     )
 )]
+pub(crate) mod clock;
 pub mod completions;
 pub mod lake;
 pub mod lane_source;

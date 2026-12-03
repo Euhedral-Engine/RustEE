@@ -16,7 +16,8 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use euhedral_core::frames::{Failure, Frame, FrameBox, FrameHeader};
-use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
+use euhedral_core::generics::{AbstractExecutor, LatticeReceiver, LatticeSource, LatticeTerminal};
+use euhedral_core::impls::DefaultExecutor;
 use euhedral_gpu::{Args, Gpu, GpuError, LaneEnqueue, Launch, Stream};
 use euhedral_graph::{Deliver, LaneCx, LaneSource, LaneSubmit, LaneWork, Marker, Outcome};
 
@@ -213,10 +214,12 @@ impl Value {
 
 impl Frame for Value {}
 
-/// Records the values of the frames it is pushed.
+/// Records the values of the frames it is pushed, and runs the keys of the sources behind it, as a worker would.
 #[derive(Default)]
 pub struct Collect {
     pub received: Mutex<Vec<u64>>,
+    /// The id hashes of the sources' keys.
+    keys: Vec<u64>,
 }
 
 impl Collect {
@@ -231,7 +234,13 @@ impl LatticeTerminal for Collect {
 
 impl LatticeReceiver for Collect {
     fn push(&self, frame: FrameBox) {
-        lock(&self.received).push(frame.header().id_hash());
+        let id = frame.header().id_hash();
+        if self.keys.contains(&id) {
+            // No lock is held here: the key's end pushes the frames it made to this receiver.
+            DefaultExecutor::new().run(frame);
+            return;
+        }
+        lock(&self.received).push(id);
     }
 
     fn on_complete(&self) {}
@@ -245,7 +254,10 @@ where
     S: LaneSubmit,
     W: LaneWork<S, ()>,
 {
-    let collect = Arc::new(Collect::default());
+    let collect = Arc::new(Collect {
+        received: Mutex::default(),
+        keys: sources.iter().map(|source| source.key_id()).collect(),
+    });
     for source in sources {
         source.clone().add_downstream(collect.clone());
     }

@@ -83,6 +83,8 @@ struct Shared {
     /// The submitter's drop panics.
     panic_on_drop: Vec<AtomicBool>,
     quiet: AtomicBool,
+    /// Per lane, the count [`LaneSubmit::retirement_events`] reports: one more for each retirement that arrives.
+    events: Vec<Arc<AtomicU64>>,
 }
 
 impl Shared {
@@ -179,6 +181,7 @@ impl FakeLanes {
             dropped: (0..count).map(|_| AtomicBool::new(false)).collect(),
             panic_on_drop: (0..count).map(|_| AtomicBool::new(false)).collect(),
             quiet: AtomicBool::new(false),
+            events: (0..count).map(|_| Arc::new(AtomicU64::new(0))).collect(),
         });
         let lanes = (0..count)
             .map(|index| FakeLane {
@@ -214,6 +217,7 @@ impl FakeLanes {
                     seq,
                     failure: failing.then_some(FakeLaneError::RetirementFailed),
                 });
+                self.shared.events[index].fetch_add(1, Ordering::Release);
             }
         }
     }
@@ -256,6 +260,7 @@ impl FakeLanes {
                 seq,
                 failure: failing.then_some(FakeLaneError::RetirementFailed),
             });
+            self.shared.events[i].fetch_add(1, Ordering::Release);
         }
     }
 
@@ -364,6 +369,10 @@ impl LaneSubmit for FakeLane {
 
     fn poll_retired(&mut self) -> Option<Retired<FakeLaneError>> {
         self.shared.lock(self.index).arrived.pop_front()
+    }
+
+    fn retirement_events(&self) -> Option<Arc<AtomicU64>> {
+        Some(self.shared.events[self.index].clone())
     }
 
     unsafe fn raw(&mut self) -> u64 {

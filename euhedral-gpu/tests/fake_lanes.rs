@@ -274,8 +274,13 @@ fn a_busy_marker_ring_stalls_then_resumes() {
     gpu.run_until_idle();
     assert_eq!(launches(&gpu), 3, "the fourth item did not run");
     // The device completed the markers; the lane marks the third item first, then goes on in order.
-    let resume_rounds = if cfg!(miri) { 10 } else { 50 };
-    for _ in 0..resume_rounds {
+    // The stalled lane's key waits out its pacing window, so request until the lane has gone on.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while chain.probe.ran().len() <= 4 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the lane never went on after the ring freed"
+        );
         gpu.run_until_idle();
         opened.sources[0].request(1);
     }
@@ -349,7 +354,14 @@ fn fault_run(retire_steps: bool) {
         .unwrap();
     // Step 0 faults on lane a; step 1 on lane b waits for lane a's marker, which never completes, so its callback
     // never fires. The lane's look at the device is what finds the fault and reports the retirement.
-    for _ in 0..10 {
+    // The key of a lane that found nothing waits out its pacing window, so pump until the retirements are reported.
+    let wanted = if retire_steps { 2 } else { 1 };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while lock(&plan.probe.retired).len() < wanted {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the retirements behind the fault were never reported"
+        );
         pump(&opened.sources);
         gpu.run_until_idle();
     }

@@ -242,6 +242,20 @@ impl<W> LaneIntakes<W> {
     pub(crate) fn id(&self) -> u64 {
         self.id
     }
+
+    /// Whether `lane`'s own intake, or its group's shared intake, holds work. Two reads of a queue's counters.
+    pub(crate) fn has_work(&self, lane: LaneId) -> bool {
+        self.own
+            .get(usize::from(lane.0))
+            .is_some_and(|own| !own.is_empty())
+            || self
+                .group_of
+                .get(usize::from(lane.0))
+                .copied()
+                .flatten()
+                .and_then(|group| self.shared.get(usize::from(group.0)))
+                .is_some_and(|shared| !shared.is_empty())
+    }
 }
 
 impl<W: Send + 'static> LaneIntakes<W> {

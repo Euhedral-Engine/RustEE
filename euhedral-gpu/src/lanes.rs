@@ -39,14 +39,14 @@ pub struct LaneSpec<X> {
 }
 
 /// The lanes [`open_lane_sources`] opened.
-pub struct OpenedLanes<S: LaneSubmit, X: LaneState, W> {
+pub struct OpenedLanes<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> {
     pub pool: Arc<LanePool>,
     pub intakes: Arc<LaneIntakes<W>>,
     /// Lane `i`'s source is `sources[i]`.
     pub sources: Vec<Arc<LaneSource<S, X, W>>>,
 }
 
-impl<S: LaneSubmit, X: LaneState, W> std::fmt::Debug for OpenedLanes<S, X, W> {
+impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> std::fmt::Debug for OpenedLanes<S, X, W> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OpenedLanes")
             .field("lanes", &self.sources.len())
@@ -210,6 +210,11 @@ macro_rules! lane_submit {
                     seq: ticket.seq(),
                     failure,
                 })
+            }
+
+            /// The count the stream's retirement callback bumps where it queues a retirement.
+            fn retirement_events(&self) -> Option<Arc<std::sync::atomic::AtomicU64>> {
+                Some(self.retire.events())
             }
 
             /// # Safety

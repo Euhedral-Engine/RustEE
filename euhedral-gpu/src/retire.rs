@@ -24,6 +24,9 @@
     allow(dead_code, reason = "the retirement channel is used by the backends")
 )]
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::generics::LatticeSource;
 use euhedral_data_structures::queues::{Consumer, Multi, PlainQueue, Producer, Queue, Single};
@@ -177,6 +180,8 @@ impl<S: Stream, T: Send> Pending for StreamPending<S, T> {
 /// queue side owns it), and the backend passes a pointer to it as the callback's user data: no per-retirement box.
 pub(crate) struct RetireSink {
     producer: Producer<i32, Multi>,
+    /// Counts the statuses pushed, for a reader that decides whether to poll ([`Retirements::events`]).
+    events: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for RetireSink {
@@ -194,6 +199,8 @@ impl RetireSink {
     pub(crate) fn push(&self, status: i32) {
         // The queue is unbounded: an offer is never refused.
         let _ = self.producer.offer(status);
+        // After the offer, so a reader that sees the count moved finds the status queued.
+        self.events.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -222,6 +229,8 @@ pub(crate) struct Retirements {
     /// Statuses taken off the queue, whatever became of them (dispatched, dropped as late, or unmatched). Compared
     /// with the retirements armed, it says whether a callback is still to come.
     arrived: u64,
+    /// The count the callback side bumps when it queues a status.
+    events: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for Retirements {
@@ -258,8 +267,10 @@ impl Retirements {
     /// A retirement channel for the stream `id` on `lane`: the owner's end, and the callback's.
     pub(crate) fn new(id: QueueId, lane: LaneId) -> (Self, RetireSink) {
         let queue = seeded_queue();
+        let events = Arc::new(AtomicU64::new(0));
         let sink = RetireSink {
             producer: queue.producer(),
+            events: events.clone(),
         };
         let retirements = Self {
             consumer: queue.consumer(),
@@ -271,6 +282,7 @@ impl Retirements {
             tickets: 0,
             desync: false,
             arrived: 0,
+            events,
         };
         (retirements, sink)
     }
@@ -300,6 +312,12 @@ impl Retirements {
     /// Whether a status arrived with no retirement to belong to (once; the flag is cleared).
     pub(crate) fn take_desync(&mut self) -> bool {
         std::mem::take(&mut self.desync)
+    }
+
+    /// The count of statuses the callback side queued, which only grows: a reader that sees it move knows a retirement
+    /// arrived.
+    pub(crate) fn events(&self) -> Arc<AtomicU64> {
+        self.events.clone()
     }
 
     /// The number the next retirement armed gets.

@@ -9,8 +9,6 @@ use std::mem;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Weak};
-#[cfg(feature = "testing")]
-use std::time::Duration;
 use std::time::Instant;
 
 use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
@@ -25,6 +23,7 @@ use euhedral_hashing::hasher_api::mix_with_zero_check;
 
 use euhedral_core::metrics::Histogram;
 
+use crate::clock::Clock;
 use crate::lanes::{LanePool, Marker, RetireCell, RetireNotify};
 #[cfg(feature = "testing")]
 use crate::testing::StepClock;
@@ -152,46 +151,6 @@ impl TimerHandle {
             source.sweep();
         }
         true
-    }
-}
-
-/// Where a [`Completions`] reads its current instant.
-enum Clock {
-    Wall(Instant),
-    #[cfg(feature = "testing")]
-    Stepped {
-        epoch: Instant,
-        clock: Arc<StepClock>,
-    },
-}
-
-impl Clock {
-    fn wall() -> Self {
-        Self::Wall(Instant::now())
-    }
-
-    #[cfg(feature = "testing")]
-    fn stepped(clock: Arc<StepClock>) -> Self {
-        Self::Stepped {
-            epoch: Instant::now(),
-            clock,
-        }
-    }
-
-    fn epoch(&self) -> Instant {
-        match self {
-            Self::Wall(epoch) => *epoch,
-            #[cfg(feature = "testing")]
-            Self::Stepped { epoch, .. } => *epoch,
-        }
-    }
-
-    fn now(&self) -> Instant {
-        match self {
-            Self::Wall(_) => Instant::now(),
-            #[cfg(feature = "testing")]
-            Self::Stepped { epoch, clock } => *epoch + Duration::from_nanos(clock.now_ns()),
-        }
     }
 }
 

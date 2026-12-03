@@ -10,21 +10,28 @@
 use std::collections::{HashSet, VecDeque};
 use std::mem::ManuallyDrop;
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Instant;
 
-use euhedral_core::frames::FrameBox;
-use euhedral_core::generics::{DownstreamSlot, LatticeReceiver, LatticeSource, SourceCell};
+use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
+use euhedral_core::generics::{
+    DownstreamSlot, KeyPacing, KeySlot, LatticeReceiver, LatticeSource, SourceCell, SourceGuard,
+};
 use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason};
 use euhedral_data_structures::atomics::CachePadded;
-use euhedral_data_structures::queues::{Consumer, Multi, Single};
+use euhedral_data_structures::queues::{Consumer, Multi, Producer, Single, SpscQueue};
+use euhedral_hashing::hasher_api::mix_with_zero_check;
 
 use super::intake::Envelope;
 use super::{
     LaneCx, LaneInputs, LaneIntakes, LaneMetrics, LaneState, LaneSubmit, LaneWork, Outcome,
 };
+use crate::clock::Clock;
+use crate::completions::log_and_drop_panic;
 use crate::lanes::{LaneId, Marker, QueueId};
+#[cfg(feature = "testing")]
+use crate::testing::StepClock;
 
 /// An item the source holds back: it waits for the lane's state, or behind an earlier item of its
 /// order key.
@@ -50,8 +57,11 @@ enum Flow<W, A> {
 /// The items a lane source makes room for when it is built with [`LaneSource::new`].
 pub const DEFAULT_BOUND: usize = 1024;
 
-/// Everything a worker touches only while it is inside `request` or `pull`.
-struct Inner<S: LaneSubmit, X: LaneState, W> {
+/// The ready queue's chunk size.
+const READY_CHUNK: usize = 256;
+
+/// Everything only the lane's key touches, while it runs a pass.
+struct Work<S: LaneSubmit, X: LaneState, W> {
     /// Dropped last, after the state (see the `Drop`): its shutdown waits for the device work the items still hold.
     submitter: ManuallyDrop<S>,
     queue_id: QueueId,
@@ -59,8 +69,8 @@ struct Inner<S: LaneSubmit, X: LaneState, W> {
     state: ManuallyDrop<X>,
     own: Consumer<Envelope<W>, Single>,
     shared: Option<Consumer<Envelope<W>, Multi>>,
-    /// Frames made by items, in the order they were made.
-    ready: VecDeque<FrameBox>,
+    /// Frames made by items, in the order they were made: the producing end of the queue [`Out`] hands from.
+    ready: Producer<FrameBox, Single>,
     waiting: VecDeque<Waiting<W, X::Wait>>,
     /// The waiting pass's scratch, swapped with `waiting`; it keeps its capacity.
     keep: VecDeque<Waiting<W, X::Wait>>,
@@ -69,15 +79,22 @@ struct Inner<S: LaneSubmit, X: LaneState, W> {
     /// from inside an item is not the lane's.
     armed: VecDeque<(u64, W, Marker)>,
     /// An item whose work was submitted but could not be marked (the lane's ring was full), and
-    /// whether it asked for a retirement.
+    /// whether it asked for a retirement. While it is set the lane is stalled.
     unmarked: Option<(W, bool)>,
-    /// Order keys held back in this request (preallocated and reused: no allocation after warm-up).
+    /// Order keys held back in this pass (preallocated and reused: no allocation after warm-up).
     blocked_keys: HashSet<u64>,
-    /// Where an alive frame no worker took goes when the source drops; none drops it plainly.
-    dead_letters: Option<DeadLetterHandle>,
+    /// Whether the pass did anything: ran an item, retired one, or marked.
+    moved: bool,
 }
 
-impl<S: LaneSubmit, X: LaneState, W> Drop for Inner<S, X, W> {
+impl<S: LaneSubmit, X: LaneState, W> Work<S, X, W> {
+    /// Items the lane holds that a later pass may have to look at: waiting, armed, or unmarked.
+    fn held(&self) -> usize {
+        self.waiting.len() + self.armed.len() + usize::from(self.unmarked.is_some())
+    }
+}
+
+impl<S: LaneSubmit, X: LaneState, W> Drop for Work<S, X, W> {
     fn drop(&mut self) {
         // Order: the device work ends (`quiesce`), the state closes against the queue's raw handle and is dropped, and
         // the submitter, which owns the queue, goes last (its shutdown waits for what the items still hold). A panic in
@@ -102,20 +119,7 @@ impl<S: LaneSubmit, X: LaneState, W> Drop for Inner<S, X, W> {
         self.keep.clear();
         // Work still in the lane's own intake: the lane is closed, so nothing more arrives.
         while self.own.poll().is_some() {}
-        // Frames the items made and no worker took: an alive one goes to the dead-letter queue, any other is dropped
-        // plainly. No lifecycle method runs here.
-        let mut given = Ok(());
-        while let Some(frame) = self.ready.pop_front() {
-            let dead_letters = self.dead_letters.as_ref();
-            let sent = panic::catch_unwind(AssertUnwindSafe(|| match dead_letters {
-                Some(handle) => handle.send(frame, DeadLetterReason::SourceDropped),
-                None => drop(frame),
-            }));
-            if given.is_ok() {
-                given = sent;
-            }
-        }
-        for result in [ended, state, shutdown, given] {
+        for result in [ended, state, shutdown] {
             if let Err(payload) = result
                 && !std::thread::panicking()
             {
@@ -125,39 +129,100 @@ impl<S: LaneSubmit, X: LaneState, W> Drop for Inner<S, X, W> {
     }
 }
 
+/// Everything `request` and `pull` touch: the frames the key made, and where an alive one goes if no worker took it.
+struct Out {
+    ready: Consumer<FrameBox, Single>,
+    /// Where an alive frame no worker took goes when the source drops; none drops it plainly.
+    dead_letters: Option<DeadLetterHandle>,
+}
+
+impl Drop for Out {
+    fn drop(&mut self) {
+        // Frames the items made and no worker took: an alive one goes to the dead-letter queue, any other is dropped
+        // plainly. No lifecycle method runs here.
+        let mut given = Ok(());
+        while let Some(frame) = self.ready.poll() {
+            let dead_letters = self.dead_letters.as_ref();
+            let sent = panic::catch_unwind(AssertUnwindSafe(|| match dead_letters {
+                Some(handle) => handle.send(frame, DeadLetterReason::SourceDropped),
+                None => drop(frame),
+            }));
+            if given.is_ok() {
+                given = sent;
+            }
+        }
+        if let Err(payload) = given
+            && !std::thread::panicking()
+        {
+            panic::resume_unwind(payload);
+        }
+    }
+}
+
 /// A device lane as a lattice source.
 ///
-/// Each [`request`](LatticeSource::request) banks the demand, drains the lane's retirements, reads
-/// the lane's hardware state once, runs every item that is ready (the released waiting items, then
-/// the lane's own intake, then its group's shared intake) and pushes at most the banked demand of
-/// ready frames. [`pull`](LatticeSource::pull) hands over ready frames, within its own demand, and
-/// does nothing else.
+/// The lane's work runs in a *key frame*, not in `request` or `pull`: the source hands out one reusable frame, and the
+/// worker that is run it does a pass (the lane's retirements, one read of the lane's hardware state, the released
+/// waiting items, the lane's own intake, then its group's shared intake), which the executor times like any frame. A
+/// [`request`](LatticeSource::request) banks the demand, hands out the ready frames within the demand banked, and
+/// pushes the key when something is due: work in an intake, or items the lane holds (waiting, armed, unmarked) once the
+/// pacing window of the last pass that did nothing is over, or at once when the backend counted a retirement event
+/// since ([`LaneSubmit::retirement_events`]). It runs no item and does no device call. [`pull`](LatticeSource::pull)
+/// hands over ready frames, within its own demand, and does nothing else. The frames a pass made go out at its end,
+/// within the demand banked.
 ///
-/// Everything the lane keeps is plain state in a `SourceCell`, entered inside `request` and `pull`,
-/// which the lattice serializes. The cell's claim is checked in every build: a `request` that finds
-/// it taken (a call from inside an item, or a caller that is not a worker) has banked its demand
-/// and left a wakeup, and a holder that is a `request` serves it when it lets go; a holder that is a `pull` serves
-/// nothing (a worker that entered from a pull must not push, and serving runs items), so the wakeup waits for the
-/// lattice's next `request` of this source. A `pull` that finds the cell taken hands over nothing. The lifecycle
-/// (`complete`) touches atomics only.
+/// There is at most one key. The lane's own state (submitter, state, waiting and armed items, intakes) is plain state in
+/// a `SourceCell` that only the key enters; the ready frames cross to `request` and `pull` through an SPSC queue and
+/// their own cell. So a `pull` or a `request` is never held up by a pass, and ready frames stay takeable while an item
+/// runs. A `request` that finds the hand-out side taken (a call from inside a `pull`'s consumer, or a caller that is not a
+/// worker) has banked its demand and left a wakeup, and a holder that is a `request` or a key serves it when it lets go;
+/// a holder that is a `pull` serves nothing (a worker that entered from a pull must not push), so the wakeup waits for
+/// the lattice's next `request` of this source. The lifecycle (`complete`) touches atomics only: a key that runs after
+/// it does no pass.
+///
+/// A pass that panics (an item's `run`, a callback) still publishes what the lane holds, releases the lane and serves
+/// the requests that arrived, so the next `request` pushes the key again.
 ///
 /// Work an item answers `Wait` for stays in this source, even when it came from the group's shared
 /// intake: it runs when this lane's state meets the wait.
-pub struct LaneSource<S: LaneSubmit, X: LaneState, W> {
+///
+/// # Dropping the source
+///
+/// The last owner to let go ends the lane: the submitter's [`quiesce`](LaneSubmit::quiesce), the state's
+/// [`close`](LaneState::close), then the submitter itself. When that owner is the lane's key (a source completed and
+/// dropped by the lattice while a pass held the last reference), it runs on the worker that runs the key, and `quiesce`
+/// is a blocking device wait (`cuStreamSynchronize` for CUDA). A caller that must not block a worker completes the
+/// source and drops its own handle off the lattice.
+pub struct LaneSource<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> {
     lane: LaneId,
     complete: AtomicBool,
     /// The demand banked by `request` and not yet spent on a push.
     demand: CachePadded<AtomicU64>,
     downstream: DownstreamSlot,
-    /// The depth of `ready`, published at the end of each call.
+    /// The depth of the ready queue, published at the end of each pass and each hand-out.
     ready_len: AtomicUsize,
-    /// A `request` happened that no pass has served yet: a wakeup, as the ingest sinks'
-    /// `requestPending`. A caller that cannot enter the cell leaves it set for whoever is inside, if that is a `request`
-    /// (it looks again after it lets go); a `pull` that was inside serves nothing, so the wakeup waits for the next `request`.
+    /// A `request` happened that no hand-out has served yet: a wakeup, as the ingest sinks'
+    /// `requestPending`. A caller that cannot enter the hand-out side leaves it set for whoever is inside, if that is a
+    /// `request` or a key (it looks again after it lets go); a `pull` that was inside serves nothing, so the wakeup waits
+    /// for the next `request`.
     pending: AtomicBool,
+    /// What the key holds, as of the end of its last pass: waiting, armed and unmarked items.
+    held: AtomicUsize,
+    /// The last pass ended with an item that could not be marked: the lane's ring is full, so its intakes are left
+    /// alone until a pass has room.
+    stalled: AtomicBool,
+    /// The home of the key.
+    key: KeySlot<LaneKey<S, X, W>>,
+    /// The back-off of the key's blind polling (retirements, state waits, an unmarked retry).
+    pacing: KeyPacing,
+    /// The backend's retirement event count, if it keeps one.
+    events: Option<Arc<AtomicU64>>,
+    clock: Clock,
     intakes: Arc<LaneIntakes<W>>,
     metrics: LaneMetrics,
-    cell: SourceCell<Inner<S, X, W>>,
+    /// Declared before `out`: the lane ends first (see [`Work`]'s `Drop`), then the frames it made.
+    work: SourceCell<Work<S, X, W>>,
+    out: SourceCell<Out>,
 }
 
 /// Why a [`LaneSource`] constructor refused its parts.
@@ -244,7 +309,15 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LaneSource<S, X, W> {
         intakes: Arc<LaneIntakes<W>>,
         bound: usize,
     ) -> Result<Arc<Self>, LaneSourceRefused<S, X, W>> {
-        Self::build(submitter, state, inputs, intakes, bound, None)
+        Self::build(
+            submitter,
+            state,
+            inputs,
+            intakes,
+            bound,
+            None,
+            Clock::wall(),
+        )
     }
 
     /// Like [`with_bound`](Self::with_bound), for a source that sends the alive frames it still holds when it drops
@@ -260,7 +333,39 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LaneSource<S, X, W> {
         bound: usize,
         dead_letters: DeadLetterHandle,
     ) -> Result<Arc<Self>, LaneSourceRefused<S, X, W>> {
-        Self::build(submitter, state, inputs, intakes, bound, Some(dead_letters))
+        Self::build(
+            submitter,
+            state,
+            inputs,
+            intakes,
+            bound,
+            Some(dead_letters),
+            Clock::wall(),
+        )
+    }
+
+    /// Like [`with_bound`](Self::with_bound), with the key's pacing and the pass's instants read from `clock`, so a
+    /// test steps time. Needs feature `testing`.
+    ///
+    /// `Err` as [`new`](Self::new).
+    #[cfg(feature = "testing")]
+    pub fn with_step_clock(
+        submitter: S,
+        state: X,
+        inputs: LaneInputs<W>,
+        intakes: Arc<LaneIntakes<W>>,
+        bound: usize,
+        clock: Arc<StepClock>,
+    ) -> Result<Arc<Self>, LaneSourceRefused<S, X, W>> {
+        Self::build(
+            submitter,
+            state,
+            inputs,
+            intakes,
+            bound,
+            None,
+            Clock::stepped(clock),
+        )
     }
 
     fn build(
@@ -270,6 +375,7 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LaneSource<S, X, W> {
         intakes: Arc<LaneIntakes<W>>,
         bound: usize,
         dead_letters: Option<DeadLetterHandle>,
+        clock: Clock,
     ) -> Result<Arc<Self>, LaneSourceRefused<S, X, W>> {
         let lane = submitter.lane();
         let queue_id = submitter.id();
@@ -294,27 +400,40 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LaneSource<S, X, W> {
                 dead_letters,
             });
         }
-        Ok(Arc::new(Self {
+        let events = submitter.retirement_events();
+        let ready: SpscQueue<FrameBox> =
+            SpscQueue::with_pool(READY_CHUNK, bound.div_ceil(READY_CHUNK).max(2));
+        Ok(Arc::new_cyclic(|me| Self {
             lane,
             complete: AtomicBool::new(false),
             demand: CachePadded::new(AtomicU64::new(0)),
             downstream: DownstreamSlot::new(),
             ready_len: AtomicUsize::new(0),
             pending: AtomicBool::new(false),
+            held: AtomicUsize::new(0),
+            stalled: AtomicBool::new(false),
+            key: KeySlot::with_key(LaneKey::new(me.clone())),
+            pacing: KeyPacing::new(),
+            events,
+            clock,
             intakes,
             metrics: LaneMetrics::new(W::KINDS.len()),
-            cell: SourceCell::new(Inner {
+            work: SourceCell::new(Work {
                 submitter: ManuallyDrop::new(submitter),
                 queue_id,
                 state: ManuallyDrop::new(state),
                 own: inputs.own,
                 shared: inputs.shared,
-                ready: VecDeque::with_capacity(bound),
+                ready: ready.producer(),
                 waiting: VecDeque::with_capacity(bound),
                 keep: VecDeque::with_capacity(bound),
                 armed: VecDeque::with_capacity(bound),
                 unmarked: None,
                 blocked_keys: HashSet::with_capacity(bound),
+                moved: false,
+            }),
+            out: SourceCell::new(Out {
+                ready: ready.consumer(),
                 dead_letters,
             }),
         }))
@@ -322,6 +441,12 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LaneSource<S, X, W> {
 
     pub fn lane(&self) -> LaneId {
         self.lane
+    }
+
+    /// The id hash of this source's key frame, to tell it from the frames the lane made. Needs feature `testing`.
+    #[cfg(feature = "testing")]
+    pub fn key_id(&self) -> u64 {
+        mix_with_zero_check(std::ptr::from_ref(self).cast::<()>().addr() as u64)
     }
 
     /// The demand banked and not yet spent.
@@ -341,7 +466,7 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LaneSource<S, X, W> {
     /// Runs `work` on the lane, once its input markers are ordered.
     fn run_one(
         &self,
-        inner: &mut Inner<S, X, W>,
+        inner: &mut Work<S, X, W>,
         now: Instant,
         clock: &mut Instant,
         mut item: Waiting<W, X::Wait>,
@@ -367,6 +492,7 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LaneSource<S, X, W> {
                 .record_owned(ns(clock.saturating_duration_since(item.delivered)));
         }
         item.wait = None;
+        inner.moved = true;
         // One clock read per item: the end of the previous item is the start of this one.
         let started = *clock;
         let outcome = {
@@ -408,7 +534,7 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LaneSource<S, X, W> {
         }
     }
 
-    fn cx<'a>(&'a self, inner: &'a mut Inner<S, X, W>, now: Instant) -> LaneCx<'a, S, X, W> {
+    fn cx<'a>(&'a self, inner: &'a mut Work<S, X, W>, now: Instant) -> LaneCx<'a, S, X, W> {
         LaneCx {
             submitter: &mut *inner.submitter,
             state: &mut inner.state,
@@ -422,7 +548,7 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LaneSource<S, X, W> {
     /// The work was marked: the item delivers what follows, and a retirement is armed if asked.
     fn marked(
         &self,
-        inner: &mut Inner<S, X, W>,
+        inner: &mut Work<S, X, W>,
         now: Instant,
         mut work: W,
         marker: Marker,
@@ -448,15 +574,16 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LaneSource<S, X, W> {
         }
     }
 
-    fn fail(&self, inner: &mut Inner<S, X, W>, now: Instant, work: W, error: S::Error) {
+    fn fail(&self, inner: &mut Work<S, X, W>, now: Instant, work: W, error: S::Error) {
         let mut cx = self.cx(inner, now);
         work.failed(error, &mut cx);
     }
 
     /// Step 1: the retirements that arrived. Each is paired with the item that armed it by its
     /// sequence number. One the lane did not arm (an item armed it itself) pairs with nothing.
-    fn drain_retirements(&self, inner: &mut Inner<S, X, W>, now: Instant) {
+    fn drain_retirements(&self, inner: &mut Work<S, X, W>, now: Instant) {
         while let Some(retired) = inner.submitter.poll_retired() {
+            inner.moved = true;
             // The match is at the front unless an earlier retirement was taken from the submitter
             // by something else. Retirements arrive in arm order, so those entries can never
             // arrive: drop them, and the front of `armed` is the next to arrive again. An arrival
@@ -479,12 +606,13 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LaneSource<S, X, W> {
 
     /// Step 3: marks the item that could not be marked before. Returns whether the lane is still
     /// stalled.
-    fn retry_mark(&self, inner: &mut Inner<S, X, W>, now: Instant) -> bool {
+    fn retry_mark(&self, inner: &mut Work<S, X, W>, now: Instant) -> bool {
         let Some((work, retire)) = inner.unmarked.take() else {
             return false;
         };
         match inner.submitter.mark() {
             Ok(Some(marker)) => {
+                inner.moved = true;
                 self.marked(inner, now, work, marker, retire);
                 false
             }
@@ -501,7 +629,7 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LaneSource<S, X, W> {
 
     /// Step 4: the waiting items, in order. An item behind a held-back key stays; an item whose
     /// wait is unmet stays and holds back its key.
-    fn run_waiting(&self, inner: &mut Inner<S, X, W>, now: Instant, clock: &mut Instant) -> bool {
+    fn run_waiting(&self, inner: &mut Work<S, X, W>, now: Instant, clock: &mut Instant) -> bool {
         let mut stalled = false;
         debug_assert!(inner.keep.is_empty());
         while let Some(item) = inner.waiting.pop_front() {
@@ -538,7 +666,7 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LaneSource<S, X, W> {
     /// lane stalled.
     fn admit(
         &self,
-        inner: &mut Inner<S, X, W>,
+        inner: &mut Work<S, X, W>,
         now: Instant,
         clock: &mut Instant,
         envelope: Envelope<W>,
@@ -570,30 +698,12 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LaneSource<S, X, W> {
         }
     }
 
-    /// Serves the requests that arrived, one pass per claim. A caller that cannot take the claim
-    /// leaves `pending` set for the holder, which looks again after it lets go when it is a `request` (a `pull` never
-    /// calls this: serving runs items and pushes). Only `request` calls it.
-    fn drain_requests(&self) {
-        while self.pending.load(Ordering::SeqCst) {
-            let Some(mut guard) = self.cell.try_enter() else {
-                return;
-            };
-            // One swap reads and clears the flag, so a request after it keeps the flag set.
-            if self.pending.swap(false, Ordering::SeqCst) {
-                self.serve(&mut guard);
-            }
-            drop(guard);
-        }
-    }
-
-    /// One pass of `request`, with the claim held.
-    fn serve(&self, inner: &mut Inner<S, X, W>) {
-        if self.is_complete() || self.downstream.receiver().is_none() {
-            return;
-        }
-        let started = Instant::now();
-        let now = started;
-        let mut clock = started;
+    /// The key's pass, with the work cell held: the lane's own retirements, state, waiting items and intakes, in
+    /// that order. Frames the items made wait in the ready queue; the pass's end hands them out.
+    fn pass(&self, inner: &mut Work<S, X, W>) {
+        let now = self.clock.now();
+        let mut clock = Instant::now();
+        inner.moved = false;
         self.drain_retirements(inner, now);
         inner.state.check(now);
         if !inner.blocked_keys.is_empty() {
@@ -619,36 +729,220 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LaneSource<S, X, W> {
             );
             stalled = self.admit(inner, now, &mut clock, envelope);
         }
-        // Push at most the banked demand of ready frames.
-        if let Some(receiver) = self.downstream.receiver() {
-            let banked = self.demand.load(Ordering::Acquire);
-            let n = banked.min(inner.ready.len() as u64);
-            for _ in 0..n {
-                let frame = inner
-                    .ready
-                    .pop_front()
-                    .expect("n is at most the queue's length");
-                receiver.push(frame);
-            }
-            // Unbounded demand is never spent, so it costs no read-modify-write.
-            if n > 0 && banked != u64::MAX {
-                let _ = self
-                    .demand
-                    .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                        Some(spend(current, n))
-                    });
-            }
+    }
+
+    /// What the key does when it runs: one pass, then the hand-out of what it made. Nothing when the source is
+    /// complete, or has no downstream to hand to.
+    fn run_key(&self) {
+        if self.is_complete() || self.downstream.receiver().is_none() {
+            return;
         }
-        self.metrics
-            .ready_depth
-            .record_owned(inner.ready.len() as f64);
-        self.publish(inner);
-        self.metrics.service_ns.record(ns(started.elapsed()));
+        self.pacing.polling(self.events_now());
+        let mut end = PassEnd {
+            source: self,
+            guard: Some(self.work.enter()),
+            started: Instant::now(),
+        };
+        let inner = end.guard.as_mut().expect("the guard was just set");
+        self.pass(inner);
+    }
+
+    /// The backend's retirement event count, or 0 without one.
+    fn events_now(&self) -> u64 {
+        self.events
+            .as_ref()
+            .map_or(0, |events| events.load(Ordering::Acquire))
+    }
+
+    /// Whether the key has something to do: work waiting in an intake (unless the lane is stalled, which leaves the
+    /// intakes alone), or items the lane holds that a poll may release, once the pacing window is over or the backend
+    /// counted a retirement event since the last poll started. The clock is read only in the second case.
+    fn due(&self) -> bool {
+        let stalled = self.stalled.load(Ordering::Acquire);
+        if !stalled && self.intakes.has_work(self.lane) {
+            return true;
+        }
+        (stalled || self.held.load(Ordering::Acquire) > 0)
+            && (self.pacing.fresh(self.events_now()) || self.pacing.ready_at(self.clock.now()))
+    }
+
+    /// Pushes the key to the downstream when something is due, the source is not complete and the key is home. The key is
+    /// a control frame, not part of the demand, and there is at most one. Only `request` calls it: the key is long, so
+    /// no `pull` hands it out or pushes it.
+    fn push_key(&self) {
+        if self.is_complete() {
+            return;
+        }
+        let Some(receiver) = self.downstream.receiver() else {
+            return;
+        };
+        if !self.due() {
+            return;
+        }
+        let Some(mut key) = self.key.take() else {
+            return;
+        };
+        LaneKey::arm(&mut key);
+        receiver.push(key.into_box());
+    }
+
+    /// Serves the requests that arrived, one hand-out per claim. A caller that cannot take the claim leaves `pending` set
+    /// for the holder, which looks again after it lets go when it is a `request` or a key (a `pull` never calls this:
+    /// handing out pushes).
+    fn drain_requests(&self) {
+        while self.pending.load(Ordering::SeqCst) {
+            let Some(mut out) = self.out.try_enter() else {
+                return;
+            };
+            // One swap reads and clears the flag, so a request after it keeps the flag set.
+            if self.pending.swap(false, Ordering::SeqCst) {
+                self.hand_out(&mut out);
+            }
+            out.release_seq_cst();
+        }
+    }
+
+    /// Pushes at most the banked demand of ready frames, with the hand-out side held.
+    fn hand_out(&self, out: &mut Out) {
+        if self.is_complete() {
+            return;
+        }
+        let Some(receiver) = self.downstream.receiver() else {
+            return;
+        };
+        let banked = self.demand.load(Ordering::Acquire);
+        let mut pushed = 0_u64;
+        while pushed < banked {
+            let Some(frame) = out.ready.poll() else {
+                break;
+            };
+            pushed += 1;
+            receiver.push(frame);
+        }
+        // Unbounded demand is never spent, so it costs no read-modify-write.
+        if pushed > 0 && banked != u64::MAX {
+            let _ = self
+                .demand
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                    Some(spend(current, pushed))
+                });
+        }
+        self.publish(out);
     }
 
     /// Publishes the ready depth for [`ready_len`](Self::ready_len).
-    fn publish(&self, inner: &Inner<S, X, W>) {
-        self.ready_len.store(inner.ready.len(), Ordering::Relaxed);
+    fn publish(&self, out: &Out) {
+        let depth = usize::try_from(out.ready.size_long()).unwrap_or(usize::MAX);
+        self.ready_len.store(depth, Ordering::Relaxed);
+    }
+}
+
+/// The end of the key's pass, run when it goes out of scope, so also when an item's `run` or a callback panics: the lane
+/// is released, what it holds is published, the pacing hears whether the pass did anything, and the requests that arrived
+/// meanwhile are served. Without it a panic would leave the lane's state published as of the pass before, and the next
+/// `request` could find nothing due.
+struct PassEnd<'a, S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> {
+    source: &'a LaneSource<S, X, W>,
+    guard: Option<SourceGuard<'a, Work<S, X, W>>>,
+    started: Instant,
+}
+
+impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> Drop for PassEnd<'_, S, X, W> {
+    fn drop(&mut self) {
+        let Some(mut guard) = self.guard.take() else {
+            return;
+        };
+        let source = self.source;
+        let unwinding = std::thread::panicking();
+        let inner = &mut *guard;
+        // A pass that unwound inside the waiting pass left items in `keep` that came before the ones still in `waiting`.
+        while let Some(item) = inner.keep.pop_back() {
+            inner.waiting.push_front(item);
+        }
+        // After an unwind the state is whatever the pass left, which is what the lane really holds; the pass counts as
+        // having moved, so the pacing window does not hold back the poll that finds what the lost item left.
+        let moved = inner.moved || unwinding;
+        source.held.store(inner.held(), Ordering::Release);
+        source
+            .stalled
+            .store(inner.unmarked.is_some(), Ordering::Release);
+        let depth = usize::try_from(inner.ready.size_long()).unwrap_or(usize::MAX);
+        source.ready_len.store(depth, Ordering::Relaxed);
+        source.metrics.ready_depth.record_owned(depth as f64);
+        guard.release_seq_cst();
+        if moved {
+            source.pacing.found();
+        } else {
+            source
+                .pacing
+                .empty_at(source.events_now(), source.clock.now());
+        }
+        source.metrics.service_ns.record(ns(self.started.elapsed()));
+        source.pending.store(true, Ordering::SeqCst);
+        if unwinding {
+            run_guarded(|| source.drain_requests(), "LaneSource post-pass work");
+        } else {
+            source.drain_requests();
+        }
+    }
+}
+
+/// Runs `action` inside `catch_unwind`, logging any panic and guarding the payload's drop.
+fn run_guarded(action: impl FnOnce(), label: &str) {
+    if let Err(panic) = panic::catch_unwind(AssertUnwindSafe(action)) {
+        log_and_drop_panic(label, panic);
+    }
+}
+
+/// The key frame of a [`LaneSource`]: its `execute` runs the lane's pass. Its id hash and starting routing seed derive from
+/// the source's address, so distinct sources spread independently across workers.
+struct LaneKey<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> {
+    source: Weak<LaneSource<S, X, W>>,
+    /// Per-source push counter seeded from the source's id hash so each push routes independently.
+    seed: u64,
+}
+
+impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LaneKey<S, X, W> {
+    fn new(source: Weak<LaneSource<S, X, W>>) -> TypedFrame<Self> {
+        let id = mix_with_zero_check(source.as_ptr().cast::<()>().addr() as u64);
+        TypedFrame::new(FrameHeader::new(id), Self { source, seed: id })
+    }
+
+    /// Unordered, and a new routing hash for each push: the pass may run on any worker.
+    fn arm(frame: &mut TypedFrame<Self>) {
+        let (header, body) = frame.parts_mut();
+        body.seed = body.seed.wrapping_add(1);
+        header.randomize_hash(body.seed);
+    }
+}
+
+impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> Frame for LaneKey<S, X, W> {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
+        if let Some(source) = self.source.upgrade() {
+            source.run_key();
+        }
+        Ok(())
+    }
+
+    /// The key goes home. (A source that is gone has no home: the frame is dropped.)
+    fn recycle(frame: TypedFrame<Self>) {
+        if let Some(source) = frame.source.upgrade() {
+            source.key.home(frame);
+        }
+    }
+}
+
+impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> Drop for LaneKey<S, X, W> {
+    /// A key that is dropped without having run (a lattice that discarded it) must not strand the lane: a new one goes
+    /// home. A key that is homed does not get here, and there is no other: the slot is empty.
+    fn drop(&mut self) {
+        if let Some(source) = self.source.upgrade() {
+            source
+                .key
+                .home_replacement(LaneKey::new(self.source.clone()), |frame| {
+                    frame.source = Weak::new();
+                });
+        }
     }
 }
 
@@ -721,7 +1015,7 @@ fn spend(current: u64, spent: u64) -> u64 {
     current.saturating_sub(spent)
 }
 
-impl<S: LaneSubmit, X: LaneState, W> LaneSource<S, X, W> {
+impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LaneSource<S, X, W> {
     /// Banks `demand` (non-zero): one `fetch_add` with release ordering, saturating at `u64::MAX`, which means
     /// unbounded. A sum that wrapped, or a bank that was already unbounded, is made unbounded again at once.
     fn bank(&self, demand: u64) {
@@ -732,14 +1026,15 @@ impl<S: LaneSubmit, X: LaneState, W> LaneSource<S, X, W> {
     }
 }
 
-impl<S: LaneSubmit, X: LaneState, W> Drop for LaneSource<S, X, W> {
+impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> Drop for LaneSource<S, X, W> {
     fn drop(&mut self) {
-        // Refuse deliveries first; the cell's drop then ends what the lane still holds.
+        // Refuse deliveries first; the work cell's drop then ends what the lane still holds, and the out cell's the
+        // frames it made.
         self.intakes.close(self.lane);
     }
 }
 
-impl<S: LaneSubmit, X: LaneState, W> std::fmt::Debug for LaneSource<S, X, W> {
+impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> std::fmt::Debug for LaneSource<S, X, W> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LaneSource")
             .field("lane", &self.lane)
@@ -766,31 +1061,31 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LatticeSource for LaneSourc
             return 0;
         }
         let started = Instant::now();
-        // The lattice serializes `pull` and `request`, so the claim is free. A caller that finds it
-        // taken (a call from inside an item, or a caller that is not a worker) hands over
-        // nothing, as the ingest sinks' `pull` does when their drain is taken.
-        let Some(mut inner) = self.cell.try_enter() else {
+        // The hand-out side is free unless a call from inside the consumer (or a caller that is not a worker) holds it:
+        // that caller hands over nothing, as the ingest sinks' `pull` does when their drain is taken. A pass never holds
+        // it, so ready frames stay takeable while an item runs.
+        let Some(mut out) = self.out.try_enter() else {
             return 0;
         };
         let mut pulled = 0;
         while pulled < demand {
-            let Some(front) = inner.ready.front() else {
+            let Some(front) = out.ready.peek() else {
                 break;
             };
             if stop(front) {
                 break;
             }
-            let frame = inner.ready.pop_front().expect("the front was just seen");
+            let frame = out.ready.poll().expect("the front was just seen");
             consumer(frame);
             pulled += 1;
         }
-        self.publish(&inner);
-        drop(inner);
+        self.publish(&out);
+        drop(out);
         self.metrics.service_ns.record(ns(started.elapsed()));
-        // A request made while this pull held the claim (from the consumer, or from another thread) left a wakeup, and
-        // banked its demand. It is not served here: serving runs the lane's items and pushes, and a pull does neither.
-        // The wakeup stays set for the next `request`, which serves it (the lattice requests whenever a pull found
-        // nothing), and the frames already ready are handed out by the next `pull`.
+        // A request made while this pull held the hand-out side (from the consumer, or from another thread) left a wakeup, and
+        // banked its demand. It is not served here: serving pushes, and a pull does not push. The wakeup stays set for
+        // the next `request`, which serves it (the lattice requests whenever a pull found nothing), and the frames
+        // already ready are handed out by the next `pull`.
         pulled
     }
 
@@ -799,13 +1094,13 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LatticeSource for LaneSourc
             return;
         }
         self.bank(demand);
-        // The wakeup is published before the claim is tried: the holder either sees it when it
-        // lets go, or this caller gets the claim itself. Nothing waits, and the demand is banked
-        // either way. The store is a plain release store: the claim attempt that follows is a
-        // sequentially consistent read-modify-write, the full barrier this caller pays anyway, and the
-        // holder reads the flag after its own sequentially consistent release of the claim.
+        // The wakeup is published before the claim is tried: the holder either sees it when it lets go, or this caller
+        // gets the claim itself. Nothing waits, and the demand is banked either way. The store is a plain release store:
+        // the claim attempt that follows is a sequentially consistent read-modify-write, the full barrier this caller
+        // pays anyway, and the holder reads the flag after its own sequentially consistent release of the claim.
         self.pending.store(true, Ordering::Release);
         self.drain_requests();
+        self.push_key();
     }
 
     fn complete(&self) {
