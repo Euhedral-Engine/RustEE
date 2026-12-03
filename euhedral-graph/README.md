@@ -206,29 +206,27 @@ of the new work.
 
 A device lane's submitter has one owner, so a lane runs as one `LatticeSource`, a `LaneSource`. Work is
 **delivered** to a lane's own intake or to its group's shared intake (`LaneIntakes::deliver`), which only
-enqueues. The lattice enters the source, and each `request(demand)`:
-
-1. banks the demand;
-2. runs the continuations of the retirements that arrived;
-3. reads the lane's hardware state once (`LaneState::check`);
-4. runs every item that is ready, the released waiting items first, then the lane's own intake, then the group's
-   shared intake. There is no budget: a long item runs on the worker that needs it;
-5. pushes at most the banked demand of the frames the items made.
+enqueues and is safe from any thread. The lane's items run on the lattice's workers, one at a time per lane, and
+`request(demand)` hands out the frames they made within the demand. A lane or group the pool lacks is an `Err` that
+hands the input back, not a panic.
 
 An item that cannot go on answers `Outcome::Wait`; it stays in the source and items of its order key wait behind it. An item that could not do its work (a submission the device refused) answers `Outcome::Failed(error)`: the source calls `failed` and delivers no successor.
-`pull` hands over ready frames and never submits work. The example drives one lane by hand with the stepped fake:
+`pull` hands over ready frames and never submits work. The example drives one lane by hand with the stepped fake and a
+receiver that runs what it is pushed, as a worker would:
 
 ```rust
 use std::sync::Arc;
-use euhedral_core::frames::{Failure, Frame, FrameBox, FrameHeader};
-use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use euhedral_core::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader};
+use euhedral_core::generics::{AbstractExecutor, LatticeReceiver, LatticeSource, LatticeTerminal};
+use euhedral_core::impls::DefaultExecutor;
 use euhedral_graph::testing::{FakeLane, FakeLaneError, FakeLanes};
 use euhedral_graph::{
     Deliver, LaneCx, LaneId, LaneIntakes, LanePoolBuilder, LaneSource, LaneWork, Marker, Outcome,
 };
 
 /// An item that submits, then queues one frame.
-struct Item(u64);
+struct Item(u64, Arc<AtomicUsize>);
 
 impl LaneWork<FakeLane, ()> for Item {
     const KINDS: &'static [&'static str] = &["item"];
@@ -238,22 +236,27 @@ impl LaneWork<FakeLane, ()> for Item {
         Outcome::Submitted { retire: false }
     }
     fn then(&mut self, _marker: Option<Marker>, cx: &mut LaneCx<'_, FakeLane, (), Self>) {
-        cx.ready(FrameBox::new(FrameHeader::new(self.0), Out));
+        cx.ready(FrameBox::new(FrameHeader::new(self.0), Out(self.1.clone())));
     }
     fn failed(self, _error: FakeLaneError, _cx: &mut LaneCx<'_, FakeLane, (), Self>) {}
 }
 
-struct Out;
-impl Frame for Out {}
+/// The frame an item makes: it counts when it runs.
+struct Out(Arc<AtomicUsize>);
+impl Frame for Out {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
 
-/// Counts what it is pushed.
-#[derive(Default)]
-struct Count(std::sync::atomic::AtomicUsize);
-impl LatticeTerminal for Count {
+/// A worker: it runs every frame it is pushed.
+struct Worker;
+impl LatticeTerminal for Worker {
     fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
 }
-impl LatticeReceiver for Count {
-    fn push(&self, _frame: FrameBox) { self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
+impl LatticeReceiver for Worker {
+    fn push(&self, frame: FrameBox) { DefaultExecutor::new().run(frame); }
     fn on_complete(&self) {}
     fn on_error(&self, _error: Failure) {}
 }
@@ -262,18 +265,20 @@ let mut builder = LanePoolBuilder::new();
 let first = builder.reserve(1);
 let (_fake, mut lanes, queues) = FakeLanes::open(first, 1);
 builder.set(first, queues.into_iter().next().unwrap());
-let (intakes, mut inputs) = LaneIntakes::<Item>::new(builder.build(), &[]);
+let (intakes, mut inputs) = LaneIntakes::<Item>::new(&builder.build(), &[]).unwrap();
 let source = LaneSource::new(lanes.remove(0), (), inputs.remove(0), intakes.clone());
-let out = Arc::new(Count::default());
-source.clone().add_downstream(out.clone());
+source.clone().add_downstream(Arc::new(Worker));
 
-intakes.deliver(Item(1), Deliver::Lane(LaneId(0)));
-intakes.deliver(Item(2), Deliver::Lane(LaneId(0)));
-source.request(1); // demand for one frame: both items run, one frame is pushed
-assert_eq!(out.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+let ran = Arc::new(AtomicUsize::new(0));
+intakes.deliver(Item(1, ran.clone()), Deliver::Lane(LaneId(0))).unwrap();
+intakes.deliver(Item(2, ran.clone()), Deliver::Lane(LaneId(0))).unwrap();
+source.request(1); // demand for one frame: both items run, one frame goes out
+assert_eq!(ran.load(Ordering::SeqCst), 1);
 source.request(1); // the second frame goes out with the demand banked since
-assert_eq!(out.0.load(std::sync::atomic::Ordering::SeqCst), 2);
+assert_eq!(ran.load(Ordering::SeqCst), 2);
 ```
+
+Dropping a source waits for its lane's device work to end, so drop it off the lattice's workers.
 
 ### Stage graphs
 
@@ -408,7 +413,7 @@ else holds keeps the pool; the application's own operations (a stage's host comp
 `Completions::pending()` is no signal (it drops when a frame is handed out, before the frame ends).
 
 Quanta are **pooled**. `start` takes a retired quantum's state from a bounded pool and `retire` gives it back,
-as the graph's frames go back to theirs, so after warm-up a quantum allocates nothing and takes no lock of its own (a `start` whose pool take meets a concurrent take or return allocates one run instead). (A stage
+as the graph's frames go back to theirs, so after warm-up a quantum allocates nothing and takes no lock of its own. (A stage
 that returns a host completion allocates it, and a completion that waits for both a marker and a host completion
 allocates its wake-up; a retried stage's wake-up is pooled with its run, so a retry allocates nothing.) `start` takes its external edges as any iterator of `ExternalEdge`s, so
 an array or an `Option` needs no `Vec`.
@@ -529,7 +534,7 @@ an entry abandons it when it dies, or the order waits for it, and only a `Slot` 
 pools its entries allocates nothing on the whole path.
 For callers without an entry type of their own, `Sequencer::ordered(emit)` makes a sequencer of `Ticket`s that carry a
 value, and `register()` offers a ticket and returns its `Slot`: complete it with a value or abandon it (dropping it
-abandons it), from any thread. A concluded ticket goes back to a pool of `DEFAULT_TICKETS` (`ordered_with_capacity(emit, n)` sets it and refuses `0`), so after warm-up `register` allocates nothing; it allocates one ticket when the pool is empty or its take meets a concurrent take or return. A refused capacity hands `emit` back in `TicketsRefused`.
+abandons it), from any thread. Up to `DEFAULT_TICKETS` concluded tickets are kept for reuse (`ordered_with_capacity(emit, n)` sets it and refuses `0`), so after warm-up `register` rarely allocates. A refused capacity hands `emit` back in `TicketsRefused`.
 
 Fan-in needs no type of its own. The object the branches share (a record, a pair) carries a `pending` count and
 plain result fields: arming is one store of the branch count before the branches are published, each branch writes

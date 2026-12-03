@@ -292,8 +292,9 @@ drop(copy_lane); // a shutdown call: made here, in the source's stop path, never
 ## Lanes as sources
 
 A lane's work belongs to a `LatticeSource`: [`open_lane_sources`](src/lanes.rs) opens a device's streams as one pool, makes
-the intakes, and returns a `euhedral_graph::LaneSource` per lane. The lattice serializes a source's `request` and
-`pull`, so the submitter it owns is only used by one call at a time, on whichever worker runs it, and nothing is locked.
+the intakes, and returns a `euhedral_graph::LaneSource` per lane. A lane's items run on one worker at a time, so the
+submitter a source owns is never used by two threads at once and nothing is locked. Dropping a source waits for its
+stream's work to end (`quiesce`), so drop it off the lattice's workers.
 Every stream is a `euhedral_graph::LaneSubmit`: `mark` returns `Ok(None)` for a full marker ring (the source stalls the
 lane and marks the item at its next entry), `arm_retirement` returns the retirement's number, `poll_retired` settles the
 ticket and reports the device failure, and `raw` lends the stream's handle (the `CUstream`; the queue id for the fake)
@@ -344,7 +345,7 @@ let lanes = vec![LaneSpec {
     state: (),
 }];
 let opened = open_lane_sources::<_, (), Fill>(&gpu, lanes, &[]).unwrap();
-// Attach a receiver to each source (`LatticeSource::add_downstream`); a worker's `request` then runs the item.
+// Attach a receiver to each source (`LatticeSource::add_downstream`); the lattice's workers then run the item.
 opened
     .intakes
     .deliver(Fill { at: word, waits: Vec::new() }, Deliver::Lane(LaneId(0)))

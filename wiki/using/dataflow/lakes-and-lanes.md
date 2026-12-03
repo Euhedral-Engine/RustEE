@@ -28,12 +28,12 @@ When a device submitter has single-owner `&mut` semantics (such as `euhedral_gpu
 
 ### Delivery and Execution Contract
 
-- **Non-blocking delivery:** Any thread calls `intakes.deliver(item, Deliver::Lane(id))` (per-lane FIFO MPSC intake) or `Deliver::Group(group_id)` (shared MPMC intake across a lane group, popped by whichever lane worker enters first). Delivery only enqueues; if the target lane completed or dropped, `deliver` returns `Err(LaneClosed(item))` so the caller can clean `item` up.
-- **`request(demand)` execution sequence:** Each worker `request` visit (serialized by the lattice) banks `demand`, runs retirement continuations that arrived, checks hardware state once (`LaneState::check`), executes all ready [`LaneWork`](../../../euhedral-graph/src/lane_source/mod.rs) items (released waiting items -> per-lane intake -> group shared intake, with no artificial item budget), and pushes up to banked demand of emitted frames.
+- **Non-blocking delivery:** Any thread calls `intakes.deliver(item, Deliver::Lane(id))` (per-lane FIFO MPSC intake) or `Deliver::Group(group_id)` (shared MPMC intake across a lane group, popped by whichever lane worker enters first). Delivery only enqueues and is safe from any thread; if the target lane completed or dropped, or the lane or group does not exist, `deliver` returns `Err(DeliveryRefused(item))` with `item` untouched so the caller can clean it up.
+- **`request(demand)`:** Workers call it. It hands out up to `demand` ready frames and pushes the lane's work to its receiver, which must run the frames it is pushed.
 - **`LaneWork::run` outcomes:**
   - `Outcome::Submitted { retire }`: the lane records a `Marker` (if needed), optionally arms a retirement when `retire == true`, and calls `then(marker, cx)` where the item delivers downstream work or queues output frames via `cx.ready(frame)`.
   - `Outcome::Finished`: host-side or no-op completion with no new marker; calls `then(None, cx)`.
   - `Outcome::Wait(w)`: hardware state is not ready; the item stays inside the source, blocking only later items that share the same `LaneWork::order()` key.
   - `Outcome::Failed(err)`: submission failed; invokes `failed(self, err, cx)` and delivers no successors.
-- **`pull` never submits:** `LaneSource::pull` only hands over already-queued output frames; device submissions happen exclusively during `request`.
-- **Drop order:** Dropping `LaneSource` quiesces in-flight device work first, closes lane state second, and drops the submitter last. When attached to a lattice, call `source.complete()` before dropping so intakes close and the lattice releases its handle.
+- **`pull` never submits:** `LaneSource::pull` only hands over already-queued output frames; device submissions happen only in the lane's frame.
+- **Drop order:** Dropping `LaneSource` quiesces in-flight device work first, closes lane state second, and drops the submitter last. When attached to a lattice, call `source.complete()` before dropping so intakes close and the lattice releases its handle. The drop waits for device work, so drop the source off the lattice's workers.
