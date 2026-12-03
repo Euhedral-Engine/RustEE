@@ -1,9 +1,11 @@
 # The pipeline on Gitea's runners: the twin of .github/workflows/ci.yml (scripts/ci/test_workflow_twins.py pins the two
 # together). The steps shared with it are identical; a step whose name ends in `(gitea)` exists only here, and one that
 # ends in `(github)` only there. What this file has and the GitHub one lacks: the `device` job (the machine's card), the
-# `check-repo` job (forge's conformance check, fetched from forge's main), the `windows` job (GitHub's runner builds and tests Windows, through euhedral/ci's shared Windows workflow), and a run on a
-# push to main. What the GitHub one has and this lacks: the Windows matrix leg, the `bazel-windows` job (which that
-# workflow runs there), rust-cache, and the manual run's `only_os`.
+# `check-repo` job (forge's conformance check, fetched from forge's main), the `windows-workspace` and `windows-bazel` jobs (on forge's own Windows runner: the
+# workspace job's Windows leg, with the tests and the Windows-only steps, and the Bazel test on windows_x86_64; the format,
+# lint, lock-scanner and release stress steps are Linux-only, which proves them, and one VM runs its steps one after another
+# inside 30 minutes) and a run on a push to main. What the GitHub one has and this lacks: the Windows matrix leg, the
+# `bazel-windows` job (this file's `windows-bazel`), rust-cache, and the manual run's `only_os`.
 #
 # A push to main that is the merge commit of a merged pull request is not run again: `changes` checks first
 # (scripts/ci/merge_push.py: the forge names it, it adds nothing to its parents, the pull request head passed `ci-ok`),
@@ -19,7 +21,8 @@
 # the same with seccomp unconfined, which io_uring (euhedral-io) needs; `arbiter-gpu` is the same with the card attached
 # (the device nodes, the driver libraries and NVRTC come from that runner's configuration, not from this file);
 # `arbiter-docker-bazel` runs Bazel 9.3.3 with a CI-only Bazel store, gets the commit at /checkout and no token or
-# secret (the runner enforces all three). The lease of a job is its `ARBITER_ARGS` and `ARBITER_EST` (seconds, at most 600). A docker job sets no `timeout-minutes`:
+# secret (the runner enforces all three); `arbiter-windows` is a fresh Windows VM per job (one at a time, so Windows jobs
+# queue; 30 minutes at most; the public internet only through an egress proxy; no secret). The lease of a job is its `ARBITER_ARGS` and `ARBITER_EST` (seconds, at most 600). A docker job sets no `timeout-minutes`:
 # the runner holds it to its lease.
 name: ci
 
@@ -670,30 +673,95 @@ jobs:
         if: always()
         run: bazel shutdown
 
-  # Windows is built and tested by GitHub's runner, through euhedral/ci's shared Windows workflow at its protected tag: it
-  # checks the commit out with the system git, fetches the proxy action at the same tag, pushes the pull request's commit to
-  # a temporary branch of the GitHub repository, runs ci.yml there with `only_os=windows-2025` (the Cargo Windows tests and
-  # `bazel test //... --config=ci` on windows_x86_64), waits for the result and removes the branch. No action of this
-  # repository, no `actions/checkout` and no tool from the image's PATH runs in it. Pull requests only. It is the only job
-  # that reads a secret, and it passes the GitHub App's three by name (test_workflow_twins.py checks it).
-  windows:
+  # Windows, on forge's own runner: a fresh VM per job, 30 minutes at most, the public internet only through the egress
+  # proxy, no secret. It runs what the GitHub workflow's Windows leg runs (a Linux-only step stays off), with cargo from
+  # `mise exec` because each step of the job is a new shell.
+  windows-workspace:
     needs: changes
-    if: github.event_name == 'pull_request' && needs.changes.outputs.any == 'true'
-    uses: euhedral/ci/.gitea/workflows/bazel-windows.yml@refs/tags/v5
-    with:
-      repo: Euhedral-Engine/RustEE
-      workflow: ci.yml
-      # The branch carries the pull request's changes to workflow files, which a push is only allowed to make with this.
-      permissions: contents:write,actions:write,workflows:write
-    secrets:
-      GH_APP_ID: ${{ secrets.GH_APP_ID }}
-      GH_APP_INSTALLATION_ID: ${{ secrets.GH_APP_INSTALLATION_ID }}
-      GH_APP_PRIVATE_KEY_B64: ${{ secrets.GH_APP_PRIVATE_KEY_B64 }}
+    if: needs.changes.outputs.any == 'true'
+    runs-on: arbiter-windows
+    defaults:
+      run:
+        shell: bash
+    env:
+      AFFECTED: ${{ needs.changes.outputs.args }}
+      IO: ${{ needs.changes.outputs.euhedral_io }}
+      MEMORY: ${{ needs.changes.outputs.euhedral_memory }}
+      GPU: ${{ needs.changes.outputs.euhedral_gpu }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the toolchain pinned in mise.toml (gitea)
+        run: |
+          mise install rust >/dev/null
+          mise exec -- rustc --version
+          mise exec -- cargo --version
+
+      # Each distinct package set and feature set is its own build (cargo unifies features over the selected packages),
+      # so every later step would compile its own. This step builds all of them first, with the arguments the steps
+      # use, and the steps below only run the test binaries.
+      - name: Build the test binaries once (gitea)
+        run: |
+          read -ra affected <<<"$AFFECTED"
+          mise exec -- cargo test "${affected[@]}" --no-run
+          if [ "$IO" = true ]; then mise exec -- cargo test -p euhedral-io --lib --no-run; fi
+          if [ "$MEMORY" = true ]; then mise exec -- cargo test -p euhedral-memory --features cuda --no-run; fi
+          if [ "$GPU" = true ]; then mise exec -- cargo test -p euhedral-gpu --features cuda --no-run; fi
+
+      - name: Test
+        run: |
+          read -ra affected <<<"$AFFECTED"
+          mise exec -- cargo test "${affected[@]}"
+
+      - name: Which ring did the runner offer (euhedral-io on Windows)
+        if: needs.changes.outputs.euhedral_io == 'true'
+        run: mise exec -- cargo test -p euhedral-io --lib the_machines_ring_is_reported -- --nocapture
+
+      - name: CUDA backend (euhedral-memory)
+        if: needs.changes.outputs.euhedral_memory == 'true'
+        run: |
+          mise exec -- cargo test -p euhedral-memory --features cuda
+
+      - name: CUDA backend (euhedral-gpu)
+        if: needs.changes.outputs.euhedral_gpu == 'true'
+        run: |
+          mise exec -- cargo test -p euhedral-gpu --features cuda
+
+  # `bazel test //... --config=ci` on the Windows platform, on forge's Windows runner: what GitHub's `bazel-windows` job
+  # runs. MSVC's link.exe opens no path of 260 characters or more (docs/design/bazel.md, "Windows path budget"): the
+  # repository's .bazelrc holds the flags for that (`common:windows`), and the output base, a machine path, goes in
+  # user.bazelrc.
+  windows-bazel:
+    needs: changes
+    if: needs.changes.outputs.any == 'true'
+    runs-on: arbiter-windows
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Bazel is the version in .bazelversion (gitea)
+        run: |
+          have=$(bazel --version)
+          test "$have" = "bazel $(cat .bazelversion)" || { echo "bazel is '$have', .bazelversion says $(cat .bazelversion)"; exit 1; }
+
+      - name: Short output base (gitea)
+        run: echo "startup --output_base=C:/b" > user.bazelrc
+
+      - name: Bazel test on the Windows platform
+        env:
+          MSYS_NO_PATHCONV: "1" # Git Bash would rewrite the // in the labels as a path
+        run: bazel test //... --config=ci --platforms=@euhedral_build//platforms:windows_x86_64
+
+      - name: Stop the Bazel server
+        if: always()
+        run: bazel shutdown
 
   # Always runs, and fails only if a job failed or was cancelled: a job skipped because no crate it covers was affected
   # counts as success. This is the one check to require on a branch.
   ci-ok:
-    needs: [changes, workflows, workspace, check-repo, bazel, device, miri-build, miri, windows]
+    needs: [changes, workflows, workspace, check-repo, bazel, device, miri-build, miri, windows-workspace, windows-bazel]
     if: always()
     runs-on: arbiter-docker
     env:
