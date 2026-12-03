@@ -1,12 +1,8 @@
 //! A device lane as one [`LatticeSource`](euhedral_core::generics::LatticeSource).
 //!
-//! A lane's submitter has one owner, so the lane runs as a source with a **key frame**. Everything the lane keeps (its
-//! submitter, its waiting items, its armed continuations) belongs to the key's pass, which a worker runs like any frame,
-//! so the executor times it and a `request` never runs an item. Work reaches a lane through [`LaneIntakes`]: each lane
-//! has its own intake, and the lanes of a group share one more. Delivering work only enqueues it. A `request` banks its
-//! demand, hands out the ready frames within it and pushes the key when something is due; the key runs the pass
-//! (retirements, the state's check, the waiting items, the intakes) and hands out the frames it made within the demand
-//! banked. A `pull` hands out ready frames at once.
+//! A lane's submitter has one owner, so the lane runs as a source: its items run in the source's key frame, one worker
+//! at a time, and everything the lane keeps is plain state. Work reaches a lane through [`LaneIntakes`]: each lane has
+//! its own intake, and the lanes of a group share one more. Delivering work only enqueues it, from any thread.
 //!
 //! | Piece | What it is |
 //! |---|---|
@@ -24,7 +20,6 @@ mod source;
 
 use std::convert::Infallible;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
 use euhedral_core::frames::FrameBox;
@@ -34,10 +29,10 @@ use crate::lanes::{DeviceQueue, LaneId, Marker, QueueId};
 
 pub use intake::{
     Deliver, DeliveryRefusal, DeliveryRefused, GroupId, LaneGroupsError, LaneInputs, LaneIntakes,
-    LaneIntakesRefused, UnknownGroup, UnknownLane,
+    LaneIntakesRefused, UnknownLane,
 };
 pub use metrics::LaneMetrics;
-pub use source::{LaneSource, LaneSourceRefusal, LaneSourceRefused};
+pub use source::LaneSource;
 
 /// A retirement that arrived: the device finished the work submitted before it was armed.
 #[derive(Debug)]
@@ -90,15 +85,6 @@ pub trait LaneSubmit: Send + 'static {
     /// The next retirement that arrived, settled: the backend has released what it kept for it.
     fn poll_retired(&mut self) -> Option<Retired<Self::Error>>;
 
-    /// A count of retirement events that only grows: the backend adds one where it learns a retirement arrived (the
-    /// callback that queues it), from any thread. The lane source reads it when it decides whether the lane's key is
-    /// due, so a retirement that has already arrived is polled at once instead of after the pacing window of an empty
-    /// pass. The default is `None`: the backend has no such event, and the lane's armed retirements are polled blind,
-    /// paced by the window alone. Called once, when the lane source is built.
-    fn retirement_events(&self) -> Option<Arc<AtomicU64>> {
-        None
-    }
-
     /// The queue's raw handle.
     ///
     /// # Safety
@@ -115,7 +101,7 @@ pub trait LaneState: Send + 'static {
     /// What an item can wait for.
     type Wait: Send + 'static;
 
-    /// Step 2 of each pass: one read of each hardware state. Never a loop or a wait.
+    /// Step 3 of each pass: one read of each hardware state. Never a loop or a wait.
     fn check(&mut self, now: Instant) {
         let _ = now;
     }
@@ -250,17 +236,14 @@ impl<S: LaneSubmit, X, W: Send + 'static> LaneCx<'_, S, X, W> {
     }
 
     /// Delivers `work` to a lane or a group. Delivery only enqueues: it spends no demand and runs
-    /// nothing. A lane that completed or was dropped, an unknown lane and an unknown group refuse the work and hand
-    /// it back.
+    /// nothing. A refused delivery hands the work back.
     pub fn deliver(&self, work: W, to: Deliver) -> Result<(), DeliveryRefused<W>> {
         self.intakes.deliver(work, to)
     }
 
-    /// Queues `frame`; the lane hands it out within the demand it has banked, at the end of the pass or at a later
-    /// `request`, and a `pull` takes it at once.
+    /// Queues `frame`; the lane pushes it within the demand it has banked.
     pub fn ready(&mut self, frame: FrameBox) {
-        // The queue is unbounded: an offer is never refused.
-        let _ = self.ready.offer(frame);
+        let _ = self.ready.offer(frame); // unbounded: never refused
     }
 
     pub fn intakes(&self) -> &Arc<LaneIntakes<W>> {

@@ -54,36 +54,6 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> std::fmt::Debug for OpenedL
     }
 }
 
-/// Refuses the groups `LaneIntakes::new` would refuse, with its messages, before any stream is opened: the lanes are
-/// `0..count`.
-fn check_groups(count: usize, groups: &[&[LaneId]]) -> Result<(), GpuError> {
-    if groups.len() > usize::from(u16::MAX) + 1 {
-        return Err(GpuError::Invalid(format!(
-            "{} groups: at most 65536 are allowed",
-            groups.len()
-        )));
-    }
-    let mut listed = vec![false; count];
-    for lane in groups.iter().copied().flatten() {
-        match listed.get_mut(usize::from(lane.0)) {
-            None => {
-                return Err(GpuError::Invalid(format!(
-                    "lane {} is not a lane of the pool",
-                    lane.0
-                )));
-            }
-            Some(true) => {
-                return Err(GpuError::Invalid(format!(
-                    "lane {} is in two groups",
-                    lane.0
-                )));
-            }
-            Some(slot) => *slot = true,
-        }
-    }
-    Ok(())
-}
-
 /// One pool of this device's lanes, its intakes and a source per lane (lane `i` is `lanes[i]`). `groups` lists the
 /// lanes of each group that shares an intake. Lanes whose states differ in type share an enum `X`.
 ///
@@ -102,7 +72,25 @@ where
     if lanes.is_empty() || lanes.len() > 64 {
         return Err(GpuError::Invalid("a pool has 1 to 64 lanes".into()));
     }
-    check_groups(lanes.len(), groups)?;
+    let mut member = vec![false; lanes.len()];
+    for lane in groups.iter().flat_map(|group| group.iter()) {
+        match member.get_mut(usize::from(lane.0)) {
+            None => {
+                return Err(GpuError::Invalid(format!(
+                    "group lane {} is not one of the {} lanes",
+                    lane.0,
+                    lanes.len()
+                )));
+            }
+            Some(taken) if *taken => {
+                return Err(GpuError::Invalid(format!(
+                    "lane {} is in two groups",
+                    lane.0
+                )));
+            }
+            Some(taken) => *taken = true,
+        }
+    }
     let names: Vec<&str> = lanes.iter().map(|l| l.name.as_str()).collect();
     let options: Vec<StreamOptions> = lanes.iter().map(|l| l.options).collect();
     let mut builder = LanePoolBuilder::new();
@@ -118,11 +106,8 @@ where
         .into_iter()
         .zip(lanes)
         .zip(inputs)
-        .map(|((stream, spec), input)| {
-            LaneSource::new(stream, spec.state, input, intakes.clone())
-                .map_err(|refused| GpuError::Invalid(refused.to_string()))
-        })
-        .collect::<Result<_, _>>()?;
+        .map(|((stream, spec), input)| LaneSource::new(stream, spec.state, input, intakes.clone()))
+        .collect();
     Ok(OpenedLanes {
         pool,
         intakes,
@@ -241,11 +226,6 @@ macro_rules! lane_submit {
                     seq: ticket.seq(),
                     failure,
                 })
-            }
-
-            /// The count the stream's retirement callback bumps where it queues a retirement.
-            fn retirement_events(&self) -> Option<Arc<std::sync::atomic::AtomicU64>> {
-                Some(self.retire.events())
             }
 
             /// # Safety

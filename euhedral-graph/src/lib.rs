@@ -44,7 +44,6 @@
         reason = "test fixtures lock their records and run peer threads"
     )
 )]
-pub(crate) mod clock;
 pub mod completions;
 pub mod lake;
 pub mod lane_source;
@@ -63,8 +62,8 @@ pub use completions::{
 pub use lake::{FrameLake, Lake, LakeClosed, LakeShard, UnitGuard};
 pub use lane_source::{
     Deliver, DeliveryRefusal, DeliveryRefused, GroupId, LaneCx, LaneGroupsError, LaneInputs,
-    LaneIntakes, LaneIntakesRefused, LaneMetrics, LaneSource, LaneSourceRefusal, LaneSourceRefused,
-    LaneState, LaneSubmit, LaneWork, Outcome, Retired, UnknownGroup, UnknownLane,
+    LaneIntakes, LaneIntakesRefused, LaneMetrics, LaneSource, LaneState, LaneSubmit, LaneWork,
+    Outcome, Retired, UnknownLane,
 };
 pub use lanes::{
     ControlError, DeviceQueue, LaneControl, LaneId, LanePool, LanePoolBuilder, Marker, Placement,
