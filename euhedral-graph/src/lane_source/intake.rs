@@ -43,6 +43,14 @@ impl<W> fmt::Debug for DeliveryRefused<W> {
     }
 }
 
+impl<W> fmt::Display for DeliveryRefused<W> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the lane or group is unknown or closed")
+    }
+}
+
+impl<W> std::error::Error for DeliveryRefused<W> {}
+
 /// A lane the intakes do not have.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UnknownLane(pub LaneId);
