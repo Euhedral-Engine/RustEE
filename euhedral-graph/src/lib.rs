@@ -56,9 +56,7 @@ pub(crate) mod take_all;
 pub mod testing;
 pub mod work_lake;
 
-pub use completions::{
-    CompletionRefusal, CompletionRefused, Completions, Pending, Ready, TimerHandle,
-};
+pub use completions::{CompletionRefused, Completions, Pending, Ready, TimerHandle};
 pub use lake::{FrameLake, Lake, LakeClosed, LakeShard, UnitGuard};
 pub use lane_source::{
     Deliver, GroupId, LaneClosed, LaneCx, LaneInputs, LaneIntakes, LaneMetrics, LaneSource,
@@ -74,7 +72,7 @@ pub use stage_graph::{
     QuantumOutcome, QuantumRef, RetryCounts, Stage, StageCx, StageError, StageGraph,
     StageGraphSpec, StageId, StageSpec, StartError, Submitted,
 };
-pub use work_lake::{WorkLake, WorkLane, WorkShard};
+pub use work_lake::{WorkLake, WorkShard};
 
 /// Compiles and runs the examples in the crate README as doctests.
 #[cfg(doctest)]
