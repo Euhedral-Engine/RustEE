@@ -46,16 +46,48 @@ pub struct OutcomeSlot {
     outcome: AtomicPtr<Outcome>,
 }
 
+/// What an outcome without a failure publishes: a pointer to its entry here, so a chain that ends without failing allocates
+/// nothing. Never written through and never freed.
+static UNIT_OUTCOMES: [Outcome; 3] = [Outcome::Success, Outcome::Filtered, Outcome::Cancelled];
+
+/// The pointer a published `outcome` is stored as: its entry in [`UNIT_OUTCOMES`], or a new box for a failure.
+fn publication(outcome: Outcome) -> *mut Outcome {
+    let unit = match outcome {
+        Outcome::Success => 0,
+        Outcome::Filtered => 1,
+        Outcome::Cancelled => 2,
+        Outcome::Failed(_) => return Box::into_raw(Box::new(outcome)),
+    };
+    ptr::from_ref(&UNIT_OUTCOMES[unit]).cast_mut()
+}
+
+/// The outcome a non-null pointer from [`publication`] stands for, taking over a failure's box.
+///
+/// # Safety
+///
+/// `published` came from [`publication`] and is not read again: a failure's box is freed here.
+unsafe fn adopt(published: *mut Outcome) -> Outcome {
+    for unit in &UNIT_OUTCOMES {
+        if ptr::eq(published, unit) {
+            return match unit {
+                Outcome::Success => Outcome::Success,
+                Outcome::Filtered => Outcome::Filtered,
+                _ => Outcome::Cancelled,
+            };
+        }
+    }
+    // SAFETY: not a unit entry, so a pointer from `Box::into_raw` in `publication`, owned by this call.
+    *unsafe { Box::from_raw(published) }
+}
+
 impl OutcomeSlot {
     #[inline]
     fn publish(&self, outcome: Outcome) {
-        let published = self
-            .outcome
-            .swap(Box::into_raw(Box::new(outcome)), Ordering::Release);
+        let published = self.outcome.swap(publication(outcome), Ordering::Release);
         debug_assert!(published.is_null(), "a chain ends once");
         if !published.is_null() {
-            // SAFETY: a pointer from `Box::into_raw` in an earlier `publish`, taken out of the slot by this swap.
-            drop(unsafe { Box::from_raw(published) });
+            // SAFETY: a pointer from an earlier `publish`, taken out of the slot by this swap.
+            drop(unsafe { adopt(published) });
         }
     }
 
@@ -69,9 +101,9 @@ impl OutcomeSlot {
     #[inline]
     pub fn take(&self) -> Option<Outcome> {
         let outcome = self.outcome.swap(ptr::null_mut(), Ordering::Acquire);
-        // SAFETY: a pointer from `Box::into_raw` in `publish`; the swap handed its ownership to this call alone, and the acquire
+        // SAFETY: a pointer from `publication` in `publish`; the swap handed its ownership to this call alone, and the acquire
         // makes the chain's writes to the outcome visible.
-        (!outcome.is_null()).then(|| *unsafe { Box::from_raw(outcome) })
+        (!outcome.is_null()).then(|| unsafe { adopt(outcome) })
     }
 }
 
@@ -80,7 +112,7 @@ impl Drop for OutcomeSlot {
         let outcome = *self.outcome.get_mut();
         if !outcome.is_null() {
             // SAFETY: as in `take`; `&mut self` rules out any other access.
-            drop(unsafe { Box::from_raw(outcome) });
+            drop(unsafe { adopt(outcome) });
         }
     }
 }
