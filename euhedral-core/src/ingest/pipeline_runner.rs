@@ -1,12 +1,15 @@
 use super::IngestSink;
 use super::queue::{DEFAULT_CHUNK, Ending, Owner, QueueSource};
 use crate::frames::{
-    Completion, FrameBox, FrameError, Outcome, PipelineBuilder, PipelineFrame, TypedFrame,
+    Completion, FrameBox, FrameError, Outcome, PipelineBuilder, PipelineFrame, Terminate,
+    TypedFrame,
 };
 use crate::generics::{FrameSink, LatticeSource};
 use crate::impls::FrameManager;
+use euhedral_data_structures::pool::{PoolRecycler, SinglePool};
 use std::error::Error;
 use std::fmt;
+use std::mem;
 use std::num::NonZeroUsize;
 use std::panic::{self, AssertUnwindSafe};
 use std::ptr;
@@ -34,8 +37,6 @@ impl<I> fmt::Display for AdmissionClosed<I> {
 
 impl<I> Error for AdmissionClosed<I> {}
 
-type Observer = Box<dyn FnOnce(Outcome) + Send>;
-
 /// How a submitted chain ended, as the submitter reads it: a boxed [`Outcome`] behind an `AtomicPtr`, published once with release
 /// ordering by the chain's last frame and taken with acquire ordering by whoever checks (Java's `CompletableFuture` the chain
 /// completes, with one completer and one reader). Nothing waits: [`take`](Self::take) is `None` until the chain has ended.
@@ -44,6 +45,8 @@ type Observer = Box<dyn FnOnce(Outcome) + Send>;
 /// infer that nothing is coming.
 pub struct OutcomeSlot {
     outcome: AtomicPtr<Outcome>,
+    /// The runner's pool of slots, which a slot rejoins when its chain has ended.
+    home: PoolRecycler<Arc<OutcomeSlot>>,
 }
 
 /// What an outcome without a failure publishes: a pointer to its entry here, so a chain that ends without failing allocates
@@ -91,6 +94,15 @@ impl OutcomeSlot {
         }
     }
 
+    /// Empties the slot for its next chain; only a slot nobody else holds can be reached.
+    fn clear(&mut self) {
+        let outcome = mem::replace(self.outcome.get_mut(), ptr::null_mut());
+        if !outcome.is_null() {
+            // SAFETY: as in `take`; `&mut self` rules out any other access.
+            drop(unsafe { adopt(outcome) });
+        }
+    }
+
     /// Whether the chain has ended and its outcome has not been taken.
     #[inline]
     pub fn is_set(&self) -> bool {
@@ -107,13 +119,21 @@ impl OutcomeSlot {
     }
 }
 
+impl Terminate<Outcome> for OutcomeSlot {
+    fn finish(self: Arc<Self>, outcome: Outcome) {
+        self.publish(outcome);
+        self.home.clone().recycle(self);
+    }
+
+    /// Publishes [`Outcome::Cancelled`]: a chain dropped without ending never leaves its reader waiting.
+    fn abandon(self: Arc<Self>) {
+        self.finish(Outcome::Cancelled);
+    }
+}
+
 impl Drop for OutcomeSlot {
     fn drop(&mut self) {
-        let outcome = *self.outcome.get_mut();
-        if !outcome.is_null() {
-            // SAFETY: as in `take`; `&mut self` rules out any other access.
-            drop(unsafe { adopt(outcome) });
-        }
+        self.clear();
     }
 }
 
@@ -123,40 +143,6 @@ impl fmt::Debug for OutcomeSlot {
             .field("set", &self.is_set())
             .finish()
     }
-}
-
-/// The chain's end of an [`OutcomeSlot`]: it tells the outcome, or publishes `Cancelled` when the observer is dropped untold.
-struct Report {
-    slot: Arc<OutcomeSlot>,
-    told: bool,
-}
-
-impl Report {
-    fn tell(mut self, outcome: Outcome) {
-        self.slot.publish(outcome);
-        self.told = true;
-    }
-}
-
-impl Drop for Report {
-    fn drop(&mut self) {
-        if !self.told {
-            self.slot.publish(Outcome::Cancelled);
-        }
-    }
-}
-
-/// The slot that hears how a chain ended, and the observer that tells it.
-fn observed() -> (Arc<OutcomeSlot>, Observer) {
-    let slot = Arc::new(OutcomeSlot {
-        outcome: AtomicPtr::new(ptr::null_mut()),
-    });
-    let report = Report {
-        slot: slot.clone(),
-        told: false,
-    };
-    let observer = Box::new(move |result| report.tell(result));
-    (slot, observer)
 }
 
 /// What a runner shares with its chains and with whoever closes it.
@@ -240,6 +226,8 @@ impl Owner for Shared {
 /// keep its queue alive.
 pub struct PipelineRunner<I: Send + 'static> {
     manager: FrameManager<I, PipelineFrame<I>>,
+    /// The slots of ended chains, for the next submissions.
+    slots: SinglePool<Arc<OutcomeSlot>>,
     shared: Arc<Shared>,
     completion: Completion,
 }
@@ -285,6 +273,7 @@ impl<I: Send + 'static> PipelineRunner<I> {
         });
         Self {
             manager,
+            slots: SinglePool::new(),
             shared,
             completion,
         }
@@ -326,8 +315,8 @@ impl<I: Send + 'static> PipelineRunner<I> {
     /// Like [`run`](Self::run), and reports how the chain ended.
     #[inline]
     pub fn submit(&mut self, data: I) -> Result<Arc<OutcomeSlot>, AdmissionClosed<I>> {
-        let (outcome, observer) = observed();
-        let root = self.checkout(data, Some(observer))?;
+        let outcome = self.slot();
+        let root = self.checkout(data, Some(outcome.clone()))?;
         self.publish(root, |source, root| source.offer(root));
         Ok(outcome)
     }
@@ -339,8 +328,8 @@ impl<I: Send + 'static> PipelineRunner<I> {
         seed: u64,
         data: I,
     ) -> Result<Arc<OutcomeSlot>, AdmissionClosed<I>> {
-        let (outcome, observer) = observed();
-        let root = self.checkout(data, Some(observer))?;
+        let outcome = self.slot();
+        let root = self.checkout(data, Some(outcome.clone()))?;
         self.publish(root, |source, root| source.offer_seeded(seed, root));
         Ok(outcome)
     }
@@ -357,10 +346,25 @@ impl<I: Send + 'static> PipelineRunner<I> {
         data: I,
     ) -> Result<Arc<OutcomeSlot>, AdmissionClosed<I>> {
         self.check_partition(partition);
-        let (outcome, observer) = observed();
-        let root = self.checkout(data, Some(observer))?;
+        let outcome = self.slot();
+        let root = self.checkout(data, Some(outcome.clone()))?;
         self.publish(root, |source, root| source.offer_to(partition, root));
         Ok(outcome)
+    }
+
+    /// An empty slot: one an ended chain returned and no reader holds any more, or a new one.
+    #[inline]
+    fn slot(&mut self) -> Arc<OutcomeSlot> {
+        while let Some(mut slot) = self.slots.take() {
+            if let Some(unshared) = Arc::get_mut(&mut slot) {
+                unshared.clear();
+                return slot;
+            }
+        }
+        Arc::new(OutcomeSlot {
+            outcome: AtomicPtr::new(ptr::null_mut()),
+            home: self.slots.recycler(),
+        })
     }
 
     #[inline]
@@ -372,20 +376,20 @@ impl<I: Send + 'static> PipelineRunner<I> {
         );
     }
 
-    /// A chain for `data`, counted in, with its completion and `observer` installed.
+    /// A chain for `data`, counted in, with its completion and `outcome` as its observer installed.
     #[inline]
     fn checkout(
         &mut self,
         data: I,
-        observer: Option<Observer>,
+        outcome: Option<Arc<OutcomeSlot>>,
     ) -> Result<TypedFrame<PipelineFrame<I>>, AdmissionClosed<I>> {
         if !self.shared.admit() {
             return Err(AdmissionClosed(data));
         }
         let mut root = self.manager.get_or_create(data);
         root.on_completion(self.completion.clone());
-        if let Some(observer) = observer {
-            root.observe(observer);
+        if let Some(outcome) = outcome {
+            root.observe_with(outcome);
         }
         Ok(root)
     }

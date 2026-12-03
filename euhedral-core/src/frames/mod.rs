@@ -72,7 +72,7 @@ pub use collection::CollectionFrame;
 pub use dummy::DummyFrame;
 pub use pipeline::{Outcome, PipelineBuilder, PipelineFrame, PipelineStepper, Status};
 pub use runnable::{RunnableFrame, Task};
-pub use step::{Completion, NextStep, StepFrame, Stepper};
+pub use step::{Completion, NextStep, StepFrame, Stepper, Terminate};
 
 use crate::flow_control::RoutingPolicy;
 use euhedral_data_structures::queues::{CompactPointer, PointerSlot};

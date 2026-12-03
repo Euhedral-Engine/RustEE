@@ -158,6 +158,35 @@ fn submissions_report_success_once_the_consumer_takes_the_output() {
 }
 
 #[test]
+fn a_slot_is_reused_only_once_its_reader_let_go() {
+    let mut runner = PipelineRunner::new(
+        &PipelineFrame::<i32>::builder().fan_out(|value| value + 1),
+        drop,
+        true,
+    );
+    let source = executed(&runner);
+
+    let held = runner.submit(1).unwrap();
+    drive(&runner, &source);
+    let other = runner.submit(2).unwrap();
+    drive(&runner, &source);
+    assert!(
+        !Arc::ptr_eq(&held, &other),
+        "a held slot is never handed out again"
+    );
+    assert!(held.is_set(), "the held slot still carries its outcome");
+    assert_eq!(status(other.clone()), Status::Success);
+
+    let address = Arc::as_ptr(&other);
+    drop(other);
+    let reused = runner.submit(3).unwrap();
+    assert!(pending(&reused), "a reused slot starts empty");
+    drive(&runner, &source);
+    assert_eq!(Arc::as_ptr(&reused), address, "a released slot is reused");
+    assert_eq!(status(held), Status::Success);
+}
+
+#[test]
 fn a_filtered_chain_never_reaches_the_consumer() {
     let output = values();
     let mut runner = PipelineRunner::new(

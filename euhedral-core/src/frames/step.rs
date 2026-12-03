@@ -7,7 +7,43 @@ use std::sync::Arc;
 /// The owner notification a [`StepFrame`] runs when it finishes.
 pub type Completion = Arc<dyn Fn() + Send + Sync>;
 
-type Observer<T> = Box<dyn FnOnce(T) + Send>;
+/// A handle a [`StepFrame`] holds in place of a boxed observer, so installing it allocates nothing.
+pub trait Terminate<T>: Send + Sync {
+    /// The frame ended with `terminal`. Runs after the frame is back in its pool.
+    fn finish(self: Arc<Self>, terminal: T);
+
+    /// The frame was dropped, or recycled, before it ended.
+    fn abandon(self: Arc<Self>);
+}
+
+/// A [`Terminate`] handle that is told it was abandoned if it is dropped untold.
+struct Handle<T>(Option<Arc<dyn Terminate<T>>>);
+
+impl<T> Drop for Handle<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abandon();
+        }
+    }
+}
+
+enum Observer<T> {
+    Once(Box<dyn FnOnce(T) + Send>),
+    Handle(Handle<T>),
+}
+
+impl<T> Observer<T> {
+    fn tell(self, terminal: T) {
+        match self {
+            Self::Once(observer) => observer(terminal),
+            Self::Handle(mut handle) => {
+                if let Some(handle) = handle.0.take() {
+                    handle.finish(terminal);
+                }
+            }
+        }
+    }
+}
 
 /// What a stepped frame does after its current step.
 pub enum NextStep<S: Stepper> {
@@ -45,7 +81,7 @@ pub trait Stepper: Sized + Send + 'static {
 }
 
 /// A frame that runs one step of a [`Stepper`] each time a worker dispatches it, then offers itself
-/// to the stepper's sink for the next, parks, or finishes.
+/// to the stepper's sink for the next, or finishes.
 ///
 /// A frame is touched only when a worker dispatches it, by [`execute`](Frame::execute) and then
 /// [`do_finally`](Frame::do_finally). `do_finally` asks the stepper what follows:
@@ -87,7 +123,14 @@ impl<S: Stepper> StepFrame<S> {
     /// The observer runs on the thread that finishes the frame, after the frame is back in its pool,
     /// so it may check the next frame out at once. It must not block.
     pub fn observe(&mut self, observer: impl FnOnce(S::Terminal) + Send + 'static) {
-        self.observer = Some(Box::new(observer));
+        self.observer = Some(Observer::Once(Box::new(observer)));
+    }
+
+    /// Installs `handle` as the observer: it receives the terminal value like
+    /// [`observe`](Self::observe)'s, without a box, and is told it was abandoned if the frame is
+    /// dropped or recycled before it ends.
+    pub fn observe_with(&mut self, handle: Arc<impl Terminate<S::Terminal> + 'static>) {
+        self.observer = Some(Observer::Handle(Handle(Some(handle))));
     }
 
     /// Installs the owner notification, run after the observer when the frame finishes, even if the
@@ -121,7 +164,7 @@ impl<S: Stepper> StepFrame<S> {
         let notify = Notify(frame.completion.take());
         Self::recycle(frame);
         if let Some(observer) = observer {
-            observer(terminal);
+            observer.tell(terminal);
         }
         drop(notify);
     }
