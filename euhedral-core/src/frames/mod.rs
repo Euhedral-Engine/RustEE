@@ -71,7 +71,9 @@ pub use benchmark::BenchmarkFrame;
 pub use callback::{Callback, CallbackFrame, CallbackReceiver};
 pub use collection::CollectionFrame;
 pub use dummy::DummyFrame;
-pub use pipeline::{Outcome, PipelineBuilder, PipelineFrame, PipelineStepper, Status};
+pub use pipeline::{
+    Chain, ChainStep, Outcome, PipelineBuilder, PipelineFrame, PipelineStepper, Status,
+};
 pub use runnable::{RunnableFrame, Task};
 pub use step::{NextStep, StepFrame, Stepper};
 

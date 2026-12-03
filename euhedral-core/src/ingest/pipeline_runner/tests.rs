@@ -24,21 +24,28 @@ fn sorted<T: Ord + Clone>(values: &Arc<Mutex<Vec<T>>>) -> Vec<T> {
 }
 
 /// The runner's delegate, with an executor attached that asks for unbounded demand.
-fn executed<I: Send + 'static>(runner: &PipelineRunner<I>) -> Arc<dyn LatticeSource> {
+fn executed<I: Send + 'static, C: Chain<Input = I>>(
+    runner: &PipelineRunner<I, C>,
+) -> Arc<dyn LatticeSource> {
     let source = runner.delegate();
     Arc::new(DefaultExecutor::new()).input(source.clone());
     source
 }
 
 /// The runner's delegate, with a receiver attached that only records.
-fn recorded<I: Send + 'static>(runner: &PipelineRunner<I>) -> Arc<dyn LatticeSource> {
+fn recorded<I: Send + 'static, C: Chain<Input = I>>(
+    runner: &PipelineRunner<I, C>,
+) -> Arc<dyn LatticeSource> {
     let source = runner.delegate();
     source.clone().add_downstream(TestReceiver::new());
     source
 }
 
 /// Requests until nothing is queued.
-fn drive<I: Send + 'static>(runner: &PipelineRunner<I>, source: &Arc<dyn LatticeSource>) {
+fn drive<I: Send + 'static, C: Chain<Input = I>>(
+    runner: &PipelineRunner<I, C>,
+    source: &Arc<dyn LatticeSource>,
+) {
     for _ in 0..1_000 {
         if runner.size() == 0 {
             return;
@@ -87,8 +94,6 @@ fn refused<I, T>(result: Result<T, AdmissionClosed<I>>) -> I {
         Err(AdmissionClosed(input)) => input,
     }
 }
-
-type Complete = dyn Fn(&PipelineRunner<i32>, &Arc<dyn LatticeSource>);
 
 /// Holds whoever enters until released, or until [`PATIENCE`] runs out so a failing test cannot
 /// hang.
@@ -345,14 +350,8 @@ fn graceful_completion_of_an_idle_runner_completes_at_once() {
 
 #[test]
 fn completing_cancels_queued_chains_and_held_ones_when_they_return() {
-    let complete_runner =
-        |runner: &PipelineRunner<i32>, _: &Arc<dyn LatticeSource>| runner.complete();
-    let complete_control =
-        |runner: &PipelineRunner<i32>, _: &Arc<dyn LatticeSource>| runner.control().complete();
-    let complete_delegate =
-        |_: &PipelineRunner<i32>, source: &Arc<dyn LatticeSource>| source.complete();
-    let completions: [&Complete; 3] = [&complete_runner, &complete_control, &complete_delegate];
-    for complete in completions {
+    // Completed by the runner, by its control, and by the lattice completing its delegate.
+    for way in 0..3 {
         let output = values();
         let mut runner = PipelineRunner::new(
             &PipelineFrame::<i32>::builder().fan_out(|value| value + 1),
@@ -364,7 +363,11 @@ fn completing_cancels_queued_chains_and_held_ones_when_they_return() {
         let stage = hold(&source);
         let queued = runner.submit(2).unwrap();
 
-        complete(&runner, &source);
+        match way {
+            0 => runner.complete(),
+            1 => runner.control().complete(),
+            _ => source.complete(),
+        }
         assert!(runner.is_complete());
         assert!(!stage.is_alive());
         assert_eq!(status(queued), Status::Cancelled);
