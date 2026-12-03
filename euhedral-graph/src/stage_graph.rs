@@ -4336,6 +4336,8 @@ mod tests {
         status: AtomicI32,
         /// Refuses the next arming (`Busy`).
         refuse: AtomicBool,
+        /// Makes the next query of what the lane completed panic.
+        panics: AtomicBool,
     }
 
     impl Default for HandLane {
@@ -4361,6 +4363,61 @@ mod tests {
             graph.live()
         );
         assert_eq!(graph.live(), 0);
+    }
+
+    #[test]
+    fn a_completion_edge_whose_marker_query_panics_still_retires_its_quantum() {
+        let h = Harness::new(1);
+        let graph = h.graph(
+            &[(None, &[0], Act::Submit), (None, &[], Act::Cpu)],
+            &[(0, 1, Completion)],
+        );
+        let _ = graph.start(1, alive(), Vec::new());
+        // The stage ran, and its completion frame waits for the marker.
+        while h.runtime.completions.pending() == 0 {
+            assert!(h.pump_once(), "the completion never waited");
+        }
+        h.hands[0].panics.store(true, Ordering::Release);
+        h.finish_lanes();
+        h.pump();
+        assert!(
+            !h.retired(1).is_empty(),
+            "the quantum never retired: live = {}",
+            graph.live()
+        );
+        assert_eq!(graph.live(), 0);
+    }
+
+    /// The lattice runs what it pulls and requests only when a pull ran nothing: a chain of frames that each hand on to
+    /// the next never starves the quanta waiting to start, and the drain finishes.
+    #[test]
+    fn a_steady_stream_of_advancing_frames_lets_queued_quanta_start_and_the_drain_finish() {
+        const QUANTA: u64 = 6;
+        let h = Harness::new(1);
+        let graph = h.graph(
+            &[
+                (None, &[], Act::Cpu),
+                (None, &[], Act::Cpu),
+                (None, &[], Act::Cpu),
+            ],
+            &[(0, 1, Submission), (1, 2, Submission)],
+        );
+        for q in 0..QUANTA {
+            graph.start(q, alive(), Vec::new()).unwrap();
+        }
+        graph.complete_gracefully();
+        let source = graph.source().expect("an unattached graph has a source");
+        let mut frames = 0;
+        while h.pump_once() {
+            frames += 1;
+            assert!(frames < 10_000, "the drain never finished");
+        }
+        for q in 0..QUANTA {
+            assert_eq!(h.ran(q), [0, 1, 2], "quantum {q} ran its chain");
+            assert_eq!(h.retired(q), [QuantumOutcome::Completed]);
+        }
+        assert_eq!(graph.live(), 0);
+        assert!(source.is_complete(), "the source never completed");
     }
 
     #[test]
@@ -4520,6 +4577,7 @@ mod tests {
                 armed: AtomicU32::new(0),
                 status: AtomicI32::new(0),
                 refuse: AtomicBool::new(false),
+                panics: AtomicBool::new(false),
             }
         }
 
@@ -4553,6 +4611,10 @@ mod tests {
         }
 
         fn completed(&self) -> u64 {
+            assert!(
+                !self.panics.swap(false, Ordering::AcqRel),
+                "the lane's query panics"
+            );
             self.completed.load(Ordering::Acquire)
         }
 
