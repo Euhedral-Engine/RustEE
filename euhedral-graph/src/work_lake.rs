@@ -10,9 +10,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::frames::{Frame, FrameBox, FrameError};
+use euhedral_core::frames::{Frame, FrameBox};
 use euhedral_core::generics::{DownstreamSlot, LatticeReceiver, LatticeSource, SourceCell};
 use euhedral_core::impls::{DEFAULT_CAPACITY, FrameFactory, FrameManager, Recycler};
+use euhedral_core::ingest::QueueIngestSink;
 use euhedral_data_structures::pool::PoolCapacityError;
 use euhedral_data_structures::queues::{
     Consumer, MpscQueue, Multi, PointerMpscQueue, PointerSlot, Producer, Single,
@@ -129,7 +130,7 @@ impl<W: Send + 'static, F: Frame> LakeShard for WorkShard<W, F> {
         self.inner.finishing.store(true, Ordering::Release);
         self.inner.downstream.complete();
         if let Some(mut intake) = self.inner.intake.try_enter() {
-            intake.ready.drain_all(cancel);
+            cancel_ready(&mut intake.ready);
         }
     }
 
@@ -166,13 +167,18 @@ impl<W: Send + 'static, F: Frame> ShardSource<W, F> {
     }
 }
 
-fn cancel(frame: FrameBox) {
-    frame.do_finally_with_error(FrameError::Cancelled);
+/// Finishes every ready frame as cancelled. Only core finishes a frame, so a queue of core's does it.
+fn cancel_ready(ready: &mut Consumer<FrameBox, Single, PointerSlot<FrameBox>>) {
+    let queue = QueueIngestSink::new();
+    ready.drain_all(|frame| {
+        let _ = queue.offer(frame);
+    });
+    queue.clear();
 }
 
 impl<W: Send + 'static, F: Frame> Drop for ShardSource<W, F> {
     fn drop(&mut self) {
-        self.intake.get_mut().ready.drain_all(cancel);
+        cancel_ready(&mut self.intake.get_mut().ready);
     }
 }
 
@@ -233,7 +239,7 @@ impl<W: Send + 'static, F: Frame> LatticeSource for ShardSource<W, F> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use euhedral_core::frames::{Failure, FrameHeader, TypedFrame};
+    use euhedral_core::frames::{Failure, FrameError, FrameHeader, TypedFrame};
     use euhedral_core::generics::{AbstractExecutor, LatticeTerminal};
     use euhedral_core::impls::DefaultExecutor;
     use euhedral_data_structures::sync::LifecycleMutex;
