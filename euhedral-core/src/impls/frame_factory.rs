@@ -11,13 +11,16 @@ type Replace<D, F> = Box<dyn FnMut(D, &mut TypedFrame<F>) + Send>;
 /// Makes frames from data, or refills a recycled frame with new data. Usually owned by a
 /// [`FrameManager`](super::FrameManager).
 ///
-/// Every frame a factory touches gets the factory's id hash and the CPU the factory was made on as
-/// its origin. A frame that comes out unordered gets a fresh routing seed each time, so frames of one
+/// Every frame a factory made by [`new`](Self::new) touches gets the factory's id hash and the CPU the
+/// factory was made on as its origin. A factory made by [`without_origin`](Self::without_origin)
+/// reads no CPU topology and leaves the origin as its closures wrote it. A frame that comes out unordered gets a fresh routing seed each time, so frames of one
 /// factory spread out unless they are ordered.
 pub struct FrameFactory<D, F> {
     id_hash: u64,
     seed: u64,
-    origin: Option<CpuInfo>,
+    /// What every frame is stamped with: `None` stamps nothing (`without_origin`), `Some(None)`
+    /// stamps no origin (a CPU `new` could not read).
+    stamp: Option<Option<CpuInfo>>,
     create: Create<D, F>,
     replace: Replace<D, F>,
 }
@@ -29,13 +32,30 @@ impl<D, F: Frame> FrameFactory<D, F> {
         create: impl FnMut(u64, D) -> TypedFrame<F> + Send + 'static,
         replace: impl FnMut(D, &mut TypedFrame<F>) + Send + 'static,
     ) -> Self {
+        Self::with_stamp(Some(affinity::current_cpu_info().copied()), create, replace)
+    }
+
+    fn with_stamp(
+        stamp: Option<Option<CpuInfo>>,
+        create: impl FnMut(u64, D) -> TypedFrame<F> + Send + 'static,
+        replace: impl FnMut(D, &mut TypedFrame<F>) + Send + 'static,
+    ) -> Self {
         Self {
             id_hash: hasher_api::mix(random::next_u64()),
             seed: random::next_u64(),
-            origin: affinity::current_cpu_info().copied(),
+            stamp,
             create: Box::new(create),
             replace: Box::new(replace),
         }
+    }
+
+    /// Like [`new`](Self::new), but reads no CPU topology and never overwrites a frame's origin: the
+    /// frame keeps what `create` and `replace` wrote. [`origin`](Self::origin) is `None`.
+    pub fn without_origin(
+        create: impl FnMut(u64, D) -> TypedFrame<F> + Send + 'static,
+        replace: impl FnMut(D, &mut TypedFrame<F>) + Send + 'static,
+    ) -> Self {
+        Self::with_stamp(None, create, replace)
     }
 
     /// The id hash given to every frame this factory creates.
@@ -43,9 +63,10 @@ impl<D, F: Frame> FrameFactory<D, F> {
         self.id_hash
     }
 
-    /// The CPU this factory was made on, stamped on every frame as its origin.
+    /// The CPU this factory was made on, stamped on every frame as its origin. `None` for a factory
+    /// made by [`without_origin`](Self::without_origin).
     pub fn origin(&self) -> Option<CpuInfo> {
-        self.origin
+        self.stamp.flatten()
     }
 
     /// A new frame holding `data`.
@@ -55,7 +76,7 @@ impl<D, F: Frame> FrameFactory<D, F> {
             let seed = self.next_seed();
             frame.header_mut().randomize_hash(seed);
         }
-        frame.header_mut().set_origin(self.origin);
+        self.stamp_origin(&mut frame);
         frame
     }
 
@@ -69,7 +90,13 @@ impl<D, F: Frame> FrameFactory<D, F> {
             let seed = self.next_seed();
             frame.header_mut().randomize_hash(seed);
         }
-        frame.header_mut().set_origin(self.origin);
+        self.stamp_origin(frame);
+    }
+
+    fn stamp_origin(&self, frame: &mut TypedFrame<F>) {
+        if let Some(origin) = self.stamp {
+            frame.header_mut().set_origin(origin);
+        }
     }
 
     fn next_seed(&mut self) -> u64 {
@@ -83,7 +110,7 @@ impl<D, F> fmt::Debug for FrameFactory<D, F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FrameFactory")
             .field("id_hash", &self.id_hash)
-            .field("origin", &self.origin)
+            .field("origin", &self.stamp.flatten())
             .finish_non_exhaustive()
     }
 }
@@ -118,6 +145,29 @@ mod tests {
         assert_eq!(frame.header().id_hash(), factory.id_hash());
         assert!(frame.header().is_ordered());
         assert_eq!(frame.header().origin(), factory.origin());
+    }
+
+    #[test]
+    fn a_factory_without_origin_keeps_the_origin_the_frame_was_built_with() {
+        let built_on = CpuInfo {
+            cpu: 3,
+            core: 1,
+            socket: 0,
+        };
+        let mut factory = FrameFactory::without_origin(
+            move |id, value| {
+                let mut frame = payload(id, value, true);
+                frame.header_mut().set_origin(Some(built_on));
+                frame
+            },
+            |value, frame: &mut TypedFrame<Payload>| frame.value = value,
+        );
+        assert_eq!(factory.origin(), None);
+        let mut frame = factory.create(1);
+        assert_eq!(frame.header().origin(), Some(built_on));
+        frame.header_mut().set_origin(None);
+        factory.replace(2, &mut frame);
+        assert_eq!(frame.header().origin(), None);
     }
 
     #[test]

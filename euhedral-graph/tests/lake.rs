@@ -20,11 +20,13 @@ use std::time::{Duration, Instant};
 
 use euhedral_core::config::LatticeConfig;
 use euhedral_core::control_plane::ControlPlaneLattice;
+use euhedral_core::frames::TypedFrame;
 use euhedral_core::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader, RunnableFrame};
 use euhedral_core::generics::{FrameSink, LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_core::impls::DefaultExecutor;
+use euhedral_core::impls::FrameFactory;
 use euhedral_data_structures::sync::HotScope;
-use euhedral_graph::Lake;
+use euhedral_graph::{Lake, WorkLake};
 use euhedral_hardware_utils::affinity;
 use euhedral_hardware_utils::util::CpuSet;
 use euhedral_hashing::hasher_api::mix;
@@ -675,5 +677,132 @@ fn a_detach_frame_that_finds_the_lake_busy_again_keeps_the_set_and_goes_home() {
     keep.run();
     eventually("the sinks to detach", || !lake.is_attached());
     lake.complete_gracefully();
+    lattice.close();
+}
+
+/// A frame made of a work item: it notes the item's value when it runs.
+struct Made {
+    value: u64,
+    seen: Arc<Mutex<Vec<u64>>>,
+}
+
+impl Frame for Made {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(self.value);
+        Ok(())
+    }
+}
+
+fn work_lake(
+    lattice: &Arc<ControlPlaneLattice>,
+    shards: usize,
+    idle: Duration,
+    seen: &Arc<Mutex<Vec<u64>>>,
+) -> Arc<WorkLake<u64, Made>> {
+    let seen = seen.clone();
+    WorkLake::with_factory(lattice.clone(), sinks(shards), idle, move |_recycler| {
+        let seen = seen.clone();
+        FrameFactory::new(
+            move |id, value| {
+                TypedFrame::new(
+                    FrameHeader::new(id),
+                    Made {
+                        value,
+                        seen: seen.clone(),
+                    },
+                )
+            },
+            |value, frame: &mut TypedFrame<Made>| frame.value = value,
+        )
+    })
+}
+
+fn sorted(seen: &Mutex<Vec<u64>>) -> Vec<u64> {
+    let mut values = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    values.sort_unstable();
+    values
+}
+
+#[test]
+fn a_work_lake_refuses_work_and_frames_without_a_unit_and_returns_them() {
+    let _turn = turn();
+    let lattice = one_cpu_lattice();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let ran = Arc::new(AtomicU64::new(0));
+    let lake = work_lake(&lattice, 2, Duration::ZERO, &seen);
+
+    assert_eq!(lake.offer_work(mix(1), 41), Err(41));
+    let refused = lake
+        .offer(counting(11, &ran))
+        .expect_err("no unit is admitted");
+    assert_eq!(refused.header().id_hash(), mix(11));
+    assert!(!lake.is_attached());
+    assert_eq!(lake.attachments(), 0);
+
+    drop(lake.admit().expect("a unit"));
+    assert_eq!(lake.offer_work(mix(1), 42), Err(42), "the unit ended");
+    // Refused means not queued: nothing was given to the lattice to run.
+    assert!(sorted(&seen).is_empty());
+    assert_eq!(ran.load(Ordering::Acquire), 0);
+    lake.complete_gracefully();
+    lattice.close();
+}
+
+#[test]
+fn a_work_lake_detaches_after_idle_and_runs_work_after_it_reattaches() {
+    let _turn = turn();
+    const IDLE: Duration = Duration::from_millis(30);
+    let lattice = one_cpu_lattice();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let lake = work_lake(&lattice, 2, IDLE, &seen);
+
+    let unit = lake.admit().expect("a unit");
+    assert_eq!(lake.attachments(), 1);
+    assert!(lake.offer_work(mix(1), 1).is_ok());
+    eventually("the first item to run", || sorted(&seen) == [1]);
+    drop(unit);
+    eventually("the shards to detach", || !lake.is_attached());
+
+    let unit = lake.admit().expect("a unit after the detach");
+    assert_eq!(lake.attachments(), 2);
+    assert!(lake.offer_work(mix(2), 2).is_ok());
+    eventually("the second item to run", || sorted(&seen) == [1, 2]);
+    drop(unit);
+    lake.complete_gracefully();
+    lattice.close();
+}
+
+#[test]
+fn a_work_lake_drains_every_item_and_frame_before_it_completes() {
+    let _turn = turn();
+    const ITEMS: u64 = 300;
+    let lattice = one_cpu_lattice();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let ran = Arc::new(AtomicU64::new(0));
+    let lake = work_lake(&lattice, 3, Duration::ZERO, &seen);
+
+    let unit = lake.admit().expect("a unit");
+    for value in 0..ITEMS {
+        assert!(lake.offer_work(mix(value), value).is_ok());
+        if value % 10 == 0 {
+            assert!(lake.offer(counting(value, &ran)).is_ok());
+        }
+    }
+    lake.complete_gracefully();
+    assert!(lake.admit().is_err(), "admission is closed");
+    drop(unit);
+    assert!(lake.is_complete(), "the last unit ended");
+
+    eventually("the shards to complete", || !lake.is_attached());
+    assert_eq!(sorted(&seen), (0..ITEMS).collect::<Vec<_>>());
+    assert_eq!(ran.load(Ordering::Acquire), ITEMS / 10);
+    assert_eq!(
+        lake.offer_work(mix(1), 1),
+        Err(1),
+        "a completed lake takes nothing"
+    );
     lattice.close();
 }

@@ -633,17 +633,28 @@ fn the_audit_names_findings_by_row() {
 const CORE: &str = "euhedral-core";
 const LIFECYCLE_TYPES: [&str; 3] = ["Frame", "FrameBox", "TypedFrame"];
 const LIFECYCLE_METHODS: [&str; 4] = ["execute", "do_finally", "do_finally_with_error", "recycle"];
+/// The step methods of `Stepper`, which only the lattice calls through `StepFrame`.
+const STEPPER_METHODS: [&str; 5] = ["execute_step", "next_step", "abandoned", "failed", "reset"];
 
-/// The twelve disallowed method paths of the frame lifecycle.
+/// The step methods whose names no other call shares, so the text scan can refuse them too. The clippy ban covers all
+/// of `STEPPER_METHODS` by type.
+const SCANNED_STEP_METHODS: [&str; 2] = ["execute_step", "next_step"];
+
+/// The seventeen disallowed method paths of the frame lifecycle and the stepper's step methods.
 fn lifecycle_paths() -> Vec<String> {
-    LIFECYCLE_TYPES
+    STEPPER_METHODS
         .iter()
-        .flat_map(|kind| {
-            LIFECYCLE_METHODS
-                .iter()
-                .map(move |method| format!("euhedral_core::frames::{kind}::{method}"))
-        })
+        .map(|method| format!("euhedral_core::frames::Stepper::{method}"))
+        .chain(lifecycle_type_paths())
         .collect()
+}
+
+fn lifecycle_type_paths() -> impl Iterator<Item = String> {
+    LIFECYCLE_TYPES.iter().flat_map(|kind| {
+        LIFECYCLE_METHODS
+            .iter()
+            .map(move |method| format!("euhedral_core::frames::{kind}::{method}"))
+    })
 }
 
 /// The entries of a `clippy.toml` as `section:path` (`methods:std::thread::park`, `types:std::sync::Mutex`), comments
@@ -736,12 +747,16 @@ fn calls_lifecycle(code: &str) -> Option<&'static str> {
     let code = code
         .replace("AbstractExecutor::execute(", "")
         .replace("pool.recycle(", "");
-    LIFECYCLE_METHODS.iter().copied().find(|method| {
-        [".", "::"].iter().any(|prefix| {
-            code.contains(&format!("{prefix}{method}("))
-                || code.contains(&format!("{prefix}{method}::<"))
+    LIFECYCLE_METHODS
+        .iter()
+        .chain(&SCANNED_STEP_METHODS)
+        .copied()
+        .find(|method| {
+            [".", "::"].iter().any(|prefix| {
+                code.contains(&format!("{prefix}{method}("))
+                    || code.contains(&format!("{prefix}{method}::<"))
+            })
         })
-    })
 }
 
 /// The clippy files of the workspace by owner (`""` is the root), embedded so that the Bazel build, which derives a
@@ -862,6 +877,8 @@ fn a_lifecycle_call_is_found_whatever_allows_surround_it() {
         "x.do_finally_with_error(e)",
         "T::recycle(f)",
         "f.execute::<T>(h)",
+        "frame.stepper_mut().execute_step()",
+        "Stepper::next_step(s, h)",
     ] {
         assert!(calls_lifecycle(call).is_some(), "{call}");
     }
@@ -899,7 +916,7 @@ fn the_clippy_check_finds_a_dropped_path_and_a_ruined_core_file() {
     assert_eq!(clippy_problems(&one_short, &[]).len(), 1);
 
     let banned_core = [member(CORE, Some(&root))];
-    assert_eq!(clippy_problems(&root, &banned_core).len(), 12);
+    assert_eq!(clippy_problems(&root, &banned_core).len(), 17);
     let thin_core = [member(CORE, Some("disallowed-methods = [\n]\n"))];
     assert_eq!(clippy_problems(&root, &thin_core).len(), 1);
     assert_eq!(clippy_problems(&root, &[member(CORE, None)]).len(), 1);

@@ -1,6 +1,9 @@
 use super::*;
+use crate::flow_control::RoutingPolicy;
+use crate::frames::PlacementMark;
 use crate::frames::testing::run;
 use crate::frames::{Completion, FrameBox};
+use euhedral_hardware_utils::topology::CpuInfo;
 use std::collections::{HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
@@ -139,6 +142,37 @@ fn composes_ordinary_closures_across_types() {
     assert!(steps.iter().all(|step| !step.ordered));
     let distinct: HashSet<u64> = steps.iter().map(|step| step.routing_hash).collect();
     assert_eq!(distinct.len(), 4);
+}
+
+#[test]
+fn a_pipeline_advance_keeps_the_marks_of_a_placement_policy() {
+    let sink = TestSink::new();
+    let mut manager = PipelineFrame::<i32>::builder()
+        .fan_out(|value| value + 1)
+        .fan_out(|value| value + 1)
+        .compose_fanned_out(sink.clone(), |_| {}, switch());
+    let mut root = manager.get_or_create(1);
+    let cpu = |cpu| CpuInfo {
+        cpu,
+        core: cpu,
+        socket: 0,
+    };
+    root.header_mut().set_origin(Some(cpu(1)));
+    let mark = PlacementMark {
+        owner_policy: RoutingPolicy::Anywhere,
+        owner_cpu: 1,
+        policy_marked: true,
+        origin_marked: true,
+    };
+    root.header_mut()
+        .place(mark, cpu(5), RoutingPolicy::CacheLocal);
+
+    execute(root);
+
+    let mut next = sink.poll().unwrap();
+    next.header_mut().unplace(|_| Some(cpu(1)));
+    assert_eq!(next.header().routing_policy(), RoutingPolicy::Anywhere);
+    assert_eq!(next.header().origin(), Some(cpu(1)));
 }
 
 #[test]
@@ -351,12 +385,12 @@ fn a_stage_cancelling_through_an_executor_never_publishes_its_successor() {
 #[test]
 fn a_chain_killed_before_it_runs_is_skipped_and_cancelled() {
     let sink = TestSink::new();
-    let output = results();
     let kill_switch = switch();
-    let mut manager = PipelineFrame::<i32>::builder()
-        .fan_out(|value| value + 1)
-        .compose_fanned_out(sink.clone(), collect(&output), kill_switch.clone());
-    let mut root = manager.get_or_create(1);
+    let payload = Arc::new(());
+    let mut manager = PipelineFrame::<Arc<()>>::builder()
+        .fan_out(|value| value)
+        .compose_fanned_out(sink.clone(), drop, kill_switch.clone());
+    let mut root = manager.get_or_create(payload.clone());
     let (outcome, fill) = observer();
     root.observe(fill);
     kill_switch.store(true, Ordering::Release);
@@ -365,7 +399,12 @@ fn a_chain_killed_before_it_runs_is_skipped_and_cancelled() {
     assert_eq!(status(&outcome), Some(Status::Cancelled));
     assert_eq!(sink.len(), 0);
     let returned = manager.get().unwrap();
-    assert!(returned.stepper.data.is_none());
+    assert_eq!(
+        Arc::strong_count(&payload),
+        1,
+        "the pooled chain holds no payload"
+    );
+    assert_eq!(returned.stage(), 0);
 }
 
 #[test]
@@ -452,11 +491,10 @@ fn chains_of_one_pool_never_share_a_stage_seed() {
     let chains: Vec<_> = (0..4).map(|input| manager.get_or_create(input)).collect();
     let mut seen = HashSet::new();
     for chain in &chains {
-        for hash in &chain.stepper.routing[1..] {
-            assert!(
-                seen.insert(*hash),
-                "two stages share routing hash {hash:#x}"
-            );
+        let id_hash = chain.header().id_hash();
+        for stage in 1..chain.stage_count() {
+            let hash = chain.stepper.routing_hash_of(stage, id_hash);
+            assert!(seen.insert(hash), "two stages share routing hash {hash:#x}");
         }
     }
 }
@@ -693,7 +731,6 @@ fn every_ending_clears_every_payload() {
 
         assert_eq!(drops.load(Ordering::Relaxed), 2, "ending by {ending}");
         let returned = manager.get().unwrap();
-        assert!(returned.stepper.data.is_none(), "ending by {ending}");
         assert_eq!(returned.stage(), 0);
     }
 }
