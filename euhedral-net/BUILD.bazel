@@ -35,6 +35,7 @@ filegroup(
             "README.md",
             "benches/**",
             "build.rs",
+            "clippy.toml",
             "examples/**",
             "src/**",
             "tests/**",
