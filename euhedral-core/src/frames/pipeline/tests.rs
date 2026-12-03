@@ -1,8 +1,8 @@
 use super::*;
 use crate::flow_control::RoutingPolicy;
-use crate::frames::FrameBox;
 use crate::frames::PlacementMark;
 use crate::frames::testing::{outcome_of, run};
+use crate::frames::{Frame, FrameBox};
 use crate::ingest::reusable_slot;
 use euhedral_data_structures::pool::SinglePool;
 use euhedral_hardware_utils::topology::CpuInfo;
@@ -104,8 +104,8 @@ fn switch() -> Arc<AtomicBool> {
     Arc::new(AtomicBool::new(false))
 }
 
-fn address<I: Send + 'static>(chain: &PipelineFrame<I>) -> usize {
-    chain as *const PipelineFrame<I> as usize
+fn address<F: Frame>(chain: &TypedFrame<F>) -> usize {
+    &**chain as *const F as usize
 }
 
 fn status(outcome: &OutcomeSlot) -> Option<Status> {
@@ -618,13 +618,9 @@ fn an_input_filter_runs_before_a_type_changing_stage() {
 
 #[test]
 fn repeated_filters_must_all_pass() {
-    for with_stage in [false, true] {
+    fn check<C: Chain<Input = i32, Output = i32>>(builder: PipelineBuilder<C>, with_stage: bool) {
         let sink = TestSink::new();
         let output = results();
-        let mut builder = PipelineFrame::<i32>::builder();
-        if with_stage {
-            builder = builder.fan_out(|value| value);
-        }
         let mut manager = builder
             .filter_output(|value| *value > 0)
             .filter_output(|value| *value < 10)
@@ -634,6 +630,8 @@ fn repeated_filters_must_all_pass() {
         }
         assert_eq!(*output.lock().unwrap(), [5], "with_stage = {with_stage}");
     }
+    check(PipelineFrame::<i32>::builder(), false);
+    check(PipelineFrame::<i32>::builder().fan_out(|value| value), true);
 }
 
 #[test]

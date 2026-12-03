@@ -128,7 +128,7 @@
   "crate": "euhedral-core",
   "seeds": 1,
   "commands": [
-   "cargo miri test -p euhedral-core --lib -- --exact ingest::pipeline_runner::tests::a_slot_is_reused_only_once_its_reader_let_go ingest::pipeline_runner::tests::a_failure_outcome_is_freed_whether_taken_or_left_for_the_next_chain impls::frame_factory::tests::a_factory_without_origin_keeps_the_origin_the_frame_was_built_with"
+   "cargo miri test -p euhedral-core --lib -- --exact ingest::pipeline_runner::tests::a_slot_is_reused_only_once_its_reader_let_go frames::pipeline::tests::unwind::a_reused_chain_starts_with_its_routed_first_stage_policy frames::pipeline::tests::unwind::a_routed_stage_stamps_its_policy_on_the_frame_it_advances ingest::pipeline_runner::tests::a_failure_outcome_is_freed_whether_taken_or_left_for_the_next_chain impls::frame_factory::tests::a_factory_without_origin_keeps_the_origin_the_frame_was_built_with"
   ]
  },
  {
@@ -153,7 +153,7 @@
   "seeds": 16,
   "commands": [
    "cargo miri test -p euhedral-core --lib -- --exact ingest::single_use::tests::a_frame_is_delivered_or_cancelled_exactly_once ingest::single_use::tests::a_pull_that_stops_gives_the_frame_back_and_a_racing_complete_still_cancels_it",
-   "cargo miri test -p euhedral-core --lib -- --exact ingest::dead_letter::tests::every_frame_from_several_senders_reaches_the_handler_exactly_once",
+   "cargo miri test -p euhedral-core --lib -- --exact ingest::dead_letter::tests::every_frame_from_several_senders_reaches_the_handler_exactly_once ingest::pipeline_runner::tests::a_reader_on_another_thread_takes_a_published_failure_once",
    "cargo miri test -p euhedral-core --lib -- --exact metrics::flow::tests::a_read_during_a_publish_returns_nothing_not_a_mix metrics::histogram::tests::a_reader_alongside_an_owner_sees_a_consistent_prefix flow_control::placement::tests::a_policy_set_before_the_threads_start_runs_on_every_thread_with_the_published_cpus flow_control::views::tests::a_thread_that_exits_withdraws_its_mailbox flow_control::views::tests::readers_see_every_generation_in_order_and_each_is_dropped_once"
   ]
  },

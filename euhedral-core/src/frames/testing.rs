@@ -1,6 +1,6 @@
 //! Frames and an executor shared by the frame tests.
 
-use super::{Frame, FrameBox, FrameError, FrameHeader, PipelineFrame, TypedFrame};
+use super::{Chain, Frame, FrameBox, FrameError, FrameHeader, PipelineFrame, TypedFrame};
 use crate::generics::AbstractExecutor;
 use crate::impls::DefaultExecutor;
 use crate::ingest::{OutcomeSlot, reusable_slot};
@@ -8,7 +8,9 @@ use euhedral_data_structures::pool::SinglePool;
 use std::sync::{Arc, Mutex};
 
 /// A slot `chain` publishes its outcome to.
-pub(crate) fn outcome_of<I: Send + 'static>(chain: &mut PipelineFrame<I>) -> Arc<OutcomeSlot> {
+pub(crate) fn outcome_of<I: Send + 'static, C: Chain<Input = I>>(
+    chain: &mut PipelineFrame<I, C>,
+) -> Arc<OutcomeSlot> {
     let outcome = reusable_slot(&mut SinglePool::new());
     chain.report_to(Some(Arc::clone(&outcome)), Arc::new(|| {}));
     outcome

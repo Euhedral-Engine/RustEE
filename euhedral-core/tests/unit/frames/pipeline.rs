@@ -1,4 +1,4 @@
-//! A chain whose recycle panics still reports its end.
+//! A chain whose recycle panics still reports its end, and a routed stage places its chain.
 
 use super::*;
 
@@ -34,4 +34,49 @@ fn a_panicking_payload_drop_still_reports_the_end() {
         (Some(Status::Filtered), 1),
         "status, completions"
     );
+}
+
+#[test]
+fn a_routed_stage_stamps_its_policy_on_the_frame_it_advances() {
+    let sink = TestSink::new();
+    let mut manager = PipelineFrame::<i32>::builder()
+        .fan_out(|value| value + 1)
+        .fan_out_routed(RoutingPolicy::CacheLocal, |value| value * 2)
+        .fan_in(|value| value - 1)
+        .compose_fanned_out(sink.clone(), |_| {}, switch());
+    let root = manager.get_or_create(1);
+    let first_address = address(&root);
+    assert_eq!(root.header().routing_policy(), RoutingPolicy::Anywhere);
+
+    execute(root);
+    let routed = sink.poll().unwrap();
+    assert_eq!(routed.header().routing_policy(), RoutingPolicy::CacheLocal);
+    let here = affinity::current_cpu_info().is_some();
+    assert_eq!(routed.header().origin().is_some(), here, "origin set");
+
+    execute(routed);
+    let ordered = sink.poll().unwrap();
+    assert!(ordered.header().is_ordered());
+    assert_eq!(ordered.header().routing_policy(), RoutingPolicy::Anywhere);
+    execute_pipeline(ordered, &sink);
+
+    let reused = manager.get_or_create(2);
+    assert_eq!(address(&reused), first_address);
+    assert_eq!(reused.header().routing_policy(), RoutingPolicy::Anywhere);
+}
+
+#[test]
+fn a_reused_chain_starts_with_its_routed_first_stage_policy() {
+    let sink = TestSink::new();
+    let mut manager = PipelineFrame::<i32>::builder()
+        .fan_out_routed(RoutingPolicy::CacheLocal, |value| value + 1)
+        .compose_fanned_out(sink.clone(), |_| {}, switch());
+    let root = manager.get_or_create(1);
+    let first_address = address(&root);
+    assert_eq!(root.header().routing_policy(), RoutingPolicy::CacheLocal);
+    execute_pipeline(root, &sink);
+
+    let reused = manager.get_or_create(2);
+    assert_eq!(address(&reused), first_address);
+    assert_eq!(reused.header().routing_policy(), RoutingPolicy::CacheLocal);
 }
