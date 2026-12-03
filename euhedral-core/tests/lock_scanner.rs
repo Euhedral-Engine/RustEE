@@ -386,35 +386,36 @@ fn problems(path: &str, text: &str, audit: &str) -> Vec<String> {
     found
 }
 
-/// The modules that define the pool types of `POOL_RECYCLES`; the names are theirs.
-const POOL_HOMES: [&str; 2] = [
-    "euhedral-data-structures/src/pool/",
-    "euhedral-net/src/piece.rs",
+/// The pool types of `POOL_RECYCLES` and the module that defines each; a name is the type's alone, there.
+const POOL_HOMES: [(&str, &str); 3] = [
+    ("SharedPool", "euhedral-data-structures/src/pool/"),
+    ("PoolRecycler", "euhedral-data-structures/src/pool/"),
+    ("BufferPool", "euhedral-net/src/piece.rs"),
 ];
 
-/// The lines that rebind a pool type's name (`use X as SharedPool`, `type BufferPool = ..`): the scanner trusts the
-/// spelled name of `POOL_RECYCLES`, so a name that means another type would pass that type's `recycle` as a pool's.
+/// The places that rebind a pool type's name (`use X as SharedPool`, `type BufferPool = ..`), also across a line
+/// break: the scanner trusts the spelled name of `POOL_RECYCLES`, so a name that means another type would pass that
+/// type's `recycle` as a pool's.
 fn rebound_pool_names(path: &str, text: &str) -> Vec<String> {
-    if POOL_HOMES.iter().any(|home| path.starts_with(home)) {
-        return Vec::new();
-    }
-    let mut found = Vec::new();
+    let mut words: Vec<(usize, &str)> = Vec::new();
     for (index, line) in text.lines().enumerate() {
         let code = line.split("//").next().unwrap_or("");
-        let words: Vec<&str> = code
-            .split(|character: char| !(character.is_alphanumeric() || character == '_'))
-            .filter(|word| !word.is_empty())
-            .collect();
-        let rebound = words.windows(2).any(|pair| {
-            matches!(pair[0], "as" | "type")
-                && POOL_RECYCLES
-                    .iter()
-                    .any(|call| call.split("::").next() == Some(pair[1]))
-        });
-        if rebound {
+        words.extend(
+            code.split(|character: char| !(character.is_alphanumeric() || character == '_'))
+                .filter(|word| !word.is_empty())
+                .map(|word| (index + 1, word)),
+        );
+    }
+    let mut found = Vec::new();
+    for pair in words.windows(2) {
+        let ((_, keyword), (line, name)) = (pair[0], pair[1]);
+        let hidden = matches!(keyword, "as" | "type")
+            && POOL_HOMES
+                .iter()
+                .any(|(pool, home)| *pool == name && !path.starts_with(home));
+        if hidden {
             found.push(format!(
-                "{path}:{}: a rename or alias of a pool type hides which type `recycle` is called on",
-                index + 1
+                "{path}:{line}: a rename or alias of a pool type hides which type `recycle` is called on"
             ));
         }
     }
@@ -639,12 +640,26 @@ fn the_scan_finds_what_it_looks_for() {
         "use euhedral_core::impls::{FrameFactory, Recycler as PoolRecycler};",
         "type BufferPool<F> = FrameManager<D, F>;",
         "pub(crate) type SharedPool = Recycler<F>;",
+        "use euhedral_core::frames::TypedFrame as\n    SharedPool;",
     ] {
         assert_eq!(check("a.rs", rebound).len(), 1, "{rebound}");
     }
     let spelled = "use euhedral_data_structures::pool::{PoolRecycler, SharedPool};\ntype Pools = Vec<SharedPool<u8>>;\n";
     assert!(check("a.rs", spelled).is_empty());
     assert!(check("euhedral-net/src/piece.rs", "type BufferPool = u8;").is_empty());
+    // A name is its own module's only: another pool type's home does not own it.
+    assert_eq!(
+        check("euhedral-net/src/piece.rs", "type SharedPool = u8;").len(),
+        1
+    );
+    assert_eq!(
+        check(
+            "euhedral-data-structures/src/pool/mod.rs",
+            "type BufferPool = u8;"
+        )
+        .len(),
+        1
+    );
 }
 
 #[test]

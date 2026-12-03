@@ -456,7 +456,7 @@ struct Fixture {
 
 impl Fixture {
     fn pump(&self) {
-        loop {
+        for _ in 0..10_000 {
             while let Some(frame) = self.frames.poll() {
                 run_frame(frame);
             }
@@ -469,6 +469,7 @@ impl Fixture {
                 },
             }
         }
+        panic!("frames never ran out: a retry keeps firing without the device moving");
     }
 
     /// Runs device and frames until nothing moves.
