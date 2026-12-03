@@ -349,31 +349,32 @@ marker, none was recorded for it, and no `abandoned` hook of a stage that names 
 a retirement) has no device work to retire and arms no retirement: it concludes in its own last frame (the frame that
 ends its last stage, its last host completion or the frame that abandons its stages), or, when its last hold goes
 anywhere else (a dropped `QuantumRef`, a later quantum's stage releasing its pin, a gate failed from outside), in one
-pooled frame; `retire` never runs inside the call that drops a hold (a sink that refuses the frame has it end in place on that thread, where a panic of `retire` is contained and counted: see "Frames that end in place"). `retire` then receives the
+pooled frame; `retire` never runs inside the call that drops a hold (the frame is offered to the graph's lake, and a worker concludes it). `retire` then receives the
 quantum and its `QuantumOutcome`: `Completed`, `Failed`, `DeviceFailed` or `Killed`. `live()` counts quanta not
 retired yet.
 
-**A start on a sink that refuses frames.** The stage frames are refused, the first of them fails the quantum, every stage
-is abandoned and the quantum retires with that failure as its cause, so `live()` returns to 0 and the reply of whoever
-waits on `retire` resolves. Where the home lane takes retirements, the hooks' work of stages that name a lane and return `true` from
-`Stage::abandoned_may_enqueue` is covered by a retirement as for any quantum, so the quantum retires when the device
-reaches it (not before). `retire`
-cannot tell covered work from uncovered: a retirement that could not be armed notes `DeviceFailed`, but when a hook ran
-the cause is claimed already.
+**A graph that no longer takes quanta.** A graph admits one unit of its lake for every quantum it starts. Once
+`complete_gracefully` has closed admission (or the lake's lattice is closed), `start` returns the quantum untouched in a
+`StartError` with `GraphError::Closed`: nothing was counted and no stage ran. A quantum started before that runs to its
+retirement, and the lake completes when the last has retired. A frame the lake refuses after its unit was admitted (the lattice closed under it) comes back untouched and is never run
+or finished by the refusing call: the graph fails the quantum, and the count is given up by a release item that a worker
+takes (if the lake refuses that too, there is no worker left and the item is forgotten). Where the home lane takes retirements, the hooks' work of stages that name a lane and return
+`true` from `Stage::abandoned_may_enqueue` is covered by a retirement as for any quantum, so the quantum retires when the
+device reaches it (not before). `retire` cannot tell covered work from uncovered: a retirement that could not be armed
+notes `DeviceFailed`, but when a hook ran the cause is claimed already.
 
-**Frames that end in place.** A frame the stage sink refuses (a closed lake or queue source, a full sink) is not lost: a
-stage frame a gate released runs where it was released and every refused frame is finished there, so its count is dropped
-and a quantum retires. Those ends keep a flat stack: the outermost one on a thread drains a list, and one that a `retire`
-or a stage causes meanwhile (a later quantum's state dropping the reference of an earlier one, a stage that releases its
-own gate before it returns) is linked at the head of that list through a field of the frame and ended after the current
-one, newest first, so a chain of 100,000 held references or any number of self-releasing runs costs no deeper stack than
-one and allocates nothing. A panic of a stage run or of an end there is contained (the quantum is failed, or has
-concluded, and its count dropped) and counted: `StageGraph::contained_panics()` is the number since the graph was built,
-for an owner that wants to see it (the payload is dropped; there is no hook).
+**Frames the graph makes.** The graph does not own a frame sink: `StageGraph::new(spec, stages, runtime, lattice, shards,
+idle_release, retire)` builds a `WorkLake` of its own, and every stage run, retirement and wait is a work item in it that a
+shard makes a frame of when a worker asks for work. A frame is a `StepFrame`: each step runs a stage, or concludes a
+quantum, and returns `NextStep::Advance` (the next stage of the same chain, run on the same frame) or `Finish`. A frame
+that the lattice abandons or fails gives its quantum up the same way: the stage it worked for is failed (or the device,
+for a frame no stage owns), and a release item gives the count up, so `live()` returns to 0. A panic of a stage's `run`
+is the stage's failure; a panic of `retire` is the owner's. `StageGraph::new_unattached(spec, stages, runtime, retire)`
+makes a graph whose frames no lattice runs: `source()` is the `LatticeSource` that whoever drives it pulls (or requests)
+frames from, which is how the graph's own tests run it.
 
-A refused frame that is not the graph's own (a sink handed back another frame) is dropped plainly: no lifecycle method of
-it runs here. The graph's own frames end through private methods of its frame type, not through `Frame`'s lifecycle methods.
-Outside `euhedral-core` nothing calls `execute`, `do_finally`, `do_finally_with_error` or `recycle` (Clippy refuses it).
+Outside `euhedral-core` nothing calls `execute`, `do_finally`, `do_finally_with_error` or `recycle` on a frame (Clippy and
+the lifecycle scanner refuse it; the scanner allows `recycle` on a `SharedPool` or a pool's recycler).
 A source that has to give up frames no worker will take, a `Completions` that is dropped or completed with entries
 still waiting and a `LaneSource` dropped with frames its items made and no worker took, drops them plainly, or sends the
 alive ones to a `DeadLetterHandle` with `DeadLetterReason::SourceDropped` (`Completions` also sends a late registration's
@@ -383,8 +384,12 @@ frame with `SourceCompleted`, and a panicked query's with `QueryPanicked`) when 
 **A closed `Completions` source.** A quantum that waits for a retirement or a marker registers a frame with the
 `Completions` source. A source that is closed refuses the registration and hands the frame back; the graph leaks a
 refused marker or retirement frame and counts it in `leaked_unreached` (device work may still read what the frame holds,
-so it is never freed under it), and drops a refused `Ready` or wake-up registration plainly: the quantum never retires
-and `live()` keeps counting it. This holds for a quantum started after the close as for one in flight, and it is the
+so it is never freed under it), and the quantum never retires and `live()` keeps counting it. A refused registration
+that waits on host work (a host completion, with or without its marker or retirement) is treated the same while the
+host work is not ready, since it may still run: the host work is leaked with the frame's claim, counted too, and holds
+the quantum. A host frame that a source cancel gives up (a registration raced the close) while its host work is not
+ready is leaked the same way. A refused registration whose waits are all done fails the quantum as `DeviceFailed`, and the quantum
+retires; a refused wake-up (a retry) holds nothing and ends that way too. This holds for a quantum started after the close as for one in flight, and it is the
 safety rule that stays. Whether quanta retire at shutdown is the consumer's policy, not
 RustEE's: to have every quantum retire, stop starting quanta and complete `Completions` only after `live() == 0`.
 
@@ -413,12 +418,11 @@ an array or an `Option` needs no `Vec`.
 A `Lake` is where ready work waits for the lattice: `sinks` queue ingest sinks of one partition
 each, every one a source the workers poll. `offer` takes a frame and puts it in the sink its
 routing hash picks, so the frames of one lane stay in order in one sink and the rest spread over
-all of them. A lake is a `FrameSink`, and it is what a `GraphRuntime` publishes stage frames
-through (`GraphRuntime::stages` is any `Arc<dyn FrameSink>`). Use one lake per kind of work.
+all of them. A lake is a `FrameSink`. A `StageGraph` builds a `WorkLake` of its own for its frames. Use one lake per kind of work.
 
 A lake takes frames only while a **unit** is admitted. `admit()` counts a unit in and returns a
-`UnitGuard`; the unit ends when the guard drops. For a stage graph the unit is the quantum: admit
-before `start`, drop the guard in `retire`. The first unit attaches the sinks to the lattice, and
+`UnitGuard`; the unit ends when the guard drops. A stage graph admits a unit for every quantum itself and gives it back
+when the quantum retires. The first unit attaches the sinks to the lattice, and
 once no unit has been admitted for the idle release time, an idle watch (a source the workers poll, which looks at
 two atomics and pushes one frame to detach) detaches them, so an idle lake costs the lattice nothing to poll; the
 next unit attaches a fresh set. `complete_gracefully` closes admission, and the sinks drain and complete

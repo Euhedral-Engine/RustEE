@@ -740,13 +740,83 @@ fn without_comments(text: &str) -> String {
         .join("\n")
 }
 
-/// The lifecycle method `code` calls (`.name(` or `::name(`), if any. An executor's own `AbstractExecutor::execute(`
-/// runs a frame under a lattice executor, which the ban allows, and a `BufferPool` is recycled with `pool.recycle(`,
-/// so neither spelling is a call of a frame's method.
-fn calls_lifecycle(code: &str) -> Option<&'static str> {
-    let code = code
-        .replace("AbstractExecutor::execute(", "")
-        .replace("pool.recycle(", "");
+/// The calls of `recycle` that return an item to a pool rather than finish a frame, each as (repo-relative file, exact
+/// call text, times it occurs there). No name decides this: a type can be renamed, aliased or shadowed by a generic
+/// parameter, so only these spellings in these files pass, and `listed_calls_occur_as_often_as_listed` fails when one
+/// moves or goes, so the list cannot go stale. Clippy's ban, which names the frame types, covers every call on a frame.
+const ALLOWED_RECYCLES: [(&str, &str, usize); 5] = [
+    (
+        "euhedral-graph/src/stage_graph.rs",
+        "SharedPool::recycle(&self.runs, run)",
+        1,
+    ),
+    (
+        "euhedral-graph/src/stage_graph.rs",
+        "PoolRecycler::recycle(&self.home, self.clone())",
+        1,
+    ),
+    (
+        "euhedral-net/src/piece.rs",
+        "BufferPool::recycle(&mut pool, buf)",
+        2,
+    ),
+    (
+        "euhedral-net/src/piece.rs",
+        "BufferPool::recycle(&mut pool, BytesMut::with_capacity(64))",
+        2,
+    ),
+    (
+        "euhedral-net/src/piece.rs",
+        "BufferPool::recycle(&mut pool, BytesMut::with_capacity(16))",
+        1,
+    ),
+];
+
+/// Where `call` stands in `code` with no identifier or path character before it (`MySharedPool::recycle(` and
+/// `x::SharedPool::recycle(` are not the listed call).
+fn listed_at(code: &str, call: &str) -> Vec<usize> {
+    code.match_indices(call)
+        .filter(|(at, _)| {
+            !code[..*at]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == ':' || c == '#')
+        })
+        .map(|(at, _)| at)
+        .collect()
+}
+
+/// `code` of the file `path` without the calls `ALLOWED_RECYCLES` lists for it, as many of each as listed.
+fn without_allowed_recycles(path: &str, code: &str) -> String {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for (file, call, count) in ALLOWED_RECYCLES {
+        if file == path {
+            spans.extend(
+                listed_at(code, call)
+                    .into_iter()
+                    .take(count)
+                    .map(|at| (at, at + call.len())),
+            );
+        }
+    }
+    spans.sort_unstable();
+    let mut kept = String::new();
+    let mut from = 0;
+    for (start, end) in spans {
+        if start >= from {
+            kept.push_str(&code[from..start]);
+            from = end;
+        }
+    }
+    kept.push_str(&code[from..]);
+    kept
+}
+
+/// The lifecycle method `code` of the file `path` calls (`.name(` or `::name(`), if any. An executor's own
+/// `AbstractExecutor::execute(` runs a frame under a lattice executor, which the ban allows, and a pool's `recycle` is
+/// one of `ALLOWED_RECYCLES`, so neither is a call of a frame's method.
+fn calls_lifecycle(path: &str, code: &str) -> Option<&'static str> {
+    let code = without_allowed_recycles(path, &code.replace("AbstractExecutor::execute(", ""));
     LIFECYCLE_METHODS
         .iter()
         .chain(&SCANNED_STEP_METHODS)
@@ -856,11 +926,11 @@ fn no_source_outside_core_calls_a_lifecycle_method() {
         }
         for file in files {
             let text = fs::read_to_string(&file).expect("a readable source file");
-            if let Some(method) = calls_lifecycle(&without_comments(&text)) {
-                let inside = file.strip_prefix(&root).expect("under the member");
+            let inside = file.strip_prefix(&root).expect("under the member");
+            let path = format!("{member}/{}", inside.to_string_lossy().replace('\\', "/"));
+            if let Some(method) = calls_lifecycle(&path, &without_comments(&text)) {
                 found.push(format!(
-                    "{member}/{}: a call of `{method}`: drive the frame with a lattice or DefaultExecutor",
-                    inside.to_string_lossy().replace('\\', "/")
+                    "{path}: a call of `{method}`: drive the frame with a lattice or DefaultExecutor"
                 ));
             }
         }
@@ -870,26 +940,81 @@ fn no_source_outside_core_calls_a_lifecycle_method() {
 }
 
 #[test]
-fn a_lifecycle_call_is_found_whatever_allows_surround_it() {
+fn a_lifecycle_call_is_found_whatever_surrounds_it() {
+    let (graph, net) = (
+        "euhedral-graph/src/stage_graph.rs",
+        "euhedral-net/src/piece.rs",
+    );
     for call in [
         "f.execute(h)",
         "Frame::do_finally(f)",
         "x.do_finally_with_error(e)",
         "T::recycle(f)",
+        "frame.recycle()",
+        "fn f(pool: SharedPool<X>, frame: F) { pool.recycle(frame) }",
+        "MySharedPool::recycle(&self.runs, run)",
+        "struct G { frame: TypedFrame<S> }\nfn f(g: G) { g.frame.recycle(r) }",
         "f.execute::<T>(h)",
         "frame.stepper_mut().execute_step()",
         "Stepper::next_step(s, h)",
+        // A name that means another type: a rename, a raw identifier, a generic parameter.
+        "use euhedral_core::impls::Recycler as PoolRecycler;\nfn f(r: &PoolRecycler<F>, frame: TypedFrame<F>) { PoolRecycler::recycle(r, frame); }",
+        "use euhedral_core::frames::TypedFrame as SharedPool;\nfn f(frame: SharedPool<F>) { SharedPool::recycle(frame) }",
+        "type BufferPool<F> = euhedral_core::impls::FrameManager<D, F>;\nfn f(m: &BufferPool<F>, frame: TypedFrame<F>) { BufferPool::recycle(m, frame); }",
+        "use euhedral_core::impls::Recycler as r#SharedPool;\nfn f() { SharedPool::recycle(&r, frame) }",
+        "fn f<PoolRecycler: Frame>(x: TypedFrame<PoolRecycler>) { PoolRecycler::recycle(x) }",
+        "fn f(frame: TypedFrame<F>) { euhedral_core::frames::TypedFrame::recycle(frame) }",
+        // A listed text in a file that lists another, or with another spelling around it.
+        "SharedPool::recycle(&self.runs, run)",
+        "x::SharedPool::recycle(&self.runs, run)",
+        "SharedPool::recycle(&self.runs, run); SharedPool::recycle(&self.runs, run)",
     ] {
-        assert!(calls_lifecycle(call).is_some(), "{call}");
+        assert!(calls_lifecycle("a.rs", call).is_some(), "{call}");
     }
+    assert!(calls_lifecycle(net, "SharedPool::recycle(&self.runs, run)").is_some());
+    assert!(calls_lifecycle(graph, "BufferPool::recycle(&mut pool, buf)").is_some());
+    assert!(
+        calls_lifecycle(
+            graph,
+            "SharedPool::recycle(&self.runs, run); SharedPool::recycle(&self.runs, run)"
+        )
+        .is_some(),
+        "once more than listed"
+    );
     for fine in [
         "AbstractExecutor::execute(e, f)",
         "fn execute(&mut self)",
         "// f.execute(h)",
         "executed(f)",
     ] {
-        assert!(calls_lifecycle(&without_comments(fine)).is_none(), "{fine}");
+        assert!(
+            calls_lifecycle("a.rs", &without_comments(fine)).is_none(),
+            "{fine}"
+        );
     }
+    assert!(calls_lifecycle(graph, "let _ = SharedPool::recycle(&self.runs, run);").is_none());
+    assert!(
+        calls_lifecycle(
+            graph,
+            "let _ = PoolRecycler::recycle(&self.home, self.clone());"
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn listed_calls_occur_as_often_as_listed() {
+    let mut stale = Vec::new();
+    for (file, call, count) in ALLOWED_RECYCLES {
+        let text = fs::read_to_string(workspace().join(file)).expect("a listed file");
+        let found = listed_at(&without_comments(&text), call).len();
+        if found != count {
+            stale.push(format!(
+                "{file}: `{call}` occurs {found} times, listed {count}"
+            ));
+        }
+    }
+    assert!(stale.is_empty(), "{}", stale.join("\n"));
 }
 
 #[test]

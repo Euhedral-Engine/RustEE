@@ -19,8 +19,8 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use euhedral_core::frames::FrameBox;
-use euhedral_core::generics::{FrameSink, LatticeSource};
+use euhedral_core::frames::{Failure, FrameBox};
+use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_gpu::cuda::{CudaGpu, CudaKernel, CudaModule, CudaQueue};
 use euhedral_gpu::{
@@ -78,12 +78,36 @@ fn module(gpu: &Arc<CudaGpu>) -> Option<CudaModule> {
     }
 }
 
-struct Sink(Producer<FrameBox, Multi>);
+/// The receiver of the graph's source: the frames a `request` delivers wait in its queue for the workers.
+struct Collect(Producer<FrameBox, Multi>);
 
-impl FrameSink for Sink {
-    fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
-        self.0.offer(frame)
+impl LatticeTerminal for Collect {
+    fn add_upstream(&self, _: Arc<dyn LatticeSource>) {}
+}
+
+impl LatticeReceiver for Collect {
+    fn push(&self, frame: FrameBox) {
+        assert!(self.0.offer(frame).is_ok(), "the delivery queue has room");
     }
+
+    fn on_complete(&self) {}
+
+    fn on_error(&self, _: Failure) {}
+}
+
+/// A frame the graph's source holds, else one of the completions; else a request of the source, which delivers its
+/// frame to the receiver's queue.
+fn refill(source: &dyn LatticeSource, completions: &Completions) -> Option<FrameBox> {
+    let mut frame = None;
+    source.pull(&mut |f| frame = Some(f), &mut |_| false, 1);
+    if frame.is_none() {
+        completions.reap();
+        completions.pull(&mut |f| frame = Some(f), &mut |_| false, 1);
+    }
+    if frame.is_none() {
+        source.request(1);
+    }
+    frame
 }
 
 fn run_frame(frame: FrameBox) {
@@ -193,7 +217,7 @@ fn warm_stages_submit_and_quanta_run_without_allocating() {
     let counted = retired.clone();
     let value = Arc::new(AtomicUsize::new(0));
     let released = Arc::new(AtomicUsize::new(0));
-    let graph = StageGraph::new(
+    let graph = StageGraph::new_unattached(
         spec,
         vec![
             Arc::new(Adds {
@@ -210,7 +234,6 @@ fn warm_stages_submit_and_quanta_run_without_allocating() {
             }),
         ],
         GraphRuntime {
-            stages: Arc::new(Sink(queue.producer())),
             completions: completions.clone(),
             lanes: lanes.pool.clone(),
             retries: Arc::default(),
@@ -221,6 +244,10 @@ fn warm_stages_submit_and_quanta_run_without_allocating() {
         },
     )
     .unwrap();
+    let source = graph.source().expect("an unattached graph has a source");
+    source
+        .clone()
+        .add_downstream(Arc::new(Collect(queue.producer())));
     let kill = Arc::new(AtomicBool::new(false));
     let mut started = 0usize;
     let mut quantum = || {
@@ -234,10 +261,7 @@ fn warm_stages_submit_and_quanta_run_without_allocating() {
             while let Some(frame) = frames.poll() {
                 run_frame(frame);
             }
-            let mut frame = None;
-            completions.reap();
-            completions.pull(&mut |f| frame = Some(f), &mut |_| false, 1);
-            if let Some(frame) = frame {
+            if let Some(frame) = refill(&*source, &completions) {
                 run_frame(frame);
             }
         }

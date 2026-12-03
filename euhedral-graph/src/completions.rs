@@ -784,7 +784,7 @@ impl Drop for PollFrame {
 /// Logs a caught panic payload and drops it inside `catch_unwind`, leaking any secondary panic
 /// payload if that drop itself panics, so dropping a payload cannot escape or abort an active
 /// unwind.
-fn log_and_drop_panic(label: &str, panic: Box<dyn Any + Send>) {
+pub(crate) fn log_and_drop_panic(label: &str, panic: Box<dyn Any + Send>) {
     let message = panic
         .downcast_ref::<&str>()
         .copied()

@@ -94,7 +94,7 @@ impl Error for LakeClosed {}
 
 /// The units a lake carries, and when it last had none. Shared with the idle watch, which the
 /// workers poll often, so reading it takes no lock.
-struct Admission {
+pub(crate) struct Admission {
     /// The admission word: [`CLOSED`] and the count of admitted units.
     word: AtomicU64,
     epoch: Instant,
@@ -103,7 +103,7 @@ struct Admission {
 }
 
 impl Admission {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             word: AtomicU64::new(0),
             epoch: Instant::now(),
@@ -115,17 +115,27 @@ impl Admission {
         u64::try_from(self.epoch.elapsed().as_nanos()).unwrap_or(u64::MAX)
     }
 
-    fn units(&self) -> u64 {
+    pub(crate) fn units(&self) -> u64 {
         self.word.load(Ordering::Acquire) & !CLOSED
     }
 
     /// Counts a unit in, unless admission is closed.
-    fn admit(&self) -> bool {
+    pub(crate) fn admit(&self) -> bool {
         self.word
             .try_update(Ordering::AcqRel, Ordering::Acquire, |word| {
                 (word & CLOSED == 0).then_some(word + 1)
             })
             .is_ok()
+    }
+
+    /// Closes admission; true when no unit is left, so the caller completes.
+    pub(crate) fn close(&self) -> bool {
+        self.word.fetch_or(CLOSED, Ordering::AcqRel) == 0
+    }
+
+    /// Counts a unit out; true when admission is closed and no unit is left, so the caller completes.
+    pub(crate) fn leave(&self) -> bool {
+        self.terminate() == CLOSED
     }
 
     /// Counts a unit out; returns the word after.
@@ -383,8 +393,7 @@ impl<S: LakeShard> Lake<S> {
     /// what they hold, complete, and the lattice detaches them. Units already admitted may still
     /// offer frames and [`fork`](UnitGuard::fork) more units until then.
     pub fn complete_gracefully(&self) {
-        let before = self.admission.word.fetch_or(CLOSED, Ordering::AcqRel);
-        if before == 0 {
+        if self.admission.close() {
             self.complete();
         }
     }
@@ -634,7 +643,7 @@ impl<S: LakeShard> UnitGuard<S> {
 
 impl<S: LakeShard> Drop for UnitGuard<S> {
     fn drop(&mut self) {
-        if self.lake.admission.terminate() == CLOSED {
+        if self.lake.admission.leave() {
             self.lake.complete();
         }
     }

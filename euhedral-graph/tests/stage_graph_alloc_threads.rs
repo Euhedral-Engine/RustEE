@@ -24,8 +24,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use euhedral_core::frames::FrameBox;
-use euhedral_core::generics::{FrameSink, LatticeSource};
+use euhedral_core::frames::{Failure, FrameBox};
+use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_data_structures::queues::{Consumer, MpmcQueue, Multi, Producer};
 use euhedral_graph::{
     Completions, DEFAULT_RETRY_BACKSTOP, DeviceQueue, EdgeKind, ExternalEdge, GraphRuntime, LaneId,
@@ -121,37 +121,64 @@ impl Stage<u64> for Probe {
     }
 }
 
-struct Sink(Producer<FrameBox, Multi>);
+/// Where the graph's source delivers the frames a request makes: a bounded queue the workers drain.
+struct Collect(Producer<FrameBox, Multi>);
 
-impl FrameSink for Sink {
-    fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
-        self.0.offer(frame)
+impl LatticeTerminal for Collect {
+    fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
+}
+
+impl LatticeReceiver for Collect {
+    fn push(&self, frame: FrameBox) {
+        assert!(self.0.offer(frame).is_ok(), "the delivered frames fit");
     }
+
+    fn on_complete(&self) {}
+
+    fn on_error(&self, _failure: Failure) {}
+}
+
+/// What a worker reaches: the frames delivered, the graph's source (one thread at a time is inside it, as a lattice
+/// lets one worker in), the completions and the lanes.
+struct Rig<'a> {
+    frames: &'a Consumer<FrameBox, Multi>,
+    source: &'a Arc<dyn LatticeSource>,
+    inside: &'a AtomicBool,
+    completions: &'a Completions,
+    hands: &'a [Arc<HandLane>],
 }
 
 fn run_frame(frame: FrameBox) {
     DefaultExecutor::new().run(frame);
 }
 
-/// One unit of a worker's work: runs a queued frame or a frame a completion emitted; when there is none, marks every
-/// hand lane as completed up to what it was given. Whether it ran a frame.
-fn step(
-    frames: &Consumer<FrameBox, Multi>,
-    completions: &Completions,
-    hands: &[Arc<HandLane>],
-) -> bool {
-    if let Some(frame) = frames.poll() {
-        run_frame(frame);
-        return true;
+/// One unit of a worker's work: runs a queued frame, a frame the graph's source makes or one a completion emitted;
+/// when there is none, marks every hand lane as completed up to what it was given. Whether it ran a frame.
+fn step(rig: &Rig<'_>) -> bool {
+    let mut frame = rig.frames.poll();
+    if frame.is_none()
+        && rig
+            .inside
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+    {
+        rig.source.pull(&mut |f| frame = Some(f), &mut |_| false, 1);
+        if frame.is_none() {
+            rig.source.request(1);
+            frame = rig.frames.poll();
+        }
+        rig.inside.store(false, Ordering::Release);
     }
-    let mut frame = None;
-    completions.reap();
-    completions.pull(&mut |f| frame = Some(f), &mut |_| false, 1);
+    if frame.is_none() {
+        rig.completions.reap();
+        rig.completions
+            .pull(&mut |f| frame = Some(f), &mut |_| false, 1);
+    }
     if let Some(frame) = frame {
         run_frame(frame);
         return true;
     }
-    for hand in hands {
+    for hand in rig.hands {
         hand.completed
             .fetch_max(hand.submitted.load(Ordering::Acquire), Ordering::AcqRel);
     }
@@ -218,7 +245,7 @@ fn quanta_reuse_pools_single_threaded_and_across_8_workers() {
     let completions = Completions::new(&pool);
     let queue = MpmcQueue::<FrameBox>::bounded(4096);
     let frames: Consumer<FrameBox, Multi> = queue.consumer();
-    let sink = Arc::new(Sink(queue.producer()));
+    let collect = Arc::new(Collect(queue.producer()));
     // A diamond over four lanes: the root feeds two branches on other lanes, and the join follows both.
     let mut spec = StageGraphSpec::new();
     for lane in 0..4u16 {
@@ -245,11 +272,10 @@ fn quanta_reuse_pools_single_threaded_and_across_8_workers() {
             }) as Arc<dyn Stage<u64>>
         })
         .collect();
-    let graph = StageGraph::new(
+    let graph = StageGraph::new_unattached(
         spec,
         stages,
         GraphRuntime {
-            stages: sink,
             completions: completions.clone(),
             lanes: pool,
             retries: Arc::default(),
@@ -261,6 +287,16 @@ fn quanta_reuse_pools_single_threaded_and_across_8_workers() {
         },
     )
     .expect("a valid graph");
+    let source = graph.source().expect("an unattached graph has a source");
+    source.clone().add_downstream(collect);
+    let inside = AtomicBool::new(false);
+    let rig = Rig {
+        frames: &frames,
+        source: &source,
+        inside: &inside,
+        completions: &completions,
+        hands: &hands,
+    };
 
     let kill = Arc::new(AtomicBool::new(false));
     let mut started = 0u64;
@@ -272,7 +308,7 @@ fn quanta_reuse_pools_single_threaded_and_across_8_workers() {
         .start(started, kill.clone(), None::<ExternalEdge>)
         .expect("start succeeds");
     started += 1;
-    drive_until_idle(&frames, &completions, &hands, &retired, started);
+    drive_until_idle(&rig, &retired, started);
     let cold = ALLOCATIONS.load(Ordering::Relaxed) - cold_before;
     assert!(cold > 0, "a cold quantum allocates");
 
@@ -284,7 +320,7 @@ fn quanta_reuse_pools_single_threaded_and_across_8_workers() {
                 .expect("start succeeds");
             started += 1;
         }
-        drive_until_idle(&frames, &completions, &hands, &retired, started);
+        drive_until_idle(&rig, &retired, started);
     };
     for _ in 0..WARM_UP {
         one_thread_batch(BATCH);
@@ -309,9 +345,7 @@ fn quanta_reuse_pools_single_threaded_and_across_8_workers() {
     let allocated = thread::scope(|scope| {
         let _stop = StopOnDrop(&done);
         for _ in 0..WORKERS {
-            let frames = frames.clone();
-            let completions = completions.clone();
-            let hands = &hands;
+            let rig = &rig;
             let done = &done;
             let ready = &ready;
             let worker_panicked = &worker_panicked;
@@ -320,7 +354,7 @@ fn quanta_reuse_pools_single_threaded_and_across_8_workers() {
                 let _count = CountGuard::enable();
                 ready.fetch_add(1, Ordering::Release);
                 while !done.load(Ordering::Acquire) {
-                    if !step(&frames, &completions, hands) {
+                    if !step(rig) {
                         thread::yield_now();
                     }
                 }
@@ -385,29 +419,19 @@ fn quanta_reuse_pools_single_threaded_and_across_8_workers() {
 }
 
 /// Runs frames on this thread, in a fixed order, until every started quantum retired and nothing is left to run.
-fn drive_until_idle(
-    frames: &Consumer<FrameBox, Multi>,
-    completions: &Completions,
-    hands: &[Arc<HandLane>],
-    retired: &AtomicU64,
-    started: u64,
-) {
+fn drive_until_idle(rig: &Rig<'_>, retired: &AtomicU64, started: u64) {
     // Every step either runs a frame or marks the lanes completed, which lets the next one run frames; a quantum needs
     // a bounded number of them.
     let mut steps = 0u64;
     while retired.load(Ordering::Acquire) < started {
-        step(frames, completions, hands);
+        step(rig);
         steps += 1;
         assert!(steps < 100_000, "the quanta retire");
     }
     // The frames left after the retirement: idle once a step that marked the lanes completed finds nothing either.
     let mut idle = 0;
     while idle < 2 {
-        idle = if step(frames, completions, hands) {
-            0
-        } else {
-            idle + 1
-        };
+        idle = if step(rig) { 0 } else { idle + 1 };
         steps += 1;
         assert!(steps < 100_000, "trailing frames drain after retirement");
     }
