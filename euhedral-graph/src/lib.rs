@@ -68,7 +68,7 @@ pub use lanes::{
     ControlError, DeviceQueue, LaneControl, LaneId, LanePool, LanePoolBuilder, Marker, Placement,
     QueueId, RetireCell,
 };
-pub use sequencer::{Entry, Progress, Sequencer, Slot, Ticket};
+pub use sequencer::{DEFAULT_TICKETS, Entry, Progress, Sequencer, Slot, Ticket, TicketsRefused};
 pub use stage_graph::{
     DEFAULT_RETRY_BACKSTOP, EdgeKind, ExternalEdge, Gate, GateRef, GraphError, GraphRuntime,
     QuantumOutcome, QuantumRef, RetryCounts, Stage, StageCx, StageError, StageGraph,
