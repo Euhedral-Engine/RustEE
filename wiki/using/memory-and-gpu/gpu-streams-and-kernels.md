@@ -21,7 +21,7 @@
 ## Cross-Stream Markers (`mark` and `await_marker`)
 
 - **Open interdependent lanes in one call:** All streams that order against one another on the device via `await_marker` **must** come from the same `open_lanes`, `open_lanes_at`, `open_lane_sources`, or `open_shared_lanes` call so they share one `QueueId`. Streams from separate open calls reject each other's markers with `Err(GpuError::Invalid)` (on `LaneSource`, foreign markers appear in `LaneCx::bridges`).
-- **Ring backpressure (`Err(Busy)`):** Each stream has `StreamOptions::markers` marker slots (default `256`). When all are in use, `mark()`, `submit_marked` and `submit_marked_after` return `Err(GpuError::Busy)` at once. `submit_marked_after(waits, f)` has no side effect on `Err(Invalid)` or `Err(Busy)`, so a `StageGraph` stage can return `StageError::Retry`.
+- **`StreamOptions::markers` and `Err(Busy)`:** Each stream has `StreamOptions::markers` marker slots (default `256`). When all are in use, `mark()`, `submit_marked` and `submit_marked_after` return `Err(GpuError::Busy)` at once. `submit_marked_after(waits, f)` has no side effect on `Err(Invalid)` or `Err(Busy)`, so a `StageGraph` stage can return `StageError::Retry`.
 
 ## Retirement and Sticky Device Faults (`Poison`)
 
@@ -46,4 +46,4 @@ Capture a recurring multi-kernel, multi-stream sequence once and replay it as on
 - **Direct `Graph` API:** `gpu.record(&mut [&mut s0, &mut s1], |seq| ...)` runs and records the sequence. Later passes call `gpu.update(&mut graph, |seq| ...)` to change kernel arguments and `graph.replay(&mut stream)`. If control flow, geometry or kernel topology changed, `update` returns `Err(GpuError::ShapeChanged)` and leaves the graph as it was; call `gpu.rerecord(...)`. Host buffers read during replay must reside in **pinned memory** and be registered via `Enqueue::keep`, with a retirement armed after every replay.
 - **Single-lane [`GraphCache`](../../../euhedral-gpu/src/graph_cache.rs) vs. multi-worker [`SharedGraphCache`](../../../euhedral-gpu/src/graph_cache.rs):**
   - `GraphCache` (`&mut self`, default capacity `128`) serves one owned `Stream`.
-  - `SharedGraphCache` (`&self`) serves concurrent `StageGraph` workers over shared `Lane`s and is safe to share across threads. Stages hold the returned [`GraphHold`](../../../euhedral-gpu/src/hold.rs) inside the quantum and drop it in `Stage::retired`. Enable `set_replay_as_recorded(true)` only when the cache key uniquely determines every argument and shape (debug builds verify this invariant on every hit).
+  - `SharedGraphCache` (`&self`) serves concurrent `StageGraph` workers over shared `Lane`s and is safe to share across threads. Stages hold the returned [`GraphHold`](../../../euhedral-gpu/src/hold.rs) inside the quantum and drop it in `Stage::retired`. Enable `set_replay_as_recorded(true)` only when the cache key uniquely determines every argument and shape.

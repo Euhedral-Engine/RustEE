@@ -1,6 +1,6 @@
 # Multi-Protocol HTTP Server and Codecs (`euhedral-net`)
 
-[`EuhedralHttpServer`](../../../euhedral-net/src/server/mod.rs) serves HTTP/1.1 (cleartext, TLS, and Linux kTLS), HTTP/2 (`h2` ALPN and `h2c` prior knowledge), and HTTP/3 (QUIC over UDP) on a `ControlPlaneLattice`. It is safe to share across threads.
+[`EuhedralHttpServer`](../../../euhedral-net/src/server/mod.rs) serves HTTP/1.1 (cleartext, TLS, and Linux kTLS), HTTP/2 (`h2` ALPN and `h2c` prior knowledge), and HTTP/3 (QUIC over UDP) on a `ControlPlaneLattice`.
 
 ## Zero-Copy Message Bodies and Headers
 
@@ -37,7 +37,7 @@ Applications implement [`HttpService`](../../../euhedral-net/src/frame.rs) (`Clo
 
 ## Server Startup, Live TLS Reload, and `StopPolicy`
 
-Start the server with `EuhedralHttpServer::serve(config, &lattice, &io, &completions, service) -> io::Result<HttpServerHandle>`:
+Start the server with `EuhedralHttpServer::serve(config, &lattice, &io, &completions, service) -> io::Result<HttpServerHandle>`. `HttpServerHandle` is `Clone` and safe to share across threads:
 - **TLS and kTLS:** Configure `TlsServerConfig` with `TlsOffloadMode::Auto` (default: use Linux `SOL_TLS` when possible, else userspace TLS), `RequireKtls`, or `UserspaceOnly`. Linux `SOL_TLS` cannot rekey, so an offloaded connection drains and closes after `TlsServerOptions::ktls_tx_rekey_retire_records` records are sent (default `2^23`, max `2^24 - 1`) or when the peer sends a TLS 1.3 `KeyUpdate`. Choose `UserspaceOnly` if peers send `KeyUpdate`s mid-stream. Rotate certificates and keys live without dropping active streams via `handle.reload_tls(new_tls)` and `handle.reload_quic_tls(new_quic_tls)`.
 - **Four-phase graceful shutdown (`StopPolicy`):** Calling `handle.stop(stopped_frame)` (or `stop_with(policy, stopped_frame)`, or immediate `stop_now(stopped_frame)`) runs these phases:
   1. Closes the TCP listeners and rejects new QUIC handshakes.

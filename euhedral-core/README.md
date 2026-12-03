@@ -251,8 +251,8 @@ lattice.close();
 
 ### Greedy mode and poll mode
 
-- **Greedy mode** (a max batch above 2, the default 4096) is for short frames. A frame that blocks holds up the frames queued behind it.
-- **Poll mode** (`FragmentConfig::polls()`: a max batch of `POLL_MODE_MAX_BATCH`, 2, or less) is for slow or blocking work. Idle workers can take the unordered frames behind a blocked one. Ordered frames still run in order.
+- **Greedy mode** (the default) is for short frames. A frame that blocks holds up the frames queued behind it.
+- **Poll mode** (`FragmentConfig::polls()`) is for slow or blocking work. Idle workers can take the unordered frames behind a blocked one. Ordered frames still run in order.
 
 In RustEE, **drain** means: stop accepting work and finish what is in flight (`set_drain_mode`, `is_drained`).
 
@@ -280,13 +280,13 @@ config.name = "blocking".into();
 config.allowed_cpus = [2, 3].into_iter().collect();
 ```
 
-`CacheConfig` sets each cache's memory budget (70% of the core's L1 and L2 by default), partition count (8), and whether work stealing is on.
+`CacheConfig` sets each cache's memory budget (70% of the core's L1 and L2 by default), partition count (8), whether work stealing is on, a cap on pooled chunks (`with_max_pooled_chunks`, default none), and `with_ring_walk_reset_threshold` (default 4).
 
 ### Metrics
 
 With a `MetricsRegistry` in the fragment config (or `LatticeConfig::with_metrics`), each worker
 and each cache registers its meters, tagged with its `core` and `cpu`, named after a prefix
-(`euhedral` by default). A core's two SMT workers have their own meters (`HistogramSnapshot::merge` combines them).
+(`euhedral` by default). Each worker has its own meters (`HistogramSnapshot::merge` combines them).
 
 | Name | Kind | What |
 |---|---|---|
@@ -297,7 +297,6 @@ and each cache registers its meters, tagged with its `core` and `cpu`, named aft
 | `.execution.inProgress` | gauge | 1 while the worker runs frames, else 0 |
 | `.execution.frames` | counter | frames the worker has run |
 | `.cache.backlog` | gauge, frames | frames queued in the cache |
-| `.cache.capFactor` | summary | the cache's cap factor |
 
 There is no `latency` meter: `.execution.serviceTime` is `execute` only, not the time from ingest to a CPU. An executor that overrides `AbstractExecutor::run` wraps its `execute` call in `metrics::time_execute` to be timed. Summaries give means and percentiles (`HistogramSnapshot::since` for a window). Without a registry nothing is recorded.
 

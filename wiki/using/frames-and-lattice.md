@@ -17,8 +17,8 @@ Every frame pairs a payload implementing [`Frame`](../../euhedral-core/src/frame
 
 `RoutingPolicy` ([`euhedral-core/src/flow_control/mod.rs`](../../euhedral-core/src/flow_control/mod.rs)) has three levels:
 - `Anywhere` (default): any socket and core.
-- `SocketLocal`: restricts execution to CPUs on `origin.socket`.
-- `CacheLocal`: restricts execution to the physical core of `origin` (an SMT sibling may take unordered frames).
+- `SocketLocal`: restricts execution to CPUs on `origin.socket`. If that socket is inactive, the frame runs anywhere.
+- `CacheLocal`: restricts execution to the physical core of `origin` (an SMT sibling may take unordered frames). If that core is inactive, the frame goes to another core on the same socket.
 
 ### Execution and Finalization Outcomes
 
@@ -64,7 +64,7 @@ Implement [`LatticeSource`](../../euhedral-core/src/generics/lattice.rs) with th
 
 1. **Keep mutable state in [`SourceCell<T>`](../../euhedral-core/src/generics/source_cell.rs) and the downstream in [`DownstreamSlot`](../../euhedral-core/src/generics/downstream_slot.rs).** `SourceCell::enter` (or `try_enter`) gives `&mut T` with no lock. Control calls (`complete`, `cancel`, reload) from other threads set a flag or enqueue onto an [`MpscQueue`](../../euhedral-data-structures/src/queues/queue.rs) that the next `request` or `pull` applies.
 2. **Satisfy demand in `request(demand)`; never rely on `pull` alone.** `0` is a no-op and demand saturates at `u64::MAX`. In `pull(consumer, stop, demand)`, hand at most `demand` ready frames to `consumer`, stopping before the first frame matching `stop`.
-3. **Keep `request` and `pull` short.** Do only small bookkeeping there. Put heavy or recurring work in a [`KeySlot`](../../euhedral-core/src/generics/key_slot.rs) frame so workers can time it.
+3. **Keep `request` and `pull` short.** Do only small bookkeeping there. Put heavy or recurring work in a [`KeySlot`](../../euhedral-core/src/generics/key_slot.rs) frame so workers can time it. Push that frame from `request`; never hand it out in `pull`.
 
 ## `ControlPlaneLattice` Lifecycle
 

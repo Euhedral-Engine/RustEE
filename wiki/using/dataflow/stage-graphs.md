@@ -13,9 +13,9 @@ Construct a [`StageGraphSpec<Q, L>`](../../../euhedral-graph/src/stage_graph.rs)
 | **Submission edge** | `EdgeKind::Submission` | The successor starts as soon as the predecessor submits. Cross-lane order is kept on the device via `cx.waits()`. |
 | **Completion edge** | `EdgeKind::Completion` | The successor waits until the predecessor's device work retires and any returned host `Ready` token completes. |
 | **External edge** | [`ExternalEdge`](../../../euhedral-graph/src/stage_graph.rs) at `start(...)` | Makes a stage of the new quantum depend on a stage of an earlier quantum held by a [`QuantumRef`](../../../euhedral-graph/src/stage_graph.rs). Accepts any `IntoIterator<Item = ExternalEdge>`. |
-| **Ordered stage** | `StageSpec::ordered` | This stage runs one quantum at a time, in start order. |
+| **Ordered stage** | `StageSpec::ordered` | This stage runs one quantum at a time, in publish order. |
 | **Locality policy** | `StageGraphSpec::set_routing_policy` | Sets `SocketLocal` or `CacheLocal` on **unordered** stages so dependent stages stay on one core or socket. Combining a non-`Anywhere` policy with an ordered stage is refused with `GraphError::OrderedRoutingPolicy`. |
-| **Lane selection** | [`Placement`](../../../euhedral-graph/src/lanes.rs) | Chooses the lane of each stage: `Placement::Random` or `Placement::Fixed(f)`. `LanePool::with_reserved_lanes` keeps dedicated lanes out of the choice. |
+| **Lane selection** | [`Placement`](../../../euhedral-graph/src/lanes.rs) | Chooses the lane of a stage that continues no lane: `Placement::Random` (the default) or `Placement::Fixed(f)`. A root stage uses the home lane. Any other stage continues its predecessor's lane. `LanePool::with_reserved_lanes` keeps dedicated lanes out of the choice. |
 
 Unknown `StageId` values passed to `edge`, `validate`, or `start` return a typed `GraphError` or `StartError` rather than panicking.
 
@@ -28,7 +28,7 @@ Inside `Stage::run(&self, quantum: &Q, cx: &StageCx<'_, L>) -> Result<Submitted,
 | **Pre-start host gate** | `Stage::pass_gate` + `GateRef::hold()` | Called when a stage's incoming edges arrive. Returning `false` after taking the `Gate` holds the stage until `gate.release()` (from any thread). |
 | **Mid-run host gate** | `cx.hold()` + `Err(StageError::Held)` | For state that is not ready yet. Releasing the `Gate` re-runs the stage once. `gate.fail(...)`, or dropping an unreleased `Gate`, fails the quantum. |
 | **Transient saturation** | `Err(StageError::Retry)` | Runs the stage again when a lane advances, or after `GraphRuntime::retry_backstop` (`DEFAULT_RETRY_BACKSTOP = 20 ms`; set it longer than your longest single kernel pass). Enqueue no device work before returning `Retry`. |
-| **Skipped stage cleanup** | `Stage::abandoned(quantum, home: Option<&L>)` | Runs once for every stage that never submitted, after all incoming `ExternalEdge`s have arrived and all started work has finished. Stages whose `abandoned_may_enqueue()` is `true` (the default) get `Some(home)`; others get `None`. |
+| **Skipped stage cleanup** | `Stage::abandoned(quantum, home: Option<&L>)` | Runs once for every stage that never submitted, after all incoming `ExternalEdge`s have arrived and all started work has finished. A stage that names a lane and whose `abandoned_may_enqueue()` is `true` (the default) gets `Some(home)`; a host-only stage always gets `None`. |
 | **Post-device release** | `Stage::retired(quantum, committed: bool)` | Runs once per stage after the quantum's device work settles, before `retire(quantum, outcome)`. Release host buffers the device read here (`committed` is `true` iff the whole quantum succeeded and this stage submitted). |
 
 ## Quantum Pinning, Cancellation, and Retirement

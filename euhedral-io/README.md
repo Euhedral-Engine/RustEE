@@ -30,7 +30,7 @@ Feature `async-io` (default) builds all of it; without it, or on macOS (no engin
 `truncate`, `unlink`, `list`, `create_dir`, `create_dir_all`, `send_to` and `connect` each
 return at once, and the operation's `IoDone` (its buffer back, and the bytes moved or the error)
 reaches the `IoThen` continuation, which builds the frame the source emits. If a submission is refused
-before anything starts (invalid arguments, a completed source, or an
+before anything starts (invalid arguments, a completed source, too many submitting threads, or an
 unusable Windows handle), it returns `Err(Refused { error, then, buf })` with the continuation (and any
 buffer) intact and uncalled; `From<Refused<T, B>> for io::Error` lets callers that only want the error
 propagate it with `?`. Handles are the
@@ -41,7 +41,7 @@ platform's: descriptors on Linux and Android, `HANDLE`s and `SOCKET`s on Windows
 4 KiB; `open_with_options` refuses anything else, naming the value) set the size of a piece, and `ReadOptions::with_piece(n)` on `read_with` and
 `read_into_with` sets it for one read, so one `AsyncIo` can hold buffered and direct files. All three default to `DEFAULT_PIECE` (256 KiB). For a buffered file keep the default small piece, which bounds how long
 one call holds a worker. For a direct file a large piece (up to `MAX_PIECE`) is recommended. A direct file's piece must be a multiple of the device's logical block size (a multiple of 4096 is safe),
-which the crate cannot check and the kernel enforces. On the positional engine a worker waits for each piece, so size it with that in mind.
+which the crate cannot check and the kernel enforces. `write_piece` has no effect on io_uring. On the positional engine a worker waits for each piece, so size it with that in mind.
 
 `file_len(file, then)` finds the length of an open file without blocking the caller. `then` gets `io::Result<u64>`: the size at the moment it was read, or the
 system's error (a bad descriptor ends with `EBADF` on Linux and Android, `ERROR_INVALID_HANDLE` (6) on Windows). The file must stay open until `then` runs. Where the length
@@ -101,7 +101,7 @@ record type on a non-EOF read). Outbound TLS control records (such as `TlsRecord
 goes through `send_vectored_with` / `send_vectored_frame_with` on `&KtlsSock`.
 
 **Reaping.** A caller outside a lattice calls `AsyncIo::reap` before it pulls. In a lattice, `request` pushes the work that reaps. When the last reference to an `AsyncIo` drops, every continuation
-frame that was already reaped and not yet handed out is given up: an alive one goes to
+frame that was already reaped and not yet handed out is given up, in hand-out order: an alive one goes to
 the `AsyncIoOptions::dead_letters` handle if one is set, and any other is dropped plainly, with no lifecycle method run;
 operations still in flight run no continuation.
 
@@ -122,7 +122,7 @@ leaked (never dropped) and `result` is the ring's failure. `read` and `write` st
 
 ## Platforms
 
-- **Linux and Android:** io_uring, or the positional fallback (below).
+- **Linux and Android:** io_uring, or the positional fallback (below). An operation belongs to the thread that submitted it: io_uring cancels it when that thread exits.
 - **Windows:** completion ports, and an IoRing for file reads and writes where the OS has a
   kernel ring (Windows 11 22H2 and later). `AsyncIoOptions { windows_ioring: false, ..AsyncIoOptions::default() }` forces the port (`IoBackend::Iocp`; otherwise `backend()` returns `IoBackend::IoRing` when a kernel ring is active).
   Windows has no asynchronous open, rename, durable rename, file length, flush, truncate or delete, so those run on the OS thread pool. Handles must be
@@ -235,7 +235,8 @@ fn why(error: &std::io::Error) -> &'static str {
   which means "retry": a retry loop would reissue a cancelled operation). A passed limit ends with kind
   `TimedOut` carrying `LimitPassed`, and no OS code: an `ETIMEDOUT` of the system has a code and no payload,
   and so has an operation Windows aborted (`ERROR_OPERATION_ABORTED`, which `std` also calls `TimedOut`).
-  Test with `Cancelled::is`, `LimitPassed::is`, or `raw_os_error`.
+  Test with `Cancelled::is`, `LimitPassed::is`, or `raw_os_error`. A kernel interruption (`EINTR`) of an
+  operation that was cancelled or whose limit passed is reported as that cancel or limit.
 - **The limit covers the whole operation**, every piece of a send included, counted from the call: no piece
   starts after it passed.
 - **Bytes moved.** A send that ended early may have sent part of its bytes: `Cancelled::moved_of(&error)` and
