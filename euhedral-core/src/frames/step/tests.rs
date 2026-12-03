@@ -1,6 +1,6 @@
 use super::*;
 use crate::frames::FrameBox;
-use crate::impls::FrameManager;
+use crate::impls::{FrameFactory, FrameManager};
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,6 +21,7 @@ fn events(log: &Log) -> Vec<&'static str> {
 /// What the test stepper does after a step while alive.
 enum Plan {
     Advance(u64),
+    AdvanceAs(u64, RoutingPolicy, Option<CpuInfo>),
     Finish,
 }
 
@@ -74,12 +75,19 @@ impl Stepper for TestStepper {
         Ok(())
     }
 
-    fn next_step(&mut self, _header: &FrameHeader) -> NextStep<Self> {
+    fn next_step(&mut self, header: &FrameHeader) -> NextStep<Self> {
         note(&self.log, "next");
         match &self.plan {
             Plan::Finish => NextStep::Finish("finished"),
             Plan::Advance(hash) => NextStep::Advance {
                 routing_hash: *hash,
+                policy: header.routing_policy(),
+                origin: header.origin(),
+            },
+            Plan::AdvanceAs(hash, policy, origin) => NextStep::Advance {
+                routing_hash: *hash,
+                policy: *policy,
+                origin: *origin,
             },
         }
     }
@@ -156,6 +164,71 @@ fn advance_reoffers_the_same_frame_with_the_new_header_and_no_pool_traffic() {
     assert_eq!(events(&fixture.log), ["execute", "next"]);
     assert!(!fixture.pooled());
     assert_eq!(fixture.manager.lock().unwrap().total_recycled(), 0);
+}
+
+#[test]
+fn advance_writes_the_policy_and_origin_it_is_given() {
+    let fixture = Fixture::new(false);
+    let origin = Some(CpuInfo {
+        cpu: 3,
+        core: 1,
+        socket: 0,
+    });
+    let mut frame = fixture.frame(
+        Plan::AdvanceAs(0xABCD, RoutingPolicy::CacheLocal, origin),
+        None,
+    );
+    assert_eq!(frame.header().routing_policy(), RoutingPolicy::Anywhere);
+    assert_eq!(frame.header().origin(), None);
+    frame.execute().unwrap();
+    frame.do_finally();
+
+    let offered = fixture.sink.poll().expect("the frame is re-offered");
+    assert_eq!(offered.header().routing_hash(), 0xABCD);
+    assert_eq!(offered.header().routing_policy(), RoutingPolicy::CacheLocal);
+    assert_eq!(offered.header().origin(), origin);
+}
+
+#[test]
+fn a_stepper_reads_and_replaces_its_state_through_the_frame() {
+    let fixture = Fixture::new(false);
+    let mut frame = fixture.frame(Plan::Finish, None);
+    assert_eq!(frame.stepper().token, TOKEN);
+    frame.stepper_mut().token = 7;
+    assert_eq!(frame.stepper().token, 7);
+}
+
+#[test]
+fn a_recycled_frame_is_refilled_through_its_stepper() {
+    let fixture = Fixture::new(false);
+    let mut manager = FrameManager::<u32, StepFrame<TestStepper>>::with_capacity(8).unwrap();
+    let recycler = manager.recycler();
+    let (sink, log) = (Arc::clone(&fixture.sink), Arc::clone(&fixture.log));
+    let factory = FrameFactory::without_origin(
+        move |id, token| {
+            let stepper = TestStepper {
+                plan: Plan::Finish,
+                sink: Arc::clone(&sink),
+                log: Arc::clone(&log),
+                token,
+            };
+            StepFrame::new(FrameHeader::new(id), stepper, recycler.clone())
+        },
+        |token, frame: &mut TypedFrame<StepFrame<TestStepper>>| frame.stepper_mut().token = token,
+    );
+    assert!(manager.set_factory(factory).is_ok());
+
+    let first = manager.get_or_create(1);
+    assert_eq!(first.stepper().token, 1);
+    first.do_finally();
+    let refilled = manager.get_or_create(2);
+
+    assert_eq!(refilled.stepper().token, 2);
+    assert_eq!(
+        manager.total_recycled(),
+        1,
+        "the frame came back from the pool"
+    );
 }
 
 #[test]

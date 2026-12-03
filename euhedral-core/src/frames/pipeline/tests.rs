@@ -1,6 +1,8 @@
 use super::*;
+use crate::flow_control::RoutingPolicy;
 use crate::frames::testing::run;
 use crate::frames::{Completion, FrameBox};
+use euhedral_hardware_utils::topology::CpuInfo;
 use std::collections::{HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
@@ -139,6 +141,30 @@ fn composes_ordinary_closures_across_types() {
     assert!(steps.iter().all(|step| !step.ordered));
     let distinct: HashSet<u64> = steps.iter().map(|step| step.routing_hash).collect();
     assert_eq!(distinct.len(), 4);
+}
+
+#[test]
+fn a_pipeline_advance_keeps_the_header_policy_and_origin() {
+    let sink = TestSink::new();
+    let mut manager = PipelineFrame::<i32>::builder()
+        .fan_out(|value| value + 1)
+        .fan_out(|value| value + 1)
+        .compose_fanned_out(sink.clone(), |_| {}, switch());
+    let mut root = manager.get_or_create(1);
+    let origin = Some(CpuInfo {
+        cpu: 2,
+        core: 1,
+        socket: 0,
+    });
+    root.header_mut()
+        .set_routing_policy(RoutingPolicy::SocketLocal);
+    root.header_mut().set_origin(origin);
+
+    execute(root);
+
+    let next = sink.poll().unwrap();
+    assert_eq!(next.header().routing_policy(), RoutingPolicy::SocketLocal);
+    assert_eq!(next.header().origin(), origin);
 }
 
 #[test]

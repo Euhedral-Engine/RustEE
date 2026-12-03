@@ -38,8 +38,9 @@ use std::time::Duration;
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::frames::{Failure, Frame, FrameBox};
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal, SourceCell};
-use euhedral_core::impls::{FrameFactory, FrameManager, Recycler};
+use euhedral_core::impls::{DEFAULT_CAPACITY, FrameFactory, FrameManager, Recycler};
 use euhedral_core::ingest::{IngestSink, QueueIngestSink};
+use euhedral_data_structures::pool::PoolCapacityError;
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::HotScope;
 
@@ -102,19 +103,34 @@ pub struct WorkLane<W: Send + 'static, F: Frame> {
 impl<W: Send + 'static, F: Frame> WorkLane<W, F> {
     /// A lane whose frames come from the factory `make_factory` returns for the lane's own pool.
     pub fn new(make_factory: impl FnOnce(Recycler<F>) -> FrameFactory<W, F>) -> Arc<Self> {
-        let mut manager = FrameManager::new();
+        Self::with_capacity(DEFAULT_CAPACITY, make_factory)
+            .expect("DEFAULT_CAPACITY is within the frame pool capacity range")
+    }
+
+    /// Like [`new`](Self::new), with a frame pool that holds up to `capacity` returned frames
+    /// (rounded up to a power of two).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolCapacityError`] if `capacity` is zero or above the pool's maximum; no lane is
+    /// made and `make_factory` is not called.
+    pub fn with_capacity(
+        capacity: usize,
+        make_factory: impl FnOnce(Recycler<F>) -> FrameFactory<W, F>,
+    ) -> Result<Arc<Self>, PoolCapacityError> {
+        let mut manager = FrameManager::with_capacity(capacity)?;
         let factory = make_factory(manager.recycler());
         manager
             .set_factory(factory)
             .expect("a new manager has no factory");
         let queue = MpscQueue::new(WORK_CHUNK);
-        Arc::new(Self {
+        Ok(Arc::new(Self {
             work: queue.producer(),
             intake: SourceCell::new(Intake {
                 work: queue.consumer(),
                 manager,
             }),
-        })
+        }))
     }
 
     /// Queues `work` for the shard that pops the lane next. A shard's own [`offer_work`](WorkShard::offer_work)
@@ -650,6 +666,62 @@ mod tests {
         source.request(1);
         assert_eq!(keep.run(), 1);
         assert_eq!(*log.ran.lock(), [7]);
+    }
+
+    fn small_lane(
+        capacity: usize,
+        log: &Arc<Log>,
+    ) -> Result<Arc<WorkLane<u64, Tag>>, PoolCapacityError> {
+        let log = log.clone();
+        WorkLane::with_capacity(capacity, move |recycler| {
+            FrameFactory::without_origin(
+                move |id, value| {
+                    TypedFrame::new(
+                        FrameHeader::new(id),
+                        Tag {
+                            value,
+                            log: log.clone(),
+                            recycler: Some(recycler.clone()),
+                        },
+                    )
+                },
+                |value, frame: &mut TypedFrame<Tag>| frame.value = value,
+            )
+        })
+    }
+
+    #[test]
+    fn a_lane_built_with_a_capacity_pools_at_most_that_many_frames() {
+        let log = Arc::new(Log::default());
+        let lane = small_lane(2, &log).expect("two is a capacity");
+        let shard = WorkShard::new(lane.clone());
+        let (source, keep) = attached(&shard);
+        for value in 0..4 {
+            lane.offer(value).expect("the lane takes work");
+        }
+        source.request(4);
+        assert_eq!(keep.run(), 4);
+
+        let mut intake = lane.intake.try_enter().expect("the lane is free");
+        let mut pooled = 0;
+        while intake.manager.get().is_some() {
+            pooled += 1;
+        }
+        assert_eq!(pooled, 2, "four frames came home to a pool of two");
+    }
+
+    #[test]
+    fn a_lane_with_no_capacity_is_refused_and_builds_no_factory() {
+        let made = std::cell::Cell::new(false);
+        let refused = WorkLane::<u64, Tag>::with_capacity(0, |_| {
+            made.set(true);
+            FrameFactory::without_origin(
+                |_, _| unreachable!("no frame is made"),
+                |_, _: &mut TypedFrame<Tag>| {},
+            )
+        });
+        assert_eq!(refused.err(), Some(PoolCapacityError { requested: 0 }));
+        assert!(!made.get());
     }
 
     #[test]

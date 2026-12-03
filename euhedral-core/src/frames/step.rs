@@ -1,6 +1,8 @@
 use super::{Frame, FrameError, FrameHeader, TypedFrame};
+use crate::flow_control::RoutingPolicy;
 use crate::generics::FrameSink;
 use crate::impls::Recycler;
+use euhedral_hardware_utils::topology::CpuInfo;
 use std::fmt;
 use std::sync::Arc;
 
@@ -47,8 +49,14 @@ impl<T> Observer<T> {
 
 /// What a stepped frame does after its current step.
 pub enum NextStep<S: Stepper> {
-    /// Re-offer the frame to the stepper's sink with `routing_hash` in its header.
-    Advance { routing_hash: u64 },
+    /// Re-offer the frame to the stepper's sink with `routing_hash`, `policy` and `origin` written
+    /// to its header. A stepper that keeps the placement the frame has passes the header's own
+    /// [`routing_policy`](FrameHeader::routing_policy) and [`origin`](FrameHeader::origin).
+    Advance {
+        routing_hash: u64,
+        policy: RoutingPolicy,
+        origin: Option<CpuInfo>,
+    },
     /// End the frame with this terminal value.
     Finish(S::Terminal),
 }
@@ -85,7 +93,7 @@ pub trait Stepper: Sized + Send + 'static {
 ///
 /// A frame is touched only when a worker dispatches it, by [`execute`](Frame::execute) and then
 /// [`do_finally`](Frame::do_finally). `do_finally` asks the stepper what follows:
-/// - `Advance` rewrites the routing hash in place and re-offers the same frame. A sink that refuses
+/// - `Advance` rewrites the routing hash, policy and origin in place and re-offers the same frame. A sink that refuses
 ///   returns the frame untouched, and the frame then finishes here with the stepper's
 ///   [`abandoned`](Stepper::abandoned) terminal.
 /// - `Finish` resets the stepper, returns the frame to its pool, then gives the terminal to the
@@ -117,6 +125,17 @@ impl<S: Stepper> StepFrame<S> {
         )
     }
 
+    /// The stepper, for reading its state.
+    pub fn stepper(&self) -> &S {
+        &self.stepper
+    }
+
+    /// The stepper, for replacing its state, such as refilling a recycled frame. It does not run a
+    /// lifecycle call: only a worker dispatching the frame does.
+    pub fn stepper_mut(&mut self) -> &mut S {
+        &mut self.stepper
+    }
+
     /// Installs the observer that receives the terminal value. Install it before the frame is
     /// dispatched.
     ///
@@ -140,10 +159,18 @@ impl<S: Stepper> StepFrame<S> {
         self.completion = Some(completion);
     }
 
-    /// Offers the frame to the stepper's sink with the new routing hash. A refused frame comes back
-    /// untouched and finishes here.
-    fn advance(mut frame: TypedFrame<Self>, routing_hash: u64) {
-        frame.header_mut().set_routing_hash(routing_hash);
+    /// Offers the frame to the stepper's sink with the new routing hash, policy and origin. A
+    /// refused frame comes back untouched and finishes here.
+    fn advance(
+        mut frame: TypedFrame<Self>,
+        routing_hash: u64,
+        policy: RoutingPolicy,
+        origin: Option<CpuInfo>,
+    ) {
+        let header = frame.header_mut();
+        header.set_routing_hash(routing_hash);
+        header.set_routing_policy(policy);
+        header.set_origin(origin);
         let sink = frame.stepper.sink();
         let Err(rejected) = sink.offer(frame.into_box()) else {
             return;
@@ -194,7 +221,11 @@ impl<S: Stepper> Frame for StepFrame<S> {
         }
         let (header, body) = frame.parts_mut();
         match body.stepper.next_step(header) {
-            NextStep::Advance { routing_hash } => Self::advance(frame, routing_hash),
+            NextStep::Advance {
+                routing_hash,
+                policy,
+                origin,
+            } => Self::advance(frame, routing_hash, policy, origin),
             NextStep::Finish(terminal) => Self::finish(frame, terminal),
         }
     }
