@@ -4351,17 +4351,12 @@ mod tests {
         }
     }
 
-    /// A harness whose completions take no more frames, and the frame that waits on a marker of lane 0 is refused.
-    fn refusing_harness() -> (Harness, Arc<AtomicUsize>) {
-        let h = Harness::controlled(1, |_| 0);
-        let leaks = h.runtime.completions.leaked_unreached();
-        (h, leaks)
-    }
-
     #[test]
     fn a_refused_marker_frame_is_leaked_only_while_its_marker_is_unreached() {
         for reached in [false, true] {
-            let (h, leaks) = refusing_harness();
+            // A query-only lane: the boundary waits for the marker.
+            let h = Harness::new(1);
+            let leaks = h.runtime.completions.leaked_unreached();
             let graph = h.graph(&[(None, &[0], Act::Submit)], &[]);
             h.runtime.completions.complete();
             if reached {
@@ -4390,14 +4385,15 @@ mod tests {
     #[test]
     fn a_refused_retirement_frame_is_leaked_only_while_its_cell_has_not_arrived() {
         for arrived in [false, true] {
-            let (h, leaks) = refusing_harness();
+            // A lane that takes retirements: the boundary waits for the retirement.
+            let h = Harness::controlled(1, |_| 0);
+            let leaks = h.runtime.completions.leaked_unreached();
             let graph = h.graph(&[(None, &[0], Act::Submit)], &[]);
             let _ = graph.start(1, alive(), Vec::new());
-            h.pump();
-            h.finish_lanes();
-            // The boundary is reached; the retirement it arms is the frame that is refused.
-            h.pump();
-            assert_eq!(h.hands[0].armed(), 1, "the retirement is armed");
+            // The stage ran and its boundary armed the retirement: both are still queued, not yet frames.
+            while h.hands[0].armed() == 0 {
+                assert!(h.pump_once(), "the retirement was never armed");
+            }
             h.runtime.completions.complete();
             if arrived {
                 h.finish_lanes();
@@ -5790,9 +5786,10 @@ mod tests {
         h.pump();
         h.finish_lanes();
         h.pump();
+        // The stage, the completion's frame going to wait, the same frame emitted, and the arrival.
         assert_eq!(
-            lock(&h.headers)[..3],
-            [(0x50e1, true), (0x50e1, true), (0xdec0, true)]
+            lock(&h.headers)[..4],
+            [(0x50e1, true), (0x50e1, true), (0x50e1, true), (0xdec0, true)]
         );
     }
 
@@ -7344,7 +7341,7 @@ mod tests {
             let token = Token::default();
             let graph = h.graph(&[(None, &[], Act::Host(token.clone()))], &[]);
             let _ = graph.start(1, alive(), Vec::new());
-            assert_eq!(h.pump(), 1, "the stage's frame");
+            assert_eq!(h.pump(), 2, "the stage's frame, and the completion's going to wait");
             assert!(h.retired(1).is_empty(), "the completion holds it live");
             token.0.store(true, Ordering::Release);
             assert_eq!(h.pump(), 1, "the completion's frame is the last");
