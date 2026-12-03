@@ -276,8 +276,9 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LaneSource<S, X, W> {
             "a lane source takes the inputs of its own lane"
         );
         let queue_id = submitter.id();
-        debug_assert!(
-            inputs.belongs_to(&intakes),
+        debug_assert_eq!(
+            inputs.intakes_id(),
+            intakes.id(),
             "a lane source takes the inputs of the intakes it delivers through"
         );
         debug_assert_eq!(
@@ -802,7 +803,7 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LatticeSource for LaneSourc
     fn complete(&self) {
         if self
             .complete
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
             return;

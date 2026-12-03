@@ -7,9 +7,8 @@
 //! `request` or `pull` to have the work admitted. The lane's key admits it at its next pass.
 
 use std::fmt;
-use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use euhedral_data_structures::queues::{Consumer, MpmcQueue, MpscQueue, Multi, Producer, Single};
@@ -19,6 +18,8 @@ use crate::lanes::{LaneId, LanePool};
 /// Chunk size and pooled chunks of every intake.
 const CHUNK: usize = 256;
 const POOLED_CHUNKS: usize = 4;
+
+static NEXT_INTAKES: AtomicU64 = AtomicU64::new(1);
 
 /// A lane group: lanes whose sources share one intake.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -73,6 +74,7 @@ pub(crate) struct Envelope<W> {
 
 /// The delivery side of every lane's intakes.
 pub struct LaneIntakes<W> {
+    id: u64,
     pool: Arc<LanePool>,
     /// Per lane: set when the lane's source completes or is dropped.
     closed: Box<[AtomicBool]>,
@@ -98,7 +100,7 @@ impl<W> std::fmt::Debug for LaneIntakes<W> {
 /// The taking side of one lane's intakes, for its [`LaneSource`](super::LaneSource).
 pub struct LaneInputs<W> {
     lane: LaneId,
-    intakes: Weak<LaneIntakes<W>>,
+    intakes: u64,
     pub(crate) own: Consumer<Envelope<W>, Single>,
     pub(crate) shared: Option<Consumer<Envelope<W>, Multi>>,
 }
@@ -117,8 +119,8 @@ impl<W> LaneInputs<W> {
         self.lane
     }
 
-    pub(crate) fn belongs_to(&self, intakes: &Arc<LaneIntakes<W>>) -> bool {
-        ptr::eq(self.intakes.as_ptr(), Arc::as_ptr(intakes))
+    pub(crate) fn intakes_id(&self) -> u64 {
+        self.intakes
     }
 }
 
@@ -126,12 +128,16 @@ impl<W> LaneIntakes<W> {
     /// Whether `lane`'s source completed or was dropped.
     pub fn is_closed(&self, lane: LaneId) -> Result<bool, UnknownLane> {
         let closed = self.closed.get(usize::from(lane.0));
-        Ok(closed.ok_or(UnknownLane(lane))?.load(Ordering::Acquire))
+        Ok(closed.ok_or(UnknownLane(lane))?.load(Ordering::SeqCst))
     }
 
     /// Closes `lane`: later deliveries to it are refused.
     pub(crate) fn close(&self, lane: LaneId) {
-        self.closed[usize::from(lane.0)].store(true, Ordering::Release);
+        self.closed[usize::from(lane.0)].store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.id
     }
 
     /// Whether `lane`'s own intake, or its group's shared intake, holds work.
@@ -168,7 +174,9 @@ impl<W: Send + 'static> LaneIntakes<W> {
         let own_queues: Vec<MpscQueue<Envelope<W>>> = (0..lanes)
             .map(|_| MpscQueue::with_pool(CHUNK, POOLED_CHUNKS))
             .collect();
+        let id = NEXT_INTAKES.fetch_add(1, Ordering::Relaxed);
         let intakes = Arc::new(Self {
+            id,
             closed: (0..lanes).map(|_| AtomicBool::new(false)).collect(),
             pool: pool.clone(),
             own: own_queues.iter().map(MpscQueue::producer).collect(),
@@ -187,7 +195,7 @@ impl<W: Send + 'static> LaneIntakes<W> {
             .enumerate()
             .map(|(i, (queue, group))| LaneInputs {
                 lane: LaneId(u16::try_from(i).expect("at most 64 lanes")),
-                intakes: Arc::downgrade(&intakes),
+                intakes: id,
                 own: queue.consumer(),
                 shared: group.map(|g| shared_queues[usize::from(g.0)].consumer()),
             })
@@ -203,7 +211,7 @@ impl<W: Send + 'static> LaneIntakes<W> {
     /// delivery that races the lane's closing can still land in the intake just after the lane drained it; that item
     /// is dropped with the intakes.
     pub fn deliver(&self, work: W, to: Deliver) -> Result<(), DeliveryRefused<W>> {
-        let closed = |lane: &LaneId| self.closed[usize::from(lane.0)].load(Ordering::Acquire);
+        let closed = |lane: &LaneId| self.closed[usize::from(lane.0)].load(Ordering::SeqCst);
         let producer = match to {
             Deliver::Lane(lane) => self.own.get(usize::from(lane.0)).filter(|_| !closed(&lane)),
             Deliver::Group(group) => self
