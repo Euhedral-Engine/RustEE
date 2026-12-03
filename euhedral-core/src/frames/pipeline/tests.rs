@@ -1,6 +1,6 @@
 use super::*;
-use crate::frames::FrameBox;
 use crate::frames::testing::run;
+use crate::frames::{Completion, FrameBox};
 use std::collections::{HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
@@ -365,7 +365,7 @@ fn a_chain_killed_before_it_runs_is_skipped_and_cancelled() {
     assert_eq!(status(&outcome), Some(Status::Cancelled));
     assert_eq!(sink.len(), 0);
     let returned = manager.get().unwrap();
-    assert!(returned.data.is_none());
+    assert!(returned.stepper.data.is_none());
 }
 
 #[test]
@@ -452,7 +452,7 @@ fn chains_of_one_pool_never_share_a_stage_seed() {
     let chains: Vec<_> = (0..4).map(|input| manager.get_or_create(input)).collect();
     let mut seen = HashSet::new();
     for chain in &chains {
-        for hash in &chain.routing[1..] {
+        for hash in &chain.stepper.routing[1..] {
             assert!(
                 seen.insert(*hash),
                 "two stages share routing hash {hash:#x}"
@@ -527,7 +527,7 @@ fn a_filtered_chain_is_reused_with_its_flag_cleared() {
 
     let reused = manager.get_or_create(8);
     assert_eq!(address(&reused), first_address);
-    assert!(!reused.filtered);
+    assert!(!reused.stepper.filtered);
     execute_pipeline(reused, &sink);
     assert_eq!(*output.lock().unwrap(), [16]);
 }
@@ -693,7 +693,7 @@ fn every_ending_clears_every_payload() {
 
         assert_eq!(drops.load(Ordering::Relaxed), 2, "ending by {ending}");
         let returned = manager.get().unwrap();
-        assert!(returned.data.is_none(), "ending by {ending}");
+        assert!(returned.stepper.data.is_none(), "ending by {ending}");
         assert_eq!(returned.stage(), 0);
     }
 }

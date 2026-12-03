@@ -1,4 +1,6 @@
-use super::{Failure, Frame, FrameError, FrameHeader, TypedFrame, randomized_hash};
+use super::{
+    Failure, FrameError, FrameHeader, NextStep, StepFrame, Stepper, TypedFrame, randomized_hash,
+};
 use crate::generics::FrameSink;
 use crate::impls::{FrameFactory, FrameManager, Recycler};
 use crate::internal::random;
@@ -12,10 +14,6 @@ type Value = Box<dyn Any + Send>;
 type StageFn = Arc<dyn Fn(Value) -> Result<Value, FrameError> + Send + Sync>;
 type Filter = Arc<dyn Fn(&(dyn Any + Send)) -> bool + Send + Sync>;
 type Terminal = Box<dyn Fn(Value) + Send + Sync>;
-type Observer = Box<dyn FnOnce(Outcome) + Send>;
-
-/// The owner notification a [`PipelineFrame`] runs when its chain finishes.
-pub type Completion = Arc<dyn Fn() + Send + Sync>;
 
 /// The seed an unordered first stage is randomized with until its factory gives it its own.
 const ROOT_SEED: u64 = 17;
@@ -131,7 +129,10 @@ struct Definition {
 /// }
 /// assert_eq!(*output.lock().unwrap(), ["result=42"]);
 /// ```
-pub struct PipelineFrame<I: Send + 'static> {
+pub type PipelineFrame<I> = StepFrame<PipelineStepper<I>>;
+
+/// The stage state machine of a [`PipelineFrame`].
+pub struct PipelineStepper<I: Send + 'static> {
     definition: Arc<Definition>,
     /// The routing hash of each stage; the first is current only while the chain is on another stage.
     routing: Box<[u64]>,
@@ -139,9 +140,6 @@ pub struct PipelineFrame<I: Send + 'static> {
     data: Option<Value>,
     filtered: bool,
     cancelled: bool,
-    observer: Option<Observer>,
-    completion: Option<Completion>,
-    recycler: Option<Recycler<PipelineFrame<I>>>,
     input: PhantomData<fn(I)>,
 }
 
@@ -167,22 +165,31 @@ impl<I: Send + 'static> PipelineFrame<I> {
         if !definition.stages[0].ordered {
             header.randomize_hash(ROOT_SEED);
         }
-        let mut chain = Self {
+        let mut stepper = PipelineStepper {
             routing: vec![id_hash; definition.stages.len()].into(),
             definition,
             stage: 0,
             data: Some(Box::new(input)),
             filtered: false,
             cancelled: false,
-            observer: None,
-            completion: None,
-            recycler: Some(recycler),
             input: PhantomData,
         };
-        chain.route(id_hash, routing_seed);
-        TypedFrame::new(header, chain)
+        stepper.route(id_hash, routing_seed);
+        StepFrame::new(header, stepper, recycler)
     }
 
+    /// The index of the stage the chain runs next; the last stage is the consumer.
+    pub fn stage(&self) -> usize {
+        self.stepper.stage
+    }
+
+    /// The number of scheduled stages, the consumer included.
+    pub fn stage_count(&self) -> usize {
+        self.stepper.definition.stages.len()
+    }
+}
+
+impl<I: Send + 'static> PipelineStepper<I> {
     /// Gives the stages after the first their routing hashes. The first stage's is the header's,
     /// which the factory owns.
     fn route(&mut self, id_hash: u64, routing_seed: u64) {
@@ -200,96 +207,18 @@ impl<I: Send + 'static> PipelineFrame<I> {
         self.data = Some(Box::new(input));
         self.route(id_hash, routing_seed);
     }
-}
-
-impl<I: Send + 'static> PipelineFrame<I> {
-    /// Installs the observer that receives this chain's [`Outcome`]. Install it before the chain is
-    /// dispatched.
-    ///
-    /// The observer runs on the thread that finishes the chain, after the chain is back in its pool,
-    /// so it may check the next chain out at once. It must not block waiting on the pipeline.
-    pub fn observe(&mut self, observer: impl FnOnce(Outcome) + Send + 'static) {
-        self.observer = Some(Box::new(observer));
-    }
-
-    /// Installs the owner notification, run after the observer when this chain finishes, even if the
-    /// observer panics. It must not block.
-    pub fn on_completion(&mut self, completion: Completion) {
-        self.completion = Some(completion);
-    }
-
-    /// The index of the stage the chain runs next; the last stage is the consumer.
-    pub fn stage(&self) -> usize {
-        self.stage
-    }
-
-    /// The number of scheduled stages, the consumer included.
-    pub fn stage_count(&self) -> usize {
-        self.definition.stages.len()
-    }
 
     fn is_terminal(&self) -> bool {
         self.stage + 1 == self.definition.stages.len()
     }
 }
 
-impl<I: Send + 'static> PipelineFrame<I> {
-    /// Moves to the next stage and offers the chain to the sink. A rejected chain ends as cancelled
-    /// if it has been killed meanwhile, and as failed otherwise.
-    fn advance(mut frame: TypedFrame<Self>) {
-        let (header, body) = frame.parts_mut();
-        body.routing[body.stage] = header.routing_hash();
-        body.stage += 1;
-        header.set_routing_hash(body.routing[body.stage]);
+impl<I: Send + 'static> Stepper for PipelineStepper<I> {
+    type Terminal = Outcome;
 
-        let definition = Arc::clone(&body.definition);
-        let Err(rejected) = definition.sink.offer(frame.into_box()) else {
-            return;
-        };
-        let chain = rejected.downcast::<Self>().unwrap_or_else(|_| {
-            panic!("a FrameSink handed back a different frame than it was offered")
-        });
-        if !chain.is_alive() {
-            Self::finish(chain, Outcome::Cancelled);
-        } else {
-            if chain.observer.is_none() {
-                log::error!("Could not enqueue the next pipeline stage");
-            }
-            Self::finish(
-                chain,
-                Outcome::Failed("could not enqueue the next pipeline stage".into()),
-            );
-        }
-    }
-
-    /// Returns the chain to its pool, then reports `outcome` and notifies the owner. Nothing touches
-    /// the chain after it is back in the pool: its owner may reuse it at once.
-    fn finish(mut frame: TypedFrame<Self>, outcome: Outcome) {
-        let observer = frame.observer.take();
-        let notify = Notify(frame.completion.take());
-        frame.recycle();
-        if let Some(observer) = observer {
-            observer(outcome);
-        }
-        drop(notify);
-    }
-}
-
-/// Runs the completion when dropped, so it runs even while an observer panic unwinds.
-struct Notify(Option<Completion>);
-
-impl Drop for Notify {
-    fn drop(&mut self) {
-        if let Some(completion) = self.0.take() {
-            completion();
-        }
-    }
-}
-
-impl<I: Send + 'static> Frame for PipelineFrame<I> {
     /// Runs the current stage: transforms the value, filters it, and passes it to the next stage or,
     /// on the last stage, to the consumer.
-    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
+    fn execute_step(&mut self) -> Result<(), FrameError> {
         let stage = &self.definition.stages[self.stage];
         let Some(value) = self.data.take() else {
             return Err(FrameError::failed("pipeline stage ran without its input"));
@@ -314,48 +243,57 @@ impl<I: Send + 'static> Frame for PipelineFrame<I> {
         Ok(())
     }
 
-    /// Ends the chain if it was killed, cancelled, filtered or consumed; otherwise schedules the next
-    /// stage.
-    fn do_finally(frame: TypedFrame<Self>) {
-        if !frame.is_alive() || frame.cancelled {
-            Self::finish(frame, Outcome::Cancelled);
-        } else if frame.filtered {
-            Self::finish(frame, Outcome::Filtered);
-        } else if frame.is_terminal() {
-            Self::finish(frame, Outcome::Success);
+    /// Ends the chain if it was cancelled, filtered or consumed; otherwise moves to the next stage.
+    fn next_step(&mut self, header: &FrameHeader) -> NextStep<Self> {
+        if self.cancelled {
+            NextStep::Finish(Outcome::Cancelled)
+        } else if self.filtered {
+            NextStep::Finish(Outcome::Filtered)
+        } else if self.is_terminal() {
+            NextStep::Finish(Outcome::Success)
         } else {
-            Self::advance(frame);
+            self.routing[self.stage] = header.routing_hash();
+            self.stage += 1;
+            NextStep::Advance {
+                routing_hash: self.routing[self.stage],
+            }
         }
     }
 
-    fn do_finally_with_error(frame: TypedFrame<Self>, error: FrameError) {
-        Self::finish(
-            frame,
-            match error {
-                FrameError::Cancelled => Outcome::Cancelled,
-                FrameError::Failed(failure) => Outcome::Failed(failure),
-            },
-        );
+    fn sink(&self) -> Arc<dyn FrameSink> {
+        Arc::clone(&self.definition.sink)
     }
 
-    /// Rewinds the chain to its first stage, drops its payload and any pending observer, and returns
-    /// it to its pool.
-    fn recycle(mut frame: TypedFrame<Self>) {
-        let (header, body) = frame.parts_mut();
-        if body.stage != 0 {
-            body.stage = 0;
-            header.set_routing_hash(body.routing[0]);
+    /// A dead chain, or a rejected one killed meanwhile, ends as cancelled; a rejected live one as
+    /// failed.
+    fn abandoned(&mut self, alive: bool) -> Outcome {
+        if alive {
+            Outcome::Failed("could not enqueue the next pipeline stage".into())
+        } else {
+            Outcome::Cancelled
         }
-        body.data = None;
-        body.filtered = false;
-        body.cancelled = false;
-        body.observer = None;
-        body.completion = None;
-        Recycler::recycle_owned(frame, |chain| chain.recycler.as_ref());
+    }
+
+    fn failed(&mut self, error: FrameError) -> Outcome {
+        match error {
+            FrameError::Cancelled => Outcome::Cancelled,
+            FrameError::Failed(failure) => Outcome::Failed(failure),
+        }
+    }
+
+    /// Rewinds the chain to its first stage and drops its payload.
+    fn reset(&mut self, header: &mut FrameHeader) {
+        if self.stage != 0 {
+            self.stage = 0;
+            header.set_routing_hash(self.routing[0]);
+        }
+        self.data = None;
+        self.filtered = false;
+        self.cancelled = false;
     }
 }
 
-impl<I: Send + 'static> fmt::Debug for PipelineFrame<I> {
+impl<I: Send + 'static> fmt::Debug for PipelineStepper<I> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PipelineFrame")
             .field("stage", &self.stage)
@@ -528,7 +466,9 @@ impl<I: Send + 'static, O: Send + 'static> PipelineBuilder<I, O> {
             },
             move |input, chain: &mut TypedFrame<PipelineFrame<I>>| {
                 let id_hash = chain.header().id_hash();
-                chain.refill(id_hash, input, draw(&replace_seeds, span));
+                chain
+                    .stepper
+                    .refill(id_hash, input, draw(&replace_seeds, span));
             },
         );
         manager
