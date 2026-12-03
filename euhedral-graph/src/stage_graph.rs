@@ -3907,8 +3907,12 @@ impl Drop for GraphStep {
         let Some(run) = self.live.run().cloned() else {
             return;
         };
-        let pending =
-            catch_unwind(AssertUnwindSafe(|| !Wake::is_ready(&*self.host))).unwrap_or(false);
+        // A query that panics counts as ready; its payload is dropped under a guard, as the source's give-up does.
+        let pending = catch_unwind(AssertUnwindSafe(|| !Wake::is_ready(&*self.host)))
+            .unwrap_or_else(|panic| {
+                crate::completions::log_and_drop_panic("a host wait's ready check", panic);
+                false
+            });
         if pending {
             run.count_leak();
             mem::forget(self.host.take());
