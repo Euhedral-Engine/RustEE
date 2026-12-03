@@ -124,6 +124,14 @@
   ]
  },
  {
+  "name": "core: single-threaded (4)",
+  "crate": "euhedral-core",
+  "seeds": 1,
+  "commands": [
+   "cargo miri test -p euhedral-core --lib -- --exact ingest::pipeline_runner::tests::a_slot_is_reused_only_once_its_reader_let_go ingest::pipeline_runner::tests::a_failure_outcome_is_freed_whether_taken_or_left_for_the_next_chain"
+  ]
+ },
+ {
   "name": "core: threads, hot source, edge, vertex",
   "crate": "euhedral-core",
   "seeds": 16,

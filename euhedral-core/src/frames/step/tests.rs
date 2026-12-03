@@ -110,7 +110,7 @@ struct Fixture {
 impl Fixture {
     fn new(refuse: bool) -> Self {
         Self {
-            manager: Arc::new(Mutex::new(FrameManager::new())),
+            manager: Arc::new(Mutex::new(FrameManager::with_capacity(8).unwrap())),
             sink: TestSink::new(refuse),
             log: Arc::default(),
         }
@@ -183,6 +183,40 @@ fn finish_recycles_before_the_observer_and_the_observer_before_the_completion() 
         events(&fixture.log),
         ["next", "reset", "observer_after_recycle", "completion"]
     );
+}
+
+/// Notes which end of the handle contract the frame used.
+struct Recorder(Log);
+
+impl Terminate<&'static str> for Recorder {
+    fn finish(self: Arc<Self>, terminal: &'static str) {
+        assert_eq!(terminal, "finished");
+        note(&self.0, "told_finish");
+    }
+
+    fn abandon(self: Arc<Self>) {
+        note(&self.0, "told_abandon");
+    }
+}
+
+#[test]
+fn a_handle_is_told_once_of_a_finish_and_never_of_an_abandon() {
+    let fixture = Fixture::new(false);
+    let mut frame = fixture.frame(Plan::Finish, None);
+    frame.observe_with(Arc::new(Recorder(Arc::clone(&fixture.log))));
+    frame.do_finally();
+
+    assert_eq!(events(&fixture.log), ["next", "reset", "told_finish"]);
+}
+
+#[test]
+fn a_handle_is_told_once_that_a_frame_dropped_untold_abandoned_it() {
+    let fixture = Fixture::new(false);
+    let mut frame = fixture.frame(Plan::Finish, None);
+    frame.observe_with(Arc::new(Recorder(Arc::clone(&fixture.log))));
+    drop(frame);
+
+    assert_eq!(events(&fixture.log), ["told_abandon"]);
 }
 
 #[test]
