@@ -113,6 +113,9 @@ struct Definition {
 /// the chain's id hash and stays ordered with the other chains of its pipeline; a fan-out stage gets
 /// its own routing hash and may run in parallel with them.
 ///
+/// A chain keeps the value between stages in one slot per stage, made with the chain, so passing a
+/// value from stage to stage allocates nothing once the chain is pooled.
+///
 /// When the chain ends (consumed, filtered, cancelled or failed) it clears its payload and returns
 /// to its pool, then reports its [`Outcome`] to the observer and runs the completion, in that order.
 ///
