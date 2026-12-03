@@ -1,12 +1,11 @@
 # The pipeline on Gitea's runners: the twin of .github/workflows/ci.yml (scripts/ci/test_workflow_twins.py pins the two
 # together). The steps shared with it are identical; a step whose name ends in `(gitea)` exists only here, and one that
 # ends in `(github)` only there. What this file has and the GitHub one lacks: the `device` job (the machine's card), the
-# `check-repo` job (forge's conformance check, fetched from forge's main), the `windows-workspace` job (the Windows leg of
-# the workspace job, on forge's own Windows runner: the tests and the Windows-only steps. Its format, lint, lock-scanner
-# and release stress steps are Linux-only, which proves them; one VM runs its steps one after another inside 30 minutes), the `windows` job (the Bazel test on windows_x86_64 only: GitHub's
-# runner builds it, through euhedral/ci's shared Windows workflow, until it moves to the Windows runner too) and a run on
-# a push to main. What the GitHub one has and this lacks: the Windows matrix leg, the `bazel-windows` job (which that
-# workflow runs there), rust-cache, and the manual run's `only_os`.
+# `check-repo` job (forge's conformance check, fetched from forge's main), the `windows-workspace` and `windows-bazel` jobs (on forge's own Windows runner: the
+# workspace job's Windows leg, with the tests and the Windows-only steps, and the Bazel test on windows_x86_64; the format,
+# lint, lock-scanner and release stress steps are Linux-only, which proves them, and one VM runs its steps one after another
+# inside 30 minutes) and a run on a push to main. What the GitHub one has and this lacks: the Windows matrix leg, the
+# `bazel-windows` job (this file's `windows-bazel`), rust-cache, and the manual run's `only_os`.
 #
 # A push to main that is the merge commit of a merged pull request is not run again: `changes` checks first
 # (scripts/ci/merge_push.py: the forge names it, it adds nothing to its parents, the pull request head passed `ci-ok`),
@@ -674,26 +673,6 @@ jobs:
         if: always()
         run: bazel shutdown
 
-  # Windows is built and tested by GitHub's runner, through euhedral/ci's shared Windows workflow at its protected tag: it
-  # checks the commit out with the system git, fetches the proxy action at the same tag, pushes the pull request's commit to
-  # a temporary branch of the GitHub repository, runs ci.yml there with `only_os=windows-2025` (the Cargo Windows tests and
-  # `bazel test //... --config=ci` on windows_x86_64), waits for the result and removes the branch. No action of this
-  # repository, no `actions/checkout` and no tool from the image's PATH runs in it. Pull requests only. It is the only job
-  # that reads a secret, and it passes the GitHub App's three by name (test_workflow_twins.py checks it).
-  windows:
-    needs: changes
-    if: github.event_name == 'pull_request' && needs.changes.outputs.any == 'true'
-    uses: euhedral/ci/.gitea/workflows/bazel-windows.yml@refs/tags/v5
-    with:
-      repo: Euhedral-Engine/RustEE
-      workflow: ci.yml
-      # The branch carries the pull request's changes to workflow files, which a push is only allowed to make with this.
-      permissions: contents:write,actions:write,workflows:write
-    secrets:
-      GH_APP_ID: ${{ secrets.GH_APP_ID }}
-      GH_APP_INSTALLATION_ID: ${{ secrets.GH_APP_INSTALLATION_ID }}
-      GH_APP_PRIVATE_KEY_B64: ${{ secrets.GH_APP_PRIVATE_KEY_B64 }}
-
   # Windows, on forge's own runner: a fresh VM per job, 30 minutes at most, the public internet only through the egress
   # proxy, no secret. It runs what the GitHub workflow's Windows leg runs (a Linux-only step stays off), with cargo from
   # `mise exec` because each step of the job is a new shell.
@@ -787,7 +766,7 @@ jobs:
   # Always runs, and fails only if a job failed or was cancelled: a job skipped because no crate it covers was affected
   # counts as success. This is the one check to require on a branch.
   ci-ok:
-    needs: [changes, workflows, workspace, check-repo, bazel, device, miri-build, miri, windows, windows-workspace, windows-bazel]
+    needs: [changes, workflows, workspace, check-repo, bazel, device, miri-build, miri, windows-workspace, windows-bazel]
     if: always()
     runs-on: arbiter-docker
     env:

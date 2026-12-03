@@ -8,9 +8,8 @@ the actions differ (checkout, caches, artifacts). The `ci-ok` needs list may dif
 (which jobs a change runs, the leases, the device job, the one place a secret is read) is pinned for the Gitea file below.
 The Bazel jobs are pinned in `Bazel`: `bazel test //... --config=ci` and forge's C7 in both files, on the bazel label with no
 token on Gitea, forge's repo check fetched from forge's main, all of it in `ci-ok`, and every Bazel input running them.
-Gitea's `windows` job is the one job that calls a reusable workflow (`CALLS`): euhedral/ci's Windows workflow at the tag v5,
-which checks out with the system git and runs no `actions/checkout`; it gets the GitHub App's three secrets by name, and on
-GitHub its dispatch runs the workspace job's Windows leg and `bazel-windows`, the Bazel test on windows_x86_64.
+On GitHub its dispatch runs the workspace job's Windows leg and `bazel-windows`, the Bazel test on windows_x86_64; on Gitea
+the Windows runner's `windows-workspace` and `windows-bazel` jobs run them, and no job calls a workflow or reads a secret.
 """
 
 import copy
@@ -45,8 +44,6 @@ ABSOLUTE_SHELL = "/usr/bin/bash --noprofile --norc -eo pipefail {0}"
 SECRETS = re.compile(r"\bsecrets\b")  # `secrets.X`, `toJSON(secrets)` and `secrets[...]` alike
 CHANGES_OUTPUT = re.compile(r"needs\.changes\.outputs\.(\w+)")
 # The Gitea jobs that call a reusable workflow, and the workflow each calls: every other job has its own steps.
-CALLS = {"windows": "euhedral/ci/.gitea/workflows/bazel-windows.yml@refs/tags/v5"}
-APP_SECRETS = ["GH_APP_ID", "GH_APP_INSTALLATION_ID", "GH_APP_PRIVATE_KEY_B64"]
 BAZEL_WINDOWS = "bazel test //... --config=ci --platforms=@euhedral_build//platforms:windows_x86_64"
 SHORT_OUTPUT_BASE = 'echo "startup --output_base=C:/b" > user.bazelrc'
 
@@ -56,8 +53,8 @@ def steps(doc, job):
 
 
 def local_jobs(doc):
-    """The jobs with steps of their own: all of them but the calls of a reusable workflow `CALLS` pins."""
-    return {job: body for job, body in doc["jobs"].items() if job not in CALLS or doc is not GITEA}
+    """The jobs with steps of their own: all of them."""
+    return dict(doc["jobs"])
 
 
 def forge_only(step):
@@ -292,7 +289,7 @@ class Twins(unittest.TestCase):
             self.assertIn(job, GITHUB["jobs"])
 
     def test_the_jobs_that_exist_in_one_file_only(self):
-        self.assertEqual(set(GITEA["jobs"]) - set(GITHUB["jobs"]), {"workflows", "check-repo", "device", "windows", "windows-workspace", "windows-bazel"})
+        self.assertEqual(set(GITEA["jobs"]) - set(GITHUB["jobs"]), {"workflows", "check-repo", "device", "windows-workspace", "windows-bazel"})
         self.assertEqual(set(GITHUB["jobs"]) - set(GITEA["jobs"]), {"bazel-windows"})
 
     def test_a_forge_only_step_is_in_its_own_forge(self):
@@ -698,7 +695,6 @@ class Gitea(unittest.TestCase):
             "device": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "miri-build": {"needs", "if", "runs-on", "env", "steps"},
             "miri": {"name", "needs", "if", "strategy", "runs-on", "env", "steps"},
-            "windows": {"needs", "if", "uses", "with", "secrets"},
             "windows-workspace": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "windows-bazel": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "ci-ok": {"needs", "if", "runs-on", "env", "steps"},
@@ -712,7 +708,6 @@ class Gitea(unittest.TestCase):
             "device": "needs.changes.outputs.euhedral_memory == 'true' || needs.changes.outputs.euhedral_gpu == 'true'",
             "miri-build": "needs.changes.outputs.miri == 'true'",
             "miri": "needs.changes.outputs.miri == 'true'",
-            "windows": "github.event_name == 'pull_request' && needs.changes.outputs.any == 'true'",
             "windows-workspace": "needs.changes.outputs.any == 'true'",
             "windows-bazel": "needs.changes.outputs.any == 'true'",
             "ci-ok": "always()",
@@ -841,36 +836,14 @@ class Gitea(unittest.TestCase):
         for job, body in local_jobs(GITEA).items():
             self.assertNotIn("timeout-minutes", body, job)
 
-    def test_only_the_windows_job_calls_a_workflow_and_it_is_the_shared_one_at_v5(self):
-        # The tag by its full ref: a branch named v5 would win a plain name.
-        self.assertEqual({j: b["uses"] for j, b in GITEA["jobs"].items() if "uses" in b}, CALLS)
+    def test_no_job_calls_a_workflow(self):
+        self.assertEqual([j for j, b in GITEA["jobs"].items() if "uses" in b], [])
         for job, body in local_jobs(GITEA).items():
             self.assertIn("steps", body, job)
             self.assertIn("runs-on", body, job)
 
-    def test_the_windows_job_runs_no_checkout_and_reads_no_forge_variable(self):
-        # The called workflow checks out with the system git and takes the forge's address from the run: nothing of the
-        # job runs `actions/checkout` (it starts `node` from the image's PATH) or reads FORGE_URL.
-        windows = GITEA["jobs"]["windows"]
-        self.assertNotIn("steps", windows)
-        text = json.dumps(windows)
-        for banned in ("actions/checkout", "vars.FORGE_URL", "FORGE_URL", "refs/tags/v4", "github-actions-proxy"):
-            self.assertNotIn(banned, text)
-
-    def test_the_windows_job_dispatches_ci_yml_for_pull_requests(self):
-        windows = GITEA["jobs"]["windows"]
-        self.assertEqual(windows["needs"], "changes")
-        self.assertEqual(
-            windows["if"], "github.event_name == 'pull_request' && needs.changes.outputs.any == 'true'"
-        )
-        # The called workflow sets `only_os=windows-2025` and `base_ref`; the branch it pushes carries the pull request's
-        # workflow files, which a push may change only with `workflows:write`.
-        self.assertEqual(windows["with"], {
-            "repo": "Euhedral-Engine/RustEE",
-            "workflow": "ci.yml",
-            "permissions": "contents:write,actions:write,workflows:write",
-        })
-        self.assertIn("windows", GITEA["jobs"]["ci-ok"]["needs"])
+    def test_the_windows_jobs_are_needed_by_ci_ok(self):
+        self.assertTrue({"windows-workspace", "windows-bazel"} <= set(GITEA["jobs"]["ci-ok"]["needs"]))
 
     def test_the_windows_workspace_job_runs_the_tests_and_the_windows_only_steps(self):
         # Each step of the job is a new shell with no cargo on PATH, so every cargo line goes through `mise exec`. The
@@ -959,19 +932,11 @@ class Gitea(unittest.TestCase):
         self.assertEqual(out.strip(), "")
         # affected.py reads the diff of tracked files only, so an untracked clone is never a changed file.
 
-    def test_the_apps_key_is_read_only_by_the_windows_job(self):
-        # Replaces the plan job's check that no GitHub App variable is in a job that runs a pull request's own code.
+    def test_no_job_reads_a_secret(self):
         for doc, name in ((GITEA, "gitea"), (GITHUB, "github")):
-            top = {k: v for k, v in doc.items() if k != "jobs"}
-            self.assertIsNone(SECRETS.search(json.dumps(top)), name)
+            self.assertIsNone(SECRETS.search(json.dumps({k: v for k, v in doc.items() if k != "jobs"})), name)
             for job, body in doc["jobs"].items():
-                if name == "gitea" and job == "windows":
-                    # By name, each its own: `secrets: inherit` would give the called workflow every secret.
-                    self.assertEqual(body["secrets"], {k: f"${{{{ secrets.{k} }}}}" for k in APP_SECRETS})
-                    rest = {k: v for k, v in body.items() if k != "secrets"}
-                    self.assertIsNone(SECRETS.search(json.dumps(rest)))
-                else:
-                    self.assertIsNone(SECRETS.search(json.dumps(body)), f"{name}: {job}")
+                self.assertIsNone(SECRETS.search(json.dumps(body)), f"{name}: {job}")
 
     def test_every_action_is_one_the_forge_can_run(self):
         allowed = {
