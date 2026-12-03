@@ -714,14 +714,6 @@ jobs:
           mise exec -- rustc --version
           mise exec -- cargo --version
 
-      - name: Probe the linker (gitea)
-        run: |
-          type -a link || true
-          cmd //c "where link.exe" || true
-          ls "/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" || true
-          "/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -all -products '*' -property installationPath || true
-          echo "VCINSTALLDIR=$VCINSTALLDIR VSCMD=$VSCMD_ARG_app_plat"
-
       - name: Format
         run: mise exec -- cargo fmt --all --check
 
