@@ -798,7 +798,7 @@ pub(crate) fn log_and_drop_panic(label: &str, panic: Box<dyn Any + Send>) {
 /// plainly when there is no queue or no `reason` (the frame's owner asked for the end). No lifecycle method
 /// of the frame runs. Runs inside `catch_unwind` (also guarding the panic payload's drop), so a panicking `Drop` never
 /// skips remaining frames and never aborts an active unwind.
-fn give_up(
+pub(crate) fn give_up(
     frame: FrameBox,
     dead_letters: Option<&DeadLetterHandle>,
     reason: Option<DeadLetterReason>,

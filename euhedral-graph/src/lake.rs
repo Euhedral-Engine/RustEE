@@ -60,15 +60,27 @@ use euhedral_core::control_plane::{ControlPlaneLattice, LatticeError};
 use euhedral_core::flow_control::Cell;
 use euhedral_core::flow_control::UpstreamRegistry;
 use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
-use euhedral_core::generics::{DownstreamSlot, FrameSink, KeySlot, LatticeReceiver, LatticeSource};
-use euhedral_core::ingest::{IngestSink, QueueIngestSink};
+use euhedral_core::generics::{
+    DownstreamSlot, FrameSink, KeySlot, LatticeReceiver, LatticeSource, SourceCell,
+};
+use euhedral_core::impls::{DEFAULT_CAPACITY, FrameFactory, FrameManager, Recycler};
+use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason, IngestSink, QueueIngestSink};
 use euhedral_core::utils::math::unsigned_multiply_high;
+use euhedral_data_structures::pool::PoolCapacityError;
+use euhedral_data_structures::queues::{
+    Consumer, MpscQueue, Multi, PointerMpscQueue, PointerSlot, Producer, Single,
+};
 use euhedral_data_structures::sync::{HotScope, LifecycleMutex};
 use euhedral_hashing::hasher_api::mix_with_zero_check;
+
+use crate::completions::give_up;
 
 /// Set in the admission word once admission closes; the rest counts the units admitted and not
 /// yet terminated.
 const CLOSED: u64 = 1 << 63;
+
+/// Chunk size of a work shard's queues; small under Miri, which pays per allocated byte.
+const WORK_CHUNK: usize = if cfg!(miri) { 64 } else { 1024 };
 
 /// Why a lake takes no new unit.
 #[derive(Debug)]
@@ -806,62 +818,198 @@ impl<S: LakeShard> LatticeSource for IdleWatch<S> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Frames that run work items: a [`Lake`] of [`WorkShard`]s.
+pub type WorkLake<W, F> = Lake<Arc<WorkShard<W, F>>>;
 
-    #[test]
-    fn two_idle_watches_spread_detach_frame_routing_hashes() {
-        const PUSHES: usize = 8;
-        let watch_a = IdleWatch::<QueueIngestSink>::new(
-            Weak::new(),
-            Arc::new(Admission::new()),
-            Duration::ZERO,
-            1,
-        );
-        let watch_b = IdleWatch::<QueueIngestSink>::new(
-            Weak::new(),
-            Arc::new(Admission::new()),
-            Duration::ZERO,
-            2,
-        );
-        let mut key_a = DetachFrame::new(Arc::downgrade(&watch_a));
-        let mut key_b = DetachFrame::new(Arc::downgrade(&watch_b));
+impl<W: Send + 'static, F: Frame> Lake<Arc<WorkShard<W, F>>> {
+    /// A lake of `shards` work shards, each making its frames with a factory from `make_factory`.
+    pub fn with_factory(
+        lattice: Arc<ControlPlaneLattice>,
+        shards: NonZeroUsize,
+        idle_release: Duration,
+        make_factory: impl Fn(Recycler<F>) -> FrameFactory<W, F> + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Self::with_shards(lattice, shards, idle_release, move |_| {
+            let shard = WorkShard::with_capacity(DEFAULT_CAPACITY, &make_factory);
+            Arc::new(shard.expect("DEFAULT_CAPACITY is within the frame pool capacity range"))
+        })
+    }
 
-        assert_ne!(
-            key_a.header().id_hash(),
-            key_b.header().id_hash(),
-            "distinct IdleWatch sources must not share a key-frame id hash"
-        );
-        let (mut seq_a, mut seq_b) = (Vec::with_capacity(PUSHES), Vec::with_capacity(PUSHES));
-        for _ in 0..PUSHES {
-            DetachFrame::arm(&mut key_a);
-            DetachFrame::arm(&mut key_b);
-            seq_a.push(key_a.header().routing_hash());
-            seq_b.push(key_b.header().routing_hash());
-        }
-        assert!(
-            !key_a.header().is_ordered(),
-            "detach frame must be unordered"
-        );
-        assert!(
-            !key_b.header().is_ordered(),
-            "detach frame must be unordered"
-        );
-        for k in 0..PUSHES {
-            assert_ne!(
-                seq_a[k], seq_b[k],
-                "two IdleWatch sources collided on push {k}"
-            );
-        }
-        for k in 1..PUSHES {
-            assert_ne!(seq_a[k - 1], seq_a[k], "watch A must advance routing hash");
-            assert_ne!(seq_b[k - 1], seq_b[k], "watch B must advance routing hash");
-        }
-        let first_xor = seq_a[0] ^ seq_b[0];
-        assert!(
-            (1..PUSHES).any(|k| (seq_a[k] ^ seq_b[k]) != first_xor),
-            "routing hashes across watches must not differ only by a constant XOR"
-        );
+    /// Queues `work` on the shard `routing_hash` picks; hands it back when the lake takes no work.
+    pub fn offer_work(&self, routing_hash: u64, work: W) -> Result<(), W> {
+        self.publish(routing_hash, work, |shard, work| shard.offer_work(work))
     }
 }
+
+/// A lattice source that delivers the frames offered to it, then makes frames of its queued work
+/// items for the demand left. Thread safe: any thread may offer.
+pub struct WorkShard<W: Send + 'static, F: Frame> {
+    downstream: DownstreamSlot,
+    ready: Producer<FrameBox, Multi, PointerSlot<FrameBox>>,
+    pub(crate) incoming: Producer<W, Multi>,
+    dead_letters: Option<DeadLetterHandle>,
+    intake: SourceCell<Intake<W, F>>,
+}
+
+/// What only the worker inside the shard touches.
+struct Intake<W, F> {
+    ready: Consumer<FrameBox, Single, PointerSlot<FrameBox>>,
+    incoming: Consumer<W, Single>,
+    frames: FrameManager<W, F>,
+}
+
+impl<W: Send + 'static, F: Frame> WorkShard<W, F> {
+    /// A shard whose frame pool holds `capacity` frames, made by the factory `make_factory` returns.
+    pub fn with_capacity(
+        capacity: usize,
+        make_factory: impl FnOnce(Recycler<F>) -> FrameFactory<W, F>,
+    ) -> Result<Self, PoolCapacityError> {
+        let mut frames = FrameManager::with_capacity(capacity)?;
+        let factory = make_factory(frames.recycler());
+        frames
+            .set_factory(factory)
+            .expect("a new manager has no factory");
+        let ready = PointerMpscQueue::new(WORK_CHUNK);
+        let incoming = MpscQueue::new(WORK_CHUNK);
+        Ok(Self {
+            downstream: DownstreamSlot::new(),
+            ready: ready.producer(),
+            incoming: incoming.producer(),
+            dead_letters: None,
+            intake: SourceCell::new(Intake {
+                ready: ready.consumer(),
+                incoming: incoming.consumer(),
+                frames,
+            }),
+        })
+    }
+
+    /// Sends the alive frames the shard gives up to `dead_letters` instead of dropping them.
+    pub fn with_dead_letters(mut self, dead_letters: DeadLetterHandle) -> Self {
+        self.dead_letters = Some(dead_letters);
+        self
+    }
+
+    /// Queues `work`; hands it back once the shard completed.
+    pub fn offer_work(&self, work: W) -> Result<(), W> {
+        let _hot = HotScope::enter();
+        if self.downstream.is_complete() {
+            return Err(work);
+        }
+        self.incoming.offer(work)
+    }
+
+    fn give_up_ready(
+        ready: &mut Consumer<FrameBox, Single, PointerSlot<FrameBox>>,
+        dead_letters: Option<&DeadLetterHandle>,
+    ) {
+        ready.drain_all(|frame| {
+            if frame.is_alive() {
+                give_up(frame, dead_letters, Some(DeadLetterReason::SourceDropped));
+            }
+        });
+    }
+}
+
+impl<W: Send + 'static, F: Frame> fmt::Debug for WorkShard<W, F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkShard").finish_non_exhaustive()
+    }
+}
+
+impl<W: Send + 'static, F: Frame> Drop for WorkShard<W, F> {
+    fn drop(&mut self) {
+        Self::give_up_ready(&mut self.intake.get_mut().ready, self.dead_letters.as_ref());
+    }
+}
+
+impl<W: Send + 'static, F: Frame> FrameSink for WorkShard<W, F> {
+    fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
+        let _hot = HotScope::enter();
+        if self.downstream.is_complete() {
+            return Err(frame);
+        }
+        self.ready.offer(frame)
+    }
+}
+
+impl<W: Send + 'static, F: Frame> LakeShard for Arc<WorkShard<W, F>> {
+    fn delegate(&self) -> Arc<dyn LatticeSource> {
+        self.clone()
+    }
+
+    fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
+        FrameSink::offer(&**self, frame)
+    }
+
+    fn complete_gracefully(&self) {
+        self.downstream.complete();
+    }
+
+    fn abort(&self) {
+        self.downstream.complete();
+        if let Some(mut intake) = self.intake.try_enter() {
+            WorkShard::<W, F>::give_up_ready(&mut intake.ready, self.dead_letters.as_ref());
+        }
+    }
+
+    fn is_complete(&self) -> bool {
+        self.downstream.is_complete()
+    }
+}
+
+impl<W: Send + 'static, F: Frame> LatticeSource for WorkShard<W, F> {
+    fn add_downstream(self: Arc<Self>, downstream: Arc<dyn LatticeReceiver>) {
+        self.downstream.attach(self.clone(), downstream);
+    }
+
+    /// Hands out ready frames only.
+    fn pull(
+        &self,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
+        demand: u64,
+    ) -> u64 {
+        if self.downstream.is_complete() {
+            return 0;
+        }
+        let Some(mut intake) = self.intake.try_enter() else {
+            return 0;
+        };
+        intake.ready.drain_while(consumer, stop, demand)
+    }
+
+    /// Pushes ready frames first, then makes frames of queued items for the demand left.
+    fn request(&self, demand: u64) {
+        let Some(receiver) = self.downstream.receiver() else {
+            return;
+        };
+        let Some(mut intake) = self.intake.try_enter() else {
+            return;
+        };
+        let Intake {
+            ready,
+            incoming,
+            frames,
+        } = &mut *intake;
+        let pushed = ready.drain(|frame| receiver.push(frame), demand);
+        for _ in pushed..demand {
+            let Some(item) = incoming.poll() else {
+                break;
+            };
+            receiver.push(frames.get_or_create(item).into_box());
+        }
+    }
+
+    fn complete(&self) {
+        self.downstream.complete();
+    }
+
+    fn is_complete(&self) -> bool {
+        self.downstream.is_complete()
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/lake.rs"]
+mod tests;
