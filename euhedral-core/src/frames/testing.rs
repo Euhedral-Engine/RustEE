@@ -1,34 +1,17 @@
 //! Frames and an executor shared by the frame tests.
 
-use super::{Frame, FrameBox, FrameError, FrameHeader, StepFrame, Stepper, Terminate, TypedFrame};
+use super::{Frame, FrameBox, FrameError, FrameHeader, PipelineFrame, TypedFrame};
 use crate::generics::AbstractExecutor;
 use crate::impls::DefaultExecutor;
-use std::sync::{Arc, Mutex, PoisonError};
+use crate::ingest::OutcomeSlot;
+use euhedral_data_structures::pool::SinglePool;
+use std::sync::{Arc, Mutex};
 
-/// Installs a closure as the observer, through a handle that runs it on the terminal value.
-pub(crate) trait ObserveExt<T> {
-    fn observe(&mut self, observer: impl FnOnce(T) + Send + 'static);
-}
-
-impl<S: Stepper> ObserveExt<S::Terminal> for TypedFrame<StepFrame<S>> {
-    fn observe(&mut self, observer: impl FnOnce(S::Terminal) + Send + 'static) {
-        self.observe_with(Arc::new(Observe(Mutex::new(Some(Box::new(observer))))));
-    }
-}
-
-type Once<T> = Box<dyn FnOnce(T) + Send>;
-
-struct Observe<T>(Mutex<Option<Once<T>>>);
-
-impl<T: Send + 'static> Terminate<T> for Observe<T> {
-    fn finish(self: Arc<Self>, terminal: T) {
-        let observer = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
-        if let Some(observer) = observer {
-            observer(terminal);
-        }
-    }
-
-    fn abandon(self: Arc<Self>) {}
+/// A slot `chain` publishes its outcome to.
+pub(crate) fn outcome_of<I: Send + 'static>(chain: &mut PipelineFrame<I>) -> Arc<OutcomeSlot> {
+    let outcome = OutcomeSlot::reusable(&mut SinglePool::new());
+    chain.report_to(Some(Arc::clone(&outcome)), Arc::new(|| {}));
+    outcome
 }
 
 /// Drives `frame` through its lifecycle on a [`DefaultExecutor`].

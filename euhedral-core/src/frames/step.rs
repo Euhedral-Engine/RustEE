@@ -6,29 +6,6 @@ use euhedral_hardware_utils::topology::CpuInfo;
 use std::fmt;
 use std::sync::Arc;
 
-/// The owner notification a [`StepFrame`] runs when it finishes.
-pub type Completion = Arc<dyn Fn() + Send + Sync>;
-
-/// The observer of a [`StepFrame`].
-pub(crate) trait Terminate<T>: Send + Sync {
-    /// The frame ended with `terminal`. Runs after the frame is back in its pool.
-    fn finish(self: Arc<Self>, terminal: T);
-
-    /// The frame was dropped, or recycled, before it ended.
-    fn abandon(self: Arc<Self>);
-}
-
-/// A [`Terminate`] handle that is told it was abandoned if it is dropped untold.
-struct Handle<T>(Option<Arc<dyn Terminate<T>>>);
-
-impl<T> Drop for Handle<T> {
-    fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
-            handle.abandon();
-        }
-    }
-}
-
 /// What a stepped frame does after its current step.
 pub enum NextStep<S: Stepper> {
     /// Re-offer the frame to the stepper's sink with `routing_hash` in its header.
@@ -38,14 +15,20 @@ pub enum NextStep<S: Stepper> {
         routing_hash: u64,
         placement: Option<(RoutingPolicy, Option<CpuInfo>)>,
     },
+    /// Hand the frame to [`Stepper::park`] with this parker, to wait for what the next step needs.
+    Park(S::Parker),
     /// End the frame with this terminal value.
     Finish(S::Terminal),
 }
 
 /// The step body and the state machine of a [`StepFrame`].
 pub trait Stepper: Sized + Send + 'static {
-    /// What the frame's observer receives when the frame ends.
+    /// The value a frame ends with.
     type Terminal: Send + 'static;
+    /// What [`NextStep::Park`] hands to [`park`](Self::park).
+    type Parker;
+    /// What [`after_recycle`](Self::after_recycle) runs on.
+    type AfterRecycle;
 
     /// Runs the current step.
     fn execute_step(&mut self) -> Result<(), FrameError>;
@@ -57,11 +40,20 @@ pub trait Stepper: Sized + Send + 'static {
     /// The sink [`NextStep::Advance`] offers the frame to.
     fn sink(&self) -> Arc<dyn FrameSink>;
 
+    /// Hands `frame` to whatever dispatches it again once `parker`'s wait is over.
+    fn park(frame: TypedFrame<StepFrame<Self>>, parker: Self::Parker);
+
     /// The terminal value of a frame that cannot go on: dead, or refused by its sink.
     fn abandoned(&mut self, alive: bool) -> Self::Terminal;
 
     /// The terminal value of a frame whose step failed with `error`.
     fn failed(&mut self, error: FrameError) -> Self::Terminal;
+
+    /// Takes what reports `terminal`, before the frame returns to its pool.
+    fn take_terminal(&mut self, terminal: Self::Terminal) -> Self::AfterRecycle;
+
+    /// Reports the end, after the frame is back in its pool.
+    fn after_recycle(after: Self::AfterRecycle);
 
     /// Puts the stepper and `header` back to their first-step state, before the frame returns to its
     /// pool.
@@ -69,13 +61,11 @@ pub trait Stepper: Sized + Send + 'static {
 }
 
 /// A frame that runs one step of a [`Stepper`] per dispatch, then offers itself to the stepper's sink
-/// for the next, or finishes. On finish it returns to its pool, then tells the observer, then runs the
-/// completion. A dead frame, or one its sink refuses, finishes with the stepper's
-/// [`abandoned`](Stepper::abandoned) terminal. A dropped frame runs neither.
+/// for the next, parks, or finishes. On finish it returns to its pool, then runs
+/// [`after_recycle`](Stepper::after_recycle). A dead frame, or one its sink refuses, finishes with the
+/// stepper's [`abandoned`](Stepper::abandoned) terminal.
 pub struct StepFrame<S: Stepper> {
     pub(super) stepper: S,
-    observer: Option<Handle<S::Terminal>>,
-    completion: Option<Completion>,
     pub(super) recycler: Option<Recycler<StepFrame<S>>>,
 }
 
@@ -86,8 +76,6 @@ impl<S: Stepper> StepFrame<S> {
             header,
             Self {
                 stepper,
-                observer: None,
-                completion: None,
                 recycler: Some(recycler),
             },
         )
@@ -102,17 +90,6 @@ impl<S: Stepper> StepFrame<S> {
     /// lifecycle call: only a worker dispatching the frame does.
     pub fn stepper_mut(&mut self) -> &mut S {
         &mut self.stepper
-    }
-
-    /// Installs `handle` as the observer: it receives the terminal value, and is told it was
-    /// abandoned if the frame is dropped or recycled before it ends.
-    pub(crate) fn observe_with(&mut self, handle: Arc<impl Terminate<S::Terminal> + 'static>) {
-        self.observer = Some(Handle(Some(handle)));
-    }
-
-    /// Installs the completion, run after the observer even if the observer panics. It must not block.
-    pub fn on_completion(&mut self, completion: Completion) {
-        self.completion = Some(completion);
     }
 
     fn advance(
@@ -138,28 +115,11 @@ impl<S: Stepper> StepFrame<S> {
         Self::finish(frame, terminal);
     }
 
-    /// Returns the frame to its pool, then gives `terminal` to the observer and runs the completion.
+    /// Returns the frame to its pool, then reports `terminal`.
     fn finish(mut frame: TypedFrame<Self>, terminal: S::Terminal) {
-        let observer = frame.observer.take();
-        let notify = Notify(frame.completion.take());
+        let after = frame.stepper.take_terminal(terminal);
         Self::recycle(frame);
-        if let Some(mut observer) = observer
-            && let Some(handle) = observer.0.take()
-        {
-            handle.finish(terminal);
-        }
-        drop(notify);
-    }
-}
-
-/// Runs the completion when dropped, so it runs even while an observer panic unwinds.
-struct Notify(Option<Completion>);
-
-impl Drop for Notify {
-    fn drop(&mut self) {
-        if let Some(completion) = self.0.take() {
-            completion();
-        }
+        S::after_recycle(after);
     }
 }
 
@@ -179,6 +139,7 @@ impl<S: Stepper> Frame for StepFrame<S> {
                 routing_hash,
                 placement,
             } => Self::advance(frame, routing_hash, placement),
+            NextStep::Park(parker) => S::park(frame, parker),
             NextStep::Finish(terminal) => Self::finish(frame, terminal),
         }
     }
@@ -191,8 +152,6 @@ impl<S: Stepper> Frame for StepFrame<S> {
     fn recycle(mut frame: TypedFrame<Self>) {
         let (header, body) = frame.parts_mut();
         body.stepper.reset(header);
-        body.observer = None;
-        body.completion = None;
         Recycler::recycle_owned(frame, |step| step.recycler.as_ref());
     }
 }

@@ -3,8 +3,10 @@ use super::{
 };
 use crate::generics::FrameSink;
 use crate::impls::{FrameFactory, FrameManager, Recycler};
+use crate::ingest::OutcomeSlot;
 use crate::internal::random;
 use std::any::Any;
+use std::convert::Infallible;
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -112,7 +114,7 @@ struct Definition {
 /// parallel with them.
 ///
 /// When the chain ends (consumed, filtered, cancelled or failed) it clears its payload and returns
-/// to its pool, then reports its [`Outcome`] to the observer and runs the completion, in that order.
+/// to its pool, then reports its [`Outcome`].
 ///
 /// ```
 /// use euhedral_core::frames::{FrameBox, FrameError, PipelineFrame};
@@ -166,6 +168,9 @@ pub struct PipelineStepper<I: Send + 'static> {
     cursor: usize,
     filtered: bool,
     cancelled: bool,
+    /// Where this run's outcome goes, and what runs after it is there.
+    outcome: Option<Arc<OutcomeSlot>>,
+    completion: Option<Arc<dyn Fn() + Send + Sync>>,
     input: PhantomData<fn(I)>,
 }
 
@@ -201,6 +206,8 @@ impl<I: Send + 'static> PipelineFrame<I> {
             cursor: 0,
             filtered: false,
             cancelled: false,
+            outcome: None,
+            completion: None,
             input: PhantomData,
         };
         stepper.fill(input);
@@ -215,6 +222,17 @@ impl<I: Send + 'static> PipelineFrame<I> {
     /// The number of scheduled stages, the consumer included.
     pub fn stage_count(&self) -> usize {
         self.stepper.definition.stages.len()
+    }
+
+    /// Publishes this run's outcome to `outcome`, if any, and then runs `completion`. A run dropped
+    /// or recycled before it ends publishes [`Outcome::Cancelled`] and does not run `completion`.
+    pub(crate) fn report_to(
+        &mut self,
+        outcome: Option<Arc<OutcomeSlot>>,
+        completion: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        self.stepper.outcome = outcome;
+        self.stepper.completion = Some(completion);
     }
 }
 
@@ -241,10 +259,24 @@ impl<I: Send + 'static> PipelineStepper<I> {
     fn is_terminal(&self) -> bool {
         self.stage + 1 == self.definition.stages.len()
     }
+
+    /// Ends a run that will not report its outcome as cancelled.
+    fn abandon(&mut self) {
+        if let Some(outcome) = self.outcome.take() {
+            outcome.finish(Outcome::Cancelled);
+        }
+        self.completion = None;
+    }
 }
 
 impl<I: Send + 'static> Stepper for PipelineStepper<I> {
     type Terminal = Outcome;
+    type Parker = Infallible;
+    type AfterRecycle = (
+        Outcome,
+        Option<Arc<OutcomeSlot>>,
+        Option<Arc<dyn Fn() + Send + Sync>>,
+    );
 
     /// Runs the current stage: transforms the value, filters it, and passes it to the next stage or,
     /// on the last stage, to the consumer.
@@ -295,6 +327,10 @@ impl<I: Send + 'static> Stepper for PipelineStepper<I> {
         Arc::clone(&self.definition.sink)
     }
 
+    fn park(_frame: TypedFrame<PipelineFrame<I>>, parker: Infallible) {
+        match parker {}
+    }
+
     /// A dead chain, or a rejected one killed meanwhile, ends as cancelled; a rejected live one as
     /// failed.
     fn abandoned(&mut self, alive: bool) -> Outcome {
@@ -312,8 +348,22 @@ impl<I: Send + 'static> Stepper for PipelineStepper<I> {
         }
     }
 
+    fn take_terminal(&mut self, outcome: Outcome) -> Self::AfterRecycle {
+        (outcome, self.outcome.take(), self.completion.take())
+    }
+
+    fn after_recycle((outcome, slot, completion): Self::AfterRecycle) {
+        if let Some(slot) = slot {
+            slot.finish(outcome);
+        }
+        if let Some(completion) = completion {
+            completion();
+        }
+    }
+
     /// Rewinds the chain to its first stage and drops its payload.
     fn reset(&mut self, header: &mut FrameHeader) {
+        self.abandon();
         if self.stage != 0 {
             self.stage = 0;
             header.set_routing_hash(self.first_hash);
@@ -324,6 +374,12 @@ impl<I: Send + 'static> Stepper for PipelineStepper<I> {
         }
         self.filtered = false;
         self.cancelled = false;
+    }
+}
+
+impl<I: Send + 'static> Drop for PipelineStepper<I> {
+    fn drop(&mut self) {
+        self.abandon();
     }
 }
 

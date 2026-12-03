@@ -1,9 +1,6 @@
 use super::IngestSink;
 use super::queue::{DEFAULT_CHUNK, Ending, Owner, QueueSource};
-use crate::frames::{
-    Completion, FrameBox, FrameError, Outcome, PipelineBuilder, PipelineFrame, Terminate,
-    TypedFrame,
-};
+use crate::frames::{FrameBox, FrameError, Outcome, PipelineBuilder, PipelineFrame, TypedFrame};
 use crate::generics::{FrameSink, LatticeSource};
 use crate::impls::FrameManager;
 use euhedral_data_structures::pool::{PoolRecycler, SinglePool};
@@ -39,10 +36,6 @@ impl<I> Error for AdmissionClosed<I> {}
 
 /// How a submitted chain ended: an [`Outcome`] published once by the chain's last frame. Nothing
 /// waits: [`take`](Self::take) is `None` until the chain has ended. A reader can only check and take.
-///
-/// ```compile_fail
-/// use euhedral_core::frames::Terminate;
-/// ```
 ///
 /// A chain that is dropped without ending (a lattice closed under it) publishes [`Outcome::Cancelled`], so a reader never has to
 /// infer that nothing is coming.
@@ -122,15 +115,11 @@ impl OutcomeSlot {
     }
 }
 
-impl Terminate<Outcome> for OutcomeSlot {
-    fn finish(self: Arc<Self>, outcome: Outcome) {
+impl OutcomeSlot {
+    /// Publishes `outcome` and returns the slot to the runner's pool.
+    pub(crate) fn finish(self: Arc<Self>, outcome: Outcome) {
         self.publish(outcome);
         self.home.clone().recycle(self);
-    }
-
-    /// Publishes [`Outcome::Cancelled`]: a chain dropped without ending never leaves its reader waiting.
-    fn abandon(self: Arc<Self>) {
-        self.finish(Outcome::Cancelled);
     }
 }
 
@@ -148,19 +137,21 @@ impl fmt::Debug for OutcomeSlot {
     }
 }
 
-/// A slot from `slots` that no reader holds, emptied, or a new one that rejoins `slots` when its chain ends. A slot a reader
-/// still holds is dropped from the pool.
-fn reusable_slot(slots: &mut SinglePool<Arc<OutcomeSlot>>) -> Arc<OutcomeSlot> {
-    while let Some(mut slot) = slots.take() {
-        if let Some(unshared) = Arc::get_mut(&mut slot) {
-            unshared.clear();
-            return slot;
+impl OutcomeSlot {
+    /// A slot from `slots` that no reader holds, emptied, or a new one that rejoins `slots` when its chain ends. A slot a
+    /// reader still holds is dropped from the pool.
+    pub(crate) fn reusable(slots: &mut SinglePool<Arc<OutcomeSlot>>) -> Arc<OutcomeSlot> {
+        while let Some(mut slot) = slots.take() {
+            if let Some(unshared) = Arc::get_mut(&mut slot) {
+                unshared.clear();
+                return slot;
+            }
         }
+        Arc::new(OutcomeSlot {
+            outcome: AtomicPtr::new(ptr::null_mut()),
+            home: slots.recycler(),
+        })
     }
-    Arc::new(OutcomeSlot {
-        outcome: AtomicPtr::new(ptr::null_mut()),
-        home: slots.recycler(),
-    })
 }
 
 /// What a runner shares with its chains and with whoever closes it.
@@ -246,7 +237,7 @@ pub struct PipelineRunner<I: Send + 'static> {
     /// The slots of ended chains, for the next submissions.
     slots: SinglePool<Arc<OutcomeSlot>>,
     shared: Arc<Shared>,
-    completion: Completion,
+    completion: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl<I: Send + 'static> PipelineRunner<I> {
@@ -283,7 +274,7 @@ impl<I: Send + 'static> PipelineRunner<I> {
             builder.compose_fanned_in(sink, consumer, kill_switch)
         };
         let finished = Arc::downgrade(&shared);
-        let completion: Completion = Arc::new(move || {
+        let completion: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             if let Some(shared) = Weak::upgrade(&finished) {
                 shared.chain_finished();
             }
@@ -372,7 +363,7 @@ impl<I: Send + 'static> PipelineRunner<I> {
     /// An empty slot: one an ended chain returned and no reader holds any more, or a new one.
     #[inline]
     fn slot(&mut self) -> Arc<OutcomeSlot> {
-        reusable_slot(&mut self.slots)
+        OutcomeSlot::reusable(&mut self.slots)
     }
 
     #[inline]
@@ -384,7 +375,7 @@ impl<I: Send + 'static> PipelineRunner<I> {
         );
     }
 
-    /// A chain for `data`, counted in, with its completion and `outcome` as its observer installed.
+    /// A chain for `data`, counted in, reporting to `outcome` and the runner's completion.
     #[inline]
     fn checkout(
         &mut self,
@@ -395,10 +386,7 @@ impl<I: Send + 'static> PipelineRunner<I> {
             return Err(AdmissionClosed(data));
         }
         let mut root = self.manager.get_or_create(data);
-        root.on_completion(self.completion.clone());
-        if let Some(outcome) = outcome {
-            root.observe_with(outcome);
-        }
+        root.report_to(outcome, self.completion.clone());
         Ok(root)
     }
 

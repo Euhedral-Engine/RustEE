@@ -166,9 +166,9 @@ fn end_chain(slot: &Arc<OutcomeSlot>, outcome: Outcome) {
 fn a_slot_is_reused_only_once_its_reader_let_go() {
     let mut slots = SinglePool::with_capacity(8).unwrap();
 
-    let held = reusable_slot(&mut slots);
+    let held = OutcomeSlot::reusable(&mut slots);
     end_chain(&held, Outcome::Success);
-    let other = reusable_slot(&mut slots);
+    let other = OutcomeSlot::reusable(&mut slots);
     assert!(
         !Arc::ptr_eq(&held, &other),
         "a held slot is never handed out again"
@@ -179,7 +179,7 @@ fn a_slot_is_reused_only_once_its_reader_let_go() {
 
     let address = Arc::as_ptr(&other);
     drop(other);
-    let reused = reusable_slot(&mut slots);
+    let reused = OutcomeSlot::reusable(&mut slots);
     assert_eq!(Arc::as_ptr(&reused), address, "a released slot is reused");
     assert!(
         pending(&reused),
@@ -194,16 +194,16 @@ fn a_slot_is_reused_only_once_its_reader_let_go() {
 fn a_failure_outcome_is_freed_whether_taken_or_left_for_the_next_chain() {
     let mut slots = SinglePool::with_capacity(8).unwrap();
 
-    let taken = reusable_slot(&mut slots);
+    let taken = OutcomeSlot::reusable(&mut slots);
     end_chain(&taken, Outcome::Failed("boom".into()));
     assert_eq!(status(taken.clone()), Status::Failed);
     drop(taken);
 
-    let left = reusable_slot(&mut slots);
+    let left = OutcomeSlot::reusable(&mut slots);
     end_chain(&left, Outcome::Failed("boom".into()));
     assert!(left.is_set());
     drop(left);
-    let reused = reusable_slot(&mut slots);
+    let reused = OutcomeSlot::reusable(&mut slots);
     assert!(pending(&reused), "the failure left in the slot is gone");
     end_chain(&reused, Outcome::Failed("boom".into()));
     drop(reused);

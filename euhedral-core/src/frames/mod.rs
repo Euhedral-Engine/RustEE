@@ -50,8 +50,9 @@
 //! [`StepFrame`] is the one frame lifecycle for work done in steps, each step a separate dispatch.
 //! The work is a [`Stepper`]: [`execute_step`](Stepper::execute_step) runs a step, and
 //! [`next_step`](Stepper::next_step) returns a [`NextStep`] after it: `Advance` re-offers the same
-//! frame to the stepper's sink with a new routing hash and no pool traffic, and `Finish` returns the
-//! frame to its pool, gives the terminal value to the observer, then runs the completion. A dead
+//! frame to the stepper's sink with a new routing hash and no pool traffic, `Park` hands the frame to
+//! [`Stepper::park`], and `Finish` returns the frame to its pool, then runs
+//! [`after_recycle`](Stepper::after_recycle) on what [`take_terminal`](Stepper::take_terminal) took. A dead
 //! frame gets `do_finally` too: core finishes it without asking for a next step. A sink that refuses
 //! an `Advance` returns the frame untouched, and the frame finishes in core too, with the stepper's
 //! [`abandoned`](Stepper::abandoned) terminal. [`PipelineFrame`] is a `StepFrame` over [`PipelineStepper`].
@@ -72,8 +73,7 @@ pub use collection::CollectionFrame;
 pub use dummy::DummyFrame;
 pub use pipeline::{Outcome, PipelineBuilder, PipelineFrame, PipelineStepper, Status};
 pub use runnable::{RunnableFrame, Task};
-pub(crate) use step::Terminate;
-pub use step::{Completion, NextStep, StepFrame, Stepper};
+pub use step::{NextStep, StepFrame, Stepper};
 
 use crate::flow_control::RoutingPolicy;
 use euhedral_data_structures::queues::{CompactPointer, PointerSlot};

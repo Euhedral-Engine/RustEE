@@ -1,11 +1,11 @@
 use super::*;
 use crate::flow_control::RoutingPolicy;
+use crate::frames::FrameBox;
 use crate::frames::PlacementMark;
-use crate::frames::testing::{ObserveExt, run};
-use crate::frames::{Completion, FrameBox};
+use crate::frames::testing::{outcome_of, run};
+use euhedral_data_structures::pool::SinglePool;
 use euhedral_hardware_utils::topology::CpuInfo;
 use std::collections::{HashSet, VecDeque};
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 use std::thread;
@@ -107,18 +107,8 @@ fn address<I: Send + 'static>(chain: &PipelineFrame<I>) -> usize {
     chain as *const PipelineFrame<I> as usize
 }
 
-/// An observer slot and the closure that fills it.
-fn observer() -> (
-    Arc<Mutex<Option<Outcome>>>,
-    impl FnOnce(Outcome) + Send + 'static,
-) {
-    let slot = Arc::new(Mutex::new(None));
-    let fill = slot.clone();
-    (slot, move |outcome| *fill.lock().unwrap() = Some(outcome))
-}
-
-fn status(slot: &Arc<Mutex<Option<Outcome>>>) -> Option<Status> {
-    slot.lock().unwrap().as_ref().map(Outcome::status)
+fn status(outcome: &OutcomeSlot) -> Option<Status> {
+    outcome.take().as_ref().map(Outcome::status)
 }
 
 #[test]
@@ -324,8 +314,7 @@ fn killing_a_later_stage_ends_the_chain_without_advancing() {
         .fan_out(|value| value + 1)
         .compose_fanned_out(sink.clone(), |_| {}, kill_switch.clone());
     let mut root = manager.get_or_create(1);
-    let (outcome, fill) = observer();
-    root.observe(fill);
+    let outcome = outcome_of(&mut root);
 
     execute(root);
     let intermediate = sink.poll().unwrap();
@@ -348,8 +337,7 @@ fn a_failing_stage_ends_the_chain_as_failed() {
         })
         .compose_fanned_out(sink.clone(), |_| {}, switch());
     let mut root = manager.get_or_create(1);
-    let (outcome, fill) = observer();
-    root.observe(fill);
+    let outcome = outcome_of(&mut root);
 
     execute(root);
     let mut failing = sink.poll().unwrap();
@@ -359,7 +347,7 @@ fn a_failing_stage_ends_the_chain_as_failed() {
 
     assert_eq!(manager.recycle_queue_size(), 1);
     assert_eq!(sink.len(), 0);
-    let outcome = outcome.lock().unwrap().take().unwrap();
+    let outcome = outcome.take().unwrap();
     assert_eq!(outcome.status(), Status::Failed);
     assert_eq!(outcome.failure().unwrap().to_string(), "failed stage");
 }
@@ -372,8 +360,7 @@ fn a_stage_cancelling_through_an_executor_never_publishes_its_successor() {
         .try_fan_out(|_: i32| -> Result<i32, FrameError> { Err(FrameError::Cancelled) })
         .compose_fanned_out(sink.clone(), collect(&output), switch());
     let mut root = manager.get_or_create(1);
-    let (outcome, fill) = observer();
-    root.observe(fill);
+    let outcome = outcome_of(&mut root);
 
     run(root.into_box());
     assert_eq!(sink.len(), 0);
@@ -391,8 +378,7 @@ fn a_chain_killed_before_it_runs_is_skipped_and_cancelled() {
         .fan_out(|value| value)
         .compose_fanned_out(sink.clone(), drop, kill_switch.clone());
     let mut root = manager.get_or_create(payload.clone());
-    let (outcome, fill) = observer();
-    root.observe(fill);
+    let outcome = outcome_of(&mut root);
     kill_switch.store(true, Ordering::Release);
 
     run(root.into_box());
@@ -509,8 +495,7 @@ fn an_intermediate_filter_drops_failing_values() {
         .compose_fanned_out(sink.clone(), collect(&output), switch());
 
     let mut failing = manager.get_or_create(3);
-    let (outcome, fill) = observer();
-    failing.observe(fill);
+    let outcome = outcome_of(&mut failing);
     execute_pipeline(failing, &sink);
     assert!(output.lock().unwrap().is_empty());
     assert_eq!(sink.len(), 0);
@@ -657,14 +642,13 @@ fn a_closed_sink_fails_the_chain_and_returns_it() {
         .fan_out(|value| value + 1)
         .compose_fanned_out(sink.clone(), |_| {}, switch());
     let mut root = manager.get_or_create(1);
-    let (outcome, fill) = observer();
-    root.observe(fill);
+    let outcome = outcome_of(&mut root);
     root.execute().unwrap();
     sink.close();
 
     root.do_finally();
     assert_eq!(manager.recycle_queue_size(), 1);
-    let outcome = outcome.lock().unwrap().take().unwrap();
+    let outcome = outcome.take().unwrap();
     assert_eq!(outcome.status(), Status::Failed);
     assert_eq!(
         outcome.failure().unwrap().to_string(),
@@ -684,8 +668,7 @@ fn a_kill_that_wins_against_scheduling_reports_cancelled() {
         .fan_out(|value| value + 1)
         .compose_fanned_out(sink, |_| {}, kill_switch);
     let mut root = manager.get_or_create(1);
-    let (outcome, fill) = observer();
-    root.observe(fill);
+    let outcome = outcome_of(&mut root);
     root.execute().unwrap();
 
     root.do_finally();
@@ -759,17 +742,18 @@ fn the_observer_runs_after_the_chain_is_back_and_before_the_completion() {
         PipelineFrame::<i32>::builder().compose_fanned_out(sink.clone(), |_| {}, switch());
     let events = Arc::new(Mutex::new(Vec::new()));
     let mut root = manager.get_or_create(1);
-    let observed = events.clone();
-    root.observe(move |outcome| {
-        observed
-            .lock()
-            .unwrap()
-            .push(format!("{:?}", outcome.status()))
-    });
-    let completed = events.clone();
-    root.on_completion(Arc::new(move || {
-        completed.lock().unwrap().push("done".to_owned())
-    }));
+    let outcome = OutcomeSlot::reusable(&mut SinglePool::new());
+    let (published, completed) = (outcome.clone(), events.clone());
+    root.report_to(
+        Some(outcome),
+        Arc::new(move || {
+            let mut events = completed.lock().unwrap();
+            if let Some(outcome) = published.take() {
+                events.push(format!("{:?}", outcome.status()));
+            }
+            events.push("done".to_owned());
+        }),
+    );
 
     execute(root);
     assert_eq!(*events.lock().unwrap(), ["Success", "done"]);
@@ -784,34 +768,15 @@ fn the_observer_runs_after_the_chain_is_back_and_before_the_completion() {
 }
 
 #[test]
-fn the_completion_runs_even_when_the_observer_panics() {
-    let sink = TestSink::new();
-    let mut manager =
-        PipelineFrame::<i32>::builder().compose_fanned_out(sink.clone(), |_| {}, switch());
-    let completions = Arc::new(AtomicUsize::new(0));
-    let mut root = manager.get_or_create(1);
-    root.observe(|_| panic!("observer failed"));
-    let counter = completions.clone();
-    root.on_completion(Arc::new(move || {
-        counter.fetch_add(1, Ordering::Relaxed);
-    }));
-
-    let result = catch_unwind(AssertUnwindSafe(|| execute(root)));
-    assert!(result.is_err());
-    assert_eq!(completions.load(Ordering::Relaxed), 1);
-    assert_eq!(manager.recycle_queue_size(), 1);
-}
-
-#[test]
 fn a_recycled_chain_forgets_its_observer() {
     let sink = TestSink::new();
     let mut manager = PipelineFrame::<i32>::builder()
         .fan_out(|value| value)
         .compose_fanned_out(sink.clone(), |_| {}, switch());
     let mut root = manager.get_or_create(1);
-    let (outcome, fill) = observer();
-    root.observe(fill);
+    let outcome = outcome_of(&mut root);
     root.recycle();
+    assert_eq!(status(&outcome), Some(Status::Cancelled));
 
     let reused = manager.get_or_create(2);
     execute_pipeline(reused, &sink);
@@ -842,7 +807,7 @@ fn chains_run_to_completion_across_worker_threads() {
         .fan_out(|value| value.to_string());
     let mut manager = pipeline.compose_fanned_out(sink.clone(), collect(&output), switch());
     let finished = Arc::new(AtomicUsize::new(0));
-    let completion: Completion = {
+    let completion: Arc<dyn Fn() + Send + Sync> = {
         let finished = finished.clone();
         Arc::new(move || {
             finished.fetch_add(1, Ordering::AcqRel);
@@ -867,12 +832,12 @@ fn chains_run_to_completion_across_worker_threads() {
         })
         .collect();
 
-    let statuses = results();
+    let mut outcomes = Vec::new();
     for input in 0..CHAINS {
         let mut chain = manager.get_or_create(input);
-        let statuses = statuses.clone();
-        chain.observe(move |outcome| statuses.lock().unwrap().push(outcome.status()));
-        chain.on_completion(completion.clone());
+        let outcome = OutcomeSlot::reusable(&mut SinglePool::new());
+        chain.report_to(Some(outcome.clone()), completion.clone());
+        outcomes.push(outcome);
         assert!(sink.offer(chain.into_box()).is_ok());
     }
     for worker in workers {
@@ -891,12 +856,10 @@ fn chains_run_to_completion_across_worker_threads() {
         .collect();
     expected.sort_unstable();
     assert_eq!(produced, expected);
-    assert!(
-        statuses
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|status| *status == Status::Success)
-    );
-    assert_eq!(statuses.lock().unwrap().len(), CHAINS as usize);
+    let statuses: Vec<_> = outcomes
+        .iter()
+        .filter_map(|outcome| status(outcome))
+        .collect();
+    assert!(statuses.iter().all(|status| *status == Status::Success));
+    assert_eq!(statuses.len(), CHAINS as usize);
 }
