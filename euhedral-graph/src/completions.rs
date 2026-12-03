@@ -1011,7 +1011,7 @@ impl Completions {
     }
 
     /// Whether `marker` is reached: never, with no lanes or once the pool is gone.
-    fn reached(&self, marker: Marker) -> bool {
+    pub(crate) fn reached(&self, marker: Marker) -> bool {
         self.pool().is_some_and(|lanes| lanes.reached(marker))
     }
 
@@ -1453,7 +1453,8 @@ impl Completions {
     }
 
     /// How many registrations the source leaked, instead of finishing them, because they were
-    /// refused, late or abandoned while their marker was still unreached (see `cancel`), and, once the lane pool is
+    /// late or abandoned while their marker was still unreached (see `cancel`), plus the refused ones a caller
+    /// leaks and adds here itself, and, once the lane pool is
     /// gone, every marker registration it ended for that reason, reached or not (a marker of a gone pool cannot be
     /// observed). The counter outlives the source.
     pub fn leaked_unreached(&self) -> Arc<AtomicUsize> {
@@ -3237,7 +3238,55 @@ mod tests {
             2,
             "the cell holds no claim of the source"
         );
+        assert!(!cell.rings(&completions.events), "the cell was not rung");
         assert_frame_returned(&probe, &frame, address);
+        assert_nothing_registered(&completions);
+    }
+
+    #[test]
+    fn after_wake_on_a_complete_source_refuses_the_wake_and_the_frame_untouched() {
+        let (completions, _rig) = completed();
+        let probe = Arc::new(Probe::default());
+        let (frame, address) = probe.frame();
+        let flag = Arc::new(Flag::default());
+        let refused = completions.after_wake(flag.clone(), frame).unwrap_err();
+        assert_eq!(refused.reason(), CompletionRefusal::Complete);
+        let (returned, frame) = refused.into_inner();
+        assert!(std::ptr::addr_eq(
+            Arc::as_ptr(&returned),
+            Arc::as_ptr(&flag)
+        ));
+        assert_eq!(
+            flag.queries.load(Ordering::Relaxed),
+            0,
+            "the wake was not queried"
+        );
+        assert_frame_returned(&probe, &frame, address);
+        assert_nothing_registered(&completions);
+    }
+
+    #[test]
+    fn a_registration_that_raced_complete_into_add_is_given_up_not_queued() {
+        let (completions, _rig) = completed();
+        let probe = Arc::new(Probe::default());
+        let (frame, _) = probe.frame();
+        // `add` is what a registration that read the flag before `complete` reaches after it.
+        completions.add(Waits::At {
+            deadline: Instant::now(),
+            frame,
+            timer_id: 0,
+            state: Arc::new(AtomicU8::new(TIMER_ARMED)),
+        });
+        assert_eq!(
+            probe.dropped.load(Ordering::Acquire),
+            1,
+            "its frame was dropped plainly"
+        );
+        assert_eq!(
+            probe.finalized.load(Ordering::Acquire),
+            0,
+            "with no lifecycle method"
+        );
         assert_nothing_registered(&completions);
     }
 
