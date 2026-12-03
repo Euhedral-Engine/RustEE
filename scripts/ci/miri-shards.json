@@ -230,7 +230,8 @@
   "seeds": 1,
   "commands": [
    "cargo miri test -p euhedral-graph --lib -- sequencer::tests --skip sequencer::tests::offers_from_many_threads_conclude_in_the_order_they_were_offered --skip sequencer::tests::slots_completed_on_many_threads_conclude_once_each_in_order_on_one_thread_at_a_time",
-   "cargo miri test -p euhedral-graph --lib -- take_all:: --skip take_all::tests::pushes_racing_a_seal_are_either_taken_or_handed_back"
+   "cargo miri test -p euhedral-graph --lib -- take_all:: --skip take_all::tests::pushes_racing_a_seal_are_either_taken_or_handed_back",
+   "cargo miri test -p euhedral-graph --lib -- --exact work_lake::tests::a_lane_built_with_a_capacity_pools_at_most_that_many_frames work_lake::tests::a_lane_with_no_capacity_is_refused_and_builds_no_factory"
   ]
  },
  {
