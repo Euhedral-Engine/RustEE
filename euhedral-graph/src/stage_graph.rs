@@ -2708,14 +2708,17 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
             }
             return;
         }
+        // Armed before the successors run, so the retirement waits only for this stage's work.
+        let edge =
+            completion_edge.then(|| self.completion_wait(stage, marker, completion.is_some()));
         for &(successor, kind) in &self.core.topology.successors[index] {
             if kind == EdgeKind::Submission {
                 self.arrive(successor, next);
             }
         }
-        if completion_edge {
+        if let Some(wait) = edge {
             self.live.fetch_add(1, Ordering::AcqRel);
-            self.completes(stage, marker, completion, marker, next);
+            self.send_completion(stage, wait, marker, completion, next);
         } else if let Some(host) = completion {
             // The boundary has the marker; the host completion holds a live count until it is ready (and the marker
             // until it is reached, if a kill cancels the host completion first).
@@ -2741,23 +2744,40 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         holds: Option<Marker>,
         next: &mut Option<Work<Q, L>>,
     ) {
-        let ordered = self.core.spec.stages[stage.0].ordered;
+        let wait = self.completion_wait(stage, marker, host.is_some());
+        self.send_completion(stage, wait, holds, host, next);
+    }
+
+    /// What `stage`'s completion waits for, arming its retirement when the lane has control.
+    fn completion_wait(&self, stage: StageId, marker: Option<Marker>, host: bool) -> Wait {
         // Java `RetiredEdge`: the retirement is armed on the producer's lane, and its status settled when it arrives.
-        let wait = match (marker, &host) {
+        match (marker, host) {
             (Some(marker), _) if self.arm_edge(stage, marker) => {
                 let cell = self.stages[stage.0].edge_cell.clone();
-                if host.is_some() {
+                if host {
                     Wait::RetiredHost(cell)
                 } else {
                     Wait::Retired(cell)
                 }
             }
-            (Some(marker), None) => Wait::Marker(marker),
-            (Some(marker), Some(_)) => Wait::MarkerHost(marker),
-            (None, Some(_)) => Wait::Host,
+            (Some(marker), false) => Wait::Marker(marker),
+            (Some(marker), true) => Wait::MarkerHost(marker),
+            (None, true) => Wait::Host,
             // Nothing to wait for: the next poll emits it.
-            (None, None) => Wait::Now,
-        };
+            (None, false) => Wait::Now,
+        }
+    }
+
+    /// Sends the arrival frame of `stage`'s completion, waiting on `wait`.
+    fn send_completion(
+        self: &Arc<Self>,
+        stage: StageId,
+        wait: Wait,
+        holds: Option<Marker>,
+        host: Option<Box<dyn Ready>>,
+        next: &mut Option<Work<Q, L>>,
+    ) {
+        let ordered = self.core.spec.stages[stage.0].ordered;
         // The host completion stays in the frame's slot, which the entry only polls: a kill ends the entry, and the
         // frame's end takes the host completion back to wait for it again (`hold_host_work`).
         self.send(
@@ -4653,7 +4673,7 @@ mod tests {
 
     /// What a probe does at its gate.
     #[derive(Clone)]
-    enum GateAct {
+    pub(super) enum GateAct {
         Pass,
         /// Holds the stage: the gate goes to the list, for the test to release.
         Hold(Arc<Mutex<Vec<Gate>>>),
@@ -4663,6 +4683,8 @@ mod tests {
         HoldNothing,
         /// Takes a gate and drops it unreleased.
         DropIt,
+        /// Passes, noting how many retirements lane 0 had armed.
+        SeesArmed(Arc<Mutex<Vec<u32>>>),
     }
 
     struct Probe {
@@ -4733,6 +4755,10 @@ mod tests {
                     drop(gate.hold());
                     false
                 }
+                GateAct::SeesArmed(seen) => {
+                    lock(seen).push(self.1.hands[0].armed.load(Ordering::Acquire));
+                    true
+                }
             }
         }
 
@@ -4765,7 +4791,7 @@ mod tests {
 
     /// The receiver of every graph's source: it keeps the frames a `request` delivers, for the harness to run.
     #[derive(Default)]
-    struct Collect(Mutex<VecDeque<FrameBox>>);
+    pub(super) struct Collect(pub(super) Mutex<VecDeque<FrameBox>>);
 
     impl euhedral_core::generics::LatticeTerminal for Collect {
         fn add_upstream(&self, _: Arc<dyn LatticeSource>) {}
@@ -4782,13 +4808,12 @@ mod tests {
     }
 
     /// The source of each graph made through `Harness::unattached`, and how many items it queues.
-    pub(super) type Graphs =
-        Mutex<Vec<(Arc<dyn LatticeSource>, Box<dyn Fn() -> u64 + Send + Sync>)>>;
+    pub(super) type Graphs = Mutex<Vec<Arc<dyn LatticeSource>>>;
 
     pub(super) struct Harness {
         pub(super) runtime: GraphRuntime,
         /// The frames the graphs' sources delivered.
-        delivered: Arc<Collect>,
+        pub(super) delivered: Arc<Collect>,
         /// The source of each graph made through `unattached`, and how many items it queues.
         pub(super) graphs: Arc<Graphs>,
         pub(super) hands: Vec<Arc<HandLane>>,
@@ -4818,7 +4843,7 @@ mod tests {
         }
 
         /// A harness whose lanes take retirements and waits (a lane of a driver's stream), with `lane_of` placement.
-        fn controlled(lanes: usize, lane_of: fn(usize) -> usize) -> Self {
+        pub(super) fn controlled(lanes: usize, lane_of: fn(usize) -> usize) -> Self {
             Self::build_with(
                 lanes,
                 DEFAULT_RETRY_BACKSTOP,
@@ -4871,7 +4896,7 @@ mod tests {
         }
 
         /// As `graph`, stage `i` passing its gate as `gates[i]` (`Pass` past the end).
-        fn gated_graph(
+        pub(super) fn gated_graph(
             &self,
             stages: &[(Option<u64>, &[u16], Act)],
             edges: &[(usize, usize, EdgeKind)],
@@ -4949,16 +4974,7 @@ mod tests {
             let graph = StageGraph::new_unattached(spec, stages, runtime, retire)?;
             let source = graph.source().expect("an unattached graph has a source");
             source.clone().add_downstream(self.delivered.clone());
-            let weak = Arc::downgrade(&graph);
-            lock(&self.graphs).push((
-                source,
-                Box::new(move || {
-                    weak.upgrade().map_or(0, |graph| match &graph.core.sinks {
-                        Sinks::Lake(_) => 0,
-                        Sinks::Single(shard) => shard.incoming.size_long(),
-                    })
-                }),
-            ));
+            lock(&self.graphs).push(source);
             Ok(graph)
         }
 
@@ -4971,14 +4987,12 @@ mod tests {
         fn queue_view(&self) -> Arc<dyn Fn() -> u64 + Send + Sync> {
             let (graphs, delivered) = (self.graphs.clone(), self.delivered.clone());
             Arc::new(move || {
-                // Frames a source holds ready are moved to the delivered ones, which run first anyway.
-                let mut ready = Vec::new();
-                for (source, _) in lock(&graphs).iter() {
-                    source.pull(&mut |frame| ready.push(frame), &mut |_| false, u64::MAX);
+                // What a source holds, ready or queued, is made frames among the delivered ones.
+                let sources = lock(&graphs).clone();
+                for source in &sources {
+                    source.request(u64::MAX);
                 }
-                lock(&delivered.0).extend(ready);
-                let waiting: u64 = lock(&graphs).iter().map(|(_, queued)| queued()).sum();
-                waiting + lock(&delivered.0).len() as u64
+                lock(&delivered.0).len() as u64
             })
         }
 
@@ -4987,7 +5001,7 @@ mod tests {
         pub(super) fn next_frame(&self) -> Option<FrameBox> {
             let mut frame = lock(&self.delivered.0).pop_front();
             if frame.is_none() {
-                for (source, _) in lock(&self.graphs).iter() {
+                for source in lock(&self.graphs).iter() {
                     source.pull(&mut |f| frame = Some(f), &mut |_| false, 1);
                     if frame.is_some() {
                         break;
@@ -5001,7 +5015,7 @@ mod tests {
                     .pull(&mut |f| frame = Some(f), &mut |_| false, 1);
             }
             if frame.is_none() {
-                for (source, _) in lock(&self.graphs).iter() {
+                for source in lock(&self.graphs).iter() {
                     source.request(1);
                     frame = lock(&self.delivered.0).pop_front();
                     if frame.is_some() {
@@ -9856,6 +9870,7 @@ mod tests {
                     drop(gate.hold());
                     false
                 }
+                GateAct::SeesArmed(_) => true,
             }
         }
 
@@ -9903,6 +9918,7 @@ mod tests {
                     drop(gate.hold());
                     false
                 }
+                GateAct::SeesArmed(_) => true,
             }
         }
 
