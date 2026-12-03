@@ -1,18 +1,16 @@
-//! Quanta run by one thread, then by 8 worker threads: the pools of runs and frames serve the takes, also when takers
-//! race. This binary counts allocations only on threads that opt in via `CountGuard` (the test driver and the 8 worker
-//! threads), ignoring `libtest`'s harness thread and any unrelated threads; it still holds one test and runs alone.
+//! Quanta run by one thread, then by 8 worker threads: the pools of runs and frames serve the takes while frames
+//! return to them from every worker. This binary counts allocations only on threads that opt in via `CountGuard` (the
+//! test driver and the 8 worker threads), ignoring `libtest`'s harness thread and any unrelated threads; it still holds
+//! one test and runs alone.
 //!
-//! A take makes a new object only when its pool is empty, so the runs and frames ever made are at most the most that
-//! are out of the pool at once. How many that is depends on how the workers interleave (a worker preempted while it
-//! finishes a frame keeps that frame out of the pool), so the test does not assert a count that depends on it. It
-//! asserts two properties instead:
+//! A take makes a new object when its pool is empty, and also when it meets a return still being published (a worker
+//! preempted inside its return). The 8 workers therefore run only the frames queued for them, and this thread makes
+//! every take while they wait, so that a take meets only published returns. It asserts two properties:
 //!
 //! - one thread, driven in a fixed order, allocates nothing once warmed up (the schedule is the same every round);
-//! - 8 workers, whatever their interleaving, make no more than the pools can ever be asked for: every quantum in
-//!   flight with all its frames out at once, plus what each worker keeps out while it finishes one frame. One
-//!   quantum costs at most what the first, cold quantum cost (measured here) with every frame kind it can have out at
-//!   once. A pool whose takers lose races to each other makes an object per lost race instead (about one take in eight
-//!   with 8 workers), a dozen times that.
+//! - 8 workers make no more than the pools can ever be asked for: every quantum in flight with all its frames out at
+//!   once, plus what each worker keeps out while it finishes one frame. One quantum costs at most what the first, cold
+//!   quantum cost (measured here) with every frame kind it can have out at once.
 
 use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::impls::DefaultExecutor;
@@ -288,7 +286,7 @@ fn quanta_reuse_pools_single_threaded_and_across_8_workers() {
     )
     .expect("a valid graph");
     let source = graph.source().expect("an unattached graph has a source");
-    source.clone().add_downstream(collect);
+    source.clone().add_downstream(collect.clone());
     let inside = AtomicBool::new(false);
     let rig = Rig {
         frames: &frames,
@@ -337,41 +335,57 @@ fn quanta_reuse_pools_single_threaded_and_across_8_workers() {
         MEASURED * BATCH
     );
 
-    // 8 workers.
+    // 8 workers, stepped: the workers only run the frames queued for them, and every take (a start, a request of the
+    // source) is made by this thread while they wait. A take that met a return still being published would miss a
+    // pool that is not empty, and make one object per such stall.
     let done = AtomicBool::new(false);
-    let ready = AtomicUsize::new(0);
+    let turn = AtomicU64::new(0);
+    let idle = AtomicUsize::new(0);
     let worker_panicked = AtomicBool::new(false);
     let deadline = Instant::now() + WORKER_DEADLINE;
     let allocated = thread::scope(|scope| {
         let _stop = StopOnDrop(&done);
         for _ in 0..WORKERS {
-            let rig = &rig;
-            let done = &done;
-            let ready = &ready;
+            let (frames, done, turn, idle) = (&frames, &done, &turn, &idle);
             let worker_panicked = &worker_panicked;
             scope.spawn(move || {
                 let _panic_flag = PanicFlagOnDrop(worker_panicked);
                 let _count = CountGuard::enable();
-                ready.fetch_add(1, Ordering::Release);
+                let mut seen = 0;
                 while !done.load(Ordering::Acquire) {
-                    if !step(rig) {
+                    let now = turn.load(Ordering::Acquire);
+                    if now == seen {
                         thread::yield_now();
+                        continue;
                     }
+                    seen = now;
+                    while let Some(frame) = frames.poll() {
+                        run_frame(frame);
+                    }
+                    idle.fetch_add(1, Ordering::AcqRel);
                 }
             });
         }
-        while ready.load(Ordering::Acquire) < WORKERS {
-            assert!(
-                !worker_panicked.load(Ordering::Acquire),
-                "a worker panicked before starting"
-            );
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for {WORKERS} workers to start ({} ready)",
-                ready.load(Ordering::Acquire)
-            );
-            thread::yield_now();
-        }
+        // One turn of the workers per round, until every worker found the queue empty with nothing left in it.
+        let run_queued = || loop {
+            idle.store(0, Ordering::Release);
+            turn.fetch_add(1, Ordering::AcqRel);
+            while idle.load(Ordering::Acquire) < WORKERS {
+                assert!(
+                    !worker_panicked.load(Ordering::Acquire),
+                    "a worker panicked while running frames"
+                );
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for the workers to empty the queue ({} of {WORKERS} done)",
+                    idle.load(Ordering::Acquire)
+                );
+                thread::yield_now();
+            }
+            if frames.is_empty() {
+                return;
+            }
+        };
         let mut batch = |count: u64| {
             for _ in 0..count {
                 let _ = graph
@@ -379,20 +393,26 @@ fn quanta_reuse_pools_single_threaded_and_across_8_workers() {
                     .expect("start succeeds");
                 started += 1;
             }
-            while retired.load(Ordering::Acquire) < started {
-                assert!(
-                    !worker_panicked.load(Ordering::Acquire),
-                    "a worker panicked while driving quanta ({}/{} retired)",
-                    retired.load(Ordering::Acquire),
-                    started
-                );
-                assert!(
-                    Instant::now() < deadline,
-                    "timed out waiting for quanta to retire ({}/{} retired)",
-                    retired.load(Ordering::Acquire),
-                    started
-                );
-                thread::yield_now();
+            loop {
+                completions.reap();
+                completions.pull(&mut |f| collect.push(f), &mut |_| false, u64::MAX);
+                source.request(u64::MAX);
+                if !frames.is_empty() {
+                    run_queued();
+                } else if retired.load(Ordering::Acquire) == started {
+                    return;
+                } else {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for quanta to retire ({}/{} retired)",
+                        retired.load(Ordering::Acquire),
+                        started
+                    );
+                    for hand in &hands {
+                        hand.completed
+                            .fetch_max(hand.submitted.load(Ordering::Acquire), Ordering::AcqRel);
+                    }
+                }
             }
         };
         let before = ALLOCATIONS.load(Ordering::Relaxed);

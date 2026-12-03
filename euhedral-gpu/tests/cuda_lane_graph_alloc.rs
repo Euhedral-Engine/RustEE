@@ -276,7 +276,9 @@ fn warm_stages_replay_cached_graphs_and_quanta_run_without_allocating() {
     let kill = Arc::new(AtomicBool::new(false));
     let mut started = 0usize;
     // Starts `count` quanta at once (they overlap on the lanes and in the pools) and pumps until all of them retired.
-    let mut batch = |count: usize| {
+    // A batch has at most `count` runs, frames and Completions entries out at once. With `hold`, nothing is reaped
+    // until every quantum of the batch is framed and parked on its retirement, so all `count` are out together.
+    let mut batch = |count: usize, hold: bool| {
         for _ in 0..count {
             let work = Work {
                 word: buf.addr,
@@ -284,6 +286,25 @@ fn warm_stages_replay_cached_graphs_and_quanta_run_without_allocating() {
             };
             let _ = graph.start(work, kill.clone(), None::<euhedral_graph::ExternalEdge>);
             started += 1;
+        }
+        if hold {
+            loop {
+                let mut frame = frames.poll();
+                if frame.is_none() {
+                    source.pull(&mut |f| frame = Some(f), &mut |_| false, 1);
+                }
+                if frame.is_none() {
+                    source.request(1);
+                    frame = frames.poll();
+                }
+                let Some(frame) = frame else { break };
+                run_frame(frame);
+            }
+            assert_eq!(
+                retired.load(Ordering::Acquire),
+                started - count,
+                "no quantum of the batch retired before the first reap"
+            );
         }
         while retired.load(Ordering::Acquire) < started {
             while let Some(frame) = frames.poll() {
@@ -295,11 +316,12 @@ fn warm_stages_replay_cached_graphs_and_quanta_run_without_allocating() {
         }
     };
     // Warm-up: the first sighting of a key runs directly, the second records, and the pools fill for both shapes.
+    // The eight-at-once batches are held, so the pools and the Completions slab grow to the window's peak here.
     for _ in 0..200 {
-        batch(1);
+        batch(1, false);
     }
     for _ in 0..25 {
-        batch(8);
+        batch(8, true);
     }
     let measure = |what: &str, run: &mut dyn FnMut()| {
         let before = ALLOCATIONS.load(Ordering::Relaxed);
@@ -313,12 +335,12 @@ fn warm_stages_replay_cached_graphs_and_quanta_run_without_allocating() {
     };
     measure("2000 quanta, one at a time", &mut || {
         for _ in 0..2_000 {
-            batch(1);
+            batch(1, false);
         }
     });
     measure("2000 quanta, eight in flight at once", &mut || {
         for _ in 0..250 {
-            batch(8);
+            batch(8, false);
         }
     });
     assert_eq!(
