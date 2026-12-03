@@ -15,6 +15,10 @@
 //! runs in its own chain's order (frames of one id hash), not in queue order: two chains in one
 //! sink may run at the same time. More sinks, not producer partitions, reduce contention.
 //!
+//! **Shards.** The lake is generic over its shard ([`LakeShard`]): admission, the generation view, the idle watch and
+//! attach and detach are the lake's, and the shard holds and delivers. [`FrameLake`] (`Lake`'s default) shards over
+//! [`QueueIngestSink`]s; [`WorkLake`](crate::WorkLake) shards over sources that also take unmaterialized work items.
+//!
 //! **Units.** The lake counts the units it carries (a quantum, a host task). [`Lake::admit`]
 //! counts one in and returns its [`UnitGuard`]; dropping the guard terminates the unit. A frame is
 //! accepted only while a unit is admitted, so none is in flight when the sinks go.
@@ -149,15 +153,15 @@ impl Admission {
 }
 
 /// The sinks attached for one busy period, and the watch that detaches them.
-struct Generation {
+struct Generation<S: LakeShard> {
     id: u64,
-    sinks: Box<[QueueIngestSink]>,
-    watch: Option<Arc<IdleWatch>>,
+    sinks: Box<[S]>,
+    watch: Option<Arc<IdleWatch<S>>>,
 }
 
-impl Generation {
-    fn sink_of(&self, frame: &FrameBox) -> &QueueIngestSink {
-        let index = unsigned_multiply_high(frame.header().routing_hash(), self.sinks.len() as u64);
+impl<S: LakeShard> Generation<S> {
+    fn shard_of(&self, routing_hash: u64) -> &S {
+        let index = unsigned_multiply_high(routing_hash, self.sinks.len() as u64);
         &self.sinks[index as usize]
     }
 
@@ -174,8 +178,7 @@ impl Generation {
     /// The sinks never reached the lattice: they refuse frames and cancel what they hold.
     fn abort(&self) {
         for sink in &self.sinks {
-            sink.complete();
-            sink.clear();
+            sink.abort();
         }
         if let Some(watch) = &self.watch {
             watch.complete();
@@ -183,29 +186,76 @@ impl Generation {
     }
 }
 
-/// The pool of ready work of one kind. See the [module](self) documentation.
-pub struct Lake {
+/// One shard of a [`Lake`]: an upstream source of the lattice that also takes ready frames. The lake owns
+/// admission, the busy period, the idle watch and the attach and detach of its shards; a shard owns what it
+/// holds and how it delivers it.
+pub trait LakeShard: Send + Sync + 'static {
+    /// The source the lattice ingests.
+    fn delegate(&self) -> Arc<dyn LatticeSource>;
+
+    /// Queues a ready frame, or hands that same frame back once the shard refuses: it does nothing else with it.
+    fn offer(&self, frame: FrameBox) -> Result<(), FrameBox>;
+
+    /// Delivers what the shard holds, then completes.
+    fn complete_gracefully(&self);
+
+    /// The shard never reached the lattice: it refuses new input and cancels what it holds.
+    fn abort(&self);
+
+    /// Whether the shard has completed.
+    fn is_complete(&self) -> bool;
+}
+
+impl LakeShard for QueueIngestSink {
+    fn delegate(&self) -> Arc<dyn LatticeSource> {
+        IngestSink::delegate(self)
+    }
+
+    fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
+        QueueIngestSink::offer(self, frame)
+    }
+
+    fn complete_gracefully(&self) {
+        QueueIngestSink::complete_gracefully(self);
+    }
+
+    fn abort(&self) {
+        IngestSink::complete(self);
+        self.clear();
+    }
+
+    fn is_complete(&self) -> bool {
+        IngestSink::is_complete(self)
+    }
+}
+
+/// The lake of ready frames: each shard is a [`QueueIngestSink`].
+pub type FrameLake = Lake<QueueIngestSink>;
+
+/// The pool of ready work of one kind, over shards of kind `S`. See the [module](self) documentation.
+pub struct Lake<S: LakeShard = QueueIngestSink> {
     lattice: Arc<ControlPlaneLattice>,
     /// The lattice's registry, whose epoch domain `generation` is read under.
     registry: Arc<UpstreamRegistry>,
     sinks: NonZeroUsize,
+    make_shard: Box<dyn Fn(usize) -> S + Send + Sync>,
     idle_release: Duration,
     admission: Arc<Admission>,
     /// The sinks attached now with their watch, or empty while none are (Java's volatile `generation`): read with
     /// a pinned load, changed under `current`.
-    generation: Cell<Generation>,
+    generation: Cell<Generation<S>>,
     /// The attach lock (Java's `synchronized (attachedSources)`) and the set it guards: the one attached now. Taken
     /// by `attach`, `detach`, `discard` and `complete`, off the hot scope.
-    current: LifecycleMutex<Option<Arc<Generation>>>,
+    current: LifecycleMutex<Option<Arc<Generation<S>>>>,
     /// Generations made so far.
     attachments: AtomicU64,
     /// Generations taken out of `generation` whose sinks have not all completed yet: draining.
-    retiring: LifecycleMutex<Vec<Arc<Generation>>>,
+    retiring: LifecycleMutex<Vec<Arc<Generation<S>>>>,
     finished: AtomicBool,
-    this: Weak<Lake>,
+    this: Weak<Lake<S>>,
 }
 
-impl fmt::Debug for Lake {
+impl<S: LakeShard> fmt::Debug for Lake<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Lake")
             .field("sinks", &self.sinks)
@@ -224,12 +274,28 @@ impl Lake {
         sinks: NonZeroUsize,
         idle_release: Duration,
     ) -> Arc<Self> {
+        Self::with_shards(lattice, sinks, idle_release, |_| QueueIngestSink::new())
+    }
+}
+
+impl<S: LakeShard> Lake<S> {
+    /// A lake of `sinks` shards, each made by `make_shard(index)` when a busy period attaches its set; a shard that is to hand what it holds to
+    /// the next generation's shard of the same index keeps it where `make_shard` can give it again. They attach
+    /// to `lattice` when the first unit is admitted, not before, and detach once no unit has been admitted for
+    /// `idle_release` ([`Duration::ZERO`]: they stay attached).
+    pub fn with_shards(
+        lattice: Arc<ControlPlaneLattice>,
+        sinks: NonZeroUsize,
+        idle_release: Duration,
+        make_shard: impl Fn(usize) -> S + Send + Sync + 'static,
+    ) -> Arc<Self> {
         let registry = lattice.registry().clone();
         Arc::new_cyclic(|this| Self {
             generation: registry.cell(),
             registry,
             lattice,
             sinks,
+            make_shard: Box::new(make_shard),
             idle_release,
             admission: Arc::new(Admission::new()),
             current: LifecycleMutex::new(None),
@@ -245,7 +311,7 @@ impl Lake {
     ///
     /// Fails once admission is closed ([`complete_gracefully`](Self::complete_gracefully)), or if
     /// the lattice would not take the sinks.
-    pub fn admit(&self) -> Result<UnitGuard, LakeClosed> {
+    pub fn admit(&self) -> Result<UnitGuard<S>, LakeClosed> {
         if !self.admission.admit() {
             return Err(LakeClosed::Completed);
         }
@@ -268,8 +334,20 @@ impl Lake {
     /// frame was on its way refuses it, and the frame goes to the set attached since. A lake that finished, or an
     /// attach that returns the set that refused, hands the frame back.
     pub fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
+        let hash = frame.header().routing_hash();
+        self.publish(hash, frame, |shard, frame| shard.offer(frame))
+    }
+
+    /// Hands `item` to the shard `routing_hash` selects through `offer`, attaching a set that was detached while it
+    /// was on its way; hands it back when no unit is admitted or the lake has completed.
+    pub(crate) fn publish<T>(
+        &self,
+        routing_hash: u64,
+        item: T,
+        offer: impl Fn(&S, T) -> Result<(), T>,
+    ) -> Result<(), T> {
         let _hot = HotScope::enter();
-        let mut frame = frame;
+        let mut frame = item;
         let mut refused_by = None;
         loop {
             if self.admission.units() == 0 || self.is_complete() {
@@ -277,9 +355,9 @@ impl Lake {
             }
             let attempt = self
                 .registry
-                .with_view(move |view| match view.get(&self.generation) {
+                .with_view(|view| match view.get(&self.generation) {
                     None => Attempt::Detached(frame),
-                    Some(generation) => match generation.sink_of(&frame).offer(frame) {
+                    Some(generation) => match offer(generation.shard_of(routing_hash), frame) {
                         Ok(()) => Attempt::Done,
                         Err(refused) => Attempt::Refused(refused, generation.id),
                     },
@@ -326,7 +404,7 @@ impl Lake {
     /// what it holds. False once every sink has delivered its frames and completed.
     pub fn is_attached(&self) -> bool {
         let live =
-            |generation: &Generation| generation.sinks.iter().any(|sink| !sink.is_complete());
+            |generation: &Generation<S>| generation.sinks.iter().any(|sink| !sink.is_complete());
         if self
             .current
             .lock()
@@ -341,7 +419,7 @@ impl Lake {
     }
 
     /// Finishes a generation taken out of the lake, and keeps track of it until its sinks complete.
-    fn retire(&self, generation: Arc<Generation>) {
+    fn retire(&self, generation: Arc<Generation<S>>) {
         // Retiring is rebalance work, also when the idle watch's poll or a frame ends the last unit.
         let _cold = HotScope::leave();
         generation.finish();
@@ -377,7 +455,7 @@ impl Lake {
     /// `for_offer`: the attach is for a frame, so no generation is made unless a unit is admitted
     /// when the lock is held (a unit that ended since the caller looked must not leave sinks
     /// attached for nothing).
-    fn attach(&self, for_offer: bool) -> Result<Arc<Generation>, LakeClosed> {
+    fn attach(&self, for_offer: bool) -> Result<Arc<Generation<S>>, LakeClosed> {
         let _cold = HotScope::leave();
         let (generation, fresh) = {
             let mut current = self.current.lock();
@@ -404,14 +482,14 @@ impl Lake {
         Ok(generation)
     }
 
-    fn generation_of_sinks(&self) -> Generation {
+    fn generation_of_sinks(&self) -> Generation<S> {
         // Called under the attach lock, which makes this the only writer: a load and a store, and `attachments()` reads it.
         let id = self.attachments.load(Ordering::Relaxed);
         self.attachments.store(id + 1, Ordering::Release);
         Generation {
             id,
             sinks: (0..self.sinks.get())
-                .map(|_| QueueIngestSink::new())
+                .map(|index| (self.make_shard)(index))
                 .collect(),
             watch: (!self.idle_release.is_zero()).then(|| {
                 IdleWatch::new(
@@ -425,7 +503,7 @@ impl Lake {
     }
 
     /// Hands the new generation's sources to the lattice.
-    fn register(&self, generation: &Generation) -> Result<(), LakeClosed> {
+    fn register(&self, generation: &Generation<S>) -> Result<(), LakeClosed> {
         for sink in &generation.sinks {
             self.lattice
                 .add_upstream(sink.delegate())
@@ -440,7 +518,7 @@ impl Lake {
     }
 
     /// Drops a generation the lattice would not take.
-    fn discard(&self, generation: &Arc<Generation>) {
+    fn discard(&self, generation: &Arc<Generation<S>>) {
         {
             let mut current = self.current.lock();
             if current
@@ -496,7 +574,7 @@ impl Lake {
     }
 }
 
-impl Drop for Lake {
+impl<S: LakeShard> Drop for Lake<S> {
     /// A lake dropped before it completed lets its sinks drain and complete.
     fn drop(&mut self) {
         // The last reference may go in a frame, inside a hot scope: letting go is lifecycle work.
@@ -511,7 +589,7 @@ impl Drop for Lake {
 }
 
 #[cfg(feature = "testing")]
-impl Lake {
+impl<S: LakeShard> Lake<S> {
     /// An idle watch of the set attached now, with its own downstream and the idle time `idle`, for a test to
     /// drive by hand (the watch the lake attaches to its lattice is not reachable). `None` while no set is attached.
     pub fn idle_watch_by_hand(&self, idle: Duration) -> Option<Arc<dyn LatticeSource>> {
@@ -525,27 +603,27 @@ impl Lake {
     }
 }
 
-impl FrameSink for Lake {
+impl<S: LakeShard> FrameSink for Lake<S> {
     fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
         Lake::offer(self, frame)
     }
 }
 
 /// One admitted unit of a lake. Dropping it terminates the unit.
-pub struct UnitGuard {
-    lake: Arc<Lake>,
+pub struct UnitGuard<S: LakeShard = QueueIngestSink> {
+    lake: Arc<Lake<S>>,
 }
 
-impl fmt::Debug for UnitGuard {
+impl<S: LakeShard> fmt::Debug for UnitGuard<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("UnitGuard").finish_non_exhaustive()
     }
 }
 
-impl UnitGuard {
+impl<S: LakeShard> UnitGuard<S> {
     /// Another unit of the same lake, admitted even while the lake drains: a unit that is still
     /// running may start more work before it ends.
-    pub fn fork(&self) -> UnitGuard {
+    pub fn fork(&self) -> UnitGuard<S> {
         // This guard holds the count above zero, so the sinks are attached and stay so.
         self.lake.admission.word.fetch_add(1, Ordering::AcqRel);
         UnitGuard {
@@ -554,7 +632,7 @@ impl UnitGuard {
     }
 }
 
-impl Drop for UnitGuard {
+impl<S: LakeShard> Drop for UnitGuard<S> {
     fn drop(&mut self) {
         if self.lake.admission.terminate() == CLOSED {
             self.lake.complete();
@@ -563,31 +641,31 @@ impl Drop for UnitGuard {
 }
 
 /// What one pinned look at the attached set came to.
-enum Attempt {
-    /// A sink took the frame.
+enum Attempt<T> {
+    /// A sink took the item.
     Done,
-    /// No set is attached: the frame comes back.
-    Detached(FrameBox),
-    /// The set `id` refused the frame, having detached: the frame comes back.
-    Refused(FrameBox, u64),
+    /// No set is attached: the item comes back.
+    Detached(T),
+    /// The set `id` refused the item, having detached: the item comes back.
+    Refused(T, u64),
 }
 
 /// A source the workers poll beside the sinks: it notices that the lake has been idle long enough, and
 /// then pushes the frame that detaches the set.
-struct IdleWatch {
-    lake: Weak<Lake>,
+struct IdleWatch<S: LakeShard> {
+    lake: Weak<Lake<S>>,
     admission: Arc<Admission>,
     idle: Duration,
     generation: u64,
     /// Java's idle watch is an ingest delegate: the downstream is installed once and completed once.
     downstream: DownstreamSlot,
     /// The frame that detaches the set, while it is home.
-    detach: KeySlot<DetachFrame>,
+    detach: KeySlot<DetachFrame<S>>,
 }
 
-impl IdleWatch {
+impl<S: LakeShard> IdleWatch<S> {
     fn new(
-        lake: Weak<Lake>,
+        lake: Weak<Lake<S>>,
         admission: Arc<Admission>,
         idle: Duration,
         generation: u64,
@@ -630,14 +708,14 @@ impl IdleWatch {
 /// The key frame of an [`IdleWatch`]: its `execute` detaches the set, if the lake is still idle.
 /// Its id hash and starting routing seed derive from the watch's address so distinct watches spread
 /// independently across workers.
-struct DetachFrame {
-    watch: Weak<IdleWatch>,
+struct DetachFrame<S: LakeShard> {
+    watch: Weak<IdleWatch<S>>,
     /// Per-source push counter seeded from the watch's id hash so each push routes independently.
     seed: u64,
 }
 
-impl DetachFrame {
-    fn new(watch: Weak<IdleWatch>) -> TypedFrame<Self> {
+impl<S: LakeShard> DetachFrame<S> {
+    fn new(watch: Weak<IdleWatch<S>>) -> TypedFrame<Self> {
         let id = mix_with_zero_check(watch.as_ptr().cast::<()>().addr() as u64);
         TypedFrame::new(FrameHeader::new(id), Self { watch, seed: id })
     }
@@ -650,7 +728,7 @@ impl DetachFrame {
     }
 }
 
-impl Frame for DetachFrame {
+impl<S: LakeShard> Frame for DetachFrame<S> {
     fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         let Some(watch) = self.watch.upgrade() else {
             return Ok(());
@@ -672,7 +750,7 @@ impl Frame for DetachFrame {
     }
 }
 
-impl Drop for DetachFrame {
+impl<S: LakeShard> Drop for DetachFrame<S> {
     /// A frame that is dropped without having run (a lattice that discarded it) must not leave the lake
     /// attached for good: a new one goes home. A frame that is homed does not get here, and there is no other: the slot is empty.
     fn drop(&mut self) {
@@ -686,7 +764,7 @@ impl Drop for DetachFrame {
     }
 }
 
-impl LatticeSource for IdleWatch {
+impl<S: LakeShard> LatticeSource for IdleWatch<S> {
     fn add_downstream(self: Arc<Self>, downstream: Arc<dyn LatticeReceiver>) {
         let source: Arc<dyn LatticeSource> = self.clone();
         self.downstream.attach(source, downstream);
@@ -726,8 +804,18 @@ mod tests {
     #[test]
     fn two_idle_watches_spread_detach_frame_routing_hashes() {
         const PUSHES: usize = 8;
-        let watch_a = IdleWatch::new(Weak::new(), Arc::new(Admission::new()), Duration::ZERO, 1);
-        let watch_b = IdleWatch::new(Weak::new(), Arc::new(Admission::new()), Duration::ZERO, 2);
+        let watch_a = IdleWatch::<QueueIngestSink>::new(
+            Weak::new(),
+            Arc::new(Admission::new()),
+            Duration::ZERO,
+            1,
+        );
+        let watch_b = IdleWatch::<QueueIngestSink>::new(
+            Weak::new(),
+            Arc::new(Admission::new()),
+            Duration::ZERO,
+            2,
+        );
         let mut key_a = DetachFrame::new(Arc::downgrade(&watch_a));
         let mut key_b = DetachFrame::new(Arc::downgrade(&watch_b));
 
