@@ -45,16 +45,15 @@
 //!     quantum's stage releasing its pin, a gate failed from outside, the arrival of an external edge, or a drop inside
 //!     another quantum's `retire`. `retire` runs on the thread that took that frame, never inside the call that
 //!     dropped the hold, so a `retire` that panics or drops further references stays on its own frame and a chain of
-//!     quanta that hold one another concludes one frame at a time. A sink that refuses the frame (it is closing, or
-//!     full) has it end in place on the offering thread, with a flat stack (see [`StageGraph::contained_panics`]), and a
-//!     panic of `retire` there is contained.
+//!     quanta that hold one another concludes one frame at a time. A lake that no longer takes the frame (it is
+//!     closed) loses it, and with it the quantum, which can no longer retire.
 //! - **A `retire` that panics.** Java's `conclude` catches it and records it on the quantum. Here the outcome is
 //!   `retire`'s argument, so the quantum has concluded (its run is pooled again and its counts are dropped) when the
-//!   panic leaves it: in a frame of the quantum (its own last frame, the pooled `Retire` frame, a retirement frame) it
-//!   is rethrown to the executor that ran the frame, and where a refused frame ends in place (an offer the sink
-//!   refuses, a gate released into a refusing sink) it is contained, counted in [`StageGraph::contained_panics`] and its payload dropped, so the thread that
-//!   offered the frame, and the quantum it works for, go on. A frame that a [`Completions`] source cancels, or drops
-//!   with the source, ends in place only after the source completed (shutdown).
+//!   panic leaves it, and the panic is rethrown to the executor that ran the frame that concluded the quantum.
+//! - **A frame that is lost.** A [`Completions`] source that cancels a frame, or drops it with the source or on a panic
+//!   of its query, only drops it, and a dropped frame runs no lifecycle method. Every frame of a quantum that holds
+//!   one of its live counts holds it through a token whose drop fails the quantum and offers the count to the lake as
+//!   a plain value, so the quantum still retires. A lake that is closed cannot take it: the count is leaked.
 
 #![allow(
     unsafe_code,
@@ -501,7 +500,7 @@ pub trait Stage<Q, L: DeviceQueue + ?Sized = dyn DeviceQueue>: Send + Sync {
     /// - `euhedral-core`: [`AbstractExecutor::run`](euhedral_core::generics::AbstractExecutor::run) finishes every
     ///   offered [`Frame`] through exactly one finalizer ([`Frame::do_finally`] or [`Frame::do_finally_with_error`]) —
     ///   skipping `execute` for a killed [`FrameHeader`] while still calling `do_finally` — and [`FrameSink::offer`]
-    ///   either accepts a frame or hands that same frame back in `Err` (where the graph ends it in place). Every stage
+    ///   either accepts a frame or hands that same frame back in `Err` untouched. Every stage
     ///   and completion frame of both upstream and target quanta therefore accounts for its live count exactly once,
     ///   and upstream quanta drain to either submission or quiesce instead of silently dropping waiting edges.
     /// - `euhedral-data-structures`: the release-acquire slot publication of its lock-free queues
@@ -545,7 +544,7 @@ pub trait Stage<Q, L: DeviceQueue + ?Sized = dyn DeviceQueue>: Send + Sync {
     /// what the stage kept for its work, such as the host buffers a copy read, which its quantum holds (Java
     /// `StageFrame.retired`). Called once, in the retirement frame (or, for a quantum that touched no lane, in its own
     /// last frame or in one pooled frame: the conclude rule in the module documentation) on the thread that runs that
-    /// frame (a worker, or the thread that offered it to a sink that refused it), in stage order, before the quantum
+    /// frame (a worker), in stage order, before the quantum
     /// is handed to `retire`. `committed` is true only when the whole quantum succeeded and this stage submitted:
     /// publish externally visible state then, and release temporary resources either way.
     fn retired(&self, quantum: &Q, committed: bool) {
@@ -556,7 +555,7 @@ pub trait Stage<Q, L: DeviceQueue + ?Sized = dyn DeviceQueue>: Send + Sync {
 /// What a [`Gate`] releases into: a quantum's run, whatever its types.
 pub(crate) trait GateTarget: Send + Sync {
     /// Publishes `stage`, held by its gate, once: a gate already spent (released or failed) does nothing. A lake
-    /// that no longer takes frames ends the stage in place, so the held count is always dropped.
+    /// that no longer takes frames loses the stage: the quantum cannot retire, and the held count is leaked.
     fn release_gate(self: Arc<Self>, stage: StageId);
 
     /// Fails the quantum with `error` and drops `stage`'s held count: the stage never runs. Once, as `release_gate`.
@@ -748,8 +747,7 @@ enum Ends {
 ///
 /// Dropping the last reference of a quantum that ended runs no `retire` on the dropping thread: the quantum concludes in
 /// one pooled frame (and a quantum's state may hold references of earlier quanta, which then conclude in their own
-/// frames, one after another). A sink that refuses the frame (it is closing, or full) has it end in place on the
-/// dropping thread, and a panic of `retire` there is contained.
+/// frames, one after another). A lake that no longer takes the frame (it is closed) loses it.
 pub struct QuantumRef {
     /// The pinned quantum; taken by the drop, which lets go of one hold.
     run: Option<Arc<dyn Upstream>>,
@@ -789,7 +787,7 @@ impl fmt::Debug for QuantumRef {
 /// **Derivation from lower-crate guarantees.** This follows from `euhedral-core`'s single-finalizer frame lifecycle
 /// ([`AbstractExecutor::run`](euhedral_core::generics::AbstractExecutor::run) calls [`Frame::do_finally`] or
 /// [`Frame::do_finally_with_error`] once per frame, including killed frames, and [`FrameSink::offer`] returns any
-/// refused frame in `Err` to be ended in place) and `euhedral-data-structures`'s release-acquire queue publication
+/// refused frame in `Err`, untouched) and `euhedral-data-structures`'s release-acquire queue publication
 /// ([`MpmcQueue`] run/frame pools and [`MpscQueue`](euhedral_data_structures::queues::MpscQueue) sinks/completions),
 /// together with `StageGraph`'s `Release`/`AcqRel` live count (`roots + 1 + edges` at `start`, decremented on arrival
 /// or when its killable completion marker frames finish) and each upstream stage's `AcqRel`-sealed `TakeAllStack`
@@ -1319,7 +1317,8 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
         let edges = match run.stage_externals(external) {
             Ok(edges) => edges,
             Err(error) => {
-                let _ = self.runs.recycle(run);
+                let pool = &self.runs;
+                let _ = pool.recycle(run);
                 return Err(StartError { quantum, error });
             }
         };
@@ -1450,6 +1449,10 @@ impl Backend {
     }
 
     /// Queues `work` where `hash` selects, or hands it back when no quantum is admitted or the lane has completed.
+    #[expect(
+        clippy::result_large_err,
+        reason = "a refusal hands the work back by value: boxing it would allocate on every offer of the hot path"
+    )]
     fn offer_work(&self, hash: u64, work: StageWork) -> Result<(), StageWork> {
         match self {
             Self::Lake(lake) => lake.offer_work(hash, work),
@@ -2121,7 +2124,8 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
             });
         }
         self.lanes.clear();
-        let _ = self.home.recycle(self.clone());
+        let pool = &self.home;
+        let _ = pool.recycle(self.clone());
     }
 
     /// Validates and stages `external` into this run's pooled slots before any frame or reference is published.
@@ -3745,18 +3749,10 @@ trait Stepping: Send + Sync {
 /// Every normal end takes the run out first ([`take`](Self::take)), and then drops the count itself. A frame that is
 /// dropped while it still holds a count (a source gave it up, the lattice that held it closed) cannot drop the count
 /// where it is: the drop fails the quantum and hands the count to a [`StageWork::Release`], whose frame drops it.
+#[derive(Default)]
 struct Live {
     run: Option<Arc<dyn Stepping>>,
     counted: bool,
-}
-
-impl Default for Live {
-    fn default() -> Self {
-        Self {
-            run: None,
-            counted: false,
-        }
-    }
 }
 
 impl Live {
@@ -3976,10 +3972,7 @@ struct Park;
 
 impl FrameSink for Park {
     fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
-        let mut frame = match frame.downcast::<GraphFrame>() {
-            Ok(frame) => frame,
-            Err(frame) => return Err(frame),
-        };
+        let mut frame = frame.downcast::<GraphFrame>()?;
         let step = frame.stepper_mut();
         let (Some(run), Some(wait)) = (step.live.run().cloned(), step.wait.clone()) else {
             return Err(frame.into_box());
@@ -4307,7 +4300,7 @@ mod loom_tests {
 /// The port of the upstream `StageGraphTest`, `StageGraphHostStageTest` and
 /// `CrossGraphEdgesTest` (the parts that apply: CUDA capture, transfer lanes, workspaces and graph
 /// recycling have no counterpart here). Frames are run by hand, the way an executor runs them, from
-/// the stage sink and the completions.
+/// the graph's lake and the completions.
 #[cfg(all(test, not(loom)))]
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64};
