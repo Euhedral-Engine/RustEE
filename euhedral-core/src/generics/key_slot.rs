@@ -27,7 +27,8 @@
 //! pushes the key shows the handle productive for that service only; the next request, which pushes nothing, shows it
 //! empty again, because a request's only evidence of productivity is that it issued frames.
 
-use crate::frames::{Frame, FrameHead, TypedFrame};
+use crate::frames::{Frame, FrameBox, FrameHead, TypedFrame};
+use euhedral_data_structures::queues::CompactPointer;
 use std::marker::PhantomData;
 use std::ptr;
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
@@ -37,7 +38,7 @@ use std::time::{Duration, Instant};
 ///
 /// The slot owns the key it holds and frees it when it drops. A key that is away is owned by whoever
 /// took it, and its holder either homes it again or drops it.
-pub struct KeySlot<K: Frame> {
+pub struct KeySlot<K> {
     home: AtomicPtr<FrameHead>,
     /// The slot owns a `TypedFrame<K>` while it holds a key.
     owns: PhantomData<TypedFrame<K>>,
@@ -222,13 +223,13 @@ impl Default for KeyPacing {
     }
 }
 
-impl<K: Frame> Drop for KeySlot<K> {
+impl<K> Drop for KeySlot<K> {
     fn drop(&mut self) {
         let key = *self.home.get_mut();
         if !key.is_null() {
             // SAFETY: the slot owns what it holds (a `TypedFrame::into_raw` allocation), and `&mut self` means no other
             // thread can take it.
-            drop(unsafe { TypedFrame::<K>::from_raw(key) });
+            drop(unsafe { <FrameBox as CompactPointer>::from_raw(key.cast()) });
         }
     }
 }
@@ -248,8 +249,8 @@ impl<K: Frame> std::fmt::Debug for KeySlot<K> {
 }
 
 // SAFETY: the slot hands a `TypedFrame<K>` from the thread that homes it to the thread that takes it, which
-// `K: Frame` (`Send`) allows; no shared reference to a `K` ever exists, so `K` needs no `Sync`.
-unsafe impl<K: Frame> Sync for KeySlot<K> {}
+// `K: Send` allows; no shared reference to a `K` ever exists, so `K` needs no `Sync`.
+unsafe impl<K: Send> Sync for KeySlot<K> {}
 
 #[cfg(test)]
 mod tests {

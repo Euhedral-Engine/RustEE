@@ -178,7 +178,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::thread::sleep(Duration::from_millis(1));
     }
 
-    graph.complete_gracefully();
     while graph.live() > 0 || completions.pending() > 0 || io.pending() > 0 {
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -200,4 +199,4 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - **Attach `io` and `completions` before `serve()`:** `EuhedralHttpServer::serve` assumes `AsyncIo` and `Completions` are already polled by `lattice` workers.
 - **Keep `lanes` alive until `completions.complete()`:** `Completions::new(&lanes)` holds `Weak<LanePool>`. If using a GPU pool (`euhedral_gpu::open_shared_lanes`), pass `&shared.queues` and keep `shared` alive past step 2 of shutdown (see [`memory-and-gpu/device-lifecycle-and-testing.md`](memory-and-gpu/device-lifecycle-and-testing.md)).
 - **Bind stream cancellation to quantum `kill`:** Passing `sender.cancel_handle().kill_switch().clone()` into `StageGraph::start` aborts unrun stages automatically if the client disconnects or sends `RST_STREAM` / `STOP_SENDING`, while dropping the returned `QuantumRef` immediately lets the quantum retire as soon as its stages finish.
-- **Drain outward-in on shutdown:** Stop intake at the edge (`server.stop`), close the graph's admission (`graph.complete_gracefully()`) and wait for `graph.live() == 0`, `completions.pending() == 0`, and `io.pending() == 0`, complete `completions` and `io`, await `lattice.is_drained()`, and only then call `lattice.close()` and drop `lanes`.
+- **Drain outward-in on shutdown:** Stop intake at the edge (`server.stop`), stop starting quanta and wait for `graph.live() == 0`, `completions.pending() == 0`, and `io.pending() == 0`, complete `completions` and `io`, await `lattice.is_drained()`, and only then call `lattice.close()` and drop `lanes`.
