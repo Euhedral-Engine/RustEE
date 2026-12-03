@@ -4,6 +4,7 @@ use crate::generics::FrameSink;
 use crate::impls::Recycler;
 use euhedral_hardware_utils::topology::CpuInfo;
 use std::fmt;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 
 /// What a stepped frame does after its current step.
@@ -40,7 +41,8 @@ pub trait Stepper: Sized + Send + 'static {
     /// The sink [`NextStep::Advance`] offers the frame to.
     fn sink(&self) -> Arc<dyn FrameSink>;
 
-    /// Hands `frame` to whatever dispatches it again once `parker`'s wait is over.
+    /// Hands `frame` to whatever dispatches it again once `parker`'s wait is over. Runs on the worker
+    /// that dispatched the frame and must not block.
     fn park(frame: TypedFrame<StepFrame<Self>>, parker: Self::Parker);
 
     /// The terminal value of a frame that cannot go on: dead, or refused by its sink.
@@ -49,10 +51,12 @@ pub trait Stepper: Sized + Send + 'static {
     /// The terminal value of a frame whose step failed with `error`.
     fn failed(&mut self, error: FrameError) -> Self::Terminal;
 
-    /// Takes what reports `terminal`, before the frame returns to its pool.
+    /// Takes what reports `terminal`, before the frame returns to its pool. Runs on the worker that
+    /// finishes the frame and must not block.
     fn take_terminal(&mut self, terminal: Self::Terminal) -> Self::AfterRecycle;
 
-    /// Reports the end, after the frame is back in its pool.
+    /// Reports the end, after the frame is back in its pool, even if returning it panicked. Runs on
+    /// the worker that finishes the frame and must not block.
     fn after_recycle(after: Self::AfterRecycle);
 
     /// Puts the stepper and `header` back to their first-step state, before the frame returns to its
@@ -115,11 +119,14 @@ impl<S: Stepper> StepFrame<S> {
         Self::finish(frame, terminal);
     }
 
-    /// Returns the frame to its pool, then reports `terminal`.
+    /// Returns the frame to its pool, then reports `terminal`, also when returning it panics.
     fn finish(mut frame: TypedFrame<Self>, terminal: S::Terminal) {
         let after = frame.stepper.take_terminal(terminal);
-        Self::recycle(frame);
+        let recycled = panic::catch_unwind(AssertUnwindSafe(|| Self::recycle(frame)));
         S::after_recycle(after);
+        if let Err(payload) = recycled {
+            panic::resume_unwind(payload);
+        }
     }
 }
 

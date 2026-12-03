@@ -3,6 +3,7 @@ use crate::flow_control::RoutingPolicy;
 use crate::frames::FrameBox;
 use crate::frames::PlacementMark;
 use crate::frames::testing::{outcome_of, run};
+use crate::ingest::reusable_slot;
 use euhedral_data_structures::pool::SinglePool;
 use euhedral_hardware_utils::topology::CpuInfo;
 use std::collections::{HashSet, VecDeque};
@@ -736,13 +737,13 @@ fn a_stage_without_input_fails() {
 }
 
 #[test]
-fn the_observer_runs_after_the_chain_is_back_and_before_the_completion() {
+fn the_outcome_is_published_after_the_chain_is_back_and_before_the_completion() {
     let sink = TestSink::new();
     let mut manager =
         PipelineFrame::<i32>::builder().compose_fanned_out(sink.clone(), |_| {}, switch());
     let events = Arc::new(Mutex::new(Vec::new()));
     let mut root = manager.get_or_create(1);
-    let outcome = OutcomeSlot::reusable(&mut SinglePool::new());
+    let outcome = reusable_slot(&mut SinglePool::new());
     let (published, completed) = (outcome.clone(), events.clone());
     root.report_to(
         Some(outcome),
@@ -763,12 +764,12 @@ fn the_observer_runs_after_the_chain_is_back_and_before_the_completion() {
     assert_eq!(
         events.lock().unwrap().len(),
         2,
-        "observers belong to one run"
+        "a report belongs to one run"
     );
 }
 
 #[test]
-fn a_recycled_chain_forgets_its_observer() {
+fn a_recycled_chain_publishes_cancelled_and_forgets_its_slot() {
     let sink = TestSink::new();
     let mut manager = PipelineFrame::<i32>::builder()
         .fan_out(|value| value)
@@ -849,7 +850,7 @@ fn chains_run_to_completion_across_worker_threads() {
     let mut outcomes = Vec::new();
     for input in 0..CHAINS {
         let mut chain = manager.get_or_create(input);
-        let outcome = OutcomeSlot::reusable(&mut SinglePool::new());
+        let outcome = reusable_slot(&mut SinglePool::new());
         chain.report_to(Some(outcome.clone()), completion.clone());
         outcomes.push(outcome);
         assert!(sink.offer(chain.into_box()).is_ok());
@@ -877,3 +878,6 @@ fn chains_run_to_completion_across_worker_threads() {
     assert!(statuses.iter().all(|status| *status == Status::Success));
     assert_eq!(statuses.len(), CHAINS as usize);
 }
+
+#[path = "../../../tests/unit/frames/pipeline.rs"]
+mod unwind;

@@ -1663,11 +1663,11 @@ struct Out {
     held: VecDeque<FrameBox>,
 }
 
-/// Gives up a reaped frame that was never handed out: sent to `dead_letters`, or dropped if none is
-/// configured. A panic from the frame's `Drop` is contained.
+/// Gives up a reaped frame that was never handed out: sent to `dead_letters` while it is alive,
+/// dropped otherwise. A panic from the frame's `Drop` is contained.
 fn give_up(frame: FrameBox, dead_letters: Option<&DeadLetterHandle>) {
     let result = catch_unwind(AssertUnwindSafe(|| match dead_letters {
-        Some(handle) => handle.send(frame, DeadLetterReason::SourceDropped),
+        Some(handle) if frame.is_alive() => handle.send(frame, DeadLetterReason::SourceDropped),
         _ => drop(frame),
     }));
     if let Err(panic) = result {
