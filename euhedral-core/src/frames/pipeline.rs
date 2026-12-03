@@ -10,10 +10,32 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-type Value = Box<dyn Any + Send>;
-type StageFn = Arc<dyn Fn(Value) -> Result<Value, FrameError> + Send + Sync>;
+/// Where a chain keeps the value between two stages: an `Option<T>` the stage that makes the value
+/// fills and the stage that uses it empties, so a chain allocates its slots once, not per stage.
+type Slot = Box<dyn Any + Send>;
+/// Takes the value from the first slot and puts the result in the second.
+type StageFn = Arc<
+    dyn Fn(&mut (dyn Any + Send), &mut (dyn Any + Send)) -> Result<(), FrameError> + Send + Sync,
+>;
 type Filter = Arc<dyn Fn(&(dyn Any + Send)) -> bool + Send + Sync>;
-type Terminal = Box<dyn Fn(Value) + Send + Sync>;
+/// Takes the output from its slot.
+type Terminal = Box<dyn Fn(&mut (dyn Any + Send)) + Send + Sync>;
+
+/// How to make and empty the slot of one value type.
+#[derive(Clone, Copy)]
+struct SlotKind {
+    make: fn() -> Slot,
+    clear: fn(&mut (dyn Any + Send)),
+}
+
+impl SlotKind {
+    fn of<T: Send + 'static>() -> Self {
+        Self {
+            make: || Box::new(None::<T>),
+            clear: |slot| *downcast_mut::<Option<T>>(slot) = None,
+        }
+    }
+}
 
 /// The seed an unordered first stage is randomized with until its factory gives it its own.
 const ROOT_SEED: u64 = 17;
@@ -70,6 +92,8 @@ struct Stage {
 struct Definition {
     /// The transforms, then the terminal stage that hands the output to `consumer`.
     stages: Box<[Stage]>,
+    /// The slot of the input and then of the output of each transforming stage.
+    slots: Box<[SlotKind]>,
     consumer: Terminal,
     sink: Arc<dyn FrameSink>,
 }
@@ -139,7 +163,9 @@ pub struct PipelineStepper<I: Send + 'static> {
     /// The first stage's routing hash, saved while the chain is on a later stage.
     first_hash: u64,
     stage: usize,
-    data: Option<Value>,
+    slots: Box<[Slot]>,
+    /// The slot holding the value the chain runs on.
+    cursor: usize,
     filtered: bool,
     cancelled: bool,
     input: PhantomData<fn(I)>,
@@ -150,6 +176,7 @@ impl<I: Send + 'static> PipelineFrame<I> {
     pub fn builder() -> PipelineBuilder<I, I> {
         PipelineBuilder {
             stages: Vec::new(),
+            slots: vec![SlotKind::of::<I>()],
             filter: None,
             types: PhantomData,
         }
@@ -167,16 +194,18 @@ impl<I: Send + 'static> PipelineFrame<I> {
         if !definition.stages[0].ordered {
             header.randomize_hash(ROOT_SEED);
         }
-        let stepper = PipelineStepper {
+        let mut stepper = PipelineStepper {
             routing_seed,
             first_hash: id_hash,
+            slots: definition.slots.iter().map(|kind| (kind.make)()).collect(),
             definition,
             stage: 0,
-            data: Some(Box::new(input)),
+            cursor: 0,
             filtered: false,
             cancelled: false,
             input: PhantomData,
         };
+        stepper.fill(input);
         StepFrame::new(header, stepper, recycler)
     }
 
@@ -193,8 +222,12 @@ impl<I: Send + 'static> PipelineFrame<I> {
 
 impl<I: Send + 'static> PipelineStepper<I> {
     fn refill(&mut self, input: I, routing_seed: u64) {
-        self.data = Some(Box::new(input));
+        self.fill(input);
         self.routing_seed = routing_seed;
+    }
+
+    fn fill(&mut self, input: I) {
+        *downcast_mut::<Option<I>>(&mut *self.slots[0]) = Some(input);
     }
 
     /// The routing hash of `stage`, which is after the first: the chain's id hash if the stage is
@@ -219,25 +252,23 @@ impl<I: Send + 'static> Stepper for PipelineStepper<I> {
     /// on the last stage, to the consumer.
     fn execute_step(&mut self) -> Result<(), FrameError> {
         let stage = &self.definition.stages[self.stage];
-        let Some(value) = self.data.take() else {
-            return Err(FrameError::failed("pipeline stage ran without its input"));
-        };
-        let result = match &stage.function {
-            None => value,
-            Some(function) => function(value).inspect_err(|error| {
+        if let Some(function) = &stage.function {
+            let (before, after) = self.slots.split_at_mut(self.cursor + 1);
+            function(&mut *before[self.cursor], &mut *after[0]).inspect_err(|error| {
                 self.cancelled = error.is_cancelled();
-            })?,
-        };
+            })?;
+            self.cursor += 1;
+        }
+        let terminal = self.is_terminal();
+        let result = &mut *self.slots[self.cursor];
         if let Some(filter) = &stage.filter
             && !filter(&*result)
         {
             self.filtered = true;
             return Ok(());
         }
-        if self.is_terminal() {
+        if terminal {
             (self.definition.consumer)(result);
-        } else {
-            self.data = Some(result);
         }
         Ok(())
     }
@@ -288,7 +319,10 @@ impl<I: Send + 'static> Stepper for PipelineStepper<I> {
             self.stage = 0;
             header.set_routing_hash(self.first_hash);
         }
-        self.data = None;
+        self.cursor = 0;
+        for (slot, kind) in self.slots.iter_mut().zip(self.definition.slots.iter()) {
+            (kind.clear)(&mut **slot);
+        }
         self.filtered = false;
         self.cancelled = false;
     }
@@ -309,6 +343,7 @@ impl<I: Send + 'static> fmt::Debug for PipelineStepper<I> {
 /// prefix into several pipelines.
 pub struct PipelineBuilder<I, O> {
     stages: Vec<Stage>,
+    slots: Vec<SlotKind>,
     /// A filter on the input, waiting for the first stage.
     filter: Option<Filter>,
     types: PhantomData<fn(I) -> O>,
@@ -318,6 +353,7 @@ impl<I, O> Clone for PipelineBuilder<I, O> {
     fn clone(&self) -> Self {
         Self {
             stages: self.stages.clone(),
+            slots: self.slots.clone(),
             filter: self.filter.clone(),
             types: PhantomData,
         }
@@ -328,7 +364,10 @@ impl<I: Send + 'static, O: Send + 'static> PipelineBuilder<I, O> {
     /// Drops values for which `predicate` is false, ending their chains as
     /// [filtered](Outcome::Filtered). Repeated filters must all pass.
     pub fn filter_output(mut self, predicate: impl Fn(&O) -> bool + Send + Sync + 'static) -> Self {
-        let predicate: Filter = Arc::new(move |value| predicate(downcast_ref(value)));
+        let predicate: Filter = Arc::new(move |slot| {
+            let value = downcast_ref::<Option<O>>(slot).as_ref();
+            predicate(value.unwrap_or_else(|| unreachable!("a filter sees the value of its stage")))
+        });
         let slot = match self.stages.last_mut() {
             Some(last) => &mut last.filter,
             None => &mut self.filter,
@@ -384,8 +423,14 @@ impl<I: Send + 'static, O: Send + 'static> PipelineBuilder<I, O> {
                 filter: Some(filter),
             });
         }
-        let function: StageFn =
-            Arc::new(move |value| function(downcast(value)).map(|next| Box::new(next) as Value));
+        let function: StageFn = Arc::new(move |input, output| {
+            let Some(value) = downcast_mut::<Option<O>>(input).take() else {
+                return Err(FrameError::failed("pipeline stage ran without its input"));
+            };
+            *downcast_mut::<Option<N>>(output) = Some(function(value)?);
+            Ok(())
+        });
+        self.slots.push(SlotKind::of::<N>());
         self.stages.push(Stage {
             function: Some(function),
             ordered,
@@ -393,6 +438,7 @@ impl<I: Send + 'static, O: Send + 'static> PipelineBuilder<I, O> {
         });
         PipelineBuilder {
             stages: self.stages,
+            slots: self.slots,
             filter: None,
             types: PhantomData,
         }
@@ -437,7 +483,13 @@ impl<I: Send + 'static, O: Send + 'static> PipelineBuilder<I, O> {
         });
         let definition = Arc::new(Definition {
             stages: stages.into(),
-            consumer: Box::new(move |value| consumer(downcast(value))),
+            slots: self.slots.clone().into(),
+            consumer: Box::new(move |slot| {
+                let output = downcast_mut::<Option<O>>(slot).take();
+                consumer(
+                    output.unwrap_or_else(|| unreachable!("the consumer's stage filled its slot")),
+                );
+            }),
             sink,
         });
 
@@ -476,16 +528,15 @@ impl<I: Send + 'static, O: Send + 'static> PipelineBuilder<I, O> {
     }
 }
 
-fn downcast<T: 'static>(value: Value) -> T {
-    *value
-        .downcast()
-        .unwrap_or_else(|_| unreachable!("the builder types every stage's input"))
+fn downcast_mut<T: 'static>(slot: &mut (dyn Any + Send)) -> &mut T {
+    slot.downcast_mut()
+        .unwrap_or_else(|| unreachable!("the builder types every slot"))
 }
 
 fn downcast_ref<T: 'static>(value: &(dyn Any + Send)) -> &T {
     value
         .downcast_ref()
-        .unwrap_or_else(|| unreachable!("the builder types every stage's input"))
+        .unwrap_or_else(|| unreachable!("the builder types every slot"))
 }
 
 #[cfg(test)]

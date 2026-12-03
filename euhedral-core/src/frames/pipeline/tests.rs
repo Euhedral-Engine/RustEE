@@ -351,12 +351,12 @@ fn a_stage_cancelling_through_an_executor_never_publishes_its_successor() {
 #[test]
 fn a_chain_killed_before_it_runs_is_skipped_and_cancelled() {
     let sink = TestSink::new();
-    let output = results();
     let kill_switch = switch();
-    let mut manager = PipelineFrame::<i32>::builder()
-        .fan_out(|value| value + 1)
-        .compose_fanned_out(sink.clone(), collect(&output), kill_switch.clone());
-    let mut root = manager.get_or_create(1);
+    let payload = Arc::new(());
+    let mut manager = PipelineFrame::<Arc<()>>::builder()
+        .fan_out(|value| value)
+        .compose_fanned_out(sink.clone(), drop, kill_switch.clone());
+    let mut root = manager.get_or_create(payload.clone());
     let (outcome, fill) = observer();
     root.observe(fill);
     kill_switch.store(true, Ordering::Release);
@@ -365,7 +365,12 @@ fn a_chain_killed_before_it_runs_is_skipped_and_cancelled() {
     assert_eq!(status(&outcome), Some(Status::Cancelled));
     assert_eq!(sink.len(), 0);
     let returned = manager.get().unwrap();
-    assert!(returned.stepper.data.is_none());
+    assert_eq!(
+        Arc::strong_count(&payload),
+        1,
+        "the pooled chain holds no payload"
+    );
+    assert_eq!(returned.stage(), 0);
 }
 
 #[test]
@@ -692,7 +697,6 @@ fn every_ending_clears_every_payload() {
 
         assert_eq!(drops.load(Ordering::Relaxed), 2, "ending by {ending}");
         let returned = manager.get().unwrap();
-        assert!(returned.stepper.data.is_none(), "ending by {ending}");
         assert_eq!(returned.stage(), 0);
     }
 }
