@@ -110,7 +110,7 @@ struct Fixture {
 impl Fixture {
     fn new(refuse: bool) -> Self {
         Self {
-            manager: Arc::new(Mutex::new(FrameManager::new())),
+            manager: Arc::new(Mutex::new(FrameManager::with_capacity(8).unwrap())),
             sink: TestSink::new(refuse),
             log: Arc::default(),
         }
