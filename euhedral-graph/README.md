@@ -460,11 +460,11 @@ lattice.close();
 A lake is generic over its shard (`Lake<S: LakeShard>`): admission, the busy period, the idle watch and the routing by hash
 are the lake's, and the shard is what holds and delivers. `FrameLake` (`Lake`'s default, so `Lake::new` is unchanged) shards
 over queue ingest sinks. `WorkLake<W, F>` shards over `WorkShard`s, each a source with two lanes: frames that already exist
-(`Lake::offer`) go into a ready lane and are always delivered first, and work items `W` (`Lake::offer_work(routing_hash, w)`)
+(`Lake::offer`) go into a ready lane and are always delivered first, and work items `W` (`WorkLake::offer_work(routing_hash, w)`)
 wait in a queue until a worker's `request` asks for more than the ready lane holds, when the shard makes frames of the
 items through a pooled `FrameManager`. A `pull` hands out ready frames only. `WorkLake::with_factory` takes the
 `FrameFactory` of each shard's pool, given that pool's `Recycler`. A refused frame or item comes back untouched, as for any
-lake, and `complete_gracefully` makes a frame of every item still queued before the shards complete. Dropping a shard
+lake, and `complete_gracefully` stops the shards taking items, then makes frames of the queued items as workers request them before the shards complete. Dropping a shard
 drops its queued items and finishes its undelivered frames as a queue ingest sink does.
 
 ```rust,no_run

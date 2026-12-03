@@ -96,10 +96,12 @@ impl<W: Send + 'static, F: Frame> WorkShard<W, F> {
         }
     }
 
-    /// Queues `work`, or hands it back once the shard is finishing.
+    /// Queues `work`, or hands it back once the shard is finishing or has completed.
     pub fn offer_work(&self, work: W) -> Result<(), W> {
         let _hot = HotScope::enter();
-        if self.inner.finishing.load(Ordering::Acquire) {
+        if self.inner.finishing.load(Ordering::Acquire)
+            || IngestSink::is_complete(&self.inner.ready)
+        {
             return Err(work);
         }
         self.inner.work.offer(work)
@@ -165,7 +167,7 @@ impl<W: Send + 'static, F: Frame> ShardSource<W, F> {
     /// Makes frames of queued items for the demand the ready lane cannot meet from the frames it holds, and
     /// queues them behind those frames. Does nothing while another worker is inside.
     fn materialize(&self, demand: u64) {
-        if IngestSink::is_complete(&self.ready) {
+        if demand == 0 || IngestSink::is_complete(&self.ready) {
             return;
         }
         let Some(mut intake) = self.intake.try_enter() else {
@@ -177,13 +179,19 @@ impl<W: Send + 'static, F: Frame> ShardSource<W, F> {
             .demand()
             .saturating_add(demand)
             .saturating_sub(self.ready.size());
-        work.drain(
-            |item| {
-                // A lane that refuses has completed: the frame was made for nothing and goes with the item.
-                drop(self.ready.offer(manager.get_or_create(item).into_box()));
-            },
-            short,
-        );
+        for _ in 0..short {
+            let Some(item) = work.poll() else {
+                break;
+            };
+            // A lane that refuses has completed: the frame was made for nothing and goes with the item.
+            if self
+                .ready
+                .offer(manager.get_or_create(item).into_box())
+                .is_err()
+            {
+                break;
+            }
+        }
     }
 
     /// Once the shard is finishing and the work lane is empty, lets the ready lane drain and complete.
@@ -493,6 +501,44 @@ mod tests {
         assert_eq!(shard.queued_work(), 0);
         // Handed back to the caller, who decides what becomes of it.
         drop(refused);
+    }
+
+    #[test]
+    fn a_shard_the_lattice_completed_takes_no_work() {
+        let shard = shard(&Arc::default());
+        let (source, _keep) = attached(&shard);
+        source.complete();
+        assert_eq!(shard.offer_work(3), Err(3));
+        assert_eq!(shard.queued_work(), 0);
+    }
+
+    #[test]
+    fn a_finishing_shard_stays_open_while_an_item_is_queued() {
+        let log = Arc::new(Log::default());
+        let shard = shard(&log);
+        let (source, keep) = attached(&shard);
+        shard.offer_work(1).expect("the shard takes work");
+        shard.complete_gracefully();
+
+        assert_eq!(
+            source.pull(&mut |_| panic!("no frame"), &mut |_| false, 1),
+            0
+        );
+        assert!(!shard.is_complete(), "an item is still queued");
+        source.request(1);
+        assert_eq!(keep.run(), 1);
+        assert_eq!(*log.ran.lock(), [1]);
+    }
+
+    #[test]
+    fn a_request_for_nothing_makes_no_frame() {
+        let shard = shard(&Arc::default());
+        let (source, keep) = attached(&shard);
+        source.request(1);
+        shard.offer_work(1).expect("the shard takes work");
+        source.request(0);
+        assert_eq!(keep.kept(), 0);
+        assert_eq!(shard.queued_work(), 1);
     }
 
     #[test]

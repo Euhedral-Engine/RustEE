@@ -744,7 +744,7 @@ fn a_work_lake_refuses_work_and_frames_without_a_unit_and_returns_them() {
 
     drop(lake.admit().expect("a unit"));
     assert_eq!(lake.offer_work(mix(1), 42), Err(42), "the unit ended");
-    std::thread::sleep(Duration::from_millis(50));
+    // Refused means not queued: nothing was given to the lattice to run.
     assert!(sorted(&seen).is_empty());
     assert_eq!(ran.load(Ordering::Acquire), 0);
     lake.complete_gracefully();
