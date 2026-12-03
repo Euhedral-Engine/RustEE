@@ -1,10 +1,10 @@
 # End-to-End Application Wiring
 
-A complete RustEE service snaps together five components without helper threads, channels, or hot-path locks:
+A complete RustEE service snaps together these components without helper threads, channels, or hot-path locks:
 
 1. [`ControlPlaneLattice`](../../euhedral-core/src/control_plane/lattice.rs) pins one worker per CPU and schedules frames.
 2. [`AsyncIo`](../../euhedral-io/src/lib.rs) and [`Completions`](../../euhedral-graph/src/completions.rs) attach as upstream `LatticeSource`s so workers reap OS and timer/device readiness as frames.
-3. [`Lake`](../../euhedral-graph/src/lake.rs) gates frame admission by active work units (`UnitGuard`), while [`StageGraph`](../../euhedral-graph/src/stage_graph.rs) runs pooled per-request DAGs (`Quantum`) and hands `Quantum` by value to `retire`.
+3. [`StageGraph`](../../euhedral-graph/src/stage_graph.rs) runs pooled per-request DAGs (`Quantum`) on a lake of its own (each quantum is one admitted unit, counted in by `start` and out when it retires) and hands `Quantum` by value to `retire`.
 4. [`EuhedralHttpServer`](../../euhedral-net/src/server/mod.rs) accepts HTTP/1.1, HTTP/2, and HTTP/3 streams and dispatches `HttpService::execute_frame` on lattice workers.
 
 ## Complete Startup-to-Shutdown Skeleton
@@ -26,9 +26,9 @@ use euhedral_core::{
     generics::LatticeSource,
 };
 use euhedral_graph::{
-    Completions, DEFAULT_RETRY_BACKSTOP, DeviceQueue, GraphRuntime, Lake, LanePool, QuantumOutcome,
+    Completions, DEFAULT_RETRY_BACKSTOP, DeviceQueue, GraphRuntime, LanePool, QuantumOutcome,
     QueueId, RetryCounts, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageSpec,
-    Submitted, UnitGuard,
+    Submitted,
 };
 use euhedral_io::AsyncIo;
 use euhedral_net::{
@@ -55,7 +55,6 @@ impl DeviceQueue for HostLane {
 }
 
 struct Quantum {
-    _unit: UnitGuard,
     sender: ServerStreamSender,
     body: PieceChain,
 }
@@ -68,10 +67,9 @@ impl Stage<Quantum> for EchoStage {
     }
 }
 
-// HTTP Server handler: admit a work unit, open the stream, and launch a Quantum.
+// HTTP Server handler: open the stream and launch a Quantum.
 #[derive(Clone)]
 struct AppService {
-    lake: Arc<Lake>,
     graph: Arc<StageGraph<Quantum>>,
 }
 
@@ -92,13 +90,11 @@ impl HttpService for AppService {
         responder: &mut ServerResponder,
     ) -> Result<(), FrameError> {
         if let ServerInbound::Request { body, .. } = inbound {
-            let unit = self.lake.admit().map_err(FrameError::failed)?;
             let sender = responder
                 .open_stream(ResponseHead::new(200))
                 .map_err(|rej| FrameError::failed(rej.reason))?;
             let kill = sender.cancel_handle().kill_switch().clone();
             let quantum = Quantum {
-                _unit: unit,
                 sender,
                 body: std::mem::take(body),
             };
@@ -121,15 +117,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .add_upstream(io.clone())
         .map_err(|err| format!("{err:?}"))?;
 
-    // 2. Completions & Lake: wire lane readiness and active-unit admission.
+    // 2. Completions: wire lane readiness.
     let lanes = Arc::new(LanePool::new(vec![Arc::new(HostLane(QueueId::next()))]));
     let completions = Completions::new(&lanes);
     lattice
         .add_upstream(completions.clone())
         .map_err(|err| format!("{err:?}"))?;
-
-    let sinks = NonZeroUsize::new(4).unwrap();
-    let lake = Lake::new(lattice.clone(), sinks, Duration::from_secs(1));
 
     // 3. StageGraph: assemble the per-request DAG and retirement callback.
     let mut spec = StageGraphSpec::new();
@@ -139,7 +132,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         lanes: vec![],
     });
     let runtime = GraphRuntime {
-        stages: lake.clone(),
         completions: completions.clone(),
         lanes: lanes.clone(),
         retries: Arc::new(RetryCounts::default()),
@@ -149,6 +141,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         spec,
         vec![Arc::new(EchoStage)],
         runtime,
+        lattice.clone(),
+        NonZeroUsize::new(4).unwrap(),
+        Duration::from_secs(1),
         |quantum: Quantum, outcome| {
             if outcome == QuantumOutcome::Completed
                 && quantum.sender.send_pieces(quantum.body).is_ok()
@@ -166,7 +161,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..HttpServerConfig::default()
     };
     let service = AppService {
-        lake: lake.clone(),
         graph: graph.clone(),
     };
     let server = EuhedralHttpServer::serve(cfg, &lattice, &io, &completions, service)?;
@@ -184,7 +178,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::thread::sleep(Duration::from_millis(1));
     }
 
-    lake.complete_gracefully();
+    graph.complete_gracefully();
     while graph.live() > 0 || completions.pending() > 0 || io.pending() > 0 {
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -206,4 +200,4 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - **Attach `io` and `completions` before `serve()`:** `EuhedralHttpServer::serve` assumes `AsyncIo` and `Completions` are already polled by `lattice` workers.
 - **Keep `lanes` alive until `completions.complete()`:** `Completions::new(&lanes)` holds `Weak<LanePool>`. If using a GPU pool (`euhedral_gpu::open_shared_lanes`), pass `&shared.queues` and keep `shared` alive past step 2 of shutdown (see [`memory-and-gpu/device-lifecycle-and-testing.md`](memory-and-gpu/device-lifecycle-and-testing.md)).
 - **Bind stream cancellation to quantum `kill`:** Passing `sender.cancel_handle().kill_switch().clone()` into `StageGraph::start` aborts unrun stages automatically if the client disconnects or sends `RST_STREAM` / `STOP_SENDING`, while dropping the returned `QuantumRef` immediately lets the quantum retire as soon as its stages finish.
-- **Drain outward-in on shutdown:** Stop intake at the edge (`server.stop`), close `lake` admission and wait for `graph.live() == 0`, `completions.pending() == 0`, and `io.pending() == 0`, complete `completions` and `io`, await `lattice.is_drained()`, and only then call `lattice.close()` and drop `lanes`.
+- **Drain outward-in on shutdown:** Stop intake at the edge (`server.stop`), close the graph's admission (`graph.complete_gracefully()`) and wait for `graph.live() == 0`, `completions.pending() == 0`, and `io.pending() == 0`, complete `completions` and `io`, await `lattice.is_drained()`, and only then call `lattice.close()` and drop `lanes`.
