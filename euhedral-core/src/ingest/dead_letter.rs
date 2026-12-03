@@ -97,7 +97,10 @@ struct DeadLetterFrame {
 impl Frame for DeadLetterFrame {
     fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         if let Some((frame, reason)) = self.letter.take() {
-            (self.handler)(frame, reason);
+            // A frame killed since it was sent is dropped plainly, as `send` drops a dead frame.
+            if frame.is_alive() {
+                (self.handler)(frame, reason);
+            }
         }
         Ok(())
     }
