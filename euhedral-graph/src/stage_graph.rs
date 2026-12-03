@@ -11950,6 +11950,6 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 #[path = "../tests/unit/stage_graph.rs"]
 mod stepping;

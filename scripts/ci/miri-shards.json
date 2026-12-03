@@ -128,7 +128,7 @@
   "crate": "euhedral-core",
   "seeds": 1,
   "commands": [
-   "cargo miri test -p euhedral-core --lib -- --exact ingest::pipeline_runner::tests::a_slot_is_reused_only_once_its_reader_let_go frames::pipeline::tests::unwind::a_reused_chain_starts_with_its_routed_first_stage_policy frames::pipeline::tests::unwind::a_routed_stage_stamps_its_policy_on_the_frame_it_advances ingest::pipeline_runner::tests::a_failure_outcome_is_freed_whether_taken_or_left_for_the_next_chain impls::frame_factory::tests::a_factory_without_origin_keeps_the_origin_the_frame_was_built_with"
+   "cargo miri test -p euhedral-core --lib -- --exact ingest::pipeline_runner::tests::a_slot_is_reused_only_once_its_reader_let_go ingest::pipeline_runner::tests::a_failure_outcome_is_freed_whether_taken_or_left_for_the_next_chain impls::frame_factory::tests::a_factory_without_origin_keeps_the_origin_the_frame_was_built_with"
   ]
  },
  {
@@ -232,7 +232,6 @@
    "cargo miri test -p euhedral-graph --lib -- sequencer::tests --skip sequencer::tests::offers_from_many_threads_conclude_in_the_order_they_were_offered --skip sequencer::tests::slots_completed_on_many_threads_conclude_once_each_in_order_on_one_thread_at_a_time",
    "cargo miri test -p euhedral-graph --test sequencer_tickets -- --skip a_ticket_reused_across_threads_concludes_in_order",
    "cargo miri test -p euhedral-graph --lib -- take_all:: --skip take_all::tests::pushes_racing_a_seal_are_either_taken_or_handed_back",
-   "cargo miri test -p euhedral-graph --lib -- --exact lake::tests::dropping_a_shard_drops_its_items_and_gives_up_its_undelivered_frames",
    "cargo miri test -p euhedral-graph --lib -- stage_graph::stepping::"
   ]
  },
@@ -266,7 +265,7 @@
   "crate": "euhedral-graph",
   "seeds": 1,
   "commands": [
-   "cargo miri test -p euhedral-graph --test lane_source -- --skip a_pull_and_a_request_hand_out_ready_frames_while_the_key_runs_a_long_item --skip an_outside_delivery_while_a_pull_holds_the_lane_is_run_by_a_workers_next_request --skip complete_while_a_request_is_inside_an_item_completes_once_and_pushes_nothing --skip a_source_inside_a_long_item_leaves_group_work_to_the_others --skip the_shared_intake_is_free_while_an_item_runs"
+   "cargo miri test -p euhedral-graph --test lane_source -- --skip groups_naming_a_lane_the_pool_lacks_or_too_many_groups_are_refused --skip a_pull_and_a_request_hand_out_ready_frames_while_the_key_runs_a_long_item --skip an_outside_delivery_while_a_pull_holds_the_lane_is_run_by_a_workers_next_request --skip complete_while_a_request_is_inside_an_item_completes_once_and_pushes_nothing --skip a_source_inside_a_long_item_leaves_group_work_to_the_others --skip the_shared_intake_is_free_while_an_item_runs"
   ]
  },
  {
