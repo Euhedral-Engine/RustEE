@@ -784,6 +784,20 @@ fn a_recycled_chain_forgets_its_observer() {
 }
 
 #[test]
+fn a_chain_dropped_before_it_ends_publishes_cancelled() {
+    let sink = TestSink::new();
+    let mut manager = PipelineFrame::<i32>::builder()
+        .fan_out(|value| value)
+        .compose_fanned_out(sink.clone(), |_| {}, switch());
+    let mut root = manager.get_or_create(1);
+    let outcome = outcome_of(&mut root);
+    drop(root);
+
+    assert_eq!(status(&outcome), Some(Status::Cancelled));
+    assert_eq!(status(&outcome), None, "published once");
+}
+
+#[test]
 fn outcomes_report_their_status_and_failure() {
     assert_eq!(Outcome::Success.status(), Status::Success);
     assert_eq!(Outcome::Filtered.status(), Status::Filtered);
