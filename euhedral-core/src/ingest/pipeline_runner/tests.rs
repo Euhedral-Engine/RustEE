@@ -164,7 +164,7 @@ fn end_chain(slot: &Arc<OutcomeSlot>, outcome: Outcome) {
 
 #[test]
 fn a_slot_is_reused_only_once_its_reader_let_go() {
-    let mut slots = SinglePool::new();
+    let mut slots = SinglePool::with_capacity(8).unwrap();
 
     let held = reusable_slot(&mut slots);
     end_chain(&held, Outcome::Success);
@@ -192,7 +192,7 @@ fn a_slot_is_reused_only_once_its_reader_let_go() {
 
 #[test]
 fn a_failure_outcome_is_freed_whether_taken_or_left_for_the_next_chain() {
-    let mut slots = SinglePool::new();
+    let mut slots = SinglePool::with_capacity(8).unwrap();
 
     let taken = reusable_slot(&mut slots);
     end_chain(&taken, Outcome::Failed("boom".into()));
