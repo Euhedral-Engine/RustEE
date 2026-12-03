@@ -216,6 +216,33 @@ fn a_failure_outcome_is_freed_whether_taken_or_left_for_the_next_chain() {
 }
 
 #[test]
+fn a_reader_on_another_thread_takes_a_published_failure_once() {
+    let mut slots = SinglePool::with_capacity(8).unwrap();
+    let slot = reusable_slot(&mut slots);
+    let tried = AtomicBool::new(false);
+    let taken = thread::scope(|scope| {
+        scope.spawn(|| {
+            wait_until("the reader to find the slot empty", || {
+                tried.load(Ordering::Acquire)
+            });
+            end_chain(&slot, Outcome::Failed("boom".into()));
+        });
+        assert!(slot.take().is_none(), "nothing is published yet");
+        tried.store(true, Ordering::Release);
+        let mut taken = None;
+        wait_until("the published outcome", || {
+            taken = slot.take();
+            taken.is_some()
+        });
+        taken
+    });
+    let outcome = taken.unwrap();
+    assert_eq!(outcome.failure().unwrap().to_string(), "boom");
+    assert!(slot.take().is_none(), "an outcome is taken once");
+    assert!(pending(&slot));
+}
+
+#[test]
 fn a_filtered_chain_never_reaches_the_consumer() {
     let output = values();
     let mut runner = PipelineRunner::new(
