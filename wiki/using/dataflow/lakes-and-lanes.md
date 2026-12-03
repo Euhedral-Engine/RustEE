@@ -29,7 +29,7 @@ When a device submitter has single-owner `&mut` semantics (such as `euhedral_gpu
 ### Delivery and Execution Contract
 
 - **Non-blocking delivery:** Any thread calls `intakes.deliver(item, Deliver::Lane(id))` (per-lane FIFO MPSC intake) or `Deliver::Group(group_id)` (shared MPMC intake across a lane group, popped by whichever lane worker enters first). Delivery only enqueues and is safe from any thread; if the target lane completed or dropped, or the lane or group does not exist, `deliver` returns `Err(DeliveryRefused(item))` with `item` untouched so the caller can clean it up.
-- **`request(demand)` and the lane's frame:** A `request` adds `demand` (dropped when another worker is inside), hands out ready frames within it and, when the lane has work, pushes a frame of its own to its receiver. That frame runs on a worker: it runs the retirements that arrived, checks hardware state once (`LaneState::check`), executes all ready [`LaneWork`](../../../euhedral-graph/src/lane_source/mod.rs) items (released waiting items -> per-lane intake -> group shared intake, with no artificial item budget) and hands out the frames the items made within that demand. A receiver must run the frames it is pushed.
+- **`request(demand)`:** Workers call it. It hands out up to `demand` ready frames and pushes the lane's work to its receiver, which must run the frames it is pushed.
 - **`LaneWork::run` outcomes:**
   - `Outcome::Submitted { retire }`: the lane records a `Marker` (if needed), optionally arms a retirement when `retire == true`, and calls `then(marker, cx)` where the item delivers downstream work or queues output frames via `cx.ready(frame)`.
   - `Outcome::Finished`: host-side or no-op completion with no new marker; calls `then(None, cx)`.
