@@ -744,7 +744,7 @@ fn without_comments(text: &str) -> String {
 /// call text, times it occurs there). No name decides this: a type can be renamed, aliased or shadowed by a generic
 /// parameter, so only these spellings in these files pass, and `listed_calls_occur_as_often_as_listed` fails when one
 /// moves or goes, so the list cannot go stale. Clippy's ban, which names the frame types, covers every call on a frame.
-const ALLOWED_RECYCLES: [(&str, &str, usize); 5] = [
+const ALLOWED_RECYCLES: [(&str, &str, usize); 6] = [
     (
         "euhedral-graph/src/stage_graph.rs",
         "SharedPool::recycle(&self.runs, run)",
@@ -753,6 +753,11 @@ const ALLOWED_RECYCLES: [(&str, &str, usize); 5] = [
     (
         "euhedral-graph/src/stage_graph.rs",
         "PoolRecycler::recycle(&self.home, self.clone())",
+        1,
+    ),
+    (
+        "euhedral-graph/src/sequencer.rs",
+        "PoolRecycler::recycle(&tickets, ticket.clone())",
         1,
     ),
     (

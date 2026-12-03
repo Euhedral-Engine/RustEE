@@ -5,9 +5,8 @@
 //! plain `Vec<T>` and only touch shared atomics once per drained batch.
 //!
 //! [`SharedPool<T>`] serves concurrent callers (`&self` checkout) over a bounded [`MpmcQueue<T>`],
-//! retrying [`Consumer::poll`] up to [`TAKE_TRIES`] times while the queue reports remaining items so
-//! a contended consumer try-lock or an in-flight producer publication retries rather than allocating
-//! a fresh object.
+//! polling [`Consumer::poll`] once per checkout: a contended consumer try-lock or an in-flight
+//! producer publication is a miss that returns at once, and the caller constructs a fresh object.
 //!
 //! Items return from any thread through [`PoolRecycler<T>`], which holds only a weak reference to
 //! the return queue's producer. Returning an item to a full or dropped pool drops the item and
@@ -37,10 +36,6 @@ pub const DEFAULT_CAPACITY: usize = 8_192;
 /// Maximum batch drained from [`SinglePool`]'s return queue into its local checkout buffer per
 /// refill.
 pub const MAX_BATCH: usize = 256;
-
-/// Maximum poll attempts [`SharedPool::take`] makes while the return queue is non-empty before
-/// treating an unpollable head as unavailable.
-pub const TAKE_TRIES: usize = 1 << 16;
 
 /// Largest power-of-two capacity supported by [`SinglePool::with_capacity`] and
 /// [`SharedPool::with_capacity`].
@@ -280,9 +275,9 @@ impl<T> fmt::Debug for SinglePool<T> {
 
 /// Multi-consumer bounded object pool (`&self` checkout and return from any thread).
 ///
-/// Backed by a bounded [`MpmcQueue<T>`]. When [`take`](Self::take) loses the consumer try-lock or
-/// encounters an in-flight producer slot, it retries [`Consumer::poll`] up to [`TAKE_TRIES`] times
-/// while the queue remains non-empty before giving up and returning `None`.
+/// Backed by a bounded [`MpmcQueue<T>`]. [`take`](Self::take) polls once: when it loses the consumer
+/// try-lock or meets an in-flight producer slot it returns `None` at once, and the caller constructs
+/// a fresh item.
 pub struct SharedPool<T> {
     consumer: Consumer<T, Multi>,
     producer: Arc<Producer<T, Multi>>,
@@ -346,30 +341,12 @@ impl<T> SharedPool<T> {
         recycle_outcome(self.try_recycle(item))
     }
 
-    /// Checks out one recycled item if available, retrying up to [`TAKE_TRIES`] times while the
-    /// queue reports remaining items.
+    /// Checks out one recycled item with a single poll. Returns `None` at once when the pool is empty,
+    /// another consumer holds the consumer lock, or the head slot is not yet published; it never
+    /// waits or retries.
     #[inline]
     pub fn take(&self) -> Option<T> {
-        if let Some(item) = self.consumer.poll() {
-            return Some(item);
-        }
-        if self.consumer.is_empty() {
-            return None;
-        }
-        self.take_contended()
-    }
-
-    #[cold]
-    fn take_contended(&self) -> Option<T> {
-        for _ in 1..TAKE_TRIES {
-            if let Some(item) = self.consumer.poll() {
-                return Some(item);
-            }
-            if self.consumer.is_empty() {
-                return None;
-            }
-        }
-        None
+        self.consumer.poll()
     }
 
     /// Checks out a recycled item or constructs a fresh one with `init` when none is available.

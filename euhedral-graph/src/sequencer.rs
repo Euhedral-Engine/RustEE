@@ -23,6 +23,7 @@
 
 use crate::sync::{AtomicU8, AtomicUsize, Ordering, UnsafeCell};
 use euhedral_data_structures::atomics::CachePadded;
+use euhedral_data_structures::pool::{PoolCapacityError, PoolRecycler, SharedPool};
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::HotScope;
 use std::fmt;
@@ -119,6 +120,9 @@ pub struct Sequencer<E: Entry + Send + 'static> {
     /// The work-in-progress count: the thread that raises it from 0 drains; the others leave their work to it.
     wip: CachePadded<AtomicUsize>,
     drained: Box<dyn Fn(&E) + Send + Sync>,
+    /// Concluded tickets waiting to be registered again: `Some` for a sequencer built by [`Sequencer::ordered`] or
+    /// [`Sequencer::ordered_with_capacity`], `None` for one built by [`Sequencer::new`].
+    tickets: Option<SharedPool<E>>,
 }
 
 // SAFETY: the consumer is used only by the thread that raised the work-in-progress count from zero (acquire on the
@@ -142,12 +146,20 @@ const ORDER_POOLED: usize = 2;
 impl<E: Entry + Send + 'static> Sequencer<E> {
     /// A sequencer that concludes each entry through `drained`, after every entry offered before it.
     pub fn new(drained: impl Fn(&E) + Send + Sync + 'static) -> Arc<Self> {
+        Self::build(drained, None)
+    }
+
+    fn build(
+        drained: impl Fn(&E) + Send + Sync + 'static,
+        tickets: Option<SharedPool<E>>,
+    ) -> Arc<Self> {
         let order = MpscQueue::<E>::with_pool(ORDER_CHUNK, ORDER_POOLED);
         Arc::new(Self {
             producer: order.producer(),
             consumer: UnsafeCell::new(order.consumer()),
             wip: CachePadded::new(AtomicUsize::new(0)),
             drained: Box::new(drained),
+            tickets,
         })
     }
 
@@ -288,6 +300,12 @@ impl<T> Ticket<T> {
         self.state.store(ABANDONED, Ordering::Release);
     }
 
+    /// Makes a concluded ticket pending again (its value is already taken). Only the concluding thread does, once,
+    /// before it hands the ticket to the pool.
+    fn reset(&self) {
+        self.state.store(PENDING, Ordering::Release);
+    }
+
     /// The value of a completed ticket, once; `None` for an abandoned or pending one, or after the take.
     pub fn take(&self) -> Option<T> {
         self.state
@@ -317,19 +335,70 @@ impl<E: Entry + ?Sized> Entry for Arc<E> {
     }
 }
 
+/// A capacity [`Sequencer::ordered_with_capacity`] refused, with the `emit` the caller passed, unused.
+pub struct TicketsRefused<F> {
+    /// Why the capacity was refused.
+    pub capacity: PoolCapacityError,
+    /// The function the caller passed, exactly as passed.
+    pub emit: F,
+}
+
+impl<F> fmt::Debug for TicketsRefused<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TicketsRefused")
+            .field("capacity", &self.capacity)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The tickets an [`ordered`](Sequencer::ordered) sequencer keeps for reuse unless told otherwise. Set the capacity to
+/// about the number of slots in flight at once: fewer makes `register` allocate, more holds idle tickets.
+pub const DEFAULT_TICKETS: usize = 64;
+
 impl<T: Send + 'static> Sequencer<Arc<Ticket<T>>> {
-    /// A sequencer of tickets that hands each completed value to `emit`, in offer order; abandoned tickets pass.
+    /// A sequencer of tickets that hands each completed value to `emit`, in offer order; abandoned tickets pass. It
+    /// keeps up to [`DEFAULT_TICKETS`] concluded tickets for [`register`](Self::register) to reuse.
     pub fn ordered(emit: impl Fn(T) + Send + Sync + 'static) -> Arc<Self> {
-        Self::new(move |ticket: &Arc<Ticket<T>>| {
-            if let Some(value) = ticket.take() {
-                emit(value);
-            }
-        })
+        match Self::ordered_with_capacity(emit, DEFAULT_TICKETS) {
+            Ok(sequencer) => sequencer,
+            Err(_) => unreachable!("the default ticket capacity is valid"),
+        }
     }
 
-    /// Offers a new ticket and returns its holder's handle. A caller that pools its entries offers them itself.
+    /// Like [`ordered`](Self::ordered), keeping up to `tickets` concluded tickets for reuse (rounded up to a power of
+    /// two). A concluded ticket that finds the pool full is dropped. Refuses `0` and a capacity above
+    /// [`MAX_CAPACITY`](euhedral_data_structures::pool::MAX_CAPACITY); the refusal hands `emit` back unused.
+    pub fn ordered_with_capacity<F: Fn(T) + Send + Sync + 'static>(
+        emit: F,
+        tickets: usize,
+    ) -> Result<Arc<Self>, TicketsRefused<F>> {
+        let pool = match SharedPool::with_capacity(tickets) {
+            Ok(pool) => pool,
+            Err(capacity) => return Err(TicketsRefused { capacity, emit }),
+        };
+        let tickets = pool.recycler();
+        Ok(Self::build(
+            move |ticket: &Arc<Ticket<T>>| {
+                let value = ticket.take();
+                // The ticket is pending and pooled before `emit` runs, so a panicking `emit` cannot lose it.
+                ticket.reset();
+                let _ = PoolRecycler::recycle(&tickets, ticket.clone());
+                if let Some(value) = value {
+                    emit(value);
+                }
+            },
+            Some(pool),
+        ))
+    }
+
+    /// Offers a ticket (a concluded one when the pool has it, else a new one) and returns its holder's handle. A
+    /// caller that pools its entries offers them itself.
     pub fn register(self: &Arc<Self>) -> Slot<T> {
-        let ticket = Arc::new(Ticket::new());
+        let ticket = self
+            .tickets
+            .as_ref()
+            .and_then(SharedPool::take)
+            .unwrap_or_else(|| Arc::new(Ticket::new()));
         self.offer(ticket.clone());
         Slot {
             held: Some(Held {

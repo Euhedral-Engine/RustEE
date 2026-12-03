@@ -426,7 +426,7 @@ else holds keeps the pool; the application's own operations (a stage's host comp
 `Completions::pending()` is no signal (it drops when a frame is handed out, before the frame ends).
 
 Quanta are **pooled**. `start` takes a retired quantum's state from a bounded pool and `retire` gives it back,
-as the graph's frames go back to theirs, so after warm-up a quantum allocates nothing and takes no lock of its own. (A stage
+as the graph's frames go back to theirs, so after warm-up a quantum allocates nothing and takes no lock of its own (a `start` whose pool take meets a concurrent take or return allocates one run instead). (A stage
 that returns a host completion allocates it, and a completion that waits for both a marker and a host completion
 allocates its wake-up; a retried stage's wake-up is pooled with its run, so a retry allocates nothing.) `start` takes its external edges as any iterator of `ExternalEdge`s, so
 an array or an `Option` needs no `Vec`.
@@ -547,7 +547,7 @@ an entry abandons it when it dies, or the order waits for it, and only a `Slot` 
 pools its entries allocates nothing on the whole path.
 For callers without an entry type of their own, `Sequencer::ordered(emit)` makes a sequencer of `Ticket`s that carry a
 value, and `register()` offers a ticket and returns its `Slot`: complete it with a value or abandon it (dropping it
-abandons it), from any thread. `register` allocates the ticket.
+abandons it), from any thread. A concluded ticket goes back to a pool of `DEFAULT_TICKETS` (`ordered_with_capacity(emit, n)` sets it and refuses `0`), so after warm-up `register` allocates nothing; it allocates one ticket when the pool is empty or its take meets a concurrent take or return. A refused capacity hands `emit` back in `TicketsRefused`.
 
 Fan-in needs no type of its own. The object the branches share (a record, a pair) carries a `pending` count and
 plain result fields: arming is one store of the branch count before the branches are published, each branch writes
