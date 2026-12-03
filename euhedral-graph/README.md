@@ -529,7 +529,7 @@ an entry abandons it when it dies, or the order waits for it, and only a `Slot` 
 pools its entries allocates nothing on the whole path.
 For callers without an entry type of their own, `Sequencer::ordered(emit)` makes a sequencer of `Ticket`s that carry a
 value, and `register()` offers a ticket and returns its `Slot`: complete it with a value or abandon it (dropping it
-abandons it), from any thread. `register` allocates the ticket.
+abandons it), from any thread. A concluded ticket goes back to a pool of `DEFAULT_TICKETS` (`ordered_with_capacity(emit, n)` sets it and refuses `0`), so after warm-up `register` allocates nothing; with an empty pool it allocates one ticket.
 
 Fan-in needs no type of its own. The object the branches share (a record, a pair) carries a `pending` count and
 plain result fields: arming is one store of the branch count before the branches are published, each branch writes
