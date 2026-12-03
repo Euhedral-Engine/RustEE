@@ -189,7 +189,7 @@ fn fake_lane_marks_awaits_and_retires_in_order() {
 // ---- pull, completion, drop --------------------------------------------------------------
 
 #[test]
-fn pull_hands_over_ready_frames_up_to_its_demand_and_leaves_the_bank_alone() {
+fn pull_hands_over_ready_frames_up_to_its_demand_and_stops_before_the_refused_one() {
     let rig = Rig::new(1, &[]);
     for tag in 0..5 {
         rig.deliver(rig.job(tag).frame(), rig.lane(0));
@@ -262,7 +262,7 @@ fn nothing_is_pulled_before_a_receiver_is_attached() {
 }
 
 #[test]
-fn complete_tells_the_receiver_once_and_zeroes_the_bank() {
+fn complete_tells_the_receiver_once() {
     let rig = Rig::new(1, &[]);
     rig.request(0, 5);
     assert!(!rig.sources[0].is_complete());
@@ -416,7 +416,7 @@ fn a_source_driven_only_by_request_delivers_every_frame_within_demand() {
 }
 
 #[test]
-fn demand_banked_before_the_work_is_ready_is_spent_when_it_becomes_ready() {
+fn demand_requested_before_the_work_is_ready_is_spent_when_it_becomes_ready() {
     let rig = Rig::new(1, &[]);
     rig.request(0, 5);
     assert!(rig.received(0).is_empty());
@@ -714,7 +714,7 @@ fn an_item_that_fails_in_run_ends_with_failed_and_delivers_no_successor() {
 }
 
 #[test]
-fn an_item_that_requests_its_own_source_banks_the_demand_and_is_served_after_it() {
+fn an_item_that_requests_its_own_source_keeps_the_demand_and_is_served_after_it() {
     // The key is away, so the nested request pushes nothing; the key's end serves its demand.
     let rig = Rig::new(1, &[]);
     let mut job = rig.job(1).frame();
@@ -835,8 +835,7 @@ fn a_retirement_taken_by_an_item_strands_only_that_continuation() {
 }
 
 #[test]
-fn a_request_made_by_the_consumer_of_a_pull_is_served_by_the_next_request_and_the_pull_pushes_nothing()
- {
+fn a_request_made_by_the_consumer_of_a_pull_is_dropped_and_the_pull_pushes_nothing() {
     let rig = Rig::new(1, &[]);
     rig.deliver(rig.job(1).frame(), rig.lane(0));
     rig.deliver(rig.job(2).frame(), rig.lane(0));
@@ -866,9 +865,15 @@ fn a_request_made_by_the_consumer_of_a_pull_is_served_by_the_next_request_and_th
         vec![1, 2, 3],
         "the consumer's request pushed the key, which ran item 3 and left its frame ready"
     );
-    // The next request pushes item 3's frame.
+    // Item 4's frame would go out too if the consumer's demand had been kept.
+    rig.deliver(rig.job(4).frame(), rig.lane(0));
     rig.request(0, 1);
-    assert_eq!(rig.received(0), vec![1, 3]);
+    assert_eq!(rig.probe.ran(), vec![1, 2, 3, 4]);
+    assert_eq!(
+        rig.received(0),
+        vec![1, 3],
+        "the consumer's demand was dropped"
+    );
 }
 
 #[test]
@@ -945,6 +950,24 @@ fn a_failed_arm_ends_the_item_with_failed_and_arms_nothing() {
     rig.request(0, 1);
     let tags: Vec<u64> = lock(&rig.probe.retired).iter().map(|(t, _)| *t).collect();
     assert_eq!(tags, vec![2]);
+}
+
+#[test]
+fn a_released_item_that_waits_again_stays_ahead_of_its_key() {
+    let rig = Rig::new(1, &[]);
+    rig.deliver(rig.job(1).key(7).need(1).need_again(2), rig.lane(0));
+    rig.deliver(rig.job(2).key(7), rig.lane(0));
+    rig.request(0, 1);
+    rig.gates[0].value.store(1, Ordering::SeqCst);
+    rig.request(0, 1);
+    rig.request(0, 1);
+    assert!(
+        rig.probe.ran().is_empty(),
+        "item 1 waits again and item 2 stays behind it"
+    );
+    rig.gates[0].value.store(2, Ordering::SeqCst);
+    rig.request(0, 1);
+    assert_eq!(rig.probe.ran(), vec![1, 2], "key 7 runs in delivery order");
 }
 
 #[test]
@@ -1328,7 +1351,7 @@ fn a_request_runs_no_item_and_pushes_only_the_key() {
 }
 
 #[test]
-fn the_key_runs_the_pass_and_its_frames_go_out_within_the_banked_demand() {
+fn the_key_runs_the_pass_and_its_frames_go_out_within_the_requested_demand() {
     let rig = Rig::new(1, &[]);
     rig.receivers[0].hold_keys();
     for tag in 1..=3 {

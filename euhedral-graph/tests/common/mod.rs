@@ -144,6 +144,8 @@ pub struct Job {
     pub key: Option<u64>,
     /// `run` answers `Wait(n)` until the gate reaches it.
     pub need: Option<u64>,
+    /// Once `need` is met, `run` waits again for this value.
+    pub need_again: Option<u64>,
     /// `run` answers `Submitted` (with this retire flag), or `Finished` when `None`.
     pub submit: Option<bool>,
     /// `then` queues a frame tagged with the item's tag.
@@ -174,6 +176,7 @@ impl Job {
             waits: Vec::new(),
             key: None,
             need: None,
+            need_again: None,
             submit: None,
             frame: false,
             then_deliver: None,
@@ -199,6 +202,11 @@ impl Job {
 
     pub fn need(mut self, need: u64) -> Self {
         self.need = Some(need);
+        self
+    }
+
+    pub fn need_again(mut self, need: u64) -> Self {
+        self.need_again = Some(need);
         self
     }
 
@@ -286,6 +294,10 @@ impl LaneWork<FakeLane, Gate> for Job {
         {
             return Outcome::Wait(need);
         }
+        if let Some(need) = self.need_again.take() {
+            self.need = Some(need);
+            return Outcome::Wait(need);
+        }
         for &marker in &self.waits {
             if cx.bridges(marker) {
                 lock(&self.probe.bridged).push((self.tag, marker));
@@ -299,7 +311,7 @@ impl LaneWork<FakeLane, Gate> for Job {
             let _ = cx.submitter().arm_retirement().unwrap();
         }
         if let Some(source) = &self.reenter {
-            // The claim is taken: a pull hands over nothing, a request banks its demand.
+            // Nothing is ready yet: a pull hands over nothing, a request adds its demand.
             assert_eq!(source.pull(&mut |_| {}, &mut |_| false, 5), 0);
             source.request(1);
         }

@@ -761,9 +761,7 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LatticeSource for LaneSourc
             return 0;
         }
         let started = Instant::now();
-        // The lattice serializes `pull` and `request`, so the claim is free. A caller that finds it
-        // taken (a call from inside the consumer, or a caller that is not a worker) hands over
-        // nothing, as the ingest sinks' `pull` does when their drain is taken.
+        // Another caller inside the hand-out side: hand over nothing.
         let Some(mut out) = self.out.try_enter() else {
             return 0;
         };
