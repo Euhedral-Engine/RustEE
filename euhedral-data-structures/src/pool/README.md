@@ -1,6 +1,6 @@
 # pool
 
-Bounded, lock-free object pools. Thread safe: any thread may return items; `SinglePool` checks
+Bounded object pools. Thread safe: any thread may return items; `SinglePool` checks
 out from its owner only, `SharedPool` from any thread.
 
 ## Types
@@ -19,7 +19,7 @@ out from its owner only, `SharedPool` from any thread.
 use std::sync::Arc;
 use euhedral_data_structures::pool::{PoolCapacityError, Pooled, SharedPool, SinglePool};
 
-// Single-owner checkout with multi-producer returns and local batch draining.
+// Single-owner checkout; any thread may return items.
 let mut single = SinglePool::<Box<Vec<u8>>>::with_capacity(4).unwrap();
 assert_eq!(single.capacity(), 4);
 
@@ -34,7 +34,7 @@ assert!(reused.is_empty());
 assert!(reused.capacity() >= 64);
 assert!(reused.recycle());
 
-// Shared multi-consumer pool of `Send + Sync` boxed state (usable behind `Arc<Pooled<T>>`).
+// Shared pool; a `Pooled` can sit behind an `Arc`.
 let shared = SharedPool::<Box<Vec<u64>>>::with_capacity(8).unwrap();
 let item: Pooled<Vec<u64>> = shared.get_or_create_pooled(|| vec![1, 2, 3], Vec::clear);
 let shared_view: Arc<Pooled<Vec<u64>>> = Arc::new(item);
