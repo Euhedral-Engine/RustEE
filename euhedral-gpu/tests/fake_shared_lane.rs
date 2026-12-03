@@ -12,6 +12,7 @@ use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::impls::DefaultExecutor;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use euhedral_core::frames::Failure;
 use euhedral_core::frames::{DummyFrame, FrameBox};
@@ -23,9 +24,9 @@ use euhedral_gpu::{
     POISONED_STATUS, SharedLanes, StreamOptions, open_shared_lanes,
 };
 use euhedral_graph::{
-    Completions, ControlError, DEFAULT_RETRY_BACKSTOP, DeviceQueue, EdgeKind, GraphRuntime,
-    LaneControl, LaneId, Marker, QuantumOutcome, RetireCell, Stage, StageCx, StageError,
-    StageGraph, StageGraphSpec, StageSpec, Submitted,
+    Completions, ControlError, DeviceQueue, EdgeKind, GraphRuntime, LaneControl, LaneId, Marker,
+    QuantumOutcome, RetireCell, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageSpec,
+    Submitted,
 };
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -472,13 +473,14 @@ impl Fixture {
 
     /// Runs device and frames until nothing moves.
     fn settle(&self) {
-        loop {
+        for _ in 0..10_000 {
             self.pump();
             if self.gpu.run_until_idle() == 0 {
                 self.pump();
                 return;
             }
         }
+        panic!("the device never went idle: work keeps being submitted");
     }
 
     fn start(&self, id: u64) {
@@ -539,7 +541,8 @@ fn fixture(
             completions: completions.clone(),
             lanes: lanes.pool.clone(),
             retries: Arc::default(),
-            retry_backstop: DEFAULT_RETRY_BACKSTOP,
+            // A retry waits for a lane's progress only: the clock never wakes it, so a slow run (Miri) cannot spin it.
+            retry_backstop: Duration::from_secs(3600),
         },
         move |q: Batch, outcome| lock(&log).push((q.id, outcome)),
     )

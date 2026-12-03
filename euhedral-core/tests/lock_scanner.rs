@@ -382,6 +382,42 @@ fn problems(path: &str, text: &str, audit: &str) -> Vec<String> {
             ));
         }
     }
+    found.extend(rebound_pool_names(path, text));
+    found
+}
+
+/// The modules that define the pool types of `POOL_RECYCLES`; the names are theirs.
+const POOL_HOMES: [&str; 2] = [
+    "euhedral-data-structures/src/pool/",
+    "euhedral-net/src/piece.rs",
+];
+
+/// The lines that rebind a pool type's name (`use X as SharedPool`, `type BufferPool = ..`): the scanner trusts the
+/// spelled name of `POOL_RECYCLES`, so a name that means another type would pass that type's `recycle` as a pool's.
+fn rebound_pool_names(path: &str, text: &str) -> Vec<String> {
+    if POOL_HOMES.iter().any(|home| path.starts_with(home)) {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let code = line.split("//").next().unwrap_or("");
+        let words: Vec<&str> = code
+            .split(|character: char| !(character.is_alphanumeric() || character == '_'))
+            .filter(|word| !word.is_empty())
+            .collect();
+        let rebound = words.windows(2).any(|pair| {
+            matches!(pair[0], "as" | "type")
+                && POOL_RECYCLES
+                    .iter()
+                    .any(|call| call.split("::").next() == Some(pair[1]))
+        });
+        if rebound {
+            found.push(format!(
+                "{path}:{}: a rename or alias of a pool type hides which type `recycle` is called on",
+                index + 1
+            ));
+        }
+    }
     found
 }
 
@@ -596,6 +632,19 @@ fn the_scan_finds_what_it_looks_for() {
     assert_eq!(check("a.rs", alias).len(), 2);
     let other = "#[allow(clippy::needless_range_loop)]\ntype Mutexes = Vec<u8>;\n";
     assert!(check("a.rs", other).is_empty());
+
+    for rebound in [
+        "use euhedral_core::impls::Recycler as PoolRecycler;\nfn f() { PoolRecycler::recycle(r, frame) }",
+        "use euhedral_core::frames::TypedFrame as SharedPool;",
+        "use euhedral_core::impls::{FrameFactory, Recycler as PoolRecycler};",
+        "type BufferPool<F> = FrameManager<D, F>;",
+        "pub(crate) type SharedPool = Recycler<F>;",
+    ] {
+        assert_eq!(check("a.rs", rebound).len(), 1, "{rebound}");
+    }
+    let spelled = "use euhedral_data_structures::pool::{PoolRecycler, SharedPool};\ntype Pools = Vec<SharedPool<u8>>;\n";
+    assert!(check("a.rs", spelled).is_empty());
+    assert!(check("euhedral-net/src/piece.rs", "type BufferPool = u8;").is_empty());
 }
 
 #[test]

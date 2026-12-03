@@ -1635,6 +1635,14 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Stepping for R
         Run::give_up(self, lost);
     }
 
+    fn count_leak(&self) {
+        self.core
+            .runtime
+            .completions
+            .leaked_unreached()
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     fn release_header(&self) -> FrameHeader {
         self.header(None, false)
     }
@@ -3765,6 +3773,8 @@ trait Stepping: Send + Sync {
     fn park(&self, wait: Wait, host: Arc<HostBack>, frame: FrameBox) -> Result<(), FrameBox>;
     /// A frame that held a live count was dropped without ending.
     fn give_up(self: Arc<Self>, lost: Kind);
+    /// A frame's claim on the quantum was leaked (counted as a source's unreached leak is).
+    fn count_leak(&self);
     /// The header of a [`Kind::Release`] frame.
     fn release_header(&self) -> FrameHeader;
 }
@@ -3884,6 +3894,27 @@ struct GraphStep {
     holds: Option<Marker>,
     /// A completion's: the slot its host completion is kept and polled in.
     host: Arc<HostBack>,
+}
+
+impl Drop for GraphStep {
+    /// A frame given up while it waits for host work that is not ready (a source cancelled it, as a registration
+    /// raced the source's completion) leaks the host work and its claim on the quantum, as a refused wait does: the
+    /// work may still run. A query that panics, or work that is ready, gives the claim up as any lost frame does.
+    fn drop(&mut self) {
+        if self.live.lost.is_none() {
+            return;
+        }
+        let Some(run) = self.live.run().cloned() else {
+            return;
+        };
+        let pending =
+            catch_unwind(AssertUnwindSafe(|| !Wake::is_ready(&*self.host))).unwrap_or(false);
+        if pending {
+            run.count_leak();
+            mem::forget(self.host.take());
+            mem::forget(mem::take(&mut self.live));
+        }
+    }
 }
 
 impl GraphStep {
@@ -4505,6 +4536,46 @@ mod tests {
         );
         assert_eq!(leaks.load(Ordering::Acquire), 1, "and the leak is counted");
         assert_eq!(graph.live(), 1);
+    }
+
+    /// A parked host wait that a source gives up (a registration raced the source's completion and was cancelled): the
+    /// frame is dropped with its host work in the slot.
+    #[test]
+    fn a_host_wait_given_up_while_its_host_work_is_not_ready_is_leaked_and_holds_its_quantum() {
+        // (host work ready, query panics): only host work that may still run holds the quantum.
+        for (ready, panics) in [(false, false), (true, false), (false, true)] {
+            let h = Harness::new(1);
+            let leaks = h.runtime.completions.leaked_unreached();
+            let token = Token::default();
+            token.0.store(ready, Ordering::Release);
+            token.1.store(panics, Ordering::Release);
+            let graph = h.graph(&[(None, &[], Act::Cpu)], &[]);
+            graph.start(1, alive(), Vec::new()).unwrap();
+            let frame = h.next_frame().expect("the root's frame");
+            let Ok(mut frame) = frame.downcast::<GraphFrame>() else {
+                panic!("a graph's frame");
+            };
+            frame.stepper_mut().host.set(Box::new(token));
+            drop(frame);
+            h.pump();
+            if ready || panics {
+                assert_eq!(
+                    leaks.load(Ordering::Acquire),
+                    0,
+                    "ready={ready} panics={panics}"
+                );
+                assert_eq!(graph.live(), 0, "ready={ready} panics={panics}");
+                assert_eq!(h.retired(1).len(), 1, "ready={ready} panics={panics}");
+            } else {
+                assert_eq!(leaks.load(Ordering::Acquire), 1, "one leak is counted");
+                assert_eq!(
+                    graph.live(),
+                    1,
+                    "host work that may still run holds the quantum"
+                );
+                assert!(h.retired(1).is_empty());
+            }
+        }
     }
 
     #[test]
@@ -5915,7 +5986,8 @@ mod tests {
 
     #[test]
     fn a_kill_while_a_retry_waits_abandons_the_stage_and_retires_killed() {
-        let h = Harness::new(1);
+        // Progress only: the backstop is an hour away, so the clock cannot wake the retry before the kill.
+        let h = Harness::with_backstop(1, Duration::from_secs(3600));
         let graph = h.graph(
             &[
                 (None, &[0], Act::Submit),

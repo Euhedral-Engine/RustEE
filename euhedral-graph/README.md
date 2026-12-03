@@ -387,7 +387,8 @@ refused marker or retirement frame and counts it in `leaked_unreached` (device w
 so it is never freed under it), and the quantum never retires and `live()` keeps counting it. A refused registration
 that waits on host work (a host completion, with or without its marker or retirement) is treated the same while the
 host work is not ready, since it may still run: the host work is leaked with the frame's claim, counted too, and holds
-the quantum. A refused registration whose waits are all done fails the quantum as `DeviceFailed`, and the quantum
+the quantum. A host frame that a source cancel gives up (a registration raced the close) while its host work is not
+ready is leaked the same way. A refused registration whose waits are all done fails the quantum as `DeviceFailed`, and the quantum
 retires; a refused wake-up (a retry) holds nothing and ends that way too. This holds for a quantum started after the close as for one in flight, and it is the
 safety rule that stays. Whether quanta retire at shutdown is the consumer's policy, not
 RustEE's: to have every quantum retire, stop starting quanta and complete `Completions` only after `live() == 0`.
