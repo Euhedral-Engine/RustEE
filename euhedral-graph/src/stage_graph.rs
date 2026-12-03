@@ -1395,7 +1395,7 @@ enum Sinks<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
 }
 
 impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Sinks<Q, L> {
-    fn admit(&self) -> Result<Option<UnitGuard<Arc<GraphShard<Q, L>>>>, GraphError> {
+    fn admit(&self) -> Result<Option<GraphUnit<Q, L>>, GraphError> {
         match self {
             Self::Lake(lake) => lake.admit().map(Some).map_err(|_| GraphError::Closed),
             Self::Single(_) => Ok(None),
@@ -1912,7 +1912,7 @@ struct Run<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
     /// Where the run goes when its quantum retires.
     home: PoolRecycler<Arc<Run<Q, L>>>,
     /// The quantum's place in the graph's lake, held until it retires.
-    unit: Owned<Option<UnitGuard<Arc<GraphShard<Q, L>>>>>,
+    unit: Owned<Option<GraphUnit<Q, L>>>,
     /// The lane its roots continue in every quantum (Java `StageGraph.home`).
     home_lane: LaneId,
     /// Read while stages run (concurrently); taken by the retirement, after every stage is done.
@@ -1992,7 +1992,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         &self,
         quantum: Q,
         kill: Arc<AtomicBool>,
-        unit: Option<UnitGuard<Arc<GraphShard<Q, L>>>>,
+        unit: Option<GraphUnit<Q, L>>,
     ) {
         // SAFETY: this thread took the run out of the pool (or made it): nothing else holds it, and the pool's queue
         // handed over every earlier access.
@@ -3710,6 +3710,7 @@ struct Work<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
 /// The one frame type of a graph, pooled: a stage, an arrival, a boundary or a retirement, by its [`Kind`].
 type GraphFrame<Q, L> = StepFrame<GraphStep<Q, L>>;
 type GraphShard<Q, L> = WorkShard<Work<Q, L>, GraphFrame<Q, L>>;
+type GraphUnit<Q, L> = UnitGuard<Arc<GraphShard<Q, L>>>;
 
 /// The steps of a graph's frame. Holds its run only while it serves one, so a pooled frame keeps nothing alive.
 struct GraphStep<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
@@ -4224,14 +4225,14 @@ mod tests {
     use super::*;
     use crate::{ControlError, DeviceQueue, LaneControl, QueueId};
 
-    fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         mutex.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// A lane whose work completes when the test says so. With `controlled`, it also takes a retirement and a wait on
     /// another lane's marker, as a driver's stream does; the retirement arrives at [`finish`](Self::finish).
     #[derive(Debug)]
-    struct HandLane {
+    pub(super) struct HandLane {
         id: QueueId,
         submitted: AtomicU64,
         completed: AtomicU64,
@@ -4544,7 +4545,7 @@ mod tests {
         }
 
         /// Completes the work up to marker `value` only (no retirement is told: for a query-only lane).
-        fn reach(&self, value: u64) {
+        pub(super) fn reach(&self, value: u64) {
             self.completed.store(value, Ordering::Release);
         }
     }
@@ -4635,7 +4636,7 @@ mod tests {
     type RanWith = (Option<u16>, Vec<(u16, u64)>);
 
     #[derive(Clone, Default)]
-    struct Token(Arc<AtomicBool>, Arc<AtomicBool>);
+    pub(super) struct Token(Arc<AtomicBool>, Arc<AtomicBool>);
 
     impl Ready for Token {
         fn is_ready(&mut self) -> bool {
@@ -4645,7 +4646,7 @@ mod tests {
     }
 
     #[derive(Clone)]
-    enum Act {
+    pub(super) enum Act {
         Submit,
         Cpu,
         Fail,
@@ -4786,22 +4787,23 @@ mod tests {
     }
 
     /// The source of each graph made through `Harness::unattached`, and how many items it queues.
-    type Graphs = Mutex<Vec<(Arc<dyn LatticeSource>, Box<dyn Fn() -> u64 + Send + Sync>)>>;
+    pub(super) type Graphs =
+        Mutex<Vec<(Arc<dyn LatticeSource>, Box<dyn Fn() -> u64 + Send + Sync>)>>;
 
-    struct Harness {
-        runtime: GraphRuntime,
+    pub(super) struct Harness {
+        pub(super) runtime: GraphRuntime,
         /// The frames the graphs' sources delivered.
         delivered: Arc<Collect>,
         /// The source of each graph made through `unattached`, and how many items it queues.
-        graphs: Arc<Graphs>,
-        hands: Vec<Arc<HandLane>>,
+        pub(super) graphs: Arc<Graphs>,
+        pub(super) hands: Vec<Arc<HandLane>>,
         log: Log,
         /// The id hashes and orderedness of the stage frames run, in order.
         headers: Mutex<Vec<(u64, bool)>>,
     }
 
     impl Harness {
-        fn new(lanes: usize) -> Self {
+        pub(super) fn new(lanes: usize) -> Self {
             Self::with_backstop(lanes, DEFAULT_RETRY_BACKSTOP)
         }
 
@@ -4865,7 +4867,7 @@ mod tests {
         }
 
         /// A graph of `stages` (name, ordered, lanes, act) and `edges`.
-        fn graph(
+        pub(super) fn graph(
             &self,
             stages: &[(Option<u64>, &[u16], Act)],
             edges: &[(usize, usize, EdgeKind)],
@@ -4987,7 +4989,7 @@ mod tests {
 
         /// The next frame to run: one a graph's source holds, else one of the completions, else one a graph's
         /// queued work makes.
-        fn next_frame(&self) -> Option<FrameBox> {
+        pub(super) fn next_frame(&self) -> Option<FrameBox> {
             let mut frame = lock(&self.delivered.0).pop_front();
             if frame.is_none() {
                 for (source, _) in lock(&self.graphs).iter() {
@@ -5026,7 +5028,7 @@ mod tests {
             true
         }
 
-        fn pump(&self) -> usize {
+        pub(super) fn pump(&self) -> usize {
             let mut ran = 0;
             while self.pump_once() {
                 ran += 1;
@@ -5034,7 +5036,7 @@ mod tests {
             ran
         }
 
-        fn finish_lanes(&self) {
+        pub(super) fn finish_lanes(&self) {
             self.hands.iter().for_each(|h| h.finish());
         }
 
@@ -5042,7 +5044,7 @@ mod tests {
             lock(&self.log).clone()
         }
 
-        fn ran(&self, q: u64) -> Vec<usize> {
+        pub(super) fn ran(&self, q: u64) -> Vec<usize> {
             self.events()
                 .into_iter()
                 .filter_map(|e| match e {
@@ -5074,7 +5076,7 @@ mod tests {
                 .collect()
         }
 
-        fn retired(&self, q: u64) -> Vec<QuantumOutcome> {
+        pub(super) fn retired(&self, q: u64) -> Vec<QuantumOutcome> {
             self.events()
                 .into_iter()
                 .filter_map(|e| match e {
@@ -5085,11 +5087,11 @@ mod tests {
         }
     }
 
-    fn run_frame(frame: FrameBox) {
+    pub(super) fn run_frame(frame: FrameBox) {
         DefaultExecutor::new().run(frame);
     }
 
-    fn alive() -> Arc<AtomicBool> {
+    pub(super) fn alive() -> Arc<AtomicBool> {
         Arc::new(AtomicBool::new(false))
     }
 
@@ -11934,3 +11936,7 @@ mod tests {
         assert_eq!(graph2.live(), 0);
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/stage_graph.rs"]
+mod stepping;
