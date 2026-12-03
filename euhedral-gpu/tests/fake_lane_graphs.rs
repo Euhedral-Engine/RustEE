@@ -13,8 +13,8 @@ use euhedral_core::impls::DefaultExecutor;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use euhedral_core::frames::FrameBox;
-use euhedral_core::generics::{FrameSink, LatticeSource};
+use euhedral_core::frames::{Failure, FrameBox};
+use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_data_structures::queues::{Consumer, MpmcQueue, Multi, Producer};
 use euhedral_gpu::fake::{FakeGpu, FakeKernel, FakeModule, FakeOp, FakeQueue};
 use euhedral_gpu::{
@@ -155,12 +155,36 @@ fn one_kernel_body_serves_every_way_to_submit_and_every_pass() {
     assert_eq!(word(&gpu, at), 1 + 10 + 100 + 100 + 1000);
 }
 
-struct Sink(Producer<FrameBox, Multi>);
+/// The receiver of the graph's source: the frames a `request` delivers wait in its queue for the workers.
+struct Collect(Producer<FrameBox, Multi>);
 
-impl FrameSink for Sink {
-    fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
-        self.0.offer(frame)
+impl LatticeTerminal for Collect {
+    fn add_upstream(&self, _: Arc<dyn LatticeSource>) {}
+}
+
+impl LatticeReceiver for Collect {
+    fn push(&self, frame: FrameBox) {
+        assert!(self.0.offer(frame).is_ok(), "the delivery queue has room");
     }
+
+    fn on_complete(&self) {}
+
+    fn on_error(&self, _: Failure) {}
+}
+
+/// A frame the graph's source holds, else one of the completions; else a request of the source, which delivers its
+/// frame to the receiver's queue.
+fn refill(source: &dyn LatticeSource, completions: &Completions) -> Option<FrameBox> {
+    let mut frame = None;
+    source.pull(&mut |f| frame = Some(f), &mut |_| false, 1);
+    if frame.is_none() {
+        completions.reap();
+        completions.pull(&mut |f| frame = Some(f), &mut |_| false, 1);
+    }
+    if frame.is_none() {
+        source.request(1);
+    }
+    frame
 }
 
 fn run_frame(frame: FrameBox) {
@@ -217,6 +241,7 @@ struct Fixture {
     gpu: Arc<FakeGpu>,
     graph: Arc<StageGraph<Batch, FakeQueue>>,
     frames: Consumer<FrameBox, Multi>,
+    source: Arc<dyn LatticeSource>,
     completions: Arc<Completions>,
     retired: Arc<Mutex<Vec<(u64, QuantumOutcome)>>>,
     cache: Arc<SharedGraphCache<FakeGpu, u32>>,
@@ -229,19 +254,7 @@ struct Fixture {
 impl Fixture {
     fn settle(&self) {
         loop {
-            loop {
-                while let Some(frame) = self.frames.poll() {
-                    run_frame(frame);
-                }
-                let mut frame = None;
-                self.completions.reap();
-                self.completions
-                    .pull(&mut |f| frame = Some(f), &mut |_| false, 1);
-                match frame {
-                    Some(frame) => run_frame(frame),
-                    None => break,
-                }
-            }
+            self.pump();
             if self.gpu.run_until_idle() == 0 {
                 return;
             }
@@ -298,11 +311,10 @@ fn fixture() -> Fixture {
             hooks: hooks.clone(),
         }) as Arc<dyn Stage<Batch, FakeQueue>>
     };
-    let graph = StageGraph::new(
+    let graph = StageGraph::new_unattached(
         spec,
         vec![stage(1, 1), stage(2, 10)],
         GraphRuntime {
-            stages: Arc::new(Sink(queue.producer())),
             completions: completions.clone(),
             lanes: lanes.pool.clone(),
             retries: Arc::default(),
@@ -311,10 +323,15 @@ fn fixture() -> Fixture {
         move |q: Batch, outcome| lock(&log).push((q.id, outcome)),
     )
     .unwrap();
+    let source = graph.source().expect("an unattached graph has a source");
+    source
+        .clone()
+        .add_downstream(Arc::new(Collect(queue.producer())));
     Fixture {
         gpu,
         graph,
         frames,
+        source,
         completions,
         retired,
         cache,
@@ -369,13 +386,13 @@ impl Fixture {
             while let Some(frame) = self.frames.poll() {
                 run_frame(frame);
             }
-            let mut frame = None;
-            self.completions.reap();
-            self.completions
-                .pull(&mut |f| frame = Some(f), &mut |_| false, 1);
-            match frame {
+            match refill(&*self.source, &self.completions) {
                 Some(frame) => run_frame(frame),
-                None => return,
+                // A request delivers its frame to the receiver's queue.
+                None => match self.frames.poll() {
+                    Some(frame) => run_frame(frame),
+                    None => return,
+                },
             }
         }
     }
