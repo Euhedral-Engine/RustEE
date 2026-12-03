@@ -39,7 +39,12 @@ filegroup(
 # The production world: the crate's defaults, as a consumer gets it.
 rust_library(
     name = "euhedral_core",
-    compile_data = glob(
+    compile_data = [
+        "//:clippy.toml",
+        "//euhedral-gpu:clippy.toml",
+        "//euhedral-graph:clippy.toml",
+        "//euhedral-io:clippy.toml",
+    ] + glob(
         [
             "README.md",
             "src/**",
@@ -93,10 +98,16 @@ rust_doc_test(
 
 rust_test(
     name = "lock_scanner_test",
-    compile_data = glob(
+    compile_data = [
+        "//:clippy.toml",
+        "//euhedral-gpu:clippy.toml",
+        "//euhedral-graph:clippy.toml",
+        "//euhedral-io:clippy.toml",
+    ] + glob(
         [
             "README.md",
             "tests/**",
+            "clippy.toml",
         ],
         exclude = ["tests/**/*.rs"],
         allow_empty = True,
@@ -132,10 +143,16 @@ rust_test(
 
 rust_test(
     name = "placement_alloc_test",
-    compile_data = glob(
+    compile_data = [
+        "//:clippy.toml",
+        "//euhedral-gpu:clippy.toml",
+        "//euhedral-graph:clippy.toml",
+        "//euhedral-io:clippy.toml",
+    ] + glob(
         [
             "README.md",
             "tests/**",
+            "clippy.toml",
         ],
         exclude = ["tests/**/*.rs"],
         allow_empty = True,
@@ -166,10 +183,16 @@ rust_test(
 
 rust_test(
     name = "shard_tick_alloc_test",
-    compile_data = glob(
+    compile_data = [
+        "//:clippy.toml",
+        "//euhedral-gpu:clippy.toml",
+        "//euhedral-graph:clippy.toml",
+        "//euhedral-io:clippy.toml",
+    ] + glob(
         [
             "README.md",
             "tests/**",
+            "clippy.toml",
         ],
         exclude = ["tests/**/*.rs"],
         allow_empty = True,

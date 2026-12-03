@@ -175,10 +175,6 @@ fn root(ws: &Workspace, aliases: &[(String, String)]) -> String {
     if let Some(file) = &ws.config_file {
         sources.push(file.clone());
     }
-    // The root's linter configuration, which a test of the workspace's lint rules reads.
-    if ws.config.exports.iter().any(|f| f == "clippy.toml") {
-        sources.push("clippy.toml".to_owned());
-    }
     sources.extend(ws.packages.iter().map(|p| format!("//{}:sources", p.dir)));
     // The files a `#[path]` names outside every member's `sources`, which the stale test reads too.
     for (owner, files) in &ws.exports {
@@ -239,7 +235,6 @@ fn sources_include(package: &Package) -> Vec<String> {
         "README.md",
         "benches/**",
         "build.rs",
-        "clippy.toml",
         "examples/**",
         "src/**",
         "tests/**",

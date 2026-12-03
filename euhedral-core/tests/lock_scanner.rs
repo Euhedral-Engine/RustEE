@@ -744,23 +744,53 @@ fn calls_lifecycle(code: &str) -> Option<&'static str> {
     })
 }
 
+/// The clippy files of the workspace by owner (`""` is the root), embedded so that the Bazel build, which derives a
+/// test's data from such paths, ships them. Another file on disk must be named here.
+const CLIPPY_FILES: [(&str, &str); 5] = [
+    ("", include_str!("../../clippy.toml")),
+    (CORE, include_str!("../clippy.toml")),
+    (
+        "euhedral-gpu",
+        include_str!("../../euhedral-gpu/clippy.toml"),
+    ),
+    (
+        "euhedral-graph",
+        include_str!("../../euhedral-graph/clippy.toml"),
+    ),
+    ("euhedral-io", include_str!("../../euhedral-io/clippy.toml")),
+];
+
 #[test]
 fn the_frame_lifecycle_ban_is_in_every_clippy_file_but_cores() {
     let manifest =
         fs::read_to_string(workspace().join("Cargo.toml")).expect("the workspace manifest");
-    let root = fs::read_to_string(workspace().join("clippy.toml")).expect("the root clippy.toml");
+    let embedded = |owner: &str| {
+        CLIPPY_FILES
+            .iter()
+            .find(|(name, _)| *name == owner)
+            .map(|(_, text)| (*text).to_owned())
+    };
+    let mut unnamed = Vec::new();
     let members: Vec<(String, Option<String>)> = parse_members(&manifest)
         .expect("a plain member list")
         .into_iter()
         .map(|member| {
-            let own = fs::read_to_string(workspace().join(&member).join("clippy.toml")).ok();
+            let own = embedded(&member);
+            let on_disk = workspace().join(&member).join("clippy.toml").is_file();
+            if own.is_some() != on_disk {
+                unnamed.push(format!(
+                    "{member}/clippy.toml: add or remove it in CLIPPY_FILES"
+                ));
+            }
             (member, own)
         })
         .collect();
+    assert!(unnamed.is_empty(), "{}", unnamed.join("\n"));
     assert!(
         members.iter().any(|(member, _)| member == CORE),
         "the workspace has no `{CORE}` member"
     );
+    let root = embedded("").expect("the root clippy.toml");
     let found = clippy_problems(&root, &members);
     assert!(found.is_empty(), "{}", found.join("\n"));
 }

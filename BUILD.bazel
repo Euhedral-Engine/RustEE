@@ -32,7 +32,6 @@ filegroup(
         "BUILD.bazel",
         "Cargo.toml",
         "bazel_gen.toml",
-        "clippy.toml",
         "//euhedral-benchmarks:sources",
         "//euhedral-core:sources",
         "//euhedral-data-structures:sources",
@@ -43,6 +42,10 @@ filegroup(
         "//euhedral-io:sources",
         "//euhedral-memory:sources",
         "//euhedral-net:sources",
+        "clippy.toml",
+        "//euhedral-gpu:clippy.toml",
+        "//euhedral-graph:clippy.toml",
+        "//euhedral-io:clippy.toml",
     ],
     visibility = ["//visibility:public"],
 )
