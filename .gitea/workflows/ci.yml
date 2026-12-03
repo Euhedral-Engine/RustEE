@@ -705,6 +705,8 @@ jobs:
         shell: bash
     env:
       AFFECTED: ${{ needs.changes.outputs.args }}
+      # Windows' revocation check does not use the egress proxy yet, so cargo's downloads fail; remove with euhedral/forge#739.
+      CARGO_HTTP_CHECK_REVOKE: "false"
     steps:
       - uses: actions/checkout@v4
 
