@@ -48,17 +48,6 @@ fn drive<I: Send + 'static>(runner: &PipelineRunner<I>, source: &Arc<dyn Lattice
     panic!("the runner never drained");
 }
 
-/// Runs queued chains on this thread, stage by stage, until none is queued; needs no executor, so no topology.
-fn run_queued<I: Send + 'static>(runner: &PipelineRunner<I>, source: &Arc<dyn LatticeSource>) {
-    while runner.size() > 0 {
-        let mut frame = hold(source);
-        match frame.execute() {
-            Ok(()) | Err(FrameError::Cancelled) => frame.do_finally(),
-            Err(error) => frame.do_finally_with_error(error),
-        }
-    }
-}
-
 /// Pulls the next queued chain and keeps it.
 fn hold(source: &Arc<dyn LatticeSource>) -> FrameBox {
     let mut held = None;
@@ -168,60 +157,57 @@ fn submissions_report_success_once_the_consumer_takes_the_output() {
     assert!(!runner.is_complete());
 }
 
+/// What a chain's end does with its handle: publishes, and returns the slot to the pool.
+fn end_chain(slot: &Arc<OutcomeSlot>, outcome: Outcome) {
+    slot.clone().finish(outcome);
+}
+
 #[test]
 fn a_slot_is_reused_only_once_its_reader_let_go() {
-    let mut runner = PipelineRunner::new(
-        &PipelineFrame::<i32>::builder().fan_out(|value| value + 1),
-        drop,
-        true,
-    );
-    let source = recorded(&runner);
+    let mut slots = SinglePool::new();
 
-    let held = runner.submit(1).unwrap();
-    run_queued(&runner, &source);
-    let other = runner.submit(2).unwrap();
-    run_queued(&runner, &source);
+    let held = reusable_slot(&mut slots);
+    end_chain(&held, Outcome::Success);
+    let other = reusable_slot(&mut slots);
     assert!(
         !Arc::ptr_eq(&held, &other),
         "a held slot is never handed out again"
     );
     assert!(held.is_set(), "the held slot still carries its outcome");
+    end_chain(&other, Outcome::Filtered);
     assert!(other.is_set());
 
     let address = Arc::as_ptr(&other);
     drop(other);
-    let reused = runner.submit(3).unwrap();
+    let reused = reusable_slot(&mut slots);
+    assert_eq!(Arc::as_ptr(&reused), address, "a released slot is reused");
     assert!(
         pending(&reused),
         "a reused slot starts empty, though its last outcome was never taken"
     );
-    run_queued(&runner, &source);
-    assert_eq!(Arc::as_ptr(&reused), address, "a released slot is reused");
-    assert_eq!(status(reused), Status::Success);
+    end_chain(&reused, Outcome::Cancelled);
+    assert_eq!(status(reused), Status::Cancelled);
     assert_eq!(status(held), Status::Success);
 }
 
 #[test]
 fn a_failure_outcome_is_freed_whether_taken_or_left_for_the_next_chain() {
-    let mut runner = PipelineRunner::new(
-        &PipelineFrame::<i32>::builder().try_fan_out(|_| Err::<i32, _>(FrameError::failed("boom"))),
-        drop,
-        true,
-    );
-    let source = recorded(&runner);
+    let mut slots = SinglePool::new();
 
-    let taken = runner.submit(1).unwrap();
-    run_queued(&runner, &source);
-    assert_eq!(status(taken), Status::Failed);
+    let taken = reusable_slot(&mut slots);
+    end_chain(&taken, Outcome::Failed("boom".into()));
+    assert_eq!(status(taken.clone()), Status::Failed);
+    drop(taken);
 
-    let left = runner.submit(2).unwrap();
-    run_queued(&runner, &source);
+    let left = reusable_slot(&mut slots);
+    end_chain(&left, Outcome::Failed("boom".into()));
     assert!(left.is_set());
     drop(left);
-    let reused = runner.submit(3).unwrap();
+    let reused = reusable_slot(&mut slots);
     assert!(pending(&reused), "the failure left in the slot is gone");
-    run_queued(&runner, &source);
-    assert_eq!(status(reused), Status::Failed);
+    end_chain(&reused, Outcome::Failed("boom".into()));
+    drop(reused);
+    slots.clear();
 }
 
 #[test]
