@@ -464,8 +464,11 @@ over queue ingest sinks. `WorkLake<W, F>` shards over `WorkShard`s, each a sourc
 wait in a queue until a worker's `request` asks for more than the ready lane holds, when the shard makes frames of the
 items through a pooled `FrameManager`. A `pull` hands out ready frames only. `WorkLake::with_factory` takes the
 `FrameFactory` of each shard's pool, given that pool's `Recycler`. A refused frame or item comes back untouched, as for any
-lake, and `complete_gracefully` stops the shards taking items, then makes frames of the queued items as workers request them before the shards complete. Dropping a shard
-drops its queued items and finishes its undelivered frames as a queue ingest sink does.
+lake, and `complete_gracefully` stops the shards taking items, then makes frames of the queued items as workers request them before the shards complete.
+The queue of work items (`WorkLane`) belongs to the lake and outlives its shards: a shard retired on idle detach leaves
+what it did not make frames of, including an item a producer pushed as it retired, to the next shard of that index. Work is
+dropped only when the lattice is closed or the lake is dropped, so a caller that wants every item run keeps its unit
+until it has sent them all. Dropping a shard finishes its undelivered ready frames as a queue ingest sink does.
 
 ```rust,no_run
 use std::num::NonZeroUsize;

@@ -238,7 +238,7 @@ pub struct Lake<S: LakeShard = QueueIngestSink> {
     /// The lattice's registry, whose epoch domain `generation` is read under.
     registry: Arc<UpstreamRegistry>,
     sinks: NonZeroUsize,
-    make_shard: Box<dyn Fn() -> S + Send + Sync>,
+    make_shard: Box<dyn Fn(usize) -> S + Send + Sync>,
     idle_release: Duration,
     admission: Arc<Admission>,
     /// The sinks attached now with their watch, or empty while none are (Java's volatile `generation`): read with
@@ -274,19 +274,20 @@ impl Lake {
         sinks: NonZeroUsize,
         idle_release: Duration,
     ) -> Arc<Self> {
-        Self::with_shards(lattice, sinks, idle_release, QueueIngestSink::new)
+        Self::with_shards(lattice, sinks, idle_release, |_| QueueIngestSink::new())
     }
 }
 
 impl<S: LakeShard> Lake<S> {
-    /// A lake of `sinks` shards, each made by `make_shard` when a busy period attaches its set. They attach
+    /// A lake of `sinks` shards, each made by `make_shard(index)` when a busy period attaches its set; a shard that is to hand what it holds to
+    /// the next generation's shard of the same index keeps it where `make_shard` can give it again. They attach
     /// to `lattice` when the first unit is admitted, not before, and detach once no unit has been admitted for
     /// `idle_release` ([`Duration::ZERO`]: they stay attached).
     pub fn with_shards(
         lattice: Arc<ControlPlaneLattice>,
         sinks: NonZeroUsize,
         idle_release: Duration,
-        make_shard: impl Fn() -> S + Send + Sync + 'static,
+        make_shard: impl Fn(usize) -> S + Send + Sync + 'static,
     ) -> Arc<Self> {
         let registry = lattice.registry().clone();
         Arc::new_cyclic(|this| Self {
@@ -487,7 +488,9 @@ impl<S: LakeShard> Lake<S> {
         self.attachments.store(id + 1, Ordering::Release);
         Generation {
             id,
-            sinks: (0..self.sinks.get()).map(|_| (self.make_shard)()).collect(),
+            sinks: (0..self.sinks.get())
+                .map(|index| (self.make_shard)(index))
+                .collect(),
             watch: (!self.idle_release.is_zero()).then(|| {
                 IdleWatch::new(
                     self.this.clone(),

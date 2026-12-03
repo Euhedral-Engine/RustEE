@@ -72,7 +72,7 @@ pub use stage_graph::{
     QuantumOutcome, QuantumRef, RetryCounts, Stage, StageCx, StageError, StageGraph,
     StageGraphSpec, StageId, StageSpec, StartError, Submitted,
 };
-pub use work_lake::{WorkLake, WorkShard};
+pub use work_lake::{WorkLake, WorkLane, WorkShard};
 
 /// Compiles and runs the examples in the crate README as doctests.
 #[cfg(doctest)]

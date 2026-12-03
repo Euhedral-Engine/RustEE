@@ -15,10 +15,19 @@
 //! watch, routing by hash. [`WorkLake::offer`] takes a ready frame by its routing hash, [`WorkLake::offer_work`] a work
 //! item by a hash the caller gives.
 //!
-//! **Finishing.** [`LakeShard::complete_gracefully`] stops the work lane taking items; the shard goes on
-//! materializing for demand until the lane is empty, then lets the ready lane drain and complete. Dropping a shard
-//! drops the items still in its work lane, and finishes the frames still in its ready lane as a
-//! [`QueueIngestSink`] does when it is dropped.
+//! **Lanes outlive shards.** The work lane of a shard index belongs to the lake, not to the shard: a [`WorkLane`]
+//! holds the [`MpscQueue`], its one consumer and the [`FrameManager`], and every generation's shard at that index
+//! shares it. A shard that retires (the lake went idle and detached it) finishes its ready lane and completes; the
+//! items still in the work lane, including one a producer pushed while the shard was retiring, wait there for the
+//! next generation's shard to make frames of them. Only one shard pops a lane at a time: the consumer sits in a
+//! [`SourceCell`], which a second shard's `request` finds entered and leaves alone.
+//!
+//! **Finishing.** [`LakeShard::complete_gracefully`] makes the shard refuse new items; it goes on materializing for
+//! demand until the lane is empty, then lets its ready lane drain and complete. The ready lane is completed only
+//! by the thread that holds the shard's gate, so a frame made of an item is never offered to a lane that has just
+//! completed. Work is lost only when the lattice is closed (a completed shard refuses what it still holds) or the
+//! lake is dropped (it owns the lanes): a caller that wants every item run keeps its unit until it has sent them.
+//! Dropping a shard finishes the frames still in its ready lane as a [`QueueIngestSink`] does when it is dropped.
 
 use std::fmt;
 use std::num::NonZeroUsize;
@@ -46,16 +55,20 @@ pub type WorkLake<W, F> = Lake<WorkShard<W, F>>;
 impl<W: Send + 'static, F: Frame> Lake<WorkShard<W, F>> {
     /// A lake of `shards` work shards, attached to `lattice` and detached as [`Lake::with_shards`] says.
     ///
-    /// Each shard makes frames with the factory `make_factory` returns for the shard's own pool: it is given the
-    /// pool's [`Recycler`], for the frames to return themselves to.
+    /// Each shard index has one [`WorkLane`] for the life of the lake, which makes frames with the factory
+    /// `make_factory` returns for the lane's own pool: it is given the pool's [`Recycler`], for the frames to return
+    /// themselves to.
     pub fn with_factory(
         lattice: Arc<ControlPlaneLattice>,
         shards: NonZeroUsize,
         idle_release: Duration,
         make_factory: impl Fn(Recycler<F>) -> FrameFactory<W, F> + Send + Sync + 'static,
     ) -> Arc<Self> {
-        Self::with_shards(lattice, shards, idle_release, move || {
-            WorkShard::new(&make_factory)
+        let lanes: Vec<Arc<WorkLane<W, F>>> = (0..shards.get())
+            .map(|_| WorkLane::new(&make_factory))
+            .collect();
+        Self::with_shards(lattice, shards, idle_release, move |index| {
+            WorkShard::new(lanes[index].clone())
         })
     }
 
@@ -66,31 +79,68 @@ impl<W: Send + 'static, F: Frame> Lake<WorkShard<W, F>> {
     }
 }
 
-/// One shard of a [`WorkLake`]. See the [module](self) documentation.
-pub struct WorkShard<W: Send + 'static, F: Frame> {
-    inner: Arc<ShardSource<W, F>>,
+/// The work of one shard index: the queue of items, its one consumer and the frame pool. The lake keeps it from one
+/// generation of shards to the next, so a retiring shard leaves its queued items to its successor.
+pub struct WorkLane<W: Send + 'static, F: Frame> {
+    work: Producer<W, Multi>,
+    /// What only the shard that holds the claim touches: one shard pops the lane at a time.
+    intake: SourceCell<Intake<W, F>>,
 }
 
-impl<W: Send + 'static, F: Frame> WorkShard<W, F> {
-    /// A shard whose frames come from the factory `make_factory` returns for the shard's own pool.
-    pub fn new(make_factory: impl FnOnce(Recycler<F>) -> FrameFactory<W, F>) -> Self {
+impl<W: Send + 'static, F: Frame> WorkLane<W, F> {
+    /// A lane whose frames come from the factory `make_factory` returns for the lane's own pool.
+    pub fn new(make_factory: impl FnOnce(Recycler<F>) -> FrameFactory<W, F>) -> Arc<Self> {
         let mut manager = FrameManager::new();
         let factory = make_factory(manager.recycler());
         manager
             .set_factory(factory)
             .expect("a new manager has no factory");
         let queue = MpscQueue::new(WORK_CHUNK);
+        Arc::new(Self {
+            work: queue.producer(),
+            intake: SourceCell::new(Intake {
+                work: queue.consumer(),
+                manager,
+            }),
+        })
+    }
+
+    /// Queues `work` for the shard that pops the lane next. A shard's own [`offer_work`](WorkShard::offer_work)
+    /// refuses once the shard finishes; the lane has no such end, since a later shard takes what it holds.
+    pub fn offer(&self, work: W) -> Result<(), W> {
+        self.work.offer(work)
+    }
+
+    /// Items waiting, give or take those being published.
+    pub fn queued(&self) -> u64 {
+        self.work.size_long()
+    }
+}
+
+impl<W: Send + 'static, F: Frame> fmt::Debug for WorkLane<W, F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkLane")
+            .field("queued", &self.queued())
+            .finish_non_exhaustive()
+    }
+}
+
+/// One shard of a [`WorkLake`]. See the [module](self) documentation.
+pub struct WorkShard<W: Send + 'static, F: Frame> {
+    inner: Arc<ShardSource<W, F>>,
+}
+
+impl<W: Send + 'static, F: Frame> WorkShard<W, F> {
+    /// A shard that takes and makes frames of the items of `lane`.
+    pub fn new(lane: Arc<WorkLane<W, F>>) -> Self {
         let ready = QueueIngestSink::new();
         let source = IngestSink::delegate(&ready);
         Self {
             inner: Arc::new(ShardSource {
                 ready,
                 source,
-                work: queue.producer(),
-                intake: SourceCell::new(Intake {
-                    work: queue.consumer(),
-                    manager,
-                }),
+                lane,
+                gate: SourceCell::new(()),
                 finishing: AtomicBool::new(false),
             }),
         }
@@ -104,12 +154,12 @@ impl<W: Send + 'static, F: Frame> WorkShard<W, F> {
         {
             return Err(work);
         }
-        self.inner.work.offer(work)
+        self.inner.lane.offer(work)
     }
 
     /// Items waiting in the work lane, give or take those being published.
     pub fn queued_work(&self) -> u64 {
-        self.inner.work.size_long()
+        self.inner.lane.queued()
     }
 }
 
@@ -132,7 +182,7 @@ impl<W: Send + 'static, F: Frame> LakeShard for WorkShard<W, F> {
     }
 
     fn complete_gracefully(&self) {
-        self.inner.finishing.store(true, Ordering::Release);
+        self.inner.finishing.store(true, Ordering::SeqCst);
         self.inner.finish_if_drained();
     }
 
@@ -158,8 +208,9 @@ struct ShardSource<W: Send + 'static, F: Frame> {
     ready: QueueIngestSink,
     /// `ready`'s source, which the ready lane's demand and delivery belong to.
     source: Arc<dyn LatticeSource>,
-    work: Producer<W, Multi>,
-    intake: SourceCell<Intake<W, F>>,
+    lane: Arc<WorkLane<W, F>>,
+    /// Held while this shard polls the lane and offers what it made to `ready`, and while it completes `ready`.
+    gate: SourceCell<()>,
     finishing: AtomicBool,
 }
 
@@ -170,7 +221,18 @@ impl<W: Send + 'static, F: Frame> ShardSource<W, F> {
         if demand == 0 || IngestSink::is_complete(&self.ready) {
             return;
         }
-        let Some(mut intake) = self.intake.try_enter() else {
+        let Some(gate) = self.gate.try_enter() else {
+            return;
+        };
+        self.fill(demand);
+        // Ordered before the finishing check in `finish_if_drained`: a completion that found the gate held is made
+        // by this thread's caller.
+        gate.release_seq_cst();
+    }
+
+    /// Makes the frames, under the gate.
+    fn fill(&self, demand: u64) {
+        let Some(mut intake) = self.lane.intake.try_enter() else {
             return;
         };
         let Intake { work, manager } = &mut *intake;
@@ -183,7 +245,7 @@ impl<W: Send + 'static, F: Frame> ShardSource<W, F> {
             let Some(item) = work.poll() else {
                 break;
             };
-            // A lane that refuses has completed: the frame was made for nothing and goes with the item.
+            // Only a lattice that completed the shard makes it refuse here, and its work is not run then.
             if self
                 .ready
                 .offer(manager.get_or_create(item).into_box())
@@ -196,9 +258,17 @@ impl<W: Send + 'static, F: Frame> ShardSource<W, F> {
 
     /// Once the shard is finishing and the work lane is empty, lets the ready lane drain and complete.
     fn finish_if_drained(&self) {
-        if self.finishing.load(Ordering::Acquire) && self.work.size_long() == 0 {
+        if !self.finishing.load(Ordering::SeqCst) {
+            return;
+        }
+        // A thread inside the gate is making frames for this lane, and finishes here when it lets go.
+        let Some(gate) = self.gate.try_enter() else {
+            return;
+        };
+        if self.lane.work.size_long() == 0 {
             self.ready.complete_gracefully();
         }
+        gate.release_seq_cst();
     }
 }
 
@@ -334,9 +404,9 @@ mod tests {
         .into_box()
     }
 
-    fn shard(log: &Arc<Log>) -> WorkShard<u64, Tag> {
+    fn lane(log: &Arc<Log>) -> Arc<WorkLane<u64, Tag>> {
         let log = log.clone();
-        WorkShard::new(move |recycler| {
+        WorkLane::new(move |recycler| {
             FrameFactory::new(
                 move |id, value| {
                     TypedFrame::new(
@@ -351,6 +421,10 @@ mod tests {
                 |value, frame: &mut TypedFrame<Tag>| frame.value = value,
             )
         })
+    }
+
+    fn shard(log: &Arc<Log>) -> WorkShard<u64, Tag> {
+        WorkShard::new(lane(log))
     }
 
     /// A receiver that keeps what the source pushes, to be run as a worker would, and the source it was told of.
@@ -569,7 +643,69 @@ mod tests {
     }
 
     #[test]
-    fn dropping_a_shard_drops_its_items_and_finishes_its_undelivered_frames() {
+    fn a_lane_keeps_its_items_for_the_next_shard_after_one_retires() {
+        let log = Arc::new(Log::default());
+        let lane = lane(&log);
+        let old = WorkShard::new(lane.clone());
+        let (old_source, _keep) = attached(&old);
+        old.complete_gracefully();
+        old_source.request(1);
+        assert!(old.is_complete(), "nothing was queued: the shard retired");
+        // The instant the producer passed the shard's refusal check before it retired.
+        lane.offer(7).expect("the lane takes work");
+        assert_eq!(old.offer_work(8), Err(8), "a retired shard takes no work");
+
+        let next = WorkShard::new(lane);
+        let (source, keep) = attached(&next);
+        source.request(1);
+        assert_eq!(keep.run(), 1);
+        assert_eq!(*log.ran.lock(), [7]);
+    }
+
+    #[test]
+    fn only_the_shard_that_holds_the_lane_pops_it() {
+        let log = Arc::new(Log::default());
+        let lane = lane(&log);
+        let (first, second) = (WorkShard::new(lane.clone()), WorkShard::new(lane.clone()));
+        let (_first_source, _first_keep) = attached(&first);
+        let (second_source, second_keep) = attached(&second);
+        lane.offer(1).expect("the lane takes work");
+
+        let popping = lane.intake.try_enter().expect("the lane is free");
+        second_source.request(1);
+        assert_eq!(second_keep.kept(), 0, "the lane is held by another shard");
+        assert_eq!(lane.queued(), 1);
+        drop(popping);
+        second_source.request(1);
+        assert_eq!(second_keep.kept(), 1);
+        assert_eq!(lane.queued(), 0);
+    }
+
+    #[test]
+    fn a_shard_completes_its_ready_lane_only_when_nobody_is_making_frames_for_it() {
+        let log = Arc::new(Log::default());
+        let shard = shard(&log);
+        let (source, _keep) = attached(&shard);
+        let making = shard.inner.gate.try_enter().expect("the gate is free");
+        shard.complete_gracefully();
+        source.request(1);
+        source.request(1);
+        assert!(
+            shard.offer(ready(1, &log)).is_ok(),
+            "a frame may be on its way to the lane, which still takes it"
+        );
+        making.release_seq_cst();
+        source.request(1);
+        source.request(1);
+        assert!(
+            shard.offer(ready(2, &log)).is_err(),
+            "the holder's release lets the lane complete"
+        );
+    }
+
+    #[test]
+    fn dropping_the_last_holder_of_a_lane_drops_its_items_and_a_shard_finishes_its_undelivered_frames()
+     {
         struct Item(Arc<AtomicU64>);
 
         impl Drop for Item {
@@ -584,16 +720,23 @@ mod tests {
 
         let dropped = Arc::new(AtomicU64::new(0));
         let log = Arc::new(Log::default());
-        let items = WorkShard::<Item, Made>::new(|_| {
+        let lane = WorkLane::<Item, Made>::new(|_| {
             FrameFactory::new(
                 |id, _item| TypedFrame::new(FrameHeader::new(id), Made),
                 |_item, _frame| {},
             )
         });
+        let items = WorkShard::new(lane.clone());
         for _ in 0..3 {
             assert!(items.offer_work(Item(dropped.clone())).is_ok());
         }
         drop(items);
+        assert_eq!(
+            dropped.load(Ordering::Acquire),
+            0,
+            "the lane still holds them"
+        );
+        drop(lane);
         assert_eq!(dropped.load(Ordering::Acquire), 3, "each item dropped once");
 
         let shard = shard(&log);
