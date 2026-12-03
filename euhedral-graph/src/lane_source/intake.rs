@@ -7,8 +7,9 @@
 //! `request` or `pull` to have the work admitted. The lane's key admits it at its next pass.
 
 use std::fmt;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 use euhedral_data_structures::queues::{Consumer, MpmcQueue, MpscQueue, Multi, Producer, Single};
@@ -33,36 +34,14 @@ pub enum Deliver {
     Group(GroupId),
 }
 
-static NEXT_INTAKES: AtomicU64 = AtomicU64::new(1);
-
-/// Why [`LaneIntakes::deliver`] refused work.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DeliveryRefusal {
-    /// The lane (or, for a group, every lane of it) completed or was dropped.
-    Closed = 0,
-    UnknownLane = 1,
-    UnknownGroup = 2,
-}
-
-/// Work [`LaneIntakes::deliver`] refused, untouched, and why.
-pub struct DeliveryRefused<W> {
-    pub reason: DeliveryRefusal,
-    pub refused: W,
-}
+/// Work [`LaneIntakes::deliver`] refused, untouched: the lane or group is unknown, or closed.
+pub struct DeliveryRefused<W>(pub W);
 
 impl<W> fmt::Debug for DeliveryRefused<W> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "DeliveryRefused({:?})", self.reason)
+        f.write_str("DeliveryRefused")
     }
 }
-
-impl<W> fmt::Display for DeliveryRefused<W> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "delivery refused: {:?}", self.reason)
-    }
-}
-
-impl<W> std::error::Error for DeliveryRefused<W> {}
 
 /// A lane the intakes do not have.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,26 +57,6 @@ pub enum LaneGroupsError {
     TooManyGroups(usize),
 }
 
-/// Groups [`LaneIntakes::new`] refused: why, and the pool, handed back.
-pub struct LaneIntakesRefused {
-    pub reason: LaneGroupsError,
-    pub pool: Arc<LanePool>,
-}
-
-impl fmt::Debug for LaneIntakesRefused {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "LaneIntakesRefused({:?})", self.reason)
-    }
-}
-
-impl fmt::Display for LaneIntakesRefused {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "lane groups refused: {:?}", self.reason)
-    }
-}
-
-impl std::error::Error for LaneIntakesRefused {}
-
 /// Delivered work and when it was delivered.
 pub(crate) struct Envelope<W> {
     pub(crate) work: W,
@@ -106,8 +65,6 @@ pub(crate) struct Envelope<W> {
 
 /// The delivery side of every lane's intakes.
 pub struct LaneIntakes<W> {
-    /// Tells this set of intakes from another, for `LaneInputs`.
-    id: u64,
     pool: Arc<LanePool>,
     /// Per lane: set when the lane's source completes or is dropped.
     closed: Box<[AtomicBool]>,
@@ -133,8 +90,7 @@ impl<W> std::fmt::Debug for LaneIntakes<W> {
 /// The taking side of one lane's intakes, for its [`LaneSource`](super::LaneSource).
 pub struct LaneInputs<W> {
     lane: LaneId,
-    /// The `LaneIntakes` these inputs belong to.
-    intakes: u64,
+    intakes: Weak<LaneIntakes<W>>,
     pub(crate) own: Consumer<Envelope<W>, Single>,
     pub(crate) shared: Option<Consumer<Envelope<W>, Multi>>,
 }
@@ -153,9 +109,8 @@ impl<W> LaneInputs<W> {
         self.lane
     }
 
-    /// The identity of the `LaneIntakes` these inputs were made with.
-    pub(crate) fn intakes_id(&self) -> u64 {
-        self.intakes
+    pub(crate) fn belongs_to(&self, intakes: &Arc<LaneIntakes<W>>) -> bool {
+        ptr::eq(self.intakes.as_ptr(), Arc::as_ptr(intakes))
     }
 }
 
@@ -163,16 +118,12 @@ impl<W> LaneIntakes<W> {
     /// Whether `lane`'s source completed or was dropped.
     pub fn is_closed(&self, lane: LaneId) -> Result<bool, UnknownLane> {
         let closed = self.closed.get(usize::from(lane.0));
-        Ok(closed.ok_or(UnknownLane(lane))?.load(Ordering::SeqCst))
+        Ok(closed.ok_or(UnknownLane(lane))?.load(Ordering::Acquire))
     }
 
     /// Closes `lane`: later deliveries to it are refused.
     pub(crate) fn close(&self, lane: LaneId) {
-        self.closed[usize::from(lane.0)].store(true, Ordering::SeqCst);
-    }
-
-    pub(crate) fn id(&self) -> u64 {
-        self.id
+        self.closed[usize::from(lane.0)].store(true, Ordering::Release);
     }
 
     /// Whether `lane`'s own intake, or its group's shared intake, holds work.
@@ -185,54 +136,35 @@ impl<W> LaneIntakes<W> {
 
 impl<W: Send + 'static> LaneIntakes<W> {
     /// One MPSC intake per lane of `pool` and one MPMC intake per group; `groups[g]` lists group
-    /// `g`'s lanes. The inputs come back in lane order: `inputs[i]` is lane `i`'s. `Err` hands the pool back.
+    /// `g`'s lanes. The inputs come back in lane order: `inputs[i]` is lane `i`'s.
     pub fn new(
-        pool: Arc<LanePool>,
+        pool: &Arc<LanePool>,
         groups: &[&[LaneId]],
-    ) -> Result<(Arc<Self>, Vec<LaneInputs<W>>), LaneIntakesRefused> {
+    ) -> Result<(Arc<Self>, Vec<LaneInputs<W>>), LaneGroupsError> {
         let lanes = pool.len();
         let mut group_of: Vec<Option<GroupId>> = vec![None; lanes];
-        let mut shared = Vec::with_capacity(groups.len());
         let mut shared_queues = Vec::with_capacity(groups.len());
         for (g, members) in groups.iter().enumerate() {
             let Ok(id) = u16::try_from(g).map(GroupId) else {
-                let reason = LaneGroupsError::TooManyGroups(groups.len());
-                return Err(LaneIntakesRefused { reason, pool });
+                return Err(LaneGroupsError::TooManyGroups(groups.len()));
             };
             for lane in *members {
-                let reason = match group_of.get_mut(usize::from(lane.0)) {
-                    None => LaneGroupsError::NotInPool(*lane),
-                    Some(Some(_)) => LaneGroupsError::InTwoGroups(*lane),
-                    Some(slot) => {
-                        *slot = Some(id);
-                        continue;
-                    }
-                };
-                return Err(LaneIntakesRefused { reason, pool });
+                match group_of.get_mut(usize::from(lane.0)) {
+                    None => return Err(LaneGroupsError::NotInPool(*lane)),
+                    Some(Some(_)) => return Err(LaneGroupsError::InTwoGroups(*lane)),
+                    Some(slot) => *slot = Some(id),
+                }
             }
-            let queue: MpmcQueue<Envelope<W>> = MpmcQueue::with_pool(CHUNK, POOLED_CHUNKS);
-            shared.push(queue.producer());
-            shared_queues.push(queue);
+            shared_queues.push(MpmcQueue::with_pool(CHUNK, POOLED_CHUNKS));
         }
-        let id = NEXT_INTAKES.fetch_add(1, Ordering::Relaxed);
-        let mut own = Vec::with_capacity(lanes);
-        let mut inputs = Vec::with_capacity(lanes);
-        for (i, group) in group_of.iter().enumerate() {
-            let queue: MpscQueue<Envelope<W>> = MpscQueue::with_pool(CHUNK, POOLED_CHUNKS);
-            own.push(queue.producer());
-            inputs.push(LaneInputs {
-                lane: LaneId(u16::try_from(i).expect("at most 64 lanes")),
-                intakes: id,
-                own: queue.consumer(),
-                shared: group.map(|g| shared_queues[usize::from(g.0)].consumer()),
-            });
-        }
+        let own_queues: Vec<MpscQueue<Envelope<W>>> = (0..lanes)
+            .map(|_| MpscQueue::with_pool(CHUNK, POOLED_CHUNKS))
+            .collect();
         let intakes = Arc::new(Self {
-            id,
             closed: (0..lanes).map(|_| AtomicBool::new(false)).collect(),
-            pool,
-            own: own.into_boxed_slice(),
-            shared: shared.into_boxed_slice(),
+            pool: pool.clone(),
+            own: own_queues.iter().map(MpscQueue::producer).collect(),
+            shared: shared_queues.iter().map(MpmcQueue::producer).collect(),
             group_of: group_of.into_boxed_slice(),
             members: groups
                 .iter()
@@ -241,6 +173,17 @@ impl<W: Send + 'static> LaneIntakes<W> {
             #[cfg(feature = "testing")]
             probes: shared_queues.iter().map(MpmcQueue::consumer).collect(),
         });
+        let inputs = own_queues
+            .iter()
+            .zip(&intakes.group_of)
+            .enumerate()
+            .map(|(i, (queue, group))| LaneInputs {
+                lane: LaneId(u16::try_from(i).expect("at most 64 lanes")),
+                intakes: Arc::downgrade(&intakes),
+                own: queue.consumer(),
+                shared: group.map(|g| shared_queues[usize::from(g.0)].consumer()),
+            })
+            .collect();
         Ok((intakes, inputs))
     }
 
@@ -252,44 +195,16 @@ impl<W: Send + 'static> LaneIntakes<W> {
     /// delivery that races the lane's closing can still land in the intake just after the lane drained it; that item
     /// is dropped with the intakes.
     pub fn deliver(&self, work: W, to: Deliver) -> Result<(), DeliveryRefused<W>> {
+        let closed = |lane: &LaneId| self.closed[usize::from(lane.0)].load(Ordering::Acquire);
         let producer = match to {
-            Deliver::Lane(lane) => {
-                let Some(producer) = self.own.get(usize::from(lane.0)) else {
-                    let reason = DeliveryRefusal::UnknownLane;
-                    return Err(DeliveryRefused {
-                        reason,
-                        refused: work,
-                    });
-                };
-                if self.closed[usize::from(lane.0)].load(Ordering::SeqCst) {
-                    let reason = DeliveryRefusal::Closed;
-                    return Err(DeliveryRefused {
-                        reason,
-                        refused: work,
-                    });
-                }
-                producer
-            }
-            Deliver::Group(group) => {
-                let Some(producer) = self.shared.get(usize::from(group.0)) else {
-                    let reason = DeliveryRefusal::UnknownGroup;
-                    return Err(DeliveryRefused {
-                        reason,
-                        refused: work,
-                    });
-                };
-                if self.members[usize::from(group.0)]
-                    .iter()
-                    .all(|&lane| self.closed[usize::from(lane.0)].load(Ordering::SeqCst))
-                {
-                    let reason = DeliveryRefusal::Closed;
-                    return Err(DeliveryRefused {
-                        reason,
-                        refused: work,
-                    });
-                }
-                producer
-            }
+            Deliver::Lane(lane) => self.own.get(usize::from(lane.0)).filter(|_| !closed(&lane)),
+            Deliver::Group(group) => self
+                .shared
+                .get(usize::from(group.0))
+                .filter(|_| !self.members[usize::from(group.0)].iter().all(closed)),
+        };
+        let Some(producer) = producer else {
+            return Err(DeliveryRefused(work));
         };
         let envelope = Envelope {
             work,

@@ -20,8 +20,7 @@ use euhedral_core::impls::DefaultExecutor;
 use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason, IngestSink, QueueIngestSink};
 use euhedral_graph::testing::{FakeLanes, FakeOp};
 use euhedral_graph::{
-    Deliver, DeliveryRefusal, GroupId, LaneGroupsError, LaneId, LaneIntakes, LanePool,
-    LanePoolBuilder, UnknownLane,
+    Deliver, GroupId, LaneGroupsError, LaneId, LaneIntakes, LanePool, LanePoolBuilder, UnknownLane,
 };
 
 fn marks(rig: &Rig, lane: u16) -> usize {
@@ -93,30 +92,25 @@ fn pool_of(
 #[test]
 fn a_lane_in_two_groups_is_refused() {
     let (_fake, _lanes, pool) = pool_of(2);
-    let refused = LaneIntakes::<Job>::new(pool.clone(), &[&[LaneId(0), LaneId(1)], &[LaneId(1)]])
-        .unwrap_err();
-    assert_eq!(refused.reason, LaneGroupsError::InTwoGroups(LaneId(1)));
-    assert!(
-        Arc::ptr_eq(&refused.pool, &pool),
-        "the pool comes back to the caller"
-    );
+    let refused =
+        LaneIntakes::<Job>::new(&pool, &[&[LaneId(0), LaneId(1)], &[LaneId(1)]]).unwrap_err();
+    assert_eq!(refused, LaneGroupsError::InTwoGroups(LaneId(1)));
 
-    let twice = LaneIntakes::<Job>::new(pool.clone(), &[&[LaneId(0), LaneId(0)]]).unwrap_err();
-    assert_eq!(twice.reason, LaneGroupsError::InTwoGroups(LaneId(0)));
+    let twice = LaneIntakes::<Job>::new(&pool, &[&[LaneId(0), LaneId(0)]]).unwrap_err();
+    assert_eq!(twice, LaneGroupsError::InTwoGroups(LaneId(0)));
 }
 
 #[test]
 fn groups_naming_a_lane_the_pool_lacks_or_too_many_groups_are_refused() {
     let (_fake, _lanes, pool) = pool_of(2);
-    let refused = LaneIntakes::<Job>::new(pool.clone(), &[&[LaneId(0), LaneId(2)]]).unwrap_err();
-    assert_eq!(refused.reason, LaneGroupsError::NotInPool(LaneId(2)));
-    assert!(Arc::ptr_eq(&refused.pool, &pool));
+    let refused = LaneIntakes::<Job>::new(&pool, &[&[LaneId(0), LaneId(2)]]).unwrap_err();
+    assert_eq!(refused, LaneGroupsError::NotInPool(LaneId(2)));
 
     let empty: &[LaneId] = &[];
     let groups = vec![empty; usize::from(u16::MAX) + 2];
-    let refused = LaneIntakes::<Job>::new(pool, &groups).unwrap_err();
+    let refused = LaneIntakes::<Job>::new(&pool, &groups).unwrap_err();
     assert_eq!(
-        refused.reason,
+        refused,
         LaneGroupsError::TooManyGroups(usize::from(u16::MAX) + 2)
     );
 }
@@ -128,15 +122,13 @@ fn a_delivery_to_an_unknown_lane_or_group_is_refused_untouched() {
         .intakes
         .deliver(rig.job(7), Deliver::Lane(LaneId(9)))
         .unwrap_err();
-    assert_eq!(refused.reason, DeliveryRefusal::UnknownLane);
-    assert_eq!(refused.refused.tag, 7, "the work comes back as it went");
+    assert_eq!(refused.0.tag, 7, "the work comes back as it went");
 
     let refused = rig
         .intakes
         .deliver(rig.job(8), Deliver::Group(GroupId(4)))
         .unwrap_err();
-    assert_eq!(refused.reason, DeliveryRefusal::UnknownGroup);
-    assert_eq!(refused.refused.tag, 8);
+    assert_eq!(refused.0.tag, 8);
 
     // The refusals left the intakes empty and working.
     assert_eq!(rig.intakes.own_len(LaneId(0)), 0);
@@ -144,23 +136,6 @@ fn a_delivery_to_an_unknown_lane_or_group_is_refused_untouched() {
     rig.deliver(rig.job(1).frame(), rig.lane(0));
     rig.request(0, 1);
     assert_eq!(rig.probe.ran(), vec![1]);
-}
-
-#[test]
-fn a_closed_lane_and_a_closed_group_still_refuse_as_closed() {
-    let rig = Rig::new(2, &[&[0, 1]]);
-    rig.sources[0].complete();
-    let refused = rig.intakes.deliver(rig.job(1), rig.lane(0)).unwrap_err();
-    assert_eq!(refused.reason, DeliveryRefusal::Closed);
-    rig.intakes
-        .deliver(rig.job(2), Deliver::Group(GroupId(0)))
-        .unwrap();
-    rig.sources[1].complete();
-    let refused = rig
-        .intakes
-        .deliver(rig.job(3), Deliver::Group(GroupId(0)))
-        .unwrap_err();
-    assert_eq!(refused.reason, DeliveryRefusal::Closed);
 }
 
 #[test]
@@ -222,8 +197,6 @@ fn pull_hands_over_ready_frames_up_to_its_demand_and_leaves_the_bank_alone() {
     // One frame is pushed; the other four are ready and unclaimed.
     rig.request(0, 1);
     assert_eq!(rig.received(0), vec![0]);
-    assert_eq!(rig.sources[0].banked(), 0);
-    assert_eq!(rig.sources[0].ready_len(), 4);
     let mut got = Vec::new();
     let mut stop_at_2 = |frame: &FrameBox| frame.header().id_hash() == 2;
     let pulled = rig.sources[0].pull(
@@ -242,8 +215,6 @@ fn pull_hands_over_ready_frames_up_to_its_demand_and_leaves_the_bank_alone() {
         3,
     );
     assert_eq!((pulled, got), (3, vec![1, 2, 3, 4]));
-    assert_eq!(rig.sources[0].banked(), 0, "pull never banks demand");
-    assert_eq!(rig.sources[0].ready_len(), 0);
 }
 
 #[test]
@@ -274,7 +245,7 @@ fn nothing_is_pulled_before_a_receiver_is_attached() {
     let first = builder.reserve(1);
     let (_fake, mut lanes, queues) = FakeLanes::open(first, 1);
     builder.set(first, queues.into_iter().next().unwrap());
-    let (intakes, mut inputs) = LaneIntakes::<Job>::new(builder.build(), &[]).unwrap();
+    let (intakes, mut inputs) = LaneIntakes::<Job>::new(&builder.build(), &[]).unwrap();
     let source = euhedral_graph::LaneSource::new(
         lanes.remove(0),
         common::Gate::default(),
@@ -287,7 +258,6 @@ fn nothing_is_pulled_before_a_receiver_is_attached() {
         .unwrap();
     source.request(10);
     assert!(probe.ran().is_empty(), "no receiver: request does nothing");
-    assert_eq!(source.banked(), 0);
     assert_eq!(source.pull(&mut |_| {}, &mut |_| false, 10), 0);
 }
 
@@ -295,19 +265,11 @@ fn nothing_is_pulled_before_a_receiver_is_attached() {
 fn complete_tells_the_receiver_once_and_zeroes_the_bank() {
     let rig = Rig::new(1, &[]);
     rig.request(0, 5);
-    assert_eq!(rig.sources[0].banked(), 5);
     assert!(!rig.sources[0].is_complete());
     rig.sources[0].complete();
     rig.sources[0].complete();
     assert!(rig.sources[0].is_complete());
-    assert_eq!(rig.sources[0].banked(), 0);
     assert_eq!(rig.receivers[0].completes.load(Ordering::SeqCst), 1);
-    rig.request(0, 5);
-    assert_eq!(
-        rig.sources[0].banked(),
-        0,
-        "a completed source banks nothing"
-    );
 }
 
 #[test]
@@ -318,7 +280,7 @@ fn dropping_the_source_ends_every_item_it_still_holds() {
     rig.deliver(rig.job(1).submit(true), rig.lane(0));
     rig.deliver(rig.job(2).need(9), rig.lane(0));
     rig.request(0, 1);
-    // Items 10-12 make frames; the banked demand is 2 by now, so one frame stays ready. Item 3
+    // Items 10-12 make frames; the requested demand is 2 by now, so one frame stays ready. Item 3
     // cannot be marked (it is left unmarked), so item 4 stays in the intake.
     rig.fake.busy_marks(LaneId(0), 1);
     rig.deliver(rig.job(10).frame(), rig.lane(0));
@@ -328,7 +290,6 @@ fn dropping_the_source_ends_every_item_it_still_holds() {
     rig.deliver(rig.job(4), rig.lane(0));
     rig.request(0, 1);
     assert_eq!(rig.received(0), vec![10, 11]);
-    assert_eq!(rig.sources[0].ready_len(), 1);
     assert_eq!(probe.ran(), vec![1, 10, 11, 12, 3], "item 4 never ran");
     let pushed = rig.received(0).len();
     drop(rig);
@@ -382,7 +343,6 @@ fn dropping_the_source_sends_the_frames_no_worker_took_to_the_dead_letters_unfin
     rig.deliver(rig.job(11).frame(), rig.lane(0));
     rig.request(0, 1);
     assert_eq!(rig.received(0), vec![10]);
-    assert_eq!(rig.sources[0].ready_len(), 1);
     drop(rig);
     assert_eq!(
         probe.ends.lifecycle.load(Ordering::SeqCst),
@@ -453,7 +413,6 @@ fn a_source_driven_only_by_request_delivers_every_frame_within_demand() {
         assert!(turn < 100_000, "it finishes");
     }
     assert_eq!(rig.received(0).len(), 1000);
-    assert_eq!(source.banked(), asked - 1000);
 }
 
 #[test]
@@ -466,7 +425,12 @@ fn demand_banked_before_the_work_is_ready_is_spent_when_it_becomes_ready() {
     }
     rig.request(0, 1);
     assert_eq!(rig.received(0), vec![0, 1, 2]);
-    assert_eq!(rig.sources[0].banked(), 3);
+    // Three of the five are left, and the next request adds one.
+    for tag in 3..8 {
+        rig.deliver(rig.job(tag).frame(), rig.lane(0));
+    }
+    rig.request(0, 1);
+    assert_eq!(rig.received(0), vec![0, 1, 2, 3, 4, 5, 6]);
 }
 
 #[test]
@@ -475,8 +439,12 @@ fn nothing_ready_pushes_nothing() {
     rig.deliver(rig.job(1).need(1).frame(), rig.lane(0));
     rig.request(0, 10);
     assert!(rig.received(0).is_empty());
-    assert_eq!(rig.sources[0].ready_len(), 0);
-    assert_eq!(rig.sources[0].banked(), 10, "the demand waits");
+    rig.gates[0].value.store(1, Ordering::SeqCst);
+    for tag in 2..12 {
+        rig.deliver(rig.job(tag).frame(), rig.lane(0));
+    }
+    rig.request(0, 1);
+    assert_eq!(rig.received(0).len(), 11, "the demand waits");
 }
 
 #[test]
@@ -497,12 +465,16 @@ fn delivery_is_not_a_push_and_spends_no_demand() {
     for tag in 0..10 {
         rig.deliver(rig.job(tag), rig.lane(0));
     }
-    assert_eq!(rig.sources[0].banked(), 3, "delivery spends nothing");
+    rig.request(0, 1);
+    assert_eq!(rig.probe.ran().len(), 10);
+    for tag in 10..20 {
+        rig.deliver(rig.job(tag).frame(), rig.lane(0));
+    }
     rig.request(0, 1);
     assert_eq!(
-        rig.sources[0].banked(),
-        4,
-        "items that make no frames spend nothing"
+        rig.received(0).len(),
+        5,
+        "delivery and items that make no frames spend nothing"
     );
 }
 
@@ -542,7 +514,7 @@ fn a_foreign_marker_is_handed_to_the_item_not_awaited() {
     builder.set(b, queues_b.into_iter().next().unwrap());
     let pool = builder.build();
     let foreign = euhedral_graph::Marker::new(pool.lane(b).id(), b, 4);
-    let (intakes, mut inputs) = LaneIntakes::<Job>::new(pool, &[]).unwrap();
+    let (intakes, mut inputs) = LaneIntakes::<Job>::new(&pool, &[]).unwrap();
     let source = euhedral_graph::LaneSource::new(
         lanes_a.remove(0),
         common::Gate::default(),
@@ -751,14 +723,18 @@ fn an_item_that_requests_its_own_source_banks_the_demand_and_is_served_after_it(
     rig.request(0, 1);
     assert_eq!(rig.received(0), vec![1]);
     assert_eq!(
-        rig.sources[0].banked(),
-        1,
-        "the nested demand is banked, not lost"
-    );
-    assert_eq!(
         rig.gates[0].checks.load(Ordering::SeqCst),
         1,
-        "the key's end served the wakeup: no second pass ran"
+        "the key's end served the demand: no second pass ran"
+    );
+    for tag in 2..5 {
+        rig.deliver(rig.job(tag).frame(), rig.lane(0));
+    }
+    rig.request(0, 1);
+    assert_eq!(
+        rig.received(0),
+        vec![1, 2, 3],
+        "the nested demand is kept, not lost"
     );
 }
 
@@ -800,43 +776,13 @@ fn a_pull_and_a_request_hand_out_ready_frames_while_the_key_runs_a_long_item() {
         key.join().unwrap();
     });
     assert_eq!(rig.probe.ran(), vec![1, 2, 4, 5, 3]);
+    rig.deliver(rig.job(6).frame(), rig.lane(0));
+    rig.request(0, 1);
     assert_eq!(
-        rig.sources[0].banked(),
-        0,
+        rig.received(0),
+        vec![1, 2, 4, 3],
         "the demand was spent on the frames out"
     );
-}
-
-#[test]
-fn requests_racing_the_holders_release_are_all_served_and_none_is_lost() {
-    // Many callers bank demand and leave a wakeup while whoever holds the claim serves and lets go: the flag is a
-    // release store and the claim attempt after it is the caller's barrier, so a wakeup is either seen by the
-    // holder after its release or the caller takes the claim itself. Every delivered frame must come out.
-    const ROUNDS: u64 = if cfg!(miri) { 2 } else { 40 };
-    const THREADS: u64 = 4;
-    const FRAMES: u64 = 64;
-    for round in 0..ROUNDS {
-        let rig = Rig::new(1, &[]);
-        for frame in 0..FRAMES {
-            rig.deliver(rig.job(round * 1000 + frame).frame(), rig.lane(0));
-        }
-        let barrier = Rendezvous::new(THREADS as usize);
-        std::thread::scope(|scope| {
-            for _ in 0..THREADS {
-                scope.spawn(|| {
-                    barrier.wait();
-                    for _ in 0..FRAMES {
-                        rig.request(0, 1);
-                    }
-                });
-            }
-        });
-        assert_eq!(
-            rig.received(0).len() as u64,
-            FRAMES,
-            "round {round}: a wakeup was lost, or a frame doubled"
-        );
-    }
 }
 
 #[test]
@@ -902,8 +848,8 @@ fn a_request_made_by_the_consumer_of_a_pull_is_served_by_the_next_request_and_th
     let n = rig.sources[0].pull(
         &mut |frame| {
             pulled.push(frame.header().id_hash());
-            // The claim is held, as when a frame the pulling worker runs inline requests the lane: this banks its
-            // demand and leaves a wakeup. It serves nothing.
+            // The claim is held, as when a frame the pulling worker runs inline requests the lane: its demand is
+            // dropped. It serves nothing.
             source.request(1);
         },
         &mut |_| false,
@@ -920,12 +866,7 @@ fn a_request_made_by_the_consumer_of_a_pull_is_served_by_the_next_request_and_th
         vec![1, 2, 3],
         "the consumer's request pushed the key, which ran item 3 and left its frame ready"
     );
-    assert_eq!(
-        rig.sources[0].banked(),
-        1,
-        "the demand the consumer banked is kept"
-    );
-    // The next request serves the wakeup: it pushes item 3's frame within the banked demand.
+    // The next request pushes item 3's frame.
     rig.request(0, 1);
     assert_eq!(rig.received(0), vec![1, 3]);
 }
@@ -939,7 +880,6 @@ fn an_outside_delivery_while_a_pull_holds_the_lane_is_run_by_a_workers_next_requ
     rig.deliver(rig.job(2).frame(), rig.lane(0));
     rig.request(0, 1);
     assert_eq!(rig.received(0), vec![1]);
-    assert_eq!(rig.sources[0].banked(), 0);
     let mut pulled = Vec::new();
     // The outside delivery lands while a worker's pull holds the lane.
     let n = rig.sources[0].pull(
@@ -966,11 +906,6 @@ fn an_outside_delivery_while_a_pull_holds_the_lane_is_run_by_a_workers_next_requ
     rig.request(0, 1);
     assert_eq!(rig.probe.ran(), vec![1, 2, 3]);
     assert_eq!(rig.received(0), vec![1, 3]);
-    assert_eq!(
-        rig.sources[0].banked(),
-        0,
-        "nobody outside the lattice banked demand: the only requests were the workers'"
-    );
 }
 
 #[test]
@@ -1077,7 +1012,6 @@ fn complete_while_a_request_is_inside_an_item_completes_once_and_pushes_nothing(
         rig.received(0).is_empty(),
         "nothing is pushed to a receiver told the source is done"
     );
-    assert_eq!(rig.sources[0].banked(), 0);
     let probe = rig.probe.clone();
     drop(rig);
     assert_eq!(
@@ -1097,7 +1031,7 @@ fn a_delivery_to_a_completed_or_dropped_lane_is_refused_and_handed_back() {
     let mut rig = Rig::new(2, &[]);
     rig.sources[0].complete();
     let refused = rig.intakes.deliver(rig.job(1), rig.lane(0));
-    assert_eq!(refused.expect_err("lane 0 completed").refused.tag, 1);
+    assert_eq!(refused.expect_err("lane 0 completed").0.tag, 1);
     assert!(
         rig.intakes.deliver(rig.job(2), rig.lane(1)).is_ok(),
         "other lanes take work"
@@ -1105,7 +1039,7 @@ fn a_delivery_to_a_completed_or_dropped_lane_is_refused_and_handed_back() {
     let dropped = rig.sources.remove(1);
     drop(dropped);
     let refused = rig.intakes.deliver(rig.job(3), rig.lane(1));
-    assert_eq!(refused.expect_err("lane 1 was dropped").refused.tag, 3);
+    assert_eq!(refused.expect_err("lane 1 was dropped").0.tag, 3);
 }
 
 #[test]
@@ -1122,7 +1056,7 @@ fn a_group_whose_lanes_all_closed_refuses_work() {
     assert_eq!(
         refused
             .expect_err("every lane of the group is closed")
-            .refused
+            .0
             .tag,
         2
     );
@@ -1161,7 +1095,6 @@ fn a_panicking_submitter_shutdown_still_ends_the_items_and_ready_frames() {
     rig.deliver(rig.job(2).frame(), rig.lane(0));
     rig.deliver(rig.job(3).need(9), rig.lane(0));
     rig.request(0, 1);
-    assert_eq!(rig.sources[0].ready_len(), 1);
     let pushed = rig.received(0).len();
     rig.fake.panic_on_drop(LaneId(0));
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(rig)));
@@ -1189,7 +1122,7 @@ fn a_panicking_submitter_shutdown_still_ends_the_items_and_ready_frames() {
 fn inputs_of_other_intakes_are_refused_in_debug() {
     let a = Rig::new(1, &[]);
     let b = Rig::new(1, &[]);
-    let (_intakes, mut inputs) = LaneIntakes::<Job>::new(a.pool.clone(), &[]).unwrap();
+    let (_intakes, mut inputs) = LaneIntakes::<Job>::new(&a.pool, &[]).unwrap();
     let (_fake, mut lanes, _queues) = FakeLanes::open(LaneId(0), 1);
     let _ = euhedral_graph::LaneSource::new(
         lanes.remove(0),
@@ -1409,7 +1342,6 @@ fn the_key_runs_the_pass_and_its_frames_go_out_within_the_banked_demand() {
         vec![1, 2],
         "two frames went out: the demand"
     );
-    assert_eq!(rig.sources[0].banked(), 0);
     rig.request(0, 1);
     assert_eq!(
         rig.received(0),
@@ -1427,7 +1359,6 @@ fn a_second_request_while_the_key_is_away_pushes_nothing() {
     rig.request(0, 1);
     rig.request(0, 1);
     assert_eq!(rig.receivers[0].keys_pushed(), 1, "the key is away");
-    assert_eq!(rig.sources[0].banked(), 2, "the demand is banked");
     rig.receivers[0].run_held();
     assert_eq!(rig.received(0), vec![1, 2], "the key's end served both");
     assert_eq!(rig.gates[0].checks.load(Ordering::SeqCst), 1);

@@ -141,7 +141,7 @@ fn steady_state_delivery_and_requests_allocate_nothing() {
         builder.set(LaneId(i as u16), queue);
     }
     let (intakes, inputs) =
-        LaneIntakes::<Item>::new(builder.build(), &[&[LaneId(0), LaneId(1)]]).unwrap();
+        LaneIntakes::<Item>::new(&builder.build(), &[&[LaneId(0), LaneId(1)]]).unwrap();
     let clock = StepClock::new();
     let sources: Vec<_> = submitters
         .into_iter()

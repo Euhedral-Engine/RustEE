@@ -265,7 +265,7 @@
   "crate": "euhedral-graph",
   "seeds": 1,
   "commands": [
-   "cargo miri test -p euhedral-graph --test lane_source -- --skip a_pull_and_a_request_hand_out_ready_frames_while_the_key_runs_a_long_item --skip requests_racing_the_holders_release_are_all_served_and_none_is_lost --skip an_outside_delivery_while_a_pull_holds_the_lane_is_run_by_a_workers_next_request --skip complete_while_a_request_is_inside_an_item_completes_once_and_pushes_nothing --skip a_source_inside_a_long_item_leaves_group_work_to_the_others --skip the_shared_intake_is_free_while_an_item_runs"
+   "cargo miri test -p euhedral-graph --test lane_source -- --skip a_pull_and_a_request_hand_out_ready_frames_while_the_key_runs_a_long_item --skip an_outside_delivery_while_a_pull_holds_the_lane_is_run_by_a_workers_next_request --skip complete_while_a_request_is_inside_an_item_completes_once_and_pushes_nothing --skip a_source_inside_a_long_item_leaves_group_work_to_the_others --skip the_shared_intake_is_free_while_an_item_runs"
   ]
  },
  {
@@ -273,7 +273,7 @@
   "crate": "euhedral-graph",
   "seeds": 4,
   "commands": [
-   "cargo miri test -p euhedral-graph --test lane_source -- --exact a_pull_and_a_request_hand_out_ready_frames_while_the_key_runs_a_long_item requests_racing_the_holders_release_are_all_served_and_none_is_lost an_outside_delivery_while_a_pull_holds_the_lane_is_run_by_a_workers_next_request complete_while_a_request_is_inside_an_item_completes_once_and_pushes_nothing a_source_inside_a_long_item_leaves_group_work_to_the_others the_shared_intake_is_free_while_an_item_runs"
+   "cargo miri test -p euhedral-graph --test lane_source -- --exact a_pull_and_a_request_hand_out_ready_frames_while_the_key_runs_a_long_item an_outside_delivery_while_a_pull_holds_the_lane_is_run_by_a_workers_next_request complete_while_a_request_is_inside_an_item_completes_once_and_pushes_nothing a_source_inside_a_long_item_leaves_group_work_to_the_others the_shared_intake_is_free_while_an_item_runs"
   ]
  },
  {

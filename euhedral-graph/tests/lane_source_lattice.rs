@@ -158,7 +158,7 @@ fn lane_sources_on_a_real_lattice_deliver_every_frame_once() {
     }
     let pool = builder.build();
     let group: Vec<LaneId> = (0..GROUP_SOURCES as u16).map(LaneId).collect();
-    let (intakes, inputs) = LaneIntakes::<Item>::new(pool, &[&group]).unwrap();
+    let (intakes, inputs) = LaneIntakes::<Item>::new(&pool, &[&group]).unwrap();
     let own_lane = LaneId(GROUP_SOURCES as u16);
 
     let sources: Vec<_> = submitters
@@ -270,7 +270,7 @@ fn work_offered_from_outside_runs_while_two_or_more_workers_are_busy_with_nothin
     for (i, queue) in queues.into_iter().enumerate() {
         builder.set(LaneId(i as u16), queue);
     }
-    let (intakes, inputs) = LaneIntakes::<Item>::new(builder.build(), &[]).unwrap();
+    let (intakes, inputs) = LaneIntakes::<Item>::new(&builder.build(), &[]).unwrap();
     let source = LaneSource::new(
         submitters.into_iter().next().unwrap(),
         (),

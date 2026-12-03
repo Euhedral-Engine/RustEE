@@ -265,7 +265,7 @@ let mut builder = LanePoolBuilder::new();
 let first = builder.reserve(1);
 let (_fake, mut lanes, queues) = FakeLanes::open(first, 1);
 builder.set(first, queues.into_iter().next().unwrap());
-let (intakes, mut inputs) = LaneIntakes::<Item>::new(builder.build(), &[]).unwrap();
+let (intakes, mut inputs) = LaneIntakes::<Item>::new(&builder.build(), &[]).unwrap();
 let source = LaneSource::new(lanes.remove(0), (), inputs.remove(0), intakes.clone());
 source.clone().add_downstream(Arc::new(Worker));
 

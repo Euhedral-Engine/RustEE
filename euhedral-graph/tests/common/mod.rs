@@ -499,7 +499,7 @@ impl Rig {
             .map(|g| g.iter().map(|&l| LaneId(l)).collect())
             .collect();
         let group_refs: Vec<&[LaneId]> = groups.iter().map(Vec::as_slice).collect();
-        let (intakes, inputs) = LaneIntakes::new(pool.clone(), &group_refs).unwrap();
+        let (intakes, inputs) = LaneIntakes::new(&pool, &group_refs).unwrap();
         let clock = StepClock::new();
         let mut sources = Vec::new();
         let mut receivers = Vec::new();

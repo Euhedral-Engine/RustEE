@@ -100,8 +100,8 @@ where
         builder.set(Stream::lane(stream), Stream::queue(stream));
     }
     let pool = builder.build();
-    let (intakes, inputs) = LaneIntakes::new(pool.clone(), groups)
-        .map_err(|refused| GpuError::Invalid(refused.to_string()))?;
+    let (intakes, inputs) = LaneIntakes::new(&pool, groups)
+        .map_err(|refused| GpuError::Invalid(format!("lane groups refused: {refused:?}")))?;
     let sources = streams
         .into_iter()
         .zip(lanes)

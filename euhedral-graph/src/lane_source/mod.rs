@@ -23,13 +23,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use euhedral_core::frames::FrameBox;
-use euhedral_data_structures::queues::{Producer, Single};
+use euhedral_data_structures::queues::{PointerSlot, Producer, Single};
 
 use crate::lanes::{DeviceQueue, LaneId, Marker, QueueId};
 
 pub use intake::{
-    Deliver, DeliveryRefusal, DeliveryRefused, GroupId, LaneGroupsError, LaneInputs, LaneIntakes,
-    LaneIntakesRefused, UnknownLane,
+    Deliver, DeliveryRefused, GroupId, LaneGroupsError, LaneInputs, LaneIntakes, UnknownLane,
 };
 pub use metrics::LaneMetrics;
 pub use source::LaneSource;
@@ -183,7 +182,7 @@ pub trait LaneWork<S: LaneSubmit, X: LaneState>: Send + Sized + 'static {
 pub struct LaneCx<'a, S, X, W> {
     pub(crate) submitter: &'a mut S,
     pub(crate) state: &'a mut X,
-    pub(crate) ready: &'a mut Producer<FrameBox, Single>,
+    pub(crate) ready: &'a mut Producer<FrameBox, Single, PointerSlot<FrameBox>>,
     pub(crate) intakes: &'a Arc<LaneIntakes<W>>,
     pub(crate) now: Instant,
     pub(crate) lane: LaneId,
@@ -241,7 +240,7 @@ impl<S: LaneSubmit, X, W: Send + 'static> LaneCx<'_, S, X, W> {
         self.intakes.deliver(work, to)
     }
 
-    /// Queues `frame`; the lane pushes it within the demand it has banked.
+    /// Queues `frame`; the lane pushes it within the demand requested of it.
     pub fn ready(&mut self, frame: FrameBox) {
         let _ = self.ready.offer(frame); // unbounded: never refused
     }
