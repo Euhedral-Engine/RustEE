@@ -706,6 +706,9 @@ jobs:
         shell: bash
     env:
       AFFECTED: ${{ needs.changes.outputs.args }}
+      IO: ${{ needs.changes.outputs.euhedral_io }}
+      MEMORY: ${{ needs.changes.outputs.euhedral_memory }}
+      GPU: ${{ needs.changes.outputs.euhedral_gpu }}
       # Windows' revocation check does not use the egress proxy yet, so cargo's downloads fail; remove with euhedral/forge#739.
       CARGO_HTTP_CHECK_REVOKE: "false"
     steps:
@@ -716,6 +719,17 @@ jobs:
           mise install rust >/dev/null
           mise exec -- rustc --version
           mise exec -- cargo --version
+
+      # Each distinct package set and feature set is its own build (cargo unifies features over the selected packages),
+      # so every later step would compile its own. This step builds all of them first, with the arguments the steps
+      # use, and the steps below only run the test binaries.
+      - name: Build the test binaries once (gitea)
+        run: |
+          read -ra affected <<<"$AFFECTED"
+          mise exec -- cargo test "${affected[@]}" --no-run
+          if [ "$IO" = true ]; then mise exec -- cargo test -p euhedral-io --lib --no-run; fi
+          if [ "$MEMORY" = true ]; then mise exec -- cargo test -p euhedral-memory --features cuda --no-run; fi
+          if [ "$GPU" = true ]; then mise exec -- cargo test -p euhedral-gpu --features cuda --no-run; fi
 
       - name: Test
         run: |
