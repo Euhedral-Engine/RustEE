@@ -18,8 +18,9 @@ type Replace<D, F> = Box<dyn FnMut(D, &mut TypedFrame<F>) + Send>;
 pub struct FrameFactory<D, F> {
     id_hash: u64,
     seed: u64,
-    origin: Option<CpuInfo>,
-    stamps_origin: bool,
+    /// What every frame is stamped with: `None` stamps nothing (`without_origin`), `Some(None)`
+    /// stamps no origin (a CPU `new` could not read).
+    stamp: Option<Option<CpuInfo>>,
     create: Create<D, F>,
     replace: Replace<D, F>,
 }
@@ -31,19 +32,18 @@ impl<D, F: Frame> FrameFactory<D, F> {
         create: impl FnMut(u64, D) -> TypedFrame<F> + Send + 'static,
         replace: impl FnMut(D, &mut TypedFrame<F>) + Send + 'static,
     ) -> Self {
-        Self::with_origin(affinity::current_cpu_info().copied(), create, replace)
+        Self::with_stamp(Some(affinity::current_cpu_info().copied()), create, replace)
     }
 
-    fn with_origin(
-        origin: Option<CpuInfo>,
+    fn with_stamp(
+        stamp: Option<Option<CpuInfo>>,
         create: impl FnMut(u64, D) -> TypedFrame<F> + Send + 'static,
         replace: impl FnMut(D, &mut TypedFrame<F>) + Send + 'static,
     ) -> Self {
         Self {
             id_hash: hasher_api::mix(random::next_u64()),
             seed: random::next_u64(),
-            origin,
-            stamps_origin: true,
+            stamp,
             create: Box::new(create),
             replace: Box::new(replace),
         }
@@ -55,11 +55,7 @@ impl<D, F: Frame> FrameFactory<D, F> {
         create: impl FnMut(u64, D) -> TypedFrame<F> + Send + 'static,
         replace: impl FnMut(D, &mut TypedFrame<F>) + Send + 'static,
     ) -> Self {
-        Self {
-            origin: None,
-            stamps_origin: false,
-            ..Self::with_origin(None, create, replace)
-        }
+        Self::with_stamp(None, create, replace)
     }
 
     /// The id hash given to every frame this factory creates.
@@ -70,7 +66,7 @@ impl<D, F: Frame> FrameFactory<D, F> {
     /// The CPU this factory was made on, stamped on every frame as its origin. `None` for a factory
     /// made by [`without_origin`](Self::without_origin).
     pub fn origin(&self) -> Option<CpuInfo> {
-        self.origin
+        self.stamp.flatten()
     }
 
     /// A new frame holding `data`.
@@ -98,8 +94,8 @@ impl<D, F: Frame> FrameFactory<D, F> {
     }
 
     fn stamp_origin(&self, frame: &mut TypedFrame<F>) {
-        if self.stamps_origin {
-            frame.header_mut().set_origin(self.origin);
+        if let Some(origin) = self.stamp {
+            frame.header_mut().set_origin(origin);
         }
     }
 
@@ -114,7 +110,7 @@ impl<D, F> fmt::Debug for FrameFactory<D, F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FrameFactory")
             .field("id_hash", &self.id_hash)
-            .field("origin", &self.origin)
+            .field("origin", &self.stamp.flatten())
             .finish_non_exhaustive()
     }
 }

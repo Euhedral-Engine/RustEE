@@ -1,5 +1,5 @@
 use super::*;
-use crate::frames::FrameBox;
+use crate::frames::{FrameBox, PlacementMark};
 use crate::impls::{FrameFactory, FrameManager};
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -75,19 +75,17 @@ impl Stepper for TestStepper {
         Ok(())
     }
 
-    fn next_step(&mut self, header: &FrameHeader) -> NextStep<Self> {
+    fn next_step(&mut self, _header: &FrameHeader) -> NextStep<Self> {
         note(&self.log, "next");
         match &self.plan {
             Plan::Finish => NextStep::Finish("finished"),
             Plan::Advance(hash) => NextStep::Advance {
                 routing_hash: *hash,
-                policy: header.routing_policy(),
-                origin: header.origin(),
+                placement: None,
             },
             Plan::AdvanceAs(hash, policy, origin) => NextStep::Advance {
                 routing_hash: *hash,
-                policy: *policy,
-                origin: *origin,
+                placement: Some((*policy, *origin)),
             },
         }
     }
@@ -190,12 +188,38 @@ fn advance_writes_the_policy_and_origin_it_is_given() {
 }
 
 #[test]
-fn a_stepper_reads_and_replaces_its_state_through_the_frame() {
+fn an_advance_without_placement_keeps_the_marks_of_a_placement_policy() {
     let fixture = Fixture::new(false);
-    let mut frame = fixture.frame(Plan::Finish, None);
-    assert_eq!(frame.stepper().token, TOKEN);
-    frame.stepper_mut().token = 7;
-    assert_eq!(frame.stepper().token, 7);
+    let owner = CpuInfo {
+        cpu: 1,
+        core: 1,
+        socket: 0,
+    };
+    let chosen = CpuInfo {
+        cpu: 5,
+        core: 5,
+        socket: 0,
+    };
+    let mut frame = fixture.frame(Plan::Advance(0xABCD), None);
+    frame.header_mut().set_origin(Some(owner));
+    let mark = PlacementMark {
+        owner_policy: RoutingPolicy::Anywhere,
+        owner_cpu: 1,
+        policy_marked: true,
+        origin_marked: true,
+    };
+    frame
+        .header_mut()
+        .place(mark, chosen, RoutingPolicy::CacheLocal);
+    frame.execute().unwrap();
+    frame.do_finally();
+
+    let mut offered = fixture.sink.poll().expect("the frame is re-offered");
+    assert_eq!(offered.header().routing_policy(), RoutingPolicy::CacheLocal);
+    assert_eq!(offered.header().origin(), Some(chosen));
+    offered.header_mut().unplace(|_| Some(owner));
+    assert_eq!(offered.header().routing_policy(), RoutingPolicy::Anywhere);
+    assert_eq!(offered.header().origin(), Some(owner));
 }
 
 #[test]

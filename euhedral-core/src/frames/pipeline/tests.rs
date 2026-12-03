@@ -1,5 +1,6 @@
 use super::*;
 use crate::flow_control::RoutingPolicy;
+use crate::frames::PlacementMark;
 use crate::frames::testing::run;
 use crate::frames::{Completion, FrameBox};
 use euhedral_hardware_utils::topology::CpuInfo;
@@ -144,27 +145,34 @@ fn composes_ordinary_closures_across_types() {
 }
 
 #[test]
-fn a_pipeline_advance_keeps_the_header_policy_and_origin() {
+fn a_pipeline_advance_keeps_the_marks_of_a_placement_policy() {
     let sink = TestSink::new();
     let mut manager = PipelineFrame::<i32>::builder()
         .fan_out(|value| value + 1)
         .fan_out(|value| value + 1)
         .compose_fanned_out(sink.clone(), |_| {}, switch());
     let mut root = manager.get_or_create(1);
-    let origin = Some(CpuInfo {
-        cpu: 2,
-        core: 1,
+    let cpu = |cpu| CpuInfo {
+        cpu,
+        core: cpu,
         socket: 0,
-    });
+    };
+    root.header_mut().set_origin(Some(cpu(1)));
+    let mark = PlacementMark {
+        owner_policy: RoutingPolicy::Anywhere,
+        owner_cpu: 1,
+        policy_marked: true,
+        origin_marked: true,
+    };
     root.header_mut()
-        .set_routing_policy(RoutingPolicy::SocketLocal);
-    root.header_mut().set_origin(origin);
+        .place(mark, cpu(5), RoutingPolicy::CacheLocal);
 
     execute(root);
 
-    let next = sink.poll().unwrap();
-    assert_eq!(next.header().routing_policy(), RoutingPolicy::SocketLocal);
-    assert_eq!(next.header().origin(), origin);
+    let mut next = sink.poll().unwrap();
+    next.header_mut().unplace(|_| Some(cpu(1)));
+    assert_eq!(next.header().routing_policy(), RoutingPolicy::Anywhere);
+    assert_eq!(next.header().origin(), Some(cpu(1)));
 }
 
 #[test]

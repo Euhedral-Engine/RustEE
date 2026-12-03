@@ -358,6 +358,7 @@ mod tests {
     use euhedral_core::generics::AbstractExecutor;
     use euhedral_core::impls::DefaultExecutor;
     use euhedral_data_structures::sync::LifecycleMutex;
+    use std::cell::Cell;
     use std::sync::atomic::AtomicU64;
 
     /// What the frames of a test did, by value.
@@ -712,7 +713,7 @@ mod tests {
 
     #[test]
     fn a_lane_with_no_capacity_is_refused_and_builds_no_factory() {
-        let made = std::cell::Cell::new(false);
+        let made = Cell::new(false);
         let refused = WorkLane::<u64, Tag>::with_capacity(0, |_| {
             made.set(true);
             FrameFactory::without_origin(
