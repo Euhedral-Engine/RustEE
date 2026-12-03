@@ -1317,7 +1317,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
         let edges = match run.stage_externals(external) {
             Ok(edges) => edges,
             Err(error) => {
-                let _ = self.runs.recycle(run);
+                let _ = SharedPool::recycle(&self.runs, run);
                 return Err(StartError { quantum, error });
             }
         };
@@ -1562,11 +1562,16 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Stepping for R
 
     fn wait_refused(&self, step: &mut GraphStep) {
         let completions = &self.core.runtime.completions;
-        // A marker not reached, or a retirement not arrived, means the device may still use what the frame holds: the
-        // frame's claim on the quantum is leaked, never dropped, and counted, as a source leaks one it ends.
+        // A marker not reached, a retirement not arrived or host work not ready means the device or the host may still
+        // use what the frame holds: the frame's claim on the quantum and the host work are leaked, never dropped, and
+        // counted, as a source leaks one it ends.
+        let host_pending = || !Wake::is_ready(&*step.host);
         let unreached = match &step.wait {
             Some(Wait::Marker(marker)) => !completions.reached(*marker),
             Some(Wait::Retired(cell)) => !cell.arrived(),
+            Some(Wait::Host) => host_pending(),
+            Some(Wait::MarkerHost(marker)) => !completions.reached(*marker) || host_pending(),
+            Some(Wait::RetiredHost(cell)) => !cell.arrived() || host_pending(),
             _ => false,
         };
         step.phase = Phase::Run;
@@ -1574,6 +1579,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Stepping for R
             completions
                 .leaked_unreached()
                 .fetch_add(1, Ordering::Relaxed);
+            mem::forget(step.host.take());
             mem::forget(mem::take(&mut step.live));
             return;
         }
@@ -2123,7 +2129,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
             });
         }
         self.lanes.clear();
-        let _ = self.home.recycle(self.clone());
+        let _ = PoolRecycler::recycle(&self.home, self.clone());
     }
 
     /// Validates and stages `external` into this run's pooled slots before any frame or reference is published.
@@ -4463,6 +4469,7 @@ mod tests {
     fn a_host_registration_after_complete_still_retires_its_quantum() {
         let h = Harness::new(1);
         let token = Token::default();
+        token.0.store(true, Ordering::Release);
         let graph = h.graph(&[(None, &[], Act::Host(token))], &[]);
         h.runtime.completions.complete();
         let _ = graph.start(1, alive(), Vec::new());
@@ -4473,6 +4480,31 @@ mod tests {
             graph.live()
         );
         assert_eq!(graph.live(), 0);
+        assert_eq!(
+            h.runtime
+                .completions
+                .leaked_unreached()
+                .load(Ordering::Acquire),
+            0
+        );
+    }
+
+    #[test]
+    fn a_refused_host_registration_is_leaked_and_holds_its_quantum_while_the_host_work_is_not_ready()
+     {
+        let h = Harness::new(1);
+        let leaks = h.runtime.completions.leaked_unreached();
+        let token = Token::default();
+        let graph = h.graph(&[(None, &[], Act::Host(token.clone()))], &[]);
+        h.runtime.completions.complete();
+        let _ = graph.start(1, alive(), Vec::new());
+        h.pump();
+        assert!(
+            h.retired(1).is_empty(),
+            "host work that may still run keeps its claim on the quantum"
+        );
+        assert_eq!(leaks.load(Ordering::Acquire), 1, "and the leak is counted");
+        assert_eq!(graph.live(), 1);
     }
 
     #[test]

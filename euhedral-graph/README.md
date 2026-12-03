@@ -384,9 +384,11 @@ frame with `SourceCompleted`, and a panicked query's with `QueryPanicked`) when 
 **A closed `Completions` source.** A quantum that waits for a retirement or a marker registers a frame with the
 `Completions` source. A source that is closed refuses the registration and hands the frame back; the graph leaks a
 refused marker or retirement frame and counts it in `leaked_unreached` (device work may still read what the frame holds,
-so it is never freed under it), and the quantum never retires and `live()` keeps counting it. A refused `Ready` (host
-completion) or wake-up registration holds no device work: the graph fails the quantum as `DeviceFailed`, ends the frame, and
-the quantum retires. This holds for a quantum started after the close as for one in flight, and it is the
+so it is never freed under it), and the quantum never retires and `live()` keeps counting it. A refused registration
+that waits on host work (a host completion, with or without its marker or retirement) is treated the same while the
+host work is not ready, since it may still run: the host work is leaked with the frame's claim, counted too, and holds
+the quantum. A refused registration whose waits are all done fails the quantum as `DeviceFailed`, and the quantum
+retires; a refused wake-up (a retry) holds nothing and ends that way too. This holds for a quantum started after the close as for one in flight, and it is the
 safety rule that stays. Whether quanta retire at shutdown is the consumer's policy, not
 RustEE's: to have every quantum retire, stop starting quanta and complete `Completions` only after `live() == 0`.
 

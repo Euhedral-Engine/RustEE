@@ -740,49 +740,45 @@ fn without_comments(text: &str) -> String {
         .join("\n")
 }
 
-/// The pool types whose `recycle` returns an item to a pool: it is not a frame's lifecycle method. Clippy's ban, which
-/// names the frame types, still covers every call on a frame.
-const POOL_TYPES: [&str; 2] = ["SharedPool<", "PoolRecycler<"];
+/// The calls of `recycle` that return an item to a pool, spelled with the pool's type: the compiler ties such a call to
+/// the type, so no receiver name can pass a frame's `recycle` as one. Clippy's ban, which names the frame types, still
+/// covers every call on a frame.
+const POOL_RECYCLES: [&str; 3] = [
+    "SharedPool::recycle(",
+    "PoolRecycler::recycle(",
+    "BufferPool::recycle(",
+];
 
-/// `code` without the calls of `recycle` whose receiver is a name that `code` itself declares with a pool type
-/// (`runs: SharedPool<..>`, then `self.runs.recycle(..)`).
+/// `code` without the calls in `POOL_RECYCLES` (`SharedPool::recycle(&self.runs, run)`). A type that only ends in a pool
+/// type's name (`MySharedPool::recycle(`) is not one.
 fn without_pool_recycles(code: &str) -> String {
-    const CALL: &str = ".recycle(";
-    let mut kept = String::new();
-    let mut rest = code;
-    while let Some(at) = rest.find(CALL) {
-        let (before, after) = rest.split_at(at);
-        let receiver: String = before
-            .chars()
-            .rev()
-            .take_while(|c| c.is_alphanumeric() || *c == '_')
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        let declared_as_pool = !receiver.is_empty()
-            && POOL_TYPES
-                .iter()
-                .any(|pool| code.contains(&format!("{receiver}: {pool}")));
-        kept.push_str(before);
-        if !declared_as_pool {
-            kept.push_str(CALL);
+    let mut kept = code.to_string();
+    for call in POOL_RECYCLES {
+        let mut out = String::new();
+        let mut rest = kept.as_str();
+        while let Some(at) = rest.find(call) {
+            let (before, after) = rest.split_at(at);
+            out.push_str(before);
+            let named_by_prefix = before
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+            if named_by_prefix {
+                out.push_str(call);
+            }
+            rest = &after[call.len()..];
         }
-        rest = &after[CALL.len()..];
+        out.push_str(rest);
+        kept = out;
     }
-    kept.push_str(rest);
     kept
 }
 
 /// The lifecycle method `code` calls (`.name(` or `::name(`), if any. An executor's own `AbstractExecutor::execute(`
-/// runs a frame under a lattice executor, which the ban allows, and a `BufferPool` is recycled with `pool.recycle(`,
-/// as a `SharedPool` or `PoolRecycler` the file declares is, so none of those spellings is a call of a frame's method.
+/// runs a frame under a lattice executor, which the ban allows, and a pool is recycled with its type spelled out
+/// (`POOL_RECYCLES`), so none of those spellings is a call of a frame's method.
 fn calls_lifecycle(code: &str) -> Option<&'static str> {
-    let code = without_pool_recycles(
-        &code
-            .replace("AbstractExecutor::execute(", "")
-            .replace("pool.recycle(", ""),
-    );
+    let code = without_pool_recycles(&code.replace("AbstractExecutor::execute(", ""));
     LIFECYCLE_METHODS
         .iter()
         .chain(&SCANNED_STEP_METHODS)
@@ -913,7 +909,11 @@ fn a_lifecycle_call_is_found_whatever_allows_surround_it() {
         "x.do_finally_with_error(e)",
         "T::recycle(f)",
         "frame.recycle()",
-        "struct G { runs: SharedPool<Run> }\nfn f(frame: F) { frame.recycle(r) }",
+        "struct G { frame: SharedPool<X> }\nfn f(frame: TypedFrame<S>) { frame.recycle() }",
+        "struct G { home: PoolRecycler<X> }\nfn f(home: FrameBox) { home.recycle() }",
+        "struct G { home: PoolRecycler<X> }\nfn f(home: Recycler<F>, frame: F) { home.recycle(frame); }",
+        "fn f(pool: SharedPool<X>, frame: F) { pool.recycle(frame) }",
+        "MySharedPool::recycle(p, f)",
         "struct G { frame: TypedFrame<S> }\nfn f(g: G) { g.frame.recycle(r) }",
         "f.execute::<T>(h)",
         "frame.stepper_mut().execute_step()",
@@ -922,8 +922,9 @@ fn a_lifecycle_call_is_found_whatever_allows_surround_it() {
         assert!(calls_lifecycle(call).is_some(), "{call}");
     }
     for fine in [
-        "struct G { runs: SharedPool<Run> }\nfn f(g: &G) { g.runs.recycle(r) }",
-        "struct G { home: PoolRecycler<Run> }\nfn f(g: &G) { self.home.recycle(r) }",
+        "SharedPool::recycle(&self.runs, run)",
+        "let _ = PoolRecycler::recycle(&self.home, self.clone());",
+        "BufferPool::recycle(&mut pool, buf)",
         "AbstractExecutor::execute(e, f)",
         "fn execute(&mut self)",
         "// f.execute(h)",
