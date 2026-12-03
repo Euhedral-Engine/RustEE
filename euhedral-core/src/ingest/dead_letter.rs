@@ -1,17 +1,5 @@
-//! A dead-letter handle. When a component cannot deliver an alive frame, the handle runs a handler
-//! on that frame on a lattice worker.
-//!
-//! A component that holds frames it can no longer hand on (its owner dropped, or completed, with
-//! frames still held) must not finalize them on the thread that happens to drop it. It sends them to
-//! a [`DeadLetterHandle`] instead. The handle wraps each frame in a small frame and offers that to a
-//! [`QueueIngestSink`] the caller built, attached to its lattice and completes. The worker that runs
-//! the wrapper runs the handler on the inner frame.
-//!
-//! The inner frame is only ever handed to the handler or dropped plainly: no lifecycle method
-//! (`execute`, `do_finally`, `do_finally_with_error`, `recycle`) is called on it. A frame that is
-//! dead at `send` or when the wrapper runs, a send after the sink completed, and letters still
-//! queued at `clear` or drop are all dropped plainly. Letters still queued when the sink completes
-//! stay queued until `clear` or drop.
+//! A dead-letter handle: it runs a handler on a frame its holder can no longer hand on, on a lattice
+//! worker. The handler gets the frame; no lifecycle method is called on it.
 
 use crate::frames::{Frame, FrameBox, FrameError, FrameHeader};
 use crate::ingest::QueueIngestSink;
@@ -61,10 +49,6 @@ pub struct DeadLetterHandle {
 
 impl DeadLetterHandle {
     /// A handle whose letters go to `sink`, to be passed to `handler` on a worker.
-    ///
-    /// A handler that captures its own sink, or a handle to it, makes a reference cycle while letters
-    /// are queued; only `clear()`, or `complete_gracefully()` once the lattice has drained the queue,
-    /// breaks it.
     pub fn new(
         sink: Arc<QueueIngestSink>,
         handler: impl Fn(FrameBox, DeadLetterReason) + Send + Sync + 'static,
@@ -77,10 +61,8 @@ impl DeadLetterHandle {
 
     /// Gives up `frame`, to be handed to the handler on a worker.
     ///
-    /// This is the last step for a frame nobody else can take any more, so it never refuses and never
-    /// reports: a frame that is not alive, or that arrives after the sink completed, is dropped
-    /// plainly. Never blocks, takes no lock and may be called from any thread, including from a
-    /// `Drop`.
+    /// Never refuses: a dead frame, or one sent after the sink completed, is dropped. Callable from
+    /// any thread, including a `Drop`.
     pub fn send(&self, frame: FrameBox, reason: DeadLetterReason) {
         if !frame.is_alive() {
             return;
@@ -106,8 +88,7 @@ impl fmt::Debug for DeadLetterHandle {
     }
 }
 
-/// What a worker runs. Every lifecycle path other than `execute` keeps the frame's default, which
-/// drops the wrapper and with it the inner frame.
+/// What a worker runs; the other lifecycle paths drop the wrapper and its frame.
 struct DeadLetterFrame {
     letter: Option<(FrameBox, DeadLetterReason)>,
     handler: Handler,

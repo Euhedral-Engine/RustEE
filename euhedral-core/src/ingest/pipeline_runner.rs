@@ -1,9 +1,6 @@
 use super::IngestSink;
 use super::queue::{DEFAULT_CHUNK, Ending, Owner, QueueSource};
-use crate::frames::{
-    Completion, FrameBox, FrameError, Outcome, PipelineBuilder, PipelineFrame, Terminate,
-    TypedFrame,
-};
+use crate::frames::{FrameBox, FrameError, Outcome, PipelineBuilder, PipelineFrame, TypedFrame};
 use crate::generics::{FrameSink, LatticeSource};
 use crate::impls::FrameManager;
 use euhedral_data_structures::pool::{PoolRecycler, SinglePool};
@@ -37,19 +34,8 @@ impl<I> fmt::Display for AdmissionClosed<I> {
 
 impl<I> Error for AdmissionClosed<I> {}
 
-/// How a submitted chain ended, as the submitter reads it: an [`Outcome`] behind an `AtomicPtr`, published once with release
-/// ordering by the chain's last frame and taken with acquire ordering by whoever checks (Java's `CompletableFuture` the chain
-/// completes, with one completer and one reader). Nothing waits: [`take`](Self::take) is `None` until the chain has ended.
-///
-/// An outcome that is not a failure is a pointer to a static, so publishing it allocates nothing; a failure is boxed. A slot whose
-/// chain has ended returns to its runner's pool, and the runner reuses it once no reader holds it any more. A slot a reader still
-/// holds is not reused: the runner drops it from the pool, and the next submission allocates a new one.
-///
-/// A reader can only check and take: nothing public publishes into a slot.
-///
-/// ```compile_fail
-/// use euhedral_core::frames::Terminate;
-/// ```
+/// How a submitted chain ended: an [`Outcome`] published once by the chain's last frame. Nothing
+/// waits: [`take`](Self::take) is `None` until the chain has ended. A reader can only check and take.
 ///
 /// A chain that is dropped without ending (a lattice closed under it) publishes [`Outcome::Cancelled`], so a reader never has to
 /// infer that nothing is coming.
@@ -113,6 +99,12 @@ impl OutcomeSlot {
         }
     }
 
+    /// Publishes `outcome` and returns the slot to the runner's pool.
+    pub(crate) fn finish(self: Arc<Self>, outcome: Outcome) {
+        self.publish(outcome);
+        self.home.clone().recycle(self);
+    }
+
     /// Whether the chain has ended and its outcome has not been taken.
     #[inline]
     pub fn is_set(&self) -> bool {
@@ -126,18 +118,6 @@ impl OutcomeSlot {
         // SAFETY: a pointer from `publication` in `publish`; the swap handed its ownership to this call alone, and the acquire
         // makes the chain's writes to the outcome visible.
         (!outcome.is_null()).then(|| unsafe { adopt(outcome) })
-    }
-}
-
-impl Terminate<Outcome> for OutcomeSlot {
-    fn finish(self: Arc<Self>, outcome: Outcome) {
-        self.publish(outcome);
-        self.home.clone().recycle(self);
-    }
-
-    /// Publishes [`Outcome::Cancelled`]: a chain dropped without ending never leaves its reader waiting.
-    fn abandon(self: Arc<Self>) {
-        self.finish(Outcome::Cancelled);
     }
 }
 
@@ -157,7 +137,7 @@ impl fmt::Debug for OutcomeSlot {
 
 /// A slot from `slots` that no reader holds, emptied, or a new one that rejoins `slots` when its chain ends. A slot a reader
 /// still holds is dropped from the pool.
-fn reusable_slot(slots: &mut SinglePool<Arc<OutcomeSlot>>) -> Arc<OutcomeSlot> {
+pub(crate) fn reusable_slot(slots: &mut SinglePool<Arc<OutcomeSlot>>) -> Arc<OutcomeSlot> {
     while let Some(mut slot) = slots.take() {
         if let Some(unshared) = Arc::get_mut(&mut slot) {
             unshared.clear();
@@ -240,12 +220,7 @@ impl Owner for Shared {
 
 /// Runs typed [`PipelineFrame`] chains through the lattice.
 ///
-/// Once its pools are warm, the runner and the pipeline allocate nothing for a chain that does not fail: chains, the slots that
-/// carry stage values between stages, and outcome slots are reused. A slot a reader still holds is not reused, so a submission
-/// then allocates a new one.
-///
-/// Each input checks a chain out of the runner's pool and queues it; the lattice runs the chain's
-/// stages, each re-queued here, until its consumer takes the output. One owner submits, through
+/// Once its pools are warm, a chain that does not fail allocates nothing. One owner submits, through
 /// `&mut self`; chains finish on whichever threads run them.
 ///
 /// [`complete_gracefully`](Self::complete_gracefully) stops admission and completes the runner
@@ -258,7 +233,7 @@ pub struct PipelineRunner<I: Send + 'static> {
     /// The slots of ended chains, for the next submissions.
     slots: SinglePool<Arc<OutcomeSlot>>,
     shared: Arc<Shared>,
-    completion: Completion,
+    completion: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl<I: Send + 'static> PipelineRunner<I> {
@@ -295,7 +270,7 @@ impl<I: Send + 'static> PipelineRunner<I> {
             builder.compose_fanned_in(sink, consumer, kill_switch)
         };
         let finished = Arc::downgrade(&shared);
-        let completion: Completion = Arc::new(move || {
+        let completion: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             if let Some(shared) = Weak::upgrade(&finished) {
                 shared.chain_finished();
             }
@@ -396,7 +371,7 @@ impl<I: Send + 'static> PipelineRunner<I> {
         );
     }
 
-    /// A chain for `data`, counted in, with its completion and `outcome` as its observer installed.
+    /// A chain for `data`, counted in, reporting to `outcome` and the runner's completion.
     #[inline]
     fn checkout(
         &mut self,
@@ -407,10 +382,7 @@ impl<I: Send + 'static> PipelineRunner<I> {
             return Err(AdmissionClosed(data));
         }
         let mut root = self.manager.get_or_create(data);
-        root.on_completion(self.completion.clone());
-        if let Some(outcome) = outcome {
-            root.observe_with(outcome);
-        }
+        root.report_to(outcome, self.completion.clone());
         Ok(root)
     }
 

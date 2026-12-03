@@ -2,9 +2,8 @@ use super::*;
 use crate::frames::{FrameBox, PlacementMark};
 use crate::impls::{FrameFactory, FrameManager};
 use std::collections::VecDeque;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError, Weak};
 
 type Log = Arc<Mutex<Vec<&'static str>>>;
 
@@ -22,6 +21,7 @@ fn events(log: &Log) -> Vec<&'static str> {
 enum Plan {
     Advance(u64),
     AdvanceAs(u64, RoutingPolicy, Option<CpuInfo>),
+    Park,
     Finish,
 }
 
@@ -59,16 +59,24 @@ impl FrameSink for TestSink {
     }
 }
 
+type Pool = Mutex<FrameManager<(), StepFrame<TestStepper>>>;
+
 struct TestStepper {
     plan: Plan,
     sink: Arc<TestSink>,
     log: Log,
+    /// Where `after_recycle` notes the terminal value.
+    terminals: Log,
+    pool: Weak<Pool>,
     /// Carried only by the frame built with it.
     token: u32,
 }
 
 impl Stepper for TestStepper {
     type Terminal = &'static str;
+    /// Takes the parked frame, whatever it refuses to [`TestSink::offer`].
+    type Parker = Arc<TestSink>;
+    type AfterRecycle = (&'static str, Log, Weak<Pool>);
 
     fn execute_step(&mut self) -> Result<(), FrameError> {
         note(&self.log, "execute");
@@ -79,6 +87,7 @@ impl Stepper for TestStepper {
         note(&self.log, "next");
         match &self.plan {
             Plan::Finish => NextStep::Finish("finished"),
+            Plan::Park => NextStep::Park(Arc::clone(&self.sink)),
             Plan::Advance(hash) => NextStep::Advance {
                 routing_hash: *hash,
                 placement: None,
@@ -94,6 +103,10 @@ impl Stepper for TestStepper {
         self.sink.clone()
     }
 
+    fn park(frame: TypedFrame<StepFrame<Self>>, parker: Arc<TestSink>) {
+        parker.queue.lock().unwrap().push_back(frame.into_box());
+    }
+
     fn abandoned(&mut self, alive: bool) -> &'static str {
         if alive { "refused_alive" } else { "dead" }
     }
@@ -102,15 +115,36 @@ impl Stepper for TestStepper {
         "failed"
     }
 
+    fn take_terminal(&mut self, terminal: &'static str) -> Self::AfterRecycle {
+        (terminal, Arc::clone(&self.terminals), self.pool.clone())
+    }
+
+    /// Notes the terminal value, and whether the frame was already back in its pool.
+    fn after_recycle((terminal, terminals, pool): Self::AfterRecycle) {
+        note(&terminals, terminal);
+        let pooled = pool
+            .upgrade()
+            .is_some_and(|pool| pool.lock().unwrap().recycle_queue_size() > 0);
+        note(
+            &terminals,
+            if pooled {
+                "after_recycle"
+            } else {
+                "before_recycle"
+            },
+        );
+    }
+
     fn reset(&mut self, _header: &mut FrameHeader) {
         note(&self.log, "reset");
     }
 }
 
 struct Fixture {
-    manager: Arc<Mutex<FrameManager<(), StepFrame<TestStepper>>>>,
+    manager: Arc<Pool>,
     sink: Arc<TestSink>,
     log: Log,
+    terminals: Log,
 }
 
 impl Fixture {
@@ -119,6 +153,7 @@ impl Fixture {
             manager: Arc::new(Mutex::new(FrameManager::with_capacity(8).unwrap())),
             sink: TestSink::new(refuse),
             log: Arc::default(),
+            terminals: Arc::default(),
         }
     }
 
@@ -131,6 +166,8 @@ impl Fixture {
             plan,
             sink: Arc::clone(&self.sink),
             log: Arc::clone(&self.log),
+            terminals: Arc::clone(&self.terminals),
+            pool: Arc::downgrade(&self.manager),
             token: TOKEN,
         };
         let recycler = self.manager.lock().unwrap().recycler();
@@ -143,6 +180,14 @@ impl Fixture {
 
     fn pooled(&self) -> bool {
         self.manager.lock().unwrap().get().is_some()
+    }
+
+    /// The terminal values the frames ended with.
+    fn terminals(&self) -> Vec<&'static str> {
+        events(&self.terminals)
+            .into_iter()
+            .filter(|event| !event.ends_with("_recycle"))
+            .collect()
     }
 }
 
@@ -234,6 +279,8 @@ fn a_recycled_frame_is_refilled_through_its_stepper() {
                 plan: Plan::Finish,
                 sink: Arc::clone(&sink),
                 log: Arc::clone(&log),
+                terminals: Arc::default(),
+                pool: Weak::new(),
                 token,
             };
             StepFrame::new(FrameHeader::new(id), stepper, recycler.clone())
@@ -256,89 +303,37 @@ fn a_recycled_frame_is_refilled_through_its_stepper() {
 }
 
 #[test]
-fn finish_recycles_before_the_observer_and_the_observer_before_the_completion() {
+fn finish_recycles_before_after_recycle_runs() {
     let fixture = Fixture::new(false);
-    let mut frame = fixture.frame(Plan::Finish, None);
-    let (log, manager) = (Arc::clone(&fixture.log), Arc::clone(&fixture.manager));
-    frame.observe(move |terminal| {
-        assert_eq!(terminal, "finished");
-        let recycled = manager.lock().unwrap().get().is_some();
-        note(
-            &log,
-            if recycled {
-                "observer_after_recycle"
-            } else {
-                "observer_before_recycle"
-            },
-        );
-    });
-    let log = Arc::clone(&fixture.log);
-    frame.on_completion(Arc::new(move || note(&log, "completion")));
+    let frame = fixture.frame(Plan::Finish, None);
     frame.do_finally();
 
-    assert_eq!(
-        events(&fixture.log),
-        ["next", "reset", "observer_after_recycle", "completion"]
-    );
-}
-
-/// Notes which end of the handle contract the frame used.
-struct Recorder(Log);
-
-impl Terminate<&'static str> for Recorder {
-    fn finish(self: Arc<Self>, terminal: &'static str) {
-        assert_eq!(terminal, "finished");
-        note(&self.0, "told_finish");
-    }
-
-    fn abandon(self: Arc<Self>) {
-        note(&self.0, "told_abandon");
-    }
+    assert_eq!(events(&fixture.log), ["next", "reset"]);
+    assert_eq!(events(&fixture.terminals), ["finished", "after_recycle"]);
 }
 
 #[test]
-fn a_handle_is_told_once_of_a_finish_and_never_of_an_abandon() {
-    let fixture = Fixture::new(false);
-    let mut frame = fixture.frame(Plan::Finish, None);
-    frame.observe_with(Arc::new(Recorder(Arc::clone(&fixture.log))));
+fn park_hands_the_frame_to_its_parker_without_ending_it() {
+    let fixture = Fixture::new(true);
+    let mut frame = fixture.frame(Plan::Park, None);
+    frame.execute().unwrap();
     frame.do_finally();
 
-    assert_eq!(events(&fixture.log), ["next", "reset", "told_finish"]);
-}
-
-#[test]
-fn a_handle_is_told_once_that_a_frame_dropped_untold_abandoned_it() {
-    let fixture = Fixture::new(false);
-    let mut frame = fixture.frame(Plan::Finish, None);
-    frame.observe_with(Arc::new(Recorder(Arc::clone(&fixture.log))));
-    drop(frame);
-
-    assert_eq!(events(&fixture.log), ["told_abandon"]);
-}
-
-#[test]
-fn completion_runs_when_the_observer_panics() {
-    let fixture = Fixture::new(false);
-    let mut frame = fixture.frame(Plan::Finish, None);
-    frame.observe(|_| panic!("observer failure"));
-    let log = Arc::clone(&fixture.log);
-    frame.on_completion(Arc::new(move || note(&log, "completion")));
-    let result = catch_unwind(AssertUnwindSafe(|| frame.do_finally()));
-
-    assert!(result.is_err());
-    assert_eq!(events(&fixture.log).last(), Some(&"completion"));
+    let parked = fixture.sink.poll().expect("the parker holds the frame");
+    let parked = parked.downcast::<StepFrame<TestStepper>>().ok().unwrap();
+    assert_eq!(parked.stepper.token, TOKEN);
+    assert_eq!(events(&fixture.log), ["execute", "next"]);
+    assert!(fixture.terminals().is_empty());
+    assert!(!fixture.pooled());
 }
 
 #[test]
 fn a_refused_advance_finishes_in_core_with_the_frame_back_in_its_pool() {
     let fixture = Fixture::new(true);
-    let mut frame = fixture.frame(Plan::Advance(9), None);
-    let terminals = Arc::new(Mutex::new(Vec::new()));
-    let seen = Arc::clone(&terminals);
-    frame.observe(move |terminal| seen.lock().unwrap().push(terminal));
+    let frame = fixture.frame(Plan::Advance(9), None);
     frame.do_finally();
 
-    assert_eq!(*terminals.lock().unwrap(), ["refused_alive"]);
+    assert_eq!(fixture.terminals(), ["refused_alive"]);
     assert!(fixture.sink.poll().is_none());
     assert!(fixture.pooled());
 }
@@ -348,28 +343,22 @@ fn a_refused_advance_of_a_frame_killed_meanwhile_finishes_as_dead() {
     let fixture = Fixture::new(true);
     let kill_switch = Arc::new(AtomicBool::new(false));
     *fixture.sink.kill_on_refuse.lock().unwrap() = Some(Arc::clone(&kill_switch));
-    let mut frame = fixture.frame(Plan::Advance(9), Some(kill_switch));
-    let terminals = Arc::new(Mutex::new(Vec::new()));
-    let seen = Arc::clone(&terminals);
-    frame.observe(move |terminal| seen.lock().unwrap().push(terminal));
+    let frame = fixture.frame(Plan::Advance(9), Some(kill_switch));
     frame.do_finally();
 
-    assert_eq!(*terminals.lock().unwrap(), ["dead"]);
+    assert_eq!(fixture.terminals(), ["dead"]);
 }
 
 #[test]
 fn a_dead_frame_is_cleaned_up_and_does_no_forward_work() {
     let fixture = Fixture::new(false);
     let kill_switch = Arc::new(AtomicBool::new(true));
-    let mut frame = fixture.frame(Plan::Advance(9), Some(kill_switch));
-    let terminals = Arc::new(Mutex::new(Vec::new()));
-    let seen = Arc::clone(&terminals);
-    frame.observe(move |terminal| seen.lock().unwrap().push(terminal));
+    let frame = fixture.frame(Plan::Advance(9), Some(kill_switch));
     assert!(!frame.is_alive());
     frame.do_finally();
 
     assert_eq!(events(&fixture.log), ["reset"]);
-    assert_eq!(*terminals.lock().unwrap(), ["dead"]);
+    assert_eq!(fixture.terminals(), ["dead"]);
     assert!(fixture.sink.poll().is_none());
     assert!(fixture.pooled());
 }
@@ -377,13 +366,10 @@ fn a_dead_frame_is_cleaned_up_and_does_no_forward_work() {
 #[test]
 fn a_failed_step_ends_with_the_steppers_failure_terminal() {
     let fixture = Fixture::new(false);
-    let mut frame = fixture.frame(Plan::Advance(9), None);
-    let terminals = Arc::new(Mutex::new(Vec::new()));
-    let seen = Arc::clone(&terminals);
-    frame.observe(move |terminal| seen.lock().unwrap().push(terminal));
+    let frame = fixture.frame(Plan::Advance(9), None);
     frame.do_finally_with_error(FrameError::failed("broken"));
 
-    assert_eq!(*terminals.lock().unwrap(), ["failed"]);
+    assert_eq!(fixture.terminals(), ["failed"]);
     assert!(fixture.sink.poll().is_none());
     assert!(fixture.pooled());
 }

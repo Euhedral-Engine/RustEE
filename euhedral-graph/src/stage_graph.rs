@@ -64,6 +64,7 @@
 use euhedral_data_structures::pool::{PoolRecycler, SharedPool};
 use euhedral_data_structures::sync::HotScope;
 use std::collections::VecDeque;
+use std::convert::Infallible;
 use std::fmt;
 use std::mem;
 use std::num::NonZeroUsize;
@@ -3969,6 +3970,8 @@ impl GraphStep {
 
 impl Stepper for GraphStep {
     type Terminal = ();
+    type Parker = Infallible;
+    type AfterRecycle = ();
 
     fn execute_step(&mut self) -> Result<(), FrameError> {
         if self.phase == Phase::Run
@@ -3995,6 +3998,10 @@ impl Stepper for GraphStep {
         self.park.clone()
     }
 
+    fn park(_frame: TypedFrame<GraphFrame>, parker: Infallible) {
+        match parker {}
+    }
+
     fn abandoned(&mut self, alive: bool) {
         if self.phase == Phase::Parking {
             self.wait_refused();
@@ -4012,6 +4019,10 @@ impl Stepper for GraphStep {
         };
         run.stage_failed(stage, error, self.held.load(Ordering::Relaxed));
     }
+
+    fn take_terminal(&mut self, (): ()) {}
+
+    fn after_recycle((): ()) {}
 
     fn reset(&mut self, header: &mut FrameHeader) {
         // Ordered, with no kill switch, the default policy and no origin: what the next work's header replaces, and
