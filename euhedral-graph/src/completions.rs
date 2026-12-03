@@ -34,32 +34,15 @@ const TIMER_ARMED: u8 = 0;
 const TIMER_CANCELED: u8 = 1;
 const TIMER_FIRED: u8 = 2;
 
-/// Why a [`Completions`] registration was refused.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CompletionRefusal {
-    /// The source is complete: it takes no registration.
-    Complete = 0,
-    /// The source has no lanes ([`Completions::without_lanes`]): it takes no marker.
-    NoLanes = 1,
-}
-
-/// A registration [`Completions`] refused: what the caller passed, untouched, and why.
-///
-/// The refusal runs no lifecycle method on the frame and drops nothing: the caller decides what becomes of it.
+/// A registration [`Completions`] refused: what the caller passed, untouched. The refusal runs no lifecycle method on
+/// the frame and drops nothing: the caller decides what becomes of it.
 pub struct CompletionRefused<T> {
-    /// Why the registration was refused.
-    pub reason: CompletionRefusal,
     /// What the caller passed, exactly as passed: the frame, with its `Ready`, `RetireCell`, marker or `Pending`
     /// when the method took one (a tuple, frame last), and only the frame for [`Completions::at`].
     pub refused: T,
 }
 
 impl<T> CompletionRefused<T> {
-    /// Why the registration was refused.
-    pub fn reason(&self) -> CompletionRefusal {
-        self.reason
-    }
-
     /// Returns what the caller passed.
     pub fn into_inner(self) -> T {
         self.refused
@@ -68,22 +51,9 @@ impl<T> CompletionRefused<T> {
 
 impl<T> fmt::Debug for CompletionRefused<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CompletionRefused")
-            .field("reason", &self.reason)
-            .finish_non_exhaustive()
+        f.debug_struct("CompletionRefused").finish_non_exhaustive()
     }
 }
-
-impl<T> fmt::Display for CompletionRefused<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.reason {
-            CompletionRefusal::Complete => f.write_str("the completions source is complete"),
-            CompletionRefusal::NoLanes => f.write_str("the completions source has no lanes"),
-        }
-    }
-}
-
-impl<T> std::error::Error for CompletionRefused<T> {}
 
 /// What [`Completions::after`] hands back when it refuses.
 type ReadyAndFrame = (Box<dyn Ready>, FrameBox);
@@ -1298,11 +1268,9 @@ impl Completions {
         downstream.push(key.into_box());
     }
 
-    /// Why a registration is refused now: the source is complete.
-    fn refusal(&self) -> Option<CompletionRefusal> {
-        self.complete
-            .load(Ordering::SeqCst)
-            .then_some(CompletionRefusal::Complete)
+    /// Whether a registration is refused now: the source is complete.
+    fn refusal(&self) -> bool {
+        self.complete.load(Ordering::SeqCst)
     }
 
     /// Emits `frame` once `ready` reports completion.
@@ -1315,9 +1283,8 @@ impl Completions {
         ready: Box<dyn Ready>,
         frame: FrameBox,
     ) -> Result<(), CompletionRefused<ReadyAndFrame>> {
-        if let Some(reason) = self.refusal() {
+        if self.refusal() {
             return Err(CompletionRefused {
-                reason,
                 refused: (ready, frame),
             });
         }
@@ -1331,9 +1298,8 @@ impl Completions {
         wake: Arc<dyn Wake>,
         frame: FrameBox,
     ) -> Result<(), CompletionRefused<WakeAndFrame>> {
-        if let Some(reason) = self.refusal() {
+        if self.refusal() {
             return Err(CompletionRefused {
-                reason,
                 refused: (wake, frame),
             });
         }
@@ -1358,14 +1324,8 @@ impl Completions {
         marker: Marker,
         frame: FrameBox,
     ) -> Result<(), CompletionRefused<(Marker, FrameBox)>> {
-        let reason = if self.lanes.is_none() {
-            Some(CompletionRefusal::NoLanes)
-        } else {
-            self.refusal()
-        };
-        if let Some(reason) = reason {
+        if self.lanes.is_none() || self.refusal() {
             return Err(CompletionRefused {
-                reason,
                 refused: (marker, frame),
             });
         }
@@ -1386,9 +1346,8 @@ impl Completions {
         cell: Arc<RetireCell>,
         frame: FrameBox,
     ) -> Result<(), CompletionRefused<(Arc<RetireCell>, FrameBox)>> {
-        if let Some(reason) = self.refusal() {
+        if self.refusal() {
             return Err(CompletionRefused {
-                reason,
                 refused: (cell, frame),
             });
         }
@@ -1412,11 +1371,8 @@ impl Completions {
         deadline: Instant,
         frame: FrameBox,
     ) -> Result<TimerHandle, CompletionRefused<FrameBox>> {
-        if let Some(reason) = self.refusal() {
-            return Err(CompletionRefused {
-                reason,
-                refused: frame,
-            });
+        if self.refusal() {
+            return Err(CompletionRefused { refused: frame });
         }
         let timer_id = self.next_timer_id.fetch_add(1, Ordering::Relaxed);
         let state = Arc::new(AtomicU8::new(TIMER_ARMED));
@@ -1442,11 +1398,8 @@ impl Completions {
         &self,
         pending: Box<dyn Pending>,
     ) -> Result<(), CompletionRefused<Box<dyn Pending>>> {
-        if let Some(reason) = self.refusal() {
-            return Err(CompletionRefused {
-                reason,
-                refused: pending,
-            });
+        if self.refusal() {
+            return Err(CompletionRefused { refused: pending });
         }
         self.add(Waits::Pending(pending));
         Ok(())
@@ -3178,7 +3131,6 @@ mod tests {
                 frame,
             )
             .unwrap_err();
-        assert_eq!(refused.reason(), CompletionRefusal::Complete);
         let (ready, frame) = refused.into_inner();
         assert_frame_returned(&probe, &frame, address);
         assert_eq!(
@@ -3202,7 +3154,6 @@ mod tests {
         let (frame, address) = probe.frame();
         let marker = Marker::new(rig.id, LaneId(0), 9);
         let refused = completions.after_marker(marker, frame).unwrap_err();
-        assert_eq!(refused.reason(), CompletionRefusal::Complete);
         let (returned, frame) = refused.into_inner();
         assert_eq!(returned, marker);
         assert_frame_returned(&probe, &frame, address);
@@ -3216,7 +3167,6 @@ mod tests {
         let (frame, address) = probe.frame();
         let marker = Marker::new(QueueId::next(), LaneId(0), 1);
         let refused = completions.after_marker(marker, frame).unwrap_err();
-        assert_eq!(refused.reason(), CompletionRefusal::NoLanes);
         let (returned, frame) = refused.into_inner();
         assert_eq!(returned, marker);
         assert_frame_returned(&probe, &frame, address);
@@ -3230,7 +3180,6 @@ mod tests {
         let (frame, address) = probe.frame();
         let cell = Arc::new(RetireCell::new());
         let refused = completions.after_retired(cell.clone(), frame).unwrap_err();
-        assert_eq!(refused.reason(), CompletionRefusal::Complete);
         let (returned, frame) = refused.into_inner();
         assert!(Arc::ptr_eq(&returned, &cell));
         assert_eq!(
@@ -3250,7 +3199,6 @@ mod tests {
         let (frame, address) = probe.frame();
         let flag = Arc::new(Flag::default());
         let refused = completions.after_wake(flag.clone(), frame).unwrap_err();
-        assert_eq!(refused.reason(), CompletionRefusal::Complete);
         let (returned, frame) = refused.into_inner();
         assert!(std::ptr::addr_eq(
             Arc::as_ptr(&returned),
@@ -3296,7 +3244,6 @@ mod tests {
         let probe = Arc::new(Probe::default());
         let (frame, address) = probe.frame();
         let refused = completions.at(Instant::now(), frame).unwrap_err();
-        assert_eq!(refused.reason(), CompletionRefusal::Complete);
         let frame = refused.into_inner();
         assert_frame_returned(&probe, &frame, address);
         assert_nothing_registered(&completions);
@@ -3311,7 +3258,6 @@ mod tests {
                 probe: probe.clone(),
             }))
             .unwrap_err();
-        assert_eq!(refused.reason(), CompletionRefusal::Complete);
         assert!(
             probe.untouched(),
             "the Pending was neither polled nor dropped"

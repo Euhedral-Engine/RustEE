@@ -83,12 +83,12 @@ use euhedral_core::impls::{FrameFactory, Recycler};
 use euhedral_hardware_utils::affinity;
 use euhedral_hashing::hasher_api::mix_with_zero_check;
 
-use crate::completions::{Completions, Ready, Wake};
+use crate::completions::{CompletionRefused, Completions, Ready, Wake};
 use crate::lake::{Admission, LakeShard, UnitGuard};
 use crate::lanes::{DeviceQueue, LaneId, LanePool, Marker, RetireCell};
 use crate::sync::{AtomicU64, AtomicUsize, Ordering, Owned};
 use crate::take_all::{Link, Linked, Sealed, TakeAllStack};
-use crate::work_lake::{WorkLake, WorkLane, WorkShard};
+use crate::work_lake::{WorkLake, WorkShard};
 
 /// A stage's index in its [`StageGraphSpec`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -816,7 +816,7 @@ pub enum GraphError {
         stage: StageId,
         policy: RoutingPolicy,
     },
-    /// The graph takes no new quantum: [`StageGraph::complete_gracefully`] closed it, or its lake did.
+    /// The graph takes no new quantum: its lake closed.
     Closed,
 }
 
@@ -1363,21 +1363,6 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
     pub fn source(&self) -> Option<Arc<dyn LatticeSource>> {
         self.core.backend.source()
     }
-
-    /// The items queued in the graph's source, those not yet made into frames.
-    #[cfg(test)]
-    fn queued_work(&self) -> u64 {
-        match &self.core.backend {
-            Backend::Lake(_) => 0,
-            Backend::Bare(bare) => bare.shard.queued_work(),
-        }
-    }
-
-    /// Takes no new quantum: [`start`](Self::start) fails with [`GraphError::Closed`] from now on. The quanta started
-    /// run to their retirement, and the graph's lake (or source) completes once the last has retired.
-    pub fn complete_gracefully(&self) {
-        self.core.backend.complete_gracefully();
-    }
 }
 
 impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Core<Q, L> {
@@ -1408,10 +1393,9 @@ struct Bare {
 
 impl Bare {
     fn new() -> Arc<Self> {
-        let lane = WorkLane::with_capacity(POOLED_FRAMES, frame_factory)
-            .expect("POOLED_FRAMES is a valid pool capacity");
         Arc::new(Self {
-            shard: WorkShard::new(lane),
+            shard: WorkShard::with_capacity(POOLED_FRAMES, frame_factory)
+                .expect("POOLED_FRAMES is a valid pool capacity"),
             admission: Admission::new(),
         })
     }
@@ -1424,14 +1408,12 @@ enum Unit {
     Bare(BareUnit),
 }
 
-/// A unit of an unattached graph's lane; the last one out of a closed lane completes it.
+/// A unit of an unattached graph's lane.
 struct BareUnit(Arc<Bare>);
 
 impl Drop for BareUnit {
     fn drop(&mut self) {
-        if self.0.admission.leave() {
-            self.0.shard.complete_gracefully();
-        }
+        self.0.admission.leave();
     }
 }
 
@@ -1462,17 +1444,6 @@ impl Backend {
                     return Err(work);
                 }
                 bare.shard.offer_work(work)
-            }
-        }
-    }
-
-    fn complete_gracefully(&self) {
-        match self {
-            Self::Lake(lake) => lake.complete_gracefully(),
-            Self::Bare(bare) => {
-                if bare.admission.close() {
-                    bare.shard.complete_gracefully();
-                }
             }
         }
     }
@@ -1567,13 +1538,12 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Stepping for R
         // A marker not reached, a retirement not arrived or host work not ready means the device or the host may still
         // use what the frame holds: the frame's claim on the quantum and the host work are leaked, never dropped, and
         // counted, as a source leaks one it ends.
-        let host_pending = || !Wake::is_ready(&*step.host);
         let unreached = match &step.wait {
             Some(Wait::Marker(marker)) => !completions.reached(*marker),
             Some(Wait::Retired(cell)) => !cell.arrived(),
-            Some(Wait::Host) => host_pending(),
-            Some(Wait::MarkerHost(marker)) => !completions.reached(*marker) || host_pending(),
-            Some(Wait::RetiredHost(cell)) => !cell.arrived() || host_pending(),
+            Some(Wait::Host) => step.host_pending(),
+            Some(Wait::MarkerHost(marker)) => !completions.reached(*marker) || step.host_pending(),
+            Some(Wait::RetiredHost(cell)) => !cell.arrived() || step.host_pending(),
             _ => false,
         };
         step.phase = Phase::Run;
@@ -1590,46 +1560,39 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Stepping for R
     }
 
     fn park(&self, wait: Wait, host: Arc<HostBack>, frame: FrameBox) -> Result<(), FrameBox> {
+        fn frame_back<T>(
+            result: Result<(), CompletionRefused<(T, FrameBox)>>,
+        ) -> Result<(), FrameBox> {
+            result.map_err(|refused| refused.into_inner().1)
+        }
         let completions = &self.core.runtime.completions;
         match wait {
-            Wait::Marker(marker) => completions
-                .after_marker(marker, frame)
-                .map_err(|refused| refused.into_inner().1),
-            Wait::Retired(cell) => completions
-                .after_retired(cell, frame)
-                .map_err(|refused| refused.into_inner().1),
-            Wait::Wake(wake) => completions
-                .after_wake(wake, frame)
-                .map_err(|refused| refused.into_inner().1),
-            Wait::Host => completions
-                .after_wake(host, frame)
-                .map_err(|refused| refused.into_inner().1),
-            Wait::MarkerHost(marker) => completions
-                .after(
-                    Box::new(MarkerAndHost {
-                        lanes: self.core.runtime.lanes.clone(),
-                        marker,
-                        marker_reached: false,
-                        host,
-                        host_ready: false,
-                    }),
-                    frame,
-                )
-                .map_err(|refused| refused.into_inner().1),
-            Wait::RetiredHost(cell) => completions
-                .after(
-                    Box::new(RetiredAndHost {
-                        cell,
-                        host,
-                        host_ready: false,
-                    }),
-                    frame,
-                )
-                .map_err(|refused| refused.into_inner().1),
+            Wait::Marker(marker) => frame_back(completions.after_marker(marker, frame)),
+            Wait::Retired(cell) => frame_back(completions.after_retired(cell, frame)),
+            Wait::Wake(wake) => frame_back(completions.after_wake(wake, frame)),
+            Wait::Host => frame_back(completions.after_wake(host, frame)),
+            Wait::MarkerHost(marker) => frame_back(completions.after(
+                Box::new(MarkerAndHost {
+                    lanes: self.core.runtime.lanes.clone(),
+                    marker,
+                    marker_reached: false,
+                    host,
+                    host_ready: false,
+                }),
+                frame,
+            )),
+            Wait::RetiredHost(cell) => frame_back(completions.after(
+                Box::new(RetiredAndHost {
+                    cell,
+                    host,
+                    host_ready: false,
+                }),
+                frame,
+            )),
             Wait::Now => completions
                 .at(completions.now(), frame)
                 .map(drop)
-                .map_err(|refused| refused.into_inner()),
+                .map_err(CompletionRefused::into_inner),
         }
     }
 
@@ -3909,13 +3872,7 @@ impl Drop for GraphStep {
         let Some(run) = self.live.run().cloned() else {
             return;
         };
-        // A query that panics counts as ready; its payload is dropped under a guard, as the source's give-up does.
-        let pending = catch_unwind(AssertUnwindSafe(|| !Wake::is_ready(&*self.host)))
-            .unwrap_or_else(|panic| {
-                crate::completions::log_and_drop_panic("a host wait's ready check", panic);
-                false
-            });
-        if pending {
+        if self.host_pending() {
             run.count_leak();
             mem::forget(self.host.take());
             mem::forget(mem::take(&mut self.live));
@@ -3924,6 +3881,14 @@ impl Drop for GraphStep {
 }
 
 impl GraphStep {
+    /// Is the host work not ready? A query that panics counts as ready; its payload is dropped under a guard.
+    fn host_pending(&self) -> bool {
+        catch_unwind(AssertUnwindSafe(|| !Wake::is_ready(&*self.host))).unwrap_or_else(|panic| {
+            crate::completions::log_and_drop_panic("a host wait's ready check", panic);
+            false
+        })
+    }
+
     fn new(park: Arc<dyn FrameSink>) -> Self {
         Self {
             park,
@@ -4056,34 +4021,33 @@ impl FrameSink for Park {
 fn frame_factory(recycler: Recycler<GraphFrame>) -> FrameFactory<StageWork, GraphFrame> {
     let park: Arc<dyn FrameSink> = Arc::new(Park);
     FrameFactory::without_origin(
-        move |_, work| match work {
-            StageWork::Frame(mut work) => {
-                let header = mem::replace(&mut work.header, FrameHeader::new(0));
-                let mut step = GraphStep::new(park.clone());
-                step.fill(work);
-                StepFrame::new(header, step, recycler.clone())
-            }
-            StageWork::Release(run, kind) => {
-                let header = run.release_header();
-                let mut step = GraphStep::new(park.clone());
-                step.live = Live::new(run, None);
-                step.kind = kind;
-                StepFrame::new(header, step, recycler.clone())
-            }
+        move |_, work| {
+            let mut frame = StepFrame::new(
+                FrameHeader::new(0),
+                GraphStep::new(park.clone()),
+                recycler.clone(),
+            );
+            fill_frame(&mut frame, work);
+            frame
         },
-        |work, frame: &mut TypedFrame<GraphFrame>| match work {
-            StageWork::Frame(mut work) => {
-                *frame.header_mut() = mem::replace(&mut work.header, FrameHeader::new(0));
-                frame.stepper_mut().fill(work);
-            }
-            StageWork::Release(run, kind) => {
-                *frame.header_mut() = run.release_header();
-                let step = frame.stepper_mut();
-                step.live = Live::new(run, None);
-                step.kind = kind;
-            }
-        },
+        |work, frame: &mut TypedFrame<GraphFrame>| fill_frame(frame, work),
     )
+}
+
+/// Sets a frame's header and step to serve `work`.
+fn fill_frame(frame: &mut TypedFrame<GraphFrame>, work: StageWork) {
+    match work {
+        StageWork::Frame(mut work) => {
+            *frame.header_mut() = mem::replace(&mut work.header, FrameHeader::new(0));
+            frame.stepper_mut().fill(work);
+        }
+        StageWork::Release(run, kind) => {
+            *frame.header_mut() = run.release_header();
+            let step = frame.stepper_mut();
+            step.live = Live::new(run, None);
+            step.kind = kind;
+        }
+    }
 }
 
 /// The pieces a run's phases are handed over by, under every interleaving the memory model allows: the first cause,
@@ -4450,38 +4414,6 @@ mod tests {
         assert_eq!(graph.live(), 0);
     }
 
-    /// The lattice runs what it pulls and requests only when a pull ran nothing: a chain of frames that each hand on to
-    /// the next never starves the quanta waiting to start, and the drain finishes.
-    #[test]
-    fn a_steady_stream_of_advancing_frames_lets_queued_quanta_start_and_the_drain_finish() {
-        const QUANTA: u64 = 6;
-        let h = Harness::new(1);
-        let graph = h.graph(
-            &[
-                (None, &[], Act::Cpu),
-                (None, &[], Act::Cpu),
-                (None, &[], Act::Cpu),
-            ],
-            &[(0, 1, Submission), (1, 2, Submission)],
-        );
-        for q in 0..QUANTA {
-            graph.start(q, alive(), Vec::new()).unwrap();
-        }
-        graph.complete_gracefully();
-        let source = graph.source().expect("an unattached graph has a source");
-        let mut frames = 0;
-        while h.pump_once() {
-            frames += 1;
-            assert!(frames < 10_000, "the drain never finished");
-        }
-        for q in 0..QUANTA {
-            assert_eq!(h.ran(q), [0, 1, 2], "quantum {q} ran its chain");
-            assert_eq!(h.retired(q), [QuantumOutcome::Completed]);
-        }
-        assert_eq!(graph.live(), 0);
-        assert!(source.is_complete(), "the source never completed");
-    }
-
     #[test]
     fn a_boundary_wait_whose_marker_query_panics_still_retires_its_quantum() {
         let h = Harness::new(1);
@@ -4582,24 +4514,6 @@ mod tests {
                 assert!(h.retired(1).is_empty());
             }
         }
-    }
-
-    #[test]
-    fn start_on_a_closed_graph_hands_the_quantum_back() {
-        let h = Harness::new(1);
-        let graph = h.graph(&[(None, &[], Act::Cpu)], &[]);
-        let _ = graph.start(1, alive(), Vec::new()).unwrap();
-        graph.complete_gracefully();
-        let refused = graph.start(2, alive(), Vec::new()).unwrap_err();
-        assert_eq!(refused.quantum, 2);
-        assert_eq!(refused.error, GraphError::Closed);
-        h.pump();
-        assert_eq!(
-            h.retired(1),
-            [QuantumOutcome::Completed],
-            "the quantum started before the close runs to its retirement"
-        );
-        assert!(h.ran(2).is_empty());
     }
 
     #[test]
@@ -5156,7 +5070,12 @@ mod tests {
             let weak = Arc::downgrade(&graph);
             lock(&self.graphs).push((
                 source,
-                Box::new(move || weak.upgrade().map_or(0, |graph| graph.queued_work())),
+                Box::new(move || {
+                    weak.upgrade().map_or(0, |graph| match &graph.core.backend {
+                        Backend::Lake(_) => 0,
+                        Backend::Bare(bare) => bare.shard.inner.incoming.size_long(),
+                    })
+                }),
             ));
             Ok(graph)
         }

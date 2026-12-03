@@ -1247,7 +1247,6 @@ fn run(pack_cost: Duration) -> Option<Outcome> {
     ctx.control.complete_gracefully();
     drop(unit);
     ctx.stages.complete_gracefully();
-    ctx.graph.get().unwrap().complete_gracefully();
     LatticeSource::complete(&*ctx.completions);
     lattice.close();
     let closed_in = closing.elapsed();
@@ -1618,7 +1617,6 @@ fn cache_local_unordered_chain_stays_on_predecessors_core() {
         physical_cores.len()
     );
 
-    graph.complete_gracefully();
     drop(graph);
     LatticeSource::complete(&*completions);
     lattice.close();
