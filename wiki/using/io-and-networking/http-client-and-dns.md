@@ -1,13 +1,13 @@
 # Streaming HTTP Client and Async DNS (`euhedral-net`)
 
-[`EuhedralHttpClient<P>`](../../../euhedral-net/src/client/mod.rs) and [`AsyncDnsResolver`](../../../euhedral-net/src/dns.rs) execute HTTP/1.1, HTTP/2, and HTTP/3 client requests over `ControlPlaneLattice`, `AsyncIo`, and `Completions` with zero implicit policy.
+[`EuhedralHttpClient<P>`](../../../euhedral-net/src/client/mod.rs) and [`AsyncDnsResolver`](../../../euhedral-net/src/dns.rs) run HTTP/1.1, HTTP/2 and HTTP/3 client requests on the lattice. Both are safe to use from any thread.
 
 ## Explicit Trust and Retry Contracts
 
-Unlike general-purpose HTTP clients, `EuhedralHttpClient` ships **zero implicit defaults for security or retry behavior**:
+Unlike general-purpose HTTP clients, `EuhedralHttpClient` sets no security or retry policy for you:
 
-- **Explicit TLS trust (`ClientTrust`):** `TlsClientConfig` trusts zero ambient CA certificates by default. Callers explicitly supply root trust anchors or a custom certificate verifier in [`TlsClientOptions`](../../../euhedral-net/src/tls.rs), and assign distinct `TlsProfileId`s when pooling multiple TLS configurations.
-- **Caller-owned `RetryPolicy`:** `EuhedralHttpClient::start` defaults to [`NoRetryPolicy`](../../../euhedral-net/src/client/retry.rs) (zero retries). Supply a custom policy via `ClientConfig::with_retry_policy(policy)` where `P: RetryPolicy` inspects [`RetryContext`](../../../euhedral-net/src/client/retry.rs) (attempt count, `CallStage`, `RetryTrigger`, parsed `Retry-After` header, idempotency, remaining deadline) and returns `RetryDecision` (abort, retry after caller-chosen backoff duration, or rewrite request headers such as refreshed auth tokens). Non-replayable streaming request bodies automatically refuse retry attempts with `NetError::RetryNotReplayable`.
+- **Explicit TLS trust (`ClientTrust`):** `TlsClientConfig` trusts no CA certificates by default. Supply root trust anchors or a certificate verifier in [`TlsClientOptions`](../../../euhedral-net/src/tls.rs), and give each TLS configuration its own `TlsProfileId`.
+- **Caller-owned `RetryPolicy`:** `EuhedralHttpClient::start` defaults to [`NoRetryPolicy`](../../../euhedral-net/src/client/retry.rs) (no retries). Set one with `ClientConfig::with_retry_policy(policy)`. A `P: RetryPolicy` reads the [`RetryContext`](../../../euhedral-net/src/client/retry.rs) and returns a `RetryDecision`: abort, retry after a backoff you choose, or retry with rewritten headers. A request body that cannot be replayed is never retried (`NetError::RetryNotReplayable`).
 
 ## Request Shapes and Response Consumption
 
@@ -19,22 +19,22 @@ Unlike general-purpose HTTP clients, `EuhedralHttpClient` ships **zero implicit 
 | `server_stream(head, body, opts, handler)` | Complete `PieceChain` | Incremental `on_head` -> `on_pieces` -> `on_complete` | `Result<CancelHandle, Refused<...>>` |
 | `client_stream(head, opts, handler)` | Incremental via `ClientStreamHandle` | Single response via `ClientResponseHandler` | `Result<ClientStreamHandle, Refused<...>>` |
 | `bidi_stream(head, opts, handler)` | Incremental via `ClientStreamHandle` | Incremental via `ClientResponseHandler` | `Result<ClientStreamHandle, Refused<...>>` |
-| `server_stream_source(head, body, opts, handler)` | Complete `PieceChain` | Demand-driven [`ClientResponseSource`](../../../euhedral-net/src/client/mod.rs) (`LatticeSource`) whose pulled frames invoke `handler` | `Result<(CancelHandle, Arc<ClientResponseSource>), Refused<...>>` |
-| `bidi_stream_source(head, opts)` | Incremental via `ClientStreamHandle` | Demand-driven `ClientResponseSource` yielding `ClientResponseFrame` events directly without a `handler` | `Result<(ClientStreamHandle, Arc<ClientResponseSource>), Refused<...>>` |
+| `server_stream_source(head, body, opts, handler)` | Complete `PieceChain` | [`ClientResponseSource`](../../../euhedral-net/src/client/mod.rs) (`LatticeSource`) whose frames invoke `handler` | `Result<(CancelHandle, Arc<ClientResponseSource>), Refused<...>>` |
+| `bidi_stream_source(head, opts)` | Incremental via `ClientStreamHandle` | `ClientResponseSource` yielding `ClientResponseFrame` events, no `handler` | `Result<(ClientStreamHandle, Arc<ClientResponseSource>), Refused<...>>` |
 
-- **Outbound streaming and cancellation:** `ClientStreamHandle` exposes non-blocking `send_pieces`, `send_trailers`, `complete`, and `cancel` (returning caller inputs in `Err(Refused<T>)` when bounded `max_outbound_cmds` or `max_pending_send_bytes` limits are full). Calling `CancelHandle::cancel()` immediately aborts in-flight DNS queries, connect attempts, backoff timers, or HTTP/1.1/2/3 streams (`RST_STREAM` / `STOP_SENDING` / dirty socket close).
-- **TLS truncation defense:** Read-to-close HTTP/1.1 responses over TLS require a cryptographic TLS `close_notify` alert before TCP EOF; bare TCP FINs fail with `NetError::TlsTruncated`.
-- **Graceful stop:** `client.stop(stopped_frame)` refuses new calls, drains or cancels active calls, waits for all client `AsyncIo` operations to reap, and offers `stopped_frame` onto the lattice.
+- **Outbound streaming and cancellation:** `ClientStreamHandle` has non-blocking `send_pieces`, `send_trailers`, `complete` and `cancel`. When the `max_outbound_cmds` or `max_pending_send_bytes` limit is full, they return your input in `Err(Refused<T>)`. `CancelHandle::cancel()` aborts the call wherever it is (DNS, connect, backoff or an open stream).
+- **TLS truncation:** A read-to-close HTTP/1.1 response over TLS must end with `close_notify`; a bare TCP close fails with `NetError::TlsTruncated`.
+- **Graceful stop:** `client.stop(stopped_frame)` refuses new calls, drains or cancels active calls, and offers `stopped_frame` when the client is idle.
 
 ## Connection Pooling, Redirects, and Range Validation
 
-- **Compile-time clean HTTP/1.1 pooling (`ConnectionPool` & `CleanH1Conn`):** [`ConnectionPool`](../../../euhedral-net/src/client/pool.rs) isolates origins strictly by [`PoolKey`](../../../euhedral-net/src/client/pool.rs) `(Scheme, lowercase host, effective port, TlsProfileId, AlpnPreference)`. Idle HTTP/1.1 connections accept **only** the move-only [`CleanH1Conn`](../../../euhedral-net/src/client/pool.rs) token produced by `H1ActiveConn::into_clean_idle` (requiring complete request transmission, complete response framing, keep-alive negotiation, and zero unread trailing bytes); any canceled, read-to-close, or tainted socket transitions to `DirtyH1Close` so poisoned sockets can never re-enter the pool. HTTP/2 and HTTP/3 connections multiplex streams onto the least-loaded healthy connection via an `IndexedHeap` and retire cleanly on `GOAWAY`.
-- **Redirect sanitization (`RedirectSanitizer`):** [`RedirectSanitizer::next_request`](../../../euhedral-net/src/client/redirect.rs) enforces RFC 9110 method/body rewrites (`301`/`302`/`303`/`307`/`308`), blocks `https` -> `http` scheme downgrades by default, and strips `Authorization`, `Proxy-Authorization`, `Cookie`, `HeaderValue::is_sensitive()`, and caller-configured headers across origin boundaries (`CredentialStripRule`).
-- **Byte-range integrity (`RangeFallbackPolicy`):** When `CallOptions` specifies a `ByteRange`, `validate_range_response` verifies `206 Partial Content` `Content-Range` bounds against the requested range, enforces exact body byte accounting (detecting truncated or overrun pooled responses), and applies caller-chosen `RangeFallbackPolicy` (`AcceptFullBody` or `AbortOnFullBody`) if an origin ignores `Range` and replies `200 OK`.
+- **Connection pool:** [`ConnectionPool`](../../../euhedral-net/src/client/pool.rs) keeps origins apart by [`PoolKey`](../../../euhedral-net/src/client/pool.rs) (scheme, host, port, `TlsProfileId`, `AlpnPreference`). An HTTP/1.1 connection is reused only after a complete request and response with keep-alive; a canceled, read-to-close or unclean connection is closed. HTTP/2 and HTTP/3 share one connection across streams.
+- **Redirects (`RedirectSanitizer`):** [`RedirectSanitizer::next_request`](../../../euhedral-net/src/client/redirect.rs) applies the RFC 9110 method and body rules for `301`, `302`, `303`, `307` and `308`, blocks `https` -> `http` downgrades by default, and strips `Authorization`, `Proxy-Authorization`, `Cookie`, sensitive headers and your own headers (`CredentialStripRule`) when the origin changes.
+- **Byte ranges (`RangeFallbackPolicy`):** For a `ByteRange` in `CallOptions`, `validate_range_response` checks the `206` `Content-Range` against the request and detects truncated or overlong bodies. If the origin ignores `Range` and replies `200 OK`, your `RangeFallbackPolicy` (`AcceptFullBody` or `AbortOnFullBody`) decides.
 
 ## Non-Blocking DNS (`AsyncDnsResolver`)
 
-[`AsyncDnsResolver`](../../../euhedral-net/src/dns.rs) implements the pluggable [`DnsResolver`](../../../euhedral-net/src/dns.rs) trait over `AsyncIo` and `Completions` with zero helper threads:
+[`AsyncDnsResolver`](../../../euhedral-net/src/dns.rs) implements the [`DnsResolver`](../../../euhedral-net/src/dns.rs) trait over `AsyncIo` and `Completions`:
 
-- Sends RFC 1035 / RFC 6891 EDNS0 UDP queries (`A` and `AAAA`), validates `meta.peer` against the queried nameserver to reject off-path spoofing, defends name decompression with strictly monotonic pointer bounds, and falls back automatically to length-prefixed TCP when `TC=1` (truncated) arrives.
-- Honors `/etc/hosts` and validated `DnsResolverConfig::static_hosts`, caches positive/negative responses within caller-configured min/max TTL bounds in a bounded LRU `Slab` + `ListHead`, avoids caching degraded single-family results when one family times out during dual-stack lookup, supports immediate `DnsCancelHandle::cancel()`, and reloads nameserver configs live via `reload_config`.
+- It sends `A` and `AAAA` queries over UDP, rejects answers from the wrong peer, and retries over TCP when a reply is truncated.
+- It honors `/etc/hosts` and `DnsResolverConfig::static_hosts`, caches positive and negative answers within your min and max TTL, supports `DnsCancelHandle::cancel()`, and reloads nameserver configuration with `reload_config`.
