@@ -1,7 +1,7 @@
 # euhedral-graph
 
 Dataflow on the RustEE lattice: completions, in-order release, device lanes, lakes and per-item stage graphs. Nothing in
-it waits or owns a thread: its sources are polled by the lattice's workers. It builds on `euhedral-core`, which it does
+it waits or owns a thread. It builds on `euhedral-core`, which it does
 not re-export (import `Frame`, `LatticeSource` and the rest from there). Usage and contracts:
 [`../wiki/using/dataflow/INDEX.md`](../wiki/using/dataflow/INDEX.md). Asynchronous I/O is in
 [`euhedral-io`](../euhedral-io/README.md).
@@ -10,11 +10,11 @@ not re-export (import `Frame`, `LatticeSource` and the rest from there). Usage a
 
 | Module | Types | Thread safe |
 |---|---|---|
-| [`completions`](src/completions.rs) | `Completions`: a `LatticeSource` that emits a frame once something completes | Yes: register from any thread; one worker polls at a time |
-| [`sequencer`](src/sequencer.rs) | `Sequencer`, `Entry`, `Progress`, `Ticket`, `Slot`: run in any order, conclude in offer order | Yes: any thread offers or completes; one drains at a time |
-| [`lake`](src/lake.rs) | `Lake`, `UnitGuard`: ready frames that wait for the lattice in several shards, attached while a unit is admitted; `WorkLake<W, F>`, `WorkShard`: a lake that also takes work items and makes frames of them on demand | Yes |
+| [`completions`](src/completions.rs) | `Completions`: a `LatticeSource` that emits a frame once something completes | Yes: register from any thread |
+| [`sequencer`](src/sequencer.rs) | `Sequencer`, `Entry`, `Progress`, `Ticket`, `Slot`: run in any order, conclude in offer order | Yes: any thread offers or completes |
+| [`lake`](src/lake.rs) | `Lake`, `UnitGuard`: frames that wait for the lattice while a unit is admitted; `WorkLake<W, F>`, `WorkShard`: a lake that also takes work items | Yes |
 | [`lanes`](src/lanes.rs) | `LanePool`, `Marker`, `DeviceQueue`: device timelines that are queried, never waited on | Yes |
-| [`lane_source`](src/lane_source/mod.rs) | `LaneSource` and its intakes: one source per device lane | Intakes accept from any thread; the source is one worker at a time |
+| [`lane_source`](src/lane_source/mod.rs) | `LaneSource` and its intakes: one source per device lane | Intakes accept from any thread |
 | [`stage_graph`](src/stage_graph.rs) | `StageGraph`, `Stage`, `StageGraphSpec`: a DAG of stages run once per quantum | Yes: start quanta from any thread |
 | [`testing`](src/testing.rs) | `FakeDevice`, `FakeLanes`, `StageHarness` (feature `testing`) | As the types they fake |
 
@@ -30,7 +30,7 @@ on a source built with `Completions::without_lanes()`.
 - `register(pending)`: a `Pending` operation is polled until it yields its frame.
 
 Frames of one ordered chain are emitted in registration order. Complete the source only after `pending() == 0`, and drop
-the lane pool after that. Outside a lattice, drive it by hand with `reap` then `pull`. This example runs timers by hand
+the lane pool after that. Outside a lattice, call `reap` then `pull`. This example runs timers by hand
 with a `Sequencer` that concludes in offer order:
 
 ```rust
@@ -43,7 +43,6 @@ use euhedral_core::impls::DefaultExecutor;
 use euhedral_graph::testing::FakeDevice;
 use euhedral_graph::{Completions, Sequencer};
 
-// The pool's lanes are only polled for markers; a timer needs none.
 let (lanes, _devices) = FakeDevice::pool(&["compute"]);
 let completions = Completions::new(&lanes);
 
@@ -53,7 +52,7 @@ let sequencer = Sequencer::ordered({
     move |seq: u32| released.lock().unwrap().push(seq)
 });
 
-// Items 0, 1, 2 are admitted in that order, so the sequencer expects them concluded in that order.
+// Items 0, 1, 2 are admitted in that order.
 let fired = Arc::new(Mutex::new(Vec::new()));
 let mut tasks: Vec<Arc<dyn Fn() + Send + Sync>> = Vec::new();
 for seq in 0u32..3 {
@@ -62,20 +61,14 @@ for seq in 0u32..3 {
     tasks.push(Arc::new(move || {
         fired.lock().unwrap().push(seq);
         if let Some(slot) = slot.lock().unwrap().take() {
-            slot.complete(seq); // the sequencer concludes it once every earlier entry did
+            slot.complete(seq); // concluded once every earlier entry is
         }
     }));
 }
 
-// The items finish in the order 1, 2, 0. Each timer is armed at the current instant, so it is due at the next reap,
-// and the loop below runs until that item has fired before the next is armed, so the order comes from these steps
-// and not from elapsed time.
-//
-// A lattice worker runs the source's poll frame and takes what it found with `request` and `pull`; here the loop is
-// the worker, and `reap` is what the poll frame does.
+// The items finish in the order 1, 2, 0. Here the loop plays the worker.
 for seq in [1u32, 2, 0] {
-    // One chain for each item (the id): frames of one chain come out in registration order, so items that may
-    // finish in any order are not one chain.
+    // One chain per item, so items may finish in any order.
     let continuation = RunnableFrame::new(7 + u64::from(seq), tasks[seq as usize].clone()).into_box();
     completions.at(Instant::now(), continuation).expect("the source is not complete");
     while completions.pending() > 0 {
@@ -94,10 +87,9 @@ assert_eq!(*released.lock().unwrap(), [0, 1, 2]); // concluded in offer order
 
 ## Device lanes
 
-A `DeviceQueue` is a device timeline that runs submissions in order; `completed()` is one cheap query. A `Marker` names a
+A `DeviceQueue` is a device timeline that runs submissions in order; `completed()` is a non-blocking query. A `Marker` names a
 value on a lane, and `LanePool::reached(marker)` says whether it was reached. A `LaneSource` runs the work delivered to one
-lane (`LaneIntakes::deliver`) on each `request` and pushes the frames the work made; `pull` hands over ready frames and
-submits nothing.
+lane (`LaneIntakes::deliver`) and passes on the frames the work made.
 
 ## Stage graphs
 
@@ -121,10 +113,7 @@ A quantum whose wait a completed `Completions` refuses stays counted in `live()`
 
 ## Lakes
 
-A `Lake` is where ready work waits for the lattice. `admit()` returns a `UnitGuard`; the first unit attaches the shards,
-and they detach once no unit has been admitted for the idle release time. `offer` queues a frame in the shard its routing
-hash picks and hands it back untouched when no unit is admitted. `complete_gracefully` closes admission, and the shards
-drain and complete once the last unit ends.
+A `Lake` is where ready work waits for the lattice. `admit()` returns a `UnitGuard`. The lake detaches from the lattice once no unit has been admitted for the idle release time. `offer` queues a frame and hands it back untouched when no unit is admitted. `complete_gracefully` closes admission, and the lake drains once the last unit ends.
 
 ```rust,no_run
 use std::num::NonZeroUsize;
@@ -141,9 +130,8 @@ use euhedral_graph::Lake;
 let lattice = ControlPlaneLattice::new(LatticeConfig::default()).unwrap();
 let lake = Lake::new(lattice.clone(), NonZeroUsize::new(2).unwrap(), Duration::from_secs(1));
 
-// The main thread starts the work and checks on it; nothing blocks.
 let finished: Arc<AtomicPtr<&str>> = Arc::new(AtomicPtr::new(ptr::null_mut()));
-let unit = lake.admit().unwrap(); // attaches the sinks
+let unit = lake.admit().unwrap();
 let done = finished.clone();
 let frame = RunnableFrame::new(7, Arc::new(move || {
     done.store(Box::into_raw(Box::new("ran")), Ordering::Release);
@@ -152,7 +140,7 @@ assert!(lake.offer(frame.into_box()).is_ok());
 while finished.load(Ordering::Acquire).is_null() {
     std::thread::sleep(Duration::from_millis(1));
 }
-// SAFETY: the frame boxed the value and published the pointer; this swap takes it out, once.
+// SAFETY: the frame published the pointer; this swap takes it out, once.
 let ran = *unsafe { Box::from_raw(finished.swap(ptr::null_mut(), Ordering::Acquire)) };
 assert_eq!(ran, "ran");
 
@@ -161,9 +149,7 @@ lake.complete_gracefully();
 lattice.close();
 ```
 
-A `WorkLake<W, F>` also takes work items: `offer_work(routing_hash, item)` queues one, and a worker's `request` makes a
-frame of it (through the `FrameFactory` given to `WorkLake::with_factory`) only for the demand the ready frames leave
-over. Ready frames are always delivered first.
+A `WorkLake<W, F>` also takes work items: `offer_work(routing_hash, item)` queues one, and a frame is made of it (through the `FrameFactory` given to `WorkLake::with_factory`) when a worker has room. Ready frames go first.
 
 ```rust,no_run
 use std::num::NonZeroUsize;
@@ -206,8 +192,7 @@ lattice.close();
 ## Sequencer
 
 A `Sequencer<E: Entry>` concludes entries in the order they were offered, whatever order they finish in. `offer(entry)`
-appends from any thread and is never refused. The thread that finishes an entry calls `drain()`; one drainer at a time
-concludes the ready prefix through the function given to `Sequencer::new`, which must not wait. For callers without an
+appends from any thread and is never refused. The thread that finishes an entry calls `drain()`, which concludes the ready prefix through the function given to `Sequencer::new`. That function must not wait. For callers without an
 entry type, `Sequencer::ordered(emit)` hands out `Slot`s with `register()`: complete one with a value or drop it to
 abandon it.
 
@@ -220,5 +205,4 @@ that reads 1 runs the next step.
 mise exec -- cargo test -p euhedral-graph
 ```
 
-`tests/credit_graph.rs` runs a lattice of 4 workers on the CPUs in `EUHEDRAL_TEST_CPUS` (default `0,1,2,3`); it passes
-without checking anything when the process may not run on all of them, and needs Linux.
+`tests/credit_graph.rs` uses the CPUs in `EUHEDRAL_TEST_CPUS` (default `0,1,2,3`); it checks nothing when the process may not run on all of them, and needs Linux.
