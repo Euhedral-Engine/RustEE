@@ -23,7 +23,8 @@
 //! counts one in and returns its [`UnitGuard`]; dropping the guard terminates the unit. A frame is
 //! accepted only while a unit is admitted, so none is in flight when the sinks go.
 //! [`Lake::complete_gracefully`] closes admission; once every admitted unit terminated, the sinks
-//! drain what they hold, complete, and the lattice detaches them.
+//! complete and the lattice detaches them. A frame lake's sinks first deliver what they hold;
+//! a work shard gives up what it holds.
 //!
 //! **Busy periods.** A worker polls every source attached to the lattice for as long as it is
 //! attached, and an idle worker looks again within microseconds, so sinks that stayed attached
@@ -187,7 +188,7 @@ impl<S: LakeShard> Generation<S> {
         &self.sinks[index as usize]
     }
 
-    /// The sinks drain what they hold and complete; the watch ends.
+    /// The sinks complete; the watch ends.
     fn finish(&self) {
         for sink in &self.sinks {
             sink.complete_gracefully();
@@ -218,7 +219,7 @@ pub trait LakeShard: Send + Sync + 'static {
     /// Queues a ready frame, or hands that same frame back once the shard refuses: it does nothing else with it.
     fn offer(&self, frame: FrameBox) -> Result<(), FrameBox>;
 
-    /// Delivers what the shard holds, then completes.
+    /// Completes the shard: a `QueueIngestSink` delivers what it holds first, a `WorkShard` does not.
     fn complete_gracefully(&self);
 
     /// The shard never reached the lattice: it refuses new input and cancels what it holds.
@@ -401,8 +402,8 @@ impl<S: LakeShard> Lake<S> {
         }
     }
 
-    /// Closes admission. The lake completes once every admitted unit terminated: the sinks drain
-    /// what they hold, complete, and the lattice detaches them. Units already admitted may still
+    /// Closes admission. The lake completes once every admitted unit terminated: the sinks
+    /// complete and the lattice detaches them. Units already admitted may still
     /// offer frames and [`fork`](UnitGuard::fork) more units until then.
     pub fn complete_gracefully(&self) {
         if self.admission.close() {
@@ -577,7 +578,7 @@ impl<S: LakeShard> Lake<S> {
         }
     }
 
-    /// Admission is closed and no unit is left: the sinks drain and complete.
+    /// Admission is closed and no unit is left: the sinks complete.
     fn complete(&self) {
         // The last unit ending completes the lake, from whichever thread ends it.
         let _cold = HotScope::leave();
@@ -596,7 +597,7 @@ impl<S: LakeShard> Lake<S> {
 }
 
 impl<S: LakeShard> Drop for Lake<S> {
-    /// A lake dropped before it completed lets its sinks drain and complete.
+    /// A lake dropped before it completed completes its sinks.
     fn drop(&mut self) {
         // The last reference may go in a frame, inside a hot scope: letting go is lifecycle work.
         let _cold = HotScope::leave();
@@ -846,7 +847,7 @@ impl<W: Send + 'static, F: Frame> Lake<Arc<WorkShard<W, F>>> {
 pub struct WorkShard<W: Send + 'static, F: Frame> {
     downstream: DownstreamSlot,
     ready: Producer<FrameBox, Multi, PointerSlot<FrameBox>>,
-    pub(crate) incoming: Producer<W, Multi>,
+    incoming: Producer<W, Multi>,
     dead_letters: Option<DeadLetterHandle>,
     intake: SourceCell<Intake<W, F>>,
 }

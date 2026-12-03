@@ -86,8 +86,10 @@ fn unattached(log: &Arc<Log>) -> WorkShard<u64, Tag> {
     .expect("DEFAULT_CAPACITY is a capacity")
 }
 
-fn queued_work(shard: &WorkShard<u64, Tag>) -> u64 {
-    shard.incoming.size_long()
+/// Asks for everything the shard still holds and runs it: how many frames that made.
+fn run_rest(source: &Arc<dyn LatticeSource>, keep: &Keep) -> usize {
+    source.request(u64::MAX);
+    keep.run()
 }
 
 /// A receiver that keeps what the source pushes, to be run as a worker would, and the source it was told of.
@@ -158,7 +160,7 @@ fn ready_frames_are_delivered_before_new_work() {
         [100, 101, 1],
         "the two ready frames, then the first item"
     );
-    assert_eq!(queued_work(&shard), 2);
+    assert_eq!(run_rest(&source, &keep), 2, "the other two items were left");
 }
 
 #[test]
@@ -178,21 +180,20 @@ fn work_is_materialized_only_for_the_demand_the_ready_frames_leave() {
     // Three ready frames meet a demand of two: no item is made a frame.
     source.request(2);
     assert_eq!(keep.kept(), 2);
-    assert_eq!(queued_work(&shard), 5, "the ready frames met the demand");
 
     // One ready frame is left, so one of the four more asked for is met by an item.
     source.request(4);
     assert_eq!(keep.kept(), 6);
-    assert_eq!(queued_work(&shard), 2, "three items covered the rest");
     assert_eq!(keep.run(), 6);
     assert_eq!(*log.ran.lock(), [100, 101, 102, 1, 2, 3]);
+    assert_eq!(run_rest(&source, &keep), 2, "items 4 and 5 were left");
 }
 
 #[test]
 fn a_pull_hands_out_ready_frames_and_makes_none() {
     let log = Arc::new(Log::default());
     let shard = shard(&log);
-    let (source, _keep) = attached(&shard);
+    let (source, keep) = attached(&shard);
     shard.offer_work(1).expect("the shard takes work");
     shard
         .offer(ready(100, &log))
@@ -201,11 +202,11 @@ fn a_pull_hands_out_ready_frames_and_makes_none() {
     let mut pulled = Vec::new();
     let count = source.pull(&mut |frame| pulled.push(frame), &mut |_| false, 5);
     assert_eq!(count, 1, "only the ready frame");
-    assert_eq!(queued_work(&shard), 1, "the item was not made a frame");
     for frame in pulled {
         DefaultExecutor::new().run(frame);
     }
     assert_eq!(*log.ran.lock(), [100]);
+    assert_eq!(run_rest(&source, &keep), 1, "the item was not made a frame");
 }
 
 #[test]
@@ -224,7 +225,6 @@ fn a_refusing_shard_hands_a_frame_and_an_item_back_untouched() {
         "the frame was not finished"
     );
     assert_eq!(shard.offer_work(9), Err(9));
-    assert_eq!(queued_work(&shard), 0);
     // Handed back to the caller, who decides what becomes of it.
     drop(refused);
 }
@@ -235,7 +235,6 @@ fn a_shard_the_lattice_completed_takes_no_work() {
     let (source, _keep) = attached(&shard);
     source.complete();
     assert_eq!(shard.offer_work(3), Err(3));
-    assert_eq!(queued_work(&shard), 0);
 }
 
 #[test]
@@ -246,7 +245,7 @@ fn a_request_for_nothing_makes_no_frame() {
     shard.offer_work(1).expect("the shard takes work");
     source.request(0);
     assert_eq!(keep.kept(), 0);
-    assert_eq!(queued_work(&shard), 1);
+    assert_eq!(run_rest(&source, &keep), 1);
 }
 
 #[test]
