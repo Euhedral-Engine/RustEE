@@ -15,6 +15,8 @@
 
 mod common;
 
+use euhedral_core::generics::AbstractExecutor;
+use euhedral_core::impls::DefaultExecutor;
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -41,12 +43,10 @@ impl Keep {
     fn run(&self) -> usize {
         let frames = std::mem::take(&mut *self.frames.lock().unwrap());
         let n = frames.len();
-        for mut frame in frames {
+        for frame in frames {
             IN_FRAME.set(true);
-            let ran = frame.execute();
+            DefaultExecutor::new().run(frame);
             IN_FRAME.set(false);
-            ran.unwrap();
-            frame.do_finally();
         }
         n
     }
@@ -417,10 +417,18 @@ struct FinalizerRecord {
     executed: Mutex<Vec<u64>>,
     finished: Mutex<Vec<u64>>,
     failed: Mutex<Vec<u64>>,
+    dropped: Mutex<Vec<u64>>,
 }
 
 struct TrackedEnded {
+    id: u64,
     record: Arc<FinalizerRecord>,
+}
+
+impl Drop for TrackedEnded {
+    fn drop(&mut self) {
+        self.record.dropped.lock().unwrap().push(self.id);
+    }
 }
 
 impl Frame for TrackedEnded {
@@ -448,9 +456,7 @@ impl Frame for TrackedEnded {
     }
 }
 
-fn dropping_async_io_finishes_reaped_held_and_ready_frames_via_do_finally_on(
-    open: fn() -> Arc<AsyncIo>,
-) {
+fn dropping_async_io_drops_reaped_held_and_ready_frames_plainly_on(open: fn() -> Arc<AsyncIo>) {
     use std::os::fd::AsRawFd;
     let (_guard, file) = temp_file("drop-front", &[7; 4096]);
     let io = open();
@@ -470,7 +476,7 @@ fn dropping_async_io_finishes_reaped_held_and_ready_frames_via_do_finally_on(
             Box::new(move |done| {
                 assert_eq!(done.result.unwrap(), 64);
                 reaped_order.lock().unwrap().push(id);
-                FrameBox::new(FrameHeader::new(id), TrackedEnded { record })
+                FrameBox::new(FrameHeader::new(id), TrackedEnded { id, record })
             }),
         )
         .unwrap();
@@ -498,23 +504,24 @@ fn dropping_async_io_finishes_reaped_held_and_ready_frames_via_do_finally_on(
     assert_eq!(handed[0].header().id_hash(), order[0]);
     assert!(record.finished.lock().unwrap().is_empty());
 
-    // Dropping the last `Arc<AsyncIo>` must run `do_finally` on every reaped frame still in
-    // `out.held` and `out.ready`, in hand-out order.
+    // Dropping the last `Arc<AsyncIo>` drops every reaped frame still in `out.held` and
+    // `out.ready` plainly, in hand-out order, and runs no lifecycle method on any.
     drop(io);
 
     assert_eq!(
-        *record.finished.lock().unwrap(),
+        *record.dropped.lock().unwrap(),
         order[1..],
-        "dropping AsyncIo must finish held and ready frames via do_finally in hand-out order"
+        "dropping AsyncIo must drop held and ready frames in hand-out order"
     );
+    assert!(record.finished.lock().unwrap().is_empty());
     assert!(record.executed.lock().unwrap().is_empty());
     assert!(record.failed.lock().unwrap().is_empty());
 }
 
 #[test]
-fn dropping_async_io_finishes_reaped_held_and_ready_frames_via_do_finally() {
+fn dropping_async_io_drops_reaped_held_and_ready_frames_plainly() {
     for open in common::engines() {
-        dropping_async_io_finishes_reaped_held_and_ready_frames_via_do_finally_on(open);
+        dropping_async_io_drops_reaped_held_and_ready_frames_plainly_on(open);
     }
 }
 
@@ -542,7 +549,7 @@ fn reap_drains_completed_operations_with_zero_demand_while_request_caps_delivery
             Box::new(move |done| {
                 assert_eq!(done.result.unwrap(), 64);
                 reaped_order.lock().unwrap().push(id);
-                FrameBox::new(FrameHeader::new(id), TrackedEnded { record })
+                FrameBox::new(FrameHeader::new(id), TrackedEnded { id, record })
             }),
         )
         .unwrap();
@@ -566,9 +573,10 @@ fn reap_drains_completed_operations_with_zero_demand_while_request_caps_delivery
     assert_eq!(keep.kept(), 2);
     assert_eq!(io.pending(), 2);
 
-    // Dropping `io` finishes the 2 un-handed-out frames via `do_finally`.
+    // Dropping `io` drops the 2 un-handed-out frames plainly.
     drop(io);
-    assert_eq!(*record.finished.lock().unwrap(), order[2..]);
+    assert_eq!(*record.dropped.lock().unwrap(), order[2..]);
+    assert!(record.finished.lock().unwrap().is_empty());
     assert!(record.executed.lock().unwrap().is_empty());
     assert!(record.failed.lock().unwrap().is_empty());
 }

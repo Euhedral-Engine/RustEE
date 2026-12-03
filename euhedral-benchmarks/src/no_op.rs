@@ -241,6 +241,24 @@ impl NoOpFrame {
         }
     }
 
+    /// Records the time since a timed push left its source, if this frame carries a stamp.
+    #[inline]
+    fn sample(&mut self) {
+        if self.stamp.is_some() {
+            self.record_stamp_slow();
+        }
+    }
+
+    /// Returns the frame to its home source, or to the pool when it has none.
+    #[inline]
+    fn return_to_pool(frame: TypedFrame<Self>) {
+        match frame.home {
+            None => pool_put(frame),
+            // Outlined so the pooled path stays compact and avoids jumping over inlined `mp_reserve`.
+            Some(home) => offer_home(home, frame),
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn record_stamp_slow(&mut self) {
@@ -261,9 +279,7 @@ impl Frame for NoOpFrame {
         &mut self,
         _header: &mut FrameHeader,
     ) -> Result<(), euhedral_core::frames::FrameError> {
-        if self.stamp.is_some() {
-            self.record_stamp_slow();
-        }
+        self.sample();
         Ok(())
     }
 
@@ -271,16 +287,12 @@ impl Frame for NoOpFrame {
     #[inline]
     fn do_finally(frame: TypedFrame<Self>) {
         frame.tally.increment();
-        frame.recycle();
+        Self::return_to_pool(frame);
     }
 
     #[inline]
     fn recycle(frame: TypedFrame<Self>) {
-        match frame.home {
-            None => pool_put(frame),
-            // Outlined so the pooled path stays compact and avoids jumping over inlined `mp_reserve`.
-            Some(home) => offer_home(home, frame),
-        }
+        Self::return_to_pool(frame);
     }
 }
 
@@ -858,7 +870,6 @@ mod tests {
     fn no_op_frame_stamp_transitions_and_execute_recording() {
         let tally = Arc::new(Tally::new(128, CpuSet::range(100, 101)));
         let recorders = Arc::new(Recorders::new(tally.cells()));
-        let mut header = FrameHeader::new(1);
 
         let mut frame = NoOpFrame {
             tally: Arc::clone(&tally),
@@ -870,7 +881,7 @@ mod tests {
         // Untimed stamp when already None stays None, and execute records nothing.
         frame.stamp(false);
         assert!(frame.stamp.is_none());
-        frame.execute(&mut header).unwrap();
+        frame.sample();
         assert!(frame.stamp.is_none());
         assert_eq!(recorders.snapshot().count(), 0);
 
@@ -879,13 +890,13 @@ mod tests {
         assert!(frame.stamp.is_some());
         frame.stamp(false);
         assert!(frame.stamp.is_none());
-        frame.execute(&mut header).unwrap();
+        frame.sample();
         assert_eq!(recorders.snapshot().count(), 0);
 
         // Timed stamp followed by execute records one sample and clears the stamp.
         frame.stamp(true);
         assert!(frame.stamp.is_some());
-        frame.execute(&mut header).unwrap();
+        frame.sample();
         assert!(frame.stamp.is_none());
         assert_eq!(recorders.snapshot().count(), 1);
 
@@ -898,12 +909,14 @@ mod tests {
         };
         unrecorded.stamp(true);
         assert!(unrecorded.stamp.is_none());
-        unrecorded.execute(&mut header).unwrap();
+        unrecorded.sample();
     }
 
     use crate::latency::Recorders;
     use euhedral_core::frames::Failure;
+    use euhedral_core::generics::AbstractExecutor;
     use euhedral_core::generics::{LatticeReceiver, LatticeTerminal};
+    use euhedral_core::impls::DefaultExecutor;
     #[allow(
         clippy::disallowed_types,
         reason = "a test fixture: the test thread takes the frames the source pushed"
@@ -937,9 +950,8 @@ mod tests {
         fn finish_all(&self) -> usize {
             let frames = std::mem::take(&mut *self.frames.lock().unwrap());
             let count = frames.len();
-            for mut frame in frames {
-                frame.execute().unwrap();
-                frame.do_finally();
+            for frame in frames {
+                DefaultExecutor::new().run(frame);
             }
             count
         }

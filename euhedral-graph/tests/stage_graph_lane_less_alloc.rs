@@ -4,13 +4,15 @@
 //!
 //! Allocations are counted per thread so tests in this binary do not disturb one another's counts.
 
+use euhedral_core::generics::AbstractExecutor;
+use euhedral_core::impls::DefaultExecutor;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::hint::black_box;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use euhedral_core::frames::{FrameBox, FrameError};
+use euhedral_core::frames::FrameBox;
 use euhedral_core::generics::FrameSink;
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_graph::{
@@ -96,15 +98,8 @@ impl FrameSink for Sink {
     }
 }
 
-fn run_frame(mut frame: FrameBox) {
-    if !frame.is_alive() {
-        frame.do_finally();
-        return;
-    }
-    match frame.execute() {
-        Ok(()) | Err(FrameError::Cancelled) => frame.do_finally(),
-        Err(error) => frame.do_finally_with_error(error),
-    }
+fn run_frame(frame: FrameBox) {
+    DefaultExecutor::new().run(frame);
 }
 
 /// Runs the frames queued, and counts them.

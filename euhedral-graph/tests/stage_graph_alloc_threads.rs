@@ -14,6 +14,8 @@
 //!   once. A pool whose takers lose races to each other makes an object per lost race instead (about one take in eight
 //!   with 8 workers), a dozen times that.
 
+use euhedral_core::generics::AbstractExecutor;
+use euhedral_core::impls::DefaultExecutor;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::hint::black_box;
@@ -22,7 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use euhedral_core::frames::{FrameBox, FrameError};
+use euhedral_core::frames::FrameBox;
 use euhedral_core::generics::{FrameSink, LatticeSource};
 use euhedral_data_structures::queues::{Consumer, MpmcQueue, Multi, Producer};
 use euhedral_graph::{
@@ -127,15 +129,8 @@ impl FrameSink for Sink {
     }
 }
 
-fn run_frame(mut frame: FrameBox) {
-    if !frame.is_alive() {
-        frame.do_finally();
-        return;
-    }
-    match frame.execute() {
-        Ok(()) | Err(FrameError::Cancelled) => frame.do_finally(),
-        Err(error) => frame.do_finally_with_error(error),
-    }
+fn run_frame(frame: FrameBox) {
+    DefaultExecutor::new().run(frame);
 }
 
 /// One unit of a worker's work: runs a queued frame or a frame a completion emitted; when there is none, marks every

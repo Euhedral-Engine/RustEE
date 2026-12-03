@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use euhedral_core::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
+use euhedral_core::ingest::DeadLetterHandle;
 use euhedral_graph::LaneSubmit as _;
 use euhedral_graph::testing::{FakeLane, FakeLaneError, FakeLanes};
 use euhedral_graph::{
@@ -24,25 +25,48 @@ pub fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// How the frames made by [`Tag::frame`] ended: dropped, or finished by a lifecycle method.
+#[derive(Default)]
+pub struct FrameEnds {
+    /// Frames dropped.
+    pub dropped: AtomicUsize,
+    /// Calls of `execute`, `do_finally`, `do_finally_with_error` or `recycle` on a frame.
+    pub lifecycle: AtomicUsize,
+}
+
 /// A frame that carries a tag in its id hash and counts how it ended.
 pub struct Tag {
-    errored: Arc<AtomicUsize>,
+    ends: Arc<FrameEnds>,
 }
 
 impl Tag {
-    pub fn frame(tag: u64, errored: &Arc<AtomicUsize>) -> FrameBox {
-        FrameBox::new(
-            FrameHeader::new(tag),
-            Self {
-                errored: errored.clone(),
-            },
-        )
+    pub fn frame(tag: u64, ends: &Arc<FrameEnds>) -> FrameBox {
+        FrameBox::new(FrameHeader::new(tag), Self { ends: ends.clone() })
     }
 }
 
 impl Frame for Tag {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
+        self.ends.lifecycle.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn do_finally(frame: TypedFrame<Self>) {
+        frame.ends.lifecycle.fetch_add(1, Ordering::SeqCst);
+    }
+
     fn do_finally_with_error(frame: TypedFrame<Self>, _error: FrameError) {
-        frame.errored.fetch_add(1, Ordering::SeqCst);
+        frame.ends.lifecycle.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn recycle(frame: TypedFrame<Self>) {
+        frame.ends.lifecycle.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl Drop for Tag {
+    fn drop(&mut self) {
+        self.ends.dropped.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -54,8 +78,8 @@ pub struct Probe {
     pub failed: Mutex<Vec<u64>>,
     pub bridged: Mutex<Vec<(u64, Marker)>>,
     pub dropped: AtomicUsize,
-    /// Frames finished with an error (the source dropped them unpushed).
-    pub errored: Arc<AtomicUsize>,
+    /// How the frames the source made ended (the source dropped them unpushed).
+    pub ends: Arc<FrameEnds>,
     /// Per-tag counts of frames made, for tests that count.
     pub counts: Mutex<Vec<u64>>,
     /// The fake lanes whose lane 0 submitter the drop-order counts look at.
@@ -285,7 +309,7 @@ impl LaneWork<FakeLane, Gate> for Job {
 
     fn then(&mut self, _marker: Option<Marker>, cx: &mut Cx<'_>) {
         if self.frame {
-            cx.ready(Tag::frame(self.tag, &self.probe.errored));
+            cx.ready(Tag::frame(self.tag, &self.probe.ends));
         }
         if let Some((job, to)) = self.then_deliver.take() {
             cx.deliver(*job, to).unwrap();
@@ -353,6 +377,15 @@ pub struct Rig {
 impl Rig {
     /// `count` lanes; `groups` list lane indexes. Every source has a receiver.
     pub fn new(count: usize, groups: &[&[u16]]) -> Self {
+        Self::with_dead_letters(count, groups, None)
+    }
+
+    /// As [`new`](Self::new), the sources sending the alive frames they hold at their drop to `dead_letters`.
+    pub fn with_dead_letters(
+        count: usize,
+        groups: &[&[u16]],
+        dead_letters: Option<DeadLetterHandle>,
+    ) -> Self {
         let mut builder = LanePoolBuilder::new();
         let first = builder.reserve(count);
         let (fake, lanes, queues) = FakeLanes::open(first, count);
@@ -371,7 +404,17 @@ impl Rig {
         let mut gates = Vec::new();
         for (lane, input) in lanes.into_iter().zip(inputs) {
             let gate = Gate::default();
-            let source = LaneSource::new(lane, gate.clone(), input, intakes.clone());
+            let source = match &dead_letters {
+                Some(handle) => LaneSource::with_dead_letters(
+                    lane,
+                    gate.clone(),
+                    input,
+                    intakes.clone(),
+                    1024,
+                    handle.clone(),
+                ),
+                None => LaneSource::new(lane, gate.clone(), input, intakes.clone()),
+            };
             let receiver = Collect::new();
             source.clone().add_downstream(receiver.clone());
             sources.push(source);

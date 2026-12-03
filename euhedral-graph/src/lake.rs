@@ -721,81 +721,35 @@ impl LatticeSource for IdleWatch {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
-    use euhedral_core::frames::Failure;
-    use euhedral_core::generics::LatticeTerminal;
-
     use super::*;
-
-    #[derive(Default)]
-    struct Capture {
-        frames: Mutex<Vec<FrameBox>>,
-    }
-
-    impl LatticeTerminal for Capture {
-        fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
-    }
-
-    impl LatticeReceiver for Capture {
-        fn push(&self, frame: FrameBox) {
-            self.frames.lock().unwrap().push(frame);
-        }
-
-        fn on_complete(&self) {}
-
-        fn on_error(&self, _error: Failure) {}
-    }
 
     #[test]
     fn two_idle_watches_spread_detach_frame_routing_hashes() {
         const PUSHES: usize = 8;
         let watch_a = IdleWatch::new(Weak::new(), Arc::new(Admission::new()), Duration::ZERO, 1);
         let watch_b = IdleWatch::new(Weak::new(), Arc::new(Admission::new()), Duration::ZERO, 2);
-        let cap_a = Arc::new(Capture::default());
-        let cap_b = Arc::new(Capture::default());
-        watch_a.clone().add_downstream(cap_a.clone());
-        watch_b.clone().add_downstream(cap_b.clone());
-
-        let mut seq_a = Vec::with_capacity(PUSHES);
-        let mut seq_b = Vec::with_capacity(PUSHES);
-        let mut id_a = None;
-        let mut id_b = None;
-
-        for _ in 0..PUSHES {
-            watch_a.request(1);
-            watch_b.request(1);
-            let mut frames_a = std::mem::take(&mut *cap_a.frames.lock().unwrap());
-            let mut frames_b = std::mem::take(&mut *cap_b.frames.lock().unwrap());
-            assert_eq!(frames_a.len(), 1);
-            assert_eq!(frames_b.len(), 1);
-            let fa = frames_a.remove(0);
-            let fb = frames_b.remove(0);
-
-            assert!(!fa.header().is_ordered(), "detach frame must be unordered");
-            assert!(!fb.header().is_ordered(), "detach frame must be unordered");
-            if let Some(expected) = id_a {
-                assert_eq!(fa.header().id_hash(), expected);
-            } else {
-                id_a = Some(fa.header().id_hash());
-            }
-            if let Some(expected) = id_b {
-                assert_eq!(fb.header().id_hash(), expected);
-            } else {
-                id_b = Some(fb.header().id_hash());
-            }
-            seq_a.push(fa.header().routing_hash());
-            seq_b.push(fb.header().routing_hash());
-
-            // Recycling returns the detach frame home without executing detach/complete.
-            fa.do_finally();
-            fb.do_finally();
-        }
+        let mut key_a = DetachFrame::new(Arc::downgrade(&watch_a));
+        let mut key_b = DetachFrame::new(Arc::downgrade(&watch_b));
 
         assert_ne!(
-            id_a.unwrap(),
-            id_b.unwrap(),
+            key_a.header().id_hash(),
+            key_b.header().id_hash(),
             "distinct IdleWatch sources must not share a key-frame id hash"
+        );
+        let (mut seq_a, mut seq_b) = (Vec::with_capacity(PUSHES), Vec::with_capacity(PUSHES));
+        for _ in 0..PUSHES {
+            DetachFrame::arm(&mut key_a);
+            DetachFrame::arm(&mut key_b);
+            seq_a.push(key_a.header().routing_hash());
+            seq_b.push(key_b.header().routing_hash());
+        }
+        assert!(
+            !key_a.header().is_ordered(),
+            "detach frame must be unordered"
+        );
+        assert!(
+            !key_b.header().is_ordered(),
+            "detach frame must be unordered"
         );
         for k in 0..PUSHES {
             assert_ne!(

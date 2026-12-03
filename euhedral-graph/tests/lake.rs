@@ -11,6 +11,7 @@
 // one-shot, with sleeps no frame may make.
 #![allow(clippy::disallowed_methods)]
 
+use euhedral_core::generics::AbstractExecutor;
 use std::num::NonZeroUsize;
 use std::ptr;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
@@ -573,9 +574,8 @@ impl Keep {
         let frames =
             std::mem::take(&mut *self.frames.lock().unwrap_or_else(PoisonError::into_inner));
         let n = frames.len();
-        for mut frame in frames {
-            frame.execute().unwrap();
-            frame.do_finally();
+        for frame in frames {
+            DefaultExecutor::new().run(frame);
         }
         n
     }

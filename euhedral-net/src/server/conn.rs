@@ -762,7 +762,8 @@ impl<H: HttpService> ConnGroupSource<H> {
                         8
                     } else {
                         64
-                    }),
+                    })
+                    .expect("the connection frame pool capacity is in range"),
                     ready_frames: VecDeque::new(),
                     next_conn_gen: 1,
                     rng_seed: seed,

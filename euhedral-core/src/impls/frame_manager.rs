@@ -1,5 +1,6 @@
 use super::FrameFactory;
 use crate::frames::{Frame, TypedFrame};
+use euhedral_data_structures::pool::{MAX_CAPACITY, PoolCapacityError};
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use std::fmt;
 use std::sync::{Arc, Weak};
@@ -7,8 +8,8 @@ use std::sync::{Arc, Weak};
 /// The default number of frames a [`FrameManager`] holds for reuse.
 pub const DEFAULT_CAPACITY: usize = 8_192;
 
-/// The smallest batch a [`FrameManager`] moves out of its recycle queue at once.
-const MIN_BATCH: usize = 256;
+/// The largest batch a [`FrameManager`] moves out of its recycle queue at once.
+const MAX_BATCH: usize = 256;
 
 /// A pool of reusable frames of type `F`, refilled with data of type `D`.
 ///
@@ -33,21 +34,20 @@ impl<D, F: Frame> FrameManager<D, F> {
     /// A pool holding up to [`DEFAULT_CAPACITY`] returned frames.
     pub fn new() -> Self {
         Self::with_capacity(DEFAULT_CAPACITY)
+            .expect("DEFAULT_CAPACITY is within the frame pool capacity range")
     }
 
-    /// A pool holding up to `capacity` returned frames, rounded up to a power of two (at least one).
+    /// A pool holding up to `capacity` returned frames, rounded up to a power of two.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if the rounded capacity does not fit in a `usize`.
-    pub fn with_capacity(capacity: usize) -> Self {
-        let capacity = capacity
-            .max(1)
-            .checked_next_power_of_two()
-            .expect("frame pool capacity overflows usize");
+    /// Returns [`PoolCapacityError`] if `capacity` is zero, or if its power-of-two rounding is above
+    /// [`MAX_CAPACITY`]. Nothing is allocated on error.
+    pub fn with_capacity(capacity: usize) -> Result<Self, PoolCapacityError> {
+        let capacity = rounded_capacity(capacity)?;
         let queue = MpscQueue::bounded(capacity);
-        let batch = capacity.max(MIN_BATCH);
-        Self {
+        let batch = capacity.min(MAX_BATCH);
+        Ok(Self {
             consumer: queue.consumer(),
             producer: Arc::new(queue.producer()),
             buffer: Vec::with_capacity(batch),
@@ -55,7 +55,7 @@ impl<D, F: Frame> FrameManager<D, F> {
             capacity,
             factory: None,
             total_recycled: 0,
-        }
+        })
     }
 
     /// How many returned frames the recycle queue holds before it starts dropping them.
@@ -141,6 +141,7 @@ impl<D, F: Frame> FrameManager<D, F> {
     /// An empty pool with the same capacity and no factory.
     pub fn copy_empty(&self) -> Self {
         Self::with_capacity(self.capacity)
+            .expect("an existing pool's capacity is within the frame pool capacity range")
     }
 
     /// A returned frame refilled with `data`, or a new frame made from it.
@@ -161,6 +162,18 @@ impl<D, F: Frame> FrameManager<D, F> {
             }
             None => factory.create(data),
         }
+    }
+}
+
+/// Rounds `requested` up to a power of two, refusing zero and anything above [`MAX_CAPACITY`].
+#[inline]
+fn rounded_capacity(requested: usize) -> Result<usize, PoolCapacityError> {
+    if requested == 0 {
+        return Err(PoolCapacityError { requested });
+    }
+    match requested.checked_next_power_of_two() {
+        Some(capacity) if capacity <= MAX_CAPACITY => Ok(capacity),
+        _ => Err(PoolCapacityError { requested }),
     }
 }
 

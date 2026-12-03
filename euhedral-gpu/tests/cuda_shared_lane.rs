@@ -10,12 +10,14 @@
 
 mod common;
 
+use euhedral_core::generics::AbstractExecutor;
+use euhedral_core::impls::DefaultExecutor;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use common::cuda_support::{Pinned, device_word, gpu, module, wait_until};
-use euhedral_core::frames::{DummyFrame, FrameBox, FrameError};
+use euhedral_core::frames::{DummyFrame, FrameBox};
 use euhedral_core::generics::{FrameSink, LatticeSource};
 use euhedral_data_structures::queues::{Consumer, MpmcQueue, Multi, Producer};
 use euhedral_gpu::cuda::{CudaKernel, CudaQueue};
@@ -144,15 +146,8 @@ impl FrameSink for Sink {
     }
 }
 
-fn run_frame(mut frame: FrameBox) {
-    if !frame.is_alive() {
-        frame.do_finally();
-        return;
-    }
-    match frame.execute() {
-        Ok(()) | Err(FrameError::Cancelled) => frame.do_finally(),
-        Err(error) => frame.do_finally_with_error(error),
-    }
+fn run_frame(frame: FrameBox) {
+    DefaultExecutor::new().run(frame);
 }
 
 /// What a quantum works on: a device word, and the host word its last stage copies it to.

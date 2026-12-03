@@ -545,7 +545,8 @@ impl<H: HttpService> QuicEndpointSource<H> {
                     streams: BTreeMap::new(),
                     token_to_stream: HashMap::new(),
                     next_stream_gen: 1,
-                    frame_manager: FrameManager::with_capacity(64),
+                    frame_manager: FrameManager::with_capacity(64)
+                        .expect("the QUIC frame pool capacity is in range"),
                     ready_frames: VecDeque::new(),
                     events_scratch: Vec::with_capacity(16),
                     transmits_scratch: Vec::with_capacity(16),

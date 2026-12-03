@@ -13,6 +13,8 @@
 #[path = "common/skip.rs"]
 mod skip;
 
+use euhedral_core::generics::AbstractExecutor;
+use euhedral_core::impls::DefaultExecutor;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -154,9 +156,8 @@ fn a_device_fault_surfaces_through_confirm_retired_and_poisons_the_device() {
     assert!(wait_until(Duration::from_secs(10), || {
         completions.reap();
         completions.pull(
-            &mut |mut frame| {
-                frame.execute().unwrap();
-                frame.do_finally();
+            &mut |frame| {
+                DefaultExecutor::new().run(frame);
             },
             &mut |_| false,
             u64::MAX,

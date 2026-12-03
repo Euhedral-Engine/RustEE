@@ -7,6 +7,8 @@
 //! where a second retain of a live primary context shares the first's.
 #![cfg(feature = "fake")]
 
+use euhedral_core::generics::AbstractExecutor;
+use euhedral_core::impls::DefaultExecutor;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -107,9 +109,8 @@ fn start(device: &FakeContext, add: u32) -> (Round, Vec<u8>) {
 fn emit_all(completions: &Completions) {
     completions.reap();
     completions.pull(
-        &mut |mut frame| {
-            frame.execute().unwrap();
-            frame.do_finally();
+        &mut |frame| {
+            DefaultExecutor::new().run(frame);
         },
         &mut |_| false,
         u64::MAX,

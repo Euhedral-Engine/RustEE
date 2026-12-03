@@ -3012,4 +3012,40 @@ mod tests {
         assert_eq!(r.pools[0].retired(), 2);
         assert_index_matches_cells(&r.mover);
     }
+
+    #[test]
+    fn two_movers_spread_pump_frame_routing_hashes() {
+        const PUSHES: usize = 8;
+        let rig_a = make_rig([2, 2, 2], 8);
+        let rig_b = make_rig([2, 2, 2], 8);
+        let mut key_a = PumpFrame::new(Arc::downgrade(&rig_a.mover));
+        let mut key_b = PumpFrame::new(Arc::downgrade(&rig_b.mover));
+
+        assert_ne!(
+            key_a.header().id_hash(),
+            key_b.header().id_hash(),
+            "distinct Moves sources must not share a key-frame id hash"
+        );
+        let (mut seq_a, mut seq_b) = (Vec::with_capacity(PUSHES), Vec::with_capacity(PUSHES));
+        for _ in 0..PUSHES {
+            PumpFrame::arm(&mut key_a);
+            PumpFrame::arm(&mut key_b);
+            seq_a.push(key_a.header().routing_hash());
+            seq_b.push(key_b.header().routing_hash());
+        }
+        assert!(!key_a.header().is_ordered(), "pump frame must be unordered");
+        assert!(!key_b.header().is_ordered(), "pump frame must be unordered");
+        for k in 0..PUSHES {
+            assert_ne!(seq_a[k], seq_b[k], "two Moves sources collided on push {k}");
+        }
+        for k in 1..PUSHES {
+            assert_ne!(seq_a[k - 1], seq_a[k], "mover A must advance routing hash");
+            assert_ne!(seq_b[k - 1], seq_b[k], "mover B must advance routing hash");
+        }
+        let first_xor = seq_a[0] ^ seq_b[0];
+        assert!(
+            (1..PUSHES).any(|k| (seq_a[k] ^ seq_b[k]) != first_xor),
+            "routing hashes across Moves sources must not differ only by a constant XOR"
+        );
+    }
 }

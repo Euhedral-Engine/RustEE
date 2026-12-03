@@ -978,7 +978,7 @@ impl Planner {
             }
         }
         if before == LIVE {
-            self.recycle(owner.slot);
+            self.free_slot(owner.slot);
         }
     }
 
@@ -1054,12 +1054,12 @@ impl Planner {
 
     fn unpin(&self, owner: OwnerId) {
         if self.slot(owner).unpin_raw() {
-            self.recycle(owner.slot);
+            self.free_slot(owner.slot);
         }
     }
 
     /// The slot is ended and unpinned: nobody reads it. Clear it and hand it back.
-    fn recycle(&self, index: u32) {
+    fn free_slot(&self, index: u32) {
         let s = &self.slots[index as usize];
         for l in 0..self.locations.len() {
             let o = s.ordered[l].swap(0, Ordering::AcqRel);

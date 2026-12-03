@@ -16,6 +16,8 @@
 
 mod common;
 
+use euhedral_core::generics::AbstractExecutor;
+use euhedral_core::impls::DefaultExecutor;
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -249,12 +251,11 @@ impl euhedral_core::generics::LatticeTerminal for Collector {
 }
 
 impl euhedral_core::generics::LatticeReceiver for Collector {
-    fn push(&self, mut frame: FrameBox) {
+    fn push(&self, frame: FrameBox) {
         // As a worker does: the reap frame the source pushes reaps, and what it reaped comes out within the demand.
         // Only the completions' frames (small tags) are recorded.
         let id = frame.header().id_hash();
-        frame.execute().unwrap();
-        frame.do_finally();
+        DefaultExecutor::new().run(frame);
         if id < 1 << 32 {
             self.tags.lock().unwrap().push(id);
         }

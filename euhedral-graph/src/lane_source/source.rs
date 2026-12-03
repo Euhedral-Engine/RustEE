@@ -14,8 +14,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
-use euhedral_core::frames::{FrameBox, FrameError};
+use euhedral_core::frames::FrameBox;
 use euhedral_core::generics::{DownstreamSlot, LatticeReceiver, LatticeSource, SourceCell};
+use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason};
 use euhedral_data_structures::atomics::CachePadded;
 use euhedral_data_structures::queues::{Consumer, Multi, Single};
 
@@ -72,6 +73,8 @@ struct Inner<S: LaneSubmit, X: LaneState, W> {
     unmarked: Option<(W, bool)>,
     /// Order keys held back in this request (preallocated and reused: no allocation after warm-up).
     blocked_keys: HashSet<u64>,
+    /// Where an alive frame no worker took goes when the source drops; none drops it plainly.
+    dead_letters: Option<DeadLetterHandle>,
 }
 
 impl<S: LaneSubmit, X: LaneState, W> Drop for Inner<S, X, W> {
@@ -99,10 +102,20 @@ impl<S: LaneSubmit, X: LaneState, W> Drop for Inner<S, X, W> {
         self.keep.clear();
         // Work still in the lane's own intake: the lane is closed, so nothing more arrives.
         while self.own.poll().is_some() {}
+        // Frames the items made and no worker took: an alive one goes to the dead-letter queue, any other is dropped
+        // plainly. No lifecycle method runs here.
+        let mut given = Ok(());
         while let Some(frame) = self.ready.pop_front() {
-            frame.do_finally_with_error(FrameError::failed("the lane source was dropped"));
+            let dead_letters = self.dead_letters.as_ref();
+            let sent = panic::catch_unwind(AssertUnwindSafe(|| match dead_letters {
+                Some(handle) => handle.send(frame, DeadLetterReason::SourceDropped),
+                None => drop(frame),
+            }));
+            if given.is_ok() {
+                given = sent;
+            }
         }
-        for result in [ended, state, shutdown] {
+        for result in [ended, state, shutdown, given] {
             if let Err(payload) = result
                 && !std::thread::panicking()
             {
@@ -177,6 +190,35 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LaneSource<S, X, W> {
         intakes: Arc<LaneIntakes<W>>,
         bound: usize,
     ) -> Arc<Self> {
+        Self::build(submitter, state, inputs, intakes, bound, None)
+    }
+
+    /// Like [`with_bound`](Self::with_bound), for a source that sends the alive frames it still holds when it drops
+    /// (made by items, taken by no worker) to `dead_letters`. Without one (every other constructor) they are dropped
+    /// plainly. Either way no lifecycle method of a frame runs on the dropping thread.
+    ///
+    /// # Panics
+    ///
+    /// As [`new`](Self::new).
+    pub fn with_dead_letters(
+        submitter: S,
+        state: X,
+        inputs: LaneInputs<W>,
+        intakes: Arc<LaneIntakes<W>>,
+        bound: usize,
+        dead_letters: DeadLetterHandle,
+    ) -> Arc<Self> {
+        Self::build(submitter, state, inputs, intakes, bound, Some(dead_letters))
+    }
+
+    fn build(
+        submitter: S,
+        state: X,
+        inputs: LaneInputs<W>,
+        intakes: Arc<LaneIntakes<W>>,
+        bound: usize,
+        dead_letters: Option<DeadLetterHandle>,
+    ) -> Arc<Self> {
         let lane = submitter.lane();
         assert_eq!(
             inputs.lane(),
@@ -215,6 +257,7 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LaneSource<S, X, W> {
                 armed: VecDeque::with_capacity(bound),
                 unmarked: None,
                 blocked_keys: HashSet::with_capacity(bound),
+                dead_letters,
             }),
         })
     }

@@ -1779,6 +1779,13 @@ impl<C: FrameContextBounds> HttpFrame<C> {
     }
 }
 
+impl<C: HttpService> HttpFrame<C> {
+    /// Back to the frame's recycler, if it has one (otherwise the frame is dropped).
+    fn return_to_pool(frame: TypedFrame<Self>) {
+        Recycler::recycle_owned(frame, |f| f.recycler.as_ref());
+    }
+}
+
 impl<C: HttpService> Frame for HttpFrame<C> {
     #[inline]
     fn execute(&mut self, header: &mut FrameHeader) -> Result<(), FrameError> {
@@ -1815,7 +1822,7 @@ impl<C: HttpService> Frame for HttpFrame<C> {
         frame.hot.flags = 0;
         frame.hot.inbound_tag = frame.inbound.tag();
 
-        Self::recycle(frame);
+        Self::return_to_pool(frame);
     }
 
     fn do_finally_with_error(mut frame: TypedFrame<Self>, error: FrameError) {
@@ -1834,11 +1841,11 @@ impl<C: HttpService> Frame for HttpFrame<C> {
         frame.hot.flags = 0;
         frame.hot.inbound_tag = frame.inbound.tag();
 
-        Self::recycle(frame);
+        Self::return_to_pool(frame);
     }
 
     fn recycle(frame: TypedFrame<Self>) {
-        Recycler::recycle_owned(frame, |f| f.recycler.as_ref());
+        Self::return_to_pool(frame);
     }
 }
 
@@ -2000,8 +2007,10 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use euhedral_core::frames::{BenchmarkFrame, Failure, FrameBox, FrameError, FrameHeader};
-    use euhedral_core::generics::{FrameSink, LatticeReceiver, LatticeSource, LatticeTerminal};
-    use euhedral_core::impls::FrameManager;
+    use euhedral_core::generics::{
+        AbstractExecutor, FrameSink, LatticeReceiver, LatticeSource, LatticeTerminal,
+    };
+    use euhedral_core::impls::{DefaultExecutor, FrameManager};
     use euhedral_data_structures::queues::{MpscQueue, PointerMpscQueue};
 
     use crate::error::{ProtocolError, RefuseReason, ServerErrorOrigin, StreamClientError};
@@ -2133,7 +2142,7 @@ mod tests {
 
     #[test]
     fn frame_manager_checkout_resets_header_so_unordered_never_sticks() {
-        let mut manager = FrameManager::<(), HttpFrame<TestBehavior>>::with_capacity(4);
+        let mut manager = FrameManager::<(), HttpFrame<TestBehavior>>::with_capacity(4).unwrap();
         let outbound = MpscQueue::<OutboundCmd>::bounded(8);
         let mut out_rx = outbound.consumer();
         let control = MpscQueue::<ControlEvent>::with_pool(8, 2);
@@ -2149,7 +2158,7 @@ mod tests {
             None,
             kill1.clone(),
         );
-        let mut f1 = checkout_http_frame(
+        let f1 = checkout_http_frame(
             &mut manager,
             HttpFrameDispatch {
                 context: TestBehavior::RespondOk,
@@ -2169,8 +2178,7 @@ mod tests {
         assert!(f1.header().is_ordered());
         assert_eq!(f1.header().id_hash(), 0xAA);
         assert_eq!(f1.header().routing_hash(), 0xAA);
-        let _ = f1.execute();
-        f1.do_finally();
+        DefaultExecutor::new().run(f1.into_box());
         assert!(out_rx.poll().is_some());
 
         // 2. Re-checkout same pooled frame as UNORDERED (different stream hash).
@@ -2183,7 +2191,7 @@ mod tests {
             None,
             kill2.clone(),
         );
-        let mut f2 = checkout_http_frame(
+        let f2 = checkout_http_frame(
             &mut manager,
             HttpFrameDispatch {
                 context: TestBehavior::RespondOk,
@@ -2203,8 +2211,7 @@ mod tests {
         assert!(!f2.header().is_ordered());
         assert_eq!(f2.header().id_hash(), 0xBB);
         assert_ne!(f2.header().routing_hash(), 0xBB);
-        let _ = f2.execute();
-        f2.do_finally();
+        DefaultExecutor::new().run(f2.into_box());
         assert!(out_rx.poll().is_some());
 
         // 3. Re-checkout same pooled frame as ORDERED again: unordered MUST NOT stick!
@@ -2241,12 +2248,12 @@ mod tests {
         assert_eq!(f3.header().id_hash(), 0xCC);
         assert_eq!(f3.header().routing_hash(), 0xCC);
         assert!(f3.header().is_alive());
-        f3.do_finally();
+        DefaultExecutor::new().run(f3.into_box());
     }
 
     #[test]
     fn http_frame_lifecycle_auto_500_error_path_credit_wakeup_and_header_reuse() {
-        let mut manager = FrameManager::<(), HttpFrame<TestBehavior>>::with_capacity(4);
+        let mut manager = FrameManager::<(), HttpFrame<TestBehavior>>::with_capacity(4).unwrap();
         let outbound = MpscQueue::<OutboundCmd>::bounded(8);
         let mut out_rx = outbound.consumer();
         let control = MpscQueue::<ControlEvent>::with_pool(8, 2);
@@ -2275,7 +2282,7 @@ mod tests {
         req_head
             .headers
             .push(KnownHeader::Host, HeaderValue::from_static("a").unwrap());
-        let mut f1 = checkout_http_frame(
+        let f1 = checkout_http_frame(
             &mut manager,
             HttpFrameDispatch {
                 context: TestBehavior::NoResponse,
@@ -2296,8 +2303,7 @@ mod tests {
                 credit: Some(credit.clone()),
             },
         );
-        assert!(f1.execute().is_ok());
-        f1.do_finally();
+        DefaultExecutor::new().run(f1.into_box());
 
         assert!(out_rx.poll().is_none());
         assert_eq!(
@@ -2321,7 +2327,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
         );
         let mut reused_cap = 0usize;
-        let mut f2 = checkout_http_frame_reuse_headers(
+        let f2 = checkout_http_frame_reuse_headers(
             &mut manager,
             TestBehavior::FailFrame,
             CommunicationMethod::SingleResponse,
@@ -2346,8 +2352,7 @@ mod tests {
             reused_cap >= 16,
             "recycled frame must preserve HeaderList Vec capacity, got {reused_cap}"
         );
-        let err = f2.execute().expect_err("FailFrame returns Err");
-        f2.do_finally_with_error(err);
+        DefaultExecutor::new().run(f2.into_box());
 
         assert!(out_rx.poll().is_none());
         assert_eq!(
@@ -2399,7 +2404,7 @@ mod tests {
                 credit: None,
             },
         );
-        f3.do_finally();
+        DefaultExecutor::new().run(f3.into_box());
         assert!(
             out_rx.poll().is_none() && ctrl_rx.poll().is_none(),
             "dead frame do_finally must not emit auto-500"
@@ -2574,7 +2579,7 @@ mod tests {
 
     #[test]
     fn fail_from_frame_delivers_via_control_inbox_even_when_outbound_is_full() {
-        let mut manager = FrameManager::<(), HttpFrame<TestBehavior>>::with_capacity(2);
+        let mut manager = FrameManager::<(), HttpFrame<TestBehavior>>::with_capacity(2).unwrap();
         let outbound = MpscQueue::<OutboundCmd>::bounded(1);
         let control = MpscQueue::<ControlEvent>::with_pool(8, 2);
         let mut ctrl_rx = control.consumer();
@@ -2603,7 +2608,7 @@ mod tests {
             Some(wake.clone()),
             Arc::new(AtomicBool::new(false)),
         );
-        let mut f1 = checkout_http_frame(
+        let f1 = checkout_http_frame(
             &mut manager,
             HttpFrameDispatch {
                 context: TestBehavior::NoResponse,
@@ -2620,8 +2625,7 @@ mod tests {
                 credit: None,
             },
         );
-        assert!(f1.execute().is_ok());
-        f1.do_finally();
+        DefaultExecutor::new().run(f1.into_box());
 
         assert_eq!(
             ctrl_rx.poll(),
@@ -2641,7 +2645,7 @@ mod tests {
             Some(wake.clone()),
             Arc::new(AtomicBool::new(false)),
         );
-        let mut f2 = checkout_http_frame(
+        let f2 = checkout_http_frame(
             &mut manager,
             HttpFrameDispatch {
                 context: TestBehavior::FailFrame,
@@ -2658,8 +2662,7 @@ mod tests {
                 credit: None,
             },
         );
-        let err = f2.execute().expect_err("FailFrame returns Err");
-        f2.do_finally_with_error(err);
+        DefaultExecutor::new().run(f2.into_box());
 
         assert_eq!(
             ctrl_rx.poll(),

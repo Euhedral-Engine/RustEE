@@ -9,12 +9,14 @@
 mod common;
 
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 
 use common::{Job, Rig, lock};
-use euhedral_core::frames::FrameBox;
-use euhedral_core::generics::LatticeSource;
+use euhedral_core::frames::{Failure, FrameBox};
+use euhedral_core::generics::{AbstractExecutor, LatticeReceiver, LatticeSource, LatticeTerminal};
+use euhedral_core::impls::DefaultExecutor;
+use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason, IngestSink, QueueIngestSink};
 use euhedral_graph::testing::{FakeLanes, FakeOp};
 use euhedral_graph::{Deliver, GroupId, LaneId, LaneIntakes, LanePoolBuilder};
 
@@ -228,6 +230,7 @@ fn dropping_the_source_ends_every_item_it_still_holds() {
     assert_eq!(rig.received(0), vec![10, 11]);
     assert_eq!(rig.sources[0].ready_len(), 1);
     assert_eq!(probe.ran(), vec![1, 10, 11, 12, 3], "item 4 never ran");
+    let pushed = rig.received(0).len();
     drop(rig);
     assert_eq!(
         probe.dropped.load(Ordering::SeqCst),
@@ -235,9 +238,62 @@ fn dropping_the_source_ends_every_item_it_still_holds() {
         "every item was dropped"
     );
     assert_eq!(
-        probe.errored.load(Ordering::SeqCst),
+        probe.ends.dropped.load(Ordering::SeqCst),
+        pushed + 1,
+        "the pushed frames went with their receiver, and the unpushed frame was dropped"
+    );
+    assert_eq!(
+        probe.ends.lifecycle.load(Ordering::SeqCst),
+        0,
+        "no lifecycle method of the unpushed frame ran"
+    );
+}
+
+/// Runs each frame pushed to it through the default executor on the calling thread.
+struct RunInline;
+
+impl LatticeTerminal for RunInline {
+    fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
+}
+
+impl LatticeReceiver for RunInline {
+    fn push(&self, frame: FrameBox) {
+        DefaultExecutor::new().run(frame);
+    }
+
+    fn on_complete(&self) {}
+
+    fn on_error(&self, _error: Failure) {}
+}
+
+#[test]
+fn dropping_the_source_sends_the_frames_no_worker_took_to_the_dead_letters_unfinalized() {
+    let sent = Arc::new(AtomicUsize::new(0));
+    let handled = sent.clone();
+    let queue = Arc::new(QueueIngestSink::new());
+    let handle = DeadLetterHandle::new(queue.clone(), move |_frame, reason| {
+        assert_eq!(reason, DeadLetterReason::SourceDropped);
+        handled.fetch_add(1, Ordering::SeqCst);
+    });
+    queue.delegate().add_downstream(Arc::new(RunInline));
+    let rig = Rig::with_dead_letters(1, &[], Some(handle));
+    let probe = rig.probe.clone();
+    rig.deliver(rig.job(10).frame(), rig.lane(0));
+    rig.deliver(rig.job(11).frame(), rig.lane(0));
+    rig.sources[0].request(1);
+    assert_eq!(rig.received(0), vec![10]);
+    assert_eq!(rig.sources[0].ready_len(), 1);
+    drop(rig);
+    assert_eq!(
+        probe.ends.lifecycle.load(Ordering::SeqCst),
+        0,
+        "the unpushed frame was not finalized by the drop"
+    );
+    queue.delegate().request(u64::MAX);
+    assert_eq!(
+        sent.load(Ordering::SeqCst),
         1,
-        "the unpushed frame was ended"
+        "the unpushed frame reached the queue's handler once"
     );
 }
 
@@ -907,9 +963,14 @@ fn complete_while_a_request_is_inside_an_item_completes_once_and_pushes_nothing(
     let probe = rig.probe.clone();
     drop(rig);
     assert_eq!(
-        probe.errored.load(Ordering::SeqCst),
+        probe.ends.dropped.load(Ordering::SeqCst),
         1,
-        "the unpushed frame was ended"
+        "the unpushed frame was dropped"
+    );
+    assert_eq!(
+        probe.ends.lifecycle.load(Ordering::SeqCst),
+        0,
+        "no lifecycle method of the unpushed frame ran"
     );
 }
 
@@ -983,13 +1044,19 @@ fn a_panicking_submitter_shutdown_still_ends_the_items_and_ready_frames() {
     rig.deliver(rig.job(3).need(9), rig.lane(0));
     rig.sources[0].request(1);
     assert_eq!(rig.sources[0].ready_len(), 1);
+    let pushed = rig.received(0).len();
     rig.fake.panic_on_drop(LaneId(0));
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(rig)));
     assert!(result.is_err(), "the shutdown's panic still surfaces");
     assert_eq!(
-        probe.errored.load(Ordering::SeqCst),
-        1,
-        "the ready frame was ended"
+        probe.ends.dropped.load(Ordering::SeqCst),
+        pushed + 1,
+        "the pushed frame went with its receiver, and the ready frame was dropped"
+    );
+    assert_eq!(
+        probe.ends.lifecycle.load(Ordering::SeqCst),
+        0,
+        "no lifecycle method of the ready frame ran"
     );
     assert_eq!(
         probe.dropped.load(Ordering::SeqCst),

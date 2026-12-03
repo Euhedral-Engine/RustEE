@@ -14,6 +14,8 @@ mod scratch;
 #[path = "common/skip.rs"]
 mod skip;
 
+use euhedral_core::generics::AbstractExecutor;
+use euhedral_core::impls::DefaultExecutor;
 use std::sync::Arc;
 
 use euhedral_gpu::cuda::CudaGpu;
@@ -270,9 +272,8 @@ mod streams {
         assert!(wait_until(Duration::from_secs(5), || {
             completions.reap();
             completions.pull(
-                &mut |mut frame| {
-                    frame.execute().unwrap();
-                    frame.do_finally();
+                &mut |frame| {
+                    DefaultExecutor::new().run(frame);
                 },
                 &mut |_| false,
                 u64::MAX,

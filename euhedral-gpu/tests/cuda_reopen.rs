@@ -10,6 +10,8 @@
 
 mod common;
 
+use euhedral_core::generics::AbstractExecutor;
+use euhedral_core::impls::DefaultExecutor;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -130,9 +132,8 @@ fn round(gpu: Arc<CudaGpu>, module: CudaModule, driver: &Driver) -> Duration {
     assert!(wait_until(Duration::from_secs(30), || {
         completions.reap();
         completions.pull(
-            &mut |mut frame| {
-                frame.execute().unwrap();
-                frame.do_finally();
+            &mut |frame| {
+                DefaultExecutor::new().run(frame);
             },
             &mut |_| false,
             u64::MAX,
