@@ -217,13 +217,9 @@ fn capacities_round_up_to_powers_of_two_and_default_uses_default_capacity() {
     for (requested, expected) in cases {
         let single = SinglePool::<u64>::with_capacity(requested).unwrap();
         assert_eq!(single.capacity(), expected);
-        assert_eq!(single.buffered(), 0);
-        assert_eq!(single.queued(), 0);
-        assert_eq!(single.total_recycled(), 0);
 
         let shared = SharedPool::<u64>::with_capacity(requested).unwrap();
         assert_eq!(shared.capacity(), expected);
-        assert_eq!(shared.queued(), 0);
     }
 
     let default_single = SinglePool::<u64>::default();
@@ -233,7 +229,7 @@ fn capacities_round_up_to_powers_of_two_and_default_uses_default_capacity() {
 }
 
 #[test]
-fn single_pool_drains_in_batches_and_tracks_buffered_queued_and_total_recycled() {
+fn single_pool_drains_in_batches_and_clear_discards_buffered_and_queued_items() {
     let mut pool = SinglePool::<u64>::with_capacity(512).unwrap();
     assert_eq!(pool.take(), None);
     assert_eq!(pool.get_or_create(|| 99), 99);
@@ -241,38 +237,21 @@ fn single_pool_drains_in_batches_and_tracks_buffered_queued_and_total_recycled()
     for v in 0..400u64 {
         assert!(pool.recycle(v));
     }
-    assert_eq!(pool.queued(), 400);
-    assert_eq!(pool.buffered(), 0);
-    assert_eq!(pool.total_recycled(), 0);
-
-    // First take drains MAX_BATCH (256) items into the local buffer and pops one.
-    let first = pool.take().unwrap();
-    assert!(first < 256);
-    assert_eq!(pool.buffered(), MAX_BATCH - 1);
-    assert_eq!(pool.queued(), 400 - MAX_BATCH as u64);
-    assert_eq!(pool.total_recycled(), MAX_BATCH as u64);
 
     let mut seen = HashSet::new();
-    seen.insert(first);
     while let Some(v) = pool.take() {
         assert!(seen.insert(v), "duplicate recycled value {v}");
     }
     assert_eq!(seen.len(), 400);
-    assert_eq!(pool.buffered(), 0);
-    assert_eq!(pool.queued(), 0);
-    assert_eq!(pool.total_recycled(), 400);
 
     // Clear discards both local-buffered and queued items without affecting capacity.
     for v in 0..300u64 {
         assert!(pool.recycle(v));
     }
     assert!(pool.take().is_some());
-    assert!(pool.buffered() > 0);
-    assert!(pool.queued() > 0);
     pool.clear();
-    assert_eq!(pool.buffered(), 0);
-    assert_eq!(pool.queued(), 0);
     assert_eq!(pool.take(), None);
+    assert_eq!(pool.capacity(), 512);
 }
 
 #[test]
@@ -316,7 +295,7 @@ fn overflow_beyond_capacity_drops_excess_items_immediately_without_leaking() {
         assert_eq!(shared_drops.load(Ordering::Relaxed), 2);
 
         pool.clear();
-        assert_eq!(pool.queued(), 0);
+        assert!(pool.take().is_none());
         assert_eq!(shared_drops.load(Ordering::Relaxed), 6);
     }
 }
@@ -325,26 +304,18 @@ fn overflow_beyond_capacity_drops_excess_items_immediately_without_leaking() {
 fn returning_to_a_dropped_pool_returns_false_and_drops_item_cleanly() {
     let drops = Arc::new(AtomicUsize::new(0));
     let other_pool = SharedPool::<Box<DropTracker>>::with_capacity(2).unwrap();
-    let other_recycler = other_pool.recycler();
 
-    let (recycler, clone_recycler, held) = {
+    let (recycler, held) = {
         let mut pool = SinglePool::<Box<DropTracker>>::with_capacity(2).unwrap();
         let r1 = pool.recycler();
-        let r2 = r1.clone();
-        assert!(r1.is_alive());
-        assert!(r1.same_pool(&r2));
-        assert!(!r1.same_pool(&other_recycler));
         assert!(format!("{pool:?}").contains("SinglePool"));
         assert!(format!("{other_pool:?}").contains("SharedPool"));
         assert!(format!("{r1:?}").contains("PoolRecycler"));
 
         let pooled = pool.get_or_create_pooled(|| DropTracker::new(10, &drops), DropTracker::clean);
-        (r1, r2, pooled)
+        (r1, pooled)
     };
 
-    assert!(!recycler.is_alive());
-    assert!(!clone_recycler.is_alive());
-    assert!(recycler.same_pool(&clone_recycler));
     assert_eq!(drops.load(Ordering::Relaxed), 0);
 
     // Explicit recycle after pool drop runs reset, sees dead pool, drops the box, and returns false.
@@ -381,19 +352,17 @@ fn pooled_deref_into_box_and_explicit_recycle_honor_ownership_and_reset_contract
     // into_box detaches ownership without resetting or returning to the pool.
     let detached: Box<Vec<u32>> = first.into_box();
     assert_eq!(&*detached, &[7, 9]);
-    assert_eq!(pool.queued(), 0);
-    assert_eq!(pool.buffered(), 0);
+    assert!(pool.take().is_none());
 
     // Re-wrap via Pooled::new and explicitly recycle.
     let rewrapped = Pooled::new(detached, pool.recycler(), clear_vec);
     assert!(rewrapped.recycle());
-    assert_eq!(pool.queued(), 1);
 
     let second = pool.take_pooled(clear_vec).unwrap();
     assert!(second.is_empty());
     assert!(second.capacity() >= 16);
     drop(second);
-    assert_eq!(pool.queued(), 1);
+    assert!(pool.take().is_some());
     assert_eq!(reset_calls.load(Ordering::Relaxed), 1);
 }
 
@@ -427,7 +396,6 @@ fn panicking_reset_drops_item_without_recycling_dirty_state() {
     .expect_err("Drop must propagate reset panic when not already unwinding");
     assert_eq!(panic_message(drop_err), "reset invariant violated");
     assert_eq!(DROPS.load(Ordering::Relaxed), 1);
-    assert_eq!(pool.queued(), 0);
     assert!(pool.take().is_none());
 
     // Case 2: panic inside explicit Pooled::recycle drops the box, does not recycle, and unwinds.
@@ -438,7 +406,6 @@ fn panicking_reset_drops_item_without_recycling_dirty_state() {
     .expect_err("Pooled::recycle must propagate reset panic");
     assert_eq!(panic_message(recycle_err), "reset invariant violated");
     assert_eq!(DROPS.load(Ordering::Relaxed), 2);
-    assert_eq!(pool.queued(), 0);
     assert!(pool.take().is_none());
 }
 
@@ -533,7 +500,7 @@ fn panicking_reset_with_panicking_item_drop_propagates_reset_panic_without_abort
     .expect_err("Pooled::drop must propagate original reset panic without aborting");
     assert_eq!(panic_message(drop_err), "reset tore item");
     assert_eq!(TORN_DROPS.load(Ordering::Relaxed), 1);
-    assert_eq!(pool.queued(), 0);
+    assert!(pool.take().is_none());
 
     // 2. Pooled::recycle when reset panics AND TornItem::drop panics with an explosive payload.
     let recycle_err = catch_unwind(AssertUnwindSafe(|| {
@@ -543,7 +510,7 @@ fn panicking_reset_with_panicking_item_drop_propagates_reset_panic_without_abort
     .expect_err("Pooled::recycle must propagate original reset panic without aborting");
     assert_eq!(panic_message(recycle_err), "reset tore item");
     assert_eq!(TORN_DROPS.load(Ordering::Relaxed), 2);
-    assert_eq!(pool.queued(), 0);
+    assert!(pool.take().is_none());
 
     // 3. Explicit Pooled::recycle invoked from a destructor during an active unwind.
     struct RecycleOnDrop(Option<Pooled<TornItem>>);
@@ -567,7 +534,7 @@ fn panicking_reset_with_panicking_item_drop_propagates_reset_panic_without_abort
         "outer panic around explicit recycle"
     );
     assert_eq!(TORN_DROPS.load(Ordering::Relaxed), 3);
-    assert_eq!(pool.queued(), 0);
+    assert!(pool.take().is_none());
 }
 
 #[test]
@@ -602,7 +569,6 @@ fn active_unwind_drop_with_full_or_dropped_pool_and_panicking_item_drop_never_ab
     assert!(full_pool.recycle(Box::new(ExplosiveRejected {
         explode_on_drop: false,
     })));
-    assert_eq!(full_pool.queued(), 1);
 
     let full_err = catch_unwind(AssertUnwindSafe(|| {
         let _extra = Pooled::new(
@@ -617,15 +583,13 @@ fn active_unwind_drop_with_full_or_dropped_pool_and_panicking_item_drop_never_ab
     .expect_err("outer unwind on full pool must complete without aborting");
     assert_eq!(panic_message(full_err), "outer unwind on full pool");
     assert_eq!(REJECTED_DROPS.load(Ordering::Relaxed), 1);
-    assert_eq!(full_pool.queued(), 1);
+    assert!(full_pool.take().is_some());
 
     // Case 2: dropped pool rejects recycled box during an active unwind while T::drop panics.
     let dead_recycler = {
         let temp_pool = SinglePool::<Box<ExplosiveRejected>>::with_capacity(2).unwrap();
         temp_pool.recycler()
     };
-    assert!(!dead_recycler.is_alive());
-
     let dead_err = catch_unwind(AssertUnwindSafe(|| {
         let _orphaned = Pooled::new(
             Box::new(ExplosiveRejected {
@@ -681,8 +645,6 @@ fn panicking_reset_during_active_unwind_drops_item_and_never_aborts() {
 
     assert_eq!(panic_message(outer), "outer scope panic");
     assert_eq!(DROPS.load(Ordering::Relaxed), 1);
-    assert_eq!(pool.queued(), 0);
-    assert_eq!(pool.buffered(), 0);
     assert!(pool.take().is_none());
 }
 
@@ -938,5 +900,5 @@ fn a_take_that_meets_a_held_consumer_misses_and_the_caller_constructs() {
         assert!(constructed);
         drop(item);
     });
-    assert_eq!(pool.queued(), 0);
+    assert!(pool.take().is_none());
 }

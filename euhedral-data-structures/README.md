@@ -145,19 +145,13 @@ assert_eq!(slots_by_id.remove(1), Some(first));
 
 ### Bounded object pools
 
-[`pool`](src/pool/README.md) provides `#![forbid(unsafe_code)]` bounded lock-free object pools over
-the crate's queues so boxed state (`Box<T>`) can be recycled across threads without keeping the pool
-alive or sacrificing `Sync` when `T: Send + Sync`:
+[`pool`](src/pool/README.md) provides bounded lock-free object pools; all are thread safe.
 
-- **`SinglePool<T>`**: single-owner (`&mut self`) checkout backed by a preallocated local `Vec<T>`
-  batch buffer (`capacity.min(MAX_BATCH)`) in front of a bounded `MpscQueue<T>` return queue.
-- **`SharedPool<T>`**: concurrent (`&self`) checkout and return backed by a bounded `MpmcQueue<T>`,
-  `take` polls once and returns `None` at once when the pool is empty or the consumer is contended.
-- **`PoolRecycler<T>`** and **`Pooled<T>`**: weak return handles (`Weak<Producer<T, Multi>>`, with
-  `try_recycle` returning `Err(item)` untouched when full or dropped and `recycle` dropping excess
-  items) and an auto-recycling `Box<T>` guard (`Deref` / `DerefMut` / `Drop` / `into_box` /
-  `recycle`) that runs `reset: fn(&mut T)` before returning the allocation and drops dirty
-  allocations without pooling if `reset` panics.
+- **`SinglePool<T>`**: checkout by one owner (`&mut self`); any thread may return items.
+- **`SharedPool<T>`**: checkout and return from any thread; `take` polls once and returns `None`
+  on a miss.
+- **`PoolRecycler<T>`** and **`Pooled<T>`**: a weak return handle, and a `Box<T>` guard that runs
+  `reset: fn(&mut T)` and returns the box on drop.
 
 ```rust
 use std::sync::Arc;
