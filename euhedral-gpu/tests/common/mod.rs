@@ -16,7 +16,8 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use euhedral_core::frames::{Failure, Frame, FrameBox, FrameHeader};
-use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
+use euhedral_core::generics::{AbstractExecutor, LatticeReceiver, LatticeSource, LatticeTerminal};
+use euhedral_core::impls::DefaultExecutor;
 use euhedral_gpu::{Args, Gpu, GpuError, LaneEnqueue, Launch, Stream};
 use euhedral_graph::{Deliver, LaneCx, LaneSource, LaneSubmit, LaneWork, Marker, Outcome};
 
@@ -213,7 +214,7 @@ impl Value {
 
 impl Frame for Value {}
 
-/// Records the values of the frames it is pushed.
+/// Records the values of the frames it is pushed, and runs any other frame (a source's key) as a worker would.
 #[derive(Default)]
 pub struct Collect {
     pub received: Mutex<Vec<u64>>,
@@ -231,6 +232,11 @@ impl LatticeTerminal for Collect {
 
 impl LatticeReceiver for Collect {
     fn push(&self, frame: FrameBox) {
+        if !frame.is::<Value>() {
+            // No lock is held here: the key's end pushes the frames it made to this receiver.
+            DefaultExecutor::new().run(frame);
+            return;
+        }
         lock(&self.received).push(frame.header().id_hash());
     }
 

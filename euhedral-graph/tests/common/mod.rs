@@ -9,13 +9,15 @@
 )]
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use euhedral_core::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
-use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
+use euhedral_core::generics::{AbstractExecutor, LatticeReceiver, LatticeSource, LatticeTerminal};
+use euhedral_core::impls::DefaultExecutor;
 use euhedral_core::ingest::DeadLetterHandle;
 use euhedral_graph::LaneSubmit as _;
-use euhedral_graph::testing::{FakeLane, FakeLaneError, FakeLanes};
+use euhedral_graph::testing::{FakeLane, FakeLaneError, FakeLanes, StepClock};
 use euhedral_graph::{
     Deliver, LaneCx, LaneId, LaneIntakes, LanePool, LanePoolBuilder, LaneSource, LaneState,
     LaneWork, Marker, Outcome,
@@ -158,8 +160,10 @@ pub struct Job {
     pub stray_arm: bool,
     /// `run` answers `Failed` (a submission the device refused).
     pub fail: bool,
+    /// `run` panics before it records itself.
+    pub panics: bool,
     /// `run` blocks on these barriers (a long item).
-    pub hold: Option<(Arc<std::sync::Barrier>, Arc<std::sync::Barrier>)>,
+    pub hold: Option<(Arc<Rendezvous>, Arc<Rendezvous>)>,
 }
 
 impl Job {
@@ -178,6 +182,7 @@ impl Job {
             stray_arm: false,
             steal: false,
             fail: false,
+            panics: false,
             hold: None,
         }
     }
@@ -232,7 +237,12 @@ impl Job {
         self
     }
 
-    pub fn hold(mut self, a: &Arc<std::sync::Barrier>, b: &Arc<std::sync::Barrier>) -> Self {
+    pub fn panics(mut self) -> Self {
+        self.panics = true;
+        self
+    }
+
+    pub fn hold(mut self, a: &Arc<Rendezvous>, b: &Arc<Rendezvous>) -> Self {
         self.hold = Some((a.clone(), b.clone()));
         self
     }
@@ -297,6 +307,7 @@ impl LaneWork<FakeLane, Gate> for Job {
             a.wait();
             b.wait();
         }
+        assert!(!self.panics, "an item that panics in run");
         lock(&self.probe.ran).push(self.tag);
         if self.fail {
             return Outcome::Failed(FakeLaneError::Refused);
@@ -328,12 +339,15 @@ impl LaneWork<FakeLane, Gate> for Job {
     }
 }
 
-/// Records the tags of the frames it is pushed.
+/// Records the tags of the frames it is pushed and runs (or, while holding, keeps) any other frame.
 #[derive(Default)]
 pub struct Collect {
     pub received: Mutex<Vec<u64>>,
     pub completes: AtomicUsize,
     pub complete: AtomicBool,
+    holding: AtomicBool,
+    held: Mutex<Vec<FrameBox>>,
+    keys: AtomicUsize,
 }
 
 impl Collect {
@@ -344,6 +358,39 @@ impl Collect {
     pub fn received(&self) -> Vec<u64> {
         lock(&self.received).clone()
     }
+
+    /// Keys pushed so far, run or held.
+    pub fn keys_pushed(&self) -> usize {
+        self.keys.load(Ordering::SeqCst)
+    }
+
+    /// From now on a pushed key is kept, not run.
+    pub fn hold_keys(&self) {
+        self.holding.store(true, Ordering::SeqCst);
+    }
+
+    /// Keys kept and not run yet.
+    pub fn held_keys(&self) -> usize {
+        lock(&self.held).len()
+    }
+
+    /// Takes the kept keys, without running them.
+    pub fn take_held(&self) -> Vec<FrameBox> {
+        std::mem::take(&mut *lock(&self.held))
+    }
+
+    /// Runs the kept keys in push order, and any key they push.
+    pub fn run_held(&self) {
+        loop {
+            let frames = self.take_held();
+            if frames.is_empty() {
+                return;
+            }
+            for frame in frames {
+                DefaultExecutor::new().run(frame);
+            }
+        }
+    }
 }
 
 impl LatticeTerminal for Collect {
@@ -352,6 +399,16 @@ impl LatticeTerminal for Collect {
 
 impl LatticeReceiver for Collect {
     fn push(&self, frame: FrameBox) {
+        if !frame.is::<Tag>() {
+            // No lock is held here: a key's end pushes the frames it made to this receiver.
+            self.keys.fetch_add(1, Ordering::SeqCst);
+            if self.holding.load(Ordering::SeqCst) {
+                lock(&self.held).push(frame);
+            } else {
+                DefaultExecutor::new().run(frame);
+            }
+            return;
+        }
         lock(&self.received).push(frame.header().id_hash());
     }
 
@@ -363,8 +420,52 @@ impl LatticeReceiver for Collect {
     fn on_error(&self, _error: Failure) {}
 }
 
+/// A meeting point for `parties` threads that fails at a deadline instead of hanging.
+pub struct Rendezvous {
+    parties: usize,
+    state: Mutex<(usize, u64)>,
+    arrived: Condvar,
+}
+
+impl Rendezvous {
+    const DEADLINE: Duration = Duration::from_secs(20);
+
+    pub fn new(parties: usize) -> Self {
+        Self {
+            parties,
+            state: Mutex::new((0, 0)),
+            arrived: Condvar::new(),
+        }
+    }
+
+    /// Returns when all the parties are here. Panics when they are not within the deadline.
+    pub fn wait(&self) {
+        let deadline = Instant::now() + Self::DEADLINE;
+        let mut state = lock(&self.state);
+        let generation = state.1;
+        state.0 += 1;
+        if state.0 == self.parties {
+            *state = (0, generation + 1);
+            self.arrived.notify_all();
+            return;
+        }
+        while state.1 == generation {
+            let left = deadline
+                .checked_duration_since(Instant::now())
+                .expect("the other party never reached the rendezvous");
+            state = self
+                .arrived
+                .wait_timeout(state, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
 /// Fake lanes of one backend, their pool, intakes and sources.
 pub struct Rig {
+    /// The sources' clock (the sources of [`with_dead_letters`](Self::with_dead_letters) read the wall clock).
+    pub clock: Arc<StepClock>,
     pub fake: FakeLanes,
     pub pool: Arc<LanePool>,
     pub intakes: Arc<LaneIntakes<Job>>,
@@ -398,7 +499,8 @@ impl Rig {
             .map(|g| g.iter().map(|&l| LaneId(l)).collect())
             .collect();
         let group_refs: Vec<&[LaneId]> = groups.iter().map(Vec::as_slice).collect();
-        let (intakes, inputs) = LaneIntakes::new(pool.clone(), &group_refs);
+        let (intakes, inputs) = LaneIntakes::new(&pool, &group_refs).unwrap();
+        let clock = StepClock::new();
         let mut sources = Vec::new();
         let mut receivers = Vec::new();
         let mut gates = Vec::new();
@@ -413,7 +515,14 @@ impl Rig {
                     1024,
                     handle.clone(),
                 ),
-                None => LaneSource::new(lane, gate.clone(), input, intakes.clone()),
+                None => LaneSource::with_step_clock(
+                    lane,
+                    gate.clone(),
+                    input,
+                    intakes.clone(),
+                    1024,
+                    clock.clone(),
+                ),
             };
             let receiver = Collect::new();
             source.clone().add_downstream(receiver.clone());
@@ -424,6 +533,7 @@ impl Rig {
         let probe = Probe::new();
         *lock(&probe.fake) = Some(fake.clone());
         Self {
+            clock,
             fake,
             pool,
             intakes,
@@ -432,6 +542,12 @@ impl Rig {
             gates,
             probe,
         }
+    }
+
+    /// A `request` of source `source` a second after the last, so no pacing window is open.
+    pub fn request(&self, source: usize, demand: u64) {
+        self.clock.advance_by(std::time::Duration::from_secs(1));
+        self.sources[source].request(demand);
     }
 
     pub fn job(&self, tag: u64) -> Job {

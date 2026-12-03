@@ -59,8 +59,8 @@ pub mod work_lake;
 pub use completions::{CompletionRefused, Completions, Pending, Ready, TimerHandle};
 pub use lake::{FrameLake, Lake, LakeClosed, LakeShard, UnitGuard};
 pub use lane_source::{
-    Deliver, GroupId, LaneClosed, LaneCx, LaneInputs, LaneIntakes, LaneMetrics, LaneSource,
-    LaneState, LaneSubmit, LaneWork, Outcome, Retired,
+    Deliver, DeliveryRefused, GroupId, LaneCx, LaneGroupsError, LaneInputs, LaneIntakes,
+    LaneMetrics, LaneSource, LaneState, LaneSubmit, LaneWork, Outcome, Retired, UnknownLane,
 };
 pub use lanes::{
     ControlError, DeviceQueue, LaneControl, LaneId, LanePool, LanePoolBuilder, Marker, Placement,

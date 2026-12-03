@@ -126,7 +126,7 @@ impl TimerHandle {
 }
 
 /// Where a [`Completions`] reads its current instant.
-enum Clock {
+pub(crate) enum Clock {
     Wall(Instant),
     #[cfg(feature = "testing")]
     Stepped {
@@ -136,12 +136,12 @@ enum Clock {
 }
 
 impl Clock {
-    fn wall() -> Self {
+    pub(crate) fn wall() -> Self {
         Self::Wall(Instant::now())
     }
 
     #[cfg(feature = "testing")]
-    fn stepped(clock: Arc<StepClock>) -> Self {
+    pub(crate) fn stepped(clock: Arc<StepClock>) -> Self {
         Self::Stepped {
             epoch: Instant::now(),
             clock,
@@ -156,7 +156,7 @@ impl Clock {
         }
     }
 
-    fn now(&self) -> Instant {
+    pub(crate) fn now(&self) -> Instant {
         match self {
             Self::Wall(_) => Instant::now(),
             #[cfg(feature = "testing")]
@@ -689,42 +689,52 @@ impl Waits {
     }
 }
 
-/// The key frame of a [`Completions`]: its `execute` polls ([`Completions::reap`]). Its id hash and
-/// starting routing seed derive from the source's address so distinct sources spread independently
-/// across workers.
-struct PollFrame {
-    source: Weak<Completions>,
+/// A source whose work runs in one reusable key frame.
+pub(crate) trait Keyed: Send + Sync + Sized + 'static {
+    fn key(&self) -> &KeySlot<KeyFrame<Self>>;
+
+    /// The key's work, run by the worker the key is pushed to.
+    fn run_key(&self);
+}
+
+/// The key frame of a [`Keyed`] source. Its id hash and starting routing seed derive from the source's address so
+/// distinct sources spread independently across workers.
+pub(crate) struct KeyFrame<T: Keyed> {
+    source: Weak<T>,
     /// Per-source push counter seeded from the source's id hash so each push routes independently.
     seed: u64,
 }
 
-impl PollFrame {
-    fn new(source: Weak<Completions>) -> TypedFrame<Self> {
+/// The key frame of a [`Completions`]: its `execute` polls ([`Completions::reap`]).
+type PollFrame = KeyFrame<Completions>;
+
+impl<T: Keyed> KeyFrame<T> {
+    pub(crate) fn new(source: Weak<T>) -> TypedFrame<Self> {
         let id = mix_with_zero_check(source.as_ptr().cast::<()>().addr() as u64);
         TypedFrame::new(FrameHeader::new(id), Self { source, seed: id })
     }
 
-    /// Unordered, and a new routing hash for each push: the poll may run on any worker.
+    /// Unordered, and a new routing hash for each push: the key may run on any worker.
     fn arm(frame: &mut TypedFrame<Self>) {
         let (header, body) = frame.parts_mut();
         body.seed = body.seed.wrapping_add(1);
         header.randomize_hash(body.seed);
     }
+
+    /// Pushes `source`'s key to `receiver` if the key is home. The key is a control frame, not part of the demand.
+    pub(crate) fn push(source: &T, receiver: &Arc<dyn LatticeReceiver>) {
+        let Some(mut key) = source.key().take() else {
+            return;
+        };
+        Self::arm(&mut key);
+        receiver.push(key.into_box());
+    }
 }
 
-impl Frame for PollFrame {
+impl<T: Keyed> Frame for KeyFrame<T> {
     fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         if let Some(source) = self.source.upgrade() {
-            // A blind poll that found nothing is followed by a window of time in which a visit pushes this frame only for
-            // something new, so that the handle reads unproductive between polls and the worker parks.
-            source.pacing.polling(source.events.load(Ordering::Acquire));
-            if source.reap() > 0 {
-                source.pacing.found();
-            } else {
-                source
-                    .pacing
-                    .empty_at(source.events.load(Ordering::Acquire), source.now());
-            }
+            source.run_key();
         }
         Ok(())
     }
@@ -732,21 +742,39 @@ impl Frame for PollFrame {
     /// The key goes home. (A source that is gone has no home: the frame is dropped.)
     fn recycle(frame: TypedFrame<Self>) {
         if let Some(source) = frame.source.upgrade() {
-            source.key.home(frame);
+            source.key().home(frame);
         }
     }
 }
 
-impl Drop for PollFrame {
-    /// A key that is dropped without having run (a lattice that discarded it) must not strand the polling: a new
+impl<T: Keyed> Drop for KeyFrame<T> {
+    /// A key that is dropped without having run (a lattice that discarded it) must not strand the source: a new
     /// one goes home. A key that is homed does not get here, and there is no other: the slot is empty.
     fn drop(&mut self) {
         if let Some(source) = self.source.upgrade() {
             source
-                .key
-                .home_replacement(PollFrame::new(self.source.clone()), |frame| {
+                .key()
+                .home_replacement(KeyFrame::new(self.source.clone()), |frame| {
                     frame.source = Weak::new();
                 });
+        }
+    }
+}
+
+impl Keyed for Completions {
+    fn key(&self) -> &KeySlot<KeyFrame<Self>> {
+        &self.key
+    }
+
+    fn run_key(&self) {
+        // A blind poll that found nothing is followed by a window of time in which a visit pushes this frame only for
+        // something new, so that the handle reads unproductive between polls and the worker parks.
+        self.pacing.polling(self.events.load(Ordering::Acquire));
+        if self.reap() > 0 {
+            self.pacing.found();
+        } else {
+            self.pacing
+                .empty_at(self.events.load(Ordering::Acquire), self.now());
         }
     }
 }
@@ -1261,11 +1289,7 @@ impl Completions {
         if !self.poll_due() {
             return;
         }
-        let Some(mut key) = self.key.take() else {
-            return;
-        };
-        PollFrame::arm(&mut key);
-        downstream.push(key.into_box());
+        KeyFrame::push(self, downstream);
     }
 
     /// Whether a registration is refused now: the source is complete.
