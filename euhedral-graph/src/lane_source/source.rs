@@ -298,7 +298,7 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LaneSource<S, X, W> {
     }
 
     /// Like [`new`](Self::new), for a lane that holds at most `bound` items at once (waiting, armed or ready): the
-    /// queues the source keeps for them are allocated for `bound` at construction, so a request allocates nothing
+    /// queues the source keeps for them are allocated for `bound` at construction, so a pass allocates nothing
     /// while the lane stays within it.
     ///
     /// `Err` as [`new`](Self::new).

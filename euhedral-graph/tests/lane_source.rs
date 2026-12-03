@@ -420,7 +420,7 @@ fn metrics_record_service_items_and_intake_latency() {
     rig.request(0, 2);
     rig.sources[0].pull(&mut |_| {}, &mut |_| false, 1);
     let m = rig.sources[0].metrics();
-    assert_eq!(m.service_ns.count(), 2, "one per request and per pull");
+    assert_eq!(m.service_ns.count(), 2, "one per pass and per pull");
     assert_eq!(m.item_ns[0].count(), 4);
     assert_eq!(m.intake_to_run_ns.count(), 4);
     assert_eq!(m.ready_depth.count(), 1);
@@ -627,7 +627,7 @@ fn a_waiting_item_is_released_when_its_state_is_met() {
     assert_eq!(
         rig.gates[0].checks.load(Ordering::SeqCst),
         3,
-        "check once per request"
+        "check once per pass"
     );
 }
 

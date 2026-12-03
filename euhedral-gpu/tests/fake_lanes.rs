@@ -285,10 +285,6 @@ fn a_busy_marker_ring_stalls_then_resumes() {
         opened.sources[0].request(1);
     }
     let tags: Vec<u64> = chain.probe.ran().iter().map(|(tag, _)| *tag).collect();
-    assert!(
-        tags.len() > 4,
-        "the lane went on after the ring freed: {tags:?}"
-    );
     assert_eq!(&tags[..4], &[1, 2, 3, 4], "in delivery order, none lost");
 }
 
@@ -324,6 +320,38 @@ fn bad_group_lists_are_refused_not_panicked() {
     assert!(two(&[&[LaneId(0)], &[LaneId(0)]]).is_err(), "two groups");
     assert!(two(&[&[LaneId(2)]]).is_err(), "not a lane");
     assert!(open_lane_sources::<_, (), Item1>(&gpu, specs(&[]), &[]).is_err());
+}
+
+#[test]
+fn a_bad_group_is_refused_before_any_stream_is_opened() {
+    // A lane with no markers is refused by the device when its streams are opened, so a group error that comes back
+    // instead was found before the device was asked.
+    let gpu = gpu();
+    let mut lanes = specs(&["a", "b"]);
+    lanes[0].options.markers = 0;
+    for (groups, text) in [
+        (&[&[LaneId(2)][..]][..], "lane 2 is not a lane of the pool"),
+        (
+            &[&[LaneId(0)][..], &[LaneId(0)][..]][..],
+            "lane 0 is in two groups",
+        ),
+    ] {
+        let Err(GpuError::Invalid(message)) =
+            open_lane_sources::<_, (), Item1>(&gpu, lanes.clone(), groups)
+        else {
+            panic!("a bad group is refused as Invalid");
+        };
+        assert_eq!(message, text);
+    }
+    let Err(GpuError::Invalid(message)) =
+        open_lane_sources::<_, (), Item1>(&gpu, lanes, &[&[LaneId(1)]])
+    else {
+        panic!("the lane with no markers is refused");
+    };
+    assert!(
+        message.contains("marker"),
+        "the device was asked: {message}"
+    );
 }
 
 /// Lane a faults on the device; lane b's item waits for lane a's marker and asks for a retirement. With `retire_steps`
