@@ -634,13 +634,22 @@ const CORE: &str = "euhedral-core";
 const LIFECYCLE_TYPES: [&str; 3] = ["Frame", "FrameBox", "TypedFrame"];
 const LIFECYCLE_METHODS: [&str; 4] = ["execute", "do_finally", "do_finally_with_error", "recycle"];
 /// The step methods of `Stepper`, which only the lattice calls through `StepFrame`.
-const STEPPER_METHODS: [&str; 5] = ["execute_step", "next_step", "abandoned", "failed", "reset"];
+const STEPPER_METHODS: [&str; 8] = [
+    "execute_step",
+    "next_step",
+    "abandoned",
+    "failed",
+    "reset",
+    "park",
+    "take_terminal",
+    "after_recycle",
+];
 
 /// The step methods whose names no other call shares, so the text scan can refuse them too. The clippy ban covers all
 /// of `STEPPER_METHODS` by type.
 const SCANNED_STEP_METHODS: [&str; 2] = ["execute_step", "next_step"];
 
-/// The seventeen disallowed method paths of the frame lifecycle and the stepper's step methods.
+/// The twenty disallowed method paths of the frame lifecycle and the stepper's step methods.
 fn lifecycle_paths() -> Vec<String> {
     STEPPER_METHODS
         .iter()
@@ -1046,7 +1055,7 @@ fn the_clippy_check_finds_a_dropped_path_and_a_ruined_core_file() {
     assert_eq!(clippy_problems(&one_short, &[]).len(), 1);
 
     let banned_core = [member(CORE, Some(&root))];
-    assert_eq!(clippy_problems(&root, &banned_core).len(), 17);
+    assert_eq!(clippy_problems(&root, &banned_core).len(), 20);
     let thin_core = [member(CORE, Some("disallowed-methods = [\n]\n"))];
     assert_eq!(clippy_problems(&root, &thin_core).len(), 1);
     assert_eq!(clippy_problems(&root, &[member(CORE, None)]).len(), 1);
