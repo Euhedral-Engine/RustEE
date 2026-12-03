@@ -26,7 +26,7 @@ use euhedral_core::generics::{FrameSink, LatticeReceiver, LatticeSource, Lattice
 use euhedral_core::impls::DefaultExecutor;
 use euhedral_core::impls::FrameFactory;
 use euhedral_data_structures::sync::HotScope;
-use euhedral_graph::{Lake, WorkLake, WorkLane, WorkShard};
+use euhedral_graph::{Lake, WorkLake};
 use euhedral_hardware_utils::affinity;
 use euhedral_hardware_utils::util::CpuSet;
 use euhedral_hashing::hasher_api::mix;
@@ -770,53 +770,6 @@ fn a_work_lake_detaches_after_idle_and_runs_work_after_it_reattaches() {
     assert_eq!(lake.attachments(), 2);
     assert!(lake.offer_work(mix(2), 2).is_ok());
     eventually("the second item to run", || sorted(&seen) == [1, 2]);
-    drop(unit);
-    lake.complete_gracefully();
-    lattice.close();
-}
-
-#[test]
-fn work_pushed_as_a_shard_retires_runs_on_the_next_attach() {
-    let _turn = turn();
-    const IDLE: Duration = Duration::from_millis(30);
-    let lattice = one_cpu_lattice();
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let lane: Arc<WorkLane<u64, Made>> = WorkLane::new({
-        let seen = seen.clone();
-        move |_recycler| {
-            FrameFactory::new(
-                move |id, value| {
-                    TypedFrame::new(
-                        FrameHeader::new(id),
-                        Made {
-                            value,
-                            seen: seen.clone(),
-                        },
-                    )
-                },
-                |value, frame: &mut TypedFrame<Made>| frame.value = value,
-            )
-        }
-    });
-    let lake = Lake::with_shards(lattice.clone(), sinks(1), IDLE, {
-        let lane = lane.clone();
-        move |_index| WorkShard::new(lane.clone())
-    });
-
-    let unit = lake.admit().expect("a unit");
-    assert!(lake.offer_work(mix(1), 1).is_ok());
-    eventually("the first item to run", || sorted(&seen) == [1]);
-    drop(unit);
-    eventually("the shard to retire", || !lake.is_attached());
-
-    // The window the retiring shard left: a producer that passed its refusal check pushes after it completed.
-    assert!(lane.offer(2).is_ok());
-    assert_eq!(lane.queued(), 1);
-    let unit = lake.admit().expect("a unit after the detach");
-    assert_eq!(lake.attachments(), 2);
-    eventually("the item pushed in the window to run", || {
-        sorted(&seen) == [1, 2]
-    });
     drop(unit);
     lake.complete_gracefully();
     lattice.close();
