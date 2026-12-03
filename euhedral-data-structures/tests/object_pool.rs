@@ -238,7 +238,10 @@ fn single_pool_drains_in_batches_and_clear_discards_buffered_and_queued_items() 
         assert!(pool.recycle(v));
     }
 
-    let mut seen = HashSet::new();
+    // The first take drains the oldest MAX_BATCH returns into the local buffer and pops the last.
+    let first = pool.take().unwrap();
+    assert_eq!(first, MAX_BATCH as u64 - 1);
+    let mut seen = HashSet::from([first]);
     while let Some(v) = pool.take() {
         assert!(seen.insert(v), "duplicate recycled value {v}");
     }
@@ -308,6 +311,9 @@ fn returning_to_a_dropped_pool_returns_false_and_drops_item_cleanly() {
     let (recycler, held) = {
         let mut pool = SinglePool::<Box<DropTracker>>::with_capacity(2).unwrap();
         let r1 = pool.recycler();
+        assert!(r1.clone().recycle(Box::new(DropTracker::new(9, &drops))));
+        assert!(pool.take().is_some());
+        drops.store(0, Ordering::Relaxed);
         assert!(format!("{pool:?}").contains("SinglePool"));
         assert!(format!("{other_pool:?}").contains("SharedPool"));
         assert!(format!("{r1:?}").contains("PoolRecycler"));

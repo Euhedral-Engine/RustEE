@@ -145,7 +145,7 @@ assert_eq!(slots_by_id.remove(1), Some(first));
 
 ### Bounded object pools
 
-[`pool`](src/pool/README.md) provides bounded lock-free object pools; all are thread safe.
+[`pool`](src/pool/README.md) provides bounded lock-free object pools; all are thread safe for `T: Send`.
 
 - **`SinglePool<T>`**: checkout by one owner (`&mut self`); any thread may return items.
 - **`SharedPool<T>`**: checkout and return from any thread; `take` polls once and returns `None`
