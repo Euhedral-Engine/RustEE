@@ -12,8 +12,7 @@ not re-export (import `Frame`, `LatticeSource` and the rest from there). Usage a
 |---|---|---|
 | [`completions`](src/completions.rs) | `Completions`: a `LatticeSource` that emits a frame once something completes | Yes: register from any thread; one worker polls at a time |
 | [`sequencer`](src/sequencer.rs) | `Sequencer`, `Entry`, `Progress`, `Ticket`, `Slot`: run in any order, conclude in offer order | Yes: any thread offers or completes; one drains at a time |
-| [`lake`](src/lake.rs) | `Lake`, `UnitGuard`: ready frames that wait for the lattice in several shards, attached while a unit is admitted | Yes |
-| [`work_lake`](src/work_lake.rs) | `WorkLake<W, F>`, `WorkShard`: a lake that also takes work items and makes frames of them on demand | Yes |
+| [`lake`](src/lake.rs) | `Lake`, `UnitGuard`: ready frames that wait for the lattice in several shards, attached while a unit is admitted; `WorkLake<W, F>`, `WorkShard`: a lake that also takes work items and makes frames of them on demand | Yes |
 | [`lanes`](src/lanes.rs) | `LanePool`, `Marker`, `DeviceQueue`: device timelines that are queried, never waited on | Yes |
 | [`lane_source`](src/lane_source/mod.rs) | `LaneSource` and its intakes: one source per device lane | Intakes accept from any thread; the source is one worker at a time |
 | [`stage_graph`](src/stage_graph.rs) | `StageGraph`, `Stage`, `StageGraphSpec`: a DAG of stages run once per quantum | Yes: start quanta from any thread |

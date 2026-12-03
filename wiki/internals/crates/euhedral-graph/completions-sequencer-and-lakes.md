@@ -56,10 +56,4 @@ Three residual subtleties to remember when modifying `completions.rs`:
 
 The lake is a shell over its shards: admission (`Admission`), the `Generation` view, `IdleWatch` and attach/detach live once in `lake.rs`, and a shard implements `LakeShard` (`delegate`, `offer(frame)`, `complete_gracefully`, `abort`, `is_complete`). `FrameLake` (`Lake`'s default parameter, so `Lake::new` is unchanged) shards over `QueueIngestSink`. `Lake::publish` is the one offer loop (read the set, offer to the shard the hash picks, re-attach when the set detached underneath); `offer` and `offer_work` are closures over it.
 
-[`WorkLake<W, F>`](../../../../euhedral-graph/src/work_lake.rs) shards over `WorkShard<W, F>`, a `LatticeSource` built from existing parts:
-
-- **Queues:** `ready` (a `PointerMpscQueue<FrameBox>`) holds frames that already exist and `incoming` (an `MpscQueue<W>`) the work items; any thread appends. Their consumers and a `FrameManager<W, F>` (pooled frames, refilled through the factory) sit in a `SourceCell`, so one worker at a time pops them. Each shard owns its queues and pool.
-- **`request(demand)`** pushes up to `demand` frames to the downstream: the ready frames first, then frames made of queued items. **`pull`** hands out ready frames and makes none.
-- **Finishing:** `complete_gracefully` refuses new items; `request` goes on making frames until both queues are empty, then the shard completes.
-- **Loss:** items a completed shard still holds are dropped with it.
-- **Drop:** a shard's undelivered ready frames are finished with `FrameError::Cancelled`.
+[`WorkLake<W, F>`](../../../../euhedral-graph/src/lake.rs) shards over `WorkShard<W, F>`: `offer_work` queues a work item and `offer` a ready frame, from any thread. A worker's `request` hands out ready frames first, then makes frames of queued items through the shard's `FrameFactory`; `pull` hands out ready frames only. Items a completed or dropped shard still holds are dropped with it.
