@@ -48,6 +48,7 @@ rust_library(
         [
             "README.md",
             "src/**",
+            "tests/unit/frames/pipeline.rs",
         ],
         exclude = ["src/**/*.rs"],
         allow_empty = True,

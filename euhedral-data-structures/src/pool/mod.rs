@@ -1,21 +1,6 @@
-//! Bounded, lock-free object pools, weak return handles, and auto-recycling smart pointers.
-//!
-//! [`SinglePool<T>`] serves a single owner (`&mut self` checkout) using a preallocated local batch
-//! buffer in front of a bounded [`MpscQueue<T>`] return queue so steady-state checkouts pop from a
-//! plain `Vec<T>` and only touch shared atomics once per drained batch.
-//!
-//! [`SharedPool<T>`] serves concurrent callers (`&self` checkout) over a bounded [`MpmcQueue<T>`],
-//! polling [`Consumer::poll`] once per checkout: a contended consumer try-lock or an in-flight
-//! producer publication is a miss that returns at once, and the caller constructs a fresh object.
-//!
-//! Items return from any thread through [`PoolRecycler<T>`], which holds only a weak reference to
-//! the return queue's producer. Returning an item to a full or dropped pool drops the item and
-//! reports `false` without waiting or panicking.
-//!
-//! [`Pooled<T>`] wraps a `Box<T>` together with its [`PoolRecycler<Box<T>>`] and a `fn(&mut T)`
-//! reset hook so dropping the guard resets and recycles the boxed allocation in place with zero
-//! steady-state heap allocations. Because [`Pooled<T>`] stores a plain `Box<T>` rather than a raw
-//! frame pointer, it is automatically `Send` when `T: Send` and `Sync` when `T: Send + Sync`.
+//! Bounded, lock-free object pools ([`SinglePool`], [`SharedPool`]), a weak return handle
+//! ([`PoolRecycler`]) and an auto-recycling `Box` guard ([`Pooled`]). Thread safe: any thread may
+//! return items; [`SinglePool`] checks out from its owner only, [`SharedPool`] from any thread.
 
 #![forbid(unsafe_code)]
 
@@ -111,16 +96,13 @@ fn recycle_outcome<T>(result: Result<(), T>) -> bool {
 
 /// Single-consumer bounded object pool (`&mut self` checkout, multi-producer return).
 ///
-/// Checkout pops from an owner-local `Vec<T>` and drains up to `capacity.min(MAX_BATCH)` returned
-/// items at a time from a bounded [`MpscQueue<T>`] when the local buffer is empty. Any thread may
-/// return items through [`recycle`](Self::recycle) or a cloned [`PoolRecycler<T>`].
+/// Any thread may return items through [`recycle`](Self::recycle) or a [`PoolRecycler<T>`].
 pub struct SinglePool<T> {
     consumer: Consumer<T, Single>,
     producer: Arc<Producer<T, Multi>>,
     buffer: Vec<T>,
     batch: usize,
     capacity: usize,
-    total_recycled: u64,
 }
 
 impl<T> SinglePool<T> {
@@ -145,7 +127,6 @@ impl<T> SinglePool<T> {
             buffer: Vec::with_capacity(batch),
             batch,
             capacity,
-            total_recycled: 0,
         })
     }
 
@@ -153,25 +134,6 @@ impl<T> SinglePool<T> {
     #[inline]
     pub fn capacity(&self) -> usize {
         self.capacity
-    }
-
-    /// Returned items currently sitting in the owner-local checkout buffer.
-    #[inline]
-    pub fn buffered(&self) -> usize {
-        self.buffer.len()
-    }
-
-    /// Returned items currently waiting in the shared MPSC return queue (including reserved slots
-    /// whose producer has not yet finished publishing).
-    #[inline]
-    pub fn queued(&self) -> u64 {
-        self.consumer.size_long()
-    }
-
-    /// Total items drained from the return queue into the owner-local checkout buffer so far.
-    #[inline]
-    pub fn total_recycled(&self) -> u64 {
-        self.total_recycled
     }
 
     /// Returns a weak handle that can recycle items back to this pool from any thread.
@@ -209,10 +171,8 @@ impl<T> SinglePool<T> {
     #[cold]
     fn refill_and_pop(&mut self) -> Option<T> {
         let buffer = &mut self.buffer;
-        let drained = self
-            .consumer
+        self.consumer
             .drain(|item| buffer.push(item), self.batch as u64);
-        self.total_recycled = self.total_recycled.saturating_add(drained);
         self.buffer.pop()
     }
 
@@ -266,18 +226,13 @@ impl<T> fmt::Debug for SinglePool<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SinglePool")
             .field("capacity", &self.capacity)
-            .field("buffered", &self.buffer.len())
-            .field("queued", &self.consumer.size_long())
-            .field("total_recycled", &self.total_recycled)
             .finish()
     }
 }
 
 /// Multi-consumer bounded object pool (`&self` checkout and return from any thread).
 ///
-/// Backed by a bounded [`MpmcQueue<T>`]. [`take`](Self::take) polls once: when it loses the consumer
-/// try-lock or meets an in-flight producer slot it returns `None` at once, and the caller constructs
-/// a fresh item.
+/// [`take`](Self::take) polls once and returns `None` at once on a miss; the caller constructs.
 pub struct SharedPool<T> {
     consumer: Consumer<T, Multi>,
     producer: Arc<Producer<T, Multi>>,
@@ -310,13 +265,6 @@ impl<T> SharedPool<T> {
     #[inline]
     pub fn capacity(&self) -> usize {
         self.capacity
-    }
-
-    /// Items currently in the MPMC queue (including reserved slots whose producer has not yet
-    /// finished publishing).
-    #[inline]
-    pub fn queued(&self) -> u64 {
-        self.consumer.size_long()
     }
 
     /// Returns a weak handle that can recycle items back to this pool from any thread.
@@ -394,15 +342,14 @@ impl<T> fmt::Debug for SharedPool<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SharedPool")
             .field("capacity", &self.capacity)
-            .field("queued", &self.consumer.size_long())
             .finish()
     }
 }
 
 /// Weak handle for returning items to a [`SinglePool`] or [`SharedPool`] from any thread.
 ///
-/// Holding a `PoolRecycler<T>` does not keep the pool alive. When the pool has been dropped or is
-/// at capacity, [`recycle`](Self::recycle) drops the item and returns `false`.
+/// Does not keep the pool alive; [`recycle`](Self::recycle) drops the item and returns `false`
+/// when the pool is dropped or full.
 pub struct PoolRecycler<T> {
     producer: Weak<Producer<T, Multi>>,
 }
@@ -424,18 +371,6 @@ impl<T> PoolRecycler<T> {
     pub fn recycle(&self, item: T) -> bool {
         recycle_outcome(self.try_recycle(item))
     }
-
-    /// Reports whether the target pool is still alive.
-    #[inline]
-    pub fn is_alive(&self) -> bool {
-        self.producer.strong_count() > 0
-    }
-
-    /// Reports whether `self` and `other` target the same pool instance.
-    #[inline]
-    pub fn same_pool(&self, other: &Self) -> bool {
-        Weak::ptr_eq(&self.producer, &other.producer)
-    }
 }
 
 impl<T> Clone for PoolRecycler<T> {
@@ -449,9 +384,7 @@ impl<T> Clone for PoolRecycler<T> {
 
 impl<T> fmt::Debug for PoolRecycler<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PoolRecycler")
-            .field("alive", &self.is_alive())
-            .finish()
+        f.debug_struct("PoolRecycler").finish_non_exhaustive()
     }
 }
 

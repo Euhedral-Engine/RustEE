@@ -1,6 +1,7 @@
 use super::*;
 use crate::config::CloneConfig;
-use crate::frames::{Failure, Frame, FrameBox, FrameHeader, PipelineFrame, Status, TypedFrame};
+use crate::frames::testing::outcome_of;
+use crate::frames::{Frame, FrameBox, FrameHeader, PipelineFrame, Status, TypedFrame};
 use crate::generics::{CloneableObject, FrameSink, LatticeReceiver, LatticeSource};
 use euhedral_hardware_utils::affinity::{self, PinnedThreadExecutor};
 use euhedral_hardware_utils::util::CpuSet;
@@ -317,16 +318,19 @@ fn an_attached_executor_drives_a_pipeline_to_completion() {
             move |value| consumer_output.lock().unwrap().push(value),
             Arc::new(AtomicBool::new(false)),
         );
-    let statuses = Arc::new(Mutex::new(Vec::new()));
+    let mut outcomes = Vec::new();
     for input in 0..3 {
         let mut chain = chains.get_or_create(input);
-        let statuses = statuses.clone();
-        chain.observe(move |outcome| statuses.lock().unwrap().push(outcome.status()));
+        outcomes.push(outcome_of(&mut chain));
         assert!(source.offer(chain.into_box()).is_ok());
     }
 
     assert_eq!(*output.lock().unwrap(), [10, 20, 30]);
-    assert_eq!(*statuses.lock().unwrap(), [Status::Success; 3]);
+    let statuses: Vec<_> = outcomes
+        .iter()
+        .map(|outcome| outcome.take().map(|outcome| outcome.status()))
+        .collect();
+    assert_eq!(statuses, [Some(Status::Success); 3]);
 }
 
 #[test]
@@ -336,18 +340,12 @@ fn a_panicking_pipeline_stage_still_reports_its_outcome() {
     let mut chains = PipelineFrame::<u32>::builder()
         .fan_out(|value: u32| -> u32 { panic!("stage {value} broke") })
         .compose_fanned_out(source.clone(), |_| {}, Arc::new(AtomicBool::new(false)));
-    let outcome: Arc<Mutex<Option<Failure>>> = Arc::new(Mutex::new(None));
     let mut chain = chains.get_or_create(7);
-    let slot = outcome.clone();
-    chain.observe(move |outcome| {
-        if let crate::frames::Outcome::Failed(failure) = outcome {
-            *slot.lock().unwrap() = Some(failure);
-        }
-    });
+    let outcome = outcome_of(&mut chain);
 
     assert!(source.offer(chain.into_box()).is_ok());
     assert_eq!(
-        outcome.lock().unwrap().as_ref().unwrap().to_string(),
+        outcome.take().unwrap().failure().unwrap().to_string(),
         "stage 7 broke"
     );
     assert_eq!(chains.recycle_queue_size(), 1);

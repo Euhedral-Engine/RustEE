@@ -774,35 +774,3 @@ fn a_work_lake_detaches_after_idle_and_runs_work_after_it_reattaches() {
     lake.complete_gracefully();
     lattice.close();
 }
-
-#[test]
-fn a_work_lake_drains_every_item_and_frame_before_it_completes() {
-    let _turn = turn();
-    const ITEMS: u64 = 300;
-    let lattice = one_cpu_lattice();
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let ran = Arc::new(AtomicU64::new(0));
-    let lake = work_lake(&lattice, 3, Duration::ZERO, &seen);
-
-    let unit = lake.admit().expect("a unit");
-    for value in 0..ITEMS {
-        assert!(lake.offer_work(mix(value), value).is_ok());
-        if value % 10 == 0 {
-            assert!(lake.offer(counting(value, &ran)).is_ok());
-        }
-    }
-    lake.complete_gracefully();
-    assert!(lake.admit().is_err(), "admission is closed");
-    drop(unit);
-    assert!(lake.is_complete(), "the last unit ended");
-
-    eventually("the shards to complete", || !lake.is_attached());
-    assert_eq!(sorted(&seen), (0..ITEMS).collect::<Vec<_>>());
-    assert_eq!(ran.load(Ordering::Acquire), ITEMS / 10);
-    assert_eq!(
-        lake.offer_work(mix(1), 1),
-        Err(1),
-        "a completed lake takes nothing"
-    );
-    lattice.close();
-}

@@ -5,13 +5,13 @@ use euhedral_core::metrics::Histogram;
 /// What a lane source records. Values are nanoseconds, except the depth.
 #[derive(Debug)]
 pub struct LaneMetrics {
-    /// The time inside each `request` and each `pull`.
+    /// The time of each pass of the lane's key, and of each `pull`.
     pub service_ns: Histogram,
     /// The time inside `run`, per item kind (`W::KINDS`).
     pub item_ns: Box<[Histogram]>,
     /// From delivery to the item's first run.
     pub intake_to_run_ns: Histogram,
-    /// The ready queue's depth at the end of each `request`.
+    /// The ready queue's depth at the end of each pass, before its frames go out.
     pub ready_depth: Histogram,
     /// Items dropped without their `retired` call because an item took their retirement from the
     /// submitter (a misuse; the count says it happened).

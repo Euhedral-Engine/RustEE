@@ -201,7 +201,7 @@ fn a_marker_of_a_foreign_lane_in_the_pool_is_bridged() {
         !LaneSubmit::accepts(&stream, marker),
         "a lane of another backend is not this call's"
     );
-    let (intakes, mut inputs) = LaneIntakes::<Item1>::new(pool, &[]);
+    let (intakes, mut inputs) = LaneIntakes::<Item1>::new(&pool, &[]).unwrap();
     let source = LaneSource::new(stream, (), inputs.remove(0), intakes.clone());
     let sources = [source];
     let collect = collect_all(&sources);
@@ -274,16 +274,17 @@ fn a_busy_marker_ring_stalls_then_resumes() {
     gpu.run_until_idle();
     assert_eq!(launches(&gpu), 3, "the fourth item did not run");
     // The device completed the markers; the lane marks the third item first, then goes on in order.
-    let resume_rounds = if cfg!(miri) { 10 } else { 50 };
-    for _ in 0..resume_rounds {
+    // The stalled lane's key waits out its pacing window, so request until the lane has gone on.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while chain.probe.ran().len() <= 4 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the lane never went on after the ring freed"
+        );
         gpu.run_until_idle();
         opened.sources[0].request(1);
     }
     let tags: Vec<u64> = chain.probe.ran().iter().map(|(tag, _)| *tag).collect();
-    assert!(
-        tags.len() > 4,
-        "the lane went on after the ring freed: {tags:?}"
-    );
     assert_eq!(&tags[..4], &[1, 2, 3, 4], "in delivery order, none lost");
 }
 
@@ -321,6 +322,40 @@ fn bad_group_lists_are_refused_not_panicked() {
     assert!(open_lane_sources::<_, (), Item1>(&gpu, specs(&[]), &[]).is_err());
 }
 
+#[test]
+fn a_bad_group_is_refused_before_any_stream_is_opened() {
+    // A lane with no markers fails at open, so a group error proves the groups were checked first.
+    let gpu = gpu();
+    let mut lanes = specs(&["a", "b"]);
+    lanes[0].options.markers = 0;
+    for (groups, text) in [
+        (
+            &[&[LaneId(2)][..]][..],
+            "group lane 2 is not one of the 2 lanes",
+        ),
+        (
+            &[&[LaneId(0)][..], &[LaneId(0)][..]][..],
+            "lane 0 is in two groups",
+        ),
+    ] {
+        let Err(GpuError::Invalid(message)) =
+            open_lane_sources::<_, (), Item1>(&gpu, lanes.clone(), groups)
+        else {
+            panic!("a bad group is refused as Invalid");
+        };
+        assert_eq!(message, text);
+    }
+    let Err(GpuError::Invalid(message)) =
+        open_lane_sources::<_, (), Item1>(&gpu, lanes, &[&[LaneId(1)]])
+    else {
+        panic!("the lane with no markers is refused");
+    };
+    assert!(
+        message.contains("marker"),
+        "the device was asked: {message}"
+    );
+}
+
 /// Lane a faults on the device; lane b's item waits for lane a's marker and asks for a retirement. With `retire_steps`
 /// the faulting item asks for one as well.
 fn fault_run(retire_steps: bool) {
@@ -349,7 +384,14 @@ fn fault_run(retire_steps: bool) {
         .unwrap();
     // Step 0 faults on lane a; step 1 on lane b waits for lane a's marker, which never completes, so its callback
     // never fires. The lane's look at the device is what finds the fault and reports the retirement.
-    for _ in 0..10 {
+    // The key of a lane that found nothing waits out its pacing window, so pump until the retirements are reported.
+    let wanted = if retire_steps { 2 } else { 1 };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while lock(&plan.probe.retired).len() < wanted {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the retirements behind the fault were never reported"
+        );
         pump(&opened.sources);
         gpu.run_until_idle();
     }

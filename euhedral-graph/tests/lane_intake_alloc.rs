@@ -6,10 +6,12 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use euhedral_core::frames::FrameBox;
-use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
-use euhedral_graph::testing::{FakeLane, FakeLaneError, FakeLanes};
+use euhedral_core::generics::{AbstractExecutor, LatticeReceiver, LatticeSource, LatticeTerminal};
+use euhedral_core::impls::DefaultExecutor;
+use euhedral_graph::testing::{FakeLane, FakeLaneError, FakeLanes, StepClock};
 use euhedral_graph::{
     Deliver, GroupId, LaneCx, LaneId, LaneIntakes, LanePoolBuilder, LaneSource, LaneWork, Marker,
     Outcome,
@@ -103,14 +105,17 @@ impl LaneWork<FakeLane, ()> for Item {
     }
 }
 
-struct Discard;
+/// Runs what it is pushed (the sources' keys: the items make no frames) as a worker would.
+struct Discard(DefaultExecutor);
 
 impl LatticeTerminal for Discard {
     fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
 }
 
 impl LatticeReceiver for Discard {
-    fn push(&self, _frame: FrameBox) {}
+    fn push(&self, frame: FrameBox) {
+        self.0.run(frame);
+    }
     fn on_complete(&self) {}
     fn on_error(&self, _error: euhedral_core::frames::Failure) {}
 }
@@ -135,13 +140,24 @@ fn steady_state_delivery_and_requests_allocate_nothing() {
     for (i, queue) in queues.into_iter().enumerate() {
         builder.set(LaneId(i as u16), queue);
     }
-    let (intakes, inputs) = LaneIntakes::<Item>::new(builder.build(), &[&[LaneId(0), LaneId(1)]]);
+    let (intakes, inputs) =
+        LaneIntakes::<Item>::new(&builder.build(), &[&[LaneId(0), LaneId(1)]]).unwrap();
+    let clock = StepClock::new();
     let sources: Vec<_> = submitters
         .into_iter()
         .zip(inputs)
         .map(|(submitter, input)| {
-            let source = LaneSource::new(submitter, (), input, intakes.clone());
-            source.clone().add_downstream(Arc::new(Discard));
+            let source = LaneSource::with_step_clock(
+                submitter,
+                (),
+                input,
+                intakes.clone(),
+                1024,
+                clock.clone(),
+            );
+            source
+                .clone()
+                .add_downstream(Arc::new(Discard(DefaultExecutor::new())));
             source
         })
         .collect();
@@ -160,11 +176,16 @@ fn steady_state_delivery_and_requests_allocate_nothing() {
             };
             intakes.deliver(item, to).unwrap();
         }
-        sources[0].request(1);
-        sources[1].request(1);
+        // A second passes before each request: no pacing window of an empty pass is open.
+        let request = |source: usize| {
+            clock.advance_by(Duration::from_secs(1));
+            sources[source].request(1);
+        };
+        request(0);
+        request(1);
         fake.retire_all();
-        sources[0].request(1);
-        sources[1].request(1);
+        request(0);
+        request(1);
     };
 
     for _ in 0..2000 / BATCH {

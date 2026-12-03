@@ -49,6 +49,8 @@ rust_library(
         [
             "README.md",
             "src/**",
+            "tests/unit/lake.rs",
+            "tests/unit/stage_graph.rs",
         ],
         exclude = ["src/**/*.rs"],
         allow_empty = True,
@@ -80,6 +82,8 @@ rust_library(
         [
             "README.md",
             "src/**",
+            "tests/unit/lake.rs",
+            "tests/unit/stage_graph.rs",
         ],
         exclude = ["src/**/*.rs"],
         allow_empty = True,

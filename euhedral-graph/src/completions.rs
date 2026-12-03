@@ -34,32 +34,15 @@ const TIMER_ARMED: u8 = 0;
 const TIMER_CANCELED: u8 = 1;
 const TIMER_FIRED: u8 = 2;
 
-/// Why a [`Completions`] registration was refused.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CompletionRefusal {
-    /// The source is complete: it takes no registration.
-    Complete = 0,
-    /// The source has no lanes ([`Completions::without_lanes`]): it takes no marker.
-    NoLanes = 1,
-}
-
-/// A registration [`Completions`] refused: what the caller passed, untouched, and why.
-///
-/// The refusal runs no lifecycle method on the frame and drops nothing: the caller decides what becomes of it.
+/// A registration [`Completions`] refused: what the caller passed, untouched. The refusal runs no lifecycle method on
+/// the frame and drops nothing: the caller decides what becomes of it.
 pub struct CompletionRefused<T> {
-    /// Why the registration was refused.
-    pub reason: CompletionRefusal,
     /// What the caller passed, exactly as passed: the frame, with its `Ready`, `RetireCell`, marker or `Pending`
     /// when the method took one (a tuple, frame last), and only the frame for [`Completions::at`].
     pub refused: T,
 }
 
 impl<T> CompletionRefused<T> {
-    /// Why the registration was refused.
-    pub fn reason(&self) -> CompletionRefusal {
-        self.reason
-    }
-
     /// Returns what the caller passed.
     pub fn into_inner(self) -> T {
         self.refused
@@ -68,22 +51,9 @@ impl<T> CompletionRefused<T> {
 
 impl<T> fmt::Debug for CompletionRefused<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CompletionRefused")
-            .field("reason", &self.reason)
-            .finish_non_exhaustive()
+        f.debug_struct("CompletionRefused").finish_non_exhaustive()
     }
 }
-
-impl<T> fmt::Display for CompletionRefused<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.reason {
-            CompletionRefusal::Complete => f.write_str("the completions source is complete"),
-            CompletionRefusal::NoLanes => f.write_str("the completions source has no lanes"),
-        }
-    }
-}
-
-impl<T> std::error::Error for CompletionRefused<T> {}
 
 /// What [`Completions::after`] hands back when it refuses.
 type ReadyAndFrame = (Box<dyn Ready>, FrameBox);
@@ -156,7 +126,7 @@ impl TimerHandle {
 }
 
 /// Where a [`Completions`] reads its current instant.
-enum Clock {
+pub(crate) enum Clock {
     Wall(Instant),
     #[cfg(feature = "testing")]
     Stepped {
@@ -166,12 +136,12 @@ enum Clock {
 }
 
 impl Clock {
-    fn wall() -> Self {
+    pub(crate) fn wall() -> Self {
         Self::Wall(Instant::now())
     }
 
     #[cfg(feature = "testing")]
-    fn stepped(clock: Arc<StepClock>) -> Self {
+    pub(crate) fn stepped(clock: Arc<StepClock>) -> Self {
         Self::Stepped {
             epoch: Instant::now(),
             clock,
@@ -186,7 +156,7 @@ impl Clock {
         }
     }
 
-    fn now(&self) -> Instant {
+    pub(crate) fn now(&self) -> Instant {
         match self {
             Self::Wall(_) => Instant::now(),
             #[cfg(feature = "testing")]
@@ -719,42 +689,52 @@ impl Waits {
     }
 }
 
-/// The key frame of a [`Completions`]: its `execute` polls ([`Completions::reap`]). Its id hash and
-/// starting routing seed derive from the source's address so distinct sources spread independently
-/// across workers.
-struct PollFrame {
-    source: Weak<Completions>,
+/// A source whose work runs in one reusable key frame.
+pub(crate) trait Keyed: Send + Sync + Sized + 'static {
+    fn key(&self) -> &KeySlot<KeyFrame<Self>>;
+
+    /// The key's work, run by the worker the key is pushed to.
+    fn run_key(&self);
+}
+
+/// The key frame of a [`Keyed`] source. Its id hash and starting routing seed derive from the source's address so
+/// distinct sources spread independently across workers.
+pub(crate) struct KeyFrame<T: Keyed> {
+    source: Weak<T>,
     /// Per-source push counter seeded from the source's id hash so each push routes independently.
     seed: u64,
 }
 
-impl PollFrame {
-    fn new(source: Weak<Completions>) -> TypedFrame<Self> {
+/// The key frame of a [`Completions`]: its `execute` polls ([`Completions::reap`]).
+type PollFrame = KeyFrame<Completions>;
+
+impl<T: Keyed> KeyFrame<T> {
+    pub(crate) fn new(source: Weak<T>) -> TypedFrame<Self> {
         let id = mix_with_zero_check(source.as_ptr().cast::<()>().addr() as u64);
         TypedFrame::new(FrameHeader::new(id), Self { source, seed: id })
     }
 
-    /// Unordered, and a new routing hash for each push: the poll may run on any worker.
+    /// Unordered, and a new routing hash for each push: the key may run on any worker.
     fn arm(frame: &mut TypedFrame<Self>) {
         let (header, body) = frame.parts_mut();
         body.seed = body.seed.wrapping_add(1);
         header.randomize_hash(body.seed);
     }
+
+    /// Pushes `source`'s key to `receiver` if the key is home. The key is a control frame, not part of the demand.
+    pub(crate) fn push(source: &T, receiver: &Arc<dyn LatticeReceiver>) {
+        let Some(mut key) = source.key().take() else {
+            return;
+        };
+        Self::arm(&mut key);
+        receiver.push(key.into_box());
+    }
 }
 
-impl Frame for PollFrame {
+impl<T: Keyed> Frame for KeyFrame<T> {
     fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         if let Some(source) = self.source.upgrade() {
-            // A blind poll that found nothing is followed by a window of time in which a visit pushes this frame only for
-            // something new, so that the handle reads unproductive between polls and the worker parks.
-            source.pacing.polling(source.events.load(Ordering::Acquire));
-            if source.reap() > 0 {
-                source.pacing.found();
-            } else {
-                source
-                    .pacing
-                    .empty_at(source.events.load(Ordering::Acquire), source.now());
-            }
+            source.run_key();
         }
         Ok(())
     }
@@ -762,21 +742,39 @@ impl Frame for PollFrame {
     /// The key goes home. (A source that is gone has no home: the frame is dropped.)
     fn recycle(frame: TypedFrame<Self>) {
         if let Some(source) = frame.source.upgrade() {
-            source.key.home(frame);
+            source.key().home(frame);
         }
     }
 }
 
-impl Drop for PollFrame {
-    /// A key that is dropped without having run (a lattice that discarded it) must not strand the polling: a new
+impl<T: Keyed> Drop for KeyFrame<T> {
+    /// A key that is dropped without having run (a lattice that discarded it) must not strand the source: a new
     /// one goes home. A key that is homed does not get here, and there is no other: the slot is empty.
     fn drop(&mut self) {
         if let Some(source) = self.source.upgrade() {
             source
-                .key
-                .home_replacement(PollFrame::new(self.source.clone()), |frame| {
+                .key()
+                .home_replacement(KeyFrame::new(self.source.clone()), |frame| {
                     frame.source = Weak::new();
                 });
+        }
+    }
+}
+
+impl Keyed for Completions {
+    fn key(&self) -> &KeySlot<KeyFrame<Self>> {
+        &self.key
+    }
+
+    fn run_key(&self) {
+        // A blind poll that found nothing is followed by a window of time in which a visit pushes this frame only for
+        // something new, so that the handle reads unproductive between polls and the worker parks.
+        self.pacing.polling(self.events.load(Ordering::Acquire));
+        if self.reap() > 0 {
+            self.pacing.found();
+        } else {
+            self.pacing
+                .empty_at(self.events.load(Ordering::Acquire), self.now());
         }
     }
 }
@@ -800,7 +798,7 @@ pub(crate) fn log_and_drop_panic(label: &str, panic: Box<dyn Any + Send>) {
 /// plainly when there is no queue or no `reason` (the frame's owner asked for the end). No lifecycle method
 /// of the frame runs. Runs inside `catch_unwind` (also guarding the panic payload's drop), so a panicking `Drop` never
 /// skips remaining frames and never aborts an active unwind.
-fn give_up(
+pub(crate) fn give_up(
     frame: FrameBox,
     dead_letters: Option<&DeadLetterHandle>,
     reason: Option<DeadLetterReason>,
@@ -1291,18 +1289,12 @@ impl Completions {
         if !self.poll_due() {
             return;
         }
-        let Some(mut key) = self.key.take() else {
-            return;
-        };
-        PollFrame::arm(&mut key);
-        downstream.push(key.into_box());
+        KeyFrame::push(self, downstream);
     }
 
-    /// Why a registration is refused now: the source is complete.
-    fn refusal(&self) -> Option<CompletionRefusal> {
-        self.complete
-            .load(Ordering::SeqCst)
-            .then_some(CompletionRefusal::Complete)
+    /// Whether a registration is refused now: the source is complete.
+    fn refusal(&self) -> bool {
+        self.complete.load(Ordering::SeqCst)
     }
 
     /// Emits `frame` once `ready` reports completion.
@@ -1315,9 +1307,8 @@ impl Completions {
         ready: Box<dyn Ready>,
         frame: FrameBox,
     ) -> Result<(), CompletionRefused<ReadyAndFrame>> {
-        if let Some(reason) = self.refusal() {
+        if self.refusal() {
             return Err(CompletionRefused {
-                reason,
                 refused: (ready, frame),
             });
         }
@@ -1331,9 +1322,8 @@ impl Completions {
         wake: Arc<dyn Wake>,
         frame: FrameBox,
     ) -> Result<(), CompletionRefused<WakeAndFrame>> {
-        if let Some(reason) = self.refusal() {
+        if self.refusal() {
             return Err(CompletionRefused {
-                reason,
                 refused: (wake, frame),
             });
         }
@@ -1358,14 +1348,8 @@ impl Completions {
         marker: Marker,
         frame: FrameBox,
     ) -> Result<(), CompletionRefused<(Marker, FrameBox)>> {
-        let reason = if self.lanes.is_none() {
-            Some(CompletionRefusal::NoLanes)
-        } else {
-            self.refusal()
-        };
-        if let Some(reason) = reason {
+        if self.lanes.is_none() || self.refusal() {
             return Err(CompletionRefused {
-                reason,
                 refused: (marker, frame),
             });
         }
@@ -1386,9 +1370,8 @@ impl Completions {
         cell: Arc<RetireCell>,
         frame: FrameBox,
     ) -> Result<(), CompletionRefused<(Arc<RetireCell>, FrameBox)>> {
-        if let Some(reason) = self.refusal() {
+        if self.refusal() {
             return Err(CompletionRefused {
-                reason,
                 refused: (cell, frame),
             });
         }
@@ -1412,11 +1395,8 @@ impl Completions {
         deadline: Instant,
         frame: FrameBox,
     ) -> Result<TimerHandle, CompletionRefused<FrameBox>> {
-        if let Some(reason) = self.refusal() {
-            return Err(CompletionRefused {
-                reason,
-                refused: frame,
-            });
+        if self.refusal() {
+            return Err(CompletionRefused { refused: frame });
         }
         let timer_id = self.next_timer_id.fetch_add(1, Ordering::Relaxed);
         let state = Arc::new(AtomicU8::new(TIMER_ARMED));
@@ -1442,11 +1422,8 @@ impl Completions {
         &self,
         pending: Box<dyn Pending>,
     ) -> Result<(), CompletionRefused<Box<dyn Pending>>> {
-        if let Some(reason) = self.refusal() {
-            return Err(CompletionRefused {
-                reason,
-                refused: pending,
-            });
+        if self.refusal() {
+            return Err(CompletionRefused { refused: pending });
         }
         self.add(Waits::Pending(pending));
         Ok(())
@@ -3178,7 +3155,6 @@ mod tests {
                 frame,
             )
             .unwrap_err();
-        assert_eq!(refused.reason(), CompletionRefusal::Complete);
         let (ready, frame) = refused.into_inner();
         assert_frame_returned(&probe, &frame, address);
         assert_eq!(
@@ -3202,7 +3178,6 @@ mod tests {
         let (frame, address) = probe.frame();
         let marker = Marker::new(rig.id, LaneId(0), 9);
         let refused = completions.after_marker(marker, frame).unwrap_err();
-        assert_eq!(refused.reason(), CompletionRefusal::Complete);
         let (returned, frame) = refused.into_inner();
         assert_eq!(returned, marker);
         assert_frame_returned(&probe, &frame, address);
@@ -3216,7 +3191,6 @@ mod tests {
         let (frame, address) = probe.frame();
         let marker = Marker::new(QueueId::next(), LaneId(0), 1);
         let refused = completions.after_marker(marker, frame).unwrap_err();
-        assert_eq!(refused.reason(), CompletionRefusal::NoLanes);
         let (returned, frame) = refused.into_inner();
         assert_eq!(returned, marker);
         assert_frame_returned(&probe, &frame, address);
@@ -3230,7 +3204,6 @@ mod tests {
         let (frame, address) = probe.frame();
         let cell = Arc::new(RetireCell::new());
         let refused = completions.after_retired(cell.clone(), frame).unwrap_err();
-        assert_eq!(refused.reason(), CompletionRefusal::Complete);
         let (returned, frame) = refused.into_inner();
         assert!(Arc::ptr_eq(&returned, &cell));
         assert_eq!(
@@ -3250,7 +3223,6 @@ mod tests {
         let (frame, address) = probe.frame();
         let flag = Arc::new(Flag::default());
         let refused = completions.after_wake(flag.clone(), frame).unwrap_err();
-        assert_eq!(refused.reason(), CompletionRefusal::Complete);
         let (returned, frame) = refused.into_inner();
         assert!(std::ptr::addr_eq(
             Arc::as_ptr(&returned),
@@ -3296,7 +3268,6 @@ mod tests {
         let probe = Arc::new(Probe::default());
         let (frame, address) = probe.frame();
         let refused = completions.at(Instant::now(), frame).unwrap_err();
-        assert_eq!(refused.reason(), CompletionRefusal::Complete);
         let frame = refused.into_inner();
         assert_frame_returned(&probe, &frame, address);
         assert_nothing_registered(&completions);
@@ -3311,7 +3282,6 @@ mod tests {
                 probe: probe.clone(),
             }))
             .unwrap_err();
-        assert_eq!(refused.reason(), CompletionRefusal::Complete);
         assert!(
             probe.untouched(),
             "the Pending was neither polled nor dropped"

@@ -25,7 +25,7 @@
 //! | [`LanePool`], [`Marker`], [`DeviceQueue`] | [`lanes`] | device lanes and markers |
 //! | [`StageGraph`] | [`stage_graph`] | static stage DAGs run per quantum |
 //! | [`Lake`], [`UnitGuard`] | [`lake`] | the pool of ready work of one kind |
-//! | [`WorkLake`], [`WorkShard`] | [`work_lake`] | a lake whose shards also take work items |
+//! | [`WorkLake`], [`WorkShard`] | [`lake`] | a lake whose shards also take work items |
 //!
 //! Every public type is also re-exported at the crate root. Types of `euhedral-core` (`Frame`,
 //! `LatticeSource`, ...) are not: import them from `euhedral_core`.
@@ -54,15 +54,12 @@ pub(crate) mod sync;
 pub(crate) mod take_all;
 #[cfg(feature = "testing")]
 pub mod testing;
-pub mod work_lake;
 
-pub use completions::{
-    CompletionRefusal, CompletionRefused, Completions, Pending, Ready, TimerHandle,
-};
-pub use lake::{FrameLake, Lake, LakeClosed, LakeShard, UnitGuard};
+pub use completions::{CompletionRefused, Completions, Pending, Ready, TimerHandle};
+pub use lake::{FrameLake, Lake, LakeClosed, LakeShard, UnitGuard, WorkLake, WorkShard};
 pub use lane_source::{
-    Deliver, GroupId, LaneClosed, LaneCx, LaneInputs, LaneIntakes, LaneMetrics, LaneSource,
-    LaneState, LaneSubmit, LaneWork, Outcome, Retired,
+    Deliver, DeliveryRefused, GroupId, LaneCx, LaneGroupsError, LaneInputs, LaneIntakes,
+    LaneMetrics, LaneSource, LaneState, LaneSubmit, LaneWork, Outcome, Retired, UnknownLane,
 };
 pub use lanes::{
     ControlError, DeviceQueue, LaneControl, LaneId, LanePool, LanePoolBuilder, Marker, Placement,
@@ -74,7 +71,6 @@ pub use stage_graph::{
     QuantumOutcome, QuantumRef, RetryCounts, Stage, StageCx, StageError, StageGraph,
     StageGraphSpec, StageId, StageSpec, StartError, Submitted,
 };
-pub use work_lake::{WorkLake, WorkLane, WorkShard};
 
 /// Compiles and runs the examples in the crate README as doctests.
 #[cfg(doctest)]

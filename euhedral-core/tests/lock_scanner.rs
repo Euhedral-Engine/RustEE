@@ -626,26 +626,38 @@ fn the_audit_names_findings_by_row() {
 }
 
 // The frame lifecycle ban. Only `euhedral-core` calls `execute`, `do_finally`, `do_finally_with_error` or `recycle` on
-// `Frame`, `FrameBox` or `TypedFrame`. Clippy reads only the first `clippy.toml` found walking up from a crate and does
-// not merge, so every file a crate resolves to must carry the ban, and `euhedral-core`'s own file must carry the lock
-// rules the root has.
+// `Frame`, `FrameBox` or `TypedFrame`, and returns no frame to a frame pool by hand. Clippy reads only the first
+// `clippy.toml` found walking up from a crate and does not merge, so every file a crate resolves to must carry the ban,
+// and `euhedral-core`'s own file must carry the lock rules the root has.
 
 const CORE: &str = "euhedral-core";
 const LIFECYCLE_TYPES: [&str; 3] = ["Frame", "FrameBox", "TypedFrame"];
 const LIFECYCLE_METHODS: [&str; 4] = ["execute", "do_finally", "do_finally_with_error", "recycle"];
 /// The step methods of `Stepper`, which only the lattice calls through `StepFrame`.
-const STEPPER_METHODS: [&str; 5] = ["execute_step", "next_step", "abandoned", "failed", "reset"];
+const STEPPER_METHODS: [&str; 8] = [
+    "execute_step",
+    "next_step",
+    "abandoned",
+    "failed",
+    "reset",
+    "park",
+    "take_terminal",
+    "after_recycle",
+];
 
-/// The step methods whose names no other call shares, so the text scan can refuse them too. The clippy ban covers all
-/// of `STEPPER_METHODS` by type.
-const SCANNED_STEP_METHODS: [&str; 2] = ["execute_step", "next_step"];
+/// The frame pools' returns, which hand a frame back without finishing it.
+const POOL_RETURNS: [&str; 2] = [
+    "euhedral_core::impls::Recycler::recycle",
+    "euhedral_core::impls::FrameManager::recycle",
+];
 
-/// The seventeen disallowed method paths of the frame lifecycle and the stepper's step methods.
+/// The twenty-two disallowed method paths of the frame lifecycle, the frame pools' returns and the stepper's step methods.
 fn lifecycle_paths() -> Vec<String> {
     STEPPER_METHODS
         .iter()
         .map(|method| format!("euhedral_core::frames::Stepper::{method}"))
         .chain(lifecycle_type_paths())
+        .chain(POOL_RETURNS.map(str::to_owned))
         .collect()
 }
 
@@ -715,123 +727,6 @@ fn clippy_problems(root: &str, members: &[(String, Option<String>)]) -> Vec<Stri
         }
     }
     found
-}
-
-/// Every `.rs` file under `dir`, test directories included.
-fn collect_all(dir: &Path, found: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_all(&path, found);
-        } else if path.extension().is_some_and(|extension| extension == "rs") {
-            found.push(path);
-        }
-    }
-}
-
-/// The code of `text` without `//` comments.
-fn without_comments(text: &str) -> String {
-    text.lines()
-        .map(|line| line.split("//").next().unwrap_or(""))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// The calls of `recycle` that return an item to a pool rather than finish a frame, each as (repo-relative file, exact
-/// call text, times it occurs there). No name decides this: a type can be renamed, aliased or shadowed by a generic
-/// parameter, so only these spellings in these files pass, and `listed_calls_occur_as_often_as_listed` fails when one
-/// moves or goes, so the list cannot go stale. Clippy's ban, which names the frame types, covers every call on a frame.
-const ALLOWED_RECYCLES: [(&str, &str, usize); 6] = [
-    (
-        "euhedral-graph/src/stage_graph.rs",
-        "SharedPool::recycle(&self.runs, run)",
-        1,
-    ),
-    (
-        "euhedral-graph/src/stage_graph.rs",
-        "PoolRecycler::recycle(&self.home, self.clone())",
-        1,
-    ),
-    (
-        "euhedral-graph/src/sequencer.rs",
-        "PoolRecycler::recycle(&tickets, ticket.clone())",
-        1,
-    ),
-    (
-        "euhedral-net/src/piece.rs",
-        "BufferPool::recycle(&mut pool, buf)",
-        2,
-    ),
-    (
-        "euhedral-net/src/piece.rs",
-        "BufferPool::recycle(&mut pool, BytesMut::with_capacity(64))",
-        2,
-    ),
-    (
-        "euhedral-net/src/piece.rs",
-        "BufferPool::recycle(&mut pool, BytesMut::with_capacity(16))",
-        1,
-    ),
-];
-
-/// Where `call` stands in `code` with no identifier or path character before it (`MySharedPool::recycle(` and
-/// `x::SharedPool::recycle(` are not the listed call).
-fn listed_at(code: &str, call: &str) -> Vec<usize> {
-    code.match_indices(call)
-        .filter(|(at, _)| {
-            !code[..*at]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == ':' || c == '#')
-        })
-        .map(|(at, _)| at)
-        .collect()
-}
-
-/// `code` of the file `path` without the calls `ALLOWED_RECYCLES` lists for it, as many of each as listed.
-fn without_allowed_recycles(path: &str, code: &str) -> String {
-    let mut spans: Vec<(usize, usize)> = Vec::new();
-    for (file, call, count) in ALLOWED_RECYCLES {
-        if file == path {
-            spans.extend(
-                listed_at(code, call)
-                    .into_iter()
-                    .take(count)
-                    .map(|at| (at, at + call.len())),
-            );
-        }
-    }
-    spans.sort_unstable();
-    let mut kept = String::new();
-    let mut from = 0;
-    for (start, end) in spans {
-        if start >= from {
-            kept.push_str(&code[from..start]);
-            from = end;
-        }
-    }
-    kept.push_str(&code[from..]);
-    kept
-}
-
-/// The lifecycle method `code` of the file `path` calls (`.name(` or `::name(`), if any. An executor's own
-/// `AbstractExecutor::execute(` runs a frame under a lattice executor, which the ban allows, and a pool's `recycle` is
-/// one of `ALLOWED_RECYCLES`, so neither is a call of a frame's method.
-fn calls_lifecycle(path: &str, code: &str) -> Option<&'static str> {
-    let code = without_allowed_recycles(path, &code.replace("AbstractExecutor::execute(", ""));
-    LIFECYCLE_METHODS
-        .iter()
-        .chain(&SCANNED_STEP_METHODS)
-        .copied()
-        .find(|method| {
-            [".", "::"].iter().any(|prefix| {
-                code.contains(&format!("{prefix}{method}("))
-                    || code.contains(&format!("{prefix}{method}::<"))
-            })
-        })
 }
 
 /// The clippy files of the workspace by owner (`""` is the root), embedded so that the Bazel build, which derives a
@@ -913,116 +808,6 @@ fn no_other_clippy_configuration_can_shadow_the_files() {
 }
 
 #[test]
-fn no_source_outside_core_calls_a_lifecycle_method() {
-    let manifest =
-        fs::read_to_string(workspace().join("Cargo.toml")).expect("the workspace manifest");
-    let mut found = Vec::new();
-    for member in parse_members(&manifest).expect("a plain member list") {
-        let cargo = fs::read_to_string(workspace().join(&member).join("Cargo.toml"))
-            .expect("a member manifest");
-        // A crate below core cannot name a frame, so its `execute` and `recycle` are its own.
-        if member == CORE || !cargo.contains(CORE) {
-            continue;
-        }
-        let root = workspace().join(&member);
-        let mut files = Vec::new();
-        for dir in ["src", "tests", "examples", "benches"] {
-            collect_all(&root.join(dir), &mut files);
-        }
-        for file in files {
-            let text = fs::read_to_string(&file).expect("a readable source file");
-            let inside = file.strip_prefix(&root).expect("under the member");
-            let path = format!("{member}/{}", inside.to_string_lossy().replace('\\', "/"));
-            if let Some(method) = calls_lifecycle(&path, &without_comments(&text)) {
-                found.push(format!(
-                    "{path}: a call of `{method}`: drive the frame with a lattice or DefaultExecutor"
-                ));
-            }
-        }
-    }
-    found.sort();
-    assert!(found.is_empty(), "{}", found.join("\n"));
-}
-
-#[test]
-fn a_lifecycle_call_is_found_whatever_surrounds_it() {
-    let (graph, net) = (
-        "euhedral-graph/src/stage_graph.rs",
-        "euhedral-net/src/piece.rs",
-    );
-    for call in [
-        "f.execute(h)",
-        "Frame::do_finally(f)",
-        "x.do_finally_with_error(e)",
-        "T::recycle(f)",
-        "frame.recycle()",
-        "fn f(pool: SharedPool<X>, frame: F) { pool.recycle(frame) }",
-        "MySharedPool::recycle(&self.runs, run)",
-        "struct G { frame: TypedFrame<S> }\nfn f(g: G) { g.frame.recycle(r) }",
-        "f.execute::<T>(h)",
-        "frame.stepper_mut().execute_step()",
-        "Stepper::next_step(s, h)",
-        // A name that means another type: a rename, a raw identifier, a generic parameter.
-        "use euhedral_core::impls::Recycler as PoolRecycler;\nfn f(r: &PoolRecycler<F>, frame: TypedFrame<F>) { PoolRecycler::recycle(r, frame); }",
-        "use euhedral_core::frames::TypedFrame as SharedPool;\nfn f(frame: SharedPool<F>) { SharedPool::recycle(frame) }",
-        "type BufferPool<F> = euhedral_core::impls::FrameManager<D, F>;\nfn f(m: &BufferPool<F>, frame: TypedFrame<F>) { BufferPool::recycle(m, frame); }",
-        "use euhedral_core::impls::Recycler as r#SharedPool;\nfn f() { SharedPool::recycle(&r, frame) }",
-        "fn f<PoolRecycler: Frame>(x: TypedFrame<PoolRecycler>) { PoolRecycler::recycle(x) }",
-        "fn f(frame: TypedFrame<F>) { euhedral_core::frames::TypedFrame::recycle(frame) }",
-        // A listed text in a file that lists another, or with another spelling around it.
-        "SharedPool::recycle(&self.runs, run)",
-        "x::SharedPool::recycle(&self.runs, run)",
-        "SharedPool::recycle(&self.runs, run); SharedPool::recycle(&self.runs, run)",
-    ] {
-        assert!(calls_lifecycle("a.rs", call).is_some(), "{call}");
-    }
-    assert!(calls_lifecycle(net, "SharedPool::recycle(&self.runs, run)").is_some());
-    assert!(calls_lifecycle(graph, "BufferPool::recycle(&mut pool, buf)").is_some());
-    assert!(
-        calls_lifecycle(
-            graph,
-            "SharedPool::recycle(&self.runs, run); SharedPool::recycle(&self.runs, run)"
-        )
-        .is_some(),
-        "once more than listed"
-    );
-    for fine in [
-        "AbstractExecutor::execute(e, f)",
-        "fn execute(&mut self)",
-        "// f.execute(h)",
-        "executed(f)",
-    ] {
-        assert!(
-            calls_lifecycle("a.rs", &without_comments(fine)).is_none(),
-            "{fine}"
-        );
-    }
-    assert!(calls_lifecycle(graph, "let _ = SharedPool::recycle(&self.runs, run);").is_none());
-    assert!(
-        calls_lifecycle(
-            graph,
-            "let _ = PoolRecycler::recycle(&self.home, self.clone());"
-        )
-        .is_none()
-    );
-}
-
-#[test]
-fn listed_calls_occur_as_often_as_listed() {
-    let mut stale = Vec::new();
-    for (file, call, count) in ALLOWED_RECYCLES {
-        let text = fs::read_to_string(workspace().join(file)).expect("a listed file");
-        let found = listed_at(&without_comments(&text), call).len();
-        if found != count {
-            stale.push(format!(
-                "{file}: `{call}` occurs {found} times, listed {count}"
-            ));
-        }
-    }
-    assert!(stale.is_empty(), "{}", stale.join("\n"));
-}
-
-#[test]
 fn the_clippy_check_finds_a_dropped_path_and_a_ruined_core_file() {
     let ban: String = lifecycle_paths()
         .iter()
@@ -1046,7 +831,7 @@ fn the_clippy_check_finds_a_dropped_path_and_a_ruined_core_file() {
     assert_eq!(clippy_problems(&one_short, &[]).len(), 1);
 
     let banned_core = [member(CORE, Some(&root))];
-    assert_eq!(clippy_problems(&root, &banned_core).len(), 17);
+    assert_eq!(clippy_problems(&root, &banned_core).len(), 22);
     let thin_core = [member(CORE, Some("disallowed-methods = [\n]\n"))];
     assert_eq!(clippy_problems(&root, &thin_core).len(), 1);
     assert_eq!(clippy_problems(&root, &[member(CORE, None)]).len(), 1);

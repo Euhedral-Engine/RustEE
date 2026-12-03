@@ -4,8 +4,7 @@ RustEE is an asynchronous scheduler and runtime for Rust, a hybrid of an event-d
 and a CUDA-like system. A **Frame** is the kernel: a unit of work. A graph is Frames chained through
 their lifecycle events, each finished frame handing the next one on. A **LatticeSource** is a
 programmable stream that the lattice's workers pull frames from or request them from. The lattice
-runs one pinned worker per core, routes frames by their routing hash and routing policy, keeps
-ordered frames in order on their owning CPU, and lets idle workers steal the rest. RustEE is a port
+runs one worker per core, keeps ordered frames in order, and spreads the rest across idle workers. RustEE is a port
 of a Java runtime of the same design. It runs on x86 and
 arm64 (Linux, macOS and Windows back ends) and is untested on mobile.
 
@@ -13,14 +12,14 @@ arm64 (Linux, macOS and Windows back ends) and is untested on mobile.
 
 | Crate | What it is |
 |---|---|
-| [`euhedral-core`](euhedral-core/README.md) | Frames, the lattice (shards, fragments, caches), ingest sinks, routing and execution. |
+| [`euhedral-core`](euhedral-core/README.md) | Frames, the lattice, ingest sinks, routing and execution. |
 | [`euhedral-hardware-utils`](euhedral-hardware-utils/README.md) | CPU topology, thread affinity, pinned executors and resource-pressure monitoring. |
-| [`euhedral-data-structures`](euhedral-data-structures/README.md) | Cache-line padded atomics, lock-free chunked queues, claim/lifecycle sync cells, and plain hot-path collections (`IndexedHeap`, `Slab`, intrusive `ListHead`/`ListLink`, `IndexPool`, `U32SlotMap`). |
-| [`euhedral-hashing`](euhedral-hashing/README.md) | xxHash64 and 32-bit `XXH32` avalanche mixing for routing keys, ordered-chain ids, slot maps, and vectors. |
-| [`euhedral-memory`](euhedral-memory/README.md) | A location-agnostic memory and residency planner: budgets, owners with lifetimes, claims with priorities, give-back as frames, admission, arenas and a leak check; CUDA allocation backends (feature `cuda`). |
+| [`euhedral-data-structures`](euhedral-data-structures/README.md) | Padded atomics, queues, sync cells, and plain collections (`IndexedHeap`, `Slab`, `ListHead`/`ListLink`, `IndexPool`, `U32SlotMap`). |
+| [`euhedral-hashing`](euhedral-hashing/README.md) | xxHash64 and 32-bit `XXH32` mixing for routing keys, ordered-chain ids, slot maps, and vectors. |
+| [`euhedral-memory`](euhedral-memory/README.md) | A memory and residency planner: budgets, owners, claims with priorities, admission, arenas and a leak check; CUDA allocation backends (feature `cuda`). |
 | [`euhedral-graph`](euhedral-graph/README.md) | No-wait dataflow on the lattice: completions, a sequencer, joins, device lanes and stage graphs. |
-| [`euhedral-io`](euhedral-io/README.md) | Asynchronous file, directory, and socket I/O whose completions are frames: `AsyncIo` (io_uring and positional fallback on Linux/Android; IoRing and completion ports on Windows), reusable `IoFrame` completions, `VectoredBuf`, UDP `PKTINFO`/ECN/GSO/GRO, and Linux `SOL_TLS` kTLS. |
-| [`euhedral-net`](euhedral-net/README.md) | Unified HTTP/1.1, HTTP/2, and HTTP/3 transport on the lattice: zero-copy `Piece`/`PieceChain`, sans-IO codecs, TLS 1.2/1.3 + kTLS, `AsyncDnsResolver`, `EuhedralHttpServer`, and `EuhedralHttpClient` across all four streaming shapes. |
+| [`euhedral-io`](euhedral-io/README.md) | Asynchronous file, directory, and socket I/O whose completions are frames: `AsyncIo`, `IoFrame`, `VectoredBuf`, UDP offloads, and Linux kTLS. |
+| [`euhedral-net`](euhedral-net/README.md) | Unified HTTP/1.1, HTTP/2, and HTTP/3 transport on the lattice: `Piece`/`PieceChain`, sans-IO codecs, TLS 1.2/1.3 + kTLS, `AsyncDnsResolver`, `EuhedralHttpServer`, and `EuhedralHttpClient` across all four streaming shapes. |
 | [`euhedral-gpu`](euhedral-gpu/README.md) | Asynchronous, backend-neutral GPU access: streams as device lanes, markers, retirement as frames, kernels loaded at run time, graph record and replay (CUDA backend, feature `cuda`). |
 | [`euhedral-benchmarks`](euhedral-benchmarks/README.md) | End-to-end benchmarks of the control plane: the high-contention throughput benchmark. |
 
@@ -36,15 +35,15 @@ not even through a dev-dependency or a feature (`euhedral-gpu/tests/layering.rs`
 6. `euhedral-gpu`, on `euhedral-core`, `euhedral-graph`, `euhedral-memory` and `euhedral-hashing`.
 7. `euhedral-benchmarks`, on `euhedral-core` and the utilities.
 
-The numbers are the layers enforced by `euhedral-gpu/tests/layering.rs` (see [`wiki/internals/architecture/layering-and-dependencies.md`](wiki/internals/architecture/layering-and-dependencies.md)). Execution-model and API history is tracked in [`CHANGELOG.md`](CHANGELOG.md), newest first.
+The numbers are the layers `euhedral-gpu/tests/layering.rs` enforces. Execution-model and API history is tracked in [`CHANGELOG.md`](CHANGELOG.md), newest first.
 
 ## Documentation
 
 The [`wiki/`](wiki/INDEX.md) organizes RustEE's architecture, contracts, and tuning guides into three pillars:
 
-- [`wiki/using/`](wiki/using/INDEX.md): building applications on RustEE (runtime guarantees, frame and source wiring, dataflow, async I/O, HTTP/1.1-HTTP/3, memory planning, GPU streams, and teardown contracts).
-- [`wiki/optimizing/`](wiki/optimizing/INDEX.md): workload tuning by trade-off (cache/SMT/NUMA locality, batching vs. head-of-line blocking, zero-allocation steady state, kernel/NIC offloads, GPU/DMA pipelining, worker idling, observability, and PGO/BOLT builds).
-- [`wiki/internals/`](wiki/internals/INDEX.md): contributor reference (crate layering, lock-free hot-path enforcement, internal memory orderings, per-crate architecture, deterministic test harnesses, and Cargo/Bazel rules).
+- [`wiki/using/`](wiki/using/INDEX.md): building applications on RustEE (runtime guarantees, frames and sources, dataflow, async I/O, HTTP, memory planning, GPU streams, and teardown).
+- [`wiki/optimizing/`](wiki/optimizing/INDEX.md): workload tuning by trade-off (locality, batching, offloads, GPU pipelining, worker idling, observability, and PGO/BOLT builds).
+- [`wiki/internals/`](wiki/internals/INDEX.md): contributor reference (layering, per-crate architecture, test harnesses, and build rules).
 
 For symbol-level API reference, build and open workspace `rustdoc`:
 

@@ -2,27 +2,26 @@
 
 Unified HTTP/1.1, HTTP/2, and HTTP/3 transport crate for programs built on RustEE. The crate runs
 over [`euhedral-io`](../euhedral-io/README.md)'s `AsyncIo`, `euhedral-graph`'s `Completions`, and
-`euhedral-core`'s `ControlPlaneLattice` with `#![forbid(unsafe_code)]`, zero locks on hot paths,
-and zero implicit policy.
+`euhedral-core`'s `ControlPlaneLattice`. It has no unsafe code and no implicit policy.
 
-**This part.** Zero-copy non-contiguous message bodies (`Piece`, `PieceChain`), strict sans-IO
+**This part.** Non-contiguous message bodies (`Piece`, `PieceChain`), strict sans-IO
 wire protocol engines (HTTP/1.1 with bidirectional chunked transfer coding, HTTP/2 + HPACK, and
-HTTP/3 + QPACK over `quinn-proto`), TLS 1.2/1.3 with race-free Linux kTLS (`SOL_TLS`) cutover,
-cancellable non-blocking RFC 1035/EDNS0 DNS (`AsyncDnsResolver`), a multi-protocol lattice server
+HTTP/3 + QPACK over `quinn-proto`), TLS 1.2/1.3 with Linux kTLS (`SOL_TLS`),
+cancellable non-blocking DNS (`AsyncDnsResolver`), a multi-protocol lattice server
 (`EuhedralHttpServer`), and a streaming, pooling, redirecting, policy-hooked client
 (`EuhedralHttpClient<P>`). See [`../wiki/using/io-and-networking/INDEX.md`](../wiki/using/io-and-networking/INDEX.md) for application usage and contracts, and [`../wiki/internals/crates/euhedral-net/INDEX.md`](../wiki/internals/crates/euhedral-net/INDEX.md) for this crate's implementation internals.
 
 | Item | What it is |
 |---|---|
-| [`Piece`, `PieceChain`, `BufferPool`](src/piece.rs) | Zero-copy refcounted byte slices and non-contiguous scatter-gather chains bridged directly to `euhedral-io`'s `VectoredBuf` and `IoMemory`. |
-| [`RequestHead`, `ResponseHead`, `HeaderList`, `KnownHeader`, `ByteRange`, `ContentRange`, `RetryAfter`](src/message.rs) | Zero-copy message heads, integer-indexed standard headers, authority/range/retry-after types, plus legacy `Request`/`Response`/`Headers` for pure HTTP/1.1 `parse`/`write`. |
-| [`HttpFrame`, `HttpService`, `CommunicationMethod`, `ServerResponder`, `ServerStreamSender`, `ClientStreamHandle`, `CancelHandle`, `DrainHandle`, `StreamSourceHandle`](src/frame.rs) | Cache-line-ordered `#[repr(C)]` lattice worker frames, four-shape streaming taxonomy (`SingleResponse`, `ClientStream`, `ServerStream`, `Bidi`), lock-free responder/stream handles, and per-stream `LatticeSource`. |
-| [`ProtocolError`, `Refused`, `ErrorReplyFormatter`, `DefaultErrorReplyFormatter`](src/error.rs) | Unified HTTP/1.1/2/3 error codes, refusal-contract wrappers returning caller input untouched, and `catch_unwind`-contained caller error reply formatting for server-generated 4xx/5xx responses. |
+| [`Piece`, `PieceChain`, `BufferPool`](src/piece.rs) | Refcounted byte slices and non-contiguous chains that `euhedral-io` can send as they are. |
+| [`RequestHead`, `ResponseHead`, `HeaderList`, `KnownHeader`, `ByteRange`, `ContentRange`, `RetryAfter`](src/message.rs) | Message heads, integer-indexed standard headers, authority/range/retry-after types, plus legacy `Request`/`Response`/`Headers` for pure HTTP/1.1 `parse`/`write`. |
+| [`HttpFrame`, `HttpService`, `CommunicationMethod`, `ServerResponder`, `ServerStreamSender`, `ClientStreamHandle`, `CancelHandle`, `DrainHandle`, `StreamSourceHandle`](src/frame.rs) | Lattice frames for requests, the four streaming shapes (`SingleResponse`, `ClientStream`, `ServerStream`, `Bidi`), responder and stream handles, and a per-stream `LatticeSource`. |
+| [`ProtocolError`, `Refused`, `ErrorReplyFormatter`, `DefaultErrorReplyFormatter`](src/error.rs) | Unified HTTP/1.1/2/3 error codes, refusal-contract wrappers returning caller input untouched, and caller error reply formatting for server-generated 4xx/5xx responses. |
 | [`RequestParser`, `ResponseParser`, `Limits`](src/parse.rs) and [`write_response`, `write_request`, `write_chunked_head`](src/write.rs) | Pure sans-IO strict HTTP/1.1 parser and writer primitives. |
 | [`proto::h1`, `proto::h2`, `proto::h3`](src/proto/mod.rs) | Pure sans-IO HTTP/1.1 (bidirectional chunked, trailers, read-to-close), HTTP/2 + HPACK (RFC 9113/7541), and HTTP/3 + QPACK + `H3EndpointCore` (RFC 9114/9204 over `quinn-proto`). |
-| [`TlsServerConfig`, `TlsClientConfig`, `TlsOffloadMode`, `TlsDriver`](src/tls.rs) | Explicit-trust TLS 1.2/1.3 (`rustls` + `aws-lc-rs`), ALPN negotiation, and race-free Linux kTLS (`SOL_TLS`) cutover (`feature = "tls"`, enabled by default). |
-| [`DnsResolver`, `AsyncDnsResolver`, `DnsResolverConfig`](src/dns.rs) | Cancellable non-blocking RFC 1035/EDNS0 UDP+TCP DNS resolver with monotonic compression-pointer loop defense and lock-free snapshot reload. |
-| [`EuhedralHttpServer`, `HttpServerConfig`, `HttpServerHandle`, `StopPolicy`, `ConnectionSharding`](src/server/mod.rs) | Multi-protocol HTTP/1.1, HTTP/2 (`h2`/`h2c`), and HTTP/3 lattice server with pre-attached shards and four-phase graceful stop (Linux, Android, Windows). |
+| [`TlsServerConfig`, `TlsClientConfig`, `TlsOffloadMode`, `TlsDriver`](src/tls.rs) | Explicit-trust TLS 1.2/1.3, ALPN negotiation, and Linux kTLS (`SOL_TLS`) (`feature = "tls"`, enabled by default). |
+| [`DnsResolver`, `AsyncDnsResolver`, `DnsResolverConfig`](src/dns.rs) | Cancellable non-blocking DNS resolver over UDP and TCP. |
+| [`EuhedralHttpServer`, `HttpServerConfig`, `HttpServerHandle`, `StopPolicy`, `ConnectionSharding`](src/server/mod.rs) | Multi-protocol HTTP/1.1, HTTP/2 (`h2`/`h2c`), and HTTP/3 lattice server with a four-phase graceful stop (Linux, Android, Windows). |
 | [`EuhedralHttpClient`, `ClientConfig`, `CallOptions`, `ClientResponseHandler`, `ClientResponseSource`](src/client/mod.rs) | Streaming HTTP/1.1, HTTP/2, and HTTP/3 client with `ConnectionPool`/`CleanH1Conn`, `RedirectSanitizer`, caller `RetryPolicy`, and range validation. |
 
 ## Features
@@ -39,9 +38,8 @@ All pure sans-IO codecs (`piece`, `message`, `parse`, `write`, `proto`, `dns::co
 
 ## Zero-copy pieces and strict HTTP/1.1 parsing
 
-`Piece` wraps refcounted `bytes::Bytes` slices with O(1) slicing and cloning; `PieceChain` holds
-up to two inline pieces before spilling and drains directly into `euhedral-io`'s `VectoredBuf`
-without copying payload bytes into one contiguous buffer.
+`Piece` wraps refcounted `bytes::Bytes` slices; slicing and cloning copy no bytes. `PieceChain` chains pieces and sends them through `euhedral-io`'s `VectoredBuf`
+without joining them into one buffer.
 
 ```rust
 use euhedral_net::{Piece, PieceChain};
@@ -88,9 +86,8 @@ assert_eq!(
 
 ## Client pooling and redirect sanitization
 
-`ConnectionPool` enforces origin isolation (`PoolKey`) and move-only HTTP/1.1 cleanliness via
-`CleanH1Conn`: only a connection proven clean by `H1ActiveConn::into_clean_idle` can return to the
-idle pool, making pooling a tainted socket a compile-time error.
+`ConnectionPool` keeps connections apart by origin (`PoolKey`). Only a connection proven clean by `H1ActiveConn::into_clean_idle` (a `CleanH1Conn`) can return to the
+idle pool, so pooling a tainted socket does not compile.
 
 ```rust
 use std::time::Instant;
@@ -167,8 +164,7 @@ match outcome {
 ## The server (`EuhedralHttpServer`)
 
 `EuhedralHttpServer::serve` binds configured TCP (HTTP/1.1 + HTTP/2, plain or TLS/kTLS) and UDP
-(HTTP/3 over QUIC) endpoints, pre-attaches `ConnectionSharding::PerWorker` shards so steady-state
-request handling and `accept` take zero locks, formats server-generated 4xx/5xx errors via a
+(HTTP/3 over QUIC) endpoints, spreads connections over workers with `ConnectionSharding::PerWorker`, formats server-generated 4xx/5xx errors via a
 caller-supplied `ErrorReplyFormatter`, and shuts down via a four-phase `StopPolicy` cascade.
 
 ```no_run
@@ -235,8 +231,8 @@ fn start_server(
 
 ## The client (`EuhedralHttpClient<P>`)
 
-`EuhedralHttpClient<P>` is parameterized over `P: RetryPolicy` (defaulting to `NoRetryPolicy`,
-zero hardcoded retry schedules or implicit trust roots) and exposes all four streaming shapes
+`EuhedralHttpClient<P>` is parameterized over `P: RetryPolicy` (defaulting to `NoRetryPolicy`;
+there is no built-in retry schedule or implicit trust root) and exposes all four streaming shapes
 (`unary`, `client_stream`, `server_stream`, `bidi_stream`) plus demand-driven `LatticeSource`
 variants (`server_stream_source`, `bidi_stream_source`) across HTTP/1.1, HTTP/2, and HTTP/3.
 
