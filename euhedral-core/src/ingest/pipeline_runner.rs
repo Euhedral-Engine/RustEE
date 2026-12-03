@@ -155,6 +155,21 @@ impl fmt::Debug for OutcomeSlot {
     }
 }
 
+/// A slot from `slots` that no reader holds, emptied, or a new one that rejoins `slots` when its chain ends. A slot a reader
+/// still holds is dropped from the pool.
+fn reusable_slot(slots: &mut SinglePool<Arc<OutcomeSlot>>) -> Arc<OutcomeSlot> {
+    while let Some(mut slot) = slots.take() {
+        if let Some(unshared) = Arc::get_mut(&mut slot) {
+            unshared.clear();
+            return slot;
+        }
+    }
+    Arc::new(OutcomeSlot {
+        outcome: AtomicPtr::new(ptr::null_mut()),
+        home: slots.recycler(),
+    })
+}
+
 /// What a runner shares with its chains and with whoever closes it.
 struct Shared {
     source: Arc<QueueSource>,
@@ -369,16 +384,7 @@ impl<I: Send + 'static> PipelineRunner<I> {
     /// An empty slot: one an ended chain returned and no reader holds any more, or a new one.
     #[inline]
     fn slot(&mut self) -> Arc<OutcomeSlot> {
-        while let Some(mut slot) = self.slots.take() {
-            if let Some(unshared) = Arc::get_mut(&mut slot) {
-                unshared.clear();
-                return slot;
-            }
-        }
-        Arc::new(OutcomeSlot {
-            outcome: AtomicPtr::new(ptr::null_mut()),
-            home: self.slots.recycler(),
-        })
+        reusable_slot(&mut self.slots)
     }
 
     #[inline]
