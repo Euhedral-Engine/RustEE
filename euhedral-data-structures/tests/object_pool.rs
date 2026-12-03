@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use euhedral_data_structures::pool::{
     DEFAULT_CAPACITY, MAX_BATCH, MAX_CAPACITY, PoolCapacityError, PoolRecycler, Pooled, SharedPool,
-    SinglePool, TAKE_TRIES,
+    SinglePool,
 };
 use euhedral_data_structures::queues::MpscQueue;
 use euhedral_data_structures::queues::queue_utils::MAX_SIZE;
@@ -165,7 +165,6 @@ fn pooled_and_pool_auto_traits_preserve_send_and_sync_contracts() {
 fn invalid_capacities_return_error_naming_requested_value_without_panicking() {
     assert_eq!(DEFAULT_CAPACITY, 8_192);
     assert_eq!(MAX_BATCH, 256);
-    assert_eq!(TAKE_TRIES, 1 << 16);
 
     let max_ring = usize::try_from(MAX_SIZE).unwrap();
     assert_eq!(MAX_CAPACITY, max_ring / 2);
@@ -878,4 +877,66 @@ fn concurrent_checkouts_and_returns_on_shared_pool_preserve_every_identity() {
     let worker_totals: u64 = seen_by_workers.lock().unwrap().iter().sum();
     assert_eq!(worker_totals, (2 * iters_per_worker) as u64);
     assert_eq!(total_touches, worker_totals);
+}
+
+/// Item whose drop reports that the consumer lock is held (the pool's `clear` drops it under that
+/// lock) and then waits for the test to let go.
+struct HoldsConsumer {
+    held: Arc<AtomicBool>,
+    release: Arc<AtomicBool>,
+}
+
+impl Drop for HoldsConsumer {
+    fn drop(&mut self) {
+        self.held.store(true, Ordering::Release);
+        let deadline = Instant::now() + patience();
+        while !self.release.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "the test never released the consumer"
+            );
+            pause();
+        }
+    }
+}
+
+#[test]
+fn a_take_that_meets_a_held_consumer_misses_and_the_caller_constructs() {
+    let held = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let pool = SharedPool::with_capacity(4).unwrap();
+    for _ in 0..2 {
+        assert!(pool.recycle(HoldsConsumer {
+            held: Arc::clone(&held),
+            release: Arc::clone(&release),
+        }));
+    }
+    let stop = AtomicBool::new(false);
+    let deadline = Instant::now() + patience();
+
+    thread::scope(|scope| {
+        let _stop_on_exit = StopGuard(&stop);
+        let _release_on_exit = StopGuard(&release);
+        scope.spawn(|| pool.clear());
+        while !held.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "clear never reached the first item's drop"
+            );
+            pause();
+        }
+
+        assert!(pool.take().is_none());
+        let mut constructed = false;
+        let item = pool.get_or_create(|| {
+            constructed = true;
+            HoldsConsumer {
+                held: Arc::new(AtomicBool::new(false)),
+                release: Arc::new(AtomicBool::new(true)),
+            }
+        });
+        assert!(constructed);
+        drop(item);
+    });
+    assert_eq!(pool.queued(), 0);
 }

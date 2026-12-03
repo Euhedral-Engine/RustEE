@@ -152,7 +152,7 @@ alive or sacrificing `Sync` when `T: Send + Sync`:
 - **`SinglePool<T>`**: single-owner (`&mut self`) checkout backed by a preallocated local `Vec<T>`
   batch buffer (`capacity.min(MAX_BATCH)`) in front of a bounded `MpscQueue<T>` return queue.
 - **`SharedPool<T>`**: concurrent (`&self`) checkout and return backed by a bounded `MpmcQueue<T>`,
-  retrying `Consumer::poll` up to `TAKE_TRIES` times while the queue is non-empty.
+  `take` polls once and returns `None` at once when the pool is empty or the consumer is contended.
 - **`PoolRecycler<T>`** and **`Pooled<T>`**: weak return handles (`Weak<Producer<T, Multi>>`, with
   `try_recycle` returning `Err(item)` untouched when full or dropped and `recycle` dropping excess
   items) and an auto-recycling `Box<T>` guard (`Deref` / `DerefMut` / `Drop` / `into_box` /
