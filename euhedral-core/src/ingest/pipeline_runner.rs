@@ -55,7 +55,7 @@ const SET: u8 = 2;
 const TAKING: u8 = 3;
 
 // SAFETY: `outcome` is touched only by the one thread whose compare-exchange moved `state` to
-// WRITING or TAKING, and `Outcome` is `Send`.
+// WRITING or TAKING, and `Outcome` is `Send`; `home` is a multi-producer recycler, shared by design.
 unsafe impl Sync for OutcomeSlot {}
 
 impl OutcomeSlot {

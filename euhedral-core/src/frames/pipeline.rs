@@ -399,7 +399,8 @@ impl<I: Send + 'static, C: Chain<Input = I>> Stepper for PipelineStepper<I, C> {
     }
 
     /// Ends the chain if it was cancelled, filtered or consumed; otherwise moves to the next stage,
-    /// stamping its routing policy, if it has one, with this CPU as the origin.
+    /// stamping its routing policy, or the default after a routed stage, with this CPU as the
+    /// origin.
     fn next_step(&mut self, header: &FrameHeader) -> NextStep<Self> {
         if self.cancelled {
             NextStep::Finish(Outcome::Cancelled)
@@ -412,7 +413,13 @@ impl<I: Send + 'static, C: Chain<Input = I>> Stepper for PipelineStepper<I, C> {
                 self.first_hash = header.routing_hash();
             }
             self.stage += 1;
-            let policy = self.chain.route(self.stage).1;
+            // A routed stage's policy ends with it, so an ordered stage after it keeps its order.
+            let policy = match self.chain.route(self.stage).1 {
+                None if self.chain.route(self.stage - 1).1.is_some() => {
+                    Some(RoutingPolicy::default())
+                }
+                policy => policy,
+            };
             NextStep::Advance {
                 routing_hash: self.routing_hash_of(self.stage, header.id_hash()),
                 placement: policy.map(|policy| (policy, affinity::current_cpu_info().copied())),
@@ -533,8 +540,7 @@ impl<C: Chain> PipelineBuilder<C> {
     }
 
     /// Like [`fan_out`](Self::fan_out), for a stage routed by `policy`, with the CPU that ran the
-    /// stage before it as the origin. The stages after it keep that routing until the next stage
-    /// that has a policy.
+    /// stage before it as the origin. The next stage without a policy is routed anywhere.
     pub fn fan_out_routed<N: Send + 'static>(
         self,
         policy: RoutingPolicy,

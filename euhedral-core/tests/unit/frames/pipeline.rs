@@ -42,7 +42,7 @@ fn a_routed_stage_stamps_its_policy_on_the_frame_it_advances() {
     let mut manager = PipelineFrame::<i32>::builder()
         .fan_out(|value| value + 1)
         .fan_out_routed(RoutingPolicy::CacheLocal, |value| value * 2)
-        .fan_out(|value| value - 1)
+        .fan_in(|value| value - 1)
         .compose_fanned_out(sink.clone(), |_| {}, switch());
     let root = manager.get_or_create(1);
     let first_address = address(&root);
@@ -55,12 +55,10 @@ fn a_routed_stage_stamps_its_policy_on_the_frame_it_advances() {
     assert_eq!(routed.header().origin().is_some(), here, "origin set");
 
     execute(routed);
-    let inherited = sink.poll().unwrap();
-    assert_eq!(
-        inherited.header().routing_policy(),
-        RoutingPolicy::CacheLocal
-    );
-    execute_pipeline(inherited, &sink);
+    let ordered = sink.poll().unwrap();
+    assert!(ordered.header().is_ordered());
+    assert_eq!(ordered.header().routing_policy(), RoutingPolicy::Anywhere);
+    execute_pipeline(ordered, &sink);
 
     let reused = manager.get_or_create(2);
     assert_eq!(address(&reused), first_address);
