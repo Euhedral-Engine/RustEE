@@ -775,18 +775,18 @@ mod tests {
         // Drop carved pieces so the slab refcount returns to 1 and try_reclaim recovers capacity.
         drop(p1);
         drop(p2);
-        pool.recycle(buf);
+        BufferPool::recycle(&mut pool, buf);
         assert_eq!(pool.pooled_len(), 1);
 
         // Recycling past max_pooled drops excess blocks.
-        pool.recycle(BytesMut::with_capacity(64));
-        pool.recycle(BytesMut::with_capacity(64));
+        BufferPool::recycle(&mut pool, BytesMut::with_capacity(64));
+        BufferPool::recycle(&mut pool, BytesMut::with_capacity(64));
         assert_eq!(pool.pooled_len(), 2);
 
         // Undersized blocks are dropped instead of polluting the pool.
         let _ = pool.checkout();
         assert_eq!(pool.pooled_len(), 1);
-        pool.recycle(BytesMut::with_capacity(16));
+        BufferPool::recycle(&mut pool, BytesMut::with_capacity(16));
         assert_eq!(pool.pooled_len(), 1);
     }
 
@@ -795,7 +795,7 @@ mod tests {
         let mut pool = BufferPool::new(NonZeroUsize::new(32).expect("non-zero"), 0);
         let buf = pool.checkout();
         assert!(buf.capacity() >= 32);
-        pool.recycle(buf);
+        BufferPool::recycle(&mut pool, buf);
         assert_eq!(pool.pooled_len(), 0);
     }
 

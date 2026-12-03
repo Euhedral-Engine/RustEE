@@ -426,7 +426,7 @@ struct Admission {
 }
 
 struct Ctx {
-    /// The lake the stage graph publishes into; the scenario admits one unit for its whole run.
+    /// The lake the pack frames are published into; the scenario admits one unit for its whole run.
     stages: Arc<Lake>,
     control: QueueIngestSink,
     completions: Arc<Completions>,
@@ -450,6 +450,7 @@ impl Ctx {
         devices: Vec<Arc<FakeDevice>>,
     ) -> Arc<Self> {
         let pool = lanes.clone();
+        let graph_lattice = lattice.clone();
         let ctx = Arc::new_cyclic(|me| Ctx {
             stages: Lake::new(lattice, STAGE_SINKS, Duration::ZERO),
             control: QueueIngestSink::new(),
@@ -514,7 +515,6 @@ impl Ctx {
             .unwrap();
         let device = ctx.device.clone();
         let runtime = GraphRuntime {
-            stages: ctx.stages.clone(),
             completions: ctx.completions.clone(),
             lanes: pool,
             retries: Default::default(),
@@ -529,6 +529,9 @@ impl Ctx {
                 Arc::new(Compute(device)),
             ],
             runtime,
+            graph_lattice,
+            STAGE_SINKS,
+            Duration::ZERO,
             move |item: Item, outcome| {
                 let Some(ctx) = me.upgrade() else { return };
                 ctx.counts.retired.fetch_add(1, Ordering::Relaxed);
@@ -1244,6 +1247,7 @@ fn run(pack_cost: Duration) -> Option<Outcome> {
     ctx.control.complete_gracefully();
     drop(unit);
     ctx.stages.complete_gracefully();
+    ctx.graph.get().unwrap().complete_gracefully();
     LatticeSource::complete(&*ctx.completions);
     lattice.close();
     let closed_in = closing.elapsed();
@@ -1492,8 +1496,6 @@ fn cache_local_unordered_chain_stays_on_predecessors_core() {
         .collect();
 
     let lattice = lattice(&cpus);
-    let stages_lake = Lake::new(lattice.clone(), STAGE_SINKS, Duration::ZERO);
-    let unit = stages_lake.admit().unwrap();
     let (lanes, _devices) = FakeDevice::pool(&["unused"]);
     let completions = Completions::without_lanes();
     lattice.add_upstream(completions.clone()).unwrap();
@@ -1537,20 +1539,27 @@ fn cache_local_unordered_chain_stays_on_predecessors_core() {
     let non_completed_cb = non_completed.clone();
 
     let runtime = GraphRuntime {
-        stages: stages_lake.clone(),
         completions: completions.clone(),
         lanes,
         retries: Default::default(),
         retry_backstop: DEFAULT_RETRY_BACKSTOP,
     };
-    let graph = StageGraph::new(spec, stage_impls, runtime, move |_q, outcome| {
-        if outcome != QuantumOutcome::Completed {
-            non_completed_cb.fetch_add(1, Ordering::Relaxed);
-        }
-        if retired_cb.fetch_add(1, Ordering::AcqRel) + 1 == QUANTA {
-            waiter.unpark();
-        }
-    })
+    let graph = StageGraph::new(
+        spec,
+        stage_impls,
+        runtime,
+        lattice.clone(),
+        STAGE_SINKS,
+        Duration::ZERO,
+        move |_q, outcome| {
+            if outcome != QuantumOutcome::Completed {
+                non_completed_cb.fetch_add(1, Ordering::Relaxed);
+            }
+            if retired_cb.fetch_add(1, Ordering::AcqRel) + 1 == QUANTA {
+                waiter.unpark();
+            }
+        },
+    )
     .expect("a valid cache-local chain graph");
 
     for q in 0..QUANTA {
@@ -1609,9 +1618,8 @@ fn cache_local_unordered_chain_stays_on_predecessors_core() {
         physical_cores.len()
     );
 
+    graph.complete_gracefully();
     drop(graph);
-    drop(unit);
-    stages_lake.complete_gracefully();
     LatticeSource::complete(&*completions);
     lattice.close();
 }

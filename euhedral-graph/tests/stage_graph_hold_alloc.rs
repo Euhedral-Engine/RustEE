@@ -21,8 +21,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use euhedral_core::frames::FrameBox;
-use euhedral_core::generics::FrameSink;
+use euhedral_core::frames::{Failure, FrameBox};
+use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_graph::{
     Completions, DEFAULT_RETRY_BACKSTOP, DeviceQueue, EdgeKind, Gate, GraphRuntime, LanePool,
@@ -143,12 +143,35 @@ impl Stage<u64> for Follower {
     }
 }
 
-struct Sink(Producer<FrameBox, Multi>);
+/// Where the graph's source delivers the frames a request makes: a bounded queue the test drains.
+struct Collect(Producer<FrameBox, Multi>);
 
-impl FrameSink for Sink {
-    fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
-        self.0.offer(frame)
+impl LatticeTerminal for Collect {
+    fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
+}
+
+impl LatticeReceiver for Collect {
+    fn push(&self, frame: FrameBox) {
+        assert!(self.0.offer(frame).is_ok(), "the delivered frames fit");
     }
+
+    fn on_complete(&self) {}
+
+    fn on_error(&self, _failure: Failure) {}
+}
+
+/// The next frame the graph's source holds, else one a request of it makes.
+fn next_frame(
+    source: &Arc<dyn LatticeSource>,
+    frames: &mut Consumer<FrameBox, Single>,
+) -> Option<FrameBox> {
+    let mut frame = None;
+    source.pull(&mut |f| frame = Some(f), &mut |_| false, 1);
+    if frame.is_none() {
+        source.request(1);
+        frame = frames.poll();
+    }
+    frame
 }
 
 fn run_frame(frame: FrameBox) {
@@ -239,6 +262,7 @@ impl Drop for Releaser {
 
 struct World {
     completions: Arc<Completions>,
+    source: Arc<dyn LatticeSource>,
     frames: Consumer<FrameBox, Single>,
     graph: Arc<StageGraph<u64>>,
     counts: Arc<RetryCounts>,
@@ -275,14 +299,13 @@ impl World {
         let counts = Arc::new(RetryCounts::default());
         let retired = Arc::new(AtomicUsize::new(0));
         let counted = retired.clone();
-        let graph = StageGraph::new(
+        let graph = StageGraph::new_unattached(
             spec,
             vec![
                 waiter.clone() as Arc<dyn Stage<u64>>,
                 Arc::new(Follower) as Arc<dyn Stage<u64>>,
             ],
             GraphRuntime {
-                stages: Arc::new(Sink(queue.producer())),
                 completions: completions.clone(),
                 lanes: pool,
                 retries: counts.clone(),
@@ -294,9 +317,14 @@ impl World {
             },
         )
         .expect("a valid graph");
+        let source = graph.source().expect("an unattached graph has a source");
+        source
+            .clone()
+            .add_downstream(Arc::new(Collect(queue.producer())));
         let releaser = matches!(release, Release::Thread).then(|| Releaser::start(parked.clone()));
         Self {
             completions,
+            source,
             frames,
             graph,
             counts,
@@ -310,7 +338,7 @@ impl World {
     /// Runs frames, and releases the parked gate, until nothing is left to do.
     fn settle(&mut self) {
         loop {
-            while let Some(frame) = self.frames.poll() {
+            while let Some(frame) = next_frame(&self.source, &mut self.frames) {
                 run_frame(frame);
             }
             assert_eq!(self.completions.pending(), 0, "nothing is registered");
