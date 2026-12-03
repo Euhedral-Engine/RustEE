@@ -16,6 +16,8 @@ disallowed-methods = [
     { path = "euhedral_core::frames::TypedFrame::do_finally", reason = "only the lattice's workers run or finalize a frame: drive it with a lattice or DefaultExecutor" },
     { path = "euhedral_core::frames::TypedFrame::do_finally_with_error", reason = "only the lattice's workers run or finalize a frame: drive it with a lattice or DefaultExecutor" },
     { path = "euhedral_core::frames::TypedFrame::recycle", reason = "only the lattice's workers run or finalize a frame: drive it with a lattice or DefaultExecutor" },
+    { path = "euhedral_core::impls::Recycler::recycle", reason = "a frame goes back to its pool only through its own Frame::recycle: do not return it by hand" },
+    { path = "euhedral_core::impls::FrameManager::recycle", reason = "a frame goes back to its pool only through its own Frame::recycle: do not return it by hand" },
     { path = "euhedral_core::frames::Stepper::execute_step", reason = "only the lattice runs a stepper's step methods: drive the frame with a lattice or DefaultExecutor" },
     { path = "euhedral_core::frames::Stepper::next_step", reason = "only the lattice runs a stepper's step methods: drive the frame with a lattice or DefaultExecutor" },
     { path = "euhedral_core::frames::Stepper::abandoned", reason = "only the lattice runs a stepper's step methods: drive the frame with a lattice or DefaultExecutor" },
