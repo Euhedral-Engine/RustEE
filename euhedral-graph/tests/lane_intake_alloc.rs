@@ -105,11 +105,8 @@ impl LaneWork<FakeLane, ()> for Item {
     }
 }
 
-/// Runs the source's key as a worker would, and discards the frames.
-struct Discard {
-    key: u64,
-    executor: DefaultExecutor,
-}
+/// Runs what it is pushed (the sources' keys: the items make no frames) as a worker would.
+struct Discard(DefaultExecutor);
 
 impl LatticeTerminal for Discard {
     fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
@@ -117,9 +114,7 @@ impl LatticeTerminal for Discard {
 
 impl LatticeReceiver for Discard {
     fn push(&self, frame: FrameBox) {
-        if frame.header().id_hash() == self.key {
-            self.executor.run(frame);
-        }
+        self.0.run(frame);
     }
     fn on_complete(&self) {}
     fn on_error(&self, _error: euhedral_core::frames::Failure) {}
@@ -159,12 +154,10 @@ fn steady_state_delivery_and_requests_allocate_nothing() {
                 intakes.clone(),
                 1024,
                 clock.clone(),
-            )
-            .unwrap();
-            source.clone().add_downstream(Arc::new(Discard {
-                key: source.key_id(),
-                executor: DefaultExecutor::new(),
-            }));
+            );
+            source
+                .clone()
+                .add_downstream(Arc::new(Discard(DefaultExecutor::new())));
             source
         })
         .collect();

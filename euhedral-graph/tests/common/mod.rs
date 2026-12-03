@@ -339,16 +339,12 @@ impl LaneWork<FakeLane, Gate> for Job {
     }
 }
 
-/// Records the tags of the frames it is pushed. The source's key frame, which it knows by id (the source's `key_id`),
-/// is not recorded: it stands in for a worker and runs the key at once (`DefaultExecutor`), or keeps it while it is
-/// [`holding`](Self::hold_keys), for a test that runs it at a chosen point.
+/// Records the tags of the frames it is pushed and runs (or, while holding, keeps) any other frame.
 #[derive(Default)]
 pub struct Collect {
     pub received: Mutex<Vec<u64>>,
     pub completes: AtomicUsize,
     pub complete: AtomicBool,
-    /// The id of the key to run (0: none known yet).
-    key: AtomicU64,
     holding: AtomicBool,
     held: Mutex<Vec<FrameBox>>,
     keys: AtomicUsize,
@@ -357,13 +353,6 @@ pub struct Collect {
 impl Collect {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
-    }
-
-    /// A receiver for the source whose key has id `key`.
-    pub fn for_key(key: u64) -> Arc<Self> {
-        let collect = Self::default();
-        collect.key.store(key, Ordering::SeqCst);
-        Arc::new(collect)
     }
 
     pub fn received(&self) -> Vec<u64> {
@@ -390,7 +379,7 @@ impl Collect {
         std::mem::take(&mut *lock(&self.held))
     }
 
-    /// Runs the kept keys, in the order they were pushed, as a worker would. A key that pushes another is run too.
+    /// Runs the kept keys in push order, and any key they push.
     pub fn run_held(&self) {
         loop {
             let frames = self.take_held();
@@ -410,9 +399,7 @@ impl LatticeTerminal for Collect {
 
 impl LatticeReceiver for Collect {
     fn push(&self, frame: FrameBox) {
-        let id = frame.header().id_hash();
-        let key = self.key.load(Ordering::SeqCst);
-        if key != 0 && id == key {
+        if !frame.is::<Tag>() {
             // No lock is held here: a key's end pushes the frames it made to this receiver.
             self.keys.fetch_add(1, Ordering::SeqCst);
             if self.holding.load(Ordering::SeqCst) {
@@ -422,7 +409,7 @@ impl LatticeReceiver for Collect {
             }
             return;
         }
-        lock(&self.received).push(id);
+        lock(&self.received).push(frame.header().id_hash());
     }
 
     fn on_complete(&self) {
@@ -433,8 +420,7 @@ impl LatticeReceiver for Collect {
     fn on_error(&self, _error: Failure) {}
 }
 
-/// A meeting point for `parties` threads that gives up at a deadline, so a test whose other side never came fails with
-/// a message instead of hanging.
+/// A meeting point for `parties` threads that fails at a deadline instead of hanging.
 pub struct Rendezvous {
     parties: usize,
     state: Mutex<(usize, u64)>,
@@ -528,8 +514,7 @@ impl Rig {
                     intakes.clone(),
                     1024,
                     handle.clone(),
-                )
-                .unwrap(),
+                ),
                 None => LaneSource::with_step_clock(
                     lane,
                     gate.clone(),
@@ -537,10 +522,9 @@ impl Rig {
                     intakes.clone(),
                     1024,
                     clock.clone(),
-                )
-                .unwrap(),
+                ),
             };
-            let receiver = Collect::for_key(source.key_id());
+            let receiver = Collect::new();
             source.clone().add_downstream(receiver.clone());
             sources.push(source);
             receivers.push(receiver);
@@ -560,8 +544,7 @@ impl Rig {
         }
     }
 
-    /// A `request` of source `source`, a second of the sources' time after the last one: the pacing window of an empty pass
-    /// is over, so the key is pushed whenever the lane holds anything.
+    /// A `request` of source `source` a second after the last, so no pacing window is open.
     pub fn request(&self, source: usize, demand: u64) {
         self.clock.advance_by(std::time::Duration::from_secs(1));
         self.sources[source].request(demand);

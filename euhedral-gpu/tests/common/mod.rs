@@ -214,12 +214,10 @@ impl Value {
 
 impl Frame for Value {}
 
-/// Records the values of the frames it is pushed, and runs the keys of the sources behind it, as a worker would.
+/// Records the values of the frames it is pushed, and runs any other frame (a source's key) as a worker would.
 #[derive(Default)]
 pub struct Collect {
     pub received: Mutex<Vec<u64>>,
-    /// The id hashes of the sources' keys.
-    keys: Vec<u64>,
 }
 
 impl Collect {
@@ -234,13 +232,12 @@ impl LatticeTerminal for Collect {
 
 impl LatticeReceiver for Collect {
     fn push(&self, frame: FrameBox) {
-        let id = frame.header().id_hash();
-        if self.keys.contains(&id) {
+        if !frame.is::<Value>() {
             // No lock is held here: the key's end pushes the frames it made to this receiver.
             DefaultExecutor::new().run(frame);
             return;
         }
-        lock(&self.received).push(id);
+        lock(&self.received).push(frame.header().id_hash());
     }
 
     fn on_complete(&self) {}
@@ -254,10 +251,7 @@ where
     S: LaneSubmit,
     W: LaneWork<S, ()>,
 {
-    let collect = Arc::new(Collect {
-        received: Mutex::default(),
-        keys: sources.iter().map(|source| source.key_id()).collect(),
-    });
+    let collect = Arc::new(Collect::default());
     for source in sources {
         source.clone().add_downstream(collect.clone());
     }

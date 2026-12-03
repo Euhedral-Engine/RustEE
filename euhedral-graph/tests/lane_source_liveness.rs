@@ -196,7 +196,7 @@ fn lane_sources_are_entered_while_the_first_ranked_worker_is_held_in_a_frame() {
     let sources: Vec<_> = submitters
         .into_iter()
         .zip(inputs)
-        .map(|(submitter, input)| LaneSource::new(submitter, (), input, intakes.clone()).unwrap())
+        .map(|(submitter, input)| LaneSource::new(submitter, (), input, intakes.clone()))
         .collect();
     for source in &sources {
         lattice

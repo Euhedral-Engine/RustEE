@@ -202,7 +202,7 @@ fn a_marker_of_a_foreign_lane_in_the_pool_is_bridged() {
         "a lane of another backend is not this call's"
     );
     let (intakes, mut inputs) = LaneIntakes::<Item1>::new(pool, &[]).unwrap();
-    let source = LaneSource::new(stream, (), inputs.remove(0), intakes.clone()).unwrap();
+    let source = LaneSource::new(stream, (), inputs.remove(0), intakes.clone());
     let sources = [source];
     let collect = collect_all(&sources);
     let (plan, expected) = fold_plan(&gpu, 0, move |_| Deliver::Lane(first));
@@ -324,13 +324,15 @@ fn bad_group_lists_are_refused_not_panicked() {
 
 #[test]
 fn a_bad_group_is_refused_before_any_stream_is_opened() {
-    // A lane with no markers is refused by the device when its streams are opened, so a group error that comes back
-    // instead was found before the device was asked.
+    // A lane with no markers fails at open, so a group error proves the groups were checked first.
     let gpu = gpu();
     let mut lanes = specs(&["a", "b"]);
     lanes[0].options.markers = 0;
     for (groups, text) in [
-        (&[&[LaneId(2)][..]][..], "lane 2 is not a lane of the pool"),
+        (
+            &[&[LaneId(2)][..]][..],
+            "group lane 2 is not one of the 2 lanes",
+        ),
         (
             &[&[LaneId(0)][..], &[LaneId(0)][..]][..],
             "lane 0 is in two groups",

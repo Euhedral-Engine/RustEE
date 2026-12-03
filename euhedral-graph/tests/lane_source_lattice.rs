@@ -164,7 +164,7 @@ fn lane_sources_on_a_real_lattice_deliver_every_frame_once() {
     let sources: Vec<_> = submitters
         .into_iter()
         .zip(inputs)
-        .map(|(submitter, input)| LaneSource::new(submitter, (), input, intakes.clone()).unwrap())
+        .map(|(submitter, input)| LaneSource::new(submitter, (), input, intakes.clone()))
         .collect();
     for source in &sources {
         lattice
@@ -276,8 +276,7 @@ fn work_offered_from_outside_runs_while_two_or_more_workers_are_busy_with_nothin
         (),
         inputs.into_iter().next().unwrap(),
         intakes.clone(),
-    )
-    .unwrap();
+    );
     lattice
         .add_upstream(source.clone() as Arc<dyn LatticeSource>)
         .unwrap();
