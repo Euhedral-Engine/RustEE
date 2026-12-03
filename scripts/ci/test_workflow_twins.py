@@ -696,7 +696,7 @@ class Gitea(unittest.TestCase):
             "miri-build": {"needs", "if", "runs-on", "env", "steps"},
             "miri": {"name", "needs", "if", "strategy", "runs-on", "env", "steps"},
             "windows-workspace": {"needs", "if", "runs-on", "defaults", "env", "steps"},
-            "windows-bazel": {"needs", "if", "runs-on", "defaults", "env", "steps"},
+            "windows-bazel": {"needs", "if", "runs-on", "defaults", "steps"},
             "ci-ok": {"needs", "if", "runs-on", "env", "steps"},
         }
         self.assertEqual({j: set(b) for j, b in GITEA["jobs"].items()}, keys)
