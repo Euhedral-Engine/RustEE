@@ -126,7 +126,7 @@ impl<D, F> fmt::Debug for GraphWorkPool<D, F> {
 
 impl<D: 'static, F: Deferrable> FrameSink for GraphWorkPool<D, F> {
     /// The pool's router: a frame of the pool's type goes to the partition its routing hash picks. A frame the
-    /// completed pool refuses is stranded, so this always takes it.
+    /// completed pool refuses is stranded, so this takes any frame of the pool's type.
     fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
         if let Err(frame) = FrameSink::offer(&self.pool, frame) {
             self.strand(frame);
