@@ -90,11 +90,12 @@ It builds on [`euhedral-core`](../euhedral-core) (frames), [`euhedral-graph`](..
     frame offered to `sink`, a `QueueIngestSink` the caller's graph pulls from. `dead_letters` is an optional
     `DeadLetterHandle`. The submitter **travels with its continuation**: it is taken by value and
     handed back to the closure with the ticket, so the frame that continues the work owns the stream and its kept
-    values. A submission finishing never counts as completion. If the device is poisoned before the
-    callback runs, the continuation is offered at once with `POISONED_STATUS`.
-    If the sink has completed, the continuation goes to the dead-letter handle, whose handler runs on a worker;
-    with no handle it is leaked (never dropped, as dropping a stream waits for the device), with its stream.
-    The call is thread safe; the continuation runs on a worker, never on the driver's thread.
+    values. A submission finishing never counts as completion. A device already poisoned when `retire_into` is
+    called offers the continuation at once with `POISONED_STATUS`. A sink that has completed refuses the call and the
+    stream and state come back in the error; if it completes later, the continuation goes to the dead-letter handle,
+    whose handler runs on a worker, or, with no handle, is leaked with its stream (never dropped, as dropping a
+    stream waits for the device). The call is thread safe; the continuation runs on a worker, never on the driver's
+    thread.
 - **Kernels from outside.** A `Module` loads from `from_source` or from `from_image`; the crate enumerates no kernels.
   - `from_source` compiles CUDA C with NVRTC for the device's exact architecture (or PTX for the newest architecture
     NVRTC knows; `CompileOptions::arch_specific` asks for the architecture-specific

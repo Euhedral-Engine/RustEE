@@ -25,14 +25,13 @@
 )]
 
 use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
-use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason, QueueIngestSink};
+use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason, IngestSink as _, QueueIngestSink};
 use euhedral_data_structures::queues::{Consumer, Multi, PlainQueue, Producer, Queue, Single};
-use euhedral_graph::{LaneId, QueueId};
+use euhedral_graph::{LaneId, QueueId, RetireSlot, RetireTarget};
 
-use std::any::Any;
 use std::sync::Arc;
 
-use crate::{GpuError, Lane, POISONED_STATUS, RetireListener, RetireTicket, Stream};
+use crate::{GpuError, POISONED_STATUS, RetireListener, RetireTicket, Stream};
 
 /// A frame that runs a closure once and owns whatever the closure moved in: the frame of a chain that carries a
 /// submitter (and a graph) from one continuation to the next.
@@ -89,14 +88,14 @@ pub struct RetireError<S, T = ()> {
 /// back together with the ticket. A submitter has one owner, so the frame that continues the work is the next owner,
 /// and nothing is shared or locked between the frames of a chain. `then` settles the ticket with
 /// [`Stream::confirm_retired`], submits more, and arms the next retirement with the stream it was given. If the arming
-/// fails, or the stream has a listener-free retirement outstanding ([`Stream::outstanding_tickets`]), nothing is armed
-/// and the stream comes back in the error.
+/// fails, the stream has a listener-free retirement outstanding ([`Stream::outstanding_tickets`]) or `sink` has
+/// completed, nothing is armed and the stream comes back in the error.
 ///
 /// When the retirement arrives, the callback offers a carrier frame to `sink`; a worker runs it, and it calls `then`
 /// and offers the frame `then` returns to `sink` as well. The callback makes no driver call, takes no lock and runs
-/// no user code. A frame `sink` refuses (it completed) goes to `dead_letters` when one is given, and its handler runs
-/// on a lattice worker; without one it is let go, and nothing runs on the callback's thread. **Dropping a submitter
-/// is a shutdown call** (it waits for the device), so a refused continuation is never dropped there.
+/// no user code. A frame `sink` refuses (it completed since) goes to `dead_letters` when one is given, and its handler
+/// runs on a lattice worker; without one it is let go, and nothing runs on the callback's thread. **Dropping a
+/// submitter is a shutdown call** (it waits for the device), so a refused continuation is never dropped there.
 ///
 /// Every armed retirement delivers **exactly one** continuation, carrying the backend's non-zero device error status
 /// on a stream or context fault. A device already poisoned when this is called continues at once with
@@ -123,45 +122,50 @@ pub fn retire_into_with<S: Stream, T: Send + 'static>(
     dead_letters: Option<&DeadLetterHandle>,
     then: impl FnOnce(S, T, RetireTicket) -> FrameBox + Send + 'static,
 ) -> Result<(), RetireError<S, T>> {
-    if stream.outstanding_tickets() > 0 {
+    let refusal = if stream.outstanding_tickets() > 0 {
+        Some("a listener-free retirement is already outstanding on this stream")
+    } else if sink.is_complete() {
+        Some("the sink has completed")
+    } else {
+        None
+    };
+    if let Some(reason) = refusal {
         return Err(RetireError {
             stream,
             state,
-            error: GpuError::Invalid(
-                "a listener-free retirement is already outstanding on this stream".into(),
-            ),
+            error: GpuError::Invalid(reason.into()),
         });
     }
-    let queue = stream.shared();
-    let parcel = Parcel {
-        seq: stream.claim_retirement(),
-        stream,
-        state,
-        then: Box::new(then),
+    let slot = Arc::new(RetireSlot::new());
+    let seq = match stream.arm_retirement_into(&slot) {
+        Ok(seq) => seq,
+        Err(error) => {
+            return Err(RetireError {
+                stream,
+                state,
+                error,
+            });
+        }
     };
+    let offer = Arc::new(Offer {
+        sink: sink.clone(),
+        dead_letters: dead_letters.cloned(),
+    });
     let carrier = FrameBox::new(
         FrameHeader::new(0),
         Carrier {
-            parcel: Some(Box::new(parcel)),
-            finish: finish::<S, T>,
-            status: 0,
-            sink: sink.clone(),
-            dead_letters: dead_letters.cloned(),
+            parcel: Some(Parcel {
+                stream,
+                state,
+                then: Box::new(then),
+                seq,
+            }),
+            slot: slot.clone(),
+            offer: offer.clone(),
         },
     );
-    queue.arm_handoff(carrier).map_err(|(mut carrier, error)| {
-        let parcel = carrier
-            .downcast_mut::<Carrier>()
-            .and_then(|body| body.parcel.take())
-            .and_then(|parcel| parcel.downcast::<Parcel<S, T>>().ok())
-            .expect("the carrier made above holds its parcel");
-        let Parcel { stream, state, .. } = *parcel;
-        RetireError {
-            stream,
-            state,
-            error,
-        }
-    })
+    slot.park(carrier, offer);
+    Ok(())
 }
 
 type Then<S, T> = Box<dyn FnOnce(S, T, RetireTicket) -> FrameBox + Send>;
@@ -174,31 +178,46 @@ struct Parcel<S: Stream, T> {
     seq: u64,
 }
 
-/// Builds the ticket and calls the continuation.
-fn finish<S: Stream, T: Send + 'static>(parcel: Box<dyn Any + Send>, status: i32) -> FrameBox {
-    let Parcel {
-        stream,
-        state,
-        then,
-        seq,
-    } = *parcel
-        .downcast::<Parcel<S, T>>()
-        .expect("a carrier finishes the parcel it was made with");
-    let ticket = RetireTicket::new(stream.id(), stream.lane(), seq, status);
-    then(stream, state, ticket)
-}
-
-/// The frame a retirement's callback offers to the caller's sink, and a worker runs. A carrier dropped without running
-/// drops the parcel, and the stream in it, where it is dropped.
-struct Carrier {
-    parcel: Option<Box<dyn Any + Send>>,
-    finish: fn(Box<dyn Any + Send>, i32) -> FrameBox,
-    status: i32,
+/// Where a retirement's frames go: the caller's sink, then its dead-letter handle.
+struct Offer {
     sink: Arc<QueueIngestSink>,
     dead_letters: Option<DeadLetterHandle>,
 }
 
-impl std::fmt::Debug for Carrier {
+impl Offer {
+    /// Sends a frame the sink refused to the dead-letter handle (its handler runs on a worker), or hands it back.
+    fn refuse(&self, frame: FrameBox) -> Option<FrameBox> {
+        match &self.dead_letters {
+            Some(handle) if frame.is_alive() => {
+                handle.send(frame, DeadLetterReason::SourceCompleted);
+                None
+            }
+            _ => Some(frame),
+        }
+    }
+}
+
+impl RetireTarget for Offer {
+    /// The driver's callback hands the carrier over: one offer. A refused carrier is leaked, not dropped, as dropping
+    /// it would drop a submitter, which waits for the device.
+    fn hand_back(&self, frame: FrameBox) {
+        if let Err(refused) = self.sink.offer(frame)
+            && let Some(frame) = self.refuse(refused)
+        {
+            std::mem::forget(frame);
+        }
+    }
+}
+
+/// The frame a retirement's callback offers to the caller's sink, and a worker runs. A carrier dropped without running
+/// drops the parcel, and the stream in it, where it is dropped.
+struct Carrier<S: Stream, T: Send + 'static> {
+    parcel: Option<Parcel<S, T>>,
+    slot: Arc<RetireSlot>,
+    offer: Arc<Offer>,
+}
+
+impl<S: Stream, T: Send + 'static> std::fmt::Debug for Carrier<S, T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Carrier")
             .field("pending", &self.parcel.is_some())
@@ -206,48 +225,25 @@ impl std::fmt::Debug for Carrier {
     }
 }
 
-impl Frame for Carrier {
+impl<S: Stream, T: Send + 'static> Frame for Carrier<S, T> {
     fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
-        let Some(parcel) = self.parcel.take() else {
+        let Some(Parcel {
+            stream,
+            state,
+            then,
+            seq,
+        }) = self.parcel.take()
+        else {
             return Ok(());
         };
-        let next = (self.finish)(parcel, self.status);
-        if let Err(next) = self.sink.offer(next) {
+        let status = self.slot.status().unwrap_or(POISONED_STATUS);
+        let ticket = RetireTicket::new(stream.id(), stream.lane(), seq, status);
+        let next = then(stream, state, ticket);
+        if let Err(next) = self.offer.sink.offer(next) {
             // A worker may drop what nobody wants.
-            drop(give_up(next, self.dead_letters.as_ref()));
+            drop(self.offer.refuse(next));
         }
         Ok(())
-    }
-}
-
-/// Sends a frame the sink refused to the dead-letter handle (its handler runs on a worker), or hands it back.
-fn give_up(frame: FrameBox, dead_letters: Option<&DeadLetterHandle>) -> Option<FrameBox> {
-    match dead_letters {
-        Some(handle) if frame.is_alive() => {
-            handle.send(frame, DeadLetterReason::SourceCompleted);
-            None
-        }
-        _ => Some(frame),
-    }
-}
-
-/// The backend's callback: stores the retirement's `status` in `carrier` and offers it to the caller's sink. Makes no
-/// driver call, takes no lock and runs no frame. A carrier the sink refuses goes to the dead-letter handle, or is
-/// leaked: dropping it would drop a submitter, which waits for the device.
-pub(crate) fn arrive(mut carrier: FrameBox, status: i32) {
-    let Some(body) = carrier.downcast_mut::<Carrier>() else {
-        std::mem::forget(carrier);
-        return;
-    };
-    body.status = status;
-    let sink = body.sink.clone();
-    if let Err(refused) = sink.offer(carrier) {
-        let handle = refused
-            .downcast_ref::<Carrier>()
-            .and_then(|body| body.dead_letters.clone());
-        if let Some(frame) = give_up(refused, handle.as_ref()) {
-            std::mem::forget(frame);
-        }
     }
 }
 

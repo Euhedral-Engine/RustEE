@@ -33,11 +33,21 @@ pub fn sink_with_inbox() -> (Arc<QueueIngestSink>, Arc<Inbox>) {
     (sink, inbox)
 }
 
-/// One worker round: a request, then the frames it delivered, run.
-pub fn work(sink: &QueueIngestSink, inbox: &Inbox) {
+/// A request of the sink: what it holds is delivered to the inbox.
+pub fn deliver(sink: &QueueIngestSink) {
     sink.delegate().request(u64::MAX);
+}
+
+/// The worker runs the frames the inbox holds.
+pub fn run_delivered(inbox: &Inbox) {
     let frames = std::mem::take(&mut *inbox.0.lock().unwrap());
     for frame in frames {
         DefaultExecutor::new().run(frame);
     }
+}
+
+/// One worker round: a request, then the frames it delivered, run.
+pub fn work(sink: &QueueIngestSink, inbox: &Inbox) {
+    deliver(sink);
+    run_delivered(inbox);
 }

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use euhedral_graph::{DeviceQueue, LaneControl, LaneId, Marker, QueueId};
+use euhedral_graph::{DeviceQueue, LaneControl, LaneId, Marker, QueueId, RetireSlot};
 
 use crate::kept::Kept;
 use crate::retire::{RetireSink, Retirements};
@@ -344,8 +344,14 @@ impl Stream for FakeStream {
         self.arm(None)
     }
 
-    fn claim_retirement(&mut self) -> u64 {
-        self.retire.handoff()
+    fn arm_retirement_into(&mut self, slot: &Arc<RetireSlot>) -> Result<u64, GpuError> {
+        if self.gpu.poison.get().is_some() {
+            slot.arrive(POISONED_STATUS);
+        } else {
+            self.gpu.alive()?;
+            self.push(QOp::Notify { slot: slot.clone() });
+        }
+        Ok(self.retire.handoff())
     }
 
     fn poll_retired(&mut self) -> Option<RetireTicket> {

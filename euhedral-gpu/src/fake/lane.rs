@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use euhedral_core::frames::FrameBox;
 use euhedral_graph::{ControlError, DeviceQueue, LaneControl, LaneId, Marker, RetireSlot};
 
 use crate::{
@@ -12,7 +11,6 @@ use crate::{
 };
 
 use crate::api::check_pitched;
-use crate::retire::arrive;
 
 use super::enqueue::Real;
 use super::stream::FakeQueue;
@@ -197,19 +195,6 @@ impl Lane for FakeQueue {
 
     fn lane(&self) -> LaneId {
         self.lane
-    }
-
-    fn arm_handoff(&self, carrier: FrameBox) -> Result<(), (FrameBox, GpuError)> {
-        if self.gpu.poison.get().is_some() {
-            arrive(carrier, POISONED_STATUS);
-            return Ok(());
-        }
-        if let Err(error) = self.gpu.alive() {
-            return Err((carrier, error));
-        }
-        self.gpu
-            .push(self.global(), self.lane.0, QOp::Handoff { carrier });
-        Ok(())
     }
 
     fn submit<R>(

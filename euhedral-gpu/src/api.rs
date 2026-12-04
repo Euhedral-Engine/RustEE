@@ -38,8 +38,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use euhedral_core::frames::FrameBox;
-use euhedral_graph::{DeviceQueue, LaneControl, LaneId, LanePool, Marker, QueueId};
+use euhedral_graph::{DeviceQueue, LaneControl, LaneId, LanePool, Marker, QueueId, RetireSlot};
 
 use crate::{Args, Fingerprint, GpuError, GraphHold, Launch, Span};
 
@@ -238,11 +237,11 @@ pub trait Stream: Send + Sized + 'static {
     /// unanswered.
     fn arm_retirement(&mut self) -> Result<(), GpuError>;
 
-    /// Numbers the retirement [`retire_into`](crate::retire_into) arms next, whose callback hands its status to the
-    /// caller's sink instead of this stream's retirement queue. Arming follows through
-    /// [`Lane::arm_handoff`] on [`shared`](Self::shared).
-    #[doc(hidden)]
-    fn claim_retirement(&mut self) -> u64;
+    /// Arms a retirement after the work submitted so far whose callback fills `slot` instead of this stream's
+    /// retirement queue, and returns its number on this stream (a ticket's [`seq`](RetireTicket::seq)). A device
+    /// already observed poisoned fills the slot at once with [`POISONED_STATUS`]. If arming fails, nothing is armed.
+    /// This is what [`retire_into`](crate::retire_into) uses.
+    fn arm_retirement_into(&mut self, slot: &Arc<RetireSlot>) -> Result<u64, GpuError>;
 
     /// Drains the stream's retirement queue, which the backend's callbacks fill. Each listener of an arrived
     /// retirement is told here, once, in order; the first retirement armed with [`arm_retirement`](Self::arm_retirement)
@@ -337,13 +336,6 @@ pub trait Lane: DeviceQueue + LaneControl + Sized + 'static {
 
     /// This lane's id in its pool.
     fn lane(&self) -> LaneId;
-
-    /// Arms a retirement after the work submitted so far whose callback stores its status in `carrier` and offers it
-    /// to the sink the carrier names ([`retire_into`](crate::retire_into) makes it). On a device already observed
-    /// poisoned the carrier is offered at once with [`POISONED_STATUS`]. If arming fails the carrier comes back
-    /// with the error and nothing is armed.
-    #[doc(hidden)]
-    fn arm_handoff(&self, carrier: FrameBox) -> Result<(), (FrameBox, GpuError)>;
 
     /// Runs `f` with the lane selected for every operation, on the calling thread: the operations are contiguous in this
     /// call's submissions to the driver, though another thread's may interleave between two calls.

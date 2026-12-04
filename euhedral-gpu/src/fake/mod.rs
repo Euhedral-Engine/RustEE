@@ -36,11 +36,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, ThreadId};
 
-use euhedral_core::frames::FrameBox;
 use euhedral_graph::{LaneId, QueueId, RetireSlot};
 use euhedral_hardware_utils::affinity;
 
-use crate::retire::{RetireSink, arrive};
+use crate::retire::RetireSink;
 
 use crate::{
     Args, DeviceAttributes, Fingerprint, Gpu, GpuError, GraphHold, Launch, POISONED_STATUS, Poison,
@@ -320,10 +319,6 @@ pub(crate) enum QOp {
     Notify {
         slot: Arc<RetireSlot>,
     },
-    /// A retirement armed for `retire_into`: the device stores its status in the carrier and offers it.
-    Handoff {
-        carrier: FrameBox,
-    },
     /// A time stamp of a timed span's edge: the device's tick when the lane reaches it.
     Stamp {
         id: u64,
@@ -343,7 +338,6 @@ pub(crate) struct Queued {
 pub(crate) enum Told {
     Sink(Arc<RetireSink>),
     Slot(Arc<RetireSlot>),
-    Handoff(FrameBox),
 }
 
 pub(crate) struct Lane {
@@ -888,7 +882,6 @@ impl FakeGpu {
         match retire {
             Some((Told::Sink(sink), status)) => sink.push(status),
             Some((Told::Slot(slot), status)) => slot.arrive(status),
-            Some((Told::Handoff(carrier), status)) => arrive(carrier, status),
             None => {}
         }
         true
@@ -919,7 +912,6 @@ impl FakeGpu {
                     Some((Told::Sink(sink), status))
                 }
                 QOp::Notify { slot } => Some((Told::Slot(slot), status)),
-                QOp::Handoff { carrier } => Some((Told::Handoff(carrier), status)),
                 _ => None,
             };
         }
@@ -1015,7 +1007,6 @@ impl FakeGpu {
                 return Some((Told::Sink(sink), 0));
             }
             QOp::Notify { slot } => return Some((Told::Slot(slot), 0)),
-            QOp::Handoff { carrier } => return Some((Told::Handoff(carrier), 0)),
         };
         if let Err(fault) = outcome {
             st.faulted.get_or_insert(fault.error());
