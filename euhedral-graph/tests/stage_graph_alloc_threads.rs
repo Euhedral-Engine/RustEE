@@ -292,14 +292,13 @@ fn quanta_reuse_pools_single_threaded_and_across_8_workers() {
         hands: &hands,
     };
 
-    let kill = Arc::new(AtomicBool::new(false));
     let mut started = 0u64;
 
     // The first quantum, cold, run to the end by this thread: everything one quantum can cost, with the one-time
     // allocations of the process besides.
     let cold_before = ALLOCATIONS.load(Ordering::Relaxed);
     let _ = graph
-        .start(started, kill.clone(), None::<ExternalEdge>)
+        .start(started, None::<ExternalEdge>)
         .expect("start succeeds");
     started += 1;
     drive_until_idle(&rig, &retired, started);
@@ -310,7 +309,7 @@ fn quanta_reuse_pools_single_threaded_and_across_8_workers() {
     let mut one_thread_batch = |count: u64| {
         for _ in 0..count {
             let _ = graph
-                .start(started, kill.clone(), None::<ExternalEdge>)
+                .start(started, None::<ExternalEdge>)
                 .expect("start succeeds");
             started += 1;
         }
@@ -385,7 +384,7 @@ fn quanta_reuse_pools_single_threaded_and_across_8_workers() {
         let mut batch = |count: u64| {
             for _ in 0..count {
                 let _ = graph
-                    .start(started, kill.clone(), None::<ExternalEdge>)
+                    .start(started, None::<ExternalEdge>)
                     .expect("start succeeds");
                 started += 1;
             }
