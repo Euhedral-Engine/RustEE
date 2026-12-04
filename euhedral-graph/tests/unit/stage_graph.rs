@@ -1275,6 +1275,31 @@ fn a_frame_the_closed_graph_refuses_with_no_dead_letter_handle_is_let_go_and_run
 }
 
 #[test]
+fn a_dead_frame_the_closed_graph_refuses_is_stranded_not_dropped_on_the_refusing_thread() {
+    let h = Harness::controlled(1, |_| 0);
+    let graph = h.graph(
+        &[(None, &[0], Act::Submit), (None, &[], Act::Cpu)],
+        &[(0, 1, Completion)],
+    );
+    let letters = Letters::new();
+    assert!(graph.set_dead_letters(letters.handle()).is_ok());
+    let _ = graph.start(1, Vec::new());
+    h.pump();
+    graph.complete();
+    graph.kill_all_and_complete();
+    let held = graph.live();
+    h.hands[0].finish();
+    let _ = letters.work();
+    assert_eq!(
+        letters.handled(),
+        0,
+        "the dead letter handler handled nothing"
+    );
+    assert!(h.retired(1).is_empty(), "nothing ended the quantum here");
+    assert_eq!(graph.live(), held, "the dead frame still holds the quantum");
+}
+
+#[test]
 fn a_second_dead_letter_handle_is_refused() {
     let h = Harness::new(1);
     let graph = h.graph(&[(None, &[], Act::Cpu)], &[]);
