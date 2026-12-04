@@ -1,4 +1,4 @@
-# Completions, Sequencer & Lakes
+# Completions & Sequencer
 
 ## `Completions` (`src/completions.rs`)
 
@@ -41,19 +41,3 @@ Three residual subtleties to remember when modifying `completions.rs`:
 - **Order queue & readiness word (`Progress`):** `offer(entry)` pushes onto an unbounded `MpscQueue` (never refuses). Each `E` embeds `Progress` (`Pending`, `Ready`, `Abandoned`): finishing writes payload fields and stores `Ready` (`Release`); `drain()` loads `Progress` (`Acquire`). An `Abandoned` entry counts as ready and concludes without invoking the value callback -- callers **must** abandon killed/failed entries, or the sequencer head stalls forever waiting for them (`Sequencer::ordered` returns `Slot` handles over heap-allocated `Ticket`s that auto-abandon on `Drop`).
 - **Single-drainer `wip` loop & panic propagation:** `drain()` runs `if wip.fetch_add(1, SeqCst) != 0 { return; }` and drains the contiguous ready prefix at the head of the `UnsafeCell` single-consumer queue, subtracting `missed` via `wip.fetch_sub(missed, SeqCst)` so completions arriving mid-drain force another pass before the winner exits. If a conclusion closure panics, `catch_unwind` records the first panic payload, **continues draining** remaining ready entries so subsequent slots are not stranded, and `resume_unwind`s on the draining thread once the drain finishes (or logs via `log::error!` if already unwinding).
 - **Lock-free fan-in (no dedicated `Join` type):** Parallel branches share a struct containing plain `UnsafeCell` / `Owned` output slots and `pending: AtomicUsize` initialized to `branch_count` before publishing the branches. Each branch writes its slot and runs `if pending.fetch_sub(1, Ordering::AcqRel) == 1 { ... }` inside `do_finally` (guaranteed to run once even if killed or failed); the `AcqRel` release-sequence chain makes every branch's writes visible to the final branch.
-
----
-
-## `Lake` and `IdleWatch` (`src/lake.rs`)
-
-[`Lake`](../../../../euhedral-graph/src/lake.rs) pools ready frames of one class across `N` single-partition `QueueIngestSink`s routed by `routing_hash` (preserving order per hash while spreading distinct hashes across sinks):
-
-- **Unit admission (`admit` / `fork` / `UnitGuard`):** Frames may be offered **only** while at least one unit is active. `admit()` increments `accepted` via CAS (checking the high `CLOSED` sign bit set by `complete_gracefully()`) *before* calling `attach()`, ensuring `IdleWatch` cannot detach the generation concurrently being admitted. `UnitGuard::fork(&self)` increments the active count for child work even after `complete_gracefully()` closed external admission.
-- **Hot `offer` via `Cell<Generation>`:** `offer(frame)` reads `generation: Cell<Generation>` from the thread's lock-free `View`. If the sink refuses because an idle generation just detached, `offer` calls `attach()` and retries on the newly attached generation.
-- **Busy periods & `IdleWatch` detach:** When `idle_release > Duration::ZERO`, each attached `Generation` includes an `IdleWatch` source owning a single `KeySlot` detach frame. When the last `UnitGuard` drops, `terminated` stores `idle_since_ns` (`SeqCst`) **before** decrementing the active unit count to zero; `IdleWatch::request` reads the active count *before* `idle_since_ns` (preventing stale-timestamp races) and, once `idle_release` elapses, pushes its key frame whose `execute` leaves `HotScope`, acquires `attach_lock: LifecycleMutex<()>` (`LIFECYCLE(G7)`/`G8`), clears `generation` to `None`, moves the set to `retiring`, and calls `complete_gracefully` on the sinks so an idle lake imposes **zero** per-cycle poll overhead on lattice workers. Setting `idle_release = Duration::ZERO` keeps sinks attached for the life of the lake.
-
-### `Lake<S: LakeShard>`: `FrameLake` and `WorkLake`
-
-The lake is a shell over its shards: admission (`Admission`), the `Generation` view, `IdleWatch` and attach/detach live once in `lake.rs`, and a shard implements `LakeShard` (`delegate`, `offer(frame)`, `complete_gracefully`, `abort`, `is_complete`). `FrameLake` (`Lake`'s default parameter, so `Lake::new` is unchanged) shards over `QueueIngestSink`. `Lake::publish` is the one offer loop (read the set, offer to the shard the hash picks, re-attach when the set detached underneath); `offer` and `offer_work` are closures over it.
-
-[`WorkLake<W, F>`](../../../../euhedral-graph/src/lake.rs) shards over `WorkShard<W, F>`: `offer_work` queues a work item and `offer` a ready frame, from any thread. A worker's `request` hands out ready frames first, then makes frames of queued items through the shard's `FrameFactory`; `pull` hands out ready frames only. Items a completed or dropped shard still holds are dropped with it.
