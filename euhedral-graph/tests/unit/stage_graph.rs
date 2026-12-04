@@ -986,22 +986,43 @@ fn a_dropped_host_handle_fails_its_quantum_whenever_it_is_dropped_and_whether_or
 }
 
 #[test]
-fn host_work_fired_after_a_forced_complete_fails_its_quantum_on_the_firing_thread() {
-    let h = Harness::new(1);
-    let token = Token::default();
-    let graph = host_graph(&h, None, Act::Host(token.clone()), false);
-    let _ = graph.start(1, alive(), Vec::new());
-    h.pump();
-    graph.complete();
-    assert!(h.retired(1).is_empty());
-    token.fire();
-    assert!(
-        matches!(h.retired(1)[..], [QuantumOutcome::Failed { .. }]),
-        "the refused frame was dropped and its quantum retired by the fire: {:?}",
-        h.retired(1)
-    );
-    assert_eq!(graph.live(), 0);
-    assert_eq!(h.ran(1), [0], "no successor");
+fn host_work_fired_after_a_forced_complete_strands_its_quantum_whether_or_not_its_marker_is_reached()
+ {
+    for marker in [false, true] {
+        let h = Harness::new(1);
+        let token = Token::default();
+        let graph = host_graph(&h, None, Act::Host(token.clone()), marker);
+        let _ = graph.start(1, alive(), Vec::new());
+        h.pump();
+        if marker {
+            h.finish_lanes();
+        }
+        graph.complete();
+        token.fire();
+        assert!(
+            h.retired(1).is_empty(),
+            "{marker}: the fire retired nothing on its own thread: {:?}",
+            h.retired(1)
+        );
+        assert_eq!(graph.live(), 1, "{marker}: the quantum is stranded");
+        assert_eq!(h.ran(1), [0], "{marker}: no successor");
+    }
+}
+
+#[test]
+fn a_dropped_host_handle_of_a_killed_quantum_leaves_it_killed() {
+    for ordered in [None, Some(ORDERED)] {
+        let h = Harness::new(1);
+        let token = Token::default();
+        let graph = host_graph(&h, ordered, Act::Host(token.clone()), false);
+        let _ = graph.start(1, alive(), Vec::new());
+        h.pump();
+        graph.kill();
+        token.drop_unfired();
+        h.pump();
+        assert_eq!(h.retired(1), [QuantumOutcome::Killed], "{ordered:?}");
+        assert_eq!(graph.live(), 0, "{ordered:?}");
+    }
 }
 
 #[test]

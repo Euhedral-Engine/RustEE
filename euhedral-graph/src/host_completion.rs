@@ -107,7 +107,8 @@ impl fmt::Debug for HostCompletion {
 pub struct HostFire(Option<Arc<HostCell>>);
 
 impl HostFire {
-    /// The host work is done: the stage's quantum goes on.
+    /// The host work is done: the stage's quantum goes on. Thread safe, from any thread, before or after the stage
+    /// returns. After a forced `complete()` of the graph the quantum is stranded and the fire runs nothing of it.
     pub fn fire(mut self) {
         if let Some(cell) = self.0.take() {
             cell.settle(Sealed::Submitted);

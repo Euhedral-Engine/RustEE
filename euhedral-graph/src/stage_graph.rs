@@ -27,12 +27,11 @@
 //!   [`Stage::abandoned_may_enqueue`] runs, since the hook may enqueue there) (`RetireCell`,
 //!   `Completions::after_retired`); over a query-only lane it is one completion per lane. A
 //!   host completion that no edge consumes holds a live count until it is done (Java `deferral`). A host completion is
-//!   not polled: its stage gives the paired [`HostFire`] to its host work, and the fire hands the stage's frame back
-//!   to its partition (an ordered stage keeps its place in the `Completions` chain instead, so its successors release
-//!   in the order the chain gives). A killed quantum
+//!   made with [`HostCompletion::new`]: the stage gives the paired [`HostFire`] to its host work, which fires it when
+//!   done. A killed quantum
 //!   holds for everything it started, so that no `abandoned` hook runs, and nothing it holds is let go, under work that
-//!   may still use it: a completion's entry in `Completions` ends at the next visit after a kill, and its frame, with
-//!   no kill switch, waits for the host completion to fire; when the
+//!   may still use it: a completion's entry in `Completions` ends at the next visit after a kill, and the graph
+//!   then waits for the host completion to fire; when the
 //!   last frame of a killed quantum ends, the quantum waits for the latest marker of each lane it used, whichever
 //!   stage submitted it and whether or not the stage had a completion, before it quiesces (`hold_killed_work`).
 //! - **The conclude rule.** A quantum *touches a lane* when one of its stages submitted a marker, a marker was recorded
@@ -907,11 +906,9 @@ impl<Q> std::error::Error for StartError<Q> {
 ///   bounded queue) and `retire` gives it back, as frames go back to theirs; the stage, arrival,
 ///   boundary and retirement frames are pooled the same way. After warm-up, a quantum allocates
 ///   nothing and takes no lock of its own on its way (a take from a pool retries the queue's try-claim; it
-///   never waits). A stage that returns a host completion allocates it (the cell its
-///   [`HostFire`] and the frame share, and one node to park the frame in), and a completion of an ordered stage that
-///   waits for both a marker and a host completion allocates its wake-up. A retried stage's
+///   never waits). A stage that returns a host completion allocates it. A retried stage's
 ///   wake-up is pooled with its run: a retry allocates nothing. A kill allocates the `Vec` of the markers its quantum
-///   waits for, and a host completion it ended before it fired is waited for by a parked frame.
+///   waits for, and a host completion it ended before it fired is waited for in a frame.
 ///
 /// More precisely:
 /// - **Lanes:** each stage's lane is continued by exactly one successor, its critical successor
@@ -946,14 +943,11 @@ impl<Q> std::error::Error for StartError<Q> {
 ///   successor (a fetch -> parse chain).
 ///
 /// - **Host work.** A stage with host work makes a pair with [`HostCompletion::new`], returns the [`HostCompletion`]
-///   in its [`Submitted`] and gives the [`HostFire`] to the work. Firing, from any thread, before or after the stage
-///   returns, hands the stage's frame back to its partition (or to the marker wait in the heaps, when the stage also
-///   returned a marker not yet reached); nothing polls it. A stage of an ordered chain keeps its place in the
-///   [`Completions`] chain, which reads the handle's state, so its successors release in the order the chain gives. A
-///   `HostFire` dropped without firing fails the quantum with [`StageError::Fatal`] and releases it, as a fire does.
-///   A fire after the graph refused the frame (a forced [`complete`](Self::complete)) runs on the firing thread: if the
-///   frame's marker is not reached it is leaked and counted, so the quantum is held, else the frame is dropped, which
-///   ends the quantum failed there.
+///   in its [`Submitted`] and gives the [`HostFire`] to the work. Until the work fires, no completion edge of the stage
+///   is released and the quantum does not retire; [`HostFire::fire`] is thread safe and may run before or after the
+///   stage returns. A `HostFire` dropped without firing fails the quantum with [`StageError::Fatal`] for the stage and
+///   releases it, as a fire does (a killed quantum stays killed). After a forced [`complete`](Self::complete) a fire
+///   does nothing for the quantum: it is stranded, as everything queued is.
 /// - **Lanes at drop.** The graph and its runs let go of their references to the runtime's lane pool before they drop
 ///   their stages, and the [`Completions`] source, once it has offered a graph's frames, holds nothing for them: not an
 ///   upgrade of the pool and not the operations it was given for a stage (a marker-and-host wait, a retry wake-up). So
@@ -1509,9 +1503,20 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         }
     }
 
-    /// Fails the quantum when `stage`'s host handle was dropped without firing.
+    /// Whether a frame of `kind` with `host` waits for the work in the handle: an unordered stage's completion, or the
+    /// wait a kill left, while the work has not fired. An ordered stage's completion waits in the completions.
+    fn parks_in_host(&self, kind: Kind, host: Option<&Arc<HostCell>>) -> bool {
+        host.is_some_and(|host| !host.done())
+            && match kind {
+                Kind::Completions(stage) => self.core.spec.stages[stage.0].ordered.is_none(),
+                Kind::HostWork(_) => true,
+                _ => false,
+            }
+    }
+
+    /// Fails the quantum when `stage`'s host handle was dropped without firing, unless a kill ended it first.
     fn host_dropped(&self, stage: StageId, host: Option<&Arc<HostCell>>) {
-        if host.is_some_and(|host| host.failed()) {
+        if host.is_some_and(|host| host.failed()) && !self.kill_set() {
             self.fail(
                 stage,
                 StageError::Fatal("the stage's host work was dropped without firing".into()),
@@ -2230,7 +2235,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         header: FrameHeader,
         wait: Option<Waiting>,
         holds: Option<Marker>,
-        host: Option<HostWait>,
+        host: Option<Arc<HostCell>>,
         next: &mut Option<Work<Q, L>>,
     ) {
         let work = Work {
@@ -2785,12 +2790,6 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         next: &mut Option<Work<Q, L>>,
     ) {
         let ordered = self.core.spec.stages[stage.0].ordered;
-        // An ordered frame's entry polls the host work; a kill ends the entry, and the frame's end parks it in the
-        // handle (`hold_host_work`).
-        let host = host.map(|host| match ordered {
-            Some(_) => HostWait::Polled(host),
-            None => HostWait::Parks(host),
-        });
         self.send(
             Kind::Completions(stage),
             self.header(ordered, true),
@@ -2889,7 +2888,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
             self.header(None, false),
             None,
             holds,
-            Some(HostWait::Parks(host)),
+            Some(host),
             next,
         );
     }
@@ -3594,14 +3593,6 @@ enum Wait {
     RetiredHost(Arc<RetireCell>, Arc<HostCell>),
 }
 
-/// How a frame waits for its stage's host work.
-enum HostWait {
-    /// An ordered stage's: the completions' poll watches the handle, so the chain keeps registration order.
-    Polled(Arc<HostCell>),
-    /// An unordered stage's: the frame is parked in the handle, which offers it back when the work fires.
-    Parks(Arc<HostCell>),
-}
-
 /// What a frame made from queued work waits for before its work: in the work pool's heaps, or in the completions.
 #[derive(Clone)]
 enum Waiting {
@@ -3622,13 +3613,13 @@ struct Work<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
     /// A completion's: the marker of its stage's work.
     holds: Option<Marker>,
     /// A completion's host work.
-    host: Option<HostWait>,
+    host: Option<Arc<HostCell>>,
 }
 
 impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Work<Q, L> {
     /// Whether the frame parks (for a wait, or in a handle) before it runs its work.
     fn parks(&self) -> bool {
-        self.wait.is_some() || matches!(self.host, Some(HostWait::Parks(_)))
+        self.wait.is_some() || self.run.parks_in_host(self.kind, self.host.as_ref())
     }
 }
 
@@ -3694,8 +3685,6 @@ struct GraphStep<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
     holds: Option<Marker>,
     /// A completion's host work, until the frame's end.
     host: Option<Arc<HostCell>>,
-    /// Whether the frame parks in `host` before anything else.
-    parks: bool,
 }
 
 impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Drop for GraphStep<Q, L> {
@@ -3731,7 +3720,6 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GraphStep<Q, L
             waits: Vec::new(),
             holds: None,
             host: None,
-            parks: false,
         }
     }
 
@@ -3751,18 +3739,15 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GraphStep<Q, L
         self.run = Some(work.run);
         self.holds = work.holds;
         *self.held.get_mut() = false;
-        (self.host, self.parks) = match work.host {
-            Some(HostWait::Polled(host)) => (Some(host), false),
-            Some(HostWait::Parks(host)) => (Some(host), true),
-            None => (None, false),
-        };
+        self.host = work.host;
         work.header
     }
 
     /// Hands a frame that waits for no host work to the completions' poll or, for a marker or a time, back through the
     /// pool's router. A frame the pool or the completions refuse is leaked while what it waits for may still be in use;
-    /// otherwise it is dropped, which ends its quantum as a failed one (`lost`) on the thread that handed it over.
-    fn route(mut frame: TypedFrame<GraphFrame<Q, L>>) {
+    /// otherwise it is dropped, which ends its quantum as a failed one (`lost`) on the thread that handed it over. A
+    /// frame handed over by a fire (`fired`) is always leaked: the firing thread does nothing but the offer.
+    fn route(mut frame: TypedFrame<GraphFrame<Q, L>>, fired: bool) {
         let step = frame.stepper_mut();
         let Some(run) = step.run.clone() else {
             return;
@@ -3773,10 +3758,12 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GraphStep<Q, L
             let Err(frame) = run.core.pool.offer_by_hash(frame) else {
                 return;
             };
-            if frame.stepper().marker.is_some_and(|marker| {
-                !catch_unwind(AssertUnwindSafe(|| run.core.runtime.lanes.reached(marker)))
-                    .unwrap_or(false)
-            }) {
+            if fired
+                || frame.stepper().marker.is_some_and(|marker| {
+                    !catch_unwind(AssertUnwindSafe(|| run.core.runtime.lanes.reached(marker)))
+                        .unwrap_or(false)
+                })
+            {
                 run.count_leak();
                 mem::forget(frame);
             }
@@ -3785,7 +3772,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GraphStep<Q, L
         let Err(frame) = run.register(&wait, frame.into_box()) else {
             return;
         };
-        if run.unreached(&wait) {
+        if fired || run.unreached(&wait) {
             run.count_leak();
             mem::forget(frame);
         } else {
@@ -3857,7 +3844,12 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Stepper for Gr
     /// Parks a frame made from queued work that waits; else ends the work and carries on with what follows: parks
     /// for its wait, or advances in place when the header keeps its id and kill switch.
     fn next_step(&mut self, header: &FrameHeader) -> NextStep<Self> {
-        if self.wait.is_some() || self.parks {
+        let parks = self.wait.is_some()
+            || self
+                .run
+                .as_ref()
+                .is_some_and(|run| run.parks_in_host(self.kind, self.host.as_ref()));
+        if parks {
             return NextStep::Park(None);
         }
         let Some(run) = self.run.take() else {
@@ -3900,20 +3892,19 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Stepper for Gr
             *frame.header_mut() = header;
         }
         let step = frame.stepper_mut();
-        if step.run.is_none() {
+        let Some(run) = step.run.as_ref() else {
             return;
+        };
+        if !run.parks_in_host(step.kind, step.host.as_ref()) {
+            return Self::route(frame, false);
         }
-        if !step.parks {
-            return Self::route(frame);
-        }
-        step.parks = false;
         let Some(host) = step.host.take() else {
-            return Self::route(frame);
+            return Self::route(frame, false);
         };
         host.park(Box::new(move |host| {
             let mut frame = frame;
             frame.stepper_mut().host = Some(host);
-            Self::route(frame);
+            Self::route(frame, true);
         }));
     }
 
@@ -3959,7 +3950,6 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Stepper for Gr
         self.result = None;
         self.holds = None;
         self.host = None;
-        self.parks = false;
         self.held.store(false, Ordering::Relaxed);
     }
 }
