@@ -294,6 +294,22 @@
   ]
  },
  {
+  "name": "graph: work pool, single-threaded (1)",
+  "crate": "euhedral-graph",
+  "seeds": 1,
+  "commands": [
+   "cargo miri test -p euhedral-graph --test work_pool -- --exact a_frame_offered_to_a_partition_comes_out_of_that_partitions_source_only ready_frames_come_out_in_offer_order a_frame_on_a_stream_is_held_until_the_frame_says_its_wait_is_over a_stream_heap_releases_by_marker_and_stops_at_the_first_frame_not_ready a_deadline_frame_comes_out_when_the_clock_reaches_it a_visit_releases_the_waiting_frames_before_the_queue_front the_readiness_check_runs_once_per_request_between_the_waiting_frames_and_the_queue a_pull_never_runs_the_readiness_check without_a_readiness_check_the_visit_is_the_same_minus_that_step"
+  ]
+ },
+ {
+  "name": "graph: work pool, single-threaded (2)",
+  "crate": "euhedral-graph",
+  "seeds": 1,
+  "commands": [
+   "cargo miri test -p euhedral-graph --test work_pool -- --exact a_pull_stops_before_the_frame_the_stop_names_and_leaves_it a_pull_does_not_go_past_a_waiting_frame_the_stop_names an_unattached_pool_attaches_nothing_and_its_sources_yield_the_same_frames_by_request_then_pull a_killed_frame_at_a_heap_top_goes_out_for_do_finally a_killed_frame_under_a_top_that_is_not_due_leaves_when_it_reaches_the_top an_offer_after_close_hands_the_frame_back_untouched an_offer_to_a_partition_out_of_range_hands_the_frame_back_untouched an_offer_naming_a_stream_the_pool_does_not_have_hands_the_frame_back_untouched a_pool_with_no_partitions_or_no_frame_capacity_is_refused_at_construction close_completes_every_source_once_and_is_idempotent"
+  ]
+ },
+ {
   "name": "gpu: single-threaded (1)",
   "crate": "euhedral-gpu",
   "seeds": 1,

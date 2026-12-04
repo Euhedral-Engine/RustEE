@@ -1,0 +1,246 @@
+//! The pool: every partition's queue and waiting heaps, the sources that serve them, and the shared frame pool.
+
+use std::error::Error;
+use std::fmt;
+use std::sync::Arc;
+
+use euhedral_core::control_plane::{ControlPlaneLattice, LatticeError};
+use euhedral_core::frames::TypedFrame;
+use euhedral_core::generics::{LatticeSource, SourceCell};
+use euhedral_core::impls::{DEFAULT_CAPACITY, FrameFactory, FrameManager, Recycler};
+use euhedral_data_structures::pool::PoolCapacityError;
+use euhedral_data_structures::queues::{MpscQueue, Multi, Producer};
+
+use super::source::{Readiness, WorkSource};
+use super::waiting::{Deferrable, Wait};
+use crate::clock::Clock;
+
+/// Frames per queue chunk.
+const CHUNK: usize = if cfg!(miri) { 64 } else { 1024 };
+
+type MakeFactory<D, F> = dyn Fn(Recycler<F>) -> FrameFactory<D, F> + Send + Sync;
+
+/// Why a [`WorkPool`] was not built.
+#[derive(Debug)]
+pub enum WorkPoolError {
+    /// The pool needs at least one partition.
+    NoPartitions,
+    /// The frame pool cannot hold this many frames.
+    FrameCapacity(PoolCapacityError),
+    /// The lattice would not take the sources.
+    Lattice(LatticeError),
+}
+
+impl fmt::Display for WorkPoolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoPartitions => f.write_str("a work pool needs at least one partition, got 0"),
+            Self::FrameCapacity(error) => {
+                write!(f, "the frame pool capacity is refused: {error:?}")
+            }
+            Self::Lattice(error) => write!(f, "the lattice refused the work sources: {error:?}"),
+        }
+    }
+}
+
+impl Error for WorkPoolError {}
+
+/// What a [`WorkPool`] is built from. `make_factory` is given the frame pool's [`Recycler`] and makes the factory
+/// that turns the data of [`WorkPool::take_frame`] into a frame; the frame returns itself through the recycler.
+pub struct WorkPoolSpec<D, F> {
+    partitions: usize,
+    streams: usize,
+    clock: Clock,
+    frame_capacity: usize,
+    readiness: Option<Arc<Readiness<F>>>,
+    make_factory: Arc<MakeFactory<D, F>>,
+}
+
+impl<D, F> WorkPoolSpec<D, F> {
+    /// `partitions` partitions, `streams` device streams for `Wait::Stream`, reading time from `clock`.
+    pub fn new(
+        partitions: usize,
+        streams: usize,
+        clock: Clock,
+        make_factory: impl Fn(Recycler<F>) -> FrameFactory<D, F> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            partitions,
+            streams,
+            clock,
+            frame_capacity: DEFAULT_CAPACITY,
+            readiness: None,
+            make_factory: Arc::new(make_factory),
+        }
+    }
+
+    /// The most frames the shared frame pool keeps for reuse (default 8192).
+    pub fn with_frame_capacity(mut self, frames: usize) -> Self {
+        self.frame_capacity = frames;
+        self
+    }
+
+    /// A check each partition calls once per request; see [`Readiness`].
+    pub fn with_readiness(
+        mut self,
+        readiness: impl Fn(usize, &mut dyn FnMut(TypedFrame<F>)) + Send + Sync + 'static,
+    ) -> Self {
+        self.readiness = Some(Arc::new(readiness));
+        self
+    }
+}
+
+impl<D, F> fmt::Debug for WorkPoolSpec<D, F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkPoolSpec")
+            .field("partitions", &self.partitions)
+            .field("streams", &self.streams)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The shared frame pool: one manager, taken by whoever claims it first.
+struct FramePool<D, F> {
+    manager: SourceCell<FrameManager<D, F>>,
+    recycler: Recycler<F>,
+    make_factory: Arc<MakeFactory<D, F>>,
+}
+
+impl<D: 'static, F: Deferrable> FramePool<D, F> {
+    fn new(
+        capacity: usize,
+        make_factory: Arc<MakeFactory<D, F>>,
+    ) -> Result<Self, PoolCapacityError> {
+        let mut manager = FrameManager::with_capacity(capacity)?;
+        let recycler = manager.recycler();
+        manager
+            .set_factory(make_factory(recycler.clone()))
+            .expect("a new manager has no factory");
+        Ok(Self {
+            manager: SourceCell::new(manager),
+            recycler,
+            make_factory,
+        })
+    }
+
+    /// A returned frame refilled with `data`; a take that loses the claim makes a new frame instead.
+    fn take(&self, data: D) -> TypedFrame<F> {
+        match self.manager.try_enter() {
+            Some(mut manager) => manager.get_or_create(data),
+            None => (self.make_factory)(self.recycler.clone()).create(data),
+        }
+    }
+}
+
+/// N partitions of work for a lattice, and one shared pool of reusable frames.
+///
+/// [`offer`](Self::offer) gives a frame to the partition the caller names, from any thread. A frame that is ready
+/// runs on a lattice worker; one that waits is held until its wait is over; a killed frame is sent to a worker so its
+/// cleanup runs. [`close`](Self::close) refuses all further work. Frames still held when the pool is closed or dropped
+/// are dropped, and nothing of them runs. Thread safe.
+pub struct WorkPool<D, F> {
+    producers: Box<[Producer<TypedFrame<F>, Multi>]>,
+    sources: Box<[Arc<WorkSource<F>>]>,
+    streams: usize,
+    frames: FramePool<D, F>,
+}
+
+impl<D: 'static, F: Deferrable> WorkPool<D, F> {
+    /// A pool whose sources are all added to `lattice` now.
+    pub fn attached(
+        lattice: &ControlPlaneLattice,
+        spec: WorkPoolSpec<D, F>,
+    ) -> Result<Self, WorkPoolError> {
+        let pool = Self::unattached(spec)?;
+        for source in &pool.sources {
+            lattice
+                .add_upstream(source.clone())
+                .map_err(WorkPoolError::Lattice)?;
+        }
+        Ok(pool)
+    }
+
+    /// A pool attached to nothing: the caller takes [`sources`](Self::sources) and drives them.
+    pub fn unattached(spec: WorkPoolSpec<D, F>) -> Result<Self, WorkPoolError> {
+        if spec.partitions == 0 {
+            return Err(WorkPoolError::NoPartitions);
+        }
+        let frames = FramePool::new(spec.frame_capacity, spec.make_factory)
+            .map_err(WorkPoolError::FrameCapacity)?;
+        let (producers, sources) = (0..spec.partitions)
+            .map(|partition| {
+                let queue = MpscQueue::new(CHUNK);
+                let source = WorkSource::new(
+                    partition,
+                    queue.consumer(),
+                    spec.streams,
+                    spec.clock.clone(),
+                    spec.readiness.clone(),
+                );
+                (queue.producer(), Arc::new(source))
+            })
+            .unzip::<_, _, Vec<_>, Vec<_>>();
+        Ok(Self {
+            producers: producers.into(),
+            sources: sources.into(),
+            streams: spec.streams,
+            frames,
+        })
+    }
+
+    /// The source of each partition, in partition order.
+    pub fn sources(&self) -> &[Arc<WorkSource<F>>] {
+        &self.sources
+    }
+
+    /// A pooled frame holding `data`: a returned one, or a new one when none is at hand.
+    pub fn take_frame(&self, data: D) -> TypedFrame<F> {
+        self.frames.take(data)
+    }
+
+    /// Queues `frame` on `partition`. Hands it back untouched, running nothing on it, when the pool is closed, the
+    /// partition does not exist, or the frame waits on a stream the pool does not have.
+    pub fn offer(&self, partition: usize, frame: TypedFrame<F>) -> Result<(), TypedFrame<F>> {
+        let Some(source) = self.sources.get(partition) else {
+            return Err(frame);
+        };
+        if source.is_complete() {
+            return Err(frame);
+        }
+        if let Some(Wait::Stream { stream, .. }) = frame.wait()
+            && stream >= self.streams
+        {
+            return Err(frame);
+        }
+        self.producers[partition].offer(frame)
+    }
+
+    /// Refuses all further work and completes every source. Idempotent.
+    pub fn close(&self) {
+        for source in &self.sources {
+            source.close();
+        }
+    }
+
+    /// Whether [`close`](Self::close) was called (or the lattice completed the sources).
+    pub fn is_closed(&self) -> bool {
+        self.sources.iter().all(|source| source.is_complete())
+    }
+}
+
+impl<D, F> fmt::Debug for WorkPool<D, F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkPool")
+            .field("partitions", &self.sources.len())
+            .field("streams", &self.streams)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<D, F> Drop for WorkPool<D, F> {
+    fn drop(&mut self) {
+        for source in &self.sources {
+            source.close();
+        }
+    }
+}

@@ -44,6 +44,7 @@
         reason = "test fixtures lock their records and run peer threads"
     )
 )]
+pub mod clock;
 pub mod completions;
 pub mod lake;
 pub mod lane_source;
@@ -54,7 +55,9 @@ pub(crate) mod sync;
 pub(crate) mod take_all;
 #[cfg(feature = "testing")]
 pub mod testing;
+pub mod work_pool;
 
+pub use clock::Clock;
 pub use completions::{CompletionRefused, Completions, Pending, Ready, TimerHandle};
 pub use lake::{FrameLake, Lake, LakeClosed, LakeShard, UnitGuard, WorkLake, WorkShard};
 pub use lane_source::{
@@ -70,6 +73,10 @@ pub use stage_graph::{
     DEFAULT_RETRY_BACKSTOP, EdgeKind, ExternalEdge, Gate, GateRef, GraphError, GraphRuntime,
     QuantumOutcome, QuantumRef, RetryCounts, Stage, StageCx, StageError, StageGraph,
     StageGraphSpec, StageId, StageSpec, StartError, Submitted,
+};
+
+pub use work_pool::{
+    Deferrable, Readiness, Wait, WorkPool, WorkPoolError, WorkPoolSpec, WorkSource,
 };
 
 /// Compiles and runs the examples in the crate README as doctests.

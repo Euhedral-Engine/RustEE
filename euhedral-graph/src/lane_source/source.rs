@@ -27,7 +27,8 @@ use super::intake::Envelope;
 use super::{
     LaneCx, LaneInputs, LaneIntakes, LaneMetrics, LaneState, LaneSubmit, LaneWork, Outcome,
 };
-use crate::completions::{Clock, KeyFrame, Keyed};
+use crate::clock::Clock;
+use crate::completions::{KeyFrame, Keyed};
 use crate::lanes::{LaneId, Marker, QueueId};
 #[cfg(feature = "testing")]
 use crate::testing::StepClock;

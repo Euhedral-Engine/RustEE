@@ -1,0 +1,55 @@
+# work_pool
+
+A pool of work for a lattice, split into N partitions. Any thread may take a frame and offer it to a partition; it
+runs on a lattice worker once it is ready. Thread safe.
+
+| Type | What it is |
+|---|---|
+| `WorkPool<D, F>` | The partitions and their frames. `attached` joins every partition to a lattice; `unattached` leaves the sources to the caller. `offer`, `take_frame`, `close`. |
+| `WorkPoolSpec<D, F>` | Partition count, stream count, `Clock`, frame factory, optional frame capacity and readiness check. |
+| `WorkSource<F>` | The `LatticeSource` of one partition. |
+| `Deferrable` | What a frame implements to wait: `wait()` says on what, `is_ready(now)` says when the wait is over. |
+| `Wait` | `Stream { stream, marker }` (a device stream's marker) or `Until(Instant)` (a deadline). |
+
+A frame that is ready runs on a worker, in the order offered. A frame that waits is held until `is_ready` is true;
+no order is kept between waiting frames. A killed frame is sent to a worker so its `do_finally` runs; one that waits
+behind an earlier deadline goes out when that deadline is reached, so give it a short deadline. A readiness check, if
+given, is called once per request and hands back the frames whose work is ready; it paces itself.
+
+`offer` hands the frame back untouched (nothing of it runs) when the pool is closed, the partition does not exist,
+or the frame waits on a stream the pool does not have. `close` refuses all further work. Frames still held when the
+pool is closed or dropped are dropped, and nothing of them runs.
+
+```rust,no_run
+use std::sync::Arc;
+use std::time::Instant;
+use euhedral_core::control_plane::ControlPlaneLattice;
+use euhedral_core::frames::{Frame, FrameHeader, TypedFrame};
+use euhedral_core::impls::FrameFactory;
+use euhedral_graph::{Clock, Deferrable, Wait, WorkPool, WorkPoolSpec};
+
+#[derive(Debug)]
+struct Job;
+impl Frame for Job {}
+impl Deferrable for Job {
+    fn wait(&self) -> Option<Wait> {
+        None
+    }
+    fn is_ready(&self, _now: Instant) -> bool {
+        true
+    }
+}
+
+fn run(lattice: &ControlPlaneLattice) {
+    let spec = WorkPoolSpec::<(), Job>::new(4, 0, Clock::wall(), |_recycler| {
+        FrameFactory::new(
+            |id, ()| TypedFrame::new(FrameHeader::new(id), Job),
+            |(), _frame| {},
+        )
+    });
+    let pool = WorkPool::attached(lattice, spec).unwrap();
+    let frame = pool.take_frame(());
+    pool.offer(1, frame).unwrap();
+    pool.close();
+}
+```

@@ -46,6 +46,10 @@ cpus = 4
 [package.metadata.bazel.test.lane_source_liveness]
 cpus = 4
 
+# The work pool tests start workers on two CPUs (EUHEDRAL_TEST_CPUS, default 0,1).
+[package.metadata.bazel.test.work_pool]
+cpus = 2
+
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
