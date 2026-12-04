@@ -2,9 +2,11 @@
 
 use super::tests::{Act, GateAct, Harness, alive, hooks, lock, run_frame};
 use super::{
-    GraphError, QuantumOutcome, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageId,
-    StageSpec, Submitted,
+    ExternalEdge, GraphError, QuantumOutcome, Stage, StageCx, StageError, StageGraph,
+    StageGraphSpec, StageId, StageSpec, Submitted,
 };
+use crate::clock::Clock;
+use crate::testing::StepClock;
 use euhedral_core::frames::FrameBox;
 use euhedral_core::generics::LatticeSource;
 use std::num::NonZeroUsize;
@@ -89,35 +91,6 @@ fn a_completion_wait_parks_the_frame_and_the_wake_advances_it() {
         "the completion, its successor and the boundary each took one dispatch"
     );
     assert_eq!(h.retired(1), [QuantumOutcome::Completed]);
-    assert_eq!(graph.live(), 0);
-}
-
-#[test]
-fn a_park_the_completions_refuse_fails_the_quantum_and_drops_its_count() {
-    let h = Harness::new(1);
-    let leaks = h.runtime.completions.leaked_unreached();
-    let graph = h.graph(
-        &[(None, &[0], Act::Submit), (None, &[], Act::Cpu)],
-        &[(0, 1, Completion)],
-    );
-    h.runtime.completions.complete();
-    h.hands[0].reach(u64::MAX);
-    let _ = graph.start(1, alive(), Vec::new());
-    assert_eq!(
-        h.pump(),
-        2,
-        "the stage's frame, whose refused park ends it, then the quantum's end"
-    );
-    assert_eq!(h.ran(1), [0], "the successor never runs");
-    assert!(matches!(
-        h.retired(1)[..],
-        [QuantumOutcome::DeviceFailed { .. }]
-    ));
-    assert_eq!(
-        leaks.load(Ordering::Acquire),
-        0,
-        "a reached marker is no leak"
-    );
     assert_eq!(graph.live(), 0);
 }
 
@@ -447,7 +420,7 @@ fn a_graceful_complete_waits_for_the_last_of_several_running_quanta() {
 #[test]
 fn a_kill_mid_flight_stops_every_stage_ends_the_quantum_killed_and_completes_the_graph() {
     let h = Harness::new(1);
-    // Stage 0 submits on lane 0; its completion edge parks a frame, and its two ordered successors are queued.
+    // Stage 0 submits on lane 0; its completion edge waits in the heap, and its two ordered successors are queued.
     let graph = h.graph(
         &[
             (None, &[0], Act::Submit),
@@ -461,19 +434,10 @@ fn a_kill_mid_flight_stops_every_stage_ends_the_quantum_killed_and_completes_the
     let source = graph.source().unwrap();
     let _ = graph.start(1, alive(), Vec::new());
     assert!(run_next(&h), "stage 0");
-    assert_eq!(waiting_frames(&h), 3, "the completion and both successors");
-    let completion = {
-        let mut queue = lock(&h.delivered.0);
-        let at = queue.iter().position(|f| !f.header().is_ordered());
-        queue
-            .remove(at.expect("the completion's frame is unordered"))
-            .unwrap()
-    };
-    run_frame(completion);
     assert_eq!(
-        lock(&h.delivered.0).len(),
+        waiting_frames(&h),
         2,
-        "the completion's frame parked"
+        "both successors; the completion waits in the heap"
     );
     graph.kill();
     assert_eq!(graph.live(), 1);
@@ -666,4 +630,128 @@ fn a_retry_answered_after_the_kill_is_not_queued_again() {
     }
     assert_eq!(*lock(&retired), [(1, QuantumOutcome::Killed)]);
     assert_eq!(h.runtime.retries.retries(), 0);
+}
+
+#[test]
+fn a_completion_edge_successor_waits_in_the_heap_until_its_marker_is_reached() {
+    let h = Harness::new(1);
+    let graph = h.graph(
+        &[(None, &[0], Act::Submit), (None, &[], Act::Cpu)],
+        &[(0, 1, Completion)],
+    );
+    let _ = graph.start(1, alive(), Vec::new());
+    h.pump();
+    assert_eq!(h.ran(1), [0]);
+    assert_eq!(h.runtime.completions.pending(), 0, "no poller holds it");
+    assert_eq!(h.pump(), 0, "nothing is ready before the marker");
+    assert_eq!(h.ran(1), [0]);
+    h.finish_lanes();
+    h.pump();
+    assert_eq!(h.ran(1), [0, 1]);
+    assert_eq!(h.retired(1), [QuantumOutcome::Completed]);
+    assert_eq!(graph.live(), 0);
+}
+
+#[test]
+fn an_external_completion_edge_arrives_in_the_heap_once_every_marker_is_reached() {
+    let h = Harness::new(2);
+    let graph = h.graph(
+        &[(None, &[1], Act::Submit), (None, &[0], Act::Submit)],
+        &[(0, 1, Submission)],
+    );
+    let a = graph.start(1, alive(), Vec::new()).unwrap();
+    let edge = ExternalEdge {
+        from: a,
+        from_stage: StageId(1),
+        to_stage: StageId(0),
+        kind: Completion,
+    };
+    let _ = graph.start(2, alive(), vec![edge]).unwrap();
+    h.pump();
+    assert!(
+        h.ran(2).is_empty(),
+        "the earlier stage's work is not complete"
+    );
+    assert_eq!(h.runtime.completions.pending(), 0, "no poller holds it");
+    h.hands[0].finish();
+    h.pump();
+    assert_eq!(h.ran(2), [0, 1]);
+    h.finish_lanes();
+    h.pump();
+    assert_eq!(graph.live(), 0);
+}
+
+#[test]
+fn a_boundary_over_query_only_lanes_retires_the_quantum_after_every_lane_marker() {
+    let h = Harness::new(2);
+    let graph = h.graph(&[(None, &[0], Act::Submit), (None, &[1], Act::Submit)], &[]);
+    let _ = graph.start(1, alive(), Vec::new());
+    h.pump();
+    assert_eq!(h.runtime.completions.pending(), 0, "no poller holds them");
+    assert!(h.retired(1).is_empty());
+    h.hands[0].finish();
+    h.pump();
+    assert!(h.retired(1).is_empty(), "lane 1's marker is not reached");
+    h.hands[1].finish();
+    h.pump();
+    assert_eq!(h.retired(1), [QuantumOutcome::Completed]);
+    assert_eq!(graph.live(), 0);
+}
+
+#[test]
+fn a_retried_stage_runs_again_on_lane_progress_or_when_the_clock_passes_its_backstop() {
+    let mut h = Harness::with_backstop(1, Duration::from_millis(100));
+    let clock = StepClock::new();
+    h.runtime.clock = Clock::stepped(clock.clone());
+    let graph = h.graph(&[(None, &[], Act::Retry(Arc::new(AtomicU32::new(2))))], &[]);
+    let counts = h.runtime.retries.clone();
+    let _ = graph.start(1, alive(), Vec::new());
+    h.pump();
+    assert_eq!(h.ran(1), [0]);
+    assert_eq!(h.runtime.completions.pending(), 0, "no poller holds it");
+
+    // No progress and the backstop not due: it stays.
+    clock.advance_by(Duration::from_millis(99));
+    h.pump();
+    assert_eq!(h.ran(1), [0]);
+
+    // The lane moves with no time passing: it runs again, counted as progress.
+    h.hands[0].submit();
+    h.finish_lanes();
+    h.pump();
+    assert_eq!(h.ran(1), [0, 0]);
+    assert_eq!((counts.progress(), counts.backstops()), (1, 0));
+
+    // Then the clock passes the new backstop with the lane still: counted as the backstop.
+    clock.advance_by(Duration::from_millis(100));
+    h.pump();
+    assert_eq!(h.ran(1), [0, 0, 0]);
+    assert_eq!(
+        (counts.retries(), counts.progress(), counts.backstops()),
+        (2, 1, 1)
+    );
+    assert_eq!(h.retired(1), [QuantumOutcome::Completed]);
+}
+
+#[test]
+fn a_killed_completion_leaves_the_heap_before_its_marker_and_the_quantum_waits_for_it() {
+    let h = Harness::new(1);
+    let graph = h.graph(
+        &[(None, &[0], Act::Submit), (None, &[], Act::Cpu)],
+        &[(0, 1, Completion)],
+    );
+    let kill = alive();
+    let _ = graph.start(1, kill.clone(), Vec::new());
+    h.pump();
+    assert_eq!(h.runtime.completions.pending(), 0, "no poller holds it");
+    kill.store(true, Ordering::Release);
+    h.pump();
+    assert_eq!(h.ran(1), [0], "the successor never runs");
+    assert!(h.abandoned(1).is_empty(), "the marker is not reached");
+    assert!(h.retired(1).is_empty());
+    h.finish_lanes();
+    h.pump();
+    assert_eq!(h.abandoned(1), [1]);
+    assert_eq!(h.retired(1), [QuantumOutcome::Killed]);
+    assert_eq!(graph.live(), 0);
 }

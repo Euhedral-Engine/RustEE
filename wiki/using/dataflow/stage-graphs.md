@@ -40,5 +40,5 @@ Inside `Stage::run(&self, quantum: &Q, cx: &StageCx<'_, L>) -> Result<Submitted,
 
 ## Shutdown
 
-- **Drain before completing `Completions`.** Stop starting quanta and wait for `graph.live() == 0` before `Completions::complete()`. Completing earlier makes `Completions` refuse the graph's registrations, and `live()` stays above `0`.
+- **Drain before completing `Completions`.** Stop starting quanta and wait for `graph.live() == 0` before `Completions::complete()`. Completing earlier makes `Completions` refuse the graph's retirement and host waits, and `live()` stays above `0`.
 - **Drop order.** Stage owners can rely on stage fields dropping after the graph has released its `LanePool`, provided `Completions` was completed first.
