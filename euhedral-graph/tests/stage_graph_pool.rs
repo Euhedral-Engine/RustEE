@@ -180,21 +180,34 @@ fn a_graph_with_small_reuse_counts_and_a_small_chunk_runs_every_quantum() {
 }
 
 #[test]
+fn a_graph_with_reuse_off_builds_and_runs_every_quantum() {
+    let lattice = start_lattice();
+    let mut spec = one_stage_spec();
+    spec.set_pooled_runs(0).set_pooled_frames(0);
+    let (retired, retirements) = mpsc::channel();
+    let graph = build_graph(&lattice, spec, move |quantum, outcome| {
+        let _ = retired.send((quantum, outcome));
+    })
+    .expect("a graph with reuse off");
+    for quantum in 0..8 {
+        let _ = graph.start(quantum, Vec::new());
+        let (done, outcome) = retirements
+            .recv_timeout(DEADLINE)
+            .expect("a worker retired the quantum");
+        assert_eq!((done, outcome), (quantum, QuantumOutcome::Completed));
+    }
+    graph.complete();
+    lattice.close();
+}
+
+#[test]
 fn a_graph_refuses_a_reuse_count_its_pool_cannot_hold_before_it_attaches_a_source() {
     let lattice = start_lattice();
     let handles = lattice.registry().upstream_handle_count();
-    let mut no_runs = one_stage_spec();
-    no_runs.set_pooled_runs(0);
-    let runs_zero = build_graph(&lattice, no_runs, |_, _| {});
-    assert!(matches!(runs_zero, Err(GraphError::RunCapacity(_))));
     let mut too_many_runs = one_stage_spec();
     too_many_runs.set_pooled_runs(usize::MAX);
     let runs_max = build_graph(&lattice, too_many_runs, |_, _| {});
     assert!(matches!(runs_max, Err(GraphError::RunCapacity(_))));
-    let mut no_frames = one_stage_spec();
-    no_frames.set_pooled_frames(0);
-    let frames_zero = build_graph(&lattice, no_frames, |_, _| {});
-    assert!(matches!(frames_zero, Err(GraphError::Pool(_))));
     let mut too_many_frames = one_stage_spec();
     too_many_frames.set_pooled_frames(usize::MAX);
     let frames_max = build_graph(&lattice, too_many_frames, |_, _| {});
