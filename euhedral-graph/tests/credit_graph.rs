@@ -3,10 +3,11 @@
 //!
 //! - **One lattice in greedy mode** (4 workers, park 100 µs). Nothing in a frame waits: every stage
 //!   submits to a fake device lane and returns.
-//! - **Per item, a `StageGraph`:** fetch (ordered, disk) -completion-> parse (ordered, parse queue)
-//!   -submission-> compute (unordered, either compute queue). The compute's submission completes
-//!   the item's `Sequencer` slot, whose in-order release offers the pack (ordered), whose
-//!   completion sends (ordered), whose completion puts the packet on the wire.
+//! - **Per item, a `StageGraph`:** fetch (disk) -completion-> parse (parse queue)
+//!   -submission-> compute (either compute queue). The compute's submission completes
+//!   the item's `Sequencer` slot, whose in-order release offers the pack (frames of one routing hash run in order),
+//!   whose completion sends, whose completion puts the packet on the wire. The pack's and the send's completions are
+//!   frames that wait in a `WorkPool` for their marker.
 //! - **The pool lease** of an item is a count of two ends shared by the item and what it hands on:
 //!   its retirement (boundary reached) and its sent-or-dropped end. The end that brings the count to
 //!   zero frees the pool slot, which may admit the next item.
@@ -24,15 +25,14 @@
 //!   seq 480 (a `Seek`: a new generation; the old generation's items lose their pack and dispatch frames to
 //!   their own kill switch, and their quanta still run through the graph, which a seek does not kill), pauses 0.4 s and takes items to the end of
 //!   the 6 s stream, all in the scenario's time.
-//! - **Order at every hop** (fetch, parse, sequencer release, pack, send, sent) is checked within
-//!   each generation.
+//! - **Order at every hop** (sequencer release, pack, send, sent) is checked within
+//!   each generation. The graph's stages promise no order across items: the sequencer restores it.
 //! - **The no-wait check:** a timing executor measures every frame callback (execute + finalizer) on the
 //!   wall clock and counts the ones over 200 µs that the OS did not preempt (no involuntary context switch
 //!   during it).
 //!
-//! Pass: the numbers of each scenario exactly (`Pinned`: shown, late, made, sent, dropped, the start and seek
-//! latencies in scenario time), 0 late (except `a_pack_slower_than_the_consumer_makes_items_late`, a 16 ms pack,
-//! which pins 63 late), 0 out of order, 0 beyond credit, 0 left (items, slots, completions, quanta), made =
+//! Pass: the numbers of each scenario that do not depend on how frames interleave (`Pinned`: shown and dropped within a slack, late), 0 late (except `a_pack_slower_than_the_consumer_makes_items_late`, a 16 ms pack,
+//! which pins 63 late), 0 out of order, 0 beyond credit, 0 left (items, slots, quanta), made =
 //! sent + dropped, in flight <= pool, the stream finishing within its time. A pack slower than the consumer
 //! must make items late. With `EUHEDRAL_TEST_TIMING` set (a quiet machine), also no callback over 200 µs and
 //! shutdown under 100 ms; otherwise those two are printed, not asserted (run with `-- --nocapture` to see the
@@ -40,7 +40,7 @@
 //!
 //! The seek runs with nothing owed (the harness sends it at quiet), so no frame is between its kill check and its
 //! run when the item's switch is set, and the graph is never killed here: the race of a kill against a completion
-//! in flight is not exercised. The `Completions` and `StageGraph` unit tests cover it (`stage_graph.rs`:
+//! in flight is not exercised. The `StageGraph` unit tests cover it (`stage_graph.rs`:
 //! `a_kill_while_a_retry_waits_abandons_the_stage_and_retires_killed`,
 //! `a_kill_stops_the_unrun_stages_but_retires_the_submitted_work`,
 //! `a_quantum_killed_before_it_ran_abandons_every_stage_and_retires_killed`).
@@ -71,14 +71,13 @@ use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::flow_control::RoutingPolicy;
 use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::generics::AbstractExecutor;
-use euhedral_core::generics::LatticeSource;
 use euhedral_core::impls::{BaseCloneableObject, DefaultExecutor, FrameFactory};
 use euhedral_core::ingest::{IngestSink, QueueIngestSink};
 use euhedral_graph::testing::{FakeDevice, StepClock};
 use euhedral_graph::{
-    Clock, Completions, DEFAULT_RETRY_BACKSTOP, Deferrable, DeviceQueue, EdgeKind, GraphRuntime,
-    LaneId, LanePool, Marker, QuantumOutcome, Sequencer, Slot, Stage, StageCx, StageError,
-    StageGraph, StageGraphSpec, StageSpec, Submitted, Ticket, Wait, WorkPool, WorkPoolSpec,
+    Clock, DEFAULT_RETRY_BACKSTOP, Deferrable, DeviceQueue, EdgeKind, GraphRuntime, LaneId,
+    LanePool, Marker, QuantumOutcome, Sequencer, Slot, Stage, StageCx, StageError, StageGraph,
+    StageGraphSpec, StageSpec, Submitted, Ticket, Wait, WorkPool, WorkPoolSpec,
 };
 use euhedral_hardware_utils::affinity;
 use euhedral_hardware_utils::topology::Topology;
@@ -100,8 +99,6 @@ const PARSE: Duration = Duration::from_micros(1500);
 const COMPUTE: Duration = Duration::from_micros(6000);
 const SEND: Duration = Duration::from_micros(300);
 
-const SOURCE: u64 = 0x50e1;
-const PARSER: u64 = 0xdec0;
 const PACKER: u64 = 0xec0d;
 const SOCKET: u64 = 0x50c4;
 const CONTROL: u64 = 0xc7a1;
@@ -113,6 +110,7 @@ const COMPUTE_A: u16 = 2;
 const COMPUTE_B: u16 = 3;
 const PACK_Q: u16 = 4;
 const NIC: u16 = 5;
+const LANES: usize = 6;
 
 /// The longest frame callback the no-wait rule allows.
 const SLOW: Duration = Duration::from_micros(200);
@@ -199,17 +197,17 @@ impl AbstractExecutor for TimingExecutor {
 // ---------------------------------------------------------------------------------------------
 // Order checks at each hop (diagnostics: where an inversion first appears).
 
-const HOP_NAMES: [&str; 6] = ["fetch", "parse", "release", "pack", "send", "sent"];
+const HOP_NAMES: [&str; 4] = ["release", "pack", "send", "sent"];
 
 struct Hops {
-    last: Mutex<[(u32, u64); 6]>,
-    inversions: [AtomicU64; 6],
+    last: Mutex<[(u32, u64); 4]>,
+    inversions: [AtomicU64; 4],
 }
 
 fn hops() -> &'static Hops {
     static HOPS: OnceLock<Hops> = OnceLock::new();
     HOPS.get_or_init(|| Hops {
-        last: Mutex::new([(0, 0); 6]),
+        last: Mutex::new([(0, 0); 4]),
         inversions: Default::default(),
     })
 }
@@ -329,7 +327,6 @@ struct Fetch(Arc<Device>);
 
 impl Stage<Item> for Fetch {
     fn run(&self, item: &Item, cx: &StageCx<'_>) -> Result<Submitted, StageError> {
-        hop(0, item.generation, item.seq);
         let (marker, done) = self.0.submit(DISK, FETCH, cx.waits);
         // The completion edge: the parse is released when this marker completes.
         let at = item.submitted(DISK, done);
@@ -347,7 +344,6 @@ struct Parse(Arc<Device>);
 
 impl Stage<Item> for Parse {
     fn run(&self, item: &Item, cx: &StageCx<'_>) -> Result<Submitted, StageError> {
-        hop(1, item.generation, item.seq);
         let (marker, done) = self.0.submit(PARSE_Q, PARSE, cx.waits);
         item.submitted(PARSE_Q, done);
         // The submission edge: the compute is published at once.
@@ -429,8 +425,11 @@ struct Admission {
 struct Ctx {
     /// The pool the pack frames are offered to.
     stages: WorkPool<Pack, Pack>,
+    /// Where the dispatch and the sent frames wait for their markers.
+    dispatches: WorkPool<Dispatch, Dispatch>,
+    sents: WorkPool<Sent, Sent>,
     control: QueueIngestSink,
-    completions: Arc<Completions>,
+    lanes: Arc<LanePool>,
     device: Arc<Device>,
     graph: OnceLock<Arc<StageGraph<Item>>>,
     sequencer: OnceLock<Arc<Sequencer<Arc<Ticket<Staged>>>>>,
@@ -468,8 +467,35 @@ impl Ctx {
                 },
             ))
             .expect("a valid pool"),
+            dispatches: WorkPool::unattached(WorkPoolSpec::new(
+                STAGE_SINKS.get(),
+                LANES,
+                Clock::wall(),
+                |_recycler| {
+                    FrameFactory::new(
+                        |_, dispatch: Dispatch| {
+                            let kill = dispatch.ready.as_ref().map(|ready| ready.kill.clone());
+                            TypedFrame::new(FrameHeader::with_kill_switch(SOCKET, kill), dispatch)
+                        },
+                        |_, _| {},
+                    )
+                },
+            ))
+            .expect("a valid pool"),
+            sents: WorkPool::unattached(WorkPoolSpec::new(
+                STAGE_SINKS.get(),
+                LANES,
+                Clock::wall(),
+                |_recycler| {
+                    FrameFactory::new(
+                        |_, sent: Sent| TypedFrame::new(FrameHeader::new(0x5e47), sent),
+                        |_, _| {},
+                    )
+                },
+            ))
+            .expect("a valid pool"),
             control: QueueIngestSink::new(),
-            completions: Completions::new(&lanes),
+            lanes,
             device: Arc::new(Device {
                 lanes: devices,
                 ledger: Arc::new(Ledger::default()),
@@ -495,7 +521,7 @@ impl Ctx {
         let me = ctx.me.clone();
         let sequencer = Sequencer::ordered(move |ready: Staged| {
             let Some(ctx) = me.upgrade() else { return };
-            hop(2, ready.generation, ready.seq);
+            hop(0, ready.generation, ready.seq);
             // The release offers one pack, and its end pays.
             ctx.device.ledger.owe(1);
             let frame = ctx.stages.take_frame(Pack {
@@ -508,17 +534,14 @@ impl Ctx {
         let mut spec = StageGraphSpec::new();
         let fetch = spec.stage(StageSpec {
             name: "fetch",
-            ordered: Some(SOURCE),
             lanes: vec![LaneId(DISK)],
         });
         let parse = spec.stage(StageSpec {
             name: "parse",
-            ordered: Some(PARSER),
             lanes: vec![LaneId(PARSE_Q)],
         });
         let compute = spec.stage(StageSpec {
             name: "compute",
-            ordered: None,
             lanes: vec![LaneId(COMPUTE_A), LaneId(COMPUTE_B)],
         });
         spec.edge(fetch, parse, EdgeKind::Completion)
@@ -527,7 +550,6 @@ impl Ctx {
             .unwrap();
         let device = ctx.device.clone();
         let runtime = GraphRuntime {
-            completions: ctx.completions.clone(),
             lanes: pool,
             clock: Clock::wall(),
             retries: Default::default(),
@@ -574,6 +596,11 @@ impl Ctx {
         if let Err(frame) = self.stages.offer_by_hash(frame) {
             drop(frame);
         }
+    }
+
+    /// The marker of a lane is reached.
+    fn reached(&self, marker: Marker) -> bool {
+        self.lanes.reached(marker)
     }
 
     /// Admits items while credit, the pool and the file allow: one admitting thread at a time, so
@@ -705,30 +732,50 @@ impl Frame for Pack {
             ledger.pay();
             return;
         }
-        hop(3, ready.generation, ready.seq);
+        hop(1, ready.generation, ready.seq);
         let (marker, done) = frame
             .ctx
             .device
             .submit(PACK_Q, frame.ctx.pack_cost, &[ready.marker]);
         // The dispatch follows the pack's completion; a seek ends that entry at once.
         ledger.at(done, Some(ready.generation));
-        let next = FrameBox::new(
-            FrameHeader::with_kill_switch(SOCKET, Some(ready.kill.clone())),
-            Dispatch {
-                ctx: frame.ctx.clone(),
-                ready: Some(ready),
-            },
-        );
-        frame.ctx.completions.after_marker(marker, next).unwrap();
+        let next = frame.ctx.dispatches.take_frame(Dispatch {
+            ctx: frame.ctx.clone(),
+            ready: Some(ready),
+            marker,
+        });
+        if let Err(next) = frame.ctx.dispatches.offer_by_hash(next) {
+            drop(next);
+        }
         drop(frame);
         ledger.pay();
     }
 }
 
-/// The send: an ordered submission to the NIC; its completion puts the access unit on the wire.
+/// The send: a submission to the NIC, once the pack's marker is reached; its completion puts the access unit on the wire.
 struct Dispatch {
     ctx: Arc<Ctx>,
     ready: Option<Staged>,
+    /// The pack's marker.
+    marker: Marker,
+}
+
+impl Deferrable for Dispatch {
+    fn wait(&self) -> Option<Wait> {
+        Some(stream_wait(self.marker))
+    }
+
+    fn is_ready(&self, _now: Instant) -> bool {
+        self.ctx.reached(self.marker)
+    }
+}
+
+/// Waits behind `marker` on its lane's stream.
+fn stream_wait(marker: Marker) -> Wait {
+    Wait::Stream {
+        stream: usize::from(marker.lane.0),
+        marker: marker.value,
+    }
 }
 
 impl Frame for Dispatch {
@@ -741,17 +788,17 @@ impl Frame for Dispatch {
             ledger.pay();
             return;
         }
-        hop(4, ready.generation, ready.seq);
+        hop(2, ready.generation, ready.seq);
         let (marker, done) = frame.ctx.device.submit(NIC, SEND, &[]);
         ledger.at(done, None);
-        let next = FrameBox::new(
-            FrameHeader::new(0x5e47),
-            Sent {
-                ctx: frame.ctx.clone(),
-                ready: Some(ready),
-            },
-        );
-        frame.ctx.completions.after_marker(marker, next).unwrap();
+        let next = frame.ctx.sents.take_frame(Sent {
+            ctx: frame.ctx.clone(),
+            ready: Some(ready),
+            marker,
+        });
+        if let Err(next) = frame.ctx.sents.offer_by_hash(next) {
+            drop(next);
+        }
         drop(frame);
         ledger.pay();
     }
@@ -760,12 +807,24 @@ impl Frame for Dispatch {
 struct Sent {
     ctx: Arc<Ctx>,
     ready: Option<Staged>,
+    /// The send's marker.
+    marker: Marker,
+}
+
+impl Deferrable for Sent {
+    fn wait(&self) -> Option<Wait> {
+        Some(stream_wait(self.marker))
+    }
+
+    fn is_ready(&self, _now: Instant) -> bool {
+        self.ctx.reached(self.marker)
+    }
 }
 
 impl Frame for Sent {
     fn do_finally(mut frame: TypedFrame<Self>) {
         let ready = frame.ready.take().expect("once");
-        hop(5, ready.generation, ready.seq);
+        hop(3, ready.generation, ready.seq);
         ready.lease.sent.store(true, Ordering::Relaxed);
         lock(&frame.ctx.wire).push_back(Msg::Packet {
             generation: ready.generation,
@@ -1185,7 +1244,6 @@ struct Outcome {
     left: u64,
     quanta_left: usize,
     slots_left: usize,
-    pending_left: usize,
     made: u64,
     sent: u64,
     dropped: u64,
@@ -1201,7 +1259,7 @@ struct Outcome {
 /// CPUs asked for.
 fn run(pack_cost: Duration) -> Option<Outcome> {
     // A scenario that panicked never reached the reset at its end.
-    *lock(&hops().last) = [(0, 0); 6];
+    *lock(&hops().last) = [(0, 0); 4];
     for count in &hops().inversions {
         count.store(0, Ordering::Relaxed);
     }
@@ -1219,8 +1277,13 @@ fn run(pack_cost: Duration) -> Option<Outcome> {
         &clock,
     );
     let ctx = Ctx::new(lattice.clone(), pack_cost, lanes, devices);
-    lattice.add_upstream(ctx.completions.clone()).unwrap();
     for source in ctx.stages.sources() {
+        lattice.add_upstream(source.clone()).unwrap();
+    }
+    for source in ctx.dispatches.sources() {
+        lattice.add_upstream(source.clone()).unwrap();
+    }
+    for source in ctx.sents.sources() {
         lattice.add_upstream(source.clone()).unwrap();
     }
     lattice.add_upstream(ctx.control.delegate()).unwrap();
@@ -1266,11 +1329,11 @@ fn run(pack_cost: Duration) -> Option<Outcome> {
     // graph; the context, the graph and the lattice end on the test thread at the end of the scenario.
     drop(graph);
     let slots_left = ctx.sequencer.get().unwrap().len();
-    let pending_left = ctx.completions.pending();
     let closing = Instant::now();
     ctx.control.complete_gracefully();
     ctx.stages.complete();
-    LatticeSource::complete(&*ctx.completions);
+    ctx.dispatches.complete();
+    ctx.sents.complete();
     lattice.close();
     let closed_in = closing.elapsed();
 
@@ -1280,7 +1343,7 @@ fn run(pack_cost: Duration) -> Option<Outcome> {
     println!("pack {pack_cost:?}, CPUs {cpus:?}: {report:?}");
     println!(
         "made {} sent {} dropped {} retired {} (killed {}, failed {}); max in flight {} (pool {POOL}); left: {left} \
-         items, {quanta_left} quanta, {slots_left} slots, {pending_left} completions; {drain_steps} drain steps",
+         items, {quanta_left} quanta, {slots_left} slots; {drain_steps} drain steps",
         get(&c.made),
         get(&c.sent),
         get(&c.dropped),
@@ -1308,7 +1371,6 @@ fn run(pack_cost: Duration) -> Option<Outcome> {
         left,
         quanta_left,
         slots_left,
-        pending_left,
         made: get(&c.made),
         sent: get(&c.sent),
         dropped: get(&c.dropped),
@@ -1341,8 +1403,8 @@ fn assert_graph_correct(o: &Outcome) {
     );
     assert_eq!(o.report.over_credit, 0, "beyond credit");
     assert_eq!(
-        (o.left, o.quanta_left, o.slots_left, o.pending_left),
-        (0, 0, 0, 0),
+        (o.left, o.quanta_left, o.slots_left),
+        (0, 0, 0),
         "left over"
     );
     assert_eq!(o.made, o.sent + o.dropped, "made = sent + dropped");
@@ -1351,48 +1413,31 @@ fn assert_graph_correct(o: &Outcome) {
     assert!(o.max_in_flight <= POOL);
 }
 
-/// What a scenario does, exactly: on the stepped clock with the ledger the same on every run and every machine.
+/// What a scenario shows however its frames interleave. The graph promises no order across items, so which item's
+/// device work lands first at one instant varies from run to run, and with it the made and sent counts, the latencies
+/// and the shown and dropped counts by an item or so.
 struct Pinned {
     shown: u64,
     late: u64,
-    made: u64,
-    sent: u64,
     dropped: u64,
-    /// Scenario time, ns.
-    start_latency: u64,
-    seek_latency: u64,
 }
 
+/// How many items the shown and dropped counts may differ from the pinned ones.
+const SLACK: u64 = 2;
+
 fn assert_pinned(o: &Outcome, pinned: &Pinned) {
-    let got = Pinned {
-        shown: o.report.shown,
-        late: o.report.late,
-        made: o.made,
-        sent: o.sent,
-        dropped: o.dropped,
-        start_latency: o.report.start_latency.map_or(0, |d| d.as_nanos() as u64),
-        seek_latency: o.report.seek_latency.map_or(0, |d| d.as_nanos() as u64),
-    };
-    assert_eq!(
-        (
-            got.shown,
-            got.late,
-            got.made,
-            got.sent,
-            got.dropped,
-            got.start_latency,
-            got.seek_latency
-        ),
-        (
-            pinned.shown,
-            pinned.late,
-            pinned.made,
-            pinned.sent,
-            pinned.dropped,
-            pinned.start_latency,
-            pinned.seek_latency
-        ),
-        "(shown, late, made, sent, dropped, start latency, seek latency) of the scenario"
+    assert_eq!(o.report.late, pinned.late, "late");
+    assert!(
+        o.report.shown.abs_diff(pinned.shown) <= SLACK,
+        "shown {} against {} pinned",
+        o.report.shown,
+        pinned.shown
+    );
+    assert!(
+        o.dropped.abs_diff(pinned.dropped) <= SLACK,
+        "dropped {} against {} pinned",
+        o.dropped,
+        pinned.dropped
     );
 }
 
@@ -1431,11 +1476,7 @@ fn the_credit_graph_with_a_fast_pack() {
         &Pinned {
             shown: 397,
             late: 0,
-            made: 517,
-            sent: 516,
             dropped: 1,
-            start_latency: 10_500_000,
-            seek_latency: 11_833_281,
         },
     );
 }
@@ -1449,11 +1490,7 @@ fn the_credit_graph_with_a_slow_pack() {
         &Pinned {
             shown: 368,
             late: 0,
-            made: 469,
-            sent: 453,
             dropped: 16,
-            start_latency: 15_000_000,
-            seek_latency: 118_000_000,
         },
     );
 }
@@ -1473,11 +1510,7 @@ fn a_pack_slower_than_the_consumer_makes_items_late() {
         &Pinned {
             shown: 240,
             late: 63,
-            made: 349,
-            sent: 333,
             dropped: 16,
-            start_latency: 24_000_000,
-            seek_latency: 268_000_000,
         },
     );
 }
@@ -1519,15 +1552,12 @@ fn cache_local_unordered_chain_stays_on_predecessors_core() {
 
     let lattice = lattice(&cpus);
     let (lanes, _devices) = FakeDevice::pool(&["unused"]);
-    let completions = Completions::without_lanes();
-    lattice.add_upstream(completions.clone()).unwrap();
 
     let mut spec = StageGraphSpec::new();
     let mut ids = Vec::with_capacity(STAGES);
     for stage in 0..STAGES {
         let id = spec.stage(StageSpec {
             name: "chain",
-            ordered: None,
             lanes: vec![],
         });
         if stage > 0 {
@@ -1561,7 +1591,6 @@ fn cache_local_unordered_chain_stays_on_predecessors_core() {
     let non_completed_cb = non_completed.clone();
 
     let runtime = GraphRuntime {
-        completions: completions.clone(),
         lanes,
         clock: Clock::wall(),
         retries: Default::default(),
@@ -1640,6 +1669,5 @@ fn cache_local_unordered_chain_stays_on_predecessors_core() {
     );
 
     drop(graph);
-    LatticeSource::complete(&*completions);
     lattice.close();
 }

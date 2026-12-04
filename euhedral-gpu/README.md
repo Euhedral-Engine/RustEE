@@ -9,7 +9,7 @@ Asynchronous, backend-neutral GPU access for the RustEE control plane. A lattice
 
 **Documentation.** See [`../wiki/using/memory-and-gpu/INDEX.md`](../wiki/using/memory-and-gpu/INDEX.md) for application usage and teardown contracts, and [`../wiki/internals/crates/euhedral-gpu/INDEX.md`](../wiki/internals/crates/euhedral-gpu/INDEX.md) for this crate's implementation internals.
 
-It builds on [`euhedral-core`](../euhedral-core) (frames), [`euhedral-graph`](../euhedral-graph) (`DeviceQueue`, `Marker`, `LanePool` and `Completions`), [`euhedral-memory`](../euhedral-memory) (the CUDA driver, device and allocations) and [`euhedral-hashing`](../euhedral-hashing). It is the top layer of the workspace (see the [workspace README](../README.md#crates)).
+It builds on [`euhedral-core`](../euhedral-core) (frames), [`euhedral-graph`](../euhedral-graph) (`DeviceQueue`, `Marker` and `LanePool`), [`euhedral-memory`](../euhedral-memory) (the CUDA driver, device and allocations) and [`euhedral-hashing`](../euhedral-hashing). It is the top layer of the workspace (see the [workspace README](../README.md#crates)).
 
 ## Modules
 
@@ -339,36 +339,31 @@ through another:
 - A call queued on a device's `DeferredCalls`. A `DeferredCalls` attached to
   a lattice is held by the lattice until it is completed.
 
-Not holders: `Completions`, a `Block` (a plain address and size), a marker, and the loaded driver
+Not holders: a `Block` (a plain address and size), a marker, and the loaded driver
 and NVRTC.
 
 **The order.** Drop outward in:
 
-1. Emit every marker registration: poll the `Completions` until `pending() == 0`.
-2. Complete the source (`LatticeSource::complete`).
-3. Drop the lane pool and everything holding lanes: the streams and submitters, the `Mover`, and the lane sources and
+1. Complete the source (`LatticeSource::complete`).
+2. Drop the lane pool and everything holding lanes: the streams and submitters, the `Mover`, and the lane sources and
    their intakes (complete each lane source that is attached to a lattice, then drop it). Dropping a stream
    waits for its device work.
-4. Return the blocks: free device and pinned blocks to their backends, then drop the backends (`DeviceMemory`, `PinnedHost`, `StreamPool`, `Vmm`, `StreamCopier`).
-5. Drop the kernels, modules, graphs and caches of graphs, and any deferral's queue: complete a `DeferredCalls` that is
+3. Return the blocks: free device and pinned blocks to their backends, then drop the backends (`DeviceMemory`, `PinnedHost`, `StreamPool`, `Vmm`, `StreamCopier`).
+4. Drop the kernels, modules, graphs and caches of graphs, and any deferral's queue: complete a `DeferredCalls` that is
    attached to a lattice, then drop it.
-6. Drop the `CudaGpu` and every other `Arc<Device>`. The last drop releases the context, on the thread that drops it, and
+5. Drop the `CudaGpu` and every other `Arc<Device>`. The last drop releases the context, on the thread that drops it, and
    waits for the driver to tear it down.
 
 **Out of order.** Nothing crashes; what is wrong is what stays.
 - A holder that outlives the rest keeps the context until that holder drops.
-- A stream dropped after the pool still waits for its own work, and a marker of a dropped pool is never reached: pending
-  `Completions` registrations are leaked and counted (`leaked_unreached`), not emitted (see the `euhedral-graph` README).
+- A stream dropped after the pool still waits for its own work, and a marker of a dropped pool is never reached.
 - A pinned or device block not returned to its backend before the backend drops is not freed by the backend. A block's address is a plain number: using it after its backend and device are gone is
   the caller's error, which the crate cannot detect.
 
-**When the context is never released.** Two cases keep it for the life of the process; `Driver::primary_context_active`
+**When the context is never released.** One case keeps it for the life of the process; `Driver::primary_context_active`
 reports `true` and a re-open gets the same context.
 - A stream dropped after a sticky fault or a lost context, while retirements it armed are outstanding. The fault is sticky for the context, so
   the re-open meets the same fault; a program cannot recover in-process.
-- A `Completions` marker registration left when its pool went is leaked. If its frame
-  owns a holder of the device (a stream inside a continuation, the typed pool of a `SharedLanes` whose `queues` view went,
-  a module, a backend), that holder is never dropped and keeps the context for ever. The order above avoids it: emit before dropping the pool.
 
 **What the fake shows and does not.** `FakeContext` counts retains and releases across opens. The fake has no "gpu dropped, pinned
 host alive" except through `FakeContext::hold`, which stands for such a holder. Two opens of a `FakeContext` alive at once

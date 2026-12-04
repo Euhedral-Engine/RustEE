@@ -1,25 +1,23 @@
-//! No-wait dataflow on the Euhedral control plane: completions, sequencing, joins, device lanes
+//! No-wait dataflow on the Euhedral control plane: sequencing, joins, device lanes, work pools
 //! and stage graphs.
 //!
 //! The dataflow has no waits by design. Work is *submitted* and returns at once, and what follows it
 //! starts on one of two events:
 //! - **the submission** (a device successor orders itself behind the predecessor's [`Marker`] on
 //!   the device);
-//! - **the completion**, found when a lattice worker runs the poll frame of [`Completions`] or of
-//!   `euhedral-io`'s `AsyncIo` (the source's `request` pushes it; the polling itself is not done at every visit).
+//! - **the completion**: a frame that waits in a [`WorkPool`] until its marker is reached (or its device
+//!   callback hands it back), or one `euhedral-io`'s `AsyncIo` finds when a lattice worker runs its poll frame.
 //!
 //! No stage frame takes a lock of its own. A [`StageGraph`]'s per-quantum state is a pooled run, handed from stage to
 //! stage by counts, plain fields and closable stacks, and after warm-up a quantum allocates nothing. The pools of runs
 //! and frames are bounded multi-consumer queues, whose consumer side is a try-claim that a take retries (a bounded
 //! number of polls) instead of waiting on.
 //!
-//! No piece owns a thread. The sources ([`Completions`], and `euhedral-io`'s `AsyncIo`) are
-//! `LatticeSource`s that the lattice's own requests drive (each pushes a poll frame that a worker runs), and the
-//! rest are structures run from frame callbacks.
+//! No piece owns a thread. The sources ([`WorkPool`], [`LaneSource`], and `euhedral-io`'s `AsyncIo`) are
+//! `LatticeSource`s that the lattice's own requests drive, and the rest are structures run from frame callbacks.
 //!
 //! | Piece | Module | What it is |
 //! |---|---|---|
-//! | [`Completions`] | [`completions`] | completions found by polls |
 //! | [`Sequencer`] | [`sequencer`] | execute in any order, conclude in offer order |
 //! | [`LanePool`], [`Marker`], [`DeviceQueue`] | [`lanes`] | device lanes and markers |
 //! | [`StageGraph`] | [`stage_graph`] | static stage DAGs run per quantum |
@@ -43,7 +41,6 @@
     )
 )]
 pub mod clock;
-pub mod completions;
 pub(crate) mod graph_work_pool;
 pub(crate) mod host_completion;
 pub mod lane_source;
@@ -58,7 +55,6 @@ pub mod testing;
 pub mod work_pool;
 
 pub use clock::Clock;
-pub use completions::{CompletionRefused, Completions, Pending, Ready, TimerHandle};
 pub use lane_source::{
     Deliver, DeliveryRefused, GroupId, LaneCx, LaneGroupsError, LaneInputs, LaneIntakes,
     LaneMetrics, LaneSource, LaneState, LaneSubmit, LaneWork, Outcome, Retired, UnknownLane,

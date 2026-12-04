@@ -11,8 +11,7 @@
 //! The traits use associated types, not trait objects, so a backend costs no indirection and no allocation per call.
 //!
 //! **Ownership replaces locking.** A stream is split in two:
-//! - the **queue** (`DeviceQueue`: `id`, `completed`, `name`) is shared and `Sync`, held by the `LanePool` and
-//!   `Completions`; it reads atomics and never waits;
+//! - the **queue** (`DeviceQueue`: `id`, `completed`, `name`) is shared and `Sync`, held by the `LanePool`; it reads atomics and never waits;
 //! - the **submitter** (`Stream`) is `Send` and not `Sync`: it has exactly one owner, and everything that enqueues
 //!   (`submit`, `mark`, `await_marker`, `notify_retired`, `confirm_retired`, and a graph's `replay`) takes `&mut`.
 //!   Exclusivity is the borrow checker's, so there is no lock to take or to wait on, and a call on a stream from
@@ -163,7 +162,7 @@ pub trait Gpu: Send + Sync + fmt::Debug + Sized + 'static {
 /// A stream has one owner: every call that enqueues takes `&mut self`, and the type is `Send` (it can move to another
 /// thread, or travel inside a frame) but not `Sync`. In RustEE's model the owner is a `LatticeSource`: the lattice
 /// serializes its `request` and `pull`, so the source is the submitter's only user, whichever worker runs it. The pool
-/// and `Completions` hold the stream's [`queue`](Self::queue) instead, which is shared and only reads.
+/// holds the stream's [`queue`](Self::queue) instead, which is shared and only reads.
 ///
 /// **Dropping a submitter is a shutdown call**: it waits for the stream's work, and every callback it armed, to end. A
 /// submitter is dropped in the owning source's lifecycle stop path; a continuation that is done with a stream hands it
@@ -300,7 +299,7 @@ pub trait Stream: Send + Sized + 'static {
 /// Java's `GpuStream`, where a stage submits to its lane directly from whichever worker runs it.
 ///
 /// A lane is a [`DeviceQueue`] too, so a [`LanePool`] of lanes (typed over the lane, as Java's `LanePool` holds
-/// streams) is both what [`Completions`](euhedral_graph::Completions) polls and what a stage reaches through
+/// streams) is both what the lane intakes poll and what a stage reaches through
 /// [`StageCx::lane_handle`](euhedral_graph::StageCx::lane_handle). It is a [`LaneControl`] as well: it orders its later
 /// work behind another lane's marker and arms retirements that name their sink, which is what a stage graph uses to
 /// join its lanes and retire a quantum.

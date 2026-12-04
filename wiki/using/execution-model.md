@@ -34,7 +34,7 @@ Do not re-implement what the runtime does for every frame or source visit:
 4. **Per-hash order.** Ordered frames (`header.is_ordered()`) that share a routing hash execute one at a time, in offer order, and are never stolen.
 5. **Routing policy is binding.** `RoutingPolicy` (`Anywhere`, `SocketLocal`, `CacheLocal`) and the ordered flag hold for routing, direct pulls and stealing.
 6. **No locks on the hot path.** Per-frame, per-request and per-offer paths never block or take a lock.
-7. **No background completion threads.** `Completions`, `AsyncIo`, `Moves`, `DeferredCalls` and `LaneSource` run on the workers. Calls that block the caller are limited to setup and teardown: GPU module loading and GPU stream and graph drop. Windows path operations run on the OS thread pool.
+7. **No background completion threads.** `AsyncIo`, `Moves`, `DeferredCalls` and `LaneSource` run on the workers. Calls that block the caller are limited to setup and teardown: GPU module loading and GPU stream and graph drop. Windows path operations run on the OS thread pool.
 8. **Exactly-once finalization.** Every frame handed to an executor or refused by a lattice hop gets `do_finally` or `do_finally_with_error` once. Two exceptions: frames dropped by `ControlPlaneLattice::clear` or close, and GPU buffers deliberately leaked so the device never touches freed memory.
 
 ## Deterministic Routing Keys (`euhedral-hashing`)

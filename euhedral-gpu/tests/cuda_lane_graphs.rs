@@ -26,8 +26,8 @@ use euhedral_gpu::{
     Launch, Module, Ran, Sequence, SharedGraphCache, SharedLanes, StreamOptions, open_shared_lanes,
 };
 use euhedral_graph::{
-    Clock, Completions, DEFAULT_RETRY_BACKSTOP, EdgeKind, GraphRuntime, LaneId, QuantumOutcome,
-    Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageSpec, Submitted,
+    Clock, DEFAULT_RETRY_BACKSTOP, EdgeKind, GraphRuntime, LaneId, QuantumOutcome, Stage, StageCx,
+    StageError, StageGraph, StageGraphSpec, StageSpec, Submitted,
 };
 use euhedral_memory::cuda::DeviceMemory;
 use euhedral_memory::{Backend, Block, LocationId};
@@ -139,15 +139,11 @@ impl LatticeReceiver for Collect {
     fn on_error(&self, _: Failure) {}
 }
 
-/// A frame the graph's source holds, else one of the completions; else a request of the source, which delivers its
+/// A frame the graph's source holds; else a request of the source, which delivers its
 /// frame to the receiver's queue.
-fn refill(source: &dyn LatticeSource, completions: &Completions) -> Option<FrameBox> {
+fn refill(source: &dyn LatticeSource) -> Option<FrameBox> {
     let mut frame = None;
     source.pull(&mut |f| frame = Some(f), &mut |_| false, 1);
-    if frame.is_none() {
-        completions.reap();
-        completions.pull(&mut |f| frame = Some(f), &mut |_| false, 1);
-    }
     if frame.is_none() {
         source.request(1);
     }
@@ -224,18 +220,15 @@ fn overlapping_quanta(window: usize) {
         module.kernel("spin").unwrap(),
     );
     let lanes = lanes(&gpu, 2);
-    let completions = Completions::new(&lanes.queues);
     let queue = MpmcQueue::<FrameBox>::bounded(1024);
     let frames: Consumer<FrameBox, Multi> = queue.consumer();
     let mut spec = StageGraphSpec::new();
     let first = spec.stage(StageSpec {
         name: "set",
-        ordered: None,
         lanes: vec![LaneId(0)],
     });
     let second = spec.stage(StageSpec {
         name: "double",
-        ordered: None,
         lanes: vec![LaneId(1)],
     });
     spec.edge(first, second, EdgeKind::Submission).unwrap();
@@ -259,7 +252,6 @@ fn overlapping_quanta(window: usize) {
         spec,
         vec![stage(1, false), stage(2, true)],
         GraphRuntime {
-            completions: completions.clone(),
             lanes: lanes.pool.clone(),
             clock: Clock::wall(),
             retries: Arc::default(),
@@ -276,13 +268,8 @@ fn overlapping_quanta(window: usize) {
     let done = Arc::new(AtomicBool::new(false));
     let workers: Vec<_> = (0..4)
         .map(|_| {
-            let (frames, completions, source, gate, done) = (
-                frames.clone(),
-                completions.clone(),
-                source.clone(),
-                gate.clone(),
-                done.clone(),
-            );
+            let (frames, source, gate, done) =
+                (frames.clone(), source.clone(), gate.clone(), done.clone());
             std::thread::spawn(move || {
                 while !done.load(Ordering::Acquire) {
                     if let Some(frame) = frames.poll() {
@@ -292,7 +279,7 @@ fn overlapping_quanta(window: usize) {
                     // One thread at a time is inside the source.
                     let frame = {
                         let _one = lock(&gate);
-                        refill(&*source, &completions)
+                        refill(&*source)
                     };
                     match frame {
                         Some(frame) => run_frame(frame),
@@ -377,12 +364,12 @@ fn overlapping_quanta(window: usize) {
 }
 
 #[test]
-fn sixteen_overlapping_quanta_of_replaying_stages_keep_their_order_across_lanes() {
+fn sixteen_overlapping_quanta_of_replaying_stages_run_each_quantums_steps_in_order() {
     overlapping_quanta(16);
 }
 
 #[test]
-fn thirty_two_overlapping_quanta_of_replaying_stages_keep_their_order_across_lanes() {
+fn thirty_two_overlapping_quanta_of_replaying_stages_run_each_quantums_steps_in_order() {
     overlapping_quanta(32);
 }
 

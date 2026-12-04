@@ -31,7 +31,7 @@ Every frame is finalized exactly once, as follows:
 | `execute` returns `Err(FrameError::Failed(_))` or panics | Yes | `do_finally_with_error(frame, FrameError::Failed(...))` (panic message captured and logged) |
 | Queued frame canceled by `QueueIngestSink::{clear, drop}`, `SingleUseSource::complete`, or `PipelineRunner::complete` | No | `do_finally_with_error(frame, FrameError::Cancelled)` |
 | Frame reaches a closed or unattached `LatticeEdge`, a `LatticeVertex` with no route, or a `LatticeHotSource` with no receiver | No | `do_finally_with_error(frame, FrameError::Failed(...))` |
-| `Completions` registration after `complete()` | No | `do_finally(frame)` |
+| `WorkPool` offer after `complete()` | No | None -- the frame is handed back to the caller untouched |
 | Frame buffered when `ControlPlaneLattice::clear` or close runs | No | **None** -- frame is dropped in place |
 
 Finalizers receive `TypedFrame<Self>` by value. Chaining frames into a dynamic dataflow graph means mutating `frame` inside `do_finally` and offering `frame.into_box()` to the next sink. By default, both finalizers call `Frame::recycle`, which returns a pooled frame to its [`FrameManager`](../../euhedral-core/src/impls/frame_manager.rs).

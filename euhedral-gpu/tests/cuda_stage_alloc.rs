@@ -27,8 +27,8 @@ use euhedral_gpu::{
     Args, GpuError, Lane, LaneEnqueue, Launch, Module, StreamOptions, open_shared_lanes,
 };
 use euhedral_graph::{
-    Clock, Completions, DEFAULT_RETRY_BACKSTOP, EdgeKind, GraphRuntime, LaneControl, LaneId, Stage,
-    StageCx, StageError, StageGraph, StageGraphSpec, StageSpec, Submitted,
+    Clock, DEFAULT_RETRY_BACKSTOP, EdgeKind, GraphRuntime, LaneControl, LaneId, Stage, StageCx,
+    StageError, StageGraph, StageGraphSpec, StageSpec, Submitted,
 };
 
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
@@ -95,15 +95,11 @@ impl LatticeReceiver for Collect {
     fn on_error(&self, _: Failure) {}
 }
 
-/// A frame the graph's source holds, else one of the completions; else a request of the source, which delivers its
+/// A frame the graph's source holds; else a request of the source, which delivers its
 /// frame to the receiver's queue.
-fn refill(source: &dyn LatticeSource, completions: &Completions) -> Option<FrameBox> {
+fn refill(source: &dyn LatticeSource) -> Option<FrameBox> {
     let mut frame = None;
     source.pull(&mut |f| frame = Some(f), &mut |_| false, 1);
-    if frame.is_none() {
-        completions.reap();
-        completions.pull(&mut |f| frame = Some(f), &mut |_| false, 1);
-    }
     if frame.is_none() {
         source.request(1);
     }
@@ -198,18 +194,15 @@ fn warm_stages_submit_and_quanta_run_without_allocating() {
         ("b", StreamOptions::default()),
     ];
     let lanes = open_shared_lanes(&gpu, &specs).unwrap();
-    let completions = Completions::new(&lanes.queues);
     let queue = MpscQueue::<FrameBox>::bounded(1024);
     let mut frames: Consumer<FrameBox, Single> = queue.consumer();
     let mut spec = StageGraphSpec::new();
     let first = spec.stage(StageSpec {
         name: "first",
-        ordered: None,
         lanes: vec![LaneId(0)],
     });
     let second = spec.stage(StageSpec {
         name: "second",
-        ordered: None,
         lanes: vec![LaneId(1)],
     });
     spec.edge(first, second, EdgeKind::Submission).unwrap();
@@ -234,7 +227,6 @@ fn warm_stages_submit_and_quanta_run_without_allocating() {
             }),
         ],
         GraphRuntime {
-            completions: completions.clone(),
             lanes: lanes.pool.clone(),
             clock: Clock::wall(),
             retries: Arc::default(),
@@ -261,7 +253,7 @@ fn warm_stages_submit_and_quanta_run_without_allocating() {
             while let Some(frame) = frames.poll() {
                 run_frame(frame);
             }
-            if let Some(frame) = refill(&*source, &completions) {
+            if let Some(frame) = refill(&*source) {
                 run_frame(frame);
             }
         }

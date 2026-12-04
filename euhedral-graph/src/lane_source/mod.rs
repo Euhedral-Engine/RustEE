@@ -15,6 +15,7 @@
 //! | [`LaneMetrics`] | service time, per-kind item time, intake-to-run latency and ready depth |
 
 mod intake;
+mod key_frame;
 mod metrics;
 mod source;
 

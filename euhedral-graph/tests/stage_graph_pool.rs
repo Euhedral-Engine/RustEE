@@ -16,9 +16,8 @@ use euhedral_core::config::{FragmentConfig, IdlePolicy, LatticeConfig};
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::impls::{BaseCloneableObject, DefaultExecutor};
 use euhedral_graph::{
-    Clock, Completions, DEFAULT_RETRY_BACKSTOP, DeviceQueue, GraphError, GraphRuntime, LanePool,
-    QuantumOutcome, QueueId, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageSpec,
-    Submitted,
+    Clock, DEFAULT_RETRY_BACKSTOP, DeviceQueue, GraphError, GraphRuntime, LanePool, QuantumOutcome,
+    QueueId, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageSpec, Submitted,
 };
 use euhedral_hardware_utils::affinity;
 
@@ -82,7 +81,6 @@ fn a_graph_attaches_its_partitions_at_build_and_keeps_them_while_idle() {
     let mut spec = StageGraphSpec::new();
     spec.stage(StageSpec {
         name: "host",
-        ordered: None,
         lanes: Vec::new(),
     });
     let (retired, retirements) = mpsc::channel();
@@ -91,7 +89,6 @@ fn a_graph_attaches_its_partitions_at_build_and_keeps_them_while_idle() {
         spec,
         vec![Arc::new(HostStage) as Arc<dyn Stage<u64>>],
         GraphRuntime {
-            completions: Completions::new(&pool),
             lanes: pool,
             clock: Clock::wall(),
             retries: Arc::default(),

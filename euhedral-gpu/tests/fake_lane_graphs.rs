@@ -22,8 +22,8 @@ use euhedral_gpu::{
     Launch, Module, Ran, Sequence, SharedGraphCache, SharedLanes, StreamOptions, open_shared_lanes,
 };
 use euhedral_graph::{
-    Clock, Completions, DEFAULT_RETRY_BACKSTOP, EdgeKind, GraphRuntime, LaneControl, LaneId,
-    QuantumOutcome, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageSpec, Submitted,
+    Clock, DEFAULT_RETRY_BACKSTOP, EdgeKind, GraphRuntime, LaneControl, LaneId, QuantumOutcome,
+    Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageSpec, Submitted,
 };
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -172,15 +172,11 @@ impl LatticeReceiver for Collect {
     fn on_error(&self, _: Failure) {}
 }
 
-/// A frame the graph's source holds, else one of the completions; else a request of the source, which delivers its
+/// A frame the graph's source holds; else a request of the source, which delivers its
 /// frame to the receiver's queue.
-fn refill(source: &dyn LatticeSource, completions: &Completions) -> Option<FrameBox> {
+fn refill(source: &dyn LatticeSource) -> Option<FrameBox> {
     let mut frame = None;
     source.pull(&mut |f| frame = Some(f), &mut |_| false, 1);
-    if frame.is_none() {
-        completions.reap();
-        completions.pull(&mut |f| frame = Some(f), &mut |_| false, 1);
-    }
     if frame.is_none() {
         source.request(1);
     }
@@ -242,7 +238,6 @@ struct Fixture {
     graph: Arc<StageGraph<Batch, FakeQueue>>,
     frames: Consumer<FrameBox, Multi>,
     source: Arc<dyn LatticeSource>,
-    completions: Arc<Completions>,
     retired: Arc<Mutex<Vec<(u64, QuantumOutcome)>>>,
     cache: Arc<SharedGraphCache<FakeGpu, u32>>,
     lanes: SharedLanes<FakeQueue>,
@@ -278,18 +273,15 @@ fn fixture() -> Fixture {
     let kernel = kernel(&gpu);
     let at = gpu.alloc(4);
     let lanes = lanes(&gpu, 2);
-    let completions = Completions::new(&lanes.queues);
     let queue = MpmcQueue::<FrameBox>::bounded(256);
     let frames: Consumer<FrameBox, Multi> = queue.consumer();
     let mut spec = StageGraphSpec::new();
     let a = spec.stage(StageSpec {
         name: "first",
-        ordered: None,
         lanes: vec![LaneId(0)],
     });
     let b = spec.stage(StageSpec {
         name: "second",
-        ordered: None,
         lanes: vec![LaneId(1)],
     });
     spec.edge(a, b, EdgeKind::Submission).unwrap();
@@ -314,7 +306,6 @@ fn fixture() -> Fixture {
         spec,
         vec![stage(1, 1), stage(2, 10)],
         GraphRuntime {
-            completions: completions.clone(),
             lanes: lanes.pool.clone(),
             clock: Clock::wall(),
             retries: Arc::default(),
@@ -332,7 +323,6 @@ fn fixture() -> Fixture {
         graph,
         frames,
         source,
-        completions,
         retired,
         cache,
         lanes,
@@ -386,7 +376,7 @@ impl Fixture {
             while let Some(frame) = self.frames.poll() {
                 run_frame(frame);
             }
-            match refill(&*self.source, &self.completions) {
+            match refill(&*self.source) {
                 Some(frame) => run_frame(frame),
                 // A request delivers its frame to the receiver's queue.
                 None => match self.frames.poll() {

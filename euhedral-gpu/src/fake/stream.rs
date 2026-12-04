@@ -14,7 +14,7 @@ use crate::lanes::Probe;
 
 use super::{FAKE_GREATEST_PRIORITY, FAKE_NORMAL_PRIORITY, FakeEnqueue, FakeGpu, QOp};
 
-/// The query side of a fake stream: what the pool and `Completions` hold. Shared and `Sync`.
+/// The query side of a fake stream: what the pool holds. Shared and `Sync`.
 #[derive(Debug)]
 pub struct FakeQueue {
     pub(crate) gpu: Arc<FakeGpu>,

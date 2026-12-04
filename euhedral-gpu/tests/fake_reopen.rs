@@ -7,16 +7,10 @@
 //! where a second retain of a live primary context shares the first's.
 #![cfg(feature = "fake")]
 
-use euhedral_core::generics::AbstractExecutor;
-use euhedral_core::impls::DefaultExecutor;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
-
-use euhedral_core::frames::RunnableFrame;
-use euhedral_core::generics::LatticeSource;
 use euhedral_gpu::fake::{FakeContext, FakeGpu, FakeModule, FakeStream};
 use euhedral_gpu::{Args, CompileOptions, Gpu, LaneEnqueue, Launch, Module, Stream, StreamOptions};
-use euhedral_graph::{Completions, LanePool};
+use euhedral_graph::{LanePool, Marker};
+use std::sync::Arc;
 
 const ROUNDS: u32 = if cfg!(miri) { 3 } else { 10 };
 
@@ -34,7 +28,7 @@ fn open(device: &FakeContext) -> Arc<FakeGpu> {
 }
 
 /// Everything a program holds on a device, in one round's order of making: lanes, a module, allocations, a host buffer
-/// the copy writes, and a completions source with a marker registered.
+/// the copy writes, and the marker the copy ends at.
 struct Round {
     gpu: Arc<FakeGpu>,
     pool: Arc<LanePool>,
@@ -42,8 +36,7 @@ struct Round {
     module: FakeModule,
     word: u64,
     scratch: u64,
-    completions: Arc<Completions>,
-    emitted: Arc<AtomicU32>,
+    copied: Marker,
 }
 
 fn start(device: &FakeContext, add: u32) -> (Round, Vec<u8>) {
@@ -79,20 +72,6 @@ fn start(device: &FakeContext, add: u32) -> (Round, Vec<u8>) {
         })
         .unwrap();
     let copied = streams[1].mark().unwrap();
-    let completions = Completions::new(&pool);
-    let emitted = Arc::new(AtomicU32::new(0));
-    completions
-        .after_marker(
-            copied,
-            RunnableFrame::new(1, {
-                let emitted = emitted.clone();
-                Arc::new(move || {
-                    emitted.fetch_add(1, Ordering::AcqRel);
-                })
-            })
-            .into_box(),
-        )
-        .unwrap();
     gpu.run_until_idle();
     let round = Round {
         gpu,
@@ -101,25 +80,12 @@ fn start(device: &FakeContext, add: u32) -> (Round, Vec<u8>) {
         module,
         word,
         scratch,
-        completions,
-        emitted,
+        copied,
     };
     (round, host)
 }
 
-/// Drives the source as a worker would until nothing is pending.
-fn emit_all(completions: &Completions) {
-    completions.reap();
-    completions.pull(
-        &mut |frame| {
-            DefaultExecutor::new().run(frame);
-        },
-        &mut |_| false,
-        u64::MAX,
-    );
-}
-
-/// The documented order: marker registrations emitted, the source completed, the pool dropped, then the rest of what
+/// The documented order: the copy's marker reached, the pool dropped, then the rest of what
 /// holds the device, except the module, which is handed back to the caller.
 fn release_keeping_module(round: Round) -> FakeModule {
     let Round {
@@ -129,16 +95,11 @@ fn release_keeping_module(round: Round) -> FakeModule {
         module,
         word,
         scratch,
-        completions,
-        emitted,
+        copied,
     } = round;
-    emit_all(&completions);
-    assert_eq!(completions.pending(), 0);
-    assert_eq!(emitted.load(Ordering::Acquire), 1);
-    LatticeSource::complete(&*completions);
+    assert!(pool.reached(copied), "the copy ran");
     drop(streams);
     drop(pool);
-    drop(completions);
     gpu.free(word);
     gpu.free(scratch);
     assert_eq!(gpu.live_allocations(), 0, "no allocation is outstanding");

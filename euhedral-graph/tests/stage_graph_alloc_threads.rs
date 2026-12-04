@@ -24,8 +24,8 @@ use euhedral_core::frames::{Failure, FrameBox};
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_data_structures::queues::{Consumer, MpmcQueue, Multi, Producer};
 use euhedral_graph::{
-    Clock, Completions, DEFAULT_RETRY_BACKSTOP, DeviceQueue, EdgeKind, ExternalEdge, GraphRuntime,
-    LaneId, LanePool, Marker, QuantumOutcome, QueueId, Stage, StageCx, StageError, StageGraph,
+    Clock, DEFAULT_RETRY_BACKSTOP, DeviceQueue, EdgeKind, ExternalEdge, GraphRuntime, LaneId,
+    LanePool, Marker, QuantumOutcome, QueueId, Stage, StageCx, StageError, StageGraph,
     StageGraphSpec, StageId, StageSpec, Submitted,
 };
 
@@ -135,12 +135,11 @@ impl LatticeReceiver for Collect {
 }
 
 /// What a worker reaches: the frames delivered, the graph's source (one thread at a time is inside it, as a lattice
-/// lets one worker in), the completions and the lanes.
+/// lets one worker in) and the lanes.
 struct Rig<'a> {
     frames: &'a Consumer<FrameBox, Multi>,
     source: &'a Arc<dyn LatticeSource>,
     inside: &'a AtomicBool,
-    completions: &'a Completions,
     hands: &'a [Arc<HandLane>],
 }
 
@@ -164,11 +163,6 @@ fn step(rig: &Rig<'_>) -> bool {
             frame = rig.frames.poll();
         }
         rig.inside.store(false, Ordering::Release);
-    }
-    if frame.is_none() {
-        rig.completions.reap();
-        rig.completions
-            .pull(&mut |f| frame = Some(f), &mut |_| false, 1);
     }
     if let Some(frame) = frame {
         run_frame(frame);
@@ -235,7 +229,6 @@ fn quanta_reuse_pools_single_threaded_and_across_8_workers() {
             .map(|h| h.clone() as Arc<dyn DeviceQueue>)
             .collect(),
     ));
-    let completions = Completions::new(&pool);
     let queue = MpmcQueue::<FrameBox>::bounded(4096);
     let frames: Consumer<FrameBox, Multi> = queue.consumer();
     let collect = Arc::new(Collect(queue.producer()));
@@ -244,7 +237,6 @@ fn quanta_reuse_pools_single_threaded_and_across_8_workers() {
     for lane in 0..4u16 {
         spec.stage(StageSpec {
             name: "probe",
-            ordered: None,
             lanes: vec![LaneId(lane)],
         });
     }
@@ -269,7 +261,6 @@ fn quanta_reuse_pools_single_threaded_and_across_8_workers() {
         spec,
         stages,
         GraphRuntime {
-            completions: completions.clone(),
             lanes: pool,
             clock: Clock::wall(),
             retries: Arc::default(),
@@ -288,7 +279,6 @@ fn quanta_reuse_pools_single_threaded_and_across_8_workers() {
         frames: &frames,
         source: &source,
         inside: &inside,
-        completions: &completions,
         hands: &hands,
     };
 
@@ -389,8 +379,6 @@ fn quanta_reuse_pools_single_threaded_and_across_8_workers() {
                 started += 1;
             }
             loop {
-                completions.reap();
-                completions.pull(&mut |f| collect.push(f), &mut |_| false, u64::MAX);
                 source.request(u64::MAX);
                 if !frames.is_empty() {
                     run_queued();

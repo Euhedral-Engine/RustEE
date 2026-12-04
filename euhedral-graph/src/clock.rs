@@ -36,15 +36,6 @@ impl Clock {
         }
     }
 
-    /// The instant the clock started at.
-    pub(crate) fn epoch(&self) -> Instant {
-        match self {
-            Self::Wall(epoch) => *epoch,
-            #[cfg(feature = "testing")]
-            Self::Stepped { epoch, .. } => *epoch,
-        }
-    }
-
     /// The instant now.
     pub fn now(&self) -> Instant {
         match self {

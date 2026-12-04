@@ -8,7 +8,7 @@ When compiled with `feature = "cuda"`, both crates share one runtime-loaded CUDA
 
 1. **Plan once, allocate once, reuse:** Admit a session's working set through [`Planner::admit`](../../../euhedral-memory/src/admission.rs), back it with [`SlotArena`](../../../euhedral-memory/src/arena.rs) or [`ScratchArena`](../../../euhedral-memory/src/arena.rs), and lease buffers from them.
 2. **Ownership instead of locks:** An owned [`Stream`](../../../euhedral-gpu/src/api.rs) takes `&mut self` inside a `LatticeSource`. A [`Lane`](../../../euhedral-gpu/src/api.rs) handle is `Sync` and shared across `StageGraph` workers.
-3. **Host workers never block on the GPU:** Cross-stream dependencies run on the device (`await_marker`), completions arrive as frames (`Completions::after_marker`, `retire_into`, `Completions::after_retired`), and CUDA frees that would stall the context wait in [`DeferredCalls`](../../../euhedral-memory/src/deferred.rs).
+3. **Host workers never block on the GPU:** Cross-stream dependencies run on the device (`await_marker`), completions arrive as frames (a frame waiting in a `WorkPool` for its marker, `retire_into`), and CUDA frees that would stall the context wait in [`DeferredCalls`](../../../euhedral-memory/src/deferred.rs).
 
 ## Guides
 

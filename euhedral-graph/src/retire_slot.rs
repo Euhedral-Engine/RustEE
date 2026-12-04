@@ -11,7 +11,6 @@ use std::sync::Arc;
 
 use euhedral_core::frames::FrameBox;
 
-use crate::completions::Wake;
 use crate::sync::{AtomicU64, Ordering, Owned};
 use crate::take_all::{Link, Linked, Sealed, TakeAllStack};
 
@@ -112,12 +111,6 @@ impl RetireSlot {
     /// Readies the slot for another retirement. Only once the last one arrived and was settled, or never armed.
     pub(crate) fn rearm(&self) {
         self.stack.reopen();
-    }
-}
-
-impl Wake for RetireSlot {
-    fn is_ready(&self) -> bool {
-        self.arrived()
     }
 }
 

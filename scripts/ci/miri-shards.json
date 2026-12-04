@@ -195,7 +195,7 @@
   "crate": "euhedral-graph",
   "seeds": 1,
   "commands": [
-   "cargo miri test -p euhedral-graph --lib -- stage_graph::tests::subscriptions_before stage_graph::tests::external_pins stage_graph::tests::a_rebound_run stage_graph::tests::a_cancelled_quantum stage_graph::tests::a_failed_middle_stage stage_graph::tests::a_cpu_middle_stage stage_graph::tests::a_killed_quantum_waits_for_its_ordered stage_graph::tests::a_killed_quantum_waits_for_a_host stage_graph::tests::a_killed_head_lets stage_graph::tests::a_quantum_killed_once stage_graph::tests::a_quantum_killed_with_two stage_graph::tests::a_stage_that_submits_into"
+   "cargo miri test -p euhedral-graph --lib -- stage_graph::tests::subscriptions_before stage_graph::tests::external_pins stage_graph::tests::a_rebound_run stage_graph::tests::a_cancelled_quantum stage_graph::tests::a_failed_middle_stage stage_graph::tests::a_cpu_middle_stage stage_graph::tests::a_killed_quantum_waits_for_a_host stage_graph::tests::a_quantum_killed_with_two stage_graph::tests::a_stage_that_submits_into"
   ]
  },
  {
@@ -213,15 +213,7 @@
   "commands": [
    "cargo miri test -p euhedral-graph --lib -- stage_graph::tests::a_gate_taken_in_run_holds stage_graph::tests::a_gate_taken_in_run_and_released_before stage_graph::tests::a_gate_taken_in_run_may stage_graph::tests::a_gate_taken_in_run_that_ stage_graph::tests::a_gate_taken_in_run_and_released_after stage_graph::tests::a_gate_taken_in_run_by_a_stage_that_killed stage_graph::tests::a_gate_released_by stage_graph::tests::a_gate_never --skip stage_graph::tests::a_gate_taken_in_run_holds_the_stage_until_a_release_from_another_thread_runs_it_once_more",
    "cargo miri test -p euhedral-graph --lib -- stage_graph::tests::a_gate_taken_in_run_by_a_stage_that_answers stage_graph::tests::a_gate_taken_in_run_by_a_stage_that_then_panics",
-   "cargo miri test -p euhedral-graph --lib -- stage_graph::tests::a_gate_taken_in_run_and_spent stage_graph::tests::a_gate_taken_in_run_with_ok stage_graph::tests::a_gate_failed_with stage_graph::tests::a_gate_taken_in_pass_gate stage_graph::tests::a_retry_wake stage_graph::tests::a_kill_while_a_retry_waits completions::tests::a_kept_wake"
-  ]
- },
- {
-  "name": "graph: single-threaded (3a), completions",
-  "crate": "euhedral-graph",
-  "seeds": 1,
-  "commands": [
-   "cargo miri test -p euhedral-graph --lib -- completions::tests::registrations_racing completions::tests::a_request_while completions::tests::a_sweep_that completions::tests::a_consumer_that completions::tests::a_panicking completions::tests::a_late_registration completions::tests::a_marker_registration completions::tests::dropping_ completions::tests::request_and_pull completions::tests::a_pull_hands completions::tests::a_poll_frame completions::tests::the_poll_frame completions::tests::a_reap_of completions::tests::a_query_that completions::tests::two_markers_of_one_ordered_chain completions::tests::a_completed_operation_waits_for_an_earlier completions::tests::a_timer_is_not_part_of_a_chain completions::tests::an_operation_that_has_no_frame completions::tests::a_head_that_panics_in_its_query completions::tests::a_chain_is_looked_at completions::tests::a_cancelled_head_that_can_never completions::tests::a_killed_unordered_entry completions::tests::lateness_of --skip completions::tests::a_consumer_that_panics_leaves_a_request_refused_meanwhile_to_the_next_request --skip completions::tests::a_marker_registration_racing_complete_on_an_unreached_lane_is_not_emitted --skip completions::tests::a_panicking_push_keeps_demand_exact_and_serves_the_request_refused_meanwhile --skip completions::tests::a_request_while_another_thread_hands_out_returns_at_once --skip completions::tests::a_sweep_that_finds_the_poll_held_is_run_by_the_holder_when_it_lets_go --skip completions::tests::registrations_racing_complete_are_each_cancelled_or_emitted_once"
+   "cargo miri test -p euhedral-graph --lib -- stage_graph::tests::a_gate_taken_in_run_and_spent stage_graph::tests::a_gate_taken_in_run_with_ok stage_graph::tests::a_gate_failed_with stage_graph::tests::a_gate_taken_in_pass_gate stage_graph::tests::a_retry_wake stage_graph::tests::a_kill_while_a_retry_waits"
   ]
  },
  {
@@ -258,7 +250,7 @@
   "crate": "euhedral-graph",
   "seeds": 1,
   "commands": [
-   "cargo miri test -p euhedral-graph --lib -- --exact stage_graph::tests::a_completion_edge_whose_marker_query_panics_still_retires_its_quantum stage_graph::tests::a_boundary_wait_whose_marker_query_panics_still_retires_its_quantum stage_graph::tests::an_ordered_hosts_registration_after_complete_is_let_go_and_holds_its_quantum_with_no_dead_letters stage_graph::tests::an_ordered_hosts_refused_registration_is_leaked_and_holds_its_quantum_while_the_host_work_has_not_fired stage_graph::tests::a_host_wait_given_up_while_its_host_work_has_not_fired_is_leaked_and_holds_its_quantum stage_graph::tests::an_ordered_stage_reached_through_an_external_edge_keeps_publish_order stage_graph::tests::an_ordered_stage_frame_refilled_from_an_unordered_one_stays_ordered stage_graph::stepping::a_retirement_the_closed_graph_refuses_reaches_the_dead_letter_handler_on_a_worker stage_graph::stepping::host_work_fired_after_a_forced_complete_reaches_the_dead_letter_handler_on_a_worker stage_graph::stepping::a_retirement_that_arrived_before_the_frame_parked_in_a_closed_graph_reaches_the_dead_letter_handler_on_a_worker stage_graph::stepping::a_dead_frame_the_closed_graph_refuses_is_stranded_not_dropped_on_the_refusing_thread stage_graph::stepping::a_frame_the_dead_letter_handler_drops_while_its_marker_is_unreached_is_let_go_and_keeps_its_quantum stage_graph::stepping::a_frame_the_closed_graph_refuses_with_no_dead_letter_handle_is_let_go_and_runs_nothing"
+   "cargo miri test -p euhedral-graph --lib -- --exact stage_graph::tests::a_completion_edge_whose_marker_query_panics_still_retires_its_quantum stage_graph::tests::a_boundary_wait_whose_marker_query_panics_still_retires_its_quantum stage_graph::stepping::a_retirement_the_closed_graph_refuses_reaches_the_dead_letter_handler_on_a_worker stage_graph::stepping::host_work_fired_after_a_forced_complete_reaches_the_dead_letter_handler_on_a_worker stage_graph::stepping::a_retirement_that_arrived_before_the_frame_parked_in_a_closed_graph_reaches_the_dead_letter_handler_on_a_worker stage_graph::stepping::a_dead_frame_the_closed_graph_refuses_is_stranded_not_dropped_on_the_refusing_thread stage_graph::stepping::a_frame_the_dead_letter_handler_drops_while_its_marker_is_unreached_is_let_go_and_keeps_its_quantum stage_graph::stepping::a_frame_the_closed_graph_refuses_with_no_dead_letter_handle_is_let_go_and_runs_nothing"
   ]
  },
  {
@@ -291,7 +283,7 @@
   "crate": "euhedral-graph",
   "seeds": 16,
   "commands": [
-   "cargo miri test -p euhedral-graph --lib -- --exact completions::tests::a_consumer_that_panics_leaves_a_request_refused_meanwhile_to_the_next_request completions::tests::a_marker_registration_racing_complete_on_an_unreached_lane_is_not_emitted completions::tests::a_panicking_push_keeps_demand_exact_and_serves_the_request_refused_meanwhile completions::tests::a_request_while_another_thread_hands_out_returns_at_once completions::tests::a_sweep_that_finds_the_poll_held_is_run_by_the_holder_when_it_lets_go completions::tests::registrations_racing_complete_are_each_cancelled_or_emitted_once stage_graph::tests::quanta_started_on_four_threads_retire_once_each_while_the_pool_serves_them lanes::tests::a_fixed_placement_is_a_function_of_the_stage_whichever_thread_asks sequencer::tests::offers_from_many_threads_conclude_in_the_order_they_were_offered"
+   "cargo miri test -p euhedral-graph --lib -- --exact stage_graph::tests::quanta_started_on_four_threads_retire_once_each_while_the_pool_serves_them lanes::tests::a_fixed_placement_is_a_function_of_the_stage_whichever_thread_asks sequencer::tests::offers_from_many_threads_conclude_in_the_order_they_were_offered"
   ]
  },
  {

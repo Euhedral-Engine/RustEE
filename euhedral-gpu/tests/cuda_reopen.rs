@@ -10,18 +10,12 @@
 
 mod common;
 
-use euhedral_core::generics::AbstractExecutor;
-use euhedral_core::impls::DefaultExecutor;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use common::cuda_support::wait_until;
-use euhedral_core::frames::RunnableFrame;
-use euhedral_core::generics::LatticeSource;
 use euhedral_gpu::cuda::{CudaGpu, CudaModule, Nvrtc};
 use euhedral_gpu::{Args, CompileOptions, Gpu, LaneEnqueue, Launch, Module, Stream, StreamOptions};
-use euhedral_graph::Completions;
 use euhedral_memory::cuda::{DeviceMemory, Driver, PinnedHost};
 use euhedral_memory::{Backend, LocationId};
 
@@ -116,33 +110,8 @@ fn round(gpu: Arc<CudaGpu>, module: CudaModule, driver: &Driver) -> Duration {
         })
         .unwrap();
     let copied = streams[1].mark().unwrap();
-    let completions = Completions::new(&pool);
-    let emitted = Arc::new(AtomicU32::new(0));
-    completions
-        .after_marker(
-            copied,
-            RunnableFrame::new(1, {
-                let emitted = emitted.clone();
-                Arc::new(move || {
-                    emitted.fetch_add(1, Ordering::AcqRel);
-                })
-            })
-            .into_box(),
-        )
-        .unwrap();
-    // The test thread is the worker: it polls until the marker is reached and its frame has run.
-    assert!(wait_until(Duration::from_secs(30), || {
-        completions.reap();
-        completions.pull(
-            &mut |frame| {
-                DefaultExecutor::new().run(frame);
-            },
-            &mut |_| false,
-            u64::MAX,
-        );
-        completions.pending() == 0
-    }));
-    assert_eq!(emitted.load(Ordering::Acquire), 1);
+    // The test thread polls until the marker is reached.
+    assert!(wait_until(Duration::from_secs(30), || pool.reached(copied)));
     let x_ref: &[f32] = x;
     // SAFETY: the copy that wrote this block is done (the marker was reached).
     let y = unsafe { std::slice::from_raw_parts(y_host.addr as *const f32, N) };
@@ -154,13 +123,10 @@ fn round(gpu: Arc<CudaGpu>, module: CudaModule, driver: &Driver) -> Duration {
         "the kernel's output after an open is the CPU's, bit for bit"
     );
 
-    // Release, in the documented order. Registrations are emitted (`pending() == 0`); complete the source; drop the
-    // pool; then everything else that holds the device; the gpu last.
+    // Release, in the documented order: drop the pool; then everything else that holds the device; the gpu last.
     let start = Instant::now();
-    LatticeSource::complete(&*completions);
     drop(streams);
     drop(pool);
-    drop(completions);
     // SAFETY: the copies that used the blocks ended (the marker was reached) and the streams are gone.
     unsafe {
         pinned.free(x_host);

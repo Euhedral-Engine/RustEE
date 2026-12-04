@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use common::cuda_support::{Pinned, device_word, gpu, module, wait_until};
 use euhedral_core::frames::Failure;
-use euhedral_core::frames::{DummyFrame, FrameBox};
+use euhedral_core::frames::FrameBox;
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_data_structures::queues::{Consumer, MpmcQueue, Multi, Producer};
 use euhedral_gpu::cuda::{CudaKernel, CudaQueue};
@@ -27,9 +27,8 @@ use euhedral_gpu::{
     open_shared_lanes,
 };
 use euhedral_graph::{
-    Clock, Completions, DEFAULT_RETRY_BACKSTOP, EdgeKind, GraphRuntime, LaneControl, LaneId,
-    QuantumOutcome, RetireSlot, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageSpec,
-    Submitted,
+    Clock, DEFAULT_RETRY_BACKSTOP, EdgeKind, GraphRuntime, LaneControl, LaneId, QuantumOutcome,
+    RetireSlot, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageSpec, Submitted,
 };
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -156,15 +155,11 @@ impl LatticeReceiver for Collect {
     fn on_error(&self, _: Failure) {}
 }
 
-/// A frame the graph's source holds, else one of the completions; else a request of the source, which delivers its
+/// A frame the graph's source holds; else a request of the source, which delivers its
 /// frame to the receiver's queue.
-fn refill(source: &dyn LatticeSource, completions: &Completions) -> Option<FrameBox> {
+fn refill(source: &dyn LatticeSource) -> Option<FrameBox> {
     let mut frame = None;
     source.pull(&mut |f| frame = Some(f), &mut |_| false, 1);
-    if frame.is_none() {
-        completions.reap();
-        completions.pull(&mut |f| frame = Some(f), &mut |_| false, 1);
-    }
     if frame.is_none() {
         source.request(1);
     }
@@ -248,18 +243,15 @@ fn stages_submit_on_their_lanes_and_the_boundary_covers_both() {
     let axpb = module.kernel("axpb").unwrap();
     let spin = module.kernel("spin").unwrap();
     let lanes = lanes(&gpu, 2);
-    let completions = Completions::new(&lanes.queues);
     let queue = MpmcQueue::<FrameBox>::bounded(1024);
     let frames: Consumer<FrameBox, Multi> = queue.consumer();
     let mut spec = StageGraphSpec::new();
     let first = spec.stage(StageSpec {
         name: "set",
-        ordered: None,
         lanes: vec![LaneId(0)],
     });
     let second = spec.stage(StageSpec {
         name: "double",
-        ordered: None,
         lanes: vec![LaneId(1)],
     });
     spec.edge(first, second, EdgeKind::Submission).unwrap();
@@ -281,7 +273,6 @@ fn stages_submit_on_their_lanes_and_the_boundary_covers_both() {
             }),
         ],
         GraphRuntime {
-            completions: completions.clone(),
             lanes: lanes.pool.clone(),
             clock: Clock::wall(),
             retries: Arc::default(),
@@ -298,13 +289,8 @@ fn stages_submit_on_their_lanes_and_the_boundary_covers_both() {
     let done = Arc::new(AtomicBool::new(false));
     let workers: Vec<_> = (0..4)
         .map(|_| {
-            let (frames, completions, source, gate, done) = (
-                frames.clone(),
-                completions.clone(),
-                source.clone(),
-                gate.clone(),
-                done.clone(),
-            );
+            let (frames, source, gate, done) =
+                (frames.clone(), source.clone(), gate.clone(), done.clone());
             std::thread::spawn(move || {
                 while !done.load(Ordering::Acquire) {
                     if let Some(frame) = frames.poll() {
@@ -314,7 +300,7 @@ fn stages_submit_on_their_lanes_and_the_boundary_covers_both() {
                     // One thread at a time is inside the source.
                     let frame = {
                         let _one = lock(&gate);
-                        refill(&*source, &completions)
+                        refill(&*source)
                     };
                     match frame {
                         Some(frame) => run_frame(frame),
@@ -422,22 +408,11 @@ fn a_retirement_slot_is_settled_in_a_frame_after_the_work_before_it() {
     .unwrap();
     let slot = Arc::new(RetireSlot::new());
     lane.notify_retired(&slot).unwrap();
-    let completions = Completions::new(&lanes.queues);
-    completions
-        .after_retired(slot.clone(), DummyFrame::boxed())
-        .unwrap();
-    let mut frames = Vec::new();
-    assert!(wait_until(Duration::from_secs(20), || {
-        completions.reap();
-        completions.pull(&mut |f| frames.push(f), &mut |_| false, 8);
-        !frames.is_empty()
-    }));
-    assert_eq!(frames.len(), 1, "the continuation is a frame");
+    assert!(wait_until(Duration::from_secs(20), || slot
+        .status()
+        .is_some()));
     assert_eq!(slot.status(), Some(0));
     assert_eq!(lane.confirm_retired(0).map(|e| e.to_string()), None);
-    completions.reap();
-    completions.pull(&mut |f| frames.push(f), &mut |_| false, 8);
-    assert_eq!(frames.len(), 1, "once");
 }
 
 /// A stage holds a value for its work and releases it in its `retired` hook, which runs once the quantum's device work
@@ -448,18 +423,15 @@ fn what_stages_hold_is_released_by_their_hooks_once_per_quantum() {
     let Some(module) = module(&gpu) else { return };
     let spin = module.kernel("spin").unwrap();
     let lanes = lanes(&gpu, 2);
-    let completions = Completions::new(&lanes.queues);
     let queue = MpmcQueue::<FrameBox>::bounded(1024);
     let frames: Consumer<FrameBox, Multi> = queue.consumer();
     let mut spec = StageGraphSpec::new();
     let first = spec.stage(StageSpec {
         name: "one",
-        ordered: None,
         lanes: vec![LaneId(0)],
     });
     let second = spec.stage(StageSpec {
         name: "two",
-        ordered: None,
         lanes: vec![LaneId(1)],
     });
     spec.edge(first, second, EdgeKind::Submission).unwrap();
@@ -516,7 +488,6 @@ fn what_stages_hold_is_released_by_their_hooks_once_per_quantum() {
         spec,
         stages,
         GraphRuntime {
-            completions: completions.clone(),
             lanes: lanes.pool.clone(),
             clock: Clock::wall(),
             retries: Arc::default(),
@@ -533,13 +504,8 @@ fn what_stages_hold_is_released_by_their_hooks_once_per_quantum() {
     let done = Arc::new(AtomicBool::new(false));
     let workers: Vec<_> = (0..4)
         .map(|_| {
-            let (frames, completions, source, gate, done) = (
-                frames.clone(),
-                completions.clone(),
-                source.clone(),
-                gate.clone(),
-                done.clone(),
-            );
+            let (frames, source, gate, done) =
+                (frames.clone(), source.clone(), gate.clone(), done.clone());
             std::thread::spawn(move || {
                 while !done.load(Ordering::Acquire) {
                     if let Some(frame) = frames.poll() {
@@ -549,7 +515,7 @@ fn what_stages_hold_is_released_by_their_hooks_once_per_quantum() {
                     // One thread at a time is inside the source.
                     let frame = {
                         let _one = lock(&gate);
-                        refill(&*source, &completions)
+                        refill(&*source)
                     };
                     match frame {
                         Some(frame) => run_frame(frame),

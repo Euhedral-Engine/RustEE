@@ -4,7 +4,7 @@
 
 ## Defining a Graph (`StageGraphSpec`)
 
-Construct a [`StageGraphSpec<Q, L>`](../../../euhedral-graph/src/stage_graph.rs), add stages with `StageSpec`, connect edges, build with [`GraphRuntime<L>`](../../../euhedral-graph/src/stage_graph.rs) (the sink, `Completions`, `LanePool<L>`, `Placement` and `retry_backstop`), and supply a terminal `retire: Fn(Q, QuantumOutcome)` callback.
+Construct a [`StageGraphSpec<Q, L>`](../../../euhedral-graph/src/stage_graph.rs), add stages with `StageSpec`, connect edges, build with [`GraphRuntime<L>`](../../../euhedral-graph/src/stage_graph.rs) (the sink, `LanePool<L>`, `Placement` and `retry_backstop`), and supply a terminal `retire: Fn(Q, QuantumOutcome)` callback.
 
 ### Edges, Lane Placement, and Stage Routing
 
@@ -13,8 +13,8 @@ Construct a [`StageGraphSpec<Q, L>`](../../../euhedral-graph/src/stage_graph.rs)
 | **Submission edge** | `EdgeKind::Submission` | The successor starts as soon as the predecessor submits. Cross-lane order is kept on the device via `cx.waits()`. |
 | **Completion edge** | `EdgeKind::Completion` | The successor waits until the predecessor's device work retires and any returned host `Ready` token completes. |
 | **External edge** | [`ExternalEdge`](../../../euhedral-graph/src/stage_graph.rs) at `start(...)` | Makes a stage of the new quantum depend on a stage of an earlier quantum held by a [`QuantumRef`](../../../euhedral-graph/src/stage_graph.rs). Accepts any `IntoIterator<Item = ExternalEdge>`. |
-| **Ordered stage** | `StageSpec::ordered` | This stage runs one quantum at a time, in publish order. |
-| **Locality policy** | `StageGraphSpec::set_routing_policy` | Sets `SocketLocal` or `CacheLocal` on **unordered** stages so dependent stages stay on one core or socket. Combining a non-`Anywhere` policy with an ordered stage is refused with `GraphError::OrderedRoutingPolicy`. |
+| **Order** | (none) | A quantum's own steps run in order. Quanta are not ordered against each other, whatever their routing hash: restore an order with a [`Sequencer`](sequencing.md). |
+| **Locality policy** | `StageGraphSpec::set_routing_policy` | Sets `SocketLocal` or `CacheLocal` on stages so dependent stages stay on one core or socket. |
 | **Lane selection** | [`Placement`](../../../euhedral-graph/src/lanes.rs) | Chooses the lane of a stage that continues no lane: `Placement::Random` (the default) or `Placement::Fixed(f)`. A root stage uses the home lane. Any other stage continues its predecessor's lane. `LanePool::with_reserved_lanes` keeps dedicated lanes out of the choice. |
 
 Unknown `StageId` values passed to `edge`, `validate`, or `start` return a typed `GraphError` or `StartError` rather than panicking.
@@ -41,5 +41,5 @@ Inside `Stage::run(&self, quantum: &Q, cx: &StageCx<'_, L>) -> Result<Submitted,
 
 ## Shutdown
 
-- **Drain before completing `Completions`.** Stop starting quanta and wait for `graph.live() == 0` before `Completions::complete()`. Completing earlier makes `Completions` refuse the graph's retirement and host waits, and `live()` stays above `0`.
-- **Drop order.** Stage owners can rely on stage fields dropping after the graph has released its `LanePool`, provided `Completions` was completed first.
+- **Drain before closing.** Stop starting quanta and wait for `graph.live() == 0` before `graph.complete()` or closing the lattice. Closing earlier makes the graph's pool refuse its retirement and host waits, and `live()` stays above `0`.
+- **Drop order.** Stage owners can rely on stage fields dropping after the graph has released its `LanePool`.
