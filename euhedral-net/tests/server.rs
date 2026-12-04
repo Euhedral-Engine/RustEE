@@ -389,7 +389,6 @@ impl TestService {
         rx
     }
 
-    #[cfg(feature = "http2")]
     fn set_parked_gate(&self) -> mpsc::Receiver<ServerStreamSender> {
         let (tx, rx) = mpsc::channel();
         *self.inner.gates.parked_sender.lock().unwrap() = Some(tx);
@@ -642,7 +641,12 @@ impl HttpService for TestService {
                         if let Some(tx) = self.inner.gates.hung_stream_open.lock().unwrap().take() {
                             let _ = tx.send(());
                         }
-                        std::mem::forget(sender);
+                        // A test that wants the stream's sender takes it; otherwise it stays hung.
+                        if let Some(tx) = self.inner.gates.parked_sender.lock().unwrap().take() {
+                            let _ = tx.send(sender);
+                        } else {
+                            std::mem::forget(sender);
+                        }
                         Ok(())
                     }
                     "/parked" => {
@@ -2244,6 +2248,7 @@ fn step_clock_stop_policy_escalates_hung_stream_at_exact_drain_limit() {
     let clock = StepClock::new();
     let service = TestService::new();
     let (open_rx, drain_rx, cancel_rx) = service.set_hung_stream_gates();
+    let sender_rx = service.set_parked_gate();
 
     let drain_limit = Duration::from_secs(5);
     let mut cfg = tcp_config(loopback_ephemeral());
@@ -2268,6 +2273,7 @@ fn step_clock_stop_policy_escalates_hung_stream_at_exact_drain_limit() {
     .unwrap();
 
     recv_patience(&open_rx, "hung stream open");
+    let sender = recv_patience(&sender_rx, "hung stream sender");
     let mut buf = Vec::new();
     let head = h1_read_head(&mut tcp, &mut buf);
     assert_eq!(head.status, 200);
@@ -2285,8 +2291,15 @@ fn step_clock_stop_policy_escalates_hung_stream_at_exact_drain_limit() {
     // The drain_limit deadline is taken before on_drain is signalled.
     recv_patience(&drain_rx, "hung stream on_drain notification");
 
-    // Advance virtual clock just short of drain_limit: must NOT escalate yet.
+    // Advance virtual clock just short of drain_limit: must NOT escalate yet. A piece sent on the
+    // stream after the advance reaches the client only through a visit of the shard, which would
+    // have escalated by then had the deadline been armed early.
     clock.advance_by(drain_limit - Duration::from_millis(1));
+    sender
+        .send_pieces(PieceChain::single(Piece::from_static(b"tick:")))
+        .expect("send a piece after the advance");
+    let (tick, _) = h1_read_next_chunk(&mut tcp, &mut buf);
+    assert_eq!(tick.as_deref(), Some(b"tick:".as_slice()));
     assert!(
         cancel_rx.try_recv().is_err(),
         "must not cancel before drain_limit"
@@ -2433,17 +2446,29 @@ fn h3_stop_policy_escalates_hung_stream_at_exact_drain_limit() {
         stop_linger_limit: Duration::ZERO,
         signal_active_streams: true,
     };
+    let sender_rx = service.set_parked_gate();
     let rig = ServerRig::start_stepped(cfg, service, Arc::clone(&clock));
     let mut client = H3LoopbackClient::connect(rig.udp_addr(), ca);
 
-    client.send_request(Method::Get, "/hung-stream", true);
+    let stream = client.send_request(Method::Get, "/hung-stream", true);
     client.drive_until("hung stream open", |_| open_rx.try_recv().is_ok());
+    let sender = recv_patience(&sender_rx, "hung stream sender");
     let (stopped_frame, stopped_rx) = SignalFrame::pair();
     rig.handle.stop(stopped_frame);
     // The drain deadline is taken before the stream is told to drain.
     client.drive_until("hung stream on_drain", |_| drain_rx.try_recv().is_ok());
 
+    // A piece sent after the advance reaches the client only through a visit of the endpoint,
+    // which would have escalated by then had the deadline been armed early.
     clock.advance_by(drain_limit - Duration::from_millis(1));
+    sender
+        .send_pieces(PieceChain::single(Piece::from_static(b"tick:")))
+        .expect("send a piece after the advance");
+    client.drive_until("a piece sent after the advance", |c| {
+        c.streams
+            .get(&stream)
+            .is_some_and(|s| s.body.ends_with(b"tick:"))
+    });
     assert!(
         cancel_rx.try_recv().is_err(),
         "must not cancel before drain_limit"

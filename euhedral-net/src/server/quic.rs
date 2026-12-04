@@ -549,8 +549,17 @@ impl<H: HttpService> QuicEndpointSource<H> {
         }
         self.events_pending.swap(0, Ordering::AcqRel);
 
+        // A visit takes the events queued when it starts and the timeouts due by then, so a stream of posts
+        // cannot hold a timeout back. What is left waits for the next visit.
+        let started = state.now();
+        let queued_control = state.control_rx.size_long();
+        let queued_frame = state.frame_control_rx.size_long();
+
         // 1. Drain non-refusable ControlInbox events first.
-        while let Some(ev) = state.control_rx.poll() {
+        for _ in 0..queued_control {
+            let Some(ev) = state.control_rx.poll() else {
+                break;
+            };
             match ev {
                 QuicControl::Start => {
                     self.arm_udp_recv(&mut state, None);
@@ -579,7 +588,10 @@ impl<H: HttpService> QuicEndpointSource<H> {
         }
 
         // 2. Drain non-refusable frame ControlEvents.
-        while let Some(ev) = state.frame_control_rx.poll() {
+        for _ in 0..queued_frame {
+            let Some(ev) = state.frame_control_rx.poll() else {
+                break;
+            };
             match ev {
                 ControlEvent::StreamCreditReplenished { token } => {
                     self.on_stream_credit(&mut state, token);
@@ -600,7 +612,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
         }
 
         // Timeouts run after the events queued before their deadline.
-        self.fire_timeouts(&mut state);
+        self.fire_timeouts(&mut state, started);
 
         // 3. Drain bounded batch of OutboundCmd items.
         let batch_limit = state
@@ -877,8 +889,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
     }
 
     /// Runs the timeouts whose deadline has passed and whose generation the endpoint still holds.
-    fn fire_timeouts(self: &Arc<Self>, state: &mut QuicState<H>) {
-        let now = state.now();
+    fn fire_timeouts(self: &Arc<Self>, state: &mut QuicState<H>, now: Instant) {
         while let Some(timer) = state.timeouts.pop_due(now) {
             match timer {
                 QuicTimer::Endpoint(generation)

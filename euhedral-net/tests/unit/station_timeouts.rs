@@ -10,6 +10,8 @@ use super::*;
 
 /// The generation of an event posted to the inbox rather than armed.
 const REPLY: u64 = u64::MAX - 1;
+/// The generation of an event that posts another one while it has feeds left.
+const FEED: u64 = u64::MAX - 2;
 
 /// An owner that keeps one live generation, as the sources do: an event of any other
 /// generation is ignored.
@@ -18,6 +20,10 @@ struct Owner {
     live: AtomicU64,
     /// The tags of the events that ran since the last `take_fired`, in order, two digits each.
     fired: AtomicU32,
+    feeds_left: AtomicU32,
+    fed: AtomicU32,
+    /// How many feeds had run when a timeout last ran.
+    fed_at_timeout: AtomicU32,
 }
 
 impl Owner {
@@ -36,11 +42,22 @@ impl Drive for Owner {
     }
 
     fn run(self: &Arc<Self>, (generation, tag): (u64, u32)) {
+        if generation == FEED {
+            self.fed.fetch_add(1, Ordering::Relaxed);
+            if self.feeds_left.load(Ordering::Relaxed) > 0 {
+                self.feeds_left.fetch_sub(1, Ordering::Relaxed);
+                self.station.post((FEED, 0));
+            }
+            return;
+        }
         if generation == REPLY {
             // A reply answers the timeout: it cancels it.
             self.live.store(u64::MAX, Ordering::Relaxed);
         } else if self.live.load(Ordering::Relaxed) != generation {
             return;
+        } else {
+            self.fed_at_timeout
+                .store(self.fed.load(Ordering::Relaxed), Ordering::Relaxed);
         }
         let trail = self.fired.load(Ordering::Relaxed);
         self.fired.store(trail * 100 + tag, Ordering::Relaxed);
@@ -105,6 +122,9 @@ impl Rig {
             station: Station::new(me.clone(), Clock::stepped(Arc::clone(&clock))),
             live: AtomicU64::new(u64::MAX),
             fired: AtomicU32::new(0),
+            feeds_left: AtomicU32::new(0),
+            fed: AtomicU32::new(0),
+            fed_at_timeout: AtomicU32::new(u32::MAX),
         });
         let queue = MpscQueue::<FrameBox>::with_pool(16, 2);
         let frames = queue.consumer();
@@ -195,5 +215,21 @@ fn an_event_posted_before_the_deadline_runs_before_the_timeout() {
         rig.take_fired(),
         5,
         "the timeout ran before the queued reply"
+    );
+}
+
+#[test]
+fn a_stream_of_posts_does_not_hold_a_timeout_back() {
+    const FEEDS: u32 = 50;
+    let mut rig = Rig::new();
+    rig.owner.arm(STEP, 7);
+    rig.owner.feeds_left.store(FEEDS, Ordering::Relaxed);
+    rig.owner.station.post((FEED, 0));
+    rig.clock.advance_by(STEP);
+    rig.visit();
+    assert_eq!(rig.take_fired(), 7, "the timeout waited for the stream");
+    assert!(
+        rig.owner.fed_at_timeout.load(Ordering::Relaxed) <= 1,
+        "the timeout ran after the stream's later posts"
     );
 }

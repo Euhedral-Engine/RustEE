@@ -1088,6 +1088,28 @@ fn http3_quic_four_shapes_and_single_connection_multiplexing() {
 // Incremental Streaming Delivery & Read-To-Close Tests
 // ---------------------------------------------------------------------------
 
+/// A call whose reply proves the client's source was visited after it was made.
+fn barrier_call<P: RetryPolicy>(rig: &Rig<P>, addr: SocketAddr) {
+    let (h, brx) = CollectHandler::pair();
+    let req = RequestHead::new(Method::Post, Piece::from_static(b"/echo"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").unwrap());
+    let opts = CallOptions::default()
+        .with_explicit_addr(addr)
+        .with_alpn(AlpnPreference::Http1Only);
+    let _c = rig
+        .client
+        .unary(
+            req,
+            PieceChain::single(Piece::from_static(b"sync")),
+            opts,
+            h,
+        )
+        .unwrap();
+    let resp = recv_patience(&brx, "barrier reply").expect("barrier ok");
+    assert_eq!(resp.body, b"sync");
+}
+
 #[test]
 fn a_call_deadline_fires_at_its_deadline_and_not_before() {
     const DEADLINE: Duration = Duration::from_secs(5);
@@ -1127,6 +1149,7 @@ fn a_call_deadline_fires_at_its_deadline_and_not_before() {
     let _sender = recv_patience(&sender_rx, "gated server sender");
     recv_patience(&first_piece_rx, "first piece");
     clock.advance_by(DEADLINE - Duration::from_millis(1));
+    barrier_call(&rig, addr);
     assert!(done_rx.try_recv().is_err(), "deadline fired early");
     clock.advance_by(Duration::from_millis(1));
     let outcome = recv_patience(&done_rx, "deadline outcome");
@@ -1470,26 +1493,7 @@ fn retry_policy_handles_429_retry_after_with_step_clock_and_401_header_replaceme
     // A later call is handled after the visit that armed the backoff, so its reply is the sync
     // point for stepping the clock.
     recv_patience(&retry_armed_rx, "429 retry decision");
-    let barrier = || {
-        let (h, brx) = CollectHandler::pair();
-        let req = RequestHead::new(Method::Post, Piece::from_static(b"/echo"))
-            .with_scheme(Scheme::Http)
-            .with_authority(Authority::parse_static("localhost").unwrap());
-        let opts = CallOptions::default()
-            .with_explicit_addr(addr)
-            .with_alpn(AlpnPreference::Http1Only);
-        let _c = rig
-            .client
-            .unary(
-                req,
-                PieceChain::single(Piece::from_static(b"sync")),
-                opts,
-                h,
-            )
-            .unwrap();
-        let resp = recv_patience(&brx, "barrier reply").expect("barrier ok");
-        assert_eq!(resp.body, b"sync");
-    };
+    let barrier = || barrier_call(&rig, addr);
     barrier();
     assert!(rx.try_recv().is_err(), "retried before the backoff elapsed");
     clock.advance_by(Duration::from_millis(999));

@@ -3037,6 +3037,24 @@ mod async_resolver {
             clock: Clock,
             config: DnsResolverConfig,
         ) -> Result<Self, DnsConfigError> {
+            let actor = Self::new_actor(io, sink, clock, config)?;
+
+            if lattice.add_upstream(actor.clone()).is_err() {
+                return Err(DnsConfigError::LatticeAttachFailed);
+            }
+
+            Ok(Self {
+                inner: Arc::new(ResolverHandleInner { actor }),
+            })
+        }
+
+        /// The resolver's source, not yet attached to a lattice.
+        fn new_actor(
+            io: &Arc<AsyncIo>,
+            sink: &Arc<QueueIngestSink>,
+            clock: Clock,
+            config: DnsResolverConfig,
+        ) -> Result<Arc<DnsActor>, DnsConfigError> {
             let snapshot = DnsConfigSnapshot::new(config)?;
             let cfg = snapshot.config();
             let cache = DnsCache::new(cfg.cache_capacity, cfg.min_ttl, cfg.max_ttl);
@@ -3067,14 +3085,7 @@ mod async_resolver {
                     station: Station::new(me.clone(), clock),
                 }
             });
-
-            if lattice.add_upstream(actor.clone()).is_err() {
-                return Err(DnsConfigError::LatticeAttachFailed);
-            }
-
-            Ok(Self {
-                inner: Arc::new(ResolverHandleInner { actor }),
-            })
+            Ok(actor)
         }
 
         /// Publishes a new validated immutable [`DnsConfigSnapshot`] via the resolver's
@@ -3170,6 +3181,12 @@ mod async_resolver {
                 .field("stopped", &self.is_stopped())
                 .finish()
         }
+    }
+
+    // `#[path]` cannot name a file from inside this inline module, so the file is included.
+    #[cfg(test)]
+    mod timeout_tests {
+        include!("../tests/unit/dns_timeouts.rs");
     }
 }
 

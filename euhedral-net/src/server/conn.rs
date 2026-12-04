@@ -14,7 +14,7 @@ use std::os::fd::AsRawFd;
 use std::os::windows::io::AsRawSocket;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::generics::{
@@ -761,9 +761,18 @@ impl<H: HttpService> ConnGroupSource<H> {
         }
         self.events_pending.swap(0, Ordering::AcqRel);
 
+        // A visit takes the events queued when it starts and the timeouts due by then, so a stream of posts
+        // cannot hold a timeout back. What is left waits for the next visit.
+        let started = state.clock.now();
+        let queued_control = state.control_rx.size_long();
+        let queued_frame = state.frame_control_rx.size_long();
+
         let mut touched: Vec<usize> = Vec::new();
         // 1. Drain non-refusable ControlInbox events first.
-        while let Some(ev) = state.control_rx.poll() {
+        for _ in 0..queued_control {
+            let Some(ev) = state.control_rx.poll() else {
+                break;
+            };
             match ev {
                 ShardControl::AcceptSocket(sock) => {
                     if let Some(slot) = self.on_accept_socket(&mut state, sock) {
@@ -822,7 +831,10 @@ impl<H: HttpService> ConnGroupSource<H> {
         }
 
         // 2. Drain non-refusable frame ControlEvents (credits, failures, cancellations).
-        while let Some(ev) = state.frame_control_rx.poll() {
+        for _ in 0..queued_frame {
+            let Some(ev) = state.frame_control_rx.poll() else {
+                break;
+            };
             match ev {
                 ControlEvent::StreamCreditReplenished { token } => {
                     let slot = token.conn_slot() as usize;
@@ -851,7 +863,7 @@ impl<H: HttpService> ConnGroupSource<H> {
         }
 
         // Timeouts run after the events queued before their deadline.
-        self.fire_timeouts(&mut state, &mut touched);
+        self.fire_timeouts(&mut state, started, &mut touched);
 
         // 3. Drain bounded batch of OutboundCmd items.
         let batch_limit = state
@@ -1068,8 +1080,7 @@ impl<H: HttpService> ConnGroupSource<H> {
     }
 
     /// Runs the timeouts whose deadline has passed and whose generation the shard still holds.
-    fn fire_timeouts(&self, state: &mut ShardState<H>, touched: &mut Vec<usize>) {
-        let now = state.clock.now();
+    fn fire_timeouts(&self, state: &mut ShardState<H>, now: Instant, touched: &mut Vec<usize>) {
         while let Some(timer) = state.timeouts.pop_due(now) {
             match timer {
                 ShardTimer::GoAwayGrace(generation) if state.goaway_grace == Some(generation) => {

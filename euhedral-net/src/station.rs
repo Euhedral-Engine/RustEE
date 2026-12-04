@@ -11,8 +11,9 @@
 //! rules in the `LatticeSource` documentation hold: `pull` hands out nothing, the key leaves only through
 //! `request`, and nothing in the owner's visits is heavy.
 //!
-//! A station also keeps the owner's timeouts ([`Station::arm`]): the key runs the events whose deadline has passed
-//! after the inbox is empty, so an event posted before a deadline runs before the timeout.
+//! A station also keeps the owner's timeouts ([`Station::arm`]): a visit runs the events queued when it
+//! starts, then the timeouts due by then. An event posted before a deadline runs before the timeout, and a stream of
+//! posts cannot hold a timeout back.
 //!
 //! A station completes with its owner ([`Station::complete`]): the lattice then lets go of the source. Events
 //! pushed after that are never run.
@@ -58,6 +59,12 @@ pub(crate) trait Drive: Send + Sync + 'static {
 struct Inbox<E> {
     events: Consumer<E, Single>,
     timeouts: Timeouts<E>,
+}
+
+/// The bounds of one visit of the key.
+struct Visit {
+    now: Instant,
+    queued: u64,
 }
 
 /// The inbox, the key and the downstream of one source.
@@ -107,15 +114,29 @@ impl<T: Drive> Station<T> {
         self.inbox.enter().timeouts.arm(at, event_of)
     }
 
-    /// The next event for the key: one from the inbox, else one whose deadline has passed. The entry is
-    /// dropped before `run`, which may arm.
-    fn next_event(&self) -> Option<T::Event> {
-        let mut inbox = self.inbox.enter();
-        if let Some(event) = inbox.events.poll() {
-            return Some(event);
-        }
+    /// What one visit does: the events queued when it starts, then the timeouts due by then. The count is read
+    /// after the instant, so an event queued before a deadline is in it.
+    fn begin_visit(&self) -> Visit {
+        let inbox = self.inbox.enter();
         let now = self.clock.now();
-        inbox.timeouts.pop_due(now)
+        Visit {
+            now,
+            queued: inbox.events.size_long(),
+        }
+    }
+
+    /// The next event of the visit: one queued at its start, else one whose deadline had passed at its start.
+    /// The entry is dropped before `run`, which may arm.
+    fn next_event(&self, visit: &mut Visit) -> Option<T::Event> {
+        let mut inbox = self.inbox.enter();
+        if visit.queued > 0 {
+            visit.queued -= 1;
+            if let Some(event) = inbox.events.poll() {
+                return Some(event);
+            }
+            visit.queued = 0;
+        }
+        inbox.timeouts.pop_due(visit.now)
     }
 
     /// The source's `add_downstream`.
@@ -191,7 +212,8 @@ impl<T: Drive> Frame for Key<T> {
             return Ok(());
         };
         // The key is one, and it is away while this runs: the entry cannot find the cell taken.
-        while let Some(event) = owner.station().next_event() {
+        let mut visit = owner.station().begin_visit();
+        while let Some(event) = owner.station().next_event(&mut visit) {
             owner.run(event);
         }
         Ok(())

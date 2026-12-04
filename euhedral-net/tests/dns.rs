@@ -84,34 +84,21 @@ struct Fixture {
     lattice: Arc<ControlPlaneLattice>,
     io: Arc<AsyncIo>,
     sink: Arc<QueueIngestSink>,
-    clock: Clock,
 }
 
 impl Fixture {
     fn new() -> Self {
-        let clock = Clock::wall();
         let lattice = start_lattice();
         let io = AsyncIo::open().unwrap();
         let sink = Arc::new(QueueIngestSink::new());
         lattice.add_upstream(io.clone()).unwrap();
         lattice.add_upstream(sink.delegate()).unwrap();
-        Self {
-            lattice,
-            io,
-            sink,
-            clock,
-        }
+        Self { lattice, io, sink }
     }
 
     fn start_resolver(&self, config: DnsResolverConfig) -> AsyncDnsResolver {
-        AsyncDnsResolver::start(
-            &self.lattice,
-            &self.io,
-            &self.sink,
-            self.clock.clone(),
-            config,
-        )
-        .expect("start AsyncDnsResolver")
+        AsyncDnsResolver::start(&self.lattice, &self.io, &self.sink, Clock::wall(), config)
+            .expect("start AsyncDnsResolver")
     }
 
     fn resolve(
