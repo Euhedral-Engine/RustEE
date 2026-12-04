@@ -62,10 +62,16 @@ impl DeadLetterHandle {
     /// Gives up `frame`, to be handed to the handler on a worker.
     ///
     /// Never refuses: a dead frame, or one sent after the sink completed, is dropped. Callable from
-    /// any thread, including a `Drop`.
+    /// any thread, including a `Drop`. A caller that must not drop the frame uses [`try_send`](Self::try_send).
     pub fn send(&self, frame: FrameBox, reason: DeadLetterReason) {
+        drop(self.try_send(frame, reason));
+    }
+
+    /// Gives up `frame` like [`send`](Self::send), but hands it back untouched when it is dead or the sink has
+    /// completed, so the caller decides where it ends. Callable from any thread.
+    pub fn try_send(&self, frame: FrameBox, reason: DeadLetterReason) -> Result<(), FrameBox> {
         if !frame.is_alive() {
-            return;
+            return Err(frame);
         }
         // The wrapper's own switch, never the frame's: killing a wrapper must not kill the frame's job.
         let mut header = FrameHeader::with_kill_switch(0, Some(Arc::new(AtomicBool::new(false))));
@@ -77,8 +83,14 @@ impl DeadLetterHandle {
                 handler: self.handler.clone(),
             },
         );
-        // A completed sink hands the wrapper back; dropping it drops the frame plainly.
-        drop(self.sink.offer(wrapper));
+        // A completed sink hands the wrapper back; the frame is taken out of it.
+        self.sink.offer(wrapper).map_err(|mut wrapper| {
+            wrapper
+                .downcast_mut::<DeadLetterFrame>()
+                .and_then(|body| body.letter.take())
+                .map(|(frame, _)| frame)
+                .expect("the wrapper made above holds its letter")
+        })
     }
 }
 

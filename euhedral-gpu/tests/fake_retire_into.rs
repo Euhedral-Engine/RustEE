@@ -312,3 +312,29 @@ fn a_continuation_frame_the_sink_refuses_goes_to_the_dead_letter_handler() {
     );
     assert_eq!(ran.load(Ordering::Relaxed), 0);
 }
+
+#[test]
+fn a_continuation_is_leaked_not_dropped_when_the_sink_and_the_dead_letter_queue_both_completed() {
+    let gpu = gpu_with_fault();
+    let sink = Arc::new(QueueIngestSink::new());
+    let letters = Arc::new(QueueIngestSink::new());
+    let handle = DeadLetterHandle::new(letters.clone(), |_, _| {});
+    let drops = Arc::new(AtomicUsize::new(0));
+    retire_into_with(
+        stream(&gpu),
+        Probe(drops.clone()),
+        &sink,
+        Some(&handle),
+        |_, _probe, _| RunnableFrame::new(1, Arc::new(|| {})).into_box(),
+    )
+    .unwrap();
+    sink.complete();
+    letters.complete();
+    gpu.run_until_idle();
+    assert_eq!(letters.size(), 0);
+    assert_eq!(
+        drops.load(Ordering::Relaxed),
+        0,
+        "the state was leaked, not dropped on the device's thread"
+    );
+}
