@@ -14,8 +14,9 @@ mod scratch;
 #[path = "common/skip.rs"]
 mod skip;
 
-use euhedral_core::generics::AbstractExecutor;
-use euhedral_core::impls::DefaultExecutor;
+#[path = "common/inbox.rs"]
+mod inbox;
+
 use std::sync::Arc;
 
 use euhedral_gpu::cuda::CudaGpu;
@@ -41,6 +42,7 @@ fn the_gpu_shares_memorys_driver_and_reports_its_architecture() {
 }
 
 mod streams {
+    use super::inbox;
     use super::*;
     use std::time::{Duration, Instant};
 
@@ -244,7 +246,7 @@ mod streams {
         let (pool, mut s) = gpu.open_lanes(&["a"], StreamOptions::default()).unwrap();
         let mem = device_memory(&gpu);
         let buf = mem.alloc(1 << 20).unwrap();
-        let sink = Arc::new(euhedral_core::ingest::QueueIngestSink::new());
+        let (sink, inbox) = inbox::sink_with_inbox();
         let ran = Arc::new(std::sync::Mutex::new(Vec::new()));
         s[0].submit(|q| {
             // SAFETY: a live device allocation, used by nothing else.
@@ -269,13 +271,7 @@ mod streams {
         );
         // The test thread is the worker: it runs what the sink holds until the continuation ran.
         assert!(wait_until(Duration::from_secs(5), || {
-            euhedral_core::ingest::IngestSink::delegate(&*sink).pull(
-                &mut |frame| {
-                    DefaultExecutor::new().run(frame);
-                },
-                &mut |_| false,
-                u64::MAX,
-            );
+            inbox::work(&sink, &inbox);
             !ran.lock().unwrap().is_empty()
         }));
         assert_eq!(*ran.lock().unwrap(), [None]);

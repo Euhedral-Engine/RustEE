@@ -1,0 +1,43 @@
+//! A sink with a receiver behind it, and the test thread as its worker.
+
+use std::sync::{Arc, Mutex};
+
+use euhedral_core::frames::{Failure, FrameBox};
+use euhedral_core::generics::{AbstractExecutor, LatticeReceiver, LatticeSource, LatticeTerminal};
+use euhedral_core::impls::DefaultExecutor;
+use euhedral_core::ingest::{IngestSink, QueueIngestSink};
+
+/// The receiver behind a sink: the frames a request delivers wait here for the worker.
+#[derive(Default)]
+pub struct Inbox(Mutex<Vec<FrameBox>>);
+
+impl LatticeTerminal for Inbox {
+    fn add_upstream(&self, _: Arc<dyn LatticeSource>) {}
+}
+
+impl LatticeReceiver for Inbox {
+    fn push(&self, frame: FrameBox) {
+        self.0.lock().unwrap().push(frame);
+    }
+
+    fn on_complete(&self) {}
+
+    fn on_error(&self, _: Failure) {}
+}
+
+/// A sink whose requests deliver to the returned inbox.
+pub fn sink_with_inbox() -> (Arc<QueueIngestSink>, Arc<Inbox>) {
+    let sink = Arc::new(QueueIngestSink::new());
+    let inbox = Arc::new(Inbox::default());
+    sink.delegate().add_downstream(inbox.clone());
+    (sink, inbox)
+}
+
+/// One worker round: a request, then the frames it delivered, run.
+pub fn work(sink: &QueueIngestSink, inbox: &Inbox) {
+    sink.delegate().request(u64::MAX);
+    let frames = std::mem::take(&mut *inbox.0.lock().unwrap());
+    for frame in frames {
+        DefaultExecutor::new().run(frame);
+    }
+}

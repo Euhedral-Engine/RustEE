@@ -10,16 +10,15 @@
     reason = "the test thread is not a lattice worker: it polls and sleeps"
 )]
 
+#[path = "common/inbox.rs"]
+mod inbox;
 #[path = "common/skip.rs"]
 mod skip;
 
-use euhedral_core::generics::AbstractExecutor;
-use euhedral_core::impls::DefaultExecutor;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use euhedral_core::frames::RunnableFrame;
-use euhedral_core::ingest::{IngestSink, QueueIngestSink};
 use euhedral_gpu::cuda::{CudaGpu, CudaModule};
 use euhedral_gpu::{
     Args, CompileOptions, Gpu, GpuError, LaneEnqueue, Launch, Module, RetireListener, RetireTicket,
@@ -88,7 +87,7 @@ fn a_device_fault_surfaces_through_confirm_retired_and_poisons_the_device() {
     let after_poke = s[0].mark().unwrap();
     s[0].notify_retired(Box::new(Record(seen.clone()))).unwrap();
     s[1].await_marker(after_poke).unwrap();
-    let sink = Arc::new(QueueIngestSink::new());
+    let (sink, inbox) = inbox::sink_with_inbox();
     let confirmed = Arc::new(Mutex::new(Vec::new()));
     // Lane b's submitter travels with its continuation, which also tries to use the faulted device.
     let b = s.remove(1);
@@ -153,13 +152,7 @@ fn a_device_fault_surfaces_through_confirm_retired_and_poisons_the_device() {
 
     // The continuation behind the fault is still offered by the device's callback.
     assert!(wait_until(Duration::from_secs(10), || {
-        sink.delegate().pull(
-            &mut |frame| {
-                DefaultExecutor::new().run(frame);
-            },
-            &mut |_| false,
-            u64::MAX,
-        );
+        inbox::work(&sink, &inbox);
         !confirmed.lock().unwrap().is_empty()
     }));
     let confirmed = confirmed.lock().unwrap();
