@@ -829,7 +829,7 @@ fn a_frame_a_forced_complete_refuses_keeps_its_quantum_whether_or_not_its_marker
 }
 
 #[test]
-fn a_frame_a_forced_complete_refuses_reaches_the_dead_letter_handler_and_fails_its_quantum_once_it_is_dropped()
+fn a_frame_a_forced_complete_refuses_reaches_the_dead_letter_handler_and_fails_its_quantum_once_it_is_dropped_with_its_marker_reached()
  {
     let letters = Letters::new();
     let (h, graph) = forced_complete_while_a_boundary_parks(true, Some(&letters));
@@ -843,6 +843,29 @@ fn a_frame_a_forced_complete_refuses_reaches_the_dead_letter_handler_and_fails_i
         [QuantumOutcome::DeviceFailed { .. }]
     ));
     assert_eq!(graph.live(), 0);
+}
+
+#[test]
+fn a_frame_the_dead_letter_handler_drops_while_its_marker_is_unreached_is_let_go_and_keeps_its_quantum()
+ {
+    let letters = Letters::new();
+    let (h, graph) = forced_complete_while_a_boundary_parks(false, Some(&letters));
+    let worker = letters.work();
+    assert_letter_on_worker(&letters, worker);
+    lock(&letters.handled).clear();
+    assert!(
+        h.retired(1).is_empty(),
+        "the device may still use what the quantum holds"
+    );
+    assert_eq!(graph.live(), 1);
+    assert_eq!(
+        h.runtime
+            .completions
+            .leaked_unreached()
+            .load(Ordering::Acquire),
+        1,
+        "the let-go frame is counted"
+    );
 }
 
 #[test]

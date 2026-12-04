@@ -3690,6 +3690,9 @@ struct GraphStep<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
     wait: Option<Wait>,
     /// The retirement slot the frame parks in before its work.
     slot: Option<Arc<RetireSlot>>,
+    /// What the frame was handed over to wait for, kept so that a drop can tell whether the device may still be using
+    /// what the quantum holds.
+    parked: Option<Wait>,
     /// A marker the frame waits for in its lane's stream heap.
     marker: Option<Marker>,
     /// The time before which the frame does not run (the deadline heap); a retried stage's backstop.
@@ -3716,13 +3719,14 @@ struct GraphStep<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
 }
 
 impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Drop for GraphStep<Q, L> {
-    /// A frame dropped while it serves its run: host work that has not fired is leaked with the frame's claim (the host
-    /// may still use it); otherwise the quantum fails and the frame ends as a dead one.
+    /// A frame dropped while it serves its run: if the device or the host may still use what the quantum holds (a
+    /// marker, a retirement or host work not reached) the frame is let go with its claim, counted as leaked; otherwise
+    /// the quantum fails and the frame ends as a dead one. So a drop is safe on any thread, whenever it comes.
     fn drop(&mut self) {
         let Some(run) = self.run.take() else {
             return;
         };
-        if self.host.as_ref().is_some_and(|host| !host.done()) {
+        if self.host.as_ref().is_some_and(|host| !host.done()) || self.unreached(&run) {
             run.count_leak();
             mem::forget(self.host.take());
             mem::forget(run);
@@ -3739,6 +3743,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GraphStep<Q, L
             kind: Kind::Idle,
             wait: None,
             slot: None,
+            parked: None,
             marker: None,
             not_before: None,
             seen: Vec::new(),
@@ -3757,6 +3762,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GraphStep<Q, L
         self.kind = work.kind;
         self.wait = None;
         self.slot = None;
+        self.parked = None;
         self.marker = None;
         self.not_before = None;
         self.retried = false;
@@ -3776,14 +3782,14 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GraphStep<Q, L
 
     /// Hands a frame that waits for no host work to the completions' poll or, for a marker or a time, back through the
     /// pool's router. A frame the pool or the completions refuse is stranded (`Run::strand`), whichever thread hands it
-    /// over: nothing here ends a quantum on it. `fired` marks a frame handed over by a fire, which does nothing but the
-    /// offer.
-    fn route(mut frame: TypedFrame<GraphFrame<Q, L>>, fired: bool) {
+    /// over: nothing here ends a quantum on it.
+    fn route(mut frame: TypedFrame<GraphFrame<Q, L>>) {
         let step = frame.stepper_mut();
         let Some(run) = step.run.clone() else {
             return;
         };
         if let Some(slot) = step.slot.take() {
+            step.parked = Some(Wait::Retired(slot.clone()));
             slot.park(frame.into_box(), run.core.pool.clone());
             return;
         }
@@ -3795,10 +3801,11 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GraphStep<Q, L
             run.strand(frame.into_box());
             return;
         };
+        step.parked = Some(wait.clone());
         let Err(frame) = run.register(&wait, frame.into_box()) else {
             return;
         };
-        if !fired && !run.unreached(&wait) {
+        if !run.unreached(&wait) {
             run.fail_device("the completions source no longer takes frames".into());
         }
         run.strand(frame);
@@ -3825,6 +3832,17 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GraphStep<Q, L
             .iter()
             .enumerate()
             .any(|(i, &seen)| lanes.lane(LaneId(i as u16)).completed() > seen)
+    }
+
+    /// Whether the device may still use what the quantum holds: the frame's marker, or what it was handed over to
+    /// wait for, is not reached.
+    fn unreached(&self, run: &Run<Q, L>) -> bool {
+        let lanes = &run.core.runtime.lanes;
+        self.marker.is_some_and(|marker| {
+            !catch_unwind(AssertUnwindSafe(|| lanes.reached(marker))).unwrap_or(false)
+        }) || self.parked.as_ref().is_some_and(|wait| {
+            catch_unwind(AssertUnwindSafe(|| run.unreached(wait))).unwrap_or(true)
+        })
     }
 
     /// The frame was lost while it served `run`: the quantum fails, and the frame ends as a dead one.
@@ -3920,15 +3938,15 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Stepper for Gr
             return;
         };
         if !run.parks_in_host(step.kind, step.host.as_ref()) {
-            return Self::route(frame, false);
+            return Self::route(frame);
         }
         let Some(host) = step.host.take() else {
-            return Self::route(frame, false);
+            return Self::route(frame);
         };
         host.park(Box::new(move |host| {
             let mut frame = frame;
             frame.stepper_mut().host = Some(host);
-            Self::route(frame, true);
+            Self::route(frame);
         }));
     }
 
@@ -3969,6 +3987,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Stepper for Gr
         self.kind = Kind::Idle;
         self.wait = None;
         self.slot = None;
+        self.parked = None;
         self.marker = None;
         self.not_before = None;
         self.retried = false;
