@@ -48,8 +48,8 @@
 //!     quantum's stage releasing its pin, a gate failed from outside, the arrival of an external edge, or a drop inside
 //!     another quantum's `retire`. `retire` runs on the thread that took that frame, never inside the call that
 //!     dropped the hold, so a `retire` that panics or drops further references stays on its own frame and a chain of
-//!     quanta that hold one another concludes one frame at a time. A frame a completed graph refuses is dropped,
-//!     and its drop fails the quantum, which retires inside that drop.
+//!     quanta that hold one another concludes one frame at a time. A frame a completed graph refuses goes to the dead-letter
+//!     handle, else it is stranded: nothing ends the quantum on it.
 //! - **A `retire` that panics.** Java's `conclude` catches it and records it on the quantum. Here the outcome is
 //!   `retire`'s argument, so the quantum has concluded (its run is pooled again and its counts are dropped) when the
 //!   panic leaves it, and the panic is rethrown to the executor that ran the frame that concluded the quantum.
@@ -62,7 +62,7 @@
     reason = "a run's plain fields are handed from stage to stage by its counts, and external edges are the later quantum's own pooled nodes on an intrusive stack"
 )]
 
-use euhedral_data_structures::pool::{PoolRecycler, SharedPool};
+use euhedral_data_structures::pool::{PoolCapacityError, PoolRecycler, SharedPool};
 use euhedral_data_structures::sync::{HotScope, Link, Linked, Owned, Sealed, TakeAllStack};
 use std::collections::VecDeque;
 use std::fmt;
@@ -76,9 +76,7 @@ use std::time::{Duration, Instant};
 
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::flow_control::RoutingPolicy;
-use euhedral_core::frames::{
-    FrameBox, FrameError, FrameHeader, NextStep, StepFrame, Stepper, TypedFrame,
-};
+use euhedral_core::frames::{FrameError, FrameHeader, NextStep, StepFrame, Stepper, TypedFrame};
 use euhedral_core::generics::{FrameSink, LatticeSource};
 use euhedral_core::impls::{FrameFactory, Recycler};
 use euhedral_core::ingest::DeadLetterHandle;
@@ -91,7 +89,7 @@ pub use crate::host_completion::{HostCompletion, HostFire};
 use crate::lanes::{DeviceQueue, LaneId, LanePool, Marker};
 use crate::retire_slot::RetireSlot;
 use crate::sync::{AtomicU64, AtomicUsize, Ordering};
-use crate::work_pool::{Deferrable, Wait as PoolWait, WorkPool, WorkPoolSpec};
+use crate::work_pool::{DEFAULT_CHUNK, Deferrable, Wait as PoolWait, WorkPool, WorkPoolSpec};
 
 /// A stage's index in its [`StageGraphSpec`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -119,16 +117,57 @@ pub struct StageSpec {
 
 /// The shape of a graph: stages, per-stage routing policies, and edges, validated once (acyclic,
 /// ids in range) and reused for every quantum.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct StageGraphSpec {
     stages: Vec<StageSpec>,
     routing: Vec<RoutingPolicy>,
     edges: Vec<(StageId, StageId, EdgeKind)>,
+    pooled_runs: usize,
+    pooled_frames: usize,
+    chunk_size: usize,
+}
+
+impl Default for StageGraphSpec {
+    fn default() -> Self {
+        Self {
+            stages: Vec::new(),
+            routing: Vec::new(),
+            edges: Vec::new(),
+            pooled_runs: DEFAULT_POOLED_RUNS,
+            pooled_frames: DEFAULT_POOLED_FRAMES,
+            chunk_size: DEFAULT_CHUNK,
+        }
+    }
 }
 
 impl StageGraphSpec {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Sets how many quanta the graph keeps for reuse (default 256; 16 under Miri). A larger value keeps more finished
+    /// quanta for the next start; a smaller one returns the rest to the allocator. [`StageGraph::new`] refuses 0 and a
+    /// value above 2^29 with [`GraphError::RunCapacity`]. A very large value reserves that memory up front.
+    pub fn set_pooled_runs(&mut self, runs: usize) -> &mut Self {
+        self.pooled_runs = runs;
+        self
+    }
+
+    /// Sets how many frames the graph's work pool keeps for reuse (default 4096; 64 under Miri). A larger value keeps
+    /// more frames for the next publish; a smaller one returns the rest to the allocator. [`StageGraph::new`] refuses 0
+    /// and a value above 2^29 with [`GraphError::Pool`]. A very large value reserves that memory up front.
+    pub fn set_pooled_frames(&mut self, frames: usize) -> &mut Self {
+        self.pooled_frames = frames;
+        self
+    }
+
+    /// Sets the frames per queue chunk of the graph's work pool, rounded up to a power of two (default 1024; 64 under
+    /// Miri). A larger chunk allocates less often as a backlog grows; a smaller one holds less memory per partition.
+    /// The chunk is rounded up to a power of two, with a minimum of 2. A very large value reserves that memory up front.
+    /// [`StageGraph::new`] refuses 0 and a value above 2^30 with [`GraphError::Pool`].
+    pub fn set_chunk_size(&mut self, frames: usize) -> &mut Self {
+        self.chunk_size = frames;
+        self
     }
 
     /// Adds a stage (defaulting to [`RoutingPolicy::Anywhere`]) and returns its index in this
@@ -807,6 +846,8 @@ pub enum GraphError {
     Closed,
     /// The graph's work pool could not be built, and why.
     Pool(String),
+    /// The pooled run count is refused by the run pool.
+    RunCapacity(PoolCapacityError),
 }
 
 impl fmt::Display for GraphError {
@@ -823,6 +864,7 @@ impl fmt::Display for GraphError {
             }
             Self::Closed => f.write_str("the graph takes no new quantum"),
             Self::Pool(why) => write!(f, "the graph's work pool was not built: {why}"),
+            Self::RunCapacity(error) => write!(f, "the pooled run count is refused: {error}"),
         }
     }
 }
@@ -1175,11 +1217,11 @@ impl Topology {
     }
 }
 
-/// Quanta kept for reuse. Under Miri the pools are small: allocating and initialising a queue of the full size is most
-/// of what a test costs there, and a small pool is the one that fills, so the full-pool path runs too.
-const POOLED_RUNS: usize = if cfg!(miri) { 16 } else { 256 };
-/// Frames kept for reuse.
-const POOLED_FRAMES: usize = if cfg!(miri) { 64 } else { 4096 };
+/// Default quanta kept for reuse. Under Miri the pools are small: allocating and initialising a queue of the full size is
+/// most of what a test costs there, and a small pool is the one that fills, so the full-pool path runs too.
+const DEFAULT_POOLED_RUNS: usize = if cfg!(miri) { 16 } else { 256 };
+/// Default frames kept for reuse.
+const DEFAULT_POOLED_FRAMES: usize = if cfg!(miri) { 64 } else { 4096 };
 
 impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, L> {
     /// A graph whose frames run on `lattice`: its work pool has `partitions` partitions, each attached for the graph's
@@ -1187,8 +1229,8 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
     ///
     /// `stages[i]` implements `spec.stages()[i]`. `retire` runs once per quantum, in a frame, after its boundary: the
     /// retirement's frame, or for a quantum that touched no lane its own last frame, or else one pooled frame (the
-    /// conclude rule in the module documentation). It never runs inside the call that drops a [`QuantumRef`], except after [`complete`](Self::complete).
-    /// [`GraphError::Pool`] if the work pool cannot be built, and [`GraphError::Closed`] if the lattice took no sources.
+    /// conclude rule in the module documentation). It never runs inside the call that drops a [`QuantumRef`].
+    /// [`GraphError::Pool`] if the work pool cannot be built, [`GraphError::RunCapacity`] if the run count is refused, and [`GraphError::Closed`] if the lattice took no sources.
     pub fn new(
         spec: StageGraphSpec,
         stages: Vec<Arc<dyn Stage<Q, L>>>,
@@ -1226,6 +1268,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
                 given: stages.len(),
             });
         }
+        let runs = SharedPool::with_capacity(spec.pooled_runs).map_err(GraphError::RunCapacity)?;
         let topology = Topology::of(&spec)?;
         for stage in &spec.stages {
             for lane in &stage.lanes {
@@ -1244,7 +1287,8 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
             runtime.clock.clone(),
             frame_factory,
         )
-        .with_frame_capacity(POOLED_FRAMES);
+        .with_frame_capacity(spec.pooled_frames)
+        .with_chunk_size(spec.chunk_size);
         let pool = match lattice {
             Some(lattice) => WorkPool::attached(lattice, pool_spec),
             None => WorkPool::unattached(pool_spec),
@@ -1276,8 +1320,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
                 #[cfg(test)]
                 ext_visits: AtomicUsize::new(0),
             }),
-            runs: SharedPool::with_capacity(POOLED_RUNS)
-                .expect("POOLED_RUNS is a valid pool capacity"),
+            runs,
             source,
         }))
     }
@@ -1367,10 +1410,9 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
         self.core.pool.complete_gracefully();
     }
 
-    /// Sets where a frame goes that the graph refuses after a forced [`complete`](Self::complete): a retirement the
-    /// device hands back late, host work that fires late, a frame that waits for a marker. The handler of `handle`
-    /// runs on a lattice worker, which may end the quantum there. Without a dead-letter handle, a frame refused after
-    /// a forced complete is let go. If the handle's queue is completed before the work it covers, the frames it refuses are
+    /// Sets where a frame goes that the graph refuses after a forced [`complete`](Self::complete): any frame refused
+    /// after it. The handler of `handle` runs on a lattice worker, which may end the quantum there. Without a
+    /// dead-letter handle, such a frame is let go. If the handle's queue is completed before the work it covers, the frames it refuses are
     /// leaked. Once; hands the handle back if one is set. Thread safe.
     ///
     /// # Errors
@@ -1397,12 +1439,11 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Core<Q, L> {
         self.seeds.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Queues the frame of `work` through the pool's router. A completed pool hands the frame back: dropping it gives
-    /// its work up.
+    /// Queues the frame of `work` through the pool's router. A frame a completed pool refuses is stranded.
     fn publish(&self, work: Work<Q, L>) {
         let frame = self.pool.take_frame(work);
         if let Err(refused) = self.pool.offer_by_hash(frame) {
-            drop(refused);
+            self.pool.strand(refused.into_box());
         }
     }
 }
@@ -1482,14 +1523,6 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
                 stage,
                 StageError::Fatal("the stage's host work was dropped without firing".into()),
             );
-        }
-    }
-
-    /// A frame the completed graph refuses: it goes to the dead-letter handle when one is set, on a lattice worker.
-    /// Otherwise it is let go, and nothing runs on this thread.
-    fn strand(&self, frame: FrameBox) {
-        if let Err(frame) = self.core.pool.strand(frame) {
-            mem::forget(frame);
         }
     }
 }
@@ -3561,7 +3594,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GraphStep<Q, L
     }
 
     /// Hands a frame that waits for no host work to its retirement slot or, for a marker or a time, back through the
-    /// pool's router. A frame the pool refuses is stranded (`Run::strand`), whichever thread hands it over: nothing
+    /// pool's router. A frame the pool refuses is stranded (`GraphWorkPool::strand`), whichever thread hands it over: nothing
     /// here ends a quantum on it.
     fn route(mut frame: TypedFrame<GraphFrame<Q, L>>) {
         let step = frame.stepper_mut();
@@ -3578,7 +3611,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GraphStep<Q, L
         let Err(frame) = run.core.pool.offer_by_hash(frame) else {
             return;
         };
-        run.strand(frame.into_box());
+        run.core.pool.strand(frame.into_box());
     }
 
     /// Waits for progress on any lane, or the backstop.
@@ -4053,6 +4086,7 @@ mod loom_tests {
 /// the graph's source.
 #[cfg(all(test, not(loom)))]
 mod tests {
+    use euhedral_core::frames::FrameBox;
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64};
     use std::sync::{Barrier, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 

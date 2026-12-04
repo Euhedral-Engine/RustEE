@@ -9,15 +9,15 @@ use euhedral_core::frames::{FrameBox, TypedFrame};
 use euhedral_core::generics::{FrameSink, LatticeSource, SourceCell};
 use euhedral_core::impls::{DEFAULT_CAPACITY, FrameFactory, FrameManager, Recycler};
 use euhedral_data_structures::pool::PoolCapacityError;
-use euhedral_data_structures::queues::queue_utils::unsigned_multiply_high;
+use euhedral_data_structures::queues::queue_utils::{MAX_SIZE, unsigned_multiply_high};
 use euhedral_data_structures::queues::{MpscQueue, Multi, Producer};
 
 use super::source::{Readiness, WorkSource};
 use super::waiting::{Deferrable, Wait};
 use crate::clock::Clock;
 
-/// Frames per queue chunk.
-const CHUNK: usize = if cfg!(miri) { 64 } else { 1024 };
+/// Frames per queue chunk unless [`WorkPoolSpec::with_chunk_size`] says otherwise.
+pub(crate) const DEFAULT_CHUNK: usize = if cfg!(miri) { 64 } else { 1024 };
 
 type MakeFactory<D, F> = dyn Fn(Recycler<F>) -> FrameFactory<D, F> + Send + Sync;
 
@@ -26,6 +26,8 @@ type MakeFactory<D, F> = dyn Fn(Recycler<F>) -> FrameFactory<D, F> + Send + Sync
 pub enum WorkPoolError {
     /// The pool needs at least one partition.
     NoPartitions,
+    /// The queue chunk size is outside 1 to `MAX_SIZE` (2^30).
+    ChunkSize(usize),
     /// The frame pool cannot hold this many frames.
     FrameCapacity(PoolCapacityError),
     /// The lattice would not take the sources.
@@ -36,6 +38,9 @@ impl fmt::Display for WorkPoolError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoPartitions => f.write_str("a work pool needs at least one partition, got 0"),
+            Self::ChunkSize(chunk) => {
+                write!(f, "a queue chunk size must be 1 to {MAX_SIZE}, got {chunk}")
+            }
             Self::FrameCapacity(error) => {
                 write!(f, "the frame pool capacity is refused: {error:?}")
             }
@@ -53,6 +58,7 @@ pub struct WorkPoolSpec<D, F> {
     streams: usize,
     clock: Clock,
     frame_capacity: usize,
+    chunk_size: usize,
     readiness: Option<Arc<Readiness<F>>>,
     make_factory: Arc<MakeFactory<D, F>>,
 }
@@ -70,6 +76,7 @@ impl<D, F> WorkPoolSpec<D, F> {
             streams,
             clock,
             frame_capacity: DEFAULT_CAPACITY,
+            chunk_size: DEFAULT_CHUNK,
             readiness: None,
             make_factory: Arc::new(make_factory),
         }
@@ -78,6 +85,15 @@ impl<D, F> WorkPoolSpec<D, F> {
     /// The most frames the shared frame pool keeps for reuse (default 8192).
     pub fn with_frame_capacity(mut self, frames: usize) -> Self {
         self.frame_capacity = frames;
+        self
+    }
+
+    /// Frames per queue chunk of each partition, rounded up to a power of two (default 1024; 64 under Miri). A larger
+    /// chunk allocates less often as a backlog grows; a smaller one holds less memory per partition. The chunk is rounded
+    /// up to a power of two, with a minimum of 2. A very large value reserves that memory up front. Building the pool
+    /// refuses 0 and any value above 2^30 with [`WorkPoolError::ChunkSize`].
+    pub fn with_chunk_size(mut self, frames: usize) -> Self {
+        self.chunk_size = frames;
         self
     }
 
@@ -166,11 +182,15 @@ impl<D: 'static, F: Deferrable> WorkPool<D, F> {
         if spec.partitions == 0 {
             return Err(WorkPoolError::NoPartitions);
         }
+        if spec.chunk_size == 0 || spec.chunk_size as u64 > MAX_SIZE {
+            return Err(WorkPoolError::ChunkSize(spec.chunk_size));
+        }
+        let chunk_size = spec.chunk_size;
         let frames = FramePool::new(spec.frame_capacity, spec.make_factory)
             .map_err(WorkPoolError::FrameCapacity)?;
         let (producers, sources) = (0..spec.partitions)
             .map(|partition| {
-                let queue = MpscQueue::new(CHUNK);
+                let queue = MpscQueue::new(chunk_size);
                 let source = WorkSource::new(
                     partition,
                     queue.consumer(),
