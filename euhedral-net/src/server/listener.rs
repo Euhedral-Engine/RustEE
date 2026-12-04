@@ -17,7 +17,7 @@ use std::sync::{Arc, Weak};
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::generics::{FrameSink, LatticeReceiver, LatticeSource, SourceCell};
-use euhedral_graph::{Completions, TimerHandle};
+use euhedral_graph::clock::Clock;
 use euhedral_io::{AsyncIo, Cancelled, IoFrame, OpId, OpOptions, OwnedSock, RawSock};
 
 use crate::frame::HttpService;
@@ -112,38 +112,10 @@ impl<H: HttpService> Drop for AcceptIoFrame<H> {
     }
 }
 
-/// Timer frame for transient accept-error backoff; dropping on cancel does NOT post `Retry`.
-struct BackoffTimerFrame<H: HttpService> {
-    owner: Weak<TcpListenerSource<H>>,
-}
-
-impl<H: HttpService> BackoffTimerFrame<H> {
-    fn into_box(owner: &Arc<TcpListenerSource<H>>) -> FrameBox {
-        let mut header = FrameHeader::new(0x4854_5450_4241_434B);
-        let seed = owner.frame_seed.fetch_add(1, Ordering::Relaxed);
-        header.randomize_hash(seed.wrapping_add(1));
-        FrameBox::new(
-            header,
-            Self {
-                owner: Arc::downgrade(owner),
-            },
-        )
-    }
-}
-
-impl<H: HttpService> Frame for BackoffTimerFrame<H> {
-    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
-        if let Some(owner) = self.owner.upgrade() {
-            owner.station.post(ListenerEvent::BackoffElapsed);
-        }
-        Ok(())
-    }
-}
-
 pub(crate) enum ListenerEvent {
     Start,
     Accepted(io::Result<OwnedSock>),
-    BackoffElapsed,
+    BackoffElapsed(u64),
     #[cfg(feature = "tls")]
     ReloadTls(Arc<TlsServerConfig>),
     Stop(StopPolicy),
@@ -158,7 +130,7 @@ struct ListenerState<H: HttpService> {
     service: Option<H>,
     lattice: Weak<ControlPlaneLattice>,
     io: Weak<AsyncIo>,
-    timers: Option<Arc<Completions>>,
+    clock: Clock,
     notify_sink: Arc<dyn FrameSink>,
     counters: Arc<HttpServerCounters>,
     barrier: Arc<StopBarrier>,
@@ -167,7 +139,8 @@ struct ListenerState<H: HttpService> {
     next_shard: usize,
     next_per_conn_id: u32,
     accept_op: Option<OpId>,
-    backoff_timer: Option<TimerHandle>,
+    /// The generation of the armed back-off.
+    backoff: Option<u64>,
     stop_policy: Option<StopPolicy>,
     escalated: bool,
     completed: bool,
@@ -187,7 +160,7 @@ impl<H: HttpService> TcpListenerSource<H> {
         service: H,
         lattice: Weak<ControlPlaneLattice>,
         io: Weak<AsyncIo>,
-        timers: Arc<Completions>,
+        clock: Clock,
         notify_sink: Arc<dyn FrameSink>,
         counters: Arc<HttpServerCounters>,
         barrier: Arc<StopBarrier>,
@@ -208,7 +181,7 @@ impl<H: HttpService> TcpListenerSource<H> {
                 service: Some(service),
                 lattice,
                 io,
-                timers: Some(timers),
+                clock: clock.clone(),
                 notify_sink,
                 counters,
                 barrier,
@@ -217,12 +190,12 @@ impl<H: HttpService> TcpListenerSource<H> {
                 next_shard: 0,
                 next_per_conn_id: 1,
                 accept_op: None,
-                backoff_timer: None,
+                backoff: None,
                 stop_policy: None,
                 escalated: false,
                 completed: false,
             }),
-            station: Station::new(me.clone()),
+            station: Station::new(me.clone(), clock),
         });
 
         Ok((source, local_addr))
@@ -246,7 +219,7 @@ impl<H: HttpService> TcpListenerSource<H> {
     }
 
     fn arm_accept(self: &Arc<Self>, state: &mut ListenerState<H>) {
-        if state.stop_policy.is_some() || state.accept_op.is_some() || state.backoff_timer.is_some()
+        if state.stop_policy.is_some() || state.accept_op.is_some() || state.backoff.is_some()
         {
             return;
         }
@@ -274,10 +247,8 @@ impl<H: HttpService> TcpListenerSource<H> {
         if state.stop_policy.is_some() {
             return;
         }
-        if let Some(timers) = state.timers.as_ref() {
-            let when = timers.now() + state.config.accept_backoff;
-            state.backoff_timer = timers.at(when, BackoffTimerFrame::into_box(self)).ok();
-        }
+        let at = self.station.now() + state.config.accept_backoff;
+        state.backoff = Some(self.station.arm(at, ListenerEvent::BackoffElapsed));
     }
 
     fn on_accepted(self: &Arc<Self>, state: &mut ListenerState<H>, result: io::Result<OwnedSock>) {
@@ -340,11 +311,9 @@ impl<H: HttpService> TcpListenerSource<H> {
             ConnectionSharding::PerConnection => {
                 // Prune dead weak handles first.
                 state.per_conn_shards.retain(|w| w.strong_count() > 0);
-                let (Some(lattice), Some(timers), Some(service)) = (
-                    state.lattice.upgrade(),
-                    state.timers.as_ref().cloned(),
-                    state.service.clone(),
-                ) else {
+                let (Some(lattice), Some(service)) =
+                    (state.lattice.upgrade(), state.service.clone())
+                else {
                     if let Some(io) = state.io.upgrade() {
                         io.forget_socket(raw_sock(&sock));
                     }
@@ -362,7 +331,7 @@ impl<H: HttpService> TcpListenerSource<H> {
                     Arc::clone(&state.config),
                     service,
                     state.io.clone(),
-                    timers,
+                    state.clock.clone(),
                     Arc::clone(&state.notify_sink),
                     Arc::clone(&state.counters),
                     Arc::clone(&state.barrier),
@@ -390,9 +359,7 @@ impl<H: HttpService> TcpListenerSource<H> {
             return;
         }
         state.completed = true;
-        if let Some(timer) = state.backoff_timer.take() {
-            timer.cancel();
-        }
+        state.backoff = None;
         if let Some(listener) = state.listener.take() {
             if let Some(io) = state.io.upgrade() {
                 io.forget_socket(raw_listener(&listener));
@@ -418,7 +385,6 @@ impl<H: HttpService> TcpListenerSource<H> {
 
         state.shards.clear();
         state.service = None;
-        state.timers = None;
         state.io = Weak::new();
         state.lattice = Weak::new();
         self.station.complete();
@@ -438,9 +404,11 @@ impl<H: HttpService> Drive for TcpListenerSource<H> {
         match event {
             ListenerEvent::Start => self.arm_accept(&mut state),
             ListenerEvent::Accepted(result) => self.on_accepted(&mut state, result),
-            ListenerEvent::BackoffElapsed => {
-                state.backoff_timer = None;
-                self.arm_accept(&mut state);
+            ListenerEvent::BackoffElapsed(generation) => {
+                if state.backoff == Some(generation) {
+                    state.backoff = None;
+                    self.arm_accept(&mut state);
+                }
             }
             #[cfg(feature = "tls")]
             ListenerEvent::ReloadTls(tls_cfg) => {
@@ -456,9 +424,7 @@ impl<H: HttpService> Drive for TcpListenerSource<H> {
                 if state.stop_policy.is_none() {
                     state.stop_policy = Some(policy);
                 }
-                if let Some(timer) = state.backoff_timer.take() {
-                    timer.cancel();
-                }
+                state.backoff = None;
                 if let Some(op_id) = state.accept_op {
                     if let Some(io) = state.io.upgrade() {
                         io.cancel(op_id);

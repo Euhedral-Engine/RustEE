@@ -1,13 +1,13 @@
 //! Multi-protocol HTTP/1.1, HTTP/2, and HTTP/3 lattice server (`EuhedralHttpServer`).
 //!
-//! Runs over `ControlPlaneLattice`, `AsyncIo`, and `Completions` with `#![forbid(unsafe_code)]`
+//! Runs over `ControlPlaneLattice` and `AsyncIo` with `#![forbid(unsafe_code)]`
 //! and zero locks on steady-state request/stream paths:
 //! - TCP connections are distributed by `listener` across pre-attached `ConnGroupSource<H>`
 //!   shards (`ConnectionSharding::PerWorker` / `Fixed`) or per-connection sources
 //!   (`ConnectionSharding::PerConnection`), supporting plain HTTP/1.1, `h2c` prior knowledge,
 //!   userspace TLS, and race-free Linux kTLS (`SOL_TLS`) cutover.
 //! - QUIC / HTTP/3 connections run inside `quic::QuicEndpointSource` over `AsyncIo` UDP
-//!   sockets with GSO fallback, GRO splitting, and a single `Completions` timer multiplexed via
+//!   sockets with GSO fallback, GRO splitting, and a single endpoint timer multiplexed via
 //!   `H3EndpointCore`'s `IndexedHeap<Instant>`.
 //! - Shutdown follows a deterministic four-phase [`StopPolicy`] cascade, offering the
 //!   caller's `stopped` frame only after every `AsyncIo` operation has reaped and every server
@@ -28,7 +28,7 @@ use euhedral_core::generics::FrameSink;
 use euhedral_core::ingest::{IngestSink, QueueIngestSink};
 use euhedral_data_structures::atomics::CachePadded;
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
-use euhedral_graph::Completions;
+use euhedral_graph::clock::Clock;
 use euhedral_io::AsyncIo;
 
 use crate::error::{DefaultErrorReplyFormatter, ErrorReplyFormatter};
@@ -803,12 +803,13 @@ impl EuhedralHttpServer {
     /// Validates `config`, binds configured TCP/UDP listeners, attaches all server
     /// `LatticeSource`s to `lattice`, and returns an [`HttpServerHandle`].
     ///
-    /// `io` and `completions` must already be attached to `lattice` by the caller.
+    /// `io` must already be attached to `lattice` by the caller. Timeouts (accept back-off, drain limits, QUIC
+    /// timers) read `clock`: pass [`Clock::wall`] unless a test steps time.
     pub fn serve<H: HttpService>(
         config: HttpServerConfig,
         lattice: &Arc<ControlPlaneLattice>,
         io: &Arc<AsyncIo>,
-        completions: &Arc<Completions>,
+        clock: Clock,
         service: H,
     ) -> io::Result<HttpServerHandle> {
         config
@@ -857,7 +858,7 @@ impl EuhedralHttpServer {
                 Arc::clone(&shared_config),
                 service.clone(),
                 Arc::downgrade(io),
-                Arc::clone(completions),
+                clock.clone(),
                 Arc::clone(&frame_sink),
                 Arc::clone(&counters),
                 Arc::clone(&barrier),
@@ -871,7 +872,7 @@ impl EuhedralHttpServer {
                 service.clone(),
                 Arc::downgrade(lattice),
                 Arc::downgrade(io),
-                Arc::clone(completions),
+                clock.clone(),
                 Arc::clone(&frame_sink),
                 Arc::clone(&counters),
                 Arc::clone(&barrier),
@@ -889,7 +890,7 @@ impl EuhedralHttpServer {
                 Arc::clone(&shared_config),
                 service,
                 io,
-                Arc::clone(completions),
+                clock.clone(),
                 Arc::clone(&frame_sink),
                 Arc::clone(&counters),
                 Arc::clone(&barrier),

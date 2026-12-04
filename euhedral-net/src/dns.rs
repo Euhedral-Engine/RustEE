@@ -1170,7 +1170,7 @@ mod async_resolver {
     use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
     use euhedral_core::generics::{LatticeReceiver, LatticeSource, SourceCell};
     use euhedral_core::ingest::QueueIngestSink;
-    use euhedral_graph::{Completions, TimerHandle};
+    use euhedral_graph::clock::Clock;
     use euhedral_hashing::hasher_api::{hash_str, mix, mix_with_zero_check};
     use euhedral_io::{
         AsyncIo, Cancelled, IoBuf, IoDone, IoFrame, LimitPassed, OpId, OpOptions, OwnedSock,
@@ -1213,52 +1213,6 @@ mod async_resolver {
     #[inline]
     fn peers_match(actual: SocketAddr, expected: SocketAddr) -> bool {
         actual.port() == expected.port() && normalize_ip(actual.ip()) == normalize_ip(expected.ip())
-    }
-
-    /// Frame scheduled on [`Completions::at`] for a single sub-query attempt deadline.
-    ///
-    /// Unlike `station::Post`, dropping this frame on [`TimerHandle::cancel`] does NOT post a
-    /// spurious timeout event.
-    struct AttemptTimerFrame {
-        owner: Weak<DnsActor>,
-        query_id: u64,
-        family_idx: usize,
-        attempt_gen: u64,
-    }
-
-    impl AttemptTimerFrame {
-        fn into_box(
-            owner: &Arc<DnsActor>,
-            query_id: u64,
-            family_idx: usize,
-            attempt_gen: u64,
-        ) -> FrameBox {
-            let mut header = FrameHeader::new(0x444E_5354_494D_4552);
-            let seed = owner.frame_seed.fetch_add(1, Ordering::Relaxed);
-            header.randomize_hash(seed.wrapping_add(1));
-            FrameBox::new(
-                header,
-                Self {
-                    owner: Arc::downgrade(owner),
-                    query_id,
-                    family_idx,
-                    attempt_gen,
-                },
-            )
-        }
-    }
-
-    impl Frame for AttemptTimerFrame {
-        fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
-            if let Some(owner) = self.owner.upgrade() {
-                owner.station.post(DnsEvent::AttemptTimeout {
-                    query_id: self.query_id,
-                    family_idx: self.family_idx,
-                    attempt_gen: self.attempt_gen,
-                });
-            }
-            Ok(())
-        }
     }
 
     /// Reusable `IoFrame` delivering an `AsyncIo` completion directly into `DnsActor`'s station
@@ -1479,7 +1433,6 @@ mod async_resolver {
         timed_out_by_timer: bool,
         socket: Option<OwnedSock>,
         active_op: Option<OpId>,
-        timer: Option<TimerHandle>,
         tcp_read_buf: Vec<u8>,
         tcp_expected_len: Option<usize>,
         last_error: Option<DnsError>,
@@ -1498,17 +1451,15 @@ mod async_resolver {
                 timed_out_by_timer: false,
                 socket: None,
                 active_op: None,
-                timer: None,
                 tcp_read_buf: Vec::new(),
                 tcp_expected_len: None,
                 last_error: None,
             }
         }
 
+        /// Generation 0 is never armed, so a pending attempt timeout becomes stale.
         fn cancel_timer(&mut self) {
-            if let Some(timer) = self.timer.take() {
-                timer.cancel();
-            }
+            self.attempt_gen = 0;
         }
 
         fn close_socket(&mut self, io: Option<&AsyncIo>) {
@@ -1568,7 +1519,6 @@ mod async_resolver {
     struct DnsState {
         io: Weak<AsyncIo>,
         sink: Arc<QueueIngestSink>,
-        timers: Option<Arc<Completions>>,
         config: Arc<DnsConfigSnapshot>,
         config_gen: u64,
         cache: DnsCache,
@@ -1584,10 +1534,6 @@ mod async_resolver {
     }
 
     impl DnsState {
-        fn now(&self) -> Instant {
-            self.timers.as_ref().map_or_else(Instant::now, |t| t.now())
-        }
-
         fn next_txid(&mut self, host: &str, qtype: RecordType) -> u16 {
             self.txid_counter = self.txid_counter.wrapping_add(1);
             let h = mix(self.txid_seed
@@ -1701,7 +1647,7 @@ mod async_resolver {
                 let _ = state.sink.offer(then(Err(DnsError::Canceled)));
                 return;
             }
-            let now = state.now();
+            let now = self.station.now();
             if req.deadline.is_some_and(|d| now >= d) {
                 let _ = state.sink.offer(then(Err(DnsError::Timeout)));
                 return;
@@ -1826,7 +1772,6 @@ mod async_resolver {
             if sub.attempt_gen != attempt_gen {
                 return;
             }
-            sub.timer = None;
             sub.timed_out_by_timer = true;
             if let Some(op_id) = sub.active_op
                 && let Some(io) = io.as_deref()
@@ -1841,7 +1786,7 @@ mod async_resolver {
             query_id: u64,
             family_idx: usize,
         ) {
-            let now = state.now();
+            let now = self.station.now();
             let io_arc = state.io.upgrade();
 
             let (host, qtype, server, edns_size, query_timeout, deadline, is_canceled) = {
@@ -1933,27 +1878,13 @@ mod async_resolver {
             };
             let raw = raw_sock(&sock);
 
-            let timer = state.timers.as_ref().and_then(|timers| {
-                timers
-                    .at(
-                        attempt_deadline,
-                        AttemptTimerFrame::into_box(self, query_id, family_idx, attempt_gen),
-                    )
-                    .ok()
-            });
 
             {
                 let Some(query) = state.active_queries.get_mut(&query_id) else {
-                    if let Some(t) = timer {
-                        t.cancel();
-                    }
                     io.forget_socket(raw);
                     return;
                 };
                 let Some(sub) = query.subqueries[family_idx].as_mut() else {
-                    if let Some(t) = timer {
-                        t.cancel();
-                    }
                     io.forget_socket(raw);
                     return;
                 };
@@ -1962,10 +1893,14 @@ mod async_resolver {
                 sub.txid = txid;
                 sub.attempt_gen = attempt_gen;
                 sub.attempt_deadline = attempt_deadline;
+                self.station.arm(attempt_deadline, |_| DnsEvent::AttemptTimeout {
+                    query_id,
+                    family_idx,
+                    attempt_gen,
+                });
                 sub.timed_out_by_timer = false;
                 sub.wire_query = wire_query.clone();
                 sub.socket = Some(sock);
-                sub.timer = timer;
             }
 
             let filled = wire_query.len();
@@ -2075,7 +2010,7 @@ mod async_resolver {
             family_idx: usize,
             buf: Vec<u8>,
         ) {
-            let now = state.now();
+            let now = self.station.now();
             let io_arc = state.io.upgrade();
             let (raw, attempt_deadline, canceled) = {
                 let Some(query) = state.active_queries.get(&query_id) else {
@@ -2270,7 +2205,7 @@ mod async_resolver {
             query_id: u64,
             family_idx: usize,
         ) {
-            let now = state.now();
+            let now = self.station.now();
             let io_arc = state.io.upgrade();
             let (server, query_timeout, deadline, canceled) = {
                 let Some(query) = state.active_queries.get_mut(&query_id) else {
@@ -2338,35 +2273,25 @@ mod async_resolver {
             };
             let raw = raw_sock(&sock);
             let attempt_gen = state.next_attempt_gen();
-            let timer = state.timers.as_ref().and_then(|timers| {
-                timers
-                    .at(
-                        attempt_deadline,
-                        AttemptTimerFrame::into_box(self, query_id, family_idx, attempt_gen),
-                    )
-                    .ok()
-            });
 
             {
                 let Some(query) = state.active_queries.get_mut(&query_id) else {
-                    if let Some(t) = timer {
-                        t.cancel();
-                    }
                     io.forget_socket(raw);
                     return;
                 };
                 let Some(sub) = query.subqueries[family_idx].as_mut() else {
-                    if let Some(t) = timer {
-                        t.cancel();
-                    }
                     io.forget_socket(raw);
                     return;
                 };
                 sub.attempt_gen = attempt_gen;
                 sub.attempt_deadline = attempt_deadline;
+                self.station.arm(attempt_deadline, |_| DnsEvent::AttemptTimeout {
+                    query_id,
+                    family_idx,
+                    attempt_gen,
+                });
                 sub.timed_out_by_timer = false;
                 sub.socket = Some(sock);
-                sub.timer = timer;
                 sub.tcp_read_buf.clear();
                 sub.tcp_expected_len = None;
             }
@@ -2413,7 +2338,7 @@ mod async_resolver {
             family_idx: usize,
             result: io::Result<()>,
         ) {
-            let now = state.now();
+            let now = self.station.now();
             let io_arc = state.io.upgrade();
             let (canceled, timed_out_by_timer, attempt_deadline, raw, wire_query) = {
                 let Some(query) = state.active_queries.get_mut(&query_id) else {
@@ -2596,7 +2521,7 @@ mod async_resolver {
             family_idx: usize,
             buf: Vec<u8>,
         ) {
-            let now = state.now();
+            let now = self.station.now();
             let io_arc = state.io.upgrade();
             let (raw, attempt_deadline, canceled) = {
                 let Some(query) = state.active_queries.get(&query_id) else {
@@ -2871,7 +2796,7 @@ mod async_resolver {
             family_idx: usize,
             err: DnsError,
         ) {
-            let now = state.now();
+            let now = self.station.now();
             let io_arc = state.io.upgrade();
 
             enum NextAction {
@@ -3012,7 +2937,7 @@ mod async_resolver {
                         && first_error.is_none()
                     {
                         let ttl = Duration::from_secs(u64::from(min_ttl_secs.unwrap_or(0)));
-                        let now = state.now();
+                        let now = self.station.now();
                         state
                             .cache
                             .insert(&query.host, pref, ordered.clone(), ttl, now);
@@ -3067,7 +2992,6 @@ mod async_resolver {
             if state.stopping && !state.finished && state.active_queries.is_empty() {
                 state.finished = true;
                 state.cache.clear();
-                state.timers = None;
                 state.io = Weak::new();
                 for stop_frame in take(&mut state.stops) {
                     let _ = state.sink.offer(stop_frame);
@@ -3104,12 +3028,12 @@ mod async_resolver {
     impl AsyncDnsResolver {
         /// Validates `config`, creates the resolver source, and attaches it to `lattice`.
         ///
-        /// `io`, `sink.delegate()`, and `timers` must be attached to `lattice` by the caller.
+        /// `io` and `sink.delegate()` must be attached to `lattice` by the caller.
         pub fn start(
             lattice: &Arc<ControlPlaneLattice>,
             io: &Arc<AsyncIo>,
             sink: &Arc<QueueIngestSink>,
-            timers: &Arc<Completions>,
+            clock: Clock,
             config: DnsResolverConfig,
         ) -> Result<Self, DnsConfigError> {
             let snapshot = DnsConfigSnapshot::new(config)?;
@@ -3126,7 +3050,6 @@ mod async_resolver {
                     state: SourceCell::new(DnsState {
                         io: Arc::downgrade(io),
                         sink: sink.clone(),
-                        timers: Some(timers.clone()),
                         config: snapshot,
                         config_gen: 1,
                         cache,
@@ -3140,7 +3063,7 @@ mod async_resolver {
                         completed: false,
                         stops: Vec::new(),
                     }),
-                    station: Station::new(me.clone()),
+                    station: Station::new(me.clone(), clock),
                 }
             });
 

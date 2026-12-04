@@ -23,7 +23,7 @@ use euhedral_core::generics::{
 use euhedral_core::impls::FrameManager;
 use euhedral_data_structures::collections::Slab;
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
-use euhedral_graph::{Completions, TimerHandle};
+use euhedral_graph::clock::Clock;
 use euhedral_hashing::hasher_api::mix_with_zero_check;
 use euhedral_io::{
     AsyncIo, Cancelled, IoBuf, IoDone, IoDoneVectored, IoFrame, LimitPassed, OpId, OpOptions,
@@ -47,6 +47,7 @@ use crate::proto::h1::{H1ParseError, H1RequestEvent, H1ServerConn, RequestBodyFr
 use crate::proto::h2::frame::{CLIENT_PREFACE, H2ErrorCode};
 #[cfg(feature = "http2")]
 use crate::proto::h2::{H2Conn, H2Event, H2Role};
+use crate::timeouts::Timeouts;
 #[cfg(feature = "tls")]
 use crate::tls::{
     AlpnProtocol, CLOSE_NOTIFY_ALERT, CutoverOutcome, KtlsRecordAction, TlsDriver, TlsPhase,
@@ -87,7 +88,6 @@ pub(crate) enum ShardControl {
     ReloadTls(Arc<TlsServerConfig>),
     DrainOrStop(StopPolicy),
     EscalateNow,
-    GoAwayGraceExpired,
     RecvDone {
         conn_slot: usize,
         conn_gen: u32,
@@ -396,43 +396,11 @@ impl<H: HttpService> Drop for ConnSendControlIoFrame<H> {
     }
 }
 
-/// Timer frame for `Completions::at`: dropping on `TimerHandle::cancel()` does NOT post.
-struct ShardTimerFrame<H: HttpService> {
-    owner: Weak<ConnGroupSource<H>>,
-    event: Option<ShardTimerKind>,
-}
-
+/// A timeout of the shard; the number is the generation the shard armed it with.
 #[derive(Clone, Copy)]
-enum ShardTimerKind {
-    GoAwayGrace,
-    DrainLimit,
-}
-
-impl<H: HttpService> ShardTimerFrame<H> {
-    fn into_box(owner: &Arc<ConnGroupSource<H>>, kind: ShardTimerKind) -> FrameBox {
-        let mut header = FrameHeader::new(0x4854_5450_5449_4D52);
-        let seed = owner.frame_seed.fetch_add(1, Ordering::Relaxed);
-        header.randomize_hash(seed.wrapping_add(1));
-        FrameBox::new(
-            header,
-            Self {
-                owner: Arc::downgrade(owner),
-                event: Some(kind),
-            },
-        )
-    }
-}
-
-impl<H: HttpService> Frame for ShardTimerFrame<H> {
-    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
-        if let (Some(owner), Some(kind)) = (self.owner.upgrade(), self.event.take()) {
-            match kind {
-                ShardTimerKind::GoAwayGrace => owner.post_control(ShardControl::GoAwayGraceExpired),
-                ShardTimerKind::DrainLimit => owner.post_control(ShardControl::EscalateNow),
-            }
-        }
-        Ok(())
-    }
+enum ShardTimer {
+    GoAwayGrace(u64),
+    DrainLimit(u64),
 }
 
 // ============================================================================
@@ -620,7 +588,8 @@ struct ShardState<H: HttpService> {
     current_tls: Option<Arc<TlsServerConfig>>,
     service: Option<H>,
     io: Weak<AsyncIo>,
-    timers: Option<Arc<Completions>>,
+    clock: Clock,
+    timeouts: Timeouts<ShardTimer>,
     notify_sink: Arc<dyn FrameSink>,
     counters: Arc<HttpServerCounters>,
     barrier: Arc<StopBarrier>,
@@ -635,8 +604,8 @@ struct ShardState<H: HttpService> {
     in_flight_ops: usize,
     ever_accepted: bool,
     stop_policy: Option<StopPolicy>,
-    goaway_grace_timer: Option<TimerHandle>,
-    drain_limit_timer: Option<TimerHandle>,
+    goaway_grace: Option<u64>,
+    drain_limit: Option<u64>,
     escalated: bool,
     completed: bool,
 }
@@ -712,7 +681,7 @@ impl<H: HttpService> ConnGroupSource<H> {
         config: Arc<HttpServerConfig>,
         service: H,
         io: Weak<AsyncIo>,
-        timers: Arc<Completions>,
+        clock: Clock,
         notify_sink: Arc<dyn FrameSink>,
         counters: Arc<HttpServerCounters>,
         barrier: Arc<StopBarrier>,
@@ -750,7 +719,8 @@ impl<H: HttpService> ConnGroupSource<H> {
                     current_tls,
                     service: Some(service),
                     io,
-                    timers: Some(timers),
+                    clock,
+                    timeouts: Timeouts::new(),
                     notify_sink,
                     counters,
                     barrier,
@@ -770,8 +740,8 @@ impl<H: HttpService> ConnGroupSource<H> {
                     in_flight_ops: 0,
                     ever_accepted: false,
                     stop_policy: None,
-                    goaway_grace_timer: None,
-                    drain_limit_timer: None,
+                    goaway_grace: None,
+                    drain_limit: None,
                     escalated: false,
                     completed: false,
                 }),
@@ -791,8 +761,10 @@ impl<H: HttpService> ConnGroupSource<H> {
         }
         self.events_pending.swap(0, Ordering::AcqRel);
 
-        // 1. Drain non-refusable ControlInbox events first.
         let mut touched: Vec<usize> = Vec::new();
+        self.fire_timeouts(&mut state, &mut touched);
+
+        // 1. Drain non-refusable ControlInbox events first.
         while let Some(ev) = state.control_rx.poll() {
             match ev {
                 ShardControl::AcceptSocket(sock) => {
@@ -809,10 +781,6 @@ impl<H: HttpService> ConnGroupSource<H> {
                 }
                 ShardControl::EscalateNow => {
                     self.on_escalate_now(&mut state, &mut touched);
-                }
-                ShardControl::GoAwayGraceExpired => {
-                    state.goaway_grace_timer = None;
-                    self.on_goaway_grace_expired(&mut state, &mut touched);
                 }
                 ShardControl::RecvDone {
                     conn_slot,
@@ -1082,29 +1050,35 @@ impl<H: HttpService> ConnGroupSource<H> {
             }
         }
 
-        if any_h2_phase1 && let Some(timers) = state.timers.as_ref() {
-            let deadline = timers.now() + policy.goaway_rtt_grace;
-            state.goaway_grace_timer = timers
-                .at(
-                    deadline,
-                    ShardTimerFrame::into_box(self, ShardTimerKind::GoAwayGrace),
-                )
-                .ok();
+        if any_h2_phase1 {
+            let at = state.clock.now() + policy.goaway_rtt_grace;
+            state.goaway_grace = Some(state.timeouts.arm(at, ShardTimer::GoAwayGrace));
         }
 
         if let Some(limit) = policy.drain_limit {
             if limit.is_zero() {
                 self.on_escalate_now(state, touched);
-            } else if !state.conns.is_empty()
-                && let Some(timers) = state.timers.as_ref()
-            {
-                let deadline = timers.now() + limit;
-                state.drain_limit_timer = timers
-                    .at(
-                        deadline,
-                        ShardTimerFrame::into_box(self, ShardTimerKind::DrainLimit),
-                    )
-                    .ok();
+            } else if !state.conns.is_empty() {
+                let at = state.clock.now() + limit;
+                state.drain_limit = Some(state.timeouts.arm(at, ShardTimer::DrainLimit));
+            }
+        }
+    }
+
+    /// Runs the timeouts whose deadline has passed and whose generation the shard still holds.
+    fn fire_timeouts(&self, state: &mut ShardState<H>, touched: &mut Vec<usize>) {
+        let now = state.clock.now();
+        while let Some(timer) = state.timeouts.pop_due(now) {
+            match timer {
+                ShardTimer::GoAwayGrace(generation) if state.goaway_grace == Some(generation) => {
+                    state.goaway_grace = None;
+                    self.on_goaway_grace_expired(state, touched);
+                }
+                ShardTimer::DrainLimit(generation) if state.drain_limit == Some(generation) => {
+                    state.drain_limit = None;
+                    self.on_escalate_now(state, touched);
+                }
+                ShardTimer::GoAwayGrace(_) | ShardTimer::DrainLimit(_) => {}
             }
         }
     }
@@ -1133,12 +1107,8 @@ impl<H: HttpService> ConnGroupSource<H> {
             return;
         }
         state.escalated = true;
-        if let Some(t) = state.drain_limit_timer.take() {
-            t.cancel();
-        }
-        if let Some(t) = state.goaway_grace_timer.take() {
-            t.cancel();
-        }
+        state.drain_limit = None;
+        state.goaway_grace = None;
         let io = state.io.upgrade();
         let slots: Vec<usize> = state.conns.iter().map(|(k, _)| k).collect();
         for slot in slots {
@@ -3556,18 +3526,22 @@ impl<H: HttpService> ConnGroupSource<H> {
             }
         }
         drop(io_ref);
-        if let Some(t) = state.goaway_grace_timer.take() {
-            t.cancel();
-        }
-        if let Some(t) = state.drain_limit_timer.take() {
-            t.cancel();
-        }
         state.service = None;
-        state.timers = None;
         state.io = Weak::new();
         self.has_ready_frames.store(false, Ordering::Release);
         self.downstream.complete();
         state.barrier.component_done();
+    }
+}
+
+impl<H: HttpService> ConnGroupSource<H> {
+    /// Whether a timeout is due. The caller holds the key, so no `pump` is inside the state.
+    fn deadline_passed(&self) -> bool {
+        let state = self.state.enter();
+        state
+            .timeouts
+            .next_deadline()
+            .is_some_and(|at| at <= state.clock.now())
     }
 }
 
@@ -3595,20 +3569,22 @@ impl<H: HttpService> LatticeSource for ConnGroupSource<H> {
                 Some(cur.saturating_add(demand))
             });
 
-        if self.events_pending.load(Ordering::Acquire) == 0
-            && self.control_tx.is_empty()
-            && self.frame_control_tx.is_empty()
-            && self.outbound_tx.is_empty()
-            && !self.has_ready_frames.load(Ordering::Acquire)
-        {
-            return;
-        }
         let Some(downstream) = self.downstream.receiver() else {
             return;
         };
         let Some(mut key) = self.key.take() else {
             return;
         };
+        if self.events_pending.load(Ordering::Acquire) == 0
+            && self.control_tx.is_empty()
+            && self.frame_control_tx.is_empty()
+            && self.outbound_tx.is_empty()
+            && !self.has_ready_frames.load(Ordering::Acquire)
+            && !self.deadline_passed()
+        {
+            self.key.home(key);
+            return;
+        }
         let seed = self.frame_seed.fetch_add(1, Ordering::Relaxed);
         key.header_mut().randomize_hash(seed.wrapping_add(1));
         downstream.push(key.into_box());
