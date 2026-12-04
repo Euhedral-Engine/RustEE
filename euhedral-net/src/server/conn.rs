@@ -1003,6 +1003,7 @@ impl<H: HttpService> ConnGroupSource<H> {
             return;
         }
         state.stop_policy = Some(policy);
+        let now = state.clock.now();
 
         let conn_slots: Vec<usize> = state.conns.iter().map(|(k, _)| k).collect();
         #[cfg_attr(not(feature = "http2"), allow(unused_mut))]
@@ -1051,7 +1052,7 @@ impl<H: HttpService> ConnGroupSource<H> {
         }
 
         if any_h2_phase1 {
-            let at = state.clock.now() + policy.goaway_rtt_grace;
+            let at = now + policy.goaway_rtt_grace;
             state.goaway_grace = Some(state.timeouts.arm(at, ShardTimer::GoAwayGrace));
         }
 
@@ -1059,7 +1060,7 @@ impl<H: HttpService> ConnGroupSource<H> {
             if limit.is_zero() {
                 self.on_escalate_now(state, touched);
             } else if !state.conns.is_empty() {
-                let at = state.clock.now() + limit;
+                let at = now + limit;
                 state.drain_limit = Some(state.timeouts.arm(at, ShardTimer::DrainLimit));
             }
         }
