@@ -741,14 +741,13 @@ jobs:
   # The bazel job gets no token (the runner drops it), so it cannot cancel the run itself: this one runs when it fails.
   abort-bazel:
     needs: bazel
-    if: needs.bazel.result == 'failure'
+    if: failure() && needs.bazel.result == 'failure'
     runs-on: arbiter-docker
     env:
       ARBITER_ARGS: "--threads 1 --mem 1G"
       ARBITER_EST: "30"
     steps:
       - name: Cancel the run (gitea)
-        if: failure()
         env:
           PATH: /usr/bin:/bin
           GITEA_TOKEN: ${{ github.token }}
