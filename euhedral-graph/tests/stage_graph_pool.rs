@@ -123,3 +123,97 @@ fn a_graph_attaches_its_partitions_at_build_and_keeps_them_while_idle() {
     assert_eq!((refused.quantum, refused.error), (9, GraphError::Closed));
     lattice.close();
 }
+
+fn one_stage_spec() -> StageGraphSpec {
+    let mut spec = StageGraphSpec::new();
+    spec.stage(StageSpec {
+        name: "host",
+        lanes: Vec::new(),
+    });
+    spec
+}
+
+fn build_graph(
+    lattice: &ControlPlaneLattice,
+    spec: StageGraphSpec,
+) -> Result<Arc<StageGraph<u64, dyn DeviceQueue>>, GraphError> {
+    let lanes = LanePool::new(vec![
+        Arc::new(IdleLane(QueueId::next())) as Arc<dyn DeviceQueue>
+    ]);
+    StageGraph::new(
+        spec,
+        vec![Arc::new(HostStage) as Arc<dyn Stage<u64>>],
+        GraphRuntime {
+            lanes: Arc::new(lanes),
+            clock: Clock::wall(),
+            retries: Arc::default(),
+            retry_backstop: DEFAULT_RETRY_BACKSTOP,
+        },
+        lattice,
+        NonZeroUsize::new(PARTITIONS).unwrap(),
+        |_, _| {},
+    )
+}
+
+#[test]
+fn a_graph_with_a_pooled_run_and_frame_count_of_one_runs_every_quantum() {
+    let lattice = start_lattice();
+    let mut spec = one_stage_spec();
+    spec.set_pooled_runs(1).set_pooled_frames(2);
+    let (retired, retirements) = mpsc::channel();
+    let graph = StageGraph::new(
+        spec,
+        vec![Arc::new(HostStage) as Arc<dyn Stage<u64>>],
+        GraphRuntime {
+            lanes: Arc::new(LanePool::new(vec![
+                Arc::new(IdleLane(QueueId::next())) as Arc<dyn DeviceQueue>
+            ])),
+            clock: Clock::wall(),
+            retries: Arc::default(),
+            retry_backstop: DEFAULT_RETRY_BACKSTOP,
+        },
+        &lattice,
+        NonZeroUsize::new(PARTITIONS).unwrap(),
+        move |quantum, outcome| {
+            let _ = retired.send((quantum, outcome));
+        },
+    )
+    .expect("a graph with a pooled run and frame count of one");
+    for quantum in 0..8 {
+        let _ = graph.start(quantum, Vec::new());
+        let (done, outcome) = retirements
+            .recv_timeout(DEADLINE)
+            .expect("a worker retired the quantum");
+        assert_eq!((done, outcome), (quantum, QuantumOutcome::Completed));
+    }
+    graph.complete();
+    lattice.close();
+}
+
+#[test]
+fn a_graph_refuses_a_reuse_count_its_pool_cannot_hold_before_it_attaches_a_source() {
+    let lattice = start_lattice();
+    let handles = lattice.registry().upstream_handle_count();
+    let mut no_runs = one_stage_spec();
+    no_runs.set_pooled_runs(0);
+    let runs_zero = build_graph(&lattice, no_runs);
+    assert!(matches!(runs_zero, Err(GraphError::RunCapacity(_))));
+    let mut too_many_runs = one_stage_spec();
+    too_many_runs.set_pooled_runs(usize::MAX);
+    let runs_max = build_graph(&lattice, too_many_runs);
+    assert!(matches!(runs_max, Err(GraphError::RunCapacity(_))));
+    let mut no_frames = one_stage_spec();
+    no_frames.set_pooled_frames(0);
+    let frames_zero = build_graph(&lattice, no_frames);
+    assert!(matches!(frames_zero, Err(GraphError::Pool(_))));
+    let mut too_many_frames = one_stage_spec();
+    too_many_frames.set_pooled_frames(usize::MAX);
+    let frames_max = build_graph(&lattice, too_many_frames);
+    assert!(matches!(frames_max, Err(GraphError::Pool(_))));
+    assert_eq!(
+        lattice.registry().upstream_handle_count(),
+        handles,
+        "a refused graph attaches no source"
+    );
+    lattice.close();
+}

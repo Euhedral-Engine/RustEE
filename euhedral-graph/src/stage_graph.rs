@@ -62,7 +62,7 @@
     reason = "a run's plain fields are handed from stage to stage by its counts, and external edges are the later quantum's own pooled nodes on an intrusive stack"
 )]
 
-use euhedral_data_structures::pool::{PoolRecycler, SharedPool};
+use euhedral_data_structures::pool::{PoolCapacityError, PoolRecycler, SharedPool};
 use euhedral_data_structures::sync::HotScope;
 use std::collections::VecDeque;
 use std::fmt;
@@ -120,16 +120,46 @@ pub struct StageSpec {
 
 /// The shape of a graph: stages, per-stage routing policies, and edges, validated once (acyclic,
 /// ids in range) and reused for every quantum.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct StageGraphSpec {
     stages: Vec<StageSpec>,
     routing: Vec<RoutingPolicy>,
     edges: Vec<(StageId, StageId, EdgeKind)>,
+    pooled_runs: usize,
+    pooled_frames: usize,
+}
+
+impl Default for StageGraphSpec {
+    fn default() -> Self {
+        Self {
+            stages: Vec::new(),
+            routing: Vec::new(),
+            edges: Vec::new(),
+            pooled_runs: DEFAULT_POOLED_RUNS,
+            pooled_frames: DEFAULT_POOLED_FRAMES,
+        }
+    }
 }
 
 impl StageGraphSpec {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Sets how many quanta the graph keeps for reuse (default 256; 16 under Miri). A larger value keeps more finished
+    /// quanta for the next start; a smaller one returns the rest to the allocator. [`StageGraph::new`] refuses 0 and a
+    /// value too large for a pool with [`GraphError::RunCapacity`].
+    pub fn set_pooled_runs(&mut self, runs: usize) -> &mut Self {
+        self.pooled_runs = runs;
+        self
+    }
+
+    /// Sets how many frames the graph's work pool keeps for reuse (default 4096; 64 under Miri). A larger value keeps
+    /// more frames for the next publish; a smaller one returns the rest to the allocator. [`StageGraph::new`] refuses 0
+    /// and a value too large for a frame pool with [`GraphError::Pool`].
+    pub fn set_pooled_frames(&mut self, frames: usize) -> &mut Self {
+        self.pooled_frames = frames;
+        self
     }
 
     /// Adds a stage (defaulting to [`RoutingPolicy::Anywhere`]) and returns its index in this
@@ -808,6 +838,8 @@ pub enum GraphError {
     Closed,
     /// The graph's work pool could not be built, and why.
     Pool(String),
+    /// The pooled run count is refused by the run pool.
+    RunCapacity(PoolCapacityError),
 }
 
 impl fmt::Display for GraphError {
@@ -824,6 +856,7 @@ impl fmt::Display for GraphError {
             }
             Self::Closed => f.write_str("the graph takes no new quantum"),
             Self::Pool(why) => write!(f, "the graph's work pool was not built: {why}"),
+            Self::RunCapacity(error) => write!(f, "the pooled run count is refused: {error:?}"),
         }
     }
 }
@@ -1176,11 +1209,11 @@ impl Topology {
     }
 }
 
-/// Quanta kept for reuse. Under Miri the pools are small: allocating and initialising a queue of the full size is most
-/// of what a test costs there, and a small pool is the one that fills, so the full-pool path runs too.
-const POOLED_RUNS: usize = if cfg!(miri) { 16 } else { 256 };
-/// Frames kept for reuse.
-const POOLED_FRAMES: usize = if cfg!(miri) { 64 } else { 4096 };
+/// Default quanta kept for reuse. Under Miri the pools are small: allocating and initialising a queue of the full size is
+/// most of what a test costs there, and a small pool is the one that fills, so the full-pool path runs too.
+const DEFAULT_POOLED_RUNS: usize = if cfg!(miri) { 16 } else { 256 };
+/// Default frames kept for reuse.
+const DEFAULT_POOLED_FRAMES: usize = if cfg!(miri) { 64 } else { 4096 };
 
 impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, L> {
     /// A graph whose frames run on `lattice`: its work pool has `partitions` partitions, each attached for the graph's
@@ -1227,6 +1260,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
                 given: stages.len(),
             });
         }
+        let runs = SharedPool::with_capacity(spec.pooled_runs).map_err(GraphError::RunCapacity)?;
         let topology = Topology::of(&spec)?;
         for stage in &spec.stages {
             for lane in &stage.lanes {
@@ -1245,7 +1279,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
             runtime.clock.clone(),
             frame_factory,
         )
-        .with_frame_capacity(POOLED_FRAMES);
+        .with_frame_capacity(spec.pooled_frames);
         let pool = match lattice {
             Some(lattice) => WorkPool::attached(lattice, pool_spec),
             None => WorkPool::unattached(pool_spec),
@@ -1277,8 +1311,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
                 #[cfg(test)]
                 ext_visits: AtomicUsize::new(0),
             }),
-            runs: SharedPool::with_capacity(POOLED_RUNS)
-                .expect("POOLED_RUNS is a valid pool capacity"),
+            runs,
             source,
         }))
     }
