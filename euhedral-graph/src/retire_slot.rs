@@ -108,9 +108,14 @@ impl RetireSlot {
             .map(|_| self.status.load(Ordering::Relaxed) as u32 as i32)
     }
 
-    /// Readies the slot for another retirement. Only once the last one arrived and was settled, or never armed.
-    pub(crate) fn rearm(&self) {
-        // SAFETY: the caller rearms only once the last arrival was settled (its seal took the nodes), or before any.
+    /// Readies the slot for another retirement.
+    ///
+    /// # Safety
+    ///
+    /// The last retirement arrived and was settled (its seal took the nodes), or none was ever armed, and no thread
+    /// uses the slot meanwhile.
+    pub(crate) unsafe fn rearm(&self) {
+        // SAFETY: the caller's contract.
         unsafe { self.stack.reopen() };
     }
 }

@@ -196,40 +196,37 @@ impl<E: Entry + Send + 'static> Sequencer<E> {
         let mut panic = None;
         let mut missed = 1;
         loop {
-            // SAFETY: as above; the access ends before the count is lowered.
-            unsafe {
-                self.consumer.write(|consumer| {
-                    loop {
-                        let head_ready = catch_unwind(AssertUnwindSafe(|| {
-                            consumer.peek().map(|head| head.ready())
-                        }));
-                        let ready = match head_ready {
-                            Ok(ready) => ready.unwrap_or(false),
-                            Err(payload) => {
-                                // An entry whose `ready` panics is concluded and removed: it would stall the order for good.
-                                record(&mut panic, payload);
-                                true
-                            }
-                        };
-                        if !ready {
-                            break;
-                        }
-                        // The entry stays in the order while it concludes, as Java's `finally` polls it afterwards.
-                        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
-                            if let Some(head) = consumer.peek() {
-                                (self.drained)(head);
-                            }
-                        })) {
+            let drain = |consumer: &mut Consumer<E, Single>| {
+                loop {
+                    let head_ready = catch_unwind(AssertUnwindSafe(|| {
+                        consumer.peek().map(|head| head.ready())
+                    }));
+                    let ready = match head_ready {
+                        Ok(ready) => ready.unwrap_or(false),
+                        Err(payload) => {
+                            // An entry whose `ready` panics is concluded and removed: it would stall the order for good.
                             record(&mut panic, payload);
+                            true
                         }
-                        if let Err(payload) =
-                            catch_unwind(AssertUnwindSafe(|| drop(consumer.poll())))
-                        {
-                            record(&mut panic, payload);
-                        }
+                    };
+                    if !ready {
+                        break;
                     }
-                })
+                    // The entry stays in the order while it concludes, as Java's `finally` polls it afterwards.
+                    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+                        if let Some(head) = consumer.peek() {
+                            (self.drained)(head);
+                        }
+                    })) {
+                        record(&mut panic, payload);
+                    }
+                    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(consumer.poll()))) {
+                        record(&mut panic, payload);
+                    }
+                }
             };
+            // SAFETY: as above; the access ends before the count is lowered.
+            unsafe { self.consumer.write(drain) };
             missed = self.wip.fetch_sub(missed, Ordering::AcqRel) - missed;
             if missed == 0 {
                 break;

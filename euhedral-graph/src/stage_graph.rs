@@ -785,7 +785,7 @@ impl fmt::Debug for QuantumRef {
 /// ([`MpmcQueue`] run/frame pools and [`MpscQueue`](euhedral_data_structures::queues::MpscQueue) sinks and the work pool),
 /// together with `StageGraph`'s `Release`/`AcqRel` live count (`roots + 1 + edges` at `start`, decremented on arrival
 /// or when its killable completion marker frames finish) and each upstream stage's `AcqRel`-sealed `TakeAllStack`
-/// (sealed `Delivered` on submission or `Swept` at quiesce after the upstream quantum's own [`Stage::abandoned`] hooks).
+/// (sealed `Delivered` on submission or `Abandoned` at quiesce after the upstream quantum's own [`Stage::abandoned`] hooks).
 #[derive(Clone, Debug)]
 pub struct ExternalEdge {
     pub from: QuantumRef,
@@ -2668,7 +2668,8 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         let Some(control) = lanes.lane(marker.lane).control() else {
             return false;
         };
-        state.edge_slot.rearm();
+        // SAFETY: the edge is armed once per quantum, before any arrival, so no earlier retirement is unsettled.
+        unsafe { state.edge_slot.rearm() };
         if control.notify_retired(&state.edge_slot).is_err() {
             return false;
         }
@@ -3083,7 +3084,8 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         let Some(retire) = lanes.lane(self.retire_lane()).control() else {
             return false;
         };
-        self.retire_slot.rearm();
+        // SAFETY: a retirement is armed only after the last one was settled, so no arrival is pending.
+        unsafe { self.retire_slot.rearm() };
         if retire.notify_retired(&self.retire_slot).is_err() {
             return false;
         }
