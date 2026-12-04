@@ -96,6 +96,7 @@ pub struct RetireError<S, T = ()> {
 /// no user code. A frame `sink` refuses (it completed since) goes to `dead_letters` when one is given, and its handler
 /// runs on a lattice worker; without one it is let go, and nothing runs on the callback's thread. **Dropping a
 /// submitter is a shutdown call** (it waits for the device), so a refused continuation is never dropped there.
+/// If the dead-letter queue is completed before the work it covers, refused continuations are leaked.
 ///
 /// Every armed retirement delivers **exactly one** continuation, carrying the backend's non-zero device error status
 /// on a stream or context fault. A device already poisoned when this is called continues at once with
@@ -186,11 +187,14 @@ struct Offer {
 }
 
 impl Offer {
-    /// Sends a frame the sink refused to the dead-letter handle (its handler runs on a worker), or hands it back.
+    /// Sends a frame the sink refused to the dead-letter handle (its handler runs on a worker). The handle's own
+    /// queue having completed leaks the frame: nothing is dropped here. Without a handle the frame comes back.
     fn refuse(&self, frame: FrameBox) -> Option<FrameBox> {
         match &self.dead_letters {
             Some(handle) if frame.is_alive() => {
-                handle.send(frame, DeadLetterReason::SourceCompleted);
+                if let Err(frame) = handle.try_send(frame, DeadLetterReason::SourceCompleted) {
+                    std::mem::forget(frame);
+                }
                 None
             }
             _ => Some(frame),

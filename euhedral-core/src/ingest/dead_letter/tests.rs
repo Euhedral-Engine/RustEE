@@ -146,6 +146,54 @@ fn a_dead_frame_is_dropped_at_send() {
 }
 
 #[test]
+fn try_send_hands_a_dead_frame_back_untouched() {
+    let (counts, seen, sink) = (Arc::default(), Seen::new(1), new_sink());
+    let handle = handle_for(&sink, &seen);
+    let switch = Arc::new(AtomicBool::new(true));
+    let back = handle
+        .try_send(
+            probe(0, &counts, Some(&switch)),
+            DeadLetterReason::SourceDropped,
+        )
+        .expect_err("a dead frame is refused");
+    assert_eq!(counts.dropped(), 0);
+    assert_eq!(sink.size(), 0);
+    drop(back);
+    assert_eq!(counts.dropped(), 1);
+}
+
+#[test]
+fn try_send_after_the_sink_completed_hands_the_frame_back_untouched() {
+    let (counts, seen, sink) = (Arc::default(), Seen::new(1), new_sink());
+    let handle = handle_for(&sink, &seen);
+    sink.complete();
+    let back = handle
+        .try_send(probe(0, &counts, None), DeadLetterReason::SourceCompleted)
+        .expect_err("a completed sink refuses");
+    assert_eq!(
+        (counts.dropped(), counts.lifecycle(), seen.calls()),
+        (0, 0, 0)
+    );
+    assert!(back.downcast_ref::<Probe>().is_some());
+    drop(back);
+    assert_eq!(counts.dropped(), 1);
+}
+
+#[test]
+fn try_send_accepts_an_alive_frame_and_a_worker_runs_the_handler() {
+    let (counts, seen, sink) = (Arc::default(), Seen::new(1), new_sink());
+    let handle = handle_for(&sink, &seen);
+    assert!(
+        handle
+            .try_send(probe(0, &counts, None), DeadLetterReason::SourceCompleted)
+            .is_ok()
+    );
+    assert_eq!(seen.calls(), 0);
+    run(pull_all(&sink));
+    assert_eq!(seen.calls(), 1);
+}
+
+#[test]
 fn an_alive_frame_reaches_the_handler_with_its_reason() {
     let (counts, seen, sink) = (Arc::default(), Seen::new(1), new_sink());
     let handle = handle_for(&sink, &seen);
