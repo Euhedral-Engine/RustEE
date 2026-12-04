@@ -101,13 +101,15 @@ lattice, partitions, retire)` (the runtime carries the `Clock` the graph reads),
 - a completion edge: it may run once the predecessor's work completed;
 - an external edge (`ExternalEdge`): a stage of a new quantum depends on a stage of an earlier one.
 
-`start(quantum, kill, edges)` runs a quantum. A stage's `run` submits or computes and returns a `Submitted`; it never
+`start(quantum, edges)` runs a quantum. A stage's `run` submits or computes and returns a `Submitted`; it never
 waits. A stage can be ordered (`StageSpec::ordered`), take a routing policy (`StageGraphSpec::set_routing_policy`), hold
 itself at a `Gate`, or answer `StageError::Retry` to run again when a lane progressed. A quantum retires through the
 function given to `new` with a `QuantumOutcome` (`Completed`, `Failed`, `DeviceFailed` or `Killed`); `live()` counts the
 quanta not retired. After `complete_gracefully()`, `start` returns the quantum in a `StartError` with
 `GraphError::Closed`, quanta already started run to their retirement, and the graph completes with the last one.
 `complete()` ends the graph at once: `start` refuses, and a quantum still running may never retire.
+`kill_all_and_complete()` kills every frame of every quantum: no stage runs again, every quantum still running retires
+`Killed`, `start` refuses, and the graph completes with the last retirement. All three are idempotent and thread safe.
 
 A quantum whose wait a completed `Completions` refuses stays counted in `live()`: complete `Completions` only after
 `live() == 0`.

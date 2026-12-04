@@ -10,7 +10,7 @@
 
 use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::impls::DefaultExecutor;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use euhedral_core::frames::{Failure, FrameBox};
@@ -267,7 +267,6 @@ impl Fixture {
                 id,
                 hold: Mutex::default(),
             },
-            Arc::new(AtomicBool::new(false)),
             None,
         );
     }

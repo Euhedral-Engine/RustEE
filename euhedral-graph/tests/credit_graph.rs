@@ -21,7 +21,8 @@
 //!   releases one). The harness waits for the count to reach zero, then moves what is due at the clock into the
 //!   count, and only when neither holds does time move. Nothing is read from the lattice.
 //! - **The fake consumer** takes 120 items a second, credits 1 s ahead, starts after 0.5 s, jumps at 1.5 s to
-//!   seq 480 (a `Seek`: a new generation, with a new kill switch), pauses 0.4 s and takes items to the end of
+//!   seq 480 (a `Seek`: a new generation; the old generation's items lose their pack and dispatch frames to
+//!   their own kill switch, and their quanta still run through the graph, which a seek does not kill), pauses 0.4 s and takes items to the end of
 //!   the 6 s stream, all in the scenario's time.
 //! - **Order at every hop** (fetch, parse, sequencer release, pack, send, sent) is checked within
 //!   each generation.
@@ -38,8 +39,8 @@
 //! line; libtest hides a passing test's output).
 //!
 //! The seek runs with nothing owed (the harness sends it at quiet), so no frame is between its kill check and its
-//! run when the kill lands: the race of a kill against a completion in flight is not exercised here. The
-//! `Completions` and `StageGraph` unit tests cover it (`stage_graph.rs`:
+//! run when the item's switch is set, and the graph is never killed here: the race of a kill against a completion
+//! in flight is not exercised. The `Completions` and `StageGraph` unit tests cover it (`stage_graph.rs`:
 //! `a_kill_while_a_retry_waits_abandons_the_stage_and_retires_killed`,
 //! `a_kill_stops_the_unrun_stages_but_retires_the_submitted_work`,
 //! `a_quantum_killed_before_it_ran_abandons_every_stage_and_retires_killed`).
@@ -573,11 +574,11 @@ impl Ctx {
                 return;
             }
             while self.again.swap(false, Ordering::AcqRel) {
-                while let Some((item, kill)) = self.make() {
+                while let Some(item) = self.make() {
                     let graph = self.graph.get().expect("the graph");
                     // The first stage's run is owed from the start.
                     self.device.ledger.owe(1);
-                    let _ = graph.start(item, kill, Vec::new());
+                    let _ = graph.start(item, Vec::new());
                 }
             }
             self.delivering.store(false, Ordering::Release);
@@ -587,7 +588,7 @@ impl Ctx {
         }
     }
 
-    fn make(&self) -> Option<(Item, Arc<AtomicBool>)> {
+    fn make(&self) -> Option<Item> {
         let mut link = lock(&self.link);
         if link.closed || link.next >= END.min(link.horizon) || link.in_flight >= POOL {
             return None;
@@ -608,7 +609,7 @@ impl Ctx {
             lease: Lease::new(self.me.clone()),
             lanes: Mutex::new(BTreeMap::new()),
         };
-        Some((item, link.kill.clone()))
+        Some(item)
     }
 
     /// A item's lease ended (retired, and sent or dropped): its pool slot is free, which may admit
@@ -1562,8 +1563,7 @@ fn cache_local_unordered_chain_stays_on_predecessors_core() {
     .expect("a valid cache-local chain graph");
 
     for q in 0..QUANTA {
-        let kill = Arc::new(AtomicBool::new(false));
-        let qref = graph.start(q, kill, Vec::new()).expect("start succeeds");
+        let qref = graph.start(q, Vec::new()).expect("start succeeds");
         drop(qref);
     }
 
