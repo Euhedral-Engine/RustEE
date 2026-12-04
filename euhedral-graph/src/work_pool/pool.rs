@@ -82,7 +82,7 @@ impl<D, F> WorkPoolSpec<D, F> {
         }
     }
 
-    /// The most frames the shared frame pool keeps for reuse (default 8192).
+    /// The most frames the shared frame pool keeps for reuse (default 8192; 0 turns reuse off).
     pub fn with_frame_capacity(mut self, frames: usize) -> Self {
         self.frame_capacity = frames;
         self
@@ -118,7 +118,8 @@ impl<D, F> fmt::Debug for WorkPoolSpec<D, F> {
 
 /// The shared frame pool: one manager, taken by whoever claims it first.
 struct FramePool<D, F> {
-    manager: SourceCell<FrameManager<D, F>>,
+    /// `None` when reuse is off.
+    manager: Option<SourceCell<FrameManager<D, F>>>,
     recycler: Recycler<F>,
     make_factory: Arc<MakeFactory<D, F>>,
 }
@@ -128,13 +129,22 @@ impl<D: 'static, F: Deferrable> FramePool<D, F> {
         capacity: usize,
         make_factory: Arc<MakeFactory<D, F>>,
     ) -> Result<Self, PoolCapacityError> {
+        if capacity == 0 {
+            // Reuse is off: the manager is dropped here, so a returned frame finds no queue and is dropped.
+            let recycler = FrameManager::<D, F>::with_capacity(1)?.recycler();
+            return Ok(Self {
+                manager: None,
+                recycler,
+                make_factory,
+            });
+        }
         let mut manager = FrameManager::with_capacity(capacity)?;
         let recycler = manager.recycler();
         manager
             .set_factory(make_factory(recycler.clone()))
             .expect("a new manager has no factory");
         Ok(Self {
-            manager: SourceCell::new(manager),
+            manager: Some(SourceCell::new(manager)),
             recycler,
             make_factory,
         })
@@ -142,7 +152,11 @@ impl<D: 'static, F: Deferrable> FramePool<D, F> {
 
     /// A returned frame refilled with `data`; a take that loses the claim makes a new frame instead.
     fn take(&self, data: D) -> TypedFrame<F> {
-        match self.manager.try_enter() {
+        match self
+            .manager
+            .as_ref()
+            .and_then(|manager| manager.try_enter())
+        {
             Some(mut manager) => manager.get_or_create(data),
             None => (self.make_factory)(self.recycler.clone()).create(data),
         }
