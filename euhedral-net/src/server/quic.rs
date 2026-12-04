@@ -900,7 +900,9 @@ impl<H: HttpService> QuicEndpointSource<H> {
                     let mut transmits = take(&mut state.transmits_scratch);
                     events.clear();
                     transmits.clear();
-                    state.core.handle_timeouts(now, &mut events, &mut transmits);
+                    state
+                        .core
+                        .handle_timeouts(state.now(), &mut events, &mut transmits);
                     self.flush_transmits(state, &mut transmits);
                     self.process_endpoint_events(state, &mut events);
                     state.events_scratch = events;

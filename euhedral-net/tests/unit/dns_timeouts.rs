@@ -1,8 +1,8 @@
-use std::net::{Ipv4Addr, SocketAddr};
 use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::impls::DefaultExecutor;
 use euhedral_data_structures::queues::MpscQueue;
 use euhedral_graph::testing::StepClock;
+use std::net::{Ipv4Addr, SocketAddr};
 
 use crate::station::timeout_tests::Capture;
 
