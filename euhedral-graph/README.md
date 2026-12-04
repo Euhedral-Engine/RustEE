@@ -1,6 +1,6 @@
 # euhedral-graph
 
-Dataflow on the RustEE lattice: completions, in-order release, device lanes, lakes and per-item stage graphs. Nothing in
+Dataflow on the RustEE lattice: completions, in-order release, device lanes, work pools and per-item stage graphs. Nothing in
 it waits or owns a thread. It builds on `euhedral-core`, which it does
 not re-export (import `Frame`, `LatticeSource` and the rest from there). Usage and contracts:
 [`../wiki/using/dataflow/INDEX.md`](../wiki/using/dataflow/INDEX.md). Asynchronous I/O is in
@@ -12,7 +12,7 @@ not re-export (import `Frame`, `LatticeSource` and the rest from there). Usage a
 |---|---|---|
 | [`completions`](src/completions.rs) | `Completions`: a `LatticeSource` that emits a frame once something completes | Yes: register from any thread |
 | [`sequencer`](src/sequencer.rs) | `Sequencer`, `Entry`, `Progress`, `Ticket`, `Slot`: run in any order, conclude in offer order | Yes: any thread offers or completes |
-| [`lake`](src/lake.rs) | `Lake`, `UnitGuard`: frames that wait for the lattice while a unit is admitted; `WorkLake<W, F>`, `WorkShard`: a lake that also takes work items | Yes |
+| [`work_pool`](src/work_pool/README.md) | `WorkPool`, `WorkPoolSpec`, `WorkSource`, `Deferrable`, `Wait`: partitions of work for a lattice; a frame that waits is held until it is ready | Yes: any thread offers |
 | [`lanes`](src/lanes.rs) | `LanePool`, `Marker`, `DeviceQueue`: device timelines that are queried, never waited on | Yes |
 | [`lane_source`](src/lane_source/mod.rs) | `LaneSource` and its intakes: one source per device lane | Intakes accept from any thread |
 | [`stage_graph`](src/stage_graph.rs) | `StageGraph`, `Stage`, `StageGraphSpec`: a DAG of stages run once per quantum | Yes: start quanta from any thread |
@@ -112,83 +112,9 @@ quanta not retired. After `complete_gracefully()`, `start` returns the quantum i
 A quantum whose wait a completed `Completions` refuses stays counted in `live()`: complete `Completions` only after
 `live() == 0`.
 
-## Lakes
+## Work pool
 
-A `Lake` is where ready work waits for the lattice. `admit()` returns a `UnitGuard`. The lake detaches from the lattice once no unit has been admitted for the idle release time. `offer` queues a frame and hands it back untouched when no unit is admitted. `complete_gracefully` closes admission, and the lake drains once the last unit ends.
-
-```rust,no_run
-use std::num::NonZeroUsize;
-use std::sync::Arc;
-use std::time::Duration;
-
-use euhedral_core::config::LatticeConfig;
-use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::frames::RunnableFrame;
-use std::ptr;
-use std::sync::atomic::{AtomicPtr, Ordering};
-use euhedral_graph::Lake;
-
-let lattice = ControlPlaneLattice::new(LatticeConfig::default()).unwrap();
-let lake = Lake::new(lattice.clone(), NonZeroUsize::new(2).unwrap(), Duration::from_secs(1));
-
-let finished: Arc<AtomicPtr<&str>> = Arc::new(AtomicPtr::new(ptr::null_mut()));
-let unit = lake.admit().unwrap();
-let done = finished.clone();
-let frame = RunnableFrame::new(7, Arc::new(move || {
-    done.store(Box::into_raw(Box::new("ran")), Ordering::Release);
-}));
-assert!(lake.offer(frame.into_box()).is_ok());
-while finished.load(Ordering::Acquire).is_null() {
-    std::thread::sleep(Duration::from_millis(1));
-}
-// SAFETY: the frame published the pointer; this swap takes it out, once.
-let ran = *unsafe { Box::from_raw(finished.swap(ptr::null_mut(), Ordering::Acquire)) };
-assert_eq!(ran, "ran");
-
-drop(unit);
-lake.complete_gracefully();
-lattice.close();
-```
-
-A `WorkLake<W, F>` also takes work items: `offer_work(routing_hash, item)` queues one, and a frame is made of it (through the `FrameFactory` given to `WorkLake::with_factory`) when a worker has room. Ready frames go first.
-
-```rust,no_run
-use std::num::NonZeroUsize;
-use std::time::Duration;
-
-use euhedral_core::config::LatticeConfig;
-use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::frames::{Frame, FrameError, FrameHeader, TypedFrame};
-use euhedral_core::impls::FrameFactory;
-use euhedral_graph::WorkLake;
-
-struct Square(u64);
-
-impl Frame for Square {
-    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
-        self.0 *= self.0;
-        Ok(())
-    }
-}
-
-let lattice = ControlPlaneLattice::new(LatticeConfig::default()).unwrap();
-let lake: std::sync::Arc<WorkLake<u64, Square>> = WorkLake::with_factory(
-    lattice.clone(),
-    NonZeroUsize::new(2).unwrap(),
-    Duration::from_secs(1),
-    |_recycler| {
-        FrameFactory::new(
-            |id, n| TypedFrame::new(FrameHeader::new(id), Square(n)),
-            |n, frame: &mut TypedFrame<Square>| frame.0 = n,
-        )
-    },
-);
-let unit = lake.admit().unwrap();
-assert!(lake.offer_work(7, 3).is_ok()); // routing hash 7, work item 3
-drop(unit);
-lake.complete_gracefully();
-lattice.close();
-```
+A `WorkPool` is where work waits for the lattice, in N partitions. Any thread offers a frame; it runs on a worker once it is ready. See [`src/work_pool/README.md`](src/work_pool/README.md).
 
 ## Sequencer
 

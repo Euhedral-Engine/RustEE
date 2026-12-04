@@ -4945,7 +4945,7 @@ mod tests {
             .unwrap()
         }
 
-        /// Builds a graph with no lake whose source this harness runs frames from.
+        /// Builds a graph whose source this harness runs frames from.
         fn unattached<Q: Send + Sync + 'static>(
             &self,
             spec: StageGraphSpec,
@@ -11870,7 +11870,7 @@ mod tests {
         assert_eq!(graph.live(), 0);
 
         // Graph 2: lane-less CacheLocal stage followed by a held QuantumRef drop so Kind::Retire
-        // is offered to the graph's lake; also verify pooled frames clear origin/policy on reuse.
+        // is offered to the graph's pool; also verify pooled frames clear origin/policy on reuse.
         let mut spec2 = StageGraphSpec::new();
         let a = spec2.stage(StageSpec {
             name: "a",

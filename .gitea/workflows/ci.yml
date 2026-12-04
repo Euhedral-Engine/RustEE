@@ -251,7 +251,6 @@ jobs:
         if: needs.changes.outputs.euhedral_graph == 'true'
         run: |
           cargo test --release -p euhedral-graph --lib -- sequencer completions::
-          cargo test --release -p euhedral-graph --test lake
 
       - name: Loom models (euhedral-data-structures)
         if: runner.os == 'Linux' && needs.changes.outputs.euhedral_data_structures == 'true'
