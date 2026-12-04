@@ -17,7 +17,7 @@ use super::waiting::{Deferrable, Wait};
 use crate::clock::Clock;
 
 /// Frames per queue chunk unless [`WorkPoolSpec::with_chunk_size`] says otherwise.
-const DEFAULT_CHUNK: usize = if cfg!(miri) { 64 } else { 1024 };
+pub(crate) const DEFAULT_CHUNK: usize = if cfg!(miri) { 64 } else { 1024 };
 
 type MakeFactory<D, F> = dyn Fn(Recycler<F>) -> FrameFactory<D, F> + Send + Sync;
 

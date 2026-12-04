@@ -92,7 +92,7 @@ use crate::lanes::{DeviceQueue, LaneId, LanePool, Marker};
 use crate::retire_slot::RetireSlot;
 use crate::sync::{AtomicU64, AtomicUsize, Ordering, Owned};
 use crate::take_all::{Link, Linked, Sealed, TakeAllStack};
-use crate::work_pool::{Deferrable, Wait as PoolWait, WorkPool, WorkPoolSpec};
+use crate::work_pool::{DEFAULT_CHUNK, Deferrable, Wait as PoolWait, WorkPool, WorkPoolSpec};
 
 /// A stage's index in its [`StageGraphSpec`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -127,6 +127,7 @@ pub struct StageGraphSpec {
     edges: Vec<(StageId, StageId, EdgeKind)>,
     pooled_runs: usize,
     pooled_frames: usize,
+    chunk_size: usize,
 }
 
 impl Default for StageGraphSpec {
@@ -137,6 +138,7 @@ impl Default for StageGraphSpec {
             edges: Vec::new(),
             pooled_runs: DEFAULT_POOLED_RUNS,
             pooled_frames: DEFAULT_POOLED_FRAMES,
+            chunk_size: DEFAULT_CHUNK,
         }
     }
 }
@@ -159,6 +161,14 @@ impl StageGraphSpec {
     /// and a value too large for a frame pool with [`GraphError::Pool`].
     pub fn set_pooled_frames(&mut self, frames: usize) -> &mut Self {
         self.pooled_frames = frames;
+        self
+    }
+
+    /// Sets the frames per queue chunk of the graph's work pool, rounded up to a power of two (default 1024; 64 under
+    /// Miri). A larger chunk allocates less often as a backlog grows; a smaller one holds less memory per partition.
+    /// [`StageGraph::new`] refuses 0 and a value above 2^30 with [`GraphError::Pool`].
+    pub fn set_chunk_size(&mut self, frames: usize) -> &mut Self {
+        self.chunk_size = frames;
         self
     }
 
@@ -1279,7 +1289,8 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
             runtime.clock.clone(),
             frame_factory,
         )
-        .with_frame_capacity(spec.pooled_frames);
+        .with_frame_capacity(spec.pooled_frames)
+        .with_chunk_size(spec.chunk_size);
         let pool = match lattice {
             Some(lattice) => WorkPool::attached(lattice, pool_spec),
             None => WorkPool::unattached(pool_spec),

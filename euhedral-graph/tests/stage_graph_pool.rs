@@ -156,10 +156,12 @@ fn build_graph(
 }
 
 #[test]
-fn a_graph_with_a_pooled_run_and_frame_count_of_one_runs_every_quantum() {
+fn a_graph_with_small_reuse_counts_and_a_small_chunk_runs_every_quantum() {
     let lattice = start_lattice();
     let mut spec = one_stage_spec();
-    spec.set_pooled_runs(1).set_pooled_frames(2);
+    spec.set_pooled_runs(1)
+        .set_pooled_frames(2)
+        .set_chunk_size(2);
     let (retired, retirements) = mpsc::channel();
     let graph = StageGraph::new(
         spec,
@@ -178,7 +180,7 @@ fn a_graph_with_a_pooled_run_and_frame_count_of_one_runs_every_quantum() {
             let _ = retired.send((quantum, outcome));
         },
     )
-    .expect("a graph with a pooled run and frame count of one");
+    .expect("a graph with small reuse counts and a small chunk");
     for quantum in 0..8 {
         let _ = graph.start(quantum, Vec::new());
         let (done, outcome) = retirements
@@ -210,6 +212,10 @@ fn a_graph_refuses_a_reuse_count_its_pool_cannot_hold_before_it_attaches_a_sourc
     too_many_frames.set_pooled_frames(usize::MAX);
     let frames_max = build_graph(&lattice, too_many_frames);
     assert!(matches!(frames_max, Err(GraphError::Pool(_))));
+    let mut no_chunk = one_stage_spec();
+    no_chunk.set_chunk_size(0);
+    let chunk_zero = build_graph(&lattice, no_chunk);
+    assert!(matches!(chunk_zero, Err(GraphError::Pool(_))));
     assert_eq!(
         lattice.registry().upstream_handle_count(),
         handles,
