@@ -21,7 +21,7 @@ Unknown `StageId` values passed to `edge`, `validate`, or `start` return a typed
 
 ## Stage Lifecycle Hooks and Non-Blocking Waits
 
-Inside `Stage::run(&self, quantum: &Q, cx: &StageCx<'_, L>) -> Result<Submitted, StageError>`, compute on the host or submit to `cx.lane_handle()` (after `cx.waits`) and return `Submitted` with the resulting `Marker` (and optional host `Ready` token). Never block inside `run`.
+Inside `Stage::run(&self, quantum: &Q, cx: &StageCx<'_, L>) -> Result<Submitted, StageError>`, compute on the host or submit to `cx.lane_handle()` (after `cx.waits`) and return `Submitted` with the resulting `Marker` (and an optional `HostCompletion`: make it with `HostCompletion::new()`, which also gives the `HostFire` to move into the host work and call `fire()` on from any thread when it is done; a `HostFire` dropped unfired fails the quantum). Never block inside `run`.
 
 | Scenario | Mechanism | Semantics |
 |---|---|---|

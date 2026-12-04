@@ -26,10 +26,13 @@
 //!   control, and always the home lane when an `abandoned` hook of a stage that names a lane and returns `true` from
 //!   [`Stage::abandoned_may_enqueue`] runs, since the hook may enqueue there) (`RetireCell`,
 //!   `Completions::after_retired`); over a query-only lane it is one completion per lane. A
-//!   host completion that no edge consumes holds a live count until it is done (Java `deferral`). A killed quantum
+//!   host completion that no edge consumes holds a live count until it is done (Java `deferral`). A host completion is
+//!   not polled: its stage gives the paired [`HostFire`] to its host work, and the fire hands the stage's frame back
+//!   to its partition (an ordered stage keeps its place in the `Completions` chain instead, so its successors release
+//!   in the order the chain gives). A killed quantum
 //!   holds for everything it started, so that no `abandoned` hook runs, and nothing it holds is let go, under work that
-//!   may still use it: a completion's entry in `Completions` ends at the next visit after a kill, and hands its
-//!   host completion back (`HostBack`), which a pooled frame with no kill switch and no chain then waits for; when the
+//!   may still use it: a completion's entry in `Completions` ends at the next visit after a kill, and its frame, with
+//!   no kill switch, waits for the host completion to fire; when the
 //!   last frame of a killed quantum ends, the quantum waits for the latest marker of each lane it used, whichever
 //!   stage submitted it and whether or not the stage had a completion, before it quiesces (`hold_killed_work`).
 //! - **The conclude rule.** A quantum *touches a lane* when one of its stages submitted a marker, a marker was recorded
@@ -904,11 +907,11 @@ impl<Q> std::error::Error for StartError<Q> {
 ///   bounded queue) and `retire` gives it back, as frames go back to theirs; the stage, arrival,
 ///   boundary and retirement frames are pooled the same way. After warm-up, a quantum allocates
 ///   nothing and takes no lock of its own on its way (a take from a pool retries the queue's try-claim; it
-///   never waits). A stage that returns a host completion allocates it, and
-///   a completion that waits for both a marker and a host completion allocates its wake-up (a host completion alone
-///   is polled through a slot of the pooled completion frame: no allocation of the graph's). A retried stage's
+///   never waits). A stage that returns a host completion allocates it (the cell its
+///   [`HostFire`] and the frame share, and one node to park the frame in), and a completion of an ordered stage that
+///   waits for both a marker and a host completion allocates its wake-up. A retried stage's
 ///   wake-up is pooled with its run: a retry allocates nothing. A kill allocates the `Vec` of the markers its quantum
-///   waits for, and a host completion it ended before it was ready is registered again in a pooled frame.
+///   waits for, and a host completion it ended before it fired is waited for by a parked frame.
 ///
 /// More precisely:
 /// - **Lanes:** each stage's lane is continued by exactly one successor, its critical successor
@@ -942,6 +945,15 @@ impl<Q> std::error::Error for StartError<Q> {
 ///   emitted in registration order), so an ordered predecessor's order carries over to an ordered
 ///   successor (a fetch -> parse chain).
 ///
+/// - **Host work.** A stage with host work makes a pair with [`HostCompletion::new`], returns the [`HostCompletion`]
+///   in its [`Submitted`] and gives the [`HostFire`] to the work. Firing, from any thread, before or after the stage
+///   returns, hands the stage's frame back to its partition (or to the marker wait in the heaps, when the stage also
+///   returned a marker not yet reached); nothing polls it. A stage of an ordered chain keeps its place in the
+///   [`Completions`] chain, which reads the handle's state, so its successors release in the order the chain gives. A
+///   `HostFire` dropped without firing fails the quantum with [`StageError::Fatal`] and releases it, as a fire does.
+///   A fire after the graph refused the frame (a forced [`complete`](Self::complete)) runs on the firing thread: if the
+///   frame's marker is not reached it is leaked and counted, so the quantum is held, else the frame is dropped, which
+///   ends the quantum failed there.
 /// - **Lanes at drop.** The graph and its runs let go of their references to the runtime's lane pool before they drop
 ///   their stages, and the [`Completions`] source, once it has offered a graph's frames, holds nothing for them: not an
 ///   upgrade of the pool and not the operations it was given for a stage (a marker-and-host wait, a retry wake-up). So
