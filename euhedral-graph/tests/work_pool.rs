@@ -704,6 +704,29 @@ fn an_offer_by_hash_or_through_the_sink_after_close_hands_the_frame_back_untouch
     assert!(kit.seen.try_recv().is_err(), "no lifecycle method ran");
 }
 
+#[test]
+fn a_frame_comes_out_of_the_partition_its_routing_hash_picks_not_its_id_hash() {
+    let kit = Kit::new();
+    let pool = WorkPool::unattached(kit.spec(4, 0, Clock::wall())).unwrap();
+    let mut frame = kit.frame(1, None);
+    let id_hash = frame.header().id_hash();
+    // The partition of a hash with N = 4 is its top two bits. Find a seed whose routing hash picks another one.
+    let seed = (0u64..)
+        .find(|&seed| {
+            frame.header_mut().randomize_hash(seed);
+            frame.header().routing_hash() >> 62 != id_hash >> 62
+        })
+        .expect("some seed moves the frame to another partition");
+    let by_routing = (frame.header().routing_hash() >> 62) as usize;
+    pool.offer_by_hash(frame).unwrap();
+    let homes = pulled(&pool);
+    assert_eq!(
+        homes[by_routing],
+        [1],
+        "seed {seed}: the frame must come out of the partition its routing hash picks"
+    );
+}
+
 /// Tests that need a worker to run a frame start a real lattice.
 #[cfg(target_os = "linux")]
 mod lattice {
