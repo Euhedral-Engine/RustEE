@@ -1061,6 +1061,10 @@ impl<H: HttpService> ConnGroupSource<H> {
 
         if any_h2_phase1 {
             let at = now + policy.goaway_rtt_grace;
+            debug_assert!(
+                self.stop.stop_started(),
+                "a timeout was armed before a stop began"
+            );
             state.goaway_grace = Some(state.timeouts.arm(at, ShardTimer::GoAwayGrace));
         }
 
@@ -1069,6 +1073,10 @@ impl<H: HttpService> ConnGroupSource<H> {
                 self.on_escalate_now(state, touched);
             } else if !state.conns.is_empty() {
                 let at = now + limit;
+                debug_assert!(
+                    self.stop.stop_started(),
+                    "a timeout was armed before a stop began"
+                );
                 state.drain_limit = Some(state.timeouts.arm(at, ShardTimer::DrainLimit));
             }
         }
@@ -3159,7 +3167,15 @@ impl<H: HttpService> ConnGroupSource<H> {
         self.try_submit_tx(state, conn_slot, &io);
 
         // 5. If closing_after_tx with nothing left to send, cancel any in-flight RX read so the
-        //    socket reaps and closes promptly.
+        //    socket reaps and closes promptly. A stop that came while a stream was still finishing
+        //    leaves the connection idle later, so an idle HTTP/1 connection closes once a stop began.
+        let stopping = state.stop_policy.is_some();
+        if let Some(conn) = state.conns.get_mut(conn_slot)
+            && stopping
+            && conn.is_h1_idle()
+        {
+            conn.closing_after_tx = true;
+        }
         if let Some(conn) = state.conns.get_mut(conn_slot)
             && conn.closing_after_tx
             && conn.tx_plain.is_empty()

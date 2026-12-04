@@ -37,11 +37,15 @@ struct Rig {
     source: Arc<ConnGroupSource<NoService>>,
     barrier: Arc<StopBarrier>,
     frames: Consumer<FrameBox, Single>,
-    _clock: Arc<StepClock>,
+    clock: Arc<StepClock>,
 }
 
 impl Rig {
     fn new() -> Self {
+        Self::with_io(Weak::new())
+    }
+
+    fn with_io(io: Weak<AsyncIo>) -> Self {
         let clock = StepClock::new();
         let sink = Arc::new(QueueIngestSink::new());
         let barrier = StopBarrier::new(1, sink.clone());
@@ -50,7 +54,7 @@ impl Rig {
             false,
             Arc::new(HttpServerConfig::default()),
             NoService,
-            Weak::new(),
+            io,
             Clock::stepped(Arc::clone(&clock)),
             Arc::new(QueueFrameSink(sink)),
             Arc::new(HttpServerCounters::new()),
@@ -65,7 +69,7 @@ impl Rig {
             source,
             barrier,
             frames,
-            _clock: clock,
+            clock,
         }
     }
 }
@@ -86,13 +90,24 @@ fn an_idle_shard_is_visited_without_taking_its_key_or_entering_its_state() {
 }
 
 #[test]
-#[should_panic(expected = "nested entry")]
-fn an_idle_shard_enters_its_state_once_a_stop_has_started() {
-    let rig = Rig::new();
+fn an_idle_shard_runs_a_due_drain_limit_once_a_stop_has_started() {
+    let mut rig = Rig::new();
+    {
+        let mut state = rig.source.state.enter();
+        let at = state.clock.now() + Duration::from_secs(10);
+        state.drain_limit = Some(state.timeouts.arm(at, ShardTimer::DrainLimit));
+    }
     assert!(rig.barrier.begin_stop());
-    let _inside = rig.source.state.enter();
+    rig.clock.advance_by(Duration::from_secs(10));
 
     rig.source.request(1);
+
+    let key = rig
+        .frames
+        .poll()
+        .expect("an idle visit ignored the due drain limit");
+    DefaultExecutor::new().run(key);
+    assert!(rig.source.state.enter().escalated);
 }
 
 #[test]
@@ -109,4 +124,34 @@ fn a_control_message_wakes_an_idle_shard_before_any_stop_starts() {
         .expect("the pending control message was ignored");
     DefaultExecutor::new().run(key);
     assert!(rig.source.state.enter().stop_policy.is_some());
+}
+
+#[test]
+fn a_connection_left_idle_after_a_stop_began_is_closed_by_its_next_visit() {
+    // A stop that arrives while a response is still in flight finds the connection busy and
+    // leaves it open; once the response is flushed, only the visit itself can close it.
+    let io = AsyncIo::open().expect("open AsyncIo");
+    let rig = Rig::with_io(Arc::downgrade(&io));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("connect");
+    let (accepted, _) = listener.accept().expect("accept");
+
+    let mut state = rig.source.state.enter();
+    let slot = rig
+        .source
+        .on_accept_socket(&mut state, accepted.into())
+        .expect("accept the socket into the shard");
+    state.stop_policy = Some(StopPolicy::immediate());
+    assert!(
+        state.conns.get(slot).is_some_and(|c| !c.closing_after_tx),
+        "the connection starts open"
+    );
+
+    rig.source.drive_conn(&mut state, slot);
+
+    assert!(
+        state.conns.get(slot).is_none(),
+        "an idle connection outlived the stop"
+    );
+    drop(client);
 }
