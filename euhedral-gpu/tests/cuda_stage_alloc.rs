@@ -16,7 +16,7 @@ mod skip;
 use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::impls::DefaultExecutor;
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use euhedral_core::frames::{Failure, FrameBox};
@@ -249,14 +249,13 @@ fn warm_stages_submit_and_quanta_run_without_allocating() {
     source
         .clone()
         .add_downstream(Arc::new(Collect(queue.producer())));
-    let kill = Arc::new(AtomicBool::new(false));
     let mut started = 0usize;
     let mut quantum = || {
         let work = Work {
             word: buf.addr,
             held: [Mutex::new(None), Mutex::new(None)],
         };
-        let _ = graph.start(work, kill.clone(), None::<euhedral_graph::ExternalEdge>);
+        let _ = graph.start(work, None::<euhedral_graph::ExternalEdge>);
         started += 1;
         while retired.load(Ordering::Acquire) < started {
             while let Some(frame) = frames.poll() {

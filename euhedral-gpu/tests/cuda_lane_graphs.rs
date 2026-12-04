@@ -302,7 +302,6 @@ fn overlapping_quanta(window: usize) {
             })
         })
         .collect();
-    let kill = Arc::new(AtomicBool::new(false));
     // Each quantum has its own device word, so the quanta overlap on the device and take their own arguments.
     for i in 0..QUANTA {
         while i >= window && lock(&outcomes).len() + window <= i {
@@ -313,7 +312,7 @@ fn overlapping_quanta(window: usize) {
             out: block.addr + 8 * i as u64 + 4,
             hold: Mutex::default(),
         };
-        let _ = graph.start(work, kill.clone(), None::<euhedral_graph::ExternalEdge>);
+        let _ = graph.start(work, None::<euhedral_graph::ExternalEdge>);
     }
     assert!(
         wait_until(Duration::from_secs(60), || lock(&outcomes).len() == QUANTA),

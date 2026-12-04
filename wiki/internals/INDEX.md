@@ -1,6 +1,6 @@
 # RustEE Internals
 
-RustEE executes every computation, timer, file/socket completion, memory reclamation order, and GPU retirement as a `Frame` routed across core-pinned workers with zero locks and zero heap allocations on steady-state hot paths. Because Rust has no tracing garbage collector, changing runtime state (`RoutingState`, edge parents, CPU caches, `Lake` generations) reaches workers through per-reader lock-free mailboxes and thread-local views rather than shared atomic locks or epoch barriers, while single-owner state inside frames and `LatticeSource`s relies on structural move ownership (`FrameBox`, `TypedFrame`) and serialized entry (`SourceCell`).
+RustEE executes every computation, timer, file/socket completion, memory reclamation order, and GPU retirement as a `Frame` routed across core-pinned workers with zero locks and zero heap allocations on steady-state hot paths. Because Rust has no tracing garbage collector, changing runtime state (`RoutingState`, edge parents, CPU caches) reaches workers through per-reader lock-free mailboxes and thread-local views rather than shared atomic locks or epoch barriers, while single-owner state inside frames and `LatticeSource`s relies on structural move ownership (`FrameBox`, `TypedFrame`) and serialized entry (`SourceCell`).
 
 Every change to a workspace crate is mechanically policed by compile-time lints (`clippy.toml`), source-tree scanners (`lock_scanner.rs`, `layering.rs`, `toolchain_pin.rs`), model checkers (`loom`, Miri), and dual Cargo/Bazel build verification.
 

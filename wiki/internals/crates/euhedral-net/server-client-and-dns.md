@@ -9,8 +9,8 @@
 - **Idempotent 4-phase `StopPolicy` cascade:**
   1. **Stop intake:** Cancels listener `accept_with` `OpId` and closes listener fd on reap; QUIC endpoint refuses new `Incoming` handshakes; idle H1 sockets close (sending TLS `close_notify` where applicable).
   2. **Two-phase protocol drain & stream signal:** Marks active H1 responses `Connection: close`; sends initial max-ID `GOAWAY` (`0x7fff_ffff` + `PING` on H2; `max_permitted_bidi_stream_id` on H3) followed after `PING ACK` / `goaway_rtt_grace` by final accepted-boundary `GOAWAY` (rejecting higher streams with `REFUSED_STREAM` / `H3_REQUEST_REJECTED`); if `signal_active_streams` is true, sets `draining = true` and offers registered `on_drain` frames.
-  3. **Bounded escalation (`drain_limit`):** Arms one `Completions` `TimerHandle` (canceled early if streams finish first); on expiry (or `stop_now`), sets `kill_switch = true`, fires `on_cancel`, sends `RST_STREAM(CANCEL)` / QUIC close / TCP close, and caps socket linger to `stop_linger_limit`.
-  4. **Zero-pending completion barrier:** Offers the caller's `stopped: FrameBox` **only after** every server `AsyncIo` `OpId` has reaped, every shard/endpoint source has completed, every responder has settled, and all server references to `H`, `AsyncIo`, `Completions`, and `ControlPlaneLattice` have dropped.
+  3. **Bounded escalation (`drain_limit`):** Arms one deadline in the owning source (ignored if streams finish first); on expiry (or `stop_now`), sets `kill_switch = true`, fires `on_cancel`, sends `RST_STREAM(CANCEL)` / QUIC close / TCP close, and caps socket linger to `stop_linger_limit`.
+  4. **Zero-pending completion barrier:** Offers the caller's `stopped: FrameBox` **only after** every server `AsyncIo` `OpId` has reaped, every shard/endpoint source has completed, every responder has settled, and all server references to `H`, `AsyncIo`, and `ControlPlaneLattice` have dropped.
 
 ---
 

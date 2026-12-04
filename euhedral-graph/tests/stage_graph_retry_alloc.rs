@@ -8,7 +8,7 @@ use euhedral_core::impls::DefaultExecutor;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use euhedral_core::frames::{Failure, FrameBox};
@@ -245,9 +245,8 @@ const MEASURED: u64 = 500;
 /// `WARM_UP + MEASURED` quanta of `RETRIES` retries each; the measured ones allocate nothing.
 fn retries_allocate_nothing(progress: bool) {
     let mut world = World::new(progress);
-    let kill = Arc::new(AtomicBool::new(false));
     let round = |world: &mut World| {
-        let _ = world.graph.start(RETRIES, kill.clone(), None);
+        let _ = world.graph.start(RETRIES, None);
         world.settle();
     };
     let before_warm_up = ALLOCATIONS.load(Ordering::Relaxed);
