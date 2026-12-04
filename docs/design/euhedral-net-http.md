@@ -1733,8 +1733,8 @@ pub trait RetryPolicy: Send + Sync + 'static {
 - **Deadline Guard & Cancellable Backoff Timer:** If `ctx.remaining_deadline` is `Some(rem)` and
   `delay >= rem`, the call fails immediately with `NetError::DeadlineExceeded` without arming a
   doomed timer. Otherwise, a non-zero `delay` arms a `Wait::Until(now + delay)` park of `retry_frame` on the work pool and
-  keeps the parked frame's cancel in the call's cancel slot; `CancelHandle::cancel()` cancels the
-  deadline wait immediately and finishes the call as `NetError::Canceled`.
+  keeps the parked frame's cancel in the call's cancel slot; `CancelHandle::cancel()` finishes the call as
+  `NetError::Canceled` at once, and the cancelled parked frame stays held until the earlier deadlines pass.
 
 ### 7.6 Cancellable Non-Blocking DNS Resolver (`dns::*`)
 
@@ -1858,8 +1858,8 @@ Deterministic four-phase shutdown cascade (`ES-6`, idempotent):
      `ServerStream`, `ClientStream`, and `Bidi` handlers flush a clean end-of-stream.
 3. **Phase 3 -- Bounded Drain Timer & Escalation (`drain_limit`):**
    - If `drain_limit` is `Some(d)`, arms one `Wait::Until(now + d)` park of `escalate` on the work pool.
-   - If all connections and streams finish before `now + d`, cancelling the deadline wait disarms the
-     timer immediately.
+   - If all connections and streams finish before `now + d`, the cancelled deadline wait does nothing,
+     and its parked frame stays held until the earlier deadlines pass.
    - If `d` expires (or `ServerHandle::stop_now(stopped)` was called), every remaining stream flips
      `kill_switch.store(true, Ordering::Release)`, offers `on_cancel`, emits `RST_STREAM(CANCEL)` /
      `quinn_proto::Connection::close(H3_NO_ERROR)` / TCP close, and cuts lingering sockets to
