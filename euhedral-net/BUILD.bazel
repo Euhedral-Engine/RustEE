@@ -51,6 +51,8 @@ rust_library(
         [
             "README.md",
             "src/**",
+            "tests/unit/station_timeouts.rs",
+            "tests/unit/timeouts.rs",
         ],
         exclude = ["src/**/*.rs"],
         allow_empty = True,
@@ -90,6 +92,8 @@ rust_library(
         [
             "README.md",
             "src/**",
+            "tests/unit/station_timeouts.rs",
+            "tests/unit/timeouts.rs",
         ],
         exclude = ["src/**/*.rs"],
         allow_empty = True,

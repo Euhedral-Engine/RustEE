@@ -219,8 +219,7 @@ impl<H: HttpService> TcpListenerSource<H> {
     }
 
     fn arm_accept(self: &Arc<Self>, state: &mut ListenerState<H>) {
-        if state.stop_policy.is_some() || state.accept_op.is_some() || state.backoff.is_some()
-        {
+        if state.stop_policy.is_some() || state.accept_op.is_some() || state.backoff.is_some() {
             return;
         }
         let Some(listener) = state.listener.as_ref() else {

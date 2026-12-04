@@ -9,7 +9,10 @@ fn an_event_comes_out_at_its_deadline_and_not_before() {
     timeouts.arm(start + Duration::from_secs(5), |_| "late");
 
     assert_eq!(timeouts.pop_due(start + Duration::from_millis(4999)), None);
-    assert_eq!(timeouts.pop_due(start + Duration::from_secs(5)), Some("late"));
+    assert_eq!(
+        timeouts.pop_due(start + Duration::from_secs(5)),
+        Some("late")
+    );
     assert_eq!(timeouts.pop_due(start + Duration::from_secs(9)), None);
 }
 

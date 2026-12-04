@@ -443,3 +443,7 @@ mod tests {
         DefaultExecutor::new().run(replacement);
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/station_timeouts.rs"]
+mod timeout_tests;

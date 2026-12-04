@@ -1,8 +1,9 @@
 # euhedral-net
 
 Unified HTTP/1.1, HTTP/2, and HTTP/3 transport crate for programs built on RustEE. The crate runs
-over [`euhedral-io`](../euhedral-io/README.md)'s `AsyncIo`, `euhedral-graph`'s `Completions`, and
-`euhedral-core`'s `ControlPlaneLattice`. It has no unsafe code and no implicit policy.
+over [`euhedral-io`](../euhedral-io/README.md)'s `AsyncIo` and `euhedral-core`'s
+`ControlPlaneLattice`. Timeouts read a `euhedral-graph` `Clock`: `Clock::wall()` in production, a
+stepped clock in tests. It has no unsafe code and no implicit policy.
 
 **This part.** Non-contiguous message bodies (`Piece`, `PieceChain`), strict sans-IO
 wire protocol engines (HTTP/1.1 with bidirectional chunked transfer coding, HTTP/2 + HPACK, and
@@ -172,7 +173,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader};
-use euhedral_graph::Completions;
+use euhedral_graph::clock::Clock;
 use euhedral_io::AsyncIo;
 use euhedral_net::{
     CommunicationMethod, EuhedralHttpServer, HttpServerConfig, HttpService, Piece, PieceChain,
@@ -216,14 +217,14 @@ impl Frame for Stopped {}
 fn start_server(
     lattice: &Arc<ControlPlaneLattice>,
     io: &Arc<AsyncIo>,
-    completions: &Arc<Completions>,
+    clock: Clock,
     bind: SocketAddr,
 ) -> std::io::Result<()> {
     let config = HttpServerConfig {
         tcp_bind: Some(bind),
         ..HttpServerConfig::default()
     };
-    let handle = EuhedralHttpServer::serve(config, lattice, io, completions, EchoService)?;
+    let handle = EuhedralHttpServer::serve(config, lattice, io, clock, EchoService)?;
     handle.stop(FrameBox::new(FrameHeader::new(1), Stopped));
     Ok(())
 }
@@ -241,7 +242,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader};
-use euhedral_graph::Completions;
+use euhedral_graph::clock::Clock;
 use euhedral_io::AsyncIo;
 use euhedral_net::{
     CallOptions, ClientConfig, ClientResponseHandler, EuhedralHttpClient, HeaderList, Method,
@@ -281,10 +282,10 @@ impl Frame for Stopped {}
 fn fetch(
     lattice: &Arc<ControlPlaneLattice>,
     io: &Arc<AsyncIo>,
-    completions: &Arc<Completions>,
+    clock: Clock,
     addr: SocketAddr,
 ) -> std::io::Result<()> {
-    let client = EuhedralHttpClient::start(ClientConfig::default(), lattice, io, completions)?;
+    let client = EuhedralHttpClient::start(ClientConfig::default(), lattice, io, clock)?;
     let req = RequestHead::new(Method::Get, Piece::from_static(b"/health"));
     let _cancel = client
         .unary(

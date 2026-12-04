@@ -1878,7 +1878,6 @@ mod async_resolver {
             };
             let raw = raw_sock(&sock);
 
-
             {
                 let Some(query) = state.active_queries.get_mut(&query_id) else {
                     io.forget_socket(raw);
@@ -1893,11 +1892,12 @@ mod async_resolver {
                 sub.txid = txid;
                 sub.attempt_gen = attempt_gen;
                 sub.attempt_deadline = attempt_deadline;
-                self.station.arm(attempt_deadline, |_| DnsEvent::AttemptTimeout {
-                    query_id,
-                    family_idx,
-                    attempt_gen,
-                });
+                self.station
+                    .arm(attempt_deadline, |_| DnsEvent::AttemptTimeout {
+                        query_id,
+                        family_idx,
+                        attempt_gen,
+                    });
                 sub.timed_out_by_timer = false;
                 sub.wire_query = wire_query.clone();
                 sub.socket = Some(sock);
@@ -2285,11 +2285,12 @@ mod async_resolver {
                 };
                 sub.attempt_gen = attempt_gen;
                 sub.attempt_deadline = attempt_deadline;
-                self.station.arm(attempt_deadline, |_| DnsEvent::AttemptTimeout {
-                    query_id,
-                    family_idx,
-                    attempt_gen,
-                });
+                self.station
+                    .arm(attempt_deadline, |_| DnsEvent::AttemptTimeout {
+                        query_id,
+                        family_idx,
+                        attempt_gen,
+                    });
                 sub.timed_out_by_timer = false;
                 sub.socket = Some(sock);
                 sub.tcp_read_buf.clear();

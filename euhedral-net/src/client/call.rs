@@ -5621,7 +5621,12 @@ impl<P: RetryPolicy> ClientActor<P> {
     }
 
     #[cfg(feature = "http3")]
-    fn on_quic_timeout(self: &Arc<Self>, state: &mut ClientState<P>, family: UdpFamily, generation: u64) {
+    fn on_quic_timeout(
+        self: &Arc<Self>,
+        state: &mut ClientState<P>,
+        family: UdpFamily,
+        generation: u64,
+    ) {
         let now = self.station.now();
         let stopping = state.stopping;
         let (mut events, mut transmits) = {
@@ -5761,9 +5766,12 @@ impl<P: RetryPolicy> ClientActor<P> {
             (None, _) => ep.quic_timer = None,
             (Some(deadline), Some((armed, _))) if deadline >= armed => {}
             (Some(deadline), _) => {
-                let generation = self.station.arm(deadline, |generation| {
-                    ClientEvent::QuicTimeoutFired { family, generation }
-                });
+                let generation =
+                    self.station
+                        .arm(deadline, |generation| ClientEvent::QuicTimeoutFired {
+                            family,
+                            generation,
+                        });
                 ep.quic_timer = Some((deadline, generation));
             }
         }
@@ -6095,7 +6103,7 @@ impl<P: RetryPolicy> ClientActor<P> {
                 let Some(mut call) = state.calls.remove(&call_id) else {
                     return;
                 };
-                        let CallPhase::ActiveH3 {
+                let CallPhase::ActiveH3 {
                     lease,
                     accounting,
                     pending_trailers,
@@ -6589,10 +6597,11 @@ impl<P: RetryPolicy> ClientActor<P> {
             );
             return;
         };
-        self.station.arm(fire_at, |_| ClientEvent::RetryBackoffFired {
-            call_id,
-            attempt: next_attempt,
-        });
+        self.station
+            .arm(fire_at, |_| ClientEvent::RetryBackoffFired {
+                call_id,
+                attempt: next_attempt,
+            });
         if let Some(call) = state.calls.get_mut(&call_id) {
             call.phase = CallPhase::WaitingRetry {
                 attempt: next_attempt,
