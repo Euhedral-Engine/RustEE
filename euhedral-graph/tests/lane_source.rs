@@ -10,14 +10,12 @@ mod common;
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use common::{Job, Rendezvous, Rig, lock};
-use euhedral_core::frames::{Failure, FrameBox};
-use euhedral_core::generics::{AbstractExecutor, LatticeReceiver, LatticeSource, LatticeTerminal};
-use euhedral_core::impls::DefaultExecutor;
-use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason, IngestSink, QueueIngestSink};
+use euhedral_core::frames::FrameBox;
+use euhedral_core::generics::LatticeSource;
 use euhedral_graph::testing::{FakeLanes, FakeOp};
 use euhedral_graph::{
     Deliver, GroupId, LaneGroupsError, LaneId, LaneIntakes, LanePool, LanePoolBuilder, UnknownLane,
@@ -310,50 +308,27 @@ fn dropping_the_source_ends_every_item_it_still_holds() {
     );
 }
 
-/// Runs each frame pushed to it through the default executor on the calling thread.
-struct RunInline;
-
-impl LatticeTerminal for RunInline {
-    fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
-}
-
-impl LatticeReceiver for RunInline {
-    fn push(&self, frame: FrameBox) {
-        DefaultExecutor::new().run(frame);
-    }
-
-    fn on_complete(&self) {}
-
-    fn on_error(&self, _error: Failure) {}
-}
-
 #[test]
-fn dropping_the_source_sends_the_frames_no_worker_took_to_the_dead_letters_unfinalized() {
-    let sent = Arc::new(AtomicUsize::new(0));
-    let handled = sent.clone();
-    let queue = Arc::new(QueueIngestSink::new());
-    let handle = DeadLetterHandle::new(queue.clone(), move |_frame, reason| {
-        assert_eq!(reason, DeadLetterReason::SourceDropped);
-        handled.fetch_add(1, Ordering::SeqCst);
-    });
-    queue.delegate().add_downstream(Arc::new(RunInline));
-    let rig = Rig::with_dead_letters(1, &[], Some(handle));
+fn dropping_the_source_drops_the_frames_no_worker_took_alive_or_dead_with_no_lifecycle_call() {
+    let rig = Rig::new(1, &[]);
     let probe = rig.probe.clone();
+    let dead = Arc::new(AtomicBool::new(false));
     rig.deliver(rig.job(10).frame(), rig.lane(0));
     rig.deliver(rig.job(11).frame(), rig.lane(0));
+    rig.deliver(rig.job(12).frame_killed_by(dead.clone()), rig.lane(0));
     rig.request(0, 1);
     assert_eq!(rig.received(0), vec![10]);
+    dead.store(true, Ordering::SeqCst);
     drop(rig);
+    assert_eq!(
+        probe.ends.dropped.load(Ordering::SeqCst),
+        3,
+        "the pushed frame, the alive frame no worker took and the dead one were all dropped"
+    );
     assert_eq!(
         probe.ends.lifecycle.load(Ordering::SeqCst),
         0,
-        "the unpushed frame was not finalized by the drop"
-    );
-    queue.delegate().request(u64::MAX);
-    assert_eq!(
-        sent.load(Ordering::SeqCst),
-        1,
-        "the unpushed frame reached the queue's handler once"
+        "no lifecycle method ran on any of them"
     );
 }
 

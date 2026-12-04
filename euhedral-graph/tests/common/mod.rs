@@ -15,7 +15,6 @@ use std::time::{Duration, Instant};
 use euhedral_core::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::generics::{AbstractExecutor, LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_core::impls::DefaultExecutor;
-use euhedral_core::ingest::DeadLetterHandle;
 use euhedral_graph::LaneSubmit as _;
 use euhedral_graph::testing::{FakeLane, FakeLaneError, FakeLanes, StepClock};
 use euhedral_graph::{
@@ -42,8 +41,11 @@ pub struct Tag {
 }
 
 impl Tag {
-    pub fn frame(tag: u64, ends: &Arc<FrameEnds>) -> FrameBox {
-        FrameBox::new(FrameHeader::new(tag), Self { ends: ends.clone() })
+    pub fn frame(tag: u64, ends: &Arc<FrameEnds>, kill: Option<Arc<AtomicBool>>) -> FrameBox {
+        FrameBox::new(
+            FrameHeader::with_kill_switch(tag, kill),
+            Self { ends: ends.clone() },
+        )
     }
 }
 
@@ -150,6 +152,8 @@ pub struct Job {
     pub submit: Option<bool>,
     /// `then` queues a frame tagged with the item's tag.
     pub frame: bool,
+    /// The kill switch of the frame `then` queues, when it has one.
+    pub kill: Option<Arc<AtomicBool>>,
     /// `then` delivers this item.
     pub then_deliver: Option<(Box<Job>, Deliver)>,
     /// `retired` delivers this item.
@@ -179,6 +183,7 @@ impl Job {
             need_again: None,
             submit: None,
             frame: false,
+            kill: None,
             then_deliver: None,
             retired_deliver: None,
             reenter: None,
@@ -217,6 +222,13 @@ impl Job {
 
     pub fn frame(mut self) -> Self {
         self.frame = true;
+        self
+    }
+
+    /// As [`frame`](Self::frame), the frame dying once `kill` is set.
+    pub fn frame_killed_by(mut self, kill: Arc<AtomicBool>) -> Self {
+        self.frame = true;
+        self.kill = Some(kill);
         self
     }
 
@@ -332,7 +344,7 @@ impl LaneWork<FakeLane, Gate> for Job {
 
     fn then(&mut self, _marker: Option<Marker>, cx: &mut Cx<'_>) {
         if self.frame {
-            cx.ready(Tag::frame(self.tag, &self.probe.ends));
+            cx.ready(Tag::frame(self.tag, &self.probe.ends, self.kill.clone()));
         }
         if let Some((job, to)) = self.then_deliver.take() {
             cx.deliver(*job, to).unwrap();
@@ -476,7 +488,7 @@ impl Rendezvous {
 
 /// Fake lanes of one backend, their pool, intakes and sources.
 pub struct Rig {
-    /// The sources' clock (the sources of [`with_dead_letters`](Self::with_dead_letters) read the wall clock).
+    /// The sources' clock.
     pub clock: Arc<StepClock>,
     pub fake: FakeLanes,
     pub pool: Arc<LanePool>,
@@ -490,15 +502,6 @@ pub struct Rig {
 impl Rig {
     /// `count` lanes; `groups` list lane indexes. Every source has a receiver.
     pub fn new(count: usize, groups: &[&[u16]]) -> Self {
-        Self::with_dead_letters(count, groups, None)
-    }
-
-    /// As [`new`](Self::new), the sources sending the alive frames they hold at their drop to `dead_letters`.
-    pub fn with_dead_letters(
-        count: usize,
-        groups: &[&[u16]],
-        dead_letters: Option<DeadLetterHandle>,
-    ) -> Self {
         let mut builder = LanePoolBuilder::new();
         let first = builder.reserve(count);
         let (fake, lanes, queues) = FakeLanes::open(first, count);
@@ -518,24 +521,14 @@ impl Rig {
         let mut gates = Vec::new();
         for (lane, input) in lanes.into_iter().zip(inputs) {
             let gate = Gate::default();
-            let source = match &dead_letters {
-                Some(handle) => LaneSource::with_dead_letters(
-                    lane,
-                    gate.clone(),
-                    input,
-                    intakes.clone(),
-                    1024,
-                    handle.clone(),
-                ),
-                None => LaneSource::with_step_clock(
-                    lane,
-                    gate.clone(),
-                    input,
-                    intakes.clone(),
-                    1024,
-                    clock.clone(),
-                ),
-            };
+            let source = LaneSource::with_step_clock(
+                lane,
+                gate.clone(),
+                input,
+                intakes.clone(),
+                1024,
+                clock.clone(),
+            );
             let receiver = Collect::new();
             source.clone().add_downstream(receiver.clone());
             sources.push(source);
