@@ -108,6 +108,8 @@ function given to `new` with a `QuantumOutcome` (`Completed`, `Failed`, `DeviceF
 quanta not retired. After `complete_gracefully()`, `start` returns the quantum in a `StartError` with
 `GraphError::Closed`, quanta already started run to their retirement, and the graph completes with the last one.
 `complete()` ends the graph at once: `start` refuses, and a quantum still running may never retire.
+`kill()` stops the graph's work: no stage runs again, every quantum still running retires `Killed`, `start` refuses, and
+the graph completes with the last retirement. All three are idempotent and thread safe.
 
 A quantum whose wait a completed `Completions` refuses stays counted in `live()`: complete `Completions` only after
 `live() == 0`.

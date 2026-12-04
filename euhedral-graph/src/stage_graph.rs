@@ -881,6 +881,8 @@ impl<Q> std::error::Error for StartError<Q> {
 ///
 /// - [`start`](Self::start) binds a quantum and publishes its roots (once its external edges
 ///   arrived). The last arrival at a stage publishes it; the graph never scans for ready work.
+/// - A graph ends with [`complete`](Self::complete) (at once), [`complete_gracefully`](Self::complete_gracefully)
+///   (running quanta retire first) or [`kill`](Self::kill) (running quanta end killed); each is thread safe.
 /// - Each quantum counts its published frames, armed completion edges, host completions and incoming external edges. At zero
 ///   no stage can run again; the quantum's retirement boundary is armed with [`Completions`] (Java `quiesce`: the
 ///   lanes it used join a retire lane (one it used) on the device and one retirement is armed there; lanes with no control
@@ -985,6 +987,8 @@ struct Core<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
     abandoned_may_enqueue: Box<[bool]>,
     retire: Box<dyn Fn(Q, QuantumOutcome) + Send + Sync>,
     seeds: AtomicU64,
+    /// Set by [`StageGraph::kill`]: every quantum of the graph reads as killed.
+    killed: AtomicBool,
     /// Every frame of every run is taken from it and enters through its router; it counts the live quanta.
     pool: Arc<GraphWorkPool<Work<Q, L>, GraphFrame<Q, L>>>,
     /// Structural counter for unit tests verifying per-stage external-edge traversal complexity.
@@ -1297,6 +1301,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
                 runtime,
                 retire: Box::new(retire),
                 seeds: AtomicU64::new(0),
+                killed: AtomicBool::new(false),
                 pool,
                 #[cfg(test)]
                 ext_visits: AtomicUsize::new(0),
@@ -1390,6 +1395,16 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
     /// Refuses new quanta: [`start`](Self::start) returns [`GraphError::Closed`]. Quanta already started run to their
     /// retirement, and the graph completes when the last one retires. Idempotent. Thread safe.
     pub fn complete_gracefully(&self) {
+        self.core.pool.complete_gracefully();
+    }
+
+    /// Kills the graph's work: every frame of every quantum started, and of any started before this returns, is
+    /// dead, so no stage runs again; each quantum ends [`QuantumOutcome::Killed`] (unless it had failed or finished
+    /// already) and retires once. [`start`](Self::start) returns [`GraphError::Closed`], and the graph completes when
+    /// the last quantum retires, at once if none is live. Works after [`complete_gracefully`](Self::complete_gracefully).
+    /// Idempotent. Thread safe.
+    pub fn kill(&self) {
+        self.core.killed.store(true, Ordering::Release);
         self.core.pool.complete_gracefully();
     }
 }
@@ -2144,10 +2159,11 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
     fn kill_set(&self) -> bool {
         // SAFETY: the flag is set by `bind`, before any frame or ref exists, and cleared by `unbind`, after the last
         // of them; in between it is only read.
-        unsafe {
+        let own = unsafe {
             self.kill
                 .read(|k| k.as_ref().is_some_and(|k| k.load(Ordering::Acquire)))
-        }
+        };
+        own || self.core.killed.load(Ordering::Acquire)
     }
 
     /// Claims the cause if no one did.
@@ -2369,7 +2385,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         held: &AtomicBool,
     ) -> Option<Result<Submitted, StageError>> {
         let _hot = HotScope::enter();
-        if self.stopped.load(Ordering::Acquire) {
+        if self.stopped.load(Ordering::Acquire) || self.core.killed.load(Ordering::Acquire) {
             return None;
         }
         let index = stage.0;
@@ -2484,7 +2500,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
                 self.fail(stage, error);
                 self.release_pins(stage, None);
             }
-            None if !alive => self.note(QuantumOutcome::Killed),
+            None if !alive || self.kill_set() => self.note(QuantumOutcome::Killed),
             None => {}
         }
         true
