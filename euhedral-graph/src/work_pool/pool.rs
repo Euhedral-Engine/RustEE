@@ -233,7 +233,7 @@ impl<D: 'static, F: Deferrable> WorkPool<D, F> {
     }
 
     /// Whether [`complete`](Self::complete) was called (or the lattice completed the sources).
-    pub fn is_closed(&self) -> bool {
+    pub fn is_complete(&self) -> bool {
         self.sources.iter().all(|source| source.is_complete())
     }
 }

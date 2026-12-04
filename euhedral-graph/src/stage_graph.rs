@@ -47,7 +47,7 @@
 //!     another quantum's `retire`. `retire` runs on the thread that took that frame, never inside the call that
 //!     dropped the hold, so a `retire` that panics or drops further references stays on its own frame and a chain of
 //!     quanta that hold one another concludes one frame at a time. A frame a completed graph refuses is dropped,
-//!     which strands its quantum.
+//!     and its drop fails the quantum, which retires inside that drop.
 //! - **A `retire` that panics.** Java's `conclude` catches it and records it on the quantum. Here the outcome is
 //!   `retire`'s argument, so the quantum has concluded (its run is pooled again and its counts are dropped) when the
 //!   panic leaves it, and the panic is rethrown to the executor that ran the frame that concluded the quantum.
@@ -819,7 +819,7 @@ pub enum GraphError {
         stage: StageId,
         policy: RoutingPolicy,
     },
-    /// The graph takes no new quantum: it is complete or completing.
+    /// The graph takes no new quantum: it is complete or completing, or the lattice completed its sources.
     Closed,
     /// The graph's work pool could not be built, and why.
     Pool(String),
@@ -1217,8 +1217,8 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
     ///
     /// `stages[i]` implements `spec.stages()[i]`. `retire` runs once per quantum, in a frame, after its boundary: the
     /// retirement's frame, or for a quantum that touched no lane its own last frame, or else one pooled frame (the
-    /// conclude rule in the module documentation). It never runs inside the call that drops a [`QuantumRef`].
-    /// [`GraphError::Closed`] if the lattice takes no sources.
+    /// conclude rule in the module documentation). It never runs inside the call that drops a [`QuantumRef`], except after [`complete`](Self::complete).
+    /// [`GraphError::Pool`] if the work pool cannot be built, and [`GraphError::Closed`] if the lattice took no sources.
     pub fn new(
         spec: StageGraphSpec,
         stages: Vec<Arc<dyn Stage<Q, L>>>,

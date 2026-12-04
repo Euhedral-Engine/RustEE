@@ -412,3 +412,33 @@ fn a_graceful_complete_of_an_idle_graph_completes_it_at_once() {
     let refused = graph.start(1, alive(), Vec::new()).unwrap_err();
     assert_eq!(refused.error, GraphError::Closed);
 }
+
+#[test]
+fn a_graceful_complete_waits_for_the_last_of_several_running_quanta() {
+    let h = Harness::new(1);
+    let (graph, _, retired) = chain_graph(&h);
+    let source = graph.source().unwrap();
+    for quantum in [1, 2] {
+        let _ = graph.start(quantum, alive(), Vec::new());
+    }
+    for frame in take_waiting(std::slice::from_ref(&source))
+        .into_iter()
+        .flatten()
+    {
+        run_frame(frame);
+    }
+    graph.complete_gracefully();
+    assert_eq!(graph.live(), 2);
+    let mut frames = take_waiting(std::slice::from_ref(&source)).remove(0);
+    assert_eq!(frames.len(), 2, "each quantum's second stage is waiting");
+    run_frame(frames.remove(0));
+    assert_eq!(lock(&retired).len(), 1);
+    assert_eq!(graph.live(), 1);
+    assert!(!source.is_complete(), "one quantum is still running");
+    run_frame(frames.remove(0));
+    assert_eq!(lock(&retired).len(), 2);
+    assert!(
+        source.is_complete(),
+        "the last retirement completed the sources"
+    );
+}

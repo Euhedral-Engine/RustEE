@@ -32,7 +32,7 @@ impl<D: 'static, F: Deferrable> GraphWorkPool<D, F> {
 
     /// Counts one more live quantum, unless the pool refuses new ones.
     pub(crate) fn admit(&self) -> bool {
-        if self.pool.is_closed() {
+        if self.pool.is_complete() {
             return false;
         }
         let mut count = self.live.load(Ordering::Acquire);
