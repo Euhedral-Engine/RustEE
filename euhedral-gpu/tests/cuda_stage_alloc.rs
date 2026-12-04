@@ -27,7 +27,7 @@ use euhedral_gpu::{
     Args, GpuError, Lane, LaneEnqueue, Launch, Module, StreamOptions, open_shared_lanes,
 };
 use euhedral_graph::{
-    Completions, DEFAULT_RETRY_BACKSTOP, EdgeKind, GraphRuntime, LaneControl, LaneId, Stage,
+    Clock, Completions, DEFAULT_RETRY_BACKSTOP, EdgeKind, GraphRuntime, LaneControl, LaneId, Stage,
     StageCx, StageError, StageGraph, StageGraphSpec, StageSpec, Submitted,
 };
 
@@ -236,6 +236,7 @@ fn warm_stages_submit_and_quanta_run_without_allocating() {
         GraphRuntime {
             completions: completions.clone(),
             lanes: lanes.pool.clone(),
+            clock: Clock::wall(),
             retries: Arc::default(),
             retry_backstop: DEFAULT_RETRY_BACKSTOP,
         },

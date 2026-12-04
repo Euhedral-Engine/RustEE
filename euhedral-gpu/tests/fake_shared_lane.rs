@@ -24,9 +24,9 @@ use euhedral_gpu::{
     POISONED_STATUS, SharedLanes, StreamOptions, open_shared_lanes,
 };
 use euhedral_graph::{
-    Completions, ControlError, DeviceQueue, EdgeKind, GraphRuntime, LaneControl, LaneId, Marker,
-    QuantumOutcome, RetireCell, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageSpec,
-    Submitted,
+    Clock, Completions, ControlError, DeviceQueue, EdgeKind, GraphRuntime, LaneControl, LaneId,
+    Marker, QuantumOutcome, RetireCell, Stage, StageCx, StageError, StageGraph, StageGraphSpec,
+    StageSpec, Submitted,
 };
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -541,6 +541,7 @@ fn fixture(
         GraphRuntime {
             completions: completions.clone(),
             lanes: lanes.pool.clone(),
+            clock: Clock::wall(),
             retries: Arc::default(),
             // A retry waits for a lane's progress only: the clock never wakes it, so a slow run (Miri) cannot spin it.
             retry_backstop: Duration::from_secs(3600),

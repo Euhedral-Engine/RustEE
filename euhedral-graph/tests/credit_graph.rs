@@ -75,7 +75,7 @@ use euhedral_core::impls::{BaseCloneableObject, DefaultExecutor};
 use euhedral_core::ingest::{IngestSink, QueueIngestSink};
 use euhedral_graph::testing::{FakeDevice, StepClock};
 use euhedral_graph::{
-    Completions, DEFAULT_RETRY_BACKSTOP, DeviceQueue, EdgeKind, GraphRuntime, Lake, LaneId,
+    Clock, Completions, DEFAULT_RETRY_BACKSTOP, DeviceQueue, EdgeKind, GraphRuntime, Lake, LaneId,
     LanePool, Marker, QuantumOutcome, Sequencer, Slot, Stage, StageCx, StageError, StageGraph,
     StageGraphSpec, StageSpec, Submitted, Ticket,
 };
@@ -517,6 +517,7 @@ impl Ctx {
         let runtime = GraphRuntime {
             completions: ctx.completions.clone(),
             lanes: pool,
+            clock: Clock::wall(),
             retries: Default::default(),
             retry_backstop: DEFAULT_RETRY_BACKSTOP,
         };
@@ -529,9 +530,8 @@ impl Ctx {
                 Arc::new(Compute(device)),
             ],
             runtime,
-            graph_lattice,
+            &graph_lattice,
             STAGE_SINKS,
-            Duration::ZERO,
             move |item: Item, outcome| {
                 let Some(ctx) = me.upgrade() else { return };
                 ctx.counts.retired.fetch_add(1, Ordering::Relaxed);
@@ -1540,6 +1540,7 @@ fn cache_local_unordered_chain_stays_on_predecessors_core() {
     let runtime = GraphRuntime {
         completions: completions.clone(),
         lanes,
+        clock: Clock::wall(),
         retries: Default::default(),
         retry_backstop: DEFAULT_RETRY_BACKSTOP,
     };
@@ -1547,9 +1548,8 @@ fn cache_local_unordered_chain_stays_on_predecessors_core() {
         spec,
         stage_impls,
         runtime,
-        lattice.clone(),
+        &lattice,
         STAGE_SINKS,
-        Duration::ZERO,
         move |_q, outcome| {
             if outcome != QuantumOutcome::Completed {
                 non_completed_cb.fetch_add(1, Ordering::Relaxed);
