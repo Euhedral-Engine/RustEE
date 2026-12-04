@@ -294,6 +294,14 @@
   ]
  },
  {
+  "name": "graph: work pool, single-threaded",
+  "crate": "euhedral-graph",
+  "seeds": 1,
+  "commands": [
+   "cargo miri test -p euhedral-graph --test work_pool -- --skip lattice::"
+  ]
+ },
+ {
   "name": "gpu: single-threaded (1)",
   "crate": "euhedral-gpu",
   "seeds": 1,

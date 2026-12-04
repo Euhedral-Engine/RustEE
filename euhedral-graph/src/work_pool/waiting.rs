@@ -13,8 +13,8 @@ pub enum Wait {
     Stream { stream: usize, marker: u64 },
     /// Until `Instant`.
     ///
-    /// A killed frame under a top that is not due leaves only when it reaches the top, and holds what it owns until
-    /// then: fine for short backstops, not for long timers.
+    /// A killed frame that waits behind an earlier deadline goes out only when that deadline is reached, and holds
+    /// what it owns until then: fine for short backstops, not for long timers.
     Until(Instant),
 }
 
@@ -81,19 +81,24 @@ impl<F: Deferrable> Deferred<F> {
     }
 
     /// Hands `out` the frames at the heap tops that are ready or killed, streams first, until `limit` frames, or a
-    /// top for which `stop` is true. Reports how many.
+    /// top for which `stop` is true. Reports how many, and whether `stop` ended the release.
     pub(super) fn release(
         &mut self,
         now: Instant,
         limit: u64,
         stop: &mut dyn FnMut(&FrameBox) -> bool,
         out: &mut dyn FnMut(TypedFrame<F>),
-    ) -> u64 {
+    ) -> (u64, bool) {
         let mut total = 0;
         for heap in &mut self.streams {
-            total += release_from(heap, now, limit - total, stop, out);
+            let (released, stopped) = release_from(heap, now, limit - total, stop, out);
+            total += released;
+            if stopped {
+                return (total, true);
+            }
         }
-        total + release_from(&mut self.deadlines, now, limit - total, stop, out)
+        let (released, stopped) = release_from(&mut self.deadlines, now, limit - total, stop, out);
+        (total + released, stopped)
     }
 }
 
@@ -103,19 +108,22 @@ fn release_from<K: Ord, F: Deferrable>(
     limit: u64,
     stop: &mut dyn FnMut(&FrameBox) -> bool,
     out: &mut dyn FnMut(TypedFrame<F>),
-) -> u64 {
+) -> (u64, bool) {
     let mut total = 0;
     while total < limit {
         let Some(top) = heap.peek() else {
             break;
         };
         let frame = &top.frame;
-        if frame.is_alive() && !frame.is_ready(now) || stop(frame.as_box()) {
+        if frame.is_alive() && !frame.is_ready(now) {
             break;
+        }
+        if stop(frame.as_box()) {
+            return (total, true);
         }
         let ByKey { frame, .. } = heap.pop().expect("the top was just seen");
         out(frame);
         total += 1;
     }
-    total
+    (total, false)
 }

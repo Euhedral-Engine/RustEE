@@ -1,6 +1,8 @@
 //! Where a component reads the current instant: the wall clock, or a [`StepClock`] a test sets.
 
-use std::time::{Duration, Instant};
+#[cfg(feature = "testing")]
+use std::time::Duration;
+use std::time::Instant;
 
 #[cfg(feature = "testing")]
 use std::sync::Arc;
@@ -35,7 +37,7 @@ impl Clock {
     }
 
     /// The instant the clock started at.
-    pub fn epoch(&self) -> Instant {
+    pub(crate) fn epoch(&self) -> Instant {
         match self {
             Self::Wall(epoch) => *epoch,
             #[cfg(feature = "testing")]

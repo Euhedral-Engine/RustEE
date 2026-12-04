@@ -1,24 +1,24 @@
 # work_pool
 
-N partitions of work for a lattice. Each partition is a queue plus the frames that must wait, served by its own
-`WorkSource`; a shared frame pool hands out the frames. Thread safe: any thread may take a frame and offer it.
+A pool of work for a lattice, split into N partitions. Any thread may take a frame and offer it to a partition; it
+runs on a lattice worker once it is ready. Thread safe.
 
 | Type | What it is |
 |---|---|
-| `WorkPool<D, F>` | The partitions, their sources and the frame pool. `attached` adds every source to a lattice; `unattached` leaves the sources to the caller. `offer`, `take_frame`, `close`. |
+| `WorkPool<D, F>` | The partitions and their frames. `attached` joins every partition to a lattice; `unattached` leaves the sources to the caller. `offer`, `take_frame`, `close`. |
 | `WorkPoolSpec<D, F>` | Partition count, stream count, `Clock`, frame factory, optional frame capacity and readiness check. |
 | `WorkSource<F>` | The `LatticeSource` of one partition. |
-| `Deferrable` | What a frame implements to wait: `wait()` says where, `is_ready(now)` says when it is over. |
-| `Wait` | `Stream { stream, marker }` (a device stream's heap) or `Until(Instant)` (the deadline heap). |
+| `Deferrable` | What a frame implements to wait: `wait()` says on what, `is_ready(now)` says when the wait is over. |
+| `Wait` | `Stream { stream, marker }` (a device stream's marker) or `Until(Instant)` (a deadline). |
 
-A frame that is ready runs on a worker, in the order offered. A frame that waits is held until `is_ready` is true.
-A killed frame goes out like a ready one, so its `do_finally` runs; a killed frame buried under a top that is not
-ready leaves when it reaches the top, so give it a short deadline. A readiness check, if given, is called once per
-request visit and hands back the frames whose work is ready; it paces itself.
+A frame that is ready runs on a worker, in the order offered. A frame that waits is held until `is_ready` is true;
+no order is kept between waiting frames. A killed frame is sent to a worker so its `do_finally` runs; one that waits
+behind an earlier deadline goes out when that deadline is reached, so give it a short deadline. A readiness check, if
+given, is called once per request and hands back the frames whose work is ready; it paces itself.
 
 `offer` hands the frame back untouched (nothing of it runs) when the pool is closed, the partition does not exist,
-or the frame waits on a stream the pool does not have. `close` refuses all further work and does not run what the
-pool holds.
+or the frame waits on a stream the pool does not have. `close` refuses all further work. Frames still held when the
+pool is closed or dropped are dropped, and nothing of them runs.
 
 ```rust,no_run
 use std::sync::Arc;

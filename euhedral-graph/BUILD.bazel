@@ -816,6 +816,47 @@ rust_test(
     version = "0.1.0",
 )
 
+rust_test(
+    name = "work_pool_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_features = ["testing"],
+    crate_name = "work_pool",
+    crate_root = "tests/work_pool.rs",
+    deps = [
+        "//euhedral-core:euhedral_core",
+        "//euhedral-data-structures:euhedral_data_structures",
+        "//euhedral-hardware-utils:euhedral_hardware_utils",
+        "//euhedral-hashing:euhedral_hashing",
+        ":euhedral_graph_testing",
+        "@crates//:log",
+    ] + select({
+        "@platforms//os:linux": ["@crates//:libc"],
+        "@platforms//os:windows": [],
+        "//conditions:default": [],
+    }),
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/work_pool.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    tags = ["cpu:2"],
+    version = "0.1.0",
+)
+
 # Named by a `#[path]` in another package.
 exports_files(["clippy.toml"], visibility = [
     "//:__pkg__",

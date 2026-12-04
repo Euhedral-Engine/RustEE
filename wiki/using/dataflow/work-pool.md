@@ -1,6 +1,6 @@
 # Work Pool (`WorkPool`)
 
-[`WorkPool<D, F>`](../../../euhedral-graph/src/work_pool/mod.rs) takes frames from any thread, queues them by partition, holds the ones that must wait, and feeds the rest to a lattice's workers. See its [README](../../../euhedral-graph/src/work_pool/README.md) for the types.
+[`WorkPool<D, F>`](../../../euhedral-graph/src/work_pool/mod.rs) takes frames from any thread, spreads them over N partitions, holds the ones that must wait, and runs the rest on a lattice's workers. It is thread safe. See its [README](../../../euhedral-graph/src/work_pool/README.md) for the types.
 
 ## Use
 
@@ -16,6 +16,6 @@
 | Threads | `offer`, `take_frame` and `close` may be called from any thread at once. |
 | Refusal | An offer to a closed pool, a partition the pool lacks or a stream it lacks returns the frame, untouched. |
 | Waiting | Waiting frames are held until the frame says its wait is over; no order is kept between them. |
-| Readiness callback | Called once per visit of a partition, and may hand the pool more frames. |
-| Killed frames | A killed frame goes to a worker, which skips `execute` and runs `do_finally`. A killed frame held under a deadline that is not yet due goes out when it reaches the front of that deadline. |
-| Close | Every source is completed. Frames the pool still holds are not run. |
+| Readiness callback | Called once per request of a partition, and may hand the pool more frames. |
+| Killed frames | A killed frame is sent to a worker, which skips `execute` and runs `do_finally`. One that waits behind an earlier deadline goes out when that deadline is reached. |
+| Close | All further offers are refused. Frames still held when the pool is closed or dropped are dropped, and nothing of them runs. |

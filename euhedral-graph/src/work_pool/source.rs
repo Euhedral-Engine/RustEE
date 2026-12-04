@@ -10,7 +10,7 @@ use euhedral_data_structures::queues::{Consumer, Single};
 use super::waiting::{Deferrable, Deferred};
 use crate::clock::Clock;
 
-/// The user's readiness check: called with the partition index once per request visit, it hands `emit` each frame
+/// The user's readiness check: called with the partition index once per request, it hands `emit` each frame
 /// whose work is ready. It runs on the worker's request path, so it paces itself and never blocks.
 pub type Readiness<F> = dyn Fn(usize, &mut dyn FnMut(TypedFrame<F>)) + Send + Sync;
 
@@ -21,10 +21,7 @@ struct Partition<F> {
 }
 
 /// Serves one partition of a [`WorkPool`](super::WorkPool) to the lattice. It stays attached for the pool's life.
-///
-/// A request visit releases the waiting frames that are ready or killed first, then calls the readiness check once,
-/// then takes the queue's front: a frame that is ready or killed goes out, one that waits is held. A pull does the same
-/// without the readiness check. Frames of different heaps carry no order. Thread safe.
+/// Thread safe.
 pub struct WorkSource<F> {
     partition: usize,
     downstream: DownstreamSlot,
@@ -64,7 +61,10 @@ impl<F: Deferrable> WorkSource<F> {
     ) -> u64 {
         let now = self.clock.now();
         let Partition { incoming, deferred } = state;
-        let mut total = deferred.release(now, demand, stop, out);
+        let (mut total, stopped) = deferred.release(now, demand, stop, out);
+        if stopped {
+            return total;
+        }
         if let Some(readiness) = self.readiness.as_ref().filter(|_| with_readiness) {
             readiness(self.partition, &mut |frame| {
                 out(frame);

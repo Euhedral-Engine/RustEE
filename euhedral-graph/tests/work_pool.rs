@@ -5,7 +5,6 @@
 //! need a worker to run a frame start a real lattice (`EUHEDRAL_TEST_CPUS`, default 0,1) and wait on a channel under
 //! a hang deadline.
 
-#![cfg(target_os = "linux")]
 #![allow(
     clippy::disallowed_methods,
     clippy::disallowed_types,
@@ -17,14 +16,11 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use euhedral_core::config::{FragmentConfig, IdlePolicy, LatticeConfig};
-use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
-use euhedral_core::impls::{BaseCloneableObject, DefaultExecutor, FrameFactory, Recycler};
+use euhedral_core::impls::{FrameFactory, Recycler};
 use euhedral_graph::testing::StepClock;
 use euhedral_graph::{Clock, Deferrable, Wait, WorkPool, WorkPoolError, WorkPoolSpec};
-use euhedral_hardware_utils::affinity;
 
 const HANG: Duration = Duration::from_secs(30);
 
@@ -241,7 +237,7 @@ impl Rig {
     }
 
     fn later(&self, delay: Duration) -> Instant {
-        self.clock.epoch() + delay
+        self.clock.now() + delay
     }
 
     fn trace(&self) -> Vec<String> {
@@ -251,40 +247,6 @@ impl Rig {
 
 fn stream(marker: u64) -> Option<Wait> {
     Some(Wait::Stream { stream: 0, marker })
-}
-
-fn start_lattice() -> Arc<ControlPlaneLattice> {
-    let allowed = affinity::base_mask();
-    let wanted: Vec<usize> = std::env::var("EUHEDRAL_TEST_CPUS")
-        .ok()
-        .map(|v| v.split(',').filter_map(|c| c.trim().parse().ok()).collect())
-        .filter(|v: &Vec<usize>| !v.is_empty())
-        .unwrap_or_else(|| vec![0, 1]);
-    let mut cpus: Vec<usize> = wanted
-        .into_iter()
-        .filter(|&c| allowed.contains(c))
-        .collect();
-    if cpus.is_empty() {
-        cpus = allowed.iter().take(2).collect();
-    }
-    assert!(!cpus.is_empty(), "this process may run on some CPU");
-    let park = Duration::from_micros(100);
-    let idle = IdlePolicy::fixed(park, IdlePolicy::DEFAULT_CONTENTION_HALF_LIFE)
-        .unwrap()
-        .with_unproductive_park(park);
-    let fragment = FragmentConfig::default().with_idle_policy(idle);
-    let mut config = LatticeConfig::new(Arc::new(BaseCloneableObject::new(
-        fragment,
-        DefaultExecutor::new(),
-    )));
-    config.name = "work-pool-test".into();
-    config.shard_name = "work-pool-test".into();
-    config.allowed_cpus = cpus.iter().copied().collect();
-    config.shutdown_timeout = Duration::from_secs(5);
-    config.startup_timeout = Duration::from_secs(10);
-    let lattice = ControlPlaneLattice::new(config).unwrap();
-    lattice.start().unwrap();
-    lattice
 }
 
 #[test]
@@ -461,6 +423,24 @@ fn a_pull_stops_before_the_frame_the_stop_names_and_leaves_it() {
 }
 
 #[test]
+fn a_pull_does_not_go_past_a_waiting_frame_the_stop_names() {
+    let rig = Rig::new(1, 1);
+    rig.pool.offer(0, rig.kit.frame(1, stream(1))).unwrap();
+    rig.request(0);
+    rig.kit.gauge.store(1, Ordering::Release);
+    rig.pool.offer(0, rig.kit.frame(2, None)).unwrap();
+    let source = &rig.pool.sources()[0];
+    let mut pulled = Vec::new();
+    let mut take = |frame: FrameBox| pulled.push(frame.header().id_hash());
+    assert_eq!(
+        source.pull(&mut take, &mut |f| f.header().id_hash() == 1, 10),
+        0
+    );
+    assert_eq!(source.pull(&mut take, &mut |_| false, 10), 2);
+    assert_eq!(pulled, [1, 2]);
+}
+
+#[test]
 fn an_unattached_pool_attaches_nothing_and_its_sources_yield_the_same_frames_by_request_then_pull()
 {
     let kit = Kit::new();
@@ -487,54 +467,6 @@ fn an_unattached_pool_attaches_nothing_and_its_sources_yield_the_same_frames_by_
 }
 
 #[test]
-fn a_pooled_frame_taken_finished_and_taken_again_is_the_same_frame() {
-    let kit = Kit::new();
-    let lattice = start_lattice();
-    let pool = WorkPool::attached(&lattice, kit.spec(1, 0, Clock::wall())).unwrap();
-    let first = pool.take_frame(7);
-    let serial = first.serial;
-    pool.offer(0, first).unwrap();
-    assert_eq!(kit.next(), Ev::Ran(7));
-    assert_eq!(kit.next(), Ev::Finally(7));
-    let again = pool.take_frame(8);
-    assert_eq!((again.serial, again.id), (serial, 8));
-    pool.close();
-    lattice.close();
-}
-
-#[test]
-fn every_source_stays_attached_across_idle_visits() {
-    let kit = Kit::new();
-    let lattice = start_lattice();
-    let pool = WorkPool::attached(&lattice, kit.spec(3, 0, Clock::wall())).unwrap();
-    for round in 0..2u64 {
-        for partition in 0..3u64 {
-            let id = round * 10 + partition;
-            pool.offer(partition as usize, kit.frame(id, None)).unwrap();
-            assert_eq!(kit.next(), Ev::Ran(id));
-            assert_eq!(kit.next(), Ev::Finally(id));
-        }
-        assert!(pool.sources().iter().all(|source| !source.is_complete()));
-    }
-    pool.close();
-    lattice.close();
-}
-
-#[test]
-fn a_killed_frame_in_the_queue_reaches_a_worker_that_skips_execute_and_runs_do_finally() {
-    let kit = Kit::new();
-    let lattice = start_lattice();
-    let pool = WorkPool::attached(&lattice, kit.spec(2, 1, Clock::wall())).unwrap();
-    let (frame, kill) = kit.frame_with_switch(5, None);
-    kill.store(true, Ordering::Release);
-    pool.offer(1, frame).unwrap();
-    assert_eq!(kit.next(), Ev::Finally(5));
-    pool.close();
-    lattice.close();
-    assert!(kit.seen.try_recv().is_err(), "execute never ran");
-}
-
-#[test]
 fn a_killed_frame_at_a_heap_top_goes_out_for_do_finally() {
     let rig = Rig::new(1, 1);
     let (frame, kill) = rig.kit.frame_with_switch(1, stream(9));
@@ -548,17 +480,6 @@ fn a_killed_frame_at_a_heap_top_goes_out_for_do_finally() {
         [1],
         "out although its marker is not reached"
     );
-
-    let kit = Kit::new();
-    let lattice = start_lattice();
-    let pool = WorkPool::attached(&lattice, kit.spec(1, 1, Clock::wall())).unwrap();
-    let (frame, kill) = kit.frame_with_switch(2, stream(9));
-    pool.offer(0, frame).unwrap();
-    kill.store(true, Ordering::Release);
-    assert_eq!(kit.next(), Ev::Finally(2));
-    pool.close();
-    lattice.close();
-    assert!(kit.seen.try_recv().is_err(), "execute never ran");
 }
 
 #[test]
@@ -653,4 +574,97 @@ fn close_completes_every_source_once_and_is_idempotent() {
             .iter()
             .all(|sink| sink.completes.load(Ordering::SeqCst) == 1)
     );
+}
+
+/// Tests that need a worker to run a frame start a real lattice.
+#[cfg(target_os = "linux")]
+mod lattice {
+    use euhedral_core::config::{FragmentConfig, IdlePolicy, LatticeConfig};
+    use euhedral_core::control_plane::ControlPlaneLattice;
+    use euhedral_core::impls::{BaseCloneableObject, DefaultExecutor};
+    use euhedral_hardware_utils::affinity;
+
+    use super::*;
+
+    fn start_lattice() -> Arc<ControlPlaneLattice> {
+        let allowed = affinity::base_mask();
+        let wanted: Vec<usize> = std::env::var("EUHEDRAL_TEST_CPUS")
+            .ok()
+            .map(|v| v.split(',').filter_map(|c| c.trim().parse().ok()).collect())
+            .filter(|v: &Vec<usize>| !v.is_empty())
+            .unwrap_or_else(|| vec![0, 1]);
+        let mut cpus: Vec<usize> = wanted
+            .into_iter()
+            .filter(|&c| allowed.contains(c))
+            .collect();
+        if cpus.is_empty() {
+            cpus = allowed.iter().take(2).collect();
+        }
+        assert!(!cpus.is_empty(), "this process may run on some CPU");
+        let park = Duration::from_micros(100);
+        let idle = IdlePolicy::fixed(park, IdlePolicy::DEFAULT_CONTENTION_HALF_LIFE)
+            .unwrap()
+            .with_unproductive_park(park);
+        let fragment = FragmentConfig::default().with_idle_policy(idle);
+        let mut config = LatticeConfig::new(Arc::new(BaseCloneableObject::new(
+            fragment,
+            DefaultExecutor::new(),
+        )));
+        config.name = "work-pool-test".into();
+        config.shard_name = "work-pool-test".into();
+        config.allowed_cpus = cpus.iter().copied().collect();
+        config.shutdown_timeout = Duration::from_secs(5);
+        config.startup_timeout = Duration::from_secs(10);
+        let lattice = ControlPlaneLattice::new(config).unwrap();
+        lattice.start().unwrap();
+        lattice
+    }
+
+    #[test]
+    fn a_pooled_frame_taken_finished_and_taken_again_is_the_same_frame() {
+        let kit = Kit::new();
+        let lattice = start_lattice();
+        let pool = WorkPool::attached(&lattice, kit.spec(1, 0, Clock::wall())).unwrap();
+        let first = pool.take_frame(7);
+        let serial = first.serial;
+        pool.offer(0, first).unwrap();
+        assert_eq!(kit.next(), Ev::Ran(7));
+        assert_eq!(kit.next(), Ev::Finally(7));
+        let again = pool.take_frame(8);
+        assert_eq!((again.serial, again.id), (serial, 8));
+        pool.close();
+        lattice.close();
+    }
+
+    #[test]
+    fn every_source_stays_attached_across_idle_visits() {
+        let kit = Kit::new();
+        let lattice = start_lattice();
+        let pool = WorkPool::attached(&lattice, kit.spec(3, 0, Clock::wall())).unwrap();
+        for round in 0..2u64 {
+            for partition in 0..3u64 {
+                let id = round * 10 + partition;
+                pool.offer(partition as usize, kit.frame(id, None)).unwrap();
+                assert_eq!(kit.next(), Ev::Ran(id));
+                assert_eq!(kit.next(), Ev::Finally(id));
+            }
+            assert!(pool.sources().iter().all(|source| !source.is_complete()));
+        }
+        pool.close();
+        lattice.close();
+    }
+
+    #[test]
+    fn a_killed_frame_in_the_queue_reaches_a_worker_that_skips_execute_and_runs_do_finally() {
+        let kit = Kit::new();
+        let lattice = start_lattice();
+        let pool = WorkPool::attached(&lattice, kit.spec(2, 1, Clock::wall())).unwrap();
+        let (frame, kill) = kit.frame_with_switch(5, None);
+        kill.store(true, Ordering::Release);
+        pool.offer(1, frame).unwrap();
+        assert_eq!(kit.next(), Ev::Finally(5));
+        pool.close();
+        lattice.close();
+        assert!(kit.seen.try_recv().is_err(), "execute never ran");
+    }
 }

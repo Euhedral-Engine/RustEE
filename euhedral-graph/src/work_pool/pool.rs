@@ -45,7 +45,7 @@ impl fmt::Display for WorkPoolError {
 
 impl Error for WorkPoolError {}
 
-/// What a [`WorkPool`] is built from. `make_factory` is given the shared pool's [`Recycler`] and makes the factory
+/// What a [`WorkPool`] is built from. `make_factory` is given the frame pool's [`Recycler`] and makes the factory
 /// that turns the data of [`WorkPool::take_frame`] into a frame; the frame returns itself through the recycler.
 pub struct WorkPoolSpec<D, F> {
     partitions: usize,
@@ -57,8 +57,7 @@ pub struct WorkPoolSpec<D, F> {
 }
 
 impl<D, F> WorkPoolSpec<D, F> {
-    /// `partitions` partitions, each with `streams` device-stream heaps and one deadline heap, reading time from
-    /// `clock`.
+    /// `partitions` partitions, `streams` device streams for `Wait::Stream`, reading time from `clock`.
     pub fn new(
         partitions: usize,
         streams: usize,
@@ -81,7 +80,7 @@ impl<D, F> WorkPoolSpec<D, F> {
         self
     }
 
-    /// A check each source calls once per request visit; see [`Readiness`].
+    /// A check each partition calls once per request; see [`Readiness`].
     pub fn with_readiness(
         mut self,
         readiness: impl Fn(usize, &mut dyn FnMut(TypedFrame<F>)) + Send + Sync + 'static,
@@ -133,13 +132,12 @@ impl<D: 'static, F: Deferrable> FramePool<D, F> {
     }
 }
 
-/// N partitions of work, each a queue plus waiting heaps served by its own [`WorkSource`], and one shared frame pool.
+/// N partitions of work for a lattice, and one shared pool of reusable frames.
 ///
-/// Frames come in through [`offer`](Self::offer), to the partition the caller names, from any thread. A frame that is
-/// ready runs on a lattice worker; one that waits is held until its wait is over; a killed frame goes out like a
-/// ready one so its cleanup runs. The pool never drops a killed frame. Every source stays attached for the pool's
-/// life. [`close`](Self::close) refuses all further work and does not run what is held: those frames are dropped
-/// with the pool. Thread safe.
+/// [`offer`](Self::offer) gives a frame to the partition the caller names, from any thread. A frame that is ready
+/// runs on a lattice worker; one that waits is held until its wait is over; a killed frame is sent to a worker so its
+/// cleanup runs. [`close`](Self::close) refuses all further work. Frames still held when the pool is closed or dropped
+/// are dropped, and nothing of them runs. Thread safe.
 pub struct WorkPool<D, F> {
     producers: Box<[Producer<TypedFrame<F>, Multi>]>,
     sources: Box<[Arc<WorkSource<F>>]>,
