@@ -230,11 +230,7 @@ impl ServerRig {
         Self::start_with_clock(config, service, Clock::stepped(clock))
     }
 
-    fn start_with_clock(
-        config: HttpServerConfig,
-        service: TestService,
-        clock: Clock,
-    ) -> Self {
+    fn start_with_clock(config: HttpServerConfig, service: TestService, clock: Clock) -> Self {
         let lattice = start_lattice();
         let io = AsyncIo::open().expect("open AsyncIo");
         let subgraph_sink = Arc::new(QueueIngestSink::new());

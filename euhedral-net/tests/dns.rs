@@ -93,11 +93,7 @@ impl Fixture {
         let sink = Arc::new(QueueIngestSink::new());
         lattice.add_upstream(io.clone()).unwrap();
         lattice.add_upstream(sink.delegate()).unwrap();
-        Self {
-            lattice,
-            io,
-            sink,
-        }
+        Self { lattice, io, sink }
     }
 
     fn start_resolver(&self, config: DnsResolverConfig) -> AsyncDnsResolver {

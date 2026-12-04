@@ -1098,11 +1098,7 @@ fn incremental_piece_delivery_arrives_before_server_sends_second_chunk() {
         tcp_bind: Some(loopback_ephemeral()),
         ..HttpServerConfig::default()
     };
-    let rig = Rig::start(
-        vec![(srv_cfg, svc)],
-        ClientConfig::default(),
-        Clock::wall(),
-    );
+    let rig = Rig::start(vec![(srv_cfg, svc)], ClientConfig::default(), Clock::wall());
     let addr = rig.servers[0].tcp_addr().unwrap();
 
     let (handler, first_piece_rx, done_rx) = CollectHandler::with_piece_channel();
@@ -1169,11 +1165,7 @@ fn http1_read_to_close_streams_incrementally_and_is_never_pooled() {
         sock2.flush().unwrap();
     });
 
-    let rig = Rig::start(
-        vec![],
-        ClientConfig::default(),
-        Clock::wall(),
-    );
+    let rig = Rig::start(vec![], ClientConfig::default(), Clock::wall());
 
     let (h1, first_rx, done1_rx) = CollectHandler::with_piece_channel();
     let req1 = RequestHead::new(Method::Get, Piece::from_static(b"/rtc"))
@@ -2210,11 +2202,7 @@ fn client_stop_then_drop_with_in_flight_call_delivers_error_and_stop_waiter() {
 
 #[test]
 fn client_repeated_stop_after_completion_delivers_second_waiter_immediately() {
-    let rig = Rig::start(
-        vec![],
-        ClientConfig::default(),
-        Clock::wall(),
-    );
+    let rig = Rig::start(vec![], ClientConfig::default(), Clock::wall());
 
     let (done1, rx1) = SignalFrame::pair();
     rig.client.stop(done1);
