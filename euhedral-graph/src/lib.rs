@@ -62,7 +62,6 @@ pub mod work_pool;
 
 pub use clock::Clock;
 pub use completions::{CompletionRefused, Completions, Pending, Ready, TimerHandle};
-pub use graph_work_pool::{Stranded, StrandedHandler};
 pub use lake::{FrameLake, Lake, LakeClosed, LakeShard, UnitGuard, WorkLake, WorkShard};
 pub use lane_source::{
     Deliver, DeliveryRefused, GroupId, LaneCx, LaneGroupsError, LaneInputs, LaneIntakes,

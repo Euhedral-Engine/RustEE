@@ -40,7 +40,7 @@ unsafe impl Linked for Parked {
 }
 
 /// Where a lane's retirement callback leaves its status ([`LaneControl::notify_retired`](crate::LaneControl)), and
-/// where one frame waits for it: the callback hands that frame to its [`RetireTarget`], so nothing polls.
+/// where one frame waits for it: the callback hands that frame to its `RetireTarget`, so nothing polls.
 ///
 /// The graph arms it once at a time and parks at most one frame in it, in either order with the callback. The callback makes no driver call, takes no lock and allocates nothing. Thread
 /// safe.

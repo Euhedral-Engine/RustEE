@@ -6,6 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use euhedral_core::frames::{FrameBox, TypedFrame};
 use euhedral_core::generics::FrameSink;
+use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason};
 
 use crate::retire_slot::RetireTarget;
 use crate::sync::{AtomicUsize, Ordering};
@@ -14,22 +15,6 @@ use crate::work_pool::{Deferrable, WorkPool, WorkSource};
 /// Set in the count once the pool refuses new quanta.
 const REFUSING: usize = 1 << (usize::BITS - 1);
 
-/// A quantum's frame that a device retirement could not hand back, because the graph was completed before its callback
-/// arrived. It holds the quantum, which cannot retire while it is held. Dropping it ends the quantum as failed (`DeviceFailed` when the frame was the quantum's retirement, `Failed` for a stage's frame), which
-/// runs the stages' hooks and may arm a retirement: drop it on a thread that may do that, never on the driver's.
-pub struct Stranded {
-    _frame: FrameBox,
-}
-
-impl fmt::Debug for Stranded {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Stranded").finish_non_exhaustive()
-    }
-}
-
-/// What gets a [`Stranded`] frame. Runs on the thread the device's callback runs on.
-pub type StrandedHandler = Box<dyn Fn(Stranded) + Send + Sync>;
-
 /// The work pool of a stage graph. `complete` is forced: it refuses every offer at once and strands what is queued.
 /// `complete_gracefully` refuses new quanta only; the quanta running go on, their frames are still accepted, and the
 /// pool completes when the last of them retires.
@@ -37,8 +22,8 @@ pub(crate) struct GraphWorkPool<D, F> {
     pool: WorkPool<D, F>,
     /// The quanta started and not yet retired, with [`REFUSING`] once `complete_gracefully` was called.
     live: AtomicUsize,
-    /// What gets a frame the pool refuses when a retirement hands it back.
-    stranded: OnceLock<StrandedHandler>,
+    /// Where a frame the completed graph refuses goes, if the user set one.
+    dead_letters: OnceLock<DeadLetterHandle>,
 }
 
 impl<D: 'static, F: Deferrable> GraphWorkPool<D, F> {
@@ -46,13 +31,28 @@ impl<D: 'static, F: Deferrable> GraphWorkPool<D, F> {
         Self {
             pool,
             live: AtomicUsize::new(0),
-            stranded: OnceLock::new(),
+            dead_letters: OnceLock::new(),
         }
     }
 
-    /// Registers the handler for stranded frames, once; hands it back if one is registered already.
-    pub(crate) fn on_stranded(&self, handler: StrandedHandler) -> Result<(), StrandedHandler> {
-        self.stranded.set(handler)
+    /// Sets the dead-letter handle, once; hands it back if one is set already.
+    pub(crate) fn set_dead_letters(
+        &self,
+        handle: DeadLetterHandle,
+    ) -> Result<(), DeadLetterHandle> {
+        self.dead_letters.set(handle)
+    }
+
+    /// The one rule for a frame the completed graph refuses: a live frame goes to the dead-letter handle when one is
+    /// set. Otherwise the frame comes back, and the caller lets it go or ends it on a thread that may.
+    pub(crate) fn strand(&self, frame: FrameBox) -> Result<(), FrameBox> {
+        match self.dead_letters.get() {
+            Some(handle) if frame.is_alive() => {
+                handle.send(frame, DeadLetterReason::SourceCompleted);
+                Ok(())
+            }
+            _ => Err(frame),
+        }
     }
 
     /// Counts one more live quantum, unless the pool refuses new ones.
@@ -128,15 +128,14 @@ impl<D: 'static, F: Deferrable> FrameSink for GraphWorkPool<D, F> {
 }
 
 impl<D: 'static, F: Deferrable> RetireTarget for GraphWorkPool<D, F> {
-    /// Offers the frame back to the pool; one it refuses goes to the registered handler, or is leaked, never dropped
-    /// here.
+    /// Offers the frame back to the pool; one it refuses is stranded, never dropped here: without a dead-letter
+    /// handle it is let go.
     fn hand_back(&self, frame: FrameBox) {
         let Err(frame) = FrameSink::offer(self, frame) else {
             return;
         };
-        match self.stranded.get() {
-            Some(handler) => handler(Stranded { _frame: frame }),
-            None => mem::forget(frame),
+        if let Err(frame) = self.strand(frame) {
+            mem::forget(frame);
         }
     }
 }

@@ -14,7 +14,7 @@
   - Stages that do not continue a predecessor's lane select an allowed lane via `Placement::Random` (thread-local PRNG, zero shared atomic contention) or `Placement::Fixed(fn)` (deterministic mapping that also overrides predecessor lane continuation).
 - **`LaneControl` & `RetireSlot`:** Shared lanes used by `StageGraph` implement `LaneControl`:
   - `await_marker(marker)`: enqueues a device-side wait behind `marker` without blocking the host.
-  - `notify_retired(&Arc<RetireSlot>)`: registers a host callback storing the backend's completion status (`0` on success, non-zero error code on fault) in the `RetireSlot`, settled via `confirm_retired(status)`. A frame parked in the slot is handed back through the graph's work pool when the callback fires; a stage graph's user may register `StageGraph::on_stranded` for a frame a closed pool refuses. Because each caller supplies its own `Arc<RetireSlot>`, independent quanta sharing one lane never mix retirement statuses. `RetireSlot` is thread safe.
+  - `notify_retired(&Arc<RetireSlot>)`: registers a host callback storing the backend's completion status (`0` on success, non-zero error code on fault) in the `RetireSlot`, settled via `confirm_retired(status)`. A frame parked in the slot is handed back through the graph's work pool when the callback fires; a stage graph's user may set `StageGraph::set_dead_letters` for a frame a closed pool refuses. Because each caller supplies its own `Arc<RetireSlot>`, independent quanta sharing one lane never mix retirement statuses. `RetireSlot` is thread safe.
 
 ---
 

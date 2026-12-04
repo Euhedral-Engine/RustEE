@@ -82,11 +82,12 @@ use euhedral_core::frames::{
 };
 use euhedral_core::generics::{FrameSink, LatticeSource};
 use euhedral_core::impls::{FrameFactory, Recycler};
+use euhedral_core::ingest::DeadLetterHandle;
 use euhedral_hardware_utils::affinity;
 
 use crate::clock::Clock;
 use crate::completions::{CompletionRefused, Completions, Ready};
-use crate::graph_work_pool::{GraphWorkPool, StrandedHandler};
+use crate::graph_work_pool::GraphWorkPool;
 use crate::host_completion::HostCell;
 pub use crate::host_completion::{HostCompletion, HostFire};
 use crate::lanes::{DeviceQueue, LaneId, LanePool, Marker};
@@ -1409,17 +1410,16 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
         self.core.pool.complete_gracefully();
     }
 
-    /// Registers what gets a frame the graph refuses when a device's retirement hands it back, which happens after a
-    /// forced [`complete`](Self::complete). The handler runs on the thread the device's callback runs on (the driver's
-    /// for a CUDA lane): it must make no driver call and take no lock, only keep the [`Stranded`] value and drop it
-    /// later, on a thread that may. With no handler the frame is leaked and its quantum never retires. Once; hands the
-    /// handler back if one is registered. Thread safe.
+    /// Sets where a frame goes that the graph refuses after a forced [`complete`](Self::complete): a retirement the
+    /// device hands back late, host work that fires late, a frame that waits for a marker. The handler of `handle`
+    /// runs on a lattice worker, which may end the quantum there. Without a dead-letter handle, a frame refused after
+    /// a forced complete is let go. Once; hands the handle back if one is set. Thread safe.
     ///
     /// # Errors
     ///
-    /// The handler comes back when one was registered already.
-    pub fn on_stranded(&self, handler: StrandedHandler) -> Result<(), StrandedHandler> {
-        self.core.pool.on_stranded(handler)
+    /// The handle comes back when one was set already.
+    pub fn set_dead_letters(&self, handle: DeadLetterHandle) -> Result<(), DeadLetterHandle> {
+        self.core.pool.set_dead_letters(handle)
     }
 
     /// Kills the graph's work: no stage starts after this, every quantum still running ends
@@ -1578,6 +1578,15 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
             Wait::Host(host) => !host.done(),
             Wait::MarkerHost(marker, host) => !completions.reached(*marker) || !host.done(),
             Wait::RetiredHost(slot, host) => !slot.arrived() || !host.done(),
+        }
+    }
+
+    /// A frame the completed graph refuses: it goes to the dead-letter handle when one is set, on a lattice worker.
+    /// Otherwise it is let go, counted as leaked, and nothing runs on this thread.
+    fn strand(&self, frame: FrameBox) {
+        if let Err(frame) = self.core.pool.strand(frame) {
+            self.count_leak();
+            mem::forget(frame);
         }
     }
 
@@ -3766,9 +3775,9 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GraphStep<Q, L
     }
 
     /// Hands a frame that waits for no host work to the completions' poll or, for a marker or a time, back through the
-    /// pool's router. A frame the pool or the completions refuse is leaked while what it waits for may still be in use;
-    /// otherwise it is dropped, which ends its quantum as a failed one (`lost`) on the thread that handed it over. A
-    /// frame handed over by a fire (`fired`) is always leaked: the firing thread does nothing but the offer.
+    /// pool's router. A frame the pool or the completions refuse is stranded (`Run::strand`), whichever thread hands it
+    /// over: nothing here ends a quantum on it. `fired` marks a frame handed over by a fire, which does nothing but the
+    /// offer.
     fn route(mut frame: TypedFrame<GraphFrame<Q, L>>, fired: bool) {
         let step = frame.stepper_mut();
         let Some(run) = step.run.clone() else {
@@ -3779,32 +3788,20 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GraphStep<Q, L
             return;
         }
         let Some(wait) = step.wait.take() else {
-            // A pool that was forced complete takes no more frames: a refused frame is leaked while its marker may
-            // still be in use, else dropped.
+            // A pool that was forced complete takes no more frames: a refused frame is stranded.
             let Err(frame) = run.core.pool.offer_by_hash(frame) else {
                 return;
             };
-            if fired
-                || frame.stepper().marker.is_some_and(|marker| {
-                    !catch_unwind(AssertUnwindSafe(|| run.core.runtime.lanes.reached(marker)))
-                        .unwrap_or(false)
-                })
-            {
-                run.count_leak();
-                mem::forget(frame);
-            }
+            run.strand(frame.into_box());
             return;
         };
         let Err(frame) = run.register(&wait, frame.into_box()) else {
             return;
         };
-        if fired || run.unreached(&wait) {
-            run.count_leak();
-            mem::forget(frame);
-        } else {
+        if !fired && !run.unreached(&wait) {
             run.fail_device("the completions source no longer takes frames".into());
-            drop(frame);
         }
+        run.strand(frame);
     }
 
     /// Waits for progress on any lane, or the backstop.
@@ -4373,7 +4370,8 @@ mod tests {
     }
 
     #[test]
-    fn an_ordered_hosts_registration_after_complete_still_retires_its_quantum() {
+    fn an_ordered_hosts_registration_after_complete_is_let_go_and_holds_its_quantum_with_no_dead_letters()
+     {
         let h = Harness::new(1);
         let token = Token::default();
         token.fire();
@@ -4382,17 +4380,16 @@ mod tests {
         let _ = graph.start(1, alive(), Vec::new());
         h.pump();
         assert!(
-            matches!(h.retired(1)[..], [QuantumOutcome::DeviceFailed { .. }]),
-            "the quantum never retired: live = {}",
-            graph.live()
+            h.retired(1).is_empty(),
+            "nothing ended the quantum on the refusing thread"
         );
-        assert_eq!(graph.live(), 0);
+        assert_eq!(graph.live(), 1);
         assert_eq!(
             h.runtime
                 .completions
                 .leaked_unreached()
                 .load(Ordering::Acquire),
-            0
+            1
         );
     }
 
@@ -4534,6 +4531,11 @@ mod tests {
             for slot in slots {
                 slot.arrive(status);
             }
+        }
+
+        /// Arrives each retirement as it is armed.
+        pub(super) fn retire_at_once(&self) {
+            self.retire_at_once.store(true, Ordering::Release);
         }
 
         pub(super) fn armed(&self) -> u32 {
@@ -4686,6 +4688,8 @@ mod tests {
         HostLost,
         /// Answers `Retry` while the count is above 0 (counting down), then submits.
         Retry(Arc<AtomicU32>),
+        /// Runs the hook, then submits.
+        Hook(Arc<dyn Fn() + Send + Sync>),
     }
 
     /// What a probe does at its gate.
@@ -4731,8 +4735,11 @@ mod tests {
                 let hand = &self.hands[usize::from(lane.0)];
                 Marker::new(hand.id, lane, hand.submit())
             });
+            if let Act::Hook(hook) = &self.act {
+                hook();
+            }
             match &self.act {
-                Act::Submit | Act::Retry(_) => Ok(Submitted {
+                Act::Submit | Act::Retry(_) | Act::Hook(_) => Ok(Submitted {
                     marker,
                     completion: None,
                 }),

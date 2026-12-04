@@ -1268,7 +1268,7 @@ impl Completions {
     /// armed has ended, and `slot` holds its status. Nothing is allocated: the registration holds a clone of the `Arc`.
     /// A source dropped before the callback arrived leaks the registration, as it does for a marker not reached. Use it
     /// for a frame that must leave in order with others on the source's chain: a frame that needs no order is better
-    /// parked in the slot ([`RetireSlot::park`]), where the callback hands it on.
+    /// parked in the slot (`RetireSlot::park`), where the callback hands it on.
     ///
     /// # Errors
     ///
