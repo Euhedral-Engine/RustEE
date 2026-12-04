@@ -51,6 +51,11 @@ rust_library(
         [
             "README.md",
             "src/**",
+            "tests/unit/dns_timeouts.rs",
+            "tests/unit/server_conn.rs",
+            "tests/unit/server_listener.rs",
+            "tests/unit/station_timeouts.rs",
+            "tests/unit/timeouts.rs",
         ],
         exclude = ["src/**/*.rs"],
         allow_empty = True,
@@ -90,6 +95,11 @@ rust_library(
         [
             "README.md",
             "src/**",
+            "tests/unit/dns_timeouts.rs",
+            "tests/unit/server_conn.rs",
+            "tests/unit/server_listener.rs",
+            "tests/unit/station_timeouts.rs",
+            "tests/unit/timeouts.rs",
         ],
         exclude = ["src/**/*.rs"],
         allow_empty = True,

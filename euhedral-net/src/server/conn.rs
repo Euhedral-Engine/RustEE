@@ -14,7 +14,7 @@ use std::os::fd::AsRawFd;
 use std::os::windows::io::AsRawSocket;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::generics::{
@@ -23,7 +23,7 @@ use euhedral_core::generics::{
 use euhedral_core::impls::FrameManager;
 use euhedral_data_structures::collections::Slab;
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
-use euhedral_graph::{Completions, TimerHandle};
+use euhedral_graph::clock::Clock;
 use euhedral_hashing::hasher_api::mix_with_zero_check;
 use euhedral_io::{
     AsyncIo, Cancelled, IoBuf, IoDone, IoDoneVectored, IoFrame, LimitPassed, OpId, OpOptions,
@@ -47,6 +47,7 @@ use crate::proto::h1::{H1ParseError, H1RequestEvent, H1ServerConn, RequestBodyFr
 use crate::proto::h2::frame::{CLIENT_PREFACE, H2ErrorCode};
 #[cfg(feature = "http2")]
 use crate::proto::h2::{H2Conn, H2Event, H2Role};
+use crate::timeouts::Timeouts;
 #[cfg(feature = "tls")]
 use crate::tls::{
     AlpnProtocol, CLOSE_NOTIFY_ALERT, CutoverOutcome, KtlsRecordAction, TlsDriver, TlsPhase,
@@ -87,7 +88,6 @@ pub(crate) enum ShardControl {
     ReloadTls(Arc<TlsServerConfig>),
     DrainOrStop(StopPolicy),
     EscalateNow,
-    GoAwayGraceExpired,
     RecvDone {
         conn_slot: usize,
         conn_gen: u32,
@@ -396,43 +396,11 @@ impl<H: HttpService> Drop for ConnSendControlIoFrame<H> {
     }
 }
 
-/// Timer frame for `Completions::at`: dropping on `TimerHandle::cancel()` does NOT post.
-struct ShardTimerFrame<H: HttpService> {
-    owner: Weak<ConnGroupSource<H>>,
-    event: Option<ShardTimerKind>,
-}
-
+/// A timeout of the shard; the number is the generation the shard armed it with.
 #[derive(Clone, Copy)]
-enum ShardTimerKind {
-    GoAwayGrace,
-    DrainLimit,
-}
-
-impl<H: HttpService> ShardTimerFrame<H> {
-    fn into_box(owner: &Arc<ConnGroupSource<H>>, kind: ShardTimerKind) -> FrameBox {
-        let mut header = FrameHeader::new(0x4854_5450_5449_4D52);
-        let seed = owner.frame_seed.fetch_add(1, Ordering::Relaxed);
-        header.randomize_hash(seed.wrapping_add(1));
-        FrameBox::new(
-            header,
-            Self {
-                owner: Arc::downgrade(owner),
-                event: Some(kind),
-            },
-        )
-    }
-}
-
-impl<H: HttpService> Frame for ShardTimerFrame<H> {
-    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
-        if let (Some(owner), Some(kind)) = (self.owner.upgrade(), self.event.take()) {
-            match kind {
-                ShardTimerKind::GoAwayGrace => owner.post_control(ShardControl::GoAwayGraceExpired),
-                ShardTimerKind::DrainLimit => owner.post_control(ShardControl::EscalateNow),
-            }
-        }
-        Ok(())
-    }
+enum ShardTimer {
+    GoAwayGrace(u64),
+    DrainLimit(u64),
 }
 
 // ============================================================================
@@ -620,7 +588,8 @@ struct ShardState<H: HttpService> {
     current_tls: Option<Arc<TlsServerConfig>>,
     service: Option<H>,
     io: Weak<AsyncIo>,
-    timers: Option<Arc<Completions>>,
+    clock: Clock,
+    timeouts: Timeouts<ShardTimer>,
     notify_sink: Arc<dyn FrameSink>,
     counters: Arc<HttpServerCounters>,
     barrier: Arc<StopBarrier>,
@@ -635,8 +604,8 @@ struct ShardState<H: HttpService> {
     in_flight_ops: usize,
     ever_accepted: bool,
     stop_policy: Option<StopPolicy>,
-    goaway_grace_timer: Option<TimerHandle>,
-    drain_limit_timer: Option<TimerHandle>,
+    goaway_grace: Option<u64>,
+    drain_limit: Option<u64>,
     escalated: bool,
     completed: bool,
 }
@@ -701,6 +670,8 @@ pub(crate) struct ConnGroupSource<H: HttpService> {
     frame_control_tx: Producer<ControlEvent, Multi>,
     outbound_tx: Producer<OutboundCmd, Multi>,
     wake: Arc<dyn ShardWake>,
+    /// Timeouts are armed only once a stop has started, so before it a visit to an idle shard reads only.
+    stop: Arc<StopBarrier>,
     state: SourceCell<ShardState<H>>,
 }
 
@@ -712,7 +683,7 @@ impl<H: HttpService> ConnGroupSource<H> {
         config: Arc<HttpServerConfig>,
         service: H,
         io: Weak<AsyncIo>,
-        timers: Arc<Completions>,
+        clock: Clock,
         notify_sink: Arc<dyn FrameSink>,
         counters: Arc<HttpServerCounters>,
         barrier: Arc<StopBarrier>,
@@ -744,13 +715,15 @@ impl<H: HttpService> ConnGroupSource<H> {
                 frame_control_tx: frame_control_q.producer(),
                 outbound_tx: outbound_q.producer(),
                 wake,
+                stop: Arc::clone(&barrier),
                 state: SourceCell::new(ShardState {
                     config,
                     #[cfg(feature = "tls")]
                     current_tls,
                     service: Some(service),
                     io,
-                    timers: Some(timers),
+                    clock,
+                    timeouts: Timeouts::new(),
                     notify_sink,
                     counters,
                     barrier,
@@ -770,8 +743,8 @@ impl<H: HttpService> ConnGroupSource<H> {
                     in_flight_ops: 0,
                     ever_accepted: false,
                     stop_policy: None,
-                    goaway_grace_timer: None,
-                    drain_limit_timer: None,
+                    goaway_grace: None,
+                    drain_limit: None,
                     escalated: false,
                     completed: false,
                 }),
@@ -791,9 +764,18 @@ impl<H: HttpService> ConnGroupSource<H> {
         }
         self.events_pending.swap(0, Ordering::AcqRel);
 
-        // 1. Drain non-refusable ControlInbox events first.
+        // A visit takes the events queued when it starts and the timeouts due by then, so a stream of posts
+        // cannot hold a timeout back. What is left waits for the next visit.
+        let started = state.clock.now();
+        let queued_control = state.control_rx.size_long();
+        let queued_frame = state.frame_control_rx.size_long();
+
         let mut touched: Vec<usize> = Vec::new();
-        while let Some(ev) = state.control_rx.poll() {
+        // 1. Drain non-refusable ControlInbox events first.
+        for _ in 0..queued_control {
+            let Some(ev) = state.control_rx.poll() else {
+                break;
+            };
             match ev {
                 ShardControl::AcceptSocket(sock) => {
                     if let Some(slot) = self.on_accept_socket(&mut state, sock) {
@@ -809,10 +791,6 @@ impl<H: HttpService> ConnGroupSource<H> {
                 }
                 ShardControl::EscalateNow => {
                     self.on_escalate_now(&mut state, &mut touched);
-                }
-                ShardControl::GoAwayGraceExpired => {
-                    state.goaway_grace_timer = None;
-                    self.on_goaway_grace_expired(&mut state, &mut touched);
                 }
                 ShardControl::RecvDone {
                     conn_slot,
@@ -856,7 +834,10 @@ impl<H: HttpService> ConnGroupSource<H> {
         }
 
         // 2. Drain non-refusable frame ControlEvents (credits, failures, cancellations).
-        while let Some(ev) = state.frame_control_rx.poll() {
+        for _ in 0..queued_frame {
+            let Some(ev) = state.frame_control_rx.poll() else {
+                break;
+            };
             match ev {
                 ControlEvent::StreamCreditReplenished { token } => {
                     let slot = token.conn_slot() as usize;
@@ -873,16 +854,11 @@ impl<H: HttpService> ConnGroupSource<H> {
                     self.on_stream_state_changed(&mut state, token);
                     touched.push(slot);
                 }
-                ControlEvent::DrainOrStop { immediate } => {
-                    let policy = if immediate {
-                        StopPolicy::immediate()
-                    } else {
-                        state.config.stop_policy
-                    };
-                    self.on_drain_or_stop(&mut state, policy, &mut touched);
-                }
             }
         }
+
+        // Timeouts run after the events queued before their deadline.
+        self.fire_timeouts(&mut state, started, &mut touched);
 
         // 3. Drain bounded batch of OutboundCmd items.
         let batch_limit = state
@@ -1035,6 +1011,7 @@ impl<H: HttpService> ConnGroupSource<H> {
             return;
         }
         state.stop_policy = Some(policy);
+        let now = state.clock.now();
 
         let conn_slots: Vec<usize> = state.conns.iter().map(|(k, _)| k).collect();
         #[cfg_attr(not(feature = "http2"), allow(unused_mut))]
@@ -1055,7 +1032,9 @@ impl<H: HttpService> ConnGroupSource<H> {
             match &mut conn.proto {
                 ConnProto::Http1(h1) => {
                     h1.mark_closing();
-                    if conn.is_h1_idle() {
+                    // A connection with no request in flight closes once its bytes are sent; a
+                    // response still flushing is not a reason to keep it open afterwards.
+                    if h1.is_idle() && conn.streams.is_empty() {
                         conn.closing_after_tx = true;
                         cancel_rx_op(conn, io.as_deref());
                     }
@@ -1082,29 +1061,42 @@ impl<H: HttpService> ConnGroupSource<H> {
             }
         }
 
-        if any_h2_phase1 && let Some(timers) = state.timers.as_ref() {
-            let deadline = timers.now() + policy.goaway_rtt_grace;
-            state.goaway_grace_timer = timers
-                .at(
-                    deadline,
-                    ShardTimerFrame::into_box(self, ShardTimerKind::GoAwayGrace),
-                )
-                .ok();
+        if any_h2_phase1 {
+            let at = now + policy.goaway_rtt_grace;
+            debug_assert!(
+                self.stop.stop_started(),
+                "a timeout was armed before a stop began"
+            );
+            state.goaway_grace = Some(state.timeouts.arm(at, ShardTimer::GoAwayGrace));
         }
 
         if let Some(limit) = policy.drain_limit {
             if limit.is_zero() {
                 self.on_escalate_now(state, touched);
-            } else if !state.conns.is_empty()
-                && let Some(timers) = state.timers.as_ref()
-            {
-                let deadline = timers.now() + limit;
-                state.drain_limit_timer = timers
-                    .at(
-                        deadline,
-                        ShardTimerFrame::into_box(self, ShardTimerKind::DrainLimit),
-                    )
-                    .ok();
+            } else if !state.conns.is_empty() {
+                let at = now + limit;
+                debug_assert!(
+                    self.stop.stop_started(),
+                    "a timeout was armed before a stop began"
+                );
+                state.drain_limit = Some(state.timeouts.arm(at, ShardTimer::DrainLimit));
+            }
+        }
+    }
+
+    /// Runs the timeouts whose deadline has passed and whose generation the shard still holds.
+    fn fire_timeouts(&self, state: &mut ShardState<H>, now: Instant, touched: &mut Vec<usize>) {
+        while let Some(timer) = state.timeouts.pop_due(now) {
+            match timer {
+                ShardTimer::GoAwayGrace(generation) if state.goaway_grace == Some(generation) => {
+                    state.goaway_grace = None;
+                    self.on_goaway_grace_expired(state, touched);
+                }
+                ShardTimer::DrainLimit(generation) if state.drain_limit == Some(generation) => {
+                    state.drain_limit = None;
+                    self.on_escalate_now(state, touched);
+                }
+                ShardTimer::GoAwayGrace(_) | ShardTimer::DrainLimit(_) => {}
             }
         }
     }
@@ -1133,12 +1125,8 @@ impl<H: HttpService> ConnGroupSource<H> {
             return;
         }
         state.escalated = true;
-        if let Some(t) = state.drain_limit_timer.take() {
-            t.cancel();
-        }
-        if let Some(t) = state.goaway_grace_timer.take() {
-            t.cancel();
-        }
+        state.drain_limit = None;
+        state.goaway_grace = None;
         let io = state.io.upgrade();
         let slots: Vec<usize> = state.conns.iter().map(|(k, _)| k).collect();
         for slot in slots {
@@ -3556,18 +3544,31 @@ impl<H: HttpService> ConnGroupSource<H> {
             }
         }
         drop(io_ref);
-        if let Some(t) = state.goaway_grace_timer.take() {
-            t.cancel();
-        }
-        if let Some(t) = state.drain_limit_timer.take() {
-            t.cancel();
-        }
         state.service = None;
-        state.timers = None;
         state.io = Weak::new();
         self.has_ready_frames.store(false, Ordering::Release);
         self.downstream.complete();
         state.barrier.component_done();
+    }
+}
+
+impl<H: HttpService> ConnGroupSource<H> {
+    /// Whether no event, command or ready frame is waiting for a pump.
+    fn idle(&self) -> bool {
+        self.events_pending.load(Ordering::Acquire) == 0
+            && self.control_tx.is_empty()
+            && self.frame_control_tx.is_empty()
+            && self.outbound_tx.is_empty()
+            && !self.has_ready_frames.load(Ordering::Acquire)
+    }
+
+    /// Whether a timeout is due. The caller holds the key, so no `pump` is inside the state.
+    fn deadline_passed(&self) -> bool {
+        let state = self.state.enter();
+        state
+            .timeouts
+            .next_deadline()
+            .is_some_and(|at| at <= state.clock.now())
     }
 }
 
@@ -3595,12 +3596,7 @@ impl<H: HttpService> LatticeSource for ConnGroupSource<H> {
                 Some(cur.saturating_add(demand))
             });
 
-        if self.events_pending.load(Ordering::Acquire) == 0
-            && self.control_tx.is_empty()
-            && self.frame_control_tx.is_empty()
-            && self.outbound_tx.is_empty()
-            && !self.has_ready_frames.load(Ordering::Acquire)
-        {
+        if self.idle() && !self.stop.stop_started() {
             return;
         }
         let Some(downstream) = self.downstream.receiver() else {
@@ -3609,6 +3605,10 @@ impl<H: HttpService> LatticeSource for ConnGroupSource<H> {
         let Some(mut key) = self.key.take() else {
             return;
         };
+        if self.idle() && !self.deadline_passed() {
+            self.key.home(key);
+            return;
+        }
         let seed = self.frame_seed.fetch_add(1, Ordering::Relaxed);
         key.header_mut().randomize_hash(seed.wrapping_add(1));
         downstream.push(key.into_box());
@@ -3782,3 +3782,7 @@ fn h1_parse_to_legacy(err: &H1ParseError) -> crate::message::ParseError {
         _ => ParseError::BadRequestLine,
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/server_conn.rs"]
+mod tests;

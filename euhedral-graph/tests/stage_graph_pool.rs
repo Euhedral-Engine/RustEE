@@ -9,7 +9,6 @@
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -111,7 +110,7 @@ fn a_graph_attaches_its_partitions_at_build_and_keeps_them_while_idle() {
         "one source per partition attached at build"
     );
     for quantum in 0..2 {
-        let _ = graph.start(quantum, Arc::new(AtomicBool::new(false)), Vec::new());
+        let _ = graph.start(quantum, Vec::new());
         let (done, outcome) = retirements
             .recv_timeout(DEADLINE)
             .expect("a worker ran the quantum");
@@ -123,9 +122,7 @@ fn a_graph_attaches_its_partitions_at_build_and_keeps_them_while_idle() {
         );
     }
     graph.complete();
-    let refused = graph
-        .start(9, Arc::new(AtomicBool::new(false)), Vec::new())
-        .unwrap_err();
+    let refused = graph.start(9, Vec::new()).unwrap_err();
     assert_eq!((refused.quantum, refused.error), (9, GraphError::Closed));
     lattice.close();
 }

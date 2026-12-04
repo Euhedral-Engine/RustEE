@@ -7,7 +7,7 @@ use euhedral_core::impls::DefaultExecutor;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use euhedral_core::frames::{Failure, FrameBox};
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
@@ -277,7 +277,6 @@ fn a_quantum_allocates_nothing_after_warm_up() {
     );
 
     let mut world = World::new();
-    let kill = Arc::new(AtomicBool::new(false));
     // Each quantum names the stage 3 of the one before it: a submission edge into its root on even rounds, a
     // completion edge on odd ones. The work is settled after every second quantum, so that an edge is satisfied
     // either at once (the stage has submitted) or later (the edge waits on the stage's stack).
@@ -293,7 +292,7 @@ fn a_quantum_allocates_nothing_after_warm_up() {
                 EdgeKind::Completion
             },
         });
-        previous = Some(world.graph.start(q, kill.clone(), edge).unwrap());
+        previous = Some(world.graph.start(q, edge).unwrap());
         if !q.is_multiple_of(2) {
             world.settle();
         }

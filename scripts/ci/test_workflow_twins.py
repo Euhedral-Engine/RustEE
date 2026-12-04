@@ -697,7 +697,8 @@ class Gitea(unittest.TestCase):
                 continue
             last = body["steps"][-1]
             self.assertEqual(last["name"], CANCEL_STEP[0], job)
-            self.assertEqual(last["if"], "failure()", job)
+            # abort-bazel's only step has no `if`: no step before it can fail, so `failure()` there would skip it.
+            self.assertEqual(last.get("if"), None if job == "abort-bazel" else "failure()", job)
             self.assertEqual(last["env"]["GITEA_TOKEN"], "${{ github.token }}", job)
             self.assertEqual(last["env"]["RUN_URL"], url, job)
             self.assertRegex(last["run"], r'curl -fsS --max-time 30 -X POST -H "Authorization: token \$GITEA_TOKEN" "\$RUN_URL/cancel"\s*$', job)
@@ -744,7 +745,7 @@ class Gitea(unittest.TestCase):
             "miri": "needs.changes.outputs.miri == 'true'",
             "windows-workspace": "needs.changes.outputs.any == 'true'",
             "windows-bazel": "needs.changes.outputs.any == 'true'",
-            "abort-bazel": "needs.bazel.result == 'failure'",
+            "abort-bazel": "failure() && needs.bazel.result == 'failure'",
             "ci-ok": "always()",
         }
         self.assertEqual({j: b["if"] for j, b in GITEA["jobs"].items() if "if" in b}, conditions)
