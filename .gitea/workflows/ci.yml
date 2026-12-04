@@ -404,7 +404,7 @@ jobs:
     runs-on: arbiter-docker-unconfined
     env:
       ARBITER_ARGS: "--threads 2 --mem 2G"
-      ARBITER_EST: "60"
+      ARBITER_EST: "300"
       MATRIX: ${{ needs.changes.outputs.miri_matrix }}
     steps:
       - uses: actions/checkout@v4
