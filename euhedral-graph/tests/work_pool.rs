@@ -574,11 +574,20 @@ fn a_pool_with_no_partitions_or_too_much_frame_capacity_is_refused_at_constructi
 fn a_pool_with_frame_capacity_zero_takes_frames_and_yields_them_in_offer_order() {
     let kit = Kit::new();
     let pool = WorkPool::unattached(kit.spec(1, 0, Clock::wall()).with_frame_capacity(0)).unwrap();
-    for id in 1..=3 {
+    let finished = pool.take_frame(1);
+    let serial = finished.serial;
+    Job::do_finally(finished);
+    let next = pool.take_frame(2);
+    assert_ne!(
+        next.serial, serial,
+        "reuse is off: a finished frame is not taken again"
+    );
+    pool.offer(0, next).unwrap();
+    for id in 3..=4 {
         let frame = pool.take_frame(id);
         pool.offer(0, frame).unwrap();
     }
-    assert_eq!(pulled(&pool), vec![vec![1, 2, 3]]);
+    assert_eq!(pulled(&pool), vec![vec![2, 3, 4]]);
 }
 
 #[test]

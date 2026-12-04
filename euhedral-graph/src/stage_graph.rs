@@ -2,8 +2,8 @@
 //! (the upstream Java `StageGraph`).
 //!
 //! A started quantum is a pooled `Run`: the state of one quantum, recycled when the quantum retires, as the graph's
-//! frames are recycled through their pool. After warm-up a quantum allocates nothing and takes no lock of its own, except that a start
-//! whose pool take meets a concurrent take or return allocates a run instead (the pools are queues whose consumer claim is
+//! frames are recycled through their pool. With reuse on, after warm-up a quantum allocates nothing and takes no lock of
+//! its own, except that a start whose pool take meets a concurrent take or return allocates a run instead (the pools are queues whose consumer claim is
 //! a single try-claim, never retried or waited on):
 //!
 //! - **The quantum, the cause, the markers** are plain fields of the run, handed from one stage to the next by the
@@ -926,7 +926,7 @@ impl<Q> std::error::Error for StartError<Q> {
 ///   the quantum quiesces).
 /// - **A quantum is pooled.** `start` takes a retired quantum's state from the graph's pool (a
 ///   bounded queue) and `retire` gives it back, as frames go back to theirs; the stage, arrival,
-///   boundary and retirement frames are pooled the same way. After warm-up, a quantum allocates
+///   boundary and retirement frames are pooled the same way. With reuse on, after warm-up, a quantum allocates
 ///   nothing and takes no lock of its own on its way (a take from a pool retries the queue's try-claim; it
 ///   never waits). A stage that returns a host completion allocates it. A retried stage's
 ///   wake-up is pooled with its run: a retry allocates nothing. A kill allocates the `Vec` of the markers its quantum
@@ -977,8 +977,6 @@ pub struct StageGraph<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'stati
     core: Arc<Core<Q, L>>,
     /// Retired runs, for the next quanta. `None` when run reuse is off.
     runs: Option<SharedPool<Arc<Run<Q, L>>>>,
-    /// Where a run returns when it retires: the pool's recycler, or a recycler whose pool is already gone when reuse is off.
-    run_home: PoolRecycler<Arc<Run<Q, L>>>,
     /// The one source of an unattached graph.
     source: Option<Arc<dyn LatticeSource>>,
 }
@@ -1273,17 +1271,10 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
                 given: stages.len(),
             });
         }
-        let (runs, run_home) = if spec.pooled_runs == 0 {
-            // Reuse is off: the pool is dropped here, so a retired run finds no pool and is dropped.
-            let home = SharedPool::with_capacity(1)
-                .map_err(GraphError::RunCapacity)?
-                .recycler();
-            (None, home)
-        } else {
-            let pool =
-                SharedPool::with_capacity(spec.pooled_runs).map_err(GraphError::RunCapacity)?;
-            let home = pool.recycler();
-            (Some(pool), home)
+        // A count of 0 turns run reuse off: no pool, and each run drops with its last reference.
+        let runs = match spec.pooled_runs {
+            0 => None,
+            pooled => Some(SharedPool::with_capacity(pooled).map_err(GraphError::RunCapacity)?),
         };
         let topology = Topology::of(&spec)?;
         for stage in &spec.stages {
@@ -1337,7 +1328,6 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
                 ext_visits: AtomicUsize::new(0),
             }),
             runs,
-            run_home,
             source,
         }))
     }
@@ -1348,7 +1338,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
     /// names a stage that does not exist in this graph (`to_stage`) or in its upstream quantum
     /// (`from_stage`), or [`GraphError::Closed`] if the graph takes no new quantum.
     ///
-    /// The quantum is a pooled run: after warm-up, a start allocates nothing unless its pool take meets a concurrent take or return, which
+    /// The quantum is a pooled run: with reuse on, after warm-up, a start allocates nothing unless its pool take meets a concurrent take or return, which
     /// allocates one run (the external edges are taken from
     /// `external` one by one, and their records are pooled too).
     pub fn start(
@@ -1367,7 +1357,9 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
             .runs
             .as_ref()
             .and_then(|runs| runs.take())
-            .unwrap_or_else(|| Run::new(core.clone(), self.run_home.clone()));
+            .unwrap_or_else(|| {
+                Run::new(core.clone(), self.runs.as_ref().map(SharedPool::recycler))
+            });
         let edges = match run.stage_externals(external) {
             Ok(edges) => edges,
             Err(error) => {
@@ -1899,7 +1891,7 @@ struct Run<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
     me: Weak<Self>,
     core: Arc<Core<Q, L>>,
     /// Where the run goes when its quantum retires.
-    home: PoolRecycler<Arc<Run<Q, L>>>,
+    home: Option<PoolRecycler<Arc<Run<Q, L>>>>,
     /// The lane its roots continue in every quantum (Java `StageGraph.home`).
     home_lane: LaneId,
     /// Read while stages run (concurrently); taken by the retirement, after every stage is done.
@@ -1934,7 +1926,7 @@ struct Run<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
 }
 
 impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
-    fn new(core: Arc<Core<Q, L>>, home: PoolRecycler<Arc<Run<Q, L>>>) -> Arc<Self> {
+    fn new(core: Arc<Core<Q, L>>, home: Option<PoolRecycler<Arc<Run<Q, L>>>>) -> Arc<Self> {
         let home_lane = core.runtime.lanes.next_home();
         let stage_count = core.spec.stages.len();
         let stages = (0..stage_count).map(|_| StageRun::new()).collect();
@@ -2013,7 +2005,9 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
             });
         }
         self.lanes.clear();
-        let _ = PoolRecycler::recycle(&self.home, self.clone());
+        if let Some(home) = &self.home {
+            let _ = PoolRecycler::recycle(home, self.clone());
+        }
     }
 
     /// Validates and stages `external` into this run's pooled slots before any frame or reference is published.
