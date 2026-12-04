@@ -38,7 +38,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use euhedral_graph::{DeviceQueue, LaneControl, LaneId, LanePool, Marker, QueueId};
+use euhedral_graph::{DeviceQueue, LaneControl, LaneId, LanePool, Marker, QueueId, RetireSlot};
 
 use crate::{Args, Fingerprint, GpuError, GraphHold, Launch, Span};
 
@@ -234,8 +234,14 @@ pub trait Stream: Send + Sized + 'static {
     /// Arms a retirement after the work submitted so far, without a listener: its ticket comes back **exactly once**
     /// from [`poll_retired`](Self::poll_retired), carrying `0` on success, the non-zero device error status on a
     /// stream or context fault, or [`POISONED_STATUS`] once the device is observed poisoned, rather than hanging
-    /// unanswered. This is what [`retire_into`](crate::retire_into) uses.
+    /// unanswered.
     fn arm_retirement(&mut self) -> Result<(), GpuError>;
+
+    /// Arms a retirement after the work submitted so far whose callback fills `slot` instead of this stream's
+    /// retirement queue, and returns its number on this stream (a ticket's [`seq`](RetireTicket::seq)). A device
+    /// already observed poisoned fills the slot at once with [`POISONED_STATUS`]. If arming fails, nothing is armed.
+    /// This is what [`retire_into`](crate::retire_into) uses.
+    fn arm_retirement_into(&mut self, slot: &Arc<RetireSlot>) -> Result<u64, GpuError>;
 
     /// Drains the stream's retirement queue, which the backend's callbacks fill. Each listener of an arrived
     /// retirement is told here, once, in order; the first retirement armed with [`arm_retirement`](Self::arm_retirement)
@@ -247,7 +253,7 @@ pub trait Stream: Send + Sized + 'static {
 
     /// How many retirements armed with [`arm_retirement`](Self::arm_retirement) have not returned their ticket from
     /// [`poll_retired`](Self::poll_retired) yet. [`retire_into`](crate::retire_into) refuses a stream with any
-    /// outstanding: their tickets would reach its continuation in place of its own.
+    /// outstanding.
     fn outstanding_tickets(&self) -> usize;
 
     /// Opens a timed span: the device time of the work submitted from here to the matching [`span_end`](Self::span_end).

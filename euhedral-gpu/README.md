@@ -25,7 +25,7 @@ It builds on [`euhedral-core`](../euhedral-core) (frames), [`euhedral-graph`](..
 | [`error`](src/error.rs) | `GpuError`, the one error type. |
 | [`poison`](src/poison.rs) | `Poison`: a device's first fault, set once. |
 | [`shape`](src/shape.rs) | `Fingerprint`, `ShapeHasher`, `CopyKind`. |
-| [`retire`](src/retire.rs) | `retire_into`: a retirement that continues as a frame of a `Completions`. |
+| [`retire`](src/retire.rs) | `retire_into`: a retirement that continues as a frame offered to the caller's `QueueIngestSink`. |
 | [`module_cache`](src/module_cache.rs) | `ModuleCache`, `CacheKey`, `cache_key`: compiled modules keyed by a content hash. |
 | [`fake`](src/fake/mod.rs) (feature `fake`) | `FakeGpu`, a stepped device with no wall clock, and its streams, modules and graphs. |
 | [`cuda`](src/cuda/mod.rs) (feature `cuda`) | `CudaGpu`, `CudaStream`, `CudaModule`, `CudaKernel`, `CudaGraph`, `Nvrtc`. |
@@ -86,11 +86,16 @@ It builds on [`euhedral-core`](../euhedral-core) (frames), [`euhedral-graph`](..
     owning source's lifecycle stop path, and let a continuation hand the stream back to that source instead of dropping it.
   - `confirm_retired(ticket)` returns the device failure behind the ticket, or `None`. It releases the values kept with `Enqueue::keep`, so the host buffers a copy reads live until the retirement is
     confirmed. Settling a ticket on another stream than the one that armed it is `Some(Invalid)` and releases nothing.
-  - `retire_into(stream, &completions, |stream, ticket| frame)` arms a retirement whose continuation is a frame
-    emitted by the lattice. The submitter **travels with its continuation**: it is taken by value and
+  - `retire_into(stream, &sink, dead_letters, |stream, ticket| frame)` arms a retirement whose continuation is a
+    frame offered to `sink`, a `QueueIngestSink` the caller's graph pulls from. `dead_letters` is an optional
+    `DeadLetterHandle`. The submitter **travels with its continuation**: it is taken by value and
     handed back to the closure with the ticket, so the frame that continues the work owns the stream and its kept
-    values. A submission finishing never counts as completion. If the device is poisoned before the
-    callback runs, the continuation is emitted at once with `POISONED_STATUS`.
+    values. A submission finishing never counts as completion. A device already poisoned when `retire_into` is
+    called offers the continuation at once with `POISONED_STATUS`. A sink that has completed refuses the call and the
+    stream and state come back in the error; if it completes later, the continuation goes to the dead-letter handle,
+    whose handler runs on a worker, or, with no handle, is leaked with its stream (never dropped, as dropping a
+    stream waits for the device). The call is thread safe; the continuation runs on a worker, never on the driver's
+    thread.
 - **Kernels from outside.** A `Module` loads from `from_source` or from `from_image`; the crate enumerates no kernels.
   - `from_source` compiles CUDA C with NVRTC for the device's exact architecture (or PTX for the newest architecture
     NVRTC knows; `CompileOptions::arch_specific` asks for the architecture-specific
@@ -144,13 +149,28 @@ It builds on [`euhedral-core`](../euhedral-core) (frames), [`euhedral-graph`](..
 ```rust
 use std::sync::{Arc, Mutex};
 
-use euhedral_core::generics::{AbstractExecutor, LatticeSource};
+use euhedral_core::frames::{Failure, FrameBox};
+use euhedral_core::generics::{AbstractExecutor, LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_core::impls::DefaultExecutor;
+use euhedral_core::ingest::{IngestSink, QueueIngestSink};
 use euhedral_gpu::fake::{FakeGpu, FakeModule};
 use euhedral_gpu::{
     Args, CompileOptions, Enqueue, LaneEnqueue, Gpu, Launch, Module, OnceFrame, Stream, StreamOptions, retire_into,
 };
-use euhedral_graph::Completions;
+
+// The worker's end of the sink: the frames a request delivers wait here.
+#[derive(Default)]
+struct Inbox(Mutex<Vec<FrameBox>>);
+impl LatticeTerminal for Inbox {
+    fn add_upstream(&self, _: Arc<dyn LatticeSource>) {}
+}
+impl LatticeReceiver for Inbox {
+    fn push(&self, frame: FrameBox) {
+        self.0.lock().unwrap().push(frame);
+    }
+    fn on_complete(&self) {}
+    fn on_error(&self, _: Failure) {}
+}
 
 // The fake device stands in for a real one; a kernel is a host closure registered by name.
 let gpu = FakeGpu::new();
@@ -182,12 +202,14 @@ streams[1]
     })
     .unwrap();
 
-// The copy's retirement continues as a frame, emitted by the lattice's own poll. The submitter travels with it,
+// The copy's retirement continues as a frame offered to the sink. The submitter travels with it,
 // and the frame hands it back to its source: dropping a submitter waits for the device, so a frame never drops one.
-let completions = Completions::new(&lanes);
+let sink = Arc::new(QueueIngestSink::new());
+let inbox = Arc::new(Inbox::default());
+sink.delegate().add_downstream(inbox.clone());
 let returned = Arc::new(Mutex::new(None));
 let copy_lane = streams.remove(1);
-retire_into(copy_lane, &completions, {
+retire_into(copy_lane, &sink, None, {
     let returned = returned.clone();
     move |mut stream, ticket| {
         let failure = stream.confirm_retired(ticket);
@@ -199,16 +221,14 @@ retire_into(copy_lane, &completions, {
 })
 .unwrap_or_else(|e| panic!("{}", e.error));
 
-// A fake device runs when it is stepped; a real one runs by itself. Here the loop is the worker (`reap` is what the
-// source's poll frame does).
+// A fake device runs when it is stepped; a real one runs by itself. Here the loop is the worker.
 gpu.run_until_idle();
-while completions.pending() > 0 {
-    completions.reap();
-    completions.pull(
-        &mut |frame| DefaultExecutor::new().run(frame),
-        &mut |_| false,
-        u64::MAX,
-    );
+// The first frame runs the continuation, which offers the frame it made to the same sink: two rounds.
+for _ in 0..2 {
+    sink.delegate().request(u64::MAX);
+    for frame in std::mem::take(&mut *inbox.0.lock().unwrap()) {
+        DefaultExecutor::new().run(frame);
+    }
 }
 let (failure, copy_lane) = returned.lock().unwrap().take().expect("the continuation ran");
 assert_eq!(failure, None); // retired, no failure
@@ -347,7 +367,7 @@ reports `true` and a re-open gets the same context.
 - A stream dropped after a sticky fault or a lost context, while retirements it armed are outstanding. The fault is sticky for the context, so
   the re-open meets the same fault; a program cannot recover in-process.
 - A `Completions` marker registration left when its pool went is leaked. If its frame
-  owns a holder of the device (a stream through `retire_into`, the typed pool of a `SharedLanes` whose `queues` view went,
+  owns a holder of the device (a stream inside a continuation, the typed pool of a `SharedLanes` whose `queues` view went,
   a module, a backend), that holder is never dropped and keeps the context for ever. The order above avoids it: emit before dropping the pool.
 
 **What the fake shows and does not.** `FakeContext` counts retains and releases across opens. The fake has no "gpu dropped, pinned

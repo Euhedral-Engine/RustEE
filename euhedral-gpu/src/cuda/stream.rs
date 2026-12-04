@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use euhedral_graph::{DeviceQueue, LaneControl, LaneId, Marker, QueueId};
+use euhedral_graph::{DeviceQueue, LaneControl, LaneId, Marker, QueueId, RetireSlot};
 use euhedral_memory::cuda::{CuEvent, CuStream, Device, STREAM_NON_BLOCKING};
 
 use crate::handles::HandlePool;
@@ -973,6 +973,17 @@ impl Stream for CudaStream {
 
     fn arm_retirement(&mut self) -> Result<(), GpuError> {
         self.arm(None)
+    }
+
+    fn arm_retirement_into(&mut self, slot: &Arc<RetireSlot>) -> Result<u64, GpuError> {
+        if self.gpu.poison.get().is_some() {
+            slot.arrive(POISONED_STATUS);
+        } else {
+            let gpu = self.gpu.clone();
+            let _c = gpu.device().enter().map_err(from_cuda)?;
+            self.queue.arm_slot(slot)?;
+        }
+        Ok(self.retire.handoff())
     }
 
     fn poll_retired(&mut self) -> Option<RetireTicket> {

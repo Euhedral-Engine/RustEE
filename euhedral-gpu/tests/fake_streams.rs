@@ -9,8 +9,6 @@
     reason = "peer threads stand in for the lattice's workers, each owning a stream"
 )]
 
-use euhedral_core::generics::AbstractExecutor;
-use euhedral_core::impls::DefaultExecutor;
 use std::sync::{Arc, Mutex};
 
 use euhedral_gpu::fake::{FakeFault, FakeGpu, FakeOp, FakeStream};
@@ -315,67 +313,6 @@ fn work_queued_behind_a_fault_never_runs_but_its_markers_are_reached() {
 }
 
 #[test]
-fn a_poisoned_device_still_emits_retire_into_continuations() {
-    use euhedral_core::frames::RunnableFrame;
-    use euhedral_core::generics::LatticeSource;
-    let gpu = gpu_with_kernels();
-    let (pool, mut s) = lanes(&gpu, &["a", "b"]);
-    let bad = faulting_kernel(&gpu);
-    s[0].submit(|q| {
-        // SAFETY: the fake kernel touches no memory.
-        unsafe { q.launch(&bad, Launch::linear(1, 1), &Args::new()) }
-    })
-    .unwrap();
-    let after_fault = s[0].mark().unwrap();
-    // Lane b waits for lane a's marker, so its listener cannot run before the fault is the only thing that happens.
-    s[1].await_marker(after_fault).unwrap();
-    let completions = euhedral_graph::Completions::new(&pool);
-    let confirmed = Arc::new(Mutex::new(None));
-    // Lane b's submitter travels with its continuation.
-    let b = s.remove(1);
-    assert!(
-        euhedral_gpu::retire_into(b, &completions, {
-            let confirmed = confirmed.clone();
-            move |mut stream, ticket| {
-                RunnableFrame::new(
-                    1,
-                    Arc::new({
-                        let confirmed = confirmed.clone();
-                        let outcome = stream.confirm_retired(ticket);
-                        move || *confirmed.lock().unwrap() = Some(outcome.clone())
-                    }),
-                )
-                .into_box()
-            }
-        })
-        .is_ok()
-    );
-    assert!(gpu.step(), "only the faulting launch runs");
-    // The host learns of the fault from a call that reaches the device.
-    gpu.observe_fault();
-    assert!(gpu.poisoned().is_some());
-    let mut emitted = 0;
-    for _ in 0..1000 {
-        if completions.pending() == 0 {
-            break;
-        }
-        completions.reap();
-        emitted += completions.pull(
-            &mut |frame| {
-                DefaultExecutor::new().run(frame);
-            },
-            &mut |_| false,
-            u64::MAX,
-        );
-    }
-    assert_eq!(emitted, 1);
-    assert!(matches!(
-        confirmed.lock().unwrap().take(),
-        Some(Some(GpuError::Poisoned(_)))
-    ));
-}
-
-#[test]
 fn a_ticket_settles_only_on_the_stream_that_armed_it() {
     let gpu = gpu_with_kernels();
     let (_pool, mut s) = lanes(&gpu, &["a", "b"]);
@@ -472,67 +409,6 @@ fn a_poisoned_device_reports_the_retirements_still_outstanding() {
             .all(|t| t.status() == euhedral_gpu::POISONED_STATUS)
     );
     assert_eq!(seen.iter().map(|t| t.seq()).collect::<Vec<_>>(), [0, 1]);
-}
-
-#[test]
-fn retire_into_refuses_a_stream_with_a_ticket_outstanding() {
-    use euhedral_core::frames::RunnableFrame;
-    let gpu = gpu_with_kernels();
-    let (pool, mut s) = lanes(&gpu, &["a"]);
-    let completions = euhedral_graph::Completions::new(&pool);
-    let mut stream = s.remove(0);
-    // An earlier listener-free retirement is outstanding: its ticket would reach the continuation in place of the
-    // one armed for it, possibly before the work that follows.
-    stream.arm_retirement().unwrap();
-    assert_eq!(stream.outstanding_tickets(), 1);
-    let refused = euhedral_gpu::retire_into(stream, &completions, |_, _| {
-        RunnableFrame::new(1, Arc::new(|| {})).into_box()
-    });
-    let Err(error) = refused else {
-        panic!("a stream with a ticket outstanding was accepted")
-    };
-    assert!(
-        matches!(error.error, GpuError::Invalid(_)),
-        "{:?}",
-        error.error
-    );
-    assert_eq!(completions.pending(), 0, "nothing was armed or registered");
-    // Once the earlier ticket is taken, the stream is accepted.
-    let mut stream = error.stream;
-    gpu.run_until_idle();
-    assert!(stream.poll_retired().is_some());
-    assert_eq!(stream.outstanding_tickets(), 0);
-    assert!(
-        euhedral_gpu::retire_into(stream, &completions, |_, _| {
-            RunnableFrame::new(1, Arc::new(|| {})).into_box()
-        })
-        .is_ok()
-    );
-}
-
-#[test]
-fn retire_into_with_a_complete_source_returns_the_stream_and_state() {
-    use euhedral_core::frames::RunnableFrame;
-    use euhedral_core::generics::LatticeSource;
-    let gpu = gpu_with_kernels();
-    let (pool, mut s) = lanes(&gpu, &["a"]);
-    let completions = euhedral_graph::Completions::new(&pool);
-    completions.complete();
-    let stream = s.remove(0);
-    let refused = euhedral_gpu::retire_into_with(stream, 41u32, &completions, |_, _, _| {
-        RunnableFrame::new(1, Arc::new(|| {})).into_box()
-    });
-    let Err(error) = refused else {
-        panic!("a complete source accepted a retirement")
-    };
-    assert!(
-        matches!(error.error, GpuError::Invalid(_)),
-        "{:?}",
-        error.error
-    );
-    assert_eq!(error.state, 41, "the state came back");
-    assert_eq!(error.stream.outstanding_tickets(), 0, "nothing was armed");
-    assert_eq!(completions.pending(), 0);
 }
 
 // ---- lanes at reserved ids, and the priority option -------------------------------------------------------------

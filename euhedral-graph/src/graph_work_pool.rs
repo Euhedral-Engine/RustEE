@@ -44,12 +44,12 @@ impl<D: 'static, F: Deferrable> GraphWorkPool<D, F> {
     }
 
     /// The one rule for a frame the completed graph refuses: a live frame goes to the dead-letter handle when one is
-    /// set. Otherwise the frame comes back, and the caller lets it go or ends it on a thread that may.
+    /// set. Otherwise, or when the handle's own queue has completed (the user closed it before the work it covers),
+    /// the frame comes back, and the caller leaks it: nothing is dropped on this thread.
     pub(crate) fn strand(&self, frame: FrameBox) -> Result<(), FrameBox> {
         match self.dead_letters.get() {
             Some(handle) if frame.is_alive() => {
-                handle.send(frame, DeadLetterReason::SourceCompleted);
-                Ok(())
+                handle.try_send(frame, DeadLetterReason::SourceCompleted)
             }
             _ => Err(frame),
         }

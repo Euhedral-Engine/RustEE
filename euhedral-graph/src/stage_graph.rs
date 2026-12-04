@@ -1412,7 +1412,8 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
     /// Sets where a frame goes that the graph refuses after a forced [`complete`](Self::complete): a retirement the
     /// device hands back late, host work that fires late, a frame that waits for a marker. The handler of `handle`
     /// runs on a lattice worker, which may end the quantum there. Without a dead-letter handle, a frame refused after
-    /// a forced complete is let go. Once; hands the handle back if one is set. Thread safe.
+    /// a forced complete is let go. If the handle's queue is completed before the work it covers, the frames it refuses are
+    /// leaked. Once; hands the handle back if one is set. Thread safe.
     ///
     /// # Errors
     ///
@@ -3770,7 +3771,8 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GraphStep<Q, L
         };
         if let Some(slot) = step.slot.take() {
             step.parked = Some(Wait::Retired(slot.clone()));
-            slot.park(frame.into_box(), run.core.pool.clone());
+            // SAFETY: `step.slot` was taken above, so this frame is the one party waiting on this arming.
+            unsafe { slot.park(frame.into_box(), run.core.pool.clone()) };
             return;
         }
         let Some(wait) = step.wait.take() else {

@@ -12,6 +12,12 @@ impl Frame for Tag {
     }
 }
 
+/// One park of one arming: each test parks once per arming, on one thread.
+fn park(slot: &RetireSlot, probe: Arc<Probe>) {
+    // SAFETY: the callers park once per arming and never concurrently on one slot.
+    unsafe { slot.park(frame(), probe) }
+}
+
 fn frame() -> FrameBox {
     TypedFrame::new(FrameHeader::new(1), Tag).into_box()
 }
@@ -59,7 +65,7 @@ mod single {
     fn a_frame_parked_before_the_callback_is_handed_back_by_it() {
         let slot = Arc::new(RetireSlot::new());
         let probe = Probe::new(&slot);
-        slot.park(frame(), probe.clone());
+        park(&slot, probe.clone());
         assert_eq!(probe.handed(), 0, "nothing arrived");
         assert!(!slot.arrived());
         slot.arrive(0);
@@ -73,7 +79,7 @@ mod single {
         let probe = Probe::new(&slot);
         slot.arrive(0);
         assert_eq!(probe.handed(), 0, "no frame was parked");
-        slot.park(frame(), probe.clone());
+        park(&slot, probe.clone());
         assert_eq!(probe.handed(), 1);
     }
 
@@ -81,14 +87,14 @@ mod single {
     fn a_rearmed_slot_hands_back_the_next_frame_once_more() {
         let slot = Arc::new(RetireSlot::new());
         let probe = Probe::new(&slot);
-        slot.park(frame(), probe.clone());
+        park(&slot, probe.clone());
         slot.arrive(0);
         slot.rearm();
         assert!(!slot.arrived());
         assert_eq!(slot.status(), None);
         slot.arrive(0);
         slot.rearm();
-        slot.park(frame(), probe.clone());
+        park(&slot, probe.clone());
         assert_eq!(
             probe.handed(),
             1,
@@ -104,11 +110,11 @@ mod single {
             let slot = Arc::new(RetireSlot::new());
             let probe = Probe::new(&slot);
             if park_first {
-                slot.park(frame(), probe.clone());
+                park(&slot, probe.clone());
                 slot.arrive(-7);
             } else {
                 slot.arrive(-7);
-                slot.park(frame(), probe.clone());
+                park(&slot, probe.clone());
             }
             assert_eq!(
                 probe.seen.load(Ordering::SeqCst),
@@ -133,7 +139,7 @@ mod model {
             let probe = Probe::new(&slot);
             let parker = {
                 let (slot, probe) = (slot.clone(), probe.clone());
-                thread::spawn(move || slot.park(frame(), probe))
+                thread::spawn(move || park(&slot, probe))
             };
             let callback = {
                 let slot = slot.clone();

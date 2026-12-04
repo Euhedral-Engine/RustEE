@@ -10,22 +10,20 @@
     reason = "the test thread is not a lattice worker: it polls and sleeps"
 )]
 
+#[path = "common/inbox.rs"]
+mod inbox;
 #[path = "common/skip.rs"]
 mod skip;
 
-use euhedral_core::generics::AbstractExecutor;
-use euhedral_core::impls::DefaultExecutor;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use euhedral_core::frames::RunnableFrame;
-use euhedral_core::generics::LatticeSource;
 use euhedral_gpu::cuda::{CudaGpu, CudaModule};
 use euhedral_gpu::{
     Args, CompileOptions, Gpu, GpuError, LaneEnqueue, Launch, Module, RetireListener, RetireTicket,
     Stream, StreamOptions, retire_into,
 };
-use euhedral_graph::Completions;
 
 const OPS: &str = include_str!("kernels/ops.cu");
 const OPS_PTX: &[u8] = include_bytes!("kernels/ops.ptx");
@@ -89,12 +87,12 @@ fn a_device_fault_surfaces_through_confirm_retired_and_poisons_the_device() {
     let after_poke = s[0].mark().unwrap();
     s[0].notify_retired(Box::new(Record(seen.clone()))).unwrap();
     s[1].await_marker(after_poke).unwrap();
-    let completions = Completions::new(&pool);
+    let (sink, inbox) = inbox::sink_with_inbox();
     let confirmed = Arc::new(Mutex::new(Vec::new()));
     // Lane b's submitter travels with its continuation, which also tries to use the faulted device.
     let b = s.remove(1);
     assert!(
-        retire_into(b, &completions, {
+        retire_into(b, &sink, None, {
             let confirmed = confirmed.clone();
             move |mut stream, ticket| {
                 let outcome = (
@@ -152,17 +150,10 @@ fn a_device_fault_surfaces_through_confirm_retired_and_poisons_the_device() {
     assert!(pool.reached(after_poke));
     assert_eq!(s[0].queue().completed(), after_poke.value);
 
-    // The continuation behind the fault is still emitted by the lattice's own poll.
+    // The continuation behind the fault is still offered by the device's callback.
     assert!(wait_until(Duration::from_secs(10), || {
-        completions.reap();
-        completions.pull(
-            &mut |frame| {
-                DefaultExecutor::new().run(frame);
-            },
-            &mut |_| false,
-            u64::MAX,
-        );
-        completions.pending() == 0
+        inbox::work(&sink, &inbox);
+        !confirmed.lock().unwrap().is_empty()
     }));
     let confirmed = confirmed.lock().unwrap();
     assert_eq!(confirmed.len(), 1);

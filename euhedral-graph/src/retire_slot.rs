@@ -16,7 +16,7 @@ use crate::sync::{AtomicU64, Ordering, Owned};
 use crate::take_all::{Link, Linked, Sealed, TakeAllStack};
 
 /// Where the frame a retirement's slot holds goes once the retirement arrived.
-pub(crate) trait RetireTarget: Send + Sync {
+pub trait RetireTarget: Send + Sync {
     /// Takes the frame. Runs on the thread that fills the slot, which is the driver's callback thread when the lane
     /// is a device's: it must make no driver call, take no lock, and neither drop nor run the frame.
     fn hand_back(&self, frame: FrameBox);
@@ -78,8 +78,14 @@ impl RetireSlot {
     }
 
     /// Parks `frame` until the callback arrives, then hands it to `target`; if it arrived already, hands it over at
-    /// once, here. Once per arming, by the one party that waits for it.
-    pub(crate) fn park(&self, frame: FrameBox, target: Arc<dyn RetireTarget>) {
+    /// once, here.
+    ///
+    /// # Safety
+    ///
+    /// At most once per arming of this slot, by the one party that waits for it, and never concurrently with another
+    /// `park` on the same slot: the slot has one node, and a second `park` before the callback arrives would write
+    /// it while it is in use and push it twice.
+    pub unsafe fn park(&self, frame: FrameBox, target: Arc<dyn RetireTarget>) {
         // SAFETY: no thread reads the node before the push below publishes it.
         unsafe { self.node.held.write(|held| *held = Some((frame, target))) };
         // SAFETY: the node is the slot's and stays in place until the seal hands it back or this push refuses it.

@@ -14,8 +14,9 @@ mod scratch;
 #[path = "common/skip.rs"]
 mod skip;
 
-use euhedral_core::generics::AbstractExecutor;
-use euhedral_core::impls::DefaultExecutor;
+#[path = "common/inbox.rs"]
+mod inbox;
+
 use std::sync::Arc;
 
 use euhedral_gpu::cuda::CudaGpu;
@@ -41,6 +42,7 @@ fn the_gpu_shares_memorys_driver_and_reports_its_architecture() {
 }
 
 mod streams {
+    use super::inbox;
     use super::*;
     use std::time::{Duration, Instant};
 
@@ -240,12 +242,11 @@ mod streams {
     #[test]
     fn retire_into_emits_a_continuation_frame() {
         use euhedral_core::frames::RunnableFrame;
-        use euhedral_core::generics::LatticeSource;
         let Some(gpu) = gpu() else { return };
         let (pool, mut s) = gpu.open_lanes(&["a"], StreamOptions::default()).unwrap();
         let mem = device_memory(&gpu);
         let buf = mem.alloc(1 << 20).unwrap();
-        let completions = euhedral_graph::Completions::new(&pool);
+        let (sink, inbox) = inbox::sink_with_inbox();
         let ran = Arc::new(std::sync::Mutex::new(Vec::new()));
         s[0].submit(|q| {
             // SAFETY: a live device allocation, used by nothing else.
@@ -255,7 +256,7 @@ mod streams {
         // The submitter travels with its continuation: the frame owns it, confirms the ticket, and drops it.
         let stream = s.remove(0);
         assert!(
-            euhedral_gpu::retire_into(stream, &completions, {
+            euhedral_gpu::retire_into(stream, &sink, None, {
                 let ran = ran.clone();
                 move |mut stream, ticket| {
                     let outcome = stream.confirm_retired(ticket);
@@ -268,20 +269,13 @@ mod streams {
             })
             .is_ok()
         );
-        // The test thread is the worker: it polls until the continuation is emitted.
+        // The test thread is the worker: it runs what the sink holds until the continuation ran.
         assert!(wait_until(Duration::from_secs(5), || {
-            completions.reap();
-            completions.pull(
-                &mut |frame| {
-                    DefaultExecutor::new().run(frame);
-                },
-                &mut |_| false,
-                u64::MAX,
-            );
-            completions.pending() == 0
+            inbox::work(&sink, &inbox);
+            !ran.lock().unwrap().is_empty()
         }));
         assert_eq!(*ran.lock().unwrap(), [None]);
-        drop((completions, pool, s));
+        drop((sink, pool, s));
         // SAFETY: the stream ended its work; nothing uses the block.
         unsafe { mem.free(buf) };
     }

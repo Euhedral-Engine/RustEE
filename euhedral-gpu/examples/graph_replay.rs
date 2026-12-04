@@ -22,14 +22,13 @@ use std::time::Duration;
 
 use euhedral_core::config::LatticeConfig;
 use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::generics::LatticeSource;
 use euhedral_core::impls::DefaultExecutor;
+use euhedral_core::ingest::{IngestSink, QueueIngestSink};
 use euhedral_gpu::cuda::{CudaGpu, CudaGraph, CudaKernel, CudaModule, CudaStream};
 use euhedral_gpu::{
     Args, CompileOptions, Gpu, GpuError, Graph, LaneEnqueue, Launch, Module, OnceFrame, Sequence,
     Stream, StreamOptions, retire_into, retire_into_with,
 };
-use euhedral_graph::Completions;
 use euhedral_hardware_utils::affinity;
 use euhedral_hardware_utils::util::CpuSet;
 use euhedral_memory::cuda::{DeviceMemory, PinnedHost};
@@ -74,7 +73,7 @@ struct Shared {
     out: Block,
     x_host: Vec<u32>,
     gpu: Arc<CudaGpu>,
-    completions: Arc<Completions>,
+    sink: Arc<QueueIngestSink>,
 }
 
 /// What the chain hands back to the main thread when it ends: its result, and the pieces it owned, so that dropping
@@ -207,8 +206,8 @@ impl Shared {
     }
 }
 
-/// Arms the retirement of iteration `i`. The chain travels with its continuation: the frame the lattice's own poll
-/// emits owns the stream and the graph, so no lock is taken anywhere on the path. Dropping a stream waits for the
+/// Arms the retirement of iteration `i`. The chain travels with its continuation: the frame the device's callback
+/// offers owns the stream and the graph, so no lock is taken anywhere on the path. Dropping a stream waits for the
 /// device, so the lattice never drops one: a finished or failed chain hands its pieces to the main thread.
 fn arm(chain: Chain, i: u32) {
     let Chain {
@@ -217,11 +216,12 @@ fn arm(chain: Chain, i: u32) {
         graph,
         finish,
     } = chain;
-    let completions = shared.completions.clone();
+    let sink = shared.sink.clone();
     let armed = retire_into_with(
         stream,
         (shared, graph, finish),
-        &completions,
+        &sink,
+        None,
         move |stream, (shared, graph, finish), ticket| {
             let chain = Chain {
                 shared,
@@ -324,7 +324,7 @@ fn run() -> Result<(), String> {
         module.kernel("fold").map_err(|e| e.to_string())?,
     );
 
-    // The lattice: one CPU of this process, and the completions it polls.
+    // The lattice: one CPU of this process, and the sink its retirements continue in.
     let cpu = affinity::base_mask()
         .first()
         .ok_or("the process may run on no CPU")?;
@@ -335,7 +335,7 @@ fn run() -> Result<(), String> {
     config.startup_timeout = Duration::from_secs(10);
     config.shutdown_timeout = Duration::from_secs(5);
     let lattice = ControlPlaneLattice::new(config).map_err(|e| format!("{e:?}"))?;
-    let (pool, streams) = gpu
+    let (_pool, streams) = gpu
         .open_lanes(&["compute-a", "compute-b"], StreamOptions::default())
         .map_err(|e| e.to_string())?;
     let mut streams = streams.into_iter();
@@ -343,9 +343,9 @@ fn run() -> Result<(), String> {
         streams.next().ok_or("no lane a")?,
         streams.next().ok_or("no lane b")?,
     );
-    let completions = Completions::new(&pool);
+    let sink = Arc::new(QueueIngestSink::new());
     lattice
-        .add_upstream(completions.clone())
+        .add_upstream(sink.delegate())
         .map_err(|e| format!("{e:?}"))?;
 
     // Buffers: device x, y, z, and pinned host memory for the input and the output.
@@ -372,7 +372,7 @@ fn run() -> Result<(), String> {
         out,
         x_host,
         gpu: gpu.clone(),
-        completions: completions.clone(),
+        sink: sink.clone(),
     });
 
     // The input upload. Its completion is a frame that carries lane a back to the main thread, so the main thread
@@ -385,7 +385,7 @@ fn run() -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let uploaded = Handoff::new();
     let uploaded_set = uploaded.clone();
-    retire_into(lane_a, &completions, move |mut stream, ticket| {
+    retire_into(lane_a, &sink, None, move |mut stream, ticket| {
         let failure = stream.confirm_retired(ticket);
         OnceFrame::new(LANE, move || {
             uploaded_set.send((stream, failure));
@@ -418,8 +418,7 @@ fn run() -> Result<(), String> {
     let outcome = check_until_set(&waiter, "the chain")?;
 
     // Shut down: nothing is pending once the last frame ran. The streams and the graph come home to be dropped here.
-    let (p50, p99, max) = completions.lateness_us();
-    LatticeSource::complete(&*completions);
+    sink.complete();
     lattice.close();
     drop(outcome.parts);
     drop(shared);
@@ -432,9 +431,7 @@ fn run() -> Result<(), String> {
         pinned.free(out);
     }
     outcome.result?;
-    println!(
-        "{REPLAYS} replays matched the CPU reference; lateness p50/p99/max µs: {p50}/{p99}/{max}"
-    );
+    println!("{REPLAYS} replays matched the CPU reference");
     Ok(())
 }
 
