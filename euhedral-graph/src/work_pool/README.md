@@ -28,6 +28,7 @@ use euhedral_core::frames::{Frame, FrameHeader, TypedFrame};
 use euhedral_core::impls::FrameFactory;
 use euhedral_graph::{Clock, Deferrable, Wait, WorkPool, WorkPoolSpec};
 
+#[derive(Debug)]
 struct Job;
 impl Frame for Job {}
 impl Deferrable for Job {
