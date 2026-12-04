@@ -18,7 +18,6 @@ use euhedral_core::frames::FrameBox;
 use euhedral_core::generics::{
     DownstreamSlot, KeyPacing, KeySlot, LatticeReceiver, LatticeSource, SourceCell,
 };
-use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason};
 use euhedral_data_structures::collections::{ListHead, ListLink, Slab};
 use euhedral_data_structures::queues::{
     Consumer, Multi, PointerSlot, PointerSpscQueue, Producer, Single,
@@ -129,30 +128,12 @@ struct Out {
     ready: Consumer<FrameBox, Single, PointerSlot<FrameBox>>,
     /// Requested and not yet handed out.
     demand: u64,
-    /// Where an alive frame no worker took goes when the source drops; none drops it plainly.
-    dead_letters: Option<DeadLetterHandle>,
 }
 
 impl Drop for Out {
     fn drop(&mut self) {
-        // Frames the items made and no worker took: an alive one goes to the dead-letter queue, any other is dropped
-        // plainly. No lifecycle method runs here.
-        let mut given = Ok(());
-        while let Some(frame) = self.ready.poll() {
-            let dead_letters = self.dead_letters.as_ref();
-            let sent = panic::catch_unwind(AssertUnwindSafe(|| match dead_letters {
-                Some(handle) => handle.send(frame, DeadLetterReason::SourceDropped),
-                None => drop(frame),
-            }));
-            if given.is_ok() {
-                given = sent;
-            }
-        }
-        if let Err(payload) = given
-            && !std::thread::panicking()
-        {
-            panic::resume_unwind(payload);
-        }
+        // Frames the items made and no worker took are dropped plainly: no lifecycle method runs here.
+        while self.ready.poll().is_some() {}
     }
 }
 
@@ -209,42 +190,7 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LaneSource<S, X, W> {
         intakes: Arc<LaneIntakes<W>>,
         bound: usize,
     ) -> Arc<Self> {
-        Self::build(
-            submitter,
-            state,
-            inputs,
-            intakes,
-            bound,
-            None,
-            Clock::wall(),
-        )
-    }
-
-    /// Like [`with_bound`](Self::with_bound), for a source that sends the alive frames it still holds when it drops
-    /// (made by items, taken by no worker) to `dead_letters`. Without one (every other constructor) they are dropped
-    /// plainly. Either way no lifecycle method of a frame runs on the dropping thread.
-    ///
-    /// # Panics
-    ///
-    /// As [`new`](Self::new).
-    pub fn with_dead_letters(
-        submitter: S,
-        state: X,
-        inputs: LaneInputs<W>,
-        intakes: Arc<LaneIntakes<W>>,
-        bound: usize,
-        dead_letters: DeadLetterHandle,
-    ) -> Arc<Self> {
-        let dead_letters = Some(dead_letters);
-        Self::build(
-            submitter,
-            state,
-            inputs,
-            intakes,
-            bound,
-            dead_letters,
-            Clock::wall(),
-        )
+        Self::build(submitter, state, inputs, intakes, bound, Clock::wall())
     }
 
     /// Like [`with_bound`](Self::with_bound), reading time from `clock`. Needs feature `testing`.
@@ -258,7 +204,7 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LaneSource<S, X, W> {
         clock: Arc<StepClock>,
     ) -> Arc<Self> {
         let clock = Clock::stepped(clock);
-        Self::build(submitter, state, inputs, intakes, bound, None, clock)
+        Self::build(submitter, state, inputs, intakes, bound, clock)
     }
 
     fn build(
@@ -267,7 +213,6 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LaneSource<S, X, W> {
         inputs: LaneInputs<W>,
         intakes: Arc<LaneIntakes<W>>,
         bound: usize,
-        dead_letters: Option<DeadLetterHandle>,
         clock: Clock,
     ) -> Arc<Self> {
         let lane = submitter.lane();
@@ -315,7 +260,6 @@ impl<S: LaneSubmit, X: LaneState, W: LaneWork<S, X>> LaneSource<S, X, W> {
             out: SourceCell::new(Out {
                 ready: ready.consumer(),
                 demand: 0,
-                dead_letters,
             }),
         })
     }
