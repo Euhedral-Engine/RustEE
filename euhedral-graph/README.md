@@ -111,8 +111,8 @@ quanta not retired. After `complete_gracefully()`, `start` returns the quantum i
 `kill_all_and_complete()` kills every frame of every quantum: no stage runs again, every quantum still running retires
 `Killed`, `start` refuses, and the graph completes with the last retirement. All three are idempotent and thread safe.
 
-A quantum whose wait a completed `Completions` refuses stays counted in `live()`: complete `Completions` only after
-`live() == 0`.
+A quantum whose retirement or host wait a completed `Completions` refuses stays counted in `live()`: complete
+`Completions` only after `live() == 0`.
 
 ## Work pool
 

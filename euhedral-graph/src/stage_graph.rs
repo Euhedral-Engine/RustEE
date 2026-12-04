@@ -100,8 +100,7 @@ pub enum EdgeKind {
     /// When the predecessor *submitted*. The successor orders itself behind the predecessor's
     /// marker on the device (a wait in its own submission), so the host never waits.
     Submission,
-    /// When the predecessor's work *completed* (its marker reached, or its completion ready), found
-    /// by a [`Completions`] poll. For successors that need the result on the host.
+    /// When the predecessor's work *completed* (its marker reached, or its completion ready). For successors that need the result on the host.
     Completion,
 }
 
@@ -252,8 +251,7 @@ pub enum StageError {
     Fatal(String),
     /// The stage's resources are busy (a ring entry, a slot still in use on the device): it runs
     /// again once any lane of the pool completed more work, or after
-    /// [`GraphRuntime::retry_backstop`] (a deadline the [`Completions`] poll checks, for a resource
-    /// outside the pool). It never ends the quantum; a kill or a stop while it waits does. A stage that waits for
+    /// [`GraphRuntime::retry_backstop`] (for a resource outside the pool). It never ends the quantum; a kill or a stop while it waits does. A stage that waits for
     /// something a thread of its own makes ready holds itself at a gate instead ([`Held`](Self::Held)): nothing polls.
     Retry,
     /// The stage found, while running, that what it needs does not exist yet, and holds itself at a [`Gate`] it took with
@@ -1272,9 +1270,13 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
                 );
             }
         }
-        let pool_spec =
-            WorkPoolSpec::new(partitions.get(), 0, runtime.clock.clone(), frame_factory)
-                .with_frame_capacity(POOLED_FRAMES);
+        let pool_spec = WorkPoolSpec::new(
+            partitions.get(),
+            runtime.lanes.len(),
+            runtime.clock.clone(),
+            frame_factory,
+        )
+        .with_frame_capacity(POOLED_FRAMES);
         let pool = match lattice {
             Some(lattice) => WorkPool::attached(lattice, pool_spec),
             None => WorkPool::unattached(pool_spec),
@@ -1500,7 +1502,6 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         match wait {
             Wait::Marker(marker) => frame_back(completions.after_marker(*marker, frame)),
             Wait::Retired(cell) => frame_back(completions.after_retired(cell.clone(), frame)),
-            Wait::Wake(wake) => frame_back(completions.after_wake(wake.clone(), frame)),
             Wait::Host => frame_back(completions.after_wake(host.clone(), frame)),
             Wait::MarkerHost(marker) => frame_back(completions.after(
                 Box::new(MarkerAndHost {
@@ -1520,10 +1521,6 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
                 }),
                 frame,
             )),
-            Wait::Now => completions
-                .at(completions.now(), frame)
-                .map(drop)
-                .map_err(CompletionRefused::into_inner),
         }
     }
 
@@ -1536,7 +1533,6 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
             Wait::Host => host_pending(host),
             Wait::MarkerHost(marker) => !completions.reached(*marker) || host_pending(host),
             Wait::RetiredHost(cell) => !cell.arrived() || host_pending(host),
-            Wait::Wake(_) | Wait::Now => false,
         }
     }
 
@@ -1896,14 +1892,10 @@ impl LaneTable {
 
 /// A quantum bound to its graph: pooled, and rebound to each quantum in turn.
 ///
-/// Field order is a guarantee: fields drop in declaration order, and `retry_wakes` (each holds the lane pool) comes
-/// before `core`, whose drop (when this is the last run) drops the stages. A run's own lane references are therefore
-/// released before any stage state drops.
+/// Field order is a guarantee: fields drop in declaration order, and `core` drops the stages when this is the last run.
 struct Run<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
     /// The run's own handle, for the gates it hands out from inside a `&self` call.
     me: Weak<Self>,
-    /// Each stage's wake-up for when it answers `Retry`.
-    retry_wakes: Box<[Arc<RetryWake<L>>]>,
     core: Arc<Core<Q, L>>,
     /// Where the run goes when its quantum retires.
     home: PoolRecycler<Arc<Run<Q, L>>>,
@@ -1945,20 +1937,9 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         let home_lane = core.runtime.lanes.next_home();
         let stage_count = core.spec.stages.len();
         let stages = (0..stage_count).map(|_| StageRun::new()).collect();
-        let runtime = &core.runtime;
-        let retry_wakes = (0..stage_count)
-            .map(|_| {
-                Arc::new(RetryWake::new(
-                    runtime.lanes.clone(),
-                    runtime.retries.clone(),
-                    runtime.retry_backstop,
-                ))
-            })
-            .collect();
         let lanes = LaneTable::new(core.runtime.lanes.len());
         Arc::new_cyclic(|me| Self {
             me: me.clone(),
-            retry_wakes,
             core,
             home,
             home_lane,
@@ -2202,7 +2183,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         self: &Arc<Self>,
         kind: Kind,
         header: FrameHeader,
-        wait: Option<Wait>,
+        wait: Option<Waiting>,
         holds: Option<Marker>,
         host: Option<Box<dyn Ready>>,
         next: &mut Option<Work<Q, L>>,
@@ -2347,7 +2328,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
             self.send(
                 Kind::DeviceWork,
                 self.header(None, false),
-                Some(Wait::Marker(marker)),
+                Some(Waiting::Marker(marker)),
                 None,
                 None,
                 next,
@@ -2592,14 +2573,10 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         // It has not submitted: a kill while it waits abandons it.
         let runtime = &self.core.runtime;
         runtime.retries.retries.fetch_add(1, Ordering::Relaxed);
-        let wake = &self.retry_wakes[stage.0];
-        // SAFETY: the stage runs once at a time, and its previous wake-up fired before the frame that runs it again was
-        // published.
-        unsafe { wake.prepare() };
         self.send(
             Kind::Stage(stage),
             self.stage_header(stage),
-            Some(Wait::Wake(wake.clone())),
+            Some(Waiting::Retry),
             None,
             None,
             next,
@@ -2723,22 +2700,29 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
     }
 
     /// What `stage`'s completion waits for, arming its retirement when the lane has control.
-    fn completion_wait(&self, stage: StageId, marker: Option<Marker>, host: bool) -> Wait {
+    fn completion_wait(
+        &self,
+        stage: StageId,
+        marker: Option<Marker>,
+        host: bool,
+    ) -> Option<Waiting> {
         // Java `RetiredEdge`: the retirement is armed on the producer's lane, and its status settled when it arrives.
         match (marker, host) {
             (Some(marker), _) if self.arm_edge(stage, marker) => {
                 let cell = self.stages[stage.0].edge_cell.clone();
-                if host {
+                Some(Waiting::Poller(if host {
                     Wait::RetiredHost(cell)
                 } else {
                     Wait::Retired(cell)
-                }
+                }))
             }
-            (Some(marker), false) => Wait::Marker(marker),
-            (Some(marker), true) => Wait::MarkerHost(marker),
-            (None, true) => Wait::Host,
-            // Nothing to wait for: the next poll emits it.
-            (None, false) => Wait::Now,
+            (Some(marker), false) if self.core.spec.stages[stage.0].ordered.is_some() => {
+                Some(Waiting::Poller(Wait::Marker(marker)))
+            }
+            (Some(marker), false) => Some(Waiting::Marker(marker)),
+            (Some(marker), true) => Some(Waiting::Poller(Wait::MarkerHost(marker))),
+            (None, true) => Some(Waiting::Poller(Wait::Host)),
+            (None, false) => None,
         }
     }
 
@@ -2746,7 +2730,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
     fn send_completion(
         self: &Arc<Self>,
         stage: StageId,
-        wait: Wait,
+        wait: Option<Waiting>,
         holds: Option<Marker>,
         host: Option<Box<dyn Ready>>,
         next: &mut Option<Work<Q, L>>,
@@ -2757,7 +2741,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         self.send(
             Kind::Completions(stage),
             self.header(ordered, true),
-            Some(wait),
+            wait,
             holds,
             host,
             next,
@@ -2820,9 +2804,9 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
             self.live.fetch_add(1, Ordering::AcqRel);
         }
         let wait = if armed {
-            Wait::Retired(state.edge_cell.clone())
+            Waiting::Poller(Wait::Retired(state.edge_cell.clone()))
         } else {
-            Wait::Marker(marker)
+            Waiting::Marker(marker)
         };
         self.send(
             Kind::DeviceWork,
@@ -2850,7 +2834,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         self.send(
             Kind::HostWork(stage),
             self.header(None, false),
-            Some(Wait::Host),
+            Some(Waiting::Poller(Wait::Host)),
             holds,
             Some(host),
             next,
@@ -3138,7 +3122,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
             self.send(
                 Kind::Boundary,
                 self.header(None, false),
-                Some(Wait::Marker(self.lane_marker(lane))),
+                Some(Waiting::Marker(self.lane_marker(lane))),
                 None,
                 None,
                 next,
@@ -3197,7 +3181,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         self.send(
             Kind::Retired,
             self.header(None, false),
-            Some(Wait::Retired(self.retire_cell.clone())),
+            Some(Waiting::Poller(Wait::Retired(self.retire_cell.clone()))),
             None,
             None,
             next,
@@ -3434,12 +3418,21 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
                 (slot.to_stage, slot.kind, slot.markers.read(Vec::len))
             })
         };
-        if kind == EdgeKind::Completion && count > 0 && !self.halted() {
+        // A marker of another pool's lane is none of this one's, and is not waited for.
+        // SAFETY: as above.
+        let valid = unsafe {
+            self.ext.read(|ext| {
+                ext.active[index]
+                    .markers
+                    .read(|m| m.iter().filter(|&&m| self.is_lane_marker(m)).count())
+            })
+        };
+        if kind == EdgeKind::Completion && valid > 0 && !self.halted() {
             // The edge's live count passes to the frames that arrive once the markers are reached.
             // SAFETY: as above.
             unsafe {
                 self.ext
-                    .read(|ext| ext.active[index].left.store(count, Ordering::Release))
+                    .read(|ext| ext.active[index].left.store(valid, Ordering::Release))
             };
             for at in 0..count {
                 // SAFETY: as above.
@@ -3447,10 +3440,13 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
                     self.ext
                         .read(|ext| ext.active[index].markers.read(|m| m[at]))
                 };
+                if !self.is_lane_marker(marker) {
+                    continue;
+                }
                 self.send(
                     Kind::External(index),
                     self.header(None, true),
-                    Some(Wait::Marker(marker)),
+                    Some(Waiting::Marker(marker)),
                     None,
                     None,
                     next,
@@ -3552,77 +3548,6 @@ impl Ready for RetiredAndHost {
     }
 }
 
-/// A retried stage's wake-up: any lane of the pool past where it was at the retry, or the backstop's deadline.
-///
-/// One per stage of a run, made with the run and prepared again by each retry: the completions hold a clone of its
-/// `Arc`, so a retry allocates nothing.
-struct RetryWake<L: DeviceQueue + ?Sized> {
-    lanes: Arc<LanePool<L>>,
-    counts: Arc<RetryCounts>,
-    backstop: Duration,
-    /// Each lane's completed count at the retry, and the deadline. Written by the thread that retries the stage before
-    /// it registers the wake; read by the completions' polls until the wake fires. The registration queue hands them
-    /// over, and the next retry comes only after the frame the wake was registered with has been emitted.
-    seen: Owned<Vec<u64>>,
-    deadline: Owned<Instant>,
-}
-
-impl<L: DeviceQueue + ?Sized> RetryWake<L> {
-    fn new(lanes: Arc<LanePool<L>>, counts: Arc<RetryCounts>, backstop: Duration) -> Self {
-        let seen = Vec::with_capacity(lanes.len());
-        Self {
-            lanes,
-            counts,
-            backstop,
-            seen: Owned::new(seen),
-            deadline: Owned::new(Instant::now()),
-        }
-    }
-
-    /// Notes where the lanes are and when the backstop falls due.
-    ///
-    /// # Safety
-    ///
-    /// The previous registration of this wake fired and its frame was emitted (or the wake was never registered), and
-    /// this wake is registered after this call.
-    unsafe fn prepare(&self) {
-        // SAFETY: the caller's contract: no poll reads the wake, and this thread owns it until it registers it.
-        unsafe {
-            self.seen.write(|seen| {
-                seen.clear();
-                seen.extend(
-                    (0..self.lanes.len()).map(|i| self.lanes.lane(LaneId(i as u16)).completed()),
-                );
-            });
-            self.deadline.set(Instant::now() + self.backstop);
-        }
-    }
-}
-
-impl<L: DeviceQueue + ?Sized + 'static> Wake for RetryWake<L> {
-    fn is_ready(&self) -> bool {
-        // SAFETY: `prepare` wrote these before the registration, which handed them to the polling thread; only that
-        // thread reads them until the wake fires, and nothing prepares it again before then.
-        let progressed = unsafe {
-            self.seen.read(|seen| {
-                seen.iter()
-                    .enumerate()
-                    .any(|(i, &v)| self.lanes.lane(LaneId(i as u16)).completed() > v)
-            })
-        };
-        if progressed {
-            self.counts.progress.fetch_add(1, Ordering::Relaxed);
-            return true;
-        }
-        // SAFETY: as above.
-        if Instant::now() >= unsafe { self.deadline.get() } {
-            self.counts.backstops.fetch_add(1, Ordering::Relaxed);
-            return true;
-        }
-        false
-    }
-}
-
 /// What a frame of a graph does.
 #[derive(Clone, Copy, Debug)]
 enum Kind {
@@ -3661,23 +3586,30 @@ impl Kind {
     }
 }
 
-/// What a frame waits for before its work, when it waits.
+/// What a frame waits for in the completions' poll before its work.
 #[derive(Clone)]
 enum Wait {
-    /// A marker is reached.
+    /// A marker is reached: an ordered stage's completion, which the poll releases in registration order.
     Marker(Marker),
     /// A lane's retirement arrived.
     Retired(Arc<RetireCell>),
-    /// A retried stage's wake-up.
-    Wake(Arc<dyn Wake>),
     /// The frame's own host completion is ready.
     Host,
     /// A marker is reached and the frame's host completion is ready.
     MarkerHost(Marker),
     /// A lane's retirement arrived and the frame's host completion is ready.
     RetiredHost(Arc<RetireCell>),
-    /// Nothing: the next poll emits the frame.
-    Now,
+}
+
+/// What a frame made from queued work waits for before its work: in the work pool's heaps, or in the completions.
+#[derive(Clone)]
+enum Waiting {
+    /// A marker is reached (the stream heap).
+    Marker(Marker),
+    /// A retried stage: any lane past where it was at the retry, or the backstop (the deadline heap).
+    Retry,
+    /// What the completions poll.
+    Poller(Wait),
 }
 
 /// What a graph's frame is made of: its header, its run, what it does and what it waits for.
@@ -3685,7 +3617,7 @@ struct Work<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
     header: FrameHeader,
     run: Arc<Run<Q, L>>,
     kind: Kind,
-    wait: Option<Wait>,
+    wait: Option<Waiting>,
     /// A completion's: the marker of its stage's work.
     holds: Option<Marker>,
     /// A completion's host work.
@@ -3694,14 +3626,34 @@ struct Work<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
 
 /// The one frame type of a graph, pooled: a stage, an arrival, a boundary or a retirement, by its [`Kind`].
 type GraphFrame<Q, L> = StepFrame<GraphStep<Q, L>>;
-/// Every graph frame is ready when it is offered: waits still go through the completions.
+/// A frame waits in the work pool's heaps for a marker (its lane's stream heap) or a time (the deadline heap).
 impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Deferrable for GraphFrame<Q, L> {
     fn wait(&self) -> Option<PoolWait> {
-        None
+        let step = self.stepper();
+        match (step.marker, step.not_before) {
+            (Some(marker), _) => Some(PoolWait::Stream {
+                stream: usize::from(marker.lane.0),
+                marker: marker.value,
+            }),
+            (None, Some(at)) => Some(PoolWait::Until(at)),
+            (None, None) => None,
+        }
     }
 
-    fn is_ready(&self, _now: Instant) -> bool {
-        true
+    /// A lane query that panics counts as not ready: the frame waits for the next check.
+    fn is_ready(&self, now: Instant) -> bool {
+        let step = self.stepper();
+        catch_unwind(AssertUnwindSafe(|| match (step.marker, step.not_before) {
+            (Some(marker), _) => step
+                .run
+                .as_ref()
+                .is_none_or(|run| run.core.runtime.lanes.reached(marker)),
+            (None, at) => at.is_none_or(|at| now >= at) || step.progressed(),
+        }))
+        .unwrap_or_else(|panic| {
+            crate::completions::log_and_drop_panic("a frame's ready check", panic);
+            false
+        })
     }
 }
 
@@ -3709,8 +3661,19 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Deferrable for
 struct GraphStep<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
     run: Option<Arc<Run<Q, L>>>,
     kind: Kind,
-    /// What a frame made from queued work waits for before its work.
+    /// What the completions poll before the frame's work.
     wait: Option<Wait>,
+    /// A marker the frame waits for in its lane's stream heap.
+    marker: Option<Marker>,
+    /// The time before which the frame does not run (the deadline heap); a retried stage's backstop.
+    ///
+    /// A killed frame under an earlier deadline leaves the heap only when that deadline is reached, and until then
+    /// holds what it owns, so a long deadline keeps a killed quantum's run alive: use short ones.
+    not_before: Option<Instant>,
+    /// A retried stage's: each lane's completed count when it retried; any lane past it ends the wait.
+    seen: Vec<u64>,
+    /// Whether the stage was retried and has not run again.
+    retried: bool,
     result: Option<Result<Submitted, StageError>>,
     /// Whether the stage's run took a gate (`StageCx::hold`): its count is then the gate's.
     held: AtomicBool,
@@ -3756,6 +3719,10 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GraphStep<Q, L
             run: None,
             kind: Kind::Idle,
             wait: None,
+            marker: None,
+            not_before: None,
+            seen: Vec::new(),
+            retried: false,
             result: None,
             held: AtomicBool::new(false),
             inputs: Vec::new(),
@@ -3767,9 +3734,18 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GraphStep<Q, L
 
     /// Makes the step serve `work`; returns the work's header.
     fn fill(&mut self, work: Work<Q, L>) -> FrameHeader {
-        self.run = Some(work.run);
         self.kind = work.kind;
-        self.wait = work.wait;
+        self.wait = None;
+        self.marker = None;
+        self.not_before = None;
+        self.retried = false;
+        match work.wait {
+            Some(Waiting::Poller(wait)) => self.wait = Some(wait),
+            Some(Waiting::Marker(marker)) => self.marker = Some(marker),
+            Some(Waiting::Retry) => self.retry(&work.run),
+            None => {}
+        }
+        self.run = Some(work.run);
         self.holds = work.holds;
         *self.held.get_mut() = false;
         drop(self.host.take());
@@ -3777,6 +3753,29 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GraphStep<Q, L
             self.host.set(host);
         }
         work.header
+    }
+
+    /// Waits for progress on any lane, or the backstop.
+    fn retry(&mut self, run: &Run<Q, L>) {
+        let runtime = &run.core.runtime;
+        let lanes = &runtime.lanes;
+        self.seen.clear();
+        self.seen
+            .extend((0..lanes.len()).map(|i| lanes.lane(LaneId(i as u16)).completed()));
+        self.not_before = Some(runtime.clock.now() + runtime.retry_backstop);
+        self.retried = true;
+    }
+
+    /// Whether a lane of a retried stage is past where it was at the retry.
+    fn progressed(&self) -> bool {
+        let Some(run) = self.run.as_ref().filter(|_| self.retried) else {
+            return false;
+        };
+        let lanes = &run.core.runtime.lanes;
+        self.seen
+            .iter()
+            .enumerate()
+            .any(|(i, &seen)| lanes.lane(LaneId(i as u16)).completed() > seen)
     }
 
     /// The frame was lost while it served `run`: the quantum fails, and the frame ends as a dead one.
@@ -3794,13 +3793,23 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GraphStep<Q, L
 
 impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Stepper for GraphStep<Q, L> {
     type Terminal = ();
-    type Parker = (Wait, Option<FrameHeader>);
+    type Parker = Option<FrameHeader>;
     type AfterRecycle = ();
 
     fn execute_step(&mut self) -> Result<(), FrameError> {
         if self.wait.is_none()
             && let (Kind::Stage(stage), Some(run)) = (self.kind, &self.run)
         {
+            if self.retried {
+                let counts = &run.core.runtime.retries;
+                let woken = if self.progressed() {
+                    &counts.progress
+                } else {
+                    &counts.backstops
+                };
+                woken.fetch_add(1, Ordering::Relaxed);
+                self.retried = false;
+            }
             self.result = run.run_stage(stage, &mut self.inputs, &mut self.waits, &self.held);
         }
         Ok(())
@@ -3809,20 +3818,20 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Stepper for Gr
     /// Parks a frame made from queued work that waits; else ends the work and carries on with what follows: parks
     /// for its wait, or advances in place when the header keeps its id and kill switch.
     fn next_step(&mut self, header: &FrameHeader) -> NextStep<Self> {
-        if let Some(wait) = self.wait.take() {
-            return NextStep::Park((wait, None));
+        if self.wait.is_some() {
+            return NextStep::Park(None);
         }
         let Some(run) = self.run.take() else {
             return NextStep::Finish(());
         };
         let mut next = None;
         run.end(self, true, &mut next);
-        let Some(mut work) = next else {
+        let Some(work) = next else {
             return NextStep::Finish(());
         };
-        if let Some(wait) = work.wait.take() {
+        if work.wait.is_some() {
             let header = self.fill(work);
-            return NextStep::Park((wait, Some(header)));
+            return NextStep::Park(Some(header));
         }
         if work.header.id_hash() != header.id_hash()
             || work.header.kill_switch().is_some() != header.kill_switch().is_some()
@@ -3845,14 +3854,29 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Stepper for Gr
         run.core.pool.clone()
     }
 
-    /// Registers the frame's wait with the completions. One they refuse is leaked while what it waits for may still
-    /// be in use; otherwise the device fails and the frame's drop ends it.
-    fn park(mut frame: TypedFrame<GraphFrame<Q, L>>, (wait, header): (Wait, Option<FrameHeader>)) {
+    /// Hands a frame that waits to the completions' poll or, for a marker or a time, back through the pool's router.
+    /// A frame the completions refuse is leaked while what it waits for may still be in use; otherwise it is dropped.
+    fn park(mut frame: TypedFrame<GraphFrame<Q, L>>, header: Option<FrameHeader>) {
         if let Some(header) = header {
             *frame.header_mut() = header;
         }
-        let step = frame.stepper();
+        let step = frame.stepper_mut();
         let (Some(run), host) = (step.run.clone(), step.host.clone()) else {
+            return;
+        };
+        let Some(wait) = step.wait.take() else {
+            // A pool that was forced complete takes no more frames: a refused frame is leaked while its marker may
+            // still be in use, else dropped.
+            let Err(frame) = run.core.pool.offer_by_hash(frame) else {
+                return;
+            };
+            if frame.stepper().marker.is_some_and(|marker| {
+                !catch_unwind(AssertUnwindSafe(|| run.core.runtime.lanes.reached(marker)))
+                    .unwrap_or(false)
+            }) {
+                run.count_leak();
+                mem::forget(frame);
+            }
             return;
         };
         let Err(frame) = run.register(&wait, &host, frame.into_box()) else {
@@ -3903,6 +3927,9 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Stepper for Gr
         self.run = None;
         self.kind = Kind::Idle;
         self.wait = None;
+        self.marker = None;
+        self.not_before = None;
+        self.retried = false;
         self.result = None;
         self.holds = None;
         drop(self.host.take());
@@ -4279,10 +4306,13 @@ mod tests {
         );
         let _ = graph.start(1, Vec::new());
         // The stage ran, and its completion frame waits for the marker.
-        while h.runtime.completions.pending() == 0 {
-            assert!(h.pump_once(), "the completion never waited");
-        }
+        h.pump();
+        assert_eq!(h.ran(1), [0]);
+        // The query panics while the work is not done: the wait holds.
         h.hands[0].panics.store(true, Ordering::Release);
+        h.pump();
+        assert_eq!(h.ran(1).len(), 1, "nothing ran on unfinished device work");
+        assert!(h.retired(1).is_empty(), "the quantum waits for the marker");
         h.finish_lanes();
         h.pump();
         assert!(
@@ -4299,10 +4329,13 @@ mod tests {
         let graph = h.graph(&[(None, &[0], Act::Submit)], &[]);
         let _ = graph.start(1, Vec::new());
         // The stage ran, and the quantum's boundary waits for the lane's marker.
-        while h.runtime.completions.pending() == 0 {
-            assert!(h.pump_once(), "the boundary never waited");
-        }
+        h.pump();
+        assert_eq!(h.ran(1), [0]);
+        // The query panics while the work is not done: the wait holds.
         h.hands[0].panics.store(true, Ordering::Release);
+        h.pump();
+        assert_eq!(h.ran(1).len(), 1, "nothing ran on unfinished device work");
+        assert!(h.retired(1).is_empty(), "the quantum waits for the marker");
         h.finish_lanes();
         h.pump();
         assert!(
@@ -4446,37 +4479,6 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_marker_frame_is_leaked_only_while_its_marker_is_unreached() {
-        for reached in [false, true] {
-            // A query-only lane: the boundary waits for the marker.
-            let h = Harness::new(1);
-            let leaks = h.runtime.completions.leaked_unreached();
-            let graph = h.graph(&[(None, &[0], Act::Submit)], &[]);
-            h.runtime.completions.complete();
-            if reached {
-                h.hands[0].reach(u64::MAX);
-            }
-            let _ = graph.start(1, Vec::new());
-            h.pump();
-            if reached {
-                assert!(
-                    matches!(h.retired(1)[..], [QuantumOutcome::DeviceFailed { .. }]),
-                    "a reached marker's refusal fails the quantum, which still retires"
-                );
-                assert_eq!(leaks.load(Ordering::Acquire), 0, "and counts no leak");
-                assert_eq!(graph.live(), 0);
-            } else {
-                assert!(
-                    h.retired(1).is_empty(),
-                    "an unreached marker keeps its claim on the quantum"
-                );
-                assert_eq!(leaks.load(Ordering::Acquire), 1, "and counts it");
-                assert_eq!(graph.live(), 1);
-            }
-        }
-    }
-
-    #[test]
     fn a_refused_retirement_frame_is_leaked_only_while_its_cell_has_not_arrived() {
         for arrived in [false, true] {
             // A lane that takes retirements: the boundary waits for the retirement.
@@ -4519,12 +4521,12 @@ mod tests {
             }
         }
 
-        fn submit(&self) -> u64 {
+        pub(super) fn submit(&self) -> u64 {
             self.submitted.fetch_add(1, Ordering::AcqRel) + 1
         }
 
         /// Completes what was submitted, and tells every retirement armed so far.
-        fn finish(&self) {
+        pub(super) fn finish(&self) {
             self.completed
                 .store(self.submitted.load(Ordering::Acquire), Ordering::Release);
             let status = self.status.load(Ordering::Acquire);
@@ -4589,7 +4591,7 @@ mod tests {
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
-    enum Event {
+    pub(super) enum Event {
         Ran {
             q: u64,
             stage: usize,
@@ -5028,7 +5030,7 @@ mod tests {
             self.hands.iter().for_each(|h| h.finish());
         }
 
-        fn events(&self) -> Vec<Event> {
+        pub(super) fn events(&self) -> Vec<Event> {
             lock(&self.log).clone()
         }
 
@@ -11777,18 +11779,16 @@ mod tests {
         assert_eq!(s2_first[0].policy, RoutingPolicy::CacheLocal);
         assert_origin(s2_first[0].origin, "s2 initial offer");
 
-        // Run s2: returns Retry; its frame parks on the completions until the wake.
+        // Run s2: returns Retry; its frame waits in the heap until the wake.
         run_frame(sink.pop().unwrap());
         assert!(sink.take_headers().is_empty(), "the retry offers nothing");
         // Advance lane 0 with an unrelated submission (marker 1) so the retry wakes while s2's
         // subsequent submission gets marker 2 (unreached until `lane0.finish()`).
         assert_eq!(lane0.submit(), 1);
         lane0.reach(1);
-        completions.reap();
-        let mut retry_frame = None;
-        completions.pull(&mut |f| retry_frame = Some(f), &mut |_| false, 1);
-        let retry_frame = retry_frame.expect("retry wake frame must be emitted");
+        let retry_frame = sink.pop().expect("retry wake frame must be emitted");
         let retry_hdr = RecordedHeader::from_frame(&retry_frame);
+        drop(sink.take_headers());
         assert!(!retry_hdr.ordered);
         assert_eq!(retry_hdr.policy, RoutingPolicy::CacheLocal);
         assert_origin(retry_hdr.origin, "s2 retry");
@@ -11844,10 +11844,8 @@ mod tests {
             "the boundary offers nothing"
         );
         lane0.finish();
-        completions.reap();
-        let mut boundary_frame = None;
-        completions.pull(&mut |f| boundary_frame = Some(f), &mut |_| false, 1);
-        let boundary_frame = boundary_frame.expect("boundary frame must be emitted");
+        let boundary_frame = sink.pop().expect("boundary frame must be emitted");
+        drop(sink.take_headers());
         let boundary_hdr = RecordedHeader::from_frame(&boundary_frame);
         assert!(!boundary_hdr.ordered);
         assert_eq!(boundary_hdr.policy, RoutingPolicy::Anywhere);

@@ -229,7 +229,7 @@ impl World {
                 run_frame(frame);
                 continue;
             }
-            if self.progress && self.completions.pending() > 0 {
+            if self.progress && self.graph.live() > 0 {
                 self.hand.completed.fetch_add(1, Ordering::AcqRel);
                 continue;
             }
