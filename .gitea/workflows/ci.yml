@@ -741,7 +741,7 @@ jobs:
   # The bazel job gets no token (the runner drops it), so it cannot cancel the run itself: this one runs when it fails.
   abort-bazel:
     needs: bazel
-    if: failure()
+    if: needs.bazel.result == 'failure'
     runs-on: arbiter-docker
     env:
       ARBITER_ARGS: "--threads 1 --mem 1G"

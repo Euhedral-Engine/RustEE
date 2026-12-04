@@ -743,7 +743,7 @@ class Gitea(unittest.TestCase):
             "miri": "needs.changes.outputs.miri == 'true'",
             "windows-workspace": "needs.changes.outputs.any == 'true'",
             "windows-bazel": "needs.changes.outputs.any == 'true'",
-            "abort-bazel": "failure()",
+            "abort-bazel": "needs.bazel.result == 'failure'",
             "ci-ok": "always()",
         }
         self.assertEqual({j: b["if"] for j, b in GITEA["jobs"].items() if "if" in b}, conditions)
