@@ -6,7 +6,7 @@
 
 1. Make a [`WorkPoolSpec`](../../../euhedral-graph/src/work_pool/pool.rs) with the number of partitions, the number of device streams, a `Clock` and a frame factory. Optionally set a frame capacity and a readiness callback.
 2. Join the pool to a lattice with `WorkPool::attached(&lattice, spec)`. `WorkPool::unattached(spec)` leaves its `sources()` to be driven by hand.
-3. Take a frame with `take_frame(data)`, and `offer(partition, frame)` it. A frame that implements `Deferrable` says what it waits for: a stream marker (`Wait::Stream`) or a time (`Wait::Until`). It runs when the wait is over.
+3. Take a frame with `take_frame(data)`, and `offer(partition, frame)` it, or `offer_by_hash(frame)` to let the frame's routing hash pick the partition. Your own frame types implement `Deferrable`. The pool is also a `FrameSink`: a frame of the pool's frame type that is offered to it lands on the partition its routing hash picks. A frame that implements `Deferrable` says what it waits for: a stream marker (`Wait::Stream`) or a time (`Wait::Until`). It runs when the wait is over.
 4. `close()` ends the pool. Later offers are refused.
 
 ## Contracts

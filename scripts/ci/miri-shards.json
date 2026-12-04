@@ -310,6 +310,14 @@
   ]
  },
  {
+  "name": "graph: work pool, single-threaded (3)",
+  "crate": "euhedral-graph",
+  "seeds": 1,
+  "commands": [
+   "cargo miri test -p euhedral-graph --test work_pool -- --exact an_offer_by_hash_or_through_the_sink_after_close_hands_the_frame_back_untouched the_frame_sink_hands_back_a_frame_of_another_type_untouched the_frame_sink_routes_a_frame_of_the_pools_type_by_its_hash with_one_partition_every_hash_lands_in_partition_zero the_hashes_at_each_partition_boundary_land_in_that_partition the_same_routing_hash_always_lands_in_the_same_partition a_frame_comes_out_of_the_partition_its_routing_hash_picks_not_its_id_hash"
+  ]
+ },
+ {
   "name": "gpu: single-threaded (1)",
   "crate": "euhedral-gpu",
   "seeds": 1,

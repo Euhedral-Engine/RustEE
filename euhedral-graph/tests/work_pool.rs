@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use euhedral_core::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
-use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
+use euhedral_core::generics::{FrameSink, LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_core::impls::{FrameFactory, Recycler};
 use euhedral_graph::testing::StepClock;
 use euhedral_graph::{Clock, Deferrable, Wait, WorkPool, WorkPoolError, WorkPoolSpec};
@@ -577,6 +577,153 @@ fn close_completes_every_source_once_and_is_idempotent() {
         rig.sinks
             .iter()
             .all(|sink| sink.completes.load(Ordering::SeqCst) == 1)
+    );
+}
+
+/// A frame of a type the pool does not take.
+#[derive(Debug)]
+struct Other(Gauge);
+
+impl Frame for Other {
+    fn do_finally(frame: TypedFrame<Self>) {
+        frame.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// A frame with no wait, placed by `hash`.
+fn routed(kit: &Kit, id: u64, hash: u64) -> TypedFrame<Job> {
+    let mut frame = kit.frame(id, None);
+    *frame.header_mut() = FrameHeader::new(hash);
+    frame
+}
+
+/// The ids each partition's source hands out, in partition order, pulling every source dry.
+fn pulled(pool: &WorkPool<u64, Job>) -> Vec<Vec<u64>> {
+    pool.sources()
+        .iter()
+        .map(|source| {
+            let mut ids = Vec::new();
+            source.pull(
+                &mut |frame| ids.push(frame.downcast_ref::<Job>().unwrap().id),
+                &mut |_| false,
+                u64::MAX,
+            );
+            ids
+        })
+        .collect()
+}
+
+#[test]
+fn the_same_routing_hash_always_lands_in_the_same_partition() {
+    let kit = Kit::new();
+    let pool = WorkPool::unattached(kit.spec(4, 0, Clock::wall())).unwrap();
+    for (round, hash) in [0, 1, 0x1234_5678_9abc_def0, u64::MAX / 3, u64::MAX]
+        .into_iter()
+        .enumerate()
+    {
+        let (first, second) = (2 * round as u64, 2 * round as u64 + 1);
+        pool.offer_by_hash(routed(&kit, first, hash)).unwrap();
+        pool.offer_by_hash(routed(&kit, second, hash)).unwrap();
+        let homes = pulled(&pool);
+        let home = |id| homes.iter().position(|ids| ids.contains(&id));
+        assert!(
+            home(first).is_some(),
+            "hash {hash:#x}: the first frame left no partition"
+        );
+        assert_eq!(home(first), home(second), "hash {hash:#x}");
+    }
+}
+
+#[test]
+fn the_hashes_at_each_partition_boundary_land_in_that_partition() {
+    let kit = Kit::new();
+    let pool = WorkPool::unattached(kit.spec(3, 0, Clock::wall())).unwrap();
+    // Partition 1 starts at 0x5555..56 and partition 2 at 0xAAAA..AB; the hash before each is the last of the one below.
+    let cases = [
+        (0x0, 0),
+        (0x5555_5555_5555_5555, 0),
+        (0x5555_5555_5555_5556, 1),
+        (0xAAAA_AAAA_AAAA_AAAA, 1),
+        (0xAAAA_AAAA_AAAA_AAAB, 2),
+        (u64::MAX, 2),
+    ];
+    for (id, (hash, partition)) in cases.into_iter().enumerate() {
+        let id = id as u64;
+        pool.offer_by_hash(routed(&kit, id, hash)).unwrap();
+        let homes = pulled(&pool);
+        assert_eq!(
+            homes[partition],
+            [id],
+            "hash {hash:#x} belongs to partition {partition}"
+        );
+    }
+}
+
+#[test]
+fn with_one_partition_every_hash_lands_in_partition_zero() {
+    let kit = Kit::new();
+    let pool = WorkPool::unattached(kit.spec(1, 0, Clock::wall())).unwrap();
+    for (id, hash) in [0, 1, u64::MAX / 2, u64::MAX].into_iter().enumerate() {
+        pool.offer_by_hash(routed(&kit, id as u64, hash)).unwrap();
+    }
+    assert_eq!(pulled(&pool), [vec![0, 1, 2, 3]]);
+}
+
+#[test]
+fn the_frame_sink_routes_a_frame_of_the_pools_type_by_its_hash() {
+    let kit = Kit::new();
+    let pool = WorkPool::unattached(kit.spec(3, 0, Clock::wall())).unwrap();
+    let sink: &dyn FrameSink = &pool;
+    sink.offer(routed(&kit, 7, 0xAAAA_AAAA_AAAA_AAAB).into_box())
+        .unwrap();
+    assert_eq!(pulled(&pool), [vec![], vec![], vec![7]]);
+}
+
+#[test]
+fn the_frame_sink_hands_back_a_frame_of_another_type_untouched() {
+    let kit = Kit::new();
+    let pool = WorkPool::unattached(kit.spec(2, 0, Clock::wall())).unwrap();
+    let finals: Gauge = Arc::new(AtomicU64::new(0));
+    let sink: &dyn FrameSink = &pool;
+    let other = TypedFrame::new(FrameHeader::new(9), Other(finals.clone())).into_box();
+    let back = sink.offer(other).unwrap_err();
+    assert!(back.is::<Other>(), "the frame is handed back as it was");
+    assert_eq!(finals.load(Ordering::SeqCst), 0, "no lifecycle method ran");
+}
+
+#[test]
+fn an_offer_by_hash_or_through_the_sink_after_close_hands_the_frame_back_untouched() {
+    let kit = Kit::new();
+    let pool = WorkPool::unattached(kit.spec(2, 0, Clock::wall())).unwrap();
+    pool.close();
+    let back = pool.offer_by_hash(routed(&kit, 3, 1 << 63)).unwrap_err();
+    assert_eq!(back.id, 3);
+    let sink: &dyn FrameSink = &pool;
+    let back = sink.offer(routed(&kit, 4, 0).into_box()).unwrap_err();
+    assert_eq!(back.downcast_ref::<Job>().unwrap().id, 4);
+    assert!(kit.seen.try_recv().is_err(), "no lifecycle method ran");
+}
+
+#[test]
+fn a_frame_comes_out_of_the_partition_its_routing_hash_picks_not_its_id_hash() {
+    let kit = Kit::new();
+    let pool = WorkPool::unattached(kit.spec(4, 0, Clock::wall())).unwrap();
+    let mut frame = kit.frame(1, None);
+    let id_hash = frame.header().id_hash();
+    // The partition of a hash with N = 4 is its top two bits. Find a seed whose routing hash picks another one.
+    let seed = (0u64..)
+        .find(|&seed| {
+            frame.header_mut().randomize_hash(seed);
+            frame.header().routing_hash() >> 62 != id_hash >> 62
+        })
+        .expect("some seed moves the frame to another partition");
+    let by_routing = (frame.header().routing_hash() >> 62) as usize;
+    pool.offer_by_hash(frame).unwrap();
+    let homes = pulled(&pool);
+    assert_eq!(
+        homes[by_routing],
+        [1],
+        "seed {seed}: the frame must come out of the partition its routing hash picks"
     );
 }
 
