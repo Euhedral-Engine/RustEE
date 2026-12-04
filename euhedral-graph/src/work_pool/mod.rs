@@ -8,6 +8,10 @@ pub use pool::{WorkPool, WorkPoolError, WorkPoolSpec};
 pub use source::{Readiness, WorkSource};
 pub use waiting::{Deferrable, Wait};
 
+#[cfg(test)]
+#[path = "../../tests/unit/work_pool.rs"]
+mod tests;
+
 /// Compiles and runs the examples in the module README as doctests.
 #[cfg(doctest)]
 #[doc = include_str!("README.md")]
