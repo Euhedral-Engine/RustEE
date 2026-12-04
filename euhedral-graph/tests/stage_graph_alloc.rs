@@ -1,21 +1,28 @@
 //! A stage graph's quantum allocates nothing after warm-up: its run, its frames, its markers and its external edges
 //! are pooled. This binary counts allocations only on threads that opt in via `CountGuard`, ignoring `libtest`'s
-//! harness thread and any unrelated threads; it still holds one test and runs alone.
+//! harness thread and any unrelated threads; it still holds one test and runs alone. The lanes are controlled, so a
+//! quantum's retirements are armed on them and handed back by the delivery, as a device's callback does.
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test fixture: the lane's armed retirements sit behind a lock"
+)]
 
 use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::impls::DefaultExecutor;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use euhedral_core::frames::{Failure, FrameBox};
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_graph::{
-    Clock, Completions, DEFAULT_RETRY_BACKSTOP, DeviceQueue, EdgeKind, ExternalEdge, GraphRuntime,
-    LaneId, LanePool, Marker, QuantumOutcome, QuantumRef, QueueId, Stage, StageCx, StageError,
-    StageGraph, StageGraphSpec, StageId, StageSpec, Submitted,
+    Clock, Completions, ControlError, DEFAULT_RETRY_BACKSTOP, DeviceQueue, EdgeKind, ExternalEdge,
+    GraphRuntime, LaneControl, LaneId, LanePool, Marker, QuantumOutcome, QuantumRef, QueueId,
+    RetireSlot, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageId, StageSpec,
+    Submitted,
 };
 
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
@@ -78,6 +85,9 @@ struct HandLane {
     id: QueueId,
     submitted: AtomicU64,
     completed: AtomicU64,
+    /// The retirements armed and not yet delivered.
+    slots: Mutex<Vec<Arc<RetireSlot>>>,
+    armed: AtomicUsize,
 }
 
 impl HandLane {
@@ -86,16 +96,25 @@ impl HandLane {
             id: QueueId::next(),
             submitted: AtomicU64::new(0),
             completed: AtomicU64::new(0),
+            slots: Mutex::new(Vec::new()),
+            armed: AtomicUsize::new(0),
         }
     }
 
     fn pending(&self) -> bool {
         self.completed.load(Ordering::Acquire) < self.submitted.load(Ordering::Acquire)
+            || !self.slots.lock().unwrap().is_empty()
     }
 
+    /// Completes the work, then delivers the retirements armed behind it, as the device's callback does.
     fn finish(&self) {
         self.completed
             .store(self.submitted.load(Ordering::Acquire), Ordering::Release);
+        loop {
+            let slot = self.slots.lock().unwrap().pop();
+            let Some(slot) = slot else { return };
+            slot.arrive(0);
+        }
     }
 }
 
@@ -110,6 +129,26 @@ impl DeviceQueue for HandLane {
 
     fn name(&self) -> &str {
         "hand"
+    }
+
+    fn control(&self) -> Option<&dyn LaneControl> {
+        Some(self)
+    }
+}
+
+impl LaneControl for HandLane {
+    fn await_marker(&self, _marker: Marker) -> Result<(), ControlError> {
+        Ok(())
+    }
+
+    fn notify_retired(&self, slot: &Arc<RetireSlot>) -> Result<(), ControlError> {
+        self.armed.fetch_add(1, Ordering::Relaxed);
+        self.slots.lock().unwrap().push(slot.clone());
+        Ok(())
+    }
+
+    fn confirm_retired(&self, _status: i32) -> Option<ControlError> {
+        None
     }
 }
 
@@ -322,6 +361,15 @@ fn a_quantum_allocates_nothing_after_warm_up() {
         "every quantum retired"
     );
     assert_eq!(world.graph.live(), 0);
+    assert!(
+        world
+            .hands
+            .iter()
+            .map(|h| h.armed.load(Ordering::Relaxed))
+            .sum::<usize>()
+            >= MEASURED as usize,
+        "every quantum armed a retirement on a controlled lane"
+    );
     assert_eq!(
         allocated, 0,
         "{allocated} allocations over {MEASURED} quanta of 4 stages, each with an external edge"

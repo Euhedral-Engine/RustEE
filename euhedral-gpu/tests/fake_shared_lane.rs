@@ -24,9 +24,9 @@ use euhedral_gpu::{
     POISONED_STATUS, SharedLanes, StreamOptions, open_shared_lanes,
 };
 use euhedral_graph::{
-    Clock, Completions, ControlError, DeviceQueue, EdgeKind, GraphRuntime, LaneControl, LaneId,
-    Marker, QuantumOutcome, RetireSlot, Stage, StageCx, StageError, StageGraph, StageGraphSpec,
-    StageSpec, Submitted,
+    Clock, Completions, ControlError, DeviceQueue, EdgeKind, GraphRuntime, HostCompletion,
+    HostFire, LaneControl, LaneId, Marker, QuantumOutcome, RetireSlot, Stage, StageCx, StageError,
+    StageGraph, StageGraphSpec, StageSpec, Submitted,
 };
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -400,6 +400,8 @@ struct Launches {
     holds: Option<Arc<AtomicUsize>>,
     runs: Arc<AtomicUsize>,
     hooks: Arc<AtomicUsize>,
+    /// When set, the stage also has host work, and keeps its fire here for the test to fire.
+    host: Arc<Mutex<Option<Vec<HostFire>>>>,
 }
 
 impl Stage<Batch, FakeQueue> for Launches {
@@ -425,7 +427,16 @@ impl Stage<Batch, FakeQueue> for Launches {
                 if let Some(count) = &self.holds {
                     lock(&q.held).push(Counted(count.clone()));
                 }
-                Ok(Submitted::marker(marker))
+                let mut host = lock(&self.host);
+                let Some(fires) = host.as_mut() else {
+                    return Ok(Submitted::marker(marker));
+                };
+                let (completion, fire) = HostCompletion::new();
+                fires.push(fire);
+                Ok(Submitted {
+                    marker: Some(marker),
+                    completion: Some(completion),
+                })
             }
             Err(GpuError::Busy) => Err(StageError::Retry),
             Err(e) => Err(StageError::Corrupt(e.to_string())),
@@ -452,6 +463,7 @@ struct Fixture {
     runs: Arc<AtomicUsize>,
     hooks: Arc<AtomicUsize>,
     held: Arc<AtomicUsize>,
+    host: Arc<Mutex<Option<Vec<HostFire>>>>,
 }
 
 impl Fixture {
@@ -559,6 +571,7 @@ fn fixture(
     let runs = Arc::new(AtomicUsize::new(0));
     let hooks = Arc::new(AtomicUsize::new(0));
     let held = Arc::new(AtomicUsize::new(0));
+    let host: Arc<Mutex<Option<Vec<HostFire>>>> = Arc::default();
     let impls = stages
         .iter()
         .map(|_| {
@@ -568,6 +581,7 @@ fn fixture(
                 holds: Some(held.clone()),
                 runs: runs.clone(),
                 hooks: hooks.clone(),
+                host: host.clone(),
             }) as Arc<dyn Stage<Batch, FakeQueue>>
         })
         .collect();
@@ -601,6 +615,7 @@ fn fixture(
         runs,
         hooks,
         held,
+        host,
     }
 }
 
@@ -778,6 +793,38 @@ fn a_quantum_concludes_once_from_the_retire_callback_after_the_work_before_it() 
     assert_eq!(f.hooks.load(Ordering::SeqCst), 1);
     f.settle();
     assert_eq!(lock(&f.retired).len(), 1, "concluded once");
+}
+
+/// A quantum with host work concludes once, after the device's callback and the host fire, in either order. (Fails if
+/// the retirement or the fire concludes the quantum alone.)
+#[test]
+fn a_quantum_with_host_work_concludes_after_the_callback_and_the_fire_in_either_order() {
+    for fire_first in [true, false] {
+        let f = fixture(1024, &[vec![LaneId(0)]], &[], kernel);
+        *lock(&f.host) = Some(Vec::new());
+        f.start(1);
+        f.pump_without_completions();
+        let fire = lock(&f.host)
+            .as_mut()
+            .unwrap()
+            .pop()
+            .expect("the stage ran");
+        if fire_first {
+            fire.fire();
+            f.pump_without_completions();
+            assert!(lock(&f.retired).is_empty(), "the device work is not done");
+            f.conclude_without_completions();
+        } else {
+            while f.gpu.step() {}
+            f.pump_without_completions();
+            assert!(lock(&f.retired).is_empty(), "the host work is not done");
+            fire.fire();
+            f.conclude_without_completions();
+        }
+        assert_eq!(*lock(&f.retired), [(1, QuantumOutcome::Completed)]);
+        f.settle();
+        assert_eq!(lock(&f.retired).len(), 1, "concluded once");
+    }
 }
 
 /// A device fault reaches the quantum through the callback's status alone, as `DeviceFailed`, once.

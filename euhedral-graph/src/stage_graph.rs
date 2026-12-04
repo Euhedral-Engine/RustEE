@@ -887,7 +887,7 @@ impl<Q> std::error::Error for StartError<Q> {
 /// - A graph ends with [`complete`](Self::complete) (at once), [`complete_gracefully`](Self::complete_gracefully)
 ///   (running quanta retire first) or [`kill`](Self::kill) (running quanta end killed); each is thread safe.
 /// - Each quantum counts its published frames, armed completion edges, host completions and incoming external edges. At zero
-///   no stage can run again; the quantum's retirement boundary is armed with [`Completions`] (Java `quiesce`: the
+///   no stage can run again; the quantum's retirement boundary is armed (Java `quiesce`: the
 ///   lanes it used join a retire lane (one it used) on the device and one retirement is armed there; lanes with no control
 ///   get one completion per lane). The retirement frame runs each attempted stage's [`Stage::retired`] hook and hands
 ///   the quantum and its [`QuantumOutcome`] to `retire`. A quantum that touched no lane (see the module's conclude

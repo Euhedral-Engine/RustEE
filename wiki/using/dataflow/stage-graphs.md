@@ -37,6 +37,7 @@ Inside `Stage::run(&self, quantum: &Q, cx: &StageCx<'_, L>) -> Result<Submitted,
 2. **Cancellation.** Setting the `Arc<AtomicBool>` passed to `start` skips unrun stages, waits for submitted work to finish, runs `Stage::abandoned` on unsubmitted stages, and retires the quantum with `QuantumOutcome::Killed`.
 3. **Retirement.** `retire(quantum, outcome)` runs once, after every `Stage::retired` hook. A device fault yields `QuantumOutcome::DeviceFailed`. `retire` never runs inside the `Drop` of a `QuantumRef`, except after `complete`.
 4. **Ending a graph.** After `complete_gracefully()`, `start` returns the quantum untouched with `GraphError::Closed` and the quanta already started run to their retirement. `complete()` ends the graph at once, and a quantum still running may never retire. `kill()` stops every stage and retires each running quantum as `Killed`, then completes the graph. All three are thread safe.
+5. **A frame the ended graph refuses.** After `complete()`, a retirement the device delivers late is refused by the graph. Register `StageGraph::on_stranded(handler)` once to receive it as an opaque `Stranded`: the handler runs on the device's callback thread, so it only keeps the value and drops it later, on a thread that may make driver calls and run hooks; dropping it ends its quantum as `DeviceFailed`. With no handler the frame is kept and its quantum never retires. `on_stranded` is thread safe.
 
 ## Shutdown
 
