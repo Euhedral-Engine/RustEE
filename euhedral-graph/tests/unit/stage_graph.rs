@@ -1,6 +1,6 @@
 //! A graph's frame steps from stage to stage and parks for its waits in place.
 
-use super::tests::{Act, GateAct, Harness, alive, hooks, lock, run_frame};
+use super::tests::{Act, Event, GateAct, Harness, alive, hooks, lock, run_frame};
 use super::{
     ExternalEdge, GraphError, QuantumOutcome, Stage, StageCx, StageError, StageGraph,
     StageGraphSpec, StageId, StageSpec, Submitted,
@@ -754,4 +754,104 @@ fn a_killed_completion_leaves_the_heap_before_its_marker_and_the_quantum_waits_f
     assert_eq!(h.abandoned(1), [1]);
     assert_eq!(h.retired(1), [QuantumOutcome::Killed]);
     assert_eq!(graph.live(), 0);
+}
+
+#[test]
+fn an_ordered_stages_completions_release_its_successors_in_quantum_order_across_lanes() {
+    let h = Harness::new(2);
+    let graph = h.graph(
+        &[
+            (Some(0x50e1), &[0, 1], Act::Submit),
+            (Some(0xdec0), &[], Act::Cpu),
+        ],
+        &[(0, 1, Completion)],
+    );
+    for q in 1..=4 {
+        let _ = graph.start(q, alive(), Vec::new());
+    }
+    h.pump();
+    // The later quanta's work is reached first.
+    h.hands[1].finish();
+    h.pump();
+    h.finish_lanes();
+    h.pump();
+    let order: Vec<u64> = h
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::Ran { q, stage: 1, .. } => Some(q),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(order, [1, 2, 3, 4]);
+}
+
+/// Starts a quantum whose stage frame has run into a pool that was forced complete before its boundary parked.
+fn forced_complete_while_a_boundary_parks(reached: bool) -> (Harness, Arc<StageGraph<u64>>) {
+    let h = Harness::new(1);
+    let graph = h.graph(&[(None, &[0], Act::Submit)], &[]);
+    if reached {
+        h.hands[0].reach(u64::MAX);
+    }
+    let _ = graph.start(1, alive(), Vec::new());
+    let frame = h.next_frame().expect("the stage's frame");
+    graph.complete();
+    run_frame(frame);
+    (h, graph)
+}
+
+#[test]
+fn a_frame_a_forced_complete_refuses_keeps_its_quantum_while_its_marker_is_unreached() {
+    let (h, graph) = forced_complete_while_a_boundary_parks(false);
+    assert!(
+        h.retired(1).is_empty(),
+        "the device may still use what it holds"
+    );
+    assert_eq!(graph.live(), 1);
+    assert_eq!(
+        h.runtime
+            .completions
+            .leaked_unreached()
+            .load(Ordering::Acquire),
+        1
+    );
+}
+
+#[test]
+fn a_frame_a_forced_complete_refuses_fails_its_quantum_once_its_marker_is_reached() {
+    let (h, graph) = forced_complete_while_a_boundary_parks(true);
+    assert!(matches!(
+        h.retired(1)[..],
+        [QuantumOutcome::DeviceFailed { .. }]
+    ));
+    assert_eq!(graph.live(), 0);
+    assert_eq!(
+        h.runtime
+            .completions
+            .leaked_unreached()
+            .load(Ordering::Acquire),
+        0
+    );
+}
+
+#[test]
+fn an_external_edge_does_not_wait_for_a_marker_of_another_pools_lane() {
+    let other = Harness::new(1);
+    let earlier = other.graph(&[(None, &[0], Act::Submit)], &[]);
+    let from = earlier.start(1, alive(), Vec::new()).unwrap();
+    other.pump();
+    let h = Harness::new(1);
+    let graph = h.graph(&[(None, &[0], Act::Submit)], &[]);
+    let edge = ExternalEdge {
+        from,
+        from_stage: StageId(0),
+        to_stage: StageId(0),
+        kind: Completion,
+    };
+    let _ = graph.start(1, alive(), vec![edge]).unwrap();
+    h.pump();
+    assert_eq!(h.ran(1), [0], "the other pool's marker is not waited for");
+    h.finish_lanes();
+    h.pump();
+    assert_eq!(h.retired(1), [QuantumOutcome::Completed]);
 }

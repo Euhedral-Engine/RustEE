@@ -1501,6 +1501,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         }
         let completions = &self.core.runtime.completions;
         match wait {
+            Wait::Marker(marker) => frame_back(completions.after_marker(*marker, frame)),
             Wait::Retired(cell) => frame_back(completions.after_retired(cell.clone(), frame)),
             Wait::Host => frame_back(completions.after_wake(host.clone(), frame)),
             Wait::MarkerHost(marker) => frame_back(completions.after(
@@ -1528,6 +1529,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
     fn unreached(&self, wait: &Wait, host: &HostBack) -> bool {
         let completions = &self.core.runtime.completions;
         match wait {
+            Wait::Marker(marker) => !completions.reached(*marker),
             Wait::Retired(cell) => !cell.arrived(),
             Wait::Host => host_pending(host),
             Wait::MarkerHost(marker) => !completions.reached(*marker) || host_pending(host),
@@ -2734,6 +2736,9 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
                     Wait::Retired(cell)
                 }))
             }
+            (Some(marker), false) if self.core.spec.stages[stage.0].ordered.is_some() => {
+                Some(Waiting::Poller(Wait::Marker(marker)))
+            }
             (Some(marker), false) => Some(Waiting::Marker(marker)),
             (Some(marker), true) => Some(Waiting::Poller(Wait::MarkerHost(marker))),
             (None, true) => Some(Waiting::Poller(Wait::Host)),
@@ -3433,12 +3438,21 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
                 (slot.to_stage, slot.kind, slot.markers.read(Vec::len))
             })
         };
-        if kind == EdgeKind::Completion && count > 0 && !self.halted() {
+        // A marker of another pool's lane is none of this one's, and is not waited for.
+        // SAFETY: as above.
+        let valid = unsafe {
+            self.ext.read(|ext| {
+                ext.active[index]
+                    .markers
+                    .read(|m| m.iter().filter(|&&m| self.is_lane_marker(m)).count())
+            })
+        };
+        if kind == EdgeKind::Completion && valid > 0 && !self.halted() {
             // The edge's live count passes to the frames that arrive once the markers are reached.
             // SAFETY: as above.
             unsafe {
                 self.ext
-                    .read(|ext| ext.active[index].left.store(count, Ordering::Release))
+                    .read(|ext| ext.active[index].left.store(valid, Ordering::Release))
             };
             for at in 0..count {
                 // SAFETY: as above.
@@ -3446,6 +3460,9 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
                     self.ext
                         .read(|ext| ext.active[index].markers.read(|m| m[at]))
                 };
+                if !self.is_lane_marker(marker) {
+                    continue;
+                }
                 self.send(
                     Kind::External(index),
                     self.header(None, true),
@@ -3592,6 +3609,8 @@ impl Kind {
 /// What a frame waits for in the completions' poll before its work.
 #[derive(Clone)]
 enum Wait {
+    /// A marker is reached: an ordered stage's completion, which the poll releases in registration order.
+    Marker(Marker),
     /// A lane's retirement arrived.
     Retired(Arc<RetireCell>),
     /// The frame's own host completion is ready.
@@ -3641,7 +3660,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Deferrable for
         }
     }
 
-    /// A lane query that panics counts as ready: the frame runs, and the device work it stands for is judged there.
+    /// A lane query that panics counts as not ready: the frame waits for the next check.
     fn is_ready(&self, now: Instant) -> bool {
         let step = self.stepper();
         catch_unwind(AssertUnwindSafe(|| match (step.marker, step.not_before) {
@@ -3653,7 +3672,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Deferrable for
         }))
         .unwrap_or_else(|panic| {
             crate::completions::log_and_drop_panic("a frame's ready check", panic);
-            true
+            false
         })
     }
 }
@@ -3866,8 +3885,18 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Stepper for Gr
             return;
         };
         let Some(wait) = step.wait.take() else {
-            // A pool that was forced complete takes no more frames: this one is dropped plainly.
-            drop(run.core.pool.offer_by_hash(frame));
+            // A pool that was forced complete takes no more frames: a refused frame is leaked while its marker may
+            // still be in use, else dropped.
+            let Err(frame) = run.core.pool.offer_by_hash(frame) else {
+                return;
+            };
+            if frame.stepper().marker.is_some_and(|marker| {
+                !catch_unwind(AssertUnwindSafe(|| run.core.runtime.lanes.reached(marker)))
+                    .unwrap_or(false)
+            }) {
+                run.count_leak();
+                mem::forget(frame);
+            }
             return;
         };
         let Err(frame) = run.register(&wait, &host, frame.into_box()) else {
@@ -4299,7 +4328,11 @@ mod tests {
         // The stage ran, and its completion frame waits for the marker.
         h.pump();
         assert_eq!(h.ran(1), [0]);
+        // The query panics while the work is not done: the wait holds.
         h.hands[0].panics.store(true, Ordering::Release);
+        h.pump();
+        assert_eq!(h.ran(1).len(), 1, "nothing ran on unfinished device work");
+        assert!(h.retired(1).is_empty(), "the quantum waits for the marker");
         h.finish_lanes();
         h.pump();
         assert!(
@@ -4318,7 +4351,11 @@ mod tests {
         // The stage ran, and the quantum's boundary waits for the lane's marker.
         h.pump();
         assert_eq!(h.ran(1), [0]);
+        // The query panics while the work is not done: the wait holds.
         h.hands[0].panics.store(true, Ordering::Release);
+        h.pump();
+        assert_eq!(h.ran(1).len(), 1, "nothing ran on unfinished device work");
+        assert!(h.retired(1).is_empty(), "the quantum waits for the marker");
         h.finish_lanes();
         h.pump();
         assert!(
@@ -4574,7 +4611,7 @@ mod tests {
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
-    enum Event {
+    pub(super) enum Event {
         Ran {
             q: u64,
             stage: usize,
@@ -5013,7 +5050,7 @@ mod tests {
             self.hands.iter().for_each(|h| h.finish());
         }
 
-        fn events(&self) -> Vec<Event> {
+        pub(super) fn events(&self) -> Vec<Event> {
             lock(&self.log).clone()
         }
 
