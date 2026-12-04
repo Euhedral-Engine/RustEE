@@ -4,6 +4,7 @@ mod pool;
 mod source;
 mod waiting;
 
+pub(crate) use pool::DEFAULT_CHUNK;
 pub use pool::{WorkPool, WorkPoolError, WorkPoolSpec};
 pub use source::{Readiness, WorkSource};
 pub use waiting::{Deferrable, Wait};
