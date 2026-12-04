@@ -48,8 +48,8 @@
 //!     quantum's stage releasing its pin, a gate failed from outside, the arrival of an external edge, or a drop inside
 //!     another quantum's `retire`. `retire` runs on the thread that took that frame, never inside the call that
 //!     dropped the hold, so a `retire` that panics or drops further references stays on its own frame and a chain of
-//!     quanta that hold one another concludes one frame at a time. A frame a completed graph refuses is dropped,
-//!     and its drop fails the quantum, which retires inside that drop.
+//!     quanta that hold one another concludes one frame at a time. A frame a completed graph refuses goes to the dead-letter
+//!     handle, else it is stranded: nothing ends the quantum on it.
 //! - **A `retire` that panics.** Java's `conclude` catches it and records it on the quantum. Here the outcome is
 //!   `retire`'s argument, so the quantum has concluded (its run is pooled again and its counts are dropped) when the
 //!   panic leaves it, and the panic is rethrown to the executor that ran the frame that concluded the quantum.
@@ -76,9 +76,7 @@ use std::time::{Duration, Instant};
 
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::flow_control::RoutingPolicy;
-use euhedral_core::frames::{
-    FrameBox, FrameError, FrameHeader, NextStep, StepFrame, Stepper, TypedFrame,
-};
+use euhedral_core::frames::{FrameError, FrameHeader, NextStep, StepFrame, Stepper, TypedFrame};
 use euhedral_core::generics::{FrameSink, LatticeSource};
 use euhedral_core::impls::{FrameFactory, Recycler};
 use euhedral_core::ingest::DeadLetterHandle;
@@ -1232,7 +1230,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
     ///
     /// `stages[i]` implements `spec.stages()[i]`. `retire` runs once per quantum, in a frame, after its boundary: the
     /// retirement's frame, or for a quantum that touched no lane its own last frame, or else one pooled frame (the
-    /// conclude rule in the module documentation). It never runs inside the call that drops a [`QuantumRef`], except after [`complete`](Self::complete).
+    /// conclude rule in the module documentation). It never runs inside the call that drops a [`QuantumRef`].
     /// [`GraphError::Pool`] if the work pool cannot be built, [`GraphError::RunCapacity`] if the run count is refused, and [`GraphError::Closed`] if the lattice took no sources.
     pub fn new(
         spec: StageGraphSpec,
@@ -1413,10 +1411,9 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
         self.core.pool.complete_gracefully();
     }
 
-    /// Sets where a frame goes that the graph refuses after a forced [`complete`](Self::complete): a retirement the
-    /// device hands back late, host work that fires late, a frame that waits for a marker. The handler of `handle`
-    /// runs on a lattice worker, which may end the quantum there. Without a dead-letter handle, a frame refused after
-    /// a forced complete is let go. If the handle's queue is completed before the work it covers, the frames it refuses are
+    /// Sets where a frame goes that the graph refuses after a forced [`complete`](Self::complete): any frame refused
+    /// after it. The handler of `handle` runs on a lattice worker, which may end the quantum there. Without a
+    /// dead-letter handle, such a frame is let go. If the handle's queue is completed before the work it covers, the frames it refuses are
     /// leaked. Once; hands the handle back if one is set. Thread safe.
     ///
     /// # Errors
@@ -1443,12 +1440,11 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Core<Q, L> {
         self.seeds.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Queues the frame of `work` through the pool's router. A completed pool hands the frame back: dropping it gives
-    /// its work up.
+    /// Queues the frame of `work` through the pool's router. A frame a completed pool refuses is stranded.
     fn publish(&self, work: Work<Q, L>) {
         let frame = self.pool.take_frame(work);
         if let Err(refused) = self.pool.offer_by_hash(frame) {
-            drop(refused);
+            self.pool.strand(refused.into_box());
         }
     }
 }
@@ -1528,14 +1524,6 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
                 stage,
                 StageError::Fatal("the stage's host work was dropped without firing".into()),
             );
-        }
-    }
-
-    /// A frame the completed graph refuses: it goes to the dead-letter handle when one is set, on a lattice worker.
-    /// Otherwise it is let go, and nothing runs on this thread.
-    fn strand(&self, frame: FrameBox) {
-        if let Err(frame) = self.core.pool.strand(frame) {
-            mem::forget(frame);
         }
     }
 }
@@ -3604,7 +3592,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GraphStep<Q, L
     }
 
     /// Hands a frame that waits for no host work to its retirement slot or, for a marker or a time, back through the
-    /// pool's router. A frame the pool refuses is stranded (`Run::strand`), whichever thread hands it over: nothing
+    /// pool's router. A frame the pool refuses is stranded (`GraphWorkPool::strand`), whichever thread hands it over: nothing
     /// here ends a quantum on it.
     fn route(mut frame: TypedFrame<GraphFrame<Q, L>>) {
         let step = frame.stepper_mut();
@@ -3621,7 +3609,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GraphStep<Q, L
         let Err(frame) = run.core.pool.offer_by_hash(frame) else {
             return;
         };
-        run.strand(frame.into_box());
+        run.core.pool.strand(frame.into_box());
     }
 
     /// Waits for progress on any lane, or the backstop.
@@ -4096,6 +4084,7 @@ mod loom_tests {
 /// the graph's source.
 #[cfg(all(test, not(loom)))]
 mod tests {
+    use euhedral_core::frames::FrameBox;
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64};
     use std::sync::{Barrier, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
