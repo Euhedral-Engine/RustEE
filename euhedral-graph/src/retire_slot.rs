@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use euhedral_core::frames::FrameBox;
 
-use crate::sync::{AtomicU64, Ordering, Owned};
-use crate::take_all::{Link, Linked, Sealed, TakeAllStack};
+use crate::sync::{AtomicU64, Ordering};
+use euhedral_data_structures::sync::{Link, Linked, Owned, Sealed, TakeAllStack};
 
 /// Where the frame a retirement's slot holds goes once the retirement arrived.
 pub trait RetireTarget: Send + Sync {
@@ -68,7 +68,7 @@ impl RetireSlot {
     pub fn arrive(&self, status: i32) {
         self.status
             .store(u64::from(status as u32), Ordering::Relaxed);
-        for node in self.stack.seal(Sealed::Submitted) {
+        for node in self.stack.seal(Sealed::Delivered) {
             // SAFETY: the seal gave this thread the node, which the parker wrote before its push published it.
             let parked = unsafe { node.as_ref().held.write(Option::take) };
             let (frame, target) = parked.expect("a node in the stack holds its frame");
@@ -108,9 +108,15 @@ impl RetireSlot {
             .map(|_| self.status.load(Ordering::Relaxed) as u32 as i32)
     }
 
-    /// Readies the slot for another retirement. Only once the last one arrived and was settled, or never armed.
-    pub(crate) fn rearm(&self) {
-        self.stack.reopen();
+    /// Readies the slot for another retirement.
+    ///
+    /// # Safety
+    ///
+    /// The last retirement arrived and was settled (its seal took the nodes), or none was ever armed, and no thread
+    /// uses the slot meanwhile.
+    pub(crate) unsafe fn rearm(&self) {
+        // SAFETY: the caller's contract.
+        unsafe { self.stack.reopen() };
     }
 }
 

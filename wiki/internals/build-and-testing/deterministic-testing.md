@@ -41,10 +41,10 @@ Lock-free primitives swap `std::sync::atomic` and `std::cell::UnsafeCell` for `l
 
 ```sh
 RUSTFLAGS="--cfg loom" mise exec -- cargo test -p euhedral-data-structures --release --lib -- \
-  sync::claim_cell::loom queues::chunk::loom
+  sync::claim_cell::loom sync::take_all::loom queues::chunk::loom
 
 RUSTFLAGS="--cfg loom" mise exec -- cargo test -p euhedral-graph --release --lib -- \
-  sequencer::loom stage_graph::loom take_all::loom lanes::loom
+  sequencer::loom stage_graph::loom lanes::loom
 
 RUSTFLAGS="--cfg loom" mise exec -- cargo test -p euhedral-gpu --release --lib -- \
   ring::loom instances::loom handles::loom

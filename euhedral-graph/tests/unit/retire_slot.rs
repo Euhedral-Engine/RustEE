@@ -89,11 +89,13 @@ mod single {
         let probe = Probe::new(&slot);
         park(&slot, probe.clone());
         slot.arrive(0);
-        slot.rearm();
+        // SAFETY: the arrival was settled and the test is the only user.
+        unsafe { slot.rearm() };
         assert!(!slot.arrived());
         assert_eq!(slot.status(), None);
         slot.arrive(0);
-        slot.rearm();
+        // SAFETY: the arrival was settled and the test is the only user.
+        unsafe { slot.rearm() };
         park(&slot, probe.clone());
         assert_eq!(
             probe.handed(),

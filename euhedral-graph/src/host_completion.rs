@@ -9,7 +9,7 @@ use std::fmt;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
-use crate::take_all::{Link, Linked, Sealed, TakeAllStack};
+use euhedral_data_structures::sync::{Link, Linked, Sealed, TakeAllStack};
 
 /// What runs, on the thread that fires, when the host work is done. Gets the cell back to ask whether it failed.
 pub(crate) type Resume = Box<dyn FnOnce(Arc<HostCell>) + Send>;
@@ -26,8 +26,8 @@ unsafe impl Linked for Parked {
     }
 }
 
-/// The meeting point of a stage's host work and the frame that waits for it, in either order: sealed `Submitted` when
-/// the work fired, `Swept` when its handle was dropped unfired.
+/// The meeting point of a stage's host work and the frame that waits for it, in either order: sealed `Delivered` when
+/// the work fired, `Abandoned` when its handle was dropped unfired.
 pub(crate) struct HostCell {
     parked: TakeAllStack<Parked>,
 }
@@ -63,7 +63,7 @@ impl HostCell {
 
     /// Whether the handle was dropped without firing.
     pub(crate) fn failed(&self) -> bool {
-        self.parked.sealed() == Some(Sealed::Swept)
+        self.parked.sealed() == Some(Sealed::Abandoned)
     }
 }
 
@@ -104,7 +104,7 @@ impl HostFire {
     /// returns. After a forced `complete()` of the graph the quantum is stranded and the fire runs nothing of it.
     pub fn fire(mut self) {
         if let Some(cell) = self.0.take() {
-            cell.settle(Sealed::Submitted);
+            cell.settle(Sealed::Delivered);
         }
     }
 }
@@ -112,7 +112,7 @@ impl HostFire {
 impl Drop for HostFire {
     fn drop(&mut self) {
         if let Some(cell) = self.0.take() {
-            cell.settle(Sealed::Swept);
+            cell.settle(Sealed::Abandoned);
         }
     }
 }

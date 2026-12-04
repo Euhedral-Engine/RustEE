@@ -1,9 +1,10 @@
 [
  {
-  "name": "data-structures: single-threaded claims",
+  "name": "data-structures: single-threaded claims and take-all stack",
   "crate": "euhedral-data-structures",
   "seeds": 1,
   "commands": [
+   "cargo miri test -p euhedral-data-structures --lib -- sync::take_all:: --skip sync::take_all::tests::pushes_racing_a_seal_are_either_taken_or_handed_back",
    "cargo miri test -p euhedral-data-structures --lib -- sync::claim_cell --skip sync::claim_cell::tests::a_second_claim_fails_while_the_first_is_held --skip sync::claim_cell::tests::a_wakeup_set_before_a_failed_claim_is_seen_after_the_holders_release --skip sync::claim_cell::tests::claims_from_8_threads_never_overlap --skip sync::claim_cell::tests::writes_under_one_claim_are_seen_by_the_next"
   ]
  },
@@ -12,7 +13,7 @@
   "crate": "euhedral-data-structures",
   "seeds": 4,
   "commands": [
-   "cargo miri test -p euhedral-data-structures --lib -- --exact sync::claim_cell::tests::a_second_claim_fails_while_the_first_is_held sync::claim_cell::tests::claims_from_8_threads_never_overlap sync::claim_cell::tests::writes_under_one_claim_are_seen_by_the_next"
+   "cargo miri test -p euhedral-data-structures --lib -- --exact sync::claim_cell::tests::a_second_claim_fails_while_the_first_is_held sync::claim_cell::tests::claims_from_8_threads_never_overlap sync::take_all::tests::pushes_racing_a_seal_are_either_taken_or_handed_back sync::claim_cell::tests::writes_under_one_claim_are_seen_by_the_next"
   ]
  },
  {
@@ -217,13 +218,12 @@
   ]
  },
  {
-  "name": "graph: single-threaded (3b), sequencer and take_all",
+  "name": "graph: single-threaded (3b), sequencer",
   "crate": "euhedral-graph",
   "seeds": 1,
   "commands": [
    "cargo miri test -p euhedral-graph --lib -- sequencer::tests --skip sequencer::tests::offers_from_many_threads_conclude_in_the_order_they_were_offered --skip sequencer::tests::slots_completed_on_many_threads_conclude_once_each_in_order_on_one_thread_at_a_time",
    "cargo miri test -p euhedral-graph --test sequencer_tickets -- --skip a_ticket_reused_across_threads_concludes_in_order",
-   "cargo miri test -p euhedral-graph --lib -- take_all:: --skip take_all::tests::pushes_racing_a_seal_are_either_taken_or_handed_back",
    "cargo miri test -p euhedral-graph --lib -- retire_slot::tests",
    "cargo miri test -p euhedral-graph --lib -- stage_graph::stepping::"
   ]
@@ -274,7 +274,7 @@
   "crate": "euhedral-graph",
   "seeds": 4,
   "commands": [
-   "cargo miri test -p euhedral-graph --lib -- --exact sequencer::tests::slots_completed_on_many_threads_conclude_once_each_in_order_on_one_thread_at_a_time take_all::tests::pushes_racing_a_seal_are_either_taken_or_handed_back stage_graph::tests::a_diamond_on_8_workers_runs_the_join_with_every_input stage_graph::tests::concurrent_incoming_edges_publish_the_join_exactly_once stage_graph::tests::the_first_failure_wins_among_8_failing_stages stage_graph::tests::a_stage_held_at_its_gate_runs_when_the_gate_is_released_from_another_thread stage_graph::tests::gates_released_from_four_threads_at_once_publish_each_stage_and_the_join_once stage_graph::tests::a_gate_taken_in_run_holds_the_stage_until_a_release_from_another_thread_runs_it_once_more stage_graph::tests::a_gate_taken_in_run_by_four_stages_and_released_from_four_threads_at_once_runs_each_once_more_and_the_join_once stage_graph::tests::a_gate_taken_in_run_released_by_a_racing_thread_runs_the_stage_once_more_whoever_is_first",
+   "cargo miri test -p euhedral-graph --lib -- --exact sequencer::tests::slots_completed_on_many_threads_conclude_once_each_in_order_on_one_thread_at_a_time stage_graph::tests::a_diamond_on_8_workers_runs_the_join_with_every_input stage_graph::tests::concurrent_incoming_edges_publish_the_join_exactly_once stage_graph::tests::the_first_failure_wins_among_8_failing_stages stage_graph::tests::a_stage_held_at_its_gate_runs_when_the_gate_is_released_from_another_thread stage_graph::tests::gates_released_from_four_threads_at_once_publish_each_stage_and_the_join_once stage_graph::tests::a_gate_taken_in_run_holds_the_stage_until_a_release_from_another_thread_runs_it_once_more stage_graph::tests::a_gate_taken_in_run_by_four_stages_and_released_from_four_threads_at_once_runs_each_once_more_and_the_join_once stage_graph::tests::a_gate_taken_in_run_released_by_a_racing_thread_runs_the_stage_once_more_whoever_is_first",
    "cargo miri test -p euhedral-graph --test sequencer_tickets -- --exact a_ticket_reused_across_threads_concludes_in_order"
   ]
  },

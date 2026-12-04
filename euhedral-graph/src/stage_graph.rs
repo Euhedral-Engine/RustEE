@@ -11,8 +11,8 @@
 //! - **The first cause** of a quantum not completing is set by one compare-and-swap (Java `failure.compareAndSet`).
 //! - **A stage's output markers** are written by the stage and read by its successors after their final arrival
 //!   (Java's plain `marker` and `lane`); a stage merges its inputs from its predecessors when it runs.
-//! - **External edges** wait on a closable stack per stage (Java `StageFrame.externals`), sealed `Submitted` when the
-//!   stage submitted and `Swept` when its quantum quiesced without it. Each external edge also holds one live count on
+//! - **External edges** wait on a closable stack per stage (Java `StageFrame.externals`), sealed `Delivered` when the
+//!   stage submitted and `Abandoned` when its quantum quiesced without it. Each external edge also holds one live count on
 //!   its target quantum from [`StageGraph::start`] until it arrives -- or, for an [`EdgeKind::Completion`] edge with
 //!   upstream markers whose target is unhalted at arrival, until its killable marker frames finish (waiting for marker
 //!   completion while the target is unkilled, or canceling immediately without waiting for unreached upstream markers
@@ -63,7 +63,7 @@
 )]
 
 use euhedral_data_structures::pool::{PoolCapacityError, PoolRecycler, SharedPool};
-use euhedral_data_structures::sync::HotScope;
+use euhedral_data_structures::sync::{HotScope, Link, Linked, Owned, Sealed, TakeAllStack};
 use std::collections::VecDeque;
 use std::fmt;
 use std::mem;
@@ -88,8 +88,7 @@ use crate::host_completion::HostCell;
 pub use crate::host_completion::{HostCompletion, HostFire};
 use crate::lanes::{DeviceQueue, LaneId, LanePool, Marker};
 use crate::retire_slot::RetireSlot;
-use crate::sync::{AtomicU64, AtomicUsize, Ordering, Owned};
-use crate::take_all::{Link, Linked, Sealed, TakeAllStack};
+use crate::sync::{AtomicU64, AtomicUsize, Ordering};
 use crate::work_pool::{DEFAULT_CHUNK, Deferrable, Wait as PoolWait, WorkPool, WorkPoolSpec};
 
 /// A stage's index in its [`StageGraphSpec`].
@@ -546,7 +545,7 @@ pub trait Stage<Q, L: DeviceQueue + ?Sized = dyn DeviceQueue>: Send + Sync {
     /// - Combined in `StageGraph`: [`StageGraph::start`] initializes the quantum's atomic live count (`Release`) with
     ///   one hold per incoming [`ExternalEdge`] before offering any root frame or subscribing any edge; each upstream
     ///   stage's intrusive `TakeAllStack` delivers every subscribed edge exactly once via its winning `AcqRel` seal
-    ///   (`Submitted` on submission, or `Swept` at quiesce after the upstream quantum's own `abandoned` hooks) or
+    ///   (`Delivered` on submission, or `Abandoned` at quiesce after the upstream quantum's own `abandoned` hooks) or
     ///   immediate `Err` refusal; that edge's live hold is dropped (`AcqRel` `fetch_sub`) only after arrival (or, for
     ///   an [`EdgeKind::Completion`] edge with upstream markers whose target is unhalted at arrival, after its last
     ///   killable marker frame finishes -- on marker completion while unkilled, or on cancellation if the target is
@@ -827,7 +826,7 @@ impl fmt::Debug for QuantumRef {
 /// ([`MpmcQueue`] run/frame pools and [`MpscQueue`](euhedral_data_structures::queues::MpscQueue) sinks and the work pool),
 /// together with `StageGraph`'s `Release`/`AcqRel` live count (`roots + 1 + edges` at `start`, decremented on arrival
 /// or when its killable completion marker frames finish) and each upstream stage's `AcqRel`-sealed `TakeAllStack`
-/// (sealed `Submitted` on submission or `Swept` at quiesce after the upstream quantum's own [`Stage::abandoned`] hooks).
+/// (sealed `Delivered` on submission or `Abandoned` at quiesce after the upstream quantum's own [`Stage::abandoned`] hooks).
 #[derive(Clone, Debug)]
 pub struct ExternalEdge {
     pub from: QuantumRef,
@@ -1984,7 +1983,8 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
                 state.edge_armed.set(false);
                 state.out.write(Vec::clear);
             }
-            state.waiters.reopen();
+            // SAFETY: the run is recycled: no thread uses it, and the seal at its end took the waiters.
+            unsafe { state.waiters.reopen() };
             state.gate.store(GATE_IDLE, Ordering::Relaxed);
         }
     }
@@ -2630,7 +2630,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         }
         let completion_edge = self.core.topology.has_completion_successor[index];
         self.release_pins(stage, marker);
-        self.release_waiters(stage, Sealed::Submitted);
+        self.release_waiters(stage, Sealed::Delivered);
         if self.halted() {
             if self.kill_set() {
                 self.note(QuantumOutcome::Killed);
@@ -2714,7 +2714,8 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         let Some(control) = lanes.lane(marker.lane).control() else {
             return false;
         };
-        state.edge_slot.rearm();
+        // SAFETY: the edge is armed once per quantum, before any arrival, so no earlier retirement is unsettled.
+        unsafe { state.edge_slot.rearm() };
         if control.notify_retired(&state.edge_slot).is_err() {
             return false;
         }
@@ -2900,16 +2901,16 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
     /// markers of the whole quantum.
     fn deliver(&self, stage: StageId, why: Sealed, node: NonNull<ExtSlot>) {
         // SAFETY: the stack handed the node over (or refused it): this thread owns its markers and target until the
-        // target arrives, and the node is valid until then. `out` is final once the stack is sealed `Submitted`.
+        // target arrives, and the node is valid until then. `out` is final once the stack is sealed `Delivered`.
         let (target, index) = unsafe {
             let slot = node.as_ref();
             slot.markers.write(|markers| {
                 markers.clear();
                 match why {
-                    Sealed::Submitted => self.stages[stage.0]
+                    Sealed::Delivered => self.stages[stage.0]
                         .out
                         .read(|out| markers.extend_from_slice(out)),
-                    Sealed::Swept => self.frontier_into(markers),
+                    Sealed::Abandoned => self.frontier_into(markers),
                 }
             });
             let target = slot
@@ -2945,7 +2946,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         // SAFETY: every stage is done and every pin is gone or kept by a later quantum: this thread is the only writer.
         unsafe { self.abandoned_on_lanes.set(any) };
         for index in 0..self.stages.len() {
-            self.release_waiters(StageId(index), Sealed::Swept);
+            self.release_waiters(StageId(index), Sealed::Abandoned);
         }
         // SAFETY: every stage is done: no one releases a pin any more.
         let count = unsafe { self.ext.read(|ext| ext.active.len()) };
@@ -3129,7 +3130,8 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         let Some(retire) = lanes.lane(self.retire_lane()).control() else {
             return false;
         };
-        self.retire_slot.rearm();
+        // SAFETY: a retirement is armed only after the last one was settled, so no arrival is pending.
+        unsafe { self.retire_slot.rearm() };
         if retire.notify_retired(&self.retire_slot).is_err() {
             return false;
         }
@@ -7491,7 +7493,7 @@ mod tests {
         }
     }
 
-    /// A run recycled with a stack sealed `Submitted` and a stage's old markers opens clean for its next quantum.
+    /// A run recycled with a stack sealed `Delivered` and a stage's old markers opens clean for its next quantum.
     #[test]
     fn a_rebound_run_starts_with_clean_stacks_and_markers() {
         let h = Harness::new(2);

@@ -42,6 +42,8 @@ rust_library(
         [
             "README.md",
             "src/**",
+            "tests/unit/sync/take_all.rs",
+            "tests/unit/sync/take_all_loom.rs",
         ],
         exclude = ["src/**/*.rs"],
         allow_empty = True,

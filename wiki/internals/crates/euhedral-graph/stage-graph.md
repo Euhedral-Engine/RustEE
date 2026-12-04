@@ -1,6 +1,6 @@
 # `StageGraph` Internals
 
-[`euhedral-graph::stage_graph`](../../../../euhedral-graph/src/stage_graph.rs) executes a validated static DAG (`StageGraphSpec`) once per **quantum** `Q` with **zero locks** (`lock_scanner.rs` forbids naming `lock` or any lock type anywhere in `stage_graph.rs` or `take_all.rs`) and **zero steady-state heap allocations** after pool warm-up.
+[`euhedral-graph::stage_graph`](../../../../euhedral-graph/src/stage_graph.rs) executes a validated static DAG (`StageGraphSpec`) once per **quantum** `Q` with **zero locks** (`lock_scanner.rs` forbids naming `lock` or any lock type anywhere in `stage_graph.rs` or the data-structures `take_all.rs`) and **zero steady-state heap allocations** after pool warm-up.
 
 ## Pooled Lock-Free `Run` State (`Owned<T>` & `TakeAllStack`)
 
@@ -10,7 +10,7 @@
   - `start(quantum, externals)` writes `quantum` and external pin slots *before* publishing root stage frames (`Release`).
   - Predecessors write their `Arrival` slot *before* `arrivals.fetch_sub(1, AcqRel)`; the predecessor decrementing remaining arrivals to `0` acquires all predecessor writes and publishes (or gates) the successor stage.
   - First failure or kill claims the quantum's cause via CAS (`Completed`, `Failed`, `DeviceFailed`, or `Killed`).
-  - External subscribers from later quanta push waiter nodes onto a stage's [`TakeAllStack`](../../concurrency/synchronization-primitives.md). When the stage submits, it writes its output markers and calls `seal(Sealed::Submitted)` (waking queued waiters and causing later subscribers to see `Err(Sealed::Submitted)` and read the markers immediately); if the quantum quiesces without running that stage, `quiesce` calls `seal(Sealed::Swept)` so subscribers order behind the quantum's joined boundary instead.
+  - External subscribers from later quanta push waiter nodes onto a stage's [`TakeAllStack`](../../concurrency/synchronization-primitives.md). When the stage submits, it writes its output markers and calls `seal(Sealed::Delivered)` (waking queued waiters and causing later subscribers to see `Err(Sealed::Delivered)` and read the markers immediately); if the quantum quiesces without running that stage, `quiesce` calls `seal(Sealed::Abandoned)` so subscribers order behind the quantum's joined boundary instead.
 
 ## Edge Kinds, Gates, Retries, and Stage Locality
 

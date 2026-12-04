@@ -22,7 +22,8 @@ euhedral-hashing = { path = "../euhedral-hashing" }
 # A panic in a conclusion that cannot be resumed (the draining thread is already unwinding) is logged.
 log = "0.4.29"
 
-[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dev-dependencies]
+# `credit_graph` reads the thread's CPU time.
 libc = "0.2.174"
 
 [dev-dependencies]

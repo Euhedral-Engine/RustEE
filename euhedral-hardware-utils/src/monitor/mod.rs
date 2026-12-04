@@ -9,9 +9,11 @@ mod dispatcher;
 pub(crate) mod engine;
 pub(crate) mod pressure;
 pub mod sampling;
+mod thread_usage;
 pub mod utilization;
 
 pub use dispatcher::ListenerId;
+pub use thread_usage::ThreadUsage;
 pub use utilization::{
     CoreSnapshot, CpuSnapshot, HardwareUtilization, HardwareUtilizationParts, SocketSnapshot,
     SystemSnapshot, UtilizationError,

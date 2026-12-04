@@ -1,5 +1,5 @@
 {
-  "checksum": "bdd7f23e09997139c2005ea4303ec8624d16e0324483731cba39c146c113e849",
+  "checksum": "041399da926bd91f8854ccf510fee14860d14f0fdbf57bef0b821040df09e13f",
   "conditions": {
     "aarch64-pc-windows-gnullvm": [],
     "cfg(all(all(target_arch = \"aarch64\", target_endian = \"little\"), target_os = \"windows\"))": [],
@@ -755,16 +755,21 @@
             }
           ],
           "selects": {
-            "cfg(any(target_os = \"linux\", target_os = \"android\"))": [
-              {
-                "id": "libc 0.2.191",
-                "target": "libc"
-              }
-            ],
             "cfg(loom)": [
               {
                 "id": "loom 0.7.2",
                 "target": "loom"
+              }
+            ]
+          }
+        },
+        "deps_dev": {
+          "common": [],
+          "selects": {
+            "cfg(any(target_os = \"linux\", target_os = \"android\"))": [
+              {
+                "id": "libc 0.2.191",
+                "target": "libc"
               }
             ]
           }
