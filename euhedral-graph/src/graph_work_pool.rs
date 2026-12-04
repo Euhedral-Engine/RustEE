@@ -15,7 +15,7 @@ use crate::work_pool::{Deferrable, WorkPool, WorkSource};
 const REFUSING: usize = 1 << (usize::BITS - 1);
 
 /// A quantum's frame that a device retirement could not hand back, because the graph was completed before its callback
-/// arrived. It holds the quantum, which cannot retire while it is held. Dropping it ends the quantum as failed, which
+/// arrived. It holds the quantum, which cannot retire while it is held. Dropping it ends the quantum as failed (`DeviceFailed` when the frame was the quantum's retirement, `Failed` for a stage's frame), which
 /// runs the stages' hooks and may arm a retirement: drop it on a thread that may do that, never on the driver's.
 pub struct Stranded {
     _frame: FrameBox,

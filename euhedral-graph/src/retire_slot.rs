@@ -16,7 +16,7 @@ use crate::sync::{AtomicU64, Ordering, Owned};
 use crate::take_all::{Link, Linked, Sealed, TakeAllStack};
 
 /// Where the frame a retirement's slot holds goes once the retirement arrived.
-pub trait RetireTarget: Send + Sync {
+pub(crate) trait RetireTarget: Send + Sync {
     /// Takes the frame. Runs on the thread that fills the slot, which is the driver's callback thread when the lane
     /// is a device's: it must make no driver call, take no lock, and neither drop nor run the frame.
     fn hand_back(&self, frame: FrameBox);
@@ -42,8 +42,7 @@ unsafe impl Linked for Parked {
 /// Where a lane's retirement callback leaves its status ([`LaneControl::notify_retired`](crate::LaneControl)), and
 /// where one frame waits for it: the callback hands that frame to its [`RetireTarget`], so nothing polls.
 ///
-/// One arming at a time: [`rearm`](Self::rearm), arm the retirement, then at most one [`park`](Self::park), in
-/// either order with the callback. The callback makes no driver call, takes no lock and allocates nothing. Thread
+/// The graph arms it once at a time and parks at most one frame in it, in either order with the callback. The callback makes no driver call, takes no lock and allocates nothing. Thread
 /// safe.
 pub struct RetireSlot {
     node: Parked,
@@ -80,7 +79,7 @@ impl RetireSlot {
 
     /// Parks `frame` until the callback arrives, then hands it to `target`; if it arrived already, hands it over at
     /// once, here. Once per arming, by the one party that waits for it.
-    pub fn park(&self, frame: FrameBox, target: Arc<dyn RetireTarget>) {
+    pub(crate) fn park(&self, frame: FrameBox, target: Arc<dyn RetireTarget>) {
         // SAFETY: no thread reads the node before the push below publishes it.
         unsafe { self.node.held.write(|held| *held = Some((frame, target))) };
         // SAFETY: the node is the slot's and stays in place until the seal hands it back or this push refuses it.
@@ -105,7 +104,7 @@ impl RetireSlot {
     }
 
     /// Readies the slot for another retirement. Only once the last one arrived and was settled, or never armed.
-    pub fn rearm(&self) {
+    pub(crate) fn rearm(&self) {
         self.stack.reopen();
     }
 }
@@ -129,3 +128,7 @@ impl fmt::Debug for RetireSlot {
             .finish_non_exhaustive()
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/retire_slot.rs"]
+mod tests;

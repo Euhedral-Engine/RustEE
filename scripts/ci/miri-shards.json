@@ -232,6 +232,7 @@
    "cargo miri test -p euhedral-graph --lib -- sequencer::tests --skip sequencer::tests::offers_from_many_threads_conclude_in_the_order_they_were_offered --skip sequencer::tests::slots_completed_on_many_threads_conclude_once_each_in_order_on_one_thread_at_a_time",
    "cargo miri test -p euhedral-graph --test sequencer_tickets -- --skip a_ticket_reused_across_threads_concludes_in_order",
    "cargo miri test -p euhedral-graph --lib -- take_all:: --skip take_all::tests::pushes_racing_a_seal_are_either_taken_or_handed_back",
+   "cargo miri test -p euhedral-graph --lib -- retire_slot::tests",
    "cargo miri test -p euhedral-graph --lib -- stage_graph::stepping::"
   ]
  },
@@ -257,7 +258,7 @@
   "crate": "euhedral-graph",
   "seeds": 1,
   "commands": [
-   "cargo miri test -p euhedral-graph --lib -- --exact stage_graph::tests::a_completion_edge_whose_marker_query_panics_still_retires_its_quantum stage_graph::tests::a_boundary_wait_whose_marker_query_panics_still_retires_its_quantum stage_graph::tests::an_ordered_hosts_registration_after_complete_still_retires_its_quantum stage_graph::tests::an_ordered_hosts_refused_registration_is_leaked_and_holds_its_quantum_while_the_host_work_has_not_fired stage_graph::tests::a_host_wait_given_up_while_its_host_work_has_not_fired_is_leaked_and_holds_its_quantum stage_graph::tests::an_ordered_stage_reached_through_an_external_edge_keeps_publish_order stage_graph::tests::an_ordered_stage_frame_refilled_from_an_unordered_one_stays_ordered stage_graph::tests::a_retirement_the_closed_graph_refuses_goes_to_the_stranded_handler_and_ends_the_quantum_when_dropped stage_graph::tests::a_retirement_the_closed_graph_refuses_with_no_handler_is_kept_and_never_ended"
+   "cargo miri test -p euhedral-graph --lib -- --exact stage_graph::tests::a_completion_edge_whose_marker_query_panics_still_retires_its_quantum stage_graph::tests::a_boundary_wait_whose_marker_query_panics_still_retires_its_quantum stage_graph::tests::an_ordered_hosts_registration_after_complete_still_retires_its_quantum stage_graph::tests::an_ordered_hosts_refused_registration_is_leaked_and_holds_its_quantum_while_the_host_work_has_not_fired stage_graph::tests::a_host_wait_given_up_while_its_host_work_has_not_fired_is_leaked_and_holds_its_quantum stage_graph::tests::an_ordered_stage_reached_through_an_external_edge_keeps_publish_order stage_graph::tests::an_ordered_stage_frame_refilled_from_an_unordered_one_stays_ordered stage_graph::stepping::a_retirement_the_closed_graph_refuses_goes_to_the_stranded_handler_and_ends_the_quantum_when_dropped stage_graph::stepping::a_retirement_the_closed_graph_refuses_with_no_handler_is_kept_and_never_ended"
   ]
  },
  {

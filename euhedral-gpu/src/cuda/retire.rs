@@ -2,8 +2,8 @@
 //!
 //! # Device-error contract
 //!
-//! Every armed retirement—whether on an owned [`CudaStream`] (pushed into its [`RetireSink`]) or on a shared
-//! [`CudaQueue`] (stored in its [`RetireSlot`])—delivers **exactly one** callback carrying `0` on success or the
+//! Every armed retirement--whether on an owned [`CudaStream`] (pushed into its [`RetireSink`]) or on a shared
+//! [`CudaQueue`] (stored in its [`RetireSlot`])--delivers **exactly one** callback carrying `0` on success or the
 //! driver's non-zero `CUresult` status on a stream or context fault, rather than hanging unanswered.
 //!
 //! This implementation deliberately uses `cuStreamAddCallback` instead of `cuLaunchHostFunc`. `cuLaunchHostFunc`

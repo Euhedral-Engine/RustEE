@@ -4504,57 +4504,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_retirement_the_closed_graph_refuses_goes_to_the_stranded_handler_and_ends_the_quantum_when_dropped()
-     {
-        let h = Harness::controlled(1, |_| 0);
-        let graph = h.graph(&[(None, &[0], Act::Submit)], &[]);
-        let caught = Arc::new(Mutex::new(Vec::new()));
-        let sink = caught.clone();
-        graph
-            .on_stranded(Box::new(move |stranded| lock(&sink).push(stranded)))
-            .unwrap_or_else(|_| panic!("the first handler is taken"));
-        let _ = graph.start(1, alive(), Vec::new());
-        h.pump();
-        assert_eq!(h.hands[0].armed(), 1, "the retirement was armed");
-        graph.complete();
-        h.hands[0].finish();
-        assert_eq!(
-            lock(&caught).len(),
-            1,
-            "the refused frame reached the handler"
-        );
-        assert!(h.retired(1).is_empty(), "and it holds the quantum");
-        drop(lock(&caught).pop());
-        assert!(
-            matches!(h.retired(1)[..], [QuantumOutcome::DeviceFailed { .. }]),
-            "dropping it ends the quantum as failed"
-        );
-    }
-
-    #[test]
-    fn a_retirement_the_closed_graph_refuses_with_no_handler_is_kept_and_never_ended() {
-        let h = Harness::controlled(1, |_| 0);
-        let graph = h.graph(&[(None, &[0], Act::Submit)], &[]);
-        let _ = graph.start(1, alive(), Vec::new());
-        h.pump();
-        graph.complete();
-        h.hands[0].finish();
-        h.pump();
-        assert!(
-            h.retired(1).is_empty(),
-            "the frame was neither run nor dropped"
-        );
-    }
-
-    #[test]
-    fn a_second_stranded_handler_is_refused() {
-        let h = Harness::new(1);
-        let graph = h.graph(&[(None, &[], Act::Cpu)], &[]);
-        assert!(graph.on_stranded(Box::new(|_| {})).is_ok());
-        assert!(graph.on_stranded(Box::new(|_| {})).is_err());
-    }
-
     impl HandLane {
         fn with(controlled: bool) -> Self {
             Self {
@@ -4587,7 +4536,7 @@ mod tests {
             }
         }
 
-        fn armed(&self) -> u32 {
+        pub(super) fn armed(&self) -> u32 {
             self.armed.load(Ordering::Acquire)
         }
 
