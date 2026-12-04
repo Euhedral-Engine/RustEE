@@ -22,7 +22,7 @@ use euhedral_gpu::{
     Launch, Module, Ran, Sequence, SharedGraphCache, SharedLanes, StreamOptions, open_shared_lanes,
 };
 use euhedral_graph::{
-    Completions, DEFAULT_RETRY_BACKSTOP, EdgeKind, GraphRuntime, LaneControl, LaneId,
+    Clock, Completions, DEFAULT_RETRY_BACKSTOP, EdgeKind, GraphRuntime, LaneControl, LaneId,
     QuantumOutcome, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageSpec, Submitted,
 };
 
@@ -317,6 +317,7 @@ fn fixture() -> Fixture {
         GraphRuntime {
             completions: completions.clone(),
             lanes: lanes.pool.clone(),
+            clock: Clock::wall(),
             retries: Arc::default(),
             retry_backstop: DEFAULT_RETRY_BACKSTOP,
         },

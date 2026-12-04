@@ -46,15 +46,15 @@
 //!     quantum's stage releasing its pin, a gate failed from outside, the arrival of an external edge, or a drop inside
 //!     another quantum's `retire`. `retire` runs on the thread that took that frame, never inside the call that
 //!     dropped the hold, so a `retire` that panics or drops further references stays on its own frame and a chain of
-//!     quanta that hold one another concludes one frame at a time. A lake that no longer takes the frame (it is
-//!     closed) loses it, and with it the quantum, which can no longer retire.
+//!     quanta that hold one another concludes one frame at a time. A frame the closed graph refuses is dropped, and
+//!     its drop concludes the quantum as failed.
 //! - **A `retire` that panics.** Java's `conclude` catches it and records it on the quantum. Here the outcome is
 //!   `retire`'s argument, so the quantum has concluded (its run is pooled again and its counts are dropped) when the
 //!   panic leaves it, and the panic is rethrown to the executor that ran the frame that concluded the quantum.
 //! - **A frame that is lost.** A [`Completions`] source that cancels a frame, or drops it with the source or on a panic
 //!   of its query, only drops it, and a dropped frame runs no lifecycle method. Every frame of a quantum that holds
-//!   one of its live counts holds it through a token whose drop fails the quantum and offers the count to the lake as
-//!   a plain value, so the quantum still retires. A lake that is closed cannot take it: the count is leaked.
+//!   one of its live counts holds it through a token whose drop fails the quantum and ends the frame's work, so the quantum still
+//!   retires.
 
 #![allow(
     unsafe_code,
@@ -82,11 +82,12 @@ use euhedral_core::generics::{FrameSink, LatticeSource};
 use euhedral_core::impls::{FrameFactory, Recycler};
 use euhedral_hardware_utils::affinity;
 
+use crate::clock::Clock;
 use crate::completions::{CompletionRefused, Completions, Ready, Wake};
-use crate::lake::{UnitGuard, WorkLake, WorkShard};
 use crate::lanes::{DeviceQueue, LaneId, LanePool, Marker, RetireCell};
 use crate::sync::{AtomicU64, AtomicUsize, Ordering, Owned};
 use crate::take_all::{Link, Linked, Sealed, TakeAllStack};
+use crate::work_pool::{Deferrable, WorkPool, WorkPoolSpec};
 
 /// A stage's index in its [`StageGraphSpec`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -553,8 +554,8 @@ pub trait Stage<Q, L: DeviceQueue + ?Sized = dyn DeviceQueue>: Send + Sync {
 
 /// What a [`Gate`] releases into: a quantum's run, whatever its types.
 pub(crate) trait GateTarget: Send + Sync {
-    /// Publishes `stage`, held by its gate, once: a gate already spent (released or failed) does nothing. A lake
-    /// that no longer takes frames loses the stage: the quantum cannot retire, and the held count is leaked.
+    /// Publishes `stage`, held by its gate, once: a gate already spent (released or failed) does nothing. A closed
+    /// graph drops the stage's frame, which fails its quantum.
     fn release_gate(self: Arc<Self>, stage: StageId);
 
     /// Fails the quantum with `error` and drops `stage`'s held count: the stage never runs. Once, as `release_gate`.
@@ -698,6 +699,8 @@ impl fmt::Debug for Gate {
 pub struct GraphRuntime<L: DeviceQueue + ?Sized = dyn DeviceQueue> {
     pub completions: Arc<Completions>,
     pub lanes: Arc<LanePool<L>>,
+    /// The time the graph's work pool reads: [`Clock::wall`], or a stepped clock in a test.
+    pub clock: Clock,
     /// Shared by the runtime's graphs.
     pub retries: Arc<RetryCounts>,
     /// How long a retried stage waits at most for a lane's progress before it runs again; see
@@ -710,6 +713,7 @@ impl<L: DeviceQueue + ?Sized> Clone for GraphRuntime<L> {
         Self {
             completions: self.completions.clone(),
             lanes: self.lanes.clone(),
+            clock: self.clock.clone(),
             retries: self.retries.clone(),
             retry_backstop: self.retry_backstop,
         }
@@ -746,7 +750,7 @@ enum Ends {
 ///
 /// Dropping the last reference of a quantum that ended runs no `retire` on the dropping thread: the quantum concludes in
 /// one pooled frame (and a quantum's state may hold references of earlier quanta, which then conclude in their own
-/// frames, one after another). A lake that no longer takes the frame (it is closed) loses it.
+/// frames, one after another). A frame the closed graph refuses is dropped, and its drop concludes the quantum as failed.
 pub struct QuantumRef {
     /// The pinned quantum; taken by the drop, which lets go of one hold.
     run: Option<Arc<dyn Upstream>>,
@@ -814,7 +818,7 @@ pub enum GraphError {
         stage: StageId,
         policy: RoutingPolicy,
     },
-    /// The graph takes no new quantum: its lake closed.
+    /// The graph takes no new quantum: it is closed, or its lattice took no sources.
     Closed,
 }
 
@@ -948,6 +952,8 @@ pub struct StageGraph<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'stati
     core: Arc<Core<Q, L>>,
     /// Retired runs, for the next quanta.
     runs: SharedPool<Arc<Run<Q, L>>>,
+    /// The one source of an unattached graph.
+    source: Option<Arc<dyn LatticeSource>>,
 }
 
 impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> fmt::Debug for StageGraph<Q, L> {
@@ -976,10 +982,8 @@ struct Core<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
     retire: Box<dyn Fn(Q, QuantumOutcome) + Send + Sync>,
     live: AtomicUsize,
     seeds: AtomicU64,
-    /// Where the graph's work goes: its lake, whose lanes pool the frames of every run of the graph.
-    sinks: Sinks<Q, L>,
-    /// The sink a frame advances into: the lake, or the single shard.
-    sink: Arc<dyn FrameSink>,
+    /// The graph's work pool: every frame of every run is taken from it and enters through its router.
+    pool: Arc<GraphPool<Q, L>>,
     /// Structural counter for unit tests verifying per-stage external-edge traversal complexity.
     #[cfg(test)]
     ext_visits: AtomicUsize,
@@ -1205,33 +1209,25 @@ const POOLED_RUNS: usize = if cfg!(miri) { 16 } else { 256 };
 const POOLED_FRAMES: usize = if cfg!(miri) { 64 } else { 4096 };
 
 impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, L> {
-    /// A graph whose frames come from a [`WorkLake`] of its own, attached to `lattice` as [`Lake::with_shards`] says
-    /// (`shards` of them, detached after `idle_release` without a quantum). Every quantum holds a unit of the lake
-    /// from its start to its retirement, so the lake completes only after the last quantum retired.
+    /// A graph whose frames run on `lattice`: its work pool has `partitions` partitions, each attached for the graph's
+    /// life. Frames are spread over them by routing hash. Close the graph with [`close`](Self::close) when done.
     ///
     /// `stages[i]` implements `spec.stages()[i]`. `retire` runs once per quantum, in a frame, after its boundary: the
     /// retirement's frame, or for a quantum that touched no lane its own last frame, or else one pooled frame (the
     /// conclude rule in the module documentation). It never runs inside the call that drops a [`QuantumRef`].
+    /// [`GraphError::Closed`] if the lattice takes no sources.
     pub fn new(
         spec: StageGraphSpec,
         stages: Vec<Arc<dyn Stage<Q, L>>>,
         runtime: GraphRuntime<L>,
-        lattice: Arc<ControlPlaneLattice>,
-        shards: NonZeroUsize,
-        idle_release: Duration,
+        lattice: &ControlPlaneLattice,
+        partitions: NonZeroUsize,
         retire: impl Fn(Q, QuantumOutcome) + Send + Sync + 'static,
     ) -> Result<Arc<Self>, GraphError> {
-        Self::build(spec, stages, runtime, retire, || {
-            Sinks::Lake(WorkLake::with_factory(
-                lattice,
-                shards,
-                idle_release,
-                frame_factory,
-            ))
-        })
+        Self::build(spec, stages, runtime, retire, partitions, Some(lattice))
     }
 
-    /// A graph with one lane of its own that no lattice runs: whoever drives it takes its frames from
+    /// A graph with one partition that no lattice runs: whoever drives it takes its frames from
     /// [`source`](Self::source). For tests and for a caller that runs the graph's frames itself.
     pub fn new_unattached(
         spec: StageGraphSpec,
@@ -1239,12 +1235,8 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
         runtime: GraphRuntime<L>,
         retire: impl Fn(Q, QuantumOutcome) + Send + Sync + 'static,
     ) -> Result<Arc<Self>, GraphError> {
-        Self::build(spec, stages, runtime, retire, || {
-            Sinks::Single(Arc::new(
-                WorkShard::with_capacity(POOLED_FRAMES, frame_factory)
-                    .expect("POOLED_FRAMES is a valid pool capacity"),
-            ))
-        })
+        let one = NonZeroUsize::MIN;
+        Self::build(spec, stages, runtime, retire, one, None)
     }
 
     fn build(
@@ -1252,7 +1244,8 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
         stages: Vec<Arc<dyn Stage<Q, L>>>,
         runtime: GraphRuntime<L>,
         retire: impl Fn(Q, QuantumOutcome) + Send + Sync + 'static,
-        sinks: impl FnOnce() -> Sinks<Q, L>,
+        partitions: NonZeroUsize,
+        lattice: Option<&ControlPlaneLattice>,
     ) -> Result<Arc<Self>, GraphError> {
         if stages.len() != spec.stages.len() {
             return Err(GraphError::StageCount {
@@ -1272,7 +1265,18 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
                 );
             }
         }
-        let sinks = sinks();
+        let pool_spec =
+            WorkPoolSpec::new(partitions.get(), 0, runtime.clock.clone(), frame_factory)
+                .with_frame_capacity(POOLED_FRAMES);
+        let pool = match lattice {
+            Some(lattice) => WorkPool::attached(lattice, pool_spec),
+            None => WorkPool::unattached(pool_spec),
+        };
+        let pool = Arc::new(pool.map_err(|_| GraphError::Closed)?);
+        let source = match lattice {
+            Some(_) => None,
+            None => Some(pool.sources()[0].clone() as Arc<dyn LatticeSource>),
+        };
         let abandoned_may_enqueue: Box<[bool]> = spec
             .stages
             .iter()
@@ -1289,13 +1293,13 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
                 retire: Box::new(retire),
                 live: AtomicUsize::new(0),
                 seeds: AtomicU64::new(0),
-                sink: sinks.sink(),
-                sinks,
+                pool,
                 #[cfg(test)]
                 ext_visits: AtomicUsize::new(0),
             }),
             runs: SharedPool::with_capacity(POOLED_RUNS)
                 .expect("POOLED_RUNS is a valid pool capacity"),
+            source,
         }))
     }
 
@@ -1315,10 +1319,12 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
         external: impl IntoIterator<Item = ExternalEdge>,
     ) -> Result<QuantumRef, StartError<Q>> {
         let core = &self.core;
-        let unit = match core.sinks.admit() {
-            Ok(unit) => unit,
-            Err(error) => return Err(StartError { quantum, error }),
-        };
+        if core.pool.is_closed() {
+            return Err(StartError {
+                quantum,
+                error: GraphError::Closed,
+            });
+        }
         let run = self
             .runs
             .take()
@@ -1330,7 +1336,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
                 return Err(StartError { quantum, error });
             }
         };
-        run.bind(quantum, kill, unit);
+        run.bind(quantum, kill);
         if edges > 0 {
             run.apply_staged_externals();
         }
@@ -1366,9 +1372,15 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
     }
 
     /// The source of a graph made by [`new_unattached`](Self::new_unattached): its frames come out of it. `None` for a
-    /// graph with a lake, whose lattice runs the frames.
+    /// graph on a lattice, which runs the frames.
     pub fn source(&self) -> Option<Arc<dyn LatticeSource>> {
-        self.core.sinks.source()
+        self.source.clone()
+    }
+
+    /// Refuses all further work: [`start`](Self::start) returns [`GraphError::Closed`], and a frame of a quantum still
+    /// running is dropped when the graph offers it, which fails that quantum. Idempotent. Thread safe.
+    pub fn close(&self) {
+        self.core.pool.close();
     }
 }
 
@@ -1377,53 +1389,12 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Core<Q, L> {
         self.seeds.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Queues the frame of `work`. Work a closed sink hands back is given up as a dropped frame is.
+    /// Queues the frame of `work` through the pool's router. A closed pool hands the frame back: dropping it gives
+    /// its work up.
     fn publish(&self, work: Work<Q, L>) {
-        let hash = work.header.routing_hash();
-        if let Err(work) = self.sinks.offer_work(hash, work) {
-            // The step's drop gives the work up.
-            let mut lost = GraphStep::new();
-            lost.fill(work);
-        }
-    }
-}
-
-/// Where a graph's work goes: a lake a lattice runs, or one shard the caller drives.
-enum Sinks<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
-    Lake(Arc<WorkLake<Work<Q, L>, GraphFrame<Q, L>>>),
-    Single(Arc<GraphShard<Q, L>>),
-}
-
-impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Sinks<Q, L> {
-    fn admit(&self) -> Result<Option<GraphUnit<Q, L>>, GraphError> {
-        match self {
-            Self::Lake(lake) => lake.admit().map(Some).map_err(|_| GraphError::Closed),
-            Self::Single(_) => Ok(None),
-        }
-    }
-
-    #[expect(
-        clippy::result_large_err,
-        reason = "a refusal hands the work back by value: boxing it would allocate on every offer of the hot path"
-    )]
-    fn offer_work(&self, hash: u64, work: Work<Q, L>) -> Result<(), Work<Q, L>> {
-        match self {
-            Self::Lake(lake) => lake.offer_work(hash, work),
-            Self::Single(shard) => shard.offer_work(work),
-        }
-    }
-
-    fn sink(&self) -> Arc<dyn FrameSink> {
-        match self {
-            Self::Lake(lake) => lake.clone(),
-            Self::Single(shard) => shard.clone(),
-        }
-    }
-
-    fn source(&self) -> Option<Arc<dyn LatticeSource>> {
-        match self {
-            Self::Lake(_) => None,
-            Self::Single(shard) => Some(shard.clone()),
+        let frame = self.pool.take_frame(work);
+        if let Err(refused) = self.pool.offer_by_hash(frame) {
+            drop(refused);
         }
     }
 }
@@ -1911,8 +1882,6 @@ struct Run<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
     core: Arc<Core<Q, L>>,
     /// Where the run goes when its quantum retires.
     home: PoolRecycler<Arc<Run<Q, L>>>,
-    /// The quantum's place in the graph's lake, held until it retires.
-    unit: Owned<Option<GraphUnit<Q, L>>>,
     /// The lane its roots continue in every quantum (Java `StageGraph.home`).
     home_lane: LaneId,
     /// Read while stages run (concurrently); taken by the retirement, after every stage is done.
@@ -1968,7 +1937,6 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
             retry_wakes,
             core,
             home,
-            unit: Owned::new(None),
             home_lane,
             quantum: Owned::new(None),
             kill: Owned::new(None),
@@ -1988,13 +1956,12 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
     }
 
     /// Binds `quantum`.
-    fn bind(&self, quantum: Q, kill: Arc<AtomicBool>, unit: Option<GraphUnit<Q, L>>) {
+    fn bind(&self, quantum: Q, kill: Arc<AtomicBool>) {
         // SAFETY: this thread took the run out of the pool (or made it): nothing else holds it, and the pool's queue
         // handed over every earlier access.
         unsafe {
             self.quantum.write(|q| *q = Some(quantum));
             self.kill.write(|k| *k = Some(kill));
-            self.unit.write(|u| *u = unit);
         }
         // SAFETY: as above: this thread owns the run until it publishes a frame or a reference.
         unsafe { self.cause.reset() };
@@ -3303,11 +3270,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         let outcome = cause.unwrap_or(QuantumOutcome::Completed);
         let retired = catch_unwind(AssertUnwindSafe(|| (self.core.retire)(quantum, outcome)));
         self.core.live.fetch_sub(1, Ordering::AcqRel);
-        // SAFETY: as above. Taken before the run goes back to the pool, where the next quantum binds its own; dropped
-        // after it, so that the lake sees the quantum gone only once everything of it is.
-        let unit = unsafe { self.unit.write(Option::take) };
         self.unbind();
-        drop(unit);
         if let Err(panic) = retired {
             resume_unwind(panic);
         }
@@ -3724,8 +3687,18 @@ struct Work<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
 
 /// The one frame type of a graph, pooled: a stage, an arrival, a boundary or a retirement, by its [`Kind`].
 type GraphFrame<Q, L> = StepFrame<GraphStep<Q, L>>;
-type GraphShard<Q, L> = WorkShard<Work<Q, L>, GraphFrame<Q, L>>;
-type GraphUnit<Q, L> = UnitGuard<Arc<GraphShard<Q, L>>>;
+type GraphPool<Q, L> = WorkPool<Work<Q, L>, GraphFrame<Q, L>>;
+
+/// Every graph frame is ready when it is offered: waits still go through the completions.
+impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Deferrable for GraphFrame<Q, L> {
+    fn wait(&self) -> Option<crate::work_pool::Wait> {
+        None
+    }
+
+    fn is_ready(&self, _now: Instant) -> bool {
+        true
+    }
+}
 
 /// The steps of a graph's frame. Holds its run only while it serves one, so a pooled frame keeps nothing alive.
 struct GraphStep<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
@@ -3864,7 +3837,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Stepper for Gr
             .run
             .as_ref()
             .expect("a frame advances only while it serves its run");
-        run.core.sink.clone()
+        run.core.pool.clone()
     }
 
     /// Registers the frame's wait with the completions. One they refuse is leaked while what it waits for may still
@@ -4225,7 +4198,7 @@ mod loom_tests {
 /// The port of the upstream `StageGraphTest`, `StageGraphHostStageTest` and
 /// `CrossGraphEdgesTest` (the parts that apply: CUDA capture, transfer lanes, workspaces and graph
 /// recycling have no counterpart here). Frames are run by hand, the way an executor runs them, from
-/// the graph's lake and the completions.
+/// the graph's source and the completions.
 #[cfg(all(test, not(loom)))]
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64};
@@ -4875,6 +4848,7 @@ mod tests {
                 runtime: GraphRuntime {
                     completions: Completions::new(&pool),
                     lanes: pool,
+                    clock: Clock::wall(),
                     retries: Arc::default(),
                     retry_backstop,
                 },
@@ -5653,8 +5627,8 @@ mod tests {
                 (None, &[], Act::Cpu),
             ],
             &[
-                (0, 1, Submission),
                 (0, 2, Submission),
+                (0, 1, Submission),
                 (1, 3, Submission),
                 (2, 3, Submission),
             ],
@@ -5662,7 +5636,7 @@ mod tests {
         let _ = graph.start(1, alive(), Vec::new());
         h.pump();
         assert!(!h.ran(1).contains(&3), "the join never runs");
-        // The failure stops the quantum: the failed stage, and the other branch, published but not yet run, are
+        // The failure stops the quantum: the failed stage, and the other branch, queued behind it and not yet run, are
         // abandoned (Java abandons every stage that never submitted).
         assert_eq!(h.abandoned(1), [1, 2, 3]);
         assert_eq!(h.retired(1).len(), 1);
@@ -6297,6 +6271,7 @@ mod tests {
             GraphRuntime {
                 completions: completions.clone(),
                 lanes: pool,
+                clock: Clock::wall(),
                 retries: Arc::default(),
                 retry_backstop: DEFAULT_RETRY_BACKSTOP,
             },
@@ -7011,14 +6986,15 @@ mod tests {
     #[test]
     fn a_stage_is_abandoned_after_the_lanes_joined_home_and_before_the_retirement_is_armed() {
         let h = Harness::controlled(2, usize::from);
-        // 0 (home lane) -> 1 (the other lane, submits) and 0 -> 2 (home lane, fails: it never submits).
+        // 0 (home lane) -> 1 (the other lane, submits) and 0 -> 2 (home lane, fails: it never submits); 1 is queued
+        // first and runs first.
         let graph = h.graph(
             &[
                 (None, &[0, 1], Act::Submit),
                 (None, &[0, 1], Act::Submit),
                 (None, &[0], Act::Fail),
             ],
-            &[(0, 1, Submission), (0, 2, Submission)],
+            &[(0, 2, Submission), (0, 1, Submission)],
         );
         let _ = graph.start(1, alive(), Vec::new());
         h.pump();
@@ -11696,6 +11672,7 @@ mod tests {
         let runtime = GraphRuntime {
             completions: completions.clone(),
             lanes: pool.clone(),
+            clock: Clock::wall(),
             retries: Arc::default(),
             retry_backstop: Duration::from_secs(60),
         };
@@ -11910,6 +11887,7 @@ mod tests {
             GraphRuntime {
                 completions: completions.clone(),
                 lanes: pool,
+                clock: Clock::wall(),
                 retries: Arc::default(),
                 retry_backstop: Duration::from_secs(60),
             },

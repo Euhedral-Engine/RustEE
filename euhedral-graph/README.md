@@ -94,7 +94,7 @@ lane (`LaneIntakes::deliver`) and passes on the frames the work made.
 ## Stage graphs
 
 A `StageGraph<Q>` is a DAG of stages run once per quantum `Q`. Build one with `StageGraph::new(spec, stages, runtime,
-lattice, shards, idle_release, retire)`, or `new_unattached` for a graph that the caller drives through `source()`. A
+lattice, partitions, retire)` (the runtime carries the `Clock` the graph reads), or `new_unattached` for a graph that the caller drives through `source()`. A
 `StageGraphSpec` adds stages and edges (`StageGraphSpec::edge`; unknown ids are refused with an error):
 
 - a submission edge: the successor may run once the predecessor submitted;
@@ -105,8 +105,8 @@ lattice, shards, idle_release, retire)`, or `new_unattached` for a graph that th
 waits. A stage can be ordered (`StageSpec::ordered`), take a routing policy (`StageGraphSpec::set_routing_policy`), hold
 itself at a `Gate`, or answer `StageError::Retry` to run again when a lane progressed. A quantum retires through the
 function given to `new` with a `QuantumOutcome` (`Completed`, `Failed`, `DeviceFailed` or `Killed`); `live()` counts the
-quanta not retired. Once the graph's lake is closed, `start` returns the quantum in a `StartError` with
-`GraphError::Closed`.
+quanta not retired. Once `close()` was called, `start` returns the quantum in a `StartError` with
+`GraphError::Closed`; call it after the last quantum retired.
 
 A quantum whose wait a completed `Completions` refuses stays counted in `live()`: complete `Completions` only after
 `live() == 0`.

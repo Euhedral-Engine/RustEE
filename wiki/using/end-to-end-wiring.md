@@ -26,7 +26,7 @@ use euhedral_core::{
     generics::LatticeSource,
 };
 use euhedral_graph::{
-    Completions, DEFAULT_RETRY_BACKSTOP, DeviceQueue, GraphRuntime, LanePool, QuantumOutcome,
+    Clock, Completions, DEFAULT_RETRY_BACKSTOP, DeviceQueue, GraphRuntime, LanePool, QuantumOutcome,
     QueueId, RetryCounts, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageSpec,
     Submitted,
 };
@@ -134,6 +134,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = GraphRuntime {
         completions: completions.clone(),
         lanes: lanes.clone(),
+        clock: Clock::wall(),
         retries: Arc::new(RetryCounts::default()),
         retry_backstop: DEFAULT_RETRY_BACKSTOP,
     };
@@ -141,9 +142,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         spec,
         vec![Arc::new(EchoStage)],
         runtime,
-        lattice.clone(),
+        &lattice,
         NonZeroUsize::new(4).unwrap(),
-        Duration::from_secs(1),
         |quantum: Quantum, outcome| {
             if outcome == QuantumOutcome::Completed
                 && quantum.sender.send_pieces(quantum.body).is_ok()
