@@ -46,6 +46,7 @@ concurrency:
 
 permissions:
   contents: read
+  actions: write # a failed job cancels the rest of the run
 
 env:
   CARGO_TERM_COLOR: never

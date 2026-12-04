@@ -712,7 +712,8 @@ class Gitea(unittest.TestCase):
             self.assertEqual(last["if"], "failure()", job)
             self.assertEqual(last["env"], {"GH_TOKEN": "${{ github.token }}"}, job)
             self.assertEqual(last["run"], 'gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"', job)
-        self.assertEqual(GITHUB["permissions"], {"contents": "read", "actions": "write"})
+        for doc in (GITEA, GITHUB):
+            self.assertEqual(doc["permissions"], {"contents": "read", "actions": "write"})
 
     def test_no_job_or_step_may_fail_without_failing_the_run(self):
         self.assertNotIn("continue-on-error", json.dumps(GITEA))
