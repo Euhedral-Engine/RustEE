@@ -26,10 +26,12 @@
 //!   control, and always the home lane when an `abandoned` hook of a stage that names a lane and returns `true` from
 //!   [`Stage::abandoned_may_enqueue`] runs, since the hook may enqueue there) (`RetireCell`,
 //!   `Completions::after_retired`); over a query-only lane it is one completion per lane. A
-//!   host completion that no edge consumes holds a live count until it is done (Java `deferral`). A killed quantum
+//!   host completion that no edge consumes holds a live count until it is done (Java `deferral`). A host completion is
+//!   made with [`HostCompletion::new`]: the stage gives the paired [`HostFire`] to its host work, which fires it when
+//!   done. A killed quantum
 //!   holds for everything it started, so that no `abandoned` hook runs, and nothing it holds is let go, under work that
-//!   may still use it: a completion's entry in `Completions` ends at the next visit after a kill, and hands its
-//!   host completion back (`HostBack`), which a pooled frame with no kill switch and no chain then waits for; when the
+//!   may still use it: a completion's entry in `Completions` ends at the next visit after a kill, and the graph
+//!   then waits for the host completion to fire; when the
 //!   last frame of a killed quantum ends, the quantum waits for the latest marker of each lane it used, whichever
 //!   stage submitted it and whether or not the stage had a completion, before it quiesces (`hold_killed_work`).
 //! - **The conclude rule.** A quantum *touches a lane* when one of its stages submitted a marker, a marker was recorded
@@ -83,8 +85,10 @@ use euhedral_core::impls::{FrameFactory, Recycler};
 use euhedral_hardware_utils::affinity;
 
 use crate::clock::Clock;
-use crate::completions::{CompletionRefused, Completions, Ready, Wake};
+use crate::completions::{CompletionRefused, Completions, Ready};
 use crate::graph_work_pool::GraphWorkPool;
+use crate::host_completion::HostCell;
+pub use crate::host_completion::{HostCompletion, HostFire};
 use crate::lanes::{DeviceQueue, LaneId, LanePool, Marker, RetireCell};
 use crate::sync::{AtomicU64, AtomicUsize, Ordering, Owned};
 use crate::take_all::{Link, Linked, Sealed, TakeAllStack};
@@ -212,9 +216,9 @@ pub struct Submitted {
     /// The marker of the device work it queued, if any: successors on other lanes wait for it on
     /// the device; completion edges wait for it to be reached.
     pub marker: Option<Marker>,
-    /// A host-side completion other than a marker (a driver call that has to be polled, a model
-    /// request), if any: completion edges wait for it.
-    pub completion: Option<Box<dyn Ready>>,
+    /// The host work other than a marker (a driver call, a model request), if any: completion edges wait for its
+    /// [`HostFire`] to fire, and the quantum does not retire before. Made with [`HostCompletion::new`].
+    pub completion: Option<HostCompletion>,
 }
 
 impl fmt::Debug for Submitted {
@@ -902,11 +906,9 @@ impl<Q> std::error::Error for StartError<Q> {
 ///   bounded queue) and `retire` gives it back, as frames go back to theirs; the stage, arrival,
 ///   boundary and retirement frames are pooled the same way. After warm-up, a quantum allocates
 ///   nothing and takes no lock of its own on its way (a take from a pool retries the queue's try-claim; it
-///   never waits). A stage that returns a host completion allocates it, and
-///   a completion that waits for both a marker and a host completion allocates its wake-up (a host completion alone
-///   is polled through a slot of the pooled completion frame: no allocation of the graph's). A retried stage's
+///   never waits). A stage that returns a host completion allocates it. A retried stage's
 ///   wake-up is pooled with its run: a retry allocates nothing. A kill allocates the `Vec` of the markers its quantum
-///   waits for, and a host completion it ended before it was ready is registered again in a pooled frame.
+///   waits for, and a host completion it ended before it fired is waited for in a frame.
 ///
 /// More precisely:
 /// - **Lanes:** each stage's lane is continued by exactly one successor, its critical successor
@@ -940,6 +942,12 @@ impl<Q> std::error::Error for StartError<Q> {
 ///   emitted in registration order), so an ordered predecessor's order carries over to an ordered
 ///   successor (a fetch -> parse chain).
 ///
+/// - **Host work.** A stage with host work makes a pair with [`HostCompletion::new`], returns the [`HostCompletion`]
+///   in its [`Submitted`] and gives the [`HostFire`] to the work. Until the work fires, no completion edge of the stage
+///   is released and the quantum does not retire; [`HostFire::fire`] is thread safe and may run before or after the
+///   stage returns. A `HostFire` dropped without firing fails the quantum with [`StageError::Fatal`] for the stage and
+///   releases it, as a fire does (a killed quantum stays killed). After a forced [`complete`](Self::complete) a fire
+///   does nothing for the quantum: it is stranded, as everything queued is.
 /// - **Lanes at drop.** The graph and its runs let go of their references to the runtime's lane pool before they drop
 ///   their stages, and the [`Completions`] source, once it has offered a graph's frames, holds nothing for them: not an
 ///   upgrade of the pool and not the operations it was given for a stage (a marker-and-host wait, a retry wake-up). So
@@ -1436,7 +1444,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
     ) {
         // A completion a kill ended, and the marker of its stage's work: the quantum is held until it is reached.
         let mut device_work = None;
-        // A host completion a kill ended before it was ready, with the marker of its stage's work.
+        // Host work a kill found unfired, with the marker of its stage's work.
         let mut host_work = None;
         let finish = match step.kind {
             Kind::Stage(stage) => {
@@ -1444,9 +1452,11 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
                 self.stage_ended(stage, step.result.take(), &step.inputs, alive, held, next)
             }
             Kind::Completions(stage) => {
+                let host = step.host.take();
+                self.host_dropped(stage, host.as_ref());
                 self.completed(stage, alive, next);
                 if !alive {
-                    match step.host.take() {
+                    match host.filter(|host| !host.done()) {
                         Some(host) => host_work = Some((stage, host, step.holds)),
                         None => device_work = step.holds.map(|marker| (stage, marker)),
                     }
@@ -1454,6 +1464,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
                 true
             }
             Kind::HostWork(stage) => {
+                self.host_dropped(stage, step.host.take().as_ref());
                 device_work = step.holds.map(|marker| (stage, marker));
                 true
             }
@@ -1491,8 +1502,29 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         }
     }
 
+    /// Whether a frame of `kind` with `host` waits for the work in the handle: an unordered stage's completion, or the
+    /// wait a kill left, while the work has not fired. An ordered stage's completion waits in the completions.
+    fn parks_in_host(&self, kind: Kind, host: Option<&Arc<HostCell>>) -> bool {
+        host.is_some_and(|host| !host.done())
+            && match kind {
+                Kind::Completions(stage) => self.core.spec.stages[stage.0].ordered.is_none(),
+                Kind::HostWork(_) => true,
+                _ => false,
+            }
+    }
+
+    /// Fails the quantum when `stage`'s host handle was dropped without firing, unless a kill ended it first.
+    fn host_dropped(&self, stage: StageId, host: Option<&Arc<HostCell>>) {
+        if host.is_some_and(|host| host.failed()) && !self.kill_set() {
+            self.fail(
+                stage,
+                StageError::Fatal("the stage's host work was dropped without firing".into()),
+            );
+        }
+    }
+
     /// Registers `frame` to wait for `wait` with the completions: hands it back if they refuse.
-    fn register(&self, wait: &Wait, host: &Arc<HostBack>, frame: FrameBox) -> Result<(), FrameBox> {
+    fn register(&self, wait: &Wait, frame: FrameBox) -> Result<(), FrameBox> {
         fn frame_back<T>(
             result: Result<(), CompletionRefused<(T, FrameBox)>>,
         ) -> Result<(), FrameBox> {
@@ -1502,22 +1534,20 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         match wait {
             Wait::Marker(marker) => frame_back(completions.after_marker(*marker, frame)),
             Wait::Retired(cell) => frame_back(completions.after_retired(cell.clone(), frame)),
-            Wait::Host => frame_back(completions.after_wake(host.clone(), frame)),
-            Wait::MarkerHost(marker) => frame_back(completions.after(
+            Wait::Host(host) => frame_back(completions.after_wake(host.clone(), frame)),
+            Wait::MarkerHost(marker, host) => frame_back(completions.after(
                 Box::new(MarkerAndHost {
                     lanes: self.core.runtime.lanes.clone(),
                     marker: *marker,
                     marker_reached: false,
                     host: host.clone(),
-                    host_ready: false,
                 }),
                 frame,
             )),
-            Wait::RetiredHost(cell) => frame_back(completions.after(
+            Wait::RetiredHost(cell, host) => frame_back(completions.after(
                 Box::new(RetiredAndHost {
                     cell: cell.clone(),
                     host: host.clone(),
-                    host_ready: false,
                 }),
                 frame,
             )),
@@ -1525,14 +1555,14 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
     }
 
     /// Whether the device or the host may still use what a frame waiting for `wait` holds.
-    fn unreached(&self, wait: &Wait, host: &HostBack) -> bool {
+    fn unreached(&self, wait: &Wait) -> bool {
         let completions = &self.core.runtime.completions;
         match wait {
             Wait::Marker(marker) => !completions.reached(*marker),
             Wait::Retired(cell) => !cell.arrived(),
-            Wait::Host => host_pending(host),
-            Wait::MarkerHost(marker) => !completions.reached(*marker) || host_pending(host),
-            Wait::RetiredHost(cell) => !cell.arrived() || host_pending(host),
+            Wait::Host(host) => !host.done(),
+            Wait::MarkerHost(marker, host) => !completions.reached(*marker) || !host.done(),
+            Wait::RetiredHost(cell, host) => !cell.arrived() || !host.done(),
         }
     }
 
@@ -2185,7 +2215,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         header: FrameHeader,
         wait: Option<Waiting>,
         holds: Option<Marker>,
-        host: Option<Box<dyn Ready>>,
+        host: Option<Arc<HostCell>>,
         next: &mut Option<Work<Q, L>>,
     ) {
         let work = Work {
@@ -2480,7 +2510,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         if let Some(host) = submitted.completion {
             self.live.fetch_add(1, Ordering::AcqRel);
             // A foreign marker is never reached: it cannot hold the quantum.
-            self.completes(stage, None, Some(host), None, next);
+            self.completes(stage, None, Some(host.0), None, next);
         }
     }
 
@@ -2620,6 +2650,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         let _hot = HotScope::enter();
         let index = stage.0;
         let Submitted { marker, completion } = submitted;
+        let completion = completion.map(|host| host.0);
         // Device order passes through a stage that queued nothing.
         // SAFETY: this thread owns the stage's frame; the readers of `out` come after the seal below, or after the
         // successors' final arrival.
@@ -2661,7 +2692,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         }
         // Armed before the successors run, so the retirement waits only for this stage's work.
         let edge =
-            completion_edge.then(|| self.completion_wait(stage, marker, completion.is_some()));
+            completion_edge.then(|| self.completion_wait(stage, marker, completion.as_ref()));
         for &(successor, kind) in &self.core.topology.successors[index] {
             if kind == EdgeKind::Submission {
                 self.arrive(successor, next);
@@ -2691,38 +2722,41 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         self: &Arc<Self>,
         stage: StageId,
         marker: Option<Marker>,
-        host: Option<Box<dyn Ready>>,
+        host: Option<Arc<HostCell>>,
         holds: Option<Marker>,
         next: &mut Option<Work<Q, L>>,
     ) {
-        let wait = self.completion_wait(stage, marker, host.is_some());
+        let wait = self.completion_wait(stage, marker, host.as_ref());
         self.send_completion(stage, wait, holds, host, next);
     }
 
-    /// What `stage`'s completion waits for, arming its retirement when the lane has control.
+    /// What `stage`'s completion waits for, arming its retirement when the lane has control. The host work of an
+    /// ordered stage is waited for here, with the rest, so that its completions keep registration order; an unordered
+    /// stage's frame waits for it in the handle (`send_completion`), and for what remains here.
     fn completion_wait(
         &self,
         stage: StageId,
         marker: Option<Marker>,
-        host: bool,
+        host: Option<&Arc<HostCell>>,
     ) -> Option<Waiting> {
+        let ordered = self.core.spec.stages[stage.0].ordered.is_some();
+        let host = host.filter(|_| ordered);
         // Java `RetiredEdge`: the retirement is armed on the producer's lane, and its status settled when it arrives.
         match (marker, host) {
             (Some(marker), _) if self.arm_edge(stage, marker) => {
                 let cell = self.stages[stage.0].edge_cell.clone();
-                Some(Waiting::Poller(if host {
-                    Wait::RetiredHost(cell)
-                } else {
-                    Wait::Retired(cell)
+                Some(Waiting::Poller(match host {
+                    Some(host) => Wait::RetiredHost(cell, host.clone()),
+                    None => Wait::Retired(cell),
                 }))
             }
-            (Some(marker), false) if self.core.spec.stages[stage.0].ordered.is_some() => {
-                Some(Waiting::Poller(Wait::Marker(marker)))
+            (Some(marker), None) if ordered => Some(Waiting::Poller(Wait::Marker(marker))),
+            (Some(marker), None) => Some(Waiting::Marker(marker)),
+            (Some(marker), Some(host)) => {
+                Some(Waiting::Poller(Wait::MarkerHost(marker, host.clone())))
             }
-            (Some(marker), false) => Some(Waiting::Marker(marker)),
-            (Some(marker), true) => Some(Waiting::Poller(Wait::MarkerHost(marker))),
-            (None, true) => Some(Waiting::Poller(Wait::Host)),
-            (None, false) => None,
+            (None, Some(host)) => Some(Waiting::Poller(Wait::Host(host.clone()))),
+            (None, None) => None,
         }
     }
 
@@ -2732,12 +2766,10 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         stage: StageId,
         wait: Option<Waiting>,
         holds: Option<Marker>,
-        host: Option<Box<dyn Ready>>,
+        host: Option<Arc<HostCell>>,
         next: &mut Option<Work<Q, L>>,
     ) {
         let ordered = self.core.spec.stages[stage.0].ordered;
-        // The host completion stays in the frame's slot, which the entry only polls: a kill ends the entry, and the
-        // frame's end takes the host completion back to wait for it again (`hold_host_work`).
         self.send(
             Kind::Completions(stage),
             self.header(ordered, true),
@@ -2819,22 +2851,22 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         true
     }
 
-    /// A kill ended `stage`'s completion while its host completion, `host`, was not ready: the quantum stays live
-    /// until it is, as the work it stands for may still use what the quantum holds. The wait is one pooled frame
-    /// with no kill switch and no order, like [`hold_device_work`](Self::hold_device_work)'s, so nothing cancels it;
-    /// the caller's live count passes to it. When the host work is done it holds the quantum for the stage's
-    /// marker, `holds`, if that is not reached yet.
+    /// A kill ended `stage`'s completion while its host work, `host`, had not fired: the quantum stays live until it
+    /// does, as the work may still use what the quantum holds. The wait is one pooled frame with no kill switch and no
+    /// order, like [`hold_device_work`](Self::hold_device_work)'s, so nothing cancels it; the caller's live count
+    /// passes to it. When the host work is done it holds the quantum for the stage's marker, `holds`, if that is not
+    /// reached yet.
     fn hold_host_work(
         self: &Arc<Self>,
         stage: StageId,
-        host: Box<dyn Ready>,
+        host: Arc<HostCell>,
         holds: Option<Marker>,
         next: &mut Option<Work<Q, L>>,
     ) {
         self.send(
             Kind::HostWork(stage),
             self.header(None, false),
-            Some(Waiting::Poller(Wait::Host)),
+            None,
             holds,
             Some(host),
             next,
@@ -3459,13 +3491,12 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
     }
 }
 
-/// A stage's completion that waits for a marker and for a host completion.
+/// An ordered stage's completion that waits for a marker and for its host work.
 struct MarkerAndHost<L: DeviceQueue + ?Sized> {
     lanes: Arc<LanePool<L>>,
     marker: Marker,
     marker_reached: bool,
-    host: Arc<HostBack>,
-    host_ready: bool,
+    host: Arc<HostCell>,
 }
 
 impl<L: DeviceQueue + ?Sized + 'static> Ready for MarkerAndHost<L> {
@@ -3473,78 +3504,19 @@ impl<L: DeviceQueue + ?Sized + 'static> Ready for MarkerAndHost<L> {
         if !self.marker_reached {
             self.marker_reached = self.lanes.reached(self.marker);
         }
-        if !self.host_ready {
-            self.host_ready = Wake::is_ready(&*self.host);
-        }
-        self.marker_reached && self.host_ready
+        self.marker_reached && self.host.done()
     }
 }
 
-/// A stage's host completion, held by the pooled frame of its completion and polled through the source's entry (a
-/// [`Wake`], so a `Completions` entry holds a clone of the frame's `Arc` and allocates nothing). One per pooled frame.
-///
-/// The entry only polls it: when a kill ends the entry (dropping its clone) before the host work is ready, the `Ready`
-/// is still here for the frame's `do_finally` to take and wait for again (`hold_host_work`). Ready, it is dropped and the
-/// slot is empty, which polls as ready.
-///
-/// The slot is plain state: the polling thread is the only one to touch it from the registration until the frame is
-/// emitted (or the entry ended), and the thread that runs the frame afterwards is ordered after it by the queue the
-/// frame goes out through.
-struct HostBack(Owned<Option<Box<dyn Ready>>>);
-
-// SAFETY: the slot is touched by one thread at a time, in the hand-over order above; the `Ready` moves between threads
-// and is `Send`.
-unsafe impl Sync for HostBack {}
-
-impl HostBack {
-    fn new() -> Self {
-        Self(Owned::new(None))
-    }
-
-    /// Before the registration, by the thread that owns the frame.
-    fn set(&self, host: Box<dyn Ready>) {
-        // SAFETY: the frame is not registered yet: no other thread reaches the slot.
-        unsafe { self.0.write(|slot| *slot = Some(host)) }
-    }
-
-    /// The host work if it was not found ready (and dropped).
-    fn take(&self) -> Option<Box<dyn Ready>> {
-        // SAFETY: the entry that polled it is gone, and the frame's hand-over ordered its polls before this.
-        unsafe { self.0.write(Option::take) }
-    }
-}
-
-impl Wake for HostBack {
-    fn is_ready(&self) -> bool {
-        // SAFETY: only the polling thread reaches the slot while the entry is registered.
-        unsafe {
-            self.0.write(|slot| match slot {
-                None => true,
-                Some(ready) => {
-                    let done = ready.is_ready();
-                    if done {
-                        *slot = None;
-                    }
-                    done
-                }
-            })
-        }
-    }
-}
-
-/// A stage's completion that waits for a lane's retirement and a host completion.
+/// An ordered stage's completion that waits for a lane's retirement and its host work.
 struct RetiredAndHost {
     cell: Arc<RetireCell>,
-    host: Arc<HostBack>,
-    host_ready: bool,
+    host: Arc<HostCell>,
 }
 
 impl Ready for RetiredAndHost {
     fn is_ready(&mut self) -> bool {
-        if !self.host_ready {
-            self.host_ready = Wake::is_ready(&*self.host);
-        }
-        self.host_ready && self.cell.arrived()
+        self.host.done() && self.cell.arrived()
     }
 }
 
@@ -3556,14 +3528,14 @@ enum Kind {
     /// Runs the stage in `execute_step`, hands on to its successors when it ends.
     Stage(StageId),
     /// The completion of this stage's work: its completion-edge successors arrive (a stage with none only holds the
-    /// quantum live until its host completion is ready). One a kill ended hands its count to a `DeviceWork` frame
+    /// quantum live until its host work has fired). One a kill ended hands its count to a `DeviceWork` frame
     /// while the stage's marker is not reached.
     Completions(StageId),
     /// The device work of a stage whose completion a kill ended was reached, or the latest marker of a lane a killed
     /// quantum used (`hold_killed_work`): drops the live count it held.
     DeviceWork,
-    /// The host completion of a stage whose completion a kill ended is ready: holds the quantum for the stage's marker
-    /// if that is not reached, else drops the live count it held.
+    /// The host work of a stage whose completion a kill ended has fired: holds the quantum for the stage's marker if
+    /// that is not reached, else drops the live count it held.
     HostWork(StageId),
     /// One marker of an external completion edge (the slot's index) was reached; the last arrives at the stage.
     External(usize),
@@ -3593,12 +3565,12 @@ enum Wait {
     Marker(Marker),
     /// A lane's retirement arrived.
     Retired(Arc<RetireCell>),
-    /// The frame's own host completion is ready.
-    Host,
-    /// A marker is reached and the frame's host completion is ready.
-    MarkerHost(Marker),
-    /// A lane's retirement arrived and the frame's host completion is ready.
-    RetiredHost(Arc<RetireCell>),
+    /// An ordered stage's host work has fired.
+    Host(Arc<HostCell>),
+    /// A marker is reached and an ordered stage's host work has fired.
+    MarkerHost(Marker, Arc<HostCell>),
+    /// A lane's retirement arrived and an ordered stage's host work has fired.
+    RetiredHost(Arc<RetireCell>, Arc<HostCell>),
 }
 
 /// What a frame made from queued work waits for before its work: in the work pool's heaps, or in the completions.
@@ -3621,7 +3593,14 @@ struct Work<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
     /// A completion's: the marker of its stage's work.
     holds: Option<Marker>,
     /// A completion's host work.
-    host: Option<Box<dyn Ready>>,
+    host: Option<Arc<HostCell>>,
+}
+
+impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Work<Q, L> {
+    /// Whether the frame parks (for a wait, or in a handle) before it runs its work.
+    fn parks(&self) -> bool {
+        self.wait.is_some() || self.run.parks_in_host(self.kind, self.host.as_ref())
+    }
 }
 
 /// The one frame type of a graph, pooled: a stage, an arrival, a boundary or a retirement, by its [`Kind`].
@@ -3684,18 +3663,18 @@ struct GraphStep<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
     /// A completion's: the marker of its stage's work, which holds the quantum live if a kill ends the completion
     /// before it is reached.
     holds: Option<Marker>,
-    /// A completion's: the slot its host completion is kept and polled in.
-    host: Arc<HostBack>,
+    /// A completion's host work, until the frame's end.
+    host: Option<Arc<HostCell>>,
 }
 
 impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Drop for GraphStep<Q, L> {
-    /// A frame dropped while it serves its run: host work that is not ready is leaked with the frame's claim (the host
+    /// A frame dropped while it serves its run: host work that has not fired is leaked with the frame's claim (the host
     /// may still use it); otherwise the quantum fails and the frame ends as a dead one.
     fn drop(&mut self) {
         let Some(run) = self.run.take() else {
             return;
         };
-        if host_pending(&self.host) {
+        if self.host.as_ref().is_some_and(|host| !host.done()) {
             run.count_leak();
             mem::forget(self.host.take());
             mem::forget(run);
@@ -3703,14 +3682,6 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Drop for Graph
         }
         self.lost(&run);
     }
-}
-
-/// Is the host work not ready? A query that panics counts as ready; its payload is dropped under a guard.
-fn host_pending(host: &HostBack) -> bool {
-    catch_unwind(AssertUnwindSafe(|| !Wake::is_ready(host))).unwrap_or_else(|panic| {
-        crate::completions::log_and_drop_panic("a host wait's ready check", panic);
-        false
-    })
 }
 
 impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GraphStep<Q, L> {
@@ -3728,7 +3699,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GraphStep<Q, L
             inputs: Vec::new(),
             waits: Vec::new(),
             holds: None,
-            host: Arc::new(HostBack::new()),
+            host: None,
         }
     }
 
@@ -3748,11 +3719,46 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GraphStep<Q, L
         self.run = Some(work.run);
         self.holds = work.holds;
         *self.held.get_mut() = false;
-        drop(self.host.take());
-        if let Some(host) = work.host {
-            self.host.set(host);
-        }
+        self.host = work.host;
         work.header
+    }
+
+    /// Hands a frame that waits for no host work to the completions' poll or, for a marker or a time, back through the
+    /// pool's router. A frame the pool or the completions refuse is leaked while what it waits for may still be in use;
+    /// otherwise it is dropped, which ends its quantum as a failed one (`lost`) on the thread that handed it over. A
+    /// frame handed over by a fire (`fired`) is always leaked: the firing thread does nothing but the offer.
+    fn route(mut frame: TypedFrame<GraphFrame<Q, L>>, fired: bool) {
+        let step = frame.stepper_mut();
+        let Some(run) = step.run.clone() else {
+            return;
+        };
+        let Some(wait) = step.wait.take() else {
+            // A pool that was forced complete takes no more frames: a refused frame is leaked while its marker may
+            // still be in use, else dropped.
+            let Err(frame) = run.core.pool.offer_by_hash(frame) else {
+                return;
+            };
+            if fired
+                || frame.stepper().marker.is_some_and(|marker| {
+                    !catch_unwind(AssertUnwindSafe(|| run.core.runtime.lanes.reached(marker)))
+                        .unwrap_or(false)
+                })
+            {
+                run.count_leak();
+                mem::forget(frame);
+            }
+            return;
+        };
+        let Err(frame) = run.register(&wait, frame.into_box()) else {
+            return;
+        };
+        if fired || run.unreached(&wait) {
+            run.count_leak();
+            mem::forget(frame);
+        } else {
+            run.fail_device("the completions source no longer takes frames".into());
+            drop(frame);
+        }
     }
 
     /// Waits for progress on any lane, or the backstop.
@@ -3818,7 +3824,12 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Stepper for Gr
     /// Parks a frame made from queued work that waits; else ends the work and carries on with what follows: parks
     /// for its wait, or advances in place when the header keeps its id and kill switch.
     fn next_step(&mut self, header: &FrameHeader) -> NextStep<Self> {
-        if self.wait.is_some() {
+        let parks = self.wait.is_some()
+            || self
+                .run
+                .as_ref()
+                .is_some_and(|run| run.parks_in_host(self.kind, self.host.as_ref()));
+        if parks {
             return NextStep::Park(None);
         }
         let Some(run) = self.run.take() else {
@@ -3829,7 +3840,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Stepper for Gr
         let Some(work) = next else {
             return NextStep::Finish(());
         };
-        if work.wait.is_some() {
+        if work.parks() {
             let header = self.fill(work);
             return NextStep::Park(Some(header));
         }
@@ -3854,41 +3865,27 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Stepper for Gr
         run.core.pool.clone()
     }
 
-    /// Hands a frame that waits to the completions' poll or, for a marker or a time, back through the pool's router.
-    /// A frame the completions refuse is leaked while what it waits for may still be in use; otherwise it is dropped.
+    /// Hands a frame that waits to its stage's host handle, to the completions' poll or, for a marker or a time, back
+    /// through the pool's router. The handle offers the frame back, on the thread that fires it, once the work is done.
     fn park(mut frame: TypedFrame<GraphFrame<Q, L>>, header: Option<FrameHeader>) {
         if let Some(header) = header {
             *frame.header_mut() = header;
         }
         let step = frame.stepper_mut();
-        let (Some(run), host) = (step.run.clone(), step.host.clone()) else {
+        let Some(run) = step.run.as_ref() else {
             return;
         };
-        let Some(wait) = step.wait.take() else {
-            // A pool that was forced complete takes no more frames: a refused frame is leaked while its marker may
-            // still be in use, else dropped.
-            let Err(frame) = run.core.pool.offer_by_hash(frame) else {
-                return;
-            };
-            if frame.stepper().marker.is_some_and(|marker| {
-                !catch_unwind(AssertUnwindSafe(|| run.core.runtime.lanes.reached(marker)))
-                    .unwrap_or(false)
-            }) {
-                run.count_leak();
-                mem::forget(frame);
-            }
-            return;
-        };
-        let Err(frame) = run.register(&wait, &host, frame.into_box()) else {
-            return;
-        };
-        if run.unreached(&wait, &host) {
-            run.count_leak();
-            mem::forget(frame);
-        } else {
-            run.fail_device("the completions source no longer takes frames".into());
-            drop(frame);
+        if !run.parks_in_host(step.kind, step.host.as_ref()) {
+            return Self::route(frame, false);
         }
+        let Some(host) = step.host.take() else {
+            return Self::route(frame, false);
+        };
+        host.park(Box::new(move |host| {
+            let mut frame = frame;
+            frame.stepper_mut().host = Some(host);
+            Self::route(frame, true);
+        }));
     }
 
     fn abandoned(&mut self, alive: bool) {
@@ -3932,7 +3929,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Stepper for Gr
         self.retried = false;
         self.result = None;
         self.holds = None;
-        drop(self.host.take());
+        self.host = None;
         self.held.store(false, Ordering::Relaxed);
     }
 }
@@ -4278,25 +4275,6 @@ mod tests {
         }
     }
 
-    /// The graph's frames may be lost to a panic in a query the completions make: whatever they held is dropped, and
-    /// the quantum still retires, failed.
-    #[test]
-    fn a_host_completion_whose_query_panics_still_retires_its_quantum() {
-        let h = Harness::new(1);
-        let token = Token::default();
-        token.1.store(true, Ordering::Release);
-        let graph = h.graph(&[(None, &[], Act::Host(token.clone()))], &[]);
-        let _ = graph.start(1, Vec::new());
-        h.pump();
-        assert_eq!(h.ran(1), [0]);
-        assert!(
-            matches!(h.retired(1)[..], [QuantumOutcome::Failed { .. }]),
-            "the quantum never retired: live = {}",
-            graph.live()
-        );
-        assert_eq!(graph.live(), 0);
-    }
-
     #[test]
     fn a_completion_edge_whose_marker_query_panics_still_retires_its_quantum() {
         let h = Harness::new(1);
@@ -4347,11 +4325,11 @@ mod tests {
     }
 
     #[test]
-    fn a_host_registration_after_complete_still_retires_its_quantum() {
+    fn an_ordered_hosts_registration_after_complete_still_retires_its_quantum() {
         let h = Harness::new(1);
         let token = Token::default();
-        token.0.store(true, Ordering::Release);
-        let graph = h.graph(&[(None, &[], Act::Host(token))], &[]);
+        token.fire();
+        let graph = h.graph(&[(Some(ORDERED), &[], Act::Host(token))], &[]);
         h.runtime.completions.complete();
         let _ = graph.start(1, Vec::new());
         h.pump();
@@ -4371,12 +4349,12 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_host_registration_is_leaked_and_holds_its_quantum_while_the_host_work_is_not_ready()
+    fn an_ordered_hosts_refused_registration_is_leaked_and_holds_its_quantum_while_the_host_work_has_not_fired()
      {
         let h = Harness::new(1);
         let leaks = h.runtime.completions.leaked_unreached();
         let token = Token::default();
-        let graph = h.graph(&[(None, &[], Act::Host(token.clone()))], &[]);
+        let graph = h.graph(&[(Some(ORDERED), &[], Act::Host(token.clone()))], &[]);
         h.runtime.completions.complete();
         let _ = graph.start(1, Vec::new());
         h.pump();
@@ -4389,34 +4367,30 @@ mod tests {
     }
 
     /// A parked host wait that a source gives up (a registration raced the source's completion and was cancelled): the
-    /// frame is dropped with its host work in the slot.
+    /// frame is dropped with its host work.
     #[test]
-    fn a_host_wait_given_up_while_its_host_work_is_not_ready_is_leaked_and_holds_its_quantum() {
-        // (host work ready, query panics): only host work that may still run holds the quantum.
-        for (ready, panics) in [(false, false), (true, false), (false, true)] {
+    fn a_host_wait_given_up_while_its_host_work_has_not_fired_is_leaked_and_holds_its_quantum() {
+        // Whether the host work fired, its handle was dropped, or neither: only work that may still run holds the quantum.
+        for (fires, drops) in [(false, false), (true, false), (false, true)] {
             let h = Harness::new(1);
             let leaks = h.runtime.completions.leaked_unreached();
-            let token = Token::default();
-            token.0.store(ready, Ordering::Release);
-            token.1.store(panics, Ordering::Release);
+            let (completion, fire) = HostCompletion::new();
             let graph = h.graph(&[(None, &[], Act::Cpu)], &[]);
             graph.start(1, Vec::new()).unwrap();
             let frame = h.next_frame().expect("the root's frame");
             let Ok(mut frame) = frame.downcast::<GraphFrame<u64, dyn DeviceQueue>>() else {
                 panic!("a graph's frame");
             };
-            frame.stepper_mut().host.set(Box::new(token));
+            frame.stepper_mut().host = Some(completion.0);
+            if fires {
+                fire.fire();
+            } else if drops {
+                drop(fire);
+            }
+            let unfired = !fires && !drops;
             drop(frame);
             h.pump();
-            if ready || panics {
-                assert_eq!(
-                    leaks.load(Ordering::Acquire),
-                    0,
-                    "ready={ready} panics={panics}"
-                );
-                assert_eq!(graph.live(), 0, "ready={ready} panics={panics}");
-                assert_eq!(h.retired(1).len(), 1, "ready={ready} panics={panics}");
-            } else {
+            if unfired {
                 assert_eq!(leaks.load(Ordering::Acquire), 1, "one leak is counted");
                 assert_eq!(
                     graph.live(),
@@ -4424,6 +4398,10 @@ mod tests {
                     "host work that may still run holds the quantum"
                 );
                 assert!(h.retired(1).is_empty());
+            } else {
+                assert_eq!(leaks.load(Ordering::Acquire), 0, "fires={fires}");
+                assert_eq!(graph.live(), 0, "fires={fires}");
+                assert_eq!(h.retired(1).len(), 1, "fires={fires}");
             }
         }
     }
@@ -4630,13 +4608,47 @@ mod tests {
     /// The lane a stage ran on and its waits, as (lane, value).
     type RanWith = (Option<u16>, Vec<(u16, u64)>);
 
+    /// The host work of a stage: `fire` finishes it, now or when a quantum's stage gets to run (one token serves
+    /// every quantum of its stage).
     #[derive(Clone, Default)]
-    pub(super) struct Token(Arc<AtomicBool>, Arc<AtomicBool>);
+    pub(super) struct Token(Arc<Mutex<(bool, Vec<Option<HostFire>>)>>);
 
-    impl Ready for Token {
-        fn is_ready(&mut self) -> bool {
-            assert!(!self.1.load(Ordering::Acquire), "the host query panics");
-            self.0.load(Ordering::Acquire)
+    impl Token {
+        /// A completion for a stage's run to return; its fire is kept, or fired at once if the token already is.
+        fn completion(&self) -> HostCompletion {
+            let (completion, fire) = HostCompletion::new();
+            let mut state = lock(&self.0);
+            if state.0 {
+                drop(state);
+                fire.fire();
+            } else {
+                state.1.push(Some(fire));
+            }
+            completion
+        }
+
+        /// Finishes the host work of every run so far and of the runs to come.
+        pub(super) fn fire(&self) {
+            let fires = {
+                let mut state = lock(&self.0);
+                state.0 = true;
+                mem::take(&mut state.1)
+            };
+            for fire in fires.into_iter().flatten() {
+                fire.fire();
+            }
+        }
+
+        /// Finishes the host work of the `run`th stage run only.
+        pub(super) fn fire_run(&self, run: usize) {
+            let fire = lock(&self.0).1[run].take();
+            fire.expect("the run's host work is not finished yet")
+                .fire();
+        }
+
+        /// Drops the handles of the runs so far without firing them.
+        pub(super) fn drop_unfired(&self) {
+            drop(mem::take(&mut lock(&self.0).1));
         }
     }
 
@@ -4647,6 +4659,8 @@ mod tests {
         Fail,
         Panic,
         Host(Token),
+        /// Hands its host work's handle back dropped, unfired.
+        HostLost,
         /// Answers `Retry` while the count is above 0 (counting down), then submits.
         Retry(Arc<AtomicU32>),
     }
@@ -4704,7 +4718,11 @@ mod tests {
                 Act::Panic => panic!("the stage broke"),
                 Act::Host(token) => Ok(Submitted {
                     marker,
-                    completion: Some(Box::new(token.clone())),
+                    completion: Some(token.completion()),
+                }),
+                Act::HostLost => Ok(Submitted {
+                    marker,
+                    completion: Some(HostCompletion::new().0),
                 }),
             }
         }
@@ -5529,14 +5547,14 @@ mod tests {
         let _ = graph.start(1, Vec::new());
         h.pump();
         assert_eq!(h.ran(1), [0, 2]);
-        gated.0.store(true, Ordering::Release);
+        gated.fire();
         h.pump();
         assert_eq!(h.ran(1), [0, 2, 1]);
         assert!(
             h.retired(1).is_empty(),
             "the unconsumed host completion is in the boundary"
         );
-        unconsumed.0.store(true, Ordering::Release);
+        unconsumed.fire();
         h.pump();
         assert_eq!(h.retired(1), [QuantumOutcome::Completed]);
     }
@@ -6586,7 +6604,7 @@ mod tests {
             "the host completion holds the retirement back"
         );
         assert_eq!(h.abandoned(1), [], "the quantum has not quiesced");
-        token.0.store(true, Ordering::Release);
+        token.fire();
         h.pump();
         assert_eq!(h.abandoned(1), [1, 2]);
         assert!(matches!(
@@ -7319,7 +7337,7 @@ mod tests {
         h.pump();
         kill.store(true, Ordering::Release);
         h.pump();
-        token.0.store(true, Ordering::Release);
+        token.fire();
         h.pump();
         h.hands[1].finish();
         h.pump();
@@ -7349,7 +7367,7 @@ mod tests {
         kill.store(true, Ordering::Release);
         h.pump();
         assert!(h.retired(1).is_empty());
-        token.0.store(true, Ordering::Release);
+        token.fire();
         h.pump();
         let before = h.hands[1].armed();
         h.hands[1].finish();
@@ -7474,7 +7492,7 @@ mod tests {
                 "the stage's frame, which parks as the completion"
             );
             assert!(h.retired(1).is_empty(), "the completion holds it live");
-            token.0.store(true, Ordering::Release);
+            token.fire();
             assert_eq!(h.pump(), 1, "the completion's frame is the last");
             assert_eq!(h.retired(1), [QuantumOutcome::Completed]);
             assert_eq!(h.hands[0].armed(), 0);
@@ -8086,7 +8104,7 @@ mod tests {
             fire(&self.kill);
             Ok(Submitted {
                 marker: None,
-                completion: Some(Box::new(self.token.clone())),
+                completion: Some(self.token.completion()),
             })
         }
     }
@@ -8137,7 +8155,7 @@ mod tests {
             "the host completion is not ready: the quantum must not retire yet"
         );
         assert_eq!(h.abandoned(1), [], "nor quiesce");
-        token.0.store(true, Ordering::Release);
+        token.fire();
         h.pump();
         assert_eq!(h.ran(1), [0], "nothing runs past a killed quantum");
         assert_eq!(h.retired(1), [QuantumOutcome::Killed]);
@@ -8145,7 +8163,7 @@ mod tests {
     }
 
     /// The ordered lane the tests of a killed ordered stage put their completions on: one chain.
-    const ORDERED: u64 = 0x0d3e;
+    pub(super) const ORDERED: u64 = 0x0d3e;
 
     /// An ordered stage's completion is a chain entry, which a kill ends at once (its chain moves on), but the stage's
     /// device work may still use what the quantum holds: the quantum does not quiesce (no `abandoned` hook, no
@@ -8183,7 +8201,7 @@ mod tests {
                     "{case}: the device has not reached the ordered stage's work"
                 );
                 assert!(h.retired(1).is_empty(), "{case}");
-                token.0.store(true, Ordering::Release);
+                token.fire();
                 h.finish_lanes();
                 h.pump();
                 assert_eq!(h.abandoned(1), [1], "{case}: once the work is reached");
@@ -8226,7 +8244,7 @@ mod tests {
                 "{ordered:?}: the host work is not ready"
             );
             assert!(h.retired(1).is_empty(), "{ordered:?}");
-            token.0.store(true, Ordering::Release);
+            token.fire();
             h.pump();
             h.finish_lanes();
             h.pump();
@@ -8262,7 +8280,7 @@ mod tests {
         h.pump();
         assert_eq!((h.ran(1), h.ran(2)), (vec![0], vec![0]));
         kill.store(true, Ordering::Release);
-        second.0.store(true, Ordering::Release);
+        second.fire();
         h.hands[1].reach(1);
         h.pump();
         assert_eq!(h.ran(2), [0, 1], "the next of the chain went out");
@@ -8279,7 +8297,7 @@ mod tests {
             [],
             "the killed stage's host completion is not ready"
         );
-        first.0.store(true, Ordering::Release);
+        first.fire();
         h.pump();
         assert_eq!(h.abandoned(1), [1]);
         assert_eq!(h.retired(1), [QuantumOutcome::Killed]);
@@ -8312,7 +8330,7 @@ mod tests {
         assert_eq!((h.ran(1), h.ran(2)), (vec![0], vec![0]));
         // The first quantum's work (marker 1) is reached and its host completion ready: it goes out, and the second's
         // completion (marker 2) heads the chain.
-        first.0.store(true, Ordering::Release);
+        first.fire();
         h.hands[0].reach(1);
         h.pump();
         assert_eq!(h.ran(1), [0, 1]);
@@ -8323,7 +8341,7 @@ mod tests {
         h.hands[0].reach(2);
         h.pump();
         assert_eq!(h.abandoned(2), [], "its host completion is not ready");
-        second.0.store(true, Ordering::Release);
+        second.fire();
         h.pump();
         assert_eq!(h.abandoned(2), [1]);
         assert_eq!(h.retired(2), [QuantumOutcome::Killed]);
@@ -8366,14 +8384,14 @@ mod tests {
         h.hands[0].reach(2);
         h.pump();
         assert_eq!(h.abandoned(1), [], "neither host completion is ready");
-        tokens.0.0.store(true, Ordering::Release);
+        tokens.0.fire();
         h.pump();
         assert_eq!(
             h.abandoned(1),
             [],
             "the second host completion is not ready"
         );
-        tokens.1.0.store(true, Ordering::Release);
+        tokens.1.fire();
         h.pump();
         assert_eq!(h.abandoned(1), [2]);
         assert_eq!(h.retired(1), [QuantumOutcome::Killed]);
@@ -8402,10 +8420,7 @@ mod tests {
             let hand = &self.hands[usize::from(lane.0)];
             Ok(Submitted {
                 marker: Some(Marker::new(hand.id, lane, hand.submit())),
-                completion: self
-                    .host
-                    .as_ref()
-                    .map(|token| Box::new(token.clone()) as Box<dyn Ready>),
+                completion: self.host.as_ref().map(Token::completion),
             })
         }
     }
@@ -8462,7 +8477,7 @@ mod tests {
                 h.pump();
                 assert_eq!(h.ran(1), [0], "{case}");
                 assert_eq!(h.abandoned(1), [], "{case}: the marker is not reached");
-                token.0.store(true, Ordering::Release);
+                token.fire();
                 h.pump();
                 assert_eq!(
                     h.abandoned(1),
@@ -8486,7 +8501,7 @@ mod tests {
         fn run(&self, _: &u64, _: &StageCx<'_>) -> Result<Submitted, StageError> {
             Ok(Submitted {
                 marker: Some(Marker::new(QueueId::next(), LaneId(0), 1)),
-                completion: Some(Box::new(self.0.clone())),
+                completion: Some(self.0.completion()),
             })
         }
     }
@@ -8516,7 +8531,7 @@ mod tests {
             h.retired(1).is_empty(),
             "the host completion still holds the quantum"
         );
-        token.0.store(true, Ordering::Release);
+        token.fire();
         h.pump();
         assert!(matches!(
             &h.retired(1)[..],
@@ -9148,7 +9163,7 @@ mod tests {
                 let lane = cx.lane.expect("a lane stage");
                 Ok(Submitted {
                     marker: Some(Marker::new(self.hand.id, lane, self.hand.submit())),
-                    completion: Some(Box::new(self.token.clone())),
+                    completion: Some(self.token.completion()),
                 })
             }
         }
@@ -9184,7 +9199,7 @@ mod tests {
             "its host completion is not ready: {:?}",
             h.retired(1)
         );
-        token.0.store(true, Ordering::Release);
+        token.fire();
         h.pump();
         assert!(
             h.retired(1).is_empty(),
@@ -11247,7 +11262,7 @@ mod tests {
         h2.pump();
         kill.store(true, Ordering::Release);
         h2.pump();
-        token.0.store(true, Ordering::Release);
+        token.fire();
         h2.pump();
         let before_retire = h2.hands[1].armed();
         h2.hands[1].finish();
