@@ -9,7 +9,7 @@ use std::fmt;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
-use crate::take_all::{Link, Linked, Sealed, TakeAllStack};
+use euhedral_data_structures::sync::{Link, Linked, Sealed, TakeAllStack};
 
 /// What runs, on the thread that fires, when the host work is done. Gets the cell back to ask whether it failed.
 pub(crate) type Resume = Box<dyn FnOnce(Arc<HostCell>) + Send>;

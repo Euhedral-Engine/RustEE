@@ -502,7 +502,7 @@ fn lock_sites_are_found_however_they_are_spelled() {
 /// The files of the stage graph's path, which take no lock at all.
 const LOCK_FREE_FILES: &[&str] = &[
     "euhedral-graph/src/stage_graph.rs",
-    "euhedral-graph/src/take_all.rs",
+    "euhedral-data-structures/src/sync/take_all.rs",
 ];
 
 /// The words of the code of `text`, without its comments.

@@ -63,7 +63,7 @@
 )]
 
 use euhedral_data_structures::pool::{PoolRecycler, SharedPool};
-use euhedral_data_structures::sync::HotScope;
+use euhedral_data_structures::sync::{HotScope, Link, Linked, Owned, Sealed, TakeAllStack};
 use std::collections::VecDeque;
 use std::fmt;
 use std::mem;
@@ -90,8 +90,7 @@ use crate::host_completion::HostCell;
 pub use crate::host_completion::{HostCompletion, HostFire};
 use crate::lanes::{DeviceQueue, LaneId, LanePool, Marker};
 use crate::retire_slot::RetireSlot;
-use crate::sync::{AtomicU64, AtomicUsize, Ordering, Owned};
-use crate::take_all::{Link, Linked, Sealed, TakeAllStack};
+use crate::sync::{AtomicU64, AtomicUsize, Ordering};
 use crate::work_pool::{Deferrable, Wait as PoolWait, WorkPool, WorkPoolSpec};
 
 /// A stage's index in its [`StageGraphSpec`].

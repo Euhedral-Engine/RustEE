@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use euhedral_core::frames::FrameBox;
 
-use crate::sync::{AtomicU64, Ordering, Owned};
-use crate::take_all::{Link, Linked, Sealed, TakeAllStack};
+use crate::sync::{AtomicU64, Ordering};
+use euhedral_data_structures::sync::{Link, Linked, Owned, Sealed, TakeAllStack};
 
 /// Where the frame a retirement's slot holds goes once the retirement arrived.
 pub trait RetireTarget: Send + Sync {

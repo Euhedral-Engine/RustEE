@@ -27,6 +27,7 @@ RustEE runs on x86 and arm64. It is untested on mobile.
 | [`affinity`](src/affinity/mod.rs) | Free functions on the calling thread (`set_affinity`, `set_affinity_set`, `release_affinity`, `current_cpu`, `current_cpu_info`, `capability`, `base_mask`); `AffinityController`, `AffinityCapability`, `AffinityProvider`; `PinnedThreadExecutor` and `is_interrupted`. |
 | [`affinity::masks`](src/affinity/masks.rs) | Little-endian CPU masks: word `i`, bit `b` is CPU `64 * i + b`. |
 | [`monitor`](src/monitor/mod.rs) | `ResourceMonitor` and `MonitorState`; the published `HardwareUtilization` with its `SocketSnapshot`, `CoreSnapshot` and `CpuSnapshot`; `system_snapshot`. |
+| [`monitor::ThreadUsage`](src/monitor/thread_usage.rs) | `ThreadUsage::now()`: the calling thread's CPU time and involuntary context switches (Linux and Android; the default elsewhere), to tell OS preemption from slow code. A plain value; thread safe. |
 | [`monitor::sampling`](src/monitor/sampling.rs) | Typed signals (`Signal`, `CounterSignal`, gauges), their validity and resolution, and the provider traits a custom back end implements. |
 | [`monitor::utilization`](src/monitor/utilization.rs) | The published records. Ratios are clamped to `[0, 1]`; NaN and negatives become zero. |
 | [`util`](src/util/mod.rs) | `CpuSet`, the immutable sparse set of logical CPU ids every module shares; `OsName`. |

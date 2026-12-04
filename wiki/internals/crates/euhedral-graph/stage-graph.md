@@ -1,6 +1,6 @@
 # `StageGraph` Internals
 
-[`euhedral-graph::stage_graph`](../../../../euhedral-graph/src/stage_graph.rs) executes a validated static DAG (`StageGraphSpec`) once per **quantum** `Q` with **zero locks** (`lock_scanner.rs` forbids naming `lock` or any lock type anywhere in `stage_graph.rs` or `take_all.rs`) and **zero steady-state heap allocations** after pool warm-up.
+[`euhedral-graph::stage_graph`](../../../../euhedral-graph/src/stage_graph.rs) executes a validated static DAG (`StageGraphSpec`) once per **quantum** `Q` with **zero locks** (`lock_scanner.rs` forbids naming `lock` or any lock type anywhere in `stage_graph.rs` or the data-structures `take_all.rs`) and **zero steady-state heap allocations** after pool warm-up.
 
 ## Pooled Lock-Free `Run` State (`Owned<T>` & `TakeAllStack`)
 
