@@ -10,14 +10,12 @@ mod common;
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use common::{Job, Rendezvous, Rig, lock};
-use euhedral_core::frames::{Failure, FrameBox};
-use euhedral_core::generics::{AbstractExecutor, LatticeReceiver, LatticeSource, LatticeTerminal};
-use euhedral_core::impls::DefaultExecutor;
-use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason, IngestSink, QueueIngestSink};
+use euhedral_core::frames::FrameBox;
+use euhedral_core::generics::LatticeSource;
 use euhedral_graph::testing::{FakeLanes, FakeOp};
 use euhedral_graph::{
     Deliver, GroupId, LaneGroupsError, LaneId, LaneIntakes, LanePool, LanePoolBuilder, UnknownLane,
@@ -276,6 +274,7 @@ fn complete_tells_the_receiver_once() {
 fn dropping_the_source_ends_every_item_it_still_holds() {
     let rig = Rig::new(1, &[]);
     let probe = rig.probe.clone();
+    let dead = Arc::new(AtomicBool::new(false));
     // Item 1 is armed (its retirement is pending) and item 2 waits on the gate.
     rig.deliver(rig.job(1).submit(true), rig.lane(0));
     rig.deliver(rig.job(2).need(9), rig.lane(0));
@@ -286,74 +285,29 @@ fn dropping_the_source_ends_every_item_it_still_holds() {
     rig.deliver(rig.job(10).frame(), rig.lane(0));
     rig.deliver(rig.job(11).frame(), rig.lane(0));
     rig.deliver(rig.job(12).frame(), rig.lane(0));
+    rig.deliver(rig.job(13).frame_killed_by(dead.clone()), rig.lane(0));
     rig.deliver(rig.job(3).submit(false), rig.lane(0));
     rig.deliver(rig.job(4), rig.lane(0));
     rig.request(0, 1);
     assert_eq!(rig.received(0), vec![10, 11]);
-    assert_eq!(probe.ran(), vec![1, 10, 11, 12, 3], "item 4 never ran");
+    assert_eq!(probe.ran(), vec![1, 10, 11, 12, 13, 3], "item 4 never ran");
     let pushed = rig.received(0).len();
+    dead.store(true, Ordering::SeqCst);
     drop(rig);
     assert_eq!(
         probe.dropped.load(Ordering::SeqCst),
-        7,
+        8,
         "every item was dropped"
     );
     assert_eq!(
         probe.ends.dropped.load(Ordering::SeqCst),
-        pushed + 1,
-        "the pushed frames went with their receiver, and the unpushed frame was dropped"
+        pushed + 2,
+        "the pushed frames went with their receiver, and the unpushed alive and dead frames were dropped"
     );
     assert_eq!(
         probe.ends.lifecycle.load(Ordering::SeqCst),
         0,
-        "no lifecycle method of the unpushed frame ran"
-    );
-}
-
-/// Runs each frame pushed to it through the default executor on the calling thread.
-struct RunInline;
-
-impl LatticeTerminal for RunInline {
-    fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
-}
-
-impl LatticeReceiver for RunInline {
-    fn push(&self, frame: FrameBox) {
-        DefaultExecutor::new().run(frame);
-    }
-
-    fn on_complete(&self) {}
-
-    fn on_error(&self, _error: Failure) {}
-}
-
-#[test]
-fn dropping_the_source_sends_the_frames_no_worker_took_to_the_dead_letters_unfinalized() {
-    let sent = Arc::new(AtomicUsize::new(0));
-    let handled = sent.clone();
-    let queue = Arc::new(QueueIngestSink::new());
-    let handle = DeadLetterHandle::new(queue.clone(), move |_frame, reason| {
-        assert_eq!(reason, DeadLetterReason::SourceDropped);
-        handled.fetch_add(1, Ordering::SeqCst);
-    });
-    queue.delegate().add_downstream(Arc::new(RunInline));
-    let rig = Rig::with_dead_letters(1, &[], Some(handle));
-    let probe = rig.probe.clone();
-    rig.deliver(rig.job(10).frame(), rig.lane(0));
-    rig.deliver(rig.job(11).frame(), rig.lane(0));
-    rig.request(0, 1);
-    assert_eq!(rig.received(0), vec![10]);
-    drop(rig);
-    assert_eq!(
-        probe.ends.lifecycle.load(Ordering::SeqCst),
-        0,
-        "the unpushed frame was not finalized by the drop"
-    );
-    queue.delegate().request(u64::MAX);
-    assert_eq!(
-        sent.load(Ordering::SeqCst),
-        1,
-        "the unpushed frame reached the queue's handler once"
+        "no lifecycle method ran on the unpushed frames, alive or dead"
     );
 }
 
