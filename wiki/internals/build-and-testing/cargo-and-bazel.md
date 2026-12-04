@@ -78,6 +78,6 @@ MSVC `link.exe` refuses input paths of `260` characters or longer. Doctests link
 4. **`device`:** Runs `euhedral-memory` and `euhedral-gpu` `--features cuda` tests on physical GPU hardware and fails via [`scripts/ci/device_check.py`](../../../scripts/ci/device_check.py) if any binary was skipped or printed `DEVICE-TEST-SKIPPED:`.
 5. **`miri-build` & `miri`:** Compiles all affected Miri test selections once on the pinned nightly (`miri_build.py --check-names` rejects stale test filters), tars `target/miri` + sysroot + Cargo registry index, and fans out offline (`CARGO_NET_OFFLINE=true`) across shards.
 6. **`windows`:** Runs Cargo Windows tests (`live.rs` with both `IoRing` and forced `Iocp`) and `bazel test //... --config=ci` on `windows_x86_64`.
-7. **`ci-ok`:** Single required branch-protection check; fails if any dependency failed or was canceled.
+7. **`ci-ok`:** Single required branch-protection check; fails if any dependency failed or was canceled. When a job fails it cancels the rest of the run (its last step posts to the run's `cancel` endpoint; the Bazel job has no token, so `abort-bazel` does it), and `ci-ok` reports the cancelled run as failed.
 
 **Git history contract:** Repository history is semi-linear (`branch` must contain `main`). Update feature branches via `git fetch gitea && git merge gitea/main` -- never rebase or force-push an open PR branch.

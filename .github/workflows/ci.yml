@@ -54,6 +54,7 @@ concurrency:
 
 permissions:
   contents: read
+  actions: write # a failed job cancels the rest of the run
 
 env:
   CARGO_TERM_COLOR: never
@@ -120,6 +121,13 @@ jobs:
                 python3 scripts/ci/affected.py --all --github-output "$GITHUB_OUTPUT"
               fi ;;
           esac
+
+      # A failed job stops the rest of the run at once: the run's other jobs are cancelled and `ci-ok` reports it as failed.
+      - name: Cancel the run (github)
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
 
   workspace:
     needs: changes
@@ -236,6 +244,12 @@ jobs:
           cargo clippy -p euhedral-gpu --all-targets --features cuda -- -D warnings
           cargo test -p euhedral-gpu --features cuda
 
+      - name: Cancel the run (github)
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
+
   # The lock-free sources' handshakes (a claim, a wakeup flag, a re-check after release) under Miri's weak-memory
   # emulation. The tests scale their rounds down under `cfg(miri)`. The tests are split into shards
   # (scripts/ci/miri-shards.json), one job each, so they run in parallel; `changes` keeps only the shards of affected
@@ -320,6 +334,12 @@ jobs:
           overwrite: true
           compression-level: 0
 
+      - name: Cancel the run (github)
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
+
   miri:
     name: miri (${{ matrix.name }})
     needs: [changes, miri-build]
@@ -369,6 +389,12 @@ jobs:
         env:
           CARGO_NET_OFFLINE: "true"
         run: bash -ex -c "$COMMANDS"
+
+      - name: Cancel the run (github)
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
 
   # `bazel test //... --config=ci` on Linux (the stale test of the BUILD files included), the twin of Gitea's `bazel` job.
   # The runner image's `bazel` is Bazelisk, which runs the version in .bazelversion (checked first); `euhedral_build`
@@ -422,6 +448,12 @@ jobs:
         if: always()
         run: bazel shutdown
 
+      - name: Cancel the run (github)
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
+
   # `bazel test //... --config=ci` on the Windows platform (euhedral/ci's examples/github-windows-bazel.yml): the job
   # Gitea's `windows` job runs here with `only_os=windows-2025`, next to the workspace job's Windows leg. Every target is
   # built on windows_x86_64; none is marked incompatible. Not on a run limited to ubuntu-latest.
@@ -457,6 +489,12 @@ jobs:
       - name: Stop the Bazel server
         if: always()
         run: bazel shutdown
+
+      - name: Cancel the run (github)
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
 
   # Always runs, and fails only if a job failed or was cancelled: a job skipped because no crate it covers
   # was affected counts as success. This is the one check to require on a branch.

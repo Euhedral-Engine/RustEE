@@ -46,6 +46,7 @@ concurrency:
 
 permissions:
   contents: read
+  actions: write # a failed job cancels the rest of the run
 
 env:
   CARGO_TERM_COLOR: never
@@ -158,6 +159,17 @@ jobs:
               fi ;;
           esac
 
+      # A failed job stops the rest of the run at once: the run's other jobs are cancelled, which frees their queue places
+      # and arbiter grants, and `ci-ok` then reports the cancelled run as failed.
+      - name: Cancel the run (gitea)
+        if: failure()
+        env:
+          PATH: /usr/bin:/bin
+          GITEA_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          curl -fsS --max-time 30 -X POST -H "Authorization: token $GITEA_TOKEN" "$RUN_URL/cancel"
+
   # The workflow files: syntax, expressions, shell steps.
   workflows:
     if: github.event_name == 'pull_request'
@@ -174,6 +186,15 @@ jobs:
           SC="$(mise where shellcheck@0.11.0)/shellcheck-v0.11.0/shellcheck"
           test -x "$SC" || { echo "shellcheck not found at $SC" >&2; exit 1; }
           mise exec actionlint@1.7.12 -- actionlint -shellcheck "$SC" .github/workflows/*.yml .gitea/workflows/*.yml
+
+      - name: Cancel the run (gitea)
+        if: failure()
+        env:
+          PATH: /usr/bin:/bin
+          GITEA_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          curl -fsS --max-time 30 -X POST -H "Authorization: token $GITEA_TOKEN" "$RUN_URL/cancel"
 
   workspace:
     needs: changes
@@ -290,6 +311,15 @@ jobs:
           cargo clippy -p euhedral-gpu --all-targets --features cuda -- -D warnings
           cargo test -p euhedral-gpu --features cuda
 
+      - name: Cancel the run (gitea)
+        if: failure()
+        env:
+          PATH: /usr/bin:/bin
+          GITEA_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          curl -fsS --max-time 30 -X POST -H "Authorization: token $GITEA_TOKEN" "$RUN_URL/cancel"
+
   # The device tests of euhedral-memory and euhedral-gpu, on the machine's card. A device test with no driver, card or
   # NVRTC returns early and passes, so each crate's output is read by device_check.py, which fails the job on such a
   # skip or on a test binary that did not run. The card, the driver libraries and the NVRTC directory are attached by
@@ -355,6 +385,15 @@ jobs:
           set -o pipefail
           cargo test -p euhedral-gpu --features cuda -- --nocapture 2>&1 | tee device-euhedral-gpu.log
           python3 -I scripts/ci/device_check.py device-euhedral-gpu.log euhedral-gpu/tests
+
+      - name: Cancel the run (gitea)
+        if: failure()
+        env:
+          PATH: /usr/bin:/bin
+          GITEA_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          curl -fsS --max-time 30 -X POST -H "Authorization: token $GITEA_TOKEN" "$RUN_URL/cancel"
 
   # Nothing is built twice: `miri-build` builds Miri's sysroot and, once, every selection of tests the shards run
   # (scripts/ci/miri-shards.json, selected by `changes`), and hands its target directory, sysroot, and Cargo registry
@@ -439,6 +478,15 @@ jobs:
           # A re-run of one shard days later still finds it; a re-run of the build replaces it.
           retention-days: 7
 
+      - name: Cancel the run (gitea)
+        if: failure()
+        env:
+          PATH: /usr/bin:/bin
+          GITEA_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          curl -fsS --max-time 30 -X POST -H "Authorization: token $GITEA_TOKEN" "$RUN_URL/cancel"
+
   # One job per shard of `changes`' matrix (a dynamic matrix: Gitea 28 or newer). The `if` keeps an empty matrix from
   # being expanded, which would fail the job. A matrix job's lease is the job's own, set before the matrix expands, so
   # it asks for the largest shard: the most seeds one job runs (scripts/ci/affected.py SEEDS_PER_JOB) and the most memory
@@ -516,6 +564,15 @@ jobs:
         env:
           CARGO_NET_OFFLINE: "true"
         run: bash -ex -c "$COMMANDS"
+
+      - name: Cancel the run (gitea)
+        if: failure()
+        env:
+          PATH: /usr/bin:/bin
+          GITEA_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          curl -fsS --max-time 30 -X POST -H "Authorization: token $GITEA_TOKEN" "$RUN_URL/cancel"
 
   # forge's conformance check of the build contracts (build/CONTRACTS.md), from forge's main, never from this checkout: the
   # code under test does not supply its own checker. The bazel label's jobs get no token, so this job, which has one,
@@ -612,6 +669,15 @@ jobs:
           grep -qE '^check-repo: \.: C5 pins ok \(' "$RUNNER_TEMP/check-repo.out" || { echo "forge's check did not report the pin alignment (C5)"; exit 1; }
           grep -qE '^check-repo: \.: C13 vendored copies ok \([1-9][0-9]* compared' "$RUNNER_TEMP/check-repo.out" || { echo "forge's check did not compare a vendored copy (C13)"; exit 1; }
 
+      - name: Cancel the run (gitea)
+        if: failure()
+        env:
+          PATH: /usr/bin:/bin
+          GITEA_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          curl -fsS --max-time 30 -X POST -H "Authorization: token $GITEA_TOKEN" "$RUN_URL/cancel"
+
   # `bazel test //... --config=ci` (the stale test of the BUILD files included) on the bazel label: Bazel 9.3.3 from the
   # image, the CI-only Bazel store at /bazel and the container rc at /etc/bazel.bazelrc. The runner checks the commit out
   # and binds it read-only at /checkout; the job gets no token and no secret (enforced by the runner), so it copies the
@@ -673,6 +739,24 @@ jobs:
         if: always()
         run: bazel shutdown
 
+  # The bazel job gets no token (the runner drops it), so it cannot cancel the run itself: this one runs when it fails.
+  abort-bazel:
+    needs: bazel
+    if: needs.bazel.result == 'failure'
+    runs-on: arbiter-docker
+    env:
+      ARBITER_ARGS: "--threads 1 --mem 1G"
+      ARBITER_EST: "30"
+    steps:
+      - name: Cancel the run (gitea)
+        if: failure()
+        env:
+          PATH: /usr/bin:/bin
+          GITEA_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          curl -fsS --max-time 30 -X POST -H "Authorization: token $GITEA_TOKEN" "$RUN_URL/cancel"
+
   # Windows, on forge's own runner: a fresh VM per job, 30 minutes at most, the public internet only through the egress
   # proxy, no secret. It runs what the GitHub workflow's Windows leg runs (a Linux-only step stays off), with cargo from
   # `mise exec` because each step of the job is a new shell.
@@ -727,6 +811,14 @@ jobs:
         run: |
           mise exec -- cargo test -p euhedral-gpu --features cuda
 
+      - name: Cancel the run (gitea)
+        if: failure()
+        env:
+          GITEA_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          curl -fsS --max-time 30 -X POST -H "Authorization: token $GITEA_TOKEN" "$RUN_URL/cancel"
+
   # `bazel test //... --config=ci` on the Windows platform, on forge's Windows runner: what GitHub's `bazel-windows` job
   # runs. MSVC's link.exe opens no path of 260 characters or more (docs/design/bazel.md, "Windows path budget"): the
   # repository's .bazelrc holds the flags for that (`common:windows`), and the output base, a machine path, goes in
@@ -758,10 +850,19 @@ jobs:
         if: always()
         run: bazel shutdown
 
+
+      - name: Cancel the run (gitea)
+        if: failure()
+        env:
+          GITEA_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          curl -fsS --max-time 30 -X POST -H "Authorization: token $GITEA_TOKEN" "$RUN_URL/cancel"
+
   # Always runs, and fails only if a job failed or was cancelled: a job skipped because no crate it covers was affected
   # counts as success. This is the one check to require on a branch.
   ci-ok:
-    needs: [changes, workflows, workspace, check-repo, bazel, device, miri-build, miri, windows-workspace, windows-bazel]
+    needs: [changes, workflows, workspace, check-repo, bazel, abort-bazel, device, miri-build, miri, windows-workspace, windows-bazel]
     if: always()
     runs-on: arbiter-docker
     env:
