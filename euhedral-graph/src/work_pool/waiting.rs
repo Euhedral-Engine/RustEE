@@ -1,0 +1,121 @@
+//! The frame's side of waiting, and the heaps that hold frames whose wait is not over.
+
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+use std::time::Instant;
+
+use euhedral_core::frames::{Frame, FrameBox, TypedFrame};
+
+/// Where a frame waits, and the key that orders it there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wait {
+    /// Behind `marker` on device stream `stream` (an index below the pool's stream count).
+    Stream { stream: usize, marker: u64 },
+    /// Until `Instant`.
+    ///
+    /// A killed frame under a top that is not due leaves only when it reaches the top, and holds what it owns until
+    /// then: fine for short backstops, not for long timers.
+    Until(Instant),
+}
+
+/// A frame that may have to wait before it runs. The frame answers both questions itself.
+pub trait Deferrable: Frame {
+    /// Where the frame waits while its wait is not over; `None` for a frame that never waits.
+    ///
+    /// Within one heap, a frame that is not ready must have no frame below it that is: the stream's frames by marker
+    /// value, the deadline heap's by time. It does not change while the frame is held.
+    fn wait(&self) -> Option<Wait>;
+
+    /// Whether the wait is over at `now`. Never blocks.
+    fn is_ready(&self, now: Instant) -> bool;
+}
+
+/// A frame in a heap: the smallest key is at the top.
+struct ByKey<K, F> {
+    key: K,
+    frame: TypedFrame<F>,
+}
+
+impl<K: Ord, F> PartialEq for ByKey<K, F> {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+    }
+}
+
+impl<K: Ord, F> Eq for ByKey<K, F> {}
+
+impl<K: Ord, F> PartialOrd for ByKey<K, F> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<K: Ord, F> Ord for ByKey<K, F> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other.key.cmp(&self.key)
+    }
+}
+
+/// The frames of one partition that wait: one heap per device stream and one by time. Plain state of one owner.
+pub(super) struct Deferred<F> {
+    streams: Box<[BinaryHeap<ByKey<u64, F>>]>,
+    deadlines: BinaryHeap<ByKey<Instant, F>>,
+}
+
+impl<F: Deferrable> Deferred<F> {
+    pub(super) fn new(streams: usize) -> Self {
+        Self {
+            streams: (0..streams).map(|_| BinaryHeap::new()).collect(),
+            deadlines: BinaryHeap::new(),
+        }
+    }
+
+    /// Holds `frame` in the heap `wait` names. The stream must be one this holds (checked when the frame is offered).
+    pub(super) fn defer(&mut self, frame: TypedFrame<F>, wait: Wait) {
+        match wait {
+            Wait::Stream { stream, marker } => {
+                self.streams[stream].push(ByKey { key: marker, frame });
+            }
+            Wait::Until(at) => self.deadlines.push(ByKey { key: at, frame }),
+        }
+    }
+
+    /// Hands `out` the frames at the heap tops that are ready or killed, streams first, until `limit` frames, or a
+    /// top for which `stop` is true. Reports how many.
+    pub(super) fn release(
+        &mut self,
+        now: Instant,
+        limit: u64,
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
+        out: &mut dyn FnMut(TypedFrame<F>),
+    ) -> u64 {
+        let mut total = 0;
+        for heap in &mut self.streams {
+            total += release_from(heap, now, limit - total, stop, out);
+        }
+        total + release_from(&mut self.deadlines, now, limit - total, stop, out)
+    }
+}
+
+fn release_from<K: Ord, F: Deferrable>(
+    heap: &mut BinaryHeap<ByKey<K, F>>,
+    now: Instant,
+    limit: u64,
+    stop: &mut dyn FnMut(&FrameBox) -> bool,
+    out: &mut dyn FnMut(TypedFrame<F>),
+) -> u64 {
+    let mut total = 0;
+    while total < limit {
+        let Some(top) = heap.peek() else {
+            break;
+        };
+        let frame = &top.frame;
+        if frame.is_alive() && !frame.is_ready(now) || stop(frame.as_box()) {
+            break;
+        }
+        let ByKey { frame, .. } = heap.pop().expect("the top was just seen");
+        out(frame);
+        total += 1;
+    }
+    total
+}
