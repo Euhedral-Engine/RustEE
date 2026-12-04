@@ -1032,7 +1032,9 @@ impl<H: HttpService> ConnGroupSource<H> {
             match &mut conn.proto {
                 ConnProto::Http1(h1) => {
                     h1.mark_closing();
-                    if conn.is_h1_idle() {
+                    // A connection with no request in flight closes once its bytes are sent; a
+                    // response still flushing is not a reason to keep it open afterwards.
+                    if h1.is_idle() && conn.streams.is_empty() {
                         conn.closing_after_tx = true;
                         cancel_rx_op(conn, io.as_deref());
                     }
@@ -3167,15 +3169,7 @@ impl<H: HttpService> ConnGroupSource<H> {
         self.try_submit_tx(state, conn_slot, &io);
 
         // 5. If closing_after_tx with nothing left to send, cancel any in-flight RX read so the
-        //    socket reaps and closes promptly. A stop that came while a stream was still finishing
-        //    leaves the connection idle later, so an idle HTTP/1 connection closes once a stop began.
-        let stopping = state.stop_policy.is_some();
-        if let Some(conn) = state.conns.get_mut(conn_slot)
-            && stopping
-            && conn.is_h1_idle()
-        {
-            conn.closing_after_tx = true;
-        }
+        //    socket reaps and closes promptly.
         if let Some(conn) = state.conns.get_mut(conn_slot)
             && conn.closing_after_tx
             && conn.tx_plain.is_empty()

@@ -127,31 +127,40 @@ fn a_control_message_wakes_an_idle_shard_before_any_stop_starts() {
 }
 
 #[test]
-fn a_connection_left_idle_after_a_stop_began_is_closed_by_its_next_visit() {
-    // A stop that arrives while a response is still in flight finds the connection busy and
-    // leaves it open; once the response is flushed, only the visit itself can close it.
+fn a_keep_alive_connection_still_sending_when_a_stop_arrives_closes_once_sent() {
     let io = AsyncIo::open().expect("open AsyncIo");
     let rig = Rig::with_io(Arc::downgrade(&io));
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("connect");
     let (accepted, _) = listener.accept().expect("accept");
 
+    assert!(rig.barrier.begin_stop());
     let mut state = rig.source.state.enter();
     let slot = rig
         .source
         .on_accept_socket(&mut state, accepted.into())
         .expect("accept the socket into the shard");
-    state.stop_policy = Some(StopPolicy::immediate());
-    assert!(
-        state.conns.get(slot).is_some_and(|c| !c.closing_after_tx),
-        "the connection starts open"
-    );
+    // A keep-alive response has completed and its bytes are still waiting to be sent.
+    state
+        .conns
+        .get_mut(slot)
+        .expect("connection")
+        .tx_plain
+        .push(Piece::from_static(
+            b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n",
+        ));
 
+    let mut touched = Vec::new();
+    rig.source
+        .on_drain_or_stop(&mut state, StopPolicy::default(), &mut touched);
+
+    // The send finishes, and the next visit has to close the connection.
+    state.conns.get_mut(slot).expect("connection").tx_plain = PieceChain::empty();
     rig.source.drive_conn(&mut state, slot);
 
     assert!(
         state.conns.get(slot).is_none(),
-        "an idle connection outlived the stop"
+        "a connection that finished sending after the stop outlived it"
     );
     drop(client);
 }
