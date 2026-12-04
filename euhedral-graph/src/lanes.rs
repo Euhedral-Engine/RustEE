@@ -42,7 +42,7 @@ impl fmt::Display for QueueId {
 }
 
 /// A point on a lane's timeline: the lane's work up to `value` (a Vulkan timeline-semaphore value;
-/// for CUDA, the index of an event the lane recorded). Copyable; querying it never blocks.
+/// for an event-based backend, the index of an event the lane recorded). Copyable; querying it never blocks.
 ///
 /// A marker names the queue that made it (`queue`, from [`DeviceQueue::id`]) as well as the lane
 /// and value, so a marker of another queue is never mistaken for one of this pool: a pool does not
@@ -61,7 +61,7 @@ impl Marker {
 }
 
 /// A device queue that runs its submissions in order: a Vulkan queue with a timeline semaphore, a
-/// CUDA stream with an event ring, a fixed-function hardware engine behind a session, or a fake.
+/// stream of a device backend with an event ring, a fixed-function hardware engine behind a session, or a fake.
 ///
 /// Submitting is technology-specific and lives in the adapter that owns the queue; what is generic
 /// is the query. An adapter's submit takes the [`Marker`]s its work must wait for on the device and
@@ -74,7 +74,7 @@ pub trait DeviceQueue: Send + Sync + fmt::Debug {
     /// `cuEventQuery`); never blocks.
     ///
     /// A killed quantum's hold waits on its markers, so this must advance past the markers of a faulted device as well
-    /// (CUDA's poison does, by reporting them claimed): a value that stays behind a marker for good leaves the quantum
+    /// (a backend does, by reporting them claimed): a value that stays behind a marker for good leaves the quantum
     /// live and it never retires.
     fn completed(&self) -> u64;
 
@@ -91,7 +91,7 @@ pub trait DeviceQueue: Send + Sync + fmt::Debug {
     /// The control side of this lane, if it has one: a lane that can order other lanes' work behind markers and arm
     /// retirements through `&self` (a backend's shared lane). A stage graph on such lanes joins every lane a quantum
     /// used to its home lane and arms one retirement there, as Java's `quiesce` does; on a lane that is only a query
-    /// side (`None`, the default) it polls the markers of each lane instead.
+    /// side (`None`, the default) it checks each lane's markers through `completed()` instead.
     fn control(&self) -> Option<&dyn LaneControl> {
         None
     }

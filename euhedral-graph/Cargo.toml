@@ -13,7 +13,7 @@ testing = []
 
 [dependencies]
 euhedral-core = { path = "../euhedral-core" }
-# `MpscQueue`: any thread registers, the polling thread drains.
+# `MpscQueue`: any thread registers, one consumer drains.
 euhedral-data-structures = { path = "../euhedral-data-structures" }
 # Reads the publishing thread's `CpuInfo` to stamp stage-frame routing locality.
 euhedral-hardware-utils = { path = "../euhedral-hardware-utils" }

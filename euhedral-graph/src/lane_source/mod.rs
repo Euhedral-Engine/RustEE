@@ -91,8 +91,8 @@ pub trait LaneSubmit: Send + 'static {
     ///
     /// The caller enqueues on the handle only from inside an item of this lane, and a
     /// [`mark`](Self::mark) afterwards covers it. The caller also makes whatever the backend needs
-    /// current on its thread before it calls the backend's own functions (for CUDA, the context:
-    /// `Device::enter`); the lane source does not.
+    /// current on its thread before it calls the backend's own functions (for a context-bound backend, its context);
+    /// the lane source does not.
     unsafe fn raw(&mut self) -> Self::Raw;
 }
 

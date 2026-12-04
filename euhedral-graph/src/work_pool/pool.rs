@@ -153,8 +153,8 @@ impl<D: 'static, F: Deferrable> FramePool<D, F> {
 ///
 /// [`offer`](Self::offer) gives a frame to the partition the caller names, from any thread. A frame that is ready
 /// runs on a lattice worker; one that waits is held until its wait is over; a killed frame is sent to a worker so its
-/// cleanup runs. [`complete`](Self::complete) refuses all further work. Frames still held when the pool is complete or dropped
-/// are dropped, and nothing of them runs. Thread safe.
+/// cleanup runs. [`complete`](Self::complete) refuses all further work. Frames still held after the pool is complete stay
+/// until it is dropped, and nothing of them runs. Thread safe.
 pub struct WorkPool<D, F> {
     producers: Box<[Producer<TypedFrame<F>, Multi>]>,
     sources: Box<[Arc<WorkSource<F>>]>,

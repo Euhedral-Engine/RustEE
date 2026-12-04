@@ -1427,7 +1427,8 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
     /// once, with its stages' [`Stage::abandoned`] hooks run. [`start`](Self::start) returns [`GraphError::Closed`],
     /// and the graph completes when the last quantum retires, at once if none is live. Works after
     /// [`complete_gracefully`](Self::complete_gracefully); after [`complete`](Self::complete) it cannot retire quanta
-    /// already stranded. Idempotent. Thread safe.
+    /// already stranded. Frames that hold a killed quantum open until its device or host work ends carry no kill flag,
+    /// on purpose. Idempotent. Thread safe.
     pub fn kill_all_and_complete(&self) {
         self.core.kill.store(true, Ordering::Release);
         self.core.pool.complete_gracefully();
@@ -1465,7 +1466,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
                 let held = step.held.load(Ordering::Relaxed);
                 self.stage_ended(stage, step.result.take(), &step.inputs, alive, held, next)
             }
-            Kind::Completions(stage) => {
+            Kind::Completed(stage) => {
                 let host = step.host.take();
                 self.host_dropped(stage, host.as_ref());
                 self.completed(stage, alive, next);
@@ -2276,7 +2277,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
     /// A killed quantum has no stage left to run, and quiescing would run the `abandoned` hooks and let go of what the
     /// quantum holds while the device may still work on it. So it waits, before it quiesces, for the latest marker it
     /// submitted on each lane it used, whichever stage submitted it and whether or not the stage had a completion: each
-    /// unreached one is one pooled frame with no kill switch and no order (nothing cancels it, no chain holds it)
+    /// unreached one is one pooled frame with no kill switch
     /// that holds a live count until it is reached. Returns whether it waits; the last of the frames to end looks again
     /// and quiesces if every marker is reached (a later quantum's stage that used this one may have covered a newer
     /// marker meanwhile, which starts another round). A kill allocates the `Vec` of the markers it waits for.
@@ -2486,7 +2487,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
             }
             // The quantum fails first, so that the submission below is handled as a stopped quantum's: the stage did
             // submit, so its marker joins the boundary and its host completion keeps the quantum live until it is ready
-            // (device work and the work a completion polls may still read what the quantum holds).
+            // (device work and the completion's host work may still read what the quantum holds).
             Some(Ok(submitted)) => {
                 self.fail(stage, broke());
                 match self.foreign(&submitted) {
@@ -2681,7 +2682,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         next: &mut Option<Work<Q, L>>,
     ) {
         self.send(
-            Kind::Completions(stage),
+            Kind::Completed(stage),
             self.header(true),
             wait,
             holds,
@@ -2715,13 +2716,12 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
     /// have reached the stage's work, `marker`: the quantum stays live until it has. What the stage's work uses is the
     /// quantum's, and quiescing would run the `abandoned` hooks and let go of it under the device.
     ///
-    /// The wait is one pooled frame with no kill switch and no order, so it is no chain entry: nothing cancels it and it
-    /// holds no chain back (a killed chain head still ends at once and promotes the next, whose device work the lane
-    /// orders behind this marker anyway). It waits for the retirement armed for the stage's completion edge, if one
+    /// The wait is one pooled frame with no kill switch: nothing cancels it, and it holds back no other frame. It waits
+    /// for the retirement armed for the stage's completion edge, if one
     /// was (so its callback has arrived before the run can be reused and its cell armed again), or else for the
     /// marker. The wait is on the marker (or on the retirement, which itself follows it), so the quantum retires only
     /// once the queue's `completed()` has advanced past it: a backend must advance `completed()` past the markers of a
-    /// faulted device too (CUDA's poison does, by reporting them claimed), or a killed quantum never retires.
+    /// faulted device too (a backend does, by reporting them claimed), or a killed quantum never retires.
     /// Returns whether it waits: false when the work is reached already. With `take`, it takes a live count of
     /// its own; otherwise the caller's count passes to it.
     fn hold_device_work(
@@ -3406,7 +3406,7 @@ enum Kind {
     /// The completion of this stage's work: its completion-edge successors arrive (a stage with none only holds the
     /// quantum live until its host work has fired). One a kill ended hands its count to a `DeviceWork` frame
     /// while the stage's marker is not reached.
-    Completions(StageId),
+    Completed(StageId),
     /// The device work of a stage whose completion a kill ended was reached, or the latest marker of a lane a killed
     /// quantum used (`hold_killed_work`): drops the live count it held.
     DeviceWork,
@@ -3429,13 +3429,13 @@ impl Kind {
     /// left, while the work has not fired.
     fn parks_in_host(self, host: Option<&Arc<HostCell>>) -> bool {
         host.is_some_and(|host| !host.done())
-            && matches!(self, Self::Completions(_) | Self::HostWork(_))
+            && matches!(self, Self::Completed(_) | Self::HostWork(_))
     }
 
     /// The stage a frame of this kind works for.
     fn stage(self) -> Option<StageId> {
         match self {
-            Self::Stage(stage) | Self::Completions(stage) | Self::HostWork(stage) => Some(stage),
+            Self::Stage(stage) | Self::Completed(stage) | Self::HostWork(stage) => Some(stage),
             _ => None,
         }
     }
@@ -4081,7 +4081,7 @@ mod loom_tests {
 }
 
 /// The port of the upstream `StageGraphTest`, `StageGraphHostStageTest` and
-/// `CrossGraphEdgesTest` (the parts that apply: CUDA capture, transfer lanes, workspaces and graph
+/// `CrossGraphEdgesTest` (the parts that apply: device-graph capture, transfer lanes, workspaces and graph
 /// recycling have no counterpart here). Frames are run by hand, the way an executor runs them, from
 /// the graph's source.
 #[cfg(all(test, not(loom)))]
