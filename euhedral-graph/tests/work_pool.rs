@@ -514,9 +514,9 @@ fn a_killed_frame_under_a_top_that_is_not_due_leaves_when_it_reaches_the_top() {
 }
 
 #[test]
-fn an_offer_after_close_hands_the_frame_back_untouched() {
+fn an_offer_after_complete_hands_the_frame_back_untouched() {
     let rig = Rig::new(2, 1);
-    rig.pool.close();
+    rig.pool.complete();
     let frame = rig.kit.frame(3, stream(1));
     let back = rig.pool.offer(1, frame).unwrap_err();
     assert_eq!((back.id, back.wait), (3, stream(1)));
@@ -567,12 +567,12 @@ fn a_pool_with_no_partitions_or_no_frame_capacity_is_refused_at_construction() {
 }
 
 #[test]
-fn close_completes_every_source_once_and_is_idempotent() {
+fn complete_completes_every_source_once_and_is_idempotent() {
     let rig = Rig::new(3, 0);
-    assert!(!rig.pool.is_closed());
-    rig.pool.close();
-    rig.pool.close();
-    assert!(rig.pool.is_closed());
+    assert!(!rig.pool.is_complete());
+    rig.pool.complete();
+    rig.pool.complete();
+    assert!(rig.pool.is_complete());
     assert!(
         rig.sinks
             .iter()
@@ -692,10 +692,10 @@ fn the_frame_sink_hands_back_a_frame_of_another_type_untouched() {
 }
 
 #[test]
-fn an_offer_by_hash_or_through_the_sink_after_close_hands_the_frame_back_untouched() {
+fn an_offer_by_hash_or_through_the_sink_after_complete_hands_the_frame_back_untouched() {
     let kit = Kit::new();
     let pool = WorkPool::unattached(kit.spec(2, 0, Clock::wall())).unwrap();
-    pool.close();
+    pool.complete();
     let back = pool.offer_by_hash(routed(&kit, 3, 1 << 63)).unwrap_err();
     assert_eq!(back.id, 3);
     let sink: &dyn FrameSink = &pool;
@@ -783,7 +783,7 @@ mod lattice {
         assert_eq!(kit.next(), Ev::Finally(7));
         let again = pool.take_frame(8);
         assert_eq!((again.serial, again.id), (serial, 8));
-        pool.close();
+        pool.complete();
         lattice.close();
     }
 
@@ -801,7 +801,7 @@ mod lattice {
             }
             assert!(pool.sources().iter().all(|source| !source.is_complete()));
         }
-        pool.close();
+        pool.complete();
         lattice.close();
     }
 
@@ -814,7 +814,7 @@ mod lattice {
         kill.store(true, Ordering::Release);
         pool.offer(1, frame).unwrap();
         assert_eq!(kit.next(), Ev::Finally(5));
-        pool.close();
+        pool.complete();
         lattice.close();
         assert!(kit.seen.try_recv().is_err(), "execute never ran");
     }

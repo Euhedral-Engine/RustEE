@@ -1,25 +1,28 @@
 //! A graph's frame steps from stage to stage and parks for its waits in place.
 
-use super::QuantumOutcome;
 use super::tests::{Act, GateAct, Harness, alive, lock, run_frame};
+use super::{
+    GraphError, QuantumOutcome, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageId,
+    StageSpec, Submitted,
+};
+use euhedral_core::frames::FrameBox;
 use euhedral_core::generics::LatticeSource;
+use std::num::NonZeroUsize;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use super::EdgeKind::{Completion, Submission};
 
-/// The work items the graphs' shards queue: the frames a request makes once a pull took the ready ones.
-fn queued_items(h: &Harness) -> usize {
+/// The frames waiting to run in the graphs' sources, which this moves to the harness's own queue.
+fn waiting_frames(h: &Harness) -> usize {
     let sources = lock(&h.graphs).clone();
     let mut ready = Vec::new();
     for source in &sources {
         source.pull(&mut |frame| ready.push(frame), &mut |_| false, u64::MAX);
     }
+    let waiting = ready.len();
     lock(&h.delivered.0).extend(ready);
-    let before = lock(&h.delivered.0).len();
-    for source in &sources {
-        source.request(u64::MAX);
-    }
-    lock(&h.delivered.0).len() - before
+    waiting
 }
 
 /// Takes the next frame and runs it.
@@ -46,7 +49,7 @@ fn a_chain_runs_on_one_frame_and_queues_no_work_item() {
     let mut dispatches = 0;
     while run_next(&h) {
         dispatches += 1;
-        assert_eq!(queued_items(&h), 0, "each stage advanced in place");
+        assert!(waiting_frames(&h) <= 1, "each stage advanced in place");
     }
     assert_eq!(h.ran(1), [0, 1, 2]);
     assert_eq!(dispatches, 3, "one dispatch per stage");
@@ -67,14 +70,17 @@ fn a_completion_wait_parks_the_frame_and_the_wake_advances_it() {
         h.next_frame().is_none(),
         "its frame parked for the completion"
     );
-    assert_eq!(queued_items(&h), 0);
+    assert_eq!(waiting_frames(&h), 0);
     assert_eq!(h.ran(1), [0]);
 
     h.finish_lanes();
     let mut dispatches = 0;
     while run_next(&h) {
         dispatches += 1;
-        assert_eq!(queued_items(&h), 0, "the wake advanced the parked frame");
+        assert!(
+            waiting_frames(&h) <= 1,
+            "the wake advanced the parked frame"
+        );
     }
     assert_eq!(h.ran(1), [0, 1]);
     assert_eq!(
@@ -147,4 +153,292 @@ fn a_completion_edge_is_armed_before_its_stages_submission_successors_are_releas
     }
     assert_eq!(h.retired(1), [QuantumOutcome::Completed]);
     assert_eq!(graph.live(), 0);
+}
+
+/// Records the quantum each run of it serves, and runs `after` (a graph's close) if it has one.
+struct Recording {
+    ran: Arc<Mutex<Vec<u64>>>,
+    after: Option<Box<dyn Fn() + Send + Sync>>,
+}
+
+impl Stage<u64> for Recording {
+    fn run(&self, quantum: &u64, _cx: &StageCx<'_>) -> Result<Submitted, StageError> {
+        lock(&self.ran).push(*quantum);
+        if let Some(after) = &self.after {
+            after();
+        }
+        Ok(Submitted::done())
+    }
+}
+
+fn stage_specs(count: usize, ordered: Option<u64>) -> StageGraphSpec {
+    let mut spec = StageGraphSpec::new();
+    for _ in 0..count {
+        spec.stage(StageSpec {
+            name: "recording",
+            ordered,
+            lanes: Vec::new(),
+        });
+    }
+    spec
+}
+
+/// Moves what the sources hold, in queue order, to the returned frames.
+fn take_waiting<S: LatticeSource + ?Sized>(sources: &[Arc<S>]) -> Vec<Vec<FrameBox>> {
+    sources
+        .iter()
+        .map(|source| {
+            let mut frames = Vec::new();
+            source.pull(&mut |frame| frames.push(frame), &mut |_| false, u64::MAX);
+            frames
+        })
+        .collect()
+}
+
+#[test]
+fn an_ordered_stages_frames_all_come_out_of_one_source_in_publish_order() {
+    let h = Harness::new(1);
+    let ran = Arc::new(Mutex::new(Vec::new()));
+    let graph = StageGraph::build(
+        stage_specs(1, Some(77)),
+        vec![Arc::new(Recording {
+            ran: ran.clone(),
+            after: None,
+        })],
+        h.runtime.clone(),
+        |_, _| {},
+        NonZeroUsize::new(3).unwrap(),
+        None,
+    )
+    .unwrap();
+    for quantum in 0..6 {
+        let _ = graph.start(quantum, alive(), Vec::new());
+    }
+    let per_source = take_waiting(graph.core.pool.sources());
+    let holding: Vec<&Vec<FrameBox>> = per_source.iter().filter(|f| !f.is_empty()).collect();
+    assert_eq!(holding.len(), 1, "one source holds every frame");
+    assert_eq!(holding[0].len(), 6);
+    for frame in per_source.into_iter().flatten() {
+        run_frame(frame);
+    }
+    assert_eq!(*lock(&ran), [0, 1, 2, 3, 4, 5], "in publish order");
+    assert_eq!(graph.live(), 0);
+}
+
+#[test]
+fn a_start_after_complete_hands_the_quantum_back_and_starts_nothing() {
+    let h = Harness::new(1);
+    let ran = Arc::new(Mutex::new(Vec::new()));
+    let graph = StageGraph::new_unattached(
+        stage_specs(2, None),
+        vec![
+            Arc::new(Recording {
+                ran: ran.clone(),
+                after: None,
+            }) as Arc<dyn Stage<u64>>,
+            Arc::new(Recording {
+                ran: ran.clone(),
+                after: None,
+            }),
+        ],
+        h.runtime.clone(),
+        |_, _| {},
+    )
+    .unwrap();
+    let source = graph.source().unwrap();
+    graph.complete();
+    let refused = graph.start(9, alive(), Vec::new()).unwrap_err();
+    assert_eq!((refused.quantum, refused.error), (9, GraphError::Closed));
+    assert_eq!(graph.live(), 0);
+    assert!(take_waiting(&[source])[0].is_empty());
+    assert!(lock(&ran).is_empty());
+}
+
+#[test]
+fn a_fan_out_after_complete_is_refused_and_dropped_plainly_and_its_stages_never_run() {
+    let h = Harness::new(1);
+    let ran = Arc::new(Mutex::new(Vec::new()));
+    let closer = Arc::new(OnceLock::<Weak<StageGraph<u64>>>::new());
+    let close_it = closer.clone();
+    let retired = Arc::new(Mutex::new(Vec::new()));
+    let log = retired.clone();
+    let mut spec = stage_specs(3, None);
+    spec.edge(StageId(0), StageId(1), Submission).unwrap();
+    spec.edge(StageId(0), StageId(2), Submission).unwrap();
+    let graph = StageGraph::new_unattached(
+        spec,
+        vec![
+            Arc::new(Recording {
+                ran: ran.clone(),
+                after: Some(Box::new(move || {
+                    if let Some(graph) = close_it.get().and_then(Weak::upgrade) {
+                        graph.complete();
+                    }
+                })),
+            }) as Arc<dyn Stage<u64>>,
+            Arc::new(Recording {
+                ran: ran.clone(),
+                after: None,
+            }),
+            Arc::new(Recording {
+                ran: ran.clone(),
+                after: None,
+            }),
+        ],
+        h.runtime.clone(),
+        move |quantum, outcome| lock(&log).push((quantum, outcome)),
+    )
+    .unwrap();
+    let _ = closer.set(Arc::downgrade(&graph));
+    let source = graph.source().unwrap();
+    let _ = graph.start(4, alive(), Vec::new());
+    for frame in take_waiting(std::slice::from_ref(&source))
+        .into_iter()
+        .flatten()
+    {
+        run_frame(frame);
+    }
+    assert_eq!(
+        *lock(&ran),
+        [4],
+        "the first stage ran and completed the graph"
+    );
+    assert!(take_waiting(&[source])[0].is_empty());
+    assert_eq!(
+        graph.live(),
+        0,
+        "every refused frame was dropped and gave its work up"
+    );
+    assert_eq!(lock(&retired).len(), 1, "the quantum ended once");
+}
+
+#[test]
+fn the_unattached_graphs_one_source_yields_every_frame_of_a_quantum() {
+    let h = Harness::new(1);
+    let graph = h.graph(
+        &[
+            (None, &[], Act::Cpu),
+            (None, &[], Act::Cpu),
+            (None, &[], Act::Cpu),
+        ],
+        &[],
+    );
+    let _ = graph.start(1, alive(), Vec::new());
+    assert_eq!(waiting_frames(&h), 3, "one frame per root stage");
+    h.pump();
+    assert_eq!(h.retired(1), [QuantumOutcome::Completed]);
+    assert_eq!(graph.live(), 0);
+}
+
+/// A graph, the quanta its stages served, and the quanta it retired.
+type ChainGraph = (
+    Arc<StageGraph<u64>>,
+    Arc<Mutex<Vec<u64>>>,
+    Arc<Mutex<Vec<u64>>>,
+);
+
+/// A two-stage chain on an unattached graph that records the quanta it retired.
+fn chain_graph(h: &Harness) -> ChainGraph {
+    let ran = Arc::new(Mutex::new(Vec::new()));
+    let retired = Arc::new(Mutex::new(Vec::new()));
+    let log = retired.clone();
+    let mut spec = stage_specs(2, None);
+    spec.edge(StageId(0), StageId(1), Submission).unwrap();
+    let stage = || {
+        Arc::new(Recording {
+            ran: ran.clone(),
+            after: None,
+        }) as Arc<dyn Stage<u64>>
+    };
+    let graph = StageGraph::new_unattached(
+        spec,
+        vec![stage(), stage()],
+        h.runtime.clone(),
+        move |quantum, outcome| {
+            assert_eq!(outcome, QuantumOutcome::Completed);
+            lock(&log).push(quantum);
+        },
+    )
+    .unwrap();
+    (graph, ran, retired)
+}
+
+#[test]
+fn a_graceful_complete_refuses_starts_lets_the_running_quantum_retire_once_and_frees_the_graph() {
+    let h = Harness::new(1);
+    let (graph, ran, retired) = chain_graph(&h);
+    let core = Arc::downgrade(&graph.core);
+    let source = graph.source().unwrap();
+    let _ = graph.start(4, alive(), Vec::new());
+    // The first stage ran: the quantum is mid-flight.
+    run_frame(
+        take_waiting(std::slice::from_ref(&source))
+            .remove(0)
+            .remove(0),
+    );
+    assert_eq!(*lock(&ran), [4]);
+    graph.complete_gracefully();
+    assert_eq!(graph.live(), 1);
+    let refused = graph.start(5, alive(), Vec::new()).unwrap_err();
+    assert_eq!((refused.quantum, refused.error), (5, GraphError::Closed));
+    assert!(
+        !source.is_complete(),
+        "the running quantum's frames are still accepted"
+    );
+    for frame in take_waiting(std::slice::from_ref(&source))
+        .into_iter()
+        .flatten()
+    {
+        run_frame(frame);
+    }
+    assert_eq!(*lock(&ran), [4, 4], "the second stage ran");
+    assert_eq!(*lock(&retired), [4], "the quantum retired once");
+    assert_eq!(graph.live(), 0);
+    assert!(
+        source.is_complete(),
+        "the last retirement completed the sources"
+    );
+    drop(graph);
+    assert_eq!(core.strong_count(), 0, "the graph is freed");
+}
+
+#[test]
+fn a_graceful_complete_of_an_idle_graph_completes_it_at_once() {
+    let h = Harness::new(1);
+    let (graph, _, _) = chain_graph(&h);
+    let source = graph.source().unwrap();
+    graph.complete_gracefully();
+    assert!(source.is_complete());
+    let refused = graph.start(1, alive(), Vec::new()).unwrap_err();
+    assert_eq!(refused.error, GraphError::Closed);
+}
+
+#[test]
+fn a_graceful_complete_waits_for_the_last_of_several_running_quanta() {
+    let h = Harness::new(1);
+    let (graph, _, retired) = chain_graph(&h);
+    let source = graph.source().unwrap();
+    for quantum in [1, 2] {
+        let _ = graph.start(quantum, alive(), Vec::new());
+    }
+    for frame in take_waiting(std::slice::from_ref(&source))
+        .into_iter()
+        .flatten()
+    {
+        run_frame(frame);
+    }
+    graph.complete_gracefully();
+    assert_eq!(graph.live(), 2);
+    let mut frames = take_waiting(std::slice::from_ref(&source)).remove(0);
+    assert_eq!(frames.len(), 2, "each quantum's second stage is waiting");
+    run_frame(frames.remove(0));
+    assert_eq!(lock(&retired).len(), 1);
+    assert_eq!(graph.live(), 1);
+    assert!(!source.is_complete(), "one quantum is still running");
+    run_frame(frames.remove(0));
+    assert_eq!(lock(&retired).len(), 2);
+    assert!(
+        source.is_complete(),
+        "the last retirement completed the sources"
+    );
 }

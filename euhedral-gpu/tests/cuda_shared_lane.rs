@@ -27,7 +27,7 @@ use euhedral_gpu::{
     open_shared_lanes,
 };
 use euhedral_graph::{
-    Completions, DEFAULT_RETRY_BACKSTOP, EdgeKind, GraphRuntime, LaneControl, LaneId,
+    Clock, Completions, DEFAULT_RETRY_BACKSTOP, EdgeKind, GraphRuntime, LaneControl, LaneId,
     QuantumOutcome, RetireCell, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageSpec,
     Submitted,
 };
@@ -283,6 +283,7 @@ fn stages_submit_on_their_lanes_and_the_boundary_covers_both() {
         GraphRuntime {
             completions: completions.clone(),
             lanes: lanes.pool.clone(),
+            clock: Clock::wall(),
             retries: Arc::default(),
             retry_backstop: DEFAULT_RETRY_BACKSTOP,
         },
@@ -518,6 +519,7 @@ fn what_stages_hold_is_released_by_their_hooks_once_per_quantum() {
         GraphRuntime {
             completions: completions.clone(),
             lanes: lanes.pool.clone(),
+            clock: Clock::wall(),
             retries: Arc::default(),
             retry_backstop: DEFAULT_RETRY_BACKSTOP,
         },

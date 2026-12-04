@@ -15,8 +15,8 @@ use euhedral_core::frames::{Failure, FrameBox};
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_graph::{
-    Completions, DeviceQueue, GraphRuntime, LanePool, QuantumOutcome, QueueId, RetryCounts, Stage,
-    StageCx, StageError, StageGraph, StageGraphSpec, StageSpec, Submitted,
+    Clock, Completions, DeviceQueue, GraphRuntime, LanePool, QuantumOutcome, QueueId, RetryCounts,
+    Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageSpec, Submitted,
 };
 
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
@@ -185,6 +185,7 @@ impl World {
             GraphRuntime {
                 completions: completions.clone(),
                 lanes: pool,
+                clock: Clock::wall(),
                 retries: counts.clone(),
                 retry_backstop: if progress {
                     Duration::from_secs(3600)

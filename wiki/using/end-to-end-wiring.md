@@ -26,7 +26,7 @@ use euhedral_core::{
     generics::LatticeSource,
 };
 use euhedral_graph::{
-    Completions, DEFAULT_RETRY_BACKSTOP, DeviceQueue, GraphRuntime, LanePool, QuantumOutcome,
+    Clock, Completions, DEFAULT_RETRY_BACKSTOP, DeviceQueue, GraphRuntime, LanePool, QuantumOutcome,
     QueueId, RetryCounts, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageSpec,
     Submitted,
 };
@@ -134,6 +134,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = GraphRuntime {
         completions: completions.clone(),
         lanes: lanes.clone(),
+        clock: Clock::wall(),
         retries: Arc::new(RetryCounts::default()),
         retry_backstop: DEFAULT_RETRY_BACKSTOP,
     };
@@ -141,9 +142,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         spec,
         vec![Arc::new(EchoStage)],
         runtime,
-        lattice.clone(),
+        &lattice,
         NonZeroUsize::new(4).unwrap(),
-        Duration::from_secs(1),
         |quantum: Quantum, outcome| {
             if outcome == QuantumOutcome::Completed
                 && quantum.sender.send_pieces(quantum.body).is_ok()
@@ -199,4 +199,4 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - **Attach `io` and `completions` before `serve()`.** `EuhedralHttpServer::serve` expects both to be polled by the lattice already.
 - **Keep `lanes` alive until `completions.complete()`.** With a GPU pool (`euhedral_gpu::open_shared_lanes`), pass `&shared.queues` and keep `shared` alive past that point (see [`memory-and-gpu/device-lifecycle-and-testing.md`](memory-and-gpu/device-lifecycle-and-testing.md)).
 - **Bind stream cancellation to the quantum's kill switch.** Passing `sender.cancel_handle().kill_switch().clone()` to `StageGraph::start` aborts unrun stages when the client disconnects. Drop the returned `QuantumRef` so the quantum can retire.
-- **Drain outward-in on shutdown.** Stop intake (`server.stop`), wait for `graph.live() == 0`, `completions.pending() == 0` and `io.pending() == 0`, complete `completions` and `io`, wait for `lattice.is_drained()`, then `lattice.close()` and drop `lanes`.
+- **Drain outward-in on shutdown.** Stop intake (`server.stop`), wait for `graph.live() == 0`, `completions.pending() == 0` and `io.pending() == 0`, complete `completions` and `io`, wait for `lattice.is_drained()`, then `lattice.close()` and drop `lanes`. `graph.complete_gracefully()` stops new quanta and lets the running ones retire.

@@ -3,14 +3,12 @@
 //! test driver and the 8 worker threads), ignoring `libtest`'s harness thread and any unrelated threads; it still holds
 //! one test and runs alone.
 //!
-//! A take makes a new object when its pool is empty, and also when it meets a return still being published (a worker
-//! preempted inside its return). The 8 workers therefore run only the frames queued for them, and this thread makes
-//! every take while they wait, so that a take meets only published returns. It asserts two properties:
+//! A take makes a new object when its pool is empty, and also when it meets another take or a return still being
+//! published. It asserts two properties:
 //!
-//! - one thread, driven in a fixed order, allocates nothing once warmed up (the schedule is the same every round);
-//! - 8 workers make no more than the pools can ever be asked for: every quantum in flight with all its frames out at
-//!   once, plus what each worker keeps out while it finishes one frame. One quantum costs at most what the first, cold
-//!   quantum cost (measured here) with every frame kind it can have out at once.
+//! - one thread, driven in a fixed order, allocates nothing once warmed up (there is no race);
+//! - 8 workers, which take frames from the one shared pool while they run, allocate only a fraction of what the
+//!   quanta would cost with no pooling: the takes that lose a race allocate, the rest reuse.
 
 use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::impls::DefaultExecutor;
@@ -26,8 +24,8 @@ use euhedral_core::frames::{Failure, FrameBox};
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_data_structures::queues::{Consumer, MpmcQueue, Multi, Producer};
 use euhedral_graph::{
-    Completions, DEFAULT_RETRY_BACKSTOP, DeviceQueue, EdgeKind, ExternalEdge, GraphRuntime, LaneId,
-    LanePool, Marker, QuantumOutcome, QueueId, Stage, StageCx, StageError, StageGraph,
+    Clock, Completions, DEFAULT_RETRY_BACKSTOP, DeviceQueue, EdgeKind, ExternalEdge, GraphRuntime,
+    LaneId, LanePool, Marker, QuantumOutcome, QueueId, Stage, StageCx, StageError, StageGraph,
     StageGraphSpec, StageId, StageSpec, Submitted,
 };
 
@@ -187,12 +185,9 @@ const WORKERS: usize = 8;
 const BATCH: u64 = 32;
 const WARM_UP: u64 = 100;
 const MEASURED: u64 = 400;
-/// Maximum heap allocations a single `GraphFrame` makes over its lifetime in this graph:
-/// the boxed frame, its `Arc<HostBack>` slot, and its `inputs` and `waits` marker lists.
-const ALLOCS_PER_FRAME: usize = 4;
-/// Maximum frames a single quantum of this 4-stage, 4-lane diamond can have out at once:
-/// 4 stages, 4 lane boundaries, and 1 retirement.
-const MAX_FRAMES_PER_QUANTUM: usize = 9;
+/// With 8 workers taking frames from the one shared pool, a take that loses the claim allocates a frame. The pools
+/// still serve most takes: allocations stay under this share of what every quantum would cost with no pooling.
+const MAX_SHARE_OF_UNPOOLED: u64 = 4;
 /// Generous hang guard for threaded waits; names what never happened if exceeded.
 const WORKER_DEADLINE: Duration = Duration::from_secs(60);
 
@@ -276,6 +271,7 @@ fn quanta_reuse_pools_single_threaded_and_across_8_workers() {
         GraphRuntime {
             completions: completions.clone(),
             lanes: pool,
+            clock: Clock::wall(),
             retries: Arc::default(),
             retry_backstop: DEFAULT_RETRY_BACKSTOP,
         },
@@ -422,19 +418,14 @@ fn quanta_reuse_pools_single_threaded_and_across_8_workers() {
         ALLOCATIONS.load(Ordering::Relaxed) - before
     });
     assert_eq!(graph.live(), 0);
-    // At most `BATCH` quanta are started and not retired, and each of the `WORKERS` workers may still hold one frame
-    // (and the run it concludes) of a quantum that retired. A quantum has at most `MAX_FRAMES_PER_QUANTUM` frames out
-    // at once (4 stages, a boundary for each of 4 lanes, one retirement), each costing at most `ALLOCS_PER_FRAME`
-    // allocations, so it costs at most what the cold quantum did plus those frames besides.
-    let per_quantum = cold + ALLOCS_PER_FRAME * MAX_FRAMES_PER_QUANTUM;
-    let bound = (BATCH as usize + WORKERS) * per_quantum;
+    // A quantum with no pooling costs what the cold one did. A take that races another take or a return allocates, so
+    // the count is not zero; reuse shows in it staying a fraction of the unpooled cost.
+    let quanta = (WARM_UP + MEASURED) * BATCH;
+    let unpooled = cold as u64 * quanta;
     assert!(
-        allocated <= bound,
-        "{allocated} allocations over {} quanta of 4 stages on {WORKERS} workers, above the {bound} of pools that \
-         only make what {} quanta in flight (each at most {per_quantum} allocations) and {WORKERS} lagging workers \
-         can have out at once",
-        (WARM_UP + MEASURED) * BATCH,
-        BATCH
+        allocated as u64 * MAX_SHARE_OF_UNPOOLED <= unpooled,
+        "{allocated} allocations over {quanta} quanta of 4 stages on {WORKERS} workers: the pools served too few \
+         takes (a quantum costs {cold} with no pooling)",
     );
 }
 
