@@ -164,7 +164,8 @@ pub fn retire_into_with<S: Stream, T: Send + 'static>(
             offer: offer.clone(),
         },
     );
-    slot.park(carrier, offer);
+    // SAFETY: the slot was made and armed above and is parked here once, by the one call that waits for it.
+    unsafe { slot.park(carrier, offer) };
     Ok(())
 }
 

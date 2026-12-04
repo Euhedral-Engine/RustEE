@@ -78,8 +78,14 @@ impl RetireSlot {
     }
 
     /// Parks `frame` until the callback arrives, then hands it to `target`; if it arrived already, hands it over at
-    /// once, here. Once per arming, by the one party that waits for it.
-    pub fn park(&self, frame: FrameBox, target: Arc<dyn RetireTarget>) {
+    /// once, here.
+    ///
+    /// # Safety
+    ///
+    /// At most once per arming of this slot, by the one party that waits for it, and never concurrently with another
+    /// `park` on the same slot: the slot has one node, and a second `park` before the callback arrives would write
+    /// it while it is in use and push it twice.
+    pub unsafe fn park(&self, frame: FrameBox, target: Arc<dyn RetireTarget>) {
         // SAFETY: no thread reads the node before the push below publishes it.
         unsafe { self.node.held.write(|held| *held = Some((frame, target))) };
         // SAFETY: the node is the slot's and stays in place until the seal hands it back or this push refuses it.

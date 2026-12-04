@@ -3770,7 +3770,8 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GraphStep<Q, L
         };
         if let Some(slot) = step.slot.take() {
             step.parked = Some(Wait::Retired(slot.clone()));
-            slot.park(frame.into_box(), run.core.pool.clone());
+            // SAFETY: `step.slot` was taken above, so this frame is the one party waiting on this arming.
+            unsafe { slot.park(frame.into_box(), run.core.pool.clone()) };
             return;
         }
         let Some(wait) = step.wait.take() else {
