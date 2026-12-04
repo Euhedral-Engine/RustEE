@@ -170,7 +170,10 @@ flowchart TB
 ## 2. The layers
 
 An arrow means "uses". A layer also uses the layers further down (the domain parks frames in a
-`RetireSlot` directly, for example). No module uses one above it.
+`RetireSlot` directly, for example). On the main path no module uses one above it. There are two
+exceptions elsewhere: on the older path `LaneSource` uses the queue types of `LaneIntakes`, which
+sits above it, and with the `testing` feature on, `clock` and `lane_source` use the stepped clock
+of `testing`.
 
 ```mermaid
 flowchart TB
