@@ -11,7 +11,7 @@ Construct a [`StageGraphSpec<Q, L>`](../../../euhedral-graph/src/stage_graph.rs)
 | Feature | API | Contract |
 |---|---|---|
 | **Submission edge** | `EdgeKind::Submission` | The successor starts as soon as the predecessor submits. Cross-lane order is kept on the device via `cx.waits()`. |
-| **Completion edge** | `EdgeKind::Completion` | The successor waits until the predecessor's device work retires and any returned host `Ready` token completes. |
+| **Completion edge** | `EdgeKind::Completion` | The successor waits until the predecessor's device work retires and any returned host completion completes. |
 | **External edge** | [`ExternalEdge`](../../../euhedral-graph/src/stage_graph.rs) at `start(...)` | Makes a stage of the new quantum depend on a stage of an earlier quantum held by a [`QuantumRef`](../../../euhedral-graph/src/stage_graph.rs). Accepts any `IntoIterator<Item = ExternalEdge>`. |
 | **Order** | (none) | A quantum's own steps run in order. Quanta are not ordered against each other, whatever their routing hash: restore an order with a [`Sequencer`](sequencing.md). |
 | **Locality policy** | `StageGraphSpec::set_routing_policy` | Sets `SocketLocal` or `CacheLocal` on stages so dependent stages stay on one core or socket. |

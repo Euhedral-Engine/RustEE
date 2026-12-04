@@ -1,6 +1,6 @@
 # Non-Blocking Dataflow (`euhedral-graph`)
 
-[`euhedral-graph`](../../../euhedral-graph/src/lib.rs) adds stage graphs, completions, in-order resequencing, work pools and device timelines on top of [`euhedral-core`](../../../euhedral-core/src/lib.rs). It spawns no thread, blocks no worker and takes no lock on the hot path. It does not re-export `euhedral-core` types (`Frame`, `LatticeSource`, `ControlPlaneLattice`).
+[`euhedral-graph`](../../../euhedral-graph/src/lib.rs) adds stage graphs, in-order resequencing, work pools and device timelines on top of [`euhedral-core`](../../../euhedral-core/src/lib.rs). It spawns no thread, blocks no worker and takes no lock on the hot path. It does not re-export `euhedral-core` types (`Frame`, `LatticeSource`, `ControlPlaneLattice`).
 
 ## Execution Events: Submission vs. Completion
 

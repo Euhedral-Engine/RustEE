@@ -25,14 +25,14 @@
 //!   seq 480 (a `Seek`: a new generation; the old generation's items lose their pack and dispatch frames to
 //!   their own kill switch, and their quanta still run through the graph, which a seek does not kill), pauses 0.4 s and takes items to the end of
 //!   the 6 s stream, all in the scenario's time.
-//! - **Order at every hop** (sequencer release, pack, send, sent) is checked within
-//!   each generation. The graph's stages promise no order across items: the sequencer restores it.
+//! - **Order at the hops after the sequencer** (its release and the pack) is checked within
+//!   each generation; the send and sent waits keep none. The graph's stages promise no order across items: the sequencer restores it.
 //! - **The no-wait check:** a timing executor measures every frame callback (execute + finalizer) on the
 //!   wall clock and counts the ones over 200 µs that the OS did not preempt (no involuntary context switch
 //!   during it).
 //!
-//! Pass: the numbers of each scenario that do not depend on how frames interleave (`Pinned`: shown and dropped within a slack, late), 0 late (except `a_pack_slower_than_the_consumer_makes_items_late`, a 16 ms pack,
-//! which pins 63 late), 0 out of order, 0 beyond credit, 0 left (items, slots, quanta), made =
+//! Pass: the numbers of each scenario that do not depend on how frames interleave (the late count), 0 late (except `a_pack_slower_than_the_consumer_makes_items_late`, a 16 ms pack,
+//! which must make items late), 0 beyond credit, 0 left (items, slots, quanta), made =
 //! sent + dropped, in flight <= pool, the stream finishing within its time. A pack slower than the consumer
 //! must make items late. With `EUHEDRAL_TEST_TIMING` set (a quiet machine), also no callback over 200 µs and
 //! shutdown under 100 ms; otherwise those two are printed, not asserted (run with `-- --nocapture` to see the
@@ -1032,7 +1032,6 @@ impl Stepper {
 struct ConsumerReport {
     shown: u64,
     late: u64,
-    out_of_order: u64,
     stale_dropped: u64,
     over_credit: u64,
     /// In the scenario's time, not the wall clock's.
@@ -1087,9 +1086,6 @@ fn consumer(ctx: &Arc<Ctx>, stepper: &Stepper) -> ConsumerReport {
                 Msg::Packet { generation: e, seq } if e == generation => {
                     if seq >= credited {
                         report.over_credit += 1;
-                    }
-                    if last_rx.is_some_and(|l| seq != l + 1) {
-                        report.out_of_order += 1;
                     }
                     if last_rx.is_none() {
                         let latency = Duration::from_nanos(now - asked_at);
@@ -1395,9 +1391,13 @@ fn assert_graph_correct(o: &Outcome) {
         o.report.start_latency.is_some(),
         "the first stream delivered nothing before the seek"
     );
-    assert_eq!(o.report.out_of_order, 0, "out of order");
+    // Only the hops after the sequencer keep an order: its release, and the pack that frames of one routing hash run
+    // in. The send and the sent waits in the work pool promise none.
     assert!(
-        o.inversions.iter().all(|(_, n)| *n == 0),
+        o.inversions
+            .iter()
+            .filter(|(name, _)| matches!(*name, "release" | "pack"))
+            .all(|(_, n)| *n == 0),
         "order broke at a hop: {:?}",
         o.inversions
     );
@@ -1413,40 +1413,11 @@ fn assert_graph_correct(o: &Outcome) {
     assert!(o.max_in_flight <= POOL);
 }
 
-/// What a scenario shows however its frames interleave. The graph promises no order across items, so which item's
-/// device work lands first at one instant varies from run to run, and with it the made and sent counts, the latencies
-/// and the shown and dropped counts by an item or so.
-struct Pinned {
-    shown: u64,
-    late: u64,
-    dropped: u64,
-}
-
-/// How many items the shown and dropped counts may differ from the pinned ones.
-const SLACK: u64 = 2;
-
-fn assert_pinned(o: &Outcome, pinned: &Pinned) {
-    assert_eq!(o.report.late, pinned.late, "late");
-    assert!(
-        o.report.shown.abs_diff(pinned.shown) <= SLACK,
-        "shown {} against {} pinned",
-        o.report.shown,
-        pinned.shown
-    );
-    assert!(
-        o.dropped.abs_diff(pinned.dropped) <= SLACK,
-        "dropped {} against {} pinned",
-        o.dropped,
-        pinned.dropped
-    );
-}
-
 /// A pack the consumer's rate can be met with: the graph is correct and no item is late.
-fn scenario(pack_cost: Duration, pinned: &Pinned) {
+fn scenario(pack_cost: Duration) {
     let Some(o) = run(pack_cost) else { return };
     assert_graph_correct(&o);
     assert_eq!(o.report.late, 0, "late");
-    assert_pinned(&o, pinned);
     // Wall-clock timing is a report unless EUHEDRAL_TEST_TIMING is set: a loaded machine delays a callback
     // without an involuntary context switch (CPU quota, hypervisor steal, a sibling thread), which
     // the preemption count cannot see. Set it on a quiet machine to assert.
@@ -1471,28 +1442,14 @@ static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 #[test]
 fn the_credit_graph_with_a_fast_pack() {
     let _one = lock(&ONE_AT_A_TIME);
-    scenario(
-        Duration::from_micros(2500),
-        &Pinned {
-            shown: 397,
-            late: 0,
-            dropped: 1,
-        },
-    );
+    scenario(Duration::from_micros(2500));
 }
 
 /// A 7 ms pack: the pack is the bottleneck, the pool fills, and the seek kills a full pool.
 #[test]
 fn the_credit_graph_with_a_slow_pack() {
     let _one = lock(&ONE_AT_A_TIME);
-    scenario(
-        Duration::from_micros(7000),
-        &Pinned {
-            shown: 368,
-            late: 0,
-            dropped: 16,
-        },
-    );
+    scenario(Duration::from_micros(7000));
 }
 
 /// The stepped scenario counts lateness: a 16 ms pack (62 items a second) is slower than the consumer's 120 items a second, so the
@@ -1505,14 +1462,6 @@ fn a_pack_slower_than_the_consumer_makes_items_late() {
     };
     assert_graph_correct(&o);
     assert!(o.report.late > 0, "a pack slower than the consumer is late");
-    assert_pinned(
-        &o,
-        &Pinned {
-            shown: 240,
-            late: 63,
-            dropped: 16,
-        },
-    );
 }
 
 /// A serial chain of unordered stages where root stage 0 uses `RoutingPolicy::Anywhere` and

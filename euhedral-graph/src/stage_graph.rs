@@ -3502,8 +3502,8 @@ struct GraphStep<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
 
 impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Drop for GraphStep<Q, L> {
     /// A frame dropped while it serves its run: if the device or the host may still use what the quantum holds (a
-    /// marker, a retirement or host work not reached) the frame is let go with its claim, counted as leaked; otherwise
-    /// the quantum fails and the frame ends as a dead one. So a drop is safe on any thread, whenever it comes.
+    /// marker, a retirement or host work not reached) the frame is let go with its claim and the quantum stays live;
+    /// otherwise the quantum fails and the frame ends as a dead one. So a drop is safe on any thread, whenever it comes.
     fn drop(&mut self) {
         let Some(run) = self.run.take() else {
             return;
@@ -7760,6 +7760,42 @@ mod tests {
         assert_eq!(h.abandoned(1), [1], "once it is ready");
         assert_eq!(h.retired(1), [QuantumOutcome::Killed]);
         assert_eq!(graph.live(), 0);
+    }
+
+    /// A parked host wait that a source gives up (a registration raced the source's completion and was cancelled): the
+    /// frame is dropped with its host work. Whether the host work fired, its handle was dropped, or neither: only work
+    /// that may still run holds the quantum.
+    #[test]
+    fn a_host_wait_given_up_while_its_host_work_has_not_fired_holds_its_quantum() {
+        for (fires, drops) in [(false, false), (true, false), (false, true)] {
+            let h = Harness::new(1);
+            let (completion, fire) = HostCompletion::new();
+            let graph = h.graph(&[(&[], Act::Cpu)], &[]);
+            let _ = graph.start(1, Vec::new());
+            let frame = h.next_frame().expect("the root's frame");
+            let Ok(mut frame) = frame.downcast::<GraphFrame<u64, dyn DeviceQueue>>() else {
+                panic!("a graph's frame");
+            };
+            frame.stepper_mut().host = Some(completion.0);
+            if fires {
+                fire.fire();
+            } else if drops {
+                drop(fire);
+            }
+            drop(frame);
+            h.pump();
+            if !fires && !drops {
+                assert_eq!(
+                    graph.live(),
+                    1,
+                    "host work that may still run holds the quantum"
+                );
+                assert!(h.retired(1).is_empty());
+            } else {
+                assert_eq!(graph.live(), 0, "fires={fires}");
+                assert_eq!(h.retired(1).len(), 1, "fires={fires}");
+            }
+        }
     }
 
     /// Two stages of one quantum with host work: the quantum waits for the work of both.

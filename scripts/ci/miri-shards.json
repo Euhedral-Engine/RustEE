@@ -195,7 +195,7 @@
   "crate": "euhedral-graph",
   "seeds": 1,
   "commands": [
-   "cargo miri test -p euhedral-graph --lib -- stage_graph::tests::subscriptions_before stage_graph::tests::external_pins stage_graph::tests::a_rebound_run stage_graph::tests::a_cancelled_quantum stage_graph::tests::a_failed_middle_stage stage_graph::tests::a_cpu_middle_stage stage_graph::tests::a_killed_quantum_waits_for_a_host stage_graph::tests::a_quantum_killed_with_two stage_graph::tests::a_stage_that_submits_into"
+   "cargo miri test -p euhedral-graph --lib -- stage_graph::tests::subscriptions_before stage_graph::tests::external_pins stage_graph::tests::a_rebound_run stage_graph::tests::a_cancelled_quantum stage_graph::tests::a_failed_middle_stage stage_graph::tests::a_cpu_middle_stage stage_graph::tests::a_killed_quantum_waits_for_its_stages stage_graph::tests::a_host_wait_given_up_while_its_host_work_has_not_fired stage_graph::tests::a_killed_quantum_waits_for_a_host stage_graph::tests::a_quantum_killed_with_two stage_graph::tests::a_stage_that_submits_into"
   ]
  },
  {

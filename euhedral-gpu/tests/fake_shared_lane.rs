@@ -203,7 +203,7 @@ fn a_panicking_submission_gives_its_marker_slot_back() {
 
 /// The device's retirement callback only fills the slot its arm named.
 #[test]
-fn a_retirement_fills_the_slot_it_was_armed_with_and_a_frame_settles_it() {
+fn a_retirement_fills_the_slot_it_was_armed_with() {
     let gpu = gpu();
     let kernel = kernel(&gpu);
     let word_at = gpu.alloc(4);
