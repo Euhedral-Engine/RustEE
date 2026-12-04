@@ -274,6 +274,7 @@ fn complete_tells_the_receiver_once() {
 fn dropping_the_source_ends_every_item_it_still_holds() {
     let rig = Rig::new(1, &[]);
     let probe = rig.probe.clone();
+    let dead = Arc::new(AtomicBool::new(false));
     // Item 1 is armed (its retirement is pending) and item 2 waits on the gate.
     rig.deliver(rig.job(1).submit(true), rig.lane(0));
     rig.deliver(rig.job(2).need(9), rig.lane(0));
@@ -284,51 +285,29 @@ fn dropping_the_source_ends_every_item_it_still_holds() {
     rig.deliver(rig.job(10).frame(), rig.lane(0));
     rig.deliver(rig.job(11).frame(), rig.lane(0));
     rig.deliver(rig.job(12).frame(), rig.lane(0));
+    rig.deliver(rig.job(13).frame_killed_by(dead.clone()), rig.lane(0));
     rig.deliver(rig.job(3).submit(false), rig.lane(0));
     rig.deliver(rig.job(4), rig.lane(0));
     rig.request(0, 1);
     assert_eq!(rig.received(0), vec![10, 11]);
-    assert_eq!(probe.ran(), vec![1, 10, 11, 12, 3], "item 4 never ran");
+    assert_eq!(probe.ran(), vec![1, 10, 11, 12, 13, 3], "item 4 never ran");
     let pushed = rig.received(0).len();
+    dead.store(true, Ordering::SeqCst);
     drop(rig);
     assert_eq!(
         probe.dropped.load(Ordering::SeqCst),
-        7,
+        8,
         "every item was dropped"
     );
     assert_eq!(
         probe.ends.dropped.load(Ordering::SeqCst),
-        pushed + 1,
-        "the pushed frames went with their receiver, and the unpushed frame was dropped"
+        pushed + 2,
+        "the pushed frames went with their receiver, and the unpushed alive and dead frames were dropped"
     );
     assert_eq!(
         probe.ends.lifecycle.load(Ordering::SeqCst),
         0,
-        "no lifecycle method of the unpushed frame ran"
-    );
-}
-
-#[test]
-fn dropping_the_source_drops_the_frames_no_worker_took_alive_or_dead_with_no_lifecycle_call() {
-    let rig = Rig::new(1, &[]);
-    let probe = rig.probe.clone();
-    let dead = Arc::new(AtomicBool::new(false));
-    rig.deliver(rig.job(10).frame(), rig.lane(0));
-    rig.deliver(rig.job(11).frame(), rig.lane(0));
-    rig.deliver(rig.job(12).frame_killed_by(dead.clone()), rig.lane(0));
-    rig.request(0, 1);
-    assert_eq!(rig.received(0), vec![10]);
-    dead.store(true, Ordering::SeqCst);
-    drop(rig);
-    assert_eq!(
-        probe.ends.dropped.load(Ordering::SeqCst),
-        3,
-        "the pushed frame, the alive frame no worker took and the dead one were all dropped"
-    );
-    assert_eq!(
-        probe.ends.lifecycle.load(Ordering::SeqCst),
-        0,
-        "no lifecycle method ran on any of them"
+        "no lifecycle method ran on the unpushed frames, alive or dead"
     );
 }
 
