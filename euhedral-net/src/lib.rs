@@ -21,6 +21,8 @@ pub mod proto;
 pub mod server;
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 mod station;
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
+mod timeouts;
 #[cfg(feature = "tls")]
 pub mod tls;
 pub mod write;

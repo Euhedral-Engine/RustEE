@@ -24,7 +24,7 @@ use euhedral_core::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader};
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_core::impls::{BaseCloneableObject, DefaultExecutor};
 use euhedral_core::ingest::{IngestSink, QueueIngestSink};
-use euhedral_graph::Completions;
+use euhedral_graph::clock::Clock;
 use euhedral_graph::testing::StepClock;
 use euhedral_hardware_utils::affinity;
 use euhedral_io::AsyncIo;
@@ -213,15 +213,13 @@ impl Frame for DrainCompleteFrame {
 struct ServerRig {
     lattice: Arc<ControlPlaneLattice>,
     io: Arc<AsyncIo>,
-    completions: Arc<Completions>,
     subgraph_sink: Arc<QueueIngestSink>,
     handle: HttpServerHandle,
 }
 
 impl ServerRig {
     fn start(config: HttpServerConfig, service: TestService) -> Self {
-        let completions = Completions::without_lanes();
-        Self::start_with_completions(config, service, completions)
+        Self::start_with_clock(config, service, Clock::wall())
     }
 
     fn start_stepped(
@@ -229,28 +227,21 @@ impl ServerRig {
         service: TestService,
         clock: Arc<StepClock>,
     ) -> Self {
-        let completions = Completions::with_step_clock(None, clock);
-        Self::start_with_completions(config, service, completions)
+        Self::start_with_clock(config, service, Clock::stepped(clock))
     }
 
-    fn start_with_completions(
-        config: HttpServerConfig,
-        service: TestService,
-        completions: Arc<Completions>,
-    ) -> Self {
+    fn start_with_clock(config: HttpServerConfig, service: TestService, clock: Clock) -> Self {
         let lattice = start_lattice();
         let io = AsyncIo::open().expect("open AsyncIo");
         let subgraph_sink = Arc::new(QueueIngestSink::new());
         lattice.add_upstream(io.clone()).unwrap();
-        lattice.add_upstream(completions.clone()).unwrap();
         lattice.add_upstream(subgraph_sink.delegate()).unwrap();
         service.set_subgraph_sink(Arc::clone(&subgraph_sink));
-        let handle = EuhedralHttpServer::serve(config, &lattice, &io, &completions, service)
+        let handle = EuhedralHttpServer::serve(config, &lattice, &io, clock, service)
             .expect("serve EuhedralHttpServer");
         Self {
             lattice,
             io,
-            completions,
             subgraph_sink,
             handle,
         }
@@ -280,7 +271,6 @@ impl ServerRig {
         );
         drop(self.handle);
         self.io.complete();
-        self.completions.complete();
         self.subgraph_sink.complete_gracefully();
         self.lattice.close();
     }
@@ -399,7 +389,6 @@ impl TestService {
         rx
     }
 
-    #[cfg(feature = "http2")]
     fn set_parked_gate(&self) -> mpsc::Receiver<ServerStreamSender> {
         let (tx, rx) = mpsc::channel();
         *self.inner.gates.parked_sender.lock().unwrap() = Some(tx);
@@ -652,7 +641,12 @@ impl HttpService for TestService {
                         if let Some(tx) = self.inner.gates.hung_stream_open.lock().unwrap().take() {
                             let _ = tx.send(());
                         }
-                        std::mem::forget(sender);
+                        // A test that wants the stream's sender takes it; otherwise it stays hung.
+                        if let Some(tx) = self.inner.gates.parked_sender.lock().unwrap().take() {
+                            let _ = tx.send(sender);
+                        } else {
+                            std::mem::forget(sender);
+                        }
                         Ok(())
                     }
                     "/parked" => {
@@ -2254,6 +2248,7 @@ fn step_clock_stop_policy_escalates_hung_stream_at_exact_drain_limit() {
     let clock = StepClock::new();
     let service = TestService::new();
     let (open_rx, drain_rx, cancel_rx) = service.set_hung_stream_gates();
+    let sender_rx = service.set_parked_gate();
 
     let drain_limit = Duration::from_secs(5);
     let mut cfg = tcp_config(loopback_ephemeral());
@@ -2278,6 +2273,7 @@ fn step_clock_stop_policy_escalates_hung_stream_at_exact_drain_limit() {
     .unwrap();
 
     recv_patience(&open_rx, "hung stream open");
+    let sender = recv_patience(&sender_rx, "hung stream sender");
     let mut buf = Vec::new();
     let head = h1_read_head(&mut tcp, &mut buf);
     assert_eq!(head.status, 200);
@@ -2292,21 +2288,18 @@ fn step_clock_stop_policy_escalates_hung_stream_at_exact_drain_limit() {
     let (stopped_frame, stopped_rx) = SignalFrame::pair();
     rig.handle.stop(stopped_frame);
 
-    // Wait deterministically for Phase 2 on_drain AND the drain_limit timer registration on
-    // Completions before advancing the StepClock.
+    // The drain_limit deadline is taken before on_drain is signalled.
     recv_patience(&drain_rx, "hung stream on_drain notification");
-    let wait_deadline = Instant::now() + PATIENCE;
-    while rig.completions.pending() == 0 {
-        assert!(
-            Instant::now() < wait_deadline,
-            "timed out waiting for drain_limit timer registration"
-        );
-        std::thread::yield_now();
-    }
 
-    // Advance virtual clock just short of drain_limit: must NOT escalate yet.
+    // Advance virtual clock just short of drain_limit: must NOT escalate yet. A piece sent on the
+    // stream after the advance reaches the client only through a visit of the shard, which would
+    // have escalated by then had the deadline been armed early.
     clock.advance_by(drain_limit - Duration::from_millis(1));
-    rig.completions.reap();
+    sender
+        .send_pieces(PieceChain::single(Piece::from_static(b"tick:")))
+        .expect("send a piece after the advance");
+    let (tick, _) = h1_read_next_chunk(&mut tcp, &mut buf);
+    assert_eq!(tick.as_deref(), Some(b"tick:".as_slice()));
     assert!(
         cancel_rx.try_recv().is_err(),
         "must not cancel before drain_limit"
@@ -2320,7 +2313,6 @@ fn step_clock_stop_policy_escalates_hung_stream_at_exact_drain_limit() {
     // Cross drain_limit deterministically: Phase 3 escalation fires on_cancel + kill_switch and
     // settles stopped with io.pending() == 0.
     clock.advance_by(Duration::from_millis(1));
-    rig.completions.reap();
 
     recv_patience(&cancel_rx, "Phase 3 escalation on_cancel callback");
     assert!(
@@ -2438,6 +2430,97 @@ fn h2_bidi_early_response_and_server_reset_drain_cleanly() {
 
 #[cfg(feature = "http3")]
 #[test]
+fn h3_stop_policy_escalates_hung_stream_at_exact_drain_limit() {
+    let clock = StepClock::new();
+    let service = TestService::new();
+    let (open_rx, drain_rx, cancel_rx) = service.set_hung_stream_gates();
+    let (ca, leaf, key) =
+        make_test_ca_and_leaf_cert([0x73; 32], [0x74; 32], b"EuhedralTestCA-DrainLimit");
+    let quic_tls = make_quic_tls_server_config(ca.clone(), leaf, key);
+
+    let drain_limit = Duration::from_secs(5);
+    let mut cfg = udp_config(loopback_ephemeral(), quic_tls);
+    cfg.stop_policy = StopPolicy {
+        drain_limit: Some(drain_limit),
+        goaway_rtt_grace: Duration::ZERO,
+        stop_linger_limit: Duration::ZERO,
+        signal_active_streams: true,
+    };
+    let sender_rx = service.set_parked_gate();
+    let rig = ServerRig::start_stepped(cfg, service, Arc::clone(&clock));
+    let mut client = H3LoopbackClient::connect(rig.udp_addr(), ca);
+
+    let stream = client.send_request(Method::Get, "/hung-stream", true);
+    client.drive_until("hung stream open", |_| open_rx.try_recv().is_ok());
+    let sender = recv_patience(&sender_rx, "hung stream sender");
+    let (stopped_frame, stopped_rx) = SignalFrame::pair();
+    rig.handle.stop(stopped_frame);
+    // The drain deadline is taken before the stream is told to drain.
+    client.drive_until("hung stream on_drain", |_| drain_rx.try_recv().is_ok());
+
+    // A piece sent after the advance reaches the client only through a visit of the endpoint,
+    // which would have escalated by then had the deadline been armed early.
+    clock.advance_by(drain_limit - Duration::from_millis(1));
+    sender
+        .send_pieces(PieceChain::single(Piece::from_static(b"tick:")))
+        .expect("send a piece after the advance");
+    client.drive_until("a piece sent after the advance", |c| {
+        c.streams
+            .get(&stream)
+            .is_some_and(|s| s.body.ends_with(b"tick:"))
+    });
+    assert!(
+        cancel_rx.try_recv().is_err(),
+        "must not cancel before drain_limit"
+    );
+    clock.advance_by(Duration::from_millis(1));
+    recv_patience(&cancel_rx, "h3 escalation on_cancel callback");
+
+    drop(client);
+    recv_patience(&stopped_rx, "h3 stopped frame after escalation");
+    rig.teardown_after_stopped();
+}
+
+#[cfg(feature = "http3")]
+#[test]
+fn h3_idle_endpoint_escalates_when_the_drain_limit_passes() {
+    let clock = StepClock::new();
+    let service = TestService::new();
+    let (open_rx, drain_rx, cancel_rx) = service.set_hung_stream_gates();
+    let (ca, leaf, key) =
+        make_test_ca_and_leaf_cert([0x75; 32], [0x76; 32], b"EuhedralTestCA-IdleDrainLimit");
+    let quic_tls = make_quic_tls_server_config(ca.clone(), leaf, key);
+
+    let drain_limit = Duration::from_secs(5);
+    let mut cfg = udp_config(loopback_ephemeral(), quic_tls);
+    cfg.stop_policy = StopPolicy {
+        drain_limit: Some(drain_limit),
+        goaway_rtt_grace: Duration::ZERO,
+        stop_linger_limit: Duration::ZERO,
+        signal_active_streams: true,
+    };
+    let _sender_rx = service.set_parked_gate();
+    let rig = ServerRig::start_stepped(cfg, service, Arc::clone(&clock));
+    let mut client = H3LoopbackClient::connect(rig.udp_addr(), ca);
+
+    client.send_request(Method::Get, "/hung-stream", true);
+    client.drive_until("hung stream open", |_| open_rx.try_recv().is_ok());
+    let (stopped_frame, stopped_rx) = SignalFrame::pair();
+    rig.handle.stop(stopped_frame);
+    client.drive_until("hung stream on_drain", |_| drain_rx.try_recv().is_ok());
+
+    // Nothing reaches the endpoint now: the only thing left to do is the drain deadline, which
+    // an otherwise idle visit has to notice.
+    clock.advance_by(drain_limit);
+    recv_patience(&cancel_rx, "h3 escalation on an idle endpoint");
+
+    drop(client);
+    recv_patience(&stopped_rx, "h3 stopped frame after escalation");
+    rig.teardown_after_stopped();
+}
+
+#[cfg(feature = "http3")]
+#[test]
 fn h3_bidi_early_response_and_server_reset_drain_cleanly() {
     let (ca, leaf, key) =
         make_test_ca_and_leaf_cert([0x71; 32], [0x72; 32], b"EuhedralTestCA-Bidi");
@@ -2529,7 +2612,6 @@ fn dropping_handle_after_stop_still_delivers_stopped_frame_on_drain_complete() {
     let ServerRig {
         lattice,
         io,
-        completions,
         subgraph_sink,
         handle,
     } = rig;
@@ -2538,16 +2620,6 @@ fn dropping_handle_after_stop_still_delivers_stopped_frame_on_drain_complete() {
     handle.stop(stopped_frame);
     drop(handle);
 
-    // Wait for drain_limit timer to arm on Completions (proving server is still draining after
-    // handle drop).
-    let wait_deadline = Instant::now() + PATIENCE;
-    while completions.pending() == 0 {
-        assert!(
-            Instant::now() < wait_deadline,
-            "timed out waiting for drain_limit timer while handle dropped"
-        );
-        std::thread::yield_now();
-    }
     assert!(
         stopped_rx.try_recv().is_err(),
         "stopped must not fire before active stream completes"
@@ -2571,7 +2643,6 @@ fn dropping_handle_after_stop_still_delivers_stopped_frame_on_drain_complete() {
     assert_eq!(io.pending(), 0);
     drop(tcp);
     io.complete();
-    completions.complete();
     subgraph_sink.complete_gracefully();
     lattice.close();
 }
@@ -2654,9 +2725,7 @@ fn partial_startup_udp_bind_failure_leaks_no_tcp_listener_or_ops() {
 
     let lattice = start_lattice();
     let io = AsyncIo::open().expect("open AsyncIo");
-    let completions = Completions::without_lanes();
     lattice.add_upstream(io.clone()).unwrap();
-    lattice.add_upstream(completions.clone()).unwrap();
 
     let cfg = HttpServerConfig {
         tcp_bind: Some(loopback_ephemeral()),
@@ -2664,7 +2733,7 @@ fn partial_startup_udp_bind_failure_leaks_no_tcp_listener_or_ops() {
         quic_tls: Some(quic_tls),
         ..HttpServerConfig::default()
     };
-    let err = EuhedralHttpServer::serve(cfg, &lattice, &io, &completions, TestService::new())
+    let err = EuhedralHttpServer::serve(cfg, &lattice, &io, Clock::wall(), TestService::new())
         .expect_err("serve must fail when udp_bind is already occupied");
     assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
 
@@ -2677,6 +2746,5 @@ fn partial_startup_udp_bind_failure_leaks_no_tcp_listener_or_ops() {
 
     drop(occupied_udp);
     io.complete();
-    completions.complete();
     lattice.close();
 }

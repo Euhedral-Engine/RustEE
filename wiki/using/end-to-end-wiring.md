@@ -30,6 +30,7 @@ use euhedral_graph::{
     QueueId, RetryCounts, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageSpec,
     Submitted,
 };
+use euhedral_graph::clock::Clock;
 use euhedral_io::AsyncIo;
 use euhedral_net::{
     CommunicationMethod, EuhedralHttpServer, HttpServerConfig, HttpService, PieceChain,
@@ -162,7 +163,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let service = AppService {
         graph: graph.clone(),
     };
-    let server = EuhedralHttpServer::serve(cfg, &lattice, &io, &completions, service)?;
+    let server = EuhedralHttpServer::serve(cfg, &lattice, &io, Clock::wall(), service)?;
 
     // 5. Outward-in shutdown: stop intake, drain work, complete sources, close lattice.
     let stopped = Arc::new(AtomicBool::new(false));
@@ -195,6 +196,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Wiring Invariants to Preserve
 
-- **Attach `io` and `completions` before `serve()`.** `EuhedralHttpServer::serve` expects both to be polled by the lattice already.
+- **Attach `io` before `serve()`.** `EuhedralHttpServer::serve` expects it to be polled by the lattice already, and takes the `Clock` its timeouts read (`Clock::wall()`, or a stepped clock in tests).
 - **Keep `lanes` alive until `completions.complete()`.** With a GPU pool (`euhedral_gpu::open_shared_lanes`), pass `&shared.queues` and keep `shared` alive past that point (see [`memory-and-gpu/device-lifecycle-and-testing.md`](memory-and-gpu/device-lifecycle-and-testing.md)).
 - **Drain outward-in on shutdown.** Stop intake (`server.stop`), wait for `graph.live() == 0`, `completions.pending() == 0` and `io.pending() == 0`, complete `completions` and `io`, wait for `lattice.is_drained()`, then `lattice.close()` and drop `lanes`. `graph.complete_gracefully()` stops new quanta and lets the running ones retire; `graph.kill_all_and_complete()` also kills their frames and stops their stages.

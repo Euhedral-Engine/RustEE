@@ -248,8 +248,6 @@ pub enum OutboundCmd {
 pub enum ControlEvent {
     /// Frame recycling replenished enough payload bytes to emit a flow-control window update.
     StreamCreditReplenished { token: StreamToken },
-    /// Graceful drain or immediate stop requested on the shard.
-    DrainOrStop { immediate: bool },
     /// A stream's cancellation or lifecycle state changed.
     StreamStateChanged { token: StreamToken },
     /// Frame execution failed or a terminal responder finished unanswered; shard emits a formatted
