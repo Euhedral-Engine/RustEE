@@ -311,7 +311,7 @@ pub enum QuantumOutcome {
     DeviceFailed {
         cause: String,
     },
-    /// Its kill switch was set (the work it belonged to was cancelled or superseded).
+    /// The graph was killed with [`StageGraph::kill_all_and_complete`] before the quantum finished.
     Killed,
 }
 
@@ -426,7 +426,7 @@ pub trait Stage<Q, L: DeviceQueue + ?Sized = dyn DeviceQueue>: Send + Sync {
     ///   only once the gate is spent. Released after a kill or a failure, the stage is published and ends without
     ///   running (the quantum is killed or failed already), and its count is dropped; it is abandoned exactly once, at the
     ///   quantum's boundary, like any stage that never submitted. A holder that learns of a kill releases the gate, fails
-    ///   it or drops it; any of the three is harmless, and with the kill switch set each ends the quantum as
+    ///   it or drops it; any of the three is harmless, and with the graph killed each ends the quantum as
     ///   [`QuantumOutcome::Killed`] (the kill is noted before the failure of a `fail` or a drop, so it is the first
     ///   cause), unless the quantum had failed already: the first cause stands.
     /// - **Fail and drop.** [`Gate::fail`] fails the quantum with the given error, as for a gate taken in
@@ -486,7 +486,7 @@ pub trait Stage<Q, L: DeviceQueue + ?Sized = dyn DeviceQueue>: Send + Sync {
     /// # Ordering with external edges
     ///
     /// None of a quantum's `abandoned` hooks run while any [`ExternalEdge`] targeting that quantum is still
-    /// outstanding -- even if the quantum's kill switch is already set or an earlier stage in the quantum has already
+    /// outstanding -- even if the graph is already killed or an earlier stage in the quantum has already
     /// failed. Every `abandoned` hook runs strictly after every incoming [`ExternalEdge`] has arrived -- whether the
     /// upstream stage submitted normally or its upstream quantum quiesced and swept its waiters after running its own
     /// `abandoned` hooks. For an [`EdgeKind::Completion`] edge carrying upstream markers, if the target quantum is
@@ -662,7 +662,7 @@ impl Gate {
 
     /// The gate cannot be released because what the stage waits for failed: the quantum fails with `error`, and the held
     /// stage's count is dropped. `Retry` and `Held` are no failures, so a gate failed with either fails the quantum with
-    /// [`StageError::Fatal`]. If the quantum's kill switch is set, the quantum ends as [`QuantumOutcome::Killed`] instead,
+    /// [`StageError::Fatal`]. If the graph is killed, the quantum ends as [`QuantumOutcome::Killed`] instead,
     /// whichever way the gate is spent (release, `fail` or drop), unless the quantum had failed already: the first cause stands.
     pub fn fail(mut self, error: StageError) {
         if let Some((target, stage)) = self.held.take() {
@@ -933,7 +933,7 @@ impl<Q> std::error::Error for StartError<Q> {
 ///   its run ([`StageCx::hold`], answering [`StageError::Held`]). A held stage keeps its live count, so the quantum
 ///   cannot retire while a gate is out; the release publishes the stage once. No retry is involved, and nothing is
 ///   allocated.
-/// - **Stage frames** carry the quantum's kill switch, are ordered by [`StageSpec::ordered`] or
+/// - **Stage frames** carry the graph's kill flag, are ordered by [`StageSpec::ordered`] or
 ///   else unordered, and run the stage in `execute` (RustEE turns a panic there into
 ///   `do_finally_with_error`).
 /// - **Order across quanta:** an ordered stage's frames run in the order they are published.
@@ -1312,7 +1312,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
         }))
     }
 
-    /// Starts `quantum`; its frames die with the graph's other frames on [`kill_all_and_complete`](Self::kill_all_and_complete).
+    /// Starts `quantum`; it is killed with the graph's other quanta by [`kill_all_and_complete`](Self::kill_all_and_complete).
     ///
     /// Returns [`StartError`] (handing `quantum` back and starting nothing) if any external edge
     /// names a stage that does not exist in this graph (`to_stage`) or in its upstream quantum
@@ -1397,8 +1397,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
         self.core.pool.complete_gracefully();
     }
 
-    /// Kills every frame of every quantum of the graph, wherever it is (queued, parked, or waiting on the device), and
-    /// completes the graph. Each frame gets `do_finally` on a worker and no stage starts after the kill. Every quantum
+    /// Kills every quantum of the graph and completes the graph. No stage starts after the kill. Every quantum
     /// still running ends [`QuantumOutcome::Killed`] (one that had failed or finished keeps its outcome) and retires
     /// once, with its stages' [`Stage::abandoned`] hooks run. [`start`](Self::start) returns [`GraphError::Closed`],
     /// and the graph completes when the last quantum retires, at once if none is live. Works after
@@ -5863,8 +5862,8 @@ mod tests {
             &[(None, &[0], Act::Submit), (None, &[0], Act::Submit)],
             &[(0, 1, Submission)],
         );
-        graph.core.kill.store(true, Ordering::Release);
         let _ = graph.start(1, Vec::new());
+        graph.kill_all_and_complete();
         h.pump();
         assert!(h.ran(1).is_empty());
         assert_eq!(h.abandoned(1), [0, 1]);
@@ -6137,24 +6136,30 @@ mod tests {
         assert_eq!(h.retired(1).len(), 1);
         assert_eq!(h.retired(2), [QuantumOutcome::Completed]);
         let graph = crossed(&h, Act::Submit);
-        graph.core.kill.store(true, Ordering::Release);
+        let survivor = crossed(&h, Act::Submit);
 
         // Killed before it ran anything: the edge arrives with nothing to wait for.
         let killed = graph.start(3, Vec::new()).unwrap();
+        graph.kill_all_and_complete();
         let edge = ExternalEdge {
             from: killed,
             from_stage: StageId(1),
             to_stage: StageId(0),
             kind: Submission,
         };
-        let _ = graph.start(4, vec![edge]).unwrap();
+        let _ = survivor.start(4, vec![edge]).unwrap();
         h.pump();
-        assert!(h.ran(4).is_empty());
+        assert_eq!(h.ran(4), [0, 1], "the later quantum still runs");
+        assert_eq!(
+            h.ran_with(4, 0).unwrap().1,
+            [],
+            "nothing to wait for behind the killed quantum"
+        );
         h.finish_lanes();
         h.pump();
         assert_eq!(h.retired(3), [QuantumOutcome::Killed]);
-        assert_eq!(h.retired(4), [QuantumOutcome::Killed]);
-        assert_eq!(graph.live(), 0);
+        assert_eq!(h.retired(4), [QuantumOutcome::Completed]);
+        assert_eq!((graph.live(), survivor.live()), (0, 0));
     }
 
     #[test]
@@ -6512,8 +6517,8 @@ mod tests {
         h.pump();
         h.finish_lanes();
         h.pump();
-        graph.core.kill.store(true, Ordering::Release);
         let _ = graph.start(3, vec![edge(&a)]).unwrap();
+        graph.kill_all_and_complete();
         drop(a);
         h.pump();
         h.finish_lanes();
@@ -6541,8 +6546,8 @@ mod tests {
             to_stage: StageId(0),
             kind: Submission,
         };
-        middle.core.kill.store(true, Ordering::Release);
         let b = middle.start(2, vec![edge(a)]).unwrap();
+        middle.kill_all_and_complete();
         let _ = last.start(3, vec![edge(b)]).unwrap();
         h.pump();
         assert!(h.ran(2).is_empty(), "the middle quantum was killed");
@@ -7370,8 +7375,8 @@ mod tests {
             &[(None, &[0], Act::Submit), (None, &[0], Act::Submit)],
             &[(0, 1, Submission)],
         );
-        graph.core.kill.store(true, Ordering::Release);
         let _ = graph.start(1, Vec::new());
+        graph.kill_all_and_complete();
         h.pump();
         assert_eq!(h.abandoned(1), [0, 1]);
         assert_eq!(
@@ -7393,8 +7398,8 @@ mod tests {
         let h = Harness::controlled(1, usize::from);
         let graph = h.graph(&[(None, &[0], Act::Submit)], &[]);
         h.hands[0].refuse.store(true, Ordering::Release);
-        graph.core.kill.store(true, Ordering::Release);
         let _ = graph.start(1, Vec::new());
+        graph.kill_all_and_complete();
         h.pump();
         assert_eq!(h.abandoned(1), [0]);
         assert_eq!(h.hands[0].armed(), 0, "the arming was refused");
@@ -7484,8 +7489,8 @@ mod tests {
             );
             // A refusal waiting on the home lane is never used: nothing is armed.
             h.hands[0].refuse.store(true, Ordering::Release);
-            graph.core.kill.store(true, Ordering::Release);
             let _ = graph.start(1, Vec::new());
+            graph.kill_all_and_complete();
             assert_eq!(h.pump(), 1, "the root's frame ends the quantum");
             assert_eq!(h.abandoned(1), [0, 1]);
             assert_eq!(h.retired(1), [QuantumOutcome::Killed]);
@@ -7533,11 +7538,14 @@ mod tests {
         for h in both_kinds_of_lane() {
             let graph = h.graph(&[(None, &[], Act::Cpu)], &[]);
             let failing = h.graph(&[(None, &[], Act::Fail)], &[]);
+            let mut doomed = Vec::new();
             for q in 0..if cfg!(miri) { 3 } else { 30 } {
                 let _ = graph.start(3 * q, Vec::new());
                 assert_eq!(h.pump(), 1, "run, quantum {q}");
-                graph.core.kill.store(true, Ordering::Release);
-                let _ = graph.start(3 * q + 1, Vec::new());
+                let killed = h.graph(&[(None, &[], Act::Cpu)], &[]);
+                let _ = killed.start(3 * q + 1, Vec::new());
+                killed.kill_all_and_complete();
+                doomed.push(killed);
                 assert_eq!(h.pump(), 1, "kill, quantum {q}");
                 let _ = failing.start(3 * q + 2, Vec::new());
                 assert_eq!(h.pump(), 1, "abandon, quantum {q}");
@@ -7547,6 +7555,7 @@ mod tests {
             }
             assert_eq!(h.hands[0].armed(), 0);
             assert_eq!((graph.live(), failing.live()), (0, 0));
+            assert!(doomed.iter().all(|g| g.live() == 0));
         }
     }
 
@@ -7731,8 +7740,8 @@ mod tests {
             &[(None, &[0], Act::Submit), (None, &[0], Act::Submit)],
             &[(0, 1, Submission)],
         );
-        graph.core.kill.store(true, Ordering::Release);
         let _ = graph.start(1, Vec::new());
+        graph.kill_all_and_complete();
         assert_eq!(h.pump(), 1, "the root's frame ends the quantum");
         assert_eq!(h.abandoned(1), [0, 1]);
         assert_eq!(h.retired(1), [QuantumOutcome::Killed]);
@@ -7823,7 +7832,6 @@ mod tests {
     fn a_later_quantum_on_an_abandoned_stage_runs_after_the_abandoned_hook() {
         let h = Harness::controlled(1, usize::from);
         let graph = h.graph(&[(None, &[0], Act::Submit)], &[]);
-        graph.core.kill.store(true, Ordering::Release);
         let a = graph.start(1, Vec::new()).unwrap();
         let edge = ExternalEdge {
             from: a.clone(),
@@ -7833,6 +7841,7 @@ mod tests {
         };
         drop(a);
         let _ = graph.start(2, vec![edge]).unwrap();
+        graph.kill_all_and_complete();
         h.pump();
         let events = h.events();
         let abandoned = events
@@ -9791,8 +9800,8 @@ mod tests {
                     lock(&log).push(Event::Retired { q, outcome: o });
                 })
                 .unwrap();
-            graph.core.kill.store(true, Ordering::Release);
             let _ = graph.start(1, Vec::new()).unwrap();
+            graph.kill_all_and_complete();
             h.pump();
             assert!(
                 ran.load(Ordering::Acquire),
@@ -10077,7 +10086,7 @@ mod tests {
             assert_eq!(h.ran(20), vec![0]);
             // Pre-killed quantum: started before the kill, its stage 0 is skipped, and stage 1 waits on the external edge.
             let _ = down.start(10, [edge_for_pre_killed]).unwrap();
-            down.core.kill.store(true, Ordering::Release);
+            down.kill_all_and_complete();
             h.pump();
             assert_eq!(h.ran(10), Vec::<usize>::new());
 
@@ -10219,7 +10228,6 @@ mod tests {
             );
 
             let u_ref = up.start(1, Vec::new()).unwrap();
-            down.core.kill.store(true, Ordering::Release);
             let _ = down
                 .start(
                     2,
@@ -10231,6 +10239,7 @@ mod tests {
                     }],
                 )
                 .unwrap();
+            down.kill_all_and_complete();
 
             h.pump();
             assert!(h.abandoned(2).is_empty());
@@ -10440,7 +10449,6 @@ mod tests {
             );
 
             let u_ref = up.start(1, Vec::new()).unwrap();
-            down.core.kill.store(true, Ordering::Release);
             let _ = down
                 .start(
                     2,
@@ -10452,6 +10460,7 @@ mod tests {
                     }],
                 )
                 .unwrap();
+            down.kill_all_and_complete();
 
             h.pump();
             assert_eq!(arrivals.load(Ordering::Acquire), 0);
@@ -10506,9 +10515,8 @@ mod tests {
                 &verified,
             );
 
-            up.core.kill.store(true, Ordering::Release);
             let u_ref = up.start(1, Vec::new()).unwrap();
-            down.core.kill.store(true, Ordering::Release);
+            up.kill_all_and_complete();
             let _ = down
                 .start(
                     2,
@@ -10520,6 +10528,7 @@ mod tests {
                     }],
                 )
                 .unwrap();
+            down.kill_all_and_complete();
 
             h.pump();
             assert!(h.abandoned(1).is_empty());
@@ -10577,7 +10586,6 @@ mod tests {
             );
 
             let u_ref = up.start(1, Vec::new()).unwrap();
-            down.core.kill.store(true, Ordering::Release);
             let _ = down
                 .start(
                     2,
@@ -10589,6 +10597,7 @@ mod tests {
                     }],
                 )
                 .unwrap();
+            down.kill_all_and_complete();
 
             h.pump();
             assert!(h.abandoned(2).is_empty());
@@ -10700,8 +10709,8 @@ mod tests {
         );
 
         let r0 = up_submit.start(1, Vec::new()).unwrap();
-        up_killed.core.kill.store(true, Ordering::Release);
         let r1 = up_killed.start(2, Vec::new()).unwrap();
+        up_killed.kill_all_and_complete();
         let r2 = up_failed.start(3, Vec::new()).unwrap();
 
         let make_edges = || {
@@ -10726,9 +10735,9 @@ mod tests {
                 },
             ]
         };
-        down_killed.core.kill.store(true, Ordering::Release);
 
         let _ = down_killed.start(10, make_edges()).unwrap();
+        down_killed.kill_all_and_complete();
         let _ = down_failed.start(20, make_edges()).unwrap();
         drop((r0, r1, r2));
 
@@ -11077,29 +11086,21 @@ mod tests {
             (1, 1),
             "abandoned_may_enqueue must be queried once per lane-naming stage at graph build"
         );
-        graph.core.kill.store(true, Ordering::Release);
 
         // Killed before any stage submits (`used == 0`): hooks run with `None`, no retirement is
-        // armed on home.
+        // armed on home. The second quantum's QuantumRef is held past quiesce: dropping it concludes
+        // via a pooled Retire frame without arming any retirement on home.
         let _ = graph.start(1, Vec::new()).unwrap();
+        let hold = graph.start(2, Vec::new()).unwrap();
+        graph.kill_all_and_complete();
         h.pump();
         assert_eq!(h.abandoned(1), [0, 1]);
-        assert_eq!(*lock(&homes0), [(1, None)]);
-        assert_eq!(*lock(&homes1), [(1, None)]);
-        assert_eq!(h.hands[0].armed(), 0);
-        assert!(lock(&h.hands[0].awaits).is_empty());
-        assert_eq!(h.retired(1), [QuantumOutcome::Killed]);
-        assert_eq!(graph.live(), 0);
-        graph.core.kill.store(true, Ordering::Release);
-
-        // Same with a QuantumRef held past quiesce: dropping it concludes via a pooled Retire frame
-        // without arming any retirement on home.
-        let hold = graph.start(2, Vec::new()).unwrap();
-        h.pump();
         assert_eq!(h.abandoned(2), [0, 1]);
         assert_eq!(*lock(&homes0), [(1, None), (2, None)]);
         assert_eq!(*lock(&homes1), [(1, None), (2, None)]);
         assert_eq!(h.hands[0].armed(), 0);
+        assert!(lock(&h.hands[0].awaits).is_empty());
+        assert_eq!(h.retired(1), [QuantumOutcome::Killed]);
         assert!(h.retired(2).is_empty());
         assert_eq!(graph.live(), 1);
 
@@ -11127,8 +11128,8 @@ mod tests {
             vec![s0, s1],
             &[(0, 1, EdgeKind::Submission)],
         );
-        graph.core.kill.store(true, Ordering::Release);
         let _ = graph.start(1, Vec::new()).unwrap();
+        graph.kill_all_and_complete();
         h.pump();
         assert_eq!(h.abandoned(1), [0, 1]);
         assert_eq!(*lock(&homes0), [(1, Some(h.hands[0].id))]);
@@ -11153,8 +11154,8 @@ mod tests {
             vec![s0, s1],
             &[(0, 1, EdgeKind::Submission)],
         );
-        graph.core.kill.store(true, Ordering::Release);
         let _ = graph.start(1, Vec::new()).unwrap();
+        graph.kill_all_and_complete();
         h.pump();
         assert_eq!(h.abandoned(1), [0, 1]);
         assert_eq!(
@@ -11285,9 +11286,9 @@ mod tests {
         let (q2_stage, _) =
             default_track_stage(&h, 0, Act::Submit, GateAct::Hold(held_gates.clone()));
         let g2 = custom_graph(&h, &[&[1]], vec![q2_stage], &[]);
-        g1.core.kill.store(true, Ordering::Release);
 
         let q1 = g1.start(1, Vec::new()).unwrap();
+        g1.kill_all_and_complete();
         let q2 = g2
             .start(
                 2,
@@ -11374,12 +11375,12 @@ mod tests {
             h.retired(1)
         );
         assert_eq!(graph.live(), 0);
-        graph.core.kill.store(true, Ordering::Release);
 
         // Killed quantum (`used == 0`): stage 1's `abandoned` panics, panic is caught, stage 2
         // still gets `abandoned`, all receive `None`, no home-lane retirement is armed, and the
         // first cause (`Killed`) stands.
         let _ = graph.start(2, Vec::new()).unwrap();
+        graph.kill_all_and_complete();
         h.pump();
         assert_eq!(h.abandoned(2), [0, 1, 2]);
         assert_eq!(*lock(&homes0), [(1, None), (2, None)]);
@@ -11406,9 +11407,9 @@ mod tests {
             0,
             "abandoned_may_enqueue is ignored when StageSpec::lanes is empty"
         );
-        graph.core.kill.store(true, Ordering::Release);
 
         let _ = graph.start(1, Vec::new()).unwrap();
+        graph.kill_all_and_complete();
         h.pump();
         assert_eq!(h.abandoned(1), [0, 1]);
         assert_eq!(

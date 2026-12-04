@@ -21,7 +21,8 @@
 //!   releases one). The harness waits for the count to reach zero, then moves what is due at the clock into the
 //!   count, and only when neither holds does time move. Nothing is read from the lattice.
 //! - **The fake consumer** takes 120 items a second, credits 1 s ahead, starts after 0.5 s, jumps at 1.5 s to
-//!   seq 480 (a `Seek`: a new generation, with a new kill switch), pauses 0.4 s and takes items to the end of
+//!   seq 480 (a `Seek`: a new generation; the old generation's items lose their pack and dispatch frames to
+//!   their own kill switch, and their quanta still run through the graph, which a seek does not kill), pauses 0.4 s and takes items to the end of
 //!   the 6 s stream, all in the scenario's time.
 //! - **Order at every hop** (fetch, parse, sequencer release, pack, send, sent) is checked within
 //!   each generation.
@@ -38,8 +39,8 @@
 //! line; libtest hides a passing test's output).
 //!
 //! The seek runs with nothing owed (the harness sends it at quiet), so no frame is between its kill check and its
-//! run when the kill lands: the race of a kill against a completion in flight is not exercised here. The
-//! `Completions` and `StageGraph` unit tests cover it (`stage_graph.rs`:
+//! run when the item's switch is set, and the graph is never killed here: the race of a kill against a completion
+//! in flight is not exercised. The `Completions` and `StageGraph` unit tests cover it (`stage_graph.rs`:
 //! `a_kill_while_a_retry_waits_abandons_the_stage_and_retires_killed`,
 //! `a_kill_stops_the_unrun_stages_but_retires_the_submitted_work`,
 //! `a_quantum_killed_before_it_ran_abandons_every_stage_and_retires_killed`).
