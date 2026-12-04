@@ -8,7 +8,7 @@
 
 | Model | Opening Helper | Threading & Ownership | Best Fit |
 |---|---|---|---|
-| **Owned `Stream` submitter** | `gpu.open_lanes(...)` or [`open_lane_sources`](../../../euhedral-gpu/src/lanes.rs) | A `Sync` query side (`DeviceQueue`) for `LanePool` and `Completions`, and a `Send + !Sync` `&mut` `Stream` submitter owned by one `LaneSource` (or passed across frames via `retire_into`). | Per-lane `LaneSource` pipelines, single-owner `GraphCache`, or explicit frame chains. |
+| **Owned `Stream` submitter** | `gpu.open_lanes(...)` or [`open_lane_sources`](../../../euhedral-gpu/src/lanes.rs) | A `Sync` query side (`DeviceQueue`) for `LanePool` and the lane intakes, and a `Send + !Sync` `&mut` `Stream` submitter owned by one `LaneSource` (or passed across frames via `retire_into`). | Per-lane `LaneSource` pipelines, single-owner `GraphCache`, or explicit frame chains. |
 | **Shared `Lane` handle** | [`open_shared_lanes`](../../../euhedral-gpu/src/lanes.rs) (`SharedLanes`) or `stream.shared()` | `Sync` handle (`CudaQueue` / `FakeQueue`) supporting `&self` `submit`, `submit_marked`, `submit_marked_after`, `mark`, and `LaneControl`. | [`StageGraph<Q, L>`](../dataflow/stage-graphs.md) stages where any worker submits to `cx.lane_handle()` directly, paired with `SharedGraphCache`. |
 
 ### Enqueue Safety and Submitter Drop Rules
@@ -28,8 +28,8 @@
 Submitting work never means completion. Arm explicit retirements when the host needs post-execution confirmation or error status:
 
 - **Exactly-once delivery:** Every armed retirement (`notify_retired` / `retire_into` on `Stream`, or `LaneControl::notify_retired(&Arc<RetireSlot>)` on a shared `Lane`) delivers **exactly one** completion: `0` on success, a non-zero status on a stream or context fault.
-- **`retire_into` contract:** `retire_into(stream, &completions, |mut stream, ticket| ...)` takes `stream` by value and refuses (returning `Err(RetireError { stream, .. })`) if `stream.outstanding_tickets() > 0` from an earlier `arm_retirement`. Inside the continuation, call `let err: Option<GpuError> = stream.confirm_retired(ticket);` to release `keep(...)` buffers and inspect device errors.
-- **Process-sticky `Poison`:** An asynchronous device fault (illegal memory access, launch failure) records the first cause in [`Poison`](../../../euhedral-gpu/src/poison.rs) (`gpu.poisoned()`). Later submissions fail with `Err(GpuError::Poisoned(cause))`, all markers count as reached so no `Completions` entry hangs, and outstanding retirements confirm as `Poisoned(cause)`. CUDA context faults are unrecoverable in-process; restart the worker process to recover.
+- **`retire_into` contract:** `retire_into(stream, sink, dead_letters, then)` (`retire_into_with` adds a `state` argument after `stream`) takes `stream` by value and refuses (returning `Err(RetireError { stream, .. })`) if `stream.outstanding_tickets() > 0` from an earlier `arm_retirement`. Inside the continuation, call `let err: Option<GpuError> = stream.confirm_retired(ticket);` to release `keep(...)` buffers and inspect device errors.
+- **Process-sticky `Poison`:** An asynchronous device fault (illegal memory access, launch failure) records the first cause in [`Poison`](../../../euhedral-gpu/src/poison.rs) (`gpu.poisoned()`). Later submissions fail with `Err(GpuError::Poisoned(cause))`, all markers count as reached so no waiting frame hangs, and outstanding retirements confirm as `Poisoned(cause)`. CUDA context faults are unrecoverable in-process; restart the worker process to recover.
 
 ## Runtime Kernels, Arguments, and Launch Descriptors
 

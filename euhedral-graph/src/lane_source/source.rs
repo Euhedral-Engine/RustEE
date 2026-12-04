@@ -24,11 +24,11 @@ use euhedral_data_structures::queues::{
 };
 
 use super::intake::Envelope;
+use super::key_frame::{KeyFrame, Keyed};
 use super::{
     LaneCx, LaneInputs, LaneIntakes, LaneMetrics, LaneState, LaneSubmit, LaneWork, Outcome,
 };
 use crate::clock::Clock;
-use crate::completions::{KeyFrame, Keyed};
 use crate::lanes::{LaneId, Marker, QueueId};
 #[cfg(feature = "testing")]
 use crate::testing::StepClock;

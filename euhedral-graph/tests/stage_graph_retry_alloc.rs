@@ -15,8 +15,8 @@ use euhedral_core::frames::{Failure, FrameBox};
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_graph::{
-    Clock, Completions, DeviceQueue, GraphRuntime, LanePool, QuantumOutcome, QueueId, RetryCounts,
-    Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageSpec, Submitted,
+    Clock, DeviceQueue, GraphRuntime, LanePool, QuantumOutcome, QueueId, RetryCounts, Stage,
+    StageCx, StageError, StageGraph, StageGraphSpec, StageSpec, Submitted,
 };
 
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
@@ -146,7 +146,6 @@ fn run_frame(frame: FrameBox) {
 
 struct World {
     hand: Arc<HandLane>,
-    completions: Arc<Completions>,
     source: Arc<dyn LatticeSource>,
     frames: Consumer<FrameBox, Single>,
     graph: Arc<StageGraph<u64>>,
@@ -165,13 +164,11 @@ impl World {
             completed: AtomicU64::new(0),
         });
         let pool = Arc::new(LanePool::new(vec![hand.clone() as Arc<dyn DeviceQueue>]));
-        let completions = Completions::new(&pool);
         let queue = MpscQueue::<FrameBox>::bounded(1024);
         let frames = queue.consumer();
         let mut spec = StageGraphSpec::new();
         spec.stage(StageSpec {
             name: "flaky",
-            ordered: None,
             lanes: vec![],
         });
         let counts = Arc::new(RetryCounts::default());
@@ -183,7 +180,6 @@ impl World {
                 runs: AtomicU32::new(0),
             }) as Arc<dyn Stage<u64>>],
             GraphRuntime {
-                completions: completions.clone(),
                 lanes: pool,
                 clock: Clock::wall(),
                 retries: counts.clone(),
@@ -205,7 +201,6 @@ impl World {
             .add_downstream(Arc::new(Collect(queue.producer())));
         Self {
             hand,
-            completions,
             source,
             frames,
             graph,
@@ -220,14 +215,6 @@ impl World {
         loop {
             while let Some(frame) = next_frame(&self.source, &mut self.frames) {
                 run_frame(frame);
-            }
-            let mut frame = None;
-            self.completions.reap();
-            self.completions
-                .pull(&mut |f| frame = Some(f), &mut |_| false, 1);
-            if let Some(frame) = frame {
-                run_frame(frame);
-                continue;
             }
             if self.progress && self.graph.live() > 0 {
                 self.hand.completed.fetch_add(1, Ordering::AcqRel);
@@ -267,7 +254,6 @@ fn retries_allocate_nothing(progress: bool) {
     let total = WARM_UP + MEASURED;
     assert_eq!(world.retired.load(Ordering::Relaxed) as u64, total);
     assert_eq!(world.graph.live(), 0);
-    assert_eq!(world.completions.pending(), 0);
     let counts = &world.counts;
     assert_eq!(counts.retries(), RETRIES * total, "every Retry counted");
     let (progressed, backstopped) = if progress {

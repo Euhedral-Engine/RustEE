@@ -188,7 +188,7 @@ impl LanePool {
 
 impl<L: DeviceQueue + Sized + 'static> LanePool<L> {
     /// The query side of this pool: the same lanes as `dyn DeviceQueue`, for what polls them without submitting
-    /// ([`Completions`](crate::Completions), the lane intakes). Made once, at set-up.
+    /// (the lane intakes). Made once, at set-up.
     pub fn as_queues(&self) -> Arc<LanePool> {
         let queues = self
             .lanes

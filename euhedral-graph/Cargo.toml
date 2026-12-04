@@ -2,7 +2,7 @@
 name = "euhedral-graph"
 version = "0.1.0"
 edition = "2024"
-description = "No-wait dataflow on the Euhedral control plane: completions, sequencing, device lanes and stage graphs"
+description = "No-wait dataflow on the Euhedral control plane: sequencing, device lanes, work pools and stage graphs"
 readme = "README.md"
 license = "Apache-2.0"
 

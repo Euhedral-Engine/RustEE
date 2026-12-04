@@ -29,8 +29,8 @@ use euhedral_gpu::{
     StreamOptions, open_shared_lanes,
 };
 use euhedral_graph::{
-    Clock, Completions, DEFAULT_RETRY_BACKSTOP, EdgeKind, GraphRuntime, LaneId, Stage, StageCx,
-    StageError, StageGraph, StageGraphSpec, StageSpec, Submitted,
+    Clock, DEFAULT_RETRY_BACKSTOP, EdgeKind, GraphRuntime, LaneId, Stage, StageCx, StageError,
+    StageGraph, StageGraphSpec, StageSpec, Submitted,
 };
 
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
@@ -97,15 +97,11 @@ impl LatticeReceiver for Collect {
     fn on_error(&self, _: Failure) {}
 }
 
-/// A frame the graph's source holds, else one of the completions; else a request of the source, which delivers its
+/// A frame the graph's source holds; else a request of the source, which delivers its
 /// frame to the receiver's queue.
-fn refill(source: &dyn LatticeSource, completions: &Completions) -> Option<FrameBox> {
+fn refill(source: &dyn LatticeSource) -> Option<FrameBox> {
     let mut frame = None;
     source.pull(&mut |f| frame = Some(f), &mut |_| false, 1);
-    if frame.is_none() {
-        completions.reap();
-        completions.pull(&mut |f| frame = Some(f), &mut |_| false, 1);
-    }
     if frame.is_none() {
         source.request(1);
     }
@@ -224,18 +220,15 @@ fn warm_stages_replay_cached_graphs_and_quanta_run_without_allocating() {
         ("b", StreamOptions::default()),
     ];
     let lanes = open_shared_lanes(&gpu, &specs).unwrap();
-    let completions = Completions::new(&lanes.queues);
     let queue = MpscQueue::<FrameBox>::bounded(1024);
     let mut frames: Consumer<FrameBox, Single> = queue.consumer();
     let mut spec = StageGraphSpec::new();
     let first = spec.stage(StageSpec {
         name: "first",
-        ordered: None,
         lanes: vec![LaneId(0)],
     });
     let second = spec.stage(StageSpec {
         name: "second",
-        ordered: None,
         lanes: vec![LaneId(1)],
     });
     spec.edge(first, second, EdgeKind::Submission).unwrap();
@@ -259,7 +252,6 @@ fn warm_stages_replay_cached_graphs_and_quanta_run_without_allocating() {
         spec,
         vec![stage(1, 0), stage(2, 1)],
         GraphRuntime {
-            completions: completions.clone(),
             lanes: lanes.pool.clone(),
             clock: Clock::wall(),
             retries: Arc::default(),
@@ -276,7 +268,7 @@ fn warm_stages_replay_cached_graphs_and_quanta_run_without_allocating() {
         .add_downstream(Arc::new(Collect(queue.producer())));
     let mut started = 0usize;
     // Starts `count` quanta at once (they overlap on the lanes and in the pools) and pumps until all of them retired.
-    // A batch has at most `count` runs, frames and Completions entries out at once. With `hold`, nothing is reaped
+    // A batch has at most `count` runs, frames out at once. With `hold`, nothing is reaped
     // until every quantum of the batch is framed; a device callback may retire some of them meanwhile.
     let mut batch = |count: usize, hold: bool| {
         for _ in 0..count {
@@ -305,13 +297,13 @@ fn warm_stages_replay_cached_graphs_and_quanta_run_without_allocating() {
             while let Some(frame) = frames.poll() {
                 run_frame(frame);
             }
-            if let Some(frame) = refill(&*source, &completions) {
+            if let Some(frame) = refill(&*source) {
                 run_frame(frame);
             }
         }
     };
     // Warm-up: the first sighting of a key runs directly, the second records, and the pools fill for both shapes.
-    // The eight-at-once batches are held, so the pools and the Completions slab grow to the window's peak here.
+    // The eight-at-once batches are held, so the pools grow to the window's peak here.
     for _ in 0..200 {
         batch(1, false);
     }

@@ -77,12 +77,12 @@ The design unifies six capability areas under one execution model:
    stream into a custom downstream `LatticeReceiver` subgraph.
 7. **Two-stage configurable graceful server stop:** `StopPolicy` stops intake, emits HTTP/2
    two-phase `GOAWAY` / HTTP/3 `GOAWAY` / HTTP/1.1 `Connection: close`, signals `is_draining` and
-   `on_drain` to active streams, and arms a caller-configured `drain_limit` on `Completions`,
+   `on_drain` to active streams, and arms a caller-configured `drain_limit` as a work-pool deadline wait,
    escalating on timeout (or `stop_now`) to `kill_switch`, `on_cancel`, `RST_STREAM`,
    `STOP_SENDING`, and socket close.
 8. **Pluggable, cancellable non-blocking DNS:** Provide a `DnsResolver` trait backed by a
-   first-party sans-IO RFC 1035 / RFC 6891 EDNS0 UDP+TCP resolver over `AsyncIo` and `Completions`,
-   giving instant `OpId` + `TimerHandle` cancellation with zero helper threads and zero external
+   first-party sans-IO RFC 1035 / RFC 6891 EDNS0 UDP+TCP resolver over `AsyncIo` and the work pool's deadline waits,
+   giving instant `OpId` and deadline-wait cancellation with zero helper threads and zero external
    DNS crates.
 
 ### 1.2 Non-Negotiable RustEE Standing Rules
@@ -141,7 +141,7 @@ Key consequences enforced by `layering.rs`:
 
 - `euhedral-net` (layer 5) depends on `euhedral-hashing` (0), `euhedral-data-structures` (1),
   `euhedral-hardware-utils` (2, dev-dependency and optional placement helpers), `euhedral-core` (3),
-  `euhedral-graph` (4, `Completions` and `Sequencer`), and `euhedral-io` (4, `AsyncIo` and
+  `euhedral-graph` (4, the work pool and `Sequencer`), and `euhedral-io` (4, `AsyncIo` and
   `IoMemory`).
 - `euhedral-net` **cannot** depend on `euhedral-memory` (also layer 5). Instead, `euhedral-net`
   uses `euhedral-data-structures`'s lock-free queues (`MpscQueue`, `MpmcQueue`, `SpscQueue`),
@@ -895,7 +895,7 @@ impl<P: RetryPolicy> EuhedralHttpClient<P> {
 - `complete(self)`: half-closes the request stream cleanly (`0\r\n\r\n` on H1 chunked, empty `DATA`
   with `END_STREAM` on H2, `finish()` on H3 `SendStream`).
 - `cancel(&self)`: sets the call's shared `kill_switch`, cancels any in-flight DNS `OpId`, connect
-  `OpId`, or retry `TimerHandle`, or sends `RST_STREAM(CANCEL)` / `STOP_SENDING`+`RESET_STREAM` (or
+  `OpId`, or retry deadline wait, or sends `RST_STREAM(CANCEL)` / `STOP_SENDING`+`RESET_STREAM` (or
   closes an H1 socket mid-transfer).
 - `error(self, cause: StreamClientError)`: aborts the stream with an explicit error code (`RST_STREAM`
   / `RESET_STREAM`) and notifies local frames if not yet completed.
@@ -1416,11 +1416,11 @@ close), and an endpoint-local `IndexedHeap<Instant>`:
      `Event::Connected`, `Event::Stream(StreamEvent::Opened | Readable | Writable | Finished |
      Stopped)`, and `Event::ConnectionLost`.
    - **Zero-allocation multiplexed deadline heap (`IndexedHeap<Instant>`):** Because
-     `Completions::at` allocates an `Arc<AtomicU8>` per `TimerHandle`, `QuicEndpointSource` never
-     calls `Completions::at` per connection per packet. Instead, it updates `handle.0`'s deadline in
+     a `Wait::Until` park costs one parked frame per deadline, `QuicEndpointSource` never
+     parks one per connection per packet. Instead, it updates `handle.0`'s deadline in
      an endpoint-local `IndexedHeap<Instant>` (`O(log N)` in-place `update`/`remove`, zero heap
      allocation) from `conn.poll_timeout()`, and re-arms at most **one** shared endpoint
-     `TimerHandle` on `Completions` only when the heap root (`peek_min`) moves earlier than the
+     `Wait::Until` park only when the heap root (`peek_min`) moves earlier than the
      currently armed timer (or after the timer fires and invokes `conn.handle_timeout(now)` for all
      entries with `deadline <= now`).
 
@@ -1496,7 +1496,7 @@ pub struct PoolConfig {
     pub max_h2_streams_per_conn: u32,
     /// Maximum concurrent streams per active HTTP/3 connection (clamped to QUIC peer stream credits).
     pub max_h3_streams_per_conn: u32,
-    /// Idle eviction timeout armed on `Completions`. `None` keeps idle sockets until peer closes or LRU evicts.
+    /// Idle eviction timeout armed as a work-pool deadline wait. `None` keeps idle sockets until peer closes or LRU evicts.
     pub idle_timeout: Option<Duration>,
     /// Optional maximum age of any pooled connection before graceful retirement (`GOAWAY` / close).
     pub max_connection_age: Option<Duration>,
@@ -1702,7 +1702,7 @@ pub struct RetryContext<'a> {
 pub enum RetryDecision {
     /// Do not retry; deliver this response or error to the caller now.
     DoNotRetry,
-    /// Drain/discard the refused attempt, wait `delay` on `Completions::at` (`Duration::ZERO`
+    /// Drain/discard the refused attempt, wait `delay` as a `Wait::Until` park (`Duration::ZERO`
     /// retries immediately as a frame), optionally replace matching headers (for example, refreshing
     /// an expired `401`/`403` `Authorization` token), and dispatch the next attempt.
     Retry {
@@ -1732,9 +1732,9 @@ pub trait RetryPolicy: Send + Sync + 'static {
   the retry runs on another pooled or fresh connection without stalling on a large error body.
 - **Deadline Guard & Cancellable Backoff Timer:** If `ctx.remaining_deadline` is `Some(rem)` and
   `delay >= rem`, the call fails immediately with `NetError::DeadlineExceeded` without arming a
-  doomed timer. Otherwise, a non-zero `delay` arms `Completions::at(now + delay, retry_frame)` and
-  stores its `TimerHandle` in the call's cancel slot; `CancelHandle::cancel()` cancels the
-  `TimerHandle` immediately and finishes the call as `NetError::Canceled`.
+  doomed timer. Otherwise, a non-zero `delay` arms a `Wait::Until(now + delay)` park of `retry_frame` on the work pool and
+  keeps the parked frame's cancel in the call's cancel slot; `CancelHandle::cancel()` finishes the call as
+  `NetError::Canceled` at once, and the cancelled parked frame stays held until the earlier deadlines pass.
 
 ### 7.6 Cancellable Non-Blocking DNS Resolver (`dns::*`)
 
@@ -1807,7 +1807,7 @@ Built-in `AsyncDnsResolver` architecture:
      `AsyncIo::connect_frame_with` to `expected_server_addr`, writes the 2-byte big-endian length
      prefix + query, and reads the full response.
    - **Cancellation:** `DnsCancelHandle::cancel()` sets `cancel`, calls `io.cancel(active_op_id)` on
-     every active `A`/`AAAA` UDP or TCP operation, and cancels any pending `TimerHandle`, closing
+     every active `A`/`AAAA` UDP or TCP operation, and cancels any pending deadline wait, closing
      ephemeral sockets and delivering `DnsError::Canceled` on the very next `AsyncIo` reap.
 
 ---
@@ -1845,11 +1845,11 @@ Deterministic four-phase shutdown cascade (`ES-6`, idempotent):
 2. **Phase 2 -- Two-Phase Protocol Drain Announcement & Stream Drain Signal:**
    - **HTTP/1.1:** Active requests/streams mark their pending/ongoing response `Connection: close`.
    - **HTTP/2:** Sends initial `GOAWAY(last_stream_id = 0x7fff_ffff, NO_ERROR)` + `PING`; when the
-     `PING` `ACK` arrives or `goaway_rtt_grace` expires on `Completions`, sends final
+     `PING` `ACK` arrives or `goaway_rtt_grace` expires as a work-pool deadline wait, sends final
      `GOAWAY(last_accepted_stream_id, NO_ERROR)` and refuses any stream with
      `stream_id > last_accepted_stream_id` via `RST_STREAM(REFUSED_STREAM)` (`guaranteed_unprocessed = true`).
    - **HTTP/3:** Sends initial `GOAWAY(max_permitted_bidi_stream_id)` on the H3 Control Stream;
-     when `goaway_rtt_grace` expires on `Completions`, sends final
+     when `goaway_rtt_grace` expires as a work-pool deadline wait, sends final
      `GOAWAY(first_unaccepted_bidi_stream_id)` and rejects every stream with
      `stream_id >= first_unaccepted_bidi_stream_id` (RFC 9114 section 5.2 inclusive `>=` boundary)
      via `H3_REQUEST_REJECTED` (`0x010b`, `guaranteed_unprocessed = true`).
@@ -1857,9 +1857,9 @@ Deterministic four-phase shutdown cascade (`ES-6`, idempotent):
      Ordering::Release)` and offers every registered `on_drain` `FrameBox` once, letting long-lived
      `ServerStream`, `ClientStream`, and `Bidi` handlers flush a clean end-of-stream.
 3. **Phase 3 -- Bounded Drain Timer & Escalation (`drain_limit`):**
-   - If `drain_limit` is `Some(d)`, arms one `TimerHandle` on `Completions::at(now + d, escalate)`.
-   - If all connections and streams finish before `now + d`, `TimerHandle::cancel()` disarms the
-     timer immediately.
+   - If `drain_limit` is `Some(d)`, arms one `Wait::Until(now + d)` park of `escalate` on the work pool.
+   - If all connections and streams finish before `now + d`, the cancelled deadline wait does nothing,
+     and its parked frame stays held until the earlier deadlines pass.
    - If `d` expires (or `ServerHandle::stop_now(stopped)` was called), every remaining stream flips
      `kill_switch.store(true, Ordering::Release)`, offers `on_cancel`, emits `RST_STREAM(CANCEL)` /
      `quinn_proto::Connection::close(H3_NO_ERROR)` / TCP close, and cuts lingering sockets to
@@ -1869,7 +1869,7 @@ Deterministic four-phase shutdown cascade (`ES-6`, idempotent):
      **only** after: every listener/UDP/TCP `AsyncIo` `OpId` has reaped (`AsyncIo::pending` holds
      zero operations of this server), every connection/endpoint `LatticeSource` has called
      `complete()`, every `ServerResponder` / `ServerStreamSender` has settled, and all references to
-     `H`, `AsyncIo`, `Completions`, and `ControlPlaneLattice` have been dropped.
+     `H`, `AsyncIo`, the work pool, and `ControlPlaneLattice` have been dropped.
 
 ---
 
@@ -1924,7 +1924,7 @@ HTTP/3 QUIC request-response cycle allocates **zero** heap blocks:
 | Socket receive buffer | Carved from per-shard `BufferPool` (`BytesMut` slab blocks); filled slices freeze into `Piece`s and recycle to the pool when dropped. |
 | Request/response header parsing (H1, H2 HPACK, H3 QPACK) | `KnownHeader` is a 1-byte enum; custom names and all values slice zero-copy into the receive `Piece` (or static HPACK/QPACK table `Piece::from_static`); `Vec<HeaderField>` lives inside the recycled `HttpFrame` and retains capacity across `clear()`. |
 | Stream state & ID lookup (H2 / H3) | Allocated in pre-sized `Slab<H2Stream>` / `Slab<H3Stream>` (`O(1)` intrusive free list), indexed by pre-sized `U32SlotMap` (backward-shift deletion, zero alloc), and scheduled via intrusive `ListHead` / `ListLink`. |
-| QUIC per-connection loss/idle timers | Multiplexed in one endpoint-local `IndexedHeap<Instant>` (`O(log N)` in-place `update`, zero heap allocations per packet) driving at most one shared `Completions` `TimerHandle`. |
+| QUIC per-connection loss/idle timers | Multiplexed in one endpoint-local `IndexedHeap<Instant>` (`O(log N)` in-place `update`, zero heap allocations per packet) driving at most one shared `Wait::Until` park. |
 | Work dispatch to lattice workers | `FrameManager::get()` recycles `TypedFrame<HttpFrame<C>>` via bounded lock-free `MpscQueue` and overwrites `*frame.header_mut()`; `kill_switch` `Arc<AtomicBool>` is reused across sequential streams whenever `load(Relaxed) == false`. |
 | Response head + chunk/H2/H3 frame serialization | Encoded into reusable per-connection `head_scratch` `BytesMut`, pushed as slice `0` alongside caller `PieceChain` slices in inline `[OwnedSlice; 8]` `VectoredBuf`. |
 | Outbound & credit queues from worker to shard | Caller commands use pre-allocated ring `MpscQueue::bounded(max_outbound_cmds)`; recycle credit wakeups use pooled `ControlInbox` (`MpscQueue::with_pool`) gated by per-stream `credit_queued: AtomicBool`. |
@@ -2050,7 +2050,7 @@ into named failures.
     ULP attach refusal (`ENOENT`) verifying lossless `rustls` fallback, `send_tls_control_frame_with`
     outbound `close_notify`, and scripted `TLS_GET_RECORD_TYPE` cmsg completions (`23` ApplicationData,
     `22` NewSessionTicket, `22` KeyUpdate graceful retirement, `21` Alert).
-- **`StepClock` Timer Determinism:** Using `Completions::with_step_clock` (`feature = "testing"`),
+- **`StepClock` Timer Determinism:** Using a stepped clock under the work pool (`feature = "testing"`),
   step virtual time to prove exact behavior of:
   - Server two-phase `StopPolicy` (H2 and H3 `GOAWAY` grace -> `drain_limit` expiry -> `kill_switch` + `on_cancel`).
   - Client `RetryPolicy` `RetryAfter` delays, `delay >= remaining_deadline` immediate failure, and
@@ -2062,7 +2062,7 @@ into named failures.
 ### 12.3 Real-Lattice Loopback Integration Suites (Linux, Android, and Windows CI)
 
 - Run over a real 4-worker `ControlPlaneLattice`, `AsyncIo` (tested against both default `IoUring` /
-  `IoRing` **and** forced `Positional` / `Iocp`), and `Completions`:
+  `IoRing` **and** forced `Positional` / `Iocp`), and the work pool:
   - **4-Shape Matrix x 3 Protocols (`H1`, `H2`, `H3`):** `SingleResponse`, `ClientStream`,
     `ServerStream`, and `Bidi` with explicit gate channels proving incremental piece arrival before
     stream completion, sibling-stream progress when one H2 stream is paused (`request(0)`), and

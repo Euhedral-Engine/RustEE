@@ -152,7 +152,7 @@ impl Drop for SpanEvents {
     }
 }
 
-/// The shared side of a CUDA stream: what the pool and `Completions` hold, and what any worker submits to (it is the
+/// The shared side of a CUDA stream: what the pool holds, and what any worker submits to (it is the
 /// stream's [`Lane`](crate::Lane)). Query methods read the marker ring's atomics and ask the driver whether an event
 /// completed; they never wait and take no lock. It owns the driver stream, which is destroyed (after its work) when the
 /// last handle goes.

@@ -16,9 +16,8 @@ use euhedral_core::frames::{Failure, FrameBox};
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_graph::{
-    Clock, Completions, DEFAULT_RETRY_BACKSTOP, DeviceQueue, EdgeKind, GraphRuntime, LanePool,
-    QuantumOutcome, QueueId, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageId,
-    StageSpec, Submitted,
+    Clock, DEFAULT_RETRY_BACKSTOP, DeviceQueue, EdgeKind, GraphRuntime, LanePool, QuantumOutcome,
+    QueueId, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageId, StageSpec, Submitted,
 };
 
 thread_local! {
@@ -157,7 +156,6 @@ fn build_graph() -> Harness {
     for _ in 0..2 {
         spec.stage(StageSpec {
             name: "host",
-            ordered: None,
             lanes: Vec::new(),
         });
     }
@@ -172,7 +170,6 @@ fn build_graph() -> Harness {
             Arc::new(HostStage),
         ],
         GraphRuntime {
-            completions: Completions::new(&pool),
             lanes: pool,
             clock: Clock::wall(),
             retries: Arc::default(),

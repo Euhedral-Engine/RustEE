@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use euhedral_core::frames::Failure;
-use euhedral_core::frames::{DummyFrame, FrameBox};
+use euhedral_core::frames::FrameBox;
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_data_structures::queues::{Consumer, MpmcQueue, Multi, Producer};
 use euhedral_gpu::fake::{FakeFault, FakeGpu, FakeKernel, FakeModule, FakeOp, FakeQueue};
@@ -24,8 +24,8 @@ use euhedral_gpu::{
     POISONED_STATUS, SharedLanes, StreamOptions, open_shared_lanes,
 };
 use euhedral_graph::{
-    Clock, Completions, ControlError, DeviceQueue, EdgeKind, GraphRuntime, HostCompletion,
-    HostFire, LaneControl, LaneId, Marker, QuantumOutcome, RetireSlot, Stage, StageCx, StageError,
+    Clock, ControlError, DeviceQueue, EdgeKind, GraphRuntime, HostCompletion, HostFire,
+    LaneControl, LaneId, Marker, QuantumOutcome, RetireSlot, Stage, StageCx, StageError,
     StageGraph, StageGraphSpec, StageSpec, Submitted,
 };
 
@@ -201,23 +201,9 @@ fn a_panicking_submission_gives_its_marker_slot_back() {
     );
 }
 
-/// Waits for a retirement slot to be filled: a frame emitted when the callback has run.
-fn after_retired(completions: &Arc<Completions>, slot: &Arc<RetireSlot>) {
-    completions
-        .after_retired(slot.clone(), DummyFrame::boxed())
-        .unwrap();
-}
-
-fn pull(completions: &Arc<Completions>) -> usize {
-    let mut frames = Vec::new();
-    completions.reap();
-    completions.pull(&mut |f| frames.push(f), &mut |_| false, 8);
-    frames.len()
-}
-
-/// The device's retirement callback only fills the slot its arm named; a frame emitted when it is filled settles it.
+/// The device's retirement callback only fills the slot its arm named.
 #[test]
-fn a_retirement_fills_the_slot_it_was_armed_with_and_a_frame_settles_it() {
+fn a_retirement_fills_the_slot_it_was_armed_with() {
     let gpu = gpu();
     let kernel = kernel(&gpu);
     let word_at = gpu.alloc(4);
@@ -230,19 +216,14 @@ fn a_retirement_fills_the_slot_it_was_armed_with_and_a_frame_settles_it() {
     .unwrap();
     let slot = Arc::new(RetireSlot::new());
     lane.notify_retired(&slot).unwrap();
-    let completions = Completions::new(&lanes.queues);
-    after_retired(&completions, &slot);
-    assert_eq!(pull(&completions), 0, "the device has not run");
     assert_eq!(slot.status(), None);
     gpu.run_until_idle();
     assert_eq!(slot.status(), Some(0));
-    assert_eq!(pull(&completions), 1, "the continuation is a frame");
     assert_eq!(lane.confirm_retired(0).map(|e| e.to_string()), None);
-    assert_eq!(pull(&completions), 0, "once");
 }
 
 /// A shared-lane retirement armed behind a faulting kernel delivers the non-zero device error status to its
-/// `RetireSlot` exactly once (emitting one continuation frame) rather than hanging unanswered.
+/// `RetireSlot` exactly once rather than hanging unanswered.
 #[test]
 fn a_device_fault_delivers_its_error_status_once_to_a_shared_lane_retire_slot() {
     let gpu = gpu();
@@ -256,9 +237,6 @@ fn a_device_fault_delivers_its_error_status_once_to_a_shared_lane_retire_slot() 
     .unwrap();
     let slot = Arc::new(RetireSlot::new());
     lane.notify_retired(&slot).unwrap();
-    let completions = Completions::new(&lanes.queues);
-    after_retired(&completions, &slot);
-    assert_eq!(pull(&completions), 0, "the device has not stepped");
     assert_eq!(slot.status(), None);
     gpu.run_until_idle();
     assert!(
@@ -270,13 +248,11 @@ fn a_device_fault_delivers_its_error_status_once_to_a_shared_lane_retire_slot() 
         .expect("faulted stream must still fill its armed RetireSlot");
     assert_ne!(status, 0);
     assert_ne!(status, POISONED_STATUS);
-    assert_eq!(pull(&completions), 1, "continuation frame emitted once");
     assert!(matches!(
         lane.confirm_retired(status),
         Some(ControlError::Failed(_))
     ));
     assert!(gpu.poisoned().is_some());
-    assert_eq!(pull(&completions), 0, "no duplicate continuation");
 }
 
 /// Two parties arm retirements on one lane: each reads the status of its own, however their arms and the device's
@@ -350,15 +326,11 @@ impl LatticeReceiver for Collect {
     fn on_error(&self, _: Failure) {}
 }
 
-/// A frame the graph's source holds, else one of the completions; else a request of the source, which delivers its
+/// A frame the graph's source holds; else a request of the source, which delivers its
 /// frame to the receiver's queue.
-fn refill(source: &dyn LatticeSource, completions: &Completions) -> Option<FrameBox> {
+fn refill(source: &dyn LatticeSource) -> Option<FrameBox> {
     let mut frame = None;
     source.pull(&mut |f| frame = Some(f), &mut |_| false, 1);
-    if frame.is_none() {
-        completions.reap();
-        completions.pull(&mut |f| frame = Some(f), &mut |_| false, 1);
-    }
     if frame.is_none() {
         source.request(1);
     }
@@ -457,7 +429,6 @@ struct Fixture {
     graph: Arc<StageGraph<Batch, FakeQueue>>,
     frames: Consumer<FrameBox, Multi>,
     source: Arc<dyn LatticeSource>,
-    completions: Arc<Completions>,
     retired: Retired,
     word: u64,
     runs: Arc<AtomicUsize>,
@@ -472,7 +443,7 @@ impl Fixture {
             while let Some(frame) = self.frames.poll() {
                 run_frame(frame);
             }
-            match refill(&*self.source, &self.completions) {
+            match refill(&*self.source) {
                 Some(frame) => run_frame(frame),
                 // A request delivers its frame to the receiver's queue.
                 None => match self.frames.poll() {
@@ -484,39 +455,15 @@ impl Fixture {
         panic!("frames never ran out: a retry keeps firing without the device moving");
     }
 
-    /// Runs the frames the graph's own source and the work pool hold, and never reaps the completions: a retirement
-    /// that concludes here was handed back by the device's callback.
-    fn pump_without_completions(&self) {
-        for _ in 0..10_000 {
-            while let Some(frame) = self.frames.poll() {
-                run_frame(frame);
-            }
-            let mut frame = None;
-            self.source
-                .pull(&mut |f| frame = Some(f), &mut |_| false, 1);
-            match frame {
-                Some(frame) => run_frame(frame),
-                None => {
-                    self.source.request(1);
-                    match self.frames.poll() {
-                        Some(frame) => run_frame(frame),
-                        None => return,
-                    }
-                }
-            }
-        }
-        panic!("frames never ran out");
-    }
-
-    /// Steps the device one operation at a time, pumping without the completions, until the quantum concludes.
-    fn conclude_without_completions(&self) {
-        self.pump_without_completions();
+    /// Steps the device one operation at a time, pumping, until the quantum concludes.
+    fn conclude(&self) {
+        self.pump();
         while lock(&self.retired).is_empty() {
             assert!(
                 self.gpu.step(),
                 "the device went idle before the quantum concluded"
             );
-            self.pump_without_completions();
+            self.pump();
         }
     }
 
@@ -547,7 +494,6 @@ fn fixture(
     let kernel = kernel_of(&gpu);
     let at = gpu.alloc(4);
     let lanes = open_with(&gpu, 2, markers);
-    let completions = Completions::new(&lanes.queues);
     let queue = MpmcQueue::<FrameBox>::bounded(256);
     let frames: Consumer<FrameBox, Multi> = queue.consumer();
     let mut spec = StageGraphSpec::new();
@@ -556,7 +502,6 @@ fn fixture(
         .map(|allowed| {
             spec.stage(StageSpec {
                 name: "s",
-                ordered: None,
                 lanes: allowed.clone(),
             })
         })
@@ -587,7 +532,6 @@ fn fixture(
         spec,
         impls,
         GraphRuntime {
-            completions: completions.clone(),
             lanes: lanes.pool.clone(),
             clock: Clock::wall(),
             retries: Arc::default(),
@@ -607,7 +551,6 @@ fn fixture(
         graph,
         frames,
         source,
-        completions,
         retired,
         word: at,
         runs,
@@ -772,16 +715,16 @@ fn a_device_fault_fails_the_quantum_at_its_retirement_and_the_hooks_still_run() 
     assert_eq!(f.held.load(Ordering::SeqCst), 1);
 }
 
-/// A quantum concludes once, from the device's retire callback alone: nothing reaps the completions, and the work before
+/// A quantum concludes once, from the device's retire callback alone, and the work before
 /// the arming had run when it concluded. (Fails if the callback does not hand the parked frame back.)
 #[test]
 fn a_quantum_concludes_once_from_the_retire_callback_after_the_work_before_it() {
     let f = fixture(1024, &[vec![LaneId(0)]], &[], kernel);
     f.start(1);
-    f.pump_without_completions();
+    f.pump();
     assert!(lock(&f.retired).is_empty(), "the work is still queued");
     assert_eq!(word(&f.gpu, f.word), 0);
-    f.conclude_without_completions();
+    f.conclude();
     assert_eq!(
         word(&f.gpu, f.word),
         1,
@@ -801,7 +744,7 @@ fn a_quantum_with_host_work_concludes_after_the_callback_and_the_fire_in_either_
         let f = fixture(1024, &[vec![LaneId(0)]], &[], kernel);
         *lock(&f.host) = Some(Vec::new());
         f.start(1);
-        f.pump_without_completions();
+        f.pump();
         let fire = lock(&f.host)
             .as_mut()
             .unwrap()
@@ -809,15 +752,15 @@ fn a_quantum_with_host_work_concludes_after_the_callback_and_the_fire_in_either_
             .expect("the stage ran");
         if fire_first {
             fire.fire();
-            f.pump_without_completions();
+            f.pump();
             assert!(lock(&f.retired).is_empty(), "the device work is not done");
-            f.conclude_without_completions();
+            f.conclude();
         } else {
             while f.gpu.step() {}
-            f.pump_without_completions();
+            f.pump();
             assert!(lock(&f.retired).is_empty(), "the host work is not done");
             fire.fire();
-            f.conclude_without_completions();
+            f.conclude();
         }
         assert_eq!(*lock(&f.retired), [(1, QuantumOutcome::Completed)]);
         f.settle();
@@ -830,7 +773,7 @@ fn a_quantum_with_host_work_concludes_after_the_callback_and_the_fire_in_either_
 fn a_fault_status_from_the_retire_callback_fails_the_quantum_once() {
     let f = fixture(1024, &[vec![LaneId(0)]], &[], boom);
     f.start(1);
-    f.conclude_without_completions();
+    f.conclude();
     let retired = lock(&f.retired).clone();
     assert!(
         matches!(&retired[..], [(1, QuantumOutcome::DeviceFailed { .. })]),

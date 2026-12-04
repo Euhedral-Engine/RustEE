@@ -1,6 +1,6 @@
 //! A stage that holds itself at a gate from inside `run` allocates nothing, after warm-up, whoever releases the gate:
 //! the driver once the stage is parked, the stage's own run before it returns, or a thread of its own. Nothing is
-//! retried: no registration with the completions, and `RetryCounts` stay at zero. This binary counts allocations only on
+//! retried: nothing waits in the work pool, and `RetryCounts` stay at zero. This binary counts allocations only on
 //! threads that opt in via `CountGuard` (the test driver and the releaser thread), ignoring `libtest`'s harness thread
 //! and any unrelated threads; it still holds one test and runs alone.
 #![allow(
@@ -25,9 +25,9 @@ use euhedral_core::frames::{Failure, FrameBox};
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_graph::{
-    Clock, Completions, DEFAULT_RETRY_BACKSTOP, DeviceQueue, EdgeKind, Gate, GraphRuntime,
-    LanePool, QuantumOutcome, QueueId, RetryCounts, Stage, StageCx, StageError, StageGraph,
-    StageGraphSpec, StageId, StageSpec, Submitted,
+    Clock, DEFAULT_RETRY_BACKSTOP, DeviceQueue, EdgeKind, Gate, GraphRuntime, LanePool,
+    QuantumOutcome, QueueId, RetryCounts, Stage, StageCx, StageError, StageGraph, StageGraphSpec,
+    StageId, StageSpec, Submitted,
 };
 
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
@@ -261,7 +261,6 @@ impl Drop for Releaser {
 }
 
 struct World {
-    completions: Arc<Completions>,
     source: Arc<dyn LatticeSource>,
     frames: Consumer<FrameBox, Single>,
     graph: Arc<StageGraph<u64>>,
@@ -277,14 +276,12 @@ impl World {
         let pool = Arc::new(LanePool::new(vec![
             Arc::new(IdleLane(QueueId::next())) as Arc<dyn DeviceQueue>
         ]));
-        let completions = Completions::new(&pool);
         let queue = MpscQueue::<FrameBox>::bounded(1024);
         let frames = queue.consumer();
         let mut spec = StageGraphSpec::new();
         for name in ["waiter", "follower"] {
             spec.stage(StageSpec {
                 name,
-                ordered: None,
                 lanes: vec![],
             });
         }
@@ -306,7 +303,6 @@ impl World {
                 Arc::new(Follower) as Arc<dyn Stage<u64>>,
             ],
             GraphRuntime {
-                completions: completions.clone(),
                 lanes: pool,
                 clock: Clock::wall(),
                 retries: counts.clone(),
@@ -324,7 +320,6 @@ impl World {
             .add_downstream(Arc::new(Collect(queue.producer())));
         let releaser = matches!(release, Release::Thread).then(|| Releaser::start(parked.clone()));
         Self {
-            completions,
             source,
             frames,
             graph,
@@ -342,7 +337,6 @@ impl World {
             while let Some(frame) = next_frame(&self.source, &mut self.frames) {
                 run_frame(frame);
             }
-            assert_eq!(self.completions.pending(), 0, "nothing is registered");
             if self.parked.lock().unwrap().is_none() {
                 return;
             }

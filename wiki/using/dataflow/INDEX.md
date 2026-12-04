@@ -1,6 +1,6 @@
 # Non-Blocking Dataflow (`euhedral-graph`)
 
-[`euhedral-graph`](../../../euhedral-graph/src/lib.rs) adds stage graphs, completions, in-order resequencing, work pools and device timelines on top of [`euhedral-core`](../../../euhedral-core/src/lib.rs). It spawns no thread, blocks no worker and takes no lock on the hot path. It does not re-export `euhedral-core` types (`Frame`, `LatticeSource`, `ControlPlaneLattice`).
+[`euhedral-graph`](../../../euhedral-graph/src/lib.rs) adds stage graphs, in-order resequencing, work pools and device timelines on top of [`euhedral-core`](../../../euhedral-core/src/lib.rs). It spawns no thread, blocks no worker and takes no lock on the hot path. It does not re-export `euhedral-core` types (`Frame`, `LatticeSource`, `ControlPlaneLattice`).
 
 ## Execution Events: Submission vs. Completion
 
@@ -9,13 +9,13 @@ Every asynchronous step returns at once. Downstream work starts on one of two ev
 | Event Kind | Mechanism | When to Use |
 |---|---|---|
 | **Submission** | The predecessor submits device work and records a [`Marker`](../../../euhedral-graph/src/lanes.rs); the successor waits behind that marker on the device (`await_marker`). | Device pipelines where the successor only enqueues device commands. |
-| **Completion** | [`Completions`](../../../euhedral-graph/src/completions.rs) (or `AsyncIo`) sees readiness without blocking and emits the continuation frame. | Host stages that read results, timers, readiness tokens or quantum retirement. |
+| **Completion** | A frame waits in a [`WorkPool`](work-pool.md) until its marker is reached, or `AsyncIo` sees readiness without blocking, and the continuation frame runs. | Host stages that read results, timers, readiness tokens or quantum retirement. |
 
 ## Guides
 
 | Guide | Scope |
 |---|---|
-| [`completions-and-sequencing.md`](completions-and-sequencing.md) | `Completions` (`after_marker`, `at` timers, `Ready`, `Pending`, `after_retired`, chain ordering, `LanePool` teardown order), `Sequencer` in-order conclusion, and lock-free atomic fan-in. |
+| [`sequencing.md`](sequencing.md) | `Sequencer` in-order conclusion, and lock-free atomic fan-in. |
 | [`device-lanes.md`](device-lanes.md) | `LanePool` / `LaneSource` / `LaneWork` device timelines. |
 | [`stage-graphs.md`](stage-graphs.md) | `StageGraph<Q, L>` specs, edges, `QuantumRef`, gates, retries, retirement and shutdown order. |
 | [`work-pool.md`](work-pool.md) | `WorkPool`: partitions, waiting frames, readiness callback, thread-safe offers and complete. |

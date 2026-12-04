@@ -3,7 +3,7 @@
 A complete RustEE service uses these components. It needs no helper threads or channels:
 
 1. [`ControlPlaneLattice`](../../euhedral-core/src/control_plane/lattice.rs) runs frames on one worker per CPU.
-2. [`AsyncIo`](../../euhedral-io/src/lib.rs) and [`Completions`](../../euhedral-graph/src/completions.rs) attach as upstream `LatticeSource`s, so file, socket, timer and device completions run on the workers.
+2. [`AsyncIo`](../../euhedral-io/src/lib.rs) attaches as an upstream `LatticeSource`, so file, socket and timer completions run on the workers. The `StageGraph` attaches its own work pool, where a stage that waits for a device marker is held.
 3. [`StageGraph`](../../euhedral-graph/src/stage_graph.rs) runs a per-request DAG of stages (`Quantum`) and hands the `Quantum` by value to its retire callback.
 4. [`EuhedralHttpServer`](../../euhedral-net/src/server/mod.rs) accepts HTTP/1.1, HTTP/2, and HTTP/3 streams and calls `HttpService::execute_frame` on lattice workers.
 
@@ -26,7 +26,7 @@ use euhedral_core::{
     generics::LatticeSource,
 };
 use euhedral_graph::{
-    Clock, Completions, DEFAULT_RETRY_BACKSTOP, DeviceQueue, GraphRuntime, LanePool, QuantumOutcome,
+    Clock, DEFAULT_RETRY_BACKSTOP, DeviceQueue, GraphRuntime, LanePool, QuantumOutcome,
     QueueId, RetryCounts, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageSpec,
     Submitted,
 };
@@ -117,22 +117,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .add_upstream(io.clone())
         .map_err(|err| format!("{err:?}"))?;
 
-    // 2. Completions: wire device completions.
+    // 2. Lanes: the device timelines the graph's stages submit to.
     let lanes = Arc::new(LanePool::new(vec![Arc::new(HostLane(QueueId::next()))]));
-    let completions = Completions::new(&lanes);
-    lattice
-        .add_upstream(completions.clone())
-        .map_err(|err| format!("{err:?}"))?;
 
     // 3. StageGraph: build the per-request DAG and its retire callback.
     let mut spec = StageGraphSpec::new();
     spec.stage(StageSpec {
         name: "echo",
-        ordered: None,
         lanes: vec![],
     });
     let runtime = GraphRuntime {
-        completions: completions.clone(),
         lanes: lanes.clone(),
         clock: Clock::wall(),
         retries: Arc::new(RetryCounts::default()),
@@ -178,11 +172,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::thread::sleep(Duration::from_millis(1));
     }
 
-    while graph.live() > 0 || completions.pending() > 0 || io.pending() > 0 {
+    while graph.live() > 0 || io.pending() > 0 {
         std::thread::sleep(Duration::from_millis(1));
     }
 
-    completions.complete();
     io.complete();
     while !lattice.is_drained() {
         std::thread::sleep(Duration::from_millis(1));
@@ -197,5 +190,5 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## Wiring Invariants to Preserve
 
 - **Attach `io` before `serve()`.** `EuhedralHttpServer::serve` expects it to be polled by the lattice already, and takes the `Clock` its timeouts read (`Clock::wall()`, or a stepped clock in tests).
-- **Keep `lanes` alive until `completions.complete()`.** With a GPU pool (`euhedral_gpu::open_shared_lanes`), pass `&shared.queues` and keep `shared` alive past that point (see [`memory-and-gpu/device-lifecycle-and-testing.md`](memory-and-gpu/device-lifecycle-and-testing.md)).
-- **Drain outward-in on shutdown.** Stop intake (`server.stop`), wait for `graph.live() == 0`, `completions.pending() == 0` and `io.pending() == 0`, complete `completions` and `io`, wait for `lattice.is_drained()`, then `lattice.close()` and drop `lanes`. `graph.complete_gracefully()` stops new quanta and lets the running ones retire; `graph.kill_all_and_complete()` also kills their frames and stops their stages.
+- **Keep `lanes` alive until the graph has drained (`graph.live() == 0`).** With a GPU pool (`euhedral_gpu::open_shared_lanes`), pass `&shared.queues` and keep `shared` alive past that point (see [`memory-and-gpu/device-lifecycle-and-testing.md`](memory-and-gpu/device-lifecycle-and-testing.md)).
+- **Drain outward-in on shutdown.** Stop intake (`server.stop`), wait for `graph.live() == 0` and `io.pending() == 0`, complete `io`, wait for `lattice.is_drained()`, then `lattice.close()` and drop `lanes`. `graph.complete_gracefully()` stops new quanta and lets the running ones retire; `graph.kill_all_and_complete()` also kills their frames and stops their stages.

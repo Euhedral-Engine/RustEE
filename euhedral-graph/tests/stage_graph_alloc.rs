@@ -19,10 +19,9 @@ use euhedral_core::frames::{Failure, FrameBox};
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_graph::{
-    Clock, Completions, ControlError, DEFAULT_RETRY_BACKSTOP, DeviceQueue, EdgeKind, ExternalEdge,
-    GraphRuntime, LaneControl, LaneId, LanePool, Marker, QuantumOutcome, QuantumRef, QueueId,
-    RetireSlot, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageId, StageSpec,
-    Submitted,
+    Clock, ControlError, DEFAULT_RETRY_BACKSTOP, DeviceQueue, EdgeKind, ExternalEdge, GraphRuntime,
+    LaneControl, LaneId, LanePool, Marker, QuantumOutcome, QuantumRef, QueueId, RetireSlot, Stage,
+    StageCx, StageError, StageGraph, StageGraphSpec, StageId, StageSpec, Submitted,
 };
 
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
@@ -193,7 +192,6 @@ fn run_frame(frame: FrameBox) {
 
 struct World {
     hands: Vec<Arc<HandLane>>,
-    completions: Arc<Completions>,
     frames: Consumer<FrameBox, Single>,
     graph: Arc<StageGraph<u64>>,
     source: Arc<dyn LatticeSource>,
@@ -209,7 +207,6 @@ impl World {
                 .map(|h| h.clone() as Arc<dyn DeviceQueue>)
                 .collect(),
         ));
-        let completions = Completions::new(&pool);
         let queue = MpscQueue::<FrameBox>::bounded(1024);
         let frames = queue.consumer();
         let collect = Arc::new(Collect(queue.producer()));
@@ -220,7 +217,6 @@ impl World {
         for lanes in lanes {
             spec.stage(StageSpec {
                 name: "probe",
-                ordered: None,
                 lanes: lanes.iter().map(|&l| LaneId(l)).collect(),
             });
         }
@@ -245,7 +241,6 @@ impl World {
             spec,
             stages,
             GraphRuntime {
-                completions: completions.clone(),
                 lanes: pool,
                 clock: Clock::wall(),
                 retries: Arc::default(),
@@ -261,7 +256,6 @@ impl World {
         source.clone().add_downstream(collect);
         Self {
             hands,
-            completions,
             frames,
             graph,
             source,
@@ -278,11 +272,6 @@ impl World {
             let mut frame = None;
             self.source
                 .pull(&mut |f| frame = Some(f), &mut |_| false, 1);
-            if frame.is_none() {
-                self.completions.reap();
-                self.completions
-                    .pull(&mut |f| frame = Some(f), &mut |_| false, 1);
-            }
             if let Some(frame) = frame {
                 run_frame(frame);
                 continue;
