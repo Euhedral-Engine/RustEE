@@ -365,9 +365,8 @@ const MEASURED: u64 = 500;
 
 fn holds_allocate_nothing(release: Release) {
     let mut world = World::new(release);
-    let kill = Arc::new(AtomicBool::new(false));
     let round = |world: &mut World, q: u64| {
-        let _ = world.graph.start(q, kill.clone(), None);
+        let _ = world.graph.start(q, None);
         world.settle();
     };
     let before_warm_up = ALLOCATIONS.load(Ordering::Relaxed);

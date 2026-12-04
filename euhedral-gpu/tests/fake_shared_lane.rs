@@ -10,7 +10,7 @@
 
 use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::impls::DefaultExecutor;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -485,9 +485,7 @@ impl Fixture {
     }
 
     fn start(&self, id: u64) {
-        let _ = self
-            .graph
-            .start(Batch::new(id), Arc::new(AtomicBool::new(false)), None);
+        let _ = self.graph.start(Batch::new(id), None);
     }
 }
 

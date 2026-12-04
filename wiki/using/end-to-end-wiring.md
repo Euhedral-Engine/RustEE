@@ -94,14 +94,13 @@ impl HttpService for AppService {
             let sender = responder
                 .open_stream(ResponseHead::new(200))
                 .map_err(|rej| FrameError::failed(rej.reason))?;
-            let kill = sender.cancel_handle().kill_switch().clone();
             let quantum = Quantum {
                 sender,
                 body: std::mem::take(body),
             };
             let qref = self
                 .graph
-                .start(quantum, kill, None)
+                .start(quantum, None)
                 .map_err(|err| FrameError::failed(err.error))?;
             drop(qref);
         }
@@ -199,5 +198,4 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 - **Attach `io` before `serve()`.** `EuhedralHttpServer::serve` expects it to be polled by the lattice already, and takes the `Clock` its timeouts read (`Clock::wall()`, or a stepped clock in tests).
 - **Keep `lanes` alive until `completions.complete()`.** With a GPU pool (`euhedral_gpu::open_shared_lanes`), pass `&shared.queues` and keep `shared` alive past that point (see [`memory-and-gpu/device-lifecycle-and-testing.md`](memory-and-gpu/device-lifecycle-and-testing.md)).
-- **Bind stream cancellation to the quantum's kill switch.** Passing `sender.cancel_handle().kill_switch().clone()` to `StageGraph::start` aborts unrun stages when the client disconnects. Drop the returned `QuantumRef` so the quantum can retire.
-- **Drain outward-in on shutdown.** Stop intake (`server.stop`), wait for `graph.live() == 0`, `completions.pending() == 0` and `io.pending() == 0`, complete `completions` and `io`, wait for `lattice.is_drained()`, then `lattice.close()` and drop `lanes`. `graph.complete_gracefully()` stops new quanta and lets the running ones retire.
+- **Drain outward-in on shutdown.** Stop intake (`server.stop`), wait for `graph.live() == 0`, `completions.pending() == 0` and `io.pending() == 0`, complete `completions` and `io`, wait for `lattice.is_drained()`, then `lattice.close()` and drop `lanes`. `graph.complete_gracefully()` stops new quanta and lets the running ones retire; `graph.kill_all_and_complete()` also kills their frames and stops their stages.

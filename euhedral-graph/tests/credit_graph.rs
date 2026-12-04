@@ -21,7 +21,8 @@
 //!   releases one). The harness waits for the count to reach zero, then moves what is due at the clock into the
 //!   count, and only when neither holds does time move. Nothing is read from the lattice.
 //! - **The fake consumer** takes 120 items a second, credits 1 s ahead, starts after 0.5 s, jumps at 1.5 s to
-//!   seq 480 (a `Seek`: a new generation, with a new kill switch), pauses 0.4 s and takes items to the end of
+//!   seq 480 (a `Seek`: a new generation; the old generation's items lose their pack and dispatch frames to
+//!   their own kill switch, and their quanta still run through the graph, which a seek does not kill), pauses 0.4 s and takes items to the end of
 //!   the 6 s stream, all in the scenario's time.
 //! - **Order at every hop** (fetch, parse, sequencer release, pack, send, sent) is checked within
 //!   each generation.
@@ -38,8 +39,8 @@
 //! line; libtest hides a passing test's output).
 //!
 //! The seek runs with nothing owed (the harness sends it at quiet), so no frame is between its kill check and its
-//! run when the kill lands: the race of a kill against a completion in flight is not exercised here. The
-//! `Completions` and `StageGraph` unit tests cover it (`stage_graph.rs`:
+//! run when the item's switch is set, and the graph is never killed here: the race of a kill against a completion
+//! in flight is not exercised. The `Completions` and `StageGraph` unit tests cover it (`stage_graph.rs`:
 //! `a_kill_while_a_retry_waits_abandons_the_stage_and_retires_killed`,
 //! `a_kill_stops_the_unrun_stages_but_retires_the_submitted_work`,
 //! `a_quantum_killed_before_it_ran_abandons_every_stage_and_retires_killed`).
@@ -71,13 +72,13 @@ use euhedral_core::flow_control::RoutingPolicy;
 use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::generics::LatticeSource;
-use euhedral_core::impls::{BaseCloneableObject, DefaultExecutor};
+use euhedral_core::impls::{BaseCloneableObject, DefaultExecutor, FrameFactory};
 use euhedral_core::ingest::{IngestSink, QueueIngestSink};
 use euhedral_graph::testing::{FakeDevice, StepClock};
 use euhedral_graph::{
-    Clock, Completions, DEFAULT_RETRY_BACKSTOP, DeviceQueue, EdgeKind, GraphRuntime, Lake, LaneId,
-    LanePool, Marker, QuantumOutcome, Sequencer, Slot, Stage, StageCx, StageError, StageGraph,
-    StageGraphSpec, StageSpec, Submitted, Ticket,
+    Clock, Completions, DEFAULT_RETRY_BACKSTOP, Deferrable, DeviceQueue, EdgeKind, GraphRuntime,
+    LaneId, LanePool, Marker, QuantumOutcome, Sequencer, Slot, Stage, StageCx, StageError,
+    StageGraph, StageGraphSpec, StageSpec, Submitted, Ticket, Wait, WorkPool, WorkPoolSpec,
 };
 use euhedral_hardware_utils::affinity;
 use euhedral_hardware_utils::topology::Topology;
@@ -91,7 +92,7 @@ const SEEK_TO: u64 = 4 * FPS;
 const PAUSE_AT_PTS: u64 = SEEK_TO + FPS / 2;
 const PAUSE_FOR: Duration = Duration::from_millis(400);
 const POOL: u64 = 16;
-/// The sinks of the stage lake.
+/// The partitions of the pack pool and the sinks of the stage graph.
 const STAGE_SINKS: NonZeroUsize = NonZeroUsize::new(2).unwrap();
 
 const FETCH: Duration = Duration::from_micros(200);
@@ -426,8 +427,8 @@ struct Admission {
 }
 
 struct Ctx {
-    /// The lake the pack frames are published into; the scenario admits one unit for its whole run.
-    stages: Arc<Lake>,
+    /// The pool the pack frames are offered to.
+    stages: WorkPool<Pack, Pack>,
     control: QueueIngestSink,
     completions: Arc<Completions>,
     device: Arc<Device>,
@@ -452,7 +453,21 @@ impl Ctx {
         let pool = lanes.clone();
         let graph_lattice = lattice.clone();
         let ctx = Arc::new_cyclic(|me| Ctx {
-            stages: Lake::new(lattice, STAGE_SINKS, Duration::ZERO),
+            stages: WorkPool::unattached(WorkPoolSpec::new(
+                STAGE_SINKS.get(),
+                0,
+                Clock::wall(),
+                |_recycler| {
+                    FrameFactory::new(
+                        |_, pack: Pack| {
+                            let kill = pack.ready.as_ref().map(|ready| ready.kill.clone());
+                            TypedFrame::new(FrameHeader::with_kill_switch(PACKER, kill), pack)
+                        },
+                        |_, _| {},
+                    )
+                },
+            ))
+            .expect("a valid pool"),
             control: QueueIngestSink::new(),
             completions: Completions::new(&lanes),
             device: Arc::new(Device {
@@ -483,13 +498,10 @@ impl Ctx {
             hop(2, ready.generation, ready.seq);
             // The release offers one pack, and its end pays.
             ctx.device.ledger.owe(1);
-            let frame = FrameBox::new(
-                FrameHeader::with_kill_switch(PACKER, Some(ready.kill.clone())),
-                Pack {
-                    ctx: ctx.clone(),
-                    ready: Some(ready),
-                },
-            );
+            let frame = ctx.stages.take_frame(Pack {
+                ctx: ctx.clone(),
+                ready: Some(ready),
+            });
             ctx.offer(frame);
         });
         assert!(ctx.sequencer.set(sequencer).is_ok());
@@ -558,8 +570,8 @@ impl Ctx {
         ctx
     }
 
-    fn offer(&self, frame: FrameBox) {
-        if let Err(frame) = self.stages.offer(frame) {
+    fn offer(&self, frame: TypedFrame<Pack>) {
+        if let Err(frame) = self.stages.offer_by_hash(frame) {
             drop(frame);
         }
     }
@@ -573,11 +585,11 @@ impl Ctx {
                 return;
             }
             while self.again.swap(false, Ordering::AcqRel) {
-                while let Some((item, kill)) = self.make() {
+                while let Some(item) = self.make() {
                     let graph = self.graph.get().expect("the graph");
                     // The first stage's run is owed from the start.
                     self.device.ledger.owe(1);
-                    let _ = graph.start(item, kill, Vec::new());
+                    let _ = graph.start(item, Vec::new());
                 }
             }
             self.delivering.store(false, Ordering::Release);
@@ -587,7 +599,7 @@ impl Ctx {
         }
     }
 
-    fn make(&self) -> Option<(Item, Arc<AtomicBool>)> {
+    fn make(&self) -> Option<Item> {
         let mut link = lock(&self.link);
         if link.closed || link.next >= END.min(link.horizon) || link.in_flight >= POOL {
             return None;
@@ -608,7 +620,7 @@ impl Ctx {
             lease: Lease::new(self.me.clone()),
             lanes: Mutex::new(BTreeMap::new()),
         };
-        Some((item, link.kill.clone()))
+        Some(item)
     }
 
     /// A item's lease ended (retired, and sent or dropped): its pool slot is free, which may admit
@@ -670,6 +682,16 @@ impl Ctx {
 struct Pack {
     ctx: Arc<Ctx>,
     ready: Option<Staged>,
+}
+
+impl Deferrable for Pack {
+    fn wait(&self) -> Option<Wait> {
+        None
+    }
+
+    fn is_ready(&self, _now: Instant) -> bool {
+        true
+    }
 }
 
 impl Frame for Pack {
@@ -1198,7 +1220,9 @@ fn run(pack_cost: Duration) -> Option<Outcome> {
     );
     let ctx = Ctx::new(lattice.clone(), pack_cost, lanes, devices);
     lattice.add_upstream(ctx.completions.clone()).unwrap();
-    let unit = ctx.stages.admit().unwrap(); // attaches the lake's sinks
+    for source in ctx.stages.sources() {
+        lattice.add_upstream(source.clone()).unwrap();
+    }
     lattice.add_upstream(ctx.control.delegate()).unwrap();
     let s = stats();
     for counter in [&s.count, &s.max_ns, &s.slow, &s.preempted, &s.voluntary] {
@@ -1245,8 +1269,7 @@ fn run(pack_cost: Duration) -> Option<Outcome> {
     let pending_left = ctx.completions.pending();
     let closing = Instant::now();
     ctx.control.complete_gracefully();
-    drop(unit);
-    ctx.stages.complete_gracefully();
+    ctx.stages.complete();
     LatticeSource::complete(&*ctx.completions);
     lattice.close();
     let closed_in = closing.elapsed();
@@ -1562,8 +1585,7 @@ fn cache_local_unordered_chain_stays_on_predecessors_core() {
     .expect("a valid cache-local chain graph");
 
     for q in 0..QUANTA {
-        let kill = Arc::new(AtomicBool::new(false));
-        let qref = graph.start(q, kill, Vec::new()).expect("start succeeds");
+        let qref = graph.start(q, Vec::new()).expect("start succeeds");
         drop(qref);
     }
 

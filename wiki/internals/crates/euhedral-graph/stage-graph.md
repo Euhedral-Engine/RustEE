@@ -7,7 +7,7 @@
 `StageGraph` recycles both its per-quantum `Run` state and its polymorphic graph frames (`Stage`, `Retry`, `Boundary`, `Completions`, `External`, `DeviceWork`, `HostWork`, `Retired`, `Retire`) through bounded `MpmcQueue` pools:
 - Pool checkout retries `try_lock_consumers` up to `65,536` polls while `size_long() > 0` before allocating a fresh instance, sizing pools automatically to peak concurrency and no higher.
 - Inside a `Run`, mutable fields (`quantum: Owned<Option<Q>>`, per-incoming-edge `Owned<Option<Arrival>>` marker slots, per-stage output markers, fixed `ExternalEdge` `QuantumRef` pin slots, and `used_lanes` `AtomicU64` bitmasks -- using `Box<[AtomicU64]>` if a custom pool exceeds 64 lanes) are plain `Owned<T>` cells synchronized strictly by atomic counters:
-  - `start(quantum, kill, externals)` writes `quantum` and external pin slots *before* publishing root stage frames (`Release`).
+  - `start(quantum, externals)` writes `quantum` and external pin slots *before* publishing root stage frames (`Release`).
   - Predecessors write their `Arrival` slot *before* `arrivals.fetch_sub(1, AcqRel)`; the predecessor decrementing remaining arrivals to `0` acquires all predecessor writes and publishes (or gates) the successor stage.
   - First failure or kill claims the quantum's cause via CAS (`Completed`, `Failed`, `DeviceFailed`, or `Killed`).
   - External subscribers from later quanta push waiter nodes onto a stage's [`TakeAllStack`](../../concurrency/synchronization-primitives.md). When the stage submits, it writes its output markers and calls `seal(Sealed::Submitted)` (waking queued waiters and causing later subscribers to see `Err(Sealed::Submitted)` and read the markers immediately); if the quantum quiesces without running that stage, `quiesce` calls `seal(Sealed::Swept)` so subscribers order behind the quantum's joined boundary instead.
@@ -27,7 +27,7 @@
 
 ### 1. Kill Safety Barriers (Why `abandoned` Never Races Live Work)
 
-Setting a quantum's `kill` switch skips unexecuted stage frames (`!is_alive()` -> `do_finally`), **but `quiesce` and `Stage::abandoned` strictly wait until all three hold classes reach zero:**
+Setting the graph's kill switch (`kill_all_and_complete`) skips unexecuted stage frames (`!is_alive()` -> `do_finally`), **but `quiesce` and `Stage::abandoned` strictly wait until all three hold classes reach zero:**
 1. **Every incoming `ExternalEdge` targeting this quantum has arrived** -- even if the quantum was killed at birth or failed in an earlier stage. `Stage::abandoned` never runs while an upstream quantum's `TakeAllStack` delivery is still in flight.
 2. **Every started host completion is ready.** If a kill cancels an ordered stage's `Completions` chain entry early (unblocking later quanta on that ordered chain), the stage's unfinished host completion stays in its pooled frame slot and transfers the quantum's live hold to an unkilled, unchained pooled wait until the host operation actually finishes.
 3. **Every device marker submitted on any lane the quantum touched (including killed completion edges) has been reached.**
