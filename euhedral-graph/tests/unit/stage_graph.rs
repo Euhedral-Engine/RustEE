@@ -189,9 +189,16 @@ fn a_start_after_complete_hands_the_quantum_back_and_starts_nothing() {
     assert!(lock(&ran).is_empty());
 }
 
-#[test]
-fn a_fan_out_after_complete_is_refused_and_dropped_plainly_and_its_stages_never_run() {
-    let h = Harness::new(1);
+/// A graph whose stage 0 forces `complete` and then fans out to stages 1 and 2, started with quantum 4 and run to the
+/// end of stage 0. Returns the graph, its source, the stages that ran and the quanta retired, with their threads.
+type FanOut = (
+    Arc<StageGraph<u64>>,
+    Arc<dyn LatticeSource>,
+    Arc<Mutex<Vec<u64>>>,
+    Arc<Mutex<Vec<std::thread::ThreadId>>>,
+);
+
+fn fan_out_after_complete(h: &Harness, letters: Option<&Letters>) -> FanOut {
     let ran = Arc::new(Mutex::new(Vec::new()));
     let closer = Arc::new(OnceLock::<Weak<StageGraph<u64>>>::new());
     let close_it = closer.clone();
@@ -221,10 +228,13 @@ fn a_fan_out_after_complete_is_refused_and_dropped_plainly_and_its_stages_never_
             }),
         ],
         h.runtime.clone(),
-        move |quantum, outcome| lock(&log).push((quantum, outcome)),
+        move |_, _| lock(&log).push(std::thread::current().id()),
     )
     .unwrap();
     let _ = closer.set(Arc::downgrade(&graph));
+    if let Some(letters) = letters {
+        assert!(graph.set_dead_letters(letters.handle()).is_ok());
+    }
     let source = graph.source().unwrap();
     let _ = graph.start(4, Vec::new());
     for frame in take_waiting(std::slice::from_ref(&source))
@@ -233,18 +243,38 @@ fn a_fan_out_after_complete_is_refused_and_dropped_plainly_and_its_stages_never_
     {
         run_frame(frame);
     }
+    (graph, source, ran, retired)
+}
+
+#[test]
+fn a_hand_off_after_complete_with_no_dead_letter_handle_is_stranded_and_ends_no_quantum() {
+    let h = Harness::new(1);
+    let (graph, source, ran, retired) = fan_out_after_complete(&h, None);
     assert_eq!(
         *lock(&ran),
         [4],
         "the first stage ran and completed the graph"
     );
     assert!(take_waiting(&[source])[0].is_empty());
-    assert_eq!(
-        graph.live(),
-        0,
-        "every refused frame was dropped and gave its work up"
+    assert_eq!(graph.live(), 1, "the refused frame still holds the quantum");
+    assert!(lock(&retired).is_empty(), "no retire ran on any thread");
+}
+
+#[test]
+fn a_hand_off_after_complete_reaches_the_dead_letter_handler_untouched_on_a_worker() {
+    let h = Harness::new(1);
+    let letters = Letters::new();
+    let (graph, _source, ran, retired) = fan_out_after_complete(&h, Some(&letters));
+    assert_eq!(letters.handled(), 0, "nothing ran on the queuing thread");
+    assert_eq!(graph.live(), 1, "the quantum is held");
+    assert!(
+        lock(&retired).is_empty(),
+        "no retire ran on the queuing thread"
     );
-    assert_eq!(lock(&retired).len(), 1, "the quantum ended once");
+    let worker = letters.work();
+    assert_letter_on_worker(&letters, worker);
+    assert_eq!(*lock(&ran), [4], "the refused stage never ran");
+    assert!(lock(&retired).is_empty(), "the handler holds the frame");
 }
 
 #[test]
