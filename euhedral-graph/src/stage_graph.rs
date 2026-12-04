@@ -1398,13 +1398,14 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
         self.core.pool.complete_gracefully();
     }
 
-    /// Kills the graph's work: every frame of every quantum started, and of any started before this returns, is
-    /// dead, so no stage runs again; each quantum ends [`QuantumOutcome::Killed`] (unless it had failed or finished
-    /// already) and retires once. [`start`](Self::start) returns [`GraphError::Closed`], and the graph completes when
-    /// the last quantum retires, at once if none is live. Works after [`complete_gracefully`](Self::complete_gracefully).
-    /// Idempotent. Thread safe.
+    /// Kills the graph's work: no stage starts after this, every quantum still running ends
+    /// [`QuantumOutcome::Killed`] (one that had failed or finished keeps its outcome) and retires once, with its
+    /// stages' [`Stage::abandoned`] hooks run. [`start`](Self::start) returns [`GraphError::Closed`], and the graph
+    /// completes when the last quantum retires, at once if none is live. Works after
+    /// [`complete_gracefully`](Self::complete_gracefully); after [`complete`](Self::complete) it cannot retire quanta
+    /// already stranded. Idempotent. Thread safe.
     pub fn kill(&self) {
-        self.core.killed.store(true, Ordering::Release);
+        self.core.killed.store(true, Ordering::Relaxed);
         self.core.pool.complete_gracefully();
     }
 }
@@ -2163,7 +2164,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
             self.kill
                 .read(|k| k.as_ref().is_some_and(|k| k.load(Ordering::Acquire)))
         };
-        own || self.core.killed.load(Ordering::Acquire)
+        own || self.core.killed.load(Ordering::Relaxed)
     }
 
     /// Claims the cause if no one did.
@@ -2385,7 +2386,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         held: &AtomicBool,
     ) -> Option<Result<Submitted, StageError>> {
         let _hot = HotScope::enter();
-        if self.stopped.load(Ordering::Acquire) || self.core.killed.load(Ordering::Acquire) {
+        if self.stopped.load(Ordering::Acquire) || self.core.killed.load(Ordering::Relaxed) {
             return None;
         }
         let index = stage.0;
@@ -2484,7 +2485,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
                     self.release_foreign(stage, submitted, next);
                 }
             },
-            Some(Err(StageError::Retry)) if alive => {
+            Some(Err(StageError::Retry)) if alive && !self.kill_set() => {
                 // The live count passes to the retry, which offers the stage again.
                 self.retry(stage, next);
                 return false;
@@ -3307,7 +3308,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
     /// Each stage that ran gets its `retired` hook, in stage order (Java `conclude`): `committed` is true while nothing
     /// failed or stopped the quantum and the stage submitted. A hook that panics fails the quantum and ends the commits.
     fn run_retired(&self, quantum: &Q) {
-        let mut committed = !self.halted() && !self.cause.is_claimed();
+        let mut committed = !self.cause.is_claimed();
         for (index, state) in self.stages.iter().enumerate() {
             // SAFETY: every stage is done, and `attempted` and `submitted` are final.
             let (attempted, submitted) = unsafe { (state.attempted.get(), state.submitted.get()) };
@@ -4835,7 +4836,7 @@ mod tests {
             )
         }
 
-        fn with_backstop(lanes: usize, retry_backstop: Duration) -> Self {
+        pub(super) fn with_backstop(lanes: usize, retry_backstop: Duration) -> Self {
             Self::build_with(lanes, retry_backstop, crate::Placement::Random, false)
         }
 
@@ -5073,7 +5074,7 @@ mod tests {
             })
         }
 
-        fn abandoned(&self, q: u64) -> Vec<usize> {
+        pub(super) fn abandoned(&self, q: u64) -> Vec<usize> {
             self.events()
                 .into_iter()
                 .filter_map(|e| match e {
@@ -6605,7 +6606,7 @@ mod tests {
     }
 
     /// The hooks a quantum ran, as (stage, committed), in order.
-    fn hooks(h: &Harness, q: u64) -> Vec<(usize, bool)> {
+    pub(super) fn hooks(h: &Harness, q: u64) -> Vec<(usize, bool)> {
         h.events()
             .into_iter()
             .filter_map(|e| match e {

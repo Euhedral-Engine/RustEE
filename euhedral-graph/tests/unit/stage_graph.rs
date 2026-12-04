@@ -1,6 +1,6 @@
 //! A graph's frame steps from stage to stage and parks for its waits in place.
 
-use super::tests::{Act, GateAct, Harness, alive, lock, run_frame};
+use super::tests::{Act, GateAct, Harness, alive, hooks, lock, run_frame};
 use super::{
     GraphError, QuantumOutcome, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageId,
     StageSpec, Submitted,
@@ -8,8 +8,9 @@ use super::{
 use euhedral_core::frames::FrameBox;
 use euhedral_core::generics::LatticeSource;
 use std::num::NonZeroUsize;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
 
 use super::EdgeKind::{Completion, Submission};
 
@@ -502,7 +503,6 @@ fn a_kill_of_an_idle_graph_completes_it_at_once() {
 fn a_start_after_kill_hands_the_quantum_back_and_starts_nothing() {
     let h = Harness::new(1);
     let (graph, ran, _) = chain_graph(&h);
-    graph.complete_gracefully();
     graph.kill();
     let refused = graph.start(9, alive(), Vec::new()).unwrap_err();
     assert_eq!((refused.quantum, refused.error), (9, GraphError::Closed));
@@ -570,4 +570,100 @@ fn a_queued_stage_the_kill_stops_ends_its_quantum_killed() {
     h.pump();
     assert_eq!(h.ran(1), [0]);
     assert_eq!(h.retired(1), [QuantumOutcome::Killed]);
+}
+
+/// Every stage submitted and the quantum waits at its boundary when `stop` lands.
+fn finished_quantum_keeps_its_outcome(
+    stop: impl Fn(&StageGraph<u64>, &Arc<std::sync::atomic::AtomicBool>),
+) {
+    let h = Harness::new(1);
+    let graph = h.graph(
+        &[(None, &[0], Act::Submit), (None, &[0], Act::Submit)],
+        &[(0, 1, Submission)],
+    );
+    let kill = alive();
+    let _ = graph.start(1, kill.clone(), Vec::new());
+    h.pump();
+    assert_eq!(h.ran(1), [0, 1]);
+    stop(&graph, &kill);
+    h.finish_lanes();
+    h.pump();
+    assert_eq!(h.retired(1), [QuantumOutcome::Completed]);
+    assert_eq!(
+        hooks(&h, 1),
+        [(0, true), (1, true)],
+        "the work was committed"
+    );
+}
+
+#[test]
+fn a_graph_kill_after_every_stage_submitted_leaves_the_quantum_completed_and_committed() {
+    finished_quantum_keeps_its_outcome(|graph, _| graph.kill());
+}
+
+#[test]
+fn a_quantum_kill_after_every_stage_submitted_leaves_the_quantum_completed_and_committed() {
+    finished_quantum_keeps_its_outcome(|_, kill| kill.store(true, Ordering::Release));
+}
+
+#[test]
+fn a_kill_while_a_retry_waits_retires_killed_and_abandons_the_stopped_stages() {
+    // The backstop is an hour away: only lane progress wakes the retry.
+    let h = Harness::with_backstop(1, Duration::from_secs(3600));
+    let graph = h.graph(
+        &[
+            (None, &[0], Act::Submit),
+            (None, &[0], Act::Retry(Arc::new(AtomicU32::new(5)))),
+            (None, &[0], Act::Submit),
+        ],
+        &[(0, 1, Submission), (1, 2, Submission)],
+    );
+    let _ = graph.start(1, alive(), Vec::new());
+    h.pump();
+    assert_eq!(h.ran(1), [0, 1]);
+    graph.kill();
+    h.finish_lanes();
+    h.pump();
+    assert_eq!(h.ran(1), [0, 1], "the retry does not run again");
+    assert_eq!(h.abandoned(1), [1, 2], "the stages the kill stopped");
+    assert_eq!(h.retired(1), [QuantumOutcome::Killed]);
+    assert_eq!(graph.live(), 0);
+}
+
+/// Kills the graph, then answers `Retry`.
+struct KillThenRetry(Arc<OnceLock<Weak<StageGraph<u64>>>>);
+
+impl Stage<u64> for KillThenRetry {
+    fn run(&self, _: &u64, _: &StageCx<'_>) -> Result<Submitted, StageError> {
+        if let Some(graph) = self.0.get().and_then(Weak::upgrade) {
+            graph.kill();
+        }
+        Err(StageError::Retry)
+    }
+}
+
+#[test]
+fn a_retry_answered_after_the_kill_is_not_queued_again() {
+    let h = Harness::new(1);
+    let killer = Arc::new(OnceLock::new());
+    let retired = Arc::new(Mutex::new(Vec::new()));
+    let log = retired.clone();
+    let graph = StageGraph::new_unattached(
+        stage_specs(1, None),
+        vec![Arc::new(KillThenRetry(killer.clone())) as Arc<dyn Stage<u64>>],
+        h.runtime.clone(),
+        move |quantum, outcome| lock(&log).push((quantum, outcome)),
+    )
+    .unwrap();
+    let _ = killer.set(Arc::downgrade(&graph));
+    let source = graph.source().unwrap();
+    let _ = graph.start(1, alive(), Vec::new());
+    for frame in take_waiting(std::slice::from_ref(&source))
+        .into_iter()
+        .flatten()
+    {
+        run_frame(frame);
+    }
+    assert_eq!(*lock(&retired), [(1, QuantumOutcome::Killed)]);
+    assert_eq!(h.runtime.retries.retries(), 0);
 }
