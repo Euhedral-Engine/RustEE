@@ -4039,6 +4039,7 @@ mod loom_tests {
 /// the graph's source.
 #[cfg(all(test, not(loom)))]
 mod tests {
+    use euhedral_core::frames::FrameBox;
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64};
     use std::sync::{Barrier, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
