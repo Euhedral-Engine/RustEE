@@ -105,6 +105,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2026-12-04 | graph | `fix` | Behavior | A frame a completed stage graph queues itself goes to the dead-letter handle or is stranded, and no longer fails its quantum on the queuing thread | Nothing to change -- [Details](docs/changelog/2026-12.md#a-frame-a-completed-stage-graph-queues-itself-is-stranded-not-dropped-euhedral-graph-2026-12-04) |
 | 2026-12-04 | graph | `breaking` | Breaking | `Completions`, `Ready`, `Pending`, `TimerHandle`, `CompletionRefused`, `StageSpec::ordered`, `GraphError::OrderedRoutingPolicy` and `GraphRuntime::completions` are removed; quanta are not ordered against each other | [Details](docs/changelog/2026-12.md#the-completion-poller-is-removed-and-a-quantums-order-across-quanta-is-no-longer-promised-euhedral-graph-2026-12-04) |
 | 2026-12-04 | gpu | `breaking` | Breaking | `retire_into` offers its continuation to the caller's sink | [Details](docs/changelog/2026-12.md#retire_into-offers-its-continuation-to-the-callers-sink-euhedral-gpu-2026-12-04) |
 | 2026-12-04 | graph, gpu | `breaking` | Breaking | A retired quantum is handed back by the device's callback; `RetireCell` becomes `RetireSlot`; `StageGraph::set_dead_letters` is added | [Details](docs/changelog/2026-12.md#a-retired-stage-is-handed-back-by-the-devices-callback-and-retirecell-is-replaced-by-retireslot-euhedral-graph-euhedral-gpu-2026-12-04) |
