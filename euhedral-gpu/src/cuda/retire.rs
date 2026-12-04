@@ -26,19 +26,23 @@
 //! [`RetireSlot`], which hands the frame parked there back to its graph's pool: one push onto a queue. It makes no
 //! driver call, takes no lock, runs and drops no frame, frees nothing (other than dropping its `Arc<RetireSlot>`
 //! reference when no caller still holds it), and touches no listener: the stream's owner drains the queue
-//! (`Stream::poll_retired`) and dispatches.
+//! (`Stream::poll_retired`) and dispatches. For `retire_into` the user data is the continuation's carrier frame: the
+//! callback stores the status and offers the frame to the caller's sink, one push; a refused frame goes to the
+//! dead-letter handle, which only queues it for a worker, or is leaked.
 
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use std::sync::Arc;
 
+use euhedral_core::frames::FrameBox;
+use euhedral_data_structures::queues::CompactPointer;
 use euhedral_data_structures::sync::HotScope;
 use euhedral_graph::RetireSlot;
 use euhedral_memory::cuda::{CuResult, CuStream};
 
 use crate::GpuError;
-use crate::retire::RetireSink;
+use crate::retire::{RetireSink, arrive};
 
 use super::stream::{CudaQueue, CudaStream};
 
@@ -62,6 +66,24 @@ fn tell_slot(user: *mut c_void, status: CuResult) {
     // The lane that armed the retirement keeps its own reference for as long as it uses the slot; the last drop of a
     // slot nobody holds any more is the only free this callback can make.
     drop(slot);
+}
+
+/// The callback of a retirement that names its carrier: it stores the status there and offers it to the caller's sink.
+fn tell_handoff(user: *mut c_void, status: CuResult) {
+    let _hot = HotScope::enter();
+    // SAFETY: `user` is the pointer `arm_carrier` made with `FrameBox::into_raw`, which this callback takes back.
+    let carrier = unsafe { FrameBox::from_raw(user.cast::<u8>()) };
+    // A panic must not cross into the driver; the carrier is leaked rather than dropped here.
+    let _ = catch_unwind(AssertUnwindSafe(|| arrive(carrier, status)));
+}
+
+/// `CUstreamCallback` of [`CudaQueue::arm_carrier`].
+unsafe extern "system" fn trampoline_handoff(
+    _stream: CuStream,
+    status: CuResult,
+    user: *mut c_void,
+) {
+    tell_handoff(user, status);
 }
 
 /// `CUstreamCallback` of [`CudaQueue::arm_slot`].
@@ -91,6 +113,22 @@ impl CudaStream {
 }
 
 impl CudaQueue {
+    /// Enqueues a `cuStreamAddCallback` after the work enqueued so far that stores the work's status in `carrier` and
+    /// offers it. The context is current. Nothing is allocated: the user data is the carrier's own pointer. If the
+    /// driver refuses the callback the carrier comes back.
+    pub(crate) fn arm_carrier(&self, carrier: FrameBox) -> Result<(), (FrameBox, GpuError)> {
+        let user = carrier.into_raw().cast::<c_void>();
+        let fns = &self.gpu.fns;
+        // SAFETY: a stream of this device; the user data is the carrier the callback takes back; the context is current.
+        let armed = self.gpu.check("cuStreamAddCallback", unsafe {
+            (fns.stream_add_callback)(self.raw, trampoline_handoff, user, 0)
+        });
+        armed.map_err(|error| {
+            // SAFETY: the driver refused the callback, so nothing else holds the carrier made above.
+            (unsafe { FrameBox::from_raw(user.cast::<u8>()) }, error)
+        })
+    }
+
     /// Enqueues a `cuStreamAddCallback` after the work enqueued so far that stores the work's status in `slot`. The
     /// context is current. Nothing is allocated: the user data is a clone of the `Arc`. The callback runs exactly once
     /// and delivers the driver's non-zero `CUresult` status on a stream or context fault (see the module-level

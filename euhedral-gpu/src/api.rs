@@ -38,6 +38,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use euhedral_core::frames::FrameBox;
 use euhedral_graph::{DeviceQueue, LaneControl, LaneId, LanePool, Marker, QueueId};
 
 use crate::{Args, Fingerprint, GpuError, GraphHold, Launch, Span};
@@ -234,8 +235,14 @@ pub trait Stream: Send + Sized + 'static {
     /// Arms a retirement after the work submitted so far, without a listener: its ticket comes back **exactly once**
     /// from [`poll_retired`](Self::poll_retired), carrying `0` on success, the non-zero device error status on a
     /// stream or context fault, or [`POISONED_STATUS`] once the device is observed poisoned, rather than hanging
-    /// unanswered. This is what [`retire_into`](crate::retire_into) uses.
+    /// unanswered.
     fn arm_retirement(&mut self) -> Result<(), GpuError>;
+
+    /// Numbers the retirement [`retire_into`](crate::retire_into) arms next, whose callback hands its status to the
+    /// caller's sink instead of this stream's retirement queue. Arming follows through
+    /// [`Lane::arm_handoff`] on [`shared`](Self::shared).
+    #[doc(hidden)]
+    fn claim_retirement(&mut self) -> u64;
 
     /// Drains the stream's retirement queue, which the backend's callbacks fill. Each listener of an arrived
     /// retirement is told here, once, in order; the first retirement armed with [`arm_retirement`](Self::arm_retirement)
@@ -247,7 +254,7 @@ pub trait Stream: Send + Sized + 'static {
 
     /// How many retirements armed with [`arm_retirement`](Self::arm_retirement) have not returned their ticket from
     /// [`poll_retired`](Self::poll_retired) yet. [`retire_into`](crate::retire_into) refuses a stream with any
-    /// outstanding: their tickets would reach its continuation in place of its own.
+    /// outstanding.
     fn outstanding_tickets(&self) -> usize;
 
     /// Opens a timed span: the device time of the work submitted from here to the matching [`span_end`](Self::span_end).
@@ -330,6 +337,13 @@ pub trait Lane: DeviceQueue + LaneControl + Sized + 'static {
 
     /// This lane's id in its pool.
     fn lane(&self) -> LaneId;
+
+    /// Arms a retirement after the work submitted so far whose callback stores its status in `carrier` and offers it
+    /// to the sink the carrier names ([`retire_into`](crate::retire_into) makes it). On a device already observed
+    /// poisoned the carrier is offered at once with [`POISONED_STATUS`]. If arming fails the carrier comes back
+    /// with the error and nothing is armed.
+    #[doc(hidden)]
+    fn arm_handoff(&self, carrier: FrameBox) -> Result<(), (FrameBox, GpuError)>;
 
     /// Runs `f` with the lane selected for every operation, on the calling thread: the operations are contiguous in this
     /// call's submissions to the driver, though another thread's may interleave between two calls.

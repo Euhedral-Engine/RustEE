@@ -6,9 +6,11 @@
 use std::ffi::c_void;
 use std::sync::Arc;
 
+use euhedral_core::frames::FrameBox;
 use euhedral_graph::{ControlError, LaneControl, LaneId, Marker, RetireSlot};
 
 use crate::api::check_pitched;
+use crate::retire::arrive;
 use crate::{
     Args, GpuError, GraphHold, Kernel, Lane, LaneEnqueue, LaneStream, Launch, MAX_ARGS,
     POISONED_STATUS, RawStream,
@@ -182,6 +184,18 @@ impl Lane for CudaQueue {
 
     fn lane(&self) -> LaneId {
         self.lane
+    }
+
+    fn arm_handoff(&self, carrier: FrameBox) -> Result<(), (FrameBox, GpuError)> {
+        if self.gpu.poison.get().is_some() {
+            arrive(carrier, POISONED_STATUS);
+            return Ok(());
+        }
+        let _c = match self.gpu.device().enter() {
+            Ok(current) => current,
+            Err(error) => return Err((carrier, from_cuda(error))),
+        };
+        self.arm_carrier(carrier)
     }
 
     fn submit<R>(

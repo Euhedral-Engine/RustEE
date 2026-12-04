@@ -975,6 +975,10 @@ impl Stream for CudaStream {
         self.arm(None)
     }
 
+    fn claim_retirement(&mut self) -> u64 {
+        self.retire.handoff()
+    }
+
     fn poll_retired(&mut self) -> Option<RetireTicket> {
         let poisoned = self.gpu.poison.get().is_some();
         let ticket = self.retire.poll(poisoned);

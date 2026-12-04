@@ -342,6 +342,7 @@
   "seeds": 1,
   "commands": [
    "cargo miri test -p euhedral-gpu --test fake_streams -- --skip submitters_move_to_their_own_threads_and_stay_contiguous",
+   "cargo miri test -p euhedral-gpu --test fake_retire_into -- --skip stranded",
    "cargo miri test -p euhedral-gpu --test fake_graph --",
    "cargo miri test -p euhedral-gpu --test fake_lanes --",
    "cargo miri test -p euhedral-gpu --test fake_tensor_map --",
