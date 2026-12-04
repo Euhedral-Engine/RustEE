@@ -28,7 +28,7 @@ use euhedral_gpu::{
 };
 use euhedral_graph::{
     Clock, Completions, DEFAULT_RETRY_BACKSTOP, EdgeKind, GraphRuntime, LaneControl, LaneId,
-    QuantumOutcome, RetireCell, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageSpec,
+    QuantumOutcome, RetireSlot, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageSpec,
     Submitted,
 };
 
@@ -362,7 +362,7 @@ fn stages_submit_on_their_lanes_and_the_boundary_covers_both() {
 }
 
 /// Sixteen threads arm a retirement each on one lane while others keep submitting: every party reads the status of its
-/// own retirement (a cell it named), none waits for another's, and all arrive.
+/// own retirement (a slot it named), none waits for another's, and all arrive.
 #[test]
 fn parties_arming_retirements_on_one_lane_each_get_their_own() {
     let Some(gpu) = gpu() else { return };
@@ -372,12 +372,12 @@ fn parties_arming_retirements_on_one_lane_each_get_their_own() {
     let lane = lanes.pool.lane(LaneId(0)).clone();
     const PARTIES: usize = 16;
     const EACH: usize = 50;
-    let cells: Vec<Arc<RetireCell>> = (0..PARTIES * EACH)
-        .map(|_| Arc::new(RetireCell::new()))
+    let slots: Vec<Arc<RetireSlot>> = (0..PARTIES * EACH)
+        .map(|_| Arc::new(RetireSlot::new()))
         .collect();
     std::thread::scope(|scope| {
         for party in 0..PARTIES {
-            let (lane, cells, spin) = (&lane, &cells, &spin);
+            let (lane, slots, spin) = (&lane, &slots, &spin);
             scope.spawn(move || {
                 for round in 0..EACH {
                     lane.submit(|q| {
@@ -385,18 +385,18 @@ fn parties_arming_retirements_on_one_lane_each_get_their_own() {
                         unsafe { q.launch(spin, Launch::linear(1, 1), &Args::new().arg(1_000u64)) }
                     })
                     .unwrap();
-                    lane.notify_retired(&cells[party * EACH + round]).unwrap();
+                    lane.notify_retired(&slots[party * EACH + round]).unwrap();
                 }
             });
         }
     });
     assert!(
-        wait_until(Duration::from_secs(30), || cells
+        wait_until(Duration::from_secs(30), || slots
             .iter()
             .all(|c| c.status().is_some())),
         "every retirement arrived"
     );
-    assert!(cells.iter().all(|c| c.status() == Some(0)));
+    assert!(slots.iter().all(|c| c.status() == Some(0)));
     assert_eq!(lane.confirm_retired(0).map(|e| e.to_string()), None);
 }
 
@@ -408,9 +408,9 @@ impl Drop for Counted {
     }
 }
 
-/// A frame settles a retirement: the continuation of a cell is a frame, emitted when the driver's callback filled it.
+/// A frame settles a retirement: the continuation of a slot is a frame, emitted when the driver's callback filled it.
 #[test]
-fn a_retirement_cell_is_settled_in_a_frame_after_the_work_before_it() {
+fn a_retirement_slot_is_settled_in_a_frame_after_the_work_before_it() {
     let Some(gpu) = gpu() else { return };
     let Some(module) = module(&gpu) else { return };
     let spin = module.kernel("spin").unwrap();
@@ -421,11 +421,11 @@ fn a_retirement_cell_is_settled_in_a_frame_after_the_work_before_it() {
         unsafe { q.launch(&spin, Launch::linear(1, 1), &Args::new().arg(1_000_000u64)) }
     })
     .unwrap();
-    let cell = Arc::new(RetireCell::new());
-    lane.notify_retired(&cell).unwrap();
+    let slot = Arc::new(RetireSlot::new());
+    lane.notify_retired(&slot).unwrap();
     let completions = Completions::new(&lanes.queues);
     completions
-        .after_retired(cell.clone(), DummyFrame::boxed())
+        .after_retired(slot.clone(), DummyFrame::boxed())
         .unwrap();
     let mut frames = Vec::new();
     assert!(wait_until(Duration::from_secs(20), || {
@@ -434,7 +434,7 @@ fn a_retirement_cell_is_settled_in_a_frame_after_the_work_before_it() {
         !frames.is_empty()
     }));
     assert_eq!(frames.len(), 1, "the continuation is a frame");
-    assert_eq!(cell.status(), Some(0));
+    assert_eq!(slot.status(), Some(0));
     assert_eq!(lane.confirm_retired(0).map(|e| e.to_string()), None);
     completions.reap();
     completions.pull(&mut |f| frames.push(f), &mut |_| false, 8);

@@ -51,6 +51,7 @@ pub(crate) mod host_completion;
 pub mod lake;
 pub mod lane_source;
 pub mod lanes;
+pub mod retire_slot;
 pub mod sequencer;
 pub mod stage_graph;
 pub(crate) mod sync;
@@ -61,6 +62,7 @@ pub mod work_pool;
 
 pub use clock::Clock;
 pub use completions::{CompletionRefused, Completions, Pending, Ready, TimerHandle};
+pub use graph_work_pool::{Stranded, StrandedHandler};
 pub use lake::{FrameLake, Lake, LakeClosed, LakeShard, UnitGuard, WorkLake, WorkShard};
 pub use lane_source::{
     Deliver, DeliveryRefused, GroupId, LaneCx, LaneGroupsError, LaneInputs, LaneIntakes,
@@ -68,8 +70,9 @@ pub use lane_source::{
 };
 pub use lanes::{
     ControlError, DeviceQueue, LaneControl, LaneId, LanePool, LanePoolBuilder, Marker, Placement,
-    QueueId, RetireCell,
+    QueueId,
 };
+pub use retire_slot::{RetireSlot, RetireTarget};
 pub use sequencer::{DEFAULT_TICKETS, Entry, Progress, Sequencer, Slot, Ticket, TicketsRefused};
 pub use stage_graph::{
     DEFAULT_RETRY_BACKSTOP, EdgeKind, ExternalEdge, Gate, GateRef, GraphError, GraphRuntime,

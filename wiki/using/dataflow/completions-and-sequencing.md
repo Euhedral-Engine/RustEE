@@ -12,7 +12,7 @@ Attach `Arc<Completions>` to a lattice via `ControlPlaneLattice::add_upstream(co
 | `at(deadline, frame) -> TimerHandle` | `Completions::now() >= deadline` | Emits `frame` at or after `deadline`. `TimerHandle::cancel()` removes the timer; dropping `TimerHandle` without `cancel()` leaves the timer armed. |
 | `after(ready, frame)` | `Ready::is_ready()` | Waits for a non-blocking [`Ready`](../../../euhedral-graph/src/completions.rs) token. |
 | `register(pending)` | `Pending::poll() -> Option<FrameBox>` | Waits for a [`Pending`](../../../euhedral-graph/src/completions.rs) operation to yield its continuation frame. |
-| `after_retired(cell, frame)` | `RetireCell` populated | Emits `frame` once a shared device lane stores its completion status in the [`RetireCell`](../../../euhedral-graph/src/lanes.rs). |
+| `after_retired(slot, frame)` | `RetireSlot` filled | Emits `frame` once a shared device lane stores its completion status in the [`RetireSlot`](../../../euhedral-graph/src/retire_slot.rs). Used by ordered stages; unordered stages are handed back by the device itself. |
 
 Outside a lattice (for example in unit tests), call `completions.reap()` then `completions.pull(...)`.
 

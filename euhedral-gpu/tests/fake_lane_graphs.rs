@@ -407,7 +407,7 @@ fn what_a_run_reads_is_released_by_the_hook_after_the_work_and_by_nothing_before
     let f = fixture();
     f.cache.set_enabled(false);
     // Another party arms a retirement on lane 0 ahead of the quantum's work: it fires while that work is queued.
-    let other = Arc::new(euhedral_graph::RetireCell::new());
+    let other = Arc::new(euhedral_graph::RetireSlot::new());
     f.lanes.pool.lane(LaneId(0)).notify_retired(&other).unwrap();
     f.start(1);
     f.pump();

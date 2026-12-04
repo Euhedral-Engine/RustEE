@@ -12,9 +12,9 @@
   - `LanePool::with_reserved_lanes` sets aside dedicated lanes excluded from default compute rotation.
   - `next_home()` rotates round-robin over non-reserved compute lanes to assign each `StageGraph` quantum's root/home lane, keeping a quantum's critical path on a single stream without cross-stream synchronization.
   - Stages that do not continue a predecessor's lane select an allowed lane via `Placement::Random` (thread-local PRNG, zero shared atomic contention) or `Placement::Fixed(fn)` (deterministic mapping that also overrides predecessor lane continuation).
-- **`LaneControl` & `RetireCell`:** Shared lanes used by `StageGraph` implement `LaneControl`:
+- **`LaneControl` & `RetireSlot`:** Shared lanes used by `StageGraph` implement `LaneControl`:
   - `await_marker(marker)`: enqueues a device-side wait behind `marker` without blocking the host.
-  - `notify_retired(&Arc<RetireCell>)`: registers a host callback storing the backend's completion status (`0` on success, non-zero error code on fault) into `RetireCell`'s single atomic word, polled by `Completions::after_retired` and settled via `confirm_retired(status)`. Because each caller supplies its own `Arc<RetireCell>`, independent quanta sharing one lane never contend or mix retirement statuses.
+  - `notify_retired(&Arc<RetireSlot>)`: registers a host callback storing the backend's completion status (`0` on success, non-zero error code on fault) in the `RetireSlot`, settled via `confirm_retired(status)`. A frame parked in the slot is handed back through the graph's work pool when the callback fires; a stage graph's user may register `StageGraph::on_stranded` for a frame a closed pool refuses. Because each caller supplies its own `Arc<RetireSlot>`, independent quanta sharing one lane never mix retirement statuses. `RetireSlot` is thread safe.
 
 ---
 

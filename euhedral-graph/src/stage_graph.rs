@@ -24,14 +24,14 @@
 //!   it is Java's `quiesce`: the other lanes join the retire lane on the device and one retirement armed there ends the
 //!   quantum (the retire lane is a lane the quantum used: its home lane when it used that, else the lowest it used with
 //!   control, and always the home lane when an `abandoned` hook of a stage that names a lane and returns `true` from
-//!   [`Stage::abandoned_may_enqueue`] runs, since the hook may enqueue there) (`RetireCell`,
-//!   `Completions::after_retired`); over a query-only lane it is one completion per lane. A
+//!   [`Stage::abandoned_may_enqueue`] runs, since the hook may enqueue there) (a [`RetireSlot`]: the device's
+//!   retire callback hands the quantum's frame back to the graph's pool); over a query-only lane it is one completion per lane. A
 //!   host completion that no edge consumes holds a live count until it is done (Java `deferral`). A host completion is
 //!   made with [`HostCompletion::new`]: the stage gives the paired [`HostFire`] to its host work, which fires it when
 //!   done. A killed quantum
 //!   holds for everything it started, so that no `abandoned` hook runs, and nothing it holds is let go, under work that
-//!   may still use it: a completion's entry in `Completions` ends at the next visit after a kill, and the graph
-//!   then waits for the host completion to fire; when the
+//!   may still use it: a completion waiting for its retirement is handed back when the device has retired it, and the
+//!   graph then waits for the host completion to fire; when the
 //!   last frame of a killed quantum ends, the quantum waits for the latest marker of each lane it used, whichever
 //!   stage submitted it and whether or not the stage had a completion, before it quiesces (`hold_killed_work`).
 //! - **The conclude rule.** A quantum *touches a lane* when one of its stages submitted a marker, a marker was recorded
@@ -86,10 +86,11 @@ use euhedral_hardware_utils::affinity;
 
 use crate::clock::Clock;
 use crate::completions::{CompletionRefused, Completions, Ready};
-use crate::graph_work_pool::GraphWorkPool;
+use crate::graph_work_pool::{GraphWorkPool, StrandedHandler};
 use crate::host_completion::HostCell;
 pub use crate::host_completion::{HostCompletion, HostFire};
-use crate::lanes::{DeviceQueue, LaneId, LanePool, Marker, RetireCell};
+use crate::lanes::{DeviceQueue, LaneId, LanePool, Marker};
+use crate::retire_slot::RetireSlot;
 use crate::sync::{AtomicU64, AtomicUsize, Ordering, Owned};
 use crate::take_all::{Link, Linked, Sealed, TakeAllStack};
 use crate::work_pool::{Deferrable, Wait as PoolWait, WorkPool, WorkPoolSpec};
@@ -1408,6 +1409,19 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
         self.core.pool.complete_gracefully();
     }
 
+    /// Registers what gets a frame the graph refuses when a device's retirement hands it back, which happens after a
+    /// forced [`complete`](Self::complete). The handler runs on the thread the device's callback runs on (the driver's
+    /// for a CUDA lane): it must make no driver call and take no lock, only keep the [`Stranded`] value and drop it
+    /// later, on a thread that may. With no handler the frame is leaked and its quantum never retires. Once; hands the
+    /// handler back if one is registered. Thread safe.
+    ///
+    /// # Errors
+    ///
+    /// The handler comes back when one was registered already.
+    pub fn on_stranded(&self, handler: StrandedHandler) -> Result<(), StrandedHandler> {
+        self.core.pool.on_stranded(handler)
+    }
+
     /// Kills the graph's work: no stage starts after this, every quantum still running ends
     /// [`QuantumOutcome::Killed`] (one that had failed or finished keeps its outcome) and retires once, with its
     /// stages' [`Stage::abandoned`] hooks run. [`start`](Self::start) returns [`GraphError::Closed`], and the graph
@@ -1534,7 +1548,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         let completions = &self.core.runtime.completions;
         match wait {
             Wait::Marker(marker) => frame_back(completions.after_marker(*marker, frame)),
-            Wait::Retired(cell) => frame_back(completions.after_retired(cell.clone(), frame)),
+            Wait::Retired(slot) => frame_back(completions.after_retired(slot.clone(), frame)),
             Wait::Host(host) => frame_back(completions.after_wake(host.clone(), frame)),
             Wait::MarkerHost(marker, host) => frame_back(completions.after(
                 Box::new(MarkerAndHost {
@@ -1545,9 +1559,9 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
                 }),
                 frame,
             )),
-            Wait::RetiredHost(cell, host) => frame_back(completions.after(
+            Wait::RetiredHost(slot, host) => frame_back(completions.after(
                 Box::new(RetiredAndHost {
-                    cell: cell.clone(),
+                    slot: slot.clone(),
                     host: host.clone(),
                 }),
                 frame,
@@ -1560,10 +1574,10 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         let completions = &self.core.runtime.completions;
         match wait {
             Wait::Marker(marker) => !completions.reached(*marker),
-            Wait::Retired(cell) => !cell.arrived(),
+            Wait::Retired(slot) => !slot.arrived(),
             Wait::Host(host) => !host.done(),
             Wait::MarkerHost(marker, host) => !completions.reached(*marker) || !host.done(),
-            Wait::RetiredHost(cell, host) => !cell.arrived() || !host.done(),
+            Wait::RetiredHost(slot, host) => !slot.arrived() || !host.done(),
         }
     }
 
@@ -1710,9 +1724,9 @@ struct StageRun {
     out: Owned<Vec<Marker>>,
     /// The external edges waiting for `out`.
     waiters: TakeAllStack<ExtSlot>,
-    /// Where the retirement armed on its lane for its completion edges leaves its status (Java `RetiredEdge`), and
+    /// Where the retirement armed on its lane for its completion edges leaves its status and parks its frame (Java `RetiredEdge`), and
     /// whether one is armed this quantum.
-    edge_cell: Arc<RetireCell>,
+    edge_slot: Arc<RetireSlot>,
     edge_armed: Owned<bool>,
     /// The stage's gate (`GATE_*`): set when a gate is taken, and moved on by whoever spends it (release, fail or drop)
     /// and, for a gate taken in `run`, by the end of that run. Really shared: the thread that gates or runs the stage and
@@ -1765,7 +1779,7 @@ impl StageRun {
             attempted: Owned::new(false),
             out: Owned::new(Vec::new()),
             waiters: TakeAllStack::new(),
-            edge_cell: Arc::new(RetireCell::new()),
+            edge_slot: Arc::new(RetireSlot::new()),
             edge_armed: Owned::new(false),
             gate: crate::sync::AtomicU8::new(GATE_IDLE),
         }
@@ -1950,8 +1964,8 @@ struct Run<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
     lanes: LaneTable,
     /// Boundary completions still to come, and one for the arming.
     boundary_left: AtomicUsize,
-    /// Where the retirement armed on the retire lane for the boundary leaves its status.
-    retire_cell: Arc<RetireCell>,
+    /// Where the retirement armed on the retire lane for the boundary leaves its status and parks its frame.
+    retire_slot: Arc<RetireSlot>,
     /// Whether the `abandoned` hook of a stage that may enqueue on `home` ran this quantum (written by `quiesce`, read by
     /// the boundary).
     abandoned_on_lanes: Owned<bool>,
@@ -1984,7 +1998,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
             stages,
             lanes,
             boundary_left: AtomicUsize::new(0),
-            retire_cell: Arc::new(RetireCell::new()),
+            retire_slot: Arc::new(RetireSlot::new()),
             abandoned_on_lanes: Owned::new(false),
             retire_lane: Owned::new(None),
             joined_values: Owned::new(Vec::new()),
@@ -2764,11 +2778,12 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         // Java `RetiredEdge`: the retirement is armed on the producer's lane, and its status settled when it arrives.
         match (marker, host) {
             (Some(marker), _) if self.arm_edge(stage, marker) => {
-                let cell = self.stages[stage.0].edge_cell.clone();
-                Some(Waiting::Poller(match host {
-                    Some(host) => Wait::RetiredHost(cell, host.clone()),
-                    None => Wait::Retired(cell),
-                }))
+                let slot = self.stages[stage.0].edge_slot.clone();
+                Some(match (host, ordered) {
+                    (Some(host), _) => Waiting::Poller(Wait::RetiredHost(slot, host.clone())),
+                    (None, true) => Waiting::Poller(Wait::Retired(slot)),
+                    (None, false) => Waiting::Retired(slot),
+                })
             }
             (Some(marker), None) if ordered => Some(Waiting::Poller(Wait::Marker(marker))),
             (Some(marker), None) => Some(Waiting::Marker(marker)),
@@ -2811,8 +2826,8 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         let Some(control) = lanes.lane(marker.lane).control() else {
             return false;
         };
-        state.edge_cell.rearm();
-        if control.notify_retired(&state.edge_cell).is_err() {
+        state.edge_slot.rearm();
+        if control.notify_retired(&state.edge_slot).is_err() {
             return false;
         }
         // SAFETY: this thread owns the stage's frame until its arrival is registered.
@@ -2845,7 +2860,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         // (or by the thread that owns the stage's frame, before any registration).
         let armed = unsafe { state.edge_armed.get() };
         let reached = if armed {
-            state.edge_cell.arrived()
+            state.edge_slot.arrived()
         } else {
             self.core.runtime.lanes.reached(marker)
         };
@@ -2856,7 +2871,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
             self.live.fetch_add(1, Ordering::AcqRel);
         }
         let wait = if armed {
-            Waiting::Poller(Wait::Retired(state.edge_cell.clone()))
+            Waiting::Retired(state.edge_slot.clone())
         } else {
             Waiting::Marker(marker)
         };
@@ -2918,7 +2933,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         if !armed || lane == NO_LANE {
             return false;
         }
-        let Some(status) = state.edge_cell.status() else {
+        let Some(status) = state.edge_slot.status() else {
             return false;
         };
         let Some(control) = self.core.runtime.lanes.lane(LaneId(lane as u16)).control() else {
@@ -3226,14 +3241,14 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         let Some(retire) = lanes.lane(self.retire_lane()).control() else {
             return false;
         };
-        self.retire_cell.rearm();
-        if retire.notify_retired(&self.retire_cell).is_err() {
+        self.retire_slot.rearm();
+        if retire.notify_retired(&self.retire_slot).is_err() {
             return false;
         }
         self.send(
             Kind::Retired,
             self.header(None, false),
-            Some(Waiting::Poller(Wait::Retired(self.retire_cell.clone()))),
+            Some(Waiting::Retired(self.retire_slot.clone())),
             None,
             None,
             next,
@@ -3278,7 +3293,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
     /// The retire lane's retirement arrived: settles its status. A failure of the device work fails the quantum.
     fn settle_boundary(&self) {
         let lanes = &self.core.runtime.lanes;
-        let Some(status) = self.retire_cell.status() else {
+        let Some(status) = self.retire_slot.status() else {
             return;
         };
         if let Some(control) = lanes.lane(self.retire_lane()).control()
@@ -3530,13 +3545,13 @@ impl<L: DeviceQueue + ?Sized + 'static> Ready for MarkerAndHost<L> {
 
 /// An ordered stage's completion that waits for a lane's retirement and its host work.
 struct RetiredAndHost {
-    cell: Arc<RetireCell>,
+    slot: Arc<RetireSlot>,
     host: Arc<HostCell>,
 }
 
 impl Ready for RetiredAndHost {
     fn is_ready(&mut self) -> bool {
-        self.host.done() && self.cell.arrived()
+        self.host.done() && self.slot.arrived()
     }
 }
 
@@ -3584,13 +3599,13 @@ enum Wait {
     /// A marker is reached: an ordered stage's completion, which the poll releases in registration order.
     Marker(Marker),
     /// A lane's retirement arrived.
-    Retired(Arc<RetireCell>),
+    Retired(Arc<RetireSlot>),
     /// An ordered stage's host work has fired.
     Host(Arc<HostCell>),
     /// A marker is reached and an ordered stage's host work has fired.
     MarkerHost(Marker, Arc<HostCell>),
     /// A lane's retirement arrived and an ordered stage's host work has fired.
-    RetiredHost(Arc<RetireCell>, Arc<HostCell>),
+    RetiredHost(Arc<RetireSlot>, Arc<HostCell>),
 }
 
 /// What a frame made from queued work waits for before its work: in the work pool's heaps, or in the completions.
@@ -3602,6 +3617,8 @@ enum Waiting {
     Retry,
     /// What the completions poll.
     Poller(Wait),
+    /// A lane's retirement arrived: the frame parks in the slot and the device's callback hands it back.
+    Retired(Arc<RetireSlot>),
 }
 
 /// What a graph's frame is made of: its header, its run, what it does and what it waits for.
@@ -3662,6 +3679,8 @@ struct GraphStep<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
     kind: Kind,
     /// What the completions poll before the frame's work.
     wait: Option<Wait>,
+    /// The retirement slot the frame parks in before its work.
+    slot: Option<Arc<RetireSlot>>,
     /// A marker the frame waits for in its lane's stream heap.
     marker: Option<Marker>,
     /// The time before which the frame does not run (the deadline heap); a retried stage's backstop.
@@ -3710,6 +3729,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GraphStep<Q, L
             run: None,
             kind: Kind::Idle,
             wait: None,
+            slot: None,
             marker: None,
             not_before: None,
             seen: Vec::new(),
@@ -3727,11 +3747,13 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GraphStep<Q, L
     fn fill(&mut self, work: Work<Q, L>) -> FrameHeader {
         self.kind = work.kind;
         self.wait = None;
+        self.slot = None;
         self.marker = None;
         self.not_before = None;
         self.retried = false;
         match work.wait {
             Some(Waiting::Poller(wait)) => self.wait = Some(wait),
+            Some(Waiting::Retired(slot)) => self.slot = Some(slot),
             Some(Waiting::Marker(marker)) => self.marker = Some(marker),
             Some(Waiting::Retry) => self.retry(&work.run),
             None => {}
@@ -3752,6 +3774,10 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GraphStep<Q, L
         let Some(run) = step.run.clone() else {
             return;
         };
+        if let Some(slot) = step.slot.take() {
+            slot.park(frame.into_box(), run.core.pool.clone());
+            return;
+        }
         let Some(wait) = step.wait.take() else {
             // A pool that was forced complete takes no more frames: a refused frame is leaked while its marker may
             // still be in use, else dropped.
@@ -3845,6 +3871,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Stepper for Gr
     /// for its wait, or advances in place when the header keeps its id and kill switch.
     fn next_step(&mut self, header: &FrameHeader) -> NextStep<Self> {
         let parks = self.wait.is_some()
+            || self.slot.is_some()
             || self
                 .run
                 .as_ref()
@@ -3944,6 +3971,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Stepper for Gr
         self.run = None;
         self.kind = Kind::Idle;
         self.wait = None;
+        self.slot = None;
         self.marker = None;
         self.not_before = None;
         self.retried = false;
@@ -4277,7 +4305,7 @@ mod tests {
         /// The markers other lanes awaited on this one, in order.
         awaits: Mutex<Vec<Marker>>,
         /// The retirements armed and not yet arrived.
-        cells: Mutex<Vec<Arc<RetireCell>>>,
+        slots: Mutex<Vec<Arc<RetireSlot>>>,
         armed: AtomicU32,
         /// The status the next arrivals carry.
         status: AtomicI32,
@@ -4477,29 +4505,54 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_retirement_frame_is_leaked_only_while_its_cell_has_not_arrived() {
-        for arrived in [false, true] {
-            // A lane that takes retirements: the boundary waits for the retirement.
-            let h = Harness::controlled(1, |_| 0);
-            let leaks = h.runtime.completions.leaked_unreached();
-            let graph = h.graph(&[(None, &[0], Act::Submit)], &[]);
-            // The stage's frame arms the retirement and parks for it at once: the completions refuse it.
-            h.runtime.completions.complete();
-            h.hands[0].retire_at_once.store(arrived, Ordering::Release);
-            let _ = graph.start(1, alive(), Vec::new());
-            h.pump();
-            assert_eq!(h.hands[0].armed(), 1, "the retirement was armed");
-            if arrived {
-                assert!(
-                    matches!(h.retired(1)[..], [QuantumOutcome::DeviceFailed { .. }]),
-                    "an arrived cell's refusal ends the quantum"
-                );
-                assert_eq!(leaks.load(Ordering::Acquire), 0, "and counts no leak");
-            } else {
-                assert!(h.retired(1).is_empty(), "a cell not arrived is kept");
-                assert_eq!(leaks.load(Ordering::Acquire), 1, "and counted");
-            }
-        }
+    fn a_retirement_the_closed_graph_refuses_goes_to_the_stranded_handler_and_ends_the_quantum_when_dropped()
+     {
+        let h = Harness::controlled(1, |_| 0);
+        let graph = h.graph(&[(None, &[0], Act::Submit)], &[]);
+        let caught = Arc::new(Mutex::new(Vec::new()));
+        let sink = caught.clone();
+        graph
+            .on_stranded(Box::new(move |stranded| lock(&sink).push(stranded)))
+            .unwrap_or_else(|_| panic!("the first handler is taken"));
+        let _ = graph.start(1, alive(), Vec::new());
+        h.pump();
+        assert_eq!(h.hands[0].armed(), 1, "the retirement was armed");
+        graph.complete();
+        h.hands[0].finish();
+        assert_eq!(
+            lock(&caught).len(),
+            1,
+            "the refused frame reached the handler"
+        );
+        assert!(h.retired(1).is_empty(), "and it holds the quantum");
+        drop(lock(&caught).pop());
+        assert!(
+            matches!(h.retired(1)[..], [QuantumOutcome::DeviceFailed { .. }]),
+            "dropping it ends the quantum as failed"
+        );
+    }
+
+    #[test]
+    fn a_retirement_the_closed_graph_refuses_with_no_handler_is_kept_and_never_ended() {
+        let h = Harness::controlled(1, |_| 0);
+        let graph = h.graph(&[(None, &[0], Act::Submit)], &[]);
+        let _ = graph.start(1, alive(), Vec::new());
+        h.pump();
+        graph.complete();
+        h.hands[0].finish();
+        h.pump();
+        assert!(
+            h.retired(1).is_empty(),
+            "the frame was neither run nor dropped"
+        );
+    }
+
+    #[test]
+    fn a_second_stranded_handler_is_refused() {
+        let h = Harness::new(1);
+        let graph = h.graph(&[(None, &[], Act::Cpu)], &[]);
+        assert!(graph.on_stranded(Box::new(|_| {})).is_ok());
+        assert!(graph.on_stranded(Box::new(|_| {})).is_err());
     }
 
     impl HandLane {
@@ -4510,7 +4563,7 @@ mod tests {
                 completed: AtomicU64::new(0),
                 controlled,
                 awaits: Mutex::default(),
-                cells: Mutex::default(),
+                slots: Mutex::default(),
                 armed: AtomicU32::new(0),
                 status: AtomicI32::new(0),
                 refuse: AtomicBool::new(false),
@@ -4528,8 +4581,9 @@ mod tests {
             self.completed
                 .store(self.submitted.load(Ordering::Acquire), Ordering::Release);
             let status = self.status.load(Ordering::Acquire);
-            for cell in lock(&self.cells).drain(..) {
-                cell.arrive(status);
+            let slots: Vec<_> = lock(&self.slots).drain(..).collect();
+            for slot in slots {
+                slot.arrive(status);
             }
         }
 
@@ -4571,12 +4625,12 @@ mod tests {
             Ok(())
         }
 
-        fn notify_retired(&self, cell: &Arc<RetireCell>) -> Result<(), ControlError> {
+        fn notify_retired(&self, slot: &Arc<RetireSlot>) -> Result<(), ControlError> {
             if self.refuse.swap(false, Ordering::AcqRel) {
                 return Err(ControlError::Busy);
             }
             self.armed.fetch_add(1, Ordering::AcqRel);
-            lock(&self.cells).push(cell.clone());
+            lock(&self.slots).push(slot.clone());
             if self.retire_at_once.load(Ordering::Acquire) {
                 self.finish();
             }

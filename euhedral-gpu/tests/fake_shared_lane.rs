@@ -1,5 +1,5 @@
 //! Shared lanes on the fake backend: any thread submits to a lane through `&self`, a stage of a graph submits to its
-//! lane through its context, each retirement names the cell its callback fills, and what a stage holds for its work
+//! lane through its context, each retirement names the slot its callback fills, and what a stage holds for its work
 //! is released by its `retired` hook once the device work ended. No GPU, no wall clock.
 #![cfg(feature = "fake")]
 #![allow(
@@ -25,7 +25,7 @@ use euhedral_gpu::{
 };
 use euhedral_graph::{
     Clock, Completions, ControlError, DeviceQueue, EdgeKind, GraphRuntime, LaneControl, LaneId,
-    Marker, QuantumOutcome, RetireCell, Stage, StageCx, StageError, StageGraph, StageGraphSpec,
+    Marker, QuantumOutcome, RetireSlot, Stage, StageCx, StageError, StageGraph, StageGraphSpec,
     StageSpec, Submitted,
 };
 
@@ -201,10 +201,10 @@ fn a_panicking_submission_gives_its_marker_slot_back() {
     );
 }
 
-/// Waits for a retirement cell to be filled: a frame emitted when the callback has run.
-fn after_retired(completions: &Arc<Completions>, cell: &Arc<RetireCell>) {
+/// Waits for a retirement slot to be filled: a frame emitted when the callback has run.
+fn after_retired(completions: &Arc<Completions>, slot: &Arc<RetireSlot>) {
     completions
-        .after_retired(cell.clone(), DummyFrame::boxed())
+        .after_retired(slot.clone(), DummyFrame::boxed())
         .unwrap();
 }
 
@@ -215,9 +215,9 @@ fn pull(completions: &Arc<Completions>) -> usize {
     frames.len()
 }
 
-/// The device's retirement callback only fills the cell its arm named; a frame emitted when it is filled settles it.
+/// The device's retirement callback only fills the slot its arm named; a frame emitted when it is filled settles it.
 #[test]
-fn a_retirement_fills_the_cell_it_was_armed_with_and_a_frame_settles_it() {
+fn a_retirement_fills_the_slot_it_was_armed_with_and_a_frame_settles_it() {
     let gpu = gpu();
     let kernel = kernel(&gpu);
     let word_at = gpu.alloc(4);
@@ -228,23 +228,23 @@ fn a_retirement_fills_the_cell_it_was_armed_with_and_a_frame_settles_it() {
         unsafe { q.launch(&kernel, Launch::linear(1, 1), &Args::new().device(word_at)) }
     })
     .unwrap();
-    let cell = Arc::new(RetireCell::new());
-    lane.notify_retired(&cell).unwrap();
+    let slot = Arc::new(RetireSlot::new());
+    lane.notify_retired(&slot).unwrap();
     let completions = Completions::new(&lanes.queues);
-    after_retired(&completions, &cell);
+    after_retired(&completions, &slot);
     assert_eq!(pull(&completions), 0, "the device has not run");
-    assert_eq!(cell.status(), None);
+    assert_eq!(slot.status(), None);
     gpu.run_until_idle();
-    assert_eq!(cell.status(), Some(0));
+    assert_eq!(slot.status(), Some(0));
     assert_eq!(pull(&completions), 1, "the continuation is a frame");
     assert_eq!(lane.confirm_retired(0).map(|e| e.to_string()), None);
     assert_eq!(pull(&completions), 0, "once");
 }
 
 /// A shared-lane retirement armed behind a faulting kernel delivers the non-zero device error status to its
-/// `RetireCell` exactly once (emitting one continuation frame) rather than hanging unanswered.
+/// `RetireSlot` exactly once (emitting one continuation frame) rather than hanging unanswered.
 #[test]
-fn a_device_fault_delivers_its_error_status_once_to_a_shared_lane_retire_cell() {
+fn a_device_fault_delivers_its_error_status_once_to_a_shared_lane_retire_slot() {
     let gpu = gpu();
     let fault = boom(&gpu);
     let lanes = open(&gpu, 1);
@@ -254,20 +254,20 @@ fn a_device_fault_delivers_its_error_status_once_to_a_shared_lane_retire_cell() 
         unsafe { q.launch(&fault, Launch::linear(1, 1), &Args::new()) }
     })
     .unwrap();
-    let cell = Arc::new(RetireCell::new());
-    lane.notify_retired(&cell).unwrap();
+    let slot = Arc::new(RetireSlot::new());
+    lane.notify_retired(&slot).unwrap();
     let completions = Completions::new(&lanes.queues);
-    after_retired(&completions, &cell);
+    after_retired(&completions, &slot);
     assert_eq!(pull(&completions), 0, "the device has not stepped");
-    assert_eq!(cell.status(), None);
+    assert_eq!(slot.status(), None);
     gpu.run_until_idle();
     assert!(
         gpu.poisoned().is_none(),
         "the callback delivers the fault status before host-side confirmation poisons the device"
     );
-    let status = cell
+    let status = slot
         .status()
-        .expect("faulted stream must still fill its armed RetireCell");
+        .expect("faulted stream must still fill its armed RetireSlot");
     assert_ne!(status, 0);
     assert_ne!(status, POISONED_STATUS);
     assert_eq!(pull(&completions), 1, "continuation frame emitted once");
@@ -288,8 +288,8 @@ fn parties_arming_on_one_lane_each_read_their_own_retirement() {
     let word_at = gpu.alloc(4);
     let lanes = open(&gpu, 1);
     let lane = lanes.pool.lane(LaneId(0)).clone();
-    let first = Arc::new(RetireCell::new());
-    let second = Arc::new(RetireCell::new());
+    let first = Arc::new(RetireSlot::new());
+    let second = Arc::new(RetireSlot::new());
     lane.notify_retired(&first).unwrap();
     lane.submit(|q| {
         // SAFETY: a live fake allocation.
@@ -314,21 +314,21 @@ fn many_parties_arming_at_once_each_see_exactly_their_own_retirement() {
     let lanes = open(&gpu, 1);
     let lane = lanes.pool.lane(LaneId(0)).clone();
     let (parties, rounds) = if cfg!(miri) { (3, 3) } else { (8, 40) };
-    let cells: Vec<Arc<RetireCell>> = (0..parties * rounds)
-        .map(|_| Arc::new(RetireCell::new()))
+    let slots: Vec<Arc<RetireSlot>> = (0..parties * rounds)
+        .map(|_| Arc::new(RetireSlot::new()))
         .collect();
     std::thread::scope(|scope| {
         for party in 0..parties {
-            let (lane, cells) = (&lane, &cells);
+            let (lane, slots) = (&lane, &slots);
             scope.spawn(move || {
                 for round in 0..rounds {
-                    lane.notify_retired(&cells[party * rounds + round]).unwrap();
+                    lane.notify_retired(&slots[party * rounds + round]).unwrap();
                 }
             });
         }
     });
     gpu.run_until_idle();
-    assert!(cells.iter().all(|c| c.status() == Some(0)), "each its own");
+    assert!(slots.iter().all(|c| c.status() == Some(0)), "each its own");
 }
 
 // ---- a stage graph whose stages submit to their lanes ----
@@ -470,6 +470,42 @@ impl Fixture {
             }
         }
         panic!("frames never ran out: a retry keeps firing without the device moving");
+    }
+
+    /// Runs the frames the graph's own source and the work pool hold, and never reaps the completions: a retirement
+    /// that concludes here was handed back by the device's callback.
+    fn pump_without_completions(&self) {
+        for _ in 0..10_000 {
+            while let Some(frame) = self.frames.poll() {
+                run_frame(frame);
+            }
+            let mut frame = None;
+            self.source
+                .pull(&mut |f| frame = Some(f), &mut |_| false, 1);
+            match frame {
+                Some(frame) => run_frame(frame),
+                None => {
+                    self.source.request(1);
+                    match self.frames.poll() {
+                        Some(frame) => run_frame(frame),
+                        None => return,
+                    }
+                }
+            }
+        }
+        panic!("frames never ran out");
+    }
+
+    /// Steps the device one operation at a time, pumping without the completions, until the quantum concludes.
+    fn conclude_without_completions(&self) {
+        self.pump_without_completions();
+        while lock(&self.retired).is_empty() {
+            assert!(
+                self.gpu.step(),
+                "the device went idle before the quantum concluded"
+            );
+            self.pump_without_completions();
+        }
     }
 
     /// Runs device and frames until nothing moves.
@@ -636,7 +672,7 @@ fn what_a_stage_holds_is_released_by_its_hook_after_the_work_and_never_before() 
     let f = fixture(1024, &[vec![LaneId(0)]], &[], kernel);
     // Another party arms a retirement on the lane, then the stage submits behind it: the party's fires first, with the
     // stage's launch still queued.
-    let other = Arc::new(RetireCell::new());
+    let other = Arc::new(RetireSlot::new());
     f.lanes.pool.lane(LaneId(0)).notify_retired(&other).unwrap();
     f.start(1);
     f.pump();
@@ -721,6 +757,41 @@ fn a_device_fault_fails_the_quantum_at_its_retirement_and_the_hooks_still_run() 
     );
     assert_eq!(f.hooks.load(Ordering::SeqCst), 1);
     assert_eq!(f.held.load(Ordering::SeqCst), 1);
+}
+
+/// A quantum concludes once, from the device's retire callback alone: nothing reaps the completions, and the work before
+/// the arming had run when it concluded. (Fails if the callback does not hand the parked frame back.)
+#[test]
+fn a_quantum_concludes_once_from_the_retire_callback_after_the_work_before_it() {
+    let f = fixture(1024, &[vec![LaneId(0)]], &[], kernel);
+    f.start(1);
+    f.pump_without_completions();
+    assert!(lock(&f.retired).is_empty(), "the work is still queued");
+    assert_eq!(word(&f.gpu, f.word), 0);
+    f.conclude_without_completions();
+    assert_eq!(
+        word(&f.gpu, f.word),
+        1,
+        "the work ran before the quantum ended"
+    );
+    assert_eq!(*lock(&f.retired), [(1, QuantumOutcome::Completed)]);
+    assert_eq!(f.hooks.load(Ordering::SeqCst), 1);
+    f.settle();
+    assert_eq!(lock(&f.retired).len(), 1, "concluded once");
+}
+
+/// A device fault reaches the quantum through the callback's status alone, as `DeviceFailed`, once.
+#[test]
+fn a_fault_status_from_the_retire_callback_fails_the_quantum_once() {
+    let f = fixture(1024, &[vec![LaneId(0)]], &[], boom);
+    f.start(1);
+    f.conclude_without_completions();
+    let retired = lock(&f.retired).clone();
+    assert!(
+        matches!(&retired[..], [(1, QuantumOutcome::DeviceFailed { .. })]),
+        "{retired:?}"
+    );
+    assert_eq!(f.hooks.load(Ordering::SeqCst), 1);
 }
 
 /// The closure of a marked submission is given the lane's raw stream for library calls (in a direct or a held submission

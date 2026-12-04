@@ -1,5 +1,5 @@
 //! Verifies the CUDA retirement device-error contract on a real device: every retirement armed behind a faulting
-//! kernel (owned stream listener, owned stream ticket, and shared-lane `RetireCell`) arrives exactly once carrying
+//! kernel (owned stream listener, owned stream ticket, and shared-lane `RetireSlot`) arrives exactly once carrying
 //! the driver's non-zero device fault status rather than hanging unanswered.
 //!
 //! A sticky device fault poisons the CUDA context for the rest of the process, so this file holds a single test and
@@ -30,7 +30,7 @@ use euhedral_gpu::{
     Args, CompileOptions, Gpu, GpuError, LaneEnqueue, Launch, Module, POISONED_STATUS,
     RetireListener, RetireTicket, Stream, StreamOptions,
 };
-use euhedral_graph::{ControlError, LaneControl, RetireCell};
+use euhedral_graph::{ControlError, LaneControl, RetireSlot};
 use euhedral_memory::cuda::{CuDevicePtr, CuResult, Device};
 
 const CU_MEMHOSTALLOC_DEVICEMAP: c_uint = 0x02;
@@ -234,14 +234,14 @@ fn retirements_behind_a_trapping_kernel_deliver_device_error_once_without_hangin
     // Arm all three retirement paths while the kernel is held before the trap:
     // 1. Owned stream listener (`Stream::notify_retired`)
     // 2. Owned stream ticket (`Stream::arm_retirement`)
-    // 3. Shared lane cell (`LaneControl::notify_retired`)
+    // 3. Shared lane slot (`LaneControl::notify_retired`)
     let listener_tickets = Arc::new(Mutex::new(Vec::new()));
     stream
         .notify_retired(Box::new(Record(listener_tickets.clone())))
         .unwrap();
     stream.arm_retirement().unwrap();
-    let cell = Arc::new(RetireCell::new());
-    lane.notify_retired(&cell).unwrap();
+    let slot = Arc::new(RetireSlot::new());
+    lane.notify_retired(&slot).unwrap();
 
     // Confirm the kernel is live on the GPU, then release it so `asm("trap;");` faults the context.
     let wait_started = Instant::now();
@@ -263,13 +263,13 @@ fn retirements_behind_a_trapping_kernel_deliver_device_error_once_without_hangin
         }
         let listener_done = !listener_tickets.lock().unwrap().is_empty();
         let armed_done = !armed_tickets.is_empty();
-        let cell_done = cell.status().is_some();
-        if listener_done && armed_done && cell_done {
+        let slot_done = slot.status().is_some();
+        if listener_done && armed_done && slot_done {
             break;
         }
         assert!(
             wait_retired.elapsed() < HANG_GUARD,
-            "retirement behind trapping kernel hung (listener={listener_done}, ticket={armed_done}, cell={cell_done})"
+            "retirement behind trapping kernel hung (listener={listener_done}, ticket={armed_done}, slot={slot_done})"
         );
         thread::sleep(Duration::from_millis(1));
     }
@@ -297,7 +297,7 @@ fn retirements_behind_a_trapping_kernel_deliver_device_error_once_without_hangin
 
     let listener_ticket = listener_recorded[0];
     let armed_ticket = armed_tickets[0];
-    let cell_status = cell.status().expect("shared lane RetireCell was filled");
+    let slot_status = slot.status().expect("shared lane RetireSlot was filled");
 
     assert!(!listener_ticket.ok(), "listener ticket must carry an error");
     assert!(!armed_ticket.ok(), "armed ticket must carry an error");
@@ -312,9 +312,9 @@ fn retirements_behind_a_trapping_kernel_deliver_device_error_once_without_hangin
         "both owned retirements behind the same fault must carry the same driver status"
     );
     assert_eq!(
-        cell_status,
+        slot_status,
         listener_ticket.status(),
-        "shared lane RetireCell must carry the same driver fault status"
+        "shared lane RetireSlot must carry the same driver fault status"
     );
     let fault_code = listener_ticket.status();
 
@@ -338,7 +338,7 @@ fn retirements_behind_a_trapping_kernel_deliver_device_error_once_without_hangin
     assert_eq!(stream.confirm_retired(armed_ticket), expected);
     assert!(
         matches!(
-            lane.confirm_retired(cell_status),
+            lane.confirm_retired(slot_status),
             Some(ControlError::Failed(_))
         ),
         "shared lane confirm_retired must report the device fault"
@@ -354,7 +354,7 @@ fn retirements_behind_a_trapping_kernel_deliver_device_error_once_without_hangin
     );
 
     eprintln!(
-        "cuda_retire_fault: arch={:?} driver={} fault_code={} confirmed on listener, ticket, and RetireCell",
+        "cuda_retire_fault: arch={:?} driver={} fault_code={} confirmed on listener, ticket, and RetireSlot",
         gpu.arch(),
         gpu.driver_version(),
         fault_code

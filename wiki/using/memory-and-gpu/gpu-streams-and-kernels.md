@@ -27,7 +27,7 @@
 
 Submitting work never means completion. Arm explicit retirements when the host needs post-execution confirmation or error status:
 
-- **Exactly-once delivery:** Every armed retirement (`notify_retired` / `retire_into` on `Stream`, or `LaneControl::notify_retired(&RetireCell)` with `Completions::after_retired` on a shared `Lane`) delivers **exactly one** completion: `0` on success, a non-zero status on a stream or context fault.
+- **Exactly-once delivery:** Every armed retirement (`notify_retired` / `retire_into` on `Stream`, or `LaneControl::notify_retired(&Arc<RetireSlot>)` on a shared `Lane`) delivers **exactly one** completion: `0` on success, a non-zero status on a stream or context fault.
 - **`retire_into` contract:** `retire_into(stream, &completions, |mut stream, ticket| ...)` takes `stream` by value and refuses (returning `Err(RetireError { stream, .. })`) if `stream.outstanding_tickets() > 0` from an earlier `arm_retirement`. Inside the continuation, call `let err: Option<GpuError> = stream.confirm_retired(ticket);` to release `keep(...)` buffers and inspect device errors.
 - **Process-sticky `Poison`:** An asynchronous device fault (illegal memory access, launch failure) records the first cause in [`Poison`](../../../euhedral-gpu/src/poison.rs) (`gpu.poisoned()`). Later submissions fail with `Err(GpuError::Poisoned(cause))`, all markers count as reached so no `Completions` entry hangs, and outstanding retirements confirm as `Poisoned(cause)`. CUDA context faults are unrecoverable in-process; restart the worker process to recover.
 

@@ -25,7 +25,7 @@
 3. **Drop `Arc<LanePool>`** (mind struct field and `let (a, b)` declaration order: Rust drops variables in reverse declaration order and struct fields in forward declaration order, and keep any `as_queues()` / `SharedLanes::queues` view alive as long as the typed pool it views!).
 4. **Release backends and the GPU.**
 
-**Why unreached markers are leaked (`leaked_unreached`):** Whenever a marker registration is swept, or dropped while its marker has not been observed reached -- including **every** pending marker registration once `Weak<LanePool>` can no longer upgrade -- `Completions` intentionally calls `mem::forget(frame)` and increments `leaked_unreached()`. Running `do_finally` or `drop` on that frame could free host/device buffers that an active GPU stream is still reading or writing! The same holds for unarrived `RetireCell` registrations on final source drop.
+**Why unreached markers are leaked (`leaked_unreached`):** Whenever a marker registration is swept, or dropped while its marker has not been observed reached -- including **every** pending marker registration once `Weak<LanePool>` can no longer upgrade -- `Completions` intentionally calls `mem::forget(frame)` and increments `leaked_unreached()`. Running `do_finally` or `drop` on that frame could free host/device buffers that an active GPU stream is still reading or writing! The same holds for unarrived `RetireSlot` registrations on final source drop.
 
 Three residual subtleties to remember when modifying `completions.rs`:
 - `reap()` upgrades `Weak<LanePool>` at the first marker entry of a scan and drops that `Arc` at the end of the scan; if the owner drops its last `Arc<LanePool>` during that microsecond window, the polling worker runs the pool's `Drop`.
