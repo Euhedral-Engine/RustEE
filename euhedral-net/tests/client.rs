@@ -1417,20 +1417,36 @@ fn retry_policy_handles_429_retry_after_with_step_clock_and_401_header_replaceme
         )
         .unwrap();
 
-    // The retry decision does not say when the backoff deadline was taken, so advance until the
-    // retried response arrives.
+    // A later call is handled after the visit that armed the backoff, so its reply is the sync
+    // point for stepping the clock.
     recv_patience(&retry_armed_rx, "429 retry decision");
-    let wait_deadline = std::time::Instant::now() + PATIENCE;
-    let resp = loop {
-        clock.advance_by(Duration::from_secs(2));
-        match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(resp) => break resp.expect("retried ok"),
-            Err(_) => assert!(
-                std::time::Instant::now() < wait_deadline,
-                "retry backoff never fired"
-            ),
-        }
+    let barrier = || {
+        let (h, brx) = CollectHandler::pair();
+        let req = RequestHead::new(Method::Post, Piece::from_static(b"/echo"))
+            .with_scheme(Scheme::Http)
+            .with_authority(Authority::parse_static("localhost").unwrap());
+        let opts = CallOptions::default()
+            .with_explicit_addr(addr)
+            .with_alpn(AlpnPreference::Http1Only);
+        let _c = rig
+            .client
+            .unary(
+                req,
+                PieceChain::single(Piece::from_static(b"sync")),
+                opts,
+                h,
+            )
+            .unwrap();
+        let resp = recv_patience(&brx, "barrier reply").expect("barrier ok");
+        assert_eq!(resp.body, b"sync");
     };
+    barrier();
+    assert!(rx.try_recv().is_err(), "retried before the backoff elapsed");
+    clock.advance_by(Duration::from_millis(999));
+    barrier();
+    assert!(rx.try_recv().is_err(), "retried before the backoff elapsed");
+    clock.advance_by(Duration::from_millis(1));
+    let resp = recv_patience(&rx, "429 retried response").expect("retried ok");
     assert_eq!(resp.status, 200);
     assert_eq!(resp.body, b"retried-ok");
 
