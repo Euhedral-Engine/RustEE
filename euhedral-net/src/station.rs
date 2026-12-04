@@ -11,8 +11,8 @@
 //! rules in the `LatticeSource` documentation hold: `pull` hands out nothing, the key leaves only through
 //! `request`, and nothing in the owner's visits is heavy.
 //!
-//! A station also keeps the owner's timeouts ([`Station::arm`]): each visit hands the key the events whose deadline
-//! has passed, and the key runs them before the inbox.
+//! A station also keeps the owner's timeouts ([`Station::arm`]): the key runs the events whose deadline has passed
+//! after the inbox is empty, so an event posted before a deadline runs before the timeout.
 //!
 //! A station completes with its owner ([`Station::complete`]): the lattice then lets go of the source. Events
 //! pushed after that are never run.
@@ -54,15 +54,20 @@ pub(crate) trait Drive: Send + Sync + 'static {
     fn run(self: &Arc<Self>, event: Self::Event);
 }
 
+/// What the key owns: the events posted to the source and its armed timeouts.
+struct Inbox<E> {
+    events: Consumer<E, Single>,
+    timeouts: Timeouts<E>,
+}
+
 /// The inbox, the key and the downstream of one source.
 pub(crate) struct Station<T: Drive> {
     producer: Producer<T::Event, Multi>,
-    inbox: SourceCell<Consumer<T::Event, Single>>,
+    /// The inbox and the timeouts: state of the key, entered only by its holder.
+    inbox: SourceCell<Inbox<T::Event>>,
     key: KeySlot<Key<T>>,
     downstream: DownstreamSlot,
     clock: Clock,
-    /// Entered only by the holder of the key: `run` (through [`arm`](Self::arm)) or the `request` that took it.
-    timeouts: SourceCell<Timeouts<T::Event>>,
     /// Counts the pushes of the key and the frames of [`Post`], so that each is routed by a hash of its own.
     seed: AtomicU64,
 }
@@ -73,11 +78,13 @@ impl<T: Drive> Station<T> {
         let queue = MpscQueue::<T::Event>::with_pool(16, 2);
         Self {
             producer: queue.producer(),
-            inbox: SourceCell::new(queue.consumer()),
+            inbox: SourceCell::new(Inbox {
+                events: queue.consumer(),
+                timeouts: Timeouts::new(),
+            }),
             key: KeySlot::with_key(Key::new(owner)),
             downstream: DownstreamSlot::new(),
             clock,
-            timeouts: SourceCell::new(Timeouts::new()),
             seed: AtomicU64::new(id),
         }
     }
@@ -97,14 +104,18 @@ impl<T: Drive> Station<T> {
     /// or after `at`. The owner forgets the generation to cancel, and ignores an event of one it no longer holds.
     /// Only `run` calls this.
     pub(crate) fn arm(&self, at: Instant, event_of: impl FnOnce(u64) -> T::Event) -> u64 {
-        self.timeouts.enter().arm(at, event_of)
+        self.inbox.enter().timeouts.arm(at, event_of)
     }
 
-    /// The event of a deadline that has passed, if any. Only the key calls this.
-    fn pop_due(&self) -> Option<T::Event> {
-        let mut timeouts = self.timeouts.enter();
-        timeouts.next_deadline()?;
-        timeouts.pop_due(self.clock.now())
+    /// The next event for the key: one from the inbox, else one whose deadline has passed. The entry is
+    /// dropped before `run`, which may arm.
+    fn next_event(&self) -> Option<T::Event> {
+        let mut inbox = self.inbox.enter();
+        if let Some(event) = inbox.events.poll() {
+            return Some(event);
+        }
+        let now = self.clock.now();
+        inbox.timeouts.pop_due(now)
     }
 
     /// The source's `add_downstream`.
@@ -138,8 +149,9 @@ impl<T: Drive> Station<T> {
 
     /// Whether the earliest deadline has passed. The caller holds the key, so no `run` is inside the heap.
     fn deadline_passed(&self) -> bool {
-        let timeouts = self.timeouts.enter();
-        timeouts
+        let inbox = self.inbox.enter();
+        inbox
+            .timeouts
             .next_deadline()
             .is_some_and(|at| at <= self.clock.now())
     }
@@ -179,11 +191,7 @@ impl<T: Drive> Frame for Key<T> {
             return Ok(());
         };
         // The key is one, and it is away while this runs: the entry cannot find the cell taken.
-        while let Some(event) = owner.station().pop_due() {
-            owner.run(event);
-        }
-        let mut inbox = owner.station().inbox.enter();
-        while let Some(event) = inbox.poll() {
+        while let Some(event) = owner.station().next_event() {
             owner.run(event);
         }
         Ok(())
@@ -446,4 +454,4 @@ mod tests {
 
 #[cfg(test)]
 #[path = "../tests/unit/station_timeouts.rs"]
-mod timeout_tests;
+pub(crate) mod timeout_tests;

@@ -1089,6 +1089,56 @@ fn http3_quic_four_shapes_and_single_connection_multiplexing() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn a_call_deadline_fires_at_its_deadline_and_not_before() {
+    const DEADLINE: Duration = Duration::from_secs(5);
+    let svc = ClientTestService::default();
+    let (sender_tx, sender_rx) = mpsc::channel();
+    *svc.inner.gated_sender.lock().unwrap() = Some(sender_tx);
+    let srv_cfg = HttpServerConfig {
+        tcp_bind: Some(loopback_ephemeral()),
+        ..HttpServerConfig::default()
+    };
+    let clock = StepClock::new();
+    let rig = Rig::start(
+        vec![(srv_cfg, svc)],
+        ClientConfig::default(),
+        Clock::stepped(Arc::clone(&clock)),
+    );
+    let addr = rig.servers[0].tcp_addr().unwrap();
+
+    let (handler, first_piece_rx, done_rx) = CollectHandler::with_piece_channel();
+    let req = RequestHead::new(Method::Get, Piece::from_static(b"/gated-stream"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").unwrap());
+    let _c = rig
+        .client
+        .server_stream(
+            req,
+            PieceChain::empty(),
+            CallOptions::default()
+                .with_explicit_addr(addr)
+                .with_alpn(AlpnPreference::Http1Only)
+                .with_deadline(DEADLINE),
+            handler,
+        )
+        .unwrap();
+
+    // The stream opens after the call armed its deadline.
+    let _sender = recv_patience(&sender_rx, "gated server sender");
+    recv_patience(&first_piece_rx, "first piece");
+    clock.advance_by(DEADLINE - Duration::from_millis(1));
+    assert!(done_rx.try_recv().is_err(), "deadline fired early");
+    clock.advance_by(Duration::from_millis(1));
+    let outcome = recv_patience(&done_rx, "deadline outcome");
+    assert!(
+        matches!(outcome, Err(NetError::DeadlineExceeded(_))),
+        "expected DeadlineExceeded, got {outcome:?}"
+    );
+
+    rig.shutdown_and_verify();
+}
+
+#[test]
 fn incremental_piece_delivery_arrives_before_server_sends_second_chunk() {
     let svc = ClientTestService::default();
     let (sender_tx, sender_rx) = mpsc::channel();

@@ -470,3 +470,7 @@ impl<H: HttpService> LatticeSource for TcpListenerSource<H> {
         self.station.is_complete()
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/server_listener.rs"]
+mod tests;

@@ -762,8 +762,6 @@ impl<H: HttpService> ConnGroupSource<H> {
         self.events_pending.swap(0, Ordering::AcqRel);
 
         let mut touched: Vec<usize> = Vec::new();
-        self.fire_timeouts(&mut state, &mut touched);
-
         // 1. Drain non-refusable ControlInbox events first.
         while let Some(ev) = state.control_rx.poll() {
             match ev {
@@ -851,6 +849,9 @@ impl<H: HttpService> ConnGroupSource<H> {
                 }
             }
         }
+
+        // Timeouts run after the events queued before their deadline.
+        self.fire_timeouts(&mut state, &mut touched);
 
         // 3. Drain bounded batch of OutboundCmd items.
         let batch_limit = state

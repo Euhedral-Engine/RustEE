@@ -549,8 +549,6 @@ impl<H: HttpService> QuicEndpointSource<H> {
         }
         self.events_pending.swap(0, Ordering::AcqRel);
 
-        self.fire_timeouts(&mut state);
-
         // 1. Drain non-refusable ControlInbox events first.
         while let Some(ev) = state.control_rx.poll() {
             match ev {
@@ -600,6 +598,9 @@ impl<H: HttpService> QuicEndpointSource<H> {
                 }
             }
         }
+
+        // Timeouts run after the events queued before their deadline.
+        self.fire_timeouts(&mut state);
 
         // 3. Drain bounded batch of OutboundCmd items.
         let batch_limit = state

@@ -8,12 +8,15 @@ use euhedral_graph::testing::StepClock;
 
 use super::*;
 
+/// The generation of an event posted to the inbox rather than armed.
+const REPLY: u64 = u64::MAX - 1;
+
 /// An owner that keeps one live generation, as the sources do: an event of any other
 /// generation is ignored.
 struct Owner {
     station: Station<Owner>,
     live: AtomicU64,
-    /// The tag of the last timeout that ran; 0 when none has since the last `take_fired`.
+    /// The tags of the events that ran since the last `take_fired`, in order, two digits each.
     fired: AtomicU32,
 }
 
@@ -33,9 +36,14 @@ impl Drive for Owner {
     }
 
     fn run(self: &Arc<Self>, (generation, tag): (u64, u32)) {
-        if self.live.load(Ordering::Relaxed) == generation {
-            self.fired.store(tag, Ordering::Relaxed);
+        if generation == REPLY {
+            // A reply answers the timeout: it cancels it.
+            self.live.store(u64::MAX, Ordering::Relaxed);
+        } else if self.live.load(Ordering::Relaxed) != generation {
+            return;
         }
+        let trail = self.fired.load(Ordering::Relaxed);
+        self.fired.store(trail * 100 + tag, Ordering::Relaxed);
     }
 }
 
@@ -66,8 +74,8 @@ impl LatticeSource for Owner {
     }
 }
 
-struct Capture {
-    producer: Producer<FrameBox, Multi>,
+pub(crate) struct Capture {
+    pub(crate) producer: Producer<FrameBox, Multi>,
 }
 
 impl LatticeTerminal for Capture {
@@ -174,4 +182,18 @@ fn a_visit_with_nothing_due_leaves_the_key_for_the_next_one() {
     rig.clock.advance_by(STEP);
     rig.visit();
     assert_eq!(rig.take_fired(), 3);
+}
+
+#[test]
+fn an_event_posted_before_the_deadline_runs_before_the_timeout() {
+    let mut rig = Rig::new();
+    rig.owner.arm(STEP, 7);
+    rig.owner.station.post((REPLY, 5));
+    rig.clock.advance_by(STEP);
+    rig.visit();
+    assert_eq!(
+        rig.take_fired(),
+        5,
+        "the timeout ran before the queued reply"
+    );
 }

@@ -2417,6 +2417,47 @@ fn h2_bidi_early_response_and_server_reset_drain_cleanly() {
 
 #[cfg(feature = "http3")]
 #[test]
+fn h3_stop_policy_escalates_hung_stream_at_exact_drain_limit() {
+    let clock = StepClock::new();
+    let service = TestService::new();
+    let (open_rx, drain_rx, cancel_rx) = service.set_hung_stream_gates();
+    let (ca, leaf, key) =
+        make_test_ca_and_leaf_cert([0x73; 32], [0x74; 32], b"EuhedralTestCA-DrainLimit");
+    let quic_tls = make_quic_tls_server_config(ca.clone(), leaf, key);
+
+    let drain_limit = Duration::from_secs(5);
+    let mut cfg = udp_config(loopback_ephemeral(), quic_tls);
+    cfg.stop_policy = StopPolicy {
+        drain_limit: Some(drain_limit),
+        goaway_rtt_grace: Duration::ZERO,
+        stop_linger_limit: Duration::ZERO,
+        signal_active_streams: true,
+    };
+    let rig = ServerRig::start_stepped(cfg, service, Arc::clone(&clock));
+    let mut client = H3LoopbackClient::connect(rig.udp_addr(), ca);
+
+    client.send_request(Method::Get, "/hung-stream", true);
+    client.drive_until("hung stream open", |_| open_rx.try_recv().is_ok());
+    let (stopped_frame, stopped_rx) = SignalFrame::pair();
+    rig.handle.stop(stopped_frame);
+    // The drain deadline is taken before the stream is told to drain.
+    client.drive_until("hung stream on_drain", |_| drain_rx.try_recv().is_ok());
+
+    clock.advance_by(drain_limit - Duration::from_millis(1));
+    assert!(
+        cancel_rx.try_recv().is_err(),
+        "must not cancel before drain_limit"
+    );
+    clock.advance_by(Duration::from_millis(1));
+    recv_patience(&cancel_rx, "h3 escalation on_cancel callback");
+
+    drop(client);
+    recv_patience(&stopped_rx, "h3 stopped frame after escalation");
+    rig.teardown_after_stopped();
+}
+
+#[cfg(feature = "http3")]
+#[test]
 fn h3_bidi_early_response_and_server_reset_drain_cleanly() {
     let (ca, leaf, key) =
         make_test_ca_and_leaf_cert([0x71; 32], [0x72; 32], b"EuhedralTestCA-Bidi");
