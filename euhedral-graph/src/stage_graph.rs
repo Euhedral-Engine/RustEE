@@ -2,8 +2,8 @@
 //! (the upstream Java `StageGraph`).
 //!
 //! A started quantum is a pooled `Run`: the state of one quantum, recycled when the quantum retires, as the graph's
-//! frames are recycled through their pool. After warm-up a quantum allocates nothing and takes no lock of its own, except that a start
-//! whose pool take meets a concurrent take or return allocates a run instead (the pools are queues whose consumer claim is
+//! frames are recycled through their pool. With reuse on, after warm-up a quantum allocates nothing and takes no lock of
+//! its own, except that a start whose pool take meets a concurrent take or return allocates a run instead (the pools are queues whose consumer claim is
 //! a single try-claim, never retried or waited on):
 //!
 //! - **The quantum, the cause, the markers** are plain fields of the run, handed from one stage to the next by the
@@ -145,17 +145,19 @@ impl StageGraphSpec {
         Self::default()
     }
 
-    /// Sets how many quanta the graph keeps for reuse (default 256; 16 under Miri). A larger value keeps more finished
-    /// quanta for the next start; a smaller one returns the rest to the allocator. [`StageGraph::new`] refuses 0 and a
-    /// value above 2^29 with [`GraphError::RunCapacity`]. A very large value reserves that memory up front.
+    /// Sets how many quanta the graph keeps for reuse (default 256; 16 under Miri; 0 turns reuse off). A larger value
+    /// keeps more finished quanta for the next start; a smaller one returns the rest to the allocator.
+    /// [`StageGraph::new`] refuses a value above 2^29 with [`GraphError::RunCapacity`]. A very large value reserves
+    /// that memory up front.
     pub fn set_pooled_runs(&mut self, runs: usize) -> &mut Self {
         self.pooled_runs = runs;
         self
     }
 
-    /// Sets how many frames the graph's work pool keeps for reuse (default 4096; 64 under Miri). A larger value keeps
-    /// more frames for the next publish; a smaller one returns the rest to the allocator. [`StageGraph::new`] refuses 0
-    /// and a value above 2^29 with [`GraphError::Pool`]. A very large value reserves that memory up front.
+    /// Sets how many frames the graph's work pool keeps for reuse (default 4096; 64 under Miri; 0 turns reuse off). A
+    /// larger value keeps more frames for the next publish; a smaller one returns the rest to the allocator.
+    /// [`StageGraph::new`] refuses a value above 2^29 with [`GraphError::Pool`]. A very large value reserves that
+    /// memory up front.
     pub fn set_pooled_frames(&mut self, frames: usize) -> &mut Self {
         self.pooled_frames = frames;
         self
@@ -923,7 +925,7 @@ impl<Q> std::error::Error for StartError<Q> {
 ///   the quantum quiesces).
 /// - **A quantum is pooled.** `start` takes a retired quantum's state from the graph's pool (a
 ///   bounded queue) and `retire` gives it back, as frames go back to theirs; the stage, arrival,
-///   boundary and retirement frames are pooled the same way. After warm-up, a quantum allocates
+///   boundary and retirement frames are pooled the same way. With reuse on, after warm-up, a quantum allocates
 ///   nothing and takes no lock of its own on its way (a take from a pool retries the queue's try-claim; it
 ///   never waits). A stage that returns a host completion allocates it. A retried stage's
 ///   wake-up is pooled with its run: a retry allocates nothing. A kill allocates the `Vec` of the markers its quantum
@@ -972,8 +974,8 @@ impl<Q> std::error::Error for StartError<Q> {
 pub struct StageGraph<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static = dyn DeviceQueue>
 {
     core: Arc<Core<Q, L>>,
-    /// Retired runs, for the next quanta.
-    runs: SharedPool<Arc<Run<Q, L>>>,
+    /// Retired runs, for the next quanta. `None` when run reuse is off.
+    runs: Option<SharedPool<Arc<Run<Q, L>>>>,
     /// The one source of an unattached graph.
     source: Option<Arc<dyn LatticeSource>>,
 }
@@ -1268,7 +1270,11 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
                 given: stages.len(),
             });
         }
-        let runs = SharedPool::with_capacity(spec.pooled_runs).map_err(GraphError::RunCapacity)?;
+        // A count of 0 turns run reuse off: no pool, and each run drops with its last reference.
+        let runs = match spec.pooled_runs {
+            0 => None,
+            pooled => Some(SharedPool::with_capacity(pooled).map_err(GraphError::RunCapacity)?),
+        };
         let topology = Topology::of(&spec)?;
         for stage in &spec.stages {
             for lane in &stage.lanes {
@@ -1331,7 +1337,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
     /// names a stage that does not exist in this graph (`to_stage`) or in its upstream quantum
     /// (`from_stage`), or [`GraphError::Closed`] if the graph takes no new quantum.
     ///
-    /// The quantum is a pooled run: after warm-up, a start allocates nothing unless its pool take meets a concurrent take or return, which
+    /// The quantum is a pooled run: with reuse on, after warm-up, a start allocates nothing unless its pool take meets a concurrent take or return, which
     /// allocates one run (the external edges are taken from
     /// `external` one by one, and their records are pooled too).
     pub fn start(
@@ -1348,12 +1354,17 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
         }
         let run = self
             .runs
-            .take()
-            .unwrap_or_else(|| Run::new(core.clone(), self.runs.recycler()));
+            .as_ref()
+            .and_then(|runs| runs.take())
+            .unwrap_or_else(|| {
+                Run::new(core.clone(), self.runs.as_ref().map(SharedPool::recycler))
+            });
         let edges = match run.stage_externals(external) {
             Ok(edges) => edges,
             Err(error) => {
-                let _ = SharedPool::recycle(&self.runs, run);
+                if let Some(runs) = &self.runs {
+                    let _ = SharedPool::recycle(runs, run);
+                }
                 core.pool.retire();
                 return Err(StartError { quantum, error });
             }
@@ -1880,7 +1891,7 @@ struct Run<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
     me: Weak<Self>,
     core: Arc<Core<Q, L>>,
     /// Where the run goes when its quantum retires.
-    home: PoolRecycler<Arc<Run<Q, L>>>,
+    home: Option<PoolRecycler<Arc<Run<Q, L>>>>,
     /// The lane its roots continue in every quantum (Java `StageGraph.home`).
     home_lane: LaneId,
     /// Read while stages run (concurrently); taken by the retirement, after every stage is done.
@@ -1915,7 +1926,7 @@ struct Run<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
 }
 
 impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
-    fn new(core: Arc<Core<Q, L>>, home: PoolRecycler<Arc<Run<Q, L>>>) -> Arc<Self> {
+    fn new(core: Arc<Core<Q, L>>, home: Option<PoolRecycler<Arc<Run<Q, L>>>>) -> Arc<Self> {
         let home_lane = core.runtime.lanes.next_home();
         let stage_count = core.spec.stages.len();
         let stages = (0..stage_count).map(|_| StageRun::new()).collect();
@@ -1995,7 +2006,9 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
             });
         }
         self.lanes.clear();
-        let _ = PoolRecycler::recycle(&self.home, self.clone());
+        if let Some(home) = &self.home {
+            let _ = PoolRecycler::recycle(home, self.clone());
+        }
     }
 
     /// Validates and stages `external` into this run's pooled slots before any frame or reference is published.
@@ -7472,9 +7485,10 @@ mod tests {
             }
             h.pump();
             assert_eq!(h.retired(q), [QuantumOutcome::Completed], "quantum {q}");
-            let run = graph.runs.take().expect("one run serves every quantum");
-            assert!(graph.runs.take().is_none(), "one run serves every quantum");
-            assert!(graph.runs.try_recycle(run).is_ok());
+            let runs = graph.runs.as_ref().expect("reuse is on for this graph");
+            let run = runs.take().expect("one run serves every quantum");
+            assert!(runs.take().is_none(), "one run serves every quantum");
+            assert!(runs.try_recycle(run).is_ok());
             assert_eq!(h.ran(q).len(), 4, "every stage ran in quantum {q}");
         }
     }
