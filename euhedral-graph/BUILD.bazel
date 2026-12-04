@@ -49,7 +49,6 @@ rust_library(
         [
             "README.md",
             "src/**",
-            "tests/unit/lake.rs",
             "tests/unit/retire_slot.rs",
             "tests/unit/stage_graph.rs",
             "tests/unit/work_pool.rs",
@@ -84,7 +83,6 @@ rust_library(
         [
             "README.md",
             "src/**",
-            "tests/unit/lake.rs",
             "tests/unit/retire_slot.rs",
             "tests/unit/stage_graph.rs",
             "tests/unit/work_pool.rs",
@@ -175,126 +173,6 @@ rust_test(
         allow_empty = True,
     ),
     tags = ["cpu:4"],
-    version = "0.1.0",
-)
-
-rust_test(
-    name = "lake_test",
-    compile_data = glob(
-        [
-            "README.md",
-            "tests/**",
-        ],
-        exclude = ["tests/**/*.rs"],
-        allow_empty = True,
-    ),
-    crate_features = ["testing"],
-    crate_name = "lake",
-    crate_root = "tests/lake.rs",
-    deps = [
-        "//euhedral-core:euhedral_core",
-        "//euhedral-data-structures:euhedral_data_structures",
-        "//euhedral-hardware-utils:euhedral_hardware_utils",
-        "//euhedral-hashing:euhedral_hashing",
-        ":euhedral_graph_testing",
-        "@crates//:log",
-    ] + select({
-        "@platforms//os:linux": ["@crates//:libc"],
-        "@platforms//os:windows": [],
-        "//conditions:default": [],
-    }),
-    edition = "2024",
-    lint_config = ":lints",
-    rustc_env = {
-        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
-    },
-    srcs = glob(
-        [
-            "tests/lake.rs",
-            "tests/*/**/*.rs",
-        ],
-        allow_empty = True,
-    ),
-    version = "0.1.0",
-)
-
-rust_test(
-    name = "lake_drop_cold_test",
-    compile_data = glob(
-        [
-            "README.md",
-            "tests/**",
-        ],
-        exclude = ["tests/**/*.rs"],
-        allow_empty = True,
-    ),
-    crate_features = ["testing"],
-    crate_name = "lake_drop_cold",
-    crate_root = "tests/lake_drop_cold.rs",
-    deps = [
-        "//euhedral-core:euhedral_core",
-        "//euhedral-data-structures:euhedral_data_structures",
-        "//euhedral-hardware-utils:euhedral_hardware_utils",
-        "//euhedral-hashing:euhedral_hashing",
-        ":euhedral_graph_testing",
-        "@crates//:log",
-    ] + select({
-        "@platforms//os:linux": ["@crates//:libc"],
-        "@platforms//os:windows": [],
-        "//conditions:default": [],
-    }),
-    edition = "2024",
-    lint_config = ":lints",
-    rustc_env = {
-        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
-    },
-    srcs = glob(
-        [
-            "tests/lake_drop_cold.rs",
-            "tests/*/**/*.rs",
-        ],
-        allow_empty = True,
-    ),
-    version = "0.1.0",
-)
-
-rust_test(
-    name = "lake_violation_test",
-    compile_data = glob(
-        [
-            "README.md",
-            "tests/**",
-        ],
-        exclude = ["tests/**/*.rs"],
-        allow_empty = True,
-    ),
-    crate_features = ["testing"],
-    crate_name = "lake_violation",
-    crate_root = "tests/lake_violation.rs",
-    deps = [
-        "//euhedral-core:euhedral_core",
-        "//euhedral-data-structures:euhedral_data_structures",
-        "//euhedral-hardware-utils:euhedral_hardware_utils",
-        "//euhedral-hashing:euhedral_hashing",
-        ":euhedral_graph_testing",
-        "@crates//:log",
-    ] + select({
-        "@platforms//os:linux": ["@crates//:libc"],
-        "@platforms//os:windows": [],
-        "//conditions:default": [],
-    }),
-    edition = "2024",
-    lint_config = ":lints",
-    rustc_env = {
-        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
-    },
-    srcs = glob(
-        [
-            "tests/lake_violation.rs",
-            "tests/*/**/*.rs",
-        ],
-        allow_empty = True,
-    ),
     version = "0.1.0",
 )
 

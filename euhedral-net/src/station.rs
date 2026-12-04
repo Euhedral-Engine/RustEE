@@ -11,6 +11,10 @@
 //! rules in the `LatticeSource` documentation hold: `pull` hands out nothing, the key leaves only through
 //! `request`, and nothing in the owner's visits is heavy.
 //!
+//! A station also keeps the owner's timeouts ([`Station::arm`]): a visit runs the events queued when it
+//! starts, then the timeouts due by then. An event posted before a deadline runs before the timeout, and a stream of
+//! posts cannot hold a timeout back.
+//!
 //! A station completes with its owner ([`Station::complete`]): the lattice then lets go of the source. Events
 //! pushed after that are never run.
 //!
@@ -21,13 +25,17 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
+use std::time::Instant;
 
 use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::generics::{
     DownstreamSlot, KeySlot, LatticeReceiver, LatticeSource, SourceCell,
 };
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
+use euhedral_graph::clock::Clock;
 use euhedral_hashing::hasher_api::mix_with_zero_check;
+
+use crate::timeouts::Timeouts;
 
 /// Derives a non-zero per-station hash from the owner's allocation address.
 fn owner_id<T>(owner: &Weak<T>) -> u64 {
@@ -47,25 +55,43 @@ pub(crate) trait Drive: Send + Sync + 'static {
     fn run(self: &Arc<Self>, event: Self::Event);
 }
 
+/// What the key owns: the events posted to the source and its armed timeouts.
+struct Inbox<E> {
+    events: Consumer<E, Single>,
+    timeouts: Timeouts<E>,
+}
+
+/// The bounds of one visit of the key.
+struct Visit {
+    now: Instant,
+    queued: u64,
+}
+
 /// The inbox, the key and the downstream of one source.
 pub(crate) struct Station<T: Drive> {
     producer: Producer<T::Event, Multi>,
-    inbox: SourceCell<Consumer<T::Event, Single>>,
+    /// The inbox and the timeouts: state of the key, entered only by its holder.
+    inbox: SourceCell<Inbox<T::Event>>,
     key: KeySlot<Key<T>>,
     downstream: DownstreamSlot,
+    clock: Clock,
     /// Counts the pushes of the key and the frames of [`Post`], so that each is routed by a hash of its own.
     seed: AtomicU64,
 }
 
 impl<T: Drive> Station<T> {
-    pub(crate) fn new(owner: Weak<T>) -> Self {
+    pub(crate) fn new(owner: Weak<T>, clock: Clock) -> Self {
         let id = owner_id(&owner);
         let queue = MpscQueue::<T::Event>::with_pool(16, 2);
         Self {
             producer: queue.producer(),
-            inbox: SourceCell::new(queue.consumer()),
+            inbox: SourceCell::new(Inbox {
+                events: queue.consumer(),
+                timeouts: Timeouts::new(),
+            }),
             key: KeySlot::with_key(Key::new(owner)),
             downstream: DownstreamSlot::new(),
+            clock,
             seed: AtomicU64::new(id),
         }
     }
@@ -74,6 +100,43 @@ impl<T: Drive> Station<T> {
     pub(crate) fn post(&self, event: T::Event) {
         // The queue is unbounded: it refuses nothing.
         let _ = self.producer.offer(event);
+    }
+
+    /// The instant now, on the station's clock.
+    pub(crate) fn now(&self) -> Instant {
+        self.clock.now()
+    }
+
+    /// Arms `event_of(generation)` for `at` and returns the generation: `run` gets the event at the first visit at
+    /// or after `at`. The owner forgets the generation to cancel, and ignores an event of one it no longer holds.
+    /// Only `run` calls this.
+    pub(crate) fn arm(&self, at: Instant, event_of: impl FnOnce(u64) -> T::Event) -> u64 {
+        self.inbox.enter().timeouts.arm(at, event_of)
+    }
+
+    /// What one visit does: the events queued when it starts, then the timeouts due by then. The count is read
+    /// after the instant, so an event queued before a deadline is in it.
+    fn begin_visit(&self) -> Visit {
+        let inbox = self.inbox.enter();
+        let now = self.clock.now();
+        Visit {
+            now,
+            queued: inbox.events.size_long(),
+        }
+    }
+
+    /// The next event of the visit: one queued at its start, else one whose deadline had passed at its start.
+    /// The entry is dropped before `run`, which may arm.
+    fn next_event(&self, visit: &mut Visit) -> Option<T::Event> {
+        let mut inbox = self.inbox.enter();
+        if visit.queued > 0 {
+            visit.queued -= 1;
+            if let Some(event) = inbox.events.poll() {
+                return Some(event);
+            }
+            visit.queued = 0;
+        }
+        inbox.timeouts.pop_due(visit.now)
     }
 
     /// The source's `add_downstream`.
@@ -85,9 +148,10 @@ impl<T: Drive> Station<T> {
         self.downstream.attach(me, downstream);
     }
 
-    /// The source's `request`: pushes the key if the inbox holds something and the key is home.
+    /// The source's `request`: pushes the key if the inbox holds something or a deadline has passed, and the key is
+    /// home. A visit that finds nothing takes the key and sends it home again.
     pub(crate) fn request(&self, demand: u64) {
-        if demand == 0 || self.producer.is_empty() {
+        if demand == 0 {
             return;
         }
         let Some(downstream) = self.downstream.receiver() else {
@@ -96,8 +160,21 @@ impl<T: Drive> Station<T> {
         let Some(mut key) = self.key.take() else {
             return;
         };
+        if self.producer.is_empty() && !self.deadline_passed() {
+            self.key.home(key);
+            return;
+        }
         Key::arm(&mut key, self.seed.fetch_add(1, Ordering::Relaxed));
         downstream.push(key.into_box());
+    }
+
+    /// Whether the earliest deadline has passed. The caller holds the key, so no `run` is inside the heap.
+    fn deadline_passed(&self) -> bool {
+        let inbox = self.inbox.enter();
+        inbox
+            .timeouts
+            .next_deadline()
+            .is_some_and(|at| at <= self.clock.now())
     }
 
     /// Finishes the source: the lattice lets go of it. Atomics only, callable from the key itself.
@@ -135,8 +212,8 @@ impl<T: Drive> Frame for Key<T> {
             return Ok(());
         };
         // The key is one, and it is away while this runs: the entry cannot find the cell taken.
-        let mut inbox = owner.station().inbox.enter();
-        while let Some(event) = inbox.poll() {
+        let mut visit = owner.station().begin_visit();
+        while let Some(event) = owner.station().next_event(&mut visit) {
             owner.run(event);
         }
         Ok(())
@@ -163,8 +240,8 @@ impl<T: Drive> Drop for Key<T> {
     }
 }
 
-/// An unordered frame (like the station's key) that pushes an event into an owner's inbox when it runs: what a
-/// timer or an I/O continuation hands the lattice for an event of a station. An I/O continuation posts nothing
+/// An unordered frame (like the station's key) that pushes an event into an owner's inbox when it runs: what an
+/// I/O continuation hands the lattice for an event of a station. An I/O continuation posts nothing
 /// itself: the owner hears that the operation ended only when this frame runs, which is after the `AsyncIo` handed
 /// it out and stopped counting the operation as pending. A frame dropped without having run (a lattice that
 /// discarded it) posts its event as it goes, so that the operation's end is never lost.
@@ -267,7 +344,7 @@ mod tests {
     #[test]
     fn posts_are_unordered_and_routed_by_hashes_of_their_own() {
         let owner = Arc::new_cyclic(|me| Owner {
-            station: Station::new(me.clone()),
+            station: Station::new(me.clone(), Clock::wall()),
         });
         let first = Post::new(owner.clone(), 1);
         let second = Post::new(owner.clone(), 2);
@@ -303,10 +380,10 @@ mod tests {
         }
 
         let a = Arc::new_cyclic(|me| Owner {
-            station: Station::new(me.clone()),
+            station: Station::new(me.clone(), Clock::wall()),
         });
         let b = Arc::new_cyclic(|me| Owner {
-            station: Station::new(me.clone()),
+            station: Station::new(me.clone(), Clock::wall()),
         });
         let qa = MpscQueue::<FrameBox>::with_pool(16, 2);
         let qb = MpscQueue::<FrameBox>::with_pool(16, 2);
@@ -396,3 +473,7 @@ mod tests {
         DefaultExecutor::new().run(replacement);
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/station_timeouts.rs"]
+pub(crate) mod timeout_tests;

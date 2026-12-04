@@ -1,5 +1,5 @@
 //! Runtime implementation of [`EuhedralHttpClient<P>`] over `ControlPlaneLattice`, `AsyncIo`,
-//! `Completions`, and `DnsResolver`.
+//! and `DnsResolver`.
 //!
 //! All mutable client state (connection pool, TCP/TLS/kTLS sockets, optional HTTP/3 QUIC
 //! endpoints, and active call state machines) lives inside a single-writer `Station` +
@@ -33,7 +33,7 @@ use euhedral_data_structures::collections::Slab;
 use euhedral_data_structures::queues::{
     Consumer, MpscQueue, Multi, PointerMpscQueue, PointerSlot, Producer, Single,
 };
-use euhedral_graph::{Completions, TimerHandle};
+use euhedral_graph::clock::Clock;
 use euhedral_hashing::hasher_api::mix_with_zero_check;
 use euhedral_io::{
     AsyncIo, Cancelled, IoBuf, IoDone, IoDoneVectored, IoFrame, LimitPassed, OpId, OpOptions,
@@ -1090,63 +1090,6 @@ impl<P: RetryPolicy> Drop for ClientUdpSendIoFrame<P> {
     }
 }
 
-#[derive(Clone, Copy)]
-enum ClientTimerKind {
-    CallDeadline {
-        call_id: u64,
-    },
-    RetryBackoff {
-        call_id: u64,
-        attempt: u32,
-    },
-    #[cfg(feature = "http3")]
-    QuicTimeout {
-        family: UdpFamily,
-    },
-}
-
-struct ClientTimerFrame<P: RetryPolicy> {
-    owner: Weak<ClientActor<P>>,
-    kind: Option<ClientTimerKind>,
-}
-
-impl<P: RetryPolicy> ClientTimerFrame<P> {
-    fn into_box(owner: &Arc<ClientActor<P>>, kind: ClientTimerKind) -> FrameBox {
-        let mut header = FrameHeader::new(0x434C_4954_494D_4552);
-        let seed = owner.frame_seed.fetch_add(1, Ordering::Relaxed);
-        header.randomize_hash(seed.wrapping_add(1));
-        FrameBox::new(
-            header,
-            Self {
-                owner: Arc::downgrade(owner),
-                kind: Some(kind),
-            },
-        )
-    }
-}
-
-impl<P: RetryPolicy> Frame for ClientTimerFrame<P> {
-    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
-        if let (Some(owner), Some(kind)) = (self.owner.upgrade(), self.kind.take()) {
-            match kind {
-                ClientTimerKind::CallDeadline { call_id } => {
-                    owner.station.post(ClientEvent::CallDeadlineFired(call_id));
-                }
-                ClientTimerKind::RetryBackoff { call_id, attempt } => {
-                    owner
-                        .station
-                        .post(ClientEvent::RetryBackoffFired { call_id, attempt });
-                }
-                #[cfg(feature = "http3")]
-                ClientTimerKind::QuicTimeout { family } => {
-                    owner.station.post(ClientEvent::QuicTimeoutFired(family));
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
 struct DnsStoppedFrame<P: RetryPolicy> {
     owner: Weak<ClientActor<P>>,
 }
@@ -1239,7 +1182,10 @@ enum ClientEvent {
         done: UdpSendDone,
     },
     #[cfg(feature = "http3")]
-    QuicTimeoutFired(UdpFamily),
+    QuicTimeoutFired {
+        family: UdpFamily,
+        generation: u64,
+    },
     Stop,
     OwnedDnsStopped,
 }
@@ -1331,7 +1277,8 @@ struct H3ClientEndpoint {
     in_flight_rx: Option<OpId>,
     pending_sends: BTreeMap<u64, PendingUdpSend>,
     next_send_id: u64,
-    quic_timer: Option<(Instant, TimerHandle)>,
+    /// The deadline and generation of the armed timeout.
+    quic_timer: Option<(Instant, u64)>,
     pending_connects: BTreeMap<usize, H3PendingConnect>,
     handle_to_mux: BTreeMap<usize, MuxConnId>,
     handle_to_key: BTreeMap<usize, PoolKey>,
@@ -1387,7 +1334,6 @@ enum CallPhase {
     },
     WaitingRetry {
         attempt: u32,
-        timer: TimerHandle,
     },
     Finished,
 }
@@ -1403,7 +1349,6 @@ struct CallState {
     delivery: Box<dyn ResponseDelivery>,
     started_at: Instant,
     deadline_at: Option<Instant>,
-    deadline_timer: Option<TimerHandle>,
     attempt: u32,
     redirect_hops: usize,
     interim_seen: usize,
@@ -1420,19 +1365,12 @@ impl CallState {
     fn remaining_deadline(&self, now: Instant) -> Option<Duration> {
         self.deadline_at.map(|d| d.saturating_duration_since(now))
     }
-
-    fn cancel_deadline_timer(&mut self) {
-        if let Some(t) = self.deadline_timer.take() {
-            t.cancel();
-        }
-    }
 }
 
 struct ClientState<P: RetryPolicy> {
     config: ClientConfig<P>,
     counters: Arc<ClientCounters>,
     io: Weak<AsyncIo>,
-    timers: Option<Arc<Completions>>,
     dns: Option<Arc<dyn DnsResolver>>,
     owned_dns: Option<AsyncDnsResolver>,
     owned_dns_stopping: bool,
@@ -1569,8 +1507,8 @@ impl<P: RetryPolicy> Drive for ClientActor<P> {
                 self.on_udp_send_done(&mut state, family, send_id, done);
             }
             #[cfg(feature = "http3")]
-            ClientEvent::QuicTimeoutFired(family) => {
-                self.on_quic_timeout(&mut state, family);
+            ClientEvent::QuicTimeoutFired { family, generation } => {
+                self.on_quic_timeout(&mut state, family, generation);
             }
             ClientEvent::Stop => self.on_stop(&mut state),
             ClientEvent::OwnedDnsStopped => {
@@ -1614,11 +1552,6 @@ impl<P: RetryPolicy> LatticeSource for ClientActor<P> {
 // ============================================================================
 
 impl<P: RetryPolicy> ClientActor<P> {
-    #[inline]
-    fn now(&self, state: &ClientState<P>) -> Instant {
-        state.timers.as_ref().map_or_else(Instant::now, |t| t.now())
-    }
-
     fn next_conn_gen(state: &mut ClientState<P>) -> u32 {
         let g = state.next_conn_gen;
         state.next_conn_gen = state.next_conn_gen.wrapping_add(1).max(1);
@@ -1647,7 +1580,7 @@ impl<P: RetryPolicy> ClientActor<P> {
             return;
         }
 
-        let now = self.now(state);
+        let now = self.station.now();
         let deadline_at = req.options.deadline.and_then(|d| now.checked_add(d));
 
         // Normalize scheme, authority, Host header, and optional Range header up front.
@@ -1657,20 +1590,11 @@ impl<P: RetryPolicy> ClientActor<P> {
             return;
         }
 
-        let deadline_timer = deadline_at.and_then(|dl| {
-            state.timers.as_ref().and_then(|t| {
-                t.at(
-                    dl,
-                    ClientTimerFrame::into_box(
-                        self,
-                        ClientTimerKind::CallDeadline {
-                            call_id: req.call_id,
-                        },
-                    ),
-                )
-                .ok()
-            })
-        });
+        if let Some(at) = deadline_at {
+            let call_id = req.call_id;
+            self.station
+                .arm(at, |_| ClientEvent::CallDeadlineFired(call_id));
+        }
 
         let call_id = req.call_id;
         let body_replayable = !req.method.is_client_streaming();
@@ -1688,7 +1612,6 @@ impl<P: RetryPolicy> ClientActor<P> {
                 delivery: req.delivery,
                 started_at: now,
                 deadline_at,
-                deadline_timer,
                 attempt: 1,
                 redirect_hops: 0,
                 interim_seen: 0,
@@ -1775,7 +1698,7 @@ impl<P: RetryPolicy> ClientActor<P> {
         }
         #[cfg(feature = "http3")]
         if let Some((family, handle, stream_id, credit)) = resume_h3 {
-            let now = self.now(state);
+            let now = self.station.now();
             let mut extra_ev = Vec::new();
             let mut extra_tx = Vec::new();
             if let Some(ep) = h3_endpoint_mut(state, family) {
@@ -1822,7 +1745,7 @@ impl<P: RetryPolicy> ClientActor<P> {
     }
 
     fn begin_call_attempt(self: &Arc<Self>, state: &mut ClientState<P>, call_id: u64) {
-        let now = self.now(state);
+        let now = self.station.now();
         let (host, port, explicit_addr, attempt, cancel_flag, deadline_at, canceled) = {
             let Some(call) = state.calls.get(&call_id) else {
                 return;
@@ -1986,7 +1909,7 @@ impl<P: RetryPolicy> ClientActor<P> {
         call_id: u64,
         addrs: Vec<SocketAddr>,
     ) {
-        let now = self.now(state);
+        let now = self.station.now();
         let (scheme, authority, tls_profile, alpn_pref) = {
             let Some(call) = state.calls.get(&call_id) else {
                 return;
@@ -2292,7 +2215,7 @@ impl<P: RetryPolicy> ClientActor<P> {
             let _ = io.set_tcp_nodelay(raw_sock(&sock), true);
         }
 
-        let now = self.now(state);
+        let now = self.station.now();
         let call_deadline = state.calls.get(&call_id).and_then(|c| c.deadline_at);
         let limit = Self::effective_op_limit(state.config.connect_timeout, call_deadline, now);
         if limit == Some(Duration::ZERO) {
@@ -2411,7 +2334,7 @@ impl<P: RetryPolicy> ClientActor<P> {
                     let net_err = if state
                         .calls
                         .get(&cid)
-                        .is_some_and(|c| c.deadline_at.is_some_and(|d| self.now(state) >= d))
+                        .is_some_and(|c| c.deadline_at.is_some_and(|d| self.station.now() >= d))
                     {
                         NetError::DeadlineExceeded(CallStage::Connect)
                     } else {
@@ -2541,7 +2464,7 @@ impl<P: RetryPolicy> ClientActor<P> {
         conn_slot: usize,
         use_h2: bool,
     ) {
-        let now = self.now(state);
+        let now = self.station.now();
         let Some(mut info) = state
             .tcp_conns
             .get_mut(conn_slot)
@@ -2690,13 +2613,13 @@ impl<P: RetryPolicy> ClientActor<P> {
     ) {
         let Some(PoolConnRef::Tcp(conn_slot)) = state.pool.mux_conn(lease.conn_id()).copied()
         else {
-            let now = self.now(state);
+            let now = self.station.now();
             let _ = state.pool.release_mux_stream(lease, now);
             self.finish_call_error(state, call_id, NetError::PeerClosed(CallStage::SendHead));
             return;
         };
         if state.tcp_conns.get(conn_slot).is_none() {
-            let now = self.now(state);
+            let now = self.station.now();
             let _ = state.pool.release_mux_stream(lease, now);
             self.finish_call_error(state, call_id, NetError::PeerClosed(CallStage::SendHead));
             return;
@@ -2704,7 +2627,7 @@ impl<P: RetryPolicy> ClientActor<P> {
 
         let (method, mut request, body) = {
             let Some(call) = state.calls.get(&call_id) else {
-                let now = self.now(state);
+                let now = self.station.now();
                 let _ = state.pool.release_mux_stream(lease, now);
                 return;
             };
@@ -2718,7 +2641,7 @@ impl<P: RetryPolicy> ClientActor<P> {
         let end_head_only = !method.is_client_streaming() && body.is_empty();
         let open_res = {
             let TcpProto::Http2(h2) = &mut state.tcp_conns[conn_slot].proto else {
-                let now = self.now(state);
+                let now = self.station.now();
                 let _ = state.pool.release_mux_stream(lease, now);
                 self.finish_call_error(
                     state,
@@ -2746,7 +2669,7 @@ impl<P: RetryPolicy> ClientActor<P> {
         let stream_id = match open_res {
             Ok(id) => id,
             Err(_) => {
-                let now = self.now(state);
+                let now = self.station.now();
                 if let Some(evicted) = state.pool.release_mux_stream(lease, now) {
                     self.close_evicted_conns(state, vec![evicted]);
                 }
@@ -2900,7 +2823,7 @@ impl<P: RetryPolicy> ClientActor<P> {
                             let fam = *family;
                             let h = *handle;
                             let sid = *stream_id;
-                            let now = self.now(state);
+                            let now = self.station.now();
                             let mut ev = Vec::new();
                             let mut tx = Vec::new();
                             if let Some(ep) = h3_endpoint_mut(state, fam) {
@@ -2969,7 +2892,7 @@ impl<P: RetryPolicy> ClientActor<P> {
                             let fam = *family;
                             let h = *handle;
                             let sid = *stream_id;
-                            let now = self.now(state);
+                            let now = self.station.now();
                             let mut ev = Vec::new();
                             let mut tx = Vec::new();
                             if let Some(ep) = h3_endpoint_mut(state, fam) {
@@ -3024,7 +2947,7 @@ impl<P: RetryPolicy> ClientActor<P> {
                         let fam = *family;
                         let h = *handle;
                         let sid = *stream_id;
-                        let now = self.now(state);
+                        let now = self.station.now();
                         let mut ev = Vec::new();
                         let mut tx = Vec::new();
                         if let Some(ep) = h3_endpoint_mut(state, fam) {
@@ -4390,7 +4313,6 @@ impl<P: RetryPolicy> ClientActor<P> {
         let Some(mut call) = state.calls.remove(&call_id) else {
             return;
         };
-        call.cancel_deadline_timer();
         if let Some(conn) = state.tcp_conns.get_mut(conn_slot) {
             conn.h1_call_id = None;
         }
@@ -4447,7 +4369,7 @@ impl<P: RetryPolicy> ClientActor<P> {
                     && matches!(&c.proto, TcpProto::Http1(h1) if h1.is_clean_idle(unread_bytes == 0))
             });
 
-        let now = self.now(state);
+        let now = self.station.now();
         let pool_key = state.tcp_conns.get(conn_slot).map(|c| c.pool_key.clone());
 
         if h1_clean {
@@ -4526,7 +4448,7 @@ impl<P: RetryPolicy> ClientActor<P> {
             return;
         };
 
-        let now = self.now(state);
+        let now = self.station.now();
         let can_pool = end_stream
             && !is_read_to_close
             && state.tcp_conns.get(conn_slot).is_some_and(|c| {
@@ -4754,7 +4676,7 @@ impl<P: RetryPolicy> ClientActor<P> {
         conn_slot: usize,
         ev: H2Event,
     ) {
-        let now = self.now(state);
+        let now = self.station.now();
         match ev {
             H2Event::SettingsAcknowledged
             | H2Event::PingAck { .. }
@@ -5122,7 +5044,6 @@ impl<P: RetryPolicy> ClientActor<P> {
         let Some(mut call) = state.calls.remove(&call_id) else {
             return;
         };
-        call.cancel_deadline_timer();
 
         let CallPhase::ActiveH2 {
             lease, accounting, ..
@@ -5130,7 +5051,7 @@ impl<P: RetryPolicy> ClientActor<P> {
         else {
             return;
         };
-        let now = self.now(state);
+        let now = self.station.now();
         if let Some(evicted) = state.pool.release_mux_stream(lease, now) {
             self.close_evicted_conns(state, vec![evicted]);
         }
@@ -5183,7 +5104,7 @@ impl<P: RetryPolicy> ClientActor<P> {
         call_id: u64,
     ) {
         let pool_key = state.tcp_conns.get(conn_slot).map(|c| c.pool_key.clone());
-        let now = self.now(state);
+        let now = self.station.now();
         if let Some(call) = state.calls.get_mut(&call_id)
             && let CallPhase::ActiveH2 { lease, .. } =
                 std::mem::replace(&mut call.phase, CallPhase::Init)
@@ -5337,7 +5258,7 @@ impl<P: RetryPolicy> ClientActor<P> {
         }
         quinn_cfg.transport_config(Arc::new(transport));
 
-        let now = self.now(state);
+        let now = self.station.now();
         let mut events = Vec::new();
         let mut transmits = Vec::new();
         let connect_res = {
@@ -5411,7 +5332,7 @@ impl<P: RetryPolicy> ClientActor<P> {
         let Some(PoolConnRef::Quic { family, handle }) =
             state.pool.mux_conn(lease.conn_id()).copied()
         else {
-            let now = self.now(state);
+            let now = self.station.now();
             let _ = state.pool.release_mux_stream(lease, now);
             self.finish_call_error(state, call_id, NetError::PeerClosed(CallStage::SendHead));
             return;
@@ -5419,7 +5340,7 @@ impl<P: RetryPolicy> ClientActor<P> {
 
         let (method, mut request, body) = {
             let Some(call) = state.calls.get(&call_id) else {
-                let now = self.now(state);
+                let now = self.station.now();
                 let _ = state.pool.release_mux_stream(lease, now);
                 return;
             };
@@ -5431,7 +5352,7 @@ impl<P: RetryPolicy> ClientActor<P> {
         }
         let end_head_only = !method.is_client_streaming() && body.is_empty();
 
-        let now = self.now(state);
+        let now = self.station.now();
         let mut ev = Vec::new();
         let mut tx = Vec::new();
         let open_res = {
@@ -5466,7 +5387,7 @@ impl<P: RetryPolicy> ClientActor<P> {
         let stream_id = match open_res {
             Ok(sid) => sid,
             Err(_) => {
-                let now = self.now(state);
+                let now = self.station.now();
                 if let Some(evicted) = state.pool.release_mux_stream(lease, now) {
                     self.close_evicted_conns(state, vec![evicted]);
                 }
@@ -5513,7 +5434,7 @@ impl<P: RetryPolicy> ClientActor<P> {
         family: UdpFamily,
         handle: ConnectionHandle,
     ) {
-        let now = self.now(state);
+        let now = self.station.now();
         let (mut events, mut transmits) = {
             let Some(ep) = h3_endpoint_mut(state, family) else {
                 return;
@@ -5594,7 +5515,7 @@ impl<P: RetryPolicy> ClientActor<P> {
         if let Ok(meta) = done.result {
             let n = meta.bytes_received;
             if n > 0 {
-                let now = self.now(state);
+                let now = self.station.now();
                 let stride = usize::from(meta.gro_stride);
                 let ecn = meta.ecn.map(io_to_quic_ecn);
                 let bytes = &done.buf.bytes[..n];
@@ -5700,13 +5621,21 @@ impl<P: RetryPolicy> ClientActor<P> {
     }
 
     #[cfg(feature = "http3")]
-    fn on_quic_timeout(self: &Arc<Self>, state: &mut ClientState<P>, family: UdpFamily) {
-        let now = self.now(state);
+    fn on_quic_timeout(
+        self: &Arc<Self>,
+        state: &mut ClientState<P>,
+        family: UdpFamily,
+        generation: u64,
+    ) {
+        let now = self.station.now();
         let stopping = state.stopping;
         let (mut events, mut transmits) = {
             let Some(ep) = h3_endpoint_mut(state, family) else {
                 return;
             };
+            if ep.quic_timer.is_none_or(|(_, live)| live != generation) {
+                return;
+            }
             ep.quic_timer = None;
             if ep.closing || stopping {
                 return;
@@ -5826,47 +5755,25 @@ impl<P: RetryPolicy> ClientActor<P> {
 
     #[cfg(feature = "http3")]
     fn sync_h3_timer(self: &Arc<Self>, state: &mut ClientState<P>, family: UdpFamily) {
-        let timers = state.timers.clone();
         let Some(ep) = h3_endpoint_mut(state, family) else {
             return;
         };
         if ep.closing {
-            if let Some((_, t)) = ep.quic_timer.take() {
-                t.cancel();
-            }
+            ep.quic_timer = None;
             return;
         }
-        let next = ep.core.next_timeout();
-        match (next, &ep.quic_timer) {
-            (None, Some(_)) => {
-                if let Some((_, t)) = ep.quic_timer.take() {
-                    t.cancel();
-                }
+        match (ep.core.next_timeout(), ep.quic_timer) {
+            (None, _) => ep.quic_timer = None,
+            (Some(deadline), Some((armed, _))) if deadline >= armed => {}
+            (Some(deadline), _) => {
+                let generation =
+                    self.station
+                        .arm(deadline, |generation| ClientEvent::QuicTimeoutFired {
+                            family,
+                            generation,
+                        });
+                ep.quic_timer = Some((deadline, generation));
             }
-            (Some(deadline), Some((armed, _))) if deadline < *armed => {
-                if let Some((_, old)) = ep.quic_timer.take() {
-                    old.cancel();
-                }
-                if let Some(t) = timers.as_ref()
-                    && let Ok(h) = t.at(
-                        deadline,
-                        ClientTimerFrame::into_box(self, ClientTimerKind::QuicTimeout { family }),
-                    )
-                {
-                    ep.quic_timer = Some((deadline, h));
-                }
-            }
-            (Some(deadline), None) => {
-                if let Some(t) = timers.as_ref()
-                    && let Ok(h) = t.at(
-                        deadline,
-                        ClientTimerFrame::into_box(self, ClientTimerKind::QuicTimeout { family }),
-                    )
-                {
-                    ep.quic_timer = Some((deadline, h));
-                }
-            }
-            _ => {}
         }
     }
 
@@ -5877,7 +5784,7 @@ impl<P: RetryPolicy> ClientActor<P> {
         family: UdpFamily,
         events: &mut Vec<H3EndpointEvent>,
     ) {
-        let now = self.now(state);
+        let now = self.station.now();
         for ev in events.drain(..) {
             match ev {
                 H3EndpointEvent::Connected { handle } => {
@@ -6099,7 +6006,7 @@ impl<P: RetryPolicy> ClientActor<P> {
                     .and_then(|ep| ep.streams.get(&(handle.0, stream_id)).copied())
                 else {
                     if data_len > 0 {
-                        let now = self.now(state);
+                        let now = self.station.now();
                         let mut extra_ev = Vec::new();
                         let mut extra_tx = Vec::new();
                         if let Some(ep) = h3_endpoint_mut(state, family) {
@@ -6154,7 +6061,7 @@ impl<P: RetryPolicy> ClientActor<P> {
                     false
                 };
                 if data_len > 0 && !defer_credit {
-                    let now = self.now(state);
+                    let now = self.station.now();
                     let mut extra_ev = Vec::new();
                     let mut extra_tx = Vec::new();
                     if let Some(ep) = h3_endpoint_mut(state, family) {
@@ -6196,7 +6103,6 @@ impl<P: RetryPolicy> ClientActor<P> {
                 let Some(mut call) = state.calls.remove(&call_id) else {
                     return;
                 };
-                call.cancel_deadline_timer();
                 let CallPhase::ActiveH3 {
                     lease,
                     accounting,
@@ -6206,7 +6112,7 @@ impl<P: RetryPolicy> ClientActor<P> {
                 else {
                     return;
                 };
-                let now = self.now(state);
+                let now = self.station.now();
                 if let Some(evicted) = state.pool.release_mux_stream(lease, now) {
                     self.close_evicted_conns(state, vec![evicted]);
                 }
@@ -6319,7 +6225,7 @@ impl<P: RetryPolicy> ClientActor<P> {
         call_id: u64,
         send_reset: bool,
     ) {
-        let now = self.now(state);
+        let now = self.station.now();
         let mut ev = Vec::new();
         let mut tx = Vec::new();
         if let Some(ep) = h3_endpoint_mut(state, family) {
@@ -6353,7 +6259,7 @@ impl<P: RetryPolicy> ClientActor<P> {
     ) {
         let pool_key =
             h3_endpoint_mut(state, family).and_then(|ep| ep.handle_to_key.get(&handle.0).cloned());
-        let now = self.now(state);
+        let now = self.station.now();
         if let Some(call) = state.calls.get_mut(&call_id)
             && let CallPhase::ActiveH3 { lease, .. } =
                 std::mem::replace(&mut call.phase, CallPhase::Init)
@@ -6378,7 +6284,7 @@ impl<P: RetryPolicy> ClientActor<P> {
         code: H3ErrorCode,
         err: NetError,
     ) {
-        let now = self.now(state);
+        let now = self.station.now();
         let mut ev = Vec::new();
         let mut tx = Vec::new();
         if let Some(ep) = h3_endpoint_mut(state, family) {
@@ -6442,7 +6348,7 @@ impl<P: RetryPolicy> ClientActor<P> {
             let _ = state.pool.retire_mux(mid);
         }
         for cid in stream_cids {
-            let now = self.now(state);
+            let now = self.station.now();
             if let Some(call) = state.calls.get_mut(&cid)
                 && let CallPhase::ActiveH3 { lease, .. } =
                     std::mem::replace(&mut call.phase, CallPhase::Init)
@@ -6569,7 +6475,7 @@ impl<P: RetryPolicy> ClientActor<P> {
         call_id: u64,
         head: &ResponseHead,
     ) -> ResponseRetryStep {
-        let now = self.now(state);
+        let now = self.station.now();
         let Some(call) = state.calls.get_mut(&call_id) else {
             return ResponseRetryStep::Deliver;
         };
@@ -6614,7 +6520,7 @@ impl<P: RetryPolicy> ClientActor<P> {
             self.finish_call_error(state, call_id, NetError::ClientStopped);
             return;
         }
-        let now = self.now(state);
+        let now = self.station.now();
         let action = {
             let Some(call) = state.calls.get_mut(&call_id) else {
                 return;
@@ -6663,7 +6569,7 @@ impl<P: RetryPolicy> ClientActor<P> {
         call_id: u64,
         delay: Duration,
     ) {
-        let now = self.now(state);
+        let now = self.station.now();
         state.counters.inc_retries_attempted();
         let next_attempt = {
             let Some(call) = state.calls.get_mut(&call_id) else {
@@ -6683,10 +6589,6 @@ impl<P: RetryPolicy> ClientActor<P> {
             return;
         }
 
-        let Some(timers) = state.timers.as_ref() else {
-            self.finish_call_error(state, call_id, NetError::ClientStopped);
-            return;
-        };
         let Some(fire_at) = now.checked_add(delay) else {
             self.finish_call_error(
                 state,
@@ -6695,23 +6597,14 @@ impl<P: RetryPolicy> ClientActor<P> {
             );
             return;
         };
-        let Ok(timer) = timers.at(
-            fire_at,
-            ClientTimerFrame::into_box(
-                self,
-                ClientTimerKind::RetryBackoff {
-                    call_id,
-                    attempt: next_attempt,
-                },
-            ),
-        ) else {
-            self.finish_call_error(state, call_id, NetError::ClientStopped);
-            return;
-        };
+        self.station
+            .arm(fire_at, |_| ClientEvent::RetryBackoffFired {
+                call_id,
+                attempt: next_attempt,
+            });
         if let Some(call) = state.calls.get_mut(&call_id) {
             call.phase = CallPhase::WaitingRetry {
                 attempt: next_attempt,
-                timer,
             };
         }
     }
@@ -6725,10 +6618,9 @@ impl<P: RetryPolicy> ClientActor<P> {
         let Some(mut call) = state.calls.remove(&call_id) else {
             return;
         };
-        call.cancel_deadline_timer();
         call.cancel_handle.cancel();
         #[cfg(any(feature = "http2", feature = "http3"))]
-        let now = self.now(state);
+        let now = self.station.now();
         let mut wake_key: Option<PoolKey> = None;
 
         match std::mem::replace(&mut call.phase, CallPhase::Finished) {
@@ -6851,9 +6743,7 @@ impl<P: RetryPolicy> ClientActor<P> {
                     self.drive_h3_connection(state, family, handle);
                 }
             }
-            CallPhase::WaitingRetry { timer, .. } => {
-                timer.cancel();
-            }
+            CallPhase::WaitingRetry { .. } => {}
         }
 
         if matches!(err, NetError::Canceled) {
@@ -6874,10 +6764,9 @@ impl<P: RetryPolicy> ClientActor<P> {
     }
 
     fn finish_call_error(&self, state: &mut ClientState<P>, call_id: u64, err: NetError) {
-        let Some(mut call) = state.calls.remove(&call_id) else {
+        let Some(call) = state.calls.remove(&call_id) else {
             return;
         };
-        call.cancel_deadline_timer();
         if matches!(err, NetError::Canceled) {
             state.counters.inc_calls_canceled();
         } else {
@@ -6965,7 +6854,7 @@ impl<P: RetryPolicy> ClientActor<P> {
             if let Some(mid) = mux_id {
                 let _ = state.pool.retire_mux(mid);
             }
-            let now = self.now(state);
+            let now = self.station.now();
             for &cid in &h2_cids {
                 if let Some(call) = state.calls.get_mut(&cid)
                     && let CallPhase::ActiveH2 { lease, .. } =
@@ -7016,7 +6905,7 @@ impl<P: RetryPolicy> ClientActor<P> {
                 PoolConnRef::Tcp(slot) => self.close_tcp_conn(state, slot),
                 #[cfg(feature = "http3")]
                 PoolConnRef::Quic { family, handle } => {
-                    let now = self.now(state);
+                    let now = self.station.now();
                     let mut ev = Vec::new();
                     let mut tx = Vec::new();
                     if let Some(ep) = h3_endpoint_mut(state, family) {
@@ -7113,9 +7002,7 @@ impl<P: RetryPolicy> ClientActor<P> {
             for family in [UdpFamily::V4, UdpFamily::V6] {
                 if let Some(ep) = h3_endpoint_mut(state, family) {
                     ep.closing = true;
-                    if let Some((_, t)) = ep.quic_timer.take() {
-                        t.cancel();
-                    }
+                    ep.quic_timer = None;
                     if let Some(io) = io_opt.as_ref() {
                         if let Some(op) = ep.in_flight_rx {
                             io.cancel(op);
@@ -7156,7 +7043,6 @@ impl<P: RetryPolicy> ClientActor<P> {
         for (_, mut d) in std::mem::take(&mut state.draining_deliveries) {
             let _ = d.flush_pending();
         }
-        state.timers = None;
         state.dns = None;
         state.completed = true;
         self.stop_completed.store(true, Ordering::SeqCst);
@@ -7391,12 +7277,13 @@ impl<P: RetryPolicy> EuhedralHttpClient<P> {
     /// Validates `config`, creates the client actor and optional owned [`AsyncDnsResolver`], and
     /// attaches them to `lattice`.
     ///
-    /// `io` and `completions` must already be attached to `lattice` by the caller.
+    /// `io` must already be attached to `lattice` by the caller. Call deadlines, retry back-off and QUIC timers
+    /// read `clock`: pass [`Clock::wall`] unless a test steps time.
     pub fn start(
         config: ClientConfig<P>,
         lattice: &Arc<ControlPlaneLattice>,
         io: &Arc<AsyncIo>,
-        completions: &Arc<Completions>,
+        clock: Clock,
     ) -> Result<Self, io::Error> {
         config
             .validate()
@@ -7420,7 +7307,7 @@ impl<P: RetryPolicy> EuhedralHttpClient<P> {
                     lattice,
                     io,
                     &notify_sink,
-                    completions,
+                    clock.clone(),
                     dns_cfg,
                 ) {
                     Ok(r) => r,
@@ -7464,7 +7351,6 @@ impl<P: RetryPolicy> EuhedralHttpClient<P> {
                     config,
                     counters,
                     io: Arc::downgrade(io),
-                    timers: Some(Arc::clone(completions)),
                     dns,
                     owned_dns,
                     owned_dns_stopping: false,
@@ -7483,7 +7369,7 @@ impl<P: RetryPolicy> EuhedralHttpClient<P> {
                     #[cfg(feature = "http2")]
                     h2_events_scratch: Vec::with_capacity(16),
                 }),
-                station: Station::new(me.clone()),
+                station: Station::new(me.clone(), clock),
             }
         });
 

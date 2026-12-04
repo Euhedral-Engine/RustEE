@@ -17,7 +17,7 @@ Every crate in RustEE relies on eight structural invariants. Modifying any engin
 
 ## The Intact-Refusal Contract
 
-Whenever an admission or submission boundary refuses work before taking ownership of execution -- such as a closed `QueueIngestSink::offer`, an un-admitted `Lake::offer`, a full bounded `OutboundCmd` queue in `euhedral-net`, `TaskPool::execute` after shutdown, or an `AsyncIo` call failing validation or ring capacity -- the boundary must return the caller's exact inputs untouched (`Err(frame)`, `Err(Refused { error, then, buf })`, or `Err(AdmissionClosed(input))`) with zero side effects:
+Whenever an admission or submission boundary refuses work before taking ownership of execution -- such as a closed `QueueIngestSink::offer`, a completed `WorkPool::offer`, a full bounded `OutboundCmd` queue in `euhedral-net`, `TaskPool::execute` after shutdown, or an `AsyncIo` call failing validation or ring capacity -- the boundary must return the caller's exact inputs untouched (`Err(frame)`, `Err(Refused { error, then, buf })`, or `Err(AdmissionClosed(input))`) with zero side effects:
 
 - Never execute, finalize, drop, or mutate a refused frame, continuation, or caller buffer.
 - Revert any speculative in-flight counters before returning `Err`.
@@ -29,7 +29,7 @@ Whenever an admission or submission boundary refuses work before taking ownershi
 
 Contributors porting or modifying shared algorithms mirror upstream field layouts, atomic memory modes, and state machines except in two cases:
 
-1. **No garbage collector in Rust.** Where Java publishes a volatile/release reference (`RoutingState`, `LatticeEdge.DOWNSTREAM`/`PARENT`, `WORK_STEAL` cache directory, `Lake` generations, `DownstreamSlot`) and relies on GC to keep replaced objects alive for concurrent readers, RustEE uses either:
+1. **No garbage collector in Rust.** Where Java publishes a volatile/release reference (`RoutingState`, `LatticeEdge.DOWNSTREAM`/`PARENT`, `WORK_STEAL` cache directory, `DownstreamSlot`) and relies on GC to keep replaced objects alive for concurrent readers, RustEE uses either:
    - [Cells and views](../concurrency/cells-and-views.md) (`Cell<T>` distributed via per-reader MPSC mailboxes into thread-local `Arc`/`Weak` views), or
    - Permanent-until-owner-drop retention (`DownstreamSlot::receiver`, `LatticeEdge::downstream`, `LatticeHotSource`'s intrusive retired-receiver stack, Windows `AsyncIo`'s never-freed `Rec` `OVERLAPPED` slab).
    Similarly, Java's GC breaks the `LatticeSource <-> UpstreamInterceptor` reference cycle automatically; in Rust, `UpstreamInterceptor` drops its `upstream` reference through `LatticeReceiver::serialize` upon `on_complete`.
@@ -38,5 +38,4 @@ Contributors porting or modifying shared algorithms mirror upstream field layout
    - **`SingleUseSource::complete`:** Java's `complete()` leaves the frame takeable by a later `pull`; RustEE's `complete()` competes for the `taken` CAS and cancels an untaken frame via `do_finally_with_error(FrameError::Cancelled)`.
    - **`LatticeHotSource`:** Folds Java's two-step `complete` + `downstream` update into one tagged `AtomicPtr<Link>` (`null`, `Link*`, or `COMPLETE`), eliminating attach/complete notification races, and finishes frames pushed with no receiver instead of dropping them unfinalized.
    - **`LatticeVertex` remap & retirement:** Stores the new `RoutingState` before releasing the old one (preventing pushers from spinning on a descheduled writer) and offloads deferred clone retirements off frame-path threads so a worker never deadlocks awaiting its own termination.
-   - **`Lake` idle timestamp ordering:** Stores `idle_since_ns` (`SeqCst`) *before* decrementing the active unit count to zero, and the `IdleWatch` reads the active count before `idle_since_ns`, preventing a racing watch poll from reading a stale timestamp from an earlier idle period.
    - **Service time metrics:** RustEE records per-frame `execute` duration directly into `.execution.serviceTime` histograms rather than Java's batch-sampled `.execution.latency`.

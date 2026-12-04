@@ -20,7 +20,7 @@ euhedral-core = { path = "../euhedral-core" }
 euhedral-data-structures = { path = "../euhedral-data-structures" }
 # `AsyncIo`: the socket operations, with limits and cancel.
 euhedral-io = { path = "../euhedral-io" }
-# `Completions`: the lattice's timer, for the back-off after a failed accept.
+# `Clock`: the wall or stepped time every timeout reads.
 euhedral-graph = { path = "../euhedral-graph" }
 # `mix_with_zero_check`, for per-station key-frame routing hashes.
 euhedral-hashing = { path = "../euhedral-hashing" }

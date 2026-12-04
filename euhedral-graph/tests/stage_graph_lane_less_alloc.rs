@@ -10,7 +10,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::hint::black_box;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use euhedral_core::frames::{Failure, FrameBox};
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
@@ -145,8 +145,8 @@ struct Harness {
     retired: Arc<AtomicUsize>,
 }
 
-/// Builds a two-stage lane-less graph whose quanta complete (`0 mod 3`), are killed (`1 mod 3`),
-/// or fail at the root (`2 mod 3`).
+/// Builds a two-stage lane-less graph whose quanta complete (`0` and `1 mod 3`) or fail at the
+/// root (`2 mod 3`).
 fn build_graph() -> Harness {
     let pool = Arc::new(LanePool::new(vec![
         Arc::new(IdleLane(QueueId::next())) as Arc<dyn DeviceQueue>
@@ -182,9 +182,8 @@ fn build_graph() -> Harness {
             let expected = counted.fetch_add(1, Ordering::Relaxed) as u64;
             assert_eq!(quantum, expected, "unexpected retired quantum");
             let as_expected = match quantum % 3 {
-                0 => outcome == QuantumOutcome::Completed,
-                1 => outcome == QuantumOutcome::Killed,
-                _ => matches!(outcome, QuantumOutcome::Failed { .. }),
+                2 => matches!(outcome, QuantumOutcome::Failed { .. }),
+                _ => outcome == QuantumOutcome::Completed,
             };
             assert!(as_expected, "quantum {quantum}: {outcome:?}");
         },
@@ -209,15 +208,11 @@ fn a_quantum_with_no_lane_allocates_nothing_after_warm_up_and_runs_only_its_stag
     let graph = world.graph.clone();
     let retired = world.retired.clone();
 
-    let killed = Arc::new(AtomicBool::new(true));
-    let alive = Arc::new(AtomicBool::new(false));
-    // Per quantum number mod 3: run (2 stages, 2 frames), kill (the root's frame ends it: 1), abandon (the root fails:
-    // 1 frame).
+    // Per quantum number mod 3: run (2 stages, 2 frames) for 0 and 1, abandon (the root fails: 1 frame) for 2.
     let round = |world: &mut Harness, q: u64| {
-        let kill = if q % 3 == 1 { &killed } else { &alive };
-        let _ = graph.start(q, kill.clone(), Vec::new());
+        let _ = graph.start(q, Vec::new());
         let ran = drain(world);
-        let expected = if q.is_multiple_of(3) { 2 } else { 1 };
+        let expected = if q % 3 == 2 { 1 } else { 2 };
         assert_eq!(ran, expected, "frames of quantum {q}");
     };
     for q in 0..WARM_UP {
@@ -247,17 +242,12 @@ fn a_held_quantum_ref_retires_in_one_pooled_frame_with_no_allocations_after_warm
     let graph = world.graph.clone();
     let retired = world.retired.clone();
 
-    let killed = Arc::new(AtomicBool::new(true));
-    let alive = Arc::new(AtomicBool::new(false));
-    // Per quantum number mod 3: run (2 stage frames + 1 Retire frame), kill (1 + 1), abandon (1 + 1).
+    // Per quantum number mod 3: run (2 stage frames + 1 Retire frame) for 0 and 1, abandon (1 + 1) for 2.
     let round = |world: &mut Harness, q: u64| {
-        let kill = if q % 3 == 1 { &killed } else { &alive };
         let retired_before = retired.load(Ordering::Relaxed);
-        let hold = graph
-            .start(q, kill.clone(), Vec::new())
-            .expect("valid start");
+        let hold = graph.start(q, Vec::new()).expect("valid start");
         let stage_frames = drain(world);
-        let expected_stage_frames = if q.is_multiple_of(3) { 2 } else { 1 };
+        let expected_stage_frames = if q % 3 == 2 { 1 } else { 2 };
         assert_eq!(
             stage_frames, expected_stage_frames,
             "stage frames of quantum {q}"

@@ -34,7 +34,7 @@ Unlike general-purpose HTTP clients, `EuhedralHttpClient` sets no security or re
 
 ## Non-Blocking DNS (`AsyncDnsResolver`)
 
-[`AsyncDnsResolver`](../../../euhedral-net/src/dns.rs) implements the [`DnsResolver`](../../../euhedral-net/src/dns.rs) trait over `AsyncIo` and `Completions`:
+[`AsyncDnsResolver`](../../../euhedral-net/src/dns.rs) implements the [`DnsResolver`](../../../euhedral-net/src/dns.rs) trait over `AsyncIo`, with timeouts read from a `Clock`:
 
 - It sends `A` and `AAAA` queries over UDP, rejects answers from the wrong peer, and retries over TCP when a reply is truncated.
 - It honors `/etc/hosts` and `DnsResolverConfig::static_hosts`, caches positive and negative answers within your min and max TTL, supports `DnsCancelHandle::cancel()`, and reloads nameserver configuration with `reload_config`.

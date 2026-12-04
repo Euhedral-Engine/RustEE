@@ -1,5 +1,5 @@
 //! Loopback integration tests for `euhedral_net::dns::AsyncDnsResolver` on a real
-//! `ControlPlaneLattice`, `AsyncIo`, and `Completions`.
+//! `ControlPlaneLattice` and `AsyncIo`.
 //!
 //! All upstream DNS behavior is driven by an in-process loopback UDP + TCP mock nameserver bound
 //! to `127.0.0.1:0` with zero external network access and zero `thread::sleep` synchronization.
@@ -25,7 +25,7 @@ use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader};
 use euhedral_core::generics::LatticeSource;
 use euhedral_core::impls::{BaseCloneableObject, DefaultExecutor};
 use euhedral_core::ingest::{IngestSink, QueueIngestSink};
-use euhedral_graph::Completions;
+use euhedral_graph::clock::Clock;
 use euhedral_hardware_utils::affinity;
 use euhedral_io::AsyncIo;
 use euhedral_net::dns::{
@@ -84,7 +84,6 @@ struct Fixture {
     lattice: Arc<ControlPlaneLattice>,
     io: Arc<AsyncIo>,
     sink: Arc<QueueIngestSink>,
-    timers: Arc<Completions>,
 }
 
 impl Fixture {
@@ -92,20 +91,13 @@ impl Fixture {
         let lattice = start_lattice();
         let io = AsyncIo::open().unwrap();
         let sink = Arc::new(QueueIngestSink::new());
-        let timers = Completions::without_lanes();
         lattice.add_upstream(io.clone()).unwrap();
         lattice.add_upstream(sink.delegate()).unwrap();
-        lattice.add_upstream(timers.clone()).unwrap();
-        Self {
-            lattice,
-            io,
-            sink,
-            timers,
-        }
+        Self { lattice, io, sink }
     }
 
     fn start_resolver(&self, config: DnsResolverConfig) -> AsyncDnsResolver {
-        AsyncDnsResolver::start(&self.lattice, &self.io, &self.sink, &self.timers, config)
+        AsyncDnsResolver::start(&self.lattice, &self.io, &self.sink, Clock::wall(), config)
             .expect("start AsyncDnsResolver")
     }
 
@@ -155,7 +147,6 @@ impl Fixture {
             "no AsyncIo operations left pending after resolver stop"
         );
         self.io.complete();
-        self.timers.complete();
         self.sink.complete_gracefully();
         self.lattice.close();
     }

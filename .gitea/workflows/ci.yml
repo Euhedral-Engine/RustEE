@@ -272,7 +272,6 @@ jobs:
         if: needs.changes.outputs.euhedral_graph == 'true'
         run: |
           cargo test --release -p euhedral-graph --lib -- sequencer completions::
-          cargo test --release -p euhedral-graph --test lake
 
       - name: Loom models (euhedral-data-structures)
         if: runner.os == 'Linux' && needs.changes.outputs.euhedral_data_structures == 'true'
@@ -742,14 +741,13 @@ jobs:
   # The bazel job gets no token (the runner drops it), so it cannot cancel the run itself: this one runs when it fails.
   abort-bazel:
     needs: bazel
-    if: needs.bazel.result == 'failure'
+    if: failure() && needs.bazel.result == 'failure'
     runs-on: arbiter-docker
     env:
       ARBITER_ARGS: "--threads 1 --mem 1G"
       ARBITER_EST: "30"
     steps:
       - name: Cancel the run (gitea)
-        if: failure()
         env:
           PATH: /usr/bin:/bin
           GITEA_TOKEN: ${{ github.token }}

@@ -21,7 +21,7 @@ use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader};
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_core::impls::{BaseCloneableObject, DefaultExecutor};
-use euhedral_graph::Completions;
+use euhedral_graph::clock::Clock;
 use euhedral_graph::testing::StepClock;
 use euhedral_hardware_utils::affinity;
 use euhedral_io::AsyncIo;
@@ -743,7 +743,6 @@ impl ErrorReplyFormatter for JsonErrorFormatter {
 struct Rig<P: RetryPolicy = NoRetryPolicy> {
     lattice: Arc<ControlPlaneLattice>,
     io: Arc<AsyncIo>,
-    completions: Arc<Completions>,
     servers: Vec<HttpServerHandle>,
     client: EuhedralHttpClient<P>,
 }
@@ -752,24 +751,22 @@ impl<P: RetryPolicy> Rig<P> {
     fn start(
         server_cfgs: Vec<(HttpServerConfig, ClientTestService)>,
         client_cfg: ClientConfig<P>,
-        completions: Arc<Completions>,
+        clock: Clock,
     ) -> Self {
         let lattice = start_lattice();
         let io = AsyncIo::open().expect("open AsyncIo");
         lattice.add_upstream(io.clone()).unwrap();
-        lattice.add_upstream(completions.clone()).unwrap();
         let mut servers = Vec::with_capacity(server_cfgs.len());
         for (cfg, svc) in server_cfgs {
-            let h = EuhedralHttpServer::serve(cfg, &lattice, &io, &completions, svc)
+            let h = EuhedralHttpServer::serve(cfg, &lattice, &io, clock.clone(), svc)
                 .expect("serve EuhedralHttpServer");
             servers.push(h);
         }
-        let client = EuhedralHttpClient::start(client_cfg, &lattice, &io, &completions)
+        let client = EuhedralHttpClient::start(client_cfg, &lattice, &io, clock)
             .expect("start EuhedralHttpClient");
         Self {
             lattice,
             io,
-            completions,
             servers,
             client,
         }
@@ -794,7 +791,6 @@ impl<P: RetryPolicy> Rig<P> {
         drop(self.client);
         drop(self.servers);
         self.io.complete();
-        self.completions.complete();
         self.lattice.close();
     }
 }
@@ -909,7 +905,7 @@ fn http1_plain_four_shapes_and_keep_alive_reuse() {
     let rig = Rig::start(
         vec![(srv_cfg, ClientTestService::default())],
         cli_cfg,
-        Completions::without_lanes(),
+        Clock::wall(),
     );
     let addr = rig.servers[0].tcp_addr().unwrap();
 
@@ -955,7 +951,7 @@ fn http1_tls_userspace_and_auto_ktls_four_shapes() {
         let rig = Rig::start(
             vec![(srv_cfg, ClientTestService::default())],
             cli_cfg,
-            Completions::without_lanes(),
+            Clock::wall(),
         );
         let addr = rig.servers[0].tcp_addr().unwrap();
         run_four_shapes(
@@ -991,7 +987,7 @@ fn http2_tls_four_shapes_and_single_connection_multiplexing() {
     let rig = Rig::start(
         vec![(srv_cfg, ClientTestService::default())],
         cli_cfg,
-        Completions::without_lanes(),
+        Clock::wall(),
     );
     let addr = rig.servers[0].tcp_addr().unwrap();
 
@@ -1048,7 +1044,7 @@ fn http3_quic_four_shapes_and_single_connection_multiplexing() {
     let rig = Rig::start(
         vec![(srv_cfg, ClientTestService::default())],
         cli_cfg,
-        Completions::without_lanes(),
+        Clock::wall(),
     );
     let addr = rig.servers[0].udp_addr().unwrap();
 
@@ -1092,6 +1088,79 @@ fn http3_quic_four_shapes_and_single_connection_multiplexing() {
 // Incremental Streaming Delivery & Read-To-Close Tests
 // ---------------------------------------------------------------------------
 
+/// A call whose reply proves the client's source was visited after it was made.
+fn barrier_call<P: RetryPolicy>(rig: &Rig<P>, addr: SocketAddr) {
+    let (h, brx) = CollectHandler::pair();
+    let req = RequestHead::new(Method::Post, Piece::from_static(b"/echo"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").unwrap());
+    let opts = CallOptions::default()
+        .with_explicit_addr(addr)
+        .with_alpn(AlpnPreference::Http1Only);
+    let _c = rig
+        .client
+        .unary(
+            req,
+            PieceChain::single(Piece::from_static(b"sync")),
+            opts,
+            h,
+        )
+        .unwrap();
+    let resp = recv_patience(&brx, "barrier reply").expect("barrier ok");
+    assert_eq!(resp.body, b"sync");
+}
+
+#[test]
+fn a_call_deadline_fires_at_its_deadline_and_not_before() {
+    const DEADLINE: Duration = Duration::from_secs(5);
+    let svc = ClientTestService::default();
+    let (sender_tx, sender_rx) = mpsc::channel();
+    *svc.inner.gated_sender.lock().unwrap() = Some(sender_tx);
+    let srv_cfg = HttpServerConfig {
+        tcp_bind: Some(loopback_ephemeral()),
+        ..HttpServerConfig::default()
+    };
+    let clock = StepClock::new();
+    let rig = Rig::start(
+        vec![(srv_cfg, svc)],
+        ClientConfig::default(),
+        Clock::stepped(Arc::clone(&clock)),
+    );
+    let addr = rig.servers[0].tcp_addr().unwrap();
+
+    let (handler, first_piece_rx, done_rx) = CollectHandler::with_piece_channel();
+    let req = RequestHead::new(Method::Get, Piece::from_static(b"/gated-stream"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").unwrap());
+    let _c = rig
+        .client
+        .server_stream(
+            req,
+            PieceChain::empty(),
+            CallOptions::default()
+                .with_explicit_addr(addr)
+                .with_alpn(AlpnPreference::Http1Only)
+                .with_deadline(DEADLINE),
+            handler,
+        )
+        .unwrap();
+
+    // The stream opens after the call armed its deadline.
+    let _sender = recv_patience(&sender_rx, "gated server sender");
+    recv_patience(&first_piece_rx, "first piece");
+    clock.advance_by(DEADLINE - Duration::from_millis(1));
+    barrier_call(&rig, addr);
+    assert!(done_rx.try_recv().is_err(), "deadline fired early");
+    clock.advance_by(Duration::from_millis(1));
+    let outcome = recv_patience(&done_rx, "deadline outcome");
+    assert!(
+        matches!(outcome, Err(NetError::DeadlineExceeded(_))),
+        "expected DeadlineExceeded, got {outcome:?}"
+    );
+
+    rig.shutdown_and_verify();
+}
+
 #[test]
 fn incremental_piece_delivery_arrives_before_server_sends_second_chunk() {
     let svc = ClientTestService::default();
@@ -1102,11 +1171,7 @@ fn incremental_piece_delivery_arrives_before_server_sends_second_chunk() {
         tcp_bind: Some(loopback_ephemeral()),
         ..HttpServerConfig::default()
     };
-    let rig = Rig::start(
-        vec![(srv_cfg, svc)],
-        ClientConfig::default(),
-        Completions::without_lanes(),
-    );
+    let rig = Rig::start(vec![(srv_cfg, svc)], ClientConfig::default(), Clock::wall());
     let addr = rig.servers[0].tcp_addr().unwrap();
 
     let (handler, first_piece_rx, done_rx) = CollectHandler::with_piece_channel();
@@ -1173,11 +1238,7 @@ fn http1_read_to_close_streams_incrementally_and_is_never_pooled() {
         sock2.flush().unwrap();
     });
 
-    let rig = Rig::start(
-        vec![],
-        ClientConfig::default(),
-        Completions::without_lanes(),
-    );
+    let rig = Rig::start(vec![], ClientConfig::default(), Clock::wall());
 
     let (h1, first_rx, done1_rx) = CollectHandler::with_piece_channel();
     let req1 = RequestHead::new(Method::Get, Piece::from_static(b"/rtc"))
@@ -1263,7 +1324,7 @@ fn redirect_follows_cross_origin_and_strips_authorization_and_cookie() {
             },
             ..ClientConfig::default()
         },
-        Completions::without_lanes(),
+        Clock::wall(),
     );
     let addr_a = rig.servers[0].tcp_addr().unwrap();
     let addr_b = rig.servers[1].tcp_addr().unwrap();
@@ -1396,7 +1457,6 @@ impl RetryPolicy for TestRetryPolicy {
 #[test]
 fn retry_policy_handles_429_retry_after_with_step_clock_and_401_header_replacement() {
     let clock = StepClock::new();
-    let completions = Completions::with_step_clock(None, Arc::clone(&clock));
     let (retry_armed_tx, retry_armed_rx) = mpsc::channel();
 
     let policy = TestRetryPolicy {
@@ -1409,7 +1469,7 @@ fn retry_policy_handles_429_retry_after_with_step_clock_and_401_header_replaceme
     let rig = Rig::start(
         vec![(srv_cfg, ClientTestService::default())],
         ClientConfig::with_retry_policy(policy),
-        completions,
+        Clock::stepped(Arc::clone(&clock)),
     );
     let addr = rig.servers[0].tcp_addr().unwrap();
 
@@ -1430,20 +1490,16 @@ fn retry_policy_handles_429_retry_after_with_step_clock_and_401_header_replaceme
         )
         .unwrap();
 
-    // Wait until RetryPolicy observed 429 AND the backoff timer is registered in Completions,
-    // then advance virtual time deterministically (zero sleeps).
+    // A later call is handled after the visit that armed the backoff, so its reply is the sync
+    // point for stepping the clock.
     recv_patience(&retry_armed_rx, "429 retry decision");
-    let wait_deadline = std::time::Instant::now() + PATIENCE;
-    while rig.completions.pending() == 0 {
-        assert!(
-            std::time::Instant::now() < wait_deadline,
-            "timed out waiting for retry backoff timer registration"
-        );
-        thread::yield_now();
-    }
-    clock.advance_by(Duration::from_secs(2));
-    rig.completions.reap();
-
+    let barrier = || barrier_call(&rig, addr);
+    barrier();
+    assert!(rx.try_recv().is_err(), "retried before the backoff elapsed");
+    clock.advance_by(Duration::from_millis(999));
+    barrier();
+    assert!(rx.try_recv().is_err(), "retried before the backoff elapsed");
+    clock.advance_by(Duration::from_millis(1));
     let resp = recv_patience(&rx, "429 retried response").expect("retried ok");
     assert_eq!(resp.status, 200);
     assert_eq!(resp.body, b"retried-ok");
@@ -1505,7 +1561,7 @@ fn retry_policy_recovers_from_connection_reset_on_idempotent_get() {
         ClientConfig::with_retry_policy(TestRetryPolicy {
             retry_429_armed: None,
         }),
-        Completions::without_lanes(),
+        Clock::wall(),
     );
 
     let (h, rx) = CollectHandler::pair();
@@ -1546,7 +1602,7 @@ fn range_requests_validate_206_200_fallback_416_and_mismatched_length() {
     let rig = Rig::start(
         vec![(srv_cfg, ClientTestService::default())],
         ClientConfig::default(),
-        Completions::without_lanes(),
+        Clock::wall(),
     );
     let addr = rig.servers[0].tcp_addr().unwrap();
     let range = ByteRange::from_to(0, 3).unwrap();
@@ -1673,7 +1729,7 @@ fn mid_flight_cancel_aborts_stream_and_evicts_dirty_h1_socket() {
     let rig = Rig::start(
         vec![(srv_cfg, svc.clone())],
         ClientConfig::default(),
-        Completions::without_lanes(),
+        Clock::wall(),
     );
     let addr = rig.servers[0].tcp_addr().unwrap();
 
@@ -1738,7 +1794,7 @@ fn bidi_stream_source_delivers_events_via_lattice_source_pull() {
     let rig = Rig::start(
         vec![(srv_cfg, ClientTestService::default())],
         ClientConfig::default(),
-        Completions::without_lanes(),
+        Clock::wall(),
     );
     let addr = rig.servers[0].tcp_addr().unwrap();
 
@@ -1820,7 +1876,7 @@ fn client_receives_custom_server_error_reply_formatter_json_body() {
     let rig = Rig::start(
         vec![(srv_cfg, ClientTestService::default())],
         ClientConfig::default(),
-        Completions::without_lanes(),
+        Clock::wall(),
     );
     let addr = rig.servers[0].tcp_addr().unwrap();
 
@@ -1862,7 +1918,7 @@ fn stopped_client_refuses_calls_returning_caller_inputs_untouched() {
             pool: PoolConfig::default(),
             ..ClientConfig::default()
         },
-        Completions::without_lanes(),
+        Clock::wall(),
     );
 
     let (stopped_frame, stopped_rx) = SignalFrame::pair();
@@ -1885,7 +1941,6 @@ fn stopped_client_refuses_calls_returning_caller_inputs_untouched() {
     assert_eq!(rig.io.pending(), 0);
     drop(rig.client);
     rig.io.complete();
-    rig.completions.complete();
     rig.lattice.close();
 }
 
@@ -1908,7 +1963,7 @@ fn client_resolves_hostname_via_owned_async_dns_resolver_and_shuts_down_cleanly(
     let rig = Rig::start(
         vec![(srv_cfg, ClientTestService::default())],
         cli_cfg,
-        Completions::without_lanes(),
+        Clock::wall(),
     );
     let port = rig.servers[0].tcp_addr().unwrap().port();
 
@@ -1982,7 +2037,7 @@ fn client_response_source_delivers_all_events_via_lattice_downstream_after_compl
     let rig = Rig::start(
         vec![(srv_cfg, ClientTestService::default())],
         ClientConfig::default(),
-        Completions::without_lanes(),
+        Clock::wall(),
     );
     let addr = rig.servers[0].tcp_addr().unwrap();
 
@@ -2101,7 +2156,7 @@ fn client_response_source_small_queue_capacity_backpressures_without_dropping_fr
         source_queue_capacity: 2,
         ..ClientConfig::default()
     };
-    let rig = Rig::start(vec![], cli_cfg, Completions::without_lanes());
+    let rig = Rig::start(vec![], cli_cfg, Clock::wall());
 
     let req = RequestHead::new(Method::Post, Piece::from_static(b"/chunks"))
         .with_scheme(Scheme::Http)
@@ -2167,7 +2222,7 @@ fn client_stop_then_drop_with_in_flight_call_delivers_error_and_stop_waiter() {
     let rig = Rig::start(
         vec![(srv_cfg, svc.clone())],
         ClientConfig::default(),
-        Completions::without_lanes(),
+        Clock::wall(),
     );
     let addr = rig.servers[0].tcp_addr().unwrap();
 
@@ -2212,17 +2267,12 @@ fn client_stop_then_drop_with_in_flight_call_delivers_error_and_stop_waiter() {
     }
     assert_eq!(rig.io.pending(), 0);
     rig.io.complete();
-    rig.completions.complete();
     rig.lattice.close();
 }
 
 #[test]
 fn client_repeated_stop_after_completion_delivers_second_waiter_immediately() {
-    let rig = Rig::start(
-        vec![],
-        ClientConfig::default(),
-        Completions::without_lanes(),
-    );
+    let rig = Rig::start(vec![], ClientConfig::default(), Clock::wall());
 
     let (done1, rx1) = SignalFrame::pair();
     rig.client.stop(done1);
@@ -2242,6 +2292,5 @@ fn client_repeated_stop_after_completion_delivers_second_waiter_immediately() {
     assert_eq!(rig.io.pending(), 0);
     drop(rig.client);
     rig.io.complete();
-    rig.completions.complete();
     rig.lattice.close();
 }

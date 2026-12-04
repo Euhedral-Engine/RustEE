@@ -324,7 +324,6 @@ fn stages_submit_on_their_lanes_and_the_boundary_covers_both() {
             })
         })
         .collect();
-    let kill = Arc::new(AtomicBool::new(false));
     // Each quantum has its own device word and host word, so the quanta overlap on the device.
     for i in 0..QUANTA {
         // SAFETY: word `i` of the pinned block is 4 bytes, aligned, and outlives the quanta.
@@ -334,7 +333,7 @@ fn stages_submit_on_their_lanes_and_the_boundary_covers_both() {
             word: block.addr + 4 * i as u64,
             host,
         };
-        let _ = graph.start(work, kill.clone(), None::<euhedral_graph::ExternalEdge>);
+        let _ = graph.start(work, None::<euhedral_graph::ExternalEdge>);
     }
     assert!(
         wait_until(Duration::from_secs(60), || lock(&outcomes).len() == QUANTA),
@@ -560,13 +559,8 @@ fn what_stages_hold_is_released_by_their_hooks_once_per_quantum() {
             })
         })
         .collect();
-    let kill = Arc::new(AtomicBool::new(false));
     for _ in 0..QUANTA {
-        let _ = graph.start(
-            Held(Mutex::default()),
-            kill.clone(),
-            None::<euhedral_graph::ExternalEdge>,
-        );
+        let _ = graph.start(Held(Mutex::default()), None::<euhedral_graph::ExternalEdge>);
     }
     assert!(
         wait_until(Duration::from_secs(60), || lock(&outcomes).len() == QUANTA),

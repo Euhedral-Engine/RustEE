@@ -17,7 +17,7 @@ mod skip;
 use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::impls::DefaultExecutor;
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use euhedral_core::frames::{Failure, FrameBox};
@@ -274,7 +274,6 @@ fn warm_stages_replay_cached_graphs_and_quanta_run_without_allocating() {
     source
         .clone()
         .add_downstream(Arc::new(Collect(queue.producer())));
-    let kill = Arc::new(AtomicBool::new(false));
     let mut started = 0usize;
     // Starts `count` quanta at once (they overlap on the lanes and in the pools) and pumps until all of them retired.
     // A batch has at most `count` runs, frames and Completions entries out at once. With `hold`, nothing is reaped
@@ -285,7 +284,7 @@ fn warm_stages_replay_cached_graphs_and_quanta_run_without_allocating() {
                 word: buf.addr,
                 holds: [Mutex::default(), Mutex::default()],
             };
-            let _ = graph.start(work, kill.clone(), None::<euhedral_graph::ExternalEdge>);
+            let _ = graph.start(work, None::<euhedral_graph::ExternalEdge>);
             started += 1;
         }
         if hold {
