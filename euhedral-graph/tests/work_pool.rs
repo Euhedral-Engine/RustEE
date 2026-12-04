@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use euhedral_core::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::generics::{FrameSink, LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_core::impls::{FrameFactory, Recycler};
+use euhedral_data_structures::queues::queue_utils::MAX_SIZE;
 use euhedral_graph::testing::StepClock;
 use euhedral_graph::{Clock, Deferrable, Wait, WorkPool, WorkPoolError, WorkPoolSpec};
 
@@ -558,12 +559,64 @@ fn an_offer_naming_a_stream_the_pool_does_not_have_hands_the_frame_back_untouche
 }
 
 #[test]
-fn a_pool_with_no_partitions_or_no_frame_capacity_is_refused_at_construction() {
+fn a_pool_with_no_partitions_or_too_much_frame_capacity_is_refused_at_construction() {
     let kit = Kit::new();
     let none = WorkPool::unattached(kit.spec(0, 1, Clock::wall()));
     assert!(matches!(none, Err(WorkPoolError::NoPartitions)));
-    let no_frames = WorkPool::unattached(kit.spec(1, 1, Clock::wall()).with_frame_capacity(0));
-    assert!(matches!(no_frames, Err(WorkPoolError::FrameCapacity(_))));
+    let too_many = WorkPool::unattached(
+        kit.spec(1, 1, Clock::wall())
+            .with_frame_capacity(usize::MAX),
+    );
+    assert!(matches!(too_many, Err(WorkPoolError::FrameCapacity(_))));
+}
+
+#[test]
+fn a_pool_with_frame_capacity_zero_takes_frames_and_yields_them_in_offer_order() {
+    let kit = Kit::new();
+    let pool = WorkPool::unattached(kit.spec(1, 0, Clock::wall()).with_frame_capacity(0)).unwrap();
+    let finished = pool.take_frame(1);
+    let serial = finished.serial;
+    Job::do_finally(finished);
+    let next = pool.take_frame(2);
+    assert_ne!(
+        next.serial, serial,
+        "reuse is off: a finished frame is not taken again"
+    );
+    pool.offer(0, next).unwrap();
+    for id in 3..=4 {
+        let frame = pool.take_frame(id);
+        pool.offer(0, frame).unwrap();
+    }
+    assert_eq!(pulled(&pool), vec![vec![2, 3, 4]]);
+}
+
+#[test]
+fn a_pool_with_a_custom_chunk_size_yields_every_frame_in_offer_order() {
+    let kit = Kit::new();
+    let pool = WorkPool::unattached(kit.spec(1, 0, Clock::wall()).with_chunk_size(2)).unwrap();
+    for id in 1..=10 {
+        pool.offer(0, kit.frame(id, None)).unwrap();
+    }
+    let source = &pool.sources()[0];
+    source.request(u64::MAX);
+    let mut pulled = Vec::new();
+    while source.pull(
+        &mut |f| pulled.push(f.header().id_hash()),
+        &mut |_| false,
+        10,
+    ) > 0
+    {}
+    assert_eq!(pulled, (1..=10).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_chunk_size_outside_one_to_max_size_is_refused_at_construction() {
+    let kit = Kit::new();
+    let zero = WorkPool::unattached(kit.spec(1, 0, Clock::wall()).with_chunk_size(0));
+    assert!(matches!(zero, Err(WorkPoolError::ChunkSize(0))));
+    let too_big = MAX_SIZE as usize + 1;
+    let over = WorkPool::unattached(kit.spec(1, 0, Clock::wall()).with_chunk_size(too_big));
+    assert!(matches!(over, Err(WorkPoolError::ChunkSize(c)) if c == too_big));
 }
 
 #[test]
