@@ -47,6 +47,7 @@
 pub mod clock;
 pub mod completions;
 pub(crate) mod graph_work_pool;
+pub(crate) mod host_completion;
 pub mod lake;
 pub mod lane_source;
 pub mod lanes;
@@ -72,8 +73,8 @@ pub use lanes::{
 pub use sequencer::{DEFAULT_TICKETS, Entry, Progress, Sequencer, Slot, Ticket, TicketsRefused};
 pub use stage_graph::{
     DEFAULT_RETRY_BACKSTOP, EdgeKind, ExternalEdge, Gate, GateRef, GraphError, GraphRuntime,
-    QuantumOutcome, QuantumRef, RetryCounts, Stage, StageCx, StageError, StageGraph,
-    StageGraphSpec, StageId, StageSpec, StartError, Submitted,
+    HostCompletion, HostFire, QuantumOutcome, QuantumRef, RetryCounts, Stage, StageCx, StageError,
+    StageGraph, StageGraphSpec, StageId, StageSpec, StartError, Submitted,
 };
 
 pub use work_pool::{

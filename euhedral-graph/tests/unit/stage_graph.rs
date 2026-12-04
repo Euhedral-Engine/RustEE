@@ -1,6 +1,6 @@
 //! A graph's frame steps from stage to stage and parks for its waits in place.
 
-use super::tests::{Act, Event, GateAct, Harness, alive, hooks, lock, run_frame};
+use super::tests::{Act, Event, GateAct, Harness, ORDERED, Token, alive, hooks, lock, run_frame};
 use super::{
     ExternalEdge, GraphError, QuantumOutcome, Stage, StageCx, StageError, StageGraph,
     StageGraphSpec, StageId, StageSpec, Submitted,
@@ -854,4 +854,214 @@ fn an_external_edge_does_not_wait_for_a_marker_of_another_pools_lane() {
     h.finish_lanes();
     h.pump();
     assert_eq!(h.retired(1), [QuantumOutcome::Completed]);
+}
+
+/// A host stage (on lane 0 when `marker`) whose completion edge releases a CPU successor.
+fn host_graph(h: &Harness, ordered: Option<u64>, act: Act, marker: bool) -> Arc<StageGraph<u64>> {
+    let lanes: &[u16] = if marker { &[0] } else { &[] };
+    h.graph(
+        &[(ordered, lanes, act), (None, &[], Act::Cpu)],
+        &[(0, 1, Completion)],
+    )
+}
+
+#[test]
+fn host_work_fired_before_the_stage_returns_releases_its_successor_once() {
+    let h = Harness::new(1);
+    let token = Token::default();
+    token.fire();
+    let graph = host_graph(&h, None, Act::Host(token), false);
+    let _ = graph.start(1, alive(), Vec::new());
+    h.pump();
+    assert_eq!(h.ran(1), [0, 1]);
+    assert_eq!(h.retired(1), [QuantumOutcome::Completed]);
+    assert_eq!(graph.live(), 0);
+}
+
+#[test]
+fn host_work_fired_after_the_frame_waits_releases_its_successor_once_and_nothing_polls_it() {
+    let h = Harness::new(1);
+    let token = Token::default();
+    let graph = host_graph(&h, None, Act::Host(token.clone()), false);
+    let _ = graph.start(1, alive(), Vec::new());
+    h.pump();
+    assert_eq!(h.ran(1), [0]);
+    assert!(h.retired(1).is_empty(), "the host work has not fired");
+    assert_eq!(
+        h.runtime.completions.pending(),
+        0,
+        "the completions poll nothing"
+    );
+    token.fire();
+    h.pump();
+    assert_eq!(h.ran(1), [0, 1]);
+    assert_eq!(h.retired(1), [QuantumOutcome::Completed]);
+    assert_eq!(graph.live(), 0);
+}
+
+#[test]
+fn host_work_fired_from_another_thread_releases_its_successor_once() {
+    let h = Harness::new(1);
+    let token = Token::default();
+    let graph = host_graph(&h, None, Act::Host(token.clone()), false);
+    let _ = graph.start(1, alive(), Vec::new());
+    h.pump();
+    assert!(h.retired(1).is_empty(), "the host work has not fired");
+    std::thread::scope(|scope| {
+        let fired = scope.spawn(|| token.fire());
+        assert!(fired.join().is_ok(), "the firing thread panicked");
+    });
+    h.pump();
+    assert_eq!(h.ran(1), [0, 1]);
+    assert_eq!(h.retired(1), [QuantumOutcome::Completed]);
+    assert_eq!(graph.live(), 0);
+}
+
+#[test]
+fn a_stage_with_a_marker_and_host_work_releases_its_successor_only_when_both_are_done() {
+    for host_first in [true, false] {
+        let h = Harness::new(1);
+        let token = Token::default();
+        let graph = host_graph(&h, None, Act::Host(token.clone()), true);
+        let _ = graph.start(1, alive(), Vec::new());
+        h.pump();
+        if host_first {
+            token.fire();
+        } else {
+            h.finish_lanes();
+        }
+        h.pump();
+        assert_eq!(
+            h.ran(1),
+            [0],
+            "host_first={host_first}: one of the two is not done"
+        );
+        if host_first {
+            h.finish_lanes();
+        } else {
+            token.fire();
+        }
+        h.pump();
+        assert_eq!(h.ran(1), [0, 1], "host_first={host_first}");
+        assert_eq!(h.retired(1), [QuantumOutcome::Completed]);
+        assert_eq!(graph.live(), 0);
+    }
+}
+
+#[test]
+fn a_dropped_host_handle_fails_its_quantum_whenever_it_is_dropped_and_whether_or_not_the_stage_is_ordered()
+ {
+    for ordered in [None, Some(ORDERED)] {
+        for before_park in [true, false] {
+            let h = Harness::new(1);
+            let token = Token::default();
+            let act = if before_park {
+                Act::HostLost
+            } else {
+                Act::Host(token.clone())
+            };
+            let graph = host_graph(&h, ordered, act, false);
+            let _ = graph.start(1, alive(), Vec::new());
+            h.pump();
+            if !before_park {
+                assert!(h.retired(1).is_empty(), "{ordered:?}: nothing fired yet");
+                token.drop_unfired();
+                h.pump();
+            }
+            assert_eq!(h.ran(1), [0], "{ordered:?} {before_park}: no successor");
+            assert!(
+                matches!(
+                    h.retired(1)[..],
+                    [QuantumOutcome::Failed {
+                        stage: StageId(0),
+                        error: StageError::Fatal(_)
+                    }]
+                ),
+                "{ordered:?} {before_park}: {:?}",
+                h.retired(1)
+            );
+            assert_eq!(graph.live(), 0, "{ordered:?} {before_park}");
+        }
+    }
+}
+
+#[test]
+fn host_work_fired_after_a_forced_complete_fails_its_quantum_on_the_firing_thread() {
+    let h = Harness::new(1);
+    let token = Token::default();
+    let graph = host_graph(&h, None, Act::Host(token.clone()), false);
+    let _ = graph.start(1, alive(), Vec::new());
+    h.pump();
+    graph.complete();
+    assert!(h.retired(1).is_empty());
+    token.fire();
+    assert!(
+        matches!(h.retired(1)[..], [QuantumOutcome::Failed { .. }]),
+        "the refused frame was dropped and its quantum retired by the fire: {:?}",
+        h.retired(1)
+    );
+    assert_eq!(graph.live(), 0);
+    assert_eq!(h.ran(1), [0], "no successor");
+}
+
+#[test]
+fn host_work_fired_after_a_forced_complete_keeps_its_quantum_while_its_marker_is_unreached() {
+    let h = Harness::new(1);
+    let token = Token::default();
+    let graph = host_graph(&h, None, Act::Host(token.clone()), true);
+    let _ = graph.start(1, alive(), Vec::new());
+    h.pump();
+    graph.complete();
+    token.fire();
+    assert!(
+        h.retired(1).is_empty(),
+        "the device may still use what the quantum holds"
+    );
+    assert_eq!(graph.live(), 1);
+    assert_eq!(
+        h.runtime
+            .completions
+            .leaked_unreached()
+            .load(Ordering::Acquire),
+        1
+    );
+}
+
+#[test]
+fn an_ordered_stages_host_work_releases_its_successors_in_quantum_order_whatever_order_it_fires_in()
+{
+    let h = Harness::new(1);
+    let token = Token::default();
+    let graph = h.graph(
+        &[
+            (Some(0x50e1), &[], Act::Host(token.clone())),
+            (Some(0xdec0), &[], Act::Cpu),
+        ],
+        &[(0, 1, Completion)],
+    );
+    for q in 1..=3 {
+        let _ = graph.start(q, alive(), Vec::new());
+    }
+    h.pump();
+    let released = || -> Vec<u64> {
+        h.events()
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::Ran { q, stage: 1, .. } => Some(q),
+                _ => None,
+            })
+            .collect()
+    };
+    // The later quanta's host work is done first: nothing goes ahead of the earlier ones.
+    token.fire_run(2);
+    h.pump();
+    token.fire_run(1);
+    h.pump();
+    assert!(
+        released().is_empty(),
+        "the first quantum's host work is not done"
+    );
+    token.fire_run(0);
+    h.pump();
+    assert_eq!(released(), [1, 2, 3]);
 }
