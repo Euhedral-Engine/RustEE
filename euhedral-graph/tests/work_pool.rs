@@ -22,6 +22,9 @@ use euhedral_core::impls::{FrameFactory, Recycler};
 use euhedral_graph::testing::StepClock;
 use euhedral_graph::{Clock, Deferrable, Wait, WorkPool, WorkPoolError, WorkPoolSpec};
 
+/// The frame pool is as small as the tests need: a larger one costs a lot to build under Miri.
+const FRAMES: usize = 16;
+
 const HANG: Duration = Duration::from_secs(30);
 
 type Gauge = Arc<AtomicU64>;
@@ -143,6 +146,7 @@ impl Kit {
                 |id, frame| frame.id = id,
             )
         })
+        .with_frame_capacity(FRAMES)
     }
 
     /// The next event a worker made.
