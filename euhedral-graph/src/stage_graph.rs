@@ -76,9 +76,7 @@ use std::time::{Duration, Instant};
 
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::flow_control::RoutingPolicy;
-use euhedral_core::frames::{
-    FrameBox, FrameError, FrameHeader, NextStep, StepFrame, Stepper, TypedFrame,
-};
+use euhedral_core::frames::{FrameError, FrameHeader, NextStep, StepFrame, Stepper, TypedFrame};
 use euhedral_core::generics::{FrameSink, LatticeSource};
 use euhedral_core::impls::{FrameFactory, Recycler};
 use euhedral_core::ingest::DeadLetterHandle;
@@ -1368,10 +1366,9 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
         self.core.pool.complete_gracefully();
     }
 
-    /// Sets where a frame goes that the graph refuses after a forced [`complete`](Self::complete): a retirement the
-    /// device hands back late, host work that fires late, a frame that waits for a marker. The handler of `handle`
-    /// runs on a lattice worker, which may end the quantum there. Without a dead-letter handle, a frame refused after
-    /// a forced complete is let go. If the handle's queue is completed before the work it covers, the frames it refuses are
+    /// Sets where a frame goes that the graph refuses after a forced [`complete`](Self::complete): any frame refused
+    /// after it. The handler of `handle` runs on a lattice worker, which may end the quantum there. Without a
+    /// dead-letter handle, such a frame is let go. If the handle's queue is completed before the work it covers, the frames it refuses are
     /// leaked. Once; hands the handle back if one is set. Thread safe.
     ///
     /// # Errors
@@ -1402,15 +1399,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Core<Q, L> {
     fn publish(&self, work: Work<Q, L>) {
         let frame = self.pool.take_frame(work);
         if let Err(refused) = self.pool.offer_by_hash(frame) {
-            self.strand(refused.into_box());
-        }
-    }
-
-    /// A frame the completed graph refuses: it goes to the dead-letter handle when one is set, on a lattice worker.
-    /// Otherwise it is let go, and nothing runs on this thread.
-    fn strand(&self, frame: FrameBox) {
-        if let Err(frame) = self.pool.strand(frame) {
-            mem::forget(frame);
+            self.pool.strand(refused.into_box());
         }
     }
 }
@@ -3558,7 +3547,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GraphStep<Q, L
     }
 
     /// Hands a frame that waits for no host work to its retirement slot or, for a marker or a time, back through the
-    /// pool's router. A frame the pool refuses is stranded (`Core::strand`), whichever thread hands it over: nothing
+    /// pool's router. A frame the pool refuses is stranded (`GraphWorkPool::strand`), whichever thread hands it over: nothing
     /// here ends a quantum on it.
     fn route(mut frame: TypedFrame<GraphFrame<Q, L>>) {
         let step = frame.stepper_mut();
@@ -3575,7 +3564,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> GraphStep<Q, L
         let Err(frame) = run.core.pool.offer_by_hash(frame) else {
             return;
         };
-        run.core.strand(frame.into_box());
+        run.core.pool.strand(frame.into_box());
     }
 
     /// Waits for progress on any lane, or the backstop.

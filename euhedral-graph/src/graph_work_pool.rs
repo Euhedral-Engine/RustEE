@@ -45,14 +45,18 @@ impl<D: 'static, F: Deferrable> GraphWorkPool<D, F> {
 
     /// The one rule for a frame the completed graph refuses: a live frame goes to the dead-letter handle when one is
     /// set. Otherwise, or when the handle's own queue has completed (the user closed it before the work it covers),
-    /// the frame comes back, and the caller leaks it: nothing is dropped on this thread.
-    pub(crate) fn strand(&self, frame: FrameBox) -> Result<(), FrameBox> {
-        match self.dead_letters.get() {
+    /// the frame is leaked: nothing is dropped on this thread.
+    pub(crate) fn strand(&self, frame: FrameBox) {
+        let frame = match self.dead_letters.get() {
             Some(handle) if frame.is_alive() => {
-                handle.try_send(frame, DeadLetterReason::SourceCompleted)
+                match handle.try_send(frame, DeadLetterReason::SourceCompleted) {
+                    Ok(()) => return,
+                    Err(frame) => frame,
+                }
             }
-            _ => Err(frame),
-        }
+            _ => frame,
+        };
+        mem::forget(frame);
     }
 
     /// Counts one more live quantum, unless the pool refuses new ones.
@@ -121,9 +125,13 @@ impl<D, F> fmt::Debug for GraphWorkPool<D, F> {
 }
 
 impl<D: 'static, F: Deferrable> FrameSink for GraphWorkPool<D, F> {
-    /// The pool's router: a frame of the pool's type goes to the partition its routing hash picks.
+    /// The pool's router: a frame of the pool's type goes to the partition its routing hash picks. A frame the
+    /// completed pool refuses is stranded, so this always takes it.
     fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
-        FrameSink::offer(&self.pool, frame)
+        if let Err(frame) = FrameSink::offer(&self.pool, frame) {
+            self.strand(frame);
+        }
+        Ok(())
     }
 }
 
@@ -131,11 +139,6 @@ impl<D: 'static, F: Deferrable> RetireTarget for GraphWorkPool<D, F> {
     /// Offers the frame back to the pool; one it refuses is stranded, never dropped here: without a dead-letter
     /// handle it is let go.
     fn hand_back(&self, frame: FrameBox) {
-        let Err(frame) = FrameSink::offer(self, frame) else {
-            return;
-        };
-        if let Err(frame) = self.strand(frame) {
-            mem::forget(frame);
-        }
+        let _ = FrameSink::offer(self, frame);
     }
 }
