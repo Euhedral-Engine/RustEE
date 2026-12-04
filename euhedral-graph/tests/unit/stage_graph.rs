@@ -1186,7 +1186,7 @@ fn a_frame_the_closed_graph_refuses_with_no_dead_letter_handle_is_let_go_and_run
 #[test]
 fn a_frame_refused_by_a_closed_graph_and_a_completed_dead_letter_queue_is_leaked_not_dropped() {
     let h = Harness::controlled(1, |_| 0);
-    let graph = h.graph(&[(None, &[0], Act::Submit)], &[]);
+    let graph = h.graph(&[(&[0], Act::Submit)], &[]);
     let letters = Letters::new();
     assert!(graph.set_dead_letters(letters.handle()).is_ok());
     letters.queue.complete();
