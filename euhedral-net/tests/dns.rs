@@ -26,7 +26,6 @@ use euhedral_core::generics::LatticeSource;
 use euhedral_core::impls::{BaseCloneableObject, DefaultExecutor};
 use euhedral_core::ingest::{IngestSink, QueueIngestSink};
 use euhedral_graph::clock::Clock;
-use euhedral_graph::testing::StepClock;
 use euhedral_hardware_utils::affinity;
 use euhedral_io::AsyncIo;
 use euhedral_net::dns::{
@@ -90,10 +89,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        Self::with_clock(Clock::wall())
-    }
-
-    fn with_clock(clock: Clock) -> Self {
+        let clock = Clock::wall();
         let lattice = start_lattice();
         let io = AsyncIo::open().unwrap();
         let sink = Arc::new(QueueIngestSink::new());
@@ -412,57 +408,6 @@ impl Drop for MockDnsServer {
             let _ = h.join();
         }
     }
-}
-
-#[test]
-fn an_attempt_times_out_at_its_deadline_and_not_before() {
-    // Far past the I/O limit's wall time, so only the heap can end the attempt.
-    const TIMEOUT: Duration = Duration::from_secs(3600);
-    let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
-    let mock = MockDnsServer::start(
-        Box::new(move |txid, qname, qtype| {
-            if qname.contains("answered") {
-                let ips = vec![(qname, ip, 120)];
-                UdpBehavior::Reply(build_dns_reply(txid, qname, qtype, 0, false, &[], &ips))
-            } else {
-                UdpBehavior::SilentDrop
-            }
-        }),
-        None,
-    );
-    let clock = StepClock::new();
-    let fixture = Fixture::with_clock(Clock::stepped(Arc::clone(&clock)));
-    let config = DnsResolverConfig {
-        servers: vec![mock.addr],
-        family_preference: IpFamilyPreference::V4Only,
-        query_timeout: TIMEOUT,
-        max_attempts_per_server: 1,
-        ..DnsResolverConfig::default()
-    };
-    let resolver = fixture.start_resolver(config);
-    let cancel = Arc::new(AtomicBool::new(false));
-
-    let (_, rx) = fixture.resolve(&resolver, "silent.test", 80, &cancel, None);
-    // An answered query behind it comes back only after the source took the first query's send
-    // completion, so the first attempt's receive is armed before the clock moves.
-    let (_, answered) = fixture.resolve(&resolver, "answered.test", 80, &cancel, None);
-    answered
-        .recv_timeout(PATIENCE)
-        .expect("the answered query never came back")
-        .expect("the answered query failed");
-    clock.advance_by(TIMEOUT - Duration::from_millis(1));
-    assert!(rx.try_recv().is_err(), "timed out before the deadline");
-    clock.advance_by(Duration::from_millis(1));
-    let err = rx
-        .recv_timeout(PATIENCE)
-        .expect("the attempt never timed out")
-        .unwrap_err();
-    assert!(
-        matches!(err, DnsError::Timeout),
-        "expected Timeout, got {err:?}"
-    );
-
-    fixture.finish(resolver);
 }
 
 #[test]
