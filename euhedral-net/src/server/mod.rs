@@ -575,6 +575,11 @@ impl StopBarrier {
         }
     }
 
+    /// Whether a stop has begun; shards arm their stop timeouts only after it.
+    pub(crate) fn stop_started(&self) -> bool {
+        self.stop_started.load(Ordering::Acquire)
+    }
+
     pub(crate) fn begin_stop(&self) -> bool {
         !self.stop_started.swap(true, Ordering::AcqRel)
     }

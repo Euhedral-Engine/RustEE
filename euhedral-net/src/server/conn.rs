@@ -670,6 +670,8 @@ pub(crate) struct ConnGroupSource<H: HttpService> {
     frame_control_tx: Producer<ControlEvent, Multi>,
     outbound_tx: Producer<OutboundCmd, Multi>,
     wake: Arc<dyn ShardWake>,
+    /// Timeouts are armed only once a stop has started, so before it a visit to an idle shard reads only.
+    stop: Arc<StopBarrier>,
     state: SourceCell<ShardState<H>>,
 }
 
@@ -713,6 +715,7 @@ impl<H: HttpService> ConnGroupSource<H> {
                 frame_control_tx: frame_control_q.producer(),
                 outbound_tx: outbound_q.producer(),
                 wake,
+                stop: Arc::clone(&barrier),
                 state: SourceCell::new(ShardState {
                     config,
                     #[cfg(feature = "tls")]
@@ -850,14 +853,6 @@ impl<H: HttpService> ConnGroupSource<H> {
                     let slot = token.conn_slot() as usize;
                     self.on_stream_state_changed(&mut state, token);
                     touched.push(slot);
-                }
-                ControlEvent::DrainOrStop { immediate } => {
-                    let policy = if immediate {
-                        StopPolicy::immediate()
-                    } else {
-                        state.config.stop_policy
-                    };
-                    self.on_drain_or_stop(&mut state, policy, &mut touched);
                 }
             }
         }
@@ -3548,6 +3543,15 @@ impl<H: HttpService> ConnGroupSource<H> {
 }
 
 impl<H: HttpService> ConnGroupSource<H> {
+    /// Whether no event, command or ready frame is waiting for a pump.
+    fn idle(&self) -> bool {
+        self.events_pending.load(Ordering::Acquire) == 0
+            && self.control_tx.is_empty()
+            && self.frame_control_tx.is_empty()
+            && self.outbound_tx.is_empty()
+            && !self.has_ready_frames.load(Ordering::Acquire)
+    }
+
     /// Whether a timeout is due. The caller holds the key, so no `pump` is inside the state.
     fn deadline_passed(&self) -> bool {
         let state = self.state.enter();
@@ -3582,19 +3586,16 @@ impl<H: HttpService> LatticeSource for ConnGroupSource<H> {
                 Some(cur.saturating_add(demand))
             });
 
+        if self.idle() && !self.stop.stop_started() {
+            return;
+        }
         let Some(downstream) = self.downstream.receiver() else {
             return;
         };
         let Some(mut key) = self.key.take() else {
             return;
         };
-        if self.events_pending.load(Ordering::Acquire) == 0
-            && self.control_tx.is_empty()
-            && self.frame_control_tx.is_empty()
-            && self.outbound_tx.is_empty()
-            && !self.has_ready_frames.load(Ordering::Acquire)
-            && !self.deadline_passed()
-        {
+        if self.idle() && !self.deadline_passed() {
             self.key.home(key);
             return;
         }
@@ -3771,3 +3772,7 @@ fn h1_parse_to_legacy(err: &H1ParseError) -> crate::message::ParseError {
         _ => ParseError::BadRequestLine,
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/server_conn.rs"]
+mod tests;

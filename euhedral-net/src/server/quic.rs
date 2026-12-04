@@ -418,6 +418,8 @@ pub(crate) struct QuicEndpointSource<H: HttpService> {
     frame_control_tx: Producer<ControlEvent, Multi>,
     outbound_tx: Producer<OutboundCmd, Multi>,
     wake: Arc<dyn ShardWake>,
+    /// Whether a timeout is armed in `state`; a visit to an idle endpoint with none reads only.
+    timer_armed: AtomicBool,
     state: SourceCell<QuicState<H>>,
 }
 
@@ -490,6 +492,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
                 frame_control_tx: frame_control_q.producer(),
                 outbound_tx: outbound_q.producer(),
                 wake,
+                timer_armed: AtomicBool::new(false),
                 state: SourceCell::new(QuicState {
                     config,
                     service: Some(service),
@@ -600,14 +603,6 @@ impl<H: HttpService> QuicEndpointSource<H> {
                     self.on_fail_from_frame(&mut state, token, origin);
                 }
                 ControlEvent::StreamStateChanged { .. } => {}
-                ControlEvent::DrainOrStop { immediate } => {
-                    let policy = if immediate {
-                        StopPolicy::immediate()
-                    } else {
-                        state.config.stop_policy
-                    };
-                    self.on_drain_or_stop(&mut state, policy);
-                }
             }
         }
 
@@ -643,6 +638,8 @@ impl<H: HttpService> QuicEndpointSource<H> {
         state.transmits_scratch = transmits;
 
         self.sync_endpoint_timer(&mut state);
+        self.timer_armed
+            .store(state.timeouts.next_deadline().is_some(), Ordering::Release);
 
         // 5. Push ready worker HttpFrames up to banked demand.
         self.dispatch_ready_frames(&mut state);
@@ -1850,6 +1847,15 @@ impl<H: HttpService> QuicEndpointSource<H> {
 }
 
 impl<H: HttpService> QuicEndpointSource<H> {
+    /// Whether no event, command or ready frame is waiting for a pump.
+    fn idle(&self) -> bool {
+        self.events_pending.load(Ordering::Acquire) == 0
+            && self.control_tx.is_empty()
+            && self.frame_control_tx.is_empty()
+            && self.outbound_tx.is_empty()
+            && !self.has_ready_frames.load(Ordering::Acquire)
+    }
+
     /// Whether a timeout is due. The caller holds the key, so no `pump` is inside the state.
     fn deadline_passed(&self) -> bool {
         let state = self.state.enter();
@@ -1884,19 +1890,16 @@ impl<H: HttpService> LatticeSource for QuicEndpointSource<H> {
                 Some(cur.saturating_add(demand))
             });
 
+        if self.idle() && !self.timer_armed.load(Ordering::Acquire) {
+            return;
+        }
         let Some(downstream) = self.downstream.receiver() else {
             return;
         };
         let Some(mut key) = self.key.take() else {
             return;
         };
-        if self.events_pending.load(Ordering::Acquire) == 0
-            && self.control_tx.is_empty()
-            && self.frame_control_tx.is_empty()
-            && self.outbound_tx.is_empty()
-            && !self.has_ready_frames.load(Ordering::Acquire)
-            && !self.deadline_passed()
-        {
+        if self.idle() && !self.deadline_passed() {
             self.key.home(key);
             return;
         }
