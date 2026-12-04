@@ -46,6 +46,7 @@
 )]
 pub mod clock;
 pub mod completions;
+pub(crate) mod graph_work_pool;
 pub mod lake;
 pub mod lane_source;
 pub mod lanes;

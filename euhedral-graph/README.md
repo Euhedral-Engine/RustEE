@@ -105,8 +105,9 @@ lattice, partitions, retire)` (the runtime carries the `Clock` the graph reads),
 waits. A stage can be ordered (`StageSpec::ordered`), take a routing policy (`StageGraphSpec::set_routing_policy`), hold
 itself at a `Gate`, or answer `StageError::Retry` to run again when a lane progressed. A quantum retires through the
 function given to `new` with a `QuantumOutcome` (`Completed`, `Failed`, `DeviceFailed` or `Killed`); `live()` counts the
-quanta not retired. Once `close()` was called, `start` returns the quantum in a `StartError` with
-`GraphError::Closed`; call it after the last quantum retired.
+quanta not retired. After `complete_gracefully()`, `start` returns the quantum in a `StartError` with
+`GraphError::Closed`, quanta already started run to their retirement, and the graph completes with the last one.
+`complete()` ends the graph at once: `start` refuses, and a quantum still running may never retire.
 
 A quantum whose wait a completed `Completions` refuses stays counted in `live()`: complete `Completions` only after
 `live() == 0`.

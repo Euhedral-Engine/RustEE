@@ -199,7 +199,7 @@ impl<D: 'static, F: Deferrable> WorkPool<D, F> {
         self.frames.take(data)
     }
 
-    /// Queues `frame` on `partition`. Hands it back untouched, running nothing on it, when the pool is closed, the
+    /// Queues `frame` on `partition`. Hands it back untouched, running nothing on it, when the pool is complete, the
     /// partition does not exist, or the frame waits on a stream the pool does not have.
     pub fn offer(&self, partition: usize, frame: TypedFrame<F>) -> Result<(), TypedFrame<F>> {
         let Some(source) = self.sources.get(partition) else {
@@ -224,14 +224,15 @@ impl<D: 'static, F: Deferrable> WorkPool<D, F> {
         self.offer(partition, frame)
     }
 
-    /// Refuses all further work and completes every source. Idempotent.
-    pub fn close(&self) {
+    /// Refuses all further offers and completes every source. Idempotent. Nothing is drained and nothing is dropped:
+    /// frames still held stay until the pool is dropped.
+    pub fn complete(&self) {
         for source in &self.sources {
             source.close();
         }
     }
 
-    /// Whether [`close`](Self::close) was called (or the lattice completed the sources).
+    /// Whether [`complete`](Self::complete) was called (or the lattice completed the sources).
     pub fn is_closed(&self) -> bool {
         self.sources.iter().all(|source| source.is_complete())
     }

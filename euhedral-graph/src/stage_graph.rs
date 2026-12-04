@@ -46,8 +46,8 @@
 //!     quantum's stage releasing its pin, a gate failed from outside, the arrival of an external edge, or a drop inside
 //!     another quantum's `retire`. `retire` runs on the thread that took that frame, never inside the call that
 //!     dropped the hold, so a `retire` that panics or drops further references stays on its own frame and a chain of
-//!     quanta that hold one another concludes one frame at a time. A frame the closed graph refuses is dropped, and
-//!     its drop concludes the quantum as failed.
+//!     quanta that hold one another concludes one frame at a time. A frame a completed graph refuses is dropped,
+//!     which strands its quantum.
 //! - **A `retire` that panics.** Java's `conclude` catches it and records it on the quantum. Here the outcome is
 //!   `retire`'s argument, so the quantum has concluded (its run is pooled again and its counts are dropped) when the
 //!   panic leaves it, and the panic is rethrown to the executor that ran the frame that concluded the quantum.
@@ -84,10 +84,11 @@ use euhedral_hardware_utils::affinity;
 
 use crate::clock::Clock;
 use crate::completions::{CompletionRefused, Completions, Ready, Wake};
+use crate::graph_work_pool::GraphWorkPool;
 use crate::lanes::{DeviceQueue, LaneId, LanePool, Marker, RetireCell};
 use crate::sync::{AtomicU64, AtomicUsize, Ordering, Owned};
 use crate::take_all::{Link, Linked, Sealed, TakeAllStack};
-use crate::work_pool::{Deferrable, WorkPool, WorkPoolSpec};
+use crate::work_pool::{Deferrable, Wait as PoolWait, WorkPool, WorkPoolSpec};
 
 /// A stage's index in its [`StageGraphSpec`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -699,7 +700,7 @@ impl fmt::Debug for Gate {
 pub struct GraphRuntime<L: DeviceQueue + ?Sized = dyn DeviceQueue> {
     pub completions: Arc<Completions>,
     pub lanes: Arc<LanePool<L>>,
-    /// The time the graph's work pool reads: [`Clock::wall`], or a stepped clock in a test.
+    /// The time the graph reads: [`Clock::wall`], or a stepped clock in a test.
     pub clock: Clock,
     /// Shared by the runtime's graphs.
     pub retries: Arc<RetryCounts>,
@@ -750,7 +751,7 @@ enum Ends {
 ///
 /// Dropping the last reference of a quantum that ended runs no `retire` on the dropping thread: the quantum concludes in
 /// one pooled frame (and a quantum's state may hold references of earlier quanta, which then conclude in their own
-/// frames, one after another). A frame the closed graph refuses is dropped, and its drop concludes the quantum as failed.
+/// frames, one after another). After `StageGraph::complete`, `retire` may run inside such a drop, or not at all.
 pub struct QuantumRef {
     /// The pinned quantum; taken by the drop, which lets go of one hold.
     run: Option<Arc<dyn Upstream>>,
@@ -818,8 +819,10 @@ pub enum GraphError {
         stage: StageId,
         policy: RoutingPolicy,
     },
-    /// The graph takes no new quantum: it is closed, or its lattice took no sources.
+    /// The graph takes no new quantum: it is complete or completing.
     Closed,
+    /// The graph's work pool could not be built, and why.
+    Pool(String),
 }
 
 impl fmt::Display for GraphError {
@@ -840,6 +843,7 @@ impl fmt::Display for GraphError {
                 stage.0
             ),
             Self::Closed => f.write_str("the graph takes no new quantum"),
+            Self::Pool(why) => write!(f, "the graph's work pool was not built: {why}"),
         }
     }
 }
@@ -960,7 +964,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> fmt::Debug for
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StageGraph")
             .field("stages", &self.core.spec.stages.len())
-            .field("live", &self.core.live.load(Ordering::Relaxed))
+            .field("live", &self.core.pool.live())
             .finish_non_exhaustive()
     }
 }
@@ -980,10 +984,9 @@ struct Core<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
     /// `abandoned` hook may enqueue device work on `home`.
     abandoned_may_enqueue: Box<[bool]>,
     retire: Box<dyn Fn(Q, QuantumOutcome) + Send + Sync>,
-    live: AtomicUsize,
     seeds: AtomicU64,
-    /// The graph's work pool: every frame of every run is taken from it and enters through its router.
-    pool: Arc<GraphPool<Q, L>>,
+    /// Every frame of every run is taken from it and enters through its router; it counts the live quanta.
+    pool: Arc<GraphWorkPool<Work<Q, L>, GraphFrame<Q, L>>>,
     /// Structural counter for unit tests verifying per-stage external-edge traversal complexity.
     #[cfg(test)]
     ext_visits: AtomicUsize,
@@ -1210,7 +1213,7 @@ const POOLED_FRAMES: usize = if cfg!(miri) { 64 } else { 4096 };
 
 impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, L> {
     /// A graph whose frames run on `lattice`: its work pool has `partitions` partitions, each attached for the graph's
-    /// life. Frames are spread over them by routing hash. Close the graph with [`close`](Self::close) when done.
+    /// life. Frames are spread over them by routing hash. End the graph with [`complete`](Self::complete) or [`complete_gracefully`](Self::complete_gracefully).
     ///
     /// `stages[i]` implements `spec.stages()[i]`. `retire` runs once per quantum, in a frame, after its boundary: the
     /// retirement's frame, or for a quantum that touched no lane its own last frame, or else one pooled frame (the
@@ -1272,7 +1275,9 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
             Some(lattice) => WorkPool::attached(lattice, pool_spec),
             None => WorkPool::unattached(pool_spec),
         };
-        let pool = Arc::new(pool.map_err(|_| GraphError::Closed)?);
+        let pool = Arc::new(GraphWorkPool::new(
+            pool.map_err(|why| GraphError::Pool(why.to_string()))?,
+        ));
         let source = match lattice {
             Some(_) => None,
             None => Some(pool.sources()[0].clone() as Arc<dyn LatticeSource>),
@@ -1291,7 +1296,6 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
                 abandoned_may_enqueue,
                 runtime,
                 retire: Box::new(retire),
-                live: AtomicUsize::new(0),
                 seeds: AtomicU64::new(0),
                 pool,
                 #[cfg(test)]
@@ -1319,7 +1323,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
         external: impl IntoIterator<Item = ExternalEdge>,
     ) -> Result<QuantumRef, StartError<Q>> {
         let core = &self.core;
-        if core.pool.is_closed() {
+        if !core.pool.admit() {
             return Err(StartError {
                 quantum,
                 error: GraphError::Closed,
@@ -1333,6 +1337,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
             Ok(edges) => edges,
             Err(error) => {
                 let _ = SharedPool::recycle(&self.runs, run);
+                core.pool.retire();
                 return Err(StartError { quantum, error });
             }
         };
@@ -1340,7 +1345,6 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
         if edges > 0 {
             run.apply_staged_externals();
         }
-        core.live.fetch_add(1, Ordering::AcqRel);
         let roots = core
             .topology
             .roots
@@ -1368,7 +1372,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
 
     /// Quanta started and not yet retired.
     pub fn live(&self) -> usize {
-        self.core.live.load(Ordering::Acquire)
+        self.core.pool.live()
     }
 
     /// The source of a graph made by [`new_unattached`](Self::new_unattached): its frames come out of it. `None` for a
@@ -1377,10 +1381,16 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
         self.source.clone()
     }
 
-    /// Refuses all further work: [`start`](Self::start) returns [`GraphError::Closed`], and a frame of a quantum still
-    /// running is dropped when the graph offers it, which fails that quantum. Idempotent. Thread safe.
-    pub fn close(&self) {
-        self.core.pool.close();
+    /// Ends the graph at once: [`start`](Self::start) returns [`GraphError::Closed`] and a quantum still running is
+    /// stranded: it may never retire. Idempotent. Thread safe.
+    pub fn complete(&self) {
+        self.core.pool.complete();
+    }
+
+    /// Refuses new quanta: [`start`](Self::start) returns [`GraphError::Closed`]. Quanta already started run to their
+    /// retirement, and the graph completes when the last one retires. Idempotent. Thread safe.
+    pub fn complete_gracefully(&self) {
+        self.core.pool.complete_gracefully();
     }
 }
 
@@ -1389,7 +1399,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Core<Q, L> {
         self.seeds.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Queues the frame of `work` through the pool's router. A closed pool hands the frame back: dropping it gives
+    /// Queues the frame of `work` through the pool's router. A completed pool hands the frame back: dropping it gives
     /// its work up.
     fn publish(&self, work: Work<Q, L>) {
         let frame = self.pool.take_frame(work);
@@ -3269,7 +3279,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         let cause = unsafe { self.cause.take() };
         let outcome = cause.unwrap_or(QuantumOutcome::Completed);
         let retired = catch_unwind(AssertUnwindSafe(|| (self.core.retire)(quantum, outcome)));
-        self.core.live.fetch_sub(1, Ordering::AcqRel);
+        self.core.pool.retire();
         self.unbind();
         if let Err(panic) = retired {
             resume_unwind(panic);
@@ -3687,11 +3697,9 @@ struct Work<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> {
 
 /// The one frame type of a graph, pooled: a stage, an arrival, a boundary or a retirement, by its [`Kind`].
 type GraphFrame<Q, L> = StepFrame<GraphStep<Q, L>>;
-type GraphPool<Q, L> = WorkPool<Work<Q, L>, GraphFrame<Q, L>>;
-
 /// Every graph frame is ready when it is offered: waits still go through the completions.
 impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Deferrable for GraphFrame<Q, L> {
-    fn wait(&self) -> Option<crate::work_pool::Wait> {
+    fn wait(&self) -> Option<PoolWait> {
         None
     }
 
@@ -3905,7 +3913,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Stepper for Gr
     }
 }
 
-/// Makes the frames of a graph's work items, for one shard.
+/// Makes the frames of a graph's work items.
 fn frame_factory<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static>(
     recycler: Recycler<GraphFrame<Q, L>>,
 ) -> FrameFactory<Work<Q, L>, GraphFrame<Q, L>> {

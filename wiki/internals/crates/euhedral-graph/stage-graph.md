@@ -44,6 +44,6 @@ Once no frame or external arrival of the quantum can run again (`quiesce`):
 ### 3. Lost Frames, Closed Graphs, and `Lanes at drop`
 
 - **Lost frames:** A frame dropped without ending normally (a panicking marker query, a frame the lattice abandons or fails) fails the quantum -- the stage it worked for, else the device -- and gives its count up, so `live()` returns to 0.
-- **Closed graph:** once the graph is closed, `start` returns the quantum in `StartError` with `GraphError::Closed` and counts nothing.
+- **Completed graph:** once the graph is complete or completing, `start` returns the quantum in `StartError` with `GraphError::Closed` and counts nothing.
 - **Closed `Completions` safety rule:** If `Completions::complete()` was called before `graph.live() == 0`, marker/retirement registrations are refused (`CompletionRefused`) and the graph `mem::forget`s them (`leaked_unreached`) so buffers stay valid under live GPU work, and `live()` remains nonzero. Always drain `graph.live() == 0` before completing `Completions`.
 - **`Lanes at drop` declaration-order guarantee:** `StageGraph`'s shared state declares and drops `GraphRuntime` (holding `Arc<LanePool>`) **before** dropping the stages vector, and each `Run` drops its retry wake-ups before dropping its reference to shared state. Once all `StageGraph` handles and active `Run`s are gone, custom `Stage::drop` implementations execute with zero `Arc<LanePool>` holds retained by the graph.

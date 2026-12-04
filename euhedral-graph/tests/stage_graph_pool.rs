@@ -122,7 +122,7 @@ fn a_graph_attaches_its_partitions_at_build_and_keeps_them_while_idle() {
             "the sources stay attached while the graph idles"
         );
     }
-    graph.close();
+    graph.complete();
     let refused = graph
         .start(9, Arc::new(AtomicBool::new(false)), Vec::new())
         .unwrap_err();

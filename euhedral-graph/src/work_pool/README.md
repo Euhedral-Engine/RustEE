@@ -5,7 +5,7 @@ runs on a lattice worker once it is ready. Thread safe.
 
 | Type | What it is |
 |---|---|
-| `WorkPool<D, F>` | The partitions and their frames. `attached` joins every partition to a lattice; `unattached` leaves the sources to the caller. `offer`, `offer_by_hash`, `take_frame`, `close`. A `FrameSink` too. |
+| `WorkPool<D, F>` | The partitions and their frames. `attached` joins every partition to a lattice; `unattached` leaves the sources to the caller. `offer`, `offer_by_hash`, `take_frame`, `complete`. A `FrameSink` too. |
 | `WorkPoolSpec<D, F>` | Partition count, stream count, `Clock`, frame factory, optional frame capacity and readiness check. |
 | `WorkSource<F>` | The `LatticeSource` of one partition. |
 | `Deferrable` | What a frame implements to wait: `wait()` says on what, `is_ready(now)` says when the wait is over. |
@@ -18,9 +18,9 @@ given, is called once per request and hands back the frames whose work is ready;
 
 `offer_by_hash` queues a frame on the partition its routing hash picks (the high half of the hash times the partition count), so the same hash always picks the same partition. As a `FrameSink`, the pool takes a frame of its own type by its hash and hands back any other frame.
 
-`offer` hands the frame back untouched (nothing of it runs) when the pool is closed, the partition does not exist,
-or the frame waits on a stream the pool does not have. `close` refuses all further work. Frames still held when the
-pool is closed or dropped are dropped, and nothing of them runs.
+`offer` hands the frame back untouched (nothing of it runs) when the pool is complete, the partition does not exist,
+or the frame waits on a stream the pool does not have. `complete` refuses all further work and completes the
+sources. It drains and drops nothing: frames still held stay until the pool is dropped.
 
 ```rust,no_run
 use std::sync::Arc;
@@ -52,6 +52,6 @@ fn run(lattice: &ControlPlaneLattice) {
     let pool = WorkPool::attached(lattice, spec).unwrap();
     let frame = pool.take_frame(());
     pool.offer(1, frame).unwrap();
-    pool.close();
+    pool.complete();
 }
 ```
