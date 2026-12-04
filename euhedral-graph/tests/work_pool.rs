@@ -1,0 +1,656 @@
+//! The work pool as a black box: frames offered to partitions come out of the right source in the right order, waiting
+//! frames are held until their answer, killed frames reach a worker's `do_finally`, and refusals hand the frame back.
+//!
+//! Most tests drive the sources by hand (a receiver that records what is pushed) with a stepped clock; the tests that
+//! need a worker to run a frame start a real lattice (`EUHEDRAL_TEST_CPUS`, default 0,1) and wait on a channel under
+//! a hang deadline.
+
+#![cfg(target_os = "linux")]
+#![allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "test fixtures lock their records and wait on a channel under a hang deadline"
+)]
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use euhedral_core::config::{FragmentConfig, IdlePolicy, LatticeConfig};
+use euhedral_core::control_plane::ControlPlaneLattice;
+use euhedral_core::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
+use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
+use euhedral_core::impls::{BaseCloneableObject, DefaultExecutor, FrameFactory, Recycler};
+use euhedral_graph::testing::StepClock;
+use euhedral_graph::{Clock, Deferrable, Wait, WorkPool, WorkPoolError, WorkPoolSpec};
+use euhedral_hardware_utils::affinity;
+
+const HANG: Duration = Duration::from_secs(30);
+
+type Gauge = Arc<AtomicU64>;
+type Trace = Arc<Mutex<Vec<String>>>;
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ev {
+    Ran(u64),
+    Finally(u64),
+}
+
+/// A frame whose wait the test answers: a stream wait is over once the gauge reaches the marker, a deadline once
+/// the clock reaches it.
+struct Job {
+    id: u64,
+    serial: u64,
+    wait: Option<Wait>,
+    gauge: Gauge,
+    events: Sender<Ev>,
+    recycler: Option<Recycler<Job>>,
+}
+
+impl std::fmt::Debug for Job {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Job").field("id", &self.id).finish()
+    }
+}
+
+impl Frame for Job {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
+        let _ = self.events.send(Ev::Ran(self.id));
+        Ok(())
+    }
+
+    fn do_finally(frame: TypedFrame<Self>) {
+        let (events, id) = (frame.events.clone(), frame.id);
+        Recycler::recycle_owned(frame, |job| job.recycler.as_ref());
+        let _ = events.send(Ev::Finally(id));
+    }
+}
+
+impl Deferrable for Job {
+    fn wait(&self) -> Option<Wait> {
+        self.wait
+    }
+
+    fn is_ready(&self, now: Instant) -> bool {
+        match self.wait {
+            None => true,
+            Some(Wait::Stream { marker, .. }) => marker <= self.gauge.load(Ordering::Acquire),
+            Some(Wait::Until(at)) => now >= at,
+        }
+    }
+}
+
+/// The shared pieces of a test: the stream gauge, the event channel and the frame serials.
+struct Kit {
+    gauge: Gauge,
+    events: Sender<Ev>,
+    seen: Receiver<Ev>,
+    serials: Arc<AtomicU64>,
+}
+
+impl Kit {
+    fn new() -> Self {
+        let (events, seen) = channel();
+        Self {
+            gauge: Arc::new(AtomicU64::new(0)),
+            events,
+            seen,
+            serials: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// A frame, and the switch that kills it.
+    fn frame_with_switch(&self, id: u64, wait: Option<Wait>) -> (TypedFrame<Job>, Arc<AtomicBool>) {
+        let kill = Arc::new(AtomicBool::new(false));
+        let job = Job {
+            id,
+            serial: self.serials.fetch_add(1, Ordering::SeqCst),
+            wait,
+            gauge: self.gauge.clone(),
+            events: self.events.clone(),
+            recycler: None,
+        };
+        let header = FrameHeader::with_kill_switch(id, Some(kill.clone()));
+        (TypedFrame::new(header, job), kill)
+    }
+
+    fn frame(&self, id: u64, wait: Option<Wait>) -> TypedFrame<Job> {
+        self.frame_with_switch(id, wait).0
+    }
+
+    fn spec(&self, partitions: usize, streams: usize, clock: Clock) -> WorkPoolSpec<u64, Job> {
+        let (gauge, events, serials) = (
+            self.gauge.clone(),
+            self.events.clone(),
+            self.serials.clone(),
+        );
+        WorkPoolSpec::new(partitions, streams, clock, move |recycler| {
+            let (gauge, events, serials) = (gauge.clone(), events.clone(), serials.clone());
+            let make_recycler = recycler;
+            FrameFactory::without_origin(
+                move |_, id| {
+                    let job = Job {
+                        id,
+                        serial: serials.fetch_add(1, Ordering::SeqCst),
+                        wait: None,
+                        gauge: gauge.clone(),
+                        events: events.clone(),
+                        recycler: Some(make_recycler.clone()),
+                    };
+                    TypedFrame::new(FrameHeader::new(id), job)
+                },
+                |id, frame| frame.id = id,
+            )
+        })
+    }
+
+    /// The next event a worker made.
+    fn next(&self) -> Ev {
+        self.seen
+            .recv_timeout(HANG)
+            .expect("a worker ran the frame within the hang deadline")
+    }
+}
+
+/// Records what a source pushes: the ids per receiver, and a trace shared by every receiver.
+struct Sink {
+    ids: Mutex<Vec<u64>>,
+    trace: Trace,
+    completes: AtomicU64,
+}
+
+impl Sink {
+    fn new(trace: &Trace) -> Arc<Self> {
+        Arc::new(Self {
+            ids: Mutex::new(Vec::new()),
+            trace: trace.clone(),
+            completes: AtomicU64::new(0),
+        })
+    }
+
+    fn ids(&self) -> Vec<u64> {
+        lock(&self.ids).clone()
+    }
+}
+
+impl LatticeTerminal for Sink {
+    fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
+}
+
+impl LatticeReceiver for Sink {
+    fn push(&self, frame: FrameBox) {
+        let id = frame.header().id_hash();
+        lock(&self.ids).push(id);
+        lock(&self.trace).push(format!("out:{id}"));
+    }
+
+    fn on_complete(&self) {
+        self.completes.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn on_error(&self, _error: Failure) {}
+}
+
+/// An unattached pool whose sources are driven by hand, with a stepped clock.
+struct Rig {
+    kit: Kit,
+    pool: WorkPool<u64, Job>,
+    sinks: Vec<Arc<Sink>>,
+    trace: Trace,
+    step: Arc<StepClock>,
+    clock: Clock,
+}
+
+impl Rig {
+    fn new(partitions: usize, streams: usize) -> Self {
+        Self::build(partitions, streams, |_, spec| spec)
+    }
+
+    fn build(
+        partitions: usize,
+        streams: usize,
+        tune: impl FnOnce(&Kit, WorkPoolSpec<u64, Job>) -> WorkPoolSpec<u64, Job>,
+    ) -> Self {
+        let kit = Kit::new();
+        let step = StepClock::new();
+        let clock = Clock::stepped(step.clone());
+        let pool =
+            WorkPool::unattached(tune(&kit, kit.spec(partitions, streams, clock.clone()))).unwrap();
+        let trace = Trace::default();
+        let sinks: Vec<_> = pool.sources().iter().map(|_| Sink::new(&trace)).collect();
+        for (source, sink) in pool.sources().iter().zip(&sinks) {
+            source.clone().add_downstream(sink.clone());
+        }
+        Self {
+            kit,
+            pool,
+            sinks,
+            trace,
+            step,
+            clock,
+        }
+    }
+
+    fn request(&self, partition: usize) {
+        self.pool.sources()[partition].request(u64::MAX);
+    }
+
+    fn later(&self, delay: Duration) -> Instant {
+        self.clock.epoch() + delay
+    }
+
+    fn trace(&self) -> Vec<String> {
+        lock(&self.trace).clone()
+    }
+}
+
+fn stream(marker: u64) -> Option<Wait> {
+    Some(Wait::Stream { stream: 0, marker })
+}
+
+fn start_lattice() -> Arc<ControlPlaneLattice> {
+    let allowed = affinity::base_mask();
+    let wanted: Vec<usize> = std::env::var("EUHEDRAL_TEST_CPUS")
+        .ok()
+        .map(|v| v.split(',').filter_map(|c| c.trim().parse().ok()).collect())
+        .filter(|v: &Vec<usize>| !v.is_empty())
+        .unwrap_or_else(|| vec![0, 1]);
+    let mut cpus: Vec<usize> = wanted
+        .into_iter()
+        .filter(|&c| allowed.contains(c))
+        .collect();
+    if cpus.is_empty() {
+        cpus = allowed.iter().take(2).collect();
+    }
+    assert!(!cpus.is_empty(), "this process may run on some CPU");
+    let park = Duration::from_micros(100);
+    let idle = IdlePolicy::fixed(park, IdlePolicy::DEFAULT_CONTENTION_HALF_LIFE)
+        .unwrap()
+        .with_unproductive_park(park);
+    let fragment = FragmentConfig::default().with_idle_policy(idle);
+    let mut config = LatticeConfig::new(Arc::new(BaseCloneableObject::new(
+        fragment,
+        DefaultExecutor::new(),
+    )));
+    config.name = "work-pool-test".into();
+    config.shard_name = "work-pool-test".into();
+    config.allowed_cpus = cpus.iter().copied().collect();
+    config.shutdown_timeout = Duration::from_secs(5);
+    config.startup_timeout = Duration::from_secs(10);
+    let lattice = ControlPlaneLattice::new(config).unwrap();
+    lattice.start().unwrap();
+    lattice
+}
+
+#[test]
+fn a_frame_offered_to_a_partition_comes_out_of_that_partitions_source_only() {
+    let rig = Rig::new(3, 0);
+    rig.pool.offer(2, rig.kit.frame(1, None)).unwrap();
+    rig.pool.offer(0, rig.kit.frame(2, None)).unwrap();
+    for partition in 0..3 {
+        rig.request(partition);
+    }
+    assert_eq!(rig.sinks[2].ids(), [1]);
+    assert_eq!(rig.sinks[0].ids(), [2]);
+    assert!(rig.sinks[1].ids().is_empty());
+}
+
+#[test]
+fn ready_frames_come_out_in_offer_order() {
+    let rig = Rig::new(1, 1);
+    for id in [4, 1, 3, 2] {
+        rig.pool.offer(0, rig.kit.frame(id, stream(0))).unwrap();
+    }
+    rig.request(0);
+    assert_eq!(rig.sinks[0].ids(), [4, 1, 3, 2]);
+}
+
+#[test]
+fn a_frame_on_a_stream_is_held_until_the_frame_says_its_wait_is_over() {
+    let rig = Rig::new(1, 2);
+    rig.pool.offer(0, rig.kit.frame(1, stream(5))).unwrap();
+    rig.request(0);
+    assert!(rig.sinks[0].ids().is_empty(), "the marker is not reached");
+    rig.kit.gauge.store(4, Ordering::Release);
+    rig.request(0);
+    assert!(
+        rig.sinks[0].ids().is_empty(),
+        "the marker is still not reached"
+    );
+    rig.kit.gauge.store(5, Ordering::Release);
+    rig.request(0);
+    assert_eq!(rig.sinks[0].ids(), [1]);
+}
+
+#[test]
+fn a_stream_heap_releases_by_marker_and_stops_at_the_first_frame_not_ready() {
+    let rig = Rig::new(1, 1);
+    for (id, marker) in [(30, 3), (10, 1), (20, 2)] {
+        rig.pool
+            .offer(0, rig.kit.frame(id, stream(marker)))
+            .unwrap();
+    }
+    rig.kit.gauge.store(2, Ordering::Release);
+    rig.request(0);
+    assert_eq!(rig.sinks[0].ids(), [10, 20]);
+    rig.kit.gauge.store(3, Ordering::Release);
+    rig.request(0);
+    assert_eq!(rig.sinks[0].ids(), [10, 20, 30]);
+}
+
+#[test]
+fn a_deadline_frame_comes_out_when_the_clock_reaches_it() {
+    let rig = Rig::new(1, 0);
+    let due = rig.later(Duration::from_secs(10));
+    rig.pool
+        .offer(0, rig.kit.frame(1, Some(Wait::Until(due))))
+        .unwrap();
+    rig.request(0);
+    rig.step.advance_by(Duration::from_secs(9));
+    rig.request(0);
+    assert!(rig.sinks[0].ids().is_empty(), "not due yet");
+    rig.step.advance_by(Duration::from_secs(1));
+    rig.request(0);
+    assert_eq!(rig.sinks[0].ids(), [1]);
+}
+
+#[test]
+fn a_visit_releases_the_waiting_frames_before_the_queue_front() {
+    let rig = Rig::new(1, 1);
+    rig.pool.offer(0, rig.kit.frame(1, stream(1))).unwrap();
+    rig.request(0);
+    rig.pool.offer(0, rig.kit.frame(2, None)).unwrap();
+    rig.kit.gauge.store(1, Ordering::Release);
+    rig.request(0);
+    assert_eq!(rig.sinks[0].ids(), [1, 2]);
+}
+
+#[test]
+fn the_readiness_check_runs_once_per_request_between_the_waiting_frames_and_the_queue() {
+    let calls = Arc::new(AtomicU64::new(0));
+    let rig = Rig::build(2, 1, |kit, spec| {
+        let calls = calls.clone();
+        let (gauge, events, serials) = (kit.gauge.clone(), kit.events.clone(), kit.serials.clone());
+        spec.with_readiness(move |partition, emit| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            if partition == 0 {
+                let job = Job {
+                    id: 99,
+                    serial: serials.fetch_add(1, Ordering::SeqCst),
+                    wait: None,
+                    gauge: gauge.clone(),
+                    events: events.clone(),
+                    recycler: None,
+                };
+                emit(TypedFrame::new(FrameHeader::new(99), job));
+            }
+        })
+    });
+    rig.pool.offer(0, rig.kit.frame(1, stream(1))).unwrap();
+    rig.request(0);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        rig.trace(),
+        ["out:99"],
+        "the check's frame goes out; the waiting frame is held"
+    );
+    rig.pool.offer(0, rig.kit.frame(2, None)).unwrap();
+    rig.kit.gauge.store(1, Ordering::Release);
+    rig.request(0);
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "once for the visit");
+    assert_eq!(rig.trace(), ["out:99", "out:1", "out:99", "out:2"]);
+    rig.request(1);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        3,
+        "an empty partition is checked too"
+    );
+}
+
+#[test]
+fn a_pull_never_runs_the_readiness_check() {
+    let calls = Arc::new(AtomicU64::new(0));
+    let rig = Rig::build(1, 0, |_, spec| {
+        let calls = calls.clone();
+        spec.with_readiness(move |_, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+        })
+    });
+    rig.pool.offer(0, rig.kit.frame(1, None)).unwrap();
+    let mut pulled = Vec::new();
+    let taken = rig.pool.sources()[0].pull(
+        &mut |frame| pulled.push(frame.header().id_hash()),
+        &mut |_| false,
+        10,
+    );
+    assert_eq!((taken, pulled), (1, vec![1]));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn without_a_readiness_check_the_visit_is_the_same_minus_that_step() {
+    let rig = Rig::new(1, 1);
+    rig.pool.offer(0, rig.kit.frame(1, stream(1))).unwrap();
+    rig.request(0);
+    rig.pool.offer(0, rig.kit.frame(2, None)).unwrap();
+    rig.kit.gauge.store(1, Ordering::Release);
+    rig.request(0);
+    assert_eq!(rig.trace(), ["out:1", "out:2"]);
+}
+
+#[test]
+fn a_pull_stops_before_the_frame_the_stop_names_and_leaves_it() {
+    let rig = Rig::new(1, 0);
+    for id in [1, 2, 3] {
+        rig.pool.offer(0, rig.kit.frame(id, None)).unwrap();
+    }
+    let source = &rig.pool.sources()[0];
+    let mut pulled = Vec::new();
+    let mut take = |frame: FrameBox| pulled.push(frame.header().id_hash());
+    assert_eq!(
+        source.pull(&mut take, &mut |f| f.header().id_hash() == 2, 10),
+        1
+    );
+    assert_eq!(source.pull(&mut take, &mut |_| false, 10), 2);
+    assert_eq!(pulled, [1, 2, 3]);
+}
+
+#[test]
+fn an_unattached_pool_attaches_nothing_and_its_sources_yield_the_same_frames_by_request_then_pull()
+{
+    let kit = Kit::new();
+    let pool = WorkPool::unattached(kit.spec(1, 0, Clock::wall())).unwrap();
+    for id in 1..=4 {
+        pool.offer(0, kit.frame(id, None)).unwrap();
+    }
+    let source = &pool.sources()[0];
+    source.request(u64::MAX);
+    let mut pulled = Vec::new();
+    assert_eq!(
+        source.pull(
+            &mut |f| pulled.push(f.header().id_hash()),
+            &mut |_| false,
+            2
+        ),
+        2
+    );
+    let sink = Sink::new(&Trace::default());
+    source.clone().add_downstream(sink.clone());
+    source.request(u64::MAX);
+    assert_eq!(pulled, [1, 2]);
+    assert_eq!(sink.ids(), [3, 4]);
+}
+
+#[test]
+fn a_pooled_frame_taken_finished_and_taken_again_is_the_same_frame() {
+    let kit = Kit::new();
+    let lattice = start_lattice();
+    let pool = WorkPool::attached(&lattice, kit.spec(1, 0, Clock::wall())).unwrap();
+    let first = pool.take_frame(7);
+    let serial = first.serial;
+    pool.offer(0, first).unwrap();
+    assert_eq!(kit.next(), Ev::Ran(7));
+    assert_eq!(kit.next(), Ev::Finally(7));
+    let again = pool.take_frame(8);
+    assert_eq!((again.serial, again.id), (serial, 8));
+    pool.close();
+    lattice.close();
+}
+
+#[test]
+fn every_source_stays_attached_across_idle_visits() {
+    let kit = Kit::new();
+    let lattice = start_lattice();
+    let pool = WorkPool::attached(&lattice, kit.spec(3, 0, Clock::wall())).unwrap();
+    for round in 0..2u64 {
+        for partition in 0..3u64 {
+            let id = round * 10 + partition;
+            pool.offer(partition as usize, kit.frame(id, None)).unwrap();
+            assert_eq!(kit.next(), Ev::Ran(id));
+            assert_eq!(kit.next(), Ev::Finally(id));
+        }
+        assert!(pool.sources().iter().all(|source| !source.is_complete()));
+    }
+    pool.close();
+    lattice.close();
+}
+
+#[test]
+fn a_killed_frame_in_the_queue_reaches_a_worker_that_skips_execute_and_runs_do_finally() {
+    let kit = Kit::new();
+    let lattice = start_lattice();
+    let pool = WorkPool::attached(&lattice, kit.spec(2, 1, Clock::wall())).unwrap();
+    let (frame, kill) = kit.frame_with_switch(5, None);
+    kill.store(true, Ordering::Release);
+    pool.offer(1, frame).unwrap();
+    assert_eq!(kit.next(), Ev::Finally(5));
+    pool.close();
+    lattice.close();
+    assert!(kit.seen.try_recv().is_err(), "execute never ran");
+}
+
+#[test]
+fn a_killed_frame_at_a_heap_top_goes_out_for_do_finally() {
+    let rig = Rig::new(1, 1);
+    let (frame, kill) = rig.kit.frame_with_switch(1, stream(9));
+    rig.pool.offer(0, frame).unwrap();
+    rig.request(0);
+    assert!(rig.sinks[0].ids().is_empty(), "held while alive");
+    kill.store(true, Ordering::Release);
+    rig.request(0);
+    assert_eq!(
+        rig.sinks[0].ids(),
+        [1],
+        "out although its marker is not reached"
+    );
+
+    let kit = Kit::new();
+    let lattice = start_lattice();
+    let pool = WorkPool::attached(&lattice, kit.spec(1, 1, Clock::wall())).unwrap();
+    let (frame, kill) = kit.frame_with_switch(2, stream(9));
+    pool.offer(0, frame).unwrap();
+    kill.store(true, Ordering::Release);
+    assert_eq!(kit.next(), Ev::Finally(2));
+    pool.close();
+    lattice.close();
+    assert!(kit.seen.try_recv().is_err(), "execute never ran");
+}
+
+#[test]
+fn a_killed_frame_under_a_top_that_is_not_due_leaves_when_it_reaches_the_top() {
+    let rig = Rig::new(1, 0);
+    let (top, _) = rig
+        .kit
+        .frame_with_switch(1, Some(Wait::Until(rig.later(Duration::from_secs(10)))));
+    let (buried, kill) = rig
+        .kit
+        .frame_with_switch(2, Some(Wait::Until(rig.later(Duration::from_secs(20)))));
+    rig.pool.offer(0, top).unwrap();
+    rig.pool.offer(0, buried).unwrap();
+    rig.request(0);
+    kill.store(true, Ordering::Release);
+    rig.request(0);
+    assert!(
+        rig.sinks[0].ids().is_empty(),
+        "the killed frame is below a top that is not due"
+    );
+    rig.step.advance_by(Duration::from_secs(10));
+    rig.request(0);
+    assert_eq!(
+        rig.sinks[0].ids(),
+        [1, 2],
+        "the top leaves, and the killed frame reaches the top"
+    );
+}
+
+#[test]
+fn an_offer_after_close_hands_the_frame_back_untouched() {
+    let rig = Rig::new(2, 1);
+    rig.pool.close();
+    let frame = rig.kit.frame(3, stream(1));
+    let back = rig.pool.offer(1, frame).unwrap_err();
+    assert_eq!((back.id, back.wait), (3, stream(1)));
+    assert!(rig.kit.seen.try_recv().is_err(), "no lifecycle method ran");
+    rig.request(1);
+    assert!(rig.sinks[1].ids().is_empty());
+}
+
+#[test]
+fn an_offer_to_a_partition_out_of_range_hands_the_frame_back_untouched() {
+    let rig = Rig::new(2, 1);
+    let back = rig.pool.offer(2, rig.kit.frame(3, None)).unwrap_err();
+    assert_eq!(back.id, 3);
+    assert!(rig.kit.seen.try_recv().is_err(), "no lifecycle method ran");
+}
+
+#[test]
+fn an_offer_naming_a_stream_the_pool_does_not_have_hands_the_frame_back_untouched() {
+    let rig = Rig::new(1, 2);
+    let wait = Some(Wait::Stream {
+        stream: 2,
+        marker: 1,
+    });
+    let back = rig.pool.offer(0, rig.kit.frame(3, wait)).unwrap_err();
+    assert_eq!((back.id, back.wait), (3, wait));
+    assert!(rig.kit.seen.try_recv().is_err(), "no lifecycle method ran");
+    rig.pool
+        .offer(
+            0,
+            rig.kit.frame(
+                4,
+                Some(Wait::Stream {
+                    stream: 1,
+                    marker: 0,
+                }),
+            ),
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_pool_with_no_partitions_or_no_frame_capacity_is_refused_at_construction() {
+    let kit = Kit::new();
+    let none = WorkPool::unattached(kit.spec(0, 1, Clock::wall()));
+    assert!(matches!(none, Err(WorkPoolError::NoPartitions)));
+    let no_frames = WorkPool::unattached(kit.spec(1, 1, Clock::wall()).with_frame_capacity(0));
+    assert!(matches!(no_frames, Err(WorkPoolError::FrameCapacity(_))));
+}
+
+#[test]
+fn close_completes_every_source_once_and_is_idempotent() {
+    let rig = Rig::new(3, 0);
+    assert!(!rig.pool.is_closed());
+    rig.pool.close();
+    rig.pool.close();
+    assert!(rig.pool.is_closed());
+    assert!(
+        rig.sinks
+            .iter()
+            .all(|sink| sink.completes.load(Ordering::SeqCst) == 1)
+    );
+}
