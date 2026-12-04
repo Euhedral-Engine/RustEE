@@ -68,7 +68,7 @@ impl RetireSlot {
     pub fn arrive(&self, status: i32) {
         self.status
             .store(u64::from(status as u32), Ordering::Relaxed);
-        for node in self.stack.seal(Sealed::Submitted) {
+        for node in self.stack.seal(Sealed::Delivered) {
             // SAFETY: the seal gave this thread the node, which the parker wrote before its push published it.
             let parked = unsafe { node.as_ref().held.write(Option::take) };
             let (frame, target) = parked.expect("a node in the stack holds its frame");
@@ -110,7 +110,8 @@ impl RetireSlot {
 
     /// Readies the slot for another retirement. Only once the last one arrived and was settled, or never armed.
     pub(crate) fn rearm(&self) {
-        self.stack.reopen();
+        // SAFETY: the caller rearms only once the last arrival was settled (its seal took the nodes), or before any.
+        unsafe { self.stack.reopen() };
     }
 }
 

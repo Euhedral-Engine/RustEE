@@ -1,6 +1,6 @@
 # `euhedral-graph` (Layer 4)
 
-[`euhedral-graph`](../../../../euhedral-graph/src/lib.rs) sits at Layer 4 alongside `euhedral-io`, building on `euhedral-core`, `euhedral-data-structures`, `euhedral-hardware-utils`, and `euhedral-hashing` with `#![deny(unsafe_code)]` (allowing narrow, documented `unsafe` only in `Sequencer` and `stage_graph`). Nothing in the crate spawns a thread or blocks a worker: follow-up work starts either on **submission** (ordering behind a `Marker` on the device timeline) or on **completion** (discovered when a lattice worker executes a source's reusable poll key frame).
+[`euhedral-graph`](../../../../euhedral-graph/src/lib.rs) sits at Layer 4 alongside `euhedral-io`, building on `euhedral-core`, `euhedral-data-structures`, `euhedral-hardware-utils`, and `euhedral-hashing` with `#![deny(unsafe_code)]` (allowing narrow, documented `unsafe` only in `Sequencer`, `stage_graph`, `host_completion`, `retire_slot`, `lane_source` and `testing::lanes`). Nothing in the crate spawns a thread or blocks a worker: follow-up work starts either on **submission** (ordering behind a `Marker` on the device timeline) or on **completion** (discovered when a lattice worker executes a source's reusable poll key frame).
 
 ## Sub-pages
 

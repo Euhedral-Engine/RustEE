@@ -21,11 +21,11 @@
     reason = "the thread that wins the work-in-progress count owns the order's consumer side; a ticket's value is written before its progress word and read after it"
 )]
 
-use crate::sync::{AtomicU8, AtomicUsize, Ordering, UnsafeCell};
+use crate::sync::{AtomicU8, AtomicUsize, Ordering};
 use euhedral_data_structures::atomics::CachePadded;
 use euhedral_data_structures::pool::{PoolCapacityError, PoolRecycler, SharedPool};
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
-use euhedral_data_structures::sync::HotScope;
+use euhedral_data_structures::sync::{HotScope, Owned};
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
@@ -116,7 +116,7 @@ impl fmt::Debug for Progress {
 pub struct Sequencer<E: Entry + Send + 'static> {
     producer: Producer<E, Multi>,
     /// The order's consumer side: used by the thread that holds the work-in-progress count only.
-    consumer: UnsafeCell<Consumer<E, Single>>,
+    consumer: Owned<Consumer<E, Single>>,
     /// The work-in-progress count: the thread that raises it from 0 drains; the others leave their work to it.
     wip: CachePadded<AtomicUsize>,
     drained: Box<dyn Fn(&E) + Send + Sync>,
@@ -156,7 +156,7 @@ impl<E: Entry + Send + 'static> Sequencer<E> {
         let order = MpscQueue::<E>::with_pool(ORDER_CHUNK, ORDER_POOLED);
         Arc::new(Self {
             producer: order.producer(),
-            consumer: UnsafeCell::new(order.consumer()),
+            consumer: Owned::new(order.consumer()),
             wip: CachePadded::new(AtomicUsize::new(0)),
             drained: Box::new(drained),
             tickets,
@@ -197,37 +197,39 @@ impl<E: Entry + Send + 'static> Sequencer<E> {
         let mut missed = 1;
         loop {
             // SAFETY: as above; the access ends before the count is lowered.
-            self.consumer.with_mut(|consumer| {
-                // SAFETY: as above.
-                let consumer = unsafe { &mut *consumer };
-                loop {
-                    let head_ready = catch_unwind(AssertUnwindSafe(|| {
-                        consumer.peek().map(|head| head.ready())
-                    }));
-                    let ready = match head_ready {
-                        Ok(ready) => ready.unwrap_or(false),
-                        Err(payload) => {
-                            // An entry whose `ready` panics is concluded and removed: it would stall the order for good.
+            unsafe {
+                self.consumer.write(|consumer| {
+                    loop {
+                        let head_ready = catch_unwind(AssertUnwindSafe(|| {
+                            consumer.peek().map(|head| head.ready())
+                        }));
+                        let ready = match head_ready {
+                            Ok(ready) => ready.unwrap_or(false),
+                            Err(payload) => {
+                                // An entry whose `ready` panics is concluded and removed: it would stall the order for good.
+                                record(&mut panic, payload);
+                                true
+                            }
+                        };
+                        if !ready {
+                            break;
+                        }
+                        // The entry stays in the order while it concludes, as Java's `finally` polls it afterwards.
+                        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+                            if let Some(head) = consumer.peek() {
+                                (self.drained)(head);
+                            }
+                        })) {
                             record(&mut panic, payload);
-                            true
                         }
-                    };
-                    if !ready {
-                        break;
-                    }
-                    // The entry stays in the order while it concludes, as Java's `finally` polls it afterwards.
-                    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
-                        if let Some(head) = consumer.peek() {
-                            (self.drained)(head);
+                        if let Err(payload) =
+                            catch_unwind(AssertUnwindSafe(|| drop(consumer.poll())))
+                        {
+                            record(&mut panic, payload);
                         }
-                    })) {
-                        record(&mut panic, payload);
                     }
-                    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(consumer.poll()))) {
-                        record(&mut panic, payload);
-                    }
-                }
-            });
+                })
+            };
             missed = self.wip.fetch_sub(missed, Ordering::AcqRel) - missed;
             if missed == 0 {
                 break;
@@ -263,7 +265,7 @@ pub struct Ticket<T> {
     state: AtomicU8,
     /// Written once by the holder before `state` is stored `READY`, taken once by the concluding thread after it
     /// loads `READY`.
-    value: UnsafeCell<Option<T>>,
+    value: Owned<Option<T>>,
 }
 
 // SAFETY: the value is written before the state word (release) and taken after it (acquire), by one thread each,
@@ -283,16 +285,14 @@ impl<T> Ticket<T> {
     pub fn new() -> Self {
         Self {
             state: AtomicU8::new(PENDING),
-            value: UnsafeCell::new(None),
+            value: Owned::new(None),
         }
     }
 
     /// Completes the ticket with `value`. Only the ticket's holder does, once.
     fn complete(&self, value: T) {
-        self.value.with_mut(|slot| {
-            // SAFETY: the holder is the only writer, and the concluding thread reads only after it sees `READY`.
-            unsafe { *slot = Some(value) }
-        });
+        // SAFETY: the holder is the only writer, and the concluding thread reads only after it sees `READY`.
+        unsafe { self.value.write(|slot| *slot = Some(value)) };
         self.state.store(READY, Ordering::Release);
     }
 
@@ -312,7 +312,7 @@ impl<T> Ticket<T> {
             .compare_exchange(READY, TAKEN, Ordering::Acquire, Ordering::Relaxed)
             .ok()?;
         // SAFETY: the value was written before `READY` (acquired above), and the compare-and-set let one caller in.
-        self.value.with_mut(|slot| unsafe { (*slot).take() })
+        unsafe { self.value.write(Option::take) }
     }
 }
 

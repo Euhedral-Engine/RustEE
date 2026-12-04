@@ -40,12 +40,12 @@ fn a_seal_takes_the_nodes_newest_first_and_later_pushes_are_refused() {
     }
     assert_eq!(stack.sealed(), None);
     let taken: Vec<usize> = stack
-        .seal(Sealed::Submitted)
+        .seal(Sealed::Delivered)
         // SAFETY: the node is valid.
         .map(|node| unsafe { node.as_ref().id })
         .collect();
     assert_eq!(taken, [2, 1, 0]);
-    assert_eq!(stack.sealed(), Some(Sealed::Submitted));
+    assert_eq!(stack.sealed(), Some(Sealed::Delivered));
     let late = Box::new(Node {
         link: Link::new(),
         id: 9,
@@ -54,21 +54,22 @@ fn a_seal_takes_the_nodes_newest_first_and_later_pushes_are_refused() {
     let refused = unsafe { stack.push(at(&late)) };
     assert_eq!(
         refused,
-        Err(Sealed::Submitted),
+        Err(Sealed::Delivered),
         "a push after the seal learns why"
     );
     assert_eq!(
-        stack.seal(Sealed::Swept).count(),
+        stack.seal(Sealed::Abandoned).count(),
         0,
         "the first seal stands"
     );
-    assert_eq!(stack.sealed(), Some(Sealed::Submitted));
-    stack.reopen();
+    assert_eq!(stack.sealed(), Some(Sealed::Delivered));
+    // SAFETY: the seal took its nodes and nothing else uses the stack.
+    unsafe { stack.reopen() };
     assert_eq!(stack.sealed(), None);
     // SAFETY: the box is valid and in no stack.
     let pushed = unsafe { stack.push(at(&late)) };
     assert_eq!(pushed, Ok(()));
-    assert_eq!(stack.seal(Sealed::Swept).count(), 1);
+    assert_eq!(stack.seal(Sealed::Abandoned).count(), 1);
 }
 
 /// Eight pushers against one seal: every node is taken or refused, exactly once.
@@ -97,7 +98,7 @@ fn pushes_racing_a_seal_are_either_taken_or_handed_back() {
             .collect();
         let mut seen = vec![0u8; all.len()];
         let mut taken = 0;
-        for node in stack.seal(Sealed::Submitted) {
+        for node in stack.seal(Sealed::Delivered) {
             // SAFETY: the node is valid.
             seen[unsafe { node.as_ref().id }] += 1;
             taken += 1;

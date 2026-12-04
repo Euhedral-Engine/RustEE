@@ -84,9 +84,9 @@ Crucially, `try_claim` uses `Ordering::SeqCst` on **both success and failure** s
 
 ## `TakeAllStack<N>` and `Owned<T>`
 
-In [`euhedral-data-structures`](../crates/euhedral-data-structures.md), used by [`euhedral-graph`](../crates/euhedral-graph/INDEX.md), per-quantum graph execution avoids locks completely (`lock_scanner.rs` forbids even naming `lock` in `stage_graph.rs` and `take_all.rs`):
+In [`euhedral-data-structures`](../crates/euhedral-data-structures/INDEX.md), used by [`euhedral-graph`](../crates/euhedral-graph/INDEX.md), per-quantum graph execution avoids locks completely (`lock_scanner.rs` forbids even naming `lock` in `stage_graph.rs` and `take_all.rs`):
 
-- **[`TakeAllStack<N>`](../../../euhedral-data-structures/src/sync/take_all.rs):** An intrusive Treiber push stack over caller-pooled nodes (`Linked`), terminated by an atomic whole-list swap (`seal(Sealed)`) to one of two provenance-free sentinels: `SUBMITTED` (`1`) or `SWEPT` (`2`).
+- **[`TakeAllStack<N>`](../../../euhedral-data-structures/src/sync/take_all.rs):** An intrusive Treiber push stack over caller-pooled nodes (`Linked`), terminated by an atomic whole-list swap (`seal(Sealed)`) to one of two provenance-free sentinels: `DELIVERED` (`1`) or `ABANDONED` (`2`).
   - `push` loops on `compare_exchange_weak(head, node, Release, Acquire)`, returning `Err(sealed)` untouched if the head already holds a sentinel so late subscribers act immediately.
   - `seal` swaps the head to `sentinel(sealed)` with `Ordering::AcqRel` and returns `Taken<N>`, which reads `node.link()` *before* yielding `NonNull<N>` so the caller can immediately recycle yielded nodes. Because individual nodes are never popped one-by-one while open, the stack is immune to ABA bugs without generation tags.
 - **[`Owned<T>`](../../../euhedral-data-structures/src/sync/owned.rs):** Wraps `std::cell::UnsafeCell<T>` (or `loom::cell::UnsafeCell<T>` under `--cfg loom`) behind closure-scoped `unsafe fn read` and `unsafe fn write` methods. Closure scoping ensures `loom` observes the exact duration of every plain access and flags any missing `Release`/`Acquire` edge in the surrounding atomic arrival or live-hold counters as a data race.

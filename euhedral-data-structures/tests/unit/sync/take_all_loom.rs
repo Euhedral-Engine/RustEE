@@ -43,7 +43,7 @@ fn loom_two_pushes_and_a_seal_account_for_every_node_once() {
             .collect();
         let mut taken = 0;
         let mut ids = 0;
-        for n in stack.seal(Sealed::Submitted) {
+        for n in stack.seal(Sealed::Delivered) {
             taken += 1;
             // SAFETY: the node is valid.
             ids += 1 << unsafe { n.as_ref().id };

@@ -25,26 +25,26 @@ use super::owned::Owned;
 /// Why a stack was sealed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sealed {
-    /// The producer of what the nodes wait for published it.
-    Submitted,
-    /// The producer can never publish it.
-    Swept,
+    /// The producer of what the nodes wait for delivered it.
+    Delivered,
+    /// The producer can never deliver it.
+    Abandoned,
 }
 
-const SUBMITTED: usize = 1;
-const SWEPT: usize = 2;
+const DELIVERED: usize = 1;
+const ABANDONED: usize = 2;
 
 fn sentinel<N>(sealed: Sealed) -> *mut N {
     ptr::without_provenance_mut(match sealed {
-        Sealed::Submitted => SUBMITTED,
-        Sealed::Swept => SWEPT,
+        Sealed::Delivered => DELIVERED,
+        Sealed::Abandoned => ABANDONED,
     })
 }
 
 fn sealed_by<N>(head: *mut N) -> Option<Sealed> {
     match head.addr() {
-        SUBMITTED => Some(Sealed::Submitted),
-        SWEPT => Some(Sealed::Swept),
+        DELIVERED => Some(Sealed::Delivered),
+        ABANDONED => Some(Sealed::Abandoned),
         _ => None,
     }
 }
@@ -92,7 +92,8 @@ impl<N> Default for Link<N> {
 ///
 /// # Safety
 ///
-/// [`link`](Self::link) returns a link that belongs to this node alone and that nothing but the stack uses.
+/// [`link`](Self::link) returns a link that belongs to this node alone and that nothing but the stack uses. It is
+/// called on the pushing thread and on the sealing thread, so it must be safe to call from either.
 pub unsafe trait Linked: Sized {
     /// The node's link to the next node of the stack it is in.
     fn link(&self) -> &Link<Self>;
@@ -112,8 +113,13 @@ impl<N: Linked> TakeAllStack<N> {
         }
     }
 
-    /// Opens the stack again, empty. Only while no thread uses it, and after the seal that closed it took its nodes.
-    pub fn reopen(&self) {
+    /// Opens the stack again, empty.
+    ///
+    /// # Safety
+    ///
+    /// No thread uses the stack meanwhile, no node is in it, and the seal that closed it has taken its nodes (a
+    /// node pushed before the reopen would be lost).
+    pub unsafe fn reopen(&self) {
         self.head.store(ptr::null_mut(), Ordering::Release);
     }
 
@@ -188,6 +194,7 @@ impl<N: Linked> std::fmt::Debug for TakeAllStack<N> {
 
 /// The nodes a [`seal`](TakeAllStack::seal) took, newest first. Each node is yielded after its link was read, so the
 /// receiver of a node may let it go at once.
+#[must_use = "the nodes taken are lost if the list is not iterated"]
 pub struct Taken<N: Linked> {
     next: *mut N,
 }

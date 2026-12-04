@@ -29,7 +29,8 @@
 //! Feature: `testing` adds `testing::FakeDevice` and `testing::StageHarness`. Asynchronous
 //! file and socket I/O (`AsyncIo`) is in `euhedral-io`.
 
-// `Sequencer` and `StageGraph` share state across threads, each with a `// SAFETY:` comment; nowhere else.
+// Modules that need `unsafe` (`Sequencer`, `StageGraph`, `HostCompletion`, `RetireSlot`, `LaneSource`, `testing::lanes`) allow
+// it themselves, each use with a `// SAFETY:` comment; nowhere else.
 #![deny(unsafe_code)]
 #![cfg_attr(
     test,
