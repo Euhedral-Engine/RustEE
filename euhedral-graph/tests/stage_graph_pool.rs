@@ -2,6 +2,10 @@
 //! it idles, and a closed graph refuses to start a quantum.
 
 #![cfg(target_os = "linux")]
+#![allow(
+    clippy::disallowed_methods,
+    reason = "the test waits on a channel under a hang deadline"
+)]
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;

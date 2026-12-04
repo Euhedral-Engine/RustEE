@@ -287,7 +287,10 @@ fn a_frame_the_graph_offers_after_close_is_dropped_plainly_and_its_stage_never_r
     let _ = closer.set(Arc::downgrade(&graph));
     let source = graph.source().unwrap();
     let _ = graph.start(4, alive(), Vec::new());
-    for frame in take_waiting(&[source.clone()]).into_iter().flatten() {
+    for frame in take_waiting(std::slice::from_ref(&source))
+        .into_iter()
+        .flatten()
+    {
         run_frame(frame);
     }
     assert_eq!(*lock(&ran), [4], "the first stage ran and closed the graph");
