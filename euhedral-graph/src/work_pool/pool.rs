@@ -89,7 +89,8 @@ impl<D, F> WorkPoolSpec<D, F> {
     }
 
     /// Frames per queue chunk of each partition, rounded up to a power of two (default 1024; 64 under Miri). A larger
-    /// chunk allocates less often as a backlog grows; a smaller one holds less memory per partition. Building the pool
+    /// chunk allocates less often as a backlog grows; a smaller one holds less memory per partition. The chunk is rounded
+    /// up to a power of two, with a minimum of 2. A very large value reserves that memory up front. Building the pool
     /// refuses 0 and any value above 2^30 with [`WorkPoolError::ChunkSize`].
     pub fn with_chunk_size(mut self, frames: usize) -> Self {
         self.chunk_size = frames;

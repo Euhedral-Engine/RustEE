@@ -150,7 +150,7 @@ impl StageGraphSpec {
 
     /// Sets how many quanta the graph keeps for reuse (default 256; 16 under Miri). A larger value keeps more finished
     /// quanta for the next start; a smaller one returns the rest to the allocator. [`StageGraph::new`] refuses 0 and a
-    /// value too large for a pool with [`GraphError::RunCapacity`].
+    /// value above 2^29 with [`GraphError::RunCapacity`]. A very large value reserves that memory up front.
     pub fn set_pooled_runs(&mut self, runs: usize) -> &mut Self {
         self.pooled_runs = runs;
         self
@@ -158,7 +158,7 @@ impl StageGraphSpec {
 
     /// Sets how many frames the graph's work pool keeps for reuse (default 4096; 64 under Miri). A larger value keeps
     /// more frames for the next publish; a smaller one returns the rest to the allocator. [`StageGraph::new`] refuses 0
-    /// and a value too large for a frame pool with [`GraphError::Pool`].
+    /// and a value above 2^29 with [`GraphError::Pool`]. A very large value reserves that memory up front.
     pub fn set_pooled_frames(&mut self, frames: usize) -> &mut Self {
         self.pooled_frames = frames;
         self
@@ -166,6 +166,7 @@ impl StageGraphSpec {
 
     /// Sets the frames per queue chunk of the graph's work pool, rounded up to a power of two (default 1024; 64 under
     /// Miri). A larger chunk allocates less often as a backlog grows; a smaller one holds less memory per partition.
+    /// The chunk is rounded up to a power of two, with a minimum of 2. A very large value reserves that memory up front.
     /// [`StageGraph::new`] refuses 0 and a value above 2^30 with [`GraphError::Pool`].
     pub fn set_chunk_size(&mut self, frames: usize) -> &mut Self {
         self.chunk_size = frames;
@@ -866,7 +867,7 @@ impl fmt::Display for GraphError {
             }
             Self::Closed => f.write_str("the graph takes no new quantum"),
             Self::Pool(why) => write!(f, "the graph's work pool was not built: {why}"),
-            Self::RunCapacity(error) => write!(f, "the pooled run count is refused: {error:?}"),
+            Self::RunCapacity(error) => write!(f, "the pooled run count is refused: {error}"),
         }
     }
 }
@@ -1232,7 +1233,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
     /// `stages[i]` implements `spec.stages()[i]`. `retire` runs once per quantum, in a frame, after its boundary: the
     /// retirement's frame, or for a quantum that touched no lane its own last frame, or else one pooled frame (the
     /// conclude rule in the module documentation). It never runs inside the call that drops a [`QuantumRef`], except after [`complete`](Self::complete).
-    /// [`GraphError::Pool`] if the work pool cannot be built, and [`GraphError::Closed`] if the lattice took no sources.
+    /// [`GraphError::Pool`] if the work pool cannot be built, [`GraphError::RunCapacity`] if the run count is refused, and [`GraphError::Closed`] if the lattice took no sources.
     pub fn new(
         spec: StageGraphSpec,
         stages: Vec<Arc<dyn Stage<Q, L>>>,
