@@ -48,6 +48,7 @@ pub(crate) mod graph_work_pool;
 pub(crate) mod host_completion;
 pub mod lane_source;
 pub mod lanes;
+pub mod retire_slot;
 pub mod sequencer;
 pub mod stage_graph;
 pub(crate) mod sync;
@@ -64,8 +65,9 @@ pub use lane_source::{
 };
 pub use lanes::{
     ControlError, DeviceQueue, LaneControl, LaneId, LanePool, LanePoolBuilder, Marker, Placement,
-    QueueId, RetireCell,
+    QueueId,
 };
+pub use retire_slot::RetireSlot;
 pub use sequencer::{DEFAULT_TICKETS, Entry, Progress, Sequencer, Slot, Ticket, TicketsRefused};
 pub use stage_graph::{
     DEFAULT_RETRY_BACKSTOP, EdgeKind, ExternalEdge, Gate, GateRef, GraphError, GraphRuntime,

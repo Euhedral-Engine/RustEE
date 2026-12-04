@@ -53,9 +53,9 @@ It builds on [`euhedral-core`](../euhedral-core) (frames), [`euhedral-graph`](..
     `submit_marked` and `submit_marked_after` claim the marker before the work, so a full ring (`Err(Busy)`) is learned before any work is in and a retried
     stage submitted nothing. `submit_marked_after(waits, f)` validates all `waits` up front, so an `Err(Invalid)` or `Err(Busy)` leaves no waits on the
     lane.
-  - **Retirement.** `notify_retired(cell)` stores the status of the work before it in that `RetireCell`, so parties arming on
-    one lane never read each other's retirement. The cell outlives a lane that is dropped first. The continuation that settles the status is a frame
-    (`Completions::after_retired`).
+  - **Retirement.** `notify_retired(slot)` stores the status of the work before it in that `RetireSlot`, so parties arming on
+    one lane never read each other's retirement. The slot outlives a lane that is dropped first. A frame parked in the slot
+    is handed back through the stage graph's work pool when the work retires; nothing polls for it.
   - **Library calls.** `LaneStream::raw_stream()` on the closure's enqueue handle lends the lane's driver stream (a `RawStream<'_, R>`, which is `!Send`, so it stays inside the closure and on the calling thread), for library calls that
     enqueue on a stream of their own accord. What the
     library does with the stream is the caller's contract (see `LaneStream`).
@@ -74,7 +74,7 @@ It builds on [`euhedral-core`](../euhedral-core) (frames), [`euhedral-graph`](..
   - If the device is poisoned, `poll_retired` reports the retirements still outstanding with `POISONED_STATUS`. A status that arrives with no retirement armed
     poisons the device with `Invalid`.
   - **Device-error contract.** Every armed retirement (on an owned `Stream` via `notify_retired` / `arm_retirement` /
-    `retire_into`, or on a shared `Lane` via `LaneControl::notify_retired` and `RetireCell`) delivers **exactly one**
+    `retire_into`, or on a shared `Lane` via `LaneControl::notify_retired` and `RetireSlot`) delivers **exactly one**
     callback or completion, carrying `0` on success or the backend's non-zero device error status on a stream or context
     fault, rather than hanging unanswered. `LaneControl::notify_retired` refuses new arms once the device is poisoned. Both the CUDA backend and the `fake`
     backend uphold this contract.

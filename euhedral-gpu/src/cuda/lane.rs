@@ -1,12 +1,12 @@
 //! A CUDA stream as a shared lane: any worker submits to it through `&self`, as a stage of a graph does.
 //!
 //! The state workers share is atomic (the marker ring, see `ring`); the driver serializes the launches it gets on the
-//! stream. A retirement names the cell its callback fills (see `retire`), so nothing is claimed or queued.
+//! stream. A retirement names the slot its callback fills (see `retire`), so nothing is claimed or queued.
 
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use euhedral_graph::{ControlError, LaneControl, LaneId, Marker, RetireCell};
+use euhedral_graph::{ControlError, LaneControl, LaneId, Marker, RetireSlot};
 
 use crate::api::check_pitched;
 use crate::{
@@ -260,14 +260,14 @@ impl LaneControl for CudaQueue {
         self.await_now(self.raw, marker).map_err(control_error)
     }
 
-    fn notify_retired(&self, cell: &Arc<RetireCell>) -> Result<(), ControlError> {
+    fn notify_retired(&self, slot: &Arc<RetireSlot>) -> Result<(), ControlError> {
         self.gpu.poison.check().map_err(control_error)?;
         let _c = self
             .gpu
             .device()
             .enter()
             .map_err(|e| control_error(from_cuda(e)))?;
-        self.arm_cell(cell).map_err(control_error)
+        self.arm_slot(slot).map_err(control_error)
     }
 
     fn confirm_retired(&self, status: i32) -> Option<ControlError> {

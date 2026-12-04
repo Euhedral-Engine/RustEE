@@ -49,6 +49,7 @@ rust_library(
         [
             "README.md",
             "src/**",
+            "tests/unit/retire_slot.rs",
             "tests/unit/stage_graph.rs",
             "tests/unit/work_pool.rs",
         ],
@@ -82,6 +83,7 @@ rust_library(
         [
             "README.md",
             "src/**",
+            "tests/unit/retire_slot.rs",
             "tests/unit/stage_graph.rs",
             "tests/unit/work_pool.rs",
         ],

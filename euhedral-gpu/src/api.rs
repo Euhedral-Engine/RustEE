@@ -21,7 +21,7 @@
 //! A lane can also be **shared**: [`Stream::shared`] is the handle (a [`Lane`]) that any worker submits to through `&self`,
 //! as a stage of a stage graph does. The owner's `&mut` calls and the lane's `&self` calls make markers by the same
 //! lock-free protocol, so the two may coexist. A shared lane keeps no values and has no retirement channel: each
-//! retirement armed on it names the cell its callback fills ([`LaneControl::notify_retired`]), and what a stage's work
+//! retirement armed on it names the slot its callback fills ([`LaneControl::notify_retired`]), and what a stage's work
 //! reads is held by the stage, released in its `retired` hook.
 //!
 //! In RustEE's model the owner is a lane's `LatticeSource`: the lattice serializes its `request` and `pull`, so
@@ -307,13 +307,14 @@ pub trait Stream: Send + Sized + 'static {
 /// - **Nothing waits, and a refusal comes before the work.** A marker ring that is full, or a slot an awaiter holds,
 ///   answers `Err(Busy)` when the marker is claimed, before anything was submitted: a stage that is told to retry has
 ///   submitted nothing. Once the work is in, the marker is recorded and cannot be refused.
-/// - **Retirement** names its sink: [`LaneControl::notify_retired`] takes the [`RetireCell`](euhedral_graph::RetireCell)
+/// - **Retirement** names its slot: [`LaneControl::notify_retired`] takes the [`RetireSlot`](euhedral_graph::RetireSlot)
 ///   the driver callback stores the status in (Java `notifyRetired(listener)`). Each armed retirement delivers
-///   **exactly one** completion status to its cell, carrying `0` on success or the backend's non-zero device error
-///   status on a stream or context fault rather than hanging unanswered. The callback only fills the cell; the
-///   continuation that finds it filled settles the status with [`LaneControl::confirm_retired`] in a frame, on an
-///   ordinary thread, never in the callback and never in a source's `request` or `pull`. Nothing is claimed or queued
-///   in between, so two parties retiring on one lane never see each other's status.
+///   **exactly one** completion status to its slot, carrying `0` on success or the backend's non-zero device error
+///   status on a stream or context fault rather than hanging unanswered. The callback fills the slot and hands the
+///   frame parked in it back to its graph's pool, and does nothing else; the frame settles the status with
+///   [`LaneControl::confirm_retired`] on an ordinary thread, never in the callback and never in a source's `request`
+///   or `pull`. Nothing is claimed or queued in between, so two parties retiring on one lane never see each other's
+///   status.
 /// - **A shared lane keeps no values.** What a submission's work reads (a host buffer a copy reads) lives in the
 ///   work's own quantum and is released by the stage's retirement hook ([`Stage::retired`](euhedral_graph::Stage::retired),
 ///   Java `StageFrame.retired`), once the quantum's boundary was reached.

@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use euhedral_graph::{ControlError, DeviceQueue, LaneControl, LaneId, Marker, RetireCell};
+use euhedral_graph::{ControlError, DeviceQueue, LaneControl, LaneId, Marker, RetireSlot};
 
 use crate::{
     Args, Gpu, GpuError, GraphHold, Lane, LaneEnqueue, LaneStream, Launch, POISONED_STATUS,
@@ -269,12 +269,12 @@ impl LaneControl for FakeQueue {
         self.await_now(marker).map_err(control_error)
     }
 
-    fn notify_retired(&self, cell: &Arc<RetireCell>) -> Result<(), ControlError> {
+    fn notify_retired(&self, slot: &Arc<RetireSlot>) -> Result<(), ControlError> {
         self.gpu.alive().map_err(control_error)?;
         self.gpu.push(
             self.global(),
             self.lane.0,
-            QOp::Notify { cell: cell.clone() },
+            QOp::Notify { slot: slot.clone() },
         );
         Ok(())
     }

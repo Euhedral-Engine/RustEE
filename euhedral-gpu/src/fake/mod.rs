@@ -5,7 +5,7 @@
 //! run on a bounds-checked fake memory; a kernel fault poisons the device once the host observes it (a marker query, a
 //! retirement's status, a submission), as a CUDA fault does; work behind it never runs and its markers never complete,
 //! while every retirement armed on the faulting stream still delivers exactly one outcome carrying the fault's error
-//! status (both owned-stream tickets/listeners and shared-lane `RetireCell`s).
+//! status (both owned-stream tickets/listeners and shared-lane `RetireSlot`s).
 //!
 //! Two simplifications, both the worse case for a caller. A wait on a marker of a faulted lane never ends, where a real
 //! driver may instead finish the waiting stream's callbacks with an error status. And a submission, a marker or a wait on
@@ -36,7 +36,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, ThreadId};
 
-use euhedral_graph::{LaneId, QueueId, RetireCell};
+use euhedral_graph::{LaneId, QueueId, RetireSlot};
 use euhedral_hardware_utils::affinity;
 
 use crate::retire::RetireSink;
@@ -315,9 +315,9 @@ pub(crate) enum QOp {
         seq: u64,
         sink: Arc<RetireSink>,
     },
-    /// A retirement armed on a shared lane: the device stores its status in the cell the arm named.
+    /// A retirement armed on a shared lane: the device stores its status in the slot the arm named.
     Notify {
-        cell: Arc<RetireCell>,
+        slot: Arc<RetireSlot>,
     },
     /// A time stamp of a timed span's edge: the device's tick when the lane reaches it.
     Stamp {
@@ -337,7 +337,7 @@ pub(crate) struct Queued {
 /// Whom a retirement the device reached tells.
 pub(crate) enum Told {
     Sink(Arc<RetireSink>),
-    Cell(Arc<RetireCell>),
+    Slot(Arc<RetireSlot>),
 }
 
 pub(crate) struct Lane {
@@ -881,7 +881,7 @@ impl FakeGpu {
         // The device only queues the outcome, as a driver's callback would; the stream's owner dispatches it.
         match retire {
             Some((Told::Sink(sink), status)) => sink.push(status),
-            Some((Told::Cell(cell), status)) => cell.arrive(status),
+            Some((Told::Slot(slot), status)) => slot.arrive(status),
             None => {}
         }
         true
@@ -911,7 +911,7 @@ impl FakeGpu {
                     st.record(FakeOp::Retire { lane, seq });
                     Some((Told::Sink(sink), status))
                 }
-                QOp::Notify { cell } => Some((Told::Cell(cell), status)),
+                QOp::Notify { slot } => Some((Told::Slot(slot), status)),
                 _ => None,
             };
         }
@@ -1006,7 +1006,7 @@ impl FakeGpu {
                 st.record(FakeOp::Retire { lane, seq });
                 return Some((Told::Sink(sink), 0));
             }
-            QOp::Notify { cell } => return Some((Told::Cell(cell), 0)),
+            QOp::Notify { slot } => return Some((Told::Slot(slot), 0)),
         };
         if let Err(fault) = outcome {
             st.faulted.get_or_insert(fault.error());

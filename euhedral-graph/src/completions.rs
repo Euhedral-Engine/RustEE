@@ -24,7 +24,8 @@ use euhedral_hashing::hasher_api::mix_with_zero_check;
 use euhedral_core::metrics::Histogram;
 
 use crate::clock::Clock;
-use crate::lanes::{LanePool, Marker, RetireCell, RetireNotify};
+use crate::lanes::{LanePool, Marker};
+use crate::retire_slot::RetireSlot;
 #[cfg(feature = "testing")]
 use crate::testing::StepClock;
 
@@ -36,7 +37,7 @@ const TIMER_FIRED: u8 = 2;
 /// A registration [`Completions`] refused: what the caller passed, untouched. The refusal runs no lifecycle method on
 /// the frame and drops nothing: the caller decides what becomes of it.
 pub struct CompletionRefused<T> {
-    /// What the caller passed, exactly as passed: the frame, with its `Ready`, `RetireCell`, marker or `Pending`
+    /// What the caller passed, exactly as passed: the frame, with its `Ready`, `RetireSlot`, marker or `Pending`
     /// when the method took one (a tuple, frame last), and only the frame for [`Completions::at`].
     pub refused: T,
 }
@@ -162,8 +163,7 @@ pub trait Pending: Send {
 /// order they were registered, for the hand-out. When the frame has run it goes home, and the next `request`
 /// may push it again, but only when there is something to look at, so that a source that only waits reads
 /// unproductive and the worker parks: a registration since the last poll, a timer's deadline (`at`; a timer is not
-/// polled before it), a bell that rang (`after_retired`: the lane's callback rings the source's bell when it fills the
-/// cell, so the wait costs nothing until then), or, for a wait that can only be polled blind (a marker, a `Ready`, a
+/// polled before it), or, for a wait that can only be polled blind (a marker, a retirement slot, a `Ready`, a
 /// `Wake`, a `Pending`), the end of a window of time after an empty poll (16 us, doubling to 100 us:
 /// [`KeyPacing`]). A find ends the window.
 /// If a query panics (a `Ready`, a `Wake`, a `Pending`), its entry is finished without running (or dropped), counted
@@ -192,7 +192,7 @@ pub trait Pending: Send {
 /// promotes the next entry of its chain. This holds for every waiting entry with a frame, chain or not: unordered
 /// entries and timers too, so a cancelled timer an hour out does not occupy the source for the hour. A head that
 /// panics in its query, or whose marker's pool is gone, ends the same way. A cancellation is found by the next visit
-/// of the source (a poll, which a registration or a bell causes): it does not wake the source, and an entry that no
+/// of the source (a poll, which a registration causes): it does not wake the source, and an entry that no
 /// poll visits (one behind a head in a chain) ends when it becomes the head. A [`Pending`] has no frame to cancel.
 /// A cancelled entry is not queried: its `do_finally` may run before its marker is reached, its retirement arrived or
 /// its `Ready` got ready. A consumer whose frame stands
@@ -213,14 +213,14 @@ pub trait Pending: Send {
 ///   waiting or unpulled when the last reference to the source drops are given up (an alive frame goes to the
 ///   source's dead-letter queue as `SourceDropped`, if it has one, and any other frame is dropped plainly; no lifecycle
 ///   method runs) (or leaked and counted in [`leaked_unreached`](Self::leaked_unreached) if
-///   they wait on an unreached marker or an unarrived retirement cell; a [`Pending`] is dropped). Callers
+///   they wait on an unreached marker or an unarrived retirement slot; a [`Pending`] is dropped). Callers
 ///   that want in-flight registrations (such as device markers before dropping a [`LanePool`]) emitted by
 ///   the lattice before shutdown wait for [`pending`](Self::pending) to reach zero before calling
 ///   `complete`, though `complete` itself does not require it.
 /// - Entries behind the `Closed` marker (registrations that raced `complete` before the flag was visible)
 ///   are canceled by the next poll ([`reap`](Self::reap): the poll frame, or a registration's own sweep) or
 ///   by the last drop of the source, given up the same way (again leaking unreached
-///   markers and unarrived retirement cells, and dropping [`Pending`]). That cancellation does not panic:
+///   markers and unarrived retirement slots, and dropping [`Pending`]). That cancellation does not panic:
 ///   only the polling or dropping thread sees it, and it cannot tell a misuse from a poll that was late. A
 ///   `request` or `pull` of a completed source cancels nothing (it runs no application code of its own).
 ///
@@ -268,9 +268,8 @@ pub struct Completions {
     key: KeySlot<PollFrame>,
     /// The back-off of the poll frame while it polls blind (see [`KeyPacing`]).
     pacing: KeyPacing,
-    /// The things that give the poll frame something new to look at: a registration (counted after it is queued) and a
-    /// bell that rang (a retirement callback that filled its cell and pushed its slot). Shared with the cells that ring it.
-    events: Arc<RetireNotify>,
+    /// What gives the poll frame something new to look at: a registration, counted after it is queued.
+    events: AtomicU64,
     /// Weak self-handle handed to [`TimerHandle`]s created by [`at`](Self::at).
     self_weak: Weak<Self>,
     /// Monotonic identifier assigned to each timer registered via [`at`](Self::at).
@@ -280,7 +279,7 @@ pub struct Completions {
     /// The earliest deadline of the timers waiting (`u64::MAX`: none), as the last poll saw them or a registration
     /// lowered it. A timer needs no polling before its deadline.
     next_at: AtomicU64,
-    /// Some waiting entry can only be polled blind (a query that has no deadline and rings no bell).
+    /// Some waiting entry can only be polled blind (a query that has no deadline).
     blind: AtomicBool,
     /// Entries whose query panicked: given up (their frame) or dropped, and counted.
     panicked: AtomicUsize,
@@ -293,8 +292,6 @@ pub struct Completions {
     reap_timer_peeks: AtomicUsize,
     #[cfg(test)]
     reap_timer_pops: AtomicUsize,
-    #[cfg(test)]
-    reap_retired_checks: AtomicUsize,
     #[cfg(test)]
     reap_killable_visits: AtomicUsize,
 }
@@ -312,8 +309,6 @@ enum Slot {
 /// What only the polling side touches.
 struct Poll {
     consumer: Consumer<Slot, Single>,
-    /// Slab slot indices pushed by `RetireCell::arrive` for `O(1)` retirement wakeup.
-    arrived_retirements: Consumer<usize, Single>,
     /// Drained from the queue, oldest first, and not yet found completed: the heads of the chains and the
     /// operations that have no chain.
     lists: Lists,
@@ -330,10 +325,7 @@ enum ActiveKind {
     Chained,
     /// Active timer stored in `timer_heap` (also in `killable` if its frame has a kill switch).
     Timer,
-    /// Active `Waits::Retired` watched via [`RetireNotify`] (also in `killable` if its frame has a
-    /// kill switch).
-    RetiredWatched,
-    /// Active entry polled on each reap (`Ready`, `Wake`, `Marker`, `Pending`, or blind `Retired`),
+    /// Active entry polled on each reap (`Ready`, `Wake`, `Marker`, `Retired` or `Pending`),
     /// linked in `polled` (or transiently in `deferred_polled` during a reap).
     Polled,
     /// Unlinked from its active structure and queued in `due_scratch` to be emitted during the
@@ -349,8 +341,7 @@ struct EntryNode {
     /// Link for `polled` / `deferred_polled` (when `Polled`) or its chain's tail list (when
     /// `Chained`). Never linked into both at once.
     primary: ListLink,
-    /// Link for `killable` (used only for `Timer` and `RetiredWatched` entries whose frame carries
-    /// a kill switch).
+    /// Link for `killable` (used only for `Timer` entries whose frame carries a kill switch).
     killable: ListLink,
 }
 
@@ -360,12 +351,9 @@ struct EntryNode {
 ///   their chain's head (`chains[chain]`); only the head is active, and when it finishes the next
 ///   entry is promoted and evaluated in the same scan.
 /// - Active timers (`Waits::At`) live in `timer_heap` (`O(1)` `next_at`, `O(k log T)` due pops).
-/// - Active claimed retirements (`Waits::Retired` whose cell notifies this source) live in
-///   `RetiredWatched` and wake via `arrived_retirements` in `O(1)` per arrival.
-/// - Active blind-polled entries (`Ready`, `Wake`, `Marker`, `Pending`, or unclaimed `Retired`)
+/// - Active blind-polled entries (`Ready`, `Wake`, `Marker`, `Retired`, `Pending`)
 ///   live in `polled`, with `O(1)` intrusive unlink on completion.
-/// - Only `Timer` and `RetiredWatched` entries carrying a kill switch join `killable`, so plain
-///   timers and retirements are never scanned while unready.
+/// - Only `Timer` entries carrying a kill switch join `killable`, so plain timers are never scanned while unready.
 struct Lists {
     slab: Slab<EntryNode>,
     polled: ListHead,
@@ -378,8 +366,6 @@ struct Lists {
     next_seq: u64,
     /// Reusable buffer of `(seq, slot)` ready non-polled entries for the current reap.
     due_scratch: Vec<(u64, usize)>,
-    /// Slots of `RetiredWatched` entries whose cell had already arrived when watched.
-    ready_retired: Vec<usize>,
 }
 
 const INITIAL_REAP_SCRATCH: usize = 16;
@@ -396,13 +382,12 @@ impl Lists {
             chains: HashMap::new(),
             next_seq: 0,
             due_scratch: Vec::with_capacity(INITIAL_REAP_SCRATCH),
-            ready_retired: Vec::with_capacity(INITIAL_REAP_SCRATCH),
         }
     }
 
     /// Puts a registration behind its chain's last entry, or activates it as a head (or an entry
     /// without a chain).
-    fn enqueue(&mut self, waiting: Waiting, notify: &Arc<RetireNotify>) {
+    fn enqueue(&mut self, waiting: Waiting) {
         let seq = self.next_seq;
         self.next_seq += 1;
         let chain = waiting.what.chain();
@@ -414,13 +399,13 @@ impl Lists {
             killable: ListLink::new(),
         });
         let Some(chain) = chain else {
-            self.activate(slot, notify);
+            self.activate(slot);
             return;
         };
         match self.chains.entry(chain) {
             Entry::Vacant(vacant) => {
                 vacant.insert(ListHead::new());
-                self.activate(slot, notify);
+                self.activate(slot);
             }
             Entry::Occupied(mut occupied) => {
                 let linked = occupied
@@ -432,15 +417,11 @@ impl Lists {
     }
 
     /// Activates `slot` into the structure matching its wait kind.
-    fn activate(&mut self, slot: usize, notify: &Arc<RetireNotify>) {
+    fn activate(&mut self, slot: usize) {
         enum Target {
             Timer {
                 deadline: Instant,
                 timer_id: u64,
-                killable: bool,
-            },
-            RetiredWatched {
-                already_arrived: bool,
                 killable: bool,
             },
             Polled,
@@ -456,14 +437,6 @@ impl Lists {
                 deadline: *deadline,
                 timer_id: *timer_id,
                 killable: frame.header().kill_switch().is_some(),
-            },
-            Waits::Retired(cell, frame) if cell.rings(notify) => match cell.watch(slot) {
-                Ok(already_arrived) => Target::RetiredWatched {
-                    already_arrived,
-                    killable: frame.header().kill_switch().is_some(),
-                },
-                // Another active slot in this source is already watching this cell: poll blind.
-                Err(()) => Target::Polled,
             },
             _ => Target::Polled,
         };
@@ -484,21 +457,6 @@ impl Lists {
                         .killable
                         .push_back(&mut self.slab, slot, |node| &mut node.killable);
                     debug_assert!(linked, "fresh killable timer must link cleanly");
-                }
-            }
-            Target::RetiredWatched {
-                already_arrived,
-                killable,
-            } => {
-                self.slab[slot].kind = ActiveKind::RetiredWatched;
-                if killable {
-                    let linked = self
-                        .killable
-                        .push_back(&mut self.slab, slot, |node| &mut node.killable);
-                    debug_assert!(linked, "fresh killable retirement must link cleanly");
-                }
-                if already_arrived {
-                    self.ready_retired.push(slot);
                 }
             }
             Target::Polled => {
@@ -559,15 +517,9 @@ impl Lists {
         self.timer_heap.clear();
         self.timers_by_id.clear();
         self.due_scratch.clear();
-        self.ready_retired.clear();
 
         let mut remaining: Vec<(u64, Waits)> = Vec::with_capacity(self.slab.len());
-        for (slot, node) in self.slab.drain() {
-            if node.kind == ActiveKind::RetiredWatched
-                && let Waits::Retired(cell, _) = &node.waiting.what
-            {
-                cell.unwatch(slot);
-            }
+        for (_, node) in self.slab.drain() {
             remaining.push((node.seq, node.waiting.what));
         }
         remaining.sort_unstable_by_key(|(seq, _)| *seq);
@@ -603,8 +555,8 @@ enum Waits {
     /// A condition its owner keeps (see [`Wake`]).
     Wake(Arc<dyn Wake>, FrameBox),
     Marker(Marker, FrameBox),
-    /// A lane's retirement callback, named by the cell it fills.
-    Retired(Arc<RetireCell>, FrameBox),
+    /// A lane's retirement callback, named by the slot it fills.
+    Retired(Arc<RetireSlot>, FrameBox),
     At {
         deadline: Instant,
         frame: FrameBox,
@@ -786,9 +738,8 @@ impl Drop for Completions {
     /// user-object drop runs inside `catch_unwind` (with panic-payload drops caught too), so one
     /// panicking entry never skips the rest and never aborts an active unwind.
     fn drop(&mut self) {
-        let events = &self.events;
         let poll = self.poll.get_mut();
-        let mut ends = Self::absorb(poll, events);
+        let mut ends = Self::absorb(poll);
         poll.lists.take_all(&mut ends);
         for what in ends {
             self.cancel(what, Some(DeadLetterReason::SourceDropped));
@@ -874,9 +825,9 @@ impl Completions {
 
     /// A source with no device lanes: for a program with no device open (or between closing one and opening the
     /// next) that still runs frames at deadlines ([`at`](Self::at)), polls its own pending work
-    /// ([`register`](Self::register), [`after`](Self::after)) and waits on retirement cells
-    /// ([`after_retired`](Self::after_retired), whose cell is filled by whoever armed it). It has no marker to poll, so
-    /// [`after_marker`](Self::after_marker) refuses its frame (see there). Everything else, the poll frame, the bell
+    /// ([`register`](Self::register), [`after`](Self::after)) and waits on retirement slots
+    /// ([`after_retired`](Self::after_retired), whose slot is filled by whoever armed it). It has no marker to poll, so
+    /// [`after_marker`](Self::after_marker) refuses its frame (see there). Everything else, the poll frame
     /// and the reap, is as on a source built by [`new`](Self::new).
     pub fn without_lanes() -> Arc<Self> {
         Self::build(None, Clock::wall(), None)
@@ -914,14 +865,12 @@ impl Completions {
         dead_letters: Option<DeadLetterHandle>,
     ) -> Arc<Self> {
         let queue: MpscQueue<Slot> = MpscQueue::with_pool(INCOMING_CHUNK, 2);
-        let arrived: MpscQueue<usize> = MpscQueue::with_pool(INCOMING_CHUNK, 2);
         let ready: SpscQueue<FrameBox> = SpscQueue::with_pool(INCOMING_CHUNK, 2);
         Arc::new_cyclic(|me| Self {
             lanes,
             incoming: queue.producer(),
             poll: SourceCell::new(Poll {
                 consumer: queue.consumer(),
-                arrived_retirements: arrived.consumer(),
                 lists: Lists::new(),
                 closed: false,
                 ready: ready.producer(),
@@ -941,7 +890,7 @@ impl Completions {
             lateness: Histogram::new(),
             key: KeySlot::with_key(PollFrame::new(me.clone())),
             pacing: KeyPacing::new(),
-            events: Arc::new(RetireNotify::new(arrived.producer())),
+            events: AtomicU64::new(0),
             self_weak: me.clone(),
             next_timer_id: AtomicU64::new(0),
             clock,
@@ -955,8 +904,6 @@ impl Completions {
             reap_timer_peeks: AtomicUsize::new(0),
             #[cfg(test)]
             reap_timer_pops: AtomicUsize::new(0),
-            #[cfg(test)]
-            reap_retired_checks: AtomicUsize::new(0),
             #[cfg(test)]
             reap_killable_visits: AtomicUsize::new(0),
         })
@@ -1039,7 +986,7 @@ impl Completions {
                     },
                 )
             }
-            Waits::Retired(cell, _) => !cell.arrived(),
+            Waits::Retired(slot, _) => !slot.arrived(),
             _ => false,
         };
         if unreached {
@@ -1081,7 +1028,7 @@ impl Completions {
     /// Moves what landed in the queue into `poll.lists`, processes `CancelTimer` slots, and takes
     /// out what landed behind the `Closed` marker or was canceled before entering `poll.lists`.
     /// Returns the entries to cancel.
-    fn absorb(poll: &mut Poll, notify: &Arc<RetireNotify>) -> Vec<Waits> {
+    fn absorb(poll: &mut Poll) -> Vec<Waits> {
         let Poll {
             consumer,
             lists,
@@ -1104,7 +1051,7 @@ impl Completions {
                     canceled.push(entry.what);
                     return;
                 }
-                lists.enqueue(entry, notify);
+                lists.enqueue(entry);
             }
         });
         canceled
@@ -1145,7 +1092,7 @@ impl Completions {
                 poll.release_seq_cst();
                 continue;
             }
-            let late = Self::absorb(&mut poll, &self.events);
+            let late = Self::absorb(&mut poll);
             self.cancel_late(late);
             poll.release_seq_cst();
         }
@@ -1217,9 +1164,9 @@ impl Completions {
             .unwrap_or(u64::MAX - 1)
     }
 
-    /// Whether there is something to look at now: an event since the last poll started (a registration, a bell), a
+    /// Whether there is something to look at now: an event since the last poll started (a registration), a
     /// timer's deadline, or, for entries that can only be polled blind, the end of the back-off window. Nothing else
-    /// is: an entry that waits for a bell, or for a deadline not yet reached, is not polled. One clock read, and only
+    /// is: an entry that waits for a deadline not yet reached is not polled. One clock read, and only
     /// while a timer or a blind entry waits.
     fn poll_due(&self) -> bool {
         if self.pacing.fresh(self.events.load(Ordering::Acquire)) {
@@ -1316,28 +1263,27 @@ impl Completions {
         Ok(())
     }
 
-    /// Emits `frame` once a lane's retirement callback filled `cell` (see
+    /// Emits `frame` once a lane's retirement callback filled `slot` (see
     /// [`LaneControl::notify_retired`](crate::LaneControl::notify_retired)): the work submitted before the retirement was
-    /// armed has ended, and `cell` holds its status. Nothing is allocated: the registration holds a clone of the `Arc`.
-    /// A source dropped before the callback arrived leaks the registration, as it does for a marker not reached.
+    /// armed has ended, and `slot` holds its status. Nothing is allocated: the registration holds a clone of the `Arc`.
+    /// A source dropped before the callback arrived leaks the registration, as it does for a marker not reached. Use it
+    /// for a frame that must leave in order with others on the source's chain: a frame that needs no order is better
+    /// parked in the slot (`RetireSlot::park`), where the callback hands it on.
     ///
     /// # Errors
     ///
-    /// Refused once the source is complete: `cell` and `frame` come back untouched, and the cell is not rung.
+    /// Refused once the source is complete: `slot` and `frame` come back untouched.
     pub fn after_retired(
         &self,
-        cell: Arc<RetireCell>,
+        slot: Arc<RetireSlot>,
         frame: FrameBox,
-    ) -> Result<(), CompletionRefused<(Arc<RetireCell>, FrameBox)>> {
+    ) -> Result<(), CompletionRefused<(Arc<RetireSlot>, FrameBox)>> {
         if self.refusal() {
             return Err(CompletionRefused {
-                refused: (cell, frame),
+                refused: (slot, frame),
             });
         }
-        // The callback rings this source's bell when it fills the cell: the wait costs nothing until then. (A cell
-        // another source claimed is polled blind.) One look follows from the registration itself.
-        cell.ring(&self.events);
-        self.add(Waits::Retired(cell, frame));
+        self.add(Waits::Retired(slot, frame));
         Ok(())
     }
 
@@ -1421,10 +1367,7 @@ impl Completions {
     /// Each sample is the time from the earliest instant the source could have seen the wait done to
     /// the poll that found it done (its emission is queued then):
     /// - a timer ([`at`](Self::at)): from its deadline. Exact.
-    /// - a lane's retirement ([`after_retired`](Self::after_retired)): from the callback's arrival
-    ///   (the instant [`RetireCell::arrive`] began). Exact, whether the cell rings this source's bell or
-    ///   is polled blind. The wait itself is not counted.
-    /// - a marker, a [`Ready`], a `Wake`, a [`Pending`]: from the last look that found it in flight
+    /// - a marker, a lane's retirement ([`after_retired`](Self::after_retired)), a [`Ready`], a `Wake`, a [`Pending`]: from the last look that found it in flight
     ///   (its registration if there was none). An upper bound: the completion happened somewhere
     ///   after that look, and these are polled blind, so while a worker visits the source it is at most the blind-poll window
     ///   (16 to 100 us); with no visit it is the time since the last one.
@@ -1471,17 +1414,10 @@ impl Completions {
 
     /// [`reap`](Self::reap) by the holder of the claim.
     fn reap_entered(&self, poll: &mut SourceGuard<'_, Poll>) -> usize {
-        let late = Self::absorb(poll, &self.events);
+        let late = Self::absorb(poll);
         self.cancel_late(late);
-        let Poll {
-            lists,
-            ready,
-            arrived_retirements,
-            ..
-        } = &mut **poll;
+        let Poll { lists, ready, .. } = &mut **poll;
         if lists.slab.is_empty() {
-            arrived_retirements.drain_all(|_| {});
-            lists.ready_retired.clear();
             self.next_at.store(u64::MAX, Ordering::Relaxed);
             self.blind.store(false, Ordering::Relaxed);
             return 0;
@@ -1490,7 +1426,7 @@ impl Completions {
         let mut queued = 0;
 
         // 1. Collect due non-polled active entries into `lists.due_scratch` without scanning
-        //    future plain timers or unarrived plain retirements.
+        //    future plain timers.
         lists.due_scratch.clear();
 
         // (a) Pop only due timers (`deadline <= now`) from `timer_heap`: O(k log T).
@@ -1540,41 +1476,7 @@ impl Completions {
             lists.due_scratch.push((lists.slab[slot].seq, slot));
         }
 
-        // (b) Drain arrived watched retirements in O(1) per arrival without scanning unarrived
-        //     `Waits::Retired` entries.
-        let mut collect_arrived_retired = |slot: usize| {
-            let Some(node) = lists.slab.get(slot) else {
-                return;
-            };
-            if node.kind != ActiveKind::RetiredWatched {
-                return;
-            }
-            let Waits::Retired(cell, _) = &node.waiting.what else {
-                unreachable!("RetiredWatched slot must hold Waits::Retired");
-            };
-            #[cfg(test)]
-            self.reap_retired_checks.fetch_add(1, Ordering::Relaxed);
-            if !cell.arrived() {
-                return;
-            }
-            cell.unwatch(slot);
-            if lists.slab[slot].killable.is_linked() {
-                let ok = lists
-                    .killable
-                    .unlink(&mut lists.slab, slot, |node| &mut node.killable);
-                debug_assert!(ok, "linked killable retirement must unlink cleanly");
-            }
-            lists.slab[slot].kind = ActiveKind::Settling;
-            lists.due_scratch.push((lists.slab[slot].seq, slot));
-        };
-        for idx in 0..lists.ready_retired.len() {
-            let slot = lists.ready_retired[idx];
-            collect_arrived_retired(slot);
-        }
-        lists.ready_retired.clear();
-        arrived_retirements.drain_all(collect_arrived_retired);
-
-        // (c) Check kill-switch-bearing timers and watched retirements only (plain entries are
+        // (b) Check kill-switch-bearing timers only (plain entries are
         //     never linked here).
         let mut kill_cursor = lists.killable.front();
         while let Some(slot) = kill_cursor {
@@ -1618,12 +1520,7 @@ impl Completions {
                             continue;
                         }
                     }
-                    ActiveKind::RetiredWatched => {
-                        if let Waits::Retired(cell, _) = &lists.slab[slot].waiting.what {
-                            cell.unwatch(slot);
-                        }
-                    }
-                    _ => unreachable!("only Timer and RetiredWatched entries live in killable"),
+                    _ => unreachable!("only Timer entries live in killable"),
                 }
                 lists.slab[slot].kind = ActiveKind::Settling;
                 lists.due_scratch.push((lists.slab[slot].seq, slot));
@@ -1684,7 +1581,7 @@ impl Completions {
         queued
     }
 
-    /// Emits a `Settling` slot (due timer, arrived watched retirement, or killed timer/retirement)
+    /// Emits a `Settling` slot (due timer or killed timer)
     /// and evaluates any promoted chain successors in the same scan.
     fn settle_ready_slot(
         &self,
@@ -1806,37 +1703,6 @@ impl Completions {
                 queued += 1;
                 continue;
             }
-            // A promoted `Waits::Retired` claimed by this source installs its watch atomically so
-            // it never enters `polled` (keeping `blind` false while waiting on a bell).
-            if let Waits::Retired(cell, frame) = &lists.slab[slot].waiting.what
-                && cell.rings(&self.events)
-            {
-                let killable = frame.header().kill_switch().is_some();
-                match cell.watch(slot) {
-                    Ok(true) => {
-                        let node = lists.slab.remove(slot).expect("promoted slot must exist");
-                        self.emit_waiting(ready, node.waiting, None, now);
-                        queued += 1;
-                        continue;
-                    }
-                    Ok(false) => {
-                        lists.slab[slot].waiting.last_seen = now;
-                        lists.slab[slot].kind = ActiveKind::RetiredWatched;
-                        if killable {
-                            let linked = lists
-                                .killable
-                                .push_back(&mut lists.slab, slot, |node| &mut node.killable);
-                            debug_assert!(linked, "promoted killable retirement must link cleanly");
-                        }
-                        break;
-                    }
-                    Err(()) => {
-                        // Duplicate cell already watched by another active entry: fall through to
-                        // blind polling below.
-                    }
-                }
-            }
-
             let mut pool: Option<Option<Arc<LanePool>>> = None;
             let pool_gone = matches!(lists.slab[slot].waiting.what, Waits::Marker(..))
                 && pool.get_or_insert_with(|| self.pool()).is_none();
@@ -1898,7 +1764,7 @@ impl Completions {
                     .is_some_and(|pool| pool.reached(*marker)),
                 None,
             ),
-            Waits::Retired(cell, _) => (cell.arrived(), None),
+            Waits::Retired(slot, _) => (slot.arrived(), None),
             Waits::At { deadline, .. } => (now >= *deadline, None),
             Waits::Pending(pending) => {
                 let yielded = pending.poll();
@@ -1936,7 +1802,7 @@ impl Completions {
             }
             Waits::Marker(_, frame) => (frame, last_seen),
             // The callback's arrival, not the last look: a cell that rings is not polled before it.
-            Waits::Retired(cell, frame) => (frame, cell.arrived_at().unwrap_or(last_seen)),
+            Waits::Retired(_, frame) => (frame, last_seen),
             Waits::At {
                 deadline, frame, ..
             } => (frame, deadline),
@@ -2055,7 +1921,7 @@ impl LatticeSource for Completions {
     /// the `Closed` marker stay pending until polled by hand (`reap` and `pull`) or canceled when the
     /// last reference to the source drops (their frames are given up: sent to the source's dead-letter queue
     /// while alive, else dropped plainly, with no lifecycle method run; unreached markers and unarrived
-    /// retirement cells are leaked, and a `Pending` is dropped). Entries behind the `Closed` marker
+    /// retirement slots are leaked, and a `Pending` is dropped). Entries behind the `Closed` marker
     /// (registrations that raced `complete`) end the same way by the next poll (`reap`), a sweep, or the
     /// last drop. Registering *after*
     /// `complete` is visible is refused: the registration method returns the frame and its inputs in a
@@ -2481,32 +2347,6 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_held_behind_its_chains_head_costs_no_polling() {
-        let (completions, _rig) = setup();
-        let hands = Arc::new(Hands::default());
-        completions.clone().add_downstream(hands.clone());
-        let ran = Arc::new(Mutex::new(Vec::new()));
-        let cell = Arc::new(RetireCell::new());
-        // The head waits for a bell; the entry behind it could only be polled blind, and is not looked at.
-        completions
-            .after_retired(cell.clone(), linked(7, 1, &ran))
-            .unwrap();
-        completions
-            .after(Box::new(Token::default()), linked(7, 2, &ran))
-            .unwrap();
-        completions.request(8);
-        assert_eq!(hands.run(), 1, "one look, from the registration");
-        for visit in 0..20_000 {
-            if visit % 2 == 0 {
-                completions.pull(&mut |_| panic!("nothing is ready"), &mut |_| false, 8);
-            } else {
-                completions.request(8);
-            }
-            assert_eq!(hands.kept(), 0, "a held entry asks for no polls");
-        }
-    }
-
-    #[test]
     fn an_operation_that_has_no_frame_yet_is_outside_the_chains() {
         struct Yields(Arc<Mutex<Vec<u64>>>, bool);
         impl Pending for Yields {
@@ -2729,51 +2569,6 @@ mod tests {
         let after = Instant::now();
         let (_, _, max) = completions.lateness_us();
         assert!(max >= 20_000, "found 20 ms after its deadline: {max}");
-        assert!(
-            max <= (after - before).as_micros() as u64 + 1,
-            "not the wait: {max}"
-        );
-    }
-
-    #[test]
-    fn lateness_of_a_bell_gated_wait_counts_from_the_ring_not_its_registration() {
-        let completions = bare();
-        let cell = Arc::new(RetireCell::new());
-        assert!(cell.ring(&completions.events));
-        register_aged(
-            &completions,
-            Waits::Retired(cell.clone(), tagged(2)),
-            LONG_WAIT,
-        );
-        let before = Instant::now();
-        cell.arrive(0);
-        std::thread::sleep(Duration::from_millis(20));
-        assert_eq!(poll(&completions), [2]);
-        let after = Instant::now();
-        let (_, _, max) = completions.lateness_us();
-        assert!(max >= 20_000, "found 20 ms after the ring: {max}");
-        assert!(
-            max <= (after - before).as_micros() as u64 + 1,
-            "not the wait: {max}"
-        );
-    }
-
-    #[test]
-    fn lateness_of_a_retirement_polled_blind_counts_from_its_arrival_too() {
-        let completions = bare();
-        let cell = Arc::new(RetireCell::new());
-        register_aged(
-            &completions,
-            Waits::Retired(cell.clone(), tagged(3)),
-            LONG_WAIT,
-        );
-        let before = Instant::now();
-        cell.arrive(0);
-        std::thread::sleep(Duration::from_millis(20));
-        assert_eq!(poll(&completions), [3]);
-        let after = Instant::now();
-        let (_, _, max) = completions.lateness_us();
-        assert!(max >= 20_000, "found 20 ms after the arrival: {max}");
         assert!(
             max <= (after - before).as_micros() as u64 + 1,
             "not the wait: {max}"
@@ -3161,7 +2956,7 @@ mod tests {
         let (completions, _rig) = completed();
         let probe = Arc::new(Probe::default());
         let (frame, address) = probe.frame();
-        let cell = Arc::new(RetireCell::new());
+        let cell = Arc::new(RetireSlot::new());
         let refused = completions.after_retired(cell.clone(), frame).unwrap_err();
         let (returned, frame) = refused.into_inner();
         assert!(Arc::ptr_eq(&returned, &cell));
@@ -3170,7 +2965,6 @@ mod tests {
             2,
             "the cell holds no claim of the source"
         );
-        assert!(!cell.rings(&completions.events), "the cell was not rung");
         assert_frame_returned(&probe, &frame, address);
         assert_nothing_registered(&completions);
     }
@@ -3253,7 +3047,7 @@ mod tests {
     #[test]
     fn a_retirement_cell_registered_without_lanes_completes_when_it_arrives() {
         let completions = bare();
-        let cell = Arc::new(RetireCell::new());
+        let cell = Arc::new(RetireSlot::new());
         completions.after_retired(cell.clone(), tagged(6)).unwrap();
         assert!(poll(&completions).is_empty());
         cell.arrive(0);
@@ -4689,68 +4483,18 @@ mod tests {
     }
 
     #[test]
-    fn a_wait_that_rings_a_bell_is_not_polled_until_it_rings() {
-        let (completions, _rig) = setup();
-        let hands = Arc::new(Hands::default());
-        completions.clone().add_downstream(hands.clone());
-        let cell = Arc::new(RetireCell::new());
-        completions.after_retired(cell.clone(), tagged(8)).unwrap();
-        completions.request(8);
-        assert_eq!(hands.run(), 1, "one look, from the registration");
-        for visit in 0..20_000 {
-            if visit % 2 == 0 {
-                completions.pull(&mut |_| panic!("nothing is ready"), &mut |_| false, 8);
-            } else {
-                completions.request(8);
-            }
-            assert_eq!(
-                hands.kept(),
-                0,
-                "a wait with a bell costs nothing while it waits"
-            );
-        }
-        // The callback fills the cell and rings the bell: the next visit looks.
-        cell.arrive(0);
-        completions.request(8);
-        assert_eq!(hands.run(), 1);
-        assert_eq!(hands.ids(), [8], "and what it found goes out");
-    }
-
-    #[test]
     fn a_callback_that_arrived_before_the_registration_is_found_by_the_look_it_asks_for() {
         let (completions, _rig) = setup();
         let hands = Arc::new(Hands::default());
         completions.clone().add_downstream(hands.clone());
-        let cell = Arc::new(RetireCell::new());
+        let cell = Arc::new(RetireSlot::new());
         cell.arrive(0);
         completions.after_retired(cell.clone(), tagged(4)).unwrap();
-        // The callback rang nothing (nobody had claimed the cell), and the wait is not blind: the registration is the
-        // event that makes the key look, and the look finds the cell filled.
+        // The registration is the event that makes the key look, and the look finds the slot filled.
         completions.request(8);
         assert_eq!(hands.run(), 1);
         completions.request(8);
         assert_eq!(hands.ids(), [4]);
-    }
-
-    #[test]
-    fn a_cell_another_source_claimed_is_polled_blind() {
-        let (first, _rig_first) = setup();
-        let (second, _rig_second) = setup();
-        let hands = Arc::new(Hands::default());
-        second.clone().add_downstream(hands.clone());
-        let cell = Arc::new(RetireCell::new());
-        first.after_retired(cell.clone(), tagged(1)).unwrap();
-        // The cell rings the first source's bell, not this one's: this one cannot wait for a ring.
-        second.after_retired(cell.clone(), tagged(2)).unwrap();
-        second.request(8);
-        hands.run();
-        cell.arrive(0);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !hands.ids().contains(&2) {
-            assert!(Instant::now() < deadline, "the cell was never seen");
-            second.request(8);
-            hands.run();
-        }
     }
 
     #[test]
@@ -5552,7 +5296,6 @@ mod tests {
         completions.reap_polled_visits.store(0, Ordering::Relaxed);
         completions.reap_timer_peeks.store(0, Ordering::Relaxed);
         completions.reap_timer_pops.store(0, Ordering::Relaxed);
-        completions.reap_retired_checks.store(0, Ordering::Relaxed);
         completions.reap_killable_visits.store(0, Ordering::Relaxed);
     }
 
@@ -5647,49 +5390,12 @@ mod tests {
     }
 
     #[test]
-    fn reap_settles_arrived_claimed_retirement_in_constant_work_without_scanning_unarrived() {
-        const TOTAL: usize = 1_000;
-        let completions = bare();
-        let cells: Vec<Arc<RetireCell>> = (0..TOTAL).map(|_| Arc::new(RetireCell::new())).collect();
-        for (i, cell) in cells.iter().enumerate() {
-            completions
-                .after_retired(cell.clone(), tagged(i as u64))
-                .unwrap();
-        }
-
-        // Absorb all 1,000 unarrived cells: zero polled visits, zero killable visits, not blind.
-        reset_reap_counters(&completions);
-        assert_eq!(completions.reap(), 0);
-        assert_eq!(completions.reap_retired_checks.load(Ordering::Relaxed), 0);
-        assert_eq!(completions.reap_polled_visits.load(Ordering::Relaxed), 0);
-        assert_eq!(completions.reap_killable_visits.load(Ordering::Relaxed), 0);
-        assert!(!completions.blind.load(Ordering::Relaxed));
-
-        // Arrive one cell in the middle: reap checks and settles only that 1 cell.
-        cells[500].arrive(0);
-        reset_reap_counters(&completions);
-        assert_eq!(poll(&completions), [500]);
-        assert_eq!(completions.reap_retired_checks.load(Ordering::Relaxed), 1);
-        assert_eq!(completions.reap_polled_visits.load(Ordering::Relaxed), 0);
-        assert_eq!(completions.reap_killable_visits.load(Ordering::Relaxed), 0);
-        assert_eq!(completions.pending(), TOTAL - 1);
-
-        // Arrive all remaining cells before drop so none leak.
-        for (i, cell) in cells.iter().enumerate() {
-            if i != 500 {
-                cell.arrive(0);
-            }
-        }
-        assert_eq!(completions.reap(), TOTAL - 1);
-    }
-
-    #[test]
-    fn a_killed_watched_retirement_ends_at_the_next_reap_and_releases_its_chain() {
+    fn a_killed_retirement_ends_at_the_next_reap_and_releases_its_chain() {
         let completions = bare();
         let ran = Arc::new(Mutex::new(Vec::new()));
         let kill = Arc::new(AtomicBool::new(false));
-        let cell_head = Arc::new(RetireCell::new());
-        let cell_tail = Arc::new(RetireCell::new());
+        let cell_head = Arc::new(RetireSlot::new());
+        let cell_tail = Arc::new(RetireSlot::new());
         cell_tail.arrive(0);
 
         completions
@@ -5706,11 +5412,11 @@ mod tests {
         assert_eq!(
             *ran.lock().unwrap(),
             [1, 2],
-            "killed watched retirement ends and promotes already-arrived chain successor in one scan"
+            "killed retirement ends and promotes already-arrived chain successor in one scan"
         );
         assert_eq!(completions.pending(), 0);
 
-        // Reusing `cell_head` after cancellation works because `unwatch` cleared its slot.
+        // The slot serves another registration after the cancellation.
         completions
             .after_retired(cell_head.clone(), tagged(99))
             .unwrap();
@@ -5725,8 +5431,8 @@ mod tests {
         let now = Instant::now();
         let r2 = Token::default();
         let r5 = Token::default();
-        let c3 = Arc::new(RetireCell::new());
-        let c6 = Arc::new(RetireCell::new());
+        let c3 = Arc::new(RetireSlot::new());
+        let c6 = Arc::new(RetireSlot::new());
 
         completions
             .at(now - Duration::from_millis(5), tagged(1))
@@ -5751,7 +5457,7 @@ mod tests {
     #[test]
     fn duplicate_retirement_cell_on_same_source_emits_both_frames_in_order() {
         let completions = bare();
-        let cell = Arc::new(RetireCell::new());
+        let cell = Arc::new(RetireSlot::new());
         completions.after_retired(cell.clone(), tagged(1)).unwrap();
         completions.after_retired(cell.clone(), tagged(2)).unwrap();
         assert_eq!(completions.reap(), 0);

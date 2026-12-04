@@ -7,8 +7,9 @@ use super::{
 };
 use crate::clock::Clock;
 use crate::testing::StepClock;
-use euhedral_core::frames::FrameBox;
-use euhedral_core::generics::LatticeSource;
+use euhedral_core::frames::{Failure, FrameBox};
+use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
+use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason, IngestSink, QueueIngestSink};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -772,10 +773,17 @@ fn an_ordered_stages_completions_release_its_successors_in_quantum_order_across_
     assert_eq!(order, [1, 2, 3, 4]);
 }
 
-/// Starts a quantum whose stage frame has run into a pool that was forced complete before its boundary parked.
-fn forced_complete_while_a_boundary_parks(reached: bool) -> (Harness, Arc<StageGraph<u64>>) {
+/// Starts a quantum whose stage frame has run into a pool that was forced complete before its boundary parked, with
+/// `letters` as the graph's dead letters.
+fn forced_complete_while_a_boundary_parks(
+    reached: bool,
+    letters: Option<&Letters>,
+) -> (Harness, Arc<StageGraph<u64>>) {
     let h = Harness::new(1);
     let graph = h.graph(&[(None, &[0], Act::Submit)], &[]);
+    if let Some(letters) = letters {
+        assert!(graph.set_dead_letters(letters.handle()).is_ok());
+    }
     if reached {
         h.hands[0].reach(u64::MAX);
     }
@@ -787,11 +795,53 @@ fn forced_complete_while_a_boundary_parks(reached: bool) -> (Harness, Arc<StageG
 }
 
 #[test]
-fn a_frame_a_forced_complete_refuses_keeps_its_quantum_while_its_marker_is_unreached() {
-    let (h, graph) = forced_complete_while_a_boundary_parks(false);
+fn a_frame_a_forced_complete_refuses_keeps_its_quantum_whether_or_not_its_marker_is_reached() {
+    for reached in [false, true] {
+        let (h, graph) = forced_complete_while_a_boundary_parks(reached, None);
+        assert!(
+            h.retired(1).is_empty(),
+            "{reached}: nothing ended the quantum on the refusing thread"
+        );
+        assert_eq!(graph.live(), 1, "{reached}");
+        assert_eq!(
+            h.runtime
+                .completions
+                .leaked_unreached()
+                .load(Ordering::Acquire),
+            1,
+            "{reached}: the leak is counted"
+        );
+    }
+}
+
+#[test]
+fn a_frame_a_forced_complete_refuses_reaches_the_dead_letter_handler_and_fails_its_quantum_once_it_is_dropped_with_its_marker_reached()
+ {
+    let letters = Letters::new();
+    let (h, graph) = forced_complete_while_a_boundary_parks(true, Some(&letters));
+    assert_eq!(letters.handled(), 0, "nothing ran on the refusing thread");
+    assert!(h.retired(1).is_empty());
+    let worker = letters.work();
+    assert_letter_on_worker(&letters, worker);
+    lock(&letters.handled).clear();
+    assert!(matches!(
+        h.retired(1)[..],
+        [QuantumOutcome::DeviceFailed { .. }]
+    ));
+    assert_eq!(graph.live(), 0);
+}
+
+#[test]
+fn a_frame_the_dead_letter_handler_drops_while_its_marker_is_unreached_is_let_go_and_keeps_its_quantum()
+ {
+    let letters = Letters::new();
+    let (h, graph) = forced_complete_while_a_boundary_parks(false, Some(&letters));
+    let worker = letters.work();
+    assert_letter_on_worker(&letters, worker);
+    lock(&letters.handled).clear();
     assert!(
         h.retired(1).is_empty(),
-        "the device may still use what it holds"
+        "the device may still use what the quantum holds"
     );
     assert_eq!(graph.live(), 1);
     assert_eq!(
@@ -799,24 +849,8 @@ fn a_frame_a_forced_complete_refuses_keeps_its_quantum_while_its_marker_is_unrea
             .completions
             .leaked_unreached()
             .load(Ordering::Acquire),
-        1
-    );
-}
-
-#[test]
-fn a_frame_a_forced_complete_refuses_fails_its_quantum_once_its_marker_is_reached() {
-    let (h, graph) = forced_complete_while_a_boundary_parks(true);
-    assert!(matches!(
-        h.retired(1)[..],
-        [QuantumOutcome::DeviceFailed { .. }]
-    ));
-    assert_eq!(graph.live(), 0);
-    assert_eq!(
-        h.runtime
-            .completions
-            .leaked_unreached()
-            .load(Ordering::Acquire),
-        0
+        1,
+        "the let-go frame is counted"
     );
 }
 
@@ -1071,6 +1105,207 @@ fn an_ordered_stages_host_work_releases_its_successors_in_quantum_order_whatever
     token.fire_run(0);
     h.pump();
     assert_eq!(released(), [1, 2, 3]);
+}
+
+/// What a graph's dead-letter handle hands its handler: the frame, the reason and the thread it ran on.
+type Letter = (std::thread::ThreadId, DeadLetterReason, FrameBox);
+
+/// A dead-letter handle whose letters wait in a queue until a test runs them on a thread of its own, as a worker does.
+struct Letters {
+    queue: Arc<QueueIngestSink>,
+    kept: Arc<Mutex<Vec<FrameBox>>>,
+    handled: Arc<Mutex<Vec<Letter>>>,
+}
+
+impl Letters {
+    fn new() -> Self {
+        let queue = Arc::new(QueueIngestSink::new());
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        queue
+            .delegate()
+            .add_downstream(Arc::new(Collect(kept.clone())));
+        Self {
+            queue,
+            kept,
+            handled: Arc::default(),
+        }
+    }
+
+    fn handle(&self) -> DeadLetterHandle {
+        let handled = self.handled.clone();
+        DeadLetterHandle::new(self.queue.clone(), move |frame, reason| {
+            lock(&handled).push((std::thread::current().id(), reason, frame));
+        })
+    }
+
+    /// Runs the letters on a thread that is not the caller's; returns that thread.
+    fn work(&self) -> std::thread::ThreadId {
+        self.queue.delegate().request(u64::MAX);
+        let frames = std::mem::take(&mut *lock(&self.kept));
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    frames.into_iter().for_each(run_frame);
+                    std::thread::current().id()
+                })
+                .join()
+                .unwrap_or_else(|_| panic!("the worker panicked"))
+        })
+    }
+
+    fn handled(&self) -> usize {
+        lock(&self.handled).len()
+    }
+}
+
+struct Collect(Arc<Mutex<Vec<FrameBox>>>);
+
+impl LatticeTerminal for Collect {
+    fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
+}
+
+impl LatticeReceiver for Collect {
+    fn push(&self, frame: FrameBox) {
+        lock(&self.0).push(frame);
+    }
+
+    fn on_complete(&self) {}
+
+    fn on_error(&self, _error: Failure) {}
+}
+
+/// A retirement armed on lane 0, the graph forced complete, then the retirement delivered.
+fn refused_retirement(h: &Harness, graph: &StageGraph<u64>) {
+    let _ = graph.start(1, Vec::new());
+    h.pump();
+    assert_eq!(h.hands[0].armed(), 1, "the retirement was armed");
+    graph.complete();
+    h.hands[0].finish();
+}
+
+/// Checks a letter reached the handler on `worker`, not on this thread, and that dropping it ends the quantum.
+fn assert_letter_on_worker(letters: &Letters, worker: std::thread::ThreadId) {
+    let handled = lock(&letters.handled);
+    let [(thread, reason, _)] = &handled[..] else {
+        panic!("one letter is handled, not {}", handled.len());
+    };
+    assert_eq!(*reason, DeadLetterReason::SourceCompleted);
+    assert_eq!(*thread, worker, "the handler ran on the worker");
+    assert_ne!(*thread, std::thread::current().id());
+}
+
+#[test]
+fn a_retirement_the_closed_graph_refuses_reaches_the_dead_letter_handler_on_a_worker() {
+    let h = Harness::controlled(1, |_| 0);
+    let graph = h.graph(&[(None, &[0], Act::Submit)], &[]);
+    let letters = Letters::new();
+    assert!(graph.set_dead_letters(letters.handle()).is_ok());
+    refused_retirement(&h, &graph);
+    assert_eq!(letters.handled(), 0, "nothing ran on the refusing thread");
+    assert!(h.retired(1).is_empty(), "the quantum is held");
+    let worker = letters.work();
+    assert_letter_on_worker(&letters, worker);
+    assert!(h.retired(1).is_empty(), "the handler holds the frame");
+    lock(&letters.handled).clear();
+    assert!(
+        matches!(h.retired(1)[..], [QuantumOutcome::DeviceFailed { .. }]),
+        "dropping it ends the quantum as failed"
+    );
+}
+
+#[test]
+fn host_work_fired_after_a_forced_complete_reaches_the_dead_letter_handler_on_a_worker() {
+    let h = Harness::new(1);
+    let token = Token::default();
+    let graph = host_graph(&h, None, Act::Host(token.clone()), false);
+    let letters = Letters::new();
+    assert!(graph.set_dead_letters(letters.handle()).is_ok());
+    let _ = graph.start(1, Vec::new());
+    h.pump();
+    graph.complete();
+    token.fire();
+    assert_eq!(letters.handled(), 0, "nothing ran on the firing thread");
+    assert_eq!(graph.live(), 1, "the quantum is held");
+    let worker = letters.work();
+    assert_letter_on_worker(&letters, worker);
+    assert_eq!(h.ran(1), [0], "no successor");
+}
+
+#[test]
+fn a_retirement_that_arrived_before_the_frame_parked_in_a_closed_graph_reaches_the_dead_letter_handler_on_a_worker()
+ {
+    let h = Harness::controlled(1, |_| 0);
+    h.hands[0].retire_at_once();
+    let cell = Arc::new(OnceLock::<Weak<StageGraph<u64>>>::new());
+    let hook = cell.clone();
+    let graph = h.graph(
+        &[(
+            None,
+            &[0],
+            Act::Hook(Arc::new(move || {
+                if let Some(graph) = hook.get().and_then(Weak::upgrade) {
+                    graph.complete();
+                }
+            })),
+        )],
+        &[],
+    );
+    assert!(cell.set(Arc::downgrade(&graph)).is_ok());
+    let letters = Letters::new();
+    assert!(graph.set_dead_letters(letters.handle()).is_ok());
+    let _ = graph.start(1, Vec::new());
+    h.pump();
+    assert_eq!(letters.handled(), 0, "nothing ran on the parking thread");
+    assert_eq!(graph.live(), 1, "the quantum is held");
+    let worker = letters.work();
+    assert_letter_on_worker(&letters, worker);
+}
+
+#[test]
+fn a_frame_the_closed_graph_refuses_with_no_dead_letter_handle_is_let_go_and_runs_nothing() {
+    let h = Harness::controlled(1, |_| 0);
+    let graph = h.graph(&[(None, &[0], Act::Submit)], &[]);
+    refused_retirement(&h, &graph);
+    h.pump();
+    assert!(
+        h.retired(1).is_empty(),
+        "the frame was neither run nor dropped"
+    );
+    assert_eq!(graph.live(), 1, "the quantum stays held");
+}
+
+#[test]
+fn a_dead_frame_the_closed_graph_refuses_is_stranded_not_dropped_on_the_refusing_thread() {
+    let h = Harness::controlled(1, |_| 0);
+    let graph = h.graph(
+        &[(None, &[0], Act::Submit), (None, &[], Act::Cpu)],
+        &[(0, 1, Completion)],
+    );
+    let letters = Letters::new();
+    assert!(graph.set_dead_letters(letters.handle()).is_ok());
+    let _ = graph.start(1, Vec::new());
+    h.pump();
+    graph.complete();
+    graph.kill_all_and_complete();
+    let held = graph.live();
+    h.hands[0].finish();
+    let _ = letters.work();
+    assert_eq!(
+        letters.handled(),
+        0,
+        "the dead letter handler handled nothing"
+    );
+    assert!(h.retired(1).is_empty(), "nothing ended the quantum here");
+    assert_eq!(graph.live(), held, "the dead frame still holds the quantum");
+}
+
+#[test]
+fn a_second_dead_letter_handle_is_refused() {
+    let h = Harness::new(1);
+    let graph = h.graph(&[(None, &[], Act::Cpu)], &[]);
+    let letters = Letters::new();
+    assert!(graph.set_dead_letters(letters.handle()).is_ok());
+    assert!(graph.set_dead_letters(letters.handle()).is_err());
 }
 
 #[test]

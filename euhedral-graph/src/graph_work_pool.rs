@@ -1,12 +1,14 @@
 //! A [`WorkPool`] that follows the count of a graph's live quanta.
 
 use std::fmt;
-
-use std::sync::Arc;
+use std::mem;
+use std::sync::{Arc, OnceLock};
 
 use euhedral_core::frames::{FrameBox, TypedFrame};
 use euhedral_core::generics::FrameSink;
+use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason};
 
+use crate::retire_slot::RetireTarget;
 use crate::sync::{AtomicUsize, Ordering};
 use crate::work_pool::{Deferrable, WorkPool, WorkSource};
 
@@ -20,6 +22,8 @@ pub(crate) struct GraphWorkPool<D, F> {
     pool: WorkPool<D, F>,
     /// The quanta started and not yet retired, with [`REFUSING`] once `complete_gracefully` was called.
     live: AtomicUsize,
+    /// Where a frame the completed graph refuses goes, if the user set one.
+    dead_letters: OnceLock<DeadLetterHandle>,
 }
 
 impl<D: 'static, F: Deferrable> GraphWorkPool<D, F> {
@@ -27,6 +31,27 @@ impl<D: 'static, F: Deferrable> GraphWorkPool<D, F> {
         Self {
             pool,
             live: AtomicUsize::new(0),
+            dead_letters: OnceLock::new(),
+        }
+    }
+
+    /// Sets the dead-letter handle, once; hands it back if one is set already.
+    pub(crate) fn set_dead_letters(
+        &self,
+        handle: DeadLetterHandle,
+    ) -> Result<(), DeadLetterHandle> {
+        self.dead_letters.set(handle)
+    }
+
+    /// The one rule for a frame the completed graph refuses: a live frame goes to the dead-letter handle when one is
+    /// set. Otherwise the frame comes back, and the caller lets it go or ends it on a thread that may.
+    pub(crate) fn strand(&self, frame: FrameBox) -> Result<(), FrameBox> {
+        match self.dead_letters.get() {
+            Some(handle) if frame.is_alive() => {
+                handle.send(frame, DeadLetterReason::SourceCompleted);
+                Ok(())
+            }
+            _ => Err(frame),
         }
     }
 
@@ -99,5 +124,18 @@ impl<D: 'static, F: Deferrable> FrameSink for GraphWorkPool<D, F> {
     /// The pool's router: a frame of the pool's type goes to the partition its routing hash picks.
     fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
         FrameSink::offer(&self.pool, frame)
+    }
+}
+
+impl<D: 'static, F: Deferrable> RetireTarget for GraphWorkPool<D, F> {
+    /// Offers the frame back to the pool; one it refuses is stranded, never dropped here: without a dead-letter
+    /// handle it is let go.
+    fn hand_back(&self, frame: FrameBox) {
+        let Err(frame) = FrameSink::offer(self, frame) else {
+            return;
+        };
+        if let Err(frame) = self.strand(frame) {
+            mem::forget(frame);
+        }
     }
 }
