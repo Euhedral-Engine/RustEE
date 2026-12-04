@@ -5,10 +5,11 @@ use std::fmt;
 use std::sync::Arc;
 
 use euhedral_core::control_plane::{ControlPlaneLattice, LatticeError};
-use euhedral_core::frames::TypedFrame;
-use euhedral_core::generics::{LatticeSource, SourceCell};
+use euhedral_core::frames::{FrameBox, TypedFrame};
+use euhedral_core::generics::{FrameSink, LatticeSource, SourceCell};
 use euhedral_core::impls::{DEFAULT_CAPACITY, FrameFactory, FrameManager, Recycler};
 use euhedral_data_structures::pool::PoolCapacityError;
+use euhedral_data_structures::queues::queue_utils::unsigned_multiply_high;
 use euhedral_data_structures::queues::{MpscQueue, Multi, Producer};
 
 use super::source::{Readiness, WorkSource};
@@ -215,6 +216,14 @@ impl<D: 'static, F: Deferrable> WorkPool<D, F> {
         self.producers[partition].offer(frame)
     }
 
+    /// Queues `frame` on the partition its routing hash picks: the high half of the hash times N. Hands it back
+    /// as [`offer`](Self::offer) does.
+    pub fn offer_by_hash(&self, frame: TypedFrame<F>) -> Result<(), TypedFrame<F>> {
+        let hash = frame.header().routing_hash();
+        let partition = unsigned_multiply_high(hash, self.sources.len() as u64) as usize;
+        self.offer(partition, frame)
+    }
+
     /// Refuses all further work and completes every source. Idempotent.
     pub fn close(&self) {
         for source in &self.sources {
@@ -234,6 +243,14 @@ impl<D, F> fmt::Debug for WorkPool<D, F> {
             .field("partitions", &self.sources.len())
             .field("streams", &self.streams)
             .finish_non_exhaustive()
+    }
+}
+
+impl<D: 'static, F: Deferrable> FrameSink for WorkPool<D, F> {
+    /// Offers a frame of the pool's type by its routing hash. A frame of another type is handed back untouched.
+    fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
+        let frame = frame.downcast::<F>()?;
+        self.offer_by_hash(frame).map_err(TypedFrame::into_box)
     }
 }
 
