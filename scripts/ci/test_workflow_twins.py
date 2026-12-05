@@ -18,6 +18,7 @@ import glob
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import unittest
@@ -76,6 +77,46 @@ def shared(doc, job):
         for s in steps(doc, job)
         if "uses" not in s and not forge_only(s)
     ]
+
+
+def cargo_test_sets(step, no_run, expand_loops=False):
+    """The (command, build set) of each `cargo test` in the step that has `--no-run` (or has not, when `no_run` is
+    false). A build set is the profile, RUSTFLAGS, packages, features and test targets: what cargo keys a build on."""
+    text = step.get("run", "")
+    if expand_loops:
+        # `for crate in A B; do ... done` becomes one copy of the body per crate.
+        def copies(m):
+            return "\n".join(m[2].replace("$crate", crate) for crate in m[1].split())
+        text = re.sub(r"for crate in ([^;\n]+); do\n(.*?)\n\s*done", copies, text, flags=re.DOTALL)
+    found = []
+    for command in re.split(r"[;\n]|\|\|", text):
+        if "cargo test" not in command:
+            continue
+        before, after = command.split("cargo test", 1)
+        args = shlex.split(after)
+        args = args[:args.index("--")] if "--" in args else args
+        if ("--no-run" in args) != no_run:
+            continue
+        build = {"profile": "dev", "rustflags": step.get("env", {}).get("RUSTFLAGS", ""),
+                 "packages": [], "features": [], "targets": []}
+        for word in shlex.split(before):
+            if word.startswith("RUSTFLAGS="):
+                build["rustflags"] = word.split("=", 1)[1]
+        taking = {"-p": "packages", "--package": "packages", "--features": "features", "--test": "targets"}
+        args_iter = iter(args)
+        for arg in args_iter:
+            if arg in taking:
+                build[taking[arg]].append(next(args_iter))
+            elif arg == "--release":
+                build["profile"] = "release"
+            elif arg == "--lib":
+                build["targets"].append("lib")
+            elif arg == "${affected[@]}":
+                build["packages"].append("affected")
+            elif arg.startswith("-") and arg != "--no-run":
+                raise AssertionError(f"unknown cargo test argument {arg!r} in `{command.strip()}`")
+        found.append((command.strip(), tuple((k, v if isinstance(v, str) else tuple(sorted(v))) for k, v in sorted(build.items()))))
+    return found
 
 
 def runs(doc, job):
@@ -1139,6 +1180,24 @@ class Gitea(unittest.TestCase):
         # The steps that run them name no other build: only these flag sets.
         later = "\n".join(s.get("run", "") for s in job_steps[names.index(build_step) + 1:])
         self.assertEqual(sorted(set(re.findall(r"--features (\w+)", later))), ["cuda", "fake"])
+
+    def test_every_test_step_runs_a_build_the_build_step_made(self):
+        # Cargo keeps one build per package set, profile, feature set, RUSTFLAGS and target selection, so a step whose
+        # set the build step did not make would compile it again.
+        for doc, job, build_step in ((GITEA, "workspace", "Build the test binaries once (gitea)"),
+                                     (GITHUB, "workspace", "Build the test binaries once (github)"),
+                                     (GITEA, "windows-workspace", "Build the test binaries once (gitea)")):
+            job_steps = steps(doc, job)
+            names = [s.get("name") for s in job_steps]
+            built = {k for _, k in cargo_test_sets(job_steps[names.index(build_step)], True, expand_loops=True)}
+            self.assertTrue(built, job)
+            # Gitea's workspace job is Linux only: a step for Windows alone never runs there.
+            later = [s for s in job_steps[names.index(build_step) + 1:]
+                     if not (doc is GITEA and job == "workspace" and "runner.os == 'Windows'" in s.get("if", ""))]
+            ran = [(c, k) for s in later for c, k in cargo_test_sets(s, False)]
+            self.assertTrue(ran, job)
+            for command, key in ran:
+                self.assertIn(key, built, f"{job}: `{command}` would build a set the build step did not")
 
     def test_both_lint_jobs_build_the_docs_with_warnings_as_errors(self):
         for doc in (GITEA, GITHUB):
