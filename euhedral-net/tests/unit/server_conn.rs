@@ -6,12 +6,12 @@ use euhedral_core::impls::DefaultExecutor;
 use euhedral_core::ingest::QueueIngestSink;
 use euhedral_graph::testing::StepClock;
 
-use crate::error::ErrorReplyFormatter;
 use crate::frame::{CommunicationMethod, RouteDecision, ServerInbound, ServerResponder};
 use crate::message::RequestHead;
 use crate::station::timeout_tests::Capture;
 
 use super::super::QueueFrameSink;
+use super::super::test_support::FailReposter;
 use super::*;
 
 #[derive(Clone)]
@@ -282,42 +282,8 @@ fn a_stream_of_control_posts_does_not_hold_a_due_drain_limit_back() {
     );
 }
 
-/// An error formatter that offers a failure for the next stream every time it runs, as a stream of failing
-/// handlers would.
-pub(crate) struct FailReposter {
-    pub(crate) frame_control: OnceLock<Producer<ControlEvent, Multi>>,
-    pub(crate) tokens: OnceLock<Vec<StreamToken>>,
-    pub(crate) formatted: AtomicU32,
-}
-
-impl FailReposter {
-    pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self {
-            frame_control: OnceLock::new(),
-            tokens: OnceLock::new(),
-            formatted: AtomicU32::new(0),
-        })
-    }
-}
-
-impl ErrorReplyFormatter for Arc<FailReposter> {
-    fn format_error(&self, _ctx: &ErrorReplyContext<'_>) -> ErrorReply {
-        let seen = self.formatted.fetch_add(1, Ordering::Relaxed) as usize;
-        let tokens = self.tokens.get().expect("tokens");
-        if let Some(&token) = tokens.get(seen + 1) {
-            let _ = self.frame_control.get().expect("frame control").offer(
-                ControlEvent::FailFromFrame {
-                    token,
-                    origin: ServerErrorOrigin::HandlerFailed,
-                },
-            );
-        }
-        ErrorReply::status_only(500)
-    }
-}
-
 #[test]
-fn a_stream_of_frame_control_posts_does_not_hold_a_due_drain_limit_back() {
+fn a_visit_takes_only_the_frame_control_events_queued_when_it_began() {
     let io = AsyncIo::open().expect("open AsyncIo");
     let reposter = FailReposter::new();
     let config = HttpServerConfig {

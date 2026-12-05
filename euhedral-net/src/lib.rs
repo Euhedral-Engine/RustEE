@@ -77,5 +77,8 @@ pub use write::{
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;
 
+#[cfg(all(test, feature = "tls"))]
+#[path = "../tests/unit/test_certs.rs"]
+mod test_certs;
 #[cfg(test)]
 mod tests;

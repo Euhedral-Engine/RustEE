@@ -23,8 +23,7 @@ use crate::tls::{
 };
 
 use super::super::QueueFrameSink;
-use super::super::conn::tests::FailReposter;
-use super::test_certs;
+use super::super::test_support::FailReposter;
 use super::*;
 
 /// How long the client waits for the server before the test fails; the wait ends at the first datagram.
@@ -114,7 +113,7 @@ struct Rig {
 impl Rig {
     fn connect(config: HttpServerConfig) -> Self {
         let (ca, leaf, key) =
-            test_certs::make_test_ca_and_leaf_cert([0x61; 32], [0x62; 32], b"QuicStarveCA");
+            crate::test_certs::make_test_ca_and_leaf_cert([0x61; 32], [0x62; 32], b"QuicStarveCA");
         let mut tls = TlsServerOptions::new(ServerCertSource::Single {
             certs: vec![leaf, ca.clone()],
             key,
@@ -332,7 +331,7 @@ fn client_config(ca: CertificateDer<'static>) -> QuinnClientConfig {
 }
 
 #[test]
-fn a_stream_of_control_posts_does_not_hold_a_due_drain_limit_back() {
+fn a_visit_takes_only_the_control_events_queued_when_it_began() {
     let mut rig = Rig::connect(HttpServerConfig::default());
     let requests: Vec<Vec<u8>> = (0..3).map(|n| rig.request(&format!("/{n}"))).collect();
     rig.service
@@ -362,7 +361,7 @@ fn a_stream_of_control_posts_does_not_hold_a_due_drain_limit_back() {
 }
 
 #[test]
-fn a_stream_of_frame_control_posts_does_not_hold_a_due_drain_limit_back() {
+fn a_visit_takes_only_the_frame_control_events_queued_when_it_began() {
     let reposter = FailReposter::new();
     let config = HttpServerConfig {
         error_formatter: Arc::new(Arc::clone(&reposter)),

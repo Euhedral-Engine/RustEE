@@ -3780,4 +3780,4 @@ fn h1_parse_to_legacy(err: &H1ParseError) -> crate::message::ParseError {
 
 #[cfg(test)]
 #[path = "../../tests/unit/server_conn.rs"]
-pub(crate) mod tests;
+mod tests;

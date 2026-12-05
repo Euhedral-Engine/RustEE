@@ -46,6 +46,9 @@ mod conn;
 mod listener;
 #[cfg(feature = "http3")]
 mod quic;
+#[cfg(test)]
+#[path = "../../tests/unit/server_support.rs"]
+mod test_support;
 
 use conn::{ConnGroupSource, ShardControl};
 use listener::TcpListenerSource;
