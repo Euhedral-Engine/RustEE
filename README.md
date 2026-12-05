@@ -76,7 +76,7 @@ then fails instead of skipping). The `BUILD.bazel` files are generated from the 
 crate's manifest or adding, removing or renaming a target, regenerate them with `bazel run //:gazelle` and commit them. The generator is the shared one in the `euhedral_build`
 module ([`build/module/bazel-gen`](build/module/bazel-gen/README.md)), configured by [`bazel_gen.toml`](bazel_gen.toml).
 On Windows, set a short output base (`startup --output_base=C:/b` in `user.bazelrc`, the personal layer, until forge's machine layer can set it): the linker opens no
-path of 260 characters, and the budget is in the [Bazel design](docs/design/bazel.md).
+path of 260 characters, and the budget is in the [Bazel design](docs/bazel/architecture.md).
 
 ## Pull requests
 

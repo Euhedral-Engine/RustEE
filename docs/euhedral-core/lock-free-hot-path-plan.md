@@ -22,7 +22,7 @@
 - `loom` 0.7 as a `cfg(loom)` dev-dependency (approved).
 - Miri on a nightly toolchain for the new primitives' unit tests (approved).
 
-**Spec:** `docs/superpowers/specs/2026-10-28-lock-free-hot-path-audit.md` (this branch). The finding ids (C1, G6, I4,
+**Spec:** `docs/euhedral-core/lock-free-hot-path-audit.md` (this branch). The finding ids (C1, G6, I4,
 S1 ...) and section numbers below are the spec's. Read section 2.0, section 3 and section 3.12 before any task. Read the Java counterpart
 the task names before writing its code.
 

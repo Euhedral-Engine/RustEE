@@ -11,7 +11,7 @@ common --lockfile_mode=error
 common:windows --enable_runfiles
 
 # Windows path budget: MSVC's link.exe opens no path of 260 characters or more, and a doc test links the toolchain's rlibs
-# from inside its runfiles tree (docs/design/bazel.md, "Windows path budget"). These three lines cut the longest path to
+# from inside its runfiles tree (docs/bazel/architecture.md, "Windows path budget"). These three lines cut the longest path to
 # 256 once the output base is short (a machine path, so not set in this file).
 # The platform's directory under bazel-out is named by the platform, so the cpu name there is `w` rather than `x64_windows`.
 # A Windows host would otherwise target the host platform, whose directory is not renamed (`x64_windows-dbg`, about 266

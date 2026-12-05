@@ -28,11 +28,11 @@ builds the cell that makes that source's state lock-free, the re-armable fan-in 
 - `loom` as a `cfg(loom)` dev-dependency of `euhedral-data-structures` and `euhedral-graph`; the lock audit approved it.
 
 **Specs** (read them before any task):
-- the lock-free hot-path audit, `docs/superpowers/specs/2026-10-28-lock-free-hot-path-audit.md` on branch `lock-audit`
+- the lock-free hot-path audit, `docs/euhedral-core/lock-free-hot-path-audit.md` on branch `lock-audit`
   (section 2.0, section 3.0, section 3.5 and chunks 2 and 5 of section 4);
 - the GPU-side design's RustEE requirements RE-1 to RE-6. The GPU-side design is the application's document; its
   requirements are restated in full below, so no task depends on reading it;
-- `docs/superpowers/specs/2026-10-28-euhedral-gpu-design.md` (merged).
+- `docs/euhedral-gpu/design.md` (merged).
 
 The requirements, restated:
 
