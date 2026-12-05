@@ -1,4 +1,5 @@
-use euhedral_core::impls::run_strictly;
+use euhedral_core::generics::AbstractExecutor;
+use euhedral_core::impls::DefaultExecutor;
 use euhedral_core::ingest::QueueIngestSink;
 use euhedral_graph::testing::StepClock;
 
@@ -88,10 +89,6 @@ fn an_idle_shard_is_visited_without_taking_its_key_or_entering_its_state() {
     );
 }
 
-#[allow(
-    clippy::disallowed_methods,
-    reason = "test driver: runs the frame a worker would, to check its lifecycle"
-)]
 #[test]
 fn an_idle_shard_runs_a_due_drain_limit_once_a_stop_has_started() {
     let mut rig = Rig::new();
@@ -109,14 +106,10 @@ fn an_idle_shard_runs_a_due_drain_limit_once_a_stop_has_started() {
         .frames
         .poll()
         .expect("an idle visit ignored the due drain limit");
-    run_strictly(key);
+    DefaultExecutor::new().run(key);
     assert!(rig.source.state.enter().escalated);
 }
 
-#[allow(
-    clippy::disallowed_methods,
-    reason = "test driver: runs the frame a worker would, to check its lifecycle"
-)]
 #[test]
 fn a_control_message_wakes_an_idle_shard_before_any_stop_starts() {
     let mut rig = Rig::new();
@@ -129,7 +122,7 @@ fn a_control_message_wakes_an_idle_shard_before_any_stop_starts() {
         .frames
         .poll()
         .expect("the pending control message was ignored");
-    run_strictly(key);
+    DefaultExecutor::new().run(key);
     assert!(rig.source.state.enter().stop_policy.is_some());
 }
 

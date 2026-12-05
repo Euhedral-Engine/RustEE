@@ -10,7 +10,8 @@
 
 mod common;
 
-use euhedral_core::impls::run_strictly;
+use euhedral_core::generics::AbstractExecutor;
+use euhedral_core::impls::DefaultExecutor;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex, PoisonError};
 use std::time::Duration;
@@ -150,7 +151,7 @@ fn refill(source: &dyn LatticeSource) -> Option<FrameBox> {
 }
 
 fn run_frame(frame: FrameBox) {
-    run_strictly(frame);
+    DefaultExecutor::new().run(frame);
 }
 
 /// A quantum: the device word its stages work on, and what they hold for their work.

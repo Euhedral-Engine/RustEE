@@ -11,10 +11,8 @@
     feature = "async-io",
     any(target_os = "linux", target_os = "android", windows)
 ))]
-#![allow(
-    clippy::disallowed_methods,
-    reason = "test driver: runs the frame a worker would, to check its lifecycle; fixtures write files synchronously"
-)]
+// Fixtures write files synchronously, outside any lattice.
+#![allow(clippy::disallowed_methods)]
 
 mod common;
 
@@ -27,8 +25,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use euhedral_core::frames::{Frame, FrameBox, FrameHeader};
+use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::generics::LatticeSource;
-use euhedral_core::impls::run_strictly;
+use euhedral_core::impls::DefaultExecutor;
 #[cfg(target_os = "linux")]
 use euhedral_io::MAX_PIECE;
 use euhedral_io::{
@@ -258,7 +257,7 @@ impl euhedral_core::generics::LatticeReceiver for Collector {
         // As a worker does: the reap frame the source pushes reaps, and what it reaped comes out within the demand.
         // Only the completions' frames (small tags) are recorded.
         let id = frame.header().id_hash();
-        run_strictly(frame);
+        DefaultExecutor::new().run(frame);
         if id < 1 << 32 {
             self.tags.lock().unwrap().push(id);
         }

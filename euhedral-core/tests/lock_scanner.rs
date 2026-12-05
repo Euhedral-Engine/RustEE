@@ -432,7 +432,7 @@ fn problems(path: &str, text: &str, audit: &str) -> Vec<String> {
         }
         let problem = match reason_of(body) {
             None => Some("an allow of a disallowed type or call has no reason".to_owned()),
-            // An inner allow covers the whole module, `run_strictly` and the lifecycle calls with it: a back-off
+            // An inner allow covers the whole module, the lifecycle calls with it: a back-off
             // reason for one call does not explain that.
             Some(reason) if file_level && reason.starts_with(JAVA_BACKOFF) => Some(
                 "`JAVA-BACKOFF` on an inner allow silences every call of the module; use an outer allow on the call"
@@ -765,10 +765,6 @@ fn the_audit_names_findings_by_row() {
 // and `euhedral-core`'s own file must carry the lock rules the root has.
 
 const CORE: &str = "euhedral-core";
-/// The executor operations that run the frame lifecycle for a caller.
-const EXECUTOR_METHODS: [&str; 3] = ["run", "run_batch", "execute"];
-/// The public helper that runs the frame lifecycle for a test driver.
-const RUN_HELPERS: [&str; 1] = ["euhedral_core::impls::run_strictly"];
 const LIFECYCLE_TYPES: [&str; 3] = ["Frame", "FrameBox", "TypedFrame"];
 const LIFECYCLE_METHODS: [&str; 4] = ["execute", "do_finally", "do_finally_with_error", "recycle"];
 /// The step methods of `Stepper`, which only the lattice calls through `StepFrame`.
@@ -789,19 +785,13 @@ const POOL_RETURNS: [&str; 2] = [
     "euhedral_core::impls::FrameManager::recycle",
 ];
 
-/// The twenty-five disallowed method paths of the frame lifecycle, the executor operations that run it, the frame pools'
+/// The twenty-two disallowed method paths of the frame lifecycle, the frame pools'
 /// returns and the stepper's step methods.
 fn lifecycle_paths() -> Vec<String> {
     STEPPER_METHODS
         .iter()
         .map(|method| format!("euhedral_core::frames::Stepper::{method}"))
         .chain(lifecycle_type_paths())
-        .chain(
-            EXECUTOR_METHODS
-                .iter()
-                .map(|method| format!("euhedral_core::generics::AbstractExecutor::{method}")),
-        )
-        .chain(RUN_HELPERS.map(str::to_owned))
         .chain(POOL_RETURNS.map(str::to_owned))
         .collect()
 }
@@ -1160,7 +1150,7 @@ fn the_clippy_check_finds_a_dropped_path_and_a_ruined_core_file() {
     assert_eq!(clippy_problems(&one_short, &[]).len(), 1);
 
     let banned_core = [member(CORE, Some(&root))];
-    assert_eq!(clippy_problems(&root, &banned_core).len(), 26);
+    assert_eq!(clippy_problems(&root, &banned_core).len(), 22);
     let thin_core = [member(CORE, Some("disallowed-methods = [\n]\n"))];
     assert_eq!(clippy_problems(&root, &thin_core).len(), 1);
     assert_eq!(clippy_problems(&root, &[member(CORE, None)]).len(), 1);

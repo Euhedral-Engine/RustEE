@@ -10,7 +10,8 @@
 
 mod common;
 
-use euhedral_core::impls::run_strictly;
+use euhedral_core::generics::AbstractExecutor;
+use euhedral_core::impls::DefaultExecutor;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -166,7 +167,7 @@ fn refill(source: &dyn LatticeSource) -> Option<FrameBox> {
 }
 
 fn run_frame(frame: FrameBox) {
-    run_strictly(frame);
+    DefaultExecutor::new().run(frame);
 }
 
 /// What a quantum works on: a device word, and the host word its last stage copies it to.

@@ -4,17 +4,13 @@
     clippy::disallowed_types,
     reason = "test fixtures: the test thread locks its records"
 )]
-#![allow(
-    clippy::disallowed_methods,
-    reason = "test driver: runs the frame a worker would, to check its lifecycle"
-)]
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use euhedral_core::frames::{Failure, FrameBox};
+use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
-use euhedral_core::impls::run_strictly;
+use euhedral_core::impls::DefaultExecutor;
 use euhedral_memory::{
     ClaimResult, Copier, CopyError, LocationId, LocationKind, LocationSpec, MoveDone, MoveError,
     MoveHandler, Mover, OwnerId, OwnerSpec, Planner, Priority, Retired, Scope, TierPool,
@@ -237,7 +233,7 @@ fn a_move_released_midway_gives_both_slots_back() {
     let source = r.mover.moves();
     let n = source.pull(
         &mut |f| {
-            run_strictly(f);
+            DefaultExecutor::new().run(f);
         },
         &mut |_| false,
         8,
@@ -562,7 +558,7 @@ impl Keep {
         let frames = self.take();
         let n = frames.len();
         for frame in frames {
-            run_strictly(frame);
+            DefaultExecutor::new().run(frame);
         }
         n
     }
@@ -574,7 +570,7 @@ impl Keep {
         for frame in frames {
             let header = frame.header();
             pushed.push((header.id_hash(), header.routing_hash(), header.is_ordered()));
-            run_strictly(frame);
+            DefaultExecutor::new().run(frame);
         }
         pushed
     }
@@ -1016,7 +1012,7 @@ fn a_stop_matched_completion_stays_first() {
     let mut frames = Vec::new();
     assert_eq!(source.pull(&mut |f| frames.push(f), &mut |_| false, 8), 2);
     for f in frames {
-        run_strictly(f);
+        DefaultExecutor::new().run(f);
     }
     let order: Vec<_> = seen.lock().unwrap().iter().map(|d| d.resident).collect();
     assert_eq!(
@@ -1149,7 +1145,7 @@ fn more_than_one_chunk_of_move_completions_delivers_every_completion_without_dro
     let mut pulled = Vec::new();
     assert_eq!(source.pull(&mut |f| pulled.push(f), &mut |_| false, 30), 30);
     for f in pulled {
-        run_strictly(f);
+        DefaultExecutor::new().run(f);
     }
     let keep = Arc::new(Keep::default());
     source.clone().add_downstream(keep.clone());

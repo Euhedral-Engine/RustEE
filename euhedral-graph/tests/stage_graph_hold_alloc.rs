@@ -12,7 +12,8 @@
     reason = "test fixture: the releaser is the test's own thread, started before anything is measured; it parks until told, and the driver spins until it is done"
 )]
 
-use euhedral_core::impls::run_strictly;
+use euhedral_core::generics::AbstractExecutor;
+use euhedral_core::impls::DefaultExecutor;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -174,7 +175,7 @@ fn next_frame(
 }
 
 fn run_frame(frame: FrameBox) {
-    run_strictly(frame);
+    DefaultExecutor::new().run(frame);
 }
 
 /// A thread that releases the gate in `parked` when told to. It is started before anything is measured, and tells

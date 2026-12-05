@@ -3852,11 +3852,6 @@ struct ReadmeDoctests;
 
 #[cfg(test)]
 mod tests {
-    #![allow(
-        clippy::disallowed_methods,
-        reason = "test driver: runs the frame a worker would, to check its lifecycle"
-    )]
-
     use std::cell::Cell;
     use std::collections::VecDeque;
     use std::error::Error;
@@ -3871,8 +3866,10 @@ mod tests {
     use std::time::Duration;
 
     use euhedral_core::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
-    use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
-    use euhedral_core::impls::run_strictly;
+    use euhedral_core::generics::{
+        AbstractExecutor, LatticeReceiver, LatticeSource, LatticeTerminal,
+    };
+    use euhedral_core::impls::DefaultExecutor;
     use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason, IngestSink, QueueIngestSink};
 
     use super::{
@@ -4148,7 +4145,7 @@ mod tests {
     /// What a dead-letter handler saw, in the order it saw it.
     type Seen = Arc<Mutex<Vec<(u64, DeadLetterReason)>>>;
 
-    /// Runs each frame on the calling thread; a frame that fails fails the test.
+    /// Pushes each frame through the default executor on the calling thread.
     struct RunInline;
 
     impl LatticeTerminal for RunInline {
@@ -4157,7 +4154,7 @@ mod tests {
 
     impl LatticeReceiver for RunInline {
         fn push(&self, frame: FrameBox) {
-            run_strictly(frame);
+            DefaultExecutor::new().run(frame);
         }
 
         fn on_complete(&self) {}

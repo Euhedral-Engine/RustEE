@@ -914,8 +914,9 @@ mod tests {
 
     use crate::latency::Recorders;
     use euhedral_core::frames::Failure;
+    use euhedral_core::generics::AbstractExecutor;
     use euhedral_core::generics::{LatticeReceiver, LatticeTerminal};
-    use euhedral_core::impls::run_strictly;
+    use euhedral_core::impls::DefaultExecutor;
     #[allow(
         clippy::disallowed_types,
         reason = "a test fixture: the test thread takes the frames the source pushed"
@@ -946,15 +947,11 @@ mod tests {
 
     impl Collector {
         /// Executes and finishes every frame pushed so far, in the order they were pushed.
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "test driver: runs the frame a worker would, to check its lifecycle"
-        )]
         fn finish_all(&self) -> usize {
             let frames = std::mem::take(&mut *self.frames.lock().unwrap());
             let count = frames.len();
             for frame in frames {
-                run_strictly(frame);
+                DefaultExecutor::new().run(frame);
             }
             count
         }

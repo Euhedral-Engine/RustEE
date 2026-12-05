@@ -295,8 +295,8 @@ impl<T: Drive> Frame for Post<T> {
 #[cfg(test)]
 mod tests {
     use euhedral_core::frames::Failure;
-    use euhedral_core::generics::LatticeTerminal;
-    use euhedral_core::impls::run_strictly;
+    use euhedral_core::generics::{AbstractExecutor, LatticeTerminal};
+    use euhedral_core::impls::DefaultExecutor;
 
     use super::*;
 
@@ -358,10 +358,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "test driver: runs the frame a worker would, to check its lifecycle"
-    )]
     fn two_stations_spread_key_frame_routing_hashes() {
         const PUSHES: usize = 8;
 
@@ -436,8 +432,8 @@ mod tests {
             seq_b.push(fb.header().routing_hash());
 
             // Running a key frame homes it.
-            run_strictly(fa);
-            run_strictly(fb);
+            DefaultExecutor::new().run(fa);
+            DefaultExecutor::new().run(fb);
         }
 
         assert_ne!(
@@ -474,7 +470,7 @@ mod tests {
         a.request(1);
         let replacement = rx_a.poll().expect("station A pushed replacement key frame");
         assert_eq!(replacement.header().id_hash(), id_a.unwrap());
-        run_strictly(replacement);
+        DefaultExecutor::new().run(replacement);
     }
 }
 

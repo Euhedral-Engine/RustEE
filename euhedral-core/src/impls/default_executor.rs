@@ -34,22 +34,5 @@ impl AbstractExecutor for DefaultExecutor {
     }
 }
 
-/// Runs `frame` on the calling thread as a worker would, and fails the caller where
-/// [`run`](AbstractExecutor::run) would log the failure: an alive frame is executed, and it finishes with
-/// [`do_finally`](FrameBox::do_finally) after success or cancellation, as a dead frame does. A frame that fails or panics
-/// unwinds out of this call, unfinished. For a driver that must see a bad frame, such as a test.
-///
-/// Thread safe: it touches only `frame`, which the call owns, so any thread may call it.
-pub fn run_strictly(mut frame: FrameBox) {
-    if !frame.is_alive() {
-        frame.do_finally();
-        return;
-    }
-    match frame.execute() {
-        Ok(()) | Err(FrameError::Cancelled) => frame.do_finally(),
-        Err(error) => panic!("frame failed while run_strictly ran it: {error}"),
-    }
-}
-
 #[cfg(test)]
 mod tests;

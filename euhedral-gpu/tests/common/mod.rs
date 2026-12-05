@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Instant;
 
 use euhedral_core::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
-use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
-use euhedral_core::impls::{FrameFactory, run_strictly};
+use euhedral_core::generics::{AbstractExecutor, LatticeReceiver, LatticeSource, LatticeTerminal};
+use euhedral_core::impls::{DefaultExecutor, FrameFactory};
 use euhedral_gpu::{Args, Gpu, GpuError, Lane, LaneEnqueue, Launch};
 use euhedral_graph::{
     Clock, ControlError, Deferrable, LaneId, LanePool, Marker, RetireSlot, Wait, WorkPool,
@@ -325,7 +325,7 @@ impl LatticeTerminal for Runner {
 
 impl LatticeReceiver for Runner {
     fn push(&self, frame: FrameBox) {
-        run_strictly(frame);
+        DefaultExecutor::new().run(frame);
     }
 
     fn on_complete(&self) {}

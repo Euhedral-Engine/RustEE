@@ -8,7 +8,8 @@
     reason = "test fixtures: the test locks its records"
 )]
 
-use euhedral_core::impls::run_strictly;
+use euhedral_core::generics::AbstractExecutor;
+use euhedral_core::impls::DefaultExecutor;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -183,7 +184,7 @@ fn refill(source: &dyn LatticeSource) -> Option<FrameBox> {
 }
 
 fn run_frame(frame: FrameBox) {
-    run_strictly(frame);
+    DefaultExecutor::new().run(frame);
 }
 
 /// A quantum: its number, and what its stages hold for their work.

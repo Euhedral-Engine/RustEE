@@ -9,8 +9,8 @@
 use std::sync::{Arc, Mutex};
 
 use euhedral_core::frames::{Failure, FrameBox};
-use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
-use euhedral_core::impls::run_strictly;
+use euhedral_core::generics::{AbstractExecutor, LatticeReceiver, LatticeSource, LatticeTerminal};
+use euhedral_core::impls::DefaultExecutor;
 use euhedral_core::ingest::{IngestSink, QueueIngestSink};
 use euhedral_graph::{Deferrable, WorkPool};
 
@@ -46,14 +46,10 @@ pub fn deliver(sink: &QueueIngestSink) {
 }
 
 /// The worker runs the frames the inbox holds.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "test driver: runs the frame a worker would, to check its lifecycle"
-)]
 pub fn run_delivered(inbox: &Inbox) {
     let frames = std::mem::take(&mut *inbox.0.lock().unwrap());
     for frame in frames {
-        run_strictly(frame);
+        DefaultExecutor::new().run(frame);
     }
 }
 

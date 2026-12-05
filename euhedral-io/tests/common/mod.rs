@@ -5,8 +5,9 @@ pub mod scratch;
 use std::sync::{Arc, Mutex};
 
 use euhedral_core::frames::{Failure, FrameBox};
+use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
-use euhedral_core::impls::run_strictly;
+use euhedral_core::impls::DefaultExecutor;
 use euhedral_io::AsyncIo;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use euhedral_io::AsyncIoOptions;
@@ -54,17 +55,13 @@ impl Keep {
     }
 
     /// Runs every frame kept, and returns each one's id hash, routing hash and whether it is ordered, as it was pushed.
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "test driver: runs the frame a worker would, to check its lifecycle"
-    )]
     pub fn run_noting(&self) -> Vec<(u64, u64, bool)> {
         let frames = self.take();
         let mut pushed = Vec::with_capacity(frames.len());
         for frame in frames {
             let header = frame.header();
             pushed.push((header.id_hash(), header.routing_hash(), header.is_ordered()));
-            run_strictly(frame);
+            DefaultExecutor::new().run(frame);
         }
         pushed
     }

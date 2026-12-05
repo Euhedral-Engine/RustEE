@@ -10,10 +10,8 @@
     reason = "test fixtures: the test thread locks its records"
 )]
 #![cfg(all(feature = "async-io", any(target_os = "linux", target_os = "android")))]
-#![allow(
-    clippy::disallowed_methods,
-    reason = "test driver: runs the frame a worker would, to check its lifecycle; fixtures write files synchronously"
-)]
+// Fixtures write files synchronously, outside any lattice.
+#![allow(clippy::disallowed_methods)]
 
 mod common;
 
@@ -24,8 +22,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
+use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::generics::LatticeSource;
-use euhedral_core::impls::run_strictly;
+use euhedral_core::impls::DefaultExecutor;
 use euhedral_io::{AsyncIo, IoBuf};
 
 use common::Keep;
@@ -47,7 +46,7 @@ impl RunKept for Keep {
         let ran = frames.len();
         for frame in frames {
             IN_FRAME.set(true);
-            run_strictly(frame);
+            DefaultExecutor::new().run(frame);
             IN_FRAME.set(false);
         }
         ran

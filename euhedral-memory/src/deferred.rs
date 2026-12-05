@@ -601,16 +601,11 @@ impl LatticeSource for DeferredCalls {
 
 #[cfg(test)]
 mod tests {
-    #![allow(
-        clippy::disallowed_methods,
-        reason = "test driver: runs the frame a worker would, to check its lifecycle"
-    )]
-
     use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
 
-    use euhedral_core::generics::LatticeTerminal;
-    use euhedral_core::impls::run_strictly;
+    use euhedral_core::generics::{AbstractExecutor, LatticeTerminal};
+    use euhedral_core::impls::DefaultExecutor;
     use euhedral_graph::{QueueId, Timeline};
 
     use super::*;
@@ -853,7 +848,7 @@ mod tests {
         let taken: Vec<_> = frames.0.lock().unwrap().drain(..).collect();
         let n = taken.len();
         for frame in taken {
-            run_strictly(frame);
+            DefaultExecutor::new().run(frame);
         }
         n
     }

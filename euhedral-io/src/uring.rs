@@ -2031,12 +2031,8 @@ impl AsyncIo {
 /// Tests of the io_uring engine: reads, writes, sockets and datagrams.
 /// A stand-in for `io_uring_enter` plays the kernel's submission.
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)] // Test fixtures write files and open sockets synchronously, outside any lattice.
 mod tests {
-    #![allow(
-        clippy::disallowed_methods,
-        reason = "test driver: runs the frame a worker would; fixtures write files and open sockets synchronously"
-    )]
-
     use std::io::{Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::path::PathBuf;
@@ -2044,8 +2040,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use euhedral_core::frames::{Frame, FrameBox, FrameHeader, RunnableFrame};
-    use euhedral_core::generics::{LatticeReceiver, LatticeSource};
-    use euhedral_core::impls::run_strictly;
+    use euhedral_core::generics::{AbstractExecutor, LatticeReceiver, LatticeSource};
+    use euhedral_core::impls::DefaultExecutor;
 
     use super::super::{
         AsyncIoOptions, Continuation, DEFAULT_PIECE, IoBuf, IoDone, IoDoneOwned, IoMemory, IoThen,
@@ -3361,7 +3357,7 @@ mod tests {
             fn push(&self, frame: FrameBox) {
                 lock_test(&self.0).push(frame.header().id_hash());
                 // As a worker does: the reap frame reaps, and what it reaped is pushed within the demand.
-                run_strictly(frame);
+                DefaultExecutor::new().run(frame);
             }
             fn on_complete(&self) {
                 self.1.store(true, Ordering::Release);
