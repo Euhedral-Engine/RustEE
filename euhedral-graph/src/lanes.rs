@@ -339,7 +339,8 @@ impl LanePoolBuilder {
     }
 
     /// The pool: lane `i` is the queue set at `i`. `Err(Invalid)` if a reserved lane is unset, or if nothing is
-    /// reserved; the builder is unchanged, so the caller may set the lane and build again.
+    /// reserved; the builder is unchanged, so the caller may set the lane and build again. Pools built from one builder
+    /// share no failure state for lanes that give no failure domain: each makes its own, so `declare_dead` on one does not reach the other.
     pub fn build(&self) -> Result<Arc<LanePool>, ControlError> {
         let mut queues = Vec::with_capacity(self.lanes.len());
         for (i, queue) in self.lanes.iter().enumerate() {

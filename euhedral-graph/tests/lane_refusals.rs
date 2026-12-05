@@ -1,7 +1,9 @@
 //! A bad lane id or builder misuse returns an error, leaves the pool or builder as it was, and a later good call works.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
+use euhedral_graph::testing::{FakeTimeline, StageHarness};
 use euhedral_graph::{
     Clock, ControlError, DEFAULT_RETRY_BACKSTOP, GraphError, GraphRuntime, LaneId, LanePool,
     LanePoolBuilder, QuantumOutcome, QueueId, Stage, StageCx, StageError, StageGraph,
@@ -150,4 +152,47 @@ fn a_stage_on_a_lane_outside_the_pool_is_refused_and_the_pool_builds_a_good_grap
         Err(GraphError::Lanes(_))
     ));
     assert!(graph_on(&lanes, vec![LaneId(0)]).is_ok());
+}
+
+#[test]
+fn a_harness_lane_the_pool_lacks_is_refused_and_a_good_lane_still_runs() {
+    let (lanes, _timelines) = FakeTimeline::pool(&["a"]);
+    let harness = StageHarness::new(lanes);
+    assert!(matches!(
+        harness.on_lane(LaneId(9)),
+        Err(ControlError::Invalid(_))
+    ));
+    let (lanes, _timelines) = FakeTimeline::pool(&["a"]);
+    let harness = StageHarness::new(lanes).on_lane(LaneId(0)).unwrap();
+    assert!(harness.run(&HostStage, &1).result.is_ok());
+}
+
+struct Counting(AtomicUsize);
+
+impl Stage<u64> for Counting {
+    fn run(&self, _quantum: &u64, _cx: &StageCx<'_>) -> Result<Submitted, StageError> {
+        Ok(Submitted::done())
+    }
+
+    fn abandoned(&self, _quantum: &u64, _home: Option<&dyn Timeline>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn abandoned_may_enqueue(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn an_abandoned_home_lane_the_pool_lacks_is_refused_without_calling_the_hook() {
+    let (lanes, _timelines) = FakeTimeline::pool(&["a"]);
+    let harness = StageHarness::new(lanes).on_lane(LaneId(0)).unwrap();
+    let stage = Counting(AtomicUsize::new(0));
+    assert!(matches!(
+        harness.abandoned(&stage, &1, LaneId(9)),
+        Err(ControlError::Invalid(_))
+    ));
+    assert_eq!(stage.0.load(Ordering::Relaxed), 0);
+    harness.abandoned(&stage, &1, LaneId(0)).unwrap();
+    assert_eq!(stage.0.load(Ordering::Relaxed), 1);
 }
