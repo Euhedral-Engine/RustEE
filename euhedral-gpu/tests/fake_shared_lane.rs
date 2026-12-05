@@ -480,7 +480,7 @@ impl Fixture {
     }
 
     fn start(&self, id: u64) {
-        let _ = self.graph.start(Batch::new(id), None);
+        let _ = self.graph.start(Batch::new(id), None, Some(0));
     }
 }
 

@@ -233,7 +233,7 @@ const MEASURED: u64 = 500;
 fn retries_allocate_nothing(progress: bool) {
     let mut world = World::new(progress);
     let round = |world: &mut World| {
-        let _ = world.graph.start(RETRIES, None);
+        let _ = world.graph.start(RETRIES, None, Some(0));
         world.settle();
     };
     let before_warm_up = ALLOCATIONS.load(Ordering::Relaxed);

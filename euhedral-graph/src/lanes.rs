@@ -3,7 +3,7 @@
 use std::fmt;
 use std::num::NonZeroU64;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::retire_slot::RetireSlot;
 
@@ -73,9 +73,8 @@ pub trait DeviceQueue: Send + Sync + fmt::Debug {
     /// The highest value whose work has completed. One cheap query (`vkGetSemaphoreCounterValue`,
     /// `cuEventQuery`); never blocks.
     ///
-    /// A killed quantum's hold waits on its markers, so this must advance past the markers of a faulted device as well
-    /// (a backend does, by reporting them claimed): a value that stays behind a marker for good leaves the quantum
-    /// live and it never retires.
+    /// Whoever waits on a marker needs this to advance past the markers of a faulted device as well (a backend does,
+    /// by reporting them claimed): a value that stays behind a marker for good leaves that wait unanswered.
     fn completed(&self) -> u64;
 
     /// The highest value of a marker issued on this queue: the lane's work up to it has been submitted. When
@@ -89,9 +88,8 @@ pub trait DeviceQueue: Send + Sync + fmt::Debug {
     fn name(&self) -> &str;
 
     /// The control side of this lane, if it has one: a lane that can order other lanes' work behind markers and arm
-    /// retirements through `&self` (a backend's shared lane). A stage graph on such lanes joins every lane a quantum
-    /// used to its home lane and arms one retirement there, as Java's `quiesce` does; on a lane that is only a query
-    /// side (`None`, the default) it checks each lane's markers through `completed()` instead.
+    /// retirements through `&self` (a backend's shared lane). A lane that is only a query side (`None`, the default)
+    /// is checked through [`completed`](Self::completed) alone.
     fn control(&self) -> Option<&dyn LaneControl> {
         None
     }
@@ -121,7 +119,7 @@ impl fmt::Display for ControlError {
 
 impl std::error::Error for ControlError {}
 
-/// What a stage graph asks of a lane it joins and retires: ordering behind another lane's marker, and a retirement.
+/// What a caller asks of a lane it joins and retires: ordering behind another lane's marker, and a retirement.
 /// Java's `GpuStream.await`, `notifyRetired` and `confirmRetired`.
 pub trait LaneControl: Send + Sync {
     /// Later work on this lane waits, on the device, for `marker` of a lane of its pool. The host does not wait. A
@@ -136,38 +134,15 @@ pub trait LaneControl: Send + Sync {
     fn confirm_retired(&self, status: i32) -> Option<ControlError>;
 }
 
-/// How a stage picks one of its allowed lanes when it continues none (and, for `Fixed`, whatever it continues).
-#[derive(Clone, Copy, Debug, Default)]
-pub enum Placement {
-    /// A random allowed lane from a per-thread generator (Java's `ThreadLocalRandom`): independent frames spread over
-    /// many device orderings and the workers that submit them rarely share one, with no shared counter to contend on.
-    #[default]
-    Random,
-    /// The lane is a function of the stage: `allowed[f(stage) % allowed.len()]`, whichever thread asks and in whatever
-    /// order, and it overrides the continued lane too (Java's `fixed` placement, a test placement). Deterministic under
-    /// any number of workers.
-    Fixed(fn(usize) -> usize),
-}
-
-/// The device lanes shared by every stage graph of a process.
+/// The device lanes of a process: a numbered set of queues, their markers and the device's dead flag.
 ///
-/// A stage chooses its lane each time it runs: it continues the lane of the predecessor whose
-/// critical successor it is (each stage's lane is continued by one successor only), a root continues its graph's home
-/// lane ([`next_home`](Self::next_home)), and any other branch of a fan-out takes a random lane. A dependency between
-/// stages on different lanes is a device-side wait on the predecessor's marker; stages on one lane rely on the lane's
-/// order.
+/// A marker names the queue and lane that issued it; [`reached`](Self::reached) says whether its work completed. Which
+/// lane a piece of work goes to is the caller's choice.
 ///
-/// The pool is typed over its lane, as Java's `LanePool` holds `GpuStream`s: with the default `dyn DeviceQueue` a lane
-/// is only the query side; a pool of a backend's shared lane type gives a stage the lane it was given to submit to
-/// (see [`StageCx::lane_handle`](crate::StageCx::lane_handle)).
+/// The pool is typed over its lane: with the default `dyn DeviceQueue` a lane is only the query side; a pool of a
+/// backend's shared lane type gives the caller the lane itself to submit to ([`lane`](Self::lane)).
 pub struct LanePool<L: DeviceQueue + ?Sized = dyn DeviceQueue> {
     lanes: Vec<Arc<L>>,
-    placement: Placement,
-    /// The lanes reserved for work of a kind of their own (transfers, an engine), which a graph run is never homed on
-    /// (Java's reserved transfer lane): a bit per lane.
-    reserved: u64,
-    /// The home lane of the next graph run ([`next_home`](Self::next_home)).
-    next_home: AtomicUsize,
     /// Whether the user declared the device dead ([`declare_dead`](Self::declare_dead)).
     dead: AtomicBool,
 }
@@ -188,15 +163,15 @@ impl LanePool {
 }
 
 impl<L: DeviceQueue + Sized + 'static> LanePool<L> {
-    /// The query side of this pool: the same lanes as `dyn DeviceQueue`, for what polls them without submitting
-    /// (the lane intakes). Made once, at set-up.
+    /// The query side of this pool: the same lanes as `dyn DeviceQueue`, for what only reads them without submitting.
+    /// Made once, at set-up.
     pub fn as_queues(&self) -> Arc<LanePool> {
         let queues = self
             .lanes
             .iter()
             .map(|lane| lane.clone() as Arc<dyn DeviceQueue>)
             .collect();
-        Arc::new(LanePool::new(queues).with_placement(self.placement))
+        Arc::new(LanePool::new(queues))
     }
 }
 
@@ -209,38 +184,8 @@ impl<L: DeviceQueue + ?Sized> LanePool<L> {
         );
         Self {
             lanes,
-            placement: Placement::default(),
-            reserved: 0,
-            next_home: AtomicUsize::new(0),
             dead: AtomicBool::new(false),
         }
-    }
-
-    /// The same pool with `placement` for stages that continue no lane.
-    #[must_use]
-    pub fn with_placement(mut self, placement: Placement) -> Self {
-        self.placement = placement;
-        self
-    }
-
-    /// The same pool with `lanes` reserved for work of a kind of their own (Java's transfer lane): a graph run's home
-    /// lane is never one of them. Stages still name the lanes they may run on, so a stage allowed there runs there.
-    /// Panics if every lane is reserved.
-    #[must_use]
-    pub fn with_reserved_lanes(mut self, lanes: &[LaneId]) -> Self {
-        for lane in lanes {
-            assert!(
-                usize::from(lane.0) < self.lanes.len(),
-                "lane {} is not in the pool",
-                lane.0
-            );
-            self.reserved |= 1 << lane.0;
-        }
-        assert!(
-            self.reserved.count_ones() as usize != self.lanes.len(),
-            "a pool needs a lane that is not reserved"
-        );
-        self
     }
 
     pub fn len(&self) -> usize {
@@ -278,53 +223,9 @@ impl<L: DeviceQueue + ?Sized> LanePool<L> {
 
     /// Whether no lane has marked work in flight: every lane's [`completed`](DeviceQueue::completed) has reached its
     /// [`issued`](DeviceQueue::issued) marker. A moment of this reading is not a hold: a lane may submit the next instant.
-    /// Work a lane has submitted but not yet marked is not seen; a lane that marks after each unit of work (as the lane
-    /// sources do) has none outside a unit.
+    /// Work a lane has submitted but not yet marked is not seen.
     pub fn idle(&self) -> bool {
         self.lanes.iter().all(|q| q.completed() >= q.issued())
-    }
-
-    /// The home lane of a new graph run, taken in turn over the pool's compute lanes (the lanes that are not
-    /// [reserved](Self::with_reserved_lanes); Java `LanePool.nextHome`): the lane its roots, and so its critical chain,
-    /// continue in every quantum.
-    pub fn next_home(&self) -> LaneId {
-        let compute = self.lanes.len() - self.reserved.count_ones() as usize;
-        let mut turn = self.next_home.fetch_add(1, Ordering::Relaxed) % compute;
-        for lane in 0..self.lanes.len() {
-            if self.reserved & (1 << lane) != 0 {
-                continue;
-            }
-            if turn == 0 {
-                return LaneId(u16::try_from(lane).expect("at most 64 lanes"));
-            }
-            turn -= 1;
-        }
-        unreachable!("a pool has a compute lane")
-    }
-
-    /// The lane for `stage`. With [`Placement::Fixed`] it is the placement's, whatever `continued` says (Java's `fixed`
-    /// overrides the continued lane: a test placement). Otherwise it is `continued` (the lane of the predecessor the
-    /// stage is the critical successor of, or the home lane of a root) when given and among `allowed`, else a random
-    /// one of `allowed`. `allowed` lists the lanes able to run the stage's kind of work (compute, copy, a hardware
-    /// engine). Panics if `allowed` is empty (a CPU-only stage chooses no lane).
-    pub fn choose(&self, stage: usize, allowed: &[LaneId], continued: Option<LaneId>) -> LaneId {
-        assert!(
-            !allowed.is_empty(),
-            "a stage with device work needs at least one allowed lane"
-        );
-        if let Placement::Fixed(lane_of) = self.placement {
-            return allowed[lane_of(stage) % allowed.len()];
-        }
-        if let Some(lane) = continued
-            && allowed.contains(&lane)
-        {
-            return lane;
-        }
-        if let [only] = allowed {
-            return *only;
-        }
-        let pick = euhedral_data_structures::atomics::thread_random::next_u64() as usize;
-        allowed[pick % allowed.len()]
     }
 }
 
@@ -457,100 +358,6 @@ mod tests {
                 .map(|_| Arc::new(Idle(QueueId::next())) as Arc<dyn DeviceQueue>)
                 .collect(),
         )
-    }
-
-    #[test]
-    fn a_stage_continues_its_predecessors_lane_when_it_may_run_there() {
-        let pool = pool(4);
-        let compute = [LaneId(1), LaneId(2)];
-        for _ in 0..10 {
-            assert_eq!(pool.choose(0, &compute, Some(LaneId(2))), LaneId(2));
-        }
-    }
-
-    #[test]
-    fn a_random_placement_picks_only_allowed_lanes_and_reaches_every_one() {
-        let pool = pool(4);
-        let allowed = [LaneId(1), LaneId(2), LaneId(3)];
-        let mut seen = [false; 4];
-        for _ in 0..2_000 {
-            let lane = pool.choose(0, &allowed, Some(LaneId(0)));
-            assert!(
-                allowed.contains(&lane),
-                "a lane it may not run on: {lane:?}"
-            );
-            seen[usize::from(lane.0)] = true;
-        }
-        assert_eq!(
-            seen,
-            [false, true, true, true],
-            "every allowed lane, and no other"
-        );
-    }
-
-    #[test]
-    fn a_fixed_placement_is_a_function_of_the_stage_whichever_thread_asks() {
-        let pool = pool(4).with_placement(Placement::Fixed(|stage| stage));
-        let compute = [LaneId(1), LaneId(2), LaneId(3)];
-        let expected = |stage: usize| compute[stage % compute.len()];
-        for stage in 0..9 {
-            assert_eq!(pool.choose(stage, &compute, None), expected(stage));
-        }
-        assert_eq!(
-            pool.choose(65_536, &compute, None),
-            expected(65_536),
-            "stage indices past u16::MAX are not narrowed"
-        );
-        let pool = &pool;
-        std::thread::scope(|scope| {
-            for _ in 0..4 {
-                scope.spawn(move || {
-                    for stage in (0..9).rev() {
-                        assert_eq!(pool.choose(stage, &compute, None), expected(stage));
-                    }
-                });
-            }
-        });
-        assert_eq!(
-            pool.choose(5, &compute, Some(LaneId(1))),
-            expected(5),
-            "a continued lane does not win over the fixed one"
-        );
-        assert_ne!(expected(5), LaneId(1), "the test continues another lane");
-    }
-
-    #[test]
-    fn homes_are_taken_in_turn_over_the_lanes() {
-        let pool = pool(3);
-        let homes: Vec<LaneId> = (0..7).map(|_| pool.next_home()).collect();
-        assert_eq!(
-            homes,
-            [0, 1, 2, 0, 1, 2, 0].map(LaneId),
-            "Java `nextHome`: a graph's home lane, round robin"
-        );
-    }
-
-    #[test]
-    fn a_single_allowed_lane_is_taken_whatever_the_placement() {
-        let pool = pool(4).with_placement(Placement::Fixed(|_| 7));
-        assert_eq!(pool.choose(0, &[LaneId(3)], None), LaneId(3));
-    }
-
-    #[test]
-    fn a_reserved_lane_is_never_a_home() {
-        let pool = pool(4).with_reserved_lanes(&[LaneId(1), LaneId(3)]);
-        let homes: Vec<LaneId> = (0..6).map(|_| pool.next_home()).collect();
-        assert_eq!(
-            homes,
-            [0, 2, 0, 2, 0, 2].map(LaneId),
-            "Java `nextHome`: compute lanes only"
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "at least one allowed lane")]
-    fn a_stage_with_no_allowed_lane_cannot_choose() {
-        let _ = pool(1).choose(0, &[], None);
     }
 
     #[test]

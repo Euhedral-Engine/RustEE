@@ -263,6 +263,7 @@ impl Fixture {
                 hold: Mutex::default(),
             },
             None,
+            Some(0),
         );
     }
 }

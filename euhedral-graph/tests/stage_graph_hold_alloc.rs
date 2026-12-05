@@ -360,7 +360,7 @@ const MEASURED: u64 = 500;
 fn holds_allocate_nothing(release: Release) {
     let mut world = World::new(release);
     let round = |world: &mut World, q: u64| {
-        let _ = world.graph.start(q, None);
+        let _ = world.graph.start(q, None, Some(0));
         world.settle();
     };
     let before_warm_up = ALLOCATIONS.load(Ordering::Relaxed);

@@ -299,7 +299,7 @@ fn overlapping_quanta(window: usize) {
             out: block.addr + 8 * i as u64 + 4,
             hold: Mutex::default(),
         };
-        let _ = graph.start(work, None::<euhedral_graph::ExternalEdge>);
+        let _ = graph.start(work, None::<euhedral_graph::ExternalEdge>, Some(0));
     }
     assert!(
         wait_until(Duration::from_secs(60), || lock(&outcomes).len() == QUANTA),
