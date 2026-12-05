@@ -157,6 +157,7 @@ def workspace_crates(root):
 def nothing_affected(crates, reason):
     """What `affected.py` publishes for a change that affects nothing."""
     out = {"any": "false", "everything": "false", "args": "", "packages": "", "crates": ""}
+    out.update({"lint_any": "false", "lint_packages": "", "lint_crates": ""})
     out.update({crate: "false" for crate in crates})
     out.update({"miri": "false", "miri_matrix": '{"include":[]}', "miri_reasons": "", "reason": reason})
     return out

@@ -76,6 +76,9 @@ jobs:
       euhedral_net: ${{ steps.merge.outputs.euhedral_net || steps.affected.outputs.euhedral_net }}
       euhedral_gpu: ${{ steps.merge.outputs.euhedral_gpu || steps.affected.outputs.euhedral_gpu }}
       euhedral_benchmarks: ${{ steps.merge.outputs.euhedral_benchmarks || steps.affected.outputs.euhedral_benchmarks }}
+      lint_any: ${{ steps.merge.outputs.lint_any || steps.affected.outputs.lint_any }}
+      lint_packages: ${{ steps.merge.outputs.lint_packages || steps.affected.outputs.lint_packages }}
+      lint_crates: ${{ steps.merge.outputs.lint_crates || steps.affected.outputs.lint_crates }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -314,6 +317,124 @@ jobs:
         if: failure()
         env:
           PATH: /usr/bin:/bin
+          GITEA_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          curl -fsS --max-time 30 -X POST -H "Authorization: token $GITEA_TOKEN" "$RUN_URL/cancel"
+
+  # A change that only edits comments in a crate's sources leaves the crate lint only (scripts/ci/affected.py): fmt and
+  # clippy, and no other job. A doc comment can still fail a doc lint, and a doctest is code (never comment-only).
+  lint:
+    needs: changes
+    if: needs.changes.outputs.lint_any == 'true'
+    runs-on: arbiter-docker-unconfined
+    defaults:
+      run:
+        shell: bash
+    env:
+      ARBITER_ARGS: "--threads 8 --mem 6G"
+      ARBITER_EST: "600"
+      LINT_PACKAGES: ${{ needs.changes.outputs.lint_packages }}
+      LINT_CRATES: ${{ needs.changes.outputs.lint_crates }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the toolchain pinned in mise.toml (gitea)
+        run: |
+          mise install rust >/dev/null
+          mise env --json | python3 -c '
+          import json, os, sys
+          env = json.load(sys.stdin)
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              for key in ("CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"):
+                  if key in env:
+                      f.write(key + "=" + env[key] + "\n")
+          have = os.environ["PATH"].split(":")
+          with open(os.environ["GITHUB_PATH"], "a") as f:
+              for entry in env.get("PATH", "").split(":"):
+                  if entry and entry not in have:
+                      f.write(entry + "\n")
+          '
+          eval "$(mise env -s bash)"
+          rustc --version
+          cargo --version
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: |
+          read -ra packages <<<"$LINT_PACKAGES"
+          cargo clippy "${packages[@]}" --all-targets -- -D warnings
+
+      - name: Clippy (production libraries, no dev features)
+        run: |
+          read -ra packages <<<"$LINT_PACKAGES"
+          cargo clippy "${packages[@]}" --lib -- -D warnings
+
+      - name: Clippy, CUDA backend
+        run: |
+          for crate in euhedral-memory euhedral-gpu; do
+            case " $LINT_CRATES " in
+              *" $crate "*) cargo clippy -p "$crate" --all-targets --features cuda -- -D warnings ;;
+            esac
+          done
+
+      - name: Workspace lock scanner
+        run: cargo test -p euhedral-core --test lock_scanner
+
+      - name: Compile the loom builds
+        if: runner.os == 'Linux'
+        run: |
+          for crate in euhedral-data-structures euhedral-graph euhedral-gpu; do
+            case " $LINT_CRATES " in
+              *" $crate "*) RUSTFLAGS="--cfg loom" cargo test -p "$crate" --release --lib --no-run ;;
+            esac
+          done
+
+      - name: Cancel the run (gitea)
+        if: failure()
+        env:
+          PATH: /usr/bin:/bin
+          GITEA_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          curl -fsS --max-time 30 -X POST -H "Authorization: token $GITEA_TOKEN" "$RUN_URL/cancel"
+
+  # A lint-only change still compiles on Windows (no clippy, no tests there): a stray doc comment in a Windows-only file is
+  # a parse error that Linux never sees.
+  windows-check:
+    needs: changes
+    if: needs.changes.outputs.lint_any == 'true'
+    runs-on: arbiter-windows
+    defaults:
+      run:
+        shell: bash
+    env:
+      LINT_PACKAGES: ${{ needs.changes.outputs.lint_packages }}
+      LINT_CRATES: ${{ needs.changes.outputs.lint_crates }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the toolchain pinned in mise.toml (gitea)
+        run: |
+          mise install rust >/dev/null
+          mise exec -- rustc --version
+          mise exec -- cargo --version
+
+      - name: Check
+        run: |
+          read -ra packages <<<"$LINT_PACKAGES"
+          mise exec -- cargo check "${packages[@]}" --all-targets
+          for crate in euhedral-memory euhedral-gpu; do
+            case " $LINT_CRATES " in
+              *" $crate "*) mise exec -- cargo check -p "$crate" --all-targets --features cuda ;;
+            esac
+          done
+
+      - name: Cancel the run (gitea)
+        if: failure()
+        env:
           GITEA_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
@@ -860,7 +981,7 @@ jobs:
   # Always runs, and fails only if a job failed or was cancelled: a job skipped because no crate it covers was affected
   # counts as success. This is the one check to require on a branch.
   ci-ok:
-    needs: [changes, workflows, workspace, check-repo, bazel, abort-bazel, device, miri-build, miri, windows-workspace, windows-bazel]
+    needs: [changes, workflows, workspace, lint, windows-check, check-repo, bazel, abort-bazel, device, miri-build, miri, windows-workspace, windows-bazel]
     if: always()
     runs-on: arbiter-docker
     env:
