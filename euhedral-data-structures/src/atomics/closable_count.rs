@@ -23,8 +23,7 @@ impl ClosableCount {
         self.0.fetch_add(1, Ordering::AcqRel) >= 0
     }
 
-    /// Takes `entries` off the count: at most the entries in. Leaving more turns an open count negative, so it reads
-    /// as closed, and wraps a closed one open again.
+    /// Takes `entries` off the count: at most the entries in.
     #[inline]
     pub fn leave(&self, entries: u64) {
         if entries > 0 {
@@ -68,7 +67,7 @@ impl Default for ClosableCount {
 }
 
 /// Leaves a [`ClosableCount`] for the entries it holds, once, when dropped: also when the holder unwinds. Add
-/// entries as they are taken, so a panic in between still leaves them.
+/// entries as they are taken, so a panic in between still leaves them. It belongs to one thread (it is not `Sync`).
 pub struct Leaving<'a> {
     count: &'a ClosableCount,
     entries: Cell<u64>,

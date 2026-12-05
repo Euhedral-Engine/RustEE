@@ -85,6 +85,7 @@ mod tests {
 
     #[test]
     fn a_refused_enqueue_that_finish_waited_on_ends_the_source_when_it_leaves() {
+        // This drives `end_after_refusal` itself; the call to it inside `offer_counted` is not covered.
         let (source, receiver) = attached(false);
         assert!(source.enqueue(frame(1)).is_ok());
         // A refused enqueue has counted itself in; `finish` and the drain run before it takes the entry back.

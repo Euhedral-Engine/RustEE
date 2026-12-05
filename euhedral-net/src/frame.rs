@@ -1539,8 +1539,8 @@ impl StreamSourceHandle {
             let has_queued = has_peeked || !self.producer.is_empty();
             let should_finish = self.closed.load(Ordering::SeqCst)
                 && !has_queued
-                // A closed count reads zero entries at `count`, so an ended source is told apart by `is_closed`:
-                // it must not take another pass.
+                // `count` masks the closed bit, so a closed source with no entries left reads zero too: `is_closed`
+                // keeps an ended source from taking another pass.
                 && !self.queued.is_closed()
                 && self.queued.count() == 0;
             let should_deliver = has_queued
