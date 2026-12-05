@@ -22,8 +22,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use euhedral_core::frames::{Frame, FrameBox, FrameHeader};
-use euhedral_core::generics::LatticeSource;
+use euhedral_core::frames::{Failure, Frame, FrameBox, FrameHeader};
+use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
+use euhedral_core::impls::run_strictly;
 #[cfg(target_os = "linux")]
 use euhedral_io::MAX_PIECE;
 use euhedral_io::{
@@ -253,7 +254,7 @@ impl euhedral_core::generics::LatticeReceiver for Collector {
         // As a worker does: the reap frame the source pushes reaps, and what it reaped comes out within the demand.
         // Only the completions' frames (small tags) are recorded.
         let id = frame.header().id_hash();
-        common::strict::run_strictly(frame);
+        run_strictly(frame);
         if id < 1 << 32 {
             self.tags.lock().unwrap().push(id);
         }
@@ -923,5 +924,114 @@ fn write_from_error_returns_memory_intact_on(open: fn() -> Arc<AsyncIo>) {
 fn write_from_error_returns_memory_intact() {
     for open in common::engines() {
         write_from_error_returns_memory_intact_on(open);
+    }
+}
+
+/// A receiver that keeps what the source pushes, to be run by the test as a worker would.
+#[derive(Default)]
+struct Keep {
+    frames: Mutex<Vec<FrameBox>>,
+}
+
+impl Keep {
+    /// Runs every frame kept and returns each one's id hash, routing hash and whether it is ordered, as it was pushed.
+    fn run_noting(&self) -> Vec<(u64, u64, bool)> {
+        let frames = std::mem::take(&mut *self.frames.lock().unwrap());
+        let mut pushed = Vec::with_capacity(frames.len());
+        for frame in frames {
+            let header = frame.header();
+            pushed.push((header.id_hash(), header.routing_hash(), header.is_ordered()));
+            run_strictly(frame);
+        }
+        pushed
+    }
+}
+
+impl LatticeTerminal for Keep {
+    fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
+}
+
+impl LatticeReceiver for Keep {
+    fn push(&self, frame: FrameBox) {
+        self.frames.lock().unwrap().push(frame);
+    }
+
+    fn on_complete(&self) {}
+
+    fn on_error(&self, _error: Failure) {}
+}
+
+/// The key frames a source pushes for `PUSHES` reads, each read followed by one request, a run of what the request
+/// pushed and a drain of the read.
+fn key_frames_pushed_by_requests<const PUSHES: usize>(
+    io: &Arc<AsyncIo>,
+    file: &OwnedFile,
+) -> Vec<(u64, u64, bool)> {
+    let keep = Arc::new(Keep::default());
+    io.clone().add_downstream(keep.clone());
+    let mut pushed = Vec::with_capacity(PUSHES);
+    for _ in 0..PUSHES {
+        // A new submission is something new for the key to look at, and nothing reaps it before the key does.
+        io.read_into(
+            raw(file),
+            0,
+            vec![SENTINEL; 16],
+            Box::new(|_| Ended::frame(2)),
+        )
+        .unwrap();
+        io.request(1);
+        let frames = keep.run_noting();
+        assert_eq!(frames.len(), 1, "a request pushes the key and nothing else");
+        pushed.extend(frames);
+        drain(io);
+        // The read's own frame went to the receiver: run it, so the next request pushes the key alone.
+        keep.run_noting();
+    }
+    pushed
+}
+
+fn two_sources_spread_their_key_frames_on(open: fn() -> Arc<AsyncIo>) {
+    const PUSHES: usize = 8;
+    let (a, b) = (open(), open());
+    let (_scratch_a, file_a) = open_file(&a, "spread-a", &content(64));
+    let (_scratch_b, file_b) = open_file(&b, "spread-b", &content(64));
+    let from_a = key_frames_pushed_by_requests::<PUSHES>(&a, &file_a);
+    let from_b = key_frames_pushed_by_requests::<PUSHES>(&b, &file_b);
+
+    assert_ne!(
+        from_a[0].0, from_b[0].0,
+        "distinct sources must not share a key frame id hash"
+    );
+    for (source, pushed) in [("A", &from_a), ("B", &from_b)] {
+        assert!(
+            pushed.iter().all(|(id, ..)| *id == pushed[0].0),
+            "source {source} pushes one key frame"
+        );
+        assert!(
+            pushed.iter().all(|(_, _, ordered)| !ordered),
+            "source {source}'s key frame is unordered"
+        );
+        for k in 1..PUSHES {
+            assert_ne!(
+                pushed[k - 1].1,
+                pushed[k].1,
+                "source {source} must advance its routing hash"
+            );
+        }
+    }
+    for k in 0..PUSHES {
+        assert_ne!(from_a[k].1, from_b[k].1, "two sources collided on push {k}");
+    }
+    let first_xor = from_a[0].1 ^ from_b[0].1;
+    assert!(
+        (1..PUSHES).any(|k| (from_a[k].1 ^ from_b[k].1) != first_xor),
+        "routing hashes across sources must not differ only by a constant XOR"
+    );
+}
+
+#[test]
+fn two_sources_spread_their_key_frames_across_workers() {
+    for open in common::engines() {
+        two_sources_spread_their_key_frames_on(open);
     }
 }

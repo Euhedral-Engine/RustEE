@@ -4,8 +4,7 @@
     reason = "test fixtures: the test thread locks its records"
 )]
 
-mod common;
-
+use euhedral_core::impls::run_strictly;
 use euhedral_memory::{
     ClaimResult, LocationKind, LocationSpec, OwnerSpec, Placed, PlanItem, PlanRequest, Planner,
     Priority, Reaper, Scope,
@@ -343,7 +342,7 @@ fn give_back_orders_arrive_as_frames_of_the_lattice_source() {
     let source = p.give_backs();
     let n = source.pull(
         &mut |f| {
-            common::run_strictly(f);
+            run_strictly(f);
         },
         &mut |_| false,
         8,
@@ -631,7 +630,7 @@ fn a_give_back_order_runs_its_handler_only_when_its_frame_executes() {
     assert_eq!(frames.len(), 1, "one order, one frame");
     // A worker executes it.
     for frame in frames {
-        common::run_strictly(frame);
+        run_strictly(frame);
     }
     assert_eq!(got.lock().unwrap().len(), 1);
 }
@@ -730,7 +729,7 @@ fn orders_are_pushed_only_within_the_demand_asked_for() {
         "nothing more is there"
     );
     for f in std::mem::take(&mut *keep.frames.lock().unwrap()) {
-        common::run_strictly(f);
+        run_strictly(f);
     }
     assert_eq!(*got.lock().unwrap(), vec![GIB, 2 * GIB, 3 * GIB]);
 }
@@ -746,7 +745,7 @@ fn a_stop_matched_order_stays_first_for_its_owner() {
     assert_eq!(source.pull(&mut |f| frames.push(f), &mut |_| false, 8), 3);
     assert_eq!(p.orders_pending(), 0);
     for f in frames {
-        common::run_strictly(f);
+        run_strictly(f);
     }
     assert_eq!(
         *got.lock().unwrap(),
@@ -809,7 +808,7 @@ fn an_order_a_pull_refused_is_pushed_first_by_the_next_request() {
     assert_eq!(source.pull(&mut |_| panic!("refused"), &mut |_| true, 8), 0);
     source.request(8);
     for f in std::mem::take(&mut *keep.frames.lock().unwrap()) {
-        common::run_strictly(f);
+        run_strictly(f);
     }
     assert_eq!(*got.lock().unwrap(), vec![GIB, 2 * GIB, 3 * GIB]);
 }
@@ -868,7 +867,7 @@ fn more_than_one_chunk_of_give_back_orders_delivers_every_order_without_dropping
     assert_eq!(frames.len(), COUNT);
 
     for f in frames {
-        common::run_strictly(f);
+        run_strictly(f);
     }
     let got = delivered.lock().unwrap();
     assert_eq!(got.len(), COUNT);

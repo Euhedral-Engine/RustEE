@@ -604,8 +604,8 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
 
-    use euhedral_core::generics::{AbstractExecutor, LatticeTerminal};
-    use euhedral_core::impls::DefaultExecutor;
+    use euhedral_core::generics::LatticeTerminal;
+    use euhedral_core::impls::run_strictly;
     use euhedral_graph::{QueueId, Timeline};
 
     use super::*;
@@ -848,7 +848,7 @@ mod tests {
         let taken: Vec<_> = frames.0.lock().unwrap().drain(..).collect();
         let n = taken.len();
         for frame in taken {
-            DefaultExecutor::new().run(frame);
+            run_strictly(frame);
         }
         n
     }

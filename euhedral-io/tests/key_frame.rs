@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use euhedral_core::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
+use euhedral_core::impls::run_strictly;
 use euhedral_io::{AsyncIo, IoBuf};
 
 thread_local! {
@@ -53,7 +54,7 @@ impl Keep {
                 frame.header().is_ordered(),
             ));
             IN_FRAME.set(true);
-            common::strict::run_strictly(frame);
+            run_strictly(frame);
             IN_FRAME.set(false);
         }
         pushed
@@ -168,83 +169,6 @@ fn a_request_and_a_pull_reap_nothing_and_the_key_frame_does_on(open: fn() -> Arc
 fn a_request_and_a_pull_reap_nothing_and_the_key_frame_does() {
     for open in common::engines() {
         a_request_and_a_pull_reap_nothing_and_the_key_frame_does_on(open);
-    }
-}
-
-/// The key frames a source pushes for `PUSHES` submissions, each submission followed by one request and a run of what
-/// the request pushed.
-fn key_frames_pushed_by_requests<const PUSHES: usize>(
-    io: &Arc<AsyncIo>,
-    streams: &mut Vec<std::os::unix::net::UnixStream>,
-) -> Vec<(u64, u64, bool)> {
-    use std::os::fd::AsRawFd;
-    let keep = Arc::new(Keep::default());
-    io.clone().add_downstream(keep.clone());
-    let mut pushed = Vec::with_capacity(PUSHES);
-    for _ in 0..PUSHES {
-        // A receive nobody feeds stays in flight, and a new submission is something new for the key to look at.
-        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
-        io.recv(
-            ours.as_raw_fd(),
-            IoBuf {
-                bytes: vec![0; 16],
-                filled: 0,
-            },
-            Box::new(|_| FrameBox::new(FrameHeader::new(3), Ended)),
-        )
-        .unwrap();
-        streams.extend([ours, theirs]);
-        io.request(1);
-        let frames = keep.run_noting();
-        assert_eq!(frames.len(), 1, "a request pushes the key and nothing else");
-        pushed.extend(frames);
-    }
-    pushed
-}
-
-fn two_sources_spread_their_key_frames_on(open: fn() -> Arc<AsyncIo>) {
-    const PUSHES: usize = 8;
-    let (a, b) = (open(), open());
-    // The streams outlive the receives in flight.
-    let mut streams = Vec::new();
-    let from_a = key_frames_pushed_by_requests::<PUSHES>(&a, &mut streams);
-    let from_b = key_frames_pushed_by_requests::<PUSHES>(&b, &mut streams);
-
-    assert_ne!(
-        from_a[0].0, from_b[0].0,
-        "distinct sources must not share a key frame id hash"
-    );
-    for (source, pushed) in [("A", &from_a), ("B", &from_b)] {
-        assert!(
-            pushed.iter().all(|(id, ..)| *id == pushed[0].0),
-            "source {source} pushes one key frame"
-        );
-        assert!(
-            pushed.iter().all(|(_, _, ordered)| !ordered),
-            "source {source}'s key frame is unordered"
-        );
-        for k in 1..PUSHES {
-            assert_ne!(
-                pushed[k - 1].1,
-                pushed[k].1,
-                "source {source} must advance its routing hash"
-            );
-        }
-    }
-    for k in 0..PUSHES {
-        assert_ne!(from_a[k].1, from_b[k].1, "two sources collided on push {k}");
-    }
-    let first_xor = from_a[0].1 ^ from_b[0].1;
-    assert!(
-        (1..PUSHES).any(|k| (from_a[k].1 ^ from_b[k].1) != first_xor),
-        "routing hashes across sources must not differ only by a constant XOR"
-    );
-}
-
-#[test]
-fn two_sources_spread_their_key_frames_across_workers() {
-    for open in common::engines() {
-        two_sources_spread_their_key_frames_on(open);
     }
 }
 

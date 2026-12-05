@@ -2041,6 +2041,7 @@ mod tests {
 
     use euhedral_core::frames::{Frame, FrameBox, FrameHeader, RunnableFrame};
     use euhedral_core::generics::{LatticeReceiver, LatticeSource};
+    use euhedral_core::impls::run_strictly;
 
     use super::super::{
         AsyncIoOptions, Continuation, DEFAULT_PIECE, IoBuf, IoDone, IoDoneOwned, IoMemory, IoThen,
@@ -3356,7 +3357,7 @@ mod tests {
             fn push(&self, frame: FrameBox) {
                 lock_test(&self.0).push(frame.header().id_hash());
                 // As a worker does: the reap frame reaps, and what it reaped is pushed within the demand.
-                crate::strict::run_strictly(frame);
+                run_strictly(frame);
             }
             fn on_complete(&self) {
                 self.1.store(true, Ordering::Release);

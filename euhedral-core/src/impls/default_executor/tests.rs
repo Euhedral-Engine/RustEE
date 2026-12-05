@@ -489,3 +489,35 @@ fn run_batch_recovers_when_both_execute_and_error_finalizer_panic() {
         ]
     );
 }
+
+#[test]
+fn run_strictly_finishes_success_cancel_and_dead_frames() {
+    for (frame, expected) in [
+        (
+            Scripted::new(Behaviour::Succeed, &log()),
+            ["execute", "finally"].as_slice(),
+        ),
+        (
+            Scripted::new(Behaviour::Cancel, &log()),
+            ["execute", "finally"].as_slice(),
+        ),
+        (
+            Scripted::dead(Behaviour::Succeed, &log()),
+            ["finally"].as_slice(),
+        ),
+    ] {
+        let log = frame.log.clone();
+        run_strictly(frame.into_box());
+        assert_eq!(events(&log), expected);
+    }
+}
+
+#[test]
+fn run_strictly_unwinds_on_a_failing_or_panicking_frame() {
+    for behaviour in [Behaviour::Fail, Behaviour::Panic] {
+        let frame = Scripted::new(behaviour, &log()).into_box();
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_strictly(frame)));
+        assert!(outcome.is_err(), "a failing frame must fail the caller");
+    }
+}

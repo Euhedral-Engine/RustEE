@@ -3845,11 +3845,6 @@ impl LatticeSource for AsyncIo {
     }
 }
 
-/// Runs a frame by hand for the unit tests, failing on a frame that fails.
-#[cfg(test)]
-#[path = "../tests/common/strict.rs"]
-mod strict;
-
 /// Compiles the examples in the crate README as doctests.
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
@@ -3872,6 +3867,7 @@ mod tests {
 
     use euhedral_core::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
     use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
+    use euhedral_core::impls::run_strictly;
     use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason, IngestSink, QueueIngestSink};
 
     use super::{
@@ -4156,7 +4152,7 @@ mod tests {
 
     impl LatticeReceiver for RunInline {
         fn push(&self, frame: FrameBox) {
-            crate::strict::run_strictly(frame);
+            run_strictly(frame);
         }
 
         fn on_complete(&self) {}

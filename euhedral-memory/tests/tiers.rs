@@ -5,13 +5,12 @@
     reason = "test fixtures: the test thread locks its records"
 )]
 
-mod common;
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use euhedral_core::frames::{Failure, FrameBox};
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
+use euhedral_core::impls::run_strictly;
 use euhedral_memory::{
     ClaimResult, Copier, CopyError, LocationId, LocationKind, LocationSpec, MoveDone, MoveError,
     MoveHandler, Mover, OwnerId, OwnerSpec, Planner, Priority, Retired, Scope, TierPool,
@@ -234,7 +233,7 @@ fn a_move_released_midway_gives_both_slots_back() {
     let source = r.mover.moves();
     let n = source.pull(
         &mut |f| {
-            common::run_strictly(f);
+            run_strictly(f);
         },
         &mut |_| false,
         8,
@@ -559,9 +558,21 @@ impl Keep {
         let frames = self.take();
         let n = frames.len();
         for frame in frames {
-            common::run_strictly(frame);
+            run_strictly(frame);
         }
         n
+    }
+
+    /// Runs every frame kept and returns each one's id hash, routing hash and whether it is ordered, as it was pushed.
+    fn run_noting(&self) -> Vec<(u64, u64, bool)> {
+        let frames = self.take();
+        let mut pushed = Vec::with_capacity(frames.len());
+        for frame in frames {
+            let header = frame.header();
+            pushed.push((header.id_hash(), header.routing_hash(), header.is_ordered()));
+            run_strictly(frame);
+        }
+        pushed
     }
 }
 
@@ -666,6 +677,70 @@ fn a_request_or_pull_of_the_moves_source_drives_no_move_and_a_frame_does() {
     source.request(8);
     assert!(keep.run() >= 1);
     assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+/// The pump frames a source pushes for `PUSHES` moves, each move followed by one request that pushes the pump and one
+/// that pushes the completion.
+fn pump_frames_pushed_by_requests<const PUSHES: usize>(
+    r: &Rig,
+    seen: &std::sync::Mutex<Vec<MoveDone>>,
+) -> Vec<(u64, u64, bool)> {
+    let source = r.mover.moves();
+    let keep = Arc::new(Keep::default());
+    source.clone().add_downstream(keep.clone());
+    let mut pushed = Vec::with_capacity(PUSHES);
+    for _ in 0..PUSHES {
+        source.request(8);
+        let pumps = keep.run_noting();
+        assert_eq!(pumps.len(), 1, "a request pushes the pump and nothing else");
+        pushed.extend(pumps);
+        assert_eq!(r.mover.in_flight(), 0, "the pump finished the move");
+        // The completion is a frame too. Its resident moves back, which is a new move.
+        source.request(8);
+        keep.run();
+        let done = *seen.lock().unwrap().last().expect("the move ended");
+        r.mover.move_to(done.resident, done.from).unwrap();
+    }
+    pushed
+}
+
+#[test]
+fn two_movers_spread_their_pump_frames_across_workers() {
+    const PUSHES: usize = 8;
+    let (rig_a, _, seen_a) = moving_rig_with(0);
+    let (rig_b, _, seen_b) = moving_rig_with(0);
+    let from_a = pump_frames_pushed_by_requests::<PUSHES>(&rig_a, &seen_a);
+    let from_b = pump_frames_pushed_by_requests::<PUSHES>(&rig_b, &seen_b);
+
+    assert_ne!(
+        from_a[0].0, from_b[0].0,
+        "distinct sources must not share a pump frame id hash"
+    );
+    for (source, pushed) in [("A", &from_a), ("B", &from_b)] {
+        assert!(
+            pushed.iter().all(|(id, ..)| *id == pushed[0].0),
+            "source {source} pushes one pump frame"
+        );
+        assert!(
+            pushed.iter().all(|(_, _, ordered)| !ordered),
+            "source {source}'s pump frame is unordered"
+        );
+        for k in 1..PUSHES {
+            assert_ne!(
+                pushed[k - 1].1,
+                pushed[k].1,
+                "source {source} must advance its routing hash"
+            );
+        }
+    }
+    for k in 0..PUSHES {
+        assert_ne!(from_a[k].1, from_b[k].1, "two sources collided on push {k}");
+    }
+    let first_xor = from_a[0].1 ^ from_b[0].1;
+    assert!(
+        (1..PUSHES).any(|k| (from_a[k].1 ^ from_b[k].1) != first_xor),
+        "routing hashes across sources must not differ only by a constant XOR"
+    );
 }
 
 #[test]
@@ -937,7 +1012,7 @@ fn a_stop_matched_completion_stays_first() {
     let mut frames = Vec::new();
     assert_eq!(source.pull(&mut |f| frames.push(f), &mut |_| false, 8), 2);
     for f in frames {
-        common::run_strictly(f);
+        run_strictly(f);
     }
     let order: Vec<_> = seen.lock().unwrap().iter().map(|d| d.resident).collect();
     assert_eq!(
@@ -1070,7 +1145,7 @@ fn more_than_one_chunk_of_move_completions_delivers_every_completion_without_dro
     let mut pulled = Vec::new();
     assert_eq!(source.pull(&mut |f| pulled.push(f), &mut |_| false, 30), 30);
     for f in pulled {
-        common::run_strictly(f);
+        run_strictly(f);
     }
     let keep = Arc::new(Keep::default());
     source.clone().add_downstream(keep.clone());
