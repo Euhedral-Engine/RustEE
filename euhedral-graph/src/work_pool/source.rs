@@ -110,7 +110,10 @@ impl<F: Deferrable> WorkSource<F> {
                 },
                 |frame| {
                     // Ordered: a live front that is not ready holds its partition, and is checked before the caller's stop.
-                    (self.ordered && frame.is_alive() && !frame.is_ready(now))
+                    (self.ordered
+                        && frame.is_alive()
+                        && frame.wait().is_some()
+                        && !frame.is_ready(now))
                         || stop(frame.as_box())
                 },
                 room,

@@ -18,7 +18,7 @@ given, is called once per request and hands back the frames whose work is ready;
 
 `WorkPoolSpec::with_ordered` makes the pool ordered: each partition hands out its frames in the order offered, and a front
 frame that is alive and not ready holds the frames behind it, in its own partition only, until it is ready. A killed
-front goes out at once. Order is promised only after submission: a frame offered again goes to the back.
+front goes out at once, so a frame that holds memory the device still reads must carry no kill flag. Order is promised only after submission: a frame offered again goes to the back.
 
 `offer_by_hash` queues a frame on the partition its routing hash picks (the high half of the hash times the partition count), so the same hash always picks the same partition. As a `FrameSink`, the pool takes a frame of its own type by its hash and hands back any other frame.
 
