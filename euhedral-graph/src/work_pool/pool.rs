@@ -67,6 +67,7 @@ pub struct WorkPoolSpec<D, F> {
 
 impl<D, F> WorkPoolSpec<D, F> {
     /// `partitions` partitions, `timelines` timelines for `Wait::Timeline`, reading time from `clock`.
+    /// `make_factory` is called again, on any thread, whenever a take loses the claim on the frame pool.
     pub fn new(
         partitions: usize,
         timelines: usize,
