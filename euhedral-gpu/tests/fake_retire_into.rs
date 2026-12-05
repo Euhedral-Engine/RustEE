@@ -234,6 +234,37 @@ fn a_completed_pool_refuses_the_call_and_hands_back_the_stream_and_state() {
 }
 
 #[test]
+fn a_pool_whose_partition_for_the_lane_completed_refuses_before_arming() {
+    let gpu = gpu_with_fault();
+    let (pool, lanes, mut streams) = rig(&gpu, &["a", "b"]);
+    // Lane 0 offers to partition 0; the other partition stays open, so the pool as a whole is not complete.
+    pool.sources()[0].complete();
+    assert!(!pool.is_complete());
+    let seen = Seen::default();
+    let Err(error) = retire_into_with(streams.remove(0), 41u32, &pool, None, {
+        let record = record(&seen);
+        move |stream, _, ticket, pool| record(stream, ticket, pool)
+    }) else {
+        panic!("a partition that completed accepted the call")
+    };
+    assert!(
+        matches!(error.error, GpuError::Invalid(_)),
+        "{:?}",
+        error.error
+    );
+    assert_eq!(error.state, 41);
+    gpu.run_until_idle();
+    // Nothing was armed: the next retirement of this stream is still number 0.
+    let again = pool_over(&gpu, &lanes);
+    retire_into(error.stream, &again, None, record(&seen)).unwrap();
+    gpu.run_until_idle();
+    pump(&again);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0.seq(), 0);
+}
+
+#[test]
 fn a_stream_of_another_lane_pool_is_refused_with_nothing_armed() {
     let gpu = gpu_with_fault();
     let (pool, _lanes, _streams) = rig(&gpu, &["a"]);

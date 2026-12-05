@@ -204,8 +204,8 @@ impl Shared {
     }
 }
 
-/// Arms the retirement of iteration `i`. The chain travels with its continuation: the frame the device's callback
-/// offers owns the stream and the graph, so no lock is taken anywhere on the path. Dropping a stream waits for the
+/// Arms the retirement of iteration `i`. The chain travels with its continuation: the continuation the device's
+/// callback releases owns the stream and the graph, so no lock is taken anywhere on the path. Dropping a stream waits for the
 /// device, so the lattice never drops one: a finished or failed chain hands its pieces to the main thread.
 fn arm(chain: Chain, i: u32, pool: &Arc<RetirePool<CudaStream>>) {
     let Chain {

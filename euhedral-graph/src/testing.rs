@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::lanes::{DeviceHealth, DeviceQueue, LaneId, LanePool, Marker, QueueId};
+use crate::lanes::{DeviceQueue, FailureDomain, LaneId, LanePool, Marker, QueueId};
 
 mod stage;
 
@@ -78,8 +78,8 @@ struct Timelines {
     /// Per lane: when each submitted value completes (value k at index k − 1), in ns on the pool's clock
     /// (from the pool's start on the wall clock).
     done_at: Mutex<Vec<Vec<u64>>>,
-    /// The one device the pool's timelines belong to.
-    health: Arc<DeviceHealth>,
+    /// The one failure domain the pool's timelines belong to.
+    domain: Arc<FailureDomain>,
 }
 
 impl FakeDevice {
@@ -104,7 +104,7 @@ impl FakeDevice {
             time,
             ids: ids.clone(),
             done_at: Mutex::new(vec![Vec::new(); names.len()]),
-            health: DeviceHealth::new(),
+            domain: FailureDomain::new(),
         });
         let devices: Vec<Arc<FakeDevice>> = names
             .iter()
@@ -227,8 +227,8 @@ impl DeviceQueue for FakeDevice {
         &self.name
     }
 
-    fn health(&self) -> Option<Arc<DeviceHealth>> {
-        Some(self.timelines.health.clone())
+    fn failure_domain(&self) -> Option<Arc<FailureDomain>> {
+        Some(self.timelines.domain.clone())
     }
 }
 

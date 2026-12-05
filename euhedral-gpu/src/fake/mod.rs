@@ -36,7 +36,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, ThreadId};
 
-use euhedral_graph::{DeviceHealth, LaneId, QueueId, RetireSlot};
+use euhedral_graph::{FailureDomain, LaneId, QueueId, RetireSlot};
 use euhedral_hardware_utils::affinity;
 
 use crate::{
@@ -476,8 +476,8 @@ pub struct FakeGpu {
     context: FakeContext,
     pub(crate) state: Mutex<State>,
     pub(crate) poison: Poison,
-    /// The device's dead flag, shared by every pool over its streams.
-    pub(crate) health: Arc<DeviceHealth>,
+    /// The device's failure domain, shared by every pool over its streams.
+    pub(crate) failure_domain: Arc<FailureDomain>,
     kernels: Mutex<HashMap<String, FakeKernelDef>>,
     occupancies: Mutex<HashMap<String, FakeOccupancyFn>>,
     attributes: Mutex<DeviceAttributes>,
@@ -513,7 +513,7 @@ impl FakeGpu {
                 ..State::default()
             }),
             poison: Poison::new(),
-            health: DeviceHealth::new(),
+            failure_domain: FailureDomain::new(),
             kernels: Mutex::new(HashMap::new()),
             occupancies: Mutex::new(HashMap::new()),
             attributes: Mutex::new(DEFAULT_ATTRIBUTES),
