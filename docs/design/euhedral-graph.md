@@ -1,12 +1,11 @@
 # `euhedral-graph` Architecture
 
-Date: 2026-12-05. Status: describes the crate as it is on main.
+Date: 2026-12-05.
 
 ## Purpose and Scope
 
-This document shows how `euhedral-graph` is put together: its components, what each one holds,
-how frames move between them, and how they end. It describes the code as it is. It holds no
-build steps.
+The components of `euhedral-graph`, what each one holds, how frames move between them, and how
+they end.
 
 Words used below:
 
@@ -23,9 +22,9 @@ Words used below:
 - **Failure domain**: one shared flag that the user sets when a timeline is broken and will never
   answer.
 
-## 1. The crate in pictures
+## 1. The crate in diagrams
 
-Two paths share the crate, and each has its own picture below:
+Two paths share the crate, and each has its own diagram below:
 
 - **StageGraph on a WorkPool** (the main path). Every graph frame enters through the router,
   whoever sends it: `start`, a frame that carries on or waits, or a host thread that fires. The
@@ -33,7 +32,7 @@ Two paths share the crate, and each has its own picture below:
 - **Sequencer**. It concludes entries in the order they were offered. It does not plug into the
   lattice.
 
-In every picture a box says what it holds, in parentheses, and an arrow says the call or the
+In every diagram a box says what it holds, in parentheses, and an arrow says the call or the
 mechanism.
 
 ### The main path
@@ -258,7 +257,7 @@ sequenceDiagram
 - **The hash given to `start`** picks the lane of the quantum's first stages (none given: one
   random hash for the whole quantum); later stages follow their predecessor's lane or the
   graph's placement.
-- **Every `QuantumRef` must be dropped**, or its quantum never retires.
+- **A quantum retires only after every `QuantumRef` to it is dropped.**
 - **Quanta are not ordered against each other.** Stages of one quantum run in the order of its
   edges. A quantum that needs another is linked to it with an `ExternalEdge`, and a
   `QuantumRef` keeps the earlier quantum from retiring while a later one may still link to it.
@@ -383,7 +382,7 @@ sequenceDiagram
 - **The dead-letter handle** is optional and set once with `set_dead_letters`. Its handler runs
   on a lattice worker. With no handle set, a refused frame is let go: it is stranded. A frame that is not alive is let go too. If the
   user closed the handle's queue before the work it covers had ended, the refused frame leaks.
-  That is the user's own doing.
+  The user must keep the handle's queue open until then.
 - **One rule after `complete()`.** Every frame the pool refuses follows it, whoever hands the
   frame over: a stage that hands its frame on, a frame the graph queues itself (in a `start`
   that raced the call, at a gate release, at the drop of a `QuantumRef`), late host work. The frame goes to the dead-letter queue, or it is let go. Nothing of it runs on
@@ -396,32 +395,32 @@ plain and needs no lock.
 
 ### The main path
 
-| Component | What it does | Who calls it | Thread safe | In Java terms |
-|---|---|---|---|---|
-| `StageGraph` | Runs each quantum through a fixed graph of stages and calls the user's `retire` once per quantum. Owns its `GraphWorkPool`. Made on a lattice with N partitions, or unattached with one partition whose source the caller drives. Sizes (reused runs and frames, queue chunk) and the health check are settings with documented defaults. | The user: `start`, `complete`, `complete_gracefully`, `kill_all_and_complete`, `set_dead_letters`. | Yes. | A small workflow engine: one request passes through a fixed graph of tasks. |
-| `Stage` | The user's code for one stage: `run` computes or submits timeline work and says what to wait for. Optional hooks: `pass_gate`, `abandoned`, `retired`. | A worker, through a graph frame. | Must be: quanta run in parallel. | The task body. |
-| `Run` | The state of one quantum: its stages' results, the lanes it used, its live count. Pooled. | Graph frames. | Yes. | A pooled per-request context object. |
-| `GraphFrame` | The one frame type of a graph. It runs a stage, or waits for a stage's timeline or host work, an edge from another quantum, or the quantum's retirement, then carries on in place as the next piece of work (offered through the router), waits, or goes back to the pool. | The lattice. | One worker at a time. | A `Runnable` that carries its own context and is reused. |
-| `ExternalEdge`, `QuantumRef` | Links a stage of a later quantum to a stage of an earlier one. The reference keeps the earlier quantum from retiring while a later one may link to it. | The user, at `start`. | Yes. | A dependency on another request's task. |
-| `Gate` | A stage holds itself until something outside releases or fails the gate; the stage then runs once. | Any thread releases. | Yes. | A latch that releases a task. |
-| `GraphWorkPool` | The graph's `WorkPool` plus what the graph needs around it: the count of live quanta, graceful and forced completion, and the one rule for a frame the completed pool refuses (dead-letter queue if a handle is set, else let go). Private to the crate. | `StageGraph`, the graph's frames, and the resume of a host fire. | Yes. | An executor's `shutdown()` and `shutdownNow()` state, with a `RejectedExecutionHandler`. |
-| `WorkPool` | Builds the `WorkSource`s and one pool of reusable frames, and routes a frame to the source its routing hash picks. `complete()` refuses further offers, completes the sources and drops what they hold, plainly. Generic: it knows nothing of graphs. Can also hand out each partition's frames in offer order (the graph does not use this). | Any thread offers. | Yes. | N single-consumer inboxes, striped by hash. |
-| `WorkSource` | One partition, attached to the lattice for the pool's life. It owns the partition's MPSC queue (both ends) and its `Deferred` as plain state. Each visit: release heap tops that are ready or killed, call the optional readiness check (on a `request`), then pop the queue (a frame that waits goes into a heap, any other goes out). | Lattice workers: `request`, `pull`. Any thread offers. | Yes: one worker at a time inside; offers from any thread. | A task supplier that pinned worker threads visit, with its own inbox. |
-| `Deferred` | The frames that wait inside one `WorkSource`: one heap per lane ordered by marker, one heap ordered by deadline. | Only its `WorkSource`. | Plain state. | A `PriorityQueue` that only one thread touches. |
-| `Deferrable`, `Wait` | What a frame answers so the pool can hold it: what it waits for (a marker on a numbered timeline, or an instant), and whether it is ready now. Also told when the pool lets it go unrun. | `WorkSource`. | Plain. | An interface the task implements, like `Delayed`. |
-| `HostCompletion`, `HostFire` (and the private `HostCell`) | A wait for host work. The stage returns a `HostCompletion` and keeps the `HostFire`; firing it sends the parked frame back through the router. A `HostFire` dropped unfired fails the quantum. | A stage makes it; any thread fires it, once. | Yes. | `CompletableFuture.complete()` whose continuation resubmits the task. |
-| `RetireSlot` | One status word a lane's retirement callback fills once per arming. It parks nothing. | The lane's callback stores; whoever waits reads. | Yes: the callback takes no lock and allocates nothing. | A one-shot `CompletionHandler`. |
-| `LanePool`, `LanePoolBuilder` | The lanes of one process (1 to 64), which markers they have reached, whether they are idle, the failure domains, and `declare_dead`. Typed over the lane, so a stage reaches its lane through it. | `StageGraph`, the backend. | Yes. The builder is single-threaded; the pool it builds is immutable. | An array of single-thread executors. |
-| `Timeline`, `LaneControl`, `Marker`, `QueueId` | What the crate asks of a lane: report completed and issued markers, name its failure domain; order work behind another lane's marker; arm and settle a retirement. Implemented by the backend. | `LanePool`, `StageGraph`. | The lane's own. | An interface the backend implements. |
-| `FailureDomain` | One dead flag shared by every pool over the queues of one domain. The user declares it; nothing undoes it. | Any thread. | Yes. | A shared "broken" flag. |
+| Component | What it does | Who calls it | Thread safe |
+|---|---|---|---|
+| `StageGraph` | Runs each quantum through a fixed graph of stages and calls the user's `retire` once per quantum. Owns its `GraphWorkPool`. Made on a lattice with N partitions, or unattached with one partition whose source the caller drives. Sizes (reused runs and frames, queue chunk) and the health check are settings with documented defaults. | The user: `start`, `complete`, `complete_gracefully`, `kill_all_and_complete`, `set_dead_letters`. | Yes. |
+| `Stage` | The user's code for one stage: `run` computes or submits timeline work and says what to wait for. Optional hooks: `pass_gate`, `abandoned`, `retired`. | A worker, through a graph frame. | Must be: quanta run in parallel. |
+| `Run` | The state of one quantum: its stages' results, the lanes it used, its live count. Pooled. | Graph frames. | Yes. |
+| `GraphFrame` | The one frame type of a graph. It runs a stage, or waits for a stage's timeline or host work, an edge from another quantum, or the quantum's retirement, then carries on in place as the next piece of work (offered through the router), waits, or goes back to the pool. | The lattice. | One worker at a time. |
+| `ExternalEdge`, `QuantumRef` | Links a stage of a later quantum to a stage of an earlier one. The reference keeps the earlier quantum from retiring while a later one may link to it. | The user, at `start`. | Yes. |
+| `Gate` | A stage holds itself until something outside releases or fails the gate; the stage then runs once. | Any thread releases. | Yes. |
+| `GraphWorkPool` | The graph's `WorkPool` plus what the graph needs around it: the count of live quanta, graceful and forced completion, and the one rule for a frame the completed pool refuses (dead-letter queue if a handle is set, else let go). Private to the crate. | `StageGraph`, the graph's frames, and the resume of a host fire. | Yes. |
+| `WorkPool` | Builds the `WorkSource`s and one pool of reusable frames, and routes a frame to the source its routing hash picks. `complete()` refuses further offers, completes the sources and drops what they hold, plainly. Generic: it knows nothing of graphs. Can also hand out each partition's frames in offer order (the graph does not use this). | Any thread offers. | Yes. |
+| `WorkSource` | One partition, attached to the lattice for the pool's life. It owns the partition's MPSC queue (both ends) and its `Deferred` as plain state. Each visit: release heap tops that are ready or killed, call the optional readiness check (on a `request`), then pop the queue (a frame that waits goes into a heap, any other goes out). | Lattice workers: `request`, `pull`. Any thread offers. | Yes: one worker at a time inside; offers from any thread. |
+| `Deferred` | The frames that wait inside one `WorkSource`: one heap per lane ordered by marker, one heap ordered by deadline. | Only its `WorkSource`. | Plain state. |
+| `Deferrable`, `Wait` | What a frame answers so the pool can hold it: what it waits for (a marker on a numbered timeline, or an instant), and whether it is ready now. Also told when the pool lets it go unrun. | `WorkSource`. | Plain. |
+| `HostCompletion`, `HostFire` (and the private `HostCell`) | A wait for host work. The stage returns a `HostCompletion` and keeps the `HostFire`; firing it sends the parked frame back through the router. A `HostFire` dropped unfired fails the quantum. | A stage makes it; any thread fires it, once. | Yes. |
+| `RetireSlot` | One status word a lane's retirement callback fills once per arming. It parks nothing. | The lane's callback stores; whoever waits reads. | Yes: the callback takes no lock and allocates nothing. |
+| `LanePool`, `LanePoolBuilder` | The lanes of one process (1 to 64), which markers they have reached, whether they are idle, the failure domains, and `declare_dead`. Typed over the lane, so a stage reaches its lane through it. | `StageGraph`, the backend. | Yes. The builder is single-threaded; the pool it builds is immutable. |
+| `Timeline`, `LaneControl`, `Marker`, `QueueId` | What the crate asks of a lane: report completed and issued markers, name its failure domain; order work behind another lane's marker; arm and settle a retirement. Implemented by the backend. | `LanePool`, `StageGraph`. | The lane's own. |
+| `FailureDomain` | One dead flag shared by every pool over the queues of one domain. The user declares it; nothing undoes it. | Any thread. | Yes. |
 
 ### Standing apart
 
-| Component | What it does | Who calls it | Thread safe | In Java terms |
-|---|---|---|---|---|
-| `Sequencer`, `Ticket`, `Slot`, `Progress` | Entries are offered in the order they must conclude and finish in any order. Whichever thread finds the head finished concludes the finished prefix, in offer order, through a callback. It is not a lattice source. | Any thread offers and drains. | Yes: one thread concludes at a time. | A completion service that hands results out in submission order. |
-| `Clock` | Where the pool, the sources and the graph read the time. Opaque: made with `wall()`, or in tests with a stepped clock. Clones share the time. | `WorkSource`, `StageGraph`. | Yes. | `java.time.Clock`. |
-| `ThreadUsage` | Reads the CPU time of the calling thread. Lives in `euhedral-hardware-utils`; the crate re-exports it. | Any thread, for itself. | Yes. | `ThreadMXBean.getCurrentThreadCpuTime()`. |
+| Component | What it does | Who calls it | Thread safe |
+|---|---|---|---|
+| `Sequencer`, `Ticket`, `Slot`, `Progress` | Entries are offered in the order they must conclude and finish in any order. Whichever thread finds the head finished concludes the finished prefix, in offer order, through a callback. It is not a lattice source. | Any thread offers and drains. | Yes: one thread concludes at a time. |
+| `Clock` | Where the pool, the sources and the graph read the time. Opaque: made with `wall()`, or in tests with a stepped clock. Clones share the time. | `WorkSource`, `StageGraph`. | Yes. |
+| `ThreadUsage` | Reads the CPU time of the calling thread. Lives in `euhedral-hardware-utils`; the crate re-exports it. | Any thread, for itself. | Yes. |
 
 Used from `euhedral-data-structures` (not part of this crate): `TakeAllStack` (the parked frames
 of a `HostCell`, and the stacks external edges wait on) and `Owned` (a cell with one owner at a
