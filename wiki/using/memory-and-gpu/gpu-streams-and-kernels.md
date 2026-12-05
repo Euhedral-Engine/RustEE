@@ -8,7 +8,7 @@
 
 | Model | Opening Helper | Threading & Ownership | Best Fit |
 |---|---|---|---|
-| **Owned `Stream` submitter** | `gpu.open_lanes(...)` | A `Sync` query side (`DeviceQueue`) for `LanePool`, and a `Send + !Sync` `&mut` `Stream` submitter (passed across frames via `retire_into`). | Single-owner `GraphCache` or explicit frame chains. |
+| **Owned `Stream` submitter** | `gpu.open_lanes(...)` | A `Sync` query side (`Timeline`) for `LanePool`, and a `Send + !Sync` `&mut` `Stream` submitter (passed across frames via `retire_into`). | Single-owner `GraphCache` or explicit frame chains. |
 | **Shared `Lane` handle** | [`open_shared_lanes`](../../../euhedral-gpu/src/lanes.rs) (`SharedLanes`) or `stream.shared()` | `Sync` handle (`CudaQueue` / `FakeQueue`) supporting `&self` `submit`, `submit_marked`, `submit_marked_after`, `mark`, and `LaneControl`. | [`StageGraph<Q, L>`](../dataflow/stage-graphs.md) stages where any worker submits to `cx.lane_handle()` directly, paired with `SharedGraphCache`; and an ordered `WorkPool` over the lanes, where a frame submits to its lane when it runs (see [Device Lanes](../dataflow/device-lanes.md)). |
 
 ### Enqueue Safety and Submitter Drop Rules
