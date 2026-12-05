@@ -1449,7 +1449,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
     /// pool makes over its partitions): quanta started with one hash put their first stages on
     /// one lane, and later stages follow their predecessor's lane. The split reads the hash's high bits: pass a hash spread
     /// over the whole `u64` range (for example the xxhash64 of a key), not a small raw key, or every quantum lands on the
-    /// first compute lane. `None` takes a random hash.
+    /// first compute lane. `None` picks one random hash for the whole quantum, used for all of its first stages (not a new pick per stage).
     ///
     /// Returns [`StartError`] (handing `quantum` back and starting nothing) if any external edge
     /// names a stage that does not exist in this graph (`to_stage`) or in its upstream quantum
