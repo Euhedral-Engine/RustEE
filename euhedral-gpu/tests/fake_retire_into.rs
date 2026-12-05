@@ -181,35 +181,6 @@ fn a_poisoned_device_answers_at_once_with_the_poisoned_status() {
 }
 
 #[test]
-fn a_stream_with_a_ticket_outstanding_comes_back_with_nothing_armed() {
-    let gpu = gpu_with_fault();
-    let (pool, _lanes, mut streams) = rig(&gpu, &["a"]);
-    let mut stream = streams.remove(0);
-    stream.arm_retirement().unwrap();
-    let seen = Seen::default();
-    let Err(error) = retire_into_with(stream, 41u32, &pool, None, {
-        let record = record(&seen);
-        move |stream, _, ticket, pool| record(stream, ticket, pool)
-    }) else {
-        panic!("a stream with a ticket outstanding was accepted")
-    };
-    assert!(
-        matches!(error.error, GpuError::Invalid(_)),
-        "{:?}",
-        error.error
-    );
-    assert_eq!(error.state, 41);
-    let mut stream = error.stream;
-    gpu.run_until_idle();
-    pump(&pool);
-    assert!(seen.lock().unwrap().is_empty(), "nothing was armed");
-    assert!(
-        stream.poll_retired().is_some(),
-        "the earlier ticket is still its own"
-    );
-}
-
-#[test]
 fn a_failed_arming_returns_the_stream_and_state() {
     let gpu = gpu_with_fault();
     let (pool, _lanes, mut streams) = rig(&gpu, &["a"]);
@@ -254,7 +225,6 @@ fn a_completed_pool_refuses_the_call_and_hands_back_the_stream_and_state() {
     assert_eq!(error.state, 41);
     gpu.run_until_idle();
     assert!(seen.lock().unwrap().is_empty(), "nothing was armed");
-    assert_eq!(error.stream.outstanding_tickets(), 0);
     // The refusal armed nothing: the next retirement of this stream is still number 0.
     let again = pool_over(&gpu, &lanes);
     retire_into(error.stream, &again, None, record(&seen)).unwrap();

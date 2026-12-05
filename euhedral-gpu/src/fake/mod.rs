@@ -39,8 +39,6 @@ use std::thread::{self, ThreadId};
 use euhedral_graph::{DeviceHealth, LaneId, QueueId, RetireSlot};
 use euhedral_hardware_utils::affinity;
 
-use crate::retire::RetireSink;
-
 use crate::{
     Args, DeviceAttributes, Fingerprint, Gpu, GpuError, GraphHold, Launch, POISONED_STATUS, Poison,
     Rerecorded, StreamOptions, StreamPriority,
@@ -159,10 +157,6 @@ pub enum FakeOp {
     Await {
         lane: u16,
         value: u64,
-    },
-    Retire {
-        lane: u16,
-        seq: u64,
     },
 }
 
@@ -310,11 +304,6 @@ pub(crate) enum QOp {
         lane: usize,
         value: u64,
     },
-    Retire {
-        /// The retirement's number on its stream, and the end of the stream's retirement queue the device pushes to.
-        seq: u64,
-        sink: Arc<RetireSink>,
-    },
     /// A retirement armed on a shared lane: the device stores its status in the slot the arm named.
     Notify {
         slot: Arc<RetireSlot>,
@@ -332,12 +321,6 @@ pub(crate) struct Queued {
     /// The lane's id in its pool, for the log and for tickets.
     lane: u16,
     op: QOp,
-}
-
-/// Whom a retirement the device reached tells.
-pub(crate) enum Told {
-    Sink(Arc<RetireSink>),
-    Slot(Arc<RetireSlot>),
 }
 
 pub(crate) struct Lane {
@@ -881,11 +864,9 @@ impl FakeGpu {
             st.running = Some(caller);
             self.run(&mut st, index, lane, op, fault.as_ref())
         };
-        // The device only queues the outcome, as a driver's callback would; the stream's owner dispatches it.
-        match retire {
-            Some((Told::Sink(sink), status)) => sink.push(status),
-            Some((Told::Slot(slot), status)) => slot.arrive(status),
-            None => {}
+        // The device only fills the slot, as a driver's callback would.
+        if let Some((slot, status)) = retire {
+            slot.arrive(status);
         }
         true
     }
@@ -899,7 +880,7 @@ impl FakeGpu {
         lane: u16,
         op: QOp,
         fault: Option<&GpuError>,
-    ) -> Option<(Told, i32)> {
+    ) -> Option<(Arc<RetireSlot>, i32)> {
         let status = match fault {
             Some(GpuError::Fault { code, .. }) => *code,
             Some(_) => POISONED_STATUS,
@@ -907,14 +888,10 @@ impl FakeGpu {
         };
         if fault.is_some() {
             // A faulted device runs no work and its markers never complete (a query of one reports the fault); every
-            // armed retirement on the faulting stream (`QOp::Retire` and `QOp::Notify`) still delivers exactly one
+            // armed retirement on the faulting stream (`QOp::Notify`) still delivers exactly one
             // outcome carrying the fault's status, matching CUDA's `cuStreamAddCallback` device-error contract.
             return match op {
-                QOp::Retire { seq, sink } => {
-                    st.record(FakeOp::Retire { lane, seq });
-                    Some((Told::Sink(sink), status))
-                }
-                QOp::Notify { slot } => Some((Told::Slot(slot), status)),
+                QOp::Notify { slot } => Some((slot, status)),
                 _ => None,
             };
         }
@@ -1005,11 +982,7 @@ impl FakeGpu {
                 st.record(FakeOp::Await { lane, value });
                 Ok(())
             }
-            QOp::Retire { seq, sink } => {
-                st.record(FakeOp::Retire { lane, seq });
-                return Some((Told::Sink(sink), 0));
-            }
-            QOp::Notify { slot } => return Some((Told::Slot(slot), 0)),
+            QOp::Notify { slot } => return Some((slot, 0)),
         };
         if let Err(fault) = outcome {
             st.faulted.get_or_insert(fault.error());

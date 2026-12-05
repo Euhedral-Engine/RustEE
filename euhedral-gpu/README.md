@@ -15,7 +15,7 @@ It builds on [`euhedral-core`](../euhedral-core) (frames), [`euhedral-graph`](..
 
 | Module | Main types |
 |---|---|
-| [`api`](src/api.rs) | The traits: `Gpu`, `Stream`, `Lane`, `LaneEnqueue`, `Enqueue`, `Module`, `Kernel`, `Sequence`, `Graph`, `RetireListener`; `RetireTicket`, `DeviceAttributes` (`Gpu::attributes`), `StreamOptions`, `StreamPriority`, `CompileOptions`, `KernelOptions`, `Rerecorded`, `Span` (timed spans, `Stream::span_*`). |
+| [`api`](src/api.rs) | The traits: `Gpu`, `Stream`, `Lane`, `LaneEnqueue`, `Enqueue`, `Module`, `Kernel`, `Sequence`, `Graph`; `RetireTicket`, `DeviceAttributes` (`Gpu::attributes`), `StreamOptions`, `StreamPriority`, `CompileOptions`, `KernelOptions`, `Rerecorded`, `Span` (timed spans, `Stream::span_*`). |
 | [`lanes`](src/lanes.rs) | `open_shared_lanes`: a device's lanes as a typed pool that any worker submits to (`SharedLanes`), for an ordered `WorkPool` over its lanes. |
 | [`cuda::texture`](src/cuda/texture.rs) | `TexObject`, `View`: texture objects over pitched device memory (filter, address and coordinate modes). |
 | [`tensor_map`](src/tensor_map.rs), [`cuda::tensor_map`](src/cuda/tensor_map.rs) | `TensorMap`, `TiledMap`: the tensor map a kernel takes by value for the Tensor Memory Accelerator (compute capability 9.0 and newer); `TensorMap::tiled` encodes one, `TensorMap::fake` (feature `fake`) stands in without a driver. |
@@ -35,7 +35,7 @@ It builds on [`euhedral-core`](../euhedral-core) (frames), [`euhedral-graph`](..
 - **Streams are lanes, and ownership replaces locking.**
   - `Gpu::open_lanes` opens streams as the lanes of a new `LanePool` and returns one *submitter* per lane. `Gpu::open_lanes_at` opens them at lane ids a `LanePoolBuilder` reserved, with options per lane (the marker ring, and the **stream priority**). A stream is
     split in two. Its **queue** (`DeviceQueue`: `id`, `completed`, `name`) is shared and `Sync`. Its **submitter** (`Stream`) is `Send` and not `Sync`, with exactly one owner.
-  - Everything that enqueues takes `&mut`: `submit`, `mark`, `await_marker`, `notify_retired`, `confirm_retired`, and
+  - Everything that enqueues takes `&mut`: `submit`, `mark`, `await_marker`, `arm_retirement_into`, `confirm_retired`, and
     `Graph::replay`. A call on a stream from inside its own `submit` does not compile.
   - In RustEE's model the owner is a `LatticeSource`. Work for a lane from other frames reaches its source through an
     `MpscQueue`, or the submitter is handed from frame to frame inside a chain,
@@ -68,20 +68,18 @@ It builds on [`euhedral-core`](../euhedral-core) (frames), [`euhedral-graph`](..
   markers in flight (default 256). `mark()` returns `Err(Busy)` rather than reuse a marker that has not completed, and never waits; an
   await on a marker that already completed adds no device wait.
 - **Retirement.**
-  - A retirement is a completion point after the work submitted so far. `poll_retired()` drains the outcomes and dispatches: `notify_retired(
-    listener)` listeners are told, inside the owning source's call, in order; the first retirement armed with
-    `arm_retirement()` returns its ticket.
-  - If the device is poisoned, `poll_retired` reports the retirements still outstanding with `POISONED_STATUS`. A status that arrives with no retirement armed
-    poisons the device with `Invalid`.
-  - **Device-error contract.** Every armed retirement (on an owned `Stream` via `notify_retired` / `arm_retirement` /
-    `retire_into`, or on a shared `Lane` via `LaneControl::notify_retired` and `RetireSlot`) delivers **exactly one**
-    callback or completion, carrying `0` on success or the backend's non-zero device error status on a stream or context
-    fault, rather than hanging unanswered. `LaneControl::notify_retired` refuses new arms once the device is poisoned. Both the CUDA backend and the `fake`
+  - A retirement is a completion point after the work submitted so far. The driver's callback fills a `RetireSlot`;
+    whoever waits for the retirement reads the slot, and nothing polls for it. `arm_retirement_into(&slot)` arms one on an
+    owned `Stream` and returns its sequence number.
+  - **Device-error contract.** A retirement on the faulting stream or context gets **exactly one** status: `0` on success or
+    the backend's non-zero device error status on a fault. A retirement that waits behind another lane's faulted marker may
+    get none, and nothing looks for it: the user's health check (`LanePool::declare_dead`) ends the wait, and the slot then
+    has no status (`RetireSlot::status` is `None`), which reads as failed (`POISONED_STATUS` in a `retire_into` ticket).
+    `LaneControl::notify_retired` refuses new arms once the device is poisoned. Both the CUDA backend and the `fake`
     backend uphold this contract.
   - The CUDA backend needs the driver's `cuStreamAddCallback` entry point (every CUDA 13 driver exports it); a driver without it is a
     `GpuError::Load` ("libcuda: no cuStreamAddCallback"), not a panic.
-  - `retire_into` refuses (the stream comes back in the error) a stream that has a listener-free retirement
-    outstanding (`outstanding_tickets()`). `retire_into_with` carries extra state with the stream and returns it on failure.
+  - `retire_into_with` carries extra state with the stream and returns it on failure.
   - Dropping a submitter is a shutdown call (it waits for the device and its callbacks): drop it in the
     owning source's lifecycle stop path, and let a continuation hand the stream back to that source instead of dropping it.
   - `confirm_retired(ticket)` returns the device failure behind the ticket (`DeclaredDead` when the device was declared dead and no callback ended the retirement), or `None`. It releases the values kept with `Enqueue::keep`, so the host buffers a copy reads live until the retirement is
@@ -93,7 +91,7 @@ It builds on [`euhedral-core`](../euhedral-core) (frames), [`euhedral-graph`](..
     value and handed to the closure with the ticket and the pool (to arm the next retirement), so the frame that
     continues the work owns the stream and its kept values. The closure returns nothing. A submission finishing never
     counts as completion. The call refuses, with the stream and state in the error and nothing armed, a stream of
-    another lane pool, a completed pool, or a stream with a ticket outstanding. A device already poisoned when
+    another lane pool or a completed pool. A device already poisoned when
     `retire_into` is called releases the continuation at once with `POISONED_STATUS`. The pool holds the continuation;
     the continuation holds the pool only weakly. A continuation that never ran (the pool completed or dropped first)
     goes to the dead-letter handle, whose handler runs on a worker, or, with no handle, is dropped. The call is thread safe.

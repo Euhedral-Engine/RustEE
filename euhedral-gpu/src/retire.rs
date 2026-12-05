@@ -1,42 +1,29 @@
-//! Retirement into a work pool, and the channel that carries a retirement from the backend's callback to the
-//! stream's owner.
+//! Retirement into a work pool.
 //!
-//! **No allocation, free or lock in the callback.** Each stream owns one unbounded, lock-free MPSC queue (`Queue<_,
-//! Multi, Single>` of `euhedral-data-structures`, chunk-growing, with a small pool of chunks so that steady state
-//! recycles them). The backend's callback pushes the retirement's status and nothing else ([`RetireSink::push`]). The
-//! owner ([`Retirements`]) keeps what to do with each retirement, by number, in a `PlainQueue` of its own, drains the
-//! queue when it polls, and dispatches. The listeners are made and dropped inside the owning source's calls only.
+//! The backend's callback only fills a [`RetireSlot`] with the retirement's status: it runs no user code, and nothing
+//! polls. The continuation waits in a work pool and runs on a lattice worker once its slot is filled or the user's
+//! health check declared the device dead.
 //!
-//! **Device-error contract.** Every armed retirement delivers **exactly one** callback or completion—carrying `0` on
-//! success, the backend's non-zero device error status on a stream or context fault, or [`POISONED_STATUS`] if the
-//! device was already observed poisoned before the callback arrived—rather than hanging unanswered. Both the CUDA
-//! backend (via `cuStreamAddCallback`) and the fake backend uphold this contract. A retirement blocked behind another
-//! lane's fault may get no callback; the caller's health check declares the device dead and ends the wait.
-//!
-//! **The retirement number is not sent.** A stream's callbacks run in the order they were enqueued, and every armed
-//! retirement enqueues exactly one, so the n-th status that arrives belongs to the n-th retirement armed. Carrying the
-//! number would need a second word of user data per callback (the driver gives one pointer), that is, an allocation
-//! per retirement. Where the order could break (a retirement the poisoned device never reports), the owner reports the
-//! rest as [`POISONED_STATUS`] and drops what arrives later (see [`Retirements::poll`]).
+//! **Device-error contract.** A retirement on the stream that faulted gets exactly one status: `0` on success, or the
+//! backend's non-zero device error status. A retirement behind another lane's fault may get none: the user's health
+//! check finds the fault and calls [`LanePool::declare_dead`], which ends the wait with [`POISONED_STATUS`]. Both the
+//! CUDA backend (via `cuStreamAddCallback`) and the fake backend uphold this contract.
 
 #![cfg_attr(
     not(any(feature = "fake", feature = "cuda")),
-    allow(dead_code, reason = "the retirement channel is used by the backends")
+    allow(dead_code, reason = "the retirement numbers are used by the backends")
 )]
 
 use euhedral_core::frames::{Frame, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::impls::FrameFactory;
 use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason};
-use euhedral_data_structures::queues::{Consumer, Multi, PlainQueue, Producer, Queue, Single};
-use euhedral_graph::{
-    Clock, Deferrable, LaneId, LanePool, QueueId, RetireSlot, Wait, WorkPool, WorkPoolSpec,
-};
+use euhedral_graph::{Clock, Deferrable, LanePool, RetireSlot, Wait, WorkPool, WorkPoolSpec};
 
 use std::any::Any;
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
-use crate::{GpuError, POISONED_STATUS, RetireListener, RetireTicket, Stream};
+use crate::{GpuError, POISONED_STATUS, RetireTicket, Stream};
 
 /// A frame that runs a closure once and owns whatever the closure moved in: the frame of a chain that carries a
 /// submitter (and a graph) from one continuation to the next.
@@ -229,9 +216,8 @@ pub fn retire_pool_spec<S: Stream>(
 /// hands nothing back.
 ///
 /// Every refusal comes before anything is armed, and hands the stream back in the error: the stream's lane is not one
-/// of the pool's lanes, the pool is complete, or the stream has a listener-free retirement outstanding
-/// ([`Stream::outstanding_tickets`]). So does arming that fails. A `complete` on another thread racing this call may
-/// refuse it after arming; the stream still comes back, and the armed retirement fills a slot nobody reads.
+/// of the pool's lanes, or the pool is complete. So does arming that fails. A `complete` on another thread racing this
+/// call may refuse it after arming; the stream still comes back, and the armed retirement fills a slot nobody reads.
 ///
 /// A continuation behind a fault of another lane never gets its callback: the user's health check finds the fault and
 /// calls [`LanePool::declare_dead`], and the continuation runs with [`POISONED_STATUS`], which
@@ -291,8 +277,6 @@ pub fn retire_into_with<S: Stream, T: Send + 'static>(
             Some("the stream's lane is not one of the continuation pool's lanes")
         } else if pool.is_complete() {
             Some("the continuation pool has completed")
-        } else if parcel.stream.outstanding_tickets() > 0 {
-            Some("a listener-free retirement is already outstanding on this stream")
         } else {
             None
         };
@@ -335,134 +319,16 @@ fn refuse<S: Stream, T: 'static>(
     }
 }
 
-/// The callback's end of a stream's retirement queue. It lives as long as callbacks can fire (the stream's shared
-/// queue side owns it), and the backend passes a pointer to it as the callback's user data: no per-retirement box.
-pub(crate) struct RetireSink {
-    producer: Producer<i32, Multi>,
-}
-
-impl std::fmt::Debug for RetireSink {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RetireSink").finish_non_exhaustive()
-    }
-}
-
-impl RetireSink {
-    /// Hands one retirement's status to the owner. Lock-free; makes no driver call and frees nothing. It allocates
-    /// nothing while fewer than [`UNPOLLED_RETIREMENTS`] statuses wait unpolled: the queue starts with [`POOLED_CHUNKS`]
-    /// spare chunks, one is linked in per [`CHUNK`]` - 1` statuses, and the owner's polling returns them. (A chunk pool
-    /// that is contended at that instant is skipped for a fresh allocation: `euhedral-data-structures`' `ChunkPool`
-    /// guards its stack with a try-lock, which the separate lock audit tracks.)
-    pub(crate) fn push(&self, status: i32) {
-        // The queue is unbounded: an offer is never refused.
-        let _ = self.producer.offer(status);
-    }
-}
-
-/// What the owner does when a retirement arrives.
-enum Armed {
-    /// Tell this listener, inside the owner's poll.
-    Listener(Box<dyn RetireListener>),
-    /// Hand the ticket to the caller of [`Retirements::poll`].
-    Pull,
-}
-
-/// The owner's end of a stream's retirement queue, and the retirements it has armed, in order.
+/// The numbers of the retirements a stream has armed: the n-th armed gets `n`, which its ticket and the values kept for
+/// it carry.
+#[derive(Debug, Default)]
 pub(crate) struct Retirements {
-    consumer: Consumer<i32, Single>,
-    armed: PlainQueue<(u64, Armed)>,
     next: u64,
-    id: QueueId,
-    lane: LaneId,
-    /// The device was poisoned and the outstanding retirements were reported as such: anything that arrives later no
-    /// longer says which retirement it belongs to, and is dropped.
-    abandoned: bool,
-    /// Retirements armed without a listener whose tickets `poll` has not returned.
-    tickets: usize,
-    /// A status arrived with no armed retirement to belong to: the order the design relies on broke.
-    desync: bool,
-    /// Statuses taken off the queue, whatever became of them (dispatched, dropped as late, or unmatched). Compared
-    /// with the retirements armed, it says whether a callback is still to come.
-    arrived: u64,
-}
-
-impl std::fmt::Debug for Retirements {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Retirements")
-            .field("outstanding", &self.armed.size_long())
-            .field("next", &self.next)
-            .finish()
-    }
-}
-
-/// Slots of a queue chunk (one of them links to the next chunk, so a chunk holds `CHUNK - 1` statuses), and how many
-/// retired chunks the queue keeps for reuse.
-const CHUNK: usize = 64;
-const POOLED_CHUNKS: usize = 4;
-/// A stream's driver callback allocates nothing while fewer retirement statuses than this wait unpolled: the room left in the active chunk is
-/// at least one slot, and each pooled chunk adds `CHUNK - 1`.
-pub const UNPOLLED_RETIREMENTS: usize = POOLED_CHUNKS * (CHUNK - 1);
-
-/// The queue, with its chunk pool seeded: filling and draining `POOLED_CHUNKS + 1` chunks retires `POOLED_CHUNKS` of
-/// them into the pool, so the callback finds spare chunks from the first retirement on.
-fn seeded_queue() -> Queue<i32, Multi, Single> {
-    let queue = Queue::<i32, Multi, Single>::with_pool(CHUNK, POOLED_CHUNKS);
-    let producer = queue.producer();
-    for _ in 0..(POOLED_CHUNKS + 1) * (CHUNK - 1) {
-        // An unbounded queue never refuses.
-        let _ = producer.offer(0);
-    }
-    queue.consumer().clear();
-    queue
 }
 
 impl Retirements {
-    /// A retirement channel for the stream `id` on `lane`: the owner's end, and the callback's.
-    pub(crate) fn new(id: QueueId, lane: LaneId) -> (Self, RetireSink) {
-        let queue = seeded_queue();
-        let sink = RetireSink {
-            producer: queue.producer(),
-        };
-        let retirements = Self {
-            consumer: queue.consumer(),
-            armed: PlainQueue::new(16),
-            next: 0,
-            id,
-            lane,
-            abandoned: false,
-            tickets: 0,
-            desync: false,
-            arrived: 0,
-        };
-        (retirements, sink)
-    }
-
-    /// Retirements armed without a listener whose tickets have not been returned.
-    pub(crate) fn outstanding_tickets(&self) -> usize {
-        self.tickets
-    }
-
-    #[cfg_attr(
-        not(feature = "cuda"),
-        allow(dead_code, reason = "used by the CUDA stream's drop")
-    )]
-    /// Whether a driver callback armed here may still be to come: drains whatever has arrived (dropping it, counted) and
-    /// compares the retirements armed with the statuses seen. A stream that cannot wait for its callbacks keeps their
-    /// destination alive while this is true.
-    pub(crate) fn callbacks_pending(&mut self) -> bool {
-        self.arrived += self.consumer.drain_all(drop);
-        self.next > self.arrived
-    }
-
-    /// Whether a status arrived with no retirement to belong to (once; the flag is cleared).
-    pub(crate) fn take_desync(&mut self) -> bool {
-        std::mem::take(&mut self.desync)
-    }
-
-    /// Numbers a retirement whose callback hands its status to the caller's sink: it never reaches this queue, so it
-    /// counts as arrived.
+    /// Numbers a retirement armed now.
     pub(crate) fn handoff(&mut self) -> u64 {
-        self.arrived += 1;
         self.next += 1;
         self.next - 1
     }
@@ -470,214 +336,5 @@ impl Retirements {
     /// The number the next retirement armed gets.
     pub(crate) fn next_seq(&self) -> u64 {
         self.next
-    }
-
-    /// Records that a retirement was armed (its callback is enqueued), with the listener to tell, if any. Called after
-    /// the backend accepted the callback: whatever it pushes is read only by a later poll.
-    pub(crate) fn register(&mut self, listener: Option<Box<dyn RetireListener>>) {
-        self.tickets += usize::from(listener.is_none());
-        let armed = listener.map_or(Armed::Pull, Armed::Listener);
-        // An unbounded queue never refuses.
-        let _ = self.armed.offer((self.next, armed));
-        self.next += 1;
-    }
-
-    /// Drains the retirements that arrived: each listener is told, on this thread, in order; the first retirement armed
-    /// without a listener returns its ticket (the rest stay queued for later polls).
-    ///
-    /// With `poisoned` set, the retirements still outstanding after what arrived are reported with
-    /// [`POISONED_STATUS`] (a poisoned device may never report them), and what arrives afterwards is dropped.
-    pub(crate) fn poll(&mut self, poisoned: bool) -> Option<RetireTicket> {
-        if !self.abandoned {
-            while let Some(status) = self.consumer.poll() {
-                self.arrived += 1;
-                // Callbacks run in the order they were enqueued, so this status belongs to the oldest armed one.
-                let Some((seq, armed)) = self.armed.poll() else {
-                    // A status nobody armed: never drop it quietly. The stream poisons its device with this.
-                    self.desync = true;
-                    continue;
-                };
-                if let Some(ticket) = self.dispatch(seq, armed, status) {
-                    return Some(ticket);
-                }
-            }
-        }
-        if poisoned {
-            self.abandoned = true;
-            self.arrived += self.consumer.drain_all(drop);
-            while let Some((seq, armed)) = self.armed.poll() {
-                if let Some(ticket) = self.dispatch(seq, armed, POISONED_STATUS) {
-                    return Some(ticket);
-                }
-            }
-        }
-        None
-    }
-
-    fn dispatch(&mut self, seq: u64, armed: Armed, status: i32) -> Option<RetireTicket> {
-        let ticket = RetireTicket::new(self.id, self.lane, seq, status);
-        match armed {
-            Armed::Listener(listener) => {
-                listener.retired(ticket);
-                None
-            }
-            Armed::Pull => {
-                self.tickets -= 1;
-                Some(ticket)
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::{Arc, Mutex};
-
-    use super::*;
-
-    fn channel() -> (Retirements, RetireSink, QueueId) {
-        let id = QueueId::next();
-        let (retirements, sink) = Retirements::new(id, LaneId(3));
-        (retirements, sink, id)
-    }
-
-    #[test]
-    fn retirements_arrive_in_order_with_their_numbers() {
-        let (mut r, sink, id) = channel();
-        for _ in 0..3 {
-            r.register(None);
-        }
-        assert!(r.poll(false).is_none(), "nothing arrived yet");
-        sink.push(0);
-        sink.push(0);
-        sink.push(7);
-        let tickets: Vec<RetireTicket> = std::iter::from_fn(|| r.poll(false)).collect();
-        assert_eq!(
-            tickets
-                .iter()
-                .map(|t| (t.seq(), t.status()))
-                .collect::<Vec<_>>(),
-            [(0, 0), (1, 0), (2, 7)]
-        );
-        assert!(
-            tickets
-                .iter()
-                .all(|t| t.stream() == id && t.lane() == LaneId(3))
-        );
-        assert!(tickets[0].ok() && !tickets[2].ok());
-        assert!(r.poll(false).is_none(), "each exactly once");
-    }
-
-    #[test]
-    fn listeners_are_told_on_the_polling_thread_in_order() {
-        struct Told(Arc<Mutex<Vec<(u64, i32, std::thread::ThreadId)>>>);
-        impl RetireListener for Told {
-            fn retired(self: Box<Self>, ticket: RetireTicket) {
-                self.0.lock().unwrap().push((
-                    ticket.seq(),
-                    ticket.status(),
-                    std::thread::current().id(),
-                ));
-            }
-        }
-        let (mut r, sink, _) = channel();
-        let told = Arc::new(Mutex::new(Vec::new()));
-        for _ in 0..3 {
-            r.register(Some(Box::new(Told(told.clone()))));
-        }
-        // The callback side is another thread; it only pushes.
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "a thread stands in for the driver's callback thread"
-        )]
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                sink.push(0);
-                sink.push(700);
-                sink.push(0);
-            });
-        });
-        assert!(
-            told.lock().unwrap().is_empty(),
-            "nothing is told until the owner polls"
-        );
-        assert!(
-            r.poll(false).is_none(),
-            "listener-style retirements return no ticket"
-        );
-        let told = told.lock().unwrap();
-        assert_eq!(
-            told.iter().map(|(s, st, _)| (*s, *st)).collect::<Vec<_>>(),
-            [(0, 0), (1, 700), (2, 0)]
-        );
-        assert!(
-            told.iter()
-                .all(|(_, _, t)| *t == std::thread::current().id())
-        );
-    }
-
-    #[test]
-    fn a_poisoned_device_reports_the_rest_and_drops_late_arrivals() {
-        let (mut r, sink, _) = channel();
-        for _ in 0..3 {
-            r.register(None);
-        }
-        sink.push(700);
-        // What arrived keeps its status; the two never reported are poisoned.
-        let first = r.poll(true).unwrap();
-        assert_eq!((first.seq(), first.status()), (0, 700));
-        let second = r.poll(true).unwrap();
-        assert_eq!((second.seq(), second.status()), (1, POISONED_STATUS));
-        let third = r.poll(true).unwrap();
-        assert_eq!((third.seq(), third.status()), (2, POISONED_STATUS));
-        // Late callbacks no longer say whose they are: dropped, never matched to anything.
-        sink.push(0);
-        assert!(r.poll(true).is_none());
-        assert!(r.poll(false).is_none());
-    }
-
-    #[test]
-    fn arrivals_are_counted_even_when_they_are_dropped() {
-        let (mut r, sink, _) = channel();
-        for _ in 0..3 {
-            r.register(None);
-        }
-        assert!(r.callbacks_pending(), "none arrived yet");
-        sink.push(0);
-        // The retirements were reported as poisoned before their callbacks arrived.
-        let reported: Vec<_> = std::iter::from_fn(|| r.poll(true)).collect();
-        assert_eq!(reported.len(), 3);
-        assert!(
-            r.callbacks_pending(),
-            "yet two callbacks are still to come, and the sink must outlive them"
-        );
-        sink.push(0);
-        sink.push(0);
-        assert!(!r.callbacks_pending(), "all three arrived");
-    }
-
-    #[test]
-    fn the_chunk_pool_is_seeded_at_creation() {
-        assert_eq!(seeded_queue().pooled_chunks(), POOLED_CHUNKS);
-    }
-
-    #[test]
-    fn a_status_nobody_armed_is_flagged() {
-        let (mut r, sink, _) = channel();
-        sink.push(0);
-        assert!(r.poll(false).is_none());
-        assert!(r.take_desync(), "a desync must never be silent");
-        assert!(!r.take_desync(), "reported once");
-    }
-
-    #[test]
-    fn listener_free_retirements_are_counted_until_their_tickets_return() {
-        let (mut r, sink, _) = channel();
-        r.register(None);
-        r.register(None);
-        assert_eq!(r.outstanding_tickets(), 2);
-        sink.push(0);
-        assert!(r.poll(false).is_some());
-        assert_eq!(r.outstanding_tickets(), 1);
     }
 }

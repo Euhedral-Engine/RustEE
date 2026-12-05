@@ -10,7 +10,6 @@ Every heap allocation or deallocation on a per-frame, per-packet, or per-launch 
 | `StageGraph` quanta | Returning boxed host completions or `Vec<ExternalEdge>` per quantum | Keep stage edges on `Marker` / `RetireSlot` (pooled with each run; retry wake-ups are pooled too) and pass `[ExternalEdge; N]` or `Option<ExternalEdge>` to `StageGraph::start`. | [`stage_graph.rs`](../../euhedral-graph/src/stage_graph.rs) |
 | `Sequencer` | `Sequencer::ordered` + `register()` (allocates a `Ticket` per item) | Implement [`Entry`](../../euhedral-graph/src/sequencer.rs) with an embedded `Progress` field on your own pooled struct and call `Sequencer::new` + `offer`. | [`sequencer.rs`](../../euhedral-graph/src/sequencer.rs) |
 | Unbounded `Queue` growth | `MpscQueue::new(chunk)` dropping retired chunks on bursts | Configure `Queue::with_pool(chunk, max_pooled)` or [`CacheConfig::with_max_pooled_chunks`](../../euhedral-core/src/config/cache_config.rs) (default `0`; raise for bursty cache backlogs) so retired ring chunks recycle wait-free. | [`queue.rs`](../../euhedral-data-structures/src/queues/queue.rs) |
-| GPU retirements | Letting `> UNPOLLED_RETIREMENTS` (`252`) statuses accumulate unpolled | Poll/reap streams regularly so retirement MPSC queues stay within their seeded chunk pool (`0` allocations verified across 5,600 retirements in `cuda_alloc.rs`). | [`retire.rs`](../../euhedral-gpu/src/retire.rs) |
 
 ## Zero-Allocation and Zero-Copy I/O & HTTP
 

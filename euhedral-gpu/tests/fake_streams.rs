@@ -9,22 +9,19 @@
     reason = "peer threads stand in for the lattice's workers, each owning a stream"
 )]
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use euhedral_gpu::fake::{FakeFault, FakeGpu, FakeOp, FakeStream};
 use euhedral_gpu::{
-    Args, CompileOptions, Enqueue, Gpu, GpuError, LaneEnqueue, Launch, Module, RetireListener,
-    RetireTicket, Stream, StreamOptions,
+    Args, CompileOptions, Enqueue, Gpu, GpuError, LaneEnqueue, Launch, Module, POISONED_STATUS,
+    Stream, StreamOptions,
 };
 use euhedral_graph::{LaneId, Marker, QueueId};
 
-struct Record(Arc<Mutex<Vec<RetireTicket>>>);
+#[path = "common/inbox.rs"]
+mod inbox;
 
-impl RetireListener for Record {
-    fn retired(self: Box<Self>, ticket: RetireTicket) {
-        self.0.lock().unwrap().push(ticket);
-    }
-}
+use inbox::Retirer;
 
 fn gpu_with_kernels() -> Arc<FakeGpu> {
     let gpu = FakeGpu::new();
@@ -135,23 +132,24 @@ fn markers_complete_as_the_device_reaches_them() {
 }
 
 #[test]
-fn retirement_runs_each_listener_once_in_order() {
+fn a_retirement_delivers_one_ticket_in_arming_order() {
     let gpu = gpu_with_kernels();
-    let (_pool, mut s) = lanes(&gpu, &["a"]);
-    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (pool, mut s) = lanes(&gpu, &["a"]);
+    let retirer = Retirer::new(&pool);
+    let mut stream = s.remove(0);
+    let mut seqs = Vec::new();
     for _ in 0..3 {
-        s[0].notify_retired(Box::new(Record(seen.clone()))).unwrap();
+        retirer.arm(stream);
+        assert!(retirer.settled().is_empty(), "nothing arrived yet");
+        gpu.run_until_idle();
+        let mut settled = retirer.settled();
+        assert_eq!(settled.len(), 1, "each exactly once");
+        let (back, ticket) = settled.remove(0);
+        assert!(ticket.ok());
+        seqs.push(ticket.seq());
+        stream = back;
     }
-    gpu.run_until_idle();
-    assert!(
-        seen.lock().unwrap().is_empty(),
-        "the device only queued the outcomes; nothing is told until the owner polls"
-    );
-    assert!(s[0].poll_retired().is_none());
-    assert!(s[0].poll_retired().is_none(), "each exactly once");
-    let seen = seen.lock().unwrap();
-    assert_eq!(seen.iter().map(|t| t.seq()).collect::<Vec<_>>(), [0, 1, 2]);
-    assert!(seen.iter().all(RetireTicket::ok));
+    assert_eq!(seqs, [0, 1, 2]);
 }
 
 #[test]
@@ -159,27 +157,26 @@ fn kept_values_live_until_confirmed_or_the_stream_drops() {
     let gpu = gpu_with_kernels();
     let (pool, mut s) = lanes(&gpu, &["a"]);
     let mut s = s.remove(0);
+    let retirer = Retirer::new(&pool);
     let (confirmed, forgotten) = (Arc::new(()), Arc::new(()));
-    let seen = Arc::new(Mutex::new(Vec::new()));
     s.submit(|q| {
         q.keep(Box::new(confirmed.clone()));
         Ok(())
     })
     .unwrap();
-    s.notify_retired(Box::new(Record(seen.clone()))).unwrap();
+    retirer.arm(s);
+    gpu.run_until_idle();
+    let (mut s, ticket) = retirer.settled().remove(0);
     s.submit(|q| {
         q.keep(Box::new(forgotten.clone()));
         Ok(())
     })
     .unwrap();
-    gpu.run_until_idle();
-    s.poll_retired();
     assert_eq!(
         Arc::strong_count(&confirmed),
         2,
         "retired, not yet confirmed"
     );
-    let ticket = seen.lock().unwrap()[0];
     assert_eq!(s.confirm_retired(ticket), None);
     assert_eq!(Arc::strong_count(&confirmed), 1);
     assert_eq!(
@@ -250,18 +247,18 @@ fn faulting_kernel(gpu: &Arc<FakeGpu>) -> euhedral_gpu::fake::FakeKernel {
 #[test]
 fn a_fault_surfaces_through_confirm_retired_and_poisons_the_device() {
     let gpu = gpu_with_kernels();
-    let (_pool, mut s) = lanes(&gpu, &["a", "b"]);
+    let (pool, mut s) = lanes(&gpu, &["a", "b"]);
+    let retirer = Retirer::new(&pool);
     let k = faulting_kernel(&gpu);
-    let seen = Arc::new(Mutex::new(Vec::new()));
     s[0].submit(|q| {
         // SAFETY: the fake kernel touches no memory.
         unsafe { q.launch(&k, Launch::linear(1, 1), &Args::new()) }
     })
     .unwrap();
-    s[0].notify_retired(Box::new(Record(seen.clone()))).unwrap();
+    retirer.arm(s.remove(0));
     gpu.run_until_idle();
-    s[0].poll_retired();
-    let ticket = seen.lock().unwrap()[0];
+    let (a, ticket) = retirer.settled().remove(0);
+    s.insert(0, a);
     assert!(!ticket.ok());
     assert_eq!(ticket.status(), 700);
     // Confirming the ticket is the call that reaches the device and learns of the fault; it reports the same value as a
@@ -278,10 +275,10 @@ fn a_fault_surfaces_through_confirm_retired_and_poisons_the_device() {
         Err(GpuError::Poisoned(_))
     ));
     assert!(matches!(s[1].mark(), Err(GpuError::Poisoned(_))));
-    assert!(matches!(
-        s[0].notify_retired(Box::new(Record(seen.clone()))),
-        Err(GpuError::Poisoned(_))
-    ));
+    // A retirement armed on a poisoned device continues at once with the poisoned status.
+    retirer.arm(s.remove(0));
+    let (_, ticket) = retirer.settled().remove(0);
+    assert_eq!(ticket.status(), POISONED_STATUS);
 }
 
 #[test]
@@ -315,25 +312,23 @@ fn work_queued_behind_a_fault_never_runs_but_its_markers_are_reached() {
 #[test]
 fn a_ticket_settles_only_on_the_stream_that_armed_it() {
     let gpu = gpu_with_kernels();
-    let (_pool, mut s) = lanes(&gpu, &["a", "b"]);
+    let (pool, mut s) = lanes(&gpu, &["a", "b"]);
+    let retirer = Retirer::new(&pool);
     let kept = Arc::new(());
-    let (from_a, from_b) = (
-        Arc::new(Mutex::new(Vec::new())),
-        Arc::new(Mutex::new(Vec::new())),
-    );
     s[0].submit(|q| {
         q.keep(Box::new(kept.clone()));
         Ok(())
     })
     .unwrap();
-    s[0].notify_retired(Box::new(Record(from_a.clone())))
-        .unwrap();
-    s[1].notify_retired(Box::new(Record(from_b.clone())))
-        .unwrap();
+    let (b, a) = (s.remove(1), s.remove(0));
+    retirer.arm(a);
+    retirer.arm(b);
     gpu.run_until_idle();
-    s[0].poll_retired();
-    s[1].poll_retired();
-    let (ticket_a, ticket_b) = (from_a.lock().unwrap()[0], from_b.lock().unwrap()[0]);
+    let mut settled = retirer.settled();
+    assert_eq!(settled.len(), 2);
+    let (b, ticket_b) = settled.pop().unwrap();
+    let (a, ticket_a) = settled.pop().unwrap();
+    s.extend([a, b]);
     assert_ne!(s[0].id(), s[1].id());
     assert_eq!(
         (ticket_a.stream(), ticket_b.stream()),
@@ -379,36 +374,6 @@ fn a_marker_of_another_pool_is_refused_not_treated_as_done() {
         a[0].await_marker(beyond),
         Err(GpuError::Invalid(_))
     ));
-}
-
-#[test]
-fn a_poisoned_device_reports_the_retirements_still_outstanding() {
-    let gpu = gpu_with_kernels();
-    let (_pool, mut s) = lanes(&gpu, &["a", "b"]);
-    let bad = faulting_kernel(&gpu);
-    s[0].submit(|q| {
-        // SAFETY: the fake kernel touches no memory.
-        unsafe { q.launch(&bad, Launch::linear(1, 1), &Args::new()) }
-    })
-    .unwrap();
-    let behind = s[0].mark().unwrap();
-    // Lane b waits for lane a, so its retirements are still outstanding when the fault happens.
-    s[1].await_marker(behind).unwrap();
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    for _ in 0..2 {
-        s[1].notify_retired(Box::new(Record(seen.clone()))).unwrap();
-    }
-    assert!(gpu.step(), "only the faulting launch runs");
-    assert!(seen.lock().unwrap().is_empty());
-    gpu.observe_fault();
-    s[1].poll_retired();
-    let seen = seen.lock().unwrap();
-    assert_eq!(seen.len(), 2, "each reported once, none stranded");
-    assert!(
-        seen.iter()
-            .all(|t| t.status() == euhedral_gpu::POISONED_STATUS)
-    );
-    assert_eq!(seen.iter().map(|t| t.seq()).collect::<Vec<_>>(), [0, 1]);
 }
 
 // ---- lanes at reserved ids, and the priority option -------------------------------------------------------------

@@ -1,6 +1,10 @@
 //! A sink with a receiver behind it, and the test thread as its worker.
 
 #![allow(dead_code, reason = "each test binary uses part of the fixtures")]
+#![allow(
+    clippy::disallowed_types,
+    reason = "test fixtures: the test thread locks its records"
+)]
 
 use std::sync::{Arc, Mutex};
 
@@ -70,4 +74,41 @@ pub fn pool_work<D: 'static, F: Deferrable>(pool: &WorkPool<D, F>, inbox: &Inbox
         source.request(u64::MAX);
     }
     run_delivered(inbox);
+}
+
+/// Retirements of owned streams, settled by the test thread as the pool's worker: a stream comes back with its ticket.
+pub struct Retirer<S: euhedral_gpu::Stream> {
+    pool: Arc<euhedral_gpu::RetirePool<S>>,
+    inbox: Arc<Inbox>,
+    done: Arc<Mutex<Vec<(S, euhedral_gpu::RetireTicket)>>>,
+}
+
+impl<S: euhedral_gpu::Stream> Retirer<S> {
+    /// A continuation pool over `lanes`, which the streams armed here belong to.
+    pub fn new(lanes: &Arc<euhedral_graph::LanePool>) -> Self {
+        let pool =
+            Arc::new(WorkPool::unattached(euhedral_gpu::retire_pool_spec::<S>(lanes, 1)).unwrap());
+        let inbox = pool_inbox(&pool);
+        Self {
+            pool,
+            inbox,
+            done: Arc::default(),
+        }
+    }
+
+    /// Arms a retirement after the work `stream` has so far. The stream is held until its ticket is settled.
+    pub fn arm(&self, stream: S) {
+        let done = self.done.clone();
+        if let Err(refused) = euhedral_gpu::retire_into(stream, &self.pool, None, move |s, t, _| {
+            done.lock().unwrap().push((s, t));
+        }) {
+            panic!("the retirement was refused: {:?}", refused.error);
+        }
+    }
+
+    /// One worker round: the streams whose retirements arrived, with their tickets, in the order they ran.
+    pub fn settled(&self) -> Vec<(S, euhedral_gpu::RetireTicket)> {
+        pool_work(&self.pool, &self.inbox);
+        std::mem::take(&mut *self.done.lock().unwrap())
+    }
 }

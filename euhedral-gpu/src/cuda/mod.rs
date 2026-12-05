@@ -20,8 +20,6 @@ pub use graph::{CudaGraph, CudaSequence};
 pub use lane::CudaLaneEnqueue;
 pub use module::{CudaKernel, CudaModule};
 pub use nvrtc::{Nvrtc, Target};
-#[cfg(feature = "test-hooks")]
-pub use stream::leaked_shared_sides;
 pub use stream::{CudaQueue, CudaStream};
 pub use texture::{Address, Filter, Format, TexObject, View};
 
@@ -202,11 +200,6 @@ impl CudaGpu {
     /// A test hook (feature `test-hooks`): poisons the device as an observed fault would.
     #[cfg(feature = "test-hooks")]
     pub fn poison_for_test(&self, what: &str) {
-        self.fail_invalid(what);
-    }
-
-    /// Poisons the device with a misuse that desynchronizes its bookkeeping, which must never pass silently.
-    pub(crate) fn fail_invalid(&self, what: &str) {
         note_unrecoverable(&self.poison, &GpuError::Invalid(what.into()));
     }
 
