@@ -1202,22 +1202,20 @@ fn assert_letter_on_worker(letters: &Letters, worker: std::thread::ThreadId) {
 }
 
 #[test]
-fn a_retirement_the_closed_graph_refuses_reaches_the_dead_letter_handler_on_a_worker() {
+fn a_retirement_waiting_in_a_source_when_the_graph_is_forced_complete_is_stranded_with_the_pool() {
     let h = Harness::controlled(1, |_| 0);
     let graph = h.graph(&[(&[0], Act::Submit)], &[]);
     let letters = Letters::new();
     assert!(graph.set_dead_letters(letters.handle()).is_ok());
     refused_retirement(&h, &graph);
-    assert_eq!(letters.handled(), 0, "nothing ran on the refusing thread");
-    assert!(h.retired(1).is_empty(), "the quantum is held");
-    let worker = letters.work();
-    assert_letter_on_worker(&letters, worker);
-    assert!(h.retired(1).is_empty(), "the handler holds the frame");
-    lock(&letters.handled).clear();
-    assert!(
-        matches!(h.retired(1)[..], [QuantumOutcome::DeviceFailed { .. }]),
-        "dropping it ends the quantum as failed"
+    let _ = letters.work();
+    assert_eq!(
+        letters.handled(),
+        0,
+        "no drain: the held frame reaches no handler"
     );
+    assert!(h.retired(1).is_empty(), "the quantum is held");
+    assert_eq!(graph.live(), 1, "the quantum stays held");
 }
 
 #[test]
@@ -1239,7 +1237,7 @@ fn host_work_fired_after_a_forced_complete_reaches_the_dead_letter_handler_on_a_
 }
 
 #[test]
-fn a_retirement_that_arrived_before_the_frame_parked_in_a_closed_graph_reaches_the_dead_letter_handler_on_a_worker()
+fn a_retirement_that_arrived_before_the_frame_was_offered_to_a_closed_graph_reaches_the_dead_letter_handler_on_a_worker()
  {
     let h = Harness::controlled(1, |_| 0);
     h.hands[0].retire_at_once();
@@ -1265,36 +1263,6 @@ fn a_retirement_that_arrived_before_the_frame_parked_in_a_closed_graph_reaches_t
     assert_eq!(graph.live(), 1, "the quantum is held");
     let worker = letters.work();
     assert_letter_on_worker(&letters, worker);
-}
-
-#[test]
-fn a_frame_the_closed_graph_refuses_with_no_dead_letter_handle_is_let_go_and_runs_nothing() {
-    let h = Harness::controlled(1, |_| 0);
-    let graph = h.graph(&[(&[0], Act::Submit)], &[]);
-    refused_retirement(&h, &graph);
-    h.pump();
-    assert!(
-        h.retired(1).is_empty(),
-        "the frame was neither run nor dropped"
-    );
-    assert_eq!(graph.live(), 1, "the quantum stays held");
-}
-
-#[test]
-fn a_frame_refused_by_a_closed_graph_and_a_completed_dead_letter_queue_is_leaked_not_dropped() {
-    let h = Harness::controlled(1, |_| 0);
-    let graph = h.graph(&[(&[0], Act::Submit)], &[]);
-    let letters = Letters::new();
-    assert!(graph.set_dead_letters(letters.handle()).is_ok());
-    letters.queue.complete();
-    refused_retirement(&h, &graph);
-    let _ = letters.work();
-    assert_eq!(letters.handled(), 0, "no handler ran");
-    assert!(
-        h.retired(1).is_empty(),
-        "the frame was leaked, not dropped: dropping it would end the quantum"
-    );
-    assert_eq!(graph.live(), 1, "the quantum stays held");
 }
 
 #[test]
@@ -1391,4 +1359,151 @@ fn killing_one_graph_leaves_the_quanta_of_another_graph_running() {
     assert_eq!(h.ran(2), [0, 1], "the other graph ran every stage");
     assert_eq!(h.retired(2), [QuantumOutcome::Completed]);
     assert_eq!(spared.live(), 0);
+}
+
+/// Pumps the frames, as the workers of a lattice do: the request that runs the health check releases its frames on the
+/// next visit, so one pass is not enough.
+fn pump_through_the_health_check(h: &Harness) {
+    for _ in 0..4 {
+        h.pump();
+    }
+}
+
+/// Two lanes, one stage on each: the quantum's boundary waits for one retirement on the retire lane.
+fn two_lane_graph(h: &Harness) -> Arc<StageGraph<u64>> {
+    h.graph(
+        &[(&[0], Act::Submit), (&[1], Act::Submit)],
+        &[(0, 1, Submission)],
+    )
+}
+
+#[test]
+fn a_boundary_retirement_that_never_arrives_waits_until_the_health_check_declares_the_device_dead()
+{
+    let h = Harness::controlled(2, |stage| stage);
+    let graph = two_lane_graph(&h);
+    let source = graph.source().unwrap();
+    let _ = graph.start(1, Vec::new());
+    graph.complete_gracefully();
+    h.pump();
+    h.pump();
+    assert_eq!(h.ran(1), [0, 1]);
+    assert_eq!(
+        graph.live(),
+        1,
+        "the retirement is the only thing left, and it never arrives"
+    );
+    assert!(h.retired(1).is_empty());
+    assert!(!source.is_complete());
+    h.fail_device();
+    pump_through_the_health_check(&h);
+    assert!(
+        matches!(h.retired(1)[..], [QuantumOutcome::DeviceFailed { .. }]),
+        "ended failed: {:?}",
+        h.retired(1)
+    );
+    assert_eq!(graph.live(), 0);
+    assert!(source.is_complete(), "the graceful completion finished");
+}
+
+#[test]
+fn a_completion_edge_that_never_arrives_waits_until_the_health_check_declares_the_device_dead() {
+    let h = Harness::controlled(1, |_| 0);
+    let graph = h.graph(
+        &[(&[0], Act::Submit), (&[0], Act::Submit)],
+        &[(0, 1, Completion)],
+    );
+    let _ = graph.start(1, Vec::new());
+    h.pump();
+    h.pump();
+    assert_eq!(h.ran(1), [0]);
+    assert_eq!(graph.live(), 1);
+    h.fail_device();
+    pump_through_the_health_check(&h);
+    assert_eq!(h.ran(1), [0], "the successor of a failed edge never ran");
+    assert!(matches!(
+        h.retired(1)[..],
+        [QuantumOutcome::DeviceFailed { .. }]
+    ));
+    assert_eq!(graph.live(), 0);
+}
+
+#[test]
+fn a_kill_on_a_live_device_holds_the_waiting_frame_until_its_retirement_or_the_declaration() {
+    for dead in [false, true] {
+        let h = Harness::controlled(1, |_| 0);
+        let graph = h.graph(
+            &[(&[0], Act::Submit), (&[0], Act::Submit)],
+            &[(0, 1, Completion)],
+        );
+        let source = graph.source().unwrap();
+        let _ = graph.start(1, Vec::new());
+        h.pump();
+        graph.kill_all_and_complete();
+        h.pump();
+        h.pump();
+        assert_eq!(
+            graph.live(),
+            1,
+            "dead {dead}: the device may still use what the quantum holds"
+        );
+        assert!(h.retired(1).is_empty(), "dead {dead}");
+        if dead {
+            h.fail_device();
+            pump_through_the_health_check(&h);
+        } else {
+            h.finish_lanes();
+            h.pump();
+            h.finish_lanes();
+            h.pump();
+        }
+        assert_eq!(h.retired(1).len(), 1, "dead {dead}");
+        assert_eq!(graph.live(), 0, "dead {dead}");
+        assert!(source.is_complete(), "dead {dead}");
+    }
+}
+
+#[test]
+fn a_run_released_by_the_declaration_is_not_rearmed_for_the_next_quantum() {
+    let h = Harness::controlled(1, |_| 0);
+    let graph = h.graph(&[(&[0], Act::Submit)], &[]);
+    let _ = graph.start(1, Vec::new());
+    h.pump();
+    let stale = h.hands[0].slots();
+    assert_eq!(stale.len(), 1);
+    h.fail_device();
+    pump_through_the_health_check(&h);
+    assert_eq!(graph.live(), 0);
+    let _ = graph.start(2, Vec::new());
+    pump_through_the_health_check(&h);
+    let armed = h.hands[0].slots();
+    assert_eq!(
+        armed.len(),
+        2,
+        "the second quantum armed its own retirement"
+    );
+    assert!(!Arc::ptr_eq(&armed[0], &armed[1]), "on a fresh slot");
+    h.finish_lanes();
+    assert!(
+        stale[0].arrived(),
+        "the stale callback arrived late, in the slot it was armed with"
+    );
+    assert_eq!(h.retired(2).len(), 1);
+}
+
+#[test]
+fn a_retirement_that_arrives_retires_each_quantum_once() {
+    let h = Harness::controlled(1, |_| 0);
+    let graph = h.graph(&[(&[0], Act::Submit)], &[]);
+    let _ = graph.start(1, Vec::new());
+    let _ = graph.start(2, Vec::new());
+    pump_through_the_health_check(&h);
+    assert_eq!(graph.live(), 2, "both wait for their retirement");
+    h.finish_lanes();
+    h.pump();
+    h.finish_lanes();
+    h.pump();
+    assert_eq!(h.retired(1), [QuantumOutcome::Completed]);
+    assert_eq!(h.retired(2), [QuantumOutcome::Completed]);
+    assert_eq!(graph.live(), 0);
 }

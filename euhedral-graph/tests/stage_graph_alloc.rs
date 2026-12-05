@@ -1,7 +1,7 @@
 //! A stage graph's quantum allocates nothing after warm-up: its run, its frames, its markers and its external edges
 //! are pooled. This binary counts allocations only on threads that opt in via `CountGuard`, ignoring `libtest`'s
 //! harness thread and any unrelated threads; it still holds one test and runs alone. The lanes are controlled, so a
-//! quantum's retirements are armed on them and handed back by the delivery, as a device's callback does.
+//! quantum's retirements are armed on them and answered by the delivery, as a device's callback does.
 #![allow(
     clippy::disallowed_types,
     clippy::disallowed_methods,

@@ -23,7 +23,7 @@
 //! The callback runs on a thread the driver owns. For an owned stream it reads a pointer to the stream's
 //! [`RetireSink`] (its user data, stable for the stream's life), pushes the status of the work before it onto the
 //! stream's lock-free retirement queue, and returns; for a shared lane it stores the status into the armed
-//! [`RetireSlot`], which hands the frame parked there back to its graph's pool: one push onto a queue. It makes no
+//! [`RetireSlot`], which marks the retirement arrived (a frame parked there is handed back to its pool): one push onto a queue. It makes no
 //! driver call, takes no lock, runs and drops no frame, frees nothing (other than dropping its `Arc<RetireSlot>`
 //! reference when no caller still holds it), and touches no listener: the stream's owner drains the queue
 //! (`Stream::poll_retired`) and dispatches.

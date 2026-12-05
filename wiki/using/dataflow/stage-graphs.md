@@ -35,9 +35,20 @@ Inside `Stage::run(&self, quantum: &Q, cx: &StageCx<'_, L>) -> Result<Submitted,
 
 1. **Drop `QuantumRef` promptly.** `StageGraph::start` returns a [`QuantumRef`](../../../euhedral-graph/src/stage_graph.rs) that keeps the quantum open so later quanta can attach `ExternalEdge`s. Drop it as soon as no later quantum needs it, including on cancellation, or the quantum never retires.
 2. **Cancellation.** `kill_all_and_complete()` skips unrun stages of every quantum, waits for submitted work to finish, runs `Stage::abandoned` on unsubmitted stages, and retires each quantum with `QuantumOutcome::Killed`. `start` takes no per-quantum flag: work that must be killed separately goes in its own graph.
-3. **Retirement.** `retire(quantum, outcome)` runs once, after every `Stage::retired` hook. A device fault yields `QuantumOutcome::DeviceFailed`. `retire` never runs inside the `Drop` of a `QuantumRef`.
+3. **Retirement.** `retire(quantum, outcome)` runs once, after every `Stage::retired` hook. A device fault yields `QuantumOutcome::DeviceFailed`. A device that fails without answering ends no wait by itself: see "Device failure" below. `retire` never runs inside the `Drop` of a `QuantumRef`.
 4. **Ending a graph.** After `complete_gracefully()`, `start` returns the quantum untouched with `GraphError::Closed` and the quanta already started run to their retirement. `complete()` ends the graph at once, and a quantum still running may never retire. `kill_all_and_complete()` kills every frame of every quantum, retires each running quantum as `Killed` and completes the graph. All three are thread safe.
-5. **A frame the ended graph refuses.** After `complete()`, the graph refuses any frame it is handed. Call `StageGraph::set_dead_letters(handle)` once with a `DeadLetterHandle` to receive each such frame in the handle's handler, which runs on a lattice worker; dropping the frame there ends its quantum as failed once its device work is done (`DeviceFailed` for a retirement frame, `Failed` for a stage's frame); a frame whose device or host work is not done is let go when dropped, and its quantum stays held. Without a dead-letter handle, every frame refused after a forced complete is let go and its quantum never retires; nothing runs on the thread that handed it over. `set_dead_letters` is thread safe.
+5. **A frame the ended graph refuses.** After `complete()`, the graph refuses any frame it is handed. Call `StageGraph::set_dead_letters(handle)` once with a `DeadLetterHandle` to receive each such frame in the handle's handler, which runs on a lattice worker; dropping the frame there ends its quantum as failed once its device work is done (`Failed` for a stage's frame); a frame whose device or host work is not done is let go when dropped, and its quantum stays held. Without a dead-letter handle, every frame refused after a forced complete is let go and its quantum never retires; nothing runs on the thread that handed it over. `set_dead_letters` is thread safe.
+
+## Device failure
+
+A device that fails and never answers leaves a quantum waiting for it waiting forever: it never retires and `live()` stays above `0`.
+
+- **What to call.** Before building the graph, call `StageGraphSpec::set_health_check(|partition| ...)`. Your check tests whether the device failed and, when it did, calls `LanePool::declare_dead()` on the graph's pool.
+- **When it runs.** A worker calls it with the partition index each time it asks the graph for work, also while the only quanta left wait for the device. Keep it short and never block in it.
+- **What it does.** Each quantum waiting for the device ends `QuantumOutcome::DeviceFailed` and retires, `live()` falls to `0`, and `complete_gracefully()` and `kill_all_and_complete()` finish. The declaration is permanent. Quanta started after it still start, and each one that waits for the device ends `DeviceFailed`.
+- **Thread safety.** `declare_dead()` and `is_dead()` are thread safe and idempotent. The check must be `Send + Sync`.
+- **Kill on a live device.** A kill does not skip the wait: a quantum that holds work the device may still use stays held until the device answers or the pool is declared dead.
+- **Forced `complete()`.** It does not end these waits: a quantum waiting for the device when the graph is completed at once may never retire, and `live()` stays above `0`. Declare the device dead and drain before `complete()`.
 
 ## Shutdown
 

@@ -44,6 +44,15 @@ A quantum's own steps run in order. Quanta are not ordered against each other: r
 `kill_all_and_complete()` kills every frame of every quantum: no stage runs again, every quantum still running retires
 `Killed`, `start` refuses, and the graph completes with the last retirement. All three are idempotent and thread safe.
 
+If the device fails and never answers, a quantum waiting for it never retires. Give the graph a health check with
+`StageGraphSpec::set_health_check`: a worker calls it with the partition index each time it asks the graph for work, so
+keep it short and never block in it. When it finds the device failed, it calls `LanePool::declare_dead()` on the
+graph's pool. Each quantum waiting for the device then ends `QuantumOutcome::DeviceFailed`, `live()` falls to zero, and
+`complete_gracefully()` and `kill_all_and_complete()` finish. The declaration is permanent and thread safe. Quanta
+started after it still start, and each one that waits for the device ends `DeviceFailed`. `complete()` does not end
+these waits: a quantum waiting for the device may never retire. A kill alone does not end a wait on a live device: the
+quantum keeps what the device may still use until the device answers.
+
 ## Work pool
 
 A `WorkPool` is where work waits for the lattice, in N partitions. Any thread offers a frame; it runs on a worker once it is ready. See [`src/work_pool/README.md`](src/work_pool/README.md).

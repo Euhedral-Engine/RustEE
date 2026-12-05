@@ -315,8 +315,8 @@ pub trait Stream: Send + Sized + 'static {
 /// - **Retirement** names its slot: [`LaneControl::notify_retired`] takes the [`RetireSlot`](euhedral_graph::RetireSlot)
 ///   the driver callback stores the status in (Java `notifyRetired(listener)`). Each armed retirement delivers
 ///   **exactly one** completion status to its slot, carrying `0` on success or the backend's non-zero device error
-///   status on a stream or context fault rather than hanging unanswered. The callback fills the slot and hands the
-///   frame parked in it back to its graph's pool, and does nothing else; the frame settles the status with
+///   status on a stream or context fault rather than hanging unanswered. The callback fills the slot and does
+///   nothing else; the frame settles the status with
 ///   [`LaneControl::confirm_retired`] on an ordinary thread, never in the callback and never in a source's `request`
 ///   or `pull`. Nothing is claimed or queued in between, so two parties retiring on one lane never see each other's
 ///   status.
