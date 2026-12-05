@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)] // Test fixtures write files and open sockets synchronously, outside any lattice.
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;

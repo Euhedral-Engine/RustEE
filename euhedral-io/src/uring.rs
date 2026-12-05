@@ -2031,6 +2031,5 @@ impl AsyncIo {
 /// Tests of the io_uring engine: reads, writes, sockets and datagrams.
 /// A stand-in for `io_uring_enter` plays the kernel's submission.
 #[cfg(test)]
-#[allow(clippy::disallowed_methods)] // Test fixtures write files and open sockets synchronously, outside any lattice.
 #[path = "../tests/unit/uring.rs"]
 mod tests;
