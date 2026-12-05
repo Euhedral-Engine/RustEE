@@ -376,6 +376,23 @@ jobs:
             esac
           done
 
+      # Windows-only code is linted here, on the target (clippy links nothing): the Windows jobs build and test, and lint
+      # stays on Linux. The same three runs as above. The TLS dependency compiles C in its build script, so the MinGW
+      # compiler names it looks for are zig's (scripts/ci/mingw).
+      - name: Clippy, Windows target (gitea)
+        run: |
+          rustup target add x86_64-pc-windows-gnu
+          mise install zig@0.16.0
+          export PATH="$PWD/scripts/ci/mingw:$(mise where zig@0.16.0)/bin:$PATH"
+          read -ra packages <<<"$LINT_PACKAGES"
+          cargo clippy --target x86_64-pc-windows-gnu "${packages[@]}" --all-targets -- -D warnings
+          cargo clippy --target x86_64-pc-windows-gnu "${packages[@]}" --lib -- -D warnings
+          for crate in euhedral-memory euhedral-gpu; do
+            case " $LINT_CRATES " in
+              *" $crate "*) cargo clippy --target x86_64-pc-windows-gnu -p "$crate" --all-targets --features cuda -- -D warnings ;;
+            esac
+          done
+
       - name: Workspace lock scanner
         run: cargo test -p euhedral-core --test lock_scanner
 

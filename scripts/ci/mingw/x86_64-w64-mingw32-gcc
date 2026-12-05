@@ -1,0 +1,11 @@
+#!/bin/sh
+# The MinGW C compiler a build script looks for when it builds C for x86_64-pc-windows-gnu, which Linux does not have:
+# zig's own. Zig takes its target as `-target`, so the `--target=` the cc crate adds is dropped.
+for arg in "$@"; do
+    shift
+    case "$arg" in
+        --target=*) ;;
+        *) set -- "$@" "$arg" ;;
+    esac
+done
+exec zig cc -target x86_64-windows-gnu "$@"

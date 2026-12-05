@@ -1018,6 +1018,15 @@ class Gitea(unittest.TestCase):
         self.assertEqual(out.strip(), "")
         # affected.py reads the diff of tracked files only, so an untracked clone is never a changed file.
 
+    def test_the_lint_job_lints_the_windows_target_with_the_linux_flags(self):
+        # Clippy runs again on x86_64-pc-windows-gnu with each Linux run's flags; the Windows jobs only build and test.
+        lint = {s["name"]: s["run"] for s in steps(GITEA, "lint") if "run" in s}
+        windows = lint["Clippy, Windows target (gitea)"]
+        self.assertIn("rustup target add x86_64-pc-windows-gnu", windows)
+        for linux in ("Clippy", "Clippy (production libraries, no dev features)", "Clippy, CUDA backend"):
+            for flags in re.findall(r"cargo clippy (.*)", lint[linux]):
+                self.assertIn(f"cargo clippy --target x86_64-pc-windows-gnu {flags}", windows, linux)
+
     def test_no_checkout_leaves_the_token_in_the_clone(self):
         for path in (".gitea/workflows/ci.yml", ".github/workflows/ci.yml", ".github/workflows/cache-warm.yml"):
             for name, job in load(path)["jobs"].items():
