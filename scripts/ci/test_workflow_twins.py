@@ -354,20 +354,24 @@ class Twins(unittest.TestCase):
             self.assertIn("--all", run)
 
     def test_a_pull_request_is_selected_by_the_base_branchs_scripts_only(self):
-        # The pull request's own checkout must not run a selection script on its own event: it could select nothing.
-        in_checkout = re.compile(r"python3 -I (?:\./)?scripts/ci/(?!test_)\S+\.py")
+        # The pull request's own code must not run before the selection, nor be the selection script: it could select nothing.
+        in_checkout = re.compile(r"python3 -I (?:\./)?scripts/ci/\S+\.py")
         for doc in (GITEA, GITHUB):
-            for step in steps(doc, "changes"):
-                if "run" not in step or step.get("if") == "github.event_name != 'pull_request'":
-                    continue
-                text = step["run"]
-                if step.get("id") == "affected":
-                    branch = re.search(r"pull_request\)(.*?);;", text, re.DOTALL)
-                    self.assertIsNotNone(branch)
-                    text = branch.group(1)
-                    self.assertIn('/usr/bin/git show "origin/$BASE_REF:scripts/ci/affected.py" > "$base_scripts/affected.py"', text)
-                    self.assertIn('/usr/bin/python3 -I "$base_scripts/affected.py"', text)
-                self.assertIsNone(in_checkout.search(text), step["name"])
+            job = steps(doc, "changes")
+            chosen = [s.get("id") for s in job].index("affected")
+            for step in job[:chosen]:
+                # Only steps that run no code of the checkout (or are skipped on a pull request) come first.
+                if "run" in step and step.get("if") != "github.event_name != 'pull_request'":
+                    self.assertNotRegex(step["run"], r"scripts/ci/|\./", step.get("name"))
+            for step in job[chosen + 1:]:
+                self.assertNotEqual(step.get("id"), "merge")
+            text = re.search(r"pull_request\)(.*?);;", job[chosen]["run"], re.DOTALL).group(1)
+            self.assertIn('/usr/bin/git show "origin/$BASE_REF:scripts/ci/affected.py" > "$base_scripts/affected.py"', text)
+            self.assertIn('/usr/bin/python3 -I "$base_scripts/affected.py"', text)
+            self.assertIsNone(in_checkout.search(text))
+            self.assertNotIn("mktemp", text)
+            test_step = next(s for s in job if s.get("name") == "Test the scripts")
+            self.assertGreater(job.index(test_step), chosen)
         merge = next(s for s in steps(GITEA, "changes") if s.get("id") == "merge")
         self.assertEqual(merge["if"], "github.event_name != 'pull_request'")
 

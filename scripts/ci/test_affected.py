@@ -94,7 +94,7 @@ class Affected(unittest.TestCase):
         for f in [".gitea/CODEOWNERS", ".gitea/workflows/other.yml", ".gitea/rollover.toml"]:
             self.assertEqual(run(f), (sorted(NAMES), True), f)
 
-    def test_ci_files_that_select_no_crate(self):
+    def test_the_actionlint_configuration_selects_no_crate(self):
         self.assertEqual(run(".github/actionlint.yaml"), ([], False))
 
     def test_a_change_to_the_ci_scripts_or_workflows_runs_the_workspace_jobs_in_full(self):
@@ -585,6 +585,17 @@ class Miri(unittest.TestCase):
         for f in [".gitea/CODEOWNERS", ".gitea/workflows/other.yml"]:
             self.assertEqual(self.names(f), ["a", "b", "c"], f)
 
+    def test_a_shard_the_pull_request_drops_or_changes_still_runs_with_the_base_definition(self):
+        base = self.SHARDS
+        dropped = [s for s in base if s["name"] != "a"]
+        # Only "a" (crate core) is dropped: a change to core still runs it, as the base has it.
+        got = A.miri_selection(G, ["euhedral-core/src/a.rs"], dropped, base)
+        self.assertEqual(sorted(s["name"] for s, _ in got), ["a", "b"])
+        self.assertIn(base[0], [s for s, _ in got])
+        neutered = [dict(base[0], commands=["true"])] + base[1:]
+        got = A.miri_selection(G, ["euhedral-core/src/a.rs"], neutered, base)
+        self.assertIn(base[0]["commands"], [s["commands"] for s, _ in got])
+
     def test_the_workflow_without_a_canary_runs_no_shard(self):
         shards = [{k: v for k, v in s.items() if k != "canary"} for s in self.SHARDS]
         self.assertEqual(A.miri_selection(G, [".github/workflows/ci.yml"], shards, shards), [])
@@ -601,7 +612,7 @@ class Miri(unittest.TestCase):
     def test_the_shards_file_adds_to_what_the_crates_select(self):
         changed = [self.SHARDS[0], dict(self.SHARDS[1], seeds=16), self.SHARDS[2]]
         names = self.names("scripts/ci/miri-shards.json", "euhedral-core/src/a.rs", old=changed)
-        self.assertEqual(names, ["a", "b"])
+        self.assertEqual(names, ["a", "b", "b (base definition)"])
         why = dict((s["name"], w) for s, w in self.select("scripts/ci/miri-shards.json", "euhedral-gpu/src/x.rs", old=changed))
         self.assertEqual(list(why), ["b"])
         self.assertIn("new or changed", why["b"])

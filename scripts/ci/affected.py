@@ -29,10 +29,13 @@ The CI files select less than a root build file does:
                                   select no shard (the `changes` job runs the script tests)
   scripts/ci/miri-shards.json     Miri runs the shards that were added or changed against the base
   scripts/ci/miri-toolchain       the pinned nightly changes Miri's results, so Miri runs every shard
-Any other file under .github/, .gitea/ or scripts/ci/ is a root build file. On a pull request the `changes` job runs
-this script as it is on the base branch, never the pull request's copy, so a pull request cannot change its own selection. build/module/** (the vendored build module,
+Any other file under .github/, .gitea/ or scripts/ci/ is a root build file. build/module/** (the vendored build module,
 whatever the file) and scripts/ci/check_vendored_module.py run the workspace jobs in full: the Bazel job compares the copy
 with the published module.
+
+On a pull request the `changes` job runs this script as the base branch has it, before any step runs the pull request's
+code, so the pull request cannot edit its own selection. A Miri shard of the base that the pull request drops or changes
+still runs, with the base's definition, when its crate is affected.
 
 A change that only touches comments in a crate's `.rs` files leaves that crate "lint only": it runs fmt, clippy and the
 lock scanner (the `lint` job, plus a compile on Windows and under `--cfg loom`) and no test, and its dependents are not
@@ -116,7 +119,7 @@ BUILD_FILES = ("BUILD.bazel", "BUILD")
 CI_WORKFLOWS = [".github/workflows/ci.yml", ".gitea/workflows/ci.yml"]
 SHARDS_FILE = "scripts/ci/miri-shards.json"
 TOOLCHAIN_FILE = "scripts/ci/miri-toolchain"
-CI_NO_CRATES = [
+CI_FILES_NOT_ROOT_BUILD = [
     ".github/workflows/cache-warm.yml",
     ".github/workflows/wiki-sync.yml",
     ".gitea/workflows/wiki-sync.yml",
@@ -293,7 +296,7 @@ def affected(graph, files, workflow_is_everything=True):
         seed |= data_crates(graph, f)  # read by a crate's target, whatever else the file is
         if matches(f, VENDORED_MODULE):
             return set(graph.dirs), True, f"{f} is the vendored build module or its check"
-        if matches(f, CI_NO_CRATES) or f in CI_WORKFLOWS:
+        if matches(f, CI_FILES_NOT_ROOT_BUILD) or f in CI_WORKFLOWS:
             if workflow_is_everything and matches(f, CI_CODE):
                 return set(graph.dirs), True, f"{f} is part of the CI: its jobs run in full"
             continue
@@ -636,12 +639,20 @@ def miri_selection(graph, files, shards, old_shards=(), comment_only=frozenset()
     code, _ = code_files(graph, files, comment_only)
     crates, everything, reason = affected(graph, code, workflow_is_everything=False)
     old = {s["name"]: s for s in old_shards}
-    why = {s["name"]: [] for s in shards}
-    for s in shards:
+    mine = {s["name"]: s for s in shards}
+    # A shard the base has that the pull request dropped or changed still runs with the base's definition.
+    kept = [
+        o if o["name"] not in mine else dict(o, name=o["name"] + " (base definition)")
+        for o in old_shards
+        if mine.get(o["name"]) != o
+    ]
+    why = {s["name"]: [] for s in shards + kept}
+    for s in shards + kept:
         if s["crate"] in crates:
             why[s["name"]].append(f"{s['crate']} is affected ({reason})")
         if TOOLCHAIN_FILE in files:
             why[s["name"]].append(f"{TOOLCHAIN_FILE} changed: the nightly changes Miri's results")
+    for s in shards:
         if SHARDS_FILE in files and old.get(s["name"]) != s:
             why[s["name"]].append("the shard is new or changed in " + SHARDS_FILE)
     changed_workflows = [w for w in CI_WORKFLOWS if w in files]
@@ -650,7 +661,7 @@ def miri_selection(graph, files, shards, old_shards=(), comment_only=frozenset()
         if canary:
             names = " and ".join(changed_workflows)
             why[canary[0]["name"]].append(f"canary: {names} changed, so Miri's wiring is exercised")
-    return [(s, "; ".join(why[s["name"]])) for s in shards if why[s["name"]]]
+    return [(s, "; ".join(why[s["name"]])) for s in shards + kept if why[s["name"]]]
 
 
 def miri_everything(shards, reason):
