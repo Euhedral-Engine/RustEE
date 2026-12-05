@@ -7,6 +7,7 @@ use crate::impls::{FrameFactory, FrameManager, Recycler};
 use crate::ingest::OutcomeSlot;
 use crate::internal::random;
 use euhedral_hardware_utils::affinity;
+use euhedral_hardware_utils::topology::CpuInfo;
 use std::convert::Infallible;
 use std::fmt;
 use std::marker::PhantomData;
@@ -15,6 +16,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Keeps a value when true.
 type Filter<T> = Arc<dyn Fn(&T) -> bool + Send + Sync>;
+
+/// Reads the topology record of the calling thread's CPU; tests inject a fixed one.
+pub(crate) type CpuReader = fn() -> Option<CpuInfo>;
+
+/// The reader a pipeline uses outside tests.
+fn system_cpu() -> Option<CpuInfo> {
+    affinity::current_cpu_info().copied()
+}
 
 /// The seed an unordered first stage is randomized with until its factory gives it its own.
 const ROOT_SEED: u64 = 17;
@@ -284,6 +293,7 @@ pub struct PipelineStepper<I, C> {
     /// The first stage's routing hash, saved while the chain is on a later stage.
     first_hash: u64,
     stage: usize,
+    cpu: CpuReader,
     filtered: bool,
     cancelled: bool,
     /// Where this run's outcome goes, and what runs after it is there.
@@ -303,6 +313,7 @@ impl<I: Send + 'static> PipelineFrame<I> {
 }
 
 impl<I: Send + 'static, C: Chain<Input = I>> PipelineFrame<I, C> {
+    #[allow(clippy::too_many_arguments)]
     fn chain(
         id_hash: u64,
         input: I,
@@ -311,6 +322,7 @@ impl<I: Send + 'static, C: Chain<Input = I>> PipelineFrame<I, C> {
         recycler: Recycler<Self>,
         kill_switch: Arc<AtomicBool>,
         routing_seed: u64,
+        cpu: CpuReader,
     ) -> TypedFrame<Self> {
         let mut header = FrameHeader::with_kill_switch(id_hash, Some(kill_switch));
         let (ordered, policy) = chain.route(0);
@@ -326,6 +338,7 @@ impl<I: Send + 'static, C: Chain<Input = I>> PipelineFrame<I, C> {
             routing_seed,
             first_hash: id_hash,
             stage: 0,
+            cpu,
             filtered: false,
             cancelled: false,
             outcome: None,
@@ -433,7 +446,7 @@ impl<I: Send + 'static, C: Chain<Input = I>> Stepper for PipelineStepper<I, C> {
             };
             NextStep::Advance {
                 routing_hash: self.routing_hash_of(self.stage, header.id_hash()),
-                placement: policy.map(|policy| (policy, affinity::current_cpu_info().copied())),
+                placement: policy.map(|policy| (policy, (self.cpu)())),
             }
         }
     }
@@ -650,6 +663,19 @@ impl<C: Chain> PipelineBuilder<C> {
         kill_switch: Arc<AtomicBool>,
     ) -> FrameManager<C::Input, PipelineFrame<C::Input, impl Chain<Input = C::Input> + use<C, K>>>
     {
+        self.compose_reading(sink, consumer, terminal_ordered, kill_switch, system_cpu)
+    }
+
+    /// [`compose`](Self::compose) with the CPU the factory and the routed stages read from `cpu`.
+    pub(crate) fn compose_reading<K: Fn(C::Output) + Send + Sync + 'static>(
+        &self,
+        sink: Arc<dyn FrameSink>,
+        consumer: K,
+        terminal_ordered: bool,
+        kill_switch: Arc<AtomicBool>,
+        cpu: CpuReader,
+    ) -> FrameManager<C::Input, PipelineFrame<C::Input, impl Chain<Input = C::Input> + use<C, K>>>
+    {
         let chain = self
             .clone()
             .append(terminal_ordered, None, move |value| {
@@ -671,7 +697,8 @@ impl<C: Chain> PipelineBuilder<C> {
 
         let mut manager = FrameManager::new();
         let recycler = manager.recycler();
-        let factory = FrameFactory::new(
+        let factory = FrameFactory::with_origin(
+            cpu(),
             move |id_hash, input| {
                 PipelineFrame::chain(
                     id_hash,
@@ -681,6 +708,7 @@ impl<C: Chain> PipelineBuilder<C> {
                     recycler.clone(),
                     Arc::clone(&kill_switch),
                     draw(&create_seeds, span),
+                    cpu,
                 )
             },
             move |input, frame: &mut TypedFrame<PipelineFrame<C::Input, _>>| {
