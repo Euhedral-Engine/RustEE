@@ -71,7 +71,7 @@ use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::flow_control::RoutingPolicy;
 use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::generics::AbstractExecutor;
-use euhedral_core::impls::{BaseCloneableObject, DefaultExecutor, FrameFactory, run_strictly};
+use euhedral_core::impls::{BaseCloneableObject, DefaultExecutor, FrameFactory};
 use euhedral_core::ingest::{IngestSink, QueueIngestSink};
 use euhedral_graph::testing::{FakeTimeline, StepClock};
 use euhedral_graph::{
@@ -171,7 +171,7 @@ impl AbstractExecutor for TimingExecutor {
     fn run(&self, frame: FrameBox) {
         let (v0, i0) = switches();
         let started = Instant::now();
-        run_strictly(frame);
+        DefaultExecutor::new().run(frame);
         let took = started.elapsed();
         let (v1, i1) = switches();
         let s = stats();

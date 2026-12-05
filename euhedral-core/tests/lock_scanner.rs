@@ -23,6 +23,8 @@ const EXEMPT_FILES: &[&str] = &[
     "euhedral-data-structures/src/sync/lifecycle.rs",
     // The simulated device is one state behind a mutex: it stands for hardware, not for a submission path.
     "euhedral-gpu/src/fake/mod.rs",
+    // The graph's fakes ship behind the `testing` feature; their records are locked by the test thread.
+    "euhedral-graph/src/testing.rs",
 ];
 
 /// The audit the lifecycle ids are findings of.
@@ -46,10 +48,11 @@ fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
 }
 
-/// Whether `path` is test code, which the scanner skips.
+/// Whether `path` is test code, which the scanner skips. A `testing` module is not: it may ship behind a feature, and
+/// one declared for test builds only is skipped by its declaration.
 fn is_test_code(path: &Path) -> bool {
     let name = path.file_name().and_then(|name| name.to_str());
-    matches!(name, Some("tests.rs" | "testing.rs" | "tests" | "testing"))
+    matches!(name, Some("tests.rs" | "tests"))
 }
 
 fn collect(dir: &Path, found: &mut Vec<PathBuf>) {
@@ -69,9 +72,40 @@ fn collect(dir: &Path, found: &mut Vec<PathBuf>) {
     }
 }
 
-/// Whether `line` is a `cfg` attribute that holds in test builds only: `#[cfg(test)]`, or an `all(..)` with `test`.
+/// Whether `line` is a `cfg` attribute that holds in test builds only: `#[cfg(test)]`, or an `all(..)` that lists
+/// `test` as one of its own entries (`all(not(test), ..)` and `all(any(test, ..), ..)` hold outside tests).
 fn is_test_only_cfg(line: &str) -> bool {
-    line.trim_end() == "#[cfg(test)]" || (line.starts_with("#[cfg(all(") && line.contains("test"))
+    let line = line.trim_end();
+    if line == "#[cfg(test)]" {
+        return true;
+    }
+    line.strip_prefix("#[cfg(all(")
+        .and_then(|rest| rest.strip_suffix("))]"))
+        .is_some_and(|inner| {
+            let (mut depth, mut start) = (0_usize, 0);
+            let mut entries = Vec::new();
+            for (at, character) in inner.char_indices() {
+                match character {
+                    '(' => depth += 1,
+                    ')' => depth = depth.saturating_sub(1),
+                    ',' if depth == 0 => {
+                        entries.push(&inner[start..at]);
+                        start = at + 1;
+                    }
+                    _ => {}
+                }
+            }
+            entries.push(&inner[start..]);
+            entries.iter().any(|entry| entry.trim() == "test")
+        })
+}
+
+/// `line` without a leading visibility (`pub `, `pub(crate) `, `pub(super) `).
+fn without_visibility(line: &str) -> &str {
+    ["pub(crate) ", "pub(super) ", "pub "]
+        .iter()
+        .find_map(|visibility| line.strip_prefix(visibility))
+        .unwrap_or(line)
 }
 
 /// The modules a file declares for test builds only (`#[cfg(test)] mod name;`).
@@ -83,7 +117,7 @@ fn test_modules(text: &str) -> Vec<String> {
             continue;
         }
         if let Some(next) = lines.get(at + 1)
-            && let Some(name) = next.trim_end().strip_prefix("mod ")
+            && let Some(name) = without_visibility(next.trim_end()).strip_prefix("mod ")
             && let Some(name) = name.strip_suffix(';')
         {
             modules.push(name.to_owned());
@@ -104,7 +138,7 @@ fn library_part(text: &str) -> String {
             let module = (at + 1..lines.len())
                 .find(|&next| !(lines[next].starts_with("#[") || lines[next].starts_with("//")));
             if let Some(module) = module
-                && lines[module].starts_with("mod ")
+                && without_visibility(lines[module]).starts_with("mod ")
                 && lines[module].trim_end().ends_with('{')
             {
                 let end = (module..lines.len())
@@ -398,6 +432,12 @@ fn problems(path: &str, text: &str, audit: &str) -> Vec<String> {
         }
         let problem = match reason_of(body) {
             None => Some("an allow of a disallowed type or call has no reason".to_owned()),
+            // An inner allow covers the whole module, `run_strictly` and the lifecycle calls with it: a back-off
+            // reason for one call does not explain that.
+            Some(reason) if file_level && reason.starts_with(JAVA_BACKOFF) => Some(
+                "`JAVA-BACKOFF` on an inner allow silences every call of the module; use an outer allow on the call"
+                    .to_owned(),
+            ),
             Some(reason) => reason_problem(reason, !types, audit),
         };
         if let Some(problem) = problem {
@@ -640,6 +680,15 @@ fn the_scan_finds_what_it_looks_for() {
         "{hot_fix:?}"
     );
 
+    // An inner allow covers the module, so a back-off reason is not enough; a lifecycle reason is.
+    let inner = "#![allow(clippy::disallowed_methods, reason = \"JAVA-BACKOFF\")]\n";
+    let found = check("a.rs", inner);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("inner allow"), "{found:?}");
+    let inner_lifecycle =
+        "#![allow(clippy::disallowed_methods, reason = \"LIFECYCLE(load): it loads\")]\n";
+    assert!(check("a.rs", inner_lifecycle).is_empty());
+
     let file_level = "#![allow(clippy::disallowed_types, reason = \"a double\")]\n";
     assert_eq!(check("a.rs", file_level).len(), 1);
     assert!(check("euhedral-gpu/src/fake/mod.rs", file_level).is_empty());
@@ -650,6 +699,37 @@ fn the_scan_finds_what_it_looks_for() {
     assert!(check("a.rs", lookalike).is_empty());
     let other = "#[allow(clippy::needless_range_loop)]\ntype Mutexes = Vec<u8>;\n";
     assert!(check("a.rs", other).is_empty());
+}
+
+#[test]
+fn only_a_cfg_that_holds_in_test_builds_alone_marks_test_code() {
+    for test_only in [
+        "#[cfg(test)]",
+        "#[cfg(all(test, feature = \"x\"))]",
+        "#[cfg(all(feature = \"x\", test))]",
+    ] {
+        assert!(is_test_only_cfg(test_only), "{test_only}");
+    }
+    for library in [
+        "#[cfg(all(not(test), feature = \"x\"))]",
+        "#[cfg(all(any(test, feature = \"x\"), unix))]",
+        "#[cfg(not(test))]",
+        "#[cfg(feature = \"testing\")]",
+        "#[cfg(all(unix, feature = \"testing\"))]",
+    ] {
+        assert!(!is_test_only_cfg(library), "{library}");
+    }
+    let text = "#[cfg(all(not(test), unix))]\nmod fast {\n    fn a() {}\n}\n";
+    assert!(library_part(text).contains("fn a()"));
+    assert!(!library_part("#[cfg(test)]\nmod fast {\n    fn a() {}\n}\n").contains("fn a()"));
+    assert_eq!(
+        test_modules(
+            "#[cfg(test)]\npub(crate) mod testing;\n#[cfg(test)]\nmod tests;\nmod real;\n"
+        ),
+        ["testing", "tests"]
+    );
+    assert!(is_test_code(Path::new("src/tests.rs")));
+    assert!(!is_test_code(Path::new("src/testing.rs")));
 }
 
 #[test]
@@ -845,28 +925,85 @@ fn the_frame_lifecycle_ban_is_in_every_clippy_file_but_cores() {
     assert!(found.is_empty(), "{}", found.join("\n"));
 }
 
-/// The lints and groups of `SILENCING` (by their short names) that a manifest sets to `allow`, in a `[lints.*]` or
-/// `[workspace.lints.*]` table or by a dotted key.
-fn manifest_silencers(manifest: &str) -> Vec<String> {
-    let mut section = String::new();
+/// The key paths of a manifest and their values as written (`lints.clippy.all` and `"allow"`): the table headers and
+/// dotted keys joined, and an inline table (`{ all = "allow" }`) spread into its own keys.
+fn manifest_values(manifest: &str) -> Vec<(Vec<String>, String)> {
+    let mut section: Vec<String> = Vec::new();
     let mut found = Vec::new();
     for line in manifest.lines().map(strip_comment) {
         let line = line.trim();
         if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-            section = name.trim().to_owned();
+            section = key_parts(name.trim_matches(['[', ']']));
+        } else if let Some((key, value)) = line.split_once('=') {
+            let mut path = section.clone();
+            path.extend(key_parts(key));
+            spread(path, value.trim(), &mut found);
+        }
+    }
+    found
+}
+
+/// The parts of a dotted key, without their quotes.
+fn key_parts(key: &str) -> Vec<String> {
+    key.split('.')
+        .map(|part| part.trim().trim_matches(['"', '\'']).to_owned())
+        .collect()
+}
+
+/// Adds `value` under `path`, or the keys of the inline table it is.
+fn spread(path: Vec<String>, value: &str, found: &mut Vec<(Vec<String>, String)>) {
+    let Some(inner) = value
+        .strip_prefix('{')
+        .and_then(|v| v.trim_end().strip_suffix('}'))
+    else {
+        found.push((path, value.to_owned()));
+        return;
+    };
+    let (mut depth, mut start) = (0_usize, 0);
+    let mut entries = Vec::new();
+    let mut quote = None;
+    for (at, character) in inner.char_indices() {
+        match (quote, character) {
+            (None, '"' | '\'') => quote = Some(character),
+            (Some(open), close) if open == close => quote = None,
+            (None, '{' | '[') => depth += 1,
+            (None, '}' | ']') => depth = depth.saturating_sub(1),
+            (None, ',') if depth == 0 => {
+                entries.push(&inner[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    entries.push(&inner[start..]);
+    for entry in entries {
+        if let Some((key, value)) = entry.split_once('=') {
+            let mut own = path.clone();
+            own.extend(key_parts(key));
+            spread(own, value.trim(), found);
+        }
+    }
+}
+
+/// The lints and groups of `SILENCING` (by their short names) that a manifest sets to `allow`, in a `[lints.*]` or
+/// `[workspace.lints.*]` table, by a dotted key, or inside an inline table, and whether the level is the key (`all =
+/// "allow"`) or a `level` of the lint's own table.
+fn manifest_silencers(manifest: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for (path, value) in manifest_values(manifest) {
+        if !path.iter().any(|part| part == "lints") || value.trim_matches('"') != "allow" {
             continue;
         }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
+        let lint = match path.as_slice() {
+            [.., lint, level] if level == "level" => lint,
+            [.., lint] => lint,
+            [] => continue,
         };
-        let key = key.trim().trim_matches('"');
-        let in_lints = section.contains("lints") || key.contains("lints");
-        let short = key.rsplit('.').next().unwrap_or(key);
-        let silences = SILENCING
+        if SILENCING
             .iter()
-            .any(|lint| lint.rsplit("::").next() == Some(short));
-        if in_lints && silences && value.contains("allow") {
-            found.push(short.to_owned());
+            .any(|silencing| silencing.rsplit("::").next() == Some(lint.as_str()))
+        {
+            found.push(lint.clone());
         }
     }
     found
@@ -892,6 +1029,86 @@ fn a_manifest_that_allows_a_banned_lint_or_its_group_is_found() {
     let fine = "[lints.clippy]\nall = \"warn\"\ndisallowed_methods = \"deny\"\nunwrap_used = \"allow\"\n\
                 [dependencies]\nall = \"allow\"\n";
     assert!(manifest_silencers(fine).is_empty(), "{fine}");
+    for text in [
+        "[lints.clippy.all]\nlevel = \"allow\"\npriority = -1\n",
+        "[lints]\nclippy = { all = \"allow\" }\n",
+        "[workspace]\nlints = { clippy = { style = { level = \"allow\" } } }\n",
+        "[workspace.lints.clippy]\ndisallowed_types = { level = \"allow\" }\n",
+    ] {
+        assert_eq!(manifest_silencers(text).len(), 1, "{text}");
+    }
+    let other =
+        "[lints.clippy.all]\nlevel = \"warn\"\n[lints.clippy.unwrap_used]\nlevel = \"allow\"\n";
+    assert!(manifest_silencers(other).is_empty(), "{other}");
+}
+
+/// The compiler flags a cargo config sets that would silence the lifecycle ban: an `-A` or `--allow` of one of
+/// `SILENCING`, and any `--cap-lints`, which caps a denied lint to a warning or less.
+fn flag_silencers(config: &str) -> Vec<String> {
+    let text: Vec<&str> = config
+        .lines()
+        .map(strip_comment)
+        .flat_map(|line| line.split(|c: char| c.is_whitespace() || "\"',[]=".contains(c)))
+        .filter(|word| !word.is_empty())
+        .collect();
+    let mut found = Vec::new();
+    for (at, word) in text.iter().enumerate() {
+        let lint = match *word {
+            "--cap-lints" => {
+                found.push("--cap-lints".to_owned());
+                continue;
+            }
+            "-A" | "--allow" => text.get(at + 1).copied(),
+            other => other.strip_prefix("-A"),
+        };
+        if let Some(lint) = lint
+            && SILENCING.contains(&lint)
+        {
+            found.push(lint.to_owned());
+        }
+    }
+    found
+}
+
+#[test]
+fn a_cargo_config_that_silences_the_lints_with_flags_is_found() {
+    for bad in [
+        "[build]\nrustflags = [\"-Aclippy::all\"]\n",
+        "[build]\nrustflags = [\"-A\", \"clippy::disallowed_methods\"]\n",
+        "[target.x]\nrustflags = [\"--allow=warnings\"]\n",
+        "[build]\nrustflags = \"--allow clippy::style\"\n",
+        "[build]\nrustflags = [\"--cap-lints\", \"warn\"]\n",
+        "[build]\nrustflags = [\"--cap-lints=allow\"]\n",
+    ] {
+        assert_eq!(flag_silencers(bad).len(), 1, "{bad}");
+    }
+    let fine = "[build]\n# -Aclippy::all would be bad\nrustflags = [\"-Dwarnings\", \"-Aunused\", \"-C\", \"target-cpu=native\"]\n";
+    assert!(flag_silencers(fine).is_empty(), "{fine}");
+}
+
+#[test]
+fn no_cargo_config_silences_the_lints_with_compiler_flags() {
+    let manifest =
+        fs::read_to_string(workspace().join("Cargo.toml")).expect("the workspace manifest");
+    let mut dirs = vec![workspace()];
+    dirs.extend(
+        parse_members(&manifest)
+            .expect("a plain member list")
+            .iter()
+            .map(|member| workspace().join(member)),
+    );
+    let mut found = Vec::new();
+    for dir in dirs {
+        for name in ["config.toml", "config"] {
+            let path = dir.join(".cargo").join(name);
+            if let Ok(config) = fs::read_to_string(&path) {
+                for lint in flag_silencers(&config) {
+                    found.push(format!("{} sets {lint}", path.display()));
+                }
+            }
+        }
+    }
+    assert!(found.is_empty(), "{}", found.join("\n"));
 }
 
 #[test]
