@@ -132,8 +132,7 @@ test (the shared generator gives an integration test its package's binaries). It
     `data = ["//:workspace_sources"]` (one `sources` filegroup per crate, gathered at the root, because a glob cannot
     cross packages) and the package-relative `CARGO_MANIFEST_DIR`.
   - `test.<name>.cpus = N` becomes `tags = ["cpu:N"]`, so Bazel's scheduler reserves the cores a lattice test spins
-    up. Candidates are the graph tests that read `EUHEDRAL_TEST_CPUS` (`credit_graph`, `lane_source_lattice`,
-    `lane_source_liveness`). The generator step sets them from what those tests start.
+    up. Candidates are the graph tests that read `EUHEDRAL_TEST_CPUS` (`credit_graph`). The generator step sets them from what those tests start.
 - **Integration tests** get `CARGO_TARGET_TMPDIR` set to a path that does not exist (Cargo sets it and the code reads it
   at compile time). Under Bazel the tests use `TEST_TMPDIR` instead (step 2).
 - **`//:gazelle`** is the generator's `bazel_gen` rule in the root `BUILD.bazel`. Run as `bazel run //:gazelle`, it

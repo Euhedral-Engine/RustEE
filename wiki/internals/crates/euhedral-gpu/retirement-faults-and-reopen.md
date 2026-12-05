@@ -34,13 +34,13 @@ A process can release a GPU completely (`Driver::primary_context_active(ordinal)
 
 `Device::open` calls `cuDevicePrimaryCtxRetain` once; the context is destroyed when and only when the **last `Arc<Device>`** drops:
 
-- **Strong `Arc<Device>` holders (directly or transitively):** `CudaGpu`, every `CudaStream` and `CudaQueue` (`Lane`), `LanePool` / `SharedLanes`, `LaneSource` & `LaneIntakes`, a work pool's frames that hold a pool, `retire_into` continuations, `StageGraph` frames holding pools/streams, `CudaModule` & `CudaKernel`, `CudaGraph` & `GraphCache`/`SharedGraphCache` entries, `DeviceMemory` / `StreamPool` / `Vmm` / `PinnedHost` / `StreamCopier` / `TexObject` (which hold `Arc<Device>` directly and can outlive `CudaGpu`!), `Mover` & in-flight `EventRetired`/`MarkerRetired` tokens in `Reaper`/`Moves`, and unexecuted closures in `DeferredCalls` (plus `ControlPlaneLattice` while a `LaneSource` or `DeferredCalls` remains uncompleted!).
+- **Strong `Arc<Device>` holders (directly or transitively):** `CudaGpu`, every `CudaStream` and `CudaQueue` (`Lane`), `LanePool` / `SharedLanes`, a work pool's frames that hold a pool, `retire_into` continuations, `StageGraph` frames holding pools/streams, `CudaModule` & `CudaKernel`, `CudaGraph` & `GraphCache`/`SharedGraphCache` entries, `DeviceMemory` / `StreamPool` / `Vmm` / `PinnedHost` / `StreamCopier` / `TexObject` (which hold `Arc<Device>` directly and can outlive `CudaGpu`!), `Mover` & in-flight `EventRetired`/`MarkerRetired` tokens in `Reaper`/`Moves`, and unexecuted closures in `DeferredCalls` (plus `ControlPlaneLattice` while a `DeferredCalls` remains uncompleted!).
 - **Non-holders:** `Block` (plain `(addr, size)`), `Marker`, `Driver::shared()`, `Nvrtc::shared()`.
 
 ### Required Outward-In Teardown Sequence
 
 1. **Drain the graphs:** Wait for `stage_graph.live() == 0` before completing or closing anything it publishes into.
-2. **Complete & drop lanes and pools:** For a lattice-attached work pool (or `LaneSource`s), complete it first (detaching from the lattice) and then drop the pool and its frames, `LaneIntakes`, `Mover`, `Stream`s, `SharedLanes`, and `LanePool` (dropping streams synchronizes their device work).
+2. **Complete & drop lanes and pools:** For a lattice-attached work pool, complete it first (detaching from the lattice) and then drop the pool and its frames, `Mover`, `Stream`s, `SharedLanes`, and `LanePool` (dropping streams synchronizes their device work).
 3. **Free blocks & drop memory backends:** Return all device/pinned blocks to their backends, drain any `Reaper`, and drop `PinnedHost` (frees cached pinned pools), `DeviceMemory`, `StreamPool`, `Vmm`, and `StreamCopier`.
 4. **Drop modules, kernels, graphs, caches & `DeferredCalls`:** Complete any lattice-attached `DeferredCalls`, then drop kernels, modules, graphs, `GraphCache`/`SharedGraphCache`, and `DeferredCalls` (whose `Drop` executes remaining queued driver frees/unloads).
 5. **Drop `CudaGpu` and any remaining `Arc<Device>`:** Destroys the primary context on the dropping thread.

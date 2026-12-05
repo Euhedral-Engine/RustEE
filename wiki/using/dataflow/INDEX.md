@@ -16,6 +16,6 @@ Every asynchronous step returns at once. Downstream work starts on one of two ev
 | Guide | Scope |
 |---|---|
 | [`sequencing.md`](sequencing.md) | `Sequencer` in-order conclusion, and lock-free atomic fan-in. |
-| [`device-lanes.md`](device-lanes.md) | `LanePool` / `LaneSource` / `LaneWork` device timelines. |
+| [`device-lanes.md`](device-lanes.md) | `LanePool` device timelines. |
 | [`stage-graphs.md`](stage-graphs.md) | `StageGraph<Q, L>` specs, edges, `QuantumRef`, gates, retries, retirement and shutdown order. |
 | [`work-pool.md`](work-pool.md) | `WorkPool`: partitions, waiting frames, readiness callback, thread-safe offers and complete. |

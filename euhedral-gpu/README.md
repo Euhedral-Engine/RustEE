@@ -61,7 +61,7 @@ It builds on [`euhedral-core`](../euhedral-core) (frames), [`euhedral-graph`](..
     library does with the stream is the caller's contract (see `LaneStream`).
   - **Held values.** A shared lane keeps none. What a submission's work reads (a host buffer a copy reads) is held by the
     stage and released in the stage's `retired` hook, which runs once the stage's device work ended.
-  - The owned `Stream` is unchanged and still what `LaneSource` consumes.
+  - The owned `Stream` is unchanged.
 - **Markers across streams.** `mark()` records a marker after the work submitted so far; `await_marker(m)` orders later
   work behind it on the device, and the host does not wait. `await_marker`
   refuses a marker of a queue that is not in the stream's pool with `Err(Invalid)`. Each CUDA stream has `StreamOptions::markers`

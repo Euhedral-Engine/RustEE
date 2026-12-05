@@ -1,6 +1,6 @@
 # Device Lanes
 
-[`LanePool`](../../../euhedral-graph/src/lanes.rs) names ordered hardware queues, and an ordered [`WorkPool`](../../../euhedral-graph/src/work_pool/pool.rs) over it turns their work into lattice sources. [`LaneSource`](../../../euhedral-graph/src/lane_source/source.rs) is the older shape, for a submitter that needs `&mut`.
+[`LanePool`](../../../euhedral-graph/src/lanes.rs) names ordered hardware queues, and an ordered [`WorkPool`](../../../euhedral-graph/src/work_pool/pool.rs) over it turns their work into lattice sources.
 
 ## Device Timelines (`LanePool` and `Marker`)
 
@@ -15,17 +15,3 @@ For a device whose lanes submit through `&self` (a backend's `open_shared_lanes`
 
 - **Device health is the caller's.** RustEE adds no polling and no fault query. The caller's readiness closure (`WorkPoolSpec::with_readiness`, called once per request of a partition) asks the lanes' queues whether their work completed and, when the device failed, calls `LanePool::declare_dead`.
 - **`DeviceHealth`:** the dead flag belongs to the device, not to a pool. A [`DeviceHealth`](../../../euhedral-graph/src/lanes.rs) handle is given by every queue of a device (`DeviceQueue::health`), so a declaration on any pool or query view over the device (`SharedLanes::pool`, `SharedLanes::queues`, a pool built over the same streams) reaches every waiter on it. A pool of several devices marks every device dead; build one pool per GPU to isolate one.
-
-## `LaneSource` and `LaneWork`
-
-For a device submitter that needs `&mut` (such as a backend's stream type), wrap each lane in a [`LaneSource`](../../../euhedral-graph/src/lane_source/source.rs) paired with [`LaneIntakes`](../../../euhedral-graph/src/lane_source/intake.rs).
-
-### Delivery and Execution Contract
-
-- **Delivery:** `intakes.deliver(item, Deliver::Lane(id))` (FIFO per lane) or `Deliver::Group(group_id)` (whichever lane of the group is free) is safe from any thread and only enqueues. If the lane or group is gone or finished, `deliver` returns `Err(DeliveryRefused(item))` with `item` untouched.
-- **`LaneWork::run` outcomes:**
-  - `Outcome::Submitted { retire }`: the lane records a `Marker` and calls `then(marker, cx)`, which delivers downstream work or queues output frames with `cx.ready(frame)`. `retire == true` also arms a retirement.
-  - `Outcome::Finished`: host-side completion with no marker; calls `then(None, cx)`.
-  - `Outcome::Wait(w)`: the hardware is not ready. The item waits and holds back only later items with the same `LaneWork::order()` key.
-  - `Outcome::Failed(err)`: submission failed; calls `failed(self, err, cx)` and delivers no successors.
-- **Drop order:** When attached to a lattice, call `source.complete()` before dropping the source. Dropping waits for in-flight device work, so drop it off the lattice's workers.

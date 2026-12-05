@@ -7,7 +7,7 @@ readme = "README.md"
 license = "Apache-2.0"
 
 [features]
-# `testing`: `FakeDevice` (an in-order fake device queue), `FakeLanes` and `StageHarness` (a stage's hooks without a graph),
+# `testing`: `FakeDevice` (an in-order fake device queue) and `StageHarness` (a stage's hooks without a graph),
 # for tests of code built on this crate.
 testing = []
 
@@ -17,8 +17,6 @@ euhedral-core = { path = "../euhedral-core" }
 euhedral-data-structures = { path = "../euhedral-data-structures" }
 # Reads the publishing thread's `CpuInfo` to stamp stage-frame routing locality.
 euhedral-hardware-utils = { path = "../euhedral-hardware-utils" }
-# Per-source key-frame routing hashes.
-euhedral-hashing = { path = "../euhedral-hashing" }
 # A panic in a conclusion that cannot be resumed (the draining thread is already unwinding) is logged.
 log = "0.4.29"
 
@@ -39,12 +37,6 @@ loom = "0.7"
 # Bazel-only settings, which Cargo ignores (tools/bazel-gen/README.md): the lattice tests start workers on four CPUs
 # (EUHEDRAL_TEST_CPUS, default 0,1,2,3), so Bazel reserves four cores for each.
 [package.metadata.bazel.test.credit_graph]
-cpus = 4
-
-[package.metadata.bazel.test.lane_source_lattice]
-cpus = 4
-
-[package.metadata.bazel.test.lane_source_liveness]
 cpus = 4
 
 # The work pool tests start workers on two CPUs (EUHEDRAL_TEST_CPUS, default 0,1).
