@@ -438,7 +438,7 @@ pub fn main() {
     let v = Vk::new();
     let loc = LocationId(0);
 
-    println!("# alloc/free latency, µs");
+    println!("# alloc/free latency, us");
     println!("method,size,mode,alloc_p50,alloc_p99,free_p50,free_p99");
     {
         let _c = dev.enter().unwrap();
@@ -605,7 +605,7 @@ pub fn main() {
     }
 
     // ------------------------------------------------------------------------------------------------------------
-    println!("# import: CUDA VMM (POSIX fd) into Vulkan, µs p50; optimal-tiling image bound to it");
+    println!("# import: CUDA VMM (POSIX fd) into Vulkan, us p50; optimal-tiling image bound to it");
     println!(
         "size,vmm_alloc+export,vk_import,buffer_bind,all_bound,ext_image_prefers_dedicated,native_image_prefers_dedicated"
     );
@@ -676,7 +676,7 @@ pub fn main() {
     }
 
     println!(
-        "# the reverse: a Vulkan dedicated exportable buffer, its fd imported into CUDA, µs p50"
+        "# the reverse: a Vulkan dedicated exportable buffer, its fd imported into CUDA, us p50"
     );
     println!("size,vk_alloc_export,vk_get_fd,cu_import_map,cu_unmap_destroy,vk_free");
     for (name, bytes) in sizes() {
@@ -823,7 +823,7 @@ pub fn main() {
 
     // ------------------------------------------------------------------------------------------------------------
     println!(
-        "# blocking: a call's latency (µs p50) idle, and while unrelated work runs on another CUDA stream / the Vulkan queue"
+        "# blocking: a call's latency (us p50) idle, and while unrelated work runs on another CUDA stream / the Vulkan queue"
     );
     println!("call,idle,busy_cuda,busy_vulkan");
     let busy_cuda = || -> (CuStream, u64) {

@@ -241,7 +241,7 @@ mod tests {
             "+",
             "100000000",
             "",
-            "é",
+            "\u{e9}",
         ] {
             assert!(parse_hex_mask(text).is_err(), "{text:?}");
         }
