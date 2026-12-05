@@ -109,6 +109,7 @@ jobs:
           /usr/bin/python3 -I scripts/ci/test_workflow_twins.py
           /usr/bin/python3 -I scripts/ci/test_changelog_index.py
           /usr/bin/python3 -I scripts/ci/test_device_check.py
+          /usr/bin/python3 -I scripts/ci/test_device_binaries.py
           /usr/bin/python3 -I scripts/ci/test_check_vendored_module.py
           /usr/bin/python3 -I scripts/ci/test_publish_wiki.py
           /usr/bin/python3 -I scripts/ci/test_merge_push.py

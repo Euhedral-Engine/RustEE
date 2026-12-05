@@ -111,6 +111,10 @@ def cargo_test_sets(step, no_run, expand_loops=False):
                 build["profile"] = "release"
             elif arg == "--lib":
                 build["targets"].append("lib")
+            elif arg == "--doc":
+                build["targets"].append("doc")
+            elif arg.startswith("--message-format="):
+                continue
             elif arg == "${affected[@]}":
                 build["packages"].append("affected")
             elif arg.startswith("-") and arg != "--no-run":
@@ -378,7 +382,7 @@ class Twins(unittest.TestCase):
         for doc in (GITEA, GITHUB):
             text = "\n".join(runs(doc, "changes"))
             for test in ["test_affected", "test_miri_build", "test_workflow_twins", "test_changelog_index",
-                         "test_device_check", "test_check_vendored_module", "test_publish_wiki", "test_merge_push"]:
+                         "test_device_check", "test_device_binaries", "test_check_vendored_module", "test_publish_wiki", "test_merge_push"]:
                 self.assertIn(f"scripts/ci/{test}.py", text)
 
     def test_a_push_diffs_against_the_commit_before_it(self):
@@ -912,7 +916,7 @@ class Gitea(unittest.TestCase):
             step = next(s for s in device["steps"] if f"-p {crate} --features cuda" in s.get("run", ""))
             self.assertEqual(step["if"], f"needs.changes.outputs.{key} == 'true'")
             self.assertIn("set -o pipefail", step["run"])
-            self.assertIn(f"cargo test -p {crate} --features cuda -- --nocapture 2>&1 | tee device-{crate}.log", step["run"])
+            self.assertIn(f"cargo test -p {crate} --features cuda --doc -- --nocapture\n}} 2>&1 | tee device-{crate}.log", step["run"])
             self.assertIn(f"device_check.py device-{crate}.log {crate}/tests", step["run"])
         # The workspace job never runs the device tests: it has no card, and a skip there would pass.
         for run in runs(GITEA, "workspace"):
@@ -1198,6 +1202,33 @@ class Gitea(unittest.TestCase):
             self.assertTrue(ran, job)
             for command, key in ran:
                 self.assertIn(key, built, f"{job}: `{command}` would build a set the build step did not")
+
+    def test_the_device_job_runs_the_workspace_jobs_cuda_binaries_and_builds_none(self):
+        # The workspace job uploads the `--features cuda` test binaries from the build step's own build; the device job
+        # downloads and runs them. Only doctests (rustdoc, not a test binary) are run through cargo there.
+        workspace = steps(GITEA, "workspace")
+        names = [s.get("name") for s in workspace]
+        build = cargo_test_sets(workspace[names.index("Build the test binaries once (gitea)")], True, expand_loops=True)
+        collect = workspace[names.index("Collect the device test binaries (gitea)")]
+        built = {k for _, k in build}
+        for crate in ("euhedral-memory", "euhedral-gpu"):
+            sets = [k for _, k in cargo_test_sets(collect, True)]
+            wanted = (("features", ("cuda",)), ("packages", (crate,)), ("profile", "dev"), ("rustflags", ""), ("targets", ()))
+            self.assertIn(wanted, sets)
+            self.assertIn(wanted, built)
+        upload = workspace[names.index("Upload the device test binaries (gitea)")]
+        device = GITEA["jobs"]["device"]
+        self.assertIn("workspace", device["needs"])
+        download = next(s for s in device["steps"] if s.get("name") == "Download the device test binaries (gitea)")
+        self.assertEqual(download["with"]["name"], upload["with"]["name"])
+        self.assertEqual(download["with"]["path"], upload["with"]["path"])
+        for s in steps(GITEA, "device"):
+            self.assertFalse(cargo_test_sets(s, True), f"{s.get('name')}: the device job builds a test binary")
+            for command, key in cargo_test_sets(s, False):
+                self.assertEqual(dict(key)["targets"], ("doc",), f"`{command}` would build a test binary in the device job")
+        runs_text = "\n".join(runs(GITEA, "device"))
+        for crate in ("euhedral-memory", "euhedral-gpu"):
+            self.assertIn(f"scripts/ci/device_binaries.py run device-tests {crate}", runs_text)
 
     def test_both_lint_jobs_build_the_docs_with_warnings_as_errors(self):
         for doc in (GITEA, GITHUB):
