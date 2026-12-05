@@ -334,10 +334,50 @@ class CommentOnly(unittest.TestCase):
                 self.assertIn("core", self.classify()[0])
                 self.git("reset", "-q", "--hard", "HEAD~3")
 
+    def test_a_file_name_listed_outside_an_include_does_not_make_the_file_code(self):
+        lister = 'const FILES: &[&str] = &["h.rs", "lib.rs"];\nconst T: &str = include_str!("data.txt");\n// include!("x.rs")\n'
+        self.committed("euhedral-core/src/h.rs", "// note\nfn h() {}\n")
+        self.committed("euhedral-core/src/scan.rs", lister)
+        self.edit("euhedral-core/src/h.rs", "// note", "// other")
+        self.assertEqual(self.classify(), ([], ["core"]))
+
+    def test_an_include_after_a_listed_name_still_makes_the_file_code(self):
+        lister = 'const FILES: &[&str] = &["h.rs", "lib.rs"];\nconst T: &str = include_str!("data.txt");\ninclude!("h.rs");\n'
+        self.committed("euhedral-core/src/h.rs", "// note\nfn h() {}\n")
+        self.committed("euhedral-core/src/scan.rs", lister)
+        self.edit("euhedral-core/src/h.rs", "// note", "// other")
+        self.assertIn("core", self.classify()[0])
+
+    def test_an_include_in_any_bracket_or_with_a_comment_in_it_names_its_file(self):
+        includes = {
+            "square brackets": 'include!["h.rs"];\n',
+            "braces": 'include! { "h.rs" }\n',
+            "a comment with a bracket": 'include!(\n    // )\n    "h.rs"\n);\n',
+            "brackets in a string": 'include!(concat!("(", "h.rs"));\n',
+        }
+        for name, text in includes.items():
+            with self.subTest(name):
+                self.committed("euhedral-core/src/h.rs", "// note\nfn h() {}\n")
+                self.committed("euhedral-core/src/i.rs", text)
+                self.edit("euhedral-core/src/h.rs", "// note", "// other")
+                self.assertIn("core", self.classify()[0])
+                self.git("reset", "-q", "--hard", "HEAD~3")
+
+    def test_an_include_with_a_macro_parameter_makes_every_rs_change_code(self):
+        self.committed("euhedral-core/src/i.rs", "macro_rules! m { ($f:literal) => { include_str!($f) }; }\n")
+        self.edit("euhedral-net/src/lib.rs", "// plain note", "// other note")
+        self.assertIn("net", self.classify()[0])
+
     def test_an_include_that_splits_the_file_name_makes_every_rs_change_code(self):
         self.committed("euhedral-core/src/i.rs", 'include!(concat!("h", ".rs"));\n')
         self.edit("euhedral-net/src/lib.rs", "// plain note", "// other note")
         self.assertIn("net", self.classify()[0])
+
+    def test_an_include_that_ends_the_file_name_in_its_last_piece_names_the_file(self):
+        self.committed("euhedral-core/src/lock_scanner.rs", "// note\nfn h() {}\n")
+        self.committed("euhedral-core/src/i.rs", 'include!(concat!("lock_", "scanner.rs"));\n')
+        self.edit("euhedral-core/src/lock_scanner.rs", "// note", "// other")
+        self.assertIn("core", self.classify()[0])
 
     def test_a_trailing_comment_on_a_code_line_is_code(self):
         self.edit("euhedral-core/src/lib.rs", "x + 1 // trailing", "x + 1 // changed")
@@ -631,29 +671,62 @@ class Miri(unittest.TestCase):
         self.assertTrue(A.shard_problems([{**good, "canary": True}, {**good, "name": "b", "canary": True}]), "one canary")
 
 
-class Metadata(unittest.TestCase):
-    def test_reads_path_dependencies_and_ignores_the_rest(self):
-        md = {
-            "workspace_root": "/w",
-            "workspace_members": ["a", "b"],
-            "packages": [
-                {"id": "a", "name": "a", "manifest_path": "/w/a/Cargo.toml", "dependencies": []},
-                {
-                    "id": "b",
-                    "name": "b",
-                    "manifest_path": "/w/b/Cargo.toml",
-                    "dependencies": [
-                        {"name": "a", "path": "/w/a"},
-                        {"name": "serde", "path": None},
-                        {"name": "b", "path": "/w/b"},
-                    ],
-                },
-                {"id": "x", "name": "x", "manifest_path": "/w/x/Cargo.toml", "dependencies": []},
-            ],
-        }
-        g = A.Graph.from_metadata(md)
-        self.assertEqual(g.deps, {"a": set(), "b": {"a"}})
-        self.assertEqual(g.dirs, {"a": "a", "b": "b"})
+class Manifests(unittest.TestCase):
+    """The graph read from Cargo.toml files in a scratch workspace, with no cargo."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def write(self, path, text):
+        full = os.path.join(self.tmp.name, path)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w") as f:
+            f.write(text)
+
+    def workspace(self, members, root_extra=""):
+        self.write("Cargo.toml", f"[workspace]\nmembers = {json.dumps(members)}\n{root_extra}")
+
+    def member(self, name, path=None, body=""):
+        self.write(f"{path or name}/Cargo.toml", f'[package]\nname = "{name}"\n{body}')
+
+    def test_reads_path_dependencies_in_every_table_and_ignores_the_rest(self):
+        self.workspace(["a", "b", "c", "d"])
+        self.member("a")
+        self.member("b", body='[dependencies]\na = { path = "../a" }\nserde = "1"\nb = { path = "." }\n')
+        self.member("c", body='[dev-dependencies]\nb = { path = "../b" }\n[target.\'cfg(unix)\'.build-dependencies]\na = { path = "../a" }\n')
+        self.member("d", body='[dependencies.c]\npath = "../c"\n[dependencies]\nx = { path = "../outside" }\n')
+        g = A.Graph.load(self.tmp.name)
+        self.assertEqual(g.deps, {"a": set(), "b": {"a"}, "c": {"a", "b"}, "d": {"c"}})
+        self.assertEqual(g.dirs, {"a": "a", "b": "b", "c": "c", "d": "d"})
+
+    def test_a_member_in_a_subdirectory_is_found_by_its_path(self):
+        self.workspace(["tools/x", "y"])
+        self.member("x", "tools/x", '[dependencies]\ny = { path = "../../y" }\n')
+        self.member("y")
+        g = A.Graph.load(self.tmp.name)
+        self.assertEqual((g.dirs, g.deps), ({"x": "tools/x", "y": "y"}, {"x": {"y"}, "y": set()}))
+
+    def test_a_workspace_it_cannot_read_is_an_error_not_a_guess(self):
+        plain = '[dependencies]\na = { path = "../a" }\n'
+        inherited = '[dependencies]\na = { workspace = true }\n'
+        self.member("a")
+        for name, members, extra, body in [
+            ("a member glob", ["*"], "", plain),
+            ("workspace dependencies", ["a", "b"], '[workspace.dependencies]\na = { path = "a" }\n', plain),
+            ("an inherited dependency", ["a", "b"], "", inherited),
+            ("no members", [], "", plain),
+        ]:
+            with self.subTest(name):
+                self.member("b", body=body)
+                self.workspace(members, extra)
+                with self.assertRaises(ValueError):
+                    A.Graph.load(self.tmp.name)
+
+    def test_the_real_workspace_loads(self):
+        g = A.Graph.load(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+        self.assertIn("euhedral-core", g.dirs)
+        self.assertIn("euhedral-core", g.deps["euhedral-graph"])
 
 
 if __name__ == "__main__":

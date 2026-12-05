@@ -51,6 +51,9 @@ env:
 jobs:
   changes:
     runs-on: arbiter-docker
+    defaults:
+      run:
+        shell: /usr/bin/bash --noprofile --norc -eo pipefail {0}
     env:
       ARBITER_ARGS: "--threads 2 --mem 8G"
       ARBITER_EST: "120"
@@ -59,6 +62,7 @@ jobs:
       any: ${{ steps.merge.outputs.any || steps.affected.outputs.any }}
       everything: ${{ steps.merge.outputs.everything || steps.affected.outputs.everything }}
       args: ${{ steps.merge.outputs.args || steps.affected.outputs.args }}
+      crates: ${{ steps.merge.outputs.crates || steps.affected.outputs.crates }}
       miri: ${{ steps.merge.outputs.miri || steps.affected.outputs.miri }}
       miri_matrix: ${{ steps.merge.outputs.miri_matrix || steps.affected.outputs.miri_matrix }}
       euhedral_data_structures: ${{ steps.merge.outputs.euhedral_data_structures || steps.affected.outputs.euhedral_data_structures }}
@@ -75,10 +79,27 @@ jobs:
       lint_packages: ${{ steps.merge.outputs.lint_packages || steps.affected.outputs.lint_packages }}
       lint_crates: ${{ steps.merge.outputs.lint_crates || steps.affected.outputs.lint_crates }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-          fetch-depth: 0
+      # No action runs here: `actions/checkout` starts `node` by name, and the image's PATH starts with directories an earlier
+      # job can write, so a planted `node` would hold the token. The token reaches git for these commands as a header, which
+      # is not stored in the clone's configuration, and no redirect is followed. Every branch is fetched (the diff is against
+      # the base branch's merge base), and the commit is the run's own, by its sha, whatever its ref says now.
+      - name: Check out the commit (gitea)
+        env:
+          PATH: /usr/bin:/bin
+          FORGE_URL: ${{ github.server_url }}
+          FORGE_TOKEN: ${{ github.token }}
+          THIS_REPO: ${{ github.repository }}
+          THIS_REF: ${{ github.ref }}
+          THIS_SHA: ${{ github.sha }}
+        run: |
+          test -n "$FORGE_URL" || { echo "the server URL is unset"; exit 1; }
+          auth=$(printf 'x-access-token:%s' "$FORGE_TOKEN" | /usr/bin/base64 -w0)
+          /usr/bin/git init -q .
+          GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0="http.$FORGE_URL/.extraHeader" GIT_CONFIG_VALUE_0="Authorization: Basic $auth" \
+            GIT_CONFIG_KEY_1=http.followRedirects GIT_CONFIG_VALUE_1=false \
+            /usr/bin/git fetch -q "$FORGE_URL/$THIS_REPO.git" "+refs/heads/*:refs/remotes/origin/*" "+$THIS_REF:refs/remotes/this/run"
+          /usr/bin/git cat-file -e "$THIS_SHA^{commit}" || { echo "the commit $THIS_SHA was not fetched"; exit 1; }
+          /usr/bin/git checkout -q --detach "$THIS_SHA"
 
       # Decides, before anything is installed, whether this push only merges a pull request that passed CI (the forge names
       # it, the merge commit has the previous main and the pull request head as its parents and adds nothing to their
@@ -94,33 +115,12 @@ jobs:
           BEFORE: ${{ github.event.before }}
         run: /usr/bin/python3 -I scripts/ci/merge_push.py --github-output "$GITHUB_OUTPUT"
 
-      # mise installs the toolchain; the later steps get its environment (rustup's directories, its toolchain) and its
-      # directories on PATH through the files the runner reads between steps.
-      - name: Install the toolchain pinned in mise.toml (gitea)
-        if: steps.merge.outputs.skip != 'true'
-        run: |
-          mise install rust >/dev/null
-          mise env --json | python3 -c '
-          import json, os, sys
-          env = json.load(sys.stdin)
-          with open(os.environ["GITHUB_ENV"], "a") as f:
-              for key in ("CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"):
-                  if key in env:
-                      f.write(key + "=" + env[key] + "\n")
-          have = os.environ["PATH"].split(":")
-          with open(os.environ["GITHUB_PATH"], "a") as f:
-              for entry in env.get("PATH", "").split(":"):
-                  if entry and entry not in have:
-                      f.write(entry + "\n")
-          '
-          eval "$(mise env -s bash)"
-          rustc --version
-          cargo --version
-
-      # `cargo metadata` needs cargo, which the Gitea runner's image does not carry: the toolchain pinned in mise.toml.
-      # (GitHub's runner has cargo already, so the twin has no such step.)
+      # The image's own tools, by path and PATH: this job installs no toolchain (affected.py reads the Cargo.toml files), and
+      # the per-job directories first on the image's PATH are writable by earlier jobs.
       - name: Test the scripts
         if: steps.merge.outputs.skip != 'true'
+        env:
+          PATH: /usr/bin:/bin
         run: |
           /usr/bin/python3 -I scripts/ci/test_affected.py
           /usr/bin/python3 -I scripts/ci/test_miri_build.py
@@ -135,6 +135,7 @@ jobs:
         id: affected
         if: steps.merge.outputs.skip != 'true'
         env:
+          PATH: /usr/bin:/bin
           EVENT: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
           BEFORE: ${{ github.event.before }}
@@ -213,7 +214,7 @@ jobs:
       - name: Install the toolchain pinned in mise.toml (gitea)
         run: |
           mise install rust >/dev/null
-          mise env --json | python3 -c '
+          mise env --json | /usr/bin/python3 -I -c '
           import json, os, sys
           env = json.load(sys.stdin)
           with open(os.environ["GITHUB_ENV"], "a") as f:
@@ -230,6 +231,12 @@ jobs:
           rustc --version
           cargo --version
 
+      - name: Add the Windows target (gitea)
+        if: runner.os == 'Linux'
+        run: |
+          eval "$(mise env -s bash)"
+          rustup target add x86_64-pc-windows-gnu
+
       # Cheap, so it checks the whole workspace.
       - name: Format
         run: cargo fmt --all --check
@@ -241,6 +248,58 @@ jobs:
 
       - name: Clippy (production libraries, no dev features)
         run: cargo clippy --workspace --lib -- -D warnings
+
+      - name: Clippy, CUDA backend
+        env:
+          CRATES: ${{ needs.changes.outputs.crates }}
+        run: |
+          for crate in euhedral-memory euhedral-gpu; do
+            case " $CRATES " in
+              *" $crate "*) cargo clippy -p "$crate" --all-targets --features cuda -- -D warnings ;;
+            esac
+          done
+
+      # The Windows runners only build and test, so Windows-only code is linted here, for the target, with the flags above.
+      # euhedral-net's default features build a C library that needs a Windows C compiler: it is linted with the features
+      # that need none.
+      - name: Clippy, Windows target
+        if: runner.os == 'Linux'
+        env:
+          CRATES: ${{ needs.changes.outputs.crates }}
+        run: |
+          packages=()
+          net=false
+          for crate in $CRATES; do
+            if [ "$crate" = euhedral-net ]; then net=true; else packages+=(-p "$crate"); fi
+          done
+          if [ "${#packages[@]}" -gt 0 ]; then
+            cargo clippy --target x86_64-pc-windows-gnu "${packages[@]}" --all-targets -- -D warnings
+          fi
+          cargo clippy --target x86_64-pc-windows-gnu --workspace --exclude euhedral-net --lib -- -D warnings
+          for crate in euhedral-memory euhedral-gpu; do
+            case " $CRATES " in
+              *" $crate "*) cargo clippy --target x86_64-pc-windows-gnu -p "$crate" --all-targets --features cuda -- -D warnings ;;
+            esac
+          done
+          if [ "$net" = true ]; then
+            cargo clippy --target x86_64-pc-windows-gnu -p euhedral-net --no-default-features --features http2 --all-targets -- -D warnings
+          fi
+
+      # An unresolved link or a bad doc attribute is an error here (the doc lints are not clippy's). A comment-only change
+      # gets the same check in `lint`.
+      - name: Rustdoc
+        if: runner.os == 'Linux'
+        env:
+          RUSTDOCFLAGS: -D warnings
+          CRATES: ${{ needs.changes.outputs.crates }}
+        run: |
+          read -ra affected <<<"$AFFECTED"
+          cargo doc --no-deps "${affected[@]}"
+          for crate in euhedral-memory euhedral-gpu; do
+            case " $CRATES " in
+              *" $crate "*) cargo doc --no-deps -p "$crate" --features cuda ;;
+            esac
+          done
 
       # Each distinct package set, profile, feature set and RUSTFLAGS is its own build, so every later step would compile
       # its own. This step builds each once, with the arguments the steps below use, and those only run the test binaries
@@ -325,15 +384,11 @@ jobs:
       # runners have no card, so only the Gitea pipeline's `device` job runs them on one, and fails on a skip.
       - name: CUDA backend (euhedral-memory)
         if: needs.changes.outputs.euhedral_memory == 'true'
-        run: |
-          cargo clippy -p euhedral-memory --all-targets --features cuda -- -D warnings
-          cargo test -p euhedral-memory --features cuda
+        run: cargo test -p euhedral-memory --features cuda
 
       - name: CUDA backend (euhedral-gpu)
         if: needs.changes.outputs.euhedral_gpu == 'true'
-        run: |
-          cargo clippy -p euhedral-gpu --all-targets --features cuda -- -D warnings
-          cargo test -p euhedral-gpu --features cuda
+        run: cargo test -p euhedral-gpu --features cuda
 
       - name: Cancel the run (gitea)
         if: failure()
@@ -358,6 +413,7 @@ jobs:
       ARBITER_EST: "600"
       LINT_PACKAGES: ${{ needs.changes.outputs.lint_packages }}
       LINT_CRATES: ${{ needs.changes.outputs.lint_crates }}
+      ANY: ${{ needs.changes.outputs.any }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -366,7 +422,7 @@ jobs:
       - name: Install the toolchain pinned in mise.toml (gitea)
         run: |
           mise install rust >/dev/null
-          mise env --json | python3 -c '
+          mise env --json | /usr/bin/python3 -I -c '
           import json, os, sys
           env = json.load(sys.stdin)
           with open(os.environ["GITHUB_ENV"], "a") as f:
@@ -383,7 +439,16 @@ jobs:
           rustc --version
           cargo --version
 
+      - name: Add the Windows target (gitea)
+        if: runner.os == 'Linux'
+        run: |
+          eval "$(mise env -s bash)"
+          rustup target add x86_64-pc-windows-gnu
+
+      # The `workspace` job runs format, the production-library clippy and the lock scanner over the whole workspace whenever
+      # it runs (`any` is true), so they are not repeated here then.
       - name: Format
+        if: needs.changes.outputs.any != 'true'
         run: cargo fmt --all --check
 
       - name: Clippy
@@ -392,6 +457,7 @@ jobs:
           cargo clippy "${packages[@]}" --all-targets -- -D warnings
 
       - name: Clippy (production libraries, no dev features)
+        if: needs.changes.outputs.any != 'true'
         run: |
           read -ra packages <<<"$LINT_PACKAGES"
           cargo clippy "${packages[@]}" --lib -- -D warnings
@@ -404,7 +470,29 @@ jobs:
             esac
           done
 
+      - name: Clippy, Windows target
+        if: runner.os == 'Linux'
+        run: |
+          packages=()
+          net=false
+          for crate in $LINT_CRATES; do
+            if [ "$crate" = euhedral-net ]; then net=true; else packages+=(-p "$crate"); fi
+          done
+          if [ "${#packages[@]}" -gt 0 ]; then
+            cargo clippy --target x86_64-pc-windows-gnu "${packages[@]}" --all-targets -- -D warnings
+            if [ "$ANY" != true ]; then cargo clippy --target x86_64-pc-windows-gnu "${packages[@]}" --lib -- -D warnings; fi
+          fi
+          for crate in euhedral-memory euhedral-gpu; do
+            case " $LINT_CRATES " in
+              *" $crate "*) cargo clippy --target x86_64-pc-windows-gnu -p "$crate" --all-targets --features cuda -- -D warnings ;;
+            esac
+          done
+          if [ "$net" = true ]; then
+            cargo clippy --target x86_64-pc-windows-gnu -p euhedral-net --no-default-features --features http2 --all-targets -- -D warnings
+          fi
+
       - name: Workspace lock scanner
+        if: needs.changes.outputs.any != 'true'
         run: cargo test -p euhedral-core --test lock_scanner
 
       - name: Compile the loom builds
@@ -421,53 +509,19 @@ jobs:
         if: runner.os == 'Linux'
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --no-deps --workspace
-
-      - name: Cancel the run (gitea)
-        if: failure()
-        env:
-          PATH: /usr/bin:/bin
-          GITEA_TOKEN: ${{ github.token }}
-          RUN_URL: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          curl -fsS --max-time 30 -X POST -H "Authorization: token $GITEA_TOKEN" "$RUN_URL/cancel"
-
-  # A lint-only change is linted on Windows too, natively (no tests there): Windows-only code, and a stray doc comment in a
-  # Windows-only file, are never seen by the Linux run.
-  windows-check:
-    needs: changes
-    if: needs.changes.outputs.lint_any == 'true'
-    runs-on: arbiter-windows
-    defaults:
-      run:
-        shell: bash
-    env:
-      LINT_PACKAGES: ${{ needs.changes.outputs.lint_packages }}
-      LINT_CRATES: ${{ needs.changes.outputs.lint_crates }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Install the toolchain pinned in mise.toml (gitea)
-        run: |
-          mise install rust >/dev/null
-          mise exec -- rustc --version
-          mise exec -- cargo --version
-
-      - name: Clippy
         run: |
           read -ra packages <<<"$LINT_PACKAGES"
-          mise exec -- cargo clippy "${packages[@]}" --all-targets -- -D warnings
+          cargo doc --no-deps "${packages[@]}"
           for crate in euhedral-memory euhedral-gpu; do
             case " $LINT_CRATES " in
-              *" $crate "*) mise exec -- cargo clippy -p "$crate" --all-targets --features cuda -- -D warnings ;;
+              *" $crate "*) cargo doc --no-deps -p "$crate" --features cuda ;;
             esac
           done
 
       - name: Cancel the run (gitea)
         if: failure()
         env:
+          PATH: /usr/bin:/bin
           GITEA_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
@@ -504,7 +558,7 @@ jobs:
       - name: Install the toolchain pinned in mise.toml (gitea)
         run: |
           mise install rust >/dev/null
-          mise env --json | python3 -c '
+          mise env --json | /usr/bin/python3 -I -c '
           import json, os, sys
           env = json.load(sys.stdin)
           with open(os.environ["GITHUB_ENV"], "a") as f:
@@ -532,14 +586,14 @@ jobs:
         run: |
           set -o pipefail
           cargo test -p euhedral-memory --features cuda -- --nocapture 2>&1 | tee device-euhedral-memory.log
-          python3 -I scripts/ci/device_check.py device-euhedral-memory.log euhedral-memory/tests
+          /usr/bin/python3 -I scripts/ci/device_check.py device-euhedral-memory.log euhedral-memory/tests
 
       - name: Device tests (euhedral-gpu) (gitea)
         if: needs.changes.outputs.euhedral_gpu == 'true'
         run: |
           set -o pipefail
           cargo test -p euhedral-gpu --features cuda -- --nocapture 2>&1 | tee device-euhedral-gpu.log
-          python3 -I scripts/ci/device_check.py device-euhedral-gpu.log euhedral-gpu/tests
+          /usr/bin/python3 -I scripts/ci/device_check.py device-euhedral-gpu.log euhedral-gpu/tests
 
       - name: Cancel the run (gitea)
         if: failure()
@@ -572,7 +626,7 @@ jobs:
       - name: Install the toolchain pinned in mise.toml (gitea)
         run: |
           mise install rust >/dev/null
-          mise env --json | python3 -c '
+          mise env --json | /usr/bin/python3 -I -c '
           import json, os, sys
           env = json.load(sys.stdin)
           with open(os.environ["GITHUB_ENV"], "a") as f:
@@ -602,10 +656,10 @@ jobs:
       - name: Build Miri's sysroot and the tests
         run: |
           cargo miri setup
-          python3 scripts/ci/miri_build.py --matrix "$MATRIX" > miri-build.sh
+          /usr/bin/python3 -I scripts/ci/miri_build.py --matrix "$MATRIX" > miri-build.sh
           bash -ex miri-build.sh
           # A name in a shard that no test has (a renamed test) would silently drop it from the run.
-          python3 scripts/ci/miri_build.py --check-names --matrix "$MATRIX"
+          /usr/bin/python3 -I scripts/ci/miri_build.py --check-names --matrix "$MATRIX"
 
       # The commit the build is of: a shard refuses a build that is not of its own checkout. The Cargo registry index
       # (and crate archive cache when present) travels with target/miri and the sysroot so every shard runs offline.
@@ -671,7 +725,7 @@ jobs:
       - name: Install the toolchain pinned in mise.toml (gitea)
         run: |
           mise install rust >/dev/null
-          mise env --json | python3 -c '
+          mise env --json | /usr/bin/python3 -I -c '
           import json, os, sys
           env = json.load(sys.stdin)
           with open(os.environ["GITHUB_ENV"], "a") as f:
@@ -777,7 +831,7 @@ jobs:
       # Outside the workspace, so the checked tree is this repository's alone. The job's own token reaches git for this
       # one command as a header, as in the `windows` job: not written to any git configuration, not printed, no redirect
       # followed. Every step that runs forge's code or holds the token takes its tools from the image's system
-      # directories only: /cache comes first on the image's PATH and an earlier pull request's job can write it.
+      # directories only: the per-job directories come first on the image's PATH and an earlier pull request's job can write them.
       - name: Fetch forge's main (gitea)
         env:
           FORGE_URL: ${{ vars.FORGE_URL }}
@@ -863,7 +917,7 @@ jobs:
       - name: The vendored euhedral_build is the published one (gitea)
         run: |
           test -d /registry/modules/euhedral_build || { echo "the registry copy is not mounted at /registry"; exit 1; }
-          python3 -I scripts/ci/check_vendored_module.py /registry .
+          /usr/bin/python3 -I scripts/ci/check_vendored_module.py /registry .
 
       # crate_universe's own digest does not cover Cargo.lock or the manifests' contents, so a stale cargo-bazel-lock.json would
       # build silently: a repin on the copy must leave both locks as committed.
@@ -1024,7 +1078,7 @@ jobs:
   # Always runs, and fails only if a job failed or was cancelled: a job skipped because no crate it covers was affected
   # counts as success. This is the one check to require on a branch.
   ci-ok:
-    needs: [changes, workflows, workspace, lint, windows-check, check-repo, bazel, abort-bazel, device, miri-build, miri, windows-workspace, windows-bazel]
+    needs: [changes, workflows, workspace, lint, check-repo, bazel, abort-bazel, device, miri-build, miri, windows-workspace, windows-bazel]
     if: always()
     runs-on: arbiter-docker
     env:

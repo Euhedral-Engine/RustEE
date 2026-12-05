@@ -533,6 +533,7 @@ impl TcpConnState {
         !self.streams.is_empty()
     }
 
+    #[cfg_attr(not(feature = "tls"), allow(dead_code))]
     fn is_h1_idle(&self) -> bool {
         self.proto.is_h1_idle()
             && self.streams.is_empty()

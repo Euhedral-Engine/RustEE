@@ -29,6 +29,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+GIT = "/usr/bin/git"
 TIMEOUT_SECONDS = 20
 SHA = re.compile(r"[0-9a-f]{40}")
 REPO = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*")
@@ -54,7 +55,7 @@ def fetch(url, token):
 
 
 def run_git(*args):
-    return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout.strip()
+    return subprocess.run([GIT, *args], check=True, capture_output=True, text=True).stdout.strip()
 
 
 def merged_pull_request(answer, sha, base="main"):

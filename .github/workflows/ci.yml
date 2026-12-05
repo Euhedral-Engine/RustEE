@@ -49,6 +49,7 @@ jobs:
       any: ${{ steps.affected.outputs.any }}
       everything: ${{ steps.affected.outputs.everything }}
       args: ${{ steps.affected.outputs.args }}
+      crates: ${{ steps.affected.outputs.crates }}
       miri: ${{ steps.affected.outputs.miri }}
       miri_matrix: ${{ steps.affected.outputs.miri_matrix }}
       euhedral_data_structures: ${{ steps.affected.outputs.euhedral_data_structures }}
@@ -70,8 +71,10 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
-      # `cargo metadata` of the runner's own toolchain is all the script needs.
+      # The image's own tools, by path and PATH: this job installs no toolchain (affected.py reads the Cargo.toml files).
       - name: Test the scripts
+        env:
+          PATH: /usr/bin:/bin
         run: |
           /usr/bin/python3 -I scripts/ci/test_affected.py
           /usr/bin/python3 -I scripts/ci/test_miri_build.py
@@ -85,6 +88,7 @@ jobs:
       - name: Compute the affected crates
         id: affected
         env:
+          PATH: /usr/bin:/bin
           EVENT: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
           BEFORE: ${{ github.event.before }}
@@ -132,7 +136,7 @@ jobs:
       - name: Install the toolchain pinned in mise.toml (github)
         run: |
           version=$(sed -n 's/^rust = .*version = "\([^"]*\)".*/\1/p' mise.toml)
-          rustup toolchain install "$version" --profile minimal --component rustfmt --component clippy
+          rustup toolchain install "$version" --profile minimal --component rustfmt --component clippy --target x86_64-pc-windows-gnu
           rustup default "$version"
           rustc --version
           cargo --version
@@ -159,6 +163,58 @@ jobs:
 
       - name: Clippy (production libraries, no dev features)
         run: cargo clippy --workspace --lib -- -D warnings
+
+      - name: Clippy, CUDA backend
+        env:
+          CRATES: ${{ needs.changes.outputs.crates }}
+        run: |
+          for crate in euhedral-memory euhedral-gpu; do
+            case " $CRATES " in
+              *" $crate "*) cargo clippy -p "$crate" --all-targets --features cuda -- -D warnings ;;
+            esac
+          done
+
+      # The Windows runners only build and test, so Windows-only code is linted here, for the target, with the flags above.
+      # euhedral-net's default features build a C library that needs a Windows C compiler: it is linted with the features
+      # that need none.
+      - name: Clippy, Windows target
+        if: runner.os == 'Linux'
+        env:
+          CRATES: ${{ needs.changes.outputs.crates }}
+        run: |
+          packages=()
+          net=false
+          for crate in $CRATES; do
+            if [ "$crate" = euhedral-net ]; then net=true; else packages+=(-p "$crate"); fi
+          done
+          if [ "${#packages[@]}" -gt 0 ]; then
+            cargo clippy --target x86_64-pc-windows-gnu "${packages[@]}" --all-targets -- -D warnings
+          fi
+          cargo clippy --target x86_64-pc-windows-gnu --workspace --exclude euhedral-net --lib -- -D warnings
+          for crate in euhedral-memory euhedral-gpu; do
+            case " $CRATES " in
+              *" $crate "*) cargo clippy --target x86_64-pc-windows-gnu -p "$crate" --all-targets --features cuda -- -D warnings ;;
+            esac
+          done
+          if [ "$net" = true ]; then
+            cargo clippy --target x86_64-pc-windows-gnu -p euhedral-net --no-default-features --features http2 --all-targets -- -D warnings
+          fi
+
+      # An unresolved link or a bad doc attribute is an error here (the doc lints are not clippy's). A comment-only change
+      # gets the same check in `lint`.
+      - name: Rustdoc
+        if: runner.os == 'Linux'
+        env:
+          RUSTDOCFLAGS: -D warnings
+          CRATES: ${{ needs.changes.outputs.crates }}
+        run: |
+          read -ra affected <<<"$AFFECTED"
+          cargo doc --no-deps "${affected[@]}"
+          for crate in euhedral-memory euhedral-gpu; do
+            case " $CRATES " in
+              *" $crate "*) cargo doc --no-deps -p "$crate" --features cuda ;;
+            esac
+          done
 
       - name: Test
         run: |
@@ -215,15 +271,11 @@ jobs:
       # runners have no card, so only the Gitea pipeline's `device` job runs them on one, and fails on a skip.
       - name: CUDA backend (euhedral-memory)
         if: needs.changes.outputs.euhedral_memory == 'true'
-        run: |
-          cargo clippy -p euhedral-memory --all-targets --features cuda -- -D warnings
-          cargo test -p euhedral-memory --features cuda
+        run: cargo test -p euhedral-memory --features cuda
 
       - name: CUDA backend (euhedral-gpu)
         if: needs.changes.outputs.euhedral_gpu == 'true'
-        run: |
-          cargo clippy -p euhedral-gpu --all-targets --features cuda -- -D warnings
-          cargo test -p euhedral-gpu --features cuda
+        run: cargo test -p euhedral-gpu --features cuda
 
       - name: Cancel the run (github)
         if: failure()
@@ -248,6 +300,7 @@ jobs:
     env:
       LINT_PACKAGES: ${{ needs.changes.outputs.lint_packages }}
       LINT_CRATES: ${{ needs.changes.outputs.lint_crates }}
+      ANY: ${{ needs.changes.outputs.any }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -256,7 +309,7 @@ jobs:
       - name: Install the toolchain pinned in mise.toml (github)
         run: |
           version=$(sed -n 's/^rust = .*version = "\([^"]*\)".*/\1/p' mise.toml)
-          rustup toolchain install "$version" --profile minimal --component rustfmt --component clippy
+          rustup toolchain install "$version" --profile minimal --component rustfmt --component clippy --target x86_64-pc-windows-gnu
           rustup default "$version"
           rustc --version
           cargo --version
@@ -269,7 +322,10 @@ jobs:
           shared-key: workspace-${{ matrix.os }}
           save-if: false
 
+      # The `workspace` job runs format, the production-library clippy and the lock scanner over the whole workspace whenever
+      # it runs (`any` is true), so they are not repeated here then.
       - name: Format
+        if: needs.changes.outputs.any != 'true'
         run: cargo fmt --all --check
 
       - name: Clippy
@@ -278,6 +334,7 @@ jobs:
           cargo clippy "${packages[@]}" --all-targets -- -D warnings
 
       - name: Clippy (production libraries, no dev features)
+        if: needs.changes.outputs.any != 'true'
         run: |
           read -ra packages <<<"$LINT_PACKAGES"
           cargo clippy "${packages[@]}" --lib -- -D warnings
@@ -290,7 +347,29 @@ jobs:
             esac
           done
 
+      - name: Clippy, Windows target
+        if: runner.os == 'Linux'
+        run: |
+          packages=()
+          net=false
+          for crate in $LINT_CRATES; do
+            if [ "$crate" = euhedral-net ]; then net=true; else packages+=(-p "$crate"); fi
+          done
+          if [ "${#packages[@]}" -gt 0 ]; then
+            cargo clippy --target x86_64-pc-windows-gnu "${packages[@]}" --all-targets -- -D warnings
+            if [ "$ANY" != true ]; then cargo clippy --target x86_64-pc-windows-gnu "${packages[@]}" --lib -- -D warnings; fi
+          fi
+          for crate in euhedral-memory euhedral-gpu; do
+            case " $LINT_CRATES " in
+              *" $crate "*) cargo clippy --target x86_64-pc-windows-gnu -p "$crate" --all-targets --features cuda -- -D warnings ;;
+            esac
+          done
+          if [ "$net" = true ]; then
+            cargo clippy --target x86_64-pc-windows-gnu -p euhedral-net --no-default-features --features http2 --all-targets -- -D warnings
+          fi
+
       - name: Workspace lock scanner
+        if: needs.changes.outputs.any != 'true'
         run: cargo test -p euhedral-core --test lock_scanner
 
       - name: Compile the loom builds
@@ -307,7 +386,14 @@ jobs:
         if: runner.os == 'Linux'
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --no-deps --workspace
+        run: |
+          read -ra packages <<<"$LINT_PACKAGES"
+          cargo doc --no-deps "${packages[@]}"
+          for crate in euhedral-memory euhedral-gpu; do
+            case " $LINT_CRATES " in
+              *" $crate "*) cargo doc --no-deps -p "$crate" --features cuda ;;
+            esac
+          done
 
       - name: Cancel the run (github)
         if: failure()
@@ -368,10 +454,10 @@ jobs:
       - name: Build Miri's sysroot and the tests
         run: |
           cargo miri setup
-          python3 scripts/ci/miri_build.py --matrix "$MATRIX" > miri-build.sh
+          /usr/bin/python3 -I scripts/ci/miri_build.py --matrix "$MATRIX" > miri-build.sh
           bash -ex miri-build.sh
           # A name in a shard that no test has (a renamed test) would silently drop it from the run.
-          python3 scripts/ci/miri_build.py --check-names --matrix "$MATRIX"
+          /usr/bin/python3 -I scripts/ci/miri_build.py --check-names --matrix "$MATRIX"
 
       # The commit the build is of: a shard refuses a build that is not of its own checkout. The Cargo registry index
       # (and crate archive cache when present) travels with target/miri and the sysroot so every shard runs offline.

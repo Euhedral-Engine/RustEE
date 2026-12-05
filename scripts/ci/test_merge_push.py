@@ -246,5 +246,20 @@ class Main(unittest.TestCase):
         self.assertEqual(self.run_main(boom), ["skip=false"])
 
 
+class RealGit(unittest.TestCase):
+    def test_run_git_reads_a_real_repository(self):
+        # decide() is tested with a fake git: this runs the real one, so an undefined or wrong tool name fails here.
+        with tempfile.TemporaryDirectory() as directory:
+            subprocess.run([M.GIT, "init", "-q", directory], check=True)
+            subprocess.run([M.GIT, "-C", directory, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q",
+                            "--allow-empty", "-m", "x"], check=True)
+            here = os.getcwd()
+            os.chdir(directory)
+            try:
+                self.assertRegex(M.run_git("rev-parse", "HEAD"), M.SHA)
+            finally:
+                os.chdir(here)
+
+
 if __name__ == "__main__":
     unittest.main()
