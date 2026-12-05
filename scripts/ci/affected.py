@@ -468,7 +468,9 @@ def is_comment_only(diff, old_text, new_text):
 
 
 def include_text(root, head):
-    """The text of every `.rs` file at `head` that mentions an `include!`, `include_str!` or `include_bytes!`: a file
+    """The text of every `.rs` file at `head` that mentions an `include!`, `include_str!` or `include_bytes!`. A file
+    whose name ends a whole string literal in one of them is caught (a path built with `concat!` or wrapped over lines
+    too); see `hides_include_names` for a name split across literals. A git error is raised: fail closed."""The text of every `.rs` file at `head` that mentions an `include!`, `include_str!` or `include_bytes!`: a file
     they name (however the path is built or wrapped) ends a string literal in it. A git error is raised: fail closed."""
     listed = subprocess.run(
         ["git", "grep", "-l", "-E", r"include(_str|_bytes)?!", head, "--", "*.rs"], cwd=root, capture_output=True, text=True
@@ -481,6 +483,24 @@ def include_text(root, head):
         if line
     ]
     return "\n".join(shown)
+
+
+INCLUDE_CALL = re.compile(r"include(?:_str|_bytes)?!\s*\(")
+NAMED_RS = re.compile(r'"[^"]*[^"/]\.rs"')
+
+
+def hides_include_names(text):
+    """Whether an include macro in `text` has a `concat!` argument with no single string literal ending in a `.rs` file
+    name: it may build a file name from pieces, which `include_text` cannot match."""
+    for m in INCLUDE_CALL.finditer(text):
+        depth, i = 1, m.end()
+        while i < len(text) and depth:
+            depth += {"(": 1, ")": -1}.get(text[i], 0)
+            i += 1
+        argument = text[m.end() : i]
+        if "concat!" in argument and not NAMED_RS.search(argument):
+            return True
+    return False
 
 
 def comment_only_files(root, base, head, three_dot, files):
@@ -496,7 +516,8 @@ def comment_only_files(root, base, head, three_dot, files):
             continue
         if included is None:
             included = include_text(root, head)
-        if re.search(r'"(?:[^"]*/)?' + re.escape(os.path.basename(f)) + '"', included):
+        named = re.search(r'"(?:[^"]*/)?' + re.escape(os.path.basename(f)) + '"', included)
+        if named or hides_include_names(included):
             continue
         try:
             diff = subprocess.run(

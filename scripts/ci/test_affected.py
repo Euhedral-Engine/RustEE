@@ -334,6 +334,11 @@ class CommentOnly(unittest.TestCase):
                 self.assertIn("core", self.classify()[0])
                 self.git("reset", "-q", "--hard", "HEAD~3")
 
+    def test_an_include_that_splits_the_file_name_makes_every_rs_change_code(self):
+        self.committed("euhedral-core/src/i.rs", 'include!(concat!("h", ".rs"));\n')
+        self.edit("euhedral-net/src/lib.rs", "// plain note", "// other note")
+        self.assertIn("net", self.classify()[0])
+
     def test_a_trailing_comment_on_a_code_line_is_code(self):
         self.edit("euhedral-core/src/lib.rs", "x + 1 // trailing", "x + 1 // changed")
         self.assertIn("core", self.classify()[0])
