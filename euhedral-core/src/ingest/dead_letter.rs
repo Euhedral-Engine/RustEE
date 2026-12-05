@@ -70,7 +70,7 @@ impl DeadLetterHandle {
     /// Gives up `frame` like [`send`](Self::send), but hands it back untouched when it is dead or the sink has
     /// completed, so the caller decides where it ends. Callable from any thread. While the sink completes gracefully
     /// the frame is accepted until the sink has really ended, and handed back after; a forced completion racing the
-    /// call may accept it and then cancel it with the queue.
+    /// call may accept it and strand it: it stays queued and never runs.
     pub fn try_send(&self, frame: FrameBox, reason: DeadLetterReason) -> Result<(), FrameBox> {
         if !frame.is_alive() {
             return Err(frame);

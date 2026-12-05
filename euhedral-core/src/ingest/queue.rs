@@ -649,7 +649,7 @@ impl IngestSink for QueueIngestSink {
     }
 
     /// Stops publication and detaches from the lattice; queued frames stay until cleared. An offer racing it may be
-    /// accepted and then cancelled with the queue.
+    /// accepted and stranded: the frame stays queued and never runs.
     fn complete(&self) {
         // Completing is lifecycle work, also when a frame does it.
         let _cold = HotScope::leave();
