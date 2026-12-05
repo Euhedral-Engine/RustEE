@@ -651,7 +651,7 @@ fn a_running_worker_resets_itself() {
 }
 
 #[test]
-fn a_worker_that_cannot_reset_in_time_is_left_and_the_cache_drained_without_it() {
+fn a_worker_that_cannot_reset_in_time_fails_the_reset() {
     let Some(fixture) = Fixture::single() else {
         return;
     };
@@ -663,8 +663,36 @@ fn a_worker_that_cannot_reset_in_time_is_left_and_the_cache_drained_without_it()
     });
 
     let deadline = Instant::now() + Duration::from_millis(20);
-    fixture.fragment.reset(deadline);
-    assert_eq!(fixture.fragment.reset_completed.load(Ordering::Acquire), 0);
+    let reset = panic::catch_unwind(AssertUnwindSafe(|| fixture.fragment.reset(deadline)));
+
+    let message = reset.unwrap_err();
+    let message = message.downcast_ref::<String>().unwrap();
+    assert!(message.contains("timed out resetting"), "{message}");
+    fixture.receiver.open();
+}
+
+#[test]
+fn a_closed_fragment_drops_its_queued_frames_while_its_worker_is_stuck_in_a_frame() {
+    let Some(fixture) = Fixture::single() else {
+        return;
+    };
+    let fixture = fixture.started();
+    fixture.receiver.stop_at(0);
+    fixture.edge.push_downstream(unordered(0, u64::MAX));
+    wait_until("the worker to hold frame 0", || {
+        fixture.receiver.is_holding()
+    });
+    for id in 1..6 {
+        fixture.edge.push_downstream(unordered(id, 0));
+    }
+
+    fixture.fragment.close();
+    let dropped = fixture
+        .fragment
+        .reset(Instant::now() + Duration::from_millis(20));
+
+    assert_eq!(dropped, 5, "the frames queued behind the stuck frame");
+    fixture.receiver.open();
 }
 
 #[test]

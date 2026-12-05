@@ -12,12 +12,12 @@ fn cache() -> Arc<ControlPlaneCache> {
 
 /// A frame whose count increment has not landed yet is queued but not counted.
 #[test]
-fn a_clear_after_the_close_drops_frames_the_count_does_not_show() {
+fn a_drain_of_a_closed_cache_drops_frames_the_count_does_not_show() {
     let cache = cache();
     assert!(cache.offer(frame(1)).is_some());
     assert!(cache.offer(frame(2)).is_some());
     assert_eq!(cache.local_cache_count(), 0);
     cache.close();
-    assert_eq!(cache.reset_for_next_trial(), 2);
-    assert_eq!(cache.reset_for_next_trial(), 0);
+    assert_eq!(cache.drop_queued(), 2);
+    assert_eq!(cache.drop_queued(), 0);
 }

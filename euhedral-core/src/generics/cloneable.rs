@@ -82,8 +82,9 @@ pub trait CloneableObject: Send + Sync + 'static {
     /// single-consumer queues must reset them on their owning thread and acknowledge before
     /// `deadline`.
     ///
-    /// The lattice also calls it once on a clone it has closed, after the clone's workers have
-    /// stopped, to drop the frames the clone still holds: the call must drop all of them.
+    /// The lattice also calls it once on a clone it has closed, to drop the frames the clone still
+    /// holds: the call must drop all of them. It may come after the shutdown deadline with a worker
+    /// still running, so on a closed clone it must not wait for that worker.
     fn reset(&self, deadline: Instant) -> u64 {
         let _ = deadline;
         0

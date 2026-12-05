@@ -302,9 +302,14 @@ impl ControlPlaneFragment {
         }
     }
 
-    /// Clears the cache and restores the batch cap; the worker clears its own state.
-    fn reset_shared_state(&self) -> u64 {
-        let cleared = self.cache.reset_for_next_trial();
+    /// Clears the cache and restores the batch cap; the worker clears its own state. A closed
+    /// fragment's cache is drained without waiting for a consumer.
+    fn reset_shared_state(&self, closed: bool) -> u64 {
+        let cleared = if closed {
+            self.cache.drop_queued()
+        } else {
+            self.cache.reset_for_next_trial()
+        };
         self.adaptive_batch_cap
             .store(self.initial_batch_cap(), Ordering::Release);
         self.last_snapshot.store(NO_SNAPSHOT, Ordering::Release);
@@ -551,7 +556,7 @@ impl ControlPlaneFragment {
         if requested <= self.reset_completed.load(Ordering::Relaxed) {
             return;
         }
-        let cleared = self.reset_shared_state();
+        let cleared = self.reset_shared_state(false);
         *cycle = Cycle::new(cycle.neighbor_cursor, self.execution_metrics());
         worker.with_queue(&self.registry, |queue| queue.reset_for_next_trial());
         policy.reset();
@@ -692,8 +697,14 @@ impl CloneableObject for ControlPlaneFragment {
 
     /// Drops the cached frames and restores the batch cap. A running worker does it itself and
     /// also starts its policy, cycle and upstream queue over; this waits for it until `deadline`.
-    /// Returns the frames dropped, the buddy's included. A worker that has not reset by `deadline`
-    /// is left as it is, and the cache is drained the way a worker drains it.
+    /// Returns the frames dropped, the buddy's included.
+    ///
+    /// A closed fragment has no worker to reset: its cache is drained without waiting for the
+    /// worker, which may still be inside a frame.
+    ///
+    /// # Panics
+    ///
+    /// If a running worker has not reset by `deadline`.
     fn reset(&self, deadline: Instant) -> u64 {
         let _lifecycle = self.lock_lifecycle();
         let cleared = if self.running.load(Ordering::Acquire) {
@@ -709,10 +720,16 @@ impl CloneableObject for ControlPlaneFragment {
             if self.reset_completed.load(Ordering::Acquire) >= request {
                 self.reset_cleared.load(Ordering::Acquire)
             } else {
-                self.reset_shared_state()
+                assert!(
+                    self.close_requested.load(Ordering::Acquire),
+                    "{}: timed out resetting the fragment on core {}",
+                    self.name,
+                    self.core
+                );
+                self.reset_shared_state(true)
             }
         } else {
-            self.reset_shared_state()
+            self.reset_shared_state(self.close_requested.load(Ordering::Acquire))
         };
         cleared + self.buddy.as_ref().map_or(0, |buddy| buddy.reset(deadline))
     }
