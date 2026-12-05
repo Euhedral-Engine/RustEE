@@ -6,7 +6,7 @@
 //! - **the submission** (a device successor orders itself behind the predecessor's [`Marker`] on
 //!   the device);
 //! - **the completion**: a frame that waits in a [`WorkPool`] until its marker is reached (or its device
-//!   callback marks the wait done, or the device is declared dead), or one `euhedral-io`'s `AsyncIo` finds when a lattice worker runs its poll frame.
+//!   callback marks the wait done, or its failure domain is declared dead), or one `euhedral-io`'s `AsyncIo` finds when a lattice worker runs its poll frame.
 //!
 //! No stage frame takes a lock of its own. A [`StageGraph`]'s per-quantum state is a pooled run, handed from stage to
 //! stage by counts, plain fields and closable stacks, and after warm-up a quantum allocates nothing. The pools of runs
@@ -19,7 +19,7 @@
 //! | Piece | Module | What it is |
 //! |---|---|---|
 //! | [`Sequencer`] | [`sequencer`] | execute in any order, conclude in offer order |
-//! | [`LanePool`], [`Marker`], [`DeviceQueue`], [`DeviceHealth`] | [`lanes`] | device lanes, markers and the device's dead flag |
+//! | [`LanePool`], [`Marker`], [`DeviceQueue`], [`FailureDomain`] | [`lanes`] | device lanes, markers and a failure domain's dead flag |
 //! | [`StageGraph`] | [`stage_graph`] | static stage DAGs run per quantum |
 //! | [`WorkPool`] | [`work_pool`] | partitions of work for a lattice; frames that wait until ready |
 //!
@@ -55,7 +55,7 @@ pub mod work_pool;
 pub use clock::Clock;
 pub use euhedral_hardware_utils::monitor::ThreadUsage;
 pub use lanes::{
-    ControlError, DeviceHealth, DeviceQueue, LaneControl, LaneId, LanePool, LanePoolBuilder,
+    ControlError, DeviceQueue, FailureDomain, LaneControl, LaneId, LanePool, LanePoolBuilder,
     Marker, QueueId,
 };
 pub use retire_slot::{RetireSlot, RetireTarget};
