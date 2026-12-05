@@ -33,7 +33,7 @@ lattice, partitions, retire)` (the runtime carries the `Clock` the graph reads),
 - a completion edge: it may run once the predecessor's work completed;
 - an external edge (`ExternalEdge`): a stage of a new quantum depends on a stage of an earlier one.
 
-`start(quantum, edges, hash)` runs a quantum: quanta started with one `hash` put their first stages on one stream, and `None` takes a random one. A stage's `run` submits or computes and returns a `Submitted`; it never
+`start(quantum, edges, hash)` runs a quantum: quanta started with one `hash` put their first stages on one stream, and `None` picks one random hash for the whole quantum, used for all of its first stages (not a new pick per stage). A stage's `run` submits or computes and returns a `Submitted`; it never
 waits (host work returns a `HostCompletion` and fires its `HostFire` when done). A stage can take a routing policy (`StageGraphSpec::set_routing_policy`), hold
 itself at a `Gate`, or answer `StageError::Retry` to run again when a lane progressed. A quantum retires through the
 function given to `new` with a `QuantumOutcome` (`Completed`, `Failed`, `DeviceFailed` or `Killed`); `live()` counts the
