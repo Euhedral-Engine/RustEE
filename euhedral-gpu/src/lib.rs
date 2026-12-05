@@ -11,7 +11,6 @@
 //! | [`Module`], [`Kernel`], [`Args`] | `api`, `args` | code loaded at run time and its typed arguments |
 //! | [`Sequence`], [`Graph`] | `api` | a recurring sequence of submissions, recorded once and replayed |
 //! | [`GraphCache`], [`SharedGraphCache`], [`GraphHold`] | `graph_cache`, `hold` | graphs by key: a hit updates and replays, a miss records; on shared lanes, instances per key for any number of workers, and the values the work reads held by the caller |
-//! | [`open_lane_sources`], [`LaneSpec`] | `lanes` | a device's streams as lane sources: a pool, its intakes and a `LaneSource` per lane |
 //! | [`retire_into`], [`RetireListener`] | `retire`, `api` | retirement: each armed retirement delivers exactly one completion (carrying the device error status on fault), the owner drains and dispatches, and it continues as a frame offered to the caller's sink |
 //! | [`ModuleCache`] | `module_cache` | compiled modules keyed by a content hash |
 //! | `fake::FakeGpu` (feature `fake`) | `fake` | a stepped device for tests, with no wall clock |
@@ -66,7 +65,7 @@ pub use graph_cache::{
     MAX_FAILED_RECORDINGS, Ran, SharedGraphCache,
 };
 pub use hold::GraphHold;
-pub use lanes::{LaneSpec, OpenedLanes, SharedLanes, open_lane_sources, open_shared_lanes};
+pub use lanes::{SharedLanes, open_shared_lanes};
 pub use module_cache::{CacheKey, KeyMaterial, ModuleCache, cache_key};
 pub use poison::Poison;
 pub use retire::{OnceFrame, RetireError, UNPOLLED_RETIREMENTS, retire_into, retire_into_with};

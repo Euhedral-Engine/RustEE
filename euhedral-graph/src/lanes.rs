@@ -93,6 +93,36 @@ pub trait DeviceQueue: Send + Sync + fmt::Debug {
     fn control(&self) -> Option<&dyn LaneControl> {
         None
     }
+
+    /// The health handle of the device behind this queue: every queue of one device gives the same handle, so one
+    /// declaration reaches every pool over that device's streams. A queue with no device of its own gives none
+    /// (`None`, the default) and shares the handle its pool makes.
+    fn health(&self) -> Option<Arc<DeviceHealth>> {
+        None
+    }
+}
+
+/// Whether the user declared a device dead: one flag, shared by every [`LanePool`] over that device's queues. Thread
+/// safe; never blocks; a declaration cannot be undone.
+#[derive(Debug, Default)]
+pub struct DeviceHealth {
+    dead: AtomicBool,
+}
+
+impl DeviceHealth {
+    pub fn new() -> Arc<Self> {
+        Arc::default()
+    }
+
+    /// Marks the device dead. Idempotent.
+    pub fn declare_dead(&self) {
+        self.dead.store(true, Ordering::Release);
+    }
+
+    /// Whether [`declare_dead`](Self::declare_dead) was called.
+    pub fn is_dead(&self) -> bool {
+        self.dead.load(Ordering::Acquire)
+    }
 }
 
 /// Why a lane's control call did not do its work.
@@ -134,7 +164,7 @@ pub trait LaneControl: Send + Sync {
     fn confirm_retired(&self, status: i32) -> Option<ControlError>;
 }
 
-/// The device lanes of a process: a numbered set of queues, their markers and the device's dead flag.
+/// The device lanes of a process: a numbered set of queues, their markers and the health of their devices.
 ///
 /// A marker names the queue and lane that issued it; [`reached`](Self::reached) says whether its work completed. Which
 /// lane a piece of work goes to is the caller's choice.
@@ -143,8 +173,8 @@ pub trait LaneControl: Send + Sync {
 /// backend's shared lane type gives the caller the lane itself to submit to ([`lane`](Self::lane)).
 pub struct LanePool<L: DeviceQueue + ?Sized = dyn DeviceQueue> {
     lanes: Vec<Arc<L>>,
-    /// Whether the user declared the device dead ([`declare_dead`](Self::declare_dead)).
-    dead: AtomicBool,
+    /// The health handles of the lanes' devices, each once; lanes that give none share one the pool made.
+    health: Vec<Arc<DeviceHealth>>,
 }
 
 impl<L: DeviceQueue + ?Sized> fmt::Debug for LanePool<L> {
@@ -166,12 +196,15 @@ impl<L: DeviceQueue + Sized + 'static> LanePool<L> {
     /// The query side of this pool: the same lanes as `dyn DeviceQueue`, for what only reads them without submitting.
     /// Made once, at set-up.
     pub fn as_queues(&self) -> Arc<LanePool> {
-        let queues = self
+        let lanes = self
             .lanes
             .iter()
             .map(|lane| lane.clone() as Arc<dyn DeviceQueue>)
             .collect();
-        Arc::new(LanePool::new(queues))
+        Arc::new(LanePool {
+            lanes,
+            health: self.health.clone(),
+        })
     }
 }
 
@@ -182,10 +215,21 @@ impl<L: DeviceQueue + ?Sized> LanePool<L> {
             !lanes.is_empty() && lanes.len() <= 64,
             "a lane pool needs 1 to 64 lanes"
         );
-        Self {
-            lanes,
-            dead: AtomicBool::new(false),
+        let mut health: Vec<Arc<DeviceHealth>> = Vec::new();
+        let mut unowned = false;
+        for lane in &lanes {
+            match lane.health() {
+                Some(handle) if !health.iter().any(|known| Arc::ptr_eq(known, &handle)) => {
+                    health.push(handle);
+                }
+                Some(_) => {}
+                None => unowned = true,
+            }
         }
+        if unowned {
+            health.push(DeviceHealth::new());
+        }
+        Self { lanes, health }
     }
 
     pub fn len(&self) -> usize {
@@ -200,17 +244,20 @@ impl<L: DeviceQueue + ?Sized> LanePool<L> {
         &self.lanes[id.0 as usize]
     }
 
-    /// Marks the device behind these lanes dead: every wait on one of the pool's streams (a marker, a retirement) ends
-    /// as failed, including waits that are not answered. Nothing detects a fault for the pool: the caller who learns
-    /// the device failed calls this. It covers the whole device, never one lane, and cannot be undone; a pool made by
-    /// [`as_queues`](Self::as_queues) is a separate pool with its own flag. Idempotent, thread safe, never blocks.
+    /// Marks every device behind these lanes dead: every wait on one of their streams (a marker, a retirement), in
+    /// this pool, in a view [`as_queues`](Self::as_queues) made, or in any other pool over the same device's streams,
+    /// ends as failed, including waits that are not answered. A pool of several devices marks all of them: to isolate
+    /// one device, build one pool per device. Nothing detects a fault for the pool: the caller who learns the device
+    /// failed calls this. It cannot be undone. Idempotent, thread safe, never blocks.
     pub fn declare_dead(&self) {
-        self.dead.store(true, Ordering::Release);
+        for health in &self.health {
+            health.declare_dead();
+        }
     }
 
-    /// Whether [`declare_dead`](Self::declare_dead) was called.
+    /// Whether [`declare_dead`](Self::declare_dead) was called on this pool or on any pool over one of its devices.
     pub fn is_dead(&self) -> bool {
-        self.dead.load(Ordering::Acquire)
+        self.health.iter().any(|health| health.is_dead())
     }
 
     /// Whether `marker`'s work has completed. Never blocks. A marker of another queue, or of a lane
@@ -324,6 +371,70 @@ mod tests {
         fn name(&self) -> &str {
             "counting"
         }
+    }
+
+    /// A queue of the device behind `health`.
+    #[derive(Debug)]
+    struct OfDevice(QueueId, Arc<DeviceHealth>);
+
+    impl OfDevice {
+        fn on(health: &Arc<DeviceHealth>) -> Arc<dyn DeviceQueue> {
+            Arc::new(Self(QueueId::next(), health.clone()))
+        }
+    }
+
+    impl DeviceQueue for OfDevice {
+        fn id(&self) -> QueueId {
+            self.0
+        }
+
+        fn completed(&self) -> u64 {
+            0
+        }
+
+        fn name(&self) -> &str {
+            "of-device"
+        }
+
+        fn health(&self) -> Option<Arc<DeviceHealth>> {
+            Some(self.1.clone())
+        }
+    }
+
+    #[test]
+    fn a_view_made_by_as_queues_shares_the_dead_flag() {
+        let typed = LanePool::<Idle>::typed(vec![Arc::new(Idle(QueueId::next()))]);
+        let view = typed.as_queues();
+        assert!(!typed.is_dead() && !view.is_dead());
+        view.declare_dead();
+        assert!(typed.is_dead(), "the view's declaration reaches its pool");
+        let other = LanePool::<Idle>::typed(vec![Arc::new(Idle(QueueId::next()))]);
+        let other_view = other.as_queues();
+        other.declare_dead();
+        assert!(other_view.is_dead(), "and the pool's reaches its view");
+    }
+
+    #[test]
+    fn pools_over_one_device_share_its_dead_flag() {
+        let device = DeviceHealth::new();
+        let first = LanePool::new(vec![OfDevice::on(&device)]);
+        let second = LanePool::new(vec![OfDevice::on(&device), OfDevice::on(&device)]);
+        let elsewhere = LanePool::new(vec![OfDevice::on(&DeviceHealth::new())]);
+        first.declare_dead();
+        assert!(second.is_dead());
+        assert!(!elsewhere.is_dead());
+    }
+
+    #[test]
+    fn a_pool_wide_declaration_marks_every_device_of_a_mixed_pool() {
+        let (one, two) = (DeviceHealth::new(), DeviceHealth::new());
+        let mixed = LanePool::new(vec![
+            OfDevice::on(&one),
+            OfDevice::on(&two),
+            Arc::new(Idle(QueueId::next())),
+        ]);
+        mixed.declare_dead();
+        assert!(one.is_dead() && two.is_dead() && mixed.is_dead());
     }
 
     #[test]

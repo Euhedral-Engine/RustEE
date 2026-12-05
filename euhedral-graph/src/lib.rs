@@ -19,7 +19,7 @@
 //! | Piece | Module | What it is |
 //! |---|---|---|
 //! | [`Sequencer`] | [`sequencer`] | execute in any order, conclude in offer order |
-//! | [`LanePool`], [`Marker`], [`DeviceQueue`] | [`lanes`] | device lanes and markers |
+//! | [`LanePool`], [`Marker`], [`DeviceQueue`], [`DeviceHealth`] | [`lanes`] | device lanes, markers and the device's dead flag |
 //! | [`StageGraph`] | [`stage_graph`] | static stage DAGs run per quantum |
 //! | [`WorkPool`] | [`work_pool`] | partitions of work for a lattice; frames that wait until ready |
 //!
@@ -60,7 +60,8 @@ pub use lane_source::{
     LaneMetrics, LaneSource, LaneState, LaneSubmit, LaneWork, Outcome, Retired, UnknownLane,
 };
 pub use lanes::{
-    ControlError, DeviceQueue, LaneControl, LaneId, LanePool, LanePoolBuilder, Marker, QueueId,
+    ControlError, DeviceHealth, DeviceQueue, LaneControl, LaneId, LanePool, LanePoolBuilder,
+    Marker, QueueId,
 };
 pub use retire_slot::{RetireSlot, RetireTarget};
 pub use sequencer::{DEFAULT_TICKETS, Entry, Progress, Sequencer, Slot, Ticket, TicketsRefused};

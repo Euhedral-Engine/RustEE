@@ -1,9 +1,9 @@
 //! CUDA streams as device lanes: an event ring behind `DeviceQueue::completed`, device-side awaits, and enqueueing.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use euhedral_graph::{DeviceQueue, LaneControl, LaneId, Marker, QueueId, RetireSlot};
+use euhedral_graph::{DeviceHealth, DeviceQueue, LaneControl, LaneId, Marker, QueueId, RetireSlot};
 use euhedral_memory::cuda::{CuEvent, CuStream, Device, STREAM_NON_BLOCKING};
 
 use crate::handles::HandlePool;
@@ -16,11 +16,7 @@ use crate::{
 
 use super::{CudaEnqueue, CudaGpu, from_cuda, note_unrecoverable};
 use crate::hold::Frozen;
-use crate::lanes::Probe;
 use crate::ring::{MarkerRing, Query};
-
-/// How often a stream with retirements outstanding looks at the device while no callback arrives: one event query.
-const PROBE_EVERY: Duration = Duration::from_millis(1);
 
 /// `CU_EVENT_DISABLE_TIMING`: the events only mark completion.
 const EVENT_DISABLE_TIMING: u32 = 2;
@@ -370,20 +366,6 @@ impl CudaQueue {
         })
     }
 
-    /// Whether `marker` names a lane this stream's opening call made, under that lane's queue.
-    pub(crate) fn owns_marker_lane(&self, marker: Marker) -> bool {
-        self.lanes
-            .get(usize::from(marker.lane.0))
-            .and_then(Option::as_ref)
-            .is_some_and(|ring| ring.id == marker.queue)
-    }
-
-    /// One look at the device: a query of the stream's marker events, which poisons the device when the query fails for
-    /// any reason but "not ready".
-    pub(crate) fn look(&self) {
-        let _ = DeviceQueue::completed(self);
-    }
-
     /// A marker for the claim `claim`, recorded after the work submitted so far. The context is current.
     pub(crate) fn record_claim(&self, claim: crate::ring::Claim<'_>) -> Result<Marker, GpuError> {
         let ring = &self.ring;
@@ -608,6 +590,10 @@ impl DeviceQueue for CudaQueue {
     fn control(&self) -> Option<&dyn LaneControl> {
         Some(self)
     }
+
+    fn health(&self) -> Option<Arc<DeviceHealth>> {
+        Some(self.gpu.health.clone())
+    }
 }
 
 /// A CUDA stream's submitter: lane `lane` of its pool. It has one owner: it is `Send` and not `Sync`, and everything
@@ -624,8 +610,6 @@ pub struct CudaStream {
     /// The owner's end of the retirement queue, and the retirements armed.
     pub(crate) retire: Retirements,
     pub(crate) kept: Kept,
-    /// When the stream last queried its marker events for a fault with retirements outstanding.
-    last_probe: Option<Instant>,
     /// The ring of timed spans: its slots, and the timing events behind them.
     spans: SpanBook,
     span_events: SpanEvents,
@@ -714,7 +698,6 @@ impl CudaStream {
                 shadow: None,
                 retire,
                 kept: Kept::default(),
-                last_probe: None,
                 spans: SpanBook::new(ring_id, options[i].spans),
                 span_events: SpanEvents::new(device, options[i].spans)?,
             });
@@ -741,39 +724,6 @@ impl CudaStream {
     /// Later work on `target` (this stream, or its shadow) waits for `marker`. The context is current.
     pub(crate) fn await_now(&self, target: CuStream, marker: Marker) -> Result<(), GpuError> {
         self.queue.await_now(target, marker)
-    }
-
-    /// One look at the device: a query of the stream's marker events, which poisons the device when the query fails for
-    /// any reason but "not ready". A retirement armed behind a lane that faulted may never get its callback (the work
-    /// it follows never completes), and nothing else would notice; this is how Java's `confirmRetired` learns of it,
-    /// from the completion event. It costs one `cuEventQuery`, and nothing when every marker completed.
-    ///
-    /// [`Probe::Idle`] looks only while retirements are outstanding, and no more often than every [`PROBE_EVERY`].
-    /// [`Probe::Confirm`] looks whenever a marker is still to complete: the ticket it confirms is already taken, so it
-    /// may have been the last retirement in flight.
-    pub(crate) fn probe_fault(&mut self, mode: Probe) {
-        if mode == Probe::Idle && self.retire.outstanding() == 0 {
-            return;
-        }
-        if self.queue.ring.ring.done() >= self.queue.ring.ring.claimed() {
-            return;
-        }
-        if mode == Probe::Idle {
-            let now = Instant::now();
-            if self
-                .last_probe
-                .is_some_and(|last| now.duration_since(last) < PROBE_EVERY)
-            {
-                return;
-            }
-            self.last_probe = Some(now);
-        }
-        self.queue.look();
-    }
-
-    /// Whether `marker` names a lane this stream's opening call made, under that lane's queue.
-    pub(crate) fn owns_marker_lane(&self, marker: Marker) -> bool {
-        self.queue.owns_marker_lane(marker)
     }
 
     /// Arms a retirement: the callback is enqueued first, and registered once the driver accepted it.

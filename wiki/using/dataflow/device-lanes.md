@@ -1,6 +1,6 @@
 # Device Lanes
 
-[`LanePool`](../../../euhedral-graph/src/lanes.rs) and [`LaneSource`](../../../euhedral-graph/src/lane_source/source.rs) turn ordered hardware queues into lattice sources.
+[`LanePool`](../../../euhedral-graph/src/lanes.rs) names ordered hardware queues, and an ordered [`WorkPool`](../../../euhedral-graph/src/work_pool/pool.rs) over it turns their work into lattice sources. [`LaneSource`](../../../euhedral-graph/src/lane_source/source.rs) is the older shape, for a submitter that needs `&mut`.
 
 ## Device Timelines (`LanePool` and `Marker`)
 
@@ -9,9 +9,16 @@ A [`DeviceQueue`](../../../euhedral-graph/src/lanes.rs) is any ordered hardware 
 - **`LanePool` and `LanePoolBuilder`:** A [`LanePool`](../../../euhedral-graph/src/lanes.rs) holds `1..=64` lanes. Single-backend callers open pools directly (for example the backend's `open_lanes` or `open_shared_lanes`). Multi-backend callers reserve `LaneId` ranges with [`LanePoolBuilder::reserve`](../../../euhedral-graph/src/lanes.rs), open each backend's queues at those IDs, fill them with `builder.set(...)`, and call `builder.build()`.
 - **`Marker`:** A [`Marker`](../../../euhedral-graph/src/lanes.rs) names a point on one lane. `LanePool::reached(marker)` is `false` for a marker from another pool, and backend `await_marker` rejects it with `Invalid`.
 
+## Lanes Under an Ordered `WorkPool`
+
+For a device whose lanes submit through `&self` (a backend's `open_shared_lanes`), build a `WorkPool` with `WorkPoolSpec::with_ordered()` and one partition per lane. A frame submits to its lane's stream when it runs, offers its successor behind the marker the submission returned, and a frame that waits for a retirement holds its partition until the callback arrives or the device is declared dead. A frame that hears `Busy` is offered again at the back of its partition: order is promised only after submission. Any thread offers; any worker runs.
+
+- **Device health is the caller's.** RustEE adds no polling and no fault query. The caller's readiness closure (`WorkPoolSpec::with_readiness`, called once per request of a partition) asks the lanes' queues whether their work completed and, when the device failed, calls `LanePool::declare_dead`.
+- **`DeviceHealth`:** the dead flag belongs to the device, not to a pool. A [`DeviceHealth`](../../../euhedral-graph/src/lanes.rs) handle is given by every queue of a device (`DeviceQueue::health`), so a declaration on any pool or query view over the device (`SharedLanes::pool`, `SharedLanes::queues`, a pool built over the same streams) reaches every waiter on it. A pool of several devices marks every device dead; build one pool per GPU to isolate one.
+
 ## `LaneSource` and `LaneWork`
 
-For a device submitter that needs `&mut` (such as a backend's stream type), wrap each lane in a [`LaneSource`](../../../euhedral-graph/src/lane_source/source.rs) paired with [`LaneIntakes`](../../../euhedral-graph/src/lane_source/intake.rs), or call a backend's `open_lane_sources`.
+For a device submitter that needs `&mut` (such as a backend's stream type), wrap each lane in a [`LaneSource`](../../../euhedral-graph/src/lane_source/source.rs) paired with [`LaneIntakes`](../../../euhedral-graph/src/lane_source/intake.rs).
 
 ### Delivery and Execution Contract
 

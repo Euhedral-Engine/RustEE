@@ -10,8 +10,8 @@
 //! **Device-error contract.** Every armed retirement delivers **exactly one** callback or completion—carrying `0` on
 //! success, the backend's non-zero device error status on a stream or context fault, or [`POISONED_STATUS`] if the
 //! device was already observed poisoned before the callback arrived—rather than hanging unanswered. Both the CUDA
-//! backend (via `cuStreamAddCallback`, plus `poll_retired` / idle fault probing for streams blocked behind another
-//! lane's fault) and the fake backend uphold this contract.
+//! backend (via `cuStreamAddCallback`) and the fake backend uphold this contract. A retirement blocked behind another
+//! lane's fault may get no callback; the caller's health check declares the device dead and ends the wait.
 //!
 //! **The retirement number is not sent.** A stream's callbacks run in the order they were enqueued, and every armed
 //! retirement enqueues exactly one, so the n-th status that arrives belongs to the n-th retirement armed. Carrying the
@@ -354,11 +354,6 @@ impl Retirements {
         (retirements, sink)
     }
 
-    /// Retirements armed and not yet reported, listeners and tickets together.
-    pub(crate) fn outstanding(&self) -> usize {
-        usize::try_from(self.armed.size_long()).unwrap_or(usize::MAX)
-    }
-
     /// Retirements armed without a listener whose tickets have not been returned.
     pub(crate) fn outstanding_tickets(&self) -> usize {
         self.tickets
@@ -569,7 +564,6 @@ mod tests {
         // The retirements were reported as poisoned before their callbacks arrived.
         let reported: Vec<_> = std::iter::from_fn(|| r.poll(true)).collect();
         assert_eq!(reported.len(), 3);
-        assert_eq!(r.outstanding(), 0, "nothing is armed any more");
         assert!(
             r.callbacks_pending(),
             "yet two callbacks are still to come, and the sink must outlive them"
@@ -598,9 +592,9 @@ mod tests {
         let (mut r, sink, _) = channel();
         r.register(None);
         r.register(None);
-        assert_eq!((r.outstanding(), r.outstanding_tickets()), (2, 2));
+        assert_eq!(r.outstanding_tickets(), 2);
         sink.push(0);
         assert!(r.poll(false).is_some());
-        assert_eq!((r.outstanding(), r.outstanding_tickets()), (1, 1));
+        assert_eq!(r.outstanding_tickets(), 1);
     }
 }

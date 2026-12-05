@@ -4,7 +4,8 @@
 //!
 //! Every armed retirement--whether on an owned [`CudaStream`] (pushed into its [`RetireSink`]) or on a shared
 //! [`CudaQueue`] (stored in its [`RetireSlot`])--delivers **exactly one** callback carrying `0` on success or the
-//! driver's non-zero `CUresult` status on a stream or context fault, rather than hanging unanswered.
+//! driver's non-zero `CUresult` status on a stream or context fault, rather than hanging unanswered. The exception is
+//! the next paragraph.
 //!
 //! This implementation deliberately uses `cuStreamAddCallback` instead of `cuLaunchHostFunc`. `cuLaunchHostFunc`
 //! takes no `CUresult` status and is **not called** when a CUDA context enters an error state; replacing
@@ -14,9 +15,11 @@
 //! point is therefore required when the CUDA backend loads.
 //!
 //! When a retirement is armed on a stream waiting behind a marker of another lane that faulted, that stream's
-//! `cuStreamWaitEvent` may never unblock and its callback may not fire on its own; `LaneSubmit::poll_retired` pairs
-//! callback polling with an idle event query (`probe_fault`) that poisons the device so `Retirements::poll` answers
-//! every still-outstanding retirement with [`POISONED_STATUS`](crate::POISONED_STATUS).
+//! `cuStreamWaitEvent` may never unblock and its callback may not fire on its own. Nothing in the crate looks for that:
+//! the caller's health check queries the lanes' queues (`DeviceQueue::completed` poisons the device on a failed event
+//! query) and declares the device dead (`LanePool::declare_dead`), which releases every frame waiting on a retirement
+//! of the device. An owned stream's `Retirements::poll` still answers outstanding retirements with
+//! [`POISONED_STATUS`](crate::POISONED_STATUS) once the device is poisoned.
 //!
 //! # Callback discipline
 //!

@@ -3,14 +3,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use euhedral_graph::{DeviceQueue, LaneControl, LaneId, Marker, QueueId, RetireSlot};
+use euhedral_graph::{DeviceHealth, DeviceQueue, LaneControl, LaneId, Marker, QueueId, RetireSlot};
 
 use crate::kept::Kept;
 use crate::retire::{RetireSink, Retirements};
 use crate::spans::{Span, SpanBook};
 use crate::{Gpu, GpuError, POISONED_STATUS, RetireListener, RetireTicket, Stream, StreamPriority};
-
-use crate::lanes::Probe;
 
 use super::{FAKE_GREATEST_PRIORITY, FAKE_NORMAL_PRIORITY, FakeEnqueue, FakeGpu, QOp};
 
@@ -68,6 +66,10 @@ impl DeviceQueue for FakeQueue {
 
     fn control(&self) -> Option<&dyn LaneControl> {
         Some(self)
+    }
+
+    fn health(&self) -> Option<Arc<DeviceHealth>> {
+        Some(self.gpu.health.clone())
     }
 }
 
@@ -156,24 +158,6 @@ impl FakeStream {
             StreamPriority::Normal => FAKE_NORMAL_PRIORITY,
             StreamPriority::High => FAKE_GREATEST_PRIORITY,
         })
-    }
-
-    /// One look at the device: the fake's queue query, which learns a fault the device has when a marker of the lane is
-    /// still to complete. `CudaStream` queries its marker events the same way; [`Probe::Idle`] looks only while
-    /// retirements are outstanding, [`Probe::Confirm`] whenever a retirement just arrived. The fake does not throttle.
-    pub(crate) fn probe_fault(&mut self, mode: Probe) {
-        if mode == Probe::Confirm || self.retire.outstanding() > 0 {
-            let _ = self.queue.completed();
-        }
-    }
-
-    /// Whether `marker` names a lane this stream's opening call made, under that lane's queue.
-    pub(crate) fn owns_marker_lane(&self, marker: Marker) -> bool {
-        let Some(offset) = marker.lane.0.checked_sub(self.first) else {
-            return false;
-        };
-        let offset = usize::from(offset);
-        offset < self.count && self.gpu.lock().lanes[self.base + offset].id == marker.queue
     }
 
     pub(crate) fn global(&self) -> usize {

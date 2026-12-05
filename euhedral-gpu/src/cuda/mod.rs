@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 use euhedral_memory::cuda::{CudaError, Device, Driver};
 
-use euhedral_graph::LaneId;
+use euhedral_graph::{DeviceHealth, LaneId};
 
 use enqueue::Mode;
 
@@ -106,6 +106,8 @@ pub struct CudaGpu {
     device: Arc<Device>,
     pub(crate) fns: GpuFns,
     pub(crate) poison: Poison,
+    /// The device's dead flag, shared by every pool over its streams.
+    pub(crate) health: Arc<DeviceHealth>,
     arch: (i32, i32),
     attributes: DeviceAttributes,
     driver_version: i32,
@@ -167,6 +169,7 @@ impl CudaGpu {
             device,
             fns,
             poison: Poison::new(),
+            health: DeviceHealth::new(),
             arch,
             attributes,
             driver_version,
