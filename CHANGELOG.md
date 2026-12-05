@@ -32,6 +32,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Summary | Migration / Details |
 |---|---|---|---|
+| 2026-12-05 | graph | `Clock` is a struct with private state instead of a public enum | Use `Clock::wall()` or `Clock::stepped(..)` instead of the variants -- [Details](docs/changelog/2026-12.md#clock-is-an-opaque-type-euhedral-graph-2026-12-05) |
 | 2026-12-05 | graph, gpu | `LanePool::new`, `typed`, `lane` and `LanePoolBuilder::reserve`, `set`, `build` return `Result<_, ControlError>` instead of panicking, `build` takes `&self`, and `StageGraph` building refuses a stage on a lane outside the pool with `GraphError::Lanes` | Handle or unwrap the `Result` -- [Details](docs/changelog/2026-12.md#lane-pool-and-builder-calls-return-errors-instead-of-panicking-euhedral-graph-euhedral-gpu-2026-12-05) |
 | 2026-12-04 | graph, gpu | `DeviceQueue`, `FakeDevice`, `QuantumOutcome::DeviceFailed` and `Wait::Stream` are renamed to `Timeline`, `FakeTimeline`, `QuantumOutcome::TimelineFailed` and `Wait::Timeline` (the `stream` field becomes `timeline`) | Rename the uses -- [Details](docs/changelog/2026-12.md#graph-timelines-replace-the-device-names-euhedral-graph-euhedral-gpu-2026-12-04) |
 | 2026-12-04 | gpu | `Stream::notify_retired`, `arm_retirement`, `poll_retired`, `outstanding_tickets`, `RetireListener`, `UNPOLLED_RETIREMENTS` and `FakeOp::Retire` are removed; the driver's callback fills a `RetireSlot` that the waiter reads | Use `retire_into` or `arm_retirement_into` with a slot -- [Details](docs/changelog/2026-12.md#the-polled-retirement-path-is-removed-a-retirement-is-read-from-its-slot-euhedral-gpu-2026-12-04) |
@@ -113,6 +114,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2026-12-05 | graph | `breaking` | Breaking | `Clock` is a struct with private state instead of a public enum | [Details](docs/changelog/2026-12.md#clock-is-an-opaque-type-euhedral-graph-2026-12-05) |
 | 2026-12-05 | core | `fix` | None | A clone the lattice closes with frames still queued drops them, so their memory is freed whatever else holds the clone | [Details](docs/changelog/2026-12.md#a-clone-closed-with-frames-still-queued-drops-them-euhedral-core-2026-12-05) |
 | 2026-12-05 | data-structures | `api` | Additive | `QueuedBatch` is new: `QueuedBatch::of(&consumer)` reads a single consumer's length and `next(&mut consumer)` polls at most that many elements | [Details](docs/changelog/2026-12.md#queuedbatch-bounds-a-visit-to-what-was-queued-euhedral-data-structures-2026-12-05) |
 | 2026-12-05 | graph, gpu | `breaking` | Breaking | `LanePool::new`, `typed`, `lane` and `LanePoolBuilder::reserve`, `set`, `build` return `Result<_, ControlError>` instead of panicking, `build` takes `&self`, and `StageGraph` building refuses a stage on a lane outside the pool with `GraphError::Lanes` | Handle or unwrap the `Result` -- [Details](docs/changelog/2026-12.md#lane-pool-and-builder-calls-return-errors-instead-of-panicking-euhedral-graph-euhedral-gpu-2026-12-05) |

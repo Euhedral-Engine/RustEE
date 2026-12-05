@@ -11,8 +11,9 @@
               held values sit behind a lock the test owns"
 )]
 
-#[path = "common/skip.rs"]
-mod skip;
+mod common;
+
+use common::{refill, skip};
 
 use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::impls::DefaultExecutor;
@@ -96,17 +97,6 @@ impl LatticeReceiver for Collect {
     fn on_complete(&self) {}
 
     fn on_error(&self, _: Failure) {}
-}
-
-/// A frame the graph's source holds; else a request of the source, which delivers its
-/// frame to the receiver's queue.
-fn refill(source: &dyn LatticeSource) -> Option<FrameBox> {
-    let mut frame = None;
-    source.pull(&mut |f| frame = Some(f), &mut |_| false, 1);
-    if frame.is_none() {
-        source.request(1);
-    }
-    frame
 }
 
 fn run_frame(frame: FrameBox) {
@@ -272,7 +262,7 @@ fn warm_stages_replay_cached_graphs_and_quanta_run_without_allocating() {
     let deadline = Instant::now() + Duration::from_secs(300);
     let stage_runs = || {
         let stats = cache.stats();
-        stats.directs + stats.records + stats.replays
+        stats.directs + stats.records + stats.rerecords + stats.replays
     };
     // Starts `count` quanta at once (they overlap on the lanes and in the pools) and pumps until all of them retired.
     // A batch has at most `count` runs, frames out at once. With `hold`, nothing is reaped

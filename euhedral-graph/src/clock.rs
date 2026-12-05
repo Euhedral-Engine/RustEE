@@ -11,7 +11,7 @@ use std::sync::Arc;
 use crate::testing::StepClock;
 
 /// A source of the current instant: made with [`wall`](Self::wall) or, under feature `testing`,
-/// [`stepped`](Self::stepped), read with [`now`](Self::now). Cloning shares the same time. Thread safe.
+/// `stepped`, read with [`now`](Self::now). Cloning shares the same time. Thread safe.
 #[derive(Clone, Debug)]
 pub struct Clock(Source);
 

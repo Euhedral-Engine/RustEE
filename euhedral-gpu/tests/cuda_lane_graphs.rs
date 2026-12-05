@@ -5,7 +5,7 @@
 #![allow(
     clippy::disallowed_types,
     clippy::disallowed_methods,
-    reason = "test fixtures: peer threads stand in for the lattice's workers, a Mutex holds the outcome log they fill, and the test waits for the device"
+    reason = "test fixtures: peer threads stand in for the lattice's workers, Mutexes hold the outcome log they fill and what a quantum holds, a Barrier lines up the workers of one key, and the test waits for the device"
 )]
 
 mod common;
@@ -13,13 +13,15 @@ mod common;
 use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::impls::DefaultExecutor;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Mutex, PoisonError};
+use std::sync::{Arc, Barrier, Mutex};
 use std::time::Duration;
 
 use common::cuda_support::{Pinned, device_word, gpu, module, wait_until, zero};
+use common::lock;
 use euhedral_core::frames::{Failure, FrameBox};
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_data_structures::queues::{Consumer, MpmcQueue, Multi, Producer};
+use euhedral_data_structures::sync::ClaimCell;
 use euhedral_gpu::cuda::{CudaGpu, CudaKernel, CudaQueue};
 use euhedral_gpu::{
     Args, Enqueue, Gpu, GpuError, Graph, GraphBody, GraphHold, Lane, LaneEnqueue, LaneStream,
@@ -31,10 +33,6 @@ use euhedral_graph::{
 };
 use euhedral_memory::cuda::DeviceMemory;
 use euhedral_memory::{Backend, Block, LocationId};
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 const QUANTA: usize = 256;
 
@@ -253,7 +251,7 @@ fn overlapping_quanta(window: usize) {
     source
         .clone()
         .add_downstream(Arc::new(Collect(queue.producer())));
-    let inside = Arc::new(AtomicBool::new(false));
+    let inside = Arc::new(ClaimCell::new(()));
     let done = Arc::new(AtomicBool::new(false));
     let workers: Vec<_> = (0..4)
         .map(|_| {

@@ -10,13 +10,14 @@
 
 pub mod skip;
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Instant;
 
 use euhedral_core::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::generics::{AbstractExecutor, LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_core::impls::{DefaultExecutor, FrameFactory};
+use euhedral_data_structures::sync::ClaimCell;
 use euhedral_gpu::{Args, Gpu, GpuError, Lane, LaneEnqueue, Launch};
 use euhedral_graph::{
     Clock, ControlError, Deferrable, LaneId, LanePool, Marker, RetireSlot, Wait, WorkPool,
@@ -27,22 +28,21 @@ pub fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// What a lattice does with a source one worker at a time: a worker that finds another inside drops its demand and
-/// returns `None`; else a frame the source holds, or a request of it.
-pub fn refill_alone(source: &dyn LatticeSource, inside: &AtomicBool) -> Option<FrameBox> {
-    if inside
-        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        return None;
-    }
+/// A frame the source holds; else a request of it, which delivers its frame to the receiver's queue.
+pub fn refill(source: &dyn LatticeSource) -> Option<FrameBox> {
     let mut frame = None;
     source.pull(&mut |f| frame = Some(f), &mut |_| false, 1);
     if frame.is_none() {
         source.request(1);
     }
-    inside.store(false, Ordering::Release);
     frame
+}
+
+/// `refill` as a lattice lets a worker in: one at a time. A worker that finds another inside drops its demand and
+/// gets `None`.
+pub fn refill_alone(source: &dyn LatticeSource, inside: &ClaimCell<()>) -> Option<FrameBox> {
+    let _one = inside.try_claim()?;
+    refill(source)
 }
 
 pub type Kern<L> = <<L as Lane>::Gpu as Gpu>::Kernel;

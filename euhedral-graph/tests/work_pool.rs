@@ -996,7 +996,7 @@ mod lattice {
     }
 
     #[test]
-    fn the_lattice_lets_go_of_every_source_once_the_pool_completes_and_the_lattice_closes() {
+    fn the_lattice_lets_go_of_every_source_once_the_pool_completes() {
         let kit = Kit::new();
         let lattice = start_lattice();
         let pool = WorkPool::attached(&lattice, kit.spec(3, 0, Clock::wall())).unwrap();
@@ -1010,6 +1010,10 @@ mod lattice {
         assert_eq!(kit.next(), Ev::Finally(1));
         pool.complete();
         lattice.close();
+        assert!(
+            pool.sources().iter().all(|s| Arc::strong_count(s) == 1),
+            "the lattice still holds a source of the completed pool"
+        );
         drop(pool);
         assert!(
             sources.iter().all(|source| source.upgrade().is_none()),

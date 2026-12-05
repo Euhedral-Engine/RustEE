@@ -5,7 +5,7 @@
 #![allow(
     clippy::disallowed_types,
     clippy::disallowed_methods,
-    reason = "test fixtures: peer threads stand in for the lattice's workers, a Mutex holds the outcome log they fill, and the test sleeps between looks"
+    reason = "test fixtures: peer threads stand in for the lattice's workers, Mutexes hold the outcome log they fill, the markers a lane gave and what a quantum holds, and the test sleeps between looks"
 )]
 
 mod common;
@@ -13,14 +13,16 @@ mod common;
 use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::impls::DefaultExecutor;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::cuda_support::{Pinned, device_word, gpu, module, wait_until};
+use common::lock;
 use euhedral_core::frames::Failure;
 use euhedral_core::frames::FrameBox;
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_data_structures::queues::{Consumer, MpmcQueue, Multi, Producer};
+use euhedral_data_structures::sync::ClaimCell;
 use euhedral_gpu::cuda::{CudaKernel, CudaQueue};
 use euhedral_gpu::{
     Args, GpuError, Lane, LaneEnqueue, LaneStream, Launch, Module, SharedLanes, StreamOptions,
@@ -30,10 +32,6 @@ use euhedral_graph::{
     Clock, DEFAULT_RETRY_BACKSTOP, EdgeKind, GraphRuntime, LaneControl, LaneId, QuantumOutcome,
     RetireSlot, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageSpec, Submitted,
 };
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 fn lanes(gpu: &Arc<euhedral_gpu::cuda::CudaGpu>, count: usize) -> SharedLanes<CudaQueue> {
     let names = ["a", "b", "c", "d"];
@@ -274,7 +272,7 @@ fn stages_submit_on_their_lanes_and_the_boundary_covers_both() {
     source
         .clone()
         .add_downstream(Arc::new(Collect(queue.producer())));
-    let inside = Arc::new(AtomicBool::new(false));
+    let inside = Arc::new(ClaimCell::new(()));
     let done = Arc::new(AtomicBool::new(false));
     let workers: Vec<_> = (0..4)
         .map(|_| {
@@ -484,7 +482,7 @@ fn what_stages_hold_is_released_by_their_hooks_once_per_quantum() {
     source
         .clone()
         .add_downstream(Arc::new(Collect(queue.producer())));
-    let inside = Arc::new(AtomicBool::new(false));
+    let inside = Arc::new(ClaimCell::new(()));
     let done = Arc::new(AtomicBool::new(false));
     let workers: Vec<_> = (0..4)
         .map(|_| {
