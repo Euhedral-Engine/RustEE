@@ -18,6 +18,7 @@ use euhedral_core::generics::{
     DownstreamSlot, FrameSink, LatticeReceiver, LatticeSource, SourceCell,
 };
 use euhedral_core::impls::{FrameManager, Recycler};
+use euhedral_data_structures::atomics::{ClosableCount, Leaving};
 use euhedral_data_structures::queues::{
     Consumer, Multi, PointerMpmcQueue, PointerMpscQueue, PointerSlot, Producer, Single,
 };
@@ -1340,7 +1341,8 @@ pub struct StreamSourceHandle {
     downstream: DownstreamSlot,
     demand: AtomicU64,
     closed: AtomicBool,
-    queued: AtomicUsize,
+    /// Offers entered and frames queued; the sign bit is set once the source has ended or been completed, for good.
+    queued: ClosableCount,
     capacity: usize,
     producer: Producer<FrameBox, Multi, PointerSlot<FrameBox>>,
     local: SourceCell<StreamSourceLocal>,
@@ -1363,7 +1365,7 @@ impl StreamSourceHandle {
             downstream: DownstreamSlot::new(),
             demand: AtomicU64::new(0),
             closed: AtomicBool::new(false),
-            queued: AtomicUsize::new(0),
+            queued: ClosableCount::new(),
             capacity: cap,
             producer: queue.producer(),
             local: SourceCell::new(StreamSourceLocal {
@@ -1381,10 +1383,11 @@ impl StreamSourceHandle {
         self.token
     }
 
-    /// Returns `true` when the bounded ready queue currently has no free slots.
+    /// Returns `true` when the bounded ready queue currently has no free slots. During a drain it may read `true`
+    /// until the drain's visit ends.
     #[inline]
     pub fn is_full(&self) -> bool {
-        self.queued.load(Ordering::Acquire) >= self.capacity
+        self.queued.count() as usize >= self.capacity
     }
 
     /// Returns `true` once the producer has called [`finish`](Self::finish) or
@@ -1407,14 +1410,14 @@ impl StreamSourceHandle {
     /// immediately if downstream already has banked demand (`SE-1`).
     ///
     /// Returns `Err(frame)` untouched when the bounded queue is full or the source is finished or
-    /// complete.
+    /// complete. A frame accepted while the source finishes is delivered before it ends; an enqueue racing a forced
+    /// [`complete`](LatticeSource::complete) may be accepted and then dropped with the queue.
     #[inline]
     pub fn enqueue(&self, frame: FrameBox) -> Result<(), FrameBox> {
         if self.closed.load(Ordering::Acquire) || self.downstream.is_complete() {
             return Err(frame);
         }
-        self.producer.offer(frame)?;
-        self.queued.fetch_add(1, Ordering::AcqRel);
+        self.offer_counted(frame)?;
         // Dekker `SeqCst` fence pairing with `deliver_ready()`'s `release_seq_cst()` so a
         // concurrent `request(n)` and `enqueue()` can never strand a ready frame.
         fence(Ordering::SeqCst);
@@ -1434,12 +1437,41 @@ impl StreamSourceHandle {
         if self.closed.load(Ordering::Acquire) || self.downstream.is_complete() {
             return Err(frame);
         }
-        self.producer.offer(frame)?;
-        self.queued.fetch_add(1, Ordering::AcqRel);
+        self.offer_counted(frame)?;
         self.closed.store(true, Ordering::Release);
         fence(Ordering::SeqCst);
         let _ = self.deliver_ready();
         Ok(())
+    }
+
+    /// Counts the offer in and queues `frame`, or hands it back untouched when the source has ended or the queue is
+    /// full. An offer counted in before the source ends is delivered first; one after is refused.
+    fn offer_counted(&self, frame: FrameBox) -> Result<(), FrameBox> {
+        if !self.queued.enter() {
+            return Err(frame);
+        }
+        let entered = Leaving::new(&self.queued);
+        entered.add(1);
+        match self.producer.offer(frame) {
+            Ok(()) => {
+                entered.keep();
+                Ok(())
+            }
+            Err(frame) => {
+                drop(entered);
+                self.end_after_refusal();
+                Err(frame)
+            }
+        }
+    }
+
+    /// Ends the source if a `finish` that ran while a refused offer was entering left the end to it: that `finish`
+    /// saw the offer's entry and could not end the source.
+    fn end_after_refusal(&self) {
+        fence(Ordering::SeqCst);
+        if self.closed.load(Ordering::SeqCst) {
+            self.deliver_ready();
+        }
     }
 
     /// Returns the currently banked frame demand requested by downstream.
@@ -1464,6 +1496,7 @@ impl StreamSourceHandle {
             let Some(mut local) = self.local.try_enter() else {
                 break;
             };
+            let removed = Leaving::new(&self.queued);
             if let Some(downstream) = self.downstream.receiver() {
                 loop {
                     let current = self.demand.load(Ordering::Acquire);
@@ -1474,7 +1507,7 @@ impl StreamSourceHandle {
                     let Some(frame) = next else {
                         break;
                     };
-                    self.queued.fetch_sub(1, Ordering::AcqRel);
+                    removed.add(1);
                     if current != u64::MAX {
                         let _ = self
                             .demand
@@ -1490,8 +1523,10 @@ impl StreamSourceHandle {
                     total_delivered += 1;
                 }
             }
+            removed.leave_now();
             let drained_empty = local.peeked.is_none() && local.consumer.is_empty();
-            if self.closed.load(Ordering::Acquire) && drained_empty {
+            if self.closed.load(Ordering::Acquire) && drained_empty && self.queued.close_if_empty()
+            {
                 self.downstream.complete();
             }
             let has_peeked = local.peeked.is_some();
@@ -1502,7 +1537,12 @@ impl StreamSourceHandle {
                 break;
             }
             let has_queued = has_peeked || !self.producer.is_empty();
-            let should_finish = self.closed.load(Ordering::SeqCst) && !has_queued;
+            let should_finish = self.closed.load(Ordering::SeqCst)
+                && !has_queued
+                // `count` masks the closed bit, so a closed source with no entries left reads zero too: `is_closed`
+                // keeps an ended source from taking another pass.
+                && !self.queued.is_closed()
+                && self.queued.count() == 0;
             let should_deliver = has_queued
                 && self.demand.load(Ordering::SeqCst) > 0
                 && self.downstream.receiver().is_some();
@@ -1532,6 +1572,7 @@ impl LatticeSource for StreamSourceHandle {
         let Some(mut local) = self.local.try_enter() else {
             return 0;
         };
+        let removed = Leaving::new(&self.queued);
         let mut pulled = 0u64;
         while pulled < demand {
             let next = local.peeked.take().or_else(|| local.consumer.poll());
@@ -1542,13 +1583,15 @@ impl LatticeSource for StreamSourceHandle {
                 local.peeked = Some(frame);
                 break;
             }
-            self.queued.fetch_sub(1, Ordering::AcqRel);
+            removed.add(1);
             consumer(frame);
             pulled += 1;
         }
+        removed.leave_now();
         if self.closed.load(Ordering::Acquire)
             && local.peeked.is_none()
             && local.consumer.is_empty()
+            && self.queued.close_if_empty()
         {
             self.downstream.complete();
         }
@@ -1590,6 +1633,7 @@ impl LatticeSource for StreamSourceHandle {
 
     fn complete(&self) {
         self.closed.store(true, Ordering::Release);
+        self.queued.close();
         self.downstream.complete();
     }
 
@@ -1997,6 +2041,10 @@ pub fn checkout_http_frame_reuse_headers<D, C: HttpService>(
         )
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/frame/stream_source.rs"]
+mod stream_source;
 
 #[cfg(test)]
 mod tests {
