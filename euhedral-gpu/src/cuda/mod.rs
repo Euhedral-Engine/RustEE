@@ -197,12 +197,6 @@ impl CudaGpu {
         }
     }
 
-    /// A test hook (feature `test-hooks`): poisons the device as an observed fault would.
-    #[cfg(feature = "test-hooks")]
-    pub fn poison_for_test(&self, what: &str) {
-        note_unrecoverable(&self.poison, &GpuError::Invalid(what.into()));
-    }
-
     /// As [`check`](Self::check), for a call whose failure leaves the device unusable whatever the code: the device
     /// is poisoned with it.
     pub(crate) fn fail(&self, call: &'static str, code: i32) -> GpuError {

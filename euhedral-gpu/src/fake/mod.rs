@@ -5,7 +5,7 @@
 //! run on a bounds-checked fake memory; a kernel fault poisons the device once the host observes it (a marker query, a
 //! retirement's status, a submission), as a CUDA fault does; work behind it never runs and its markers never complete,
 //! while every retirement armed on the faulting stream still delivers exactly one outcome carrying the fault's error
-//! status (both owned-stream tickets/listeners and shared-lane `RetireSlot`s).
+//! status (both owned-stream tickets and shared-lane `RetireSlot`s).
 //!
 //! Two simplifications, both the worse case for a caller. A wait on a marker of a faulted lane never ends, where a real
 //! driver may instead finish the waiting stream's callbacks with an error status. And a submission, a marker or a wait on
