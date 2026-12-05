@@ -131,6 +131,7 @@ dependencies = [
  "euhedral-hardware-utils",
  "euhedral-hashing",
  "log",
+ "loom",
 ]
 
 [[package]]

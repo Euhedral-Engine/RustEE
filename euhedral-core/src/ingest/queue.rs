@@ -1,3 +1,6 @@
+mod entries;
+
+use self::entries::Entries;
 use super::IngestSink;
 use crate::frames::{FrameBox, FrameError};
 use crate::generics::{
@@ -12,6 +15,7 @@ use euhedral_data_structures::queues::queue::{Multi, Single};
 use euhedral_data_structures::sync::{ClaimCell, ClaimGuard, HotScope};
 use std::any::Any;
 use std::cell::Cell;
+use std::mem;
 use std::num::NonZeroUsize;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
@@ -52,7 +56,7 @@ pub(super) trait Owner: Send + Sync {
 /// a worker that entered from a pull must not push, so the request stays pending, with its demand banked, for the next
 /// `request`.
 ///
-/// Lifecycle calls set atomics and try the claim once: `close` sets `publication_closed` and
+/// Lifecycle calls set atomics and try the claim once: `close` closes the entry count and
 /// completes the downstream slot, a kill sets the owner's kill switch, and `clear` sets
 /// `clear_requested`. A holder applies them as it lets go (`drain_finished`), and the next
 /// `request` or `pull` otherwise. `Drop` finishes what is still queued.
@@ -69,7 +73,8 @@ pub(crate) struct QueueSource {
     /// A `clear` waiting for whoever holds the queue.
     clear_requested: AtomicBool,
     finish: AtomicBool,
-    publication_closed: AtomicBool,
+    /// Offers entered and frames still queued; its sign says whether publication has closed.
+    entries: Entries,
     ending: Ending,
     owner: OnceLock<Weak<dyn Owner>>,
     this: Weak<QueueSource>,
@@ -87,7 +92,7 @@ impl QueueSource {
             request_pending: AtomicBool::new(false),
             clear_requested: AtomicBool::new(false),
             finish: AtomicBool::new(false),
-            publication_closed: AtomicBool::new(false),
+            entries: Entries::new(),
             ending,
             owner: OnceLock::new(),
             this: this.clone(),
@@ -110,7 +115,8 @@ impl QueueSource {
         self.queue.partitions()
     }
 
-    /// Queues `frame` with `offer`, unless publication has closed.
+    /// Queues `frame` with `offer`, unless publication has closed. The entry is counted first, and left again if
+    /// the offer refuses or panics, so the count never stays above the frames queued.
     #[inline]
     fn publish(
         &self,
@@ -118,14 +124,16 @@ impl QueueSource {
         offer: impl FnOnce(&FrameProducer, FrameBox) -> Result<(), FrameBox>,
     ) -> Result<(), FrameBox> {
         let _hot = HotScope::enter();
-        if self.publication_closed.load(Ordering::Acquire) {
+        if !self.entries.enter() {
             return Err(frame);
         }
+        let entered = Entered(&self.entries);
         offer(&self.producer, frame)?;
-        // Closing does not wait for publishers: a frame queued as the sink closes is seen either by
+        mem::forget(entered);
+        // A forced close does not wait for publishers: a frame queued as the sink closes is seen either by
         // the drain after the close, or by its publisher here.
         fence(Ordering::SeqCst);
-        if self.publication_closed.load(Ordering::Acquire)
+        if self.entries.is_closed()
             && let Some(owner) = self.owner()
         {
             owner.drain_finished(self);
@@ -196,7 +204,7 @@ impl QueueSource {
 
     /// Closes publication and completes the source, leaving what is queued.
     pub(super) fn close(&self) {
-        self.publication_closed.store(true, Ordering::SeqCst);
+        self.entries.close();
         fence(Ordering::SeqCst);
         // Java forgets the demand (`lazySet(0)`) before it tells the receiver.
         self.demand.store(0, Ordering::Release);
@@ -228,7 +236,8 @@ impl QueueSource {
         }
     }
 
-    /// Completes the source once the queue has drained, as its [`Ending`] says.
+    /// Completes the source once the queue has drained, as its [`Ending`] says. The source ends only when no offer
+    /// is in: one that entered first is delivered, then the source ends.
     pub(super) fn finish(&self) {
         self.finish.store(true, Ordering::Release);
     }
@@ -237,7 +246,7 @@ impl QueueSource {
     fn should_end(&self, delivered: u64) -> bool {
         self.finish.load(Ordering::Acquire)
             && (delivered == 0 || self.ending == Ending::Exhausted)
-            && self.queue.is_empty()
+            && self.entries.close_if_empty()
     }
 
     /// The queue, unless a drain holds it.
@@ -255,7 +264,7 @@ impl QueueSource {
             let Some(mut consumer) = self.try_hold() else {
                 break;
             };
-            Self::drain_catching(&mut consumer, &mut consume, &mut panicked);
+            self.drain_catching(&mut consumer, &mut consume, &mut panicked);
             // The release is ordered before the emptiness check, so a frame published behind the
             // drain is seen here, or its publisher takes the claim.
             consumer.release_seq_cst();
@@ -274,15 +283,19 @@ impl QueueSource {
 
     /// Hands every queued frame to `consume`, keeping the first panic and going on.
     fn drain_catching(
+        &self,
         consumer: &mut Consumer,
         mut consume: impl FnMut(FrameBox),
         panicked: &mut Option<Box<dyn Any + Send>>,
     ) {
+        let mut removed = 0_u64;
         consumer.drain_all(|frame| {
+            removed += 1;
             if let Err(panic) = panic::catch_unwind(AssertUnwindSafe(|| consume(frame))) {
                 panicked.get_or_insert(panic);
             }
         });
+        self.entries.leave(removed);
     }
 
     /// Cancels every queued frame. A drain that holds the queue cancels them when it lets go, so the
@@ -306,7 +319,7 @@ impl QueueSource {
                 break;
             };
             if self.clear_requested.swap(false, Ordering::SeqCst) {
-                Self::drain_catching(
+                self.drain_catching(
                     &mut consumer,
                     |frame| frame.do_finally_with_error(FrameError::Cancelled),
                     &mut panicked,
@@ -376,6 +389,7 @@ impl QueueSource {
                     // Accounted before the claim is released, so the next holder cannot
                     // over-deliver.
                     self.take_demand(delivered);
+                    self.entries.leave(pushed.get());
                     consumer.release_seq_cst();
                     Some(delivered)
                 }
@@ -409,20 +423,27 @@ impl QueueSource {
         let Some(queue) = self.try_hold() else {
             return 0;
         };
+        // Counted before each hand-over, so a consumer that panics still counts: the frame left the queue.
+        let removed = Cell::new(0_u64);
         let mut guard = PullDrainGuard {
             source: self,
             queue: Some(queue),
+            removed: &removed,
         };
         let pulled = guard
             .queue
             .as_mut()
             .expect("held until disarmed")
             .drain_while(
-                consumer,
+                |frame| {
+                    removed.set(removed.get() + 1);
+                    consumer(frame);
+                },
                 |frame| self.downstream.is_complete() || stop(frame),
                 demand,
             );
         let queue = guard.queue.take().expect("held until disarmed");
+        self.entries.leave(removed.get());
         queue.release_seq_cst();
         // The tail of a pull is lifecycle work only: the waiting `clear` and the owner's hook. It serves no request and
         // pushes nothing (a worker that entered from a pull must not push): a request refused the queue while this pull
@@ -460,6 +481,7 @@ impl Drop for RequestDrainGuard<'_> {
             // What was pushed is off the demand, so a later holder pushes no more than was asked
             // for.
             self.source.take_demand(self.pushed.get());
+            self.source.entries.leave(self.pushed.get());
             consumer.release_seq_cst();
             let _ = panic::catch_unwind(AssertUnwindSafe(|| self.source.drain_finished()));
         }
@@ -471,14 +493,25 @@ impl Drop for RequestDrainGuard<'_> {
 struct PullDrainGuard<'a> {
     source: &'a QueueSource,
     queue: Option<ClaimGuard<'a, Consumer>>,
+    removed: &'a Cell<u64>,
 }
 
 impl Drop for PullDrainGuard<'_> {
     fn drop(&mut self) {
         if let Some(queue) = self.queue.take() {
+            self.source.entries.leave(self.removed.get());
             queue.release_seq_cst();
             let _ = panic::catch_unwind(AssertUnwindSafe(|| self.source.drain_finished()));
         }
+    }
+}
+
+/// An offer's entry, left again if the offer refuses or panics before the frame is queued.
+struct Entered<'a>(&'a Entries);
+
+impl Drop for Entered<'_> {
+    fn drop(&mut self) {
+        self.0.leave(1);
     }
 }
 
@@ -577,7 +610,8 @@ impl QueueIngestSink {
         self.source.partitions()
     }
 
-    /// Queues `frame` in a random partition, or hands it back once the sink has completed.
+    /// Queues `frame` in a random partition, or hands it back untouched once the sink has completed. While the sink
+    /// completes gracefully an offer is accepted until it has really ended, and handed back after.
     #[inline]
     pub fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
         self.source.offer(frame)
@@ -616,7 +650,7 @@ impl QueueIngestSink {
     }
 
     /// Completes the sink once the lattice has drained the queue. Frames may still be published
-    /// until then.
+    /// until then: an accepted frame is always delivered, and an offer after the end is handed back untouched.
     pub fn complete_gracefully(&self) {
         self.source.finish();
     }
@@ -627,7 +661,8 @@ impl IngestSink for QueueIngestSink {
         self.source.clone()
     }
 
-    /// Stops publication and detaches from the lattice; queued frames stay until cleared.
+    /// Stops publication and detaches from the lattice; queued frames stay until cleared. An offer racing it may be
+    /// accepted and then cancelled with the queue.
     fn complete(&self) {
         // Completing is lifecycle work, also when a frame does it.
         let _cold = HotScope::leave();
@@ -641,3 +676,7 @@ impl IngestSink for QueueIngestSink {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/ingest/queue/race.rs"]
+mod race;
