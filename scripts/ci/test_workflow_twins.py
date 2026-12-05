@@ -12,6 +12,7 @@ On GitHub the workspace job's Windows leg and `bazel-windows` (the Bazel test on
 the Windows runner's `windows-workspace` and `windows-bazel` jobs run them, and no job calls a workflow or reads a secret.
 """
 
+import ast
 import copy
 import glob
 import json
@@ -1068,6 +1069,49 @@ class Gitea(unittest.TestCase):
                         self.assertTrue(found[2].startswith(" -I "), line)
             self.assertGreaterEqual(seen, 10)
 
+    def test_the_changes_job_names_no_tool_by_a_bare_name(self):
+        # `changes` decides what runs, and the PATH of the Gitea image leads through /cache, which earlier jobs can write:
+        # every run step there sets the system PATH and calls python3 by its system path; nothing in it calls git, cargo,
+        # mise or rustup by name (affected.py reads the Cargo.toml files and runs /usr/bin/git).
+        bare = re.compile(r"(?<![\w/.$-])(python3?|git|cargo|mise|rustc|rustup)(?![\w.-])")
+        for doc in (GITEA, GITHUB):
+            for step in doc["jobs"]["changes"]["steps"]:
+                if "run" not in step:
+                    continue
+                code = "\n".join(line for line in step["run"].splitlines() if not line.lstrip().startswith("#"))
+                self.assertIsNone(bare.search(code), f"{step['name']}: {bare.search(code)}")
+        for step in GITEA["jobs"]["changes"]["steps"]:
+            if "run" in step:
+                self.assertEqual(step.get("env", {}).get("PATH"), "/usr/bin:/bin", step["name"])
+        self.assertEqual([s["name"] for s in GITEA["jobs"]["changes"]["steps"] if MISE_TOOLCHAIN_STEP == s.get("name")], [])
+
+    def test_the_scripts_the_changes_job_runs_start_no_tool_by_a_bare_name(self):
+        for script in ("affected.py", "merge_push.py"):
+            with open(os.path.join(HERE, script)) as f:
+                tree = ast.parse(f.read())
+            STARTERS = {"subprocess." + f for f in ("run", "Popen", "call", "check_call", "check_output")}
+            calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and ast.unparse(n.func) in STARTERS]
+            self.assertTrue(calls, script)
+            for call in calls:
+                command = call.args[0]
+                first = command.elts[0] if isinstance(command, ast.List) else command
+                self.assertFalse(isinstance(first, ast.Constant) and "/" not in first.value, f"{script}:{call.lineno}")
+
+    def test_every_python3_in_the_workflows_is_the_isolated_system_python(self):
+        runs_of = []
+        for path in sorted(glob.glob(os.path.join(ROOT, ".gitea/workflows/*.y*ml")) + glob.glob(os.path.join(ROOT, ".github/workflows/*.y*ml"))):
+            doc = load(os.path.relpath(path, ROOT))
+            runs_of += [(path, s["run"]) for job in doc["jobs"].values() for s in job.get("steps", []) if "run" in s]
+        seen = 0
+        for path, run in runs_of:
+            for line in run.splitlines():
+                if line.lstrip().startswith("#"):
+                    continue
+                for found in re.finditer(r"(\S*)python3(\S*)\s*(\S*)", line):
+                    seen += 1
+                    self.assertEqual(found.groups(), ("/usr/bin/", "", "-I"), f"{path}: {line}")
+        self.assertGreaterEqual(seen, 20)
+
     def test_no_checkout_leaves_the_token_in_the_clone(self):
         paths = sorted(glob.glob(os.path.join(ROOT, ".gitea/workflows/*.y*ml")) + glob.glob(os.path.join(ROOT, ".github/workflows/*.y*ml")))
         self.assertGreaterEqual(len(paths), 3)
@@ -1280,7 +1324,7 @@ class Bazel(unittest.TestCase):
                 "name": "The vendored euhedral_build is the published one (gitea)",
                 "run": 'test -d /registry/modules/euhedral_build || '
                 '{ echo "the registry copy is not mounted at /registry"; exit 1; }\n'
-                'python3 -I scripts/ci/check_vendored_module.py /registry .\n',
+                '/usr/bin/python3 -I scripts/ci/check_vendored_module.py /registry .\n',
             },
         ] + BAZEL_STEPS
         github = [

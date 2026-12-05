@@ -54,7 +54,7 @@ def fetch(url, token):
 
 
 def run_git(*args):
-    return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout.strip()
+    return subprocess.run([GIT, *args], check=True, capture_output=True, text=True).stdout.strip()
 
 
 def merged_pull_request(answer, sha, base="main"):

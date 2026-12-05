@@ -70,8 +70,10 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
-      # `cargo metadata` of the runner's own toolchain is all the script needs.
+      # The image's own tools, by path and PATH: this job installs no toolchain (affected.py reads the Cargo.toml files).
       - name: Test the scripts
+        env:
+          PATH: /usr/bin:/bin
         run: |
           /usr/bin/python3 -I scripts/ci/test_affected.py
           /usr/bin/python3 -I scripts/ci/test_miri_build.py
@@ -85,6 +87,7 @@ jobs:
       - name: Compute the affected crates
         id: affected
         env:
+          PATH: /usr/bin:/bin
           EVENT: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
           BEFORE: ${{ github.event.before }}
@@ -368,10 +371,10 @@ jobs:
       - name: Build Miri's sysroot and the tests
         run: |
           cargo miri setup
-          python3 scripts/ci/miri_build.py --matrix "$MATRIX" > miri-build.sh
+          /usr/bin/python3 -I scripts/ci/miri_build.py --matrix "$MATRIX" > miri-build.sh
           bash -ex miri-build.sh
           # A name in a shard that no test has (a renamed test) would silently drop it from the run.
-          python3 scripts/ci/miri_build.py --check-names --matrix "$MATRIX"
+          /usr/bin/python3 -I scripts/ci/miri_build.py --check-names --matrix "$MATRIX"
 
       # The commit the build is of: a shard refuses a build that is not of its own checkout. The Cargo registry index
       # (and crate archive cache when present) travels with target/miri and the sysroot so every shard runs offline.

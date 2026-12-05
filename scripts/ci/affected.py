@@ -2,8 +2,9 @@
 """Which workspace crates does a change affect?
 
 A crate is affected when one of its files changed, or when it depends (transitively, through a normal, dev or
-build path dependency) on an affected crate. Layers below a change are not affected. The graph is read from
-`cargo metadata --format-version 1 --no-deps`, never hard-coded.
+build path dependency) on an affected crate. Layers below a change are not affected. The graph is read from the
+workspace's Cargo.toml files, never hard-coded, and with no tool run from the job's PATH but git, by its system path
+(a workspace the reader does not understand, such as a glob in `members` or an inherited dependency, is an error).
 
 Everything is affected when a root build file changed (see EVERYTHING), when a file belongs to no crate and is not
 documentation or a known CI file (so an unknown file is never silently skipped), or when `--all` is given or the
@@ -38,7 +39,7 @@ whole-line `//`, `///` or `//!` comment that begins in code (not inside a string
 no `/*` or `*/`. A file where any doc line, old or new, has a fence marker or leading whitespace (also after `>`) of a
 tab or four spaces may hold a doctest: none of its doc lines count as comments. Code: a trailing comment, any `/*` or
 `*/`, an added, deleted or renamed file, an unreadable diff, a file with a `doc = ...` attribute, a `build.rs`, a file whose
-name ends a string literal in a file that uses an `include!` macro, and a file another crate's BUILD file names as data.
+name ends a string literal argument of an `include!`, `include_str!` or `include_bytes!` call, and a file another crate's BUILD file names as data.
 `--files` carries no diff, so every file there is code. A crate with any code change is affected as above, not lint only.
 Limit: the line scan is a small lexer, not a parser (a macro that turns a comment into tokens is not seen).
 
@@ -74,6 +75,10 @@ import os
 import re
 import subprocess
 import sys
+import tomllib
+
+# The image's own git, by path: the changes job's PATH may lead through a directory an earlier job could write.
+GIT = "/usr/bin/git"
 
 # A change to any of these affects every crate. Patterns match the repo-relative path.
 EVERYTHING = [
@@ -132,6 +137,21 @@ def matches(path, patterns):
     return any(fnmatch.fnmatchcase(path, p) for p in patterns)
 
 
+DEPENDENCY_TABLES = ("dependencies", "dev-dependencies", "build-dependencies", "dev_dependencies", "build_dependencies")
+
+
+def read_manifest(directory):
+    with open(os.path.join(directory, "Cargo.toml"), "rb") as f:
+        return tomllib.load(f)
+
+
+def dependency_entries(manifest):
+    """Every dependency a manifest declares: the plain tables and those under `[target.<cfg>]`."""
+    for scope in (manifest, *manifest.get("target", {}).values()):
+        for table in DEPENDENCY_TABLES:
+            yield from scope.get(table, {}).values()
+
+
 class Graph:
     """The workspace's crates: name -> directory (repo-relative, `` for the root), name -> dependencies, and the files
     outside a crate that a crate's targets read (repo-relative path -> the crates whose BUILD file names it)."""
@@ -142,37 +162,34 @@ class Graph:
         self.data = data or {}
 
     @classmethod
-    def from_metadata(cls, metadata):
-        root = os.path.realpath(metadata["workspace_root"])
-        members = set(metadata["workspace_members"])
-        packages = [p for p in metadata["packages"] if p["id"] in members]
-
-        def rel(path):
-            return os.path.relpath(os.path.realpath(path), root).replace(os.sep, "/")
-
-        by_dir = {rel(os.path.dirname(p["manifest_path"])): p["name"] for p in packages}
-        dirs = {name: d for d, name in by_dir.items()}
-        deps = {}
-        for p in packages:
-            found = set()
-            for dep in p["dependencies"]:
-                if dep.get("path") is not None:
-                    target = by_dir.get(rel(dep["path"]))
-                    if target is not None and target != p["name"]:
-                        found.add(target)
-            deps[p["name"]] = found
-        return cls(dirs, deps)
-
-    @classmethod
     def load(cls, root):
-        out = subprocess.run(
-            ["cargo", "metadata", "--format-version", "1", "--no-deps"],
-            cwd=root,
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout
-        graph = cls.from_metadata(json.loads(out))
+        """The graph of the workspace whose Cargo.toml is in `root`, read from the manifests. A form it does not read
+        (a member glob, `workspace.dependencies`, a dependency inherited with `workspace = true`) raises ValueError."""
+        root = os.path.realpath(root)
+        manifest = read_manifest(root)
+        workspace = manifest.get("workspace", {})
+        members = workspace.get("members", [])
+        if "package" in manifest or "dependencies" in workspace or not members:
+            raise ValueError("Cargo.toml: expected a virtual workspace with explicit members and no workspace.dependencies")
+        by_dir, manifests = {}, {}
+        for member in members:
+            if GLOB_CHARS.search(member):
+                raise ValueError(f"Cargo.toml: the member {member!r} is a glob")
+            path = os.path.normpath(member).replace(os.sep, "/")
+            manifests[path] = read_manifest(os.path.join(root, path))
+            by_dir[path] = manifests[path]["package"]["name"]
+        deps = {name: set() for name in by_dir.values()}
+        for path, member in manifests.items():
+            for dep in dependency_entries(member):
+                if not isinstance(dep, dict):
+                    continue
+                if dep.get("workspace"):
+                    raise ValueError(f"{path}/Cargo.toml: a dependency inherited with `workspace = true`")
+                if "path" in dep:
+                    target = by_dir.get(os.path.normpath(os.path.join(path, dep["path"])).replace(os.sep, "/"))
+                    if target is not None and target != by_dir[path]:
+                        deps[by_dir[path]].add(target)
+        graph = cls({name: path for path, name in by_dir.items()}, deps)
         graph.data = data_inputs(root, graph.dirs)
         return graph
 
@@ -343,15 +360,17 @@ def starts_raw(text, i):
     return not ident(i - 1) or (text[i - 1] in "bc" and not ident(i - 2))
 
 
-def code_line_starts(text):
-    """starts[n - 1]: whether line n of `text` (split on newlines, as git does) begins in code, not inside a string
-    (plain, byte or raw with any number of `#`) or a nested block comment."""
-    starts, i, n = [True], 0, len(text)
-    mode, depth, hashes = "code", 0, 0
+def lex(text):
+    """The events of a small Rust lexer over `text`: ("newline", began_in_code) for each newline, where the line that
+    ends is not inside a string (plain, byte or raw with any number of `#`) or a nested block comment; ("string", body)
+    for each string literal, its raw text between the quotes; ("code", char) for every other character outside a comment
+    and a char literal."""
+    i, n = 0, len(text)
+    mode, depth, hashes, start = "code", 0, 0, 0
     while i < n:
         c = text[i]
         if c == "\n":
-            starts.append(mode == "code")
+            yield "newline", mode == "code"
             i += 1
         elif mode == "block":
             if text.startswith("/*", i):
@@ -365,25 +384,31 @@ def code_line_starts(text):
             if c == "\\" and text[i + 1 : i + 2] != "\n":
                 i += 2
             else:
-                mode = "str" if c != '"' else "code"
+                if c == '"':
+                    mode = "code"
+                    yield "string", text[start:i]
                 i += 1
         elif mode == "raw":
             end = c == '"' and text.startswith("#" * hashes, i + 1)
-            mode, i = ("code", i + 1 + hashes) if end else ("raw", i + 1)
+            if end:
+                mode = "code"
+                yield "string", text[start:i]
+            i += 1 + hashes if end else 1
         elif text.startswith("//", i):
             end = text.find("\n", i)
             i = n if end < 0 else end
         elif text.startswith("/*", i):
             mode, depth, i = "block", 1, i + 2
         elif c == '"':
-            mode, i = "str", i + 1
+            mode, start, i = "str", i + 1, i + 1
         elif c == "r" and starts_raw(text, i):
             j = i + 1
             while text[j : j + 1] == "#":
                 j += 1
             if text[j : j + 1] == '"':
-                mode, hashes, i = "raw", j - i - 1, j + 1
+                mode, hashes, start, i = "raw", j - i - 1, j + 1, j + 1
             else:
+                yield "code", c
                 i += 1
         elif c == "'":
             if text[i + 1 : i + 2] == "\\":
@@ -392,8 +417,14 @@ def code_line_starts(text):
             else:
                 i += 3 if text[i + 2 : i + 3] == "'" else 1  # a char literal, else a lifetime
         else:
+            yield "code", c
             i += 1
-    return starts
+
+
+def code_line_starts(text):
+    """starts[n - 1]: whether line n of `text` (split on newlines, as git does) begins in code, not inside a string
+    (plain, byte or raw with any number of `#`) or a nested block comment."""
+    return [True] + [value for kind, value in lex(text) if kind == "newline"]
 
 
 def indented(body):
@@ -467,38 +498,65 @@ def is_comment_only(diff, old_text, new_text):
     return True
 
 
+INCLUDE_CALL = re.compile(r"include(?:_str|_bytes)?!\s*[(\[{]")
+BRACKETS = {"(": 1, "[": 1, "{": 1, ")": -1, "]": -1, "}": -1}
+NAMED_RS = re.compile(r"[^/]\.rs\Z")
+
+
+def include_calls(text):
+    """[(argument, literals)] for every `include!`, `include_str!` and `include_bytes!` call in code in `text` (any
+    bracket kind): the argument with each string literal as `"` and comments gone, and the literals' text. A call that
+    is never closed runs to the end."""
+    code, literals = [], []
+    for kind, value in lex(text):
+        if kind == "string":
+            code.append('"')
+            literals.append(value)
+        elif kind == "code":
+            code.append(value)
+    code = "".join(code)
+    calls = []
+    for m in INCLUDE_CALL.finditer(code):
+        depth, i = 1, m.end()
+        while i < len(code) and depth:
+            depth += BRACKETS.get(code[i], 0)
+            i += 1
+        argument = code[m.end() : i]
+        first = code.count('"', 0, m.end())
+        calls.append((argument, literals[first : first + argument.count('"')]))
+    return calls
+
+
 def include_text(root, head):
-    """The text of every `.rs` file at `head` that mentions an `include!`, `include_str!` or `include_bytes!`. A file
-    whose name ends a whole string literal in one of them is caught (a path built with `concat!` or wrapped over lines
-    too); see `hides_include_names` for a name split across literals. A git error is raised: fail closed."""
+    """The calls (see `include_calls`) of every include macro in a `.rs` file at `head`: only the string literals in these
+    name an included file, so a file name listed elsewhere in the same file is not one. A git error is raised: fail
+    closed."""
     listed = subprocess.run(
-        ["git", "grep", "-l", "-E", r"include(_str|_bytes)?!", head, "--", "*.rs"], cwd=root, capture_output=True, text=True
+        [GIT, "grep", "-l", "-E", r"include(_str|_bytes)?!", head, "--", "*.rs"], cwd=root, capture_output=True, text=True
     )
     if listed.returncode > 1:  # 1 is no match
         raise subprocess.CalledProcessError(listed.returncode, "git grep", stderr=listed.stderr)
     shown = [
-        subprocess.run(["git", "show", line], cwd=root, check=True, capture_output=True, text=True).stdout
+        subprocess.run([GIT, "show", line], cwd=root, check=True, capture_output=True, text=True).stdout
         for line in listed.stdout.split("\n")
         if line
     ]
-    return "\n".join(shown)
+    return [call for text in shown for call in include_calls(text)]
 
 
-INCLUDE_CALL = re.compile(r"include(?:_str|_bytes)?!\s*\(")
-NAMED_RS = re.compile(r'"[^"]*[^"/]\.rs"')
+def includes_file(calls, name):
+    """Whether a literal of one of the include `calls` ends in the file name `name`, with or without a directory."""
+    return any(lit == name or lit.endswith("/" + name) for _, literals in calls for lit in literals)
 
 
-def hides_include_names(text):
-    """Whether an include macro in `text` has a `concat!` argument whose last string literal ends in `s` without being a
-    whole `.rs` file name (`".rs"`, `"rs"`): it may build a `.rs` name from pieces, which `include_text` cannot match."""
-    for m in INCLUDE_CALL.finditer(text):
-        depth, i = 1, m.end()
-        while i < len(text) and depth:
-            depth += {"(": 1, ")": -1}.get(text[i], 0)
-            i += 1
-        argument = text[m.end() : i]
-        literals = re.findall(r'"([^"]*)"', argument)
-        if "concat!" in argument and literals and literals[-1].endswith("s") and not NAMED_RS.search(f'"{literals[-1]}"'):
+def hides_include_names(calls):
+    """Whether an include call may name a `.rs` file that its literals do not spell: a `concat!` whose last literal ends
+    in `s` without being a whole `.rs` file name (`".rs"`, `"rs"`) builds a name from pieces, and an argument with a `$`
+    (a macro parameter) or no literal names a file elsewhere."""
+    for argument, literals in calls:
+        if "$" in argument or not literals:
+            return True
+        if "concat!" in argument and literals[-1].endswith("s") and not NAMED_RS.search(literals[-1]):
             return True
     return False
 
@@ -508,7 +566,7 @@ def comment_only_files(root, base, head, three_dot, files):
     rev = base
     if three_dot:
         rev = subprocess.run(
-            ["git", "merge-base", base, head], cwd=root, check=True, capture_output=True, text=True
+            [GIT, "merge-base", base, head], cwd=root, check=True, capture_output=True, text=True
         ).stdout.strip()
     quiet, included = set(), None
     for f in files:
@@ -516,16 +574,15 @@ def comment_only_files(root, base, head, three_dot, files):
             continue
         if included is None:
             included = include_text(root, head)
-        named = re.search(r'"(?:[^"]*/)?' + re.escape(os.path.basename(f)) + '"', included)
-        if named or hides_include_names(included):
+        if includes_file(included, os.path.basename(f)) or hides_include_names(included):
             continue
         try:
             diff = subprocess.run(
-                ["git", "diff", "-U0", "--no-color", "--no-renames", rev, head, "--", f],
+                [GIT, "diff", "-U0", "--no-color", "--no-renames", rev, head, "--", f],
                 cwd=root, check=True, capture_output=True, text=True,
             ).stdout
             old, new = (
-                subprocess.run(["git", "show", f"{r}:{f}"], cwd=root, check=True, capture_output=True, text=True).stdout
+                subprocess.run([GIT, "show", f"{r}:{f}"], cwd=root, check=True, capture_output=True, text=True).stdout
                 for r in (rev, head)
             )
         except (subprocess.CalledProcessError, UnicodeDecodeError):
@@ -654,7 +711,7 @@ def outputs(graph, crates, everything, reason, selection=(), lint=()):
 
 
 def changed_files(root, base, head, three_dot):
-    cmd = ["git", "diff", "--name-only", "--no-renames", f"{base}{'...' if three_dot else '..'}{head}"]
+    cmd = [GIT, "diff", "--name-only", "--no-renames", f"{base}{'...' if three_dot else '..'}{head}"]
     out = subprocess.run(cmd, cwd=root, check=True, capture_output=True, text=True).stdout
     return [line for line in out.splitlines() if line]
 
@@ -664,9 +721,9 @@ def shards_at(root, base, head, three_dot):
     rev = base
     if three_dot:
         rev = subprocess.run(
-            ["git", "merge-base", base, head], cwd=root, check=True, capture_output=True, text=True
+            [GIT, "merge-base", base, head], cwd=root, check=True, capture_output=True, text=True
         ).stdout.strip()
-    shown = subprocess.run(["git", "show", f"{rev}:{SHARDS_FILE}"], cwd=root, capture_output=True, text=True)
+    shown = subprocess.run([GIT, "show", f"{rev}:{SHARDS_FILE}"], cwd=root, capture_output=True, text=True)
     return json.loads(shown.stdout) if shown.returncode == 0 else []
 
 

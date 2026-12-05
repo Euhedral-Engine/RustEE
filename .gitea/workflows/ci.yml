@@ -94,33 +94,12 @@ jobs:
           BEFORE: ${{ github.event.before }}
         run: /usr/bin/python3 -I scripts/ci/merge_push.py --github-output "$GITHUB_OUTPUT"
 
-      # mise installs the toolchain; the later steps get its environment (rustup's directories, its toolchain) and its
-      # directories on PATH through the files the runner reads between steps.
-      - name: Install the toolchain pinned in mise.toml (gitea)
-        if: steps.merge.outputs.skip != 'true'
-        run: |
-          mise install rust >/dev/null
-          mise env --json | python3 -c '
-          import json, os, sys
-          env = json.load(sys.stdin)
-          with open(os.environ["GITHUB_ENV"], "a") as f:
-              for key in ("CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"):
-                  if key in env:
-                      f.write(key + "=" + env[key] + "\n")
-          have = os.environ["PATH"].split(":")
-          with open(os.environ["GITHUB_PATH"], "a") as f:
-              for entry in env.get("PATH", "").split(":"):
-                  if entry and entry not in have:
-                      f.write(entry + "\n")
-          '
-          eval "$(mise env -s bash)"
-          rustc --version
-          cargo --version
-
-      # `cargo metadata` needs cargo, which the Gitea runner's image does not carry: the toolchain pinned in mise.toml.
-      # (GitHub's runner has cargo already, so the twin has no such step.)
+      # The image's own tools, by path and PATH: this job installs no toolchain (affected.py reads the Cargo.toml files), and
+      # /cache, first on the image's PATH, is writable by earlier jobs.
       - name: Test the scripts
         if: steps.merge.outputs.skip != 'true'
+        env:
+          PATH: /usr/bin:/bin
         run: |
           /usr/bin/python3 -I scripts/ci/test_affected.py
           /usr/bin/python3 -I scripts/ci/test_miri_build.py
@@ -135,6 +114,7 @@ jobs:
         id: affected
         if: steps.merge.outputs.skip != 'true'
         env:
+          PATH: /usr/bin:/bin
           EVENT: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
           BEFORE: ${{ github.event.before }}
@@ -213,7 +193,7 @@ jobs:
       - name: Install the toolchain pinned in mise.toml (gitea)
         run: |
           mise install rust >/dev/null
-          mise env --json | python3 -c '
+          mise env --json | /usr/bin/python3 -I -c '
           import json, os, sys
           env = json.load(sys.stdin)
           with open(os.environ["GITHUB_ENV"], "a") as f:
@@ -366,7 +346,7 @@ jobs:
       - name: Install the toolchain pinned in mise.toml (gitea)
         run: |
           mise install rust >/dev/null
-          mise env --json | python3 -c '
+          mise env --json | /usr/bin/python3 -I -c '
           import json, os, sys
           env = json.load(sys.stdin)
           with open(os.environ["GITHUB_ENV"], "a") as f:
@@ -504,7 +484,7 @@ jobs:
       - name: Install the toolchain pinned in mise.toml (gitea)
         run: |
           mise install rust >/dev/null
-          mise env --json | python3 -c '
+          mise env --json | /usr/bin/python3 -I -c '
           import json, os, sys
           env = json.load(sys.stdin)
           with open(os.environ["GITHUB_ENV"], "a") as f:
@@ -532,14 +512,14 @@ jobs:
         run: |
           set -o pipefail
           cargo test -p euhedral-memory --features cuda -- --nocapture 2>&1 | tee device-euhedral-memory.log
-          python3 -I scripts/ci/device_check.py device-euhedral-memory.log euhedral-memory/tests
+          /usr/bin/python3 -I scripts/ci/device_check.py device-euhedral-memory.log euhedral-memory/tests
 
       - name: Device tests (euhedral-gpu) (gitea)
         if: needs.changes.outputs.euhedral_gpu == 'true'
         run: |
           set -o pipefail
           cargo test -p euhedral-gpu --features cuda -- --nocapture 2>&1 | tee device-euhedral-gpu.log
-          python3 -I scripts/ci/device_check.py device-euhedral-gpu.log euhedral-gpu/tests
+          /usr/bin/python3 -I scripts/ci/device_check.py device-euhedral-gpu.log euhedral-gpu/tests
 
       - name: Cancel the run (gitea)
         if: failure()
@@ -572,7 +552,7 @@ jobs:
       - name: Install the toolchain pinned in mise.toml (gitea)
         run: |
           mise install rust >/dev/null
-          mise env --json | python3 -c '
+          mise env --json | /usr/bin/python3 -I -c '
           import json, os, sys
           env = json.load(sys.stdin)
           with open(os.environ["GITHUB_ENV"], "a") as f:
@@ -602,10 +582,10 @@ jobs:
       - name: Build Miri's sysroot and the tests
         run: |
           cargo miri setup
-          python3 scripts/ci/miri_build.py --matrix "$MATRIX" > miri-build.sh
+          /usr/bin/python3 -I scripts/ci/miri_build.py --matrix "$MATRIX" > miri-build.sh
           bash -ex miri-build.sh
           # A name in a shard that no test has (a renamed test) would silently drop it from the run.
-          python3 scripts/ci/miri_build.py --check-names --matrix "$MATRIX"
+          /usr/bin/python3 -I scripts/ci/miri_build.py --check-names --matrix "$MATRIX"
 
       # The commit the build is of: a shard refuses a build that is not of its own checkout. The Cargo registry index
       # (and crate archive cache when present) travels with target/miri and the sysroot so every shard runs offline.
@@ -671,7 +651,7 @@ jobs:
       - name: Install the toolchain pinned in mise.toml (gitea)
         run: |
           mise install rust >/dev/null
-          mise env --json | python3 -c '
+          mise env --json | /usr/bin/python3 -I -c '
           import json, os, sys
           env = json.load(sys.stdin)
           with open(os.environ["GITHUB_ENV"], "a") as f:
@@ -863,7 +843,7 @@ jobs:
       - name: The vendored euhedral_build is the published one (gitea)
         run: |
           test -d /registry/modules/euhedral_build || { echo "the registry copy is not mounted at /registry"; exit 1; }
-          python3 -I scripts/ci/check_vendored_module.py /registry .
+          /usr/bin/python3 -I scripts/ci/check_vendored_module.py /registry .
 
       # crate_universe's own digest does not cover Cargo.lock or the manifests' contents, so a stale cargo-bazel-lock.json would
       # build silently: a repin on the copy must leave both locks as committed.
