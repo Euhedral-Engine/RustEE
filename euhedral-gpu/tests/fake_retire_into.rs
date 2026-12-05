@@ -13,9 +13,9 @@ use euhedral_core::generics::LatticeSource;
 use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason, IngestSink as _, QueueIngestSink};
 use euhedral_gpu::fake::{FakeFault, FakeGpu, FakeStream};
 use euhedral_gpu::{
-    Args, CompileOptions, Gpu, GpuError, LaneEnqueue, Launch, Module, POISONED_STATUS, RetireError,
-    RetirePool, RetireTicket, Stream, StreamOptions, open_shared_lanes, retire_into,
-    retire_into_with, retire_pool_spec,
+    Args, CompileOptions, Continuation, Gpu, GpuError, LaneEnqueue, Launch, Module,
+    POISONED_STATUS, RetireError, RetirePool, RetireTicket, Stream, StreamOptions,
+    open_shared_lanes, retire_into, retire_into_with, retire_pool_spec,
 };
 use euhedral_graph::{ControlError, LaneControl, LaneId, LanePool, WorkPool};
 
@@ -416,6 +416,65 @@ fn a_continuation_that_never_ran_goes_to_the_dead_letter_handler_on_a_worker() {
         seen.lock().unwrap().is_empty(),
         "the continuation did not run"
     );
+}
+
+/// What a dead-letter handler that opens its letter saw: a take of the wrong type, a take of the right type, and a
+/// second take.
+type Opened = (bool, Option<(FakeStream, (u32, Probe))>, bool);
+
+#[test]
+fn a_handler_takes_the_stream_and_state_out_of_a_stranded_continuation() {
+    let gpu = gpu_with_fault();
+    let (pool, _lanes, mut streams) = rig(&gpu, &["a"]);
+    let (queue, inbox) = sink_with_inbox();
+    let opened: Arc<Mutex<Option<Opened>>> = Arc::default();
+    let handle = DeadLetterHandle::new(queue.clone(), {
+        let opened = opened.clone();
+        move |mut letter, _reason| {
+            let letter = letter
+                .downcast_mut::<Continuation<FakeStream>>()
+                .expect("a retire_into letter");
+            let wrong = letter.take::<String>().is_none();
+            let taken = letter.take::<(u32, Probe)>();
+            let again = letter.take::<(u32, Probe)>().is_none();
+            *opened.lock().unwrap() = Some((wrong, taken, again));
+        }
+    });
+    let drops = Arc::new(AtomicUsize::new(0));
+    let ran = Arc::new(AtomicUsize::new(0));
+    retire_into_with(
+        streams.remove(0),
+        (41u32, Probe(drops.clone())),
+        &pool,
+        Some(&handle),
+        {
+            let ran = ran.clone();
+            move |_, _, _, _| {
+                ran.fetch_add(1, Ordering::Relaxed);
+            }
+        },
+    )
+    .unwrap();
+    pool.complete();
+    gpu.run_until_idle();
+    drop(pool);
+    assert_eq!(queue.size(), 1);
+    inbox::work(&queue, &inbox);
+    let (wrong, taken, again) = opened.lock().unwrap().take().expect("the handler ran");
+    assert!(wrong, "a take of another state type returns nothing");
+    assert!(again, "a second take returns nothing");
+    let (stream, (state, probe)) = taken.expect("a take of the right type after a wrong one");
+    assert_eq!(state, 41);
+    assert_eq!(
+        drops.load(Ordering::Relaxed),
+        0,
+        "the emptied letter, dropped when the handler returned, destroyed nothing"
+    );
+    assert_eq!(queue.size(), 0, "and sent nothing to the queue");
+    assert_eq!(ran.load(Ordering::Relaxed), 0);
+    assert_eq!(stream.outstanding_tickets(), 0);
+    drop(probe);
+    assert_eq!(drops.load(Ordering::Relaxed), 1);
 }
 
 #[test]

@@ -115,12 +115,12 @@ impl FailureDomain {
     }
 
     /// Marks the failure domain dead. Idempotent.
-    pub fn declare_dead(&self) {
+    pub(crate) fn declare_dead(&self) {
         self.dead.store(true, Ordering::Release);
     }
 
     /// Whether [`declare_dead`](Self::declare_dead) was called.
-    pub fn is_dead(&self) -> bool {
+    pub(crate) fn is_dead(&self) -> bool {
         self.dead.load(Ordering::Acquire)
     }
 }

@@ -134,6 +134,25 @@ impl<S: Stream> Continuation<S> {
     }
 }
 
+impl<S: Stream> Continuation<S> {
+    /// Takes out what this continuation carries: the stream and the state `retire_into_with` was given (`()` for
+    /// [`retire_into`]). It is for a dead-letter handler, which gets a continuation that will never run (its pool is
+    /// gone) and would otherwise only drop it, destroying the stream on that worker. `T` names the state's type.
+    ///
+    /// Returns `None`, and leaves the continuation as it was, when the state is not a `T` or the continuation was
+    /// already emptied. After a take, dropping the continuation destroys nothing and sends nothing to a dead-letter
+    /// queue; the closure that was to run is dropped with the take. Thread safe: it takes `&mut self`, so one thread
+    /// holds the continuation at a time.
+    pub fn take<T: Send + 'static>(&mut self) -> Option<(S, T)> {
+        if !self.parcel.as_ref()?.state.is::<T>() {
+            return None;
+        }
+        let parcel = self.parcel.take()?;
+        let state = unbox::<T>(parcel.state);
+        Some((parcel.stream, state))
+    }
+}
+
 impl<S: Stream> std::fmt::Debug for Continuation<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Continuation")
