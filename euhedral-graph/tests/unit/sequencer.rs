@@ -1,0 +1,328 @@
+use super::*;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize as StdAtomicUsize, Ordering as StdOrdering};
+
+type Recording = (Arc<Sequencer<Arc<Ticket<u64>>>>, Arc<Mutex<Vec<u64>>>);
+
+fn recording() -> Recording {
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let sink = out.clone();
+    let sequencer = Sequencer::ordered(move |value| sink.lock().unwrap().push(value));
+    (sequencer, out)
+}
+
+/// FrameSequencerTest.emitsResultsInInputOrderAfterOutOfOrderExecution
+#[test]
+fn values_conclude_in_offer_order_after_out_of_order_completion() {
+    let (sequencer, out) = recording();
+    let first = sequencer.register();
+    let second = sequencer.register();
+    let third = sequencer.register();
+    third.complete(3);
+    second.complete(2);
+    assert!(out.lock().unwrap().is_empty(), "the head is not ready");
+    assert_eq!(sequencer.len(), 3);
+    first.complete(1);
+    assert_eq!(*out.lock().unwrap(), [1, 2, 3]);
+    assert!(sequencer.is_empty());
+}
+
+/// OffsetCollectorTest.partitionCollectorWaitsForTheLowestOutstandingOffset
+#[test]
+fn a_completion_waits_for_the_lowest_outstanding_entry() {
+    let (sequencer, out) = recording();
+    let lower = sequencer.register();
+    let higher = sequencer.register();
+    higher.complete(11);
+    assert!(out.lock().unwrap().is_empty());
+    lower.complete(10);
+    assert_eq!(*out.lock().unwrap(), [10, 11]);
+    assert!(sequencer.is_empty());
+}
+
+/// OffsetCollectorTest.firstRegisteredFrameCommitsOnceAfterSuccessfulAcknowledgement
+#[test]
+fn the_first_entry_concludes_once_when_it_completes() {
+    let (sequencer, out) = recording();
+    sequencer.register().complete(4);
+    assert_eq!(*out.lock().unwrap(), [4]);
+    assert!(sequencer.is_empty());
+}
+
+/// FrameSequencerTest.sourceErrorsTerminateOutputAndCancelPendingFrames: killed frames abandon their slots
+/// (explicitly or by dropping them), and the in-order conclusion passes them.
+#[test]
+fn abandoned_and_dropped_slots_are_passed() {
+    let (sequencer, out) = recording();
+    let a = sequencer.register();
+    let b = sequencer.register();
+    let c = sequencer.register();
+    let d = sequencer.register();
+    d.complete(4);
+    b.abandon();
+    a.complete(1);
+    assert_eq!(*out.lock().unwrap(), [1]);
+    drop(c);
+    assert_eq!(*out.lock().unwrap(), [1, 4]);
+    assert!(sequencer.is_empty());
+}
+
+/// SequencerTest.anEntryOfferedAndCompletedWhileDrainingIsDrainedByTheSameLoop: a completion during a drain never
+/// recurses into the drain; the running drain takes it.
+#[test]
+fn an_entry_offered_and_completed_while_draining_is_concluded_by_the_same_drain() {
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let pending: Arc<Mutex<Option<Slot<u64>>>> = Arc::new(Mutex::new(None));
+    let (sink, next) = (out.clone(), pending.clone());
+    let sequencer = Sequencer::ordered(move |value: u64| {
+        sink.lock().unwrap().push(value);
+        let slot = next.lock().unwrap().take();
+        if let Some(slot) = slot {
+            slot.complete(value + 1);
+            assert_eq!(
+                sink.lock().unwrap().len(),
+                1,
+                "a drain never recurses into itself"
+            );
+        }
+    });
+    let first = sequencer.register();
+    *pending.lock().unwrap() = Some(sequencer.register());
+    first.complete(0);
+    assert_eq!(*out.lock().unwrap(), [0, 1]);
+    assert!(sequencer.is_empty());
+}
+
+/// SequencerTest.aFailingEntryDoesNotStopTheDrain
+#[test]
+fn a_panicking_conclusion_does_not_stop_the_drain_or_leave_it_claimed() {
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let sink = out.clone();
+    let sequencer = Sequencer::ordered(move |value: u64| {
+        sink.lock().unwrap().push(value);
+        assert_ne!(value, 0, "injected");
+    });
+    let first = sequencer.register();
+    let second = sequencer.register();
+    second.complete(1);
+    let panicked = catch_unwind(AssertUnwindSafe(|| first.complete(0)));
+    assert!(panicked.is_err(), "the panic resumes after the drain");
+    assert_eq!(*out.lock().unwrap(), [0, 1]);
+    sequencer.register().complete(2);
+    assert_eq!(
+        *out.lock().unwrap(),
+        [0, 1, 2],
+        "the sequencer is not left claimed"
+    );
+    assert!(sequencer.is_empty());
+}
+
+/// SequencerTest.entriesCompletingOnManyThreadsDrainOnceEachInOfferOrderOnOneThreadAtATime
+#[test]
+#[allow(clippy::disallowed_methods)] // The test's own threads complete the slots, as the Java test's pool does.
+fn slots_completed_on_many_threads_conclude_once_each_in_order_on_one_thread_at_a_time() {
+    let rounds = if cfg!(miri) { 2 } else { 20 };
+    for round in 0..rounds as u64 {
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let draining = Arc::new(StdAtomicUsize::new(0));
+        let overlaps = Arc::new(StdAtomicUsize::new(0));
+        let (sink, busy, overlap) = (out.clone(), draining.clone(), overlaps.clone());
+        let sequencer = Sequencer::ordered(move |value: u64| {
+            if busy.fetch_add(1, StdOrdering::AcqRel) != 0 {
+                overlap.fetch_add(1, StdOrdering::Relaxed);
+            }
+            sink.lock().unwrap().push(value);
+            busy.fetch_sub(1, StdOrdering::AcqRel);
+        });
+        let count = if cfg!(miri) { 100 } else { 2_000u64 };
+        let mut slots: Vec<(u64, Slot<u64>)> =
+            (0..count).map(|i| (i, sequencer.register())).collect();
+        // A deterministic shuffle (xorshift), so a failure reproduces.
+        let mut state = 0x9e37_79b9_7f4a_7c15 ^ round;
+        for i in (1..slots.len()).rev() {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            slots.swap(i, (state % (i as u64 + 1)) as usize);
+        }
+        let work = Arc::new(Mutex::new(slots));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let work = work.clone();
+                std::thread::spawn(move || {
+                    loop {
+                        let next = work.lock().unwrap().pop();
+                        let Some((value, slot)) = next else { return };
+                        slot.complete(value);
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(*out.lock().unwrap(), (0..count).collect::<Vec<_>>());
+        assert_eq!(
+            overlaps.load(StdOrdering::Relaxed),
+            0,
+            "two threads concluded at once"
+        );
+        assert!(sequencer.is_empty());
+    }
+}
+
+/// A conclusion that panics does not stop the entries behind it, from a drain another thread left to this one.
+#[test]
+fn a_conclusion_that_panics_does_not_stop_the_ones_behind_it() {
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let sink = out.clone();
+    let sequencer = Sequencer::ordered(move |value: u64| {
+        sink.lock().unwrap().push(value);
+        assert_ne!(value % 2, 0, "injected");
+    });
+    let slots: Vec<_> = (0..6).map(|_| sequencer.register()).collect();
+    let mut panics = 0;
+    for (value, slot) in slots.into_iter().enumerate().rev() {
+        if catch_unwind(AssertUnwindSafe(|| slot.complete(value as u64))).is_err() {
+            panics += 1;
+        }
+    }
+    assert_eq!(
+        panics, 1,
+        "the panic of the draining completion resumes once"
+    );
+    assert_eq!(*out.lock().unwrap(), [0, 1, 2, 3, 4, 5]);
+    assert!(sequencer.is_empty());
+}
+
+/// A `Slot` dropped while its thread unwinds drains, and a conclusion that panics must not resume then: a second
+/// panic would abort the process.
+#[test]
+fn a_slot_dropped_during_a_panic_whose_conclusion_panics_does_not_abort() {
+    let sequencer = Sequencer::new(|_: &Arc<Ticket<u64>>| panic!("injected"));
+    let outer = catch_unwind(AssertUnwindSafe(|| {
+        let _slot = sequencer.register();
+        panic!("outer");
+    }));
+    assert!(outer.is_err(), "the outer panic is the one that propagates");
+    assert!(
+        sequencer.is_empty(),
+        "the entry concluded and left the order"
+    );
+}
+
+/// An entry whose `ready` panics is concluded and removed, and the count is not left raised.
+#[test]
+fn a_ready_that_panics_does_not_leave_the_sequencer_claimed() {
+    struct Flaky(StdAtomicUsize);
+    impl Entry for Flaky {
+        fn ready(&self) -> bool {
+            if self.0.fetch_add(1, StdOrdering::Relaxed) == 0 {
+                panic!("injected");
+            }
+            true
+        }
+    }
+    let concluded = Arc::new(StdAtomicUsize::new(0));
+    let counted = concluded.clone();
+    let sequencer = Sequencer::new(move |_: &Flaky| {
+        counted.fetch_add(1, StdOrdering::Relaxed);
+    });
+    sequencer.offer(Flaky(StdAtomicUsize::new(0)));
+    assert!(catch_unwind(AssertUnwindSafe(|| sequencer.drain())).is_err());
+    assert!(sequencer.is_empty());
+    sequencer.offer(Flaky(StdAtomicUsize::new(1)));
+    sequencer.drain();
+    assert!(sequencer.is_empty(), "a later drain still runs");
+    assert_eq!(concluded.load(StdOrdering::Relaxed), 2);
+}
+
+/// Java's order queue grows: there is no capacity, and an offer is never refused.
+#[test]
+fn the_order_grows_without_a_capacity() {
+    let (sequencer, out) = recording();
+    let total: u64 = if cfg!(miri) { 2_000 } else { 100_000 };
+    let slots: Vec<_> = (0..total).map(|_| sequencer.register()).collect();
+    assert_eq!(sequencer.len() as u64, total);
+    for (value, slot) in slots.into_iter().enumerate().rev() {
+        slot.complete(value as u64);
+    }
+    let out = out.lock().unwrap();
+    assert!(out.iter().copied().eq(0..total));
+    assert!(sequencer.is_empty());
+}
+
+/// Any thread may offer: the order is the order of the offers.
+#[test]
+#[allow(clippy::disallowed_methods)] // The test's own threads offer.
+fn offers_from_many_threads_conclude_in_the_order_they_were_offered() {
+    let (sequencer, out) = recording();
+    let offered = Arc::new(Mutex::new(Vec::new()));
+    let per_thread: u64 = if cfg!(miri) { 20 } else { 500 };
+    let threads: Vec<_> = (0..4u64)
+        .map(|thread| {
+            let (sequencer, offered) = (sequencer.clone(), offered.clone());
+            std::thread::spawn(move || {
+                for i in 0..per_thread {
+                    // The lock makes the offer order observable; the queue itself needs none.
+                    let mut offered = offered.lock().unwrap();
+                    offered.push(thread * 1000 + i);
+                    let slot = sequencer.register();
+                    drop(offered);
+                    slot.complete(thread * 1000 + i);
+                }
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    assert_eq!(*out.lock().unwrap(), *offered.lock().unwrap());
+    assert!(sequencer.is_empty());
+}
+
+/// The caller's own entry type, with a [`Progress`] it embeds.
+struct Mine {
+    progress: Progress,
+    id: u64,
+}
+
+impl Entry for Mine {
+    fn ready(&self) -> bool {
+        self.progress.ready()
+    }
+}
+
+#[test]
+fn a_callers_own_entries_conclude_in_order_and_an_abandoned_one_passes() {
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let sink = out.clone();
+    let sequencer = Sequencer::new(move |entry: &Arc<Mine>| {
+        if !entry.progress.is_abandoned() {
+            sink.lock().unwrap().push(entry.id);
+        }
+    });
+    let entries: Vec<_> = (0..4)
+        .map(|id| {
+            Arc::new(Mine {
+                progress: Progress::new(),
+                id,
+            })
+        })
+        .collect();
+    for entry in &entries {
+        sequencer.offer(entry.clone());
+    }
+    entries[2].progress.finish();
+    sequencer.drain();
+    entries[1].progress.abandon();
+    sequencer.drain();
+    assert!(out.lock().unwrap().is_empty(), "the head is pending");
+    entries[0].progress.finish();
+    sequencer.drain();
+    assert_eq!(*out.lock().unwrap(), [0, 2]);
+    entries[3].progress.finish();
+    sequencer.drain();
+    assert_eq!(*out.lock().unwrap(), [0, 2, 3]);
+    assert!(sequencer.is_empty());
+}
