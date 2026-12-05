@@ -19,14 +19,32 @@ use super::EdgeKind::{Completion, Submission};
 
 /// The frames waiting to run in the graphs' sources, which this moves to the harness's own queue.
 fn waiting_frames(h: &Harness) -> usize {
+    waiting_frame_ids(h).len()
+}
+
+/// The identity of each frame waiting to run (its allocation, which a frame keeps for its life), moved as in
+/// `waiting_frames`.
+fn waiting_frame_ids(h: &Harness) -> Vec<usize> {
     let sources = lock(&h.graphs).clone();
     let mut ready = Vec::new();
     for source in &sources {
         source.pull(&mut |frame| ready.push(frame), &mut |_| false, u64::MAX);
     }
-    let waiting = ready.len();
+    let ids = ready.iter().map(frame_id).collect();
     lock(&h.delivered.0).extend(ready);
-    waiting
+    ids
+}
+
+fn frame_id(frame: &FrameBox) -> usize {
+    std::ptr::from_ref(frame.header()) as usize
+}
+
+/// Takes the next frame and runs it; the identity of the frame it ran.
+fn run_next_id(h: &Harness) -> Option<usize> {
+    let frame = h.next_frame()?;
+    let id = frame_id(&frame);
+    run_frame(frame);
+    Some(id)
 }
 
 /// Takes the next frame and runs it.
@@ -47,9 +65,15 @@ fn a_chain_runs_on_one_frame_and_queues_no_work_item() {
     );
     let _ = graph.start(1, Vec::new(), Some(0));
     let mut dispatches = 0;
-    while run_next(&h) {
+    let mut frame = None;
+    while let Some(ran) = run_next_id(&h) {
         dispatches += 1;
-        assert!(waiting_frames(&h) <= 1, "each stage advanced in place");
+        assert_eq!(*frame.get_or_insert(ran), ran, "one frame ran every stage");
+        let waiting = waiting_frame_ids(&h);
+        assert!(
+            waiting.is_empty() || waiting == [ran],
+            "the frame that ran is the one waiting"
+        );
     }
     assert_eq!(h.ran(1), [0, 1, 2]);
     assert_eq!(dispatches, 3, "one dispatch per stage");
@@ -65,7 +89,7 @@ fn a_completion_wait_parks_the_frame_and_the_wake_advances_it() {
         &[(0, 1, Completion)],
     );
     let _ = graph.start(1, Vec::new(), Some(0));
-    assert!(run_next(&h), "stage 0");
+    let parked = run_next_id(&h).expect("stage 0");
     assert!(
         h.next_frame().is_none(),
         "its frame parked for the completion"
@@ -75,10 +99,12 @@ fn a_completion_wait_parks_the_frame_and_the_wake_advances_it() {
 
     h.finish_lanes();
     let mut dispatches = 0;
-    while run_next(&h) {
+    while let Some(ran) = run_next_id(&h) {
         dispatches += 1;
+        assert_eq!(ran, parked, "the wake ran the frame that parked");
+        let waiting = waiting_frame_ids(&h);
         assert!(
-            waiting_frames(&h) <= 1,
+            waiting.is_empty() || waiting == [parked],
             "the wake advanced the parked frame"
         );
     }

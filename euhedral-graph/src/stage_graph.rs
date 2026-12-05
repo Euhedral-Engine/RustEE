@@ -7391,9 +7391,19 @@ mod tests {
                 assert_eq!(h.pump(), 1, "kill, quantum {q}");
                 let _ = failing.start(3 * q + 2, Vec::new(), Some(0));
                 assert_eq!(h.pump(), 1, "abandon, quantum {q}");
-                for n in 0..3 {
-                    assert_eq!(h.retired(3 * q + n).len(), 1, "quantum {}", 3 * q + n);
-                }
+                assert_eq!(h.retired(3 * q), [QuantumOutcome::Completed], "run {q}");
+                assert_eq!(h.retired(3 * q + 1), [QuantumOutcome::Killed], "kill {q}");
+                assert!(
+                    matches!(
+                        h.retired(3 * q + 2).as_slice(),
+                        [QuantumOutcome::Failed {
+                            stage: StageId(0),
+                            ..
+                        }]
+                    ),
+                    "abandon {q}: {:?}",
+                    h.retired(3 * q + 2)
+                );
             }
             assert_eq!(h.hands[0].armed(), 0);
             assert_eq!((graph.live(), failing.live()), (0, 0));
