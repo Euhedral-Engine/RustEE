@@ -1,4 +1,3 @@
-
 use super::*;
 use loom::sync::Mutex;
 use loom::thread;

@@ -1,4 +1,3 @@
-
 use super::*;
 use crate::QueueId;
 use loom::sync::Arc;
