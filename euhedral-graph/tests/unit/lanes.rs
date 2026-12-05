@@ -1,4 +1,4 @@
-//! Lane pools: markers, idleness, the device's dead flag and the builder.
+//! Lane pools: markers, idleness, a failure domain's dead flag and the builder.
 
 use super::*;
 use std::sync::atomic::Ordering;
@@ -46,17 +46,17 @@ impl DeviceQueue for Counting {
     }
 }
 
-/// A queue of the device behind `health`.
+/// A queue of the failure domain `domain`.
 #[derive(Debug)]
-struct OfDevice(QueueId, Arc<DeviceHealth>);
+struct OfDomain(QueueId, Arc<FailureDomain>);
 
-impl OfDevice {
-    fn on(health: &Arc<DeviceHealth>) -> Arc<dyn DeviceQueue> {
-        Arc::new(Self(QueueId::next(), health.clone()))
+impl OfDomain {
+    fn on(domain: &Arc<FailureDomain>) -> Arc<dyn DeviceQueue> {
+        Arc::new(Self(QueueId::next(), domain.clone()))
     }
 }
 
-impl DeviceQueue for OfDevice {
+impl DeviceQueue for OfDomain {
     fn id(&self) -> QueueId {
         self.0
     }
@@ -66,10 +66,10 @@ impl DeviceQueue for OfDevice {
     }
 
     fn name(&self) -> &str {
-        "of-device"
+        "of-domain"
     }
 
-    fn health(&self) -> Option<Arc<DeviceHealth>> {
+    fn failure_domain(&self) -> Option<Arc<FailureDomain>> {
         Some(self.1.clone())
     }
 }
@@ -88,22 +88,22 @@ fn a_view_made_by_as_queues_shares_the_dead_flag() {
 }
 
 #[test]
-fn pools_over_one_device_share_its_dead_flag() {
-    let device = DeviceHealth::new();
-    let first = LanePool::new(vec![OfDevice::on(&device)]);
-    let second = LanePool::new(vec![OfDevice::on(&device), OfDevice::on(&device)]);
-    let elsewhere = LanePool::new(vec![OfDevice::on(&DeviceHealth::new())]);
+fn pools_over_one_failure_domain_share_its_dead_flag() {
+    let domain = FailureDomain::new();
+    let first = LanePool::new(vec![OfDomain::on(&domain)]);
+    let second = LanePool::new(vec![OfDomain::on(&domain), OfDomain::on(&domain)]);
+    let elsewhere = LanePool::new(vec![OfDomain::on(&FailureDomain::new())]);
     first.declare_dead();
     assert!(second.is_dead());
     assert!(!elsewhere.is_dead());
 }
 
 #[test]
-fn a_pool_wide_declaration_marks_every_device_of_a_mixed_pool() {
-    let (one, two) = (DeviceHealth::new(), DeviceHealth::new());
+fn a_pool_wide_declaration_marks_every_failure_domain_of_a_mixed_pool() {
+    let (one, two) = (FailureDomain::new(), FailureDomain::new());
     let mixed = LanePool::new(vec![
-        OfDevice::on(&one),
-        OfDevice::on(&two),
+        OfDomain::on(&one),
+        OfDomain::on(&two),
         Arc::new(Idle(QueueId::next())),
     ]);
     mixed.declare_dead();
