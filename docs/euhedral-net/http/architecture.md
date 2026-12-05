@@ -216,7 +216,7 @@ with the exact same features as the `production` world. Therefore:
 
 All operating-system socket calls, `msghdr`/`iovec`/`cmsghdr` pointers, `WSABUF` arrays, `SOL_TLS`
 kernel structures, and overlapped handle states live inside `euhedral-io` (`src/lib.rs`,
-`src/uring.rs`, `src/positional.rs`, `src/win/mod.rs`, `src/win/real.rs`, `src/win/sim.rs`). Every
+`src/uring.rs`, `src/positional.rs`, `src/win/mod.rs`, `src/win/real.rs`, `tests/unit/win/sim.rs`). Every
 `unsafe` block in `euhedral-io` carries a `// SAFETY:` comment naming the invariant that guarantees
 soundness, while `euhedral-net` retains `#![forbid(unsafe_code)]`.
 
@@ -2040,7 +2040,7 @@ into named failures.
 
 ### 12.2 Simulated Engine (`win::sim`, Fake `uring`) and `StepClock` Suites
 
-- **`euhedral-io` Cross-Platform Simulation:** Extend `euhedral-io/src/win/sim.rs` and Linux
+- **`euhedral-io` Cross-Platform Simulation:** Extend `euhedral-io/tests/unit/win/sim.rs` and Linux
   `uring` test stand-ins to deterministically script:
   - Short vectored `WSASend` / `sendmsg` completions across slice boundaries + `send_piece` clamping +
     mid-flight `cancel`.
