@@ -28,8 +28,8 @@ Words used below:
 Two paths share the crate, and each has its own picture below:
 
 - **StageGraph on a WorkPool** (the main path). Every graph frame enters through the router,
-  whoever sends it: `start`, a frame that waits, a host thread, or the timeline's callback. The
-  frame that carries on with the next piece of work does not enter again.
+  whoever sends it: `start`, a frame that carries on or waits, or a host thread that fires. The
+  timeline's callback sends no frame.
 - **Sequencer**. It concludes entries in the order they were offered. It does not plug into the
   lattice.
 
@@ -53,7 +53,7 @@ flowchart TB
   end
 
   user -->|"start(quantum, edges, hash)"| sg
-  sg -->|"admit(), take_frame(),<br/>FrameSink offer()"| gwp
+  sg -->|"admit(), take_frame(),<br/>offer_by_hash()"| gwp
   gwp -->|"offer_by_hash()"| wp
   wp -->|"offer()"| ws0
   wp -->|"offer()"| wsn
@@ -61,18 +61,17 @@ flowchart TB
   wsn -->|"LatticeSource"| lattice
   lattice -->|"hands frames to"| workers
   workers -->|"run"| exec
-  exec -->|"a frame that waits:<br/>FrameSink offer()"| gwp
+  exec -->|"a frame that carries on<br/>or waits: offer_by_hash()"| gwp
 ```
 
 - The router holds no frames. It puts a frame on the queue its routing hash picks.
 - A `WorkSource` owns everything that waits in its partition: the queue and the heaps. Only the
   worker inside the source touches them, so they are plain state.
 - A frame that finishes its work and has nothing to do goes back to the frame pool.
-- A frame that has more to do usually carries on as the next piece of work on its own worker,
-  without going through the queue. It goes through the router only when it has to wait, or when
-  its next piece has the other kill-flag setting (see "How a graph ends").
+- A frame that has more to do carries on in place: the same frame is reused as the next piece of
+  work. It is still offered through the router, like every other frame.
 - A graph made without a lattice has one partition. Its caller drives the source, which
-  `StageGraph::source` returns.
+  the `source` method of `StageGraph` returns.
 
 ### The waits
 
@@ -85,6 +84,7 @@ flowchart TB
   host["Host work thread<br/>(holds a HostFire)"]
   tl["The timeline's<br/>callback thread"]
   hc["HostCell<br/>(the parked frame)"]
+  held["A frame held<br/>in a heap"]
   rs["RetireSlot<br/>(one status word)"]
   gwp["GraphWorkPool"]
   wp["WorkPool router"]
@@ -94,13 +94,14 @@ flowchart TB
 
   frame -->|"waits for host work:<br/>parks in the cell"| hc
   host -->|"HostFire fire():<br/>inline callback"| hc
-  hc -->|"FrameSink offer()"| gwp
-  frame -->|"waits for a marker,<br/>a retirement or a time:<br/>FrameSink offer()"| gwp
+  hc -->|"offer_by_hash()"| gwp
+  frame -->|"waits for a marker,<br/>a retirement or a time:<br/>offer_by_hash()"| gwp
   tl -->|"callback:<br/>arrive(status)"| rs
   gwp -->|"offer_by_hash()"| wp
   wp -->|"offer()"| ws
-  ws -.->|"is the marker reached,<br/>the slot arrived,<br/>the domain dead?"| lp
-  ws -.->|"retirement wait:<br/>reads the status word"| rs
+  ws -.->|"each visit asks the<br/>heap top: is_ready()"| held
+  held -.->|"marker reached?<br/>domain dead?"| lp
+  held -.->|"slot arrived?"| rs
   ws -->|"ready or killed:<br/>LatticeSource"| lattice
 ```
 
@@ -115,8 +116,9 @@ flowchart TB
   waiting frame in the heap finds the slot filled.
 - **The health check.** A graph may be given a check that each partition calls once per
   `request` (not per `pull`). It is where the user finds a broken timeline and calls
-  `LanePool::declare_dead`. Every frame that waits on that timeline is then ready, and the
-  quantum ends `TimelineFailed`.
+  `declare_dead` on the `LanePool`. That marks every failure domain of the pool: every wait on
+  any lane of it (and of any other pool over the same domain) is then ready, and each quantum
+  waiting ends `TimelineFailed`.
 
 ### How a timeline backend uses the graph
 
@@ -125,7 +127,7 @@ contracts of a lane and gives the backend three pieces.
 
 - **The contracts.** `Timeline`: the lane's identity, the highest marker it has completed, the
   highest it has issued, and its failure domain. `LaneControl` (optional, reached through
-  `Timeline::control`): the lane can order its work behind another lane's marker, arm a
+  the `control` method of `Timeline`): the lane can order its work behind another lane's marker, arm a
   retirement and settle it. A lane without it is only queried.
 - **`LanePool`.** The backend puts its lanes into a `LanePool` (1 to 64 lanes, built directly or
   with `LanePoolBuilder`) and gives it to the `StageGraph` in `GraphRuntime`. A stage reaches its
@@ -144,7 +146,7 @@ flowchart TB
   lane["A lane of<br/>the backend"]
   cb["The timeline's<br/>callback thread"]
   rs["RetireSlot<br/>(one status word)"]
-  src["The WorkSource<br/>that holds the frame"]
+  src["A frame held in<br/>a WorkSource heap"]
 
   backend -->|"builds, from its lanes"| lp
   lp -->|"completed(): which<br/>markers are reached"| lane
@@ -152,7 +154,7 @@ flowchart TB
   sg -->|"at a quantum's end:<br/>notify_retired(slot)"| lane
   lane -->|"arms"| cb
   cb -->|"arrive(status)"| rs
-  src -->|"each visit: has the<br/>slot arrived?"| rs
+  src -->|"is_ready(): has the<br/>slot arrived?"| rs
 ```
 
 A `RetireSlot` is not tied to a graph: it is one word that a callback fills once per arming, and
@@ -204,7 +206,7 @@ flowchart TB
 
   subgraph l0["Below the crate"]
     ds["euhedral-<br/>data-structures<br/>(MpscQueue,<br/>SharedPool,<br/>TakeAllStack, Owned)"]
-    hw["euhedral-<br/>hardware-utils<br/>(ThreadUsage)"]
+    hw["euhedral-<br/>hardware-utils<br/>(ThreadUsage,<br/>affinity)"]
     corem["euhedral-core<br/>(ControlPlaneLattice,<br/>Workers,<br/>LatticeSource,<br/>FrameSink,<br/>StepFrame,<br/>FrameManager,<br/>DeadLetterHandle)"]
   end
 
@@ -238,13 +240,13 @@ sequenceDiagram
 
   U->>G: start(quantum, edges, hash)
   G->>G: count the quantum,<br/>take a pooled Run, take<br/>one frame per first stage
-  G->>R: FrameSink offer(frame)
+  G->>R: offer_by_hash(frame)
   R->>S: the queue of the partition<br/>the routing hash picks
   W->>S: LatticeSource:<br/>request() or pull()
   S->>S: release ready heap tops,<br/>then pop the queue
   S-->>W: frame
   W->>W: execute: the stage<br/>runs and may submit<br/>work to its lane
-  W->>W: the same frame carries on<br/>as the next stage
+  W->>R: the same frame carries on as the<br/>next stage: offer_by_hash()
   Note over R,W: the same round for every stage,<br/>with a wait in between where one is needed
   W->>G: last frame of the quantum: retired hooks,<br/>then the user's retire(quantum, outcome)
   G->>G: one live quantum less,<br/>Run back to its pool
@@ -253,6 +255,10 @@ sequenceDiagram
 
 - **The visit order** of a WorkSource is fixed: heap tops first, then the readiness check (on a
   `request` only), then the queue.
+- **The hash given to `start`** picks the lane of the quantum's first stages (none given: one
+  random hash for the whole quantum); later stages follow their predecessor's lane or the
+  graph's placement.
+- **Every `QuantumRef` must be dropped**, or its quantum never retires.
 - **Quanta are not ordered against each other.** Stages of one quantum run in the order of its
   edges. A quantum that needs another is linked to it with an `ExternalEdge`, and a
   `QuantumRef` keeps the earlier quantum from retiring while a later one may still link to it.
@@ -277,7 +283,7 @@ sequenceDiagram
   participant D as Host thread or<br/>timeline callback
 
   alt waits for a marker, a retirement or a deadline
-    W->>R: FrameSink offer()
+    W->>R: offer_by_hash()
     R->>S: the queue
     S->>S: pop, not ready:<br/>into the lane's heap<br/>or the deadline heap
     Note over S: held until the marker is reached,<br/>the slot has arrived (the callback<br/>stores its status),<br/>or the time has come
@@ -285,7 +291,7 @@ sequenceDiagram
   else waits for host work
     W->>C: frame parked<br/>in the HostCell
     D->>C: HostFire fire()
-    C->>R: FrameSink offer()
+    C->>R: the resume closure:<br/>offer_by_hash()
     R->>S: the queue
     S-->>W: frame, at the next visit
   end
@@ -293,7 +299,8 @@ sequenceDiagram
 
 A frame waits for a **marker** when it follows a stage's timeline work, for a **retirement**
 when a completion edge or the end of the quantum armed one (it waits in the lane's heap at the
-lane's last issued marker, and is ready once the callback has filled the slot), for a **deadline** when a stage asked to be
+stage's marker for a completion edge, or at the lane's last issued marker for the quantum's end,
+and is ready once the callback has filled the slot), for a **deadline** when a stage asked to be
 retried (it is also released when any lane makes progress), and for **host work** when a stage
 returned a host completion. A host handle dropped without firing fails the quantum.
 
@@ -330,7 +337,7 @@ sequenceDiagram
   G->>G: set the kill flag,<br/>refuse new quanta
   S->>W: killed frames go out<br/>at the next visit,<br/>also from the heaps
   W->>W: the lattice skips<br/>execute and runs<br/>the cleanup only
-  W->>G: each quantum retires as Killed once<br/>its timeline and host work is over
+  W->>G: each quantum that had not failed or finished<br/>retires as Killed once its timeline<br/>and host work is over
   G->>S: complete(), at the<br/>last retirement
 ```
 
@@ -358,31 +365,29 @@ sequenceDiagram
 |---|---|---|---|
 | none (normal run) | accepted | retire once each | accepted |
 | `complete_gracefully()` | refused | run to retirement; the pool completes at the last one, at once if none is live | accepted |
-| `kill_all_and_complete()` | refused | no further stage starts; each retires as `Killed` after its timeline and host work is over; works after `complete_gracefully()` | accepted: the frames that wait for timeline or host work carry no kill flag |
+| `kill_all_and_complete()` | refused | no further stage starts; each retires as `Killed` (one that had failed or finished keeps its outcome) after its timeline and host work is over; works after `complete_gracefully()` | accepted: a kill completes the pool gracefully |
 | `complete()` | refused | stranded: they may never retire | refused: to the dead-letter queue if a handle is set and open, else let go |
 
 - **The kill flag** is one flag for the whole graph, shared by all its quanta; the user cannot
   give a quantum its own (work that must be killed apart goes in its own graph). The frames that
-  run a stage, finish a stage's completion edge or wait for an edge from an earlier quantum
+  run a stage, arrive at a stage over a completion edge or wait for an edge from an earlier quantum
   carry it as their kill switch, and the lattice checks it before it runs a frame. A killed
   frame in a heap goes out when it reaches the top of its heap. The frames that hold a killed
-  quantum open until its timeline or host work has ended carry no kill flag, on purpose: they
-  must keep waiting, so that nothing the quantum owns is freed under work that may still use it.
+  quantum open until its timeline or host work has ended carry no kill flag, on purpose, and
+  neither do the frames of the quantum's boundary, retirement and final `retire`: they must
+  keep waiting, so that nothing the quantum owns is freed under work that may still use it.
   A kill does not end a wait on a live timeline.
 - **Forced complete drops, it does not run.** Frames the sources hold are dropped without
   running, and a quantum with timeline or host work not yet over keeps what it holds (the frame
   is let go, not freed) so nothing is freed under that work.
 - **The dead-letter handle** is optional and set once with `set_dead_letters`. Its handler runs
-  on a lattice worker. With no handle set, a refused frame is let go: it is stranded. If the
+  on a lattice worker. With no handle set, a refused frame is let go: it is stranded. A frame that is not alive is let go too. If the
   user closed the handle's queue before the work it covers had ended, the refused frame leaks.
   That is the user's own doing.
 - **One rule after `complete()`.** Every frame the pool refuses follows it, whoever hands the
   frame over: a stage that hands its frame on, a frame the graph queues itself (in a `start`
-  that raced the call, at a gate release, at the drop of a `QuantumRef`), late host work, a late
-  retirement. The frame goes to the dead-letter queue, or it is let go. Nothing of it runs on
+  that raced the call, at a gate release, at the drop of a `QuantumRef`), late host work. The frame goes to the dead-letter queue, or it is let go. Nothing of it runs on
   the thread that handed it over, and no quantum retires there.
-- **Below the graph.** When a core of the lattice is removed, the lattice drops the frames still
-  in its queues once its drain deadline has passed.
 
 ## 4. The components
 
@@ -396,10 +401,10 @@ plain and needs no lock.
 | `StageGraph` | Runs each quantum through a fixed graph of stages and calls the user's `retire` once per quantum. Owns its `GraphWorkPool`. Made on a lattice with N partitions, or unattached with one partition whose source the caller drives. Sizes (reused runs and frames, queue chunk) and the health check are settings with documented defaults. | The user: `start`, `complete`, `complete_gracefully`, `kill_all_and_complete`, `set_dead_letters`. | Yes. | A small workflow engine: one request passes through a fixed graph of tasks. |
 | `Stage` | The user's code for one stage: `run` computes or submits timeline work and says what to wait for. Optional hooks: `pass_gate`, `abandoned`, `retired`. | A worker, through a graph frame. | Must be: quanta run in parallel. | The task body. |
 | `Run` | The state of one quantum: its stages' results, the lanes it used, its live count. Pooled. | Graph frames. | Yes. | A pooled per-request context object. |
-| `GraphFrame` | The one frame type of a graph. It runs a stage, or waits for a stage's timeline or host work, an edge from another quantum, or the quantum's retirement, then carries on as the next piece of work, waits, or goes back to the pool. | The lattice. | One worker at a time. | A `Runnable` that carries its own context and is reused. |
+| `GraphFrame` | The one frame type of a graph. It runs a stage, or waits for a stage's timeline or host work, an edge from another quantum, or the quantum's retirement, then carries on in place as the next piece of work (offered through the router), waits, or goes back to the pool. | The lattice. | One worker at a time. | A `Runnable` that carries its own context and is reused. |
 | `ExternalEdge`, `QuantumRef` | Links a stage of a later quantum to a stage of an earlier one. The reference keeps the earlier quantum from retiring while a later one may link to it. | The user, at `start`. | Yes. | A dependency on another request's task. |
 | `Gate` | A stage holds itself until something outside releases or fails the gate; the stage then runs once. | Any thread releases. | Yes. | A latch that releases a task. |
-| `GraphWorkPool` | The graph's `WorkPool` plus what the graph needs around it: the count of live quanta, graceful and forced completion, and the one rule for a frame the completed pool refuses (dead-letter queue if a handle is set, else let go). Private to the crate. | `StageGraph`, `HostCell`, and the graph's frames. | Yes. | An executor's `shutdown()` and `shutdownNow()` state, with a `RejectedExecutionHandler`. |
+| `GraphWorkPool` | The graph's `WorkPool` plus what the graph needs around it: the count of live quanta, graceful and forced completion, and the one rule for a frame the completed pool refuses (dead-letter queue if a handle is set, else let go). Private to the crate. | `StageGraph`, the graph's frames, and the resume of a host fire. | Yes. | An executor's `shutdown()` and `shutdownNow()` state, with a `RejectedExecutionHandler`. |
 | `WorkPool` | Builds the `WorkSource`s and one pool of reusable frames, and routes a frame to the source its routing hash picks. `complete()` refuses further offers, completes the sources and drops what they hold, plainly. Generic: it knows nothing of graphs. Can also hand out each partition's frames in offer order (the graph does not use this). | Any thread offers. | Yes. | N single-consumer inboxes, striped by hash. |
 | `WorkSource` | One partition, attached to the lattice for the pool's life. It owns the partition's MPSC queue (both ends) and its `Deferred` as plain state. Each visit: release heap tops that are ready or killed, call the optional readiness check (on a `request`), then pop the queue (a frame that waits goes into a heap, any other goes out). | Lattice workers: `request`, `pull`. Any thread offers. | Yes: one worker at a time inside; offers from any thread. | A task supplier that pinned worker threads visit, with its own inbox. |
 | `Deferred` | The frames that wait inside one `WorkSource`: one heap per lane ordered by marker, one heap ordered by deadline. | Only its `WorkSource`. | Plain state. | A `PriorityQueue` that only one thread touches. |

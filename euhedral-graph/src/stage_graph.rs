@@ -840,7 +840,7 @@ enum Ends {
 ///
 /// Dropping the last reference of a quantum that ended runs no `retire` on the dropping thread: the quantum concludes in
 /// one pooled frame (and a quantum's state may hold references of earlier quanta, which then conclude in their own
-/// frames, one after another). After `StageGraph::complete`, `retire` may run inside such a drop, or not at all.
+/// frames, one after another). After `StageGraph::complete`, that frame is refused and let go, so `retire` may never run.
 pub struct QuantumRef {
     /// The pinned quantum; taken by the drop, which lets go of one hold.
     run: Option<Arc<dyn Upstream>>,
