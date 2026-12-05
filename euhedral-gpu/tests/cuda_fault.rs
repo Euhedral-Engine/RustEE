@@ -88,7 +88,7 @@ fn a_device_fault_surfaces_through_confirm_retired_and_poisons_the_device() {
     s[0].notify_retired(Box::new(Record(seen.clone()))).unwrap();
     s[1].await_marker(after_poke).unwrap();
     let continuations =
-        Arc::new(WorkPool::unattached(retire_pool_spec::<CudaStream>(&pool, 1)).unwrap());
+        Arc::new(WorkPool::unattached(retire_pool_spec::<CudaStream, ()>(&pool, 1)).unwrap());
     let inbox = inbox::pool_inbox(&continuations);
     let confirmed = Arc::new(Mutex::new(Vec::new()));
     // Lane b's submitter travels with its continuation, which also tries to use the faulted device.

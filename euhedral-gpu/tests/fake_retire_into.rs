@@ -27,7 +27,7 @@ use common::{Runner, health_check};
 use inbox::sink_with_inbox;
 
 type Seen = Arc<Mutex<Vec<(RetireTicket, Option<GpuError>)>>>;
-type Pool = Arc<RetirePool<FakeStream>>;
+type Pool<T = ()> = Arc<RetirePool<FakeStream, T>>;
 
 fn gpu_with_fault() -> Arc<FakeGpu> {
     let gpu = FakeGpu::new();
@@ -37,20 +37,27 @@ fn gpu_with_fault() -> Arc<FakeGpu> {
 
 /// A continuation pool over the lanes `names` of `gpu`, with the user's health check as its readiness check, and a
 /// runner behind every partition (the test thread is the worker).
-fn rig(gpu: &Arc<FakeGpu>, names: &[&str]) -> (Pool, Arc<LanePool>, Vec<FakeStream>) {
+fn rig<T: Send + 'static>(
+    gpu: &Arc<FakeGpu>,
+    names: &[&str],
+) -> (Pool<T>, Arc<LanePool>, Vec<FakeStream>) {
     let (lanes, streams) = gpu.open_lanes(names, StreamOptions::default()).unwrap();
     let pool = pool_over(gpu, &lanes);
     (pool, lanes, streams)
 }
 
-fn pool_over(gpu: &Arc<FakeGpu>, lanes: &Arc<LanePool>) -> Pool {
+fn pool_over<T: Send + 'static>(gpu: &Arc<FakeGpu>, lanes: &Arc<LanePool>) -> Pool<T> {
     pool_checked(gpu, lanes, Arc::new(AtomicBool::new(true)))
 }
 
 /// The pool, whose health check runs only while `armed` is set.
-fn pool_checked(gpu: &Arc<FakeGpu>, lanes: &Arc<LanePool>, armed: Arc<AtomicBool>) -> Pool {
+fn pool_checked<T: Send + 'static>(
+    gpu: &Arc<FakeGpu>,
+    lanes: &Arc<LanePool>,
+    armed: Arc<AtomicBool>,
+) -> Pool<T> {
     let check = health_check(gpu, lanes);
-    let spec = retire_pool_spec::<FakeStream>(lanes, 2).with_readiness(move |_, _| {
+    let spec = retire_pool_spec::<FakeStream, T>(lanes, 2).with_readiness(move |_, _| {
         if armed.load(Ordering::Acquire) {
             check();
         }
@@ -63,7 +70,7 @@ fn pool_checked(gpu: &Arc<FakeGpu>, lanes: &Arc<LanePool>, armed: Arc<AtomicBool
 }
 
 /// One round of requests: what a worker pool does when it visits every source.
-fn pump(pool: &Pool) {
+fn pump<T: Send + 'static>(pool: &Pool<T>) {
     for source in pool.sources() {
         source.request(u64::MAX);
     }
@@ -83,7 +90,9 @@ fn fault(gpu: &Arc<FakeGpu>, stream: &mut FakeStream) {
 }
 
 /// A continuation that settles its ticket and records the outcome.
-fn record(seen: &Seen) -> impl FnOnce(FakeStream, RetireTicket, &Pool) + Send + 'static {
+fn record<T: Send + 'static>(
+    seen: &Seen,
+) -> impl FnOnce(FakeStream, RetireTicket, &Pool<T>) + Send + 'static {
     let seen = seen.clone();
     move |mut stream, ticket, _pool| {
         let outcome = stream.confirm_retired(ticket);
@@ -418,9 +427,9 @@ fn a_continuation_that_never_ran_goes_to_the_dead_letter_handler_on_a_worker() {
     );
 }
 
-/// What a dead-letter handler that opens its letter saw: a take of the wrong type, a take of the right type, and a
-/// second take.
-type Opened = (bool, Option<(FakeStream, (u32, Probe))>, bool);
+/// What a dead-letter handler that opens its letter saw: a take, and a second take.
+type State = (u32, Probe);
+type Opened = (Option<(FakeStream, State)>, bool);
 
 #[test]
 fn a_handler_takes_the_stream_and_state_out_of_a_stranded_continuation() {
@@ -432,12 +441,11 @@ fn a_handler_takes_the_stream_and_state_out_of_a_stranded_continuation() {
         let opened = opened.clone();
         move |mut letter, _reason| {
             let letter = letter
-                .downcast_mut::<Continuation<FakeStream>>()
+                .downcast_mut::<Continuation<FakeStream, State>>()
                 .expect("a retire_into letter");
-            let wrong = letter.take::<String>().is_none();
-            let taken = letter.take::<(u32, Probe)>();
-            let again = letter.take::<(u32, Probe)>().is_none();
-            *opened.lock().unwrap() = Some((wrong, taken, again));
+            let taken = letter.take();
+            let again = letter.take().is_none();
+            *opened.lock().unwrap() = Some((taken, again));
         }
     });
     let drops = Arc::new(AtomicUsize::new(0));
@@ -460,10 +468,9 @@ fn a_handler_takes_the_stream_and_state_out_of_a_stranded_continuation() {
     drop(pool);
     assert_eq!(queue.size(), 1);
     inbox::work(&queue, &inbox);
-    let (wrong, taken, again) = opened.lock().unwrap().take().expect("the handler ran");
-    assert!(wrong, "a take of another state type returns nothing");
+    let (taken, again) = opened.lock().unwrap().take().expect("the handler ran");
     assert!(again, "a second take returns nothing");
-    let (stream, (state, probe)) = taken.expect("a take of the right type after a wrong one");
+    let (stream, (state, probe)) = taken.expect("the first take returns what the letter carried");
     assert_eq!(state, 41);
     assert_eq!(
         drops.load(Ordering::Relaxed),

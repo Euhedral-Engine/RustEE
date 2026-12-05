@@ -247,7 +247,8 @@ mod streams {
         let mem = device_memory(&gpu);
         let buf = mem.alloc(1 << 20).unwrap();
         let continuations = Arc::new(
-            WorkPool::unattached(euhedral_gpu::retire_pool_spec::<CudaStream>(&pool, 1)).unwrap(),
+            WorkPool::unattached(euhedral_gpu::retire_pool_spec::<CudaStream, ()>(&pool, 1))
+                .unwrap(),
         );
         let inbox = inbox::pool_inbox(&continuations);
         let ran = Arc::new(std::sync::Mutex::new(Vec::new()));

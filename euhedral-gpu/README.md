@@ -87,7 +87,8 @@ It builds on [`euhedral-core`](../euhedral-core) (frames), [`euhedral-graph`](..
   - `confirm_retired(ticket)` returns the device failure behind the ticket (`DeclaredDead` when the device was declared dead and no callback ended the retirement), or `None`. It releases the values kept with `Enqueue::keep`, so the host buffers a copy reads live until the retirement is
     confirmed. Settling a ticket on another stream than the one that armed it is `Some(Invalid)` and releases nothing.
   - `retire_into(stream, &pool, dead_letters, |stream, ticket, pool| ...)` arms a retirement whose continuation waits in
-    `pool`, a `RetirePool` built with `retire_pool_spec` over the lanes' `LanePool`. The device's callback only marks the
+    `pool`, a `RetirePool<S, T>` built with `retire_pool_spec::<S, T>` over the lanes' `LanePool`. A pool has one state class: `()` for
+    `retire_into`, `T` for `retire_into_with` (state `T`). The device's callback only marks the
     retirement arrived; the continuation is released from the pool and runs on a worker, never on the driver's thread.
     `dead_letters` is an optional `DeadLetterHandle`. The submitter **travels with its continuation**: it is taken by
     value and handed to the closure with the ticket and the pool (to arm the next retirement), so the frame that
@@ -96,9 +97,8 @@ It builds on [`euhedral-core`](../euhedral-core) (frames), [`euhedral-graph`](..
     another lane pool, a completed pool, or a stream with a ticket outstanding. A device already poisoned when
     `retire_into` is called releases the continuation at once with `POISONED_STATUS`. Keep the pool alive until its continuations have run. A continuation whose pool is gone (or whose source completed
     first) goes to the dead-letter handle when one is set, and is dropped otherwise. A dead-letter handler downcasts the
-    letter to `Continuation<S>` and calls `take::<T>()`, naming the state's type (`()` for `retire_into`): it gets the
-    stream and the state back, and dropping the emptied letter destroys nothing and sends nothing. A take of another
-    state type, or of an emptied letter, returns `None` and changes nothing. The handler runs on a worker; a stream
+    letter to `Continuation<S, T>` and calls `take()`: it gets the stream and the state back, and dropping the emptied
+    letter destroys nothing and sends nothing. A take of an emptied letter returns `None` and changes nothing. The handler runs on a worker; a stream
     dropped there waits for the device, so hand it to its owner instead. The call is thread safe.
 - **Kernels from outside.** A `Module` loads from `from_source` or from `from_image`; the crate enumerates no kernels.
   - `from_source` compiles CUDA C with NVRTC for the device's exact architecture (or PTX for the newest architecture
@@ -209,7 +209,7 @@ streams[1]
 
 // The copy's retirement continues in a work pool over the lanes. The submitter travels with the continuation,
 // which hands it back to its source: dropping a submitter waits for the device, so a continuation never drops one.
-let pool = Arc::new(WorkPool::unattached(retire_pool_spec(&lanes, 1)).unwrap());
+let pool = Arc::new(WorkPool::unattached(retire_pool_spec::<_, ()>(&lanes, 1)).unwrap());
 let inbox = Arc::new(Inbox::default());
 pool.sources()[0].clone().add_downstream(inbox.clone());
 let returned = Arc::new(Mutex::new(None));
