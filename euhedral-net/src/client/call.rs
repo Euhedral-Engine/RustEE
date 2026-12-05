@@ -78,6 +78,7 @@ use crate::proto::h3::frame::H3ErrorCode;
 #[cfg(feature = "http3")]
 use crate::proto::h3::{H3EndpointCore, H3EndpointEvent, H3Event, H3Role, H3Transmit};
 use crate::station::{Drive, Post, Station};
+use crate::timeouts::Timer;
 #[cfg(feature = "tls")]
 use crate::tls::{
     AlpnProtocol, CLOSE_NOTIFY_ALERT, CutoverOutcome, KtlsRecordAction, TlsDriver, TlsError,
@@ -1349,6 +1350,8 @@ struct CallState {
     delivery: Box<dyn ResponseDelivery>,
     started_at: Instant,
     deadline_at: Option<Instant>,
+    /// The call's armed deadline, taken out of the timeouts when the call leaves `calls`.
+    deadline_timer: Option<Timer>,
     attempt: u32,
     redirect_hops: usize,
     interim_seen: usize,
@@ -1590,11 +1593,11 @@ impl<P: RetryPolicy> ClientActor<P> {
             return;
         }
 
-        if let Some(at) = deadline_at {
+        let deadline_timer = deadline_at.map(|at| {
             let call_id = req.call_id;
             self.station
-                .arm(at, |_| ClientEvent::CallDeadlineFired(call_id));
-        }
+                .arm(at, |_| ClientEvent::CallDeadlineFired(call_id))
+        });
 
         let call_id = req.call_id;
         let body_replayable = !req.method.is_client_streaming();
@@ -1612,6 +1615,7 @@ impl<P: RetryPolicy> ClientActor<P> {
                 delivery: req.delivery,
                 started_at: now,
                 deadline_at,
+                deadline_timer,
                 attempt: 1,
                 redirect_hops: 0,
                 interim_seen: 0,
@@ -1715,6 +1719,15 @@ impl<P: RetryPolicy> ClientActor<P> {
             self.process_h3_events(state, family, &mut extra_ev);
         }
         self.drain_call_outbound(state, call_id);
+    }
+
+    /// Removes the call and takes its deadline out of the timeouts, so a finished call holds no entry.
+    fn take_call(&self, state: &mut ClientState<P>, call_id: u64) -> Option<CallState> {
+        let call = state.calls.remove(&call_id)?;
+        if let Some(timer) = call.deadline_timer {
+            self.station.cancel(timer);
+        }
+        Some(call)
     }
 
     fn on_call_deadline(self: &Arc<Self>, state: &mut ClientState<P>, call_id: u64) {
@@ -4310,7 +4323,7 @@ impl<P: RetryPolicy> ClientActor<P> {
             .get(conn_slot)
             .map_or(0, |c| c.rx_leftover.iter().map(Piece::len).sum());
 
-        let Some(mut call) = state.calls.remove(&call_id) else {
+        let Some(mut call) = self.take_call(state, call_id) else {
             return;
         };
         if let Some(conn) = state.tcp_conns.get_mut(conn_slot) {
@@ -5041,7 +5054,7 @@ impl<P: RetryPolicy> ClientActor<P> {
         if let Some(conn) = state.tcp_conns.get_mut(conn_slot) {
             conn.h2_streams.remove(&stream_id);
         }
-        let Some(mut call) = state.calls.remove(&call_id) else {
+        let Some(mut call) = self.take_call(state, call_id) else {
             return;
         };
 
@@ -5766,12 +5779,13 @@ impl<P: RetryPolicy> ClientActor<P> {
             (None, _) => ep.quic_timer = None,
             (Some(deadline), Some((armed, _))) if deadline >= armed => {}
             (Some(deadline), _) => {
-                let generation =
-                    self.station
-                        .arm(deadline, |generation| ClientEvent::QuicTimeoutFired {
-                            family,
-                            generation,
-                        });
+                let generation = self
+                    .station
+                    .arm(deadline, |generation| ClientEvent::QuicTimeoutFired {
+                        family,
+                        generation,
+                    })
+                    .generation;
                 ep.quic_timer = Some((deadline, generation));
             }
         }
@@ -6100,7 +6114,7 @@ impl<P: RetryPolicy> ClientActor<P> {
                 };
                 let pool_key = h3_endpoint_mut(state, family)
                     .and_then(|ep| ep.handle_to_key.get(&handle.0).cloned());
-                let Some(mut call) = state.calls.remove(&call_id) else {
+                let Some(mut call) = self.take_call(state, call_id) else {
                     return;
                 };
                 let CallPhase::ActiveH3 {
@@ -6615,7 +6629,7 @@ impl<P: RetryPolicy> ClientActor<P> {
         call_id: u64,
         err: NetError,
     ) {
-        let Some(mut call) = state.calls.remove(&call_id) else {
+        let Some(mut call) = self.take_call(state, call_id) else {
             return;
         };
         call.cancel_handle.cancel();
@@ -6764,7 +6778,7 @@ impl<P: RetryPolicy> ClientActor<P> {
     }
 
     fn finish_call_error(&self, state: &mut ClientState<P>, call_id: u64, err: NetError) {
-        let Some(call) = state.calls.remove(&call_id) else {
+        let Some(call) = self.take_call(state, call_id) else {
             return;
         };
         if matches!(err, NetError::Canceled) {

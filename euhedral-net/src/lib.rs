@@ -11,6 +11,8 @@
 
 pub mod client;
 pub mod dns;
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
+mod drain;
 pub mod error;
 pub mod frame;
 pub mod message;

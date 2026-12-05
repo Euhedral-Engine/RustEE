@@ -35,7 +35,8 @@ use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Sin
 use euhedral_graph::clock::Clock;
 use euhedral_hashing::hasher_api::mix_with_zero_check;
 
-use crate::timeouts::Timeouts;
+use crate::drain::Drain;
+use crate::timeouts::{Timeouts, Timer};
 
 /// Derives a non-zero per-station hash from the owner's allocation address.
 fn owner_id<T>(owner: &Weak<T>) -> u64 {
@@ -64,7 +65,7 @@ struct Inbox<E> {
 /// The bounds of one visit of the key.
 struct Visit {
     now: Instant,
-    queued: u64,
+    queued: Drain,
 }
 
 /// The inbox, the key and the downstream of one source.
@@ -107,11 +108,16 @@ impl<T: Drive> Station<T> {
         self.clock.now()
     }
 
-    /// Arms `event_of(generation)` for `at` and returns the generation: `run` gets the event at the first visit at
-    /// or after `at`. The owner forgets the generation to cancel, and ignores an event of one it no longer holds.
-    /// Only `run` calls this.
-    pub(crate) fn arm(&self, at: Instant, event_of: impl FnOnce(u64) -> T::Event) -> u64 {
+    /// Arms `event_of(generation)` for `at`: `run` gets the event at the first visit at or after `at`. The owner
+    /// cancels with the timer, or forgets its generation and ignores an event of one it no longer holds. Only `run`
+    /// calls this.
+    pub(crate) fn arm(&self, at: Instant, event_of: impl FnOnce(u64) -> T::Event) -> Timer {
         self.inbox.enter().timeouts.arm(at, event_of)
+    }
+
+    /// Takes the event of `timer` out of the heap if it is still armed. Only `run` calls this.
+    pub(crate) fn cancel(&self, timer: Timer) -> bool {
+        self.inbox.enter().timeouts.cancel(timer)
     }
 
     /// What one visit does: the events queued when it starts, then the timeouts due by then. The count is read
@@ -121,7 +127,7 @@ impl<T: Drive> Station<T> {
         let now = self.clock.now();
         Visit {
             now,
-            queued: inbox.events.size_long(),
+            queued: Drain::of(&inbox.events),
         }
     }
 
@@ -129,12 +135,8 @@ impl<T: Drive> Station<T> {
     /// The entry is dropped before `run`, which may arm.
     fn next_event(&self, visit: &mut Visit) -> Option<T::Event> {
         let mut inbox = self.inbox.enter();
-        if visit.queued > 0 {
-            visit.queued -= 1;
-            if let Some(event) = inbox.events.poll() {
-                return Some(event);
-            }
-            visit.queued = 0;
+        if let Some(event) = visit.queued.next(&mut inbox.events) {
+            return Some(event);
         }
         inbox.timeouts.pop_due(visit.now)
     }

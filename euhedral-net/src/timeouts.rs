@@ -1,68 +1,65 @@
 //! The timeout events of one source: a plain heap ordered by deadline.
 //!
-//! A source arms a deadline with an event, and a visit pops what is due. Cancelling is the owner's: it forgets the
-//! generation [`arm`](Timeouts::arm) returned, and an event of a generation it no longer holds is ignored when it
-//! reaches the top. Plain state: only the holder of the source's key touches it.
+//! A source arms a deadline with an event, and a visit pops what is due. The owner cancels with the [`Timer`]
+//! [`arm`](Timeouts::arm) returned, which takes the entry and its event out at once; an owner that only forgets the
+//! generation instead ignores the event when it reaches the top. Plain state: only the holder of the source's key
+//! touches it.
 
-use std::cmp::{Ordering, Reverse};
-use std::collections::BinaryHeap;
 use std::time::Instant;
 
-struct Entry<E> {
-    at: Instant,
-    generation: u64,
-    event: E,
+use euhedral_data_structures::collections::{IndexedHeap, Slab};
+
+/// What [`Timeouts::arm`] returns: the generation, which is never reused, and where the entry lives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Timer {
+    pub(crate) generation: u64,
+    slot: usize,
 }
 
-impl<E> PartialEq for Entry<E> {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
-    }
-}
-
-impl<E> Eq for Entry<E> {}
-
-impl<E> PartialOrd for Entry<E> {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl<E> Ord for Entry<E> {
-    fn cmp(&self, other: &Self) -> Ordering {
-        (self.at, self.generation).cmp(&(other.at, other.generation))
-    }
-}
-
-/// A min-heap of `(deadline, event)`; equal deadlines come out in the order they were armed.
+/// A min-heap of `(deadline, event)`; equal deadlines come out in the order they were armed. The heap holds only
+/// the deadline and the arming order: the event waits in a slab under the same slot.
 pub(crate) struct Timeouts<E> {
-    heap: BinaryHeap<Reverse<Entry<E>>>,
+    due: IndexedHeap<(Instant, u64)>,
+    events: Slab<E>,
     next_generation: u64,
 }
 
 impl<E> Timeouts<E> {
     pub(crate) fn new() -> Self {
         Self {
-            heap: BinaryHeap::new(),
+            due: IndexedHeap::new(),
+            events: Slab::new(),
             next_generation: 0,
         }
     }
 
-    /// Arms `event_of(generation)` for `at` and returns the generation, which is never reused.
-    pub(crate) fn arm(&mut self, at: Instant, event_of: impl FnOnce(u64) -> E) -> u64 {
+    /// Arms `event_of(generation)` for `at`; the generation is never reused.
+    pub(crate) fn arm(&mut self, at: Instant, event_of: impl FnOnce(u64) -> E) -> Timer {
         let generation = self.next_generation;
         self.next_generation += 1;
-        self.heap.push(Reverse(Entry {
-            at,
-            generation,
-            event: event_of(generation),
-        }));
-        generation
+        let slot = self.events.insert(event_of(generation));
+        let pushed = self.due.push(slot, (at, generation));
+        debug_assert!(pushed.is_ok(), "a slab slot is in the heap once");
+        Timer { generation, slot }
+    }
+
+    /// Takes the event of `timer` out if it is still armed: false once it came out or was cancelled.
+    pub(crate) fn cancel(&mut self, timer: Timer) -> bool {
+        if self
+            .due
+            .get(timer.slot)
+            .is_none_or(|&(_, live)| live != timer.generation)
+        {
+            return false;
+        }
+        self.due.remove(timer.slot);
+        self.events.remove(timer.slot);
+        true
     }
 
     /// The earliest deadline, if any is armed.
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
-        self.heap.peek().map(|Reverse(entry)| entry.at)
+        self.due.peek().map(|(_, &(at, _))| at)
     }
 
     /// The event of the earliest deadline at or before `now`.
@@ -70,7 +67,8 @@ impl<E> Timeouts<E> {
         if self.next_deadline()? > now {
             return None;
         }
-        self.heap.pop().map(|Reverse(entry)| entry.event)
+        let (slot, _) = self.due.pop()?;
+        self.events.remove(slot)
     }
 }
 
