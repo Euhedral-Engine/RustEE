@@ -589,13 +589,13 @@ pub trait Stage<Q, L: Timeline + ?Sized = dyn Timeline>: Send + Sync {
     /// **Derivation from lower-crate guarantees.**
     ///
     /// - `euhedral-core`: [`AbstractExecutor::run`](euhedral_core::generics::AbstractExecutor::run) finishes every
-    ///   offered [`Frame`] through exactly one finalizer ([`Frame::do_finally`] or [`Frame::do_finally_with_error`]) --
+    ///   offered `Frame` through exactly one finalizer (`Frame::do_finally` or `Frame::do_finally_with_error`) --
     ///   skipping `execute` for a killed [`FrameHeader`] while still calling `do_finally` -- and [`FrameSink::offer`]
     ///   either accepts a frame or hands that same frame back in `Err` untouched. Every stage
     ///   and completion frame of both upstream and target quanta therefore accounts for its live count exactly once,
     ///   and upstream quanta drain to either submission or quiesce instead of silently dropping waiting edges.
     /// - `euhedral-data-structures`: the release-acquire slot publication of its lock-free queues
-    ///   ([`MpmcQueue`] for the graph's run and frame pools, and
+    ///   (`MpmcQueue` for the graph's run and frame pools, and
     ///   [`MpscQueue`](euhedral_data_structures::queues::MpscQueue) / partitioned queues in sinks and the work pool) orders run initialization and frame writes before any worker executes or finalizes a frame
     ///   and orders a retired run's unbind before reuse.
     /// - Combined in `StageGraph`: [`StageGraph::start`] initializes the quantum's atomic live count (`Release`) with
@@ -876,10 +876,10 @@ impl fmt::Debug for QuantumRef {
 /// submits or finishes its own `abandoned` hooks happens-before `abandoned` on the target quantum.
 ///
 /// **Derivation from lower-crate guarantees.** This follows from `euhedral-core`'s single-finalizer frame lifecycle
-/// ([`AbstractExecutor::run`](euhedral_core::generics::AbstractExecutor::run) calls [`Frame::do_finally`] or
-/// [`Frame::do_finally_with_error`] once per frame, including killed frames, and [`FrameSink::offer`] returns any
+/// ([`AbstractExecutor::run`](euhedral_core::generics::AbstractExecutor::run) calls `Frame::do_finally` or
+/// `Frame::do_finally_with_error` once per frame, including killed frames, and [`FrameSink::offer`] returns any
 /// refused frame in `Err`, untouched) and `euhedral-data-structures`'s release-acquire queue publication
-/// ([`MpmcQueue`] run/frame pools and [`MpscQueue`](euhedral_data_structures::queues::MpscQueue) sinks and the work pool),
+/// (`MpmcQueue` run/frame pools and [`MpscQueue`](euhedral_data_structures::queues::MpscQueue) sinks and the work pool),
 /// together with `StageGraph`'s `Release`/`AcqRel` live count (`roots + 1 + edges` at `start`, decremented on arrival
 /// or when its killable completion marker frames finish) and each upstream stage's `AcqRel`-sealed `TakeAllStack`
 /// (sealed `Delivered` on submission or `Abandoned` at quiesce after the upstream quantum's own [`Stage::abandoned`] hooks).
