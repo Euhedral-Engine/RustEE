@@ -855,14 +855,9 @@ fn close_clone(name: &str, clone: &ObjectClone, deadline: Instant) {
         .liveness_registry()
         .is_none_or(|registry| registry.await_termination(deadline));
     if stopped {
-        // Each pass must clear fewer frames than the one before, so a clone that keeps
-        // refilling cannot hold the close.
-        let mut previous = u64::MAX;
-        while let Ok(cleared @ 1..) =
-            panic::catch_unwind(AssertUnwindSafe(|| clone.reset(deadline)))
-            && cleared < previous
-        {
-            previous = cleared;
+        // Nothing can offer to the clone once its workers have stopped, so one pass empties it.
+        if panic::catch_unwind(AssertUnwindSafe(|| clone.reset(deadline))).is_err() {
+            log::error!(target: name, "failed to clear the clone on core {:?}", clone.core());
         }
     } else {
         log::warn!(
