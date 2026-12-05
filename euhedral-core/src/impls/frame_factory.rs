@@ -32,7 +32,16 @@ impl<D, F: Frame> FrameFactory<D, F> {
         create: impl FnMut(u64, D) -> TypedFrame<F> + Send + 'static,
         replace: impl FnMut(D, &mut TypedFrame<F>) + Send + 'static,
     ) -> Self {
-        Self::with_stamp(Some(affinity::current_cpu_info().copied()), create, replace)
+        Self::with_origin(affinity::current_cpu_info().copied(), create, replace)
+    }
+
+    /// Like [`new`](Self::new), but stamps `origin` instead of reading the CPU.
+    pub(crate) fn with_origin(
+        origin: Option<CpuInfo>,
+        create: impl FnMut(u64, D) -> TypedFrame<F> + Send + 'static,
+        replace: impl FnMut(D, &mut TypedFrame<F>) + Send + 'static,
+    ) -> Self {
+        Self::with_stamp(Some(origin), create, replace)
     }
 
     fn with_stamp(
