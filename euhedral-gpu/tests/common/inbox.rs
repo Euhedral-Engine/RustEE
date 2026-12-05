@@ -1,5 +1,7 @@
 //! A sink with a receiver behind it, and the test thread as its worker.
 
+#![allow(dead_code, reason = "each test binary uses part of the fixtures")]
+
 use std::sync::{Arc, Mutex};
 
 use euhedral_core::frames::{Failure, FrameBox};

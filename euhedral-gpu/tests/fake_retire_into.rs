@@ -91,13 +91,16 @@ fn record(seen: &Seen) -> impl FnOnce(FakeStream, RetireTicket, &Pool) + Send + 
     }
 }
 
-/// A dead-letter handle whose handler records each reason and drops its letter, and the inbox the test thread works.
-fn letters() -> (
+/// The dead-letter queue, its inbox, the handle to it, and the reasons its handler saw.
+type Letters = (
     Arc<QueueIngestSink>,
     Arc<inbox::Inbox>,
     DeadLetterHandle,
     Arc<Mutex<Vec<DeadLetterReason>>>,
-) {
+);
+
+/// A dead-letter handle whose handler records each reason and drops its letter, and the inbox the test thread works.
+fn letters() -> Letters {
     let (queue, inbox) = sink_with_inbox();
     let reasons = Arc::new(Mutex::new(Vec::new()));
     let handle = DeadLetterHandle::new(queue.clone(), {

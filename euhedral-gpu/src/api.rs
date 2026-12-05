@@ -283,7 +283,8 @@ pub trait Stream: Send + Sized + 'static {
     /// Settles a retirement: the device failure behind it, or `None`. Never panics. Values kept for the retirement are
     /// released (except on [`POISONED_STATUS`], which cannot identify which work finished). A non-zero device fault
     /// status poisons the device (if not already poisoned) and returns `Some(GpuError::Poisoned(Box::new(cause)))`
-    /// matching [`Gpu::poisoned`]; a non-fault call error returns `Some(GpuError::Call { .. })`. A ticket armed on
+    /// matching [`Gpu::poisoned`] (a [`POISONED_STATUS`] ticket, the status of a retirement the device was declared dead
+    /// under, returns the cause when one is recorded and `Some(GpuError::DeclaredDead)` when none is); a non-fault call error returns `Some(GpuError::Call { .. })`. A ticket armed on
     /// another stream is refused with `Some(Invalid)` and releases nothing.
     ///
     /// This is a method of the submitter, which owns the kept values, so the continuation that follows a retirement

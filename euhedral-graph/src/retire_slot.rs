@@ -1,4 +1,4 @@
-//! The slot a device retirement fills.
+//! The slot a lane retirement fills.
 
 use std::fmt;
 
@@ -11,7 +11,7 @@ const ARRIVED: u64 = 1 << 32;
 /// where whoever waits for the retirement reads it: the callback stores one word and does nothing else, so nothing
 /// polls.
 ///
-/// A caller arms it once at a time. The callback makes no driver call, takes no lock and allocates nothing. Thread
+/// A caller arms it once at a time. The callback makes no outside call, takes no lock and allocates nothing. Thread
 /// safe.
 pub struct RetireSlot {
     /// The arrived bit and the status as `u32`, stored together.

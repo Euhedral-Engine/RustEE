@@ -25,7 +25,7 @@ It builds on [`euhedral-core`](../euhedral-core) (frames), [`euhedral-graph`](..
 | [`error`](src/error.rs) | `GpuError`, the one error type. |
 | [`poison`](src/poison.rs) | `Poison`: a device's first fault, set once. |
 | [`shape`](src/shape.rs) | `Fingerprint`, `ShapeHasher`, `CopyKind`. |
-| [`retire`](src/retire.rs) | `retire_into`: a retirement that continues as a frame offered to the caller's `QueueIngestSink`. |
+| [`retire`](src/retire.rs) | `retire_into`: a retirement whose continuation waits in a work pool and runs on a worker once the device's callback marks it. |
 | [`module_cache`](src/module_cache.rs) | `ModuleCache`, `CacheKey`, `cache_key`: compiled modules keyed by a content hash. |
 | [`fake`](src/fake/mod.rs) (feature `fake`) | `FakeGpu`, a stepped device with no wall clock, and its streams, modules and graphs. |
 | [`cuda`](src/cuda/mod.rs) (feature `cuda`) | `CudaGpu`, `CudaStream`, `CudaModule`, `CudaKernel`, `CudaGraph`, `Nvrtc`. |
@@ -84,67 +84,19 @@ It builds on [`euhedral-core`](../euhedral-core) (frames), [`euhedral-graph`](..
     outstanding (`outstanding_tickets()`). `retire_into_with` carries extra state with the stream and returns it on failure.
   - Dropping a submitter is a shutdown call (it waits for the device and its callbacks): drop it in the
     owning source's lifecycle stop path, and let a continuation hand the stream back to that source instead of dropping it.
-  - `confirm_retired(ticket)` returns the device failure behind the ticket, or `None`. It releases the values kept with `Enqueue::keep`, so the host buffers a copy reads live until the retirement is
+  - `confirm_retired(ticket)` returns the device failure behind the ticket (`DeclaredDead` when the device was declared dead and no callback ended the retirement), or `None`. It releases the values kept with `Enqueue::keep`, so the host buffers a copy reads live until the retirement is
     confirmed. Settling a ticket on another stream than the one that armed it is `Some(Invalid)` and releases nothing.
-  - `retire_into(stream, &sink, dead_letters, |stream, ticket| frame)` arms a retirement whose continuation is a
-    frame offered to `sink`, a `QueueIngestSink` the caller's graph pulls from. `dead_letters` is an optional
-    `DeadLetterHandle`. The submitter **travels with its continuation**: it is taken by value and
-    handed back to the closure with the ticket, so the frame that continues the work owns the stream and its kept
-    values. A submission finishing never counts as completion. A device already poisoned when `retire_into` is
-    called offers the continuation at once with `POISONED_STATUS`. A sink that has completed refuses the call and the
-    stream and state come back in the error; if it completes later, the continuation goes to the dead-letter handle,
-    whose handler runs on a worker, or, with no handle, is leaked with its stream (never dropped, as dropping a
-    stream waits for the device). The call is thread safe; the continuation runs on a worker, never on the driver's
-    thread.
-- **Kernels from outside.** A `Module` loads from `from_source` or from `from_image`; the crate enumerates no kernels.
-  - `from_source` compiles CUDA C with NVRTC for the device's exact architecture (or PTX for the newest architecture
-    NVRTC knows; `CompileOptions::arch_specific` asks for the architecture-specific
-    machine code instead, and is an error naming the architecture when NVRTC does not list it), with the options, include paths and in-memory headers of
-    `CompileOptions`. With `cache_dir` set, the result is cached on disk. A cache entry that will not load is rebuilt.
-  - `from_image` takes PTX, a cubin or a fatbin that the application produced in its own build. No NVRTC is needed.
-  - NVRTC is loaded at run time. The search order on Linux is the
-    explicit `CompileOptions::compiler`, then `EUHEDRAL_NVRTC`, then the loader's own search, then `$CUDA_HOME/lib64`,
-    `$CUDA_PATH/lib64`, `/usr/local/cuda/lib64` and `/usr/local/cuda-*/lib64`. On Windows it is the explicit path,
-    `EUHEDRAL_NVRTC`, `nvrtc64_130_0.dll` and `nvrtc64_120_0.dll` found through the absolute entries of `PATH`
-    (the working directory is never searched), then `bin\x64` and `bin` of
-    `%CUDA_HOME%` and `%CUDA_PATH%`.
-  - `Module::kernel(name)` looks a kernel up by its unmangled symbol (declare kernels `extern "C"`). `Args` packs the
-    arguments (`Args::new().device(addr).arg(2.5f32)`); where the driver reports the kernel's parameter sizes, a launch
-    with arguments that do not fit is `Err(Args)` before the driver sees it.
-  - `Module::kernel_with(name, KernelOptions { max_dynamic_shared_bytes })` opts the kernel in, once at the lookup, to
-    more dynamic shared memory than the driver's default; a launch above the kernel's limit is `Err(Invalid)` naming
-    the kernel, the bytes and the limit.
-  - `Module::image_bytes()` reports the byte length of the loaded image, and
-    `Kernel::local_bytes_per_thread()` reports static per-thread local memory. On the fake backend, `FakeGpu::define_with_local_bytes`
-    configures a kernel's per-thread local memory.
-  - `Kernel::occupancy(block_threads, dynamic_shared_bytes)` queries the maximum number of active blocks that can
-    reside concurrently on one multiprocessor. It returns
-    `Ok(0)` when a configuration cannot reside on a multiprocessor and refuses `block_threads == 0` or
-    `block_threads > i32::MAX as u32` with `Err(GpuError::Invalid(_))`. On CUDA it calls
-    the driver, so query it at setup or planning time rather than on the hot submission path. On the
-    fake backend it is modeled from `DeviceAttributes` and the kernel's dynamic shared limit,
-    and `FakeGpu::set_kernel_occupancy` overrides the model per kernel name for tests.
-- **Recurring sequences.**
-  - `Gpu::record(&mut [&mut a, &mut b], |q| ...)` runs the closure once for real and records it. The same code path then serves
-    `fingerprint` (a probe: nothing reaches the device) and `update` (new argument values: launch *n* of the update
-    is launch *n* of the recording).
-  - The **shape** is the operations in order, their stream indexes, the `order` edges, kernel identities, launch
-    geometry, argument layouts, and the parameters of copies and memsets. A sequence of another shape is
-    `Err(ShapeChanged)` and applies nothing: call `rerecord` (see `Rerecorded`).
-  - A failed capture is `Err(Capture)`, and the work itself ran regardless.
-  - A replay is one submission on the stream it is launched on; its lane marker is that stream's `mark()` afterwards.
-    A replay with the arguments of an update does not touch a replay in flight.
-  - Host memory that a recorded copy reads is read again by every replay: use pinned memory, and hand it to the
-    recording with `Enqueue::keep`. Every pointer a recording names must stay valid for every replay until the graph
-    drops. A replay in flight survives the graph dropping; arm one retirement per replay. `replay` takes
-    `&mut` the graph: the owner of the graph decides which
-    stream replays it, and a graph that several lanes need is one graph per lane. The recording's own run is a real run too, so a failed recording, or a graph dropped right after `record`, leaves the run its buffers.
-- **Failures are values.** A device fault (an illegal address, a launch failure) surfaces through `confirm_retired`
-  as `Poisoned(cause)` and poisons the device: later calls return `Err(Poisoned(cause))` at once, and every marker
-  reads as reached. A fault is sticky for the process, so recovery is a new process. Nothing panics on the lattice.
-- **Build-time calls.** Module loading (compile, file reads, the driver's load), dropping a stream and dropping a
-  graph block. Run them in the frame or item that needs them; a worker is a CPU. Keep them out of paths that run per item,
-  and before the work they would stall starts: module loads and device frees also wait for the context's running kernels.
+  - `retire_into(stream, &pool, dead_letters, |stream, ticket, pool| ...)` arms a retirement whose continuation waits in
+    `pool`, a `RetirePool` built with `retire_pool_spec` over the lanes' `LanePool`. The device's callback only marks the
+    retirement arrived; the continuation is released from the pool and runs on a worker, never on the driver's thread.
+    `dead_letters` is an optional `DeadLetterHandle`. The submitter **travels with its continuation**: it is taken by
+    value and handed to the closure with the ticket and the pool (to arm the next retirement), so the frame that
+    continues the work owns the stream and its kept values. The closure returns nothing. A submission finishing never
+    counts as completion. The call refuses, with the stream and state in the error and nothing armed, a stream of
+    another lane pool, a completed pool, or a stream with a ticket outstanding. A device already poisoned when
+    `retire_into` is called releases the continuation at once with `POISONED_STATUS`. The pool holds the continuation;
+    the continuation holds the pool only weakly. A continuation that never ran (the pool completed or dropped first)
+    goes to the dead-letter handle, whose handler runs on a worker, or, with no handle, is dropped. The call is thread safe.
 
 ```rust
 use std::sync::{Arc, Mutex};
@@ -152,13 +104,14 @@ use std::sync::{Arc, Mutex};
 use euhedral_core::frames::{Failure, FrameBox};
 use euhedral_core::generics::{AbstractExecutor, LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_core::impls::DefaultExecutor;
-use euhedral_core::ingest::{IngestSink, QueueIngestSink};
 use euhedral_gpu::fake::{FakeGpu, FakeModule};
 use euhedral_gpu::{
-    Args, CompileOptions, Enqueue, LaneEnqueue, Gpu, Launch, Module, OnceFrame, Stream, StreamOptions, retire_into,
+    Args, CompileOptions, Enqueue, LaneEnqueue, Gpu, Launch, Module, Stream, StreamOptions, retire_into,
+    retire_pool_spec,
 };
+use euhedral_graph::WorkPool;
 
-// The worker's end of the sink: the frames a request delivers wait here.
+// The worker's end of the pool's sources: the frames a request delivers wait here.
 #[derive(Default)]
 struct Inbox(Mutex<Vec<FrameBox>>);
 impl LatticeTerminal for Inbox {
@@ -202,33 +155,28 @@ streams[1]
     })
     .unwrap();
 
-// The copy's retirement continues as a frame offered to the sink. The submitter travels with it,
-// and the frame hands it back to its source: dropping a submitter waits for the device, so a frame never drops one.
-let sink = Arc::new(QueueIngestSink::new());
+// The copy's retirement continues in a work pool over the lanes. The submitter travels with the continuation,
+// which hands it back to its source: dropping a submitter waits for the device, so a continuation never drops one.
+let pool = Arc::new(WorkPool::unattached(retire_pool_spec(&lanes, 1)).unwrap());
 let inbox = Arc::new(Inbox::default());
-sink.delegate().add_downstream(inbox.clone());
+pool.sources()[0].clone().add_downstream(inbox.clone());
 let returned = Arc::new(Mutex::new(None));
 let copy_lane = streams.remove(1);
-retire_into(copy_lane, &sink, None, {
+retire_into(copy_lane, &pool, None, {
     let returned = returned.clone();
-    move |mut stream, ticket| {
+    move |mut stream, ticket, _pool| {
         let failure = stream.confirm_retired(ticket);
-        OnceFrame::new(1, move || {
-            *returned.lock().unwrap() = Some((failure, stream));
-        })
-        .into_box()
+        *returned.lock().unwrap() = Some((failure, stream));
     }
 })
 .unwrap_or_else(|e| panic!("{}", e.error));
 
 // A fake device runs when it is stepped; a real one runs by itself. Here the loop is the worker.
 gpu.run_until_idle();
-// The first frame runs the continuation, which offers the frame it made to the same sink: two rounds.
-for _ in 0..2 {
-    sink.delegate().request(u64::MAX);
-    for frame in std::mem::take(&mut *inbox.0.lock().unwrap()) {
-        DefaultExecutor::new().run(frame);
-    }
+// The callback marked the retirement arrived, so a request releases the continuation: the worker runs it.
+pool.sources()[0].request(u64::MAX);
+for frame in std::mem::take(&mut *inbox.0.lock().unwrap()) {
+    DefaultExecutor::new().run(frame);
 }
 let (failure, copy_lane) = returned.lock().unwrap().take().expect("the continuation ran");
 assert_eq!(failure, None); // retired, no failure
@@ -331,8 +279,9 @@ closure (which a request of any partition calls): it asks the lanes' queues whet
 `declare_dead` on the pool. A declaration is the device's, not the view's: it reaches every waiter on the device,
 whichever of `SharedLanes::pool` and `SharedLanes::queues`, or any pool built over the same streams, it reads, so a frame
 that waits for a retirement is released instead of waiting for a callback that never comes. A released frame finds its
-retirement slot empty (`RetireSlot::status` is `None`: no callback stored a status) and must treat that as failed: it is not
-confirmed as `Poisoned(cause)`. The dead flag is the `Device`'s (`Device::health`), so every `CudaGpu::from_device` over
+retirement slot empty (`RetireSlot::status` is `None`: no callback stored a status) and must treat that as failed. A
+`retire_into` continuation does so itself: its ticket carries `POISONED_STATUS`, and `confirm_retired` answers
+`GpuError::DeclaredDead` (or `Poisoned(cause)` when a cause was recorded). The dead flag is the `Device`'s (`Device::health`), so every `CudaGpu::from_device` over
 one `Device` object shares it; two `Device` objects of one card do not. A pool of several devices marks every one of them dead: build one pool per GPU to keep one running.
 
 A pool of several backends is built by hand: `LanePoolBuilder::reserve` a range per backend, `Gpu::open_lanes_at` at the
@@ -342,7 +291,7 @@ lane its own opening call did not make: a frame behind a marker of another backe
 open the lanes that must order each other in one call.
 
 Every retirement that a callback ends because of a device fault, the faulting work's own included, is confirmed as
-`Poisoned(cause)`, where `cause` is exactly `Gpu::poisoned()`. It is a `Fault` with `call` `"device work"`, the driver's `code` and its `name`. A status that is not a device fault (the work failed, the device is intact) is confirmed as `Call`. A retirement no callback ends (the caller declared the device dead and released the wait) has no status to confirm; see above.
+`Poisoned(cause)`, where `cause` is exactly `Gpu::poisoned()`. It is a `Fault` with `call` `"device work"`, the driver's `code` and its `name`. A status that is not a device fault (the work failed, the device is intact) is confirmed as `Call`. A retirement no callback ends (the caller declared the device dead and released the wait) is confirmed as `DeclaredDead`; see above.
 
 `retire_into` is the same shape for a chain of frames: the stream travels inside the continuation instead of living in a
 source, and the last frame hands it back to the source that stops it.
