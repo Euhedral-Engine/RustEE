@@ -4,6 +4,9 @@
 
 ## Timelines (`LanePool` and `Marker`)
 
+- **Timeline:** something that runs submitted work in order and reports, without blocking, how far it has completed.
+- **Failure domain:** the set of timelines that fail together; declaring it dead ends every wait on its timelines.
+
 A [`Timeline`](../../../euhedral-graph/src/lanes.rs) is any ordered timeline (a backend's queue, a copy engine, or [`FakeTimeline`](../../../euhedral-graph/src/testing.rs)) whose progress is read without blocking (`completed()`).
 
 - **`LanePool` and `LanePoolBuilder`:** A [`LanePool`](../../../euhedral-graph/src/lanes.rs) holds `1..=64` lanes. Single-backend callers open pools directly (for example the backend's `open_lanes` or `open_shared_lanes`). Multi-backend callers reserve `LaneId` ranges with [`LanePoolBuilder::reserve`](../../../euhedral-graph/src/lanes.rs), open each backend's queues at those IDs, fill them with `builder.set(...)`, and call `builder.build()`.

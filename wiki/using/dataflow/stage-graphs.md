@@ -1,5 +1,7 @@
 # Per-Quantum Stage Graphs (`StageGraph`)
 
+A quantum is one input's single trip through a stage graph: `StageGraph::start` begins it and `QuantumOutcome` reports how it ended. It is not a scheduler time slice.
+
 [`StageGraph<Q, L>`](../../../euhedral-graph/src/stage_graph.rs) runs a static DAG of [`Stage<Q, L>`](../../../euhedral-graph/src/stage_graph.rs) nodes once per **quantum** `Q`. It takes no per-stage lock.
 
 ## Defining a Graph (`StageGraphSpec`)
