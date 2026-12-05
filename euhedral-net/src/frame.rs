@@ -11,7 +11,9 @@ use std::fmt;
 use std::mem::{offset_of, size_of, take};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{
+    AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence,
+};
 
 use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::generics::{
@@ -1340,7 +1342,8 @@ pub struct StreamSourceHandle {
     downstream: DownstreamSlot,
     demand: AtomicU64,
     closed: AtomicBool,
-    queued: AtomicUsize,
+    /// Offers entered and frames queued; the sign bit is set once the source has ended or been completed, for good.
+    queued: AtomicI64,
     capacity: usize,
     producer: Producer<FrameBox, Multi, PointerSlot<FrameBox>>,
     local: SourceCell<StreamSourceLocal>,
@@ -1363,7 +1366,7 @@ impl StreamSourceHandle {
             downstream: DownstreamSlot::new(),
             demand: AtomicU64::new(0),
             closed: AtomicBool::new(false),
-            queued: AtomicUsize::new(0),
+            queued: AtomicI64::new(0),
             capacity: cap,
             producer: queue.producer(),
             local: SourceCell::new(StreamSourceLocal {
@@ -1384,7 +1387,7 @@ impl StreamSourceHandle {
     /// Returns `true` when the bounded ready queue currently has no free slots.
     #[inline]
     pub fn is_full(&self) -> bool {
-        self.queued.load(Ordering::Acquire) >= self.capacity
+        (self.queued.load(Ordering::Acquire) & i64::MAX) as usize >= self.capacity
     }
 
     /// Returns `true` once the producer has called [`finish`](Self::finish) or
@@ -1407,18 +1410,19 @@ impl StreamSourceHandle {
     /// immediately if downstream already has banked demand (`SE-1`).
     ///
     /// Returns `Err(frame)` untouched when the bounded queue is full or the source is finished or
-    /// complete.
+    /// complete. A frame accepted while the source finishes is delivered before it ends; an enqueue racing a forced
+    /// [`complete`](LatticeSource::complete) may be accepted and then dropped with the queue.
     #[inline]
     pub fn enqueue(&self, frame: FrameBox) -> Result<(), FrameBox> {
         if self.closed.load(Ordering::Acquire) || self.downstream.is_complete() {
             return Err(frame);
         }
-        self.producer.offer(frame)?;
-        self.queued.fetch_add(1, Ordering::AcqRel);
+        self.offer_counted(frame)?;
         // Dekker `SeqCst` fence pairing with `deliver_ready()`'s `release_seq_cst()` so a
         // concurrent `request(n)` and `enqueue()` can never strand a ready frame.
         fence(Ordering::SeqCst);
-        if self.demand.load(Ordering::SeqCst) > 0 {
+        // A `finish` that ran while this offer was entering leaves the end to whoever delivers it last.
+        if self.demand.load(Ordering::SeqCst) > 0 || self.closed.load(Ordering::SeqCst) {
             self.deliver_ready();
         }
         Ok(())
@@ -1434,12 +1438,29 @@ impl StreamSourceHandle {
         if self.closed.load(Ordering::Acquire) || self.downstream.is_complete() {
             return Err(frame);
         }
-        self.producer.offer(frame)?;
-        self.queued.fetch_add(1, Ordering::AcqRel);
+        self.offer_counted(frame)?;
         self.closed.store(true, Ordering::Release);
         fence(Ordering::SeqCst);
         let _ = self.deliver_ready();
         Ok(())
+    }
+
+    /// Counts the offer in and queues `frame`, or hands it back untouched when the source has ended or the queue is
+    /// full. An offer counted in before the source ends is delivered first; one after is refused.
+    fn offer_counted(&self, frame: FrameBox) -> Result<(), FrameBox> {
+        if self.queued.fetch_add(1, Ordering::AcqRel) < 0 {
+            return Err(frame);
+        }
+        self.producer.offer(frame).inspect_err(|_| {
+            self.queued.fetch_sub(1, Ordering::AcqRel);
+        })
+    }
+
+    /// Ends the source for good if nothing is queued or entering; `false` when an offer is in or it already ended.
+    fn close_if_empty(&self) -> bool {
+        self.queued
+            .compare_exchange(0, i64::MIN, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
     }
 
     /// Returns the currently banked frame demand requested by downstream.
@@ -1491,7 +1512,7 @@ impl StreamSourceHandle {
                 }
             }
             let drained_empty = local.peeked.is_none() && local.consumer.is_empty();
-            if self.closed.load(Ordering::Acquire) && drained_empty {
+            if self.closed.load(Ordering::Acquire) && drained_empty && self.close_if_empty() {
                 self.downstream.complete();
             }
             let has_peeked = local.peeked.is_some();
@@ -1502,7 +1523,9 @@ impl StreamSourceHandle {
                 break;
             }
             let has_queued = has_peeked || !self.producer.is_empty();
-            let should_finish = self.closed.load(Ordering::SeqCst) && !has_queued;
+            let should_finish = self.closed.load(Ordering::SeqCst)
+                && !has_queued
+                && self.queued.load(Ordering::SeqCst) == 0;
             let should_deliver = has_queued
                 && self.demand.load(Ordering::SeqCst) > 0
                 && self.downstream.receiver().is_some();
@@ -1549,6 +1572,7 @@ impl LatticeSource for StreamSourceHandle {
         if self.closed.load(Ordering::Acquire)
             && local.peeked.is_none()
             && local.consumer.is_empty()
+            && self.close_if_empty()
         {
             self.downstream.complete();
         }
@@ -1590,6 +1614,7 @@ impl LatticeSource for StreamSourceHandle {
 
     fn complete(&self) {
         self.closed.store(true, Ordering::Release);
+        self.queued.fetch_or(i64::MIN, Ordering::SeqCst);
         self.downstream.complete();
     }
 
@@ -1997,6 +2022,10 @@ pub fn checkout_http_frame_reuse_headers<D, C: HttpService>(
         )
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/frame/stream_source.rs"]
+mod stream_source;
 
 #[cfg(test)]
 mod tests {
