@@ -1,4 +1,3 @@
-
 use super::*;
 use loom::cell::UnsafeCell as LoomCell;
 use loom::sync::Arc;
