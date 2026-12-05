@@ -6,6 +6,7 @@ use euhedral_core::frames::{Failure, FrameBox};
 use euhedral_core::generics::{AbstractExecutor, LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_core::impls::DefaultExecutor;
 use euhedral_core::ingest::{IngestSink, QueueIngestSink};
+use euhedral_graph::{Deferrable, WorkPool};
 
 /// The receiver behind a sink: the frames a request delivers wait here for the worker.
 #[derive(Default)]
@@ -49,5 +50,22 @@ pub fn run_delivered(inbox: &Inbox) {
 /// One worker round: a request, then the frames it delivered, run.
 pub fn work(sink: &QueueIngestSink, inbox: &Inbox) {
     deliver(sink);
+    run_delivered(inbox);
+}
+
+/// Delivers every source of `pool` to a new inbox: the test thread is the pool's worker.
+pub fn pool_inbox<D: 'static, F: Deferrable>(pool: &WorkPool<D, F>) -> Arc<Inbox> {
+    let inbox = Arc::new(Inbox::default());
+    for source in pool.sources() {
+        source.clone().add_downstream(inbox.clone());
+    }
+    inbox
+}
+
+/// One worker round over a pool: a request of every source, then the frames they delivered, run.
+pub fn pool_work<D: 'static, F: Deferrable>(pool: &WorkPool<D, F>, inbox: &Inbox) {
+    for source in pool.sources() {
+        source.request(u64::MAX);
+    }
     run_delivered(inbox);
 }

@@ -286,7 +286,8 @@ impl LaneControl for FakeQueue {
                 .map(|cause| ControlError::Failed(GpuError::Poisoned(Box::new(cause)).to_string()))
         };
         if status == POISONED_STATUS {
-            return poisoned();
+            return poisoned()
+                .or_else(|| Some(ControlError::Failed(GpuError::DeclaredDead.to_string())));
         }
         if status != 0 {
             // The status is the device's own report of the fault.

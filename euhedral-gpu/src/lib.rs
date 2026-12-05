@@ -68,7 +68,10 @@ pub use hold::GraphHold;
 pub use lanes::{SharedLanes, open_shared_lanes};
 pub use module_cache::{CacheKey, KeyMaterial, ModuleCache, cache_key};
 pub use poison::Poison;
-pub use retire::{OnceFrame, RetireError, UNPOLLED_RETIREMENTS, retire_into, retire_into_with};
+pub use retire::{
+    Continuation, OnceFrame, Parcel, RetireError, RetirePool, UNPOLLED_RETIREMENTS, retire_into,
+    retire_into_with, retire_pool_spec,
+};
 pub use shape::{CopyKind, Fingerprint, ShapeHasher};
 pub use spans::Span;
 pub use tensor_map::{

@@ -2852,8 +2852,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         let Some(control) = lanes.lane(marker.lane).control() else {
             return false;
         };
-        // SAFETY: the edge is armed once per quantum, before any arrival, so no earlier retirement is unsettled.
-        unsafe { state.edge_slot.rearm() };
+        state.edge_slot.rearm();
         if control.notify_retired(&state.edge_slot).is_err() {
             return false;
         }
@@ -3273,8 +3272,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
         let Some(retire) = lanes.lane(self.retire_lane()).control() else {
             return false;
         };
-        // SAFETY: a retirement is armed only after the last one was settled, so no arrival is pending.
-        unsafe { self.retire_slot.rearm() };
+        self.retire_slot.rearm();
         if retire.notify_retired(&self.retire_slot).is_err() {
             return false;
         }
@@ -3654,11 +3652,10 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Deferrable for
         catch_unwind(AssertUnwindSafe(|| match (step.marker, step.not_before) {
             (Some(marker), _) => step.run.as_ref().is_none_or(|run| {
                 let lanes = &run.core.runtime.lanes;
-                lanes.is_dead()
-                    || match &step.retirement {
-                        Some(slot) => slot.arrived(),
-                        None => lanes.reached(marker),
-                    }
+                match &step.retirement {
+                    Some(slot) => lanes.retired(slot),
+                    None => lanes.is_dead() || lanes.reached(marker),
+                }
             }),
             (None, at) => at.is_none_or(|at| now >= at) || step.progressed(),
         }))

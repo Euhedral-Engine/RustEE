@@ -963,7 +963,7 @@ impl Stream for CudaStream {
                 .map(|cause| GpuError::Poisoned(Box::new(cause)))
         };
         if ticket.status() == POISONED_STATUS {
-            return poisoned();
+            return Some(poisoned().unwrap_or(GpuError::DeclaredDead));
         }
         // Release only what this retirement covered; a poisoned ticket does not say which that was.
         self.kept.release_through(ticket.seq());

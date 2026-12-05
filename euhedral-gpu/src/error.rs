@@ -21,6 +21,8 @@ pub enum GpuError {
     },
     /// The device faulted earlier; the cause. Later submissions fail fast with it.
     Poisoned(Box<GpuError>),
+    /// The user declared the device dead while this wait was open: the work behind it never reported.
+    DeclaredDead,
     /// A resource is full (the marker ring): retry later.
     Busy,
     /// Misuse: re-entry, a bad stream index, a marker of another pool.
@@ -50,6 +52,7 @@ impl fmt::Display for GpuError {
                 write!(f, "device fault in {call}: {name} ({code})")
             }
             GpuError::Poisoned(cause) => write!(f, "the device is poisoned by: {cause}"),
+            GpuError::DeclaredDead => f.write_str("the device was declared dead"),
             GpuError::Busy => f.write_str("a resource is full; retry"),
             GpuError::Invalid(what) => write!(f, "invalid use: {what}"),
             GpuError::Compile { log } => write!(f, "compile error: {log}"),
