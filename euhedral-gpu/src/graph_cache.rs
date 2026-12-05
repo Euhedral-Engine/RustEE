@@ -1837,7 +1837,7 @@ mod shared_tests {
             )],
         )
         .expect("a lane");
-        let lane = lanes.pool.lane(euhedral_graph::LaneId(0)).clone();
+        let lane = lanes.pool.lane(euhedral_graph::LaneId(0)).unwrap().clone();
         let module = FakeModule::from_source(&gpu, "addv", &Default::default()).unwrap();
         let kernel = module.kernel("addv").unwrap();
         let word = gpu.alloc(4);
@@ -2683,7 +2683,7 @@ mod shared_tests {
             )],
         )
         .unwrap();
-        let lane = lanes.pool.lane(euhedral_graph::LaneId(0)).clone();
+        let lane = lanes.pool.lane(euhedral_graph::LaneId(0)).unwrap().clone();
         let module = FakeModule::from_source(&gpu, "addv", &Default::default()).unwrap();
         let kernel = module.kernel("addv").unwrap();
         let at = gpu.alloc(4);
@@ -2731,8 +2731,8 @@ mod shared_tests {
         )
         .unwrap();
         let (a, b_lane) = (
-            lanes.pool.lane(euhedral_graph::LaneId(0)).clone(),
-            lanes.pool.lane(euhedral_graph::LaneId(1)).clone(),
+            lanes.pool.lane(euhedral_graph::LaneId(0)).unwrap().clone(),
+            lanes.pool.lane(euhedral_graph::LaneId(1)).unwrap().clone(),
         );
         let module = FakeModule::from_source(&gpu, "addv", &Default::default()).unwrap();
         let kernel = module.kernel("addv").unwrap();
@@ -3169,7 +3169,7 @@ mod shared_tests {
             assert_eq!(s.is_unrecordable(TARGET, 1 + AGE_OUT), (false, 1));
         }
 
-        // Case 2: same slot-0 free race for mark_unrecordable — newly_unrecordable is counted once and TARGET ages out once.
+        // Case 2: same slot-0 free race for mark_unrecordable -- newly_unrecordable is counted once and TARGET ages out once.
         {
             let s = Sightings::new(8, AGE_OUT);
             assert_eq!(s.failed_recording(OTHER_A, 1).count, 1);
@@ -3190,7 +3190,7 @@ mod shared_tests {
             assert_eq!(s.is_unrecordable(TARGET, 1 + AGE_OUT), (false, 1));
         }
 
-        // Case 3: reverse order — thread 1 picked empty slot 0 and paused, while TARGET settled as unrecordable in
+        // Case 3: reverse order -- thread 1 picked empty slot 0 and paused, while TARGET settled as unrecordable in
         // slot 1 without touching slot 0. Thread 1's verification scan must see slot 1, retract slot 0, and return already
         // unrecordable without double-counting.
         {
@@ -3217,7 +3217,7 @@ mod shared_tests {
         }
 
         // Case 4: thread 1 claims slot 1 by reclaiming an expired unrecordable OTHER_B, then retracts slot 1 because
-        // TARGET appeared at slot 0 — the reclaimed OTHER_B age-out is preserved and counted exactly once.
+        // TARGET appeared at slot 0 -- the reclaimed OTHER_B age-out is preserved and counted exactly once.
         {
             let s = Sightings::new(8, AGE_OUT);
             assert_eq!(s.failed_recording(OTHER_A, 1 + AGE_OUT).count, 1);

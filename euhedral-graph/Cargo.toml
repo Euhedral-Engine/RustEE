@@ -2,31 +2,30 @@
 name = "euhedral-graph"
 version = "0.1.0"
 edition = "2024"
-description = "No-wait dataflow on the Euhedral control plane: sequencing, device lanes, work pools and stage graphs"
+description = "No-wait dataflow on the Euhedral control plane: sequencing, lanes, work pools and stage graphs"
 readme = "README.md"
 license = "Apache-2.0"
 
 [features]
-# `testing`: `FakeDevice` (an in-order fake device queue), `FakeLanes` and `StageHarness` (a stage's hooks without a graph),
+# `testing`: `FakeTimeline` (an in-order fake timeline) and `StageHarness` (a stage's hooks without a graph),
 # for tests of code built on this crate.
 testing = []
 
 [dependencies]
 euhedral-core = { path = "../euhedral-core" }
-# `MpscQueue`: any thread registers, the polling thread drains.
+# `MpscQueue`: any thread registers, one consumer drains.
 euhedral-data-structures = { path = "../euhedral-data-structures" }
 # Reads the publishing thread's `CpuInfo` to stamp stage-frame routing locality.
 euhedral-hardware-utils = { path = "../euhedral-hardware-utils" }
-# Per-source key-frame routing hashes.
-euhedral-hashing = { path = "../euhedral-hashing" }
 # A panic in a conclusion that cannot be resumed (the draining thread is already unwinding) is logged.
 log = "0.4.29"
 
-[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dev-dependencies]
+# `credit_graph` reads the thread's CPU time.
 libc = "0.2.174"
 
 [dev-dependencies]
-# The crate's own integration tests and unit tests use the fake device.
+# The crate's own integration tests and unit tests use the fake timeline.
 euhedral-graph = { path = ".", default-features = false, features = ["testing"] }
 
 # The model checker behind `--cfg loom` (`RUSTFLAGS="--cfg loom" cargo test -p euhedral-graph --release --lib sequencer::loom`).
@@ -38,12 +37,6 @@ loom = "0.7"
 # Bazel-only settings, which Cargo ignores (tools/bazel-gen/README.md): the lattice tests start workers on four CPUs
 # (EUHEDRAL_TEST_CPUS, default 0,1,2,3), so Bazel reserves four cores for each.
 [package.metadata.bazel.test.credit_graph]
-cpus = 4
-
-[package.metadata.bazel.test.lane_source_lattice]
-cpus = 4
-
-[package.metadata.bazel.test.lane_source_liveness]
 cpus = 4
 
 # The work pool tests start workers on two CPUs (EUHEDRAL_TEST_CPUS, default 0,1).

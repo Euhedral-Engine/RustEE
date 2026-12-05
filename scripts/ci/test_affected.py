@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Tests for affected.py on a synthetic graph shaped like the workspace's layers. Run: python3 scripts/ci/test_affected.py"""
 
+import contextlib
+import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -212,6 +215,304 @@ class Affected(unittest.TestCase):
         self.assertEqual(A.outputs(G, crates, everything, reason)["any"], "false")
 
 
+BASE_SOURCE = (
+    "//! Crate docs.\n"
+    "\n"
+    "/// Adds one.\n"
+    "pub fn add(x: u32) -> u32 {\n"
+    "    // plain note\n"
+    "    x + 1 // trailing\n"
+    "}\n"
+    "/* block */\n"
+    "\n"
+    "/// Doubles.\n"
+    "pub fn double(x: u32) -> u32 {\n"
+    '    let s = r#"\n'
+    "// kernel line\n"
+    '"#;\n'
+    "    x * 2\n"
+    "}\n"
+)
+
+
+class CommentOnly(unittest.TestCase):
+    """Real git diffs in a scratch repository: what is lint only and what is code."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.git("init", "-q")
+        for crate in ("core", "net"):
+            self.write(f"euhedral-{crate}/src/lib.rs", BASE_SOURCE)
+        self.commit("base")
+
+    def git(self, *args):
+        cmd = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", *args]
+        return subprocess.run(cmd, cwd=self.tmp.name, check=True, capture_output=True, text=True).stdout
+
+    def write(self, path, text):
+        full = os.path.join(self.tmp.name, path)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w") as f:
+            f.write(text)
+
+    def commit(self, message):
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", message)
+
+    def edit(self, path, old, new):
+        full = os.path.join(self.tmp.name, path)
+        with open(full) as f:
+            text = f.read()
+        self.assertIn(old, text)
+        self.write(path, text.replace(old, new, 1))
+
+    def classify(self):
+        """(code crates, lint-only crates) of the working tree committed on top of base."""
+        self.commit("change")
+        files = self.git("diff", "--name-only", "--no-renames", "HEAD~1..HEAD").split()
+        quiet = A.comment_only_files(self.tmp.name, "HEAD~1", "HEAD", False, files)
+        crates, _, _, lint = A.classify(G, files, quiet)
+        return sorted(crates), sorted(lint)
+
+    def test_a_doc_comment_prose_edit_is_lint_only_and_touches_no_dependent(self):
+        self.edit("euhedral-core/src/lib.rs", "/// Adds one.", "/// Adds one to a number.")
+        self.assertEqual(self.classify(), ([], ["core"]))
+
+    def test_a_plain_comment_edit_and_a_blank_line_are_lint_only(self):
+        self.edit("euhedral-core/src/lib.rs", "    // plain note\n", "    // a better note\n\n")
+        self.assertEqual(self.classify(), ([], ["core"]))
+
+    def doc_edit(self, source, old, new, path="euhedral-core/src/z.rs"):
+        self.committed(path, source)
+        self.edit(path, old, new)
+        return self.classify()
+
+    def test_a_change_inside_a_doc_code_fence_is_code(self):
+        crates, lint = self.doc_edit("/// ```\n/// let x = 1;\n/// ```\npub fn a() {}\n", "let x = 1", "let x = 2")
+        self.assertIn("core", crates)
+        self.assertEqual(lint, [])
+
+    def test_a_doc_edit_is_code_in_a_file_with_a_fence_anywhere(self):
+        source = "/// Prose.\npub fn a() {}\n/// ```\n/// x\n/// ```\npub fn b() {}\n"
+        self.assertIn("core", self.doc_edit(source, "Prose.", "Prose, edited.")[0])
+
+    def test_a_plain_comment_edit_is_lint_only_in_a_file_with_a_fence(self):
+        source = "// Note.\n/// ```\n/// x\n/// ```\npub fn b() {}\n"
+        self.assertEqual(self.doc_edit(source, "// Note.", "// Better note."), ([], ["core"]))
+
+    def test_every_rustdoc_code_form_makes_a_doc_edit_code(self):
+        forms = {
+            "a fence in a blockquote": "/// > ```\n/// > x\n/// > ```\n/// Prose.\npub fn a() {}\n",
+            "an indented block in a blockquote": "/// >     x\n/// Prose.\npub fn a() {}\n",
+            "a fence split by attributes": "/// ```\n#[inline]\n/// Prose.\n#[must_use]\n/// ```\npub fn a() {}\n",
+            "a fence across a multi-line attribute": "/// ```\n#[cfg_attr(\n    all(),\n    inline\n)]\n/// Prose.\n#[must_use]\n/// ```\npub fn a() {}\n",
+            "a space then a tab": "/// \tx\n/// Prose.\npub fn a() {}\n",
+            "four spaces after the marker": "///    x\n/// Prose.\npub fn a() {}\n",
+            "four spaces and no space": "///     x\n/// Prose.\npub fn a() {}\n",
+            "a tilde fence in an inner block": "//! ~~~\n//! x\n//! ~~~\n//! Prose.\n",
+            "an unclosed fence": "/// ```\n/// Prose.\npub fn a() {}\n",
+        }
+        for name, source in forms.items():
+            with self.subTest(name):
+                crates, lint = self.doc_edit(source, "Prose.", "Prose, edited.")
+                self.assertIn("core", crates)
+                self.assertEqual(lint, [])
+                self.git("reset", "-q", "--hard", "HEAD~2")
+
+    def test_an_include_names_a_file_however_the_path_is_built_or_wrapped(self):
+        includes = {
+            "a literal": 'include!("h.rs");\n',
+            "a built path": 'include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/h.rs"));\n',
+            "a wrapped path": 'const S: &str = include_str!(\n    "sub/h.rs"\n);\n',
+        }
+        for name, text in includes.items():
+            with self.subTest(name):
+                self.committed("euhedral-core/src/h.rs", "// note\nfn h() {}\n")
+                self.committed("euhedral-core/src/i.rs", text)
+                self.edit("euhedral-core/src/h.rs", "// note", "// other")
+                self.assertIn("core", self.classify()[0])
+                self.git("reset", "-q", "--hard", "HEAD~3")
+
+    def test_a_file_name_listed_outside_an_include_does_not_make_the_file_code(self):
+        lister = 'const FILES: &[&str] = &["h.rs", "lib.rs"];\nconst T: &str = include_str!("data.txt");\n// include!("x.rs")\n'
+        self.committed("euhedral-core/src/h.rs", "// note\nfn h() {}\n")
+        self.committed("euhedral-core/src/scan.rs", lister)
+        self.edit("euhedral-core/src/h.rs", "// note", "// other")
+        self.assertEqual(self.classify(), ([], ["core"]))
+
+    def test_an_include_after_a_listed_name_still_makes_the_file_code(self):
+        lister = 'const FILES: &[&str] = &["h.rs", "lib.rs"];\nconst T: &str = include_str!("data.txt");\ninclude!("h.rs");\n'
+        self.committed("euhedral-core/src/h.rs", "// note\nfn h() {}\n")
+        self.committed("euhedral-core/src/scan.rs", lister)
+        self.edit("euhedral-core/src/h.rs", "// note", "// other")
+        self.assertIn("core", self.classify()[0])
+
+    def test_an_include_in_any_bracket_or_with_a_comment_in_it_names_its_file(self):
+        includes = {
+            "square brackets": 'include!["h.rs"];\n',
+            "braces": 'include! { "h.rs" }\n',
+            "a comment with a bracket": 'include!(\n    // )\n    "h.rs"\n);\n',
+            "brackets in a string": 'include!(concat!("(", "h.rs"));\n',
+        }
+        for name, text in includes.items():
+            with self.subTest(name):
+                self.committed("euhedral-core/src/h.rs", "// note\nfn h() {}\n")
+                self.committed("euhedral-core/src/i.rs", text)
+                self.edit("euhedral-core/src/h.rs", "// note", "// other")
+                self.assertIn("core", self.classify()[0])
+                self.git("reset", "-q", "--hard", "HEAD~3")
+
+    def test_an_include_with_a_macro_parameter_makes_every_rs_change_code(self):
+        self.committed("euhedral-core/src/i.rs", "macro_rules! m { ($f:literal) => { include_str!($f) }; }\n")
+        self.edit("euhedral-net/src/lib.rs", "// plain note", "// other note")
+        self.assertIn("net", self.classify()[0])
+
+    def test_an_include_that_splits_the_file_name_makes_every_rs_change_code(self):
+        self.committed("euhedral-core/src/i.rs", 'include!(concat!("h", ".rs"));\n')
+        self.edit("euhedral-net/src/lib.rs", "// plain note", "// other note")
+        self.assertIn("net", self.classify()[0])
+
+    def test_an_include_that_ends_the_file_name_in_its_last_piece_names_the_file(self):
+        self.committed("euhedral-core/src/lock_scanner.rs", "// note\nfn h() {}\n")
+        self.committed("euhedral-core/src/i.rs", 'include!(concat!("lock_", "scanner.rs"));\n')
+        self.edit("euhedral-core/src/lock_scanner.rs", "// note", "// other")
+        self.assertIn("core", self.classify()[0])
+
+    def test_a_trailing_comment_on_a_code_line_is_code(self):
+        self.edit("euhedral-core/src/lib.rs", "x + 1 // trailing", "x + 1 // changed")
+        self.assertIn("core", self.classify()[0])
+
+    def test_a_block_comment_edit_is_code(self):
+        self.edit("euhedral-core/src/lib.rs", "/* block */", "/* other */")
+        self.assertIn("core", self.classify()[0])
+
+    def test_a_code_edit_with_a_comment_edit_in_one_file_is_code(self):
+        self.edit("euhedral-core/src/lib.rs", "/// Adds one.", "/// Adds two.")
+        self.edit("euhedral-core/src/lib.rs", "x + 1 //", "x + 2 //")
+        crates, lint = self.classify()
+        self.assertIn("core", crates)
+        self.assertEqual(lint, [])
+
+    def test_a_comment_edit_in_one_crate_and_a_code_edit_in_another(self):
+        self.edit("euhedral-core/src/lib.rs", "/// Adds one.", "/// Adds one more.")
+        self.edit("euhedral-net/src/lib.rs", "x + 1 //", "x + 3 //")
+        self.assertEqual(self.classify(), (["net"], ["core"]))
+
+    def test_a_comment_edit_in_a_crate_a_code_edit_reaches_is_not_lint_only(self):
+        self.write("euhedral-ds/src/lib.rs", BASE_SOURCE)
+        self.commit("ds")
+        self.edit("euhedral-ds/src/lib.rs", "x + 1 //", "x + 3 //")
+        self.edit("euhedral-core/src/lib.rs", "/// Adds one.", "/// Adds one more.")
+        crates, lint = self.classify()
+        self.assertIn("core", crates)
+        self.assertEqual(lint, [])
+
+    def test_a_new_file_made_only_of_comments_is_code(self):
+        self.write("euhedral-core/src/extra.rs", "//! Only a comment.\n")
+        self.assertIn("core", self.classify()[0])
+
+    def test_a_deleted_file_is_code(self):
+        self.git("rm", "-q", "euhedral-core/src/lib.rs")
+        self.assertIn("core", self.classify()[0])
+
+    def test_a_non_rs_file_is_never_lint_only(self):
+        self.write("euhedral-core/src/data.txt", "a\n")
+        self.commit("data")
+        self.write("euhedral-core/src/data.txt", "b\n")
+        self.assertIn("core", self.classify()[0])
+
+    def test_a_build_script_is_code(self):
+        self.write("euhedral-core/build.rs", "// a\nfn main() {}\n")
+        self.commit("build script")
+        self.edit("euhedral-core/build.rs", "// a", "// b")
+        self.assertIn("core", self.classify()[0])
+
+    def test_a_file_another_crates_build_file_names_is_code_but_its_own_is_not(self):
+        g = A.Graph(DIRS, DEPS, {"euhedral-core/src/lib.rs": {"io"}})
+        crates, _, _, lint = A.classify(g, ["euhedral-core/src/lib.rs"], {"euhedral-core/src/lib.rs"})
+        self.assertEqual((sorted(crates), sorted(lint)), (["bench", "core", "gpu", "graph", "io", "mem"], []))
+        own = A.Graph(DIRS, DEPS, {"euhedral-core/src/lib.rs": {"core"}})
+        crates, _, _, lint = A.classify(own, ["euhedral-core/src/lib.rs"], {"euhedral-core/src/lib.rs"})
+        self.assertEqual((sorted(crates), sorted(lint)), ([], ["core"]))
+
+    def committed(self, path, text):
+        self.write(path, text)
+        self.commit(f"add {path}")
+
+    def test_a_line_inside_a_raw_string_is_code(self):
+        self.edit("euhedral-core/src/lib.rs", "// kernel line", "// other kernel line")
+        self.assertIn("core", self.classify()[0])
+
+    def test_a_blank_line_added_inside_a_string_is_code(self):
+        self.committed("euhedral-core/src/s.rs", 'const S: &str = "a\nb";\n')
+        self.edit("euhedral-core/src/s.rs", "a\nb", "a\n\nb")
+        self.assertIn("core", self.classify()[0])
+
+    def test_a_comment_line_that_opens_a_block_comment_is_code(self):
+        self.committed("euhedral-core/src/b.rs", "/* a\n// x\n*/\nfn f() {}\n")
+        self.edit("euhedral-core/src/b.rs", "// x\n", "// x /*\n")
+        self.assertIn("core", self.classify()[0])
+
+    def test_a_line_inside_a_block_comment_is_code(self):
+        self.committed("euhedral-core/src/b.rs", "/* a\n// x\n*/\nfn f() {}\n")
+        self.edit("euhedral-core/src/b.rs", "// x\n", "// y\n")
+        self.assertIn("core", self.classify()[0])
+
+    def test_a_lifetime_or_char_quote_does_not_hide_a_comment(self):
+        self.committed("euhedral-core/src/c.rs", "fn f<'a>(x: &'a str) -> char { '\"' }\n// note\n")
+        self.edit("euhedral-core/src/c.rs", "// note", "// better note")
+        self.assertEqual(self.classify(), ([], ["core"]))
+
+    def test_a_doc_attribute_makes_the_file_code(self):
+        self.committed("euhedral-core/src/e.rs", '#[doc = "```"]\n/// let y = 1;\n#[doc = "```"]\npub fn a() {}\n')
+        self.edit("euhedral-core/src/e.rs", "/// let y = 1;", "/// let y = 2;")
+        self.assertIn("core", self.classify()[0])
+
+    def test_form_feeds_do_not_shift_line_numbers(self):
+        self.committed("euhedral-core/src/j.rs", "// a\x0c b\nfn f() {}\n// c\n")
+        self.edit("euhedral-core/src/j.rs", "// c", "// d")
+        self.assertEqual(self.classify(), ([], ["core"]))
+
+    def test_the_merge_base_path_and_main_publish_a_lint_only_change(self):
+        self.write("Cargo.toml", '[workspace]\nresolver = "2"\nmembers = ["euhedral-core", "euhedral-net"]\n')
+        for crate in ("core", "net"):
+            self.write(f"euhedral-{crate}/Cargo.toml", f'[package]\nname = "euhedral-{crate}"\nversion = "0.0.0"\nedition = "2021"\n')
+        self.commit("workspace")
+        self.git("checkout", "-q", "-b", "topic")
+        self.edit("euhedral-core/src/lib.rs", "/// Adds one.", "/// Adds one more.")
+        self.commit("comment")
+        self.git("checkout", "-q", "-b", "main2", "HEAD~1")
+        self.write("euhedral-net/src/other.rs", "fn n() {}\n")  # main moved on: the merge base is the fork point
+        self.commit("main moves")
+        shards = os.path.join(self.tmp.name, "shards.json")
+        out = os.path.join(self.tmp.name, "out")
+        with open(shards, "w") as f:
+            f.write("[]")
+        with contextlib.redirect_stdout(io.StringIO()):
+            A.main(["--root", self.tmp.name, "--base", "main2", "--head", "topic", "--merge-base",
+                   "--miri-shards", shards, "--github-output", out])
+        with open(out) as f:
+            published = dict(line.split("=", 1) for line in f.read().splitlines())
+        self.assertEqual(
+            (published["any"], published["lint_any"], published["lint_crates"], published["miri"]),
+            ("false", "true", "euhedral-core", "false"),
+        )
+
+    def test_lint_only_crates_are_published_and_select_no_miri_shard(self):
+        self.edit("euhedral-core/src/lib.rs", "/// Adds one.", "/// Adds one more.")
+        self.commit("change")
+        files = ["euhedral-core/src/lib.rs"]
+        quiet = A.comment_only_files(self.tmp.name, "HEAD~1", "HEAD", False, files)
+        crates, everything, reason, lint = A.classify(G, files, quiet)
+        out = A.outputs(G, crates, everything, reason, (), lint)
+        self.assertEqual((out["any"], out["args"], out["core"]), ("false", "", "false"))
+        self.assertEqual((out["lint_any"], out["lint_packages"], out["lint_crates"]), ("true", "-p core", "core"))
+        shards = [{"name": "s", "crate": "core", "seeds": 1, "commands": ["cargo miri test x"]}]
+        self.assertEqual(A.miri_selection(G, files, shards, (), quiet), [])
+        self.assertEqual(len(A.miri_selection(G, files, shards)), 1)
+
+
 class Miri(unittest.TestCase):
     SHARDS = [
         {"name": "a", "crate": "core", "seeds": 16, "commands": ["c1", "c2"]},
@@ -370,29 +671,62 @@ class Miri(unittest.TestCase):
         self.assertTrue(A.shard_problems([{**good, "canary": True}, {**good, "name": "b", "canary": True}]), "one canary")
 
 
-class Metadata(unittest.TestCase):
-    def test_reads_path_dependencies_and_ignores_the_rest(self):
-        md = {
-            "workspace_root": "/w",
-            "workspace_members": ["a", "b"],
-            "packages": [
-                {"id": "a", "name": "a", "manifest_path": "/w/a/Cargo.toml", "dependencies": []},
-                {
-                    "id": "b",
-                    "name": "b",
-                    "manifest_path": "/w/b/Cargo.toml",
-                    "dependencies": [
-                        {"name": "a", "path": "/w/a"},
-                        {"name": "serde", "path": None},
-                        {"name": "b", "path": "/w/b"},
-                    ],
-                },
-                {"id": "x", "name": "x", "manifest_path": "/w/x/Cargo.toml", "dependencies": []},
-            ],
-        }
-        g = A.Graph.from_metadata(md)
-        self.assertEqual(g.deps, {"a": set(), "b": {"a"}})
-        self.assertEqual(g.dirs, {"a": "a", "b": "b"})
+class Manifests(unittest.TestCase):
+    """The graph read from Cargo.toml files in a scratch workspace, with no cargo."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def write(self, path, text):
+        full = os.path.join(self.tmp.name, path)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w") as f:
+            f.write(text)
+
+    def workspace(self, members, root_extra=""):
+        self.write("Cargo.toml", f"[workspace]\nmembers = {json.dumps(members)}\n{root_extra}")
+
+    def member(self, name, path=None, body=""):
+        self.write(f"{path or name}/Cargo.toml", f'[package]\nname = "{name}"\n{body}')
+
+    def test_reads_path_dependencies_in_every_table_and_ignores_the_rest(self):
+        self.workspace(["a", "b", "c", "d"])
+        self.member("a")
+        self.member("b", body='[dependencies]\na = { path = "../a" }\nserde = "1"\nb = { path = "." }\n')
+        self.member("c", body='[dev-dependencies]\nb = { path = "../b" }\n[target.\'cfg(unix)\'.build-dependencies]\na = { path = "../a" }\n')
+        self.member("d", body='[dependencies.c]\npath = "../c"\n[dependencies]\nx = { path = "../outside" }\n')
+        g = A.Graph.load(self.tmp.name)
+        self.assertEqual(g.deps, {"a": set(), "b": {"a"}, "c": {"a", "b"}, "d": {"c"}})
+        self.assertEqual(g.dirs, {"a": "a", "b": "b", "c": "c", "d": "d"})
+
+    def test_a_member_in_a_subdirectory_is_found_by_its_path(self):
+        self.workspace(["tools/x", "y"])
+        self.member("x", "tools/x", '[dependencies]\ny = { path = "../../y" }\n')
+        self.member("y")
+        g = A.Graph.load(self.tmp.name)
+        self.assertEqual((g.dirs, g.deps), ({"x": "tools/x", "y": "y"}, {"x": {"y"}, "y": set()}))
+
+    def test_a_workspace_it_cannot_read_is_an_error_not_a_guess(self):
+        plain = '[dependencies]\na = { path = "../a" }\n'
+        inherited = '[dependencies]\na = { workspace = true }\n'
+        self.member("a")
+        for name, members, extra, body in [
+            ("a member glob", ["*"], "", plain),
+            ("workspace dependencies", ["a", "b"], '[workspace.dependencies]\na = { path = "a" }\n', plain),
+            ("an inherited dependency", ["a", "b"], "", inherited),
+            ("no members", [], "", plain),
+        ]:
+            with self.subTest(name):
+                self.member("b", body=body)
+                self.workspace(members, extra)
+                with self.assertRaises(ValueError):
+                    A.Graph.load(self.tmp.name)
+
+    def test_the_real_workspace_loads(self):
+        g = A.Graph.load(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+        self.assertIn("euhedral-core", g.dirs)
+        self.assertIn("euhedral-core", g.deps["euhedral-graph"])
 
 
 if __name__ == "__main__":

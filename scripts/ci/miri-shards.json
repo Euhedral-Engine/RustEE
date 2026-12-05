@@ -1,9 +1,10 @@
 [
  {
-  "name": "data-structures: single-threaded claims",
+  "name": "data-structures: single-threaded claims and take-all stack",
   "crate": "euhedral-data-structures",
   "seeds": 1,
   "commands": [
+   "cargo miri test -p euhedral-data-structures --lib -- sync::take_all:: --skip sync::take_all::tests::pushes_racing_a_seal_are_either_taken_or_handed_back",
    "cargo miri test -p euhedral-data-structures --lib -- sync::claim_cell --skip sync::claim_cell::tests::a_second_claim_fails_while_the_first_is_held --skip sync::claim_cell::tests::a_wakeup_set_before_a_failed_claim_is_seen_after_the_holders_release --skip sync::claim_cell::tests::claims_from_8_threads_never_overlap --skip sync::claim_cell::tests::writes_under_one_claim_are_seen_by_the_next"
   ]
  },
@@ -12,7 +13,7 @@
   "crate": "euhedral-data-structures",
   "seeds": 4,
   "commands": [
-   "cargo miri test -p euhedral-data-structures --lib -- --exact sync::claim_cell::tests::a_second_claim_fails_while_the_first_is_held sync::claim_cell::tests::claims_from_8_threads_never_overlap sync::claim_cell::tests::writes_under_one_claim_are_seen_by_the_next"
+   "cargo miri test -p euhedral-data-structures --lib -- --exact sync::claim_cell::tests::a_second_claim_fails_while_the_first_is_held sync::claim_cell::tests::claims_from_8_threads_never_overlap sync::take_all::tests::pushes_racing_a_seal_are_either_taken_or_handed_back sync::claim_cell::tests::writes_under_one_claim_are_seen_by_the_next"
   ]
  },
  {
@@ -64,6 +65,22 @@
   ]
  },
  {
+  "name": "data-structures: object pool, single-threaded",
+  "crate": "euhedral-data-structures",
+  "seeds": 1,
+  "commands": [
+   "cargo miri test -p euhedral-data-structures --test object_pool -- --skip pooled_and_pool_auto_traits_preserve_send_and_sync_contracts --skip concurrent_returns_to_single_pool_preserve_every_identity_without_duplication --skip concurrent_checkouts_and_returns_on_shared_pool_preserve_every_identity --skip a_take_that_meets_a_held_consumer_misses_and_the_caller_constructs"
+  ]
+ },
+ {
+  "name": "data-structures: object pool, threads",
+  "crate": "euhedral-data-structures",
+  "seeds": 16,
+  "commands": [
+   "cargo miri test -p euhedral-data-structures --test object_pool -- --exact pooled_and_pool_auto_traits_preserve_send_and_sync_contracts concurrent_returns_to_single_pool_preserve_every_identity_without_duplication concurrent_checkouts_and_returns_on_shared_pool_preserve_every_identity a_take_that_meets_a_held_consumer_misses_and_the_caller_constructs"
+  ]
+ },
+ {
   "name": "hardware-utils: CPU sets",
   "crate": "euhedral-hardware-utils",
   "seeds": 1,
@@ -108,6 +125,7 @@
   "commands": [
    "cargo miri test -p euhedral-core --lib -- flow_control::views --skip flow_control::views::tests::a_thread_that_exits_withdraws_its_mailbox --skip flow_control::views::tests::readers_see_every_generation_in_order_and_each_is_dropped_once",
    "cargo miri test -p euhedral-core --lib -- ingest::queue::tests::a_panicking",
+   "cargo miri test -p euhedral-core --lib -- ingest::queue::race",
    "cargo miri test -p euhedral-core --lib -- ingest::queue::tests::a_request_while ingest::queue::tests::a_request_refused ingest::queue::tests::request_pushes --skip ingest::queue::tests::a_request_refused_by_a_clear_holder_is_served --skip ingest::queue::tests::a_request_while_a_pull_holds_the_queue_is_delivered_by_the_next_request_not_by_the_pull",
    "cargo miri test -p euhedral-core --lib -- ingest::queue::tests::concurrent_publishers ingest::queue::tests::frames_queued --skip ingest::queue::tests::concurrent_publishers_and_requesters_deliver_every_frame_once"
   ]
@@ -128,7 +146,7 @@
   "crate": "euhedral-core",
   "seeds": 1,
   "commands": [
-   "cargo miri test -p euhedral-core --lib -- --exact ingest::pipeline_runner::tests::a_slot_is_reused_only_once_its_reader_let_go ingest::pipeline_runner::tests::a_failure_outcome_is_freed_whether_taken_or_left_for_the_next_chain impls::frame_factory::tests::a_factory_without_origin_keeps_the_origin_the_frame_was_built_with"
+   "cargo miri test -p euhedral-core --lib -- --exact ingest::pipeline_runner::tests::a_slot_is_reused_only_once_its_reader_let_go ingest::pipeline_runner::tests::a_failure_outcome_is_freed_whether_taken_or_left_for_the_next_chain impls::frame_factory::tests::a_factory_without_origin_keeps_the_origin_the_frame_was_built_with frames::pipeline::tests::unwind::a_routed_stage_stamps_its_policy_on_the_frame_it_advances frames::pipeline::tests::unwind::a_reused_chain_starts_with_its_routed_first_stage_policy"
   ]
  },
  {
@@ -178,8 +196,8 @@
   "crate": "euhedral-graph",
   "seeds": 1,
   "commands": [
-   "cargo miri test -p euhedral-graph --lib -- stage_graph::tests::a_quantum_joins stage_graph::tests::a_quantum_retires_on_a_lane stage_graph::tests::a_quantum_that_used_two_lanes stage_graph::tests::a_quantum_that_used_no_lane_at_quiesce stage_graph::tests::a_failed_lane_stage_beside stage_graph::tests::a_killed_lane_stage_beside stage_graph::tests::a_killed_quantum_that_used_only stage_graph::tests::a_device_failure stage_graph::tests::a_hook_runs stage_graph::tests::a_quantum_that_ran_nothing stage_graph::tests::a_refused_retirement",
-   "cargo miri test -p euhedral-graph --lib -- stage_graph::tests::a_completion_edge_waits lanes::tests::a_fixed lanes::tests::a_reserved --skip lanes::tests::a_fixed_placement_is_a_function_of_the_stage_whichever_thread_asks"
+   "cargo miri test -p euhedral-graph --lib -- stage_graph::tests::a_quantum_joins stage_graph::tests::a_quantum_retires_on_a_lane stage_graph::tests::a_quantum_that_used_two_lanes stage_graph::tests::a_quantum_that_used_no_lane_at_quiesce stage_graph::tests::a_failed_lane_stage_beside stage_graph::tests::a_killed_lane_stage_beside stage_graph::tests::a_killed_quantum_that_used_only stage_graph::tests::a_timeline_failure stage_graph::tests::a_hook_runs stage_graph::tests::a_quantum_that_ran_nothing stage_graph::tests::a_refused_retirement lanes::tests::a_view lanes::tests::pools_over_one_failure_domain lanes::tests::a_pool_wide_declaration",
+   "cargo miri test -p euhedral-graph --lib -- stage_graph::tests::a_completion_edge_waits"
   ]
  },
  {
@@ -217,13 +235,12 @@
   ]
  },
  {
-  "name": "graph: single-threaded (3b), sequencer and take_all",
+  "name": "graph: single-threaded (3b), sequencer",
   "crate": "euhedral-graph",
   "seeds": 1,
   "commands": [
    "cargo miri test -p euhedral-graph --lib -- sequencer::tests --skip sequencer::tests::offers_from_many_threads_conclude_in_the_order_they_were_offered --skip sequencer::tests::slots_completed_on_many_threads_conclude_once_each_in_order_on_one_thread_at_a_time",
    "cargo miri test -p euhedral-graph --test sequencer_tickets -- --skip a_ticket_reused_across_threads_concludes_in_order",
-   "cargo miri test -p euhedral-graph --lib -- take_all:: --skip take_all::tests::pushes_racing_a_seal_are_either_taken_or_handed_back",
    "cargo miri test -p euhedral-graph --lib -- retire_slot::tests",
    "cargo miri test -p euhedral-graph --lib -- stage_graph::stepping::"
   ]
@@ -250,23 +267,7 @@
   "crate": "euhedral-graph",
   "seeds": 1,
   "commands": [
-   "cargo miri test -p euhedral-graph --lib -- --exact stage_graph::tests::a_completion_edge_whose_marker_query_panics_still_retires_its_quantum stage_graph::tests::a_boundary_wait_whose_marker_query_panics_still_retires_its_quantum stage_graph::stepping::a_retirement_the_closed_graph_refuses_reaches_the_dead_letter_handler_on_a_worker stage_graph::stepping::host_work_fired_after_a_forced_complete_reaches_the_dead_letter_handler_on_a_worker stage_graph::stepping::a_retirement_that_arrived_before_the_frame_parked_in_a_closed_graph_reaches_the_dead_letter_handler_on_a_worker stage_graph::stepping::a_dead_frame_the_closed_graph_refuses_is_stranded_not_dropped_on_the_refusing_thread stage_graph::stepping::a_frame_the_dead_letter_handler_drops_while_its_marker_is_unreached_is_let_go_and_keeps_its_quantum stage_graph::stepping::a_frame_the_closed_graph_refuses_with_no_dead_letter_handle_is_let_go_and_runs_nothing"
-  ]
- },
- {
-  "name": "graph: lane source, single-threaded",
-  "crate": "euhedral-graph",
-  "seeds": 1,
-  "commands": [
-   "cargo miri test -p euhedral-graph --test lane_source -- --skip groups_naming_a_lane_the_pool_lacks_or_too_many_groups_are_refused --skip a_pull_and_a_request_hand_out_ready_frames_while_the_key_runs_a_long_item --skip an_outside_delivery_while_a_pull_holds_the_lane_is_run_by_a_workers_next_request --skip complete_while_a_request_is_inside_an_item_completes_once_and_pushes_nothing --skip a_source_inside_a_long_item_leaves_group_work_to_the_others --skip the_shared_intake_is_free_while_an_item_runs"
-  ]
- },
- {
-  "name": "graph: lane source, threads",
-  "crate": "euhedral-graph",
-  "seeds": 4,
-  "commands": [
-   "cargo miri test -p euhedral-graph --test lane_source -- --exact a_pull_and_a_request_hand_out_ready_frames_while_the_key_runs_a_long_item an_outside_delivery_while_a_pull_holds_the_lane_is_run_by_a_workers_next_request complete_while_a_request_is_inside_an_item_completes_once_and_pushes_nothing a_source_inside_a_long_item_leaves_group_work_to_the_others the_shared_intake_is_free_while_an_item_runs"
+   "cargo miri test -p euhedral-graph --lib -- --exact stage_graph::tests::a_completion_edge_whose_marker_query_panics_still_retires_its_quantum stage_graph::tests::a_boundary_wait_whose_marker_query_panics_still_retires_its_quantum stage_graph::stepping::a_retirement_waiting_in_a_source_when_the_graph_is_forced_complete_is_stranded_with_the_pool stage_graph::stepping::host_work_fired_after_a_forced_complete_reaches_the_dead_letter_handler_on_a_worker stage_graph::stepping::a_retirement_that_arrived_before_the_frame_was_offered_to_a_closed_graph_reaches_the_dead_letter_handler_on_a_worker stage_graph::stepping::a_dead_frame_the_closed_graph_refuses_is_stranded_not_dropped_on_the_refusing_thread stage_graph::stepping::a_frame_the_dead_letter_handler_drops_while_its_marker_is_unreached_is_let_go_and_keeps_its_quantum"
   ]
  },
  {
@@ -274,7 +275,7 @@
   "crate": "euhedral-graph",
   "seeds": 4,
   "commands": [
-   "cargo miri test -p euhedral-graph --lib -- --exact sequencer::tests::slots_completed_on_many_threads_conclude_once_each_in_order_on_one_thread_at_a_time take_all::tests::pushes_racing_a_seal_are_either_taken_or_handed_back stage_graph::tests::a_diamond_on_8_workers_runs_the_join_with_every_input stage_graph::tests::concurrent_incoming_edges_publish_the_join_exactly_once stage_graph::tests::the_first_failure_wins_among_8_failing_stages stage_graph::tests::a_stage_held_at_its_gate_runs_when_the_gate_is_released_from_another_thread stage_graph::tests::gates_released_from_four_threads_at_once_publish_each_stage_and_the_join_once stage_graph::tests::a_gate_taken_in_run_holds_the_stage_until_a_release_from_another_thread_runs_it_once_more stage_graph::tests::a_gate_taken_in_run_by_four_stages_and_released_from_four_threads_at_once_runs_each_once_more_and_the_join_once stage_graph::tests::a_gate_taken_in_run_released_by_a_racing_thread_runs_the_stage_once_more_whoever_is_first",
+   "cargo miri test -p euhedral-graph --lib -- --exact sequencer::tests::slots_completed_on_many_threads_conclude_once_each_in_order_on_one_thread_at_a_time stage_graph::tests::a_diamond_on_8_workers_runs_the_join_with_every_input stage_graph::tests::concurrent_incoming_edges_publish_the_join_exactly_once stage_graph::tests::the_first_failure_wins_among_8_failing_stages stage_graph::tests::a_stage_held_at_its_gate_runs_when_the_gate_is_released_from_another_thread stage_graph::tests::gates_released_from_four_threads_at_once_publish_each_stage_and_the_join_once stage_graph::tests::a_gate_taken_in_run_holds_the_stage_until_a_release_from_another_thread_runs_it_once_more stage_graph::tests::a_gate_taken_in_run_by_four_stages_and_released_from_four_threads_at_once_runs_each_once_more_and_the_join_once stage_graph::tests::a_gate_taken_in_run_released_by_a_racing_thread_runs_the_stage_once_more_whoever_is_first",
    "cargo miri test -p euhedral-graph --test sequencer_tickets -- --exact a_ticket_reused_across_threads_concludes_in_order"
   ]
  },
@@ -283,7 +284,7 @@
   "crate": "euhedral-graph",
   "seeds": 16,
   "commands": [
-   "cargo miri test -p euhedral-graph --lib -- --exact stage_graph::tests::quanta_started_on_four_threads_retire_once_each_while_the_pool_serves_them lanes::tests::a_fixed_placement_is_a_function_of_the_stage_whichever_thread_asks sequencer::tests::offers_from_many_threads_conclude_in_the_order_they_were_offered"
+   "cargo miri test -p euhedral-graph --lib -- --exact stage_graph::tests::quanta_started_on_four_threads_retire_once_each_while_the_pool_serves_them sequencer::tests::offers_from_many_threads_conclude_in_the_order_they_were_offered"
   ]
  },
  {
@@ -291,7 +292,7 @@
   "crate": "euhedral-graph",
   "seeds": 1,
   "commands": [
-   "cargo miri test -p euhedral-graph --test work_pool -- --exact a_frame_offered_to_a_partition_comes_out_of_that_partitions_source_only ready_frames_come_out_in_offer_order a_frame_on_a_stream_is_held_until_the_frame_says_its_wait_is_over a_stream_heap_releases_by_marker_and_stops_at_the_first_frame_not_ready a_deadline_frame_comes_out_when_the_clock_reaches_it a_visit_releases_the_waiting_frames_before_the_queue_front the_readiness_check_runs_once_per_request_between_the_waiting_frames_and_the_queue a_pull_never_runs_the_readiness_check without_a_readiness_check_the_visit_is_the_same_minus_that_step"
+   "cargo miri test -p euhedral-graph --test work_pool -- --exact a_frame_offered_to_a_partition_comes_out_of_that_partitions_source_only ready_frames_come_out_in_offer_order a_frame_on_a_timeline_is_held_until_the_frame_says_its_wait_is_over a_timeline_heap_releases_by_marker_and_stops_at_the_first_frame_not_ready a_deadline_frame_comes_out_when_the_clock_reaches_it a_visit_releases_the_waiting_frames_before_the_queue_front the_readiness_check_runs_once_per_request_between_the_waiting_frames_and_the_queue a_pull_never_runs_the_readiness_check without_a_readiness_check_the_visit_is_the_same_minus_that_step an_ordered_pool_holds_frames_behind_a_front_that_is_not_ready an_ordered_front_that_is_not_ready_holds_only_its_own_partition an_ordered_front_goes_out_once_ready_and_the_frames_behind_follow_in_offer_order an_ordered_killed_front_goes_out_at_once_for_do_finally an_ordered_pool_runs_the_readiness_check_while_its_front_waits an_ordered_pull_checks_the_front_before_the_callers_stop an_ordered_front_with_no_wait_goes_out_at_once_even_when_it_says_not_ready an_ordered_readiness_check_that_readies_the_front_sends_it_and_the_frames_behind_in_one_request"
   ]
  },
  {
@@ -299,7 +300,7 @@
   "crate": "euhedral-graph",
   "seeds": 1,
   "commands": [
-   "cargo miri test -p euhedral-graph --test work_pool -- --exact a_pull_stops_before_the_frame_the_stop_names_and_leaves_it a_pull_does_not_go_past_a_waiting_frame_the_stop_names an_unattached_pool_attaches_nothing_and_its_sources_yield_the_same_frames_by_request_then_pull a_killed_frame_at_a_heap_top_goes_out_for_do_finally a_killed_frame_under_a_top_that_is_not_due_leaves_when_it_reaches_the_top an_offer_after_complete_hands_the_frame_back_untouched an_offer_to_a_partition_out_of_range_hands_the_frame_back_untouched an_offer_naming_a_stream_the_pool_does_not_have_hands_the_frame_back_untouched a_pool_with_no_partitions_or_no_frame_capacity_is_refused_at_construction complete_completes_every_source_once_and_is_idempotent"
+   "cargo miri test -p euhedral-graph --test work_pool -- --exact a_pull_stops_before_the_frame_the_stop_names_and_leaves_it a_pull_does_not_go_past_a_waiting_frame_the_stop_names an_unattached_pool_attaches_nothing_and_its_sources_yield_the_same_frames_by_request_then_pull a_killed_frame_at_a_heap_top_goes_out_for_do_finally a_killed_frame_under_a_top_that_is_not_due_leaves_when_it_reaches_the_top an_offer_after_complete_hands_the_frame_back_untouched an_offer_to_a_partition_out_of_range_hands_the_frame_back_untouched an_offer_naming_a_timeline_the_pool_does_not_have_hands_the_frame_back_untouched a_pool_with_no_partitions_or_too_much_frame_capacity_is_refused_at_construction a_pool_with_frame_capacity_zero_takes_frames_and_yields_them_in_offer_order a_pool_with_a_custom_chunk_size_yields_every_frame_in_offer_order a_chunk_size_outside_one_to_max_size_is_refused_at_construction complete_completes_every_source_once_and_is_idempotent"
   ]
  },
  {
@@ -307,7 +308,7 @@
   "crate": "euhedral-graph",
   "seeds": 1,
   "commands": [
-   "cargo miri test -p euhedral-graph --test work_pool -- --exact an_offer_by_hash_or_through_the_sink_after_complete_hands_the_frame_back_untouched the_frame_sink_hands_back_a_frame_of_another_type_untouched the_frame_sink_routes_a_frame_of_the_pools_type_by_its_hash with_one_partition_every_hash_lands_in_partition_zero the_hashes_at_each_partition_boundary_land_in_that_partition the_same_routing_hash_always_lands_in_the_same_partition a_frame_comes_out_of_the_partition_its_routing_hash_picks_not_its_id_hash"
+   "cargo miri test -p euhedral-graph --test work_pool -- --exact an_offer_by_hash_or_through_the_sink_after_complete_hands_the_frame_back_untouched complete_drops_the_queued_and_deferred_frames_once_and_runs_nothing a_source_completed_by_the_lattice_drops_the_frames_it_holds a_complete_from_inside_the_visit_drops_the_rest_as_the_visit_ends the_frame_sink_hands_back_a_frame_of_another_type_untouched the_frame_sink_routes_a_frame_of_the_pools_type_by_its_hash with_one_partition_every_hash_lands_in_partition_zero the_hashes_at_each_partition_boundary_land_in_that_partition the_same_routing_hash_always_lands_in_the_same_partition a_frame_comes_out_of_the_partition_its_routing_hash_picks_not_its_id_hash"
   ]
  },
  {

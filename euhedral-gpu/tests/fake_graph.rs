@@ -11,6 +11,11 @@ use euhedral_gpu::{
     Sequence, Stream, StreamOptions,
 };
 
+#[path = "common/inbox.rs"]
+mod inbox;
+
+use inbox::Retirer;
+
 const WORDS: usize = 8;
 const BYTES: usize = WORDS * 4;
 
@@ -52,7 +57,6 @@ fn gpu() -> Arc<FakeGpu> {
 
 struct Fixture {
     gpu: Arc<FakeGpu>,
-    #[allow(dead_code, reason = "keeps the pool alive")]
     pool: Arc<euhedral_graph::LanePool>,
     scale: FakeKernel,
     add1: FakeKernel,
@@ -175,16 +179,17 @@ impl Fixture {
 
     /// Runs the device idle, then arms a retirement on every stream, runs again and confirms each ticket: whatever the
     /// streams were keeping for the work so far is released.
-    fn confirm_everything(&self, s: &mut [FakeStream]) {
-        for stream in s.iter_mut() {
-            stream.arm_retirement().unwrap();
+    fn confirm_everything(&self, s: &mut Vec<FakeStream>) {
+        let retirer = Retirer::new(&self.pool);
+        for stream in s.drain(..) {
+            retirer.arm(stream);
         }
         self.gpu.run_until_idle();
-        for stream in s.iter_mut() {
-            while let Some(ticket) = stream.poll_retired() {
-                assert_eq!(stream.confirm_retired(ticket), None);
-            }
+        for (mut stream, ticket) in retirer.settled() {
+            assert_eq!(stream.confirm_retired(ticket), None);
+            s.push(stream);
         }
+        s.sort_by_key(|stream| stream.lane().0);
     }
 }
 
@@ -363,7 +368,8 @@ fn a_replay_keeps_the_recordings_buffers_until_its_retirement_is_confirmed() {
     f.gpu.run_until_idle();
     assert_eq!(Arc::strong_count(&token), 2, "the graph holds it");
     graph.replay(&mut s[0]).unwrap();
-    s[0].arm_retirement().unwrap();
+    let retirer = Retirer::new(&f.pool);
+    retirer.arm(s.remove(0));
     drop(graph);
     assert_eq!(
         Arc::strong_count(&token),
@@ -371,7 +377,8 @@ fn a_replay_keeps_the_recordings_buffers_until_its_retirement_is_confirmed() {
         "the in-flight replay holds it after the graph dropped"
     );
     f.gpu.run_until_idle();
-    let ticket = s[0].poll_retired().expect("the replay retired");
+    let (replayed, ticket) = retirer.settled().remove(0);
+    s.insert(0, replayed);
     assert_eq!(s[0].confirm_retired(ticket), None);
     // The recording's own run handed the same values to both streams, which hold them until they retire too.
     f.confirm_everything(&mut s);

@@ -3875,7 +3875,7 @@ mod tests {
     use super::{
         AsyncIo, AsyncIoOptions, Buf, Continuation, DirEntry, Engine, Front, IoBackend, IoBuf,
         IoDone, IoDoneOwned, IoMemory, MAX_PIECE, OpId, OpOptions, OpenSpec, RawFile, RawSock,
-        ReadOptions, ReapFrame, Refused, Region, Request, SubmitRefused, Then,
+        ReadOptions, Refused, Region, Request, SubmitRefused, Then,
     };
 
     #[derive(Default)]
@@ -4487,51 +4487,6 @@ mod tests {
         let backend = io.backend();
         assert_eq!(IoBackend::from_u8(backend.as_u8()), Some(backend));
         assert!(!backend.to_string().is_empty());
-    }
-
-    #[test]
-    fn two_async_io_sources_spread_reap_frame_routing_hashes() {
-        const PUSHES: usize = 8;
-
-        let options = AsyncIoOptions {
-            positional_io: true,
-            windows_ioring: false,
-            ..AsyncIoOptions::default()
-        };
-        let a = AsyncIo::open_with_options(options.clone()).unwrap();
-        let b = AsyncIo::open_with_options(options).unwrap();
-        let mut key_a = ReapFrame::new(Arc::downgrade(&a));
-        let mut key_b = ReapFrame::new(Arc::downgrade(&b));
-
-        assert_ne!(
-            key_a.header().id_hash(),
-            key_b.header().id_hash(),
-            "distinct AsyncIo sources must not share a key-frame id hash"
-        );
-        let (mut seq_a, mut seq_b) = (Vec::with_capacity(PUSHES), Vec::with_capacity(PUSHES));
-        for _ in 0..PUSHES {
-            ReapFrame::arm(&mut key_a);
-            ReapFrame::arm(&mut key_b);
-            seq_a.push(key_a.header().routing_hash());
-            seq_b.push(key_b.header().routing_hash());
-        }
-        assert!(!key_a.header().is_ordered(), "reap frame must be unordered");
-        assert!(!key_b.header().is_ordered(), "reap frame must be unordered");
-        for k in 0..PUSHES {
-            assert_ne!(
-                seq_a[k], seq_b[k],
-                "two AsyncIo sources collided on push {k}"
-            );
-        }
-        for k in 1..PUSHES {
-            assert_ne!(seq_a[k - 1], seq_a[k], "source A must advance routing hash");
-            assert_ne!(seq_b[k - 1], seq_b[k], "source B must advance routing hash");
-        }
-        let first_xor = seq_a[0] ^ seq_b[0];
-        assert!(
-            (1..PUSHES).any(|k| (seq_a[k] ^ seq_b[k]) != first_xor),
-            "routing hashes across AsyncIo sources must not differ only by a constant XOR"
-        );
     }
 
     #[cfg(unix)]

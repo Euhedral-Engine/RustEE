@@ -16,8 +16,8 @@ Padded atomics, queues, sync cells and plain collections for RustEE.
 | [`queues::partitioned`](src/queues/partitioned.rs) | `PartitionedQueue` (and its four aliases): independent queues behind one handle pair, with `PartitionedProducer` and `PartitionedConsumer`. |
 | `queues::PlainQueue` ([source](src/queues/plain_queue.rs)) | A single-thread FIFO with the same batch API. |
 | [`queues::queue_utils`](src/queues/queue_utils.rs) | Sizing helpers: `MAX_SIZE`, `round_chunk_size`, `chunk_mask`, `unsigned_multiply_high`. |
-| [`sync`](src/sync/mod.rs) | `ClaimCell<T>`: plain state one thread at a time claims; a claim fails instead of waiting. `LifecycleMutex<T>` and `LifecycleRwLock<T>`: the locks for start, stop and rebalance state. `HotScope`: a debug check that aborts when one is taken inside per-item code. |
-| [`atomics`](src/atomics/mod.rs) | `CachePadded<T>`; `AtomicDouble`; `PaddedAtomicLong`, `PaddedAtomicDouble`; `PaddedAtomicLongArray`, `PaddedAtomicDoubleArray`; `PaddedLongAdder`, `PaddedDoubleAdder`. |
+| [`sync`](src/sync/mod.rs) | `ClaimCell<T>`: plain state one thread at a time claims; a claim fails instead of waiting. `Owned<T>`: plain state handed from owner to owner, every access `unsafe`. `TakeAllStack<N>`: a lock-free intrusive stack any thread pushes to, sealed and taken whole by one thread. `LifecycleMutex<T>` and `LifecycleRwLock<T>`: the locks for start, stop and rebalance state. `HotScope`: a debug check that aborts when one is taken inside per-item code. |
+| [`atomics`](src/atomics/mod.rs) | `CachePadded<T>`; `ClosableCount`: a thread-safe count of entries that can be closed, and `Leaving`, a one-thread guard that leaves it for what it holds; `AtomicDouble`; `PaddedAtomicLong`, `PaddedAtomicDouble`; `PaddedAtomicLongArray`, `PaddedAtomicDoubleArray`; `PaddedLongAdder`, `PaddedDoubleAdder`. |
 
 ## Key concepts
 

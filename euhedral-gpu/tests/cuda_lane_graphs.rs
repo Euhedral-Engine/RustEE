@@ -5,7 +5,7 @@
 #![allow(
     clippy::disallowed_types,
     clippy::disallowed_methods,
-    reason = "test fixtures: peer threads stand in for the lattice's workers and the test waits for the device"
+    reason = "test fixtures: peer threads stand in for the lattice's workers, Mutexes hold the outcome log they fill and what a quantum holds, a Barrier lines up the workers of one key, and the test waits for the device"
 )]
 
 mod common;
@@ -13,13 +13,15 @@ mod common;
 use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::impls::DefaultExecutor;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Mutex, PoisonError};
+use std::sync::{Arc, Barrier, Mutex};
 use std::time::Duration;
 
 use common::cuda_support::{Pinned, device_word, gpu, module, wait_until, zero};
+use common::lock;
 use euhedral_core::frames::{Failure, FrameBox};
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_data_structures::queues::{Consumer, MpmcQueue, Multi, Producer};
+use euhedral_data_structures::sync::ClaimCell;
 use euhedral_gpu::cuda::{CudaGpu, CudaKernel, CudaQueue};
 use euhedral_gpu::{
     Args, Enqueue, Gpu, GpuError, Graph, GraphBody, GraphHold, Lane, LaneEnqueue, LaneStream,
@@ -31,10 +33,6 @@ use euhedral_graph::{
 };
 use euhedral_memory::cuda::DeviceMemory;
 use euhedral_memory::{Backend, Block, LocationId};
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 const QUANTA: usize = 256;
 
@@ -137,17 +135,6 @@ impl LatticeReceiver for Collect {
     fn on_complete(&self) {}
 
     fn on_error(&self, _: Failure) {}
-}
-
-/// A frame the graph's source holds; else a request of the source, which delivers its
-/// frame to the receiver's queue.
-fn refill(source: &dyn LatticeSource) -> Option<FrameBox> {
-    let mut frame = None;
-    source.pull(&mut |f| frame = Some(f), &mut |_| false, 1);
-    if frame.is_none() {
-        source.request(1);
-    }
-    frame
 }
 
 fn run_frame(frame: FrameBox) {
@@ -264,24 +251,19 @@ fn overlapping_quanta(window: usize) {
     source
         .clone()
         .add_downstream(Arc::new(Collect(queue.producer())));
-    let gate = Arc::new(Mutex::new(()));
+    let inside = Arc::new(ClaimCell::new(()));
     let done = Arc::new(AtomicBool::new(false));
     let workers: Vec<_> = (0..4)
         .map(|_| {
-            let (frames, source, gate, done) =
-                (frames.clone(), source.clone(), gate.clone(), done.clone());
+            let (frames, source, inside, done) =
+                (frames.clone(), source.clone(), inside.clone(), done.clone());
             std::thread::spawn(move || {
                 while !done.load(Ordering::Acquire) {
                     if let Some(frame) = frames.poll() {
                         run_frame(frame);
                         continue;
                     }
-                    // One thread at a time is inside the source.
-                    let frame = {
-                        let _one = lock(&gate);
-                        refill(&*source)
-                    };
-                    match frame {
+                    match common::refill_alone(&*source, &inside) {
                         Some(frame) => run_frame(frame),
                         None => std::thread::yield_now(),
                     }
@@ -299,7 +281,7 @@ fn overlapping_quanta(window: usize) {
             out: block.addr + 8 * i as u64 + 4,
             hold: Mutex::default(),
         };
-        let _ = graph.start(work, None::<euhedral_graph::ExternalEdge>);
+        let _ = graph.start(work, None::<euhedral_graph::ExternalEdge>, Some(0));
     }
     assert!(
         wait_until(Duration::from_secs(60), || lock(&outcomes).len() == QUANTA),
@@ -316,7 +298,7 @@ fn overlapping_quanta(window: usize) {
     );
     assert_eq!(hooks.load(Ordering::SeqCst), 2 * (QUANTA));
     // Read the words back on lane 0, behind everything.
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
     let host = pinned.word();
     for i in 0..QUANTA {
         let (_, marker) = lane
@@ -384,7 +366,7 @@ fn workers_running_one_key_at_once_each_get_an_instance_and_every_replay_runs() 
     let pinned = Pinned::new(&gpu);
     let add = module.kernel("add_u32").unwrap();
     let lanes = lanes(&gpu, 1);
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
     let cache = SharedGraphCache::<CudaGpu, u32>::with_capacity(32);
     let barrier = Barrier::new(N);
 
@@ -492,7 +474,7 @@ fn hits_replayed_as_recorded_give_the_results_of_the_eager_run() {
     let pinned = Pinned::new(&gpu);
     let add = module.kernel("add_u32").unwrap();
     let lanes = lanes(&gpu, 1);
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
 
     struct Add {
         kernel: CudaKernel,
@@ -575,7 +557,7 @@ fn six_workers_replaying_on_a_lane_stocked_with_six_streams_make_no_other_stream
     let (_mem, block) = words(&gpu, 4 * N);
     let add = module.kernel("add_u32").unwrap();
     let lanes = lanes(&gpu, 1);
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
     let cache = SharedGraphCache::<CudaGpu, u32>::with_capacity(32);
     lane.stock_forks(N).unwrap();
     assert_eq!(lane.forks_made(), N);
@@ -656,7 +638,7 @@ fn a_replay_that_fails_after_its_launch_keeps_the_recordings_values_in_the_hold(
     let add = module.kernel("add_u32").unwrap();
     let pinned = Pinned::new(&gpu);
     let lanes = lanes(&gpu, 1);
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
     let token = Arc::new(());
     let mut record_hold = GraphHold::new();
     let mut graph = gpu
@@ -733,7 +715,7 @@ fn a_replay_that_fails_after_its_launch_keeps_the_recordings_values_in_the_hold(
 fn a_failed_join_of_a_lent_private_stream_makes_the_device_unrecoverable() {
     let Some(gpu) = gpu() else { return };
     let lanes = lanes(&gpu, 1);
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
     // A join that succeeds gives the stream back and leaves the device usable.
     lane.submit(|q| {
         assert!(q.raw_stream().is_some());

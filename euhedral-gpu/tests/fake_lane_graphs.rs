@@ -8,6 +8,9 @@
     reason = "test fixtures: the test locks its records"
 )]
 
+mod common;
+
+use common::refill;
 use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::impls::DefaultExecutor;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -122,7 +125,7 @@ fn one_kernel_body_serves_every_way_to_submit_and_every_pass() {
     let kernel = kernel(&gpu);
     let at = gpu.alloc(4);
     let lanes = lanes(&gpu, 1);
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
     // A shared lane's plain submission.
     lane.submit_marked(|e| add_by(e, &kernel, at, 1)).unwrap();
     // The same body in a held submission and in the cache's passes.
@@ -170,17 +173,6 @@ impl LatticeReceiver for Collect {
     fn on_complete(&self) {}
 
     fn on_error(&self, _: Failure) {}
-}
-
-/// A frame the graph's source holds; else a request of the source, which delivers its
-/// frame to the receiver's queue.
-fn refill(source: &dyn LatticeSource) -> Option<FrameBox> {
-    let mut frame = None;
-    source.pull(&mut |f| frame = Some(f), &mut |_| false, 1);
-    if frame.is_none() {
-        source.request(1);
-    }
-    frame
 }
 
 fn run_frame(frame: FrameBox) {
@@ -263,6 +255,7 @@ impl Fixture {
                 hold: Mutex::default(),
             },
             None,
+            Some(0),
         );
     }
 }
@@ -397,7 +390,12 @@ fn what_a_run_reads_is_released_by_the_hook_after_the_work_and_by_nothing_before
     f.cache.set_enabled(false);
     // Another party arms a retirement on lane 0 ahead of the quantum's work: it fires while that work is queued.
     let other = Arc::new(euhedral_graph::RetireSlot::new());
-    f.lanes.pool.lane(LaneId(0)).notify_retired(&other).unwrap();
+    f.lanes
+        .pool
+        .lane(LaneId(0))
+        .unwrap()
+        .notify_retired(&other)
+        .unwrap();
     f.start(1);
     f.pump();
     while other.status().is_none() {
@@ -451,7 +449,7 @@ fn library_work_runs_for_every_unit_through_the_cache() {
     }
     let gpu = gpu();
     let lanes = lanes(&gpu, 1);
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
     let calls = Arc::new(Mutex::new(0));
     let cache = SharedGraphCache::<FakeGpu, u32>::new();
     let mut hold = GraphHold::new();
@@ -494,7 +492,7 @@ fn a_recorded_key_whose_body_starts_to_do_library_work_runs_directly_from_then_o
     let kernel = kernel(&gpu);
     let at = gpu.alloc(4);
     let lanes = lanes(&gpu, 1);
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
     let cache = SharedGraphCache::<FakeGpu, u32>::new();
     let mut hold = GraphHold::new();
     let calls = Arc::new(Mutex::new(0));
@@ -531,7 +529,7 @@ fn a_replay_that_fails_after_its_work_was_queued_keeps_the_recordings_values_in_
     let add = kernel(&gpu);
     let at = gpu.alloc(4);
     let lanes = lanes(&gpu, 1);
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
     let token = Arc::new(());
     let mut record_hold = GraphHold::new();
     let mut graph = gpu

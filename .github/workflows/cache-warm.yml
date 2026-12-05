@@ -47,6 +47,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install the toolchain pinned in mise.toml
         run: |
@@ -92,6 +94,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install the pinned nightly toolchain with Miri
         run: |
@@ -111,5 +115,5 @@ jobs:
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
           cargo miri setup
-          python3 scripts/ci/miri_build.py --all > miri-build.sh
+          /usr/bin/python3 -I scripts/ci/miri_build.py --all > miri-build.sh
           bash -ex miri-build.sh

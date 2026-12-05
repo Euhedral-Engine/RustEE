@@ -1,5 +1,5 @@
 //! Dropping the pool, then a stream whose retirements are still to be delivered behind a fault. The driver delivers
-//! the callbacks after the drop; each pushes into the stream's retirement queue, which must still be alive. A sticky
+//! the callbacks after the drop; each fills the slot it holds, which must still be alive. A sticky
 //! fault is for the whole process, so this file holds one test. Skips, passing, with no device.
 //!
 //! The stream under test starts with a host callback that the test holds, and the four retirements and a last callback
@@ -16,12 +16,14 @@
 mod skip;
 
 use std::ffi::c_void;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use euhedral_gpu::cuda::fns::{GpuFns, StreamCallback};
-use euhedral_gpu::cuda::{CudaGpu, CudaModule, leaked_shared_sides};
+use euhedral_gpu::cuda::{CudaGpu, CudaModule};
 use euhedral_gpu::{Args, CompileOptions, Gpu, LaneEnqueue, Launch, Module, Stream, StreamOptions};
+use euhedral_graph::RetireSlot;
 
 /// The longest any wait of this test may take: a fail-fast guard, never a margin.
 const GUARD: Duration = Duration::from_secs(60);
@@ -108,8 +110,13 @@ fn a_stream_dropped_after_its_pool_is_safe_with_callbacks_still_to_come() {
         wait_for(&HOLDING),
         "the callback thread never took the hold"
     );
-    for _ in 0..4 {
-        stream.arm_retirement().unwrap();
+    // The callbacks hold the slots; the test keeps only the first, to read what it was told.
+    let first = Arc::new(RetireSlot::new());
+    stream.arm_retirement_into(&first).unwrap();
+    for _ in 0..3 {
+        stream
+            .arm_retirement_into(&Arc::new(RetireSlot::new()))
+            .unwrap();
     }
     {
         let _current = gpu.device().enter().unwrap();
@@ -135,28 +142,13 @@ fn a_stream_dropped_after_its_pool_is_safe_with_callbacks_still_to_come() {
         })
         .unwrap();
     drop(faulter);
-    // The device is observed poisoned before the driver delivers any callback (a lattice worker polling right after a
-    // fault is noticed): polling reports the four retirements as poisoned, and nothing is armed any more, yet all four
-    // callbacks are still to come.
-    gpu.poison_for_test("a fault noticed before the callbacks");
-    let mut reported = 0;
-    while let Some(ticket) = stream.poll_retired() {
-        assert_eq!(ticket.status(), euhedral_gpu::POISONED_STATUS);
-        reported += 1;
-    }
-    assert_eq!(reported, 4);
-    let leaked_before = leaked_shared_sides();
-    // The pool (the only other holder of the stream's shared side) goes first; then the stream, whose wait ends with
-    // the fault while the callbacks are still to be delivered.
+    // The pool goes first; then the stream, whose wait ends with the fault while the callbacks are still to be
+    // delivered.
     drop(pool);
     drop(stream);
-    assert_eq!(
-        leaked_shared_sides() - leaked_before,
-        1,
-        "the shared side is kept alive for the callbacks still to come"
-    );
     // Let the stream go: the driver delivers its four callbacks, then the one queued behind them.
-    // A callback that pushed into freed memory would crash here or later.
+    // A callback that filled a freed slot would crash here or later.
     RELEASED.store(true, Ordering::Release);
     assert!(wait_for(&AFTER), "the driver never delivered the callbacks");
+    assert!(first.arrived(), "the first retirement's slot was filled");
 }

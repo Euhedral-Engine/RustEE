@@ -10,8 +10,7 @@ A memory and residency planner for the RustEE control plane, and CUDA allocation
 
 **Where it sits.** It builds on [`euhedral-core`](../euhedral-core), [`euhedral-data-structures`](../euhedral-data-structures),
 [`euhedral-hardware-utils`](../euhedral-hardware-utils), [`euhedral-hashing`](../euhedral-hashing) and
-[`euhedral-graph`](../euhedral-graph). [`euhedral-gpu`](../euhedral-gpu) builds on it and shares its `cuda::Driver` and
-`Device`. Feature `cuda` adds the CUDA backends; the driver is loaded at run time, so no toolkit is needed to build.
+[`euhedral-graph`](../euhedral-graph). Crates above it build on it and share its `cuda::Driver` and `Device`. Feature `cuda` adds the CUDA backends; the driver is loaded at run time, so no toolkit is needed to build.
 
 ## Modules
 
@@ -40,7 +39,7 @@ A memory and residency planner for the RustEE control plane, and CUDA allocation
 - **Tiers move memory by plan.** A `TierPool` is one planned allocation at a location, cut into slots. A `Mover` keeps each owner's residents in the fastest tier their priority earns and moves them by asynchronous copies (`Copier`: host `memcpy`, CUDA stream copies, or a lane's `Marker`). A pair of tiers that no copier joins goes through a staging tier.
   - A resident placed in a full tier spills the lowest-priority one there. Spilled residents come back, highest priority first, as slots free up.
   - Completions reach owners as frames of the `Moves` source. Releasing a resident mid-move cancels it.
-- **Blocking frees are deferred.** On the CUDA driver, freeing memory and loading or unloading modules make every stream on the context wait. `Device::attach_deferral` gives a device a `DeferredCalls`, and `DeviceMemory::free`, `PinnedHost::trim`, dropping an `Imported` mapping and euhedral-gpu's module unload then queue their call. The queue runs when the device is idle (`LanePool::idle`), when queued bytes or the oldest call's age pass a `Bounds` limit, or after `drain_soon`. Attach the `DeferredCalls` source to a lattice whose workers keep calling `request` on it, or frees never run. An allocation that fails with out-of-memory runs the queued calls and tries once more. `pending_bytes(Place)` is the memory a planner may count as reclaimable.
+- **Blocking frees are deferred.** On the CUDA driver, freeing memory and loading modules make every stream on the context wait; unloading a module makes only its caller wait. `Device::attach_deferral` gives a device a `DeferredCalls`, and `DeviceMemory::free`, `PinnedHost::trim`, dropping an `Imported` mapping and any call queued with `Deferral::defer` (from `DeferredCalls::handle`) then wait in the queue. The queue runs when the device is idle (`LanePool::idle`), when queued bytes or the oldest call's age pass a `Bounds` limit, or after `drain_soon`. Attach the `DeferredCalls` source to a lattice whose workers keep calling `request` on it, or frees never run. An allocation that fails with out-of-memory runs the queued calls and tries once more. `pending_bytes(Place)` is the memory a planner may count as reclaimable.
 - **Thread safety.** `Planner`, claims and arenas are safe to use from any thread. `Reaper::reap` has one caller at a time; a second concurrent `reap` returns 0 at once. `Reaper` frees buffers in order as their `Retired` tokens settle.
 
 ```rust

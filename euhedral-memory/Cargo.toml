@@ -22,7 +22,7 @@ euhedral-core = { path = "../euhedral-core" }
 euhedral-data-structures = { path = "../euhedral-data-structures" }
 euhedral-hardware-utils = { path = "../euhedral-hardware-utils" }
 euhedral-hashing = { path = "../euhedral-hashing" }
-# `Marker` and `DeviceQueue`: a lane's marker as the completion test of a copy.
+# `Marker` and `Timeline`: a lane's marker as the completion test of a copy.
 euhedral-graph = { path = "../euhedral-graph", default-features = false }
 # `IoMemory`: host-backed loans usable directly as `AsyncIo::read_into` targets (feature `io`).
 euhedral-io = { path = "../euhedral-io", optional = true }

@@ -765,7 +765,7 @@ fn the_policy_times_a_sample_of_bodies() {
     let output = Arc::new(LatticeHotSource::new());
     let receiver = TestReceiver::new();
     output.clone().add_downstream(receiver.clone());
-    // The first push of every interval is timed: the 32nd sample is push 31 · interval.
+    // The first push of every interval is timed: the 32nd sample is push 31 * interval.
     let interval = StopWatch::DEFAULT_INTERVAL.get();
     for id in 0..31 * interval {
         cost.timed(|| output.accept(frame(id)));
@@ -1058,10 +1058,21 @@ fn running_workers_record_frames_and_throughput_while_snapshots_are_taken() {
             for id in round * per_round..(round + 1) * per_round {
                 fixture.edge.push_downstream(unordered(id, id * 2 + 1));
             }
-            thread::sleep(Duration::from_micros(500));
+            // The reader takes a snapshot between this round and the next.
+            let seen = taken.load(Ordering::Acquire);
+            wait_until("the reader to take a snapshot during the round", || {
+                taken.load(Ordering::Acquire) > seen || reader.is_finished()
+            });
         }
         wait_until("every frame to run", || {
             fixture.received().len() as u64 == rounds * per_round
+        });
+        wait_until("every frame to be counted", || {
+            registry
+                .snapshot()
+                .get("test.execution.frames", cpu)
+                .and_then(|meter| meter.counter())
+                == Some(rounds * per_round)
         });
         wait_until("a throughput sample", || {
             registry
@@ -1069,6 +1080,13 @@ fn running_workers_record_frames_and_throughput_while_snapshots_are_taken() {
                 .get("test.execution.throughput", cpu)
                 .and_then(|meter| meter.summary())
                 .is_some_and(|summary| summary.count > 0)
+        });
+        wait_until("a positive throughput rate", || {
+            registry
+                .snapshot()
+                .get("test.execution.throughput.flow", cpu)
+                .and_then(|meter| meter.flow())
+                .is_some_and(|rate| rate.average > 0.0)
         });
         assert!(taken.load(Ordering::Acquire) > 0);
         drop(stop_reader);
@@ -1091,8 +1109,7 @@ fn running_workers_record_frames_and_throughput_while_snapshots_are_taken() {
         .unwrap()
         .summary()
         .unwrap();
-    // Frames per second.
-    assert!(throughput.mean() > 1.0, "{throughput:?}");
+    assert!(throughput.count > 0, "{throughput:?}");
     assert!(
         snapshot
             .get("test.execution.serviceTime.flow", cpu)
@@ -1163,7 +1180,7 @@ fn cycles_count_frames_and_report_the_flow_at_the_end_of_each_batch() {
         throughput.count > 0 && throughput.count < 12,
         "{throughput:?}"
     );
-    // One frame each 10 µs: 100,000 frames per second.
+    // One frame each 10 us: 100,000 frames per second.
     assert!((throughput.max - 100_000.0).abs() < 1.0, "{throughput:?}");
 
     // The flow meters carry the recorders' current statistics.

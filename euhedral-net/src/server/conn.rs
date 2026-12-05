@@ -22,7 +22,7 @@ use euhedral_core::generics::{
 };
 use euhedral_core::impls::FrameManager;
 use euhedral_data_structures::collections::Slab;
-use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
+use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, QueuedBatch, Single};
 use euhedral_graph::clock::Clock;
 use euhedral_hashing::hasher_api::mix_with_zero_check;
 use euhedral_io::{
@@ -533,6 +533,7 @@ impl TcpConnState {
         !self.streams.is_empty()
     }
 
+    #[cfg_attr(not(feature = "tls"), allow(dead_code))]
     fn is_h1_idle(&self) -> bool {
         self.proto.is_h1_idle()
             && self.streams.is_empty()
@@ -767,15 +768,12 @@ impl<H: HttpService> ConnGroupSource<H> {
         // A visit takes the events queued when it starts and the timeouts due by then, so a stream of posts
         // cannot hold a timeout back. What is left waits for the next visit.
         let started = state.clock.now();
-        let queued_control = state.control_rx.size_long();
-        let queued_frame = state.frame_control_rx.size_long();
+        let mut control = QueuedBatch::of(&state.control_rx);
+        let mut frame_control = QueuedBatch::of(&state.frame_control_rx);
 
         let mut touched: Vec<usize> = Vec::new();
         // 1. Drain non-refusable ControlInbox events first.
-        for _ in 0..queued_control {
-            let Some(ev) = state.control_rx.poll() else {
-                break;
-            };
+        while let Some(ev) = control.next(&mut state.control_rx) {
             match ev {
                 ShardControl::AcceptSocket(sock) => {
                     if let Some(slot) = self.on_accept_socket(&mut state, sock) {
@@ -834,10 +832,7 @@ impl<H: HttpService> ConnGroupSource<H> {
         }
 
         // 2. Drain non-refusable frame ControlEvents (credits, failures, cancellations).
-        for _ in 0..queued_frame {
-            let Some(ev) = state.frame_control_rx.poll() else {
-                break;
-            };
+        while let Some(ev) = frame_control.next(&mut state.frame_control_rx) {
             match ev {
                 ControlEvent::StreamCreditReplenished { token } => {
                     let slot = token.conn_slot() as usize;
@@ -1067,7 +1062,7 @@ impl<H: HttpService> ConnGroupSource<H> {
                 self.stop.stop_started(),
                 "a timeout was armed before a stop began"
             );
-            state.goaway_grace = Some(state.timeouts.arm(at, ShardTimer::GoAwayGrace));
+            state.goaway_grace = Some(state.timeouts.arm(at, ShardTimer::GoAwayGrace).generation);
         }
 
         if let Some(limit) = policy.drain_limit {
@@ -1079,7 +1074,7 @@ impl<H: HttpService> ConnGroupSource<H> {
                     self.stop.stop_started(),
                     "a timeout was armed before a stop began"
                 );
-                state.drain_limit = Some(state.timeouts.arm(at, ShardTimer::DrainLimit));
+                state.drain_limit = Some(state.timeouts.arm(at, ShardTimer::DrainLimit).generation);
             }
         }
     }

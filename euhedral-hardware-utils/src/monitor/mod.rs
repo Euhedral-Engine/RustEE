@@ -9,9 +9,11 @@ mod dispatcher;
 pub(crate) mod engine;
 pub(crate) mod pressure;
 pub mod sampling;
+mod thread_usage;
 pub mod utilization;
 
 pub use dispatcher::ListenerId;
+pub use thread_usage::ThreadUsage;
 pub use utilization::{
     CoreSnapshot, CpuSnapshot, HardwareUtilization, HardwareUtilizationParts, SocketSnapshot,
     SystemSnapshot, UtilizationError,
@@ -485,8 +487,8 @@ impl Shared {
 
 /// Polls resource usage and publishes smoothed pressure (upstream `ResourceMonitor`).
 ///
-/// Lifecycle: [`New`](MonitorState::New) → [`start`](Self::start) → `Running` ⇄ `Stopped` →
-/// [`close`](Self::close) → `Closed`. Dropping the monitor closes it.
+/// Lifecycle: [`New`](MonitorState::New) -> [`start`](Self::start) -> `Running` <-> `Stopped` ->
+/// [`close`](Self::close) -> `Closed`. Dropping the monitor closes it.
 ///
 /// The tick path takes no locks: lifecycle transitions use atomic CAS operations with
 /// `park`/`unpark` wakeups, each monitor owns its evaluation state behind a non-blocking

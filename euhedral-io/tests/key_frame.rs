@@ -15,59 +15,42 @@
 
 mod common;
 
-use euhedral_core::generics::AbstractExecutor;
-use euhedral_core::impls::DefaultExecutor;
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use euhedral_core::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
-use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
+use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
+use euhedral_core::generics::AbstractExecutor;
+use euhedral_core::generics::LatticeSource;
+use euhedral_core::impls::DefaultExecutor;
 use euhedral_io::{AsyncIo, IoBuf};
+
+use common::Keep;
 
 thread_local! {
     /// This thread is executing a frame: what a lattice worker is doing when it runs one.
     static IN_FRAME: Cell<bool> = const { Cell::new(false) };
 }
 
-/// A receiver that keeps what the source pushes, to be run by the test as a worker would.
-#[derive(Default)]
-struct Keep {
-    frames: Mutex<Vec<FrameBox>>,
+/// Runs what a `Keep` kept, as a worker's executor does.
+trait RunKept {
+    /// Runs every frame kept and returns how many.
+    fn run(&self) -> usize;
 }
 
-impl Keep {
-    /// Runs every frame kept, as a worker's executor does, and returns how many.
+impl RunKept for Keep {
     fn run(&self) -> usize {
-        let frames = std::mem::take(&mut *self.frames.lock().unwrap());
-        let n = frames.len();
+        let frames = self.take();
+        let ran = frames.len();
         for frame in frames {
             IN_FRAME.set(true);
             DefaultExecutor::new().run(frame);
             IN_FRAME.set(false);
         }
-        n
+        ran
     }
-
-    fn kept(&self) -> usize {
-        self.frames.lock().unwrap().len()
-    }
-}
-
-impl LatticeTerminal for Keep {
-    fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
-}
-
-impl LatticeReceiver for Keep {
-    fn push(&self, frame: FrameBox) {
-        self.frames.lock().unwrap().push(frame);
-    }
-
-    fn on_complete(&self) {}
-
-    fn on_error(&self, _error: Failure) {}
 }
 
 /// The continuation's frame: it has no work, it only shows the continuation ran.

@@ -56,7 +56,7 @@ fn a_huge_cap_or_a_tiny_service_time_never_overflows() {
     for _ in 0..200 {
         batch = tree.complete_batch(u64::MAX);
     }
-    // 250 µs over at least 1 ns per frame.
+    // 250 us over at least 1 ns per frame.
     assert_eq!(batch, 1 << 17);
 }
 

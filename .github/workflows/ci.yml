@@ -22,29 +22,11 @@
 # completion port).
 name: ci
 
-# A manual run takes optional inputs, which a caller that is not GitHub (a pipeline elsewhere that runs the parts GitHub
-# is needed for) uses to select what runs: `only_os` limits the workspace job to one runner and skips Miri and the
-# Linux Bazel job (`windows-2025` keeps the Windows Bazel job), `base_ref` selects the affected crates against that
-# branch as a pull request does (empty: everything), and `proxy_id` is an identifier shown in the name of the run, so the caller can find the run it started.
 on:
   pull_request:
   workflow_dispatch:
-    inputs:
-      only_os:
-        description: Run the workspace job on this runner only (and, on windows-2025, the Windows Bazel job)
-        type: choice
-        options: [all, ubuntu-latest, windows-2025]
-        default: all
-      base_ref:
-        description: Branch to compare with, to run what a pull request against it would run (empty runs everything)
-        type: string
-        default: ""
-      proxy_id:
-        description: An identifier shown in the name of the run, so the caller can find it
-        type: string
-        default: ""
 
-run-name: ${{ inputs.proxy_id && format('ci [{0}]', inputs.proxy_id) || github.event.pull_request.title || github.ref_name }}
+run-name: ${{ github.event.pull_request.title || github.ref_name }}
 
 # One run per branch or pull request: a push aborts the run it supersedes (its `ci-ok` is then red for the old commit
 # only; the check of the new head commit is the new run's).
@@ -67,6 +49,7 @@ jobs:
       any: ${{ steps.affected.outputs.any }}
       everything: ${{ steps.affected.outputs.everything }}
       args: ${{ steps.affected.outputs.args }}
+      crates: ${{ steps.affected.outputs.crates }}
       miri: ${{ steps.affected.outputs.miri }}
       miri_matrix: ${{ steps.affected.outputs.miri_matrix }}
       euhedral_data_structures: ${{ steps.affected.outputs.euhedral_data_structures }}
@@ -79,47 +62,48 @@ jobs:
       euhedral_net: ${{ steps.affected.outputs.euhedral_net }}
       euhedral_gpu: ${{ steps.affected.outputs.euhedral_gpu }}
       euhedral_benchmarks: ${{ steps.affected.outputs.euhedral_benchmarks }}
+      lint_any: ${{ steps.affected.outputs.lint_any }}
+      lint_packages: ${{ steps.affected.outputs.lint_packages }}
+      lint_crates: ${{ steps.affected.outputs.lint_crates }}
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           fetch-depth: 0
 
-      # `cargo metadata` of the runner's own toolchain is all the script needs.
+      # The image's own tools, by path and PATH: this job installs no toolchain (affected.py reads the Cargo.toml files).
       - name: Test the scripts
+        env:
+          PATH: /usr/bin:/bin
         run: |
-          python3 scripts/ci/test_affected.py
-          python3 scripts/ci/test_miri_build.py
-          python3 scripts/ci/test_workflow_twins.py
-          python3 scripts/ci/test_changelog_index.py
-          python3 scripts/ci/test_device_check.py
-          python3 scripts/ci/test_check_vendored_module.py
-          python3 scripts/ci/test_publish_wiki.py
-          python3 scripts/ci/test_merge_push.py
+          /usr/bin/python3 -I scripts/ci/test_affected.py
+          /usr/bin/python3 -I scripts/ci/test_miri_build.py
+          /usr/bin/python3 -I scripts/ci/test_workflow_twins.py
+          /usr/bin/python3 -I scripts/ci/test_changelog_index.py
+          /usr/bin/python3 -I scripts/ci/test_device_check.py
+          /usr/bin/python3 -I scripts/ci/test_check_vendored_module.py
+          /usr/bin/python3 -I scripts/ci/test_publish_wiki.py
+          /usr/bin/python3 -I scripts/ci/test_merge_push.py
 
       - name: Compute the affected crates
         id: affected
         env:
+          PATH: /usr/bin:/bin
           EVENT: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
-          BASE_INPUT: ${{ inputs.base_ref }}
           BEFORE: ${{ github.event.before }}
         run: |
           case "$EVENT" in
             # Against the merge base with the PR's base branch, which is not always main (stacked PRs).
-            pull_request) python3 scripts/ci/affected.py --base "origin/$BASE_REF" --head HEAD --merge-base --github-output "$GITHUB_OUTPUT" ;;
+            pull_request) /usr/bin/python3 -I scripts/ci/affected.py --base "origin/$BASE_REF" --head HEAD --merge-base --github-output "$GITHUB_OUTPUT" ;;
             # A push to main (Gitea's twin of this file runs on it): against the commit main was at before the push.
             push)
               if [ -n "$BEFORE" ] && [ "${BEFORE#0000}" = "$BEFORE" ]; then
-                python3 scripts/ci/affected.py --base "$BEFORE" --head HEAD --github-output "$GITHUB_OUTPUT"
+                /usr/bin/python3 -I scripts/ci/affected.py --base "$BEFORE" --head HEAD --github-output "$GITHUB_OUTPUT"
               else
-                python3 scripts/ci/affected.py --all --github-output "$GITHUB_OUTPUT"
+                /usr/bin/python3 -I scripts/ci/affected.py --all --github-output "$GITHUB_OUTPUT"
               fi ;;
-            *)
-              if [ -n "$BASE_INPUT" ]; then
-                python3 scripts/ci/affected.py --base "origin/$BASE_INPUT" --head HEAD --merge-base --github-output "$GITHUB_OUTPUT"
-              else
-                python3 scripts/ci/affected.py --all --github-output "$GITHUB_OUTPUT"
-              fi ;;
+            *) /usr/bin/python3 -I scripts/ci/affected.py --all --github-output "$GITHUB_OUTPUT" ;;
           esac
 
       # A failed job stops the rest of the run at once: the run's other jobs are cancelled and `ci-ok` reports it as failed.
@@ -135,7 +119,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(inputs.only_os && inputs.only_os != 'all' && format('["{0}"]', inputs.only_os) || '["ubuntu-latest","windows-2025"]') }}
+        os: [ubuntu-latest, windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     # Bash everywhere: it stops at the first failing command of a multi-line step, which PowerShell does not.
@@ -146,11 +130,13 @@ jobs:
       AFFECTED: ${{ needs.changes.outputs.args }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install the toolchain pinned in mise.toml (github)
         run: |
           version=$(sed -n 's/^rust = .*version = "\([^"]*\)".*/\1/p' mise.toml)
-          rustup toolchain install "$version" --profile minimal --component rustfmt --component clippy
+          rustup toolchain install "$version" --profile minimal --component rustfmt --component clippy --target x86_64-pc-windows-gnu
           rustup default "$version"
           rustc --version
           cargo --version
@@ -177,6 +163,58 @@ jobs:
 
       - name: Clippy (production libraries, no dev features)
         run: cargo clippy --workspace --lib -- -D warnings
+
+      - name: Clippy, CUDA backend
+        env:
+          CRATES: ${{ needs.changes.outputs.crates }}
+        run: |
+          for crate in euhedral-memory euhedral-gpu; do
+            case " $CRATES " in
+              *" $crate "*) cargo clippy -p "$crate" --all-targets --features cuda -- -D warnings ;;
+            esac
+          done
+
+      # The Windows runners only build and test, so Windows-only code is linted here, for the target, with the flags above.
+      # euhedral-net's default features build a C library that needs a Windows C compiler: it is linted with the features
+      # that need none.
+      - name: Clippy, Windows target
+        if: runner.os == 'Linux'
+        env:
+          CRATES: ${{ needs.changes.outputs.crates }}
+        run: |
+          packages=()
+          net=false
+          for crate in $CRATES; do
+            if [ "$crate" = euhedral-net ]; then net=true; else packages+=(-p "$crate"); fi
+          done
+          if [ "${#packages[@]}" -gt 0 ]; then
+            cargo clippy --target x86_64-pc-windows-gnu "${packages[@]}" --all-targets -- -D warnings
+          fi
+          cargo clippy --target x86_64-pc-windows-gnu --workspace --exclude euhedral-net --lib -- -D warnings
+          for crate in euhedral-memory euhedral-gpu; do
+            case " $CRATES " in
+              *" $crate "*) cargo clippy --target x86_64-pc-windows-gnu -p "$crate" --all-targets --features cuda -- -D warnings ;;
+            esac
+          done
+          if [ "$net" = true ]; then
+            cargo clippy --target x86_64-pc-windows-gnu -p euhedral-net --no-default-features --features http2 --all-targets -- -D warnings
+          fi
+
+      # An unresolved link or a bad doc attribute is an error here (the doc lints are not clippy's). A comment-only change
+      # gets the same check in `lint`.
+      - name: Rustdoc
+        if: runner.os == 'Linux'
+        env:
+          RUSTDOCFLAGS: -D warnings
+          CRATES: ${{ needs.changes.outputs.crates }}
+        run: |
+          read -ra affected <<<"$AFFECTED"
+          cargo doc --no-deps "${affected[@]}"
+          for crate in euhedral-memory euhedral-gpu; do
+            case " $CRATES " in
+              *" $crate "*) cargo doc --no-deps -p "$crate" --features cuda ;;
+            esac
+          done
 
       - name: Test
         run: |
@@ -210,13 +248,13 @@ jobs:
         if: runner.os == 'Linux' && needs.changes.outputs.euhedral_data_structures == 'true'
         env:
           RUSTFLAGS: --cfg loom
-        run: cargo test -p euhedral-data-structures --release --lib -- sync::claim_cell::loom queues::chunk::loom
+        run: cargo test -p euhedral-data-structures --release --lib -- sync::claim_cell::loom sync::take_all::loom queues::chunk::loom
 
       - name: Loom models (euhedral-graph)
         if: runner.os == 'Linux' && needs.changes.outputs.euhedral_graph == 'true'
         env:
           RUSTFLAGS: --cfg loom
-        run: cargo test -p euhedral-graph --release --lib -- sequencer::loom retire_slot::tests::model stage_graph::loom take_all::loom
+        run: cargo test -p euhedral-graph --release --lib -- sequencer::loom stage_graph::loom
 
       - name: Loom models (euhedral-gpu)
         if: runner.os == 'Linux' && needs.changes.outputs.euhedral_gpu == 'true'
@@ -233,15 +271,129 @@ jobs:
       # runners have no card, so only the Gitea pipeline's `device` job runs them on one, and fails on a skip.
       - name: CUDA backend (euhedral-memory)
         if: needs.changes.outputs.euhedral_memory == 'true'
-        run: |
-          cargo clippy -p euhedral-memory --all-targets --features cuda -- -D warnings
-          cargo test -p euhedral-memory --features cuda
+        run: cargo test -p euhedral-memory --features cuda
 
       - name: CUDA backend (euhedral-gpu)
         if: needs.changes.outputs.euhedral_gpu == 'true'
+        run: cargo test -p euhedral-gpu --features cuda
+
+      - name: Cancel the run (github)
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
+
+  # A change that only edits comments in a crate's sources leaves the crate lint only (scripts/ci/affected.py): fmt and
+  # clippy, and no other job. A doc comment can still fail a doc lint, and a doctest is code (never comment-only).
+  lint:
+    needs: changes
+    if: needs.changes.outputs.lint_any == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      LINT_PACKAGES: ${{ needs.changes.outputs.lint_packages }}
+      LINT_CRATES: ${{ needs.changes.outputs.lint_crates }}
+      ANY: ${{ needs.changes.outputs.any }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install the toolchain pinned in mise.toml (github)
         run: |
-          cargo clippy -p euhedral-gpu --all-targets --features cuda -- -D warnings
-          cargo test -p euhedral-gpu --features cuda
+          version=$(sed -n 's/^rust = .*version = "\([^"]*\)".*/\1/p' mise.toml)
+          rustup toolchain install "$version" --profile minimal --component rustfmt --component clippy --target x86_64-pc-windows-gnu
+          rustup default "$version"
+          rustc --version
+          cargo --version
+
+      - name: Drop the preinstalled stable toolchain (github)
+        run: rustup toolchain uninstall stable || true
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: workspace-${{ matrix.os }}
+          save-if: false
+
+      # The `workspace` job runs format, the production-library clippy and the lock scanner over the whole workspace whenever
+      # it runs (`any` is true), so they are not repeated here then.
+      - name: Format
+        if: needs.changes.outputs.any != 'true'
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: |
+          read -ra packages <<<"$LINT_PACKAGES"
+          cargo clippy "${packages[@]}" --all-targets -- -D warnings
+
+      - name: Clippy (production libraries, no dev features)
+        if: needs.changes.outputs.any != 'true'
+        run: |
+          read -ra packages <<<"$LINT_PACKAGES"
+          cargo clippy "${packages[@]}" --lib -- -D warnings
+
+      - name: Clippy, CUDA backend
+        run: |
+          for crate in euhedral-memory euhedral-gpu; do
+            case " $LINT_CRATES " in
+              *" $crate "*) cargo clippy -p "$crate" --all-targets --features cuda -- -D warnings ;;
+            esac
+          done
+
+      - name: Clippy, Windows target
+        if: runner.os == 'Linux'
+        run: |
+          packages=()
+          net=false
+          for crate in $LINT_CRATES; do
+            if [ "$crate" = euhedral-net ]; then net=true; else packages+=(-p "$crate"); fi
+          done
+          if [ "${#packages[@]}" -gt 0 ]; then
+            cargo clippy --target x86_64-pc-windows-gnu "${packages[@]}" --all-targets -- -D warnings
+            if [ "$ANY" != true ]; then cargo clippy --target x86_64-pc-windows-gnu "${packages[@]}" --lib -- -D warnings; fi
+          fi
+          for crate in euhedral-memory euhedral-gpu; do
+            case " $LINT_CRATES " in
+              *" $crate "*) cargo clippy --target x86_64-pc-windows-gnu -p "$crate" --all-targets --features cuda -- -D warnings ;;
+            esac
+          done
+          if [ "$net" = true ]; then
+            cargo clippy --target x86_64-pc-windows-gnu -p euhedral-net --no-default-features --features http2 --all-targets -- -D warnings
+          fi
+
+      - name: Workspace lock scanner
+        if: needs.changes.outputs.any != 'true'
+        run: cargo test -p euhedral-core --test lock_scanner
+
+      - name: Compile the loom builds
+        if: runner.os == 'Linux'
+        run: |
+          for crate in euhedral-data-structures euhedral-graph euhedral-gpu; do
+            case " $LINT_CRATES " in
+              *" $crate "*) RUSTFLAGS="--cfg loom" cargo test -p "$crate" --release --lib --no-run ;;
+            esac
+          done
+
+      # An unresolved link or a bad doc attribute is an error here (the doc lints are not clippy's).
+      - name: Rustdoc
+        if: runner.os == 'Linux'
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          read -ra packages <<<"$LINT_PACKAGES"
+          cargo doc --no-deps "${packages[@]}"
+          for crate in euhedral-memory euhedral-gpu; do
+            case " $LINT_CRATES " in
+              *" $crate "*) cargo doc --no-deps -p "$crate" --features cuda ;;
+            esac
+          done
 
       - name: Cancel the run (github)
         if: failure()
@@ -270,13 +422,15 @@ jobs:
   # times), so a shard only installs the toolchain and runs tests offline.
   miri-build:
     needs: changes
-    if: needs.changes.outputs.miri == 'true' && (!inputs.only_os || inputs.only_os == 'all')
+    if: needs.changes.outputs.miri == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
       MATRIX: ${{ needs.changes.outputs.miri_matrix }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       # CARGO_HOME is pinned to $HOME/.cargo after rustup installs the nightly toolchain into the runner's RUSTUP_HOME,
       # so `miri-build` packs only this build's registry and parallel shards never unpack into a shared cache volume.
@@ -300,10 +454,10 @@ jobs:
       - name: Build Miri's sysroot and the tests
         run: |
           cargo miri setup
-          python3 scripts/ci/miri_build.py --matrix "$MATRIX" > miri-build.sh
+          /usr/bin/python3 -I scripts/ci/miri_build.py --matrix "$MATRIX" > miri-build.sh
           bash -ex miri-build.sh
           # A name in a shard that no test has (a renamed test) would silently drop it from the run.
-          python3 scripts/ci/miri_build.py --check-names --matrix "$MATRIX"
+          /usr/bin/python3 -I scripts/ci/miri_build.py --check-names --matrix "$MATRIX"
 
       # The commit the build is of: a shard refuses a build that is not of its own checkout. The Cargo registry index
       # (and crate archive cache when present) travels with target/miri and the sysroot so every shard runs offline.
@@ -342,7 +496,7 @@ jobs:
   miri:
     name: miri (${{ matrix.name }})
     needs: [changes, miri-build]
-    if: needs.changes.outputs.miri == 'true' && (!inputs.only_os || inputs.only_os == 'all')
+    if: needs.changes.outputs.miri == 'true'
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.miri_matrix) }}
@@ -353,6 +507,8 @@ jobs:
       COMMANDS: ${{ matrix.commands }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       # CARGO_HOME is pinned to $HOME/.cargo after rustup installs the nightly toolchain into the runner's RUSTUP_HOME,
       # matching `miri-build` and keeping unpacked registry files private to this shard job.
@@ -397,10 +553,10 @@ jobs:
 
   # `bazel test //... --config=ci` on Linux (the stale test of the BUILD files included), the twin of Gitea's `bazel` job.
   # The runner image's `bazel` is Bazelisk, which runs the version in .bazelversion (checked first); `euhedral_build`
-  # resolves from the vendored copy, the rest from the BCR. Not on a run limited to one OS.
+  # resolves from the vendored copy, the rest from the BCR.
   bazel:
     needs: changes
-    if: needs.changes.outputs.any == 'true' && (!inputs.only_os || inputs.only_os == 'all')
+    if: needs.changes.outputs.any == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     defaults:
@@ -408,6 +564,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Bazel is the version in .bazelversion (github)
         run: |
@@ -453,12 +611,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
 
-  # `bazel test //... --config=ci` on the Windows platform (euhedral/ci's examples/github-windows-bazel.yml): the job
-  # Gitea's `windows` job runs here with `only_os=windows-2025`, next to the workspace job's Windows leg. Every target is
-  # built on windows_x86_64; none is marked incompatible. Not on a run limited to ubuntu-latest.
+  # `bazel test //... --config=ci` on the Windows platform (euhedral/ci's examples/github-windows-bazel.yml), next to the
+  # workspace job's Windows leg. Every target is built on windows_x86_64; none is marked incompatible.
   bazel-windows:
     needs: changes
-    if: needs.changes.outputs.any == 'true' && inputs.only_os != 'ubuntu-latest'
+    if: needs.changes.outputs.any == 'true'
     runs-on: windows-2025
     timeout-minutes: 60
     defaults:
@@ -466,6 +623,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Bazel is the version in .bazelversion (github)
         run: |
@@ -498,7 +657,7 @@ jobs:
   # Always runs, and fails only if a job failed or was cancelled: a job skipped because no crate it covers
   # was affected counts as success. This is the one check to require on a branch.
   ci-ok:
-    needs: [changes, workspace, bazel, bazel-windows, miri-build, miri]
+    needs: [changes, workspace, lint, bazel, bazel-windows, miri-build, miri]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5

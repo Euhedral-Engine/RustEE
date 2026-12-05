@@ -25,9 +25,9 @@ use euhedral_core::frames::{Failure, FrameBox};
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_graph::{
-    Clock, DEFAULT_RETRY_BACKSTOP, DeviceQueue, EdgeKind, Gate, GraphRuntime, LanePool,
-    QuantumOutcome, QueueId, RetryCounts, Stage, StageCx, StageError, StageGraph, StageGraphSpec,
-    StageId, StageSpec, Submitted,
+    Clock, DEFAULT_RETRY_BACKSTOP, EdgeKind, Gate, GraphRuntime, LanePool, QuantumOutcome, QueueId,
+    RetryCounts, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageId, StageSpec,
+    Submitted, Timeline,
 };
 
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
@@ -87,7 +87,7 @@ static COUNTING: Counting = Counting;
 #[derive(Debug)]
 struct IdleLane(QueueId);
 
-impl DeviceQueue for IdleLane {
+impl Timeline for IdleLane {
     fn id(&self) -> QueueId {
         self.0
     }
@@ -273,9 +273,12 @@ struct World {
 
 impl World {
     fn new(release: Release) -> Self {
-        let pool = Arc::new(LanePool::new(vec![
-            Arc::new(IdleLane(QueueId::next())) as Arc<dyn DeviceQueue>
-        ]));
+        let pool = Arc::new(
+            LanePool::new(vec![
+                Arc::new(IdleLane(QueueId::next())) as Arc<dyn Timeline>
+            ])
+            .unwrap(),
+        );
         let queue = MpscQueue::<FrameBox>::bounded(1024);
         let frames = queue.consumer();
         let mut spec = StageGraphSpec::new();
@@ -360,7 +363,7 @@ const MEASURED: u64 = 500;
 fn holds_allocate_nothing(release: Release) {
     let mut world = World::new(release);
     let round = |world: &mut World, q: u64| {
-        let _ = world.graph.start(q, None);
+        let _ = world.graph.start(q, None, Some(0));
         world.settle();
     };
     let before_warm_up = ALLOCATIONS.load(Ordering::Relaxed);

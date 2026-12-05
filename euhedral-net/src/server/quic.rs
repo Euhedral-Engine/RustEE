@@ -22,7 +22,7 @@ use euhedral_core::generics::{
     DownstreamSlot, FrameSink, KeySlot, LatticeReceiver, LatticeSource, SourceCell,
 };
 use euhedral_core::impls::FrameManager;
-use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
+use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, QueuedBatch, Single};
 use euhedral_graph::clock::Clock;
 use euhedral_hashing::hasher_api::mix_with_zero_check;
 use euhedral_io::{
@@ -555,14 +555,11 @@ impl<H: HttpService> QuicEndpointSource<H> {
         // A visit takes the events queued when it starts and the timeouts due by then, so a stream of posts
         // cannot hold a timeout back. What is left waits for the next visit.
         let started = state.now();
-        let queued_control = state.control_rx.size_long();
-        let queued_frame = state.frame_control_rx.size_long();
+        let mut control = QueuedBatch::of(&state.control_rx);
+        let mut frame_control = QueuedBatch::of(&state.frame_control_rx);
 
         // 1. Drain non-refusable ControlInbox events first.
-        for _ in 0..queued_control {
-            let Some(ev) = state.control_rx.poll() else {
-                break;
-            };
+        while let Some(ev) = control.next(&mut state.control_rx) {
             match ev {
                 QuicControl::Start => {
                     self.arm_udp_recv(&mut state, None);
@@ -591,10 +588,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
         }
 
         // 2. Drain non-refusable frame ControlEvents.
-        for _ in 0..queued_frame {
-            let Some(ev) = state.frame_control_rx.poll() else {
-                break;
-            };
+        while let Some(ev) = frame_control.next(&mut state.frame_control_rx) {
             match ev {
                 ControlEvent::StreamCreditReplenished { token } => {
                     self.on_stream_credit(&mut state, token);
@@ -879,7 +873,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
             (None, _) => state.quic_timer = None,
             (Some(deadline), Some((armed, _))) if deadline >= armed => {}
             (Some(deadline), _) => {
-                let generation = state.timeouts.arm(deadline, QuicTimer::Endpoint);
+                let generation = state.timeouts.arm(deadline, QuicTimer::Endpoint).generation;
                 state.quic_timer = Some((deadline, generation));
             }
         }
@@ -1706,7 +1700,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
             self.on_goaway_grace_expired(state);
         } else if state.core.active_connections() > 0 {
             let at = now + policy.goaway_rtt_grace;
-            state.goaway_grace = Some(state.timeouts.arm(at, QuicTimer::GoAwayGrace));
+            state.goaway_grace = Some(state.timeouts.arm(at, QuicTimer::GoAwayGrace).generation);
         }
 
         if let Some(limit) = policy.drain_limit {
@@ -1714,7 +1708,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
                 self.on_escalate_now(state);
             } else if state.core.active_connections() > 0 {
                 let at = now + limit;
-                state.drain_limit = Some(state.timeouts.arm(at, QuicTimer::DrainLimit));
+                state.drain_limit = Some(state.timeouts.arm(at, QuicTimer::DrainLimit).generation);
             }
         }
     }

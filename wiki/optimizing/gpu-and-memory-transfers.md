@@ -4,12 +4,12 @@ Sustaining high GPU utilization from non-blocking lattice workers requires elimi
 
 ## Eliminating Context-Wide CUDA Driver Stalls (`DeferredCalls`)
 
-On NVIDIA's CUDA driver, several host API calls synchronize active kernels across the **entire primary context** -- stalling `cuEventRecord` (`Marker` recording) on every unrelated stream for the duration of the longest running kernel (measured at 249 ms to 1.25 s under long compute kernels):
+On NVIDIA's CUDA driver, several host API calls synchronize active kernels across the **entire primary context** -- stalling `cuEventRecord` (`Marker` recording) on every unrelated stream for the duration of the longest running kernel:
 
 | CUDA Driver Operation | Stalls Unrelated Streams' `cuEventRecord`? | Mitigation in RustEE |
 |---|---|---|
 | `cuMemFree`, `cuMemFreeHost`, `cuMemHostUnregister`, `cuModuleLoadDataEx` | **Yes** (context-wide synchronization) | Attach [`DeferredCalls`](../../euhedral-memory/src/deferred.rs) via [`Device::attach_deferral`](../../euhedral-memory/src/cuda/mod.rs) so frees and module unloads wait until `LanePool::idle()` (`0` markers in flight). Preload all `Module`s before steady-state traffic starts. |
-| `cuMemHostAlloc`, `cuMemHostRegister` | Holds driver lock for call duration (~14.5 ms / 64 MiB; ~180 ms / 1 GiB) | Allocate pinned pools once at session startup (`SlotArena` or `PinnedHost` capacity cache); never allocate pinned memory per frame. |
+| `cuMemHostAlloc`, `cuMemHostRegister` | Holds driver lock for call duration (grows with the size) | Allocate pinned pools once at session startup (`SlotArena` or `PinnedHost` capacity cache); never allocate pinned memory per frame. |
 | `cuMemAlloc`, `cuMemAllocAsync` / `cuMemFreeAsync`, `cuMemCreate` (VMM), stream/event/graph/texture create & destroy | **No** (measured non-stalling across sibling streams) | Safe alongside active streams; prefer [`StreamPool`](../../euhedral-memory/src/cuda/backends.rs) (`cuMemAllocAsync`) when dynamic device-side lifetimes cannot fit a static `SlotArena`. |
 
 ### Tuning `DeferredCalls` Bounds
@@ -32,7 +32,7 @@ On NVIDIA's CUDA driver, several host API calls synchronize active kernels acros
 
 ## Amortizing Host Launch Cost with CUDA Graphs
 
-When submitting dozens of small kernels per quantum, individual `cuLaunchKernel` calls bottleneck host workers (~2-5 us per launch). Capture recurring sequences into [`Graph`](../../euhedral-gpu/src/api.rs):
+When submitting dozens of small kernels per quantum, individual `cuLaunchKernel` calls bottleneck host workers. Capture recurring sequences into [`Graph`](../../euhedral-gpu/src/api.rs):
 
 - **Single-owner lanes (`GraphCache` in [`graph_cache.rs`](../../euhedral-gpu/src/graph_cache.rs)):** Pre-populate known shapes at startup via `cache.warm(key, ...)` so first live requests avoid shadow-stream capture overhead. Size `capacity` (default `128`) above your active shape working set to avoid LRU eviction and call `free_stale()` on cold paths.
 - **Multi-worker shared lanes (`SharedGraphCache`):** Partitions capacity into lock-free set-associative buckets of at most 8 slots (`capacity <= 8` gives a single set with exact global LRU). Workers acquire an idle `CudaGraph` instance for their key in O(1) via CAS (recording a second instance rather than waiting if concurrent workers execute the same key simultaneously) and replay on a pooled private fork/join stream (preventing concurrent multi-threaded `cuGraphLaunch` from overtaking `cuStreamWaitEvent`).
@@ -41,4 +41,4 @@ When submitting dozens of small kernels per quantum, individual `cuLaunchKernel`
 ## Planned Residency and Multi-Tier DMA (`Mover`)
 
 - **Spill to `HostPinned`, never pageable RAM:** CUDA DMA (`copy_to_device` / `copy_to_host`) over pageable host pointers forces the driver through an internal staging copy and blocks stream overlap. Model spill targets in [`PlanItem::spills_to`](../../euhedral-memory/src/admission.rs) and [`PlanItem::tiered`](../../euhedral-memory/src/admission.rs) over `LocationKind::HostPinned` backed by `PinnedHost` or `SlotArena`.
-- **Dedicated copy lanes for [`Mover`](../../euhedral-memory/src/tiers.rs):** Give [`StreamCopier`](../../euhedral-memory/src/cuda/copier.rs) dedicated DMA copy streams (excluded from `StageGraph` compute home-lane rotation via [`LanePool::with_reserved_lanes`](../../euhedral-graph/src/lanes.rs)) so background resident spills and bring-backs overlap compute kernels across independent PCIe copy engines.
+- **Dedicated copy lanes for [`Mover`](../../euhedral-memory/src/tiers.rs):** Give [`StreamCopier`](../../euhedral-memory/src/cuda/copier.rs) dedicated DMA copy streams (kept out of the lanes a `StageGraph` roots its quanta on via [`StageGraphSpec::set_reserved_lanes`](../../euhedral-graph/src/stage_graph.rs)) so background resident spills and bring-backs overlap compute kernels across independent PCIe copy engines.

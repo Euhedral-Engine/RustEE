@@ -28,15 +28,15 @@ on a path that runs per frame, per pull, per offer, per completion or per reques
    `euhedral-core`, `euhedral-data-structures` and `euhedral-hardware-utils`; the Java runtime `euhedral-graph` is
    derived from (its `runtime/graph` and `gpu` packages) for `euhedral-graph`, `euhedral-io` and `euhedral-memory`.
    A deviation needs a genuine Java bug (cited) or a missing Rust equivalent (usually: Rust has no garbage
-   collector), and §3.12 records it.
+   collector), and section 3.12 records it.
 
 **Decisions taken.** The tick paths count as hot and become lock-free, last. `PipelineRunner::submit*` returns a
 lock-free one-shot. A lake has two modes, attached for life and idle detach (detach when idle, re-attach on the next
 offer), as Java's lake. Long calls run on the worker that needs them
 (principle 6). A `loom` dev-dependency and Miri on a nightly toolchain are approved. `SourceCell` is approved. Every
 place mirrors its Java counterpart (principle 7); the hot source and receiver are Java's. The source primitives and the
-re-armable `Join` come from the lane-source plan (§3.11). Decision 6 (I/O submission in the poll) is superseded, as the user settled, by
-Java's per-thread ring (§6).
+re-armable `Join` come from the lane-source plan (section 3.11). Decision 6 (I/O submission in the poll) is superseded, as the user settled, by
+Java's per-thread ring (section 6).
 
 **Scope.** `main` at `b33258c`: `euhedral-core`, `euhedral-data-structures`, `euhedral-hashing`,
 `euhedral-hardware-utils`, `euhedral-graph`, `euhedral-io`, `euhedral-memory`. `euhedral-gpu` is out of scope (it is
@@ -52,16 +52,16 @@ not counted. Paths are relative to the repository root; line numbers are those o
   Those never run on a lattice worker and never contend with one, but they are not lifecycle work either, so they are
   counted as MIXED. Decided: they count as hot and are made lock-free, last.
 
-**Routes** (how each HOT or MIXED lock goes away; §2.1 gives every finding's route and reason, §3.12 its Java
+**Routes** (how each HOT or MIXED lock goes away; section 2.1 gives every finding's route and reason, section 3.12 its Java
 counterpart):
 
 - **SOURCE**: the state is only touched inside one source's `pull`/`request`, so it becomes plain single-consumer
-  state in a `SourceCell`, and the receiver a `DownstreamSlot` (both from the lane-source plan, §2.0).
+  state in a `SourceCell`, and the receiver a `DownstreamSlot` (both from the lane-source plan, section 2.0).
 - **CLAIM**: single-consumer state that Java guards with a try-claim (a CAS that fails instead of waiting), because a
   second thread may reach it (a kill, a late publisher, a stealer): a `ClaimCell`.
 - **PUBLISH**: a reference Java publishes with a release store and later replaces or nulls while readers may still
   hold it. Rust has no garbage collector, so the old value is kept alive by a stand-in: a **cell** of the lattice's
-  registry, whose replacements travel to each reader through a queue (§2, primitive 2), a recycled allocation, or
+  registry, whose replacements travel to each reader through a queue (section 2, primitive 2), a recycled allocation, or
   keeping it until its owner drops.
 - **CONST**: written once (at construction or at first use) and never again: a plain field or a `SetOnce`.
 - **ATOMIC**: a Java atomic or CAS that stays one in Rust (the `COMPLETE` compare-and-set of a one-use source).
@@ -111,7 +111,7 @@ counterpart):
 
 One finding is one lock (a field or a static) or one blocking call site, with all its acquisitions.
 
-**Source-contract findings** (§2.5): the `pull`/demand audit of every source, re-checked against Java, leaves 3
+**Source-contract findings** (section 2.5): the `pull`/demand audit of every source, re-checked against Java, leaves 3
 findings (S1, S2 in `euhedral-memory`; S6a in `euhedral-io`). S3, S4, S5 and S6b (the lake's idle watch) are Java's own
 design and are dropped. They are not locks, so they are not in the counts above.
 
@@ -149,7 +149,7 @@ lane-source plan.
   path), `:439`/`:442` (unproductive park or yield), and the `spin_loop` hint at `:454`: the `IdlePolicy` at work,
   only when the worker found no work, waiting on no other thread.
 - The lattice's own source claim, `UpstreamInterceptor::try_acquire` (`flow_control/vertex.rs:594`), which is what
-  serialises sources (§2.0); `ChunkPool::try_lock` (`queues/chunk.rs:133`) and the multi-consumer queue's
+  serialises sources (section 2.0); `ChunkPool::try_lock` (`queues/chunk.rs:133`) and the multi-consumer queue's
   `try_lock_consumers` (`queues/core.rs:176`): CAS claims inside the queues that fail instead of waiting.
 - The seqlock read of the flow meters (`metrics/flow.rs:88-115`): bounded retries, and the writer never waits.
 - CAS retry loops that wait on nobody: the atomics in `euhedral-data-structures/src/atomics`, the planner, arena and
@@ -214,7 +214,7 @@ this plan consumes them and does not redefine them:
 - **The interceptor's `Claim`**: `try_acquire` returns a `Claim` token that the interceptor's `pull`, `request` and
   `release` require; `release` is `wip.swap(0, AcqRel)` and drains only when the swap returns more than 1.
 - **`LatticeReceiver::serialize`** stays, for the interceptor's own finish only: it drops its source when it finishes
-  (Java's garbage collector breaks the source ↔ interceptor cycle; Rust has to).
+  (Java's garbage collector breaks the source <-> interceptor cycle; Rust has to).
 - **`SetOnce<T>`** (`euhedral-data-structures::sync`): a reference installed once by CAS and read with acquire.
 
 **What the contract adds to the invariant** (principles 4 and 5). Banked demand is Java's `demand` padded atomic
@@ -264,7 +264,7 @@ request-side drain may also run after its `pull` releases the queue, as Java's `
 | I14 | MIXED | THREAD | Java `IoRingBackend.Ring`: built and submitted by its thread; a failed submit retires it (`volatile retired`). |
 | I15 | HOT | THREAD | Java keeps no backlog: a submission the ring cannot take now is refused. |
 | I3 | MIXED | SPLIT | Java `AsyncReads.rings`: `AtomicReferenceArray[MAX_RINGS]` and `ringCount.getAndIncrement()`. |
-| I6 | MIXED | SPLIT | Java `AsyncReads.pending`: slots by tag, CAS empty → read by the submitter, emptied by the reaper. |
+| I6 | MIXED | SPLIT | Java `AsyncReads.pending`: slots by tag, CAS empty -> read by the submitter, emptied by the reaper. |
 | I7 | HOT | SPLIT | Java `CompletionPortBackend`: one `OVERLAPPED` per tag in one array; a packet's pointer gives its tag. |
 | I8 | HOT | SPLIT | Java posts a failed start's error to the port as its completion (`refused` per tag). |
 | I9 | HOT | SPLIT | No Java counterpart (Java only reads); producers (pool threads) only enqueue, as Java's `publishFromCallback`. |
@@ -272,33 +272,33 @@ request-side drain may also run after its `pull` releases the queue, as Java's `
 | C7 | MIXED | MOVE | Java runs the retired generation's release on the last reader's thread under `synchronized(routingUpdateLock)`: rebalance work under the rebalance lock, which the rule allows. |
 | I11 | HOT | MOVE | Java associates a file with the completion port when it opens it, never per operation. |
 | I12 | HOT | MOVE | Java's I/O ring entries carry a raw handle reference; no handle set exists. |
-| C16-C20, H1-H7 | MIXED | TICK | The periodic control loop; decided hot. Java is lock-free there except the dispatcher's spin lock, the evaluation monitor and the JDK executor's queue, which this plan replaces (§3.9). |
+| C16-C20, H1-H7 | MIXED | TICK | The periodic control loop; decided hot. Java is lock-free there except the dispatcher's spin lock, the evaluation monitor and the JDK executor's queue, which this plan replaces (section 3.9). |
 | M1 | MIXED | WORKER | Long frees run on the worker that needs them (principle 6); Java's pinned pool keeps `cuMemFreeHost` off per-frame paths, and per-frame device frees are stream-ordered or VMM. |
-| C15 | HOT | KEPT | Java `LatticeHotReceiver` retries with the same back-off (`onSpinWait` × 128, `yield` to 512, then `parkNanos(10 µs)`); the Rust receiver already mirrors it and takes no lock. |
+| C15 | HOT | KEPT | Java `LatticeHotReceiver` retries with the same back-off (`onSpinWait` x 128, `yield` to 512, then `parkNanos(10 us)`); the Rust receiver already mirrors it and takes no lock. |
 
 
 ### 2.2 HOT (where the lock is taken today)
 
 | ID | Site | Protects | Hot paths |
 |---|---|---|---|
-| C1 | `euhedral-core/src/flow_control/hot_source.rs:21-22` (`:56`, `:60`) | `before_each` / `after_each` hooks (`Mutex<Box<dyn FnMut>>`) | Worker: `run_cycle` → `timed` → `output.accept` (`fragment.rs:467`) → `LatticeHotSource::accept` → both hooks, for every frame it runs (cache greedy/poll, direct pull, steal). |
+| C1 | `euhedral-core/src/flow_control/hot_source.rs:21-22` (`:56`, `:60`) | `before_each` / `after_each` hooks (`Mutex<Box<dyn FnMut>>`) | Worker: `run_cycle` -> `timed` -> `output.accept` (`fragment.rs:467`) -> `LatticeHotSource::accept` -> both hooks, for every frame it runs (cache greedy/poll, direct pull, steal). |
 | C2 | `euhedral-core/src/control_plane/fragment.rs:748-753` | the sampling `StopWatch` (`Arc<Mutex<StopWatch>>`) | Same path as C1: `start` in `before_each`, `stop` in `after_each`, every frame. |
 | C14 | `euhedral-core/src/ingest/pipeline_runner.rs:39-43` | the outcome hand-off: `mpsc::sync_channel(1)` per submitted chain | Per request: `PipelineRunner::submit*` makes the channel; the chain's last finalizer `send`s it on a worker, which takes the channel waker's internal `Mutex` and wakes the waiting receiver. |
-| C15 | `euhedral-core/src/flow_control/hot_receiver.rs:46` | back-off (`spin_wait::await_while`: spin, yield, then 10 µs parks) until the `PushHook` takes the frame | Per push: `LatticeHotReceiver::push` waits on whatever frees the hook. Public API; nothing in the workspace uses it. |
-| G1 | `euhedral-graph/src/completions.rs:70` (`:310`, `:315`; `try_lock` at `:246`) | `Poll`: the consumer of incoming registrations and the waiting list | Per pull and request: worker → `UpstreamInterceptor::pull`/`request` → `Completions::pull`/`request` → `emit` (blocking `lock`); the lock is held while `consumer` runs the emitted frames on the direct path. `sweep` per `add` racing `complete`. |
+| C15 | `euhedral-core/src/flow_control/hot_receiver.rs:46` | back-off (`spin_wait::await_while`: spin, yield, then 10 us parks) until the `PushHook` takes the frame | Per push: `LatticeHotReceiver::push` waits on whatever frees the hook. Public API; nothing in the workspace uses it. |
+| G1 | `euhedral-graph/src/completions.rs:70` (`:310`, `:315`; `try_lock` at `:246`) | `Poll`: the consumer of incoming registrations and the waiting list | Per pull and request: worker -> `UpstreamInterceptor::pull`/`request` -> `Completions::pull`/`request` -> `emit` (blocking `lock`); the lock is held while `consumer` runs the emitted frames on the direct path. `sweep` per `add` racing `complete`. |
 | G4 | `euhedral-graph/src/join.rs:10` (`:56`) | `JoinState` (values, ended flags, remaining, continuation) | Per completion: `Join::arrive` / `abandon` from each branch's frame. |
 | G5 | `euhedral-graph/src/latch.rs:27` (`:79`, `:97`, `:135`) | the value, abandoned flag and parked waiter | Per completion: `LatchSetter::set` / its `Drop` on a worker. The waiter's `thread::park` (`:147`) is on the main thread, by design. |
-| G6 | `euhedral-graph/src/sequencer.rs:24` (`:64`, `:75`, `:88`, `:110`) | `Order`: head sequence and slot states | Per admission (`register`), per completion (`Slot::complete`/`abandon`/`Drop` → `finish`), and once per released slot in the `release` drain loop. |
-| G10 | `euhedral-graph/src/stage_graph.rs:663` (`:869`, `:1059`, `:1092`) | the quantum (`RwLock<Option<Q>>`) | Per stage: `StageFrame::execute` → `Run::run_stage` (read); `quiesce` (read); `conclude` (write) per quantum. |
+| G6 | `euhedral-graph/src/sequencer.rs:24` (`:64`, `:75`, `:88`, `:110`) | `Order`: head sequence and slot states | Per admission (`register`), per completion (`Slot::complete`/`abandon`/`Drop` -> `finish`), and once per released slot in the `release` drain loop. |
+| G10 | `euhedral-graph/src/stage_graph.rs:663` (`:869`, `:1059`, `:1092`) | the quantum (`RwLock<Option<Q>>`) | Per stage: `StageFrame::execute` -> `Run::run_stage` (read); `quiesce` (read); `conclude` (write) per quantum. |
 | G11 | `euhedral-graph/src/stage_graph.rs:674` (`:771`, `:1096`) | the first outcome (`Mutex<Option<QuantumOutcome>>`) | Per failing or killed stage (`note`, `fail`); `conclude` per quantum. |
 | G12 | `euhedral-graph/src/stage_graph.rs:686` (`:820`, `:864`, `:910`) | each stage's merged input markers | Per arrival (`arrive`), per stage run (`run_stage`), per pass-through submit (`submitted`). |
 | G13 | `euhedral-graph/src/stage_graph.rs:676` (`:981`, `:1043`, `:1110`) | `Externals`: published outputs, waiters, swept flag | Per stage submit (`notify_externals`), per external subscription (`subscribe`), per quantum (`quiesce`). |
 | G14 | `euhedral-graph/src/stage_graph.rs:677` (`:913`, `:1047`, `:1072`, `:1114`, `:1126`) | `BoundarySet`: frontier markers and host completions | Per stage submit (`submitted`), per pinned downstream (`cover`), per quantum (`quiesce`, `arm_boundary`). |
 | G15 | `euhedral-graph/src/stage_graph.rs:679` (`:964`, `:1002`, `:1053`) | pins of upstream quanta, by stage | Per external edge (`register_external`), per stage submit (`release_pins`), per quantum (`quiesce`). |
-| I1 | `euhedral-io/src/lib.rs:506` (`:541`) | continuations held back by a `stop` | Per pull and request: `AsyncIo::pull`/`request` → `Front::reap`; held across the engine poll and `consumer`. |
-| I4 | `euhedral-io/src/uring.rs:58` (`try_lock` at `:355`) | a ring's submission side (`Queue`: incoming consumer, backlog) | Per submit (`Ring::queue` → `flush_waiting`) and per poll (before and after reaping). Non-blocking already. |
+| I1 | `euhedral-io/src/lib.rs:506` (`:541`) | continuations held back by a `stop` | Per pull and request: `AsyncIo::pull`/`request` -> `Front::reap`; held across the engine poll and `consumer`. |
+| I4 | `euhedral-io/src/uring.rs:58` (`try_lock` at `:355`) | a ring's submission side (`Queue`: incoming consumer, backlog) | Per submit (`Ring::queue` -> `flush_waiting`) and per poll (before and after reaping). Non-blocking already. |
 | I5 | `euhedral-io/src/uring.rs:68` (`try_lock` at `:613`) | reaping a ring's completion queue | Per poll. Non-blocking already. |
-| I7 | `euhedral-io/src/win/mod.rs:363` (`:451`, `:491`, `:503`, `:508`, `:517`, `:560`, `:592`, `:617`, `:776`) | the operation slab (`Table`: slots, generations, free list, `by_addr` map) | Per operation: `submit` → `begin` → `launch` (`set_state`); per completion: `take_packet`/`take_token` → `release`; per resubmitted piece: `rebegin`. |
+| I7 | `euhedral-io/src/win/mod.rs:363` (`:451`, `:491`, `:503`, `:508`, `:517`, `:560`, `:592`, `:617`, `:776`) | the operation slab (`Table`: slots, generations, free list, `by_addr` map) | Per operation: `submit` -> `begin` -> `launch` (`set_state`); per completion: `take_packet`/`take_token` -> `release`; per resubmitted piece: `rebegin`. |
 | I8 | `euhedral-io/src/win/mod.rs:365` (`:604`, `:635`, `:800`, `:1298`) | operations whose call failed at once | Per failed call; per poll (`poll_failed`). |
 | I9 | `euhedral-io/src/win/mod.rs:234` (`:258`, `:1416`) | results of thread-pool open and rename jobs | Per open/rename completion (`Delivery::drop` on a pool thread); per poll. |
 | I10 | `euhedral-io/src/win/mod.rs:371` (`:1262`, `:1287`) | packets taken from the port but not handled yet | Per poll (`poll_port`). |
@@ -339,9 +339,9 @@ request-side drain may also run after its `pull` releases the queue, as Java's `
 | H3 | `euhedral-hardware-utils/src/monitor/mod.rs:162` | the last `HardwareUtilization` | **tick**: write per evaluation (`:298`). | `utilization` (`:523`, `:532`): read at lattice start. |
 | H4 | `euhedral-hardware-utils/src/monitor/mod.rs:66` | the process-wide snapshot provider (`static OnceLock<Option<Mutex<..>>>`) | **tick**: `system_snapshot` (`:71`) per tick (it is also public). | First use initialises the `OnceLock`. |
 | H5 | `euhedral-hardware-utils/src/monitor/dispatcher.rs:29-30` | the listener list and the latest value (`Mutex` + `Condvar`) | **tick**: `offer` (`:99`) per utilization; `dispatch_loop` (`:139`, `wait`) per delivery. | `add_listener`, `remove_listener` (attach), `begin_close`, `Drop`. |
-| H6 | `euhedral-hardware-utils/src/topology/mapper.rs:51` | per-socket topology versions | **tick**: `update` (`:125`) via `update_from` from `lattice.update` per utilization. | — |
+| H6 | `euhedral-hardware-utils/src/topology/mapper.rs:51` | per-socket topology versions | **tick**: `update` (`:125`) via `update_from` from `lattice.update` per utilization. | -- |
 | H7 | `euhedral-hardware-utils/src/topology/mapper.rs:52` | the effective topology (`RwLock<Arc<..>>`) | **tick**: `effective_topology` read + `Arc` clone (`:95`) and write (`:184`) per utilization. | Lattice construction reads it. |
-| M1 | `euhedral-memory/src/cuda/backends.rs:49`, `:63`, `:444`, `:478` (and `free_vmm` `:319`) | blocking driver calls: `cuMemAlloc`, `cuMemHostAlloc`, `cuMemFree`, `cuMemFreeHost` (the frees synchronise the device) | Wherever the application runs `Reaper::reap` (`backend.rs:140`): its doc says "on the owner's lane", which is a lattice worker, per frame that reaps. | Arena and pool construction and teardown; the module doc (`backend.rs:5-7`) says a blocking free never runs on a worker. The two docs disagree; §3.8 settles it. |
+| M1 | `euhedral-memory/src/cuda/backends.rs:49`, `:63`, `:444`, `:478` (and `free_vmm` `:319`) | blocking driver calls: `cuMemAlloc`, `cuMemHostAlloc`, `cuMemFree`, `cuMemFreeHost` (the frees synchronise the device) | Wherever the application runs `Reaper::reap` (`backend.rs:140`): its doc says "on the owner's lane", which is a lattice worker, per frame that reaps. | Arena and pool construction and teardown; the module doc (`backend.rs:5-7`) says a blocking free never runs on a worker. The two docs disagree; section 3.8 settles it. |
 
 ### 2.4 LIFECYCLE
 
@@ -396,8 +396,8 @@ findings of the third revision are Java's own design and are dropped (S3, S4, S5
 
 | ID | Site | What | Fix |
 |---|---|---|---|
-| S1 | `euhedral-memory/src/planner.rs:733` → `GiveBacks::wake` (`:1266`) | A producer pushes give-back frames to the downstream itself, outside `request`, running `emit` concurrently with the source's own `request`/`pull`: a wake path that breaks the single-consumer invariant. Java publishers only enqueue (`QueueIngestSink.offer`, `publishFromCallback`). | Delete `wake`. `request` banks demand (Java's `demand` atomic) and pushes ready orders within it; `pull` hands over its own demand. The order consumer goes into a `SourceCell`. |
-| S2 | `euhedral-memory/src/tiers.rs:914` → `Moves::wake` (`:1119`); `pump` only in `Moves::emit` (`:1102`) | The same producer wake. `Mover::pump` runs only on the `pull` path, so a lattice that only requests never advances a move. | Delete `wake`. `request` pumps, then pushes finished moves within the banked demand; `pull` pumps and hands over at most its own demand. |
+| S1 | `euhedral-memory/src/planner.rs:733` -> `GiveBacks::wake` (`:1266`) | A producer pushes give-back frames to the downstream itself, outside `request`, running `emit` concurrently with the source's own `request`/`pull`: a wake path that breaks the single-consumer invariant. Java publishers only enqueue (`QueueIngestSink.offer`, `publishFromCallback`). | Delete `wake`. `request` banks demand (Java's `demand` atomic) and pushes ready orders within it; `pull` hands over its own demand. The order consumer goes into a `SourceCell`. |
+| S2 | `euhedral-memory/src/tiers.rs:914` -> `Moves::wake` (`:1119`); `pump` only in `Moves::emit` (`:1102`) | The same producer wake. `Mover::pump` runs only on the `pull` path, so a lattice that only requests never advances a move. | Delete `wake`. `request` pumps, then pushes finished moves within the banked demand; `pull` pumps and hands over at most its own demand. |
 | S6a | `euhedral-io/src/uring.rs:66` (`waiting`), `:280-376` (`queue`/`flush_waiting`), `euhedral-io/src/lib.rs:536` (`pending() == 0` gate); the Windows ring's `inner` hand-off | The `waiting` flag tells the `sq` holder that another thread queued entries; Java has one submitter per ring, so there is nothing to hand over. Java's `reap` has no "anything pending" gate. | With the ring's thread as its only submitter (I4), `incoming`, `waiting`, `flush_waiting` and the backlog go. The gate goes; `pending()` stays as the public count. |
 
 Dropped, with their Java reason:
@@ -410,21 +410,21 @@ Dropped, with their Java reason:
 - **S6b** (the lake's idle watch): Java's lake detaches idle sinks the same way, with a watch source whose
   `request`/`pull` read the idle state; the user keeps the idle-detach mode to cut idle CPU. It stays (G7, G9).
 - **S5** (`Completions::add` sweeping after `complete`): Java's late publisher discards through the same try-claim
-  (`onPublishedAfterClose` → `discardQueued`). It stays, through the `ClaimCell` (G1).
+  (`onPublishedAfterClose` -> `discardQueued`). It stays, through the `ClaimCell` (G1).
 
 Compliant and unchanged: `SingleUseSource`, `ArrayIngestSink`, `AsyncIo`'s demand handling (`request` banks and reaps
 within it; the Windows poll checks `room` before every completion).
 
 ## 3. Replacement designs
 
-Each design names its Java counterpart (principle 7) and states any deviation; §3.12 collects them. Java access modes
-map to Rust as the lane-source plan's table does: plain → plain or `Relaxed`, `getOpaque`/`setOpaque` → `Relaxed`,
-`getAcquire` → `Acquire`, `setRelease`/`lazySet` → `Release`, volatile access and every `compareAndSet`,
-`getAndSet`, `getAndAdd` → `SeqCst`, `VarHandle.fullFence()` → `fence(SeqCst)`.
+Each design names its Java counterpart (principle 7) and states any deviation; section 3.12 collects them. Java access modes
+map to Rust as the lane-source plan's table does: plain -> plain or `Relaxed`, `getOpaque`/`setOpaque` -> `Relaxed`,
+`getAcquire` -> `Acquire`, `setRelease`/`lazySet` -> `Release`, volatile access and every `compareAndSet`,
+`getAndSet`, `getAndAdd` -> `SeqCst`, `VarHandle.fullFence()` -> `fence(SeqCst)`.
 
 ### 3.0 Building blocks
 
-**Consumed from the lane-source plan** (§2.0, §3.11): `SetOnce<T>`, `SourceCell<T>`, `DownstreamSlot` and the
+**Consumed from the lane-source plan** (section 2.0, section 3.11): `SetOnce<T>`, `SourceCell<T>`, `DownstreamSlot` and the
 interceptor's `wip` claim with its `Claim` token (Part 1), and the re-armable `Join` (Part 2). No source here uses
 `serialize`: lifecycle calls set atomics and the source applies them.
 
@@ -493,7 +493,7 @@ through `serialize`.
   - `discard_queued` (Java's): claim or return; drain everything; release; repeat while not empty.
   - `publish` after close (Java `afterPublish`): `fence(SeqCst)`, then `on_published_after_close` if closed.
   - **`clear`** deviates (a genuine Java bug): Java `QueueIngestSink.clear()` calls the queue's single-consumer
-    `clear` (`MpscQueue.clear` → `scDrain`) from the calling thread without the `draining` claim, racing a worker's
+    `clear` (`MpscQueue.clear` -> `scDrain`) from the calling thread without the `draining` claim, racing a worker's
     drain. Rust `clear` claims like `discard_queued`; when the claim is held, it sets `clear_requested`, and the
     holder's `on_drain_finished` discards (`PipelineRunner`'s kill-switch pattern).
 - **C13**: `SingleUseSource` takes its frame with Java's `COMPLETE.compareAndSet(false, true)`: `taken: AtomicBool`
@@ -506,7 +506,7 @@ through `serialize`.
 `QueueIngestSink`, mirrored:
 
 - **G1**: `poll: ClaimCell<Poll>`, claimed by `emit` (from `pull`/`request`) and by a registration that lands after
-  `complete` (today's add-side `sweep`; Java's `onPublishedAfterClose` → `discardQueued`). `complete` sets the closed
+  `complete` (today's add-side `sweep`; Java's `onPublishedAfterClose` -> `discardQueued`). `complete` sets the closed
   flag and completes the `DownstreamSlot`; the next poll, the sweep or `Drop` cancels what is left. The losing side relies on
   the holder, which re-checks after it releases. Registrations still arrive through the `incoming` MPSC queue.
 - **G2**: the lane pool is an immutable `Arc<LanePool>` field, as Java's `final LanePool`; it is dropped with the
@@ -526,7 +526,7 @@ Java `LatticeHotSource`, `ControlPlaneFragment`'s output, `StopWatch`, `Fragment
 - **C1**: the hooks are final fields, `Option<Box<dyn Fn(&dyn Frame) + Send + Sync>>` and `Option<Box<dyn Fn() + Send
   + Sync>>`, called without a lock. The builder methods take `Fn` instead of `FnMut` (a public API change).
 - **C10**: one word, `downstream: AtomicPtr<Link>` (a link holds the receiver's `Arc`): null is open with no receiver,
-  a link is attached, and a `COMPLETE` tag is completed (Java's two words, folded; see §3.12).
+  a link is attached, and a `COMPLETE` tag is completed (Java's two words, folded; see section 3.12).
   - `accept`: load (`Acquire`); return a failed frame when it is null or `COMPLETE`; before-hook; load again; push;
     after-hook.
   - `add_downstream`: a `SeqCst` CAS loop that installs over null or `COMPLETE` and refuses (`on_error`) over a link;
@@ -582,7 +582,7 @@ Java `LatticeHotSource`, `ControlPlaneFragment`'s output, `StopWatch`, `Fragment
     The release therefore waits for every worker's next cycle or read (Java: for the last in-flight push); bounded by
     the cycle and the timed parks.
   - Deviation (Java bug against the frame-path rule): Java runs a deferred retirement on the last reader, and a
-    retirement that closes a clone waits for its workers (`closeClone` → `awaitTermination`): for the clone's own worker
+    retirement that closes a clone waits for its workers (`closeClone` -> `awaitTermination`): for the clone's own worker
     that is a wait on itself until the shutdown timeout, and for any worker a stall of its frames. Here the retirements
     go to a thread of their own when the last holder is a frame-path thread.
 - **C7** (Java `releaseHandlesWhenQuiescent` under `synchronized(routingUpdateLock)`): rebalance work, run by
@@ -599,7 +599,7 @@ Java `LatticeHotSource`, `ControlPlaneFragment`'s output, `StopWatch`, `Fragment
 
 ### 3.4 Fan-in and the lake (chunk 5)
 
-- **C14** (Java `PipelineRunner.submit` → `CompletableFuture`, `root.observe(future)`): `submit*` returns a
+- **C14** (Java `PipelineRunner.submit` -> `CompletableFuture`, `root.observe(future)`): `submit*` returns a
   `OneShot<Outcome>` receiver; one is allocated per submission, as Java allocates its future.
 - **G4**: rebuilt by the lane-source plan's Part 2 on Java's `Join`; nothing left here.
 - **G5** `Latch`: removed. The main thread checks a `OneShot` periodically instead of blocking on it.
@@ -688,14 +688,14 @@ Java `AsyncReads` and `UringBackend` (its `ReadBackend.Queue`).
 - A submission the ring cannot take now (no room, the ring's in-flight count at its completion-queue bound, or a busy
   tag slot) is refused: `submit*` hands the request back (Java returns false and the caller acts synchronously). A
   public API change.
-- Short pieces: the reaping thread resubmits the rest on **its own** ring (Java `reap` → `ring()`); a rest that
+- Short pieces: the reaping thread resubmits the rest on **its own** ring (Java `reap` -> `ring()`); a rest that
   cannot be submitted ends the operation with an error, as Java's.
 - **I5**: the completion queue is reaped only by the source (`SourceCell`).
 - **I3** (Java `rings`, `ringCount`): `Box<[SetOnce<Arc<Ring>>]>` of `MAX_RINGS` and an `AtomicUsize`; a thread's first
   submit takes an index with `fetch_add` and sets the slot; the reaper walks `0..min(count, MAX_RINGS)` and skips unset
   slots. A thread past `MAX_RINGS` is refused (Java returns null).
 - **I6** (Java `pending`, `tags`): `pending: Box<[Slot]>` indexed by `tag & (PENDING - 1)`, tags from
-  `tags.fetch_add(1)`. The submitter CASes the slot's state empty → busy, writes the operation, and stores full
+  `tags.fetch_add(1)`. The submitter CASes the slot's state empty -> busy, writes the operation, and stores full
   (`Release`); the reaper reads it (`Acquire`), takes it, and stores empty. Deviation: Java installs a frame reference
   in one CAS; Rust writes the operation in place (no allocation per operation), so it reserves first.
 - `in_flight` (Java `inFlight`): `fetch_add`/`fetch_sub`.
@@ -726,9 +726,9 @@ Java `CompletionPortBackend` (one shared port) and `IoRingBackend` (one ring per
 ### 3.8 Memory (chunk 9)
 
 - **M1** (principle 6; Java `CudaGpuMemory`'s pinned pool):
-  - `cuMemFreeAsync` (0.2 µs), VMM unmap and destroy (20-52 µs, 65 µs busy) and sub-allocation frees run where the
+  - `cuMemFreeAsync`, VMM unmap and destroy, and sub-allocation frees run where the
     memory is released, on per-frame paths.
-  - `cuMemFree` and `cuMemFreeHost` (they wait for the device's queued work, about 350 ms when busy) run on the worker
+  - `cuMemFree` and `cuMemFreeHost` (they wait for the device's queued work) run on the worker
     that needs them, and are kept off per-frame paths by design:
     - device memory on per-frame paths comes from the stream pool or VMM, whose frees are short;
     - the pinned host backend keeps released blocks for reuse, as Java's pinned pool: power-of-two size classes of
@@ -842,7 +842,7 @@ runtime" is the Java runtime `euhedral-graph` is derived from (its `runtime/grap
 | I1-I6 io_uring | graph runtime `AsyncReads`, `UringBackend` | Operations written in place behind a reserve step (no allocation per operation). I1, I2: a request that finds the front entered leaves a wakeup for the holder (`request_pending`, as `QueueIngestSink`'s). |
 | I7-I15 Windows | graph runtime `CompletionPortBackend`, `IoRingBackend` | `register` for sockets (Java reads files only); pool-job results have no counterpart. |
 | M1 frees | graph runtime `CudaGpuMemory` pinned pool | Trim on a worker (the user's rule over Java's comment). |
-| S1, S2 memory sources | none; nearest core `QueueIngestSink` | — |
+| S1, S2 memory sources | none; nearest core `QueueIngestSink` | -- |
 
 ## 4. Fix plan
 
@@ -893,7 +893,7 @@ gate, keep or discard).
 - **I/O submission can now be refused** (I4, the Java mirror): `submit*` hands a request back when its ring is full, its
   tag slot is busy or the thread has no ring; callers handle it synchronously, as Java's do. Short-read rests that
   cannot be resubmitted end the operation with an error.
-- **Long frees on a worker (M1)** hold that worker for up to about 350 ms when the device is busy; the pinned pool and
+- **Long frees on a worker (M1)** hold that worker for as long as the device's queued work takes; the pinned pool and
   per-frame stream or VMM frees keep them off per-frame paths, and the other workers keep serving.
 - **Public API changes**: hot-source hooks take `Fn` (C1); `PipelineRunner::submit*` returns a one-shot (C14);
   `AsyncIo::submit*` may refuse (I4); sockets made outside the Windows engine need `register` (I11).
@@ -907,8 +907,8 @@ gate, keep or discard).
 Answers applied: ticks are hot and fixed last (chunk 10); `PipelineRunner::submit*` returns a lock-free one-shot
 (C14); a lake keeps both of Java's modes, attached for life and idle detach (G7); long calls run on the worker
 that needs them, with no blocking-work facility (principle 6, M1); `loom` and Miri on nightly are approved; every
-place mirrors its Java counterpart (principle 7, §3.12); the hot source and receiver are Java's (S3 dropped, C15
-kept); the source primitives and `Join` come from the lane-source plan (§3.11).
+place mirrors its Java counterpart (principle 7, section 3.12); the hot source and receiver are Java's (S3 dropped, C15
+kept); the source primitives and `Join` come from the lane-source plan (section 3.11).
 
 Settled by the user (2026-10-28): **I/O submission follows Java** (decision 6 superseded). Each thread's ring has
 that thread as its only submitter and `submit` enters the kernel itself, so the submission side is single-owner without

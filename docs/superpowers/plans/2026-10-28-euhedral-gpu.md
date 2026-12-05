@@ -21,7 +21,7 @@ The spec left these to the builder; they are settled here.
    - a lower shared driver crate would mean moving `Driver`, `Device` and the FFI types out of memory and re-exporting them: churn with no gain, because `euhedral-gpu` already sits above memory.
 2. **Trait shapes.** Associated types and generic associated types, not trait objects. `Stream::submit(f)` takes a closure that gets `&mut Self::Enqueue<'_>`. A recurring sequence is a closure over `&mut impl Sequence`, run by `Gpu::record`, `Gpu::fingerprint` and `Gpu::update`. Updates are positional: launch n of the update pass sets launch n of the recording. So no launch ids exist.
 3. **Errors.** One enum, `GpuError` (Task 2), `Clone + PartialEq`. Device faults are a variant of their own, so poisoning can tell them from call errors.
-4. **Argument builder: a builder API, not a derive.** `Args::new().arg(x).device(addr)`. Values are `unsafe trait KernelArg` types: primitives and arrays are built in, and an application implements it for its own `#[repr(C)]` structs. CUDA checks the argument count and sizes against `cuFuncGetParamCount`/`cuFuncGetParamInfo` when the driver has them (it does here: driver 615.71.09).
+4. **Argument builder: a builder API, not a derive.** `Args::new().arg(x).device(addr)`. Values are `unsafe trait KernelArg` types: primitives and arrays are built in, and an application implements it for its own `#[repr(C)]` structs. CUDA checks the argument count and sizes against `cuFuncGetParamCount`/`cuFuncGetParamInfo` when the driver has them.
 5. **Enqueue operations are `unsafe fn`s,** like `euhedral_memory::Copier::start`. A kernel or a copy can touch any device-visible memory, pinned host memory included. The builder and the geometry are safe.
 6. **Event-ring sizing behind `DeviceQueue::completed`.** Each CUDA stream has a ring of `StreamOptions::markers` events (default **256**, `CU_EVENT_DISABLE_TIMING`). Marker values count from 1. A slot is reused only once its previous value has completed. `mark()` on a full ring first rescans; if the ring is still full it returns `GpuError::Busy`, which a stage maps to `StageError::Retry`. `completed()` scans upward from the last completed value with `cuEventQuery` and stops at the first one not ready. If an await races a ring wrap, it may wait for *later* work on the marked stream. It never waits for earlier work and never forms a cycle: that later work was enqueued before the wait. After a device fault, `completed()` reports every marked value. No continuation is stranded, and each one learns the fault from `confirm_retired` or `Gpu::poisoned`.
 7. **Graph replay and `LanePool` lane choice.** A replay is one submission on the stream it is launched on. Its lane marker is that stream's `mark()` after `Graph::replay`. Lane choice is unchanged: a stage chooses its lane as before and replays on that lane's stream. The graph's inner branches are invisible to the pool. `record` runs the sequence for real once, exactly as a replay on `streams[0]` would run: the other streams fork from `streams[0]` at the start and join it at the end.
@@ -47,7 +47,7 @@ The spec left these to the builder; they are settled here.
 
 ## Global Constraints
 
-- Layering, no cycles (user): `euhedral-data-structures`, `euhedral-hashing`, `euhedral-hardware-utils` → `euhedral-core` → `euhedral-graph`, `euhedral-io` → `euhedral-memory` → `euhedral-gpu`. Nothing below `euhedral-gpu` depends on it, not even through a dev-dependency or a feature. Task 1's test enforces it.
+- Layering, no cycles (user): `euhedral-data-structures`, `euhedral-hashing`, `euhedral-hardware-utils` -> `euhedral-core` -> `euhedral-graph`, `euhedral-io` -> `euhedral-memory` -> `euhedral-gpu`. Nothing below `euhedral-gpu` depends on it, not even through a dev-dependency or a feature. Task 1's test enforces it.
 - No dev-dependency of any crate may enable `euhedral-memory/cuda` or `euhedral-gpu/cuda`. Feature unification would break the Windows `cargo test --workspace`. CUDA tests and examples use `#![cfg(feature = "cuda")]` / `required-features = ["cuda"]`.
 - Language: code, docs, comments and READMEs name no other repository and no application domain. No negative self-descriptions (write "builds on X", never "does not depend on Y"). Commit messages may name repositories.
 - Nothing owns a thread. Nothing blocks the lattice: submission, marking, awaiting, replay and updates are non-blocking driver calls. Module loading and stream/graph drops are build-time or shutdown calls, documented as such.
@@ -59,7 +59,7 @@ The spec left these to the builder; they are settled here.
 - Crate lints as `euhedral-memory`: `unsafe_op_in_unsafe_fn = "deny"`, `missing_debug_implementations = "warn"`, clippy `undocumented_unsafe_blocks`, `dbg_macro`, `todo` = "warn"; every `unsafe` block has a `// SAFETY:` comment. `euhedral-gpu/clippy.toml` copies `euhedral-graph/clippy.toml` with "euhedral-io's AsyncIo" kept in the reasons.
 - Gate before every commit: `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings`. Once `cuda` exists (Task 9), also run `cargo clippy -p euhedral-gpu --all-targets --features cuda -- -D warnings`.
 - Commands tagged **[GPU]** touch the device. On the development machine, run them through the machine's GPU queue, as the executor's brief says. Use the cargo target directory the brief gives.
-- Where NVRTC lives on the development machine: it is not on the loader path. A CUDA 13.1 toolkit is at `/home/brandon/qwen38-work/cuda-13.1` (`lib64/libnvrtc.so.13`, with `libnvrtc-builtins.so.13.1` beside it). [GPU] commands that compile from source set `CUDA_HOME=/home/brandon/qwen38-work/cuda-13.1`. The driver is 615.71.09 (CUDA 13.4 user-mode driver); the device is an RTX 5070 Ti, 16 GB, compute capability 12.0 (sm_120).
+- NVRTC is not on the loader path. It is found at the standard CUDA location (`/usr/local/cuda/lib64/libnvrtc.so.13`, with `libnvrtc-builtins.so.13.1` beside it), or through `EUHEDRAL_NVRTC` (the path to the `libnvrtc.so` file). [GPU] commands that compile from source set `EUHEDRAL_NVRTC=/usr/local/cuda/lib64/libnvrtc.so.13` when the toolkit is elsewhere.
 
 ## Review Focus
 
@@ -396,7 +396,7 @@ impl Kept { pub fn push(&self, seq: u64, v: Box<dyn Any + Send>); pub fn release
 - Modify: `src/lib.rs` (`#[cfg(feature = "fake")] pub mod fake;`)
 
 **Interfaces:**
-- Consumes: Tasks 2–4.
+- Consumes: Tasks 2-4.
 - Produces:
 ```rust
 pub type FakeKernelFn = Arc<dyn Fn(&mut FakeMemory, &Launch, &Args) -> Result<(), FakeFault> + Send + Sync>;
@@ -619,7 +619,7 @@ pub struct CudaEnqueue<'a> { /* targets: real stream, plus the shadow while reco
 
 - [ ] **Step 1: Write failing tests** in `tests/cuda.rs`. Memory comes from `euhedral_memory::cuda::{DeviceMemory, PinnedHost}` through the `Backend` trait.
   - `a_stream_is_a_lane_whose_markers_complete`: memset 4 MiB, then `mark`; poll `pool.reached(m)` with a 5 s deadline (the test thread is not the lattice).
-  - `copies_round_trip_through_the_device`: pinned 1 MiB pattern → device → second pinned buffer; the bytes are equal after the marker is reached.
+  - `copies_round_trip_through_the_device`: pinned 1 MiB pattern -> device -> second pinned buffer; the bytes are equal after the marker is reached.
   - `a_marker_from_an_unknown_lane_is_invalid`: `await_marker(Marker { lane: LaneId(9), value: 1 })` is `Err(Invalid(_))`.
 - [ ] **Step 2: Run** [GPU] `cargo test -p euhedral-gpu --features cuda --test cuda`. Expected: FAIL.
 - [ ] **Step 3: Implement** `stream.rs`.
@@ -637,15 +637,15 @@ pub struct CudaEnqueue<'a> { /* targets: real stream, plus the shadow while reco
   - `notify_retired`: lock the stream; `seq = next_retire` (then increment); box `CallbackRecord { listener, lane, seq }` into a raw pointer; then `cuStreamAddCallback(raw, trampoline, ptr, 0)`. Use `cuLaunchHostFunc` with `host_trampoline` (status 0) if the former is absent. If the enqueue fails, reclaim the box and return the error.
   - `extern "C" fn trampoline(_: CuStream, status: CuResult, user: *mut c_void)`: `Box::from_raw`, then `catch_unwind(AssertUnwindSafe(|| listener.retired(ticket)))`. It makes no driver call.
   - `confirm_retired(t)`:
-    - `t.status == POISONED_STATUS` → `Some(Poisoned(cause))`.
-    - Otherwise `t.status != 0` → classify with the driver's error name (an ordinary thread may call the driver). A fault poisons the device; return `Some(err)`.
+    - `t.status == POISONED_STATUS` -> `Some(Poisoned(cause))`.
+    - Otherwise `t.status != 0` -> classify with the driver's error name (an ordinary thread may call the driver). A fault poisons the device; return `Some(err)`.
     - Otherwise, if the device is poisoned, return `Some(Poisoned(cause))`.
     - Otherwise `None`.
     - In every case, run `kept.release_through(t.seq)`.
   - `keep(v)` pushes `(next_retire, v)`: it belongs to the next armed retirement.
 
 - [ ] **Step 1: Write failing tests:**
-  - `retirement_listeners_run_once_in_order`: on one stream, 5 × (memset; `notify_retired(rec)`), where the listener pushes `ticket.seq` into an `Arc<Mutex<Vec<u64>>>` (enqueue only). After a 5 s deadline poll, the list is `[0, 1, 2, 3, 4]` and every `confirm_retired` is `None`.
+  - `retirement_listeners_run_once_in_order`: on one stream, 5 x (memset; `notify_retired(rec)`), where the listener pushes `ticket.seq` into an `Arc<Mutex<Vec<u64>>>` (enqueue only). After a 5 s deadline poll, the list is `[0, 1, 2, 3, 4]` and every `confirm_retired` is `None`.
   - `retire_into_emits_a_continuation_frame`: a `Completions` over the stream's pool, `retire_into(&s, &completions, |t| frame_that_confirms(t))`, and a pull loop until `pending() == 0`. The frame ran once and saw `None`.
   - `kept_host_buffers_outlive_the_copy_until_confirmed`: a pinned buffer kept in the submission; its `Arc` strong count drops to 1 only after `confirm_retired`.
 - [ ] **Step 2: Run** [GPU] `cargo test -p euhedral-gpu --features cuda --test cuda`. Expected: FAIL.
@@ -707,7 +707,7 @@ extern "C" __global__ void spin(unsigned long long cycles) {
     long long t = clock64(); while ((unsigned long long)(clock64() - t) < cycles) {} }
 extern "C" __global__ void poke(int* p) { *p = 1; }
 ```
-- [ ] **Step 3: Run** `cargo test -p euhedral-gpu --features cuda --lib nvrtc` and [GPU] `CUDA_HOME=/home/brandon/qwen38-work/cuda-13.1 cargo test -p euhedral-gpu --features cuda --test cuda nvrtc`. Expected: FAIL.
+- [ ] **Step 3: Run** `cargo test -p euhedral-gpu --features cuda --lib nvrtc` and [GPU] `EUHEDRAL_NVRTC=/usr/local/cuda/lib64/libnvrtc.so.13 cargo test -p euhedral-gpu --features cuda --test cuda nvrtc`. Expected: FAIL.
 - [ ] **Step 4: Implement** `nvrtc.rs`.
 - [ ] **Step 5: Run** the same commands. Expected: PASS.
 - [ ] **Step 6: Commit.** `git commit -m "euhedral-gpu: NVRTC loaded at run time, with a search order"`
@@ -773,12 +773,12 @@ impl Module for CudaModule; impl Kernel for CudaKernel
   - `missing_kernels_are_not_found`: `kernel("axpbx")` is `Err(NotFound(_))`.
   - `a_corrupt_cache_entry_is_rebuilt` (Review Focus 4): compile with `cache_dir`, overwrite the cached file with 16 garbage bytes, and `from_source` again succeeds and rewrites the file (the size differs from 16).
   - `a_cache_hit_skips_the_compiler`: the second `from_source` with the same inputs leaves the cache file's modified time unchanged.
-- [ ] **Step 3: Run** [GPU] `CUDA_HOME=/home/brandon/qwen38-work/cuda-13.1 cargo test -p euhedral-gpu --features cuda --test cuda module`. Expected: FAIL.
+- [ ] **Step 3: Run** [GPU] `EUHEDRAL_NVRTC=/usr/local/cuda/lib64/libnvrtc.so.13 cargo test -p euhedral-gpu --features cuda --test cuda module`. Expected: FAIL.
 - [ ] **Step 4: Implement** `module.rs`.
 - [ ] **Step 5: Run** the same command. Expected: PASS.
 - [ ] **Step 6: Commit.** `git commit -m "euhedral-gpu: CUDA modules from source (cached) and from images"`
 
-**Phase 3 gate:** the global gate; [GPU] `CUDA_HOME=… cargo test -p euhedral-gpu --features cuda --test cuda`.
+**Phase 3 gate:** the global gate; [GPU] `CUDA_HOME=... cargo test -p euhedral-gpu --features cuda --test cuda`.
 
 ---
 
@@ -798,7 +798,7 @@ impl Module for CudaModule; impl Kernel for CudaKernel
 - [ ] **Step 1: Write failing tests:**
   - `axpb_from_source_and_from_ptx_match_the_cpu_bit_for_bit`: n = 1 << 20, x[i] = i as f32 * 0.25, a = 1.5, b = -2.0. Run the source module and the PTX module on two output buffers. Both outputs equal `a.mul_add(x, b)` per element: CUDA contracts `a*x+b` into an FMA, so the reference uses `f32::mul_add`. They are also bit-equal to each other.
   - `arguments_that_do_not_fit_are_refused_before_launch`: `axpb` with 4 arguments gives `Err(Args(_))`, and `gpu.poisoned()` is `None`.
-- [ ] **Step 2: Run** [GPU] `CUDA_HOME=… cargo test -p euhedral-gpu --features cuda --test cuda launch`. Expected: FAIL.
+- [ ] **Step 2: Run** [GPU] `CUDA_HOME=... cargo test -p euhedral-gpu --features cuda --test cuda launch`. Expected: FAIL.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run** the same command. Expected: PASS.
 - [ ] **Step 5: Commit.** `git commit -m "euhedral-gpu: kernel launches with typed, checked arguments"`
@@ -813,10 +813,10 @@ impl Module for CudaModule; impl Kernel for CudaKernel
 - Modify: `euhedral-gpu/tests/cuda.rs` (plus any fixes in `src/cuda/stream.rs` they expose)
 
 - [ ] **Step 1: Write the tests:**
-  - `a_marker_orders_another_streams_work_on_the_device`: s0 runs `spin(≈50 ms of cycles: 2.5e9 * 0.05)`, then `add_u32(z, x, 7)`, then `mark → m`. s1 runs `await_marker(m)` and copies z to pinned. After s1's marker, the host has `x + 7` everywhere (z starts zeroed, so a copy that ran before the kernel would show zeros).
+  - `a_marker_orders_another_streams_work_on_the_device`: s0 runs `spin(~50 ms of cycles: 2.5e9 * 0.05)`, then `add_u32(z, x, 7)`, then `mark -> m`. s1 runs `await_marker(m)` and copies z to pinned. After s1's marker, the host has `x + 7` everywhere (z starts zeroed, so a copy that ran before the kernel would show zeros).
   - `retirements_on_two_streams_follow_their_markers`: s1 awaits s0's marker, then both arm a retirement. s0's ticket is recorded before s1's.
   - `a_full_marker_ring_is_busy_and_old_markers_need_no_wait` (Review Focus 2): `StreamOptions { markers: 4 }`. After a long `spin`, 4 marks succeed and the 5th is `Err(Busy)`. Once reached, a 5th mark succeeds. `await_marker` of the first (completed) marker on another stream adds no device wait: the other stream's next marker is reached while s0 is still spinning in a later spin.
-- [ ] **Step 2: Run** [GPU] `CUDA_HOME=… cargo test -p euhedral-gpu --features cuda --test cuda marker`. Expected: PASS. If one fails, fix `stream.rs` with superpowers:systematic-debugging; do not loosen the test.
+- [ ] **Step 2: Run** [GPU] `CUDA_HOME=... cargo test -p euhedral-gpu --features cuda --test cuda marker`. Expected: PASS. If one fails, fix `stream.rs` with superpowers:systematic-debugging; do not loosen the test.
 - [ ] **Step 3: Commit.** `git commit -m "euhedral-gpu: cross-stream markers and retirement order on the device"`
 
 ### Task 17: A deliberate device fault (its own process)
@@ -900,7 +900,7 @@ pub struct CudaGraph { gpu: Arc<CudaGpu>, graph: CuGraph, exec: CuGraphExec, nod
 - [ ] **Step 1: Write failing tests:**
   - `replays_with_changing_arguments_match_direct_submission`: for `a` in `[0.5, 1.0, 2.0, 3.5]`, `update(seq(a))` + replay equals direct `seq(a)` bit for bit.
   - `updates_between_replays_do_not_touch_a_replay_in_flight` (Review Focus 5):
-    1. Record a sequence that begins with `spin` (≈30 ms) and writes into `out[k]`, with `k` an argument picked through a device pointer argument.
+    1. Record a sequence that begins with `spin` (~30 ms) and writes into `out[k]`, with `k` an argument picked through a device pointer argument.
     2. Replay with `(a=1, out0)`, then immediately `update(a=2, out1)` and replay. Do not wait between them.
     3. `out0` holds the a=1 result and `out1` the a=2 result.
   - `the_probe_fingerprint_equals_the_recordings`: `gpu.fingerprint(2, |q| seq(q, .., 9.0, ..))` equals `graph.fingerprint()`.
@@ -917,7 +917,7 @@ pub struct CudaGraph { gpu: Arc<CudaGpu>, graph: CuGraph, exec: CuGraphExec, nod
 
 **Interfaces:**
 - Produces: `rerecord(graph, streams, f)`.
-  1. Run record steps 1–7 into a new `CuGraph`, with fresh `nodes` and `launches`. The real run happens.
+  1. Run record steps 1-7 into a new `CuGraph`, with fresh `nodes` and `launches`. The real run happens.
   2. Call `graph_exec_update(exec, new, &mut info)`.
      - Success (`info.result == 0`): destroy `new`, keep `graph.graph` and the old `nodes` (Decision 12). Replace `launches`, `fingerprint` and the stored args with the new recording's. **Append** the new kept values. Re-apply the new recording's args to the old nodes with `set_params`, so the executable carries them. Return `Updated`.
      - Otherwise: instantiate `new`; destroy the old executable and graph; replace everything (kept values appended); return `Instantiated`.
@@ -976,12 +976,12 @@ pub struct CudaGraph { gpu: Arc<CudaGpu>, graph: CuGraph, exec: CuGraphExec, nod
    3. if i < 100, runs `gpu.update(graph, seq(.., i+1))`, `graph.replay(&s0)`, then `retire_into(&s0, &completions, next frame)`.
 
    The graph sits in a `Mutex` in the shared state: only one continuation runs at a time. The main thread arms iteration 0's retirement after `record`.
-7. The main thread waits on a `euhedral_graph::Latch` (main thread, not the lattice). It prints `100 replays matched the CPU reference; lateness p50/p99/max µs: …` from `completions.lateness_us()`. Then it completes the source and closes the lattice.
+7. The main thread waits on a `euhedral_graph::Latch` (main thread, not the lattice). It prints `100 replays matched the CPU reference; lateness p50/p99/max us: ...` from `completions.lateness_us()`. Then it completes the source and closes the lattice.
 8. Any mismatch or `GpuError` sets the latch with `Err`, and `main` exits non-zero.
 
 - [ ] **Step 1: Write the example and its kernel** as above. Comments speak generically: "a recurring sequence", "replays".
 - [ ] **Step 2: Build** `cargo build -p euhedral-gpu --features cuda --example graph_replay`. Expected: OK.
-- [ ] **Step 3: Run** [GPU] `CUDA_HOME=/home/brandon/qwen38-work/cuda-13.1 cargo run -p euhedral-gpu --features cuda --example graph_replay`. Expected: exit 0 and the line `100 replays matched the CPU reference; …`. Run it a second time: the cache hit makes start-up faster (observe, do not assert).
+- [ ] **Step 3: Run** [GPU] `EUHEDRAL_NVRTC=/usr/local/cuda/lib64/libnvrtc.so.13 cargo run -p euhedral-gpu --features cuda --example graph_replay`. Expected: exit 0 and the line `100 replays matched the CPU reference; ...`. Run it a second time: the cache hit makes start-up faster (observe, do not assert).
 - [ ] **Step 4: Check that no lattice code waits on the host:** `grep -nE 'synchronize|thread::sleep|\.wait\(' euhedral-gpu/examples/graph_replay.rs`. Expected: only the main thread's `Latch` wait.
 - [ ] **Step 5: Commit.** `git commit -m "euhedral-gpu: acceptance example: own kernels, two streams, a graph replayed 100 times on the lattice"`
 
@@ -1033,7 +1033,7 @@ pub struct CudaGraph { gpu: Arc<CudaGpu>, graph: CuGraph, exec: CuGraphExec, nod
 
 - [ ] **Step 1: Write the README with its doctest,** then run `cargo test -p euhedral-gpu --doc`. Expected: PASS (fake doctest, no GPU).
 - [ ] **Step 2: Write the other documents.** Then check the language rule: grep `euhedral-gpu`, `CHANGELOG.md`, `GLOSSARY.md`, `README.md` and `euhedral-memory/README.md` (case-insensitive) for application-domain words and other repositories' names; the executor's brief gives the list. Expected: no new hits. The repository's existing port notes elsewhere are out of scope. Also `grep -rniE 'does not depend|doesn.t depend|no dependency on' euhedral-gpu`. Expected: no hits.
-- [ ] **Step 3: Run the final gate:** `cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo clippy -p euhedral-gpu --all-targets --features cuda -- -D warnings && cargo test --workspace && cargo test -p euhedral-gpu --features cuda`. Then run [GPU] `CUDA_HOME=… cargo test -p euhedral-gpu --features cuda -- --test-threads=2` (the `cuda_fault` binary runs in its own process anyway) and [GPU] the example. Expected: all green.
+- [ ] **Step 3: Run the final gate:** `cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo clippy -p euhedral-gpu --all-targets --features cuda -- -D warnings && cargo test --workspace && cargo test -p euhedral-gpu --features cuda`. Then run [GPU] `CUDA_HOME=... cargo test -p euhedral-gpu --features cuda -- --test-threads=2` (the `cuda_fault` binary runs in its own process anyway) and [GPU] the example. Expected: all green.
 - [ ] **Step 4: Commit.** `git commit -m "euhedral-gpu: README, CHANGELOG and GLOSSARY entries; workspace layering in the root README"`
 
 ---
@@ -1050,7 +1050,7 @@ pub struct CudaGraph { gpu: Arc<CudaGpu>, graph: CuGraph, exec: CuGraphExec, nod
   - Task 17 confirms the callback's behaviour after a *sticky* fault on this driver. If it is not called, the poisoned path is what the test asserts.
   - A listener panic is caught in the trampoline.
 - **Callback record free.** Each callback's boxed record (the listener) is freed on the driver's callback thread after the listener returns. That is a host heap free, not a driver free; no frame is built or dropped there.
-- **Capture-info ABI.** `cuStreamGetCaptureInfo_v2` (6 args) and `_v3` (7 args, adds edge data) are both exported by driver 615. `GpuFns` prefers `_v3`. A launch whose capture shows more than one current dependency fails the capture rather than guessing.
+- **Capture-info ABI.** `cuStreamGetCaptureInfo_v2` (6 args) and `_v3` (7 args, adds edge data) are both exported by current drivers. `GpuFns` prefers `_v3`. A launch whose capture shows more than one current dependency fails the capture rather than guessing.
 - **Kernel node params layout.** `CUDA_KERNEL_NODE_PARAMS_v2` (CUDA 12.0+) adds `kern` and `ctx` after `extra`. A wrong layout would mis-set parameters, and Task 19's bit-for-bit tests catch it.
 - **Executable update failure modes.** `cuGraphExecUpdate_v2` can return:
   - `CU_GRAPH_EXEC_UPDATE_ERROR` (1), `TOPOLOGY_CHANGED` (2), `NODE_TYPE_CHANGED` (3), `FUNCTION_CHANGED` (4), `PARAMETERS_CHANGED` (5), `NOT_SUPPORTED` (6), `UNSUPPORTED_FUNCTION_CHANGE` (7) or `ATTRIBUTES_CHANGED` (8);

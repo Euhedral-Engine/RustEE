@@ -277,7 +277,11 @@ impl LaneControl for CudaQueue {
                 .get()
                 .map(|cause| ControlError::Failed(GpuError::Poisoned(Box::new(cause)).to_string()))
         };
-        if status == POISONED_STATUS || status == 0 {
+        if status == POISONED_STATUS {
+            return poisoned()
+                .or_else(|| Some(ControlError::Failed(GpuError::DeclaredDead.to_string())));
+        }
+        if status == 0 {
             return poisoned();
         }
         // Asking the driver for the error's name is a plain call. A device fault poisons the device there, so the

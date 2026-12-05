@@ -2,17 +2,17 @@
 
 ## Two Stream Models: Owned `Stream` vs. Shared `Lane`
 
-Every GPU stream opened via `Gpu::open_lanes` / `open_lanes_at` (`open_lane_sources` or `open_shared_lanes` in [`src/lanes.rs`](../../../../euhedral-gpu/src/lanes.rs)) separates read-only timeline queries (`DeviceQueue`, `Sync`) from work submission in one of two ways:
+Every GPU stream opened via `Gpu::open_lanes` / `open_lanes_at` (`open_shared_lanes` in [`src/lanes.rs`](../../../../euhedral-gpu/src/lanes.rs)) separates read-only timeline queries (`Timeline`, `Sync`) from work submission in one of two ways:
 
 | Property | Owned Submitter (`Stream`, e.g. `CudaStream`) | Shared Handle (`Lane`, e.g. `CudaQueue`) |
 |---|---|---|
-| Threading & Receiver | `Send + !Sync`; all enqueue/mark/retire methods take `&mut self` (reentrant calls inside `submit` fail to compile, pinned by `tests/ownership.rs`). Lives inside a `LaneSource` or travels by value in `retire_into`. | `Send + Sync + Clone` (`Stream::shared()` or `open_shared_lanes`); `submit`, `submit_marked`, `submit_marked_after`, `mark`, and `LaneControl` take `&self`. Used directly by `StageGraph<Q, L>` stages via `cx.lane_handle()`. |
+| Threading & Receiver | `Send + !Sync`; all enqueue/mark/retire methods take `&mut self` (reentrant calls inside `submit` fail to compile, pinned by `tests/ownership.rs`). Travels by value in `retire_into`. | `Send + Sync + Clone` (`Stream::shared()` or `open_shared_lanes`); `submit`, `submit_marked`, `submit_marked_after`, `mark`, and `LaneControl` take `&self`. Used directly by `StageGraph<Q, L>` stages via `cx.lane_handle()`. |
 | Contiguity & Locking | Closure operations are strictly contiguous on the stream; borrow checker replaces locking. | CUDA driver serializes calls per `CUstream`; operations inside one `submit*` closure execute without host locks (interleaving with other workers only between closures). |
-| Marker Claim Timing | `mark()` claims and records after `submit`; returns `Err(Busy)` (`Ok(None)` in `LaneSubmit`) if ring is full, letting `LaneSource` stall and mark next visit. | `submit_marked` and `submit_marked_after(waits, f)` validate all `waits` up front and **reserve the marker number before enqueuing any waits or work**: `Err(Invalid)` or `Err(Busy)` leaves **zero** waits or work on the stream so `StageError::Retry` is idempotent! |
+| Marker Claim Timing | `mark()` claims and records after `submit`; returns `Err(Busy)` if the ring is full. | `submit_marked` and `submit_marked_after(waits, f)` validate all `waits` up front and **reserve the marker number before enqueuing any waits or work**: `Err(Invalid)` or `Err(Busy)` leaves **zero** waits or work on the stream so `StageError::Retry` is idempotent! |
 | Kept Host Buffers | Owns a `PlainQueue` (`Enqueue::keep`) released lock-free in `confirm_retired(ticket)`. | Keeps **zero** host buffers; the calling `Stage` holds buffers in its quantum and releases them in `Stage::retired` so another party's retirement never frees them early. |
-| External Library Access | `LaneSubmit::raw` lends raw `CUstream` (item enters context via `Device::enter`). | `LaneStream::raw_stream()` lends `RawStream<'_, R>` (`!Send`, confined to closure and thread); marker claim still precedes the closure. |
+| External Library Access | Inside `submit`, `raw_stream()` lends the stream as for a lane. | `LaneStream::raw_stream()` lends `RawStream<'_, R>` (`!Send`, confined to closure and thread); marker claim still precedes the closure. |
 
-**Cross-stream ordering boundary:** Streams only order on the device against markers from lanes opened in the **same** `open_lanes` / `open_lanes_at` call (`QueueId` membership check). Markers from another `open_lanes_at` call -- even on the same GPU -- return `Err(GpuError::Invalid)` on `await_marker` (and route to `LaneCx::bridges` in `LaneSource`).
+**Cross-stream ordering boundary:** Streams only order on the device against markers from lanes opened in the **same** `open_lanes` / `open_lanes_at` call (`QueueId` membership check). Markers from another `open_lanes_at` call -- even on the same GPU -- return `Err(GpuError::Invalid)` on `await_marker` (a frame behind a foreign marker waits for it with its own `Wait`).
 
 ---
 

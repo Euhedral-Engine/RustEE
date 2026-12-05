@@ -87,7 +87,7 @@ SIDEBAR_LABELS: dict[str, str] = {
     "using/frames-and-lattice.md": "Frames & Lattice",
     "using/dataflow": "Dataflow",
     "using/dataflow/sequencing.md": "Sequencing & Fan-In",
-    "using/dataflow/device-lanes.md": "Device Lanes",
+    "using/dataflow/lanes.md": "Lanes",
     "using/dataflow/stage-graphs.md": "Stage Graphs",
     "using/io-and-networking": "I/O & Networking",
     "using/io-and-networking/async-io.md": "Async I/O",

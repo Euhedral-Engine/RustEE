@@ -2,6 +2,10 @@
 //!
 //! - [`ClaimCell`]: plain state that one thread at a time claims with a compare-and-set that fails instead of
 //!   waiting.
+//! - [`Owned`]: plain state handed from owner to owner by an ordering the surrounding code establishes; every access is
+//!   `unsafe`.
+//! - [`TakeAllStack`], [`Linked`], [`Link`], [`Sealed`], [`Taken`]: an intrusive stack that any thread pushes to and one
+//!   thread seals and takes whole.
 //!
 //! Locks for lifecycle work, and the debug check that keeps them off the hot path:
 //!
@@ -12,6 +16,10 @@
 mod claim_cell;
 mod lifecycle;
 pub(crate) mod loom;
+mod owned;
+mod take_all;
 
 pub use claim_cell::{ClaimCell, ClaimGuard};
 pub use lifecycle::{ColdGuard, HotGuard, HotScope, LifecycleMutex, LifecycleRwLock};
+pub use owned::Owned;
+pub use take_all::{Link, Linked, Sealed, TakeAllStack, Taken};

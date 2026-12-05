@@ -80,7 +80,7 @@ fn image(rig: &Rig, w: usize, h: usize) -> (euhedral_memory::Block, usize, Vec<u
     let block = rig.mem.alloc((pitch * h) as u64).expect("device memory");
     let device = rig.gpu.device();
     let _c = device.enter().expect("context");
-    // SAFETY: the host range is valid for the call and the device range is the block; synchronous below.
+    // SAFETY: the host range is valid for the call and the device range is the block; waited for before the kernel.
     let code = unsafe {
         (device.driver.fns.memcpy_htod_async)(
             block.addr,
@@ -90,6 +90,9 @@ fn image(rig: &Rig, w: usize, h: usize) -> (euhedral_memory::Block, usize, Vec<u
         )
     };
     device.check("cuMemcpyHtoDAsync", code).expect("upload");
+    // SAFETY: the context is held and the call takes no arguments.
+    let code = unsafe { (device.driver.fns.ctx_synchronize)() };
+    device.check("cuCtxSynchronize", code).expect("synchronise");
     (block, pitch, texels)
 }
 
@@ -129,7 +132,7 @@ fn sample(rig: &Rig, kernel: &str, tex: &TexObject, uv: &[(f32, f32)]) -> Vec<u3
     let mut out = vec![0u8; n * 4];
     {
         let _c = device.enter().expect("context");
-        // SAFETY: valid ranges; synchronous below.
+        // SAFETY: valid ranges; waited for before the kernel.
         let code = unsafe {
             (device.driver.fns.memcpy_htod_async)(
                 uv_buf.addr,
@@ -139,6 +142,9 @@ fn sample(rig: &Rig, kernel: &str, tex: &TexObject, uv: &[(f32, f32)]) -> Vec<u3
             )
         };
         device.check("cuMemcpyHtoDAsync", code).expect("upload");
+        // SAFETY: the context is held and the call takes no arguments.
+        let code = unsafe { (device.driver.fns.ctx_synchronize)() };
+        device.check("cuCtxSynchronize", code).expect("synchronise");
     }
     let args = Args::new()
         .arg(tex.handle())

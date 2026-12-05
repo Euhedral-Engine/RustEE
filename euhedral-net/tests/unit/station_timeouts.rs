@@ -29,7 +29,10 @@ struct Owner {
 impl Owner {
     fn arm(&self, after: Duration, tag: u32) {
         let at = self.station.now() + after;
-        let generation = self.station.arm(at, |generation| (generation, tag));
+        let generation = self
+            .station
+            .arm(at, |generation| (generation, tag))
+            .generation;
         self.live.store(generation, Ordering::Relaxed);
     }
 }
@@ -231,5 +234,21 @@ fn a_stream_of_posts_does_not_hold_a_timeout_back() {
     assert!(
         rig.owner.fed_at_timeout.load(Ordering::Relaxed) <= 1,
         "the timeout ran after the stream's later posts"
+    );
+}
+
+#[test]
+fn a_timeout_cancelled_with_its_timer_leaves_nothing_to_wake_the_key() {
+    let mut rig = Rig::new();
+    let at = rig.owner.station.now() + STEP;
+    let timer = rig.owner.station.arm(at, |generation| (generation, 7));
+    assert!(rig.owner.station.cancel(timer));
+    rig.clock.advance_by(STEP * 2);
+
+    rig.owner.request(1);
+
+    assert!(
+        rig.frames.poll().is_none(),
+        "a cancelled deadline still woke the key"
     );
 }

@@ -2,8 +2,7 @@
 //!
 //! On the CUDA driver, a handful of calls make every other thread's enqueue on the same context wait for the kernels that
 //! are running when the call is made: `cuModuleLoadDataEx`, `cuMemFree`, `cuMemFreeHost` and `cuMemHostUnregister`. A
-//! `cuEventRecord` on an unrelated stream, a lane's marker, then takes as long as the longest running kernel (measured at
-//! 249 ms and 1.25 s on an RTX 5070 Ti, driver 615.71). Running the call on another thread does not help: the stall is the
+//! `cuEventRecord` on an unrelated stream, a lane's marker, then takes as long as the longest running kernel. Running the call on another thread does not help: the stall is the
 //! context's, not the caller's. `cuMemHostAlloc` and `cuMemHostRegister` hold the driver for their own length instead. A
 //! call that stalls has to be made when no lane has work in flight.
 //!
@@ -606,7 +605,7 @@ mod tests {
 
     use euhedral_core::generics::{AbstractExecutor, LatticeTerminal};
     use euhedral_core::impls::DefaultExecutor;
-    use euhedral_graph::{DeviceQueue, QueueId};
+    use euhedral_graph::{QueueId, Timeline};
 
     use super::*;
 
@@ -826,7 +825,7 @@ mod tests {
         completed: AtomicU64,
     }
 
-    impl DeviceQueue for Lane {
+    impl Timeline for Lane {
         fn id(&self) -> QueueId {
             self.id
         }
@@ -864,7 +863,7 @@ mod tests {
             issued: 5.into(),
             completed: 4.into(),
         });
-        let pool = Arc::new(LanePool::new(vec![lane.clone()]));
+        let pool = Arc::new(LanePool::new(vec![lane.clone()]).unwrap());
         calls.attach_pool(&pool).unwrap();
         let (log, call) = recorder();
         let d = calls.handle();
@@ -900,11 +899,14 @@ mod tests {
         calls.clone().add_downstream(frames.clone());
         // The lattice asked for frames; the pool has nothing in flight.
         calls.request(u64::MAX);
-        let pool = Arc::new(LanePool::new(vec![Arc::new(Lane {
-            id: QueueId::next(),
-            issued: 1.into(),
-            completed: 1.into(),
-        })]));
+        let pool = Arc::new(
+            LanePool::new(vec![Arc::new(Lane {
+                id: QueueId::next(),
+                issued: 1.into(),
+                completed: 1.into(),
+            })])
+            .unwrap(),
+        );
         calls.attach_pool(&pool).unwrap();
         std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -930,11 +932,14 @@ mod tests {
         let calls = DeferredCalls::new(Bounds::default());
         let frames = Arc::new(Frames::default());
         calls.clone().add_downstream(frames.clone());
-        let pool = Arc::new(LanePool::new(vec![Arc::new(Lane {
-            id: QueueId::next(),
-            issued: 1.into(),
-            completed: 1.into(),
-        })]));
+        let pool = Arc::new(
+            LanePool::new(vec![Arc::new(Lane {
+                id: QueueId::next(),
+                issued: 1.into(),
+                completed: 1.into(),
+            })])
+            .unwrap(),
+        );
         calls.attach_pool(&pool).unwrap();
         calls.request(1);
         calls.handle().defer(Place::Device, 0, || {});
@@ -961,7 +966,7 @@ mod tests {
             issued: 2.into(),
             completed: 0.into(),
         });
-        let pool = Arc::new(LanePool::new(vec![busy]));
+        let pool = Arc::new(LanePool::new(vec![busy]).unwrap());
         calls.attach_pool(&pool).unwrap();
         let d = calls.handle();
         d.defer(Place::Device, 60, || {});
@@ -1194,11 +1199,14 @@ mod tests {
         let frames = Arc::new(Frames::default());
         calls.clone().add_downstream(frames.clone());
         calls.request(u64::MAX);
-        let pool = Arc::new(LanePool::new(vec![Arc::new(Lane {
-            id: QueueId::next(),
-            issued: 0.into(),
-            completed: 0.into(),
-        })]));
+        let pool = Arc::new(
+            LanePool::new(vec![Arc::new(Lane {
+                id: QueueId::next(),
+                issued: 0.into(),
+                completed: 0.into(),
+            })])
+            .unwrap(),
+        );
         calls.attach_pool(&pool).unwrap();
         assert_eq!(calls.attach_pool(&pool), Err(PoolAttached));
         calls.handle().defer(Place::Device, 0, || {});
@@ -1220,11 +1228,14 @@ mod tests {
         let frames = Arc::new(Frames::default());
         calls.clone().add_downstream(frames.clone());
         calls.request(u64::MAX);
-        let pool = Arc::new(LanePool::new(vec![Arc::new(Lane {
-            id: QueueId::next(),
-            issued: 2.into(),
-            completed: 0.into(),
-        })]));
+        let pool = Arc::new(
+            LanePool::new(vec![Arc::new(Lane {
+                id: QueueId::next(),
+                issued: 2.into(),
+                completed: 0.into(),
+            })])
+            .unwrap(),
+        );
         calls.attach_pool(&pool).unwrap();
         let d = calls.handle();
         d.defer(Place::Device, 5, || {});
@@ -1248,11 +1259,14 @@ mod tests {
         let frames = Arc::new(Frames::default());
         calls.clone().add_downstream(frames.clone());
         calls.request(u64::MAX);
-        let pool = Arc::new(LanePool::new(vec![Arc::new(Lane {
-            id: QueueId::next(),
-            issued: 2.into(),
-            completed: 0.into(),
-        })]));
+        let pool = Arc::new(
+            LanePool::new(vec![Arc::new(Lane {
+                id: QueueId::next(),
+                issued: 2.into(),
+                completed: 0.into(),
+            })])
+            .unwrap(),
+        );
         calls.attach_pool(&pool).unwrap();
         let d = calls.handle();
         d.defer(Place::Host, 1000, || {});
@@ -1290,11 +1304,14 @@ mod tests {
         let frames = Arc::new(Frames::default());
         calls.clone().add_downstream(frames.clone());
         calls.request(u64::MAX);
-        let pool = Arc::new(LanePool::new(vec![Arc::new(Lane {
-            id: QueueId::next(),
-            issued: 2.into(),
-            completed: 0.into(),
-        })]));
+        let pool = Arc::new(
+            LanePool::new(vec![Arc::new(Lane {
+                id: QueueId::next(),
+                issued: 2.into(),
+                completed: 0.into(),
+            })])
+            .unwrap(),
+        );
         calls.attach_pool(&pool).unwrap();
         let d = calls.handle();
         d.defer(Place::Device, 0, || {});

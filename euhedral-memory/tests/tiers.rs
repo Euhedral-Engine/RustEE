@@ -4,14 +4,13 @@
     clippy::disallowed_types,
     reason = "test fixtures: the test thread locks its records"
 )]
-
-use euhedral_core::generics::AbstractExecutor;
-use euhedral_core::impls::DefaultExecutor;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use euhedral_core::frames::{Failure, FrameBox};
+use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
+use euhedral_core::impls::DefaultExecutor;
 use euhedral_memory::{
     ClaimResult, Copier, CopyError, LocationId, LocationKind, LocationSpec, MoveDone, MoveError,
     MoveHandler, Mover, OwnerId, OwnerSpec, Planner, Priority, Retired, Scope, TierPool,
@@ -67,7 +66,7 @@ struct Rig {
     _memory: Vec<Vec<u64>>,
 }
 
-/// Three tiers of `slots` slots each; `fast` ↔ `slow` has no copier (moves between them stage through the middle).
+/// Three tiers of `slots` slots each; `fast` <-> `slow` has no copier (moves between them stage through the middle).
 fn rig(slots: [u32; 3], residents: u32) -> Rig {
     // Each location's budget is its tier's pool: the tiers hold all of it.
     let cap = |n: u32| u64::from(n) * SLOT;
@@ -387,11 +386,11 @@ fn many_owners_move_at_once_without_locks() {
                         mine.push((id, t * 100 + k as u64));
                     }
                 }
+                let mut accepted = 0u64;
                 for round in 0..50 {
                     for (id, _) in &mine {
-                        let _ = r
-                            .mover
-                            .move_to(*id, [a, b, c][(round + id.index as usize) % 3]);
+                        let to = [a, b, c][(round + id.index as usize) % 3];
+                        accepted += u64::from(r.mover.move_to(*id, to).is_ok());
                     }
                     r.mover.pump();
                 }
@@ -423,17 +422,20 @@ fn many_owners_move_at_once_without_locks() {
                         "owner {t} holds nothing at the end"
                     );
                 }
+                accepted
             })
         })
         .collect();
-    for t in threads {
-        t.join().unwrap();
-    }
+    let accepted: u64 = threads.into_iter().map(|t| t.join().unwrap()).sum();
     settle(&r.mover);
     for pool in &r.pools {
         assert_eq!(pool.free(), pool.capacity(), "every slot came back");
     }
-    assert!(r.mover.moves_started() > 100);
+    assert!(
+        r.mover.moves_started() >= accepted,
+        "every accepted move started: {} started, {accepted} accepted",
+        r.mover.moves_started()
+    );
 }
 
 #[test]
@@ -560,6 +562,18 @@ impl Keep {
         }
         n
     }
+
+    /// Runs every frame kept and returns each one's id hash, routing hash and whether it is ordered, as it was pushed.
+    fn run_noting(&self) -> Vec<(u64, u64, bool)> {
+        let frames = self.take();
+        let mut pushed = Vec::with_capacity(frames.len());
+        for frame in frames {
+            let header = frame.header();
+            pushed.push((header.id_hash(), header.routing_hash(), header.is_ordered()));
+            DefaultExecutor::new().run(frame);
+        }
+        pushed
+    }
 }
 
 impl LatticeTerminal for Keep {
@@ -663,6 +677,70 @@ fn a_request_or_pull_of_the_moves_source_drives_no_move_and_a_frame_does() {
     source.request(8);
     assert!(keep.run() >= 1);
     assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+/// The pump frames a source pushes for `PUSHES` moves, each move followed by one request that pushes the pump and one
+/// that pushes the completion.
+fn pump_frames_pushed_by_requests<const PUSHES: usize>(
+    r: &Rig,
+    seen: &std::sync::Mutex<Vec<MoveDone>>,
+) -> Vec<(u64, u64, bool)> {
+    let source = r.mover.moves();
+    let keep = Arc::new(Keep::default());
+    source.clone().add_downstream(keep.clone());
+    let mut pushed = Vec::with_capacity(PUSHES);
+    for _ in 0..PUSHES {
+        source.request(8);
+        let pumps = keep.run_noting();
+        assert_eq!(pumps.len(), 1, "a request pushes the pump and nothing else");
+        pushed.extend(pumps);
+        assert_eq!(r.mover.in_flight(), 0, "the pump finished the move");
+        // The completion is a frame too. Its resident moves back, which is a new move.
+        source.request(8);
+        keep.run();
+        let done = *seen.lock().unwrap().last().expect("the move ended");
+        r.mover.move_to(done.resident, done.from).unwrap();
+    }
+    pushed
+}
+
+#[test]
+fn two_movers_spread_their_pump_frames_across_workers() {
+    const PUSHES: usize = 8;
+    let (rig_a, _, seen_a) = moving_rig_with(0);
+    let (rig_b, _, seen_b) = moving_rig_with(0);
+    let from_a = pump_frames_pushed_by_requests::<PUSHES>(&rig_a, &seen_a);
+    let from_b = pump_frames_pushed_by_requests::<PUSHES>(&rig_b, &seen_b);
+
+    assert_ne!(
+        from_a[0].0, from_b[0].0,
+        "distinct sources must not share a pump frame id hash"
+    );
+    for (source, pushed) in [("A", &from_a), ("B", &from_b)] {
+        assert!(
+            pushed.iter().all(|(id, ..)| *id == pushed[0].0),
+            "source {source} pushes one pump frame"
+        );
+        assert!(
+            pushed.iter().all(|(_, _, ordered)| !ordered),
+            "source {source}'s pump frame is unordered"
+        );
+        for k in 1..PUSHES {
+            assert_ne!(
+                pushed[k - 1].1,
+                pushed[k].1,
+                "source {source} must advance its routing hash"
+            );
+        }
+    }
+    for k in 0..PUSHES {
+        assert_ne!(from_a[k].1, from_b[k].1, "two sources collided on push {k}");
+    }
+    let first_xor = from_a[0].1 ^ from_b[0].1;
+    assert!(
+        (1..PUSHES).any(|k| (from_a[k].1 ^ from_b[k].1) != first_xor),
+        "routing hashes across sources must not differ only by a constant XOR"
+    );
 }
 
 #[test]

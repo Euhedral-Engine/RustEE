@@ -8,6 +8,9 @@
     reason = "test fixtures: the test locks its records and runs peer threads that stand in for workers"
 )]
 
+mod common;
+
+use common::refill;
 use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::impls::DefaultExecutor;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -24,9 +27,9 @@ use euhedral_gpu::{
     POISONED_STATUS, SharedLanes, StreamOptions, open_shared_lanes,
 };
 use euhedral_graph::{
-    Clock, ControlError, DeviceQueue, EdgeKind, GraphRuntime, HostCompletion, HostFire,
-    LaneControl, LaneId, Marker, QuantumOutcome, RetireSlot, Stage, StageCx, StageError,
-    StageGraph, StageGraphSpec, StageSpec, Submitted,
+    Clock, ControlError, EdgeKind, GraphRuntime, HostCompletion, HostFire, LaneControl, LaneId,
+    Marker, QuantumOutcome, RetireSlot, Stage, StageCx, StageError, StageGraph, StageGraphSpec,
+    StageSpec, Submitted, Timeline,
 };
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -93,7 +96,7 @@ fn many_workers_submit_to_one_lane_and_every_marker_completes() {
     let kernel = kernel(&gpu);
     let word_at = gpu.alloc(4);
     let lanes = open(&gpu, 1);
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
     let markers = Mutex::new(Vec::new());
     let (workers, each) = if cfg!(miri) { (3, 4) } else { (8, 50) };
     std::thread::scope(|scope| {
@@ -144,7 +147,7 @@ fn many_workers_submit_to_one_lane_and_every_marker_completes() {
 fn a_full_marker_ring_refuses_a_submission_before_its_work() {
     let gpu = gpu();
     let lanes = open_with(&gpu, 1, 1);
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
     let ran = AtomicUsize::new(0);
     lane.submit_marked(|_| {
         ran.fetch_add(1, Ordering::SeqCst);
@@ -171,7 +174,7 @@ fn a_full_marker_ring_refuses_a_submission_before_its_work() {
 fn a_failed_submission_gives_its_marker_slot_back() {
     let gpu = gpu();
     let lanes = open_with(&gpu, 1, 1);
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
     for _ in 0..3 {
         let failed: Result<((), _), _> =
             lane.submit_marked(|_| Err(GpuError::Invalid("the work was refused".into())));
@@ -186,7 +189,7 @@ fn a_failed_submission_gives_its_marker_slot_back() {
 fn a_panicking_submission_gives_its_marker_slot_back() {
     let gpu = gpu();
     let lanes = open_with(&gpu, 1, 2);
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
     for _ in 0..3 {
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = lane.submit_marked(|_| -> Result<(), GpuError> { panic!("the work panicked") });
@@ -208,7 +211,7 @@ fn a_retirement_fills_the_slot_it_was_armed_with() {
     let kernel = kernel(&gpu);
     let word_at = gpu.alloc(4);
     let lanes = open(&gpu, 1);
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
     lane.submit(|q| {
         // SAFETY: a live fake allocation.
         unsafe { q.launch(&kernel, Launch::linear(1, 1), &Args::new().device(word_at)) }
@@ -229,7 +232,7 @@ fn a_device_fault_delivers_its_error_status_once_to_a_shared_lane_retire_slot() 
     let gpu = gpu();
     let fault = boom(&gpu);
     let lanes = open(&gpu, 1);
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
     lane.submit(|q| {
         // SAFETY: the fake faulting kernel touches no memory.
         unsafe { q.launch(&fault, Launch::linear(1, 1), &Args::new()) }
@@ -263,7 +266,7 @@ fn parties_arming_on_one_lane_each_read_their_own_retirement() {
     let kernel = kernel(&gpu);
     let word_at = gpu.alloc(4);
     let lanes = open(&gpu, 1);
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
     let first = Arc::new(RetireSlot::new());
     let second = Arc::new(RetireSlot::new());
     lane.notify_retired(&first).unwrap();
@@ -288,7 +291,7 @@ fn parties_arming_on_one_lane_each_read_their_own_retirement() {
 fn many_parties_arming_at_once_each_see_exactly_their_own_retirement() {
     let gpu = gpu();
     let lanes = open(&gpu, 1);
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
     let (parties, rounds) = if cfg!(miri) { (3, 3) } else { (8, 40) };
     let slots: Vec<Arc<RetireSlot>> = (0..parties * rounds)
         .map(|_| Arc::new(RetireSlot::new()))
@@ -324,17 +327,6 @@ impl LatticeReceiver for Collect {
     fn on_complete(&self) {}
 
     fn on_error(&self, _: Failure) {}
-}
-
-/// A frame the graph's source holds; else a request of the source, which delivers its
-/// frame to the receiver's queue.
-fn refill(source: &dyn LatticeSource) -> Option<FrameBox> {
-    let mut frame = None;
-    source.pull(&mut |f| frame = Some(f), &mut |_| false, 1);
-    if frame.is_none() {
-        source.request(1);
-    }
-    frame
 }
 
 fn run_frame(frame: FrameBox) {
@@ -480,7 +472,7 @@ impl Fixture {
     }
 
     fn start(&self, id: u64) {
-        let _ = self.graph.start(Batch::new(id), None);
+        let _ = self.graph.start(Batch::new(id), None, Some(0));
     }
 }
 
@@ -509,6 +501,14 @@ fn fixture(
     for &(a, b) in edges {
         spec.edge(ids[a], ids[b], EdgeKind::Submission).unwrap();
     }
+    // The user's health check: a poisoned device is declared dead, and every frame waiting for it is released.
+    let device = gpu.clone();
+    let pool = lanes.pool.clone();
+    spec.set_health_check(move |_| {
+        if device.poisoned().is_some() {
+            pool.declare_dead();
+        }
+    });
     let retired: Retired = Arc::new(Mutex::new(Vec::new()));
     let log = retired.clone();
     let runs = Arc::new(AtomicUsize::new(0));
@@ -629,7 +629,12 @@ fn what_a_stage_holds_is_released_by_its_hook_after_the_work_and_never_before() 
     // Another party arms a retirement on the lane, then the stage submits behind it: the party's fires first, with the
     // stage's launch still queued.
     let other = Arc::new(RetireSlot::new());
-    f.lanes.pool.lane(LaneId(0)).notify_retired(&other).unwrap();
+    f.lanes
+        .pool
+        .lane(LaneId(0))
+        .unwrap()
+        .notify_retired(&other)
+        .unwrap();
     f.start(1);
     f.pump();
     assert_eq!(f.held.load(Ordering::SeqCst), 0, "held, not yet dropped");
@@ -708,7 +713,7 @@ fn a_device_fault_fails_the_quantum_at_its_retirement_and_the_hooks_still_run() 
     f.settle();
     let retired = lock(&f.retired).clone();
     assert!(
-        matches!(&retired[..], [(1, QuantumOutcome::DeviceFailed { .. })]),
+        matches!(&retired[..], [(1, QuantumOutcome::TimelineFailed { .. })]),
         "{retired:?}"
     );
     assert_eq!(f.hooks.load(Ordering::SeqCst), 1);
@@ -716,7 +721,7 @@ fn a_device_fault_fails_the_quantum_at_its_retirement_and_the_hooks_still_run() 
 }
 
 /// A quantum concludes once, from the device's retire callback alone, and the work before
-/// the arming had run when it concluded. (Fails if the callback does not hand the parked frame back.)
+/// the arming had run when it concluded. (Fails if the callback does not arrive.)
 #[test]
 fn a_quantum_concludes_once_from_the_retire_callback_after_the_work_before_it() {
     let f = fixture(1024, &[vec![LaneId(0)]], &[], kernel);
@@ -768,7 +773,7 @@ fn a_quantum_with_host_work_concludes_after_the_callback_and_the_fire_in_either_
     }
 }
 
-/// A device fault reaches the quantum through the callback's status alone, as `DeviceFailed`, once.
+/// A device fault reaches the quantum through the callback's status alone, as `TimelineFailed`, once.
 #[test]
 fn a_fault_status_from_the_retire_callback_fails_the_quantum_once() {
     let f = fixture(1024, &[vec![LaneId(0)]], &[], boom);
@@ -776,7 +781,7 @@ fn a_fault_status_from_the_retire_callback_fails_the_quantum_once() {
     f.conclude();
     let retired = lock(&f.retired).clone();
     assert!(
-        matches!(&retired[..], [(1, QuantumOutcome::DeviceFailed { .. })]),
+        matches!(&retired[..], [(1, QuantumOutcome::TimelineFailed { .. })]),
         "{retired:?}"
     );
     assert_eq!(f.hooks.load(Ordering::SeqCst), 1);
@@ -788,7 +793,7 @@ fn a_fault_status_from_the_retire_callback_fails_the_quantum_once() {
 fn the_raw_stream_of_a_lane_is_lent_inside_a_submission_and_only_after_its_marker_is_claimed() {
     let gpu = gpu();
     let lanes = open_with(&gpu, 2, 1);
-    let lane = lanes.pool.lane(LaneId(1)).clone();
+    let lane = lanes.pool.lane(LaneId(1)).unwrap().clone();
     let seen = Mutex::new(Vec::new());
     lane.submit_marked(|q| {
         lock(&seen).push(q.raw_stream().expect("a lane lends its stream").as_raw());
@@ -823,8 +828,8 @@ fn the_raw_stream_of_a_lane_is_lent_inside_a_submission_and_only_after_its_marke
 fn submit_marked_after_full_ring_enqueues_no_wait_and_skips_work() {
     let gpu = gpu();
     let lanes = open_with(&gpu, 2, 1);
-    let lane_a = lanes.pool.lane(LaneId(0)).clone();
-    let lane_b = lanes.pool.lane(LaneId(1)).clone();
+    let lane_a = lanes.pool.lane(LaneId(0)).unwrap().clone();
+    let lane_b = lanes.pool.lane(LaneId(1)).unwrap().clone();
 
     let (_, m_a) = lane_a.submit_marked(|_| Ok(())).unwrap();
     // Fill lane B's single marker slot.
@@ -856,9 +861,9 @@ fn submit_marked_after_orders_waits_before_work_and_marker_after_work() {
     let k = kernel(&gpu);
     let word_at = gpu.alloc(4);
     let lanes = open_with(&gpu, 3, 4);
-    let lane_a = lanes.pool.lane(LaneId(0)).clone();
-    let lane_b = lanes.pool.lane(LaneId(1)).clone();
-    let lane_c = lanes.pool.lane(LaneId(2)).clone();
+    let lane_a = lanes.pool.lane(LaneId(0)).unwrap().clone();
+    let lane_b = lanes.pool.lane(LaneId(1)).unwrap().clone();
+    let lane_c = lanes.pool.lane(LaneId(2)).unwrap().clone();
 
     // An already-completed marker on lane A and a still-pending same-lane marker on lane C should add no device wait.
     let (_, done_a) = lane_a.submit_marked(|_| Ok(())).unwrap();
@@ -979,7 +984,7 @@ fn submit_marked_after_empty_waits_matches_submit_marked() {
     let k = kernel(&gpu);
     let word_at = gpu.alloc(4);
     let lanes = open_with(&gpu, 1, 2);
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
 
     let (v1, m1) = lane
         .submit_marked_after(&[], |q| {
@@ -1006,8 +1011,8 @@ fn submit_marked_after_empty_waits_matches_submit_marked() {
 fn submit_marked_after_error_from_closure_releases_marker_slot() {
     let gpu = gpu();
     let lanes = open_with(&gpu, 2, 1);
-    let lane_a = lanes.pool.lane(LaneId(0)).clone();
-    let lane_b = lanes.pool.lane(LaneId(1)).clone();
+    let lane_a = lanes.pool.lane(LaneId(0)).unwrap().clone();
+    let lane_b = lanes.pool.lane(LaneId(1)).unwrap().clone();
 
     let (_, m_a) = lane_a.submit_marked(|_| Ok(())).unwrap();
     for _ in 0..3 {
@@ -1028,9 +1033,9 @@ fn submit_marked_after_rejects_invalid_or_foreign_wait_with_zero_partial_waits()
     let gpu = gpu();
     let lanes_a = open_with(&gpu, 2, 1);
     let lanes_b = open_with(&gpu, 1, 1);
-    let lane0 = lanes_a.pool.lane(LaneId(0)).clone();
-    let lane1 = lanes_a.pool.lane(LaneId(1)).clone();
-    let foreign_lane = lanes_b.pool.lane(LaneId(0)).clone();
+    let lane0 = lanes_a.pool.lane(LaneId(0)).unwrap().clone();
+    let lane1 = lanes_a.pool.lane(LaneId(1)).unwrap().clone();
+    let foreign_lane = lanes_b.pool.lane(LaneId(0)).unwrap().clone();
 
     let (_, valid_m) = lane0.submit_marked(|_| Ok(())).unwrap();
     let (_, foreign_m) = foreign_lane.submit_marked(|_| Ok(())).unwrap();
@@ -1064,4 +1069,50 @@ fn submit_marked_after_rejects_invalid_or_foreign_wait_with_zero_partial_waits()
         "no partial wait may be enqueued when waits contains an invalid marker: {:?}",
         gpu.log()
     );
+}
+
+/// Both lanes fault in turn; whichever lane faults, the quantum's retirement is never answered, and only the health
+/// check ends the wait.
+#[test]
+fn a_quantum_behind_a_faulted_lane_ends_device_failed_once_the_health_check_declares_the_device_dead()
+ {
+    for (first, second) in [(0, 1), (1, 0)] {
+        let f = fixture(
+            1024,
+            &[vec![LaneId(first)], vec![LaneId(second)]],
+            &[(0, 1)],
+            boom,
+        );
+        f.start(7);
+        f.settle();
+        assert_eq!(
+            f.graph.live(),
+            1,
+            "lanes {first},{second}: the retirement is never answered"
+        );
+        f.gpu.observe_fault();
+        f.settle();
+        assert!(f.gpu.poisoned().is_some());
+        f.settle();
+        assert_eq!(
+            f.graph.live(),
+            0,
+            "lanes {first},{second}: the quantum retired"
+        );
+        assert!(
+            matches!(
+                lock(&f.retired)[..],
+                [(7, QuantumOutcome::TimelineFailed { .. })]
+            ),
+            "lanes {first},{second}: {:?}",
+            lock(&f.retired)
+        );
+        f.graph.complete_gracefully();
+        f.graph.kill_all_and_complete();
+        f.settle();
+        assert!(
+            f.source.is_complete(),
+            "lanes {first},{second}: the graph completed"
+        );
+    }
 }

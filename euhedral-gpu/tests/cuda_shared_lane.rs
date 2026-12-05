@@ -5,7 +5,7 @@
 #![allow(
     clippy::disallowed_types,
     clippy::disallowed_methods,
-    reason = "test fixtures: peer threads stand in for the lattice's workers and the test sleeps between looks"
+    reason = "test fixtures: peer threads stand in for the lattice's workers, Mutexes hold the outcome log they fill, the markers a lane gave and what a quantum holds, and the test sleeps between looks"
 )]
 
 mod common;
@@ -13,14 +13,16 @@ mod common;
 use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::impls::DefaultExecutor;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::cuda_support::{Pinned, device_word, gpu, module, wait_until};
+use common::lock;
 use euhedral_core::frames::Failure;
 use euhedral_core::frames::FrameBox;
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_data_structures::queues::{Consumer, MpmcQueue, Multi, Producer};
+use euhedral_data_structures::sync::ClaimCell;
 use euhedral_gpu::cuda::{CudaKernel, CudaQueue};
 use euhedral_gpu::{
     Args, GpuError, Lane, LaneEnqueue, LaneStream, Launch, Module, SharedLanes, StreamOptions,
@@ -30,10 +32,6 @@ use euhedral_graph::{
     Clock, DEFAULT_RETRY_BACKSTOP, EdgeKind, GraphRuntime, LaneControl, LaneId, QuantumOutcome,
     RetireSlot, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageSpec, Submitted,
 };
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 fn lanes(gpu: &Arc<euhedral_gpu::cuda::CudaGpu>, count: usize) -> SharedLanes<CudaQueue> {
     let names = ["a", "b", "c", "d"];
@@ -54,7 +52,7 @@ fn many_workers_submit_to_one_lane_and_every_marker_completes_in_order() {
     let pinned = Pinned::new(&gpu);
     let add = module.kernel("add_u32").unwrap();
     let lanes = lanes(&gpu, 1);
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
     const WORKERS: usize = 16;
     const EACH: usize = 200;
     let markers = Mutex::new(Vec::new());
@@ -103,7 +101,7 @@ fn many_workers_submit_to_one_lane_and_every_marker_completes_in_order() {
         "distinct and contiguous"
     );
     assert!(
-        wait_until(Duration::from_secs(20), || DeviceQueueExt::done(&*lane)
+        wait_until(Duration::from_secs(20), || TimelineExt::done(&*lane)
             >= (WORKERS * EACH) as u64),
         "the device completes every marker"
     );
@@ -128,13 +126,13 @@ fn many_workers_submit_to_one_lane_and_every_marker_completes_in_order() {
 }
 
 /// `completed()` of a lane, by its trait.
-trait DeviceQueueExt {
+trait TimelineExt {
     fn done(&self) -> u64;
 }
 
-impl DeviceQueueExt for CudaQueue {
+impl TimelineExt for CudaQueue {
     fn done(&self) -> u64 {
-        euhedral_graph::DeviceQueue::completed(self)
+        euhedral_graph::Timeline::completed(self)
     }
 }
 
@@ -153,17 +151,6 @@ impl LatticeReceiver for Collect {
     fn on_complete(&self) {}
 
     fn on_error(&self, _: Failure) {}
-}
-
-/// A frame the graph's source holds; else a request of the source, which delivers its
-/// frame to the receiver's queue.
-fn refill(source: &dyn LatticeSource) -> Option<FrameBox> {
-    let mut frame = None;
-    source.pull(&mut |f| frame = Some(f), &mut |_| false, 1);
-    if frame.is_none() {
-        source.request(1);
-    }
-    frame
 }
 
 fn run_frame(frame: FrameBox) {
@@ -285,24 +272,19 @@ fn stages_submit_on_their_lanes_and_the_boundary_covers_both() {
     source
         .clone()
         .add_downstream(Arc::new(Collect(queue.producer())));
-    let gate = Arc::new(Mutex::new(()));
+    let inside = Arc::new(ClaimCell::new(()));
     let done = Arc::new(AtomicBool::new(false));
     let workers: Vec<_> = (0..4)
         .map(|_| {
-            let (frames, source, gate, done) =
-                (frames.clone(), source.clone(), gate.clone(), done.clone());
+            let (frames, source, inside, done) =
+                (frames.clone(), source.clone(), inside.clone(), done.clone());
             std::thread::spawn(move || {
                 while !done.load(Ordering::Acquire) {
                     if let Some(frame) = frames.poll() {
                         run_frame(frame);
                         continue;
                     }
-                    // One thread at a time is inside the source.
-                    let frame = {
-                        let _one = lock(&gate);
-                        refill(&*source)
-                    };
-                    match frame {
+                    match common::refill_alone(&*source, &inside) {
                         Some(frame) => run_frame(frame),
                         None => std::thread::yield_now(),
                     }
@@ -319,7 +301,7 @@ fn stages_submit_on_their_lanes_and_the_boundary_covers_both() {
             word: block.addr + 4 * i as u64,
             host,
         };
-        let _ = graph.start(work, None::<euhedral_graph::ExternalEdge>);
+        let _ = graph.start(work, None::<euhedral_graph::ExternalEdge>, Some(0));
     }
     assert!(
         wait_until(Duration::from_secs(60), || lock(&outcomes).len() == QUANTA),
@@ -354,7 +336,7 @@ fn parties_arming_retirements_on_one_lane_each_get_their_own() {
     let Some(module) = module(&gpu) else { return };
     let spin = module.kernel("spin").unwrap();
     let lanes = lanes(&gpu, 1);
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
     const PARTIES: usize = 16;
     const EACH: usize = 50;
     let slots: Vec<Arc<RetireSlot>> = (0..PARTIES * EACH)
@@ -400,7 +382,7 @@ fn a_retirement_slot_is_settled_in_a_frame_after_the_work_before_it() {
     let Some(module) = module(&gpu) else { return };
     let spin = module.kernel("spin").unwrap();
     let lanes = lanes(&gpu, 1);
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
     lane.submit(|q| {
         // SAFETY: the kernel only spins.
         unsafe { q.launch(&spin, Launch::linear(1, 1), &Args::new().arg(1_000_000u64)) }
@@ -500,24 +482,19 @@ fn what_stages_hold_is_released_by_their_hooks_once_per_quantum() {
     source
         .clone()
         .add_downstream(Arc::new(Collect(queue.producer())));
-    let gate = Arc::new(Mutex::new(()));
+    let inside = Arc::new(ClaimCell::new(()));
     let done = Arc::new(AtomicBool::new(false));
     let workers: Vec<_> = (0..4)
         .map(|_| {
-            let (frames, source, gate, done) =
-                (frames.clone(), source.clone(), gate.clone(), done.clone());
+            let (frames, source, inside, done) =
+                (frames.clone(), source.clone(), inside.clone(), done.clone());
             std::thread::spawn(move || {
                 while !done.load(Ordering::Acquire) {
                     if let Some(frame) = frames.poll() {
                         run_frame(frame);
                         continue;
                     }
-                    // One thread at a time is inside the source.
-                    let frame = {
-                        let _one = lock(&gate);
-                        refill(&*source)
-                    };
-                    match frame {
+                    match common::refill_alone(&*source, &inside) {
                         Some(frame) => run_frame(frame),
                         None => std::thread::yield_now(),
                     }
@@ -526,7 +503,11 @@ fn what_stages_hold_is_released_by_their_hooks_once_per_quantum() {
         })
         .collect();
     for _ in 0..QUANTA {
-        let _ = graph.start(Held(Mutex::default()), None::<euhedral_graph::ExternalEdge>);
+        let _ = graph.start(
+            Held(Mutex::default()),
+            None::<euhedral_graph::ExternalEdge>,
+            Some(0),
+        );
     }
     assert!(
         wait_until(Duration::from_secs(60), || lock(&outcomes).len() == QUANTA),
@@ -558,7 +539,7 @@ fn a_library_call_enqueues_on_the_lanes_raw_stream_inside_the_marked_submission(
     let (_mem, block) = device_word(&gpu);
     let pinned = Pinned::new(&gpu);
     let lanes = lanes(&gpu, 1);
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
     let memset = gpu.device().driver.fns.memset_d8_async;
     let host = pinned.word();
     let ((), marker) = lane
@@ -594,7 +575,7 @@ fn the_stream_lent_to_a_library_is_private_and_the_lane_joins_it_when_the_closur
     let pinned = Pinned::new(&gpu);
     let spin = module.kernel("spin").unwrap();
     let lanes = lanes(&gpu, 1);
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
     let memset = gpu.device().driver.fns.memset_d8_async;
     let host = pinned.word();
     let ((), marker) = lane
@@ -638,9 +619,9 @@ fn submit_marked_after_orders_cross_lane_work_and_refuses_foreign_wait() {
     let host = pinned.word();
     let lanes_a = lanes(&gpu, 2);
     let lanes_b = lanes(&gpu, 1);
-    let lane0 = lanes_a.pool.lane(LaneId(0)).clone();
-    let lane1 = lanes_a.pool.lane(LaneId(1)).clone();
-    let foreign = lanes_b.pool.lane(LaneId(0)).clone();
+    let lane0 = lanes_a.pool.lane(LaneId(0)).unwrap().clone();
+    let lane1 = lanes_a.pool.lane(LaneId(1)).unwrap().clone();
+    let foreign = lanes_b.pool.lane(LaneId(0)).unwrap().clone();
 
     let ((), written) = lane0
         .submit_marked(|q| {

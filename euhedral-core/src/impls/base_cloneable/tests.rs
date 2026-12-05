@@ -10,7 +10,7 @@ use crate::flow_control::{LatticeHotSource, LatticeNode, UpstreamRegistry};
 use crate::frames::{Frame, FrameBox, FrameError, FrameHeader};
 use crate::impls::DefaultExecutor;
 use crate::ingest::{ArrayIngestSink, IngestSink};
-use crate::metrics::{HistogramSnapshot, MetricsRegistry};
+use crate::metrics::{HistogramSnapshot, MetricsRegistry, MetricsSnapshot};
 use euhedral_hardware_utils::affinity;
 use euhedral_hardware_utils::monitor::{HardwareUtilization, HardwareUtilizationParts};
 use euhedral_hardware_utils::topology::Topology;
@@ -820,17 +820,23 @@ fn a_metered_lattice_reports_every_workers_meters_until_closed() {
         done.load(Ordering::Acquire) == 1000
     });
 
+    // A frame counts as run before its meters are recorded: wait for the meters, not the frames.
+    let totals = |snapshot: &MetricsSnapshot| {
+        let frames: u64 = snapshot
+            .frames_counters()
+            .map(|meter| meter.counter().unwrap())
+            .sum();
+        let timed: u64 = snapshot
+            .service_time_summaries()
+            .map(|meter| meter.summary().unwrap().count)
+            .sum();
+        (frames, timed)
+    };
+    wait_until("every frame's meters to be recorded", || {
+        totals(&lattice.metrics().unwrap()) == (1000, 1000)
+    });
     let snapshot = lattice.metrics().unwrap();
-    let frames: u64 = snapshot
-        .frames_counters()
-        .map(|meter| meter.counter().unwrap())
-        .sum();
-    assert_eq!(frames, 1000);
-    let timed: u64 = snapshot
-        .service_time_summaries()
-        .map(|meter| meter.summary().unwrap().count)
-        .sum();
-    assert_eq!(timed, 1000);
+    assert_eq!(totals(&snapshot), (1000, 1000));
     // Both workers of the core, and both caches.
     for meters in [
         snapshot.service_time_summaries().collect::<Vec<_>>(),

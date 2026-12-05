@@ -7,7 +7,7 @@
 `euhedral-memory`; locks remain only for start, stop and rebalance.
 
 **Architecture:**
-- Every place mirrors its Java counterpart's fields, atomics and orderings (audit principle 7, §3.12).
+- Every place mirrors its Java counterpart's fields, atomics and orderings (audit principle 7, section 3.12).
 - Source state uses the lane-source plan's `SourceCell` and `DownstreamSlot`. A source's lifecycle calls (`complete`,
   `clear`, kill) set atomics, and the source applies them in its next `request` or `pull`, or in `Drop`, as Java's
   (lane-source Part 1 as merged, PR #11 at `29c97af`). No source uses `serialize`; only the interceptor keeps it, for
@@ -23,7 +23,7 @@
 - Miri on a nightly toolchain for the new primitives' unit tests (approved).
 
 **Spec:** `docs/superpowers/specs/2026-10-28-lock-free-hot-path-audit.md` (this branch). The finding ids (C1, G6, I4,
-S1 ...) and section numbers below are the spec's. Read §2.0, §3 and §3.12 before any task. Read the Java counterpart
+S1 ...) and section numbers below are the spec's. Read section 2.0, section 3 and section 3.12 before any task. Read the Java counterpart
 the task names before writing its code.
 
 **Java references** (read-only):
@@ -39,13 +39,13 @@ The coordinator gives the checkout paths.
 - **Hot path lock-free.** "The hot path must be lock-free. There should never be locking for anything other than life
   cycle things like start, stop, and rebalance."
 - **Mirror Java.** Deviate only for a genuine Java bug (cite the Java file and method) or a missing Rust equivalent;
-  every deviation is the one the spec lists in §3.12, or the PR adds it there.
+  every deviation is the one the spec lists in section 3.12, or the PR adds it there.
 - **Single consumer.** The lattice serializes a source's `request` and `pull`. `request` is always called and pushes
   all ready work within the banked demand. `pull` may never be called and never banks demand.
 - **Selective admission:** no "has work" flags and no wake paths beyond Java's own.
 - **Long calls** run on the worker that needs them. There is no blocking-work facility and no thread of ours for them.
-- **Layering:** `euhedral-data-structures`, `euhedral-hashing` → `euhedral-hardware-utils` (which uses the lifecycle
-  locks) → `euhedral-core` → `euhedral-graph`, `euhedral-io` → `euhedral-memory` → `euhedral-gpu`. No upward
+- **Layering:** `euhedral-data-structures`, `euhedral-hashing` -> `euhedral-hardware-utils` (which uses the lifecycle
+  locks) -> `euhedral-core` -> `euhedral-graph`, `euhedral-io` -> `euhedral-memory` -> `euhedral-gpu`. No upward
   dependency, dev-dependency or feature; `euhedral-gpu/tests/layering.rs` checks it.
 - **Unsafe:**
   - every `unsafe` block has a `// SAFETY:` comment;
@@ -75,7 +75,7 @@ The coordinator gives the checkout paths.
 | This plan | Waits for | Why |
 |---|---|---|
 | Chunk 1 (and so every chunk) | lane-source Parts 1-4 in the stack it is based on (PRs #11-#15; chunk 1 is #16 on `lane-source-gpu`) | Chunk 1 edits `euhedral-data-structures/src/sync/mod.rs`, `src/lib.rs`, `Cargo.toml` and `euhedral-core/src/flow_control/vertex.rs` (Part 1), and tags sites in `euhedral-graph` after `join.rs` lost its `Mutex` (Part 2). |
-| Chunks 2-11 | chunk 1, then the dependencies below | — |
+| Chunks 2-11 | chunk 1, then the dependencies below | -- |
 | Every chunk's docs task | no open lane-source PR editing `CHANGELOG.md`, `GLOSSARY.md` or the same crate README | Parts 3 and 4 edit those files. |
 
 - Chunks stack on the newest open PR, so the lane-source files (`euhedral-graph/src/lanes.rs`, `src/lane_source/`,
@@ -169,8 +169,8 @@ impl HotScope {
   - `a_lifecycle_lock_outside_a_hot_scope_locks`.
   - `#[cfg(debug_assertions)] a_lifecycle_lock_inside_a_hot_scope_reaches_the_hook_and_then_locks` (a recorder installed
     with `HotScope::install_violation_hook`), and `the_default_report_aborts_even_inside_catch_unwind` (a child process).
-  - `leaving_the_hot_scope_allows_the_lock_and_restores_the_depth`: enter, enter, `leave` → `!active()`, lock;
-    drop → `active()`.
+  - `leaving_the_hot_scope_allows_the_lock_and_restores_the_depth`: enter, enter, `leave` -> `!active()`, lock;
+    drop -> `active()`.
   - `a_poisoned_lifecycle_lock_still_locks`.
 - [ ] **Step 2: Run them and see them fail.** `mise exec -- cargo test -p euhedral-data-structures sync::lifecycle`.
   Expected: FAIL (no module).
@@ -215,7 +215,7 @@ impl HotScope {
 **Files:**
 - Create: `clippy.toml`.
 - Modify: `euhedral-graph/clippy.toml`, `euhedral-io/clippy.toml` (add the same entries), and every lock site of
-  spec §2.2-§2.4.
+  spec section 2.2-section 2.4.
 
 **Interfaces:**
 - `clippy.toml`:
@@ -282,7 +282,7 @@ impl HotScope {
 - Modify: `euhedral-data-structures/src/sync/mod.rs`
 
 **Interfaces:**
-- Produces (spec §3.0 item 1):
+- Produces (spec section 3.0 item 1):
 
 ```rust
 pub struct ClaimCell<T> { claimed: AtomicBool, value: UnsafeCell<T> }
@@ -303,7 +303,7 @@ unsafe impl<T: Send> Sync for ClaimCell<T> {}
   - `a_second_claim_fails_while_the_first_is_held`.
   - `a_released_claim_can_be_taken_again`, for both release paths.
   - `claims_from_8_threads_never_overlap`: each holder sets and clears an `inside` flag and asserts it was clear;
-    8 × 10 000 attempts.
+    8 x 10 000 attempts.
   - `writes_under_one_claim_are_seen_by_the_next`: 4 threads increment through claims until each has done 1000;
     the total is 4000.
   - `#[cfg(loom)] loom_two_claimers_exclude_each_other_and_see_prior_writes`.
@@ -346,7 +346,7 @@ unsafe impl<T: Send> Sync for ClaimCell<T> {}
 - Consumes: `ClaimCell` (2.1).
 - `consumer: ClaimCell<PartitionedConsumer<Box<dyn Frame>, Single>>` replaces `Mutex<Consumer>` and `try_hold`.
 - `request_pending: AtomicBool` stays. All its accesses become `SeqCst`, as Java's volatile `requestPending`.
-- Paths, each as the Java method in parentheses (spec §3.1):
+- Paths, each as the Java method in parentheses (spec section 3.1):
   - `pull` (`hookOnPull`);
   - `request` (`hookOnRequest`);
   - `drain_requests` (`drainRequests`): subtract before releasing; release with `release_seq_cst`;
@@ -387,7 +387,7 @@ unsafe impl<T: Send> Sync for ClaimCell<T> {}
   remains queued after both return.
 - [ ] **Step 2: Run it and see it fail.** Today `clear` blocks on the lock.
 - [ ] **Step 3: Implement.**
-- [ ] **Step 4: Run it.** PASS. Add the C12 `clear` row to the spec's §3.12 only if the wording changed.
+- [ ] **Step 4: Run it.** PASS. Add the C12 `clear` row to the spec's section 3.12 only if the wording changed.
 - [ ] **Step 5: Commit.** `git commit -m "Ingest: clear takes the draining claim (Java's clear drains unclaimed)"`
 
 ### Task 2.5: `SingleUseSource` (C13)
@@ -503,7 +503,7 @@ unsafe impl<T: Send> Sync for ClaimCell<T> {}
 
 **Files:** `euhedral-core/src/flow_control/hot_source.rs` (module-level `allow(unsafe_code)` with a reason).
 
-**Interfaces:** spec §3.2, C10:
+**Interfaces:** spec section 3.2, C10:
 - `downstream: AtomicPtr<Arc<dyn LatticeReceiver>>`, `complete: AtomicBool`.
 - `retired: LifecycleMutex<Vec<Box<Arc<dyn LatticeReceiver>>>>`, freed on drop.
 - `add_downstream` follows Java's CAS sequence.
@@ -539,7 +539,7 @@ unsafe impl<T: Send> Sync for ClaimCell<T> {}
 **Files:** `euhedral-data-structures/src/sync/published.rs` (+ loom).
 
 **Interfaces:**
-- Produces (spec §3.0 item 2):
+- Produces (spec section 3.0 item 2):
 
 ```rust
 pub struct EpochDomain;                    // global epoch + padded per-thread slots
@@ -598,7 +598,7 @@ impl<T> Retired<T> {
 
 **Files:** `euhedral-core/src/control_plane/cache.rs`; tests in `control_plane/cache/tests.rs`.
 
-**Interfaces:** `partitions: Box<[CachePadded<ClaimCell<Partition>>]>`; `try_hold` → `try_claim`; `hold` (first touch,
+**Interfaces:** `partitions: Box<[CachePadded<ClaimCell<Partition>>]>`; `try_hold` -> `try_claim`; `hold` (first touch,
 reset) loops on `try_claim` with `spin_wait` (lifecycle; allowed by its reason tag).
 
 - [ ] **Step 1: Write the failing tests.**
@@ -638,7 +638,7 @@ reset) loops on `try_claim` with `spin_wait` (lifecycle; allowed by its reason t
   exactly `RETIRED`), as Java's.
 - `routing: AtomicPtr<RoutingState>` and `free: LifecycleMutex<Vec<Box<RoutingState>>>`. A state is reused when its
   `admission.load(SeqCst) == RETIRED`.
-- `try_push` follows the spec §3.3 C6 protocol: load, `try_acquire`, re-check, push, `release`.
+- `try_push` follows the spec section 3.3 C6 protocol: load, `try_acquire`, re-check, push, `release`.
 - `fn acquire_routing(&self) -> Option<RouteGuard<'_>>`; the guard's drop is `release`, plus
   `release_handles_when_quiescent` when it returns true.
 
@@ -755,7 +755,7 @@ consumer")`).
 
 **Interfaces:**
 - API unchanged (`new`, `register -> Slot<T>`, `Slot::{complete, abandon}`, `len`, `is_empty`).
-- Inside, Java's design (spec §3.4 G6):
+- Inside, Java's design (spec section 3.4 G6):
   - `order: Producer<Arc<Entry<T>>, Multi>`;
   - `consumer: UnsafeCell<Consumer<Arc<Entry<T>>, Single>>`;
   - `wip: CachePadded<AtomicU32>`;
@@ -763,7 +763,7 @@ consumer")`).
 - `register` also keeps a `len: AtomicUsize`.
 
 - [ ] **Step 1: Write the failing tests.**
-  - `registrations_from_4_threads_complete_in_reverse_and_emit_in_order`: register 4 × 250 from 4 threads, each in
+  - `registrations_from_4_threads_complete_in_reverse_and_emit_in_order`: register 4 x 250 from 4 threads, each in
     order; complete all from 4 threads in reverse order; the emitted sequence equals each thread's registration order
     (merged by registration), each once.
   - `an_emit_that_panics_does_not_stop_the_ones_behind_it`.
@@ -775,7 +775,7 @@ consumer")`).
 
 **Files:** `euhedral-graph/src/lake.rs`, `euhedral-graph/tests/lake.rs`.
 
-**Interfaces** (spec §3.4, G7-G9; Java's `FrameLake` implementation):
+**Interfaces** (spec section 3.4, G7-G9; Java's `FrameLake` implementation):
 - The public API is unchanged: `Lake::new(.., idle_release: Duration)` (`Duration::ZERO` = attached for life),
   `admit`, `offer`, `complete_gracefully`, `active`, `is_attached`, `attachments`, `sinks`.
 - `generation: Published<Generation>` (Consumes: `Published`, Task 4.1). `offer` and `admit` read it with one pinned
@@ -834,7 +834,7 @@ impl<T, S: Copy + Eq> TakeAllStack<T, S> {
 ```
 
 - [ ] **Step 1: Write the failing tests.**
-  - `pushes_racing_close_are_either_taken_or_handed_back`: 8 pushers × 10 000 against one `close`; every value is
+  - `pushes_racing_close_are_either_taken_or_handed_back`: 8 pushers x 10 000 against one `close`; every value is
     accounted for once.
   - `loom_push_and_close`.
 - [ ] **Step 2-4: Implement; run the tests, loom and Miri.**
@@ -919,10 +919,10 @@ once `live == 0`.
 pub(crate) struct Slots<Op> { tags: AtomicU64, slots: Box<[Slot<Op>]> } // len: a power of two
 impl<Op> Slots<Op> {
     pub(crate) fn new(len: usize) -> Self;
-    /// tag = tags.fetch_add(1) & (len - 1); CAS EMPTY → BUSY (SeqCst); write op; store FULL (Release).
+    /// tag = tags.fetch_add(1) & (len - 1); CAS EMPTY -> BUSY (SeqCst); write op; store FULL (Release).
     /// Err(op) when the slot is not empty.
     pub(crate) fn insert(&self, op: Op) -> Result<u64, Op>;
-    /// Acquire; FULL → take it → EMPTY (Release). Reaper only.
+    /// Acquire; FULL -> take it -> EMPTY (Release). Reaper only.
     pub(crate) fn take(&self, tag: u64) -> Option<Op>;
     /// Reaper only, for a short piece.
     pub(crate) fn get_mut(&self, tag: u64) -> Option<&mut Op>;
@@ -1130,7 +1130,7 @@ impl PinnedPool {
 
 **Interfaces:**
 - `reap` stops at the first unretired item, with no keep-`Vec`.
-- The module doc (`:5-7`) and the `Reaper` doc (`:95-97`) get the spec's §3.8 replacement texts, verbatim.
+- The module doc (`:5-7`) and the `Reaper` doc (`:95-97`) get the spec's section 3.8 replacement texts, verbatim.
 
 - [ ] **Step 1: Write the failing test** `reap_frees_the_retired_prefix_and_allocates_nothing` (counting allocator).
 - [ ] **Step 2-4: Implement and run.** Delete the `HOT-FIX(M1)` marker; ratchet -1.

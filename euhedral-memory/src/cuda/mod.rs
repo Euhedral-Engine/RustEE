@@ -413,6 +413,8 @@ pub struct Device {
     me: std::sync::Weak<Device>,
     /// Where the device's blocking frees and unloads wait for a moment with nothing in flight, once attached.
     deferral: std::sync::OnceLock<crate::deferred::WeakDeferral>,
+    /// The device's failure domain (its dead flag): every queue made over this `Device` gives it.
+    failure_domain: Arc<euhedral_graph::FailureDomain>,
 }
 
 // SAFETY: a primary context is process-wide and usable from any thread once pushed.
@@ -452,7 +454,13 @@ impl Device {
             ctx,
             me: me.clone(),
             deferral: std::sync::OnceLock::new(),
+            failure_domain: euhedral_graph::FailureDomain::new(),
         }))
+    }
+
+    /// The device's failure domain, one per `Device` object: every GPU made over this `Device` (`CudaGpu::from_device`) shares it.
+    pub fn failure_domain(&self) -> &Arc<euhedral_graph::FailureDomain> {
+        &self.failure_domain
     }
 
     /// This device's `Arc` (`None` only while it is being dropped).
