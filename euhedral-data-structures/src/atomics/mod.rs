@@ -17,7 +17,7 @@ mod padding;
 pub mod thread_random;
 
 pub use atomic_double::AtomicDouble;
-pub use closable_count::ClosableCount;
+pub use closable_count::{ClosableCount, Leaving};
 pub use padded_atomic_double::PaddedAtomicDouble;
 pub use padded_atomic_double_array::PaddedAtomicDoubleArray;
 pub use padded_atomic_long::PaddedAtomicLong;

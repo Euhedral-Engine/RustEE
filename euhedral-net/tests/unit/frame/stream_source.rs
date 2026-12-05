@@ -84,6 +84,25 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_enqueue_that_finish_waited_on_ends_the_source_when_it_leaves() {
+        let (source, receiver) = attached(false);
+        assert!(source.enqueue(frame(1)).is_ok());
+        // A refused enqueue has counted itself in; `finish` and the drain run before it takes the entry back.
+        assert!(source.queued.enter());
+        source.finish();
+        source.request(u64::MAX);
+        assert_eq!(receiver.count.load(Ordering::Acquire), 1);
+        assert!(
+            !source.is_complete(),
+            "the entry of the refused enqueue holds the source open"
+        );
+        source.queued.leave(1);
+        source.end_after_refusal();
+        assert!(source.is_complete(), "the refusal ends the source");
+        assert!(receiver.completed.load(Ordering::Acquire));
+    }
+
+    #[test]
     fn an_enqueue_after_the_source_ended_is_handed_back_untouched() {
         let (source, receiver) = attached(false);
         source.finish();

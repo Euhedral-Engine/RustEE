@@ -1,13 +1,14 @@
 use super::CachePadded;
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 /// The sign bit of the count: set once the count is closed.
 const CLOSED: i64 = i64::MIN;
 
 /// A thread-safe count of entries that can be closed. [`enter`](Self::enter) adds one and reports whether the
-/// count was open; [`leave`](Self::leave) takes entries off. Closing sets the sign bit for good: a closed count is
-/// `i64::MIN` plus the entries not yet left, so it cannot climb back to open.
+/// count was open; [`leave`](Self::leave) takes entries off. Once closed it stays closed;
+/// [`count`](Self::count) still reports the entries not yet left.
 pub struct ClosableCount(CachePadded<AtomicI64>);
 
 impl ClosableCount {
@@ -22,11 +23,16 @@ impl ClosableCount {
         self.0.fetch_add(1, Ordering::AcqRel) >= 0
     }
 
-    /// Takes `entries` off the count.
+    /// Takes `entries` off the count: at most the entries in. Leaving more turns an open count negative, so it reads
+    /// as closed, and wraps a closed one open again.
     #[inline]
     pub fn leave(&self, entries: u64) {
         if entries > 0 {
-            self.0.fetch_sub(entries as i64, Ordering::AcqRel);
+            let before = self.0.fetch_sub(entries as i64, Ordering::AcqRel);
+            debug_assert!(
+                (before & i64::MAX) as u64 >= entries,
+                "left more entries than entered"
+            );
         }
     }
 
@@ -58,5 +64,52 @@ impl ClosableCount {
 impl Default for ClosableCount {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Leaves a [`ClosableCount`] for the entries it holds, once, when dropped: also when the holder unwinds. Add
+/// entries as they are taken, so a panic in between still leaves them.
+pub struct Leaving<'a> {
+    count: &'a ClosableCount,
+    entries: Cell<u64>,
+}
+
+impl<'a> Leaving<'a> {
+    /// Holds no entries yet.
+    pub fn new(count: &'a ClosableCount) -> Self {
+        Self {
+            count,
+            entries: Cell::new(0),
+        }
+    }
+
+    /// Holds `entries` more.
+    #[inline]
+    pub fn add(&self, entries: u64) {
+        self.entries.set(self.entries.get() + entries);
+    }
+
+    /// The entries held and not yet left.
+    #[inline]
+    pub fn held(&self) -> u64 {
+        self.entries.get()
+    }
+
+    /// Leaves the held entries now and holds none, so the drop leaves nothing more.
+    #[inline]
+    pub fn leave_now(&self) {
+        self.count.leave(self.entries.replace(0));
+    }
+
+    /// Holds none: the held entries stay in the count.
+    #[inline]
+    pub fn keep(&self) {
+        self.entries.set(0);
+    }
+}
+
+impl Drop for Leaving<'_> {
+    fn drop(&mut self) {
+        self.leave_now();
     }
 }

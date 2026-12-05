@@ -3,7 +3,7 @@ use crate::frames::{FrameBox, FrameError};
 use crate::generics::{
     AbstractExecutor, DownstreamSlot, FastReceiverRef, FrameSink, LatticeReceiver, LatticeSource,
 };
-use euhedral_data_structures::atomics::{CachePadded, ClosableCount};
+use euhedral_data_structures::atomics::{CachePadded, ClosableCount, Leaving};
 use euhedral_data_structures::queues::PointerSlot;
 use euhedral_data_structures::queues::partitioned::{
     PartitionedConsumer, PartitionedPointerMpscQueue, PartitionedProducer,
@@ -11,8 +11,6 @@ use euhedral_data_structures::queues::partitioned::{
 use euhedral_data_structures::queues::queue::{Multi, Single};
 use euhedral_data_structures::sync::{ClaimCell, ClaimGuard, HotScope};
 use std::any::Any;
-use std::cell::Cell;
-use std::mem;
 use std::num::NonZeroUsize;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
@@ -124,9 +122,10 @@ impl QueueSource {
         if !self.entries.enter() {
             return Err(frame);
         }
-        let entered = Entered(&self.entries);
+        let entered = Leaving::new(&self.entries);
+        entered.add(1);
         offer(&self.producer, frame)?;
-        mem::forget(entered);
+        entered.keep();
         // A forced close does not wait for publishers: a frame queued as the sink closes is seen either by
         // the drain after the close, or by its publisher here.
         fence(Ordering::SeqCst);
@@ -286,14 +285,13 @@ impl QueueSource {
         mut consume: impl FnMut(FrameBox),
         panicked: &mut Option<Box<dyn Any + Send>>,
     ) {
-        let mut removed = 0_u64;
+        let removed = Leaving::new(&self.entries);
         consumer.drain_all(|frame| {
-            removed += 1;
+            removed.add(1);
             if let Err(panic) = panic::catch_unwind(AssertUnwindSafe(|| consume(frame))) {
                 panicked.get_or_insert(panic);
             }
         });
-        self.entries.leave(removed);
     }
 
     /// Cancels every queued frame. A drain that holds the queue cancels them when it lets go, so the
@@ -349,7 +347,7 @@ impl QueueSource {
                 Some(receiver) if !self.downstream.is_complete() => {
                     // Counted before each push, so a push that panics still counts: the frame
                     // left the queue.
-                    let pushed = Cell::new(0_u64);
+                    let pushed = Leaving::new(&self.entries);
                     let mut guard = RequestDrainGuard {
                         source: self,
                         consumer: Some(consumer),
@@ -360,7 +358,7 @@ impl QueueSource {
                     let delivered = match receiver {
                         FastReceiverRef::Interceptor(interceptor) => queue.drain_while(
                             |frame| {
-                                pushed.set(pushed.get() + 1);
+                                pushed.add(1);
                                 interceptor.push_direct(frame);
                             },
                             |_| self.downstream.is_complete(),
@@ -368,7 +366,7 @@ impl QueueSource {
                         ),
                         FastReceiverRef::DefaultExec(executor) => queue.drain_while(
                             |frame| {
-                                pushed.set(pushed.get() + 1);
+                                pushed.add(1);
                                 executor.run(frame);
                             },
                             |_| self.downstream.is_complete(),
@@ -376,7 +374,7 @@ impl QueueSource {
                         ),
                         FastReceiverRef::Custom(custom) => queue.drain_while(
                             |frame| {
-                                pushed.set(pushed.get() + 1);
+                                pushed.add(1);
                                 custom.push(frame);
                             },
                             |_| self.downstream.is_complete(),
@@ -387,7 +385,7 @@ impl QueueSource {
                     // Accounted before the claim is released, so the next holder cannot
                     // over-deliver.
                     self.take_demand(delivered);
-                    self.entries.leave(pushed.get());
+                    pushed.leave_now();
                     consumer.release_seq_cst();
                     Some(delivered)
                 }
@@ -422,7 +420,7 @@ impl QueueSource {
             return 0;
         };
         // Counted before each hand-over, so a consumer that panics still counts: the frame left the queue.
-        let removed = Cell::new(0_u64);
+        let removed = Leaving::new(&self.entries);
         let mut guard = PullDrainGuard {
             source: self,
             queue: Some(queue),
@@ -434,14 +432,14 @@ impl QueueSource {
             .expect("held until disarmed")
             .drain_while(
                 |frame| {
-                    removed.set(removed.get() + 1);
+                    removed.add(1);
                     consumer(frame);
                 },
                 |frame| self.downstream.is_complete() || stop(frame),
                 demand,
             );
         let queue = guard.queue.take().expect("held until disarmed");
-        self.entries.leave(removed.get());
+        removed.leave_now();
         queue.release_seq_cst();
         // The tail of a pull is lifecycle work only: the waiting `clear` and the owner's hook. It serves no request and
         // pushes nothing (a worker that entered from a pull must not push): a request refused the queue while this pull
@@ -470,7 +468,7 @@ impl QueueSource {
 struct RequestDrainGuard<'a> {
     source: &'a QueueSource,
     consumer: Option<ClaimGuard<'a, Consumer>>,
-    pushed: &'a Cell<u64>,
+    pushed: &'a Leaving<'a>,
 }
 
 impl Drop for RequestDrainGuard<'_> {
@@ -478,8 +476,8 @@ impl Drop for RequestDrainGuard<'_> {
         if let Some(consumer) = self.consumer.take() {
             // What was pushed is off the demand, so a later holder pushes no more than was asked
             // for.
-            self.source.take_demand(self.pushed.get());
-            self.source.entries.leave(self.pushed.get());
+            self.source.take_demand(self.pushed.held());
+            self.pushed.leave_now();
             consumer.release_seq_cst();
             let _ = panic::catch_unwind(AssertUnwindSafe(|| self.source.drain_finished()));
         }
@@ -491,25 +489,16 @@ impl Drop for RequestDrainGuard<'_> {
 struct PullDrainGuard<'a> {
     source: &'a QueueSource,
     queue: Option<ClaimGuard<'a, Consumer>>,
-    removed: &'a Cell<u64>,
+    removed: &'a Leaving<'a>,
 }
 
 impl Drop for PullDrainGuard<'_> {
     fn drop(&mut self) {
         if let Some(queue) = self.queue.take() {
-            self.source.entries.leave(self.removed.get());
+            self.removed.leave_now();
             queue.release_seq_cst();
             let _ = panic::catch_unwind(AssertUnwindSafe(|| self.source.drain_finished()));
         }
-    }
-}
-
-/// An offer's entry, left again if the offer refuses or panics before the frame is queued.
-struct Entered<'a>(&'a ClosableCount);
-
-impl Drop for Entered<'_> {
-    fn drop(&mut self) {
-        self.0.leave(1);
     }
 }
 
