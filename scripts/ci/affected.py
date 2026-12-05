@@ -23,14 +23,19 @@ The CI files select less than a root build file does:
                                   Miri runs what the crate changes select, and the canary shard (the fastest
                                   single-threaded one, marked `"canary": true` in miri-shards.json), so Miri's wiring is
                                   exercised. Either file does it: they are twins, each run on its own forge
-  .github/workflows/cache-warm.yml, .github/actionlint.yaml, scripts/ci/*.py   no crate (the `changes` job runs the
-                                  script tests; the warm-up never runs for a pull request; actionlint's labels are read
-                                  by the `workflows` job, which is not a crate's)
-  scripts/ci/miri-shards.json     no crate; Miri runs the shards that were added or changed against the base
-  scripts/ci/miri-toolchain       no crate; the pinned nightly changes Miri's results, so Miri runs every shard
+  .github/actionlint.yaml         no crate (actionlint's labels are read by the `workflows` job, which is not a crate's)
+  .github/workflows/*, .gitea/workflows/*, scripts/ci/*   the workspace jobs run in full: a change to the CI is tested
+                                  in full once it lands. For Miri, cache-warm.yml, wiki-sync.yml and scripts/ci/*.py
+                                  select no shard (the `changes` job runs the script tests)
+  scripts/ci/miri-shards.json     Miri runs the shards that were added or changed against the base
+  scripts/ci/miri-toolchain       the pinned nightly changes Miri's results, so Miri runs every shard
 Any other file under .github/, .gitea/ or scripts/ci/ is a root build file. build/module/** (the vendored build module,
 whatever the file) and scripts/ci/check_vendored_module.py run the workspace jobs in full: the Bazel job compares the copy
 with the published module.
+
+On a pull request the `changes` job runs this script as the base branch has it, before any step runs the pull request's
+code, so the pull request cannot edit its own selection. A Miri shard of the base that the pull request drops or changes
+still runs, with the base's definition, when its crate is affected.
 
 A change that only touches comments in a crate's `.rs` files leaves that crate "lint only": it runs fmt, clippy and the
 lock scanner (the `lint` job, plus a compile on Windows and under `--cfg loom`) and no test, and its dependents are not
@@ -114,7 +119,7 @@ BUILD_FILES = ("BUILD.bazel", "BUILD")
 CI_WORKFLOWS = [".github/workflows/ci.yml", ".gitea/workflows/ci.yml"]
 SHARDS_FILE = "scripts/ci/miri-shards.json"
 TOOLCHAIN_FILE = "scripts/ci/miri-toolchain"
-CI_NO_CRATES = [
+CI_FILES_NOT_ROOT_BUILD = [
     ".github/workflows/cache-warm.yml",
     ".github/workflows/wiki-sync.yml",
     ".gitea/workflows/wiki-sync.yml",
@@ -123,6 +128,9 @@ CI_NO_CRATES = [
     SHARDS_FILE,
     TOOLCHAIN_FILE,
 ]
+# What the CI runs is itself tested in full once it lands: a change here runs the workspace jobs in full, though
+# the crates alone (and Miri, which has its own rules above) select nothing for most of these files.
+CI_CODE = ["scripts/ci/*", ".github/workflows/*", ".gitea/workflows/*"]
 
 # The vendored euhedral_build module and the script that compares it with the published one: the Bazel job runs that
 # comparison, so a change to either runs the workspace jobs in full, even for a file the lists above would skip.
@@ -288,11 +296,9 @@ def affected(graph, files, workflow_is_everything=True):
         seed |= data_crates(graph, f)  # read by a crate's target, whatever else the file is
         if matches(f, VENDORED_MODULE):
             return set(graph.dirs), True, f"{f} is the vendored build module or its check"
-        if matches(f, CI_NO_CRATES):
-            continue
-        if f in CI_WORKFLOWS:
-            if workflow_is_everything:
-                return set(graph.dirs), True, f"{f} is the workflow itself: its jobs run in full"
+        if matches(f, CI_FILES_NOT_ROOT_BUILD) or f in CI_WORKFLOWS:
+            if workflow_is_everything and matches(f, CI_CODE):
+                return set(graph.dirs), True, f"{f} is part of the CI: its jobs run in full"
             continue
         crate = graph.crate_of(f)
         if crate is not None:
@@ -624,7 +630,7 @@ def shard_problems(shards):
     return problems
 
 
-def miri_selection(graph, files, shards, old_shards=(), comment_only=frozenset()):
+def miri_selection(graph, files, shards, old_shards=(), comment_only=frozenset(), tip_shards=None):
     """[(shard, why)] for the Miri shards that run for the changed `files`, in the shards' order.
 
     A shard runs because its crate is affected (the crate's files, or a root build file, or a crate it depends on), or
@@ -633,12 +639,22 @@ def miri_selection(graph, files, shards, old_shards=(), comment_only=frozenset()
     code, _ = code_files(graph, files, comment_only)
     crates, everything, reason = affected(graph, code, workflow_is_everything=False)
     old = {s["name"]: s for s in old_shards}
-    why = {s["name"]: [] for s in shards}
-    for s in shards:
+    mine = {s["name"]: s for s in shards}
+    # A shard the base tip has that the pull request dropped or changed still runs with the base's definition.
+    kept = [
+        o if o["name"] not in mine else dict(o, name=o["name"] + " (base definition)")
+        for o in (old_shards if tip_shards is None else tip_shards)
+        if mine.get(o["name"]) != o
+    ]
+    why = {s["name"]: [] for s in shards + kept}
+    for s in shards + kept:
         if s["crate"] in crates:
             why[s["name"]].append(f"{s['crate']} is affected ({reason})")
+        elif s in kept and s["crate"] not in graph.dirs:
+            why[s["name"]].append(f"{s['crate']} is not in the workspace any more: the base's shard must still pass")
         if TOOLCHAIN_FILE in files:
             why[s["name"]].append(f"{TOOLCHAIN_FILE} changed: the nightly changes Miri's results")
+    for s in shards:
         if SHARDS_FILE in files and old.get(s["name"]) != s:
             why[s["name"]].append("the shard is new or changed in " + SHARDS_FILE)
     changed_workflows = [w for w in CI_WORKFLOWS if w in files]
@@ -647,7 +663,7 @@ def miri_selection(graph, files, shards, old_shards=(), comment_only=frozenset()
         if canary:
             names = " and ".join(changed_workflows)
             why[canary[0]["name"]].append(f"canary: {names} changed, so Miri's wiring is exercised")
-    return [(s, "; ".join(why[s["name"]])) for s in shards if why[s["name"]]]
+    return [(s, "; ".join(why[s["name"]])) for s in shards + kept if why[s["name"]]]
 
 
 def miri_everything(shards, reason):
@@ -755,7 +771,7 @@ def main(argv=None):
     unknown = {s["crate"] for s in shards} - set(graph.dirs)
     if unknown:
         ap.error(f"{args.miri_shards} names crates that are not in the workspace: {sorted(unknown)}")
-    files, old_shards, quiet, lint = None, [], frozenset(), frozenset()
+    files, old_shards, tip_shards, quiet, lint = None, [], None, frozenset(), frozenset()
     if args.all:
         crates, everything, reason = set(graph.dirs), True, "everything was asked for"
         selection = miri_everything(shards, reason)
@@ -767,6 +783,7 @@ def main(argv=None):
             try:
                 files = changed_files(root, args.base, args.head, args.merge_base)
                 old_shards = shards_at(root, args.base, args.head, args.merge_base)
+                tip_shards = shards_at(root, args.base, args.head, False)
                 quiet = comment_only_files(root, args.base, args.head, args.merge_base, files)
             except subprocess.CalledProcessError as e:
                 print(f"cannot diff {args.base}..{args.head}: {e.stderr.strip()}", file=sys.stderr)
@@ -776,7 +793,7 @@ def main(argv=None):
             selection = miri_everything(shards, reason)
         else:
             crates, everything, reason, lint = classify(graph, files, quiet)
-            selection = miri_selection(graph, files, shards, old_shards, quiet)
+            selection = miri_selection(graph, files, shards, old_shards, quiet, tip_shards)
     out = outputs(graph, crates, everything, reason, selection, lint)
     lines = [f"{k}={v}" for k, v in out.items()]
     print("\n".join(lines))

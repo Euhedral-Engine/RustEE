@@ -107,6 +107,8 @@ jobs:
       # later job); any error or doubt runs the pipeline. A direct push to main is not a merge and runs it.
       - name: Skip the push that merges a pull request (gitea)
         id: merge
+        # Not on a pull request: this runs a script of the checkout, and no step of the checkout's code runs before `affected`.
+        if: github.event_name != 'pull_request'
         env:
           # The image's own interpreter, isolated, with the token in its environment: no directory of a cache on PATH.
           PATH: /usr/bin:/bin
@@ -114,6 +116,35 @@ jobs:
           API_URL: ${{ github.server_url }}/api/v1
           BEFORE: ${{ github.event.before }}
         run: /usr/bin/python3 -I scripts/ci/merge_push.py --github-output "$GITHUB_OUTPUT"
+
+      # First: no step before it runs code of the checkout, so a pull request cannot change what it selects.
+      - name: Compute the affected crates
+        id: affected
+        if: steps.merge.outputs.skip != 'true'
+        env:
+          PATH: /usr/bin:/bin
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          case "$EVENT" in
+            # Against the merge base with the PR's base branch, which is not always main (stacked PRs).
+            # The selection script is the base branch's, copied outside the checkout: the pull request cannot edit its own selection.
+            pull_request)
+              base_scripts=$(
+                /usr/bin/python3 -I -c 'import tempfile; print(tempfile.mkdtemp())')
+              /usr/bin/git show "origin/$BASE_REF:scripts/ci/affected.py" > "$base_scripts/affected.py"
+              /usr/bin/python3 -I "$base_scripts/affected.py" --root "$PWD" --miri-shards scripts/ci/miri-shards.json \
+                --base "origin/$BASE_REF" --head HEAD --merge-base --github-output "$GITHUB_OUTPUT" ;;
+            # A push to main (Gitea's twin of this file runs on it): against the commit main was at before the push.
+            push)
+              if [ -n "$BEFORE" ] && [ "${BEFORE#0000}" = "$BEFORE" ]; then
+                /usr/bin/python3 -I scripts/ci/affected.py --base "$BEFORE" --head HEAD --github-output "$GITHUB_OUTPUT"
+              else
+                /usr/bin/python3 -I scripts/ci/affected.py --all --github-output "$GITHUB_OUTPUT"
+              fi ;;
+            *) /usr/bin/python3 -I scripts/ci/affected.py --all --github-output "$GITHUB_OUTPUT" ;;
+          esac
 
       # The image's own tools, by path and PATH: this job installs no toolchain (affected.py reads the Cargo.toml files), and
       # the per-job directories first on the image's PATH are writable by earlier jobs.
@@ -130,28 +161,6 @@ jobs:
           /usr/bin/python3 -I scripts/ci/test_check_vendored_module.py
           /usr/bin/python3 -I scripts/ci/test_publish_wiki.py
           /usr/bin/python3 -I scripts/ci/test_merge_push.py
-
-      - name: Compute the affected crates
-        id: affected
-        if: steps.merge.outputs.skip != 'true'
-        env:
-          PATH: /usr/bin:/bin
-          EVENT: ${{ github.event_name }}
-          BASE_REF: ${{ github.base_ref }}
-          BEFORE: ${{ github.event.before }}
-        run: |
-          case "$EVENT" in
-            # Against the merge base with the PR's base branch, which is not always main (stacked PRs).
-            pull_request) /usr/bin/python3 -I scripts/ci/affected.py --base "origin/$BASE_REF" --head HEAD --merge-base --github-output "$GITHUB_OUTPUT" ;;
-            # A push to main (Gitea's twin of this file runs on it): against the commit main was at before the push.
-            push)
-              if [ -n "$BEFORE" ] && [ "${BEFORE#0000}" = "$BEFORE" ]; then
-                /usr/bin/python3 -I scripts/ci/affected.py --base "$BEFORE" --head HEAD --github-output "$GITHUB_OUTPUT"
-              else
-                /usr/bin/python3 -I scripts/ci/affected.py --all --github-output "$GITHUB_OUTPUT"
-              fi ;;
-            *) /usr/bin/python3 -I scripts/ci/affected.py --all --github-output "$GITHUB_OUTPUT" ;;
-          esac
 
       # A failed job stops the rest of the run at once: the run's other jobs are cancelled, which frees their queue places
       # and arbiter grants, and `ci-ok` then reports the cancelled run as failed.

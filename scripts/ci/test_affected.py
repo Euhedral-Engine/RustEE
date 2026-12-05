@@ -94,14 +94,16 @@ class Affected(unittest.TestCase):
         for f in [".gitea/CODEOWNERS", ".gitea/workflows/other.yml", ".gitea/rollover.toml"]:
             self.assertEqual(run(f), (sorted(NAMES), True), f)
 
-    def test_ci_files_that_select_no_crate(self):
+    def test_the_actionlint_configuration_selects_no_crate(self):
+        self.assertEqual(run(".github/actionlint.yaml"), ([], False))
+
+    def test_a_change_to_the_ci_scripts_or_workflows_runs_the_workspace_jobs_in_full(self):
         for f in [
+            "scripts/ci/affected.py", "scripts/ci/test_affected.py", "scripts/ci/publish_wiki.py", "scripts/ci/miri_build.py",
+            "scripts/ci/miri-shards.json", "scripts/ci/miri-toolchain", "scripts/ci/merge_push.py",
             ".github/workflows/cache-warm.yml", ".github/workflows/wiki-sync.yml", ".gitea/workflows/wiki-sync.yml",
-            ".github/actionlint.yaml", "scripts/ci/affected.py", "scripts/ci/test_affected.py",
-            "scripts/ci/publish_wiki.py", "scripts/ci/test_publish_wiki.py", "scripts/ci/miri_build.py",
-            "scripts/ci/miri-shards.json", "scripts/ci/miri-toolchain",
         ]:
-            self.assertEqual(run(f), ([], False), f)
+            self.assertEqual(run(f), (sorted(NAMES), True), f)
 
     def test_the_vendored_build_module_and_its_check_run_the_workspace_jobs(self):
         for f in ["build/module/bazel-gen/README.md", "build/module/tags.bzl", "scripts/ci/check_vendored_module.py"]:
@@ -111,8 +113,9 @@ class Affected(unittest.TestCase):
         for f in [".github/CODEOWNERS", ".github/workflows/other.yml", "scripts/ci/run.sh"]:
             self.assertEqual(run(f), (sorted(NAMES), True), f)
 
-    def test_a_ci_file_beside_a_crate_change_adds_nothing(self):
-        self.assertEqual(run("scripts/ci/miri-toolchain", "euhedral-gpu/src/a.rs"), (["gpu"], False))
+    def test_a_ci_file_beside_a_crate_change_runs_the_workspace_jobs_in_full(self):
+        self.assertEqual(run("scripts/ci/miri-toolchain", "euhedral-gpu/src/a.rs"), (sorted(NAMES), True))
+        self.assertEqual(run("scripts/ci/affected.py", "euhedral-gpu/src/a.rs"), (sorted(NAMES), True))
 
     def test_unknown_file_is_everything(self):
         self.assertTrue(run("tools/new.sh")[1])
@@ -553,7 +556,7 @@ class Miri(unittest.TestCase):
 
     def test_the_pinned_nightly_runs_every_shard_and_nothing_else_runs(self):
         self.assertEqual(self.names("scripts/ci/miri-toolchain"), ["a", "b", "c"])
-        crates, everything, reason = A.affected(G, ["scripts/ci/miri-toolchain"])
+        crates, everything, reason = A.affected(G, ["scripts/ci/miri-toolchain"], workflow_is_everything=False)
         self.assertEqual((crates, everything), (set(), False))
         self.assertIn("nightly", self.select("scripts/ci/miri-toolchain")[0][1])
 
@@ -582,6 +585,31 @@ class Miri(unittest.TestCase):
         for f in [".gitea/CODEOWNERS", ".gitea/workflows/other.yml"]:
             self.assertEqual(self.names(f), ["a", "b", "c"], f)
 
+    def test_a_shard_the_pull_request_drops_or_changes_still_runs_with_the_base_definition(self):
+        base = self.SHARDS
+        dropped = [s for s in base if s["name"] != "a"]
+        # Only "a" (crate core) is dropped: a change to core still runs it, as the base has it.
+        got = A.miri_selection(G, ["euhedral-core/src/a.rs"], dropped, base)
+        self.assertEqual(sorted(s["name"] for s, _ in got), ["a", "b"])
+        self.assertIn(base[0], [s for s, _ in got])
+        neutered = [dict(base[0], commands=["true"])] + base[1:]
+        got = A.miri_selection(G, ["euhedral-core/src/a.rs"], neutered, base)
+        self.assertIn(base[0]["commands"], [s["commands"] for s, _ in got])
+
+    def test_a_base_shard_whose_crate_the_pull_request_renamed_still_runs(self):
+        # The workspace G has no package "old": the pull request renamed it and pointed its own shard at the new name.
+        base = self.SHARDS + [{"name": "x", "crate": "old", "seeds": 1, "commands": ["-p old t"]}]
+        mine = self.SHARDS + [{"name": "x", "crate": "kore", "seeds": 1, "commands": ["-p kore matches_nothing"]}]
+        got = A.miri_selection(G, ["euhedral-gpu/src/a.rs"], mine, base)
+        self.assertIn(["-p old t"], [s["commands"] for s, _ in got])
+
+    def test_the_shards_kept_are_the_base_tips_not_the_merge_bases(self):
+        merge_base = [self.SHARDS[1], self.SHARDS[2]]
+        tip = self.SHARDS
+        dropped = merge_base
+        got = A.miri_selection(G, ["euhedral-core/src/a.rs"], dropped, merge_base, frozenset(), tip)
+        self.assertIn("a", [s["name"] for s, _ in got])
+
     def test_the_workflow_without_a_canary_runs_no_shard(self):
         shards = [{k: v for k, v in s.items() if k != "canary"} for s in self.SHARDS]
         self.assertEqual(A.miri_selection(G, [".github/workflows/ci.yml"], shards, shards), [])
@@ -598,7 +626,7 @@ class Miri(unittest.TestCase):
     def test_the_shards_file_adds_to_what_the_crates_select(self):
         changed = [self.SHARDS[0], dict(self.SHARDS[1], seeds=16), self.SHARDS[2]]
         names = self.names("scripts/ci/miri-shards.json", "euhedral-core/src/a.rs", old=changed)
-        self.assertEqual(names, ["a", "b"])
+        self.assertEqual(names, ["a", "b", "b (base definition)"])
         why = dict((s["name"], w) for s, w in self.select("scripts/ci/miri-shards.json", "euhedral-gpu/src/x.rs", old=changed))
         self.assertEqual(list(why), ["b"])
         self.assertIn("new or changed", why["b"])
