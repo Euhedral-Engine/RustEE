@@ -10,11 +10,9 @@ use euhedral_memory::cuda::{CuEvent, CuStream, Device, STREAM_NON_BLOCKING};
 
 use crate::handles::HandlePool;
 use crate::kept::Kept;
-use crate::retire::{RetireSink, Retirements};
+use crate::retire::Retirements;
 use crate::spans::{Span, SpanBook};
-use crate::{
-    GpuError, POISONED_STATUS, RetireListener, RetireTicket, Stream, StreamOptions, StreamPriority,
-};
+use crate::{GpuError, POISONED_STATUS, RetireTicket, Stream, StreamOptions, StreamPriority};
 
 use super::{CudaEnqueue, CudaGpu, from_cuda, note_unrecoverable};
 use crate::hold::Frozen;
@@ -165,11 +163,6 @@ pub struct CudaQueue {
     /// The rings of the lanes the opening call made, at their lane ids; the ids below the call's first lane are
     /// `None`. An await accepts only these lanes' markers.
     lanes: Arc<[Option<Arc<LaneRing>>]>,
-    /// The callback's end of the stream's retirement queue. Its address is the callbacks' user data, so it must outlive
-    /// every callback the stream armed. The stream's drop waits for them (`cuStreamSynchronize`); if that wait cannot
-    /// complete (the context is lost, or the wait fails) and retirements are still outstanding, the drop leaks one
-    /// reference to this shared side, so the sink is never freed under a callback that is still to run.
-    sink: RetireSink,
     /// The private streams of this lane, stocked: a worker takes one to replay a graph or to capture on, uses it alone,
     /// and gives it back (see [`Fork`]).
     forks: HandlePool,
@@ -210,10 +203,6 @@ unsafe impl Send for CudaQueue {}
 unsafe impl Sync for CudaQueue {}
 
 impl CudaQueue {
-    pub(crate) fn sink(&self) -> &RetireSink {
-        &self.sink
-    }
-
     /// A private stream of this lane: one of the stock, else a new one. The context is current. Give it back with
     /// [`give_fork`](Self::give_fork).
     pub(crate) fn take_fork(&self) -> Result<Box<Fork>, GpuError> {
@@ -526,7 +515,7 @@ impl Drop for LaneFork<'_> {
 /// work, so no marker the caller can wait on covers it, and the caller would conclude the work ended and free what it
 /// reads. Nothing here can wait (no `cuStreamSynchronize`), so the device is marked unrecoverable (later work is
 /// refused), the stream is never given back or destroyed, and `kept` (a clone of what the work reads, if any) is
-/// forgotten: those values are leaked on purpose, as `CudaQueue`'s drop leaks the sink it cannot prove idle.
+/// forgotten: those values are leaked on purpose.
 pub(crate) fn strand_fork(gpu: &CudaGpu, fork: Box<Fork>, err: &GpuError, kept: Frozen) {
     note_unrecoverable(&gpu.poison, err);
     std::mem::forget(fork);
@@ -609,7 +598,7 @@ pub struct CudaStream {
     pub(crate) queue: Arc<CudaQueue>,
     /// The stream a recording captures this stream's work on, made on first use.
     pub(crate) shadow: Option<CuStream>,
-    /// The owner's end of the retirement queue, and the retirements armed.
+    /// The numbers of the retirements armed.
     pub(crate) retire: Retirements,
     pub(crate) kept: Kept,
     /// The ring of timed spans: its slots, and the timing events behind them.
@@ -678,7 +667,6 @@ impl CudaStream {
             let lane = LaneId(u16::try_from(first + i).expect("at most 64 lanes"));
             let ring = rings[i].clone();
             let ring_id = ring.id;
-            let (retire, sink) = Retirements::new(ring.id, lane);
             streams.push(CudaStream {
                 gpu: gpu.clone(),
                 id: ring.id,
@@ -691,14 +679,13 @@ impl CudaStream {
                     lane,
                     raw,
                     lanes: lanes.clone(),
-                    sink,
                     forks: HandlePool::new(FORKS_STOCKED),
                     forks_made: std::sync::atomic::AtomicUsize::new(0),
                     #[cfg(feature = "test-hooks")]
                     fail_join: std::sync::atomic::AtomicBool::new(false),
                 }),
                 shadow: None,
-                retire,
+                retire: Retirements::default(),
                 kept: Kept::default(),
                 spans: SpanBook::new(ring_id, options[i].spans),
                 span_events: SpanEvents::new(device, options[i].spans)?,
@@ -728,16 +715,6 @@ impl CudaStream {
         self.queue.await_now(target, marker)
     }
 
-    /// Arms a retirement: the callback is enqueued first, and registered once the driver accepted it.
-    fn arm(&mut self, listener: Option<Box<dyn RetireListener>>) -> Result<(), GpuError> {
-        self.gpu.poison.check()?;
-        let gpu = self.gpu.clone();
-        let _c = gpu.device().enter().map_err(from_cuda)?;
-        self.arm_callback()?;
-        self.retire.register(listener);
-        Ok(())
-    }
-
     /// The stream's own driver stream. (A test hook: a library is never lent it.)
     #[cfg(feature = "test-hooks")]
     pub fn raw_stream_for_tests(&self) -> CuStream {
@@ -750,31 +727,18 @@ impl CudaStream {
     }
 }
 
-/// How many shared sides were leaked by streams that could not wait for their callbacks (test builds only).
-#[cfg(feature = "test-hooks")]
-static LEAKED_SHARED_SIDES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// A test hook (feature `test-hooks`): how many stream drops leaked their shared side.
-#[cfg(feature = "test-hooks")]
-pub fn leaked_shared_sides() -> u64 {
-    LEAKED_SHARED_SIDES.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 impl Drop for CudaStream {
     /// A shutdown call: it waits for the stream's work, and every callback it armed, to end.
     fn drop(&mut self) {
-        let mut waited = false;
         if let Ok(_c) = self.gpu.device().enter() {
             let f = &self.gpu.device().driver.fns;
             // SAFETY: streams made by this value, no longer in use; the context is current.
-            let (a, b) = unsafe {
-                (
-                    (f.stream_synchronize)(self.raw),
-                    self.shadow
-                        .map_or(0, |shadow| (f.stream_synchronize)(shadow)),
-                )
-            };
-            waited = a == 0 && b == 0;
+            unsafe {
+                (f.stream_synchronize)(self.raw);
+                if let Some(shadow) = self.shadow {
+                    (f.stream_synchronize)(shadow);
+                }
+            }
             self.kept.clear();
             // The driver stream itself belongs to the shared queue, which destroys it with its last handle.
             // SAFETY: as above.
@@ -783,15 +747,6 @@ impl Drop for CudaStream {
                     (f.stream_destroy)(shadow);
                 }
             }
-        }
-        if !waited && self.retire.callbacks_pending() {
-            // The wait did not complete (the context is lost, or a sticky fault made it return at once) while a callback
-            // armed here is still to arrive (more retirements armed than statuses seen, counting those reported as
-            // poisoned before their callbacks came), and each pushes into the shared side's sink. Keep that side alive
-            // for good: a leaked reference is the price of never freeing the sink under a callback.
-            std::mem::forget(self.queue.clone());
-            #[cfg(feature = "test-hooks")]
-            LEAKED_SHARED_SIDES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 }
@@ -919,14 +874,6 @@ impl Stream for CudaStream {
         self.await_now(self.raw, marker)
     }
 
-    fn notify_retired(&mut self, listener: Box<dyn RetireListener>) -> Result<(), GpuError> {
-        self.arm(Some(listener))
-    }
-
-    fn arm_retirement(&mut self) -> Result<(), GpuError> {
-        self.arm(None)
-    }
-
     fn arm_retirement_into(&mut self, slot: &Arc<RetireSlot>) -> Result<u64, GpuError> {
         if self.gpu.poison.get().is_some() {
             slot.arrive(POISONED_STATUS);
@@ -936,20 +883,6 @@ impl Stream for CudaStream {
             self.queue.arm_slot(slot)?;
         }
         Ok(self.retire.handoff())
-    }
-
-    fn poll_retired(&mut self) -> Option<RetireTicket> {
-        let poisoned = self.gpu.poison.get().is_some();
-        let ticket = self.retire.poll(poisoned);
-        if self.retire.take_desync() {
-            self.gpu
-                .fail_invalid("a retirement outcome arrived that no one had armed");
-        }
-        ticket
-    }
-
-    fn outstanding_tickets(&self) -> usize {
-        self.retire.outstanding_tickets()
     }
 
     fn confirm_retired(&mut self, ticket: RetireTicket) -> Option<GpuError> {

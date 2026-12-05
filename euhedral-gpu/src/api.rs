@@ -6,20 +6,19 @@
 //! - [`Enqueue`]: what a submission can do: launches, copies, memsets.
 //! - [`Module`] and [`Kernel`]: code loaded at run time, from source or from a prebuilt image.
 //! - [`Sequence`] and [`Graph`]: a recurring sequence, recorded once and replayed.
-//! - [`RetireListener`]: told, once, that the work submitted so far has retired.
 //!
 //! The traits use associated types, not trait objects, so a backend costs no indirection and no allocation per call.
 //!
 //! **Ownership replaces locking.** A stream is split in two:
 //! - the **queue** (`DeviceQueue`: `id`, `completed`, `name`) is shared and `Sync`, held by the `LanePool`; it reads atomics and never waits;
 //! - the **submitter** (`Stream`) is `Send` and not `Sync`: it has exactly one owner, and everything that enqueues
-//!   (`submit`, `mark`, `await_marker`, `notify_retired`, `confirm_retired`, and a graph's `replay`) takes `&mut`.
+//!   (`submit`, `mark`, `await_marker`, `arm_retirement_into`, `confirm_retired`, and a graph's `replay`) takes `&mut`.
 //!   Exclusivity is the borrow checker's, so there is no lock to take or to wait on, and a call on a stream from
 //!   inside its own `submit` closure does not compile.
 //!
 //! A lane can also be **shared**: [`Stream::shared`] is the handle (a [`Lane`]) that any worker submits to through `&self`,
 //! as a stage of a stage graph does. The owner's `&mut` calls and the lane's `&self` calls make markers by the same
-//! lock-free protocol, so the two may coexist. A shared lane keeps no values and has no retirement channel: each
+//! lock-free protocol, so the two may coexist. A shared lane keeps no values: each
 //! retirement armed on it names the slot its callback fills ([`LaneControl::notify_retired`]), and what a stage's work
 //! reads is held by the stage, released in its `retired` hook.
 //!
@@ -219,38 +218,12 @@ pub trait Stream: Send + Sized + 'static {
     /// `Err(Invalid)`; it is never treated as already done.
     fn await_marker(&mut self, marker: Marker) -> Result<(), GpuError>;
 
-    /// Arms a retirement after the work submitted so far: `listener` is told **exactly once**, inside the owning
-    /// source's [`poll_retired`](Self::poll_retired) call (on whichever worker runs its `request` or `pull`), in the
-    /// order the retirements were armed. On a stream or context fault, the armed retirement still delivers its
-    /// callback/completion carrying the non-zero device error status (or [`POISONED_STATUS`] if the device was already
-    /// observed poisoned) rather than hanging unanswered. The backend's callback only queues the outcome (it makes no
-    /// driver call, frees and allocates nothing); the listener is made and dropped inside the owner's calls.
-    fn notify_retired(&mut self, listener: Box<dyn RetireListener>) -> Result<(), GpuError>;
-
-    /// Arms a retirement after the work submitted so far, without a listener: its ticket comes back **exactly once**
-    /// from [`poll_retired`](Self::poll_retired), carrying `0` on success, the non-zero device error status on a
-    /// stream or context fault, or [`POISONED_STATUS`] once the device is observed poisoned, rather than hanging
-    /// unanswered.
-    fn arm_retirement(&mut self) -> Result<(), GpuError>;
-
-    /// Arms a retirement after the work submitted so far whose callback fills `slot` instead of this stream's
-    /// retirement queue, and returns its number on this stream (a ticket's [`seq`](RetireTicket::seq)). A device
-    /// already observed poisoned fills the slot at once with [`POISONED_STATUS`]. If arming fails, nothing is armed.
+    /// Arms a retirement after the work submitted so far whose callback fills `slot`, and returns its number on this
+    /// stream (a ticket's [`seq`](RetireTicket::seq)). This gives no ticket, so it never releases values kept with
+    /// `Enqueue::keep`; a stream that keeps values uses [`retire_into`](crate::retire_into). A device already
+    /// observed poisoned fills the slot at once with [`POISONED_STATUS`]. If arming fails, nothing is armed.
     /// This is what [`retire_into`](crate::retire_into) uses.
     fn arm_retirement_into(&mut self, slot: &Arc<RetireSlot>) -> Result<u64, GpuError>;
-
-    /// Drains the stream's retirement queue, which the backend's callbacks fill. Each listener of an arrived
-    /// retirement is told here, once, in order; the first retirement armed with [`arm_retirement`](Self::arm_retirement)
-    /// returns its ticket. `None` when nothing more arrived. Every armed retirement completes exactly once: on a
-    /// stream or context fault the callback delivers the non-zero device error status, and once the device is observed
-    /// poisoned any retirements still outstanding are reported with [`POISONED_STATUS`] (with late callbacks dropped),
-    /// so nothing is stranded.
-    fn poll_retired(&mut self) -> Option<RetireTicket>;
-
-    /// How many retirements armed with [`arm_retirement`](Self::arm_retirement) have not returned their ticket from
-    /// [`poll_retired`](Self::poll_retired) yet. [`retire_into`](crate::retire_into) refuses a stream with any
-    /// outstanding.
-    fn outstanding_tickets(&self) -> usize;
 
     /// Opens a timed span: the device time of the work submitted from here to the matching [`span_end`](Self::span_end).
     /// The span's start is recorded behind the work submitted so far. `Err(Busy)` (retry; this never waits) when every
@@ -790,25 +763,13 @@ pub trait Graph: Send + fmt::Debug + 'static {
     ) -> Result<(), GpuError>;
 }
 
-/// Told **exactly once** that an armed retirement completed, whether the work succeeded (`ticket.ok()`), failed with
-/// a stream or context device error status, or was settled with [`POISONED_STATUS`] after the device was observed
-/// poisoned—an armed retirement never hangs unanswered on a device fault.
-///
-/// The listener is made, told and dropped inside the owning source's calls, in [`Stream::poll_retired`]; the backend's
-/// callback thread never touches it. So it may do what the source may do in its `request` or `pull`, and it runs
-/// there: keep it short.
-pub trait RetireListener: Send + 'static {
-    /// Runs exactly once per armed retirement, inside the owning source's [`Stream::poll_retired`].
-    fn retired(self: Box<Self>, ticket: RetireTicket);
-}
-
 /// The status of a retirement that never reached the device: the device was poisoned first.
 pub const POISONED_STATUS: i32 = -1;
 
 /// A retirement: which stream armed it, the retirement's number on it, and how the work before it ended.
 ///
-/// Each armed retirement delivers exactly one ticket carrying `0` on success, the backend's non-zero device error
-/// status on a stream or context fault, or [`POISONED_STATUS`] when settled after the device was observed poisoned.
+/// A retirement on the faulting stream carries `0` on success or the backend's non-zero device error status; one
+/// settled after the device was declared dead or observed poisoned carries [`POISONED_STATUS`].
 /// Only a backend makes tickets. A ticket settles only on the stream that armed it
 /// ([`Stream::confirm_retired`]); a ticket of another stream is refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -20,21 +20,13 @@ use std::time::{Duration, Instant};
 
 use euhedral_gpu::cuda::{CudaGpu, CudaModule, CudaStream};
 use euhedral_gpu::{
-    Args, CompileOptions, Gpu, GpuError, LaneEnqueue, Launch, Module, RetireListener, RetireTicket,
-    Stream, StreamOptions, retire_into, retire_pool_spec,
+    Args, CompileOptions, Gpu, GpuError, LaneEnqueue, Launch, Module, Stream, StreamOptions,
+    retire_into, retire_pool_spec,
 };
 use euhedral_graph::WorkPool;
 
 const OPS: &str = include_str!("kernels/ops.cu");
 const OPS_PTX: &[u8] = include_bytes!("kernels/ops.ptx");
-
-struct Record(Arc<Mutex<Vec<RetireTicket>>>);
-
-impl RetireListener for Record {
-    fn retired(self: Box<Self>, ticket: RetireTicket) {
-        self.0.lock().unwrap().push(ticket);
-    }
-}
 
 fn wait_until(limit: Duration, mut condition: impl FnMut() -> bool) -> bool {
     let start = Instant::now();
@@ -69,7 +61,7 @@ fn a_device_fault_surfaces_through_confirm_retired_and_poisons_the_device() {
     let (pool, mut s) = gpu
         .open_lanes(&["a", "b"], StreamOptions::default())
         .unwrap();
-    let seen = Arc::new(Mutex::new(Vec::new()));
+    let retirer = inbox::Retirer::new(&pool);
     // Everything is submitted while the spin runs, before the fault happens.
     s[0].submit(|q| {
         // SAFETY: `spin` touches no memory. `poke` writes through an address that is not mapped: the deliberate
@@ -85,14 +77,15 @@ fn a_device_fault_surfaces_through_confirm_retired_and_poisons_the_device() {
     })
     .unwrap();
     let after_poke = s[0].mark().unwrap();
-    s[0].notify_retired(Box::new(Record(seen.clone()))).unwrap();
-    s[1].await_marker(after_poke).unwrap();
+    // The retirement on the faulting stream is armed before the fault can land.
+    retirer.arm(s.remove(0));
+    s[0].await_marker(after_poke).unwrap();
     let continuations =
         Arc::new(WorkPool::unattached(retire_pool_spec::<CudaStream, ()>(&pool, 1)).unwrap());
     let inbox = inbox::pool_inbox(&continuations);
     let confirmed = Arc::new(Mutex::new(Vec::new()));
     // Lane b's submitter travels with its continuation, which also tries to use the faulted device.
-    let b = s.remove(1);
+    let b = s.remove(0);
     assert!(
         retire_into(b, &continuations, None, {
             let confirmed = confirmed.clone();
@@ -108,13 +101,15 @@ fn a_device_fault_surfaces_through_confirm_retired_and_poisons_the_device() {
         .is_ok()
     );
 
-    // The listener runs once, with the device's error.
+    // The retirement on the faulting stream arrives once, with the device's error.
+    let mut settled = Vec::new();
     assert!(wait_until(Duration::from_secs(10), || {
-        s[0].poll_retired();
-        !seen.lock().unwrap().is_empty()
+        settled.extend(retirer.settled());
+        !settled.is_empty()
     }));
-    let ticket = seen.lock().unwrap()[0];
-    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert_eq!(settled.len(), 1);
+    let (a, ticket) = settled.remove(0);
+    s.insert(0, a);
     assert!(!ticket.ok());
     assert_eq!(ticket.status(), 700);
     // The ticket's status is the driver's report of the fault. Confirming it poisons the device if nothing has, and
@@ -140,10 +135,6 @@ fn a_device_fault_surfaces_through_confirm_retired_and_poisons_the_device() {
         Err(GpuError::Poisoned(_))
     ));
     assert!(matches!(s[0].mark(), Err(GpuError::Poisoned(_))));
-    assert!(matches!(
-        s[0].notify_retired(Box::new(Record(seen.clone()))),
-        Err(GpuError::Poisoned(_))
-    ));
     // Nothing is stranded: every marker reads as reached.
     assert!(pool.reached(after_poke));
     assert_eq!(s[0].queue().completed(), after_poke.value);
