@@ -133,6 +133,8 @@ struct Gate {
     stop_at: Mutex<Option<u64>>,
     holding: Condvar,
     held: AtomicBool,
+    /// Makes the push that follows the release panic instead of delivering the frame.
+    fail_on_release: AtomicBool,
     /// The frames pushed while the pushing thread was inside a hot scope.
     pushed_hot: AtomicU64,
 }
@@ -153,6 +155,10 @@ impl Gate {
     fn open(&self) {
         *lock(&self.stop_at) = None;
         self.holding.notify_all();
+    }
+
+    fn fail_on_release(&self) {
+        self.fail_on_release.store(true, Ordering::Release);
     }
 
     fn is_holding(&self) -> bool {
@@ -180,6 +186,10 @@ impl LatticeReceiver for Gate {
         }
         self.held.store(false, Ordering::Release);
         drop(stop_at);
+        assert!(
+            !self.fail_on_release.load(Ordering::Acquire),
+            "the receiver fails on frame {id}"
+        );
         lock(&self.received).push(id);
     }
 
@@ -669,6 +679,48 @@ fn a_worker_that_cannot_reset_in_time_fails_the_reset() {
     let message = message.downcast_ref::<String>().unwrap();
     assert!(message.contains("timed out resetting"), "{message}");
     fixture.receiver.open();
+}
+
+#[test]
+fn a_worker_that_ends_while_a_trial_reset_waits_lets_the_reset_clear() {
+    struct OpenOnDrop<'a>(&'a Gate);
+    impl Drop for OpenOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.open();
+        }
+    }
+
+    let Some(fixture) = Fixture::single() else {
+        return;
+    };
+    let fixture = fixture.started();
+    let fragment = &fixture.fragment;
+    fixture.receiver.stop_at(0);
+    fixture.edge.push_downstream(unordered(0, u64::MAX));
+    wait_until("the worker to hold frame 0", || {
+        fixture.receiver.is_holding()
+    });
+    for id in 1..6 {
+        fixture.edge.push_downstream(unordered(id, 0));
+    }
+    // Opening the gate makes the worker's loop panic, so it ends without acknowledging the reset.
+    fixture.receiver.fail_on_release();
+
+    let cleared = thread::scope(|scope| {
+        let open = OpenOnDrop(&fixture.receiver);
+        let reset = scope.spawn(|| fragment.reset(Instant::now() + PATIENCE));
+        wait_until("the reset to be requested", || {
+            fragment.reset_requested.load(Ordering::Acquire) > 0 || reset.is_finished()
+        });
+        drop(open);
+        reset.join().unwrap()
+    });
+
+    assert_eq!(
+        cleared, 5,
+        "the frames queued behind the frame that ended the worker"
+    );
+    assert!(fragment.is_drained());
 }
 
 #[test]
