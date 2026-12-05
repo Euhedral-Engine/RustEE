@@ -373,6 +373,12 @@ class CommentOnly(unittest.TestCase):
         self.edit("euhedral-net/src/lib.rs", "// plain note", "// other note")
         self.assertIn("net", self.classify()[0])
 
+    def test_an_include_that_ends_the_file_name_in_its_last_piece_names_the_file(self):
+        self.committed("euhedral-core/src/lock_scanner.rs", "// note\nfn h() {}\n")
+        self.committed("euhedral-core/src/i.rs", 'include!(concat!("lock_", "scanner.rs"));\n')
+        self.edit("euhedral-core/src/lock_scanner.rs", "// note", "// other")
+        self.assertIn("core", self.classify()[0])
+
     def test_a_trailing_comment_on_a_code_line_is_code(self):
         self.edit("euhedral-core/src/lib.rs", "x + 1 // trailing", "x + 1 // changed")
         self.assertIn("core", self.classify()[0])
@@ -702,15 +708,17 @@ class Manifests(unittest.TestCase):
         self.assertEqual((g.dirs, g.deps), ({"x": "tools/x", "y": "y"}, {"x": {"y"}, "y": set()}))
 
     def test_a_workspace_it_cannot_read_is_an_error_not_a_guess(self):
+        plain = '[dependencies]\na = { path = "../a" }\n'
+        inherited = '[dependencies]\na = { workspace = true }\n'
         self.member("a")
-        self.member("b", body='[dependencies]\na = { workspace = true }\n')
-        for name, members, extra in [
-            ("a member glob", ["*"], ""),
-            ("workspace dependencies", ["a", "b"], '[workspace.dependencies]\na = { path = "a" }\n'),
-            ("an inherited dependency", ["a", "b"], ""),
-            ("no members", [], ""),
+        for name, members, extra, body in [
+            ("a member glob", ["*"], "", plain),
+            ("workspace dependencies", ["a", "b"], '[workspace.dependencies]\na = { path = "a" }\n', plain),
+            ("an inherited dependency", ["a", "b"], "", inherited),
+            ("no members", [], "", plain),
         ]:
             with self.subTest(name):
+                self.member("b", body=body)
                 self.workspace(members, extra)
                 with self.assertRaises(ValueError):
                     A.Graph.load(self.tmp.name)

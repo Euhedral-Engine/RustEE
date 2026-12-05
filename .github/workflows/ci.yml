@@ -176,7 +176,7 @@ jobs:
 
       # The Windows runners only build and test, so Windows-only code is linted here, for the target, with the flags above.
       # euhedral-net's default features build a C library that needs a Windows C compiler: it is linted with the features
-      # that need none (the dead-code lint is off there, as the features that are off leave code unused).
+      # that need none.
       - name: Clippy, Windows target
         if: runner.os == 'Linux'
         env:
@@ -197,8 +197,24 @@ jobs:
             esac
           done
           if [ "$net" = true ]; then
-            cargo clippy --target x86_64-pc-windows-gnu -p euhedral-net --no-default-features --features http2 --all-targets -- -D warnings -A dead_code
+            cargo clippy --target x86_64-pc-windows-gnu -p euhedral-net --no-default-features --features http2 --all-targets -- -D warnings
           fi
+
+      # An unresolved link or a bad doc attribute is an error here (the doc lints are not clippy's). A comment-only change
+      # gets the same check in `lint`.
+      - name: Rustdoc
+        if: runner.os == 'Linux'
+        env:
+          RUSTDOCFLAGS: -D warnings
+          CRATES: ${{ needs.changes.outputs.crates }}
+        run: |
+          read -ra affected <<<"$AFFECTED"
+          cargo doc --no-deps "${affected[@]}"
+          for crate in euhedral-memory euhedral-gpu; do
+            case " $CRATES " in
+              *" $crate "*) cargo doc --no-deps -p "$crate" --features cuda ;;
+            esac
+          done
 
       - name: Test
         run: |
@@ -349,7 +365,7 @@ jobs:
             esac
           done
           if [ "$net" = true ]; then
-            cargo clippy --target x86_64-pc-windows-gnu -p euhedral-net --no-default-features --features http2 --all-targets -- -D warnings -A dead_code
+            cargo clippy --target x86_64-pc-windows-gnu -p euhedral-net --no-default-features --features http2 --all-targets -- -D warnings
           fi
 
       - name: Workspace lock scanner

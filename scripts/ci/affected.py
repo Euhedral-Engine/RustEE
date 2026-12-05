@@ -546,7 +546,13 @@ def include_text(root, head):
 
 def includes_file(calls, name):
     """Whether a literal of one of the include `calls` ends in the file name `name`, with or without a directory."""
-    return any(lit == name or lit.endswith("/" + name) for _, literals in calls for lit in literals)
+    for argument, literals in calls:
+        if any(lit == name or lit.endswith("/" + name) for lit in literals):
+            return True
+        # `concat!("lock_", "scanner.rs")` spells the name from pieces: the last piece being its end may be the name.
+        if "concat!" in argument and literals and name.endswith(literals[-1]):
+            return True
+    return False
 
 
 def hides_include_names(calls):
@@ -711,8 +717,8 @@ def outputs(graph, crates, everything, reason, selection=(), lint=()):
 
 
 def changed_files(root, base, head, three_dot):
-    cmd = [GIT, "diff", "--name-only", "--no-renames", f"{base}{'...' if three_dot else '..'}{head}"]
-    out = subprocess.run(cmd, cwd=root, check=True, capture_output=True, text=True).stdout
+    span = f"{base}{'...' if three_dot else '..'}{head}"
+    out = subprocess.run([GIT, "diff", "--name-only", "--no-renames", span], cwd=root, check=True, capture_output=True, text=True).stdout
     return [line for line in out.splitlines() if line]
 
 

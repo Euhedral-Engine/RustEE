@@ -51,6 +51,9 @@ env:
 jobs:
   changes:
     runs-on: arbiter-docker
+    defaults:
+      run:
+        shell: /usr/bin/bash --noprofile --norc -eo pipefail {0}
     env:
       ARBITER_ARGS: "--threads 2 --mem 8G"
       ARBITER_EST: "120"
@@ -76,10 +79,27 @@ jobs:
       lint_packages: ${{ steps.merge.outputs.lint_packages || steps.affected.outputs.lint_packages }}
       lint_crates: ${{ steps.merge.outputs.lint_crates || steps.affected.outputs.lint_crates }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-          fetch-depth: 0
+      # No action runs here: `actions/checkout` starts `node` by name, and the image's PATH starts with directories an earlier
+      # job can write, so a planted `node` would hold the token. The token reaches git for these commands as a header, which
+      # is not stored in the clone's configuration, and no redirect is followed. Every branch is fetched (the diff is against
+      # the base branch's merge base), and the commit is the one the run is for: refused if its ref has moved since.
+      - name: Check out the commit (gitea)
+        env:
+          PATH: /usr/bin:/bin
+          FORGE_URL: ${{ github.server_url }}
+          FORGE_TOKEN: ${{ github.token }}
+          THIS_REPO: ${{ github.repository }}
+          THIS_REF: ${{ github.ref }}
+          THIS_SHA: ${{ github.sha }}
+        run: |
+          test -n "$FORGE_URL" || { echo "the server URL is unset"; exit 1; }
+          auth=$(printf 'x-access-token:%s' "$FORGE_TOKEN" | /usr/bin/base64 -w0)
+          /usr/bin/git init -q .
+          GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0="http.$FORGE_URL/.extraHeader" GIT_CONFIG_VALUE_0="Authorization: Basic $auth" \
+            GIT_CONFIG_KEY_1=http.followRedirects GIT_CONFIG_VALUE_1=false \
+            /usr/bin/git fetch -q "$FORGE_URL/$THIS_REPO.git" "+refs/heads/*:refs/remotes/origin/*" "+$THIS_REF:refs/remotes/this/run"
+          test "$(/usr/bin/git rev-parse refs/remotes/this/run)" = "$THIS_SHA" || { echo "the ref $THIS_REF is no longer at $THIS_SHA"; exit 1; }
+          /usr/bin/git checkout -q --detach refs/remotes/this/run
 
       # Decides, before anything is installed, whether this push only merges a pull request that passed CI (the forge names
       # it, the merge commit has the previous main and the pull request head as its parents and adds nothing to their
@@ -96,7 +116,7 @@ jobs:
         run: /usr/bin/python3 -I scripts/ci/merge_push.py --github-output "$GITHUB_OUTPUT"
 
       # The image's own tools, by path and PATH: this job installs no toolchain (affected.py reads the Cargo.toml files), and
-      # /cache, first on the image's PATH, is writable by earlier jobs.
+      # the per-job directories first on the image's PATH are writable by earlier jobs.
       - name: Test the scripts
         if: steps.merge.outputs.skip != 'true'
         env:
@@ -241,7 +261,7 @@ jobs:
 
       # The Windows runners only build and test, so Windows-only code is linted here, for the target, with the flags above.
       # euhedral-net's default features build a C library that needs a Windows C compiler: it is linted with the features
-      # that need none (the dead-code lint is off there, as the features that are off leave code unused).
+      # that need none.
       - name: Clippy, Windows target
         if: runner.os == 'Linux'
         env:
@@ -262,8 +282,24 @@ jobs:
             esac
           done
           if [ "$net" = true ]; then
-            cargo clippy --target x86_64-pc-windows-gnu -p euhedral-net --no-default-features --features http2 --all-targets -- -D warnings -A dead_code
+            cargo clippy --target x86_64-pc-windows-gnu -p euhedral-net --no-default-features --features http2 --all-targets -- -D warnings
           fi
+
+      # An unresolved link or a bad doc attribute is an error here (the doc lints are not clippy's). A comment-only change
+      # gets the same check in `lint`.
+      - name: Rustdoc
+        if: runner.os == 'Linux'
+        env:
+          RUSTDOCFLAGS: -D warnings
+          CRATES: ${{ needs.changes.outputs.crates }}
+        run: |
+          read -ra affected <<<"$AFFECTED"
+          cargo doc --no-deps "${affected[@]}"
+          for crate in euhedral-memory euhedral-gpu; do
+            case " $CRATES " in
+              *" $crate "*) cargo doc --no-deps -p "$crate" --features cuda ;;
+            esac
+          done
 
       # Each distinct package set, profile, feature set and RUSTFLAGS is its own build, so every later step would compile
       # its own. This step builds each once, with the arguments the steps below use, and those only run the test binaries
@@ -452,7 +488,7 @@ jobs:
             esac
           done
           if [ "$net" = true ]; then
-            cargo clippy --target x86_64-pc-windows-gnu -p euhedral-net --no-default-features --features http2 --all-targets -- -D warnings -A dead_code
+            cargo clippy --target x86_64-pc-windows-gnu -p euhedral-net --no-default-features --features http2 --all-targets -- -D warnings
           fi
 
       - name: Workspace lock scanner
@@ -795,7 +831,7 @@ jobs:
       # Outside the workspace, so the checked tree is this repository's alone. The job's own token reaches git for this
       # one command as a header, as in the `windows` job: not written to any git configuration, not printed, no redirect
       # followed. Every step that runs forge's code or holds the token takes its tools from the image's system
-      # directories only: /cache comes first on the image's PATH and an earlier pull request's job can write it.
+      # directories only: the per-job directories come first on the image's PATH and an earlier pull request's job can write them.
       - name: Fetch forge's main (gitea)
         env:
           FORGE_URL: ${{ vars.FORGE_URL }}

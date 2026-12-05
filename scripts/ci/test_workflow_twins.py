@@ -85,6 +85,7 @@ def runs(doc, job):
 # The one condition Gitea's `changes` steps carry that GitHub's do not: the push merging a pull request skips them.
 MERGE_SKIP_IF = "steps.merge.outputs.skip != 'true'"
 MERGE_STEP = "Skip the push that merges a pull request (gitea)"
+CHECKOUT_STEP = "Check out the commit (gitea)"
 MISE_TOOLCHAIN_STEP = "Install the toolchain pinned in mise.toml (gitea)"
 MIRI_TOOLCHAIN_STEP = "Install the pinned nightly toolchain with Miri"
 MIRI_BUILD_STEP = "Build Miri's sysroot and the tests"
@@ -752,7 +753,7 @@ class Gitea(unittest.TestCase):
 
     def test_every_job_has_exactly_these_keys_and_conditions(self):
         keys = {
-            "changes": {"runs-on", "env", "outputs", "steps"},
+            "changes": {"runs-on", "defaults", "env", "outputs", "steps"},
             "workflows": {"if", "runs-on", "env", "steps"},
             "workspace": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "lint": {"needs", "if", "runs-on", "defaults", "env", "steps"},
@@ -796,8 +797,8 @@ class Gitea(unittest.TestCase):
             "BEFORE": "${{ github.event.before }}",
         })
         self.assertTrue(changes[decision]["run"].startswith("/usr/bin/python3 -I "))
-        # Only checkout comes before it; every later step waits on the decision, and `any` is `false` when it skips.
-        self.assertEqual([s for s in changes[:decision] if "uses" not in s], [])
+        # Only the checkout comes before it; every later step waits on the decision, and `any` is `false` when it skips.
+        self.assertEqual(names[:decision], [CHECKOUT_STEP])
         for s in changes[decision + 1:]:
             self.assertEqual(s.get("if"), MERGE_SKIP_IF, s.get("name"))
         # A skip publishes every output as a run affecting nothing does: the `merge` step's value, else `affected`'s.
@@ -921,7 +922,7 @@ class Gitea(unittest.TestCase):
         # the `cargo clippy` lines of the CUDA steps dropped.
         linux_only = {
             "Format", "Clippy", "Clippy (production libraries, no dev features)", "Workspace lock scanner",
-            "Clippy, CUDA backend", "Clippy, Windows target", "Add the Windows target (gitea)",
+            "Clippy, CUDA backend", "Clippy, Windows target", "Rustdoc", "Add the Windows target (gitea)",
             "Source-invariant stress tests in release (euhedral-core)",
             "Source-invariant stress tests in release (euhedral-graph)",
         }
@@ -1026,7 +1027,7 @@ class Gitea(unittest.TestCase):
         for job in ("windows-workspace", "windows-bazel"):
             self.assertNotIn("clippy", "\n".join(runs(GITEA, job)))
         target = "--target x86_64-pc-windows-gnu"
-        net = "-p euhedral-net --no-default-features --features http2 --all-targets -- -D warnings -A dead_code"
+        net = "-p euhedral-net --no-default-features --features http2 --all-targets -- -D warnings"
         for doc, job, variable in ((GITEA, "workspace", "CRATES"), (GITHUB, "workspace", "CRATES"),
                                    (GITEA, "lint", "LINT_CRATES"), (GITHUB, "lint", "LINT_CRATES")):
             step = next(s for s in steps(doc, job) if s.get("name") == "Clippy, Windows target")
@@ -1038,7 +1039,8 @@ class Gitea(unittest.TestCase):
                 self.assertIn(flags, command, (job, flags))
             self.assertIn(f"for crate in ${variable}; do", command)
             self.assertNotIn("zig", command)
-            self.assertNotIn("mingw", command)
+            # Every tool is the toolchain's or the image's: nothing is fetched from an unpinned source.
+            self.assertNotRegex(command, r"\b(curl|wget|apt|apt-get|pip)\b")
         for doc in (GITEA, GITHUB):
             # Every package is linted for the target on every run: the workspace job's libraries, the lint job's packages.
             workspace = next(s for s in steps(doc, "workspace") if s.get("name") == "Clippy, Windows target")["run"]
@@ -1060,6 +1062,31 @@ class Gitea(unittest.TestCase):
                 if s.get("name") in {"Format", "Clippy (production libraries, no dev features)", "Workspace lock scanner"}:
                     self.assertIn(s["name"], workspace)
                     self.assertEqual(s.get("if"), "needs.changes.outputs.any != 'true'", s["name"])
+
+    def test_the_changes_job_starts_no_action_and_no_tool_by_a_relative_name(self):
+        # An action starts `node` by name, and the default shell is `bash` by name, from a PATH earlier jobs can write.
+        job = GITEA["jobs"]["changes"]
+        self.assertEqual([s for s in job["steps"] if "uses" in s], [])
+        self.assertEqual(job["defaults"]["run"]["shell"], "/usr/bin/bash --noprofile --norc -eo pipefail {0}")
+        for s in job["steps"]:
+            self.assertNotIn("shell", s)
+        checkout = next(s for s in job["steps"] if s.get("name") == CHECKOUT_STEP)["run"]
+        # The token is a one-command header: nothing writes it to the clone's configuration.
+        self.assertNotIn("git config", checkout)
+        self.assertNotIn("--global", checkout)
+        self.assertIn("http.followRedirects", checkout)
+        self.assertIn("refs/heads/*:refs/remotes/origin/*", checkout)
+        self.assertIn('"$THIS_SHA"', checkout)
+
+    def test_rustdoc_runs_for_the_affected_packages_and_for_a_comment_only_change(self):
+        for doc in (GITEA, GITHUB):
+            names = [s.get("name") for s in steps(doc, "workspace")]
+            step = steps(doc, "workspace")[names.index("Rustdoc")]
+            self.assertEqual(step["env"]["RUSTDOCFLAGS"], "-D warnings")
+            self.assertIn('cargo doc --no-deps "${affected[@]}"', step["run"])
+            self.assertIn('cargo doc --no-deps -p "$crate" --features cuda', step["run"])
+            self.assertEqual(step["if"], "runner.os == 'Linux'")
+            self.assertIn("Rustdoc", {s.get("name") for s in steps(doc, "lint")})
 
     def test_the_cuda_clippy_runs_in_its_own_step_before_the_test_builds(self):
         for doc in (GITEA, GITHUB):
@@ -1141,10 +1168,20 @@ done
             STARTERS = {"subprocess." + f for f in ("run", "Popen", "call", "check_call", "check_output")}
             calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and ast.unparse(n.func) in STARTERS]
             self.assertTrue(calls, script)
+            constants = {t.id: n.value.value for n in tree.body if isinstance(n, ast.Assign) and isinstance(n.value, ast.Constant)
+                         for t in n.targets if isinstance(t, ast.Name)}
             for call in calls:
                 command = call.args[0]
                 first = command.elts[0] if isinstance(command, ast.List) else command
-                self.assertFalse(isinstance(first, ast.Constant) and "/" not in first.value, f"{script}:{call.lineno}")
+                # A tool is a path: a literal, or a module-level constant whose value is one.
+                if isinstance(first, ast.Name):
+                    self.assertIn(first.id, constants, f"{script}:{call.lineno}")
+                    path = constants[first.id]
+                else:
+                    self.assertIsInstance(first, ast.Constant, f"{script}:{call.lineno}")
+                    path = first.value
+                self.assertTrue(path.startswith("/usr/bin/"), f"{script}:{call.lineno}: {path}")
+            self.assertEqual(constants.get("GIT"), "/usr/bin/git", script)
 
     def test_every_python3_in_the_workflows_is_the_isolated_system_python(self):
         runs_of = []
