@@ -1788,7 +1788,7 @@ fn a_successor_stranded_once_the_lane_work_is_reached_frees_the_run() {
 }
 
 #[test]
-fn a_successor_the_completed_graph_refuses_is_dropped_when_no_lane_work_is_outstanding() {
+fn a_successor_the_completed_graph_refuses_is_leaked_not_dropped() {
     let h = Harness::new(1);
     let graph = h.graph(&[(&[], Act::Cpu), (&[], Act::Cpu)], &[(0, 1, Submission)]);
     let core = Arc::downgrade(&graph.core);
@@ -1800,7 +1800,7 @@ fn a_successor_the_completed_graph_refuses_is_dropped_when_no_lane_work_is_outst
     assert_eq!(h.ran(1), [0], "only stage 0 ran");
     assert_eq!(
         core.strong_count(),
-        0,
-        "the refused successor freed the graph"
+        1,
+        "the refused frame was set aside, not dropped"
     );
 }
