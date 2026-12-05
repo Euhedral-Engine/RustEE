@@ -7,7 +7,7 @@ runs on a lattice worker once it is ready. Thread safe.
 |---|---|
 | `WorkPool<D, F>` | The partitions and their frames. `attached` joins every partition to a lattice; `unattached` leaves the sources to the caller. `offer`, `offer_by_hash`, `take_frame`, `complete`. A `FrameSink` too. |
 | `WorkPoolSpec<D, F>` | Partition count, stream count, `Clock`, frame factory, optional frame capacity and readiness check. |
-| `WorkSource<F>` | The `LatticeSource` of one partition. |
+| `WorkSource<F>` | One partition: its queue, its waiting frames and its `offer`. The `LatticeSource` that serves it. |
 | `Deferrable` | What a frame implements to wait: `wait()` says on what, `is_ready(now)` says when the wait is over. |
 | `Wait` | `Stream { stream, marker }` (a device stream's marker) or `Until(Instant)` (a deadline). |
 
