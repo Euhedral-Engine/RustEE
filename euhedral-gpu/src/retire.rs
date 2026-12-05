@@ -96,7 +96,7 @@ pub type RetirePool<S, T = ()> = WorkPool<Parcel<S, T>, Continuation<S, T>>;
 type Then<S, T> = Box<dyn FnOnce(S, T, RetireTicket, &Arc<RetirePool<S, T>>) + Send>;
 
 /// What a retirement carries: the stream, its state and the continuation. Opaque: [`retire_into_with`] makes it.
-pub struct Parcel<S: Stream, T: Send + 'static = ()> {
+pub struct Parcel<S: Stream, T: Send + 'static> {
     stream: S,
     state: T,
     then: Then<S, T>,
@@ -119,7 +119,7 @@ impl<S: Stream, T: Send + 'static> std::fmt::Debug for Parcel<S, T> {
 /// The frame of a retirement's continuation. It waits in its pool's heap for the retirement, and runs on a lattice
 /// worker once the device's callback arrived, or the user's health check declared the device dead. Made by the pool
 /// of [`retire_pool_spec`]; opaque.
-pub struct Continuation<S: Stream, T: Send + 'static = ()> {
+pub struct Continuation<S: Stream, T: Send + 'static> {
     lanes: Arc<LanePool>,
     parcel: Option<Parcel<S, T>>,
 }
@@ -144,6 +144,10 @@ impl<S: Stream, T: Send + 'static> Continuation<S, T> {
     /// Returns `None`, and leaves the continuation as it was, when it was already emptied. After a take, dropping the
     /// continuation destroys nothing and sends nothing to a dead-letter queue; the closure that was to run is
     /// dropped with the take. Thread safe: it takes `&mut self`, so one thread holds the continuation at a time.
+    ///
+    /// The retirement may not have arrived (the pool dropped while device work was still queued): keep the state with
+    /// the stream until the stream is dropped or a later retirement on it is confirmed, because the work may still be
+    /// using what the state owns.
     pub fn take(&mut self) -> Option<(S, T)> {
         let parcel = self.parcel.take()?;
         Some((parcel.stream, parcel.state))

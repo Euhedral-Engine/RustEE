@@ -98,7 +98,8 @@ It builds on [`euhedral-core`](../euhedral-core) (frames), [`euhedral-graph`](..
     `retire_into` is called releases the continuation at once with `POISONED_STATUS`. Keep the pool alive until its continuations have run. A continuation whose pool is gone (or whose source completed
     first) goes to the dead-letter handle when one is set, and is dropped otherwise. A dead-letter handler downcasts the
     letter to `Continuation<S, T>` and calls `take()`: it gets the stream and the state back, and dropping the emptied
-    letter destroys nothing and sends nothing. A take of an emptied letter returns `None` and changes nothing. The handler runs on a worker; a stream
+    letter destroys nothing and sends nothing. A take of an emptied letter returns `None` and changes nothing. The retirement may not have arrived: keep the state
+    with the stream until the stream is dropped or a later retirement on it is confirmed. The handler runs on a worker; a stream
     dropped there waits for the device, so hand it to its owner instead. The call is thread safe.
 - **Kernels from outside.** A `Module` loads from `from_source` or from `from_image`; the crate enumerates no kernels.
   - `from_source` compiles CUDA C with NVRTC for the device's exact architecture (or PTX for the newest architecture

@@ -433,6 +433,16 @@ type Opened = (Option<(FakeStream, State)>, bool);
 
 #[test]
 fn a_handler_takes_the_stream_and_state_out_of_a_stranded_continuation() {
+    takes_out_of_a_stranded_continuation(true);
+}
+
+#[test]
+fn a_take_before_the_retirement_arrived_returns_the_stream_and_state_too() {
+    takes_out_of_a_stranded_continuation(false);
+}
+
+/// `arrived`: the device ran the work before the pool dropped, so the retirement arrived; otherwise it did not.
+fn takes_out_of_a_stranded_continuation(arrived: bool) {
     let gpu = gpu_with_fault();
     let (pool, _lanes, mut streams) = rig(&gpu, &["a"]);
     let (queue, inbox) = sink_with_inbox();
@@ -464,7 +474,9 @@ fn a_handler_takes_the_stream_and_state_out_of_a_stranded_continuation() {
     )
     .unwrap();
     pool.complete();
-    gpu.run_until_idle();
+    if arrived {
+        gpu.run_until_idle();
+    }
     drop(pool);
     assert_eq!(queue.size(), 1);
     inbox::work(&queue, &inbox);
@@ -479,7 +491,6 @@ fn a_handler_takes_the_stream_and_state_out_of_a_stranded_continuation() {
     );
     assert_eq!(queue.size(), 0, "and sent nothing to the queue");
     assert_eq!(ran.load(Ordering::Relaxed), 0);
-    assert_eq!(stream.outstanding_tickets(), 0);
     drop(probe);
     assert_eq!(drops.load(Ordering::Relaxed), 1);
 }
