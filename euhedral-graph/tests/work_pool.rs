@@ -50,6 +50,7 @@ struct Job {
     gauge: Gauge,
     events: Sender<Ev>,
     recycler: Option<Recycler<Job>>,
+    never_ready: bool,
 }
 
 impl std::fmt::Debug for Job {
@@ -78,7 +79,7 @@ impl Deferrable for Job {
 
     fn is_ready(&self, now: Instant) -> bool {
         match self.wait {
-            None => true,
+            None => !self.never_ready,
             Some(Wait::Stream { marker, .. }) => marker <= self.gauge.load(Ordering::Acquire),
             Some(Wait::Until(at)) => now >= at,
         }
@@ -114,6 +115,7 @@ impl Kit {
             gauge: self.gauge.clone(),
             events: self.events.clone(),
             recycler: None,
+            never_ready: false,
         };
         let header = FrameHeader::with_kill_switch(id, Some(kill.clone()));
         (TypedFrame::new(header, job), kill)
@@ -141,6 +143,7 @@ impl Kit {
                         gauge: gauge.clone(),
                         events: events.clone(),
                         recycler: Some(make_recycler.clone()),
+                        never_ready: false,
                     };
                     TypedFrame::new(FrameHeader::new(id), job)
                 },
@@ -353,6 +356,7 @@ fn the_readiness_check_runs_once_per_request_between_the_waiting_frames_and_the_
                     gauge: gauge.clone(),
                     events: events.clone(),
                     recycler: None,
+                    never_ready: false,
                 };
                 emit(TypedFrame::new(FrameHeader::new(99), job));
             }
@@ -909,6 +913,10 @@ fn an_ordered_front_goes_out_once_ready_and_the_frames_behind_follow_in_offer_or
         rig.pool.offer(0, rig.kit.frame(id, None)).unwrap();
     }
     rig.request(0);
+    assert!(
+        rig.sinks[0].ids().is_empty(),
+        "nothing goes out before the front is ready"
+    );
     rig.kit.gauge.store(1, Ordering::Release);
     rig.request(0);
     assert_eq!(rig.sinks[0].ids(), [1, 2, 3]);
@@ -946,6 +954,7 @@ fn an_ordered_pool_runs_the_readiness_check_while_its_front_waits() {
                 gauge: gauge.clone(),
                 events: events.clone(),
                 recycler: None,
+                never_ready: false,
             };
             emit(TypedFrame::new(FrameHeader::new(99), job));
         })
@@ -978,4 +987,29 @@ fn an_ordered_pull_checks_the_front_before_the_callers_stop() {
     rig.kit.gauge.store(1, Ordering::Release);
     assert_eq!(source.pull(&mut take, &mut |_| false, 10), 2);
     assert_eq!(pulled, [1, 2]);
+}
+
+#[test]
+fn an_ordered_front_with_no_wait_goes_out_at_once_even_when_it_says_not_ready() {
+    let rig = ordered(1);
+    let mut front = rig.kit.frame(1, None);
+    front.never_ready = true;
+    rig.pool.offer(0, front).unwrap();
+    rig.pool.offer(0, rig.kit.frame(2, None)).unwrap();
+    rig.request(0);
+    assert_eq!(rig.sinks[0].ids(), [1, 2]);
+}
+
+#[test]
+fn an_ordered_readiness_check_that_readies_the_front_sends_it_and_the_frames_behind_in_one_request()
+{
+    let rig = Rig::build(1, 1, |kit, spec| {
+        let gauge = kit.gauge.clone();
+        spec.with_ordered()
+            .with_readiness(move |_, _| gauge.store(1, Ordering::Release))
+    });
+    rig.pool.offer(0, rig.kit.frame(1, stream(1))).unwrap();
+    rig.pool.offer(0, rig.kit.frame(2, None)).unwrap();
+    rig.request(0);
+    assert_eq!(rig.sinks[0].ids(), [1, 2]);
 }

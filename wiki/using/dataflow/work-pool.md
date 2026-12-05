@@ -7,7 +7,8 @@
 1. Make a [`WorkPoolSpec`](../../../euhedral-graph/src/work_pool/pool.rs) with the number of partitions, the number of device streams, a `Clock` and a frame factory. Optionally set a frame capacity and a readiness callback.
 2. Join the pool to a lattice with `WorkPool::attached(&lattice, spec)`. `WorkPool::unattached(spec)` leaves its `sources()` to be driven by hand.
 3. Take a frame with `take_frame(data)`, and `offer(partition, frame)` it, or `offer_by_hash(frame)` to let the frame's routing hash pick the partition. Your own frame types implement `Deferrable`. The pool is also a `FrameSink`: a frame of the pool's frame type that is offered to it lands on the partition its routing hash picks. A frame that implements `Deferrable` says what it waits for: a stream marker (`Wait::Stream`) or a time (`Wait::Until`). It runs when the wait is over.
-4. `complete()` ends the pool. Later offers are refused.
+4. `with_ordered()` on the spec makes each partition hand out its frames in offer order: a front frame that waits holds the frames behind it, in its own partition only, until it is ready. Order is promised only after submission: a frame offered again goes to the back.
+5. `complete()` ends the pool. Later offers are refused.
 
 ## Contracts
 
@@ -18,4 +19,5 @@
 | Waiting | Waiting frames are held until the frame says its wait is over; no order is kept between them. |
 | Readiness callback | Called once per request of a partition, and may hand the pool more frames. |
 | Killed frames | A killed frame is sent to a worker, which skips `execute` and runs `do_finally`. One that waits behind an earlier deadline goes out when that deadline is reached. |
+| Ordered | A killed front that waits leaves at once, so a frame that holds memory the device still reads must carry no kill flag. |
 | Complete | All further offers are refused. Nothing is drained or dropped: frames still held stay until the pool is dropped. |
