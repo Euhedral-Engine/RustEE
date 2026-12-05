@@ -15,8 +15,9 @@
 //!   stage submitted and `Abandoned` when its quantum quiesced without it. Each external edge also holds one live count on
 //!   its target quantum from [`StageGraph::start`] until it arrives -- or, for an [`EdgeKind::Completion`] edge with
 //!   upstream markers whose target is unhalted at arrival, until its killable marker frames finish (waiting for marker
-//!   completion while the target is unkilled, or canceling immediately without waiting for unreached upstream markers
-//!   if the target is killed mid-flight; a target already halted at arrival skips marker frames altogether) -- so none
+//!   completion while the target is unkilled; once it is killed mid-flight, its killable marker frame is released only
+//!   when it reaches the top of its lane's heap, behind any lower marker held by a frame with no kill flag; a target
+//!   already halted at arrival skips marker frames altogether) -- so none
 //!   of the target quantum's [`Stage::abandoned`] hooks run while any incoming external edge is still outstanding --
 //!   even after a kill or early stage failure (see [`Stage::abandoned`] and [`ExternalEdge`] for the derivation from
 //!   `euhedral-core` and `euhedral-data-structures` guarantees).
@@ -582,20 +583,20 @@ pub trait Stage<Q, L: Timeline + ?Sized = dyn Timeline>: Send + Sync {
     /// `abandoned` hooks. For an [`EdgeKind::Completion`] edge carrying upstream markers, if the target quantum is
     /// unhalted at arrival the edge's live hold passes to killable marker frames: an unkilled failing target still
     /// waits for those upstream markers to complete before `abandoned` runs, whereas killing the target mid-flight
-    /// cancels those marker frames immediately so `abandoned` runs without waiting for unreached upstream markers (and a
+    /// releases those marker frames only from the top of their lane's heap, so `abandoned` runs after them (and a
     /// target already halted at arrival skips marker frames altogether). With multiple incoming external edges,
     /// `abandoned` runs only after the last external edge arrives (and any still-live completion marker frames finish).
     ///
     /// **Derivation from lower-crate guarantees.**
     ///
     /// - `euhedral-core`: [`AbstractExecutor::run`](euhedral_core::generics::AbstractExecutor::run) finishes every
-    ///   offered [`Frame`] through exactly one finalizer ([`Frame::do_finally`] or [`Frame::do_finally_with_error`]) --
+    ///   offered `Frame` through exactly one finalizer (`Frame::do_finally` or `Frame::do_finally_with_error`) --
     ///   skipping `execute` for a killed [`FrameHeader`] while still calling `do_finally` -- and [`FrameSink::offer`]
     ///   either accepts a frame or hands that same frame back in `Err` untouched. Every stage
     ///   and completion frame of both upstream and target quanta therefore accounts for its live count exactly once,
     ///   and upstream quanta drain to either submission or quiesce instead of silently dropping waiting edges.
     /// - `euhedral-data-structures`: the release-acquire slot publication of its lock-free queues
-    ///   ([`MpmcQueue`] for the graph's run and frame pools, and
+    ///   (`MpmcQueue` for the graph's run and frame pools, and
     ///   [`MpscQueue`](euhedral_data_structures::queues::MpscQueue) / partitioned queues in sinks and the work pool) orders run initialization and frame writes before any worker executes or finalizes a frame
     ///   and orders a retired run's unbind before reuse.
     /// - Combined in `StageGraph`: [`StageGraph::start`] initializes the quantum's atomic live count (`Release`) with
@@ -604,8 +605,9 @@ pub trait Stage<Q, L: Timeline + ?Sized = dyn Timeline>: Send + Sync {
     ///   (`Delivered` on submission, or `Abandoned` at quiesce after the upstream quantum's own `abandoned` hooks) or
     ///   immediate `Err` refusal; that edge's live hold is dropped (`AcqRel` `fetch_sub`) only after arrival (or, for
     ///   an [`EdgeKind::Completion`] edge with upstream markers whose target is unhalted at arrival, after its last
-    ///   killable marker frame finishes -- on marker completion while unkilled, or on cancellation if the target is
-    ///   killed mid-flight); and quiesce -- the sole caller of `abandoned` -- runs only on the live count's final
+    ///   killable marker frame finishes -- on marker completion while unkilled, or, once the target is killed
+    ///   mid-flight, when its lane heap releases it); and quiesce -- the sole caller of `abandoned` -- runs only on
+    ///   the live count's final
     ///   `1 -> 0` transition (once `hold_killed_work` has no unreached timeline markers left to hold). Every write before
     ///   an upstream stage submits or finishes its own `abandoned` hooks therefore happens-before `abandoned` on the
     ///   target quantum.
@@ -868,7 +870,8 @@ impl fmt::Debug for QuantumRef {
 /// Each `ExternalEdge` also holds one live count on the **target** quantum from [`StageGraph::start`] until the edge
 /// arrives -- or, for a [`Completion`](EdgeKind::Completion) edge with upstream markers whose target is unhalted at
 /// arrival, until its killable marker frames finish (waiting for marker completion while the target is unkilled, or
-/// canceling immediately without waiting for unreached upstream markers if the target is killed mid-flight; a target
+/// once the target is killed mid-flight, its killable marker frame is released only at the top of its lane's heap,
+/// behind any lower marker held by a frame with no kill flag; a target
 /// already halted at arrival skips marker frames altogether). While any `ExternalEdge` targeting a quantum is still
 /// outstanding, none of that quantum's [`Stage::abandoned`] hooks run -- even if the quantum is already killed or an
 /// earlier stage failed. With multiple external edges targeting the same quantum, [`Stage::abandoned`] runs only after
@@ -876,10 +879,10 @@ impl fmt::Debug for QuantumRef {
 /// submits or finishes its own `abandoned` hooks happens-before `abandoned` on the target quantum.
 ///
 /// **Derivation from lower-crate guarantees.** This follows from `euhedral-core`'s single-finalizer frame lifecycle
-/// ([`AbstractExecutor::run`](euhedral_core::generics::AbstractExecutor::run) calls [`Frame::do_finally`] or
-/// [`Frame::do_finally_with_error`] once per frame, including killed frames, and [`FrameSink::offer`] returns any
+/// ([`AbstractExecutor::run`](euhedral_core::generics::AbstractExecutor::run) calls `Frame::do_finally` or
+/// `Frame::do_finally_with_error` once per frame, including killed frames, and [`FrameSink::offer`] returns any
 /// refused frame in `Err`, untouched) and `euhedral-data-structures`'s release-acquire queue publication
-/// ([`MpmcQueue`] run/frame pools and [`MpscQueue`](euhedral_data_structures::queues::MpscQueue) sinks and the work pool),
+/// (`MpmcQueue` run/frame pools and [`MpscQueue`](euhedral_data_structures::queues::MpscQueue) sinks and the work pool),
 /// together with `StageGraph`'s `Release`/`AcqRel` live count (`roots + 1 + edges` at `start`, decremented on arrival
 /// or when its killable completion marker frames finish) and each upstream stage's `AcqRel`-sealed `TakeAllStack`
 /// (sealed `Delivered` on submission or `Abandoned` at quiesce after the upstream quantum's own [`Stage::abandoned`] hooks).
@@ -975,11 +978,13 @@ impl<Q> std::error::Error for StartError<Q> {
 /// - A killed quantum's frames are skipped by RustEE and their `do_finally` drops their counts; its
 ///   stages get [`Stage::abandoned`], but only once every incoming [`ExternalEdge`] targeting the quantum has arrived
 ///   and everything it started has ended: a host completion is ready
-///   (the kill ends the completion's entry in the source at its next visit, whatever the stage's order, and the
+///   (the kill ends the completion's entry in the source once the lattice takes it from the top of its heap,
+///   whatever the stage's order, and the
 ///   graph then waits for the host completion itself, in a frame no kill ends), and the latest marker of each lane
 ///   the quantum used is reached, whichever stage submitted it and whether or not it returned a completion. So no
 ///   `abandoned` hook runs, and nothing the quantum holds is let go, under work that may still use it. A kill is found
-///   at the next visit of the source: nothing wakes it. A host completion that never gets ready (or a marker a lane
+///   when the lattice next reaches the frame at the top of its heap: nothing wakes it. A completion parked on its
+///   host work is in no source until the host fires. A host completion that never gets ready (or a marker a lane
 ///   never reaches) holds the quantum for ever, and so do the later quanta waiting on its stages that never submitted (they are released when
 ///   the quantum quiesces).
 /// - **A quantum is pooled.** `start` takes a retired quantum's state from the graph's pool (a
@@ -987,7 +992,7 @@ impl<Q> std::error::Error for StartError<Q> {
 ///   boundary and retirement frames are pooled the same way. With reuse on, after warm-up, a quantum allocates
 ///   nothing and takes no lock of its own on its way (a take from a pool retries the queue's try-claim; it
 ///   never waits). A stage that returns a host completion allocates it. A retried stage's
-///   wake-up is pooled with its run: a retry allocates nothing. A kill allocates the `Vec` of the markers its quantum
+///   frame is pooled like the others: a retry allocates nothing. A kill allocates the `Vec` of the markers its quantum
 ///   waits for, and a host completion it ended before it fired is waited for in a frame.
 ///
 /// More precisely:
@@ -7829,7 +7834,7 @@ mod tests {
         assert_eq!(h.ran_with(3, 0).unwrap().1, [(0, 1)]);
     }
 
-    /// A stage that sets its own quantum's kill switch while it runs, then returns a host completion and has a
+    /// A stage that sets its own graph's kill flag while it runs, then returns a host completion and has a
     /// completion-edge successor: Java's deferral keeps the quantum live until the host work ends.
     struct KillsThenDefers {
         kill: KillSlot,
@@ -8061,7 +8066,7 @@ mod tests {
         assert_eq!(graph.live(), 0);
     }
 
-    /// A stage that sets its own quantum's kill switch while it runs, then submits a marker on its lane (and a host
+    /// A stage that sets its own graph's kill flag while it runs, then submits a marker on its lane (and a host
     /// completion that never gets ready, if it has one).
     struct KillsThenSubmits {
         kill: KillSlot,
@@ -8679,7 +8684,7 @@ mod tests {
         assert_eq!(graph.live(), 0);
     }
 
-    /// Once the quantum's kill switch is set, spending its gate any way (release, `fail`, drop) ends the quantum as killed,
+    /// Once the graph's kill flag is set, spending its gate any way (release, `fail`, drop) ends the quantum as killed,
     /// and the stage is abandoned once: the kill is noted whichever spend comes first.
     #[test]
     fn a_gate_taken_in_run_and_spent_after_a_kill_ends_the_quantum_as_killed() {

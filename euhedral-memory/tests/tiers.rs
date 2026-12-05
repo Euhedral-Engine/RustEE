@@ -67,7 +67,7 @@ struct Rig {
     _memory: Vec<Vec<u64>>,
 }
 
-/// Three tiers of `slots` slots each; `fast` ↔ `slow` has no copier (moves between them stage through the middle).
+/// Three tiers of `slots` slots each; `fast` <-> `slow` has no copier (moves between them stage through the middle).
 fn rig(slots: [u32; 3], residents: u32) -> Rig {
     // Each location's budget is its tier's pool: the tiers hold all of it.
     let cap = |n: u32| u64::from(n) * SLOT;

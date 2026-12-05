@@ -46,8 +46,8 @@ impl TimingProvider for FixedTiming {
 pub enum TimingCoefficients {
     /// The intercept, then one weight per feature.
     Affine([f64; 4]),
-    /// The affine terms, then the pairwise products: contention × ratio, contention × body, and
-    /// ratio × body.
+    /// The affine terms, then the pairwise products: contention x ratio, contention x body, and
+    /// ratio x body.
     Pairwise([f64; 7]),
 }
 
@@ -60,7 +60,7 @@ impl TimingCoefficients {
     }
 }
 
-/// A fitted model of idle timing: each output is `reference · exp(linear model of the normalized
+/// A fitted model of idle timing: each output is `reference * exp(linear model of the normalized
 /// features)`, clamped to its bounds. Features are normalized as `(x - mean) / scale` and must lie
 /// within `[support_min, support_max]`; outside it the model answers with the fallback.
 ///

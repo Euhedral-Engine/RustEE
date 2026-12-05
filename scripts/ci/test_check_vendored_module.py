@@ -5,11 +5,13 @@ import io
 import json
 import os
 import shutil
+import sys
 import tarfile
 import tempfile
 import unittest
 
-import check_vendored_module as cvm
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import check_vendored_module as cvm  # noqa: E402
 
 VERSION = "0.0.0-20260101000000"
 FILES = {
