@@ -1,34 +1,101 @@
 //! A frame still queued in a clone when the shard closes it is dropped: never executed, never finished, and not kept
-//! by anything, though something else still holds the clone. The clone's worker never starts, so a frame pushed to it
-//! stays queued and the test, not the scheduler, decides when the shard closes it.
+//! by anything, though something else still holds the clone. A worker held at a gate, or one that never starts,
+//! leaves the frame queued, so the test, not the scheduler, decides when the shard closes the clone.
 
 use super::*;
 use crate::config::FragmentConfig;
 use crate::control_plane::testing::{PATIENCE, SINGLE_CORE, pinned_turn, wait_until};
 use crate::flow_control::UpstreamRegistry;
-use crate::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
+use crate::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
+use crate::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_hardware_utils::topology::Topology;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
-/// A real fragment that is never started, and that the test keeps alive after the shard is done with it.
+/// Records the ids that reach it and holds the pusher of `A` until opened.
+#[derive(Default)]
+struct Gate {
+    open: Mutex<bool>,
+    opened: Condvar,
+    holding: AtomicBool,
+}
+
+impl Gate {
+    fn open(&self) {
+        *self.open.lock().unwrap() = true;
+        self.opened.notify_all();
+    }
+}
+
+impl LatticeTerminal for Gate {
+    fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
+}
+
+impl LatticeReceiver for Gate {
+    fn push(&self, frame: FrameBox) {
+        if frame.header().id_hash() == A {
+            let mut open = self.open.lock().unwrap();
+            self.holding.store(true, Ordering::Release);
+            while !*open {
+                open = self.opened.wait(open).unwrap();
+            }
+        }
+    }
+
+    fn on_complete(&self) {}
+
+    fn on_error(&self, _error: Failure) {}
+}
+
+/// What the clones of a test share.
+#[derive(Default)]
+struct Shared {
+    gate: Arc<Gate>,
+    closed: AtomicBool,
+    /// Runs once, when a clone first reports itself drained.
+    on_drained: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Every clone made, so that nothing frees a clone's queues but the shard's own close.
+    kept: Mutex<Vec<Arc<dyn CloneableObject>>>,
+}
+
+/// A real fragment whose clones report to `shared`. Its worker runs only if `workers` is set; a clone's
+/// close opens the gate that holds the worker.
 struct Held {
     inner: Arc<dyn CloneableObject>,
-    closed: Arc<AtomicBool>,
-    kept: Arc<Mutex<Vec<Arc<dyn CloneableObject>>>>,
+    shared: Arc<Shared>,
+    workers: bool,
     template: bool,
 }
 
 impl CloneableObject for Held {
     fn clone_object(&self, config: &CloneConfig) -> Arc<dyn CloneableObject> {
+        let inner = FragmentConfig::default().clone_object(config);
+        inner
+            .output()
+            .expect("a fragment has an output")
+            .add_downstream(self.shared.gate.clone());
         let clone: Arc<dyn CloneableObject> = Arc::new(Self {
-            inner: FragmentConfig::default().clone_object(config),
-            closed: self.closed.clone(),
-            kept: self.kept.clone(),
+            inner,
+            shared: self.shared.clone(),
+            workers: self.workers,
             template: false,
         });
-        self.kept.lock().unwrap().push(clone.clone());
+        self.shared.kept.lock().unwrap().push(clone.clone());
         clone
+    }
+
+    fn start(&self) {
+        if self.workers {
+            self.inner.start();
+        }
+    }
+
+    fn is_started(&self) -> bool {
+        !self.workers || self.inner.is_started()
+    }
+
+    fn ready(&self) -> bool {
+        !self.workers || self.inner.ready()
     }
 
     fn input_edge(self: Arc<Self>, edge: Arc<LatticeEdge>) {
@@ -36,7 +103,11 @@ impl CloneableObject for Held {
     }
 
     fn is_drained(&self) -> bool {
-        self.inner.is_drained()
+        let drained = self.inner.is_drained();
+        if drained && let Some(hook) = self.shared.on_drained.lock().unwrap().take() {
+            hook();
+        }
+        drained
     }
 
     fn set_drain_mode(&self, drain: bool) {
@@ -58,7 +129,8 @@ impl CloneableObject for Held {
     fn close(&self) {
         self.inner.close();
         if !self.template {
-            self.closed.store(true, Ordering::Release);
+            self.shared.closed.store(true, Ordering::Release);
+            self.shared.gate.open();
         }
     }
 }
@@ -77,6 +149,9 @@ fn topology(version: u64, cores: &[(usize, usize)]) -> EffectiveSocketTopology {
         effective_core_to_cpu,
     }
 }
+
+const A: u64 = 1;
+const B: u64 = 2;
 
 /// Counts what happens to it.
 #[derive(Default)]
@@ -117,25 +192,23 @@ mod tests {
     /// A started shard with a clone on the host's single core.
     struct Fixture {
         shard: Arc<ControlPlaneShard>,
-        closed: Arc<AtomicBool>,
+        shared: Arc<Shared>,
         core: usize,
         cpu: usize,
         events: Arc<Events>,
-        _kept: Arc<Mutex<Vec<Arc<dyn CloneableObject>>>>,
         _directory: Arc<CacheDirectory>,
     }
 
     impl Fixture {
-        fn start(timeout: Duration) -> Option<Self> {
+        fn start(timeout: Duration, workers: bool) -> Option<Self> {
             let (core, cpu) = (*SINGLE_CORE)?;
             let registry = UpstreamRegistry::new();
             let directory = CacheDirectory::new(registry.clone(), Topology::system().clone());
-            let closed = Arc::new(AtomicBool::new(false));
-            let kept = Arc::default();
+            let shared = Arc::<Shared>::default();
             let template = Arc::new(Held {
                 inner: Arc::new(FragmentConfig::default()),
-                closed: closed.clone(),
-                kept: Arc::clone(&kept),
+                shared: shared.clone(),
+                workers,
                 template: true,
             });
             let shard = ControlPlaneShard::new(&directory, 0, "shard", template, timeout, core + 1);
@@ -144,18 +217,21 @@ mod tests {
             wait_until("the priming", || !shard.is_rebalancing());
             Some(Self {
                 shard,
-                closed,
+                shared,
                 core,
                 cpu,
                 events: Arc::default(),
-                _kept: kept,
                 _directory: directory,
             })
         }
 
-        fn queue(&self, handle: &Arc<dyn LatticeNode>) {
+        fn closed(&self) -> bool {
+            self.shared.closed.load(Ordering::Acquire)
+        }
+
+        fn queue_b(&self, handle: &Arc<dyn LatticeNode>) {
             let mut frame = FrameBox::new(
-                FrameHeader::new(1),
+                FrameHeader::new(B),
                 Probe {
                     events: self.events.clone(),
                 },
@@ -164,10 +240,25 @@ mod tests {
             handle.push(frame);
         }
 
-        /// The frame was dropped once and nothing else happened to it, though the test still holds
-        /// every clone.
-        fn assert_dropped(&self) {
-            wait_until("the clone to close", || self.closed.load(Ordering::Acquire));
+        /// Pushes `A`, which stops the worker at the gate, then queues `B` behind it.
+        fn hold_the_worker_and_queue_b(&self, handle: &Arc<dyn LatticeNode>) {
+            let mut held = FrameBox::new(
+                FrameHeader::new(A),
+                Probe {
+                    events: Arc::default(),
+                },
+            );
+            held.header_mut().set_routing_hash(u64::MAX);
+            handle.push(held);
+            wait_until("the worker to hold A", || {
+                self.shared.gate.holding.load(Ordering::Acquire)
+            });
+            self.queue_b(handle);
+        }
+
+        /// `B` was dropped once and nothing else happened to it, though the test still holds every clone.
+        fn assert_b_dropped(&self) {
+            wait_until("the clone to close", || self.closed());
             wait_until("the queued frame to be dropped", || {
                 self.events.dropped.load(Ordering::Acquire) >= 1
             });
@@ -193,15 +284,10 @@ mod tests {
     #[test]
     fn a_frame_routed_through_the_old_generation_to_a_removed_core_is_dropped() {
         let _turn = pinned_turn();
-        let Some(fixture) = Fixture::start(PATIENCE) else {
+        let Some(fixture) = Fixture::start(PATIENCE, true) else {
             return;
         };
-        let Fixture {
-            shard,
-            closed,
-            core,
-            ..
-        } = &fixture;
+        let Fixture { shard, core, .. } = &fixture;
 
         // A reader inside the distributor's `with_view` holds the generation that routes to the core.
         let distributor = shard.state.lock().distributor.clone().unwrap();
@@ -209,23 +295,56 @@ mod tests {
 
         shard.update(None, &topology(2, &[]));
         wait_until("the drain", || !shard.is_rebalancing());
-        assert!(!closed.load(Ordering::Acquire));
+        assert!(!fixture.closed());
 
         // The reader routes through the generation it holds, after the drain was checked.
         let handle = held
             .downstream(*core)
             .expect("the held generation routes to the core")
             .clone();
-        fixture.queue(&handle);
+        fixture.hold_the_worker_and_queue_b(&handle);
         drop(handle);
         drop(held);
-        fixture.assert_dropped();
+        fixture.assert_b_dropped();
     }
 
     #[test]
-    fn a_frame_left_in_a_kept_core_that_misses_the_drain_deadline_is_dropped() {
+    fn a_clone_whose_worker_is_still_running_when_it_closes_drops_its_queued_frames() {
         let _turn = pinned_turn();
-        let Some(fixture) = Fixture::start(Duration::from_millis(100)) else {
+        let Some(fixture) = Fixture::start(PATIENCE, true) else {
+            return;
+        };
+        let Fixture { shard, core, .. } = &fixture;
+
+        let clone = shard.state.lock().clones[*core].clone().unwrap();
+        let handle: Arc<dyn LatticeNode> = shard.state.lock().core_handles[*core].clone().unwrap();
+        fixture.hold_the_worker_and_queue_b(&handle);
+
+        // The drain wait is long over when the clone is closed, and the worker is still in `A`: the close
+        // lets it go, and the frames are dropped once it has stopped.
+        close_clone("shard", &clone, PATIENCE);
+        assert!(fixture.closed());
+        assert_eq!(
+            fixture.events.dropped.load(Ordering::Acquire),
+            1,
+            "dropped once"
+        );
+        assert_eq!(
+            fixture.events.executed.load(Ordering::Acquire),
+            0,
+            "never executed"
+        );
+        assert_eq!(
+            fixture.events.finished.load(Ordering::Acquire),
+            0,
+            "never finished"
+        );
+    }
+
+    #[test]
+    fn a_kept_core_that_read_drained_stays_in_service_with_a_frame_queued_after_the_read() {
+        let _turn = pinned_turn();
+        let Some(fixture) = Fixture::start(PATIENCE, false) else {
             return;
         };
         let Fixture {
@@ -233,11 +352,24 @@ mod tests {
         } = &fixture;
 
         let handle: Arc<dyn LatticeNode> = shard.state.lock().core_handles[*core].clone().unwrap();
-        fixture.queue(&handle);
+        let (probe, queued) = (fixture.events.clone(), handle.clone());
+        *fixture.shared.on_drained.lock().unwrap() = Some(Box::new(move || {
+            let mut frame = FrameBox::new(FrameHeader::new(B), Probe { events: probe });
+            frame.header_mut().set_routing_hash(0);
+            queued.push(frame);
+        }));
 
-        // The queued frame keeps the clone from draining: at the deadline the core is restarted and the old
-        // clone is closed with the frame still in it.
         shard.update(None, &topology(2, &[(*core, *cpu)]));
-        fixture.assert_dropped();
+        wait_until("the drain", || !shard.is_rebalancing());
+        assert!(!fixture.closed(), "the clone that read drained was closed");
+        assert_eq!(
+            fixture.events.dropped.load(Ordering::Acquire),
+            0,
+            "the frame was dropped"
+        );
+
+        // Closing the shard later is what drops the frame.
+        shard.close();
+        fixture.assert_b_dropped();
     }
 }

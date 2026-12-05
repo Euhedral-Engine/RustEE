@@ -81,6 +81,11 @@ pub trait CloneableObject: Send + Sync + 'static {
     /// activated, and reports roughly how many buffered frames it dropped. An object that owns
     /// single-consumer queues must reset them on their owning thread and acknowledge before
     /// `deadline`.
+    ///
+    /// The lattice also calls it on a clone it has closed, after the clone's workers have
+    /// stopped, to drop the frames the clone still holds. It repeats the call while each call
+    /// reports fewer frames than the one before, and stops at a call that reports 0, so the count
+    /// must be the frames this call dropped.
     fn reset(&self, deadline: Instant) -> u64 {
         let _ = deadline;
         0

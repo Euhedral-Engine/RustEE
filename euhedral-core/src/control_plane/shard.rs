@@ -396,9 +396,8 @@ impl ControlPlaneShard {
             let mut state = self.state.lock();
             if !state.started || state.generation != generation {
                 drop(state);
-                let deadline = self.deadline();
                 for clone in spawned {
-                    close_clone(&self.name, &clone, deadline);
+                    close_clone(&self.name, &clone, self.shutdown_timeout);
                 }
                 return;
             }
@@ -530,14 +529,18 @@ impl ControlPlaneShard {
             generation,
         } = task;
         let deadline = self.deadline();
-        spin_wait::await_while(|| !clone.is_drained() && Instant::now() < deadline);
-        let close = dead || !clone.is_drained();
+        let mut drained = false;
+        spin_wait::await_while(|| {
+            drained = clone.is_drained();
+            !drained && Instant::now() < deadline
+        });
+        let close = dead || !drained;
 
         let mut state = self.state.lock();
         if !state.started || state.generation != generation {
             drop(state);
             if close {
-                close_clone(&self.name, &clone, deadline);
+                close_clone(&self.name, &clone, self.shutdown_timeout);
             }
             return;
         }
@@ -561,8 +564,8 @@ impl ControlPlaneShard {
         }
         drop(state);
         if close {
-            let name = self.name.clone();
-            let retire = move || close_clone(&name, &clone, deadline);
+            let (name, timeout) = (self.name.clone(), self.shutdown_timeout);
+            let retire = move || close_clone(&name, &clone, timeout);
             match retiring {
                 Some(handle) => handle.defer_retirement(Box::new(retire)),
                 None => retire(),
@@ -621,7 +624,7 @@ impl ControlPlaneShard {
         };
         log::info!(target: &self.name, "shutting down");
         let countdown = Countdown::new(stopped.clones.len(), done);
-        let deadline = self.deadline();
+        let (deadline, timeout) = (self.deadline(), self.shutdown_timeout);
         for (core, clone) in stopped.clones {
             log::trace!(target: &self.name, "shutting down the clone on core {core}");
             clone.set_drain_mode(true);
@@ -632,7 +635,7 @@ impl ControlPlaneShard {
                 if !clone.is_drained() {
                     log::error!(target: &name, "the clone on core {core} timed out; forcing shutdown");
                 }
-                close_clone(&name, &clone, deadline);
+                close_clone(&name, &clone, timeout);
             });
         }
         if let Some(distributor) = stopped.distributor {
@@ -650,12 +653,11 @@ impl ControlPlaneShard {
             return;
         };
         log::info!(target: &self.name, "closing");
-        let deadline = self.deadline();
         if let Some(distributor) = stopped.distributor {
             distributor.close();
         }
         for (_, clone) in stopped.clones {
-            close_clone(&self.name, &clone, deadline);
+            close_clone(&self.name, &clone, self.shutdown_timeout);
         }
         // Queued drain tasks still run: each closes its clone once it sees the shard has stopped.
         if let Some(pool) = stopped.pool {
@@ -841,17 +843,25 @@ fn update_clone(name: &str, clone: &ObjectClone, snapshot: Option<&CoreSnapshot>
     clone.update(snapshot);
 }
 
-/// Closes `clone`, waits for its workers until `deadline`, drops the frames it still holds, and
-/// dumps its locks.
-fn close_clone(name: &str, clone: &ObjectClone, deadline: Instant) {
+/// Closes `clone`, waits up to `timeout` after the close for its workers to stop, drops the frames
+/// it still holds, and dumps its locks.
+fn close_clone(name: &str, clone: &ObjectClone, timeout: Duration) {
     if panic::catch_unwind(AssertUnwindSafe(|| clone.close())).is_err() {
         log::error!(target: name, "failed to close the clone on core {:?}", clone.core());
     }
+    let deadline = Instant::now() + timeout;
     let stopped = clone
         .liveness_registry()
         .is_none_or(|registry| registry.await_termination(deadline));
     if stopped {
-        while panic::catch_unwind(AssertUnwindSafe(|| clone.reset(deadline))).is_ok_and(|n| n > 0) {
+        // Each pass must clear fewer frames than the one before, so a clone that keeps
+        // refilling cannot hold the close.
+        let mut previous = u64::MAX;
+        while let Ok(cleared @ 1..) =
+            panic::catch_unwind(AssertUnwindSafe(|| clone.reset(deadline)))
+            && cleared < previous
+        {
+            previous = cleared;
         }
     } else {
         log::warn!(
@@ -868,4 +878,4 @@ mod tests;
 
 #[cfg(test)]
 #[path = "../../tests/unit/control_plane/shard.rs"]
-mod drain_window;
+mod closed_clone_frames;
