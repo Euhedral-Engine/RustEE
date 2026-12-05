@@ -541,7 +541,7 @@ impl ControlPlaneShard {
         if !state.started || state.generation != generation {
             drop(state);
             if close {
-                close_clone(&self.name, &clone, self.deadline());
+                self.retire_clone(clone, retiring);
             }
             return;
         }
@@ -565,12 +565,17 @@ impl ControlPlaneShard {
         }
         drop(state);
         if close {
-            let (name, timeout) = (self.name.clone(), self.shutdown_timeout);
-            let retire = move || close_clone(&name, &clone, Instant::now() + timeout);
-            match retiring {
-                Some(handle) => handle.defer_retirement(Box::new(retire)),
-                None => retire(),
-            }
+            self.retire_clone(clone, retiring);
+        }
+    }
+
+    /// Closes `clone` once no routing generation reaches its `retiring` handle.
+    fn retire_clone(&self, clone: ObjectClone, retiring: Option<Arc<LatticeEdge>>) {
+        let (name, timeout) = (self.name.clone(), self.shutdown_timeout);
+        let retire = move || close_clone(&name, &clone, Instant::now() + timeout);
+        match retiring {
+            Some(handle) => handle.defer_retirement(Box::new(retire)),
+            None => retire(),
         }
     }
 
