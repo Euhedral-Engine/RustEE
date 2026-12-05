@@ -54,8 +54,8 @@ It builds on [`euhedral-core`](../euhedral-core) (frames), [`euhedral-graph`](..
     stage submitted nothing. `submit_marked_after(waits, f)` validates all `waits` up front, so an `Err(Invalid)` or `Err(Busy)` leaves no waits on the
     lane.
   - **Retirement.** `notify_retired(slot)` stores the status of the work before it in that `RetireSlot`, so parties arming on
-    one lane never read each other's retirement. The slot outlives a lane that is dropped first. A frame parked in the slot
-    is handed back through the stage graph's work pool when the work retires; nothing polls for it.
+    one lane never read each other's retirement. The slot outlives a lane that is dropped first. A stage graph's frame waits
+    for the slot in its work pool and is released once the work retires; nothing polls for it.
   - **Library calls.** `LaneStream::raw_stream()` on the closure's enqueue handle lends the lane's driver stream (a `RawStream<'_, R>`, which is `!Send`, so it stays inside the closure and on the calling thread), for library calls that
     enqueue on a stream of their own accord. What the
     library does with the stream is the caller's contract (see `LaneStream`).

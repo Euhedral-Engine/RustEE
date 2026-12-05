@@ -8,7 +8,6 @@ use euhedral_core::frames::{FrameBox, TypedFrame};
 use euhedral_core::generics::FrameSink;
 use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason};
 
-use crate::retire_slot::RetireTarget;
 use crate::sync::{AtomicUsize, Ordering};
 use crate::work_pool::{Deferrable, WorkPool, WorkSource};
 
@@ -132,13 +131,5 @@ impl<D: 'static, F: Deferrable> FrameSink for GraphWorkPool<D, F> {
             self.strand(frame);
         }
         Ok(())
-    }
-}
-
-impl<D: 'static, F: Deferrable> RetireTarget for GraphWorkPool<D, F> {
-    /// Offers the frame back to the pool; one it refuses is stranded, never dropped here: without a dead-letter
-    /// handle it is let go.
-    fn hand_back(&self, frame: FrameBox) {
-        let _ = FrameSink::offer(self, frame);
     }
 }

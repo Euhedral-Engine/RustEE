@@ -509,6 +509,14 @@ fn fixture(
     for &(a, b) in edges {
         spec.edge(ids[a], ids[b], EdgeKind::Submission).unwrap();
     }
+    // The user's health check: a poisoned device is declared dead, and every frame waiting for it is released.
+    let device = gpu.clone();
+    let pool = lanes.pool.clone();
+    spec.set_health_check(move |_| {
+        if device.poisoned().is_some() {
+            pool.declare_dead();
+        }
+    });
     let retired: Retired = Arc::new(Mutex::new(Vec::new()));
     let log = retired.clone();
     let runs = Arc::new(AtomicUsize::new(0));
@@ -1064,4 +1072,50 @@ fn submit_marked_after_rejects_invalid_or_foreign_wait_with_zero_partial_waits()
         "no partial wait may be enqueued when waits contains an invalid marker: {:?}",
         gpu.log()
     );
+}
+
+/// Both lanes fault in turn; whichever lane faults, the quantum's retirement is never answered, and only the health
+/// check ends the wait.
+#[test]
+fn a_quantum_behind_a_faulted_lane_ends_device_failed_once_the_health_check_declares_the_device_dead()
+ {
+    for (first, second) in [(0, 1), (1, 0)] {
+        let f = fixture(
+            1024,
+            &[vec![LaneId(first)], vec![LaneId(second)]],
+            &[(0, 1)],
+            boom,
+        );
+        f.start(7);
+        f.settle();
+        assert_eq!(
+            f.graph.live(),
+            1,
+            "lanes {first},{second}: the retirement is never answered"
+        );
+        f.gpu.observe_fault();
+        f.settle();
+        assert!(f.gpu.poisoned().is_some());
+        f.settle();
+        assert_eq!(
+            f.graph.live(),
+            0,
+            "lanes {first},{second}: the quantum retired"
+        );
+        assert!(
+            matches!(
+                lock(&f.retired)[..],
+                [(7, QuantumOutcome::DeviceFailed { .. })]
+            ),
+            "lanes {first},{second}: {:?}",
+            lock(&f.retired)
+        );
+        f.graph.complete_gracefully();
+        f.graph.kill_all_and_complete();
+        f.settle();
+        assert!(
+            f.source.is_complete(),
+            "lanes {first},{second}: the graph completed"
+        );
+    }
 }

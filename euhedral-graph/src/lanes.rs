@@ -3,7 +3,7 @@
 use std::fmt;
 use std::num::NonZeroU64;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::retire_slot::RetireSlot;
 
@@ -129,8 +129,8 @@ pub trait LaneControl: Send + Sync {
     fn await_marker(&self, marker: Marker) -> Result<(), ControlError>;
 
     /// Arms a retirement after the work submitted to this lane so far: when that work ended, the backend's callback
-    /// calls [`RetireSlot::arrive`] with its status, which hands the frame parked in `slot` back, and does nothing
-    /// else. The lane holds a clone of `slot` until then.
+    /// calls [`RetireSlot::arrive`] with its status, which marks the retirement arrived and does nothing else. A
+    /// graph's frame waiting for it sits in its work source and is released once the slot arrived. The lane holds a clone of `slot` until then.
     fn notify_retired(&self, slot: &Arc<RetireSlot>) -> Result<(), ControlError>;
 
     /// Settles a retirement's `status`: the device failure behind it, or `None`. Never panics, takes no claim.
@@ -169,6 +169,8 @@ pub struct LanePool<L: DeviceQueue + ?Sized = dyn DeviceQueue> {
     reserved: u64,
     /// The home lane of the next graph run ([`next_home`](Self::next_home)).
     next_home: AtomicUsize,
+    /// Whether the user declared the device dead ([`declare_dead`](Self::declare_dead)).
+    dead: AtomicBool,
 }
 
 impl<L: DeviceQueue + ?Sized> fmt::Debug for LanePool<L> {
@@ -211,6 +213,7 @@ impl<L: DeviceQueue + ?Sized> LanePool<L> {
             placement: Placement::default(),
             reserved: 0,
             next_home: AtomicUsize::new(0),
+            dead: AtomicBool::new(false),
         }
     }
 
@@ -251,6 +254,21 @@ impl<L: DeviceQueue + ?Sized> LanePool<L> {
 
     pub fn lane(&self, id: LaneId) -> &Arc<L> {
         &self.lanes[id.0 as usize]
+    }
+
+    /// Declares the device behind these lanes dead: every frame of a graph on this pool that waits for a device
+    /// retirement is released at once, and its quantum ends [`QuantumOutcome::DeviceFailed`](crate::QuantumOutcome).
+    /// Nothing detects a fault for the pool: the user's health check calls this (see
+    /// [`StageGraphSpec::set_health_check`](crate::StageGraphSpec::set_health_check)) when their device has failed. It
+    /// covers the whole device, never one lane, and cannot be undone; a pool made by [`as_queues`](Self::as_queues) is
+    /// a separate pool with its own flag. Idempotent, thread safe, never blocks.
+    pub fn declare_dead(&self) {
+        self.dead.store(true, Ordering::Release);
+    }
+
+    /// Whether [`declare_dead`](Self::declare_dead) was called.
+    pub fn is_dead(&self) -> bool {
+        self.dead.load(Ordering::Acquire)
     }
 
     /// Whether `marker`'s work has completed. Never blocks. A marker of another queue, or of a lane
