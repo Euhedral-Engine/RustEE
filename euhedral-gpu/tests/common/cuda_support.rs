@@ -8,6 +8,7 @@
 )]
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use super::{HostWord, Item, Plan, Retirement, health_check, lock, pump, work_pool};
@@ -134,7 +135,15 @@ pub fn fault_run(retire_steps: bool) {
     )
     .unwrap();
     let check = health_check(&gpu, &lanes.queues);
-    let work = work_pool::<<CudaStream as Stream>::Lane>(2, check);
+    // The check starts once lane a's own retirement has arrived (nothing orders its callback before a declaration
+    // otherwise); with no retirement asked of lane a there is nothing to wait for.
+    let armed = Arc::new(AtomicBool::new(!retire_steps));
+    let switch = armed.clone();
+    let work = work_pool::<<CudaStream as Stream>::Lane>(2, move || {
+        if switch.load(Ordering::Acquire) {
+            check();
+        }
+    });
     let (spin, poke) = (
         module.kernel("spin").unwrap(),
         module.kernel("poke").unwrap(),
@@ -163,7 +172,11 @@ pub fn fault_run(retire_steps: bool) {
     assert!(
         wait_until(Duration::from_secs(30), || {
             pump(&work);
-            lock(&plan.probe.retired).len() >= expected
+            let retired = lock(&plan.probe.retired);
+            if retired.iter().any(|(_, step, _)| *step == 0) {
+                armed.store(true, Ordering::Release);
+            }
+            retired.len() >= expected
         }),
         "a retirement was stranded: {:?}",
         lock(&plan.probe.retired)
@@ -185,7 +198,7 @@ pub fn fault_run(retire_steps: bool) {
     );
     let expected = ControlError::Failed(GpuError::Poisoned(Box::new(cause)).to_string());
     // Step 1 ended because of the fault: the driver's answer carried it, or the health check declared the device dead
-    // before the answer came, whichever came first.
+    // before the answer came, whichever came first (a real race in the product, so either is right).
     assert!(
         matches!(step(1), Some(Retirement::Unanswered))
             || step(1) == Some(&Retirement::Failed(expected.clone())),

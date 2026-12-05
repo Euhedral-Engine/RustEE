@@ -126,6 +126,23 @@ fn lanes_on_the_device_run_a_chain_and_retire_it() {
     drop(pinned);
 }
 
+/// The dead flag is the device's: a declaration on lanes of one `CudaGpu` reaches the lanes of another over the same
+/// `Device` object.
+#[test]
+fn two_gpus_over_one_device_share_its_dead_flag() {
+    let Some(first) = gpu() else { return };
+    let second = euhedral_gpu::cuda::CudaGpu::from_device(first.device().clone()).unwrap();
+    let options = [("a", StreamOptions::default())];
+    let on_first = open_shared_lanes(&first, &options).unwrap();
+    let on_second = open_shared_lanes(&second, &options).unwrap();
+    assert!(!on_first.pool.is_dead() && !on_second.pool.is_dead());
+    on_first.pool.declare_dead();
+    assert!(
+        on_second.pool.is_dead(),
+        "the second GPU's lanes see the declaration"
+    );
+}
+
 #[test]
 fn the_high_priority_lane_has_the_devices_greatest_priority() {
     let Some(gpu) = gpu() else { return };
