@@ -21,7 +21,7 @@ The spec left these to the builder; they are settled here.
    - a lower shared driver crate would mean moving `Driver`, `Device` and the FFI types out of memory and re-exporting them: churn with no gain, because `euhedral-gpu` already sits above memory.
 2. **Trait shapes.** Associated types and generic associated types, not trait objects. `Stream::submit(f)` takes a closure that gets `&mut Self::Enqueue<'_>`. A recurring sequence is a closure over `&mut impl Sequence`, run by `Gpu::record`, `Gpu::fingerprint` and `Gpu::update`. Updates are positional: launch n of the update pass sets launch n of the recording. So no launch ids exist.
 3. **Errors.** One enum, `GpuError` (Task 2), `Clone + PartialEq`. Device faults are a variant of their own, so poisoning can tell them from call errors.
-4. **Argument builder: a builder API, not a derive.** `Args::new().arg(x).device(addr)`. Values are `unsafe trait KernelArg` types: primitives and arrays are built in, and an application implements it for its own `#[repr(C)]` structs. CUDA checks the argument count and sizes against `cuFuncGetParamCount`/`cuFuncGetParamInfo` when the driver has them (it does here: driver 615.71.09).
+4. **Argument builder: a builder API, not a derive.** `Args::new().arg(x).device(addr)`. Values are `unsafe trait KernelArg` types: primitives and arrays are built in, and an application implements it for its own `#[repr(C)]` structs. CUDA checks the argument count and sizes against `cuFuncGetParamCount`/`cuFuncGetParamInfo` when the driver has them.
 5. **Enqueue operations are `unsafe fn`s,** like `euhedral_memory::Copier::start`. A kernel or a copy can touch any device-visible memory, pinned host memory included. The builder and the geometry are safe.
 6. **Event-ring sizing behind `DeviceQueue::completed`.** Each CUDA stream has a ring of `StreamOptions::markers` events (default **256**, `CU_EVENT_DISABLE_TIMING`). Marker values count from 1. A slot is reused only once its previous value has completed. `mark()` on a full ring first rescans; if the ring is still full it returns `GpuError::Busy`, which a stage maps to `StageError::Retry`. `completed()` scans upward from the last completed value with `cuEventQuery` and stops at the first one not ready. If an await races a ring wrap, it may wait for *later* work on the marked stream. It never waits for earlier work and never forms a cycle: that later work was enqueued before the wait. After a device fault, `completed()` reports every marked value. No continuation is stranded, and each one learns the fault from `confirm_retired` or `Gpu::poisoned`.
 7. **Graph replay and `LanePool` lane choice.** A replay is one submission on the stream it is launched on. Its lane marker is that stream's `mark()` after `Graph::replay`. Lane choice is unchanged: a stage chooses its lane as before and replays on that lane's stream. The graph's inner branches are invisible to the pool. `record` runs the sequence for real once, exactly as a replay on `streams[0]` would run: the other streams fork from `streams[0]` at the start and join it at the end.
@@ -59,7 +59,7 @@ The spec left these to the builder; they are settled here.
 - Crate lints as `euhedral-memory`: `unsafe_op_in_unsafe_fn = "deny"`, `missing_debug_implementations = "warn"`, clippy `undocumented_unsafe_blocks`, `dbg_macro`, `todo` = "warn"; every `unsafe` block has a `// SAFETY:` comment. `euhedral-gpu/clippy.toml` copies `euhedral-graph/clippy.toml` with "euhedral-io's AsyncIo" kept in the reasons.
 - Gate before every commit: `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings`. Once `cuda` exists (Task 9), also run `cargo clippy -p euhedral-gpu --all-targets --features cuda -- -D warnings`.
 - Commands tagged **[GPU]** touch the device. On the development machine, run them through the machine's GPU queue, as the executor's brief says. Use the cargo target directory the brief gives.
-- Where NVRTC lives on the development machine: it is not on the loader path. A CUDA 13.1 toolkit is at `/home/brandon/qwen38-work/cuda-13.1` (`lib64/libnvrtc.so.13`, with `libnvrtc-builtins.so.13.1` beside it). [GPU] commands that compile from source set `CUDA_HOME=/home/brandon/qwen38-work/cuda-13.1`. The driver is 615.71.09 (CUDA 13.4 user-mode driver); the device is an RTX 5070 Ti, 16 GB, compute capability 12.0 (sm_120).
+- NVRTC is not on the loader path. It is found at the standard CUDA location (`/usr/local/cuda/lib64/libnvrtc.so.13`, with `libnvrtc-builtins.so.13.1` beside it), or through `EUHEDRAL_NVRTC` (the path to the `libnvrtc.so` file). [GPU] commands that compile from source set `EUHEDRAL_NVRTC=/usr/local/cuda/lib64/libnvrtc.so.13` when the toolkit is elsewhere.
 
 ## Review Focus
 
@@ -707,7 +707,7 @@ extern "C" __global__ void spin(unsigned long long cycles) {
     long long t = clock64(); while ((unsigned long long)(clock64() - t) < cycles) {} }
 extern "C" __global__ void poke(int* p) { *p = 1; }
 ```
-- [ ] **Step 3: Run** `cargo test -p euhedral-gpu --features cuda --lib nvrtc` and [GPU] `CUDA_HOME=/home/brandon/qwen38-work/cuda-13.1 cargo test -p euhedral-gpu --features cuda --test cuda nvrtc`. Expected: FAIL.
+- [ ] **Step 3: Run** `cargo test -p euhedral-gpu --features cuda --lib nvrtc` and [GPU] `EUHEDRAL_NVRTC=/usr/local/cuda/lib64/libnvrtc.so.13 cargo test -p euhedral-gpu --features cuda --test cuda nvrtc`. Expected: FAIL.
 - [ ] **Step 4: Implement** `nvrtc.rs`.
 - [ ] **Step 5: Run** the same commands. Expected: PASS.
 - [ ] **Step 6: Commit.** `git commit -m "euhedral-gpu: NVRTC loaded at run time, with a search order"`
@@ -773,7 +773,7 @@ impl Module for CudaModule; impl Kernel for CudaKernel
   - `missing_kernels_are_not_found`: `kernel("axpbx")` is `Err(NotFound(_))`.
   - `a_corrupt_cache_entry_is_rebuilt` (Review Focus 4): compile with `cache_dir`, overwrite the cached file with 16 garbage bytes, and `from_source` again succeeds and rewrites the file (the size differs from 16).
   - `a_cache_hit_skips_the_compiler`: the second `from_source` with the same inputs leaves the cache file's modified time unchanged.
-- [ ] **Step 3: Run** [GPU] `CUDA_HOME=/home/brandon/qwen38-work/cuda-13.1 cargo test -p euhedral-gpu --features cuda --test cuda module`. Expected: FAIL.
+- [ ] **Step 3: Run** [GPU] `EUHEDRAL_NVRTC=/usr/local/cuda/lib64/libnvrtc.so.13 cargo test -p euhedral-gpu --features cuda --test cuda module`. Expected: FAIL.
 - [ ] **Step 4: Implement** `module.rs`.
 - [ ] **Step 5: Run** the same command. Expected: PASS.
 - [ ] **Step 6: Commit.** `git commit -m "euhedral-gpu: CUDA modules from source (cached) and from images"`
@@ -981,7 +981,7 @@ pub struct CudaGraph { gpu: Arc<CudaGpu>, graph: CuGraph, exec: CuGraphExec, nod
 
 - [ ] **Step 1: Write the example and its kernel** as above. Comments speak generically: "a recurring sequence", "replays".
 - [ ] **Step 2: Build** `cargo build -p euhedral-gpu --features cuda --example graph_replay`. Expected: OK.
-- [ ] **Step 3: Run** [GPU] `CUDA_HOME=/home/brandon/qwen38-work/cuda-13.1 cargo run -p euhedral-gpu --features cuda --example graph_replay`. Expected: exit 0 and the line `100 replays matched the CPU reference; ...`. Run it a second time: the cache hit makes start-up faster (observe, do not assert).
+- [ ] **Step 3: Run** [GPU] `EUHEDRAL_NVRTC=/usr/local/cuda/lib64/libnvrtc.so.13 cargo run -p euhedral-gpu --features cuda --example graph_replay`. Expected: exit 0 and the line `100 replays matched the CPU reference; ...`. Run it a second time: the cache hit makes start-up faster (observe, do not assert).
 - [ ] **Step 4: Check that no lattice code waits on the host:** `grep -nE 'synchronize|thread::sleep|\.wait\(' euhedral-gpu/examples/graph_replay.rs`. Expected: only the main thread's `Latch` wait.
 - [ ] **Step 5: Commit.** `git commit -m "euhedral-gpu: acceptance example: own kernels, two streams, a graph replayed 100 times on the lattice"`
 
@@ -1050,7 +1050,7 @@ pub struct CudaGraph { gpu: Arc<CudaGpu>, graph: CuGraph, exec: CuGraphExec, nod
   - Task 17 confirms the callback's behaviour after a *sticky* fault on this driver. If it is not called, the poisoned path is what the test asserts.
   - A listener panic is caught in the trampoline.
 - **Callback record free.** Each callback's boxed record (the listener) is freed on the driver's callback thread after the listener returns. That is a host heap free, not a driver free; no frame is built or dropped there.
-- **Capture-info ABI.** `cuStreamGetCaptureInfo_v2` (6 args) and `_v3` (7 args, adds edge data) are both exported by driver 615. `GpuFns` prefers `_v3`. A launch whose capture shows more than one current dependency fails the capture rather than guessing.
+- **Capture-info ABI.** `cuStreamGetCaptureInfo_v2` (6 args) and `_v3` (7 args, adds edge data) are both exported by current drivers. `GpuFns` prefers `_v3`. A launch whose capture shows more than one current dependency fails the capture rather than guessing.
 - **Kernel node params layout.** `CUDA_KERNEL_NODE_PARAMS_v2` (CUDA 12.0+) adds `kern` and `ctx` after `extra`. A wrong layout would mis-set parameters, and Task 19's bit-for-bit tests catch it.
 - **Executable update failure modes.** `cuGraphExecUpdate_v2` can return:
   - `CU_GRAPH_EXEC_UPDATE_ERROR` (1), `TOPOLOGY_CHANGED` (2), `NODE_TYPE_CHANGED` (3), `FUNCTION_CHANGED` (4), `PARAMETERS_CHANGED` (5), `NOT_SUPPORTED` (6), `UNSUPPORTED_FUNCTION_CHANGE` (7) or `ATTRIBUTES_CHANGED` (8);

@@ -1352,7 +1352,7 @@ fn run(pack_cost: Duration) -> Option<Outcome> {
         get(&c.max_in_flight),
     );
     println!(
-        "wall-clock callbacks: {callbacks}, max {:?}, over 200 µs: {slow} (+{} preempted by the OS), blocking at all: {}; \
+        "wall-clock callbacks: {callbacks}, max {:?}, over 200 us: {slow} (+{} preempted by the OS), blocking at all: {}; \
          shutdown {closed_in:?}",
         Duration::from_nanos(get(&s.max_ns)),
         get(&s.preempted),
@@ -1426,11 +1426,11 @@ fn scenario(pack_cost: Duration) {
     // the preemption count cannot see. Set it on a quiet machine to assert.
     if std::env::var_os("EUHEDRAL_TEST_TIMING").is_none() {
         println!(
-            "timing (reported, not asserted; set EUHEDRAL_TEST_TIMING=1 to assert): {} callbacks over 200 µs, shutdown {:?}",
+            "timing (reported, not asserted; set EUHEDRAL_TEST_TIMING=1 to assert): {} callbacks over 200 us, shutdown {:?}",
             o.slow, o.closed_in
         );
     } else {
-        assert_eq!(o.slow, 0, "frame callbacks over 200 µs (not preempted)");
+        assert_eq!(o.slow, 0, "frame callbacks over 200 us (not preempted)");
         assert!(
             o.closed_in < Duration::from_millis(100),
             "shutdown took {:?}",
