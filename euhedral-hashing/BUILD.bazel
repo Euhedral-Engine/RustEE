@@ -38,6 +38,9 @@ rust_library(
         [
             "README.md",
             "src/**",
+            "tests/unit/byte_hasher.rs",
+            "tests/unit/primitives.rs",
+            "tests/unit/string_hasher.rs",
         ],
         exclude = ["src/**/*.rs"],
         allow_empty = True,
