@@ -484,6 +484,7 @@ fn takes_out_of_a_stranded_continuation(arrived: bool) {
     assert!(again, "a second take returns nothing");
     let (stream, (state, probe)) = taken.expect("the first take returns what the letter carried");
     assert_eq!(state, 41);
+    assert_eq!(stream.lane(), LaneId(0), "the stream of the retirement");
     assert_eq!(
         drops.load(Ordering::Relaxed),
         0,
