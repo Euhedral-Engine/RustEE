@@ -93,6 +93,36 @@ pub trait DeviceQueue: Send + Sync + fmt::Debug {
     fn control(&self) -> Option<&dyn LaneControl> {
         None
     }
+
+    /// The failure domain this queue belongs to: every queue of one failure domain gives the same handle, so one
+    /// declaration reaches every pool over its timelines. A queue that gives none (`None`, the default) shares the one
+    /// its pool makes.
+    fn failure_domain(&self) -> Option<Arc<FailureDomain>> {
+        None
+    }
+}
+
+/// Whether the user declared a failure domain dead: one flag, shared by every [`LanePool`] over the queues of that
+/// domain. Thread safe; never blocks; a declaration cannot be undone.
+#[derive(Debug, Default)]
+pub struct FailureDomain {
+    dead: AtomicBool,
+}
+
+impl FailureDomain {
+    pub fn new() -> Arc<Self> {
+        Arc::default()
+    }
+
+    /// Marks the failure domain dead. Idempotent.
+    pub(crate) fn declare_dead(&self) {
+        self.dead.store(true, Ordering::Release);
+    }
+
+    /// Whether [`declare_dead`](Self::declare_dead) was called.
+    pub(crate) fn is_dead(&self) -> bool {
+        self.dead.load(Ordering::Acquire)
+    }
 }
 
 /// Why a lane's control call did not do its work.
@@ -134,7 +164,7 @@ pub trait LaneControl: Send + Sync {
     fn confirm_retired(&self, status: i32) -> Option<ControlError>;
 }
 
-/// The device lanes of a process: a numbered set of queues, their markers and the device's dead flag.
+/// The device lanes of a process: a numbered set of queues, their markers and the failure domains they belong to.
 ///
 /// A marker names the queue and lane that issued it; [`reached`](Self::reached) says whether its work completed. Which
 /// lane a piece of work goes to is the caller's choice.
@@ -143,8 +173,8 @@ pub trait LaneControl: Send + Sync {
 /// backend's shared lane type gives the caller the lane itself to submit to ([`lane`](Self::lane)).
 pub struct LanePool<L: DeviceQueue + ?Sized = dyn DeviceQueue> {
     lanes: Vec<Arc<L>>,
-    /// Whether the user declared the device dead ([`declare_dead`](Self::declare_dead)).
-    dead: AtomicBool,
+    /// The failure domains of the lanes, each once; lanes that give none share one the pool made.
+    domains: Vec<Arc<FailureDomain>>,
 }
 
 impl<L: DeviceQueue + ?Sized> fmt::Debug for LanePool<L> {
@@ -166,12 +196,15 @@ impl<L: DeviceQueue + Sized + 'static> LanePool<L> {
     /// The query side of this pool: the same lanes as `dyn DeviceQueue`, for what only reads them without submitting.
     /// Made once, at set-up.
     pub fn as_queues(&self) -> Arc<LanePool> {
-        let queues = self
+        let lanes = self
             .lanes
             .iter()
             .map(|lane| lane.clone() as Arc<dyn DeviceQueue>)
             .collect();
-        Arc::new(LanePool::new(queues))
+        Arc::new(LanePool {
+            lanes,
+            domains: self.domains.clone(),
+        })
     }
 }
 
@@ -182,10 +215,21 @@ impl<L: DeviceQueue + ?Sized> LanePool<L> {
             !lanes.is_empty() && lanes.len() <= 64,
             "a lane pool needs 1 to 64 lanes"
         );
-        Self {
-            lanes,
-            dead: AtomicBool::new(false),
+        let mut domains: Vec<Arc<FailureDomain>> = Vec::new();
+        let mut unowned = false;
+        for lane in &lanes {
+            match lane.failure_domain() {
+                Some(handle) if !domains.iter().any(|known| Arc::ptr_eq(known, &handle)) => {
+                    domains.push(handle);
+                }
+                Some(_) => {}
+                None => unowned = true,
+            }
         }
+        if unowned {
+            domains.push(FailureDomain::new());
+        }
+        Self { lanes, domains }
     }
 
     pub fn len(&self) -> usize {
@@ -200,17 +244,20 @@ impl<L: DeviceQueue + ?Sized> LanePool<L> {
         &self.lanes[id.0 as usize]
     }
 
-    /// Marks the device behind these lanes dead: every wait on one of the pool's streams (a marker, a retirement) ends
-    /// as failed, including waits that are not answered. Nothing detects a fault for the pool: the caller who learns
-    /// the device failed calls this. It covers the whole device, never one lane, and cannot be undone; a pool made by
-    /// [`as_queues`](Self::as_queues) is a separate pool with its own flag. Idempotent, thread safe, never blocks.
+    /// Marks every failure domain of these lanes dead: every wait on one of their timelines (a marker, a retirement), in
+    /// this pool, in a view [`as_queues`](Self::as_queues) made, or in any other pool over the same domain, ends as
+    /// failed, including waits that are not answered. A pool over several failure domains marks all of them: to isolate
+    /// one, build one pool per failure domain. Nothing detects a failure for the pool: the caller who learns of it
+    /// calls this. It cannot be undone. Idempotent, thread safe, never blocks.
     pub fn declare_dead(&self) {
-        self.dead.store(true, Ordering::Release);
+        for domain in &self.domains {
+            domain.declare_dead();
+        }
     }
 
-    /// Whether [`declare_dead`](Self::declare_dead) was called.
+    /// Whether [`declare_dead`](Self::declare_dead) was called on this pool or on any pool over one of its failure domains.
     pub fn is_dead(&self) -> bool {
-        self.dead.load(Ordering::Acquire)
+        self.domains.iter().any(|domain| domain.is_dead())
     }
 
     /// Whether `marker`'s work has completed. Never blocks. A marker of another queue, or of a lane
@@ -279,181 +326,5 @@ impl LanePoolBuilder {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::Ordering;
-
-    #[derive(Debug)]
-    struct Idle(QueueId);
-
-    impl DeviceQueue for Idle {
-        fn id(&self) -> QueueId {
-            self.0
-        }
-
-        fn completed(&self) -> u64 {
-            0
-        }
-
-        fn name(&self) -> &str {
-            "idle"
-        }
-    }
-
-    /// A queue with a settable issued and completed value.
-    #[derive(Debug)]
-    struct Counting {
-        id: QueueId,
-        issued: std::sync::atomic::AtomicU64,
-        completed: std::sync::atomic::AtomicU64,
-    }
-
-    impl DeviceQueue for Counting {
-        fn id(&self) -> QueueId {
-            self.id
-        }
-
-        fn completed(&self) -> u64 {
-            self.completed.load(Ordering::Acquire)
-        }
-
-        fn issued(&self) -> u64 {
-            self.issued.load(Ordering::Acquire)
-        }
-
-        fn name(&self) -> &str {
-            "counting"
-        }
-    }
-
-    #[test]
-    fn a_pool_is_idle_when_every_lane_reached_what_it_issued() {
-        let make = || {
-            Arc::new(Counting {
-                id: QueueId::next(),
-                issued: 0.into(),
-                completed: 0.into(),
-            })
-        };
-        let (a, b) = (make(), make());
-        let pool = LanePool::new(vec![a.clone(), b.clone()]);
-        assert!(pool.idle(), "nothing issued");
-        a.issued.store(3, Ordering::Release);
-        assert!(!pool.idle(), "lane a has marked work in flight");
-        a.completed.store(2, Ordering::Release);
-        assert!(!pool.idle());
-        a.completed.store(3, Ordering::Release);
-        assert!(pool.idle());
-        b.issued.store(1, Ordering::Release);
-        assert!(!pool.idle(), "lane b has");
-        assert!(
-            LanePool::new(vec![Arc::new(Idle(QueueId::next()))]).idle(),
-            "the default issued is completed"
-        );
-    }
-
-    fn pool(lanes: usize) -> LanePool {
-        LanePool::new(
-            (0..lanes)
-                .map(|_| Arc::new(Idle(QueueId::next())) as Arc<dyn DeviceQueue>)
-                .collect(),
-        )
-    }
-
-    #[test]
-    fn a_marker_is_reached_once_its_lane_completed_it() {
-        let pool = pool(1);
-        let queue = pool.lane(LaneId(0)).id();
-        assert!(pool.reached(Marker::new(queue, LaneId(0), 0)));
-        assert!(!pool.reached(Marker::new(queue, LaneId(0), 1)));
-    }
-
-    #[test]
-    fn a_marker_of_another_queue_or_lane_is_never_reached() {
-        let (ours, theirs) = (pool(2), pool(2));
-        let foreign = theirs.lane(LaneId(0)).id();
-        assert_ne!(foreign, ours.lane(LaneId(0)).id());
-        // The lane exists here and the value is long done, but the queue is another's.
-        assert!(!ours.reached(Marker::new(foreign, LaneId(0), 0)));
-        // A lane this pool does not have.
-        let own = ours.lane(LaneId(0)).id();
-        assert!(!ours.reached(Marker::new(own, LaneId(9), 0)));
-        // A queue's own lane in the wrong place.
-        assert!(!ours.reached(Marker::new(own, LaneId(1), 0)));
-    }
-
-    #[test]
-    fn queue_ids_are_unique_and_non_zero() {
-        let ids: Vec<QueueId> = (0..100).map(|_| QueueId::next()).collect();
-        for (i, a) in ids.iter().enumerate() {
-            assert!(a.get() > 0);
-            assert!(ids[i + 1..].iter().all(|b| a != b));
-        }
-    }
-
-    #[test]
-    fn a_built_pool_holds_each_reserved_lane_at_its_id() {
-        let mut builder = LanePoolBuilder::new();
-        let a = builder.reserve(2);
-        let b = builder.reserve(3);
-        assert_eq!((a, b), (LaneId(0), LaneId(2)));
-        let queues: Vec<Arc<dyn DeviceQueue>> = (0..5)
-            .map(|_| Arc::new(Idle(QueueId::next())) as Arc<dyn DeviceQueue>)
-            .collect();
-        // Set out of order: ids, not call order, place a queue.
-        for i in [3usize, 0, 4, 1, 2] {
-            builder.set(LaneId(i as u16), queues[i].clone());
-        }
-        let pool = builder.build();
-        assert_eq!(pool.len(), 5);
-        for (i, queue) in queues.iter().enumerate() {
-            assert_eq!(pool.lane(LaneId(i as u16)).id(), queue.id());
-        }
-    }
-
-    #[test]
-    fn a_pool_of_two_backends_reaches_markers_of_both() {
-        let mut builder = LanePoolBuilder::new();
-        let first = builder.reserve(1);
-        let second = builder.reserve(1);
-        let (x, y) = (
-            Arc::new(Idle(QueueId::next())),
-            Arc::new(Idle(QueueId::next())),
-        );
-        builder.set(first, x.clone());
-        builder.set(second, y.clone());
-        let pool = builder.build();
-        assert!(pool.reached(Marker::new(x.id(), first, 0)));
-        assert!(pool.reached(Marker::new(y.id(), second, 0)));
-        assert!(
-            !pool.reached(Marker::new(x.id(), second, 0)),
-            "a queue at another lane"
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "never set")]
-    fn building_with_an_unset_lane_panics() {
-        let mut builder = LanePoolBuilder::new();
-        builder.reserve(2);
-        builder.set(LaneId(0), Arc::new(Idle(QueueId::next())));
-        let _ = builder.build();
-    }
-
-    #[test]
-    #[should_panic(expected = "already set")]
-    fn setting_a_lane_twice_panics() {
-        let mut builder = LanePoolBuilder::new();
-        let lane = builder.reserve(1);
-        builder.set(lane, Arc::new(Idle(QueueId::next())));
-        builder.set(lane, Arc::new(Idle(QueueId::next())));
-    }
-
-    #[test]
-    #[should_panic(expected = "at most 64")]
-    fn reserving_past_64_lanes_panics() {
-        let mut builder = LanePoolBuilder::new();
-        builder.reserve(60);
-        builder.reserve(5);
-    }
-}
+#[path = "../tests/unit/lanes.rs"]
+mod tests;

@@ -23,11 +23,9 @@
 //! retirement armed on it names the slot its callback fills ([`LaneControl::notify_retired`]), and what a stage's work
 //! reads is held by the stage, released in its `retired` hook.
 //!
-//! In RustEE's model the owner is a lane's `LatticeSource`: the lattice serializes its `request` and `pull`, so
-//! whichever worker runs them is the submitter's only user, and nothing is locked. [`open_lane_sources`](crate::open_lane_sources)
-//! opens a device's streams that way; work for a lane from other frames reaches the source through the lock-free
-//! intakes of `euhedral-graph`. A chain of frames can instead carry the submitter along, as
-//! [`retire_into`](crate::retire_into) does.
+//! In RustEE's model a lane's work is an ordered `WorkPool` over [`open_shared_lanes`](crate::open_shared_lanes): a frame
+//! submits to its lane's stream through `&self` when it runs, and a frame that waits for a retirement holds its
+//! partition. A chain of frames can instead carry an owned submitter along, as [`retire_into`](crate::retire_into) does.
 
 use std::any::Any;
 #[cfg(any(feature = "fake", feature = "cuda"))]
@@ -160,13 +158,12 @@ pub trait Gpu: Send + Sync + fmt::Debug + Sized + 'static {
 /// The submitter of one ordered queue of device work, and a lane of a [`LanePool`].
 ///
 /// A stream has one owner: every call that enqueues takes `&mut self`, and the type is `Send` (it can move to another
-/// thread, or travel inside a frame) but not `Sync`. In RustEE's model the owner is a `LatticeSource`: the lattice
-/// serializes its `request` and `pull`, so the source is the submitter's only user, whichever worker runs it. The pool
-/// holds the stream's [`queue`](Self::queue) instead, which is shared and only reads.
+/// thread, or travel inside a frame) but not `Sync`. The pool holds the stream's [`queue`](Self::queue) instead, which is
+/// shared and only reads. Work that many frames submit to one stream uses its [`shared`](Self::shared) lane.
 ///
 /// **Dropping a submitter is a shutdown call**: it waits for the stream's work, and every callback it armed, to end. A
-/// submitter is dropped in the owning source's lifecycle stop path; a continuation that is done with a stream hands it
-/// back to that source instead of dropping it in a frame (see [`retire_into`](crate::retire_into)).
+/// submitter is dropped in a lifecycle stop path, never in a frame; a continuation that is done with a stream hands it
+/// back instead of dropping it (see [`retire_into`](crate::retire_into)).
 pub trait Stream: Send + Sized + 'static {
     type Gpu: Gpu<Stream = Self>;
     type Enqueue<'a>: Enqueue<Kernel = <Self::Gpu as Gpu>::Kernel>;
@@ -299,7 +296,7 @@ pub trait Stream: Send + Sized + 'static {
 /// Java's `GpuStream`, where a stage submits to its lane directly from whichever worker runs it.
 ///
 /// A lane is a [`DeviceQueue`] too, so a [`LanePool`] of lanes (typed over the lane, as Java's `LanePool` holds
-/// streams) is both what the lane intakes poll and what a stage reaches through
+/// streams) is both what a user's readiness check queries and what a stage reaches through
 /// [`StageCx::lane_handle`](euhedral_graph::StageCx::lane_handle). It is a [`LaneControl`] as well: it orders its later
 /// work behind another lane's marker and arms retirements that name their sink, which is what a stage graph uses to
 /// join its lanes and retire a quantum.
@@ -315,7 +312,10 @@ pub trait Stream: Send + Sized + 'static {
 /// - **Retirement** names its slot: [`LaneControl::notify_retired`] takes the [`RetireSlot`](euhedral_graph::RetireSlot)
 ///   the driver callback stores the status in (Java `notifyRetired(listener)`). Each armed retirement delivers
 ///   **exactly one** completion status to its slot, carrying `0` on success or the backend's non-zero device error
-///   status on a stream or context fault rather than hanging unanswered. The callback fills the slot and does
+///   status on a stream or context fault, except a retirement that waits behind a marker of a lane that faulted: its
+///   callback may never come. The caller's own health check finds that (it asks the queues whether their work
+///   completed, then calls `declare_dead` on the pool), and a frame waiting on its slot is released by the declaration.
+///   The callback fills the slot and does
 ///   nothing else; the frame settles the status with
 ///   [`LaneControl::confirm_retired`] on an ordinary thread, never in the callback and never in a source's `request`
 ///   or `pull`. Nothing is claimed or queued in between, so two parties retiring on one lane never see each other's

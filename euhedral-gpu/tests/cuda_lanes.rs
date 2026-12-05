@@ -1,64 +1,47 @@
-//! Lane sources on the CUDA backend, on a real device. Every test skips, passing, when no driver or device is present.
+//! Shared lanes under an ordered work pool on the CUDA backend, on a real device. Every test skips, passing, when no
+//! driver or device is present.
 #![cfg(feature = "cuda")]
 #![allow(
     clippy::disallowed_methods,
-    reason = "the test thread is not a lattice worker: it requests the sources and sleeps between rounds"
+    reason = "the test thread is not a lattice worker: it pumps the pool and sleeps between rounds"
 )]
 
 mod common;
 
-use std::convert::Infallible;
-use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Duration;
 
 use common::cuda_support::{Pinned, device_word, gpu, module, wait_until};
-use common::{HostWord, Item, Plan, Probe, Value, collect_all, lock, pump_from};
-use euhedral_gpu::cuda::{CudaGpu, CudaKernel, CudaModule, CudaStream};
-use euhedral_gpu::{
-    Args, Gpu, GpuError, LaneEnqueue, LaneSpec, Launch, Module, Stream, StreamOptions,
-    StreamPriority, open_lane_sources,
-};
-use euhedral_graph::testing::FakeLanes;
-use euhedral_graph::{
-    Deliver, GroupId, LaneCx, LaneId, LaneIntakes, LanePoolBuilder, LaneSource, LaneSubmit,
-    LaneWork, Marker, Outcome,
-};
+use common::{HostWord, Item, Plan, Work, lock, pump, work_pool};
+use euhedral_gpu::cuda::{CudaModule, CudaStream};
+use euhedral_gpu::{Args, Gpu, Module, Stream, StreamOptions, StreamPriority, open_shared_lanes};
+use euhedral_graph::testing::{FakeDevice, StepClock};
+use euhedral_graph::{ControlError, LaneControl, LaneId};
 
-type CudaItem = Item<CudaStream>;
-
-fn specs(names: &[(&str, StreamPriority)]) -> Vec<LaneSpec<()>> {
-    names
-        .iter()
-        .map(|(name, priority)| LaneSpec {
-            name: (*name).to_owned(),
-            options: StreamOptions {
-                priority: *priority,
-                ..StreamOptions::default()
-            },
-            state: (),
-        })
-        .collect()
-}
+type CudaLane = <CudaStream as Stream>::Lane;
 
 /// A chain of `steps` fold items: even steps spin for about a millisecond, then every step sets `x = 0.5 * x + c`, an
 /// order-sensitive fold of a float word; the host word receives its bits. A step that ran before its predecessor
 /// finished (a lane that did not wait for the marker) would read the word too early.
 fn fold_plan(
     module: &CudaModule,
+    lanes: &Arc<euhedral_graph::LanePool<CudaLane>>,
+    work: &Arc<Work<CudaLane>>,
     word: u64,
     host: HostWord,
     steps: u32,
-    route: impl Fn(u32) -> Deliver + Send + Sync + 'static,
-) -> (Arc<Plan<CudaStream>>, f32) {
+    route: impl Fn(u32) -> usize + Send + Sync + 'static,
+) -> (Arc<Plan<CudaLane>>, f32) {
     let spin = module.kernel("spin").unwrap();
     let axpb = module.kernel("axpb").unwrap();
     let c = |step: u32| ((step % 7) + 1) as f32;
     let expected = (0..steps).fold(0.0f32, |x, step| 0.5 * x + c(step));
-    let plan = Arc::new(Plan {
+    let plan = Plan::new(
+        lanes,
+        work,
         steps,
-        route: Box::new(route),
-        launches: Box::new(move |step| {
+        route,
+        move |step| {
             let fold = (
                 axpb.clone(),
                 Args::new()
@@ -73,70 +56,91 @@ fn fold_plan(
             } else {
                 vec![fold]
             }
-        }),
-        device_word: word,
-        host_word: host,
-        probe: Probe::new(),
-        retire_steps: false,
-        _stream: PhantomData,
-    });
-    (plan, expected)
+        },
+        word,
+        host,
+    );
+    (Arc::new(plan), expected)
 }
 
 #[test]
-fn lane_sources_on_the_device_run_a_chain_and_retire_it() {
+fn lanes_on_the_device_run_a_chain_and_retire_it() {
     let Some(gpu) = gpu() else { return };
     let Some(module) = module(&gpu) else { return };
     let (mem, block) = device_word(&gpu);
     let pinned = Pinned::new(&gpu);
-    let opened = open_lane_sources::<_, (), CudaItem>(
+    let lanes = open_shared_lanes(
         &gpu,
-        specs(&[
-            ("k0", StreamPriority::Normal),
-            ("k1", StreamPriority::Normal),
-            ("k2", StreamPriority::Normal),
-            ("kv", StreamPriority::High),
-        ]),
-        &[&[LaneId(0), LaneId(1), LaneId(2)]],
+        &[
+            ("k0", StreamOptions::default()),
+            ("k1", StreamOptions::default()),
+            ("k2", StreamOptions::default()),
+            (
+                "kv",
+                StreamOptions {
+                    priority: StreamPriority::High,
+                    ..StreamOptions::default()
+                },
+            ),
+        ],
     )
     .unwrap();
-    // 300 items alternate between the group and the high-priority lane, then one copies the word out and retires.
+    let work = work_pool::<CudaLane>(4, || {});
+    // 300 items alternate between the first three lanes and the high-priority lane, then one copies the word out and
+    // retires.
     let steps = 300;
-    let (plan, expected) = fold_plan(&module, block.addr, pinned.word(), steps, |step| {
-        if step % 2 == 0 {
-            Deliver::Group(GroupId(0))
-        } else {
-            Deliver::Lane(LaneId(3))
-        }
-    });
-    let collect = collect_all(&opened.sources);
-    opened
-        .intakes
-        .deliver(CudaItem::first(&plan), Deliver::Group(GroupId(0)))
-        .unwrap();
-    // The start of each round rotates, so k1 and k2 take group work too.
-    let mut round = 0;
+    let (plan, expected) = fold_plan(
+        &module,
+        &lanes.pool,
+        &work,
+        block.addr,
+        pinned.word(),
+        steps,
+        |step| {
+            if step % 2 == 0 {
+                usize::try_from(step / 2 % 3).unwrap()
+            } else {
+                3
+            }
+        },
+    );
+    let offered = work.offer(0, work.take_frame(Item::first(&plan)));
+    assert!(offered.is_ok(), "the pool refused the item");
     assert!(
         wait_until(Duration::from_secs(10), || {
-            pump_from(&opened.sources, round % 4);
-            round += 1;
-            !collect.received().is_empty()
+            pump(&work);
+            !plan.probe.received().is_empty()
         }),
         "the chain did not finish in time: {} items ran",
         plan.probe.ran().len()
     );
-    assert_eq!(collect.received().len(), 1);
-    let got = f32::from_bits(u32::try_from(collect.received()[0]).unwrap());
+    assert_eq!(plan.probe.received().len(), 1);
+    let got = f32::from_bits(u32::try_from(plan.probe.received()[0]).unwrap());
     assert_eq!(got, expected, "the fold ran out of order");
     assert!(lock(&plan.probe.failed).is_empty());
-    let retired = lock(&plan.probe.retired).clone();
-    assert_eq!(retired.len(), 1);
-    assert!(retired[0].2.is_none(), "{retired:?}");
+    assert_eq!(lock(&plan.probe.retired).len(), 1);
     assert_eq!(plan.probe.ran().len(), steps as usize + 1);
-    drop((opened, collect));
+    drop((work, plan, lanes));
     // SAFETY: the lanes are gone (their streams waited for their work); nothing uses the block.
     unsafe { euhedral_memory::Backend::free(&mem, block) };
     drop(pinned);
+}
+
+/// The dead flag is the device's: a declaration on lanes of one `CudaGpu` reaches the lanes of another over the same
+/// `Device` object.
+#[test]
+fn two_gpus_over_one_device_share_its_dead_flag() {
+    let Some(first) = gpu() else { return };
+    let second = euhedral_gpu::cuda::CudaGpu::from_device(first.device().clone()).unwrap();
+    let options = [("a", StreamOptions::default())];
+    let on_first = open_shared_lanes(&first, &options).unwrap();
+    let on_second = open_shared_lanes(&second, &options).unwrap();
+    assert!(!on_first.pool.is_dead() && !on_second.pool.is_dead());
+    on_first.pool.declare_dead();
+    assert!(
+        on_second.pool.is_dead(),
+        "the second GPU's lanes see the declaration"
+    );
 }
 
 #[test]
@@ -168,200 +172,61 @@ fn the_high_priority_lane_has_the_devices_greatest_priority() {
     assert!(greatest <= 0 && least >= 0);
 }
 
-/// Sets the buffer with a driver call on the lane's raw handle, behind a spin so that a missing order shows.
-struct RawMemset {
-    gpu: Arc<CudaGpu>,
-    spin: CudaKernel,
-    dst: u64,
-    host: HostWord,
-    probe: Arc<Probe>,
-    stage: u8,
-    waits: Vec<Marker>,
-}
-
-impl LaneWork<CudaStream, ()> for RawMemset {
-    const KINDS: &'static [&'static str] = &["memset", "read"];
-
-    fn kind(&self) -> usize {
-        usize::from(self.stage)
-    }
-
-    fn waits(&self) -> &[Marker] {
-        &self.waits
-    }
-
-    fn run(&mut self, cx: &mut LaneCx<'_, CudaStream, (), Self>) -> Outcome<Infallible, GpuError> {
-        lock(&self.probe.ran).push((0, u32::from(self.stage)));
-        if self.stage == 1 {
-            let (dst, host) = (self.dst, self.host.bytes());
-            let read = cx.submitter().submit(|q| {
-                // SAFETY: the host word is pinned and lives until the test frees it, after the lanes are gone; the
-                // device word is a live allocation behind the memset.
-                unsafe { q.copy_to_host(host, dst, 4) }
-            });
-            return match read {
-                Ok(()) => Outcome::Submitted { retire: true },
-                Err(error) => Outcome::Failed(error),
-            };
-        }
-        let spin = self.spin.clone();
-        let spun = cx.submitter().submit(|q| {
-            // SAFETY: the spin touches no memory.
-            unsafe { q.launch(&spin, Launch::linear(1, 1), &Args::new().arg(20_000_000u64)) }
-        });
-        if let Err(error) = spun {
-            return Outcome::Failed(error);
-        }
-        let symbol = self.gpu.device().driver.symbol(c"cuMemsetD8Async");
-        assert!(!symbol.is_null());
-        // SAFETY: the driver exports cuMemsetD8Async(CUdeviceptr, unsigned char, size_t, CUstream) -> CUresult.
-        let memset: unsafe extern "C" fn(u64, u8, usize, *mut std::ffi::c_void) -> i32 =
-            unsafe { std::mem::transmute(symbol) };
-        let _context = self.gpu.device().enter().unwrap();
-        // SAFETY: the lane's handle, used from inside an item of this lane with the context current; the next mark
-        // covers the work. The destination is a live allocation of at least 4 bytes that only this chain touches.
-        let code = unsafe { memset(self.dst, 0xAB, 4, cx.submitter().raw()) };
-        assert_eq!(code, 0);
-        Outcome::Submitted { retire: false }
-    }
-
-    fn then(&mut self, marker: Option<Marker>, cx: &mut LaneCx<'_, CudaStream, (), Self>) {
-        if self.stage == 1 {
-            return;
-        }
-        let next = RawMemset {
-            gpu: self.gpu.clone(),
-            spin: self.spin.clone(),
-            dst: self.dst,
-            host: self.host,
-            probe: self.probe.clone(),
-            stage: 1,
-            waits: marker.into_iter().collect(),
-        };
-        cx.deliver(next, Deliver::Lane(LaneId(1))).unwrap();
-    }
-
-    fn retired(
-        self,
-        _marker: Marker,
-        failure: Option<GpuError>,
-        cx: &mut LaneCx<'_, CudaStream, (), Self>,
-    ) {
-        assert!(failure.is_none(), "{failure:?}");
-        cx.ready(Value::frame(u64::from(self.host.load())));
-    }
-
-    fn failed(self, error: GpuError, _cx: &mut LaneCx<'_, CudaStream, (), Self>) {
-        lock(&self.probe.failed).push((0, u32::from(self.stage), error));
-    }
-}
-
 #[test]
-fn work_enqueued_on_the_raw_handle_is_covered_by_the_next_mark() {
+fn a_foreign_marker_is_bridged_by_the_item_not_awaited_by_the_lane() {
     let Some(gpu) = gpu() else { return };
     let Some(module) = module(&gpu) else { return };
     let (mem, block) = device_word(&gpu);
     let pinned = Pinned::new(&gpu);
-    let opened = open_lane_sources::<_, (), RawMemset>(
+    let lanes = open_shared_lanes(
         &gpu,
-        specs(&[("a", StreamPriority::Normal), ("b", StreamPriority::Normal)]),
-        &[],
+        &[
+            ("a", StreamOptions::default()),
+            ("b", StreamOptions::default()),
+        ],
     )
     .unwrap();
-    let collect = collect_all(&opened.sources);
-    let probe = Probe::new();
-    let first = RawMemset {
-        gpu: gpu.clone(),
-        spin: module.kernel("spin").unwrap(),
-        dst: block.addr,
-        host: pinned.word(),
-        probe: probe.clone(),
-        stage: 0,
-        waits: Vec::new(),
-    };
-    opened
-        .intakes
-        .deliver(first, Deliver::Lane(LaneId(0)))
-        .unwrap();
-    let mut round = 0;
-    assert!(wait_until(Duration::from_secs(10), || {
-        pump_from(&opened.sources, round % 2);
-        round += 1;
-        !collect.received().is_empty()
-    }));
-    // The dependent item on lane b copied the bytes out behind the marker that covers the raw memset.
-    assert_eq!(collect.received(), vec![0xABAB_ABAB]);
-    assert!(lock(&probe.failed).is_empty());
-    drop((opened, collect));
-    // SAFETY: the lanes are gone; nothing uses the block.
-    unsafe { euhedral_memory::Backend::free(&mem, block) };
-    drop(pinned);
-}
-
-#[test]
-fn a_foreign_lane_in_the_pool_is_bridged_not_awaited() {
-    let Some(gpu) = gpu() else { return };
-    let Some(module) = module(&gpu) else { return };
-    let (mem, block) = device_word(&gpu);
-    let pinned = Pinned::new(&gpu);
-    // One pool of two backends. The foreign lane is reserved first, so the CUDA lanes open at ids 1 and 2 and the
-    // lane array has a hole below them.
-    let mut builder = LanePoolBuilder::new();
-    let foreign_first = builder.reserve(1);
-    let first = builder.reserve(2);
-    assert_eq!((foreign_first, first), (LaneId(0), LaneId(1)));
-    let streams = gpu
-        .open_lanes_at(first, &["a", "b"], &[StreamOptions::default(); 2])
-        .unwrap();
-    assert_eq!(Stream::lane(&streams[0]), LaneId(1));
-    assert_eq!(Stream::lane(&streams[1]), LaneId(2));
-    for stream in &streams {
-        builder.set(Stream::lane(stream), Stream::queue(stream));
-    }
-    let (_fake, mut foreign, queues) = FakeLanes::open(foreign_first, 1);
-    builder.set(foreign_first, queues.into_iter().next().unwrap());
-    let pool = builder.build();
-    let marker = LaneSubmit::mark(&mut foreign[0]).unwrap().unwrap();
-    assert!(!LaneSubmit::accepts(&streams[0], marker));
-    // The hole below the call's first lane is a lane of no stream, even under this stream's own queue.
-    let hole = Marker::new(Stream::id(&streams[0]), LaneId(0), 1);
-    assert!(!LaneSubmit::accepts(&streams[0], hole));
-    // Awaiting it is refused, not an index out of range.
-    let mut probe_stream = streams;
+    let work = work_pool::<CudaLane>(2, || {});
+    // A lane of another backend: its marker completes when the test steps the clock.
+    let clock = StepClock::new();
+    let (foreign, devices) = FakeDevice::pool_stepped(&["foreign"], &clock);
+    let marker = devices[0].submit(Duration::from_millis(5), &[]);
+    // Awaiting it on the device is refused, not an index out of range.
     assert!(matches!(
-        Stream::await_marker(&mut probe_stream[0], hole),
-        Err(GpuError::Invalid(_))
+        lanes.pool.lane(LaneId(0)).await_marker(marker),
+        Err(ControlError::Invalid(_))
     ));
-    let (intakes, inputs) = LaneIntakes::<CudaItem>::new(&pool, &[]).unwrap();
-    // The foreign lane has no source; the inputs are in lane order, so the CUDA lanes' are the ones after it.
-    let sources: Vec<_> = probe_stream
-        .into_iter()
-        .zip(inputs.into_iter().skip(1))
-        .map(|(stream, input)| LaneSource::new(stream, (), input, intakes.clone()))
-        .collect();
-    let collect = collect_all(&sources);
-    // A chain of one step, then the read; the first item names the foreign marker among its inputs.
-    let (plan, expected) = fold_plan(&module, block.addr, pinned.word(), 1, |_| {
-        Deliver::Lane(LaneId(2))
-    });
-    let mut item = CudaItem::first(&plan);
-    item.waits = vec![marker];
-    intakes.deliver(item, Deliver::Lane(first)).unwrap();
-    let mut round = 0;
+    let (plan, expected) = fold_plan(
+        &module,
+        &lanes.pool,
+        &work,
+        block.addr,
+        pinned.word(),
+        1,
+        |step| step as usize,
+    );
+    let offered = work.offer(
+        0,
+        work.take_frame(Item::behind_foreign(&plan, &foreign, marker)),
+    );
+    assert!(offered.is_ok(), "the pool refused the item");
+    pump(&work);
+    assert!(
+        plan.probe.ran().is_empty(),
+        "the foreign marker is not reached"
+    );
+    clock.advance_by(Duration::from_millis(5));
     assert!(wait_until(Duration::from_secs(10), || {
-        pump_from(&sources, round % 2);
-        round += 1;
-        !collect.received().is_empty()
+        pump(&work);
+        !plan.probe.received().is_empty()
     }));
-    // The foreign marker is for the item to bridge; the lane never tried to wait for it on the device (which would
-    // have been refused as a marker of no stream of this call).
     assert_eq!(*lock(&plan.probe.bridged), vec![(0, marker)]);
     assert!(lock(&plan.probe.failed).is_empty());
     assert_eq!(
-        f32::from_bits(u32::try_from(collect.received()[0]).unwrap()),
+        f32::from_bits(u32::try_from(plan.probe.received()[0]).unwrap()),
         expected
     );
-    drop((sources, intakes, collect));
+    drop((work, plan, lanes));
     // SAFETY: the lanes are gone; nothing uses the block.
     unsafe { euhedral_memory::Backend::free(&mem, block) };
     drop(pinned);

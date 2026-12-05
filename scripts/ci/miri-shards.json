@@ -179,7 +179,7 @@
   "crate": "euhedral-graph",
   "seeds": 1,
   "commands": [
-   "cargo miri test -p euhedral-graph --lib -- stage_graph::tests::a_quantum_joins stage_graph::tests::a_quantum_retires_on_a_lane stage_graph::tests::a_quantum_that_used_two_lanes stage_graph::tests::a_quantum_that_used_no_lane_at_quiesce stage_graph::tests::a_failed_lane_stage_beside stage_graph::tests::a_killed_lane_stage_beside stage_graph::tests::a_killed_quantum_that_used_only stage_graph::tests::a_device_failure stage_graph::tests::a_hook_runs stage_graph::tests::a_quantum_that_ran_nothing stage_graph::tests::a_refused_retirement",
+   "cargo miri test -p euhedral-graph --lib -- stage_graph::tests::a_quantum_joins stage_graph::tests::a_quantum_retires_on_a_lane stage_graph::tests::a_quantum_that_used_two_lanes stage_graph::tests::a_quantum_that_used_no_lane_at_quiesce stage_graph::tests::a_failed_lane_stage_beside stage_graph::tests::a_killed_lane_stage_beside stage_graph::tests::a_killed_quantum_that_used_only stage_graph::tests::a_device_failure stage_graph::tests::a_hook_runs stage_graph::tests::a_quantum_that_ran_nothing stage_graph::tests::a_refused_retirement lanes::tests::a_view lanes::tests::pools_over_one_failure_domain lanes::tests::a_pool_wide_declaration",
    "cargo miri test -p euhedral-graph --lib -- stage_graph::tests::a_completion_edge_waits"
   ]
  },
