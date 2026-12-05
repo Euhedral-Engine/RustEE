@@ -80,7 +80,7 @@ rust_library(
             "tests/unit/frames/benchmark/tests.rs",
             "tests/unit/frames/callback/tests.rs",
             "tests/unit/frames/collection/tests.rs",
-            "tests/unit/frames/pipeline/tests.rs",
+            "tests/unit/frames/pipeline.rs",
             "tests/unit/frames/runnable/tests.rs",
             "tests/unit/frames/step/tests.rs",
             "tests/unit/frames/testing.rs",
