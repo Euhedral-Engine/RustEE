@@ -3,14 +3,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use euhedral_graph::{DeviceQueue, LaneControl, LaneId, Marker, QueueId, RetireSlot};
+use euhedral_graph::{FailureDomain, LaneControl, LaneId, Marker, QueueId, RetireSlot, Timeline};
 
 use crate::kept::Kept;
-use crate::retire::{RetireSink, Retirements};
+use crate::retire::Retirements;
 use crate::spans::{Span, SpanBook};
-use crate::{Gpu, GpuError, POISONED_STATUS, RetireListener, RetireTicket, Stream, StreamPriority};
-
-use crate::lanes::Probe;
+use crate::{Gpu, GpuError, POISONED_STATUS, RetireTicket, Stream, StreamPriority};
 
 use super::{FAKE_GREATEST_PRIORITY, FAKE_NORMAL_PRIORITY, FakeEnqueue, FakeGpu, QOp};
 
@@ -22,9 +20,6 @@ pub struct FakeQueue {
     name: String,
     /// Global index of this stream's lane.
     global: usize,
-    /// The end of the retirement queue the device pushes to. It lives as long as the shared side does, as a driver's
-    /// callback context would.
-    sink: Arc<RetireSink>,
     /// This lane's id in its pool, the first lane of the opening call and how many lanes it made: what a marker of
     /// the pool is checked against.
     pub(crate) lane: LaneId,
@@ -40,7 +35,7 @@ impl FakeQueue {
     }
 }
 
-impl DeviceQueue for FakeQueue {
+impl Timeline for FakeQueue {
     fn id(&self) -> QueueId {
         self.id
     }
@@ -68,6 +63,10 @@ impl DeviceQueue for FakeQueue {
 
     fn control(&self) -> Option<&dyn LaneControl> {
         Some(self)
+    }
+
+    fn failure_domain(&self) -> Option<Arc<FailureDomain>> {
+        Some(self.gpu.failure_domain.clone())
     }
 }
 
@@ -97,7 +96,7 @@ pub struct FakeStream {
     index: usize,
     count: usize,
     priority: StreamPriority,
-    /// The owner's end of the retirement queue, and the retirements armed.
+    /// The numbers of the retirements armed.
     pub(crate) retire: Retirements,
     pub(crate) kept: Kept,
     /// The ring of timed spans, and the ids of each slot's two edges on the fake device's clock.
@@ -121,13 +120,11 @@ impl FakeStream {
             count,
         } = place;
         let lane = LaneId(first + u16::try_from(index).expect("at most 64 lanes"));
-        let (retire, sink) = Retirements::new(id, lane);
         let queue = Arc::new(FakeQueue {
             gpu: gpu.clone(),
             id,
             name: name.to_owned(),
             global: base + index,
-            sink: Arc::new(sink),
             lane,
             base,
             first,
@@ -142,7 +139,7 @@ impl FakeStream {
             index,
             count,
             priority,
-            retire,
+            retire: Retirements::default(),
             kept: Kept::default(),
             spans: SpanBook::new(id, spans),
             span_edges: vec![(0, 0); spans as usize],
@@ -158,24 +155,6 @@ impl FakeStream {
         })
     }
 
-    /// One look at the device: the fake's queue query, which learns a fault the device has when a marker of the lane is
-    /// still to complete. `CudaStream` queries its marker events the same way; [`Probe::Idle`] looks only while
-    /// retirements are outstanding, [`Probe::Confirm`] whenever a retirement just arrived. The fake does not throttle.
-    pub(crate) fn probe_fault(&mut self, mode: Probe) {
-        if mode == Probe::Confirm || self.retire.outstanding() > 0 {
-            let _ = self.queue.completed();
-        }
-    }
-
-    /// Whether `marker` names a lane this stream's opening call made, under that lane's queue.
-    pub(crate) fn owns_marker_lane(&self, marker: Marker) -> bool {
-        let Some(offset) = marker.lane.0.checked_sub(self.first) else {
-            return false;
-        };
-        let offset = usize::from(offset);
-        offset < self.count && self.gpu.lock().lanes[self.base + offset].id == marker.queue
-    }
-
     pub(crate) fn global(&self) -> usize {
         self.base + self.index
     }
@@ -186,16 +165,6 @@ impl FakeStream {
 
     pub(crate) fn push(&self, op: QOp) {
         self.gpu.push(self.global(), self.lane_id(), op);
-    }
-
-    fn arm(&mut self, listener: Option<Box<dyn RetireListener>>) -> Result<(), GpuError> {
-        self.gpu.alive()?;
-        self.push(QOp::Retire {
-            seq: self.retire.next_seq(),
-            sink: self.queue.sink.clone(),
-        });
-        self.retire.register(listener);
-        Ok(())
     }
 
     /// A marker after the work enqueued so far.
@@ -271,7 +240,7 @@ impl Stream for FakeStream {
         self.id
     }
 
-    fn queue(&self) -> Arc<dyn DeviceQueue> {
+    fn queue(&self) -> Arc<dyn Timeline> {
         self.queue.clone()
     }
 
@@ -336,14 +305,6 @@ impl Stream for FakeStream {
         self.await_now(marker)
     }
 
-    fn notify_retired(&mut self, listener: Box<dyn RetireListener>) -> Result<(), GpuError> {
-        self.arm(Some(listener))
-    }
-
-    fn arm_retirement(&mut self) -> Result<(), GpuError> {
-        self.arm(None)
-    }
-
     fn arm_retirement_into(&mut self, slot: &Arc<RetireSlot>) -> Result<u64, GpuError> {
         if self.gpu.poison.get().is_some() {
             slot.arrive(POISONED_STATUS);
@@ -354,21 +315,6 @@ impl Stream for FakeStream {
         Ok(self.retire.handoff())
     }
 
-    fn poll_retired(&mut self) -> Option<RetireTicket> {
-        let poisoned = self.gpu.poison.get().is_some();
-        let ticket = self.retire.poll(poisoned);
-        if self.retire.take_desync() {
-            self.gpu.poison.set(GpuError::Invalid(
-                "a retirement outcome arrived that no one had armed".into(),
-            ));
-        }
-        ticket
-    }
-
-    fn outstanding_tickets(&self) -> usize {
-        self.retire.outstanding_tickets()
-    }
-
     fn confirm_retired(&mut self, ticket: RetireTicket) -> Option<GpuError> {
         if ticket.stream() != self.id {
             return Some(GpuError::Invalid(
@@ -376,10 +322,9 @@ impl Stream for FakeStream {
             ));
         }
         if ticket.status() == POISONED_STATUS {
-            return self
-                .gpu
-                .poisoned()
-                .map(|cause| GpuError::Poisoned(Box::new(cause)));
+            return Some(self.gpu.poisoned().map_or(GpuError::DeclaredDead, |cause| {
+                GpuError::Poisoned(Box::new(cause))
+            }));
         }
         self.kept.release_through(ticket.seq());
         if ticket.status() != 0 {

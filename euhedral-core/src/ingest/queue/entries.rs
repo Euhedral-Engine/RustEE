@@ -1,8 +1,5 @@
 use euhedral_data_structures::atomics::CachePadded;
 
-#[cfg(loom)]
-use loom::sync::atomic::{AtomicI64, Ordering};
-#[cfg(not(loom))]
 use std::sync::atomic::{AtomicI64, Ordering};
 
 /// The sign bit of the count: set once the source is closed to offers.

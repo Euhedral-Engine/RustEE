@@ -4,35 +4,23 @@
 //! or run-time compiler is present or the device is older than compute capability 9.0.
 #![cfg(feature = "cuda")]
 #![allow(
-    clippy::disallowed_types,
-    reason = "test fixtures: the test thread locks its records"
-)]
-#![allow(
     clippy::disallowed_methods,
     reason = "the test thread is not a lattice worker: it polls and sleeps"
 )]
 
+#[path = "common/inbox.rs"]
+mod inbox;
 #[path = "common/skip.rs"]
 mod skip;
 
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use euhedral_gpu::cuda::{CudaGpu, CudaModule};
 use euhedral_gpu::{
-    Args, CompileOptions, Gpu, LaneEnqueue, Launch, Module, RetireListener, RetireTicket, Stream,
-    StreamOptions, TensorMap,
+    Args, CompileOptions, Gpu, LaneEnqueue, Launch, Module, Stream, StreamOptions, TensorMap,
 };
 use euhedral_memory::cuda::DeviceMemory;
 use euhedral_memory::{Backend, LocationId};
-
-struct Record(Arc<Mutex<Vec<RetireTicket>>>);
-
-impl RetireListener for Record {
-    fn retired(self: Box<Self>, ticket: RetireTicket) {
-        self.0.lock().unwrap().push(ticket);
-    }
-}
 
 const SOURCE: &str = r#"
 struct alignas(64) TMap { unsigned long long opaque[16]; };
@@ -83,7 +71,7 @@ fn a_map_that_was_never_encoded_fails_the_launch_fast() {
         skip::skip(format_args!("no way to compile the test kernels: skipped"));
         return;
     };
-    let (_pool, mut s) = gpu.open_lanes(&["a"], StreamOptions::default()).unwrap();
+    let (pool, mut s) = gpu.open_lanes(&["a"], StreamOptions::default()).unwrap();
     let mem = DeviceMemory {
         device: gpu.device().clone(),
         location: LocationId(0),
@@ -92,7 +80,7 @@ fn a_map_that_was_never_encoded_fails_the_launch_fast() {
     let kernel = module.kernel("tile_copy").unwrap();
     // SAFETY: `TensorMap` is 128 bytes of integers; zeros are the map nobody encoded.
     let untiled: TensorMap = unsafe { std::mem::zeroed() };
-    let seen = Arc::new(Mutex::new(Vec::new()));
+    let retirer = inbox::Retirer::new(&pool);
     let started = Instant::now();
     s[0].submit(|q| {
         // SAFETY: matching arguments; the kernel writes only the live block. The map is the fault under test.
@@ -109,16 +97,17 @@ fn a_map_that_was_never_encoded_fails_the_launch_fast() {
         }
     })
     .unwrap();
-    s[0].notify_retired(Box::new(Record(seen.clone()))).unwrap();
-    while seen.lock().unwrap().is_empty() {
-        s[0].poll_retired();
+    retirer.arm(s.remove(0));
+    let mut settled = Vec::new();
+    while settled.is_empty() {
+        settled.extend(retirer.settled());
         assert!(
             started.elapsed() < Duration::from_secs(20),
             "the launch with an untiled map hung"
         );
         std::thread::sleep(Duration::from_millis(1));
     }
-    let ticket = seen.lock().unwrap()[0];
+    let (_stream, ticket) = settled.remove(0);
     eprintln!(
         "untiled map: retired after {:?} with status {}",
         started.elapsed(),

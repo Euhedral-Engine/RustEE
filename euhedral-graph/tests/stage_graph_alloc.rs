@@ -1,7 +1,7 @@
 //! A stage graph's quantum allocates nothing after warm-up: its run, its frames, its markers and its external edges
 //! are pooled. This binary counts allocations only on threads that opt in via `CountGuard`, ignoring `libtest`'s
 //! harness thread and any unrelated threads; it still holds one test and runs alone. The lanes are controlled, so a
-//! quantum's retirements are armed on them and answered by the delivery, as a device's callback does.
+//! quantum's retirements are armed on them and answered by the delivery, as a timeline's callback does.
 #![allow(
     clippy::disallowed_types,
     clippy::disallowed_methods,
@@ -19,9 +19,9 @@ use euhedral_core::frames::{Failure, FrameBox};
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_graph::{
-    Clock, ControlError, DEFAULT_RETRY_BACKSTOP, DeviceQueue, EdgeKind, ExternalEdge, GraphRuntime,
-    LaneControl, LaneId, LanePool, Marker, QuantumOutcome, QuantumRef, QueueId, RetireSlot, Stage,
-    StageCx, StageError, StageGraph, StageGraphSpec, StageId, StageSpec, Submitted,
+    Clock, ControlError, DEFAULT_RETRY_BACKSTOP, EdgeKind, ExternalEdge, GraphRuntime, LaneControl,
+    LaneId, LanePool, Marker, QuantumOutcome, QuantumRef, QueueId, RetireSlot, Stage, StageCx,
+    StageError, StageGraph, StageGraphSpec, StageId, StageSpec, Submitted, Timeline,
 };
 
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
@@ -105,7 +105,7 @@ impl HandLane {
             || !self.slots.lock().unwrap().is_empty()
     }
 
-    /// Completes the work, then delivers the retirements armed behind it, as the device's callback does.
+    /// Completes the work, then delivers the retirements armed behind it, as the timeline's callback does.
     fn finish(&self) {
         self.completed
             .store(self.submitted.load(Ordering::Acquire), Ordering::Release);
@@ -117,7 +117,7 @@ impl HandLane {
     }
 }
 
-impl DeviceQueue for HandLane {
+impl Timeline for HandLane {
     fn id(&self) -> QueueId {
         self.id
     }
@@ -204,13 +204,13 @@ impl World {
         let pool = Arc::new(LanePool::new(
             hands
                 .iter()
-                .map(|h| h.clone() as Arc<dyn DeviceQueue>)
+                .map(|h| h.clone() as Arc<dyn Timeline>)
                 .collect(),
         ));
         let queue = MpscQueue::<FrameBox>::bounded(1024);
         let frames = queue.consumer();
         let collect = Arc::new(Collect(queue.producer()));
-        // Stage 0 on lane 0 feeds stage 1 on lane 1 (a device wait) and, through a completion edge, a CPU stage 2;
+        // Stage 0 on lane 0 feeds stage 1 on lane 1 (a timeline wait) and, through a completion edge, a CPU stage 2;
         // the join, stage 3 on lane 0, follows both.
         let mut spec = StageGraphSpec::new();
         let lanes: [&[u16]; 4] = [&[0], &[1], &[], &[0]];
@@ -320,7 +320,7 @@ fn a_quantum_allocates_nothing_after_warm_up() {
                 EdgeKind::Completion
             },
         });
-        previous = Some(world.graph.start(q, edge).unwrap());
+        previous = Some(world.graph.start(q, edge, Some(0)).unwrap());
         if !q.is_multiple_of(2) {
             world.settle();
         }

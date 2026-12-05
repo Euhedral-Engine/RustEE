@@ -6,7 +6,7 @@ A process can completely release a CUDA GPU (so `euhedral_memory::cuda::Driver::
 
 `Device::open` returns an `Arc<Device>` that holds the CUDA primary context. Dropping the last one releases the context.
 
-- **Strong holders (keep primary context active):** `CudaGpu`, `CudaStream`, shared `CudaQueue` (`Lane`), `LanePool` / `SharedLanes`, `LaneSource` and `LaneIntakes`, `StageGraph` frames holding a pool or stream, `retire_into` continuations in flight, `CudaModule` / `CudaKernel`, `CudaGraph` / `GraphCache` / `SharedGraphCache` entries, `DeviceMemory`, `StreamPool`, `Vmm`, `PinnedHost`, `StreamCopier`, `TexObject`, `Mover` (and in-flight `Reaper` / `Moves` tokens), and closures queued inside `DeferredCalls` (plus `DeferredCalls` itself while attached to a lattice).
+- **Strong holders (keep primary context active):** `CudaGpu`, `CudaStream`, shared `CudaQueue` (`Lane`), `LanePool` / `SharedLanes`, `StageGraph` frames holding a pool or stream, `retire_into` continuations in flight, `CudaModule` / `CudaKernel`, `CudaGraph` / `GraphCache` / `SharedGraphCache` entries, `DeviceMemory`, `StreamPool`, `Vmm`, `PinnedHost`, `StreamCopier`, `TexObject`, `Mover` (and in-flight `Reaper` / `Moves` tokens), and closures queued inside `DeferredCalls` (plus `DeferredCalls` itself while attached to a lattice).
 - **Non-holders (do not retain context):** `Block` (plain `{ addr, len }` value), `Marker`, `TensorMap`, and the process-wide `Driver::shared()` / `Nvrtc::shared()` dynamic library handles.
 
 ## Required 6-Step Device Release Sequence
@@ -14,7 +14,7 @@ A process can completely release a CUDA GPU (so `euhedral_memory::cuda::Driver::
 Execute teardown strictly from outermost consumers inward to `Arc<Device>`:
 
 1. **Drain the graphs:** Wait for `StageGraph::live() == 0` before completing or closing anything it publishes into.
-2. **Complete and drop lane sources, pools, streams, and movers:** For every lattice-attached `LaneSource`, call `source.complete()` first (closing intakes and detaching from the lattice), then drop `LaneIntakes`, `LaneSource`s, owned `Stream` submitters, `Mover` (after completing `Moves`), and `LanePool` / `SharedLanes`. Dropping streams synchronizes any trailing device work.
+2. **Complete and drop pools, streams, and movers:** For every lattice-attached work pool, call `pool.complete()` first (detaching from the lattice), then drop owned `Stream` submitters, `Mover` (after completing `Moves`), and `LanePool` / `SharedLanes`. Dropping streams synchronizes any trailing device work.
 3. **Free blocks and drop memory backends:** Return all leased device and pinned host `Block`s/`Allocation`s to their backends, drain any `Reaper`, and drop `PinnedHost`, `DeviceMemory`, `StreamPool`, `Vmm`, and `StreamCopier`.
 4. **Drop code, cached graphs, textures, and `DeferredCalls`:** Drop `CudaKernel`s, `CudaModule`s (`ModuleCache`), `CudaGraph`s (`GraphCache` / `SharedGraphCache`), `TexObject`s, and complete then drop any lattice-attached `DeferredCalls` (dropping `DeferredCalls` executes any remaining queued driver frees synchronously).
 5. **Drop `CudaGpu` and any remaining `Arc<Device>`:** Dropping the last `Arc<Device>` releases the context. Verify clean teardown in tests with `assert!(!Driver::shared()?.primary_context_active(ordinal)?)`.
@@ -33,5 +33,5 @@ Test residency, failure handling, stage graphs, and context lifecycles determini
 |---|---|---|
 | [`FakeGpu`](../../../euhedral-gpu/src/fake/mod.rs) & [`FakeContext`](../../../euhedral-gpu/src/fake/mod.rs) | `euhedral-gpu` (`feature = "fake"`) | Host-closure kernels (`gpu.define(...)`, `define_with_local_bytes`, `set_kernel_occupancy`), stepped execution (`run_until_idle`, per-stream stepping), context hold counting (`FakeContext::open`, `FakeContext::hold`), capacity and failure injection (`set_capacity`, `fail_allocs`, `fail_module_loads`, `free_sized`), and call logs (`FakeGpu::label_caller`, `calls()`, `memory_log()`). |
 | [`FakePinnedHost`](../../../euhedral-memory/src/fake.rs) | `euhedral-memory` (`feature = "fake"`) | A host-memory `Backend` that stands in for `PinnedHost`, with held and peak byte tracking, capacity limits, failure injection and checks on free. |
-| [`FakeDevice`](../../../euhedral-graph/src/testing.rs), `FakeLanes`, `StepClock` | `euhedral-graph` (`feature = "testing"`) | Stepped `DeviceQueue` and `LaneSubmit` fakes and a `StepClock` for timer tests. |
+| [`FakeTimeline`](../../../euhedral-graph/src/testing.rs), `StepClock` | `euhedral-graph` (`feature = "testing"`) | Stepped `Timeline` fake and a `StepClock` for timer tests. |
 | [`StageHarness`](../../../euhedral-graph/src/testing/stage.rs) | `euhedral-graph` (`feature = "testing"`) | Calls one `Stage`'s `pass_gate`, `run` and `abandoned` hooks on the calling thread, with no `StageGraph` or lattice. |

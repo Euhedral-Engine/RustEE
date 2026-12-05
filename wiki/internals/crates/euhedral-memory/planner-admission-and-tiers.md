@@ -28,7 +28,7 @@ Successful admission returns a `Reservation` holding the reserved `Claim`s; subs
 
 ## `TierPool`, `Mover`, and the `Moves` Pump Key Frame (`src/tiers.rs`)
 
-[`Mover`](../../../../euhedral-memory/src/tiers.rs) manages `ResidentId` data blocks across `TierPool`s (`Copier`: synchronous `HostCopier`, CUDA `StreamCopier` with 1D and 2D `PitchedCopy` support, or `MarkerRetired` over a `DeviceQueue` marker):
+[`Mover`](../../../../euhedral-memory/src/tiers.rs) manages `ResidentId` data blocks across `TierPool`s (`Copier`: synchronous `HostCopier`, CUDA `StreamCopier` with 1D and 2D `PitchedCopy` support, or `MarkerRetired` over a `Timeline` marker):
 
 - **Dual-claim in-flight copy invariant:** Before starting an async copy of a resident from source tier `A` to destination tier `B`, `Mover` claims the destination slot in `B` **first** and releases the source slot in `A` **only after** the copy's retirement is confirmed. While bytes are in flight on DMA engines, the owner holds both slots and global location totals never change (slots merely change hands inside each `TierPool`).
 - **Two-hop staging & priority spill/bring-back:** Placing a high-priority resident into a full fast tier automatically spills the lowest-priority resident there; when fast-tier slots free up, spilled residents promote back highest-priority first. Tier pairs with no direct `Copier` route automatically through an intermediate staging tier (e.g., `Device A -> HostPinned -> Device B`) in two async hops. Releasing a resident mid-move cancels remaining work safely, and free/spillable tier slots register as `Elastic` so higher-priority planner claims trigger automatic spills and slot retirement (`TierPool::restore` re-claims retired slots later).

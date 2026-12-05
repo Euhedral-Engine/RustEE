@@ -46,8 +46,9 @@ mod streams {
     use super::*;
     use std::time::{Duration, Instant};
 
+    use euhedral_gpu::cuda::CudaStream;
     use euhedral_gpu::{Enqueue, Gpu, GpuError, LaneEnqueue, Stream, StreamOptions};
-    use euhedral_graph::{LaneId, LanePool, Marker};
+    use euhedral_graph::{LaneId, LanePool, Marker, WorkPool};
     use euhedral_memory::cuda::{DeviceMemory, PinnedHost};
     use euhedral_memory::{Backend, LocationId};
 
@@ -196,86 +197,83 @@ mod streams {
         true
     }
 
-    struct Record(Arc<std::sync::Mutex<Vec<euhedral_gpu::RetireTicket>>>);
-
-    impl euhedral_gpu::RetireListener for Record {
-        // Runs on the owner's thread, inside `poll_retired`.
-        fn retired(self: Box<Self>, ticket: euhedral_gpu::RetireTicket) {
-            self.0.lock().unwrap().push(ticket);
-        }
+    /// Runs the retirer's worker rounds until `count` streams have retired (or the limit passes), and returns them.
+    pub fn retired_within(
+        retirer: &inbox::Retirer<CudaStream>,
+        count: usize,
+    ) -> Vec<(CudaStream, euhedral_gpu::RetireTicket)> {
+        let mut settled = Vec::new();
+        assert!(wait_until(Duration::from_secs(5), || {
+            settled.extend(retirer.settled());
+            settled.len() >= count
+        }));
+        settled
     }
 
     #[test]
-    fn retirement_listeners_run_once_in_order() {
+    fn a_chain_of_retirements_delivers_each_once_in_order() {
         let Some(gpu) = gpu() else { return };
         let (pool, mut s) = gpu.open_lanes(&["a"], StreamOptions::default()).unwrap();
         let mem = device_memory(&gpu);
         let buf = mem.alloc(1 << 20).unwrap();
-        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let retirer = inbox::Retirer::new(&pool);
+        let mut stream = s.remove(0);
+        let mut seqs = Vec::new();
         for i in 0..5u8 {
-            s[0].submit(|q| {
-                // SAFETY: a live device allocation, used by nothing else.
-                unsafe { q.memset(buf.addr, i, 1 << 20) }
-            })
-            .unwrap();
-            s[0].notify_retired(Box::new(Record(seen.clone()))).unwrap();
+            stream
+                .submit(|q| {
+                    // SAFETY: a live device allocation, used by nothing else.
+                    unsafe { q.memset(buf.addr, i, 1 << 20) }
+                })
+                .unwrap();
+            retirer.arm(stream);
+            let (mut back, ticket) = retired_within(&retirer, 1).remove(0);
+            assert!(ticket.ok());
+            assert_eq!(back.confirm_retired(ticket), None);
+            seqs.push(ticket.seq());
+            stream = back;
         }
-        // The driver's callbacks only queue the outcomes; the owner drains them here.
-        assert!(wait_until(Duration::from_secs(5), || {
-            s[0].poll_retired();
-            seen.lock().unwrap().len() >= 5
-        }));
-        let tickets = seen.lock().unwrap().clone();
-        assert_eq!(
-            tickets.iter().map(|t| t.seq()).collect::<Vec<_>>(),
-            [0, 1, 2, 3, 4]
-        );
-        for t in tickets {
-            assert!(t.ok());
-            assert_eq!(s[0].confirm_retired(t), None);
-        }
-        drop((pool, s));
+        assert_eq!(seqs, [0, 1, 2, 3, 4]);
+        drop((retirer, pool, stream));
         // SAFETY: the stream ended its work; nothing uses the block.
         unsafe { mem.free(buf) };
     }
 
     #[test]
-    fn retire_into_emits_a_continuation_frame() {
-        use euhedral_core::frames::RunnableFrame;
+    fn retire_into_runs_its_continuation_in_the_pool() {
         let Some(gpu) = gpu() else { return };
         let (pool, mut s) = gpu.open_lanes(&["a"], StreamOptions::default()).unwrap();
         let mem = device_memory(&gpu);
         let buf = mem.alloc(1 << 20).unwrap();
-        let (sink, inbox) = inbox::sink_with_inbox();
+        let continuations = Arc::new(
+            WorkPool::unattached(euhedral_gpu::retire_pool_spec::<CudaStream, ()>(&pool, 1))
+                .unwrap(),
+        );
+        let inbox = inbox::pool_inbox(&continuations);
         let ran = Arc::new(std::sync::Mutex::new(Vec::new()));
         s[0].submit(|q| {
             // SAFETY: a live device allocation, used by nothing else.
             unsafe { q.memset(buf.addr, 1, 1 << 20) }
         })
         .unwrap();
-        // The submitter travels with its continuation: the frame owns it, confirms the ticket, and drops it.
+        // The submitter travels with its continuation: the continuation owns it, confirms the ticket, and drops it.
         let stream = s.remove(0);
         assert!(
-            euhedral_gpu::retire_into(stream, &sink, None, {
+            euhedral_gpu::retire_into(stream, &continuations, None, {
                 let ran = ran.clone();
-                move |mut stream, ticket| {
-                    let outcome = stream.confirm_retired(ticket);
-                    RunnableFrame::new(
-                        1,
-                        Arc::new(move || ran.lock().unwrap().push(outcome.clone())),
-                    )
-                    .into_box()
+                move |mut stream, ticket, _pool| {
+                    ran.lock().unwrap().push(stream.confirm_retired(ticket));
                 }
             })
             .is_ok()
         );
-        // The test thread is the worker: it runs what the sink holds until the continuation ran.
+        // The test thread is the worker: it runs what the pool holds until the continuation ran.
         assert!(wait_until(Duration::from_secs(5), || {
-            inbox::work(&sink, &inbox);
+            inbox::pool_work(&continuations, &inbox);
             !ran.lock().unwrap().is_empty()
         }));
         assert_eq!(*ran.lock().unwrap(), [None]);
-        drop((sink, pool, s));
+        drop((continuations, pool, s));
         // SAFETY: the stream ended its work; nothing uses the block.
         unsafe { mem.free(buf) };
     }
@@ -290,26 +288,23 @@ mod streams {
         let pinned = PinnedHost::new(gpu.device().clone(), LocationId(1), 0);
         let host = Arc::new(pinned.alloc(1 << 20).unwrap());
         let dev = mem.alloc(1 << 20).unwrap();
-        let (from_a, from_b) = (
-            Arc::new(std::sync::Mutex::new(Vec::new())),
-            Arc::new(std::sync::Mutex::new(Vec::new())),
-        );
+        let retirer = inbox::Retirer::new(&pool);
         s[0].submit(|q| {
             q.keep(Box::new(host.clone()));
             // SAFETY: valid blocks; the host block is kept until a's retirement is confirmed.
             unsafe { q.copy_to_device(dev.addr, host.addr as *const u8, 1 << 20) }
         })
         .unwrap();
-        s[0].notify_retired(Box::new(Record(from_a.clone())))
-            .unwrap();
-        s[1].notify_retired(Box::new(Record(from_b.clone())))
-            .unwrap();
-        assert!(wait_until(Duration::from_secs(5), || {
-            s[0].poll_retired();
-            s[1].poll_retired();
-            !from_a.lock().unwrap().is_empty() && !from_b.lock().unwrap().is_empty()
-        }));
-        let (ticket_a, ticket_b) = (from_a.lock().unwrap()[0], from_b.lock().unwrap()[0]);
+        let (b, a) = (s.remove(1), s.remove(0));
+        retirer.arm(a);
+        retirer.arm(b);
+        let mut settled = retired_within(&retirer, 2);
+        let (mut a, mut b) = (settled.remove(0), settled.remove(0));
+        if a.0.lane() != LaneId(0) {
+            std::mem::swap(&mut a, &mut b);
+        }
+        s.extend([a.0, b.0]);
+        let (ticket_a, ticket_b) = (a.1, b.1);
         let refused = s[0].confirm_retired(ticket_b);
         assert!(matches!(refused, Some(GpuError::Invalid(_))), "{refused:?}");
         assert_eq!(Arc::strong_count(&host), 2, "a's buffer is still kept");
@@ -331,20 +326,17 @@ mod streams {
         let pinned = PinnedHost::new(gpu.device().clone(), LocationId(1), 0);
         let host = Arc::new(pinned.alloc(1 << 20).unwrap());
         let dev = mem.alloc(1 << 20).unwrap();
-        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let retirer = inbox::Retirer::new(&pool);
         s[0].submit(|q| {
             q.keep(Box::new(host.clone()));
             // SAFETY: valid blocks; the host block is kept until the retirement is confirmed.
             unsafe { q.copy_to_device(dev.addr, host.addr as *const u8, 1 << 20) }
         })
         .unwrap();
-        s[0].notify_retired(Box::new(Record(seen.clone()))).unwrap();
-        assert!(wait_until(Duration::from_secs(5), || {
-            s[0].poll_retired();
-            !seen.lock().unwrap().is_empty()
-        }));
+        retirer.arm(s.remove(0));
+        let (stream, ticket) = retired_within(&retirer, 1).remove(0);
+        s.push(stream);
         assert_eq!(Arc::strong_count(&host), 2, "kept until confirmed");
-        let ticket = seen.lock().unwrap()[0];
         assert_eq!(s[0].confirm_retired(ticket), None);
         assert_eq!(Arc::strong_count(&host), 1, "released by the confirmation");
         drop((pool, s));
@@ -800,15 +792,13 @@ extern "C" __global__ void report(unsigned* out) {
 }
 
 mod markers {
-    use super::streams::{device_memory, reached_within, wait_until};
+    use super::streams::{device_memory, reached_within, retired_within};
     use super::*;
-    use std::sync::Mutex;
     use std::time::Duration;
 
     use euhedral_gpu::cuda::CudaModule;
     use euhedral_gpu::{
-        Args, CompileOptions, Gpu, LaneEnqueue, Launch, Module, RetireListener, RetireTicket,
-        Stream, StreamOptions,
+        Args, CompileOptions, Gpu, LaneEnqueue, Launch, Module, Stream, StreamOptions,
     };
     use euhedral_memory::cuda::PinnedHost;
     use euhedral_memory::{Backend, LocationId};
@@ -909,46 +899,28 @@ mod markers {
         }
     }
 
-    struct Ordered(Arc<Mutex<Vec<u16>>>);
-
-    impl RetireListener for Ordered {
-        fn retired(self: Box<Self>, ticket: RetireTicket) {
-            self.0.lock().unwrap().push(ticket.lane().0);
-        }
-    }
-
     #[test]
-    fn retirements_on_two_streams_follow_their_markers() {
+    fn a_retirement_behind_another_streams_marker_arrives_after_the_marker_is_reached() {
         let Some(gpu) = gpu() else { return };
         let Some(ops) = ops(&gpu) else { return };
         let spin = ops.kernel("spin").unwrap();
         let (pool, mut s) = gpu
             .open_lanes(&["a", "b"], StreamOptions::default())
             .unwrap();
-        let order = Arc::new(Mutex::new(Vec::new()));
+        let retirer = inbox::Retirer::new(&pool);
         s[0].submit(|q| {
             // SAFETY: `spin` takes one 64-bit argument and touches no memory.
             unsafe { q.launch(&spin, Launch::linear(1, 1), &Args::new().arg(cycles(20))) }
         })
         .unwrap();
-        // The callback precedes the marker on stream a, and a callback finishes before later work on its stream, so
-        // when b's retirement has arrived, a's has too.
-        s[0].notify_retired(Box::new(Ordered(order.clone())))
-            .unwrap();
         let m = s[0].mark().unwrap();
         s[1].await_marker(m).unwrap();
-        s[1].notify_retired(Box::new(Ordered(order.clone())))
-            .unwrap();
-        assert!(wait_until(Duration::from_secs(10), || {
-            s[1].poll_retired();
-            order.lock().unwrap().contains(&1)
-        }));
-        s[0].poll_retired();
-        assert_eq!(
-            *order.lock().unwrap(),
-            [1, 0],
-            "told in the order the owner polled; a's outcome was already queued when b's arrived"
+        retirer.arm(s.remove(1));
+        let settled = retired_within(&retirer, 1);
+        assert!(
+            pool.reached(m),
+            "b's retirement arrived before the marker it waits for"
         );
-        drop((pool, s));
+        drop((settled, retirer, pool, s));
     }
 }

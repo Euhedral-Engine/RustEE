@@ -1,23 +1,23 @@
-//! CUDA fixtures of the lane-source tests: the device and its test kernels, device and pinned words, and the fault
+//! CUDA fixtures of the lane tests: the device and its test kernels, device and pinned words, and the fault
 //! scenario that two test binaries run (a fault is sticky for the process, so each binary runs it once).
 
 #![allow(dead_code, reason = "each test binary uses part of the fixtures")]
 #![allow(
     clippy::disallowed_methods,
-    reason = "the test thread is not a lattice worker: it requests the sources and sleeps between rounds"
+    reason = "the test thread is not a lattice worker: it pumps the pool and sleeps between rounds"
 )]
 
-use std::marker::PhantomData;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use super::{HostWord, Item, Plan, Probe, collect_all, lock, pump_from};
+use super::{HostWord, Item, Plan, Retirement, health_check, lock, pump, work_pool};
 use euhedral_gpu::cuda::{CudaGpu, CudaModule, CudaStream};
 use euhedral_gpu::{
-    Args, CompileOptions, Gpu, GpuError, LaneEnqueue, LaneSpec, Module, Stream, StreamOptions,
-    open_lane_sources,
+    Args, CompileOptions, Gpu, GpuError, LaneEnqueue, Module, Stream, StreamOptions,
+    open_shared_lanes,
 };
-use euhedral_graph::{Deliver, LaneId};
+use euhedral_graph::ControlError;
 use euhedral_memory::cuda::{DeviceMemory, PinnedHost};
 use euhedral_memory::{Backend, Block, LocationId};
 
@@ -116,8 +116,9 @@ impl Drop for Pinned {
 }
 
 /// Lane a faults on the device; lane b's item waits for lane a's marker and asks for a retirement. With
-/// `retire_steps` the faulting item asks for one as well; without, the item behind the fault is the only retirement
-/// and nothing but a look at the device can find that its callback will never come.
+/// `retire_steps` the faulting item asks for one as well. The health check is the user's: it runs with every request
+/// of the pool, asks each lane's queue whether its work completed and declares the device dead once it is poisoned,
+/// which ends a retirement whose callback never comes.
 ///
 /// Run it once per process: the fault is sticky.
 pub fn fault_run(retire_steps: bool) {
@@ -125,56 +126,64 @@ pub fn fault_run(retire_steps: bool) {
     let Some(module) = module(&gpu) else { return };
     let (_mem, block) = device_word(&gpu);
     let pinned = Pinned::new(&gpu);
-    let lanes = ["a", "b"]
-        .iter()
-        .map(|name| LaneSpec {
-            name: (*name).to_owned(),
-            options: StreamOptions::default(),
-            state: (),
-        })
-        .collect();
-    let opened = open_lane_sources::<_, (), Item<CudaStream>>(&gpu, lanes, &[]).unwrap();
-    let _collect = collect_all(&opened.sources);
+    let lanes = open_shared_lanes(
+        &gpu,
+        &[
+            ("a", StreamOptions::default()),
+            ("b", StreamOptions::default()),
+        ],
+    )
+    .unwrap();
+    let check = health_check(&gpu, &lanes.queues);
+    // The check starts once lane a's own retirement has arrived (nothing orders its callback before a declaration
+    // otherwise); with no retirement asked of lane a there is nothing to wait for.
+    let armed = Arc::new(AtomicBool::new(!retire_steps));
+    let switch = armed.clone();
+    let work = work_pool::<<CudaStream as Stream>::Lane>(2, move || {
+        if switch.load(Ordering::Acquire) {
+            check();
+        }
+    });
     let (spin, poke) = (
         module.kernel("spin").unwrap(),
         module.kernel("poke").unwrap(),
     );
     // Step 0 (lane a) spins, then writes through an unmapped address: the deliberate fault. Step 1 (lane b) copies the
     // word out behind step 0's marker and asks for a retirement.
-    let plan = Arc::new(Plan::<CudaStream> {
-        steps: 1,
-        route: Box::new(|_| Deliver::Lane(LaneId(1))),
-        launches: Box::new(move |_| {
+    let mut plan = Plan::new(
+        &lanes.pool,
+        &work,
+        1,
+        |step| step as usize,
+        move |_| {
             vec![
                 (spin.clone(), Args::new().arg(125_000_000u64)),
                 (poke.clone(), Args::new().device(0x10)),
             ]
-        }),
-        device_word: block.addr,
-        host_word: pinned.word(),
-        probe: Probe::new(),
-        retire_steps,
-        _stream: PhantomData,
-    });
-    opened
-        .intakes
-        .deliver(Item::first(&plan), Deliver::Lane(LaneId(0)))
-        .unwrap();
+        },
+        block.addr,
+        pinned.word(),
+    );
+    plan.retire_steps = retire_steps;
+    let plan = Arc::new(plan);
+    let offered = work.offer(0, work.take_frame(Item::first(&plan)));
+    assert!(offered.is_ok(), "the pool refused the item");
     let expected = if retire_steps { 2 } else { 1 };
-    let mut round = 0;
     assert!(
         wait_until(Duration::from_secs(30), || {
-            pump_from(&opened.sources, round % 2);
-            round += 1;
-            lock(&plan.probe.retired).len() >= expected
+            pump(&work);
+            let retired = lock(&plan.probe.retired);
+            if retired.iter().any(|(_, step, _)| *step == 0) {
+                armed.store(true, Ordering::Release);
+            }
+            retired.len() >= expected
         }),
         "a retirement was stranded: {:?}",
         lock(&plan.probe.retired)
     );
     let retired = lock(&plan.probe.retired).clone();
-    let step = |n: u32| retired.iter().find(|(_, step, _)| *step == n);
-    // Every retirement that ends because of the fault reports the same value, whichever of the driver's callback and
-    // the idle look at the device saw the fault first: `Poisoned` of the device's recorded fault.
+    let step = |n: u32| retired.iter().find(|(_, step, _)| *step == n).map(|r| &r.2);
+    // The recorded fault is the device's: `Poisoned` of it is what a retirement that the driver answered reports.
     let cause = gpu.poisoned().expect("the failure poisoned the device");
     assert!(
         matches!(
@@ -187,20 +196,19 @@ pub fn fault_run(retire_steps: bool) {
         ),
         "{cause:?}"
     );
-    let expected = GpuError::Poisoned(Box::new(cause));
-    let Some((_, _, Some(read))) = step(1) else {
-        panic!("step 1's retirement carried no failure: {retired:?}");
-    };
-    assert_eq!(read, &expected);
+    let expected = ControlError::Failed(GpuError::Poisoned(Box::new(cause)).to_string());
+    // Step 1 ended because of the fault: the driver's answer carried it, or the health check declared the device dead
+    // before the answer came, whichever came first (a real race in the product, so either is right).
+    assert!(
+        matches!(step(1), Some(Retirement::Unanswered))
+            || step(1) == Some(&Retirement::Failed(expected.clone())),
+        "{retired:?}"
+    );
     if retire_steps {
-        let Some((_, _, Some(first))) = step(0) else {
-            panic!("step 0's retirement carried no failure: {retired:?}");
-        };
-        assert_eq!(first, &expected);
+        assert_eq!(step(0), Some(&Retirement::Failed(expected)), "{retired:?}");
     } else {
         assert!(step(0).is_none(), "{retired:?}");
     }
-    assert!(gpu.poisoned().is_some(), "the failure poisoned the device");
     assert!(
         lock(&plan.probe.failed).is_empty(),
         "no submission was refused before the fault: {:?}",
@@ -210,12 +218,10 @@ pub fn fault_run(retire_steps: bool) {
     // Later work fails fast: an item's submission on the poisoned device ends it with `failed`.
     let mut late = Item::first(&plan);
     late.tag = 9;
-    opened
-        .intakes
-        .deliver(late, Deliver::Lane(LaneId(0)))
-        .unwrap();
+    let offered = work.offer(0, work.take_frame(late));
+    assert!(offered.is_ok(), "the pool refused the item");
     assert!(wait_until(Duration::from_secs(10), || {
-        pump_from(&opened.sources, 0);
+        pump(&work);
         !lock(&plan.probe.failed).is_empty()
     }));
     let failed = lock(&plan.probe.failed).clone();
@@ -228,5 +234,6 @@ pub fn fault_run(retire_steps: bool) {
     );
     // The device is lost: nothing frees its memory or waits for it again in this process.
     std::mem::forget(pinned);
-    std::mem::forget(opened);
+    std::mem::forget(lanes);
+    std::mem::forget(work);
 }

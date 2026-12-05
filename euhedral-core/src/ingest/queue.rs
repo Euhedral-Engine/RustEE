@@ -242,8 +242,9 @@ impl QueueSource {
         self.finish.store(true, Ordering::Release);
     }
 
+    /// Closes publication, and so ends the source, if it is finishing and nothing is queued or entering.
     #[inline]
-    fn should_end(&self, delivered: u64) -> bool {
+    fn end_if_drained(&self, delivered: u64) -> bool {
         self.finish.load(Ordering::Acquire)
             && (delivered == 0 || self.ending == Ending::Exhausted)
             && self.entries.close_if_empty()
@@ -402,7 +403,7 @@ impl QueueSource {
             // A request refused while the queue was held (or while `drain_finished` held it) is
             // seen by the loop's condition.
             if let Some(delivered) = delivered
-                && self.should_end(delivered)
+                && self.end_if_drained(delivered)
             {
                 self.complete_owner();
             }
@@ -449,7 +450,7 @@ impl QueueSource {
         // pushes nothing (a worker that entered from a pull must not push): a request refused the queue while this pull
         // held it stays pending, with its demand banked, for the next `request`.
         self.drain_finished();
-        if self.should_end(pulled) {
+        if self.end_if_drained(pulled) {
             self.complete_owner();
         }
         pulled
@@ -488,8 +489,8 @@ impl Drop for RequestDrainGuard<'_> {
     }
 }
 
-/// Releases the queue claim and runs `drain_finished` if a pull drain unwinds before the guard is
-/// disarmed.
+/// Counts out what the pull removed, releases the queue claim, and runs `drain_finished` if a pull drain unwinds
+/// before the guard is disarmed.
 struct PullDrainGuard<'a> {
     source: &'a QueueSource,
     queue: Option<ClaimGuard<'a, Consumer>>,

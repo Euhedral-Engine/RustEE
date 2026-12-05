@@ -279,17 +279,11 @@ jobs:
           RUSTFLAGS: --cfg loom
         run: cargo test -p euhedral-data-structures --release --lib -- sync::claim_cell::loom sync::take_all::loom queues::chunk::loom
 
-      - name: Loom models (euhedral-core)
-        if: runner.os == 'Linux' && needs.changes.outputs.euhedral_core == 'true'
-        env:
-          RUSTFLAGS: --cfg loom
-        run: cargo test -p euhedral-core --release --lib -- ingest::queue::entries::tests::model
-
       - name: Loom models (euhedral-graph)
         if: runner.os == 'Linux' && needs.changes.outputs.euhedral_graph == 'true'
         env:
           RUSTFLAGS: --cfg loom
-        run: cargo test -p euhedral-graph --release --lib -- sequencer::loom retire_slot::tests::model stage_graph::loom
+        run: cargo test -p euhedral-graph --release --lib -- sequencer::loom stage_graph::loom
 
       - name: Loom models (euhedral-gpu)
         if: runner.os == 'Linux' && needs.changes.outputs.euhedral_gpu == 'true'

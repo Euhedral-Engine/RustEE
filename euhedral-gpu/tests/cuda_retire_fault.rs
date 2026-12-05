@@ -1,6 +1,6 @@
 //! Verifies the CUDA retirement device-error contract on a real device: every retirement armed behind a faulting
-//! kernel (owned stream listener, owned stream ticket, and shared-lane `RetireSlot`) arrives exactly once carrying
-//! the driver's non-zero device fault status rather than hanging unanswered.
+//! kernel (an owned stream's slot, an owned stream's continuation, and a shared lane's slot) arrives exactly once
+//! carrying the driver's non-zero device fault status rather than hanging unanswered.
 //!
 //! A sticky device fault poisons the CUDA context for the rest of the process, so this file holds a single test and
 //! runs in its own process. Skips, passing, when no CUDA driver, device, or NVRTC compiler is present.
@@ -14,21 +14,23 @@
     reason = "the test thread is not a lattice worker: it polls for device callbacks under a hang guard"
 )]
 
+#[path = "common/inbox.rs"]
+mod inbox;
 #[path = "common/skip.rs"]
 mod skip;
 
 use std::ffi::{c_uint, c_void};
 use std::mem::{align_of, offset_of, size_of, transmute};
 use std::ptr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use euhedral_gpu::cuda::{CudaGpu, CudaModule};
 use euhedral_gpu::{
-    Args, CompileOptions, Gpu, GpuError, LaneEnqueue, Launch, Module, POISONED_STATUS,
-    RetireListener, RetireTicket, Stream, StreamOptions,
+    Args, CompileOptions, Gpu, GpuError, LaneEnqueue, Launch, Module, POISONED_STATUS, Stream,
+    StreamOptions,
 };
 use euhedral_graph::{ControlError, LaneControl, RetireSlot};
 use euhedral_memory::cuda::{CuDevicePtr, CuResult, Device};
@@ -176,14 +178,6 @@ impl Drop for MappedGate {
     }
 }
 
-struct Record(Arc<Mutex<Vec<RetireTicket>>>);
-
-impl RetireListener for Record {
-    fn retired(self: Box<Self>, ticket: RetireTicket) {
-        self.0.lock().unwrap().push(ticket);
-    }
-}
-
 #[test]
 fn retirements_behind_a_trapping_kernel_deliver_device_error_once_without_hanging() {
     let gpu = match CudaGpu::open(0) {
@@ -207,9 +201,11 @@ fn retirements_behind_a_trapping_kernel_deliver_device_error_once_without_hangin
 
     // Declared before `streams` so `streams` drop before mapped host memory is freed.
     let gate = MappedGate::new(gpu.device().clone());
-    let (_pool, mut streams) = gpu
+    let (pool, mut streams) = gpu
         .open_lanes(&["fault"], StreamOptions::default())
         .unwrap();
+    // Declared before the release guard so the continuation (and the stream it owns) drops after the kernel is released.
+    let retirer = inbox::Retirer::new(&pool);
     let stream = &mut streams[0];
     let lane = stream.shared();
     // Declared after `streams` so any panic unwind releases the kernel before stream teardown.
@@ -232,16 +228,14 @@ fn retirements_behind_a_trapping_kernel_deliver_device_error_once_without_hangin
         .unwrap();
 
     // Arm all three retirement paths while the kernel is held before the trap:
-    // 1. Owned stream listener (`Stream::notify_retired`)
-    // 2. Owned stream ticket (`Stream::arm_retirement`)
-    // 3. Shared lane slot (`LaneControl::notify_retired`)
-    let listener_tickets = Arc::new(Mutex::new(Vec::new()));
-    stream
-        .notify_retired(Box::new(Record(listener_tickets.clone())))
-        .unwrap();
-    stream.arm_retirement().unwrap();
+    // 1. Owned stream slot (`Stream::arm_retirement_into`)
+    // 2. Shared lane slot (`LaneControl::notify_retired`)
+    // 3. Owned stream continuation (`retire_into`), which also yields a ticket to confirm
+    let owned_slot = Arc::new(RetireSlot::new());
+    stream.arm_retirement_into(&owned_slot).unwrap();
     let slot = Arc::new(RetireSlot::new());
     lane.notify_retired(&slot).unwrap();
+    retirer.arm(streams.remove(0));
 
     // Confirm the kernel is live on the GPU, then release it so `asm("trap;");` faults the context.
     let wait_started = Instant::now();
@@ -254,22 +248,20 @@ fn retirements_behind_a_trapping_kernel_deliver_device_error_once_without_hangin
     }
     gate.release();
 
-    // Poll without poisoning the device from the host: every outcome must come directly from `cuStreamAddCallback`.
-    let mut armed_tickets = Vec::new();
+    // Look without poisoning the device from the host: every outcome must come directly from `cuStreamAddCallback`.
+    let mut settled = Vec::new();
     let wait_retired = Instant::now();
     loop {
-        while let Some(ticket) = stream.poll_retired() {
-            armed_tickets.push(ticket);
-        }
-        let listener_done = !listener_tickets.lock().unwrap().is_empty();
-        let armed_done = !armed_tickets.is_empty();
+        settled.extend(retirer.settled());
+        let continuation_done = !settled.is_empty();
+        let owned_done = owned_slot.status().is_some();
         let slot_done = slot.status().is_some();
-        if listener_done && armed_done && slot_done {
+        if continuation_done && owned_done && slot_done {
             break;
         }
         assert!(
             wait_retired.elapsed() < HANG_GUARD,
-            "retirement behind trapping kernel hung (listener={listener_done}, ticket={armed_done}, slot={slot_done})"
+            "retirement behind trapping kernel hung (continuation={continuation_done}, owned slot={owned_done}, lane slot={slot_done})"
         );
         thread::sleep(Duration::from_millis(1));
     }
@@ -278,47 +270,39 @@ fn retirements_behind_a_trapping_kernel_deliver_device_error_once_without_hangin
         gpu.poisoned().is_none(),
         "callbacks must deliver the driver error status directly before host-side poisoning"
     );
-
-    let listener_recorded = listener_tickets.lock().unwrap().clone();
     assert_eq!(
-        listener_recorded.len(),
+        settled.len(),
         1,
-        "owned stream listener must fire exactly once"
-    );
-    assert_eq!(
-        armed_tickets.len(),
-        1,
-        "owned stream ticket must arrive exactly once"
+        "the owned stream's continuation must run exactly once"
     );
     assert!(
-        stream.poll_retired().is_none(),
-        "no duplicate retirement ticket may arrive"
+        retirer.settled().is_empty(),
+        "no duplicate retirement may arrive"
     );
 
-    let listener_ticket = listener_recorded[0];
-    let armed_ticket = armed_tickets[0];
+    let (mut stream, ticket) = settled.remove(0);
+    let owned_status = owned_slot.status().expect("the owned slot was filled");
     let slot_status = slot.status().expect("shared lane RetireSlot was filled");
 
-    assert!(!listener_ticket.ok(), "listener ticket must carry an error");
-    assert!(!armed_ticket.ok(), "armed ticket must carry an error");
+    assert!(!ticket.ok(), "the ticket must carry an error");
     assert_ne!(
-        listener_ticket.status(),
+        ticket.status(),
         POISONED_STATUS,
-        "listener status must be the driver's fault code, not synthetic POISONED_STATUS"
+        "the status must be the driver's fault code, not synthetic POISONED_STATUS"
     );
     assert_eq!(
-        listener_ticket.status(),
-        armed_ticket.status(),
+        owned_status,
+        ticket.status(),
         "both owned retirements behind the same fault must carry the same driver status"
     );
     assert_eq!(
         slot_status,
-        listener_ticket.status(),
+        ticket.status(),
         "shared lane RetireSlot must carry the same driver fault status"
     );
-    let fault_code = listener_ticket.status();
+    let fault_code = ticket.status();
 
-    let confirmed_listener = stream.confirm_retired(listener_ticket);
+    let confirmed = stream.confirm_retired(ticket);
     let cause = gpu
         .poisoned()
         .expect("confirming the fault status must poison the device");
@@ -333,9 +317,7 @@ fn retirements_behind_a_trapping_kernel_deliver_device_error_once_without_hangin
         ),
         "expected GpuError::Fault for code {fault_code}, got {cause:?}"
     );
-    let expected = Some(GpuError::Poisoned(Box::new(cause)));
-    assert_eq!(confirmed_listener, expected);
-    assert_eq!(stream.confirm_retired(armed_ticket), expected);
+    assert_eq!(confirmed, Some(GpuError::Poisoned(Box::new(cause))));
     assert!(
         matches!(
             lane.confirm_retired(slot_status),
@@ -343,18 +325,10 @@ fn retirements_behind_a_trapping_kernel_deliver_device_error_once_without_hangin
         ),
         "shared lane confirm_retired must report the device fault"
     );
-    assert!(
-        stream.poll_retired().is_none(),
-        "no extra retirement may appear after confirmation"
-    );
-    assert_eq!(
-        listener_tickets.lock().unwrap().len(),
-        1,
-        "listener must still have fired exactly once"
-    );
+    streams.push(stream);
 
     eprintln!(
-        "cuda_retire_fault: arch={:?} driver={} fault_code={} confirmed on listener, ticket, and RetireSlot",
+        "cuda_retire_fault: arch={:?} driver={} fault_code={} confirmed on ticket and RetireSlot",
         gpu.arch(),
         gpu.driver_version(),
         fault_code

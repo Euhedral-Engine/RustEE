@@ -606,7 +606,7 @@ mod tests {
 
     use euhedral_core::generics::{AbstractExecutor, LatticeTerminal};
     use euhedral_core::impls::DefaultExecutor;
-    use euhedral_graph::{DeviceQueue, QueueId};
+    use euhedral_graph::{QueueId, Timeline};
 
     use super::*;
 
@@ -826,7 +826,7 @@ mod tests {
         completed: AtomicU64,
     }
 
-    impl DeviceQueue for Lane {
+    impl Timeline for Lane {
         fn id(&self) -> QueueId {
             self.id
         }

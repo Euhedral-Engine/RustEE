@@ -54,29 +54,31 @@ impl Error for WorkPoolError {}
 /// that turns the data of [`WorkPool::take_frame`] into a frame; the frame returns itself through the recycler.
 pub struct WorkPoolSpec<D, F> {
     partitions: usize,
-    streams: usize,
+    timelines: usize,
     clock: Clock,
     frame_capacity: usize,
     chunk_size: usize,
     readiness: Option<Arc<Readiness<F>>>,
+    ordered: bool,
     make_factory: Arc<MakeFactory<D, F>>,
 }
 
 impl<D, F> WorkPoolSpec<D, F> {
-    /// `partitions` partitions, `streams` device streams for `Wait::Stream`, reading time from `clock`.
+    /// `partitions` partitions, `timelines` timelines for `Wait::Timeline`, reading time from `clock`.
     pub fn new(
         partitions: usize,
-        streams: usize,
+        timelines: usize,
         clock: Clock,
         make_factory: impl Fn(Recycler<F>) -> FrameFactory<D, F> + Send + Sync + 'static,
     ) -> Self {
         Self {
             partitions,
-            streams,
+            timelines,
             clock,
             frame_capacity: DEFAULT_CAPACITY,
             chunk_size: DEFAULT_CHUNK,
             readiness: None,
+            ordered: false,
             make_factory: Arc::new(make_factory),
         }
     }
@@ -104,13 +106,22 @@ impl<D, F> WorkPoolSpec<D, F> {
         self.readiness = Some(Arc::new(readiness));
         self
     }
+
+    /// Makes every partition hand out its frames in offer order: a front frame that is alive and not ready holds the
+    /// frames behind it, in its own partition only, until it is ready. A killed front goes out at once, so a frame
+    /// that holds what its wait still guards must carry no kill flag. Order is
+    /// promised only after submission: a frame offered again goes to the back.
+    pub fn with_ordered(mut self) -> Self {
+        self.ordered = true;
+        self
+    }
 }
 
 impl<D, F> fmt::Debug for WorkPoolSpec<D, F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WorkPoolSpec")
             .field("partitions", &self.partitions)
-            .field("streams", &self.streams)
+            .field("timelines", &self.timelines)
             .finish_non_exhaustive()
     }
 }
@@ -204,9 +215,10 @@ impl<D: 'static, F: Deferrable> WorkPool<D, F> {
                 Arc::new(WorkSource::new(
                     partition,
                     chunk_size,
-                    spec.streams,
+                    spec.timelines,
                     spec.clock.clone(),
                     spec.readiness.clone(),
+                    spec.ordered,
                 ))
             })
             .collect();
@@ -224,7 +236,7 @@ impl<D: 'static, F: Deferrable> WorkPool<D, F> {
     }
 
     /// Queues `frame` on `partition`. Hands it back untouched, running nothing on it, when the pool is complete, the
-    /// partition does not exist, or the frame waits on a stream the pool does not have.
+    /// partition does not exist, or the frame waits on a timeline the pool does not have.
     pub fn offer(&self, partition: usize, frame: TypedFrame<F>) -> Result<(), TypedFrame<F>> {
         match self.sources.get(partition) {
             Some(source) => source.offer(frame),

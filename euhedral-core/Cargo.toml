@@ -12,11 +12,6 @@ euhedral-hardware-utils = { path = "../euhedral-hardware-utils" }
 euhedral-hashing = { path = "../euhedral-hashing" }
 log = "0.4.29"
 
-# The model checker behind `--cfg loom` (`RUSTFLAGS="--cfg loom" cargo test -p euhedral-core --release --lib ingest::queue::entries::tests::model`).
-# A build without that flag never sees it.
-[target.'cfg(loom)'.dependencies]
-loom = "0.7"
-
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
 

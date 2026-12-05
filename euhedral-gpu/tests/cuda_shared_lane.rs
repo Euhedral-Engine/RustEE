@@ -103,7 +103,7 @@ fn many_workers_submit_to_one_lane_and_every_marker_completes_in_order() {
         "distinct and contiguous"
     );
     assert!(
-        wait_until(Duration::from_secs(20), || DeviceQueueExt::done(&*lane)
+        wait_until(Duration::from_secs(20), || TimelineExt::done(&*lane)
             >= (WORKERS * EACH) as u64),
         "the device completes every marker"
     );
@@ -128,13 +128,13 @@ fn many_workers_submit_to_one_lane_and_every_marker_completes_in_order() {
 }
 
 /// `completed()` of a lane, by its trait.
-trait DeviceQueueExt {
+trait TimelineExt {
     fn done(&self) -> u64;
 }
 
-impl DeviceQueueExt for CudaQueue {
+impl TimelineExt for CudaQueue {
     fn done(&self) -> u64 {
-        euhedral_graph::DeviceQueue::completed(self)
+        euhedral_graph::Timeline::completed(self)
     }
 }
 
@@ -319,7 +319,7 @@ fn stages_submit_on_their_lanes_and_the_boundary_covers_both() {
             word: block.addr + 4 * i as u64,
             host,
         };
-        let _ = graph.start(work, None::<euhedral_graph::ExternalEdge>);
+        let _ = graph.start(work, None::<euhedral_graph::ExternalEdge>, Some(0));
     }
     assert!(
         wait_until(Duration::from_secs(60), || lock(&outcomes).len() == QUANTA),
@@ -526,7 +526,11 @@ fn what_stages_hold_is_released_by_their_hooks_once_per_quantum() {
         })
         .collect();
     for _ in 0..QUANTA {
-        let _ = graph.start(Held(Mutex::default()), None::<euhedral_graph::ExternalEdge>);
+        let _ = graph.start(
+            Held(Mutex::default()),
+            None::<euhedral_graph::ExternalEdge>,
+            Some(0),
+        );
     }
     assert!(
         wait_until(Duration::from_secs(60), || lock(&outcomes).len() == QUANTA),

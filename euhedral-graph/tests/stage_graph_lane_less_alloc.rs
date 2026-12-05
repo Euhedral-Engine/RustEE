@@ -16,8 +16,9 @@ use euhedral_core::frames::{Failure, FrameBox};
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_graph::{
-    Clock, DEFAULT_RETRY_BACKSTOP, DeviceQueue, EdgeKind, GraphRuntime, LanePool, QuantumOutcome,
-    QueueId, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageId, StageSpec, Submitted,
+    Clock, DEFAULT_RETRY_BACKSTOP, EdgeKind, GraphRuntime, LanePool, QuantumOutcome, QueueId,
+    Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageId, StageSpec, Submitted,
+    Timeline,
 };
 
 thread_local! {
@@ -63,7 +64,7 @@ fn assert_counting_allocator_live() {
 #[derive(Debug)]
 struct IdleLane(QueueId);
 
-impl DeviceQueue for IdleLane {
+impl Timeline for IdleLane {
     fn id(&self) -> QueueId {
         self.0
     }
@@ -148,7 +149,7 @@ struct Harness {
 /// root (`2 mod 3`).
 fn build_graph() -> Harness {
     let pool = Arc::new(LanePool::new(vec![
-        Arc::new(IdleLane(QueueId::next())) as Arc<dyn DeviceQueue>
+        Arc::new(IdleLane(QueueId::next())) as Arc<dyn Timeline>
     ]));
     let queue = MpscQueue::<FrameBox>::bounded(1024);
     let frames = queue.consumer();
@@ -207,7 +208,7 @@ fn a_quantum_with_no_lane_allocates_nothing_after_warm_up_and_runs_only_its_stag
 
     // Per quantum number mod 3: run (2 stages, 2 frames) for 0 and 1, abandon (the root fails: 1 frame) for 2.
     let round = |world: &mut Harness, q: u64| {
-        let _ = graph.start(q, Vec::new());
+        let _ = graph.start(q, Vec::new(), Some(0));
         let ran = drain(world);
         let expected = if q % 3 == 2 { 1 } else { 2 };
         assert_eq!(ran, expected, "frames of quantum {q}");
@@ -242,7 +243,7 @@ fn a_held_quantum_ref_retires_in_one_pooled_frame_with_no_allocations_after_warm
     // Per quantum number mod 3: run (2 stage frames + 1 Retire frame) for 0 and 1, abandon (1 + 1) for 2.
     let round = |world: &mut Harness, q: u64| {
         let retired_before = retired.load(Ordering::Relaxed);
-        let hold = graph.start(q, Vec::new()).expect("valid start");
+        let hold = graph.start(q, Vec::new(), Some(0)).expect("valid start");
         let stage_frames = drain(world);
         let expected_stage_frames = if q % 3 == 2 { 1 } else { 2 };
         assert_eq!(

@@ -24,10 +24,11 @@ struct Partition<F> {
 /// attached for the pool's life. Thread safe.
 pub struct WorkSource<F> {
     partition: usize,
-    streams: usize,
+    timelines: usize,
     downstream: DownstreamSlot,
     clock: Clock,
     readiness: Option<Arc<Readiness<F>>>,
+    ordered: bool,
     producer: Producer<TypedFrame<F>, Multi>,
     state: SourceCell<Partition<F>>,
 }
@@ -36,33 +37,35 @@ impl<F: Deferrable> WorkSource<F> {
     pub(super) fn new(
         partition: usize,
         chunk_size: usize,
-        streams: usize,
+        timelines: usize,
         clock: Clock,
         readiness: Option<Arc<Readiness<F>>>,
+        ordered: bool,
     ) -> Self {
         let queue = MpscQueue::new(chunk_size);
         Self {
             partition,
-            streams,
+            timelines,
             downstream: DownstreamSlot::new(),
             clock,
             readiness,
+            ordered,
             producer: queue.producer(),
             state: SourceCell::new(Partition {
                 incoming: queue.consumer(),
-                deferred: Deferred::new(streams),
+                deferred: Deferred::new(timelines),
             }),
         }
     }
 
     /// Queues `frame` on this partition. Hands it back untouched when the source is complete or the frame waits on a
-    /// stream the pool does not have.
+    /// timeline the pool does not have.
     pub(super) fn offer(&self, frame: TypedFrame<F>) -> Result<(), TypedFrame<F>> {
         if self.downstream.is_complete() {
             return Err(frame);
         }
-        if let Some(Wait::Stream { stream, .. }) = frame.wait()
-            && stream >= self.streams
+        if let Some(Wait::Timeline { timeline, .. }) = frame.wait()
+            && timeline >= self.timelines
         {
             return Err(frame);
         }
@@ -94,7 +97,8 @@ impl<F: Deferrable> WorkSource<F> {
             let room = demand - total;
             let taken = incoming.drain_while(
                 |frame| {
-                    if frame.is_alive()
+                    if !self.ordered
+                        && frame.is_alive()
                         && let Some(wait) = frame.wait()
                         && !frame.is_ready(now)
                     {
@@ -104,7 +108,14 @@ impl<F: Deferrable> WorkSource<F> {
                     out(frame);
                     total += 1;
                 },
-                |frame| stop(frame.as_box()),
+                |frame| {
+                    // Ordered: a live front that is not ready holds its partition, and is checked before the caller's stop.
+                    (self.ordered
+                        && frame.is_alive()
+                        && frame.wait().is_some()
+                        && !frame.is_ready(now))
+                        || stop(frame.as_box())
+                },
                 room,
             );
             if taken == 0 {

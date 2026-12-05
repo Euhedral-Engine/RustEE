@@ -58,7 +58,7 @@ Cargo ignores `[package.metadata.bazel]`, which supplies Bazel-specific target a
 
 - `workspace_sources = true` (used on `euhedral-core`'s `lock_scanner` and `euhedral-gpu`'s `layering`): attaches `data = ["//:workspace_sources"]` and sets `rustc_env = {"CARGO_MANIFEST_DIR": "<package>"}` relative to the Bazel runfiles root.
 - `data = ["//:..."]` (used on `lock_scanner` for the audit spec and `toolchain_pin` for root pin files): attaches exported root files and sets relative `CARGO_MANIFEST_DIR`.
-- `cpus = 4` (used on `euhedral-graph`'s `credit_graph`, `lane_source_lattice`, and `lane_source_liveness`): emits `tags = ["cpu:4"]` so Bazel's scheduler reserves four cores when running tests in parallel.
+- `cpus = 4` (used on `euhedral-graph`'s `credit_graph`): emits `tags = ["cpu:4"]` so Bazel's scheduler reserves four cores when running tests in parallel.
 
 **Test temporary directories and binary paths under Bazel:**
 - Bazel compiles integration tests with `CARGO_TARGET_TMPDIR=unused-under-bazel`. Tests writing scratch files must check `std::env::var_os("TEST_TMPDIR")` at run time first (falling back to Cargo's target scratch directory when unset; see `tests/common/scratch.rs` in `euhedral-io` and `euhedral-gpu`).

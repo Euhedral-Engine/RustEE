@@ -5,7 +5,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::lanes::{DeviceQueue, LaneId, LanePool, Marker};
+use crate::lanes::{LaneId, LanePool, Marker, Timeline};
 use euhedral_data_structures::sync::HotScope;
 
 use crate::stage_graph::{
@@ -118,7 +118,7 @@ impl GateSource for Arc<GateLog> {
 /// it states what the stage sees (its id, its lane, the markers it must wait for, the pool), calls a hook, and reads what
 /// the stage did as plain data: what `run` answered (the marker it submitted, its host completion, the error), whether
 /// it took its gate and how that gate was spent, and what it enqueued on the lanes (the pool is the test's own, such as
-/// [`FakeDevice`](crate::testing::FakeDevice)'s).
+/// [`FakeTimeline`](crate::testing::FakeTimeline)'s).
 ///
 /// Nothing is scheduled: a call runs the hook on the calling thread and returns. The effects that need a graph do not
 /// happen. A gate released here does not run the stage again (the test calls [`run`](Self::run) again, as the graph
@@ -138,12 +138,12 @@ impl GateSource for Arc<GateLog> {
 /// propagates to the test).
 ///
 /// ```
-/// use euhedral_graph::testing::{FakeDevice, GateEvent, StageHarness};
+/// use euhedral_graph::testing::{FakeTimeline, GateEvent, StageHarness};
 /// use euhedral_graph::{Stage, StageCx, StageError, Submitted};
 /// use std::time::Duration;
 ///
 /// // Enqueues 5 ms of work on its lane and submits the marker; fails on a quantum that is not positive.
-/// struct Scale(Vec<std::sync::Arc<FakeDevice>>);
+/// struct Scale(Vec<std::sync::Arc<FakeTimeline>>);
 /// impl Stage<i64> for Scale {
 ///     fn run(&self, quantum: &i64, cx: &StageCx<'_>) -> Result<Submitted, StageError> {
 ///         if *quantum <= 0 {
@@ -155,8 +155,8 @@ impl GateSource for Arc<GateLog> {
 ///     }
 /// }
 ///
-/// let (lanes, devices) = FakeDevice::pool(&["compute"]);
-/// let stage = Scale(devices);
+/// let (lanes, timelines) = FakeTimeline::pool(&["compute"]);
+/// let stage = Scale(timelines);
 /// let harness = StageHarness::new(lanes).on_lane(euhedral_graph::LaneId(0));
 ///
 /// let ran = harness.run(&stage, &3);
@@ -168,7 +168,7 @@ impl GateSource for Arc<GateLog> {
 /// assert!(!failed.held);
 /// assert!(harness.gate_events().is_empty());
 /// ```
-pub struct StageHarness<L: DeviceQueue + ?Sized = dyn DeviceQueue> {
+pub struct StageHarness<L: Timeline + ?Sized = dyn Timeline> {
     lanes: Arc<LanePool<L>>,
     stage: StageId,
     lane: Option<LaneId>,
@@ -176,7 +176,7 @@ pub struct StageHarness<L: DeviceQueue + ?Sized = dyn DeviceQueue> {
     log: Arc<GateLog>,
 }
 
-impl<L: DeviceQueue + ?Sized> fmt::Debug for StageHarness<L> {
+impl<L: Timeline + ?Sized> fmt::Debug for StageHarness<L> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StageHarness")
             .field("stage", &self.stage)
@@ -186,7 +186,7 @@ impl<L: DeviceQueue + ?Sized> fmt::Debug for StageHarness<L> {
     }
 }
 
-impl<L: DeviceQueue + ?Sized> StageHarness<L> {
+impl<L: Timeline + ?Sized> StageHarness<L> {
     /// A harness over `lanes` for stage 0, with no lane (a CPU-only stage) and no markers to wait for.
     pub fn new(lanes: Arc<LanePool<L>>) -> Self {
         Self {
@@ -212,7 +212,7 @@ impl<L: DeviceQueue + ?Sized> StageHarness<L> {
         self
     }
 
-    /// The markers the stage must wait for on the device, as the graph would find them: [`StageCx::waits`] holds the
+    /// The markers the stage must wait for on the timeline, as the graph would find them: [`StageCx::waits`] holds the
     /// latest marker per lane (merged as the graph merges), without those of the stage's own lane (a lane runs in
     /// order, so it needs no wait for itself). The stage's lane is the one in [`on_lane`](Self::on_lane), whatever the
     /// order of the calls.
@@ -279,7 +279,7 @@ impl<L: DeviceQueue + ?Sized> StageHarness<L> {
     /// harness's pool when the harness has a lane configured ([`on_lane`](Self::on_lane)) and
     /// `stage.abandoned_may_enqueue()` returns `true`, or `None` for a host-only (no-lane) or
     /// opted-out stage, matching [`StageGraph`](crate::StageGraph). What the hook enqueued is read
-    /// from the test's own device. (`Stage::retired` takes nothing the harness holds: call it on
+    /// from the test's own timeline. (`Stage::retired` takes nothing the harness holds: call it on
     /// the stage.)
     pub fn abandoned<Q>(&self, stage: &dyn Stage<Q, L>, quantum: &Q, home: LaneId) {
         let home = (self.lane.is_some() && stage.abandoned_may_enqueue())
@@ -305,11 +305,11 @@ mod tests {
     use euhedral_data_structures::sync::LifecycleMutex;
 
     use super::*;
-    use crate::testing::FakeDevice;
+    use crate::testing::FakeTimeline;
 
     /// Submits a 1 ms op on its lane after its waits, counts its hooks, fails on quantum 13, holds on quantum 7.
     struct Probe {
-        devices: Vec<Arc<FakeDevice>>,
+        timelines: Vec<Arc<FakeTimeline>>,
         gate: Mutex<Option<Gate>>,
         abandoned: AtomicU32,
         /// The `cx.stage` of every run, and the `cx.waits` of the last.
@@ -318,9 +318,9 @@ mod tests {
     }
 
     impl Probe {
-        fn new(devices: Vec<Arc<FakeDevice>>) -> Self {
+        fn new(timelines: Vec<Arc<FakeTimeline>>) -> Self {
             Self {
-                devices,
+                timelines,
                 gate: Mutex::new(None),
                 abandoned: AtomicU32::new(0),
                 seen: Mutex::new(Vec::new()),
@@ -342,7 +342,7 @@ mod tests {
                 _ => {
                     let lane = cx.lane.unwrap();
                     Ok(Submitted::marker(
-                        self.devices[usize::from(lane.0)]
+                        self.timelines[usize::from(lane.0)]
                             .submit(Duration::from_millis(1), cx.waits),
                     ))
                 }
@@ -358,7 +358,7 @@ mod tests {
             }
         }
 
-        fn abandoned(&self, _: &u64, home: Option<&dyn DeviceQueue>) {
+        fn abandoned(&self, _: &u64, home: Option<&dyn Timeline>) {
             assert_eq!(
                 home.expect("lane-naming default stage gets Some").name(),
                 "b"
@@ -367,22 +367,26 @@ mod tests {
         }
     }
 
-    fn harness() -> (StageHarness, Probe, Vec<Arc<FakeDevice>>) {
-        let (lanes, devices) = FakeDevice::pool(&["a", "b"]);
-        let probe = Probe::new(devices.clone());
-        (StageHarness::new(lanes).on_lane(LaneId(1)), probe, devices)
+    fn harness() -> (StageHarness, Probe, Vec<Arc<FakeTimeline>>) {
+        let (lanes, timelines) = FakeTimeline::pool(&["a", "b"]);
+        let probe = Probe::new(timelines.clone());
+        (
+            StageHarness::new(lanes).on_lane(LaneId(1)),
+            probe,
+            timelines,
+        )
     }
 
     #[test]
     fn run_shows_the_context_it_was_given_and_what_it_submitted() {
-        let (harness, probe, devices) = harness();
-        let earlier = devices[0].submit(Duration::from_millis(40), &[]);
+        let (harness, probe, timelines) = harness();
+        let earlier = timelines[0].submit(Duration::from_millis(40), &[]);
         let harness = harness.waiting_for(&[earlier]);
         let ran = harness.run(&probe, &1);
         let marker = ran.result.unwrap().marker.unwrap();
         assert_eq!((marker.lane, marker.value), (LaneId(1), 1));
         // The stage waited behind `earlier`, so its work completes after it.
-        assert!(devices[1].done_at_ns(marker) > devices[0].done_at_ns(earlier));
+        assert!(timelines[1].done_at_ns(marker) > timelines[0].done_at_ns(earlier));
         assert!(!ran.held);
     }
 
@@ -467,7 +471,7 @@ mod tests {
                 Err(StageError::Held)
             }
         }
-        let (lanes, _) = FakeDevice::pool(&["a"]);
+        let (lanes, _) = FakeTimeline::pool(&["a"]);
         StageHarness::new(lanes).run(&Twice, &0);
     }
 
@@ -497,7 +501,7 @@ mod tests {
                 Ok(Submitted::done())
             }
 
-            fn abandoned(&self, _: &u64, home: Option<&dyn DeviceQueue>) {
+            fn abandoned(&self, _: &u64, home: Option<&dyn Timeline>) {
                 self.seen
                     .lock()
                     .unwrap()
@@ -509,7 +513,7 @@ mod tests {
             }
         }
 
-        let (lanes, _) = FakeDevice::pool(&["a", "b"]);
+        let (lanes, _) = FakeTimeline::pool(&["a", "b"]);
 
         let default_stage = RecordHome {
             may_enqueue: true,
@@ -539,8 +543,8 @@ mod tests {
 
     #[test]
     fn the_stage_sees_the_id_it_was_given() {
-        let (lanes, devices) = FakeDevice::pool(&["a", "b"]);
-        let probe = Probe::new(devices);
+        let (lanes, timelines) = FakeTimeline::pool(&["a", "b"]);
+        let probe = Probe::new(timelines);
         StageHarness::new(lanes.clone())
             .on_lane(LaneId(1))
             .with_stage_id(StageId(9))
@@ -551,8 +555,8 @@ mod tests {
 
     #[test]
     fn a_gate_is_spent_for_the_stage_id_of_the_harness() {
-        let (lanes, devices) = FakeDevice::pool(&["a", "b"]);
-        let probe = Probe::new(devices);
+        let (lanes, timelines) = FakeTimeline::pool(&["a", "b"]);
+        let probe = Probe::new(timelines);
         let harness = StageHarness::new(lanes)
             .on_lane(LaneId(1))
             .with_stage_id(StageId(4));
@@ -567,10 +571,10 @@ mod tests {
 
     #[test]
     fn waits_are_normalised_as_the_graph_does() {
-        let (harness, probe, devices) = harness();
-        let a1 = devices[0].submit(Duration::from_millis(1), &[]);
-        let a2 = devices[0].submit(Duration::from_millis(1), &[]);
-        let b1 = devices[1].submit(Duration::from_millis(1), &[]);
+        let (harness, probe, timelines) = harness();
+        let a1 = timelines[0].submit(Duration::from_millis(1), &[]);
+        let a2 = timelines[0].submit(Duration::from_millis(1), &[]);
+        let b1 = timelines[1].submit(Duration::from_millis(1), &[]);
         // Two markers of lane a (the later covers the earlier), one of the stage's own lane b (dropped), whichever
         // order the builder is called in.
         let harness = harness.waiting_for(&[a2, b1, a1]);
@@ -633,7 +637,7 @@ mod tests {
 
         #[test]
         fn a_lifecycle_lock_in_run_is_a_violation_as_in_a_graph() {
-            let (lanes, _) = FakeDevice::pool(&["a"]);
+            let (lanes, _) = FakeTimeline::pool(&["a"]);
             let harness = StageHarness::new(lanes);
             assert_eq!(
                 violations(|| {
@@ -645,7 +649,7 @@ mod tests {
 
         #[test]
         fn a_lifecycle_lock_in_pass_gate_is_a_violation_as_in_a_graph() {
-            let (lanes, _) = FakeDevice::pool(&["a"]);
+            let (lanes, _) = FakeTimeline::pool(&["a"]);
             let harness = StageHarness::new(lanes);
             assert_eq!(
                 violations(|| {
@@ -660,8 +664,8 @@ mod tests {
     /// gate, 4 `Retry` with none, 5 `Ok` with a marker of another pool, 6 `Ok` with a marker of the pool, 7 an error
     /// with a gate taken, 8 `Ok` with a marker of another pool and a gate taken.
     struct Answers {
-        own: Arc<FakeDevice>,
-        other: Arc<FakeDevice>,
+        own: Arc<FakeTimeline>,
+        other: Arc<FakeTimeline>,
         gate: Mutex<Option<Gate>>,
     }
 
@@ -688,10 +692,10 @@ mod tests {
     }
 
     fn answers() -> (StageHarness, Answers) {
-        let (lanes, devices) = FakeDevice::pool(&["a"]);
-        let (_, other) = FakeDevice::pool(&["z"]);
+        let (lanes, timelines) = FakeTimeline::pool(&["a"]);
+        let (_, other) = FakeTimeline::pool(&["z"]);
         let stage = Answers {
-            own: devices[0].clone(),
+            own: timelines[0].clone(),
             other: other[0].clone(),
             gate: Mutex::new(None),
         };

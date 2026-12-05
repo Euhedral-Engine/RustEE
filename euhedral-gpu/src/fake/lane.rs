@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use euhedral_graph::{ControlError, DeviceQueue, LaneControl, LaneId, Marker, RetireSlot};
+use euhedral_graph::{ControlError, LaneControl, LaneId, Marker, RetireSlot, Timeline};
 
 use crate::{
     Args, Gpu, GpuError, GraphHold, Lane, LaneEnqueue, LaneStream, Launch, POISONED_STATUS,
@@ -240,13 +240,13 @@ impl Lane for FakeQueue {
         let result = f(&mut FakeLaneEnqueue { queue: self })?;
         let value = self.gpu.push_reserved_mark(self.global(), self.lane.0);
         reservation.kept = true;
-        Ok((result, Marker::new(DeviceQueue::id(self), self.lane, value)))
+        Ok((result, Marker::new(Timeline::id(self), self.lane, value)))
     }
 
     fn mark(&self) -> Result<Marker, GpuError> {
         self.gpu.alive()?;
         let value = self.gpu.push_mark(self.global(), self.lane.0)?;
-        Ok(Marker::new(DeviceQueue::id(self), self.lane, value))
+        Ok(Marker::new(Timeline::id(self), self.lane, value))
     }
 }
 
@@ -286,7 +286,8 @@ impl LaneControl for FakeQueue {
                 .map(|cause| ControlError::Failed(GpuError::Poisoned(Box::new(cause)).to_string()))
         };
         if status == POISONED_STATUS {
-            return poisoned();
+            return poisoned()
+                .or_else(|| Some(ControlError::Failed(GpuError::DeclaredDead.to_string())));
         }
         if status != 0 {
             // The status is the device's own report of the fault.

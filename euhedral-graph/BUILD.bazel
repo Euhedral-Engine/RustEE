@@ -49,6 +49,7 @@ rust_library(
         [
             "README.md",
             "src/**",
+            "tests/unit/lanes.rs",
             "tests/unit/retire_slot.rs",
             "tests/unit/stage_graph.rs",
             "tests/unit/work_pool.rs",
@@ -62,7 +63,6 @@ rust_library(
         "//euhedral-core:euhedral_core",
         "//euhedral-data-structures:euhedral_data_structures",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
-        "//euhedral-hashing:euhedral_hashing",
         "@crates//:log",
     ],
     edition = "2024",
@@ -79,6 +79,7 @@ rust_library(
         [
             "README.md",
             "src/**",
+            "tests/unit/lanes.rs",
             "tests/unit/retire_slot.rs",
             "tests/unit/stage_graph.rs",
             "tests/unit/work_pool.rs",
@@ -93,7 +94,6 @@ rust_library(
         "//euhedral-core:euhedral_core",
         "//euhedral-data-structures:euhedral_data_structures",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
-        "//euhedral-hashing:euhedral_hashing",
         "@crates//:log",
     ],
     edition = "2024",
@@ -154,7 +154,6 @@ rust_test(
         "//euhedral-core:euhedral_core",
         "//euhedral-data-structures:euhedral_data_structures",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
-        "//euhedral-hashing:euhedral_hashing",
         ":euhedral_graph_testing",
         "@crates//:log",
     ] + select({
@@ -170,168 +169,6 @@ rust_test(
     srcs = glob(
         [
             "tests/credit_graph.rs",
-            "tests/*/**/*.rs",
-        ],
-        allow_empty = True,
-    ),
-    tags = ["cpu:4"],
-    version = "0.1.0",
-)
-
-rust_test(
-    name = "lane_intake_alloc_test",
-    compile_data = glob(
-        [
-            "README.md",
-            "tests/**",
-        ],
-        exclude = ["tests/**/*.rs"],
-        allow_empty = True,
-    ),
-    crate_features = ["testing"],
-    crate_name = "lane_intake_alloc",
-    crate_root = "tests/lane_intake_alloc.rs",
-    deps = [
-        "//euhedral-core:euhedral_core",
-        "//euhedral-data-structures:euhedral_data_structures",
-        "//euhedral-hardware-utils:euhedral_hardware_utils",
-        "//euhedral-hashing:euhedral_hashing",
-        ":euhedral_graph_testing",
-        "@crates//:log",
-    ] + select({
-        "@platforms//os:linux": ["@crates//:libc"],
-        "@platforms//os:windows": [],
-        "//conditions:default": [],
-    }),
-    edition = "2024",
-    lint_config = ":lints",
-    rustc_env = {
-        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
-    },
-    srcs = glob(
-        [
-            "tests/lane_intake_alloc.rs",
-            "tests/*/**/*.rs",
-        ],
-        allow_empty = True,
-    ),
-    version = "0.1.0",
-)
-
-rust_test(
-    name = "lane_source_test",
-    compile_data = glob(
-        [
-            "README.md",
-            "tests/**",
-        ],
-        exclude = ["tests/**/*.rs"],
-        allow_empty = True,
-    ),
-    crate_features = ["testing"],
-    crate_name = "lane_source",
-    crate_root = "tests/lane_source.rs",
-    deps = [
-        "//euhedral-core:euhedral_core",
-        "//euhedral-data-structures:euhedral_data_structures",
-        "//euhedral-hardware-utils:euhedral_hardware_utils",
-        "//euhedral-hashing:euhedral_hashing",
-        ":euhedral_graph_testing",
-        "@crates//:log",
-    ] + select({
-        "@platforms//os:linux": ["@crates//:libc"],
-        "@platforms//os:windows": [],
-        "//conditions:default": [],
-    }),
-    edition = "2024",
-    lint_config = ":lints",
-    rustc_env = {
-        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
-    },
-    srcs = glob(
-        [
-            "tests/lane_source.rs",
-            "tests/*/**/*.rs",
-        ],
-        allow_empty = True,
-    ),
-    version = "0.1.0",
-)
-
-rust_test(
-    name = "lane_source_lattice_test",
-    compile_data = glob(
-        [
-            "README.md",
-            "tests/**",
-        ],
-        exclude = ["tests/**/*.rs"],
-        allow_empty = True,
-    ),
-    crate_features = ["testing"],
-    crate_name = "lane_source_lattice",
-    crate_root = "tests/lane_source_lattice.rs",
-    deps = [
-        "//euhedral-core:euhedral_core",
-        "//euhedral-data-structures:euhedral_data_structures",
-        "//euhedral-hardware-utils:euhedral_hardware_utils",
-        "//euhedral-hashing:euhedral_hashing",
-        ":euhedral_graph_testing",
-        "@crates//:log",
-    ] + select({
-        "@platforms//os:linux": ["@crates//:libc"],
-        "@platforms//os:windows": [],
-        "//conditions:default": [],
-    }),
-    edition = "2024",
-    lint_config = ":lints",
-    rustc_env = {
-        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
-    },
-    srcs = glob(
-        [
-            "tests/lane_source_lattice.rs",
-            "tests/*/**/*.rs",
-        ],
-        allow_empty = True,
-    ),
-    tags = ["cpu:4"],
-    version = "0.1.0",
-)
-
-rust_test(
-    name = "lane_source_liveness_test",
-    compile_data = glob(
-        [
-            "README.md",
-            "tests/**",
-        ],
-        exclude = ["tests/**/*.rs"],
-        allow_empty = True,
-    ),
-    crate_features = ["testing"],
-    crate_name = "lane_source_liveness",
-    crate_root = "tests/lane_source_liveness.rs",
-    deps = [
-        "//euhedral-core:euhedral_core",
-        "//euhedral-data-structures:euhedral_data_structures",
-        "//euhedral-hardware-utils:euhedral_hardware_utils",
-        "//euhedral-hashing:euhedral_hashing",
-        ":euhedral_graph_testing",
-        "@crates//:log",
-    ] + select({
-        "@platforms//os:linux": ["@crates//:libc"],
-        "@platforms//os:windows": [],
-        "//conditions:default": [],
-    }),
-    edition = "2024",
-    lint_config = ":lints",
-    rustc_env = {
-        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
-    },
-    srcs = glob(
-        [
-            "tests/lane_source_liveness.rs",
             "tests/*/**/*.rs",
         ],
         allow_empty = True,
@@ -357,7 +194,6 @@ rust_test(
         "//euhedral-core:euhedral_core",
         "//euhedral-data-structures:euhedral_data_structures",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
-        "//euhedral-hashing:euhedral_hashing",
         ":euhedral_graph_testing",
         "@crates//:log",
     ] + select({
@@ -397,7 +233,6 @@ rust_test(
         "//euhedral-core:euhedral_core",
         "//euhedral-data-structures:euhedral_data_structures",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
-        "//euhedral-hashing:euhedral_hashing",
         ":euhedral_graph_testing",
         "@crates//:log",
     ] + select({
@@ -437,7 +272,6 @@ rust_test(
         "//euhedral-core:euhedral_core",
         "//euhedral-data-structures:euhedral_data_structures",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
-        "//euhedral-hashing:euhedral_hashing",
         ":euhedral_graph_testing",
         "@crates//:log",
     ] + select({
@@ -477,7 +311,6 @@ rust_test(
         "//euhedral-core:euhedral_core",
         "//euhedral-data-structures:euhedral_data_structures",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
-        "//euhedral-hashing:euhedral_hashing",
         ":euhedral_graph_testing",
         "@crates//:log",
     ] + select({
@@ -517,7 +350,6 @@ rust_test(
         "//euhedral-core:euhedral_core",
         "//euhedral-data-structures:euhedral_data_structures",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
-        "//euhedral-hashing:euhedral_hashing",
         ":euhedral_graph_testing",
         "@crates//:log",
     ] + select({
@@ -557,7 +389,6 @@ rust_test(
         "//euhedral-core:euhedral_core",
         "//euhedral-data-structures:euhedral_data_structures",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
-        "//euhedral-hashing:euhedral_hashing",
         ":euhedral_graph_testing",
         "@crates//:log",
     ] + select({
@@ -597,7 +428,6 @@ rust_test(
         "//euhedral-core:euhedral_core",
         "//euhedral-data-structures:euhedral_data_structures",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
-        "//euhedral-hashing:euhedral_hashing",
         ":euhedral_graph_testing",
         "@crates//:log",
     ] + select({
@@ -637,7 +467,6 @@ rust_test(
         "//euhedral-core:euhedral_core",
         "//euhedral-data-structures:euhedral_data_structures",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
-        "//euhedral-hashing:euhedral_hashing",
         ":euhedral_graph_testing",
         "@crates//:log",
     ] + select({
@@ -677,7 +506,6 @@ rust_test(
         "//euhedral-core:euhedral_core",
         "//euhedral-data-structures:euhedral_data_structures",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
-        "//euhedral-hashing:euhedral_hashing",
         ":euhedral_graph_testing",
         "@crates//:log",
     ] + select({
@@ -717,7 +545,6 @@ rust_test(
         "//euhedral-core:euhedral_core",
         "//euhedral-data-structures:euhedral_data_structures",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
-        "//euhedral-hashing:euhedral_hashing",
         ":euhedral_graph_testing",
         "@crates//:log",
     ] + select({

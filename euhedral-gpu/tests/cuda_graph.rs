@@ -5,6 +5,8 @@
     reason = "the test thread is not a lattice worker: it polls, sleeps and runs peer threads"
 )]
 
+#[path = "common/inbox.rs"]
+mod inbox;
 #[path = "common/skip.rs"]
 mod skip;
 
@@ -273,22 +275,25 @@ impl Fixture {
 
     /// Arms a retirement on every stream, waits for both, and confirms them: whatever the streams were keeping for
     /// the work so far is released.
-    fn confirm_everything(&self, s: &mut [CudaStream]) {
-        for stream in s.iter_mut() {
-            stream.arm_retirement().unwrap();
+    fn confirm_everything(&self, s: &mut Vec<CudaStream>) {
+        let retirer = inbox::Retirer::new(&self.pool);
+        let count = s.len();
+        for stream in s.drain(..) {
+            retirer.arm(stream);
         }
-        for stream in s.iter_mut() {
-            let mut ticket = None;
-            assert!(
-                wait_until(Duration::from_secs(10), || {
-                    ticket = stream.poll_retired();
-                    ticket.is_some()
-                }),
-                "the retirement arrives"
-            );
-            let ticket = ticket.unwrap();
+        let mut settled = Vec::new();
+        assert!(
+            wait_until(Duration::from_secs(10), || {
+                settled.extend(retirer.settled());
+                settled.len() >= count
+            }),
+            "the retirements arrive"
+        );
+        for (mut stream, ticket) in settled {
             assert_eq!(stream.confirm_retired(ticket), None);
+            s.push(stream);
         }
+        s.sort_by_key(|stream| stream.lane().0);
     }
 
     fn clear(&self, s: &mut [CudaStream]) {
@@ -796,19 +801,21 @@ fn a_graph_dropped_after_a_replay_leaves_the_replay_its_buffers() {
     })
     .unwrap();
     graph.replay(&mut s[0]).unwrap();
-    s[0].arm_retirement().unwrap();
+    let retirer = inbox::Retirer::new(&f.pool);
+    retirer.arm(s.remove(0));
     drop(graph);
     assert_eq!(
         Arc::strong_count(&token),
         2,
         "the replay in flight holds the buffers after the graph dropped"
     );
-    let mut arrived = None;
+    let mut arrived = Vec::new();
     assert!(wait_until(Duration::from_secs(10), || {
-        arrived = s[0].poll_retired();
-        arrived.is_some()
+        arrived.extend(retirer.settled());
+        !arrived.is_empty()
     }));
-    let ticket = arrived.unwrap();
+    let (replayed, ticket) = arrived.remove(0);
+    s.insert(0, replayed);
     assert!(
         f.out_words(0) == f.reference(2.0, 1.0),
         "the replay completed with its buffers"

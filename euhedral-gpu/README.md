@@ -9,14 +9,14 @@ Asynchronous, backend-neutral GPU access for the RustEE control plane. A lattice
 
 **Documentation.** See [`../wiki/using/memory-and-gpu/INDEX.md`](../wiki/using/memory-and-gpu/INDEX.md) for application usage and teardown contracts, and [`../wiki/internals/crates/euhedral-gpu/INDEX.md`](../wiki/internals/crates/euhedral-gpu/INDEX.md) for this crate's implementation internals.
 
-It builds on [`euhedral-core`](../euhedral-core) (frames), [`euhedral-graph`](../euhedral-graph) (`DeviceQueue`, `Marker` and `LanePool`), [`euhedral-memory`](../euhedral-memory) (the CUDA driver, device and allocations) and [`euhedral-hashing`](../euhedral-hashing). It is the top layer of the workspace (see the [workspace README](../README.md#crates)).
+It builds on [`euhedral-core`](../euhedral-core) (frames), [`euhedral-graph`](../euhedral-graph) (`Timeline`, `Marker` and `LanePool`), [`euhedral-memory`](../euhedral-memory) (the CUDA driver, device and allocations) and [`euhedral-hashing`](../euhedral-hashing). It is the top layer of the workspace (see the [workspace README](../README.md#crates)).
 
 ## Modules
 
 | Module | Main types |
 |---|---|
-| [`api`](src/api.rs) | The traits: `Gpu`, `Stream`, `Lane`, `LaneEnqueue`, `Enqueue`, `Module`, `Kernel`, `Sequence`, `Graph`, `RetireListener`; `RetireTicket`, `DeviceAttributes` (`Gpu::attributes`), `StreamOptions`, `StreamPriority`, `CompileOptions`, `KernelOptions`, `Rerecorded`, `Span` (timed spans, `Stream::span_*`). |
-| [`lanes`](src/lanes.rs) | `LaneSubmit` for the backends' streams, and `open_lane_sources`: a device's lanes as a pool, its intakes and a `LaneSource` per lane (`LaneSpec`, `OpenedLanes`); `open_shared_lanes`: a device's lanes as a typed pool that any worker submits to (`SharedLanes`). |
+| [`api`](src/api.rs) | The traits: `Gpu`, `Stream`, `Lane`, `LaneEnqueue`, `Enqueue`, `Module`, `Kernel`, `Sequence`, `Graph`; `RetireTicket`, `DeviceAttributes` (`Gpu::attributes`), `StreamOptions`, `StreamPriority`, `CompileOptions`, `KernelOptions`, `Rerecorded`, `Span` (timed spans, `Stream::span_*`). |
+| [`lanes`](src/lanes.rs) | `open_shared_lanes`: a device's lanes as a typed pool that any worker submits to (`SharedLanes`), for an ordered `WorkPool` over its lanes. |
 | [`cuda::texture`](src/cuda/texture.rs) | `TexObject`, `View`: texture objects over pitched device memory (filter, address and coordinate modes). |
 | [`tensor_map`](src/tensor_map.rs), [`cuda::tensor_map`](src/cuda/tensor_map.rs) | `TensorMap`, `TiledMap`: the tensor map a kernel takes by value for the Tensor Memory Accelerator (compute capability 9.0 and newer); `TensorMap::tiled` encodes one, `TensorMap::fake` (feature `fake`) stands in without a driver. |
 | [`graph_cache`](src/graph_cache.rs) | `GraphCache`: an owned lane's graphs by key, `SharedGraphCache`: the same through a shared lane for any number of workers, `GraphBody`, `Ran`. |
@@ -25,7 +25,7 @@ It builds on [`euhedral-core`](../euhedral-core) (frames), [`euhedral-graph`](..
 | [`error`](src/error.rs) | `GpuError`, the one error type. |
 | [`poison`](src/poison.rs) | `Poison`: a device's first fault, set once. |
 | [`shape`](src/shape.rs) | `Fingerprint`, `ShapeHasher`, `CopyKind`. |
-| [`retire`](src/retire.rs) | `retire_into`: a retirement that continues as a frame offered to the caller's `QueueIngestSink`. |
+| [`retire`](src/retire.rs) | `retire_into`: a retirement whose continuation waits in a work pool and runs on a worker once the device's callback marks it. |
 | [`module_cache`](src/module_cache.rs) | `ModuleCache`, `CacheKey`, `cache_key`: compiled modules keyed by a content hash. |
 | [`fake`](src/fake/mod.rs) (feature `fake`) | `FakeGpu`, a stepped device with no wall clock, and its streams, modules and graphs. |
 | [`cuda`](src/cuda/mod.rs) (feature `cuda`) | `CudaGpu`, `CudaStream`, `CudaModule`, `CudaKernel`, `CudaGraph`, `Nvrtc`. |
@@ -34,8 +34,8 @@ It builds on [`euhedral-core`](../euhedral-core) (frames), [`euhedral-graph`](..
 
 - **Streams are lanes, and ownership replaces locking.**
   - `Gpu::open_lanes` opens streams as the lanes of a new `LanePool` and returns one *submitter* per lane. `Gpu::open_lanes_at` opens them at lane ids a `LanePoolBuilder` reserved, with options per lane (the marker ring, and the **stream priority**). A stream is
-    split in two. Its **queue** (`DeviceQueue`: `id`, `completed`, `name`) is shared and `Sync`. Its **submitter** (`Stream`) is `Send` and not `Sync`, with exactly one owner.
-  - Everything that enqueues takes `&mut`: `submit`, `mark`, `await_marker`, `notify_retired`, `confirm_retired`, and
+    split in two. Its **queue** (`Timeline`: `id`, `completed`, `name`) is shared and `Sync`. Its **submitter** (`Stream`) is `Send` and not `Sync`, with exactly one owner.
+  - Everything that enqueues takes `&mut`: `submit`, `mark`, `await_marker`, `arm_retirement_into`, `confirm_retired`, and
     `Graph::replay`. A call on a stream from inside its own `submit` does not compile.
   - In RustEE's model the owner is a `LatticeSource`. Work for a lane from other frames reaches its source through an
     `MpscQueue`, or the submitter is handed from frame to frame inside a chain,
@@ -61,41 +61,45 @@ It builds on [`euhedral-core`](../euhedral-core) (frames), [`euhedral-graph`](..
     library does with the stream is the caller's contract (see `LaneStream`).
   - **Held values.** A shared lane keeps none. What a submission's work reads (a host buffer a copy reads) is held by the
     stage and released in the stage's `retired` hook, which runs once the stage's device work ended.
-  - The owned `Stream` is unchanged and still what `LaneSource` consumes.
+  - The owned `Stream` is unchanged.
 - **Markers across streams.** `mark()` records a marker after the work submitted so far; `await_marker(m)` orders later
   work behind it on the device, and the host does not wait. `await_marker`
   refuses a marker of a queue that is not in the stream's pool with `Err(Invalid)`. Each CUDA stream has `StreamOptions::markers`
   markers in flight (default 256). `mark()` returns `Err(Busy)` rather than reuse a marker that has not completed, and never waits; an
   await on a marker that already completed adds no device wait.
 - **Retirement.**
-  - A retirement is a completion point after the work submitted so far. `poll_retired()` drains the outcomes and dispatches: `notify_retired(
-    listener)` listeners are told, inside the owning source's call, in order; the first retirement armed with
-    `arm_retirement()` returns its ticket.
-  - If the device is poisoned, `poll_retired` reports the retirements still outstanding with `POISONED_STATUS`. A status that arrives with no retirement armed
-    poisons the device with `Invalid`.
-  - **Device-error contract.** Every armed retirement (on an owned `Stream` via `notify_retired` / `arm_retirement` /
-    `retire_into`, or on a shared `Lane` via `LaneControl::notify_retired` and `RetireSlot`) delivers **exactly one**
-    callback or completion, carrying `0` on success or the backend's non-zero device error status on a stream or context
-    fault, rather than hanging unanswered. `LaneControl::notify_retired` refuses new arms once the device is poisoned. Both the CUDA backend and the `fake`
+  - A retirement is a completion point after the work submitted so far. The driver's callback fills a `RetireSlot`;
+    whoever waits for the retirement reads the slot, and nothing polls for it. `arm_retirement_into(&slot)` arms one on an
+    owned `Stream` and returns its sequence number. It gives no ticket, so it never releases values kept with
+    `Enqueue::keep`: a stream that keeps values uses `retire_into`.
+  - **Device-error contract.** A retirement on the faulting stream or context gets **exactly one** status: `0` on success or
+    the backend's non-zero device error status on a fault. A retirement that waits behind another lane's faulted marker may
+    get none, and nothing looks for it: the user's health check (`LanePool::declare_dead`) ends the wait, and the slot then
+    has no status (`RetireSlot::status` is `None`), which reads as failed (`POISONED_STATUS` in a `retire_into` ticket).
+    `LaneControl::notify_retired` refuses new arms once the device is poisoned. Both the CUDA backend and the `fake`
     backend uphold this contract.
   - The CUDA backend needs the driver's `cuStreamAddCallback` entry point (every CUDA 13 driver exports it); a driver without it is a
     `GpuError::Load` ("libcuda: no cuStreamAddCallback"), not a panic.
-  - `retire_into` refuses (the stream comes back in the error) a stream that has a listener-free retirement
-    outstanding (`outstanding_tickets()`). `retire_into_with` carries extra state with the stream and returns it on failure.
+  - `retire_into_with` carries extra state with the stream and returns it on failure.
   - Dropping a submitter is a shutdown call (it waits for the device and its callbacks): drop it in the
     owning source's lifecycle stop path, and let a continuation hand the stream back to that source instead of dropping it.
-  - `confirm_retired(ticket)` returns the device failure behind the ticket, or `None`. It releases the values kept with `Enqueue::keep`, so the host buffers a copy reads live until the retirement is
+  - `confirm_retired(ticket)` returns the device failure behind the ticket (`DeclaredDead` when the device was declared dead and no callback ended the retirement), or `None`. It releases the values kept with `Enqueue::keep`, so the host buffers a copy reads live until the retirement is
     confirmed. Settling a ticket on another stream than the one that armed it is `Some(Invalid)` and releases nothing.
-  - `retire_into(stream, &sink, dead_letters, |stream, ticket| frame)` arms a retirement whose continuation is a
-    frame offered to `sink`, a `QueueIngestSink` the caller's graph pulls from. `dead_letters` is an optional
-    `DeadLetterHandle`. The submitter **travels with its continuation**: it is taken by value and
-    handed back to the closure with the ticket, so the frame that continues the work owns the stream and its kept
-    values. A submission finishing never counts as completion. A device already poisoned when `retire_into` is
-    called offers the continuation at once with `POISONED_STATUS`. A sink that has completed refuses the call and the
-    stream and state come back in the error; if it completes later, the continuation goes to the dead-letter handle,
-    whose handler runs on a worker, or, with no handle, is leaked with its stream (never dropped, as dropping a
-    stream waits for the device). The call is thread safe; the continuation runs on a worker, never on the driver's
-    thread.
+  - `retire_into(stream, &pool, dead_letters, |stream, ticket, pool| ...)` arms a retirement whose continuation waits in
+    `pool`, a `RetirePool<S, T>` built with `retire_pool_spec::<S, T>` over the lanes' `LanePool`. A pool has one state class: `()` for
+    `retire_into`, `T` for `retire_into_with` (state `T`). The device's callback only marks the
+    retirement arrived; the continuation is released from the pool and runs on a worker, never on the driver's thread.
+    `dead_letters` is an optional `DeadLetterHandle`. The submitter **travels with its continuation**: it is taken by
+    value and handed to the closure with the ticket and the pool (to arm the next retirement), so the frame that
+    continues the work owns the stream and its kept values. The closure returns nothing. A submission finishing never
+    counts as completion. The call refuses, with the stream and state in the error and nothing armed, a stream of
+    another lane pool, or a completed pool. A device already poisoned when
+    `retire_into` is called releases the continuation at once with `POISONED_STATUS`. Keep the pool alive until its continuations have run. A continuation whose pool is gone (or whose source completed
+    first) goes to the dead-letter handle when one is set, and is dropped otherwise. A dead-letter handler downcasts the
+    letter to `Continuation<S, T>` and calls `take()`: it gets the stream and the state back, and dropping the emptied
+    letter destroys nothing and sends nothing. A take of an emptied letter returns `None` and changes nothing. The retirement may not have arrived: keep the state
+    with the stream until the stream is dropped or a later retirement on it is confirmed. The handler runs on a worker; a stream
+    dropped there waits for the device, so hand it to its owner instead. The call is thread safe.
 - **Kernels from outside.** A `Module` loads from `from_source` or from `from_image`; the crate enumerates no kernels.
   - `from_source` compiles CUDA C with NVRTC for the device's exact architecture (or PTX for the newest architecture
     NVRTC knows; `CompileOptions::arch_specific` asks for the architecture-specific
@@ -152,13 +156,14 @@ use std::sync::{Arc, Mutex};
 use euhedral_core::frames::{Failure, FrameBox};
 use euhedral_core::generics::{AbstractExecutor, LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_core::impls::DefaultExecutor;
-use euhedral_core::ingest::{IngestSink, QueueIngestSink};
 use euhedral_gpu::fake::{FakeGpu, FakeModule};
 use euhedral_gpu::{
-    Args, CompileOptions, Enqueue, LaneEnqueue, Gpu, Launch, Module, OnceFrame, Stream, StreamOptions, retire_into,
+    Args, CompileOptions, Enqueue, LaneEnqueue, Gpu, Launch, Module, Stream, StreamOptions, retire_into,
+    retire_pool_spec,
 };
+use euhedral_graph::WorkPool;
 
-// The worker's end of the sink: the frames a request delivers wait here.
+// The worker's end of the pool's sources: the frames a request delivers wait here.
 #[derive(Default)]
 struct Inbox(Mutex<Vec<FrameBox>>);
 impl LatticeTerminal for Inbox {
@@ -202,33 +207,28 @@ streams[1]
     })
     .unwrap();
 
-// The copy's retirement continues as a frame offered to the sink. The submitter travels with it,
-// and the frame hands it back to its source: dropping a submitter waits for the device, so a frame never drops one.
-let sink = Arc::new(QueueIngestSink::new());
+// The copy's retirement continues in a work pool over the lanes. The submitter travels with the continuation,
+// which hands it back to its source: dropping a submitter waits for the device, so a continuation never drops one.
+let pool = Arc::new(WorkPool::unattached(retire_pool_spec::<_, ()>(&lanes, 1)).unwrap());
 let inbox = Arc::new(Inbox::default());
-sink.delegate().add_downstream(inbox.clone());
+pool.sources()[0].clone().add_downstream(inbox.clone());
 let returned = Arc::new(Mutex::new(None));
 let copy_lane = streams.remove(1);
-retire_into(copy_lane, &sink, None, {
+retire_into(copy_lane, &pool, None, {
     let returned = returned.clone();
-    move |mut stream, ticket| {
+    move |mut stream, ticket, _pool| {
         let failure = stream.confirm_retired(ticket);
-        OnceFrame::new(1, move || {
-            *returned.lock().unwrap() = Some((failure, stream));
-        })
-        .into_box()
+        *returned.lock().unwrap() = Some((failure, stream));
     }
 })
 .unwrap_or_else(|e| panic!("{}", e.error));
 
 // A fake device runs when it is stepped; a real one runs by itself. Here the loop is the worker.
 gpu.run_until_idle();
-// The first frame runs the continuation, which offers the frame it made to the same sink: two rounds.
-for _ in 0..2 {
-    sink.delegate().request(u64::MAX);
-    for frame in std::mem::take(&mut *inbox.0.lock().unwrap()) {
-        DefaultExecutor::new().run(frame);
-    }
+// The callback marked the retirement arrived, so a request releases the continuation: the worker runs it.
+pool.sources()[0].request(u64::MAX);
+for frame in std::mem::take(&mut *inbox.0.lock().unwrap()) {
+    DefaultExecutor::new().run(frame);
 }
 let (failure, copy_lane) = returned.lock().unwrap().take().expect("the continuation ran");
 assert_eq!(failure, None); // retired, no failure
@@ -236,76 +236,114 @@ assert_eq!(u32::from_le_bytes(out), 1);
 drop(copy_lane); // a shutdown call: made here, in the source's stop path, never in a frame
 ```
 
-## Lanes as sources
+## Lanes under an ordered work pool
 
-A lane's work belongs to a `LatticeSource`: [`open_lane_sources`](src/lanes.rs) opens a device's streams as one pool, makes
-the intakes, and returns a `euhedral_graph::LaneSource` per lane. A lane's items run one at a time. Dropping a source waits for its
-stream's work to end (`quiesce`), so drop it off the lattice's workers.
-Every stream is a `euhedral_graph::LaneSubmit`: `mark` returns `Ok(None)` for a full marker ring (the source marks the item at its next entry), `arm_retirement` returns the retirement's number, `poll_retired` settles the
-ticket and reports the device failure, and `raw` lends the stream's handle to an item that enqueues work of its own.
+[`open_shared_lanes`](src/lanes.rs) opens a device's streams as one typed pool of lanes (`SharedLanes`), and any worker
+submits to a lane (`Lane::submit_marked_after`). To run work on lanes in order, build an ordered `euhedral_graph::WorkPool`
+(`WorkPoolSpec::with_ordered`) with one partition per lane: a frame submits to its lane's stream when it runs, offers its
+successor behind the marker the submission returned, and a frame that must wait for a retirement holds its partition until
+the callback arrives. Nothing in RustEE offers a frame again: a frame that hears `Busy` (the marker ring is full; nothing
+was submitted) hands itself back to its caller, and the caller offers it again, at the back of its partition: order is
+promised only after submission. A front frame that is killed leaves its partition before its callback arrives, so a
+frame that holds memory the device still reads must carry no kill flag. Thread safe: any thread offers frames and any worker runs them.
 
 ```rust,no_run
-use std::convert::Infallible;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
+use euhedral_core::frames::{Frame, FrameError, FrameHeader, TypedFrame};
+use euhedral_core::impls::FrameFactory;
 use euhedral_gpu::fake::{FakeGpu, FakeStream};
-use euhedral_gpu::{Enqueue, LaneEnqueue, GpuError, LaneSpec, Stream, StreamOptions, open_lane_sources};
-use euhedral_graph::{Deliver, LaneCx, LaneId, LaneWork, Marker, Outcome};
+use euhedral_gpu::{GpuError, Lane, LaneEnqueue, Stream, StreamOptions, open_shared_lanes};
+use euhedral_graph::{Clock, Deferrable, LaneId, LanePool, Wait, WorkPool, WorkPoolSpec};
 
-/// An item that sets a device word on its lane.
+type FakeLane = <FakeStream as Stream>::Lane;
+
+/// A frame that sets a device word on its lane when it runs.
 struct Fill {
+    lanes: Arc<LanePool<FakeLane>>,
     at: u64,
-    waits: Vec<Marker>,
+    /// The words whose frame heard `Busy`: nothing re-offers a frame, so the caller reads this and offers again.
+    busy: Arc<Mutex<Vec<u64>>>,
 }
 
-impl LaneWork<FakeStream, ()> for Fill {
-    const KINDS: &'static [&'static str] = &["fill"];
-
-    fn kind(&self) -> usize {
-        0
-    }
-
-    fn waits(&self) -> &[Marker] {
-        &self.waits
-    }
-
-    fn run(&mut self, cx: &mut LaneCx<'_, FakeStream, (), Self>) -> Outcome<Infallible, GpuError> {
+impl Frame for Fill {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         let at = self.at;
-        // SAFETY: `at` is a live allocation of 4 bytes that only this item touches.
-        cx.submitter().submit(|q| unsafe { q.memset(at, 7, 4) }).unwrap();
-        Outcome::Submitted { retire: false }
+        // SAFETY: `at` is a live allocation of 4 bytes that only this frame touches.
+        let submitted = self
+            .lanes
+            .lane(LaneId(0))
+            .submit_marked_after(&[], |q| unsafe { q.memset(at, 7, 4) });
+        // A marker comes back with the submission: offer the next frame behind it, or ask for a retirement.
+        match submitted {
+            Ok(_) => Ok(()),
+            // Nothing was submitted: the caller offers this word again.
+            Err(GpuError::Busy) => {
+                self.busy.lock().unwrap().push(at);
+                Ok(())
+            }
+            Err(e) => Err(FrameError::failed(e.to_string())),
+        }
+    }
+}
+
+// This frame never waits; a frame that does names where (`Wait::Timeline` for a marker, `Wait::Until` for a time).
+impl Deferrable for Fill {
+    fn wait(&self) -> Option<Wait> {
+        None
     }
 
-    fn failed(self, error: GpuError, _cx: &mut LaneCx<'_, FakeStream, (), Self>) {
-        panic!("{error}");
+    fn is_ready(&self, _now: Instant) -> bool {
+        true
     }
 }
 
 let gpu = FakeGpu::new();
 let word = gpu.alloc(4);
-let lanes = vec![LaneSpec {
-    name: "compute".to_owned(),
-    options: StreamOptions::default(),
-    state: (),
-}];
-let opened = open_lane_sources::<_, (), Fill>(&gpu, lanes, &[]).unwrap();
-// Attach a receiver to each source (`LatticeSource::add_downstream`); the lattice's workers then run the item.
-opened
-    .intakes
-    .deliver(Fill { at: word, waits: Vec::new() }, Deliver::Lane(LaneId(0)))
-    .unwrap();
+let lanes = open_shared_lanes(&gpu, &[("compute", StreamOptions::default())]).unwrap();
+// One ordered partition per lane. The readiness closure runs once per request of a partition: it is where the caller
+// checks its device (see below).
+let spec = WorkPoolSpec::new(1, 1, Clock::wall(), |_recycler| {
+    FrameFactory::without_origin(
+        |_, fill: Fill| TypedFrame::new(FrameHeader::new(0), fill),
+        |fill, frame| **frame = fill,
+    )
+})
+.with_ordered()
+.with_readiness(|_partition, _release| {});
+let work = WorkPool::unattached(spec).unwrap();
+// Attach a receiver to each of `work.sources()` (`LatticeSource::add_downstream`); the lattice's workers then run the frame.
+let busy = Arc::new(Mutex::new(Vec::new()));
+let fill = Fill { lanes: lanes.pool.clone(), at: word, busy: busy.clone() };
+assert!(work.offer(0, work.take_frame(fill)).is_ok());
+// Later, after the workers ran the frame: offer again each word whose frame heard `Busy`, behind what is queued.
+for at in std::mem::take(&mut *busy.lock().unwrap()) {
+    let again = Fill { lanes: lanes.pool.clone(), at, busy: busy.clone() };
+    assert!(work.offer(0, work.take_frame(again)).is_ok());
+}
 ```
 
+The device's health is the caller's. RustEE adds no polling and no fault query: a failed submission ends its frame with
+the error, and a device fault that no callback reports is found by the caller's own check, run from the pool's readiness
+closure (which a request of any partition calls): it asks the lanes' queues whether their work completed
+(`Timeline::completed`, which poisons the device on a failed query) and, when `Gpu::poisoned` is set, calls
+`declare_dead` on the pool. A declaration is the device's, not the view's: it reaches every waiter on the device,
+whichever of `SharedLanes::pool` and `SharedLanes::queues`, or any pool built over the same streams, it reads, so a frame
+that waits for a retirement is released instead of waiting for a callback that never comes. A released frame finds its
+retirement slot empty (`RetireSlot::status` is `None`: no callback stored a status) and must treat that as failed. A
+`retire_into` continuation does so itself: its ticket carries `POISONED_STATUS`, and `confirm_retired` answers
+`GpuError::DeclaredDead` (or `Poisoned(cause)` when a cause was recorded). A declaration on any pool over a device reaches every waiter on that device, also through another `CudaGpu` made over the
+same `Device` object. A pool of several devices marks every one of them dead: to keep one device running, build one pool per device.
+
 A pool of several backends is built by hand: `LanePoolBuilder::reserve` a range per backend, `Gpu::open_lanes_at` at the
-range's first lane, `LanePoolBuilder::set` each stream's `queue()`, then `LaneIntakes::new` and one `LaneSource::new`
-per lane. A stream refuses (`Err(Invalid)`) a marker of a lane its own opening call did not make; the lane source hands
-such a marker to the item (`LaneCx::bridges`) instead of awaiting it. So lanes of two `open_lanes_at` calls on one
-device cannot order on the device: open the lanes that must order each other in one call.
+range's first lane and `LanePoolBuilder::set` each stream's `queue()`. A lane refuses (`Err(Invalid)`) a marker of a
+lane its own opening call did not make: a frame behind a marker of another backend waits for it with its own `Wait`
+(`LanePool::reached`) before it submits. So lanes of two `open_lanes_at` calls on one device cannot order on the device:
+open the lanes that must order each other in one call.
 
-Every retirement that ends because of a device fault, the faulting work's own included, is confirmed as
-`Poisoned(cause)`, where `cause` is exactly `Gpu::poisoned()`. It is a `Fault` with `call` `"device work"`, the driver's `code` and its `name`. A status that is not a device fault (the work failed, the device is intact) is confirmed as `Call`.
-
-Code that imports both `Stream` and `LaneSubmit` names the one it means with a path (`Stream::mark(&mut s)`), as both
-have `mark`, `id` and `await_marker`.
+Every retirement that a callback ends because of a device fault, the faulting work's own included, is confirmed as
+`Poisoned(cause)`, where `cause` is exactly `Gpu::poisoned()`. It is a `Fault` with `call` `"device work"`, the driver's `code` and its `name`. A status that is not a device fault (the work failed, the device is intact) is confirmed as `Call`. A retirement no callback ends (the caller declared the device dead and released the wait) is confirmed as `DeclaredDead`; see above.
 
 `retire_into` is the same shape for a chain of frames: the stream travels inside the continuation instead of living in a
 source, and the last frame hands it back to the source that stops it.
@@ -332,7 +370,7 @@ through another:
   (a lane), every module and kernel, every graph and so a `GraphCache`'s entries, the shared
   lane handles, and the retirement continuations of `retire_into`.
 - `LanePool` and `SharedLanes`: a pool kept alive keeps the context.
-- Lane sources and their intakes from `open_lane_sources`, and a stage graph's frames that own a
+- A work pool's frames that hold a lane pool, and a stage graph's frames that own a
   pool or a stream.
 - `DeviceMemory`, `StreamPool`, `Vmm`, `PinnedHost`, `StreamCopier` and texture objects: they can outlive the gpu, and then they alone keep the context.
 - A `Mover` (its copiers), and the completion tokens of work in flight, until the work retires.
@@ -345,8 +383,8 @@ and NVRTC.
 **The order.** Drop outward in:
 
 1. Complete the source (`LatticeSource::complete`).
-2. Drop the lane pool and everything holding lanes: the streams and submitters, the `Mover`, and the lane sources and
-   their intakes (complete each lane source that is attached to a lattice, then drop it). Dropping a stream
+2. Drop the lane pool and everything holding lanes: the streams and submitters, the `Mover`, and the work pool's frames
+   (complete the pool that is attached to a lattice, then drop it). Dropping a stream
    waits for its device work.
 3. Return the blocks: free device and pinned blocks to their backends, then drop the backends (`DeviceMemory`, `PinnedHost`, `StreamPool`, `Vmm`, `StreamCopier`).
 4. Drop the kernels, modules, graphs and caches of graphs, and any deferral's queue: complete a `DeferredCalls` that is
