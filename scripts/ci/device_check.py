@@ -29,6 +29,9 @@ def check(log, tests_dir):
     expected = {os.path.basename(p)[:-3] for p in glob.glob(os.path.join(tests_dir, "cuda*.rs"))}
     for name in sorted(expected - ran):
         problems.append(f"the device test binary tests/{name}.rs did not run")
+    # The crate's own device tests (euhedral-memory's cuda::backends) live in its library's unit-test binary.
+    if "Running unittests src/lib.rs" not in log:
+        problems.append("the library's unit-test binary (src/lib.rs) did not run")
     if not expected:
         problems.append(f"no device test binary (tests/cuda*.rs) in {tests_dir}")
     return problems, hardware
