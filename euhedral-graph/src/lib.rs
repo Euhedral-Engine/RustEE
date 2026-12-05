@@ -6,14 +6,14 @@
 //! - **the submission** (a timeline successor orders itself behind the predecessor's [`Marker`] on
 //!   the timeline);
 //! - **the completion**: a frame that waits in a [`WorkPool`] until its marker is reached (or its timeline
-//!   callback marks the wait done, or its failure domain is declared dead), or one `euhedral-io`'s `AsyncIo` finds when a lattice worker runs its poll frame.
+//!   callback marks the wait done, or its failure domain is declared dead).
 //!
 //! No stage frame takes a lock of its own. A [`StageGraph`]'s per-quantum state is a pooled run, handed from stage to
 //! stage by counts, plain fields and closable stacks, and after warm-up a quantum allocates nothing. The pools of runs
 //! and frames are bounded multi-consumer queues, whose consumer side is a try-claim that a take retries (a bounded
 //! number of polls) instead of waiting on.
 //!
-//! No piece owns a thread. The sources ([`WorkPool`] and `euhedral-io`'s `AsyncIo`) are
+//! No piece owns a thread. The sources, such as [`WorkPool`], are
 //! `LatticeSource`s that the lattice's own requests drive, and the rest are structures run from frame callbacks.
 //!
 //! | Piece | Module | What it is |
@@ -26,8 +26,7 @@
 //! Every public type is also re-exported at the crate root. Types of `euhedral-core` (`Frame`,
 //! `LatticeSource`, ...) are not: import them from `euhedral_core`.
 //!
-//! Feature: `testing` adds `testing::FakeTimeline` and `testing::StageHarness`. Asynchronous
-//! file and socket I/O (`AsyncIo`) is in `euhedral-io`.
+//! Feature: `testing` adds `testing::FakeTimeline` and `testing::StageHarness`.
 
 // Modules that need `unsafe` (`Sequencer`, `StageGraph`, `HostCompletion`) allow
 // it themselves, each use with a `// SAFETY:` comment; nowhere else.

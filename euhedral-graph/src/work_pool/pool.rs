@@ -64,7 +64,7 @@ pub struct WorkPoolSpec<D, F> {
 }
 
 impl<D, F> WorkPoolSpec<D, F> {
-    /// `partitions` partitions, `timelines` timeline timelines for `Wait::Timeline`, reading time from `clock`.
+    /// `partitions` partitions, `timelines` timelines for `Wait::Timeline`, reading time from `clock`.
     pub fn new(
         partitions: usize,
         timelines: usize,

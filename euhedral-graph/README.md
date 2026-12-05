@@ -3,8 +3,7 @@
 Dataflow on the RustEE lattice: in-order release, lanes, work pools and per-item stage graphs. Nothing in
 it waits or owns a thread. It builds on `euhedral-core`, which it does
 not re-export (import `Frame`, `LatticeSource` and the rest from there). Usage and contracts:
-[`../wiki/using/dataflow/INDEX.md`](../wiki/using/dataflow/INDEX.md). Asynchronous I/O is in
-[`euhedral-io`](../euhedral-io/README.md).
+[`../wiki/using/dataflow/INDEX.md`](../wiki/using/dataflow/INDEX.md).
 
 ## Types
 
@@ -18,7 +17,7 @@ not re-export (import `Frame`, `LatticeSource` and the rest from there). Usage a
 
 ## Lanes
 
-A `Timeline` is a timeline timeline that runs submissions in order; `completed()` is a non-blocking query. A `Marker` names a
+A `Timeline` runs submissions in order; `completed()` is a non-blocking query. A `Marker` names a
 value on a lane, and `LanePool::reached(marker)` says whether it was reached.
 
 ## Stage graphs
@@ -42,7 +41,7 @@ A quantum's own steps run in order. Quanta are not ordered against each other: r
 `kill_all_and_complete()` kills every frame of every quantum: no stage runs again, every quantum still running retires
 `Killed`, `start` refuses, and the graph completes with the last retirement. All three are idempotent and thread safe.
 
-If the timeline fails and never answers, a quantum waiting for it never retires. Give the graph a health check with
+If a timeline fails and never answers, a quantum waiting on it never retires. Give the graph a health check with
 `StageGraphSpec::set_health_check`: a worker calls it with the partition index each time it asks the graph for work, so
 keep it short and never block in it. When it finds the timeline failed, it calls `LanePool::declare_dead()` on the
 graph's pool. Each quantum waiting for the timeline then ends `QuantumOutcome::TimelineFailed`, `live()` falls to zero, and

@@ -7,7 +7,7 @@ readme = "README.md"
 license = "Apache-2.0"
 
 [features]
-# `testing`: `FakeTimeline` (an in-order fake timeline queue) and `StageHarness` (a stage's hooks without a graph),
+# `testing`: `FakeTimeline` (an in-order fake timeline) and `StageHarness` (a stage's hooks without a graph),
 # for tests of code built on this crate.
 testing = []
 

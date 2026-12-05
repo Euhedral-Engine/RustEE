@@ -1,5 +1,5 @@
 //! Fakes for tests of code that submits to lanes (feature `testing`): [`FakeTimeline`], an in-order fake
-//! timeline queue on a timeline (the wall clock, or a [`StepClock`] the test sets), and [`StageHarness`], which
+//! timeline, reading time from the wall clock or from a [`StepClock`] the test sets, and [`StageHarness`], which
 //! calls a [`Stage`](crate::Stage)'s hooks without a graph.
 
 #![allow(

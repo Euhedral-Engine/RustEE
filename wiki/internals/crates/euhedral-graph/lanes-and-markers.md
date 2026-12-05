@@ -1,6 +1,6 @@
 # Lanes & Markers
 
-[`euhedral-graph::lanes`](../../../../euhedral-graph/src/lanes.rs) defines the backend-neutral timeline timeline traits (`Timeline`, `LaneControl`) and the markers that order work on them without locks or worker waits.
+[`euhedral-graph::lanes`](../../../../euhedral-graph/src/lanes.rs) defines the backend-neutral timeline traits (`Timeline`, `LaneControl`) and the markers that order work on them without locks or worker waits.
 
 ## `Timeline`, `Marker`, `LanePool`, and `LaneControl` (`src/lanes.rs`)
 

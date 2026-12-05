@@ -9,7 +9,7 @@ use euhedral_core::frames::{Frame, FrameBox, TypedFrame};
 /// Where a frame waits, and the key that orders it there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wait {
-    /// Behind `marker` on timeline timeline `timeline` (an index below the pool's timeline count).
+    /// Behind `marker` on timeline `timeline` (an index below the pool's timeline count).
     Timeline { timeline: usize, marker: u64 },
     /// Until `Instant`.
     ///
@@ -56,7 +56,7 @@ impl<K: Ord, F> Ord for ByKey<K, F> {
     }
 }
 
-/// The frames of one partition that wait: one heap per timeline timeline and one by time. Plain state of one owner.
+/// The frames of one partition that wait: one heap per timeline and one by time. Plain state of one owner.
 pub(super) struct Deferred<F> {
     timelines: Box<[BinaryHeap<ByKey<u64, F>>]>,
     deadlines: BinaryHeap<ByKey<Instant, F>>,

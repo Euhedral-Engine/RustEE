@@ -304,7 +304,7 @@ pub struct Submitted {
     /// The marker of the timeline work it queued, if any: successors on other lanes wait for it on
     /// the timeline; completion edges wait for it to be reached.
     pub marker: Option<Marker>,
-    /// The host work other than a marker (a driver call, a model request), if any: completion edges wait for its
+    /// The host work other than a marker (a backend call, a model request), if any: completion edges wait for its
     /// [`HostFire`] to fire, and the quantum does not retire before. Made with [`HostCompletion::new`].
     pub completion: Option<HostCompletion>,
 }
@@ -4256,7 +4256,7 @@ mod tests {
     }
 
     /// A lane whose work completes when the test says so. With `controlled`, it also takes a retirement and a wait on
-    /// another lane's marker, as a driver's lane does; the retirement arrives at [`finish`](Self::finish).
+    /// another lane's marker, as a backend's lane does; the retirement arrives at [`finish`](Self::finish).
     #[derive(Debug)]
     pub(super) struct HandLane {
         id: QueueId,
@@ -4717,7 +4717,7 @@ mod tests {
             Self::build_with(lanes, retry_backstop, crate::Placement::Random, false)
         }
 
-        /// A harness whose lanes take retirements and waits (a lane of a driver's lane), with `lane_of` placement.
+        /// A harness whose lanes take retirements and waits (a lane of a backend's lane), with `lane_of` placement.
         pub(super) fn controlled(lanes: usize, lane_of: fn(usize) -> usize) -> Self {
             Self::build_with(
                 lanes,
@@ -7952,7 +7952,7 @@ mod tests {
         }
     }
 
-    /// A stage that returned a host completion and no marker (a model request, a driver call polled on the host):
+    /// A stage that returned a host completion and no marker (a model request, a backend call polled on the host):
     /// a kill that comes before the work is ready does not run the `abandoned` hooks until it is.
     #[test]
     fn a_killed_quantum_waits_for_a_host_completion_with_no_marker_before_it_quiesces() {

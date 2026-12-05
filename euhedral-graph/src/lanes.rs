@@ -70,8 +70,7 @@ pub trait Timeline: Send + Sync + fmt::Debug {
     /// This queue's identity, stamped on its markers. Draw it once, with [`QueueId::next`].
     fn id(&self) -> QueueId;
 
-    /// The highest value whose work has completed. One cheap query (`vkGetSemaphoreCounterValue`,
-    /// `cuEventQuery`); never blocks.
+    /// The highest value whose work has completed. One cheap query; never blocks.
     ///
     /// Whoever waits on a marker needs this to advance past the markers of a faulted timeline as well (a backend does,
     /// by reporting them claimed): a value that stays behind a marker for good leaves that wait unanswered.

@@ -9,7 +9,7 @@ Every asynchronous step returns at once. Downstream work starts on one of two ev
 | Event Kind | Mechanism | When to Use |
 |---|---|---|
 | **Submission** | The predecessor submits timeline work and records a [`Marker`](../../../euhedral-graph/src/lanes.rs); the successor waits behind that marker on the timeline (`await_marker`). | Timeline pipelines where the successor only enqueues timeline commands. |
-| **Completion** | A frame waits in a [`WorkPool`](work-pool.md) until its marker is reached, or `AsyncIo` sees readiness without blocking, and the continuation frame runs. | Host stages that read results, timers, readiness tokens or quantum retirement. |
+| **Completion** | A frame waits in a [`WorkPool`](work-pool.md) until its marker is reached, or a source sees readiness without blocking, and the continuation frame runs. | Host stages that read results, timers, readiness tokens or quantum retirement. |
 
 ## Guides
 
