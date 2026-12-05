@@ -6440,6 +6440,46 @@ mod tests {
         assert_eq!(h.retired(3), [QuantumOutcome::Completed]);
     }
 
+    /// An external edge from a stage that a kill swept arrives with every marker its quantum submitted, not only the
+    /// upstream frontier: the first stage submits on lane 0, the second is held at its gate until the kill.
+    #[test]
+    fn an_edge_from_a_killed_stage_arrives_with_every_marker_its_quantum_submitted() {
+        let h = Harness::new(2);
+        let held = gates();
+        let up = h.gated_graph(
+            &[(&[0], Act::Submit), (&[0], Act::Cpu)],
+            &[(0, 1, Submission)],
+            &[GateAct::Pass, GateAct::Hold(held.clone())],
+        );
+        let down = h.graph(&[(&[1], Act::Cpu)], &[]);
+        let a = up.start(1, Vec::new(), Some(0)).unwrap();
+        h.pump();
+        assert_eq!(h.ran(1), [0], "the held stage has not run");
+        let edge = ExternalEdge {
+            from: a.clone(),
+            from_stage: StageId(1),
+            to_stage: StageId(0),
+            kind: Submission,
+        };
+        let _ = down.start(2, vec![edge], Some(0)).unwrap();
+        up.kill_all_and_complete();
+        drop(lock(&held).pop().expect("a gate was taken"));
+        h.pump();
+        assert_eq!(h.ran(1), [0], "the killed stage never ran");
+        drop(a);
+        h.finish_lanes();
+        h.pump();
+        assert_eq!(
+            h.ran_with(2, 0).unwrap().1,
+            [(0, 1)],
+            "the edge carries the marker the killed quantum submitted on lane 0"
+        );
+        assert_eq!(h.abandoned(1), [1]);
+        assert_eq!(h.retired(1), [QuantumOutcome::Killed]);
+        assert_eq!(h.retired(2), [QuantumOutcome::Completed]);
+        assert_eq!(down.live(), 0);
+    }
+
     /// Java `StageGraphHostStageTest.aFailedQuantumStillWaitsForADeferredStageAndNeverPublishesPastIt`.
     #[test]
     fn a_failed_quantum_still_waits_for_a_host_completion_and_publishes_nothing_past_it() {
