@@ -293,7 +293,7 @@ class Twins(unittest.TestCase):
             self.assertIn(job, GITHUB["jobs"])
 
     def test_the_jobs_that_exist_in_one_file_only(self):
-        self.assertEqual(set(GITEA["jobs"]) - set(GITHUB["jobs"]), {"workflows", "check-repo", "device", "windows-workspace", "windows-bazel", "abort-bazel"})
+        self.assertEqual(set(GITEA["jobs"]) - set(GITHUB["jobs"]), {"workflows", "check-repo", "device", "windows-workspace", "windows-bazel", "abort-bazel", "windows-check"})
         self.assertEqual(set(GITHUB["jobs"]) - set(GITEA["jobs"]), {"bazel-windows"})
 
     def test_a_forge_only_step_is_in_its_own_forge(self):
@@ -672,23 +672,30 @@ class Twins(unittest.TestCase):
 
 
 class Gitea(unittest.TestCase):
-    def test_a_lint_only_change_runs_fmt_and_clippy_and_no_other_job(self):
-        # A lint-only change publishes `lint_*` outputs, `any` false and no crate output: only `lint` reads the former,
-        # and it runs no test, Miri, Windows, Bazel or device step.
-        for doc in (GITEA, GITHUB):
+    def test_a_lint_only_change_runs_lint_checks_and_no_test_job(self):
+        # A lint-only change publishes `lint_*` outputs, `any` false and no crate output: only the lint jobs read the
+        # former. They run fmt, clippy, the lock scanner and compiles, and no test, Miri, Bazel or device command.
+        for doc, lint_jobs in ((GITEA, {"lint", "windows-check"}), (GITHUB, {"lint"})):
             for job, body in doc["jobs"].items():
                 if job == "changes":
                     continue
                 reads_lint = "lint_" in json.dumps({k: v for k, v in body.items() if k != "steps"})
-                self.assertEqual(reads_lint, job == "lint", job)
-            lint = doc["jobs"]["lint"]
-            self.assertEqual(lint["needs"], "changes")
+                self.assertEqual(reads_lint, job in lint_jobs, job)
+            self.assertEqual(doc["jobs"]["lint"]["needs"], "changes")
+            for job in lint_jobs:
+                self.assertIn(job, doc["jobs"]["ci-ok"]["needs"])
+                commands = "\n".join(runs(doc, job))
+                for allowed in ("cargo test -p euhedral-core --test lock_scanner",):
+                    commands = commands.replace(allowed, "")
+                commands = "\n".join(line for line in commands.splitlines() if "--no-run" not in line)
+                for banned in ("cargo test", "miri", "bazel", "nextest", "device"):
+                    self.assertNotIn(banned, commands + doc["jobs"][job]["runs-on"], job)
             commands = "\n".join(runs(doc, "lint"))
-            self.assertIn("cargo fmt --all --check", commands)
-            self.assertIn("cargo clippy", commands)
-            for banned in ("cargo test", "miri", "bazel", "nextest", "device"):
-                self.assertNotIn(banned, commands + lint["runs-on"])
-            self.assertIn("lint", doc["jobs"]["ci-ok"]["needs"])
+            for wanted in ("cargo fmt --all --check", "cargo clippy", "--test lock_scanner", "--cfg loom"):
+                self.assertIn(wanted, commands)
+        self.assertNotIn("clippy", "\n".join(runs(GITEA, "windows-check")))
+        self.assertEqual(GITHUB["jobs"]["lint"]["strategy"], GITHUB["jobs"]["workspace"]["strategy"])
+
     def test_it_runs_for_pull_requests_and_pushes_to_main(self):
         on = GITEA["on"]
         self.assertIn("pull_request", on)
@@ -742,6 +749,7 @@ class Gitea(unittest.TestCase):
             "workflows": {"if", "runs-on", "env", "steps"},
             "workspace": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "lint": {"needs", "if", "runs-on", "defaults", "env", "steps"},
+            "windows-check": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "check-repo": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "bazel": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "device": {"needs", "if", "runs-on", "defaults", "env", "steps"},
@@ -757,6 +765,7 @@ class Gitea(unittest.TestCase):
             "workflows": "github.event_name == 'pull_request'",
             "workspace": "needs.changes.outputs.any == 'true'",
             "lint": "needs.changes.outputs.lint_any == 'true'",
+            "windows-check": "needs.changes.outputs.lint_any == 'true'",
             "check-repo": "needs.changes.outputs.any == 'true'",
             "bazel": "needs.changes.outputs.any == 'true'",
             "device": "needs.changes.outputs.euhedral_memory == 'true' || needs.changes.outputs.euhedral_gpu == 'true'",
@@ -868,7 +877,7 @@ class Gitea(unittest.TestCase):
             "workspace": "arbiter-docker-unconfined", "lint": "arbiter-docker-unconfined",
             "miri-build": "arbiter-docker-unconfined", "miri": "arbiter-docker-unconfined", "device": "arbiter-gpu",
             "check-repo": "arbiter-docker", "bazel": "arbiter-docker-bazel",
-            "windows-workspace": WINDOWS_LABEL, "windows-bazel": WINDOWS_LABEL,
+            "windows-workspace": WINDOWS_LABEL, "windows-bazel": WINDOWS_LABEL, "windows-check": WINDOWS_LABEL,
         }
         self.assertEqual({j: b["runs-on"] for j, b in local_jobs(GITEA).items()}, expected)
 

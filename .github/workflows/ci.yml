@@ -257,7 +257,11 @@ jobs:
   lint:
     needs: changes
     if: needs.changes.outputs.lint_any == 'true'
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.only_os && inputs.only_os != 'all' && format('["{0}"]', inputs.only_os) || '["ubuntu-latest","windows-2025"]') }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     defaults:
       run:
@@ -281,7 +285,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: workspace-ubuntu-latest
+          shared-key: workspace-${{ matrix.os }}
           save-if: false
 
       - name: Format
@@ -302,6 +306,18 @@ jobs:
           for crate in euhedral-memory euhedral-gpu; do
             case " $LINT_CRATES " in
               *" $crate "*) cargo clippy -p "$crate" --all-targets --features cuda -- -D warnings ;;
+            esac
+          done
+
+      - name: Workspace lock scanner
+        run: cargo test -p euhedral-core --test lock_scanner
+
+      - name: Compile the loom builds
+        if: runner.os == 'Linux'
+        run: |
+          for crate in euhedral-data-structures euhedral-graph euhedral-gpu; do
+            case " $LINT_CRATES " in
+              *" $crate "*) RUSTFLAGS="--cfg loom" cargo test -p "$crate" --release --lib --no-run ;;
             esac
           done
 

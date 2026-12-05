@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Tests for affected.py on a synthetic graph shaped like the workspace's layers. Run: python3 scripts/ci/test_affected.py"""
 
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -217,15 +219,23 @@ BASE_SOURCE = (
     "//! Crate docs.\n"
     "\n"
     "/// Adds one.\n"
-    "///\n"
-    "/// ```\n"
-    "/// let x = add(1);\n"
-    "/// ```\n"
     "pub fn add(x: u32) -> u32 {\n"
     "    // plain note\n"
     "    x + 1 // trailing\n"
     "}\n"
     "/* block */\n"
+    "\n"
+    "/// Doubles.\n"
+    "///\n"
+    "/// ```\n"
+    "/// let x = double(1);\n"
+    "/// ```\n"
+    "pub fn double(x: u32) -> u32 {\n"
+    '    let s = r#"\n'
+    "// kernel line\n"
+    '"#;\n'
+    "    x * 2\n"
+    "}\n"
 )
 
 
@@ -278,7 +288,7 @@ class CommentOnly(unittest.TestCase):
         self.assertEqual(self.classify(), ([], ["core"]))
 
     def test_a_change_inside_a_doc_code_fence_is_code(self):
-        self.edit("euhedral-core/src/lib.rs", "/// let x = add(1);", "/// let x = add(2);")
+        self.edit("euhedral-core/src/lib.rs", "/// let x = double(1);", "/// let x = double(2);")
         crates, lint = self.classify()
         self.assertIn("core", crates)
         self.assertEqual(lint, [])
@@ -343,6 +353,95 @@ class CommentOnly(unittest.TestCase):
         own = A.Graph(DIRS, DEPS, {"euhedral-core/src/lib.rs": {"core"}})
         crates, _, _, lint = A.classify(own, ["euhedral-core/src/lib.rs"], {"euhedral-core/src/lib.rs"})
         self.assertEqual((sorted(crates), sorted(lint)), ([], ["core"]))
+
+    def committed(self, path, text):
+        self.write(path, text)
+        self.commit(f"add {path}")
+
+    def test_a_line_inside_a_raw_string_is_code(self):
+        self.edit("euhedral-core/src/lib.rs", "// kernel line", "// other kernel line")
+        self.assertIn("core", self.classify()[0])
+
+    def test_a_blank_line_added_inside_a_string_is_code(self):
+        self.committed("euhedral-core/src/s.rs", 'const S: &str = "a\nb";\n')
+        self.edit("euhedral-core/src/s.rs", "a\nb", "a\n\nb")
+        self.assertIn("core", self.classify()[0])
+
+    def test_a_comment_line_that_opens_a_block_comment_is_code(self):
+        self.committed("euhedral-core/src/b.rs", "/* a\n// x\n*/\nfn f() {}\n")
+        self.edit("euhedral-core/src/b.rs", "// x\n", "// x /*\n")
+        self.assertIn("core", self.classify()[0])
+
+    def test_a_line_inside_a_block_comment_is_code(self):
+        self.committed("euhedral-core/src/b.rs", "/* a\n// x\n*/\nfn f() {}\n")
+        self.edit("euhedral-core/src/b.rs", "// x\n", "// y\n")
+        self.assertIn("core", self.classify()[0])
+
+    def test_a_lifetime_or_char_quote_does_not_hide_a_comment(self):
+        self.committed("euhedral-core/src/c.rs", "fn f<'a>(x: &'a str) -> char { '\"' }\n// note\n")
+        self.edit("euhedral-core/src/c.rs", "// note", "// better note")
+        self.assertEqual(self.classify(), ([], ["core"]))
+
+    def test_an_unclosed_fence_does_not_hide_a_later_doctest(self):
+        self.committed(
+            "euhedral-core/src/d.rs",
+            "/// ```\n/// a\npub fn a() {}\n/// Later.\n/// ```\n/// let y = 1;\n/// ```\npub fn b() {}\n",
+        )
+        self.edit("euhedral-core/src/d.rs", "/// let y = 1;", "/// let y = 2;")
+        self.assertIn("core", self.classify()[0])
+
+    def test_a_doc_attribute_makes_the_file_code(self):
+        self.committed("euhedral-core/src/e.rs", '#[doc = "```"]\n/// let y = 1;\n#[doc = "```"]\npub fn a() {}\n')
+        self.edit("euhedral-core/src/e.rs", "/// let y = 1;", "/// let y = 2;")
+        self.assertIn("core", self.classify()[0])
+
+    def test_an_indented_doc_line_is_code_with_or_without_a_space_after_the_marker(self):
+        for marker in ("/// ", "///"):
+            with self.subTest(marker=marker):
+                self.committed("euhedral-core/src/f.rs", f"/// Prose.\n{marker}    let y = 1;\npub fn a() {{}}\n")
+                self.edit("euhedral-core/src/f.rs", "let y = 1;", "let y = 2;")
+                self.assertIn("core", self.classify()[0])
+
+    def test_a_fence_in_an_inner_doc_block_is_code(self):
+        self.committed("euhedral-core/src/g.rs", "//! ```\n//! let y = 1;\n//! ```\n")
+        self.edit("euhedral-core/src/g.rs", "let y = 1;", "let y = 2;")
+        self.assertIn("core", self.classify()[0])
+
+    def test_a_file_that_another_file_includes_is_code(self):
+        self.committed("euhedral-core/src/h.rs", "// note\nfn h() {}\n")
+        self.committed("euhedral-core/src/i.rs", 'include!("h.rs");\n')
+        self.edit("euhedral-core/src/h.rs", "// note", "// other")
+        self.assertIn("core", self.classify()[0])
+
+    def test_form_feeds_do_not_shift_line_numbers(self):
+        self.committed("euhedral-core/src/j.rs", "// a\x0c b\nfn f() {}\n// c\n")
+        self.edit("euhedral-core/src/j.rs", "// c", "// d")
+        self.assertEqual(self.classify(), ([], ["core"]))
+
+    def test_the_merge_base_path_and_main_publish_a_lint_only_change(self):
+        self.write("Cargo.toml", '[workspace]\nresolver = "2"\nmembers = ["euhedral-core", "euhedral-net"]\n')
+        for crate in ("core", "net"):
+            self.write(f"euhedral-{crate}/Cargo.toml", f'[package]\nname = "euhedral-{crate}"\nversion = "0.0.0"\nedition = "2021"\n')
+        self.commit("workspace")
+        self.git("checkout", "-q", "-b", "topic")
+        self.edit("euhedral-core/src/lib.rs", "/// Adds one.", "/// Adds one more.")
+        self.commit("comment")
+        self.git("checkout", "-q", "-b", "main2", "HEAD~1")
+        self.write("euhedral-net/src/other.rs", "fn n() {}\n")  # main moved on: the merge base is the fork point
+        self.commit("main moves")
+        shards = os.path.join(self.tmp.name, "shards.json")
+        out = os.path.join(self.tmp.name, "out")
+        with open(shards, "w") as f:
+            f.write("[]")
+        with contextlib.redirect_stdout(io.StringIO()):
+            A.main(["--root", self.tmp.name, "--base", "main2", "--head", "topic", "--merge-base",
+                   "--miri-shards", shards, "--github-output", out])
+        with open(out) as f:
+            published = dict(line.split("=", 1) for line in f.read().splitlines())
+        self.assertEqual(
+            (published["any"], published["lint_any"], published["lint_crates"], published["miri"]),
+            ("false", "true", "euhedral-core", "false"),
+        )
 
     def test_lint_only_crates_are_published_and_select_no_miri_shard(self):
         self.edit("euhedral-core/src/lib.rs", "/// Adds one.", "/// Adds one more.")
