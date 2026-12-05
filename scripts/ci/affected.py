@@ -23,12 +23,14 @@ The CI files select less than a root build file does:
                                   Miri runs what the crate changes select, and the canary shard (the fastest
                                   single-threaded one, marked `"canary": true` in miri-shards.json), so Miri's wiring is
                                   exercised. Either file does it: they are twins, each run on its own forge
-  .github/workflows/cache-warm.yml, .github/actionlint.yaml, scripts/ci/*.py   no crate (the `changes` job runs the
-                                  script tests; the warm-up never runs for a pull request; actionlint's labels are read
-                                  by the `workflows` job, which is not a crate's)
-  scripts/ci/miri-shards.json     no crate; Miri runs the shards that were added or changed against the base
-  scripts/ci/miri-toolchain       no crate; the pinned nightly changes Miri's results, so Miri runs every shard
-Any other file under .github/, .gitea/ or scripts/ci/ is a root build file. build/module/** (the vendored build module,
+  .github/actionlint.yaml         no crate (actionlint's labels are read by the `workflows` job, which is not a crate's)
+  .github/workflows/*, .gitea/workflows/*, scripts/ci/*   the workspace jobs run in full: a change to the CI is tested
+                                  in full once it lands. For Miri, cache-warm.yml, wiki-sync.yml and scripts/ci/*.py
+                                  select no shard (the `changes` job runs the script tests)
+  scripts/ci/miri-shards.json     Miri runs the shards that were added or changed against the base
+  scripts/ci/miri-toolchain       the pinned nightly changes Miri's results, so Miri runs every shard
+Any other file under .github/, .gitea/ or scripts/ci/ is a root build file. On a pull request the `changes` job runs
+this script as it is on the base branch, never the pull request's copy, so a pull request cannot change its own selection. build/module/** (the vendored build module,
 whatever the file) and scripts/ci/check_vendored_module.py run the workspace jobs in full: the Bazel job compares the copy
 with the published module.
 
@@ -123,6 +125,9 @@ CI_NO_CRATES = [
     SHARDS_FILE,
     TOOLCHAIN_FILE,
 ]
+# What the CI runs is itself tested in full once it lands: a change here runs the workspace jobs in full, though
+# the crates alone (and Miri, which has its own rules above) select nothing for most of these files.
+CI_CODE = ["scripts/ci/*", ".github/workflows/*", ".gitea/workflows/*"]
 
 # The vendored euhedral_build module and the script that compares it with the published one: the Bazel job runs that
 # comparison, so a change to either runs the workspace jobs in full, even for a file the lists above would skip.
@@ -288,11 +293,9 @@ def affected(graph, files, workflow_is_everything=True):
         seed |= data_crates(graph, f)  # read by a crate's target, whatever else the file is
         if matches(f, VENDORED_MODULE):
             return set(graph.dirs), True, f"{f} is the vendored build module or its check"
-        if matches(f, CI_NO_CRATES):
-            continue
-        if f in CI_WORKFLOWS:
-            if workflow_is_everything:
-                return set(graph.dirs), True, f"{f} is the workflow itself: its jobs run in full"
+        if matches(f, CI_NO_CRATES) or f in CI_WORKFLOWS:
+            if workflow_is_everything and matches(f, CI_CODE):
+                return set(graph.dirs), True, f"{f} is part of the CI: its jobs run in full"
             continue
         crate = graph.crate_of(f)
         if crate is not None:

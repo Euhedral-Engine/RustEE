@@ -107,6 +107,8 @@ jobs:
       # later job); any error or doubt runs the pipeline. A direct push to main is not a merge and runs it.
       - name: Skip the push that merges a pull request (gitea)
         id: merge
+        # A pull request is diffed by the base branch's scripts only: nothing of the pull request's checkout runs before that.
+        if: github.event_name != 'pull_request'
         env:
           # The image's own interpreter, isolated, with the token in its environment: no directory of a cache on PATH.
           PATH: /usr/bin:/bin
@@ -142,7 +144,12 @@ jobs:
         run: |
           case "$EVENT" in
             # Against the merge base with the PR's base branch, which is not always main (stacked PRs).
-            pull_request) /usr/bin/python3 -I scripts/ci/affected.py --base "origin/$BASE_REF" --head HEAD --merge-base --github-output "$GITHUB_OUTPUT" ;;
+            # The selection script is the base branch's, copied outside the checkout: the pull request cannot edit its own selection.
+            pull_request)
+              base_scripts=$(/usr/bin/mktemp -d)
+              /usr/bin/git show "origin/$BASE_REF:scripts/ci/affected.py" > "$base_scripts/affected.py"
+              /usr/bin/python3 -I "$base_scripts/affected.py" --root "$PWD" --miri-shards scripts/ci/miri-shards.json \
+                --base "origin/$BASE_REF" --head HEAD --merge-base --github-output "$GITHUB_OUTPUT" ;;
             # A push to main (Gitea's twin of this file runs on it): against the commit main was at before the push.
             push)
               if [ -n "$BEFORE" ] && [ "${BEFORE#0000}" = "$BEFORE" ]; then

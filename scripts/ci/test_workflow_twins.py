@@ -353,6 +353,24 @@ class Twins(unittest.TestCase):
             self.assertIn('--base "origin/$BASE_REF" --head HEAD --merge-base', run)
             self.assertIn("--all", run)
 
+    def test_a_pull_request_is_selected_by_the_base_branchs_scripts_only(self):
+        # The pull request's own checkout must not run a selection script on its own event: it could select nothing.
+        in_checkout = re.compile(r"python3 -I (?:\./)?scripts/ci/(?!test_)\S+\.py")
+        for doc in (GITEA, GITHUB):
+            for step in steps(doc, "changes"):
+                if "run" not in step or step.get("if") == "github.event_name != 'pull_request'":
+                    continue
+                text = step["run"]
+                if step.get("id") == "affected":
+                    branch = re.search(r"pull_request\)(.*?);;", text, re.DOTALL)
+                    self.assertIsNotNone(branch)
+                    text = branch.group(1)
+                    self.assertIn('/usr/bin/git show "origin/$BASE_REF:scripts/ci/affected.py" > "$base_scripts/affected.py"', text)
+                    self.assertIn('/usr/bin/python3 -I "$base_scripts/affected.py"', text)
+                self.assertIsNone(in_checkout.search(text), step["name"])
+        merge = next(s for s in steps(GITEA, "changes") if s.get("id") == "merge")
+        self.assertEqual(merge["if"], "github.event_name != 'pull_request'")
+
     def test_the_lock_scanner_runs_when_any_crate_changes(self):
         for doc in (GITEA, GITHUB):
             scanner = [s for s in steps(doc, "workspace") if "lock_scanner" in s.get("run", "") and not forge_only(s)]

@@ -95,13 +95,15 @@ class Affected(unittest.TestCase):
             self.assertEqual(run(f), (sorted(NAMES), True), f)
 
     def test_ci_files_that_select_no_crate(self):
+        self.assertEqual(run(".github/actionlint.yaml"), ([], False))
+
+    def test_a_change_to_the_ci_scripts_or_workflows_runs_the_workspace_jobs_in_full(self):
         for f in [
+            "scripts/ci/affected.py", "scripts/ci/test_affected.py", "scripts/ci/publish_wiki.py", "scripts/ci/miri_build.py",
+            "scripts/ci/miri-shards.json", "scripts/ci/miri-toolchain", "scripts/ci/merge_push.py",
             ".github/workflows/cache-warm.yml", ".github/workflows/wiki-sync.yml", ".gitea/workflows/wiki-sync.yml",
-            ".github/actionlint.yaml", "scripts/ci/affected.py", "scripts/ci/test_affected.py",
-            "scripts/ci/publish_wiki.py", "scripts/ci/test_publish_wiki.py", "scripts/ci/miri_build.py",
-            "scripts/ci/miri-shards.json", "scripts/ci/miri-toolchain",
         ]:
-            self.assertEqual(run(f), ([], False), f)
+            self.assertEqual(run(f), (sorted(NAMES), True), f)
 
     def test_the_vendored_build_module_and_its_check_run_the_workspace_jobs(self):
         for f in ["build/module/bazel-gen/README.md", "build/module/tags.bzl", "scripts/ci/check_vendored_module.py"]:
@@ -111,8 +113,9 @@ class Affected(unittest.TestCase):
         for f in [".github/CODEOWNERS", ".github/workflows/other.yml", "scripts/ci/run.sh"]:
             self.assertEqual(run(f), (sorted(NAMES), True), f)
 
-    def test_a_ci_file_beside_a_crate_change_adds_nothing(self):
-        self.assertEqual(run("scripts/ci/miri-toolchain", "euhedral-gpu/src/a.rs"), (["gpu"], False))
+    def test_a_ci_file_beside_a_crate_change_runs_the_workspace_jobs_in_full(self):
+        self.assertEqual(run("scripts/ci/miri-toolchain", "euhedral-gpu/src/a.rs"), (sorted(NAMES), True))
+        self.assertEqual(run("scripts/ci/affected.py", "euhedral-gpu/src/a.rs"), (sorted(NAMES), True))
 
     def test_unknown_file_is_everything(self):
         self.assertTrue(run("tools/new.sh")[1])
@@ -553,7 +556,7 @@ class Miri(unittest.TestCase):
 
     def test_the_pinned_nightly_runs_every_shard_and_nothing_else_runs(self):
         self.assertEqual(self.names("scripts/ci/miri-toolchain"), ["a", "b", "c"])
-        crates, everything, reason = A.affected(G, ["scripts/ci/miri-toolchain"])
+        crates, everything, reason = A.affected(G, ["scripts/ci/miri-toolchain"], workflow_is_everything=False)
         self.assertEqual((crates, everything), (set(), False))
         self.assertIn("nightly", self.select("scripts/ci/miri-toolchain")[0][1])
 
