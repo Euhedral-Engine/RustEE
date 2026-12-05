@@ -290,13 +290,6 @@ jobs:
             esac
           done
 
-      # An unresolved link or a bad doc attribute is an error here (the doc lints are not clippy's).
-      - name: Rustdoc
-        if: runner.os == 'Linux'
-        env:
-          RUSTDOCFLAGS: -D warnings
-        run: cargo doc --no-deps --workspace
-
       - name: Workspace lock scanner
         run: cargo test -p euhedral-core --test lock_scanner
 
@@ -308,6 +301,13 @@ jobs:
               *" $crate "*) RUSTFLAGS="--cfg loom" cargo test -p "$crate" --release --lib --no-run ;;
             esac
           done
+
+      # An unresolved link or a bad doc attribute is an error here (the doc lints are not clippy's).
+      - name: Rustdoc
+        if: runner.os == 'Linux'
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --workspace
 
       - name: Cancel the run (github)
         if: failure()

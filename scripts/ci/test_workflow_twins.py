@@ -13,6 +13,7 @@ the Windows runner's `windows-workspace` and `windows-bazel` jobs run them, and 
 """
 
 import copy
+import glob
 import json
 import os
 import re
@@ -699,7 +700,6 @@ class Gitea(unittest.TestCase):
             commands = "\n".join(runs(doc, "lint"))
             for wanted in ("cargo fmt --all --check", "cargo clippy", "--test lock_scanner", "--cfg loom"):
                 self.assertIn(wanted, commands)
-        self.assertNotIn("clippy", "\n".join(runs(GITEA, "windows-check")))
         self.assertEqual(GITHUB["jobs"]["lint"]["strategy"], GITHUB["jobs"]["workspace"]["strategy"])
 
     def test_it_runs_for_pull_requests_and_pushes_to_main(self):
@@ -1018,14 +1018,17 @@ class Gitea(unittest.TestCase):
         self.assertEqual(out.strip(), "")
         # affected.py reads the diff of tracked files only, so an untracked clone is never a changed file.
 
-    def test_the_lint_job_lints_the_windows_target_with_the_linux_flags(self):
-        # Clippy runs again on x86_64-pc-windows-gnu with each Linux run's flags; the Windows jobs only build and test.
-        lint = {s["name"]: s["run"] for s in steps(GITEA, "lint") if "run" in s}
-        windows = lint["Clippy, Windows target (gitea)"]
-        self.assertIn("rustup target add x86_64-pc-windows-gnu", windows)
-        for linux in ("Clippy", "Clippy (production libraries, no dev features)", "Clippy, CUDA backend"):
-            for flags in re.findall(r"cargo clippy (.*)", lint[linux]):
-                self.assertIn(f"cargo clippy --target x86_64-pc-windows-gnu {flags}", windows, linux)
+    def test_the_windows_check_lints_natively_with_the_linux_flags(self):
+        # The real MSVC target is linted by the Windows runner itself: no cross target, no extra compiler.
+        windows = "\n".join(runs(GITEA, "windows-check"))
+        linux = "\n".join(runs(GITEA, "lint"))
+        self.assertNotIn("cargo check", windows)
+        self.assertNotIn("--target", windows)
+        self.assertNotIn("zig", windows + linux)
+        self.assertNotIn("mingw", windows + linux)
+        for flags in ('"${packages[@]}" --all-targets -- -D warnings',
+                      '-p "$crate" --all-targets --features cuda -- -D warnings'):
+            self.assertIn(f"cargo clippy {flags}", windows)
 
     def test_the_linux_workspace_job_builds_each_flag_set_once_before_it_runs_them(self):
         job_steps = GITEA["jobs"]["workspace"]["steps"]
@@ -1049,10 +1052,28 @@ class Gitea(unittest.TestCase):
             self.assertEqual(step["run"], "cargo doc --no-deps --workspace")
             self.assertNotIn("continue-on-error", step)
 
+    def test_rustdoc_is_the_last_lint_step_so_it_hides_no_other_result(self):
+        for doc in (GITEA, GITHUB):
+            names = [s.get("name") for s in steps(doc, "lint") if not (s.get("name") or "").startswith("Cancel the run")]
+            self.assertEqual(names[-1], "Rustdoc")
+
+    def test_the_changes_job_runs_every_repository_script_with_the_isolated_system_python(self):
+        for doc in (GITEA, GITHUB):
+            seen = 0
+            for command in runs(doc, "changes"):
+                for line in command.splitlines():
+                    for found in re.finditer(r"(\S*python3\S*)(.*?)scripts/ci/", line):
+                        seen += 1
+                        self.assertEqual(found[1], "/usr/bin/python3", line)
+                        self.assertTrue(found[2].startswith(" -I "), line)
+            self.assertGreaterEqual(seen, 10)
+
     def test_no_checkout_leaves_the_token_in_the_clone(self):
-        for path in (".gitea/workflows/ci.yml", ".github/workflows/ci.yml", ".github/workflows/cache-warm.yml"):
-            for name, job in load(path)["jobs"].items():
-                for step in job["steps"]:
+        paths = sorted(glob.glob(os.path.join(ROOT, ".gitea/workflows/*.y*ml")) + glob.glob(os.path.join(ROOT, ".github/workflows/*.y*ml")))
+        self.assertGreaterEqual(len(paths), 3)
+        for path in paths:
+            for name, job in load(os.path.relpath(path, ROOT))["jobs"].items():
+                for step in job.get("steps", []):
                     if step.get("uses", "").startswith("actions/checkout@"):
                         self.assertIs(step.get("with", {}).get("persist-credentials"), False, f"{path} {name}")
 

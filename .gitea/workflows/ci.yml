@@ -404,30 +404,6 @@ jobs:
             esac
           done
 
-      # Windows-only code is linted here, on the target (clippy links nothing): the Windows jobs build and test, and lint
-      # stays on Linux. The same three runs as above. The TLS dependency compiles C in its build script, so the MinGW
-      # compiler names it looks for are zig's (scripts/ci/mingw).
-      - name: Clippy, Windows target (gitea)
-        run: |
-          rustup target add x86_64-pc-windows-gnu
-          mise install zig@0.16.0
-          export PATH="$PWD/scripts/ci/mingw:$(mise where zig@0.16.0)/bin:$PATH"
-          read -ra packages <<<"$LINT_PACKAGES"
-          cargo clippy --target x86_64-pc-windows-gnu "${packages[@]}" --all-targets -- -D warnings
-          cargo clippy --target x86_64-pc-windows-gnu "${packages[@]}" --lib -- -D warnings
-          for crate in euhedral-memory euhedral-gpu; do
-            case " $LINT_CRATES " in
-              *" $crate "*) cargo clippy --target x86_64-pc-windows-gnu -p "$crate" --all-targets --features cuda -- -D warnings ;;
-            esac
-          done
-
-      # An unresolved link or a bad doc attribute is an error here (the doc lints are not clippy's).
-      - name: Rustdoc
-        if: runner.os == 'Linux'
-        env:
-          RUSTDOCFLAGS: -D warnings
-        run: cargo doc --no-deps --workspace
-
       - name: Workspace lock scanner
         run: cargo test -p euhedral-core --test lock_scanner
 
@@ -440,6 +416,13 @@ jobs:
             esac
           done
 
+      # An unresolved link or a bad doc attribute is an error here (the doc lints are not clippy's).
+      - name: Rustdoc
+        if: runner.os == 'Linux'
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --workspace
+
       - name: Cancel the run (gitea)
         if: failure()
         env:
@@ -449,8 +432,8 @@ jobs:
         run: |
           curl -fsS --max-time 30 -X POST -H "Authorization: token $GITEA_TOKEN" "$RUN_URL/cancel"
 
-  # A lint-only change still compiles on Windows (no clippy, no tests there): a stray doc comment in a Windows-only file is
-  # a parse error that Linux never sees.
+  # A lint-only change is linted on Windows too, natively (no tests there): Windows-only code, and a stray doc comment in a
+  # Windows-only file, are never seen by the Linux run.
   windows-check:
     needs: changes
     if: needs.changes.outputs.lint_any == 'true'
@@ -472,13 +455,13 @@ jobs:
           mise exec -- rustc --version
           mise exec -- cargo --version
 
-      - name: Check
+      - name: Clippy
         run: |
           read -ra packages <<<"$LINT_PACKAGES"
-          mise exec -- cargo check "${packages[@]}" --all-targets
+          mise exec -- cargo clippy "${packages[@]}" --all-targets -- -D warnings
           for crate in euhedral-memory euhedral-gpu; do
             case " $LINT_CRATES " in
-              *" $crate "*) mise exec -- cargo check -p "$crate" --all-targets --features cuda ;;
+              *" $crate "*) mise exec -- cargo clippy -p "$crate" --all-targets --features cuda -- -D warnings ;;
             esac
           done
 
