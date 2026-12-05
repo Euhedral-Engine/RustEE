@@ -1042,6 +1042,13 @@ class Gitea(unittest.TestCase):
         later = "\n".join(s.get("run", "") for s in job_steps[names.index(build_step) + 1:])
         self.assertEqual(sorted(set(re.findall(r"--features (\w+)", later))), ["cuda", "fake"])
 
+    def test_both_lint_jobs_build_the_docs_with_warnings_as_errors(self):
+        for doc in (GITEA, GITHUB):
+            step = next(s for s in steps(doc, "lint") if s.get("name") == "Rustdoc")
+            self.assertEqual(step["env"], {"RUSTDOCFLAGS": "-D warnings"})
+            self.assertEqual(step["run"], "cargo doc --no-deps --workspace")
+            self.assertNotIn("continue-on-error", step)
+
     def test_no_checkout_leaves_the_token_in_the_clone(self):
         for path in (".gitea/workflows/ci.yml", ".github/workflows/ci.yml", ".github/workflows/cache-warm.yml"):
             for name, job in load(path)["jobs"].items():
