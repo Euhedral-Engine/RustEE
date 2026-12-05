@@ -163,7 +163,7 @@ impl World {
             id: QueueId::next(),
             completed: AtomicU64::new(0),
         });
-        let pool = Arc::new(LanePool::new(vec![hand.clone() as Arc<dyn Timeline>]));
+        let pool = Arc::new(LanePool::new(vec![hand.clone() as Arc<dyn Timeline>]).unwrap());
         let queue = MpscQueue::<FrameBox>::bounded(1024);
         let frames = queue.consumer();
         let mut spec = StageGraphSpec::new();

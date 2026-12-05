@@ -1837,7 +1837,7 @@ mod shared_tests {
             )],
         )
         .expect("a lane");
-        let lane = lanes.pool.lane(euhedral_graph::LaneId(0)).clone();
+        let lane = lanes.pool.lane(euhedral_graph::LaneId(0)).unwrap().clone();
         let module = FakeModule::from_source(&gpu, "addv", &Default::default()).unwrap();
         let kernel = module.kernel("addv").unwrap();
         let word = gpu.alloc(4);
@@ -2683,7 +2683,7 @@ mod shared_tests {
             )],
         )
         .unwrap();
-        let lane = lanes.pool.lane(euhedral_graph::LaneId(0)).clone();
+        let lane = lanes.pool.lane(euhedral_graph::LaneId(0)).unwrap().clone();
         let module = FakeModule::from_source(&gpu, "addv", &Default::default()).unwrap();
         let kernel = module.kernel("addv").unwrap();
         let at = gpu.alloc(4);
@@ -2731,8 +2731,8 @@ mod shared_tests {
         )
         .unwrap();
         let (a, b_lane) = (
-            lanes.pool.lane(euhedral_graph::LaneId(0)).clone(),
-            lanes.pool.lane(euhedral_graph::LaneId(1)).clone(),
+            lanes.pool.lane(euhedral_graph::LaneId(0)).unwrap().clone(),
+            lanes.pool.lane(euhedral_graph::LaneId(1)).unwrap().clone(),
         );
         let module = FakeModule::from_source(&gpu, "addv", &Default::default()).unwrap();
         let kernel = module.kernel("addv").unwrap();

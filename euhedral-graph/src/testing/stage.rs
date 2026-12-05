@@ -5,7 +5,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::lanes::{LaneId, LanePool, Marker, Timeline};
+use crate::lanes::{ControlError, LaneId, LanePool, Marker, Timeline};
 use euhedral_data_structures::sync::HotScope;
 
 use crate::stage_graph::{
@@ -157,7 +157,7 @@ impl GateSource for Arc<GateLog> {
 ///
 /// let (lanes, timelines) = FakeTimeline::pool(&["compute"]);
 /// let stage = Scale(timelines);
-/// let harness = StageHarness::new(lanes).on_lane(euhedral_graph::LaneId(0));
+/// let harness = StageHarness::new(lanes).on_lane(euhedral_graph::LaneId(0)).unwrap();
 ///
 /// let ran = harness.run(&stage, &3);
 /// let marker = ran.result.unwrap().marker.expect("it submitted");
@@ -205,11 +205,12 @@ impl<L: Timeline + ?Sized> StageHarness<L> {
         self
     }
 
-    /// The lane the stage is given ([`StageCx::lane`], [`StageCx::lane_handle`]).
-    #[must_use]
-    pub fn on_lane(mut self, lane: LaneId) -> Self {
+    /// The lane the stage is given ([`StageCx::lane`], [`StageCx::lane_handle`]). `Err(Invalid)` when the pool has no
+    /// such lane.
+    pub fn on_lane(mut self, lane: LaneId) -> Result<Self, ControlError> {
+        self.lanes.lane(lane)?;
         self.lane = Some(lane);
-        self
+        Ok(self)
     }
 
     /// The markers the stage must wait for on the timeline, as the graph would find them: [`StageCx::waits`] holds the
@@ -281,10 +282,21 @@ impl<L: Timeline + ?Sized> StageHarness<L> {
     /// opted-out stage, matching [`StageGraph`](crate::StageGraph). What the hook enqueued is read
     /// from the test's own timeline. (`Stage::retired` takes nothing the harness holds: call it on
     /// the stage.)
-    pub fn abandoned<Q>(&self, stage: &dyn Stage<Q, L>, quantum: &Q, home: LaneId) {
-        let home = (self.lane.is_some() && stage.abandoned_may_enqueue())
-            .then(|| &**self.lanes.lane(home));
+    ///
+    /// `Err(Invalid)`, with the hook not called, when `home` is a lane the pool lacks and the hook would be given it.
+    pub fn abandoned<Q>(
+        &self,
+        stage: &dyn Stage<Q, L>,
+        quantum: &Q,
+        home: LaneId,
+    ) -> Result<(), ControlError> {
+        let home = if self.lane.is_some() && stage.abandoned_may_enqueue() {
+            Some(&**self.lanes.lane(home)?)
+        } else {
+            None
+        };
         stage.abandoned(quantum, home);
+        Ok(())
     }
 
     /// How the gates the stage took so far were spent, in order. A gate still held is not in it.
@@ -371,7 +383,7 @@ mod tests {
         let (lanes, timelines) = FakeTimeline::pool(&["a", "b"]);
         let probe = Probe::new(timelines.clone());
         (
-            StageHarness::new(lanes).on_lane(LaneId(1)),
+            StageHarness::new(lanes).on_lane(LaneId(1)).unwrap(),
             probe,
             timelines,
         )
@@ -478,7 +490,7 @@ mod tests {
     #[test]
     fn the_abandoned_hook_is_called_with_the_queue_of_the_lane_given() {
         let (harness, probe, _) = harness();
-        harness.abandoned(&probe, &1, LaneId(1));
+        harness.abandoned(&probe, &1, LaneId(1)).unwrap();
         assert_eq!(probe.abandoned.load(Ordering::Relaxed), 1);
     }
 
@@ -486,7 +498,7 @@ mod tests {
     #[should_panic(expected = "assertion")]
     fn the_abandoned_hook_gets_the_lane_it_is_given_not_another() {
         let (harness, probe, _) = harness();
-        harness.abandoned(&probe, &1, LaneId(0));
+        harness.abandoned(&probe, &1, LaneId(0)).unwrap();
     }
 
     #[test]
@@ -522,9 +534,13 @@ mod tests {
         // Lane configured + default `true` -> `Some(home)`.
         StageHarness::new(lanes.clone())
             .on_lane(LaneId(0))
-            .abandoned(&default_stage, &1, LaneId(1));
+            .unwrap()
+            .abandoned(&default_stage, &1, LaneId(1))
+            .unwrap();
         // Host-only (no lane configured) + `true` -> `None`.
-        StageHarness::new(lanes.clone()).abandoned(&default_stage, &2, LaneId(1));
+        StageHarness::new(lanes.clone())
+            .abandoned(&default_stage, &2, LaneId(1))
+            .unwrap();
         assert_eq!(
             *default_stage.seen.lock().unwrap(),
             vec![Some("b".to_owned()), None]
@@ -537,7 +553,9 @@ mod tests {
         // Lane configured + opted out `false` -> `None`.
         StageHarness::new(lanes)
             .on_lane(LaneId(0))
-            .abandoned(&optout_stage, &3, LaneId(1));
+            .unwrap()
+            .abandoned(&optout_stage, &3, LaneId(1))
+            .unwrap();
         assert_eq!(*optout_stage.seen.lock().unwrap(), vec![None]);
     }
 
@@ -547,9 +565,13 @@ mod tests {
         let probe = Probe::new(timelines);
         StageHarness::new(lanes.clone())
             .on_lane(LaneId(1))
+            .unwrap()
             .with_stage_id(StageId(9))
             .run(&probe, &1);
-        StageHarness::new(lanes).on_lane(LaneId(1)).run(&probe, &1);
+        StageHarness::new(lanes)
+            .on_lane(LaneId(1))
+            .unwrap()
+            .run(&probe, &1);
         assert_eq!(*probe.seen.lock().unwrap(), [StageId(9), StageId(0)]);
     }
 
@@ -559,6 +581,7 @@ mod tests {
         let probe = Probe::new(timelines);
         let harness = StageHarness::new(lanes)
             .on_lane(LaneId(1))
+            .unwrap()
             .with_stage_id(StageId(4));
         // A gate taken in `run`, and one taken in `pass_gate`.
         assert!(harness.run(&probe, &7).held);
@@ -699,7 +722,7 @@ mod tests {
             other: other[0].clone(),
             gate: Mutex::new(None),
         };
-        (StageHarness::new(lanes).on_lane(LaneId(0)), stage)
+        (StageHarness::new(lanes).on_lane(LaneId(0)).unwrap(), stage)
     }
 
     fn breach(q: u64) -> Option<StageError> {

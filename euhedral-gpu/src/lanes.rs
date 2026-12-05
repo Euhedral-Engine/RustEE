@@ -44,7 +44,7 @@ pub fn open_shared_lanes<G: Gpu>(
     let streams = gpu.open_lanes_at(LaneId(0), &names, &options)?;
     let handles = streams.iter().map(Stream::shared).collect();
     drop(streams);
-    let pool = Arc::new(LanePool::typed(handles));
+    let pool = Arc::new(LanePool::typed(handles)?);
     let queues = pool.as_queues();
     Ok(SharedLanes { pool, queues })
 }

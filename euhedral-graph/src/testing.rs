@@ -122,7 +122,10 @@ impl FakeTimeline {
             .iter()
             .map(|d| d.clone() as Arc<dyn Timeline>)
             .collect();
-        (Arc::new(LanePool::new(queues)), timelines)
+        (
+            Arc::new(LanePool::new(queues).expect("1 to 64 test lanes")),
+            timelines,
+        )
     }
 
     pub fn lane(&self) -> LaneId {

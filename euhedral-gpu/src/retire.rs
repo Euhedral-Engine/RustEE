@@ -306,22 +306,23 @@ pub fn retire_into_with<S: Stream, T: Send + 'static>(
     let lane = parcel.stream.lane();
     let lanes = &body.lanes;
     let partition = usize::from(lane.0) % pool.sources().len();
-    let refusal =
-        if usize::from(lane.0) >= lanes.len() || lanes.lane(lane).id() != parcel.stream.id() {
-            Some("the stream's lane is not one of the continuation pool's lanes")
-        } else if pool.sources()[partition].is_complete() {
-            Some("the continuation pool has completed")
-        } else {
-            None
-        };
-    if let Some(reason) = refusal {
+    let known = lanes
+        .lane(lane)
+        .ok()
+        .filter(|known| known.id() == parcel.stream.id());
+    let Some(known) = known else {
+        let reason = "the stream's lane is not one of the continuation pool's lanes";
+        return Err(refuse(frame, GpuError::Invalid(reason.into())));
+    };
+    if pool.sources()[partition].is_complete() {
+        let reason = "the continuation pool has completed";
         return Err(refuse(frame, GpuError::Invalid(reason.into())));
     }
     parcel.seq = match parcel.stream.arm_retirement_into(&slot) {
         Ok(seq) => seq,
         Err(error) => return Err(refuse(frame, error)),
     };
-    parcel.issued = lanes.lane(lane).issued();
+    parcel.issued = known.issued();
     // A `complete` that raced this call after the check refuses the offer: the continuation is dropped, which gives it
     // up as a stranded one (to the dead-letter handle, or plainly), and the call is still `Ok`.
     drop(pool.offer(partition, frame).err());
