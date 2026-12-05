@@ -352,7 +352,7 @@ class Twins(unittest.TestCase):
 
     def test_the_lock_scanner_runs_when_any_crate_changes(self):
         for doc in (GITEA, GITHUB):
-            scanner = [s for s in steps(doc, "workspace") if "lock_scanner" in s.get("run", "")]
+            scanner = [s for s in steps(doc, "workspace") if "lock_scanner" in s.get("run", "") and not forge_only(s)]
             self.assertEqual(len(scanner), 1)
             self.assertEqual(scanner[0]["if"], "needs.changes.outputs.euhedral_core != 'true'")
 
@@ -1026,6 +1026,21 @@ class Gitea(unittest.TestCase):
         for linux in ("Clippy", "Clippy (production libraries, no dev features)", "Clippy, CUDA backend"):
             for flags in re.findall(r"cargo clippy (.*)", lint[linux]):
                 self.assertIn(f"cargo clippy --target x86_64-pc-windows-gnu {flags}", windows, linux)
+
+    def test_the_linux_workspace_job_builds_each_flag_set_once_before_it_runs_them(self):
+        job_steps = GITEA["jobs"]["workspace"]["steps"]
+        names = [s.get("name") for s in job_steps]
+        build_step = "Build the test binaries once (gitea)"
+        self.assertLess(names.index(build_step), names.index("Test"))
+        build = job_steps[names.index(build_step)]["run"]
+        for flags in ('cargo test "${affected[@]}" --no-run', "--release -p euhedral-core --lib --no-run",
+                      "--release -p euhedral-graph --lib --no-run", 'RUSTFLAGS="--cfg loom" cargo test -p "$crate" --release --lib --no-run',
+                      "-p euhedral-gpu --release --lib --features fake --no-run", "-p euhedral-memory --features cuda --no-run",
+                      "-p euhedral-gpu --features cuda --no-run", "--test lock_scanner --no-run"):
+            self.assertIn(flags, build)
+        # The steps that run them name no other build: only these flag sets.
+        later = "\n".join(s.get("run", "") for s in job_steps[names.index(build_step) + 1:])
+        self.assertEqual(sorted(set(re.findall(r"--features (\w+)", later))), ["cuda", "fake"])
 
     def test_no_checkout_leaves_the_token_in_the_clone(self):
         for path in (".gitea/workflows/ci.yml", ".github/workflows/ci.yml", ".github/workflows/cache-warm.yml"):
