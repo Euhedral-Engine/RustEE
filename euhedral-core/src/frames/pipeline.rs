@@ -321,7 +321,6 @@ impl<I: Send + 'static, C: Chain<Input = I>> PipelineFrame<I, C> {
         recycler: Recycler<Self>,
         kill_switch: Arc<AtomicBool>,
         routing_seed: u64,
-        cpu: CpuReader,
     ) -> TypedFrame<Self> {
         let mut header = FrameHeader::with_kill_switch(id_hash, Some(kill_switch));
         let (ordered, policy) = chain.route(0);
@@ -337,7 +336,7 @@ impl<I: Send + 'static, C: Chain<Input = I>> PipelineFrame<I, C> {
             routing_seed,
             first_hash: id_hash,
             stage: 0,
-            cpu,
+            cpu: system_cpu,
             filtered: false,
             cancelled: false,
             outcome: None,
@@ -699,7 +698,7 @@ impl<C: Chain> PipelineBuilder<C> {
         let factory = FrameFactory::reading(
             cpu(),
             move |id_hash, input| {
-                PipelineFrame::chain(
+                let mut frame = PipelineFrame::chain(
                     id_hash,
                     input,
                     chain.empty(),
@@ -707,8 +706,9 @@ impl<C: Chain> PipelineBuilder<C> {
                     recycler.clone(),
                     Arc::clone(&kill_switch),
                     draw(&create_seeds, span),
-                    cpu,
-                )
+                );
+                frame.stepper.cpu = cpu;
+                frame
             },
             move |input, frame: &mut TypedFrame<PipelineFrame<C::Input, _>>| {
                 frame.stepper.refill(input, draw(&replace_seeds, span));
