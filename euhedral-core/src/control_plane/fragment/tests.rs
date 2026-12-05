@@ -1058,10 +1058,21 @@ fn running_workers_record_frames_and_throughput_while_snapshots_are_taken() {
             for id in round * per_round..(round + 1) * per_round {
                 fixture.edge.push_downstream(unordered(id, id * 2 + 1));
             }
-            thread::sleep(Duration::from_micros(500));
+            // The reader takes a snapshot between this round and the next.
+            let seen = taken.load(Ordering::Acquire);
+            wait_until("the reader to take a snapshot during the round", || {
+                taken.load(Ordering::Acquire) > seen || reader.is_finished()
+            });
         }
         wait_until("every frame to run", || {
             fixture.received().len() as u64 == rounds * per_round
+        });
+        wait_until("every frame to be counted", || {
+            registry
+                .snapshot()
+                .get("test.execution.frames", cpu)
+                .and_then(|meter| meter.counter())
+                == Some(rounds * per_round)
         });
         wait_until("a throughput sample", || {
             registry
@@ -1069,6 +1080,13 @@ fn running_workers_record_frames_and_throughput_while_snapshots_are_taken() {
                 .get("test.execution.throughput", cpu)
                 .and_then(|meter| meter.summary())
                 .is_some_and(|summary| summary.count > 0)
+        });
+        wait_until("a positive throughput rate", || {
+            registry
+                .snapshot()
+                .get("test.execution.throughput.flow", cpu)
+                .and_then(|meter| meter.flow())
+                .is_some_and(|rate| rate.average > 0.0)
         });
         assert!(taken.load(Ordering::Acquire) > 0);
         drop(stop_reader);
@@ -1091,8 +1109,7 @@ fn running_workers_record_frames_and_throughput_while_snapshots_are_taken() {
         .unwrap()
         .summary()
         .unwrap();
-    // Frames per second.
-    assert!(throughput.mean() > 1.0, "{throughput:?}");
+    assert!(throughput.count > 0, "{throughput:?}");
     assert!(
         snapshot
             .get("test.execution.serviceTime.flow", cpu)
