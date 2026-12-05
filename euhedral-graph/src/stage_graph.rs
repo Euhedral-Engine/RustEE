@@ -15,7 +15,7 @@
 //!   stage submitted and `Abandoned` when its quantum quiesced without it. Each external edge also holds one live count on
 //!   its target quantum from [`StageGraph::start`] until it arrives -- or, for an [`EdgeKind::Completion`] edge with
 //!   upstream markers whose target is unhalted at arrival, until its killable marker frames finish (waiting for marker
-//!   completion while the target is unkilled, or canceling immediately without waiting for unreached upstream markers
+//!   completion while the target is unkilled, or a kill skips the killable marker frame without waiting for unreached upstream markers
 //!   if the target is killed mid-flight; a target already halted at arrival skips marker frames altogether) -- so none
 //!   of the target quantum's [`Stage::abandoned`] hooks run while any incoming external edge is still outstanding --
 //!   even after a kill or early stage failure (see [`Stage::abandoned`] and [`ExternalEdge`] for the derivation from
@@ -582,7 +582,7 @@ pub trait Stage<Q, L: Timeline + ?Sized = dyn Timeline>: Send + Sync {
     /// `abandoned` hooks. For an [`EdgeKind::Completion`] edge carrying upstream markers, if the target quantum is
     /// unhalted at arrival the edge's live hold passes to killable marker frames: an unkilled failing target still
     /// waits for those upstream markers to complete before `abandoned` runs, whereas killing the target mid-flight
-    /// cancels those marker frames immediately so `abandoned` runs without waiting for unreached upstream markers (and a
+    /// skips those marker frames, so `abandoned` runs without waiting for unreached upstream markers (and a
     /// target already halted at arrival skips marker frames altogether). With multiple incoming external edges,
     /// `abandoned` runs only after the last external edge arrives (and any still-live completion marker frames finish).
     ///
@@ -868,7 +868,7 @@ impl fmt::Debug for QuantumRef {
 /// Each `ExternalEdge` also holds one live count on the **target** quantum from [`StageGraph::start`] until the edge
 /// arrives -- or, for a [`Completion`](EdgeKind::Completion) edge with upstream markers whose target is unhalted at
 /// arrival, until its killable marker frames finish (waiting for marker completion while the target is unkilled, or
-/// canceling immediately without waiting for unreached upstream markers if the target is killed mid-flight; a target
+/// a kill skips the killable marker frame without waiting for unreached upstream markers if the target is killed mid-flight; a target
 /// already halted at arrival skips marker frames altogether). While any `ExternalEdge` targeting a quantum is still
 /// outstanding, none of that quantum's [`Stage::abandoned`] hooks run -- even if the quantum is already killed or an
 /// earlier stage failed. With multiple external edges targeting the same quantum, [`Stage::abandoned`] runs only after
@@ -975,11 +975,11 @@ impl<Q> std::error::Error for StartError<Q> {
 /// - A killed quantum's frames are skipped by RustEE and their `do_finally` drops their counts; its
 ///   stages get [`Stage::abandoned`], but only once every incoming [`ExternalEdge`] targeting the quantum has arrived
 ///   and everything it started has ended: a host completion is ready
-///   (the kill ends the completion's entry in the source at its next visit, whatever the stage's order, and the
+///   (the kill ends the completion's entry in the source when the lattice next runs it, whatever the stage's order, and the
 ///   graph then waits for the host completion itself, in a frame no kill ends), and the latest marker of each lane
 ///   the quantum used is reached, whichever stage submitted it and whether or not it returned a completion. So no
 ///   `abandoned` hook runs, and nothing the quantum holds is let go, under work that may still use it. A kill is found
-///   at the next visit of the source: nothing wakes it. A host completion that never gets ready (or a marker a lane
+///   when the lattice next runs the frame: nothing wakes it. A host completion that never gets ready (or a marker a lane
 ///   never reaches) holds the quantum for ever, and so do the later quanta waiting on its stages that never submitted (they are released when
 ///   the quantum quiesces).
 /// - **A quantum is pooled.** `start` takes a retired quantum's state from the graph's pool (a
