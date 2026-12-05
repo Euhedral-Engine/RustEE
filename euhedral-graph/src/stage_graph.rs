@@ -184,12 +184,12 @@ impl StageGraphSpec {
         self
     }
 
-    /// Sets the graph's health check, called with the partition index on every request a worker makes to the graph's
-    /// work sources, so also while the graph's only waits are for device retirements. It runs on the worker's request
-    /// path: it paces itself (a back-off is its own) and never blocks. When the device has failed it calls
-    /// [`LanePool::declare_dead`](crate::LanePool::declare_dead), which ends every quantum waiting on a device
-    /// retirement as [`QuantumOutcome::DeviceFailed`]. Without a check, a quantum behind a failed device never
-    /// retires. Thread safe: partitions call it in parallel.
+    /// Sets the graph's health check: your test of whether the device failed. A worker calls it with the partition
+    /// index each time it asks the graph for work, also while the only quanta left wait for the device, so keep it
+    /// short and never block in it. When the device has failed, call
+    /// [`LanePool::declare_dead`](crate::LanePool::declare_dead) on the graph's pool: every quantum waiting for the
+    /// device then ends [`QuantumOutcome::DeviceFailed`] and retires. Without a check, a quantum behind a failed device
+    /// never retires. Thread safe: partitions call it in parallel, so it must be `Send + Sync`.
     pub fn set_health_check(&mut self, check: impl Fn(usize) + Send + Sync + 'static) -> &mut Self {
         self.health_check = Some(HealthCheck(Arc::new(check)));
         self
@@ -3780,7 +3780,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Stepper for Gr
         run.core.pool.clone()
     }
 
-    /// Hands a frame that waits to its stage's host handle, to its retirement slot or, for a marker or a time, back
+    /// Hands a frame that waits to its stage's host handle or, for a retirement, a marker or a time, back
     /// through the pool's router. The handle offers the frame back, on the thread that fires it, once the work is done.
     fn park(mut frame: TypedFrame<GraphFrame<Q, L>>, header: Option<FrameHeader>) {
         if let Some(header) = header {
@@ -4821,6 +4821,10 @@ mod tests {
             let mut ran = 0;
             while self.pump_once() {
                 ran += 1;
+                assert!(
+                    ran < 10_000_000,
+                    "the frames never ran out: a frame keeps publishing another one"
+                );
             }
             ran
         }

@@ -129,8 +129,7 @@ pub trait LaneControl: Send + Sync {
     fn await_marker(&self, marker: Marker) -> Result<(), ControlError>;
 
     /// Arms a retirement after the work submitted to this lane so far: when that work ended, the backend's callback
-    /// calls [`RetireSlot::arrive`] with its status, which marks the retirement arrived and does nothing else. A
-    /// graph's frame waiting for it sits in its work source and is released once the slot arrived. The lane holds a clone of `slot` until then.
+    /// calls [`RetireSlot::arrive`] with its status, which marks the retirement arrived and does nothing else. The lane holds a clone of `slot` until then.
     fn notify_retired(&self, slot: &Arc<RetireSlot>) -> Result<(), ControlError>;
 
     /// Settles a retirement's `status`: the device failure behind it, or `None`. Never panics, takes no claim.
@@ -256,12 +255,10 @@ impl<L: DeviceQueue + ?Sized> LanePool<L> {
         &self.lanes[id.0 as usize]
     }
 
-    /// Declares the device behind these lanes dead: every frame of a graph on this pool that waits for a device
-    /// retirement is released at once, and its quantum ends [`QuantumOutcome::DeviceFailed`](crate::QuantumOutcome).
-    /// Nothing detects a fault for the pool: the user's health check calls this (see
-    /// [`StageGraphSpec::set_health_check`](crate::StageGraphSpec::set_health_check)) when their device has failed. It
-    /// covers the whole device, never one lane, and cannot be undone; a pool made by [`as_queues`](Self::as_queues) is
-    /// a separate pool with its own flag. Idempotent, thread safe, never blocks.
+    /// Marks the device behind these lanes dead: every wait on one of the pool's streams (a marker, a retirement) ends
+    /// as failed, including waits that are not answered. Nothing detects a fault for the pool: the caller who learns
+    /// the device failed calls this. It covers the whole device, never one lane, and cannot be undone; a pool made by
+    /// [`as_queues`](Self::as_queues) is a separate pool with its own flag. Idempotent, thread safe, never blocks.
     pub fn declare_dead(&self) {
         self.dead.store(true, Ordering::Release);
     }

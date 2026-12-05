@@ -724,7 +724,7 @@ fn a_device_fault_fails_the_quantum_at_its_retirement_and_the_hooks_still_run() 
 }
 
 /// A quantum concludes once, from the device's retire callback alone, and the work before
-/// the arming had run when it concluded. (Fails if the callback does not hand the parked frame back.)
+/// the arming had run when it concluded. (Fails if the callback does not arrive.)
 #[test]
 fn a_quantum_concludes_once_from_the_retire_callback_after_the_work_before_it() {
     let f = fixture(1024, &[vec![LaneId(0)]], &[], kernel);

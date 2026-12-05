@@ -44,15 +44,14 @@ A quantum's own steps run in order. Quanta are not ordered against each other: r
 `kill_all_and_complete()` kills every frame of every quantum: no stage runs again, every quantum still running retires
 `Killed`, `start` refuses, and the graph completes with the last retirement. All three are idempotent and thread safe.
 
-A quantum that waits for the device (its retirement, a completion edge, a marker) waits in the graph's work pool, and the
-device's callback only marks the wait done. If the device fails and never answers, nothing ends those waits by itself:
-give the graph a health check with `StageGraphSpec::set_health_check`. The pool calls it with the partition index on every
-worker request, so it must be quick and must not block. When it finds the device failed, it calls
-`LanePool::declare_dead()` once. That releases every waiting frame of the pool's lanes: each quantum ends
-`QuantumOutcome::DeviceFailed`, `live()` falls to zero, and `complete_gracefully()` and `kill_all_and_complete()` finish.
-The declaration is permanent: the pool is not reused after it. `complete()` strands what waits for the device (it
-may never retire), as before. A kill alone does not end a wait on a live device: the quantum keeps what the device may
-still use until the device answers.
+If the device fails and never answers, a quantum waiting for it never retires. Give the graph a health check with
+`StageGraphSpec::set_health_check`: a worker calls it with the partition index each time it asks the graph for work, so
+keep it short and never block in it. When it finds the device failed, it calls `LanePool::declare_dead()` on the
+graph's pool. Each quantum waiting for the device then ends `QuantumOutcome::DeviceFailed`, `live()` falls to zero, and
+`complete_gracefully()` and `kill_all_and_complete()` finish. The declaration is permanent and thread safe. Quanta
+started after it still start, and each one that waits for the device ends `DeviceFailed`. `complete()` does not end
+these waits: a quantum waiting for the device may never retire. A kill alone does not end a wait on a live device: the
+quantum keeps what the device may still use until the device answers.
 
 ## Work pool
 

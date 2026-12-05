@@ -1237,7 +1237,7 @@ fn host_work_fired_after_a_forced_complete_reaches_the_dead_letter_handler_on_a_
 }
 
 #[test]
-fn a_retirement_that_arrived_before_the_frame_parked_in_a_closed_graph_reaches_the_dead_letter_handler_on_a_worker()
+fn a_retirement_that_arrived_before_the_frame_was_offered_to_a_closed_graph_reaches_the_dead_letter_handler_on_a_worker()
  {
     let h = Harness::controlled(1, |_| 0);
     h.hands[0].retire_at_once();

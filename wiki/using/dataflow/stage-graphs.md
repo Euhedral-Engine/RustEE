@@ -41,14 +41,14 @@ Inside `Stage::run(&self, quantum: &Q, cx: &StageCx<'_, L>) -> Result<Submitted,
 
 ## Device failure
 
-A quantum that waits for the device (its retirement, a completion edge, a marker) waits in the graph's work pool. The device's callback only marks the wait done, so a device that fails and never calls back leaves the quantum waiting and `live()` above `0`.
+A device that fails and never answers leaves a quantum waiting for it waiting forever: it never retires and `live()` stays above `0`.
 
-- **What to call.** Set a health check on the spec before building the graph: `StageGraphSpec::set_health_check(|partition| ...)`. It asks your device layer whether the device failed (for example, the GPU handle's poisoned state) and, when it did, calls `LanePool::declare_dead()` on the graph's pool.
-- **When it runs.** The pool calls it with the partition index on every worker request, so it runs often and on any worker: keep it quick, never block in it, and leave pacing to it (a flag read).
-- **What it does.** `declare_dead()` releases every waiting frame of the pool's lanes. Each quantum still running ends `QuantumOutcome::DeviceFailed` and retires, `live()` falls to `0`, and `complete_gracefully()` and `kill_all_and_complete()` finish. The declaration is permanent: a pool that was declared dead is not used again.
+- **What to call.** Before building the graph, call `StageGraphSpec::set_health_check(|partition| ...)`. Your check tests whether the device failed and, when it did, calls `LanePool::declare_dead()` on the graph's pool.
+- **When it runs.** A worker calls it with the partition index each time it asks the graph for work, also while the only quanta left wait for the device. Keep it short and never block in it.
+- **What it does.** Each quantum waiting for the device ends `QuantumOutcome::DeviceFailed` and retires, `live()` falls to `0`, and `complete_gracefully()` and `kill_all_and_complete()` finish. The declaration is permanent. Quanta started after it still start, and each one that waits for the device ends `DeviceFailed`.
 - **Thread safety.** `declare_dead()` and `is_dead()` are thread safe and idempotent. The check must be `Send + Sync`.
 - **Kill on a live device.** A kill does not skip the wait: a quantum that holds work the device may still use stays held until the device answers or the pool is declared dead.
-- **Forced `complete()`.** It does not release waiting frames: a quantum waiting for the device when the graph is completed at once stays held with the pool, and `live()` stays above `0`. Declare the device dead and drain before `complete()`.
+- **Forced `complete()`.** It does not end these waits: a quantum waiting for the device when the graph is completed at once may never retire, and `live()` stays above `0`. Declare the device dead and drain before `complete()`.
 
 ## Shutdown
 
