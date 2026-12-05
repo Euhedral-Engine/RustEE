@@ -1411,7 +1411,7 @@ impl StreamSourceHandle {
     ///
     /// Returns `Err(frame)` untouched when the bounded queue is full or the source is finished or
     /// complete. A frame accepted while the source finishes is delivered before it ends; an enqueue racing a forced
-    /// [`complete`](LatticeSource::complete) may be accepted and then dropped with the queue.
+    /// [`complete`](LatticeSource::complete) may be accepted and stranded: it stays queued and never runs.
     #[inline]
     pub fn enqueue(&self, frame: FrameBox) -> Result<(), FrameBox> {
         if self.closed.load(Ordering::Acquire) || self.downstream.is_complete() {
