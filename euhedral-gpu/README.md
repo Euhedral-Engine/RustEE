@@ -274,6 +274,7 @@ impl Frame for Fill {
         let submitted = self
             .lanes
             .lane(LaneId(0))
+            .unwrap()
             .submit_marked_after(&[], |q| unsafe { q.memset(at, 7, 4) });
         // A marker comes back with the submission: offer the next frame behind it, or ask for a retirement.
         match submitted {

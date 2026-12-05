@@ -118,7 +118,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|err| format!("{err:?}"))?;
 
     // 2. Lanes: the timelines the graph's stages submit to.
-    let lanes = Arc::new(LanePool::new(vec![Arc::new(HostLane(QueueId::next()))]));
+    let lanes = Arc::new(LanePool::new(vec![Arc::new(HostLane(QueueId::next()))])?);
 
     // 3. StageGraph: build the per-request DAG and its retire callback.
     let mut spec = StageGraphSpec::new();
