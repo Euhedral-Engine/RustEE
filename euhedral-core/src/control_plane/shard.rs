@@ -855,22 +855,21 @@ fn update_clone(name: &str, clone: &ObjectClone, snapshot: Option<&CoreSnapshot>
 /// together, see [`close_clones`].
 fn close_clone(name: &str, clone: &ObjectClone, deadline: Instant) {
     close_workers(name, clone);
-    let stopped = workers_stopped(name, clone, deadline);
-    clear_clone(name, clone, deadline, stopped);
+    workers_stopped(name, clone, deadline);
+    clear_clone(name, clone, deadline);
 }
 
-/// Closes every clone, waits until `deadline` for all their workers to stop, and only then clears
-/// them, so that no worker is left to offer to a clone while it is cleared.
+/// Closes every clone, waits until `deadline` for all their workers to stop, and then clears
+/// each clone, whether or not every worker has stopped.
 fn close_clones(name: &str, clones: &[ObjectClone], deadline: Instant) {
     for clone in clones {
         close_workers(name, clone);
     }
-    let stopped: Vec<bool> = clones
-        .iter()
-        .map(|clone| workers_stopped(name, clone, deadline))
-        .collect();
-    for (clone, stopped) in clones.iter().zip(stopped) {
-        clear_clone(name, clone, deadline, stopped);
+    for clone in clones {
+        workers_stopped(name, clone, deadline);
+    }
+    for clone in clones {
+        clear_clone(name, clone, deadline);
     }
 }
 
@@ -881,25 +880,24 @@ fn close_workers(name: &str, clone: &ObjectClone) {
     }
 }
 
-/// Waits until `deadline` for the workers of a closed `clone` to stop; false if one has not.
-fn workers_stopped(name: &str, clone: &ObjectClone, deadline: Instant) -> bool {
+/// Waits until `deadline` for the workers of a closed `clone` to stop, and warns if one has not.
+fn workers_stopped(name: &str, clone: &ObjectClone, deadline: Instant) {
     let stopped = clone
         .liveness_registry()
         .is_none_or(|registry| registry.await_termination(deadline));
     if !stopped {
         log::warn!(
             target: name,
-            "timed out waiting for the workers of the clone on core {:?}; continuing shutdown",
+            "timed out waiting for the workers of the clone on core {:?}; clearing it anyway",
             clone.core()
         );
     }
-    stopped
 }
 
-/// Drops the frames a closed `clone` holds, if its workers `stopped`, and dumps its locks. Nothing
-/// can offer to a clone once every worker that routes to it has stopped, so one pass empties it.
-fn clear_clone(name: &str, clone: &ObjectClone, deadline: Instant, stopped: bool) {
-    if stopped && panic::catch_unwind(AssertUnwindSafe(|| clone.reset(deadline))).is_err() {
+/// Drops the frames a closed `clone` holds and dumps its locks. One pass empties it once the
+/// workers have stopped; a worker that has not stopped is drained around.
+fn clear_clone(name: &str, clone: &ObjectClone, deadline: Instant) {
+    if panic::catch_unwind(AssertUnwindSafe(|| clone.reset(deadline))).is_err() {
         log::error!(target: name, "failed to clear the clone on core {:?}", clone.core());
     }
     clone.dump_locks();

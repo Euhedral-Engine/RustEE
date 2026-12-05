@@ -612,17 +612,22 @@ impl ControlPlaneCache {
         }
     }
 
-    /// Drops every queued frame and restores full capacity, for a new trial once ingest is frozen.
-    /// Returns how many frames were dropped.
+    /// Drops every queued frame and restores full capacity, for a new trial once ingest is frozen
+    /// or for a closed clone. Frames leave the way a worker takes them, one at a time, skipping a
+    /// partition another consumer holds, so it is safe while workers run. Returns how many frames
+    /// were dropped.
     pub fn reset_for_next_trial(&self) -> u64 {
-        let cleared = self
-            .partitions
-            .iter()
-            .map(|partition| hold(partition).drain_all(drop))
-            .sum();
-        self.count.store(0, Ordering::Release);
+        let _hot = HotScope::enter();
+        let mut dropped = 0;
+        for partition in &self.partitions {
+            while let Some(frame) = take_one(partition, &mut |_| false) {
+                drop(frame);
+                dropped += 1;
+            }
+        }
+        self.count.fetch_sub(dropped as i64, Ordering::AcqRel);
         self.cap_factor.store(1.0f64.to_bits(), Ordering::Release);
-        cleared
+        dropped
     }
 
     /// Retires the cache: new frames fail, other caches stop stealing from it, its edge closes,

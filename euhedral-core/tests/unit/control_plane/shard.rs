@@ -63,22 +63,12 @@ impl LatticeReceiver for Gate {
 struct Shared {
     gate: Arc<Gate>,
     closed: AtomicBool,
+    /// Set to leave the worker held at the gate when a clone closes.
+    keep_held: AtomicBool,
     /// Runs once, when a clone first reports itself drained.
     on_drained: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Every clone made, so that nothing frees a clone's queues but the shard's own close.
     kept: Mutex<Vec<Arc<dyn CloneableObject>>>,
-    /// How many clears ran while a worker of some clone was still running.
-    cleared_with_running_workers: AtomicUsize,
-}
-
-impl Shared {
-    fn a_worker_runs(&self) -> bool {
-        self.kept.lock().unwrap().iter().any(|clone| {
-            clone
-                .liveness_registry()
-                .is_some_and(|registry| registry.workers().iter().any(|worker| worker.running))
-        })
-    }
 }
 
 /// A real fragment whose clones report to `shared`. Its worker runs only if `workers` is set; a clone's
@@ -138,11 +128,6 @@ impl CloneableObject for Held {
     }
 
     fn reset(&self, deadline: Instant) -> u64 {
-        if !self.template && self.shared.a_worker_runs() {
-            self.shared
-                .cleared_with_running_workers
-                .fetch_add(1, Ordering::AcqRel);
-        }
         self.inner.reset(deadline)
     }
 
@@ -158,7 +143,9 @@ impl CloneableObject for Held {
         self.inner.close();
         if !self.template {
             self.shared.closed.store(true, Ordering::Release);
-            self.shared.gate.open();
+            if !self.shared.keep_held.load(Ordering::Acquire) {
+                self.shared.gate.open();
+            }
         }
     }
 }
@@ -413,51 +400,22 @@ mod tests {
     }
 
     #[test]
-    fn the_shard_clears_no_clone_while_a_worker_of_another_runs() {
+    fn a_worker_that_never_stops_still_has_its_queue_drained() {
         let _turn = pinned_turn();
-        let allowed = euhedral_hardware_utils::affinity::base_mask();
-        let cores: Vec<(usize, usize)> = Topology::system()
-            .core_infos()
-            .iter()
-            .rev()
-            .filter_map(|core| {
-                Some((
-                    core.core,
-                    core.cpus.iter().find(|&cpu| allowed.contains(cpu))?,
-                ))
-            })
-            .take(2)
-            .collect();
-        let [first, second] = cores[..] else {
+        let Some(fixture) = Fixture::start(Duration::from_millis(50), true) else {
             return;
         };
-        let registry = UpstreamRegistry::new();
-        let directory = CacheDirectory::new(registry.clone(), Topology::system().clone());
-        let shared = Arc::<Shared>::default();
-        let template = Arc::new(Held {
-            inner: Arc::new(FragmentConfig::default()),
-            shared: shared.clone(),
-            workers: true,
-            template: true,
-        });
-        let span = first.0.max(second.0) + 1;
-        let shard = ControlPlaneShard::new(&directory, 0, "shard", template, PATIENCE, span);
-        let upstream = LatticeEdge::new(&registry, Default::default());
-        shard.start(None, &topology(1, &[first, second]), upstream);
-        wait_until("the priming", || !shard.is_rebalancing());
-        wait_until("both workers to run", || {
-            shared.kept.lock().unwrap().iter().all(|clone| {
-                clone
-                    .liveness_registry()
-                    .is_some_and(|registry| registry.workers().iter().any(|worker| worker.running))
-            })
-        });
+        let Fixture { shard, core, .. } = &fixture;
+        fixture.shared.keep_held.store(true, Ordering::Release);
+        let handle: Arc<dyn LatticeNode> = shard.state.lock().core_handles[*core].clone().unwrap();
+        fixture.hold_the_worker_and_queue_b(&handle);
 
+        // The worker stays in `A` past the close's deadline, and `B` waits behind it.
         shard.close();
-        assert_eq!(
-            shared.cleared_with_running_workers.load(Ordering::Acquire),
-            0,
-            "a clone was cleared while a worker was still running"
-        );
+        let gate_held = !fixture.shared.gate.timed_out.load(Ordering::Acquire);
+        let dropped = fixture.events.dropped.load(Ordering::Acquire);
+        fixture.shared.gate.open();
+        assert!(gate_held, "the worker was released before the close ended");
+        assert_eq!(dropped, 1, "the queued frame was not dropped");
     }
 }

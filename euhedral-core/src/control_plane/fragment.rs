@@ -692,11 +692,8 @@ impl CloneableObject for ControlPlaneFragment {
 
     /// Drops the cached frames and restores the batch cap. A running worker does it itself and
     /// also starts its policy, cycle and upstream queue over; this waits for it until `deadline`.
-    /// Returns the frames dropped, the buddy's included.
-    ///
-    /// # Panics
-    ///
-    /// If a running worker has not reset by `deadline`.
+    /// Returns the frames dropped, the buddy's included. A worker that has not reset by `deadline`
+    /// is left as it is, and the cache is drained the way a worker drains it.
     fn reset(&self, deadline: Instant) -> u64 {
         let _lifecycle = self.lock_lifecycle();
         let cleared = if self.running.load(Ordering::Acquire) {
@@ -709,13 +706,11 @@ impl CloneableObject for ControlPlaneFragment {
                 #[allow(clippy::disallowed_methods, reason = "LIFECYCLE(C25)")]
                 thread::park_timeout(RESET_POLL);
             }
-            assert!(
-                self.reset_completed.load(Ordering::Acquire) >= request,
-                "{}: timed out resetting the fragment on core {}",
-                self.name,
-                self.core
-            );
-            self.reset_cleared.load(Ordering::Acquire)
+            if self.reset_completed.load(Ordering::Acquire) >= request {
+                self.reset_cleared.load(Ordering::Acquire)
+            } else {
+                self.reset_shared_state()
+            }
         } else {
             self.reset_shared_state()
         };

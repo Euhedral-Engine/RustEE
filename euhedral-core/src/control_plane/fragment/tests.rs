@@ -651,7 +651,7 @@ fn a_running_worker_resets_itself() {
 }
 
 #[test]
-fn a_worker_that_cannot_reset_in_time_fails_the_reset() {
+fn a_worker_that_cannot_reset_in_time_is_left_and_the_cache_drained_without_it() {
     let Some(fixture) = Fixture::single() else {
         return;
     };
@@ -663,11 +663,8 @@ fn a_worker_that_cannot_reset_in_time_fails_the_reset() {
     });
 
     let deadline = Instant::now() + Duration::from_millis(20);
-    let reset = panic::catch_unwind(AssertUnwindSafe(|| fixture.fragment.reset(deadline)));
-
-    let message = reset.unwrap_err();
-    let message = message.downcast_ref::<String>().unwrap();
-    assert!(message.contains("timed out resetting"), "{message}");
+    fixture.fragment.reset(deadline);
+    assert_eq!(fixture.fragment.reset_completed.load(Ordering::Acquire), 0);
 }
 
 #[test]
