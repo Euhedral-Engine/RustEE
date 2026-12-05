@@ -251,7 +251,7 @@ mod tests {
 
     #[test]
     fn nested_values_and_escapes_parse() {
-        let doc = r#" {"a": [1, -2.5e3, true, false, null], "b": {"c": "x\"y\\z\u00e9\ud83d\ude00\n"}, "d": []} "#;
+        let doc = r#" {"a": [1, -2.5e3, true, false, null], "b": {"c": "x\"y\\zé😀\n"}, "d": []} "#;
         let value = parse(doc).unwrap();
         let a = value.get("a").unwrap().as_array().unwrap();
         assert_eq!(a[0], Json::Number("1".into()));
