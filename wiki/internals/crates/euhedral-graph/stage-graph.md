@@ -4,7 +4,7 @@
 
 ## Pooled Lock-Free `Run` State (`Owned<T>` & `TakeAllStack`)
 
-`StageGraph` recycles both its per-quantum `Run` state and its polymorphic graph frames (`Stage`, `Retry`, `Boundary`, `Completed`, `External`, `DeviceWork`, `HostWork`, `Retired`, `Retire`) through bounded `MpmcQueue` pools:
+`StageGraph` recycles both its per-quantum `Run` state and its polymorphic graph frames (`Stage`, `Retry`, `Boundary`, `Completed`, `External`, `TimelineWork`, `HostWork`, `Retired`, `Retire`) through bounded `MpmcQueue` pools:
 - Pool checkout retries `try_lock_consumers` up to `65,536` polls while `size_long() > 0` before allocating a fresh instance, sizing pools automatically to peak concurrency and no higher.
 - Inside a `Run`, mutable fields (`quantum: Owned<Option<Q>>`, per-incoming-edge `Owned<Option<Arrival>>` marker slots, per-stage output markers, fixed `ExternalEdge` `QuantumRef` pin slots, and `used_lanes` `AtomicU64` bitmasks -- using `Box<[AtomicU64]>` if a custom pool exceeds 64 lanes) are plain `Owned<T>` cells synchronized strictly by atomic counters:
   - `start(quantum, externals)` writes `quantum` and external pin slots *before* publishing root stage frames (`Release`).
