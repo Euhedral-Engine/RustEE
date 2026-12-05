@@ -704,7 +704,7 @@ impl CloneableObject for ControlPlaneFragment {
     ///
     /// # Panics
     ///
-    /// If a running worker has not reset by `deadline`.
+    /// Only if a worker that is still running has not reset by `deadline`.
     fn reset(&self, deadline: Instant) -> u64 {
         let _lifecycle = self.lock_lifecycle();
         let cleared = if self.running.load(Ordering::Acquire) {
@@ -719,7 +719,7 @@ impl CloneableObject for ControlPlaneFragment {
             }
             if self.reset_completed.load(Ordering::Acquire) >= request {
                 self.reset_cleared.load(Ordering::Acquire)
-            } else {
+            } else if self.running.load(Ordering::Acquire) {
                 assert!(
                     self.close_requested.load(Ordering::Acquire),
                     "{}: timed out resetting the fragment on core {}",
@@ -727,6 +727,8 @@ impl CloneableObject for ControlPlaneFragment {
                     self.core
                 );
                 self.reset_shared_state(true)
+            } else {
+                self.reset_shared_state(self.close_requested.load(Ordering::Acquire))
             }
         } else {
             self.reset_shared_state(self.close_requested.load(Ordering::Acquire))
