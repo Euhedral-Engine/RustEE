@@ -59,6 +59,7 @@ jobs:
       any: ${{ steps.merge.outputs.any || steps.affected.outputs.any }}
       everything: ${{ steps.merge.outputs.everything || steps.affected.outputs.everything }}
       args: ${{ steps.merge.outputs.args || steps.affected.outputs.args }}
+      crates: ${{ steps.merge.outputs.crates || steps.affected.outputs.crates }}
       miri: ${{ steps.merge.outputs.miri || steps.affected.outputs.miri }}
       miri_matrix: ${{ steps.merge.outputs.miri_matrix || steps.affected.outputs.miri_matrix }}
       euhedral_data_structures: ${{ steps.merge.outputs.euhedral_data_structures || steps.affected.outputs.euhedral_data_structures }}
@@ -210,6 +211,12 @@ jobs:
           rustc --version
           cargo --version
 
+      - name: Add the Windows target (gitea)
+        if: runner.os == 'Linux'
+        run: |
+          eval "$(mise env -s bash)"
+          rustup target add x86_64-pc-windows-gnu
+
       # Cheap, so it checks the whole workspace.
       - name: Format
         run: cargo fmt --all --check
@@ -221,6 +228,42 @@ jobs:
 
       - name: Clippy (production libraries, no dev features)
         run: cargo clippy --workspace --lib -- -D warnings
+
+      - name: Clippy, CUDA backend
+        env:
+          CRATES: ${{ needs.changes.outputs.crates }}
+        run: |
+          for crate in euhedral-memory euhedral-gpu; do
+            case " $CRATES " in
+              *" $crate "*) cargo clippy -p "$crate" --all-targets --features cuda -- -D warnings ;;
+            esac
+          done
+
+      # The Windows runners only build and test, so Windows-only code is linted here, for the target, with the flags above.
+      # euhedral-net's default features build a C library that needs a Windows C compiler: it is linted with the features
+      # that need none (the dead-code lint is off there, as the features that are off leave code unused).
+      - name: Clippy, Windows target
+        if: runner.os == 'Linux'
+        env:
+          CRATES: ${{ needs.changes.outputs.crates }}
+        run: |
+          packages=()
+          net=false
+          for crate in $CRATES; do
+            if [ "$crate" = euhedral-net ]; then net=true; else packages+=(-p "$crate"); fi
+          done
+          if [ "${#packages[@]}" -gt 0 ]; then
+            cargo clippy --target x86_64-pc-windows-gnu "${packages[@]}" --all-targets -- -D warnings
+          fi
+          cargo clippy --target x86_64-pc-windows-gnu --workspace --exclude euhedral-net --lib -- -D warnings
+          for crate in euhedral-memory euhedral-gpu; do
+            case " $CRATES " in
+              *" $crate "*) cargo clippy --target x86_64-pc-windows-gnu -p "$crate" --all-targets --features cuda -- -D warnings ;;
+            esac
+          done
+          if [ "$net" = true ]; then
+            cargo clippy --target x86_64-pc-windows-gnu -p euhedral-net --no-default-features --features http2 --all-targets -- -D warnings -A dead_code
+          fi
 
       # Each distinct package set, profile, feature set and RUSTFLAGS is its own build, so every later step would compile
       # its own. This step builds each once, with the arguments the steps below use, and those only run the test binaries
@@ -305,15 +348,11 @@ jobs:
       # runners have no card, so only the Gitea pipeline's `device` job runs them on one, and fails on a skip.
       - name: CUDA backend (euhedral-memory)
         if: needs.changes.outputs.euhedral_memory == 'true'
-        run: |
-          cargo clippy -p euhedral-memory --all-targets --features cuda -- -D warnings
-          cargo test -p euhedral-memory --features cuda
+        run: cargo test -p euhedral-memory --features cuda
 
       - name: CUDA backend (euhedral-gpu)
         if: needs.changes.outputs.euhedral_gpu == 'true'
-        run: |
-          cargo clippy -p euhedral-gpu --all-targets --features cuda -- -D warnings
-          cargo test -p euhedral-gpu --features cuda
+        run: cargo test -p euhedral-gpu --features cuda
 
       - name: Cancel the run (gitea)
         if: failure()
@@ -338,6 +377,7 @@ jobs:
       ARBITER_EST: "600"
       LINT_PACKAGES: ${{ needs.changes.outputs.lint_packages }}
       LINT_CRATES: ${{ needs.changes.outputs.lint_crates }}
+      ANY: ${{ needs.changes.outputs.any }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -363,7 +403,16 @@ jobs:
           rustc --version
           cargo --version
 
+      - name: Add the Windows target (gitea)
+        if: runner.os == 'Linux'
+        run: |
+          eval "$(mise env -s bash)"
+          rustup target add x86_64-pc-windows-gnu
+
+      # The `workspace` job runs format, the production-library clippy and the lock scanner over the whole workspace whenever
+      # it runs (`any` is true), so they are not repeated here then.
       - name: Format
+        if: needs.changes.outputs.any != 'true'
         run: cargo fmt --all --check
 
       - name: Clippy
@@ -372,6 +421,7 @@ jobs:
           cargo clippy "${packages[@]}" --all-targets -- -D warnings
 
       - name: Clippy (production libraries, no dev features)
+        if: needs.changes.outputs.any != 'true'
         run: |
           read -ra packages <<<"$LINT_PACKAGES"
           cargo clippy "${packages[@]}" --lib -- -D warnings
@@ -384,7 +434,29 @@ jobs:
             esac
           done
 
+      - name: Clippy, Windows target
+        if: runner.os == 'Linux'
+        run: |
+          packages=()
+          net=false
+          for crate in $LINT_CRATES; do
+            if [ "$crate" = euhedral-net ]; then net=true; else packages+=(-p "$crate"); fi
+          done
+          if [ "${#packages[@]}" -gt 0 ]; then
+            cargo clippy --target x86_64-pc-windows-gnu "${packages[@]}" --all-targets -- -D warnings
+            if [ "$ANY" != true ]; then cargo clippy --target x86_64-pc-windows-gnu "${packages[@]}" --lib -- -D warnings; fi
+          fi
+          for crate in euhedral-memory euhedral-gpu; do
+            case " $LINT_CRATES " in
+              *" $crate "*) cargo clippy --target x86_64-pc-windows-gnu -p "$crate" --all-targets --features cuda -- -D warnings ;;
+            esac
+          done
+          if [ "$net" = true ]; then
+            cargo clippy --target x86_64-pc-windows-gnu -p euhedral-net --no-default-features --features http2 --all-targets -- -D warnings -A dead_code
+          fi
+
       - name: Workspace lock scanner
+        if: needs.changes.outputs.any != 'true'
         run: cargo test -p euhedral-core --test lock_scanner
 
       - name: Compile the loom builds
@@ -401,53 +473,19 @@ jobs:
         if: runner.os == 'Linux'
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --no-deps --workspace
-
-      - name: Cancel the run (gitea)
-        if: failure()
-        env:
-          PATH: /usr/bin:/bin
-          GITEA_TOKEN: ${{ github.token }}
-          RUN_URL: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          curl -fsS --max-time 30 -X POST -H "Authorization: token $GITEA_TOKEN" "$RUN_URL/cancel"
-
-  # A lint-only change is linted on Windows too, natively (no tests there): Windows-only code, and a stray doc comment in a
-  # Windows-only file, are never seen by the Linux run.
-  windows-check:
-    needs: changes
-    if: needs.changes.outputs.lint_any == 'true'
-    runs-on: arbiter-windows
-    defaults:
-      run:
-        shell: bash
-    env:
-      LINT_PACKAGES: ${{ needs.changes.outputs.lint_packages }}
-      LINT_CRATES: ${{ needs.changes.outputs.lint_crates }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Install the toolchain pinned in mise.toml (gitea)
-        run: |
-          mise install rust >/dev/null
-          mise exec -- rustc --version
-          mise exec -- cargo --version
-
-      - name: Clippy
         run: |
           read -ra packages <<<"$LINT_PACKAGES"
-          mise exec -- cargo clippy "${packages[@]}" --all-targets -- -D warnings
+          cargo doc --no-deps "${packages[@]}"
           for crate in euhedral-memory euhedral-gpu; do
             case " $LINT_CRATES " in
-              *" $crate "*) mise exec -- cargo clippy -p "$crate" --all-targets --features cuda -- -D warnings ;;
+              *" $crate "*) cargo doc --no-deps -p "$crate" --features cuda ;;
             esac
           done
 
       - name: Cancel the run (gitea)
         if: failure()
         env:
+          PATH: /usr/bin:/bin
           GITEA_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
@@ -1004,7 +1042,7 @@ jobs:
   # Always runs, and fails only if a job failed or was cancelled: a job skipped because no crate it covers was affected
   # counts as success. This is the one check to require on a branch.
   ci-ok:
-    needs: [changes, workflows, workspace, lint, windows-check, check-repo, bazel, abort-bazel, device, miri-build, miri, windows-workspace, windows-bazel]
+    needs: [changes, workflows, workspace, lint, check-repo, bazel, abort-bazel, device, miri-build, miri, windows-workspace, windows-bazel]
     if: always()
     runs-on: arbiter-docker
     env:

@@ -296,7 +296,7 @@ class Twins(unittest.TestCase):
             self.assertIn(job, GITHUB["jobs"])
 
     def test_the_jobs_that_exist_in_one_file_only(self):
-        self.assertEqual(set(GITEA["jobs"]) - set(GITHUB["jobs"]), {"workflows", "check-repo", "device", "windows-workspace", "windows-bazel", "abort-bazel", "windows-check"})
+        self.assertEqual(set(GITEA["jobs"]) - set(GITHUB["jobs"]), {"workflows", "check-repo", "device", "windows-workspace", "windows-bazel", "abort-bazel"})
         self.assertEqual(set(GITHUB["jobs"]) - set(GITEA["jobs"]), {"bazel-windows"})
 
     def test_a_forge_only_step_is_in_its_own_forge(self):
@@ -683,7 +683,7 @@ class Gitea(unittest.TestCase):
     def test_a_lint_only_change_runs_lint_checks_and_no_test_job(self):
         # A lint-only change publishes `lint_*` outputs, `any` false and no crate output: only the lint jobs read the
         # former. They run fmt, clippy, the lock scanner and compiles, and no test, Miri, Bazel or device command.
-        for doc, lint_jobs in ((GITEA, {"lint", "windows-check"}), (GITHUB, {"lint"})):
+        for doc, lint_jobs in ((GITEA, {"lint"}), (GITHUB, {"lint"})):
             for job, body in doc["jobs"].items():
                 if job == "changes":
                     continue
@@ -756,7 +756,6 @@ class Gitea(unittest.TestCase):
             "workflows": {"if", "runs-on", "env", "steps"},
             "workspace": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "lint": {"needs", "if", "runs-on", "defaults", "env", "steps"},
-            "windows-check": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "check-repo": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "bazel": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "device": {"needs", "if", "runs-on", "defaults", "env", "steps"},
@@ -772,7 +771,6 @@ class Gitea(unittest.TestCase):
             "workflows": "github.event_name == 'pull_request'",
             "workspace": "needs.changes.outputs.any == 'true'",
             "lint": "needs.changes.outputs.lint_any == 'true'",
-            "windows-check": "needs.changes.outputs.lint_any == 'true'",
             "check-repo": "needs.changes.outputs.any == 'true'",
             "bazel": "needs.changes.outputs.any == 'true'",
             "device": "needs.changes.outputs.euhedral_memory == 'true' || needs.changes.outputs.euhedral_gpu == 'true'",
@@ -884,7 +882,7 @@ class Gitea(unittest.TestCase):
             "workspace": "arbiter-docker-unconfined", "lint": "arbiter-docker-unconfined",
             "miri-build": "arbiter-docker-unconfined", "miri": "arbiter-docker-unconfined", "device": "arbiter-gpu",
             "check-repo": "arbiter-docker", "bazel": "arbiter-docker-bazel",
-            "windows-workspace": WINDOWS_LABEL, "windows-bazel": WINDOWS_LABEL, "windows-check": WINDOWS_LABEL,
+            "windows-workspace": WINDOWS_LABEL, "windows-bazel": WINDOWS_LABEL,
         }
         self.assertEqual({j: b["runs-on"] for j, b in local_jobs(GITEA).items()}, expected)
 
@@ -923,6 +921,7 @@ class Gitea(unittest.TestCase):
         # the `cargo clippy` lines of the CUDA steps dropped.
         linux_only = {
             "Format", "Clippy", "Clippy (production libraries, no dev features)", "Workspace lock scanner",
+            "Clippy, CUDA backend", "Clippy, Windows target", "Add the Windows target (gitea)",
             "Source-invariant stress tests in release (euhedral-core)",
             "Source-invariant stress tests in release (euhedral-graph)",
         }
@@ -1019,17 +1018,59 @@ class Gitea(unittest.TestCase):
         self.assertEqual(out.strip(), "")
         # affected.py reads the diff of tracked files only, so an untracked clone is never a changed file.
 
-    def test_the_windows_check_lints_natively_with_the_linux_flags(self):
-        # The real MSVC target is linted by the Windows runner itself: no cross target, no extra compiler.
-        windows = "\n".join(runs(GITEA, "windows-check"))
-        linux = "\n".join(runs(GITEA, "lint"))
-        self.assertNotIn("cargo check", windows)
-        self.assertNotIn("--target", windows)
-        self.assertNotIn("zig", windows + linux)
-        self.assertNotIn("mingw", windows + linux)
-        for flags in ('"${packages[@]}" --all-targets -- -D warnings',
-                      '-p "$crate" --all-targets --features cuda -- -D warnings'):
-            self.assertIn(f"cargo clippy {flags}", windows)
+    def test_no_windows_job_lints_and_the_windows_target_is_linted_on_linux(self):
+        # The Windows jobs only build and test; Windows-only code is linted by clippy for the Windows target on Linux, with
+        # the flags of the Linux clippy and no cross C compiler (euhedral-net's default features need one, so it is linted
+        # with the features that need none).
+        self.assertNotIn("windows-check", GITEA["jobs"])
+        for job in ("windows-workspace", "windows-bazel"):
+            self.assertNotIn("clippy", "\n".join(runs(GITEA, job)))
+        target = "--target x86_64-pc-windows-gnu"
+        net = "-p euhedral-net --no-default-features --features http2 --all-targets -- -D warnings -A dead_code"
+        for doc, job, variable in ((GITEA, "workspace", "CRATES"), (GITHUB, "workspace", "CRATES"),
+                                   (GITEA, "lint", "LINT_CRATES"), (GITHUB, "lint", "LINT_CRATES")):
+            step = next(s for s in steps(doc, job) if s.get("name") == "Clippy, Windows target")
+            self.assertEqual(step.get("if"), "runner.os == 'Linux'")
+            command = step["run"]
+            for flags in (f'cargo clippy {target} "${{packages[@]}}" --all-targets -- -D warnings',
+                          f'cargo clippy {target} -p "$crate" --all-targets --features cuda -- -D warnings',
+                          f"cargo clippy {target} {net}"):
+                self.assertIn(flags, command, (job, flags))
+            self.assertIn(f"for crate in ${variable}; do", command)
+            self.assertNotIn("zig", command)
+            self.assertNotIn("mingw", command)
+        for doc in (GITEA, GITHUB):
+            # Every package is linted for the target on every run: the workspace job's libraries, the lint job's packages.
+            workspace = next(s for s in steps(doc, "workspace") if s.get("name") == "Clippy, Windows target")["run"]
+            self.assertIn(f"cargo clippy {target} --workspace --exclude euhedral-net --lib -- -D warnings", workspace)
+            lint = next(s for s in steps(doc, "lint") if s.get("name") == "Clippy, Windows target")["run"]
+            self.assertIn(f'cargo clippy {target} "${{packages[@]}}" --lib -- -D warnings', lint)
+        gitea_install = [s for job in ("workspace", "lint") for s in steps(GITEA, job) if s.get("name") == "Add the Windows target (gitea)"]
+        self.assertEqual([s["run"].splitlines()[-1] for s in gitea_install], ["rustup target add x86_64-pc-windows-gnu"] * 2)
+        for job in ("workspace", "lint"):
+            install = next(s for s in steps(GITHUB, job) if (s.get("name") or "").startswith("Install the toolchain"))
+            self.assertIn(f"--component clippy {target}\n", install["run"], job)
+
+    def test_the_lint_job_repeats_nothing_the_workspace_job_runs(self):
+        # `lint` runs when only comments changed (`lint_any`), and also beside `workspace`: format, the production-library
+        # clippy and the lock scanner cover the whole workspace there, so they run in `lint` only when `any` is false.
+        for doc in (GITEA, GITHUB):
+            workspace = {s.get("name") for s in steps(doc, "workspace")}
+            for s in steps(doc, "lint"):
+                if s.get("name") in {"Format", "Clippy (production libraries, no dev features)", "Workspace lock scanner"}:
+                    self.assertIn(s["name"], workspace)
+                    self.assertEqual(s.get("if"), "needs.changes.outputs.any != 'true'", s["name"])
+
+    def test_the_cuda_clippy_runs_in_its_own_step_before_the_test_builds(self):
+        for doc in (GITEA, GITHUB):
+            names = [s.get("name") for s in steps(doc, "workspace")]
+            clippy = names.index("Clippy, CUDA backend")
+            self.assertLess(clippy, names.index("Test"))
+            for s in steps(doc, "workspace"):
+                if (s.get("name") or "").startswith("CUDA backend"):
+                    self.assertNotIn("clippy", s["run"], s["name"])
+            self.assertIn("cargo clippy -p \"$crate\" --all-targets --features cuda -- -D warnings",
+                          steps(doc, "workspace")[clippy]["run"])
 
     def test_the_linux_workspace_job_builds_each_flag_set_once_before_it_runs_them(self):
         job_steps = GITEA["jobs"]["workspace"]["steps"]
@@ -1050,7 +1091,15 @@ class Gitea(unittest.TestCase):
         for doc in (GITEA, GITHUB):
             step = next(s for s in steps(doc, "lint") if s.get("name") == "Rustdoc")
             self.assertEqual(step["env"], {"RUSTDOCFLAGS": "-D warnings"})
-            self.assertEqual(step["run"], "cargo doc --no-deps --workspace")
+            # Only the packages of the change, and the CUDA backend's documentation for the two crates that have one.
+            self.assertEqual(step["run"], '''read -ra packages <<<"$LINT_PACKAGES"
+cargo doc --no-deps "${packages[@]}"
+for crate in euhedral-memory euhedral-gpu; do
+  case " $LINT_CRATES " in
+    *" $crate "*) cargo doc --no-deps -p "$crate" --features cuda ;;
+  esac
+done
+''')
             self.assertNotIn("continue-on-error", step)
 
     def test_rustdoc_is_the_last_lint_step_so_it_hides_no_other_result(self):
