@@ -3729,11 +3729,14 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Drop for GraphSte
             return;
         }
         if self.stranded {
-            // Plain only if no work of the quantum is left on the timeline.
-            let held = self
-                .holds
-                .is_some_and(|m| !run.core.runtime.lanes.reached(m));
-            if held || run.unreached_markers().next().is_some() {
+            // Plain only if no work of the quantum is left on the timeline; a query that panics counts as work left.
+            let left = catch_unwind(AssertUnwindSafe(|| {
+                self.holds
+                    .is_some_and(|m| !run.core.runtime.lanes.reached(m))
+                    || run.unreached_markers().next().is_some()
+            }))
+            .unwrap_or(true);
+            if left {
                 mem::forget(run);
             }
             return;

@@ -109,6 +109,8 @@ impl<S: Stream, T: Send + 'static> std::fmt::Debug for Parcel<S, T> {
 pub struct Continuation<S: Stream, T: Send + 'static> {
     lanes: Arc<LanePool>,
     parcel: Option<Parcel<S, T>>,
+    /// The pool let the frame go unrun.
+    stranded: bool,
 }
 
 impl<S: Stream, T: Send + 'static> Continuation<S, T> {
@@ -118,6 +120,7 @@ impl<S: Stream, T: Send + 'static> Continuation<S, T> {
             Self {
                 lanes,
                 parcel: Some(parcel),
+                stranded: false,
             },
         )
     }
@@ -172,6 +175,10 @@ impl<S: Stream, T: Send + 'static> Frame for Continuation<S, T> {
 }
 
 impl<S: Stream, T: Send + 'static> Deferrable for Continuation<S, T> {
+    fn stranded(&mut self) {
+        self.stranded = true;
+    }
+
     fn wait(&self) -> Option<Wait> {
         self.parcel.as_ref().map(|parcel| Wait::Timeline {
             timeline: usize::from(parcel.stream.lane().0),
@@ -187,15 +194,19 @@ impl<S: Stream, T: Send + 'static> Deferrable for Continuation<S, T> {
 }
 
 impl<S: Stream, T: Send + 'static> Drop for Continuation<S, T> {
-    /// A continuation that never ran (its pool was completed and its source dropped, or its pool was gone) goes to
+    /// A continuation that never ran (its pool was completed, or its pool was gone) goes to
     /// its dead-letter handle in a fresh frame that carries no handle: the handler runs on a lattice worker, and a
     /// handler that drops its letter drops the stream there and sends nothing again. A handle whose queue completed
-    /// leaks the letter. Without a handle the parcel is dropped here.
+    /// leaks the letter. Without a handle the parcel is dropped here, unless the pool let the frame go unrun while its
+    /// retirement has not arrived: dropping the stream waits for the device, so the parcel is leaked.
     fn drop(&mut self) {
         let Some(mut parcel) = self.parcel.take() else {
             return;
         };
         let Some(handle) = parcel.dead_letters.take() else {
+            if self.stranded && !parcel.slot.arrived() {
+                std::mem::forget(parcel);
+            }
             return;
         };
         let letter = Self::frame(self.lanes.clone(), 0, parcel);
@@ -244,8 +255,8 @@ pub fn retire_pool_spec<S: Stream, T: Send + 'static>(
 /// A continuation behind a fault of another lane never gets its callback: the user's health check finds the fault and
 /// calls [`LanePool::declare_dead`], and the continuation runs with [`POISONED_STATUS`], which
 /// [`Stream::confirm_retired`] reports as [`GpuError::DeclaredDead`]. A continuation that never runs because its pool
-/// was completed (what is queued stays until the pool drops) or dropped goes to `dead_letters`, whose handler runs on
-/// a lattice worker; without a handle it is dropped. **Dropping a submitter is a shutdown call** (it waits for the
+/// was completed or dropped goes to `dead_letters`, whose handler runs on
+/// a lattice worker; without a handle it is dropped, or leaked if the pool let it go unrun before its retirement arrived. **Dropping a submitter is a shutdown call** (it waits for the
 /// device): it is never dropped in the driver's callback. If the dead-letter queue is completed before the work it
 /// covers, the continuation is leaked. A device already poisoned when this is called continues with
 /// [`POISONED_STATUS`] at once. Thread safe.
