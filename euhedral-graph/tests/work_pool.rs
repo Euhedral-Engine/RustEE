@@ -41,7 +41,7 @@ enum Ev {
     Finally(u64),
 }
 
-/// A frame whose wait the test answers: a stream wait is over once the gauge reaches the marker, a deadline once
+/// A frame whose wait the test answers: a timeline wait is over once the gauge reaches the marker, a deadline once
 /// the clock reaches it.
 struct Job {
     id: u64,
@@ -80,13 +80,13 @@ impl Deferrable for Job {
     fn is_ready(&self, now: Instant) -> bool {
         match self.wait {
             None => !self.never_ready,
-            Some(Wait::Stream { marker, .. }) => marker <= self.gauge.load(Ordering::Acquire),
+            Some(Wait::Timeline { marker, .. }) => marker <= self.gauge.load(Ordering::Acquire),
             Some(Wait::Until(at)) => now >= at,
         }
     }
 }
 
-/// The shared pieces of a test: the stream gauge, the event channel and the frame serials.
+/// The shared pieces of a test: the timeline gauge, the event channel and the frame serials.
 struct Kit {
     gauge: Gauge,
     events: Sender<Ev>,
@@ -125,13 +125,13 @@ impl Kit {
         self.frame_with_switch(id, wait).0
     }
 
-    fn spec(&self, partitions: usize, streams: usize, clock: Clock) -> WorkPoolSpec<u64, Job> {
+    fn spec(&self, partitions: usize, timelines: usize, clock: Clock) -> WorkPoolSpec<u64, Job> {
         let (gauge, events, serials) = (
             self.gauge.clone(),
             self.events.clone(),
             self.serials.clone(),
         );
-        WorkPoolSpec::new(partitions, streams, clock, move |recycler| {
+        WorkPoolSpec::new(partitions, timelines, clock, move |recycler| {
             let (gauge, events, serials) = (gauge.clone(), events.clone(), serials.clone());
             let make_recycler = recycler;
             FrameFactory::without_origin(
@@ -211,20 +211,20 @@ struct Rig {
 }
 
 impl Rig {
-    fn new(partitions: usize, streams: usize) -> Self {
-        Self::build(partitions, streams, |_, spec| spec)
+    fn new(partitions: usize, timelines: usize) -> Self {
+        Self::build(partitions, timelines, |_, spec| spec)
     }
 
     fn build(
         partitions: usize,
-        streams: usize,
+        timelines: usize,
         tune: impl FnOnce(&Kit, WorkPoolSpec<u64, Job>) -> WorkPoolSpec<u64, Job>,
     ) -> Self {
         let kit = Kit::new();
         let step = StepClock::new();
         let clock = Clock::stepped(step.clone());
-        let pool =
-            WorkPool::unattached(tune(&kit, kit.spec(partitions, streams, clock.clone()))).unwrap();
+        let pool = WorkPool::unattached(tune(&kit, kit.spec(partitions, timelines, clock.clone())))
+            .unwrap();
         let trace = Trace::default();
         let sinks: Vec<_> = pool.sources().iter().map(|_| Sink::new(&trace)).collect();
         for (source, sink) in pool.sources().iter().zip(&sinks) {
@@ -253,8 +253,11 @@ impl Rig {
     }
 }
 
-fn stream(marker: u64) -> Option<Wait> {
-    Some(Wait::Stream { stream: 0, marker })
+fn timeline(marker: u64) -> Option<Wait> {
+    Some(Wait::Timeline {
+        timeline: 0,
+        marker,
+    })
 }
 
 #[test]
@@ -274,16 +277,16 @@ fn a_frame_offered_to_a_partition_comes_out_of_that_partitions_source_only() {
 fn ready_frames_come_out_in_offer_order() {
     let rig = Rig::new(1, 1);
     for id in [4, 1, 3, 2] {
-        rig.pool.offer(0, rig.kit.frame(id, stream(0))).unwrap();
+        rig.pool.offer(0, rig.kit.frame(id, timeline(0))).unwrap();
     }
     rig.request(0);
     assert_eq!(rig.sinks[0].ids(), [4, 1, 3, 2]);
 }
 
 #[test]
-fn a_frame_on_a_stream_is_held_until_the_frame_says_its_wait_is_over() {
+fn a_frame_on_a_timeline_is_held_until_the_frame_says_its_wait_is_over() {
     let rig = Rig::new(1, 2);
-    rig.pool.offer(0, rig.kit.frame(1, stream(5))).unwrap();
+    rig.pool.offer(0, rig.kit.frame(1, timeline(5))).unwrap();
     rig.request(0);
     assert!(rig.sinks[0].ids().is_empty(), "the marker is not reached");
     rig.kit.gauge.store(4, Ordering::Release);
@@ -298,11 +301,11 @@ fn a_frame_on_a_stream_is_held_until_the_frame_says_its_wait_is_over() {
 }
 
 #[test]
-fn a_stream_heap_releases_by_marker_and_stops_at_the_first_frame_not_ready() {
+fn a_timeline_heap_releases_by_marker_and_stops_at_the_first_frame_not_ready() {
     let rig = Rig::new(1, 1);
     for (id, marker) in [(30, 3), (10, 1), (20, 2)] {
         rig.pool
-            .offer(0, rig.kit.frame(id, stream(marker)))
+            .offer(0, rig.kit.frame(id, timeline(marker)))
             .unwrap();
     }
     rig.kit.gauge.store(2, Ordering::Release);
@@ -332,7 +335,7 @@ fn a_deadline_frame_comes_out_when_the_clock_reaches_it() {
 #[test]
 fn a_visit_releases_the_waiting_frames_before_the_queue_front() {
     let rig = Rig::new(1, 1);
-    rig.pool.offer(0, rig.kit.frame(1, stream(1))).unwrap();
+    rig.pool.offer(0, rig.kit.frame(1, timeline(1))).unwrap();
     rig.request(0);
     rig.pool.offer(0, rig.kit.frame(2, None)).unwrap();
     rig.kit.gauge.store(1, Ordering::Release);
@@ -362,7 +365,7 @@ fn the_readiness_check_runs_once_per_request_between_the_waiting_frames_and_the_
             }
         })
     });
-    rig.pool.offer(0, rig.kit.frame(1, stream(1))).unwrap();
+    rig.pool.offer(0, rig.kit.frame(1, timeline(1))).unwrap();
     rig.request(0);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(
@@ -406,7 +409,7 @@ fn a_pull_never_runs_the_readiness_check() {
 #[test]
 fn without_a_readiness_check_the_visit_is_the_same_minus_that_step() {
     let rig = Rig::new(1, 1);
-    rig.pool.offer(0, rig.kit.frame(1, stream(1))).unwrap();
+    rig.pool.offer(0, rig.kit.frame(1, timeline(1))).unwrap();
     rig.request(0);
     rig.pool.offer(0, rig.kit.frame(2, None)).unwrap();
     rig.kit.gauge.store(1, Ordering::Release);
@@ -434,7 +437,7 @@ fn a_pull_stops_before_the_frame_the_stop_names_and_leaves_it() {
 #[test]
 fn a_pull_does_not_go_past_a_waiting_frame_the_stop_names() {
     let rig = Rig::new(1, 1);
-    rig.pool.offer(0, rig.kit.frame(1, stream(1))).unwrap();
+    rig.pool.offer(0, rig.kit.frame(1, timeline(1))).unwrap();
     rig.request(0);
     rig.kit.gauge.store(1, Ordering::Release);
     rig.pool.offer(0, rig.kit.frame(2, None)).unwrap();
@@ -478,7 +481,7 @@ fn an_unattached_pool_attaches_nothing_and_its_sources_yield_the_same_frames_by_
 #[test]
 fn a_killed_frame_at_a_heap_top_goes_out_for_do_finally() {
     let rig = Rig::new(1, 1);
-    let (frame, kill) = rig.kit.frame_with_switch(1, stream(9));
+    let (frame, kill) = rig.kit.frame_with_switch(1, timeline(9));
     rig.pool.offer(0, frame).unwrap();
     rig.request(0);
     assert!(rig.sinks[0].ids().is_empty(), "held while alive");
@@ -522,9 +525,9 @@ fn a_killed_frame_under_a_top_that_is_not_due_leaves_when_it_reaches_the_top() {
 fn an_offer_after_complete_hands_the_frame_back_untouched() {
     let rig = Rig::new(2, 1);
     rig.pool.complete();
-    let frame = rig.kit.frame(3, stream(1));
+    let frame = rig.kit.frame(3, timeline(1));
     let back = rig.pool.offer(1, frame).unwrap_err();
-    assert_eq!((back.id, back.wait), (3, stream(1)));
+    assert_eq!((back.id, back.wait), (3, timeline(1)));
     assert!(rig.kit.seen.try_recv().is_err(), "no lifecycle method ran");
     rig.request(1);
     assert!(rig.sinks[1].ids().is_empty());
@@ -539,10 +542,10 @@ fn an_offer_to_a_partition_out_of_range_hands_the_frame_back_untouched() {
 }
 
 #[test]
-fn an_offer_naming_a_stream_the_pool_does_not_have_hands_the_frame_back_untouched() {
+fn an_offer_naming_a_timeline_the_pool_does_not_have_hands_the_frame_back_untouched() {
     let rig = Rig::new(1, 2);
-    let wait = Some(Wait::Stream {
-        stream: 2,
+    let wait = Some(Wait::Timeline {
+        timeline: 2,
         marker: 1,
     });
     let back = rig.pool.offer(0, rig.kit.frame(3, wait)).unwrap_err();
@@ -553,8 +556,8 @@ fn an_offer_naming_a_stream_the_pool_does_not_have_hands_the_frame_back_untouche
             0,
             rig.kit.frame(
                 4,
-                Some(Wait::Stream {
-                    stream: 1,
+                Some(Wait::Timeline {
+                    timeline: 1,
                     marker: 0,
                 }),
             ),
@@ -884,7 +887,7 @@ fn ordered(partitions: usize) -> Rig {
 #[test]
 fn an_ordered_pool_holds_frames_behind_a_front_that_is_not_ready() {
     let rig = ordered(1);
-    rig.pool.offer(0, rig.kit.frame(1, stream(1))).unwrap();
+    rig.pool.offer(0, rig.kit.frame(1, timeline(1))).unwrap();
     rig.pool.offer(0, rig.kit.frame(2, None)).unwrap();
     rig.request(0);
     assert!(
@@ -896,7 +899,7 @@ fn an_ordered_pool_holds_frames_behind_a_front_that_is_not_ready() {
 #[test]
 fn an_ordered_front_that_is_not_ready_holds_only_its_own_partition() {
     let rig = ordered(2);
-    rig.pool.offer(0, rig.kit.frame(1, stream(1))).unwrap();
+    rig.pool.offer(0, rig.kit.frame(1, timeline(1))).unwrap();
     rig.pool.offer(0, rig.kit.frame(2, None)).unwrap();
     rig.pool.offer(1, rig.kit.frame(3, None)).unwrap();
     rig.request(0);
@@ -908,7 +911,7 @@ fn an_ordered_front_that_is_not_ready_holds_only_its_own_partition() {
 #[test]
 fn an_ordered_front_goes_out_once_ready_and_the_frames_behind_follow_in_offer_order() {
     let rig = ordered(1);
-    rig.pool.offer(0, rig.kit.frame(1, stream(1))).unwrap();
+    rig.pool.offer(0, rig.kit.frame(1, timeline(1))).unwrap();
     for id in [2, 3] {
         rig.pool.offer(0, rig.kit.frame(id, None)).unwrap();
     }
@@ -925,7 +928,7 @@ fn an_ordered_front_goes_out_once_ready_and_the_frames_behind_follow_in_offer_or
 #[test]
 fn an_ordered_killed_front_goes_out_at_once_for_do_finally() {
     let rig = ordered(1);
-    let (front, kill) = rig.kit.frame_with_switch(1, stream(9));
+    let (front, kill) = rig.kit.frame_with_switch(1, timeline(9));
     rig.pool.offer(0, front).unwrap();
     rig.pool.offer(0, rig.kit.frame(2, None)).unwrap();
     rig.request(0);
@@ -959,7 +962,7 @@ fn an_ordered_pool_runs_the_readiness_check_while_its_front_waits() {
             emit(TypedFrame::new(FrameHeader::new(99), job));
         })
     });
-    rig.pool.offer(0, rig.kit.frame(1, stream(1))).unwrap();
+    rig.pool.offer(0, rig.kit.frame(1, timeline(1))).unwrap();
     rig.request(0);
     rig.request(0);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -969,7 +972,7 @@ fn an_ordered_pool_runs_the_readiness_check_while_its_front_waits() {
 #[test]
 fn an_ordered_pull_checks_the_front_before_the_callers_stop() {
     let rig = ordered(1);
-    rig.pool.offer(0, rig.kit.frame(1, stream(1))).unwrap();
+    rig.pool.offer(0, rig.kit.frame(1, timeline(1))).unwrap();
     rig.pool.offer(0, rig.kit.frame(2, None)).unwrap();
     let source = &rig.pool.sources()[0];
     let mut pulled = Vec::new();
@@ -1008,7 +1011,7 @@ fn an_ordered_readiness_check_that_readies_the_front_sends_it_and_the_frames_beh
         spec.with_ordered()
             .with_readiness(move |_, _| gauge.store(1, Ordering::Release))
     });
-    rig.pool.offer(0, rig.kit.frame(1, stream(1))).unwrap();
+    rig.pool.offer(0, rig.kit.frame(1, timeline(1))).unwrap();
     rig.pool.offer(0, rig.kit.frame(2, None)).unwrap();
     rig.request(0);
     assert_eq!(rig.sinks[0].ids(), [1, 2]);

@@ -18,7 +18,7 @@ cuda = ["euhedral-memory/cuda"]
 
 [dependencies]
 euhedral-core = { path = "../euhedral-core" }
-# `DeviceQueue`, `Marker`, and `LanePool`: streams are device lanes and retirement is a completion.
+# `Timeline`, `Marker`, and `LanePool`: streams are device lanes and retirement is a completion.
 euhedral-graph = { path = "../euhedral-graph", default-features = false }
 # The driver, the device and the allocations that kernels and copies use.
 euhedral-memory = { path = "../euhedral-memory", default-features = false }

@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use euhedral_gpu::cuda::{CudaGpu, CudaStream};
 use euhedral_gpu::{Gpu, Stream, StreamOptions};
-use euhedral_graph::{DeviceQueue, RetireSlot};
+use euhedral_graph::{RetireSlot, Timeline};
 
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 
@@ -48,7 +48,7 @@ static COUNTING: Counting = Counting;
 
 /// Arms a retirement into each of `slots`, and waits (from the device, with a marker after them) until the driver has
 /// run every callback.
-fn round(stream: &mut CudaStream, queue: &Arc<dyn DeviceQueue>, slots: &[Arc<RetireSlot>]) {
+fn round(stream: &mut CudaStream, queue: &Arc<dyn Timeline>, slots: &[Arc<RetireSlot>]) {
     for slot in slots {
         stream.arm_retirement_into(slot).unwrap();
     }

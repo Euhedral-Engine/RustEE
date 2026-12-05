@@ -1,4 +1,4 @@
-//! Device lanes and markers (the upstream Java `LanePool`).
+//! Lanes and markers (the upstream Java `LanePool`).
 
 use std::fmt;
 use std::num::NonZeroU64;
@@ -11,7 +11,7 @@ use crate::retire_slot::RetireSlot;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct LaneId(pub u16);
 
-/// The identity of a [`DeviceQueue`], unique in the process. It is opaque: a queue draws one with
+/// The identity of a [`Timeline`], unique in the process. It is opaque: a queue draws one with
 /// [`QueueId::next`] when it is made and stamps it on the [`Marker`]s it makes, so a marker can be
 /// told from one of another queue even when their lanes and values coincide.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -41,10 +41,10 @@ impl fmt::Display for QueueId {
     }
 }
 
-/// A point on a lane's timeline: the lane's work up to `value` (a Vulkan timeline-semaphore value;
+/// A point on a lane's timeline: the lane's work up to `value` (the backend's counter value;
 /// for an event-based backend, the index of an event the lane recorded). Copyable; querying it never blocks.
 ///
-/// A marker names the queue that made it (`queue`, from [`DeviceQueue::id`]) as well as the lane
+/// A marker names the queue that made it (`queue`, from [`Timeline::id`]) as well as the lane
 /// and value, so a marker of another queue is never mistaken for one of this pool: a pool does not
 /// reach it, and a backend refuses to wait for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -60,20 +60,19 @@ impl Marker {
     }
 }
 
-/// A device queue that runs its submissions in order: a Vulkan queue with a timeline semaphore, a
-/// stream of a device backend with an event ring, a fixed-function hardware engine behind a session, or a fake.
+/// A timeline that runs its submissions in order: a backend queue with a completion counter, a backend
+/// ring of recorded events, a fixed-function engine behind a session, or a fake.
 ///
 /// Submitting is technology-specific and lives in the adapter that owns the queue; what is generic
-/// is the query. An adapter's submit takes the [`Marker`]s its work must wait for on the device and
+/// is the query. An adapter's submit takes the [`Marker`]s its work must wait for on the timeline and
 /// returns the marker of the new work.
-pub trait DeviceQueue: Send + Sync + fmt::Debug {
+pub trait Timeline: Send + Sync + fmt::Debug {
     /// This queue's identity, stamped on its markers. Draw it once, with [`QueueId::next`].
     fn id(&self) -> QueueId;
 
-    /// The highest value whose work has completed. One cheap query (`vkGetSemaphoreCounterValue`,
-    /// `cuEventQuery`); never blocks.
+    /// The highest value whose work has completed. One cheap query; never blocks.
     ///
-    /// Whoever waits on a marker needs this to advance past the markers of a faulted device as well (a backend does,
+    /// Whoever waits on a marker needs this to advance past the markers of a faulted timeline as well (a backend does,
     /// by reporting them claimed): a value that stays behind a marker for good leaves that wait unanswered.
     fn completed(&self) -> u64;
 
@@ -152,7 +151,7 @@ impl std::error::Error for ControlError {}
 /// What a caller asks of a lane it joins and retires: ordering behind another lane's marker, and a retirement.
 /// Java's `GpuStream.await`, `notifyRetired` and `confirmRetired`.
 pub trait LaneControl: Send + Sync {
-    /// Later work on this lane waits, on the device, for `marker` of a lane of its pool. The host does not wait. A
+    /// Later work on this lane waits, on the timeline, for `marker` of a lane of its pool. The host does not wait. A
     /// marker of a queue that is not one of this lane's pool is `Err(Invalid)`, never treated as done.
     fn await_marker(&self, marker: Marker) -> Result<(), ControlError>;
 
@@ -160,24 +159,24 @@ pub trait LaneControl: Send + Sync {
     /// calls [`RetireSlot::arrive`] with its status, which marks the retirement arrived and does nothing else. The lane holds a clone of `slot` until then.
     fn notify_retired(&self, slot: &Arc<RetireSlot>) -> Result<(), ControlError>;
 
-    /// Settles a retirement's `status`: the device failure behind it, or `None`. Never panics, takes no claim.
+    /// Settles a retirement's `status`: the timeline failure behind it, or `None`. Never panics, takes no claim.
     fn confirm_retired(&self, status: i32) -> Option<ControlError>;
 }
 
-/// The device lanes of a process: a numbered set of queues, their markers and the failure domains they belong to.
+/// The lanes of a process: a numbered set of queues, their markers and the failure domains they belong to.
 ///
 /// A marker names the queue and lane that issued it; [`reached`](Self::reached) says whether its work completed. Which
 /// lane a piece of work goes to is the caller's choice.
 ///
-/// The pool is typed over its lane: with the default `dyn DeviceQueue` a lane is only the query side; a pool of a
+/// The pool is typed over its lane: with the default `dyn Timeline` a lane is only the query side; a pool of a
 /// backend's shared lane type gives the caller the lane itself to submit to ([`lane`](Self::lane)).
-pub struct LanePool<L: DeviceQueue + ?Sized = dyn DeviceQueue> {
+pub struct LanePool<L: Timeline + ?Sized = dyn Timeline> {
     lanes: Vec<Arc<L>>,
     /// The failure domains of the lanes, each once; lanes that give none share one the pool made.
     domains: Vec<Arc<FailureDomain>>,
 }
 
-impl<L: DeviceQueue + ?Sized> fmt::Debug for LanePool<L> {
+impl<L: Timeline + ?Sized> fmt::Debug for LanePool<L> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LanePool")
             .field("lanes", &self.lanes.len())
@@ -187,19 +186,19 @@ impl<L: DeviceQueue + ?Sized> fmt::Debug for LanePool<L> {
 
 impl LanePool {
     /// A pool over `lanes`; [`LaneId`] `i` is `lanes[i]`. Panics with no lanes or more than 64.
-    pub fn new(lanes: Vec<Arc<dyn DeviceQueue>>) -> Self {
+    pub fn new(lanes: Vec<Arc<dyn Timeline>>) -> Self {
         Self::typed(lanes)
     }
 }
 
-impl<L: DeviceQueue + Sized + 'static> LanePool<L> {
-    /// The query side of this pool: the same lanes as `dyn DeviceQueue`, for what only reads them without submitting.
+impl<L: Timeline + Sized + 'static> LanePool<L> {
+    /// The query side of this pool: the same lanes as `dyn Timeline`, for what only reads them without submitting.
     /// Made once, at set-up.
     pub fn as_queues(&self) -> Arc<LanePool> {
         let lanes = self
             .lanes
             .iter()
-            .map(|lane| lane.clone() as Arc<dyn DeviceQueue>)
+            .map(|lane| lane.clone() as Arc<dyn Timeline>)
             .collect();
         Arc::new(LanePool {
             lanes,
@@ -208,7 +207,7 @@ impl<L: DeviceQueue + Sized + 'static> LanePool<L> {
     }
 }
 
-impl<L: DeviceQueue + ?Sized> LanePool<L> {
+impl<L: Timeline + ?Sized> LanePool<L> {
     /// A pool over lanes of one type; [`LaneId`] `i` is `lanes[i]`. Panics with no lanes or more than 64.
     pub fn typed(lanes: Vec<Arc<L>>) -> Self {
         assert!(
@@ -274,8 +273,8 @@ impl<L: DeviceQueue + ?Sized> LanePool<L> {
             .is_some_and(|queue| queue.id() == marker.queue && queue.completed() >= marker.value)
     }
 
-    /// Whether no lane has marked work in flight: every lane's [`completed`](DeviceQueue::completed) has reached its
-    /// [`issued`](DeviceQueue::issued) marker. A moment of this reading is not a hold: a lane may submit the next instant.
+    /// Whether no lane has marked work in flight: every lane's [`completed`](Timeline::completed) has reached its
+    /// [`issued`](Timeline::issued) marker. A moment of this reading is not a hold: a lane may submit the next instant.
     /// Work a lane has submitted but not yet marked is not seen.
     pub fn idle(&self) -> bool {
         self.lanes.iter().all(|q| q.completed() >= q.issued())
@@ -289,7 +288,7 @@ impl<L: DeviceQueue + ?Sized> LanePool<L> {
 /// builds is immutable.
 #[derive(Debug, Default)]
 pub struct LanePoolBuilder {
-    lanes: Vec<Option<Arc<dyn DeviceQueue>>>,
+    lanes: Vec<Option<Arc<dyn Timeline>>>,
 }
 
 impl LanePoolBuilder {
@@ -310,7 +309,7 @@ impl LanePoolBuilder {
     }
 
     /// Puts `queue` at a reserved `lane`. Panics if the lane was not reserved or is already set.
-    pub fn set(&mut self, lane: LaneId, queue: Arc<dyn DeviceQueue>) {
+    pub fn set(&mut self, lane: LaneId, queue: Arc<dyn Timeline>) {
         let slot = self
             .lanes
             .get_mut(usize::from(lane.0))

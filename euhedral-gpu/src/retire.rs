@@ -173,8 +173,8 @@ impl<S: Stream, T: Send + 'static> Frame for Continuation<S, T> {
 
 impl<S: Stream, T: Send + 'static> Deferrable for Continuation<S, T> {
     fn wait(&self) -> Option<Wait> {
-        self.parcel.as_ref().map(|parcel| Wait::Stream {
-            stream: usize::from(parcel.stream.lane().0),
+        self.parcel.as_ref().map(|parcel| Wait::Timeline {
+            timeline: usize::from(parcel.stream.lane().0),
             marker: parcel.issued,
         })
     }

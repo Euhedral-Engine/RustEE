@@ -9,8 +9,8 @@ use euhedral_core::frames::{Frame, FrameBox, TypedFrame};
 /// Where a frame waits, and the key that orders it there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wait {
-    /// Behind `marker` on device stream `stream` (an index below the pool's stream count).
-    Stream { stream: usize, marker: u64 },
+    /// Behind `marker` on timeline `timeline` (an index below the pool's timeline count).
+    Timeline { timeline: usize, marker: u64 },
     /// Until `Instant`.
     ///
     /// A killed frame that waits behind an earlier deadline goes out only when that deadline is reached, and holds
@@ -22,7 +22,7 @@ pub enum Wait {
 pub trait Deferrable: Frame {
     /// Where the frame waits while its wait is not over; `None` for a frame that never waits.
     ///
-    /// Within one heap, a frame that is not ready must have no frame below it that is: the stream's frames by marker
+    /// Within one heap, a frame that is not ready must have no frame below it that is: the timeline's frames by marker
     /// value, the deadline heap's by time. It does not change while the frame is held.
     fn wait(&self) -> Option<Wait>;
 
@@ -56,31 +56,31 @@ impl<K: Ord, F> Ord for ByKey<K, F> {
     }
 }
 
-/// The frames of one partition that wait: one heap per device stream and one by time. Plain state of one owner.
+/// The frames of one partition that wait: one heap per timeline and one by time. Plain state of one owner.
 pub(super) struct Deferred<F> {
-    streams: Box<[BinaryHeap<ByKey<u64, F>>]>,
+    timelines: Box<[BinaryHeap<ByKey<u64, F>>]>,
     deadlines: BinaryHeap<ByKey<Instant, F>>,
 }
 
 impl<F: Deferrable> Deferred<F> {
-    pub(super) fn new(streams: usize) -> Self {
+    pub(super) fn new(timelines: usize) -> Self {
         Self {
-            streams: (0..streams).map(|_| BinaryHeap::new()).collect(),
+            timelines: (0..timelines).map(|_| BinaryHeap::new()).collect(),
             deadlines: BinaryHeap::new(),
         }
     }
 
-    /// Holds `frame` in the heap `wait` names. The stream must be one this holds (checked when the frame is offered).
+    /// Holds `frame` in the heap `wait` names. The timeline must be one this holds (checked when the frame is offered).
     pub(super) fn defer(&mut self, frame: TypedFrame<F>, wait: Wait) {
         match wait {
-            Wait::Stream { stream, marker } => {
-                self.streams[stream].push(ByKey { key: marker, frame });
+            Wait::Timeline { timeline, marker } => {
+                self.timelines[timeline].push(ByKey { key: marker, frame });
             }
             Wait::Until(at) => self.deadlines.push(ByKey { key: at, frame }),
         }
     }
 
-    /// Hands `out` the frames at the heap tops that are ready or killed, streams first, until `limit` frames, or a
+    /// Hands `out` the frames at the heap tops that are ready or killed, timelines first, until `limit` frames, or a
     /// top for which `stop` is true. Reports how many, and whether `stop` ended the release.
     pub(super) fn release(
         &mut self,
@@ -90,7 +90,7 @@ impl<F: Deferrable> Deferred<F> {
         out: &mut dyn FnMut(TypedFrame<F>),
     ) -> (u64, bool) {
         let mut total = 0;
-        for heap in &mut self.streams {
+        for heap in &mut self.timelines {
             let (released, stopped) = release_from(heap, now, limit - total, stop, out);
             total += released;
             if stopped {

@@ -6,10 +6,10 @@ runs on a lattice worker once it is ready. Thread safe.
 | Type | What it is |
 |---|---|
 | `WorkPool<D, F>` | The partitions and their frames. `attached` joins every partition to a lattice; `unattached` leaves the sources to the caller. `offer`, `offer_by_hash`, `take_frame`, `complete`. A `FrameSink` too. |
-| `WorkPoolSpec<D, F>` | Partition count, stream count, `Clock`, frame factory, optional frame capacity and readiness check. |
+| `WorkPoolSpec<D, F>` | Partition count, timeline count, `Clock`, frame factory, optional frame capacity and readiness check. |
 | `WorkSource<F>` | One partition: its queue, its waiting frames and its `offer`. The `LatticeSource` that serves it. |
 | `Deferrable` | What a frame implements to wait: `wait()` says on what, `is_ready(now)` says when the wait is over. |
-| `Wait` | `Stream { stream, marker }` (a device stream's marker) or `Until(Instant)` (a deadline). |
+| `Wait` | `Timeline { timeline, marker }` (a timeline's marker) or `Until(Instant)` (a deadline). |
 
 A frame that is ready runs on a worker, in the order offered. A frame that waits is held until `is_ready` is true;
 no order is kept between waiting frames. A killed frame is sent to a worker so its `do_finally` runs; one that waits
@@ -23,7 +23,7 @@ front goes out at once, so a frame that holds what its wait still guards must ca
 `offer_by_hash` queues a frame on the partition its routing hash picks (the high half of the hash times the partition count), so the same hash always picks the same partition. As a `FrameSink`, the pool takes a frame of its own type by its hash and hands back any other frame.
 
 `offer` hands the frame back untouched (nothing of it runs) when the pool is complete, the partition does not exist,
-or the frame waits on a stream the pool does not have. `complete` refuses all further work and completes the
+or the frame waits on a timeline the pool does not have. `complete` refuses all further work and completes the
 sources. It drains and drops nothing: frames still held stay until the pool is dropped.
 
 ```rust,no_run

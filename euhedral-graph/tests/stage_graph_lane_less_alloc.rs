@@ -16,8 +16,9 @@ use euhedral_core::frames::{Failure, FrameBox};
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_graph::{
-    Clock, DEFAULT_RETRY_BACKSTOP, DeviceQueue, EdgeKind, GraphRuntime, LanePool, QuantumOutcome,
-    QueueId, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageId, StageSpec, Submitted,
+    Clock, DEFAULT_RETRY_BACKSTOP, EdgeKind, GraphRuntime, LanePool, QuantumOutcome, QueueId,
+    Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageId, StageSpec, Submitted,
+    Timeline,
 };
 
 thread_local! {
@@ -63,7 +64,7 @@ fn assert_counting_allocator_live() {
 #[derive(Debug)]
 struct IdleLane(QueueId);
 
-impl DeviceQueue for IdleLane {
+impl Timeline for IdleLane {
     fn id(&self) -> QueueId {
         self.0
     }
@@ -148,7 +149,7 @@ struct Harness {
 /// root (`2 mod 3`).
 fn build_graph() -> Harness {
     let pool = Arc::new(LanePool::new(vec![
-        Arc::new(IdleLane(QueueId::next())) as Arc<dyn DeviceQueue>
+        Arc::new(IdleLane(QueueId::next())) as Arc<dyn Timeline>
     ]));
     let queue = MpscQueue::<FrameBox>::bounded(1024);
     let frames = queue.consumer();

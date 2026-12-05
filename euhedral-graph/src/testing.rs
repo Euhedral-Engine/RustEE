@@ -1,5 +1,5 @@
-//! Fakes for tests of code that submits to device lanes (feature `testing`): [`FakeDevice`], an in-order fake
-//! device queue on a timeline (the wall clock, or a [`StepClock`] the test sets), and [`StageHarness`], which
+//! Fakes for tests of code that submits to lanes (feature `testing`): [`FakeTimeline`], an in-order fake
+//! timeline, reading time from the wall clock or from a [`StepClock`] the test sets, and [`StageHarness`], which
 //! calls a [`Stage`](crate::Stage)'s hooks without a graph.
 
 #![allow(
@@ -11,14 +11,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::lanes::{DeviceQueue, FailureDomain, LaneId, LanePool, Marker, QueueId};
+use crate::lanes::{FailureDomain, LaneId, LanePool, Marker, QueueId, Timeline};
 
 mod stage;
 
 pub use stage::{GateEvent, HarnessRun, PassGate, StageHarness};
 
-/// A clock a test owns: it stands still until the test sets it. A [`FakeDevice`] pool built with
-/// [`FakeDevice::pool_stepped`] reads its time from one, so what has completed depends on what the
+/// A clock a test owns: it stands still until the test sets it. A [`FakeTimeline`] pool built with
+/// [`FakeTimeline::pool_stepped`] reads its time from one, so what has completed depends on what the
 /// test did, not on how fast the machine ran.
 #[derive(Debug, Default)]
 pub struct StepClock {
@@ -59,11 +59,11 @@ enum TimeSource {
     Stepped(Arc<StepClock>),
 }
 
-/// A fake device queue: submissions run in order, each after the queue's earlier work and after the
+/// A fake timeline queue: submissions run in order, each after the queue's earlier work and after the
 /// markers it waits for (on any lane of its pool), taking its given cost. A query is one comparison
 /// with the pool's clock (the wall clock, or a [`StepClock`]); nothing waits.
 #[derive(Debug)]
-pub struct FakeDevice {
+pub struct FakeTimeline {
     id: QueueId,
     name: String,
     lane: LaneId,
@@ -82,10 +82,10 @@ struct Timelines {
     domain: Arc<FailureDomain>,
 }
 
-impl FakeDevice {
+impl FakeTimeline {
     /// A pool of fake lanes named `names` (lane i is `names[i]`), sharing one timeline so that
     /// cross-lane waits work.
-    pub fn pool(names: &[&str]) -> (Arc<LanePool>, Vec<Arc<FakeDevice>>) {
+    pub fn pool(names: &[&str]) -> (Arc<LanePool>, Vec<Arc<FakeTimeline>>) {
         Self::pool_on(names, TimeSource::Wall(Instant::now()))
     }
 
@@ -94,11 +94,11 @@ impl FakeDevice {
     pub fn pool_stepped(
         names: &[&str],
         clock: &Arc<StepClock>,
-    ) -> (Arc<LanePool>, Vec<Arc<FakeDevice>>) {
+    ) -> (Arc<LanePool>, Vec<Arc<FakeTimeline>>) {
         Self::pool_on(names, TimeSource::Stepped(clock.clone()))
     }
 
-    fn pool_on(names: &[&str], time: TimeSource) -> (Arc<LanePool>, Vec<Arc<FakeDevice>>) {
+    fn pool_on(names: &[&str], time: TimeSource) -> (Arc<LanePool>, Vec<Arc<FakeTimeline>>) {
         let ids: Vec<QueueId> = names.iter().map(|_| QueueId::next()).collect();
         let timelines = Arc::new(Timelines {
             time,
@@ -106,11 +106,11 @@ impl FakeDevice {
             done_at: Mutex::new(vec![Vec::new(); names.len()]),
             domain: FailureDomain::new(),
         });
-        let devices: Vec<Arc<FakeDevice>> = names
+        let timelines: Vec<Arc<FakeTimeline>> = names
             .iter()
             .enumerate()
             .map(|(i, name)| {
-                Arc::new(FakeDevice {
+                Arc::new(FakeTimeline {
                     id: ids[i],
                     name: (*name).to_owned(),
                     lane: LaneId(u16::try_from(i).expect("at most 64 lanes")),
@@ -118,11 +118,11 @@ impl FakeDevice {
                 })
             })
             .collect();
-        let queues = devices
+        let queues = timelines
             .iter()
-            .map(|d| d.clone() as Arc<dyn DeviceQueue>)
+            .map(|d| d.clone() as Arc<dyn Timeline>)
             .collect();
-        (Arc::new(LanePool::new(queues)), devices)
+        (Arc::new(LanePool::new(queues)), timelines)
     }
 
     pub fn lane(&self) -> LaneId {
@@ -208,7 +208,7 @@ impl FakeDevice {
     }
 }
 
-impl DeviceQueue for FakeDevice {
+impl Timeline for FakeTimeline {
     fn id(&self) -> QueueId {
         self.id
     }
@@ -238,56 +238,56 @@ mod tests {
 
     #[test]
     fn work_runs_in_order_each_after_its_cost() {
-        let (pool, devices) = FakeDevice::pool(&["compute"]);
-        let first = devices[0].submit(Duration::from_millis(50), &[]);
-        let second = devices[0].submit(Duration::from_millis(50), &[]);
+        let (pool, timelines) = FakeTimeline::pool(&["compute"]);
+        let first = timelines[0].submit(Duration::from_millis(50), &[]);
+        let second = timelines[0].submit(Duration::from_millis(50), &[]);
         assert_eq!((first.value, second.value), (1, 2));
         assert!(!pool.reached(first), "nothing is done at once");
         let (a, b) = (
-            devices[0].done_at_ns(first).unwrap(),
-            devices[0].done_at_ns(second).unwrap(),
+            timelines[0].done_at_ns(first).unwrap(),
+            timelines[0].done_at_ns(second).unwrap(),
         );
         assert!(b >= a + 50_000_000, "in order, each after its cost");
     }
 
     #[test]
     fn a_wait_on_another_lane_orders_behind_its_marker() {
-        let (_pool, devices) = FakeDevice::pool(&["transfer", "compute"]);
-        let transferred = devices[0].submit(Duration::from_millis(40), &[]);
-        let computed = devices[1].submit(Duration::from_millis(1), &[transferred]);
+        let (_pool, timelines) = FakeTimeline::pool(&["transfer", "compute"]);
+        let transferred = timelines[0].submit(Duration::from_millis(40), &[]);
+        let computed = timelines[1].submit(Duration::from_millis(1), &[transferred]);
         assert!(
-            devices[1].done_at_ns(computed).unwrap()
-                >= devices[0].done_at_ns(transferred).unwrap() + 1_000_000
+            timelines[1].done_at_ns(computed).unwrap()
+                >= timelines[0].done_at_ns(transferred).unwrap() + 1_000_000
         );
     }
 
     #[test]
     fn zero_cost_work_with_no_waits_is_reached_at_once() {
-        let (pool, devices) = FakeDevice::pool(&["copy"]);
-        let marker = devices[0].submit(Duration::ZERO, &[]);
+        let (pool, timelines) = FakeTimeline::pool(&["copy"]);
+        let marker = timelines[0].submit(Duration::ZERO, &[]);
         assert!(pool.reached(marker));
     }
 
     #[test]
     fn a_stepped_pool_completes_work_only_when_its_clock_reaches_it() {
         let clock = StepClock::new();
-        let (pool, devices) = FakeDevice::pool_stepped(&["a", "b"], &clock);
-        let first = devices[0].submit(Duration::from_millis(5), &[]);
-        let behind = devices[0].submit(Duration::from_millis(5), &[]);
-        let other = devices[1].submit(Duration::from_millis(2), &[first]);
-        assert_eq!(devices[0].done_at_ns(first), Some(5_000_000));
-        assert_eq!(devices[0].done_at_ns(behind), Some(10_000_000));
-        assert_eq!(devices[1].done_at_ns(other), Some(7_000_000));
+        let (pool, timelines) = FakeTimeline::pool_stepped(&["a", "b"], &clock);
+        let first = timelines[0].submit(Duration::from_millis(5), &[]);
+        let behind = timelines[0].submit(Duration::from_millis(5), &[]);
+        let other = timelines[1].submit(Duration::from_millis(2), &[first]);
+        assert_eq!(timelines[0].done_at_ns(first), Some(5_000_000));
+        assert_eq!(timelines[0].done_at_ns(behind), Some(10_000_000));
+        assert_eq!(timelines[1].done_at_ns(other), Some(7_000_000));
         assert!(!pool.reached(first), "real time does not complete it");
-        assert_eq!(devices[0].until_done(first), Duration::from_millis(5));
+        assert_eq!(timelines[0].until_done(first), Duration::from_millis(5));
         clock.advance_to(5_000_000);
         assert!(pool.reached(first) && !pool.reached(behind) && !pool.reached(other));
-        assert_eq!(devices[0].until_done(first), Duration::ZERO);
+        assert_eq!(timelines[0].until_done(first), Duration::ZERO);
         clock.advance_to(10_000_000);
         assert!(pool.reached(behind) && pool.reached(other));
         // A submission now starts at the clock's time.
-        let late = devices[1].submit(Duration::from_millis(1), &[]);
-        assert_eq!(devices[1].done_at_ns(late), Some(11_000_000));
+        let late = timelines[1].submit(Duration::from_millis(1), &[]);
+        assert_eq!(timelines[1].done_at_ns(late), Some(11_000_000));
     }
 
     #[test]
@@ -312,12 +312,12 @@ mod tests {
     #[test]
     fn the_next_completion_is_the_earliest_one_after_a_time_on_any_lane() {
         let clock = StepClock::new();
-        let (_pool, devices) = FakeDevice::pool_stepped(&["a", "b"], &clock);
-        assert_eq!(devices[0].next_done_after_ns(0), None);
-        devices[0].submit(Duration::from_nanos(30), &[]);
-        devices[0].submit(Duration::from_nanos(30), &[]);
-        devices[1].submit(Duration::from_nanos(45), &[]);
-        let next = |after| devices[1].next_done_after_ns(after);
+        let (_pool, timelines) = FakeTimeline::pool_stepped(&["a", "b"], &clock);
+        assert_eq!(timelines[0].next_done_after_ns(0), None);
+        timelines[0].submit(Duration::from_nanos(30), &[]);
+        timelines[0].submit(Duration::from_nanos(30), &[]);
+        timelines[1].submit(Duration::from_nanos(45), &[]);
+        let next = |after| timelines[1].next_done_after_ns(after);
         assert_eq!(next(0), Some(30));
         assert_eq!(next(29), Some(30));
         assert_eq!(next(30), Some(45), "completing at the time is not after it");

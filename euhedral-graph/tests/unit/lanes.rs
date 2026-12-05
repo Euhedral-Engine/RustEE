@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 #[derive(Debug)]
 struct Idle(QueueId);
 
-impl DeviceQueue for Idle {
+impl Timeline for Idle {
     fn id(&self) -> QueueId {
         self.0
     }
@@ -28,7 +28,7 @@ struct Counting {
     completed: std::sync::atomic::AtomicU64,
 }
 
-impl DeviceQueue for Counting {
+impl Timeline for Counting {
     fn id(&self) -> QueueId {
         self.id
     }
@@ -51,12 +51,12 @@ impl DeviceQueue for Counting {
 struct OfDomain(QueueId, Arc<FailureDomain>);
 
 impl OfDomain {
-    fn on(domain: &Arc<FailureDomain>) -> Arc<dyn DeviceQueue> {
+    fn on(domain: &Arc<FailureDomain>) -> Arc<dyn Timeline> {
         Arc::new(Self(QueueId::next(), domain.clone()))
     }
 }
 
-impl DeviceQueue for OfDomain {
+impl Timeline for OfDomain {
     fn id(&self) -> QueueId {
         self.0
     }
@@ -139,7 +139,7 @@ fn a_pool_is_idle_when_every_lane_reached_what_it_issued() {
 fn pool(lanes: usize) -> LanePool {
     LanePool::new(
         (0..lanes)
-            .map(|_| Arc::new(Idle(QueueId::next())) as Arc<dyn DeviceQueue>)
+            .map(|_| Arc::new(Idle(QueueId::next())) as Arc<dyn Timeline>)
             .collect(),
     )
 }
@@ -181,8 +181,8 @@ fn a_built_pool_holds_each_reserved_lane_at_its_id() {
     let a = builder.reserve(2);
     let b = builder.reserve(3);
     assert_eq!((a, b), (LaneId(0), LaneId(2)));
-    let queues: Vec<Arc<dyn DeviceQueue>> = (0..5)
-        .map(|_| Arc::new(Idle(QueueId::next())) as Arc<dyn DeviceQueue>)
+    let queues: Vec<Arc<dyn Timeline>> = (0..5)
+        .map(|_| Arc::new(Idle(QueueId::next())) as Arc<dyn Timeline>)
         .collect();
     // Set out of order: ids, not call order, place a queue.
     for i in [3usize, 0, 4, 1, 2] {

@@ -18,8 +18,8 @@ use euhedral_gpu::{
     Args, CompileOptions, Gpu, GpuError, Module, SharedLanes, Stream, StreamOptions,
     StreamPriority, open_shared_lanes,
 };
-use euhedral_graph::testing::{FakeDevice, StepClock};
-use euhedral_graph::{ControlError, DeviceQueue, LaneControl, LaneId, LanePool};
+use euhedral_graph::testing::{FakeTimeline, StepClock};
+use euhedral_graph::{ControlError, LaneControl, LaneId, LanePool, Timeline};
 
 type FakeLane = <<FakeGpu as Gpu>::Stream as Stream>::Lane;
 
@@ -182,7 +182,7 @@ fn an_item_behind_a_foreign_marker_waits_for_it_and_the_lane_refuses_that_marker
     let work = work_pool::<FakeLane>(1, || {});
     // A lane of another backend: its marker completes when the test steps the clock.
     let clock = StepClock::new();
-    let (foreign, devices) = FakeDevice::pool_stepped(&["foreign"], &clock);
+    let (foreign, devices) = FakeTimeline::pool_stepped(&["foreign"], &clock);
     let marker = devices[0].submit(Duration::from_millis(5), &[]);
     assert!(matches!(
         lanes.pool.lane(LaneId(0)).await_marker(marker),
@@ -223,7 +223,7 @@ fn the_high_priority_lane_is_opened_with_high_priority() {
     )
     .unwrap();
     let priority =
-        |lane: u16| gpu.lane_priority(DeviceQueue::id(lanes.pool.lane(LaneId(lane)).as_ref()));
+        |lane: u16| gpu.lane_priority(Timeline::id(lanes.pool.lane(LaneId(lane)).as_ref()));
     assert_eq!(priority(0), Some(FAKE_GREATEST_PRIORITY));
     assert_eq!(priority(1), Some(0));
 }

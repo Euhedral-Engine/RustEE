@@ -4,7 +4,7 @@
 
 ## Out-of-Order Execution, In-Order Conclusion (`Sequencer`)
 
-Frames that wait for a device marker or a deadline are held by a [`WorkPool`](work-pool.md). Order between quanta, or between frames of different routing hashes, is not kept by the pool or the stage graph: put a `Sequencer` after the work when the results must conclude in offer order.
+Frames that wait for a timeline marker or a deadline are held by a [`WorkPool`](work-pool.md). Order between quanta, or between frames of different routing hashes, is not kept by the pool or the stage graph: put a `Sequencer` after the work when the results must conclude in offer order.
 
 [`Sequencer`](../../../euhedral-graph/src/sequencer.rs) takes items in admission order from any thread and never refuses one. Frames may execute in any order on any worker. The conclusion callback sees them in admission order. It must be non-blocking (typically it offers the next frame).
 

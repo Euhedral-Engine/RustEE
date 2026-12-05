@@ -24,9 +24,9 @@ use euhedral_core::frames::{Failure, FrameBox};
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_data_structures::queues::{Consumer, MpmcQueue, Multi, Producer};
 use euhedral_graph::{
-    Clock, DEFAULT_RETRY_BACKSTOP, DeviceQueue, EdgeKind, ExternalEdge, GraphRuntime, LaneId,
-    LanePool, Marker, QuantumOutcome, QueueId, Stage, StageCx, StageError, StageGraph,
-    StageGraphSpec, StageId, StageSpec, Submitted,
+    Clock, DEFAULT_RETRY_BACKSTOP, EdgeKind, ExternalEdge, GraphRuntime, LaneId, LanePool, Marker,
+    QuantumOutcome, QueueId, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageId,
+    StageSpec, Submitted, Timeline,
 };
 
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
@@ -90,7 +90,7 @@ struct HandLane {
     completed: AtomicU64,
 }
 
-impl DeviceQueue for HandLane {
+impl Timeline for HandLane {
     fn id(&self) -> QueueId {
         self.id
     }
@@ -226,7 +226,7 @@ fn quanta_reuse_pools_single_threaded_and_across_8_workers() {
     let pool = Arc::new(LanePool::new(
         hands
             .iter()
-            .map(|h| h.clone() as Arc<dyn DeviceQueue>)
+            .map(|h| h.clone() as Arc<dyn Timeline>)
             .collect(),
     ));
     let queue = MpmcQueue::<FrameBox>::bounded(4096);

@@ -17,7 +17,7 @@ use euhedral_gpu::{
     POISONED_STATUS, RetireError, RetirePool, RetireTicket, Stream, StreamOptions,
     open_shared_lanes, retire_into, retire_into_with, retire_pool_spec,
 };
-use euhedral_graph::{ControlError, DeviceQueue, LaneControl, LaneId, LanePool, QueueId, WorkPool};
+use euhedral_graph::{ControlError, LaneControl, LaneId, LanePool, QueueId, Timeline, WorkPool};
 
 mod common;
 #[path = "common/inbox.rs"]
@@ -468,7 +468,7 @@ fn takes_out_of_a_stranded_continuation(arrived: bool) {
 /// A queue that runs a hook once when `retire_into` reads the lane's issued marker: after its checks and arming, before
 /// its offer.
 struct Hooked {
-    inner: Arc<dyn DeviceQueue>,
+    inner: Arc<dyn Timeline>,
     hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
@@ -478,7 +478,7 @@ impl std::fmt::Debug for Hooked {
     }
 }
 
-impl DeviceQueue for Hooked {
+impl Timeline for Hooked {
     fn id(&self) -> QueueId {
         self.inner.id()
     }
@@ -510,7 +510,7 @@ fn racing_pool<T: Send + 'static>() -> (Arc<FakeGpu>, Pool<T>, FakeStream) {
         inner: lanes.lane(LaneId(0)).clone(),
         hook: Mutex::new(None),
     });
-    let racing = Arc::new(LanePool::new(vec![hooked.clone() as Arc<dyn DeviceQueue>]));
+    let racing = Arc::new(LanePool::new(vec![hooked.clone() as Arc<dyn Timeline>]));
     let spec = retire_pool_spec::<FakeStream, T>(&racing, 1);
     let pool: Pool<T> = Arc::new(WorkPool::unattached(spec).unwrap());
     for source in pool.sources() {

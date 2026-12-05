@@ -2,7 +2,7 @@
 
 ## Two Stream Models: Owned `Stream` vs. Shared `Lane`
 
-Every GPU stream opened via `Gpu::open_lanes` / `open_lanes_at` (`open_shared_lanes` in [`src/lanes.rs`](../../../../euhedral-gpu/src/lanes.rs)) separates read-only timeline queries (`DeviceQueue`, `Sync`) from work submission in one of two ways:
+Every GPU stream opened via `Gpu::open_lanes` / `open_lanes_at` (`open_shared_lanes` in [`src/lanes.rs`](../../../../euhedral-gpu/src/lanes.rs)) separates read-only timeline queries (`Timeline`, `Sync`) from work submission in one of two ways:
 
 | Property | Owned Submitter (`Stream`, e.g. `CudaStream`) | Shared Handle (`Lane`, e.g. `CudaQueue`) |
 |---|---|---|
