@@ -1912,5 +1912,9 @@ impl<H: HttpService> LatticeSource for QuicEndpointSource<H> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/test_certs.rs"]
+mod test_certs;
+
+#[cfg(test)]
 #[path = "../../tests/unit/server_quic.rs"]
 mod tests;

@@ -24,10 +24,8 @@ use crate::tls::{
 
 use super::super::QueueFrameSink;
 use super::super::conn::tests::FailReposter;
+use super::test_certs;
 use super::*;
-
-#[path = "../support/test_certs.rs"]
-mod test_certs;
 
 /// How long the client waits for the server before the test fails; the wait ends at the first datagram.
 const PATIENCE: Duration = Duration::from_secs(20);

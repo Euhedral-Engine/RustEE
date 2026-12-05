@@ -767,7 +767,7 @@ impl ErrorReplyFormatter for PanickingErrorFormatter {
 }
 
 #[cfg(feature = "tls")]
-#[path = "support/test_certs.rs"]
+#[path = "unit/test_certs.rs"]
 mod test_certs;
 #[cfg(feature = "tls")]
 use test_certs::make_test_ca_and_leaf_cert;
