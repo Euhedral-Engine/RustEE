@@ -35,7 +35,7 @@
 
 ### Private-Stream Fork/Join Workaround on Shared CUDA Lanes (`src/cuda/stream.rs`, `src/handles.rs`)
 
-Under multi-threaded concurrent submission to a single `CUstream`, NVIDIA's CUDA 13.4 driver (`615.71.09`) exhibits an ordering hazard where `cuGraphLaunch` can overtake a `cuStreamWaitEvent` issued immediately before it on the **same OS thread**.
+Under multi-threaded concurrent submission to a single `CUstream`, NVIDIA's CUDA 13.4 driver exhibits an ordering hazard where `cuGraphLaunch` can overtake a `cuStreamWaitEvent` issued immediately before it on the **same OS thread**.
 
 Therefore, replaying a graph on a shared `CudaQueue` **never** calls `cuGraphLaunch` directly on the shared `CUstream`:
 1. The worker pops a private `CUstream` from the lane's lock-free handle stock ([`src/handles.rs`](../../../../euhedral-gpu/src/handles.rs), Loom-modeled; same stock used for shadow capture streams).

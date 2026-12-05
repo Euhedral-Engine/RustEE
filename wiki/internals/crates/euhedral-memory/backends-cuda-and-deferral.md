@@ -29,7 +29,7 @@ Under feature `cuda`, [`src/cuda/loader.rs`](../../../../euhedral-memory/src/cud
 
 ### Empirical Driver Stall Measurements
 
-On NVIDIA's CUDA driver, four calls synchronize running kernels across the primary context and block **every other thread's `cuEventRecord`** (marker recording) on unrelated streams for the duration of the longest running kernel (measured at `249 ms to 1.25 s` on RTX 5070 Ti, driver `615.71`; reproduced by `euhedral-gpu/tests/cuda_marker_ring.rs`):
+On NVIDIA's CUDA driver, four calls synchronize running kernels across the primary context and block **every other thread's `cuEventRecord`** (marker recording) on unrelated streams for the duration of the longest running kernel (measured at `249 ms to 1.25 s`; reproduced by `euhedral-gpu/tests/cuda_marker_ring.rs`):
 
 | Driver Call Category | Examples | Stalls Other Streams' `cuEventRecord`? | Required Placement |
 |---|---|---|---|
