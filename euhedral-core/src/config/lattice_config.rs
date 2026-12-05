@@ -75,5 +75,5 @@ impl Default for LatticeConfig {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/config/lattice_config/tests.rs"]
+#[path = "../../tests/unit/config/lattice_config.rs"]
 mod tests;

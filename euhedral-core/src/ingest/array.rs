@@ -50,5 +50,5 @@ impl IngestSink for ArrayIngestSink {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/ingest/array/tests.rs"]
+#[path = "../../tests/unit/ingest/array.rs"]
 mod tests;

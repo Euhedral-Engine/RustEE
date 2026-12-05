@@ -28,5 +28,5 @@ pub fn await_while(mut condition: impl FnMut() -> bool) {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/utils/spin_wait/tests.rs"]
+#[path = "../../tests/unit/utils/spin_wait.rs"]
 mod tests;

@@ -987,5 +987,5 @@ fn scale_acquire_contention(failed: u64, attempts: u64) -> u64 {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/flow_control/upstream_queue/tests.rs"]
+#[path = "../../tests/unit/flow_control/upstream_queue.rs"]
 mod tests;

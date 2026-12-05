@@ -130,5 +130,5 @@ impl Default for IdlePolicy {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/config/idle_policy/tests.rs"]
+#[path = "../../tests/unit/config/idle_policy.rs"]
 mod tests;

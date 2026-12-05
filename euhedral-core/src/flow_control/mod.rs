@@ -72,5 +72,5 @@ impl RoutingPolicy {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/flow_control/tests.rs"]
+#[path = "../../tests/unit/flow_control.rs"]
 mod tests;

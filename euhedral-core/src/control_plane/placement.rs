@@ -115,5 +115,5 @@ impl<P: Fn(&FrameBox) -> bool + Send + Sync + 'static> PlacementPicker<P> {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/control_plane/placement/tests.rs"]
+#[path = "../../tests/unit/control_plane/placement.rs"]
 mod tests;

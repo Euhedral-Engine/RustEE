@@ -253,5 +253,5 @@ impl<K: Frame> std::fmt::Debug for KeySlot<K> {
 unsafe impl<K: Send> Sync for KeySlot<K> {}
 
 #[cfg(test)]
-#[path = "../../tests/unit/generics/key_slot/tests.rs"]
+#[path = "../../tests/unit/generics/key_slot.rs"]
 mod tests;

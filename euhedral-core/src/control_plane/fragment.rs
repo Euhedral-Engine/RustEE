@@ -1027,5 +1027,5 @@ impl Drop for WorkerExit<'_> {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/control_plane/fragment/tests.rs"]
+#[path = "../../tests/unit/control_plane/fragment.rs"]
 mod tests;

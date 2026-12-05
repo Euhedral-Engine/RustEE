@@ -112,5 +112,5 @@ pub trait CloneableObject: Send + Sync + 'static {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/generics/cloneable/tests.rs"]
+#[path = "../../tests/unit/generics/cloneable.rs"]
 mod tests;

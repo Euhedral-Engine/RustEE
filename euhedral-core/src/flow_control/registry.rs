@@ -361,5 +361,5 @@ fn offer(producer: &Producer<Entry, Multi>, handle: &Arc<dyn UpstreamHandle>) {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/flow_control/registry/tests.rs"]
+#[path = "../../tests/unit/flow_control/registry.rs"]
 mod tests;

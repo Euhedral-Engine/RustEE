@@ -35,5 +35,5 @@ pub fn benchmark(cycles: u32) -> Duration {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/utils/calibration/tests.rs"]
+#[path = "../../tests/unit/utils/calibration.rs"]
 mod tests;

@@ -167,5 +167,5 @@ impl std::fmt::Debug for Placement {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/flow_control/placement/tests.rs"]
+#[path = "../../tests/unit/flow_control/placement.rs"]
 mod tests;

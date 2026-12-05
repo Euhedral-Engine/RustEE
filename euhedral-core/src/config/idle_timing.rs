@@ -321,5 +321,5 @@ impl TimingProvider for IdleTimingFunction {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/config/idle_timing/tests.rs"]
+#[path = "../../tests/unit/config/idle_timing.rs"]
 mod tests;

@@ -288,5 +288,5 @@ impl fmt::Debug for DownstreamSlot {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/generics/downstream_slot/tests.rs"]
+#[path = "../../tests/unit/generics/downstream_slot.rs"]
 mod tests;

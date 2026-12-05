@@ -439,5 +439,5 @@ impl PipelineControl {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/ingest/pipeline_runner/tests.rs"]
+#[path = "../../tests/unit/ingest/pipeline_runner.rs"]
 mod tests;

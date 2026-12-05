@@ -114,5 +114,5 @@ impl FlowContext {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/utils/flow_context/tests.rs"]
+#[path = "../../tests/unit/utils/flow_context.rs"]
 mod tests;

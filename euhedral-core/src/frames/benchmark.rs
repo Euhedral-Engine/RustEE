@@ -48,5 +48,5 @@ impl BenchmarkFrame {
 impl Frame for BenchmarkFrame {}
 
 #[cfg(test)]
-#[path = "../../tests/unit/frames/benchmark/tests.rs"]
+#[path = "../../tests/unit/frames/benchmark.rs"]
 mod tests;

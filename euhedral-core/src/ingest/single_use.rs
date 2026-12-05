@@ -229,5 +229,5 @@ impl LatticeSource for SingleUseSource {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/ingest/single_use/tests.rs"]
+#[path = "../../tests/unit/ingest/single_use.rs"]
 mod tests;

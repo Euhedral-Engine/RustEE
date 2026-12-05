@@ -561,5 +561,5 @@ fn already_attached() -> Failure {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/flow_control/edge/tests.rs"]
+#[path = "../../tests/unit/flow_control/edge.rs"]
 mod tests;

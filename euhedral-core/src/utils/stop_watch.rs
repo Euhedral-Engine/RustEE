@@ -80,5 +80,5 @@ impl Default for StopWatch {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/utils/stop_watch/tests.rs"]
+#[path = "../../tests/unit/utils/stop_watch.rs"]
 mod tests;

@@ -194,5 +194,5 @@ fn thread_token() -> usize {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/generics/source_cell/tests.rs"]
+#[path = "../../tests/unit/generics/source_cell.rs"]
 mod tests;

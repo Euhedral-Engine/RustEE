@@ -126,5 +126,5 @@ pub trait LatticeInterceptor: LatticeSource + LatticeReceiver {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/generics/lattice/tests.rs"]
+#[path = "../../tests/unit/generics/lattice.rs"]
 mod tests;

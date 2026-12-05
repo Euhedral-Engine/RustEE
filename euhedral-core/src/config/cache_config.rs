@@ -142,5 +142,5 @@ impl CacheConfig {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/config/cache_config/tests.rs"]
+#[path = "../../tests/unit/config/cache_config.rs"]
 mod tests;

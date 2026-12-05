@@ -60,5 +60,5 @@ pub(super) fn score(
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/control_plane/participation/tests.rs"]
+#[path = "../../tests/unit/control_plane/participation.rs"]
 mod tests;

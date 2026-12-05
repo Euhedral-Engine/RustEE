@@ -304,5 +304,5 @@ impl LatticeSource for LatticeHotSource {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/flow_control/hot_source/tests.rs"]
+#[path = "../../tests/unit/flow_control/hot_source.rs"]
 mod tests;

@@ -59,5 +59,5 @@ impl fmt::Display for SampleOutOfRange {
 impl Error for SampleOutOfRange {}
 
 #[cfg(test)]
-#[path = "../../tests/unit/utils/average_flow/tests.rs"]
+#[path = "../../tests/unit/utils/average_flow.rs"]
 mod tests;

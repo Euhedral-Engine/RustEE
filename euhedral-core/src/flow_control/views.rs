@@ -1119,5 +1119,5 @@ const _: () = {
 };
 
 #[cfg(test)]
-#[path = "../../tests/unit/flow_control/views/tests.rs"]
+#[path = "../../tests/unit/flow_control/views.rs"]
 mod tests;

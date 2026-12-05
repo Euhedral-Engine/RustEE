@@ -245,5 +245,5 @@ impl HistogramSnapshot {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/metrics/histogram/tests.rs"]
+#[path = "../../tests/unit/metrics/histogram.rs"]
 mod tests;

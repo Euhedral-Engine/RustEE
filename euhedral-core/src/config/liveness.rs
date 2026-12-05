@@ -118,5 +118,5 @@ impl WorkerSlot {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/config/liveness/tests.rs"]
+#[path = "../../tests/unit/config/liveness.rs"]
 mod tests;

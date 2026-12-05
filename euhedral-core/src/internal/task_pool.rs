@@ -283,5 +283,5 @@ fn work(shared: &Shared, index: usize) {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/internal/task_pool/tests.rs"]
+#[path = "../../tests/unit/internal/task_pool.rs"]
 mod tests;

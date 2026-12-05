@@ -35,5 +35,5 @@ impl Countdown {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/control_plane/countdown/tests.rs"]
+#[path = "../../tests/unit/control_plane/countdown.rs"]
 mod tests;

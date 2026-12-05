@@ -59,5 +59,5 @@ impl Frame for ArrayFrame {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/frames/array/tests.rs"]
+#[path = "../../tests/unit/frames/array.rs"]
 mod tests;

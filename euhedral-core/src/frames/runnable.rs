@@ -44,5 +44,5 @@ impl Frame for RunnableFrame {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/frames/runnable/tests.rs"]
+#[path = "../../tests/unit/frames/runnable.rs"]
 mod tests;

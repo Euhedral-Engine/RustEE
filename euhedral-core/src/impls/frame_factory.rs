@@ -125,5 +125,5 @@ impl<D, F> fmt::Debug for FrameFactory<D, F> {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/impls/frame_factory/tests.rs"]
+#[path = "../../tests/unit/impls/frame_factory.rs"]
 mod tests;

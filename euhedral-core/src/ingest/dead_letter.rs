@@ -121,5 +121,5 @@ impl Frame for DeadLetterFrame {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/ingest/dead_letter/tests.rs"]
+#[path = "../../tests/unit/ingest/dead_letter.rs"]
 mod tests;

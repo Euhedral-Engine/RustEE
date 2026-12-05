@@ -152,5 +152,5 @@ impl FragmentConfig {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/config/fragment_config/tests.rs"]
+#[path = "../../tests/unit/config/fragment_config.rs"]
 mod tests;

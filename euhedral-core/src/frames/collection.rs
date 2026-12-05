@@ -64,5 +64,5 @@ where
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/frames/collection/tests.rs"]
+#[path = "../../tests/unit/frames/collection.rs"]
 mod tests;

@@ -133,5 +133,5 @@ impl fmt::Display for RegistryMismatch {
 impl Error for RegistryMismatch {}
 
 #[cfg(test)]
-#[path = "../../tests/unit/config/clone_config/tests.rs"]
+#[path = "../../tests/unit/config/clone_config.rs"]
 mod tests;

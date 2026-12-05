@@ -19,5 +19,5 @@ pub fn ewma_i64(current: i64, next: i64, alpha: f64) -> i64 {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/utils/math/tests.rs"]
+#[path = "../../tests/unit/utils/math.rs"]
 mod tests;

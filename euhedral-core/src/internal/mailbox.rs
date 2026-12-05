@@ -87,5 +87,5 @@ impl<T> Drop for Mailbox<T> {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/internal/mailbox/tests.rs"]
+#[path = "../../tests/unit/internal/mailbox.rs"]
 mod tests;

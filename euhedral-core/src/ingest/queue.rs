@@ -662,7 +662,7 @@ impl IngestSink for QueueIngestSink {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/ingest/queue/tests.rs"]
+#[path = "../../tests/unit/ingest/queue.rs"]
 mod tests;
 
 #[cfg(test)]

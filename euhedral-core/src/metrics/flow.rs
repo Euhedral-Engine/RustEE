@@ -117,5 +117,5 @@ impl PublishedFlow {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/metrics/flow/tests.rs"]
+#[path = "../../tests/unit/metrics/flow.rs"]
 mod tests;
