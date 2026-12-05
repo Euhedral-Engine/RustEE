@@ -28,6 +28,7 @@ pub struct WorkSource<F> {
     downstream: DownstreamSlot,
     clock: Clock,
     readiness: Option<Arc<Readiness<F>>>,
+    ordered: bool,
     producer: Producer<TypedFrame<F>, Multi>,
     state: SourceCell<Partition<F>>,
 }
@@ -39,6 +40,7 @@ impl<F: Deferrable> WorkSource<F> {
         streams: usize,
         clock: Clock,
         readiness: Option<Arc<Readiness<F>>>,
+        ordered: bool,
     ) -> Self {
         let queue = MpscQueue::new(chunk_size);
         Self {
@@ -47,6 +49,7 @@ impl<F: Deferrable> WorkSource<F> {
             downstream: DownstreamSlot::new(),
             clock,
             readiness,
+            ordered,
             producer: queue.producer(),
             state: SourceCell::new(Partition {
                 incoming: queue.consumer(),
@@ -94,7 +97,8 @@ impl<F: Deferrable> WorkSource<F> {
             let room = demand - total;
             let taken = incoming.drain_while(
                 |frame| {
-                    if frame.is_alive()
+                    if !self.ordered
+                        && frame.is_alive()
                         && let Some(wait) = frame.wait()
                         && !frame.is_ready(now)
                     {
@@ -104,7 +108,14 @@ impl<F: Deferrable> WorkSource<F> {
                     out(frame);
                     total += 1;
                 },
-                |frame| stop(frame.as_box()),
+                |frame| {
+                    // Ordered: a live front that is not ready holds its partition, and is checked before the caller's stop.
+                    (self.ordered
+                        && frame.is_alive()
+                        && frame.wait().is_some()
+                        && !frame.is_ready(now))
+                        || stop(frame.as_box())
+                },
                 room,
             );
             if taken == 0 {

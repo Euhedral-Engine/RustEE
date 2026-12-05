@@ -16,6 +16,10 @@ no order is kept between waiting frames. A killed frame is sent to a worker so i
 behind an earlier deadline goes out when that deadline is reached, so give it a short deadline. A readiness check, if
 given, is called once per request and hands back the frames whose work is ready; it paces itself.
 
+`WorkPoolSpec::with_ordered` makes the pool ordered: each partition hands out its frames in the order offered, and a front
+frame that is alive and not ready holds the frames behind it, in its own partition only, until it is ready. A killed
+front goes out at once, so a frame that holds memory the device still reads must carry no kill flag. Order is promised only after submission: a frame offered again goes to the back.
+
 `offer_by_hash` queues a frame on the partition its routing hash picks (the high half of the hash times the partition count), so the same hash always picks the same partition. As a `FrameSink`, the pool takes a frame of its own type by its hash and hands back any other frame.
 
 `offer` hands the frame back untouched (nothing of it runs) when the pool is complete, the partition does not exist,

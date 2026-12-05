@@ -59,6 +59,7 @@ pub struct WorkPoolSpec<D, F> {
     frame_capacity: usize,
     chunk_size: usize,
     readiness: Option<Arc<Readiness<F>>>,
+    ordered: bool,
     make_factory: Arc<MakeFactory<D, F>>,
 }
 
@@ -77,6 +78,7 @@ impl<D, F> WorkPoolSpec<D, F> {
             frame_capacity: DEFAULT_CAPACITY,
             chunk_size: DEFAULT_CHUNK,
             readiness: None,
+            ordered: false,
             make_factory: Arc::new(make_factory),
         }
     }
@@ -102,6 +104,15 @@ impl<D, F> WorkPoolSpec<D, F> {
         readiness: impl Fn(usize, &mut dyn FnMut(TypedFrame<F>)) + Send + Sync + 'static,
     ) -> Self {
         self.readiness = Some(Arc::new(readiness));
+        self
+    }
+
+    /// Makes every partition hand out its frames in offer order: a front frame that is alive and not ready holds the
+    /// frames behind it, in its own partition only, until it is ready. A killed front goes out at once, so a frame
+    /// that holds memory the device still reads must carry no kill flag. Order is
+    /// promised only after submission: a frame offered again goes to the back.
+    pub fn with_ordered(mut self) -> Self {
+        self.ordered = true;
         self
     }
 }
@@ -207,6 +218,7 @@ impl<D: 'static, F: Deferrable> WorkPool<D, F> {
                     spec.streams,
                     spec.clock.clone(),
                     spec.readiness.clone(),
+                    spec.ordered,
                 ))
             })
             .collect();
