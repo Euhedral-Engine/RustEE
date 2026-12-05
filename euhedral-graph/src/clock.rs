@@ -1,4 +1,4 @@
-//! Where a component reads the current instant: the wall clock, or a [`StepClock`] a test sets.
+//! Where a component reads the current instant: the wall clock, or a `StepClock` a test sets.
 
 #[cfg(feature = "testing")]
 use std::time::Duration;

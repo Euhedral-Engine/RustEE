@@ -765,7 +765,7 @@ fn the_policy_times_a_sample_of_bodies() {
     let output = Arc::new(LatticeHotSource::new());
     let receiver = TestReceiver::new();
     output.clone().add_downstream(receiver.clone());
-    // The first push of every interval is timed: the 32nd sample is push 31 · interval.
+    // The first push of every interval is timed: the 32nd sample is push 31 * interval.
     let interval = StopWatch::DEFAULT_INTERVAL.get();
     for id in 0..31 * interval {
         cost.timed(|| output.accept(frame(id)));
@@ -1163,7 +1163,7 @@ fn cycles_count_frames_and_report_the_flow_at_the_end_of_each_batch() {
         throughput.count > 0 && throughput.count < 12,
         "{throughput:?}"
     );
-    // One frame each 10 µs: 100,000 frames per second.
+    // One frame each 10 us: 100,000 frames per second.
     assert!((throughput.max - 100_000.0).abs() < 1.0, "{throughput:?}");
 
     // The flow meters carry the recorders' current statistics.

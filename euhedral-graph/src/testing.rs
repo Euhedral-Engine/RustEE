@@ -75,7 +75,7 @@ struct Timelines {
     time: TimeSource,
     /// Each lane's queue identity: a marker of another queue is no lane of this pool.
     ids: Vec<QueueId>,
-    /// Per lane: when each submitted value completes (value k at index k − 1), in ns on the pool's clock
+    /// Per lane: when each submitted value completes (value k at index k - 1), in ns on the pool's clock
     /// (from the pool's start on the wall clock).
     done_at: Mutex<Vec<Vec<u64>>>,
     /// The one failure domain the pool's timelines belong to.
