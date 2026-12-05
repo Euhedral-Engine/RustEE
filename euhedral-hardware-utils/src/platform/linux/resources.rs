@@ -680,4 +680,5 @@ impl SystemSnapshotProvider for LinuxSnapshots {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/platform/linux/resources/tests.rs"]
 mod tests;
