@@ -26,6 +26,7 @@ use euhedral_graph::{Clock, Deferrable, Wait, WorkPool, WorkPoolError, WorkPoolS
 /// The frame pool is as small as the tests need: a larger one costs a lot to build under Miri.
 const FRAMES: usize = 16;
 
+#[cfg(target_os = "linux")]
 const HANG: Duration = Duration::from_secs(30);
 
 type Gauge = Arc<AtomicU64>;
@@ -154,6 +155,7 @@ impl Kit {
     }
 
     /// The next event a worker made.
+    #[cfg(target_os = "linux")]
     fn next(&self) -> Ev {
         self.seen
             .recv_timeout(HANG)
