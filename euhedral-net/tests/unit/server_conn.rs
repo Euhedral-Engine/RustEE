@@ -1,3 +1,6 @@
+use std::sync::OnceLock;
+use std::sync::atomic::AtomicU32;
+
 use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::impls::DefaultExecutor;
 use euhedral_core::ingest::QueueIngestSink;
@@ -33,8 +36,8 @@ impl HttpService for NoService {
     }
 }
 
-struct Rig {
-    source: Arc<ConnGroupSource<NoService>>,
+struct Rig<S: HttpService = NoService> {
+    source: Arc<ConnGroupSource<S>>,
     barrier: Arc<StopBarrier>,
     frames: Consumer<FrameBox, Single>,
     clock: Arc<StepClock>,
@@ -46,6 +49,12 @@ impl Rig {
     }
 
     fn with_io(io: Weak<AsyncIo>) -> Self {
+        Self::with_service(NoService, io)
+    }
+}
+
+impl<S: HttpService> Rig<S> {
+    fn with_service(service: S, io: Weak<AsyncIo>) -> Self {
         let clock = StepClock::new();
         let sink = Arc::new(QueueIngestSink::new());
         let barrier = StopBarrier::new(1, sink.clone());
@@ -53,7 +62,7 @@ impl Rig {
             0,
             false,
             Arc::new(HttpServerConfig::default()),
-            NoService,
+            service,
             io,
             Clock::stepped(Arc::clone(&clock)),
             Arc::new(QueueFrameSink(sink)),
@@ -95,7 +104,7 @@ fn an_idle_shard_runs_a_due_drain_limit_once_a_stop_has_started() {
     {
         let mut state = rig.source.state.enter();
         let at = state.clock.now() + Duration::from_secs(10);
-        state.drain_limit = Some(state.timeouts.arm(at, ShardTimer::DrainLimit));
+        state.drain_limit = Some(state.timeouts.arm(at, ShardTimer::DrainLimit).generation);
     }
     assert!(rig.barrier.begin_stop());
     rig.clock.advance_by(Duration::from_secs(10));
@@ -163,4 +172,107 @@ fn a_keep_alive_connection_still_sending_when_a_stop_arrives_closes_once_sent() 
         "a connection that finished sending after the stop outlived it"
     );
     drop(client);
+}
+
+/// A service whose every classified request posts a request on the next connection to the shard, as a stream of
+/// clients that never stops would.
+#[derive(Clone)]
+struct Reposter {
+    shard: Arc<OnceLock<Weak<ConnGroupSource<Reposter>>>>,
+    classified: Arc<AtomicU32>,
+    conns: Arc<OnceLock<Vec<(usize, u32)>>>,
+}
+
+const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+
+fn post_request(shard: &ConnGroupSource<Reposter>, (conn_slot, conn_gen): (usize, u32)) {
+    shard.post_control(ShardControl::RecvDone {
+        conn_slot,
+        conn_gen,
+        done: IoDone {
+            buf: IoBuf {
+                bytes: REQUEST.to_vec(),
+                filled: REQUEST.len(),
+            },
+            result: Ok(REQUEST.len()),
+        },
+    });
+}
+
+impl HttpService for Reposter {
+    fn classify(&self, _head: &RequestHead) -> RouteDecision {
+        let seen = self.classified.fetch_add(1, Ordering::Relaxed) as usize;
+        let conns = self.conns.get().expect("conns");
+        if let Some(&next) = conns.get(seen + 1) {
+            let shard = self.shard.get().and_then(Weak::upgrade).expect("shard");
+            post_request(&shard, next);
+        }
+        RouteDecision::Handle {
+            method: CommunicationMethod::SingleResponse,
+            ordered: true,
+            max_body_bytes: None,
+        }
+    }
+
+    fn execute_frame(
+        &self,
+        _header: &mut FrameHeader,
+        _method: CommunicationMethod,
+        _inbound: &mut ServerInbound,
+        _responder: &mut ServerResponder,
+    ) -> Result<(), FrameError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_stream_of_control_posts_does_not_hold_a_due_drain_limit_back() {
+    let io = AsyncIo::open().expect("open AsyncIo");
+    let service = Reposter {
+        shard: Arc::new(OnceLock::new()),
+        classified: Arc::new(AtomicU32::new(0)),
+        conns: Arc::new(OnceLock::new()),
+    };
+    let mut rig = Rig::with_service(service.clone(), Arc::downgrade(&io));
+    service
+        .shard
+        .set(Arc::downgrade(&rig.source))
+        .expect("set shard once");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let mut clients = Vec::new();
+    let mut conns = Vec::new();
+    for _ in 0..3 {
+        clients
+            .push(std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("connect"));
+        let (accepted, _) = listener.accept().expect("accept");
+        let mut state = rig.source.state.enter();
+        let slot = rig
+            .source
+            .on_accept_socket(&mut state, accepted.into())
+            .expect("accept the socket into the shard");
+        conns.push((slot, state.conns.get(slot).expect("connection").conn_gen));
+    }
+    {
+        let mut state = rig.source.state.enter();
+        let at = state.clock.now() + Duration::from_secs(10);
+        state.drain_limit = Some(state.timeouts.arm(at, ShardTimer::DrainLimit).generation);
+    }
+    post_request(&rig.source, conns[0]);
+    service.conns.set(conns).expect("set conns once");
+    assert!(rig.barrier.begin_stop());
+    rig.clock.advance_by(Duration::from_secs(10));
+
+    rig.source.request(1);
+    let key = rig.frames.poll().expect("the posted request was ignored");
+    DefaultExecutor::new().run(key);
+
+    assert!(
+        rig.source.state.enter().escalated,
+        "the due drain limit waited for the stream of posts"
+    );
+    assert_eq!(
+        service.classified.load(Ordering::Relaxed),
+        1,
+        "the visit took events posted after it began"
+    );
 }

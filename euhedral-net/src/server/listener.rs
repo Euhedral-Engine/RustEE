@@ -247,7 +247,11 @@ impl<H: HttpService> TcpListenerSource<H> {
             return;
         }
         let at = self.station.now() + state.config.accept_backoff;
-        state.backoff = Some(self.station.arm(at, ListenerEvent::BackoffElapsed));
+        state.backoff = Some(
+            self.station
+                .arm(at, ListenerEvent::BackoffElapsed)
+                .generation,
+        );
     }
 
     fn on_accepted(self: &Arc<Self>, state: &mut ListenerState<H>, result: io::Result<OwnedSock>) {

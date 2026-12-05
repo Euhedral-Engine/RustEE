@@ -2577,7 +2577,8 @@ fn h3_bidi_early_response_and_server_reset_drain_cleanly() {
 fn dropping_handle_after_stop_still_delivers_stopped_frame_on_drain_complete() {
     let clock = StepClock::new();
     let service = TestService::new();
-    let sender_rx = service.set_server_stream_gate();
+    let (open_rx, drain_rx, _cancel_rx) = service.set_hung_stream_gates();
+    let sender_rx = service.set_parked_gate();
 
     let mut cfg = tcp_config(loopback_ephemeral());
     cfg.header_read_limit = None;
@@ -2596,16 +2597,17 @@ fn dropping_handle_after_stop_still_delivers_stopped_frame_on_drain_complete() {
     tcp.set_read_timeout(Some(PATIENCE)).unwrap();
     write_all_eintr(
         &mut tcp,
-        b"GET /server-stream HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        b"GET /hung-stream HTTP/1.1\r\nHost: localhost\r\n\r\n",
     )
     .unwrap();
 
-    let sender = recv_patience(&sender_rx, "server stream open + sender");
+    recv_patience(&open_rx, "hung stream open");
+    let sender = recv_patience(&sender_rx, "hung stream sender");
     let mut buf = Vec::new();
     let head = h1_read_head(&mut tcp, &mut buf);
     assert_eq!(head.status, 200);
     let (c1, _) = h1_read_next_chunk(&mut tcp, &mut buf);
-    assert_eq!(c1.as_deref(), Some(b"chunk-1:".as_slice()));
+    assert_eq!(c1.as_deref(), Some(b"started:".as_slice()));
 
     // Decompose rig so we can drop `handle` IMMEDIATELY after calling `stop(stopped_frame)`,
     // BEFORE the active stream finishes draining!
@@ -2620,6 +2622,16 @@ fn dropping_handle_after_stop_still_delivers_stopped_frame_on_drain_complete() {
     handle.stop(stopped_frame);
     drop(handle);
 
+    // The shard has taken the stop up and signalled the stream by now, so a stop that ignored the open
+    // stream would already have settled.
+    recv_patience(&drain_rx, "hung stream on_drain notification");
+    // A piece sent now reaches the client only through a later visit of the shard, which ends by finishing
+    // the shard if the stop had nothing left to wait for.
+    sender
+        .send_pieces(PieceChain::single(Piece::from_static(b"tick:")))
+        .expect("send a piece after the stop");
+    let (tick, _) = h1_read_next_chunk(&mut tcp, &mut buf);
+    assert_eq!(tick.as_deref(), Some(b"tick:".as_slice()));
     assert!(
         stopped_rx.try_recv().is_err(),
         "stopped must not fire before active stream completes"
