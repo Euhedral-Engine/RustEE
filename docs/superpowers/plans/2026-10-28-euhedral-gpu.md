@@ -1050,7 +1050,7 @@ pub struct CudaGraph { gpu: Arc<CudaGpu>, graph: CuGraph, exec: CuGraphExec, nod
   - Task 17 confirms the callback's behaviour after a *sticky* fault on this driver. If it is not called, the poisoned path is what the test asserts.
   - A listener panic is caught in the trampoline.
 - **Callback record free.** Each callback's boxed record (the listener) is freed on the driver's callback thread after the listener returns. That is a host heap free, not a driver free; no frame is built or dropped there.
-- **Capture-info ABI.** `cuStreamGetCaptureInfo_v2` (6 args) and `_v3` (7 args, adds edge data) are both exported by driver 615. `GpuFns` prefers `_v3`. A launch whose capture shows more than one current dependency fails the capture rather than guessing.
+- **Capture-info ABI.** `cuStreamGetCaptureInfo_v2` (6 args) and `_v3` (7 args, adds edge data) are both exported by current drivers. `GpuFns` prefers `_v3`. A launch whose capture shows more than one current dependency fails the capture rather than guessing.
 - **Kernel node params layout.** `CUDA_KERNEL_NODE_PARAMS_v2` (CUDA 12.0+) adds `kern` and `ctx` after `extra`. A wrong layout would mis-set parameters, and Task 19's bit-for-bit tests catch it.
 - **Executable update failure modes.** `cuGraphExecUpdate_v2` can return:
   - `CU_GRAPH_EXEC_UPDATE_ERROR` (1), `TOPOLOGY_CHANGED` (2), `NODE_TYPE_CHANGED` (3), `FUNCTION_CHANGED` (4), `PARAMETERS_CHANGED` (5), `NOT_SUPPORTED` (6), `UNSUPPORTED_FUNCTION_CHANGE` (7) or `ATTRIBUTES_CHANGED` (8);

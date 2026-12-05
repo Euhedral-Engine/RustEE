@@ -726,9 +726,9 @@ Java `CompletionPortBackend` (one shared port) and `IoRingBackend` (one ring per
 ### 3.8 Memory (chunk 9)
 
 - **M1** (principle 6; Java `CudaGpuMemory`'s pinned pool):
-  - `cuMemFreeAsync` (0.2 us), VMM unmap and destroy (20-52 us, 65 us busy) and sub-allocation frees run where the
+  - `cuMemFreeAsync`, VMM unmap and destroy, and sub-allocation frees run where the
     memory is released, on per-frame paths.
-  - `cuMemFree` and `cuMemFreeHost` (they wait for the device's queued work, about 350 ms when busy) run on the worker
+  - `cuMemFree` and `cuMemFreeHost` (they wait for the device's queued work) run on the worker
     that needs them, and are kept off per-frame paths by design:
     - device memory on per-frame paths comes from the stream pool or VMM, whose frees are short;
     - the pinned host backend keeps released blocks for reuse, as Java's pinned pool: power-of-two size classes of
@@ -893,7 +893,7 @@ gate, keep or discard).
 - **I/O submission can now be refused** (I4, the Java mirror): `submit*` hands a request back when its ring is full, its
   tag slot is busy or the thread has no ring; callers handle it synchronously, as Java's do. Short-read rests that
   cannot be resubmitted end the operation with an error.
-- **Long frees on a worker (M1)** hold that worker for up to about 350 ms when the device is busy; the pinned pool and
+- **Long frees on a worker (M1)** hold that worker for as long as the device's queued work takes; the pinned pool and
   per-frame stream or VMM frees keep them off per-frame paths, and the other workers keep serving.
 - **Public API changes**: hot-source hooks take `Fn` (C1); `PipelineRunner::submit*` returns a one-shot (C14);
   `AsyncIo::submit*` may refuse (I4); sockets made outside the Windows engine need `register` (I11).

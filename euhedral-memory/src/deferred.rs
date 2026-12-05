@@ -2,8 +2,7 @@
 //!
 //! On the CUDA driver, a handful of calls make every other thread's enqueue on the same context wait for the kernels that
 //! are running when the call is made: `cuModuleLoadDataEx`, `cuMemFree`, `cuMemFreeHost` and `cuMemHostUnregister`. A
-//! `cuEventRecord` on an unrelated stream, a lane's marker, then takes as long as the longest running kernel (measured at
-//! 249 ms and 1.25 s on an RTX 5070 Ti, driver 615.71). Running the call on another thread does not help: the stall is the
+//! `cuEventRecord` on an unrelated stream, a lane's marker, then takes as long as the longest running kernel. Running the call on another thread does not help: the stall is the
 //! context's, not the caller's. `cuMemHostAlloc` and `cuMemHostRegister` hold the driver for their own length instead. A
 //! call that stalls has to be made when no lane has work in flight.
 //!
