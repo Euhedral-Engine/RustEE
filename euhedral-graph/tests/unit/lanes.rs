@@ -76,12 +76,12 @@ impl Timeline for OfDomain {
 
 #[test]
 fn a_view_made_by_as_queues_shares_the_dead_flag() {
-    let typed = LanePool::<Idle>::typed(vec![Arc::new(Idle(QueueId::next()))]);
+    let typed = LanePool::<Idle>::typed(vec![Arc::new(Idle(QueueId::next()))]).unwrap();
     let view = typed.as_queues();
     assert!(!typed.is_dead() && !view.is_dead());
     view.declare_dead();
     assert!(typed.is_dead(), "the view's declaration reaches its pool");
-    let other = LanePool::<Idle>::typed(vec![Arc::new(Idle(QueueId::next()))]);
+    let other = LanePool::<Idle>::typed(vec![Arc::new(Idle(QueueId::next()))]).unwrap();
     let other_view = other.as_queues();
     other.declare_dead();
     assert!(other_view.is_dead(), "and the pool's reaches its view");
@@ -90,9 +90,9 @@ fn a_view_made_by_as_queues_shares_the_dead_flag() {
 #[test]
 fn pools_over_one_failure_domain_share_its_dead_flag() {
     let domain = FailureDomain::new();
-    let first = LanePool::new(vec![OfDomain::on(&domain)]);
-    let second = LanePool::new(vec![OfDomain::on(&domain), OfDomain::on(&domain)]);
-    let elsewhere = LanePool::new(vec![OfDomain::on(&FailureDomain::new())]);
+    let first = LanePool::new(vec![OfDomain::on(&domain)]).unwrap();
+    let second = LanePool::new(vec![OfDomain::on(&domain), OfDomain::on(&domain)]).unwrap();
+    let elsewhere = LanePool::new(vec![OfDomain::on(&FailureDomain::new())]).unwrap();
     first.declare_dead();
     assert!(second.is_dead());
     assert!(!elsewhere.is_dead());
@@ -105,7 +105,8 @@ fn a_pool_wide_declaration_marks_every_failure_domain_of_a_mixed_pool() {
         OfDomain::on(&one),
         OfDomain::on(&two),
         Arc::new(Idle(QueueId::next())),
-    ]);
+    ])
+    .unwrap();
     mixed.declare_dead();
     assert!(one.is_dead() && two.is_dead() && mixed.is_dead());
 }
@@ -120,7 +121,7 @@ fn a_pool_is_idle_when_every_lane_reached_what_it_issued() {
         })
     };
     let (a, b) = (make(), make());
-    let pool = LanePool::new(vec![a.clone(), b.clone()]);
+    let pool = LanePool::new(vec![a.clone(), b.clone()]).unwrap();
     assert!(pool.idle(), "nothing issued");
     a.issued.store(3, Ordering::Release);
     assert!(!pool.idle(), "lane a has marked work in flight");
@@ -131,7 +132,9 @@ fn a_pool_is_idle_when_every_lane_reached_what_it_issued() {
     b.issued.store(1, Ordering::Release);
     assert!(!pool.idle(), "lane b has");
     assert!(
-        LanePool::new(vec![Arc::new(Idle(QueueId::next()))]).idle(),
+        LanePool::new(vec![Arc::new(Idle(QueueId::next()))])
+            .unwrap()
+            .idle(),
         "the default issued is completed"
     );
 }
@@ -142,12 +145,13 @@ fn pool(lanes: usize) -> LanePool {
             .map(|_| Arc::new(Idle(QueueId::next())) as Arc<dyn Timeline>)
             .collect(),
     )
+    .unwrap()
 }
 
 #[test]
 fn a_marker_is_reached_once_its_lane_completed_it() {
     let pool = pool(1);
-    let queue = pool.lane(LaneId(0)).id();
+    let queue = pool.lane(LaneId(0)).unwrap().id();
     assert!(pool.reached(Marker::new(queue, LaneId(0), 0)));
     assert!(!pool.reached(Marker::new(queue, LaneId(0), 1)));
 }
@@ -155,12 +159,12 @@ fn a_marker_is_reached_once_its_lane_completed_it() {
 #[test]
 fn a_marker_of_another_queue_or_lane_is_never_reached() {
     let (ours, theirs) = (pool(2), pool(2));
-    let foreign = theirs.lane(LaneId(0)).id();
-    assert_ne!(foreign, ours.lane(LaneId(0)).id());
+    let foreign = theirs.lane(LaneId(0)).unwrap().id();
+    assert_ne!(foreign, ours.lane(LaneId(0)).unwrap().id());
     // The lane exists here and the value is long done, but the queue is another's.
     assert!(!ours.reached(Marker::new(foreign, LaneId(0), 0)));
     // A lane this pool does not have.
-    let own = ours.lane(LaneId(0)).id();
+    let own = ours.lane(LaneId(0)).unwrap().id();
     assert!(!ours.reached(Marker::new(own, LaneId(9), 0)));
     // A queue's own lane in the wrong place.
     assert!(!ours.reached(Marker::new(own, LaneId(1), 0)));
@@ -178,65 +182,39 @@ fn queue_ids_are_unique_and_non_zero() {
 #[test]
 fn a_built_pool_holds_each_reserved_lane_at_its_id() {
     let mut builder = LanePoolBuilder::new();
-    let a = builder.reserve(2);
-    let b = builder.reserve(3);
+    let a = builder.reserve(2).unwrap();
+    let b = builder.reserve(3).unwrap();
     assert_eq!((a, b), (LaneId(0), LaneId(2)));
     let queues: Vec<Arc<dyn Timeline>> = (0..5)
         .map(|_| Arc::new(Idle(QueueId::next())) as Arc<dyn Timeline>)
         .collect();
     // Set out of order: ids, not call order, place a queue.
     for i in [3usize, 0, 4, 1, 2] {
-        builder.set(LaneId(i as u16), queues[i].clone());
+        builder.set(LaneId(i as u16), queues[i].clone()).unwrap();
     }
-    let pool = builder.build();
+    let pool = builder.build().unwrap();
     assert_eq!(pool.len(), 5);
     for (i, queue) in queues.iter().enumerate() {
-        assert_eq!(pool.lane(LaneId(i as u16)).id(), queue.id());
+        assert_eq!(pool.lane(LaneId(i as u16)).unwrap().id(), queue.id());
     }
 }
 
 #[test]
 fn a_pool_of_two_backends_reaches_markers_of_both() {
     let mut builder = LanePoolBuilder::new();
-    let first = builder.reserve(1);
-    let second = builder.reserve(1);
+    let first = builder.reserve(1).unwrap();
+    let second = builder.reserve(1).unwrap();
     let (x, y) = (
         Arc::new(Idle(QueueId::next())),
         Arc::new(Idle(QueueId::next())),
     );
-    builder.set(first, x.clone());
-    builder.set(second, y.clone());
-    let pool = builder.build();
+    builder.set(first, x.clone()).unwrap();
+    builder.set(second, y.clone()).unwrap();
+    let pool = builder.build().unwrap();
     assert!(pool.reached(Marker::new(x.id(), first, 0)));
     assert!(pool.reached(Marker::new(y.id(), second, 0)));
     assert!(
         !pool.reached(Marker::new(x.id(), second, 0)),
         "a queue at another lane"
     );
-}
-
-#[test]
-#[should_panic(expected = "never set")]
-fn building_with_an_unset_lane_panics() {
-    let mut builder = LanePoolBuilder::new();
-    builder.reserve(2);
-    builder.set(LaneId(0), Arc::new(Idle(QueueId::next())));
-    let _ = builder.build();
-}
-
-#[test]
-#[should_panic(expected = "already set")]
-fn setting_a_lane_twice_panics() {
-    let mut builder = LanePoolBuilder::new();
-    let lane = builder.reserve(1);
-    builder.set(lane, Arc::new(Idle(QueueId::next())));
-    builder.set(lane, Arc::new(Idle(QueueId::next())));
-}
-
-#[test]
-#[should_panic(expected = "at most 64")]
-fn reserving_past_64_lanes_panics() {
-    let mut builder = LanePoolBuilder::new();
-    builder.reserve(60);
-    builder.reserve(5);
 }

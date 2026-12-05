@@ -460,7 +460,7 @@ impl<L: Timeline + ?Sized> StageCx<'_, L> {
     /// The stage orders itself behind [`waits`](Self::waits) on the lane, submits, and returns the marker of its work
     /// in [`Submitted::marker`]; the graph awaits nothing for it.
     pub fn lane_handle(&self) -> Option<&Arc<L>> {
-        self.lane.map(|lane| self.lanes.lane(lane))
+        self.lane.map(|lane| self.lanes.lane_unchecked(lane))
     }
 
     /// Holds the stage at a [`Gate`] from inside [`Stage::run`]: for a stage that finds, while it runs, that what it needs
@@ -909,7 +909,7 @@ pub enum GraphError {
     Pool(String),
     /// The pooled run count is refused by the run pool.
     RunCapacity(PoolCapacityError),
-    /// The reserved lanes name a lane the pool lacks, or reserve every lane of it.
+    /// A stage or the reserved lanes name a lane the pool lacks, or the reserved lanes take every lane of it.
     Lanes(String),
 }
 
@@ -1140,7 +1140,8 @@ pub(crate) fn merge(markers: &mut Vec<Marker>, marker: Marker) {
 
 /// Whether `marker` is of a lane of `lanes`, and of that lane's queue. (`testing::StageHarness` judges answers with it.)
 pub(crate) fn is_pool_marker<L: Timeline + ?Sized>(lanes: &LanePool<L>, marker: Marker) -> bool {
-    usize::from(marker.lane.0) < lanes.len() && lanes.lane(marker.lane).id() == marker.queue
+    usize::from(marker.lane.0) < lanes.len()
+        && lanes.lane_unchecked(marker.lane).id() == marker.queue
 }
 
 /// The failure of a stage whose marker names a queue that is no lane of `lanes`: the boundary could never reach it.
@@ -1340,7 +1341,7 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> StageGraph<Q, L> 
     /// `stages[i]` implements `spec.stages()[i]`. `retire` runs once per quantum, in a frame, after its boundary: the
     /// retirement's frame, or for a quantum that touched no lane its own last frame, or else one pooled frame (the
     /// conclude rule in the module documentation). It never runs inside the call that drops a [`QuantumRef`].
-    /// [`GraphError::Pool`] if the work pool cannot be built, [`GraphError::RunCapacity`] if the run count is refused, [`GraphError::Lanes`] if the reserved lanes name a lane the pool lacks or cover every lane, and [`GraphError::Closed`] if the lattice took no sources.
+    /// [`GraphError::Pool`] if the work pool cannot be built, [`GraphError::RunCapacity`] if the run count is refused, [`GraphError::Lanes`] if a stage or the reserved lanes name a lane the pool lacks or the reserved lanes cover every lane, and [`GraphError::Closed`] if the lattice took no sources.
     pub fn new(
         spec: StageGraphSpec,
         stages: Vec<Arc<dyn Stage<Q, L>>>,
@@ -1386,13 +1387,14 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> StageGraph<Q, L> 
         let topology = Topology::of(&spec)?;
         for stage in &spec.stages {
             for lane in &stage.lanes {
-                assert!(
-                    usize::from(lane.0) < runtime.lanes.len(),
-                    "stage {} names lane {} of a pool of {}",
-                    stage.name,
-                    lane.0,
-                    runtime.lanes.len()
-                );
+                if usize::from(lane.0) >= runtime.lanes.len() {
+                    return Err(GraphError::Lanes(format!(
+                        "stage {} names lane {} of a pool of {}",
+                        stage.name,
+                        lane.0,
+                        runtime.lanes.len()
+                    )));
+                }
             }
         }
         let compute = compute_lanes(&spec.reserved_lanes, runtime.lanes.len())?;
@@ -2735,7 +2737,7 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Run<Q, L> {
     fn lane_marker(&self, lane: usize) -> Marker {
         let id = LaneId(lane as u16);
         Marker::new(
-            self.core.runtime.lanes.lane(id).id(),
+            self.core.runtime.lanes.lane_unchecked(id).id(),
             id,
             self.lanes.value(lane),
         )
@@ -2853,7 +2855,7 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Run<Q, L> {
         if usize::from(marker.lane.0) >= lanes.len() {
             return false;
         }
-        let Some(control) = lanes.lane(marker.lane).control() else {
+        let Some(control) = lanes.lane_unchecked(marker.lane).control() else {
             return false;
         };
         state.edge_slot.rearm();
@@ -2965,7 +2967,13 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Run<Q, L> {
         let Some(status) = state.edge_slot.status() else {
             return false;
         };
-        let Some(control) = self.core.runtime.lanes.lane(LaneId(lane as u16)).control() else {
+        let Some(control) = self
+            .core
+            .runtime
+            .lanes
+            .lane_unchecked(LaneId(lane as u16))
+            .control()
+        else {
             return false;
         };
         match control.confirm_retired(status) {
@@ -3128,7 +3136,7 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Run<Q, L> {
         while rest != 0 {
             let lane = rest.trailing_zeros() as u16;
             rest &= rest - 1;
-            if lanes.lane(LaneId(lane)).control().is_some() {
+            if lanes.lane_unchecked(LaneId(lane)).control().is_some() {
                 return LaneId(lane);
             }
         }
@@ -3178,7 +3186,7 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Run<Q, L> {
             .core
             .runtime
             .lanes
-            .lane(self.retire_lane())
+            .lane_unchecked(self.retire_lane())
             .control()
             .is_some();
         // Java always arms `home.notifyRetired` after `abandonUnsubmitted(home)`: here when a lane was used, or an
@@ -3234,7 +3242,7 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Run<Q, L> {
     /// instead.
     fn join_lanes(&self, used: u64) -> bool {
         let lanes = &self.core.runtime.lanes;
-        let Some(retire) = lanes.lane(self.retire_lane()).control() else {
+        let Some(retire) = lanes.lane_unchecked(self.retire_lane()).control() else {
             return false;
         };
         let mut others = used & !(1u64 << self.retire_lane().0);
@@ -3273,7 +3281,7 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Run<Q, L> {
     /// waiting on the cell).
     fn arm_retirement(self: &Arc<Self>, next: &mut Option<Work<Q, L>>) -> bool {
         let lanes = &self.core.runtime.lanes;
-        let Some(retire) = lanes.lane(self.retire_lane()).control() else {
+        let Some(retire) = lanes.lane_unchecked(self.retire_lane()).control() else {
             return false;
         };
         self.retire_slot.rearm();
@@ -3281,7 +3289,7 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Run<Q, L> {
             return false;
         }
         let lane = self.retire_lane();
-        let queue = lanes.lane(lane);
+        let queue = lanes.lane_unchecked(lane);
         let marker = Marker::new(queue.id(), lane, queue.issued());
         self.send(
             Kind::Retired,
@@ -3300,7 +3308,7 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Run<Q, L> {
     /// that panics fails the quantum and the others still run. Returns whether any unsubmitted stage's `abandoned` hook
     /// may have enqueued timeline work on the home lane.
     fn abandon_unsubmitted(&self) -> bool {
-        let home = self.core.runtime.lanes.lane(self.home());
+        let home = self.core.runtime.lanes.lane_unchecked(self.home());
         let mut any = false;
         // SAFETY: every stage is done; the quantum is taken by the retirement, after the boundary.
         unsafe {
@@ -3334,7 +3342,7 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Run<Q, L> {
         let Some(status) = self.retire_slot.status() else {
             return;
         };
-        if let Some(control) = lanes.lane(self.retire_lane()).control()
+        if let Some(control) = lanes.lane_unchecked(self.retire_lane()).control()
             && let Some(error) = control.confirm_retired(status)
         {
             self.note(QuantumOutcome::TimelineFailed {
@@ -3778,7 +3786,7 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> GraphStep<Q, L> {
         let lanes = &runtime.lanes;
         self.seen.clear();
         self.seen
-            .extend((0..lanes.len()).map(|i| lanes.lane(LaneId(i as u16)).completed()));
+            .extend((0..lanes.len()).map(|i| lanes.lane_unchecked(LaneId(i as u16)).completed()));
         self.not_before = Some(runtime.clock.now() + runtime.retry_backstop);
         self.retried = true;
     }
@@ -3792,7 +3800,7 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> GraphStep<Q, L> {
         self.seen
             .iter()
             .enumerate()
-            .any(|(i, &seen)| lanes.lane(LaneId(i as u16)).completed() > seen)
+            .any(|(i, &seen)| lanes.lane_unchecked(LaneId(i as u16)).completed() > seen)
     }
 
     /// Whether the timeline may still use what the quantum holds: the frame's marker, or what it was handed over to
@@ -4742,12 +4750,15 @@ mod tests {
                 .map(|_| Arc::new(HandLane::with(controlled)))
                 .collect();
             // Fixed placement: the tests below name the lanes stages take (Java's `fixed` placement).
-            let pool = Arc::new(LanePool::new(
-                hands
-                    .iter()
-                    .map(|h| h.clone() as Arc<dyn Timeline>)
-                    .collect(),
-            ));
+            let pool = Arc::new(
+                LanePool::new(
+                    hands
+                        .iter()
+                        .map(|h| h.clone() as Arc<dyn Timeline>)
+                        .collect(),
+                )
+                .unwrap(),
+            );
             Self {
                 runtime: GraphRuntime {
                     lanes: pool,
@@ -6123,7 +6134,7 @@ mod tests {
             }
         }
         let hands: Vec<Arc<HandLane>> = (0..2).map(|_| Arc::new(HandLane::default())).collect();
-        let pool = Arc::new(LanePool::typed(hands.clone()));
+        let pool = Arc::new(LanePool::typed(hands.clone()).unwrap());
         let mut spec = StageGraphSpec::new();
         let on_lane_one = spec.stage(StageSpec {
             name: "timeline",
@@ -11251,7 +11262,7 @@ mod tests {
         };
 
         let lane0 = Arc::new(HandLane::with(false));
-        let pool = Arc::new(LanePool::new(vec![lane0.clone() as Arc<dyn Timeline>]));
+        let pool = Arc::new(LanePool::new(vec![lane0.clone() as Arc<dyn Timeline>]).unwrap());
         let runtime = GraphRuntime {
             lanes: pool.clone(),
             clock: Clock::wall(),
