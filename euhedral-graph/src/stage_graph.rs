@@ -7829,7 +7829,7 @@ mod tests {
         assert_eq!(h.ran_with(3, 0).unwrap().1, [(0, 1)]);
     }
 
-    /// A stage that sets its own quantum's kill switch while it runs, then returns a host completion and has a
+    /// A stage that sets its own graph's kill flag while it runs, then returns a host completion and has a
     /// completion-edge successor: Java's deferral keeps the quantum live until the host work ends.
     struct KillsThenDefers {
         kill: KillSlot,
@@ -8061,7 +8061,7 @@ mod tests {
         assert_eq!(graph.live(), 0);
     }
 
-    /// A stage that sets its own quantum's kill switch while it runs, then submits a marker on its lane (and a host
+    /// A stage that sets its own graph's kill flag while it runs, then submits a marker on its lane (and a host
     /// completion that never gets ready, if it has one).
     struct KillsThenSubmits {
         kill: KillSlot,
@@ -8679,7 +8679,7 @@ mod tests {
         assert_eq!(graph.live(), 0);
     }
 
-    /// Once the quantum's kill switch is set, spending its gate any way (release, `fail`, drop) ends the quantum as killed,
+    /// Once the graph's kill flag is set, spending its gate any way (release, `fail`, drop) ends the quantum as killed,
     /// and the stage is abandoned once: the kill is noted whichever spend comes first.
     #[test]
     fn a_gate_taken_in_run_and_spent_after_a_kill_ends_the_quantum_as_killed() {
