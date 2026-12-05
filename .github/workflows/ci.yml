@@ -79,6 +79,9 @@ jobs:
       euhedral_net: ${{ steps.affected.outputs.euhedral_net }}
       euhedral_gpu: ${{ steps.affected.outputs.euhedral_gpu }}
       euhedral_benchmarks: ${{ steps.affected.outputs.euhedral_benchmarks }}
+      lint_any: ${{ steps.affected.outputs.lint_any }}
+      lint_packages: ${{ steps.affected.outputs.lint_packages }}
+      lint_crates: ${{ steps.affected.outputs.lint_crates }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -242,6 +245,81 @@ jobs:
         run: |
           cargo clippy -p euhedral-gpu --all-targets --features cuda -- -D warnings
           cargo test -p euhedral-gpu --features cuda
+
+      - name: Cancel the run (github)
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
+
+  # A change that only edits comments in a crate's sources leaves the crate lint only (scripts/ci/affected.py): fmt and
+  # clippy, and no other job. A doc comment can still fail a doc lint, and a doctest is code (never comment-only).
+  lint:
+    needs: changes
+    if: needs.changes.outputs.lint_any == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.only_os && inputs.only_os != 'all' && format('["{0}"]', inputs.only_os) || '["ubuntu-latest","windows-2025"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      LINT_PACKAGES: ${{ needs.changes.outputs.lint_packages }}
+      LINT_CRATES: ${{ needs.changes.outputs.lint_crates }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the toolchain pinned in mise.toml (github)
+        run: |
+          version=$(sed -n 's/^rust = .*version = "\([^"]*\)".*/\1/p' mise.toml)
+          rustup toolchain install "$version" --profile minimal --component rustfmt --component clippy
+          rustup default "$version"
+          rustc --version
+          cargo --version
+
+      - name: Drop the preinstalled stable toolchain (github)
+        run: rustup toolchain uninstall stable || true
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: workspace-${{ matrix.os }}
+          save-if: false
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: |
+          read -ra packages <<<"$LINT_PACKAGES"
+          cargo clippy "${packages[@]}" --all-targets -- -D warnings
+
+      - name: Clippy (production libraries, no dev features)
+        run: |
+          read -ra packages <<<"$LINT_PACKAGES"
+          cargo clippy "${packages[@]}" --lib -- -D warnings
+
+      - name: Clippy, CUDA backend
+        run: |
+          for crate in euhedral-memory euhedral-gpu; do
+            case " $LINT_CRATES " in
+              *" $crate "*) cargo clippy -p "$crate" --all-targets --features cuda -- -D warnings ;;
+            esac
+          done
+
+      - name: Workspace lock scanner
+        run: cargo test -p euhedral-core --test lock_scanner
+
+      - name: Compile the loom builds
+        if: runner.os == 'Linux'
+        run: |
+          for crate in euhedral-data-structures euhedral-graph euhedral-gpu; do
+            case " $LINT_CRATES " in
+              *" $crate "*) RUSTFLAGS="--cfg loom" cargo test -p "$crate" --release --lib --no-run ;;
+            esac
+          done
 
       - name: Cancel the run (github)
         if: failure()
@@ -498,7 +576,7 @@ jobs:
   # Always runs, and fails only if a job failed or was cancelled: a job skipped because no crate it covers
   # was affected counts as success. This is the one check to require on a branch.
   ci-ok:
-    needs: [changes, workspace, bazel, bazel-windows, miri-build, miri]
+    needs: [changes, workspace, lint, bazel, bazel-windows, miri-build, miri]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
