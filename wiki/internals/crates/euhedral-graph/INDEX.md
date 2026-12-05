@@ -2,6 +2,8 @@
 
 [`euhedral-graph`](../../../../euhedral-graph/src/lib.rs) sits at Layer 4, building on `euhedral-core`, `euhedral-data-structures` and `euhedral-hardware-utils` with `#![deny(unsafe_code)]` (allowing narrow, documented `unsafe` only in `Sequencer`, `stage_graph`, `host_completion` and `retire_slot`). Nothing in the crate spawns a thread or blocks a worker: follow-up work starts either on **submission** (ordering behind a `Marker` on the timeline) or on **completion** (discovered when a lattice worker executes a source's reusable key frame).
 
+Architecture overview, in pictures: [`docs/design/euhedral-graph.md`](../../../../docs/design/euhedral-graph.md).
+
 ## Sub-pages
 
 | Page | Coverage |
