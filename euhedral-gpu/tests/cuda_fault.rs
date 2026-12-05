@@ -148,7 +148,7 @@ fn a_device_fault_surfaces_through_confirm_retired_and_poisons_the_device() {
     assert!(pool.reached(after_poke));
     assert_eq!(s[0].queue().completed(), after_poke.value);
 
-    // The continuation behind the fault is still offered by the device's callback.
+    // The continuation behind the fault is still released by the device's callback.
     assert!(wait_until(Duration::from_secs(10), || {
         inbox::pool_work(&continuations, &inbox);
         !confirmed.lock().unwrap().is_empty()

@@ -25,6 +25,7 @@
 )]
 
 use euhedral_core::frames::{Frame, FrameError, FrameHeader, TypedFrame};
+use euhedral_core::generics::LatticeSource as _;
 use euhedral_core::impls::FrameFactory;
 use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason};
 use euhedral_data_structures::queues::{Consumer, Multi, PlainQueue, Producer, Queue, Single};
@@ -38,8 +39,8 @@ use std::time::Instant;
 
 use crate::{GpuError, POISONED_STATUS, RetireListener, RetireTicket, Stream};
 
-/// A frame that runs a closure once and owns whatever the closure moved in: the frame of a chain that carries a
-/// submitter (and a graph) from one continuation to the next.
+/// A frame that runs a closure once and owns whatever the closure moved in, such as a submitter (and a graph) it
+/// carries from one frame to the next.
 ///
 /// [`RunnableFrame`](euhedral_core::frames::RunnableFrame) runs a shared `Fn`, which cannot give away what it holds;
 /// this runs an `FnOnce` through `&mut self`, so the closure may own a submitter and hand it on, with no lock or
@@ -286,10 +287,11 @@ pub fn retire_into_with<S: Stream, T: Send + 'static>(
     };
     let lane = parcel.stream.lane();
     let lanes = &body.lanes;
+    let partition = usize::from(lane.0) % pool.sources().len();
     let refusal =
         if usize::from(lane.0) >= lanes.len() || lanes.lane(lane).id() != parcel.stream.id() {
             Some("the stream's lane is not one of the continuation pool's lanes")
-        } else if pool.is_complete() {
+        } else if pool.sources()[partition].is_complete() {
             Some("the continuation pool has completed")
         } else if parcel.stream.outstanding_tickets() > 0 {
             Some("a listener-free retirement is already outstanding on this stream")
@@ -304,7 +306,6 @@ pub fn retire_into_with<S: Stream, T: Send + 'static>(
         Err(error) => return Err(refuse(frame, error)),
     };
     parcel.issued = lanes.lane(lane).issued();
-    let partition = usize::from(lane.0) % pool.sources().len();
     pool.offer(partition, frame).map_err(|frame| {
         refuse(
             frame,
