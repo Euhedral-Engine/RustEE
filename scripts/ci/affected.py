@@ -630,7 +630,7 @@ def shard_problems(shards):
     return problems
 
 
-def miri_selection(graph, files, shards, old_shards=(), comment_only=frozenset()):
+def miri_selection(graph, files, shards, old_shards=(), comment_only=frozenset(), tip_shards=None):
     """[(shard, why)] for the Miri shards that run for the changed `files`, in the shards' order.
 
     A shard runs because its crate is affected (the crate's files, or a root build file, or a crate it depends on), or
@@ -640,16 +640,18 @@ def miri_selection(graph, files, shards, old_shards=(), comment_only=frozenset()
     crates, everything, reason = affected(graph, code, workflow_is_everything=False)
     old = {s["name"]: s for s in old_shards}
     mine = {s["name"]: s for s in shards}
-    # A shard the base has that the pull request dropped or changed still runs with the base's definition.
+    # A shard the base tip has that the pull request dropped or changed still runs with the base's definition.
     kept = [
         o if o["name"] not in mine else dict(o, name=o["name"] + " (base definition)")
-        for o in old_shards
+        for o in (old_shards if tip_shards is None else tip_shards)
         if mine.get(o["name"]) != o
     ]
     why = {s["name"]: [] for s in shards + kept}
     for s in shards + kept:
         if s["crate"] in crates:
             why[s["name"]].append(f"{s['crate']} is affected ({reason})")
+        elif s in kept and s["crate"] not in graph.dirs:
+            why[s["name"]].append(f"{s['crate']} is not in the workspace any more: the base's shard must still pass")
         if TOOLCHAIN_FILE in files:
             why[s["name"]].append(f"{TOOLCHAIN_FILE} changed: the nightly changes Miri's results")
     for s in shards:
@@ -769,7 +771,7 @@ def main(argv=None):
     unknown = {s["crate"] for s in shards} - set(graph.dirs)
     if unknown:
         ap.error(f"{args.miri_shards} names crates that are not in the workspace: {sorted(unknown)}")
-    files, old_shards, quiet, lint = None, [], frozenset(), frozenset()
+    files, old_shards, tip_shards, quiet, lint = None, [], None, frozenset(), frozenset()
     if args.all:
         crates, everything, reason = set(graph.dirs), True, "everything was asked for"
         selection = miri_everything(shards, reason)
@@ -781,6 +783,7 @@ def main(argv=None):
             try:
                 files = changed_files(root, args.base, args.head, args.merge_base)
                 old_shards = shards_at(root, args.base, args.head, args.merge_base)
+                tip_shards = shards_at(root, args.base, args.head, False)
                 quiet = comment_only_files(root, args.base, args.head, args.merge_base, files)
             except subprocess.CalledProcessError as e:
                 print(f"cannot diff {args.base}..{args.head}: {e.stderr.strip()}", file=sys.stderr)
@@ -790,7 +793,7 @@ def main(argv=None):
             selection = miri_everything(shards, reason)
         else:
             crates, everything, reason, lint = classify(graph, files, quiet)
-            selection = miri_selection(graph, files, shards, old_shards, quiet)
+            selection = miri_selection(graph, files, shards, old_shards, quiet, tip_shards)
     out = outputs(graph, crates, everything, reason, selection, lint)
     lines = [f"{k}={v}" for k, v in out.items()]
     print("\n".join(lines))

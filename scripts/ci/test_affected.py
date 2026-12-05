@@ -596,6 +596,20 @@ class Miri(unittest.TestCase):
         got = A.miri_selection(G, ["euhedral-core/src/a.rs"], neutered, base)
         self.assertIn(base[0]["commands"], [s["commands"] for s, _ in got])
 
+    def test_a_base_shard_whose_crate_the_pull_request_renamed_still_runs(self):
+        # The workspace G has no package "old": the pull request renamed it and pointed its own shard at the new name.
+        base = self.SHARDS + [{"name": "x", "crate": "old", "seeds": 1, "commands": ["-p old t"]}]
+        mine = self.SHARDS + [{"name": "x", "crate": "kore", "seeds": 1, "commands": ["-p kore matches_nothing"]}]
+        got = A.miri_selection(G, ["euhedral-gpu/src/a.rs"], mine, base)
+        self.assertIn(["-p old t"], [s["commands"] for s, _ in got])
+
+    def test_the_shards_kept_are_the_base_tips_not_the_merge_bases(self):
+        merge_base = [self.SHARDS[1], self.SHARDS[2]]
+        tip = self.SHARDS
+        dropped = merge_base
+        got = A.miri_selection(G, ["euhedral-core/src/a.rs"], dropped, merge_base, frozenset(), tip)
+        self.assertIn("a", [s["name"] for s, _ in got])
+
     def test_the_workflow_without_a_canary_runs_no_shard(self):
         shards = [{k: v for k, v in s.items() if k != "canary"} for s in self.SHARDS]
         self.assertEqual(A.miri_selection(G, [".github/workflows/ci.yml"], shards, shards), [])
