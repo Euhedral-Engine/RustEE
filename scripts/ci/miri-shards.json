@@ -65,6 +65,22 @@
   ]
  },
  {
+  "name": "data-structures: object pool, single-threaded",
+  "crate": "euhedral-data-structures",
+  "seeds": 1,
+  "commands": [
+   "cargo miri test -p euhedral-data-structures --test object_pool -- --skip pooled_and_pool_auto_traits_preserve_send_and_sync_contracts --skip concurrent_returns_to_single_pool_preserve_every_identity_without_duplication --skip concurrent_checkouts_and_returns_on_shared_pool_preserve_every_identity --skip a_take_that_meets_a_held_consumer_misses_and_the_caller_constructs"
+  ]
+ },
+ {
+  "name": "data-structures: object pool, threads",
+  "crate": "euhedral-data-structures",
+  "seeds": 16,
+  "commands": [
+   "cargo miri test -p euhedral-data-structures --test object_pool -- --exact pooled_and_pool_auto_traits_preserve_send_and_sync_contracts concurrent_returns_to_single_pool_preserve_every_identity_without_duplication concurrent_checkouts_and_returns_on_shared_pool_preserve_every_identity a_take_that_meets_a_held_consumer_misses_and_the_caller_constructs"
+  ]
+ },
+ {
   "name": "hardware-utils: CPU sets",
   "crate": "euhedral-hardware-utils",
   "seeds": 1,
