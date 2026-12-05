@@ -75,9 +75,12 @@ fn start_lattice() -> Arc<ControlPlaneLattice> {
 #[test]
 fn a_graph_attaches_its_partitions_at_build_and_keeps_them_while_idle() {
     let lattice = start_lattice();
-    let pool = Arc::new(LanePool::new(vec![
-        Arc::new(IdleLane(QueueId::next())) as Arc<dyn Timeline>
-    ]));
+    let pool = Arc::new(
+        LanePool::new(vec![
+            Arc::new(IdleLane(QueueId::next())) as Arc<dyn Timeline>
+        ])
+        .unwrap(),
+    );
     let mut spec = StageGraphSpec::new();
     spec.stage(StageSpec {
         name: "host",
@@ -140,7 +143,8 @@ fn build_graph(
 ) -> Result<Arc<StageGraph<u64, dyn Timeline>>, GraphError> {
     let lanes = LanePool::new(vec![
         Arc::new(IdleLane(QueueId::next())) as Arc<dyn Timeline>
-    ]);
+    ])
+    .unwrap();
     StageGraph::new(
         spec,
         vec![Arc::new(HostStage) as Arc<dyn Stage<u64>>],

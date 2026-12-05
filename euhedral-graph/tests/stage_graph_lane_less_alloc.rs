@@ -148,9 +148,12 @@ struct Harness {
 /// Builds a two-stage lane-less graph whose quanta complete (`0` and `1 mod 3`) or fail at the
 /// root (`2 mod 3`).
 fn build_graph() -> Harness {
-    let pool = Arc::new(LanePool::new(vec![
-        Arc::new(IdleLane(QueueId::next())) as Arc<dyn Timeline>
-    ]));
+    let pool = Arc::new(
+        LanePool::new(vec![
+            Arc::new(IdleLane(QueueId::next())) as Arc<dyn Timeline>
+        ])
+        .unwrap(),
+    );
     let queue = MpscQueue::<FrameBox>::bounded(1024);
     let frames = queue.consumer();
     let mut spec = StageGraphSpec::new();
