@@ -63,6 +63,8 @@ impl LatticeReceiver for Gate {
 struct Shared {
     gate: Arc<Gate>,
     closed: AtomicBool,
+    /// Set to leave the worker held at the gate when a clone closes.
+    keep_held: AtomicBool,
     /// Runs once, when a clone first reports itself drained.
     on_drained: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Every clone made, so that nothing frees a clone's queues but the shard's own close.
@@ -141,7 +143,9 @@ impl CloneableObject for Held {
         self.inner.close();
         if !self.template {
             self.shared.closed.store(true, Ordering::Release);
-            self.shared.gate.open();
+            if !self.shared.keep_held.load(Ordering::Acquire) {
+                self.shared.gate.open();
+            }
         }
     }
 }
@@ -393,5 +397,25 @@ mod tests {
         // Closing the shard later is what drops the frame.
         shard.close();
         fixture.assert_b_dropped();
+    }
+
+    #[test]
+    fn a_worker_that_never_stops_still_has_its_queue_drained() {
+        let _turn = pinned_turn();
+        let Some(fixture) = Fixture::start(Duration::from_millis(50), true) else {
+            return;
+        };
+        let Fixture { shard, core, .. } = &fixture;
+        fixture.shared.keep_held.store(true, Ordering::Release);
+        let handle: Arc<dyn LatticeNode> = shard.state.lock().core_handles[*core].clone().unwrap();
+        fixture.hold_the_worker_and_queue_b(&handle);
+
+        // The worker stays in `A` past the close's deadline, and `B` waits behind it.
+        shard.close();
+        let gate_held = !fixture.shared.gate.timed_out.load(Ordering::Acquire);
+        let dropped = fixture.events.dropped.load(Ordering::Acquire);
+        fixture.shared.gate.open();
+        assert!(gate_held, "the worker was released before the close ended");
+        assert_eq!(dropped, 1, "the queued frame was not dropped");
     }
 }

@@ -541,7 +541,7 @@ impl ControlPlaneShard {
         if !state.started || state.generation != generation {
             drop(state);
             if close {
-                close_clone(&self.name, &clone, self.deadline());
+                self.retire_clone(clone, retiring);
             }
             return;
         }
@@ -565,12 +565,17 @@ impl ControlPlaneShard {
         }
         drop(state);
         if close {
-            let (name, timeout) = (self.name.clone(), self.shutdown_timeout);
-            let retire = move || close_clone(&name, &clone, Instant::now() + timeout);
-            match retiring {
-                Some(handle) => handle.defer_retirement(Box::new(retire)),
-                None => retire(),
-            }
+            self.retire_clone(clone, retiring);
+        }
+    }
+
+    /// Closes `clone` once no routing generation reaches its `retiring` handle.
+    fn retire_clone(&self, clone: ObjectClone, retiring: Option<Arc<LatticeEdge>>) {
+        let (name, timeout) = (self.name.clone(), self.shutdown_timeout);
+        let retire = move || close_clone(&name, &clone, Instant::now() + timeout);
+        match retiring {
+            Some(handle) => handle.defer_retirement(Box::new(retire)),
+            None => retire(),
         }
     }
 
@@ -658,9 +663,8 @@ impl ControlPlaneShard {
         if let Some(distributor) = stopped.distributor {
             distributor.close();
         }
-        for (_, clone) in stopped.clones {
-            close_clone(&self.name, &clone, deadline);
-        }
+        let clones: Vec<_> = stopped.clones.into_iter().map(|(_, clone)| clone).collect();
+        close_clones(&self.name, &clones, deadline);
         // Queued drain tasks still run: each closes its clone once it sees the shard has stopped.
         if let Some(pool) = stopped.pool {
             pool.shutdown();
@@ -846,30 +850,55 @@ fn update_clone(name: &str, clone: &ObjectClone, snapshot: Option<&CoreSnapshot>
 }
 
 /// Closes `clone`, waits until `deadline` for its workers to stop, drops the frames it still holds,
-/// and dumps its locks. A caller whose drain wait is over takes a fresh deadline for this.
+/// and dumps its locks. A caller whose drain wait is over takes a fresh deadline for this. It is
+/// safe where no other core's worker can still route to the clone; to close several clones
+/// together, see [`close_clones`].
 fn close_clone(name: &str, clone: &ObjectClone, deadline: Instant) {
+    close_workers(name, clone);
+    workers_stopped(name, clone, deadline);
+    clear_clone(name, clone, deadline);
+}
+
+/// Closes every clone, waits until `deadline` for all their workers to stop, and then clears
+/// each clone, whether or not every worker has stopped.
+fn close_clones(name: &str, clones: &[ObjectClone], deadline: Instant) {
+    for clone in clones {
+        close_workers(name, clone);
+    }
+    for clone in clones {
+        workers_stopped(name, clone, deadline);
+    }
+    for clone in clones {
+        clear_clone(name, clone, deadline);
+    }
+}
+
+/// Closes `clone`, which tells its workers to stop.
+fn close_workers(name: &str, clone: &ObjectClone) {
     if panic::catch_unwind(AssertUnwindSafe(|| clone.close())).is_err() {
         log::error!(target: name, "failed to close the clone on core {:?}", clone.core());
     }
+}
+
+/// Waits until `deadline` for the workers of a closed `clone` to stop, and warns if one has not.
+fn workers_stopped(name: &str, clone: &ObjectClone, deadline: Instant) {
     let stopped = clone
         .liveness_registry()
         .is_none_or(|registry| registry.await_termination(deadline));
-    if stopped {
-        // Each pass must clear fewer frames than the one before, so a clone that keeps
-        // refilling cannot hold the close.
-        let mut previous = u64::MAX;
-        while let Ok(cleared @ 1..) =
-            panic::catch_unwind(AssertUnwindSafe(|| clone.reset(deadline)))
-            && cleared < previous
-        {
-            previous = cleared;
-        }
-    } else {
+    if !stopped {
         log::warn!(
             target: name,
-            "timed out waiting for the workers of the clone on core {:?}; continuing shutdown",
+            "timed out waiting for the workers of the clone on core {:?}; clearing it anyway",
             clone.core()
         );
+    }
+}
+
+/// Drops the frames a closed `clone` holds and dumps its locks. One pass empties it once the
+/// workers have stopped; a worker that has not stopped is drained around.
+fn clear_clone(name: &str, clone: &ObjectClone, deadline: Instant) {
+    if panic::catch_unwind(AssertUnwindSafe(|| clone.reset(deadline))).is_err() {
+        log::error!(target: name, "failed to clear the clone on core {:?}", clone.core());
     }
     clone.dump_locks();
 }

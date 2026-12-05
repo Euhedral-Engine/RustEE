@@ -48,6 +48,7 @@ rust_library(
         [
             "README.md",
             "src/**",
+            "tests/unit/control_plane/cache.rs",
             "tests/unit/control_plane/shard.rs",
             "tests/unit/frames/pipeline.rs",
             "tests/unit/ingest/queue/race.rs",
