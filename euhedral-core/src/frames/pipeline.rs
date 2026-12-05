@@ -723,4 +723,5 @@ impl<C: Chain> PipelineBuilder<C> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/frames/pipeline/tests.rs"]
 mod tests;

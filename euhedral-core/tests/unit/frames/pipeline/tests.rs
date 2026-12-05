@@ -877,5 +877,5 @@ fn chains_run_to_completion_across_worker_threads() {
     assert_eq!(statuses.len(), CHAINS as usize);
 }
 
-#[path = "../../../tests/unit/frames/pipeline.rs"]
+#[path = "../pipeline.rs"]
 mod unwind;
