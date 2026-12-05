@@ -67,6 +67,18 @@ struct Shared {
     on_drained: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Every clone made, so that nothing frees a clone's queues but the shard's own close.
     kept: Mutex<Vec<Arc<dyn CloneableObject>>>,
+    /// How many clears ran while a worker of some clone was still running.
+    cleared_with_running_workers: AtomicUsize,
+}
+
+impl Shared {
+    fn a_worker_runs(&self) -> bool {
+        self.kept.lock().unwrap().iter().any(|clone| {
+            clone
+                .liveness_registry()
+                .is_some_and(|registry| registry.workers().iter().any(|worker| worker.running))
+        })
+    }
 }
 
 /// A real fragment whose clones report to `shared`. Its worker runs only if `workers` is set; a clone's
@@ -126,6 +138,11 @@ impl CloneableObject for Held {
     }
 
     fn reset(&self, deadline: Instant) -> u64 {
+        if !self.template && self.shared.a_worker_runs() {
+            self.shared
+                .cleared_with_running_workers
+                .fetch_add(1, Ordering::AcqRel);
+        }
         self.inner.reset(deadline)
     }
 
@@ -393,5 +410,54 @@ mod tests {
         // Closing the shard later is what drops the frame.
         shard.close();
         fixture.assert_b_dropped();
+    }
+
+    #[test]
+    fn the_shard_clears_no_clone_while_a_worker_of_another_runs() {
+        let _turn = pinned_turn();
+        let allowed = euhedral_hardware_utils::affinity::base_mask();
+        let cores: Vec<(usize, usize)> = Topology::system()
+            .core_infos()
+            .iter()
+            .rev()
+            .filter_map(|core| {
+                Some((
+                    core.core,
+                    core.cpus.iter().find(|&cpu| allowed.contains(cpu))?,
+                ))
+            })
+            .take(2)
+            .collect();
+        let [first, second] = cores[..] else {
+            return;
+        };
+        let registry = UpstreamRegistry::new();
+        let directory = CacheDirectory::new(registry.clone(), Topology::system().clone());
+        let shared = Arc::<Shared>::default();
+        let template = Arc::new(Held {
+            inner: Arc::new(FragmentConfig::default()),
+            shared: shared.clone(),
+            workers: true,
+            template: true,
+        });
+        let span = first.0.max(second.0) + 1;
+        let shard = ControlPlaneShard::new(&directory, 0, "shard", template, PATIENCE, span);
+        let upstream = LatticeEdge::new(&registry, Default::default());
+        shard.start(None, &topology(1, &[first, second]), upstream);
+        wait_until("the priming", || !shard.is_rebalancing());
+        wait_until("both workers to run", || {
+            shared.kept.lock().unwrap().iter().all(|clone| {
+                clone
+                    .liveness_registry()
+                    .is_some_and(|registry| registry.workers().iter().any(|worker| worker.running))
+            })
+        });
+
+        shard.close();
+        assert_eq!(
+            shared.cleared_with_running_workers.load(Ordering::Acquire),
+            0,
+            "a clone was cleared while a worker was still running"
+        );
     }
 }
