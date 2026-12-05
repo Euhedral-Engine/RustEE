@@ -247,8 +247,9 @@ pub fn retire_pool_spec<S: Stream, T: Send + 'static>(
 ///
 /// Every refusal comes before anything is armed, and hands the stream back in the error: the stream's lane is not one
 /// of the pool's lanes, the pool is complete, or the stream has a listener-free retirement outstanding
-/// ([`Stream::outstanding_tickets`]). So does arming that fails. A `complete` on another thread racing this call may
-/// refuse it after arming; the stream still comes back, and the armed retirement fills a slot nobody reads.
+/// ([`Stream::outstanding_tickets`]). So does arming that fails. A `complete` on another thread that lands after these
+/// checks does not refuse the call: it returns `Ok`, and the continuation goes the way of any other stranded one (see
+/// below), so complete a pool only once its chains ended.
 ///
 /// A continuation behind a fault of another lane never gets its callback: the user's health check finds the fault and
 /// calls [`LanePool::declare_dead`], and the continuation runs with [`POISONED_STATUS`], which
@@ -322,12 +323,10 @@ pub fn retire_into_with<S: Stream, T: Send + 'static>(
         Err(error) => return Err(refuse(frame, error)),
     };
     parcel.issued = lanes.lane(lane).issued();
-    pool.offer(partition, frame).map_err(|frame| {
-        refuse(
-            frame,
-            GpuError::Invalid("the continuation pool has completed".into()),
-        )
-    })
+    // A `complete` that raced this call after the check refuses the offer: the continuation is dropped, which gives it
+    // up as a stranded one (to the dead-letter handle, or plainly), and the call is still `Ok`.
+    drop(pool.offer(partition, frame).err());
+    Ok(())
 }
 
 /// Takes the stream and state back out of a frame that was not offered, with the error that refused it.
