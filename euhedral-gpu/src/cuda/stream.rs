@@ -592,7 +592,7 @@ impl DeviceQueue for CudaQueue {
     }
 
     fn health(&self) -> Option<Arc<DeviceHealth>> {
-        Some(self.gpu.health.clone())
+        Some(self.gpu.device().health().clone())
     }
 }
 
