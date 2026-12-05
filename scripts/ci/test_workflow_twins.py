@@ -1076,7 +1076,11 @@ class Gitea(unittest.TestCase):
         self.assertNotIn("--global", checkout)
         self.assertIn("http.followRedirects", checkout)
         self.assertIn("refs/heads/*:refs/remotes/origin/*", checkout)
-        self.assertIn('"$THIS_SHA"', checkout)
+        # The run tests its own commit by sha: a ref that moved since (a second merge to main) must not fail or change it.
+        self.assertIn('/usr/bin/git cat-file -e "$THIS_SHA^{commit}"', checkout)
+        self.assertIn('/usr/bin/git checkout -q --detach "$THIS_SHA"', checkout)
+        self.assertNotIn("rev-parse refs/remotes/this/run", checkout)
+        self.assertNotIn("--detach refs/", checkout)
 
     def test_rustdoc_runs_for_the_affected_packages_and_for_a_comment_only_change(self):
         for doc in (GITEA, GITHUB):

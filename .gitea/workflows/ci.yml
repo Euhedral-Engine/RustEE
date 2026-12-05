@@ -82,7 +82,7 @@ jobs:
       # No action runs here: `actions/checkout` starts `node` by name, and the image's PATH starts with directories an earlier
       # job can write, so a planted `node` would hold the token. The token reaches git for these commands as a header, which
       # is not stored in the clone's configuration, and no redirect is followed. Every branch is fetched (the diff is against
-      # the base branch's merge base), and the commit is the one the run is for: refused if its ref has moved since.
+      # the base branch's merge base), and the commit is the run's own, by its sha, whatever its ref says now.
       - name: Check out the commit (gitea)
         env:
           PATH: /usr/bin:/bin
@@ -98,8 +98,8 @@ jobs:
           GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0="http.$FORGE_URL/.extraHeader" GIT_CONFIG_VALUE_0="Authorization: Basic $auth" \
             GIT_CONFIG_KEY_1=http.followRedirects GIT_CONFIG_VALUE_1=false \
             /usr/bin/git fetch -q "$FORGE_URL/$THIS_REPO.git" "+refs/heads/*:refs/remotes/origin/*" "+$THIS_REF:refs/remotes/this/run"
-          test "$(/usr/bin/git rev-parse refs/remotes/this/run)" = "$THIS_SHA" || { echo "the ref $THIS_REF is no longer at $THIS_SHA"; exit 1; }
-          /usr/bin/git checkout -q --detach refs/remotes/this/run
+          /usr/bin/git cat-file -e "$THIS_SHA^{commit}" || { echo "the commit $THIS_SHA was not fetched"; exit 1; }
+          /usr/bin/git checkout -q --detach "$THIS_SHA"
 
       # Decides, before anything is installed, whether this push only merges a pull request that passed CI (the forge names
       # it, the merge commit has the previous main and the pull request head as its parents and adds nothing to their
