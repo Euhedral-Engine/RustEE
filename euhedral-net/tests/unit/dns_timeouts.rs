@@ -16,7 +16,10 @@ impl Frame for Delivered {
     }
 }
 
-#[allow(clippy::disallowed_methods, reason = "test driver: runs the frame a worker would, to check its lifecycle")]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test driver: runs the frame a worker would, to check its lifecycle"
+)]
 #[test]
 fn an_attempt_timeout_fires_at_its_deadline_and_not_before() {
     const TIMEOUT: Duration = Duration::from_secs(5);
