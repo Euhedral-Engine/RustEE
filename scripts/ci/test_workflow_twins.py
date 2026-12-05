@@ -348,7 +348,7 @@ class Twins(unittest.TestCase):
             self.assertIn(job, GITHUB["jobs"])
 
     def test_the_jobs_that_exist_in_one_file_only(self):
-        self.assertEqual(set(GITEA["jobs"]) - set(GITHUB["jobs"]), {"workflows", "check-repo", "device", "windows-workspace", "windows-bazel", "abort-bazel"})
+        self.assertEqual(set(GITEA["jobs"]) - set(GITHUB["jobs"]), {"workflows", "check-repo", "device", "windows-workspace", "windows-bazel"})
         self.assertEqual(set(GITHUB["jobs"]) - set(GITEA["jobs"]), {"bazel-windows"})
 
     def test_a_forge_only_step_is_in_its_own_forge(self):
@@ -443,7 +443,7 @@ class Twins(unittest.TestCase):
     def test_the_miri_matrix_is_dynamic_and_guarded(self):
         miri = GITEA["jobs"]["miri"]
         self.assertEqual(miri["strategy"]["matrix"], "${{ fromJSON(needs.changes.outputs.miri_matrix) }}")
-        self.assertIs(miri["strategy"]["fail-fast"], False)
+        self.assertNotIn("fail-fast", miri["strategy"])
         # An empty matrix fails the job, so the job must be skipped before the matrix expands.
         self.assertEqual(miri["if"], "needs.changes.outputs.miri == 'true'")
         self.assertEqual(miri["needs"], ["changes", "miri-build"])
@@ -792,24 +792,21 @@ class Gitea(unittest.TestCase):
         )
 
     def test_a_failed_job_cancels_the_run(self):
-        # Every job that can fail ends with a `failure()` step that cancels its own run, so the rest of it stops at once.
-        # The bazel job has no token, so `abort-bazel` does it when that job fails. `ci-ok` still reports the cancelled
-        # run as failed (`test_ci_ok_fails_on_failure_or_cancelled_only`).
+        # The runner cancels a failed run from the host, so no Linux job of the Gitea file has a cancel step of its own.
+        # The Windows jobs keep theirs until their VM image is rebuilt. `ci-ok` still reports the cancelled run as failed
+        # (`test_ci_ok_fails_on_failure_or_cancelled_only`).
         url = "${{ github.server_url }}/api/v1/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}"
         for job, body in GITEA["jobs"].items():
-            if job in ("ci-ok", "bazel"):
-                self.assertNotIn(CANCEL_STEP[0], json.dumps(body), job)
+            if body["runs-on"] != WINDOWS_LABEL:
+                self.assertNotIn(CANCEL_STEP[0], [s.get("name") for s in body["steps"]], job)
                 continue
             last = body["steps"][-1]
             self.assertEqual(last["name"], CANCEL_STEP[0], job)
-            # abort-bazel's only step has no `if`: no step before it can fail, so `failure()` there would skip it.
-            self.assertEqual(last.get("if"), None if job == "abort-bazel" else "failure()", job)
+            self.assertEqual(last.get("if"), "failure()", job)
             self.assertEqual(last["env"]["GITEA_TOKEN"], "${{ github.token }}", job)
             self.assertEqual(last["env"]["RUN_URL"], url, job)
             self.assertRegex(last["run"], r'curl -fsS --max-time 30 -X POST -H "Authorization: token \$GITEA_TOKEN" "\$RUN_URL/cancel"\s*$', job)
-            self.assertEqual(last["env"].get("PATH"), None if body["runs-on"] == WINDOWS_LABEL else "/usr/bin:/bin", job)
-        self.assertEqual(GITEA["jobs"]["abort-bazel"]["needs"], "bazel")
-        self.assertIn("abort-bazel", GITEA["jobs"]["ci-ok"]["needs"])
+            self.assertIsNone(last["env"].get("PATH"), job)
         for job, body in GITHUB["jobs"].items():
             if job == "ci-ok":
                 continue
@@ -837,7 +834,6 @@ class Gitea(unittest.TestCase):
             "miri": {"name", "needs", "if", "strategy", "runs-on", "env", "steps"},
             "windows-workspace": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "windows-bazel": {"needs", "if", "runs-on", "defaults", "steps"},
-            "abort-bazel": {"needs", "if", "runs-on", "env", "steps"},
             "ci-ok": {"needs", "if", "runs-on", "env", "steps"},
         }
         self.assertEqual({j: set(b) for j, b in GITEA["jobs"].items()}, keys)
@@ -852,7 +848,6 @@ class Gitea(unittest.TestCase):
             "miri": "needs.changes.outputs.miri == 'true'",
             "windows-workspace": "needs.changes.outputs.any == 'true'",
             "windows-bazel": "needs.changes.outputs.any == 'true'",
-            "abort-bazel": "failure() && needs.bazel.result == 'failure'",
             "ci-ok": "always()",
         }
         self.assertEqual({j: b["if"] for j, b in GITEA["jobs"].items() if "if" in b}, conditions)
@@ -891,7 +886,7 @@ class Gitea(unittest.TestCase):
     def test_a_change_that_affects_nothing_still_passes(self):
         # Every job but the first and the gate is gated on what `changes` found (or is the workflow lint).
         for job, body in GITEA["jobs"].items():
-            if job in ("changes", "ci-ok", "abort-bazel"):
+            if job in ("changes", "ci-ok"):
                 continue
             if job == "workflows":
                 self.assertEqual(body["if"], "github.event_name == 'pull_request'")
@@ -952,7 +947,7 @@ class Gitea(unittest.TestCase):
     def test_the_labels_that_carry_the_seccomp_and_the_card(self):
         # io_uring needs seccomp unconfined: the jobs that build and run the tests are on the unconfined label.
         expected = {
-            "changes": "arbiter-docker", "abort-bazel": "arbiter-docker", "workflows": "arbiter-docker", "ci-ok": "arbiter-docker",
+            "changes": "arbiter-docker", "workflows": "arbiter-docker", "ci-ok": "arbiter-docker",
             "workspace": "arbiter-docker-unconfined", "lint": "arbiter-docker-unconfined",
             "miri-build": "arbiter-docker-unconfined", "miri": "arbiter-docker-unconfined", "device": "arbiter-gpu",
             "check-repo": "arbiter-docker", "bazel": "arbiter-docker-bazel",
