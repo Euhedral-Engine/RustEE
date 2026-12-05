@@ -52,7 +52,8 @@ impl Error for WorkPoolError {}
 
 /// What a [`WorkPool`] is built from. `make_factory` is given the frame pool's [`Recycler`] and makes the factory
 /// that turns the data of [`WorkPool::take_frame`] into a frame; the frame returns itself through the recycler.
-/// It is called again when a take loses the claim on the frame pool and makes its frame outside it.
+/// It is called again on every take when reuse is off (frame capacity 0), and when a take loses the claim
+/// on the frame pool.
 pub struct WorkPoolSpec<D, F> {
     partitions: usize,
     timelines: usize,

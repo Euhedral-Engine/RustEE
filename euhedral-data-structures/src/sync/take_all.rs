@@ -99,7 +99,7 @@ pub unsafe trait Linked: Sized {
     fn link(&self) -> &Link<Self>;
 }
 
-/// A lock-free intrusive stack, sealed and taken whole. See the module documentation.
+/// A lock-free intrusive stack, sealed and taken whole.
 pub struct TakeAllStack<N: Linked> {
     /// Null (open, empty), a node (open), or a sentinel (sealed).
     head: AtomicPtr<N>,
