@@ -88,7 +88,7 @@ pub struct Config {
     pub packages: BTreeMap<String, PackageConfig>,
 }
 
-/// The configuration's file name, at the workspace root. Not `bazel-...`: Bazel leaves the root's `bazel-*` entries out of the
+/// The configuration's file name, at the workspace root. Not `bazel-…`: Bazel leaves the root's `bazel-*` entries out of the
 /// execroot (they are its output symlinks), so a test could not read such a file from its runfiles.
 pub const FILE: &str = "bazel_gen.toml";
 
