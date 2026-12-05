@@ -1336,7 +1336,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
     /// `stages[i]` implements `spec.stages()[i]`. `retire` runs once per quantum, in a frame, after its boundary: the
     /// retirement's frame, or for a quantum that touched no lane its own last frame, or else one pooled frame (the
     /// conclude rule in the module documentation). It never runs inside the call that drops a [`QuantumRef`].
-    /// [`GraphError::Pool`] if the work pool cannot be built, [`GraphError::RunCapacity`] if the run count is refused, and [`GraphError::Closed`] if the lattice took no sources.
+    /// [`GraphError::Pool`] if the work pool cannot be built, [`GraphError::RunCapacity`] if the run count is refused, [`GraphError::Lanes`] if the reserved lanes name a lane the pool lacks or cover every lane, and [`GraphError::Closed`] if the lattice took no sources.
     pub fn new(
         spec: StageGraphSpec,
         stages: Vec<Arc<dyn Stage<Q, L>>>,
@@ -1447,7 +1447,9 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> StageGraph<Q, 
     ///
     /// `hash` picks the lane of the quantum's first stages among the pool's lanes that are not reserved (the split a work
     /// pool makes over its partitions): quanta started with one hash put their first stages on
-    /// one lane, and later stages follow their predecessor's lane. `None` takes a random hash.
+    /// one lane, and later stages follow their predecessor's lane. The split reads the hash's high bits: pass a hash spread
+    /// over the whole `u64` range (for example the xxhash64 of a key), not a small raw key, or every quantum lands on the
+    /// first compute lane. `None` takes a random hash.
     ///
     /// Returns [`StartError`] (handing `quantum` back and starting nothing) if any external edge
     /// names a stage that does not exist in this graph (`to_stage`) or in its upstream quantum
@@ -2493,7 +2495,7 @@ impl<Q: Send + Sync + 'static, L: DeviceQueue + ?Sized + 'static> Run<Q, L> {
                 // A root continues its quantum's home lane; any other stage its path predecessor's (none when that
                 // predecessor ran on no lane).
                 let continued = if topology.submission_predecessors[index].is_empty() {
-                    Some(self.home_lane.get())
+                    Some(self.home())
                 } else {
                     topology.path_predecessor[index]
                         .map(|p| self.stages[p.0].lane.get())
