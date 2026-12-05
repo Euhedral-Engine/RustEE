@@ -190,5 +190,5 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## Wiring Invariants to Preserve
 
 - **Attach `io` before `serve()`.** `EuhedralHttpServer::serve` expects it to be polled by the lattice already, and takes the `Clock` its timeouts read (`Clock::wall()`, or a stepped clock in tests).
-- **Keep `lanes` alive until the graph has drained (`graph.live() == 0`).** With a GPU pool (`euhedral_gpu::open_shared_lanes`), pass `&shared.queues` and keep `shared` alive past that point (see [`memory-and-gpu/timeline-lifecycle-and-testing.md`](memory-and-gpu/timeline-lifecycle-and-testing.md)).
+- **Keep `lanes` alive until the graph has drained (`graph.live() == 0`).** With a GPU pool (`euhedral_gpu::open_shared_lanes`), pass `&shared.queues` and keep `shared` alive past that point (see [`memory-and-gpu/device-lifecycle-and-testing.md`](memory-and-gpu/device-lifecycle-and-testing.md)).
 - **Drain outward-in on shutdown.** Stop intake (`server.stop`), wait for `graph.live() == 0` and `io.pending() == 0`, complete `io`, wait for `lattice.is_drained()`, then `lattice.close()` and drop `lanes`. `graph.complete_gracefully()` stops new quanta and lets the running ones retire; `graph.kill_all_and_complete()` also kills their frames and stops their stages.
