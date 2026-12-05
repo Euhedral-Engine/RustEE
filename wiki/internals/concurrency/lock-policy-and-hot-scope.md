@@ -37,7 +37,7 @@ Two layers enforce the lock policy mechanically:
 1. **`clippy.toml`:** Root [`clippy.toml`](../../../clippy.toml) (mirrored in crate-specific `clippy.toml` files in `euhedral-graph`, `euhedral-io`, and `euhedral-gpu`, which add `std::fs::*`, `std::net::*`, and `std::thread::spawn` bans) flags `clippy::disallowed_types` and `clippy::disallowed_methods` across `--all-targets -D warnings`.
 2. **[`euhedral-core/tests/lock_scanner.rs`](../../../euhedral-core/tests/lock_scanner.rs):** Scans `<member>/src/**/*.rs` for every workspace member in `Cargo.toml` (stripping `#[cfg(test)]` inline modules and skipping `tests.rs` / `testing.rs` files while preserving exact line numbers) and enforces four rules:
    - **Every `#[allow(clippy::disallowed_types)]` or `#[allow(clippy::disallowed_methods)]` must carry a validated `reason = "..."`:**
-     - `reason = "LIFECYCLE(<id>)..."` where `<id>` is an existing row `| <id> |` in [`docs/superpowers/specs/2026-10-28-lock-free-hot-path-audit.md`](../../../docs/superpowers/specs/2026-10-28-lock-free-hot-path-audit.md), OR
+     - `reason = "LIFECYCLE(<id>)..."` where `<id>` is an existing row `| <id> |` in [`docs/euhedral-core/lock-free-hot-path-audit.md`](../../../docs/euhedral-core/lock-free-hot-path-audit.md), OR
      - `reason = "JAVA-BACKOFF..."` on `clippy::disallowed_methods` **only** (never valid for `disallowed_types`).
      - Test-only `#![cfg_attr(test, allow(...))]` attributes and file-level `#![allow(...)]` on the two `EXEMPT_FILES` (`euhedral-data-structures/src/sync/lifecycle.rs` and `euhedral-gpu/src/fake/mod.rs`) are the only exemptions.
    - **No `lock!(...)` macro invocations** anywhere in library code (which would hide lock operations from Clippy).
