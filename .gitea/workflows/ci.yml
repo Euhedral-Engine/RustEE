@@ -333,7 +333,7 @@ jobs:
         shell: bash
     env:
       ARBITER_ARGS: "--threads 8 --mem 6G"
-      ARBITER_EST: "300"
+      ARBITER_EST: "600"
       LINT_PACKAGES: ${{ needs.changes.outputs.lint_packages }}
       LINT_CRATES: ${{ needs.changes.outputs.lint_crates }}
     steps:

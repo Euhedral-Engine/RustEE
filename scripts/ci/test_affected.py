@@ -226,10 +226,6 @@ BASE_SOURCE = (
     "/* block */\n"
     "\n"
     "/// Doubles.\n"
-    "///\n"
-    "/// ```\n"
-    "/// let x = double(1);\n"
-    "/// ```\n"
     "pub fn double(x: u32) -> u32 {\n"
     '    let s = r#"\n'
     "// kernel line\n"
@@ -287,15 +283,56 @@ class CommentOnly(unittest.TestCase):
         self.edit("euhedral-core/src/lib.rs", "    // plain note\n", "    // a better note\n\n")
         self.assertEqual(self.classify(), ([], ["core"]))
 
+    def doc_edit(self, source, old, new, path="euhedral-core/src/z.rs"):
+        self.committed(path, source)
+        self.edit(path, old, new)
+        return self.classify()
+
     def test_a_change_inside_a_doc_code_fence_is_code(self):
-        self.edit("euhedral-core/src/lib.rs", "/// let x = double(1);", "/// let x = double(2);")
-        crates, lint = self.classify()
+        crates, lint = self.doc_edit("/// ```\n/// let x = 1;\n/// ```\npub fn a() {}\n", "let x = 1", "let x = 2")
         self.assertIn("core", crates)
         self.assertEqual(lint, [])
 
-    def test_a_fence_marker_edit_is_code(self):
-        self.edit("euhedral-core/src/lib.rs", "/// ```\n/// let", "/// ```text\n/// let")
-        self.assertIn("core", self.classify()[0])
+    def test_a_doc_edit_is_code_in_a_file_with_a_fence_anywhere(self):
+        source = "/// Prose.\npub fn a() {}\n/// ```\n/// x\n/// ```\npub fn b() {}\n"
+        self.assertIn("core", self.doc_edit(source, "Prose.", "Prose, edited.")[0])
+
+    def test_a_plain_comment_edit_is_lint_only_in_a_file_with_a_fence(self):
+        source = "// Note.\n/// ```\n/// x\n/// ```\npub fn b() {}\n"
+        self.assertEqual(self.doc_edit(source, "// Note.", "// Better note."), ([], ["core"]))
+
+    def test_every_rustdoc_code_form_makes_a_doc_edit_code(self):
+        forms = {
+            "a fence in a blockquote": "/// > ```\n/// > x\n/// > ```\n/// Prose.\npub fn a() {}\n",
+            "an indented block in a blockquote": "/// >     x\n/// Prose.\npub fn a() {}\n",
+            "a fence split by attributes": "/// ```\n#[inline]\n/// Prose.\n#[must_use]\n/// ```\npub fn a() {}\n",
+            "a fence across a multi-line attribute": "/// ```\n#[cfg_attr(\n    all(),\n    inline\n)]\n/// Prose.\n#[must_use]\n/// ```\npub fn a() {}\n",
+            "a space then a tab": "/// \tx\n/// Prose.\npub fn a() {}\n",
+            "four spaces after the marker": "///    x\n/// Prose.\npub fn a() {}\n",
+            "four spaces and no space": "///     x\n/// Prose.\npub fn a() {}\n",
+            "a tilde fence in an inner block": "//! ~~~\n//! x\n//! ~~~\n//! Prose.\n",
+            "an unclosed fence": "/// ```\n/// Prose.\npub fn a() {}\n",
+        }
+        for name, source in forms.items():
+            with self.subTest(name):
+                crates, lint = self.doc_edit(source, "Prose.", "Prose, edited.")
+                self.assertIn("core", crates)
+                self.assertEqual(lint, [])
+                self.git("reset", "-q", "--hard", "HEAD~2")
+
+    def test_an_include_names_a_file_however_the_path_is_built_or_wrapped(self):
+        includes = {
+            "a literal": 'include!("h.rs");\n',
+            "a built path": 'include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/h.rs"));\n',
+            "a wrapped path": 'const S: &str = include_str!(\n    "sub/h.rs"\n);\n',
+        }
+        for name, text in includes.items():
+            with self.subTest(name):
+                self.committed("euhedral-core/src/h.rs", "// note\nfn h() {}\n")
+                self.committed("euhedral-core/src/i.rs", text)
+                self.edit("euhedral-core/src/h.rs", "// note", "// other")
+                self.assertIn("core", self.classify()[0])
+                self.git("reset", "-q", "--hard", "HEAD~3")
 
     def test_a_trailing_comment_on_a_code_line_is_code(self):
         self.edit("euhedral-core/src/lib.rs", "x + 1 // trailing", "x + 1 // changed")
@@ -382,35 +419,9 @@ class CommentOnly(unittest.TestCase):
         self.edit("euhedral-core/src/c.rs", "// note", "// better note")
         self.assertEqual(self.classify(), ([], ["core"]))
 
-    def test_an_unclosed_fence_does_not_hide_a_later_doctest(self):
-        self.committed(
-            "euhedral-core/src/d.rs",
-            "/// ```\n/// a\npub fn a() {}\n/// Later.\n/// ```\n/// let y = 1;\n/// ```\npub fn b() {}\n",
-        )
-        self.edit("euhedral-core/src/d.rs", "/// let y = 1;", "/// let y = 2;")
-        self.assertIn("core", self.classify()[0])
-
     def test_a_doc_attribute_makes_the_file_code(self):
         self.committed("euhedral-core/src/e.rs", '#[doc = "```"]\n/// let y = 1;\n#[doc = "```"]\npub fn a() {}\n')
         self.edit("euhedral-core/src/e.rs", "/// let y = 1;", "/// let y = 2;")
-        self.assertIn("core", self.classify()[0])
-
-    def test_an_indented_doc_line_is_code_with_or_without_a_space_after_the_marker(self):
-        for marker in ("/// ", "///"):
-            with self.subTest(marker=marker):
-                self.committed("euhedral-core/src/f.rs", f"/// Prose.\n{marker}    let y = 1;\npub fn a() {{}}\n")
-                self.edit("euhedral-core/src/f.rs", "let y = 1;", "let y = 2;")
-                self.assertIn("core", self.classify()[0])
-
-    def test_a_fence_in_an_inner_doc_block_is_code(self):
-        self.committed("euhedral-core/src/g.rs", "//! ```\n//! let y = 1;\n//! ```\n")
-        self.edit("euhedral-core/src/g.rs", "let y = 1;", "let y = 2;")
-        self.assertIn("core", self.classify()[0])
-
-    def test_a_file_that_another_file_includes_is_code(self):
-        self.committed("euhedral-core/src/h.rs", "// note\nfn h() {}\n")
-        self.committed("euhedral-core/src/i.rs", 'include!("h.rs");\n')
-        self.edit("euhedral-core/src/h.rs", "// note", "// other")
         self.assertIn("core", self.classify()[0])
 
     def test_form_feeds_do_not_shift_line_numbers(self):

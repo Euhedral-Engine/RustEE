@@ -35,12 +35,12 @@ A change that only touches comments in a crate's `.rs` files leaves that crate "
 lock scanner (the `lint` job, plus a compile on Windows and under `--cfg loom`) and no test, and its dependents are not
 affected (a comment changes no API). A `.rs` file is comment-only when every removed and added line is blank or a
 whole-line `//`, `///` or `//!` comment that begins in code (not inside a string, raw string or block comment) and holds
-no `/*` or `*/`, and no changed doc line is in a doc block with a fence marker or a line indented four spaces or a tab
-(a doctest). Code: a trailing comment, any `/*` or `*/`, an added, deleted or renamed file, an unreadable diff, a file with
-a `doc = ...` attribute, a `build.rs`, a file an `include!` family macro names, and a file another crate's
-BUILD file names as data. `--files` carries no diff, so every file there is code. A crate with any code change is
-affected as above, not lint only. Limits: the line scan is a small lexer, not a parser (a macro that turns a comment into
-tokens, or an `include!` with a computed path, is not seen).
+no `/*` or `*/`. A file where any doc line, old or new, has a fence marker or leading whitespace (also after `>`) of a
+tab or four spaces may hold a doctest: none of its doc lines count as comments. Code: a trailing comment, any `/*` or
+`*/`, an added, deleted or renamed file, an unreadable diff, a file with a `doc = ...` attribute, a `build.rs`, a file whose
+name ends a string literal in a file that uses an `include!` macro, and a file another crate's BUILD file names as data.
+`--files` carries no diff, so every file there is code. A crate with any code change is affected as above, not lint only.
+Limit: the line scan is a small lexer, not a parser (a macro that turns a comment into tokens is not seen).
 
 Usage:
   affected.py --base REV [--head REV] [--merge-base]   diff `REV..HEAD` (`REV...HEAD` with --merge-base)
@@ -333,7 +333,6 @@ def classify(graph, files, comment_only=frozenset()):
 HUNK = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 FENCES = ("```", "~~~")
 DOC_ATTR = re.compile(r"\bdoc\s*=")  # `#[doc = ...]`, also inside `cfg_attr`: doc text that is not a comment
-INCLUDE = re.compile(r'include(?:_str|_bytes)?!\s*\(\s*"([^"]+)"')
 
 
 def starts_raw(text, i):
@@ -397,21 +396,29 @@ def code_line_starts(text):
     return starts
 
 
-def doc_code_lines(lines):
-    """The 1-based numbers of the doc lines (`///`, `//!`) of the doc blocks that may be a doctest: a block (the doc
-    lines between two code lines) holding a fence marker or a line indented four spaces or a tab after the marker."""
-    out, block, doctest = set(), [], False
-    for no, line in enumerate(lines + ["end;"], 1):
-        s = line.strip()
+def indented(body):
+    """Whether the leading whitespace of a doc line's text, or of what follows a `>` quote marker, holds a tab or four
+    spaces (rustdoc's indented code block)."""
+    while True:
+        ws = body[: len(body) - len(body.lstrip(" \t"))]
+        if "\t" in ws or "    " in ws:
+            return True
+        body = body[len(ws) :]
+        if not body.startswith(">"):
+            return False
+        body = body[1:]
+
+
+def has_doctest_lines(text):
+    """Whether any doc line (`///`, `//!`) of `text` may be rustdoc code: a fence marker anywhere on it, or a tab or four
+    spaces in its leading whitespace (after any `>` quote markers too)."""
+    for line in text.split("\n"):
+        s = line.lstrip()
         if s.startswith(("///", "//!")):
-            raw = line.lstrip()[3:]
-            block.append(no)
-            doctest = doctest or raw.lstrip().startswith(FENCES) or raw.startswith(("    ", "\t"))
-        elif s and not s.startswith("//"):
-            if doctest:
-                out.update(block)
-            block, doctest = [], False
-    return out
+            body = s[3:]
+            if any(f in body for f in FENCES) or indented(body):
+                return True
+    return False
 
 
 def changed_lines(diff):
@@ -443,31 +450,37 @@ def changed_lines(diff):
 
 def is_comment_only(diff, old_text, new_text):
     """True when every removed and added line of the diff is blank or a whole-line comment, begins in code (not in a
-    string or block comment) and holds no `/*` or `*/`, and no doc line is in a block that may be a doctest. A file with
-    a `doc` attribute is code."""
+    string or block comment) and holds no `/*` or `*/`, and, in a file with a possible doctest, no doc line changed. A file
+    with a `doc = ...` attribute is code."""
     lines = changed_lines(diff)
     if lines is None or DOC_ATTR.search(old_text) or DOC_ATTR.search(new_text):
         return False
+    if has_doctest_lines(old_text) or has_doctest_lines(new_text):
+        if any(line.strip().startswith(("///", "//!")) for side in lines for _, line in side):
+            return False
     for side, text in zip(lines, (old_text, new_text)):
-        starts, doctests = code_line_starts(text), doc_code_lines(text.split("\n"))
+        starts = code_line_starts(text)
         for no, line in side:
             s = line.strip()
-            if "/*" in s or "*/" in s or not starts[no - 1] or (s and not s.startswith("//")) or no in doctests:
+            if "/*" in s or "*/" in s or not starts[no - 1] or (s and not s.startswith("//")):
                 return False
     return True
 
 
-def included_sources(root, head):
-    """The base names of the `.rs` files that an `include!`, `include_str!` or `include_bytes!` names anywhere at `head`:
-    a comment edit there is read as data or code by the including file."""
-    found = subprocess.run(
-        ["git", "grep", "-h", "-E", r"include(_str|_bytes)?!", head, "--", "*.rs"],
-        cwd=root, capture_output=True, text=True,
+def include_text(root, head):
+    """The text of every `.rs` file at `head` that mentions an `include!`, `include_str!` or `include_bytes!`: a file
+    they name (however the path is built or wrapped) ends a string literal in it. A git error is raised: fail closed."""
+    listed = subprocess.run(
+        ["git", "grep", "-l", "-E", r"include(_str|_bytes)?!", head, "--", "*.rs"], cwd=root, capture_output=True, text=True
     )
-    if found.returncode > 1:  # 1 is no match
-        raise subprocess.CalledProcessError(found.returncode, "git grep", stderr=found.stderr)
-    found = found.stdout
-    return {os.path.basename(m) for m in INCLUDE.findall(found)}
+    if listed.returncode > 1:  # 1 is no match
+        raise subprocess.CalledProcessError(listed.returncode, "git grep", stderr=listed.stderr)
+    shown = [
+        subprocess.run(["git", "show", line], cwd=root, check=True, capture_output=True, text=True).stdout
+        for line in listed.stdout.split("\n")
+        if line
+    ]
+    return "\n".join(shown)
 
 
 def comment_only_files(root, base, head, three_dot, files):
@@ -482,8 +495,8 @@ def comment_only_files(root, base, head, three_dot, files):
         if not f.endswith(".rs"):
             continue
         if included is None:
-            included = included_sources(root, head)
-        if os.path.basename(f) in included:
+            included = include_text(root, head)
+        if re.search(r'"(?:[^"]*/)?' + re.escape(os.path.basename(f)) + '"', included):
             continue
         try:
             diff = subprocess.run(
