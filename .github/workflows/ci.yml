@@ -85,6 +85,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       # `cargo metadata` of the runner's own toolchain is all the script needs.
@@ -149,6 +150,8 @@ jobs:
       AFFECTED: ${{ needs.changes.outputs.args }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install the toolchain pinned in mise.toml (github)
         run: |
@@ -271,6 +274,8 @@ jobs:
       LINT_CRATES: ${{ needs.changes.outputs.lint_crates }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install the toolchain pinned in mise.toml (github)
         run: |
@@ -355,6 +360,8 @@ jobs:
       MATRIX: ${{ needs.changes.outputs.miri_matrix }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       # CARGO_HOME is pinned to $HOME/.cargo after rustup installs the nightly toolchain into the runner's RUSTUP_HOME,
       # so `miri-build` packs only this build's registry and parallel shards never unpack into a shared cache volume.
@@ -431,6 +438,8 @@ jobs:
       COMMANDS: ${{ matrix.commands }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       # CARGO_HOME is pinned to $HOME/.cargo after rustup installs the nightly toolchain into the runner's RUSTUP_HOME,
       # matching `miri-build` and keeping unpacked registry files private to this shard job.
@@ -486,6 +495,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Bazel is the version in .bazelversion (github)
         run: |
@@ -544,6 +555,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Bazel is the version in .bazelversion (github)
         run: |

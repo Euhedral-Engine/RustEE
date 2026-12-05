@@ -82,6 +82,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       # Decides, before anything is installed, whether this push only merges a pull request that passed CI (the forge names
@@ -182,6 +183,8 @@ jobs:
       ARBITER_EST: "120"
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: actionlint (gitea)
         run: |
@@ -213,6 +216,8 @@ jobs:
       AFFECTED: ${{ needs.changes.outputs.args }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       # mise installs the toolchain; the later steps get its environment (rustup's directories, its toolchain) and its
       # directories on PATH through the files the runner reads between steps.
@@ -338,6 +343,8 @@ jobs:
       LINT_CRATES: ${{ needs.changes.outputs.lint_crates }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install the toolchain pinned in mise.toml (gitea)
         run: |
@@ -415,6 +422,8 @@ jobs:
       LINT_CRATES: ${{ needs.changes.outputs.lint_crates }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install the toolchain pinned in mise.toml (gitea)
         run: |
@@ -465,6 +474,8 @@ jobs:
       EUHEDRAL_NVRTC_DIR: ${{ vars.EUHEDRAL_NVRTC_DIR }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install the toolchain pinned in mise.toml (gitea)
         run: |
@@ -529,6 +540,8 @@ jobs:
       MATRIX: ${{ needs.changes.outputs.miri_matrix }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       # mise installs the toolchain; the later steps get its environment (rustup's directories, its toolchain) and its
       # directories on PATH through the files the runner reads between steps.
@@ -626,6 +639,8 @@ jobs:
       COMMANDS: ${{ matrix.commands }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       # mise installs the toolchain; the later steps get its environment (rustup's directories, its toolchain) and its
       # directories on PATH through the files the runner reads between steps.
@@ -893,6 +908,8 @@ jobs:
       GPU: ${{ needs.changes.outputs.euhedral_gpu }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install the toolchain pinned in mise.toml (gitea)
         run: |
@@ -951,6 +968,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Bazel is the version in .bazelversion (gitea)
         run: |
