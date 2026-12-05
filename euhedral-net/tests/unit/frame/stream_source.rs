@@ -68,7 +68,7 @@ mod tests {
     fn an_enqueue_that_entered_before_finish_is_delivered_once_then_the_source_ends() {
         let (source, receiver) = attached(false);
         // An enqueue that has counted itself in and not yet queued its frame.
-        source.queued.fetch_add(1, Ordering::AcqRel);
+        assert!(source.queued.enter());
         source.finish();
         source.request(1);
         assert!(

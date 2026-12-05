@@ -1,12 +1,9 @@
-mod entries;
-
-use self::entries::Entries;
 use super::IngestSink;
 use crate::frames::{FrameBox, FrameError};
 use crate::generics::{
     AbstractExecutor, DownstreamSlot, FastReceiverRef, FrameSink, LatticeReceiver, LatticeSource,
 };
-use euhedral_data_structures::atomics::CachePadded;
+use euhedral_data_structures::atomics::{CachePadded, ClosableCount};
 use euhedral_data_structures::queues::PointerSlot;
 use euhedral_data_structures::queues::partitioned::{
     PartitionedConsumer, PartitionedPointerMpscQueue, PartitionedProducer,
@@ -74,7 +71,7 @@ pub(crate) struct QueueSource {
     clear_requested: AtomicBool,
     finish: AtomicBool,
     /// Offers entered and frames still queued; its sign says whether publication has closed.
-    entries: Entries,
+    entries: ClosableCount,
     ending: Ending,
     owner: OnceLock<Weak<dyn Owner>>,
     this: Weak<QueueSource>,
@@ -92,7 +89,7 @@ impl QueueSource {
             request_pending: AtomicBool::new(false),
             clear_requested: AtomicBool::new(false),
             finish: AtomicBool::new(false),
-            entries: Entries::new(),
+            entries: ClosableCount::new(),
             ending,
             owner: OnceLock::new(),
             this: this.clone(),
@@ -508,7 +505,7 @@ impl Drop for PullDrainGuard<'_> {
 }
 
 /// An offer's entry, left again if the offer refuses or panics before the frame is queued.
-struct Entered<'a>(&'a Entries);
+struct Entered<'a>(&'a ClosableCount);
 
 impl Drop for Entered<'_> {
     fn drop(&mut self) {

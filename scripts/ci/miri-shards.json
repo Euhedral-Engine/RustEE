@@ -109,7 +109,7 @@
   "commands": [
    "cargo miri test -p euhedral-core --lib -- flow_control::views --skip flow_control::views::tests::a_thread_that_exits_withdraws_its_mailbox --skip flow_control::views::tests::readers_see_every_generation_in_order_and_each_is_dropped_once",
    "cargo miri test -p euhedral-core --lib -- ingest::queue::tests::a_panicking",
-   "cargo miri test -p euhedral-core --lib -- ingest::queue::race ingest::queue::entries::tests",
+   "cargo miri test -p euhedral-core --lib -- ingest::queue::race",
    "cargo miri test -p euhedral-core --lib -- ingest::queue::tests::a_request_while ingest::queue::tests::a_request_refused ingest::queue::tests::request_pushes --skip ingest::queue::tests::a_request_refused_by_a_clear_holder_is_served --skip ingest::queue::tests::a_request_while_a_pull_holds_the_queue_is_delivered_by_the_next_request_not_by_the_pull",
    "cargo miri test -p euhedral-core --lib -- ingest::queue::tests::concurrent_publishers ingest::queue::tests::frames_queued --skip ingest::queue::tests::concurrent_publishers_and_requesters_deliver_every_frame_once"
   ]

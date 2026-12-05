@@ -119,6 +119,37 @@ rust_test(
 )
 
 rust_test(
+    name = "closable_count_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_name = "closable_count",
+    crate_root = "tests/closable_count.rs",
+    deps = [
+        "//euhedral-hashing:euhedral_hashing",
+        ":euhedral_data_structures",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/closable_count.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
     name = "mpsc_queue_test",
     compile_data = glob(
         [

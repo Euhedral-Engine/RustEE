@@ -11,15 +11,14 @@ use std::fmt;
 use std::mem::{offset_of, size_of, take};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
-use std::sync::atomic::{
-    AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence,
-};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 
 use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::generics::{
     DownstreamSlot, FrameSink, LatticeReceiver, LatticeSource, SourceCell,
 };
 use euhedral_core::impls::{FrameManager, Recycler};
+use euhedral_data_structures::atomics::ClosableCount;
 use euhedral_data_structures::queues::{
     Consumer, Multi, PointerMpmcQueue, PointerMpscQueue, PointerSlot, Producer, Single,
 };
@@ -1329,12 +1328,12 @@ impl fmt::Debug for ClientStreamHandle {
 /// What one visit of the drain removed from the queue, subtracted from the count once: when the visit is done, or
 /// when it unwinds.
 struct Removed<'a> {
-    queued: &'a AtomicI64,
-    frames: i64,
+    queued: &'a ClosableCount,
+    frames: u64,
 }
 
 impl<'a> Removed<'a> {
-    fn new(queued: &'a AtomicI64) -> Self {
+    fn new(queued: &'a ClosableCount) -> Self {
         Self { queued, frames: 0 }
     }
 
@@ -1344,10 +1343,8 @@ impl<'a> Removed<'a> {
     }
 
     fn leave(&mut self) {
-        if self.frames > 0 {
-            self.queued.fetch_sub(self.frames, Ordering::AcqRel);
-            self.frames = 0;
-        }
+        self.queued.leave(self.frames);
+        self.frames = 0;
     }
 }
 
@@ -1374,7 +1371,7 @@ pub struct StreamSourceHandle {
     demand: AtomicU64,
     closed: AtomicBool,
     /// Offers entered and frames queued; the sign bit is set once the source has ended or been completed, for good.
-    queued: AtomicI64,
+    queued: ClosableCount,
     capacity: usize,
     producer: Producer<FrameBox, Multi, PointerSlot<FrameBox>>,
     local: SourceCell<StreamSourceLocal>,
@@ -1397,7 +1394,7 @@ impl StreamSourceHandle {
             downstream: DownstreamSlot::new(),
             demand: AtomicU64::new(0),
             closed: AtomicBool::new(false),
-            queued: AtomicI64::new(0),
+            queued: ClosableCount::new(),
             capacity: cap,
             producer: queue.producer(),
             local: SourceCell::new(StreamSourceLocal {
@@ -1419,7 +1416,7 @@ impl StreamSourceHandle {
     /// until the drain's visit ends.
     #[inline]
     pub fn is_full(&self) -> bool {
-        (self.queued.load(Ordering::Acquire) & i64::MAX) as usize >= self.capacity
+        self.queued.count() as usize >= self.capacity
     }
 
     /// Returns `true` once the producer has called [`finish`](Self::finish) or
@@ -1480,19 +1477,12 @@ impl StreamSourceHandle {
     /// Counts the offer in and queues `frame`, or hands it back untouched when the source has ended or the queue is
     /// full. An offer counted in before the source ends is delivered first; one after is refused.
     fn offer_counted(&self, frame: FrameBox) -> Result<(), FrameBox> {
-        if self.queued.fetch_add(1, Ordering::AcqRel) < 0 {
+        if !self.queued.enter() {
             return Err(frame);
         }
-        self.producer.offer(frame).inspect_err(|_| {
-            self.queued.fetch_sub(1, Ordering::AcqRel);
-        })
-    }
-
-    /// Ends the source for good if nothing is queued or entering; `false` when an offer is in or it already ended.
-    fn close_if_empty(&self) -> bool {
-        self.queued
-            .compare_exchange(0, i64::MIN, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
+        self.producer
+            .offer(frame)
+            .inspect_err(|_| self.queued.leave(1))
     }
 
     /// Returns the currently banked frame demand requested by downstream.
@@ -1546,7 +1536,8 @@ impl StreamSourceHandle {
             }
             removed.leave();
             let drained_empty = local.peeked.is_none() && local.consumer.is_empty();
-            if self.closed.load(Ordering::Acquire) && drained_empty && self.close_if_empty() {
+            if self.closed.load(Ordering::Acquire) && drained_empty && self.queued.close_if_empty()
+            {
                 self.downstream.complete();
             }
             let has_peeked = local.peeked.is_some();
@@ -1559,7 +1550,8 @@ impl StreamSourceHandle {
             let has_queued = has_peeked || !self.producer.is_empty();
             let should_finish = self.closed.load(Ordering::SeqCst)
                 && !has_queued
-                && self.queued.load(Ordering::SeqCst) == 0;
+                && !self.queued.is_closed()
+                && self.queued.count() == 0;
             let should_deliver = has_queued
                 && self.demand.load(Ordering::SeqCst) > 0
                 && self.downstream.receiver().is_some();
@@ -1608,7 +1600,7 @@ impl LatticeSource for StreamSourceHandle {
         if self.closed.load(Ordering::Acquire)
             && local.peeked.is_none()
             && local.consumer.is_empty()
-            && self.close_if_empty()
+            && self.queued.close_if_empty()
         {
             self.downstream.complete();
         }
@@ -1650,7 +1642,7 @@ impl LatticeSource for StreamSourceHandle {
 
     fn complete(&self) {
         self.closed.store(true, Ordering::Release);
-        self.queued.fetch_or(i64::MIN, Ordering::SeqCst);
+        self.queued.close();
         self.downstream.complete();
     }
 
