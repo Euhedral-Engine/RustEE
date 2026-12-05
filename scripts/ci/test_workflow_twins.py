@@ -48,6 +48,7 @@ BAZEL_WINDOWS = "bazel test //... --config=ci --platforms=@euhedral_build//platf
 SHORT_OUTPUT_BASE = 'echo "startup --output_base=C:/b" > user.bazelrc'
 
 
+CHECKOUT = {"uses": "actions/checkout@v4", "with": {"persist-credentials": False}}
 CANCEL_STEP = ("Cancel the run (gitea)", "Cancel the run (github)")
 
 
@@ -959,7 +960,7 @@ class Gitea(unittest.TestCase):
             {"name": "Bazel test on the Windows platform", "env": {"MSYS_NO_PATHCONV": "1"}, "run": BAZEL_WINDOWS},
             {"name": "Stop the Bazel server", "if": "always()", "run": "bazel shutdown"},
         ])
-        self.assertEqual(steps(GITHUB, "bazel-windows")[0], {"uses": "actions/checkout@v4"})
+        self.assertEqual(steps(GITHUB, "bazel-windows")[0], CHECKOUT)
         self.assertIn("bazel-windows", GITHUB["jobs"]["ci-ok"]["needs"])
 
     def test_the_windows_bazel_job_runs_the_github_jobs_steps(self):
@@ -1012,6 +1013,13 @@ class Gitea(unittest.TestCase):
         out = subprocess.run(["git", "ls-files", ".ci"], cwd=ROOT, capture_output=True, text=True, check=True).stdout
         self.assertEqual(out.strip(), "")
         # affected.py reads the diff of tracked files only, so an untracked clone is never a changed file.
+
+    def test_no_checkout_leaves_the_token_in_the_clone(self):
+        for path in (".gitea/workflows/ci.yml", ".github/workflows/ci.yml", ".github/workflows/cache-warm.yml"):
+            for name, job in load(path)["jobs"].items():
+                for step in job["steps"]:
+                    if step.get("uses", "").startswith("actions/checkout@"):
+                        self.assertIs(step.get("with", {}).get("persist-credentials"), False, f"{path} {name}")
 
     def test_no_job_reads_a_secret(self):
         for doc, name in ((GITEA, "gitea"), (GITHUB, "github")):
@@ -1220,7 +1228,7 @@ class Bazel(unittest.TestCase):
             },
         ] + BAZEL_STEPS
         github = [
-            {"uses": "actions/checkout@v4"},
+            CHECKOUT,
             {
                 "name": "Bazel is the version in .bazelversion (github)",
                 "run": 'have=$(bazel --version)\n'
