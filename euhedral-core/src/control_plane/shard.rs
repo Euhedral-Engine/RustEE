@@ -396,8 +396,9 @@ impl ControlPlaneShard {
             let mut state = self.state.lock();
             if !state.started || state.generation != generation {
                 drop(state);
+                let deadline = self.deadline();
                 for clone in spawned {
-                    close_clone(&self.name, &clone, self.shutdown_timeout);
+                    close_clone(&self.name, &clone, deadline);
                 }
                 return;
             }
@@ -540,7 +541,7 @@ impl ControlPlaneShard {
         if !state.started || state.generation != generation {
             drop(state);
             if close {
-                close_clone(&self.name, &clone, self.shutdown_timeout);
+                close_clone(&self.name, &clone, self.deadline());
             }
             return;
         }
@@ -565,7 +566,7 @@ impl ControlPlaneShard {
         drop(state);
         if close {
             let (name, timeout) = (self.name.clone(), self.shutdown_timeout);
-            let retire = move || close_clone(&name, &clone, timeout);
+            let retire = move || close_clone(&name, &clone, Instant::now() + timeout);
             match retiring {
                 Some(handle) => handle.defer_retirement(Box::new(retire)),
                 None => retire(),
@@ -635,7 +636,7 @@ impl ControlPlaneShard {
                 if !clone.is_drained() {
                     log::error!(target: &name, "the clone on core {core} timed out; forcing shutdown");
                 }
-                close_clone(&name, &clone, timeout);
+                close_clone(&name, &clone, Instant::now() + timeout);
             });
         }
         if let Some(distributor) = stopped.distributor {
@@ -653,11 +654,12 @@ impl ControlPlaneShard {
             return;
         };
         log::info!(target: &self.name, "closing");
+        let deadline = self.deadline();
         if let Some(distributor) = stopped.distributor {
             distributor.close();
         }
         for (_, clone) in stopped.clones {
-            close_clone(&self.name, &clone, self.shutdown_timeout);
+            close_clone(&self.name, &clone, deadline);
         }
         // Queued drain tasks still run: each closes its clone once it sees the shard has stopped.
         if let Some(pool) = stopped.pool {
@@ -843,13 +845,12 @@ fn update_clone(name: &str, clone: &ObjectClone, snapshot: Option<&CoreSnapshot>
     clone.update(snapshot);
 }
 
-/// Closes `clone`, waits up to `timeout` after the close for its workers to stop, drops the frames
-/// it still holds, and dumps its locks.
-fn close_clone(name: &str, clone: &ObjectClone, timeout: Duration) {
+/// Closes `clone`, waits until `deadline` for its workers to stop, drops the frames it still holds,
+/// and dumps its locks. A caller whose drain wait is over takes a fresh deadline for this.
+fn close_clone(name: &str, clone: &ObjectClone, deadline: Instant) {
     if panic::catch_unwind(AssertUnwindSafe(|| clone.close())).is_err() {
         log::error!(target: name, "failed to close the clone on core {:?}", clone.core());
     }
-    let deadline = Instant::now() + timeout;
     let stopped = clone
         .liveness_registry()
         .is_none_or(|registry| registry.await_termination(deadline));

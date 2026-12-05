@@ -18,6 +18,8 @@ struct Gate {
     open: Mutex<bool>,
     opened: Condvar,
     holding: AtomicBool,
+    /// How many frames other than `A` reached the gate.
+    others: AtomicUsize,
 }
 
 impl Gate {
@@ -39,6 +41,8 @@ impl LatticeReceiver for Gate {
             while !*open {
                 open = self.opened.wait(open).unwrap();
             }
+        } else {
+            self.others.fetch_add(1, Ordering::AcqRel);
         }
     }
 
@@ -322,7 +326,7 @@ mod tests {
 
         // The drain wait is long over when the clone is closed, and the worker is still in `A`: the close
         // lets it go, and the frames are dropped once it has stopped.
-        close_clone("shard", &clone, PATIENCE);
+        close_clone("shard", &clone, Instant::now() + PATIENCE);
         assert!(fixture.closed());
         assert_eq!(
             fixture.events.dropped.load(Ordering::Acquire),

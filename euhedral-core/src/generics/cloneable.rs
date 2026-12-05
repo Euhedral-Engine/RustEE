@@ -78,7 +78,7 @@ pub trait CloneableObject: Send + Sync + 'static {
     }
 
     /// Clears trial-specific buffered work and controller state before another policy is
-    /// activated, and reports roughly how many buffered frames it dropped. An object that owns
+    /// activated, and reports how many buffered frames it dropped. An object that owns
     /// single-consumer queues must reset them on their owning thread and acknowledge before
     /// `deadline`.
     ///
