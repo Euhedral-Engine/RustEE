@@ -13,6 +13,6 @@ For full type and method signatures, run `mise exec -- cargo doc --no-deps --wor
 | [`end-to-end-wiring.md`](end-to-end-wiring.md) | Complete startup-to-shutdown skeleton connecting `ControlPlaneLattice`, `AsyncIo`, `StageGraph`, and `EuhedralHttpServer`. |
 | [`execution-model.md`](execution-model.md) | Runtime guarantees vs. caller responsibilities, the eight core invariants, synchronization-free building blocks, and routing-key hashing (`euhedral-hashing`). |
 | [`frames-and-lattice.md`](frames-and-lattice.md) | `Frame` lifecycle, ordered vs. unordered routing, `FrameManager` pooling, stock ingest sinks, custom `LatticeSource` authoring (`SourceCell`, `KeySlot`), and `ControlPlaneLattice` lifecycle. |
-| [`dataflow/INDEX.md`](dataflow/INDEX.md) | Non-blocking dataflow (`euhedral-graph`): `Sequencer`, atomic fan-in, `WorkPool`, `LaneSource` device queues, and per-quantum `StageGraph` DAGs. |
+| [`dataflow/INDEX.md`](dataflow/INDEX.md) | Non-blocking dataflow (`euhedral-graph`): `Sequencer`, atomic fan-in, `WorkPool`, `LanePool` device timelines, and per-quantum `StageGraph` DAGs. |
 | [`io-and-networking/INDEX.md`](io-and-networking/INDEX.md) | File, directory, TCP, UDP, and Linux kTLS I/O (`euhedral-io`), plus multi-protocol HTTP/1.1, HTTP/2, and HTTP/3 servers, clients, and DNS (`euhedral-net`). |
 | [`memory-and-gpu/INDEX.md`](memory-and-gpu/INDEX.md) | Planned memory budgets, arenas, tiered residency, and deferred driver frees (`euhedral-memory`), plus GPU streams, shared lanes, kernels, graph replay, and device teardown (`euhedral-gpu`). |

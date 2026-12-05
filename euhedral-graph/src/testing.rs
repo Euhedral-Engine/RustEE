@@ -1,6 +1,6 @@
 //! Fakes for tests of code that submits to device lanes (feature `testing`): [`FakeDevice`], an in-order fake
-//! device queue on a timeline (the wall clock, or a [`StepClock`] the test sets), [`FakeLanes`], a stepped fake
-//! lane submitter, and [`StageHarness`], which calls a [`Stage`](crate::Stage)'s hooks without a graph.
+//! device queue on a timeline (the wall clock, or a [`StepClock`] the test sets), and [`StageHarness`], which
+//! calls a [`Stage`](crate::Stage)'s hooks without a graph.
 
 #![allow(
     clippy::disallowed_types,
@@ -13,10 +13,8 @@ use std::time::{Duration, Instant};
 
 use crate::lanes::{DeviceQueue, FailureDomain, LaneId, LanePool, Marker, QueueId};
 
-mod lanes;
 mod stage;
 
-pub use lanes::{FakeLane, FakeLaneError, FakeLanes, FakeOp};
 pub use stage::{GateEvent, HarnessRun, PassGate, StageHarness};
 
 /// A clock a test owns: it stands still until the test sets it. A [`FakeDevice`] pool built with

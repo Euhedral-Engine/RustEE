@@ -254,22 +254,6 @@
   ]
  },
  {
-  "name": "graph: lane source, single-threaded",
-  "crate": "euhedral-graph",
-  "seeds": 1,
-  "commands": [
-   "cargo miri test -p euhedral-graph --test lane_source -- --skip groups_naming_a_lane_the_pool_lacks_or_too_many_groups_are_refused --skip a_pull_and_a_request_hand_out_ready_frames_while_the_key_runs_a_long_item --skip an_outside_delivery_while_a_pull_holds_the_lane_is_run_by_a_workers_next_request --skip complete_while_a_request_is_inside_an_item_completes_once_and_pushes_nothing --skip a_source_inside_a_long_item_leaves_group_work_to_the_others --skip the_shared_intake_is_free_while_an_item_runs"
-  ]
- },
- {
-  "name": "graph: lane source, threads",
-  "crate": "euhedral-graph",
-  "seeds": 4,
-  "commands": [
-   "cargo miri test -p euhedral-graph --test lane_source -- --exact a_pull_and_a_request_hand_out_ready_frames_while_the_key_runs_a_long_item an_outside_delivery_while_a_pull_holds_the_lane_is_run_by_a_workers_next_request complete_while_a_request_is_inside_an_item_completes_once_and_pushes_nothing a_source_inside_a_long_item_leaves_group_work_to_the_others the_shared_intake_is_free_while_an_item_runs"
-  ]
- },
- {
   "name": "graph: threads (loom-modelled)",
   "crate": "euhedral-graph",
   "seeds": 4,

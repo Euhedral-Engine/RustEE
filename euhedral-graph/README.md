@@ -13,15 +13,13 @@ not re-export (import `Frame`, `LatticeSource` and the rest from there). Usage a
 | [`sequencer`](src/sequencer.rs) | `Sequencer`, `Entry`, `Progress`, `Ticket`, `Slot`: run in any order, conclude in offer order | Yes: any thread offers or completes |
 | [`work_pool`](src/work_pool/README.md) | `WorkPool`, `WorkPoolSpec`, `WorkSource`, `Deferrable`, `Wait`: partitions of work for a lattice; a frame that waits is held until it is ready; optionally ordered per partition | Yes: any thread offers |
 | [`lanes`](src/lanes.rs) | `LanePool`, `Marker`, `DeviceQueue`, `FailureDomain` (a failure domain's one dead flag): device timelines that are queried, never waited on | Yes |
-| [`lane_source`](src/lane_source/mod.rs) | `LaneSource` and its intakes: one source per device lane | Intakes accept from any thread |
 | [`stage_graph`](src/stage_graph.rs) | `StageGraph`, `Stage`, `StageGraphSpec`: a DAG of stages run once per quantum | Yes: start quanta from any thread |
-| [`testing`](src/testing.rs) | `FakeDevice`, `FakeLanes`, `StageHarness` (feature `testing`) | As the types they fake |
+| [`testing`](src/testing.rs) | `FakeDevice`, `StageHarness` (feature `testing`) | As the types they fake |
 
 ## Device lanes
 
 A `DeviceQueue` is a device timeline that runs submissions in order; `completed()` is a non-blocking query. A `Marker` names a
-value on a lane, and `LanePool::reached(marker)` says whether it was reached. A `LaneSource` runs the work delivered to one
-lane (`LaneIntakes::deliver`) and passes on the frames the work made.
+value on a lane, and `LanePool::reached(marker)` says whether it was reached.
 
 ## Stage graphs
 

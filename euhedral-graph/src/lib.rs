@@ -13,7 +13,7 @@
 //! and frames are bounded multi-consumer queues, whose consumer side is a try-claim that a take retries (a bounded
 //! number of polls) instead of waiting on.
 //!
-//! No piece owns a thread. The sources ([`WorkPool`], [`LaneSource`], and `euhedral-io`'s `AsyncIo`) are
+//! No piece owns a thread. The sources ([`WorkPool`] and `euhedral-io`'s `AsyncIo`) are
 //! `LatticeSource`s that the lattice's own requests drive, and the rest are structures run from frame callbacks.
 //!
 //! | Piece | Module | What it is |
@@ -29,7 +29,7 @@
 //! Feature: `testing` adds `testing::FakeDevice` and `testing::StageHarness`. Asynchronous
 //! file and socket I/O (`AsyncIo`) is in `euhedral-io`.
 
-// Modules that need `unsafe` (`Sequencer`, `StageGraph`, `HostCompletion`, `RetireSlot`, `LaneSource`, `testing::lanes`) allow
+// Modules that need `unsafe` (`Sequencer`, `StageGraph`, `HostCompletion`, `RetireSlot`) allow
 // it themselves, each use with a `// SAFETY:` comment; nowhere else.
 #![deny(unsafe_code)]
 #![cfg_attr(
@@ -43,7 +43,6 @@
 pub mod clock;
 pub(crate) mod graph_work_pool;
 pub(crate) mod host_completion;
-pub mod lane_source;
 pub mod lanes;
 pub mod retire_slot;
 pub mod sequencer;
@@ -55,10 +54,6 @@ pub mod work_pool;
 
 pub use clock::Clock;
 pub use euhedral_hardware_utils::monitor::ThreadUsage;
-pub use lane_source::{
-    Deliver, DeliveryRefused, GroupId, LaneCx, LaneGroupsError, LaneInputs, LaneIntakes,
-    LaneMetrics, LaneSource, LaneState, LaneSubmit, LaneWork, Outcome, Retired, UnknownLane,
-};
 pub use lanes::{
     ControlError, DeviceQueue, FailureDomain, LaneControl, LaneId, LanePool, LanePoolBuilder,
     Marker, QueueId,
