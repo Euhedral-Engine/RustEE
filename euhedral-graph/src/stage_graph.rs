@@ -3706,20 +3706,21 @@ struct GraphStep<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> {
 }
 
 impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Drop for GraphStep<Q, L> {
-    /// A frame dropped while it serves its run: if the pool let it go unrun it is dropped plainly, and nothing more of
-    /// the quantum runs. Otherwise, if the timeline or the host may still use what the quantum holds (a marker, a retirement
-    /// or host work not reached) the frame is let go with its claim and the quantum stays live; otherwise the quantum
-    /// fails and the frame ends as a dead one. So a drop is safe on any thread, whenever it comes.
+    /// A frame dropped while it serves its run: if the timeline or the host may still use what the quantum holds (a
+    /// marker, a retirement or host work not reached) the frame is let go with its claim and the quantum stays live,
+    /// stranded or not. Otherwise, if the pool let it go unrun it is dropped plainly and nothing more of the quantum
+    /// runs; otherwise the quantum fails and the frame ends as a dead one. So a drop is safe on any thread, whenever
+    /// it comes.
     fn drop(&mut self) {
         let Some(run) = self.run.take() else {
             return;
         };
-        if self.stranded {
-            return;
-        }
         if self.host.as_ref().is_some_and(|host| !host.done()) || self.unreached(&run) {
             mem::forget(self.host.take());
             mem::forget(run);
+            return;
+        }
+        if self.stranded {
             return;
         }
         self.lost(&run);

@@ -451,7 +451,7 @@ fn a_forced_complete_with_queued_frames_frees_the_graph_and_runs_nothing() {
 }
 
 #[test]
-fn a_forced_complete_frees_a_frame_deferred_behind_a_marker_not_reached() {
+fn a_forced_complete_keeps_a_frame_deferred_behind_a_marker_not_reached() {
     let h = Harness::new(1);
     let graph = h.graph(&[(&[0], Act::Submit)], &[]);
     let core = Arc::downgrade(&graph.core);
@@ -460,7 +460,25 @@ fn a_forced_complete_frees_a_frame_deferred_behind_a_marker_not_reached() {
     assert!(h.next_frame().is_none(), "the boundary frame is deferred");
     graph.complete();
     drop(graph);
-    assert_eq!(core.strong_count(), 0, "the deferred frame freed the graph");
+    assert_eq!(
+        core.strong_count(),
+        1,
+        "the timeline may still read what the frame holds"
+    );
+    assert!(h.retired(1).is_empty(), "the quantum never retired");
+}
+
+#[test]
+fn a_forced_complete_frees_a_frame_deferred_behind_a_marker_that_was_reached() {
+    let h = Harness::new(1);
+    let graph = h.graph(&[(&[0], Act::Submit)], &[]);
+    let core = Arc::downgrade(&graph.core);
+    let _ = graph.start(1, Vec::new(), Some(0));
+    run_frame(h.next_frame().expect("the stage's frame"));
+    h.hands[0].reach(u64::MAX);
+    graph.complete();
+    drop(graph);
+    assert_eq!(core.strong_count(), 0, "no device work was outstanding");
     assert!(h.retired(1).is_empty(), "the quantum never retired");
 }
 
