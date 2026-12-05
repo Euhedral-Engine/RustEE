@@ -20,7 +20,7 @@ builds the cell that makes that source's state lock-free, the re-armable fan-in 
   - `LanePoolBuilder`;
   - the re-armable `Join`.
 - `euhedral-gpu` implements `LaneSubmit` for its streams and opens lane sources in one call.
-- Every concurrent field mirrors its counterpart in the upstream Java runtime (§"Java counterparts").
+- Every concurrent field mirrors its counterpart in the upstream Java runtime (section "Java counterparts").
 
 **Tech Stack:**
 - Rust 1.99.1 (edition 2024, `mise.toml`).
@@ -29,7 +29,7 @@ builds the cell that makes that source's state lock-free, the re-armable fan-in 
 
 **Specs** (read them before any task):
 - the lock-free hot-path audit, `docs/superpowers/specs/2026-10-28-lock-free-hot-path-audit.md` on branch `lock-audit`
-  (§2.0, §3.0, §3.5 and chunks 2 and 5 of §4);
+  (section 2.0, section 3.0, section 3.5 and chunks 2 and 5 of section 4);
 - the GPU-side design's RustEE requirements RE-1 to RE-6. The GPU-side design is the application's document; its
   requirements are restated in full below, so no task depends on reading it;
 - `docs/superpowers/specs/2026-10-28-euhedral-gpu-design.md` (merged).
@@ -54,7 +54,7 @@ The requirements, restated:
    - `LatticeReceiver::serialize` with its implementation on `UpstreamInterceptor`, used by the interceptor itself.
    The conversions of the existing sources stay in the audit's own chunk 2, which consumes these primitives: ingest
    (C11-C13), `Completions` (G1-G3), `AsyncIo` (I1, I2, I5), C15, S4 and S5. Nothing in this plan changes them.
-2. **The audit's blocking-work facility is not built.** The user corrected the audit: "A worker is a cpu… long calls run
+2. **The audit's blocking-work facility is not built.** The user corrected the audit: "A worker is a cpu... long calls run
    on the worker". A long call in an item or a frame runs on the worker that reaches it. `LaneSource` has no class of
    blocking work and no thread.
 3. **Java mirrors win over the audit's sketches where they differ** (the user's rule, given 2026-10-28). Each case is
@@ -141,26 +141,26 @@ orderings, and deviate only for a genuine Java bug or a missing Rust equivalent.
 
 | RustEE place (task) | Java counterpart | What is mirrored | Deviation and why |
 |---|---|---|---|
-| `SetOnce<T>` (1.1) | a reference field set by `VarHandle.compareAndSet(null, v)` and read by `getAcquire` (`AbstractIngestSink.Delegate.getDownstream`) | set: CAS null → value, `SeqCst`; get: `Acquire` | The value is boxed and freed at drop. Rust has no GC. |
+| `SetOnce<T>` (1.1) | a reference field set by `VarHandle.compareAndSet(null, v)` and read by `getAcquire` (`AbstractIngestSink.Delegate.getDownstream`) | set: CAS null -> value, `SeqCst`; get: `Acquire` | The value is boxed and freed at drop. Rust has no GC. |
 | `SourceCell<T>` (1.2) | the plain fields a Java source touches only while its interceptor's `wip` is held (`QueueIngestSink.Delegate`'s consumer side) | plain access, with no atomics | A debug-only entry check, which Java has no counterpart for. Rust needs `UnsafeCell` to express "plain, guarded by the claim". |
 | `DownstreamSlot` (1.3) | `AbstractIngestSink.Delegate`: `attached` (`AtomicBoolean`), `COMPLETE`, `DOWNSTREAM`, `addDownstream`, `complete`, `getDownstream` | `attached.compareAndSet(false, true)`; `setVolatile(terminal)` then `getVolatile(COMPLETE)` and `compareAndSet(terminal, null)`; complete is `COMPLETE.compareAndSet(false, true)` then `getAndSet(null)`; `getAcquire` reads; every method touches atomics only | "Downstream non-null" becomes a `live` flag. The receiver `Arc` stays in a `SetOnce` until the slot drops. Clearing it while a worker may be reading it needs reclamation, and Rust has no GC. `attach` also calls `receiver.add_upstream(source)`, because Rust's `LatticeSource` contract has a source announce itself. **No `serialize` on the slot** (it had one in the first draft): Java's lifecycle calls never run source-state work outside `request`/`pull`, and a slot-level hand-off raced an attach and needed a queue with a spin. |
 | `UpstreamInterceptor` claim (1.4) | `LatticeVertex.UpstreamInterceptor.wip` (`PaddedAtomicLong`): `acquireLock` is `wip.getAndIncrement() == 0`, `releaseLock` is `wip.setRelease(0)`, and service checks `wip.getOpaque() == 0` | `CachePadded<AtomicU64>`: `try_acquire` is `fetch_add(1, SeqCst) == 0`; the service check is `Relaxed`. Today's Rust `swap(true, Acquire)` flag is replaced | **Release is `wip.swap(0, AcqRel)`, where Java does `setRelease(0)`.** The swap's result is the information Java gets from its separate re-check: 1 means no caller tried the claim while it was held; more means one did, and the holder drains. This keeps an uncontended service to two read-modify-writes (`fetch_add` and the swap) with no fence. **A `Claim` token** (`try_acquire` returns `Option<Claim>`; `pull` and `request` borrow it; `release` consumes it) replaces Java's convention that only a holder calls `pull`/`request`/`releaseLock`: Rust's safe `pub` trait would otherwise let any caller release a claim it does not hold or `pull` while an action runs, and the `unsafe` entry into the source's state would be unsound. The token is not constructible outside the crate and names its handle by a unique id. |
 | `LatticeReceiver::serialize` on the interceptor (1.4) | `QueueIngestSink.Delegate.drainRequests` and `QueueIngestSink.discardQueued`: publish a pending flag, then try the claim; the releasing owner re-checks | actions go on an `MpscQueue`; `pending.store(true, SeqCst)`; the claim is tried with `wip.fetch_add(1, SeqCst)`; the holder clears `pending` with `pending.swap(false, SeqCst)` and drains; the release swap (above) says whether to look at `pending` and take the claim back | New method. Java has no lifecycle hand-off to a source, and its nearest structure is the one mirrored here. **`pending` is cleared with one swap, where Java reads it and then sets it false:** Java volatiles have one total order; Rust `SeqCst` loads and stores of separate operations give no such guarantee on every architecture, so the read-and-clear must be one read-modify-write. The release's proof (a serializer's `fetch_add` before the swap makes it return more than 1 and synchronizes with the serializer's earlier `pending` store; one after it finds zero and runs its own action) is a comment on `release_claim`. |
 | interceptor `complete` / `on_complete` / `on_error` (1.4) | `UpstreamInterceptor.COMPLETE.compareAndSet(false, true)`, then `upstream.complete()` and `removeUpstream()` | the same | The interceptor also drops its source, through its own `serialize`, when it finishes. Rust has no GC to collect the source/interceptor cycle. The source is installed (compare-and-set, once) before the interceptor is registered, as Java's `addUpstream` sets `upstream` before registering, and `complete` is checked again after the install. A source is identified by a `Weak` (its allocation outlives it while the interceptor lives), so a reused address never matches: Java compares references, which the GC keeps unique. |
-| `UpstreamQueue` (none) | `UpstreamQueue` | — | Not touched. |
+| `UpstreamQueue` (none) | `UpstreamQueue` | -- | Not touched. |
 | `Join` (2.1) | `Join` (Java graph package): `pending` (`AtomicInteger`), `failure` (`AtomicReference`, first wins), a fixed continuation; `expect(n)` is `failure.set(null)` then `pending.set(n)`; `arrive` is `decrementAndGet() == 0`; per-part values as in `StageFrame.arrive` (`ARRIVALS.getAndAdd`, then plain reads of the predecessors' `marker`) | `pending: AtomicUsize`; `reset` stores `SeqCst`; arrivals `fetch_sub(1, SeqCst)`; the last runs the continuation. Values are written plainly before the read-modify-write and read plainly by the last arrival. | Per-part value slots instead of one failure (decision 8). A debug-only `ended` flag per part, and a debug-only "round complete" check on `reset`. The continuation is a stored `Fn` that delivers work, where Java's is a frame published to the lake: same effect, with no allocation per round. |
-| `Sequencer`, `Latch`, `Completions`, `StageGraph`, `Lake` (none) | `Sequencer` (`wip` drain over an `MpscQueue`), `FrameLake` and its lake implementation, `StageGraph` | — | Not touched. They are the audit's chunks 5-6 and G1-G3. |
+| `Sequencer`, `Latch`, `Completions`, `StageGraph`, `Lake` (none) | `Sequencer` (`wip` drain over an `MpscQueue`), `FrameLake` and its lake implementation, `StageGraph` | -- | Not touched. They are the audit's chunks 5-6 and G1-G3. |
 | `LanePool`, `LanePoolBuilder` (3.1) | `LanePool`: `final GpuStream[] lanes`, immutable after construction; `withTransferLane` composes the array before construction | The pool is immutable after `build()`. The builder is plain and single-threaded, before the pool is shared. | `LanePoolBuilder` is new; its closest counterpart is `withTransferLane`'s array composition. `choose` and `nextHome` (lane choice) are not used by lane sources: in the approved design a worker takes work from whichever source it enters. |
-| `LaneSubmit` (3.2) | `GpuStream`: `submit`, `openMarker`/`mark`/`await`, `notifyRetired` (listener only enqueues on the driver thread), `confirmRetired` (ordinary thread, returns the device failure) | `await_marker` ≈ `await`, `mark` ≈ `mark`, `arm_retirement` + `poll_retired` ≈ `notifyRetired` + `confirmRetired` (the owner drains, the callback only enqueues), `raw` ≈ the stream handle a `submit` selects | `mark` returns a new marker from the merged `euhedral-gpu` event ring (`Ok(None)` when the ring is full), where Java re-records a reusable per-stage marker. That is the merged crate's design, which has no busy case in Java. Methods take `&mut self` (one owner). |
+| `LaneSubmit` (3.2) | `GpuStream`: `submit`, `openMarker`/`mark`/`await`, `notifyRetired` (listener only enqueues on the driver thread), `confirmRetired` (ordinary thread, returns the device failure) | `await_marker` ~ `await`, `mark` ~ `mark`, `arm_retirement` + `poll_retired` ~ `notifyRetired` + `confirmRetired` (the owner drains, the callback only enqueues), `raw` ~ the stream handle a `submit` selects | `mark` returns a new marker from the merged `euhedral-gpu` event ring (`Ok(None)` when the ring is full), where Java re-records a reusable per-stage marker. That is the merged crate's design, which has no busy case in Java. Methods take `&mut self` (one owner). |
 | `LaneIntakes`: own and shared intakes, `deliver` (3.2) | the lake's `publish` (`FrameLake`): a sink per routing hash, each a `QueueIngestSink` with one producer partition ("a sink is like a GPU stream"), so equal hashes keep publish order; publishing only enqueues (`publishFromCallback` is the same call) | A lane's own intake is one `MpscQueue` (`Multi` producers, `Single` consumer), so delivery order is kept per lane. A group's shared intake is one `MpmcQueue` that every source of the group takes from (the `Multi` consumer's CAS claim, the port of the Java queue's). `deliver` only offers. An order key is the hash that binds work to one lane's intake. | Delivery targets a lane or a group by id, not by hash modulo the sink count: a lane's state (a codec session, a recording) is bound to one queue. |
 | item run inside `LaneSource::request` (3.4) | `StageFrame.submit` / `doFinally` | Markers of the item's own lane are skipped (Java's `predecessor.lane == lane`); other lanes' markers are awaited before the work; `mark` after it; a CPU-only item (`Outcome::Finished`) records no marker (Java's `host()`); `retire: true` defers the successors to the retirement, as a deferred stage does; `failed` publishes no successor, as `owner.fail` | The item runs inside its lane's source, not as a frame of its own. A marker of another backend is handed to the item (no Java counterpart: one backend there). |
-| `LaneSource` request/pull/demand/complete (3.3-3.6) | demand and guards: `AbstractIngestSink.Delegate` + `QueueIngestSink.Delegate` (`demand` `PaddedAtomicLong` with `accumulateAndGet(accumulate)`, `COMPLETE`, `DOWNSTREAM`; `request` returns when complete, without a receiver or with `demand <= 0`, drains within `demand.getAcquire()` and subtracts what it pushed; `pull` has the same guards and hands over at most its own demand; `complete` is CAS, then `demand.lazySet(0)`, then `getAndSet(null)` → `onComplete`) | `demand: CachePadded<AtomicU64>` with the same `accumulate` (saturating; a negative step floors at 0) in a `fetch_update(SeqCst, SeqCst)` CAS loop; the same guards; `complete` as Java, with `demand.store(0, Release)` | **The lane is a source** (the user's approved design): its submitter has one owner, so one source per lane runs that lane's items under the interceptor's claim. Java lets any worker submit to any `GpuStream` from a `StageFrame`, relying on the driver's per-call thread safety. The merged `euhedral-gpu` submitter is `&mut` (exclusivity by the borrow checker), so no Rust equivalent of "any thread submits" exists without a lock. The lane's state (submitter, waiting items, ready frames, armed continuations) is plain in a `SourceCell`, as `QueueIngestSink` keeps its consumer side under `draining`. `request` runs device work before it pushes (RE-3). `complete` does not drain queued work, as Java's does not ("Does not clear the queue"): what remains is dropped with the source. |
-| retirement continuations (3.4) | `CudaGpuMemory.Completion` (`announced` `AtomicBoolean`, `volatile callbackStatus`); listener → `publishFromCallback` | `euhedral-gpu`'s retirement queue: the callback only enqueues and the owner drains (merged PR #10) | Not reworked; `LaneSource` pops its continuations from a plain queue in arm order, as the stream's own `PlainQueue` does. |
+| `LaneSource` request/pull/demand/complete (3.3-3.6) | demand and guards: `AbstractIngestSink.Delegate` + `QueueIngestSink.Delegate` (`demand` `PaddedAtomicLong` with `accumulateAndGet(accumulate)`, `COMPLETE`, `DOWNSTREAM`; `request` returns when complete, without a receiver or with `demand <= 0`, drains within `demand.getAcquire()` and subtracts what it pushed; `pull` has the same guards and hands over at most its own demand; `complete` is CAS, then `demand.lazySet(0)`, then `getAndSet(null)` -> `onComplete`) | `demand: CachePadded<AtomicU64>` with the same `accumulate` (saturating; a negative step floors at 0) in a `fetch_update(SeqCst, SeqCst)` CAS loop; the same guards; `complete` as Java, with `demand.store(0, Release)` | **The lane is a source** (the user's approved design): its submitter has one owner, so one source per lane runs that lane's items under the interceptor's claim. Java lets any worker submit to any `GpuStream` from a `StageFrame`, relying on the driver's per-call thread safety. The merged `euhedral-gpu` submitter is `&mut` (exclusivity by the borrow checker), so no Rust equivalent of "any thread submits" exists without a lock. The lane's state (submitter, waiting items, ready frames, armed continuations) is plain in a `SourceCell`, as `QueueIngestSink` keeps its consumer side under `draining`. `request` runs device work before it pushes (RE-3). `complete` does not drain queued work, as Java's does not ("Does not clear the queue"): what remains is dropped with the source. |
+| retirement continuations (3.4) | `CudaGpuMemory.Completion` (`announced` `AtomicBoolean`, `volatile callbackStatus`); listener -> `publishFromCallback` | `euhedral-gpu`'s retirement queue: the callback only enqueues and the owner drains (merged PR #10) | Not reworked; `LaneSource` pops its continuations from a plain queue in arm order, as the stream's own `PlainQueue` does. |
 | `euhedral-gpu` streams (4.x) | `GpuStream`'s CUDA implementation | Unchanged except the lane array and the priority | The priority has no Java counterpart (Java streams are all normal). |
 
 ## Global Constraints
 
-- Layering, no cycles: utilities (`euhedral-data-structures`, `euhedral-hashing`, `euhedral-hardware-utils`) → `euhedral-core` → `euhedral-graph`, `euhedral-io` → `euhedral-memory` → `euhedral-gpu`. `euhedral-gpu/tests/layering.rs` enforces it. No dev-dependency or feature may point upward.
+- Layering, no cycles: utilities (`euhedral-data-structures`, `euhedral-hashing`, `euhedral-hardware-utils`) -> `euhedral-core` -> `euhedral-graph`, `euhedral-io` -> `euhedral-memory` -> `euhedral-gpu`. `euhedral-gpu/tests/layering.rs` enforces it. No dev-dependency or feature may point upward.
 - The hot path is lock-free. Locks are for lifecycle only (start, stop, rebalance). Nothing in Parts 1-4 takes a `Mutex`, `RwLock` or `Condvar` on a per-request, per-pull, per-item or per-delivery path. The fakes in `testing` are test code.
 - The lattice serializes a source's `request` and `pull` (single consumer). `SourceCell` relies on it.
 - **`request` is always called and pushes all ready work within the banked demand. `pull` may never be called and never banks demand.** No work is reachable only through `pull`.
@@ -225,7 +225,7 @@ orderings, and deviate only for a genuine Java bug or a missing Rust equivalent.
 pub struct SetOnce<T> { /* AtomicPtr<T> */ }
 impl<T> SetOnce<T> {
     pub const fn new() -> Self;
-    /// Installs `value` unless one is set: CAS null → Box::into_raw (SeqCst, as VarHandle.compareAndSet). On failure the
+    /// Installs `value` unless one is set: CAS null -> Box::into_raw (SeqCst, as VarHandle.compareAndSet). On failure the
     /// box is rebuilt and the value handed back.
     pub fn set(&self, value: T) -> Result<(), T>;
     /// Acquire load (as getAcquire).
@@ -242,7 +242,7 @@ impl<T> SetOnce<T> {
   - `set_hands_the_value_back_when_one_is_set`: `set(1)` is `Ok`; `set(2)` is `Err(2)`; `get()` is `Some(&1)`.
   - `get_is_none_until_set`.
   - `a_set_value_is_dropped_exactly_once`: drop counter; also after a refused `set`, whose value is dropped by the caller.
-  - `racing_setters_install_exactly_one`: 8 threads × 1000 rounds; exactly one `Ok` per round, and every thread then reads the winner's value.
+  - `racing_setters_install_exactly_one`: 8 threads x 1000 rounds; exactly one `Ok` per round, and every thread then reads the winner's value.
   - `into_inner_and_get_mut_return_the_value`.
 - [ ] **Step 2: Run them and see them fail.** `mise exec -- cargo test -p euhedral-data-structures sync::set_once`. Expected: FAIL (no module).
 - [ ] **Step 3: Implement `SetOnce`** with the orderings above.
@@ -324,11 +324,11 @@ impl DownstreamSlot {
     pub const fn new() -> Self;
     /// Java `addDownstream`: a second attach is told `on_error`; a completed slot tells the receiver `on_complete`;
     /// otherwise the receiver is installed, `live` set (SeqCst), and if `complete` (SeqCst) then reads true, the
-    /// `live` CAS true→false that succeeds delivers `on_complete`. On success calls `receiver.add_upstream(source)`.
+    /// `live` CAS true->false that succeeds delivers `on_complete`. On success calls `receiver.add_upstream(source)`.
     pub fn attach(&self, source: Arc<dyn LatticeSource>, receiver: Arc<dyn LatticeReceiver>);
     /// Java `getDownstream` (getAcquire): the receiver while live; never an `Arc` clone.
     pub fn receiver(&self) -> Option<&Arc<dyn LatticeReceiver>>;
-    /// Java `complete`: CAS complete false→true (SeqCst); the call that did it swaps `live` to false (SeqCst) and, if
+    /// Java `complete`: CAS complete false->true (SeqCst); the call that did it swaps `live` to false (SeqCst) and, if
     /// it was live, tells the receiver `on_complete`. Returns whether this call completed the slot.
     pub fn complete(&self) -> bool;
     pub fn is_complete(&self) -> bool; // Acquire
@@ -341,7 +341,7 @@ impl DownstreamSlot {
   - `attach_then_complete_tells_the_receiver_once`.
   - `complete_before_attach_tells_the_late_receiver_once`.
   - `a_second_attach_is_refused_with_an_error`: the second receiver gets `on_error`, and the first is unaffected.
-  - `attach_racing_complete_tells_the_receiver_exactly_once`: 2 threads × 10 000 rounds; `on_complete` count == 1 per round.
+  - `attach_racing_complete_tells_the_receiver_exactly_once`: 2 threads x 10 000 rounds; `on_complete` count == 1 per round.
   - `receiver_is_none_after_complete_and_the_arc_lives_until_the_slot_drops`: `Arc::strong_count` before and after.
 - [ ] **Step 2: Run them and see them fail.** `mise exec -- cargo test -p euhedral-core generics::downstream_slot`.
 - [ ] **Step 3: Implement** with the orderings in the interface block.
@@ -385,7 +385,7 @@ impl DownstreamSlot {
     - 1 thread `serialize`s 10 000 actions, each asserting `!inside`;
     - every action ran.
   - **`release_races_serialize_and_no_action_is_stranded`:** as above with empty `request`s; the action count == 10 000 after all threads join.
-  - `the_interceptor_drops_its_source_when_it_finishes`: a drop-counting source; `on_complete` while a worker holds the claim → not dropped yet; `release` → dropped once.
+  - `the_interceptor_drops_its_source_when_it_finishes`: a drop-counting source; `on_complete` while a worker holds the claim -> not dropped yet; `release` -> dropped once.
   - `complete_completes_the_source_through_serialize`.
   - `lifecycle_calls_from_another_thread_touch_only_atomics_and_take_effect_on_the_next_request`: a source with a `SourceCell` and a `DownstreamSlot`; a `clear()` and a `complete()` from another thread while a worker is inside `request` do not enter the cell, a clear is applied by the next `request`, and the source is dropped only after the worker releases.
   - The existing tests at `vertex/tests.rs:373` and `:420` switch to `has_upstream`.
@@ -401,7 +401,7 @@ impl DownstreamSlot {
 
 **Files:** `CHANGELOG.md`, `GLOSSARY.md` (sources section: **SourceCell**, **source invariant**, **DownstreamSlot**, **serialize**), `euhedral-core/README.md`, `euhedral-data-structures/README.md`.
 
-- [ ] **Step 1: Write the CHANGELOG entry.** "The source invariant's primitives (2026-10-29)": What / Why / How / Tests. List the `wip` claim and `upstream()` → `has_upstream` as breaking for code that called `upstream()`.
+- [ ] **Step 1: Write the CHANGELOG entry.** "The source invariant's primitives (2026-10-29)": What / Why / How / Tests. List the `wip` claim and `upstream()` -> `has_upstream` as breaking for code that called `upstream()`.
 - [ ] **Step 2: Run the gate:** `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`. Expected: clean.
 - [ ] **Step 3: Commit, push and open the draft PR.**
   - `git push -u origin lane-source`.
@@ -448,7 +448,7 @@ impl<T: Send + 'static> Join<T> {
 - The arrival that sees 1 runs the continuation on `&mut slots[..parts]`. `// SAFETY:` every other part's write
   happened-before its read-modify-write, which precedes this one.
 - The continuation must not wait. It delivers work, as Java's `Join` publishes to its lake.
-- A part index ≥ `parts` panics. Debug builds also panic on an arrival when not armed, and on a part ending twice.
+- A part index >= `parts` panics. Debug builds also panic on an arrival when not armed, and on a part ending twice.
 
 - [ ] **Step 1: Write the failing tests** in `join.rs`. The existing five tests stay; `a_part_ending_twice_or_out_of_range_is_refused` becomes `#[cfg(debug_assertions)]` for the twice case.
   - `a_join_of_64_parts_from_8_threads_runs_once_per_round`: `with_capacity(64)`, 1000 rounds re-armed by the test after each continuation (a counter `== round + 1`). Every value is `Some(i)`.
@@ -684,7 +684,7 @@ pub struct LaneMetrics {
   3. then the ready frames, each finished with `do_finally_with_error` ("the source was dropped"), as `Completions` cancels late work.
 
 - [ ] **Step 1: Write the failing tests** in `tests/lane_source.rs`.
-  - `pull_hands_over_ready_frames_up_to_its_demand_and_leaves_the_bank_alone`: 5 ready frames, `pull(3)` → 3, `banked()` unchanged; `pull` with a `stop` on frame 2 → 1.
+  - `pull_hands_over_ready_frames_up_to_its_demand_and_leaves_the_bank_alone`: 5 ready frames, `pull(3)` -> 3, `banked()` unchanged; `pull` with a `stop` on frame 2 -> 1.
   - `pull_never_runs_items_or_drains_retirements`: queued items stay queued (`FakeOp` log empty) after any number of `pull`s.
   - `nothing_is_pulled_before_a_receiver_is_attached`.
   - `complete_tells_the_receiver_once_and_zeroes_the_bank`.
@@ -738,7 +738,7 @@ pub struct LaneMetrics {
     - at the end, `received == 1000` and `banked() == sum - 1000`.
   - `demand_banked_before_the_work_is_ready_is_spent_when_it_becomes_ready`: `request(5)` with nothing queued pushes 0; deliver 3; `request(1)` pushes 3; `banked() == 3`.
   - `nothing_ready_pushes_nothing`: an item that answers `Wait`, then `request(10)`; 0 pushed, no frame and no flag.
-  - `request_runs_every_ready_item_with_no_budget`: 500 queued `Submitted` items without frames, then one `request(1)` → the log has 500 marks.
+  - `request_runs_every_ready_item_with_no_budget`: 500 queued `Submitted` items without frames, then one `request(1)` -> the log has 500 marks.
   - `delivery_is_not_a_push_and_spends_no_demand`: items that make no frames; `banked()` unchanged after they run.
   - `input_markers_of_the_own_lane_are_not_awaited` (no `FakeOp::Await` for them).
   - `input_markers_of_another_lane_are_awaited_on_the_device`.
@@ -761,7 +761,7 @@ pub struct LaneMetrics {
 **Files:** `euhedral-graph/tests/lane_source.rs`, `tests/lane_source_lattice.rs`, `tests/lane_intake_alloc.rs`.
 
 - [ ] **Step 1: Write the failing tests.**
-  - `group_work_runs_on_the_first_source_entered`: 3 sources in one group; 10 group items; `request` on source 1 only → source 1's log has 10 marks, and the others have none.
+  - `group_work_runs_on_the_first_source_entered`: 3 sources in one group; 10 group items; `request` on source 1 only -> source 1's log has 10 marks, and the others have none.
   - **`a_source_inside_a_long_item_leaves_group_work_to_the_others`** (test threads with `#[allow(clippy::disallowed_methods, reason = "test threads stand in for workers")]`):
     1. the first group item blocks on `barrier_a` and `barrier_b`;
     2. thread A requests source 0, which takes that item and blocks;
@@ -846,7 +846,7 @@ impl CudaStream {
 **Interfaces:**
 - `impl LaneSubmit for CudaStream` and `impl LaneSubmit for FakeStream`, with `Error = GpuError`:
   - the methods delegate with fully qualified `Stream::` calls;
-  - `mark` maps `Err(GpuError::Busy)` → `Ok(None)`;
+  - `mark` maps `Err(GpuError::Busy)` -> `Ok(None)`;
   - `poll_retired` takes the ticket, then `confirm_retired`, giving `Retired { seq: ticket.seq(), failure }`;
   - `accepts` is true when the marker's lane is opened by this backend's call and its ring id equals `marker.queue`;
   - `Raw` is `*mut c_void`, the `CUstream`, for CUDA, and the queue id as `u64` for the fake.
@@ -898,7 +898,7 @@ where G: Gpu, G::Stream: LaneSubmit<Error = GpuError>, X: LaneState, W: LaneWork
 **Files:** `euhedral-gpu/README.md`, `CHANGELOG.md`, `GLOSSARY.md`.
 - In the README:
   - replace "The intended shape: a lane is a source" (today a sketch) with `open_lane_sources` and the composite-pool recipe;
-  - change "Build-time calls … or on a lattice set aside for blocking work" to "… run them in the frame or item that needs them; a worker is a CPU". `api.rs`'s `Module` doc gets the same change.
+  - change "Build-time calls ... or on a lattice set aside for blocking work" to "... run them in the frame or item that needs them; a worker is a CPU". `api.rs`'s `Module` doc gets the same change.
 - The CHANGELOG entry is "GPU lane sources (2026-10-29)". GLOSSARY gets **stream priority**.
 
 - [ ] **Step 1: Write the docs.** Run the full gate:

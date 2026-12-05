@@ -1,7 +1,7 @@
 //! A credit-graph on a real lattice with [`FakeTimeline`] lanes: the proof that the crate's pieces
 //! compose without anything waiting.
 //!
-//! - **One lattice in greedy mode** (4 workers, park 100 µs). Nothing in a frame waits: every stage
+//! - **One lattice in greedy mode** (4 workers, park 100 us). Nothing in a frame waits: every stage
 //!   submits to a fake timeline lane and returns.
 //! - **Per item, a `StageGraph`:** fetch (disk) -completion-> parse (parse queue)
 //!   -submission-> compute (either compute queue). The compute's submission completes
@@ -28,13 +28,13 @@
 //! - **Order at the hops after the sequencer** (its release and the pack) is checked within
 //!   each generation; the send and sent waits keep none. The graph's stages promise no order across items: the sequencer restores it.
 //! - **The no-wait check:** a timing executor measures every frame callback (execute + finalizer) on the
-//!   wall clock and counts the ones over 200 µs that the OS did not preempt (no involuntary context switch
+//!   wall clock and counts the ones over 200 us that the OS did not preempt (no involuntary context switch
 //!   during it).
 //!
 //! Pass: the numbers of each scenario that do not depend on how frames interleave (the late count), 0 late (except `a_pack_slower_than_the_consumer_makes_items_late`, a 16 ms pack,
 //! which must make items late), 0 beyond credit, 0 left (items, slots, quanta), made =
 //! sent + dropped, in flight <= pool, the lane finishing within its time. A pack slower than the consumer
-//! must make items late. With `EUHEDRAL_TEST_TIMING` set (a quiet machine), also no callback over 200 µs and
+//! must make items late. With `EUHEDRAL_TEST_TIMING` set (a quiet machine), also no callback over 200 us and
 //! shutdown under 100 ms; otherwise those two are printed, not asserted (run with `-- --nocapture` to see the
 //! line; libtest hides a passing test's output).
 //!
@@ -126,9 +126,9 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 struct CallbackStats {
     count: AtomicU64,
     max_ns: AtomicU64,
-    /// Over 200 µs with no involuntary context switch: a frame that waited or worked too long.
+    /// Over 200 us with no involuntary context switch: a frame that waited or worked too long.
     slow: AtomicU64,
-    /// Over 200 µs, preempted by the OS (another process had the CPU): reported, not a defect of
+    /// Over 200 us, preempted by the OS (another process had the CPU): reported, not a defect of
     /// the graph.
     preempted: AtomicU64,
     /// Callbacks that blocked at all (a voluntary context switch inside them: a contended lock, a
@@ -1249,7 +1249,7 @@ struct Outcome {
     retired: u64,
     failed: u64,
     max_in_flight: u64,
-    /// Callbacks over 200 µs of the wall clock, and the wall-clock time of the lattice's shutdown.
+    /// Callbacks over 200 us of the wall clock, and the wall-clock time of the lattice's shutdown.
     slow: u64,
     closed_in: Duration,
 }

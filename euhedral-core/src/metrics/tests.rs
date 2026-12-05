@@ -345,7 +345,7 @@ fn run_times_execute_alone_on_a_thread_with_a_sink() {
     };
     let service_time = snapshot.summary().unwrap();
     assert_eq!(service_time.count, 2);
-    // 100 µs of execute each.
+    // 100 us of execute each.
     assert!(service_time.sum >= 200_000.0, "{service_time:?}");
 }
 

@@ -98,7 +98,7 @@ fn pinned_host_reuses_released_buffers() {
     assert_eq!(p.cached(), 0);
 }
 
-/// A resident moves pageable → device → pinned → pageable → device → pageable through stream copies (pageable ↔
+/// A resident moves pageable -> device -> pinned -> pageable -> device -> pageable through stream copies (pageable <->
 /// device staging through pinned), its bytes intact and its owner's accounts exact at each step.
 #[test]
 fn residents_move_between_the_device_and_host_tiers_by_stream_copies() {

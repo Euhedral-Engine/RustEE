@@ -7,7 +7,7 @@ runs on a lattice worker once it is ready. Thread safe.
 |---|---|
 | `WorkPool<D, F>` | The partitions and their frames. `attached` joins every partition to a lattice; `unattached` leaves the sources to the caller. `offer`, `offer_by_hash`, `take_frame`, `complete`. A `FrameSink` too. |
 | `WorkPoolSpec<D, F>` | Partition count, timeline count, `Clock`, frame factory, optional frame capacity and readiness check. |
-| `WorkSource<F>` | One partition: its queue, its waiting frames and its `offer`. The `LatticeSource` that serves it. |
+| `WorkSource<F>` | One partition. The `LatticeSource` that serves it. |
 | `Deferrable` | What a frame implements to wait: `wait()` says on what, `is_ready(now)` says when the wait is over. |
 | `Wait` | `Timeline { timeline, marker }` (a timeline's marker) or `Until(Instant)` (a deadline). |
 
@@ -20,7 +20,7 @@ given, is called once per request and hands back the frames whose work is ready;
 frame that is alive and not ready holds the frames behind it, in its own partition only, until it is ready. A killed
 front goes out at once, so a frame that holds what its wait still guards must carry no kill flag. Order is promised only after submission: a frame offered again goes to the back.
 
-`offer_by_hash` queues a frame on the partition its routing hash picks (the high half of the hash times the partition count), so the same hash always picks the same partition. As a `FrameSink`, the pool takes a frame of its own type by its hash and hands back any other frame.
+`offer_by_hash` queues a frame on the partition its routing hash picks, so the same hash always picks the same partition. As a `FrameSink`, the pool takes a frame of its own type by its hash and hands back any other frame.
 
 `offer` hands the frame back untouched (nothing of it runs) when the pool is complete, the partition does not exist,
 or the frame waits on a timeline the pool does not have. `complete` refuses all further work and completes the
