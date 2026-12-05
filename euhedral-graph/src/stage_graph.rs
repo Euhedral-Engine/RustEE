@@ -1030,7 +1030,7 @@ impl<Q> std::error::Error for StartError<Q> {
 ///   is released and the quantum does not retire; [`HostFire::fire`] is thread safe and may run before or after the
 ///   stage returns. A `HostFire` dropped without firing fails the quantum with [`StageError::Fatal`] for the stage and
 ///   releases it, as a fire does (a killed quantum stays killed). After a forced [`complete`](Self::complete) a fire
-///   does nothing for the quantum: it is stranded, as everything queued is.
+///   does nothing for the quantum: the quantum may never retire.
 /// - **Lanes at drop.** The graph and its runs let go of their references to the runtime's lane pool before they drop
 ///   their stages. So when the last of the graph handle and its runs is gone, the stages' own state (dropped no earlier
 ///   than that: a caller's clone of a stage's `Arc` outlives the graph) is dropped while the graph and its runs hold
@@ -2448,16 +2448,7 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Run<Q, L> {
         if !self.kill_set() || lanes.is_dead() {
             return false;
         }
-        let mut unreached = Vec::new();
-        let mut used = self.lanes.used();
-        while used != 0 {
-            let lane = used.trailing_zeros() as usize;
-            used &= used - 1;
-            let marker = self.lane_marker(lane);
-            if !lanes.reached(marker) {
-                unreached.push(marker);
-            }
-        }
+        let unreached: Vec<Marker> = self.unreached_markers().collect();
         if unreached.is_empty() {
             return false;
         }
@@ -2473,6 +2464,23 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Run<Q, L> {
             );
         }
         true
+    }
+
+    /// The latest marker the quantum submitted on each lane it used, for each one the timeline has not reached.
+    fn unreached_markers(&self) -> impl Iterator<Item = Marker> + '_ {
+        let lanes = &self.core.runtime.lanes;
+        let mut used = self.lanes.used();
+        std::iter::from_fn(move || {
+            while used != 0 {
+                let lane = used.trailing_zeros() as usize;
+                used &= used - 1;
+                let marker = self.lane_marker(lane);
+                if !lanes.reached(marker) {
+                    return Some(marker);
+                }
+            }
+            None
+        })
     }
 
     /// Runs `stage` (in its frame's `execute`), unless the quantum stopped. `inputs` and `waits` are the frame's
@@ -3658,6 +3666,10 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Deferrable for Gr
         }
     }
 
+    fn stranded(&mut self) {
+        self.stepper_mut().stranded = true;
+    }
+
     /// A lane query that panics counts as not ready: the frame waits for the next check.
     fn is_ready(&self, now: Instant) -> bool {
         let step = self.stepper();
@@ -3705,12 +3717,16 @@ struct GraphStep<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> {
     holds: Option<Marker>,
     /// A completion's host work, until the frame's end.
     host: Option<Arc<HostCell>>,
+    /// The pool let the frame go unrun: its drop only frees memory.
+    stranded: bool,
 }
 
 impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Drop for GraphStep<Q, L> {
     /// A frame dropped while it serves its run: if the timeline or the host may still use what the quantum holds (a
-    /// marker, a retirement or host work not reached) the frame is let go with its claim and the quantum stays live;
-    /// otherwise the quantum fails and the frame ends as a dead one. So a drop is safe on any thread, whenever it comes.
+    /// marker, a retirement or host work not reached) the frame is let go with its claim and the quantum stays live,
+    /// stranded or not. Otherwise, if the pool let it go unrun it is dropped plainly and nothing more of the quantum
+    /// runs; otherwise the quantum fails and the frame ends as a dead one. So a drop is safe on any thread, whenever
+    /// it comes.
     fn drop(&mut self) {
         let Some(run) = self.run.take() else {
             return;
@@ -3718,6 +3734,19 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Drop for GraphSte
         if self.host.as_ref().is_some_and(|host| !host.done()) || self.unreached(&run) {
             mem::forget(self.host.take());
             mem::forget(run);
+            return;
+        }
+        if self.stranded {
+            // Plain only if no work of the quantum is left on the timeline; a query that panics counts as work left.
+            let left = catch_unwind(AssertUnwindSafe(|| {
+                self.holds
+                    .is_some_and(|m| !run.core.runtime.lanes.reached(m))
+                    || run.unreached_markers().next().is_some()
+            }))
+            .unwrap_or(true);
+            if left {
+                mem::forget(run);
+            }
             return;
         }
         self.lost(&run);
@@ -3740,6 +3769,7 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> GraphStep<Q, L> {
             waits: Vec::new(),
             holds: None,
             host: None,
+            stranded: false,
         }
     }
 

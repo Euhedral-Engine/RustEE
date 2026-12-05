@@ -560,31 +560,51 @@ fn a_complete_that_lands_after_the_checks_drops_the_continuation_without_a_handl
     assert_eq!(ran.load(Ordering::Relaxed), 0);
 }
 
-#[test]
-fn a_continuation_that_never_ran_without_a_handler_is_dropped_and_nothing_runs() {
-    let gpu = gpu_with_fault();
-    let (pool, _lanes, mut streams) = rig(&gpu, &["a"]);
+/// Arms one retirement with no handler; returns the counts of runs and state drops.
+fn armed_without_handler(
+    pool: &Pool<Probe>,
+    stream: FakeStream,
+) -> (Arc<AtomicUsize>, Arc<AtomicUsize>) {
     let drops = Arc::new(AtomicUsize::new(0));
     let ran = Arc::new(AtomicUsize::new(0));
-    retire_into_with(streams.remove(0), Probe(drops.clone()), &pool, None, {
+    retire_into_with(stream, Probe(drops.clone()), pool, None, {
         let ran = ran.clone();
         move |_, _probe, _, _| {
             ran.fetch_add(1, Ordering::Relaxed);
         }
     })
     .unwrap();
+    (ran, drops)
+}
+
+#[test]
+fn a_stranded_continuation_whose_retirement_has_not_arrived_is_leaked_and_nothing_runs() {
+    let gpu = gpu_with_fault();
+    let (pool, _lanes, mut streams) = rig(&gpu, &["a"]);
+    let (ran, drops) = armed_without_handler(&pool, streams.remove(0));
     pool.complete();
-    gpu.run_until_idle();
-    assert_eq!(
-        drops.load(Ordering::Relaxed),
-        0,
-        "held until the pool drops"
-    );
     drop(pool);
     assert_eq!(
         (ran.load(Ordering::Relaxed), drops.load(Ordering::Relaxed)),
-        (0, 1)
+        (0, 0),
+        "the device may still use the stream and its state"
     );
+}
+
+#[test]
+fn a_stranded_continuation_whose_retirement_arrived_is_dropped_once_and_nothing_runs() {
+    let gpu = gpu_with_fault();
+    let (pool, _lanes, mut streams) = rig(&gpu, &["a"]);
+    let (ran, drops) = armed_without_handler(&pool, streams.remove(0));
+    gpu.run_until_idle();
+    pool.complete();
+    assert_eq!(
+        (ran.load(Ordering::Relaxed), drops.load(Ordering::Relaxed)),
+        (0, 1),
+        "the device was done: the complete dropped it unrun"
+    );
+    drop(pool);
+    assert_eq!(drops.load(Ordering::Relaxed), 1);
 }
 
 #[test]
@@ -680,8 +700,8 @@ fn a_stranded_continuation_is_leaked_when_the_dead_letter_queue_completed_first(
         |_, _probe, _, _| {},
     )
     .unwrap();
-    pool.complete();
     letters.complete();
+    pool.complete();
     gpu.run_until_idle();
     drop(pool);
     assert_eq!(letters.size(), 0);

@@ -28,6 +28,10 @@ pub trait Deferrable: Frame {
 
     /// Whether the wait is over at `now`. Never blocks.
     fn is_ready(&self, now: Instant) -> bool;
+
+    /// Called on a frame the pool lets go of without running it, just before it is dropped: the pool is complete and
+    /// the frame was still held. A frame dropped any other way is not told. Does nothing by default.
+    fn stranded(&mut self) {}
 }
 
 /// A frame in a heap: the smallest key is at the top.
@@ -77,6 +81,17 @@ impl<F: Deferrable> Deferred<F> {
                 self.timelines[timeline].push(ByKey { key: marker, frame });
             }
             Wait::Until(at) => self.deadlines.push(ByKey { key: at, frame }),
+        }
+    }
+
+    /// Lets go of every frame held: each is told it is stranded and dropped, and none runs.
+    pub(super) fn strand(&mut self) {
+        let frames = self.timelines.iter_mut().flat_map(BinaryHeap::drain);
+        for ByKey { mut frame, .. } in frames {
+            frame.stranded();
+        }
+        for ByKey { mut frame, .. } in self.deadlines.drain() {
+            frame.stranded();
         }
     }
 

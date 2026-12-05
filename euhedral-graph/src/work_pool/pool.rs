@@ -179,8 +179,8 @@ impl<D: 'static, F: Deferrable> FramePool<D, F> {
 ///
 /// [`offer`](Self::offer) gives a frame to the partition the caller names, from any thread. A frame that is ready
 /// runs on a lattice worker; one that waits is held until its wait is over; a killed frame is sent to a worker so its
-/// cleanup runs. [`complete`](Self::complete) refuses all further work. Frames still held after the pool is complete stay
-/// until it is dropped, and nothing of them runs. Thread safe.
+/// cleanup runs. [`complete`](Self::complete) refuses all further work and drops the frames still held, and nothing of
+/// them runs. Thread safe.
 pub struct WorkPool<D, F> {
     sources: Box<[Arc<WorkSource<F>>]>,
     frames: FramePool<D, F>,
@@ -254,11 +254,15 @@ impl<D: 'static, F: Deferrable> WorkPool<D, F> {
         self.offer(partition, frame)
     }
 
-    /// Refuses all further offers and completes every source. Idempotent. Nothing is drained and nothing is dropped:
-    /// frames still held stay until the pool is dropped.
+    /// Refuses all further offers, completes every source and drops the frames still held, plainly: nothing of them
+    /// runs and nothing is finalized. Idempotent. A frame offered while this runs may be left in its queue until
+    /// `complete` is called again; a caller racing its own `complete` manages that. Thread safe.
     pub fn complete(&self) {
         for source in &self.sources {
             source.close();
+        }
+        for source in &self.sources {
+            source.drop_held();
         }
     }
 

@@ -44,7 +44,8 @@ impl<D: 'static, F: Deferrable> GraphWorkPool<D, F> {
 
     /// The one rule for a frame the completed graph refuses: a live frame goes to the dead-letter handle when one is
     /// set. Otherwise, or when the handle's own queue has completed (the user closed it before the work it covers),
-    /// the frame is leaked: nothing is dropped on this thread.
+    /// the frame is leaked: nothing is dropped on this thread. A refused frame is leaked because it may be refused on
+    /// a thread that must run nothing.
     pub(crate) fn strand(&self, frame: FrameBox) {
         let frame = match self.dead_letters.get() {
             Some(handle) if frame.is_alive() => {

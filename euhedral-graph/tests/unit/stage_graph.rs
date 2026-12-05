@@ -429,6 +429,78 @@ fn a_graceful_complete_refuses_starts_lets_the_running_quantum_retire_once_and_f
 }
 
 #[test]
+fn a_forced_complete_with_queued_frames_frees_the_graph_and_runs_nothing() {
+    let h = Harness::new(1);
+    let graph = h.graph(&[(&[], Act::Cpu), (&[], Act::Cpu)], &[(0, 1, Submission)]);
+    let core = Arc::downgrade(&graph.core);
+    for quantum in 1..=3 {
+        let _ = graph.start(quantum, Vec::new(), Some(0));
+    }
+    graph.complete();
+    drop(graph);
+    assert_eq!(
+        core.strong_count(),
+        0,
+        "the stranded frames freed the graph"
+    );
+    assert_eq!(h.pump(), 0, "no frame is left to run");
+    assert!(
+        (1..=3).all(|q| h.ran(q).is_empty() && h.retired(q).is_empty()),
+        "no stage ran and no quantum retired"
+    );
+}
+
+#[test]
+fn a_forced_complete_keeps_a_frame_deferred_behind_a_marker_not_reached() {
+    let h = Harness::new(1);
+    let graph = h.graph(&[(&[0], Act::Submit)], &[]);
+    let core = Arc::downgrade(&graph.core);
+    let _ = graph.start(1, Vec::new(), Some(0));
+    run_frame(h.next_frame().expect("the stage's frame"));
+    assert!(h.next_frame().is_none(), "the boundary frame is deferred");
+    graph.complete();
+    drop(graph);
+    assert_eq!(
+        core.strong_count(),
+        1,
+        "the timeline may still read what the frame holds"
+    );
+    assert!(h.retired(1).is_empty(), "the quantum never retired");
+}
+
+#[test]
+fn a_forced_complete_frees_a_frame_deferred_behind_a_marker_that_was_reached() {
+    let h = Harness::new(1);
+    let graph = h.graph(&[(&[0], Act::Submit)], &[]);
+    let core = Arc::downgrade(&graph.core);
+    let _ = graph.start(1, Vec::new(), Some(0));
+    run_frame(h.next_frame().expect("the stage's frame"));
+    h.hands[0].reach(u64::MAX);
+    graph.complete();
+    drop(graph);
+    assert_eq!(core.strong_count(), 0, "no device work was outstanding");
+    assert!(h.retired(1).is_empty(), "the quantum never retired");
+}
+
+#[test]
+fn a_dropped_graph_with_queued_frames_is_freed_when_its_source_completes() {
+    let h = Harness::new(1);
+    let graph = h.graph(&[(&[], Act::Cpu)], &[]);
+    let core = Arc::downgrade(&graph.core);
+    let source = graph.source().unwrap();
+    let _ = graph.start(1, Vec::new(), Some(0));
+    drop(graph);
+    assert_eq!(core.strong_count(), 1, "the queued frame keeps the graph");
+    source.complete();
+    assert_eq!(core.strong_count(), 0, "the source let the frame go");
+    assert_eq!(h.pump(), 0);
+    assert!(
+        (1..=3).all(|q| h.ran(q).is_empty() && h.retired(q).is_empty()),
+        "no stage ran and no quantum retired"
+    );
+}
+
+#[test]
 fn a_graceful_complete_of_an_idle_graph_completes_it_at_once() {
     let h = Harness::new(1);
     let (graph, _, _) = chain_graph(&h);
@@ -1664,4 +1736,71 @@ fn a_single_allowed_lane_is_taken_whatever_the_placement() {
     let h = Harness::fixed(4, |_| 7);
     let graph = h.graph(&[(&[3], Act::Submit)], &[]);
     assert_eq!(root_lane(&h, &graph, 1, 0), 3);
+}
+
+#[test]
+fn a_successor_on_the_same_lane_stranded_by_a_forced_complete_keeps_the_run_while_lane_work_is_unreached()
+ {
+    let h = Harness::new(1);
+    let graph = h.graph(
+        &[(&[0], Act::Submit), (&[0], Act::Submit)],
+        &[(0, 1, Submission)],
+    );
+    let core = Arc::downgrade(&graph.core);
+    let _ = graph.start(1, Vec::new(), Some(0));
+    run_frame(h.next_frame().expect("stage 0's frame"));
+    assert_eq!(h.ran(1), [0]);
+    graph.complete();
+    drop(graph);
+    assert_eq!(core.strong_count(), 1, "stage 0's lane work is not reached");
+}
+
+#[test]
+fn a_cpu_successor_stranded_by_a_forced_complete_keeps_the_run_while_lane_work_is_unreached() {
+    let h = Harness::new(1);
+    let graph = h.graph(
+        &[(&[0], Act::Submit), (&[], Act::Cpu)],
+        &[(0, 1, Submission)],
+    );
+    let core = Arc::downgrade(&graph.core);
+    let _ = graph.start(1, Vec::new(), Some(0));
+    run_frame(h.next_frame().expect("stage 0's frame"));
+    assert_eq!(h.ran(1), [0]);
+    graph.complete();
+    drop(graph);
+    assert_eq!(core.strong_count(), 1, "stage 0's lane work is not reached");
+}
+
+#[test]
+fn a_successor_stranded_once_the_lane_work_is_reached_frees_the_run() {
+    let h = Harness::new(1);
+    let graph = h.graph(
+        &[(&[0], Act::Submit), (&[], Act::Cpu)],
+        &[(0, 1, Submission)],
+    );
+    let core = Arc::downgrade(&graph.core);
+    let _ = graph.start(1, Vec::new(), Some(0));
+    run_frame(h.next_frame().expect("stage 0's frame"));
+    h.hands[0].reach(u64::MAX);
+    graph.complete();
+    drop(graph);
+    assert_eq!(core.strong_count(), 0, "no lane work is outstanding");
+}
+
+#[test]
+fn a_successor_the_completed_graph_refuses_is_leaked_not_dropped() {
+    let h = Harness::new(1);
+    let graph = h.graph(&[(&[], Act::Cpu), (&[], Act::Cpu)], &[(0, 1, Submission)]);
+    let core = Arc::downgrade(&graph.core);
+    let _ = graph.start(1, Vec::new(), Some(0));
+    let frame = h.next_frame().expect("stage 0's frame");
+    graph.complete();
+    run_frame(frame);
+    drop(graph);
+    assert_eq!(h.ran(1), [0], "only stage 0 ran");
+    assert_eq!(
+        core.strong_count(),
+        1,
+        "the refused frame was set aside, not dropped"
+    );
 }
