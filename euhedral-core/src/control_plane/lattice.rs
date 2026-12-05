@@ -802,7 +802,8 @@ impl ControlPlaneLattice {
     }
 
     /// Closes the lattice for good: stops following the source, and closes the shards once no
-    /// frame can still route to them, waiting up to the shutdown timeout for that.
+    /// frame can still route to them, waiting up to the shutdown timeout for that. Sources still attached are not
+    /// completed: their queued work stays in them until their owner completes them or attaches them to another lattice.
     pub fn close(&self) {
         if !self.gate.begin_close() {
             return;

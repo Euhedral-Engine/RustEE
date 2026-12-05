@@ -1537,7 +1537,9 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> StageGraph<Q, L> 
     }
 
     /// Ends the graph at once: [`start`](Self::start) returns [`GraphError::Closed`] and a quantum still running is
-    /// stranded: it may never retire. Idempotent. Thread safe.
+    /// stranded: it may never retire. Idempotent. Thread safe. Call this when the graph's work is done: queued work
+    /// keeps the graph alive, so dropping the handle alone does not release it, and closing the lattice does not
+    /// either.
     pub fn complete(&self) {
         self.core.pool.complete();
     }

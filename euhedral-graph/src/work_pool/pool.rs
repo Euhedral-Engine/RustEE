@@ -257,7 +257,8 @@ impl<D: 'static, F: Deferrable> WorkPool<D, F> {
 
     /// Refuses all further offers, completes every source and drops the frames still held, plainly: nothing of them
     /// runs and nothing is finalized. Idempotent. A frame offered while this runs may be left in its queue until
-    /// `complete` is called again; a caller racing its own `complete` manages that. Thread safe.
+    /// `complete` is called again; a caller racing its own `complete` manages that. Thread safe. Its owner calls this
+    /// to release the sources' held work; closing the lattice does not.
     pub fn complete(&self) {
         for source in &self.sources {
             source.close();
