@@ -294,12 +294,12 @@ impl<L: Lane> Frame for Item<L> {
 impl<L: Lane> Deferrable for Item<L> {
     fn wait(&self) -> Option<Wait> {
         match self.hold.as_ref()? {
-            Hold::Retirement { lane, marker, .. } => Some(Wait::Stream {
-                stream: *lane,
+            Hold::Retirement { lane, marker, .. } => Some(Wait::Timeline {
+                timeline: *lane,
                 marker: marker.value,
             }),
-            Hold::Foreign { marker, .. } => Some(Wait::Stream {
-                stream: 0,
+            Hold::Foreign { marker, .. } => Some(Wait::Timeline {
+                timeline: 0,
                 marker: marker.value,
             }),
         }

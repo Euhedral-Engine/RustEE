@@ -2,7 +2,7 @@
 //!
 //! - [`Gpu`]: a device. It opens streams as the lanes of a [`LanePool`] and records recurring sequences.
 //! - [`Stream`]: the submitter of one ordered device queue. One owner enqueues through `&mut self`; the queue's query
-//!   side is a separate, shared [`DeviceQueue`] in the pool.
+//!   side is a separate, shared [`Timeline`] in the pool.
 //! - [`Enqueue`]: what a submission can do: launches, copies, memsets.
 //! - [`Module`] and [`Kernel`]: code loaded at run time, from source or from a prebuilt image.
 //! - [`Sequence`] and [`Graph`]: a recurring sequence, recorded once and replayed.
@@ -10,7 +10,7 @@
 //! The traits use associated types, not trait objects, so a backend costs no indirection and no allocation per call.
 //!
 //! **Ownership replaces locking.** A stream is split in two:
-//! - the **queue** (`DeviceQueue`: `id`, `completed`, `name`) is shared and `Sync`, held by the `LanePool`; it reads atomics and never waits;
+//! - the **queue** (`Timeline`: `id`, `completed`, `name`) is shared and `Sync`, held by the `LanePool`; it reads atomics and never waits;
 //! - the **submitter** (`Stream`) is `Send` and not `Sync`: it has exactly one owner, and everything that enqueues
 //!   (`submit`, `mark`, `await_marker`, `arm_retirement_into`, `confirm_retired`, and a graph's `replay`) takes `&mut`.
 //!   Exclusivity is the borrow checker's, so there is no lock to take or to wait on, and a call on a stream from
@@ -34,7 +34,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use euhedral_graph::{DeviceQueue, LaneControl, LaneId, LanePool, Marker, QueueId, RetireSlot};
+use euhedral_graph::{LaneControl, LaneId, LanePool, Marker, QueueId, RetireSlot, Timeline};
 
 use crate::{Args, Fingerprint, GpuError, GraphHold, Launch, Span};
 
@@ -177,7 +177,7 @@ pub trait Stream: Send + Sized + 'static {
     fn id(&self) -> QueueId;
 
     /// The shared query side of this stream, as the pool holds it.
-    fn queue(&self) -> Arc<dyn DeviceQueue>;
+    fn queue(&self) -> Arc<dyn Timeline>;
 
     /// The shared handle over this stream's queue: the query side of [`queue`](Self::queue) and the submit side of a
     /// [`Lane`], for a [`LanePool`] of lanes that stages submit to from any worker. It keeps the device queue alive: the
@@ -213,7 +213,7 @@ pub trait Stream: Send + Sized + 'static {
 
     /// Later work on this stream waits, on the device, for `marker`. The host does not wait.
     ///
-    /// A marker names the queue that made it ([`DeviceQueue::id`]) as well as a lane and a value. A marker of a queue
+    /// A marker names the queue that made it ([`Timeline::id`]) as well as a lane and a value. A marker of a queue
     /// that is not one of this stream's pool, a lane beyond the pool, or a value that was never made, is
     /// `Err(Invalid)`; it is never treated as already done.
     fn await_marker(&mut self, marker: Marker) -> Result<(), GpuError>;
@@ -267,7 +267,7 @@ pub trait Stream: Send + Sized + 'static {
 /// The shared submit side of one ordered queue of device work: a lane that any worker submits to through `&self`, as in
 /// Java's `GpuStream`, where a stage submits to its lane directly from whichever worker runs it.
 ///
-/// A lane is a [`DeviceQueue`] too, so a [`LanePool`] of lanes (typed over the lane, as Java's `LanePool` holds
+/// A lane is a [`Timeline`] too, so a [`LanePool`] of lanes (typed over the lane, as Java's `LanePool` holds
 /// streams) is both what a user's readiness check queries and what a stage reaches through
 /// [`StageCx::lane_handle`](euhedral_graph::StageCx::lane_handle). It is a [`LaneControl`] as well: it orders its later
 /// work behind another lane's marker and arms retirements that name their sink, which is what a stage graph uses to
@@ -277,7 +277,7 @@ pub trait Stream: Send + Sized + 'static {
 ///   A marker is claimed *before* the work it follows ([`submit_marked`](Self::submit_marked), Java opens a stage's
 ///   marker before the stage submits) and recorded after it; the marker records after all the work submitted so far,
 ///   which may include another thread's work (that only over-waits). The numbers are handed out by compare-and-set and
-///   found complete in order by [`DeviceQueue::completed`].
+///   found complete in order by [`Timeline::completed`].
 /// - **Nothing waits, and a refusal comes before the work.** A marker ring that is full, or a slot an awaiter holds,
 ///   answers `Err(Busy)` when the marker is claimed, before anything was submitted: a stage that is told to retry has
 ///   submitted nothing. Once the work is in, the marker is recorded and cannot be refused.
@@ -295,7 +295,7 @@ pub trait Stream: Send + Sized + 'static {
 /// - **A shared lane keeps no values.** What a submission's work reads (a host buffer a copy reads) lives in the
 ///   work's own quantum and is released by the stage's retirement hook ([`Stage::retired`](euhedral_graph::Stage::retired),
 ///   Java `StageFrame.retired`), once the quantum's boundary was reached.
-pub trait Lane: DeviceQueue + LaneControl + Sized + 'static {
+pub trait Lane: Timeline + LaneControl + Sized + 'static {
     type Gpu: Gpu;
     type Enqueue<'a>: LaneEnqueue<Kernel = <Self::Gpu as Gpu>::Kernel> + LaneStream
     where
@@ -788,7 +788,7 @@ impl RetireTicket {
         }
     }
 
-    /// The identity ([`DeviceQueue::id`]) of the stream that armed the retirement.
+    /// The identity ([`Timeline::id`]) of the stream that armed the retirement.
     pub fn stream(&self) -> QueueId {
         self.stream
     }

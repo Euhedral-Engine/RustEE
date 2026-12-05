@@ -901,7 +901,7 @@ fn a_frame_a_forced_complete_refuses_reaches_the_dead_letter_handler_and_fails_i
     lock(&letters.handled).clear();
     assert!(matches!(
         h.retired(1)[..],
-        [QuantumOutcome::DeviceFailed { .. }]
+        [QuantumOutcome::TimelineFailed { .. }]
     ));
     assert_eq!(graph.live(), 0);
 }
@@ -916,7 +916,7 @@ fn a_frame_the_dead_letter_handler_drops_while_its_marker_is_unreached_is_let_go
     lock(&letters.handled).clear();
     assert!(
         h.retired(1).is_empty(),
-        "the device may still use what the quantum holds"
+        "the timeline may still use what the quantum holds"
     );
     assert_eq!(graph.live(), 1);
 }
@@ -1110,7 +1110,7 @@ fn host_work_fired_after_a_forced_complete_keeps_its_quantum_while_its_marker_is
     token.fire();
     assert!(
         h.retired(1).is_empty(),
-        "the device may still use what the quantum holds"
+        "the timeline may still use what the quantum holds"
     );
     assert_eq!(graph.live(), 1);
 }
@@ -1396,10 +1396,10 @@ fn a_boundary_retirement_that_never_arrives_waits_until_the_health_check_declare
     );
     assert!(h.retired(1).is_empty());
     assert!(!source.is_complete());
-    h.fail_device();
+    h.fail_timeline();
     pump_through_the_health_check(&h);
     assert!(
-        matches!(h.retired(1)[..], [QuantumOutcome::DeviceFailed { .. }]),
+        matches!(h.retired(1)[..], [QuantumOutcome::TimelineFailed { .. }]),
         "ended failed: {:?}",
         h.retired(1)
     );
@@ -1419,12 +1419,12 @@ fn a_completion_edge_that_never_arrives_waits_until_the_health_check_declares_th
     h.pump();
     assert_eq!(h.ran(1), [0]);
     assert_eq!(graph.live(), 1);
-    h.fail_device();
+    h.fail_timeline();
     pump_through_the_health_check(&h);
     assert_eq!(h.ran(1), [0], "the successor of a failed edge never ran");
     assert!(matches!(
         h.retired(1)[..],
-        [QuantumOutcome::DeviceFailed { .. }]
+        [QuantumOutcome::TimelineFailed { .. }]
     ));
     assert_eq!(graph.live(), 0);
 }
@@ -1446,11 +1446,11 @@ fn a_kill_on_a_live_device_holds_the_waiting_frame_until_its_retirement_or_the_d
         assert_eq!(
             graph.live(),
             1,
-            "dead {dead}: the device may still use what the quantum holds"
+            "dead {dead}: the timeline may still use what the quantum holds"
         );
         assert!(h.retired(1).is_empty(), "dead {dead}");
         if dead {
-            h.fail_device();
+            h.fail_timeline();
             pump_through_the_health_check(&h);
         } else {
             h.finish_lanes();
@@ -1472,7 +1472,7 @@ fn a_run_released_by_the_declaration_is_not_rearmed_for_the_next_quantum() {
     h.pump();
     let stale = h.hands[0].slots();
     assert_eq!(stale.len(), 1);
-    h.fail_device();
+    h.fail_timeline();
     pump_through_the_health_check(&h);
     assert_eq!(graph.live(), 0);
     let _ = graph.start(2, Vec::new(), Some(0));
@@ -1518,7 +1518,7 @@ fn root_lane(h: &Harness, graph: &StageGraph<u64>, q: u64, hash: u64) -> u16 {
     h.ran_with(q, 0).unwrap().0.unwrap()
 }
 
-/// The first hash the split puts on compute stream `index` of `count`.
+/// The first hash the split puts on compute lane `index` of `count`.
 fn first_hash_of(index: u128, count: u128) -> u64 {
     ((index << 64).div_ceil(count)) as u64
 }
@@ -1531,11 +1531,7 @@ fn quanta_started_with_one_hash_put_their_roots_on_one_stream() {
     for q in 1..=8 {
         assert_eq!(root_lane(&h, &graph, q, hash), 2, "quantum {q}");
     }
-    assert_ne!(
-        root_lane(&h, &graph, 9, 0),
-        2,
-        "another hash, another stream"
-    );
+    assert_ne!(root_lane(&h, &graph, 9, 0), 2, "another hash, another lane");
 }
 
 #[test]

@@ -14,7 +14,7 @@
 //!
 //! When a retirement is armed on a stream waiting behind a marker of another lane that faulted, that stream's
 //! `cuStreamWaitEvent` may never unblock and its callback may not fire on its own. Nothing in the crate looks for that:
-//! the caller's health check queries the lanes' queues (`DeviceQueue::completed` poisons the device on a failed event
+//! the caller's health check queries the lanes' queues (`Timeline::completed` poisons the device on a failed event
 //! query) and declares the device dead (`LanePool::declare_dead`), which releases every frame waiting on a retirement
 //! of the device.
 //!

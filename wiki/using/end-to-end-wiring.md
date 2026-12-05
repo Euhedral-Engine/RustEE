@@ -3,9 +3,9 @@
 A complete RustEE service uses these components. It needs no helper threads or channels:
 
 1. [`ControlPlaneLattice`](../../euhedral-core/src/control_plane/lattice.rs) runs frames on one worker per CPU.
-2. [`AsyncIo`](../../euhedral-io/src/lib.rs) attaches as an upstream `LatticeSource`, so file, socket and timer completions run on the workers. The `StageGraph` attaches its own work pool, where a stage that waits for a device marker is held.
+2. [`AsyncIo`](../../euhedral-io/src/lib.rs) attaches as an upstream `LatticeSource`, so file, socket and timer completions run on the workers. The `StageGraph` attaches its own work pool, where a stage that waits for a timeline marker is held.
 3. [`StageGraph`](../../euhedral-graph/src/stage_graph.rs) runs a per-request DAG of stages (`Quantum`) and hands the `Quantum` by value to its retire callback.
-4. [`EuhedralHttpServer`](../../euhedral-net/src/server/mod.rs) accepts HTTP/1.1, HTTP/2, and HTTP/3 streams and calls `HttpService::execute_frame` on lattice workers.
+4. [`EuhedralHttpServer`](../../euhedral-net/src/server/mod.rs) accepts HTTP/1.1, HTTP/2, and HTTP/3 lanes and calls `HttpService::execute_frame` on lattice workers.
 
 ## Complete Startup-to-Shutdown Skeleton
 
@@ -26,7 +26,7 @@ use euhedral_core::{
     generics::LatticeSource,
 };
 use euhedral_graph::{
-    Clock, DEFAULT_RETRY_BACKSTOP, DeviceQueue, GraphRuntime, LanePool, QuantumOutcome,
+    Clock, DEFAULT_RETRY_BACKSTOP, Timeline, GraphRuntime, LanePool, QuantumOutcome,
     QueueId, RetryCounts, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageSpec,
     Submitted,
 };
@@ -41,7 +41,7 @@ use euhedral_net::{
 #[derive(Debug)]
 struct HostLane(QueueId);
 
-impl DeviceQueue for HostLane {
+impl Timeline for HostLane {
     fn id(&self) -> QueueId {
         self.0
     }
@@ -68,7 +68,7 @@ impl Stage<Quantum> for EchoStage {
     }
 }
 
-// HTTP Server handler: open the stream and launch a Quantum.
+// HTTP Server handler: open the lane and launch a Quantum.
 #[derive(Clone)]
 struct AppService {
     graph: Arc<StageGraph<Quantum>>,
@@ -117,7 +117,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .add_upstream(io.clone())
         .map_err(|err| format!("{err:?}"))?;
 
-    // 2. Lanes: the device timelines the graph's stages submit to.
+    // 2. Lanes: the timelines the graph's stages submit to.
     let lanes = Arc::new(LanePool::new(vec![Arc::new(HostLane(QueueId::next()))]));
 
     // 3. StageGraph: build the per-request DAG and its retire callback.
@@ -190,5 +190,5 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## Wiring Invariants to Preserve
 
 - **Attach `io` before `serve()`.** `EuhedralHttpServer::serve` expects it to be polled by the lattice already, and takes the `Clock` its timeouts read (`Clock::wall()`, or a stepped clock in tests).
-- **Keep `lanes` alive until the graph has drained (`graph.live() == 0`).** With a GPU pool (`euhedral_gpu::open_shared_lanes`), pass `&shared.queues` and keep `shared` alive past that point (see [`memory-and-gpu/device-lifecycle-and-testing.md`](memory-and-gpu/device-lifecycle-and-testing.md)).
+- **Keep `lanes` alive until the graph has drained (`graph.live() == 0`).** With a GPU pool (`euhedral_gpu::open_shared_lanes`), pass `&shared.queues` and keep `shared` alive past that point (see [`memory-and-gpu/timeline-lifecycle-and-testing.md`](memory-and-gpu/timeline-lifecycle-and-testing.md)).
 - **Drain outward-in on shutdown.** Stop intake (`server.stop`), wait for `graph.live() == 0` and `io.pending() == 0`, complete `io`, wait for `lattice.is_drained()`, then `lattice.close()` and drop `lanes`. `graph.complete_gracefully()` stops new quanta and lets the running ones retire; `graph.kill_all_and_complete()` also kills their frames and stops their stages.

@@ -24,9 +24,9 @@ use euhedral_gpu::{
     POISONED_STATUS, SharedLanes, StreamOptions, open_shared_lanes,
 };
 use euhedral_graph::{
-    Clock, ControlError, DeviceQueue, EdgeKind, GraphRuntime, HostCompletion, HostFire,
-    LaneControl, LaneId, Marker, QuantumOutcome, RetireSlot, Stage, StageCx, StageError,
-    StageGraph, StageGraphSpec, StageSpec, Submitted,
+    Clock, ControlError, EdgeKind, GraphRuntime, HostCompletion, HostFire, LaneControl, LaneId,
+    Marker, QuantumOutcome, RetireSlot, Stage, StageCx, StageError, StageGraph, StageGraphSpec,
+    StageSpec, Submitted, Timeline,
 };
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -716,7 +716,7 @@ fn a_device_fault_fails_the_quantum_at_its_retirement_and_the_hooks_still_run() 
     f.settle();
     let retired = lock(&f.retired).clone();
     assert!(
-        matches!(&retired[..], [(1, QuantumOutcome::DeviceFailed { .. })]),
+        matches!(&retired[..], [(1, QuantumOutcome::TimelineFailed { .. })]),
         "{retired:?}"
     );
     assert_eq!(f.hooks.load(Ordering::SeqCst), 1);
@@ -776,7 +776,7 @@ fn a_quantum_with_host_work_concludes_after_the_callback_and_the_fire_in_either_
     }
 }
 
-/// A device fault reaches the quantum through the callback's status alone, as `DeviceFailed`, once.
+/// A device fault reaches the quantum through the callback's status alone, as `TimelineFailed`, once.
 #[test]
 fn a_fault_status_from_the_retire_callback_fails_the_quantum_once() {
     let f = fixture(1024, &[vec![LaneId(0)]], &[], boom);
@@ -784,7 +784,7 @@ fn a_fault_status_from_the_retire_callback_fails_the_quantum_once() {
     f.conclude();
     let retired = lock(&f.retired).clone();
     assert!(
-        matches!(&retired[..], [(1, QuantumOutcome::DeviceFailed { .. })]),
+        matches!(&retired[..], [(1, QuantumOutcome::TimelineFailed { .. })]),
         "{retired:?}"
     );
     assert_eq!(f.hooks.load(Ordering::SeqCst), 1);
@@ -1105,7 +1105,7 @@ fn a_quantum_behind_a_faulted_lane_ends_device_failed_once_the_health_check_decl
         assert!(
             matches!(
                 lock(&f.retired)[..],
-                [(7, QuantumOutcome::DeviceFailed { .. })]
+                [(7, QuantumOutcome::TimelineFailed { .. })]
             ),
             "lanes {first},{second}: {:?}",
             lock(&f.retired)

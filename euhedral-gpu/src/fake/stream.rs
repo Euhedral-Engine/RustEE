@@ -3,9 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use euhedral_graph::{
-    DeviceQueue, FailureDomain, LaneControl, LaneId, Marker, QueueId, RetireSlot,
-};
+use euhedral_graph::{FailureDomain, LaneControl, LaneId, Marker, QueueId, RetireSlot, Timeline};
 
 use crate::kept::Kept;
 use crate::retire::Retirements;
@@ -37,7 +35,7 @@ impl FakeQueue {
     }
 }
 
-impl DeviceQueue for FakeQueue {
+impl Timeline for FakeQueue {
     fn id(&self) -> QueueId {
         self.id
     }
@@ -242,7 +240,7 @@ impl Stream for FakeStream {
         self.id
     }
 
-    fn queue(&self) -> Arc<dyn DeviceQueue> {
+    fn queue(&self) -> Arc<dyn Timeline> {
         self.queue.clone()
     }
 

@@ -15,8 +15,8 @@ use euhedral_core::frames::{Failure, FrameBox};
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_graph::{
-    Clock, DeviceQueue, GraphRuntime, LanePool, QuantumOutcome, QueueId, RetryCounts, Stage,
-    StageCx, StageError, StageGraph, StageGraphSpec, StageSpec, Submitted,
+    Clock, GraphRuntime, LanePool, QuantumOutcome, QueueId, RetryCounts, Stage, StageCx,
+    StageError, StageGraph, StageGraphSpec, StageSpec, Submitted, Timeline,
 };
 
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
@@ -80,7 +80,7 @@ struct HandLane {
     completed: AtomicU64,
 }
 
-impl DeviceQueue for HandLane {
+impl Timeline for HandLane {
     fn id(&self) -> QueueId {
         self.id
     }
@@ -163,7 +163,7 @@ impl World {
             id: QueueId::next(),
             completed: AtomicU64::new(0),
         });
-        let pool = Arc::new(LanePool::new(vec![hand.clone() as Arc<dyn DeviceQueue>]));
+        let pool = Arc::new(LanePool::new(vec![hand.clone() as Arc<dyn Timeline>]));
         let queue = MpscQueue::<FrameBox>::bounded(1024);
         let frames = queue.consumer();
         let mut spec = StageGraphSpec::new();

@@ -15,7 +15,7 @@ use common::cuda_support::{Pinned, device_word, gpu, module, wait_until};
 use common::{HostWord, Item, Plan, Work, lock, pump, work_pool};
 use euhedral_gpu::cuda::{CudaModule, CudaStream};
 use euhedral_gpu::{Args, Gpu, Module, Stream, StreamOptions, StreamPriority, open_shared_lanes};
-use euhedral_graph::testing::{FakeDevice, StepClock};
+use euhedral_graph::testing::{FakeTimeline, StepClock};
 use euhedral_graph::{ControlError, LaneControl, LaneId};
 
 type CudaLane = <CudaStream as Stream>::Lane;
@@ -189,7 +189,7 @@ fn a_foreign_marker_is_bridged_by_the_item_not_awaited_by_the_lane() {
     let work = work_pool::<CudaLane>(2, || {});
     // A lane of another backend: its marker completes when the test steps the clock.
     let clock = StepClock::new();
-    let (foreign, devices) = FakeDevice::pool_stepped(&["foreign"], &clock);
+    let (foreign, devices) = FakeTimeline::pool_stepped(&["foreign"], &clock);
     let marker = devices[0].submit(Duration::from_millis(5), &[]);
     // Awaiting it on the device is refused, not an index out of range.
     assert!(matches!(

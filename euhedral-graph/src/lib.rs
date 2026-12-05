@@ -1,11 +1,11 @@
-//! No-wait dataflow on the Euhedral control plane: sequencing, joins, device lanes, work pools
+//! No-wait dataflow on the Euhedral control plane: sequencing, joins, lanes, work pools
 //! and stage graphs.
 //!
 //! The dataflow has no waits by design. Work is *submitted* and returns at once, and what follows it
 //! starts on one of two events:
-//! - **the submission** (a device successor orders itself behind the predecessor's [`Marker`] on
-//!   the device);
-//! - **the completion**: a frame that waits in a [`WorkPool`] until its marker is reached (or its device
+//! - **the submission** (a timeline successor orders itself behind the predecessor's [`Marker`] on
+//!   the timeline);
+//! - **the completion**: a frame that waits in a [`WorkPool`] until its marker is reached (or its timeline
 //!   callback marks the wait done, or its failure domain is declared dead), or one `euhedral-io`'s `AsyncIo` finds when a lattice worker runs its poll frame.
 //!
 //! No stage frame takes a lock of its own. A [`StageGraph`]'s per-quantum state is a pooled run, handed from stage to
@@ -19,14 +19,14 @@
 //! | Piece | Module | What it is |
 //! |---|---|---|
 //! | [`Sequencer`] | [`sequencer`] | execute in any order, conclude in offer order |
-//! | [`LanePool`], [`Marker`], [`DeviceQueue`], [`FailureDomain`] | [`lanes`] | device lanes, markers and a failure domain's dead flag |
+//! | [`LanePool`], [`Marker`], [`Timeline`], [`FailureDomain`] | [`lanes`] | lanes, markers and a failure domain's dead flag |
 //! | [`StageGraph`] | [`stage_graph`] | static stage DAGs run per quantum |
 //! | [`WorkPool`] | [`work_pool`] | partitions of work for a lattice; frames that wait until ready |
 //!
 //! Every public type is also re-exported at the crate root. Types of `euhedral-core` (`Frame`,
 //! `LatticeSource`, ...) are not: import them from `euhedral_core`.
 //!
-//! Feature: `testing` adds `testing::FakeDevice` and `testing::StageHarness`. Asynchronous
+//! Feature: `testing` adds `testing::FakeTimeline` and `testing::StageHarness`. Asynchronous
 //! file and socket I/O (`AsyncIo`) is in `euhedral-io`.
 
 // Modules that need `unsafe` (`Sequencer`, `StageGraph`, `HostCompletion`) allow
@@ -55,8 +55,8 @@ pub mod work_pool;
 pub use clock::Clock;
 pub use euhedral_hardware_utils::monitor::ThreadUsage;
 pub use lanes::{
-    ControlError, DeviceQueue, FailureDomain, LaneControl, LaneId, LanePool, LanePoolBuilder,
-    Marker, QueueId,
+    ControlError, FailureDomain, LaneControl, LaneId, LanePool, LanePoolBuilder, Marker, QueueId,
+    Timeline,
 };
 pub use retire_slot::RetireSlot;
 pub use sequencer::{DEFAULT_TICKETS, Entry, Progress, Sequencer, Slot, Ticket, TicketsRefused};

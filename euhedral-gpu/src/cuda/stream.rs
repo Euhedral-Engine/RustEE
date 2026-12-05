@@ -1,11 +1,9 @@
-//! CUDA streams as device lanes: an event ring behind `DeviceQueue::completed`, device-side awaits, and enqueueing.
+//! CUDA streams as device lanes: an event ring behind `Timeline::completed`, device-side awaits, and enqueueing.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use euhedral_graph::{
-    DeviceQueue, FailureDomain, LaneControl, LaneId, Marker, QueueId, RetireSlot,
-};
+use euhedral_graph::{FailureDomain, LaneControl, LaneId, Marker, QueueId, RetireSlot, Timeline};
 use euhedral_memory::cuda::{CuEvent, CuStream, Device, STREAM_NON_BLOCKING};
 
 use crate::handles::HandlePool;
@@ -552,7 +550,7 @@ impl Drop for CudaQueue {
     }
 }
 
-impl DeviceQueue for CudaQueue {
+impl Timeline for CudaQueue {
     fn id(&self) -> QueueId {
         self.ring.id
     }
@@ -783,7 +781,7 @@ impl Stream for CudaStream {
         self.id
     }
 
-    fn queue(&self) -> Arc<dyn DeviceQueue> {
+    fn queue(&self) -> Arc<dyn Timeline> {
         self.queue.clone()
     }
 

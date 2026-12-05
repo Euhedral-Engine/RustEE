@@ -1,8 +1,8 @@
-//! A credit-graph on a real lattice with [`FakeDevice`] lanes: the proof that the crate's pieces
+//! A credit-graph on a real lattice with [`FakeTimeline`] lanes: the proof that the crate's pieces
 //! compose without anything waiting.
 //!
 //! - **One lattice in greedy mode** (4 workers, park 100 µs). Nothing in a frame waits: every stage
-//!   submits to a fake device lane and returns.
+//!   submits to a fake timeline lane and returns.
 //! - **Per item, a `StageGraph`:** fetch (disk) -completion-> parse (parse queue)
 //!   -submission-> compute (either compute queue). The compute's submission completes
 //!   the item's `Sequencer` slot, whose in-order release offers the pack (frames of one routing hash run in order),
@@ -13,7 +13,7 @@
 //!   zero frees the pool slot, which may admit the next item.
 //! - **Admission** = credit horizon and pool (16), from the control lane (credits, jumps to a new generation) and from
 //!   lease releases.
-//! - **One stepped clock.** The fake consumer (the harness, on the test thread) and the `FakeDevice`s read one
+//! - **One stepped clock.** The fake consumer (the harness, on the test thread) and the `FakeTimeline`s read one
 //!   `StepClock` the harness owns. It advances to the next event (a timer of the ledger below, or the
 //!   consumer's next frame, seek or pause end) only when nothing is owed, so "late" counts what the graph did,
 //!   not how fast the machine ran.
@@ -24,7 +24,7 @@
 //! - **The fake consumer** takes 120 items a second, credits 1 s ahead, starts after 0.5 s, jumps at 1.5 s to
 //!   seq 480 (a `Seek`: a new generation; the old generation's items lose their pack and dispatch frames to
 //!   their own kill switch, and their quanta still run through the graph, which a seek does not kill), pauses 0.4 s and takes items to the end of
-//!   the 6 s stream, all in the scenario's time.
+//!   the 6 s lane, all in the scenario's time.
 //! - **Order at the hops after the sequencer** (its release and the pack) is checked within
 //!   each generation; the send and sent waits keep none. The graph's stages promise no order across items: the sequencer restores it.
 //! - **The no-wait check:** a timing executor measures every frame callback (execute + finalizer) on the
@@ -33,7 +33,7 @@
 //!
 //! Pass: the numbers of each scenario that do not depend on how frames interleave (the late count), 0 late (except `a_pack_slower_than_the_consumer_makes_items_late`, a 16 ms pack,
 //! which must make items late), 0 beyond credit, 0 left (items, slots, quanta), made =
-//! sent + dropped, in flight <= pool, the stream finishing within its time. A pack slower than the consumer
+//! sent + dropped, in flight <= pool, the lane finishing within its time. A pack slower than the consumer
 //! must make items late. With `EUHEDRAL_TEST_TIMING` set (a quiet machine), also no callback over 200 µs and
 //! shutdown under 100 ms; otherwise those two are printed, not asserted (run with `-- --nocapture` to see the
 //! line; libtest hides a passing test's output).
@@ -50,7 +50,7 @@
 //! it and fails. No assertion is on a real-time bound.
 //!
 //! `EUHEDRAL_TEST_CPUS` (default 0,1,2,3) picks the lattice's CPUs. As in `euhedral-core`'s tests
-//! that need particular hardware, the test passes without checking anything when this process may
+//! that need a particular machine, the test passes without checking anything when this process may
 //! not run on all of them. It needs Linux (per-thread context-switch counts).
 #![allow(
     clippy::disallowed_types,
@@ -73,11 +73,11 @@ use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame
 use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::impls::{BaseCloneableObject, DefaultExecutor, FrameFactory};
 use euhedral_core::ingest::{IngestSink, QueueIngestSink};
-use euhedral_graph::testing::{FakeDevice, StepClock};
+use euhedral_graph::testing::{FakeTimeline, StepClock};
 use euhedral_graph::{
-    Clock, DEFAULT_RETRY_BACKSTOP, Deferrable, DeviceQueue, EdgeKind, GraphRuntime, LaneId,
-    LanePool, Marker, QuantumOutcome, Sequencer, Slot, Stage, StageCx, StageError, StageGraph,
-    StageGraphSpec, StageSpec, Submitted, Ticket, Wait, WorkPool, WorkPoolSpec,
+    Clock, DEFAULT_RETRY_BACKSTOP, Deferrable, EdgeKind, GraphRuntime, LaneId, LanePool, Marker,
+    QuantumOutcome, Sequencer, Slot, Stage, StageCx, StageError, StageGraph, StageGraphSpec,
+    StageSpec, Submitted, Ticket, Timeline, Wait, WorkPool, WorkPoolSpec,
 };
 use euhedral_hardware_utils::affinity;
 use euhedral_hardware_utils::topology::Topology;
@@ -103,7 +103,7 @@ const PACKER: u64 = 0xec0d;
 const SOCKET: u64 = 0x50c4;
 const CONTROL: u64 = 0xc7a1;
 
-/// The lanes of the fake device.
+/// The lanes of the fake timeline.
 const DISK: u16 = 0;
 const PARSE_Q: u16 = 1;
 const COMPUTE_A: u16 = 2;
@@ -308,22 +308,24 @@ impl Drop for Item {
     }
 }
 
-struct Device {
-    lanes: Vec<Arc<FakeDevice>>,
+struct SimTimeline {
+    lanes: Vec<Arc<FakeTimeline>>,
     ledger: Arc<Ledger>,
 }
 
-impl Device {
+impl SimTimeline {
     /// Submits on `lane`: the marker and when it completes, in the scenario's time.
     fn submit(&self, lane: u16, cost: Duration, waits: &[Marker]) -> (Marker, u64) {
-        let device = &self.lanes[usize::from(lane)];
-        let marker = device.submit(cost, waits);
-        let done = device.done_at_ns(marker).expect("a submission has a time");
+        let timeline = &self.lanes[usize::from(lane)];
+        let marker = timeline.submit(cost, waits);
+        let done = timeline
+            .done_at_ns(marker)
+            .expect("a submission has a time");
         (marker, done)
     }
 }
 
-struct Fetch(Arc<Device>);
+struct Fetch(Arc<SimTimeline>);
 
 impl Stage<Item> for Fetch {
     fn run(&self, item: &Item, cx: &StageCx<'_>) -> Result<Submitted, StageError> {
@@ -335,12 +337,12 @@ impl Stage<Item> for Fetch {
         Ok(Submitted::marker(marker))
     }
 
-    fn abandoned(&self, item: &Item, _home: Option<&dyn DeviceQueue>) {
+    fn abandoned(&self, item: &Item, _home: Option<&dyn Timeline>) {
         item.drop_slot();
     }
 }
 
-struct Parse(Arc<Device>);
+struct Parse(Arc<SimTimeline>);
 
 impl Stage<Item> for Parse {
     fn run(&self, item: &Item, cx: &StageCx<'_>) -> Result<Submitted, StageError> {
@@ -352,12 +354,12 @@ impl Stage<Item> for Parse {
         Ok(Submitted::marker(marker))
     }
 
-    fn abandoned(&self, item: &Item, _home: Option<&dyn DeviceQueue>) {
+    fn abandoned(&self, item: &Item, _home: Option<&dyn Timeline>) {
         item.drop_slot();
     }
 }
 
-struct Compute(Arc<Device>);
+struct Compute(Arc<SimTimeline>);
 
 impl Stage<Item> for Compute {
     fn run(&self, item: &Item, cx: &StageCx<'_>) -> Result<Submitted, StageError> {
@@ -387,7 +389,7 @@ impl Stage<Item> for Compute {
         Ok(Submitted::marker(marker))
     }
 
-    fn abandoned(&self, item: &Item, _home: Option<&dyn DeviceQueue>) {
+    fn abandoned(&self, item: &Item, _home: Option<&dyn Timeline>) {
         item.drop_slot();
     }
 }
@@ -430,7 +432,7 @@ struct Ctx {
     sents: WorkPool<Sent, Sent>,
     control: QueueIngestSink,
     lanes: Arc<LanePool>,
-    device: Arc<Device>,
+    timeline: Arc<SimTimeline>,
     graph: OnceLock<Arc<StageGraph<Item>>>,
     sequencer: OnceLock<Arc<Sequencer<Arc<Ticket<Staged>>>>>,
     link: Mutex<Admission>,
@@ -447,7 +449,7 @@ impl Ctx {
         lattice: Arc<ControlPlaneLattice>,
         pack_cost: Duration,
         lanes: Arc<LanePool>,
-        devices: Vec<Arc<FakeDevice>>,
+        timelines: Vec<Arc<FakeTimeline>>,
     ) -> Arc<Self> {
         let pool = lanes.clone();
         let graph_lattice = lattice.clone();
@@ -496,8 +498,8 @@ impl Ctx {
             .expect("a valid pool"),
             control: QueueIngestSink::new(),
             lanes,
-            device: Arc::new(Device {
-                lanes: devices,
+            timeline: Arc::new(SimTimeline {
+                lanes: timelines,
                 ledger: Arc::new(Ledger::default()),
             }),
             graph: OnceLock::new(),
@@ -523,7 +525,7 @@ impl Ctx {
             let Some(ctx) = me.upgrade() else { return };
             hop(0, ready.generation, ready.seq);
             // The release offers one pack, and its end pays.
-            ctx.device.ledger.owe(1);
+            ctx.timeline.ledger.owe(1);
             let frame = ctx.stages.take_frame(Pack {
                 ctx: ctx.clone(),
                 ready: Some(ready),
@@ -548,7 +550,7 @@ impl Ctx {
             .unwrap()
             .edge(parse, compute, EdgeKind::Submission)
             .unwrap();
-        let device = ctx.device.clone();
+        let timeline = ctx.timeline.clone();
         let runtime = GraphRuntime {
             lanes: pool,
             clock: Clock::wall(),
@@ -559,9 +561,9 @@ impl Ctx {
         let graph = StageGraph::new(
             spec,
             vec![
-                Arc::new(Fetch(device.clone())),
-                Arc::new(Parse(device.clone())),
-                Arc::new(Compute(device)),
+                Arc::new(Fetch(timeline.clone())),
+                Arc::new(Parse(timeline.clone())),
+                Arc::new(Compute(timeline)),
             ],
             runtime,
             &graph_lattice,
@@ -574,7 +576,7 @@ impl Ctx {
                     QuantumOutcome::Killed => {
                         _ = ctx.counts.killed_outcomes.fetch_add(1, Ordering::Relaxed)
                     }
-                    QuantumOutcome::Failed { .. } | QuantumOutcome::DeviceFailed { .. } => {
+                    QuantumOutcome::Failed { .. } | QuantumOutcome::TimelineFailed { .. } => {
                         _ = ctx.counts.failed_outcomes.fetch_add(1, Ordering::Relaxed)
                     }
                 }
@@ -582,7 +584,7 @@ impl Ctx {
                 // The item's last obligation, paid after everything the retirement set going and after this
                 // closure let go of the context: the harness may drop the last of its own references as soon as
                 // nothing is owed, and the lattice must not end on a worker.
-                let ledger = ctx.device.ledger.clone();
+                let ledger = ctx.timeline.ledger.clone();
                 drop(ctx);
                 ledger.pay();
             },
@@ -615,7 +617,7 @@ impl Ctx {
                 while let Some(item) = self.make() {
                     let graph = self.graph.get().expect("the graph");
                     // The first stage's run is owed from the start.
-                    self.device.ledger.owe(1);
+                    self.timeline.ledger.owe(1);
                     let _ = graph.start(item, Vec::new(), Some(0));
                 }
             }
@@ -688,7 +690,7 @@ impl Ctx {
             let mut link = lock(&self.link);
             // The sleeping obligations are made owed before the old kill switch is set: a worker that sees the
             // switch ends a killed dispatch and pays at once, which must already be owed.
-            self.device.ledger.kill(link.generation);
+            self.timeline.ledger.kill(link.generation);
             link.kill.store(true, Ordering::Release);
             link.kill = Arc::new(AtomicBool::new(false));
             link.generation = generation;
@@ -724,7 +726,7 @@ impl Deferrable for Pack {
 impl Frame for Pack {
     fn do_finally(mut frame: TypedFrame<Self>) {
         let ready = frame.ready.take().expect("once");
-        let ledger = frame.ctx.device.ledger.clone();
+        let ledger = frame.ctx.timeline.ledger.clone();
         if !frame.is_alive() {
             // Dropping the item ends its lease, which may admit the next: before this frame's end is paid.
             drop(ready);
@@ -733,10 +735,11 @@ impl Frame for Pack {
             return;
         }
         hop(1, ready.generation, ready.seq);
-        let (marker, done) = frame
-            .ctx
-            .device
-            .submit(PACK_Q, frame.ctx.pack_cost, &[ready.marker]);
+        let (marker, done) =
+            frame
+                .ctx
+                .timeline
+                .submit(PACK_Q, frame.ctx.pack_cost, &[ready.marker]);
         // The dispatch follows the pack's completion; a seek ends that entry at once.
         ledger.at(done, Some(ready.generation));
         let next = frame.ctx.dispatches.take_frame(Dispatch {
@@ -762,7 +765,7 @@ struct Dispatch {
 
 impl Deferrable for Dispatch {
     fn wait(&self) -> Option<Wait> {
-        Some(stream_wait(self.marker))
+        Some(timeline_wait(self.marker))
     }
 
     fn is_ready(&self, _now: Instant) -> bool {
@@ -770,10 +773,10 @@ impl Deferrable for Dispatch {
     }
 }
 
-/// Waits behind `marker` on its lane's stream.
-fn stream_wait(marker: Marker) -> Wait {
-    Wait::Stream {
-        stream: usize::from(marker.lane.0),
+/// Waits behind `marker` on its lane's lane.
+fn timeline_wait(marker: Marker) -> Wait {
+    Wait::Timeline {
+        timeline: usize::from(marker.lane.0),
         marker: marker.value,
     }
 }
@@ -781,7 +784,7 @@ fn stream_wait(marker: Marker) -> Wait {
 impl Frame for Dispatch {
     fn do_finally(mut frame: TypedFrame<Self>) {
         let ready = frame.ready.take().expect("once");
-        let ledger = frame.ctx.device.ledger.clone();
+        let ledger = frame.ctx.timeline.ledger.clone();
         if !frame.is_alive() {
             drop(ready);
             drop(frame);
@@ -789,7 +792,7 @@ impl Frame for Dispatch {
             return;
         }
         hop(2, ready.generation, ready.seq);
-        let (marker, done) = frame.ctx.device.submit(NIC, SEND, &[]);
+        let (marker, done) = frame.ctx.timeline.submit(NIC, SEND, &[]);
         ledger.at(done, None);
         let next = frame.ctx.sents.take_frame(Sent {
             ctx: frame.ctx.clone(),
@@ -813,7 +816,7 @@ struct Sent {
 
 impl Deferrable for Sent {
     fn wait(&self) -> Option<Wait> {
-        Some(stream_wait(self.marker))
+        Some(timeline_wait(self.marker))
     }
 
     fn is_ready(&self, _now: Instant) -> bool {
@@ -832,7 +835,7 @@ impl Frame for Sent {
         });
         // The lease's end may admit the next item: before this frame's end is paid.
         drop(ready);
-        let ledger = frame.ctx.device.ledger.clone();
+        let ledger = frame.ctx.timeline.ledger.clone();
         drop(frame);
         ledger.pay();
     }
@@ -874,7 +877,7 @@ impl Frame for ControlFrame {
 
     fn do_finally(frame: TypedFrame<Self>) {
         // Paid once the frame has let go of the context (see the retirement closure).
-        let ledger = frame.ctx.device.ledger.clone();
+        let ledger = frame.ctx.timeline.ledger.clone();
         drop(frame);
         ledger.pay();
     }
@@ -886,7 +889,7 @@ impl Frame for ControlFrame {
 /// A real-time guard that only catches a hang: the longest the harness waits for the obligations owed to be
 /// paid. No assertion depends on it.
 const HANG_GUARD: Duration = Duration::from_secs(60);
-/// The bound on the scenario's own time (the stream is under 7 s): beyond it nothing is making progress.
+/// The bound on the scenario's own time (the lane is under 7 s): beyond it nothing is making progress.
 const STREAM_TIME_LIMIT_NS: u64 = 30_000_000_000;
 
 /// What the test knows the graph still has to do, counted by the test itself; the lattice's own queues and counters
@@ -988,7 +991,7 @@ impl Stepper {
     }
 
     fn ledger(&self) -> &Ledger {
-        &self.ctx.device.ledger
+        &self.ctx.timeline.ledger
     }
 
     /// Waits (in real time) until nothing is owed, then moves what is due into what is owed, until nothing is
@@ -1166,7 +1169,7 @@ fn consumer(ctx: &Arc<Ctx>, stepper: &Stepper) -> ConsumerReport {
             stepper.settle();
             continue;
         }
-        // Nothing more to do at this time: the next thing that can happen is a device submission
+        // Nothing more to do at this time: the next thing that can happen is a timeline submission
         // completing or one of the consumer's own times.
         let mut next = stepper.next_timer();
         let mut consider = |at: u64| {
@@ -1190,7 +1193,7 @@ fn consumer(ctx: &Arc<Ctx>, stepper: &Stepper) -> ConsumerReport {
             Some(next) if next <= STREAM_TIME_LIMIT_NS && report.steps < 1_000_000 => {
                 stepper.step_to(next);
             }
-            // Nothing can happen any more, or the stream has outlived its time: it will not finish.
+            // Nothing can happen any more, or the lane has outlived its time: it will not finish.
             _ => {
                 report.timed_out = true;
                 return report;
@@ -1268,11 +1271,11 @@ fn run(pack_cost: Duration) -> Option<Outcome> {
     }
     let lattice = lattice(&cpus);
     let clock = StepClock::new();
-    let (lanes, devices) = FakeDevice::pool_stepped(
+    let (lanes, timelines) = FakeTimeline::pool_stepped(
         &["disk", "parse", "compute-a", "compute-b", "pack", "nic"],
         &clock,
     );
-    let ctx = Ctx::new(lattice.clone(), pack_cost, lanes, devices);
+    let ctx = Ctx::new(lattice.clone(), pack_cost, lanes, timelines);
     for source in ctx.stages.sources() {
         lattice.add_upstream(source.clone()).unwrap();
     }
@@ -1386,10 +1389,10 @@ fn run(pack_cost: Duration) -> Option<Outcome> {
 
 /// What holds whatever the pack costs: order, credit, accounting, drain.
 fn assert_graph_correct(o: &Outcome) {
-    assert!(!o.report.timed_out, "the stream did not finish");
+    assert!(!o.report.timed_out, "the lane did not finish");
     assert!(
         o.report.start_latency.is_some(),
-        "the first stream delivered nothing before the seek"
+        "the first lane delivered nothing before the seek"
     );
     // Only the hops after the sequencer keep an order: its release, and the pack that frames of one routing hash run
     // in. The send and the sent waits in the work pool promise none.
@@ -1453,7 +1456,7 @@ fn the_credit_graph_with_a_slow_pack() {
 }
 
 /// The stepped scenario counts lateness: a 16 ms pack (62 items a second) is slower than the consumer's 120 items a second, so the
-/// stream runs dry and items are late, while the graph stays correct.
+/// lane runs dry and items are late, while the graph stays correct.
 #[test]
 fn a_pack_slower_than_the_consumer_makes_items_late() {
     let _one = lock(&ONE_AT_A_TIME);
@@ -1500,7 +1503,7 @@ fn cache_local_unordered_chain_stays_on_predecessors_core() {
         .collect();
 
     let lattice = lattice(&cpus);
-    let (lanes, _devices) = FakeDevice::pool(&["unused"]);
+    let (lanes, _devices) = FakeTimeline::pool(&["unused"]);
 
     let mut spec = StageGraphSpec::new();
     let mut ids = Vec::with_capacity(STAGES);

@@ -24,7 +24,7 @@ struct Partition<F> {
 /// attached for the pool's life. Thread safe.
 pub struct WorkSource<F> {
     partition: usize,
-    streams: usize,
+    timelines: usize,
     downstream: DownstreamSlot,
     clock: Clock,
     readiness: Option<Arc<Readiness<F>>>,
@@ -37,7 +37,7 @@ impl<F: Deferrable> WorkSource<F> {
     pub(super) fn new(
         partition: usize,
         chunk_size: usize,
-        streams: usize,
+        timelines: usize,
         clock: Clock,
         readiness: Option<Arc<Readiness<F>>>,
         ordered: bool,
@@ -45,7 +45,7 @@ impl<F: Deferrable> WorkSource<F> {
         let queue = MpscQueue::new(chunk_size);
         Self {
             partition,
-            streams,
+            timelines,
             downstream: DownstreamSlot::new(),
             clock,
             readiness,
@@ -53,19 +53,19 @@ impl<F: Deferrable> WorkSource<F> {
             producer: queue.producer(),
             state: SourceCell::new(Partition {
                 incoming: queue.consumer(),
-                deferred: Deferred::new(streams),
+                deferred: Deferred::new(timelines),
             }),
         }
     }
 
     /// Queues `frame` on this partition. Hands it back untouched when the source is complete or the frame waits on a
-    /// stream the pool does not have.
+    /// timeline the pool does not have.
     pub(super) fn offer(&self, frame: TypedFrame<F>) -> Result<(), TypedFrame<F>> {
         if self.downstream.is_complete() {
             return Err(frame);
         }
-        if let Some(Wait::Stream { stream, .. }) = frame.wait()
-            && stream >= self.streams
+        if let Some(Wait::Timeline { timeline, .. }) = frame.wait()
+            && timeline >= self.timelines
         {
             return Err(frame);
         }

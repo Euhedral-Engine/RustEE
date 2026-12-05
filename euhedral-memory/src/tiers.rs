@@ -30,7 +30,7 @@ use euhedral_core::generics::{KeyPacing, KeySlot, LatticeReceiver, LatticeSource
 use euhedral_data_structures::collections::IndexedHeap;
 use euhedral_data_structures::queues::{Consumer, MpmcQueue, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::ClaimCell;
-use euhedral_graph::{DeviceQueue, Marker};
+use euhedral_graph::{Marker, Timeline};
 use euhedral_hashing::hasher_api::mix_with_zero_check;
 
 use crate::backend::Retired;
@@ -176,7 +176,7 @@ impl Copier for HostCopier {
 /// A lane's marker as a completion test: retired once the lane's queue completed it. A marker of another queue is
 /// never retired.
 pub struct MarkerRetired {
-    pub queue: Arc<dyn DeviceQueue>,
+    pub queue: Arc<dyn Timeline>,
     pub marker: Marker,
 }
 

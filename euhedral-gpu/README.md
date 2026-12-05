@@ -9,7 +9,7 @@ Asynchronous, backend-neutral GPU access for the RustEE control plane. A lattice
 
 **Documentation.** See [`../wiki/using/memory-and-gpu/INDEX.md`](../wiki/using/memory-and-gpu/INDEX.md) for application usage and teardown contracts, and [`../wiki/internals/crates/euhedral-gpu/INDEX.md`](../wiki/internals/crates/euhedral-gpu/INDEX.md) for this crate's implementation internals.
 
-It builds on [`euhedral-core`](../euhedral-core) (frames), [`euhedral-graph`](../euhedral-graph) (`DeviceQueue`, `Marker` and `LanePool`), [`euhedral-memory`](../euhedral-memory) (the CUDA driver, device and allocations) and [`euhedral-hashing`](../euhedral-hashing). It is the top layer of the workspace (see the [workspace README](../README.md#crates)).
+It builds on [`euhedral-core`](../euhedral-core) (frames), [`euhedral-graph`](../euhedral-graph) (`Timeline`, `Marker` and `LanePool`), [`euhedral-memory`](../euhedral-memory) (the CUDA driver, device and allocations) and [`euhedral-hashing`](../euhedral-hashing). It is the top layer of the workspace (see the [workspace README](../README.md#crates)).
 
 ## Modules
 
@@ -34,7 +34,7 @@ It builds on [`euhedral-core`](../euhedral-core) (frames), [`euhedral-graph`](..
 
 - **Streams are lanes, and ownership replaces locking.**
   - `Gpu::open_lanes` opens streams as the lanes of a new `LanePool` and returns one *submitter* per lane. `Gpu::open_lanes_at` opens them at lane ids a `LanePoolBuilder` reserved, with options per lane (the marker ring, and the **stream priority**). A stream is
-    split in two. Its **queue** (`DeviceQueue`: `id`, `completed`, `name`) is shared and `Sync`. Its **submitter** (`Stream`) is `Send` and not `Sync`, with exactly one owner.
+    split in two. Its **queue** (`Timeline`: `id`, `completed`, `name`) is shared and `Sync`. Its **submitter** (`Stream`) is `Send` and not `Sync`, with exactly one owner.
   - Everything that enqueues takes `&mut`: `submit`, `mark`, `await_marker`, `arm_retirement_into`, `confirm_retired`, and
     `Graph::replay`. A call on a stream from inside its own `submit` does not compile.
   - In RustEE's model the owner is a `LatticeSource`. Work for a lane from other frames reaches its source through an
@@ -283,7 +283,7 @@ impl Frame for Fill {
     }
 }
 
-// This frame never waits; a frame that does names where (`Wait::Stream` for a marker, `Wait::Until` for a time).
+// This frame never waits; a frame that does names where (`Wait::Timeline` for a marker, `Wait::Until` for a time).
 impl Deferrable for Fill {
     fn wait(&self) -> Option<Wait> {
         None
@@ -322,7 +322,7 @@ for at in std::mem::take(&mut *busy.lock().unwrap()) {
 The device's health is the caller's. RustEE adds no polling and no fault query: a failed submission ends its frame with
 the error, and a device fault that no callback reports is found by the caller's own check, run from the pool's readiness
 closure (which a request of any partition calls): it asks the lanes' queues whether their work completed
-(`DeviceQueue::completed`, which poisons the device on a failed query) and, when `Gpu::poisoned` is set, calls
+(`Timeline::completed`, which poisons the device on a failed query) and, when `Gpu::poisoned` is set, calls
 `declare_dead` on the pool. A declaration is the device's, not the view's: it reaches every waiter on the device,
 whichever of `SharedLanes::pool` and `SharedLanes::queues`, or any pool built over the same streams, it reads, so a frame
 that waits for a retirement is released instead of waiting for a callback that never comes. A released frame finds its
