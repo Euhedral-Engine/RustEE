@@ -890,7 +890,7 @@ impl Frame for ControlFrame {
 /// paid. No assertion depends on it.
 const HANG_GUARD: Duration = Duration::from_secs(60);
 /// The bound on the scenario's own time (the lane is under 7 s): beyond it nothing is making progress.
-const STREAM_TIME_LIMIT_NS: u64 = 30_000_000_000;
+const LANE_TIME_LIMIT_NS: u64 = 30_000_000_000;
 
 /// What the test knows the graph still has to do, counted by the test itself; the lattice's own queues and counters
 /// are not read. An obligation is one callback of the test's code that will happen, with no further time needed (a
@@ -1190,7 +1190,7 @@ fn consumer(ctx: &Arc<Ctx>, stepper: &Stepper) -> ConsumerReport {
         }
         report.steps += 1;
         match next {
-            Some(next) if next <= STREAM_TIME_LIMIT_NS && report.steps < 1_000_000 => {
+            Some(next) if next <= LANE_TIME_LIMIT_NS && report.steps < 1_000_000 => {
                 stepper.step_to(next);
             }
             // Nothing can happen any more, or the lane has outlived its time: it will not finish.
@@ -1503,7 +1503,7 @@ fn cache_local_unordered_chain_stays_on_predecessors_core() {
         .collect();
 
     let lattice = lattice(&cpus);
-    let (lanes, _devices) = FakeTimeline::pool(&["unused"]);
+    let (lanes, _timelines) = FakeTimeline::pool(&["unused"]);
 
     let mut spec = StageGraphSpec::new();
     let mut ids = Vec::with_capacity(STAGES);

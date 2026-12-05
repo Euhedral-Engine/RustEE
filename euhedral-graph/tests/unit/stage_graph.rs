@@ -1379,8 +1379,8 @@ fn two_lane_graph(h: &Harness) -> Arc<StageGraph<u64>> {
 }
 
 #[test]
-fn a_boundary_retirement_that_never_arrives_waits_until_the_health_check_declares_the_device_dead()
-{
+fn a_boundary_retirement_that_never_arrives_waits_until_the_health_check_declares_the_timeline_dead()
+ {
     let h = Harness::controlled(2, |stage| stage);
     let graph = two_lane_graph(&h);
     let source = graph.source().unwrap();
@@ -1408,7 +1408,7 @@ fn a_boundary_retirement_that_never_arrives_waits_until_the_health_check_declare
 }
 
 #[test]
-fn a_completion_edge_that_never_arrives_waits_until_the_health_check_declares_the_device_dead() {
+fn a_completion_edge_that_never_arrives_waits_until_the_health_check_declares_the_timeline_dead() {
     let h = Harness::controlled(1, |_| 0);
     let graph = h.graph(
         &[(&[0], Act::Submit), (&[0], Act::Submit)],
@@ -1430,7 +1430,7 @@ fn a_completion_edge_that_never_arrives_waits_until_the_health_check_declares_th
 }
 
 #[test]
-fn a_kill_on_a_live_device_holds_the_waiting_frame_until_its_retirement_or_the_declaration() {
+fn a_kill_on_a_live_timeline_holds_the_waiting_frame_until_its_retirement_or_the_declaration() {
     for dead in [false, true] {
         let h = Harness::controlled(1, |_| 0);
         let graph = h.graph(
@@ -1524,7 +1524,7 @@ fn first_hash_of(index: u128, count: u128) -> u64 {
 }
 
 #[test]
-fn quanta_started_with_one_hash_put_their_roots_on_one_stream() {
+fn quanta_started_with_one_hash_put_their_roots_on_one_lane() {
     let h = Harness::new(4);
     let graph = h.graph(&[(&[0, 1, 2, 3], Act::Submit)], &[]);
     let hash = 1 << 63;
@@ -1535,7 +1535,7 @@ fn quanta_started_with_one_hash_put_their_roots_on_one_stream() {
 }
 
 #[test]
-fn the_hashes_at_each_compute_stream_boundary_root_on_that_stream() {
+fn the_hashes_at_each_compute_lane_boundary_root_on_that_lane() {
     let h = Harness::new(4).with_reserved(&[1]);
     let graph = h.graph(&[(&[0, 1, 2, 3], Act::Submit)], &[]);
     let compute = [0u16, 2, 3];
@@ -1561,7 +1561,7 @@ fn the_hashes_at_each_compute_stream_boundary_root_on_that_stream() {
 }
 
 #[test]
-fn a_reserved_stream_is_never_a_root_for_any_hash() {
+fn a_reserved_lane_is_never_a_root_for_any_hash() {
     let h = Harness::new(4).with_reserved(&[1, 3]);
     let graph = h.graph(&[(&[0, 1, 2, 3], Act::Submit)], &[]);
     let mut hashes = vec![0, 1, u64::MAX - 1, u64::MAX];

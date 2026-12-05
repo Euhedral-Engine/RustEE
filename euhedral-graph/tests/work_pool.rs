@@ -284,7 +284,7 @@ fn ready_frames_come_out_in_offer_order() {
 }
 
 #[test]
-fn a_frame_on_a_stream_is_held_until_the_frame_says_its_wait_is_over() {
+fn a_frame_on_a_timeline_is_held_until_the_frame_says_its_wait_is_over() {
     let rig = Rig::new(1, 2);
     rig.pool.offer(0, rig.kit.frame(1, timeline(5))).unwrap();
     rig.request(0);
@@ -301,7 +301,7 @@ fn a_frame_on_a_stream_is_held_until_the_frame_says_its_wait_is_over() {
 }
 
 #[test]
-fn a_stream_heap_releases_by_marker_and_stops_at_the_first_frame_not_ready() {
+fn a_timeline_heap_releases_by_marker_and_stops_at_the_first_frame_not_ready() {
     let rig = Rig::new(1, 1);
     for (id, marker) in [(30, 3), (10, 1), (20, 2)] {
         rig.pool
@@ -542,7 +542,7 @@ fn an_offer_to_a_partition_out_of_range_hands_the_frame_back_untouched() {
 }
 
 #[test]
-fn an_offer_naming_a_stream_the_pool_does_not_have_hands_the_frame_back_untouched() {
+fn an_offer_naming_a_timeline_the_pool_does_not_have_hands_the_frame_back_untouched() {
     let rig = Rig::new(1, 2);
     let wait = Some(Wait::Timeline {
         timeline: 2,

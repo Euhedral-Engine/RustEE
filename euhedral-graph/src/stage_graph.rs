@@ -5392,7 +5392,7 @@ mod tests {
     }
 
     /// StageGraphTest.submissionEdgeReleasesTheSuccessorBeforeTheProducersTimelineWorkRetires and
-    /// deviceCompletionEdgeWaitsForTheProducersRetirement
+    /// timelineCompletionEdgeWaitsForTheProducersRetirement
     #[test]
     fn a_completion_edge_waits_for_the_producers_work_and_a_submission_edge_does_not() {
         let h = Harness::new(1);
@@ -5446,9 +5446,9 @@ mod tests {
         assert_eq!(h.retired(1), [QuantumOutcome::Completed]);
     }
 
-    /// StageGraphHostStageTest.aSkippedStageStillJoinsTheDeviceOrderOfItsPredecessors
+    /// StageGraphHostStageTest.aSkippedStageStillJoinsTheTimelineOrderOfItsPredecessors
     #[test]
-    fn a_cpu_stage_passes_its_predecessors_device_order_on() {
+    fn a_cpu_stage_passes_its_predecessors_timeline_order_on() {
         let h = Harness::new(2);
         let graph = h.graph(
             &[(&[0], Act::Submit), (&[], Act::Cpu), (&[1], Act::Submit)],
@@ -5833,7 +5833,7 @@ mod tests {
     /// CrossGraphEdgesTest.aSecondGraphsFirstAccessorWaitsForTheFirstGraphsLastAccessor and
     /// aGraphCannotRetireBeforeItsExternalArrivals
     #[test]
-    fn a_later_quantums_stage_waits_for_the_earlier_quantums_stage_on_the_device() {
+    fn a_later_quantums_stage_waits_for_the_earlier_quantums_stage_on_the_timeline() {
         let h = Harness::new(2);
         let graph = crossed(&h, Act::Submit);
         let a = graph.start(1, Vec::new(), Some(0)).unwrap();
@@ -6182,7 +6182,7 @@ mod tests {
 
     /// A root continues the lane its quantum's hash picks, and its chain follows.
     #[test]
-    fn a_root_continues_the_stream_its_quantums_hash_picks() {
+    fn a_root_continues_the_lane_its_quantums_hash_picks() {
         let h = Harness::new(2);
         let graph = h.graph(
             &[(&[0, 1], Act::Submit), (&[0, 1], Act::Submit)],
@@ -6497,7 +6497,7 @@ mod tests {
     }
 
     #[test]
-    fn a_device_failure_on_the_retirement_fails_the_quantum_and_its_hooks_are_not_committed() {
+    fn a_timeline_failure_on_the_retirement_fails_the_quantum_and_its_hooks_are_not_committed() {
         let h = Harness::controlled(1, usize::from);
         let graph = h.graph(
             &[(&[0], Act::Submit), (&[0], Act::Submit)],
@@ -6590,7 +6590,7 @@ mod tests {
     }
 
     #[test]
-    fn a_device_failure_on_a_completion_edge_fails_the_quantum_and_releases_no_successor() {
+    fn a_timeline_failure_on_a_completion_edge_fails_the_quantum_and_releases_no_successor() {
         let h = Harness::controlled(1, usize::from);
         let graph = h.graph(
             &[(&[0], Act::Submit), (&[0], Act::Submit)],
