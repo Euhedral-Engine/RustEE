@@ -86,16 +86,20 @@ It builds on [`euhedral-core`](../euhedral-core) (frames), [`euhedral-graph`](..
   - `confirm_retired(ticket)` returns the device failure behind the ticket (`DeclaredDead` when the device was declared dead and no callback ended the retirement), or `None`. It releases the values kept with `Enqueue::keep`, so the host buffers a copy reads live until the retirement is
     confirmed. Settling a ticket on another stream than the one that armed it is `Some(Invalid)` and releases nothing.
   - `retire_into(stream, &pool, dead_letters, |stream, ticket, pool| ...)` arms a retirement whose continuation waits in
-    `pool`, a `RetirePool` built with `retire_pool_spec` over the lanes' `LanePool`. The device's callback only marks the
+    `pool`, a `RetirePool<S, T>` built with `retire_pool_spec::<S, T>` over the lanes' `LanePool`. A pool has one state class: `()` for
+    `retire_into`, `T` for `retire_into_with` (state `T`). The device's callback only marks the
     retirement arrived; the continuation is released from the pool and runs on a worker, never on the driver's thread.
     `dead_letters` is an optional `DeadLetterHandle`. The submitter **travels with its continuation**: it is taken by
     value and handed to the closure with the ticket and the pool (to arm the next retirement), so the frame that
     continues the work owns the stream and its kept values. The closure returns nothing. A submission finishing never
     counts as completion. The call refuses, with the stream and state in the error and nothing armed, a stream of
-    another lane pool, a completed pool or a partition whose source is complete. A device already poisoned when
-    `retire_into` is called releases the continuation at once with `POISONED_STATUS`. The pool holds the continuation;
-    the continuation holds the pool only weakly. A continuation that never ran (the pool completed or dropped first)
-    goes to the dead-letter handle, whose handler runs on a worker, or, with no handle, is dropped. The call is thread safe.
+    another lane pool, or a completed pool. A device already poisoned when
+    `retire_into` is called releases the continuation at once with `POISONED_STATUS`. Keep the pool alive until its continuations have run. A continuation whose pool is gone (or whose source completed
+    first) goes to the dead-letter handle when one is set, and is dropped otherwise. A dead-letter handler downcasts the
+    letter to `Continuation<S, T>` and calls `take()`: it gets the stream and the state back, and dropping the emptied
+    letter destroys nothing and sends nothing. A take of an emptied letter returns `None` and changes nothing. The retirement may not have arrived: keep the state
+    with the stream until the stream is dropped or a later retirement on it is confirmed. The handler runs on a worker; a stream
+    dropped there waits for the device, so hand it to its owner instead. The call is thread safe.
 - **Kernels from outside.** A `Module` loads from `from_source` or from `from_image`; the crate enumerates no kernels.
   - `from_source` compiles CUDA C with NVRTC for the device's exact architecture (or PTX for the newest architecture
     NVRTC knows; `CompileOptions::arch_specific` asks for the architecture-specific
@@ -205,7 +209,7 @@ streams[1]
 
 // The copy's retirement continues in a work pool over the lanes. The submitter travels with the continuation,
 // which hands it back to its source: dropping a submitter waits for the device, so a continuation never drops one.
-let pool = Arc::new(WorkPool::unattached(retire_pool_spec(&lanes, 1)).unwrap());
+let pool = Arc::new(WorkPool::unattached(retire_pool_spec::<_, ()>(&lanes, 1)).unwrap());
 let inbox = Arc::new(Inbox::default());
 pool.sources()[0].clone().add_downstream(inbox.clone());
 let returned = Arc::new(Mutex::new(None));
@@ -329,8 +333,8 @@ whichever of `SharedLanes::pool` and `SharedLanes::queues`, or any pool built ov
 that waits for a retirement is released instead of waiting for a callback that never comes. A released frame finds its
 retirement slot empty (`RetireSlot::status` is `None`: no callback stored a status) and must treat that as failed. A
 `retire_into` continuation does so itself: its ticket carries `POISONED_STATUS`, and `confirm_retired` answers
-`GpuError::DeclaredDead` (or `Poisoned(cause)` when a cause was recorded). The dead flag is the `Device`'s (`Device::failure_domain`), so every `CudaGpu::from_device` over
-one `Device` object shares it; two `Device` objects of one card do not. A pool of several devices marks every one of them dead: build one pool per GPU to keep one running.
+`GpuError::DeclaredDead` (or `Poisoned(cause)` when a cause was recorded). A declaration on any pool over a device reaches every waiter on that device, also through another `CudaGpu` made over the
+same `Device` object. A pool of several devices marks every one of them dead: to keep one device running, build one pool per device.
 
 A pool of several backends is built by hand: `LanePoolBuilder::reserve` a range per backend, `Gpu::open_lanes_at` at the
 range's first lane and `LanePoolBuilder::set` each stream's `queue()`. A lane refuses (`Err(Invalid)`) a marker of a

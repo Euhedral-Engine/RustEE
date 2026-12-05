@@ -204,10 +204,14 @@ impl Shared {
     }
 }
 
+/// What travels with the stream from one continuation to the next, and the pool of continuations that carry it.
+type ChainState = (Arc<Shared>, CudaGraph, Finish);
+type ChainPool = Arc<RetirePool<CudaStream, ChainState>>;
+
 /// Arms the retirement of iteration `i`. The chain travels with its continuation: the continuation the device's
 /// callback releases owns the stream and the graph, so no lock is taken anywhere on the path. Dropping a stream waits for the
 /// device, so the lattice never drops one: a finished or failed chain hands its pieces to the main thread.
-fn arm(chain: Chain, i: u32, pool: &Arc<RetirePool<CudaStream>>) {
+fn arm(chain: Chain, i: u32, pool: &ChainPool) {
     let Chain {
         shared,
         stream,
@@ -241,12 +245,7 @@ fn arm(chain: Chain, i: u32, pool: &Arc<RetirePool<CudaStream>>) {
 }
 
 /// Iteration `i` retired: check it, then submit the next replay with its arguments, or finish.
-fn step(
-    chain: Chain,
-    i: u32,
-    ticket: euhedral_gpu::RetireTicket,
-    pool: &Arc<RetirePool<CudaStream>>,
-) {
+fn step(chain: Chain, i: u32, ticket: euhedral_gpu::RetireTicket, pool: &ChainPool) {
     let Chain {
         shared,
         mut stream,
@@ -346,9 +345,17 @@ fn run() -> Result<(), String> {
         streams.next().ok_or("no lane a")?,
         streams.next().ok_or("no lane b")?,
     );
-    let pool = Arc::new(
-        WorkPool::attached(&lattice, retire_pool_spec::<CudaStream>(&lanes, 1))
+    // One pool per state class: the upload carries none, the replay chain carries its graph.
+    let upload_pool = Arc::new(
+        WorkPool::attached(&lattice, retire_pool_spec::<CudaStream, ()>(&lanes, 1))
             .map_err(|e| format!("{e:?}"))?,
+    );
+    let pool: ChainPool = Arc::new(
+        WorkPool::attached(
+            &lattice,
+            retire_pool_spec::<CudaStream, ChainState>(&lanes, 1),
+        )
+        .map_err(|e| format!("{e:?}"))?,
     );
 
     // Buffers: device x, y, z, and pinned host memory for the input and the output.
@@ -387,7 +394,7 @@ fn run() -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let uploaded = Handoff::new();
     let uploaded_set = uploaded.clone();
-    retire_into(lane_a, &pool, None, move |mut stream, ticket, _| {
+    retire_into(lane_a, &upload_pool, None, move |mut stream, ticket, _| {
         let failure = stream.confirm_retired(ticket);
         uploaded_set.send((stream, failure));
     })
@@ -418,9 +425,10 @@ fn run() -> Result<(), String> {
     let outcome = check_until_set(&waiter, "the chain")?;
 
     // Shut down: nothing is pending once the last frame ran. The streams and the graph come home to be dropped here.
+    upload_pool.complete();
     pool.complete();
     lattice.close();
-    drop(pool);
+    drop((upload_pool, pool));
     drop(outcome.parts);
     drop(shared);
     // SAFETY: the streams ended their work as they dropped; nothing uses the blocks.

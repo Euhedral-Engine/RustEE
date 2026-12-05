@@ -13,11 +13,11 @@ use euhedral_core::generics::LatticeSource;
 use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason, IngestSink as _, QueueIngestSink};
 use euhedral_gpu::fake::{FakeFault, FakeGpu, FakeStream};
 use euhedral_gpu::{
-    Args, CompileOptions, Gpu, GpuError, LaneEnqueue, Launch, Module, POISONED_STATUS, RetireError,
-    RetirePool, RetireTicket, Stream, StreamOptions, open_shared_lanes, retire_into,
-    retire_into_with, retire_pool_spec,
+    Args, CompileOptions, Continuation, Gpu, GpuError, LaneEnqueue, Launch, Module,
+    POISONED_STATUS, RetireError, RetirePool, RetireTicket, Stream, StreamOptions,
+    open_shared_lanes, retire_into, retire_into_with, retire_pool_spec,
 };
-use euhedral_graph::{ControlError, LaneControl, LaneId, LanePool, WorkPool};
+use euhedral_graph::{ControlError, DeviceQueue, LaneControl, LaneId, LanePool, QueueId, WorkPool};
 
 mod common;
 #[path = "common/inbox.rs"]
@@ -27,7 +27,7 @@ use common::{Runner, health_check};
 use inbox::sink_with_inbox;
 
 type Seen = Arc<Mutex<Vec<(RetireTicket, Option<GpuError>)>>>;
-type Pool = Arc<RetirePool<FakeStream>>;
+type Pool<T = ()> = Arc<RetirePool<FakeStream, T>>;
 
 fn gpu_with_fault() -> Arc<FakeGpu> {
     let gpu = FakeGpu::new();
@@ -37,20 +37,27 @@ fn gpu_with_fault() -> Arc<FakeGpu> {
 
 /// A continuation pool over the lanes `names` of `gpu`, with the user's health check as its readiness check, and a
 /// runner behind every partition (the test thread is the worker).
-fn rig(gpu: &Arc<FakeGpu>, names: &[&str]) -> (Pool, Arc<LanePool>, Vec<FakeStream>) {
+fn rig<T: Send + 'static>(
+    gpu: &Arc<FakeGpu>,
+    names: &[&str],
+) -> (Pool<T>, Arc<LanePool>, Vec<FakeStream>) {
     let (lanes, streams) = gpu.open_lanes(names, StreamOptions::default()).unwrap();
     let pool = pool_over(gpu, &lanes);
     (pool, lanes, streams)
 }
 
-fn pool_over(gpu: &Arc<FakeGpu>, lanes: &Arc<LanePool>) -> Pool {
+fn pool_over<T: Send + 'static>(gpu: &Arc<FakeGpu>, lanes: &Arc<LanePool>) -> Pool<T> {
     pool_checked(gpu, lanes, Arc::new(AtomicBool::new(true)))
 }
 
 /// The pool, whose health check runs only while `armed` is set.
-fn pool_checked(gpu: &Arc<FakeGpu>, lanes: &Arc<LanePool>, armed: Arc<AtomicBool>) -> Pool {
+fn pool_checked<T: Send + 'static>(
+    gpu: &Arc<FakeGpu>,
+    lanes: &Arc<LanePool>,
+    armed: Arc<AtomicBool>,
+) -> Pool<T> {
     let check = health_check(gpu, lanes);
-    let spec = retire_pool_spec::<FakeStream>(lanes, 2).with_readiness(move |_, _| {
+    let spec = retire_pool_spec::<FakeStream, T>(lanes, 2).with_readiness(move |_, _| {
         if armed.load(Ordering::Acquire) {
             check();
         }
@@ -63,7 +70,7 @@ fn pool_checked(gpu: &Arc<FakeGpu>, lanes: &Arc<LanePool>, armed: Arc<AtomicBool
 }
 
 /// One round of requests: what a worker pool does when it visits every source.
-fn pump(pool: &Pool) {
+fn pump<T: Send + 'static>(pool: &Pool<T>) {
     for source in pool.sources() {
         source.request(u64::MAX);
     }
@@ -83,7 +90,9 @@ fn fault(gpu: &Arc<FakeGpu>, stream: &mut FakeStream) {
 }
 
 /// A continuation that settles its ticket and records the outcome.
-fn record(seen: &Seen) -> impl FnOnce(FakeStream, RetireTicket, &Pool) + Send + 'static {
+fn record<T: Send + 'static>(
+    seen: &Seen,
+) -> impl FnOnce(FakeStream, RetireTicket, &Pool<T>) + Send + 'static {
     let seen = seen.clone();
     move |mut stream, ticket, _pool| {
         let outcome = stream.confirm_retired(ticket);
@@ -385,6 +394,170 @@ fn a_continuation_that_never_ran_goes_to_the_dead_letter_handler_on_a_worker() {
         seen.lock().unwrap().is_empty(),
         "the continuation did not run"
     );
+}
+
+/// What a dead-letter handler that opens its letter saw: a take, and a second take.
+type State = (u32, Probe);
+type Opened = (Option<(FakeStream, State)>, bool);
+
+#[test]
+fn a_handler_takes_the_stream_and_state_out_of_a_stranded_continuation() {
+    takes_out_of_a_stranded_continuation(true);
+}
+
+#[test]
+fn a_take_before_the_retirement_arrived_returns_the_stream_and_state_too() {
+    takes_out_of_a_stranded_continuation(false);
+}
+
+/// `arrived`: the device ran the work before the pool dropped, so the retirement arrived; otherwise it did not.
+fn takes_out_of_a_stranded_continuation(arrived: bool) {
+    let gpu = gpu_with_fault();
+    let (pool, _lanes, mut streams) = rig(&gpu, &["a"]);
+    let (queue, inbox) = sink_with_inbox();
+    let opened: Arc<Mutex<Option<Opened>>> = Arc::default();
+    let handle = DeadLetterHandle::new(queue.clone(), {
+        let opened = opened.clone();
+        move |mut letter, _reason| {
+            let letter = letter
+                .downcast_mut::<Continuation<FakeStream, State>>()
+                .expect("a retire_into letter");
+            let taken = letter.take();
+            let again = letter.take().is_none();
+            *opened.lock().unwrap() = Some((taken, again));
+        }
+    });
+    let drops = Arc::new(AtomicUsize::new(0));
+    let ran = Arc::new(AtomicUsize::new(0));
+    retire_into_with(
+        streams.remove(0),
+        (41u32, Probe(drops.clone())),
+        &pool,
+        Some(&handle),
+        {
+            let ran = ran.clone();
+            move |_, _, _, _| {
+                ran.fetch_add(1, Ordering::Relaxed);
+            }
+        },
+    )
+    .unwrap();
+    pool.complete();
+    if arrived {
+        gpu.run_until_idle();
+    }
+    drop(pool);
+    assert_eq!(queue.size(), 1);
+    inbox::work(&queue, &inbox);
+    let (taken, again) = opened.lock().unwrap().take().expect("the handler ran");
+    assert!(again, "a second take returns nothing");
+    let (stream, (state, probe)) = taken.expect("the first take returns what the letter carried");
+    assert_eq!(state, 41);
+    assert_eq!(stream.lane(), LaneId(0), "the stream of the retirement");
+    assert_eq!(
+        drops.load(Ordering::Relaxed),
+        0,
+        "the emptied letter, dropped when the handler returned, destroyed nothing"
+    );
+    assert_eq!(queue.size(), 0, "and sent nothing to the queue");
+    assert_eq!(ran.load(Ordering::Relaxed), 0);
+    drop(probe);
+    assert_eq!(drops.load(Ordering::Relaxed), 1);
+}
+
+/// A queue that runs a hook once when `retire_into` reads the lane's issued marker: after its checks and arming, before
+/// its offer.
+struct Hooked {
+    inner: Arc<dyn DeviceQueue>,
+    hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl std::fmt::Debug for Hooked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Hooked")
+    }
+}
+
+impl DeviceQueue for Hooked {
+    fn id(&self) -> QueueId {
+        self.inner.id()
+    }
+    fn completed(&self) -> u64 {
+        self.inner.completed()
+    }
+    fn issued(&self) -> u64 {
+        if let Some(hook) = self.hook.lock().unwrap().take() {
+            hook();
+        }
+        self.inner.issued()
+    }
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+    fn control(&self) -> Option<&dyn LaneControl> {
+        self.inner.control()
+    }
+    fn failure_domain(&self) -> Option<Arc<euhedral_graph::FailureDomain>> {
+        self.inner.failure_domain()
+    }
+}
+
+/// A one-lane pool of states `T` whose `complete` lands after `retire_into`'s checks and before its offer.
+fn racing_pool<T: Send + 'static>() -> (Arc<FakeGpu>, Pool<T>, FakeStream) {
+    let gpu = gpu_with_fault();
+    let (lanes, mut streams) = gpu.open_lanes(&["a"], StreamOptions::default()).unwrap();
+    let hooked = Arc::new(Hooked {
+        inner: lanes.lane(LaneId(0)).clone(),
+        hook: Mutex::new(None),
+    });
+    let racing = Arc::new(LanePool::new(vec![hooked.clone() as Arc<dyn DeviceQueue>]));
+    let spec = retire_pool_spec::<FakeStream, T>(&racing, 1);
+    let pool: Pool<T> = Arc::new(WorkPool::unattached(spec).unwrap());
+    for source in pool.sources() {
+        source.clone().add_downstream(Arc::new(Runner));
+    }
+    let completing = pool.clone();
+    *hooked.hook.lock().unwrap() = Some(Box::new(move || completing.complete()));
+    (gpu, pool, streams.remove(0))
+}
+
+#[test]
+fn a_complete_that_lands_after_the_checks_sends_the_continuation_to_the_dead_letter_handler() {
+    let (gpu, pool, stream) = racing_pool::<()>();
+    let (queue, inbox, handle, reasons) = letters();
+    let seen = Seen::default();
+    assert!(retire_into(stream, &pool, Some(&handle), record(&seen)).is_ok());
+    assert!(pool.is_complete(), "the complete landed before the offer");
+    gpu.run_until_idle();
+    assert_eq!(queue.size(), 1, "the refused continuation was given up");
+    inbox::work(&queue, &inbox);
+    assert_eq!(
+        *reasons.lock().unwrap(),
+        [DeadLetterReason::SourceCompleted]
+    );
+    assert!(seen.lock().unwrap().is_empty(), "nothing ran");
+}
+
+#[test]
+fn a_complete_that_lands_after_the_checks_drops_the_continuation_without_a_handler() {
+    let (gpu, pool, stream) = racing_pool::<Probe>();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let ran = Arc::new(AtomicUsize::new(0));
+    let result = retire_into_with(stream, Probe(drops.clone()), &pool, None, {
+        let ran = ran.clone();
+        move |_, _, _, _| {
+            ran.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    assert!(result.is_ok());
+    assert!(pool.is_complete());
+    assert_eq!(
+        drops.load(Ordering::Relaxed),
+        1,
+        "dropped with the refused offer"
+    );
+    gpu.run_until_idle();
+    assert_eq!(ran.load(Ordering::Relaxed), 0);
 }
 
 #[test]
