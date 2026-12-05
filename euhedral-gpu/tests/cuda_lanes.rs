@@ -193,7 +193,7 @@ fn a_foreign_marker_is_bridged_by_the_item_not_awaited_by_the_lane() {
     let marker = devices[0].submit(Duration::from_millis(5), &[]);
     // Awaiting it on the device is refused, not an index out of range.
     assert!(matches!(
-        lanes.pool.lane(LaneId(0)).await_marker(marker),
+        lanes.pool.lane(LaneId(0)).unwrap().await_marker(marker),
         Err(ControlError::Invalid(_))
     ));
     let (plan, expected) = fold_plan(
