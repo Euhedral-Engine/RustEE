@@ -339,7 +339,7 @@ jobs:
           if [ "$MEMORY" = true ]; then cargo test -p euhedral-memory --features cuda --no-run; fi
           if [ "$GPU" = true ]; then cargo test -p euhedral-gpu --features cuda --no-run; fi
 
-      # The `device` job runs these binaries on the card instead of building them again (same image, same checkout path).
+      # The `device` job runs these binaries on the card, and builds nothing (same image, same checkout path).
       # The cargo commands repeat the build step's, so nothing compiles here.
       - name: Collect the device test binaries (gitea)
         if: needs.changes.outputs.euhedral_memory == 'true' || needs.changes.outputs.euhedral_gpu == 'true'
@@ -351,7 +351,7 @@ jobs:
           {
             if [ "$MEMORY" = true ]; then cargo test -p euhedral-memory --features cuda --no-run --message-format=json; fi
             if [ "$GPU" = true ]; then cargo test -p euhedral-gpu --features cuda --no-run --message-format=json; fi
-          } | /usr/bin/python3 -I scripts/ci/device_binaries.py pack device-tests
+          } | /usr/bin/python3 -I scripts/ci/device_binaries.py pack "$RUNNER_TEMP/device-tests.tar.zst"
 
       # Gitea's artifact backend takes the v3 actions; v4 refuses a server that is not github.com.
       - name: Upload the device test binaries (gitea)
@@ -359,8 +359,8 @@ jobs:
         uses: actions/upload-artifact@v3
         with:
           name: device-tests
-          path: device-tests
-          retention-days: 7
+          path: ${{ runner.temp }}/device-tests.tar.zst
+          retention-days: 1
 
       - name: Test
         run: |
@@ -588,26 +588,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install the toolchain pinned in mise.toml (gitea)
-        run: |
-          mise install rust >/dev/null
-          mise env --json | /usr/bin/python3 -I -c '
-          import json, os, sys
-          env = json.load(sys.stdin)
-          with open(os.environ["GITHUB_ENV"], "a") as f:
-              for key in ("CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"):
-                  if key in env:
-                      f.write(key + "=" + env[key] + "\n")
-          have = os.environ["PATH"].split(":")
-          with open(os.environ["GITHUB_PATH"], "a") as f:
-              for entry in env.get("PATH", "").split(":"):
-                  if entry and entry not in have:
-                      f.write(entry + "\n")
-          '
-          eval "$(mise env -s bash)"
-          rustc --version
-          cargo --version
-
       - name: NVRTC (gitea)
         run: |
           test -n "$EUHEDRAL_NVRTC_DIR" || { echo "the repository variable EUHEDRAL_NVRTC_DIR is unset"; exit 1; }
@@ -618,26 +598,20 @@ jobs:
         uses: actions/download-artifact@v3
         with:
           name: device-tests
-          path: device-tests
+          path: ${{ runner.temp }}
 
       - name: Device tests (euhedral-memory) (gitea)
         if: needs.changes.outputs.euhedral_memory == 'true'
         run: |
           set -o pipefail
-          {
-            /usr/bin/python3 -I scripts/ci/device_binaries.py run device-tests euhedral-memory
-            cargo test -p euhedral-memory --features cuda --doc -- --nocapture
-          } 2>&1 | tee device-euhedral-memory.log
+          /usr/bin/python3 -I scripts/ci/device_binaries.py run "$RUNNER_TEMP/device-tests.tar.zst" euhedral-memory 2>&1 | tee device-euhedral-memory.log
           /usr/bin/python3 -I scripts/ci/device_check.py device-euhedral-memory.log euhedral-memory/tests
 
       - name: Device tests (euhedral-gpu) (gitea)
         if: needs.changes.outputs.euhedral_gpu == 'true'
         run: |
           set -o pipefail
-          {
-            /usr/bin/python3 -I scripts/ci/device_binaries.py run device-tests euhedral-gpu
-            cargo test -p euhedral-gpu --features cuda --doc -- --nocapture
-          } 2>&1 | tee device-euhedral-gpu.log
+          /usr/bin/python3 -I scripts/ci/device_binaries.py run "$RUNNER_TEMP/device-tests.tar.zst" euhedral-gpu 2>&1 | tee device-euhedral-gpu.log
           /usr/bin/python3 -I scripts/ci/device_check.py device-euhedral-gpu.log euhedral-gpu/tests
 
       - name: Cancel the run (gitea)

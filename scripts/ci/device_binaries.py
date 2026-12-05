@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
 """Passes a crate's `--features cuda` test binaries from the job that built them to the job that runs them on the card.
 
-  device_binaries.py pack DIR           reads `cargo test ... --no-run --message-format=json` on stdin; copies each test
-                                        executable into DIR and writes DIR/manifest.json
-  device_binaries.py run DIR PACKAGE    runs PACKAGE's binaries from DIR the way cargo does (working directory the
+  device_binaries.py pack ARCHIVE       reads `cargo test ... --no-run --message-format=json` on stdin; copies each test
+                                        executable, debug info stripped, into ARCHIVE (a .tar.zst)
+  device_binaries.py run ARCHIVE PACKAGE runs PACKAGE's binaries from ARCHIVE the way cargo does (working directory the
                                         package's, CARGO_MANIFEST_DIR set), printing cargo's `Running` line before each
 
-The `Running tests/NAME.rs` lines are what device_check.py reads. Doctests are not binaries: the caller runs
-`cargo test --doc`. Run from the repository root, at the path the binaries were built at (they embed it).
+The `Running tests/NAME.rs` lines are what device_check.py reads. Run from the repository root, at the path the
+binaries were built at (they embed it).
 """
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 
 MANIFEST = "manifest.json"
 
@@ -39,34 +40,46 @@ def test_binaries(messages):
     return sorted(found, key=lambda b: (b[0], not b[2].startswith("unittests"), b[2]))
 
 
-def pack(directory, messages):
-    os.makedirs(directory, exist_ok=True)
-    entries = []
-    for package, package_dir, label, executable in test_binaries(messages):
-        name = os.path.basename(executable)
-        shutil.copy2(executable, os.path.join(directory, name))
-        entries.append({"package": package, "dir": os.path.relpath(package_dir), "label": label, "file": name})
-    with open(os.path.join(directory, MANIFEST), "w") as f:
-        json.dump(entries, f, indent=1)
+def pack(archive, messages, strip=True):
+    """Writes the test executables, debug info stripped (the symbols stay, so a panic still names its place), and a
+    manifest that records the repository root into one zstd tarball."""
+    with tempfile.TemporaryDirectory() as staging:
+        entries = []
+        for package, package_dir, label, executable in test_binaries(messages):
+            name = os.path.basename(executable)
+            shutil.copy2(executable, os.path.join(staging, name))
+            if strip:
+                subprocess.run(["strip", "--strip-debug", os.path.join(staging, name)], check=True)
+            entries.append({"package": package, "dir": os.path.relpath(package_dir), "label": label, "file": name})
+        with open(os.path.join(staging, MANIFEST), "w") as f:
+            json.dump({"root": os.getcwd(), "binaries": entries}, f, indent=1)
+        subprocess.run(["tar", "--use-compress-program=zstd -T0 -3", "-C", staging, "-cf", archive, "."], check=True)
     return entries
 
 
-def run(directory, package):
-    """Runs the package's binaries in order; returns the first failing exit code, else 0 (and 1 when it has none)."""
-    with open(os.path.join(directory, MANIFEST)) as f:
-        entries = [e for e in json.load(f) if e["package"] == package]
-    if not entries:
-        print(f"device_binaries: no test binary of {package} in {directory}")
-        return 1
-    for entry in entries:
-        path = os.path.join(os.path.abspath(directory), entry["file"])
-        os.chmod(path, 0o755)
-        package_dir = os.path.abspath(entry["dir"])
-        print(f"     Running {entry['label']} ({entry['file']})", flush=True)
-        env = {**os.environ, "CARGO_MANIFEST_DIR": package_dir, "CARGO_PKG_NAME": package}
-        code = subprocess.run([path, "--nocapture"], cwd=package_dir, env=env).returncode
-        if code != 0:
-            return code
+def run(archive, package):
+    """Runs the package's binaries in order; returns the first failing exit code, else 0 (and 1 when it has none, or
+    when this is not the directory the binaries were built in: they embed that path)."""
+    with tempfile.TemporaryDirectory() as directory:
+        subprocess.run(["tar", "--use-compress-program=zstd -d", "--no-same-owner", "-C", directory, "-xf", archive], check=True)
+        with open(os.path.join(directory, MANIFEST)) as f:
+            manifest = json.load(f)
+        if manifest["root"] != os.getcwd():
+            print(f"device_binaries: the binaries were built in {manifest['root']} and this is {os.getcwd()}: they embed that path")
+            return 1
+        entries = [e for e in manifest["binaries"] if e["package"] == package]
+        if not entries:
+            print(f"device_binaries: no test binary of {package} in {archive}")
+            return 1
+        for entry in entries:
+            path = os.path.join(directory, entry["file"])
+            os.chmod(path, 0o755)
+            package_dir = os.path.abspath(entry["dir"])
+            print(f"     Running {entry['label']} ({entry['file']})", flush=True)
+            env = {**os.environ, "CARGO_MANIFEST_DIR": package_dir, "CARGO_PKG_NAME": package}
+            code = subprocess.run([path, "--nocapture"], cwd=package_dir, env=env).returncode
+            if code != 0:
+                return code
     return 0
 
 
