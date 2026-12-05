@@ -900,6 +900,27 @@ fn a_retired_cache_fails_its_siblings_lane_too() {
     assert_eq!(second.local_cache_count(), 0);
 }
 
+/// `enqueue` is what a producer runs after it saw the cache live, so calling it on a closed
+/// cache is a producer that was held between its check and its queueing while the clone closed.
+#[test]
+fn a_frame_queued_by_a_producer_past_the_retired_check_is_dropped() {
+    let cache = cache(2);
+    cache.close();
+    assert!(!cache.enqueue(0, frame(1)));
+    assert!(!cache.enqueue(1, frame(2)));
+    assert_eq!(cache.reset_for_next_trial(), 0, "a frame stayed queued");
+}
+
+#[test]
+fn a_reset_reports_the_frames_it_dropped_not_the_count() {
+    let cache = cache(2);
+    assert!(cache.enqueue(0, frame(1)));
+    assert!(cache.enqueue(1, frame(2)));
+    assert_eq!(cache.local_cache_count(), 0);
+    assert_eq!(cache.reset_for_next_trial(), 2);
+    assert_eq!(cache.reset_for_next_trial(), 0);
+}
+
 #[test]
 #[should_panic(expected = "already has a sibling")]
 fn a_cache_pairs_once() {

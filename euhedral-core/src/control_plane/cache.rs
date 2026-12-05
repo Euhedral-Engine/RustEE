@@ -18,7 +18,7 @@ use euhedral_hardware_utils::monitor::CoreSnapshot;
 use euhedral_hardware_utils::topology::{CpuCacheLayout, Topology};
 use euhedral_hardware_utils::util::CpuSet;
 use std::any::Any;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering, fence};
 use std::sync::{Arc, OnceLock, Weak};
 use std::{fmt, mem, ptr};
 
@@ -615,13 +615,18 @@ impl ControlPlaneCache {
     /// Drops every queued frame and restores full capacity, for a new trial once ingest is frozen.
     /// Returns how many frames were dropped.
     pub fn reset_for_next_trial(&self) -> u64 {
-        let cleared = self.local_cache_count();
-        for partition in &self.partitions {
-            hold(partition).clear();
-        }
+        let cleared = self.clear_partitions();
         self.count.store(0, Ordering::Release);
         self.cap_factor.store(1.0f64.to_bits(), Ordering::Release);
         cleared
+    }
+
+    /// Drops every frame in the partitions and returns how many.
+    fn clear_partitions(&self) -> u64 {
+        self.partitions
+            .iter()
+            .map(|partition| hold(partition).drain_all(drop))
+            .sum()
     }
 
     /// Retires the cache: new frames fail, other caches stop stealing from it, its edge closes,
@@ -630,6 +635,9 @@ impl ControlPlaneCache {
         if self.retired.swap(true, Ordering::AcqRel) {
             return;
         }
+        // Pairs with the fence in `enqueue`: a producer that queued before this point and read
+        // `retired` as false has its frame visible to the clears that follow.
+        fence(Ordering::SeqCst);
         self.directory.withdraw(self.cpu, &self.this);
         self.edge.close_edge();
         if let Some(metrics) = &self.metrics {
@@ -688,10 +696,23 @@ impl ControlPlaneCache {
             return None;
         }
         let partition = unsigned_multiply_high(hash, lane.partitions.len() as u64) as usize;
-        if lane.producer.offer_to(partition, frame).is_err() {
+        lane.enqueue(partition, frame).then_some(lane)
+    }
+
+    /// Queues `frame` in `partition` for a caller that found the cache live. Returns false when
+    /// the cache retired meanwhile: the frame was dropped with the rest, since the clear after
+    /// the close may already be over.
+    #[inline]
+    fn enqueue(&self, partition: usize, frame: FrameBox) -> bool {
+        if self.producer.offer_to(partition, frame).is_err() {
             unreachable!("an unbounded partition takes every frame");
         }
-        Some(lane)
+        fence(Ordering::SeqCst);
+        if self.retired.load(Ordering::Relaxed) {
+            self.clear_partitions();
+            return false;
+        }
+        true
     }
 }
 
