@@ -1326,6 +1326,37 @@ impl fmt::Debug for ClientStreamHandle {
     }
 }
 
+/// What one visit of the drain removed from the queue, subtracted from the count once: when the visit is done, or
+/// when it unwinds.
+struct Removed<'a> {
+    queued: &'a AtomicI64,
+    frames: i64,
+}
+
+impl<'a> Removed<'a> {
+    fn new(queued: &'a AtomicI64) -> Self {
+        Self { queued, frames: 0 }
+    }
+
+    /// Counted before the frame is handed on, so a hand-over that panics still counts.
+    fn count(&mut self) {
+        self.frames += 1;
+    }
+
+    fn leave(&mut self) {
+        if self.frames > 0 {
+            self.queued.fetch_sub(self.frames, Ordering::AcqRel);
+            self.frames = 0;
+        }
+    }
+}
+
+impl Drop for Removed<'_> {
+    fn drop(&mut self) {
+        self.leave();
+    }
+}
+
 struct StreamSourceLocal {
     consumer: Consumer<FrameBox, Single, PointerSlot<FrameBox>>,
     peeked: Option<FrameBox>,
@@ -1384,7 +1415,8 @@ impl StreamSourceHandle {
         self.token
     }
 
-    /// Returns `true` when the bounded ready queue currently has no free slots.
+    /// Returns `true` when the bounded ready queue currently has no free slots. During a drain it may read `true`
+    /// until the drain's visit ends.
     #[inline]
     pub fn is_full(&self) -> bool {
         (self.queued.load(Ordering::Acquire) & i64::MAX) as usize >= self.capacity
@@ -1485,6 +1517,7 @@ impl StreamSourceHandle {
             let Some(mut local) = self.local.try_enter() else {
                 break;
             };
+            let mut removed = Removed::new(&self.queued);
             if let Some(downstream) = self.downstream.receiver() {
                 loop {
                     let current = self.demand.load(Ordering::Acquire);
@@ -1495,7 +1528,7 @@ impl StreamSourceHandle {
                     let Some(frame) = next else {
                         break;
                     };
-                    self.queued.fetch_sub(1, Ordering::AcqRel);
+                    removed.count();
                     if current != u64::MAX {
                         let _ = self
                             .demand
@@ -1511,6 +1544,7 @@ impl StreamSourceHandle {
                     total_delivered += 1;
                 }
             }
+            removed.leave();
             let drained_empty = local.peeked.is_none() && local.consumer.is_empty();
             if self.closed.load(Ordering::Acquire) && drained_empty && self.close_if_empty() {
                 self.downstream.complete();
@@ -1555,6 +1589,7 @@ impl LatticeSource for StreamSourceHandle {
         let Some(mut local) = self.local.try_enter() else {
             return 0;
         };
+        let mut removed = Removed::new(&self.queued);
         let mut pulled = 0u64;
         while pulled < demand {
             let next = local.peeked.take().or_else(|| local.consumer.poll());
@@ -1565,10 +1600,11 @@ impl LatticeSource for StreamSourceHandle {
                 local.peeked = Some(frame);
                 break;
             }
-            self.queued.fetch_sub(1, Ordering::AcqRel);
+            removed.count();
             consumer(frame);
             pulled += 1;
         }
+        removed.leave();
         if self.closed.load(Ordering::Acquire)
             && local.peeked.is_none()
             && local.consumer.is_empty()
