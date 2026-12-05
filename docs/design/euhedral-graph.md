@@ -382,7 +382,6 @@ sequenceDiagram
 - **The dead-letter handle** is optional and set once with `set_dead_letters`. Its handler runs
   on a lattice worker. With no handle set, a refused frame is let go: it is stranded. A frame that is not alive is let go too. If the
   user closed the handle's queue before the work it covers had ended, the refused frame leaks.
-  The user must keep the handle's queue open until then.
 - **One rule after `complete()`.** Every frame the pool refuses follows it, whoever hands the
   frame over: a stage that hands its frame on, a frame the graph queues itself (in a `start`
   that raced the call, at a gate release, at the drop of a `QuantumRef`), late host work. The frame goes to the dead-letter queue, or it is let go. Nothing of it runs on
