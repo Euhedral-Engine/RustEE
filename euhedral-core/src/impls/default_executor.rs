@@ -35,4 +35,5 @@ impl AbstractExecutor for DefaultExecutor {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/impls/default_executor/tests.rs"]
 mod tests;

@@ -272,4 +272,5 @@ impl<F: Frame> fmt::Debug for Recycler<F> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/impls/frame_manager/tests.rs"]
 mod tests;
