@@ -4,7 +4,7 @@
 
 ## Defining a Graph (`StageGraphSpec`)
 
-Construct a [`StageGraphSpec<Q, L>`](../../../euhedral-graph/src/stage_graph.rs), add stages with `StageSpec`, connect edges, build with [`GraphRuntime<L>`](../../../euhedral-graph/src/stage_graph.rs) (the sink, `LanePool<L>`, `Placement` and `retry_backstop`), and supply a terminal `retire: Fn(Q, QuantumOutcome)` callback.
+Construct a [`StageGraphSpec<Q, L>`](../../../euhedral-graph/src/stage_graph.rs), add stages with `StageSpec`, connect edges, build with [`GraphRuntime<L>`](../../../euhedral-graph/src/stage_graph.rs) (the sink, `LanePool<L>` and `retry_backstop`), and supply a terminal `retire: Fn(Q, QuantumOutcome)` callback.
 
 ### Edges, Lane Placement, and Stage Routing
 
@@ -15,7 +15,7 @@ Construct a [`StageGraphSpec<Q, L>`](../../../euhedral-graph/src/stage_graph.rs)
 | **External edge** | [`ExternalEdge`](../../../euhedral-graph/src/stage_graph.rs) at `start(...)` | Makes a stage of the new quantum depend on a stage of an earlier quantum held by a [`QuantumRef`](../../../euhedral-graph/src/stage_graph.rs). Accepts any `IntoIterator<Item = ExternalEdge>`. |
 | **Order** | (none) | A quantum's own steps run in order. Quanta are not ordered against each other, whatever their routing hash: restore an order with a [`Sequencer`](sequencing.md). |
 | **Locality policy** | `StageGraphSpec::set_routing_policy` | Sets `SocketLocal` or `CacheLocal` on stages so dependent stages stay on one core or socket. |
-| **Lane selection** | [`Placement`](../../../euhedral-graph/src/lanes.rs) | Chooses the lane of a stage that continues no lane: `Placement::Random` (the default) or `Placement::Fixed(f)`. A root stage uses the home lane. Any other stage continues its predecessor's lane. `LanePool::with_reserved_lanes` keeps dedicated lanes out of the choice. |
+| **Lane selection** | `StageGraphSpec::set_placement`, [`Placement`](../../../euhedral-graph/src/stage_graph.rs) | Chooses the lane of a stage that continues no lane: `Placement::Random` (the default) or `Placement::Fixed(f)`. A root stage uses the lane the `hash` given to `start` picks among the lanes that are not reserved. Any other stage continues its predecessor's lane. `StageGraphSpec::set_reserved_lanes` keeps dedicated lanes out of the choice. |
 
 Unknown `StageId` values passed to `edge`, `validate`, or `start` return a typed `GraphError` or `StartError` rather than panicking.
 

@@ -8,9 +8,9 @@
 - **`LanePool<L>` (`1..=64` lanes) & `LanePoolBuilder`:**
   - Composed across one or more backends by calling `builder.reserve(count)` to claim contiguous `LaneId`s, opening backend queues at those IDs, calling `builder.set(first, queue)`, and finalizing an immutable `Arc<LanePool<L>>`.
   - Default `L = dyn DeviceQueue` exposes only the read-only `completed()` side. Typed pools (`LanePool<MyQueue>` for a backend's own queue type) let `StageGraph` stages borrow `&L` directly via `StageCx::lane_handle()` and expose a query view via `LanePool::as_queues()` for the lane intakes (keep the `Arc<LanePool<dyn DeviceQueue>>` returned by `as_queues()` alive for the full lifetime of the typed pool!).
-- **Placement & `next_home`:**
-  - `LanePool::with_reserved_lanes` sets aside dedicated lanes excluded from default compute rotation.
-  - `next_home()` rotates round-robin over non-reserved compute lanes to assign each `StageGraph` quantum's root/home lane, keeping a quantum's critical path on a single stream without cross-stream synchronization.
+- **Placement & reserved lanes (`StageGraphSpec`):**
+  - `set_reserved_lanes` sets aside dedicated lanes; `StageGraph::new` refuses a lane the pool lacks or a list that reserves every lane (`GraphError::Lanes`).
+  - The `hash` given to `StageGraph::start` picks the quantum's root/home lane among the non-reserved lanes, so quanta started with one hash share a stream and a quantum's critical path stays on one stream.
   - Stages that do not continue a predecessor's lane select an allowed lane via `Placement::Random` (thread-local PRNG, zero shared atomic contention) or `Placement::Fixed(fn)` (deterministic mapping that also overrides predecessor lane continuation).
 - **`LaneControl` & `RetireSlot`:** Shared lanes used by `StageGraph` implement `LaneControl`:
   - `await_marker(marker)`: enqueues a device-side wait behind `marker` without blocking the host.

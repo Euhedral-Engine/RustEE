@@ -288,7 +288,7 @@ fn quanta_reuse_pools_single_threaded_and_across_8_workers() {
     // allocations of the process besides.
     let cold_before = ALLOCATIONS.load(Ordering::Relaxed);
     let _ = graph
-        .start(started, None::<ExternalEdge>)
+        .start(started, None::<ExternalEdge>, Some(0))
         .expect("start succeeds");
     started += 1;
     drive_until_idle(&rig, &retired, started);
@@ -299,7 +299,7 @@ fn quanta_reuse_pools_single_threaded_and_across_8_workers() {
     let mut one_thread_batch = |count: u64| {
         for _ in 0..count {
             let _ = graph
-                .start(started, None::<ExternalEdge>)
+                .start(started, None::<ExternalEdge>, Some(0))
                 .expect("start succeeds");
             started += 1;
         }
@@ -374,7 +374,7 @@ fn quanta_reuse_pools_single_threaded_and_across_8_workers() {
         let mut batch = |count: u64| {
             for _ in 0..count {
                 let _ = graph
-                    .start(started, None::<ExternalEdge>)
+                    .start(started, None::<ExternalEdge>, Some(0))
                     .expect("start succeeds");
                 started += 1;
             }

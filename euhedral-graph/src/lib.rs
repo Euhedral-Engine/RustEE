@@ -60,15 +60,14 @@ pub use lane_source::{
     LaneMetrics, LaneSource, LaneState, LaneSubmit, LaneWork, Outcome, Retired, UnknownLane,
 };
 pub use lanes::{
-    ControlError, DeviceQueue, LaneControl, LaneId, LanePool, LanePoolBuilder, Marker, Placement,
-    QueueId,
+    ControlError, DeviceQueue, LaneControl, LaneId, LanePool, LanePoolBuilder, Marker, QueueId,
 };
 pub use retire_slot::{RetireSlot, RetireTarget};
 pub use sequencer::{DEFAULT_TICKETS, Entry, Progress, Sequencer, Slot, Ticket, TicketsRefused};
 pub use stage_graph::{
     DEFAULT_RETRY_BACKSTOP, EdgeKind, ExternalEdge, Gate, GateRef, GraphError, GraphRuntime,
-    HostCompletion, HostFire, QuantumOutcome, QuantumRef, RetryCounts, Stage, StageCx, StageError,
-    StageGraph, StageGraphSpec, StageId, StageSpec, StartError, Submitted,
+    HostCompletion, HostFire, Placement, QuantumOutcome, QuantumRef, RetryCounts, Stage, StageCx,
+    StageError, StageGraph, StageGraphSpec, StageId, StageSpec, StartError, Submitted,
 };
 
 pub use work_pool::{

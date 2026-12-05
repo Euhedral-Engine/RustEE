@@ -247,7 +247,7 @@ fn warm_stages_submit_and_quanta_run_without_allocating() {
             word: buf.addr,
             held: [Mutex::new(None), Mutex::new(None)],
         };
-        let _ = graph.start(work, None::<euhedral_graph::ExternalEdge>);
+        let _ = graph.start(work, None::<euhedral_graph::ExternalEdge>, Some(0));
         started += 1;
         while retired.load(Ordering::Acquire) < started {
             while let Some(frame) = frames.poll() {

@@ -180,7 +180,7 @@
   "seeds": 1,
   "commands": [
    "cargo miri test -p euhedral-graph --lib -- stage_graph::tests::a_quantum_joins stage_graph::tests::a_quantum_retires_on_a_lane stage_graph::tests::a_quantum_that_used_two_lanes stage_graph::tests::a_quantum_that_used_no_lane_at_quiesce stage_graph::tests::a_failed_lane_stage_beside stage_graph::tests::a_killed_lane_stage_beside stage_graph::tests::a_killed_quantum_that_used_only stage_graph::tests::a_device_failure stage_graph::tests::a_hook_runs stage_graph::tests::a_quantum_that_ran_nothing stage_graph::tests::a_refused_retirement",
-   "cargo miri test -p euhedral-graph --lib -- stage_graph::tests::a_completion_edge_waits lanes::tests::a_fixed lanes::tests::a_reserved --skip lanes::tests::a_fixed_placement_is_a_function_of_the_stage_whichever_thread_asks"
+   "cargo miri test -p euhedral-graph --lib -- stage_graph::tests::a_completion_edge_waits"
   ]
  },
  {
@@ -283,7 +283,7 @@
   "crate": "euhedral-graph",
   "seeds": 16,
   "commands": [
-   "cargo miri test -p euhedral-graph --lib -- --exact stage_graph::tests::quanta_started_on_four_threads_retire_once_each_while_the_pool_serves_them lanes::tests::a_fixed_placement_is_a_function_of_the_stage_whichever_thread_asks sequencer::tests::offers_from_many_threads_conclude_in_the_order_they_were_offered"
+   "cargo miri test -p euhedral-graph --lib -- --exact stage_graph::tests::quanta_started_on_four_threads_retire_once_each_while_the_pool_serves_them sequencer::tests::offers_from_many_threads_conclude_in_the_order_they_were_offered"
   ]
  },
  {

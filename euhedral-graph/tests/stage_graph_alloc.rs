@@ -320,7 +320,7 @@ fn a_quantum_allocates_nothing_after_warm_up() {
                 EdgeKind::Completion
             },
         });
-        previous = Some(world.graph.start(q, edge).unwrap());
+        previous = Some(world.graph.start(q, edge, Some(0)).unwrap());
         if !q.is_multiple_of(2) {
             world.settle();
         }

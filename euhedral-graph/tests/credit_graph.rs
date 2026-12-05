@@ -616,7 +616,7 @@ impl Ctx {
                     let graph = self.graph.get().expect("the graph");
                     // The first stage's run is owed from the start.
                     self.device.ledger.owe(1);
-                    let _ = graph.start(item, Vec::new());
+                    let _ = graph.start(item, Vec::new(), Some(0));
                 }
             }
             self.delivering.store(false, Ordering::Release);
@@ -1563,7 +1563,7 @@ fn cache_local_unordered_chain_stays_on_predecessors_core() {
     .expect("a valid cache-local chain graph");
 
     for q in 0..QUANTA {
-        let qref = graph.start(q, Vec::new()).expect("start succeeds");
+        let qref = graph.start(q, Vec::new(), Some(0)).expect("start succeeds");
         drop(qref);
     }
 

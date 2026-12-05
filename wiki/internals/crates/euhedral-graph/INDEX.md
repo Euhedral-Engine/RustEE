@@ -7,5 +7,5 @@
 | Page | Coverage |
 |---|---|
 | [Sequencer](sequencer.md) | `Sequencer` (`MpscQueue` + `wip` drainer + panic propagation), and `AcqRel` fan-in pattern. |
-| [Device Lanes & `LaneSource`](lanes-and-lane-source.md) | `DeviceQueue`, `Marker` (`QueueId`), `LanePool` (`1..=64` lanes, typed `LanePool<L>`, `Placement`, `next_home`), `LaneControl` & `RetireSlot`, `LaneSource` `request` and its frame, `LaneIntakes` (per-lane MPSC + group MPMC), `OrderKey` & `Outcome::Wait`, and quiesce-first drop order. |
+| [Device Lanes & `LaneSource`](lanes-and-lane-source.md) | `DeviceQueue`, `Marker` (`QueueId`), `LanePool` (`1..=64` lanes, typed `LanePool<L>`), `LaneControl` & `RetireSlot`, `LaneSource` `request` and its frame, `LaneIntakes` (per-lane MPSC + group MPMC), `OrderKey` & `Outcome::Wait`, and quiesce-first drop order. |
 | [`StageGraph` Internals](stage-graph.md) | Lock-free pooled `Run`s (`Owned<T>` + `TakeAllStack`), `Submission`/`Completion`/`ExternalEdge` (`QuantumRef` pins), gates (`pass_gate`, `StageCx::hold` / `StageError::Held`), `StageError::Retry` & `retry_backstop`, `set_routing_policy` (`OrderedRoutingPolicy`), kill hold invariants, `abandoned` (`abandoned_may_enqueue`) & `retired` hooks, `quiesce`, one `StepFrame` per branch that advances and parks in place, lost frames, and `Lanes at drop` order. |

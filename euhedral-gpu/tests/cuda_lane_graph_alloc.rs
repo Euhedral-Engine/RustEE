@@ -276,7 +276,7 @@ fn warm_stages_replay_cached_graphs_and_quanta_run_without_allocating() {
                 word: buf.addr,
                 holds: [Mutex::default(), Mutex::default()],
             };
-            let _ = graph.start(work, None::<euhedral_graph::ExternalEdge>);
+            let _ = graph.start(work, None::<euhedral_graph::ExternalEdge>, Some(0));
             started += 1;
         }
         if hold {
