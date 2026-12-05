@@ -126,14 +126,14 @@ jobs:
       - name: Test the scripts
         if: steps.merge.outputs.skip != 'true'
         run: |
-          python3 scripts/ci/test_affected.py
-          python3 scripts/ci/test_miri_build.py
-          python3 scripts/ci/test_workflow_twins.py
-          python3 scripts/ci/test_changelog_index.py
-          python3 scripts/ci/test_device_check.py
-          python3 scripts/ci/test_check_vendored_module.py
-          python3 scripts/ci/test_publish_wiki.py
-          python3 scripts/ci/test_merge_push.py
+          /usr/bin/python3 -I scripts/ci/test_affected.py
+          /usr/bin/python3 -I scripts/ci/test_miri_build.py
+          /usr/bin/python3 -I scripts/ci/test_workflow_twins.py
+          /usr/bin/python3 -I scripts/ci/test_changelog_index.py
+          /usr/bin/python3 -I scripts/ci/test_device_check.py
+          /usr/bin/python3 -I scripts/ci/test_check_vendored_module.py
+          /usr/bin/python3 -I scripts/ci/test_publish_wiki.py
+          /usr/bin/python3 -I scripts/ci/test_merge_push.py
 
       - name: Compute the affected crates
         id: affected
@@ -146,19 +146,19 @@ jobs:
         run: |
           case "$EVENT" in
             # Against the merge base with the PR's base branch, which is not always main (stacked PRs).
-            pull_request) python3 scripts/ci/affected.py --base "origin/$BASE_REF" --head HEAD --merge-base --github-output "$GITHUB_OUTPUT" ;;
+            pull_request) /usr/bin/python3 -I scripts/ci/affected.py --base "origin/$BASE_REF" --head HEAD --merge-base --github-output "$GITHUB_OUTPUT" ;;
             # A push to main (Gitea's twin of this file runs on it): against the commit main was at before the push.
             push)
               if [ -n "$BEFORE" ] && [ "${BEFORE#0000}" = "$BEFORE" ]; then
-                python3 scripts/ci/affected.py --base "$BEFORE" --head HEAD --github-output "$GITHUB_OUTPUT"
+                /usr/bin/python3 -I scripts/ci/affected.py --base "$BEFORE" --head HEAD --github-output "$GITHUB_OUTPUT"
               else
-                python3 scripts/ci/affected.py --all --github-output "$GITHUB_OUTPUT"
+                /usr/bin/python3 -I scripts/ci/affected.py --all --github-output "$GITHUB_OUTPUT"
               fi ;;
             *)
               if [ -n "$BASE_INPUT" ]; then
-                python3 scripts/ci/affected.py --base "origin/$BASE_INPUT" --head HEAD --merge-base --github-output "$GITHUB_OUTPUT"
+                /usr/bin/python3 -I scripts/ci/affected.py --base "origin/$BASE_INPUT" --head HEAD --merge-base --github-output "$GITHUB_OUTPUT"
               else
-                python3 scripts/ci/affected.py --all --github-output "$GITHUB_OUTPUT"
+                /usr/bin/python3 -I scripts/ci/affected.py --all --github-output "$GITHUB_OUTPUT"
               fi ;;
           esac
 
