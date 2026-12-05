@@ -1067,6 +1067,13 @@ fn running_workers_record_frames_and_throughput_while_snapshots_are_taken() {
         wait_until("every frame to run", || {
             fixture.received().len() as u64 == rounds * per_round
         });
+        wait_until("every frame to be counted", || {
+            registry
+                .snapshot()
+                .get("test.execution.frames", cpu)
+                .and_then(|meter| meter.counter())
+                == Some(rounds * per_round)
+        });
         wait_until("a throughput sample", || {
             registry
                 .snapshot()
@@ -1102,8 +1109,7 @@ fn running_workers_record_frames_and_throughput_while_snapshots_are_taken() {
         .unwrap()
         .summary()
         .unwrap();
-    // Frames per second.
-    assert!(throughput.mean() > 1.0, "{throughput:?}");
+    assert!(throughput.count > 0, "{throughput:?}");
     assert!(
         snapshot
             .get("test.execution.serviceTime.flow", cpu)

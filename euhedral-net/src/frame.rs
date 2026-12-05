@@ -2056,7 +2056,7 @@ mod tests {
     use euhedral_core::generics::{
         AbstractExecutor, FrameSink, LatticeReceiver, LatticeSource, LatticeTerminal,
     };
-    use euhedral_core::impls::{DefaultExecutor, FrameManager};
+    use euhedral_core::impls::{DefaultExecutor, FrameManager, run_strictly};
     use euhedral_data_structures::queues::{MpscQueue, PointerMpscQueue};
 
     use crate::error::{ProtocolError, RefuseReason, ServerErrorOrigin, StreamClientError};
@@ -2228,7 +2228,7 @@ mod tests {
         assert!(f1.header().is_ordered());
         assert_eq!(f1.header().id_hash(), 0xAA);
         assert_eq!(f1.header().routing_hash(), 0xAA);
-        DefaultExecutor::new().run(f1.into_box());
+        run_strictly(f1.into_box());
         assert!(out_rx.poll().is_some());
 
         // 2. Re-checkout same pooled frame as UNORDERED (different stream hash).
@@ -2261,7 +2261,7 @@ mod tests {
         assert!(!f2.header().is_ordered());
         assert_eq!(f2.header().id_hash(), 0xBB);
         assert_ne!(f2.header().routing_hash(), 0xBB);
-        DefaultExecutor::new().run(f2.into_box());
+        run_strictly(f2.into_box());
         assert!(out_rx.poll().is_some());
 
         // 3. Re-checkout same pooled frame as ORDERED again: unordered MUST NOT stick!
@@ -2298,7 +2298,7 @@ mod tests {
         assert_eq!(f3.header().id_hash(), 0xCC);
         assert_eq!(f3.header().routing_hash(), 0xCC);
         assert!(f3.header().is_alive());
-        DefaultExecutor::new().run(f3.into_box());
+        run_strictly(f3.into_box());
     }
 
     #[allow(

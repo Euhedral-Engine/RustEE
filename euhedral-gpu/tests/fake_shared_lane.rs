@@ -8,8 +8,7 @@
     reason = "test fixtures: the test locks its records and runs peer threads that stand in for workers"
 )]
 
-use euhedral_core::generics::AbstractExecutor;
-use euhedral_core::impls::DefaultExecutor;
+use euhedral_core::impls::run_strictly;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -338,7 +337,7 @@ fn refill(source: &dyn LatticeSource) -> Option<FrameBox> {
 }
 
 fn run_frame(frame: FrameBox) {
-    DefaultExecutor::new().run(frame);
+    run_strictly(frame);
 }
 
 struct Counted(Arc<AtomicUsize>);

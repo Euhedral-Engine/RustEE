@@ -2,8 +2,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use euhedral_core::frames::FrameHeader;
-use euhedral_core::generics::AbstractExecutor;
-use euhedral_core::impls::DefaultExecutor;
+use euhedral_core::impls::run_strictly;
 use euhedral_core::ingest::QueueIngestSink;
 use euhedral_data_structures::queues::MpscQueue;
 use euhedral_graph::testing::StepClock;
@@ -73,7 +72,7 @@ fn the_accept_backoff_ends_at_its_deadline_and_not_before() {
     let mut visit = || {
         source.request(1);
         if let Some(key) = frames.poll() {
-            DefaultExecutor::new().run(key);
+            run_strictly(key);
         }
     };
     let accepting = || source.state.enter().accept_op.is_some();

@@ -14,8 +14,7 @@
 #[path = "common/skip.rs"]
 mod skip;
 
-use euhedral_core::generics::AbstractExecutor;
-use euhedral_core::impls::DefaultExecutor;
+use euhedral_core::impls::run_strictly;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -109,7 +108,7 @@ fn refill(source: &dyn LatticeSource) -> Option<FrameBox> {
 }
 
 fn run_frame(frame: FrameBox) {
-    DefaultExecutor::new().run(frame);
+    run_strictly(frame);
 }
 
 thread_local! {

@@ -4,6 +4,10 @@
     clippy::disallowed_types,
     reason = "test fixtures: the test thread locks its records"
 )]
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test driver: runs the frame a worker would, to check its lifecycle"
+)]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};

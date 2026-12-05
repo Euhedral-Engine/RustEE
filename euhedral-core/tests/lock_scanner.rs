@@ -687,6 +687,8 @@ fn the_audit_names_findings_by_row() {
 const CORE: &str = "euhedral-core";
 /// The executor operations that run the frame lifecycle for a caller.
 const EXECUTOR_METHODS: [&str; 3] = ["run", "run_batch", "execute"];
+/// The public helper that runs the frame lifecycle for a test driver.
+const RUN_HELPERS: [&str; 1] = ["euhedral_core::impls::run_strictly"];
 const LIFECYCLE_TYPES: [&str; 3] = ["Frame", "FrameBox", "TypedFrame"];
 const LIFECYCLE_METHODS: [&str; 4] = ["execute", "do_finally", "do_finally_with_error", "recycle"];
 /// The step methods of `Stepper`, which only the lattice calls through `StepFrame`.
@@ -719,6 +721,7 @@ fn lifecycle_paths() -> Vec<String> {
                 .iter()
                 .map(|method| format!("euhedral_core::generics::AbstractExecutor::{method}")),
         )
+        .chain(RUN_HELPERS.map(str::to_owned))
         .chain(POOL_RETURNS.map(str::to_owned))
         .collect()
 }
@@ -842,6 +845,55 @@ fn the_frame_lifecycle_ban_is_in_every_clippy_file_but_cores() {
     assert!(found.is_empty(), "{}", found.join("\n"));
 }
 
+/// The lints and groups of `SILENCING` (by their short names) that a manifest sets to `allow`, in a `[lints.*]` or
+/// `[workspace.lints.*]` table or by a dotted key.
+fn manifest_silencers(manifest: &str) -> Vec<String> {
+    let mut section = String::new();
+    let mut found = Vec::new();
+    for line in manifest.lines().map(strip_comment) {
+        let line = line.trim();
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            section = name.trim().to_owned();
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim().trim_matches('"');
+        let in_lints = section.contains("lints") || key.contains("lints");
+        let short = key.rsplit('.').next().unwrap_or(key);
+        let silences = SILENCING
+            .iter()
+            .any(|lint| lint.rsplit("::").next() == Some(short));
+        if in_lints && silences && value.contains("allow") {
+            found.push(short.to_owned());
+        }
+    }
+    found
+}
+
+#[test]
+fn a_manifest_that_allows_a_banned_lint_or_its_group_is_found() {
+    let table = "[lints.clippy]\ndisallowed_methods = \"allow\"\n";
+    assert_eq!(manifest_silencers(table), ["disallowed_methods"]);
+    for name in ["disallowed_types", "all", "style", "restriction"] {
+        let text =
+            format!("[workspace.lints.clippy]\n{name} = {{ level = \"allow\", priority = -1 }}\n");
+        assert_eq!(manifest_silencers(&text), [name], "{text}");
+    }
+    assert_eq!(
+        manifest_silencers("[lints.rust]\nwarnings = \"allow\"\n"),
+        ["warnings"]
+    );
+    assert_eq!(
+        manifest_silencers("lints.clippy.all = \"allow\"\n"),
+        ["all"]
+    );
+    let fine = "[lints.clippy]\nall = \"warn\"\ndisallowed_methods = \"deny\"\nunwrap_used = \"allow\"\n\
+                [dependencies]\nall = \"allow\"\n";
+    assert!(manifest_silencers(fine).is_empty(), "{fine}");
+}
+
 #[test]
 fn no_other_clippy_configuration_can_shadow_the_files() {
     let manifest =
@@ -853,18 +905,16 @@ fn no_other_clippy_configuration_can_shadow_the_files() {
             found.push(format!("{member}/.clippy.toml shadows clippy.toml"));
         }
         let cargo = fs::read_to_string(dir.join("Cargo.toml")).expect("a member manifest");
-        if cargo.contains("disallowed_methods") {
-            found.push(format!(
-                "{member}/Cargo.toml sets the disallowed_methods lint level"
-            ));
+        for lint in manifest_silencers(&cargo) {
+            found.push(format!("{member}/Cargo.toml allows {lint}"));
         }
     }
     if workspace().join(".clippy.toml").exists() {
         found.push("the root .clippy.toml shadows clippy.toml".to_owned());
     }
     let root = fs::read_to_string(workspace().join("Cargo.toml")).expect("the workspace manifest");
-    if root.contains("disallowed_methods") {
-        found.push("the root Cargo.toml sets the disallowed_methods lint level".to_owned());
+    for lint in manifest_silencers(&root) {
+        found.push(format!("the root Cargo.toml allows {lint}"));
     }
     assert!(found.is_empty(), "{}", found.join("\n"));
 }
@@ -893,7 +943,7 @@ fn the_clippy_check_finds_a_dropped_path_and_a_ruined_core_file() {
     assert_eq!(clippy_problems(&one_short, &[]).len(), 1);
 
     let banned_core = [member(CORE, Some(&root))];
-    assert_eq!(clippy_problems(&root, &banned_core).len(), 25);
+    assert_eq!(clippy_problems(&root, &banned_core).len(), 26);
     let thin_core = [member(CORE, Some("disallowed-methods = [\n]\n"))];
     assert_eq!(clippy_problems(&root, &thin_core).len(), 1);
     assert_eq!(clippy_problems(&root, &[member(CORE, None)]).len(), 1);

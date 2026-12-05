@@ -2031,8 +2031,12 @@ impl AsyncIo {
 /// Tests of the io_uring engine: reads, writes, sockets and datagrams.
 /// A stand-in for `io_uring_enter` plays the kernel's submission.
 #[cfg(test)]
-#[allow(clippy::disallowed_methods)] // Test fixtures write files and open sockets synchronously, outside any lattice.
 mod tests {
+    #![allow(
+        clippy::disallowed_methods,
+        reason = "test driver: runs the frame a worker would; fixtures write files and open sockets synchronously"
+    )]
+
     use std::io::{Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::path::PathBuf;

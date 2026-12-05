@@ -1,5 +1,4 @@
-use euhedral_core::generics::AbstractExecutor;
-use euhedral_core::impls::DefaultExecutor;
+use euhedral_core::impls::run_strictly;
 use euhedral_data_structures::queues::MpscQueue;
 use euhedral_graph::testing::StepClock;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -50,7 +49,7 @@ fn an_attempt_timeout_fires_at_its_deadline_and_not_before() {
     let mut visit = || {
         actor.request(1);
         if let Some(key) = frames.poll() {
-            DefaultExecutor::new().run(key);
+            run_strictly(key);
         }
     };
 

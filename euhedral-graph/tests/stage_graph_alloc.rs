@@ -8,8 +8,7 @@
     reason = "test fixture: the lane's armed retirements sit behind a lock"
 )]
 
-use euhedral_core::generics::AbstractExecutor;
-use euhedral_core::impls::DefaultExecutor;
+use euhedral_core::impls::run_strictly;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -187,7 +186,7 @@ impl LatticeReceiver for Collect {
 }
 
 fn run_frame(frame: FrameBox) {
-    DefaultExecutor::new().run(frame);
+    run_strictly(frame);
 }
 
 struct World {

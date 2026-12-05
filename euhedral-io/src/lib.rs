@@ -3852,6 +3852,11 @@ struct ReadmeDoctests;
 
 #[cfg(test)]
 mod tests {
+    #![allow(
+        clippy::disallowed_methods,
+        reason = "test driver: runs the frame a worker would, to check its lifecycle"
+    )]
+
     use std::cell::Cell;
     use std::collections::VecDeque;
     use std::error::Error;

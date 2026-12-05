@@ -10,8 +10,7 @@
 //! - 8 workers, which take frames from the one shared pool while they run, allocate only a fraction of what the
 //!   quanta would cost with no pooling: the takes that lose a race allocate, the rest reuse.
 
-use euhedral_core::generics::AbstractExecutor;
-use euhedral_core::impls::DefaultExecutor;
+use euhedral_core::impls::run_strictly;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::hint::black_box;
@@ -148,7 +147,7 @@ struct Rig<'a> {
     reason = "test driver: runs the frame a worker would, to check its lifecycle"
 )]
 fn run_frame(frame: FrameBox) {
-    DefaultExecutor::new().run(frame);
+    run_strictly(frame);
 }
 
 /// One unit of a worker's work: runs a queued frame, a frame the graph's source makes or one a completion emitted;

@@ -11,10 +11,14 @@
     feature = "async-io",
     any(target_os = "linux", target_os = "android", windows)
 ))]
-// Fixtures write files synchronously, outside any lattice.
-#![allow(clippy::disallowed_methods)]
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test driver: runs the frame a worker would, to check its lifecycle; fixtures write files synchronously"
+)]
 
 mod common;
+
+use common::Keep;
 
 use std::io;
 use std::path::PathBuf;
@@ -22,8 +26,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use euhedral_core::frames::{Failure, Frame, FrameBox, FrameHeader};
-use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
+use euhedral_core::frames::{Frame, FrameBox, FrameHeader};
+use euhedral_core::generics::LatticeSource;
 use euhedral_core::impls::run_strictly;
 #[cfg(target_os = "linux")]
 use euhedral_io::MAX_PIECE;
@@ -925,40 +929,6 @@ fn write_from_error_returns_memory_intact() {
     for open in common::engines() {
         write_from_error_returns_memory_intact_on(open);
     }
-}
-
-/// A receiver that keeps what the source pushes, to be run by the test as a worker would.
-#[derive(Default)]
-struct Keep {
-    frames: Mutex<Vec<FrameBox>>,
-}
-
-impl Keep {
-    /// Runs every frame kept and returns each one's id hash, routing hash and whether it is ordered, as it was pushed.
-    fn run_noting(&self) -> Vec<(u64, u64, bool)> {
-        let frames = std::mem::take(&mut *self.frames.lock().unwrap());
-        let mut pushed = Vec::with_capacity(frames.len());
-        for frame in frames {
-            let header = frame.header();
-            pushed.push((header.id_hash(), header.routing_hash(), header.is_ordered()));
-            run_strictly(frame);
-        }
-        pushed
-    }
-}
-
-impl LatticeTerminal for Keep {
-    fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
-}
-
-impl LatticeReceiver for Keep {
-    fn push(&self, frame: FrameBox) {
-        self.frames.lock().unwrap().push(frame);
-    }
-
-    fn on_complete(&self) {}
-
-    fn on_error(&self, _error: Failure) {}
 }
 
 /// The key frames a source pushes for `PUSHES` reads, each read followed by one request, a run of what the request

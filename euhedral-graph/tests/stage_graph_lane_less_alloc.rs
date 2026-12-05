@@ -4,8 +4,7 @@
 //!
 //! Allocations are counted per thread so tests in this binary do not disturb one another's counts.
 
-use euhedral_core::generics::AbstractExecutor;
-use euhedral_core::impls::DefaultExecutor;
+use euhedral_core::impls::run_strictly;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::hint::black_box;
@@ -126,7 +125,7 @@ fn next_frame(
     reason = "test driver: runs the frame a worker would, to check its lifecycle"
 )]
 fn run_frame(frame: FrameBox) {
-    DefaultExecutor::new().run(frame);
+    run_strictly(frame);
 }
 
 /// Runs the frames queued, and counts them.

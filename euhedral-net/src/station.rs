@@ -295,8 +295,8 @@ impl<T: Drive> Frame for Post<T> {
 #[cfg(test)]
 mod tests {
     use euhedral_core::frames::Failure;
-    use euhedral_core::generics::{AbstractExecutor, LatticeTerminal};
-    use euhedral_core::impls::DefaultExecutor;
+    use euhedral_core::generics::LatticeTerminal;
+    use euhedral_core::impls::run_strictly;
 
     use super::*;
 
@@ -436,8 +436,8 @@ mod tests {
             seq_b.push(fb.header().routing_hash());
 
             // Running a key frame homes it.
-            DefaultExecutor::new().run(fa);
-            DefaultExecutor::new().run(fb);
+            run_strictly(fa);
+            run_strictly(fb);
         }
 
         assert_ne!(
@@ -474,7 +474,7 @@ mod tests {
         a.request(1);
         let replacement = rx_a.poll().expect("station A pushed replacement key frame");
         assert_eq!(replacement.header().id_hash(), id_a.unwrap());
-        DefaultExecutor::new().run(replacement);
+        run_strictly(replacement);
     }
 }
 

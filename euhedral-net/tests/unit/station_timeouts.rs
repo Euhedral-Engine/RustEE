@@ -2,8 +2,8 @@ use std::sync::atomic::AtomicU32;
 use std::time::Duration;
 
 use euhedral_core::frames::Failure;
-use euhedral_core::generics::{AbstractExecutor, LatticeTerminal};
-use euhedral_core::impls::DefaultExecutor;
+use euhedral_core::generics::LatticeTerminal;
+use euhedral_core::impls::run_strictly;
 use euhedral_graph::testing::StepClock;
 
 use super::*;
@@ -150,7 +150,7 @@ impl Rig {
     fn visit(&mut self) {
         self.owner.request(1);
         if let Some(key) = self.frames.poll() {
-            DefaultExecutor::new().run(key);
+            run_strictly(key);
         }
     }
 }

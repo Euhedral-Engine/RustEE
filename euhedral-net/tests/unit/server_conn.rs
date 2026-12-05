@@ -1,5 +1,4 @@
-use euhedral_core::generics::AbstractExecutor;
-use euhedral_core::impls::DefaultExecutor;
+use euhedral_core::impls::run_strictly;
 use euhedral_core::ingest::QueueIngestSink;
 use euhedral_graph::testing::StepClock;
 
@@ -110,7 +109,7 @@ fn an_idle_shard_runs_a_due_drain_limit_once_a_stop_has_started() {
         .frames
         .poll()
         .expect("an idle visit ignored the due drain limit");
-    DefaultExecutor::new().run(key);
+    run_strictly(key);
     assert!(rig.source.state.enter().escalated);
 }
 
@@ -130,7 +129,7 @@ fn a_control_message_wakes_an_idle_shard_before_any_stop_starts() {
         .frames
         .poll()
         .expect("the pending control message was ignored");
-    DefaultExecutor::new().run(key);
+    run_strictly(key);
     assert!(rig.source.state.enter().stop_policy.is_some());
 }
 
