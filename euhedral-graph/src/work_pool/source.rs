@@ -4,7 +4,9 @@ use std::fmt;
 use std::sync::Arc;
 
 use euhedral_core::frames::{FrameBox, TypedFrame};
-use euhedral_core::generics::{DownstreamSlot, LatticeReceiver, LatticeSource, SourceCell};
+use euhedral_core::generics::{
+    DownstreamSlot, LatticeReceiver, LatticeSource, SourceCell, SourceGuard,
+};
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 
 use super::waiting::{Deferrable, Deferred, Wait};
@@ -21,7 +23,7 @@ struct Partition<F> {
 }
 
 /// Serves one partition of a [`WorkPool`](super::WorkPool) to the lattice, and queues the work offered to it. It stays
-/// attached for the pool's life. Thread safe.
+/// attached for the pool's life. Once complete it lets go of the frames it still holds, as plain drops. Thread safe.
 pub struct WorkSource<F> {
     partition: usize,
     timelines: usize,
@@ -55,6 +57,24 @@ impl<F: Deferrable> WorkSource<F> {
                 incoming: queue.consumer(),
                 deferred: Deferred::new(timelines),
             }),
+        }
+    }
+
+    /// Drops the frames still held, plainly: nothing runs and nothing is finalized. Call after [`close`](Self::close),
+    /// which no visit starts after. A visit in flight holds the state, so this does nothing then and that visit
+    /// does it as it leaves.
+    pub(super) fn drop_held(&self) {
+        if let Some(mut state) = self.state.try_enter() {
+            state.incoming.drain_all(|mut frame| frame.stranded());
+            state.deferred.strand();
+        }
+    }
+
+    /// Ends a visit. A close that found the visit in flight left the held frames to it.
+    fn leave(&self, state: SourceGuard<'_, Partition<F>>) {
+        state.release_seq_cst();
+        if self.downstream.is_complete() {
+            self.drop_held();
         }
     }
 
@@ -159,13 +179,15 @@ impl<F: Deferrable> LatticeSource for WorkSource<F> {
         let Some(mut state) = self.state.try_enter() else {
             return 0;
         };
-        self.visit(
+        let total = self.visit(
             &mut state,
             demand,
             stop,
             &mut |frame| consumer(frame.into_box()),
             false,
-        )
+        );
+        self.leave(state);
+        total
     }
 
     fn request(&self, demand: u64) {
@@ -185,10 +207,12 @@ impl<F: Deferrable> LatticeSource for WorkSource<F> {
             &mut |frame| receiver.push(frame.into_box()),
             true,
         );
+        self.leave(state);
     }
 
     fn complete(&self) {
         self.close();
+        self.drop_held();
     }
 
     fn is_complete(&self) -> bool {

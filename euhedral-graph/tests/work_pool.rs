@@ -39,6 +39,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 enum Ev {
     Ran(u64),
     Finally(u64),
+    Stranded(u64),
 }
 
 /// A frame whose wait the test answers: a timeline wait is over once the gauge reaches the marker, a deadline once
@@ -51,6 +52,13 @@ struct Job {
     events: Sender<Ev>,
     recycler: Option<Recycler<Job>>,
     never_ready: bool,
+    dropped: Gauge,
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.dropped.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 impl std::fmt::Debug for Job {
@@ -73,6 +81,10 @@ impl Frame for Job {
 }
 
 impl Deferrable for Job {
+    fn stranded(&mut self) {
+        let _ = self.events.send(Ev::Stranded(self.id));
+    }
+
     fn wait(&self) -> Option<Wait> {
         self.wait
     }
@@ -92,6 +104,8 @@ struct Kit {
     events: Sender<Ev>,
     seen: Receiver<Ev>,
     serials: Arc<AtomicU64>,
+    /// How many frames were dropped, whatever became of them.
+    dropped: Gauge,
 }
 
 impl Kit {
@@ -102,6 +116,7 @@ impl Kit {
             events,
             seen,
             serials: Arc::new(AtomicU64::new(0)),
+            dropped: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -116,6 +131,7 @@ impl Kit {
             events: self.events.clone(),
             recycler: None,
             never_ready: false,
+            dropped: self.dropped.clone(),
         };
         let header = FrameHeader::with_kill_switch(id, Some(kill.clone()));
         (TypedFrame::new(header, job), kill)
@@ -126,13 +142,19 @@ impl Kit {
     }
 
     fn spec(&self, partitions: usize, timelines: usize, clock: Clock) -> WorkPoolSpec<u64, Job> {
-        let (gauge, events, serials) = (
+        let (gauge, events, serials, dropped) = (
             self.gauge.clone(),
             self.events.clone(),
             self.serials.clone(),
+            self.dropped.clone(),
         );
         WorkPoolSpec::new(partitions, timelines, clock, move |recycler| {
-            let (gauge, events, serials) = (gauge.clone(), events.clone(), serials.clone());
+            let (gauge, events, serials, dropped) = (
+                gauge.clone(),
+                events.clone(),
+                serials.clone(),
+                dropped.clone(),
+            );
             let make_recycler = recycler;
             FrameFactory::without_origin(
                 move |_, id| {
@@ -144,6 +166,7 @@ impl Kit {
                         events: events.clone(),
                         recycler: Some(make_recycler.clone()),
                         never_ready: false,
+                        dropped: dropped.clone(),
                     };
                     TypedFrame::new(FrameHeader::new(id), job)
                 },
@@ -348,7 +371,12 @@ fn the_readiness_check_runs_once_per_request_between_the_waiting_frames_and_the_
     let calls = Arc::new(AtomicU64::new(0));
     let rig = Rig::build(2, 1, |kit, spec| {
         let calls = calls.clone();
-        let (gauge, events, serials) = (kit.gauge.clone(), kit.events.clone(), kit.serials.clone());
+        let (gauge, events, serials, dropped) = (
+            kit.gauge.clone(),
+            kit.events.clone(),
+            kit.serials.clone(),
+            kit.dropped.clone(),
+        );
         spec.with_readiness(move |partition, emit| {
             calls.fetch_add(1, Ordering::SeqCst);
             if partition == 0 {
@@ -360,6 +388,7 @@ fn the_readiness_check_runs_once_per_request_between_the_waiting_frames_and_the_
                     events: events.clone(),
                     recycler: None,
                     never_ready: false,
+                    dropped: dropped.clone(),
                 };
                 emit(TypedFrame::new(FrameHeader::new(99), job));
             }
@@ -531,6 +560,122 @@ fn an_offer_after_complete_hands_the_frame_back_untouched() {
     assert!(rig.kit.seen.try_recv().is_err(), "no lifecycle method ran");
     rig.request(1);
     assert!(rig.sinks[1].ids().is_empty());
+}
+
+/// The ids of the frames the pool let go, and nothing else: no frame ran or finished.
+fn stranded_ids(kit: &Kit) -> Vec<u64> {
+    let mut ids: Vec<u64> = kit
+        .seen
+        .try_iter()
+        .map(|event| match event {
+            Ev::Stranded(id) => id,
+            other => panic!("a frame the pool let go was not to run or finish: {other:?}"),
+        })
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// Offers three frames to partition 0 and one that waits to partition 1, which a request moves into its heap.
+fn rig_holding_frames() -> Rig {
+    let rig = Rig::new(2, 1);
+    for id in 1..=3 {
+        rig.pool.offer(0, rig.kit.frame(id, None)).unwrap();
+    }
+    rig.pool.offer(1, rig.kit.frame(4, timeline(9))).unwrap();
+    rig.request(1);
+    assert!(rig.sinks[1].ids().is_empty(), "the frame is held");
+    rig
+}
+
+#[test]
+fn complete_drops_the_queued_and_deferred_frames_once_and_runs_nothing() {
+    let rig = rig_holding_frames();
+    assert_eq!(rig.kit.dropped.load(Ordering::SeqCst), 0);
+    rig.pool.complete();
+    rig.pool.complete();
+    assert_eq!(rig.kit.dropped.load(Ordering::SeqCst), 4);
+    assert_eq!(stranded_ids(&rig.kit), [1, 2, 3, 4], "each told once");
+    drop(rig.pool);
+    assert_eq!(rig.kit.dropped.load(Ordering::SeqCst), 4, "none twice");
+}
+
+#[test]
+fn a_source_completed_by_the_lattice_drops_the_frames_it_holds() {
+    let rig = rig_holding_frames();
+    for source in rig.pool.sources() {
+        source.complete();
+    }
+    assert_eq!(rig.kit.dropped.load(Ordering::SeqCst), 4);
+    assert_eq!(stranded_ids(&rig.kit), [1, 2, 3, 4]);
+}
+
+#[test]
+fn a_complete_during_a_visit_drops_the_rest_as_the_visit_ends_and_not_the_frame_it_delivered() {
+    let rig = rig_holding_frames();
+    let source = rig.pool.sources()[0].clone();
+    let visited = source.clone();
+    let (inside, entered) = channel();
+    let (leave, leaving) = channel::<()>();
+    let mut delivered = Vec::new();
+    let held = &mut delivered;
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            visited.pull(
+                &mut |frame| {
+                    held.push(frame);
+                    inside.send(()).unwrap();
+                    leaving
+                        .recv_timeout(HANG)
+                        .expect("the test let the visit end");
+                },
+                &mut |_| false,
+                1,
+            );
+        });
+        entered
+            .recv_timeout(HANG)
+            .expect("the visit delivered a frame");
+        rig.pool.complete();
+        assert!(source.is_complete());
+        assert_eq!(
+            rig.kit.dropped.load(Ordering::SeqCst),
+            1,
+            "only the other partition's"
+        );
+        leave.send(()).unwrap();
+    });
+    assert_eq!(
+        rig.kit.dropped.load(Ordering::SeqCst),
+        4 - 1,
+        "the visit dropped the rest"
+    );
+    drop(delivered);
+    assert_eq!(rig.kit.dropped.load(Ordering::SeqCst), 4);
+    assert_eq!(stranded_ids(&rig.kit), [2, 3, 4], "not the delivered frame");
+}
+
+#[test]
+fn a_complete_from_inside_the_visit_drops_the_rest_as_the_visit_ends() {
+    let rig = rig_holding_frames();
+    let source = rig.pool.sources()[0].clone();
+    let mut delivered = Vec::new();
+    source.pull(
+        &mut |frame| {
+            delivered.push(frame);
+            rig.pool.complete();
+        },
+        &mut |_| false,
+        1,
+    );
+    assert_eq!(
+        rig.kit.dropped.load(Ordering::SeqCst),
+        3,
+        "the other two and the other partition's"
+    );
+    drop(delivered);
+    assert_eq!(rig.kit.dropped.load(Ordering::SeqCst), 4);
+    assert_eq!(stranded_ids(&rig.kit), [2, 3, 4], "not the delivered frame");
 }
 
 #[test]
@@ -947,7 +1092,12 @@ fn an_ordered_pool_runs_the_readiness_check_while_its_front_waits() {
     let calls = Arc::new(AtomicU64::new(0));
     let rig = Rig::build(1, 1, |kit, spec| {
         let calls = calls.clone();
-        let (gauge, events, serials) = (kit.gauge.clone(), kit.events.clone(), kit.serials.clone());
+        let (gauge, events, serials, dropped) = (
+            kit.gauge.clone(),
+            kit.events.clone(),
+            kit.serials.clone(),
+            kit.dropped.clone(),
+        );
         spec.with_ordered().with_readiness(move |_, emit| {
             calls.fetch_add(1, Ordering::SeqCst);
             let job = Job {
@@ -958,6 +1108,7 @@ fn an_ordered_pool_runs_the_readiness_check_while_its_front_waits() {
                 events: events.clone(),
                 recycler: None,
                 never_ready: false,
+                dropped: dropped.clone(),
             };
             emit(TypedFrame::new(FrameHeader::new(99), job));
         })

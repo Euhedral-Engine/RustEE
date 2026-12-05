@@ -20,4 +20,4 @@
 | Readiness callback | Called once per request of a partition, and may hand the pool more frames. |
 | Killed frames | A killed frame is sent to a worker, which skips `execute` and runs `do_finally`. One that waits behind an earlier deadline goes out when that deadline is reached. |
 | Ordered | A killed front that waits leaves at once, so a frame that holds memory the timeline still reads must carry no kill flag. |
-| Complete | All further offers are refused. Nothing is drained or dropped: frames still held stay until the pool is dropped. |
+| Complete | All further offers are refused. The frames it still holds are dropped without running, and nothing of them runs. A frame offered while `complete` runs may stay queued. |

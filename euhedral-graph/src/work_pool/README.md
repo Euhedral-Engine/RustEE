@@ -24,7 +24,8 @@ front goes out at once, so a frame that holds what its wait still guards must ca
 
 `offer` hands the frame back untouched (nothing of it runs) when the pool is complete, the partition does not exist,
 or the frame waits on a timeline the pool does not have. `complete` refuses all further work and completes the
-sources. It drains and drops nothing: frames still held stay until the pool is dropped.
+sources. It drops the frames still held, unrun,
+with a plain drop. A frame offered while `complete` runs may stay queued.
 
 ```rust,no_run
 use std::sync::Arc;
