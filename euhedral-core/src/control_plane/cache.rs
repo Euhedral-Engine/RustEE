@@ -613,7 +613,7 @@ impl ControlPlaneCache {
     }
 
     /// Drops every queued frame and restores full capacity, for a new trial once ingest is frozen.
-    /// Returns how many frames were dropped.
+    /// Waits for a partition another consumer holds. Returns how many frames were dropped.
     pub fn reset_for_next_trial(&self) -> u64 {
         let cleared = self.local_cache_count();
         for partition in &self.partitions {
@@ -622,6 +622,22 @@ impl ControlPlaneCache {
         self.count.store(0, Ordering::Release);
         self.cap_factor.store(1.0f64.to_bits(), Ordering::Release);
         cleared
+    }
+
+    /// Drops the queued frames of a closed cache the way a worker takes them, one at a time. It
+    /// never waits, so it is safe while a worker is stuck in a frame; a partition another consumer
+    /// holds is left to that consumer. Returns how many frames were dropped.
+    pub fn drop_queued(&self) -> u64 {
+        let _hot = HotScope::enter();
+        let mut dropped = 0;
+        for partition in &self.partitions {
+            while let Some(frame) = take_one(partition, &mut |_| false) {
+                drop(frame);
+                dropped += 1;
+            }
+        }
+        self.count.fetch_sub(dropped as i64, Ordering::AcqRel);
+        dropped
     }
 
     /// Retires the cache: new frames fail, other caches stop stealing from it, its edge closes,
@@ -844,3 +860,7 @@ fn chunk_size(config: &CacheConfig, layout: Option<&CpuCacheLayout>, smt_enabled
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/control_plane/cache.rs"]
+mod closed_cache;
