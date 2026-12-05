@@ -8,7 +8,7 @@ the actions differ (checkout, caches, artifacts). The `ci-ok` needs list may dif
 (which jobs a change runs, the leases, the device job, the one place a secret is read) is pinned for the Gitea file below.
 The Bazel jobs are pinned in `Bazel`: `bazel test //... --config=ci` and forge's C7 in both files, on the bazel label with no
 token on Gitea, forge's repo check fetched from forge's main, all of it in `ci-ok`, and every Bazel input running them.
-On GitHub its dispatch runs the workspace job's Windows leg and `bazel-windows`, the Bazel test on windows_x86_64; on Gitea
+On GitHub the workspace job's Windows leg and `bazel-windows` (the Bazel test on windows_x86_64) always run; on Gitea
 the Windows runner's `windows-workspace` and `windows-bazel` jobs run them, and no job calls a workflow or reads a secret.
 """
 
@@ -324,6 +324,11 @@ class Twins(unittest.TestCase):
         }
         for doc in (GITEA, GITHUB):
             self.assertTrue(crates <= set(doc["jobs"]["changes"]["outputs"]))
+
+    def test_a_manual_run_takes_no_inputs(self):
+        for doc in (GITEA, GITHUB):
+            self.assertNotIn("inputs", doc["on"]["workflow_dispatch"] or {})
+        self.assertNotRegex(json.dumps([GITEA, GITHUB]), r"inputs\.|only_os|proxy_id")
 
     def test_the_script_tests_run_in_both_files(self):
         for doc in (GITEA, GITHUB):
@@ -943,14 +948,13 @@ class Gitea(unittest.TestCase):
                 if "cargo" in line and "read -ra" not in line:
                     self.assertIn("mise exec -- ", line, step["name"])
 
-    def test_the_github_dispatch_runs_cargo_and_bazel_on_windows(self):
-        # `only_os=windows-2025` keeps the workspace job's Windows leg and runs the Bazel test on the Windows platform.
-        matrix = GITHUB["jobs"]["workspace"]["strategy"]["matrix"]["os"]
-        self.assertIn("inputs.only_os", matrix)
+    def test_github_runs_cargo_and_bazel_on_windows(self):
+        self.assertEqual(GITHUB["jobs"]["workspace"]["strategy"]["matrix"]["os"], ["ubuntu-latest", "windows-2025"])
+        self.assertEqual(GITHUB["jobs"]["lint"]["strategy"]["matrix"]["os"], ["ubuntu-latest", "windows-2025"])
         job = GITHUB["jobs"]["bazel-windows"]
         self.assertEqual(job["runs-on"], "windows-2025")
         self.assertEqual(job["needs"], "changes")
-        self.assertEqual(job["if"], "needs.changes.outputs.any == 'true' && inputs.only_os != 'ubuntu-latest'")
+        self.assertEqual(job["if"], "needs.changes.outputs.any == 'true'")
         self.assertEqual(job["defaults"], {"run": {"shell": "bash"}})
         # The output base is short so that link.exe can open the doc tests' inputs (it takes no path of 260 characters); the
         # other path flags are the repository's .bazelrc (test_the_windows_path_flags_are_in_bazelrc).
@@ -1264,10 +1268,10 @@ class Bazel(unittest.TestCase):
         threads = re.fullmatch(r"--threads (\d+) --mem \d+G", GITEA["jobs"]["bazel"]["env"]["ARBITER_ARGS"]).group(1)
         self.assertEqual(cpu, [f"--local_resources=cpu={threads}"])
 
-    def test_the_github_bazel_job_does_not_run_on_a_one_os_run(self):
+    def test_the_github_bazel_job_runs_whenever_a_crate_is_affected(self):
         job = GITHUB["jobs"]["bazel"]
         self.assertEqual(job["runs-on"], "ubuntu-latest")
-        self.assertEqual(job["if"], "needs.changes.outputs.any == 'true' && (!inputs.only_os || inputs.only_os == 'all')")
+        self.assertEqual(job["if"], "needs.changes.outputs.any == 'true'")
 
     def test_the_repo_check_is_forges_main_and_fails_when_it_cannot_be_fetched(self):
         job = GITEA["jobs"]["check-repo"]

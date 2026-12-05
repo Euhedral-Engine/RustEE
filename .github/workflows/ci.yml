@@ -22,29 +22,11 @@
 # completion port).
 name: ci
 
-# A manual run takes optional inputs, which a caller that is not GitHub (a pipeline elsewhere that runs the parts GitHub
-# is needed for) uses to select what runs: `only_os` limits the workspace job to one runner and skips Miri and the
-# Linux Bazel job (`windows-2025` keeps the Windows Bazel job), `base_ref` selects the affected crates against that
-# branch as a pull request does (empty: everything), and `proxy_id` is an identifier shown in the name of the run, so the caller can find the run it started.
 on:
   pull_request:
   workflow_dispatch:
-    inputs:
-      only_os:
-        description: Run the workspace job on this runner only (and, on windows-2025, the Windows Bazel job)
-        type: choice
-        options: [all, ubuntu-latest, windows-2025]
-        default: all
-      base_ref:
-        description: Branch to compare with, to run what a pull request against it would run (empty runs everything)
-        type: string
-        default: ""
-      proxy_id:
-        description: An identifier shown in the name of the run, so the caller can find it
-        type: string
-        default: ""
 
-run-name: ${{ inputs.proxy_id && format('ci [{0}]', inputs.proxy_id) || github.event.pull_request.title || github.ref_name }}
+run-name: ${{ github.event.pull_request.title || github.ref_name }}
 
 # One run per branch or pull request: a push aborts the run it supersedes (its `ci-ok` is then red for the old commit
 # only; the check of the new head commit is the new run's).
@@ -105,7 +87,6 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
-          BASE_INPUT: ${{ inputs.base_ref }}
           BEFORE: ${{ github.event.before }}
         run: |
           case "$EVENT" in
@@ -118,12 +99,7 @@ jobs:
               else
                 /usr/bin/python3 -I scripts/ci/affected.py --all --github-output "$GITHUB_OUTPUT"
               fi ;;
-            *)
-              if [ -n "$BASE_INPUT" ]; then
-                /usr/bin/python3 -I scripts/ci/affected.py --base "origin/$BASE_INPUT" --head HEAD --merge-base --github-output "$GITHUB_OUTPUT"
-              else
-                /usr/bin/python3 -I scripts/ci/affected.py --all --github-output "$GITHUB_OUTPUT"
-              fi ;;
+            *) /usr/bin/python3 -I scripts/ci/affected.py --all --github-output "$GITHUB_OUTPUT" ;;
           esac
 
       # A failed job stops the rest of the run at once: the run's other jobs are cancelled and `ci-ok` reports it as failed.
@@ -139,7 +115,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(inputs.only_os && inputs.only_os != 'all' && format('["{0}"]', inputs.only_os) || '["ubuntu-latest","windows-2025"]') }}
+        os: [ubuntu-latest, windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     # Bash everywhere: it stops at the first failing command of a multi-line step, which PowerShell does not.
@@ -263,7 +239,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(inputs.only_os && inputs.only_os != 'all' && format('["{0}"]', inputs.only_os) || '["ubuntu-latest","windows-2025"]') }}
+        os: [ubuntu-latest, windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     defaults:
@@ -353,7 +329,7 @@ jobs:
   # times), so a shard only installs the toolchain and runs tests offline.
   miri-build:
     needs: changes
-    if: needs.changes.outputs.miri == 'true' && (!inputs.only_os || inputs.only_os == 'all')
+    if: needs.changes.outputs.miri == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -427,7 +403,7 @@ jobs:
   miri:
     name: miri (${{ matrix.name }})
     needs: [changes, miri-build]
-    if: needs.changes.outputs.miri == 'true' && (!inputs.only_os || inputs.only_os == 'all')
+    if: needs.changes.outputs.miri == 'true'
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.miri_matrix) }}
@@ -484,10 +460,10 @@ jobs:
 
   # `bazel test //... --config=ci` on Linux (the stale test of the BUILD files included), the twin of Gitea's `bazel` job.
   # The runner image's `bazel` is Bazelisk, which runs the version in .bazelversion (checked first); `euhedral_build`
-  # resolves from the vendored copy, the rest from the BCR. Not on a run limited to one OS.
+  # resolves from the vendored copy, the rest from the BCR.
   bazel:
     needs: changes
-    if: needs.changes.outputs.any == 'true' && (!inputs.only_os || inputs.only_os == 'all')
+    if: needs.changes.outputs.any == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     defaults:
@@ -542,12 +518,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
 
-  # `bazel test //... --config=ci` on the Windows platform (euhedral/ci's examples/github-windows-bazel.yml): the job
-  # Gitea's `windows` job runs here with `only_os=windows-2025`, next to the workspace job's Windows leg. Every target is
-  # built on windows_x86_64; none is marked incompatible. Not on a run limited to ubuntu-latest.
+  # `bazel test //... --config=ci` on the Windows platform (euhedral/ci's examples/github-windows-bazel.yml), next to the
+  # workspace job's Windows leg. Every target is built on windows_x86_64; none is marked incompatible.
   bazel-windows:
     needs: changes
-    if: needs.changes.outputs.any == 'true' && inputs.only_os != 'ubuntu-latest'
+    if: needs.changes.outputs.any == 'true'
     runs-on: windows-2025
     timeout-minutes: 60
     defaults:

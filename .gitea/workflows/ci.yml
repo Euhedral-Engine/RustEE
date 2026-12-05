@@ -5,7 +5,7 @@
 # workspace job's Windows leg, with the tests and the Windows-only steps, and the Bazel test on windows_x86_64; the format,
 # lint, lock-scanner and release stress steps are Linux-only, which proves them, and one VM runs its steps one after another
 # inside 30 minutes) and a run on a push to main. What the GitHub one has and this lacks: the Windows matrix leg, the
-# `bazel-windows` job (this file's `windows-bazel`), rust-cache, and the manual run's `only_os`.
+# `bazel-windows` job (this file's `windows-bazel`), and rust-cache.
 #
 # A push to main that is the merge commit of a merged pull request is not run again: `changes` checks first
 # (scripts/ci/merge_push.py: the forge names it, it adds nothing to its parents, the pull request head passed `ci-ok`),
@@ -31,11 +31,6 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
-    inputs:
-      base_ref:
-        description: Branch to compare with, to run what a pull request against it would run (empty runs everything)
-        type: string
-        default: ""
 
 # A push to a pull request aborts the run it supersedes (one group per pull request). Every other run has a group of its
 # own, its commit, so a push to main is never replaced by a newer one: each push is diffed only against its own `before`,
@@ -142,7 +137,6 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
-          BASE_INPUT: ${{ inputs.base_ref }}
           BEFORE: ${{ github.event.before }}
         run: |
           case "$EVENT" in
@@ -155,12 +149,7 @@ jobs:
               else
                 /usr/bin/python3 -I scripts/ci/affected.py --all --github-output "$GITHUB_OUTPUT"
               fi ;;
-            *)
-              if [ -n "$BASE_INPUT" ]; then
-                /usr/bin/python3 -I scripts/ci/affected.py --base "origin/$BASE_INPUT" --head HEAD --merge-base --github-output "$GITHUB_OUTPUT"
-              else
-                /usr/bin/python3 -I scripts/ci/affected.py --all --github-output "$GITHUB_OUTPUT"
-              fi ;;
+            *) /usr/bin/python3 -I scripts/ci/affected.py --all --github-output "$GITHUB_OUTPUT" ;;
           esac
 
       # A failed job stops the rest of the run at once: the run's other jobs are cancelled, which frees their queue places
