@@ -470,8 +470,7 @@ def is_comment_only(diff, old_text, new_text):
 def include_text(root, head):
     """The text of every `.rs` file at `head` that mentions an `include!`, `include_str!` or `include_bytes!`. A file
     whose name ends a whole string literal in one of them is caught (a path built with `concat!` or wrapped over lines
-    too); see `hides_include_names` for a name split across literals. A git error is raised: fail closed."""The text of every `.rs` file at `head` that mentions an `include!`, `include_str!` or `include_bytes!`: a file
-    they name (however the path is built or wrapped) ends a string literal in it. A git error is raised: fail closed."""
+    too); see `hides_include_names` for a name split across literals. A git error is raised: fail closed."""
     listed = subprocess.run(
         ["git", "grep", "-l", "-E", r"include(_str|_bytes)?!", head, "--", "*.rs"], cwd=root, capture_output=True, text=True
     )
@@ -490,15 +489,16 @@ NAMED_RS = re.compile(r'"[^"]*[^"/]\.rs"')
 
 
 def hides_include_names(text):
-    """Whether an include macro in `text` has a `concat!` argument with no single string literal ending in a `.rs` file
-    name: it may build a file name from pieces, which `include_text` cannot match."""
+    """Whether an include macro in `text` has a `concat!` argument whose last string literal ends in `s` without being a
+    whole `.rs` file name (`".rs"`, `"rs"`): it may build a `.rs` name from pieces, which `include_text` cannot match."""
     for m in INCLUDE_CALL.finditer(text):
         depth, i = 1, m.end()
         while i < len(text) and depth:
             depth += {"(": 1, ")": -1}.get(text[i], 0)
             i += 1
         argument = text[m.end() : i]
-        if "concat!" in argument and not NAMED_RS.search(argument):
+        literals = re.findall(r'"([^"]*)"', argument)
+        if "concat!" in argument and literals and literals[-1].endswith("s") and not NAMED_RS.search(f'"{literals[-1]}"'):
             return True
     return False
 
