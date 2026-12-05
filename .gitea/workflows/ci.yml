@@ -193,7 +193,7 @@ jobs:
         shell: bash
     env:
       ARBITER_ARGS: "--threads 8 --mem 6G"
-      ARBITER_EST: "480"
+      ARBITER_EST: "600"
       AFFECTED: ${{ needs.changes.outputs.args }}
     steps:
       - uses: actions/checkout@v4
