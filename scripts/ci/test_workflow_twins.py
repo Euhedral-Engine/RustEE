@@ -672,6 +672,23 @@ class Twins(unittest.TestCase):
 
 
 class Gitea(unittest.TestCase):
+    def test_a_lint_only_change_runs_fmt_and_clippy_and_no_other_job(self):
+        # A lint-only change publishes `lint_*` outputs, `any` false and no crate output: only `lint` reads the former,
+        # and it runs no test, Miri, Windows, Bazel or device step.
+        for doc in (GITEA, GITHUB):
+            for job, body in doc["jobs"].items():
+                if job == "changes":
+                    continue
+                reads_lint = "lint_" in json.dumps({k: v for k, v in body.items() if k != "steps"})
+                self.assertEqual(reads_lint, job == "lint", job)
+            lint = doc["jobs"]["lint"]
+            self.assertEqual(lint["needs"], "changes")
+            commands = "\n".join(runs(doc, "lint"))
+            self.assertIn("cargo fmt --all --check", commands)
+            self.assertIn("cargo clippy", commands)
+            for banned in ("cargo test", "miri", "bazel", "nextest", "device"):
+                self.assertNotIn(banned, commands + lint["runs-on"])
+            self.assertIn("lint", doc["jobs"]["ci-ok"]["needs"])
     def test_it_runs_for_pull_requests_and_pushes_to_main(self):
         on = GITEA["on"]
         self.assertIn("pull_request", on)
@@ -724,6 +741,7 @@ class Gitea(unittest.TestCase):
             "changes": {"runs-on", "env", "outputs", "steps"},
             "workflows": {"if", "runs-on", "env", "steps"},
             "workspace": {"needs", "if", "runs-on", "defaults", "env", "steps"},
+            "lint": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "check-repo": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "bazel": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "device": {"needs", "if", "runs-on", "defaults", "env", "steps"},
@@ -738,6 +756,7 @@ class Gitea(unittest.TestCase):
         conditions = {
             "workflows": "github.event_name == 'pull_request'",
             "workspace": "needs.changes.outputs.any == 'true'",
+            "lint": "needs.changes.outputs.lint_any == 'true'",
             "check-repo": "needs.changes.outputs.any == 'true'",
             "bazel": "needs.changes.outputs.any == 'true'",
             "device": "needs.changes.outputs.euhedral_memory == 'true' || needs.changes.outputs.euhedral_gpu == 'true'",
@@ -846,7 +865,7 @@ class Gitea(unittest.TestCase):
         # io_uring needs seccomp unconfined: the jobs that build and run the tests are on the unconfined label.
         expected = {
             "changes": "arbiter-docker", "abort-bazel": "arbiter-docker", "workflows": "arbiter-docker", "ci-ok": "arbiter-docker",
-            "workspace": "arbiter-docker-unconfined",
+            "workspace": "arbiter-docker-unconfined", "lint": "arbiter-docker-unconfined",
             "miri-build": "arbiter-docker-unconfined", "miri": "arbiter-docker-unconfined", "device": "arbiter-gpu",
             "check-repo": "arbiter-docker", "bazel": "arbiter-docker-bazel",
             "windows-workspace": WINDOWS_LABEL, "windows-bazel": WINDOWS_LABEL,

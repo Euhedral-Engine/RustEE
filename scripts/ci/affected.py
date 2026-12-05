@@ -31,6 +31,13 @@ Any other file under .github/, .gitea/ or scripts/ci/ is a root build file. buil
 whatever the file) and scripts/ci/check_vendored_module.py run the workspace jobs in full: the Bazel job compares the copy
 with the published module.
 
+A change that only touches comments in a crate's `.rs` files leaves that crate "lint only": it runs fmt and clippy
+(the `lint` job) and nothing else, and its dependents are not affected (a comment changes no API). A `.rs` file is
+comment-only when every removed and added line is blank or a whole-line `//`, `///` or `//!` comment, and no changed
+doc line is a fence marker, inside a fenced block (a doctest) or an indented block. A trailing comment, a `/*` block
+comment, an added, deleted or renamed file, an unreadable diff, a `build.rs`, or a file another crate's BUILD file names as data is code.
+`--files` carries no diff, so every file there is code. A crate with any code change is affected as above, not lint only.
+
 Usage:
   affected.py --base REV [--head REV] [--merge-base]   diff `REV..HEAD` (`REV...HEAD` with --merge-base)
   affected.py --files PATH...                          use these changed paths instead of a git diff
@@ -38,12 +45,15 @@ Usage:
   Add --github-output FILE to append the outputs below to $GITHUB_OUTPUT.
 
 Outputs (stdout as `key=value`, and to --github-output):
-  any          `true` if any crate is affected, `false` if nothing is
+  any          `true` if any crate is affected (code changed), `false` if nothing is
   everything   `true` if the whole workspace is affected
   args         `--workspace` when everything is affected, else `-p a -p b ...`; for cargo
   packages     `-p a -p b ...` always
   crates       the affected crate names, space separated
   <crate>      `true` or `false` per workspace crate, the name with `-` as `_` (euhedral_core)
+  lint_any     `true` if a crate is lint only (and not affected)
+  lint_packages  `-p a -p b ...` of the lint-only crates
+  lint_crates  the lint-only crate names, space separated
   miri         `true` if any Miri shard runs
   miri_matrix  a `{"include": [...]}` matrix of the Miri shards (scripts/ci/miri-shards.json) that run; each entry has
                the job's name, its commands (newline-joined), its seeds (how many), its seed range, the MIRIFLAGS it runs
@@ -286,6 +296,130 @@ def affected(graph, files, workflow_is_everything=True):
     return out, out == set(graph.dirs), "changed: " + " ".join(sorted(seed))
 
 
+def lintable(graph, f):
+    """Whether a comment-only `f` may skip the full run: a `.rs` source of a crate that no other crate's BUILD file
+    names as data (its own BUILD file names its sources, so that says nothing)."""
+    return (
+        f.endswith(".rs")
+        and os.path.basename(f) != "build.rs"
+        and graph.crate_of(f) is not None
+        and not matches(f, VENDORED_MODULE)
+        and data_crates(graph, f) <= {graph.crate_of(f)}
+    )
+
+
+def code_files(graph, files, comment_only):
+    """(the files that are code, the crates of the comment-only ones) for the changed `files`."""
+    quiet = {f for f in files if f in comment_only and lintable(graph, f)}
+    return [f for f in files if f not in quiet], {graph.crate_of(f) for f in quiet}
+
+
+def classify(graph, files, comment_only=frozenset()):
+    """(affected crates, everything?, reason, lint-only crates): `affected` for the code files, and the crates whose
+    only changes are comment-only files, less those the code files affect."""
+    code, quiet = code_files(graph, files, comment_only)
+    crates, everything, reason = affected(graph, code)
+    lint = quiet - crates
+    if lint:
+        names = " ".join(sorted(lint))
+        reason = f"only comments changed in: {names}" if not crates else f"{reason}; only comments in: {names}"
+    return crates, everything, reason, lint
+
+
+HUNK = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+FENCES = ("```", "~~~")
+
+
+def doc_code_lines(text, marker):
+    """The 1-based numbers of `marker` (`///` or `//!`) lines of `text` that are a fence marker, inside a fenced block
+    or in an indented block: rustdoc may compile them as a doctest. Conservative: any ``` or ~~~ opens or closes."""
+    out, inside = set(), False
+    for no, line in enumerate(text.splitlines(), 1):
+        s = line.strip()
+        if not s.startswith(marker):
+            continue
+        body = s[len(marker):]
+        body = body[1:] if body.startswith(" ") else body
+        if body.lstrip().startswith(FENCES):
+            inside = not inside
+            out.add(no)
+        elif inside or body.startswith(("    ", "\t")):
+            out.add(no)
+    return out
+
+
+def changed_lines(diff):
+    """([(old line no, text)], [(new line no, text)]) of a `git diff -U0` of one file, or None for a diff that is not
+    plain hunks of an existing file (added, deleted, mode-only or binary)."""
+    old, new, hunks, header = [], [], 0, True
+    o = n = 0
+    for line in diff.splitlines():
+        if header:
+            if line in ("--- /dev/null", "+++ /dev/null") or line.startswith(("new file", "deleted file", "Binary")):
+                return None
+            m = HUNK.match(line)
+            if m:
+                header, hunks = False, hunks + 1
+                o, n = int(m[1]), int(m[2])
+            continue
+        m = HUNK.match(line)
+        if m:
+            hunks += 1
+            o, n = int(m[1]), int(m[2])
+        elif line.startswith("-"):
+            old.append((o, line[1:]))
+            o += 1
+        elif line.startswith("+"):
+            new.append((n, line[1:]))
+            n += 1
+    return (old, new) if hunks else None
+
+
+def is_comment_only(diff, old_text, new_text):
+    """True when every removed and added line of the diff is blank or a whole-line comment outside a doctest."""
+    lines = changed_lines(diff)
+    if lines is None:
+        return False
+    for side, text in zip(lines, (old_text, new_text)):
+        for _, line in side:
+            s = line.strip()
+            if s and not s.startswith("//"):
+                return False
+        for marker in ("///", "//!"):
+            if any(line.strip().startswith(marker) for _, line in side):
+                code = doc_code_lines(text, marker)
+                if any(no in code for no, line in side if line.strip().startswith(marker)):
+                    return False
+    return True
+
+
+def comment_only_files(root, base, head, three_dot, files):
+    """The `.rs` files among `files` whose diff is comment-only; any file that cannot be read is left out (code)."""
+    rev = base
+    if three_dot:
+        rev = subprocess.run(
+            ["git", "merge-base", base, head], cwd=root, check=True, capture_output=True, text=True
+        ).stdout.strip()
+    quiet = set()
+    for f in files:
+        if not f.endswith(".rs"):
+            continue
+        try:
+            diff = subprocess.run(
+                ["git", "diff", "-U0", "--no-color", "--no-renames", rev, head, "--", f],
+                cwd=root, check=True, capture_output=True, text=True,
+            ).stdout
+            old, new = (
+                subprocess.run(["git", "show", f"{r}:{f}"], cwd=root, check=True, capture_output=True, text=True).stdout
+                for r in (rev, head)
+            )
+        except (subprocess.CalledProcessError, UnicodeDecodeError):
+            continue
+        if is_comment_only(diff, old, new):
+            quiet.add(f)
+    return quiet
+
+
 def shard_problems(shards):
     """What is wrong with the shard list: a shard needs a unique name, a crate, `seeds` (a positive whole number) and
     commands that are `cargo miri test` runs (the toolchain is the job's)."""
@@ -312,13 +446,14 @@ def shard_problems(shards):
     return problems
 
 
-def miri_selection(graph, files, shards, old_shards=()):
+def miri_selection(graph, files, shards, old_shards=(), comment_only=frozenset()):
     """[(shard, why)] for the Miri shards that run for the changed `files`, in the shards' order.
 
     A shard runs because its crate is affected (the crate's files, or a root build file, or a crate it depends on), or
     because its entry in miri-shards.json was added or changed against `old_shards`, or because the pinned nightly
     changed, or as the canary when the workflow changed."""
-    crates, everything, reason = affected(graph, files, workflow_is_everything=False)
+    code, _ = code_files(graph, files, comment_only)
+    crates, everything, reason = affected(graph, code, workflow_is_everything=False)
     old = {s["name"]: s for s in old_shards}
     why = {s["name"]: [] for s in shards}
     for s in shards:
@@ -379,7 +514,7 @@ def miri_matrix(selection):
     return {"include": include}
 
 
-def outputs(graph, crates, everything, reason, selection=()):
+def outputs(graph, crates, everything, reason, selection=(), lint=()):
     names = sorted(crates)
     packages = " ".join(f"-p {n}" for n in names)
     out = {
@@ -389,6 +524,10 @@ def outputs(graph, crates, everything, reason, selection=()):
         "packages": packages,
         "crates": " ".join(names),
     }
+    lint_names = sorted(lint)
+    out["lint_any"] = str(bool(lint_names)).lower()
+    out["lint_packages"] = " ".join(f"-p {n}" for n in lint_names)
+    out["lint_crates"] = " ".join(lint_names)
     for n in sorted(graph.dirs):
         out[n.replace("-", "_")] = str(n in crates).lower()
     matrix = miri_matrix(selection)
@@ -438,7 +577,7 @@ def main(argv=None):
     unknown = {s["crate"] for s in shards} - set(graph.dirs)
     if unknown:
         ap.error(f"{args.miri_shards} names crates that are not in the workspace: {sorted(unknown)}")
-    files, old_shards = None, []
+    files, old_shards, quiet, lint = None, [], frozenset(), frozenset()
     if args.all:
         crates, everything, reason = set(graph.dirs), True, "everything was asked for"
         selection = miri_everything(shards, reason)
@@ -450,6 +589,7 @@ def main(argv=None):
             try:
                 files = changed_files(root, args.base, args.head, args.merge_base)
                 old_shards = shards_at(root, args.base, args.head, args.merge_base)
+                quiet = comment_only_files(root, args.base, args.head, args.merge_base, files)
             except subprocess.CalledProcessError as e:
                 print(f"cannot diff {args.base}..{args.head}: {e.stderr.strip()}", file=sys.stderr)
                 files = None
@@ -457,9 +597,9 @@ def main(argv=None):
             crates, everything, reason = set(graph.dirs), True, "the diff could not be computed"
             selection = miri_everything(shards, reason)
         else:
-            crates, everything, reason = affected(graph, files)
-            selection = miri_selection(graph, files, shards, old_shards)
-    out = outputs(graph, crates, everything, reason, selection)
+            crates, everything, reason, lint = classify(graph, files, quiet)
+            selection = miri_selection(graph, files, shards, old_shards, quiet)
+    out = outputs(graph, crates, everything, reason, selection, lint)
     lines = [f"{k}={v}" for k, v in out.items()]
     print("\n".join(lines))
     for shard, why in selection:
