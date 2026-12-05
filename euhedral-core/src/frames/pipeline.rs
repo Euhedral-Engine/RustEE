@@ -313,6 +313,7 @@ impl<I: Send + 'static> PipelineFrame<I> {
 }
 
 impl<I: Send + 'static, C: Chain<Input = I>> PipelineFrame<I, C> {
+    #[allow(clippy::too_many_arguments)]
     fn chain(
         id_hash: u64,
         input: I,
@@ -321,6 +322,7 @@ impl<I: Send + 'static, C: Chain<Input = I>> PipelineFrame<I, C> {
         recycler: Recycler<Self>,
         kill_switch: Arc<AtomicBool>,
         routing_seed: u64,
+        cpu: CpuReader,
     ) -> TypedFrame<Self> {
         let mut header = FrameHeader::with_kill_switch(id_hash, Some(kill_switch));
         let (ordered, policy) = chain.route(0);
@@ -336,7 +338,7 @@ impl<I: Send + 'static, C: Chain<Input = I>> PipelineFrame<I, C> {
             routing_seed,
             first_hash: id_hash,
             stage: 0,
-            cpu: system_cpu,
+            cpu,
             filtered: false,
             cancelled: false,
             outcome: None,
@@ -695,10 +697,10 @@ impl<C: Chain> PipelineBuilder<C> {
 
         let mut manager = FrameManager::new();
         let recycler = manager.recycler();
-        let factory = FrameFactory::reading(
+        let factory = FrameFactory::with_origin(
             cpu(),
             move |id_hash, input| {
-                let mut frame = PipelineFrame::chain(
+                PipelineFrame::chain(
                     id_hash,
                     input,
                     chain.empty(),
@@ -706,9 +708,8 @@ impl<C: Chain> PipelineBuilder<C> {
                     recycler.clone(),
                     Arc::clone(&kill_switch),
                     draw(&create_seeds, span),
-                );
-                frame.stepper.cpu = cpu;
-                frame
+                    cpu,
+                )
             },
             move |input, frame: &mut TypedFrame<PipelineFrame<C::Input, _>>| {
                 frame.stepper.refill(input, draw(&replace_seeds, span));
