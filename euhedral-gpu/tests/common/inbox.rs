@@ -78,7 +78,7 @@ pub fn pool_work<D: 'static, F: Deferrable>(pool: &WorkPool<D, F>, inbox: &Inbox
 
 /// Retirements of owned streams, settled by the test thread as the pool's worker: a stream comes back with its ticket.
 pub struct Retirer<S: euhedral_gpu::Stream> {
-    pool: Arc<euhedral_gpu::RetirePool<S>>,
+    pool: Arc<euhedral_gpu::RetirePool<S, ()>>,
     inbox: Arc<Inbox>,
     done: Arc<Mutex<Vec<(S, euhedral_gpu::RetireTicket)>>>,
 }
@@ -86,8 +86,9 @@ pub struct Retirer<S: euhedral_gpu::Stream> {
 impl<S: euhedral_gpu::Stream> Retirer<S> {
     /// A continuation pool over `lanes`, which the streams armed here belong to.
     pub fn new(lanes: &Arc<euhedral_graph::LanePool>) -> Self {
-        let pool =
-            Arc::new(WorkPool::unattached(euhedral_gpu::retire_pool_spec::<S>(lanes, 1)).unwrap());
+        let pool = Arc::new(
+            WorkPool::unattached(euhedral_gpu::retire_pool_spec::<S, ()>(lanes, 1)).unwrap(),
+        );
         let inbox = pool_inbox(&pool);
         Self {
             pool,

@@ -20,7 +20,6 @@ use euhedral_core::impls::FrameFactory;
 use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason};
 use euhedral_graph::{Clock, Deferrable, LanePool, RetireSlot, Wait, WorkPool, WorkPoolSpec};
 
-use std::any::Any;
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
@@ -76,24 +75,27 @@ pub struct RetireError<S, T = ()> {
 }
 
 /// The work pool a retirement's continuation waits in.
-pub type RetirePool<S> = WorkPool<Parcel<S>, Continuation<S>>;
+///
+/// A pool has one state class: `T` is the state every continuation in it carries (`()` for [`retire_into`]; a pool of
+/// `T` for [`retire_into_with`]).
+pub type RetirePool<S, T = ()> = WorkPool<Parcel<S, T>, Continuation<S, T>>;
 
-type Then<S> = Box<dyn FnOnce(S, Box<dyn Any + Send>, RetireTicket, &Arc<RetirePool<S>>) + Send>;
+type Then<S, T> = Box<dyn FnOnce(S, T, RetireTicket, &Arc<RetirePool<S, T>>) + Send>;
 
 /// What a retirement carries: the stream, its state and the continuation. Opaque: [`retire_into_with`] makes it.
-pub struct Parcel<S: Stream> {
+pub struct Parcel<S: Stream, T: Send + 'static> {
     stream: S,
-    state: Box<dyn Any + Send>,
-    then: Then<S>,
+    state: T,
+    then: Then<S, T>,
     seq: u64,
     /// The lane's marker issued when the retirement was armed: the continuation waits behind it.
     issued: u64,
     slot: Arc<RetireSlot>,
-    pool: Weak<RetirePool<S>>,
+    pool: Weak<RetirePool<S, T>>,
     dead_letters: Option<DeadLetterHandle>,
 }
 
-impl<S: Stream> std::fmt::Debug for Parcel<S> {
+impl<S: Stream, T: Send + 'static> std::fmt::Debug for Parcel<S, T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Parcel")
             .field("seq", &self.seq)
@@ -104,13 +106,13 @@ impl<S: Stream> std::fmt::Debug for Parcel<S> {
 /// The frame of a retirement's continuation. It waits in its pool's heap for the retirement, and runs on a lattice
 /// worker once the device's callback arrived, or the user's health check declared the device dead. Made by the pool
 /// of [`retire_pool_spec`]; opaque.
-pub struct Continuation<S: Stream> {
+pub struct Continuation<S: Stream, T: Send + 'static> {
     lanes: Arc<LanePool>,
-    parcel: Option<Parcel<S>>,
+    parcel: Option<Parcel<S, T>>,
 }
 
-impl<S: Stream> Continuation<S> {
-    fn frame(lanes: Arc<LanePool>, id_hash: u64, parcel: Parcel<S>) -> TypedFrame<Self> {
+impl<S: Stream, T: Send + 'static> Continuation<S, T> {
+    fn frame(lanes: Arc<LanePool>, id_hash: u64, parcel: Parcel<S, T>) -> TypedFrame<Self> {
         TypedFrame::new(
             FrameHeader::new(id_hash),
             Self {
@@ -121,7 +123,25 @@ impl<S: Stream> Continuation<S> {
     }
 }
 
-impl<S: Stream> std::fmt::Debug for Continuation<S> {
+impl<S: Stream, T: Send + 'static> Continuation<S, T> {
+    /// Takes out what this continuation carries: the stream and the state `retire_into_with` was given (`()` for
+    /// [`retire_into`]). It is for a dead-letter handler, which gets a continuation that will never run (its pool is
+    /// gone) and would otherwise only drop it, destroying the stream on that worker.
+    ///
+    /// Returns `None`, and leaves the continuation as it was, when it was already emptied. After a take, dropping the
+    /// continuation destroys nothing and sends nothing to a dead-letter queue; the closure that was to run is
+    /// dropped with the take. Thread safe: it takes `&mut self`, so one thread holds the continuation at a time.
+    ///
+    /// The retirement may not have arrived (the pool dropped while device work was still queued): keep the state with
+    /// the stream until the stream is dropped or a later retirement on it is confirmed, because the work may still be
+    /// using what the state owns.
+    pub fn take(&mut self) -> Option<(S, T)> {
+        let parcel = self.parcel.take()?;
+        Some((parcel.stream, parcel.state))
+    }
+}
+
+impl<S: Stream, T: Send + 'static> std::fmt::Debug for Continuation<S, T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Continuation")
             .field("pending", &self.parcel.is_some())
@@ -129,7 +149,7 @@ impl<S: Stream> std::fmt::Debug for Continuation<S> {
     }
 }
 
-impl<S: Stream> Frame for Continuation<S> {
+impl<S: Stream, T: Send + 'static> Frame for Continuation<S, T> {
     /// Runs the continuation with the ticket of the retirement. A pool that is gone runs nothing: the frame's drop
     /// gives the parcel up.
     fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
@@ -151,7 +171,7 @@ impl<S: Stream> Frame for Continuation<S> {
     }
 }
 
-impl<S: Stream> Deferrable for Continuation<S> {
+impl<S: Stream, T: Send + 'static> Deferrable for Continuation<S, T> {
     fn wait(&self) -> Option<Wait> {
         self.parcel.as_ref().map(|parcel| Wait::Timeline {
             timeline: usize::from(parcel.stream.lane().0),
@@ -166,7 +186,7 @@ impl<S: Stream> Deferrable for Continuation<S> {
     }
 }
 
-impl<S: Stream> Drop for Continuation<S> {
+impl<S: Stream, T: Send + 'static> Drop for Continuation<S, T> {
     /// A continuation that never ran (its pool was completed and its source dropped, or its pool was gone) goes to
     /// its dead-letter handle in a fresh frame that carries no handle: the handler runs on a lattice worker, and a
     /// handler that drops its letter drops the stream there and sends nothing again. A handle whose queue completed
@@ -190,10 +210,10 @@ impl<S: Stream> Drop for Continuation<S> {
 /// the health check with [`with_readiness`](WorkPoolSpec::with_readiness), and build the pool with
 /// [`WorkPool::attached`]. Pass a typed pool's [`as_queues`](LanePool::as_queues). A stream of another pool is refused
 /// by [`retire_into`].
-pub fn retire_pool_spec<S: Stream>(
+pub fn retire_pool_spec<S: Stream, T: Send + 'static>(
     lanes: &Arc<LanePool>,
     partitions: usize,
-) -> WorkPoolSpec<Parcel<S>, Continuation<S>> {
+) -> WorkPoolSpec<Parcel<S, T>, Continuation<S, T>> {
     let lanes = lanes.clone();
     let streams = lanes.len();
     // Continuations are not recycled: a frame that ran is dropped, so the frame pool keeps nothing.
@@ -217,8 +237,9 @@ pub fn retire_pool_spec<S: Stream>(
 /// hands nothing back.
 ///
 /// Every refusal comes before anything is armed, and hands the stream back in the error: the stream's lane is not one
-/// of the pool's lanes, or the pool is complete. So does arming that fails. A `complete` on another thread racing this
-/// call may refuse it after arming; the stream still comes back, and the armed retirement fills a slot nobody reads.
+/// of the pool's lanes, or the pool is complete. So does arming that fails. A `complete` on another thread that lands after these
+/// checks does not refuse the call: it returns `Ok`, and the continuation goes the way of any other stranded one (see
+/// below), so complete a pool only once its chains ended.
 ///
 /// A continuation behind a fault of another lane never gets its callback: the user's health check finds the fault and
 /// calls [`LanePool::declare_dead`], and the continuation runs with [`POISONED_STATUS`], which
@@ -251,15 +272,15 @@ pub fn retire_into<S: Stream>(
 pub fn retire_into_with<S: Stream, T: Send + 'static>(
     stream: S,
     state: T,
-    pool: &Arc<RetirePool<S>>,
+    pool: &Arc<RetirePool<S, T>>,
     dead_letters: Option<&DeadLetterHandle>,
-    then: impl FnOnce(S, T, RetireTicket, &Arc<RetirePool<S>>) + Send + 'static,
+    then: impl FnOnce(S, T, RetireTicket, &Arc<RetirePool<S, T>>) + Send + 'static,
 ) -> Result<(), RetireError<S, T>> {
     let slot = Arc::new(RetireSlot::new());
     let parcel = Parcel {
         stream,
-        state: Box::new(state),
-        then: Box::new(move |stream, state, ticket, pool| then(stream, unbox(state), ticket, pool)),
+        state,
+        then: Box::new(then),
         seq: 0,
         issued: 0,
         slot: slot.clone(),
@@ -290,24 +311,15 @@ pub fn retire_into_with<S: Stream, T: Send + 'static>(
         Err(error) => return Err(refuse(frame, error)),
     };
     parcel.issued = lanes.lane(lane).issued();
-    pool.offer(partition, frame).map_err(|frame| {
-        refuse(
-            frame,
-            GpuError::Invalid("the continuation pool has completed".into()),
-        )
-    })
-}
-
-fn unbox<T: 'static>(state: Box<dyn Any + Send>) -> T {
-    match state.downcast::<T>() {
-        Ok(state) => *state,
-        Err(_) => unreachable!("the state was boxed from this type"),
-    }
+    // A `complete` that raced this call after the check refuses the offer: the continuation is dropped, which gives it
+    // up as a stranded one (to the dead-letter handle, or plainly), and the call is still `Ok`.
+    drop(pool.offer(partition, frame).err());
+    Ok(())
 }
 
 /// Takes the stream and state back out of a frame that was not offered, with the error that refused it.
-fn refuse<S: Stream, T: 'static>(
-    mut frame: TypedFrame<Continuation<S>>,
+fn refuse<S: Stream, T: Send + 'static>(
+    mut frame: TypedFrame<Continuation<S, T>>,
     error: GpuError,
 ) -> RetireError<S, T> {
     let Some(parcel) = frame.parts_mut().1.parcel.take() else {
@@ -315,7 +327,7 @@ fn refuse<S: Stream, T: 'static>(
     };
     RetireError {
         stream: parcel.stream,
-        state: unbox(parcel.state),
+        state: parcel.state,
         error,
     }
 }
