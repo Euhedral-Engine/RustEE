@@ -655,7 +655,7 @@ Text for the forge coordinator; RustEE does not edit forge.
 
   > answered: RustEE has no `build.rs` (the generator refuses `custom-build` targets until one appears, then emits
   > `cargo_build_script`); there is no CUDA repository rule (run-time loading); Windows runs `//...` with no
-  > `target_compatible_with`. See RustEE `docs/design/bazel.md`.
+  > `target_compatible_with`. See RustEE `docs/bazel/architecture.md`.
 
 ## Corrections to the build's task text
 

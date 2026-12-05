@@ -1053,7 +1053,7 @@ jobs:
           curl -fsS --max-time 30 -X POST -H "Authorization: token $GITEA_TOKEN" "$RUN_URL/cancel"
 
   # `bazel test //... --config=ci` on the Windows platform, on forge's Windows runner: what GitHub's `bazel-windows` job
-  # runs. MSVC's link.exe opens no path of 260 characters or more (docs/design/bazel.md, "Windows path budget"): the
+  # runs. MSVC's link.exe opens no path of 260 characters or more (docs/bazel/architecture.md, "Windows path budget"): the
   # repository's .bazelrc holds the flags for that (`common:windows`), and the output base, a machine path, goes in
   # user.bazelrc.
   windows-bazel:

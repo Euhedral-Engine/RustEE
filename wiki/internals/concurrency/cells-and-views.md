@@ -2,7 +2,7 @@
 
 Control-plane topology and routing structures -- a `LatticeVertex`'s `RoutingState`, a `LatticeEdge`'s `ParentRef`, a CPU's `CacheRef` in `CacheDirectory` -- are read by every worker on every frame and mutated only during cold lifecycle events (startup, topology rebalance, attach/detach, shutdown). In the upstream Java runtime, writers publish replacements with `setRelease` or `volatile` writes while the garbage collector keeps superseded objects alive for in-flight readers.
 
-RustEE replaces GC-backed volatile fields with **cells and views** ([`euhedral-core/src/flow_control/views.rs`](../../../euhedral-core/src/flow_control/views.rs); design rationale in [`docs/superpowers/specs/2026-10-29-cells-and-views.md`](../../../docs/superpowers/specs/2026-10-29-cells-and-views.md)): wherever threads meet to hand off changing state, a lock-free MPSC queue per reader carries the update into a thread-local view.
+RustEE replaces GC-backed volatile fields with **cells and views** ([`euhedral-core/src/flow_control/views.rs`](../../../euhedral-core/src/flow_control/views.rs); design rationale in [`docs/euhedral-core/cells-and-views.md`](../../../docs/euhedral-core/cells-and-views.md)): wherever threads meet to hand off changing state, a lock-free MPSC queue per reader carries the update into a thread-local view.
 
 ## Why Epoch Reclamation Was Rejected
 

@@ -19,4 +19,4 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
 # sources and the audit its lifecycle ids are findings of.
 [package.metadata.bazel.test.lock_scanner]
 workspace_sources = true
-data = ["//:docs/superpowers/specs/2026-10-28-lock-free-hot-path-audit.md"]
+data = ["//:docs/euhedral-core/lock-free-hot-path-audit.md"]

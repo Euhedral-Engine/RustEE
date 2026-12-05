@@ -192,7 +192,7 @@ with the exact same features as the `production` world. Therefore:
   test harnesses (`FakeTransport`, `FakeDnsServer`, deterministic QUIC CID/clock seeds) only in the
   `testing` world.
 - **Milestone 0 Bazel + Windows 260-Char Path Gate:**
-  - As documented in `docs/design/bazel.md`, `bazel-windows` links doc tests from runfiles paths up
+  - As documented in `docs/bazel/architecture.md`, `bazel-windows` links doc tests from runfiles paths up
     to 256 of MSVC `link.exe`'s 260-character limit (`C:/b/execroot/_main/bazel-out/w-dbg/...` with
     `euhedral-data-structures` as the longest workspace package name). `euhedral-net` is 12
     characters (12 shorter than `euhedral-data-structures`), leaving headroom for `euhedral-net`'s
@@ -1944,7 +1944,7 @@ HTTP/3 QUIC request-response cycle allocates **zero** heap blocks:
     resolver's non-refusable `ControlInbox` into its single-writer `SourceCell` (`ES-7`), requiring
     zero locks, zero `unsafe`, and zero `AtomicPtr` raw-pointer hazards.
   - If any cold lifecycle registry requires a `LifecycleMutex`, it is audited in
-    `docs/superpowers/specs/2026-10-28-lock-free-hot-path-audit.md` with an explicit `LIFECYCLE(...)`
+    `docs/euhedral-core/lock-free-hot-path-audit.md` with an explicit `LIFECYCLE(...)`
     reason tag, and debug builds abort immediately if ever entered inside a `HotScope`.
 
 ---
