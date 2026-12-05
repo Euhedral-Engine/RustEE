@@ -38,6 +38,10 @@ impl HttpService for NoService {
     }
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test driver: runs the frame a worker would, to check its lifecycle"
+)]
 #[test]
 fn the_accept_backoff_ends_at_its_deadline_and_not_before() {
     const BACKOFF: Duration = Duration::from_millis(100);

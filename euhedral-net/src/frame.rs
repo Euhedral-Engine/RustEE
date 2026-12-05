@@ -2186,6 +2186,10 @@ mod tests {
         assert_eq!(StreamToken::from_u64(token.as_u64()), token);
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test driver: runs the frame a worker would, to check its lifecycle"
+    )]
     #[test]
     fn frame_manager_checkout_resets_header_so_unordered_never_sticks() {
         let mut manager = FrameManager::<(), HttpFrame<TestBehavior>>::with_capacity(4).unwrap();
@@ -2297,6 +2301,10 @@ mod tests {
         DefaultExecutor::new().run(f3.into_box());
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test driver: runs the frame a worker would, to check its lifecycle"
+    )]
     #[test]
     fn http_frame_lifecycle_auto_500_error_path_credit_wakeup_and_header_reuse() {
         let mut manager = FrameManager::<(), HttpFrame<TestBehavior>>::with_capacity(4).unwrap();
@@ -2623,6 +2631,10 @@ mod tests {
         ));
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test driver: runs the frame a worker would, to check its lifecycle"
+    )]
     #[test]
     fn fail_from_frame_delivers_via_control_inbox_even_when_outbound_is_full() {
         let mut manager = FrameManager::<(), HttpFrame<TestBehavior>>::with_capacity(2).unwrap();

@@ -1,6 +1,7 @@
 //! What the integration tests share: the engines an `AsyncIo` can run on.
 
 pub mod scratch;
+pub mod strict;
 
 use std::sync::Arc;
 

@@ -51,6 +51,7 @@ rust_library(
             "README.md",
             "src/**",
             "tests/common/scratch.rs",
+            "tests/common/strict.rs",
         ],
         exclude = ["src/**/*.rs"],
         allow_empty = True,

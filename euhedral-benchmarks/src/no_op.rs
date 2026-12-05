@@ -947,6 +947,10 @@ mod tests {
 
     impl Collector {
         /// Executes and finishes every frame pushed so far, in the order they were pushed.
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "test driver: runs the frame a worker would, to check its lifecycle"
+        )]
         fn finish_all(&self) -> usize {
             let frames = std::mem::take(&mut *self.frames.lock().unwrap());
             let count = frames.len();

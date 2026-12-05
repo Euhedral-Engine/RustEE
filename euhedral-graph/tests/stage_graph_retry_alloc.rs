@@ -140,6 +140,10 @@ fn next_frame(
     frame
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test driver: runs the frame a worker would, to check its lifecycle"
+)]
 fn run_frame(frame: FrameBox) {
     DefaultExecutor::new().run(frame);
 }

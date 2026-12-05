@@ -331,19 +331,64 @@ fn reason_problem(reason: &str, methods_only: bool, audit: &str) -> Option<Strin
     }
 }
 
-/// The problems in one library source: an `allow` of a disallowed type or call with no explanation, and a type alias
-/// of a lock type.
+/// The lints an attribute body names: `clippy::all` and the rest of the list, without `reason = ".."`.
+fn lints_of(body: &str) -> Vec<&str> {
+    body.split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty() && !item.contains('='))
+        .collect()
+}
+
+/// The lints and lint groups whose `allow` or `expect` silences the disallowed types and calls: the two lints, their
+/// group (`clippy::style`) and the groups that hold that one (`clippy::all`, `clippy::restriction`, `warnings`).
+const SILENCING: [&str; 6] = [
+    "clippy::disallowed_types",
+    "clippy::disallowed_methods",
+    "clippy::style",
+    "clippy::all",
+    "clippy::restriction",
+    "warnings",
+];
+
+/// The start of the next `allow(` or `expect(` attribute in `text` from `from`, and the length of its keyword.
+fn next_silencer(text: &str, from: usize) -> Option<(usize, usize)> {
+    ["allow(", "expect("]
+        .iter()
+        .filter_map(|keyword| {
+            let mut at = from;
+            // A word that only ends in the keyword (`disallow(`) is no attribute.
+            while let Some(found) = text[at..].find(keyword) {
+                let start = at + found;
+                let word = text[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_');
+                if !word {
+                    return Some((start, keyword.len()));
+                }
+                at = start + keyword.len();
+            }
+            None
+        })
+        .min()
+}
+
+/// The problems in one library source: an `allow` or `expect` of a disallowed type or call (by name or by a group
+/// that holds the lint) with no explanation, and a type alias of a lock type.
 fn problems(path: &str, text: &str, audit: &str) -> Vec<String> {
     let mut found = Vec::new();
     let mut from = 0;
-    while let Some(at) = text[from..].find("allow(") {
-        let start = from + at;
-        from = start + "allow(".len();
-        let body = balanced(text, start + "allow".len());
-        let types = body.contains("clippy::disallowed_types");
-        if !(types || body.contains("clippy::disallowed_methods")) {
+    while let Some((start, keyword)) = next_silencer(text, from) {
+        from = start + keyword;
+        let body = balanced(text, start + keyword - 1);
+        let lints = lints_of(body);
+        if !lints.iter().any(|lint| SILENCING.contains(lint)) {
             continue;
         }
+        // A group silences types as well as calls, so it needs a type's explanation.
+        let types = lints
+            .iter()
+            .any(|lint| *lint != "clippy::disallowed_methods" && SILENCING.contains(lint));
         let before = text[..start].trim_end();
         let file_level = before.ends_with("#![");
         let test_only = before.ends_with("test,") && before.contains("cfg_attr(");
@@ -574,6 +619,13 @@ fn the_scan_finds_what_it_looks_for() {
         // A back-off explains a call, not a type.
         "#[allow(clippy::disallowed_types, reason = \"JAVA-BACKOFF\")]\nstruct A;\n",
         "#[allow(clippy::disallowed_types, clippy::disallowed_methods, reason = \"JAVA-BACKOFF\")]\nfn a() {}\n",
+        // A group that holds the lint, or an `expect`, gets around the ban as well.
+        "#[allow(clippy::all)]\nfn a() { frame.execute(); }\n",
+        "#[allow(clippy::style, reason = \"a call\")]\nfn a() {}\n",
+        "#![allow(clippy::restriction)]\n",
+        "#[allow(warnings)]\nfn a() {}\n",
+        "#[expect(clippy::disallowed_methods)]\nfn a() {}\n",
+        "#[allow(clippy::needless_range_loop, clippy::all)]\nfn a() {}\n",
     ] {
         assert_eq!(check("a.rs", bad).len(), 1, "{bad}");
     }
@@ -594,6 +646,8 @@ fn the_scan_finds_what_it_looks_for() {
 
     let alias = "type Queue = Arc<Mutex<Vec<u8>>>;\npub(crate) type Rx = Receiver<u8>;\ntype Fine = Vec<u8>;\n";
     assert_eq!(check("a.rs", alias).len(), 2);
+    let lookalike = "#[allow(clippy::all_features, reason = \"x\")]\nfn a() {}\n";
+    assert!(check("a.rs", lookalike).is_empty());
     let other = "#[allow(clippy::needless_range_loop)]\ntype Mutexes = Vec<u8>;\n";
     assert!(check("a.rs", other).is_empty());
 }
@@ -626,11 +680,13 @@ fn the_audit_names_findings_by_row() {
 }
 
 // The frame lifecycle ban. Only `euhedral-core` calls `execute`, `do_finally`, `do_finally_with_error` or `recycle` on
-// `Frame`, `FrameBox` or `TypedFrame`, and returns no frame to a frame pool by hand. Clippy reads only the first
+// `Frame`, `FrameBox` or `TypedFrame`, or `run`, `run_batch` or `execute` on an executor, and returns no frame to a frame pool by hand. Clippy reads only the first
 // `clippy.toml` found walking up from a crate and does not merge, so every file a crate resolves to must carry the ban,
 // and `euhedral-core`'s own file must carry the lock rules the root has.
 
 const CORE: &str = "euhedral-core";
+/// The executor operations that run the frame lifecycle for a caller.
+const EXECUTOR_METHODS: [&str; 3] = ["run", "run_batch", "execute"];
 const LIFECYCLE_TYPES: [&str; 3] = ["Frame", "FrameBox", "TypedFrame"];
 const LIFECYCLE_METHODS: [&str; 4] = ["execute", "do_finally", "do_finally_with_error", "recycle"];
 /// The step methods of `Stepper`, which only the lattice calls through `StepFrame`.
@@ -651,12 +707,18 @@ const POOL_RETURNS: [&str; 2] = [
     "euhedral_core::impls::FrameManager::recycle",
 ];
 
-/// The twenty-two disallowed method paths of the frame lifecycle, the frame pools' returns and the stepper's step methods.
+/// The twenty-five disallowed method paths of the frame lifecycle, the executor operations that run it, the frame pools'
+/// returns and the stepper's step methods.
 fn lifecycle_paths() -> Vec<String> {
     STEPPER_METHODS
         .iter()
         .map(|method| format!("euhedral_core::frames::Stepper::{method}"))
         .chain(lifecycle_type_paths())
+        .chain(
+            EXECUTOR_METHODS
+                .iter()
+                .map(|method| format!("euhedral_core::generics::AbstractExecutor::{method}")),
+        )
         .chain(POOL_RETURNS.map(str::to_owned))
         .collect()
 }
@@ -831,7 +893,7 @@ fn the_clippy_check_finds_a_dropped_path_and_a_ruined_core_file() {
     assert_eq!(clippy_problems(&one_short, &[]).len(), 1);
 
     let banned_core = [member(CORE, Some(&root))];
-    assert_eq!(clippy_problems(&root, &banned_core).len(), 22);
+    assert_eq!(clippy_problems(&root, &banned_core).len(), 25);
     let thin_core = [member(CORE, Some("disallowed-methods = [\n]\n"))];
     assert_eq!(clippy_problems(&root, &thin_core).len(), 1);
     assert_eq!(clippy_problems(&root, &[member(CORE, None)]).len(), 1);

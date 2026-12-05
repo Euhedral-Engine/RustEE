@@ -358,6 +358,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test driver: runs the frame a worker would, to check its lifecycle"
+    )]
     fn two_stations_spread_key_frame_routing_hashes() {
         const PUSHES: usize = 8;
 

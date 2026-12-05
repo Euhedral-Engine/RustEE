@@ -1,16 +1,15 @@
 //! Steady-state zero-allocation proof for `euhedral-net` HTTP/1.1, HTTP/2, and HTTP/3 sans-IO
 //! wire engines and timers.
 //!
-//! This integration binary installs a process-wide counting `#[global_allocator]` and therefore
-//! holds one `#[test]` entry point running each protocol section sequentially without background
-//! threads.
+//! This integration binary installs a counting `#[global_allocator]` that counts per thread, so
+//! only the allocations the measuring thread makes are counted, not those of other test threads.
 #![allow(
     unsafe_code,
     reason = "GlobalAlloc counting allocator in steady-state zero-allocation integration test"
 )]
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
 #[cfg(feature = "http3")]
 use std::time::{Duration, Instant};
 
@@ -36,14 +35,26 @@ use euhedral_net::proto::h3::qpack::{
     QpackConfig, QpackDecodeStatus, QpackDecoder, QpackEncoder, QpackRawHeader,
 };
 
-static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Allocations the calling thread has made so far.
+fn allocations() -> usize {
+    ALLOCATIONS.with(Cell::get)
+}
+
+fn count_allocation() {
+    // Absent while the thread is being torn down; nothing is measured then.
+    let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
+}
 
 struct Counting;
 
-// SAFETY: every call forwards unchanged to the system allocator; the counter is an atomic.
+// SAFETY: every call forwards unchanged to the system allocator; the counter is thread-local and const-initialised, so counting does not allocate.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        count_allocation();
         // SAFETY: forwarded caller contract.
         unsafe { System.alloc(layout) }
     }
@@ -54,7 +65,7 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        count_allocation();
         // SAFETY: forwarded caller contract.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -204,7 +215,7 @@ fn measure_h1_steady_state() -> usize {
         );
     }
 
-    let before = ALLOCATIONS.load(Ordering::Relaxed);
+    let before = allocations();
     for _ in 0..MEASURED_ITERS {
         run_h1_exchange(
             &mut client,
@@ -217,7 +228,7 @@ fn measure_h1_steady_state() -> usize {
             &mut wire_s2c,
         );
     }
-    ALLOCATIONS.load(Ordering::Relaxed) - before
+    allocations() - before
 }
 
 #[cfg(feature = "http2")]
@@ -379,7 +390,7 @@ fn measure_h2_steady_state() -> usize {
         );
     }
 
-    let before = ALLOCATIONS.load(Ordering::Relaxed);
+    let before = allocations();
     for _ in 0..MEASURED_ITERS {
         run_h2_exchange(
             &mut client,
@@ -393,7 +404,7 @@ fn measure_h2_steady_state() -> usize {
             &mut client_events,
         );
     }
-    ALLOCATIONS.load(Ordering::Relaxed) - before
+    allocations() - before
 }
 
 #[cfg(feature = "http3")]
@@ -515,7 +526,7 @@ fn measure_h3_codec_and_timer_steady_state() -> usize {
         );
     }
 
-    let before = ALLOCATIONS.load(Ordering::Relaxed);
+    let before = allocations();
     for i in 0..MEASURED_ITERS {
         run_once(
             WARMUP_ITERS + i,
@@ -530,15 +541,15 @@ fn measure_h3_codec_and_timer_steady_state() -> usize {
             &mut timers,
         );
     }
-    ALLOCATIONS.load(Ordering::Relaxed) - before
+    allocations() - before
 }
 
 #[test]
 fn steady_state_http_engines_allocate_nothing() {
-    let probe = ALLOCATIONS.load(Ordering::Relaxed);
+    let probe = allocations();
     drop(std::hint::black_box(Box::new(42u64)));
     assert!(
-        ALLOCATIONS.load(Ordering::Relaxed) > probe,
+        allocations() > probe,
         "counting global allocator must observe heap allocations"
     );
 

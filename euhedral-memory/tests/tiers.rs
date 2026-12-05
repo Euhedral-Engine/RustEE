@@ -5,8 +5,8 @@
     reason = "test fixtures: the test thread locks its records"
 )]
 
-use euhedral_core::generics::AbstractExecutor;
-use euhedral_core::impls::DefaultExecutor;
+mod common;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -234,7 +234,7 @@ fn a_move_released_midway_gives_both_slots_back() {
     let source = r.mover.moves();
     let n = source.pull(
         &mut |f| {
-            DefaultExecutor::new().run(f);
+            common::run_strictly(f);
         },
         &mut |_| false,
         8,
@@ -387,11 +387,11 @@ fn many_owners_move_at_once_without_locks() {
                         mine.push((id, t * 100 + k as u64));
                     }
                 }
+                let mut accepted = 0u64;
                 for round in 0..50 {
                     for (id, _) in &mine {
-                        let _ = r
-                            .mover
-                            .move_to(*id, [a, b, c][(round + id.index as usize) % 3]);
+                        let to = [a, b, c][(round + id.index as usize) % 3];
+                        accepted += u64::from(r.mover.move_to(*id, to).is_ok());
                     }
                     r.mover.pump();
                 }
@@ -423,17 +423,20 @@ fn many_owners_move_at_once_without_locks() {
                         "owner {t} holds nothing at the end"
                     );
                 }
+                accepted
             })
         })
         .collect();
-    for t in threads {
-        t.join().unwrap();
-    }
+    let accepted: u64 = threads.into_iter().map(|t| t.join().unwrap()).sum();
     settle(&r.mover);
     for pool in &r.pools {
         assert_eq!(pool.free(), pool.capacity(), "every slot came back");
     }
-    assert!(r.mover.moves_started() > 100);
+    assert!(
+        r.mover.moves_started() >= accepted,
+        "every accepted move started: {} started, {accepted} accepted",
+        r.mover.moves_started()
+    );
 }
 
 #[test]
@@ -556,7 +559,7 @@ impl Keep {
         let frames = self.take();
         let n = frames.len();
         for frame in frames {
-            DefaultExecutor::new().run(frame);
+            common::run_strictly(frame);
         }
         n
     }
@@ -934,7 +937,7 @@ fn a_stop_matched_completion_stays_first() {
     let mut frames = Vec::new();
     assert_eq!(source.pull(&mut |f| frames.push(f), &mut |_| false, 8), 2);
     for f in frames {
-        DefaultExecutor::new().run(f);
+        common::run_strictly(f);
     }
     let order: Vec<_> = seen.lock().unwrap().iter().map(|d| d.resident).collect();
     assert_eq!(
@@ -1067,7 +1070,7 @@ fn more_than_one_chunk_of_move_completions_delivers_every_completion_without_dro
     let mut pulled = Vec::new();
     assert_eq!(source.pull(&mut |f| pulled.push(f), &mut |_| false, 30), 30);
     for f in pulled {
-        DefaultExecutor::new().run(f);
+        common::run_strictly(f);
     }
     let keep = Arc::new(Keep::default());
     source.clone().add_downstream(keep.clone());

@@ -143,6 +143,10 @@ impl Rig {
     }
 
     /// One visit by a worker: request, and run the key frame if one was pushed.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test driver: runs the frame a worker would, to check its lifecycle"
+    )]
     fn visit(&mut self) {
         self.owner.request(1);
         if let Some(key) = self.frames.poll() {
