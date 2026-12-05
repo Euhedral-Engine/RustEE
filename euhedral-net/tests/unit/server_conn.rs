@@ -6,6 +6,7 @@ use euhedral_core::impls::DefaultExecutor;
 use euhedral_core::ingest::QueueIngestSink;
 use euhedral_graph::testing::StepClock;
 
+use crate::error::ErrorReplyFormatter;
 use crate::frame::{CommunicationMethod, RouteDecision, ServerInbound, ServerResponder};
 use crate::message::RequestHead;
 use crate::station::timeout_tests::Capture;
@@ -55,13 +56,17 @@ impl Rig {
 
 impl<S: HttpService> Rig<S> {
     fn with_service(service: S, io: Weak<AsyncIo>) -> Self {
+        Self::with_config(service, io, HttpServerConfig::default())
+    }
+
+    fn with_config(service: S, io: Weak<AsyncIo>, config: HttpServerConfig) -> Self {
         let clock = StepClock::new();
         let sink = Arc::new(QueueIngestSink::new());
         let barrier = StopBarrier::new(1, sink.clone());
         let source = ConnGroupSource::new(
             0,
             false,
-            Arc::new(HttpServerConfig::default()),
+            Arc::new(config),
             service,
             io,
             Clock::stepped(Arc::clone(&clock)),
@@ -185,7 +190,7 @@ struct Reposter {
 
 const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n";
 
-fn post_request(shard: &ConnGroupSource<Reposter>, (conn_slot, conn_gen): (usize, u32)) {
+fn post_request<S: HttpService>(shard: &ConnGroupSource<S>, (conn_slot, conn_gen): (usize, u32)) {
     shard.post_control(ShardControl::RecvDone {
         conn_slot,
         conn_gen,
@@ -274,5 +279,125 @@ fn a_stream_of_control_posts_does_not_hold_a_due_drain_limit_back() {
         service.classified.load(Ordering::Relaxed),
         1,
         "the visit took events posted after it began"
+    );
+}
+
+/// An error formatter that offers a failure for the next stream every time it runs, as a stream of failing
+/// handlers would.
+pub(crate) struct FailReposter {
+    pub(crate) frame_control: OnceLock<Producer<ControlEvent, Multi>>,
+    pub(crate) tokens: OnceLock<Vec<StreamToken>>,
+    pub(crate) formatted: AtomicU32,
+}
+
+impl FailReposter {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            frame_control: OnceLock::new(),
+            tokens: OnceLock::new(),
+            formatted: AtomicU32::new(0),
+        })
+    }
+}
+
+impl ErrorReplyFormatter for Arc<FailReposter> {
+    fn format_error(&self, _ctx: &ErrorReplyContext<'_>) -> ErrorReply {
+        let seen = self.formatted.fetch_add(1, Ordering::Relaxed) as usize;
+        let tokens = self.tokens.get().expect("tokens");
+        if let Some(&token) = tokens.get(seen + 1) {
+            let _ = self.frame_control.get().expect("frame control").offer(
+                ControlEvent::FailFromFrame {
+                    token,
+                    origin: ServerErrorOrigin::HandlerFailed,
+                },
+            );
+        }
+        ErrorReply::status_only(500)
+    }
+}
+
+#[test]
+fn a_stream_of_frame_control_posts_does_not_hold_a_due_drain_limit_back() {
+    let io = AsyncIo::open().expect("open AsyncIo");
+    let reposter = FailReposter::new();
+    let config = HttpServerConfig {
+        error_formatter: Arc::new(Arc::clone(&reposter)),
+        ..HttpServerConfig::default()
+    };
+    let mut rig = Rig::with_config(NoService, Arc::downgrade(&io), config);
+    reposter
+        .frame_control
+        .set(rig.source.frame_control_tx.clone())
+        .map_err(drop)
+        .expect("set frame control once");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let mut clients = Vec::new();
+    let mut slots = Vec::new();
+    for _ in 0..3 {
+        clients
+            .push(std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("connect"));
+        let (accepted, _) = listener.accept().expect("accept");
+        let mut state = rig.source.state.enter();
+        let slot = rig
+            .source
+            .on_accept_socket(&mut state, accepted.into())
+            .expect("accept the socket into the shard");
+        slots.push((slot, state.conns.get(slot).expect("connection").conn_gen));
+    }
+    // One visit classifies a request on each connection, which opens a stream on it.
+    for &slot in &slots {
+        post_request(&rig.source, slot);
+    }
+    rig.source.request(1);
+    let key = rig.frames.poll().expect("the posted requests were ignored");
+    DefaultExecutor::new().run(key);
+    let tokens: Vec<StreamToken> = {
+        let state = rig.source.state.enter();
+        slots
+            .iter()
+            .map(|&(slot, _)| {
+                let conn = state.conns.get(slot).expect("connection");
+                let gen_id = *conn.streams.keys().next().expect("a stream per connection");
+                StreamToken::new(u32::try_from(slot).expect("slot"), gen_id)
+            })
+            .collect()
+    };
+    reposter
+        .tokens
+        .set(tokens.clone())
+        .expect("set tokens once");
+    {
+        let mut state = rig.source.state.enter();
+        let at = state.clock.now() + Duration::from_secs(10);
+        state.drain_limit = Some(state.timeouts.arm(at, ShardTimer::DrainLimit).generation);
+    }
+    let first = ControlEvent::FailFromFrame {
+        token: tokens[0],
+        origin: ServerErrorOrigin::HandlerFailed,
+    };
+    assert!(
+        rig.source.frame_control_tx.offer(first).is_ok(),
+        "the frame control queue refused the first failure"
+    );
+    assert!(rig.barrier.begin_stop());
+    rig.clock.advance_by(Duration::from_secs(10));
+
+    rig.source.request(1);
+    // The request frames of the first visit are still queued ahead of the key.
+    let mut queued = Vec::new();
+    while let Some(frame) = rig.frames.poll() {
+        queued.push(frame);
+    }
+    let key = queued.pop().expect("the posted failure was ignored");
+    DefaultExecutor::new().run(key);
+
+    assert!(
+        rig.source.state.enter().escalated,
+        "the due drain limit waited for the stream of frame control posts"
+    );
+    assert_eq!(
+        reposter.formatted.load(Ordering::Relaxed),
+        1,
+        "the visit took frame control events posted after it began"
     );
 }

@@ -1910,3 +1910,7 @@ impl<H: HttpService> LatticeSource for QuicEndpointSource<H> {
         self.downstream.is_complete()
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/server_quic.rs"]
+mod tests;
