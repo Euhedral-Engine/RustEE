@@ -878,4 +878,5 @@ fn socket_topology(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/control_plane/lattice/tests.rs"]
 mod tests;

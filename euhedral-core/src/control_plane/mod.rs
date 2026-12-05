@@ -13,6 +13,7 @@ mod participation;
 mod placement;
 mod shard;
 #[cfg(test)]
+#[path = "../../tests/unit/control_plane/testing.rs"]
 pub(crate) mod testing;
 
 pub(crate) use cache::locality_allows;

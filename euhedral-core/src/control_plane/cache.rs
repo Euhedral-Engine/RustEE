@@ -859,6 +859,7 @@ fn chunk_size(config: &CacheConfig, layout: Option<&CpuCacheLayout>, smt_enabled
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/control_plane/cache/tests.rs"]
 mod tests;
 
 #[cfg(test)]

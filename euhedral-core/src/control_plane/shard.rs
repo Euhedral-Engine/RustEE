@@ -904,6 +904,7 @@ fn clear_clone(name: &str, clone: &ObjectClone, deadline: Instant) {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/control_plane/shard/tests.rs"]
 mod tests;
 
 #[cfg(test)]
