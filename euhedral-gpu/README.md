@@ -70,7 +70,8 @@ It builds on [`euhedral-core`](../euhedral-core) (frames), [`euhedral-graph`](..
 - **Retirement.**
   - A retirement is a completion point after the work submitted so far. The driver's callback fills a `RetireSlot`;
     whoever waits for the retirement reads the slot, and nothing polls for it. `arm_retirement_into(&slot)` arms one on an
-    owned `Stream` and returns its sequence number.
+    owned `Stream` and returns its sequence number. It gives no ticket, so it never releases values kept with
+    `Enqueue::keep`: a stream that keeps values uses `retire_into`.
   - **Device-error contract.** A retirement on the faulting stream or context gets **exactly one** status: `0` on success or
     the backend's non-zero device error status on a fault. A retirement that waits behind another lane's faulted marker may
     get none, and nothing looks for it: the user's health check (`LanePool::declare_dead`) ends the wait, and the slot then

@@ -218,8 +218,10 @@ pub trait Stream: Send + Sized + 'static {
     /// `Err(Invalid)`; it is never treated as already done.
     fn await_marker(&mut self, marker: Marker) -> Result<(), GpuError>;
 
-    /// Arms a retirement after the work submitted so far whose callback fills `slot`, and returns its number on this stream (a ticket's [`seq`](RetireTicket::seq)). A device
-    /// already observed poisoned fills the slot at once with [`POISONED_STATUS`]. If arming fails, nothing is armed.
+    /// Arms a retirement after the work submitted so far whose callback fills `slot`, and returns its number on this
+    /// stream (a ticket's [`seq`](RetireTicket::seq)). This gives no ticket, so it never releases values kept with
+    /// `Enqueue::keep`; a stream that keeps values uses [`retire_into`](crate::retire_into). A device already
+    /// observed poisoned fills the slot at once with [`POISONED_STATUS`]. If arming fails, nothing is armed.
     /// This is what [`retire_into`](crate::retire_into) uses.
     fn arm_retirement_into(&mut self, slot: &Arc<RetireSlot>) -> Result<u64, GpuError>;
 

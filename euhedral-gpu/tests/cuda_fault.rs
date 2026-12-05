@@ -77,13 +77,15 @@ fn a_device_fault_surfaces_through_confirm_retired_and_poisons_the_device() {
     })
     .unwrap();
     let after_poke = s[0].mark().unwrap();
-    s[1].await_marker(after_poke).unwrap();
+    // The retirement on the faulting stream is armed before the fault can land.
+    retirer.arm(s.remove(0));
+    s[0].await_marker(after_poke).unwrap();
     let continuations =
         Arc::new(WorkPool::unattached(retire_pool_spec::<CudaStream>(&pool, 1)).unwrap());
     let inbox = inbox::pool_inbox(&continuations);
     let confirmed = Arc::new(Mutex::new(Vec::new()));
     // Lane b's submitter travels with its continuation, which also tries to use the faulted device.
-    let b = s.remove(1);
+    let b = s.remove(0);
     assert!(
         retire_into(b, &continuations, None, {
             let confirmed = confirmed.clone();
@@ -100,7 +102,6 @@ fn a_device_fault_surfaces_through_confirm_retired_and_poisons_the_device() {
     );
 
     // The retirement on the faulting stream arrives once, with the device's error.
-    retirer.arm(s.remove(0));
     let mut settled = Vec::new();
     assert!(wait_until(Duration::from_secs(10), || {
         settled.extend(retirer.settled());

@@ -321,13 +321,17 @@ fn a_ticket_settles_only_on_the_stream_that_armed_it() {
     })
     .unwrap();
     let (b, a) = (s.remove(1), s.remove(0));
+    let b_id = b.id();
     retirer.arm(a);
     retirer.arm(b);
     gpu.run_until_idle();
-    let mut settled = retirer.settled();
+    let settled = retirer.settled();
     assert_eq!(settled.len(), 2);
-    let (b, ticket_b) = settled.pop().unwrap();
-    let (a, ticket_a) = settled.pop().unwrap();
+    let (mut b_side, mut a_side): (Vec<_>, Vec<_>) = settled
+        .into_iter()
+        .partition(|(stream, _)| stream.id() == b_id);
+    let (b, ticket_b) = b_side.pop().unwrap();
+    let (a, ticket_a) = a_side.pop().unwrap();
     s.extend([a, b]);
     assert_ne!(s[0].id(), s[1].id());
     assert_eq!(
