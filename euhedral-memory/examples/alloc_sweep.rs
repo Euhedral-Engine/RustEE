@@ -2,7 +2,7 @@
 //!
 //! `cargo run --release -p euhedral-memory --features cuda --example alloc_sweep [-- --quick]`
 //!
-//! Prints CSV tables: per method and size, alloc and free latency p50/p99 (µs) for pairs (alloc then free at
+//! Prints CSV tables: per method and size, alloc and free latency p50/p99 (us) for pairs (alloc then free at
 //! once: churn) and batches (K live, then all freed); the import of a CUDA VMM allocation into Vulkan; copy
 //! throughput; and whether a free or an allocation waits for unrelated busy device work.
 //!

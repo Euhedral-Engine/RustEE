@@ -570,7 +570,7 @@ impl LinuxResources {
 }
 
 /// The worst thermal state over the zones that declare a passive, hot or critical trip point.
-/// Within 5 °C of the passive trip is fair, at the passive trip serious, at the hot trip critical,
+/// Within 5 degC of the passive trip is fair, at the passive trip serious, at the hot trip critical,
 /// and at the critical trip emergency.
 fn thermal_severity(thermal: &Path) -> Option<ThermalSeverity> {
     let mut worst: Option<ThermalSeverity> = None;

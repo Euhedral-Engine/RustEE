@@ -140,7 +140,7 @@ pub(crate) fn parse(buffer: &[u8]) -> Option<Vec<Record>> {
     Some(records)
 }
 
-/// `windows:<kind>:g<group>=<mask>;…` over the nonzero affinities in group order.
+/// `windows:<kind>:g<group>=<mask>;...` over the nonzero affinities in group order.
 fn signature(kind: &str, groups: &[GroupAffinity]) -> Result<String, String> {
     let nonzero: BTreeMap<u16, u64> = groups
         .iter()

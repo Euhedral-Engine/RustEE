@@ -487,8 +487,8 @@ impl Shared {
 
 /// Polls resource usage and publishes smoothed pressure (upstream `ResourceMonitor`).
 ///
-/// Lifecycle: [`New`](MonitorState::New) → [`start`](Self::start) → `Running` ⇄ `Stopped` →
-/// [`close`](Self::close) → `Closed`. Dropping the monitor closes it.
+/// Lifecycle: [`New`](MonitorState::New) -> [`start`](Self::start) -> `Running` <-> `Stopped` ->
+/// [`close`](Self::close) -> `Closed`. Dropping the monitor closes it.
 ///
 /// The tick path takes no locks: lifecycle transitions use atomic CAS operations with
 /// `park`/`unpark` wakeups, each monitor owns its evaluation state behind a non-blocking
