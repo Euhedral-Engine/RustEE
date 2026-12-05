@@ -193,7 +193,7 @@ orderings, and deviate only for a genuine Java bug or a missing Rust equivalent.
 | `euhedral-core/src/generics/source_cell.rs` | 1 | `SourceCell`, `SourceGuard` |
 | `euhedral-core/src/generics/downstream_slot.rs` | 1 | `DownstreamSlot` |
 | `euhedral-core/src/generics/lattice.rs` | 1 | `LatticeReceiver::serialize` (default: run at once), used by the interceptor |
-| `euhedral-core/src/flow_control/vertex.rs`, `vertex/tests.rs` | 1 | the `Claim` token, the `wip` claim, action queue, `serialize`, installing and dropping its source |
+| `euhedral-core/src/flow_control/vertex.rs`, `tests/unit/flow_control/vertex/tests.rs` | 1 | the `Claim` token, the `wip` claim, action queue, `serialize`, installing and dropping its source |
 | `euhedral-graph/src/join.rs`, `src/sync.rs`, `tests/join_alloc.rs` | 2 | the re-armable `Join`; the loom shim; the allocation count |
 | `euhedral-graph/src/lanes.rs` | 3 | `LanePoolBuilder` |
 | `euhedral-graph/src/lane_source/mod.rs` | 3 | `LaneSubmit`, `Retired`, `LaneState`, `LaneWork`, `Outcome`, `LaneCx` |
@@ -351,7 +351,7 @@ impl DownstreamSlot {
 ### Task 1.4: The interceptor's `wip` claim, `serialize`, and the source it lets go
 
 **Files:**
-- Modify: `euhedral-core/src/flow_control/vertex.rs` (`UpstreamInterceptor`), `flow_control/upstream_queue.rs` (`Claim`; `UpstreamHandle` takes it), `vertex/tests.rs`
+- Modify: `euhedral-core/src/flow_control/vertex.rs` (`UpstreamInterceptor`), `flow_control/upstream_queue.rs` (`Claim`; `UpstreamHandle` takes it), `tests/unit/flow_control/vertex/tests.rs`
 
 **Interfaces:**
 - Consumes: `SourceCell` (1.2), `SetOnce` (1.1), `LatticeReceiver::serialize` (1.3), `MpscQueue`.
@@ -373,7 +373,7 @@ impl DownstreamSlot {
     - `identity: SetOnce<Weak<dyn LatticeSource>>`: the source's identity, never dereferenced. `pub fn has_upstream(&self, source: &Arc<dyn LatticeSource>) -> bool` replaces `upstream()`, whose only users are two tests;
     - when the interceptor finishes (`complete`, `on_complete`, `on_error`, after the existing `COMPLETE` CAS), it `serialize`s an action that takes the source out of the slot. For `complete`, the action also calls `source.complete()` before the drop.
 
-- [ ] **Step 1: Write the failing tests** in `vertex/tests.rs`.
+- [ ] **Step 1: Write the failing tests** in `tests/unit/flow_control/vertex/tests.rs`.
   - `serialize_runs_at_once_when_no_worker_holds_the_source`.
   - `serialize_runs_at_release_when_another_worker_holds_the_source`:
     1. thread A `try_acquire`s;

@@ -190,7 +190,7 @@ impl HotScope {
   - `euhedral-graph/src/{completions.rs,join.rs,sequencer.rs,stage_graph.rs}` (`add`, `arrive`/`abandon`,
     `register`/`finish`, `Run::{arrive, run_stage, submitted}`);
   - `euhedral-io/src/lib.rs` (`submit*`).
-- Test: `euhedral-core/src/control_plane/fragment/tests.rs`, `euhedral-graph/tests/lake.rs`
+- Test: `euhedral-core/tests/unit/control_plane/fragment/tests.rs`, `euhedral-graph/tests/lake.rs`
 
 **Interfaces:**
 - Consumes: `HotScope::enter`, `HotScope::leave` (1.1).
@@ -316,7 +316,7 @@ unsafe impl<T: Send> Sync for ClaimCell<T> {}
 
 **Files:**
 - Modify: `euhedral-core/src/ingest/downstream.rs`, `ingest/queue.rs`, `ingest/single_use.rs`
-- Test: `euhedral-core/src/ingest/queue/tests.rs`
+- Test: `euhedral-core/tests/unit/ingest/queue/tests.rs`
 
 **Interfaces:**
 - Consumes: `DownstreamSlot` (lane-source Part 1: `attach`, `receiver`, `complete`, `is_complete`; it has no
@@ -340,7 +340,7 @@ unsafe impl<T: Send> Sync for ClaimCell<T> {}
 
 **Files:**
 - Modify: `euhedral-core/src/ingest/queue.rs` (`QueueSource`)
-- Test: `euhedral-core/src/ingest/queue/tests.rs`
+- Test: `euhedral-core/tests/unit/ingest/queue/tests.rs`
 
 **Interfaces:**
 - Consumes: `ClaimCell` (2.1).
@@ -375,7 +375,7 @@ unsafe impl<T: Send> Sync for ClaimCell<T> {}
 
 ### Task 2.4: `clear` claims (C12's Java-bug deviation)
 
-**Files:** `euhedral-core/src/ingest/queue.rs`; test in `ingest/queue/tests.rs`.
+**Files:** `euhedral-core/src/ingest/queue.rs`; test in `tests/unit/ingest/queue/tests.rs`.
 
 **Interfaces:**
 - New field `clear_requested: AtomicBool`.
@@ -463,7 +463,7 @@ unsafe impl<T: Send> Sync for ClaimCell<T> {}
 ### Task 3.1: `StopWatch` and `BodyCost` as plain state of the worker (C2, C3)
 
 **Files:** `euhedral-core/src/utils/stop_watch.rs`, `control_plane/decision_tree.rs`, `control_plane/fragment.rs`; tests in
-`control_plane/decision_tree/tests.rs`, `control_plane/fragment/tests.rs` and `stop_watch.rs`.
+`tests/unit/control_plane/decision_tree/tests.rs`, `tests/unit/control_plane/fragment/tests.rs` and `stop_watch.rs`.
 
 **Interfaces:**
 - `StopWatch::{start, stop}` take `&mut self`; the fields are plain.
@@ -596,7 +596,7 @@ impl<T> Retired<T> {
 
 ### Task 4.3: Cache partitions under Java's `pLocks` (C4)
 
-**Files:** `euhedral-core/src/control_plane/cache.rs`; tests in `control_plane/cache/tests.rs`.
+**Files:** `euhedral-core/src/control_plane/cache.rs`; tests in `tests/unit/control_plane/cache/tests.rs`.
 
 **Interfaces:** `partitions: Box<[CachePadded<ClaimCell<Partition>>]>`; `try_hold` -> `try_claim`; `hold` (first touch,
 reset) loops on `try_claim` with `spin_wait` (lifecycle; allowed by its reason tag).
@@ -630,7 +630,7 @@ reset) loops on `try_claim` with `spin_wait` (lifecycle; allowed by its reason t
 ### Task 4.5: Routing states with Java's admission count, recycled (C6)
 
 **Files:** `euhedral-core/src/flow_control/vertex.rs` (module-level `allow(unsafe_code)` with a reason);
-`flow_control/vertex/tests.rs`.
+`tests/unit/flow_control/vertex/tests.rs`.
 
 **Interfaces:**
 - `RoutingState` gains `admission: AtomicI64` with `RETIRED = i64::MIN`, and
@@ -724,7 +724,7 @@ impl<T: Send> OneShotReceiver<T> {
 
 ### Task 5.2: `PipelineRunner::submit*` returns a one-shot (C14)
 
-**Files:** `euhedral-core/src/ingest/pipeline_runner.rs`, `pipeline_runner/tests.rs`.
+**Files:** `euhedral-core/src/ingest/pipeline_runner.rs`, `tests/unit/ingest/pipeline_runner/tests.rs`.
 
 **Interfaces:**
 - `submit`, `submit_seeded` and `submit_on` return `Result<OneShotReceiver<Outcome>, AdmissionClosed<I>>`.
@@ -1191,7 +1191,7 @@ pumps and hands over at most its own demand.
 
 ### Task 10.2: Lattice update state (C16, C17, C18)
 
-**Files:** `euhedral-core/src/control_plane/lattice.rs`, `lattice/tests.rs`.
+**Files:** `euhedral-core/src/control_plane/lattice.rs`, `tests/unit/control_plane/lattice/tests.rs`.
 
 **Interfaces:**
 - `closed`, `resetting`, `primed`, `rebalancing` and `ready` are `AtomicBool`; `version: AtomicI64`.
