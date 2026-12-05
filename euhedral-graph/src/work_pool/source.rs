@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use euhedral_core::frames::{FrameBox, TypedFrame};
 use euhedral_core::generics::{DownstreamSlot, LatticeReceiver, LatticeSource, SourceCell};
-use euhedral_data_structures::queues::{Consumer, Single};
+use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 
-use super::waiting::{Deferrable, Deferred};
+use super::waiting::{Deferrable, Deferred, Wait};
 use crate::clock::Clock;
 
 /// The user's readiness check: called with the partition index once per request, it hands `emit` each frame
@@ -20,34 +20,53 @@ struct Partition<F> {
     deferred: Deferred<F>,
 }
 
-/// Serves one partition of a [`WorkPool`](super::WorkPool) to the lattice. It stays attached for the pool's life.
-/// Thread safe.
+/// Serves one partition of a [`WorkPool`](super::WorkPool) to the lattice, and queues the work offered to it. It stays
+/// attached for the pool's life. Thread safe.
 pub struct WorkSource<F> {
     partition: usize,
+    streams: usize,
     downstream: DownstreamSlot,
     clock: Clock,
     readiness: Option<Arc<Readiness<F>>>,
+    producer: Producer<TypedFrame<F>, Multi>,
     state: SourceCell<Partition<F>>,
 }
 
 impl<F: Deferrable> WorkSource<F> {
     pub(super) fn new(
         partition: usize,
-        incoming: Consumer<TypedFrame<F>, Single>,
+        chunk_size: usize,
         streams: usize,
         clock: Clock,
         readiness: Option<Arc<Readiness<F>>>,
     ) -> Self {
+        let queue = MpscQueue::new(chunk_size);
         Self {
             partition,
+            streams,
             downstream: DownstreamSlot::new(),
             clock,
             readiness,
+            producer: queue.producer(),
             state: SourceCell::new(Partition {
-                incoming,
+                incoming: queue.consumer(),
                 deferred: Deferred::new(streams),
             }),
         }
+    }
+
+    /// Queues `frame` on this partition. Hands it back untouched when the source is complete or the frame waits on a
+    /// stream the pool does not have.
+    pub(super) fn offer(&self, frame: TypedFrame<F>) -> Result<(), TypedFrame<F>> {
+        if self.downstream.is_complete() {
+            return Err(frame);
+        }
+        if let Some(Wait::Stream { stream, .. }) = frame.wait()
+            && stream >= self.streams
+        {
+            return Err(frame);
+        }
+        self.producer.offer(frame)
     }
 
     /// One visit: hands `out` up to `demand` frames, and reports how many.

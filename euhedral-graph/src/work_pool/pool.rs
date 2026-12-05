@@ -1,4 +1,4 @@
-//! The pool: every partition's queue and waiting heaps, the sources that serve them, and the shared frame pool.
+//! The pool: the sources that own each partition's work, and the shared frame pool.
 
 use std::error::Error;
 use std::fmt;
@@ -10,10 +10,9 @@ use euhedral_core::generics::{FrameSink, LatticeSource, SourceCell};
 use euhedral_core::impls::{DEFAULT_CAPACITY, FrameFactory, FrameManager, Recycler};
 use euhedral_data_structures::pool::PoolCapacityError;
 use euhedral_data_structures::queues::queue_utils::{MAX_SIZE, unsigned_multiply_high};
-use euhedral_data_structures::queues::{MpscQueue, Multi, Producer};
 
 use super::source::{Readiness, WorkSource};
-use super::waiting::{Deferrable, Wait};
+use super::waiting::Deferrable;
 use crate::clock::Clock;
 
 /// Frames per queue chunk unless [`WorkPoolSpec::with_chunk_size`] says otherwise.
@@ -170,9 +169,7 @@ impl<D: 'static, F: Deferrable> FramePool<D, F> {
 /// cleanup runs. [`complete`](Self::complete) refuses all further work. Frames still held after the pool is complete stay
 /// until it is dropped, and nothing of them runs. Thread safe.
 pub struct WorkPool<D, F> {
-    producers: Box<[Producer<TypedFrame<F>, Multi>]>,
     sources: Box<[Arc<WorkSource<F>>]>,
-    streams: usize,
     frames: FramePool<D, F>,
 }
 
@@ -202,25 +199,18 @@ impl<D: 'static, F: Deferrable> WorkPool<D, F> {
         let chunk_size = spec.chunk_size;
         let frames = FramePool::new(spec.frame_capacity, spec.make_factory)
             .map_err(WorkPoolError::FrameCapacity)?;
-        let (producers, sources) = (0..spec.partitions)
+        let sources = (0..spec.partitions)
             .map(|partition| {
-                let queue = MpscQueue::new(chunk_size);
-                let source = WorkSource::new(
+                Arc::new(WorkSource::new(
                     partition,
-                    queue.consumer(),
+                    chunk_size,
                     spec.streams,
                     spec.clock.clone(),
                     spec.readiness.clone(),
-                );
-                (queue.producer(), Arc::new(source))
+                ))
             })
-            .unzip::<_, _, Vec<_>, Vec<_>>();
-        Ok(Self {
-            producers: producers.into(),
-            sources: sources.into(),
-            streams: spec.streams,
-            frames,
-        })
+            .collect();
+        Ok(Self { sources, frames })
     }
 
     /// The source of each partition, in partition order.
@@ -236,18 +226,10 @@ impl<D: 'static, F: Deferrable> WorkPool<D, F> {
     /// Queues `frame` on `partition`. Hands it back untouched, running nothing on it, when the pool is complete, the
     /// partition does not exist, or the frame waits on a stream the pool does not have.
     pub fn offer(&self, partition: usize, frame: TypedFrame<F>) -> Result<(), TypedFrame<F>> {
-        let Some(source) = self.sources.get(partition) else {
-            return Err(frame);
-        };
-        if source.is_complete() {
-            return Err(frame);
+        match self.sources.get(partition) {
+            Some(source) => source.offer(frame),
+            None => Err(frame),
         }
-        if let Some(Wait::Stream { stream, .. }) = frame.wait()
-            && stream >= self.streams
-        {
-            return Err(frame);
-        }
-        self.producers[partition].offer(frame)
     }
 
     /// Queues `frame` on the partition its routing hash picks: the high half of the hash times N. Hands it back
@@ -276,7 +258,6 @@ impl<D, F> fmt::Debug for WorkPool<D, F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WorkPool")
             .field("partitions", &self.sources.len())
-            .field("streams", &self.streams)
             .finish_non_exhaustive()
     }
 }
