@@ -22,7 +22,7 @@ use euhedral_core::generics::{
 };
 use euhedral_core::impls::FrameManager;
 use euhedral_data_structures::collections::Slab;
-use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
+use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, QueuedBatch, Single};
 use euhedral_graph::clock::Clock;
 use euhedral_hashing::hasher_api::mix_with_zero_check;
 use euhedral_io::{
@@ -32,7 +32,6 @@ use euhedral_io::{
 #[cfg(feature = "tls")]
 use euhedral_io::{KtlsSock, TlsRecordType, TlsRecvDone};
 
-use crate::drain::Drain;
 use crate::error::{
     ErrorReply, ErrorReplyContext, ServerErrorOrigin, StreamAbortReason, invoke_error_formatter,
 };
@@ -768,8 +767,8 @@ impl<H: HttpService> ConnGroupSource<H> {
         // A visit takes the events queued when it starts and the timeouts due by then, so a stream of posts
         // cannot hold a timeout back. What is left waits for the next visit.
         let started = state.clock.now();
-        let mut control = Drain::of(&state.control_rx);
-        let mut frame_control = Drain::of(&state.frame_control_rx);
+        let mut control = QueuedBatch::of(&state.control_rx);
+        let mut frame_control = QueuedBatch::of(&state.frame_control_rx);
 
         let mut touched: Vec<usize> = Vec::new();
         // 1. Drain non-refusable ControlInbox events first.

@@ -646,6 +646,37 @@ rust_test(
 )
 
 rust_test(
+    name = "queued_batch_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_name = "queued_batch",
+    crate_root = "tests/queued_batch.rs",
+    deps = [
+        "//euhedral-hashing:euhedral_hashing",
+        ":euhedral_data_structures",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/queued_batch.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
     name = "spsc_queue_test",
     compile_data = glob(
         [

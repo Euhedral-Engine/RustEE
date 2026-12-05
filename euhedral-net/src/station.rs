@@ -31,11 +31,10 @@ use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame
 use euhedral_core::generics::{
     DownstreamSlot, KeySlot, LatticeReceiver, LatticeSource, SourceCell,
 };
-use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
+use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, QueuedBatch, Single};
 use euhedral_graph::clock::Clock;
 use euhedral_hashing::hasher_api::mix_with_zero_check;
 
-use crate::drain::Drain;
 use crate::timeouts::{Timeouts, Timer};
 
 /// Derives a non-zero per-station hash from the owner's allocation address.
@@ -65,7 +64,7 @@ struct Inbox<E> {
 /// The bounds of one visit of the key.
 struct Visit {
     now: Instant,
-    queued: Drain,
+    queued: QueuedBatch,
 }
 
 /// The inbox, the key and the downstream of one source.
@@ -127,7 +126,7 @@ impl<T: Drive> Station<T> {
         let now = self.clock.now();
         Visit {
             now,
-            queued: Drain::of(&inbox.events),
+            queued: QueuedBatch::of(&inbox.events),
         }
     }
 

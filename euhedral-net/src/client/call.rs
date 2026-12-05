@@ -1335,6 +1335,7 @@ enum CallPhase {
     },
     WaitingRetry {
         attempt: u32,
+        timer: Timer,
     },
     Finished,
 }
@@ -6611,7 +6612,8 @@ impl<P: RetryPolicy> ClientActor<P> {
             );
             return;
         };
-        self.station
+        let timer = self
+            .station
             .arm(fire_at, |_| ClientEvent::RetryBackoffFired {
                 call_id,
                 attempt: next_attempt,
@@ -6619,7 +6621,10 @@ impl<P: RetryPolicy> ClientActor<P> {
         if let Some(call) = state.calls.get_mut(&call_id) {
             call.phase = CallPhase::WaitingRetry {
                 attempt: next_attempt,
+                timer,
             };
+        } else {
+            self.station.cancel(timer);
         }
     }
 
@@ -6757,7 +6762,9 @@ impl<P: RetryPolicy> ClientActor<P> {
                     self.drive_h3_connection(state, family, handle);
                 }
             }
-            CallPhase::WaitingRetry { .. } => {}
+            CallPhase::WaitingRetry { timer, .. } => {
+                self.station.cancel(timer);
+            }
         }
 
         if matches!(err, NetError::Canceled) {
