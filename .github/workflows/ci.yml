@@ -109,6 +109,7 @@ jobs:
           /usr/bin/python3 -I scripts/ci/test_workflow_twins.py
           /usr/bin/python3 -I scripts/ci/test_changelog_index.py
           /usr/bin/python3 -I scripts/ci/test_device_check.py
+          /usr/bin/python3 -I scripts/ci/test_device_binaries.py
           /usr/bin/python3 -I scripts/ci/test_check_vendored_module.py
           /usr/bin/python3 -I scripts/ci/test_publish_wiki.py
           /usr/bin/python3 -I scripts/ci/test_merge_push.py
@@ -222,6 +223,37 @@ jobs:
               *" $crate "*) cargo doc --no-deps -p "$crate" --features cuda ;;
             esac
           done
+
+      # Each distinct package set, profile, feature set and RUSTFLAGS is its own build, so every later step would compile
+      # its own. This step builds each once, with the arguments the steps below use, and those only run the test binaries.
+      - name: Build the test binaries once (github)
+        env:
+          CORE: ${{ needs.changes.outputs.euhedral_core }}
+          DATA_STRUCTURES: ${{ needs.changes.outputs.euhedral_data_structures }}
+          GRAPH: ${{ needs.changes.outputs.euhedral_graph }}
+          IO: ${{ needs.changes.outputs.euhedral_io }}
+          MEMORY: ${{ needs.changes.outputs.euhedral_memory }}
+          GPU: ${{ needs.changes.outputs.euhedral_gpu }}
+        run: |
+          read -ra affected <<<"$AFFECTED"
+          cargo test "${affected[@]}" --no-run
+          if [ "$CORE" != true ]; then cargo test -p euhedral-core --test lock_scanner --no-run; fi
+          if [ "$IO" = true ] && [ "$RUNNER_OS" = Windows ]; then cargo test -p euhedral-io --lib --no-run; fi
+          if [ "$CORE" = true ]; then cargo test --release -p euhedral-core --lib --no-run; fi
+          if [ "$GRAPH" = true ]; then cargo test --release -p euhedral-graph --lib --no-run; fi
+          if [ "$RUNNER_OS" = Linux ]; then
+            for crate in euhedral-data-structures euhedral-graph euhedral-gpu; do
+              case "$crate" in
+                euhedral-data-structures) selected=$DATA_STRUCTURES ;;
+                euhedral-graph) selected=$GRAPH ;;
+                euhedral-gpu) selected=$GPU ;;
+              esac
+              if [ "$selected" = true ]; then RUSTFLAGS="--cfg loom" cargo test -p "$crate" --release --lib --no-run; fi
+            done
+            if [ "$GPU" = true ]; then cargo test -p euhedral-gpu --release --lib --features fake --no-run; fi
+          fi
+          if [ "$MEMORY" = true ]; then cargo test -p euhedral-memory --features cuda --no-run; fi
+          if [ "$GPU" = true ]; then cargo test -p euhedral-gpu --features cuda --no-run; fi
 
       - name: Test
         run: |

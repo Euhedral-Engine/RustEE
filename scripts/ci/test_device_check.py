@@ -17,7 +17,7 @@ def tests_dir(*names):
     return d
 
 
-RAN = "     Running tests/cuda.rs (target/debug/deps/cuda-1)\ntest a ... ok\n"
+RAN = "     Running unittests src/lib.rs (target/debug/deps/lib-1)\n     Running tests/cuda.rs (target/debug/deps/cuda-1)\ntest a ... ok\n"
 
 
 class DeviceCheck(unittest.TestCase):
@@ -41,7 +41,12 @@ class DeviceCheck(unittest.TestCase):
 
     def test_a_log_with_no_device_test_fails(self):
         problems, _ = device_check.check("", tests_dir("cuda"))
-        self.assertEqual(len(problems), 1)
+        self.assertEqual(len(problems), 2)
+
+    def test_a_run_without_the_library_unit_tests_fails(self):
+        log = RAN.replace("     Running unittests src/lib.rs (target/debug/deps/lib-1)\n", "")
+        problems, _ = device_check.check(log, tests_dir("cuda"))
+        self.assertEqual(problems, ["the library's unit-test binary (src/lib.rs) did not run"])
 
 
 if __name__ == "__main__":

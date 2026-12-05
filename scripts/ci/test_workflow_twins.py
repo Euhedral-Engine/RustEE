@@ -18,6 +18,7 @@ import glob
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import unittest
@@ -76,6 +77,56 @@ def shared(doc, job):
         for s in steps(doc, job)
         if "uses" not in s and not forge_only(s)
     ]
+
+
+BUILD_ENV = re.compile(r"RUSTFLAGS|RUSTC\w*|RUSTDOC\w*|CARGO_\w+")
+
+
+def cargo_test_sets(step, no_run, expand_loops=False, job_env=None):
+    """The (command, build set) of each `cargo test` in the step that has `--no-run` (or has not, when `no_run` is
+    false). A build set is the profile, the variables that change a build (the job's, the step's and the command's own:
+    RUSTFLAGS, CARGO_*, RUSTC*), packages, features and test targets: what cargo keys a build on."""
+    text = step.get("run", "")
+    if expand_loops:
+        # `for crate in A B; do ... done` becomes one copy of the body per crate.
+        def copies(m):
+            return "\n".join(m[2].replace("$crate", crate) for crate in m[1].split())
+        text = re.sub(r"for crate in ([^;\n]+); do\n(.*?)\n\s*done", copies, text, flags=re.DOTALL)
+    found = []
+    for command in re.split(r"[;\n]|\|\|", text):
+        if "cargo test" not in command:
+            continue
+        before, after = command.split("cargo test", 1)
+        args = shlex.split(after)
+        args = args[:args.index("--")] if "--" in args else args
+        if ("--no-run" in args) != no_run:
+            continue
+        variables = {**(job_env or {}), **step.get("env", {})}
+        for word in shlex.split(before):
+            if "=" in word:
+                name, value = word.split("=", 1)
+                variables[name] = value
+        build = {"profile": "dev", "env": tuple(sorted((k, str(v)) for k, v in variables.items() if BUILD_ENV.fullmatch(k))),
+                 "packages": [], "features": [], "targets": []}
+        taking = {"-p": "packages", "--package": "packages", "--features": "features", "--test": "targets"}
+        args_iter = iter(args)
+        for arg in args_iter:
+            if arg in taking:
+                build[taking[arg]].append(next(args_iter))
+            elif arg == "--release":
+                build["profile"] = "release"
+            elif arg == "--lib":
+                build["targets"].append("lib")
+            elif arg == "--doc":
+                build["targets"].append("doc")
+            elif arg.startswith("--message-format="):
+                continue
+            elif arg == "${affected[@]}":
+                build["packages"].append("affected")
+            elif arg.startswith("-") and arg != "--no-run":
+                raise AssertionError(f"unknown cargo test argument {arg!r} in `{command.strip()}`")
+        found.append((command.strip(), tuple((k, v if isinstance(v, (str, tuple)) else tuple(sorted(v))) for k, v in sorted(build.items()))))
+    return found
 
 
 def runs(doc, job):
@@ -337,7 +388,7 @@ class Twins(unittest.TestCase):
         for doc in (GITEA, GITHUB):
             text = "\n".join(runs(doc, "changes"))
             for test in ["test_affected", "test_miri_build", "test_workflow_twins", "test_changelog_index",
-                         "test_device_check", "test_check_vendored_module", "test_publish_wiki", "test_merge_push"]:
+                         "test_device_check", "test_device_binaries", "test_check_vendored_module", "test_publish_wiki", "test_merge_push"]:
                 self.assertIn(f"scripts/ci/{test}.py", text)
 
     def test_a_push_diffs_against_the_commit_before_it(self):
@@ -868,10 +919,10 @@ class Gitea(unittest.TestCase):
         self.assertNotIn("device", GITHUB["jobs"])
         for crate in ("euhedral-memory", "euhedral-gpu"):
             key = crate.replace("-", "_")
-            step = next(s for s in device["steps"] if f"-p {crate} --features cuda" in s.get("run", ""))
+            step = next(s for s in device["steps"] if f"device_binaries.py run" in s.get("run", "") and crate in s["run"])
             self.assertEqual(step["if"], f"needs.changes.outputs.{key} == 'true'")
             self.assertIn("set -o pipefail", step["run"])
-            self.assertIn(f"cargo test -p {crate} --features cuda -- --nocapture 2>&1 | tee device-{crate}.log", step["run"])
+            self.assertIn(f"{crate} 2>&1 | tee device-{crate}.log", step["run"])
             self.assertIn(f"device_check.py device-{crate}.log {crate}/tests", step["run"])
         # The workspace job never runs the device tests: it has no card, and a skip there would pass.
         for run in runs(GITEA, "workspace"):
@@ -1140,6 +1191,63 @@ class Gitea(unittest.TestCase):
         later = "\n".join(s.get("run", "") for s in job_steps[names.index(build_step) + 1:])
         self.assertEqual(sorted(set(re.findall(r"--features (\w+)", later))), ["cuda", "fake"])
 
+    def test_every_test_step_runs_a_build_the_build_step_made(self):
+        # Cargo keeps one build per package set, profile, feature set, RUSTFLAGS and target selection, so a step whose
+        # set the build step did not make would compile it again.
+        for doc, job, build_step in ((GITEA, "workspace", "Build the test binaries once (gitea)"),
+                                     (GITHUB, "workspace", "Build the test binaries once (github)"),
+                                     (GITEA, "windows-workspace", "Build the test binaries once (gitea)")):
+            job_steps = steps(doc, job)
+            names = [s.get("name") for s in job_steps]
+            built = {k for _, k in cargo_test_sets(job_steps[names.index(build_step)], True, expand_loops=True, job_env=doc["jobs"][job].get("env"))}
+            self.assertTrue(built, job)
+            # Gitea's workspace job is Linux only: a step for Windows alone never runs there.
+            later = [s for s in job_steps[names.index(build_step) + 1:]
+                     if not (doc is GITEA and job == "workspace" and "runner.os == 'Windows'" in s.get("if", ""))]
+            ran = [(c, k) for s in later for c, k in cargo_test_sets(s, False, job_env=doc["jobs"][job].get("env"))]
+            self.assertTrue(ran, job)
+            for command, key in ran:
+                self.assertIn(key, built, f"{job}: `{command}` would build a set the build step did not")
+
+    def test_the_device_job_runs_the_workspace_jobs_cuda_binaries_and_builds_none(self):
+        # The workspace job uploads the `--features cuda` test binaries from the build step's own build; the device job
+        # downloads and runs them. Only doctests (rustdoc, not a test binary) are run through cargo there.
+        workspace = steps(GITEA, "workspace")
+        names = [s.get("name") for s in workspace]
+        env = GITEA["jobs"]["workspace"].get("env")
+        build = cargo_test_sets(workspace[names.index("Build the test binaries once (gitea)")], True, expand_loops=True, job_env=env)
+        collect = workspace[names.index("Collect the device test binaries (gitea)")]
+        built = {k for _, k in build}
+        for crate in ("euhedral-memory", "euhedral-gpu"):
+            sets = [k for _, k in cargo_test_sets(collect, True, job_env=env)]
+            wanted = (("env", ()), ("features", ("cuda",)), ("packages", (crate,)), ("profile", "dev"), ("targets", ()))
+            self.assertIn(wanted, sets)
+            self.assertIn(wanted, built)
+        upload = workspace[names.index("Upload the device test binaries (gitea)")]
+        device = GITEA["jobs"]["device"]
+        self.assertIn("workspace", device["needs"])
+        download = next(s for s in device["steps"] if s.get("name") == "Download the device test binaries (gitea)")
+        self.assertEqual(download["with"]["name"], upload["with"]["name"])
+        self.assertEqual(upload["with"]["path"], download["with"]["path"] + "/device-tests.tar.zst")
+        self.assertEqual(upload["with"]["retention-days"], 1)
+        # It runs no cargo at all: a toolchain install, a doctest or a build would compile on the card's grant.
+        for command in runs(GITEA, "device"):
+            self.assertNotRegex(command, r"\bcargo\b|\bmise\b|\brustup\b")
+        runs_text = "\n".join(runs(GITEA, "device"))
+        for crate in ("euhedral-memory", "euhedral-gpu"):
+            self.assertIn(f'scripts/ci/device_binaries.py run "$RUNNER_TEMP/device-tests.tar.zst" {crate}', runs_text)
+
+    def test_a_test_step_with_a_build_variable_the_build_step_lacks_is_a_different_build(self):
+        build = {"run": "cargo test -p euhedral-core --no-run"}
+        plain = {"run": "cargo test -p euhedral-core"}
+        built = {k for _, k in cargo_test_sets(build, True)}
+        self.assertEqual({k for _, k in cargo_test_sets(plain, False)}, built)
+        for name in ("RUSTFLAGS", "CARGO_PROFILE_DEV_DEBUG", "CARGO_BUILD_TARGET", "RUSTC_WRAPPER"):
+            self.assertFalse({k for _, k in cargo_test_sets({**plain, "env": {name: "x"}}, False)} <= built, name)
+            self.assertFalse({k for _, k in cargo_test_sets(plain, False, job_env={name: "x"})} <= built, name)
+            self.assertFalse({k for _, k in cargo_test_sets({"run": f"{name}=x cargo test -p euhedral-core"}, False)} <= built, name)
+        self.assertEqual({k for _, k in cargo_test_sets({**plain, "env": {"RUST_BACKTRACE": "1"}}, False)}, built)
+
     def test_both_lint_jobs_build_the_docs_with_warnings_as_errors(self):
         for doc in (GITEA, GITHUB):
             step = next(s for s in steps(doc, "lint") if s.get("name") == "Rustdoc")
@@ -1247,13 +1355,10 @@ done
         self.assertLessEqual(used, allowed)
 
     def test_the_toolchain_steps_export_mise_to_the_later_steps(self):
-        for job in ("workspace", "device"):
+        for job in ("workspace",):
             step = next(s for s in steps(GITEA, job) if s.get("name") == "Install the toolchain pinned in mise.toml (gitea)")
             for needle in ("mise install rust", "GITHUB_ENV", "GITHUB_PATH", "RUSTUP_TOOLCHAIN", "CARGO_HOME"):
                 self.assertIn(needle, step["run"], job)
-        # And both copies are the same text.
-        a, b = (next(s for s in steps(GITEA, j) if "mise.toml (gitea)" in s.get("name", "")) for j in ("workspace", "device"))
-        self.assertEqual(a["run"], b["run"])
 
 
 # forge's C7 (build/scripts/check-repo.sh), copied: the bazel label has no token to fetch the script, so the `bazel` job runs
