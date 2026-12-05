@@ -5,7 +5,7 @@
 # workspace job's Windows leg, with the tests and the Windows-only steps, and the Bazel test on windows_x86_64; the format,
 # lint, lock-scanner and release stress steps are Linux-only, which proves them, and one VM runs its steps one after another
 # inside 30 minutes) and a run on a push to main. What the GitHub one has and this lacks: the Windows matrix leg, the
-# `bazel-windows` job (this file's `windows-bazel`), rust-cache, and the manual run's `only_os`.
+# `bazel-windows` job (this file's `windows-bazel`), and rust-cache.
 #
 # A push to main that is the merge commit of a merged pull request is not run again: `changes` checks first
 # (scripts/ci/merge_push.py: the forge names it, it adds nothing to its parents, the pull request head passed `ci-ok`),
@@ -31,11 +31,6 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
-    inputs:
-      base_ref:
-        description: Branch to compare with, to run what a pull request against it would run (empty runs everything)
-        type: string
-        default: ""
 
 # A push to a pull request aborts the run it supersedes (one group per pull request). Every other run has a group of its
 # own, its commit, so a push to main is never replaced by a newer one: each push is diffed only against its own `before`,
@@ -82,6 +77,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       # Decides, before anything is installed, whether this push only merges a pull request that passed CI (the forge names
@@ -126,14 +122,14 @@ jobs:
       - name: Test the scripts
         if: steps.merge.outputs.skip != 'true'
         run: |
-          python3 scripts/ci/test_affected.py
-          python3 scripts/ci/test_miri_build.py
-          python3 scripts/ci/test_workflow_twins.py
-          python3 scripts/ci/test_changelog_index.py
-          python3 scripts/ci/test_device_check.py
-          python3 scripts/ci/test_check_vendored_module.py
-          python3 scripts/ci/test_publish_wiki.py
-          python3 scripts/ci/test_merge_push.py
+          /usr/bin/python3 -I scripts/ci/test_affected.py
+          /usr/bin/python3 -I scripts/ci/test_miri_build.py
+          /usr/bin/python3 -I scripts/ci/test_workflow_twins.py
+          /usr/bin/python3 -I scripts/ci/test_changelog_index.py
+          /usr/bin/python3 -I scripts/ci/test_device_check.py
+          /usr/bin/python3 -I scripts/ci/test_check_vendored_module.py
+          /usr/bin/python3 -I scripts/ci/test_publish_wiki.py
+          /usr/bin/python3 -I scripts/ci/test_merge_push.py
 
       - name: Compute the affected crates
         id: affected
@@ -141,25 +137,19 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
-          BASE_INPUT: ${{ inputs.base_ref }}
           BEFORE: ${{ github.event.before }}
         run: |
           case "$EVENT" in
             # Against the merge base with the PR's base branch, which is not always main (stacked PRs).
-            pull_request) python3 scripts/ci/affected.py --base "origin/$BASE_REF" --head HEAD --merge-base --github-output "$GITHUB_OUTPUT" ;;
+            pull_request) /usr/bin/python3 -I scripts/ci/affected.py --base "origin/$BASE_REF" --head HEAD --merge-base --github-output "$GITHUB_OUTPUT" ;;
             # A push to main (Gitea's twin of this file runs on it): against the commit main was at before the push.
             push)
               if [ -n "$BEFORE" ] && [ "${BEFORE#0000}" = "$BEFORE" ]; then
-                python3 scripts/ci/affected.py --base "$BEFORE" --head HEAD --github-output "$GITHUB_OUTPUT"
+                /usr/bin/python3 -I scripts/ci/affected.py --base "$BEFORE" --head HEAD --github-output "$GITHUB_OUTPUT"
               else
-                python3 scripts/ci/affected.py --all --github-output "$GITHUB_OUTPUT"
+                /usr/bin/python3 -I scripts/ci/affected.py --all --github-output "$GITHUB_OUTPUT"
               fi ;;
-            *)
-              if [ -n "$BASE_INPUT" ]; then
-                python3 scripts/ci/affected.py --base "origin/$BASE_INPUT" --head HEAD --merge-base --github-output "$GITHUB_OUTPUT"
-              else
-                python3 scripts/ci/affected.py --all --github-output "$GITHUB_OUTPUT"
-              fi ;;
+            *) /usr/bin/python3 -I scripts/ci/affected.py --all --github-output "$GITHUB_OUTPUT" ;;
           esac
 
       # A failed job stops the rest of the run at once: the run's other jobs are cancelled, which frees their queue places
@@ -182,6 +172,8 @@ jobs:
       ARBITER_EST: "120"
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: actionlint (gitea)
         run: |
@@ -213,6 +205,8 @@ jobs:
       AFFECTED: ${{ needs.changes.outputs.args }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       # mise installs the toolchain; the later steps get its environment (rustup's directories, its toolchain) and its
       # directories on PATH through the files the runner reads between steps.
@@ -247,6 +241,34 @@ jobs:
 
       - name: Clippy (production libraries, no dev features)
         run: cargo clippy --workspace --lib -- -D warnings
+
+      # Each distinct package set, profile, feature set and RUSTFLAGS is its own build, so every later step would compile
+      # its own. This step builds each once, with the arguments the steps below use, and those only run the test binaries
+      # (clippy's check builds are a separate kind, made by the steps above).
+      - name: Build the test binaries once (gitea)
+        env:
+          CORE: ${{ needs.changes.outputs.euhedral_core }}
+          DATA_STRUCTURES: ${{ needs.changes.outputs.euhedral_data_structures }}
+          GRAPH: ${{ needs.changes.outputs.euhedral_graph }}
+          MEMORY: ${{ needs.changes.outputs.euhedral_memory }}
+          GPU: ${{ needs.changes.outputs.euhedral_gpu }}
+        run: |
+          read -ra affected <<<"$AFFECTED"
+          cargo test "${affected[@]}" --no-run
+          if [ "$CORE" != true ]; then cargo test -p euhedral-core --test lock_scanner --no-run; fi
+          if [ "$CORE" = true ]; then cargo test --release -p euhedral-core --lib --no-run; fi
+          if [ "$GRAPH" = true ]; then cargo test --release -p euhedral-graph --lib --no-run; fi
+          for crate in euhedral-data-structures euhedral-graph euhedral-gpu; do
+            case "$crate" in
+              euhedral-data-structures) selected=$DATA_STRUCTURES ;;
+              euhedral-graph) selected=$GRAPH ;;
+              euhedral-gpu) selected=$GPU ;;
+            esac
+            if [ "$selected" = true ]; then RUSTFLAGS="--cfg loom" cargo test -p "$crate" --release --lib --no-run; fi
+          done
+          if [ "$GPU" = true ]; then cargo test -p euhedral-gpu --release --lib --features fake --no-run; fi
+          if [ "$MEMORY" = true ]; then cargo test -p euhedral-memory --features cuda --no-run; fi
+          if [ "$GPU" = true ]; then cargo test -p euhedral-gpu --features cuda --no-run; fi
 
       - name: Test
         run: |
@@ -338,6 +360,8 @@ jobs:
       LINT_CRATES: ${{ needs.changes.outputs.lint_crates }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install the toolchain pinned in mise.toml (gitea)
         run: |
@@ -392,6 +416,13 @@ jobs:
             esac
           done
 
+      # An unresolved link or a bad doc attribute is an error here (the doc lints are not clippy's).
+      - name: Rustdoc
+        if: runner.os == 'Linux'
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --workspace
+
       - name: Cancel the run (gitea)
         if: failure()
         env:
@@ -401,8 +432,8 @@ jobs:
         run: |
           curl -fsS --max-time 30 -X POST -H "Authorization: token $GITEA_TOKEN" "$RUN_URL/cancel"
 
-  # A lint-only change still compiles on Windows (no clippy, no tests there): a stray doc comment in a Windows-only file is
-  # a parse error that Linux never sees.
+  # A lint-only change is linted on Windows too, natively (no tests there): Windows-only code, and a stray doc comment in a
+  # Windows-only file, are never seen by the Linux run.
   windows-check:
     needs: changes
     if: needs.changes.outputs.lint_any == 'true'
@@ -415,6 +446,8 @@ jobs:
       LINT_CRATES: ${{ needs.changes.outputs.lint_crates }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install the toolchain pinned in mise.toml (gitea)
         run: |
@@ -422,13 +455,13 @@ jobs:
           mise exec -- rustc --version
           mise exec -- cargo --version
 
-      - name: Check
+      - name: Clippy
         run: |
           read -ra packages <<<"$LINT_PACKAGES"
-          mise exec -- cargo check "${packages[@]}" --all-targets
+          mise exec -- cargo clippy "${packages[@]}" --all-targets -- -D warnings
           for crate in euhedral-memory euhedral-gpu; do
             case " $LINT_CRATES " in
-              *" $crate "*) mise exec -- cargo check -p "$crate" --all-targets --features cuda ;;
+              *" $crate "*) mise exec -- cargo clippy -p "$crate" --all-targets --features cuda -- -D warnings ;;
             esac
           done
 
@@ -465,6 +498,8 @@ jobs:
       EUHEDRAL_NVRTC_DIR: ${{ vars.EUHEDRAL_NVRTC_DIR }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install the toolchain pinned in mise.toml (gitea)
         run: |
@@ -529,6 +564,8 @@ jobs:
       MATRIX: ${{ needs.changes.outputs.miri_matrix }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       # mise installs the toolchain; the later steps get its environment (rustup's directories, its toolchain) and its
       # directories on PATH through the files the runner reads between steps.
@@ -626,6 +663,8 @@ jobs:
       COMMANDS: ${{ matrix.commands }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       # mise installs the toolchain; the later steps get its environment (rustup's directories, its toolchain) and its
       # directories on PATH through the files the runner reads between steps.
@@ -893,6 +932,8 @@ jobs:
       GPU: ${{ needs.changes.outputs.euhedral_gpu }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install the toolchain pinned in mise.toml (gitea)
         run: |
@@ -951,6 +992,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Bazel is the version in .bazelversion (gitea)
         run: |

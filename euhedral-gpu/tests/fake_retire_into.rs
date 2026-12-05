@@ -362,7 +362,7 @@ fn a_retirement_released_by_the_declaration_confirms_as_declared_dead() {
 fn a_shared_lane_confirms_a_declared_dead_release_as_failed() {
     let gpu = FakeGpu::new();
     let lanes = open_shared_lanes(&gpu, &[("a", StreamOptions::default())]).unwrap();
-    let lane = lanes.pool.lane(LaneId(0));
+    let lane = lanes.pool.lane(LaneId(0)).unwrap();
     assert_eq!(
         lane.confirm_retired(POISONED_STATUS),
         Some(ControlError::Failed(GpuError::DeclaredDead.to_string()))
@@ -507,10 +507,10 @@ fn racing_pool<T: Send + 'static>() -> (Arc<FakeGpu>, Pool<T>, FakeStream) {
     let gpu = gpu_with_fault();
     let (lanes, mut streams) = gpu.open_lanes(&["a"], StreamOptions::default()).unwrap();
     let hooked = Arc::new(Hooked {
-        inner: lanes.lane(LaneId(0)).clone(),
+        inner: lanes.lane(LaneId(0)).unwrap().clone(),
         hook: Mutex::new(None),
     });
-    let racing = Arc::new(LanePool::new(vec![hooked.clone() as Arc<dyn Timeline>]));
+    let racing = Arc::new(LanePool::new(vec![hooked.clone() as Arc<dyn Timeline>]).unwrap());
     let spec = retire_pool_spec::<FakeStream, T>(&racing, 1);
     let pool: Pool<T> = Arc::new(WorkPool::unattached(spec).unwrap());
     for source in pool.sources() {

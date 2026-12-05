@@ -53,7 +53,7 @@ fn many_workers_submit_to_one_lane_and_every_marker_completes_in_order() {
     let pinned = Pinned::new(&gpu);
     let add = module.kernel("add_u32").unwrap();
     let lanes = lanes(&gpu, 1);
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
     const WORKERS: usize = 16;
     const EACH: usize = 200;
     let markers = Mutex::new(Vec::new());
@@ -353,7 +353,7 @@ fn parties_arming_retirements_on_one_lane_each_get_their_own() {
     let Some(module) = module(&gpu) else { return };
     let spin = module.kernel("spin").unwrap();
     let lanes = lanes(&gpu, 1);
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
     const PARTIES: usize = 16;
     const EACH: usize = 50;
     let slots: Vec<Arc<RetireSlot>> = (0..PARTIES * EACH)
@@ -399,7 +399,7 @@ fn a_retirement_slot_is_settled_in_a_frame_after_the_work_before_it() {
     let Some(module) = module(&gpu) else { return };
     let spin = module.kernel("spin").unwrap();
     let lanes = lanes(&gpu, 1);
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
     lane.submit(|q| {
         // SAFETY: the kernel only spins.
         unsafe { q.launch(&spin, Launch::linear(1, 1), &Args::new().arg(1_000_000u64)) }
@@ -561,7 +561,7 @@ fn a_library_call_enqueues_on_the_lanes_raw_stream_inside_the_marked_submission(
     let (_mem, block) = device_word(&gpu);
     let pinned = Pinned::new(&gpu);
     let lanes = lanes(&gpu, 1);
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
     let memset = gpu.device().driver.fns.memset_d8_async;
     let host = pinned.word();
     let ((), marker) = lane
@@ -597,7 +597,7 @@ fn the_stream_lent_to_a_library_is_private_and_the_lane_joins_it_when_the_closur
     let pinned = Pinned::new(&gpu);
     let spin = module.kernel("spin").unwrap();
     let lanes = lanes(&gpu, 1);
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
     let memset = gpu.device().driver.fns.memset_d8_async;
     let host = pinned.word();
     let ((), marker) = lane
@@ -641,9 +641,9 @@ fn submit_marked_after_orders_cross_lane_work_and_refuses_foreign_wait() {
     let host = pinned.word();
     let lanes_a = lanes(&gpu, 2);
     let lanes_b = lanes(&gpu, 1);
-    let lane0 = lanes_a.pool.lane(LaneId(0)).clone();
-    let lane1 = lanes_a.pool.lane(LaneId(1)).clone();
-    let foreign = lanes_b.pool.lane(LaneId(0)).clone();
+    let lane0 = lanes_a.pool.lane(LaneId(0)).unwrap().clone();
+    let lane1 = lanes_a.pool.lane(LaneId(1)).unwrap().clone();
+    let foreign = lanes_b.pool.lane(LaneId(0)).unwrap().clone();
 
     let ((), written) = lane0
         .submit_marked(|q| {

@@ -272,9 +272,12 @@ struct World {
 
 impl World {
     fn new(release: Release) -> Self {
-        let pool = Arc::new(LanePool::new(vec![
-            Arc::new(IdleLane(QueueId::next())) as Arc<dyn Timeline>
-        ]));
+        let pool = Arc::new(
+            LanePool::new(vec![
+                Arc::new(IdleLane(QueueId::next())) as Arc<dyn Timeline>
+            ])
+            .unwrap(),
+        );
         let queue = MpscQueue::<FrameBox>::bounded(1024);
         let frames = queue.consumer();
         let mut spec = StageGraphSpec::new();

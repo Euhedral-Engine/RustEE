@@ -315,7 +315,7 @@ fn overlapping_quanta(window: usize) {
     );
     assert_eq!(hooks.load(Ordering::SeqCst), 2 * (QUANTA));
     // Read the words back on lane 0, behind everything.
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
     let host = pinned.word();
     for i in 0..QUANTA {
         let (_, marker) = lane
@@ -383,7 +383,7 @@ fn workers_running_one_key_at_once_each_get_an_instance_and_every_replay_runs() 
     let pinned = Pinned::new(&gpu);
     let add = module.kernel("add_u32").unwrap();
     let lanes = lanes(&gpu, 1);
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
     let cache = SharedGraphCache::<CudaGpu, u32>::with_capacity(32);
     let barrier = Barrier::new(N);
 
@@ -491,7 +491,7 @@ fn hits_replayed_as_recorded_give_the_results_of_the_eager_run() {
     let pinned = Pinned::new(&gpu);
     let add = module.kernel("add_u32").unwrap();
     let lanes = lanes(&gpu, 1);
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
 
     struct Add {
         kernel: CudaKernel,
@@ -574,7 +574,7 @@ fn six_workers_replaying_on_a_lane_stocked_with_six_streams_make_no_other_stream
     let (_mem, block) = words(&gpu, 4 * N);
     let add = module.kernel("add_u32").unwrap();
     let lanes = lanes(&gpu, 1);
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
     let cache = SharedGraphCache::<CudaGpu, u32>::with_capacity(32);
     lane.stock_forks(N).unwrap();
     assert_eq!(lane.forks_made(), N);
@@ -655,7 +655,7 @@ fn a_replay_that_fails_after_its_launch_keeps_the_recordings_values_in_the_hold(
     let add = module.kernel("add_u32").unwrap();
     let pinned = Pinned::new(&gpu);
     let lanes = lanes(&gpu, 1);
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
     let token = Arc::new(());
     let mut record_hold = GraphHold::new();
     let mut graph = gpu
@@ -732,7 +732,7 @@ fn a_replay_that_fails_after_its_launch_keeps_the_recordings_values_in_the_hold(
 fn a_failed_join_of_a_lent_private_stream_makes_the_device_unrecoverable() {
     let Some(gpu) = gpu() else { return };
     let lanes = lanes(&gpu, 1);
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
     // A join that succeeds gives the stream back and leaves the device usable.
     lane.submit(|q| {
         assert!(q.raw_stream().is_some());

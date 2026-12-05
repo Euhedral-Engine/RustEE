@@ -22,29 +22,11 @@
 # completion port).
 name: ci
 
-# A manual run takes optional inputs, which a caller that is not GitHub (a pipeline elsewhere that runs the parts GitHub
-# is needed for) uses to select what runs: `only_os` limits the workspace job to one runner and skips Miri and the
-# Linux Bazel job (`windows-2025` keeps the Windows Bazel job), `base_ref` selects the affected crates against that
-# branch as a pull request does (empty: everything), and `proxy_id` is an identifier shown in the name of the run, so the caller can find the run it started.
 on:
   pull_request:
   workflow_dispatch:
-    inputs:
-      only_os:
-        description: Run the workspace job on this runner only (and, on windows-2025, the Windows Bazel job)
-        type: choice
-        options: [all, ubuntu-latest, windows-2025]
-        default: all
-      base_ref:
-        description: Branch to compare with, to run what a pull request against it would run (empty runs everything)
-        type: string
-        default: ""
-      proxy_id:
-        description: An identifier shown in the name of the run, so the caller can find it
-        type: string
-        default: ""
 
-run-name: ${{ inputs.proxy_id && format('ci [{0}]', inputs.proxy_id) || github.event.pull_request.title || github.ref_name }}
+run-name: ${{ github.event.pull_request.title || github.ref_name }}
 
 # One run per branch or pull request: a push aborts the run it supersedes (its `ci-ok` is then red for the old commit
 # only; the check of the new head commit is the new run's).
@@ -85,44 +67,39 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       # `cargo metadata` of the runner's own toolchain is all the script needs.
       - name: Test the scripts
         run: |
-          python3 scripts/ci/test_affected.py
-          python3 scripts/ci/test_miri_build.py
-          python3 scripts/ci/test_workflow_twins.py
-          python3 scripts/ci/test_changelog_index.py
-          python3 scripts/ci/test_device_check.py
-          python3 scripts/ci/test_check_vendored_module.py
-          python3 scripts/ci/test_publish_wiki.py
-          python3 scripts/ci/test_merge_push.py
+          /usr/bin/python3 -I scripts/ci/test_affected.py
+          /usr/bin/python3 -I scripts/ci/test_miri_build.py
+          /usr/bin/python3 -I scripts/ci/test_workflow_twins.py
+          /usr/bin/python3 -I scripts/ci/test_changelog_index.py
+          /usr/bin/python3 -I scripts/ci/test_device_check.py
+          /usr/bin/python3 -I scripts/ci/test_check_vendored_module.py
+          /usr/bin/python3 -I scripts/ci/test_publish_wiki.py
+          /usr/bin/python3 -I scripts/ci/test_merge_push.py
 
       - name: Compute the affected crates
         id: affected
         env:
           EVENT: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
-          BASE_INPUT: ${{ inputs.base_ref }}
           BEFORE: ${{ github.event.before }}
         run: |
           case "$EVENT" in
             # Against the merge base with the PR's base branch, which is not always main (stacked PRs).
-            pull_request) python3 scripts/ci/affected.py --base "origin/$BASE_REF" --head HEAD --merge-base --github-output "$GITHUB_OUTPUT" ;;
+            pull_request) /usr/bin/python3 -I scripts/ci/affected.py --base "origin/$BASE_REF" --head HEAD --merge-base --github-output "$GITHUB_OUTPUT" ;;
             # A push to main (Gitea's twin of this file runs on it): against the commit main was at before the push.
             push)
               if [ -n "$BEFORE" ] && [ "${BEFORE#0000}" = "$BEFORE" ]; then
-                python3 scripts/ci/affected.py --base "$BEFORE" --head HEAD --github-output "$GITHUB_OUTPUT"
+                /usr/bin/python3 -I scripts/ci/affected.py --base "$BEFORE" --head HEAD --github-output "$GITHUB_OUTPUT"
               else
-                python3 scripts/ci/affected.py --all --github-output "$GITHUB_OUTPUT"
+                /usr/bin/python3 -I scripts/ci/affected.py --all --github-output "$GITHUB_OUTPUT"
               fi ;;
-            *)
-              if [ -n "$BASE_INPUT" ]; then
-                python3 scripts/ci/affected.py --base "origin/$BASE_INPUT" --head HEAD --merge-base --github-output "$GITHUB_OUTPUT"
-              else
-                python3 scripts/ci/affected.py --all --github-output "$GITHUB_OUTPUT"
-              fi ;;
+            *) /usr/bin/python3 -I scripts/ci/affected.py --all --github-output "$GITHUB_OUTPUT" ;;
           esac
 
       # A failed job stops the rest of the run at once: the run's other jobs are cancelled and `ci-ok` reports it as failed.
@@ -138,7 +115,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(inputs.only_os && inputs.only_os != 'all' && format('["{0}"]', inputs.only_os) || '["ubuntu-latest","windows-2025"]') }}
+        os: [ubuntu-latest, windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     # Bash everywhere: it stops at the first failing command of a multi-line step, which PowerShell does not.
@@ -149,6 +126,8 @@ jobs:
       AFFECTED: ${{ needs.changes.outputs.args }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install the toolchain pinned in mise.toml (github)
         run: |
@@ -260,7 +239,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(inputs.only_os && inputs.only_os != 'all' && format('["{0}"]', inputs.only_os) || '["ubuntu-latest","windows-2025"]') }}
+        os: [ubuntu-latest, windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     defaults:
@@ -271,6 +250,8 @@ jobs:
       LINT_CRATES: ${{ needs.changes.outputs.lint_crates }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install the toolchain pinned in mise.toml (github)
         run: |
@@ -321,6 +302,13 @@ jobs:
             esac
           done
 
+      # An unresolved link or a bad doc attribute is an error here (the doc lints are not clippy's).
+      - name: Rustdoc
+        if: runner.os == 'Linux'
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --workspace
+
       - name: Cancel the run (github)
         if: failure()
         env:
@@ -348,13 +336,15 @@ jobs:
   # times), so a shard only installs the toolchain and runs tests offline.
   miri-build:
     needs: changes
-    if: needs.changes.outputs.miri == 'true' && (!inputs.only_os || inputs.only_os == 'all')
+    if: needs.changes.outputs.miri == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
       MATRIX: ${{ needs.changes.outputs.miri_matrix }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       # CARGO_HOME is pinned to $HOME/.cargo after rustup installs the nightly toolchain into the runner's RUSTUP_HOME,
       # so `miri-build` packs only this build's registry and parallel shards never unpack into a shared cache volume.
@@ -420,7 +410,7 @@ jobs:
   miri:
     name: miri (${{ matrix.name }})
     needs: [changes, miri-build]
-    if: needs.changes.outputs.miri == 'true' && (!inputs.only_os || inputs.only_os == 'all')
+    if: needs.changes.outputs.miri == 'true'
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.miri_matrix) }}
@@ -431,6 +421,8 @@ jobs:
       COMMANDS: ${{ matrix.commands }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       # CARGO_HOME is pinned to $HOME/.cargo after rustup installs the nightly toolchain into the runner's RUSTUP_HOME,
       # matching `miri-build` and keeping unpacked registry files private to this shard job.
@@ -475,10 +467,10 @@ jobs:
 
   # `bazel test //... --config=ci` on Linux (the stale test of the BUILD files included), the twin of Gitea's `bazel` job.
   # The runner image's `bazel` is Bazelisk, which runs the version in .bazelversion (checked first); `euhedral_build`
-  # resolves from the vendored copy, the rest from the BCR. Not on a run limited to one OS.
+  # resolves from the vendored copy, the rest from the BCR.
   bazel:
     needs: changes
-    if: needs.changes.outputs.any == 'true' && (!inputs.only_os || inputs.only_os == 'all')
+    if: needs.changes.outputs.any == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     defaults:
@@ -486,6 +478,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Bazel is the version in .bazelversion (github)
         run: |
@@ -531,12 +525,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
 
-  # `bazel test //... --config=ci` on the Windows platform (euhedral/ci's examples/github-windows-bazel.yml): the job
-  # Gitea's `windows` job runs here with `only_os=windows-2025`, next to the workspace job's Windows leg. Every target is
-  # built on windows_x86_64; none is marked incompatible. Not on a run limited to ubuntu-latest.
+  # `bazel test //... --config=ci` on the Windows platform (euhedral/ci's examples/github-windows-bazel.yml), next to the
+  # workspace job's Windows leg. Every target is built on windows_x86_64; none is marked incompatible.
   bazel-windows:
     needs: changes
-    if: needs.changes.outputs.any == 'true' && inputs.only_os != 'ubuntu-latest'
+    if: needs.changes.outputs.any == 'true'
     runs-on: windows-2025
     timeout-minutes: 60
     defaults:
@@ -544,6 +537,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Bazel is the version in .bazelversion (github)
         run: |

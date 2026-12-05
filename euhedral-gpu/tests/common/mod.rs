@@ -199,6 +199,7 @@ impl<L: Lane> Item<L> {
         let lane = plan
             .lanes
             .lane(LaneId(u16::try_from(index).expect("a lane id")))
+            .unwrap()
             .clone();
         let step = self.step;
         let last = self.last();
@@ -255,7 +256,8 @@ impl<L: Lane> Item<L> {
             Some(status) => {
                 let lane = plan
                     .lanes
-                    .lane(LaneId(u16::try_from(lane).expect("a lane id")));
+                    .lane(LaneId(u16::try_from(lane).expect("a lane id")))
+                    .unwrap();
                 match lane.confirm_retired(status) {
                     None => {
                         lock(&plan.probe.received).push(u64::from(plan.host_word.load()));
@@ -342,6 +344,7 @@ pub fn health_check<G: Gpu>(
         for index in 0..queues.len() {
             let _ = queues
                 .lane(LaneId(u16::try_from(index).expect("a lane id")))
+                .unwrap()
                 .completed();
         }
         if gpu.poisoned().is_some() {

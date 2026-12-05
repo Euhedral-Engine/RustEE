@@ -226,12 +226,15 @@ fn quanta_reuse_pools_single_threaded_and_across_8_workers() {
             })
         })
         .collect();
-    let pool = Arc::new(LanePool::new(
-        hands
-            .iter()
-            .map(|h| h.clone() as Arc<dyn Timeline>)
-            .collect(),
-    ));
+    let pool = Arc::new(
+        LanePool::new(
+            hands
+                .iter()
+                .map(|h| h.clone() as Arc<dyn Timeline>)
+                .collect(),
+        )
+        .unwrap(),
+    );
     let queue = MpmcQueue::<FrameBox>::bounded(4096);
     let frames: Consumer<FrameBox, Multi> = queue.consumer();
     let collect = Arc::new(Collect(queue.producer()));

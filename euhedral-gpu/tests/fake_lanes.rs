@@ -185,7 +185,7 @@ fn an_item_behind_a_foreign_marker_waits_for_it_and_the_lane_refuses_that_marker
     let (foreign, devices) = FakeTimeline::pool_stepped(&["foreign"], &clock);
     let marker = devices[0].submit(Duration::from_millis(5), &[]);
     assert!(matches!(
-        lanes.pool.lane(LaneId(0)).await_marker(marker),
+        lanes.pool.lane(LaneId(0)).unwrap().await_marker(marker),
         Err(ControlError::Invalid(_))
     ));
     let (plan, expected) = fold_plan(&gpu, &lanes, &work, 0, |_| 0);
@@ -222,8 +222,11 @@ fn the_high_priority_lane_is_opened_with_high_priority() {
         ],
     )
     .unwrap();
-    let priority =
-        |lane: u16| gpu.lane_priority(Timeline::id(lanes.pool.lane(LaneId(lane)).as_ref()));
+    let priority = |lane: u16| {
+        gpu.lane_priority(Timeline::id(
+            lanes.pool.lane(LaneId(lane)).unwrap().as_ref(),
+        ))
+    };
     assert_eq!(priority(0), Some(FAKE_GREATEST_PRIORITY));
     assert_eq!(priority(1), Some(0));
 }
@@ -303,8 +306,8 @@ fn a_declaration_on_one_pool_releases_a_waiter_reading_another_over_the_same_dev
         .unwrap();
     let handles = || streams.iter().map(Stream::shared).collect();
     let (first, second) = (
-        Arc::new(LanePool::typed(handles())),
-        Arc::new(LanePool::typed(handles())),
+        Arc::new(LanePool::typed(handles()).unwrap()),
+        Arc::new(LanePool::typed(handles()).unwrap()),
     );
     released_by_a_declaration_on(&gpu, &first, || second.declare_dead());
 }

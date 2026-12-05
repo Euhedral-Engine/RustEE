@@ -60,7 +60,7 @@ pub trait Gpu: Send + Sync + fmt::Debug + Sized + 'static {
     ) -> Result<Lanes<Self>, GpuError> {
         let streams = self.open_lanes_at(LaneId(0), names, &vec![options; names.len()])?;
         let queues = streams.iter().map(Stream::queue).collect();
-        Ok((Arc::new(LanePool::new(queues)), streams))
+        Ok((Arc::new(LanePool::new(queues)?), streams))
     }
 
     /// New streams for lanes `first..first + names.len()` of a pool built elsewhere
@@ -473,7 +473,7 @@ pub(crate) fn check_pitched(
 ///
 /// let gpu = FakeGpu::new();
 /// let lanes = open_shared_lanes(&gpu, &[("a", StreamOptions::default())]).unwrap();
-/// let lane = lanes.pool.lane(euhedral_graph::LaneId(0));
+/// let lane = lanes.pool.lane(euhedral_graph::LaneId(0)).unwrap();
 /// let mut kept = None;
 /// // the loan cannot be kept past the closure
 /// lane.submit(|q| { kept = q.raw_stream(); Ok(()) }).unwrap();
@@ -485,7 +485,7 @@ pub(crate) fn check_pitched(
 ///
 /// let gpu = FakeGpu::new();
 /// let lanes = open_shared_lanes(&gpu, &[("a", StreamOptions::default())]).unwrap();
-/// let lane = lanes.pool.lane(euhedral_graph::LaneId(0));
+/// let lane = lanes.pool.lane(euhedral_graph::LaneId(0)).unwrap();
 /// // nor leave the calling thread
 /// lane.submit(|q| {
 ///     let raw = q.raw_stream().unwrap();

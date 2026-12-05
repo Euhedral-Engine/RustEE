@@ -200,12 +200,15 @@ struct World {
 impl World {
     fn new() -> Self {
         let hands: Vec<Arc<HandLane>> = (0..2).map(|_| Arc::new(HandLane::new())).collect();
-        let pool = Arc::new(LanePool::new(
-            hands
-                .iter()
-                .map(|h| h.clone() as Arc<dyn Timeline>)
-                .collect(),
-        ));
+        let pool = Arc::new(
+            LanePool::new(
+                hands
+                    .iter()
+                    .map(|h| h.clone() as Arc<dyn Timeline>)
+                    .collect(),
+            )
+            .unwrap(),
+        );
         let queue = MpscQueue::<FrameBox>::bounded(1024);
         let frames = queue.consumer();
         let collect = Arc::new(Collect(queue.producer()));

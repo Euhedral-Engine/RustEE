@@ -92,7 +92,7 @@ fn many_workers_submit_to_one_lane_and_every_marker_completes() {
     let kernel = kernel(&gpu);
     let word_at = gpu.alloc(4);
     let lanes = open(&gpu, 1);
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
     let markers = Mutex::new(Vec::new());
     let (workers, each) = if cfg!(miri) { (3, 4) } else { (8, 50) };
     std::thread::scope(|scope| {
@@ -143,7 +143,7 @@ fn many_workers_submit_to_one_lane_and_every_marker_completes() {
 fn a_full_marker_ring_refuses_a_submission_before_its_work() {
     let gpu = gpu();
     let lanes = open_with(&gpu, 1, 1);
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
     let ran = AtomicUsize::new(0);
     lane.submit_marked(|_| {
         ran.fetch_add(1, Ordering::SeqCst);
@@ -170,7 +170,7 @@ fn a_full_marker_ring_refuses_a_submission_before_its_work() {
 fn a_failed_submission_gives_its_marker_slot_back() {
     let gpu = gpu();
     let lanes = open_with(&gpu, 1, 1);
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
     for _ in 0..3 {
         let failed: Result<((), _), _> =
             lane.submit_marked(|_| Err(GpuError::Invalid("the work was refused".into())));
@@ -185,7 +185,7 @@ fn a_failed_submission_gives_its_marker_slot_back() {
 fn a_panicking_submission_gives_its_marker_slot_back() {
     let gpu = gpu();
     let lanes = open_with(&gpu, 1, 2);
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
     for _ in 0..3 {
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = lane.submit_marked(|_| -> Result<(), GpuError> { panic!("the work panicked") });
@@ -207,7 +207,7 @@ fn a_retirement_fills_the_slot_it_was_armed_with() {
     let kernel = kernel(&gpu);
     let word_at = gpu.alloc(4);
     let lanes = open(&gpu, 1);
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
     lane.submit(|q| {
         // SAFETY: a live fake allocation.
         unsafe { q.launch(&kernel, Launch::linear(1, 1), &Args::new().device(word_at)) }
@@ -228,7 +228,7 @@ fn a_device_fault_delivers_its_error_status_once_to_a_shared_lane_retire_slot() 
     let gpu = gpu();
     let fault = boom(&gpu);
     let lanes = open(&gpu, 1);
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
     lane.submit(|q| {
         // SAFETY: the fake faulting kernel touches no memory.
         unsafe { q.launch(&fault, Launch::linear(1, 1), &Args::new()) }
@@ -262,7 +262,7 @@ fn parties_arming_on_one_lane_each_read_their_own_retirement() {
     let kernel = kernel(&gpu);
     let word_at = gpu.alloc(4);
     let lanes = open(&gpu, 1);
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
     let first = Arc::new(RetireSlot::new());
     let second = Arc::new(RetireSlot::new());
     lane.notify_retired(&first).unwrap();
@@ -287,7 +287,7 @@ fn parties_arming_on_one_lane_each_read_their_own_retirement() {
 fn many_parties_arming_at_once_each_see_exactly_their_own_retirement() {
     let gpu = gpu();
     let lanes = open(&gpu, 1);
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
     let (parties, rounds) = if cfg!(miri) { (3, 3) } else { (8, 40) };
     let slots: Vec<Arc<RetireSlot>> = (0..parties * rounds)
         .map(|_| Arc::new(RetireSlot::new()))
@@ -636,7 +636,12 @@ fn what_a_stage_holds_is_released_by_its_hook_after_the_work_and_never_before() 
     // Another party arms a retirement on the lane, then the stage submits behind it: the party's fires first, with the
     // stage's launch still queued.
     let other = Arc::new(RetireSlot::new());
-    f.lanes.pool.lane(LaneId(0)).notify_retired(&other).unwrap();
+    f.lanes
+        .pool
+        .lane(LaneId(0))
+        .unwrap()
+        .notify_retired(&other)
+        .unwrap();
     f.start(1);
     f.pump();
     assert_eq!(f.held.load(Ordering::SeqCst), 0, "held, not yet dropped");
@@ -795,7 +800,7 @@ fn a_fault_status_from_the_retire_callback_fails_the_quantum_once() {
 fn the_raw_stream_of_a_lane_is_lent_inside_a_submission_and_only_after_its_marker_is_claimed() {
     let gpu = gpu();
     let lanes = open_with(&gpu, 2, 1);
-    let lane = lanes.pool.lane(LaneId(1)).clone();
+    let lane = lanes.pool.lane(LaneId(1)).unwrap().clone();
     let seen = Mutex::new(Vec::new());
     lane.submit_marked(|q| {
         lock(&seen).push(q.raw_stream().expect("a lane lends its stream").as_raw());
@@ -830,8 +835,8 @@ fn the_raw_stream_of_a_lane_is_lent_inside_a_submission_and_only_after_its_marke
 fn submit_marked_after_full_ring_enqueues_no_wait_and_skips_work() {
     let gpu = gpu();
     let lanes = open_with(&gpu, 2, 1);
-    let lane_a = lanes.pool.lane(LaneId(0)).clone();
-    let lane_b = lanes.pool.lane(LaneId(1)).clone();
+    let lane_a = lanes.pool.lane(LaneId(0)).unwrap().clone();
+    let lane_b = lanes.pool.lane(LaneId(1)).unwrap().clone();
 
     let (_, m_a) = lane_a.submit_marked(|_| Ok(())).unwrap();
     // Fill lane B's single marker slot.
@@ -863,9 +868,9 @@ fn submit_marked_after_orders_waits_before_work_and_marker_after_work() {
     let k = kernel(&gpu);
     let word_at = gpu.alloc(4);
     let lanes = open_with(&gpu, 3, 4);
-    let lane_a = lanes.pool.lane(LaneId(0)).clone();
-    let lane_b = lanes.pool.lane(LaneId(1)).clone();
-    let lane_c = lanes.pool.lane(LaneId(2)).clone();
+    let lane_a = lanes.pool.lane(LaneId(0)).unwrap().clone();
+    let lane_b = lanes.pool.lane(LaneId(1)).unwrap().clone();
+    let lane_c = lanes.pool.lane(LaneId(2)).unwrap().clone();
 
     // An already-completed marker on lane A and a still-pending same-lane marker on lane C should add no device wait.
     let (_, done_a) = lane_a.submit_marked(|_| Ok(())).unwrap();
@@ -986,7 +991,7 @@ fn submit_marked_after_empty_waits_matches_submit_marked() {
     let k = kernel(&gpu);
     let word_at = gpu.alloc(4);
     let lanes = open_with(&gpu, 1, 2);
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
 
     let (v1, m1) = lane
         .submit_marked_after(&[], |q| {
@@ -1013,8 +1018,8 @@ fn submit_marked_after_empty_waits_matches_submit_marked() {
 fn submit_marked_after_error_from_closure_releases_marker_slot() {
     let gpu = gpu();
     let lanes = open_with(&gpu, 2, 1);
-    let lane_a = lanes.pool.lane(LaneId(0)).clone();
-    let lane_b = lanes.pool.lane(LaneId(1)).clone();
+    let lane_a = lanes.pool.lane(LaneId(0)).unwrap().clone();
+    let lane_b = lanes.pool.lane(LaneId(1)).unwrap().clone();
 
     let (_, m_a) = lane_a.submit_marked(|_| Ok(())).unwrap();
     for _ in 0..3 {
@@ -1035,9 +1040,9 @@ fn submit_marked_after_rejects_invalid_or_foreign_wait_with_zero_partial_waits()
     let gpu = gpu();
     let lanes_a = open_with(&gpu, 2, 1);
     let lanes_b = open_with(&gpu, 1, 1);
-    let lane0 = lanes_a.pool.lane(LaneId(0)).clone();
-    let lane1 = lanes_a.pool.lane(LaneId(1)).clone();
-    let foreign_lane = lanes_b.pool.lane(LaneId(0)).clone();
+    let lane0 = lanes_a.pool.lane(LaneId(0)).unwrap().clone();
+    let lane1 = lanes_a.pool.lane(LaneId(1)).unwrap().clone();
+    let foreign_lane = lanes_b.pool.lane(LaneId(0)).unwrap().clone();
 
     let (_, valid_m) = lane0.submit_marked(|_| Ok(())).unwrap();
     let (_, foreign_m) = foreign_lane.submit_marked(|_| Ok(())).unwrap();
