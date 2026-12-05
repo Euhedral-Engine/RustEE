@@ -61,7 +61,7 @@ flowchart TB
   wsn -->|"LatticeSource"| lattice
   lattice -->|"hands frames to"| workers
   workers -->|"run"| exec
-  exec -->|"a frame that carries on<br/>or waits: offer_by_hash()"| gwp
+  exec -->|"a frame that carries on:<br/>FrameSink offer(),<br/>a frame that waits: offer_by_hash()"| gwp
 ```
 
 - The router holds no frames. It puts a frame on the queue its routing hash picks.
@@ -246,7 +246,7 @@ sequenceDiagram
   S->>S: release ready heap tops,<br/>then pop the queue
   S-->>W: frame
   W->>W: execute: the stage<br/>runs and may submit<br/>work to its lane
-  W->>R: the same frame carries on as the<br/>next stage: offer_by_hash()
+  W->>R: the same frame carries on as the<br/>next stage: FrameSink offer()
   Note over R,W: the same round for every stage,<br/>with a wait in between where one is needed
   W->>G: last frame of the quantum: retired hooks,<br/>then the user's retire(quantum, outcome)
   G->>G: one live quantum less,<br/>Run back to its pool
