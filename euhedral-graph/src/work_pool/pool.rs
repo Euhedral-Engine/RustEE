@@ -254,14 +254,9 @@ impl<D: 'static, F: Deferrable> WorkPool<D, F> {
         self.offer(partition, frame)
     }
 
-    /// Whether [`complete`](Self::complete) was called (or the lattice completed the sources).
-    pub fn is_complete(&self) -> bool {
-        self.sources.iter().all(|source| source.is_complete())
-    }
-
     /// Refuses all further offers, completes every source and drops the frames still held, plainly: nothing of them
-    /// runs and nothing is finalized. Idempotent. Frames queued on a source a worker is visiting are dropped as that
-    /// visit ends. A frame offered while this runs may be left in its queue. Thread safe.
+    /// runs and nothing is finalized. Idempotent. A frame offered while this runs may be left in its queue until
+    /// `complete` is called again; a caller racing its own `complete` manages that. Thread safe.
     pub fn complete(&self) {
         for source in &self.sources {
             source.close();
@@ -269,6 +264,11 @@ impl<D: 'static, F: Deferrable> WorkPool<D, F> {
         for source in &self.sources {
             source.drop_held();
         }
+    }
+
+    /// Whether [`complete`](Self::complete) was called (or the lattice completed the sources).
+    pub fn is_complete(&self) -> bool {
+        self.sources.iter().all(|source| source.is_complete())
     }
 }
 

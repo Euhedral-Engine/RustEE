@@ -1737,3 +1737,70 @@ fn a_single_allowed_lane_is_taken_whatever_the_placement() {
     let graph = h.graph(&[(&[3], Act::Submit)], &[]);
     assert_eq!(root_lane(&h, &graph, 1, 0), 3);
 }
+
+#[test]
+fn a_successor_on_the_same_lane_stranded_by_a_forced_complete_keeps_the_run_while_lane_work_is_unreached()
+ {
+    let h = Harness::new(1);
+    let graph = h.graph(
+        &[(&[0], Act::Submit), (&[0], Act::Submit)],
+        &[(0, 1, Submission)],
+    );
+    let core = Arc::downgrade(&graph.core);
+    let _ = graph.start(1, Vec::new(), Some(0));
+    run_frame(h.next_frame().expect("stage 0's frame"));
+    assert_eq!(h.ran(1), [0]);
+    graph.complete();
+    drop(graph);
+    assert_eq!(core.strong_count(), 1, "stage 0's lane work is not reached");
+}
+
+#[test]
+fn a_cpu_successor_stranded_by_a_forced_complete_keeps_the_run_while_lane_work_is_unreached() {
+    let h = Harness::new(1);
+    let graph = h.graph(
+        &[(&[0], Act::Submit), (&[], Act::Cpu)],
+        &[(0, 1, Submission)],
+    );
+    let core = Arc::downgrade(&graph.core);
+    let _ = graph.start(1, Vec::new(), Some(0));
+    run_frame(h.next_frame().expect("stage 0's frame"));
+    assert_eq!(h.ran(1), [0]);
+    graph.complete();
+    drop(graph);
+    assert_eq!(core.strong_count(), 1, "stage 0's lane work is not reached");
+}
+
+#[test]
+fn a_successor_stranded_once_the_lane_work_is_reached_frees_the_run() {
+    let h = Harness::new(1);
+    let graph = h.graph(
+        &[(&[0], Act::Submit), (&[], Act::Cpu)],
+        &[(0, 1, Submission)],
+    );
+    let core = Arc::downgrade(&graph.core);
+    let _ = graph.start(1, Vec::new(), Some(0));
+    run_frame(h.next_frame().expect("stage 0's frame"));
+    h.hands[0].reach(u64::MAX);
+    graph.complete();
+    drop(graph);
+    assert_eq!(core.strong_count(), 0, "no lane work is outstanding");
+}
+
+#[test]
+fn a_successor_the_completed_graph_refuses_is_dropped_when_no_lane_work_is_outstanding() {
+    let h = Harness::new(1);
+    let graph = h.graph(&[(&[], Act::Cpu), (&[], Act::Cpu)], &[(0, 1, Submission)]);
+    let core = Arc::downgrade(&graph.core);
+    let _ = graph.start(1, Vec::new(), Some(0));
+    let frame = h.next_frame().expect("stage 0's frame");
+    graph.complete();
+    run_frame(frame);
+    drop(graph);
+    assert_eq!(h.ran(1), [0], "only stage 0 ran");
+    assert_eq!(
+        core.strong_count(),
+        0,
+        "the refused successor freed the graph"
+    );
+}

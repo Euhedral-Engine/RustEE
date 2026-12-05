@@ -44,7 +44,8 @@ impl<D: 'static, F: Deferrable> GraphWorkPool<D, F> {
 
     /// The one rule for a frame the completed graph refuses: a live frame goes to the dead-letter handle when one is
     /// set. Otherwise, or when the handle's own queue has completed (the user closed it before the work it covers),
-    /// the frame is leaked: nothing is dropped on this thread.
+    /// the frame is let go as the pool lets go of a held one: dropped plainly, or leaked if the timeline may still
+    /// use what it holds. Nothing is finalized on this thread.
     pub(crate) fn strand(&self, frame: FrameBox) {
         let frame = match self.dead_letters.get() {
             Some(handle) if frame.is_alive() => {
@@ -55,7 +56,13 @@ impl<D: 'static, F: Deferrable> GraphWorkPool<D, F> {
             }
             _ => frame,
         };
-        mem::forget(frame);
+        match frame.downcast::<F>() {
+            Ok(mut frame) => {
+                frame.parts_mut().1.stranded();
+                drop(frame);
+            }
+            Err(frame) => mem::forget(frame),
+        }
     }
 
     /// Counts one more live quantum, unless the pool refuses new ones.

@@ -576,15 +576,12 @@ fn a_continuation_that_never_ran_without_a_handler_is_dropped_and_nothing_runs()
     pool.complete();
     gpu.run_until_idle();
     assert_eq!(
-        drops.load(Ordering::Relaxed),
-        0,
-        "held until the pool drops"
+        (ran.load(Ordering::Relaxed), drops.load(Ordering::Relaxed)),
+        (0, 1),
+        "the complete dropped it unrun"
     );
     drop(pool);
-    assert_eq!(
-        (ran.load(Ordering::Relaxed), drops.load(Ordering::Relaxed)),
-        (0, 1)
-    );
+    assert_eq!(drops.load(Ordering::Relaxed), 1);
 }
 
 #[test]
@@ -680,8 +677,8 @@ fn a_stranded_continuation_is_leaked_when_the_dead_letter_queue_completed_first(
         |_, _probe, _, _| {},
     )
     .unwrap();
-    pool.complete();
     letters.complete();
+    pool.complete();
     gpu.run_until_idle();
     drop(pool);
     assert_eq!(letters.size(), 0);

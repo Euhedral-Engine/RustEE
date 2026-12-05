@@ -620,6 +620,8 @@ fn a_complete_during_a_visit_drops_the_rest_as_the_visit_ends_and_not_the_frame_
     let mut delivered = Vec::new();
     let held = &mut delivered;
     std::thread::scope(|scope| {
+        // Moved in, so a failed assertion drops it and the visit's wait ends at once.
+        let leave = leave;
         scope.spawn(move || {
             visited.pull(
                 &mut |frame| {
@@ -627,7 +629,7 @@ fn a_complete_during_a_visit_drops_the_rest_as_the_visit_ends_and_not_the_frame_
                     inside.send(()).unwrap();
                     leaving
                         .recv_timeout(HANG)
-                        .expect("the test let the visit end");
+                        .expect("the test never let the visit end");
                 },
                 &mut |_| false,
                 1,
