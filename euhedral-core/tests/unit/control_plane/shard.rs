@@ -12,12 +12,14 @@ use euhedral_hardware_utils::topology::Topology;
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
-/// Records the ids that reach it and holds the pusher of `A` until opened.
+/// Records the ids that reach it and holds the pusher of `A` until opened, for at most [`PATIENCE`].
 #[derive(Default)]
 struct Gate {
     open: Mutex<bool>,
     opened: Condvar,
     holding: AtomicBool,
+    /// Set when the hold outlasted [`PATIENCE`] and the pusher was released without the gate opening.
+    timed_out: AtomicBool,
     /// How many frames other than `A` reached the gate.
     others: AtomicUsize,
 }
@@ -36,10 +38,15 @@ impl LatticeTerminal for Gate {
 impl LatticeReceiver for Gate {
     fn push(&self, frame: FrameBox) {
         if frame.header().id_hash() == A {
+            let deadline = Instant::now() + PATIENCE;
             let mut open = self.open.lock().unwrap();
             self.holding.store(true, Ordering::Release);
             while !*open {
-                open = self.opened.wait(open).unwrap();
+                let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                    self.timed_out.store(true, Ordering::Release);
+                    break;
+                };
+                open = self.opened.wait_timeout(open, left).unwrap().0;
             }
         } else {
             self.others.fetch_add(1, Ordering::AcqRel);
@@ -260,12 +267,22 @@ mod tests {
             self.queue_b(handle);
         }
 
+        /// Fails if the gate gave up waiting: then nothing opened it, so the pusher of `A` was released by the timeout.
+        fn assert_gate_opened(&self) {
+            assert!(
+                !self.shared.gate.timed_out.load(Ordering::Acquire),
+                "the gate was never opened: the clone never closed, so the worker held at A gave up after {PATIENCE:?}"
+            );
+        }
+
         /// `B` was dropped once and nothing else happened to it, though the test still holds every clone.
         fn assert_b_dropped(&self) {
             wait_until("the clone to close", || self.closed());
             wait_until("the queued frame to be dropped", || {
                 self.events.dropped.load(Ordering::Acquire) >= 1
+                    || self.shared.gate.timed_out.load(Ordering::Acquire)
             });
+            self.assert_gate_opened();
             self.shard.close();
             assert_eq!(
                 self.events.dropped.load(Ordering::Acquire),
@@ -328,6 +345,7 @@ mod tests {
         // lets it go, and the frames are dropped once it has stopped.
         close_clone("shard", &clone, Instant::now() + PATIENCE);
         assert!(fixture.closed());
+        fixture.assert_gate_opened();
         assert_eq!(
             fixture.events.dropped.load(Ordering::Acquire),
             1,
