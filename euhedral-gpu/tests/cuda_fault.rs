@@ -18,12 +18,12 @@ mod skip;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use euhedral_core::frames::RunnableFrame;
-use euhedral_gpu::cuda::{CudaGpu, CudaModule};
+use euhedral_gpu::cuda::{CudaGpu, CudaModule, CudaStream};
 use euhedral_gpu::{
     Args, CompileOptions, Gpu, GpuError, LaneEnqueue, Launch, Module, RetireListener, RetireTicket,
-    Stream, StreamOptions, retire_into,
+    Stream, StreamOptions, retire_into, retire_pool_spec,
 };
+use euhedral_graph::WorkPool;
 
 const OPS: &str = include_str!("kernels/ops.cu");
 const OPS_PTX: &[u8] = include_bytes!("kernels/ops.ptx");
@@ -87,24 +87,22 @@ fn a_device_fault_surfaces_through_confirm_retired_and_poisons_the_device() {
     let after_poke = s[0].mark().unwrap();
     s[0].notify_retired(Box::new(Record(seen.clone()))).unwrap();
     s[1].await_marker(after_poke).unwrap();
-    let (sink, inbox) = inbox::sink_with_inbox();
+    let continuations =
+        Arc::new(WorkPool::unattached(retire_pool_spec::<CudaStream, ()>(&pool, 1)).unwrap());
+    let inbox = inbox::pool_inbox(&continuations);
     let confirmed = Arc::new(Mutex::new(Vec::new()));
     // Lane b's submitter travels with its continuation, which also tries to use the faulted device.
     let b = s.remove(1);
     assert!(
-        retire_into(b, &sink, None, {
+        retire_into(b, &continuations, None, {
             let confirmed = confirmed.clone();
-            move |mut stream, ticket| {
+            move |mut stream, ticket, _pool| {
                 let outcome = (
                     stream.confirm_retired(ticket),
                     matches!(stream.submit(|_| Ok(())), Err(GpuError::Poisoned(_))),
                     matches!(stream.mark(), Err(GpuError::Poisoned(_))),
                 );
-                RunnableFrame::new(
-                    1,
-                    Arc::new(move || confirmed.lock().unwrap().push(outcome.clone())),
-                )
-                .into_box()
+                confirmed.lock().unwrap().push(outcome);
             }
         })
         .is_ok()
@@ -150,9 +148,9 @@ fn a_device_fault_surfaces_through_confirm_retired_and_poisons_the_device() {
     assert!(pool.reached(after_poke));
     assert_eq!(s[0].queue().completed(), after_poke.value);
 
-    // The continuation behind the fault is still offered by the device's callback.
+    // The continuation behind the fault is still released by the device's callback.
     assert!(wait_until(Duration::from_secs(10), || {
-        inbox::work(&sink, &inbox);
+        inbox::pool_work(&continuations, &inbox);
         !confirmed.lock().unwrap().is_empty()
     }));
     let confirmed = confirmed.lock().unwrap();

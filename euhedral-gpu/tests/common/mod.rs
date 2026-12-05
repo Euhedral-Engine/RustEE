@@ -315,7 +315,7 @@ impl<L: Lane> Deferrable for Item<L> {
 }
 
 /// Runs each frame a source hands out, as a worker would.
-struct Runner;
+pub struct Runner;
 
 impl LatticeTerminal for Runner {
     fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}

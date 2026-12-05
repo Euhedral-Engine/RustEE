@@ -46,8 +46,9 @@ mod streams {
     use super::*;
     use std::time::{Duration, Instant};
 
+    use euhedral_gpu::cuda::CudaStream;
     use euhedral_gpu::{Enqueue, Gpu, GpuError, LaneEnqueue, Stream, StreamOptions};
-    use euhedral_graph::{LaneId, LanePool, Marker};
+    use euhedral_graph::{LaneId, LanePool, Marker, WorkPool};
     use euhedral_memory::cuda::{DeviceMemory, PinnedHost};
     use euhedral_memory::{Backend, LocationId};
 
@@ -240,42 +241,40 @@ mod streams {
     }
 
     #[test]
-    fn retire_into_emits_a_continuation_frame() {
-        use euhedral_core::frames::RunnableFrame;
+    fn retire_into_runs_its_continuation_in_the_pool() {
         let Some(gpu) = gpu() else { return };
         let (pool, mut s) = gpu.open_lanes(&["a"], StreamOptions::default()).unwrap();
         let mem = device_memory(&gpu);
         let buf = mem.alloc(1 << 20).unwrap();
-        let (sink, inbox) = inbox::sink_with_inbox();
+        let continuations = Arc::new(
+            WorkPool::unattached(euhedral_gpu::retire_pool_spec::<CudaStream, ()>(&pool, 1))
+                .unwrap(),
+        );
+        let inbox = inbox::pool_inbox(&continuations);
         let ran = Arc::new(std::sync::Mutex::new(Vec::new()));
         s[0].submit(|q| {
             // SAFETY: a live device allocation, used by nothing else.
             unsafe { q.memset(buf.addr, 1, 1 << 20) }
         })
         .unwrap();
-        // The submitter travels with its continuation: the frame owns it, confirms the ticket, and drops it.
+        // The submitter travels with its continuation: the continuation owns it, confirms the ticket, and drops it.
         let stream = s.remove(0);
         assert!(
-            euhedral_gpu::retire_into(stream, &sink, None, {
+            euhedral_gpu::retire_into(stream, &continuations, None, {
                 let ran = ran.clone();
-                move |mut stream, ticket| {
-                    let outcome = stream.confirm_retired(ticket);
-                    RunnableFrame::new(
-                        1,
-                        Arc::new(move || ran.lock().unwrap().push(outcome.clone())),
-                    )
-                    .into_box()
+                move |mut stream, ticket, _pool| {
+                    ran.lock().unwrap().push(stream.confirm_retired(ticket));
                 }
             })
             .is_ok()
         );
-        // The test thread is the worker: it runs what the sink holds until the continuation ran.
+        // The test thread is the worker: it runs what the pool holds until the continuation ran.
         assert!(wait_until(Duration::from_secs(5), || {
-            inbox::work(&sink, &inbox);
+            inbox::pool_work(&continuations, &inbox);
             !ran.lock().unwrap().is_empty()
         }));
         assert_eq!(*ran.lock().unwrap(), [None]);
-        drop((sink, pool, s));
+        drop((continuations, pool, s));
         // SAFETY: the stream ended its work; nothing uses the block.
         unsafe { mem.free(buf) };
     }

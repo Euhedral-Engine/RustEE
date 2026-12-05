@@ -5,10 +5,11 @@
 //! - The kernels are in `kernels/pipeline.cu`, outside the crate's `src`, and are compiled with
 //!   `CudaModule::from_source`. Compiled modules are cached in `$EUHEDRAL_GPU_CACHE` when it is set, else in a
 //!   `gpu-module-cache` directory beside this executable.
-//! - Nothing on the lattice waits for the device, and nothing is locked: a replay's completion arrives as a frame,
-//!   which checks the result, updates the arguments, submits the next replay and arms its retirement. Lane a's
-//!   submitter and the graph have one owner at a time: each continuation frame owns them, uses them, and hands them to
-//!   the next (`retire_into` carries the stream with its continuation). The main thread checks a one-shot for the last
+//! - Nothing on the lattice waits for the device, and nothing is locked: a replay's continuation waits in a work
+//!   pool until the device's callback marks its retirement, then runs on a lattice worker, checks the result, updates
+//!   the arguments, submits the next replay and arms its retirement. Lane a's submitter and the graph have one owner
+//!   at a time: each continuation owns them, uses them, and hands them to the next (`retire_into` carries the stream
+//!   with its continuation). The main thread checks a one-shot for the last
 //!   frame, which hands them back so that dropping them (which waits for the device) happens there.
 //!
 //! Run with `cargo run -p euhedral-gpu --features cuda --example graph_replay`; NVRTC is found through
@@ -23,12 +24,12 @@ use std::time::Duration;
 use euhedral_core::config::LatticeConfig;
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::impls::DefaultExecutor;
-use euhedral_core::ingest::{IngestSink, QueueIngestSink};
 use euhedral_gpu::cuda::{CudaGpu, CudaGraph, CudaKernel, CudaModule, CudaStream};
 use euhedral_gpu::{
-    Args, CompileOptions, Gpu, GpuError, Graph, LaneEnqueue, Launch, Module, OnceFrame, Sequence,
-    Stream, StreamOptions, retire_into, retire_into_with,
+    Args, CompileOptions, Gpu, GpuError, Graph, LaneEnqueue, Launch, Module, RetirePool, Sequence,
+    Stream, StreamOptions, retire_into, retire_into_with, retire_pool_spec,
 };
+use euhedral_graph::WorkPool;
 use euhedral_hardware_utils::affinity;
 use euhedral_hardware_utils::util::CpuSet;
 use euhedral_memory::cuda::{DeviceMemory, PinnedHost};
@@ -39,8 +40,6 @@ const N: usize = 1 << 18;
 const BYTES: usize = N * 4;
 /// Replays after the recording's own run.
 const REPLAYS: u32 = 100;
-/// The routing hash of the continuation frames: one ordered lane.
-const LANE: u64 = 0x6772_6170;
 
 /// The arguments of iteration `i`.
 fn multiplier(i: u32) -> u32 {
@@ -73,7 +72,6 @@ struct Shared {
     out: Block,
     x_host: Vec<u32>,
     gpu: Arc<CudaGpu>,
-    sink: Arc<QueueIngestSink>,
 }
 
 /// What the chain hands back to the main thread when it ends: its result, and the pieces it owned, so that dropping
@@ -206,30 +204,33 @@ impl Shared {
     }
 }
 
-/// Arms the retirement of iteration `i`. The chain travels with its continuation: the frame the device's callback
-/// offers owns the stream and the graph, so no lock is taken anywhere on the path. Dropping a stream waits for the
+/// What travels with the stream from one continuation to the next, and the pool of continuations that carry it.
+type ChainState = (Arc<Shared>, CudaGraph, Finish);
+type ChainPool = Arc<RetirePool<CudaStream, ChainState>>;
+
+/// Arms the retirement of iteration `i`. The chain travels with its continuation: the continuation the device's
+/// callback releases owns the stream and the graph, so no lock is taken anywhere on the path. Dropping a stream waits for the
 /// device, so the lattice never drops one: a finished or failed chain hands its pieces to the main thread.
-fn arm(chain: Chain, i: u32) {
+fn arm(chain: Chain, i: u32, pool: &ChainPool) {
     let Chain {
         shared,
         stream,
         graph,
         finish,
     } = chain;
-    let sink = shared.sink.clone();
     let armed = retire_into_with(
         stream,
         (shared, graph, finish),
-        &sink,
+        pool,
         None,
-        move |stream, (shared, graph, finish), ticket| {
+        move |stream, (shared, graph, finish), ticket, pool| {
             let chain = Chain {
                 shared,
                 stream,
                 graph,
                 finish,
             };
-            OnceFrame::new(LANE, move || step(chain, i, ticket)).into_box()
+            step(chain, i, ticket, pool);
         },
     );
     if let Err(e) = armed {
@@ -244,7 +245,7 @@ fn arm(chain: Chain, i: u32) {
 }
 
 /// Iteration `i` retired: check it, then submit the next replay with its arguments, or finish.
-fn step(chain: Chain, i: u32, ticket: euhedral_gpu::RetireTicket) {
+fn step(chain: Chain, i: u32, ticket: euhedral_gpu::RetireTicket, pool: &ChainPool) {
     let Chain {
         shared,
         mut stream,
@@ -289,6 +290,7 @@ fn step(chain: Chain, i: u32, ticket: euhedral_gpu::RetireTicket) {
                 finish,
             },
             next,
+            pool,
         ),
         Err(e) => end(finish, stream, graph, Err(e.to_string())),
     }
@@ -335,7 +337,7 @@ fn run() -> Result<(), String> {
     config.startup_timeout = Duration::from_secs(10);
     config.shutdown_timeout = Duration::from_secs(5);
     let lattice = ControlPlaneLattice::new(config).map_err(|e| format!("{e:?}"))?;
-    let (_pool, streams) = gpu
+    let (lanes, streams) = gpu
         .open_lanes(&["compute-a", "compute-b"], StreamOptions::default())
         .map_err(|e| e.to_string())?;
     let mut streams = streams.into_iter();
@@ -343,10 +345,18 @@ fn run() -> Result<(), String> {
         streams.next().ok_or("no lane a")?,
         streams.next().ok_or("no lane b")?,
     );
-    let sink = Arc::new(QueueIngestSink::new());
-    lattice
-        .add_upstream(sink.delegate())
-        .map_err(|e| format!("{e:?}"))?;
+    // One pool per state class: the upload carries none, the replay chain carries its graph.
+    let upload_pool = Arc::new(
+        WorkPool::attached(&lattice, retire_pool_spec::<CudaStream, ()>(&lanes, 1))
+            .map_err(|e| format!("{e:?}"))?,
+    );
+    let pool: ChainPool = Arc::new(
+        WorkPool::attached(
+            &lattice,
+            retire_pool_spec::<CudaStream, ChainState>(&lanes, 1),
+        )
+        .map_err(|e| format!("{e:?}"))?,
+    );
 
     // Buffers: device x, y, z, and pinned host memory for the input and the output.
     let mem = DeviceMemory {
@@ -372,7 +382,6 @@ fn run() -> Result<(), String> {
         out,
         x_host,
         gpu: gpu.clone(),
-        sink: sink.clone(),
     });
 
     // The input upload. Its completion is a frame that carries lane a back to the main thread, so the main thread
@@ -385,12 +394,9 @@ fn run() -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let uploaded = Handoff::new();
     let uploaded_set = uploaded.clone();
-    retire_into(lane_a, &sink, None, move |mut stream, ticket| {
+    retire_into(lane_a, &upload_pool, None, move |mut stream, ticket, _| {
         let failure = stream.confirm_retired(ticket);
-        OnceFrame::new(LANE, move || {
-            uploaded_set.send((stream, failure));
-        })
-        .into_box()
+        uploaded_set.send((stream, failure));
     })
     .map_err(|e| e.error.to_string())?;
     let (mut lane_a, failure) = check_until_set(&uploaded, "the upload")?;
@@ -413,13 +419,16 @@ fn run() -> Result<(), String> {
             finish: Finish(Some(waiter.clone())),
         },
         0,
+        &pool,
     );
 
     let outcome = check_until_set(&waiter, "the chain")?;
 
     // Shut down: nothing is pending once the last frame ran. The streams and the graph come home to be dropped here.
-    sink.complete();
+    upload_pool.complete();
+    pool.complete();
     lattice.close();
+    drop((upload_pool, pool));
     drop(outcome.parts);
     drop(shared);
     // SAFETY: the streams ended their work as they dropped; nothing uses the blocks.

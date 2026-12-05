@@ -362,10 +362,9 @@ impl Stream for FakeStream {
             ));
         }
         if ticket.status() == POISONED_STATUS {
-            return self
-                .gpu
-                .poisoned()
-                .map(|cause| GpuError::Poisoned(Box::new(cause)));
+            return Some(self.gpu.poisoned().map_or(GpuError::DeclaredDead, |cause| {
+                GpuError::Poisoned(Box::new(cause))
+            }));
         }
         self.kept.release_through(ticket.seq());
         if ticket.status() != 0 {

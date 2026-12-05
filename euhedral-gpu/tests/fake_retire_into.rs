@@ -1,27 +1,33 @@
-//! `retire_into`: the device's retirement offers the continuation to the caller's sink. No GPU, no wall clock.
+//! `retire_into`: the continuation waits in a work pool until the device's callback marks its retirement arrived, or
+//! the user's health check declares the device dead. No GPU, no wall clock.
 #![allow(
     clippy::disallowed_types,
     reason = "test fixtures: the test thread locks its records"
 )]
 #![cfg(feature = "fake")]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use euhedral_core::frames::{FrameBox, RunnableFrame};
+use euhedral_core::generics::LatticeSource;
 use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason, IngestSink as _, QueueIngestSink};
 use euhedral_gpu::fake::{FakeFault, FakeGpu, FakeStream};
 use euhedral_gpu::{
-    Args, CompileOptions, Gpu, GpuError, LaneEnqueue, Launch, Module, POISONED_STATUS,
-    RetireTicket, Stream, StreamOptions, retire_into, retire_into_with,
+    Args, CompileOptions, Continuation, Gpu, GpuError, LaneEnqueue, Launch, Module,
+    POISONED_STATUS, RetireError, RetirePool, RetireTicket, Stream, StreamOptions,
+    open_shared_lanes, retire_into, retire_into_with, retire_pool_spec,
 };
+use euhedral_graph::{ControlError, DeviceQueue, LaneControl, LaneId, LanePool, QueueId, WorkPool};
 
+mod common;
 #[path = "common/inbox.rs"]
 mod inbox;
 
+use common::{Runner, health_check};
 use inbox::sink_with_inbox;
 
 type Seen = Arc<Mutex<Vec<(RetireTicket, Option<GpuError>)>>>;
+type Pool<T = ()> = Arc<RetirePool<FakeStream, T>>;
 
 fn gpu_with_fault() -> Arc<FakeGpu> {
     let gpu = FakeGpu::new();
@@ -29,9 +35,45 @@ fn gpu_with_fault() -> Arc<FakeGpu> {
     gpu
 }
 
-fn stream(gpu: &Arc<FakeGpu>) -> FakeStream {
-    let (_pool, mut streams) = gpu.open_lanes(&["a"], StreamOptions::default()).unwrap();
-    streams.remove(0)
+/// A continuation pool over the lanes `names` of `gpu`, with the user's health check as its readiness check, and a
+/// runner behind every partition (the test thread is the worker).
+fn rig<T: Send + 'static>(
+    gpu: &Arc<FakeGpu>,
+    names: &[&str],
+) -> (Pool<T>, Arc<LanePool>, Vec<FakeStream>) {
+    let (lanes, streams) = gpu.open_lanes(names, StreamOptions::default()).unwrap();
+    let pool = pool_over(gpu, &lanes);
+    (pool, lanes, streams)
+}
+
+fn pool_over<T: Send + 'static>(gpu: &Arc<FakeGpu>, lanes: &Arc<LanePool>) -> Pool<T> {
+    pool_checked(gpu, lanes, Arc::new(AtomicBool::new(true)))
+}
+
+/// The pool, whose health check runs only while `armed` is set.
+fn pool_checked<T: Send + 'static>(
+    gpu: &Arc<FakeGpu>,
+    lanes: &Arc<LanePool>,
+    armed: Arc<AtomicBool>,
+) -> Pool<T> {
+    let check = health_check(gpu, lanes);
+    let spec = retire_pool_spec::<FakeStream, T>(lanes, 2).with_readiness(move |_, _| {
+        if armed.load(Ordering::Acquire) {
+            check();
+        }
+    });
+    let pool = Arc::new(WorkPool::unattached(spec).unwrap());
+    for source in pool.sources() {
+        source.clone().add_downstream(Arc::new(Runner));
+    }
+    pool
+}
+
+/// One round of requests: what a worker pool does when it visits every source.
+fn pump<T: Send + 'static>(pool: &Pool<T>) {
+    for source in pool.sources() {
+        source.request(u64::MAX);
+    }
 }
 
 fn fault(gpu: &Arc<FakeGpu>, stream: &mut FakeStream) {
@@ -48,121 +90,36 @@ fn fault(gpu: &Arc<FakeGpu>, stream: &mut FakeStream) {
 }
 
 /// A continuation that settles its ticket and records the outcome.
-fn record(
+fn record<T: Send + 'static>(
     seen: &Seen,
-) -> impl FnOnce(FakeStream, RetireTicket) -> euhedral_core::frames::FrameBox + Send + 'static {
+) -> impl FnOnce(FakeStream, RetireTicket, &Pool<T>) + Send + 'static {
     let seen = seen.clone();
-    move |mut stream, ticket| {
+    move |mut stream, ticket, _pool| {
         let outcome = stream.confirm_retired(ticket);
         seen.lock().unwrap().push((ticket, outcome));
-        RunnableFrame::new(1, Arc::new(|| {})).into_box()
     }
 }
 
-#[test]
-fn the_continuation_reaches_the_sink_once_with_the_tickets_status() {
-    let gpu = gpu_with_fault();
-    let (sink, collect) = sink_with_inbox();
-    let seen = Seen::default();
-    retire_into(stream(&gpu), &sink, None, record(&seen)).unwrap();
-    assert_eq!(sink.size(), 0, "the device has not reached it");
-    gpu.run_until_idle();
-    assert_eq!(sink.size(), 1);
-    assert!(seen.lock().unwrap().is_empty(), "the callback runs nothing");
-    inbox::work(&sink, &collect);
-    let seen = seen.lock().unwrap();
-    assert_eq!(seen.len(), 1);
-    assert_eq!(
-        (seen[0].0.seq(), seen[0].0.status(), &seen[0].1),
-        (0, 0, &None)
-    );
-}
+/// The dead-letter queue, its inbox, the handle to it, and the reasons its handler saw.
+type Letters = (
+    Arc<QueueIngestSink>,
+    Arc<inbox::Inbox>,
+    DeadLetterHandle,
+    Arc<Mutex<Vec<DeadLetterReason>>>,
+);
 
-#[test]
-fn a_fault_status_arrives_as_such() {
-    let gpu = gpu_with_fault();
-    let mut stream = stream(&gpu);
-    fault(&gpu, &mut stream);
-    let (sink, collect) = sink_with_inbox();
-    let seen = Seen::default();
-    retire_into(stream, &sink, None, record(&seen)).unwrap();
-    gpu.run_until_idle();
-    inbox::work(&sink, &collect);
-    let seen = seen.lock().unwrap();
-    assert_eq!(seen.len(), 1);
-    assert!(!seen[0].0.ok() && seen[0].0.status() != POISONED_STATUS);
-    assert!(matches!(seen[0].1, Some(GpuError::Poisoned(_))));
-}
-
-#[test]
-fn a_poisoned_device_answers_at_once_with_the_poisoned_status() {
-    let gpu = gpu_with_fault();
-    let mut stream = stream(&gpu);
-    fault(&gpu, &mut stream);
-    gpu.run_until_idle();
-    gpu.observe_fault();
-    assert!(gpu.poisoned().is_some());
-    let (sink, collect) = sink_with_inbox();
-    let seen = Seen::default();
-    retire_into(stream, &sink, None, record(&seen)).unwrap();
-    assert_eq!(sink.size(), 1, "no device step was needed");
-    inbox::work(&sink, &collect);
-    let seen = seen.lock().unwrap();
-    assert_eq!(seen.len(), 1);
-    assert_eq!(seen[0].0.status(), POISONED_STATUS);
-    assert!(matches!(seen[0].1, Some(GpuError::Poisoned(_))));
-}
-
-#[test]
-fn a_stream_with_a_ticket_outstanding_comes_back_with_nothing_armed() {
-    let gpu = gpu_with_fault();
-    let mut stream = stream(&gpu);
-    stream.arm_retirement().unwrap();
-    let sink = Arc::new(QueueIngestSink::new());
-    let seen = Seen::default();
-    let Err(error) = retire_into_with(stream, 41u32, &sink, None, {
-        let record = record(&seen);
-        move |stream, _, ticket| record(stream, ticket)
-    }) else {
-        panic!("a stream with a ticket outstanding was accepted")
-    };
-    assert!(
-        matches!(error.error, GpuError::Invalid(_)),
-        "{:?}",
-        error.error
-    );
-    assert_eq!(error.state, 41);
-    let mut stream = error.stream;
-    gpu.run_until_idle();
-    assert_eq!(sink.size(), 0, "nothing was armed");
-    assert!(
-        stream.poll_retired().is_some(),
-        "the earlier ticket is still its own"
-    );
-}
-
-#[test]
-fn a_failed_arming_returns_the_stream_and_state() {
-    let gpu = gpu_with_fault();
-    let mut stream = stream(&gpu);
-    fault(&gpu, &mut stream);
-    gpu.run_until_idle();
-    assert!(gpu.poisoned().is_none(), "the host has not seen the fault");
-    let sink = Arc::new(QueueIngestSink::new());
-    let seen = Seen::default();
-    let Err(error) = retire_into_with(stream, 41u32, &sink, None, {
-        let record = record(&seen);
-        move |stream, _, ticket| record(stream, ticket)
-    }) else {
-        panic!("arming on a faulted device succeeded")
-    };
-    assert!(
-        matches!(error.error, GpuError::Poisoned(_)),
-        "{:?}",
-        error.error
-    );
-    assert_eq!(error.state, 41);
-    assert_eq!(sink.size(), 0);
+/// A dead-letter handle whose handler records each reason and drops its letter, and the inbox the test thread works.
+fn letters() -> Letters {
+    let (queue, inbox) = sink_with_inbox();
+    let reasons = Arc::new(Mutex::new(Vec::new()));
+    let handle = DeadLetterHandle::new(queue.clone(), {
+        let reasons = reasons.clone();
+        move |frame, reason: DeadLetterReason| {
+            reasons.lock().unwrap().push(reason);
+            drop(frame);
+        }
+    });
+    (queue, inbox, handle, reasons)
 }
 
 /// Counts how often it is dropped.
@@ -176,72 +133,127 @@ impl Drop for Probe {
 }
 
 #[test]
-fn a_refused_continuation_goes_to_the_dead_letter_handler_on_a_worker() {
+fn the_continuation_runs_once_on_a_worker_with_the_tickets_status() {
     let gpu = gpu_with_fault();
-    let sink = Arc::new(QueueIngestSink::new());
-    let (letters, collect) = sink_with_inbox();
-    let reasons = Arc::new(Mutex::new(Vec::new()));
-    let handle = DeadLetterHandle::new(letters.clone(), {
-        let reasons = reasons.clone();
-        move |frame, reason: DeadLetterReason| {
-            reasons.lock().unwrap().push(reason);
-            drop(frame);
-        }
-    });
+    let (pool, _lanes, mut streams) = rig(&gpu, &["a"]);
     let seen = Seen::default();
-    retire_into(stream(&gpu), &sink, Some(&handle), record(&seen)).unwrap();
-    sink.complete();
-    gpu.run_until_idle();
-    assert!(
-        reasons.lock().unwrap().is_empty(),
-        "the callback runs no handler"
-    );
-    assert_eq!(letters.size(), 1);
-    inbox::work(&letters, &collect);
-    assert_eq!(
-        *reasons.lock().unwrap(),
-        [DeadLetterReason::SourceCompleted]
-    );
+    retire_into(streams.remove(0), &pool, None, record(&seen)).unwrap();
+    pump(&pool);
     assert!(
         seen.lock().unwrap().is_empty(),
-        "the continuation did not run"
+        "the device has not reached it"
     );
-}
-
-#[test]
-fn a_refused_continuation_without_a_handler_is_stranded_and_nothing_runs() {
-    let gpu = gpu_with_fault();
-    let sink = Arc::new(QueueIngestSink::new());
-    let drops = Arc::new(AtomicUsize::new(0));
-    let ran = Arc::new(AtomicUsize::new(0));
-    let probe = Probe(drops.clone());
-    retire_into_with(stream(&gpu), probe, &sink, None, {
-        let ran = ran.clone();
-        move |_, _probe, _| {
-            ran.fetch_add(1, Ordering::Relaxed);
-            RunnableFrame::new(1, Arc::new(|| {})).into_box()
-        }
-    })
-    .unwrap();
-    sink.complete();
     gpu.run_until_idle();
+    assert!(seen.lock().unwrap().is_empty(), "the callback runs nothing");
+    pump(&pool);
+    pump(&pool);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
     assert_eq!(
-        (ran.load(Ordering::Relaxed), drops.load(Ordering::Relaxed)),
-        (0, 0)
+        (seen[0].0.seq(), seen[0].0.status(), &seen[0].1),
+        (0, 0, &None)
     );
 }
 
 #[test]
-fn a_completed_sink_refuses_the_call_and_hands_back_the_stream_and_state() {
+fn a_fault_status_arrives_as_such() {
     let gpu = gpu_with_fault();
-    let sink = Arc::new(QueueIngestSink::new());
-    sink.complete();
+    let (pool, _lanes, mut streams) = rig(&gpu, &["a"]);
+    let mut stream = streams.remove(0);
+    fault(&gpu, &mut stream);
     let seen = Seen::default();
-    let Err(error) = retire_into_with(stream(&gpu), 41u32, &sink, None, {
+    retire_into(stream, &pool, None, record(&seen)).unwrap();
+    gpu.run_until_idle();
+    pump(&pool);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert!(!seen[0].0.ok() && seen[0].0.status() != POISONED_STATUS);
+    assert!(matches!(seen[0].1, Some(GpuError::Poisoned(_))));
+}
+
+#[test]
+fn a_poisoned_device_answers_at_once_with_the_poisoned_status() {
+    let gpu = gpu_with_fault();
+    let (pool, _lanes, mut streams) = rig(&gpu, &["a"]);
+    let mut stream = streams.remove(0);
+    fault(&gpu, &mut stream);
+    gpu.run_until_idle();
+    gpu.observe_fault();
+    assert!(gpu.poisoned().is_some());
+    let seen = Seen::default();
+    retire_into(stream, &pool, None, record(&seen)).unwrap();
+    pump(&pool);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1, "no device step was needed");
+    assert_eq!(seen[0].0.status(), POISONED_STATUS);
+    assert!(matches!(seen[0].1, Some(GpuError::Poisoned(_))));
+}
+
+#[test]
+fn a_stream_with_a_ticket_outstanding_comes_back_with_nothing_armed() {
+    let gpu = gpu_with_fault();
+    let (pool, _lanes, mut streams) = rig(&gpu, &["a"]);
+    let mut stream = streams.remove(0);
+    stream.arm_retirement().unwrap();
+    let seen = Seen::default();
+    let Err(error) = retire_into_with(stream, 41u32, &pool, None, {
         let record = record(&seen);
-        move |stream, _, ticket| record(stream, ticket)
+        move |stream, _, ticket, pool| record(stream, ticket, pool)
     }) else {
-        panic!("a completed sink was accepted")
+        panic!("a stream with a ticket outstanding was accepted")
+    };
+    assert!(
+        matches!(error.error, GpuError::Invalid(_)),
+        "{:?}",
+        error.error
+    );
+    assert_eq!(error.state, 41);
+    let mut stream = error.stream;
+    gpu.run_until_idle();
+    pump(&pool);
+    assert!(seen.lock().unwrap().is_empty(), "nothing was armed");
+    assert!(
+        stream.poll_retired().is_some(),
+        "the earlier ticket is still its own"
+    );
+}
+
+#[test]
+fn a_failed_arming_returns_the_stream_and_state() {
+    let gpu = gpu_with_fault();
+    let (pool, _lanes, mut streams) = rig(&gpu, &["a"]);
+    let mut stream = streams.remove(0);
+    fault(&gpu, &mut stream);
+    gpu.run_until_idle();
+    assert!(gpu.poisoned().is_none(), "the host has not seen the fault");
+    let seen = Seen::default();
+    let Err(error) = retire_into_with(stream, 41u32, &pool, None, {
+        let record = record(&seen);
+        move |stream, _, ticket, pool| record(stream, ticket, pool)
+    }) else {
+        panic!("arming on a faulted device succeeded")
+    };
+    assert!(
+        matches!(error.error, GpuError::Poisoned(_)),
+        "{:?}",
+        error.error
+    );
+    assert_eq!(error.state, 41);
+    pump(&pool);
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_completed_pool_refuses_the_call_and_hands_back_the_stream_and_state() {
+    let gpu = gpu_with_fault();
+    let (pool, lanes, mut streams) = rig(&gpu, &["a"]);
+    pool.complete();
+    let seen = Seen::default();
+    let Err(error) = retire_into_with(streams.remove(0), 41u32, &pool, None, {
+        let record = record(&seen);
+        move |stream, _, ticket, pool| record(stream, ticket, pool)
+    }) else {
+        panic!("a completed pool was accepted")
     };
     assert!(
         matches!(error.error, GpuError::Invalid(_)),
@@ -252,89 +264,461 @@ fn a_completed_sink_refuses_the_call_and_hands_back_the_stream_and_state() {
     gpu.run_until_idle();
     assert!(seen.lock().unwrap().is_empty(), "nothing was armed");
     assert_eq!(error.stream.outstanding_tickets(), 0);
-}
-
-/// A continuation whose frame counts its runs.
-fn counting(
-    ran: &Arc<AtomicUsize>,
-) -> impl FnOnce(FakeStream, RetireTicket) -> FrameBox + Send + 'static {
-    let ran = ran.clone();
-    move |mut stream, ticket| {
-        let _ = stream.confirm_retired(ticket);
-        RunnableFrame::new(
-            1,
-            Arc::new(move || {
-                ran.fetch_add(1, Ordering::Relaxed);
-            }),
-        )
-        .into_box()
-    }
+    // The refusal armed nothing: the next retirement of this stream is still number 0.
+    let again = pool_over(&gpu, &lanes);
+    retire_into(error.stream, &again, None, record(&seen)).unwrap();
+    gpu.run_until_idle();
+    pump(&again);
+    assert_eq!(seen.lock().unwrap()[0].0.seq(), 0);
 }
 
 #[test]
-fn the_frame_the_continuation_returns_is_offered_to_the_sink_and_runs_once() {
+fn a_pool_whose_partition_for_the_lane_completed_refuses_before_arming() {
     let gpu = gpu_with_fault();
-    let (sink, inbox) = sink_with_inbox();
-    let ran = Arc::new(AtomicUsize::new(0));
-    retire_into(stream(&gpu), &sink, None, counting(&ran)).unwrap();
+    let (pool, lanes, mut streams) = rig(&gpu, &["a", "b"]);
+    // Lane 0 offers to partition 0; the other partition stays open, so the pool as a whole is not complete.
+    pool.sources()[0].complete();
+    assert!(!pool.is_complete());
+    let seen = Seen::default();
+    let Err(error) = retire_into_with(streams.remove(0), 41u32, &pool, None, {
+        let record = record(&seen);
+        move |stream, _, ticket, pool| record(stream, ticket, pool)
+    }) else {
+        panic!("a partition that completed accepted the call")
+    };
+    assert!(
+        matches!(error.error, GpuError::Invalid(_)),
+        "{:?}",
+        error.error
+    );
+    assert_eq!(error.state, 41);
     gpu.run_until_idle();
-    inbox::work(&sink, &inbox);
-    assert_eq!(ran.load(Ordering::Relaxed), 0, "only the carrier ran");
-    assert_eq!(sink.size(), 1, "the continuation's frame was offered");
-    inbox::work(&sink, &inbox);
-    assert_eq!(ran.load(Ordering::Relaxed), 1);
+    assert_eq!(error.stream.outstanding_tickets(), 0);
+    // Nothing was armed: the next retirement of this stream is still number 0.
+    let again = pool_over(&gpu, &lanes);
+    retire_into(error.stream, &again, None, record(&seen)).unwrap();
+    gpu.run_until_idle();
+    pump(&again);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0.seq(), 0);
 }
 
 #[test]
-fn a_continuation_frame_the_sink_refuses_goes_to_the_dead_letter_handler() {
+fn a_stream_of_another_lane_pool_is_refused_with_nothing_armed() {
     let gpu = gpu_with_fault();
-    let (sink, inbox) = sink_with_inbox();
-    let (letters, letter_inbox) = sink_with_inbox();
-    let reasons = Arc::new(Mutex::new(Vec::new()));
-    let handle = DeadLetterHandle::new(letters.clone(), {
-        let reasons = reasons.clone();
-        move |frame, reason: DeadLetterReason| {
-            reasons.lock().unwrap().push(reason);
-            drop(frame);
-        }
-    });
-    let ran = Arc::new(AtomicUsize::new(0));
-    retire_into(stream(&gpu), &sink, Some(&handle), counting(&ran)).unwrap();
+    let (pool, _lanes, _streams) = rig(&gpu, &["a"]);
+    let (other_pool, _other_lanes, mut others) = rig(&gpu, &["b"]);
+    let seen = Seen::default();
+    let Err(error) = retire_into_with(others.remove(0), 41u32, &pool, None, {
+        let record = record(&seen);
+        move |stream, _, ticket, pool| record(stream, ticket, pool)
+    }) else {
+        panic!("a stream of another lane pool was accepted")
+    };
+    assert!(
+        matches!(error.error, GpuError::Invalid(_)),
+        "{:?}",
+        error.error
+    );
+    assert_eq!(error.state, 41);
     gpu.run_until_idle();
-    inbox::deliver(&sink);
-    sink.complete();
-    inbox::run_delivered(&inbox);
-    assert_eq!(letters.size(), 1, "the refused frame went to the handle");
-    inbox::work(&letters, &letter_inbox);
+    pump(&pool);
+    assert!(seen.lock().unwrap().is_empty());
+    // Nothing was armed on the stream: its own pool takes it as its first retirement.
+    retire_into(error.stream, &other_pool, None, record(&seen)).unwrap();
+    gpu.run_until_idle();
+    pump(&other_pool);
+    assert_eq!(seen.lock().unwrap()[0].0.seq(), 0);
+}
+
+#[test]
+fn a_continuation_behind_a_faulted_lane_ends_failed_once_the_health_check_declares_the_device_dead()
+{
+    let gpu = gpu_with_fault();
+    let (lanes, mut streams) = gpu
+        .open_lanes(&["a", "b"], StreamOptions::default())
+        .unwrap();
+    let armed = Arc::new(AtomicBool::new(false));
+    let pool = pool_checked(&gpu, &lanes, armed.clone());
+    let mut b = streams.remove(1);
+    let mut a = streams.remove(0);
+    fault(&gpu, &mut a);
+    let behind = a.mark().unwrap();
+    // Lane b waits for lane a's marker, which the fault keeps from completing: its callback never fires.
+    b.await_marker(behind).unwrap();
+    let seen = Seen::default();
+    retire_into(b, &pool, None, record(&seen)).unwrap();
+    gpu.run_until_idle();
+    pump(&pool);
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "nothing answered the retirement"
+    );
+    // The user's health check looks at the device, finds the failure and declares it dead.
+    assert!(!lanes.is_dead());
+    armed.store(true, Ordering::Release);
+    pump(&pool);
+    pump(&pool);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1, "released once");
+    assert_eq!(seen[0].0.status(), POISONED_STATUS);
+    assert!(
+        matches!(seen[0].1, Some(GpuError::Poisoned(_))),
+        "{:?}",
+        seen[0].1
+    );
+    assert!(lanes.is_dead());
+}
+
+#[test]
+fn a_retirement_released_by_the_declaration_confirms_as_declared_dead() {
+    let gpu = FakeGpu::new();
+    let (pool, lanes, mut streams) = rig(&gpu, &["a"]);
+    let seen = Seen::default();
+    retire_into(streams.remove(0), &pool, None, record(&seen)).unwrap();
+    // The device is never stepped: nothing answers, and nothing failed.
+    pump(&pool);
+    assert!(seen.lock().unwrap().is_empty());
+    lanes.declare_dead();
+    pump(&pool);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0.status(), POISONED_STATUS);
+    assert_eq!(seen[0].1, Some(GpuError::DeclaredDead));
+    assert!(gpu.poisoned().is_none(), "the device did not fail");
+}
+
+#[test]
+fn a_shared_lane_confirms_a_declared_dead_release_as_failed() {
+    let gpu = FakeGpu::new();
+    let lanes = open_shared_lanes(&gpu, &[("a", StreamOptions::default())]).unwrap();
+    let lane = lanes.pool.lane(LaneId(0));
+    assert_eq!(
+        lane.confirm_retired(POISONED_STATUS),
+        Some(ControlError::Failed(GpuError::DeclaredDead.to_string()))
+    );
+    assert_eq!(lane.confirm_retired(0), None);
+}
+
+#[test]
+fn a_continuation_that_never_ran_goes_to_the_dead_letter_handler_on_a_worker() {
+    let gpu = gpu_with_fault();
+    let (pool, _lanes, mut streams) = rig(&gpu, &["a"]);
+    let (queue, inbox, handle, reasons) = letters();
+    let seen = Seen::default();
+    retire_into(streams.remove(0), &pool, Some(&handle), record(&seen)).unwrap();
+    pool.complete();
+    gpu.run_until_idle();
+    drop(pool);
+    assert!(
+        reasons.lock().unwrap().is_empty(),
+        "the drop runs no handler"
+    );
+    assert_eq!(queue.size(), 1);
+    inbox::work(&queue, &inbox);
     assert_eq!(
         *reasons.lock().unwrap(),
         [DeadLetterReason::SourceCompleted]
     );
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "the continuation did not run"
+    );
+}
+
+/// What a dead-letter handler that opens its letter saw: a take, and a second take.
+type State = (u32, Probe);
+type Opened = (Option<(FakeStream, State)>, bool);
+
+#[test]
+fn a_handler_takes_the_stream_and_state_out_of_a_stranded_continuation() {
+    takes_out_of_a_stranded_continuation(true);
+}
+
+#[test]
+fn a_take_before_the_retirement_arrived_returns_the_stream_and_state_too() {
+    takes_out_of_a_stranded_continuation(false);
+}
+
+/// `arrived`: the device ran the work before the pool dropped, so the retirement arrived; otherwise it did not.
+fn takes_out_of_a_stranded_continuation(arrived: bool) {
+    let gpu = gpu_with_fault();
+    let (pool, _lanes, mut streams) = rig(&gpu, &["a"]);
+    let (queue, inbox) = sink_with_inbox();
+    let opened: Arc<Mutex<Option<Opened>>> = Arc::default();
+    let handle = DeadLetterHandle::new(queue.clone(), {
+        let opened = opened.clone();
+        move |mut letter, _reason| {
+            let letter = letter
+                .downcast_mut::<Continuation<FakeStream, State>>()
+                .expect("a retire_into letter");
+            let taken = letter.take();
+            let again = letter.take().is_none();
+            *opened.lock().unwrap() = Some((taken, again));
+        }
+    });
+    let drops = Arc::new(AtomicUsize::new(0));
+    let ran = Arc::new(AtomicUsize::new(0));
+    retire_into_with(
+        streams.remove(0),
+        (41u32, Probe(drops.clone())),
+        &pool,
+        Some(&handle),
+        {
+            let ran = ran.clone();
+            move |_, _, _, _| {
+                ran.fetch_add(1, Ordering::Relaxed);
+            }
+        },
+    )
+    .unwrap();
+    pool.complete();
+    if arrived {
+        gpu.run_until_idle();
+    }
+    drop(pool);
+    assert_eq!(queue.size(), 1);
+    inbox::work(&queue, &inbox);
+    let (taken, again) = opened.lock().unwrap().take().expect("the handler ran");
+    assert!(again, "a second take returns nothing");
+    let (stream, (state, probe)) = taken.expect("the first take returns what the letter carried");
+    assert_eq!(state, 41);
+    assert_eq!(stream.lane(), LaneId(0), "the stream of the retirement");
+    assert_eq!(
+        drops.load(Ordering::Relaxed),
+        0,
+        "the emptied letter, dropped when the handler returned, destroyed nothing"
+    );
+    assert_eq!(queue.size(), 0, "and sent nothing to the queue");
+    assert_eq!(ran.load(Ordering::Relaxed), 0);
+    drop(probe);
+    assert_eq!(drops.load(Ordering::Relaxed), 1);
+}
+
+/// A queue that runs a hook once when `retire_into` reads the lane's issued marker: after its checks and arming, before
+/// its offer.
+struct Hooked {
+    inner: Arc<dyn DeviceQueue>,
+    hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl std::fmt::Debug for Hooked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Hooked")
+    }
+}
+
+impl DeviceQueue for Hooked {
+    fn id(&self) -> QueueId {
+        self.inner.id()
+    }
+    fn completed(&self) -> u64 {
+        self.inner.completed()
+    }
+    fn issued(&self) -> u64 {
+        if let Some(hook) = self.hook.lock().unwrap().take() {
+            hook();
+        }
+        self.inner.issued()
+    }
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+    fn control(&self) -> Option<&dyn LaneControl> {
+        self.inner.control()
+    }
+    fn failure_domain(&self) -> Option<Arc<euhedral_graph::FailureDomain>> {
+        self.inner.failure_domain()
+    }
+}
+
+/// A one-lane pool of states `T` whose `complete` lands after `retire_into`'s checks and before its offer.
+fn racing_pool<T: Send + 'static>() -> (Arc<FakeGpu>, Pool<T>, FakeStream) {
+    let gpu = gpu_with_fault();
+    let (lanes, mut streams) = gpu.open_lanes(&["a"], StreamOptions::default()).unwrap();
+    let hooked = Arc::new(Hooked {
+        inner: lanes.lane(LaneId(0)).clone(),
+        hook: Mutex::new(None),
+    });
+    let racing = Arc::new(LanePool::new(vec![hooked.clone() as Arc<dyn DeviceQueue>]));
+    let spec = retire_pool_spec::<FakeStream, T>(&racing, 1);
+    let pool: Pool<T> = Arc::new(WorkPool::unattached(spec).unwrap());
+    for source in pool.sources() {
+        source.clone().add_downstream(Arc::new(Runner));
+    }
+    let completing = pool.clone();
+    *hooked.hook.lock().unwrap() = Some(Box::new(move || completing.complete()));
+    (gpu, pool, streams.remove(0))
+}
+
+#[test]
+fn a_complete_that_lands_after_the_checks_sends_the_continuation_to_the_dead_letter_handler() {
+    let (gpu, pool, stream) = racing_pool::<()>();
+    let (queue, inbox, handle, reasons) = letters();
+    let seen = Seen::default();
+    assert!(retire_into(stream, &pool, Some(&handle), record(&seen)).is_ok());
+    assert!(pool.is_complete(), "the complete landed before the offer");
+    gpu.run_until_idle();
+    assert_eq!(queue.size(), 1, "the refused continuation was given up");
+    inbox::work(&queue, &inbox);
+    assert_eq!(
+        *reasons.lock().unwrap(),
+        [DeadLetterReason::SourceCompleted]
+    );
+    assert!(seen.lock().unwrap().is_empty(), "nothing ran");
+}
+
+#[test]
+fn a_complete_that_lands_after_the_checks_drops_the_continuation_without_a_handler() {
+    let (gpu, pool, stream) = racing_pool::<Probe>();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let ran = Arc::new(AtomicUsize::new(0));
+    let result = retire_into_with(stream, Probe(drops.clone()), &pool, None, {
+        let ran = ran.clone();
+        move |_, _, _, _| {
+            ran.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    assert!(result.is_ok());
+    assert!(pool.is_complete());
+    assert_eq!(
+        drops.load(Ordering::Relaxed),
+        1,
+        "dropped with the refused offer"
+    );
+    gpu.run_until_idle();
     assert_eq!(ran.load(Ordering::Relaxed), 0);
 }
 
 #[test]
-fn a_continuation_is_leaked_not_dropped_when_the_sink_and_the_dead_letter_queue_both_completed() {
+fn a_continuation_that_never_ran_without_a_handler_is_dropped_and_nothing_runs() {
     let gpu = gpu_with_fault();
-    let sink = Arc::new(QueueIngestSink::new());
+    let (pool, _lanes, mut streams) = rig(&gpu, &["a"]);
+    let drops = Arc::new(AtomicUsize::new(0));
+    let ran = Arc::new(AtomicUsize::new(0));
+    retire_into_with(streams.remove(0), Probe(drops.clone()), &pool, None, {
+        let ran = ran.clone();
+        move |_, _probe, _, _| {
+            ran.fetch_add(1, Ordering::Relaxed);
+        }
+    })
+    .unwrap();
+    pool.complete();
+    gpu.run_until_idle();
+    assert_eq!(
+        drops.load(Ordering::Relaxed),
+        0,
+        "held until the pool drops"
+    );
+    drop(pool);
+    assert_eq!(
+        (ran.load(Ordering::Relaxed), drops.load(Ordering::Relaxed)),
+        (0, 1)
+    );
+}
+
+#[test]
+fn a_dead_letter_handler_that_drops_its_letter_is_called_once() {
+    let gpu = gpu_with_fault();
+    let (pool, _lanes, mut streams) = rig(&gpu, &["a"]);
+    let (queue, inbox, handle, reasons) = letters();
+    let drops = Arc::new(AtomicUsize::new(0));
+    retire_into_with(
+        streams.remove(0),
+        Probe(drops.clone()),
+        &pool,
+        Some(&handle),
+        |_, _probe, _, _| {},
+    )
+    .unwrap();
+    pool.complete();
+    drop(pool);
+    inbox::work(&queue, &inbox);
+    assert_eq!(reasons.lock().unwrap().len(), 1);
+    assert_eq!(
+        drops.load(Ordering::Relaxed),
+        1,
+        "the letter's drop dropped the state"
+    );
+    inbox::work(&queue, &inbox);
+    assert_eq!(queue.size(), 0, "the dropped letter sent nothing again");
+    assert_eq!(reasons.lock().unwrap().len(), 1);
+}
+
+/// Arms the next retirement of the chain from inside the continuation, with the pool it is given.
+fn rearm(stream: FakeStream, pool: &Pool, handle: Option<DeadLetterHandle>, ran: Arc<AtomicUsize>) {
+    let next = handle.clone();
+    retire_into(
+        stream,
+        pool,
+        handle.as_ref(),
+        move |stream, _ticket, pool| {
+            ran.fetch_add(1, Ordering::Relaxed);
+            rearm(stream, pool, next, ran.clone());
+        },
+    )
+    .unwrap_or_else(|RetireError { error, .. }| panic!("{error}"));
+}
+
+#[test]
+fn a_rearming_chain_whose_pool_is_forced_complete_reaches_the_dead_letter_handler() {
+    let gpu = gpu_with_fault();
+    let (pool, _lanes, mut streams) = rig(&gpu, &["a"]);
+    let (queue, inbox, handle, reasons) = letters();
+    let ran = Arc::new(AtomicUsize::new(0));
+    rearm(streams.remove(0), &pool, Some(handle), ran.clone());
+    gpu.run_until_idle();
+    pump(&pool);
+    assert_eq!(
+        ran.load(Ordering::Relaxed),
+        1,
+        "the first retirement continued"
+    );
+    pool.complete();
+    gpu.run_until_idle();
+    pump(&pool);
+    assert_eq!(
+        ran.load(Ordering::Relaxed),
+        1,
+        "a completed pool runs nothing more"
+    );
+    let weak = Arc::downgrade(&pool);
+    drop(pool);
+    assert!(
+        weak.upgrade().is_none(),
+        "the chain's closure holds no strong reference to the pool"
+    );
+    inbox::work(&queue, &inbox);
+    assert_eq!(
+        *reasons.lock().unwrap(),
+        [DeadLetterReason::SourceCompleted]
+    );
+}
+
+#[test]
+fn a_stranded_continuation_is_leaked_when_the_dead_letter_queue_completed_first() {
+    let gpu = gpu_with_fault();
+    let (pool, _lanes, mut streams) = rig(&gpu, &["a"]);
     let letters = Arc::new(QueueIngestSink::new());
     let handle = DeadLetterHandle::new(letters.clone(), |_, _| {});
     let drops = Arc::new(AtomicUsize::new(0));
     retire_into_with(
-        stream(&gpu),
+        streams.remove(0),
         Probe(drops.clone()),
-        &sink,
+        &pool,
         Some(&handle),
-        |_, _probe, _| RunnableFrame::new(1, Arc::new(|| {})).into_box(),
+        |_, _probe, _, _| {},
     )
     .unwrap();
-    sink.complete();
+    pool.complete();
     letters.complete();
     gpu.run_until_idle();
+    drop(pool);
     assert_eq!(letters.size(), 0);
     assert_eq!(
         drops.load(Ordering::Relaxed),
         0,
-        "the state was leaked, not dropped on the device's thread"
+        "the state was leaked, not dropped"
     );
 }

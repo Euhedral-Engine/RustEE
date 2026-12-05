@@ -260,6 +260,12 @@ impl<L: DeviceQueue + ?Sized> LanePool<L> {
         self.domains.iter().any(|domain| domain.is_dead())
     }
 
+    /// Whether a wait on `slot`'s retirement is over: the callback arrived, or the failure domain was declared dead (the
+    /// declaration releases a retirement that will never be answered). Never blocks.
+    pub fn retired(&self, slot: &RetireSlot) -> bool {
+        slot.arrived() || self.is_dead()
+    }
+
     /// Whether `marker`'s work has completed. Never blocks. A marker of another queue, or of a lane
     /// this pool does not have, is never reached.
     pub fn reached(&self, marker: Marker) -> bool {

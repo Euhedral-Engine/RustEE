@@ -29,7 +29,7 @@
 //! Feature: `testing` adds `testing::FakeDevice` and `testing::StageHarness`. Asynchronous
 //! file and socket I/O (`AsyncIo`) is in `euhedral-io`.
 
-// Modules that need `unsafe` (`Sequencer`, `StageGraph`, `HostCompletion`, `RetireSlot`) allow
+// Modules that need `unsafe` (`Sequencer`, `StageGraph`, `HostCompletion`) allow
 // it themselves, each use with a `// SAFETY:` comment; nowhere else.
 #![deny(unsafe_code)]
 #![cfg_attr(
@@ -58,7 +58,7 @@ pub use lanes::{
     ControlError, DeviceQueue, FailureDomain, LaneControl, LaneId, LanePool, LanePoolBuilder,
     Marker, QueueId,
 };
-pub use retire_slot::{RetireSlot, RetireTarget};
+pub use retire_slot::RetireSlot;
 pub use sequencer::{DEFAULT_TICKETS, Entry, Progress, Sequencer, Slot, Ticket, TicketsRefused};
 pub use stage_graph::{
     DEFAULT_RETRY_BACKSTOP, EdgeKind, ExternalEdge, Gate, GateRef, GraphError, GraphRuntime,
