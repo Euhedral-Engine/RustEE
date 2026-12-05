@@ -841,14 +841,19 @@ fn update_clone(name: &str, clone: &ObjectClone, snapshot: Option<&CoreSnapshot>
     clone.update(snapshot);
 }
 
-/// Closes `clone`, waits for its workers until `deadline`, and dumps its locks.
+/// Closes `clone`, waits for its workers until `deadline`, drops the frames it still holds, and
+/// dumps its locks.
 fn close_clone(name: &str, clone: &ObjectClone, deadline: Instant) {
     if panic::catch_unwind(AssertUnwindSafe(|| clone.close())).is_err() {
         log::error!(target: name, "failed to close the clone on core {:?}", clone.core());
     }
-    if let Some(registry) = clone.liveness_registry()
-        && !registry.await_termination(deadline)
-    {
+    let stopped = clone
+        .liveness_registry()
+        .is_none_or(|registry| registry.await_termination(deadline));
+    if stopped {
+        while panic::catch_unwind(AssertUnwindSafe(|| clone.reset(deadline))).is_ok_and(|n| n > 0) {
+        }
+    } else {
         log::warn!(
             target: name,
             "timed out waiting for the workers of the clone on core {:?}; continuing shutdown",
