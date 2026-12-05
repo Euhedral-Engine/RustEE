@@ -400,6 +400,38 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
     }
 }
 
+/// The elements a single consumer may take in one visit: the count queued when the batch was made. An element
+/// offered while the visit runs waits for the next batch, so a stream of offers cannot hold the visit back.
+/// Plain state: the holder of the consumer owns it.
+pub struct QueuedBatch {
+    left: u64,
+}
+
+impl QueuedBatch {
+    /// A batch of what `consumer` holds now.
+    pub fn of<T, S: SlotStorage<T>>(consumer: &Consumer<T, Single, S>) -> Self {
+        Self {
+            left: consumer.size_long(),
+        }
+    }
+
+    /// The next element of the batch, or `None` once it is spent or the queue is empty.
+    pub fn next<T, S: SlotStorage<T>>(
+        &mut self,
+        consumer: &mut Consumer<T, Single, S>,
+    ) -> Option<T> {
+        if self.left == 0 {
+            return None;
+        }
+        self.left -= 1;
+        let item = consumer.poll();
+        if item.is_none() {
+            self.left = 0;
+        }
+        item
+    }
+}
+
 impl<T, S: SlotStorage<T>> Clone for Consumer<T, Multi, S> {
     fn clone(&self) -> Self {
         Self {

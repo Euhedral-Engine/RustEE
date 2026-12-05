@@ -1090,10 +1090,15 @@ fn http3_quic_four_shapes_and_single_connection_multiplexing() {
 
 /// A call whose reply proves the client's source was visited after it was made.
 fn barrier_call<P: RetryPolicy>(rig: &Rig<P>, addr: SocketAddr) {
+    barrier_call_to(rig, addr, "localhost");
+}
+
+/// A barrier call to `authority`: a call to another authority takes no idle connection of `localhost`.
+fn barrier_call_to<P: RetryPolicy>(rig: &Rig<P>, addr: SocketAddr, authority: &'static str) {
     let (h, brx) = CollectHandler::pair();
     let req = RequestHead::new(Method::Post, Piece::from_static(b"/echo"))
         .with_scheme(Scheme::Http)
-        .with_authority(Authority::parse_static("localhost").unwrap());
+        .with_authority(Authority::parse_static(authority).unwrap());
     let opts = CallOptions::default()
         .with_explicit_addr(addr)
         .with_alpn(AlpnPreference::Http1Only);
@@ -1490,14 +1495,27 @@ fn retry_policy_handles_429_retry_after_with_step_clock_and_401_header_replaceme
         )
         .unwrap();
 
-    // A later call is handled after the visit that armed the backoff, so its reply is the sync
-    // point for stepping the clock.
+    // A later call is handled after the visit that armed the backoff, so its reply is the sync point for
+    // stepping the clock. It goes to another authority, so it leaves the idle connection of the 429 call alone:
+    // a retry that fired in that visit would reuse that connection at once, and the reuse count shows it. The
+    // first barrier call opens the connection of the other authority and the second reuses it.
     recv_patience(&retry_armed_rx, "429 retry decision");
-    let barrier = || barrier_call(&rig, addr);
+    let reused = || rig.client.counters().connections_reused();
+    let barrier = || barrier_call_to(&rig, addr, "other.localhost");
+    let reused_before = reused();
     barrier();
-    assert!(rx.try_recv().is_err(), "retried before the backoff elapsed");
+    assert_eq!(
+        reused(),
+        reused_before,
+        "retried before the backoff elapsed"
+    );
     clock.advance_by(Duration::from_millis(999));
     barrier();
+    assert_eq!(
+        reused(),
+        reused_before + 1,
+        "retried before the backoff elapsed"
+    );
     assert!(rx.try_recv().is_err(), "retried before the backoff elapsed");
     clock.advance_by(Duration::from_millis(1));
     let resp = recv_patience(&rx, "429 retried response").expect("retried ok");

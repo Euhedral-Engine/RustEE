@@ -14,5 +14,5 @@ pub use partitioned::{
 pub use plain_queue::PlainQueue;
 pub use queue::{
     Consumer, MpmcQueue, MpscQueue, Multi, PointerMpmcQueue, PointerMpscQueue, PointerSpmcQueue,
-    PointerSpscQueue, Producer, Queue, Role, Single, Sink, SpmcQueue, SpscQueue,
+    PointerSpscQueue, Producer, Queue, QueuedBatch, Role, Single, Sink, SpmcQueue, SpscQueue,
 };
