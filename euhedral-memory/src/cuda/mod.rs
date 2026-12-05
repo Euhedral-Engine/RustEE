@@ -413,6 +413,8 @@ pub struct Device {
     me: std::sync::Weak<Device>,
     /// Where the device's blocking frees and unloads wait for a moment with nothing in flight, once attached.
     deferral: std::sync::OnceLock<crate::deferred::WeakDeferral>,
+    /// The device's dead flag: every queue made over this `Device` gives it (`DeviceQueue::health`).
+    health: Arc<euhedral_graph::DeviceHealth>,
 }
 
 // SAFETY: a primary context is process-wide and usable from any thread once pushed.
@@ -452,7 +454,13 @@ impl Device {
             ctx,
             me: me.clone(),
             deferral: std::sync::OnceLock::new(),
+            health: euhedral_graph::DeviceHealth::new(),
         }))
+    }
+
+    /// The device's dead flag, one per `Device` object: every GPU made over this `Device` (`CudaGpu::from_device`) shares it.
+    pub fn health(&self) -> &Arc<euhedral_graph::DeviceHealth> {
+        &self.health
     }
 
     /// This device's `Arc` (`None` only while it is being dropped).

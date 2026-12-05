@@ -242,17 +242,19 @@ drop(copy_lane); // a shutdown call: made here, in the source's stop path, never
 submits to a lane (`Lane::submit_marked_after`). To run work on lanes in order, build an ordered `euhedral_graph::WorkPool`
 (`WorkPoolSpec::with_ordered`) with one partition per lane: a frame submits to its lane's stream when it runs, offers its
 successor behind the marker the submission returned, and a frame that must wait for a retirement holds its partition until
-the callback arrives. A frame that hears `Busy` is offered again, at the back of its partition: order is promised only
-after submission. Thread safe: any thread offers frames and any worker runs them.
+the callback arrives. Nothing in RustEE offers a frame again: a frame that hears `Busy` (the marker ring is full; nothing
+was submitted) hands itself back to its caller, and the caller offers it again, at the back of its partition: order is
+promised only after submission. A front frame that is killed leaves its partition before its callback arrives, so a
+frame that holds memory the device still reads must carry no kill flag. Thread safe: any thread offers frames and any worker runs them.
 
 ```rust,no_run
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use euhedral_core::frames::{Frame, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::impls::FrameFactory;
 use euhedral_gpu::fake::{FakeGpu, FakeStream};
-use euhedral_gpu::{Lane, LaneEnqueue, Stream, StreamOptions, open_shared_lanes};
+use euhedral_gpu::{GpuError, Lane, LaneEnqueue, Stream, StreamOptions, open_shared_lanes};
 use euhedral_graph::{Clock, Deferrable, LaneId, LanePool, Wait, WorkPool, WorkPoolSpec};
 
 type FakeLane = <FakeStream as Stream>::Lane;
@@ -261,6 +263,8 @@ type FakeLane = <FakeStream as Stream>::Lane;
 struct Fill {
     lanes: Arc<LanePool<FakeLane>>,
     at: u64,
+    /// The words whose frame heard `Busy`: nothing re-offers a frame, so the caller reads this and offers again.
+    busy: Arc<Mutex<Vec<u64>>>,
 }
 
 impl Frame for Fill {
@@ -272,7 +276,15 @@ impl Frame for Fill {
             .lane(LaneId(0))
             .submit_marked_after(&[], |q| unsafe { q.memset(at, 7, 4) });
         // A marker comes back with the submission: offer the next frame behind it, or ask for a retirement.
-        submitted.map(|_| ()).map_err(|e| FrameError::failed(e.to_string()))
+        match submitted {
+            Ok(_) => Ok(()),
+            // Nothing was submitted: the caller offers this word again.
+            Err(GpuError::Busy) => {
+                self.busy.lock().unwrap().push(at);
+                Ok(())
+            }
+            Err(e) => Err(FrameError::failed(e.to_string())),
+        }
     }
 }
 
@@ -302,18 +314,26 @@ let spec = WorkPoolSpec::new(1, 1, Clock::wall(), |_recycler| {
 .with_readiness(|_partition, _release| {});
 let work = WorkPool::unattached(spec).unwrap();
 // Attach a receiver to each of `work.sources()` (`LatticeSource::add_downstream`); the lattice's workers then run the frame.
-let fill = Fill { lanes: lanes.pool.clone(), at: word };
+let busy = Arc::new(Mutex::new(Vec::new()));
+let fill = Fill { lanes: lanes.pool.clone(), at: word, busy: busy.clone() };
 assert!(work.offer(0, work.take_frame(fill)).is_ok());
+// Later, after the workers ran the frame: offer again each word whose frame heard `Busy`, behind what is queued.
+for at in std::mem::take(&mut *busy.lock().unwrap()) {
+    let again = Fill { lanes: lanes.pool.clone(), at, busy: busy.clone() };
+    assert!(work.offer(0, work.take_frame(again)).is_ok());
+}
 ```
 
 The device's health is the caller's. RustEE adds no polling and no fault query: a failed submission ends its frame with
 the error, and a device fault that no callback reports is found by the caller's own check, run from the pool's readiness
 closure (which a request of any partition calls): it asks the lanes' queues whether their work completed
-(`LaneControl::completed`, which poisons the device on a failed query) and, when `Gpu::poisoned` is set, calls
+(`DeviceQueue::completed`, which poisons the device on a failed query) and, when `Gpu::poisoned` is set, calls
 `declare_dead` on the pool. A declaration is the device's, not the view's: it reaches every waiter on the device,
 whichever of `SharedLanes::pool` and `SharedLanes::queues`, or any pool built over the same streams, it reads, so a frame
-that waits for a retirement is released and sees the failure (`confirm_retired`) instead of waiting for a callback that
-never comes. A pool of several devices marks every one of them dead: build one pool per GPU to keep one running.
+that waits for a retirement is released instead of waiting for a callback that never comes. A released frame finds its
+retirement slot empty (`RetireSlot::status` is `None`: no callback stored a status) and must treat that as failed: it is not
+confirmed as `Poisoned(cause)`. The dead flag is the `Device`'s (`Device::health`), so every `CudaGpu::from_device` over
+one `Device` object shares it; two `Device` objects of one card do not. A pool of several devices marks every one of them dead: build one pool per GPU to keep one running.
 
 A pool of several backends is built by hand: `LanePoolBuilder::reserve` a range per backend, `Gpu::open_lanes_at` at the
 range's first lane and `LanePoolBuilder::set` each stream's `queue()`. A lane refuses (`Err(Invalid)`) a marker of a
@@ -321,8 +341,8 @@ lane its own opening call did not make: a frame behind a marker of another backe
 (`LanePool::reached`) before it submits. So lanes of two `open_lanes_at` calls on one device cannot order on the device:
 open the lanes that must order each other in one call.
 
-Every retirement that ends because of a device fault, the faulting work's own included, is confirmed as
-`Poisoned(cause)`, where `cause` is exactly `Gpu::poisoned()`. It is a `Fault` with `call` `"device work"`, the driver's `code` and its `name`. A status that is not a device fault (the work failed, the device is intact) is confirmed as `Call`.
+Every retirement that a callback ends because of a device fault, the faulting work's own included, is confirmed as
+`Poisoned(cause)`, where `cause` is exactly `Gpu::poisoned()`. It is a `Fault` with `call` `"device work"`, the driver's `code` and its `name`. A status that is not a device fault (the work failed, the device is intact) is confirmed as `Call`. A retirement no callback ends (the caller declared the device dead and released the wait) has no status to confirm; see above.
 
 `retire_into` is the same shape for a chain of frames: the stream travels inside the continuation instead of living in a
 source, and the last frame hands it back to the source that stops it.
