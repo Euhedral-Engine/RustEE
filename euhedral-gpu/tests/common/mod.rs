@@ -10,7 +10,7 @@
 
 pub mod skip;
 
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Instant;
 
@@ -25,6 +25,24 @@ use euhedral_graph::{
 
 pub fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What a lattice does with a source one worker at a time: a worker that finds another inside drops its demand and
+/// returns `None`; else a frame the source holds, or a request of it.
+pub fn refill_alone(source: &dyn LatticeSource, inside: &AtomicBool) -> Option<FrameBox> {
+    if inside
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        return None;
+    }
+    let mut frame = None;
+    source.pull(&mut |f| frame = Some(f), &mut |_| false, 1);
+    if frame.is_none() {
+        source.request(1);
+    }
+    inside.store(false, Ordering::Release);
+    frame
 }
 
 pub type Kern<L> = <<L as Lane>::Gpu as Gpu>::Kernel;
