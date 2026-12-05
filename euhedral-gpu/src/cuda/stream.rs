@@ -3,7 +3,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use euhedral_graph::{DeviceHealth, DeviceQueue, LaneControl, LaneId, Marker, QueueId, RetireSlot};
+use euhedral_graph::{
+    DeviceQueue, FailureDomain, LaneControl, LaneId, Marker, QueueId, RetireSlot,
+};
 use euhedral_memory::cuda::{CuEvent, CuStream, Device, STREAM_NON_BLOCKING};
 
 use crate::handles::HandlePool;
@@ -591,8 +593,8 @@ impl DeviceQueue for CudaQueue {
         Some(self)
     }
 
-    fn health(&self) -> Option<Arc<DeviceHealth>> {
-        Some(self.gpu.device().health().clone())
+    fn failure_domain(&self) -> Option<Arc<FailureDomain>> {
+        Some(self.gpu.device().failure_domain().clone())
     }
 }
 

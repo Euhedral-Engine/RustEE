@@ -332,7 +332,7 @@ closure (which a request of any partition calls): it asks the lanes' queues whet
 whichever of `SharedLanes::pool` and `SharedLanes::queues`, or any pool built over the same streams, it reads, so a frame
 that waits for a retirement is released instead of waiting for a callback that never comes. A released frame finds its
 retirement slot empty (`RetireSlot::status` is `None`: no callback stored a status) and must treat that as failed: it is not
-confirmed as `Poisoned(cause)`. The dead flag is the `Device`'s (`Device::health`), so every `CudaGpu::from_device` over
+confirmed as `Poisoned(cause)`. The dead flag is the `Device`'s (`Device::failure_domain`), so every `CudaGpu::from_device` over
 one `Device` object shares it; two `Device` objects of one card do not. A pool of several devices marks every one of them dead: build one pool per GPU to keep one running.
 
 A pool of several backends is built by hand: `LanePoolBuilder::reserve` a range per backend, `Gpu::open_lanes_at` at the

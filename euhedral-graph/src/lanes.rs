@@ -94,27 +94,27 @@ pub trait DeviceQueue: Send + Sync + fmt::Debug {
         None
     }
 
-    /// The health handle of the device behind this queue: every queue of one device gives the same handle, so one
-    /// declaration reaches every pool over that device's streams. A queue with no device of its own gives none
-    /// (`None`, the default) and shares the handle its pool makes.
-    fn health(&self) -> Option<Arc<DeviceHealth>> {
+    /// The failure domain this queue belongs to: every queue of one failure domain gives the same handle, so one
+    /// declaration reaches every pool over its timelines. A queue that gives none (`None`, the default) shares the one
+    /// its pool makes.
+    fn failure_domain(&self) -> Option<Arc<FailureDomain>> {
         None
     }
 }
 
-/// Whether the user declared a device dead: one flag, shared by every [`LanePool`] over that device's queues. Thread
-/// safe; never blocks; a declaration cannot be undone.
+/// Whether the user declared a failure domain dead: one flag, shared by every [`LanePool`] over the queues of that
+/// domain. Thread safe; never blocks; a declaration cannot be undone.
 #[derive(Debug, Default)]
-pub struct DeviceHealth {
+pub struct FailureDomain {
     dead: AtomicBool,
 }
 
-impl DeviceHealth {
+impl FailureDomain {
     pub fn new() -> Arc<Self> {
         Arc::default()
     }
 
-    /// Marks the device dead. Idempotent.
+    /// Marks the failure domain dead. Idempotent.
     pub fn declare_dead(&self) {
         self.dead.store(true, Ordering::Release);
     }
@@ -164,7 +164,7 @@ pub trait LaneControl: Send + Sync {
     fn confirm_retired(&self, status: i32) -> Option<ControlError>;
 }
 
-/// The device lanes of a process: a numbered set of queues, their markers and the health of their devices.
+/// The device lanes of a process: a numbered set of queues, their markers and the failure domains they belong to.
 ///
 /// A marker names the queue and lane that issued it; [`reached`](Self::reached) says whether its work completed. Which
 /// lane a piece of work goes to is the caller's choice.
@@ -173,8 +173,8 @@ pub trait LaneControl: Send + Sync {
 /// backend's shared lane type gives the caller the lane itself to submit to ([`lane`](Self::lane)).
 pub struct LanePool<L: DeviceQueue + ?Sized = dyn DeviceQueue> {
     lanes: Vec<Arc<L>>,
-    /// The health handles of the lanes' devices, each once; lanes that give none share one the pool made.
-    health: Vec<Arc<DeviceHealth>>,
+    /// The failure domains of the lanes, each once; lanes that give none share one the pool made.
+    domains: Vec<Arc<FailureDomain>>,
 }
 
 impl<L: DeviceQueue + ?Sized> fmt::Debug for LanePool<L> {
@@ -203,7 +203,7 @@ impl<L: DeviceQueue + Sized + 'static> LanePool<L> {
             .collect();
         Arc::new(LanePool {
             lanes,
-            health: self.health.clone(),
+            domains: self.domains.clone(),
         })
     }
 }
@@ -215,21 +215,21 @@ impl<L: DeviceQueue + ?Sized> LanePool<L> {
             !lanes.is_empty() && lanes.len() <= 64,
             "a lane pool needs 1 to 64 lanes"
         );
-        let mut health: Vec<Arc<DeviceHealth>> = Vec::new();
+        let mut domains: Vec<Arc<FailureDomain>> = Vec::new();
         let mut unowned = false;
         for lane in &lanes {
-            match lane.health() {
-                Some(handle) if !health.iter().any(|known| Arc::ptr_eq(known, &handle)) => {
-                    health.push(handle);
+            match lane.failure_domain() {
+                Some(handle) if !domains.iter().any(|known| Arc::ptr_eq(known, &handle)) => {
+                    domains.push(handle);
                 }
                 Some(_) => {}
                 None => unowned = true,
             }
         }
         if unowned {
-            health.push(DeviceHealth::new());
+            domains.push(FailureDomain::new());
         }
-        Self { lanes, health }
+        Self { lanes, domains }
     }
 
     pub fn len(&self) -> usize {
@@ -244,20 +244,20 @@ impl<L: DeviceQueue + ?Sized> LanePool<L> {
         &self.lanes[id.0 as usize]
     }
 
-    /// Marks every device behind these lanes dead: every wait on one of their streams (a marker, a retirement), in
-    /// this pool, in a view [`as_queues`](Self::as_queues) made, or in any other pool over the same device's streams,
-    /// ends as failed, including waits that are not answered. A pool of several devices marks all of them: to isolate
-    /// one device, build one pool per device. Nothing detects a fault for the pool: the caller who learns the device
-    /// failed calls this. It cannot be undone. Idempotent, thread safe, never blocks.
+    /// Marks every failure domain of these lanes dead: every wait on one of their timelines (a marker, a retirement), in
+    /// this pool, in a view [`as_queues`](Self::as_queues) made, or in any other pool over the same domain, ends as
+    /// failed, including waits that are not answered. A pool over several failure domains marks all of them: to isolate
+    /// one, build one pool per failure domain. Nothing detects a failure for the pool: the caller who learns of it
+    /// calls this. It cannot be undone. Idempotent, thread safe, never blocks.
     pub fn declare_dead(&self) {
-        for health in &self.health {
-            health.declare_dead();
+        for domain in &self.domains {
+            domain.declare_dead();
         }
     }
 
-    /// Whether [`declare_dead`](Self::declare_dead) was called on this pool or on any pool over one of its devices.
+    /// Whether [`declare_dead`](Self::declare_dead) was called on this pool or on any pool over one of its failure domains.
     pub fn is_dead(&self) -> bool {
-        self.health.iter().any(|health| health.is_dead())
+        self.domains.iter().any(|domain| domain.is_dead())
     }
 
     /// Whether `marker`'s work has completed. Never blocks. A marker of another queue, or of a lane

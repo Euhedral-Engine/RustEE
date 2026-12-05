@@ -3,7 +3,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use euhedral_graph::{DeviceHealth, DeviceQueue, LaneControl, LaneId, Marker, QueueId, RetireSlot};
+use euhedral_graph::{
+    DeviceQueue, FailureDomain, LaneControl, LaneId, Marker, QueueId, RetireSlot,
+};
 
 use crate::kept::Kept;
 use crate::retire::{RetireSink, Retirements};
@@ -68,8 +70,8 @@ impl DeviceQueue for FakeQueue {
         Some(self)
     }
 
-    fn health(&self) -> Option<Arc<DeviceHealth>> {
-        Some(self.gpu.health.clone())
+    fn failure_domain(&self) -> Option<Arc<FailureDomain>> {
+        Some(self.gpu.failure_domain.clone())
     }
 }
 
