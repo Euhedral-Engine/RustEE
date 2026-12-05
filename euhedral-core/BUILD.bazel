@@ -118,7 +118,7 @@ rust_test(
     crate_name = "lock_scanner",
     crate_root = "tests/lock_scanner.rs",
     data = [
-        "//:docs/superpowers/specs/2026-10-28-lock-free-hot-path-audit.md",
+        "//:docs/euhedral-core/lock-free-hot-path-audit.md",
         "//:workspace_sources",
     ],
     deps = [

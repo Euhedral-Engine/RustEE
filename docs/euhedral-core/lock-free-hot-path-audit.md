@@ -794,7 +794,7 @@ Keep. Two adjustments remove lifecycle waits from hot entry points:
 
 ### 3.11 Overlaps with the lane-source plan
 
-The lane-source plan (`docs/superpowers/plans/2026-10-29-lane-source.md`, being built) builds these primitives in the
+The lane-source plan (`docs/euhedral-graph/lane-source-plan.md`, being built) builds these primitives in the
 Java shapes, and this plan consumes them; neither plan builds one twice:
 
 | Primitive | Lane-source part | Java counterpart | Consumed here by |
@@ -846,7 +846,7 @@ runtime" is the Java runtime `euhedral-graph` is derived from (its `runtime/grap
 
 ## 4. Fix plan
 
-The implementation plan is `docs/superpowers/plans/2026-10-29-lock-free-hot-path.md` (same branch): bite-sized TDD
+The implementation plan is `docs/euhedral-core/lock-free-hot-path-plan.md` (same branch): bite-sized TDD
 tasks, one draft PR per chunk. In outline:
 
 | Chunk | Fixes | Ratchet | Waits for |

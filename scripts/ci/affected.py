@@ -111,7 +111,7 @@ EVERYTHING = [
 ]
 
 # A member's directories whose files are compile data or targets: a `.md` there counts for its crate (the stale test of
-# the BUILD files reads them too: docs/design/bazel.md). A BUILD file anywhere in a member is the generator's output.
+# the BUILD files reads them too: docs/bazel/architecture.md). A BUILD file anywhere in a member is the generator's output.
 STALE_INPUT_DIRS = ("src/", "tests/", "examples/", "benches/")
 BUILD_FILES = ("BUILD.bazel", "BUILD")
 

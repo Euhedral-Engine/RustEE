@@ -671,7 +671,7 @@ jobs:
           test "$have" = "bazel $(cat .bazelversion)" || { echo "bazel is '$have', .bazelversion says $(cat .bazelversion)"; exit 1; }
 
       # MSVC's link.exe opens no path of 260 characters or more, and a doc test links the toolchain's rlibs from its
-      # runfiles directory (docs/design/bazel.md, "Windows path budget"). The repository's .bazelrc holds the project's
+      # runfiles directory (docs/bazel/architecture.md, "Windows path budget"). The repository's .bazelrc holds the project's
       # flags for that (`common:windows`); the output base is a machine path, so it is not in that file. It goes in user.bazelrc, the personal layer, for now: forge's machine layer has no Windows
       # output-base setting yet:
       # a short one, not the runner's profile directory.

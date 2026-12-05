@@ -1,4 +1,4 @@
-# RustEE's Bazel build (docs/design/bazel.md). Versions are the table in build/module/MODULE.bazel (forge build/CONTRACTS.md C4).
+# RustEE's Bazel build (docs/bazel/architecture.md). Versions are the table in build/module/MODULE.bazel (forge build/CONTRACTS.md C4).
 module(
     name = "euhedral_rustee",
     version = "0.0.0",

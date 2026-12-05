@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust 1.99.1 (edition 2024, `mise.toml`), workspace crates `euhedral-core`, `euhedral-graph`, `euhedral-memory`, `euhedral-hashing`; `libc` (dlopen) for the CUDA backend; CUDA driver API and NVRTC, both loaded at run time.
 
-**Spec:** `docs/superpowers/specs/2026-10-28-euhedral-gpu-design.md` (approved). Read it before any task; this plan argues from it and does not reopen it.
+**Spec:** `docs/euhedral-gpu/design.md` (approved). Read it before any task; this plan argues from it and does not reopen it.
 
 ## Decisions made by the planner
 

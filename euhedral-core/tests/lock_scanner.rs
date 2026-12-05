@@ -28,7 +28,7 @@ const EXEMPT_FILES: &[&str] = &[
 ];
 
 /// The audit the lifecycle ids are findings of.
-const AUDIT: &str = "docs/superpowers/specs/2026-10-28-lock-free-hot-path-audit.md";
+const AUDIT: &str = "docs/euhedral-core/lock-free-hot-path-audit.md";
 
 const LIFECYCLE: &str = "LIFECYCLE(";
 const JAVA_BACKOFF: &str = "JAVA-BACKOFF";

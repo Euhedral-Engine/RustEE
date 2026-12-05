@@ -8,7 +8,7 @@ exports_files([
     "Cargo.toml",
     "MODULE.bazel",
     "clippy.toml",
-    "docs/superpowers/specs/2026-10-28-lock-free-hot-path-audit.md",
+    "docs/euhedral-core/lock-free-hot-path-audit.md",
     "mise.toml",
     "rust-toolchain.toml",
 ])
