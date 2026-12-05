@@ -9,7 +9,7 @@
 
 A [`Timeline`](../../../euhedral-graph/src/lanes.rs) is any ordered timeline (a backend's queue, a copy engine, or [`FakeTimeline`](../../../euhedral-graph/src/testing.rs)) whose progress is read without blocking (`completed()`).
 
-- **`LanePool` and `LanePoolBuilder`:** A [`LanePool`](../../../euhedral-graph/src/lanes.rs) holds `1..=64` lanes. Single-backend callers open pools directly: a backend opens the pool. Multi-backend callers reserve `LaneId` ranges with [`LanePoolBuilder::reserve`](../../../euhedral-graph/src/lanes.rs), open each backend's queues at those IDs, fill them with `builder.set(...)`, and call `builder.build()`.
+- **`LanePool` and `LanePoolBuilder`:** A [`LanePool`](../../../euhedral-graph/src/lanes.rs) holds `1..=64` lanes. Single-backend callers open pools directly: a backend opens the pool. Multi-backend callers reserve `LaneId` ranges with [`LanePoolBuilder::reserve`](../../../euhedral-graph/src/lanes.rs), open each backend's queues at those IDs, fill them with `builder.set(...)`, and call `builder.build()`. Each of these, `LanePool::new`/`typed` and `LanePool::lane` returns `Err(ControlError::Invalid)` on a bad lane id or builder misuse, and changes nothing; `StageGraph` building returns `GraphError::Lanes` for a stage on a lane outside the pool.
 - **`Marker`:** A [`Marker`](../../../euhedral-graph/src/lanes.rs) names a point on one lane. `LanePool::reached(marker)` is `false` for a marker from another pool, and backend `await_marker` rejects it with `Invalid`.
 
 ## Lanes Under an Ordered `WorkPool`

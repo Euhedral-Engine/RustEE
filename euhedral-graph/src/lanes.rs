@@ -124,7 +124,7 @@ impl FailureDomain {
     }
 }
 
-/// Why a lane's control call did not do its work.
+/// Why a lane's control call, or a lane pool's or its builder's call, did not do its work.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ControlError {
     /// A resource is busy (a marker ring full, a slot an awaiter holds): nothing was done, and the call may be tried
@@ -185,8 +185,8 @@ impl<L: Timeline + ?Sized> fmt::Debug for LanePool<L> {
 }
 
 impl LanePool {
-    /// A pool over `lanes`; [`LaneId`] `i` is `lanes[i]`. Panics with no lanes or more than 64.
-    pub fn new(lanes: Vec<Arc<dyn Timeline>>) -> Self {
+    /// A pool over `lanes`; [`LaneId`] `i` is `lanes[i]`. `Err(Invalid)` with no lanes or more than 64.
+    pub fn new(lanes: Vec<Arc<dyn Timeline>>) -> Result<Self, ControlError> {
         Self::typed(lanes)
     }
 }
@@ -208,12 +208,14 @@ impl<L: Timeline + Sized + 'static> LanePool<L> {
 }
 
 impl<L: Timeline + ?Sized> LanePool<L> {
-    /// A pool over lanes of one type; [`LaneId`] `i` is `lanes[i]`. Panics with no lanes or more than 64.
-    pub fn typed(lanes: Vec<Arc<L>>) -> Self {
-        assert!(
-            !lanes.is_empty() && lanes.len() <= 64,
-            "a lane pool needs 1 to 64 lanes"
-        );
+    /// A pool over lanes of one type; [`LaneId`] `i` is `lanes[i]`. `Err(Invalid)` with no lanes or more than 64.
+    pub fn typed(lanes: Vec<Arc<L>>) -> Result<Self, ControlError> {
+        if lanes.is_empty() || lanes.len() > 64 {
+            return Err(ControlError::Invalid(format!(
+                "a lane pool needs 1 to 64 lanes, got {}",
+                lanes.len()
+            )));
+        }
         let mut domains: Vec<Arc<FailureDomain>> = Vec::new();
         let mut unowned = false;
         for lane in &lanes {
@@ -228,7 +230,7 @@ impl<L: Timeline + ?Sized> LanePool<L> {
         if unowned {
             domains.push(FailureDomain::new());
         }
-        Self { lanes, domains }
+        Ok(Self { lanes, domains })
     }
 
     pub fn len(&self) -> usize {
@@ -239,8 +241,16 @@ impl<L: Timeline + ?Sized> LanePool<L> {
         self.lanes.is_empty()
     }
 
-    pub fn lane(&self, id: LaneId) -> &Arc<L> {
-        &self.lanes[id.0 as usize]
+    /// The lane `id`, or `Err(Invalid)` when the pool has no such lane.
+    pub fn lane(&self, id: LaneId) -> Result<&Arc<L>, ControlError> {
+        self.lanes.get(usize::from(id.0)).ok_or_else(|| {
+            ControlError::Invalid(format!("lane {} of a pool of {}", id.0, self.lanes.len()))
+        })
+    }
+
+    /// The lane `id` of a caller that validated it against [`len`](Self::len); panics on a bad id.
+    pub(crate) fn lane_unchecked(&self, id: LaneId) -> &Arc<L> {
+        &self.lanes[usize::from(id.0)]
     }
 
     /// Marks every failure domain of these lanes dead: every wait on one of their timelines (a marker, a retirement), in
@@ -296,37 +306,51 @@ impl LanePoolBuilder {
         Self::default()
     }
 
-    /// The first of `count` consecutive lane ids, reserved for one backend's queues. Panics past
-    /// 64 lanes.
-    pub fn reserve(&mut self, count: usize) -> LaneId {
+    /// The first of `count` consecutive lane ids, reserved for one backend's queues. `Err(Invalid)` past 64 lanes,
+    /// and nothing is reserved.
+    pub fn reserve(&mut self, count: usize) -> Result<LaneId, ControlError> {
         let first = self.lanes.len();
-        assert!(
-            first + count <= 64,
-            "a lane pool holds at most 64 lanes ({first} reserved, {count} more asked)"
-        );
+        if count > 64 - first.min(64) {
+            return Err(ControlError::Invalid(format!(
+                "a lane pool holds at most 64 lanes ({first} reserved, {count} more asked)"
+            )));
+        }
         self.lanes.resize_with(first + count, || None);
-        LaneId(u16::try_from(first).expect("at most 64 lanes"))
+        Ok(LaneId(first as u16))
     }
 
-    /// Puts `queue` at a reserved `lane`. Panics if the lane was not reserved or is already set.
-    pub fn set(&mut self, lane: LaneId, queue: Arc<dyn Timeline>) {
-        let slot = self
-            .lanes
-            .get_mut(usize::from(lane.0))
-            .unwrap_or_else(|| panic!("lane {} was not reserved", lane.0));
-        assert!(slot.is_none(), "lane {} is already set", lane.0);
+    /// Puts `queue` at a reserved `lane`. `Err(Invalid)` if the lane was not reserved or is already set; the builder is
+    /// unchanged.
+    pub fn set(&mut self, lane: LaneId, queue: Arc<dyn Timeline>) -> Result<(), ControlError> {
+        let Some(slot) = self.lanes.get_mut(usize::from(lane.0)) else {
+            return Err(ControlError::Invalid(format!(
+                "lane {} was not reserved",
+                lane.0
+            )));
+        };
+        if slot.is_some() {
+            return Err(ControlError::Invalid(format!(
+                "lane {} is already set",
+                lane.0
+            )));
+        }
         *slot = Some(queue);
+        Ok(())
     }
 
-    /// The pool: lane `i` is the queue set at `i`. Panics if a reserved lane is unset.
-    pub fn build(self) -> Arc<LanePool> {
-        let queues = self
-            .lanes
-            .into_iter()
-            .enumerate()
-            .map(|(i, queue)| queue.unwrap_or_else(|| panic!("reserved lane {i} was never set")))
-            .collect();
-        Arc::new(LanePool::new(queues))
+    /// The pool: lane `i` is the queue set at `i`. `Err(Invalid)` if a reserved lane is unset, or if nothing is
+    /// reserved; the builder is unchanged, so the caller may set the lane and build again.
+    pub fn build(&self) -> Result<Arc<LanePool>, ControlError> {
+        let mut queues = Vec::with_capacity(self.lanes.len());
+        for (i, queue) in self.lanes.iter().enumerate() {
+            let Some(queue) = queue else {
+                return Err(ControlError::Invalid(format!(
+                    "reserved lane {i} was never set"
+                )));
+            };
+            queues.push(queue.clone());
+        }
+        LanePool::new(queues).map(Arc::new)
     }
 }
 

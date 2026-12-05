@@ -283,7 +283,7 @@ impl<L: Timeline + ?Sized> StageHarness<L> {
     /// the stage.)
     pub fn abandoned<Q>(&self, stage: &dyn Stage<Q, L>, quantum: &Q, home: LaneId) {
         let home = (self.lane.is_some() && stage.abandoned_may_enqueue())
-            .then(|| &**self.lanes.lane(home));
+            .then(|| &**self.lanes.lane_unchecked(home));
         stage.abandoned(quantum, home);
     }
 
