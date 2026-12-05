@@ -996,7 +996,33 @@ mod lattice {
     }
 
     #[test]
-    fn every_source_stays_attached_across_idle_visits() {
+    fn the_lattice_lets_go_of_every_source_once_the_pool_completes() {
+        let kit = Kit::new();
+        let lattice = start_lattice();
+        let pool = WorkPool::attached(&lattice, kit.spec(3, 0, Clock::wall())).unwrap();
+        assert!(
+            pool.sources().iter().all(|s| Arc::strong_count(s) > 1),
+            "the lattice holds each source while attached"
+        );
+        let sources: Vec<_> = pool.sources().iter().map(Arc::downgrade).collect();
+        pool.offer(0, kit.frame(1, None)).unwrap();
+        assert_eq!(kit.next(), Ev::Ran(1));
+        assert_eq!(kit.next(), Ev::Finally(1));
+        pool.complete();
+        lattice.close();
+        assert!(
+            pool.sources().iter().all(|s| Arc::strong_count(s) == 1),
+            "the lattice still holds a source of the completed pool"
+        );
+        drop(pool);
+        assert!(
+            sources.iter().all(|source| source.upgrade().is_none()),
+            "a source is still held after the pool and the lattice let go"
+        );
+    }
+
+    #[test]
+    fn every_source_serves_the_offers_of_every_round() {
         let kit = Kit::new();
         let lattice = start_lattice();
         let pool = WorkPool::attached(&lattice, kit.spec(3, 0, Clock::wall())).unwrap();

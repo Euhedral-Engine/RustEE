@@ -11,14 +11,16 @@
               held values sit behind a lock the test owns"
 )]
 
-#[path = "common/skip.rs"]
-mod skip;
+mod common;
+
+use common::{refill, skip};
 
 use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::impls::DefaultExecutor;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use euhedral_core::frames::{Failure, FrameBox};
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
@@ -95,17 +97,6 @@ impl LatticeReceiver for Collect {
     fn on_complete(&self) {}
 
     fn on_error(&self, _: Failure) {}
-}
-
-/// A frame the graph's source holds; else a request of the source, which delivers its
-/// frame to the receiver's queue.
-fn refill(source: &dyn LatticeSource) -> Option<FrameBox> {
-    let mut frame = None;
-    source.pull(&mut |f| frame = Some(f), &mut |_| false, 1);
-    if frame.is_none() {
-        source.request(1);
-    }
-    frame
 }
 
 fn run_frame(frame: FrameBox) {
@@ -267,6 +258,12 @@ fn warm_stages_replay_cached_graphs_and_quanta_run_without_allocating() {
         .clone()
         .add_downstream(Arc::new(Collect(queue.producer())));
     let mut started = 0usize;
+    // One hang guard over the whole test: a device that never retires its quanta fails the test by name.
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let stage_runs = || {
+        let stats = cache.stats();
+        stats.directs + stats.records + stats.rerecords + stats.replays
+    };
     // Starts `count` quanta at once (they overlap on the lanes and in the pools) and pumps until all of them retired.
     // A batch has at most `count` runs, frames out at once. With `hold`, nothing is reaped
     // until every quantum of the batch is framed; a device callback may retire some of them meanwhile.
@@ -292,8 +289,24 @@ fn warm_stages_replay_cached_graphs_and_quanta_run_without_allocating() {
                 let Some(frame) = frame else { break };
                 run_frame(frame);
             }
+            // Nothing is left to run: every stage ran, and each quantum not yet retired waits for its retirement.
+            assert_eq!(
+                stage_runs(),
+                2 * started as u64,
+                "every stage of the held batch ran"
+            );
+            assert_eq!(
+                graph.live(),
+                started - retired.load(Ordering::Acquire),
+                "each quantum not yet retired is parked on its retirement"
+            );
         }
         while retired.load(Ordering::Acquire) < started {
+            assert!(
+                Instant::now() < deadline,
+                "quanta never retired ({}/{started})",
+                retired.load(Ordering::Acquire)
+            );
             while let Some(frame) = frames.poll() {
                 run_frame(frame);
             }

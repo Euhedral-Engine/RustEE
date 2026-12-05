@@ -20,7 +20,7 @@ given, is called once per request and hands back the frames whose work is ready;
 frame that is alive and not ready holds the frames behind it, in its own partition only, until it is ready. A killed
 front goes out at once, so a frame that holds what its wait still guards must carry no kill flag. Order is promised only after submission: a frame offered again goes to the back.
 
-`offer_by_hash` queues a frame on the partition its routing hash picks, so the same hash always picks the same partition. As a `FrameSink`, the pool takes a frame of its own type by its hash and hands back any other frame.
+`offer_by_hash` offers a frame to the partition its routing hash picks, so the same hash always picks the same partition. As a `FrameSink`, the pool takes a frame of its own type by its hash and hands back any other frame.
 
 `offer` hands the frame back untouched (nothing of it runs) when the pool is complete, the partition does not exist,
 or the frame waits on a timeline the pool does not have. `complete` refuses all further work and completes the

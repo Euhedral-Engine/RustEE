@@ -5,7 +5,7 @@
 #![allow(
     clippy::disallowed_types,
     clippy::disallowed_methods,
-    reason = "test fixtures: peer threads stand in for the lattice's workers and the test sleeps between looks"
+    reason = "test fixtures: peer threads stand in for the lattice's workers, Mutexes hold the outcome log they fill, the markers a lane gave and what a quantum holds, and the test sleeps between looks"
 )]
 
 mod common;
@@ -13,14 +13,16 @@ mod common;
 use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::impls::DefaultExecutor;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::cuda_support::{Pinned, device_word, gpu, module, wait_until};
+use common::lock;
 use euhedral_core::frames::Failure;
 use euhedral_core::frames::FrameBox;
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_data_structures::queues::{Consumer, MpmcQueue, Multi, Producer};
+use euhedral_data_structures::sync::ClaimCell;
 use euhedral_gpu::cuda::{CudaKernel, CudaQueue};
 use euhedral_gpu::{
     Args, GpuError, Lane, LaneEnqueue, LaneStream, Launch, Module, SharedLanes, StreamOptions,
@@ -30,10 +32,6 @@ use euhedral_graph::{
     Clock, DEFAULT_RETRY_BACKSTOP, EdgeKind, GraphRuntime, LaneControl, LaneId, QuantumOutcome,
     RetireSlot, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageSpec, Submitted,
 };
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 fn lanes(gpu: &Arc<euhedral_gpu::cuda::CudaGpu>, count: usize) -> SharedLanes<CudaQueue> {
     let names = ["a", "b", "c", "d"];
@@ -155,17 +153,6 @@ impl LatticeReceiver for Collect {
     fn on_error(&self, _: Failure) {}
 }
 
-/// A frame the graph's source holds; else a request of the source, which delivers its
-/// frame to the receiver's queue.
-fn refill(source: &dyn LatticeSource) -> Option<FrameBox> {
-    let mut frame = None;
-    source.pull(&mut |f| frame = Some(f), &mut |_| false, 1);
-    if frame.is_none() {
-        source.request(1);
-    }
-    frame
-}
-
 fn run_frame(frame: FrameBox) {
     DefaultExecutor::new().run(frame);
 }
@@ -285,24 +272,19 @@ fn stages_submit_on_their_lanes_and_the_boundary_covers_both() {
     source
         .clone()
         .add_downstream(Arc::new(Collect(queue.producer())));
-    let gate = Arc::new(Mutex::new(()));
+    let inside = Arc::new(ClaimCell::new(()));
     let done = Arc::new(AtomicBool::new(false));
     let workers: Vec<_> = (0..4)
         .map(|_| {
-            let (frames, source, gate, done) =
-                (frames.clone(), source.clone(), gate.clone(), done.clone());
+            let (frames, source, inside, done) =
+                (frames.clone(), source.clone(), inside.clone(), done.clone());
             std::thread::spawn(move || {
                 while !done.load(Ordering::Acquire) {
                     if let Some(frame) = frames.poll() {
                         run_frame(frame);
                         continue;
                     }
-                    // One thread at a time is inside the source.
-                    let frame = {
-                        let _one = lock(&gate);
-                        refill(&*source)
-                    };
-                    match frame {
+                    match common::refill_alone(&*source, &inside) {
                         Some(frame) => run_frame(frame),
                         None => std::thread::yield_now(),
                     }
@@ -500,24 +482,19 @@ fn what_stages_hold_is_released_by_their_hooks_once_per_quantum() {
     source
         .clone()
         .add_downstream(Arc::new(Collect(queue.producer())));
-    let gate = Arc::new(Mutex::new(()));
+    let inside = Arc::new(ClaimCell::new(()));
     let done = Arc::new(AtomicBool::new(false));
     let workers: Vec<_> = (0..4)
         .map(|_| {
-            let (frames, source, gate, done) =
-                (frames.clone(), source.clone(), gate.clone(), done.clone());
+            let (frames, source, inside, done) =
+                (frames.clone(), source.clone(), inside.clone(), done.clone());
             std::thread::spawn(move || {
                 while !done.load(Ordering::Acquire) {
                     if let Some(frame) = frames.poll() {
                         run_frame(frame);
                         continue;
                     }
-                    // One thread at a time is inside the source.
-                    let frame = {
-                        let _one = lock(&gate);
-                        refill(&*source)
-                    };
-                    match frame {
+                    match common::refill_alone(&*source, &inside) {
                         Some(frame) => run_frame(frame),
                         None => std::thread::yield_now(),
                     }

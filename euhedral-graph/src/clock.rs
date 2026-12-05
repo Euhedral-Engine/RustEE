@@ -10,10 +10,14 @@ use std::sync::Arc;
 #[cfg(feature = "testing")]
 use crate::testing::StepClock;
 
-/// A source of the current instant. Cloning shares the same time. Thread safe.
+/// A source of the current instant: made with [`wall`](Self::wall) or, under feature `testing`,
+/// `stepped`, read with [`now`](Self::now). Cloning shares the same time. Thread safe.
 #[derive(Clone, Debug)]
-pub enum Clock {
-    Wall(Instant),
+pub struct Clock(Source);
+
+#[derive(Clone, Debug)]
+enum Source {
+    Wall,
     #[cfg(feature = "testing")]
     Stepped {
         epoch: Instant,
@@ -24,24 +28,24 @@ pub enum Clock {
 impl Clock {
     /// The wall clock.
     pub fn wall() -> Self {
-        Self::Wall(Instant::now())
+        Self(Source::Wall)
     }
 
     /// Time that moves only when the test moves `clock`. Needs feature `testing`.
     #[cfg(feature = "testing")]
     pub fn stepped(clock: Arc<StepClock>) -> Self {
-        Self::Stepped {
+        Self(Source::Stepped {
             epoch: Instant::now(),
             clock,
-        }
+        })
     }
 
     /// The instant now.
     pub fn now(&self) -> Instant {
-        match self {
-            Self::Wall(_) => Instant::now(),
+        match &self.0 {
+            Source::Wall => Instant::now(),
             #[cfg(feature = "testing")]
-            Self::Stepped { epoch, clock } => *epoch + Duration::from_nanos(clock.now_ns()),
+            Source::Stepped { epoch, clock } => *epoch + Duration::from_nanos(clock.now_ns()),
         }
     }
 }
