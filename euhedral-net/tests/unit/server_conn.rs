@@ -6,7 +6,9 @@ use euhedral_core::impls::DefaultExecutor;
 use euhedral_core::ingest::QueueIngestSink;
 use euhedral_graph::testing::StepClock;
 
-use crate::frame::{CommunicationMethod, RouteDecision, ServerInbound, ServerResponder};
+use crate::frame::{
+    CommunicationMethod, DetachedResponder, RouteDecision, ServerInbound, ServerResponder,
+};
 use crate::message::RequestHead;
 use crate::station::timeout_tests::Capture;
 
@@ -365,5 +367,376 @@ fn a_visit_takes_only_the_frame_control_events_queued_when_it_began() {
         reposter.formatted.load(Ordering::Relaxed),
         1,
         "the visit took frame control events posted after it began"
+    );
+}
+
+#[derive(Clone)]
+struct DetachingReadLimitService {
+    detached: Arc<MpscQueue<DetachedResponder>>,
+}
+
+impl HttpService for DetachingReadLimitService {
+    fn classify(&self, head: &RequestHead) -> RouteDecision {
+        let method = if head.target.as_slice() == b"/upload" {
+            CommunicationMethod::ClientStream
+        } else {
+            CommunicationMethod::SingleResponse
+        };
+        RouteDecision::Handle {
+            method,
+            ordered: true,
+            max_body_bytes: None,
+        }
+    }
+
+    fn execute_frame(
+        &self,
+        _header: &mut FrameHeader,
+        _method: CommunicationMethod,
+        _inbound: &mut ServerInbound,
+        responder: &mut ServerResponder,
+    ) -> Result<(), FrameError> {
+        if let Some(d) = responder.take() {
+            self.detached
+                .producer()
+                .offer(d)
+                .expect("detached queue space");
+        }
+        Ok(())
+    }
+}
+
+fn post_bytes<S: HttpService>(
+    shard: &ConnGroupSource<S>,
+    (conn_slot, conn_gen): (usize, u32),
+    bytes: &[u8],
+) {
+    shard.post_control(ShardControl::RecvDone {
+        conn_slot,
+        conn_gen,
+        done: IoDone {
+            buf: IoBuf {
+                bytes: bytes.to_vec(),
+                filled: bytes.len(),
+            },
+            result: Ok(bytes.len()),
+        },
+    });
+}
+
+fn run_visit_and_ready_frames<S: HttpService>(rig: &mut Rig<S>) {
+    rig.source.request(16);
+    while let Some(frame) = rig.frames.poll() {
+        DefaultExecutor::new().run(frame);
+        rig.source.request(16);
+    }
+}
+
+fn reap_io_into_shard<S: HttpService>(io: &AsyncIo, rig: &mut Rig<S>) -> usize {
+    let reaped = io.reap();
+    let mut frames = Vec::new();
+    io.pull(&mut |f| frames.push(f), &mut |_| false, 64);
+    for frame in frames {
+        DefaultExecutor::new().run(frame);
+    }
+    run_visit_and_ready_frames(rig);
+    reaped
+}
+
+fn conn_rx_limit<S: HttpService>(rig: &Rig<S>, slot: usize) -> Option<Duration> {
+    let state = rig.source.state.enter();
+    let conn = state.conns.get(slot).expect("active connection");
+    conn.rx_read_limit(
+        state.config.idle_limit,
+        state.config.header_read_limit,
+        state.config.body_read_limit,
+        #[cfg(feature = "tls")]
+        state.current_tls.as_ref().and_then(|t| t.handshake_limit()),
+    )
+}
+
+#[test]
+fn h1_body_read_limit_disarms_after_request_ended_and_aborts_stalled_body() {
+    let io = AsyncIo::open().expect("open AsyncIo");
+    let detached_q = Arc::new(MpscQueue::<DetachedResponder>::bounded(8));
+    let mut detached_rx = detached_q.consumer();
+    let idle_limit = Duration::from_secs(60);
+    let header_limit = Duration::from_secs(15);
+    let body_limit = Duration::from_secs(30);
+    let config = HttpServerConfig {
+        idle_limit: Some(idle_limit),
+        header_read_limit: Some(header_limit),
+        body_read_limit: Some(body_limit),
+        ..HttpServerConfig::default()
+    };
+    let mut rig = Rig::with_config(
+        DetachingReadLimitService {
+            detached: Arc::clone(&detached_q),
+        },
+        Arc::downgrade(&io),
+        config,
+    );
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let _client1 = std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("connect 1");
+    let (accepted1, _) = listener.accept().expect("accept 1");
+    let c1 = {
+        let mut state = rig.source.state.enter();
+        let slot = rig
+            .source
+            .on_accept_socket(&mut state, accepted1.into())
+            .expect("accept 1");
+        (slot, state.conns.get(slot).unwrap().conn_gen)
+    };
+
+    // 1. Newly accepted idle HTTP/1.1 connection uses idle_limit.
+    assert_eq!(conn_rx_limit(&rig, c1.0), Some(idle_limit));
+
+    // 2. Partial request headers use header_read_limit.
+    post_bytes(&rig.source, c1, b"POST /slow HTTP/1.1\r\n");
+    run_visit_and_ready_frames(&mut rig);
+    assert_eq!(conn_rx_limit(&rig, c1.0), Some(header_limit));
+
+    // 3. Complete headers + partial body (!request_ended) uses body_read_limit.
+    post_bytes(&rig.source, c1, b"Host: x\r\nContent-Length: 5\r\n\r\nhe");
+    run_visit_and_ready_frames(&mut rig);
+    assert_eq!(conn_rx_limit(&rig, c1.0), Some(body_limit));
+
+    // 4. Remaining body bytes arrive -> request_ended == true while DetachedResponder holds reply:
+    //    rx_read_limit MUST disarm to None so slow computation is never aborted by body_read_limit.
+    post_bytes(&rig.source, c1, b"llo");
+    run_visit_and_ready_frames(&mut rig);
+    assert_eq!(
+        conn_rx_limit(&rig, c1.0),
+        None,
+        "body_read_limit must disarm once HTTP/1.1 request_ended is true"
+    );
+
+    let mut d1 = detached_rx.poll().expect("detached responder for /slow");
+    rig.clock.advance_by(body_limit * 2);
+    run_visit_and_ready_frames(&mut rig);
+    assert!(
+        !d1.is_canceled(),
+        "post-request wait must not cancel stream"
+    );
+
+    d1.respond(
+        ResponseHead::new(200),
+        PieceChain::single(Piece::from_static(b"done")),
+    )
+    .expect("delayed respond succeeds");
+    run_visit_and_ready_frames(&mut rig);
+    assert_eq!(
+        conn_rx_limit(&rig, c1.0),
+        Some(idle_limit),
+        "idle_limit resumes once HTTP/1.1 response completes"
+    );
+
+    // 5. Part (b): with body_read_limit = Some(Duration::ZERO), a client that stalls mid-body
+    //    (!request_ended) arms LimitPassed on AsyncIo and aborts the connection deterministically.
+    let io_zero = AsyncIo::open().expect("open AsyncIo");
+    let detached_q2 = Arc::new(MpscQueue::<DetachedResponder>::bounded(8));
+    let mut detached_rx2 = detached_q2.consumer();
+    let mut rig_zero = Rig::with_config(
+        DetachingReadLimitService {
+            detached: Arc::clone(&detached_q2),
+        },
+        Arc::downgrade(&io_zero),
+        HttpServerConfig {
+            idle_limit: None,
+            header_read_limit: None,
+            body_read_limit: Some(Duration::ZERO),
+            ..HttpServerConfig::default()
+        },
+    );
+    let _client2 = std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("connect 2");
+    let (accepted2, _) = listener.accept().expect("accept 2");
+    let c2 = {
+        let mut state = rig_zero.source.state.enter();
+        let slot = rig_zero
+            .source
+            .on_accept_socket(&mut state, accepted2.into())
+            .expect("accept 2");
+        (slot, state.conns.get(slot).unwrap().conn_gen)
+    };
+    post_bytes(
+        &rig_zero.source,
+        c2,
+        b"POST /upload HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+    );
+    run_visit_and_ready_frames(&mut rig_zero);
+    let d2 = detached_rx2
+        .poll()
+        .expect("detached responder for stalled /upload");
+    rig_zero.clock.advance_by(Duration::from_secs(1));
+    reap_io_into_shard(&io_zero, &mut rig_zero);
+    assert!(
+        d2.is_canceled(),
+        "stalled mid-body read timeout must cancel stream"
+    );
+}
+
+#[cfg(feature = "http2")]
+#[test]
+fn h2_body_read_limit_disarms_once_all_active_request_bodies_end_and_aborts_stalled_body() {
+    use crate::message::{Authority, Method, Scheme};
+    use crate::proto::h2::H2Config;
+
+    let io = AsyncIo::open().expect("open AsyncIo");
+    let detached_q = Arc::new(MpscQueue::<DetachedResponder>::bounded(8));
+    let mut detached_rx = detached_q.consumer();
+    let idle_limit = Duration::from_secs(60);
+    let header_limit = Duration::from_secs(15);
+    let body_limit = Duration::from_secs(30);
+    let mut config = HttpServerConfig {
+        idle_limit: Some(idle_limit),
+        header_read_limit: Some(header_limit),
+        body_read_limit: Some(body_limit),
+        ..HttpServerConfig::default()
+    };
+    config.h2.enable_h2c_prior_knowledge = true;
+
+    let mut rig = Rig::with_config(
+        DetachingReadLimitService {
+            detached: Arc::clone(&detached_q),
+        },
+        Arc::downgrade(&io),
+        config,
+    );
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let _client1 = std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("connect 1");
+    let (accepted1, _) = listener.accept().expect("accept 1");
+    let c1 = {
+        let mut state = rig.source.state.enter();
+        let slot = rig
+            .source
+            .on_accept_socket(&mut state, accepted1.into())
+            .expect("accept 1");
+        (slot, state.conns.get(slot).unwrap().conn_gen)
+    };
+
+    // DetectingH2c uses header_read_limit until preface arrives.
+    assert_eq!(conn_rx_limit(&rig, c1.0), Some(header_limit));
+
+    let mut h2_client = H2Conn::new(H2Role::Client, H2Config::default()).unwrap();
+    let drain_h2 = |h2: &mut H2Conn| -> Vec<u8> {
+        let mut chain = PieceChain::empty();
+        while h2.has_pending_write() {
+            if h2.poll_write(&mut chain, 64 * 1024) == 0 {
+                break;
+            }
+        }
+        chain
+            .iter()
+            .flat_map(|p| p.as_slice().iter().copied())
+            .collect()
+    };
+
+    // Send H2 client preface + SETTINGS -> idle H2 connection uses idle_limit.
+    let preface = drain_h2(&mut h2_client);
+    post_bytes(&rig.source, c1, &preface);
+    run_visit_and_ready_frames(&mut rig);
+    assert_eq!(conn_rx_limit(&rig, c1.0), Some(idle_limit));
+
+    // Stream 1 finishes request immediately (end_stream = true), while Stream 3 stays mid-body
+    // (end_stream = false): because Stream 3 has !request_ended, rx_read_limit is body_limit.
+    let req_done = RequestHead::new(Method::Get, Piece::from_static(b"/slow"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").unwrap());
+    let s1 = h2_client.open_request(&req_done, true).unwrap();
+    let req_open = RequestHead::new(Method::Post, Piece::from_static(b"/upload"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").unwrap());
+    let s3 = h2_client.open_request(&req_open, false).unwrap();
+    assert_eq!((s1, s3), (1, 3));
+    let wire_open = drain_h2(&mut h2_client);
+    post_bytes(&rig.source, c1, &wire_open);
+    run_visit_and_ready_frames(&mut rig);
+    assert_eq!(
+        conn_rx_limit(&rig, c1.0),
+        Some(body_limit),
+        "body_read_limit must stay armed while Stream 3 still has !request_ended"
+    );
+
+    // Finish Stream 3's request body -> all active H2 streams now have request_ended == true,
+    // so rx_read_limit MUST disarm to None while server responses are still computing.
+    h2_client
+        .send_data(s3, PieceChain::single(Piece::from_static(b"payload")), true)
+        .unwrap();
+    let wire_fin = drain_h2(&mut h2_client);
+    post_bytes(&rig.source, c1, &wire_fin);
+    run_visit_and_ready_frames(&mut rig);
+    assert_eq!(
+        conn_rx_limit(&rig, c1.0),
+        None,
+        "body_read_limit must disarm once every active H2 stream has request_ended == true"
+    );
+
+    let mut d_first = detached_rx.poll().expect("detached 1");
+    let mut d_second = detached_rx.poll().expect("detached 2");
+    rig.clock.advance_by(body_limit * 2);
+    run_visit_and_ready_frames(&mut rig);
+    assert!(!d_first.is_canceled() && !d_second.is_canceled());
+
+    d_first
+        .respond(
+            ResponseHead::new(200),
+            PieceChain::single(Piece::from_static(b"r1")),
+        )
+        .expect("respond 1");
+    d_second
+        .respond(
+            ResponseHead::new(200),
+            PieceChain::single(Piece::from_static(b"r2")),
+        )
+        .expect("respond 2");
+    run_visit_and_ready_frames(&mut rig);
+    assert_eq!(
+        conn_rx_limit(&rig, c1.0),
+        Some(idle_limit),
+        "idle_limit resumes once all active H2 streams complete"
+    );
+
+    // Part (b): H2 client stalls mid-body (!request_ended) with body_read_limit = Duration::ZERO.
+    let io_zero = AsyncIo::open().expect("open AsyncIo");
+    let detached_q2 = Arc::new(MpscQueue::<DetachedResponder>::bounded(8));
+    let mut detached_rx2 = detached_q2.consumer();
+    let mut zero_cfg = HttpServerConfig {
+        idle_limit: None,
+        header_read_limit: None,
+        body_read_limit: Some(Duration::ZERO),
+        ..HttpServerConfig::default()
+    };
+    zero_cfg.h2.enable_h2c_prior_knowledge = true;
+    let mut rig_zero = Rig::with_config(
+        DetachingReadLimitService {
+            detached: Arc::clone(&detached_q2),
+        },
+        Arc::downgrade(&io_zero),
+        zero_cfg,
+    );
+    let _client2 = std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("connect 2");
+    let (accepted2, _) = listener.accept().expect("accept 2");
+    let c2 = {
+        let mut state = rig_zero.source.state.enter();
+        let slot = rig_zero
+            .source
+            .on_accept_socket(&mut state, accepted2.into())
+            .expect("accept 2");
+        (slot, state.conns.get(slot).unwrap().conn_gen)
+    };
+    let mut h2_stalled = H2Conn::new(H2Role::Client, H2Config::default()).unwrap();
+    let _ = h2_stalled.open_request(&req_open, false).unwrap();
+    let stalled_wire = drain_h2(&mut h2_stalled);
+    post_bytes(&rig_zero.source, c2, &stalled_wire);
+    run_visit_and_ready_frames(&mut rig_zero);
+    let d_stalled = detached_rx2.poll().expect("stalled H2 detached responder");
+
+    rig_zero.clock.advance_by(Duration::from_secs(1));
+    reap_io_into_shard(&io_zero, &mut rig_zero);
+    assert!(
+        d_stalled.is_canceled(),
+        "stalled H2 body read timeout must cancel active stream"
     );
 }

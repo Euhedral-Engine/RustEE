@@ -205,7 +205,7 @@ impl ServerInbound {
 /// Caller-originated outbound command sent through a shard's bounded `MpscQueue::bounded`.
 #[derive(Debug)]
 pub enum OutboundCmd {
-    /// Send a complete response head and body (`SingleResponse` or `ClientStream`).
+    /// Send a complete response head and body and finish the response stream.
     Respond {
         token: StreamToken,
         head: ResponseHead,
@@ -580,13 +580,10 @@ const RESPONDER_PENDING: u8 = 0;
 const RESPONDER_STREAM_OPENED: u8 = 1;
 const RESPONDER_RESPONDED: u8 = 2;
 const RESPONDER_FAILED: u8 = 3;
+const RESPONDER_DETACHED: u8 = 4;
 
-/// Per-stream server response handle passed into [`HttpService::execute_frame`].
-///
-/// Enqueues responses onto the shard's bounded [`OutboundCmd`] queue without locking. Any refusal
-/// returns the caller's [`ResponseHead`], [`HeaderList`], and [`PieceChain`] untouched and leaves
-/// responder state unchanged so the caller can decide whether to retry or abort.
-pub struct ServerResponder {
+#[derive(Clone)]
+struct ResponderCore {
     token: StreamToken,
     method: CommunicationMethod,
     outbound: Producer<OutboundCmd, Multi>,
@@ -597,116 +594,32 @@ pub struct ServerResponder {
     state: Arc<AtomicU8>,
 }
 
-impl ServerResponder {
-    /// Constructs a new [`ServerResponder`] sharing `state` across all frames of one stream.
-    ///
-    /// Caller responses go through bounded `outbound`, while frame failure signals route through
-    /// non-refusable `control_inbox` so failures are never silently dropped when `outbound` is full.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "responder binds per-stream handles at frame dispatch without heap allocation"
-    )]
-    pub fn new(
-        token: StreamToken,
-        method: CommunicationMethod,
-        outbound: Producer<OutboundCmd, Multi>,
-        control_inbox: Producer<ControlEvent, Multi>,
-        wake: Option<Arc<dyn ShardWake>>,
-        cancel: CancelHandle,
-        drain: DrainHandle,
-        state: Arc<AtomicU8>,
-    ) -> Self {
-        Self {
-            token,
-            method,
-            outbound,
-            control_inbox,
-            wake,
-            cancel,
-            drain,
-            state,
-        }
-    }
-
-    /// Creates an initial shared responder state (`Pending`) for a new stream.
+impl ResponderCore {
     #[inline]
-    pub fn new_shared_state() -> Arc<AtomicU8> {
-        Arc::new(AtomicU8::new(RESPONDER_PENDING))
+    fn has_responded(&self) -> bool {
+        matches!(
+            self.state.load(Ordering::Acquire),
+            RESPONDER_STREAM_OPENED | RESPONDER_RESPONDED | RESPONDER_FAILED
+        )
     }
 
-    /// Returns this stream's [`StreamToken`].
-    #[inline]
-    pub const fn token(&self) -> StreamToken {
-        self.token
-    }
-
-    /// Returns this stream's [`CommunicationMethod`].
-    #[inline]
-    pub const fn method(&self) -> CommunicationMethod {
-        self.method
-    }
-
-    /// Returns `true` when the peer canceled/reset the stream or forced stop escalated.
-    #[inline]
-    pub fn is_canceled(&self) -> bool {
-        self.cancel.is_canceled()
-    }
-
-    /// Returns `true` when graceful server drain is in progress.
-    #[inline]
-    pub fn is_draining(&self) -> bool {
-        self.drain.is_draining()
-    }
-
-    /// Clones this stream's [`CancelHandle`].
-    #[inline]
-    pub fn cancel_handle(&self) -> CancelHandle {
-        self.cancel.clone()
-    }
-
-    /// Clones this stream's [`DrainHandle`].
-    #[inline]
-    pub fn drain_handle(&self) -> DrainHandle {
-        self.drain.clone()
-    }
-
-    /// Registers a one-shot wakeup frame fired on cancellation.
-    pub fn on_cancel(&self, frame: FrameBox) -> Result<(), FrameBox> {
-        self.cancel.on_cancel(frame)
-    }
-
-    /// Registers a one-shot wakeup frame fired when graceful server drain begins.
-    pub fn on_drain(&self, frame: FrameBox) -> Result<(), FrameBox> {
-        self.drain.on_drain(frame)
-    }
-
-    /// Returns `true` if a response, stream head, or failure has already been committed.
-    #[inline]
-    pub fn has_responded(&self) -> bool {
-        self.state.load(Ordering::Acquire) != RESPONDER_PENDING
-    }
-
-    /// Sends a complete response head and body.
-    ///
-    /// For [`CommunicationMethod::SingleResponse`] and [`CommunicationMethod::ClientStream`],
-    /// automatically marks the response stream complete (`end_stream = true`). On refusal (canceled,
-    /// already responded, or bounded outbound queue full), returns `(head, body)` untouched.
     #[allow(
         clippy::result_large_err,
         reason = "returns caller head and body by value without heap allocation on refusal"
     )]
-    pub fn respond(
-        &mut self,
+    fn respond_from(
+        &self,
+        expected_state: u8,
         head: ResponseHead,
         body: PieceChain,
     ) -> Result<(), Refused<(ResponseHead, PieceChain)>> {
-        if self.is_canceled() {
+        if self.cancel.is_canceled() {
             return Err(Refused::new(RefuseReason::Canceled, (head, body)));
         }
         if self
             .state
             .compare_exchange(
-                RESPONDER_PENDING,
+                expected_state,
                 RESPONDER_RESPONDED,
                 Ordering::AcqRel,
                 Ordering::Acquire,
@@ -720,7 +633,7 @@ impl ServerResponder {
             token: self.token,
             head,
             body,
-            end_stream: self.method.auto_completes_on_respond(),
+            end_stream: true,
         };
         match self.outbound.offer(cmd) {
             Ok(()) => {
@@ -728,32 +641,33 @@ impl ServerResponder {
                 Ok(())
             }
             Err(OutboundCmd::Respond { head, body, .. }) => {
-                self.state.store(RESPONDER_PENDING, Ordering::Release);
+                let _ = self.state.compare_exchange(
+                    RESPONDER_RESPONDED,
+                    expected_state,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
                 Err(Refused::new(RefuseReason::QueueFull, (head, body)))
             }
             Err(_) => unreachable!("offered Respond command"),
         }
     }
 
-    /// Opens a server-streaming response head (`ServerStream` or `Bidi`) and returns a
-    /// [`ServerStreamSender`] for sending incremental pieces and trailers.
-    ///
-    /// On refusal (wrong communication method, canceled, already responded, or queue full),
-    /// returns `head` untouched.
-    pub fn open_stream(
-        &mut self,
+    fn open_stream_from(
+        &self,
+        expected_state: u8,
         head: ResponseHead,
     ) -> Result<ServerStreamSender, Refused<ResponseHead>> {
         if !self.method.is_server_streaming() {
             return Err(Refused::new(RefuseReason::InvalidState, head));
         }
-        if self.is_canceled() {
+        if self.cancel.is_canceled() {
             return Err(Refused::new(RefuseReason::Canceled, head));
         }
         if self
             .state
             .compare_exchange(
-                RESPONDER_PENDING,
+                expected_state,
                 RESPONDER_STREAM_OPENED,
                 Ordering::AcqRel,
                 Ordering::Acquire,
@@ -780,32 +694,37 @@ impl ServerResponder {
                 })
             }
             Err(OutboundCmd::OpenStream { head, .. }) => {
-                self.state.store(RESPONDER_PENDING, Ordering::Release);
+                let _ = self.state.compare_exchange(
+                    RESPONDER_STREAM_OPENED,
+                    expected_state,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
                 Err(Refused::new(RefuseReason::QueueFull, head))
             }
             Err(_) => unreachable!("offered OpenStream command"),
         }
     }
 
-    /// Sends an explicit error response. On refusal, returns `(headers, body)` untouched.
     #[allow(
         clippy::result_large_err,
         reason = "returns caller headers and body by value without heap allocation on refusal"
     )]
-    pub fn send_error(
-        &mut self,
+    fn send_error_from(
+        &self,
+        expected_state: u8,
         status: u16,
         origin: ServerErrorOrigin,
         headers: HeaderList,
         body: PieceChain,
     ) -> Result<(), Refused<(HeaderList, PieceChain)>> {
-        if self.is_canceled() {
+        if self.cancel.is_canceled() {
             return Err(Refused::new(RefuseReason::Canceled, (headers, body)));
         }
         if self
             .state
             .compare_exchange(
-                RESPONDER_PENDING,
+                expected_state,
                 RESPONDER_RESPONDED,
                 Ordering::AcqRel,
                 Ordering::Acquire,
@@ -828,48 +747,247 @@ impl ServerResponder {
                 Ok(())
             }
             Err(OutboundCmd::SendError { headers, body, .. }) => {
-                self.state.store(RESPONDER_PENDING, Ordering::Release);
+                let _ = self.state.compare_exchange(
+                    RESPONDER_RESPONDED,
+                    expected_state,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
                 Err(Refused::new(RefuseReason::QueueFull, (headers, body)))
             }
             Err(_) => unreachable!("offered SendError command"),
         }
     }
 
+    #[inline]
+    fn notify_wake(&self) {
+        if let Some(wake) = &self.wake {
+            wake.wake();
+        }
+    }
+}
+
+/// Per-stream server response handle passed into [`HttpService::execute_frame`].
+///
+/// Enqueues responses onto the shard's bounded [`OutboundCmd`] queue without locking, or yields a
+/// single-owner [`DetachedResponder`] via [`ServerResponder::take`] for asynchronous lattice
+/// completion. Any refusal returns the caller's [`ResponseHead`], [`HeaderList`], and
+/// [`PieceChain`] untouched and leaves responder state unchanged so the caller can decide whether
+/// to retry or abort.
+pub struct ServerResponder {
+    core: ResponderCore,
+}
+
+impl ServerResponder {
+    /// Constructs a new [`ServerResponder`] sharing `state` across all frames of one stream.
+    ///
+    /// Caller responses go through bounded `outbound`, while frame failure signals route through
+    /// non-refusable `control_inbox` so failures are never silently dropped when `outbound` is full.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "responder binds per-stream handles at frame dispatch without heap allocation"
+    )]
+    pub fn new(
+        token: StreamToken,
+        method: CommunicationMethod,
+        outbound: Producer<OutboundCmd, Multi>,
+        control_inbox: Producer<ControlEvent, Multi>,
+        wake: Option<Arc<dyn ShardWake>>,
+        cancel: CancelHandle,
+        drain: DrainHandle,
+        state: Arc<AtomicU8>,
+    ) -> Self {
+        Self {
+            core: ResponderCore {
+                token,
+                method,
+                outbound,
+                control_inbox,
+                wake,
+                cancel,
+                drain,
+                state,
+            },
+        }
+    }
+
+    /// Creates an initial shared responder state (`Pending`) for a new stream.
+    #[inline]
+    pub fn new_shared_state() -> Arc<AtomicU8> {
+        Arc::new(AtomicU8::new(RESPONDER_PENDING))
+    }
+
+    /// Returns this stream's [`StreamToken`].
+    #[inline]
+    pub const fn token(&self) -> StreamToken {
+        self.core.token
+    }
+
+    /// Returns this stream's [`CommunicationMethod`].
+    #[inline]
+    pub const fn method(&self) -> CommunicationMethod {
+        self.core.method
+    }
+
+    /// Returns `true` when the peer canceled/reset the stream or forced stop escalated.
+    #[inline]
+    pub fn is_canceled(&self) -> bool {
+        self.core.cancel.is_canceled()
+    }
+
+    /// Returns `true` when graceful server drain is in progress.
+    #[inline]
+    pub fn is_draining(&self) -> bool {
+        self.core.drain.is_draining()
+    }
+
+    /// Clones this stream's [`CancelHandle`].
+    #[inline]
+    pub fn cancel_handle(&self) -> CancelHandle {
+        self.core.cancel.clone()
+    }
+
+    /// Clones this stream's [`DrainHandle`].
+    #[inline]
+    pub fn drain_handle(&self) -> DrainHandle {
+        self.core.drain.clone()
+    }
+
+    /// Registers a one-shot wakeup frame fired on cancellation.
+    pub fn on_cancel(&self, frame: FrameBox) -> Result<(), FrameBox> {
+        self.core.cancel.on_cancel(frame)
+    }
+
+    /// Registers a one-shot wakeup frame fired when graceful server drain begins.
+    pub fn on_drain(&self, frame: FrameBox) -> Result<(), FrameBox> {
+        self.core.drain.on_drain(frame)
+    }
+
+    /// Returns `true` if a response, stream head, or failure has already been committed.
+    #[inline]
+    pub fn has_responded(&self) -> bool {
+        self.core.has_responded()
+    }
+
+    /// Returns `true` if a [`DetachedResponder`] currently owns the unanswered reply obligation.
+    #[inline]
+    pub fn is_detached(&self) -> bool {
+        self.core.state.load(Ordering::Acquire) == RESPONDER_DETACHED
+    }
+
+    #[inline]
+    fn is_pending(&self) -> bool {
+        self.core.state.load(Ordering::Acquire) == RESPONDER_PENDING
+    }
+
+    /// Detaches a single-owner [`DetachedResponder`] that may outlive
+    /// [`HttpService::execute_frame`].
+    ///
+    /// Succeeds at most once per stream while unanswered and uncanceled; returns `None` if already
+    /// detached, already responded/opened/failed, or canceled.
+    pub fn take(&mut self) -> Option<DetachedResponder> {
+        if self.is_canceled() {
+            return None;
+        }
+        self.core
+            .state
+            .compare_exchange(
+                RESPONDER_PENDING,
+                RESPONDER_DETACHED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .ok()?;
+        Some(DetachedResponder {
+            core: self.core.clone(),
+        })
+    }
+
+    /// Sends a complete response head and body and finishes the response stream (`end_stream = true`)
+    /// across any [`CommunicationMethod`].
+    ///
+    /// On refusal (canceled, detached, already responded, or bounded outbound queue full), returns
+    /// `(head, body)` untouched.
+    #[allow(
+        clippy::result_large_err,
+        reason = "returns caller head and body by value without heap allocation on refusal"
+    )]
+    pub fn respond(
+        &mut self,
+        head: ResponseHead,
+        body: PieceChain,
+    ) -> Result<(), Refused<(ResponseHead, PieceChain)>> {
+        self.core.respond_from(RESPONDER_PENDING, head, body)
+    }
+
+    /// Opens a server-streaming response head (`ServerStream` or `Bidi`) and returns a
+    /// [`ServerStreamSender`] for sending incremental pieces and trailers.
+    ///
+    /// On refusal (wrong communication method, canceled, detached, already responded, or queue
+    /// full), returns `head` untouched.
+    pub fn open_stream(
+        &mut self,
+        head: ResponseHead,
+    ) -> Result<ServerStreamSender, Refused<ResponseHead>> {
+        self.core.open_stream_from(RESPONDER_PENDING, head)
+    }
+
+    /// Sends an explicit error response. On refusal, returns `(headers, body)` untouched.
+    #[allow(
+        clippy::result_large_err,
+        reason = "returns caller headers and body by value without heap allocation on refusal"
+    )]
+    pub fn send_error(
+        &mut self,
+        status: u16,
+        origin: ServerErrorOrigin,
+        headers: HeaderList,
+        body: PieceChain,
+    ) -> Result<(), Refused<(HeaderList, PieceChain)>> {
+        self.core
+            .send_error_from(RESPONDER_PENDING, status, origin, headers, body)
+    }
+
     /// Invoked from [`HttpFrame::do_finally_with_error`] when frame execution fails or panics.
     ///
-    /// Transitions pending or open-stream state to failed and pushes
+    /// Transitions pending, detached, or open-stream state to failed and pushes
     /// [`ControlEvent::FailFromFrame`] into the shard's non-refusable `ControlInbox`, returning
     /// `true` when this call won the transition.
     #[cold]
     #[inline(never)]
     pub fn fail_from_frame(&mut self, _error: &FrameError) -> bool {
-        let prev = self.state.load(Ordering::Acquire);
-        if prev == RESPONDER_RESPONDED || prev == RESPONDER_FAILED {
-            return false;
-        }
-        if self
-            .state
-            .compare_exchange(prev, RESPONDER_FAILED, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return false;
+        let mut prev = self.core.state.load(Ordering::Acquire);
+        loop {
+            if prev == RESPONDER_RESPONDED || prev == RESPONDER_FAILED {
+                return false;
+            }
+            match self.core.state.compare_exchange_weak(
+                prev,
+                RESPONDER_FAILED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => prev = actual,
+            }
         }
         // `ControlInbox` is an unbounded pooled MPSC queue; failure notification never refuses.
-        let _ = self.control_inbox.offer(ControlEvent::FailFromFrame {
-            token: self.token,
+        let _ = self.core.control_inbox.offer(ControlEvent::FailFromFrame {
+            token: self.core.token,
             origin: ServerErrorOrigin::HandlerFailed,
         });
-        self.notify_wake();
+        self.core.notify_wake();
         true
     }
 
     /// Automatically enqueues a non-refusable [`ControlEvent::FailFromFrame`] with
     /// [`ServerErrorOrigin::ResponderDropped`] if a terminal `SingleResponse` or `ClientStream`
-    /// frame finished alive without sending a response.
+    /// frame finished alive without sending or detaching a response.
     #[cold]
     #[inline(never)]
     fn auto_error_if_unanswered(&mut self) -> bool {
         if self
+            .core
             .state
             .compare_exchange(
                 RESPONDER_PENDING,
@@ -881,33 +999,187 @@ impl ServerResponder {
         {
             return false;
         }
-        let _ = self.control_inbox.offer(ControlEvent::FailFromFrame {
-            token: self.token,
+        let _ = self.core.control_inbox.offer(ControlEvent::FailFromFrame {
+            token: self.core.token,
             origin: ServerErrorOrigin::ResponderDropped,
         });
-        self.notify_wake();
+        self.core.notify_wake();
         true
-    }
-
-    #[inline]
-    fn notify_wake(&self) {
-        if let Some(wake) = &self.wake {
-            wake.wake();
-        }
     }
 }
 
 impl fmt::Debug for ServerResponder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ServerResponder")
-            .field("token", &self.token)
-            .field("method", &self.method)
-            .field("state", &self.state.load(Ordering::Relaxed))
+            .field("token", &self.core.token)
+            .field("method", &self.core.method)
+            .field("state", &self.core.state.load(Ordering::Relaxed))
             .field("canceled", &self.is_canceled())
             .field("draining", &self.is_draining())
             .finish()
     }
 }
+
+/// Single-owner responder handle detached via [`ServerResponder::take`] (`Send + Sync`, `!Clone`).
+///
+/// Moves response ownership to downstream lattice frames after [`HttpService::execute_frame`]
+/// returns. Dropping an unanswered, uncanceled `DetachedResponder` emits
+/// [`ServerErrorOrigin::ResponderDropped`] across every [`CommunicationMethod`].
+pub struct DetachedResponder {
+    core: ResponderCore,
+}
+
+impl DetachedResponder {
+    /// Returns this stream's [`StreamToken`].
+    #[inline]
+    pub const fn token(&self) -> StreamToken {
+        self.core.token
+    }
+
+    /// Returns this stream's [`CommunicationMethod`].
+    #[inline]
+    pub const fn method(&self) -> CommunicationMethod {
+        self.core.method
+    }
+
+    /// Returns `true` when the peer canceled/reset the stream or forced stop escalated.
+    #[inline]
+    pub fn is_canceled(&self) -> bool {
+        self.core.cancel.is_canceled()
+    }
+
+    /// Returns `true` when graceful server drain is in progress.
+    #[inline]
+    pub fn is_draining(&self) -> bool {
+        self.core.drain.is_draining()
+    }
+
+    /// Clones this stream's [`CancelHandle`].
+    #[inline]
+    pub fn cancel_handle(&self) -> CancelHandle {
+        self.core.cancel.clone()
+    }
+
+    /// Clones this stream's [`DrainHandle`].
+    #[inline]
+    pub fn drain_handle(&self) -> DrainHandle {
+        self.core.drain.clone()
+    }
+
+    /// Registers a one-shot wakeup frame fired on cancellation.
+    pub fn on_cancel(&self, frame: FrameBox) -> Result<(), FrameBox> {
+        self.core.cancel.on_cancel(frame)
+    }
+
+    /// Registers a one-shot wakeup frame fired when graceful server drain begins.
+    pub fn on_drain(&self, frame: FrameBox) -> Result<(), FrameBox> {
+        self.core.drain.on_drain(frame)
+    }
+
+    /// Returns `true` if a response, stream head, or failure has already been committed.
+    #[inline]
+    pub fn has_responded(&self) -> bool {
+        self.core.has_responded()
+    }
+
+    /// Sends a complete response head and body and finishes the response stream (`end_stream = true`)
+    /// across any [`CommunicationMethod`].
+    ///
+    /// On refusal (canceled, already responded/failed, or bounded outbound queue full), returns
+    /// `(head, body)` untouched and preserves `DetachedResponder` state when the queue is full.
+    #[allow(
+        clippy::result_large_err,
+        reason = "returns caller head and body by value without heap allocation on refusal"
+    )]
+    pub fn respond(
+        &mut self,
+        head: ResponseHead,
+        body: PieceChain,
+    ) -> Result<(), Refused<(ResponseHead, PieceChain)>> {
+        self.core.respond_from(RESPONDER_DETACHED, head, body)
+    }
+
+    /// Opens a server-streaming response head (`ServerStream` or `Bidi`) and returns a
+    /// [`ServerStreamSender`] for sending incremental pieces and trailers.
+    ///
+    /// On refusal (wrong communication method, canceled, already responded/failed, or queue full),
+    /// returns `head` untouched and preserves `DetachedResponder` state when the queue is full.
+    pub fn open_stream(
+        &mut self,
+        head: ResponseHead,
+    ) -> Result<ServerStreamSender, Refused<ResponseHead>> {
+        self.core.open_stream_from(RESPONDER_DETACHED, head)
+    }
+
+    /// Sends an explicit error response. On refusal, returns `(headers, body)` untouched.
+    #[allow(
+        clippy::result_large_err,
+        reason = "returns caller headers and body by value without heap allocation on refusal"
+    )]
+    pub fn send_error(
+        &mut self,
+        status: u16,
+        origin: ServerErrorOrigin,
+        headers: HeaderList,
+        body: PieceChain,
+    ) -> Result<(), Refused<(HeaderList, PieceChain)>> {
+        self.core
+            .send_error_from(RESPONDER_DETACHED, status, origin, headers, body)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fail_on_unanswered_drop(&mut self) {
+        if self
+            .core
+            .state
+            .compare_exchange(
+                RESPONDER_DETACHED,
+                RESPONDER_FAILED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return;
+        }
+        let _ = self.core.control_inbox.offer(ControlEvent::FailFromFrame {
+            token: self.core.token,
+            origin: ServerErrorOrigin::ResponderDropped,
+        });
+        self.core.notify_wake();
+    }
+}
+
+impl Drop for DetachedResponder {
+    fn drop(&mut self) {
+        if self.core.state.load(Ordering::Acquire) != RESPONDER_DETACHED {
+            return;
+        }
+        if self.is_canceled() {
+            return;
+        }
+        self.fail_on_unanswered_drop();
+    }
+}
+
+impl fmt::Debug for DetachedResponder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DetachedResponder")
+            .field("token", &self.core.token)
+            .field("method", &self.core.method)
+            .field("state", &self.core.state.load(Ordering::Relaxed))
+            .field("canceled", &self.is_canceled())
+            .field("draining", &self.is_draining())
+            .finish()
+    }
+}
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync + 'static>() {}
+    assert_send_sync::<ServerResponder>();
+    assert_send_sync::<DetachedResponder>();
+};
 
 /// Outbound sender for an opened `ServerStream` or `Bidi` response stream.
 pub struct ServerStreamSender {
@@ -1848,7 +2120,7 @@ impl<C: HttpService> Frame for HttpFrame<C> {
             && auto_reply
             && let Some(responder) = frame.responder.as_mut()
             && !responder.is_canceled()
-            && !responder.has_responded()
+            && responder.is_pending()
         {
             responder.auto_error_if_unanswered();
         }

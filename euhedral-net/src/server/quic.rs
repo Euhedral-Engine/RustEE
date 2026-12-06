@@ -1395,6 +1395,9 @@ impl<H: HttpService> QuicEndpointSource<H> {
 
         if let Some(s) = state.streams.remove(&key) {
             state.token_to_stream.remove(&s.token);
+            if already_sent || !s.request_ended {
+                s.cancel_handle.cancel();
+            }
             if let Some(src) = &s.subgraph_source {
                 src.complete();
             }

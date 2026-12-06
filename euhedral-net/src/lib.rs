@@ -45,9 +45,9 @@ pub use error::{
     RefuseReason, Refused, ServerErrorOrigin, StreamAbortReason, StreamClientError,
 };
 pub use frame::{
-    CancelHandle, ClientStreamHandle, CommunicationMethod, DrainHandle, HttpFrame, HttpService,
-    RouteDecision, ServerInbound, ServerResponder, ServerStreamSender, StreamSourceHandle,
-    StreamToken,
+    CancelHandle, ClientStreamHandle, CommunicationMethod, DetachedResponder, DrainHandle,
+    HttpFrame, HttpService, RouteDecision, ServerInbound, ServerResponder, ServerStreamSender,
+    StreamSourceHandle, StreamToken,
 };
 pub use message::{
     Authority, ByteRange, ConnectionMode, ContentRange, HeaderField, HeaderList, HeaderName,

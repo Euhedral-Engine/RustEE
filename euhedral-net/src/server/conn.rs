@@ -533,6 +533,44 @@ impl TcpConnState {
         !self.streams.is_empty()
     }
 
+    fn rx_read_limit(
+        &self,
+        idle_limit: Option<Duration>,
+        header_limit: Option<Duration>,
+        body_limit: Option<Duration>,
+        #[cfg(feature = "tls")] tls_handshake_limit: Option<Duration>,
+    ) -> Option<Duration> {
+        match &self.proto {
+            #[cfg(feature = "tls")]
+            ConnProto::AwaitingAlpn => tls_handshake_limit,
+            ConnProto::Http1(h1) => {
+                if h1.is_idle() {
+                    idle_limit
+                } else if let Some(gen_id) = self.h1_active_gen {
+                    if self.streams.get(&gen_id).is_some_and(|s| !s.request_ended) {
+                        body_limit
+                    } else {
+                        None
+                    }
+                } else {
+                    header_limit
+                }
+            }
+            #[cfg(feature = "http2")]
+            ConnProto::DetectingH2c { .. } => header_limit,
+            #[cfg(feature = "http2")]
+            ConnProto::Http2(_) => {
+                if !self.has_active_streams() {
+                    idle_limit
+                } else if self.streams.values().any(|s| !s.request_ended) {
+                    body_limit
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
     #[cfg_attr(not(feature = "tls"), allow(dead_code))]
     fn is_h1_idle(&self) -> bool {
         self.proto.is_h1_idle()
@@ -2631,6 +2669,9 @@ impl<H: HttpService> ConnGroupSource<H> {
             if let Some(conn) = state.conns.get_mut(conn_slot) {
                 if let Some(s) = conn.streams.remove(&gen_id) {
                     s.cancel_handle.cancel();
+                    if let Some(src) = &s.subgraph_source {
+                        src.complete();
+                    }
                 }
                 match &mut conn.proto {
                     ConnProto::Http1(h1) => {
@@ -2659,17 +2700,35 @@ impl<H: HttpService> ConnGroupSource<H> {
             if let Some(conn) = state.conns.get_mut(conn_slot) {
                 #[cfg(feature = "http2")]
                 conn.h2_id_to_gen.remove(&_sid);
-                conn.streams.remove(&gen_id);
+                if let Some(s) = conn.streams.remove(&gen_id) {
+                    if !s.request_ended {
+                        s.cancel_handle.cancel();
+                    }
+                    if let Some(src) = &s.subgraph_source {
+                        src.complete();
+                    }
+                }
             }
         } else if let Some(conn) = state.conns.get_mut(conn_slot) {
+            let force_close = conn.streams.get(&gen_id).is_some_and(|s| !s.request_ended);
             if let Some(h1) = conn.proto.h1_mut() {
-                let _ = h1.encode_error_reply(&reply, false, &mut conn.tx_plain);
+                let _ = h1.encode_error_reply(&reply, force_close, &mut conn.tx_plain);
                 if !h1.should_keep_alive() {
                     conn.closing_after_tx = true;
                 }
             }
-            conn.streams.remove(&gen_id);
+            if let Some(s) = conn.streams.remove(&gen_id) {
+                if force_close {
+                    s.cancel_handle.cancel();
+                }
+                if let Some(src) = &s.subgraph_source {
+                    src.complete();
+                }
+            }
             conn.h1_active_gen = None;
+            if conn.peer_eof {
+                conn.closing_after_tx = true;
+            }
             if !conn.closing_after_tx {
                 self.pump_h1_rx(state, conn_slot);
             }
@@ -2716,11 +2775,16 @@ impl<H: HttpService> ConnGroupSource<H> {
                 if conn.h1_active_gen != Some(gen_id) {
                     return;
                 }
+                let mut request_ended = true;
                 if let Some(s) = conn.streams.get_mut(&gen_id) {
+                    request_ended = s.request_ended;
                     s.response_head_sent = true;
                     s.response_done = end_stream;
                 }
                 if let Some(h1) = conn.proto.h1_mut() {
+                    if end_stream && !request_ended && head.status >= 200 {
+                        h1.mark_closing();
+                    }
                     if h1.encode_response(&head, body, &mut conn.tx_plain).is_err() {
                         h1.mark_closing();
                         conn.closing_after_tx = true;
@@ -2844,8 +2908,9 @@ impl<H: HttpService> ConnGroupSource<H> {
                 if conn.h1_active_gen != Some(gen_id) {
                     return;
                 }
+                let force_close = conn.streams.get(&gen_id).is_some_and(|s| !s.request_ended);
                 if let Some(h1) = conn.proto.h1_mut() {
-                    let _ = h1.encode_error_reply(&reply, false, &mut conn.tx_plain);
+                    let _ = h1.encode_error_reply(&reply, force_close, &mut conn.tx_plain);
                     if !h1.should_keep_alive() {
                         conn.closing_after_tx = true;
                     }
@@ -2859,10 +2924,13 @@ impl<H: HttpService> ConnGroupSource<H> {
                 let Some(conn) = state.conns.get_mut(conn_slot) else {
                     return;
                 };
-                if let Some(s) = conn.streams.remove(&gen_id)
-                    && let Some(src) = &s.subgraph_source
-                {
-                    src.complete();
+                if let Some(s) = conn.streams.remove(&gen_id) {
+                    if !s.request_ended {
+                        s.cancel_handle.cancel();
+                    }
+                    if let Some(src) = &s.subgraph_source {
+                        src.complete();
+                    }
                 }
                 conn.h1_active_gen = None;
                 if conn.peer_eof {
@@ -3382,29 +3450,13 @@ impl<H: HttpService> ConnGroupSource<H> {
         }
         let conn_gen = conn.conn_gen;
 
-        let limit = match &conn.proto {
+        let limit = conn.rx_read_limit(
+            idle_limit,
+            header_limit,
+            body_limit,
             #[cfg(feature = "tls")]
-            ConnProto::AwaitingAlpn => tls_handshake_limit,
-            ConnProto::Http1(h1) => {
-                if h1.is_idle() {
-                    idle_limit
-                } else if conn.h1_active_gen.is_some() {
-                    body_limit
-                } else {
-                    header_limit
-                }
-            }
-            #[cfg(feature = "http2")]
-            ConnProto::DetectingH2c { .. } => header_limit,
-            #[cfg(feature = "http2")]
-            ConnProto::Http2(_) => {
-                if conn.has_active_streams() {
-                    body_limit
-                } else {
-                    idle_limit
-                }
-            }
-        };
+            tls_handshake_limit,
+        );
 
         match &conn.transport {
             TcpTransport::Plain(Some(sock)) => {

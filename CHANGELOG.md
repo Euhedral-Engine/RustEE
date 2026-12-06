@@ -114,6 +114,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2026-12-06 | net | `fix` | Behavior | `ServerResponder::respond` finishes `ServerStream`/`Bidi` responses across HTTP/1.1, HTTP/2, and HTTP/3, `body_read_limit` disarms once active request bodies end, and `ServerResponder::take` detaches a single-owner `DetachedResponder` for async frame replies | [Details](docs/changelog/2026-12.md#unary-responses-on-streaming-routes-detached-responders-and-post-request-read-limits-euhedral-net-2026-12-06) |
 | 2026-12-05 | graph | `breaking` | Breaking | `Clock` is a struct with private state instead of a public enum | [Details](docs/changelog/2026-12.md#clock-is-an-opaque-type-euhedral-graph-2026-12-05) |
 | 2026-12-05 | core | `fix` | None | A clone the lattice closes with frames still queued drops them, so their memory is freed whatever else holds the clone | [Details](docs/changelog/2026-12.md#a-clone-closed-with-frames-still-queued-drops-them-euhedral-core-2026-12-05) |
 | 2026-12-05 | data-structures | `api` | Additive | `QueuedBatch` is new: `QueuedBatch::of(&consumer)` reads a single consumer's length and `next(&mut consumer)` polls at most that many elements | [Details](docs/changelog/2026-12.md#queuedbatch-bounds-a-visit-to-what-was-queued-euhedral-data-structures-2026-12-05) |

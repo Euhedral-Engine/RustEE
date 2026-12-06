@@ -16,7 +16,7 @@ cancellable non-blocking DNS (`AsyncDnsResolver`), a multi-protocol lattice serv
 |---|---|
 | [`Piece`, `PieceChain`, `BufferPool`](src/piece.rs) | Refcounted byte slices and non-contiguous chains that `euhedral-io` can send as they are. |
 | [`RequestHead`, `ResponseHead`, `HeaderList`, `KnownHeader`, `ByteRange`, `ContentRange`, `RetryAfter`](src/message.rs) | Message heads, integer-indexed standard headers, authority/range/retry-after types, plus legacy `Request`/`Response`/`Headers` for pure HTTP/1.1 `parse`/`write`. |
-| [`HttpFrame`, `HttpService`, `CommunicationMethod`, `ServerResponder`, `ServerStreamSender`, `ClientStreamHandle`, `CancelHandle`, `DrainHandle`, `StreamSourceHandle`](src/frame.rs) | Lattice frames for requests, the four streaming shapes (`SingleResponse`, `ClientStream`, `ServerStream`, `Bidi`), responder and stream handles, and a per-stream `LatticeSource`. |
+| [`HttpFrame`, `HttpService`, `CommunicationMethod`, `ServerResponder`, `DetachedResponder`, `ServerStreamSender`, `ClientStreamHandle`, `CancelHandle`, `DrainHandle`, `StreamSourceHandle`](src/frame.rs) | Lattice frames for requests, the four streaming shapes (`SingleResponse`, `ClientStream`, `ServerStream`, `Bidi`), synchronous and detached responder handles, stream handles, and a per-stream `LatticeSource`. |
 | [`ProtocolError`, `Refused`, `ErrorReplyFormatter`, `DefaultErrorReplyFormatter`](src/error.rs) | Unified HTTP/1.1/2/3 error codes, refusal-contract wrappers returning caller input untouched, and caller error reply formatting for server-generated 4xx/5xx responses. |
 | [`RequestParser`, `ResponseParser`, `Limits`](src/parse.rs) and [`write_response`, `write_request`, `write_chunked_head`](src/write.rs) | Pure sans-IO strict HTTP/1.1 parser and writer primitives. |
 | [`proto::h1`, `proto::h2`, `proto::h3`](src/proto/mod.rs) | Pure sans-IO HTTP/1.1 (bidirectional chunked, trailers, read-to-close), HTTP/2 + HPACK (RFC 9113/7541), and HTTP/3 + QPACK + `H3EndpointCore` (RFC 9114/9204 over `quinn-proto`). |
@@ -167,6 +167,9 @@ match outcome {
 `EuhedralHttpServer::serve` binds configured TCP (HTTP/1.1 + HTTP/2, plain or TLS/kTLS) and UDP
 (HTTP/3 over QUIC) endpoints, spreads connections over workers with `ConnectionSharding::PerWorker`, formats server-generated 4xx/5xx errors via a
 caller-supplied `ErrorReplyFormatter`, and shuts down via a four-phase `StopPolicy` cascade.
+Handlers reply inside `HttpService::execute_frame` with `ServerResponder`, or call
+`ServerResponder::take` to move a single-owner `DetachedResponder` (`Send + Sync`, `!Clone`) to a
+downstream frame.
 
 ```no_run
 use std::net::SocketAddr;
