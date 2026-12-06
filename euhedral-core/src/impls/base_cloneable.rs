@@ -222,4 +222,5 @@ impl<E: AbstractExecutor> CloneableObject for BaseCloneableObject<E> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/impls/base_cloneable.rs"]
 mod tests;

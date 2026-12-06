@@ -410,4 +410,5 @@ fn plentiful(productive_handles: u64, registered_workers: usize) -> bool {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/control_plane/decision_tree.rs"]
 mod tests;

@@ -170,4 +170,5 @@ impl<S: Stepper + fmt::Debug> fmt::Debug for StepFrame<S> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/frames/step.rs"]
 mod tests;

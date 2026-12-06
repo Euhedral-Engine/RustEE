@@ -1591,4 +1591,5 @@ impl LatticeReceiver for UpstreamInterceptor {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/flow_control/vertex.rs"]
 mod tests;

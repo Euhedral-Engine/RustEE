@@ -441,4 +441,5 @@ fn cv(standard_deviation: f64, average: f64) -> f64 {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/utils/flow_recorder.rs"]
 mod tests;

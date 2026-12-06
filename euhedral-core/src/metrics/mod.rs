@@ -400,4 +400,5 @@ impl CacheMetrics {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/metrics.rs"]
 mod tests;

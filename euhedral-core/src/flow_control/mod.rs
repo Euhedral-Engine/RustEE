@@ -16,6 +16,7 @@ mod hot_source;
 mod placement;
 mod registry;
 #[cfg(test)]
+#[path = "../../tests/unit/flow_control/testing.rs"]
 pub(crate) mod testing;
 mod upstream_queue;
 #[cfg(test)]
@@ -71,20 +72,5 @@ impl RoutingPolicy {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn levels_rise_with_locality() {
-        assert_eq!(RoutingPolicy::Anywhere.level(), 0);
-        assert_eq!(RoutingPolicy::SocketLocal.level(), 1);
-        assert_eq!(RoutingPolicy::CacheLocal.level(), 2);
-        assert!(RoutingPolicy::Anywhere < RoutingPolicy::SocketLocal);
-        assert!(RoutingPolicy::SocketLocal < RoutingPolicy::CacheLocal);
-    }
-
-    #[test]
-    fn defaults_to_anywhere() {
-        assert_eq!(RoutingPolicy::default(), RoutingPolicy::Anywhere);
-    }
-}
+#[path = "../../tests/unit/flow_control.rs"]
+mod tests;

@@ -1028,6 +1028,8 @@ fn execute_all<'a>(frames: impl IntoIterator<Item = &'a mut FrameBox>) -> Result
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/frames/testing.rs"]
 pub(crate) mod testing;
 #[cfg(test)]
+#[path = "../../tests/unit/frames.rs"]
 mod tests;
