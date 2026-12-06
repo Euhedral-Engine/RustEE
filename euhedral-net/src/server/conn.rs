@@ -513,6 +513,8 @@ struct TcpConnState {
     tx_wire: PieceChain,
     rx_leftover: VecDeque<Piece>,
     in_flight_rx: Option<OpId>,
+    in_flight_rx_limit: Option<Duration>,
+    in_flight_rx_canceling: bool,
     in_flight_tx: Option<OpId>,
     closing_after_tx: bool,
     peer_eof: bool,
@@ -528,6 +530,12 @@ struct TcpConnState {
 }
 
 impl TcpConnState {
+    fn clear_in_flight_rx(&mut self) {
+        self.in_flight_rx = None;
+        self.in_flight_rx_limit = None;
+        self.in_flight_rx_canceling = false;
+    }
+
     #[cfg(feature = "http2")]
     fn has_active_streams(&self) -> bool {
         !self.streams.is_empty()
@@ -1012,6 +1020,8 @@ impl<H: HttpService> ConnGroupSource<H> {
             tx_wire: PieceChain::empty(),
             rx_leftover: VecDeque::new(),
             in_flight_rx: None,
+            in_flight_rx_limit: None,
+            in_flight_rx_canceling: false,
             in_flight_tx: None,
             closing_after_tx: false,
             peer_eof: false,
@@ -1204,7 +1214,8 @@ impl<H: HttpService> ConnGroupSource<H> {
         if conn.conn_gen != conn_gen {
             return;
         }
-        conn.in_flight_rx = None;
+        let was_canceling = conn.in_flight_rx_canceling;
+        conn.clear_in_flight_rx();
 
         let n = match done.result {
             Ok(0) => {
@@ -1213,7 +1224,7 @@ impl<H: HttpService> ConnGroupSource<H> {
                 return;
             }
             Ok(n) => n.min(done.buf.bytes.len()),
-            Err(err) if Cancelled::is(&err) => {
+            Err(err) if Cancelled::is(&err) || (was_canceling && LimitPassed::is(&err)) => {
                 return;
             }
             Err(err) if LimitPassed::is(&err) => {
@@ -1332,7 +1343,8 @@ impl<H: HttpService> ConnGroupSource<H> {
         if conn.conn_gen != conn_gen {
             return;
         }
-        conn.in_flight_rx = None;
+        let was_canceling = conn.in_flight_rx_canceling;
+        conn.clear_in_flight_rx();
 
         let (n, record_type) = match done.result {
             Ok((0, _)) => {
@@ -1341,7 +1353,7 @@ impl<H: HttpService> ConnGroupSource<H> {
                 return;
             }
             Ok((n, rt)) => (n.min(done.buf.bytes.len()), rt),
-            Err(err) if Cancelled::is(&err) => return,
+            Err(err) if Cancelled::is(&err) || (was_canceling && LimitPassed::is(&err)) => return,
             Err(err) if LimitPassed::is(&err) => {
                 self.handle_read_timeout(state, conn_slot);
                 return;
@@ -2638,7 +2650,7 @@ impl<H: HttpService> ConnGroupSource<H> {
         let conn_slot = token.conn_slot() as usize;
         let gen_id = token.stream_gen_id();
 
-        let (already_sent, version, req_head, h2_sid) = {
+        let (already_sent, response_done, version, req_head, h2_sid) = {
             let Some(conn) = state.conns.get(conn_slot) else {
                 return;
             };
@@ -2658,11 +2670,49 @@ impl<H: HttpService> ConnGroupSource<H> {
             let sid: Option<u32> = None;
             (
                 stream.response_head_sent,
+                stream.response_done,
                 ver,
                 stream.request_head.clone(),
                 sid,
             )
         };
+
+        if response_done {
+            if let Some(conn) = state.conns.get_mut(conn_slot) {
+                let request_ended = if let Some(s) = conn.streams.remove(&gen_id) {
+                    if !s.request_ended {
+                        s.cancel_handle.cancel();
+                    }
+                    if let Some(src) = &s.subgraph_source {
+                        src.complete();
+                    }
+                    s.request_ended
+                } else {
+                    true
+                };
+                match &mut conn.proto {
+                    ConnProto::Http1(h1) => {
+                        if !request_ended {
+                            h1.mark_closing();
+                            conn.h1_active_gen = None;
+                            conn.closing_after_tx = true;
+                        }
+                    }
+                    #[cfg(feature = "http2")]
+                    ConnProto::Http2(h2) => {
+                        if let Some(sid) = h2_sid {
+                            conn.h2_id_to_gen.remove(&sid);
+                            if !request_ended {
+                                h2.stop_recv_after_response(sid, H2ErrorCode::NoError);
+                            }
+                        }
+                    }
+                    #[cfg(any(feature = "tls", feature = "http2"))]
+                    _ => {}
+                }
+            }
+            return;
+        }
 
         if already_sent {
             // Headers were already committed: cut H1 connection or reset H2 stream.
@@ -2700,7 +2750,9 @@ impl<H: HttpService> ConnGroupSource<H> {
             if let Some(conn) = state.conns.get_mut(conn_slot) {
                 #[cfg(feature = "http2")]
                 conn.h2_id_to_gen.remove(&_sid);
+                let mut request_ended = true;
                 if let Some(s) = conn.streams.remove(&gen_id) {
+                    request_ended = s.request_ended;
                     if !s.request_ended {
                         s.cancel_handle.cancel();
                     }
@@ -2708,6 +2760,12 @@ impl<H: HttpService> ConnGroupSource<H> {
                         src.complete();
                     }
                 }
+                #[cfg(feature = "http2")]
+                if !request_ended && let ConnProto::Http2(h2) = &mut conn.proto {
+                    h2.stop_recv_after_response(_sid, H2ErrorCode::NoError);
+                }
+                #[cfg(not(feature = "http2"))]
+                let _ = request_ended;
             }
         } else if let Some(conn) = state.conns.get_mut(conn_slot) {
             let force_close = conn.streams.get(&gen_id).is_some_and(|s| !s.request_ended);
@@ -3040,6 +3098,11 @@ impl<H: HttpService> ConnGroupSource<H> {
                 body,
                 ..
             } => {
+                if let Some(conn) = state.conns.get_mut(conn_slot)
+                    && let Some(s) = conn.streams.get_mut(&gen_id)
+                {
+                    s.response_head_sent = true;
+                }
                 let reply = ErrorReply {
                     status,
                     headers,
@@ -3192,6 +3255,7 @@ impl<H: HttpService> ConnGroupSource<H> {
     fn drive_conn(self: &Arc<Self>, state: &mut ShardState<H>, conn_slot: usize) {
         let Some(io) = state.io.upgrade() else {
             if let Some(mut conn) = state.conns.remove(conn_slot) {
+                conn.clear_in_flight_rx();
                 conn.transport.close_socket(None);
                 state.counters.release_tcp_connection();
             }
@@ -3258,6 +3322,7 @@ impl<H: HttpService> ConnGroupSource<H> {
                     src.complete();
                 }
             }
+            conn.clear_in_flight_rx();
             conn.transport.close_socket(Some(&io));
             state.counters.release_tcp_connection();
         }
@@ -3445,11 +3510,9 @@ impl<H: HttpService> ConnGroupSource<H> {
         let Some(conn) = state.conns.get_mut(conn_slot) else {
             return;
         };
-        if conn.in_flight_rx.is_some() || conn.abort_now || conn.peer_eof || conn.closing_after_tx {
+        if conn.abort_now || conn.peer_eof || conn.closing_after_tx {
             return;
         }
-        let conn_gen = conn.conn_gen;
-
         let limit = conn.rx_read_limit(
             idle_limit,
             header_limit,
@@ -3457,6 +3520,14 @@ impl<H: HttpService> ConnGroupSource<H> {
             #[cfg(feature = "tls")]
             tls_handshake_limit,
         );
+        if let Some(op_id) = conn.in_flight_rx {
+            if limit != conn.in_flight_rx_limit && !conn.in_flight_rx_canceling {
+                io.cancel(op_id);
+                conn.in_flight_rx_canceling = true;
+            }
+            return;
+        }
+        let conn_gen = conn.conn_gen;
 
         match &conn.transport {
             TcpTransport::Plain(Some(sock)) => {
@@ -3469,6 +3540,8 @@ impl<H: HttpService> ConnGroupSource<H> {
                 match io.recv_frame_with(raw, buf, OpOptions { limit }, frame) {
                     Ok(op_id) => {
                         conn.in_flight_rx = Some(op_id);
+                        conn.in_flight_rx_limit = limit;
+                        conn.in_flight_rx_canceling = false;
                         state.in_flight_ops += 1;
                     }
                     Err(mut refused) => {
@@ -3491,6 +3564,8 @@ impl<H: HttpService> ConnGroupSource<H> {
                     match io.recv_frame_with(raw_sock(sock), buf, OpOptions { limit }, frame) {
                         Ok(op_id) => {
                             conn.in_flight_rx = Some(op_id);
+                            conn.in_flight_rx_limit = limit;
+                            conn.in_flight_rx_canceling = false;
                             state.in_flight_ops += 1;
                         }
                         Err(mut refused) => {
@@ -3522,6 +3597,8 @@ impl<H: HttpService> ConnGroupSource<H> {
                     match io.recv_frame_with(raw_sock(sock), buf, OpOptions { limit }, frame) {
                         Ok(op_id) => {
                             conn.in_flight_rx = Some(op_id);
+                            conn.in_flight_rx_limit = limit;
+                            conn.in_flight_rx_canceling = false;
                             state.in_flight_ops += 1;
                         }
                         Err(mut refused) => {
@@ -3545,6 +3622,8 @@ impl<H: HttpService> ConnGroupSource<H> {
                     match io.recv_tls_frame_with(ktls, buf, OpOptions { limit }, frame) {
                         Ok(op_id) => {
                             conn.in_flight_rx = Some(op_id);
+                            conn.in_flight_rx_limit = limit;
+                            conn.in_flight_rx_canceling = false;
                             state.in_flight_ops += 1;
                         }
                         Err(mut refused) => {
@@ -3783,15 +3862,21 @@ fn encrypt_plain_to_wire(
 }
 
 fn cancel_rx_op(conn: &mut TcpConnState, io: Option<&AsyncIo>) {
-    if let (Some(op_id), Some(io)) = (conn.in_flight_rx, io) {
+    if let (Some(op_id), Some(io)) = (conn.in_flight_rx, io)
+        && !conn.in_flight_rx_canceling
+    {
         io.cancel(op_id);
+        conn.in_flight_rx_canceling = true;
     }
 }
 
 fn cancel_all_ops(conn: &mut TcpConnState, io: Option<&AsyncIo>) {
     if let Some(io) = io {
-        if let Some(op_id) = conn.in_flight_rx {
+        if let Some(op_id) = conn.in_flight_rx
+            && !conn.in_flight_rx_canceling
+        {
             io.cancel(op_id);
+            conn.in_flight_rx_canceling = true;
         }
         if let Some(op_id) = conn.in_flight_tx {
             io.cancel(op_id);

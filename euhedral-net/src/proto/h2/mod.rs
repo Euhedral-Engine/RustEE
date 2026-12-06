@@ -468,6 +468,7 @@ struct H2Stream {
     wire_opened: bool,
     local_end_stream_queued: bool,
     local_end_stream_sent: bool,
+    reset_after_local_end: Option<H2ErrorCode>,
     outbound_head: Option<QueuedHeaderBlock>,
     extra_outbound_headers: VecDeque<QueuedHeaderBlock>,
     outbound_data: PieceChain,
@@ -494,6 +495,7 @@ impl H2Stream {
             wire_opened: false,
             local_end_stream_queued: false,
             local_end_stream_sent: false,
+            reset_after_local_end: None,
             outbound_head: None,
             extra_outbound_headers: VecDeque::new(),
             outbound_data: PieceChain::empty(),
@@ -1301,6 +1303,37 @@ impl H2Conn {
         Ok(())
     }
 
+    /// Schedules `RST_STREAM(code)` and stream removal immediately after the local `END_STREAM`
+    /// frame of `stream_id` is emitted (RFC 9113 section 8.1), if the peer has not already closed
+    /// its send half.
+    pub fn stop_recv_after_response(&mut self, stream_id: u32, code: H2ErrorCode) {
+        if self.fatal_error.is_some() {
+            return;
+        }
+        let Some(slot) = self.stream_map.get(stream_id) else {
+            return;
+        };
+        let Some(s) = self.streams.get(slot) else {
+            return;
+        };
+        if s.state == H2StreamState::HalfClosedRemote || s.state == H2StreamState::Closed {
+            return;
+        }
+        if s.local_end_stream_sent {
+            let wire_opened = s.wire_opened;
+            self.remove_stream(stream_id);
+            if wire_opened {
+                let _ =
+                    self.encoder
+                        .encode_rst_stream(stream_id, code as u32, &mut self.control_out);
+            }
+            return;
+        }
+        if let Some(s) = self.streams.get_mut(slot) {
+            s.reset_after_local_end = Some(code);
+        }
+    }
+
     /// Feeds incoming wire bytes into the connection state machine, appending emitted [`H2Event`]s
     /// to `events`.
     pub fn feed(&mut self, mut piece: Piece, events: &mut Vec<H2Event>) -> Result<(), H2ConnError> {
@@ -1468,6 +1501,9 @@ impl H2Conn {
                         &mut framed,
                     )
                     .expect("valid stream_id and peer_max_frame_size");
+                if end_stream {
+                    self.maybe_append_reset_after_end_stream(slot, stream_id, &mut framed);
+                }
                 written += self.emit_or_stage(framed, remaining, out);
                 skipped_for_conn_window = 0;
                 self.relink_or_reap(slot, stream_id);
@@ -1521,6 +1557,9 @@ impl H2Conn {
                 self.encoder
                     .encode_data(stream_id, chunk, end_stream, &mut framed)
                     .expect("chunk length bounded by peer_max_frame_size");
+                if end_stream {
+                    self.maybe_append_reset_after_end_stream(slot, stream_id, &mut framed);
+                }
                 written += self.emit_or_stage(framed, remaining, out);
                 skipped_for_conn_window = 0;
                 self.relink_or_reap(slot, stream_id);
@@ -1550,6 +1589,7 @@ impl H2Conn {
                         &mut framed,
                     )
                     .expect("valid stream_id and peer_max_frame_size");
+                self.maybe_append_reset_after_end_stream(slot, stream_id, &mut framed);
                 written += self.emit_or_stage(framed, remaining, out);
                 skipped_for_conn_window = 0;
                 self.relink_or_reap(slot, stream_id);
@@ -1565,6 +1605,7 @@ impl H2Conn {
                 self.encoder
                     .encode_data(stream_id, PieceChain::empty(), true, &mut framed)
                     .expect("empty DATA always fits");
+                self.maybe_append_reset_after_end_stream(slot, stream_id, &mut framed);
                 written += self.emit_or_stage(framed, remaining, out);
                 skipped_for_conn_window = 0;
                 self.relink_or_reap(slot, stream_id);
@@ -2462,6 +2503,31 @@ impl H2Conn {
     fn link_writable(&mut self, slot: usize) {
         self.writable
             .push_back(&mut self.streams, slot, |s| &mut s.writable_link);
+    }
+
+    fn maybe_append_reset_after_end_stream(
+        &mut self,
+        slot: usize,
+        stream_id: u32,
+        framed: &mut PieceChain,
+    ) {
+        let code = {
+            let Some(s) = self.streams.get_mut(slot) else {
+                return;
+            };
+            if s.state == H2StreamState::Closed {
+                s.reset_after_local_end = None;
+                return;
+            }
+            let Some(code) = s.reset_after_local_end.take() else {
+                return;
+            };
+            s.state = H2StreamState::Closed;
+            code
+        };
+        let _ = self
+            .encoder
+            .encode_rst_stream(stream_id, code as u32, framed);
     }
 
     fn relink_or_reap(&mut self, slot: usize, stream_id: u32) {

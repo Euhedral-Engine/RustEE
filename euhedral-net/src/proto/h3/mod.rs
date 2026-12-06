@@ -942,6 +942,38 @@ impl H3Conn {
         Ok(())
     }
 
+    /// Stops the inbound receive half of an active HTTP/3 request stream with `STOP_SENDING(code)`
+    /// (RFC 9114 section 4.1) while leaving any outbound response `FIN` intact.
+    pub fn stop_recv(
+        &mut self,
+        quic: &mut QuinnConnection,
+        stream_id: u64,
+        code: H3ErrorCode,
+    ) -> Result<(), H3SendError> {
+        if self.closed_error.is_some() {
+            return Err(H3SendError::ConnectionClosed);
+        }
+        let Some(&slot) = self.stream_map.get(&stream_id) else {
+            return Ok(());
+        };
+        let (id, fully_closed) = {
+            let s = self
+                .streams
+                .get_mut(slot)
+                .ok_or(H3SendError::StreamNotFound(stream_id))?;
+            if s.recv_finished {
+                return Ok(());
+            }
+            s.recv_finished = true;
+            (s.stream_id, s.is_fully_closed())
+        };
+        let _ = quic.recv_stream(id).stop(code.to_varint());
+        if fully_closed {
+            self.remove_stream(id);
+        }
+        Ok(())
+    }
+
     /// Returns the IDs of all currently active HTTP/3 request streams on this connection.
     pub fn active_stream_ids(&self) -> Vec<u64> {
         self.stream_map.keys().copied().collect()
@@ -2454,6 +2486,28 @@ impl H3EndpointCore {
             .and_then(Option::as_mut)
             .ok_or(H3SendError::ConnectionClosed)?;
         slot.h3.reset_stream(&mut slot.quic, stream_id, code)?;
+        self.drive_connection(handle, now, 1, events, transmits);
+        Ok(())
+    }
+
+    /// Stops the inbound receive half of `stream_id` on `handle` with `STOP_SENDING(code)` and
+    /// flushes transmits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stop_recv(
+        &mut self,
+        handle: ConnectionHandle,
+        now: Instant,
+        stream_id: u64,
+        code: H3ErrorCode,
+        events: &mut Vec<H3EndpointEvent>,
+        transmits: &mut Vec<H3Transmit>,
+    ) -> Result<(), H3SendError> {
+        let slot = self
+            .conns
+            .get_mut(handle.0)
+            .and_then(Option::as_mut)
+            .ok_or(H3SendError::ConnectionClosed)?;
+        slot.h3.stop_recv(&mut slot.quic, stream_id, code)?;
         self.drive_connection(handle, now, 1, events, transmits);
         Ok(())
     }

@@ -48,7 +48,7 @@ use euhedral_net::server::{
 use euhedral_net::proto::h2::{H2Config, H2Conn, H2Event, H2Role};
 #[cfg(feature = "http3")]
 use euhedral_net::proto::h3::{
-    H3Config, H3EndpointCore, H3EndpointEvent, H3Event, H3Role, H3Transmit,
+    H3Config, H3EndpointCore, H3EndpointEvent, H3Event, H3Role, H3Transmit, frame::H3ErrorCode,
 };
 #[cfg(feature = "tls")]
 use euhedral_net::tls::{
@@ -699,7 +699,7 @@ impl HttpService for TestService {
                 CommunicationMethod::ClientStream,
                 ServerInbound::StreamData { pieces, end_stream },
             ) => {
-                if responder.is_detached() {
+                if responder.is_detached() || responder.has_responded() {
                     return Ok(());
                 }
                 let mut map = self.inner.client_streams.lock().unwrap();
@@ -1936,6 +1936,7 @@ struct H3StreamState {
     trailers: Option<HeaderList>,
     ended: bool,
     reset: bool,
+    send_stopped: Option<u64>,
 }
 
 #[cfg(feature = "http3")]
@@ -2068,6 +2069,14 @@ impl H3LoopbackClient {
                         let st = self.streams.entry(stream_id).or_default();
                         st.reset = true;
                         st.ended = true;
+                    }
+                    H3Event::SendStopped {
+                        stream_id,
+                        raw_code,
+                        ..
+                    } => {
+                        let st = self.streams.entry(stream_id).or_default();
+                        st.send_stopped = Some(raw_code);
                     }
                     H3Event::GoAway { .. } => {
                         self.goaway_seen = true;
@@ -2878,7 +2887,7 @@ fn partial_startup_udp_bind_failure_leaks_no_tcp_listener_or_ops() {
 
 // ---------------------------------------------------------------------------
 // Regression Tests: Unary respond() on ServerStream & Bidi, DetachedResponder
-// Async Lattice Completion, and Post-Request StepClock Read Limit Disarm
+// Async Lattice Completion, and Post-Request Read Limit Disarm
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -3088,8 +3097,7 @@ fn h3_respond_on_server_stream_and_bidi_delivers_fin_and_drains() {
 }
 
 #[test]
-fn h1_detached_responder_async_lattice_completion_step_clock_and_unanswered_drop() {
-    let clock = StepClock::new();
+fn h1_detached_responder_async_lattice_completion_read_limit_and_unanswered_drop() {
     let service = TestService::new();
     let detached_rx = service.set_detached_gate();
 
@@ -3103,7 +3111,7 @@ fn h1_detached_responder_async_lattice_completion_step_clock_and_unanswered_drop
         stop_linger_limit: Duration::ZERO,
         signal_active_streams: true,
     };
-    let rig = ServerRig::start_stepped(cfg, service.clone(), Arc::clone(&clock));
+    let rig = ServerRig::start(cfg, service.clone());
 
     let mut tcp = TcpStream::connect(rig.tcp_addr()).unwrap();
     tcp.set_nodelay(true).unwrap();
@@ -3141,15 +3149,14 @@ fn h1_detached_responder_async_lattice_completion_step_clock_and_unanswered_drop
     assert_eq!(be, b"async-503");
 
     // 2. With body_read_limit = Duration::ZERO, once request_ended == true the server disarms
-    //    body_read_limit; advancing StepClock and completing via a second connection's barrier
-    //    request proves the pending post-request recv never aborts the active response.
+    //    body_read_limit; completing a barrier request on a second connection proves the pending
+    //    post-request recv never aborts the active response.
     write_all_eintr(
         &mut tcp,
         b"POST /gated-detached HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nslow",
     )
     .unwrap();
     let detached = recv_patience(&detached_rx, "h1 gated DetachedResponder");
-    clock.advance_by(Duration::from_secs(30));
     {
         let mut barrier = TcpStream::connect(rig.tcp_addr()).unwrap();
         barrier.set_nodelay(true).unwrap();
@@ -3198,7 +3205,6 @@ fn h1_detached_responder_async_lattice_completion_step_clock_and_unanswered_drop
             b"POST /client-stream HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhalf!\r\n",
         )
         .unwrap();
-        clock.advance_by(Duration::from_secs(1));
         let mut tmp = [0u8; 64];
         let res = read_eintr(&mut stalled, &mut tmp);
         assert!(
@@ -3236,8 +3242,7 @@ fn h1_detached_responder_async_lattice_completion_step_clock_and_unanswered_drop
 
 #[cfg(feature = "http2")]
 #[test]
-fn h2_detached_responder_async_lattice_completion_step_clock_and_unanswered_drop() {
-    let clock = StepClock::new();
+fn h2_detached_responder_async_lattice_completion_read_limit_and_unanswered_drop() {
     let service = TestService::new();
     let detached_rx = service.set_detached_gate();
 
@@ -3247,12 +3252,12 @@ fn h2_detached_responder_async_lattice_completion_step_clock_and_unanswered_drop
     cfg.idle_limit = None;
     cfg.body_read_limit = Some(Duration::ZERO);
     cfg.stop_policy = StopPolicy {
-        drain_limit: Some(Duration::from_secs(10)),
+        drain_limit: None,
         goaway_rtt_grace: Duration::ZERO,
         stop_linger_limit: Duration::ZERO,
         signal_active_streams: true,
     };
-    let rig = ServerRig::start_stepped(cfg, service.clone(), Arc::clone(&clock));
+    let rig = ServerRig::start(cfg, service.clone());
 
     let tcp = TcpStream::connect(rig.tcp_addr()).unwrap();
     tcp.set_nodelay(true).unwrap();
@@ -3283,10 +3288,9 @@ fn h2_detached_responder_async_lattice_completion_step_clock_and_unanswered_drop
     assert_eq!(client.streams[&s3].body, b"async-503");
 
     // 2. With body_read_limit = Duration::ZERO, a complete H2 request (end_stream = true) disarms
-    //    body_read_limit while DetachedResponder holds the reply open (fails on old code!).
+    //    body_read_limit while DetachedResponder holds the reply open.
     let s_slow = client.send_request(Method::Get, "/gated-detached", true);
     let detached = recv_patience(&detached_rx, "h2 gated DetachedResponder");
-    clock.advance_by(Duration::from_secs(30));
     {
         let btcp = TcpStream::connect(rig.tcp_addr()).unwrap();
         btcp.set_nodelay(true).unwrap();
@@ -3324,7 +3328,6 @@ fn h2_detached_responder_async_lattice_completion_step_clock_and_unanswered_drop
         stcp.set_write_timeout(Some(PATIENCE)).unwrap();
         let mut sclient = H2LoopbackClient::new(stcp);
         let _ = sclient.send_request(Method::Post, "/client-stream", false);
-        clock.advance_by(Duration::from_secs(1));
         let mut raw_stream = sclient.stream;
         let deadline = Instant::now() + PATIENCE;
         let mut tmp = [0u8; 256];
@@ -3340,7 +3343,25 @@ fn h2_detached_responder_async_lattice_completion_step_clock_and_unanswered_drop
         }
     }
 
-    // 3. Dropping an unanswered DetachedResponder emits 500 across all 4 CommunicationMethods.
+    // 3. Dropping an unanswered DetachedResponder emits 500 across all 4 CommunicationMethods,
+    //    including open ClientStream and Bidi streams (end_stream = false) on a connection with
+    //    body_read_limit = None so only RST_STREAM(NO_ERROR) closes the open protocol streams.
+    let mut cfg_open = tcp_config(loopback_ephemeral());
+    cfg_open.h2.enable_h2c_prior_knowledge = true;
+    cfg_open.h2.max_concurrent_streams = 2;
+    cfg_open.stop_policy = StopPolicy {
+        drain_limit: None,
+        goaway_rtt_grace: Duration::ZERO,
+        stop_linger_limit: Duration::ZERO,
+        signal_active_streams: true,
+    };
+    let rig_open = ServerRig::start(cfg_open, TestService::new());
+    let tcp_open = TcpStream::connect(rig_open.tcp_addr()).unwrap();
+    tcp_open.set_nodelay(true).unwrap();
+    tcp_open.set_read_timeout(Some(PATIENCE)).unwrap();
+    tcp_open.set_write_timeout(Some(PATIENCE)).unwrap();
+    let mut client_open = H2LoopbackClient::new(tcp_open);
+
     let d1 = client.send_request(Method::Get, "/async-drop-unary", true);
     let d2 = client.send_request(Method::Get, "/async-drop-ss", true);
     let d3 = client.send_request(Method::Post, "/async-drop-cs", true);
@@ -3354,14 +3375,41 @@ fn h2_detached_responder_async_lattice_completion_step_clock_and_unanswered_drop
         assert_eq!(client.streams[&id].status, Some(500));
     }
 
+    // Open ClientStream and Bidi with end_stream = false (exceeding max_concurrent_streams = 2
+    // across two pairs to prove slots are freed!) and keep client_open connected through stop().
+    for _ in 0..2 {
+        let o_cs = client_open.send_request(Method::Post, "/async-drop-cs", false);
+        let o_bd = client_open.send_request(Method::Post, "/async-drop-bidi", false);
+        client_open.drive_until(
+            "h2 open end_stream=false /async-drop-cs and /async-drop-bidi 500 + RST_STREAM",
+            |c| {
+                [o_cs, o_bd].iter().all(|id| {
+                    c.streams
+                        .get(id)
+                        .is_some_and(|s| s.status == Some(500) && s.ended && s.reset)
+                })
+            },
+        );
+    }
+
+    let (stopped_open_frame, stopped_open_rx) = SignalFrame::pair();
+    rig_open.handle.stop(stopped_open_frame);
+    client_open.drive_until("h2 open-stream graceful stop GOAWAY", |c| c.goaway_seen);
+    recv_patience(
+        &stopped_open_rx,
+        "h2 graceful stop while client_open remains connected",
+    );
+    drop(client_open);
+    rig_open.teardown_after_stopped();
+
     let (stopped_frame, stopped_rx) = SignalFrame::pair();
     rig.handle.stop(stopped_frame);
     client.drive_until("h2 graceful stop GOAWAY", |c| c.goaway_seen);
-    drop(client);
     recv_patience(
         &stopped_rx,
-        "h2 graceful stop after detached responder tests",
+        "h2 graceful stop while client remains connected",
     );
+    drop(client);
     rig.teardown_after_stopped();
 }
 
@@ -3374,7 +3422,7 @@ fn h3_detached_responder_async_lattice_completion_and_unanswered_drop() {
     let service = TestService::new();
     let mut cfg = udp_config(loopback_ephemeral(), quic_tls);
     cfg.stop_policy = StopPolicy {
-        drain_limit: Some(Duration::from_secs(10)),
+        drain_limit: None,
         goaway_rtt_grace: Duration::ZERO,
         stop_linger_limit: Duration::ZERO,
         signal_active_streams: true,
@@ -3411,13 +3459,96 @@ fn h3_detached_responder_async_lattice_completion_and_unanswered_drop() {
         assert_eq!(client.streams[&id].status, Some(500));
     }
 
+    // Open ClientStream and Bidi with end_stream = false (no client FIN) and verify 500 + FIN
+    // AND STOP_SENDING(H3_NO_ERROR) (raw code 0x0100), plus graceful drain while connected.
+    let o_cs = client.send_request(Method::Post, "/async-drop-cs", false);
+    client.send_data(o_cs, b"partial-cs", false);
+    let o_bd = client.send_request(Method::Post, "/async-drop-bidi", false);
+    client.send_data(o_bd, b"partial-bidi", false);
+    client.drive_until(
+        "h3 open end_stream=false /async-drop-cs and /async-drop-bidi 500 + STOP_SENDING",
+        |c| {
+            [o_cs, o_bd].iter().all(|id| {
+                c.streams.get(id).is_some_and(|s| {
+                    s.status == Some(500)
+                        && s.ended
+                        && s.send_stopped == Some(H3ErrorCode::NoError as u64)
+                })
+            })
+        },
+    );
+
     let (stopped_frame, stopped_rx) = SignalFrame::pair();
     rig.handle.stop(stopped_frame);
     client.drive_until("h3 graceful stop GOAWAY", |c| c.goaway_seen);
-    drop(client);
     recv_patience(
         &stopped_rx,
-        "h3 graceful stop after detached responder tests",
+        "h3 graceful stop while client remains connected",
     );
+    drop(client);
     rig.teardown_after_stopped();
+}
+
+#[cfg(feature = "tls")]
+#[test]
+fn tls_userspace_and_ktls_post_request_disarm_and_rearm_rx_read_limit() {
+    for offload in [TlsOffloadMode::UserspaceOnly, TlsOffloadMode::Auto] {
+        let (ca, leaf, key) =
+            make_test_ca_and_leaf_cert([0x95; 32], [0x96; 32], b"EuhedralTestCA-TlsRearm");
+        let server_tls =
+            make_tcp_tls_server_config(ca.clone(), leaf, key, vec![AlpnProtocol::Http11], offload);
+        let service = TestService::new();
+        let detached_rx = service.set_detached_gate();
+
+        let mut cfg = tcp_config(loopback_ephemeral());
+        cfg.tls = Some(server_tls);
+        cfg.header_read_limit = None;
+        cfg.body_read_limit = Some(Duration::ZERO);
+        cfg.idle_limit = None;
+        cfg.stop_policy = StopPolicy {
+            drain_limit: None,
+            goaway_rtt_grace: Duration::ZERO,
+            stop_linger_limit: Duration::ZERO,
+            signal_active_streams: true,
+        };
+        let rig = ServerRig::start(cfg, service.clone());
+        let client_cfg = make_rustls_client_config(ca, &[b"http/1.1"]);
+        let mut tls_stream = connect_tls(rig.tcp_addr(), client_cfg).expect("connect tls");
+
+        // Pipeline a complete request 1 followed by an incomplete mid-body request 2 in one write:
+        // request 1 parks TLS/kTLS recv with limit: None; once request 1's DetachedResponder
+        // responds (with no further client write), rx_leftover activates request 2 (!request_ended),
+        // canceling limit: None and re-arming body_read_limit = Duration::ZERO on TLS/kTLS.
+        write_all_eintr(
+            &mut tls_stream,
+            b"POST /gated-detached HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\ntls!\
+              POST /client-stream HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhalf!\r\n",
+        )
+        .unwrap();
+        let detached = recv_patience(&detached_rx, "tls gated DetachedResponder");
+        assert!(!detached.is_canceled());
+        service.schedule_async_detached(
+            0x3543,
+            detached,
+            AsyncDetachedOp::Respond {
+                status: 200,
+                body: b"tls-delayed-ok".to_vec(),
+            },
+        );
+        let mut buf = Vec::new();
+        let head = h1_read_head(&mut tls_stream, &mut buf);
+        assert_eq!(head.status, 200);
+        let bd = h1_read_exact_body(&mut tls_stream, &mut buf, 14);
+        assert_eq!(bd, b"tls-delayed-ok");
+
+        // Now request 2 (!request_ended) must time out via the re-armed TLS/kTLS recv and close.
+        let mut tmp = [0u8; 64];
+        let res = read_eintr(&mut tls_stream, &mut tmp);
+        assert!(
+            matches!(res, Ok(0) | Err(_)),
+            "pipelined stalled TLS/kTLS mid-body request must close on re-armed body_read_limit, got {res:?}"
+        );
+        drop(tls_stream);
+        rig.stop_now_and_verify();
+    }
 }

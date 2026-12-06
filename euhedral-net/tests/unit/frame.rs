@@ -1,6 +1,6 @@
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 use euhedral_core::frames::{
     BenchmarkFrame, Failure, Frame, FrameBox, FrameError, FrameHeader, TypedFrame,
@@ -17,9 +17,10 @@ use crate::piece::{Piece, PieceChain};
 
 use super::{
     CancelHandle, ClientStreamHandle, CommunicationMethod, ControlEvent, DetachedResponder,
-    DrainHandle, HttpFrame, HttpFrameDispatch, HttpService, OutboundCmd, RouteDecision,
-    ServerInbound, ServerResponder, ShardWake, StreamCredit, StreamSourceHandle, StreamToken,
-    checkout_http_frame, checkout_http_frame_reuse_headers,
+    DrainHandle, HttpFrame, HttpFrameDispatch, HttpService, OutboundCmd, RESPONDER_DETACHED,
+    RESPONDER_FAILED, RESPONDER_PENDING, RESPONDER_SENDING, RouteDecision, ServerInbound,
+    ServerResponder, ShardWake, StreamCredit, StreamSourceHandle, StreamToken, checkout_http_frame,
+    checkout_http_frame_reuse_headers,
 };
 
 #[derive(Debug, Default)]
@@ -1510,4 +1511,153 @@ fn dropping_unanswered_detached_responder_emits_responder_dropped_across_all_met
         ctrl_rx.poll().is_none(),
         "dropping canceled DetachedResponder must not emit ResponderDropped"
     );
+}
+
+#[test]
+fn fail_from_frame_wins_over_in_flight_sending_and_queue_full_rollback() {
+    let outbound = MpscQueue::<OutboundCmd>::bounded(1);
+    let mut out_rx = outbound.consumer();
+    let control = MpscQueue::<ControlEvent>::with_pool(8, 2);
+    let mut ctrl_rx = control.consumer();
+    let wake = Arc::new(CountingWake::default());
+
+    // Fill the 1-slot outbound queue so respond / send_error hit QueueFull.
+    let mut filler = make_responder(
+        StreamToken::new(6, 99),
+        CommunicationMethod::SingleResponse,
+        &outbound,
+        &control,
+        None,
+        Arc::new(AtomicBool::new(false)),
+    );
+    filler
+        .respond(ResponseHead::new(200), PieceChain::empty())
+        .expect("fill outbound");
+
+    // 1. Sequential QueueFull refusal on respond and send_error leaves state pending/detached so
+    //    a subsequent fail_from_frame wins cleanly.
+    let shared_seq = ServerResponder::new_shared_state();
+    let tok_seq = StreamToken::new(6, 1);
+    let kill_seq = Arc::new(AtomicBool::new(false));
+    let mut r_seq = ServerResponder::new(
+        tok_seq,
+        CommunicationMethod::Bidi,
+        outbound.producer(),
+        control.producer(),
+        Some(wake.clone()),
+        CancelHandle::new(Arc::clone(&kill_seq)),
+        DrainHandle::new(Arc::new(AtomicBool::new(false)), None),
+        Arc::clone(&shared_seq),
+    );
+    let mut d_seq = r_seq.take().expect("detach");
+    assert_eq!(
+        d_seq
+            .respond(ResponseHead::new(200), PieceChain::empty())
+            .unwrap_err()
+            .reason,
+        RefuseReason::QueueFull
+    );
+    assert_eq!(
+        d_seq
+            .send_error(
+                503,
+                ServerErrorOrigin::HandlerFailed,
+                HeaderList::new(),
+                PieceChain::empty(),
+            )
+            .unwrap_err()
+            .reason,
+        RefuseReason::QueueFull
+    );
+    assert!(!d_seq.has_responded());
+    assert!(r_seq.fail_from_frame(&FrameError::failed("concurrent bidi frame failed")));
+    assert_eq!(
+        ctrl_rx.poll(),
+        Some(ControlEvent::FailFromFrame {
+            token: tok_seq,
+            origin: ServerErrorOrigin::HandlerFailed,
+        })
+    );
+
+    // 2. Interleaved mid-flight case: while respond / send_error holds RESPONDER_SENDING (before
+    //    its outbound.offer QueueFull rollback runs), fail_from_frame must NOT be suppressed and
+    //    must preserve RESPONDER_FAILED across the rollback CAS.
+    for (idx, initial_expected) in [(2u32, RESPONDER_PENDING), (3u32, RESPONDER_DETACHED)] {
+        let shared = Arc::new(AtomicU8::new(initial_expected));
+        let tok = StreamToken::new(6, idx);
+        let kill = Arc::new(AtomicBool::new(false));
+        let mut r_frame = ServerResponder::new(
+            tok,
+            CommunicationMethod::Bidi,
+            outbound.producer(),
+            control.producer(),
+            Some(wake.clone()),
+            CancelHandle::new(Arc::clone(&kill)),
+            DrainHandle::new(Arc::new(AtomicBool::new(false)), None),
+            Arc::clone(&shared),
+        );
+        // Step 1 of respond_from / send_error_from: expected_state -> RESPONDER_SENDING.
+        shared
+            .compare_exchange(
+                initial_expected,
+                RESPONDER_SENDING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .expect("enter RESPONDER_SENDING");
+        assert!(
+            !r_frame.has_responded(),
+            "in-flight RESPONDER_SENDING is not yet committed"
+        );
+
+        // Concurrent fail_from_frame arrives before offer() finishes / rolls back.
+        assert!(
+            r_frame.fail_from_frame(&FrameError::failed("inbound frame failed during send")),
+            "fail_from_frame must win over in-flight RESPONDER_SENDING"
+        );
+        assert_eq!(
+            ctrl_rx.poll(),
+            Some(ControlEvent::FailFromFrame {
+                token: tok,
+                origin: ServerErrorOrigin::HandlerFailed,
+            })
+        );
+
+        // Step 2 of QueueFull rollback: compare_exchange(RESPONDER_SENDING, expected_state) fails
+        // harmlessly and leaves RESPONDER_FAILED intact.
+        assert_eq!(
+            shared.compare_exchange(
+                RESPONDER_SENDING,
+                initial_expected,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ),
+            Err(RESPONDER_FAILED)
+        );
+        assert!(r_frame.has_responded());
+    }
+
+    // Drain filler slot and ensure subsequent respond/send_error on failed responder refuses with InvalidState.
+    let _ = out_rx.poll();
+    assert_eq!(
+        d_seq
+            .respond(ResponseHead::new(200), PieceChain::empty())
+            .unwrap_err()
+            .reason,
+        RefuseReason::InvalidState
+    );
+    assert_eq!(
+        d_seq
+            .send_error(
+                503,
+                ServerErrorOrigin::HandlerFailed,
+                HeaderList::new(),
+                PieceChain::empty(),
+            )
+            .unwrap_err()
+            .reason,
+        RefuseReason::InvalidState
+    );
+    drop(d_seq);
+    assert!(ctrl_rx.poll().is_none());
 }

@@ -57,8 +57,8 @@ impl CommunicationMethod {
         }
     }
 
-    /// Returns `true` when sending a single response automatically completes the response stream
-    /// (`SingleResponse` and `ClientStream`).
+    /// Returns `true` for `SingleResponse` and `ClientStream`, the non-server-streaming methods
+    /// whose terminal [`HttpFrame::do_finally`] requires a committed or detached response.
     #[inline]
     pub const fn auto_completes_on_respond(self) -> bool {
         matches!(self, Self::SingleResponse | Self::ClientStream)
@@ -581,6 +581,7 @@ const RESPONDER_STREAM_OPENED: u8 = 1;
 const RESPONDER_RESPONDED: u8 = 2;
 const RESPONDER_FAILED: u8 = 3;
 const RESPONDER_DETACHED: u8 = 4;
+const RESPONDER_SENDING: u8 = 5;
 
 #[derive(Clone)]
 struct ResponderCore {
@@ -620,7 +621,7 @@ impl ResponderCore {
             .state
             .compare_exchange(
                 expected_state,
-                RESPONDER_RESPONDED,
+                RESPONDER_SENDING,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
@@ -637,12 +638,18 @@ impl ResponderCore {
         };
         match self.outbound.offer(cmd) {
             Ok(()) => {
+                let _ = self.state.compare_exchange(
+                    RESPONDER_SENDING,
+                    RESPONDER_RESPONDED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
                 self.notify_wake();
                 Ok(())
             }
             Err(OutboundCmd::Respond { head, body, .. }) => {
                 let _ = self.state.compare_exchange(
-                    RESPONDER_RESPONDED,
+                    RESPONDER_SENDING,
                     expected_state,
                     Ordering::AcqRel,
                     Ordering::Acquire,
@@ -725,7 +732,7 @@ impl ResponderCore {
             .state
             .compare_exchange(
                 expected_state,
-                RESPONDER_RESPONDED,
+                RESPONDER_SENDING,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
@@ -743,12 +750,18 @@ impl ResponderCore {
         };
         match self.outbound.offer(cmd) {
             Ok(()) => {
+                let _ = self.state.compare_exchange(
+                    RESPONDER_SENDING,
+                    RESPONDER_RESPONDED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
                 self.notify_wake();
                 Ok(())
             }
             Err(OutboundCmd::SendError { headers, body, .. }) => {
                 let _ = self.state.compare_exchange(
-                    RESPONDER_RESPONDED,
+                    RESPONDER_SENDING,
                     expected_state,
                     Ordering::AcqRel,
                     Ordering::Acquire,
