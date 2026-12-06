@@ -81,4 +81,5 @@ struct ReadmeDoctests;
 #[path = "../tests/unit/test_certs.rs"]
 mod test_certs;
 #[cfg(test)]
+#[path = "../tests/unit/tests.rs"]
 mod tests;

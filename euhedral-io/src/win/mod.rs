@@ -72,14 +72,17 @@ use super::{
 
 mod handles;
 #[cfg(all(windows, test))]
+#[path = "../../tests/unit/win/live.rs"]
 mod live;
 #[cfg(windows)]
 mod real;
 #[cfg(test)]
+#[path = "../../tests/unit/win/sim.rs"]
 mod sim;
 mod slab;
 pub(super) mod sys;
 #[cfg(test)]
+#[path = "../../tests/unit/win/tests.rs"]
 mod tests;
 
 /// Submission entries of each ring (its completion queue has twice as many).

@@ -945,4 +945,5 @@ fn wait_for_tick(shared: &Shared, deadline: i64, last_now: i64) -> Wake {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/monitor/tests.rs"]
 mod tests;

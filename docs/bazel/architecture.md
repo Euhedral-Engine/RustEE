@@ -428,7 +428,7 @@ merges before it.
    `affected.py` already counts the toolchain file as a root build file. *Done:* the gate is green, the pin test fails
    on a mismatched pin, and the gate runs nothing else new. *Parallel with 2a and 2b.*
 2. **(a) Tests write scratch files under `TEST_TMPDIR` when it is set.** The six sites:
-   - `euhedral-io`: `src/uring.rs`, `src/win/live.rs`, `tests/key_frame.rs`, `tests/io_owned.rs`;
+   - `euhedral-io`: `src/uring.rs`, `tests/unit/win/live.rs`, `tests/key_frame.rs`, `tests/io_owned.rs`;
    - `euhedral-gpu`: `src/module_cache.rs`, `tests/cuda.rs`.
 
    Use one small helper per crate's tests. With the variable unset, behaviour under Cargo is unchanged. *Done:*

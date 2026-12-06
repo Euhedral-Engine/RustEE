@@ -537,7 +537,6 @@ jobs:
     needs: [changes, miri-build]
     if: needs.changes.outputs.miri == 'true'
     strategy:
-      fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.miri_matrix) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
