@@ -1117,3 +1117,312 @@ fn h2_rearms_rx_limits_across_sibling_failure_completed_response_and_idle_timeou
         }
     }
 }
+
+#[test]
+fn shard_next_stream_gen_prevents_stale_token_collision_when_conn_slot_zero_is_reused() {
+    use std::io::{Read, Write};
+
+    let io = AsyncIo::open().expect("open AsyncIo");
+    let detached_q = Arc::new(MpscQueue::<DetachedResponder>::bounded(8));
+    let mut detached_rx = detached_q.consumer();
+    let mut rig = Rig::with_service(
+        DetachingReadLimitService {
+            detached: Arc::clone(&detached_q),
+        },
+        Arc::downgrade(&io),
+    );
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let mut client_a =
+        std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("conn A");
+    let (accepted_a, _) = listener.accept().expect("accept A");
+    let slot_a = {
+        let mut state = rig.source.state.enter();
+        let slot = rig
+            .source
+            .on_accept_socket(&mut state, accepted_a.into())
+            .expect("slot A");
+        rig.source.drive_conn(&mut state, slot);
+        slot
+    };
+    assert_eq!(slot_a, 0);
+
+    client_a
+        .write_all(b"POST /upload HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n")
+        .expect("write A");
+    let mut d_a_opt = None;
+    reap_io_until(&io, &mut rig, "Connection A StreamOpen", |_| {
+        if d_a_opt.is_none() {
+            d_a_opt = detached_rx.poll();
+        }
+        d_a_opt.is_some()
+    });
+    let d_a = d_a_opt.unwrap();
+    let tok_a = d_a.token();
+    assert_eq!(tok_a.conn_slot(), 0);
+    assert_eq!(tok_a.stream_gen_id(), 1);
+
+    // Abort Connection A (mid-body peer EOF -> abort_conn) so slot 0 is freed.
+    drop(client_a);
+    reap_io_until(
+        &io,
+        &mut rig,
+        "Connection A EOF abort and slot 0 removal",
+        |r| r.source.state.enter().conns.get(0).is_none(),
+    );
+    assert!(d_a.is_canceled());
+    drop(d_a);
+
+    // Accept Connection B into reused Slab slot 0.
+    let mut client_b =
+        std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("conn B");
+    client_b
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("read timeout B");
+    let (accepted_b, _) = listener.accept().expect("accept B");
+    let slot_b = {
+        let mut state = rig.source.state.enter();
+        let slot = rig
+            .source
+            .on_accept_socket(&mut state, accepted_b.into())
+            .expect("slot B");
+        rig.source.drive_conn(&mut state, slot);
+        slot
+    };
+    assert_eq!(slot_b, 0, "Connection B must reuse Slab slot 0");
+
+    client_b
+        .write_all(b"GET /slow HTTP/1.1\r\nHost: x\r\n\r\n")
+        .expect("write B");
+    let mut d_b_opt = None;
+    reap_io_until(&io, &mut rig, "Connection B request", |_| {
+        if d_b_opt.is_none() {
+            d_b_opt = detached_rx.poll();
+        }
+        d_b_opt.is_some()
+    });
+    let mut d_b = d_b_opt.unwrap();
+    let tok_b = d_b.token();
+    assert_eq!(tok_b.conn_slot(), 0);
+    assert_ne!(
+        tok_a, tok_b,
+        "reused conn_slot 0 must receive a distinct StreamToken"
+    );
+    assert_eq!(tok_b.stream_gen_id(), 2);
+
+    // Simulate a racing worker preempted after `!is_canceled()` offering Connection A's stale
+    // StreamToken via OutboundCmd::Respond and ControlEvent::FailFromFrame.
+    rig.source
+        .outbound_tx
+        .offer(OutboundCmd::Respond {
+            token: tok_a,
+            head: ResponseHead::new(299),
+            body: PieceChain::single(Piece::from_static(b"stale-a")),
+            end_stream: true,
+        })
+        .expect("offer stale Respond");
+    let _ = rig
+        .source
+        .frame_control_tx
+        .offer(ControlEvent::FailFromFrame {
+            token: tok_a,
+            origin: ServerErrorOrigin::ResponderDropped,
+        });
+    rig.source.events_pending.fetch_add(2, Ordering::Release);
+    run_visit_and_ready_frames(&mut rig);
+
+    // Connection B's stream must remain completely untouched.
+    assert!(!d_b.is_canceled());
+    {
+        let state = rig.source.state.enter();
+        let conn_b = state.conns.get(0).expect("Connection B active");
+        assert!(conn_b.tx_plain.is_empty() && conn_b.tx_wire.is_empty());
+        assert_eq!(conn_b.h1_active_gen, Some(tok_b.stream_gen_id()));
+    }
+
+    d_b.respond(
+        ResponseHead::new(200),
+        PieceChain::single(Piece::from_static(b"conn-b-ok")),
+    )
+    .expect("Connection B respond");
+    run_visit_and_ready_frames(&mut rig);
+    let mut wire_b = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !String::from_utf8_lossy(&wire_b).ends_with("conn-b-ok") {
+        assert!(
+            Instant::now() < deadline,
+            "timed out reading Connection B response"
+        );
+        reap_io_into_shard(&io, &mut rig);
+        let mut tmp = [0u8; 256];
+        if let Ok(n) = client_b.read(&mut tmp)
+            && n > 0
+        {
+            wire_b.extend_from_slice(&tmp[..n]);
+        }
+    }
+    let wire_str = String::from_utf8_lossy(&wire_b);
+    assert!(wire_str.starts_with("HTTP/1.1 200 OK") && !wire_str.contains("299"));
+
+    {
+        let mut state = rig.source.state.enter();
+        state.next_stream_gen = u32::MAX;
+        assert_eq!(state.alloc_stream_gen(), u32::MAX);
+        assert_eq!(state.alloc_stream_gen(), 1);
+    }
+}
+
+#[cfg(feature = "http2")]
+#[test]
+fn h2_send_error_on_open_client_stream_tears_down_inbound_stream_and_stops_recv() {
+    use std::io::Read;
+
+    use crate::message::{Authority, HeaderList, Method, Scheme};
+    use crate::proto::h2::H2Config;
+
+    let io = AsyncIo::open().expect("open AsyncIo");
+    let detached_q = Arc::new(MpscQueue::<DetachedResponder>::bounded(8));
+    let mut detached_rx = detached_q.consumer();
+    let mut cfg = HttpServerConfig::default();
+    cfg.h2.enable_h2c_prior_knowledge = true;
+    let mut rig = Rig::with_config(
+        DetachingReadLimitService {
+            detached: Arc::clone(&detached_q),
+        },
+        Arc::downgrade(&io),
+        cfg,
+    );
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("connect");
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("read timeout");
+    let (accepted, _) = listener.accept().expect("accept");
+    let c = {
+        let mut state = rig.source.state.enter();
+        let slot = rig
+            .source
+            .on_accept_socket(&mut state, accepted.into())
+            .expect("accept");
+        (slot, state.conns.get(slot).unwrap().conn_gen)
+    };
+
+    let drain_h2 = |h2: &mut H2Conn| -> Vec<u8> {
+        let mut chain = PieceChain::empty();
+        while h2.has_pending_write() {
+            if h2.poll_write(&mut chain, 64 * 1024) == 0 {
+                break;
+            }
+        }
+        chain
+            .iter()
+            .flat_map(|p| p.as_slice().iter().copied())
+            .collect()
+    };
+
+    let mut h2_client = H2Conn::new(H2Role::Client, H2Config::default()).unwrap();
+    let req_open = RequestHead::new(Method::Post, Piece::from_static(b"/upload"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").unwrap());
+    let req_done = RequestHead::new(Method::Get, Piece::from_static(b"/slow"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").unwrap());
+    let s1 = h2_client.open_request(&req_open, false).unwrap();
+    let s3 = h2_client.open_request(&req_done, true).unwrap();
+    let wire = drain_h2(&mut h2_client);
+    post_bytes(&rig.source, c, &wire);
+    run_visit_and_ready_frames(&mut rig);
+
+    let mut d1 = detached_rx.poll().expect("detached s1");
+    let mut d3 = detached_rx.poll().expect("detached s3");
+
+    // Open (!request_ended) ClientStream s1 answered via send_error(422, ...): cancels
+    // cancel_handle, emits 422 + END_STREAM + RST_STREAM(NO_ERROR), and removes s1 immediately.
+    d1.send_error(
+        422,
+        ServerErrorOrigin::HandlerFailed,
+        HeaderList::new(),
+        PieceChain::single(Piece::from_static(b"invalid-stream")),
+    )
+    .expect("send_error 422 on open ClientStream");
+    // Completed-request stream s3 answered via send_error(503, ...) removes s3 without canceling.
+    d3.send_error(
+        503,
+        ServerErrorOrigin::HandlerFailed,
+        HeaderList::new(),
+        PieceChain::single(Piece::from_static(b"busy")),
+    )
+    .expect("send_error 503 on ended request");
+    run_visit_and_ready_frames(&mut rig);
+
+    assert!(
+        d1.is_canceled(),
+        "send_error on !request_ended stream must cancel cancel_handle"
+    );
+    assert!(
+        !d3.is_canceled(),
+        "send_error on request_ended stream must not mark canceled"
+    );
+
+    {
+        let state = rig.source.state.enter();
+        let conn = state.conns.get(c.0).expect("active conn");
+        assert!(conn.streams.is_empty());
+        assert!(conn.h2_id_to_gen.is_empty());
+        if let ConnProto::Http2(h2) = &conn.proto {
+            assert!(h2.active_stream_ids().is_empty());
+        } else {
+            panic!("expected Http2");
+        }
+    }
+
+    let mut events = Vec::new();
+    let mut saw_422 = false;
+    let mut saw_422_body = Vec::new();
+    let mut saw_s1_no_error_rst = false;
+    let mut saw_503 = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !(saw_422 && saw_422_body == b"invalid-stream" && saw_s1_no_error_rst && saw_503) {
+        assert!(
+            Instant::now() < deadline,
+            "timed out reading H2 422 + RST_STREAM(NO_ERROR) + 503"
+        );
+        reap_io_into_shard(&io, &mut rig);
+        let mut buf = [0u8; 4096];
+        let n = client.read(&mut buf).expect("read server H2 wire");
+        if n > 0 {
+            h2_client
+                .feed(Piece::from(buf[..n].to_vec()), &mut events)
+                .expect("feed server H2 wire");
+            for ev in events.drain(..) {
+                match ev {
+                    H2Event::ResponseHeaders {
+                        stream_id, head, ..
+                    } if stream_id == s1 => {
+                        assert_eq!(head.status, 422);
+                        saw_422 = true;
+                    }
+                    H2Event::Data {
+                        stream_id, data, ..
+                    } if stream_id == s1 => {
+                        saw_422_body.extend_from_slice(data.as_slice());
+                    }
+                    H2Event::StreamReset {
+                        stream_id, error, ..
+                    } if stream_id == s1 => {
+                        assert_eq!(error, crate::error::ProtocolError::NoError);
+                        saw_s1_no_error_rst = true;
+                    }
+                    H2Event::ResponseHeaders {
+                        stream_id, head, ..
+                    } if stream_id == s3 => {
+                        assert_eq!(head.status, 503);
+                        saw_503 = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}

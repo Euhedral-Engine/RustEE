@@ -1258,7 +1258,8 @@ impl<H: HttpService> QuicEndpointSource<H> {
             state.counters.inc_streams();
         }
         let gen_id = state.next_stream_gen;
-        state.next_stream_gen = state.next_stream_gen.wrapping_add(1);
+        let next_gen = gen_id.wrapping_add(1);
+        state.next_stream_gen = if next_gen == 0 { 1 } else { next_gen };
         let token = StreamToken::new(handle.0 as u32, gen_id);
         let stream_id_hash = mix_with_zero_check(token.as_u64() ^ (stream_id << 8) ^ 0x4833);
         let kill_switch = Arc::new(AtomicBool::new(false));
@@ -1459,6 +1460,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
 
         let mut finished = false;
         let mut force_remove = false;
+        let mut cancel_stream = false;
         match cmd {
             OutboundCmd::Respond {
                 head,
@@ -1551,6 +1553,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
                 self.process_endpoint_events(state, &mut events);
                 finished = true;
                 force_remove = true;
+                cancel_stream = true;
             }
             OutboundCmd::SendError {
                 status,
@@ -1558,7 +1561,9 @@ impl<H: HttpService> QuicEndpointSource<H> {
                 body,
                 ..
             } => {
+                let mut request_ended = true;
                 if let Some(s) = state.streams.get_mut(&key) {
+                    request_ended = s.request_ended;
                     s.response_head_sent = true;
                 }
                 let reply = ErrorReply {
@@ -1567,7 +1572,24 @@ impl<H: HttpService> QuicEndpointSource<H> {
                     body,
                 };
                 self.send_h3_error_reply(state, handle, stream_id, &reply);
+                if !request_ended {
+                    let now = state.now();
+                    let mut events = Vec::new();
+                    let mut transmits = Vec::new();
+                    let _ = state.core.stop_recv(
+                        handle,
+                        now,
+                        stream_id,
+                        H3ErrorCode::NoError,
+                        &mut events,
+                        &mut transmits,
+                    );
+                    self.flush_transmits(state, &mut transmits);
+                    self.process_endpoint_events(state, &mut events);
+                }
                 finished = true;
+                force_remove = true;
+                cancel_stream = !request_ended;
             }
         }
 
@@ -1582,7 +1604,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
                     .is_some_and(|s| s.request_ended || !s.method.is_client_streaming());
             if can_remove && let Some(s) = state.streams.remove(&key) {
                 state.token_to_stream.remove(&s.token);
-                if force_remove {
+                if cancel_stream {
                     s.cancel_handle.cancel();
                 }
                 if let Some(src) = &s.subgraph_source {

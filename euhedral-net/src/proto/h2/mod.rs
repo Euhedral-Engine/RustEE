@@ -652,6 +652,8 @@ pub struct H2Conn {
     next_local_stream_id: u32,
     last_peer_stream_id: u32,
     highest_refused_peer_stream_id: u32,
+    locally_reset_peer_open: VecDeque<u32>,
+    locally_reset_cap: usize,
 
     // Peer-negotiated and active local limits (local limits take effect on SETTINGS ACK).
     local_settings_acked: bool,
@@ -689,6 +691,7 @@ impl H2Conn {
         .expect("validated H2Config always produces a valid FrameParserConfig");
 
         let cap = config.max_concurrent_streams as usize;
+        let locally_reset_cap = cap.clamp(64, 1024);
         let stream_map = U32SlotMap::with_max_entries(cap)
             .expect("validated max_concurrent_streams fits U32SlotMap");
 
@@ -785,6 +788,8 @@ impl H2Conn {
             next_local_stream_id,
             last_peer_stream_id: 0,
             highest_refused_peer_stream_id: 0,
+            locally_reset_peer_open: VecDeque::with_capacity(locally_reset_cap),
+            locally_reset_cap,
             local_settings_acked: false,
             active_local_initial_window_size: DEFAULT_INITIAL_WINDOW_SIZE,
             peer_max_frame_size: DEFAULT_MAX_FRAME_SIZE,
@@ -1293,9 +1298,15 @@ impl H2Conn {
             .stream_map
             .get(stream_id)
             .ok_or(H2SendError::StreamNotFound(stream_id))?;
-        let wire_opened = self.streams.get(slot).is_some_and(|s| s.wire_opened);
+        let (wire_opened, peer_open) = self
+            .streams
+            .get(slot)
+            .map_or((false, false), |s| (s.wire_opened, s.state.can_recv()));
         self.remove_stream(stream_id);
         if wire_opened {
+            if peer_open {
+                self.record_locally_reset_peer_open(stream_id);
+            }
             let _ = self
                 .encoder
                 .encode_rst_stream(stream_id, code as u32, &mut self.control_out);
@@ -1321,8 +1332,12 @@ impl H2Conn {
         }
         if s.local_end_stream_sent {
             let wire_opened = s.wire_opened;
+            let peer_open = s.state.can_recv();
             self.remove_stream(stream_id);
             if wire_opened {
+                if peer_open {
+                    self.record_locally_reset_peer_open(stream_id);
+                }
                 let _ =
                     self.encoder
                         .encode_rst_stream(stream_id, code as u32, &mut self.control_out);
@@ -1734,6 +1749,12 @@ impl H2Conn {
                 return Err(self
                     .fail_connection(H2ErrorCode::ProtocolError, "DATA received on idle stream"));
             }
+            if self.is_locally_reset_peer_open(stream_id) {
+                if end_stream {
+                    self.retire_locally_reset_peer_open(stream_id);
+                }
+                return Ok(());
+            }
             // Stream was already closed/reset; emit stream error STREAM_CLOSED.
             let _ = self.encoder.encode_rst_stream(
                 stream_id,
@@ -2045,6 +2066,12 @@ impl H2Conn {
                     "server initiated unsolicited stream",
                 ));
             }
+            if self.is_locally_reset_peer_open(stream_id) {
+                if end_stream {
+                    self.retire_locally_reset_peer_open(stream_id);
+                }
+                return Ok(());
+            }
             return Err(self.fail_connection(
                 H2ErrorCode::StreamClosed,
                 "HEADERS received on closed stream",
@@ -2059,6 +2086,9 @@ impl H2Conn {
             ));
         }
         if stream_id <= self.last_peer_stream_id {
+            if end_stream && self.retire_locally_reset_peer_open(stream_id) {
+                return Ok(());
+            }
             return Err(self.fail_connection(
                 H2ErrorCode::StreamClosed,
                 "HEADERS received with non-increasing or closed stream_id",
@@ -2086,6 +2116,9 @@ impl H2Conn {
         if self.streams.len() >= (self.config.max_concurrent_streams as usize)
             || self.stream_map.len() >= self.stream_map.max_entries()
         {
+            if !end_stream {
+                self.record_locally_reset_peer_open(stream_id);
+            }
             let _ = self.encoder.encode_rst_stream(
                 stream_id,
                 H2ErrorCode::RefusedStream as u32,
@@ -2099,6 +2132,9 @@ impl H2Conn {
             match validate_request_headers_into(&self.raw_headers_scratch, target_headers) {
                 Ok(v) => v,
                 Err(_) => {
+                    if !end_stream {
+                        self.record_locally_reset_peer_open(stream_id);
+                    }
                     let _ = self.encoder.encode_rst_stream(
                         stream_id,
                         H2ErrorCode::ProtocolError as u32,
@@ -2202,6 +2238,8 @@ impl H2Conn {
                 error,
                 raw_code: error_code,
             });
+        } else {
+            self.retire_locally_reset_peer_open(stream_id);
         }
         Ok(())
     }
@@ -2505,13 +2543,43 @@ impl H2Conn {
             .push_back(&mut self.streams, slot, |s| &mut s.writable_link);
     }
 
+    #[inline]
+    fn record_locally_reset_peer_open(&mut self, stream_id: u32) {
+        if self.locally_reset_peer_open.contains(&stream_id) {
+            return;
+        }
+        if self.locally_reset_peer_open.len() == self.locally_reset_cap {
+            self.locally_reset_peer_open.pop_front();
+        }
+        self.locally_reset_peer_open.push_back(stream_id);
+    }
+
+    #[inline]
+    fn is_locally_reset_peer_open(&self, stream_id: u32) -> bool {
+        self.locally_reset_peer_open.contains(&stream_id)
+    }
+
+    #[inline]
+    fn retire_locally_reset_peer_open(&mut self, stream_id: u32) -> bool {
+        if let Some(pos) = self
+            .locally_reset_peer_open
+            .iter()
+            .position(|&id| id == stream_id)
+        {
+            let _ = self.locally_reset_peer_open.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
     fn maybe_append_reset_after_end_stream(
         &mut self,
         slot: usize,
         stream_id: u32,
         framed: &mut PieceChain,
     ) {
-        let code = {
+        let (code, peer_open) = {
             let Some(s) = self.streams.get_mut(slot) else {
                 return;
             };
@@ -2522,9 +2590,13 @@ impl H2Conn {
             let Some(code) = s.reset_after_local_end.take() else {
                 return;
             };
+            let peer_open = s.state.can_recv();
             s.state = H2StreamState::Closed;
-            code
+            (code, peer_open)
         };
+        if peer_open {
+            self.record_locally_reset_peer_open(stream_id);
+        }
         let _ = self
             .encoder
             .encode_rst_stream(stream_id, code as u32, framed);
@@ -2558,7 +2630,15 @@ impl H2Conn {
         code: H2ErrorCode,
         events: &mut Vec<H2Event>,
     ) {
+        let peer_open = self
+            .stream_map
+            .get(stream_id)
+            .and_then(|slot| self.streams.get(slot))
+            .is_some_and(|s| s.wire_opened && s.state.can_recv());
         self.remove_stream(stream_id);
+        if peer_open {
+            self.record_locally_reset_peer_open(stream_id);
+        }
         let _ = self
             .encoder
             .encode_rst_stream(stream_id, code as u32, &mut self.control_out);

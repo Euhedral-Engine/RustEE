@@ -543,7 +543,7 @@ impl HttpService for TestService {
                 ordered: false,
                 max_body_bytes: Some(16),
             },
-            "/client-stream" | "/async-drop-cs" => RouteDecision::Handle {
+            "/client-stream" | "/async-drop-cs" | "/async-error-cs" => RouteDecision::Handle {
                 method: CommunicationMethod::ClientStream,
                 ordered: true,
                 max_body_bytes: None,
@@ -561,7 +561,7 @@ impl HttpService for TestService {
                 max_body_bytes: None,
             },
             "/bidi" | "/bidi-reset" | "/bidi-early-done" | "/bidi-unary" | "/bidi-unary-early"
-            | "/async-drop-bidi" => RouteDecision::Handle {
+            | "/async-drop-bidi" | "/async-error-bidi" => RouteDecision::Handle {
                 method: CommunicationMethod::Bidi,
                 ordered: true,
                 max_body_bytes: None,
@@ -677,14 +677,29 @@ impl HttpService for TestService {
                 Ok(())
             }
             (CommunicationMethod::ClientStream, ServerInbound::StreamOpen { head }) => {
-                if head_path(head) == "/async-drop-cs" {
-                    let detached = responder.take().expect("detach async-drop-cs");
-                    self.schedule_async_detached(
-                        header.id_hash(),
-                        detached,
-                        AsyncDetachedOp::DropUnanswered,
-                    );
-                    return Ok(());
+                match head_path(head) {
+                    "/async-drop-cs" => {
+                        let detached = responder.take().expect("detach async-drop-cs");
+                        self.schedule_async_detached(
+                            header.id_hash(),
+                            detached,
+                            AsyncDetachedOp::DropUnanswered,
+                        );
+                        return Ok(());
+                    }
+                    "/async-error-cs" => {
+                        let detached = responder.take().expect("detach async-error-cs");
+                        self.schedule_async_detached(
+                            header.id_hash(),
+                            detached,
+                            AsyncDetachedOp::SendError {
+                                status: 422,
+                                body: b"async-cs-422",
+                            },
+                        );
+                        return Ok(());
+                    }
+                    _ => {}
                 }
                 self.inner.client_streams.lock().unwrap().insert(
                     token,
@@ -894,6 +909,18 @@ impl HttpService for TestService {
                             header.id_hash(),
                             detached,
                             AsyncDetachedOp::DropUnanswered,
+                        );
+                        return Ok(());
+                    }
+                    "/async-error-bidi" => {
+                        let detached = responder.take().expect("detach async-error-bidi");
+                        self.schedule_async_detached(
+                            header.id_hash(),
+                            detached,
+                            AsyncDetachedOp::SendError {
+                                status: 422,
+                                body: b"async-bidi-422",
+                            },
                         );
                         return Ok(());
                     }
@@ -2895,7 +2922,7 @@ fn h1_respond_on_server_stream_and_bidi_preserves_keep_alive_and_drains_cleanly(
     let service = TestService::new();
     let mut cfg = tcp_config(loopback_ephemeral());
     cfg.stop_policy = StopPolicy {
-        drain_limit: Some(Duration::from_secs(10)),
+        drain_limit: None,
         goaway_rtt_grace: Duration::ZERO,
         stop_linger_limit: Duration::ZERO,
         signal_active_streams: true,
@@ -2943,14 +2970,14 @@ fn h1_respond_on_server_stream_and_bidi_preserves_keep_alive_and_drains_cleanly(
     assert_eq!(head4.status, 200);
     assert_eq!(body4, b"unary:after");
 
-    // 5. Graceful drain settles immediately without waiting for the 10s drain_limit.
+    // 5. Graceful drain settles while tcp remains connected with drain_limit: None.
     let (stopped_frame, stopped_rx) = SignalFrame::pair();
     rig.handle.stop(stopped_frame);
-    drop(tcp);
     recv_patience(
         &stopped_rx,
         "h1 graceful stop after ServerStream/Bidi respond",
     );
+    drop(tcp);
     rig.teardown_after_stopped();
 }
 
@@ -2961,7 +2988,7 @@ fn h2_respond_on_server_stream_and_bidi_delivers_end_stream_and_drains() {
     let mut cfg = tcp_config(loopback_ephemeral());
     cfg.h2.enable_h2c_prior_knowledge = true;
     cfg.stop_policy = StopPolicy {
-        drain_limit: Some(Duration::from_secs(10)),
+        drain_limit: None,
         goaway_rtt_grace: Duration::ZERO,
         stop_linger_limit: Duration::ZERO,
         signal_active_streams: true,
@@ -3020,14 +3047,24 @@ fn h2_respond_on_server_stream_and_bidi_delivers_end_stream_and_drains() {
     client.h2.send_data(s4, PieceChain::empty(), true).unwrap();
     client.flush_out();
 
+    let s_sync = client.queue_request(Method::Post, "/unary", false);
+    client
+        .h2
+        .send_data(s_sync, PieceChain::single(Piece::from_static(b"ok")), true)
+        .unwrap();
+    client.flush_out();
+    client.drive_until("h2 sync unary", |c| {
+        c.streams.get(&s_sync).is_some_and(|s| s.ended)
+    });
+
     let (stopped_frame, stopped_rx) = SignalFrame::pair();
     rig.handle.stop(stopped_frame);
     client.drive_until("h2 graceful stop GOAWAY", |c| c.goaway_seen);
-    drop(client);
     recv_patience(
         &stopped_rx,
         "h2 graceful stop after ServerStream/Bidi respond",
     );
+    drop(client);
     rig.teardown_after_stopped();
 }
 
@@ -3040,7 +3077,7 @@ fn h3_respond_on_server_stream_and_bidi_delivers_fin_and_drains() {
     let service = TestService::new();
     let mut cfg = udp_config(loopback_ephemeral(), quic_tls);
     cfg.stop_policy = StopPolicy {
-        drain_limit: Some(Duration::from_secs(10)),
+        drain_limit: None,
         goaway_rtt_grace: Duration::ZERO,
         stop_linger_limit: Duration::ZERO,
         signal_active_streams: true,
@@ -3088,11 +3125,11 @@ fn h3_respond_on_server_stream_and_bidi_delivers_fin_and_drains() {
     let (stopped_frame, stopped_rx) = SignalFrame::pair();
     rig.handle.stop(stopped_frame);
     client.drive_until("h3 graceful stop GOAWAY", |c| c.goaway_seen);
-    drop(client);
     recv_patience(
         &stopped_rx,
         "h3 graceful stop after ServerStream/Bidi respond",
     );
+    drop(client);
     rig.teardown_after_stopped();
 }
 
@@ -3106,7 +3143,7 @@ fn h1_detached_responder_async_lattice_completion_read_limit_and_unanswered_drop
     cfg.idle_limit = None;
     cfg.body_read_limit = Some(Duration::ZERO);
     cfg.stop_policy = StopPolicy {
-        drain_limit: Some(Duration::from_secs(10)),
+        drain_limit: None,
         goaway_rtt_grace: Duration::ZERO,
         stop_linger_limit: Duration::ZERO,
         signal_active_streams: true,
@@ -3230,13 +3267,13 @@ fn h1_detached_responder_async_lattice_completion_read_limit_and_unanswered_drop
         assert_eq!(head.status, 500);
     }
 
-    drop(tcp);
     let (stopped_frame, stopped_rx) = SignalFrame::pair();
     rig.handle.stop(stopped_frame);
     recv_patience(
         &stopped_rx,
         "h1 graceful stop after detached responder tests",
     );
+    drop(tcp);
     rig.teardown_after_stopped();
 }
 
@@ -3376,7 +3413,8 @@ fn h2_detached_responder_async_lattice_completion_read_limit_and_unanswered_drop
     }
 
     // Open ClientStream and Bidi with end_stream = false (exceeding max_concurrent_streams = 2
-    // across two pairs to prove slots are freed!) and keep client_open connected through stop().
+    // across responder-dropped 500s AND detached.send_error(422, ...) to prove slots are freed!)
+    // and keep client_open connected through stop().
     for _ in 0..2 {
         let o_cs = client_open.send_request(Method::Post, "/async-drop-cs", false);
         let o_bd = client_open.send_request(Method::Post, "/async-drop-bidi", false);
@@ -3391,6 +3429,38 @@ fn h2_detached_responder_async_lattice_completion_read_limit_and_unanswered_drop
             },
         );
     }
+
+    let e_cs = client_open.queue_request(Method::Post, "/async-error-cs", false);
+    client_open
+        .h2
+        .send_data(
+            e_cs,
+            PieceChain::single(Piece::from_static(b"partial-cs")),
+            false,
+        )
+        .unwrap();
+    let e_bd = client_open.queue_request(Method::Post, "/async-error-bidi", false);
+    client_open
+        .h2
+        .send_data(
+            e_bd,
+            PieceChain::single(Piece::from_static(b"partial-bidi")),
+            false,
+        )
+        .unwrap();
+    client_open.flush_out();
+    client_open.drive_until(
+        "h2 open end_stream=false /async-error-cs and /async-error-bidi 422 + RST_STREAM",
+        |c| {
+            [e_cs, e_bd].iter().all(|id| {
+                c.streams
+                    .get(id)
+                    .is_some_and(|s| s.status == Some(422) && s.ended && s.reset)
+            })
+        },
+    );
+    assert_eq!(client_open.streams[&e_cs].body, b"async-cs-422");
+    assert_eq!(client_open.streams[&e_bd].body, b"async-bidi-422");
 
     let (stopped_open_frame, stopped_open_rx) = SignalFrame::pair();
     rig_open.handle.stop(stopped_open_frame);
@@ -3459,24 +3529,34 @@ fn h3_detached_responder_async_lattice_completion_and_unanswered_drop() {
         assert_eq!(client.streams[&id].status, Some(500));
     }
 
-    // Open ClientStream and Bidi with end_stream = false (no client FIN) and verify 500 + FIN
-    // AND STOP_SENDING(H3_NO_ERROR) (raw code 0x0100), plus graceful drain while connected.
+    // Open ClientStream and Bidi with end_stream = false (no client FIN) and verify both
+    // ResponderDropped (500) and detached.send_error(422, ...) deliver FIN + STOP_SENDING
+    // (H3_NO_ERROR, raw code 0x0100), plus graceful drain while connected.
     let o_cs = client.send_request(Method::Post, "/async-drop-cs", false);
     client.send_data(o_cs, b"partial-cs", false);
     let o_bd = client.send_request(Method::Post, "/async-drop-bidi", false);
     client.send_data(o_bd, b"partial-bidi", false);
-    client.drive_until(
-        "h3 open end_stream=false /async-drop-cs and /async-drop-bidi 500 + STOP_SENDING",
-        |c| {
-            [o_cs, o_bd].iter().all(|id| {
-                c.streams.get(id).is_some_and(|s| {
-                    s.status == Some(500)
-                        && s.ended
-                        && s.send_stopped == Some(H3ErrorCode::NoError as u64)
-                })
+    let e_cs = client.send_request(Method::Post, "/async-error-cs", false);
+    client.send_data(e_cs, b"partial-err-cs", false);
+    let e_bd = client.send_request(Method::Post, "/async-error-bidi", false);
+    client.send_data(e_bd, b"partial-err-bidi", false);
+    client.drive_until("h3 open end_stream=false 500 and 422 + STOP_SENDING", |c| {
+        [o_cs, o_bd].iter().all(|id| {
+            c.streams.get(id).is_some_and(|s| {
+                s.status == Some(500)
+                    && s.ended
+                    && s.send_stopped == Some(H3ErrorCode::NoError as u64)
             })
-        },
-    );
+        }) && [e_cs, e_bd].iter().all(|id| {
+            c.streams.get(id).is_some_and(|s| {
+                s.status == Some(422)
+                    && s.ended
+                    && s.send_stopped == Some(H3ErrorCode::NoError as u64)
+            })
+        })
+    });
+    assert_eq!(client.streams[&e_cs].body, b"async-cs-422");
+    assert_eq!(client.streams[&e_bd].body, b"async-bidi-422");
 
     let (stopped_frame, stopped_rx) = SignalFrame::pair();
     rig.handle.stop(stopped_frame);

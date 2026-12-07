@@ -965,9 +965,19 @@ impl H3Conn {
                 return Ok(());
             }
             s.recv_finished = true;
+            s.blocked_header_block = None;
+            s.blocked_required_ic = 0;
             (s.stream_id, s.is_fully_closed())
         };
+        self.blocked_streams
+            .unlink(&mut self.streams, slot, |s| &mut s.blocked_link);
         let _ = quic.recv_stream(id).stop(code.to_varint());
+        if self.config.qpack_max_table_capacity > 0 {
+            self.qpack_dec_stream_scratch.clear();
+            QpackDecoder::encode_stream_cancellation(stream_id, &mut self.qpack_dec_stream_scratch);
+            self.push_qpack_decoder_bytes();
+            self.flush_critical_streams(quic);
+        }
         if fully_closed {
             self.remove_stream(id);
         }
