@@ -1,22 +1,22 @@
 //! Asynchronous I/O whose completions are frames.
 //!
-//! [`AsyncIo`] is the one entry point, and this file is its portable half: the public API, the
-//! buffer and continuation types, and the `LatticeSource` behaviour (`pending`, demand, the
-//! downstream, `complete`, and the frames a pull's `stop` holds back). The platform's engine only
-//! submits an operation and reports its end:
+//! [`AsyncIo`] is the one entry point: construct with [`AsyncIo::attached`] to attach directly to
+//! a [`ControlPlaneLattice`], or [`AsyncIo::unattached`] (or [`AsyncIo::open`] /
+//! [`AsyncIo::open_with_options`]) to drive via [`AsyncIo::source`], [`LatticeSource`], or
+//! hand-driven [`AsyncIo::reap`] + `pull`. Call [`AsyncIo::complete_gracefully`] to drain
+//! in-flight operations cleanly, or [`AsyncIo::complete`] for immediate shutdown.
 //!
-//! | Platform | Engine | Module |
+//! | Platform | Backend | Module |
 //! |---|---|---|
 //! | Linux, Android | io_uring | `uring` |
-//! | Linux, Android, where the system refuses io_uring | positional calls (`pread`, `pwrite`, ...) run on a worker | `positional` |
+//! | Linux, Android, where the system refuses io_uring | epoll socket readiness with worker-executed file calls | `positional` |
 //! | Windows | IoRing for file reads and writes where the OS has a kernel ring, I/O completion ports for everything else | `win` |
 //!
 //! The feature `async-io` (default) builds the crate's contents; without it, or on a platform with no
-//! engine (macOS yet), the crate is empty.
+//! backend (macOS yet), the crate is empty.
 //!
-//! Unsafe code lives here and in the engines, nowhere else in the crate: the handle conversions, and
-//! the [`IoMemory`] contract that lets an operation read into or write from memory the caller owns
-//! (`// SAFETY:` on every block).
+//! Unsafe code lives in the platform backends and FFI handle conversions (`// SAFETY:` on every
+//! block); [`IoMemory`] is re-exported from `euhedral-memory`.
 #![allow(unsafe_code)]
 #![cfg_attr(
     test,
@@ -1737,24 +1737,23 @@ enum AsyncIoInner {
 /// completion is the frame its continuation builds, emitted when the lattice's workers poll this
 /// source.
 ///
-/// The engine is io_uring on Linux and Android, or, where the system refuses io_uring (or
-/// [`AsyncIoOptions::positional_io`] asks for it), positional calls run on a worker. On
-/// Windows it is IoRing for file reads and writes where the OS has a kernel ring, and I/O
-/// completion ports for everything else (sockets, accept, connect, and files without a ring); open
-/// and rename run on the OS thread pool, the one place this crate uses threads it did not create,
-/// and post their result to the completion port. [`backend`](AsyncIo::backend) reports which
-/// [`IoBackend`] was selected on every platform. Every
-/// submitting worker has its own submission queue where the engine has queues (it is the queue's
-/// only submitter); completions are reaped by the lattice's polls, one poll at a time. A read or
-/// write is complete when all its bytes moved (a short one is resubmitted for the rest by the poll
-/// that reaped it) or it failed. One send per connection is in flight at a time (the caller's
-/// ordered stream ensures it), so bytes keep their order.
+/// The backend is io_uring on Linux and Android, or, where the system refuses io_uring (or
+/// [`AsyncIoOptions::positional_io`] asks for it), epoll socket readiness with worker-executed
+/// file calls. On Windows it is IoRing for file reads and writes where the OS has a kernel ring,
+/// and I/O completion ports for everything else (sockets, accept, connect, and files without a
+/// ring); synchronous file and directory metadata operations (`open_path`, `rename`,
+/// `rename_durable`, `file_len`, `sync_data`, `sync_all`, `truncate`, `unlink`, `list`,
+/// `create_dir`, and `create_dir_all`) run on the OS thread pool and deliver their completions
+/// directly without posting through the completion port. [`backend`](AsyncIo::backend) reports
+/// which [`IoBackend`] was selected on every platform. A read or write is complete when all its
+/// bytes moved (short transfers continue until complete) or it failed. One send per connection is
+/// in flight at a time (the caller's ordered stream ensures it), so bytes keep their order.
 ///
 /// - **A read** completes with `Ok(n)`: `n` is the buffer's length, or less if the file ended
 ///   after some bytes (`filled` = `n`); a read that finds no bytes at all (at or past the end)
 ///   fails with `UnexpectedEof`.
 /// - **A write** completes with `Ok(filled)`, or fails (`WriteZero` if the kernel wrote nothing).
-/// - **A send** behaves like a write: a short send is resubmitted for the rest, and it completes
+/// - **A send** behaves like a write: a short send continues for the rest, and it completes
 ///   with `Ok(filled)` once every byte is in the kernel, or with the error that stopped it (bytes
 ///   sent before the error are not reported). On Linux it never raises `SIGPIPE`: a closed peer is
 ///   an `EPIPE` or `ECONNRESET` error.
@@ -1764,8 +1763,8 @@ enum AsyncIoInner {
 /// - **A submission** returns `Err(Refused { error, then, buf })` only when nothing was submitted
 ///   (an empty read or write, a completed source, too many submitting threads, a handle that would
 ///   block the worker); `then` and any buffer are returned uncalled instead of dropped. When the
-///   kernel's queue is full or the kernel refuses an enter for a while, the operation stays queued
-///   and is handed over by a later submission or poll: it still completes, once.
+///   kernel ring is momentarily full or contended, the operation is accepted and retried
+///   automatically until it completes once.
 /// - **An operation belongs to the thread that submitted it:** io_uring cancels it (`ECANCELED`, or
 ///   `EINTR`) if that thread exits first. Lattice workers live as long as the lattice. On
 ///   Windows an operation is not cancelled when its thread exits (a ring is not tied to a thread,
@@ -1775,38 +1774,39 @@ enum AsyncIoInner {
 ///   (`FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`): a handle of either kind is refused with
 ///   `InvalidInput`, since its operations would block the worker or never complete. A handle joins
 ///   this source's completion port when its first operation on the port is submitted, and a handle
-///   can belong to one port only: **it can serve one `AsyncIo`, ever**, and a handle that already
-///   belongs to another port is refused. File reads and writes through IoRing need no port.
+///   can belong to one port only: **it can serve one `AsyncIo`, ever**; an operation on a handle
+///   bound to another port ends in its completion with `InvalidInput`. File reads and writes
+///   through IoRing need no port.
 /// - **Sockets on Windows** must belong to a provider that fills `OVERLAPPED`'s `Internal` and
 ///   `InternalHigh` on completion, as the system's own TCP and UDP do; a socket of a legacy,
 ///   non-IFS layered provider may not, and is not supported.
 /// - **Writes that extend a file** are synchronous on NTFS (the call returns when the data is
-///   written). On Windows every write goes in pieces of at most 256 KiB, so that one piece is a
-///   bounded wait for the worker that submits it.
-/// - **Dropping** an `AsyncIo` with unreaped operations still in flight in the engine leaks their
-///   buffers (the kernel may still write them) and runs no continuation; the positional engine has
-///   nothing in a kernel, so it frees them. Every continuation frame that was already reaped and
-///   not yet handed out (held back by a pull's `stop` or waiting in the ready queue) is given up in
-///   hand-out order when the last reference to the `AsyncIo` drops: an alive one goes to the
-///   [`AsyncIoOptions::dead_letters`] handle if one is set (its handler runs on a lattice worker, with
-///   [`DeadLetterReason::SourceDropped`]), and any other is dropped plainly. No `execute`, `do_finally`,
-///   `do_finally_with_error` or `recycle` runs on the dropping thread, so a finalizer that does forward
-///   work when alive never runs at teardown. A panic in a frame's `Drop` (or in dropping its panic
-///   payload) is contained so remaining frames still drain and unwinding drops do not abort.
+///   written). On Windows every write goes in pieces of at most [`AsyncIoOptions::write_piece`]
+///   (256 KiB by default), so that one piece is a bounded wait for the worker that submits it.
+/// - **Dropping** an `AsyncIo` with unreaped operations still in flight in a kernel ring leaks
+///   their buffers (the kernel may still write them) and runs no continuation; the positional
+///   backend has nothing in a kernel, so it frees them. Every continuation frame that was already
+///   reaped and not yet handed out is given up in hand-out order when the last reference to the
+///   `AsyncIo` drops: an alive one goes to the [`AsyncIoOptions::dead_letters`] handle if one is
+///   set (its handler runs on a lattice worker, with [`DeadLetterReason::SourceDropped`]), and any
+///   other is dropped plainly. No `execute`, `do_finally`, `do_finally_with_error` or `recycle`
+///   runs on the dropping thread, so a finalizer that does forward work when alive never runs at
+///   teardown. A panic in a frame's `Drop` (or in dropping its panic payload) is contained so
+///   remaining frames still drain and unwinding drops do not abort.
 ///
 /// **Lifecycle and thread safety.** `AsyncIo` is `Send + Sync`: submissions, cancellations, and
 /// lifecycle calls may run from any thread. Construct with [`attached`](Self::attached) to attach
 /// directly to a [`ControlPlaneLattice`] (`source()` returns `None`), or with
-/// [`unattached`](Self::unattached) / [`open`](Self::open) /
-/// [`open_with_options`](Self::open_with_options) to drive through [`source`](Self::source) or
+/// [`unattached`](Self::unattached) (or the convenience wrappers [`open`](Self::open) /
+/// [`open_with_options`](Self::open_with_options)) to drive through [`source`](Self::source) or
 /// [`LatticeSource`]. Call [`complete_gracefully`](Self::complete_gracefully) to refuse new work
 /// while draining in-flight operations to completion, or [`complete`](Self::complete) for immediate
 /// shutdown.
 ///
 /// **Driving it by hand** (tests, or any caller outside a lattice): call [`reap`](AsyncIo::reap),
 /// then `pull(consumer, &mut |_| false, u64::MAX)` to drain reaped frames. `pull` never polls the
-/// engine; `request` polls within the requested demand and emits ready frames directly. A pull
-/// stops before the first frame `stop` matches, leaving it and later frames queued in order.
+/// backend; `request` polls within the requested demand and emits ready frames directly. A pull
+/// stops before the first frame `stop` matches, leaving it and later frames in order.
 ///
 /// [`open_path`]: AsyncIo::open_path
 pub struct AsyncIo {
@@ -2624,11 +2624,11 @@ fn submit_positional(
 }
 
 impl AsyncIo {
-    /// Opens an [`AsyncIo`] whose internal `StageGraph` work-pool partitions attach directly to
-    /// `lattice`. Thread safe.
+    /// Opens an [`AsyncIo`] attached directly to `lattice`. Thread safe.
     ///
     /// Partition count uses `options.partitions` when set, otherwise
-    /// `lattice.active_workers().max(1).min(options.max_rings)`.
+    /// `lattice.active_workers().max(1).min(options.max_rings)`. Call
+    /// [`complete_gracefully`](Self::complete_gracefully) on clean teardown.
     pub fn attached(
         lattice: &ControlPlaneLattice,
         options: AsyncIoOptions,
@@ -2677,11 +2677,17 @@ impl AsyncIo {
     }
 
     /// Opens an unattached [`AsyncIo`] with default [`AsyncIoOptions`]. Thread safe.
+    ///
+    /// Convenience wrapper over [`unattached`](Self::unattached). Prefer
+    /// [`attached`](Self::attached) when running inside a [`ControlPlaneLattice`].
     pub fn open() -> io::Result<Arc<Self>> {
         Self::unattached(AsyncIoOptions::default())
     }
 
     /// Opens an unattached [`AsyncIo`] with caller-supplied [`AsyncIoOptions`]. Thread safe.
+    ///
+    /// Convenience wrapper over [`unattached`](Self::unattached). Prefer
+    /// [`attached`](Self::attached) when running inside a [`ControlPlaneLattice`].
     pub fn open_with_options(options: AsyncIoOptions) -> io::Result<Arc<Self>> {
         Self::unattached(options)
     }
@@ -2701,8 +2707,7 @@ impl AsyncIo {
     }
 
     /// Stops accepting new submissions and keeps work sources open until [`pending`](Self::pending)
-    /// reaches zero, then completes the underlying `StageGraph` gracefully. Idempotent and thread
-    /// safe.
+    /// reaches zero, then completes gracefully. Idempotent and thread safe.
     pub fn complete_gracefully(&self) {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         match &self.inner {
@@ -2715,10 +2720,10 @@ impl AsyncIo {
         }
     }
 
-    /// Forced immediate shutdown: refuses new submissions, completes the underlying `StageGraph`,
-    /// and gives up any un-handed-out ready frames (sending alive frames to
-    /// [`AsyncIoOptions::dead_letters`] with [`DeadLetterReason::SourceDropped`] and dropping dead
-    /// frames plainly without calling any frame lifecycle method). Idempotent and thread safe.
+    /// Forced immediate shutdown: refuses new submissions, completes at once, and gives up any
+    /// un-handed-out ready frames (sending alive frames to [`AsyncIoOptions::dead_letters`] with
+    /// [`DeadLetterReason::SourceDropped`] and dropping dead frames plainly without calling any
+    /// frame lifecycle method). Idempotent and thread safe.
     pub fn complete(&self) {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         match &self.inner {

@@ -7,6 +7,7 @@ use euhedral_core::impls::DefaultExecutor;
 use euhedral_core::ingest::QueueIngestSink;
 use euhedral_data_structures::queues::MpscQueue;
 use euhedral_graph::testing::StepClock;
+use euhedral_io::AsyncIoOptions;
 
 use crate::frame::{CommunicationMethod, RouteDecision, ServerInbound, ServerResponder};
 use crate::message::RequestHead;
@@ -42,7 +43,7 @@ impl HttpService for NoService {
 fn the_accept_backoff_ends_at_its_deadline_and_not_before() {
     const BACKOFF: Duration = Duration::from_millis(100);
     let clock = StepClock::new();
-    let io = AsyncIo::open().expect("open AsyncIo");
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
     let sink = Arc::new(QueueIngestSink::new());
     let config = Arc::new(HttpServerConfig {
         accept_backoff: BACKOFF,

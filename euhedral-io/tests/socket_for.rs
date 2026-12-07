@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use euhedral_core::frames::{Frame, FrameBox, FrameHeader};
 use euhedral_core::generics::LatticeSource;
-use euhedral_io::{AsyncIo, IoBuf};
+use euhedral_io::{AsyncIo, AsyncIoOptions, IoBuf};
 
 struct Ended;
 
@@ -101,7 +101,7 @@ fn round_trip(io: &AsyncIo, listener: &TcpListener) {
 
 #[test]
 fn a_new_socket_connects_and_carries_data_and_is_closed_when_dropped() {
-    let io = AsyncIo::open().unwrap();
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).unwrap();
     // The first operation may open what the engine keeps; the count is taken after it.
     round_trip(&io, &TcpListener::bind("127.0.0.1:0").unwrap());
     let before = open_descriptors();
@@ -120,4 +120,5 @@ fn a_new_socket_connects_and_carries_data_and_is_closed_when_dropped() {
         round_trip(&io, &listener);
     }
     assert_eq!(open_descriptors(), before);
+    io.complete_gracefully();
 }

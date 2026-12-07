@@ -908,7 +908,12 @@ fn transport_refusal_hands_back_continuation_and_buffer_without_dropping() {
 
         fn cancel(&self, _id: OpId) {}
 
-        fn poll_partition(&self, _partition: usize, _limit: u64, _sink: &mut dyn PollEmit) -> usize {
+        fn poll_partition(
+            &self,
+            _partition: usize,
+            _limit: u64,
+            _sink: &mut dyn PollEmit,
+        ) -> usize {
             0
         }
 

@@ -458,7 +458,7 @@ impl Device {
         }))
     }
 
-    /// The device's failure domain, one per `Device` object: every GPU made over this `Device` (`CudaGpu::from_device`) shares it.
+    /// The device's failure domain, one per `Device` object: every handle built over this `Device` shares it.
     pub fn failure_domain(&self) -> &Arc<euhedral_graph::FailureDomain> {
         &self.failure_domain
     }
@@ -469,10 +469,11 @@ impl Device {
     }
 
     /// Makes `deferral` the place this device's blocking calls wait (once; a second is refused and returned). From then on
-    /// `DeviceMemory::free`, `PinnedHost::trim`, dropping an [`Imported`] and euhedral-gpu's module unload queue their driver
-    /// call on it instead of making it where the memory is dropped, an allocation that runs out of memory asks it to make
-    /// the calls queued so far and tries once more (`DeviceMemory`, `PinnedHost`, `Vmm::alloc_vmm`, `StreamPool`), and
-    /// `free_blocks` of the backends reports that a free no longer waits.
+    /// `DeviceMemory::free`, `PinnedHost::trim`, dropping an [`Imported`], and any caller-deferred driver calls
+    /// (such as module unloads) queue their driver call on it instead of making it where the resource is dropped,
+    /// an allocation that runs out of memory asks it to make the calls queued so far and tries once more
+    /// (`DeviceMemory`, `PinnedHost`, `Vmm::alloc_vmm`, `StreamPool`), and `free_blocks` of the backends reports
+    /// that a free no longer waits.
     ///
     /// The device holds the deferral **weakly**: the owner keeps the `DeferredCalls` (a queued call keeps the device alive, and
     /// the device must not keep the source alive). When the owner drops it, the source makes what is queued and the device makes

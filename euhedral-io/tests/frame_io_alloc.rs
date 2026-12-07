@@ -19,7 +19,8 @@ use bytes::Bytes;
 use euhedral_core::frames::{Frame, FrameHeader, TypedFrame};
 use euhedral_core::generics::LatticeSource;
 use euhedral_io::{
-    AsyncIo, IoBackend, IoBuf, IoDone, IoDoneVectored, IoFrame, OpOptions, OwnedSlice, VectoredBuf,
+    AsyncIo, AsyncIoOptions, IoBackend, IoBuf, IoDone, IoDoneVectored, IoFrame, OpOptions,
+    OwnedSlice, VectoredBuf,
 };
 
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
@@ -82,7 +83,7 @@ fn warm_recv_and_send_vectored_frame_with_allocate_nothing() {
         "counting allocator is live"
     );
 
-    let io = AsyncIo::open().expect("open AsyncIo");
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
     if io.backend() != IoBackend::IoUring {
         return;
     }
@@ -222,4 +223,5 @@ fn warm_recv_and_send_vectored_frame_with_allocate_nothing() {
         "steady-state recv_frame_with + send_vectored_frame_with ({ROUNDS} rounds) allocated {allocs} times"
     );
     assert_eq!(io.pending(), 0);
+    io.complete_gracefully();
 }

@@ -44,7 +44,7 @@ These were read from the workspace at the time of writing, and checked with a pr
 - `cargo test --workspace` runs 2307 tests: unit, integration, the unit tests of the benchmark binaries, and the
   doctests (the READMEs are doctests).
 - Tests read three Cargo variables: `env!("CARGO_MANIFEST_DIR")` to read the workspace's sources
-  (`euhedral-core/tests/lock_scanner.rs`, `euhedral-gpu/tests/layering.rs`), and `env!("CARGO_TARGET_TMPDIR")` or the
+  (`euhedral-core/tests/lock_scanner.rs`, `tests/layering.rs` wired via `euhedral-hashing/tests/layering.rs`), and `env!("CARGO_TARGET_TMPDIR")` or the
   test binary's own directory for scratch files (`euhedral-io` and `euhedral-gpu`, six sites).
 - Miri's nightly is selected with `RUSTUP_TOOLCHAIN` (`scripts/ci/miri-toolchain`), which outranks a
   `rust-toolchain.toml`. The GitHub workspace job sets the version with `rustup default`, which a `rust-toolchain.toml`
@@ -422,7 +422,7 @@ merges before it.
    - the toolchain file (version from `mise.toml`);
    - the pin test (first in `tools/bazel-gen`, now in `euhedral-hashing`). It compares
      `rust-toolchain.toml` with `mise.toml`, and with the two `MODULE.bazel` lines once they exist;
-   - its layer in `euhedral-gpu/tests/layering.rs` (`LAYERS`), since `every_member_has_a_layer` fails for a new
+   - its layer in `tests/layering.rs` (wired via `euhedral-hashing/tests/layering.rs`, `LAYERS`), since `every_member_has_a_layer` fails for a new
      member. It depends on no workspace crate and none depends on it, so it gets layer 0.
 
    `affected.py` already counts the toolchain file as a root build file. *Done:* the gate is green, the pin test fails

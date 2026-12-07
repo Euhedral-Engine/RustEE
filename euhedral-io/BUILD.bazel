@@ -164,7 +164,6 @@ rust_library(
             "tests/unit/stages.rs",
             "tests/unit/udp.rs",
             "tests/unit/uring.rs",
-            "tests/unit/uring/backlog.rs",
             "tests/unit/uring/ops.rs",
             "tests/unit/vectored.rs",
             "tests/unit/win/handles.rs",

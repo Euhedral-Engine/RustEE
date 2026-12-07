@@ -18,9 +18,9 @@ use std::time::{Duration, Instant};
 
 use euhedral_core::frames::{Frame, FrameBox, FrameHeader};
 use euhedral_core::generics::LatticeSource;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-use euhedral_io::AsyncIoOptions;
-use euhedral_io::{AsyncIo, Create, IoDoneOwned, IoMemory, OpenSpec, OwnedFile, RawFile};
+use euhedral_io::{
+    AsyncIo, AsyncIoOptions, Create, IoDoneOwned, IoMemory, OpenSpec, OwnedFile, RawFile,
+};
 use euhedral_memory::fake::FakePinnedHost;
 use euhedral_memory::{
     Allocation, Backend, HostAllocation, HostSlotLease, LocationId, LocationKind, LocationSpec,
@@ -153,10 +153,13 @@ fn open_engines() -> Vec<(&'static str, Arc<AsyncIo>)> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         vec![
-            ("default", AsyncIo::open().unwrap()),
+            (
+                "default",
+                AsyncIo::unattached(AsyncIoOptions::default()).unwrap(),
+            ),
             (
                 "positional",
-                AsyncIo::open_with_options(AsyncIoOptions {
+                AsyncIo::unattached(AsyncIoOptions {
                     positional_io: true,
                     ..AsyncIoOptions::default()
                 })
@@ -166,7 +169,10 @@ fn open_engines() -> Vec<(&'static str, Arc<AsyncIo>)> {
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
-        vec![("default", AsyncIo::open().unwrap())]
+        vec![(
+            "default",
+            AsyncIo::unattached(AsyncIoOptions::default()).unwrap(),
+        )]
     }
 }
 
@@ -226,6 +232,7 @@ fn host_slot_lease_read_into_lands_directly_and_releases_slot() {
         assert_eq!(backend.live_allocs(), 0);
         assert!(planner.end_owner(owner).is_clean());
         assert_eq!(io.pending(), 0);
+        io.complete_gracefully();
     }
 }
 
@@ -271,5 +278,6 @@ fn host_allocation_read_into_lands_directly_and_releases_block() {
         assert_eq!(backend.live_allocs(), 0);
         assert!(planner.end_owner(owner).is_clean());
         assert_eq!(io.pending(), 0);
+        io.complete_gracefully();
     }
 }

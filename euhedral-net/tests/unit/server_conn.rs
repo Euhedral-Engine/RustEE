@@ -5,6 +5,7 @@ use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::impls::DefaultExecutor;
 use euhedral_core::ingest::{IngestSink, QueueIngestSink};
 use euhedral_graph::testing::StepClock;
+use euhedral_io::AsyncIoOptions;
 
 use crate::frame::{
     CommunicationMethod, DetachedResponder, RouteDecision, ServerInbound, ServerResponder,
@@ -158,7 +159,7 @@ fn a_control_message_wakes_an_idle_shard_before_any_stop_starts() {
 
 #[test]
 fn a_keep_alive_connection_still_sending_when_a_stop_arrives_closes_once_sent() {
-    let io = AsyncIo::open().expect("open AsyncIo");
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
     let rig = Rig::with_io(Arc::downgrade(&io));
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("connect");
@@ -248,7 +249,7 @@ impl HttpService for Reposter {
 
 #[test]
 fn a_stream_of_control_posts_does_not_hold_a_due_drain_limit_back() {
-    let io = AsyncIo::open().expect("open AsyncIo");
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
     let service = Reposter {
         shard: Arc::new(OnceLock::new()),
         classified: Arc::new(AtomicU32::new(0)),
@@ -300,7 +301,7 @@ fn a_stream_of_control_posts_does_not_hold_a_due_drain_limit_back() {
 
 #[test]
 fn a_visit_takes_only_the_frame_control_events_queued_when_it_began() {
-    let io = AsyncIo::open().expect("open AsyncIo");
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
     let reposter = FailReposter::new();
     let config = HttpServerConfig {
         error_formatter: Arc::new(Arc::clone(&reposter)),
@@ -484,7 +485,7 @@ fn conn_rx_limit<S: HttpService>(rig: &Rig<S>, slot: usize) -> Option<Duration> 
 
 #[test]
 fn h1_body_read_limit_disarms_after_request_ended_and_aborts_stalled_body() {
-    let io = AsyncIo::open().expect("open AsyncIo");
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
     let detached_q = Arc::new(MpscQueue::<DetachedResponder>::bounded(8));
     let mut detached_rx = detached_q.consumer();
     let idle_limit = Duration::from_secs(60);
@@ -560,7 +561,7 @@ fn h1_body_read_limit_disarms_after_request_ended_and_aborts_stalled_body() {
 
     // 5. Part (b): with body_read_limit = Some(Duration::ZERO), a client that stalls mid-body
     //    (!request_ended) arms LimitPassed on AsyncIo and aborts the connection deterministically.
-    let io_zero = AsyncIo::open().expect("open AsyncIo");
+    let io_zero = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
     let detached_q2 = Arc::new(MpscQueue::<DetachedResponder>::bounded(8));
     let mut detached_rx2 = detached_q2.consumer();
     let mut rig_zero = Rig::with_config(
@@ -608,7 +609,7 @@ fn h2_body_read_limit_disarms_once_all_active_request_bodies_end_and_aborts_stal
     use crate::message::{Authority, Method, Scheme};
     use crate::proto::h2::H2Config;
 
-    let io = AsyncIo::open().expect("open AsyncIo");
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
     let detached_q = Arc::new(MpscQueue::<DetachedResponder>::bounded(8));
     let mut detached_rx = detached_q.consumer();
     let idle_limit = Duration::from_secs(60);
@@ -724,7 +725,7 @@ fn h2_body_read_limit_disarms_once_all_active_request_bodies_end_and_aborts_stal
     );
 
     // Part (b): H2 client stalls mid-body (!request_ended) with body_read_limit = Duration::ZERO.
-    let io_zero = AsyncIo::open().expect("open AsyncIo");
+    let io_zero = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
     let detached_q2 = Arc::new(MpscQueue::<DetachedResponder>::bounded(8));
     let mut detached_rx2 = detached_q2.consumer();
     let mut zero_cfg = HttpServerConfig {
@@ -775,7 +776,7 @@ fn h1_post_request_rearms_idle_limit_and_pipelined_header_limit_without_recv_don
     // (a) After a request_ended == true HTTP/1.1 request completes via DetachedResponder::respond,
     //     a silent keep-alive connection cancels its parked limit: None recv, re-arms
     //     Some(idle_limit = Duration::ZERO), and closes cleanly on idle timeout.
-    let io_idle = AsyncIo::open().expect("open AsyncIo");
+    let io_idle = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
     let detached_q1 = Arc::new(MpscQueue::<DetachedResponder>::bounded(8));
     let mut detached_rx1 = detached_q1.consumer();
     let mut rig_idle = Rig::with_config(
@@ -836,7 +837,7 @@ fn h1_post_request_rearms_idle_limit_and_pipelined_header_limit_without_recv_don
 
     // (b) Pipelined partial HTTP/1.1 bytes in rx_leftover after request 1 completes cancel
     //     limit: None, re-arm Some(header_read_limit = Duration::ZERO), emit 408, and close.
-    let io_hdr = AsyncIo::open().expect("open AsyncIo");
+    let io_hdr = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
     let detached_q2 = Arc::new(MpscQueue::<DetachedResponder>::bounded(8));
     let mut detached_rx2 = detached_q2.consumer();
     let mut rig_hdr = Rig::with_config(
@@ -928,7 +929,7 @@ fn h2_rearms_rx_limits_across_sibling_failure_completed_response_and_idle_timeou
     //     while finished stream 3 (request_ended == true) remains active: cancels Some(body_limit)
     //     (tested with Duration::ZERO!) and re-arms None so stream 3 survives, responds 200, and
     //     then re-arms Some(idle_limit = Duration::ZERO) to close cleanly on idle timeout!
-    let io = AsyncIo::open().expect("open AsyncIo");
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
     let detached_q = Arc::new(MpscQueue::<DetachedResponder>::bounded(8));
     let mut detached_rx = detached_q.consumer();
     let mut cfg = HttpServerConfig {
@@ -1036,7 +1037,7 @@ fn h2_rearms_rx_limits_across_sibling_failure_completed_response_and_idle_timeou
     //     !request_ended and a subsequent FailFromFrame arrives, the completed 200 response is
     //     preserved (not overwritten with 500 or INTERNAL_ERROR) and the open H2 stream is cleaned
     //     up with RST_STREAM(NO_ERROR).
-    let io_done = AsyncIo::open().expect("open AsyncIo");
+    let io_done = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
     let detached_q_done = Arc::new(MpscQueue::<DetachedResponder>::bounded(8));
     let mut detached_rx_done = detached_q_done.consumer();
     let mut cfg_done = HttpServerConfig::default();
@@ -1136,7 +1137,7 @@ fn h2_rearms_rx_limits_across_sibling_failure_completed_response_and_idle_timeou
 fn shard_next_stream_gen_prevents_stale_token_collision_when_conn_slot_zero_is_reused() {
     use std::io::{Read, Write};
 
-    let io = AsyncIo::open().expect("open AsyncIo");
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
     let detached_q = Arc::new(MpscQueue::<DetachedResponder>::bounded(8));
     let mut detached_rx = detached_q.consumer();
     let mut rig = Rig::with_service(
@@ -1294,7 +1295,7 @@ fn h2_send_error_on_open_client_stream_tears_down_inbound_stream_and_stops_recv(
     use crate::message::{Authority, HeaderList, Method, Scheme};
     use crate::proto::h2::H2Config;
 
-    let io = AsyncIo::open().expect("open AsyncIo");
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
     let detached_q = Arc::new(MpscQueue::<DetachedResponder>::bounded(8));
     let mut detached_rx = detached_q.consumer();
     let mut cfg = HttpServerConfig::default();
@@ -1479,7 +1480,7 @@ fn h1_stalled_tx_budget_isolates_sibling_connection_and_wakes_on_send_done() {
     use crate::error::RefuseReason;
     use std::io::Read;
 
-    let io = AsyncIo::open().expect("open AsyncIo");
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
     let detached_q = Arc::new(MpscQueue::<DetachedResponder>::with_pool(8, 1));
     let mut detached_rx = detached_q.consumer();
     let cfg = HttpServerConfig {
@@ -1640,7 +1641,7 @@ fn h1_stalled_tx_budget_isolates_sibling_connection_and_wakes_on_send_done() {
 
 #[test]
 fn escalate_now_closes_stalled_stream_tx_budget_clears_credits_and_wakes_on_writable() {
-    let io = AsyncIo::open().expect("open AsyncIo");
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
     let detached_q = Arc::new(MpscQueue::<DetachedResponder>::with_pool(8, 1));
     let mut detached_rx = detached_q.consumer();
     let cfg = HttpServerConfig {
@@ -1755,7 +1756,7 @@ fn h2_stalled_flow_control_isolates_sibling_stream_and_wakes_on_window_update() 
     use crate::proto::h2::H2Config;
     use std::io::Read;
 
-    let io = AsyncIo::open().expect("open AsyncIo");
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
     let detached_q = Arc::new(MpscQueue::<DetachedResponder>::with_pool(8, 1));
     let mut detached_rx = detached_q.consumer();
     let mut cfg = HttpServerConfig {

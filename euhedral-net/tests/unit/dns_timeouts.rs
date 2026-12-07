@@ -2,6 +2,7 @@ use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::impls::DefaultExecutor;
 use euhedral_data_structures::queues::MpscQueue;
 use euhedral_graph::testing::StepClock;
+use euhedral_io::AsyncIoOptions;
 use std::net::{Ipv4Addr, SocketAddr};
 
 use crate::station::timeout_tests::Capture;
@@ -22,7 +23,7 @@ fn an_attempt_timeout_fires_at_its_deadline_and_not_before() {
     let clock = StepClock::new();
     // Nothing polls this `AsyncIo`, so no completion or I/O limit can end the attempt: only the
     // source's own timeout can.
-    let io = AsyncIo::open().expect("open AsyncIo");
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
     let sink = Arc::new(QueueIngestSink::new());
     let config = DnsResolverConfig {
         servers: vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 9))],

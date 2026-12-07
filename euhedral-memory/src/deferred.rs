@@ -8,8 +8,9 @@
 //!
 //! [`DeferredCalls`] is a [`LatticeSource`] that holds such calls until that moment. It belongs to a device
 //! (`cuda::Device::attach_deferral` in the `cuda` feature), and what the device
-//! allocates and loads (`DeviceMemory::free`, `PinnedHost::trim`, dropping an `Imported`, euhedral-gpu's module unload)
-//! queues its call through a [`Deferral`], the producer handle, instead of making it where the memory is dropped.
+//! allocates and loads (`DeviceMemory::free`, `PinnedHost::trim`, dropping an `Imported`, and caller-deferred
+//! driver calls such as module unloads) queues its call through a [`Deferral`], the producer handle, instead of
+//! making it where the resource is dropped.
 //!
 //! - **Ownership.** The owner keeps the `Arc<DeferredCalls>`. The device holds only a [`WeakDeferral`] and the source holds the
 //!   lane pool weakly, so a queued call that owns the device (it must keep the context alive) does not keep the source alive:
