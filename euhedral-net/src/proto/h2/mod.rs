@@ -854,6 +854,16 @@ impl H2Conn {
         self.streams.get(slot).map(|s| s.send_window)
     }
 
+    /// Returns the queued outbound body bytes still buffered inside `H2Conn` for `stream_id`,
+    /// or `0` if the stream is closed or absent.
+    #[inline]
+    pub fn stream_outbound_data_bytes(&self, stream_id: u32) -> usize {
+        self.stream_map
+            .get(stream_id)
+            .and_then(|slot| self.streams.get(slot))
+            .map_or(0, |s| s.outbound_data.len_bytes())
+    }
+
     /// Returns the receive window of `stream_id`, or `None` if not active.
     #[inline]
     pub fn stream_recv_window(&self, stream_id: u32) -> Option<i32> {

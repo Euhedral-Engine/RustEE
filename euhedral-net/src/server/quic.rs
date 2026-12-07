@@ -39,8 +39,8 @@ use crate::error::{
 };
 use crate::frame::{
     CancelHandle, CommunicationMethod, ControlEvent, DrainHandle, HttpFrame, HttpFrameDispatch,
-    HttpService, OutboundCmd, RouteDecision, ServerInbound, ServerResponder, ShardWake,
-    StreamCredit, StreamSourceHandle, StreamToken, checkout_http_frame,
+    HttpService, OutboundCmd, PeerEofHandle, RouteDecision, ServerInbound, ServerResponder,
+    ShardWake, StreamCredit, StreamSourceHandle, StreamToken, StreamTxBudget, checkout_http_frame,
 };
 use crate::message::{KnownHeader, RequestHead, ResponseHead, Version};
 use crate::piece::PieceChain;
@@ -278,9 +278,22 @@ struct H3ActiveStream {
     kill_switch: Arc<AtomicBool>,
     cancel_handle: CancelHandle,
     drain_handle: DrainHandle,
+    peer_eof_handle: PeerEofHandle,
+    tx_budget: Option<Arc<StreamTxBudget>>,
+    pending_h3_credits: VecDeque<(u64, usize)>,
     responder_state: Arc<AtomicU8>,
     credit: Option<Arc<StreamCredit>>,
     subgraph_source: Option<Arc<StreamSourceHandle>>,
+}
+
+impl H3ActiveStream {
+    #[inline]
+    fn close_tx_budget(&mut self) {
+        self.pending_h3_credits.clear();
+        if let Some(budget) = &self.tx_budget {
+            budget.close();
+        }
+    }
 }
 
 struct H3StreamDispatch {
@@ -291,6 +304,8 @@ struct H3StreamDispatch {
     kill_switch: Arc<AtomicBool>,
     cancel_handle: CancelHandle,
     drain_handle: DrainHandle,
+    peer_eof_handle: PeerEofHandle,
+    tx_budget: Option<Arc<StreamTxBudget>>,
     responder_state: Arc<AtomicU8>,
     credit: Option<Arc<StreamCredit>>,
     subgraph_source: Option<Arc<StreamSourceHandle>>,
@@ -305,6 +320,8 @@ fn clone_h3_dispatch(s: &H3ActiveStream) -> H3StreamDispatch {
         kill_switch: Arc::clone(&s.kill_switch),
         cancel_handle: s.cancel_handle.clone(),
         drain_handle: s.drain_handle.clone(),
+        peer_eof_handle: s.peer_eof_handle.clone(),
+        tx_budget: s.tx_budget.clone(),
         responder_state: Arc::clone(&s.responder_state),
         credit: s.credit.clone(),
         subgraph_source: s.subgraph_source.clone(),
@@ -341,6 +358,7 @@ struct QuicState<H: HttpService> {
     drain_limit: Option<u64>,
     streams: BTreeMap<(usize, u64), H3ActiveStream>,
     token_to_stream: HashMap<StreamToken, (usize, u64)>,
+    has_pending_tx_credits: bool,
     next_stream_gen: u32,
     frame_manager: FrameManager<(), HttpFrame<H>>,
     ready_frames: VecDeque<FrameBox>,
@@ -517,6 +535,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
                     drain_limit: None,
                     streams: BTreeMap::new(),
                     token_to_stream: HashMap::new(),
+                    has_pending_tx_credits: false,
                     next_stream_gen: 1,
                     frame_manager: FrameManager::with_capacity(64)
                         .expect("the QUIC frame pool capacity is in range"),
@@ -596,7 +615,14 @@ impl<H: HttpService> QuicEndpointSource<H> {
                 ControlEvent::FailFromFrame { token, origin } => {
                     self.on_fail_from_frame(&mut state, token, origin);
                 }
-                ControlEvent::StreamStateChanged { .. } => {}
+                ControlEvent::StreamStateChanged { token } => {
+                    if let Some(&key) = state.token_to_stream.get(&token)
+                        && let Some(stream) = state.streams.get_mut(&key)
+                        && stream.cancel_handle.is_canceled()
+                    {
+                        stream.close_tx_budget();
+                    }
+                }
             }
         }
 
@@ -630,6 +656,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
         state.core.poll_transmits(now, max_gso, &mut transmits);
         self.flush_transmits(&mut state, &mut transmits);
         state.transmits_scratch = transmits;
+        self.reconcile_tx_budgets(&mut state);
 
         self.sync_endpoint_timer(&mut state);
         self.timer_armed
@@ -950,8 +977,12 @@ impl<H: HttpService> QuicEndpointSource<H> {
             .filter(|(h, _)| *h == handle.0)
             .collect();
         for key in keys {
-            if let Some(stream) = state.streams.remove(&key) {
+            if let Some(mut stream) = state.streams.remove(&key) {
                 state.token_to_stream.remove(&stream.token);
+                if matches!(reason, StreamAbortReason::PeerClosed) {
+                    stream.peer_eof_handle.mark_peer_eof();
+                }
+                stream.close_tx_budget();
                 stream.cancel_handle.cancel();
                 if stream.method.is_client_streaming() && !stream.request_ended {
                     let d = clone_h3_dispatch(&stream);
@@ -962,6 +993,35 @@ impl<H: HttpService> QuicEndpointSource<H> {
                 }
             }
         }
+    }
+
+    fn reconcile_tx_budgets(&self, state: &mut QuicState<H>) {
+        if !state.has_pending_tx_credits {
+            return;
+        }
+        let mut any_remaining = false;
+        for stream in state.streams.values_mut() {
+            if stream.pending_h3_credits.is_empty() {
+                continue;
+            }
+            let consumed = state
+                .core
+                .stream_outbound_consumed(stream.handle, stream.stream_id);
+            while let Some(&(watermark, bytes)) = stream.pending_h3_credits.front() {
+                if consumed.is_none_or(|c| watermark <= c) {
+                    let _ = stream.pending_h3_credits.pop_front();
+                    if let Some(budget) = &stream.tx_budget {
+                        budget.release(bytes);
+                    }
+                } else {
+                    break;
+                }
+            }
+            if !stream.pending_h3_credits.is_empty() {
+                any_remaining = true;
+            }
+        }
+        state.has_pending_tx_credits = any_remaining;
     }
 
     fn handle_h3_event(
@@ -1055,8 +1115,9 @@ impl<H: HttpService> QuicEndpointSource<H> {
                         req_head.as_ref(),
                     );
                     self.send_h3_error_reply(state, handle, stream_id, &reply);
-                    if let Some(s) = state.streams.remove(&key) {
+                    if let Some(mut s) = state.streams.remove(&key) {
                         state.token_to_stream.remove(&s.token);
+                        s.close_tx_budget();
                         s.cancel_handle.cancel();
                     }
                     return;
@@ -1136,9 +1197,10 @@ impl<H: HttpService> QuicEndpointSource<H> {
                         .streams
                         .get(&key)
                         .is_some_and(|s| s.request_ended && s.response_done)
-                        && let Some(s) = state.streams.remove(&key)
+                        && let Some(mut s) = state.streams.remove(&key)
                     {
                         state.token_to_stream.remove(&s.token);
+                        s.close_tx_budget();
                         if let Some(src) = &s.subgraph_source {
                             src.complete();
                         }
@@ -1176,9 +1238,10 @@ impl<H: HttpService> QuicEndpointSource<H> {
                         .streams
                         .get(&key)
                         .is_some_and(|s| s.request_ended && s.response_done)
-                        && let Some(s) = state.streams.remove(&key)
+                        && let Some(mut s) = state.streams.remove(&key)
                     {
                         state.token_to_stream.remove(&s.token);
+                        s.close_tx_budget();
                         if let Some(src) = &s.subgraph_source {
                             src.complete();
                         }
@@ -1206,8 +1269,9 @@ impl<H: HttpService> QuicEndpointSource<H> {
                 stream_id, error, ..
             } => {
                 let key = (handle.0, stream_id);
-                if let Some(stream) = state.streams.remove(&key) {
+                if let Some(mut stream) = state.streams.remove(&key) {
                     state.token_to_stream.remove(&stream.token);
+                    stream.close_tx_budget();
                     stream.cancel_handle.cancel();
                     if stream.method.is_client_streaming() && !stream.request_ended {
                         let d = clone_h3_dispatch(&stream);
@@ -1228,7 +1292,8 @@ impl<H: HttpService> QuicEndpointSource<H> {
             }
             H3Event::SendStopped { stream_id, .. } => {
                 let key = (handle.0, stream_id);
-                if let Some(stream) = state.streams.get(&key) {
+                if let Some(stream) = state.streams.get_mut(&key) {
+                    stream.close_tx_budget();
                     stream.cancel_handle.cancel();
                 }
             }
@@ -1273,6 +1338,19 @@ impl<H: HttpService> QuicEndpointSource<H> {
         );
         let drain_handle =
             DrainHandle::new(Arc::clone(&draining), Some(Arc::clone(&state.notify_sink)));
+        let peer_eof_handle = PeerEofHandle::new(Some(Arc::clone(&state.notify_sink)));
+        let tx_budget = if method.is_server_streaming() {
+            state.config.max_stream_tx_bytes.map(|cap| {
+                let budget = Arc::new(StreamTxBudget::new(
+                    cap,
+                    Some(Arc::clone(&state.notify_sink)),
+                ));
+                cancel_handle.attach_tx_budget(&budget);
+                budget
+            })
+        } else {
+            None
+        };
         let threshold_raw = (state.config.h3.initial_stream_recv_credit_bytes / 2).max(1);
         let threshold =
             NonZeroU32::new(u32::try_from(threshold_raw).unwrap_or(u32::MAX)).expect("non-zero");
@@ -1311,6 +1389,9 @@ impl<H: HttpService> QuicEndpointSource<H> {
             kill_switch,
             cancel_handle,
             drain_handle,
+            peer_eof_handle,
+            tx_budget,
+            pending_h3_credits: VecDeque::new(),
             responder_state: ServerResponder::new_shared_state(),
             credit: Some(credit),
             subgraph_source,
@@ -1429,8 +1510,9 @@ impl<H: HttpService> QuicEndpointSource<H> {
             }
         }
 
-        if let Some(s) = state.streams.remove(&key) {
+        if let Some(mut s) = state.streams.remove(&key) {
             state.token_to_stream.remove(&s.token);
+            s.close_tx_budget();
             if (!response_done && already_sent) || !s.request_ended {
                 s.cancel_handle.cancel();
             }
@@ -1489,18 +1571,44 @@ impl<H: HttpService> QuicEndpointSource<H> {
                 );
             }
             OutboundCmd::SendPieces { pieces, .. } => {
+                let n = pieces.len_bytes();
                 let now = state.now();
                 let mut events = Vec::new();
                 let mut transmits = Vec::new();
-                let _ = state.core.send_data(
-                    handle,
-                    now,
-                    stream_id,
-                    pieces,
-                    false,
-                    &mut events,
-                    &mut transmits,
-                );
+                let sent = state
+                    .core
+                    .send_data(
+                        handle,
+                        now,
+                        stream_id,
+                        pieces,
+                        false,
+                        &mut events,
+                        &mut transmits,
+                    )
+                    .is_ok();
+                if sent {
+                    let end = state.core.stream_outbound_end(handle, stream_id);
+                    let consumed = state.core.stream_outbound_consumed(handle, stream_id);
+                    if let Some(stream) = state.streams.get_mut(&key)
+                        && let Some(budget) = &stream.tx_budget
+                        && n > 0
+                    {
+                        match (end, consumed) {
+                            (Some(end), Some(consumed)) if consumed < end => {
+                                stream.pending_h3_credits.push_back((end, n));
+                                state.has_pending_tx_credits = true;
+                            }
+                            _ => {
+                                budget.release(n);
+                            }
+                        }
+                    }
+                } else if let Some(stream) = state.streams.get(&key)
+                    && let Some(budget) = &stream.tx_budget
+                {
+                    budget.release(n);
+                }
                 self.flush_transmits(state, &mut transmits);
                 self.process_endpoint_events(state, &mut events);
             }
@@ -1596,6 +1704,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
         if finished {
             if let Some(s) = state.streams.get_mut(&key) {
                 s.response_done = true;
+                s.close_tx_budget();
             }
             let can_remove = force_remove
                 || state
@@ -1707,7 +1816,9 @@ impl<H: HttpService> QuicEndpointSource<H> {
             dispatch.cancel_handle.clone(),
             dispatch.drain_handle.clone(),
             Arc::clone(&dispatch.responder_state),
-        );
+        )
+        .with_peer_eof(dispatch.peer_eof_handle.clone())
+        .with_tx_budget(dispatch.tx_budget.clone());
         let rng_seed = state.next_rng();
         let frame = checkout_http_frame(
             &mut state.frame_manager,
@@ -1798,7 +1909,8 @@ impl<H: HttpService> QuicEndpointSource<H> {
         state.escalated = true;
         state.drain_limit = None;
         state.goaway_grace = None;
-        for stream in state.streams.values() {
+        for stream in state.streams.values_mut() {
+            stream.close_tx_budget();
             stream.cancel_handle.cancel();
             if let Some(src) = &stream.subgraph_source {
                 src.complete();
@@ -1806,6 +1918,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
         }
         state.streams.clear();
         state.token_to_stream.clear();
+        state.has_pending_tx_credits = false;
 
         let now = state.now();
         let handles = state.core.active_handles();

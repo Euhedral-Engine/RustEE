@@ -17,10 +17,10 @@ use crate::piece::{Piece, PieceChain};
 
 use super::{
     CancelHandle, ClientStreamHandle, CommunicationMethod, ControlEvent, DetachedResponder,
-    DrainHandle, HttpFrame, HttpFrameDispatch, HttpService, OutboundCmd, RESPONDER_DETACHED,
-    RESPONDER_FAILED, RESPONDER_PENDING, RESPONDER_SENDING, RouteDecision, ServerInbound,
-    ServerResponder, ShardWake, StreamCredit, StreamSourceHandle, StreamToken, checkout_http_frame,
-    checkout_http_frame_reuse_headers,
+    DrainHandle, HttpFrame, HttpFrameDispatch, HttpService, OutboundCmd, PeerEofHandle,
+    RESPONDER_DETACHED, RESPONDER_FAILED, RESPONDER_PENDING, RESPONDER_SENDING, ReserveOutcome,
+    RouteDecision, ServerInbound, ServerResponder, ShardWake, StreamCredit, StreamSourceHandle,
+    StreamToken, StreamTxBudget, checkout_http_frame, checkout_http_frame_reuse_headers,
 };
 
 #[derive(Debug, Default)]
@@ -1660,4 +1660,385 @@ fn fail_from_frame_wins_over_in_flight_sending_and_queue_full_rollback() {
     );
     drop(d_seq);
     assert!(ctrl_rx.poll().is_none());
+}
+
+#[test]
+fn peer_eof_handle_one_shot_and_delegation_across_responders_and_sender() {
+    let sink = RecordingSink::new(8);
+    let peer_eof = PeerEofHandle::new(Some(sink.clone()));
+    assert!(!peer_eof.is_peer_eof());
+
+    // Register before mark_peer_eof; replacing keeps only the latest frame.
+    peer_eof
+        .on_peer_eof(BenchmarkFrame::new(100, None).into_box())
+        .expect("register first");
+    peer_eof
+        .on_peer_eof(BenchmarkFrame::new(101, None).into_box())
+        .expect("replace with second");
+    assert_eq!(sink.count.load(Ordering::Acquire), 0);
+
+    // Triggering fires once and returns true only on first transition.
+    assert!(peer_eof.mark_peer_eof());
+    assert!(!peer_eof.mark_peer_eof());
+    assert!(peer_eof.is_peer_eof());
+    assert_eq!(sink.count.load(Ordering::Acquire), 1);
+
+    let mut sink_rx = sink.frames.consumer();
+    assert_eq!(sink_rx.poll().unwrap().header().id_hash(), 101);
+    assert!(sink_rx.poll().is_none());
+
+    // Registering after peer EOF fires immediately.
+    peer_eof
+        .on_peer_eof(BenchmarkFrame::new(102, None).into_box())
+        .expect("immediate dispatch after eof");
+    assert_eq!(sink.count.load(Ordering::Acquire), 2);
+    assert_eq!(sink_rx.poll().unwrap().header().id_hash(), 102);
+
+    // Refusal on full sink or absent sink returns FrameBox untouched.
+    let no_sink_eof = PeerEofHandle::new(None);
+    assert!(no_sink_eof.mark_peer_eof());
+    let refused_no_sink = no_sink_eof
+        .on_peer_eof(BenchmarkFrame::new(103, None).into_box())
+        .expect_err("no sink must refuse");
+    assert_eq!(refused_no_sink.header().id_hash(), 103);
+
+    let full_sink = RecordingSink::new(1);
+    full_sink
+        .offer(BenchmarkFrame::new(999, None).into_box())
+        .expect("fill sink");
+    let full_eof = PeerEofHandle::new(Some(full_sink));
+    assert!(full_eof.mark_peer_eof());
+    let refused_full = full_eof
+        .on_peer_eof(BenchmarkFrame::new(104, None).into_box())
+        .expect_err("full sink must return frame untouched");
+    assert_eq!(refused_full.header().id_hash(), 104);
+
+    // Delegation through ServerResponder -> DetachedResponder -> ServerStreamSender.
+    let outbound = MpscQueue::<OutboundCmd>::bounded(4);
+    let control = MpscQueue::<ControlEvent>::with_pool(4, 1);
+    let shared_eof = PeerEofHandle::new(Some(sink.clone()));
+    let mut responder = ServerResponder::new(
+        StreamToken::new(1, 7),
+        CommunicationMethod::ServerStream,
+        outbound.producer(),
+        control.producer(),
+        None,
+        CancelHandle::new(Arc::new(AtomicBool::new(false))),
+        DrainHandle::new(Arc::new(AtomicBool::new(false)), None),
+        ServerResponder::new_shared_state(),
+    )
+    .with_peer_eof(shared_eof.clone());
+    assert!(!responder.is_peer_eof());
+
+    let mut detached = responder.take().expect("detach");
+    assert!(!detached.is_peer_eof());
+    detached
+        .on_peer_eof(BenchmarkFrame::new(105, None).into_box())
+        .expect("register on detached");
+
+    let sender = detached
+        .open_stream(ResponseHead::new(200))
+        .expect("open_stream");
+    assert!(!sender.is_peer_eof());
+    assert!(!sender.is_canceled());
+    sender
+        .on_peer_eof(BenchmarkFrame::new(106, None).into_box())
+        .expect("replace on sender");
+
+    assert!(shared_eof.mark_peer_eof());
+    assert!(responder.is_peer_eof());
+    assert!(detached.is_peer_eof());
+    assert!(sender.is_peer_eof());
+    assert!(sender.peer_eof_handle().is_peer_eof());
+    assert!(!sender.is_canceled());
+    assert_eq!(sink_rx.poll().unwrap().header().id_hash(), 106);
+}
+
+#[test]
+fn stream_tx_budget_reserve_rollback_and_rearmable_on_writable() {
+    let sink = RecordingSink::new(16);
+    let mut sink_rx = sink.frames.consumer();
+    let budget = Arc::new(StreamTxBudget::new(10, Some(sink.clone())));
+
+    // Direct budget reservation and refusal at cap.
+    assert_eq!(budget.cap(), 10);
+    assert_eq!(budget.unsent_bytes(), 0);
+    assert_eq!(budget.try_reserve(6), ReserveOutcome::Reserved);
+    assert_eq!(budget.unsent_bytes(), 6);
+    assert_eq!(budget.try_reserve(5), ReserveOutcome::Full);
+    assert_eq!(budget.unsent_bytes(), 6);
+    assert_eq!(budget.try_reserve(4), ReserveOutcome::Reserved);
+    assert_eq!(budget.unsent_bytes(), 10);
+    assert_eq!(budget.release(10), 0);
+
+    // Wire into ServerStreamSender with bounded(2) outbound queue so both budget cap and
+    // outbound queue rollback are tested.
+    let outbound = MpscQueue::<OutboundCmd>::bounded(2);
+    let mut out_rx = outbound.consumer();
+    let control = MpscQueue::<ControlEvent>::with_pool(4, 1);
+    let kill = Arc::new(AtomicBool::new(false));
+    let cancel = CancelHandle::with_control(
+        StreamToken::new(2, 1),
+        Arc::clone(&kill),
+        None,
+        None,
+        Some(sink.clone()),
+    );
+    let mut responder = ServerResponder::new(
+        StreamToken::new(2, 1),
+        CommunicationMethod::ServerStream,
+        outbound.producer(),
+        control.producer(),
+        None,
+        cancel.clone(),
+        DrainHandle::new(Arc::new(AtomicBool::new(false)), Some(sink.clone())),
+        ServerResponder::new_shared_state(),
+    )
+    .with_tx_budget(Some(Arc::clone(&budget)));
+
+    let sender = responder
+        .open_stream(ResponseHead::new(200))
+        .expect("open_stream");
+    assert_eq!(sender.max_tx_bytes(), Some(10));
+    assert_eq!(sender.unsent_bytes(), 0);
+    // Drain OpenStream so 2 slots are free.
+    assert!(matches!(
+        out_rx.poll(),
+        Some(OutboundCmd::OpenStream { .. })
+    ));
+
+    // Refuses min_free_bytes > cap untouched.
+    let refused_big = sender
+        .on_writable(11, BenchmarkFrame::new(200, None).into_box())
+        .expect_err("min_free_bytes > cap must refuse");
+    assert_eq!(refused_big.header().id_hash(), 200);
+    assert!(sink_rx.poll().is_none());
+
+    // Immediate dispatch when already writable (unsent=0, cap=10, min_free=10).
+    sender
+        .on_writable(10, BenchmarkFrame::new(201, None).into_box())
+        .expect("immediately writable");
+    assert_eq!(sink_rx.poll().unwrap().header().id_hash(), 201);
+
+    // Reserve 6 bytes, then attempt 5 bytes -> QueueFull, PieceChain returned untouched, unsent=6.
+    sender
+        .send_pieces(PieceChain::single(Piece::from_static(b"123456")))
+        .expect("send 6 bytes");
+    assert_eq!(sender.unsent_bytes(), 6);
+
+    let err = sender
+        .send_pieces(PieceChain::single(Piece::from_static(b"abcde")))
+        .expect_err("6 + 5 > 10 must refuse");
+    assert_eq!(err.reason, RefuseReason::QueueFull);
+    assert_eq!(err.payload.len_bytes(), 5);
+    assert_eq!(sender.unsent_bytes(), 6);
+
+    // Reserve 2 more (fills outbound bounded(2) queue with unsent=8), then attempt 2 more ->
+    // outbound offer fails and rolls back unsent_bytes back to 8!
+    sender
+        .send_pieces(PieceChain::single(Piece::from_static(b"78")))
+        .expect("send 2 bytes");
+    assert_eq!(sender.unsent_bytes(), 8);
+
+    let err_q = sender
+        .send_pieces(PieceChain::single(Piece::from_static(b"90")))
+        .expect_err("outbound queue full must refuse and roll back");
+    assert_eq!(err_q.reason, RefuseReason::QueueFull);
+    assert_eq!(err_q.payload.len_bytes(), 2);
+    assert_eq!(sender.unsent_bytes(), 8);
+
+    // Drain outbound queue slots; unsent remains 8 until release().
+    assert!(out_rx.poll().is_some());
+    assert!(out_rx.poll().is_some());
+    assert_eq!(sender.unsent_bytes(), 8);
+
+    // Cycle 1: park waiter requiring 6 free bytes (target unsent <= 4).
+    sender
+        .on_writable(6, BenchmarkFrame::new(202, None).into_box())
+        .expect("park cycle 1");
+    assert!(sink_rx.poll().is_none());
+    // Release 3 -> unsent=5 > 4: must NOT wake yet.
+    assert_eq!(budget.release(3), 5);
+    assert!(sink_rx.poll().is_none());
+    // Release 1 -> unsent=4 <= 4: wakes frame 202!
+    assert_eq!(budget.release(1), 4);
+    assert_eq!(sink_rx.poll().unwrap().header().id_hash(), 202);
+
+    // Cycle 2 (re-arm on same stream): refill to 10, park waiter requiring 5 free (target <= 5).
+    sender
+        .send_pieces(PieceChain::single(Piece::from_static(b"abcdef")))
+        .expect("send 6 bytes");
+    assert_eq!(sender.unsent_bytes(), 10);
+    sender
+        .on_writable(5, BenchmarkFrame::new(203, None).into_box())
+        .expect("park cycle 2");
+    assert!(sink_rx.poll().is_none());
+    assert_eq!(budget.release(5), 5);
+    assert_eq!(sink_rx.poll().unwrap().header().id_hash(), 203);
+
+    // Cycle 3: park waiter requiring 8 free (target <= 2), then close budget -> wakes & zeros.
+    sender
+        .on_writable(8, BenchmarkFrame::new(204, None).into_box())
+        .expect("park cycle 3");
+    assert!(sink_rx.poll().is_none());
+    budget.close();
+    assert_eq!(sender.unsent_bytes(), 0);
+    assert_eq!(sink_rx.poll().unwrap().header().id_hash(), 204);
+
+    // Further sends after close return Closed without mutating unsent_bytes.
+    let closed_err = sender
+        .send_pieces(PieceChain::single(Piece::from_static(b"x")))
+        .expect_err("closed budget must refuse");
+    assert_eq!(closed_err.reason, RefuseReason::Closed);
+    assert_eq!(sender.unsent_bytes(), 0);
+
+    // Cancel causes on_writable to dispatch immediately even on a full budget.
+    let budget2 = Arc::new(StreamTxBudget::new(4, Some(sink.clone())));
+    let cancel2 = CancelHandle::with_control(
+        StreamToken::new(2, 2),
+        Arc::new(AtomicBool::new(false)),
+        None,
+        None,
+        Some(sink.clone()),
+    );
+    let mut r2 = ServerResponder::new(
+        StreamToken::new(2, 2),
+        CommunicationMethod::ServerStream,
+        outbound.producer(),
+        control.producer(),
+        None,
+        cancel2.clone(),
+        DrainHandle::new(Arc::new(AtomicBool::new(false)), Some(sink.clone())),
+        ServerResponder::new_shared_state(),
+    )
+    .with_tx_budget(Some(Arc::clone(&budget2)));
+    assert!(out_rx.poll().is_some());
+    let sender2 = r2.open_stream(ResponseHead::new(200)).expect("open_stream");
+    assert!(out_rx.poll().is_some());
+    sender2
+        .send_pieces(PieceChain::single(Piece::from_static(b"full")))
+        .expect("fill budget2");
+    assert_eq!(sender2.unsent_bytes(), 4);
+    cancel2.cancel();
+    assert_eq!(sender2.unsent_bytes(), 0);
+    sender2
+        .on_writable(4, BenchmarkFrame::new(205, None).into_box())
+        .expect("canceled sender fires on_writable immediately");
+    assert_eq!(sink_rx.poll().unwrap().header().id_hash(), 205);
+
+    // Uncapped sender (tx_budget = None) fires on_writable immediately via sink.
+    let cancel3 = CancelHandle::with_control(
+        StreamToken::new(2, 3),
+        Arc::new(AtomicBool::new(false)),
+        None,
+        None,
+        Some(sink.clone()),
+    );
+    let mut r3 = ServerResponder::new(
+        StreamToken::new(2, 3),
+        CommunicationMethod::ServerStream,
+        outbound.producer(),
+        control.producer(),
+        None,
+        cancel3,
+        DrainHandle::new(Arc::new(AtomicBool::new(false)), Some(sink)),
+        ServerResponder::new_shared_state(),
+    );
+    let sender3 = r3.open_stream(ResponseHead::new(200)).expect("open_stream");
+    assert_eq!(sender3.max_tx_bytes(), None);
+    assert_eq!(sender3.unsent_bytes(), 0);
+    sender3
+        .on_writable(1024, BenchmarkFrame::new(206, None).into_box())
+        .expect("uncapped sender fires immediately");
+    assert_eq!(sink_rx.poll().unwrap().header().id_hash(), 206);
+}
+
+#[test]
+fn cancel_handle_closes_tx_budget_and_wakes_parked_on_writable_without_shard() {
+    let sink = RecordingSink::new(8);
+    let mut sink_rx = sink.frames.consumer();
+    let outbound = MpscQueue::<OutboundCmd>::bounded(4);
+    let control = MpscQueue::<ControlEvent>::with_pool(4, 1);
+
+    // Part 1: fill budget, park on_writable FIRST, then call cancel() with control_inbox: None.
+    let budget = Arc::new(StreamTxBudget::new(8, Some(sink.clone())));
+    let cancel = CancelHandle::with_control(
+        StreamToken::new(3, 1),
+        Arc::new(AtomicBool::new(false)),
+        None,
+        None,
+        Some(sink.clone()),
+    );
+    let mut responder = ServerResponder::new(
+        StreamToken::new(3, 1),
+        CommunicationMethod::ServerStream,
+        outbound.producer(),
+        control.producer(),
+        None,
+        cancel.clone(),
+        DrainHandle::new(Arc::new(AtomicBool::new(false)), Some(sink.clone())),
+        ServerResponder::new_shared_state(),
+    )
+    .with_tx_budget(Some(Arc::clone(&budget)));
+
+    let sender = responder
+        .open_stream(ResponseHead::new(200))
+        .expect("open_stream");
+    sender
+        .send_pieces(PieceChain::single(Piece::from_static(b"12345678")))
+        .expect("fill budget");
+    assert_eq!(sender.unsent_bytes(), 8);
+
+    sender
+        .on_writable(4, BenchmarkFrame::new(301, None).into_box())
+        .expect("park waiter before cancel");
+    assert!(
+        sink_rx.poll().is_none(),
+        "waiter must stay parked until cancel()"
+    );
+
+    cancel.cancel();
+    assert_eq!(sender.unsent_bytes(), 0);
+    assert!(budget.is_closed());
+    let woke = sink_rx
+        .poll()
+        .expect("cancel() must wake parked on_writable frame directly");
+    assert_eq!(woke.header().id_hash(), 301);
+
+    // Part 2: if cancel() already fired before with_tx_budget(), attaching closes the budget
+    // immediately and wakes any already-parked waiter.
+    let budget_pre = Arc::new(StreamTxBudget::new(8, Some(sink.clone())));
+    assert_eq!(budget_pre.try_reserve(8), ReserveOutcome::Reserved);
+    budget_pre
+        .on_writable(4, || false, BenchmarkFrame::new(302, None).into_box())
+        .expect("park directly on pre-reserved budget");
+    assert!(sink_rx.poll().is_none());
+
+    let cancel_pre = CancelHandle::with_control(
+        StreamToken::new(3, 2),
+        Arc::new(AtomicBool::new(false)),
+        None,
+        None,
+        Some(sink.clone()),
+    );
+    cancel_pre.cancel();
+
+    let _responder_pre = ServerResponder::new(
+        StreamToken::new(3, 2),
+        CommunicationMethod::ServerStream,
+        outbound.producer(),
+        control.producer(),
+        None,
+        cancel_pre,
+        DrainHandle::new(Arc::new(AtomicBool::new(false)), Some(sink)),
+        ServerResponder::new_shared_state(),
+    )
+    .with_tx_budget(Some(Arc::clone(&budget_pre)));
+
+    assert!(budget_pre.is_closed());
+    assert_eq!(budget_pre.unsent_bytes(), 0);
+    let woke_pre = sink_rx
+        .poll()
+        .expect("attaching budget to already-canceled handle must wake parked waiter");
+    assert_eq!(woke_pre.header().id_hash(), 302);
 }

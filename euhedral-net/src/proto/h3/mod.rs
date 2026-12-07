@@ -495,6 +495,7 @@ struct H3Stream {
     local_end_stream_queued: bool,
     local_finished: bool,
     outbound: PieceChain,
+    outbound_consumed: u64,
     blocked_header_block: Option<Piece>,
     blocked_required_ic: u64,
     blocked_link: ListLink,
@@ -525,6 +526,7 @@ impl H3Stream {
             local_end_stream_queued: false,
             local_finished: false,
             outbound: PieceChain::empty(),
+            outbound_consumed: 0,
             blocked_header_block: None,
             blocked_required_ic: 0,
             blocked_link: ListLink::new(),
@@ -845,6 +847,25 @@ impl H3Conn {
         self.flush_critical_streams(quic);
         self.flush_bidi_stream(quic, sid);
         Ok(())
+    }
+
+    /// Returns the monotonic end offset of bytes queued onto `stream_id`'s HTTP/3 outbound buffer,
+    /// or `None` if the stream is not active.
+    #[inline]
+    pub fn stream_outbound_end(&self, stream_id: u64) -> Option<u64> {
+        let &slot = self.stream_map.get(&stream_id)?;
+        self.streams.get(slot).map(|s| {
+            s.outbound_consumed
+                .saturating_add(s.outbound.len_bytes() as u64)
+        })
+    }
+
+    /// Returns the monotonic count of bytes already handed off from `stream_id`'s HTTP/3 outbound
+    /// buffer into the QUIC send stream, or `None` if the stream is not active.
+    #[inline]
+    pub fn stream_outbound_consumed(&self, stream_id: u64) -> Option<u64> {
+        let &slot = self.stream_map.get(&stream_id)?;
+        self.streams.get(slot).map(|s| s.outbound_consumed)
     }
 
     /// Queues zero-copy outbound `DATA` payload pieces and optional `end_stream` on `stream_id`.
@@ -1966,7 +1987,8 @@ impl H3Conn {
         };
         let (done_sending, fully_closed) = {
             let s = self.streams.get_mut(slot).expect("slot exists");
-            flush_chain_to_quic(quic, id, &mut s.outbound);
+            let flushed = flush_chain_to_quic(quic, id, &mut s.outbound);
+            s.outbound_consumed = s.outbound_consumed.saturating_add(flushed as u64);
             if s.outbound.is_empty() && s.local_end_stream_queued && !s.local_finished {
                 let _ = quic.send_stream(id).finish();
                 s.local_finished = true;
@@ -2029,7 +2051,8 @@ impl H3Conn {
     }
 }
 
-fn flush_chain_to_quic(quic: &mut QuinnConnection, id: StreamId, chain: &mut PieceChain) {
+fn flush_chain_to_quic(quic: &mut QuinnConnection, id: StreamId, chain: &mut PieceChain) -> usize {
+    let mut drained = 0usize;
     while !chain.is_empty() {
         let first_slice_len = {
             let seg = chain.iter().next().expect("non-empty chain");
@@ -2037,6 +2060,7 @@ fn flush_chain_to_quic(quic: &mut QuinnConnection, id: StreamId, chain: &mut Pie
                 Ok(n) => n,
                 Err(QuinnWriteError::Blocked) => break,
                 Err(_) => {
+                    drained = drained.saturating_add(chain.len_bytes());
                     chain.clear();
                     break;
                 }
@@ -2046,7 +2070,9 @@ fn flush_chain_to_quic(quic: &mut QuinnConnection, id: StreamId, chain: &mut Pie
             break;
         }
         chain.advance(first_slice_len);
+        drained = drained.saturating_add(first_slice_len);
     }
+    drained
 }
 
 // ============================================================================
@@ -2428,6 +2454,30 @@ impl H3EndpointCore {
             events.push(H3EndpointEvent::H3 { handle, event: ev });
         }
         self.drive_connection(handle, now, 1, events, transmits);
+    }
+
+    /// Returns the monotonic end offset of bytes queued onto `(handle, stream_id)`'s HTTP/3
+    /// outbound buffer, or `None` if absent.
+    #[inline]
+    pub fn stream_outbound_end(&self, handle: ConnectionHandle, stream_id: u64) -> Option<u64> {
+        self.conns
+            .get(handle.0)
+            .and_then(Option::as_ref)
+            .and_then(|slot| slot.h3.stream_outbound_end(stream_id))
+    }
+
+    /// Returns the monotonic count of bytes handed off from `(handle, stream_id)`'s HTTP/3
+    /// outbound buffer into QUIC, or `None` if absent.
+    #[inline]
+    pub fn stream_outbound_consumed(
+        &self,
+        handle: ConnectionHandle,
+        stream_id: u64,
+    ) -> Option<u64> {
+        self.conns
+            .get(handle.0)
+            .and_then(Option::as_ref)
+            .and_then(|slot| slot.h3.stream_outbound_consumed(stream_id))
     }
 
     /// Starts endpoint-wide graceful shutdown (refusing new connections and emitting Phase 1

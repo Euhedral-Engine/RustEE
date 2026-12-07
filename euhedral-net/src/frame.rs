@@ -10,8 +10,8 @@
 use std::fmt;
 use std::mem::{offset_of, size_of, take};
 use std::num::{NonZeroU32, NonZeroUsize};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::{Arc, OnceLock, Weak};
 
 use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::generics::{
@@ -407,6 +407,11 @@ impl FrameNotifySlot {
         sink.offer(frame)
     }
 
+    #[inline]
+    fn sink(&self) -> Option<&Arc<dyn FrameSink>> {
+        self.sink.as_ref()
+    }
+
     fn register(&self, frame: FrameBox) -> Result<(), FrameBox> {
         if self.flag.load(Ordering::Acquire) {
             return self.dispatch(frame);
@@ -431,6 +436,7 @@ impl FrameNotifySlot {
 
     fn trigger(&self) -> bool {
         let already = self.flag.swap(true, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
         while let Some(queued) = self.consumer.poll() {
             let _ = self.dispatch(queued);
         }
@@ -443,6 +449,7 @@ struct CancelState {
     notify: FrameNotifySlot,
     control_inbox: Option<Producer<ControlEvent, Multi>>,
     wake: Option<Arc<dyn ShardWake>>,
+    tx_budget: OnceLock<Weak<StreamTxBudget>>,
 }
 
 /// Clonable handle for canceling an active request or stream and observing its `kill_switch`.
@@ -463,6 +470,7 @@ impl CancelHandle {
                 notify: FrameNotifySlot::new(kill_switch, None),
                 control_inbox: None,
                 wake: None,
+                tx_budget: OnceLock::new(),
             }),
         }
     }
@@ -481,14 +489,34 @@ impl CancelHandle {
                 notify: FrameNotifySlot::new(kill_switch, sink),
                 control_inbox,
                 wake,
+                tx_budget: OnceLock::new(),
             }),
         }
     }
 
-    /// Sets the shared `kill_switch`, dispatches any registered `on_cancel` frame, and notifies
-    /// the shard. Idempotent: calling more than once is a safe no-op.
+    /// Associates a per-stream [`StreamTxBudget`] with this cancel handle so [`cancel`](Self::cancel)
+    /// closes the budget and wakes any parked `on_writable` waiter directly. If cancellation has
+    /// already fired, closes `budget` immediately.
+    pub(crate) fn attach_tx_budget(&self, budget: &Arc<StreamTxBudget>) {
+        if self.inner.tx_budget.get().is_none() {
+            let _ = self.inner.tx_budget.set(Arc::downgrade(budget));
+            fence(Ordering::SeqCst);
+        }
+        if self.inner.notify.flag.load(Ordering::SeqCst) {
+            budget.close();
+        }
+    }
+
+    /// Sets the shared `kill_switch`, dispatches any registered `on_cancel` frame, closes any
+    /// attached [`StreamTxBudget`], and notifies the shard. Idempotent: calling more than once is
+    /// a safe no-op.
     pub fn cancel(&self) {
-        if self.inner.notify.trigger() {
+        let transitioned = self.inner.notify.trigger();
+        fence(Ordering::SeqCst);
+        if let Some(budget) = self.inner.tx_budget.get().and_then(Weak::upgrade) {
+            budget.close();
+        }
+        if transitioned {
             if let Some(inbox) = &self.inner.control_inbox {
                 let _ = inbox.offer(ControlEvent::StreamStateChanged {
                     token: self.inner.token,
@@ -576,6 +604,274 @@ impl fmt::Debug for DrainHandle {
     }
 }
 
+/// Clonable handle for peer-EOF notification (`is_peer_eof` / `on_peer_eof`), distinct from
+/// cancellation ([`CancelHandle`]) and graceful server drain ([`DrainHandle`]).
+///
+/// Signals that the peer half-closed its write side (for example TCP `FIN` or TLS `close_notify`
+/// after sending an HTTP/1.1 request) without necessarily canceling an active response stream.
+/// Thread-safe (`Send + Sync`, `Clone`).
+#[derive(Clone)]
+pub struct PeerEofHandle {
+    notify: Arc<FrameNotifySlot>,
+}
+
+impl PeerEofHandle {
+    /// Creates a peer-EOF handle with an optional [`FrameSink`] for `on_peer_eof` wakeups.
+    pub fn new(sink: Option<Arc<dyn FrameSink>>) -> Self {
+        Self {
+            notify: Arc::new(FrameNotifySlot::new(Arc::new(AtomicBool::new(false)), sink)),
+        }
+    }
+
+    /// Returns `true` once peer EOF has been observed.
+    #[inline]
+    pub fn is_peer_eof(&self) -> bool {
+        self.notify.is_set()
+    }
+
+    /// Registers a one-shot [`FrameBox`] offered to the sink upon peer EOF (or immediately if
+    /// peer EOF was already observed). Returns `Err(frame)` untouched if immediate dispatch has no
+    /// sink or is refused.
+    pub fn on_peer_eof(&self, frame: FrameBox) -> Result<(), FrameBox> {
+        self.notify.register(frame)
+    }
+
+    /// Marks peer EOF and dispatches any registered `on_peer_eof` frame. Returns `true` on the
+    /// first transition; subsequent calls are safe no-ops returning `false`.
+    pub fn mark_peer_eof(&self) -> bool {
+        self.notify.trigger()
+    }
+}
+
+impl fmt::Debug for PeerEofHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PeerEofHandle")
+            .field("peer_eof", &self.is_peer_eof())
+            .finish()
+    }
+}
+
+/// Outcome of reserving bytes in a [`StreamTxBudget`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReserveOutcome {
+    Reserved,
+    Full,
+    Closed,
+}
+
+/// Lock-free per-stream unsent TX byte budget with re-armable writability wakeups
+/// (`on_writable`).
+///
+/// Shared between [`ServerStreamSender`] and the owning server connection shard. Thread-safe
+/// (`Send + Sync`).
+pub struct StreamTxBudget {
+    cap: usize,
+    unsent_bytes: AtomicUsize,
+    closed: AtomicBool,
+    waiter_target_unsent: AtomicUsize,
+    waiter_producer: Producer<FrameBox, Multi, PointerSlot<FrameBox>>,
+    waiter_consumer: Consumer<FrameBox, Multi, PointerSlot<FrameBox>>,
+    sink: Option<Arc<dyn FrameSink>>,
+}
+
+impl StreamTxBudget {
+    /// Creates a per-stream TX budget capping unsent body bytes at `cap` with an optional wakeup
+    /// `sink`.
+    pub fn new(cap: usize, sink: Option<Arc<dyn FrameSink>>) -> Self {
+        let queue = PointerMpmcQueue::<FrameBox>::bounded(1);
+        Self {
+            cap,
+            unsent_bytes: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
+            waiter_target_unsent: AtomicUsize::new(0),
+            waiter_producer: queue.producer(),
+            waiter_consumer: queue.consumer(),
+            sink,
+        }
+    }
+
+    /// Returns the configured byte cap.
+    #[inline]
+    pub const fn cap(&self) -> usize {
+        self.cap
+    }
+
+    /// Returns the number of currently reserved unsent bytes.
+    #[inline]
+    pub fn unsent_bytes(&self) -> usize {
+        self.unsent_bytes.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` once [`close`](Self::close) has been called.
+    #[inline]
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// Atomically reserves `bytes` if `unsent + bytes <= cap` and the budget is open.
+    pub(crate) fn try_reserve(&self, bytes: usize) -> ReserveOutcome {
+        if self.closed.load(Ordering::Acquire) {
+            return ReserveOutcome::Closed;
+        }
+        if bytes == 0 {
+            return ReserveOutcome::Reserved;
+        }
+        let mut cur = self.unsent_bytes.load(Ordering::Acquire);
+        loop {
+            let next = cur.saturating_add(bytes);
+            if next > self.cap {
+                return ReserveOutcome::Full;
+            }
+            match self.unsent_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::SeqCst,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+        // Pairs with `close()` storing `closed = true` then `unsent_bytes = 0` (`SeqCst`).
+        if self.closed.load(Ordering::SeqCst) {
+            self.unsent_bytes.store(0, Ordering::Release);
+            return ReserveOutcome::Closed;
+        }
+        ReserveOutcome::Reserved
+    }
+
+    /// Releases `bytes` of unsent budget (saturating at 0) and wakes a parked `on_writable`
+    /// waiter if free capacity now meets its threshold.
+    pub fn release(&self, bytes: usize) -> usize {
+        if bytes == 0 {
+            return self.unsent_bytes.load(Ordering::Acquire);
+        }
+        let mut cur = self.unsent_bytes.load(Ordering::Acquire);
+        let new_val = loop {
+            let next = cur.saturating_sub(bytes);
+            if next == cur {
+                fence(Ordering::SeqCst);
+                break cur;
+            }
+            match self.unsent_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::SeqCst,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break next,
+                Err(actual) => cur = actual,
+            }
+        };
+        let target = self.waiter_target_unsent.load(Ordering::SeqCst);
+        if new_val <= target {
+            self.wake_waiter_checked();
+        }
+        new_val
+    }
+
+    /// Marks the budget closed, clears remaining unsent bytes, and wakes any parked `on_writable`
+    /// waiter so callers never hang on stream teardown. Idempotent.
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.unsent_bytes.store(0, Ordering::SeqCst);
+        self.wake_waiter_unconditional();
+    }
+
+    /// Registers a re-armable writability wakeup frame fired when at least `min_free_bytes` are
+    /// free (`cap - unsent >= min_free_bytes`), or when closed/canceled.
+    ///
+    /// Returns `Err(frame)` untouched if `min_free_bytes > cap`, if no wakeup sink is configured,
+    /// or if immediate dispatch to the sink is refused.
+    pub fn on_writable(
+        &self,
+        min_free_bytes: usize,
+        is_terminal: impl Fn() -> bool,
+        frame: FrameBox,
+    ) -> Result<(), FrameBox> {
+        if min_free_bytes > self.cap {
+            return Err(frame);
+        }
+        if self.sink.is_none() {
+            return Err(frame);
+        }
+        let target = self.cap - min_free_bytes;
+        if is_terminal()
+            || self.closed.load(Ordering::Acquire)
+            || self.unsent_bytes.load(Ordering::Acquire) <= target
+        {
+            return self.dispatch(frame);
+        }
+
+        drop(self.waiter_consumer.poll());
+        self.waiter_target_unsent.store(target, Ordering::SeqCst);
+        if let Err(frame) = self.waiter_producer.offer(frame) {
+            drop(self.waiter_consumer.poll());
+            self.waiter_producer.offer(frame)?;
+        }
+        // Dekker `SeqCst` fence: pairs with `release()` and `close()` so no wakeup is missed.
+        fence(Ordering::SeqCst);
+        if (is_terminal()
+            || self.closed.load(Ordering::SeqCst)
+            || self.unsent_bytes.load(Ordering::SeqCst) <= target)
+            && let Some(queued) = self.waiter_consumer.poll()
+        {
+            return self.dispatch(queued);
+        }
+        Ok(())
+    }
+
+    fn dispatch(&self, frame: FrameBox) -> Result<(), FrameBox> {
+        let Some(sink) = &self.sink else {
+            return Err(frame);
+        };
+        sink.offer(frame)
+    }
+
+    fn wake_waiter_checked(&self) {
+        // Dekker `SeqCst` fence: pairs with `on_writable`'s `offer` + `fence(SeqCst)`.
+        fence(Ordering::SeqCst);
+        while let Some(queued) = self.waiter_consumer.poll() {
+            let cur_target = self.waiter_target_unsent.load(Ordering::SeqCst);
+            let cur_unsent = self.unsent_bytes.load(Ordering::SeqCst);
+            if self.closed.load(Ordering::SeqCst) || cur_unsent <= cur_target {
+                let _ = self.dispatch(queued);
+            } else {
+                // Re-park if a concurrent `on_writable` tightened the target before `poll`.
+                if self.waiter_producer.offer(queued).is_ok() {
+                    fence(Ordering::SeqCst);
+                    if (self.closed.load(Ordering::SeqCst)
+                        || self.unsent_bytes.load(Ordering::SeqCst)
+                            <= self.waiter_target_unsent.load(Ordering::SeqCst))
+                        && let Some(q2) = self.waiter_consumer.poll()
+                    {
+                        let _ = self.dispatch(q2);
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    fn wake_waiter_unconditional(&self) {
+        // Dekker `SeqCst` fence: pairs with `on_writable`'s `offer` + `fence(SeqCst)`.
+        fence(Ordering::SeqCst);
+        while let Some(queued) = self.waiter_consumer.poll() {
+            let _ = self.dispatch(queued);
+        }
+    }
+}
+
+impl fmt::Debug for StreamTxBudget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StreamTxBudget")
+            .field("cap", &self.cap)
+            .field("unsent_bytes", &self.unsent_bytes())
+            .field("closed", &self.is_closed())
+            .finish()
+    }
+}
+
 const RESPONDER_PENDING: u8 = 0;
 const RESPONDER_STREAM_OPENED: u8 = 1;
 const RESPONDER_RESPONDED: u8 = 2;
@@ -592,6 +888,8 @@ struct ResponderCore {
     wake: Option<Arc<dyn ShardWake>>,
     cancel: CancelHandle,
     drain: DrainHandle,
+    peer_eof: PeerEofHandle,
+    tx_budget: Option<Arc<StreamTxBudget>>,
     state: Arc<AtomicU8>,
 }
 
@@ -697,6 +995,8 @@ impl ResponderCore {
                     wake: self.wake.clone(),
                     cancel: self.cancel.clone(),
                     drain: self.drain.clone(),
+                    peer_eof: self.peer_eof.clone(),
+                    tx_budget: self.tx_budget.clone(),
                     closed: Arc::new(AtomicBool::new(false)),
                 })
             }
@@ -819,9 +1119,30 @@ impl ServerResponder {
                 wake,
                 cancel,
                 drain,
+                peer_eof: PeerEofHandle::new(None),
+                tx_budget: None,
                 state,
             },
         }
+    }
+
+    /// Attaches a [`PeerEofHandle`] to this responder and any [`DetachedResponder`] or
+    /// [`ServerStreamSender`] derived from it.
+    #[inline]
+    pub fn with_peer_eof(mut self, peer_eof: PeerEofHandle) -> Self {
+        self.core.peer_eof = peer_eof;
+        self
+    }
+
+    /// Attaches a per-stream [`StreamTxBudget`] to this responder and any [`DetachedResponder`] or
+    /// [`ServerStreamSender`] derived from it.
+    #[inline]
+    pub fn with_tx_budget(mut self, tx_budget: Option<Arc<StreamTxBudget>>) -> Self {
+        if let Some(budget) = &tx_budget {
+            self.core.cancel.attach_tx_budget(budget);
+        }
+        self.core.tx_budget = tx_budget;
+        self
     }
 
     /// Creates an initial shared responder state (`Pending`) for a new stream.
@@ -854,6 +1175,12 @@ impl ServerResponder {
         self.core.drain.is_draining()
     }
 
+    /// Returns `true` when the peer has half-closed its write side (EOF).
+    #[inline]
+    pub fn is_peer_eof(&self) -> bool {
+        self.core.peer_eof.is_peer_eof()
+    }
+
     /// Clones this stream's [`CancelHandle`].
     #[inline]
     pub fn cancel_handle(&self) -> CancelHandle {
@@ -866,6 +1193,12 @@ impl ServerResponder {
         self.core.drain.clone()
     }
 
+    /// Clones this stream's [`PeerEofHandle`].
+    #[inline]
+    pub fn peer_eof_handle(&self) -> PeerEofHandle {
+        self.core.peer_eof.clone()
+    }
+
     /// Registers a one-shot wakeup frame fired on cancellation.
     pub fn on_cancel(&self, frame: FrameBox) -> Result<(), FrameBox> {
         self.core.cancel.on_cancel(frame)
@@ -874,6 +1207,11 @@ impl ServerResponder {
     /// Registers a one-shot wakeup frame fired when graceful server drain begins.
     pub fn on_drain(&self, frame: FrameBox) -> Result<(), FrameBox> {
         self.core.drain.on_drain(frame)
+    }
+
+    /// Registers a one-shot wakeup frame fired when peer EOF is observed.
+    pub fn on_peer_eof(&self, frame: FrameBox) -> Result<(), FrameBox> {
+        self.core.peer_eof.on_peer_eof(frame)
     }
 
     /// Returns `true` if a response, stream head, or failure has already been committed.
@@ -1029,6 +1367,7 @@ impl fmt::Debug for ServerResponder {
             .field("state", &self.core.state.load(Ordering::Relaxed))
             .field("canceled", &self.is_canceled())
             .field("draining", &self.is_draining())
+            .field("peer_eof", &self.is_peer_eof())
             .finish()
     }
 }
@@ -1067,6 +1406,12 @@ impl DetachedResponder {
         self.core.drain.is_draining()
     }
 
+    /// Returns `true` when the peer has half-closed its write side (EOF).
+    #[inline]
+    pub fn is_peer_eof(&self) -> bool {
+        self.core.peer_eof.is_peer_eof()
+    }
+
     /// Clones this stream's [`CancelHandle`].
     #[inline]
     pub fn cancel_handle(&self) -> CancelHandle {
@@ -1079,6 +1424,12 @@ impl DetachedResponder {
         self.core.drain.clone()
     }
 
+    /// Clones this stream's [`PeerEofHandle`].
+    #[inline]
+    pub fn peer_eof_handle(&self) -> PeerEofHandle {
+        self.core.peer_eof.clone()
+    }
+
     /// Registers a one-shot wakeup frame fired on cancellation.
     pub fn on_cancel(&self, frame: FrameBox) -> Result<(), FrameBox> {
         self.core.cancel.on_cancel(frame)
@@ -1087,6 +1438,11 @@ impl DetachedResponder {
     /// Registers a one-shot wakeup frame fired when graceful server drain begins.
     pub fn on_drain(&self, frame: FrameBox) -> Result<(), FrameBox> {
         self.core.drain.on_drain(frame)
+    }
+
+    /// Registers a one-shot wakeup frame fired when peer EOF is observed.
+    pub fn on_peer_eof(&self, frame: FrameBox) -> Result<(), FrameBox> {
+        self.core.peer_eof.on_peer_eof(frame)
     }
 
     /// Returns `true` if a response, stream head, or failure has already been committed.
@@ -1184,14 +1540,18 @@ impl fmt::Debug for DetachedResponder {
             .field("state", &self.core.state.load(Ordering::Relaxed))
             .field("canceled", &self.is_canceled())
             .field("draining", &self.is_draining())
+            .field("peer_eof", &self.is_peer_eof())
             .finish()
     }
 }
 
 const _: () = {
     const fn assert_send_sync<T: Send + Sync + 'static>() {}
+    assert_send_sync::<PeerEofHandle>();
+    assert_send_sync::<StreamTxBudget>();
     assert_send_sync::<ServerResponder>();
     assert_send_sync::<DetachedResponder>();
+    assert_send_sync::<ServerStreamSender>();
 };
 
 /// Outbound sender for an opened `ServerStream` or `Bidi` response stream.
@@ -1201,6 +1561,8 @@ pub struct ServerStreamSender {
     wake: Option<Arc<dyn ShardWake>>,
     cancel: CancelHandle,
     drain: DrainHandle,
+    peer_eof: PeerEofHandle,
+    tx_budget: Option<Arc<StreamTxBudget>>,
     closed: Arc<AtomicBool>,
 }
 
@@ -1223,16 +1585,77 @@ impl ServerStreamSender {
         self.drain.is_draining()
     }
 
+    /// Returns `true` when the peer has half-closed its write side (EOF).
+    #[inline]
+    pub fn is_peer_eof(&self) -> bool {
+        self.peer_eof.is_peer_eof()
+    }
+
     /// Clones this stream's [`CancelHandle`].
     #[inline]
     pub fn cancel_handle(&self) -> CancelHandle {
         self.cancel.clone()
     }
 
+    /// Clones this stream's [`PeerEofHandle`].
+    #[inline]
+    pub fn peer_eof_handle(&self) -> PeerEofHandle {
+        self.peer_eof.clone()
+    }
+
+    /// Registers a one-shot wakeup frame fired when peer EOF is observed.
+    pub fn on_peer_eof(&self, frame: FrameBox) -> Result<(), FrameBox> {
+        self.peer_eof.on_peer_eof(frame)
+    }
+
+    /// Returns the number of unsent body bytes currently buffered for this stream (`0` when no
+    /// per-stream TX byte cap is configured).
+    #[inline]
+    pub fn unsent_bytes(&self) -> usize {
+        self.tx_budget
+            .as_ref()
+            .map_or(0, |budget| budget.unsent_bytes())
+    }
+
+    /// Returns the configured per-stream unsent TX byte cap, or `None` when uncapped.
+    #[inline]
+    pub fn max_tx_bytes(&self) -> Option<usize> {
+        self.tx_budget.as_ref().map(|budget| budget.cap())
+    }
+
+    /// Registers a re-armable wakeup frame fired once at least `min_free_bytes` of per-stream TX
+    /// budget are free, or immediately if already writable, uncapped, closed, or canceled.
+    ///
+    /// Returns `Err(frame)` untouched if `max_tx_bytes()` is `Some(cap)` and
+    /// `min_free_bytes > cap`, if no wakeup sink is attached, or if immediate sink dispatch is
+    /// refused.
+    pub fn on_writable(&self, min_free_bytes: usize, frame: FrameBox) -> Result<(), FrameBox> {
+        if let Some(budget) = &self.tx_budget {
+            budget.on_writable(
+                min_free_bytes,
+                || self.is_canceled() || self.closed.load(Ordering::SeqCst),
+                frame,
+            )
+        } else {
+            let Some(sink) = self
+                .cancel
+                .inner
+                .notify
+                .sink()
+                .or_else(|| self.drain.notify.sink())
+                .or_else(|| self.peer_eof.notify.sink())
+            else {
+                return Err(frame);
+            };
+            sink.offer(frame)
+        }
+    }
+
     /// Enqueues response body `pieces` without blocking.
     ///
-    /// Empty piece chains are a no-op returning `Ok(())`. On refusal (canceled, closed, or bounded
-    /// outbound queue full), returns `pieces` untouched.
+    /// Empty piece chains are a no-op returning `Ok(())`. On refusal (canceled, closed,
+    /// per-stream TX byte cap exceeded, or bounded outbound queue full), returns `pieces`
+    /// untouched without mutating reserved byte counts.
     pub fn send_pieces(&self, pieces: PieceChain) -> Result<(), Refused<PieceChain>> {
         if self.is_canceled() {
             return Err(Refused::new(RefuseReason::Canceled, pieces));
@@ -1243,6 +1666,18 @@ impl ServerStreamSender {
         if pieces.is_empty() {
             return Ok(());
         }
+        let byte_len = pieces.len_bytes();
+        if let Some(budget) = &self.tx_budget {
+            match budget.try_reserve(byte_len) {
+                ReserveOutcome::Reserved => {}
+                ReserveOutcome::Full => {
+                    return Err(Refused::new(RefuseReason::QueueFull, pieces));
+                }
+                ReserveOutcome::Closed => {
+                    return Err(Refused::new(RefuseReason::Closed, pieces));
+                }
+            }
+        }
         match self.outbound.offer(OutboundCmd::SendPieces {
             token: self.token,
             pieces,
@@ -1252,6 +1687,9 @@ impl ServerStreamSender {
                 Ok(())
             }
             Err(OutboundCmd::SendPieces { pieces, .. }) => {
+                if let Some(budget) = &self.tx_budget {
+                    budget.release(byte_len);
+                }
                 Err(Refused::new(RefuseReason::QueueFull, pieces))
             }
             Err(_) => unreachable!("offered SendPieces command"),
@@ -1266,7 +1704,7 @@ impl ServerStreamSender {
         if self.is_canceled() {
             return Err(Refused::new(RefuseReason::Canceled, trailers));
         }
-        if self.closed.swap(true, Ordering::AcqRel) {
+        if self.closed.swap(true, Ordering::SeqCst) {
             return Err(Refused::new(RefuseReason::Closed, trailers));
         }
         match self.outbound.offer(OutboundCmd::SendTrailers {
@@ -1274,11 +1712,14 @@ impl ServerStreamSender {
             trailers,
         }) {
             Ok(()) => {
+                if let Some(budget) = &self.tx_budget {
+                    budget.wake_waiter_unconditional();
+                }
                 self.notify_wake();
                 Ok(())
             }
             Err(OutboundCmd::SendTrailers { trailers, .. }) => {
-                self.closed.store(false, Ordering::Release);
+                self.closed.store(false, Ordering::SeqCst);
                 Err(Refused::new(RefuseReason::QueueFull, trailers))
             }
             Err(_) => unreachable!("offered SendTrailers command"),
@@ -1293,7 +1734,7 @@ impl ServerStreamSender {
         if self.is_canceled() {
             return Err(Refused::new(RefuseReason::Canceled, self));
         }
-        if self.closed.swap(true, Ordering::AcqRel) {
+        if self.closed.swap(true, Ordering::SeqCst) {
             return Err(Refused::new(RefuseReason::Closed, self));
         }
         if self
@@ -1301,8 +1742,11 @@ impl ServerStreamSender {
             .offer(OutboundCmd::Complete { token: self.token })
             .is_err()
         {
-            self.closed.store(false, Ordering::Release);
+            self.closed.store(false, Ordering::SeqCst);
             return Err(Refused::new(RefuseReason::QueueFull, self));
+        }
+        if let Some(budget) = &self.tx_budget {
+            budget.wake_waiter_unconditional();
         }
         self.notify_wake();
         Ok(())
@@ -1312,7 +1756,7 @@ impl ServerStreamSender {
     ///
     /// On refusal (already closed or bounded outbound queue full), returns `self` untouched.
     pub fn reset(self, error: ProtocolError) -> Result<(), Refused<Self>> {
-        if self.closed.swap(true, Ordering::AcqRel) {
+        if self.closed.swap(true, Ordering::SeqCst) {
             return Err(Refused::new(RefuseReason::Closed, self));
         }
         if self
@@ -1323,8 +1767,11 @@ impl ServerStreamSender {
             })
             .is_err()
         {
-            self.closed.store(false, Ordering::Release);
+            self.closed.store(false, Ordering::SeqCst);
             return Err(Refused::new(RefuseReason::QueueFull, self));
+        }
+        if let Some(budget) = &self.tx_budget {
+            budget.wake_waiter_unconditional();
         }
         self.notify_wake();
         Ok(())
@@ -1345,6 +1792,9 @@ impl fmt::Debug for ServerStreamSender {
             .field("closed", &self.closed.load(Ordering::Relaxed))
             .field("canceled", &self.is_canceled())
             .field("draining", &self.is_draining())
+            .field("peer_eof", &self.is_peer_eof())
+            .field("unsent_bytes", &self.unsent_bytes())
+            .field("max_tx_bytes", &self.max_tx_bytes())
             .finish()
     }
 }
