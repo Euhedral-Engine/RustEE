@@ -580,6 +580,45 @@ rust_test(
 )
 
 rust_test(
+    name = "stage_graph_yield_retry_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_features = ["testing"],
+    crate_name = "stage_graph_yield_retry",
+    crate_root = "tests/stage_graph_yield_retry.rs",
+    deps = [
+        "//euhedral-core:euhedral_core",
+        "//euhedral-data-structures:euhedral_data_structures",
+        "//euhedral-hardware-utils:euhedral_hardware_utils",
+        ":euhedral_graph_testing",
+        "@crates//:log",
+    ] + select({
+        "@platforms//os:linux": ["@crates//:libc"],
+        "@platforms//os:windows": [],
+        "//conditions:default": [],
+    }),
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/stage_graph_yield_retry.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
     name = "work_pool_test",
     compile_data = glob(
         [

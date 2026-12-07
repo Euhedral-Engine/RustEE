@@ -79,7 +79,9 @@ use std::time::{Duration, Instant};
 
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::flow_control::RoutingPolicy;
-use euhedral_core::frames::{FrameError, FrameHeader, NextStep, StepFrame, Stepper, TypedFrame};
+use euhedral_core::frames::{
+    FrameBox, FrameError, FrameHeader, NextStep, StepFrame, Stepper, TypedFrame,
+};
 use euhedral_core::generics::{FrameSink, LatticeSource};
 use euhedral_core::impls::{FrameFactory, Recycler};
 use euhedral_core::ingest::DeadLetterHandle;
@@ -92,7 +94,9 @@ pub use crate::host_completion::{HostCompletion, HostFire};
 use crate::lanes::{LaneId, LanePool, Marker, Timeline};
 use crate::retire_slot::RetireSlot;
 use crate::sync::{AtomicU64, AtomicUsize, Ordering};
-use crate::work_pool::{DEFAULT_CHUNK, Deferrable, Wait as PoolWait, WorkPool, WorkPoolSpec};
+use crate::work_pool::{
+    DEFAULT_CHUNK, Deferrable, Readiness, Wait as PoolWait, WorkPool, WorkPoolSpec,
+};
 
 /// A stage's index in its [`StageGraphSpec`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -141,6 +145,7 @@ pub struct StageGraphSpec {
     pooled_frames: usize,
     chunk_size: usize,
     health_check: Option<HealthCheck>,
+    readiness: Option<ReadinessHook>,
     placement: Placement,
     reserved_lanes: Vec<LaneId>,
 }
@@ -155,6 +160,16 @@ impl fmt::Debug for HealthCheck {
     }
 }
 
+/// The user's partition-level readiness callback.
+#[derive(Clone)]
+struct ReadinessHook(Arc<Readiness>);
+
+impl fmt::Debug for ReadinessHook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Readiness")
+    }
+}
+
 impl Default for StageGraphSpec {
     fn default() -> Self {
         Self {
@@ -165,6 +180,7 @@ impl Default for StageGraphSpec {
             pooled_frames: DEFAULT_POOLED_FRAMES,
             chunk_size: DEFAULT_CHUNK,
             health_check: None,
+            readiness: None,
             placement: Placement::default(),
             reserved_lanes: Vec::new(),
         }
@@ -211,6 +227,19 @@ impl StageGraphSpec {
     /// never retires. Thread safe: partitions call it in parallel, so it must be `Send + Sync`.
     pub fn set_health_check(&mut self, check: impl Fn(usize) + Send + Sync + 'static) -> &mut Self {
         self.health_check = Some(HealthCheck(Arc::new(check)));
+        self
+    }
+
+    /// Sets a partition-level [`Readiness`] callback called once per `request()` while demand
+    /// remains (`limit > 0`), never on `pull()`. Emits up to `limit` ready [`FrameBox`] values via
+    /// `emit` and must never block. Composes with [`set_health_check`](Self::set_health_check)
+    /// when both are set (the health check runs first). Thread safe: partitions call it in
+    /// parallel, so it must be `Send + Sync`.
+    pub fn with_readiness(
+        &mut self,
+        readiness: impl Fn(usize, u64, &mut dyn FnMut(FrameBox)) + Send + Sync + 'static,
+    ) -> &mut Self {
+        self.readiness = Some(ReadinessHook(Arc::new(readiness)));
         self
     }
 
@@ -334,8 +363,8 @@ impl Submitted {
 }
 
 /// What a stage's run answers when it does not submit. `Corrupt` and `Fatal` are failures: the quantum then ends with
-/// [`QuantumOutcome::Failed`], its later stages get [`Stage::abandoned`], and it still retires. `Retry` and `Held` are
-/// no failures: the stage waits and runs again.
+/// [`QuantumOutcome::Failed`], its later stages get [`Stage::abandoned`], and it still retires. `Retry`, `Yield`,
+/// `RetryAt`, and `Held` are no failures: the stage waits or yields and runs again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StageError {
     /// This quantum's input was bad (a corrupt packet); the next quantum may be fine.
@@ -347,10 +376,19 @@ pub enum StageError {
     /// [`GraphRuntime::retry_backstop`] (for a resource outside the pool). It never ends the quantum; a kill or a stop while it waits does. A stage that waits for
     /// something a thread of its own makes ready holds itself at a gate instead ([`Held`](Self::Held)): nothing polls.
     Retry,
+    /// The stage yields the worker and re-runs on a fresh dispatch with zero wait (no
+    /// [`GraphRuntime::retry_backstop`], [`RetryCounts`] untouched). Not a failure: respects kill
+    /// and stop, and never ends the quantum on its own.
+    Yield,
+    /// The stage re-runs once the graph's clock reaches `Instant` (`Wait::Until`), without moving
+    /// [`RetryCounts`] or waking early on lane progress. Not a failure: respects kill and stop
+    /// (use short deadlines: a killed frame waiting behind an earlier live deadline leaves the
+    /// heap when that deadline is reached).
+    RetryAt(Instant),
     /// The stage found, while running, that what it needs does not exist yet, and holds itself at a [`Gate`] it took with
     /// [`StageCx::hold`]: it runs again, once, when the gate is released. Not a failure: answered without a gate taken,
     /// or a gate taken and another answer given, it fails the quantum with [`StageError::Fatal`], and so does a
-    /// [`Gate::fail`] given `Held` (or `Retry`). It is never the error of a failed quantum. See [`Stage::run`].
+    /// [`Gate::fail`] given `Held` (or `Retry`, `Yield`, or `RetryAt`). It is never the error of a failed quantum. See [`Stage::run`].
     Held,
 }
 
@@ -522,12 +560,12 @@ pub trait Stage<Q, L: Timeline + ?Sized = dyn Timeline>: Send + Sync {
     ///   cause), unless the quantum had failed already: the first cause stands.
     /// - **Fail and drop.** [`Gate::fail`] fails the quantum with the given error, as for a gate taken in
     ///   [`pass_gate`](Self::pass_gate): the stage does not run again and the count is dropped. A gate dropped unspent
-    ///   fails the quantum with [`StageError::Fatal`] the same way, and `Held` or `Retry` given to `fail` become
+    ///   fails the quantum with [`StageError::Fatal`] the same way, and `Held`, `Retry`, `Yield`, or `RetryAt` given to `fail` become
     ///   `Fatal` (they are no failures). Both before `run` returns drop the count when `run` returns.
     /// - **Retry untouched.** `Held` is no [`StageError::Retry`]: nothing is queued to wait, and
     ///   [`RetryCounts`] do not move.
     /// - **A stage that breaks the contract fails the quantum.** `Held` answered with no gate taken, a gate taken and
-    ///   another answer given (`Ok`, `Retry`; an error stands as the cause), or a second [`StageCx::hold`] in one run
+    ///   another answer given (`Ok`, `Retry`, `Yield`, `RetryAt`; an error stands as the cause), or a second [`StageCx::hold`] in one run
     ///   (a panic): the quantum fails with [`StageError::Fatal`] (a panic in `run` after a gate was taken included), the
     ///   stage does not run again, and the gate it took is still held until its holder spends it: the count stays with
     ///   it, and spending it is harmless. An `Ok` answer's work counts all the same: its marker joins the quantum's
@@ -752,13 +790,16 @@ impl Gate {
     }
 
     /// The gate cannot be released because what the stage waits for failed: the quantum fails with `error`, and the held
-    /// stage's count is dropped. `Retry` and `Held` are no failures, so a gate failed with either fails the quantum with
-    /// [`StageError::Fatal`]. If the graph is killed, the quantum ends as [`QuantumOutcome::Killed`] instead,
+    /// stage's count is dropped. `Retry`, `Yield`, `RetryAt`, and `Held` are no failures, so a gate failed with any of
+    /// them fails the quantum with [`StageError::Fatal`]. If the graph is killed, the quantum ends as [`QuantumOutcome::Killed`] instead,
     /// whichever way the gate is spent (release, `fail` or drop), unless the quantum had failed already: the first cause stands.
     pub fn fail(mut self, error: StageError) {
         if let Some((target, stage)) = self.held.take() {
             let error = match error {
-                StageError::Retry | StageError::Held => StageError::Fatal(format!(
+                StageError::Retry
+                | StageError::Yield
+                | StageError::RetryAt(_)
+                | StageError::Held => StageError::Fatal(format!(
                     "a gate was failed with {error:?}, which is no failure"
                 )),
                 failure => failure,
@@ -1163,7 +1204,7 @@ pub(crate) fn held_without_gate() -> StageError {
     StageError::Fatal("a stage answered Held without taking a gate".into())
 }
 
-/// The failure of a stage that took a gate in `run` and answered `Ok` or `Retry`.
+/// The failure of a stage that took a gate in `run` and answered `Ok`, `Retry`, `Yield`, or `RetryAt`.
 pub(crate) fn gate_taken_but_not_held() -> StageError {
     StageError::Fatal("a stage that took a gate in run did not answer Held".into())
 }
@@ -1406,11 +1447,22 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> StageGraph<Q, L> 
         )
         .with_frame_capacity(spec.pooled_frames)
         .with_chunk_size(spec.chunk_size);
-        let pool_spec = match spec.health_check.clone() {
-            Some(HealthCheck(check)) => {
+        let pool_spec = match (spec.health_check.clone(), spec.readiness.clone()) {
+            (Some(HealthCheck(check)), Some(ReadinessHook(readiness))) => {
+                pool_spec.with_readiness(move |partition, limit, emit| {
+                    check(partition);
+                    readiness(partition, limit, emit);
+                })
+            }
+            (Some(HealthCheck(check)), None) => {
                 pool_spec.with_readiness(move |partition, _, _| check(partition))
             }
-            None => pool_spec,
+            (None, Some(ReadinessHook(readiness))) => {
+                pool_spec.with_readiness(move |partition, limit, emit| {
+                    readiness(partition, limit, emit);
+                })
+            }
+            (None, None) => pool_spec,
         };
         let pool = match lattice {
             Some(lattice) => WorkPool::attached(lattice, pool_spec),
@@ -2599,6 +2651,26 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Run<Q, L> {
             Some(Err(StageError::Retry)) => {
                 self.note(QuantumOutcome::Killed);
             }
+            Some(Err(StageError::Yield)) if alive && !self.halted() => {
+                // The live count passes to the re-offered stage frame.
+                self.offer(stage, next);
+                return false;
+            }
+            Some(Err(StageError::Yield)) => {
+                if !alive || self.kill_set() {
+                    self.note(QuantumOutcome::Killed);
+                }
+            }
+            Some(Err(StageError::RetryAt(at))) if alive && !self.halted() => {
+                // The live count passes to the deferred stage frame.
+                self.retry_at(stage, at, next);
+                return false;
+            }
+            Some(Err(StageError::RetryAt(_))) => {
+                if !alive || self.kill_set() {
+                    self.note(QuantumOutcome::Killed);
+                }
+            }
             Some(Err(StageError::Held)) => {
                 self.fail(stage, held_without_gate());
                 self.release_pins(stage, None);
@@ -2642,7 +2714,7 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Run<Q, L> {
         let broke = gate_taken_but_not_held;
         match result {
             Some(Err(StageError::Held)) | None => {}
-            Some(Err(StageError::Retry)) => {
+            Some(Err(StageError::Retry | StageError::Yield | StageError::RetryAt(_))) => {
                 self.fail(stage, broke());
                 self.release_pins(stage, None);
             }
@@ -2722,6 +2794,19 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Run<Q, L> {
             Kind::Stage(stage),
             self.stage_header(stage),
             Some(Waiting::Retry),
+            None,
+            None,
+            next,
+        );
+    }
+
+    /// `stage` answered [`StageError::RetryAt`]: it runs again once the graph's clock reaches `at`
+    /// (its live count is kept).
+    fn retry_at(self: &Arc<Self>, stage: StageId, at: Instant, next: &mut Option<Work<Q, L>>) {
+        self.send(
+            Kind::Stage(stage),
+            self.stage_header(stage),
+            Some(Waiting::Until(at)),
             None,
             None,
             next,
@@ -3627,6 +3712,8 @@ enum Waiting {
     Marker(Marker),
     /// A retried stage: any lane past where it was at the retry, or the backstop (the deadline heap).
     Retry,
+    /// A stage waiting until a deadline (the deadline heap, without lane-progress wakeups).
+    Until(Instant),
     /// A lane's retirement arrived, or the timeline was declared dead: the frame waits in its lane heap at the lane's
     /// marker issued when the retirement was armed.
     Retired(Arc<RetireSlot>, Marker),
@@ -3683,7 +3770,11 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Deferrable for Gr
                     None => lanes.is_dead() || lanes.reached(marker),
                 }
             }),
-            (None, at) => at.is_none_or(|at| now >= at) || step.progressed(),
+            (None, at) => {
+                at.is_none_or(|at| now >= at)
+                    || step.progressed()
+                    || (!step.retried && step.run.as_ref().is_some_and(|run| run.halted()))
+            }
         }))
         .unwrap_or(false)
     }
@@ -3789,6 +3880,7 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> GraphStep<Q, L> {
             }
             Some(Waiting::Marker(marker)) => self.marker = Some(marker),
             Some(Waiting::Retry) => self.retry(&work.run),
+            Some(Waiting::Until(at)) => self.not_before = Some(at),
             None => {}
         }
         self.run = Some(work.run);

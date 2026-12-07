@@ -32,7 +32,7 @@ lattice, partitions, retire)` (the runtime carries the `Clock` the graph reads),
 
 `start(quantum, edges, hash)` runs a quantum: quanta started with one `hash` put their first stages on one lane, and `None` picks one random hash for the whole quantum, used for all of its first stages (not a new pick per stage). A stage's `run` submits or computes and returns a `Submitted`; it never
 waits (host work returns a `HostCompletion` and fires its `HostFire` when done). A stage can take a routing policy (`StageGraphSpec::set_routing_policy`), hold
-itself at a `Gate`, or answer `StageError::Retry` to run again when a lane progressed. A quantum retires through the
+itself at a `Gate`, answer `StageError::Retry` to run again when a lane progressed, answer `StageError::Yield` to re-run on a fresh dispatch with zero wait, or answer `StageError::RetryAt(instant)` to re-run once the graph's clock reaches `instant`. A quantum retires through the
 function given to `new` with a `QuantumOutcome` (`Completed`, `Failed`, `TimelineFailed` or `Killed`); `live()` counts the
 quanta not retired. After `complete_gracefully()`, `start` returns the quantum in a `StartError` with
 `GraphError::Closed`, quanta already started run to their retirement, and the graph completes with the last one.
@@ -49,6 +49,11 @@ graph's pool. Each quantum waiting for the timeline then ends `QuantumOutcome::T
 started after it still start, and each one that waits for the timeline ends `TimelineFailed`. `complete()` does not end
 these waits: a quantum waiting for the timeline may never retire. A kill alone does not end a wait on a live timeline: the
 quantum keeps what the timeline may still use until the timeline answers.
+
+`StageGraphSpec::with_readiness` attaches a partition-level `Readiness` callback (`(partition, limit, emit)`) called on
+`request()` while remaining demand `limit > 0` (never on `pull()`) to emit ready `FrameBox` values directly; when both
+`set_health_check` and `with_readiness` are set, the health check runs before the readiness callback. Both callbacks
+must be `Send + Sync` and never block.
 
 ## Work pool
 

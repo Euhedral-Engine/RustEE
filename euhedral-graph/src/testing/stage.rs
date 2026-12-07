@@ -18,7 +18,7 @@ use crate::stage_graph::{
 pub enum GateEvent {
     /// [`Gate::release`]: in a graph, the stage would be published and run again.
     Released,
-    /// [`Gate::fail`] with this error (`Held` and `Retry` arrive as the `Fatal` a graph makes of them), or a drop of the
+    /// [`Gate::fail`] with this error (`Held`, `Retry`, `Yield`, and `RetryAt` arrive as the `Fatal` a graph makes of them), or a drop of the
     /// gate unspent, which arrives as `Fatal`: in a graph, the quantum would fail with it.
     Failed(StageError),
 }
@@ -27,12 +27,12 @@ pub enum GateEvent {
 ///
 /// `result` is only what the stage answered; a graph also judges the answer, and fails the quantum with
 /// [`StageError::Fatal`] when the stage broke the contract of [`Stage::run`]: `Err(Held)` answered with no gate taken,
-/// a gate taken and `Ok` or `Retry` answered (any other error stands as the cause), or a marker that is not of the
+/// a gate taken and `Ok`, `Retry`, `Yield`, or `RetryAt` answered (any other error stands as the cause), or a marker that is not of the
 /// pool. [`contract_breach`](Self::contract_breach) says which, as the graph would.
 #[derive(Debug)]
 pub struct HarnessRun {
     /// What `run` answered: the marker and host completion it submitted, or the error. No answer is a failure here:
-    /// `Err(Held)` and `Err(Retry)` are only answers (see the type's docs for what a graph makes of them).
+    /// `Err(Held)`, `Err(Retry)`, `Err(Yield)`, and `Err(RetryAt(_))` are only answers (see the type's docs for what a graph makes of them).
     pub result: Result<Submitted, StageError>,
     /// Whether the run took its gate ([`StageCx::hold`]).
     pub held: bool,
@@ -42,8 +42,8 @@ pub struct HarnessRun {
 impl HarnessRun {
     /// The [`StageError::Fatal`] a graph would fail the quantum with for this answer because the stage broke the
     /// contract of [`Stage::run`], or `None` when the answer is no breach (an error the stage returned itself is not
-    /// one; the graph fails the quantum with it as the cause, and `Retry` retries). A breach is: `Held` answered
-    /// without a gate taken; a gate taken and `Ok` or `Retry` answered; a marker that is no lane of the pool.
+    /// one; the graph fails the quantum with it as the cause, and `Retry`, `Yield`, and `RetryAt` re-run). A breach is: `Held` answered
+    /// without a gate taken; a gate taken and `Ok`, `Retry`, `Yield`, or `RetryAt` answered; a marker that is no lane of the pool.
     ///
     /// It is derived with the graph's own conditions and messages. A panic in `run` is not judged here: it propagates
     /// to the test, and a graph fails the quantum with it.
@@ -132,7 +132,7 @@ impl GateSource for Arc<GateLog> {
 /// admission; the harness takes the strict side, as a stage's author does not control the topology), and the markers to wait for are normalised as the graph does (see [`waiting_for`](Self::waiting_for)).
 ///
 /// A graph also judges the answers, and fails the quantum with [`StageError::Fatal`] where a stage broke the contract:
-/// `Held` answered without a gate taken, a gate taken and `Ok` or `Retry` answered, a marker that is no lane of the
+/// `Held` answered without a gate taken, a gate taken and `Ok`, `Retry`, `Yield`, or `RetryAt` answered, a marker that is no lane of the
 /// pool, `pass_gate` returning `false` without taking a gate, and a panic in either hook. The harness does not fail
 /// anything; [`HarnessRun::contract_breach`] and [`PassGate::contract_breach`] say what a graph would do (a panic
 /// propagates to the test).
@@ -246,7 +246,9 @@ impl<L: Timeline + ?Sized> StageHarness<L> {
         let held = held.load(Ordering::Relaxed);
         // The graph's judgement (`stage_ended`, `held_ended`), with its conditions and messages.
         let breach = match (&result, held) {
-            (Ok(_) | Err(StageError::Retry), true) => Some(gate_taken_but_not_held()),
+            (Ok(_) | Err(StageError::Retry | StageError::Yield | StageError::RetryAt(_)), true) => {
+                Some(gate_taken_but_not_held())
+            }
             (Err(StageError::Held), false) => Some(held_without_gate()),
             (Ok(submitted), false) => foreign_marker(&self.lanes, submitted),
             _ => None,
