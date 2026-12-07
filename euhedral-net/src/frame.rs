@@ -10,8 +10,8 @@
 use std::fmt;
 use std::mem::{offset_of, size_of, take};
 use std::num::{NonZeroU32, NonZeroUsize};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::{Arc, OnceLock, Weak};
 
 use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::generics::{
@@ -436,6 +436,7 @@ impl FrameNotifySlot {
 
     fn trigger(&self) -> bool {
         let already = self.flag.swap(true, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
         while let Some(queued) = self.consumer.poll() {
             let _ = self.dispatch(queued);
         }
@@ -448,6 +449,7 @@ struct CancelState {
     notify: FrameNotifySlot,
     control_inbox: Option<Producer<ControlEvent, Multi>>,
     wake: Option<Arc<dyn ShardWake>>,
+    tx_budget: OnceLock<Weak<StreamTxBudget>>,
 }
 
 /// Clonable handle for canceling an active request or stream and observing its `kill_switch`.
@@ -468,6 +470,7 @@ impl CancelHandle {
                 notify: FrameNotifySlot::new(kill_switch, None),
                 control_inbox: None,
                 wake: None,
+                tx_budget: OnceLock::new(),
             }),
         }
     }
@@ -486,14 +489,34 @@ impl CancelHandle {
                 notify: FrameNotifySlot::new(kill_switch, sink),
                 control_inbox,
                 wake,
+                tx_budget: OnceLock::new(),
             }),
         }
     }
 
-    /// Sets the shared `kill_switch`, dispatches any registered `on_cancel` frame, and notifies
-    /// the shard. Idempotent: calling more than once is a safe no-op.
+    /// Associates a per-stream [`StreamTxBudget`] with this cancel handle so [`cancel`](Self::cancel)
+    /// closes the budget and wakes any parked `on_writable` waiter directly. If cancellation has
+    /// already fired, closes `budget` immediately.
+    pub(crate) fn attach_tx_budget(&self, budget: &Arc<StreamTxBudget>) {
+        if self.inner.tx_budget.get().is_none() {
+            let _ = self.inner.tx_budget.set(Arc::downgrade(budget));
+            fence(Ordering::SeqCst);
+        }
+        if self.inner.notify.flag.load(Ordering::SeqCst) {
+            budget.close();
+        }
+    }
+
+    /// Sets the shared `kill_switch`, dispatches any registered `on_cancel` frame, closes any
+    /// attached [`StreamTxBudget`], and notifies the shard. Idempotent: calling more than once is
+    /// a safe no-op.
     pub fn cancel(&self) {
-        if self.inner.notify.trigger() {
+        let transitioned = self.inner.notify.trigger();
+        fence(Ordering::SeqCst);
+        if let Some(budget) = self.inner.tx_budget.get().and_then(Weak::upgrade) {
+            budget.close();
+        }
+        if transitioned {
             if let Some(inbox) = &self.inner.control_inbox {
                 let _ = inbox.offer(ControlEvent::StreamStateChanged {
                     token: self.inner.token,
@@ -806,6 +829,8 @@ impl StreamTxBudget {
     }
 
     fn wake_waiter_checked(&self) {
+        // Dekker `SeqCst` fence: pairs with `on_writable`'s `offer` + `fence(SeqCst)`.
+        fence(Ordering::SeqCst);
         while let Some(queued) = self.waiter_consumer.poll() {
             let cur_target = self.waiter_target_unsent.load(Ordering::SeqCst);
             let cur_unsent = self.unsent_bytes.load(Ordering::SeqCst);
@@ -829,6 +854,8 @@ impl StreamTxBudget {
     }
 
     fn wake_waiter_unconditional(&self) {
+        // Dekker `SeqCst` fence: pairs with `on_writable`'s `offer` + `fence(SeqCst)`.
+        fence(Ordering::SeqCst);
         while let Some(queued) = self.waiter_consumer.poll() {
             let _ = self.dispatch(queued);
         }
@@ -1111,6 +1138,9 @@ impl ServerResponder {
     /// [`ServerStreamSender`] derived from it.
     #[inline]
     pub fn with_tx_budget(mut self, tx_budget: Option<Arc<StreamTxBudget>>) -> Self {
+        if let Some(budget) = &tx_budget {
+            self.core.cancel.attach_tx_budget(budget);
+        }
         self.core.tx_budget = tx_budget;
         self
     }
@@ -1674,7 +1704,7 @@ impl ServerStreamSender {
         if self.is_canceled() {
             return Err(Refused::new(RefuseReason::Canceled, trailers));
         }
-        if self.closed.swap(true, Ordering::AcqRel) {
+        if self.closed.swap(true, Ordering::SeqCst) {
             return Err(Refused::new(RefuseReason::Closed, trailers));
         }
         match self.outbound.offer(OutboundCmd::SendTrailers {
@@ -1689,7 +1719,7 @@ impl ServerStreamSender {
                 Ok(())
             }
             Err(OutboundCmd::SendTrailers { trailers, .. }) => {
-                self.closed.store(false, Ordering::Release);
+                self.closed.store(false, Ordering::SeqCst);
                 Err(Refused::new(RefuseReason::QueueFull, trailers))
             }
             Err(_) => unreachable!("offered SendTrailers command"),
@@ -1704,7 +1734,7 @@ impl ServerStreamSender {
         if self.is_canceled() {
             return Err(Refused::new(RefuseReason::Canceled, self));
         }
-        if self.closed.swap(true, Ordering::AcqRel) {
+        if self.closed.swap(true, Ordering::SeqCst) {
             return Err(Refused::new(RefuseReason::Closed, self));
         }
         if self
@@ -1712,7 +1742,7 @@ impl ServerStreamSender {
             .offer(OutboundCmd::Complete { token: self.token })
             .is_err()
         {
-            self.closed.store(false, Ordering::Release);
+            self.closed.store(false, Ordering::SeqCst);
             return Err(Refused::new(RefuseReason::QueueFull, self));
         }
         if let Some(budget) = &self.tx_budget {
@@ -1726,7 +1756,7 @@ impl ServerStreamSender {
     ///
     /// On refusal (already closed or bounded outbound queue full), returns `self` untouched.
     pub fn reset(self, error: ProtocolError) -> Result<(), Refused<Self>> {
-        if self.closed.swap(true, Ordering::AcqRel) {
+        if self.closed.swap(true, Ordering::SeqCst) {
             return Err(Refused::new(RefuseReason::Closed, self));
         }
         if self
@@ -1737,7 +1767,7 @@ impl ServerStreamSender {
             })
             .is_err()
         {
-            self.closed.store(false, Ordering::Release);
+            self.closed.store(false, Ordering::SeqCst);
             return Err(Refused::new(RefuseReason::QueueFull, self));
         }
         if let Some(budget) = &self.tx_budget {

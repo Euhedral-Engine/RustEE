@@ -1894,13 +1894,20 @@ fn stream_tx_budget_reserve_rollback_and_rearmable_on_writable() {
 
     // Cancel causes on_writable to dispatch immediately even on a full budget.
     let budget2 = Arc::new(StreamTxBudget::new(4, Some(sink.clone())));
+    let cancel2 = CancelHandle::with_control(
+        StreamToken::new(2, 2),
+        Arc::new(AtomicBool::new(false)),
+        None,
+        None,
+        Some(sink.clone()),
+    );
     let mut r2 = ServerResponder::new(
         StreamToken::new(2, 2),
         CommunicationMethod::ServerStream,
         outbound.producer(),
         control.producer(),
         None,
-        cancel.clone(),
+        cancel2.clone(),
         DrainHandle::new(Arc::new(AtomicBool::new(false)), Some(sink.clone())),
         ServerResponder::new_shared_state(),
     )
@@ -1912,7 +1919,8 @@ fn stream_tx_budget_reserve_rollback_and_rearmable_on_writable() {
         .send_pieces(PieceChain::single(Piece::from_static(b"full")))
         .expect("fill budget2");
     assert_eq!(sender2.unsent_bytes(), 4);
-    cancel.cancel();
+    cancel2.cancel();
+    assert_eq!(sender2.unsent_bytes(), 0);
     sender2
         .on_writable(4, BenchmarkFrame::new(205, None).into_box())
         .expect("canceled sender fires on_writable immediately");
@@ -1943,4 +1951,94 @@ fn stream_tx_budget_reserve_rollback_and_rearmable_on_writable() {
         .on_writable(1024, BenchmarkFrame::new(206, None).into_box())
         .expect("uncapped sender fires immediately");
     assert_eq!(sink_rx.poll().unwrap().header().id_hash(), 206);
+}
+
+#[test]
+fn cancel_handle_closes_tx_budget_and_wakes_parked_on_writable_without_shard() {
+    let sink = RecordingSink::new(8);
+    let mut sink_rx = sink.frames.consumer();
+    let outbound = MpscQueue::<OutboundCmd>::bounded(4);
+    let control = MpscQueue::<ControlEvent>::with_pool(4, 1);
+
+    // Part 1: fill budget, park on_writable FIRST, then call cancel() with control_inbox: None.
+    let budget = Arc::new(StreamTxBudget::new(8, Some(sink.clone())));
+    let cancel = CancelHandle::with_control(
+        StreamToken::new(3, 1),
+        Arc::new(AtomicBool::new(false)),
+        None,
+        None,
+        Some(sink.clone()),
+    );
+    let mut responder = ServerResponder::new(
+        StreamToken::new(3, 1),
+        CommunicationMethod::ServerStream,
+        outbound.producer(),
+        control.producer(),
+        None,
+        cancel.clone(),
+        DrainHandle::new(Arc::new(AtomicBool::new(false)), Some(sink.clone())),
+        ServerResponder::new_shared_state(),
+    )
+    .with_tx_budget(Some(Arc::clone(&budget)));
+
+    let sender = responder
+        .open_stream(ResponseHead::new(200))
+        .expect("open_stream");
+    sender
+        .send_pieces(PieceChain::single(Piece::from_static(b"12345678")))
+        .expect("fill budget");
+    assert_eq!(sender.unsent_bytes(), 8);
+
+    sender
+        .on_writable(4, BenchmarkFrame::new(301, None).into_box())
+        .expect("park waiter before cancel");
+    assert!(
+        sink_rx.poll().is_none(),
+        "waiter must stay parked until cancel()"
+    );
+
+    cancel.cancel();
+    assert_eq!(sender.unsent_bytes(), 0);
+    assert!(budget.is_closed());
+    let woke = sink_rx
+        .poll()
+        .expect("cancel() must wake parked on_writable frame directly");
+    assert_eq!(woke.header().id_hash(), 301);
+
+    // Part 2: if cancel() already fired before with_tx_budget(), attaching closes the budget
+    // immediately and wakes any already-parked waiter.
+    let budget_pre = Arc::new(StreamTxBudget::new(8, Some(sink.clone())));
+    assert_eq!(budget_pre.try_reserve(8), ReserveOutcome::Reserved);
+    budget_pre
+        .on_writable(4, || false, BenchmarkFrame::new(302, None).into_box())
+        .expect("park directly on pre-reserved budget");
+    assert!(sink_rx.poll().is_none());
+
+    let cancel_pre = CancelHandle::with_control(
+        StreamToken::new(3, 2),
+        Arc::new(AtomicBool::new(false)),
+        None,
+        None,
+        Some(sink.clone()),
+    );
+    cancel_pre.cancel();
+
+    let _responder_pre = ServerResponder::new(
+        StreamToken::new(3, 2),
+        CommunicationMethod::ServerStream,
+        outbound.producer(),
+        control.producer(),
+        None,
+        cancel_pre,
+        DrainHandle::new(Arc::new(AtomicBool::new(false)), Some(sink)),
+        ServerResponder::new_shared_state(),
+    )
+    .with_tx_budget(Some(Arc::clone(&budget_pre)));
+
+    assert!(budget_pre.is_closed());
+    assert_eq!(budget_pre.unsent_bytes(), 0);
+    let woke_pre = sink_rx
+        .poll()
+        .expect("attaching budget to already-canceled handle must wake parked waiter");
+    assert_eq!(woke_pre.header().id_hash(), 302);
 }

@@ -1253,12 +1253,15 @@ impl<H: HttpService> ConnGroupSource<H> {
                 continue;
             };
             for stream in conn.streams.values() {
+                stream.close_tx_budget();
                 stream.cancel_handle.cancel();
                 if let Some(src) = &stream.subgraph_source {
                     src.complete();
                 }
             }
             conn.streams.clear();
+            conn.h1_active_gen = None;
+            conn.clear_pending_tx_credits();
             #[cfg(feature = "http2")]
             {
                 conn.h2_id_to_gen.clear();
@@ -2172,10 +2175,12 @@ impl<H: HttpService> ConnGroupSource<H> {
         }
         let tx_budget = if method.is_server_streaming() {
             state.config.max_stream_tx_bytes.map(|cap| {
-                Arc::new(StreamTxBudget::new(
+                let budget = Arc::new(StreamTxBudget::new(
                     cap,
                     Some(Arc::clone(&state.notify_sink)),
-                ))
+                ));
+                cancel_handle.attach_tx_budget(&budget);
+                budget
             })
         } else {
             None
@@ -2666,10 +2671,12 @@ impl<H: HttpService> ConnGroupSource<H> {
         }
         let tx_budget = if method.is_server_streaming() {
             state.config.max_stream_tx_bytes.map(|cap| {
-                Arc::new(StreamTxBudget::new(
+                let budget = Arc::new(StreamTxBudget::new(
                     cap,
                     Some(Arc::clone(&state.notify_sink)),
-                ))
+                ));
+                cancel_handle.attach_tx_budget(&budget);
+                budget
             })
         } else {
             None

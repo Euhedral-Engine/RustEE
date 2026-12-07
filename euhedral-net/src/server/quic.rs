@@ -1341,10 +1341,12 @@ impl<H: HttpService> QuicEndpointSource<H> {
         let peer_eof_handle = PeerEofHandle::new(Some(Arc::clone(&state.notify_sink)));
         let tx_budget = if method.is_server_streaming() {
             state.config.max_stream_tx_bytes.map(|cap| {
-                Arc::new(StreamTxBudget::new(
+                let budget = Arc::new(StreamTxBudget::new(
                     cap,
                     Some(Arc::clone(&state.notify_sink)),
-                ))
+                ));
+                cancel_handle.attach_tx_budget(&budget);
+                budget
             })
         } else {
             None

@@ -1638,6 +1638,115 @@ fn h1_stalled_tx_budget_isolates_sibling_connection_and_wakes_on_send_done() {
     assert_eq!(woke.header().id_hash(), 0xBEEF_0001);
 }
 
+#[test]
+fn escalate_now_closes_stalled_stream_tx_budget_clears_credits_and_wakes_on_writable() {
+    let io = AsyncIo::open().expect("open AsyncIo");
+    let detached_q = Arc::new(MpscQueue::<DetachedResponder>::with_pool(8, 1));
+    let mut detached_rx = detached_q.consumer();
+    let cfg = HttpServerConfig {
+        max_stream_tx_bytes: Some(16),
+        ..HttpServerConfig::default()
+    };
+    let mut rig = Rig::with_config(
+        StreamDetachService {
+            detached: Arc::clone(&detached_q),
+        },
+        Arc::downgrade(&io),
+        cfg,
+    );
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().unwrap();
+    let _client = std::net::TcpStream::connect(addr).expect("connect");
+    let (acc, _) = listener.accept().expect("accept");
+    let c = {
+        let mut state = rig.source.state.enter();
+        let slot = rig
+            .source
+            .on_accept_socket(&mut state, acc.into())
+            .expect("accept");
+        (slot, state.conns.get(slot).unwrap().conn_gen)
+    };
+
+    let req = b"GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    post_bytes(&rig.source, c, req);
+    run_visit_and_ready_frames(&mut rig);
+
+    let mut d = detached_rx.poll().expect("detached responder");
+    let sender = d.open_stream(ResponseHead::new(200)).expect("open stream");
+
+    // Let response headers submit and finish, capturing a real OpId to stall subsequent TX.
+    run_visit_and_ready_frames(&mut rig);
+    let held_op = {
+        let st = rig.source.state.enter();
+        st.conns
+            .get(c.0)
+            .expect("conn active")
+            .in_flight_tx
+            .expect("header send in flight")
+    };
+    reap_io_until(&io, &mut rig, "header send completes", |r| {
+        let st = r.source.state.enter();
+        st.conns
+            .get(c.0)
+            .is_some_and(|conn| conn.in_flight_tx.is_none() && conn.tx_wire.is_empty())
+    });
+
+    {
+        let mut st = rig.source.state.enter();
+        st.conns.get_mut(c.0).expect("conn active").in_flight_tx = Some(held_op);
+    }
+
+    sender
+        .send_pieces(PieceChain::single(Piece::from_static(b"0123456789ab")))
+        .expect("send 12 bytes");
+    run_visit_and_ready_frames(&mut rig);
+    assert_eq!(sender.unsent_bytes(), 12);
+    {
+        let st = rig.source.state.enter();
+        let conn = st.conns.get(c.0).expect("conn active");
+        assert!(
+            !conn.pending_wire_credits.is_empty(),
+            "stalled wire bytes must hold pending TX credits"
+        );
+    }
+
+    sender
+        .on_writable(
+            12,
+            FrameBox::new(FrameHeader::new(0xBEEF_0003), WakeupTagFrame),
+        )
+        .expect("park on_writable waiter");
+    assert!(
+        rig.poll_notify_frame().is_none(),
+        "must remain parked before EscalateNow"
+    );
+
+    rig.source.post_control(ShardControl::EscalateNow);
+    run_visit_and_ready_frames(&mut rig);
+
+    assert_eq!(sender.unsent_bytes(), 0);
+    assert!(sender.is_canceled());
+    let woke = rig
+        .poll_notify_frame()
+        .expect("on_writable wakeup frame must fire on EscalateNow");
+    assert_eq!(woke.header().id_hash(), 0xBEEF_0003);
+
+    {
+        let st = rig.source.state.enter();
+        if let Some(conn) = st.conns.get(c.0) {
+            assert!(
+                conn.pending_plain_credits.is_empty(),
+                "EscalateNow must clear pending_plain_credits"
+            );
+            assert!(
+                conn.pending_wire_credits.is_empty(),
+                "EscalateNow must clear pending_wire_credits"
+            );
+        }
+    }
+}
+
 #[cfg(feature = "http2")]
 #[test]
 fn h2_stalled_flow_control_isolates_sibling_stream_and_wakes_on_window_update() {
