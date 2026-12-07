@@ -14,7 +14,7 @@ use std::io;
 use std::mem;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -25,19 +25,18 @@ use euhedral_core::ingest::DeadLetterHandle;
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::ClaimCell;
 use euhedral_graph::{
-    Clock, EdgeKind, GraphError, GraphRuntime, HostCompletion, LanePool, QuantumOutcome,
-    RetryCounts, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageId, StageSpec,
-    Submitted, Timeline,
+    Clock, EdgeKind, GraphRuntime, HostCompletion, LanePool, QuantumOutcome, RetryCounts, Stage,
+    StageCx, StageError, StageGraph, StageGraphSpec, StageId, StageSpec, Submitted, Timeline,
 };
 
 use crate::transport::{
-    BlockingStepResult, CompletionTarget, DirectCompletion, DirectKind, GateFactory, IoTimeline,
-    MultiPieceKind, PollEmit, PrimitiveOp, ShortTransfer, StepCompletion, StepOutcome,
-    StepResultCell, SubmitPrimitiveError, Transport, WinPoolOpKind, conclude_step,
+    BlockingStepResult, CancelHandle, CancelTable, CompletionTarget, DirectCompletion, DirectKind,
+    GateFactory, IoTimeline, MultiPieceKind, PollEmit, PrimitiveOp, ShortTransfer, StepCompletion,
+    StepOutcome, StepResultCell, SubmitPrimitiveError, Transport, WinPoolOpKind, conclude_step,
 };
 use crate::{
-    AsyncIoOptions, Buf, DirEntry, IoBuf, LimitPassed, OpId, OpenSpec, SubmitRefused, Then,
-    conclude, conclude_dir_list, give_up, is_lost, take_lost,
+    AsyncIoOptions, Buf, Cancelled, DirEntry, IoBuf, LimitPassed, OpId, OpenSpec, SubmitRefused,
+    Then, conclude, conclude_dir_list, give_up, is_lost, map_graph_error, take_lost,
 };
 
 const STAGE_PRIMARY: StageId = StageId(0);
@@ -51,7 +50,16 @@ pub(crate) enum DirectSubmitResult {
     /// Accepted directly by the transport for one-hop completion.
     Direct(OpId),
     /// Transport was momentarily busy; operation was transparently promoted into the stage graph.
-    Promoted,
+    Promoted(OpId),
+}
+
+impl DirectSubmitResult {
+    /// Stable operation id valid across direct submission and stage-graph promotions.
+    pub(crate) fn op_id(self) -> OpId {
+        match self {
+            Self::Direct(id) | Self::Promoted(id) => id,
+        }
+    }
 }
 
 /// Kind of blocking step run directly on a lattice worker.
@@ -104,7 +112,7 @@ pub(crate) struct FollowUpOp {
     pub(crate) op: PrimitiveOp,
     pub(crate) buf: Buf,
     pub(crate) kind: DirectKind,
-    pub(crate) limit: Option<Duration>,
+    pub(crate) deadline: Option<Instant>,
 }
 
 enum Workflow {
@@ -113,7 +121,7 @@ enum Workflow {
         op: Option<PrimitiveOp>,
         buf: Option<Buf>,
         kind: DirectKind,
-        limit: Option<Duration>,
+        deadline: Option<Instant>,
         slot: Arc<StepResultCell>,
         in_flight: bool,
         final_result: Option<io::Result<StepOutcome>>,
@@ -125,7 +133,7 @@ enum Workflow {
         piece_size: usize,
         total: usize,
         moved: usize,
-        limit: Option<Duration>,
+        deadline: Option<Instant>,
         slot: Arc<StepResultCell>,
         in_flight: bool,
         final_result: Option<io::Result<usize>>,
@@ -182,7 +190,7 @@ enum Workflow {
     WinPool {
         kind: Option<WinPoolOpKind>,
         buf: Option<Buf>,
-        limit: Option<Duration>,
+        deadline: Option<Instant>,
         slot: Arc<StepResultCell>,
         submitted: bool,
         final_result: Option<io::Result<StepOutcome>>,
@@ -192,6 +200,7 @@ enum Workflow {
 struct QuantumState {
     workflow: Workflow,
     then: Option<Then>,
+    cancel: Option<CancelHandle>,
 }
 
 /// Unit of staged I/O work executed by [`IoStageEngine`].
@@ -210,12 +219,25 @@ impl fmt::Debug for IoQuantum {
 
 impl IoQuantum {
     fn new(workflow: Workflow, then: Then) -> Self {
+        Self::with_cancel(workflow, then, None)
+    }
+
+    fn with_cancel(workflow: Workflow, then: Then, cancel: Option<CancelHandle>) -> Self {
         Self {
             state: ClaimCell::new(QuantumState {
                 workflow,
                 then: Some(then),
+                cancel,
             }),
         }
+    }
+
+    fn set_cancel(&mut self, cancel: CancelHandle) {
+        self.state.get_mut().cancel = Some(cancel);
+    }
+
+    fn clear_cancel(&mut self) {
+        self.state.get_mut().cancel = None;
     }
 
     /// Creates a promoted single-shot retry quantum.
@@ -223,46 +245,70 @@ impl IoQuantum {
         op: PrimitiveOp,
         buf: Buf,
         kind: DirectKind,
-        limit: Option<Duration>,
+        deadline: Option<Instant>,
         then: Then,
+        cancel: Option<CancelHandle>,
     ) -> Self {
-        Self::new(
+        Self::with_cancel(
             Workflow::DirectRetry {
                 op: Some(op),
                 buf: Some(buf),
                 kind,
-                limit,
+                deadline,
                 slot: StepResultCell::new(),
                 in_flight: false,
                 final_result: None,
             },
             then,
+            cancel,
         )
     }
 
     /// Creates a multi-piece transfer quantum (`moved` bytes already moved).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "constructor carries all fields of a promoted or fresh MultiPiece transfer"
+    )]
     pub(crate) fn multi_piece(
         kind: MultiPieceKind,
         buf: Buf,
         moved: usize,
         total: usize,
         piece_size: usize,
-        limit: Option<Duration>,
+        deadline: Option<Instant>,
         then: Then,
     ) -> Self {
-        Self::new(
+        Self::multi_piece_with_cancel(kind, buf, moved, total, piece_size, deadline, then, None)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "constructor carries all fields of a promoted or fresh MultiPiece transfer"
+    )]
+    fn multi_piece_with_cancel(
+        kind: MultiPieceKind,
+        buf: Buf,
+        moved: usize,
+        total: usize,
+        piece_size: usize,
+        deadline: Option<Instant>,
+        then: Then,
+        cancel: Option<CancelHandle>,
+    ) -> Self {
+        Self::with_cancel(
             Workflow::MultiPiece {
                 kind,
                 buf: Some(buf),
                 piece_size,
                 total,
                 moved,
-                limit,
+                deadline,
                 slot: StepResultCell::new(),
                 in_flight: false,
                 final_result: None,
             },
             then,
+            cancel,
         )
     }
 
@@ -360,14 +406,14 @@ impl IoQuantum {
     pub(crate) fn win_pool(
         kind: WinPoolOpKind,
         buf: Buf,
-        limit: Option<Duration>,
+        deadline: Option<Instant>,
         then: Then,
     ) -> Self {
         Self::new(
             Workflow::WinPool {
                 kind: Some(kind),
                 buf: Some(buf),
-                limit,
+                deadline,
                 slot: StepResultCell::new(),
                 submitted: false,
                 final_result: None,
@@ -417,14 +463,19 @@ struct StageEngineShared<T: Transport> {
     clock: Clock,
     open_backoff_base: Duration,
     open_backoff_max: Duration,
+    cancel_table: Arc<CancelTable>,
     pending: AtomicUsize,
+    direct_in_flight: AtomicUsize,
     unreaped: AtomicUsize,
     events: AtomicU64,
     panicked: AtomicUsize,
     closing: AtomicBool,
+    killing: AtomicBool,
+    kill_dispatched: AtomicBool,
     forced_closed: AtomicBool,
+    give_up_needed: AtomicBool,
     graph_completed: AtomicBool,
-    pacing: Option<KeyPacing>,
+    pacing: Option<Box<[KeyPacing]>>,
     completed_producer: Producer<FrameBox, Multi>,
     completed_consumer: SourceCell<Consumer<FrameBox, Single>>,
     dead_letters: Option<DeadLetterHandle>,
@@ -445,7 +496,42 @@ impl<T: Transport> StageEngineShared<T> {
         self.events.fetch_add(1, Ordering::Release);
     }
 
+    /// Returns remaining duration before `deadline`, or `Err(LimitPassed::error(moved))` if expired.
+    fn remaining_limit(
+        &self,
+        deadline: Option<Instant>,
+        moved: usize,
+    ) -> Result<Option<Duration>, io::Error> {
+        let Some(dl) = deadline else {
+            return Ok(None);
+        };
+        let now = self.clock.now();
+        if now >= dl {
+            return Err(LimitPassed::error(moved));
+        }
+        Ok(Some(dl.saturating_duration_since(now)))
+    }
+
+    fn try_finish_kill(&self) {
+        if !self.killing.load(Ordering::SeqCst) || self.direct_in_flight.load(Ordering::SeqCst) != 0
+        {
+            return;
+        }
+        if let Some(graph) = self.graph.get().and_then(Weak::upgrade) {
+            if !self.kill_dispatched.swap(true, Ordering::AcqRel) {
+                graph.kill_all_and_complete();
+            }
+            if self.pending.load(Ordering::SeqCst) == 0 || graph.live() == 0 {
+                self.graph_completed.store(true, Ordering::Release);
+            }
+        }
+    }
+
     fn try_finish_graceful(&self) {
+        if self.killing.load(Ordering::SeqCst) {
+            self.try_finish_kill();
+            return;
+        }
         if !self.closing.load(Ordering::SeqCst) || self.pending.load(Ordering::SeqCst) != 0 {
             return;
         }
@@ -456,26 +542,45 @@ impl<T: Transport> StageEngineShared<T> {
         }
     }
 
+    fn finish_direct_in_flight(&self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let prev = self.direct_in_flight.fetch_sub(count, Ordering::SeqCst);
+        if prev == count && self.killing.load(Ordering::SeqCst) {
+            self.try_finish_kill();
+        }
+    }
+
     fn finish_pending(&self, count: usize) {
         if count == 0 {
             return;
         }
-        let prev = self.pending.fetch_sub(count, Ordering::AcqRel);
+        let prev = self.pending.fetch_sub(count, Ordering::SeqCst);
         if prev == count && self.closing.load(Ordering::SeqCst) {
             self.try_finish_graceful();
         }
     }
 
     fn drain_completed_give_up(&self) {
-        if let Some(mut ready) = self.completed_consumer.try_enter() {
+        self.give_up_needed.store(true, Ordering::SeqCst);
+        loop {
+            let Some(mut ready) = self.completed_consumer.try_enter() else {
+                return;
+            };
+            self.give_up_needed.store(false, Ordering::SeqCst);
             let dead_letters = self.dead_letters.as_ref();
             let mut drained = 0usize;
             ready.drain_all(|frame| {
                 drained += 1;
                 give_up(frame, dead_letters);
             });
+            ready.release_seq_cst();
             if drained > 0 {
-                self.pending.fetch_sub(drained, Ordering::AcqRel);
+                self.pending.fetch_sub(drained, Ordering::SeqCst);
+            }
+            if !self.give_up_needed.load(Ordering::SeqCst) {
+                return;
             }
         }
     }
@@ -496,16 +601,21 @@ impl<T: Transport> StageEngineShared<T> {
         buf: Buf,
         limit: Option<Duration>,
         slot: &Arc<StepResultCell>,
+        cancel: Option<&mut CancelHandle>,
         cx: &StageCx<'_, dyn Timeline>,
     ) -> Result<(), (Option<io::Error>, PrimitiveOp, Buf)> {
+        let binder = cancel.map(CancelHandle::begin_bind);
         let mut make_gate = || cx.hold();
         let target = CompletionTarget::Stepped {
             slot: slot.clone(),
             gate: GateFactory::new(&mut make_gate),
         };
         match self.transport.try_submit_primitive(op, buf, limit, target) {
-            Ok(_) => {
+            Ok(transport_id) => {
                 self.note_submitted_to_transport();
+                if let Some(binder) = binder {
+                    binder.bind(transport_id, &*self.transport);
+                }
                 Ok(())
             }
             Err(SubmitPrimitiveError::Busy { op, buf, .. }) => Err((None, op, buf)),
@@ -525,7 +635,8 @@ impl<T: Transport> StageEngineShared<T> {
             return;
         }
         let _ = self.completed_producer.offer(frame);
-        if self.forced_closed.load(Ordering::SeqCst) {
+        fence(Ordering::SeqCst);
+        if self.forced_closed.load(Ordering::SeqCst) || self.give_up_needed.load(Ordering::SeqCst) {
             self.drain_completed_give_up();
         }
     }
@@ -557,7 +668,10 @@ impl<T: Transport> StageEngineShared<T> {
             if finished > 0 {
                 self.finish_pending(finished);
             }
-            if forced || self.forced_closed.load(Ordering::SeqCst) {
+            if forced
+                || self.forced_closed.load(Ordering::SeqCst)
+                || self.give_up_needed.load(Ordering::SeqCst)
+            {
                 self.drain_completed_give_up();
                 return;
             }
@@ -566,13 +680,18 @@ impl<T: Transport> StageEngineShared<T> {
         if remaining == 0 || self.unreaped.load(Ordering::Acquire) == 0 {
             return;
         }
+        let pacing = self
+            .pacing
+            .as_deref()
+            .and_then(|slots| slots.get(partition).or_else(|| slots.first()));
         let events = self.events.load(Ordering::Acquire);
-        if let Some(pacing) = &self.pacing
+        if !self.killing.load(Ordering::Acquire)
+            && let Some(pacing) = pacing
             && !pacing.due(events)
         {
             return;
         }
-        if let Some(pacing) = &self.pacing {
+        if let Some(pacing) = pacing {
             pacing.polling(self.events.load(Ordering::Acquire));
         }
         take_lost();
@@ -580,12 +699,14 @@ impl<T: Transport> StageEngineShared<T> {
             shared: self,
             emit,
             emitted: 0,
+            finished_direct: 0,
             finished_pending: 0,
             lost: 0,
         };
         let reaped = self
             .transport
             .poll_partition(partition, remaining, &mut sink);
+        let finished_direct = sink.finished_direct;
         let finished_pending = sink.finished_pending;
         let lost = sink.lost + take_lost();
         if lost > 0 {
@@ -594,10 +715,13 @@ impl<T: Transport> StageEngineShared<T> {
         if reaped > 0 {
             self.unreaped.fetch_sub(reaped, Ordering::AcqRel);
         }
+        if finished_direct > 0 {
+            self.finish_direct_in_flight(finished_direct);
+        }
         if finished_pending > 0 {
             self.finish_pending(finished_pending);
         }
-        if let Some(pacing) = &self.pacing {
+        if let Some(pacing) = pacing {
             if reaped > 0 {
                 pacing.found();
             } else {
@@ -611,14 +735,20 @@ struct DirectReadinessSink<'a, T: Transport> {
     shared: &'a StageEngineShared<T>,
     emit: &'a mut dyn FnMut(FrameBox),
     emitted: u64,
+    finished_direct: usize,
     finished_pending: usize,
     lost: usize,
 }
 
 impl<T: Transport> PollEmit for DirectReadinessSink<'_, T> {
     fn emit(&mut self, frame: FrameBox) {
-        self.emitted += 1;
+        self.finished_direct += 1;
         self.finished_pending += 1;
+        if self.shared.forced_closed.load(Ordering::Acquire) {
+            give_up(frame, self.shared.dead_letters.as_ref());
+            return;
+        }
+        self.emitted += 1;
         (self.emit)(frame);
     }
 
@@ -630,16 +760,20 @@ impl<T: Transport> PollEmit for DirectReadinessSink<'_, T> {
             piece_size,
             buf,
             then,
-            limit,
+            deadline,
             hash,
+            cancel,
         } = short;
-        let quantum = IoQuantum::multi_piece(kind, buf, moved, total, piece_size, limit, then);
+        let quantum = IoQuantum::multi_piece_with_cancel(
+            kind, buf, moved, total, piece_size, deadline, then, cancel,
+        );
         let started = self
             .shared
             .graph
             .get()
             .and_then(Weak::upgrade)
             .is_some_and(|graph| graph.start(quantum, [], hash).is_ok());
+        self.finished_direct += 1;
         if !started {
             // Graph was forced-closed before promotion; drop this operation's pending count.
             self.finished_pending += 1;
@@ -648,6 +782,16 @@ impl<T: Transport> PollEmit for DirectReadinessSink<'_, T> {
 
     fn note_lost(&mut self) {
         self.lost += 1;
+        self.finished_direct += 1;
+        self.finished_pending += 1;
+    }
+
+    fn is_killing(&self) -> bool {
+        self.shared.killing.load(Ordering::Acquire)
+    }
+
+    fn note_killed(&mut self) {
+        self.finished_direct += 1;
         self.finished_pending += 1;
     }
 }
@@ -666,15 +810,18 @@ impl<T: Transport> Stage<IoQuantum, dyn Timeline> for PrimaryStage<T> {
             .state
             .try_claim()
             .expect("stage runs are serialized per quantum");
-        match &mut state.workflow {
-            Workflow::DirectRetry { .. } => self.run_direct_retry(&mut state.workflow, cx),
-            Workflow::MultiPiece { .. } => self.run_multi_piece(&mut state.workflow, cx),
-            Workflow::RenameDurable { .. } => self.run_open_parent(&mut state.workflow, cx),
-            Workflow::CreateDirAll { .. } => self.run_create_dir_all(&mut state.workflow, cx),
-            Workflow::ListDir { .. } => self.run_list_dir(&mut state.workflow, cx),
-            Workflow::BlockingOp { .. } => self.run_blocking(&mut state.workflow),
-            Workflow::HandleJoinWait { .. } => self.run_handle_join(&mut state.workflow, cx),
-            Workflow::WinPool { .. } => self.run_win_pool(&mut state.workflow),
+        let QuantumState {
+            workflow, cancel, ..
+        } = &mut *state;
+        match workflow {
+            Workflow::DirectRetry { .. } => self.run_direct_retry(workflow, cancel, cx),
+            Workflow::MultiPiece { .. } => self.run_multi_piece(workflow, cancel, cx),
+            Workflow::RenameDurable { .. } => self.run_open_parent(workflow, cancel, cx),
+            Workflow::CreateDirAll { .. } => self.run_create_dir_all(workflow, cancel, cx),
+            Workflow::ListDir { .. } => self.run_list_dir(workflow, cancel, cx),
+            Workflow::BlockingOp { .. } => self.run_blocking(workflow, cancel),
+            Workflow::HandleJoinWait { .. } => self.run_handle_join(workflow, cancel, cx),
+            Workflow::WinPool { .. } => self.run_win_pool(workflow, cancel),
         }
     }
 
@@ -751,13 +898,14 @@ impl<T: Transport> PrimaryStage<T> {
     fn run_direct_retry(
         &self,
         workflow: &mut Workflow,
+        cancel: &mut Option<CancelHandle>,
         cx: &StageCx<'_, dyn Timeline>,
     ) -> Result<Submitted, StageError> {
         let Workflow::DirectRetry {
             op,
             buf,
             kind,
-            limit,
+            deadline,
             slot,
             in_flight,
             final_result,
@@ -767,6 +915,9 @@ impl<T: Transport> PrimaryStage<T> {
         };
         if *in_flight {
             *in_flight = false;
+            if let Some(handle) = cancel.as_ref() {
+                handle.finish_current_step();
+            }
             let StepCompletion {
                 buf: returned_buf,
                 result,
@@ -785,10 +936,10 @@ impl<T: Transport> PrimaryStage<T> {
                 let fills = matches!(mp_kind, MultiPieceKind::Read { .. });
                 match result {
                     Ok(StepOutcome::Bytes(0)) => {
-                        let outcome = if fills {
-                            Err(io::Error::new(io::ErrorKind::UnexpectedEof, "end of file"))
-                        } else if total == 0 {
+                        let outcome = if total == 0 {
                             Ok(StepOutcome::Bytes(0))
+                        } else if fills {
+                            Err(io::Error::new(io::ErrorKind::UnexpectedEof, "end of file"))
                         } else {
                             Err(io::Error::new(
                                 io::ErrorKind::WriteZero,
@@ -800,19 +951,19 @@ impl<T: Transport> PrimaryStage<T> {
                     }
                     Ok(StepOutcome::Bytes(n)) if n < total => {
                         let remaining_buf = buf.take().expect("transfer buffer returned");
-                        let mp_limit = *limit;
+                        let mp_deadline = *deadline;
                         *workflow = Workflow::MultiPiece {
                             kind: mp_kind,
                             buf: Some(remaining_buf),
                             piece_size,
                             total,
                             moved: n,
-                            limit: mp_limit,
+                            deadline: mp_deadline,
                             slot: StepResultCell::new(),
                             in_flight: false,
                             final_result: None,
                         };
-                        return self.run_multi_piece(workflow, cx);
+                        return self.run_multi_piece(workflow, cancel, cx);
                     }
                     Ok(StepOutcome::Bytes(n)) => {
                         if matches!(mp_kind, MultiPieceKind::Write { .. })
@@ -833,11 +984,26 @@ impl<T: Transport> PrimaryStage<T> {
             return Ok(Submitted::done());
         }
 
+        if self.shared.killing.load(Ordering::Acquire) {
+            return Err(StageError::Fatal("operation killed".into()));
+        }
+        if cancel.as_ref().is_some_and(CancelHandle::is_cancelled) {
+            *final_result = Some(Err(Cancelled::error(0)));
+            return Ok(Submitted::done());
+        }
+        let limit = match self.shared.remaining_limit(*deadline, 0) {
+            Ok(limit) => limit,
+            Err(err) => {
+                *final_result = Some(Err(err));
+                return Ok(Submitted::done());
+            }
+        };
+
         let taken_op = op.take().expect("DirectRetry op present before submit");
         let taken_buf = buf.take().expect("DirectRetry buf present before submit");
         match self
             .shared
-            .submit_stepped(taken_op, taken_buf, *limit, slot, cx)
+            .submit_stepped(taken_op, taken_buf, limit, slot, cancel.as_mut(), cx)
         {
             Ok(()) => {
                 *in_flight = true;
@@ -860,6 +1026,7 @@ impl<T: Transport> PrimaryStage<T> {
     fn run_multi_piece(
         &self,
         workflow: &mut Workflow,
+        cancel: &mut Option<CancelHandle>,
         cx: &StageCx<'_, dyn Timeline>,
     ) -> Result<Submitted, StageError> {
         let Workflow::MultiPiece {
@@ -868,7 +1035,7 @@ impl<T: Transport> PrimaryStage<T> {
             piece_size,
             total,
             moved,
-            limit,
+            deadline,
             slot,
             in_flight,
             final_result,
@@ -879,6 +1046,9 @@ impl<T: Transport> PrimaryStage<T> {
 
         if *in_flight {
             *in_flight = false;
+            if let Some(handle) = cancel.as_ref() {
+                handle.finish_current_step();
+            }
             let StepCompletion {
                 buf: returned_buf,
                 result,
@@ -935,13 +1105,46 @@ impl<T: Transport> PrimaryStage<T> {
         }
 
         if *moved >= *total {
+            if matches!(kind, MultiPieceKind::Write { .. })
+                && let Some(b) = buf.as_mut()
+            {
+                b.set_owned_filled(*moved);
+            }
             *final_result = Some(Ok(*moved));
             return Ok(Submitted::done());
         }
+        if self.shared.killing.load(Ordering::Acquire) {
+            return Err(StageError::Fatal("operation killed".into()));
+        }
+        if cancel.as_ref().is_some_and(CancelHandle::is_cancelled) {
+            if matches!(kind, MultiPieceKind::Write { .. })
+                && let Some(b) = buf.as_mut()
+            {
+                b.set_owned_filled(*moved);
+            }
+            *final_result = Some(Err(Cancelled::error(*moved)));
+            return Ok(Submitted::done());
+        }
+        let limit = match self.shared.remaining_limit(*deadline, *moved) {
+            Ok(limit) => limit,
+            Err(err) => {
+                if matches!(kind, MultiPieceKind::Write { .. })
+                    && let Some(b) = buf.as_mut()
+                {
+                    b.set_owned_filled(*moved);
+                }
+                *final_result = Some(Err(err));
+                return Ok(Submitted::done());
+            }
+        };
+
         let len = (*total - *moved).min(*piece_size);
         let op = next_piece_op(*kind, *moved, len);
         let taken_buf = buf.take().expect("MultiPiece buffer present before submit");
-        match self.shared.submit_stepped(op, taken_buf, *limit, slot, cx) {
+        match self
+            .shared
+            .submit_stepped(op, taken_buf, limit, slot, cancel.as_mut(), cx)
+        {
             Ok(()) => {
                 *in_flight = true;
                 Err(StageError::Held)
@@ -965,6 +1168,7 @@ impl<T: Transport> PrimaryStage<T> {
     fn run_open_parent(
         &self,
         workflow: &mut Workflow,
+        cancel: &mut Option<CancelHandle>,
         cx: &StageCx<'_, dyn Timeline>,
     ) -> Result<Submitted, StageError> {
         let Workflow::RenameDurable {
@@ -983,6 +1187,9 @@ impl<T: Transport> PrimaryStage<T> {
         if *in_flight {
             *in_flight = false;
             *open_parent_in_flight = false;
+            if let Some(handle) = cancel.as_ref() {
+                handle.finish_current_step();
+            }
             let StepCompletion { result, .. } = slot
                 .take()
                 .expect("gate release follows StepResultCell::write");
@@ -1002,13 +1209,25 @@ impl<T: Transport> PrimaryStage<T> {
             };
         }
 
+        if self.shared.killing.load(Ordering::Acquire) {
+            return Err(StageError::Fatal("operation killed".into()));
+        }
+        if cancel.as_ref().is_some_and(CancelHandle::is_cancelled) {
+            *error = Some(Cancelled::error(0));
+            return Err(StageError::Fatal("operation cancelled".into()));
+        }
+
         let op = PrimitiveOp::OpenParentDir {
             path: parent.clone(),
         };
-        match self
-            .shared
-            .submit_stepped(op, IoBuf::default().into(), None, slot, cx)
-        {
+        match self.shared.submit_stepped(
+            op,
+            IoBuf::default().into(),
+            None,
+            slot,
+            cancel.as_mut(),
+            cx,
+        ) {
             Ok(()) => {
                 *in_flight = true;
                 *open_parent_in_flight = true;
@@ -1026,6 +1245,7 @@ impl<T: Transport> PrimaryStage<T> {
     fn run_create_dir_all(
         &self,
         workflow: &mut Workflow,
+        cancel: &mut Option<CancelHandle>,
         cx: &StageCx<'_, dyn Timeline>,
     ) -> Result<Submitted, StageError> {
         let Workflow::CreateDirAll {
@@ -1046,6 +1266,9 @@ impl<T: Transport> PrimaryStage<T> {
         if *in_flight {
             *in_flight = false;
             *verify_open_in_flight = false;
+            if let Some(handle) = cancel.as_ref() {
+                handle.finish_current_step();
+            }
             let StepCompletion { result, .. } = slot
                 .take()
                 .expect("gate release follows StepResultCell::write");
@@ -1125,6 +1348,19 @@ impl<T: Transport> PrimaryStage<T> {
             }
         }
 
+        if !matches!(phase, CreateDirPhase::CloseVerify(_)) {
+            if self.shared.killing.load(Ordering::Acquire) {
+                return Err(StageError::Fatal("operation killed".into()));
+            }
+            if cancel.as_ref().is_some_and(CancelHandle::is_cancelled) {
+                if let Some(fd) = verify_fd.take() {
+                    self.shared.close_fd_sync(fd);
+                }
+                *final_result = Some(Err(Cancelled::error(0)));
+                return Ok(Submitted::done());
+            }
+        }
+
         let mut closing_verify_fd = None;
         let op = match *phase {
             CreateDirPhase::Mkdir => {
@@ -1146,9 +1382,14 @@ impl<T: Transport> PrimaryStage<T> {
             }
         };
         let is_verify_open = matches!(phase, CreateDirPhase::VerifyDir);
+        let step_cancel = if matches!(phase, CreateDirPhase::CloseVerify(_)) {
+            None
+        } else {
+            cancel.as_mut()
+        };
         match self
             .shared
-            .submit_stepped(op, IoBuf::default().into(), None, slot, cx)
+            .submit_stepped(op, IoBuf::default().into(), None, slot, step_cancel, cx)
         {
             Ok(()) => {
                 *in_flight = true;
@@ -1174,6 +1415,7 @@ impl<T: Transport> PrimaryStage<T> {
     fn run_list_dir(
         &self,
         workflow: &mut Workflow,
+        cancel: &mut Option<CancelHandle>,
         cx: &StageCx<'_, dyn Timeline>,
     ) -> Result<Submitted, StageError> {
         let Workflow::ListDir {
@@ -1193,6 +1435,9 @@ impl<T: Transport> PrimaryStage<T> {
         if *in_flight {
             *in_flight = false;
             *open_dir_in_flight = false;
+            if let Some(handle) = cancel.as_ref() {
+                handle.finish_current_step();
+            }
             let StepCompletion { result, .. } = slot
                 .take()
                 .expect("gate release follows StepResultCell::write");
@@ -1242,6 +1487,20 @@ impl<T: Transport> PrimaryStage<T> {
             }
         }
 
+        if !matches!(phase, ListDirPhase::CloseDir) {
+            if self.shared.killing.load(Ordering::Acquire) {
+                return Err(StageError::Fatal("operation killed".into()));
+            }
+            if cancel.as_ref().is_some_and(CancelHandle::is_cancelled) {
+                *final_result = Some(Err(Cancelled::error(0)));
+                if dir_fd.is_some() {
+                    *phase = ListDirPhase::CloseDir;
+                } else {
+                    return Ok(Submitted::done());
+                }
+            }
+        }
+
         let mut closing_dir_fd = None;
         let op = match phase {
             ListDirPhase::OpenDir => PrimitiveOp::OpenDir { path: path.clone() },
@@ -1256,9 +1515,14 @@ impl<T: Transport> PrimaryStage<T> {
             }
         };
         let is_open_dir = matches!(phase, ListDirPhase::OpenDir);
+        let step_cancel = if matches!(phase, ListDirPhase::CloseDir) {
+            None
+        } else {
+            cancel.as_mut()
+        };
         match self
             .shared
-            .submit_stepped(op, IoBuf::default().into(), None, slot, cx)
+            .submit_stepped(op, IoBuf::default().into(), None, slot, step_cancel, cx)
         {
             Ok(()) => {
                 *in_flight = true;
@@ -1283,7 +1547,11 @@ impl<T: Transport> PrimaryStage<T> {
         }
     }
 
-    fn run_blocking(&self, workflow: &mut Workflow) -> Result<Submitted, StageError> {
+    fn run_blocking(
+        &self,
+        workflow: &mut Workflow,
+        cancel: &mut Option<CancelHandle>,
+    ) -> Result<Submitted, StageError> {
         let Workflow::BlockingOp {
             kind,
             buf,
@@ -1293,6 +1561,26 @@ impl<T: Transport> PrimaryStage<T> {
             unreachable!();
         };
 
+        if self.shared.killing.load(Ordering::Acquire) {
+            return Err(StageError::Fatal("operation killed".into()));
+        }
+        if cancel.as_ref().is_some_and(CancelHandle::is_cancelled) {
+            let moved = match kind {
+                BlockingOpKind::Read { moved, .. } => *moved,
+                BlockingOpKind::Write { moved, .. } => {
+                    if let Some(b) = buf.as_mut() {
+                        b.set_owned_filled(*moved);
+                    }
+                    *moved
+                }
+                BlockingOpKind::Open { .. }
+                | BlockingOpKind::Ftruncate { .. }
+                | BlockingOpKind::Single { .. } => 0,
+            };
+            *final_result = Some(Err(Cancelled::error(moved)));
+            return Ok(Submitted::done());
+        }
+
         match kind {
             BlockingOpKind::Read {
                 file,
@@ -1301,6 +1589,10 @@ impl<T: Transport> PrimaryStage<T> {
                 total,
                 moved,
             } => {
+                if *moved >= *total {
+                    *final_result = Some(Ok(StepOutcome::Bytes(*moved)));
+                    return Ok(Submitted::done());
+                }
                 let len = (*total - *moved).min(*piece_size);
                 let op = PrimitiveOp::ReadPiece {
                     file: *file,
@@ -1347,6 +1639,13 @@ impl<T: Transport> PrimaryStage<T> {
                 total,
                 moved,
             } => {
+                if *moved >= *total {
+                    if let Some(b) = buf.as_mut() {
+                        b.set_owned_filled(*moved);
+                    }
+                    *final_result = Some(Ok(StepOutcome::Bytes(*moved)));
+                    return Ok(Submitted::done());
+                }
                 let len = (*total - *moved).min(*piece_size);
                 let op = PrimitiveOp::WritePiece {
                     file: *file,
@@ -1478,6 +1777,7 @@ impl<T: Transport> PrimaryStage<T> {
     fn run_handle_join(
         &self,
         workflow: &mut Workflow,
+        cancel: &mut Option<CancelHandle>,
         cx: &StageCx<'_, dyn Timeline>,
     ) -> Result<Submitted, StageError> {
         let Workflow::HandleJoinWait {
@@ -1493,6 +1793,9 @@ impl<T: Transport> PrimaryStage<T> {
 
         if *in_flight {
             *in_flight = false;
+            if let Some(cancel_handle) = cancel.as_ref() {
+                cancel_handle.finish_current_step();
+            }
             let StepCompletion { result, .. } = slot
                 .take()
                 .expect("gate release follows StepResultCell::write");
@@ -1503,12 +1806,12 @@ impl<T: Transport> PrimaryStage<T> {
                             op: Some(next.op),
                             buf: Some(next.buf),
                             kind: next.kind,
-                            limit: next.limit,
+                            deadline: next.deadline,
                             slot: StepResultCell::new(),
                             in_flight: false,
                             final_result: None,
                         };
-                        return self.run_direct_retry(workflow, cx);
+                        return self.run_direct_retry(workflow, cancel, cx);
                     }
                     *final_result = Some(Ok(StepOutcome::Unit));
                     return Ok(Submitted::done());
@@ -1524,11 +1827,23 @@ impl<T: Transport> PrimaryStage<T> {
             }
         }
 
+        if self.shared.killing.load(Ordering::Acquire) {
+            return Err(StageError::Fatal("operation killed".into()));
+        }
+        if cancel.as_ref().is_some_and(CancelHandle::is_cancelled) {
+            *final_result = Some(Err(Cancelled::error(0)));
+            return Ok(Submitted::done());
+        }
+
         let op = PrimitiveOp::JoinHandle { handle: *handle };
-        match self
-            .shared
-            .submit_stepped(op, IoBuf::default().into(), None, slot, cx)
-        {
+        match self.shared.submit_stepped(
+            op,
+            IoBuf::default().into(),
+            None,
+            slot,
+            cancel.as_mut(),
+            cx,
+        ) {
             Ok(()) => {
                 *in_flight = true;
                 Err(StageError::Held)
@@ -1541,11 +1856,15 @@ impl<T: Transport> PrimaryStage<T> {
         }
     }
 
-    fn run_win_pool(&self, workflow: &mut Workflow) -> Result<Submitted, StageError> {
+    fn run_win_pool(
+        &self,
+        workflow: &mut Workflow,
+        cancel: &mut Option<CancelHandle>,
+    ) -> Result<Submitted, StageError> {
         let Workflow::WinPool {
             kind,
             buf,
-            limit,
+            deadline,
             slot,
             submitted,
             final_result,
@@ -1557,8 +1876,24 @@ impl<T: Transport> PrimaryStage<T> {
         if *submitted {
             return Ok(Submitted::done());
         }
+        if self.shared.killing.load(Ordering::Acquire) {
+            return Err(StageError::Fatal("operation killed".into()));
+        }
+        if cancel.as_ref().is_some_and(CancelHandle::is_cancelled) {
+            *final_result = Some(Err(Cancelled::error(0)));
+            return Ok(Submitted::done());
+        }
+        let limit = match self.shared.remaining_limit(*deadline, 0) {
+            Ok(limit) => limit,
+            Err(err) => {
+                *final_result = Some(Err(err));
+                return Ok(Submitted::done());
+            }
+        };
+
         let taken_kind = kind.take().expect("WinPool kind present before submit");
         let taken_buf = buf.take().expect("WinPool buf present before submit");
+        let binder = cancel.as_mut().map(CancelHandle::begin_bind);
         let (completion, fire) = HostCompletion::new();
         let target = CompletionTarget::Host {
             slot: slot.clone(),
@@ -1568,10 +1903,13 @@ impl<T: Transport> PrimaryStage<T> {
         match self
             .shared
             .transport
-            .try_submit_primitive(op, taken_buf, *limit, target)
+            .try_submit_primitive(op, taken_buf, limit, target)
         {
-            Ok(_) => {
+            Ok(transport_id) => {
                 *submitted = true;
+                if let Some(binder) = binder {
+                    binder.bind(transport_id, &*self.shared.transport);
+                }
                 Ok(Submitted {
                     marker: None,
                     completion: Some(completion),
@@ -1616,6 +1954,9 @@ impl<T: Transport> Stage<IoQuantum, dyn Timeline> for RenameStage<T> {
             .state
             .try_claim()
             .expect("stage runs are serialized per quantum");
+        let QuantumState {
+            workflow, cancel, ..
+        } = &mut *state;
         let Workflow::RenameDurable {
             from,
             to,
@@ -1623,13 +1964,16 @@ impl<T: Transport> Stage<IoQuantum, dyn Timeline> for RenameStage<T> {
             in_flight,
             error,
             ..
-        } = &mut state.workflow
+        } = workflow
         else {
             return Ok(Submitted::done());
         };
 
         if *in_flight {
             *in_flight = false;
+            if let Some(handle) = cancel.as_ref() {
+                handle.finish_current_step();
+            }
             let StepCompletion { result, .. } = slot
                 .take()
                 .expect("gate release follows StepResultCell::write");
@@ -1646,14 +1990,26 @@ impl<T: Transport> Stage<IoQuantum, dyn Timeline> for RenameStage<T> {
             };
         }
 
+        if self.shared.killing.load(Ordering::Acquire) {
+            return Err(StageError::Fatal("operation killed".into()));
+        }
+        if cancel.as_ref().is_some_and(CancelHandle::is_cancelled) {
+            *error = Some(Cancelled::error(0));
+            return Err(StageError::Fatal("operation cancelled".into()));
+        }
+
         let op = PrimitiveOp::Rename {
             from: from.clone(),
             to: to.clone(),
         };
-        match self
-            .shared
-            .submit_stepped(op, IoBuf::default().into(), None, slot, cx)
-        {
+        match self.shared.submit_stepped(
+            op,
+            IoBuf::default().into(),
+            None,
+            slot,
+            cancel.as_mut(),
+            cx,
+        ) {
             Ok(()) => {
                 *in_flight = true;
                 Err(StageError::Held)
@@ -1682,19 +2038,25 @@ impl<T: Transport> Stage<IoQuantum, dyn Timeline> for SyncParentStage<T> {
             .state
             .try_claim()
             .expect("stage runs are serialized per quantum");
+        let QuantumState {
+            workflow, cancel, ..
+        } = &mut *state;
         let Workflow::RenameDurable {
             parent_fd,
             slot,
             in_flight,
             error,
             ..
-        } = &mut state.workflow
+        } = workflow
         else {
             return Ok(Submitted::done());
         };
 
         if *in_flight {
             *in_flight = false;
+            if let Some(handle) = cancel.as_ref() {
+                handle.finish_current_step();
+            }
             let StepCompletion { result, .. } = slot
                 .take()
                 .expect("gate release follows StepResultCell::write");
@@ -1711,12 +2073,24 @@ impl<T: Transport> Stage<IoQuantum, dyn Timeline> for SyncParentStage<T> {
             };
         }
 
+        if self.shared.killing.load(Ordering::Acquire) {
+            return Err(StageError::Fatal("operation killed".into()));
+        }
+        if cancel.as_ref().is_some_and(CancelHandle::is_cancelled) {
+            *error = Some(Cancelled::error(0));
+            return Err(StageError::Fatal("operation cancelled".into()));
+        }
+
         let dir_fd = parent_fd.expect("OpenParent succeeded before SyncParent");
         let op = PrimitiveOp::SyncDir { dir_fd };
-        match self
-            .shared
-            .submit_stepped(op, IoBuf::default().into(), None, slot, cx)
-        {
+        match self.shared.submit_stepped(
+            op,
+            IoBuf::default().into(),
+            None,
+            slot,
+            cancel.as_mut(),
+            cx,
+        ) {
             Ok(()) => {
                 *in_flight = true;
                 Err(StageError::Held)
@@ -1780,7 +2154,7 @@ impl<T: Transport> Stage<IoQuantum, dyn Timeline> for CloseParentStage<T> {
         let op = PrimitiveOp::CloseFd { fd };
         match self
             .shared
-            .submit_stepped(op, IoBuf::default().into(), None, slot, cx)
+            .submit_stepped(op, IoBuf::default().into(), None, slot, None, cx)
         {
             Ok(()) => {
                 *in_flight = true;
@@ -1817,7 +2191,12 @@ fn retire_quantum<T: Transport>(
     quantum: IoQuantum,
     outcome: QuantumOutcome,
 ) {
-    let QuantumState { workflow, then } = quantum.state.into_inner();
+    let QuantumState {
+        workflow,
+        then,
+        cancel,
+    } = quantum.state.into_inner();
+    drop(cancel);
     let Some(then) = then else {
         shared.finish_pending(1);
         return;
@@ -1839,7 +2218,7 @@ fn retire_quantum<T: Transport>(
         _ => {}
     }
 
-    if matches!(outcome, QuantumOutcome::Killed) {
+    if matches!(outcome, QuantumOutcome::Killed) || shared.killing.load(Ordering::Acquire) {
         drop(then);
         drop(workflow);
         shared.finish_pending(1);
@@ -1938,12 +2317,18 @@ fn retire_quantum<T: Transport>(
             final_result,
             ..
         } => {
+            let slot_completion = slot.take();
             let (returned_buf, result) = if let Some(res) = final_result {
-                (buf, res)
-            } else if let Some(StepCompletion { buf: b, result }) = slot.take() {
-                (b.or(buf), result)
+                let recovered = slot_completion.and_then(|c| c.buf).or(buf);
+                (recovered, res)
+            } else if matches!(outcome, QuantumOutcome::Completed) {
+                match slot_completion {
+                    Some(StepCompletion { buf: b, result }) => (b.or(buf), result),
+                    None => (buf, Err(outcome_error(&outcome))),
+                }
             } else {
-                (buf, Err(outcome_error(&outcome)))
+                let recovered = slot_completion.and_then(|c| c.buf).or(buf);
+                (recovered, Err(outcome_error(&outcome)))
             };
             conclude_step(
                 returned_buf.unwrap_or_else(|| IoBuf::default().into()),
@@ -2026,26 +2411,39 @@ impl<T: Transport> IoStageEngine<T> {
             LanePool::new(timelines)
                 .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?,
         );
+        let partition_count = attached.map_or(1, |(_, partitions)| partitions.get());
         let pacing = if options.poll_pacing_base.is_zero() && options.poll_pacing_max.is_zero() {
             None
         } else {
-            Some(
-                KeyPacing::with_windows(options.poll_pacing_base, options.poll_pacing_max)
-                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?,
-            )
+            let mut slots = Vec::with_capacity(partition_count);
+            for _ in 0..partition_count {
+                slots.push(
+                    KeyPacing::with_windows(options.poll_pacing_base, options.poll_pacing_max)
+                        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?,
+                );
+            }
+            Some(slots.into_boxed_slice())
         };
+        let cancel_slots = (options.max_ops_per_slab as usize)
+            .saturating_mul(options.max_rings.max(1))
+            .clamp(1024, 1 << 20);
         let queue = MpscQueue::<FrameBox>::with_pool(options.work_pool_chunk_size, 2);
         let shared = Arc::new(StageEngineShared {
             transport,
             clock: options.clock.clone(),
             open_backoff_base: options.open_backoff_base,
             open_backoff_max: options.open_backoff_max,
+            cancel_table: CancelTable::new(cancel_slots),
             pending: AtomicUsize::new(0),
+            direct_in_flight: AtomicUsize::new(0),
             unreaped: AtomicUsize::new(0),
             events: AtomicU64::new(0),
             panicked: AtomicUsize::new(0),
             closing: AtomicBool::new(false),
+            killing: AtomicBool::new(false),
+            kill_dispatched: AtomicBool::new(false),
             forced_closed: AtomicBool::new(false),
+            give_up_needed: AtomicBool::new(false),
             graph_completed: AtomicBool::new(false),
             pacing,
             completed_producer: queue.producer(),
@@ -2151,27 +2549,35 @@ impl<T: Transport> IoStageEngine<T> {
 
     /// Starts a staged I/O quantum directly on the underlying `StageGraph`.
     ///
-    /// Returns `Err(quantum)` untouched if the engine is closing or closed.
+    /// Returns `Err(quantum)` untouched if the engine is closing, closed, or its operation table
+    /// is full.
     #[allow(
         clippy::result_large_err,
         reason = "returns caller's IoQuantum untouched on refusal without heap allocation"
     )]
     pub(crate) fn start_quantum(
         &self,
-        quantum: IoQuantum,
+        mut quantum: IoQuantum,
         hash: Option<u64>,
-    ) -> Result<(), IoQuantum> {
+    ) -> Result<OpId, IoQuantum> {
         if self.shared.closing.load(Ordering::Acquire) {
             return Err(quantum);
         }
         self.shared.pending.fetch_add(1, Ordering::SeqCst);
+        let Some((op_id, cancel)) = self.shared.cancel_table.alloc() else {
+            self.shared.finish_pending(1);
+            return Err(quantum);
+        };
         if self.shared.closing.load(Ordering::SeqCst) {
+            drop(cancel);
             self.shared.finish_pending(1);
             return Err(quantum);
         }
+        quantum.set_cancel(cancel);
         match self.graph.start(quantum, [], hash) {
-            Ok(_ref) => Ok(()),
-            Err(start_err) => {
+            Ok(_) => Ok(op_id),
+            Err(mut start_err) => {
+                start_err.quantum.clear_cancel();
                 self.shared.finish_pending(1);
                 Err(start_err.quantum)
             }
@@ -2201,7 +2607,19 @@ impl<T: Transport> IoStageEngine<T> {
             });
         }
         self.shared.pending.fetch_add(1, Ordering::SeqCst);
+        self.shared.direct_in_flight.fetch_add(1, Ordering::SeqCst);
+        let Some((op_id, mut cancel)) = self.shared.cancel_table.alloc() else {
+            self.shared.finish_direct_in_flight(1);
+            self.shared.finish_pending(1);
+            return Err(SubmitRefused {
+                error: io::Error::other("operation table is full"),
+                buf,
+                then,
+            });
+        };
         if self.shared.closing.load(Ordering::SeqCst) {
+            drop(cancel);
+            self.shared.finish_direct_in_flight(1);
             self.shared.finish_pending(1);
             return Err(SubmitRefused {
                 error: io::Error::other("this AsyncIo is complete"),
@@ -2210,33 +2628,47 @@ impl<T: Transport> IoStageEngine<T> {
             });
         }
 
+        let deadline = limit.map(|d| self.shared.clock.now() + d);
+        let binder = cancel.begin_bind();
         let target = CompletionTarget::Direct(DirectCompletion {
             then,
             kind,
-            limit,
+            deadline,
             hash,
+            cancel: Some(cancel),
         });
         match self
             .shared
             .transport
             .try_submit_primitive(op, buf, limit, target)
         {
-            Ok(id) => {
+            Ok(transport_id) => {
                 self.shared.note_submitted_to_transport();
-                Ok(DirectSubmitResult::Direct(id))
+                binder.bind(transport_id, &*self.shared.transport);
+                Ok(DirectSubmitResult::Direct(op_id))
             }
             Err(SubmitPrimitiveError::Busy {
                 op,
                 buf,
                 target: CompletionTarget::Direct(direct),
             }) => {
-                let quantum =
-                    IoQuantum::direct_retry(op, buf, direct.kind, direct.limit, direct.then);
-                match self.graph.start(quantum, [], direct.hash) {
-                    Ok(_ref) => Ok(DirectSubmitResult::Promoted),
+                drop(binder);
+                let quantum = IoQuantum::direct_retry(
+                    op,
+                    buf,
+                    direct.kind,
+                    direct.deadline,
+                    direct.then,
+                    direct.cancel,
+                );
+                let started = self.graph.start(quantum, [], direct.hash);
+                self.shared.finish_direct_in_flight(1);
+                match started {
+                    Ok(_) => Ok(DirectSubmitResult::Promoted(op_id)),
                     Err(start_err) => {
                         self.shared.finish_pending(1);
-                        let QuantumState { workflow, then } = start_err.quantum.state.into_inner();
+                        let QuantumState { workflow, then, .. } =
+                            start_err.quantum.state.into_inner();
                         let buf = match workflow {
                             Workflow::DirectRetry { buf, .. } => {
                                 buf.unwrap_or_else(|| IoBuf::default().into())
@@ -2257,6 +2689,8 @@ impl<T: Transport> IoStageEngine<T> {
                 target: CompletionTarget::Direct(direct),
                 ..
             }) => {
+                drop(binder);
+                self.shared.finish_direct_in_flight(1);
                 self.shared.finish_pending(1);
                 Err(SubmitRefused {
                     error,
@@ -2266,6 +2700,12 @@ impl<T: Transport> IoStageEngine<T> {
             }
             Err(_) => unreachable!("submit_direct always passes CompletionTarget::Direct"),
         }
+    }
+
+    /// Requests cancellation of `id` across direct submission, `Busy` promotion, and multi-piece
+    /// continuations. Never blocks; ignores stale or foreign ids.
+    pub(crate) fn cancel(&self, id: OpId) {
+        self.shared.cancel_table.cancel(id, &*self.shared.transport);
     }
 
     /// Operations in flight (direct ops, live stage quanta, and un-handed-out retired frames).
@@ -2302,11 +2742,29 @@ impl<T: Transport> IoStageEngine<T> {
         let mut handed = 0u64;
         let mut stopped = false;
         if let Some(mut ready) = self.shared.completed_consumer.try_enter() {
-            let mut finished = 0usize;
+            struct PullGracefulGuard<'a, T: Transport> {
+                shared: &'a StageEngineShared<T>,
+                armed: bool,
+            }
+            impl<T: Transport> Drop for PullGracefulGuard<'_, T> {
+                fn drop(&mut self) {
+                    if self.armed {
+                        self.shared.try_finish_graceful();
+                    }
+                }
+            }
+            let mut need_graceful = false;
+            let mut graceful_guard = PullGracefulGuard {
+                shared: &self.shared,
+                armed: false,
+            };
             handed = ready.drain_while(
                 |frame| {
-                    finished += 1;
-                    self.shared.pending.fetch_sub(1, Ordering::AcqRel);
+                    let prev = self.shared.pending.fetch_sub(1, Ordering::SeqCst);
+                    if prev == 1 && self.shared.closing.load(Ordering::SeqCst) {
+                        need_graceful = true;
+                        graceful_guard.armed = true;
+                    }
                     consumer(frame);
                 },
                 |frame| {
@@ -2319,11 +2777,30 @@ impl<T: Transport> IoStageEngine<T> {
                 },
                 demand,
             );
+            let forced = self.shared.forced_closed.load(Ordering::SeqCst);
+            let mut given_up = 0usize;
+            if forced {
+                let dead_letters = self.shared.dead_letters.as_ref();
+                ready.drain_all(|frame| {
+                    given_up += 1;
+                    give_up(frame, dead_letters);
+                });
+            }
             ready.release_seq_cst();
-            if finished > 0 && self.shared.closing.load(Ordering::SeqCst) {
+            if given_up > 0 {
+                let prev = self.shared.pending.fetch_sub(given_up, Ordering::SeqCst);
+                if prev == given_up && self.shared.closing.load(Ordering::SeqCst) {
+                    need_graceful = true;
+                }
+            }
+            graceful_guard.armed = false;
+            if need_graceful {
                 self.shared.try_finish_graceful();
             }
-            if self.shared.forced_closed.load(Ordering::SeqCst) {
+            if forced
+                || self.shared.forced_closed.load(Ordering::SeqCst)
+                || self.shared.give_up_needed.load(Ordering::SeqCst)
+            {
                 self.shared.drain_completed_give_up();
                 return handed;
             }
@@ -2354,18 +2831,16 @@ impl<T: Transport> IoStageEngine<T> {
         self.shared.drain_completed_give_up();
     }
 
-    /// Kills all running quanta and completes the graph once every live quantum retires cleanly
+    /// Cancels active direct operations and kills all running quanta, keeping work sources open
+    /// while direct operations drain and completing the graph once every live operation finishes
     /// (preserving DMA buffer holds until open gates or host completions release). Idempotent.
     pub(crate) fn kill_all_and_complete(&self) {
         self.shared.closing.store(true, Ordering::SeqCst);
-        self.graph.kill_all_and_complete();
-    }
-}
-
-fn map_graph_error(error: GraphError) -> io::Error {
-    match error {
-        GraphError::Closed => io::Error::other(error),
-        other => io::Error::new(io::ErrorKind::InvalidInput, other),
+        self.shared.killing.store(true, Ordering::SeqCst);
+        self.shared
+            .cancel_table
+            .cancel_all_active(&*self.shared.transport);
+        self.shared.try_finish_kill();
     }
 }
 

@@ -8,7 +8,7 @@
 //! | Platform | Engine | Module |
 //! |---|---|---|
 //! | Linux, Android | io_uring | `uring` |
-//! | Linux, Android, where the system refuses io_uring | positional calls (`pread`, `pwrite`, ...) made by the reap frame | `positional` |
+//! | Linux, Android, where the system refuses io_uring | positional calls (`pread`, `pwrite`, ...) run on a worker | `positional` |
 //! | Windows | IoRing for file reads and writes where the OS has a kernel ring, I/O completion ports for everything else | `win` |
 //!
 //! The feature `async-io` (default) builds the crate's contents; without it, or on a platform with no
@@ -42,13 +42,15 @@ use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::frames::{Frame, FrameBox, FrameHeader, TypedFrame};
-use euhedral_core::generics::{KeyPacing, LatticeReceiver, LatticeSource, SourceCell};
+use euhedral_core::frames::{Failure, Frame, FrameBox, FrameHeader, TypedFrame};
+use euhedral_core::generics::{
+    AlreadyAttached, DownstreamSlot, KeyPacing, LatticeReceiver, LatticeSource, SourceCell,
+};
 use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason};
 use euhedral_data_structures::pool::MAX_CAPACITY as MAX_POOL_CAPACITY;
 use euhedral_data_structures::queues::queue_utils::MAX_SIZE as MAX_QUEUE_SIZE;
@@ -493,10 +495,10 @@ impl Default for OpenSpec {
 pub enum IoBackend {
     /// Linux and Android io_uring: the kernel performs the I/O operations.
     IoUring = 0,
-    /// Linux and Android positional fallback (`pread`, `pwrite`, ...) executed by the reap frame
-    /// on a worker: used where the system refuses io_uring (for example, a container's default
-    /// seccomp profile, `kernel.io_uring_disabled`, or gVisor), or when
-    /// [`AsyncIoOptions::positional_io`] requests it.
+    /// Linux and Android positional fallback (`pread`, `pwrite`, ...) executed on a worker: used
+    /// where the system refuses io_uring (for example, a container's default seccomp profile,
+    /// `kernel.io_uring_disabled`, or gVisor), or when [`AsyncIoOptions::positional_io`] requests
+    /// it.
     Positional = 1,
     /// Windows I/O completion ports for all file and socket operations (with open, rename, and
     /// file length on the OS thread pool): used when the OS lacks a kernel IoRing for file reads
@@ -551,9 +553,9 @@ pub struct AsyncIoOptions {
     /// On Windows, use IoRing for file reads and writes where the OS has a kernel ring (Windows 11 22H2 and
     /// later, which has file reads and writes); `false` forces completion ports everywhere. Ignored on other platforms.
     pub windows_ioring: bool,
-    /// On Linux and Android, run on the positional engine (`pread`, `pwrite` and the like, made by the reap
-    /// frame) even where io_uring works. Without it, the positional engine is used only where the system
-    /// refuses io_uring. Ignored on other platforms.
+    /// On Linux and Android, run on the positional engine (`pread`, `pwrite` and the like, run on
+    /// a worker) even where io_uring works. Without it, the positional engine is used only where
+    /// the system refuses io_uring. Ignored on other platforms.
     pub positional_io: bool,
     /// The most bytes one piece of a read moves, from 1 to [`MAX_PIECE`]: a read longer than that
     /// goes as several pieces, one after another, each piece's completion submitting the next.
@@ -1820,7 +1822,7 @@ type Platform = win::Engine;
 /// source.
 ///
 /// The engine is io_uring on Linux and Android, or, where the system refuses io_uring (or
-/// [`AsyncIoOptions::positional_io`] asks for it), positional calls made by the reap frame. On
+/// [`AsyncIoOptions::positional_io`] asks for it), positional calls run on a worker. On
 /// Windows it is IoRing for file reads and writes where the OS has a kernel ring, and I/O
 /// completion ports for everything else (sockets, accept, connect, and files without a ring); open
 /// and rename run on the OS thread pool, the one place this crate uses threads it did not create,
@@ -1830,7 +1832,7 @@ type Platform = win::Engine;
 /// only submitter); completions are reaped by the lattice's polls, one poll at a time. A read or
 /// write is complete when all its bytes moved (a short one is resubmitted for the rest by the poll
 /// that reaped it) or it failed. One send per connection is in flight at a time (the caller's
-/// ordered lane ensures it), so bytes keep their order.
+/// ordered stream ensures it), so bytes keep their order.
 ///
 /// - **A read** completes with `Ok(n)`: `n` is the buffer's length, or less if the file ended
 ///   after some bytes (`filled` = `n`); a read that finds no bytes at all (at or past the end)
@@ -1915,6 +1917,8 @@ struct IoShared {
     closing: AtomicBool,
     /// Set by `complete()` or `Drop` (forced shutdown): suppresses further delivery.
     forced_closed: AtomicBool,
+    /// Dekker re-drain flag so a frame offered concurrently with `complete()` is never stranded.
+    give_up_needed: AtomicBool,
     /// Set once the underlying `StageGraph` has been completed.
     graph_completed: AtomicBool,
     /// Optional blind-poll pacing (`None` when both poll pacing windows are zero).
@@ -1925,6 +1929,9 @@ struct IoShared {
     /// drains them.
     completed_producer: Producer<FrameBox, Multi>,
     completed_consumer: SourceCell<Consumer<FrameBox, Single>>,
+    /// Compatibility downstream slot for unattached `AsyncIo` registered directly via
+    /// `LatticeSource` (`lattice.add_upstream(io.clone())`).
+    compat_downstream: DownstreamSlot,
     /// Where forced `complete()` or `Drop` sends alive frames not yet handed out.
     dead_letters: Option<DeadLetterHandle>,
     /// Weak reference to the owning `StageGraph` so graceful completion closes work sources once
@@ -1961,7 +1968,7 @@ impl Drop for Uncount<'_> {
             return;
         }
         self.shared.unreaped.fetch_sub(1, Ordering::AcqRel);
-        let prev = self.shared.pending.fetch_sub(1, Ordering::AcqRel);
+        let prev = self.shared.pending.fetch_sub(1, Ordering::SeqCst);
         if prev == 1 && self.shared.closing.load(Ordering::SeqCst) {
             self.shared.try_finish_graceful();
         }
@@ -1987,23 +1994,33 @@ impl IoShared {
         if !self.closing.load(Ordering::SeqCst) || self.pending.load(Ordering::SeqCst) != 0 {
             return;
         }
-        if !self.graph_completed.swap(true, Ordering::AcqRel)
-            && let Some(graph) = self.graph.get().and_then(Weak::upgrade)
-        {
-            graph.complete_gracefully();
+        if !self.graph_completed.swap(true, Ordering::AcqRel) {
+            if let Some(graph) = self.graph.get().and_then(Weak::upgrade) {
+                graph.complete_gracefully();
+            }
+            self.compat_downstream.complete();
         }
     }
 
     fn drain_completed_give_up(&self) {
-        if let Some(mut ready) = self.completed_consumer.try_enter() {
+        self.give_up_needed.store(true, Ordering::SeqCst);
+        loop {
+            let Some(mut ready) = self.completed_consumer.try_enter() else {
+                return;
+            };
+            self.give_up_needed.store(false, Ordering::SeqCst);
             let dead_letters = self.dead_letters.as_ref();
             let mut drained = 0usize;
             ready.drain_all(|frame| {
                 drained += 1;
                 give_up(frame, dead_letters);
             });
+            ready.release_seq_cst();
             if drained > 0 {
-                self.pending.fetch_sub(drained, Ordering::AcqRel);
+                self.pending.fetch_sub(drained, Ordering::SeqCst);
+            }
+            if !self.give_up_needed.load(Ordering::SeqCst) {
+                return;
             }
         }
     }
@@ -2033,12 +2050,15 @@ impl IoShared {
             }
             ready.release_seq_cst();
             if finished > 0 {
-                let prev = self.pending.fetch_sub(finished, Ordering::AcqRel);
+                let prev = self.pending.fetch_sub(finished, Ordering::SeqCst);
                 if prev == finished && self.closing.load(Ordering::SeqCst) {
                     self.try_finish_graceful();
                 }
             }
-            if forced || self.forced_closed.load(Ordering::SeqCst) {
+            if forced
+                || self.forced_closed.load(Ordering::SeqCst)
+                || self.give_up_needed.load(Ordering::SeqCst)
+            {
                 self.drain_completed_give_up();
                 return;
             }
@@ -2097,7 +2117,7 @@ impl IoShared {
             self.unreaped.fetch_sub(reaped, Ordering::AcqRel);
         }
         if finished_pending > 0 {
-            let prev = self.pending.fetch_sub(finished_pending, Ordering::AcqRel);
+            let prev = self.pending.fetch_sub(finished_pending, Ordering::SeqCst);
             if prev == finished_pending && self.closing.load(Ordering::SeqCst) {
                 self.try_finish_graceful();
             }
@@ -2483,7 +2503,7 @@ fn owned_sock(raw: usize) -> OwnedSock {
     unsafe { OwnedSock::from_raw_socket(raw as std::os::windows::io::RawSocket) }
 }
 
-fn map_graph_error(error: GraphError) -> io::Error {
+pub(crate) fn map_graph_error(error: GraphError) -> io::Error {
     match error {
         GraphError::Closed => io::Error::other(error),
         other => io::Error::new(io::ErrorKind::InvalidInput, other),
@@ -2564,6 +2584,7 @@ impl AsyncIo {
         self.shared.forced_closed.store(true, Ordering::SeqCst);
         self.shared.graph_completed.store(true, Ordering::Release);
         self.graph.complete();
+        self.shared.compat_downstream.complete();
         self.shared.drain_completed_give_up();
     }
 
@@ -2600,11 +2621,13 @@ impl AsyncIo {
             panicked: AtomicUsize::new(0),
             closing: AtomicBool::new(false),
             forced_closed: AtomicBool::new(false),
+            give_up_needed: AtomicBool::new(false),
             graph_completed: AtomicBool::new(false),
             pacing,
             poll_gate: SourceCell::new(()),
             completed_producer: queue.producer(),
             completed_consumer: SourceCell::new(queue.consumer()),
+            compat_downstream: DownstreamSlot::new(),
             dead_letters: options.dead_letters.clone(),
             graph: OnceLock::new(),
         });
@@ -2709,12 +2732,15 @@ impl AsyncIo {
             let prev = self
                 .shared
                 .pending
-                .fetch_sub(lost_pending, Ordering::AcqRel);
+                .fetch_sub(lost_pending, Ordering::SeqCst);
             if prev == lost_pending && self.shared.closing.load(Ordering::SeqCst) {
                 self.shared.try_finish_graceful();
             }
         }
-        if self.shared.forced_closed.load(Ordering::SeqCst) {
+        fence(Ordering::SeqCst);
+        if self.shared.forced_closed.load(Ordering::SeqCst)
+            || self.shared.give_up_needed.load(Ordering::SeqCst)
+        {
             self.shared.drain_completed_give_up();
         }
         // The counts are done: a completion of no operation fails here, in a debug build, and leaves them right.
@@ -4121,9 +4147,13 @@ impl AsyncIo {
 
 impl LatticeSource for AsyncIo {
     fn add_downstream(self: Arc<Self>, downstream: Arc<dyn LatticeReceiver>) {
-        if let Some(source) = self.source() {
-            source.add_downstream(downstream);
+        if self.attached {
+            downstream.on_error(Failure::from(AlreadyAttached));
+            return;
         }
+        self.shared
+            .compat_downstream
+            .attach(self.clone(), downstream);
     }
 
     /// Hands up to `demand` already-reaped frames to `consumer`, stopping before the first frame
@@ -4141,10 +4171,29 @@ impl LatticeSource for AsyncIo {
         let mut handed = 0u64;
         let mut stopped = false;
         if let Some(mut ready) = self.shared.completed_consumer.try_enter() {
-            let mut finished = 0usize;
+            struct PullGracefulGuard<'a> {
+                shared: &'a IoShared,
+                armed: bool,
+            }
+            impl Drop for PullGracefulGuard<'_> {
+                fn drop(&mut self) {
+                    if self.armed {
+                        self.shared.try_finish_graceful();
+                    }
+                }
+            }
+            let mut need_graceful = false;
+            let mut graceful_guard = PullGracefulGuard {
+                shared: &self.shared,
+                armed: false,
+            };
             handed = ready.drain_while(
                 |frame| {
-                    finished += 1;
+                    let prev = self.shared.pending.fetch_sub(1, Ordering::SeqCst);
+                    if prev == 1 && self.shared.closing.load(Ordering::SeqCst) {
+                        need_graceful = true;
+                        graceful_guard.armed = true;
+                    }
                     consumer(frame);
                 },
                 |frame| {
@@ -4158,21 +4207,29 @@ impl LatticeSource for AsyncIo {
                 demand,
             );
             let forced = self.shared.forced_closed.load(Ordering::SeqCst);
+            let mut given_up = 0usize;
             if forced {
                 let dead_letters = self.shared.dead_letters.as_ref();
                 ready.drain_all(|frame| {
-                    finished += 1;
+                    given_up += 1;
                     give_up(frame, dead_letters);
                 });
             }
             ready.release_seq_cst();
-            if finished > 0 {
-                let prev = self.shared.pending.fetch_sub(finished, Ordering::AcqRel);
-                if prev == finished && self.shared.closing.load(Ordering::SeqCst) {
-                    self.shared.try_finish_graceful();
+            if given_up > 0 {
+                let prev = self.shared.pending.fetch_sub(given_up, Ordering::SeqCst);
+                if prev == given_up && self.shared.closing.load(Ordering::SeqCst) {
+                    need_graceful = true;
                 }
             }
-            if forced || self.shared.forced_closed.load(Ordering::SeqCst) {
+            graceful_guard.armed = false;
+            if need_graceful {
+                self.shared.try_finish_graceful();
+            }
+            if forced
+                || self.shared.forced_closed.load(Ordering::SeqCst)
+                || self.shared.give_up_needed.load(Ordering::SeqCst)
+            {
                 self.shared.drain_completed_give_up();
                 return handed;
             }
@@ -4186,14 +4243,28 @@ impl LatticeSource for AsyncIo {
         handed
     }
 
-    /// Drives the unattached `StageGraph`'s `WorkSource`, polling completions within `demand` and
-    /// pushing ready frames directly downstream. No-op when constructed with
-    /// [`attached`](Self::attached).
+    /// Polls completions within `demand` and pushes ready frames directly downstream. No-op when
+    /// constructed with [`attached`](Self::attached).
     fn request(&self, demand: u64) {
         if self.attached || demand == 0 || self.shared.forced_closed.load(Ordering::Acquire) {
             return;
         }
-        if let Some(source) = self.source() {
+        if let Some(receiver) = self.shared.compat_downstream.fast_receiver() {
+            let mut delivered = 0u64;
+            self.shared.run_readiness(demand, &mut |frame| {
+                delivered += 1;
+                receiver.push(frame);
+            });
+            if delivered < demand
+                && let Some(source) = self.source()
+            {
+                source.pull(
+                    &mut |frame| receiver.push(frame),
+                    &mut |_| false,
+                    demand - delivered,
+                );
+            }
+        } else if let Some(source) = self.source() {
             source.request(demand);
         }
     }
@@ -4205,6 +4276,7 @@ impl LatticeSource for AsyncIo {
 
     fn is_complete(&self) -> bool {
         self.shared.graph_completed.load(Ordering::Acquire)
+            || self.shared.compat_downstream.is_complete()
             || self.source().is_some_and(|source| source.is_complete())
     }
 }

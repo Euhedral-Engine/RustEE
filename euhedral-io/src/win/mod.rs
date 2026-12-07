@@ -668,8 +668,8 @@ struct Limit {
     slot: u32,
 }
 
-/// State that only the polling thread touches. The lattice runs one poll at a time (the reaper
-/// cell of `Front` admits one), so no claim is needed; a debug build checks it.
+/// State that only the polling thread touches. The lattice runs one poll at a time (`AsyncIo`'s
+/// poll gate admits one), so no claim is needed; a debug build checks it.
 struct PollOwned<T> {
     value: UnsafeCell<T>,
     #[cfg(debug_assertions)]

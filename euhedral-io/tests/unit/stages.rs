@@ -7,9 +7,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
+use euhedral_core::config::{FragmentConfig, IdlePolicy, LatticeConfig};
+use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::generics::{AbstractExecutor, LatticeReceiver, LatticeSource, LatticeTerminal};
-use euhedral_core::impls::DefaultExecutor;
+use euhedral_core::impls::{BaseCloneableObject, DefaultExecutor};
 use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason, IngestSink, QueueIngestSink};
 use euhedral_graph::testing::StepClock;
 use euhedral_graph::{Clock, Gate, HostFire, Timeline};
@@ -21,8 +23,8 @@ use crate::transport::{
     Transport, WinPoolOpKind,
 };
 use crate::{
-    AsyncIoOptions, Buf, DirEntry, DirEntryKind, IoBackend, IoBuf, IoDone, IoDoneVectored, OpId,
-    OpenSpec, OwnedSlice, Then, VectoredBuf,
+    AsyncIoOptions, Buf, Cancelled, DirEntry, DirEntryKind, IoBackend, IoBuf, IoDone,
+    IoDoneVectored, LimitPassed, OpId, OpenSpec, OwnedSlice, Then, VectoredBuf,
 };
 
 struct ResultFrame<T> {
@@ -126,6 +128,10 @@ struct FakeTransport {
     blocking_results: Mutex<VecDeque<BlockingStepResult>>,
     /// Recorded log of primitive operations submitted or run synchronously.
     log: Mutex<Vec<String>>,
+    /// Limits passed to each accepted `try_submit_primitive` call.
+    submitted_limits: Mutex<Vec<Option<Duration>>>,
+    /// Transport `OpId`s passed to `Transport::cancel`.
+    cancelled: Mutex<Vec<OpId>>,
     /// Fds closed (either through `CloseFd` primitive or synchronous `execute_blocking_step`).
     closed_fds: Mutex<Vec<usize>>,
     /// Number of `poll_partition` invocations.
@@ -143,9 +149,19 @@ impl FakeTransport {
             ready_stepped: Mutex::new(VecDeque::new()),
             blocking_results: Mutex::new(VecDeque::new()),
             log: Mutex::new(Vec::new()),
+            submitted_limits: Mutex::new(Vec::new()),
+            cancelled: Mutex::new(Vec::new()),
             closed_fds: Mutex::new(Vec::new()),
             poll_calls: AtomicUsize::new(0),
         })
+    }
+
+    fn submitted_limits(&self) -> Vec<Option<Duration>> {
+        self.submitted_limits.lock().unwrap().clone()
+    }
+
+    fn cancelled_ids(&self) -> Vec<OpId> {
+        self.cancelled.lock().unwrap().clone()
     }
 
     fn set_busy(&self, count: usize) {
@@ -291,6 +307,27 @@ impl FakeTransport {
         };
         drop(fire);
     }
+
+    /// Writes `result` into `slot` (including its `buf`) and then drops `HostFire` unfired.
+    fn write_slot_and_drop_next_host_unfired(&self, result: io::Result<StepOutcome>) {
+        let item = self
+            .in_flight
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("expected in-flight host op");
+        let InFlight::Host {
+            buf, slot, fire, ..
+        } = item
+        else {
+            panic!("expected InFlight::Host");
+        };
+        slot.write(StepCompletion {
+            buf: Some(buf),
+            result,
+        });
+        drop(fire);
+    }
 }
 
 fn op_label(op: &PrimitiveOp) -> String {
@@ -341,7 +378,7 @@ impl Transport for FakeTransport {
         &self,
         op: PrimitiveOp,
         buf: Buf,
-        _limit: Option<Duration>,
+        limit: Option<Duration>,
         target: CompletionTarget<'a>,
     ) -> Result<OpId, SubmitPrimitiveError<'a>> {
         let busy = self.busy_count.load(Ordering::Acquire);
@@ -350,6 +387,7 @@ impl Transport for FakeTransport {
             return Err(SubmitPrimitiveError::Busy { op, buf, target });
         }
         self.log.lock().unwrap().push(op_label(&op));
+        self.submitted_limits.lock().unwrap().push(limit);
         let token = self.next_id.fetch_add(1, Ordering::Relaxed);
         let id = OpId::new(1, 0, token);
         let entry = match target {
@@ -371,7 +409,9 @@ impl Transport for FakeTransport {
         Ok(id)
     }
 
-    fn cancel(&self, _id: OpId) {}
+    fn cancel(&self, id: OpId) {
+        self.cancelled.lock().unwrap().push(id);
+    }
 
     fn poll_partition(&self, _partition: usize, limit: u64, sink: &mut dyn PollEmit) -> usize {
         self.poll_calls.fetch_add(1, Ordering::Relaxed);
@@ -558,7 +598,7 @@ fn direct_busy_promotes_to_stage_graph_and_wakes_on_timeline_progress() {
             None,
         )
         .unwrap();
-    assert_eq!(res, DirectSubmitResult::Promoted);
+    assert!(matches!(res, DirectSubmitResult::Promoted(_)));
     assert_eq!(engine.live(), 1);
     assert_eq!(engine.pending(), 1);
 
@@ -1175,7 +1215,7 @@ fn handle_join_wait_and_win_pool_host_completion_work_deterministically() {
             }
             .into(),
             kind: DirectKind::SingleFills,
-            limit: None,
+            deadline: None,
         }),
         Then::Io(Box::new(|done| result_frame(401, done))),
     );
@@ -1321,7 +1361,6 @@ fn complete_gracefully_waits_for_direct_and_staged_ops_before_closing_source() {
 #[test]
 fn forced_complete_routes_stranded_alive_frames_to_dead_letters_without_do_finally() {
     struct NoFinalize {
-        id: u64,
         finalized: Arc<AtomicBool>,
     }
     impl Frame for NoFinalize {
@@ -1376,13 +1415,7 @@ fn forced_complete_routes_stranded_alive_frames_to_dead_letters_without_do_final
                 },
                 None,
                 Then::Unit(Box::new(move |_| {
-                    FrameBox::new(
-                        FrameHeader::new(601),
-                        NoFinalize {
-                            id: 601,
-                            finalized: f,
-                        },
-                    )
+                    FrameBox::new(FrameHeader::new(601), NoFinalize { finalized: f })
                 })),
             ),
             None,
@@ -1408,4 +1441,476 @@ fn forced_complete_routes_stranded_alive_frames_to_dead_letters_without_do_final
         vec![(601, DeadLetterReason::SourceDropped)]
     );
     assert!(!finalized.load(Ordering::Acquire));
+}
+
+#[test]
+fn cancel_works_across_direct_busy_promoted_and_multi_piece_ops() {
+    // 1. Direct in-flight op forwards cancel to transport.
+    {
+        let transport = FakeTransport::new();
+        let engine =
+            IoStageEngine::unattached(transport.clone(), &unpaced_options(Clock::wall())).unwrap();
+        let source = engine.source().expect("unattached source");
+        let rx = Arc::new(Receiver::default());
+        source.clone().add_downstream(rx.clone());
+
+        let op_id = engine
+            .submit_direct(
+                PrimitiveOp::Recv { sock: 11 },
+                IoBuf {
+                    bytes: vec![0; 8],
+                    filled: 0,
+                }
+                .into(),
+                DirectKind::SingleFills,
+                Then::Io(Box::new(|done| result_frame(701, done))),
+                None,
+                None,
+            )
+            .unwrap()
+            .op_id();
+        engine.cancel(op_id);
+        assert_eq!(
+            transport.cancelled_ids().len(),
+            1,
+            "direct cancel must forward to transport"
+        );
+        transport.complete_next_direct(Err(Cancelled::error(0)));
+        let frames = drive_unattached(&source, &rx, &[701]);
+        assert_eq!(frames.len(), 1);
+        let done = take_result::<IoDone>(frames.into_iter().next().unwrap());
+        let err = done.result.unwrap_err();
+        assert!(Cancelled::is(&err));
+        assert_eq!(Cancelled::moved_of(&err), Some(0));
+    }
+
+    // 2. Busy-promoted op cancelled before retry submits concludes Cancelled without hitting transport.
+    {
+        let transport = FakeTransport::new();
+        transport.set_busy(1);
+        let engine =
+            IoStageEngine::unattached(transport.clone(), &unpaced_options(Clock::wall())).unwrap();
+        let source = engine.source().expect("unattached source");
+        let rx = Arc::new(Receiver::default());
+        source.clone().add_downstream(rx.clone());
+
+        let submitted = engine
+            .submit_direct(
+                PrimitiveOp::Recv { sock: 12 },
+                IoBuf {
+                    bytes: vec![0; 8],
+                    filled: 0,
+                }
+                .into(),
+                DirectKind::SingleFills,
+                Then::Io(Box::new(|done| result_frame(702, done))),
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(matches!(submitted, DirectSubmitResult::Promoted(_)));
+        let op_id = submitted.op_id();
+
+        engine.cancel(op_id);
+        let frames = drive_unattached(&source, &rx, &[702]);
+        assert_eq!(frames.len(), 1);
+        let done = take_result::<IoDone>(frames.into_iter().next().unwrap());
+        let err = done.result.unwrap_err();
+        assert!(Cancelled::is(&err));
+        assert_eq!(Cancelled::moved_of(&err), Some(0));
+        assert!(
+            transport.log().is_empty(),
+            "cancelled promoted op must not submit to transport"
+        );
+        assert_eq!(engine.pending(), 0);
+    }
+
+    // 3. Short-transfer-promoted MultiPiece preserves original OpId and reports bytes moved on cancel.
+    {
+        let transport = FakeTransport::new();
+        let engine =
+            IoStageEngine::unattached(transport.clone(), &unpaced_options(Clock::wall())).unwrap();
+        let source = engine.source().expect("unattached source");
+        let rx = Arc::new(Receiver::default());
+        source.clone().add_downstream(rx.clone());
+
+        let op_id = engine
+            .submit_direct(
+                PrimitiveOp::WritePiece {
+                    file: 13,
+                    offset: 0,
+                    buf_offset: 0,
+                    len: 4,
+                },
+                IoBuf {
+                    bytes: vec![b'x'; 10],
+                    filled: 10,
+                }
+                .into(),
+                DirectKind::Transfer {
+                    kind: MultiPieceKind::Write {
+                        file: 13,
+                        offset: 0,
+                    },
+                    total: 10,
+                    piece_size: 4,
+                },
+                Then::Io(Box::new(|done| result_frame(703, done))),
+                None,
+                None,
+            )
+            .unwrap()
+            .op_id();
+
+        // Direct piece 1 moves 4 bytes and promotes to MultiPiece; piece 2 is now in flight.
+        transport.complete_next_direct(Ok(StepOutcome::Bytes(4)));
+        assert!(drive_unattached(&source, &rx, &[703]).is_empty());
+        assert_eq!(transport.in_flight_len(), 1);
+
+        // Cancel using the original direct OpId: forwards to transport's piece 2 op!
+        engine.cancel(op_id);
+        assert_eq!(
+            transport.cancelled_ids().len(),
+            1,
+            "MultiPiece cancel via original OpId must forward to transport"
+        );
+
+        // Even if piece 2 raced and moved 2 more bytes before noticing cancel, piece 3 never starts
+        // and the operation concludes Cancelled with moved = 6.
+        transport.complete_next_stepped(Ok(StepOutcome::Bytes(2)));
+        let frames = drive_unattached(&source, &rx, &[703]);
+        assert_eq!(frames.len(), 1);
+        let done = take_result::<IoDone>(frames.into_iter().next().unwrap());
+        let err = done.result.unwrap_err();
+        assert!(Cancelled::is(&err));
+        assert_eq!(Cancelled::moved_of(&err), Some(6));
+        assert_eq!(transport.in_flight_len(), 0);
+        assert_eq!(engine.pending(), 0);
+    }
+}
+
+#[test]
+fn absolute_deadline_shrinks_and_expires_across_retries_and_multi_piece() {
+    let clock = StepClock::new();
+    let transport = FakeTransport::new();
+    let engine = IoStageEngine::unattached(
+        transport.clone(),
+        &unpaced_options(Clock::stepped(clock.clone())),
+    )
+    .unwrap();
+    let source = engine.source().expect("unattached source");
+    let rx = Arc::new(Receiver::default());
+    source.clone().add_downstream(rx.clone());
+
+    // 1. MultiPiece deadline: 100 ms total across pieces; piece 2 sees 60 ms; expires before piece 3.
+    engine
+        .submit_direct(
+            PrimitiveOp::SendPiece {
+                sock: 21,
+                buf_offset: 0,
+                len: 4,
+            },
+            IoBuf {
+                bytes: vec![1; 12],
+                filled: 12,
+            }
+            .into(),
+            DirectKind::Transfer {
+                kind: MultiPieceKind::Send { sock: 21 },
+                total: 12,
+                piece_size: 4,
+            },
+            Then::Io(Box::new(|done| result_frame(711, done))),
+            Some(Duration::from_millis(100)),
+            None,
+        )
+        .unwrap();
+
+    // Advance 40 ms before piece 1 finishes and promotes to MultiPiece.
+    clock.advance_by(Duration::from_millis(40));
+    transport.complete_next_direct(Ok(StepOutcome::Bytes(4)));
+    assert!(drive_unattached(&source, &rx, &[711]).is_empty());
+    assert_eq!(
+        transport.submitted_limits(),
+        vec![
+            Some(Duration::from_millis(100)),
+            Some(Duration::from_millis(60)),
+        ],
+        "piece 2 must receive remaining duration, not reset to 100 ms"
+    );
+
+    // Advance 60 ms (reaching absolute deadline) before piece 2 completes -> piece 3 never starts.
+    clock.advance_by(Duration::from_millis(60));
+    transport.complete_next_stepped(Ok(StepOutcome::Bytes(4)));
+    let frames = drive_unattached(&source, &rx, &[711]);
+    assert_eq!(frames.len(), 1);
+    let done = take_result::<IoDone>(frames.into_iter().next().unwrap());
+    let err = done.result.unwrap_err();
+    assert!(LimitPassed::is(&err));
+    assert_eq!(LimitPassed::moved_of(&err), Some(8));
+    assert_eq!(transport.in_flight_len(), 0);
+    assert_eq!(engine.pending(), 0);
+
+    // 2. Busy-promoted DirectRetry whose deadline passes before timeline wakes expires without submitting.
+    transport.set_busy(2);
+    let submitted = engine
+        .submit_direct(
+            PrimitiveOp::Recv { sock: 22 },
+            IoBuf {
+                bytes: vec![0; 8],
+                filled: 0,
+            }
+            .into(),
+            DirectKind::SingleFills,
+            Then::Io(Box::new(|done| result_frame(712, done))),
+            Some(Duration::from_millis(50)),
+            None,
+        )
+        .unwrap();
+    assert!(matches!(submitted, DirectSubmitResult::Promoted(_)));
+    // First stage run hits Busy #2 and parks on StageError::Retry.
+    assert!(drive_unattached(&source, &rx, &[712]).is_empty());
+    // Expire deadline and wake timeline.
+    clock.advance_by(Duration::from_millis(50));
+    transport.advance_timeline(1);
+    let frames = drive_unattached(&source, &rx, &[712]);
+    assert_eq!(frames.len(), 1);
+    let done = take_result::<IoDone>(frames.into_iter().next().unwrap());
+    let err = done.result.unwrap_err();
+    assert!(LimitPassed::is(&err));
+    assert_eq!(LimitPassed::moved_of(&err), Some(0));
+    assert_eq!(transport.in_flight_len(), 0);
+    assert_eq!(engine.pending(), 0);
+}
+
+#[test]
+fn kill_all_and_complete_with_in_flight_direct_op_drains_and_marks_complete() {
+    let transport = FakeTransport::new();
+    let engine =
+        IoStageEngine::unattached(transport.clone(), &unpaced_options(Clock::wall())).unwrap();
+    let source = engine.source().expect("unattached source");
+    let rx = Arc::new(Receiver::default());
+    source.clone().add_downstream(rx.clone());
+
+    let dropped = Arc::new(AtomicBool::new(false));
+    let tracker = DropTracker(dropped.clone());
+    engine
+        .submit_direct(
+            PrimitiveOp::Recv { sock: 31 },
+            IoBuf {
+                bytes: vec![0; 8],
+                filled: 0,
+            }
+            .into(),
+            DirectKind::SingleFills,
+            Then::Io(Box::new(move |_| {
+                let _keep = tracker;
+                panic!("killed direct op must not invoke continuation");
+            })),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(engine.pending(), 1);
+
+    // Kill while direct op is still in flight: cancels direct op, keeps WorkSource open.
+    engine.kill_all_and_complete();
+    assert_eq!(transport.cancelled_ids().len(), 1);
+    assert!(
+        !engine.is_complete(),
+        "WorkSource must remain open while direct op is in flight"
+    );
+    assert!(!rx.is_completed());
+    assert!(!dropped.load(Ordering::Acquire));
+
+    // Reap the cancelled direct op via request(): continuation drops cleanly, WorkSource closes.
+    transport.complete_next_direct(Err(Cancelled::error(0)));
+    source.request(1);
+    assert_eq!(rx.len(), 0);
+    assert!(dropped.load(Ordering::Acquire));
+    assert_eq!(engine.pending(), 0);
+    assert!(engine.is_complete());
+    assert!(rx.is_completed());
+    assert_eq!(rx.complete_calls(), 1);
+
+    // Empty unattached and attached engines both report is_complete() immediately on kill_all_and_complete.
+    let transport2 = FakeTransport::new();
+    let engine2 = IoStageEngine::unattached(transport2, &unpaced_options(Clock::wall())).unwrap();
+    assert!(!engine2.is_complete());
+    engine2.kill_all_and_complete();
+    assert!(engine2.is_complete());
+
+    let park = Duration::from_micros(100);
+    let idle = IdlePolicy::fixed(park, IdlePolicy::DEFAULT_CONTENTION_HALF_LIFE)
+        .unwrap()
+        .with_unproductive_park(park);
+    let fragment = FragmentConfig::default().with_idle_policy(idle);
+    let mut cfg = LatticeConfig::new(Arc::new(BaseCloneableObject::new(
+        fragment,
+        DefaultExecutor::new(),
+    )));
+    cfg.name = "io-stage-kill-test".into();
+    cfg.shard_name = "io-stage-kill-test".into();
+    cfg.shutdown_timeout = Duration::from_secs(5);
+    cfg.startup_timeout = Duration::from_secs(10);
+    let lattice = ControlPlaneLattice::new(cfg).unwrap();
+    lattice.start().unwrap();
+    let transport3 = FakeTransport::new();
+    let mut attached_opts = unpaced_options(Clock::wall());
+    attached_opts.partitions = Some(2);
+    let engine3 = IoStageEngine::attached(transport3, &lattice, &attached_opts).unwrap();
+    assert!(engine3.source().is_none());
+    assert!(!engine3.is_complete());
+    engine3.kill_all_and_complete();
+    assert!(engine3.is_complete());
+    lattice.close();
+}
+
+#[test]
+fn zero_byte_direct_retry_and_blocking_reads_and_writes_succeed() {
+    let transport = FakeTransport::new();
+    let engine =
+        IoStageEngine::unattached(transport.clone(), &unpaced_options(Clock::wall())).unwrap();
+    let source = engine.source().expect("unattached source");
+    let rx = Arc::new(Receiver::default());
+    source.clone().add_downstream(rx.clone());
+
+    // 1. Direct 0-byte read returns Ok(0), not UnexpectedEof.
+    engine
+        .submit_direct(
+            PrimitiveOp::ReadPiece {
+                file: 41,
+                offset: 0,
+                buf_offset: 0,
+                len: 0,
+            },
+            IoBuf::default().into(),
+            DirectKind::Transfer {
+                kind: MultiPieceKind::Read {
+                    file: 41,
+                    offset: 0,
+                },
+                total: 0,
+                piece_size: 4096,
+            },
+            Then::Io(Box::new(|done| result_frame(721, done))),
+            None,
+            None,
+        )
+        .unwrap();
+    transport.complete_next_direct(Ok(StepOutcome::Bytes(0)));
+    let frames = drive_unattached(&source, &rx, &[721]);
+    assert_eq!(frames.len(), 1);
+    let done = take_result::<IoDone>(frames.into_iter().next().unwrap());
+    assert_eq!(done.result.unwrap(), 0);
+
+    // 2. Busy-promoted DirectRetry 0-byte read returns Ok(0).
+    transport.set_busy(1);
+    engine
+        .submit_direct(
+            PrimitiveOp::ReadPiece {
+                file: 42,
+                offset: 0,
+                buf_offset: 0,
+                len: 0,
+            },
+            IoBuf::default().into(),
+            DirectKind::Transfer {
+                kind: MultiPieceKind::Read {
+                    file: 42,
+                    offset: 0,
+                },
+                total: 0,
+                piece_size: 4096,
+            },
+            Then::Io(Box::new(|done| result_frame(722, done))),
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(drive_unattached(&source, &rx, &[722]).is_empty());
+    transport.complete_next_stepped(Ok(StepOutcome::Bytes(0)));
+    let frames = drive_unattached(&source, &rx, &[722]);
+    assert_eq!(frames.len(), 1);
+    let done = take_result::<IoDone>(frames.into_iter().next().unwrap());
+    assert_eq!(done.result.unwrap(), 0);
+
+    // 3. BlockingOp::Read and BlockingOp::Write with total == 0 short-circuit to Ok(0).
+    engine
+        .start_quantum(
+            IoQuantum::blocking(
+                BlockingOpKind::Read {
+                    file: 43,
+                    offset: 0,
+                    piece_size: 4096,
+                    total: 0,
+                    moved: 0,
+                },
+                Some(IoBuf::default().into()),
+                Then::Io(Box::new(|done| result_frame(723, done))),
+            ),
+            None,
+        )
+        .unwrap();
+    engine
+        .start_quantum(
+            IoQuantum::blocking(
+                BlockingOpKind::Write {
+                    file: 44,
+                    offset: 0,
+                    piece_size: 4096,
+                    total: 0,
+                    moved: 0,
+                },
+                Some(IoBuf::default().into()),
+                Then::Io(Box::new(|done| result_frame(724, done))),
+            ),
+            None,
+        )
+        .unwrap();
+    let frames = drive_unattached(&source, &rx, &[723, 724]);
+    assert_eq!(frames.len(), 2);
+    for frame in frames {
+        let done = take_result::<IoDone>(frame);
+        assert_eq!(done.result.unwrap(), 0);
+    }
+    assert_eq!(engine.pending(), 0);
+}
+
+#[test]
+fn win_pool_unfired_host_fails_even_when_slot_was_written() {
+    let transport = FakeTransport::new();
+    let engine =
+        IoStageEngine::unattached(transport.clone(), &unpaced_options(Clock::wall())).unwrap();
+    let source = engine.source().expect("unattached source");
+    let rx = Arc::new(Receiver::default());
+    source.clone().add_downstream(rx.clone());
+
+    let quantum = IoQuantum::win_pool(
+        WinPoolOpKind::FileLen { file: 51 },
+        IoBuf {
+            bytes: b"keep".to_vec(),
+            filled: 4,
+        }
+        .into(),
+        None,
+        Then::Io(Box::new(|done| result_frame(731, done))),
+    );
+    engine.start_quantum(quantum, None).unwrap();
+    assert!(drive_unattached(&source, &rx, &[731]).is_empty());
+
+    // Simulate a pool worker that wrote Ok(...) to the slot and then panicked before firing HostFire.
+    transport.write_slot_and_drop_next_host_unfired(Ok(StepOutcome::Bytes(4)));
+    let frames = drive_unattached(&source, &rx, &[731]);
+    assert_eq!(frames.len(), 1);
+    let done = take_result::<IoDone>(frames.into_iter().next().unwrap());
+    assert!(
+        done.result.is_err(),
+        "WinPool must honor QuantumOutcome::Failed when HostFire drops unfired"
+    );
+    assert_eq!(
+        done.buf.bytes, b"keep",
+        "caller buffer must still be recovered from slot on failure"
+    );
+    assert_eq!(engine.pending(), 0);
 }

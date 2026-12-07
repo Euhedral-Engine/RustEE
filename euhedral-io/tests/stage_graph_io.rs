@@ -57,6 +57,7 @@ impl Frame for TrackedFrame {
 #[derive(Default)]
 struct RecordingReceiver {
     ids: Mutex<Vec<u64>>,
+    errors: Mutex<Vec<String>>,
     completed: AtomicBool,
     on_complete_calls: AtomicUsize,
 }
@@ -64,6 +65,10 @@ struct RecordingReceiver {
 impl RecordingReceiver {
     fn ids(&self) -> Vec<u64> {
         self.ids.lock().unwrap().clone()
+    }
+
+    fn errors(&self) -> Vec<String> {
+        self.errors.lock().unwrap().clone()
     }
 
     fn is_completed(&self) -> bool {
@@ -89,7 +94,9 @@ impl LatticeReceiver for RecordingReceiver {
         self.on_complete_calls.fetch_add(1, Ordering::AcqRel);
     }
 
-    fn on_error(&self, _error: Failure) {}
+    fn on_error(&self, error: Failure) {
+        self.errors.lock().unwrap().push(error.to_string());
+    }
 }
 
 struct InlineExec;
@@ -350,4 +357,146 @@ fn forced_complete_sends_unhanded_alive_frames_to_dead_letters_without_running_l
     assert!(!executed.load(Ordering::Acquire));
     assert!(!finalized.load(Ordering::Acquire));
     assert!(!failed.load(Ordering::Acquire));
+}
+
+#[test]
+fn attached_add_downstream_delivers_already_attached_error() {
+    let park = Duration::from_micros(100);
+    let idle = IdlePolicy::fixed(park, IdlePolicy::DEFAULT_CONTENTION_HALF_LIFE)
+        .unwrap()
+        .with_unproductive_park(park);
+    let fragment = FragmentConfig::default().with_idle_policy(idle);
+    let mut cfg = LatticeConfig::new(Arc::new(BaseCloneableObject::new(
+        fragment,
+        DefaultExecutor::new(),
+    )));
+    cfg.name = "io-attached-err-test".into();
+    cfg.shard_name = "io-attached-err-test".into();
+    cfg.shutdown_timeout = Duration::from_secs(5);
+    cfg.startup_timeout = Duration::from_secs(10);
+    let lattice = ControlPlaneLattice::new(cfg).expect("create lattice");
+    lattice.start().expect("start lattice");
+
+    let io = AsyncIo::attached(&lattice, AsyncIoOptions::default()).expect("open attached");
+    let rx = Arc::new(RecordingReceiver::default());
+    io.clone().add_downstream(rx.clone());
+    assert_eq!(
+        rx.errors().len(),
+        1,
+        "add_downstream on attached AsyncIo must notify on_error with AlreadyAttached"
+    );
+
+    io.complete_gracefully();
+    lattice.close();
+}
+
+#[test]
+fn unattached_add_upstream_on_lattice_runs_io_without_completing_on_attach() {
+    let park = Duration::from_micros(100);
+    let idle = IdlePolicy::fixed(park, IdlePolicy::DEFAULT_CONTENTION_HALF_LIFE)
+        .unwrap()
+        .with_unproductive_park(park);
+    let fragment = FragmentConfig::default().with_idle_policy(idle);
+    let mut cfg = LatticeConfig::new(Arc::new(BaseCloneableObject::new(
+        fragment,
+        DefaultExecutor::new(),
+    )));
+    cfg.name = "io-compat-upstream-test".into();
+    cfg.shard_name = "io-compat-upstream-test".into();
+    cfg.shutdown_timeout = Duration::from_secs(5);
+    cfg.startup_timeout = Duration::from_secs(10);
+    let lattice = ControlPlaneLattice::new(cfg).expect("create lattice");
+    lattice.start().expect("start lattice");
+
+    let options = AsyncIoOptions {
+        poll_pacing_base: Duration::ZERO,
+        poll_pacing_max: Duration::ZERO,
+        ..AsyncIoOptions::default()
+    };
+    let io = AsyncIo::unattached(options).expect("open unattached");
+    lattice
+        .add_upstream(io.clone())
+        .expect("add unattached AsyncIo upstream");
+    assert!(
+        !io.is_complete(),
+        "lattice.add_upstream(io) must not complete AsyncIo on attach"
+    );
+
+    let (ours, mut theirs) = UnixStream::pair().expect("socket pair");
+    let completed = Arc::new(AtomicUsize::new(0));
+    let done_counter = completed.clone();
+    io.recv(
+        ours.as_raw_fd(),
+        IoBuf {
+            bytes: vec![0; 16],
+            filled: 0,
+        },
+        Box::new(move |done| {
+            let n = done.result.expect("recv ok");
+            assert_eq!(&done.buf.bytes[..n], b"compat");
+            FrameBox::new(FrameHeader::new(55), SignalFrame { done: done_counter })
+        }),
+    )
+    .expect("submit recv after add_upstream");
+
+    theirs.write_all(b"compat").expect("write compat");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while completed.load(Ordering::Acquire) < 1 {
+        assert!(Instant::now() < deadline, "compat upstream recv timed out");
+        std::thread::yield_now();
+    }
+    assert_eq!(io.pending(), 0);
+
+    io.complete_gracefully();
+    assert!(io.is_complete());
+    lattice.close();
+}
+
+#[test]
+fn pull_decrements_pending_before_invoking_consumer() {
+    let options = AsyncIoOptions {
+        poll_pacing_base: Duration::ZERO,
+        poll_pacing_max: Duration::ZERO,
+        ..AsyncIoOptions::default()
+    };
+    let io = AsyncIo::unattached(options).expect("open unattached");
+    let (ours, mut theirs) = UnixStream::pair().expect("socket pair");
+    theirs.write_all(b"xy").expect("write xy");
+    io.recv(
+        ours.as_raw_fd(),
+        IoBuf {
+            bytes: vec![0; 8],
+            filled: 0,
+        },
+        Box::new(|done| {
+            assert_eq!(done.result.expect("recv ok"), 2);
+            FrameBox::new(
+                FrameHeader::new(808),
+                SignalFrame {
+                    done: Arc::new(AtomicUsize::new(0)),
+                },
+            )
+        }),
+    )
+    .expect("submit recv");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while io.reap() == 0 {
+        assert!(Instant::now() < deadline, "recv did not reap");
+    }
+    assert_eq!(io.pending(), 1);
+
+    let mut pending_inside_consumer = usize::MAX;
+    let pulled = io.pull(
+        &mut |_frame| {
+            pending_inside_consumer = io.pending();
+        },
+        &mut |_| false,
+        1,
+    );
+    assert_eq!(pulled, 1);
+    assert_eq!(
+        pending_inside_consumer, 0,
+        "pull must decrement pending before invoking consumer"
+    );
 }
