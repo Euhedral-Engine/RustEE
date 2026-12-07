@@ -151,18 +151,19 @@ fn fast_receiver_resolves_interceptor_default_executor_and_custom_fallback() {
     use euhedral_hardware_utils::util::CpuSet;
     use std::sync::atomic::AtomicBool;
 
-    // Custom receiver resolves to `FastReceiverRef::Custom`.
+    // Custom receiver resolves to `FastReceiverKind::Custom`.
     let custom_slot = DownstreamSlot::new();
+    assert!(custom_slot.fast_receiver().is_none());
     let custom = Arc::new(Counting::default());
     custom_slot.attach(source(), custom.clone());
     assert!(matches!(
-        custom_slot.fast_receiver(),
-        Some(FastReceiverRef::Custom(_))
+        custom_slot.fast_receiver().map(FastReceiverRef::kind),
+        Some(FastReceiverKind::Custom(_))
     ));
     assert!(custom_slot.complete());
     assert!(custom_slot.fast_receiver().is_none());
 
-    // Built-in `UpstreamInterceptor` resolves to `FastReceiverRef::Interceptor` and routes frames.
+    // Built-in `UpstreamInterceptor` resolves to `FastReceiverKind::Interceptor` and routes frames.
     let registry = UpstreamRegistry::with_topology(4, CpuSet::new());
     let vertex = LatticeVertex::new(&registry, "slot-test", 1);
     let edge = LatticeEdge::new(&registry, Arc::new(AtomicBool::new(false)));
@@ -175,9 +176,10 @@ fn fast_receiver_resolves_interceptor_default_executor_and_custom_fallback() {
     let sink = QueueIngestSink::new();
     let interceptor = vertex.ingest(sink.delegate()).unwrap();
     let slot = DownstreamSlot::new();
+    assert!(slot.fast_receiver().is_none());
     slot.attach(source(), interceptor.clone());
     let fast = slot.fast_receiver().expect("slot is live");
-    assert!(matches!(fast, FastReceiverRef::Interceptor(_)));
+    assert!(matches!(fast.kind(), FastReceiverKind::Interceptor(_)));
     fast.push(frame(77));
     assert_eq!(downstream.received(), [77]);
     assert!(slot.complete());
@@ -185,7 +187,7 @@ fn fast_receiver_resolves_interceptor_default_executor_and_custom_fallback() {
     assert!(interceptor.is_complete());
 
     // Built-in `DefaultExecutor` (`ExecutionTerminal<DefaultExecutor>`) resolves to
-    // `FastReceiverRef::DefaultExec` and runs frames directly.
+    // `FastReceiverKind::DefaultExec` and runs frames directly.
     struct CaptureSlot {
         slot: DownstreamSlot,
     }
@@ -213,9 +215,10 @@ fn fast_receiver_resolves_interceptor_default_executor_and_custom_fallback() {
     let capture = Arc::new(CaptureSlot {
         slot: DownstreamSlot::new(),
     });
+    assert!(capture.slot.fast_receiver().is_none());
     Arc::new(DefaultExecutor::new()).input(capture.clone());
     let exec_fast = capture.slot.fast_receiver().expect("executor is attached");
-    assert!(matches!(exec_fast, FastReceiverRef::DefaultExec(_)));
+    assert!(matches!(exec_fast.kind(), FastReceiverKind::DefaultExec(_)));
     let fates = Fates::default();
     exec_fast.push(Tracked::new(88, &fates));
     assert_eq!(*fates.lock().unwrap(), [(88, Fate::Finished)]);

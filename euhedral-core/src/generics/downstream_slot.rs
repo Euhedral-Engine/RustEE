@@ -69,22 +69,42 @@ impl FastReceiver {
     }
 }
 
-/// Borrowed view of a concrete or custom [`LatticeReceiver`] stored in [`DownstreamSlot`].
 #[derive(Clone, Copy)]
-pub(crate) enum FastReceiverRef<'a> {
+pub(crate) enum FastReceiverKind<'a> {
     Interceptor(&'a UpstreamInterceptor),
     DefaultExec(&'a DefaultExecutor),
     Custom(&'a dyn LatticeReceiver),
 }
 
-impl FastReceiverRef<'_> {
+/// Borrowed push handle for the live receiver installed in a [`DownstreamSlot`].
+///
+/// Obtained from [`DownstreamSlot::fast_receiver`] while the slot is live. Thread safe (`Copy`,
+/// `Send`, `Sync`).
+#[derive(Clone, Copy)]
+pub struct FastReceiverRef<'a>(FastReceiverKind<'a>);
+
+impl<'a> FastReceiverRef<'a> {
+    /// Pushes `frame` to the attached receiver.
+    ///
+    /// Thread safe: safe to call concurrently from any thread while the borrowed slot lives.
     #[inline]
-    pub(crate) fn push(self, frame: FrameBox) {
-        match self {
-            Self::Interceptor(interceptor) => interceptor.push_direct(frame),
-            Self::DefaultExec(executor) => executor.run(frame),
-            Self::Custom(receiver) => receiver.push(frame),
+    pub fn push(self, frame: FrameBox) {
+        match self.0 {
+            FastReceiverKind::Interceptor(interceptor) => interceptor.push_direct(frame),
+            FastReceiverKind::DefaultExec(executor) => executor.run(frame),
+            FastReceiverKind::Custom(receiver) => receiver.push(frame),
         }
+    }
+
+    #[inline]
+    pub(crate) fn kind(self) -> FastReceiverKind<'a> {
+        self.0
+    }
+}
+
+impl fmt::Debug for FastReceiverRef<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FastReceiverRef").finish_non_exhaustive()
     }
 }
 
@@ -221,24 +241,26 @@ impl DownstreamSlot {
         }
     }
 
-    /// Concrete or custom dispatch view of the live receiver, avoiding `dyn LatticeReceiver`
-    /// vtable calls for built-in receivers.
+    /// Returns a borrowed push handle for the live receiver while the slot is attached and not
+    /// completed, or `None` before attach or after completion.
+    ///
+    /// Thread safe: lock-free and safe to call concurrently from any thread.
     #[inline]
-    pub(crate) fn fast_receiver(&self) -> Option<FastReceiverRef<'_>> {
+    pub fn fast_receiver(&self) -> Option<FastReceiverRef<'_>> {
         if self.live.load(Ordering::Acquire) {
             // SAFETY: `live` was set after both `receiver` and `fast` were written, and nothing
             // writes them again.
             unsafe {
                 match &*self.fast.get() {
                     FastTarget::Interceptor(interceptor) => {
-                        Some(FastReceiverRef::Interceptor(interceptor))
+                        Some(FastReceiverRef(FastReceiverKind::Interceptor(interceptor)))
                     }
                     FastTarget::DefaultExec(executor) => {
-                        Some(FastReceiverRef::DefaultExec(executor))
+                        Some(FastReceiverRef(FastReceiverKind::DefaultExec(executor)))
                     }
                     FastTarget::Custom => (*self.receiver.get())
                         .as_deref()
-                        .map(FastReceiverRef::Custom),
+                        .map(|receiver| FastReceiverRef(FastReceiverKind::Custom(receiver))),
                 }
             }
         } else {

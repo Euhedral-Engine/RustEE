@@ -1,7 +1,7 @@
 use super::IngestSink;
 use crate::frames::{FrameBox, FrameError};
 use crate::generics::{
-    AbstractExecutor, DownstreamSlot, FastReceiverRef, FrameSink, LatticeReceiver, LatticeSource,
+    AbstractExecutor, DownstreamSlot, FastReceiverKind, FrameSink, LatticeReceiver, LatticeSource,
 };
 use euhedral_data_structures::atomics::{CachePadded, ClosableCount, Leaving};
 use euhedral_data_structures::queues::PointerSlot;
@@ -355,8 +355,8 @@ impl QueueSource {
                     };
                     let demand = self.demand.load(Ordering::SeqCst);
                     let queue = guard.consumer.as_mut().expect("held until disarmed");
-                    let delivered = match receiver {
-                        FastReceiverRef::Interceptor(interceptor) => queue.drain_while(
+                    let delivered = match receiver.kind() {
+                        FastReceiverKind::Interceptor(interceptor) => queue.drain_while(
                             |frame| {
                                 pushed.add(1);
                                 interceptor.push_direct(frame);
@@ -364,7 +364,7 @@ impl QueueSource {
                             |_| self.downstream.is_complete(),
                             demand,
                         ),
-                        FastReceiverRef::DefaultExec(executor) => queue.drain_while(
+                        FastReceiverKind::DefaultExec(executor) => queue.drain_while(
                             |frame| {
                                 pushed.add(1);
                                 executor.run(frame);
@@ -372,7 +372,7 @@ impl QueueSource {
                             |_| self.downstream.is_complete(),
                             demand,
                         ),
-                        FastReceiverRef::Custom(custom) => queue.drain_while(
+                        FastReceiverKind::Custom(custom) => queue.drain_while(
                             |frame| {
                                 pushed.add(1);
                                 custom.push(frame);
