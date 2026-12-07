@@ -1,23 +1,23 @@
-//! The io_uring backend of [`AsyncIo`], for Linux and Android.
+//! Linux and Android `io_uring` transport implementing [`crate::transport::Transport`].
 //!
 //! Every hot-path structure is lock-free:
-//! - [`Uring::rings`] is a fixed `OnceLock` table indexed by ring lane, read during polling with
-//!   zero allocations and no locks.
-//! - [`Ring::sq`] uses a [`ClaimCell`] over the single-owner submission queue and [`Backlog`];
-//!   contended submitters and cancellers enqueue onto `Ring::incoming` and return immediately.
+//! - [`UringTransport::rings`] is a fixed `OnceLock` table indexed by ring lane, read during
+//!   polling with zero allocations and no locks.
+//! - [`Ring::sq`] uses a [`ClaimCell`] over exclusive submission-queue access; contended or full
+//!   submissions return [`SubmitPrimitiveError::Busy`] untouched for `StageGraph` promotion.
 //! - [`Ring::cq`] uses a [`SourceCell`] enforcing single-poller access to completions.
-//! - [`Ring::ops`] is a chunked, generation-tagged [`OpSlab`] coordinating `submit`, `cancel`,
-//!   short-piece resubmission, and `reap_one` through a single atomic state word per slot.
+//! - [`Ring::ops`] is a chunked, generation-tagged [`OpSlab`] coordinating submission,
+//!   cancellation, and reaping through one atomic state word per slot (no private cancel queue).
 //!
 //! Every `unsafe` block carries a `// SAFETY:` comment naming the invariant that makes it sound.
 #![allow(unsafe_code)]
 
-mod backlog;
 mod ops;
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString};
+use std::fmt;
 use std::io;
 use std::os::fd::RawFd;
 use std::path::Path;
@@ -25,365 +25,121 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
-use euhedral_core::frames::FrameBox;
 use euhedral_core::generics::SourceCell;
-use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::ClaimCell;
+use euhedral_graph::{Gate, Timeline};
 use io_uring::{IoUring, Probe, Submitter, opcode, squeue, types};
 
-use self::backlog::{Backlog, WaitingItem};
-use self::ops::{CancelAction, MAX_OPS, OpSlab};
+use self::ops::{CancelAction, OpSlab};
 use super::ktls::{self, TLS_CMSG_BYTES, TLS_CMSG_WORDS, TlsRecordType};
 use super::linux::{
-    CreateDirAllStack, GETDENTS_BUF_LEN, dir_entry_kind_from_mode, getdents64_chunk,
-    parse_getdents64,
+    GETDENTS_BUF_LEN, dir_entry_kind_from_mode, getdents64_chunk, parse_getdents64,
 };
-use super::udp::{self, UDP_CMSG_BYTES, UDP_CMSG_WORDS, UdpRecvMeta, UdpSendMeta};
-use super::{
-    AsyncIo, AsyncIoOptions, Buf, Cancelled, Create, DEFAULT_CANCEL_RESERVE_DIVISOR,
-    DEFAULT_CQ_MULTIPLIER, DirEntry, DirEntryKind, Engine, INLINE_IO_SLICES, IoBackend,
-    LimitPassed, MAX_PIECE, OpId, OpenSpec, Request, SubmitRefused, Then, VectoredBuf,
-    VectoredCursor, conclude as conclude_io, conclude_dir_list, conclude_tls_recv,
-    conclude_udp_recv, note_stray,
+use super::transport::{
+    BlockingStepResult, CancelBinder, CompletionTarget, DirectCompletion, IoTimeline, PollEmit,
+    PrimitiveOp, StepCompletion, StepOutcome, StepResultCell, SubmitPrimitiveError, Transport,
 };
+use super::udp::{self, UDP_CMSG_BYTES, UDP_CMSG_WORDS, UdpSendMeta};
 #[cfg(test)]
-use super::{DEFAULT_MAX_RINGS, DEFAULT_RING_ENTRIES};
+use super::{
+    AsyncIo, DEFAULT_CANCEL_RESERVE_DIVISOR, DEFAULT_MAX_RINGS, DEFAULT_RING_ENTRIES,
+    DEFAULT_SLAB_MAX_CHUNK, DEFAULT_SLAB_MIN_CHUNK,
+};
+use super::{
+    AsyncIoOptions, Buf, Cancelled, Create, DEFAULT_CQ_MULTIPLIER, DirEntryKind, INLINE_IO_SLICES,
+    IoBackend, LimitPassed, MAX_PIECE, OpId, OpenSpec, VectoredBuf, VectoredCursor, note_stray,
+};
 
-/// Entries of each ring's submission queue (its completion queue has twice as many).
 #[cfg(test)]
 const RING_ENTRIES: u32 = DEFAULT_RING_ENTRIES;
-/// Slots per chunk of a ring's queue of entries that wait for `sq`.
-const INCOMING_CHUNK: usize = 256;
-/// Submitting threads (rings) one `AsyncIo` serves by default.
 #[cfg(test)]
 const MAX_RINGS: usize = DEFAULT_MAX_RINGS;
 
-/// Replaces `io_uring_enter` (the submission of a ring's queued entries): the native call, or a
-/// test's stand-in. It returns how many entries the kernel took, or why it refused; refused entries
-/// stay queued and the next enter on the ring (a later submission or poll) hands them over.
+/// Replaces `io_uring_enter`: the native call, or a test stand-in.
 type Enter = dyn Fn(&Submitter<'_>) -> io::Result<usize> + Send + Sync;
 
-/// The io_uring engine: a ring per submitting thread.
-pub(super) struct Uring {
+/// The `io_uring` transport: one kernel ring per submitting thread, implementing [`Transport`].
+///
+/// Thread safe: submissions, cancellations, and partition polls may run concurrently from any
+/// worker thread without blocking.
+pub(crate) struct UringTransport {
     id: usize,
-    /// The rings, by lane index: each slot is initialized once after its index is reserved in
-    /// `ring_count` (a poll that observes an uninitialized slot skips it).
+    /// Per-thread rings by lane index; each slot initializes once after reserving its index in
+    /// `ring_count`.
     rings: Box<[OnceLock<Arc<Ring>>]>,
     ring_count: AtomicUsize,
+    /// Monotonic CQE completion counters shared with `StageGraph`'s `LanePool` (`len >= 1`).
+    timelines: Box<[Arc<IoTimeline>]>,
     enter: Box<Enter>,
-    /// Entries of each ring's submission queue.
     ring_entries: u32,
-    /// Completion-queue multiplier relative to `ring_entries`.
     cq_multiplier: u32,
-    /// Divisor of CQ capacity reserved for async cancels (`0` disables reserve).
     cancel_reserve_divisor: u32,
-    /// Maximum concurrent operations per ring slab.
     max_ops_per_slab: u32,
-    /// The most bytes one read, write or send hands the kernel; a test's stand-in lowers it to
-    /// force short ones.
+    slab_min_chunk: u32,
+    slab_max_chunk: u32,
+    /// Upper clamp on single-SQE byte length (lowered in tests to force short transfers).
     max_piece: usize,
-    /// Whether this kernel supports `IORING_OP_FTRUNCATE` (Linux 6.9+). When false, truncate
-    /// submits a no-op through the ring and runs `ftruncate64(2)` on reap.
+    /// Whether this kernel supports `IORING_OP_FTRUNCATE` (Linux 6.9+).
     supports_ftruncate: bool,
 }
 
-/// The user data of entries whose completion means nothing to an operation: an async cancel, and a
-/// linked timeout (which ends with `ETIME` when it fired, or `ECANCELED` when its operation ended
-/// first; either way the operation's own completion says what happened).
+impl fmt::Debug for UringTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UringTransport")
+            .field("id", &self.id)
+            .field("ring_count", &self.ring_count.load(Ordering::Relaxed))
+            .field("ring_entries", &self.ring_entries)
+            .field("supports_ftruncate", &self.supports_ftruncate)
+            .finish_non_exhaustive()
+    }
+}
+
+/// User data for auxiliary SQEs whose completion carries no user operation (`IORING_OP_ASYNC_CANCEL`
+/// and `IORING_OP_LINK_TIMEOUT`).
 const IGNORED: u64 = u64::MAX;
 
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 
 thread_local! {
-    /// This thread's ring of each `AsyncIo` it submitted to (by id).
+    /// Calling thread's ring for each live `UringTransport` (keyed by `id`).
     static MINE: RefCell<Vec<(usize, Weak<Ring>)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// One submitting thread's ring and the operations in flight on it.
+/// One submitting thread's kernel ring and in-flight operation slab.
 ///
-/// Field drop order matters: `uring` drops before `ops`, and `OpSlab::drop` leaks every operation
-/// whose slot is still active so the kernel can never write into freed heap buffers while tearing
-/// down.
+/// Field drop order is DMA-safety critical: `uring` drops BEFORE `ops`, and `OpSlab::drop` leaks
+/// any chunk with an active cell so the kernel can never write into freed memory during teardown.
 struct Ring {
     uring: IoUring,
-    /// Where this ring is in the engine's table: the lane of its operations' [`OpId`]s.
+    /// Lane index in `UringTransport::rings`.
     index: u32,
-    /// Pushing entries and entering the kernel: one claimant at a time. A thread that finds `sq`
-    /// claimed has already published its item to `incoming` and set `needs_flush`; the holder
-    /// re-checks `needs_flush` after releasing with `release_seq_cst`.
-    sq: ClaimCell<Queue>,
-    /// Lock-free hand-off queue for entries offered by submitters, cancellers, and short-piece
-    /// resumptions. The `sq` claimant drains it into [`Queue::backlog`].
-    incoming: Producer<Item, Multi>,
-    /// Dekker wakeup flag paired with `sq`: set only *after* `incoming.offer` publishes a slot (or
-    /// after `poll` frees room in `in_kernel`), cleared before `drain_incoming`, and re-checked
-    /// after `release_seq_cst`. Never signals for a merely reserved, unpublished queue slot.
-    needs_flush: AtomicBool,
-    /// Reaping: one poll at a time, enforced by [`SourceCell`].
-    cq: SourceCell<Consumer<Ended, Single>>,
-    /// Lock-free generation-tagged table of active operations on this ring.
+    /// Monotonic CQE completion counter advanced on every reaped CQE.
+    timeline: Arc<IoTimeline>,
+    /// Exclusive non-blocking access to the submission queue.
+    sq: ClaimCell<()>,
+    /// Set when `enter` failed or unwound with SQEs queued in the submission ring.
+    unsubmitted: AtomicBool,
+    /// Dekker flag indicating one or more slots in `ops` have `CANCEL_NEEDED` set.
+    has_pending_cancels: AtomicBool,
+    /// Single-poller gate for reading the completion queue.
+    cq: SourceCell<()>,
+    /// Lock-free generation-tagged table of active kernel operations on this ring.
     ops: OpSlab<Op>,
-    /// Entries handed to the submission queue and not yet reaped; at most the completion queue's
-    /// size, so the completion queue never overflows.
+    /// Entries currently in the kernel ring (submitted and not yet reaped); `<= capacity`.
     in_kernel: AtomicUsize,
     capacity: usize,
-    /// Completion-queue entries only async cancels may use: operations stop at `capacity -
-    /// reserve`, so a cancel always finds room once the cancels before it completed (they need no
-    /// peer to speak), and never waits for an operation. A cancel whose operation's piece still
-    /// waits in the backlog ends that operation there, and takes no room.
+    /// Completion-queue entries reserved exclusively for `IORING_OP_ASYNC_CANCEL`.
     reserve: usize,
 }
 
-/// What goes to the submission queue as one: an entry, or an entry and the timeout linked to it (the
-/// kernel must get the two together, so they are never split between two flushes).
-enum Item {
-    One(squeue::Entry),
-    /// The entry, its linked timeout, and the limit's point on the monotonic clock (a piece that
-    /// still waits when that passes never goes in).
-    Linked(Box<[squeue::Entry; 2]>, u64),
-    /// An async cancel of the operation with this user data. It is built when it goes in, may use
-    /// the completion queue's reserve (see [`Ring::reserve`]), and never goes in before an item of
-    /// its operation that still waits (the kernel must already hold what it cancels).
-    Cancel(u64),
-}
-
-struct Queue {
-    /// The drain side of [`Ring::incoming`]: only the `sq` claimant holds it.
-    incoming: Consumer<Item, Single>,
-    /// Waiting operations (FIFO + indexed deadline heap) and waiting kernel cancels.
-    backlog: Backlog,
-    /// Entries are in the submission queue that the kernel has not taken (an enter was refused).
-    unsubmitted: bool,
-    /// Operations that ended while their next piece waited in the backlog (a cancel, or their
-    /// limit): nothing of them is in the kernel. The poll concludes them.
-    ended: Producer<Ended, Multi>,
-}
-
-/// An operation that ended before its next piece reached the kernel, and why.
-struct Ended {
-    user_data: u64,
-    why: End,
-}
-
-#[derive(Clone, Copy)]
-enum End {
-    Cancelled,
-    LimitPassed,
-}
-
-/// The empty path of a `statx` of a descriptor.
+/// The empty path for `statx(2)` with `AT_EMPTY_PATH`.
 static EMPTY_PATH: &CStr = c"";
 
 /// Allocates a zeroed `libc::statx` result block on the heap so its address stays stable across
-/// io_uring submissions.
+/// `io_uring` submissions.
 fn zeroed_statx() -> Box<libc::statx> {
     // SAFETY: `libc::statx` is plain integers; all zeros is a valid value.
     Box::new(unsafe { std::mem::zeroed() })
-}
-
-/// Phase of a multi-step `create_dir_all` state machine in io_uring.
-enum CreateDirAllPhase {
-    Mkdir,
-    Statx(Box<libc::statx>),
-}
-
-/// State of a multi-step `create_dir_all` operation in io_uring.
-struct CreateDirAllState {
-    stack: CreateDirAllStack,
-    phase: CreateDirAllPhase,
-}
-
-impl CreateDirAllState {
-    /// Advances the state machine for a completion `result`, returning `Some(outcome)` when done or
-    /// `None` when the caller should resubmit the next SQE.
-    fn step(&mut self, result: i32) -> Option<io::Result<usize>> {
-        if result == -libc::EINTR {
-            return None;
-        }
-        match &self.phase {
-            CreateDirAllPhase::Mkdir => {
-                if result == 0 {
-                    if self.stack.pop() { Some(Ok(0)) } else { None }
-                } else if result == -libc::EEXIST || result == -libc::EISDIR {
-                    self.phase = CreateDirAllPhase::Statx(zeroed_statx());
-                    None
-                } else if result == -libc::ENOENT {
-                    if self.stack.push_parent() {
-                        None
-                    } else {
-                        Some(Err(io::Error::from_raw_os_error(libc::ENOENT)))
-                    }
-                } else {
-                    Some(Err(io::Error::from_raw_os_error(-result)))
-                }
-            }
-            CreateDirAllPhase::Statx(out) => {
-                let is_dir = result == 0
-                    && (out.stx_mask & libc::STATX_TYPE) != 0
-                    && dir_entry_kind_from_mode(libc::mode_t::from(out.stx_mode))
-                        == DirEntryKind::Dir;
-                if is_dir {
-                    self.phase = CreateDirAllPhase::Mkdir;
-                    if self.stack.pop() { Some(Ok(0)) } else { None }
-                } else {
-                    let code = if self.stack.is_final() {
-                        libc::EEXIST
-                    } else {
-                        libc::ENOTDIR
-                    };
-                    Some(Err(io::Error::from_raw_os_error(code)))
-                }
-            }
-        }
-    }
-}
-
-/// Phase of an asynchronous directory listing in io_uring.
-enum ListPhase {
-    /// Phase 1: `OpenAt(O_RDONLY | O_DIRECTORY | O_CLOEXEC)` in flight.
-    Opening { path: CString },
-    /// Phase 2a: `fd` is open; a `Nop` SQE yields between `getdents64` chunks.
-    Reading { fd: RawFd },
-    /// Phase 2b: `fd` is open; `Statx(fd, name, AT_SYMLINK_NOFOLLOW, STATX_TYPE)` resolves a
-    /// `DT_UNKNOWN` entry.
-    StatUnknown {
-        fd: RawFd,
-        current_index: usize,
-        current_name: CString,
-        out: Box<libc::statx>,
-        eof: bool,
-    },
-    /// Phase 3: `Close(fd)` in flight before concluding with `outcome`.
-    Closing {
-        fd: RawFd,
-        outcome: Option<io::Result<Vec<DirEntry>>>,
-    },
-}
-
-/// State of an asynchronous directory listing in io_uring.
-struct ListState {
-    phase: ListPhase,
-    entries: Vec<DirEntry>,
-    unknown: VecDeque<(usize, CString)>,
-    scratch: Vec<u8>,
-}
-
-impl ListState {
-    fn new(path: CString) -> Self {
-        Self {
-            phase: ListPhase::Opening { path },
-            entries: Vec::new(),
-            unknown: VecDeque::new(),
-            scratch: Vec::new(),
-        }
-    }
-
-    /// Reads one `getdents64` chunk from `fd` and transitions to `StatUnknown`, `Reading`, or
-    /// `Closing` for the next SQE.
-    fn read_chunk(&mut self, fd: RawFd) {
-        match getdents64_chunk(fd, &mut self.scratch) {
-            Err(error) if error.raw_os_error() == Some(libc::EINTR) => {
-                self.phase = ListPhase::Reading { fd };
-            }
-            Err(error) => {
-                self.phase = ListPhase::Closing {
-                    fd,
-                    outcome: Some(Err(error)),
-                };
-            }
-            Ok(0) => self.advance_after_unknowns(fd, true),
-            Ok(n) => {
-                if let Err(error) =
-                    parse_getdents64(&self.scratch[..n], &mut self.entries, &mut self.unknown)
-                {
-                    self.phase = ListPhase::Closing {
-                        fd,
-                        outcome: Some(Err(error)),
-                    };
-                    return;
-                }
-                self.advance_after_unknowns(fd, false);
-            }
-        }
-    }
-
-    fn advance_after_unknowns(&mut self, fd: RawFd, eof: bool) {
-        if let Some((current_index, current_name)) = self.unknown.pop_front() {
-            self.phase = ListPhase::StatUnknown {
-                fd,
-                current_index,
-                current_name,
-                out: zeroed_statx(),
-                eof,
-            };
-        } else if eof {
-            let entries = std::mem::take(&mut self.entries);
-            self.phase = ListPhase::Closing {
-                fd,
-                outcome: Some(Ok(entries)),
-            };
-        } else {
-            self.phase = ListPhase::Reading { fd };
-        }
-    }
-
-    /// Advances the listing state machine for a completion `result`, returning `Some(outcome)` when
-    /// finished or `None` when the caller should resubmit the next SQE.
-    fn step(&mut self, result: i32) -> Option<io::Result<Vec<DirEntry>>> {
-        match &mut self.phase {
-            ListPhase::Opening { .. } => {
-                if result == -libc::EINTR {
-                    return None;
-                }
-                if result < 0 {
-                    return Some(Err(io::Error::from_raw_os_error(-result)));
-                }
-                let fd = result as RawFd;
-                self.scratch = vec![0u8; GETDENTS_BUF_LEN];
-                self.read_chunk(fd);
-                None
-            }
-            ListPhase::Reading { fd } => {
-                let fd = *fd;
-                self.read_chunk(fd);
-                None
-            }
-            ListPhase::StatUnknown {
-                fd,
-                current_index,
-                out,
-                eof,
-                ..
-            } => {
-                if result == -libc::EINTR {
-                    return None;
-                }
-                let (fd, index, eof) = (*fd, *current_index, *eof);
-                if result == 0 {
-                    let kind = if (out.stx_mask & libc::STATX_TYPE) != 0 {
-                        dir_entry_kind_from_mode(libc::mode_t::from(out.stx_mode))
-                    } else {
-                        DirEntryKind::Other
-                    };
-                    self.entries[index].kind = kind;
-                } else if result == -libc::ENOENT {
-                    self.entries[index].kind = DirEntryKind::Other;
-                } else {
-                    self.phase = ListPhase::Closing {
-                        fd,
-                        outcome: Some(Err(io::Error::from_raw_os_error(-result))),
-                    };
-                    return None;
-                }
-                self.advance_after_unknowns(fd, eof);
-                None
-            }
-            ListPhase::Closing { outcome, .. } => {
-                // Never retry `Close` on `EINTR`; the descriptor is closed either way.
-                Some(outcome.take().expect("closing list op holds outcome"))
-            }
-        }
-    }
 }
 
 /// Scatter-gather `iovec` backing for `IORING_OP_SENDMSG`, stored inline up to
@@ -415,26 +171,20 @@ impl IovecStorage {
 }
 
 /// `msghdr` and `iovec` storage owned exclusively by one in-flight `SendVectored` `Op`.
-///
-/// Never self-referential before `OpSlab::open` moves `Op` into its stable `OpCell` address;
-/// [`prepare`](Self::prepare) populates `iovecs` and `msghdr` in place inside `OpSlab::open`'s
-/// `build` callback and `reap_one`'s `with_op_mut` closure.
 struct SendMsgBuf {
     iovecs: IovecStorage,
     msghdr: libc::msghdr,
 }
 
-// SAFETY: `SendMsgBuf` is owned exclusively by one `Op` inside its `OpCell` (mutated only under
-// `State::Idle` before publication and `State::Busy` on reap); its pointers are populated only
-// once `Op` rests at its stable `OpCell` address and refer only to `self.iovecs` and `Op::buf`.
+// SAFETY: `SendMsgBuf` is owned exclusively by one `Op` inside its `OpCell`; its pointers are set
+// only once `Op` rests at its stable `OpCell` address and refer only to `self.iovecs` and `Op::buf`.
 unsafe impl Send for SendMsgBuf {}
 
 impl SendMsgBuf {
     fn new(slice_count: usize) -> Self {
         Self {
             iovecs: IovecStorage::for_len(slice_count),
-            // SAFETY: `libc::msghdr` is a C struct of pointers and integers; all zeros is a valid
-            // empty message header.
+            // SAFETY: `libc::msghdr` is a C POD struct; all zeros is valid.
             msghdr: unsafe { std::mem::zeroed() },
         }
     }
@@ -461,11 +211,7 @@ impl SendMsgBuf {
     }
 }
 
-/// Inline address, `iovec`, 256-byte aligned `cmsg`, and `msghdr` storage for one UDP `sendmsg` or
-/// `recvmsg` operation inside an `OpCell`.
-///
-/// Populated in place inside `OpSlab::open`'s `build` callback once `Op` rests at its stable
-/// `OpCell` address; never self-referential before insertion into `OpSlab`.
+/// Inline address, `iovec`, aligned `cmsg`, and `msghdr` storage for one UDP `sendmsg`/`recvmsg`.
 struct UdpMsgBuf {
     addr: libc::sockaddr_storage,
     iovec: libc::iovec,
@@ -473,9 +219,8 @@ struct UdpMsgBuf {
     msghdr: libc::msghdr,
 }
 
-// SAFETY: `UdpMsgBuf` is owned exclusively by one `Op` inside its `OpCell` (mutated only under
-// `State::Idle` before publication and `State::Busy` on reap); its raw pointers are set only once
-// `Op` rests at its stable `OpCell` address and refer only to fields of `self` and `Op::buf`.
+// SAFETY: `UdpMsgBuf` is owned exclusively by one `Op` inside its `OpCell`; its raw pointers are
+// populated only once `Op` rests at its stable `OpCell` address and refer only to `self` and `Op::buf`.
 unsafe impl Send for UdpMsgBuf {}
 
 impl UdpMsgBuf {
@@ -529,17 +274,15 @@ impl UdpMsgBuf {
     }
 }
 
-/// Inline `iovec`, 64-byte aligned `cmsg`, and `msghdr` storage for one kTLS `sendmsg` or
-/// `recvmsg` operation inside an `OpCell`.
+/// Inline `iovec`, aligned `cmsg`, and `msghdr` storage for one kTLS `sendmsg`/`recvmsg`.
 struct TlsMsgBuf {
     iovec: libc::iovec,
     cmsg: [u64; TLS_CMSG_WORDS],
     msghdr: libc::msghdr,
 }
 
-// SAFETY: `TlsMsgBuf` is owned exclusively by one `Op` inside its `OpCell` (mutated only under
-// `State::Idle` before publication and `State::Busy` on reap); its raw pointers are set only once
-// `Op` rests at its stable `OpCell` address and refer only to fields of `self` and `Op::buf`.
+// SAFETY: `TlsMsgBuf` is owned exclusively by one `Op` inside its `OpCell`; its raw pointers are
+// populated only once `Op` rests at its stable `OpCell` address and refer only to `self` and `Op::buf`.
 unsafe impl Send for TlsMsgBuf {}
 
 impl TlsMsgBuf {
@@ -587,27 +330,29 @@ impl TlsMsgBuf {
     }
 }
 
-enum Kind {
+/// Single primitive kernel operation stored inside an [`OpSlab`] cell while in flight.
+enum OpKind {
     Read {
         fd: RawFd,
         offset: u64,
-        /// The most bytes of one piece.
-        piece: usize,
+        buf_offset: usize,
+        len: usize,
     },
     Write {
         fd: RawFd,
         offset: u64,
+        buf_offset: usize,
+        len: usize,
     },
     Send {
         fd: RawFd,
-        /// The most bytes of one piece.
-        piece: usize,
+        buf_offset: usize,
+        len: usize,
     },
     SendVectored {
         fd: RawFd,
-        /// The most bytes of one piece.
-        piece: usize,
-        cursor: VectoredCursor,
+        buf_offset: usize,
+        len: usize,
         msg: SendMsgBuf,
     },
     Recv {
@@ -616,7 +361,6 @@ enum Kind {
     Accept {
         fd: RawFd,
     },
-    /// The path stays in its own heap block (a `CString`) where the kernel reads it.
     OpenAt {
         path: CString,
         flags: i32,
@@ -626,81 +370,55 @@ enum Kind {
         from: CString,
         to: CString,
     },
-    /// Multi-step durable rename: `renameat` -> `openat(parent)` -> `fsync(parent)` -> `close(parent)`.
-    /// All three `CString`s stay heap-pinned while SQEs reference them.
-    RenameDurable {
-        from: CString,
-        to: CString,
-        parent: CString,
-        phase: DurableRenamePhase,
-    },
-    /// `statx(2)` of the descriptor itself (an empty path with `AT_EMPTY_PATH`). The result block
-    /// is boxed so that it stays where the kernel writes it.
     Statx {
         fd: RawFd,
         out: Box<libc::statx>,
     },
-    /// `IORING_OP_FSYNC` with `IORING_FSYNC_DATASYNC`.
     SyncData {
         fd: RawFd,
     },
-    /// `IORING_OP_FSYNC` without `DATASYNC` (full data and metadata flush).
     SyncAll {
         fd: RawFd,
     },
-    /// `IORING_OP_FTRUNCATE` (Linux 6.9+).
+    Close {
+        fd: RawFd,
+    },
     Ftruncate {
         fd: RawFd,
         len: u64,
     },
-    /// Truncate fallback for kernels lacking `IORING_OP_FTRUNCATE`: submits a no-op to the ring
-    /// and executes `ftruncate64(2)` when reaped.
-    FtruncateFallback {
-        fd: RawFd,
-        len: u64,
-    },
-    /// `IORING_OP_UNLINKAT` with `AT_FDCWD` and flags 0. The path stays in its own heap block
-    /// (`CString`) where the kernel reads it until completion.
     UnlinkAt {
         path: CString,
     },
-    /// Single directory creation via `IORING_OP_MKDIRAT`.
     MkDirAt {
         path: CString,
     },
-    /// Recursive directory creation via `IORING_OP_MKDIRAT` and `IORING_OP_STATX`.
-    CreateDirAll(Box<CreateDirAllState>),
-    /// Directory listing via `OpenAt` -> `getdents64` chunks + `Nop`/`Statx` -> `Close`.
-    ListDir(Box<ListState>),
-    /// The address is boxed so that it stays where the kernel reads it.
+    ReadDirChunk {
+        fd: RawFd,
+    },
     SendTo {
         fd: RawFd,
         addr: Box<libc::sockaddr_storage>,
         len: libc::socklen_t,
     },
-    /// UDP datagram or GSO batch send via `IORING_OP_SENDMSG` with inline cmsg buffer.
     SendUdp {
         fd: RawFd,
         meta: UdpSendMeta,
         msg: UdpMsgBuf,
     },
-    /// UDP datagram or GRO batch receive via `IORING_OP_RECVMSG` with inline cmsg buffer.
     RecvUdp {
         fd: RawFd,
         msg: UdpMsgBuf,
     },
-    /// Kernel TLS record receive via `IORING_OP_RECVMSG` with inline `SOL_TLS` cmsg buffer.
     RecvTls {
         fd: RawFd,
         msg: TlsMsgBuf,
     },
-    /// Outbound TLS control record via `IORING_OP_SENDMSG` with `TLS_SET_RECORD_TYPE` cmsg.
     SendTlsControl {
         fd: RawFd,
         record_type: TlsRecordType,
         msg: TlsMsgBuf,
     },
-    /// As `SendTo`, the address is boxed.
     Connect {
         fd: RawFd,
         addr: Box<libc::sockaddr_storage>,
@@ -708,51 +426,47 @@ enum Kind {
     },
 }
 
-/// Phase of a [`Kind::RenameDurable`] io_uring state machine.
-///
-/// Drop safety relies on [`OpSlab::drop`] forgetting active in-flight operations when a ring
-/// drops, so `parent_fd` is never closed while an `Fsync` or `Close` SQE referencing it is still
-/// in flight in the kernel.
-enum DurableRenamePhase {
-    Rename,
-    OpenParent,
-    FsyncParent {
-        parent_fd: RawFd,
-    },
-    CloseParent {
-        parent_fd: RawFd,
-        fsync_result: io::Result<()>,
+impl OpKind {
+    fn moved_before(&self) -> usize {
+        match self {
+            Self::Read { buf_offset, .. }
+            | Self::Write { buf_offset, .. }
+            | Self::Send { buf_offset, .. }
+            | Self::SendVectored { buf_offset, .. } => *buf_offset,
+            _ => 0,
+        }
+    }
+}
+
+/// Owned completion destination stored with an in-flight [`Op`].
+enum OpTarget {
+    Direct(DirectCompletion),
+    Stepped {
+        slot: Arc<StepResultCell>,
+        gate: Gate,
     },
 }
 
-/// An operation in flight. Its heap-owned buffers stay put until the operation is reaped.
-///
-/// Cancellation state lives in the owning slot's atomic state word in [`OpSlab`].
+/// One primitive operation in flight in the kernel.
 struct Op {
-    kind: Kind,
+    kind: OpKind,
     buf: Buf,
-    /// Bytes moved so far (reads, writes, and sends resubmit the rest).
-    moved: usize,
-    then: Then,
-    /// The time limit, if the operation has one.
+    target: OpTarget,
     limit: Option<Box<Limit>>,
 }
 
-/// An operation's time limit as an absolute point of the monotonic clock: the kernel's linked
-/// timeout reads `spec` (so it stays in its own block) at every submission of a piece, and the
-/// whole operation, not each piece, is bound by it.
+/// Monotonic deadline passed to `IORING_OP_LINK_TIMEOUT` (`spec` stays heap-pinned until reap).
 struct Limit {
     spec: types::Timespec,
     at_ns: u64,
 }
 
-/// The monotonic clock in nanoseconds, the clock a linked timeout counts on.
 fn monotonic_ns() -> u64 {
     let mut now = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
-    // SAFETY: `now` is a valid `timespec` for the call to write.
+    // SAFETY: `now` is a valid `timespec` for `clock_gettime` to write.
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut now) };
     (now.tv_sec as u64)
         .saturating_mul(1_000_000_000)
@@ -760,11 +474,9 @@ fn monotonic_ns() -> u64 {
 }
 
 impl Limit {
-    /// A limit that ends `limit` from now.
     fn after(limit: Duration) -> Box<Self> {
         let at_ns =
             monotonic_ns().saturating_add(u64::try_from(limit.as_nanos()).unwrap_or(u64::MAX));
-        // Seconds beyond what a `Timespec` holds are far past any process's life.
         let spec = types::Timespec::new()
             .sec((at_ns / 1_000_000_000).min(i64::MAX as u64))
             .nsec((at_ns % 1_000_000_000) as u32);
@@ -776,186 +488,128 @@ impl Limit {
     }
 }
 
+/// One or two stack-allocated SQEs prepared inside `OpSlab::open`.
+enum BuiltSqe {
+    One(squeue::Entry),
+    Linked([squeue::Entry; 2]),
+}
+
 impl Op {
-    /// What goes to the submission queue for the operation's next piece: its entry, with the
-    /// linked timeout of its limit.
-    fn item(&mut self, user_data: u64, max_piece: usize) -> Item {
+    fn build_sqes(&mut self, user_data: u64, max_piece: usize) -> BuiltSqe {
         let entry = self.entry(user_data, max_piece);
         match &self.limit {
-            None => Item::One(entry),
+            None => BuiltSqe::One(entry),
             Some(limit) => {
                 let timeout = opcode::LinkTimeout::new(&raw const limit.spec)
                     .flags(types::TimeoutFlags::ABS)
                     .build()
                     .user_data(IGNORED);
-                Item::Linked(
-                    Box::new([entry.flags(squeue::Flags::IO_LINK), timeout]),
-                    limit.at_ns,
-                )
+                BuiltSqe::Linked([entry.flags(squeue::Flags::IO_LINK), timeout])
             }
         }
     }
 
-    /// The submission entry for the operation's next piece.
     fn entry(&mut self, user_data: u64, max_piece: usize) -> squeue::Entry {
         let piece = |n: usize| u32::try_from(n.min(max_piece)).unwrap_or(u32::MAX);
         let entry = match &mut self.kind {
-            Kind::Read {
+            OpKind::Read {
                 fd,
                 offset,
-                piece: whole,
+                buf_offset,
+                len,
             } => {
-                let rest = &mut self.buf.bytes_mut()[self.moved..];
-                // A read goes in pieces of at most the caller's size, each piece's completion
-                // submitting the next (`IOSQE_ASYNC` instead made the submitting worker create an
-                // io worker thread now and then: worse).
-                let len = piece(rest.len().min(*whole));
-                opcode::Read::new(types::Fd(*fd), rest.as_mut_ptr(), len)
-                    .offset(*offset + self.moved as u64)
+                let rest = &mut self.buf.bytes_mut()[*buf_offset..];
+                let n = piece(rest.len().min(*len));
+                opcode::Read::new(types::Fd(*fd), rest.as_mut_ptr(), n)
+                    .offset(*offset)
                     .build()
             }
-            Kind::Write { fd, offset } => {
-                let rest = &self.buf.write_bytes()[self.moved..];
-                opcode::Write::new(types::Fd(*fd), rest.as_ptr(), piece(rest.len()))
-                    .offset(*offset + self.moved as u64)
-                    .build()
-            }
-            Kind::Send { fd, piece: whole } => {
-                // Pieces of at most the caller's size, as reads.
-                let bytes = &self.buf.write_bytes()[self.moved..];
-                opcode::Send::new(
-                    types::Fd(*fd),
-                    bytes.as_ptr(),
-                    piece(bytes.len().min(*whole)),
-                )
-                .flags(libc::MSG_NOSIGNAL)
-                .build()
-            }
-            Kind::SendVectored {
+            OpKind::Write {
                 fd,
-                piece: whole,
-                cursor,
+                offset,
+                buf_offset,
+                len,
+            } => {
+                let rest = &self.buf.write_bytes()[*buf_offset..];
+                let n = piece(rest.len().min(*len));
+                opcode::Write::new(types::Fd(*fd), rest.as_ptr(), n)
+                    .offset(*offset)
+                    .build()
+            }
+            OpKind::Send {
+                fd,
+                buf_offset,
+                len,
+            } => {
+                let rest = &self.buf.write_bytes()[*buf_offset..];
+                let n = piece(rest.len().min(*len));
+                opcode::Send::new(types::Fd(*fd), rest.as_ptr(), n)
+                    .flags(libc::MSG_NOSIGNAL)
+                    .build()
+            }
+            OpKind::SendVectored {
+                fd,
+                buf_offset,
+                len,
                 msg,
             } => {
                 let Buf::Vectored(vbuf) = &self.buf else {
-                    unreachable!("Kind::SendVectored always carries Buf::Vectored");
+                    unreachable!("OpKind::SendVectored always carries Buf::Vectored");
                 };
-                let window = (*whole).min(max_piece);
-                let msghdr_ptr = msg.prepare(vbuf, *cursor, window);
+                let mut cursor = VectoredCursor::default();
+                if *buf_offset > 0 {
+                    cursor.advance(vbuf, *buf_offset);
+                }
+                let window = (*len).min(max_piece);
+                let msghdr_ptr = msg.prepare(vbuf, cursor, window);
                 opcode::SendMsg::new(types::Fd(*fd), msghdr_ptr)
                     .flags(libc::MSG_NOSIGNAL as u32)
                     .build()
             }
-            Kind::Recv { fd } => {
+            OpKind::Recv { fd } => {
                 let bytes = self.buf.bytes_mut();
                 opcode::Recv::new(types::Fd(*fd), bytes.as_mut_ptr(), piece(bytes.len())).build()
             }
-            Kind::Accept { fd } => {
+            OpKind::Accept { fd } => {
                 opcode::Accept::new(types::Fd(*fd), std::ptr::null_mut(), std::ptr::null_mut())
                     .flags(libc::SOCK_CLOEXEC)
                     .build()
             }
-            Kind::OpenAt { path, flags, mode } => {
+            OpKind::OpenAt { path, flags, mode } => {
                 opcode::OpenAt::new(types::Fd(libc::AT_FDCWD), path.as_ptr())
                     .flags(*flags | libc::O_CLOEXEC)
                     .mode(*mode)
                     .build()
             }
-            Kind::RenameAt { from, to } => opcode::RenameAt::new(
+            OpKind::RenameAt { from, to } => opcode::RenameAt::new(
                 types::Fd(libc::AT_FDCWD),
                 from.as_ptr(),
                 types::Fd(libc::AT_FDCWD),
                 to.as_ptr(),
             )
             .build(),
-            Kind::RenameDurable {
-                from,
-                to,
-                parent,
-                phase,
-            } => match phase {
-                DurableRenamePhase::Rename => opcode::RenameAt::new(
-                    types::Fd(libc::AT_FDCWD),
-                    from.as_ptr(),
-                    types::Fd(libc::AT_FDCWD),
-                    to.as_ptr(),
-                )
-                .build(),
-                DurableRenamePhase::OpenParent => {
-                    opcode::OpenAt::new(types::Fd(libc::AT_FDCWD), parent.as_ptr())
-                        .flags(libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
-                        .build()
-                }
-                DurableRenamePhase::FsyncParent { parent_fd } => {
-                    opcode::Fsync::new(types::Fd(*parent_fd)).build()
-                }
-                DurableRenamePhase::CloseParent { parent_fd, .. } => {
-                    opcode::Close::new(types::Fd(*parent_fd)).build()
-                }
-            },
-            Kind::Statx { fd, out } => opcode::Statx::new(
-                types::Fd(*fd),
-                EMPTY_PATH.as_ptr(),
-                // The kernel writes through this pointer: it comes from a mutable borrow.
-                (&raw mut **out).cast(),
-            )
-            .flags(libc::AT_EMPTY_PATH)
-            .mask(libc::STATX_SIZE)
-            .build(),
-            Kind::SyncData { fd } => opcode::Fsync::new(types::Fd(*fd))
+            OpKind::Statx { fd, out } => {
+                opcode::Statx::new(types::Fd(*fd), EMPTY_PATH.as_ptr(), (&raw mut **out).cast())
+                    .flags(libc::AT_EMPTY_PATH)
+                    .mask(libc::STATX_SIZE)
+                    .build()
+            }
+            OpKind::SyncData { fd } => opcode::Fsync::new(types::Fd(*fd))
                 .flags(types::FsyncFlags::DATASYNC)
                 .build(),
-            Kind::SyncAll { fd } => opcode::Fsync::new(types::Fd(*fd)).build(),
-            Kind::Ftruncate { fd, len } => opcode::Ftruncate::new(types::Fd(*fd), *len).build(),
-            Kind::FtruncateFallback { .. } => opcode::Nop::new().build(),
-            Kind::UnlinkAt { path } => {
+            OpKind::SyncAll { fd } => opcode::Fsync::new(types::Fd(*fd)).build(),
+            OpKind::Close { fd } => opcode::Close::new(types::Fd(*fd)).build(),
+            OpKind::Ftruncate { fd, len } => opcode::Ftruncate::new(types::Fd(*fd), *len).build(),
+            OpKind::UnlinkAt { path } => {
                 opcode::UnlinkAt::new(types::Fd(libc::AT_FDCWD), path.as_ptr()).build()
             }
-            Kind::MkDirAt { path } => {
+            OpKind::MkDirAt { path } => {
                 opcode::MkDirAt::new(types::Fd(libc::AT_FDCWD), path.as_ptr())
                     .mode(0o777)
                     .build()
             }
-            Kind::CreateDirAll(state) => match &mut state.phase {
-                CreateDirAllPhase::Mkdir => opcode::MkDirAt::new(
-                    types::Fd(libc::AT_FDCWD),
-                    state.stack.current_cstr().as_ptr(),
-                )
-                .mode(0o777)
-                .build(),
-                CreateDirAllPhase::Statx(out) => opcode::Statx::new(
-                    types::Fd(libc::AT_FDCWD),
-                    state.stack.current_cstr().as_ptr(),
-                    (&raw mut **out).cast(),
-                )
-                .flags(0)
-                .mask(libc::STATX_TYPE)
-                .build(),
-            },
-            Kind::ListDir(state) => match &mut state.phase {
-                ListPhase::Opening { path } => {
-                    opcode::OpenAt::new(types::Fd(libc::AT_FDCWD), path.as_ptr())
-                        .flags(libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
-                        .mode(0)
-                        .build()
-                }
-                ListPhase::Reading { .. } => opcode::Nop::new().build(),
-                ListPhase::StatUnknown {
-                    fd,
-                    current_name,
-                    out,
-                    ..
-                } => opcode::Statx::new(
-                    types::Fd(*fd),
-                    current_name.as_ptr(),
-                    (&raw mut **out).cast(),
-                )
-                .flags(libc::AT_SYMLINK_NOFOLLOW)
-                .mask(libc::STATX_TYPE)
-                .build(),
-                ListPhase::Closing { fd, .. } => opcode::Close::new(types::Fd(*fd)).build(),
-            },
-            Kind::SendTo { fd, addr, len } => {
+            OpKind::ReadDirChunk { .. } => opcode::Nop::new().build(),
+            OpKind::SendTo { fd, addr, len } => {
                 let bytes = self.buf.write_bytes();
                 opcode::Send::new(types::Fd(*fd), bytes.as_ptr(), piece(bytes.len()))
                     .flags(libc::MSG_NOSIGNAL)
@@ -963,24 +617,24 @@ impl Op {
                     .dest_addr_len(*len)
                     .build()
             }
-            Kind::SendUdp { fd, meta, msg } => {
+            OpKind::SendUdp { fd, meta, msg } => {
                 let bytes = self.buf.write_bytes();
                 let msghdr_ptr = msg.prepare_send(bytes, meta);
                 opcode::SendMsg::new(types::Fd(*fd), msghdr_ptr)
                     .flags(libc::MSG_NOSIGNAL as u32)
                     .build()
             }
-            Kind::RecvUdp { fd, msg } => {
+            OpKind::RecvUdp { fd, msg } => {
                 let bytes = self.buf.bytes_mut();
                 let msghdr_ptr = msg.prepare_recv(bytes);
                 opcode::RecvMsg::new(types::Fd(*fd), msghdr_ptr).build()
             }
-            Kind::RecvTls { fd, msg } => {
+            OpKind::RecvTls { fd, msg } => {
                 let bytes = self.buf.bytes_mut();
                 let msghdr_ptr = msg.prepare_recv(bytes);
                 opcode::RecvMsg::new(types::Fd(*fd), msghdr_ptr).build()
             }
-            Kind::SendTlsControl {
+            OpKind::SendTlsControl {
                 fd,
                 record_type,
                 msg,
@@ -991,7 +645,7 @@ impl Op {
                     .flags(libc::MSG_NOSIGNAL as u32)
                     .build()
             }
-            Kind::Connect { fd, addr, len } => {
+            OpKind::Connect { fd, addr, len } => {
                 opcode::Connect::new(types::Fd(*fd), std::ptr::from_ref(&**addr).cast(), *len)
                     .build()
             }
@@ -999,78 +653,129 @@ impl Op {
         entry.user_data(user_data)
     }
 
-    /// Closes an open directory descriptor held by an in-flight `ListDir` during `Ring::drop` when
-    /// no kernel SQE references that descriptor.
-    fn close_safe_fd(&mut self, not_in_kernel: bool) {
-        let Kind::ListDir(state) = &mut self.kind else {
-            return;
-        };
-        let fd = match &mut state.phase {
-            ListPhase::Reading { fd } => Some(fd),
-            ListPhase::StatUnknown { fd, .. } | ListPhase::Closing { fd, .. } if not_in_kernel => {
-                Some(fd)
-            }
-            _ => None,
-        };
-        if let Some(fd) = fd
-            && *fd >= 0
+    /// Converts a kernel CQE `result` into a [`StepOutcome`] while `self` still rests at its
+    /// stable `OpCell` address (required for `msghdr.msg_control` / `msg_name` pointers).
+    fn reap_result(
+        &mut self,
+        result: i32,
+        cancelled: bool,
+        aborted_cancel: bool,
+    ) -> io::Result<StepOutcome> {
+        let moved = self.kind.moved_before();
+        if aborted_cancel {
+            return Err(Cancelled::error(moved));
+        }
+        if (result == -libc::ECANCELED || result == -libc::EINTR) && cancelled {
+            return Err(Cancelled::error(moved));
+        }
+        if (result == -libc::ECANCELED || result == -libc::EINTR)
+            && self.limit.as_ref().is_some_and(|l| l.passed())
         {
-            // SAFETY: either `ListPhase::Reading` (whose only SQE is a `Nop`, never referencing
-            // `fd`) or the SQE referencing `fd` is still in user space and was never handed to the
-            // kernel; `Ring::drop` holds exclusive ownership of the ring.
-            unsafe { libc::close(*fd) };
-            *fd = -1;
+            return Err(LimitPassed::error(moved));
+        }
+        if result < 0 {
+            return match &self.kind {
+                OpKind::SendUdp { meta, .. } => Err(udp::unix::map_send_error(
+                    io::Error::from_raw_os_error(-result),
+                    meta.gso_stride.is_some(),
+                )),
+                // On Linux, `close(2)` releases the descriptor even on `EINTR`.
+                OpKind::Close { .. } if result == -libc::EINTR => Ok(StepOutcome::Unit),
+                _ => Err(io::Error::from_raw_os_error(-result)),
+            };
+        }
+        match &self.kind {
+            OpKind::Read { .. }
+            | OpKind::Write { .. }
+            | OpKind::Send { .. }
+            | OpKind::SendVectored { .. }
+            | OpKind::Recv { .. }
+            | OpKind::SendTo { .. }
+            | OpKind::SendUdp { .. } => Ok(StepOutcome::Bytes(result as usize)),
+            OpKind::SendTlsControl { .. } => {
+                if result == 0 && self.buf.write_len() > 0 {
+                    Err(io::Error::from(io::ErrorKind::WriteZero))
+                } else {
+                    Ok(StepOutcome::Bytes(result as usize))
+                }
+            }
+            OpKind::Accept { .. } | OpKind::OpenAt { .. } => {
+                Ok(StepOutcome::Handle(result as usize))
+            }
+            OpKind::RenameAt { .. }
+            | OpKind::SyncData { .. }
+            | OpKind::SyncAll { .. }
+            | OpKind::Close { .. }
+            | OpKind::Ftruncate { .. }
+            | OpKind::UnlinkAt { .. }
+            | OpKind::MkDirAt { .. }
+            | OpKind::Connect { .. } => Ok(StepOutcome::Unit),
+            OpKind::Statx { out, .. } => {
+                if out.stx_mask & libc::STATX_SIZE == 0 {
+                    Err(io::Error::other("the file system gave no size"))
+                } else {
+                    Ok(StepOutcome::Len(out.stx_size))
+                }
+            }
+            OpKind::RecvUdp { msg, .. } => {
+                udp::unix::decode_recv_msg(&msg.addr, &msg.msghdr, result as usize)
+                    .map(StepOutcome::UdpRecv)
+            }
+            OpKind::RecvTls { msg, .. } => {
+                ktls::unix::decode_tls_recv_msg(&msg.msghdr, result as usize)
+                    .map(|(n, rt)| StepOutcome::TlsRecv(n, rt))
+            }
+            OpKind::ReadDirChunk { fd } => read_dir_chunk_linux(*fd),
         }
     }
 }
 
-/// Completed operation payload handed from `reap_one` to `conclude`.
-enum Outcome {
-    Int(io::Result<usize>),
-    DirList(io::Result<Vec<DirEntry>>),
-    UdpRecv(io::Result<UdpRecvMeta>),
-    TlsRecv(io::Result<(usize, TlsRecordType)>),
-}
-
-/// What reached an operation: a completion, or the end of an operation whose next piece never went
-/// in.
-enum Arrival {
-    Completion(i32),
-    Unsubmitted(End),
-}
-
-/// Decision made while holding exclusive `Busy` access to an operation's payload.
-enum Step {
-    End(Outcome),
-    Resubmit(Item, usize),
-}
-
-/// What a reaped completion means for its operation.
-#[allow(
-    clippy::large_enum_variant,
-    reason = "transient stack return from reap_one; keeping Op inline avoids heap allocation on hot-path completion"
-)]
-enum Reaped {
-    /// It ended: its continuation's frame goes out.
-    Ended(Op, Outcome),
-    /// A short read, write, send, or multi-step directory operation: the next step was offered to
-    /// the ring's queue (coordinated through the slot's atomic state word so any cancel queues
-    /// behind it); the caller flushes.
-    Again,
-    /// A completion of no operation (never expected).
-    Stray,
-}
-
-impl Drop for Ring {
-    fn drop(&mut self) {
-        if let Some(mut queue) = self.sq.try_claim() {
-            Self::drain_incoming(&mut queue);
-            self.ops.for_each_active_mut(|user_data, op| {
-                let not_in_kernel = queue.backlog.has_waiting(user_data);
-                op.close_safe_fd(not_in_kernel);
-            });
+/// Reads one `getdents64` chunk from `fd` and resolves any `DT_UNKNOWN` entries via `fstatat`.
+fn read_dir_chunk_linux(fd: RawFd) -> io::Result<StepOutcome> {
+    let mut scratch = vec![0u8; GETDENTS_BUF_LEN];
+    let n = loop {
+        match getdents64_chunk(fd, &mut scratch) {
+            Err(error) if error.raw_os_error() == Some(libc::EINTR) => continue,
+            other => break other?,
+        }
+    };
+    if n == 0 {
+        return Ok(StepOutcome::DirChunk {
+            entries: Vec::new(),
+            done: true,
+        });
+    }
+    let mut entries = Vec::new();
+    let mut unknown = VecDeque::new();
+    parse_getdents64(&scratch[..n], &mut entries, &mut unknown)?;
+    for (index, c_name) in unknown {
+        // SAFETY: `libc::stat` is a C POD struct; all zeros is valid before `fstatat` fills it.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = loop {
+            // SAFETY: `c_name` is a NUL-terminated path and `st` is valid writable storage.
+            let rc = unsafe {
+                libc::fstatat(fd, c_name.as_ptr(), &raw mut st, libc::AT_SYMLINK_NOFOLLOW)
+            };
+            if rc < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break rc;
+        };
+        if rc == 0 {
+            entries[index].kind = dir_entry_kind_from_mode(st.st_mode);
+        } else {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                entries[index].kind = DirEntryKind::Other;
+            } else {
+                return Err(err);
+            }
         }
     }
+    Ok(StepOutcome::DirChunk {
+        entries,
+        done: false,
+    })
 }
 
 /// Builds a kernel `IoUring` with `ring_entries` SQ entries and `cq_multiplier` CQ sizing.
@@ -1092,26 +797,31 @@ fn build_uring(ring_entries: u32, cq_multiplier: u32) -> io::Result<IoUring> {
 }
 
 impl Ring {
+    #[cfg(test)]
     fn new(index: u32, entries: u32) -> io::Result<Self> {
         let uring = IoUring::builder().setup_clamp().build(entries)?;
         Ok(Self::from_uring(
             uring,
             index,
+            Arc::new(IoTimeline::new(format!("io-uring-test-{index}"))),
             DEFAULT_CANCEL_RESERVE_DIVISOR,
-            MAX_OPS,
+            ops::MAX_OPS,
+            DEFAULT_SLAB_MIN_CHUNK,
+            DEFAULT_SLAB_MAX_CHUNK,
         ))
     }
 
-    /// Wraps an already-constructed `IoUring` at lane `index`. Infallible so slot reservation can
-    /// happen after `io_uring_setup` succeeds.
     fn from_uring(
         uring: IoUring,
         index: u32,
+        timeline: Arc<IoTimeline>,
         cancel_reserve_divisor: u32,
         max_ops_per_slab: u32,
+        slab_min_chunk: u32,
+        slab_max_chunk: u32,
     ) -> Self {
         let capacity = uring.params().cq_entries() as usize;
-        // A linked pair must always fit between the operations' room and the reserve.
+        // A linked pair must always fit between the operations' room and the cancel reserve.
         let reserve = if cancel_reserve_divisor == 0 {
             0
         } else {
@@ -1123,464 +833,117 @@ impl Ring {
             capacity - reserve >= 2,
             "a ring too small for a linked pair"
         );
-        let incoming: MpscQueue<Item> = MpscQueue::with_pool(INCOMING_CHUNK, 2);
-        let ended: MpscQueue<Ended> = MpscQueue::with_pool(INCOMING_CHUNK, 2);
         Self {
             uring,
             index,
-            sq: ClaimCell::new(Queue {
-                incoming: incoming.consumer(),
-                backlog: Backlog::new(),
-                unsubmitted: false,
-                ended: ended.producer(),
-            }),
-            incoming: incoming.producer(),
-            needs_flush: AtomicBool::new(false),
-            cq: SourceCell::new(ended.consumer()),
-            ops: OpSlab::new(max_ops_per_slab),
+            timeline,
+            sq: ClaimCell::new(()),
+            unsubmitted: AtomicBool::new(false),
+            has_pending_cancels: AtomicBool::new(false),
+            cq: SourceCell::new(()),
+            ops: OpSlab::with_chunks(max_ops_per_slab, slab_min_chunk, slab_max_chunk),
             in_kernel: AtomicUsize::new(0),
             capacity,
             reserve,
         }
     }
 
-    /// Appends `item` to the entries waiting for `sq`, without handing anything to the kernel:
-    /// [`flush_waiting`](Self::flush_waiting) does that. Ordering between a piece and its cancel
-    /// is enforced by the slot's `Issuing -> InFlight` handoff in [`OpSlab`].
-    fn offer(&self, item: Item) {
-        // Cannot fail: the queue is unbounded. Were it ever to, the entry would be lost with its
-        // operation still in `ops`: say so loudly.
-        let queued = self.incoming.offer(item);
-        assert!(
-            queued.is_ok(),
-            "the unbounded incoming queue refused an entry"
-        );
-        // Set only after `incoming.offer` returns (post-slot-publish) so a drainer never observes
-        // `needs_flush == true` for a reserved-but-unpublished queue slot. Using `swap` chains
-        // concurrent producers into a single release-acquire sequence with the drainer's
-        // `swap(false, SeqCst)`.
-        self.needs_flush.swap(true, Ordering::SeqCst);
+    fn has_cancel_room(&self, sq_len: usize, sq_cap: usize) -> bool {
+        self.in_kernel.load(Ordering::Acquire) < self.capacity && sq_len < sq_cap
     }
 
-    /// Signals that work waits for `sq` (for example after freeing room in `in_kernel`) and
-    /// flushes if `sq` is free.
-    fn request_flush(&self, enter: &Enter) {
-        self.needs_flush.swap(true, Ordering::SeqCst);
-        self.flush_waiting(enter);
+    fn has_op_room(&self, needed: usize, sq_len: usize, sq_cap: usize) -> bool {
+        self.in_kernel.load(Ordering::Acquire) + needed <= self.capacity - self.reserve
+            && sq_cap.saturating_sub(sq_len) >= needed
     }
 
-    /// Records that the operation ended with its next piece never reaching the kernel.
-    fn end_unsubmitted(ended: &Producer<Ended, Multi>, user_data: u64, why: End) {
-        // Cannot fail: the queue is unbounded.
-        let queued = ended.offer(Ended { user_data, why });
-        assert!(
-            queued.is_ok(),
-            "the unbounded queue of ended operations refused an entry"
-        );
+    /// Calls `enter` while holding `self.sq`, marking `unsubmitted = true` first so a panic inside
+    /// a test hook leaves queued SQEs recoverable by a later poll.
+    fn submit_sq(&self, enter: &Enter) {
+        self.unsubmitted.store(true, Ordering::Release);
+        let err = enter(&self.uring.submitter()).is_err();
+        self.unsubmitted.store(err, Ordering::Release);
     }
 
-    /// Drains published items from `queue.incoming` into `queue.backlog`, immediately canceling
-    /// any operation whose next piece is still waiting in `backlog`.
-    fn drain_incoming(queue: &mut Queue) {
-        let Queue {
-            incoming,
-            backlog,
-            ended,
-            ..
-        } = queue;
-        incoming.drain_all(|item| match item {
-            Item::One(entry) => backlog.push_one(entry),
-            Item::Linked(pair, at_ns) => backlog.push_linked(pair, at_ns),
-            Item::Cancel(target) => {
-                if backlog.push_cancel(target) {
-                    Self::end_unsubmitted(ended, target, End::Cancelled);
-                }
-            }
-        });
-    }
-
-    /// Ends operations whose next piece waits in the backlog past their limit: no piece starts
-    /// after the limit. Skips the clock read when no limited piece waits, and pops only expired
-    /// entries from the deadline min-heap (`O(1)` when nothing expired, `O(K log B)` for `K`
-    /// expirations).
-    fn end_passed_limits(queue: &mut Queue) {
-        if !queue.backlog.has_deadlines() {
-            return;
+    /// Drains `CANCEL_NEEDED` slots from `self.ops` into `sq` while room exists.
+    ///
+    /// Caller holds `self.sq`. Returns `(pushed_any, hit_full)`.
+    fn drain_cancels_locked(&self, sq: &mut squeue::SubmissionQueue<'_>) -> (bool, bool) {
+        let sq_cap = sq.capacity();
+        if !self.has_cancel_room(sq.len(), sq_cap) {
+            self.has_pending_cancels.store(true, Ordering::SeqCst);
+            return (false, true);
         }
-        let now = monotonic_ns();
-        let Queue { backlog, ended, .. } = queue;
-        backlog.expire_before(now, |user_data| {
-            Self::end_unsubmitted(ended, user_data, End::LimitPassed);
-        });
-    }
-
-    /// Moves backlog entries into the submission queue while the completion queue has room for
-    /// them, and enters the kernel when there is anything for it.
-    fn flush(&self, queue: &mut Queue, enter: &Enter) {
+        self.has_pending_cancels.store(false, Ordering::SeqCst);
         let mut pushed = false;
-        if !queue.backlog.is_empty() {
-            Self::end_passed_limits(queue);
-            if !queue.backlog.is_empty() {
-                // SAFETY: the `sq` claim is held, so this is the only `SubmissionQueue` of the
-                // ring.
-                let mut sq = unsafe { self.uring.submission_shared() };
-                let mut sq_full = false;
-
-                // Queued cancels target operations already in the kernel (cancels for waiting
-                // operations were resolved in `drain_incoming`) and may use the CQ reserve.
-                while let Some(target) = queue.backlog.front_cancel() {
-                    let in_kernel = self.in_kernel.load(Ordering::Acquire);
-                    if in_kernel + 1 > self.capacity {
-                        break;
-                    }
-                    let cancel = opcode::AsyncCancel::new(target).build().user_data(IGNORED);
-                    // SAFETY: an async cancel reads no user-space buffer.
-                    if unsafe { sq.push(&cancel) }.is_err() {
-                        sq_full = true;
-                        break;
-                    }
-                    queue.backlog.pop_cancel();
-                    self.in_kernel.fetch_add(1, Ordering::AcqRel);
-                    pushed = true;
-                }
-
-                // Operations go in strict FIFO order and stop at `capacity - reserve`.
-                if !sq_full {
-                    while let Some((node_idx, item)) = queue.backlog.front_op() {
-                        let entries = item.entries();
-                        let in_kernel = self.in_kernel.load(Ordering::Acquire);
-                        if in_kernel + entries > self.capacity - self.reserve {
-                            break;
-                        }
-                        // SAFETY: every pointer in the entry is into its operation's heap-owned
-                        // buffer, path, address, statx block, or `Limit`, which `ops` keeps
-                        // untouched until reaped (and leaks if the ring drops while in flight).
-                        let pushed_item = match item {
-                            // SAFETY: as above.
-                            WaitingItem::One(entry) => unsafe { sq.push(entry) },
-                            // SAFETY: as above.
-                            WaitingItem::Linked(pair) => unsafe { sq.push_multiple(&pair[..]) },
-                        };
-                        if pushed_item.is_err() {
-                            break;
-                        }
-                        queue.backlog.pop_front_op(node_idx);
-                        self.in_kernel.fetch_add(entries, Ordering::AcqRel);
-                        pushed = true;
-                    }
-                }
-                sq.sync();
-            }
-        }
-        if pushed || queue.unsubmitted {
-            // Set before the call: if the enter unwinds, the entries are queued and a later poll
-            // hands them over.
-            queue.unsubmitted = true;
-            queue.unsubmitted = enter(&self.uring.submitter()).is_err();
-        }
-    }
-
-    /// Hands over what waits (queued entries, a backlog, or entries an enter refused), unless
-    /// another thread holds `sq` right now: the holder re-checks `needs_flush` after releasing.
-    ///
-    /// # Why no published entry is stranded and nothing spins
-    ///
-    /// A producer P publishes its entry to `incoming` (`Release` on the slot), sets `needs_flush`
-    /// via `swap(true, SeqCst)`, and attempts `sq.try_claim()` (`SeqCst` CAS). A holder H clears
-    /// `needs_flush` via `swap(false, SeqCst)` before `drain_incoming()`, releases `sq` via
-    /// `release_seq_cst()` (`SeqCst` store + fence), and reads `needs_flush.load(SeqCst)`.
-    ///
-    /// - If P fails `try_claim()`, P's `swap(true)` precedes P's failed `try_claim()`, which
-    ///   precedes H's `release_seq_cst()`, which precedes H's `load(SeqCst)` in the total `SeqCst`
-    ///   order. Thus H observes `true` and loops to drain P's entry (or a later holder's
-    ///   `swap(false)` already synchronized with P's `swap(true)` and drained it).
-    /// - Because `needs_flush` is set only after `incoming.offer` returns, a producer paused
-    ///   between reserving a queue slot and publishing it leaves `needs_flush == false`: H exits
-    ///   cleanly without spinning, and the paused producer sets `needs_flush = true` and drains
-    ///   both its own slot and any slots published behind it once it resumes.
-    fn flush_waiting(&self, enter: &Enter) {
-        self.flush_waiting_with(enter, Self::drain_incoming);
-    }
-
-    fn flush_waiting_with(&self, enter: &Enter, mut drain: impl FnMut(&mut Queue)) {
-        loop {
-            let Some(mut queue) = self.sq.try_claim() else {
-                return;
-            };
-            // Clear before draining: `swap(false, SeqCst)` synchronizes with every prior
-            // `swap(true, SeqCst)` so `drain` observes every item published before this swap, while
-            // any later publish sets `needs_flush` back to `true` for the post-release re-check.
-            self.needs_flush.swap(false, Ordering::SeqCst);
-            drain(&mut queue);
-            if queue.unsubmitted || !queue.backlog.is_empty() {
-                self.flush(&mut queue, enter);
-            }
-            queue.release_seq_cst();
-            if !self.needs_flush.load(Ordering::SeqCst) {
-                return;
-            }
-        }
-    }
-
-    fn reap_one(&self, user_data: u64, arrival: Arrival, max_piece: usize) -> Reaped {
-        let Some((slot, generation, cell)) = self.ops.take_busy(user_data) else {
-            return Reaped::Stray;
-        };
-        // SAFETY: `take_busy` moved the slot to `State::Busy`, granting exclusive access to
-        // `cell.op`; the closure does not transition slot state.
-        let step = unsafe {
-            cell.with_op_mut(|op| match arrival {
-                Arrival::Unsubmitted(why) => {
-                    // As in the kernel's path: a cancelled operation ends as cancelled, whatever
-                    // else ended it too.
-                    let error = match why {
-                        End::LimitPassed if !cell.is_cancelled() => LimitPassed::error(op.moved),
-                        _ => Cancelled::error(op.moved),
-                    };
-                    Step::End(Outcome::Int(Err(error)))
-                }
-                Arrival::Completion(result) => match &mut op.kind {
-                    Kind::RenameDurable { phase, .. } => match step_durable_rename(phase, result) {
-                        None => Step::Resubmit(op.item(user_data, max_piece), 0),
-                        Some(ended) => Step::End(Outcome::Int(ended)),
-                    },
-                    Kind::MkDirAt { .. } => {
-                        if result == -libc::EINTR {
-                            Step::Resubmit(op.item(user_data, max_piece), 0)
-                        } else if result < 0 {
-                            Step::End(Outcome::Int(Err(io::Error::from_raw_os_error(-result))))
-                        } else {
-                            Step::End(Outcome::Int(Ok(0)))
-                        }
-                    }
-                    Kind::CreateDirAll(state) => match state.step(result) {
-                        Some(done) => Step::End(Outcome::Int(done)),
-                        None => Step::Resubmit(op.item(user_data, max_piece), 0),
-                    },
-                    Kind::ListDir(state) => match state.step(result) {
-                        Some(done) => Step::End(Outcome::DirList(done)),
-                        None => Step::Resubmit(op.item(user_data, max_piece), 0),
-                    },
-                    Kind::Read { .. } | Kind::Write { .. } | Kind::Send { .. } if result > 0 => {
-                        op.moved += result as usize;
-                        let total = if matches!(op.kind, Kind::Read { .. }) {
-                            op.buf.len()
-                        } else {
-                            op.buf.write_len()
-                        };
-                        if op.moved < total {
-                            if cell.is_cancelled() {
-                                // The cancel found the operation between two pieces: nothing in
-                                // the kernel was left to cancel, so this is where it ends.
-                                Step::End(Outcome::Int(Err(Cancelled::error(op.moved))))
-                            } else if op.limit.as_ref().is_some_and(|l| l.passed()) {
-                                // The whole operation is bound by the limit: no piece starts after
-                                // it.
-                                Step::End(Outcome::Int(Err(LimitPassed::error(op.moved))))
-                            } else {
-                                Step::Resubmit(op.item(user_data, max_piece), op.moved)
-                            }
-                        } else {
-                            Step::End(Outcome::Int(Ok(op.moved)))
-                        }
-                    }
-                    Kind::SendVectored { cursor, .. } if result > 0 => {
-                        let moved_now = result as usize;
-                        op.moved += moved_now;
-                        let Buf::Vectored(vbuf) = &op.buf else {
-                            unreachable!("Kind::SendVectored always carries Buf::Vectored");
-                        };
-                        let total = vbuf.total_bytes();
-                        if op.moved < total {
-                            cursor.advance(vbuf, moved_now);
-                            if cell.is_cancelled() {
-                                Step::End(Outcome::Int(Err(Cancelled::error(op.moved))))
-                            } else if op.limit.as_ref().is_some_and(|l| l.passed()) {
-                                Step::End(Outcome::Int(Err(LimitPassed::error(op.moved))))
-                            } else {
-                                Step::Resubmit(op.item(user_data, max_piece), op.moved)
-                            }
-                        } else {
-                            Step::End(Outcome::Int(Ok(op.moved)))
-                        }
-                    }
-                    Kind::Read { .. } if result == 0 => {
-                        if op.moved == 0 {
-                            Step::End(Outcome::Int(Err(io::Error::new(
-                                io::ErrorKind::UnexpectedEof,
-                                "the read is at or past the end of the file",
-                            ))))
-                        } else {
-                            Step::End(Outcome::Int(Ok(op.moved)))
-                        }
-                    }
-                    Kind::Write { .. } if result == 0 => {
-                        Step::End(Outcome::Int(Err(io::Error::from(io::ErrorKind::WriteZero))))
-                    }
-                    Kind::Send { .. } | Kind::SendVectored { .. } | Kind::SendTlsControl { .. }
-                        if result == 0 && op.buf.write_len() > 0 =>
-                    {
-                        Step::End(Outcome::Int(Err(io::Error::from(io::ErrorKind::WriteZero))))
-                    }
-                    // Ended by the cancel (`ECANCELED`), or interrupted while it was being
-                    // cancelled.
-                    _ if (result == -libc::ECANCELED || result == -libc::EINTR)
-                        && cell.is_cancelled() =>
-                    {
-                        Step::End(Outcome::Int(Err(Cancelled::error(op.moved))))
-                    }
-                    // The linked timeout cancelled it: the clock it counted on has reached the
-                    // limit.
-                    _ if (result == -libc::ECANCELED || result == -libc::EINTR)
-                        && op.limit.as_ref().is_some_and(|l| l.passed()) =>
-                    {
-                        Step::End(Outcome::Int(Err(LimitPassed::error(op.moved))))
-                    }
-                    Kind::Write { .. } if result == -libc::EINTR => {
-                        Step::Resubmit(op.item(user_data, max_piece), op.moved)
-                    }
-                    Kind::SendUdp { meta, .. } if result < 0 => {
-                        let error = udp::unix::map_send_error(
-                            io::Error::from_raw_os_error(-result),
-                            meta.gso_stride.is_some(),
-                        );
-                        Step::End(Outcome::Int(Err(error)))
-                    }
-                    _ if result < 0 => {
-                        Step::End(Outcome::Int(Err(io::Error::from_raw_os_error(-result))))
-                    }
-                    Kind::RecvUdp { msg, .. } => {
-                        let decoded =
-                            udp::unix::decode_recv_msg(&msg.addr, &msg.msghdr, result as usize);
-                        Step::End(Outcome::UdpRecv(decoded))
-                    }
-                    Kind::RecvTls { msg, .. } => {
-                        let decoded = ktls::unix::decode_tls_recv_msg(&msg.msghdr, result as usize);
-                        Step::End(Outcome::TlsRecv(decoded))
-                    }
-                    Kind::Statx { out, .. } => {
-                        let len = if out.stx_mask & libc::STATX_SIZE == 0 {
-                            Err(io::Error::other("the file system gave no size"))
-                        } else {
-                            usize::try_from(out.stx_size)
-                                .map_err(|_| io::Error::from_raw_os_error(libc::EOVERFLOW))
-                        };
-                        Step::End(Outcome::Int(len))
-                    }
-                    Kind::FtruncateFallback { fd, len } => match ftruncate_fallback(*fd, *len) {
-                        Ok(()) => Step::End(Outcome::Int(Ok(0))),
-                        Err(error) if error.raw_os_error() == Some(libc::EINTR) => {
-                            Step::Resubmit(op.item(user_data, max_piece), 0)
-                        }
-                        Err(error) => Step::End(Outcome::Int(Err(error))),
-                    },
-                    _ => Step::End(Outcome::Int(Ok(result as usize))),
-                },
-            })
-        };
-        match step {
-            Step::Resubmit(item, moved) => match cell.begin_resubmit(generation) {
-                Ok(piece) => {
-                    self.offer(item);
-                    if cell.finish_issue(generation, piece) {
-                        self.offer(Item::Cancel(user_data));
-                    }
-                    Reaped::Again
-                }
-                Err(()) => {
-                    // Cancelled after `item` was built and before entering `Issuing`: drop the
-                    // unoffered item and end as cancelled here.
-                    drop(item);
-                    let op = self.ops.complete(slot, cell);
-                    Reaped::Ended(op, Outcome::Int(Err(Cancelled::error(moved))))
-                }
+        let hit_full = self.ops.drain_cancel_needed(
+            sq,
+            |sq| self.has_cancel_room(sq.len(), sq_cap),
+            |sq, target| {
+                let cancel = opcode::AsyncCancel::new(target).build().user_data(IGNORED);
+                // SAFETY: `AsyncCancel` reads no user-space buffer; room was verified above.
+                let ok = unsafe { sq.push(&cancel) }.is_ok();
+                debug_assert!(ok, "cancel SQ push failed after room check");
+                self.in_kernel.fetch_add(1, Ordering::AcqRel);
+                pushed = true;
             },
-            Step::End(ended) => {
-                let op = self.ops.complete(slot, cell);
-                Reaped::Ended(op, ended)
+        );
+        if hit_full {
+            self.has_pending_cancels.store(true, Ordering::SeqCst);
+        }
+        (pushed, hit_full)
+    }
+
+    /// Claims `sq` without blocking to flush unsubmitted SQEs and drain pending kernel cancels,
+    /// re-checking `has_pending_cancels` after `release_seq_cst` unless SQ/CQ was full.
+    fn flush_cancels_and_unsubmitted(&self, enter: &Enter) {
+        loop {
+            let Some(guard) = self.sq.try_claim() else {
+                return;
+            };
+            let mut hit_full = false;
+            let mut pushed = false;
+            if self.has_pending_cancels.load(Ordering::Acquire) {
+                let was_unsubmitted = self.unsubmitted.load(Ordering::Acquire);
+                // SAFETY: `guard` holds exclusive access to `self.sq`.
+                let mut sq = unsafe { self.uring.submission_shared() };
+                if was_unsubmitted && sq.len() == sq.capacity() {
+                    drop(sq);
+                    self.submit_sq(enter);
+                    // SAFETY: `guard` still holds exclusive access to `self.sq`.
+                    sq = unsafe { self.uring.submission_shared() };
+                }
+                let (p, full) = self.drain_cancels_locked(&mut sq);
+                pushed = p;
+                hit_full = full;
+                if pushed {
+                    sq.sync();
+                }
+            }
+            if pushed || self.unsubmitted.load(Ordering::Acquire) {
+                self.submit_sq(enter);
+            }
+            guard.release_seq_cst();
+            if hit_full || !self.has_pending_cancels.load(Ordering::SeqCst) {
+                return;
             }
         }
     }
-}
 
-/// Advances a [`Kind::RenameDurable`] operation on CQE `result`.
-///
-/// Returns `None` when another SQE must be submitted for the current or next phase, or
-/// `Some(outcome)` when the operation is complete.
-fn step_durable_rename(phase: &mut DurableRenamePhase, result: i32) -> Option<io::Result<usize>> {
-    match phase {
-        DurableRenamePhase::Rename => {
-            if result == -libc::EINTR {
-                return None;
-            }
-            if result < 0 {
-                return Some(Err(io::Error::from_raw_os_error(-result)));
-            }
-            *phase = DurableRenamePhase::OpenParent;
-            None
+    #[cfg(test)]
+    fn push_raw_entry_for_test(&self, entry: squeue::Entry, enter: &Enter) {
+        let guard = self.sq.try_claim().expect("test ring sq is free");
+        {
+            // SAFETY: `guard` holds exclusive access to `self.sq`; test passes a `Nop` entry.
+            let mut sq = unsafe { self.uring.submission_shared() };
+            // SAFETY: test passes a `Nop` entry referencing no user-space memory.
+            let ok = unsafe { sq.push(&entry) }.is_ok();
+            assert!(ok, "test SQ had no room for raw entry");
+            sq.sync();
+            self.in_kernel.fetch_add(1, Ordering::AcqRel);
         }
-        DurableRenamePhase::OpenParent => {
-            if result == -libc::EINTR {
-                return None;
-            }
-            if result < 0 {
-                return Some(Err(io::Error::from_raw_os_error(-result)));
-            }
-            *phase = DurableRenamePhase::FsyncParent {
-                parent_fd: result as RawFd,
-            };
-            None
-        }
-        DurableRenamePhase::FsyncParent { parent_fd } => {
-            if result == -libc::EINTR {
-                return None;
-            }
-            let fsync_result = if result < 0 {
-                Err(io::Error::from_raw_os_error(-result))
-            } else {
-                Ok(())
-            };
-            let fd = *parent_fd;
-            *phase = DurableRenamePhase::CloseParent {
-                parent_fd: fd,
-                fsync_result,
-            };
-            None
-        }
-        DurableRenamePhase::CloseParent { fsync_result, .. } => {
-            // On Linux, `close(2)` releases the descriptor even on `EINTR`; retrying would risk
-            // closing a descriptor reused by another thread.
-            let close_result = if result < 0 && result != -libc::EINTR {
-                Err(io::Error::from_raw_os_error(-result))
-            } else {
-                Ok(())
-            };
-            let fsync_result = std::mem::replace(fsync_result, Ok(()));
-            Some(fsync_result.and(close_result).map(|()| 0))
-        }
-    }
-}
-
-/// The continuation's frame for an ended operation.
-fn conclude(op: Op, outcome: Outcome) -> FrameBox {
-    let Op {
-        kind,
-        mut buf,
-        moved,
-        then,
-        ..
-    } = op;
-    match outcome {
-        Outcome::Int(result) => {
-            let fills = matches!(kind, Kind::Read { .. } | Kind::Recv { .. });
-            if matches!(kind, Kind::Write { .. }) {
-                buf.set_owned_filled(moved);
-            }
-            conclude_io(buf, then, fills, result)
-        }
-        Outcome::DirList(result) => conclude_dir_list(then, result),
-        Outcome::UdpRecv(result) => conclude_udp_recv(buf, then, result),
-        Outcome::TlsRecv(result) => conclude_tls_recv(buf, then, result),
+        self.submit_sq(enter);
+        guard.release_seq_cst();
     }
 }
 
@@ -1591,9 +954,6 @@ pub(super) fn c_path(path: &Path) -> io::Result<CString> {
 }
 
 /// Parent directory of `path` to open and `fsync` after renaming to `path`.
-///
-/// A bare relative filename (whose [`Path::parent`] is `Some("")`) resolves to `"."`, and a path
-/// with no parent (such as `"/"`) resolves to `"/"`.
 pub(super) fn parent_dir_for(path: &Path) -> &Path {
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
@@ -1605,7 +965,7 @@ pub(super) fn parent_dir_for(path: &Path) -> &Path {
 pub(super) fn socket_address(
     to: std::net::SocketAddr,
 ) -> (Box<libc::sockaddr_storage>, libc::socklen_t) {
-    // SAFETY: `sockaddr_storage` is plain old data; all zeros is a valid (unspecified) address.
+    // SAFETY: `sockaddr_storage` is plain old data; all zeros is valid.
     let mut storage: Box<libc::sockaddr_storage> = Box::new(unsafe { std::mem::zeroed() });
     let len = match to {
         std::net::SocketAddr::V4(v4) => {
@@ -1650,244 +1010,20 @@ pub(super) fn socket_address(
     )
 }
 
-impl Uring {
-    /// The engine on the native `io_uring_enter`; the error is the first ring's setup refusal.
-    pub(super) fn native(options: &AsyncIoOptions) -> io::Result<Self> {
-        Self::probed_with_options(
-            Box::new(|submitter: &Submitter<'_>| submitter.submit()),
-            MAX_PIECE,
-            options,
-        )
-    }
-
-    /// As [`with`](Self::with), after proving that the kernel accepts a submission: some seccomp profiles allow
-    /// `io_uring_setup` and refuse `io_uring_enter`, and every operation would then wait for ever. A no-op is
-    /// submitted through `enter` on a ring of its own, which returns at once (it does not wait for the
-    /// completion); the error is whatever `enter` refused with.
-    #[cfg(test)]
-    pub(super) fn probed(enter: Box<Enter>, max_piece: usize) -> io::Result<Self> {
-        Self::probed_with_options(enter, max_piece, &AsyncIoOptions::default())
-    }
-
-    fn probed_with_options(
-        enter: Box<Enter>,
-        max_piece: usize,
-        options: &AsyncIoOptions,
-    ) -> io::Result<Self> {
-        let ring = Ring::new(0, 2)?;
-        {
-            // SAFETY: the ring is this function's own: this is its only `SubmissionQueue`.
-            let mut sq = unsafe { ring.uring.submission_shared() };
-            let nop = opcode::Nop::new().build().user_data(IGNORED);
-            // SAFETY: a no-op entry reads no memory.
-            if unsafe { sq.push(&nop) }.is_err() {
-                return Err(io::Error::other("the probe ring has no room"));
-            }
-        }
-        enter(&ring.uring.submitter())?;
-        drop(ring);
-        Self::with_options(enter, max_piece, options)
-    }
-
-    /// An engine with `enter` in place of `io_uring_enter` and pieces of at most `max_piece` bytes
-    /// (tests: the stand-in backend).
-    #[cfg(test)]
-    fn with(enter: Box<Enter>, max_piece: usize) -> io::Result<Self> {
-        Self::with_options(enter, max_piece, &AsyncIoOptions::default())
-    }
-
-    /// As [`with`](Self::with), with rings of `ring_entries` submission-queue entries.
-    #[cfg(test)]
-    fn sized(enter: Box<Enter>, max_piece: usize, ring_entries: u32) -> io::Result<Self> {
-        Self::with_options(
-            enter,
-            max_piece,
-            &AsyncIoOptions {
-                ring_entries,
-                ..AsyncIoOptions::default()
-            },
-        )
-    }
-
-    /// Builds an engine with `enter`, `max_piece`, and the validated ring settings of `options`.
-    fn with_options(
-        enter: Box<Enter>,
-        max_piece: usize,
-        options: &AsyncIoOptions,
-    ) -> io::Result<Self> {
-        // A ring proves the kernel allows io_uring before anything relies on it.
-        let probe_ring = build_uring(options.ring_entries, options.cq_multiplier)?;
-        let supports_ftruncate = probe_opcode(&probe_ring, opcode::Ftruncate::CODE);
-        drop(probe_ring);
-        Ok(Self {
-            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-            rings: (0..options.max_rings).map(|_| OnceLock::new()).collect(),
-            ring_count: AtomicUsize::new(0),
-            enter,
-            ring_entries: options.ring_entries,
-            cq_multiplier: options.cq_multiplier,
-            cancel_reserve_divisor: options.cancel_reserve_divisor,
-            max_ops_per_slab: options.max_ops_per_slab,
-            max_piece: max_piece.clamp(1, MAX_PIECE),
-            supports_ftruncate,
-        })
-    }
-
-    /// The calling thread's ring, made on first use without locking.
-    fn ring(&self) -> io::Result<Arc<Ring>> {
-        MINE.with_borrow_mut(|mine| {
-            mine.retain(|(_, ring)| ring.strong_count() > 0);
-            if let Some(ring) = mine
-                .iter()
-                .find(|(id, _)| *id == self.id)
-                .and_then(|(_, ring)| ring.upgrade())
-            {
-                return Ok(ring);
-            }
-            let max_rings = self.rings.len();
-            if self.ring_count.load(Ordering::Acquire) >= max_rings {
-                return Err(io::Error::other("too many threads submit to this AsyncIo"));
-            }
-            // Build the kernel ring before reserving a slot so a setup failure never wastes or
-            // strands an empty slot. If another thread claimed the last slot meanwhile, `uring`
-            // drops cleanly and closes its descriptor.
-            let uring = build_uring(self.ring_entries, self.cq_multiplier)?;
-            let Ok(index) = self
-                .ring_count
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                    (n < max_rings).then_some(n + 1)
-                })
-            else {
-                return Err(io::Error::other("too many threads submit to this AsyncIo"));
-            };
-            let ring = Arc::new(Ring::from_uring(
-                uring,
-                index as u32,
-                self.cancel_reserve_divisor,
-                self.max_ops_per_slab,
-            ));
-            let installed = self.rings[index].set(ring.clone());
-            debug_assert!(installed.is_ok(), "reserved ring slot already initialized");
-            mine.push((self.id, Arc::downgrade(&ring)));
-            Ok(ring)
-        })
-    }
-
-    fn kind(&self, request: Request, slice_count: usize) -> io::Result<Kind> {
-        Ok(match request {
-            Request::Read {
-                file,
-                offset,
-                piece,
-            } => Kind::Read {
-                fd: file as RawFd,
-                offset,
-                piece,
-            },
-            Request::Write { file, offset } => Kind::Write {
-                fd: file as RawFd,
-                offset,
-            },
-            Request::Send { sock, piece } => Kind::Send {
-                fd: sock as RawFd,
-                piece,
-            },
-            Request::SendVectored { sock, piece } => Kind::SendVectored {
-                fd: sock as RawFd,
-                piece,
-                cursor: VectoredCursor::default(),
-                msg: SendMsgBuf::new(slice_count),
-            },
-            Request::Recv { sock } => Kind::Recv { fd: sock as RawFd },
-            Request::Accept { listener } => Kind::Accept {
-                fd: listener as RawFd,
-            },
-            Request::OpenAt { path, flags, mode } => Kind::OpenAt {
-                path: c_path(&path)?,
-                flags,
-                mode: mode as libc::mode_t,
-            },
-            Request::Open { path, spec } => Kind::OpenAt {
-                path: c_path(&path)?,
-                flags: open_flags(spec),
-                mode: spec.unix_mode as libc::mode_t,
-            },
-            Request::Rename { from, to } => Kind::RenameAt {
-                from: c_path(&from)?,
-                to: c_path(&to)?,
-            },
-            Request::RenameDurable { from, to } => Kind::RenameDurable {
-                from: c_path(&from)?,
-                parent: c_path(parent_dir_for(&to))?,
-                to: c_path(&to)?,
-                phase: DurableRenamePhase::Rename,
-            },
-            Request::FileLen { file } => Kind::Statx {
-                fd: file as RawFd,
-                out: zeroed_statx(),
-            },
-            Request::SyncData { file } => Kind::SyncData { fd: file as RawFd },
-            Request::SyncAll { file } => Kind::SyncAll { fd: file as RawFd },
-            Request::Truncate { file, len } => {
-                if self.supports_ftruncate {
-                    Kind::Ftruncate {
-                        fd: file as RawFd,
-                        len,
-                    }
-                } else {
-                    Kind::FtruncateFallback {
-                        fd: file as RawFd,
-                        len,
-                    }
-                }
-            }
-            Request::Unlink { path } => Kind::UnlinkAt {
-                path: c_path(&path)?,
-            },
-            Request::ListDir { path } => Kind::ListDir(Box::new(ListState::new(c_path(&path)?))),
-            Request::CreateDir { path } => Kind::MkDirAt {
-                path: c_path(&path)?,
-            },
-            Request::CreateDirAll { path } => Kind::CreateDirAll(Box::new(CreateDirAllState {
-                stack: CreateDirAllStack::new(&path)?,
-                phase: CreateDirAllPhase::Mkdir,
-            })),
-            Request::SendTo { sock, to } => {
-                let (addr, len) = socket_address(to);
-                Kind::SendTo {
-                    fd: sock as RawFd,
-                    addr,
-                    len,
-                }
-            }
-            Request::SendUdp { sock, meta } => Kind::SendUdp {
-                fd: sock as RawFd,
-                meta,
-                msg: UdpMsgBuf::new(),
-            },
-            Request::RecvUdp { sock } => Kind::RecvUdp {
-                fd: sock as RawFd,
-                msg: UdpMsgBuf::new(),
-            },
-            Request::RecvTls { sock } => Kind::RecvTls {
-                fd: sock as RawFd,
-                msg: TlsMsgBuf::new(),
-            },
-            Request::SendTlsControl { sock, record_type } => Kind::SendTlsControl {
-                fd: sock as RawFd,
-                record_type,
-                msg: TlsMsgBuf::new(),
-            },
-            Request::Connect { sock, to } => {
-                let (addr, len) = socket_address(to);
-                Kind::Connect {
-                    fd: sock as RawFd,
-                    addr,
-                    len,
-                }
-            }
-        })
-    }
+/// `open(2)` flags for an [`OpenSpec`].
+pub(super) fn open_flags(spec: OpenSpec) -> i32 {
+    let access = match (spec.read, spec.write) {
+        (_, false) => libc::O_RDONLY,
+        (false, true) => libc::O_WRONLY,
+        (true, true) => libc::O_RDWR,
+    };
+    let create = match spec.create {
+        Create::Never => 0,
+        Create::IfMissing => libc::O_CREAT,
+        Create::New => libc::O_CREAT | libc::O_EXCL,
+        Create::Truncate => libc::O_CREAT | libc::O_TRUNC,
+    };
+    access | create
 }
 
 /// Returns whether the kernel backing `uring` advertises support for `op` via
@@ -1912,68 +1048,467 @@ fn ftruncate_fallback(fd: RawFd, len: u64) -> io::Result<()> {
     }
 }
 
-/// `open(2)` flags for an [`OpenSpec`].
-pub(super) fn open_flags(spec: OpenSpec) -> i32 {
-    let access = match (spec.read, spec.write) {
-        (_, false) => libc::O_RDONLY,
-        (false, true) => libc::O_WRONLY,
-        (true, true) => libc::O_RDWR,
-    };
-    let create = match spec.create {
-        Create::Never => 0,
-        Create::IfMissing => libc::O_CREAT,
-        Create::New => libc::O_CREAT | libc::O_EXCL,
-        Create::Truncate => libc::O_CREAT | libc::O_TRUNC,
-    };
-    access | create
+impl UringTransport {
+    /// Creates a native `io_uring` transport, proving both `io_uring_setup` and `io_uring_enter`.
+    pub(crate) fn native(options: &AsyncIoOptions, partitions: usize) -> io::Result<Self> {
+        Self::probed_with_options(
+            Box::new(|submitter: &Submitter<'_>| submitter.submit()),
+            MAX_PIECE,
+            options,
+            partitions,
+        )
+    }
+
+    /// As [`with_options`](Self::with_options), after probing that the kernel accepts an
+    /// `io_uring_enter` submission.
+    #[cfg(test)]
+    pub(crate) fn probed(enter: Box<Enter>, max_piece: usize) -> io::Result<Self> {
+        Self::probed_with_options(enter, max_piece, &AsyncIoOptions::default(), 1)
+    }
+
+    fn probed_with_options(
+        enter: Box<Enter>,
+        max_piece: usize,
+        options: &AsyncIoOptions,
+        partitions: usize,
+    ) -> io::Result<Self> {
+        let probe: IoUring = IoUring::builder().setup_clamp().build(2)?;
+        {
+            // SAFETY: `probe` is exclusively owned by this function.
+            let mut sq = unsafe { probe.submission_shared() };
+            let nop = opcode::Nop::new().build().user_data(IGNORED);
+            // SAFETY: a `Nop` entry reads no memory.
+            if unsafe { sq.push(&nop) }.is_err() {
+                return Err(io::Error::other("the probe ring has no room"));
+            }
+            sq.sync();
+        }
+        enter(&probe.submitter())?;
+        drop(probe);
+        Self::with_options(enter, max_piece, options, partitions)
+    }
+
+    #[cfg(test)]
+    fn with(enter: Box<Enter>, max_piece: usize) -> io::Result<Self> {
+        Self::with_options(enter, max_piece, &AsyncIoOptions::default(), 1)
+    }
+
+    #[cfg(test)]
+    fn sized(enter: Box<Enter>, max_piece: usize, ring_entries: u32) -> io::Result<Self> {
+        Self::with_options(
+            enter,
+            max_piece,
+            &AsyncIoOptions {
+                ring_entries,
+                ..AsyncIoOptions::default()
+            },
+            1,
+        )
+    }
+
+    /// Builds a transport with `enter`, `max_piece`, and the validated settings of `options`.
+    pub(crate) fn with_options(
+        enter: Box<Enter>,
+        max_piece: usize,
+        options: &AsyncIoOptions,
+        partitions: usize,
+    ) -> io::Result<Self> {
+        let probe_ring = build_uring(options.ring_entries, options.cq_multiplier)?;
+        let supports_ftruncate = probe_opcode(&probe_ring, opcode::Ftruncate::CODE);
+        drop(probe_ring);
+        let timeline_count = partitions.max(1).min(options.max_rings);
+        let timelines = (0..timeline_count)
+            .map(|i| Arc::new(IoTimeline::new(format!("io-uring-{i}"))))
+            .collect();
+        Ok(Self {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            rings: (0..options.max_rings).map(|_| OnceLock::new()).collect(),
+            ring_count: AtomicUsize::new(0),
+            timelines,
+            enter,
+            ring_entries: options.ring_entries,
+            cq_multiplier: options.cq_multiplier,
+            cancel_reserve_divisor: options.cancel_reserve_divisor,
+            max_ops_per_slab: options.max_ops_per_slab,
+            slab_min_chunk: options.slab_min_chunk,
+            slab_max_chunk: options.slab_max_chunk,
+            max_piece: max_piece.clamp(1, MAX_PIECE),
+            supports_ftruncate,
+        })
+    }
+
+    /// Whether the kernel advertises `IORING_OP_FTRUNCATE`.
+    pub(crate) fn supports_ftruncate(&self) -> bool {
+        self.supports_ftruncate
+    }
+
+    #[cfg(test)]
+    pub(crate) fn disable_ftruncate(&mut self) {
+        self.supports_ftruncate = false;
+    }
+
+    /// Calling thread's ring, created lazily on first use without locking.
+    fn ring(&self) -> io::Result<Arc<Ring>> {
+        MINE.with_borrow_mut(|mine| {
+            mine.retain(|(_, ring)| ring.strong_count() > 0);
+            if let Some(ring) = mine
+                .iter()
+                .find(|(id, _)| *id == self.id)
+                .and_then(|(_, ring)| ring.upgrade())
+            {
+                return Ok(ring);
+            }
+            let max_rings = self.rings.len();
+            if self.ring_count.load(Ordering::Acquire) >= max_rings {
+                return Err(io::Error::other("too many threads submit to this AsyncIo"));
+            }
+            // Build the kernel ring before reserving a slot so setup failure never wastes a slot.
+            let uring = build_uring(self.ring_entries, self.cq_multiplier)?;
+            let Ok(index) = self
+                .ring_count
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                    (n < max_rings).then_some(n + 1)
+                })
+            else {
+                return Err(io::Error::other("too many threads submit to this AsyncIo"));
+            };
+            let timeline = self.timelines[index % self.timelines.len()].clone();
+            let ring = Arc::new(Ring::from_uring(
+                uring,
+                index as u32,
+                timeline,
+                self.cancel_reserve_divisor,
+                self.max_ops_per_slab,
+                self.slab_min_chunk,
+                self.slab_max_chunk,
+            ));
+            let installed = self.rings[index].set(ring.clone());
+            debug_assert!(installed.is_ok(), "reserved ring slot already initialized");
+            mine.push((self.id, Arc::downgrade(&ring)));
+            Ok(ring)
+        })
+    }
+
+    fn prepare_kind(&self, op: &PrimitiveOp, slice_count: usize) -> io::Result<OpKind> {
+        Ok(match op {
+            PrimitiveOp::ReadPiece {
+                file,
+                offset,
+                buf_offset,
+                len,
+            } => OpKind::Read {
+                fd: *file as RawFd,
+                offset: *offset,
+                buf_offset: *buf_offset,
+                len: *len,
+            },
+            PrimitiveOp::WritePiece {
+                file,
+                offset,
+                buf_offset,
+                len,
+            } => OpKind::Write {
+                fd: *file as RawFd,
+                offset: *offset,
+                buf_offset: *buf_offset,
+                len: *len,
+            },
+            PrimitiveOp::SendPiece {
+                sock,
+                buf_offset,
+                len,
+            } => OpKind::Send {
+                fd: *sock as RawFd,
+                buf_offset: *buf_offset,
+                len: *len,
+            },
+            PrimitiveOp::SendVectoredPiece {
+                sock,
+                buf_offset,
+                len,
+            } => OpKind::SendVectored {
+                fd: *sock as RawFd,
+                buf_offset: *buf_offset,
+                len: *len,
+                msg: SendMsgBuf::new(slice_count),
+            },
+            PrimitiveOp::Recv { sock } => OpKind::Recv { fd: *sock as RawFd },
+            PrimitiveOp::Accept { listener } => OpKind::Accept {
+                fd: *listener as RawFd,
+            },
+            PrimitiveOp::Connect { sock, to } => {
+                let (addr, len) = socket_address(*to);
+                OpKind::Connect {
+                    fd: *sock as RawFd,
+                    addr,
+                    len,
+                }
+            }
+            PrimitiveOp::SendTo { sock, to } => {
+                let (addr, len) = socket_address(*to);
+                OpKind::SendTo {
+                    fd: *sock as RawFd,
+                    addr,
+                    len,
+                }
+            }
+            PrimitiveOp::SendUdp { sock, meta } => OpKind::SendUdp {
+                fd: *sock as RawFd,
+                meta: *meta,
+                msg: UdpMsgBuf::new(),
+            },
+            PrimitiveOp::RecvUdp { sock } => OpKind::RecvUdp {
+                fd: *sock as RawFd,
+                msg: UdpMsgBuf::new(),
+            },
+            PrimitiveOp::RecvTls { sock } => OpKind::RecvTls {
+                fd: *sock as RawFd,
+                msg: TlsMsgBuf::new(),
+            },
+            PrimitiveOp::SendTlsControl { sock, record_type } => OpKind::SendTlsControl {
+                fd: *sock as RawFd,
+                record_type: *record_type,
+                msg: TlsMsgBuf::new(),
+            },
+            PrimitiveOp::Open { path, spec } => OpKind::OpenAt {
+                path: c_path(path)?,
+                flags: open_flags(*spec),
+                mode: spec.unix_mode as libc::mode_t,
+            },
+            PrimitiveOp::OpenRaw { path, flags, mode } => OpKind::OpenAt {
+                path: c_path(path)?,
+                flags: *flags,
+                mode: *mode as libc::mode_t,
+            },
+            PrimitiveOp::OpenParentDir { path } | PrimitiveOp::OpenDir { path } => OpKind::OpenAt {
+                path: c_path(path)?,
+                flags: libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                mode: 0,
+            },
+            PrimitiveOp::Rename { from, to } => OpKind::RenameAt {
+                from: c_path(from)?,
+                to: c_path(to)?,
+            },
+            PrimitiveOp::SyncDir { dir_fd } => OpKind::SyncAll {
+                fd: *dir_fd as RawFd,
+            },
+            PrimitiveOp::CloseFd { fd } => OpKind::Close { fd: *fd as RawFd },
+            PrimitiveOp::Mkdir { path } => OpKind::MkDirAt {
+                path: c_path(path)?,
+            },
+            PrimitiveOp::ReadDirChunk { dir_fd } => OpKind::ReadDirChunk {
+                fd: *dir_fd as RawFd,
+            },
+            PrimitiveOp::Ftruncate { file, len } => OpKind::Ftruncate {
+                fd: *file as RawFd,
+                len: *len,
+            },
+            PrimitiveOp::FileLen { file } => OpKind::Statx {
+                fd: *file as RawFd,
+                out: zeroed_statx(),
+            },
+            PrimitiveOp::SyncFile { file, data_only } => {
+                if *data_only {
+                    OpKind::SyncData { fd: *file as RawFd }
+                } else {
+                    OpKind::SyncAll { fd: *file as RawFd }
+                }
+            }
+            PrimitiveOp::Unlink { path } => OpKind::UnlinkAt {
+                path: c_path(path)?,
+            },
+            PrimitiveOp::JoinHandle { .. } | PrimitiveOp::WinPoolOp { .. } => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "operation is not supported on io_uring",
+                ));
+            }
+        })
+    }
 }
 
-impl Engine for Uring {
-    fn submit(
+impl Transport for UringTransport {
+    fn backend(&self) -> IoBackend {
+        IoBackend::IoUring
+    }
+
+    fn timelines(&self) -> Vec<Arc<dyn Timeline>> {
+        self.timelines
+            .iter()
+            .map(|tl| Arc::clone(tl) as Arc<dyn Timeline>)
+            .collect()
+    }
+
+    fn try_submit_primitive<'a>(
         &self,
-        request: Request,
+        op: PrimitiveOp,
         buf: Buf,
-        then: Then,
         limit: Option<Duration>,
-        taken: &Cell<bool>,
-    ) -> Result<OpId, SubmitRefused> {
+        binder: Option<CancelBinder>,
+        target: CompletionTarget<'a>,
+    ) -> Result<OpId, SubmitPrimitiveError<'a>> {
+        if matches!(target, CompletionTarget::Host { .. }) {
+            return Err(SubmitPrimitiveError::Io {
+                error: io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "io_uring transport does not accept host completion targets",
+                ),
+                op,
+                buf,
+                target,
+            });
+        }
         let slice_count = match &buf {
             Buf::Vectored(vbuf) => vbuf.len(),
             _ => 0,
         };
-        let kind = match self.kind(request, slice_count) {
+        let kind = match self.prepare_kind(&op, slice_count) {
             Ok(kind) => kind,
-            Err(error) => return Err(SubmitRefused { error, buf, then }),
+            Err(error) => {
+                return Err(SubmitPrimitiveError::Io {
+                    error,
+                    op,
+                    buf,
+                    target,
+                });
+            }
         };
         let ring = match self.ring() {
             Ok(ring) => ring,
-            Err(error) => return Err(SubmitRefused { error, buf, then }),
+            Err(error) => {
+                return Err(SubmitPrimitiveError::Io {
+                    error,
+                    op,
+                    buf,
+                    target,
+                });
+            }
         };
+        let Some(guard) = ring.sq.try_claim() else {
+            return Err(SubmitPrimitiveError::Busy { op, buf, target });
+        };
+
+        let needed = if limit.is_some() { 2 } else { 1 };
+        let mut hit_cancel_full = false;
+        let mut pushed_cancel = false;
+        let has_room = {
+            // SAFETY: `guard` holds exclusive access to `ring.sq`.
+            let mut sq = unsafe { ring.uring.submission_shared() };
+            if ring.has_pending_cancels.load(Ordering::Acquire) {
+                let (p, full) = ring.drain_cancels_locked(&mut sq);
+                pushed_cancel = p;
+                hit_cancel_full = full;
+                if pushed_cancel {
+                    sq.sync();
+                }
+            }
+            if ring.unsubmitted.load(Ordering::Acquire)
+                && !ring.has_op_room(needed, sq.len(), sq.capacity())
+            {
+                drop(sq);
+                ring.submit_sq(&*self.enter);
+                // SAFETY: `guard` still holds exclusive access to `ring.sq`.
+                sq = unsafe { ring.uring.submission_shared() };
+            }
+            ring.has_op_room(needed, sq.len(), sq.capacity())
+        };
+        if !has_room {
+            if pushed_cancel || ring.unsubmitted.load(Ordering::Acquire) {
+                ring.submit_sq(&*self.enter);
+            }
+            guard.release_seq_cst();
+            if !hit_cancel_full && ring.has_pending_cancels.load(Ordering::SeqCst) {
+                ring.flush_cancels_and_unsubmitted(&*self.enter);
+            }
+            return Err(SubmitPrimitiveError::Busy { op, buf, target });
+        }
+
         let Some(slot) = ring.ops.alloc() else {
-            return Err(SubmitRefused {
-                error: io::Error::other("too many operations in flight on this ring"),
-                buf,
-                then,
-            });
+            if pushed_cancel || ring.unsubmitted.load(Ordering::Acquire) {
+                ring.submit_sq(&*self.enter);
+            }
+            guard.release_seq_cst();
+            if !hit_cancel_full && ring.has_pending_cancels.load(Ordering::SeqCst) {
+                ring.flush_cancels_and_unsubmitted(&*self.enter);
+            }
+            return Err(SubmitPrimitiveError::Busy { op, buf, target });
         };
-        let op = Op {
+
+        // Committed: mint any Stepped gate only now that submission cannot return `Busy` or `Io`.
+        let op_target = match target {
+            CompletionTarget::Direct(direct) => OpTarget::Direct(direct),
+            CompletionTarget::Stepped { slot, gate } => OpTarget::Stepped {
+                slot,
+                gate: gate.take(),
+            },
+            CompletionTarget::Host { .. } => unreachable!("host target rejected above"),
+        };
+        let op_record = Op {
             kind,
             buf,
-            moved: 0,
-            then,
+            target: op_target,
             limit: limit.map(Limit::after),
         };
-        let (user_data, generation, piece, item) = ring
-            .ops
-            .open(slot, op, |user_data, op| op.item(user_data, self.max_piece));
-        ring.offer(item);
-        // The ring has the operation: from here on a panic is not a refusal.
-        taken.set(true);
-        if ring.ops.finish_issue(slot, generation, piece) {
-            ring.offer(Item::Cancel(user_data));
+        let (user_data, generation, _piece, built) =
+            ring.ops.open(slot, op_record, |user_data, rec| {
+                rec.build_sqes(user_data, self.max_piece)
+            });
+
+        // Bind transport OpId into CancelTable strictly BEFORE pushing the SQE to the kernel SQ.
+        let tid = OpId::new(self.id as u64, ring.index, user_data);
+        let raced_cancel = binder.is_some_and(|b| b.bind(tid));
+
+        {
+            // SAFETY: `guard` holds exclusive access to `ring.sq`.
+            let mut sq = unsafe { ring.uring.submission_shared() };
+            if raced_cancel {
+                ring.ops.mark_aborted_cancel(slot, generation);
+                let nop = opcode::Nop::new().build().user_data(user_data);
+                // SAFETY: a `Nop` reads no user-space memory; SQ room >= `needed >= 1`.
+                let ok = unsafe { sq.push(&nop) }.is_ok();
+                debug_assert!(ok, "Nop SQ push failed after room check");
+                ring.in_kernel.fetch_add(1, Ordering::AcqRel);
+            } else {
+                let ok = match built {
+                    BuiltSqe::One(entry) => {
+                        // SAFETY: every pointer in `entry` targets heap-owned or inline `OpCell`
+                        // memory kept alive until reaped (and leaked by `OpSlab::drop` if active).
+                        unsafe { sq.push(&entry) }.is_ok()
+                    }
+                    BuiltSqe::Linked(pair) => {
+                        // SAFETY: every pointer in `pair` targets heap-owned or inline `OpCell`
+                        // memory kept alive until reaped (and leaked by `OpSlab::drop` if active).
+                        unsafe { sq.push_multiple(&pair[..]) }.is_ok()
+                    }
+                };
+                debug_assert!(ok, "SQ push failed after room check");
+                ring.in_kernel.fetch_add(needed, Ordering::AcqRel);
+                if ring.ops.finish_issue(slot, generation, 0) {
+                    if ring.has_cancel_room(sq.len(), sq.capacity())
+                        && ring.ops.clear_cancel_needed(user_data)
+                    {
+                        let cancel = opcode::AsyncCancel::new(user_data)
+                            .build()
+                            .user_data(IGNORED);
+                        // SAFETY: `AsyncCancel` reads no user-space buffer.
+                        let pushed = unsafe { sq.push(&cancel) }.is_ok();
+                        debug_assert!(pushed, "raced cancel SQ push failed after room check");
+                        ring.in_kernel.fetch_add(1, Ordering::AcqRel);
+                    } else {
+                        ring.has_pending_cancels.store(true, Ordering::SeqCst);
+                        hit_cancel_full = true;
+                    }
+                }
+            }
+            sq.sync();
         }
-        ring.flush_waiting(&*self.enter);
-        Ok(OpId::new(self.id as u64, ring.index, user_data))
+
+        ring.submit_sq(&*self.enter);
+        guard.release_seq_cst();
+        if !hit_cancel_full && ring.has_pending_cancels.load(Ordering::SeqCst) {
+            ring.flush_cancels_and_unsubmitted(&*self.enter);
+        }
+        Ok(tid)
     }
 
     fn cancel(&self, id: OpId) {
@@ -1983,51 +1518,86 @@ impl Engine for Uring {
         let Some(ring) = self.rings.get(id.lane() as usize).and_then(OnceLock::get) else {
             return;
         };
-        if ring.ops.request_cancel(id.token()) == CancelAction::OfferCancel {
-            ring.offer(Item::Cancel(id.token()));
-            ring.flush_waiting(&*self.enter);
+        let target = id.token();
+        if ring.ops.request_cancel(target) != CancelAction::OfferCancel {
+            return;
+        }
+        if let Some(guard) = ring.sq.try_claim() {
+            let mut pushed = false;
+            let mut hit_full = false;
+            {
+                // SAFETY: `guard` holds exclusive access to `ring.sq`.
+                let mut sq = unsafe { ring.uring.submission_shared() };
+                if ring.has_cancel_room(sq.len(), sq.capacity()) {
+                    if ring.ops.clear_cancel_needed(target) {
+                        let cancel = opcode::AsyncCancel::new(target).build().user_data(IGNORED);
+                        // SAFETY: `AsyncCancel` reads no user-space buffer.
+                        let ok = unsafe { sq.push(&cancel) }.is_ok();
+                        debug_assert!(ok, "cancel SQ push failed after room check");
+                        ring.in_kernel.fetch_add(1, Ordering::AcqRel);
+                        pushed = true;
+                    }
+                } else {
+                    ring.has_pending_cancels.store(true, Ordering::SeqCst);
+                    hit_full = true;
+                }
+                if !hit_full && ring.has_pending_cancels.load(Ordering::Acquire) {
+                    let (p, full) = ring.drain_cancels_locked(&mut sq);
+                    pushed |= p;
+                    hit_full = full;
+                }
+                if pushed {
+                    sq.sync();
+                }
+            }
+            if pushed || ring.unsubmitted.load(Ordering::Acquire) {
+                ring.submit_sq(&*self.enter);
+            }
+            guard.release_seq_cst();
+            if !hit_full && ring.has_pending_cancels.load(Ordering::SeqCst) {
+                ring.flush_cancels_and_unsubmitted(&*self.enter);
+            }
+        } else {
+            ring.has_pending_cancels.store(true, Ordering::SeqCst);
+            ring.flush_cancels_and_unsubmitted(&*self.enter);
         }
     }
 
-    fn poll(&self, room: &mut dyn FnMut() -> bool, offer: &mut dyn FnMut(FrameBox) -> bool) {
+    fn poll_partition(&self, partition: usize, limit: u64, sink: &mut dyn PollEmit) -> usize {
+        if limit == 0 {
+            return 0;
+        }
         let count = self
             .ring_count
             .load(Ordering::Acquire)
             .min(self.rings.len());
-        for slot in &self.rings[..count] {
-            let Some(ring) = slot.get() else {
-                continue;
-            };
-            ring.flush_waiting(&*self.enter);
-            let Some(mut reaping) = ring.cq.try_enter() else {
-                continue;
-            };
-            // Operations that ended in the backlog, a cancel or a limit: no completion will say so.
-            while room() {
-                let Some(Ended { user_data, why }) = reaping.poll() else {
-                    break;
-                };
-                match ring.reap_one(user_data, Arrival::Unsubmitted(why), self.max_piece) {
-                    Reaped::Ended(op, result) => {
-                        if !offer(conclude(op, result)) {
-                            ring.flush_waiting(&*self.enter);
-                            return;
-                        }
-                    }
-                    Reaped::Again | Reaped::Stray => {
-                        note_stray("an ended operation", user_data);
-                    }
-                }
+        if count == 0 {
+            return 0;
+        }
+        let start = partition % count;
+        let mut reaped = 0usize;
+        for offset in 0..count {
+            if reaped as u64 >= limit {
+                break;
             }
-            let mut freed_in_kernel = false;
-            loop {
-                if !room() {
-                    break;
-                }
+            let idx = (start + offset) % count;
+            let Some(ring) = self.rings[idx].get() else {
+                continue;
+            };
+            if ring.unsubmitted.load(Ordering::Acquire)
+                || ring.has_pending_cancels.load(Ordering::Acquire)
+            {
+                ring.flush_cancels_and_unsubmitted(&*self.enter);
+            }
+            let Some(_reaping) = ring.cq.try_enter() else {
+                continue;
+            };
+            let mut cqe_count = 0u64;
+            while (reaped as u64) < limit {
                 let next = {
                     // SAFETY: `ring.cq` is entered via `SourceCell`, so this is the only
-                    // `CompletionQueue` reader of the ring. It is dropped (publishing the new
-                    // head) before anything else runs.
+                    // `CompletionQueue` reader of the ring; dropping publishes the new CQ head
+                    // before any callback or continuation runs.
                     let mut cq = unsafe { ring.uring.completion_shared() };
                     cq.next().map(|cqe| (cqe.user_data(), cqe.result()))
                 };
@@ -2035,83 +1605,126 @@ impl Engine for Uring {
                     break;
                 };
                 ring.in_kernel.fetch_sub(1, Ordering::AcqRel);
-                freed_in_kernel = true;
+                cqe_count += 1;
                 if user_data == IGNORED {
                     continue;
                 }
-                match ring.reap_one(user_data, Arrival::Completion(result), self.max_piece) {
-                    Reaped::Ended(op, result) => {
-                        if !offer(conclude(op, result)) {
-                            ring.request_flush(&*self.enter);
-                            return;
-                        }
+                let Some((slot, _generation, cell)) = ring.ops.take_busy(user_data) else {
+                    note_stray("a completion", user_data);
+                    continue;
+                };
+                let cancelled = cell.is_cancelled();
+                let aborted_cancel = cell.is_aborted_cancel();
+                // SAFETY: `take_busy` moved the slot to `State::Busy`, granting exclusive access
+                // to `cell.op` at its stable address (required for `msghdr.msg_control` pointers).
+                let outcome = unsafe {
+                    cell.with_op_mut(|op| op.reap_result(result, cancelled, aborted_cancel))
+                };
+                let op = ring.ops.complete(slot, cell);
+                reaped += 1;
+                match op.target {
+                    OpTarget::Direct(direct) => {
+                        direct.finish(op.buf, outcome, sink);
                     }
-                    Reaped::Again => ring.flush_waiting(&*self.enter),
-                    Reaped::Stray => {
-                        note_stray("a completion", user_data);
+                    OpTarget::Stepped { slot, gate } => {
+                        slot.write(StepCompletion {
+                            buf: Some(op.buf),
+                            result: outcome,
+                        });
+                        gate.release();
                     }
                 }
             }
-            // Room freed in the completion queue may let the backlog in.
-            if freed_in_kernel {
-                ring.request_flush(&*self.enter);
+            if cqe_count > 0 {
+                ring.timeline.advance(cqe_count);
+                if ring.has_pending_cancels.load(Ordering::Acquire)
+                    || ring.unsubmitted.load(Ordering::Acquire)
+                {
+                    ring.flush_cancels_and_unsubmitted(&*self.enter);
+                }
             }
         }
+        reaped
     }
 
-    fn backend(&self) -> IoBackend {
-        IoBackend::IoUring
+    fn execute_blocking_step(
+        &self,
+        op: &PrimitiveOp,
+        _buf: Option<&mut Buf>,
+    ) -> BlockingStepResult {
+        match op {
+            PrimitiveOp::CloseFd { fd } => {
+                // SAFETY: `fd` is an open descriptor owned by the staged workflow's cleanup path.
+                unsafe { libc::close(*fd as RawFd) };
+                BlockingStepResult::Done(StepOutcome::Unit)
+            }
+            PrimitiveOp::Ftruncate { file, len } => {
+                match ftruncate_fallback(*file as RawFd, *len) {
+                    Ok(()) => BlockingStepResult::Done(StepOutcome::Unit),
+                    Err(err) if err.raw_os_error() == Some(libc::EINTR) => {
+                        BlockingStepResult::WouldBlock
+                    }
+                    Err(err) => BlockingStepResult::Error(err),
+                }
+            }
+            PrimitiveOp::ReadDirChunk { dir_fd } => match read_dir_chunk_linux(*dir_fd as RawFd) {
+                Ok(outcome) => BlockingStepResult::Done(outcome),
+                Err(err) => BlockingStepResult::Error(err),
+            },
+            _ => BlockingStepResult::Error(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "operation is not a blocking step on io_uring",
+            )),
+        }
     }
 }
 
 #[cfg(test)]
 use super::Platform;
 
+#[cfg(test)]
 impl AsyncIo {
-    /// An `AsyncIo` on io_uring with `enter` in place of `io_uring_enter` and pieces of at most
-    /// `max_piece` bytes (tests: the stand-in backend).
+    /// An `AsyncIo` on `io_uring` with `enter` in place of `io_uring_enter` and pieces of at most
+    /// `max_piece` bytes (tests).
     #[cfg(test)]
     fn open_with(enter: Box<Enter>, max_piece: usize) -> io::Result<Arc<Self>> {
-        Ok(Self::from_engine(Platform::Uring(Uring::with(
+        Ok(Self::from_engine(Platform::Uring(UringTransport::with(
             enter, max_piece,
         )?)))
     }
 
-    /// As [`open_with`](Self::open_with), with the piece sizes of `options` (tests).
+    /// As [`open_with`](Self::open_with), with `options` (tests).
     #[cfg(test)]
     fn open_with_pieces(
         enter: Box<Enter>,
         options: crate::AsyncIoOptions,
     ) -> io::Result<Arc<Self>> {
         Ok(Self::from_engine_with(
-            Platform::Uring(Uring::with_options(enter, MAX_PIECE, &options)?),
+            Platform::Uring(UringTransport::with_options(enter, MAX_PIECE, &options, 1)?),
             options,
         ))
     }
 
-    /// As [`open_with`](Self::open_with), with rings of `ring_entries` submission-queue entries
-    /// (tests: a ring small enough to fill).
+    /// As [`open_with`](Self::open_with), with rings of `ring_entries` SQ entries (tests).
     #[cfg(test)]
     fn open_sized(enter: Box<Enter>, max_piece: usize, ring_entries: u32) -> io::Result<Arc<Self>> {
-        Ok(Self::from_engine(Platform::Uring(Uring::sized(
+        Ok(Self::from_engine(Platform::Uring(UringTransport::sized(
             enter,
             max_piece,
             ring_entries,
         )?)))
     }
 
-    /// Native io_uring engine with `supports_ftruncate` forced off (tests: exercises the
-    /// pre-Linux-6.9 fallback path on newer kernels).
+    /// Native `io_uring` engine with `supports_ftruncate` forced off (tests).
     #[cfg(test)]
     fn open_uring_without_ftruncate() -> io::Result<Arc<Self>> {
-        let mut engine = Uring::native(&AsyncIoOptions::default())?;
-        engine.supports_ftruncate = false;
-        Ok(Self::from_engine(Platform::Uring(engine)))
+        let mut transport = UringTransport::native(&AsyncIoOptions::default(), 1)?;
+        transport.disable_ftruncate();
+        Ok(Self::from_engine(Platform::Uring(transport)))
     }
 }
 
-/// Tests of the io_uring engine: reads, writes, sockets and datagrams.
-/// A stand-in for `io_uring_enter` plays the kernel's submission.
+/// Tests of the `io_uring` transport and Linux backends.
 #[cfg(test)]
 #[path = "../tests/unit/uring.rs"]
 mod tests;

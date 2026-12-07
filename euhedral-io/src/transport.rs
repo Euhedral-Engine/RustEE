@@ -476,6 +476,12 @@ pub(crate) enum PrimitiveOp {
         path: PathBuf,
         spec: OpenSpec,
     },
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    OpenRaw {
+        path: PathBuf,
+        flags: i32,
+        mode: u32,
+    },
     OpenParentDir {
         path: PathBuf,
     },

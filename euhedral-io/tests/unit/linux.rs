@@ -24,7 +24,7 @@ fn an_enter_the_system_refuses_selects_the_positional_engine() {
     use io_uring::Submitter;
     for code in [libc::EPERM, libc::EACCES, libc::ENOSYS] {
         let engine = Platform::choose(&AsyncIoOptions::default(), || {
-            Uring::probed(
+            UringTransport::probed(
                 Box::new(move |_: &Submitter<'_>| Err(io::Error::from_raw_os_error(code))),
                 super::super::MAX_PIECE,
             )
@@ -33,7 +33,7 @@ fn an_enter_the_system_refuses_selects_the_positional_engine() {
         assert_eq!(engine.backend(), IoBackend::Positional, "errno {code}");
     }
     let refused = Platform::choose(&AsyncIoOptions::default(), || {
-        Uring::probed(
+        UringTransport::probed(
             Box::new(|_: &Submitter<'_>| Err(io::Error::from_raw_os_error(libc::ENOMEM))),
             super::super::MAX_PIECE,
         )

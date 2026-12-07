@@ -1,42 +1,39 @@
-//! Lock-free, chunked, generation-tagged operation slab for the io_uring engine.
+//! Lock-free, chunked, generation-tagged operation slab for the io_uring transport.
 //!
 //! Each slot holds a single atomic state word and an `UnsafeCell<Option<T>>` operation record.
-//! Chunks double from [`FIRST_CHUNK`] up to [`LARGEST_CHUNK`] and never move or free while the
-//! slab lives, so a slot's reference remains valid across concurrent growth.
+//! Chunks double from `min_chunk` up to `max_chunk` and never move or free while the slab lives,
+//! so a slot's reference remains valid across concurrent growth.
 //!
 //! # State machine
 //!
 //! Each slot's 64-bit word packs:
 //! - bits `0..2`: [`State`] (`Idle = 0`, `Issuing = 1`, `InFlight = 2`, `Busy = 3`)
 //! - bit `2`: `CANCELLED` flag (set at most once per generation)
-//! - bits `3..32`: 29-bit `piece` counter (incremented on every short-piece resubmit)
+//! - bit `3`: `CANCEL_NEEDED` flag (set when `IORING_OP_ASYNC_CANCEL` must still be submitted)
+//! - bit `4`: `CANCEL_ABORTED` flag (set when a raced cancel replaced the SQE with a `Nop`)
+//! - bits `5..32`: 27-bit `piece` counter
 //! - bits `32..64`: 32-bit `generation` (incremented on every new operation in the slot)
 //!
 //! Ownership of `op` follows the state word strictly:
 //! - `Idle`: vacant (`op` is `None`); exclusively owned by the thread that popped the slot from
-//!   `alloc`. That thread writes `op`, builds the first submission item, drops its `&mut T`, and
-//!   publishes `(Issuing, cancelled=false, piece=0, gen+1)` with `Release`.
-//! - `Issuing`: the submission item has been built and is being offered to the ring's incoming
-//!   queue. Neither the issuer nor any canceller touches `op`. The issuer transitions
-//!   `(Issuing, c, piece, gen) -> (InFlight, c, piece, gen)` in [`OpSlab::finish_issue`]; if `c`
-//!   became `true` while `Issuing`, the issuer offers `Cancel(user_data)` immediately behind the
-//!   piece so the cancel can never overtake it. If a completion already arrived and moved the slot
-//!   out of `(Issuing, piece, gen)`, `finish_issue` sees the changed state/piece/generation and
-//!   does nothing.
-//! - `InFlight`: the piece has been offered (and may be in the backlog or kernel). Nobody mutates
-//!   `op`. A canceller that sets `CANCELLED` in `InFlight` receives [`CancelAction::OfferCancel`]
-//!   and queues `Cancel(user_data)` strictly after the piece.
+//!   `alloc`. That thread writes `op`, builds the submission entry, drops its `&mut T`, and
+//!   publishes `(Issuing, gen + 1)` with `Release`.
+//! - `Issuing`: the submission entry is being bound and pushed to the kernel ring. Neither the
+//!   issuer nor any canceller touches `op`. The issuer transitions `Issuing -> InFlight` in
+//!   [`OpSlab::finish_issue`]; if `CANCELLED` became `true` while `Issuing`, `finish_issue` also
+//!   sets `CANCEL_NEEDED` and returns `true` so the issuer submits or defers `IORING_OP_ASYNC_CANCEL`.
+//! - `InFlight`: the entry is in the kernel. Nobody mutates `op`. A canceller that sets
+//!   `CANCELLED | CANCEL_NEEDED` in `InFlight` receives [`CancelAction::OfferCancel`] and submits
+//!   `IORING_OP_ASYNC_CANCEL` (or signals the ring to drain `CANCEL_NEEDED` slots).
 //! - `Busy`: exclusively owned by the reaping thread after [`OpSlab::take_busy`] transitions
-//!   `Issuing | InFlight -> Busy`. Before resubmitting a short piece, the reaper builds the next
-//!   item, drops `&mut T`, and calls [`OpCell::begin_resubmit`] (`Busy -> Issuing`, `piece + 1`,
-//!   failing if `CANCELLED` was set). When the operation ends, [`OpSlab::complete`] takes `op`,
+//!   `Issuing | InFlight -> Busy`. When the operation ends, [`OpSlab::complete`] takes `op`,
 //!   publishes `Idle` with `Release`, and returns the slot to the free queue.
 //!
 //! This module makes no system calls, so all of its tests run under Miri.
 
 use std::cell::UnsafeCell;
 use std::ptr::{null_mut, slice_from_raw_parts_mut};
-use std::slice::from_raw_parts_mut;
+use std::slice::{from_raw_parts, from_raw_parts_mut};
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use euhedral_data_structures::queues::{Consumer, MpmcQueue, Multi, Producer};
@@ -70,8 +67,10 @@ impl State {
 
 const STATE_MASK: u64 = 0b11;
 const CANCELLED: u64 = 1 << 2;
-const PIECE_SHIFT: u32 = 3;
-const PIECE_BITS: u32 = 29;
+const CANCEL_NEEDED: u64 = 1 << 3;
+const CANCEL_ABORTED: u64 = 1 << 4;
+const PIECE_SHIFT: u32 = 5;
+const PIECE_BITS: u32 = 27;
 const PIECE_VALUE_MASK: u32 = (1 << PIECE_BITS) - 1;
 const PIECE_MASK: u64 = (PIECE_VALUE_MASK as u64) << PIECE_SHIFT;
 const GENERATION_SHIFT: u32 = 32;
@@ -87,6 +86,7 @@ pub(super) fn unpack_user_data(user_data: u64) -> (u32, u32) {
 }
 
 /// Slot index component of a `user_data` token.
+#[cfg(test)]
 pub(super) fn slot_of(user_data: u64) -> u32 {
     user_data as u32
 }
@@ -112,6 +112,14 @@ impl Word {
         self.0 & CANCELLED != 0
     }
 
+    fn cancel_needed(self) -> bool {
+        self.0 & CANCEL_NEEDED != 0
+    }
+
+    fn aborted_cancel(self) -> bool {
+        self.0 & CANCEL_ABORTED != 0
+    }
+
     fn piece(self) -> u32 {
         ((self.0 & PIECE_MASK) >> PIECE_SHIFT) as u32
     }
@@ -128,11 +136,25 @@ impl Word {
         Self(self.0 | CANCELLED)
     }
 
+    fn with_cancel_needed(self) -> Self {
+        Self(self.0 | CANCEL_NEEDED)
+    }
+
+    fn without_cancel_needed(self) -> Self {
+        Self(self.0 & !CANCEL_NEEDED)
+    }
+
+    fn with_aborted_cancel(self) -> Self {
+        Self(self.0 | CANCEL_ABORTED)
+    }
+
+    #[cfg(test)]
     fn with_piece(self, piece: u32) -> Self {
         let masked = u64::from(piece & PIECE_VALUE_MASK) << PIECE_SHIFT;
         Self((self.0 & !PIECE_MASK) | masked)
     }
 
+    #[cfg(test)]
     fn next_piece(self) -> Self {
         self.with_piece(self.piece().wrapping_add(1))
     }
@@ -185,6 +207,11 @@ impl<T> OpCell<T> {
         self.load().cancelled()
     }
 
+    /// Whether a raced cancellation replaced the operation's SQE with a `Nop` before submission.
+    pub(super) fn is_aborted_cancel(&self) -> bool {
+        self.load().aborted_cancel()
+    }
+
     /// Grants scoped mutable access to the operation payload while the slot is in [`State::Busy`].
     ///
     /// # Safety
@@ -197,13 +224,10 @@ impl<T> OpCell<T> {
         f(op)
     }
 
-    /// Transitions `Busy -> Issuing` for the next piece of a short read, write, or send,
-    /// incrementing the piece counter.
+    /// Transitions `Busy -> Issuing` for the next piece, incrementing the piece counter.
     ///
-    /// Returns `Ok(next_piece)` when the slot is now `Issuing` and the caller must offer the
-    /// prepared item and then call [`finish_issue`](Self::finish_issue). Returns `Err(())` if
-    /// cancellation was requested before the transition; the slot remains `Busy` so the caller can
-    /// complete it as cancelled.
+    /// Returns `Ok(next_piece)` when the slot is now `Issuing`, or `Err(())` if cancelled.
+    #[cfg(test)]
     pub(super) fn begin_resubmit(&self, expected_gen: u32) -> Result<u32, ()> {
         loop {
             let seen = self.load();
@@ -219,12 +243,10 @@ impl<T> OpCell<T> {
         }
     }
 
-    /// Transitions `(Issuing, expected_piece, expected_gen) -> InFlight` after the piece has been
-    /// offered to the ring's incoming queue.
+    /// Transitions `(Issuing, expected_piece, expected_gen) -> InFlight`.
     ///
-    /// Returns `true` if cancellation was requested while this piece was `Issuing`, in which case
-    /// the caller must immediately offer `Cancel(user_data)` behind the piece. Returns `false` if
-    /// not cancelled or if the piece was already reaped before `finish_issue` ran.
+    /// Returns `true` if cancellation was requested while `Issuing`, setting `CANCEL_NEEDED` in
+    /// the same CAS so the caller (or a subsequent cancel drainer) submits `IORING_OP_ASYNC_CANCEL`.
     pub(super) fn finish_issue(&self, expected_gen: u32, expected_piece: u32) -> bool {
         loop {
             let seen = self.load();
@@ -234,8 +256,31 @@ impl<T> OpCell<T> {
             {
                 return false;
             }
-            if self.swap(seen, seen.with_state(State::InFlight)) {
+            let mut next = seen.with_state(State::InFlight);
+            if seen.cancelled() {
+                next = next.with_cancel_needed();
+            }
+            if self.swap(seen, next) {
                 return seen.cancelled();
+            }
+        }
+    }
+
+    /// Transitions `Issuing -> InFlight` with `CANCELLED | CANCEL_ABORTED` when a raced cancel
+    /// substituted a `Nop` before pushing the real SQE (so no `IORING_OP_ASYNC_CANCEL` is needed).
+    fn mark_aborted_cancel(&self, expected_gen: u32) {
+        loop {
+            let seen = self.load();
+            if seen.generation() != expected_gen || seen.state() != State::Issuing {
+                return;
+            }
+            let next = seen
+                .with_state(State::InFlight)
+                .with_cancelled()
+                .with_aborted_cancel()
+                .without_cancel_needed();
+            if self.swap(seen, next) {
+                return;
             }
         }
     }
@@ -249,41 +294,77 @@ impl<T> OpCell<T> {
     }
 }
 
-/// Slots in the first chunk (chunks double up to [`LARGEST_CHUNK`]).
+/// Default slots in the first chunk (chunks double up to [`LARGEST_CHUNK`]).
+#[cfg(test)]
 const FIRST_CHUNK: u32 = 64;
+#[cfg(test)]
 const LARGEST_CHUNK: u32 = 4096;
-/// Chunks that double: 64, 128, 256, 512, 1024, 2048, 4096.
-const GROWING_CHUNKS: u32 = 7;
-/// Total slots across the growing chunks.
-const GROWN: u32 = FIRST_CHUNK * ((1 << GROWING_CHUNKS) - 1);
 
-/// First slot index of `chunk` and its length.
-fn chunk_span(chunk: usize) -> (u32, u32) {
-    let chunk = chunk as u32;
-    if chunk < GROWING_CHUNKS {
-        (FIRST_CHUNK * ((1 << chunk) - 1), FIRST_CHUNK << chunk)
-    } else {
-        (
-            GROWN + (chunk - GROWING_CHUNKS) * LARGEST_CHUNK,
-            LARGEST_CHUNK,
-        )
-    }
+/// Immutable chunk doubling geometry derived once at slab construction.
+#[derive(Clone, Copy, Debug)]
+struct ChunkGeometry {
+    min_chunk: u32,
+    max_chunk: u32,
+    growing_chunks: u32,
+    grown: u32,
 }
 
-/// Chunk index and offset within that chunk for `slot`.
-fn locate(slot: u32) -> (usize, usize) {
-    let chunk = if slot < GROWN {
-        (slot / FIRST_CHUNK + 1).ilog2() as usize
-    } else {
-        (GROWING_CHUNKS + (slot - GROWN) / LARGEST_CHUNK) as usize
-    };
-    let (start, _) = chunk_span(chunk);
-    (chunk, (slot - start) as usize)
+impl ChunkGeometry {
+    fn new(min_chunk: u32, max_chunk: u32) -> Self {
+        assert!(
+            min_chunk.is_power_of_two(),
+            "slab_min_chunk must be a power of two >= 1, got {min_chunk}"
+        );
+        assert!(
+            max_chunk.is_power_of_two(),
+            "slab_max_chunk must be a power of two >= 1, got {max_chunk}"
+        );
+        assert!(
+            min_chunk <= max_chunk,
+            "slab_min_chunk ({min_chunk}) must not exceed slab_max_chunk ({max_chunk})"
+        );
+        let growing_chunks = (max_chunk / min_chunk).trailing_zeros() + 1;
+        let grown = u64::from(min_chunk)
+            .saturating_mul((1u64 << growing_chunks) - 1)
+            .min(u64::from(u32::MAX)) as u32;
+        Self {
+            min_chunk,
+            max_chunk,
+            growing_chunks,
+            grown,
+        }
+    }
+
+    /// First slot index of `chunk` and its length.
+    fn span(self, chunk: usize) -> (u32, u32) {
+        let chunk = chunk as u32;
+        if chunk < self.growing_chunks {
+            let start = (u64::from(self.min_chunk) * ((1u64 << chunk) - 1)) as u32;
+            (start, self.min_chunk << chunk)
+        } else {
+            (
+                self.grown + (chunk - self.growing_chunks) * self.max_chunk,
+                self.max_chunk,
+            )
+        }
+    }
+
+    /// Chunk index and offset within that chunk for `slot`.
+    fn locate(self, slot: u32) -> (usize, usize) {
+        let chunk = if slot < self.grown {
+            (slot / self.min_chunk + 1).ilog2() as usize
+        } else {
+            (self.growing_chunks + (slot - self.grown) / self.max_chunk) as usize
+        };
+        let (start, _) = self.span(chunk);
+        (chunk, (slot - start) as usize)
+    }
 }
 
 /// Lock-free chunked slab of in-flight operations for one ring.
 pub(super) struct OpSlab<T> {
     chunks: Box<[AtomicPtr<OpCell<T>>]>,
+    geometry: ChunkGeometry,
     made: AtomicU32,
     max: u32,
     freed: Producer<u32, Multi>,
@@ -296,16 +377,26 @@ unsafe impl<T: Send> Sync for OpSlab<T> {}
 unsafe impl<T: Send> Send for OpSlab<T> {}
 
 impl<T> OpSlab<T> {
-    /// Creates an empty slab holding up to `max` concurrent operations (`1 <= max <= MAX_OPS`).
+    /// Creates an empty slab holding up to `max` concurrent operations (`1 <= max <= MAX_OPS`)
+    /// with default chunk bounds.
+    #[cfg(test)]
     pub(super) fn new(max: u32) -> Self {
+        Self::with_chunks(max, FIRST_CHUNK, LARGEST_CHUNK)
+    }
+
+    /// Creates an empty slab holding up to `max` concurrent operations (`1 <= max <= MAX_OPS`)
+    /// whose chunks double from `min_chunk` up to `max_chunk`.
+    pub(super) fn with_chunks(max: u32, min_chunk: u32, max_chunk: u32) -> Self {
         assert!(
             (1..=MAX_OPS).contains(&max),
             "OpSlab capacity must be in 1..={MAX_OPS}, got {max}"
         );
-        let (last, _) = locate(max - 1);
+        let geometry = ChunkGeometry::new(min_chunk, max_chunk);
+        let (last, _) = geometry.locate(max - 1);
         let queue: MpmcQueue<u32> = MpmcQueue::with_pool(256, 2);
         Self {
             chunks: (0..=last).map(|_| AtomicPtr::new(null_mut())).collect(),
+            geometry,
             made: AtomicU32::new(0),
             max,
             freed: queue.producer(),
@@ -326,7 +417,7 @@ impl<T> OpSlab<T> {
         else {
             return self.free.poll();
         };
-        self.install(locate(slot).0);
+        self.install(self.geometry.locate(slot).0);
         Some(slot)
     }
 
@@ -336,7 +427,7 @@ impl<T> OpSlab<T> {
         if !entry.load(Ordering::Acquire).is_null() {
             return;
         }
-        let (_, len) = chunk_span(chunk);
+        let (_, len) = self.geometry.span(chunk);
         let cells: Box<[OpCell<T>]> = (0..len).map(|_| OpCell::new()).collect();
         let ptr = Box::into_raw(cells).cast::<OpCell<T>>();
         if entry
@@ -357,21 +448,20 @@ impl<T> OpSlab<T> {
         if slot >= self.max {
             return None;
         }
-        let (chunk, at) = locate(slot);
+        let (chunk, at) = self.geometry.locate(slot);
         let base = self.chunks[chunk].load(Ordering::Acquire);
         if base.is_null() {
             return None;
         }
-        // SAFETY: the chunk has `chunk_span(chunk).1` cells, `at` is within bounds, and chunks
+        // SAFETY: the chunk has `geometry.span(chunk).1` cells, `at` is within bounds, and chunks
         // are never freed while `self` is alive.
         Some(unsafe { &*base.add(at) })
     }
 
-    /// Populates an idle slot returned by [`alloc`](Self::alloc), builds its first submission item
+    /// Populates an idle slot returned by [`alloc`](Self::alloc), builds its submission entry
     /// via `build`, and publishes the slot in [`State::Issuing`].
     ///
-    /// Returns `(user_data, generation, piece, built_item)`. The caller must offer `built_item`
-    /// and then call [`finish_issue`](Self::finish_issue).
+    /// Returns `(user_data, generation, piece, built_item)`.
     pub(super) fn open<R>(
         &self,
         slot: u32,
@@ -396,13 +486,19 @@ impl<T> OpSlab<T> {
         (user_data, generation, 0, built)
     }
 
-    /// Completes the `Issuing -> InFlight` transition after the piece has been offered.
+    /// Completes the `Issuing -> InFlight` transition after pushing the SQE.
     ///
-    /// Returns `true` if cancellation arrived while `Issuing`, requiring the caller to offer
-    /// `Item::Cancel(user_data)` immediately after the piece.
+    /// Returns `true` if cancellation arrived while `Issuing` (with `CANCEL_NEEDED` now set).
     pub(super) fn finish_issue(&self, slot: u32, generation: u32, piece: u32) -> bool {
         let cell = self.cell(slot).expect("issued slot has a chunk");
         cell.finish_issue(generation, piece)
+    }
+
+    /// Marks an `Issuing` slot as `InFlight | CANCELLED | CANCEL_ABORTED` when a raced cancel
+    /// substituted a `Nop` before pushing the real SQE.
+    pub(super) fn mark_aborted_cancel(&self, slot: u32, generation: u32) {
+        let cell = self.cell(slot).expect("issued slot has a chunk");
+        cell.mark_aborted_cancel(generation);
     }
 
     /// Claims an active slot (`Issuing` or `InFlight`) matching `user_data` for reaping, moving it
@@ -435,13 +531,14 @@ impl<T> OpSlab<T> {
 
     /// Visits every active (non-idle) operation mutably during exclusive teardown, passing its
     /// packed `(slot, generation)` `user_data` token and payload.
+    #[cfg(test)]
     pub(super) fn for_each_active_mut(&mut self, mut f: impl FnMut(u64, &mut T)) {
         for (chunk, entry) in self.chunks.iter().enumerate() {
             let base = entry.load(Ordering::Acquire);
             if base.is_null() {
                 continue;
             }
-            let (start, len) = chunk_span(chunk);
+            let (start, len) = self.geometry.span(chunk);
             // SAFETY: `&mut self` grants exclusive access to all `len` cells in this chunk.
             let cells = unsafe { from_raw_parts_mut(base, len as usize) };
             for (offset, cell) in cells.iter_mut().enumerate() {
@@ -457,6 +554,9 @@ impl<T> OpSlab<T> {
     }
 
     /// Records a cancellation request for `user_data` from any thread without blocking.
+    ///
+    /// Sets `CANCELLED | CANCEL_NEEDED` when `InFlight` (returning `OfferCancel`), or `CANCELLED`
+    /// when `Issuing`/`Busy` (returning `Deferred`).
     pub(super) fn request_cancel(&self, user_data: u64) -> CancelAction {
         let (slot, expected_gen) = unpack_user_data(user_data);
         let Some(cell) = self.cell(slot) else {
@@ -468,7 +568,12 @@ impl<T> OpSlab<T> {
             {
                 return CancelAction::Nothing;
             }
-            if cell.swap(seen, seen.with_cancelled()) {
+            let next = if seen.state() == State::InFlight {
+                seen.with_cancelled().with_cancel_needed()
+            } else {
+                seen.with_cancelled()
+            };
+            if cell.swap(seen, next) {
                 return if seen.state() == State::InFlight {
                     CancelAction::OfferCancel
                 } else {
@@ -476,6 +581,75 @@ impl<T> OpSlab<T> {
                 };
             }
         }
+    }
+
+    /// Atomically clears `CANCEL_NEEDED` on `user_data` if it is still `InFlight` at the matching
+    /// generation. Returns `true` when this caller won the right to submit `IORING_OP_ASYNC_CANCEL`.
+    pub(super) fn clear_cancel_needed(&self, user_data: u64) -> bool {
+        let (slot, expected_gen) = unpack_user_data(user_data);
+        let Some(cell) = self.cell(slot) else {
+            return false;
+        };
+        loop {
+            let seen = cell.load();
+            if seen.state() != State::InFlight
+                || seen.generation() != expected_gen
+                || !seen.cancel_needed()
+            {
+                return false;
+            }
+            if cell.swap(seen, seen.without_cancel_needed()) {
+                return true;
+            }
+        }
+    }
+
+    /// Scans allocated slots for `InFlight` entries with `CANCEL_NEEDED` set.
+    ///
+    /// Calls `has_room()` before clearing each slot's bit; if `has_room()` returns `false`, stops
+    /// immediately without clearing that slot and returns `true` (indicating pending cancels
+    /// remain). Otherwise atomically clears `CANCEL_NEEDED` and invokes `on_cancel(user_data)`.
+    pub(super) fn drain_cancel_needed<C>(
+        &self,
+        ctx: &mut C,
+        mut has_room: impl FnMut(&C) -> bool,
+        mut on_cancel: impl FnMut(&mut C, u64),
+    ) -> bool {
+        let made = self.made.load(Ordering::Acquire);
+        if made == 0 {
+            return false;
+        }
+        for (chunk, entry) in self.chunks.iter().enumerate() {
+            let (start, len) = self.geometry.span(chunk);
+            if start >= made {
+                break;
+            }
+            let base = entry.load(Ordering::Acquire);
+            if base.is_null() {
+                continue;
+            }
+            let active_len = (made - start).min(len) as usize;
+            // SAFETY: chunk holds `len >= active_len` initialized `OpCell<T>` elements and is
+            // never freed while `self` is alive.
+            let cells = unsafe { from_raw_parts(base, active_len) };
+            for (offset, cell) in cells.iter().enumerate() {
+                loop {
+                    let seen = cell.load();
+                    if seen.state() != State::InFlight || !seen.cancel_needed() {
+                        break;
+                    }
+                    if !has_room(ctx) {
+                        return true;
+                    }
+                    if cell.swap(seen, seen.without_cancel_needed()) {
+                        let slot = start + offset as u32;
+                        on_cancel(ctx, pack_user_data(slot, seen.generation()));
+                        break;
+                    }
+                }
+            }
+        }
+        false
     }
 }
 
@@ -486,7 +660,7 @@ impl<T> Drop for OpSlab<T> {
             if base.is_null() {
                 continue;
             }
-            let (_, len) = chunk_span(chunk);
+            let (_, len) = self.geometry.span(chunk);
             // SAFETY: `&mut self` grants exclusive access to the `len` cells in this chunk.
             let cells = unsafe { from_raw_parts_mut(base, len as usize) };
             // The kernel may still read or write inline descriptors (`msghdr`, `iovec`) and

@@ -1,22 +1,17 @@
 //! Linux and Android: which engine an [`AsyncIo`] runs on, io_uring or the positional fallback.
 
-use std::cell::Cell;
 use std::collections::VecDeque;
 use std::ffi::{CString, OsString};
 use std::io;
 use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-use euhedral_core::frames::FrameBox;
-
+#[cfg(test)]
+use super::IoBackend;
 use super::positional::Positional;
-use super::uring::{Uring, c_path};
-use super::{
-    AsyncIoOptions, Buf, DirEntry, DirEntryKind, Engine, IoBackend, OpId, Request, SubmitRefused,
-    Then,
-};
+use super::uring::{UringTransport, c_path};
+use super::{AsyncIoOptions, DirEntry, DirEntryKind};
 
 /// Scratch buffer size (32 KiB) for each `getdents64(2)` chunk.
 pub(super) const GETDENTS_BUF_LEN: usize = 32 * 1024;
@@ -192,9 +187,9 @@ impl CreateDirAllStack {
     }
 }
 
-/// The engine of an [`AsyncIo`].
+/// The engine selected for an [`AsyncIo`] on Linux and Android.
 pub(crate) enum Platform {
-    Uring(Uring),
+    Uring(UringTransport),
     Positional(Positional),
 }
 
@@ -208,11 +203,11 @@ fn refused(error: &io::Error) -> bool {
 }
 
 impl Platform {
-    /// Chooses the engine: the positional one if `options` force it, else io_uring from `uring` (the setup
-    /// of the first ring), and the positional one if that setup was refused.
+    /// Chooses the engine: the positional one if `options` force it, else `io_uring` from `uring`
+    /// (the setup of the first ring), and the positional one if that setup was refused.
     pub(crate) fn choose(
         options: &AsyncIoOptions,
-        uring: impl FnOnce() -> io::Result<Uring>,
+        uring: impl FnOnce() -> io::Result<UringTransport>,
     ) -> io::Result<Self> {
         if options.positional_io {
             return Ok(Self::Positional(Positional::new(options)?));
@@ -223,41 +218,12 @@ impl Platform {
             Err(error) => Err(error),
         }
     }
-}
 
-impl Engine for Platform {
-    fn submit(
-        &self,
-        request: Request,
-        buf: Buf,
-        then: Then,
-        limit: Option<Duration>,
-        taken: &Cell<bool>,
-    ) -> Result<OpId, SubmitRefused> {
+    #[cfg(test)]
+    pub(crate) fn backend(&self) -> IoBackend {
         match self {
-            Self::Uring(engine) => engine.submit(request, buf, then, limit, taken),
-            Self::Positional(engine) => engine.submit(request, buf, then, limit, taken),
-        }
-    }
-
-    fn cancel(&self, id: OpId) {
-        match self {
-            Self::Uring(engine) => engine.cancel(id),
-            Self::Positional(engine) => engine.cancel(id),
-        }
-    }
-
-    fn poll(&self, room: &mut dyn FnMut() -> bool, offer: &mut dyn FnMut(FrameBox) -> bool) {
-        match self {
-            Self::Uring(engine) => engine.poll(room, offer),
-            Self::Positional(engine) => engine.poll(room, offer),
-        }
-    }
-
-    fn backend(&self) -> IoBackend {
-        match self {
-            Self::Uring(engine) => engine.backend(),
-            Self::Positional(engine) => engine.backend(),
+            Self::Uring(_) => IoBackend::IoUring,
+            Self::Positional(_) => IoBackend::Positional,
         }
     }
 }

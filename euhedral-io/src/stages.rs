@@ -20,7 +20,10 @@ use std::time::{Duration, Instant};
 
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::frames::FrameBox;
-use euhedral_core::generics::{KeyPacing, LatticeSource, SourceCell};
+use euhedral_core::generics::{
+    AbstractExecutor, DownstreamSlot, KeyPacing, LatticeReceiver, LatticeSource, SourceCell,
+};
+use euhedral_core::impls::DefaultExecutor;
 use euhedral_core::ingest::DeadLetterHandle;
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::ClaimCell;
@@ -36,7 +39,8 @@ use crate::transport::{
 };
 use crate::{
     AsyncIoOptions, Buf, Cancelled, DirEntry, IoBuf, LimitPassed, OpId, OpenSpec, SubmitRefused,
-    Then, conclude, conclude_dir_list, give_up, is_lost, map_graph_error, take_lost,
+    Then, check_stray, conclude, conclude_dir_list, give_up, is_lost, map_graph_error, save_stray,
+    take_lost,
 };
 
 const STAGE_PRIMARY: StageId = StageId(0);
@@ -238,6 +242,14 @@ impl IoQuantum {
 
     fn clear_cancel(&mut self) {
         self.state.get_mut().cancel = None;
+    }
+
+    /// Extracts the caller's continuation from a refused quantum without running it.
+    pub(crate) fn into_then(self) -> Then {
+        self.state
+            .into_inner()
+            .then
+            .expect("refused IoQuantum retains its continuation")
     }
 
     /// Creates a promoted single-shot retry quantum.
@@ -469,6 +481,7 @@ struct StageEngineShared<T: Transport> {
     unreaped: AtomicUsize,
     events: AtomicU64,
     panicked: AtomicUsize,
+    retired_count: AtomicUsize,
     closing: AtomicBool,
     killing: AtomicBool,
     kill_dispatched: AtomicBool,
@@ -478,6 +491,7 @@ struct StageEngineShared<T: Transport> {
     pacing: Option<Box<[KeyPacing]>>,
     completed_producer: Producer<FrameBox, Multi>,
     completed_consumer: SourceCell<Consumer<FrameBox, Single>>,
+    compat_downstream: DownstreamSlot,
     dead_letters: Option<DeadLetterHandle>,
     graph: OnceLock<Weak<StageGraph<IoQuantum, dyn Timeline>>>,
 }
@@ -524,6 +538,7 @@ impl<T: Transport> StageEngineShared<T> {
             if self.pending.load(Ordering::SeqCst) == 0 || graph.live() == 0 {
                 let first_close = !self.forced_closed.swap(true, Ordering::SeqCst);
                 self.graph_completed.store(true, Ordering::Release);
+                self.compat_downstream.complete();
                 if first_close {
                     self.drain_completed_give_up();
                 }
@@ -539,10 +554,11 @@ impl<T: Transport> StageEngineShared<T> {
         if !self.closing.load(Ordering::SeqCst) || self.pending.load(Ordering::SeqCst) != 0 {
             return;
         }
-        if !self.graph_completed.swap(true, Ordering::AcqRel)
-            && let Some(graph) = self.graph.get().and_then(Weak::upgrade)
-        {
-            graph.complete_gracefully();
+        if !self.graph_completed.swap(true, Ordering::AcqRel) {
+            if let Some(graph) = self.graph.get().and_then(Weak::upgrade) {
+                graph.complete_gracefully();
+            }
+            self.compat_downstream.complete();
         }
     }
 
@@ -614,20 +630,30 @@ impl<T: Transport> StageEngineShared<T> {
             slot: slot.clone(),
             gate: GateFactory::new(&mut make_gate),
         };
+        // Increment before submission so an unwind after the transport accepts the SQE never
+        // strands the ring unpolled; undone below on `Busy` or `Io`.
+        self.unreaped.fetch_add(1, Ordering::AcqRel);
         match self
             .transport
             .try_submit_primitive(op, buf, limit, binder, target)
         {
             Ok(_transport_id) => {
-                self.note_submitted_to_transport();
+                self.events.fetch_add(1, Ordering::Release);
                 Ok(())
             }
-            Err(SubmitPrimitiveError::Busy { op, buf, .. }) => Err((None, op, buf)),
-            Err(SubmitPrimitiveError::Io { error, op, buf, .. }) => Err((Some(error), op, buf)),
+            Err(SubmitPrimitiveError::Busy { op, buf, .. }) => {
+                self.unreaped.fetch_sub(1, Ordering::AcqRel);
+                Err((None, op, buf))
+            }
+            Err(SubmitPrimitiveError::Io { error, op, buf, .. }) => {
+                self.unreaped.fetch_sub(1, Ordering::AcqRel);
+                Err((Some(error), op, buf))
+            }
         }
     }
 
     fn push_completed(&self, frame: FrameBox) {
+        self.retired_count.fetch_add(1, Ordering::Relaxed);
         if is_lost(&frame) {
             self.panicked.fetch_add(1, Ordering::Relaxed);
             self.finish_pending(1);
@@ -710,6 +736,7 @@ impl<T: Transport> StageEngineShared<T> {
             pacing.polling(self.events.load(Ordering::Acquire));
         }
         take_lost();
+        let enclosing = save_stray();
         let mut sink = DirectReadinessSink {
             shared: self,
             emit,
@@ -723,7 +750,7 @@ impl<T: Transport> StageEngineShared<T> {
             .poll_partition(partition, remaining, &mut sink);
         let finished_direct = sink.finished_direct;
         let finished_pending = sink.finished_pending;
-        let lost = sink.lost + take_lost();
+        let lost = sink.lost.max(take_lost());
         if lost > 0 {
             self.panicked.fetch_add(lost, Ordering::Relaxed);
         }
@@ -743,6 +770,7 @@ impl<T: Transport> StageEngineShared<T> {
                 pacing.empty(self.events.load(Ordering::Acquire));
             }
         }
+        check_stray(enclosing);
     }
 }
 
@@ -1318,7 +1346,12 @@ impl<T: Transport> PrimaryStage<T> {
                             return Ok(Submitted::done());
                         }
                     }
-                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::AlreadyExists | io::ErrorKind::IsADirectory
+                        ) =>
+                    {
                         *pending_exists_err = Some(err);
                         *phase = CreateDirPhase::VerifyDir;
                     }
@@ -1338,10 +1371,14 @@ impl<T: Transport> PrimaryStage<T> {
                         *verify_fd = Some(fd);
                         *phase = CreateDirPhase::CloseVerify(fd);
                     }
-                    Err(_) => {
-                        let err = pending_exists_err
-                            .take()
-                            .unwrap_or_else(|| io::Error::from(io::ErrorKind::AlreadyExists));
+                    Err(open_err) => {
+                        let err = if stack.len() > 1 {
+                            open_err
+                        } else {
+                            pending_exists_err
+                                .take()
+                                .unwrap_or_else(|| io::Error::from(io::ErrorKind::AlreadyExists))
+                        };
                         *final_result = Some(Err(err));
                         return Ok(Submitted::done());
                     }
@@ -2451,6 +2488,7 @@ impl<T: Transport> IoStageEngine<T> {
             unreaped: AtomicUsize::new(0),
             events: AtomicU64::new(0),
             panicked: AtomicUsize::new(0),
+            retired_count: AtomicUsize::new(0),
             closing: AtomicBool::new(false),
             killing: AtomicBool::new(false),
             kill_dispatched: AtomicBool::new(false),
@@ -2460,6 +2498,7 @@ impl<T: Transport> IoStageEngine<T> {
             pacing,
             completed_producer: queue.producer(),
             completed_consumer: SourceCell::new(queue.consumer()),
+            compat_downstream: DownstreamSlot::new(),
             dead_letters: options.dead_letters.clone(),
             graph: OnceLock::new(),
         });
@@ -2649,13 +2688,16 @@ impl<T: Transport> IoStageEngine<T> {
             hash,
             cancel: Some(cancel),
         });
+        // Increment before submission so an unwind after the transport accepts the SQE never
+        // strands the ring unpolled; undone below on `Busy` or `Io`.
+        self.shared.unreaped.fetch_add(1, Ordering::AcqRel);
         match self
             .shared
             .transport
             .try_submit_primitive(op, buf, limit, Some(binder), target)
         {
             Ok(_transport_id) => {
-                self.shared.note_submitted_to_transport();
+                self.shared.events.fetch_add(1, Ordering::Release);
                 Ok(DirectSubmitResult::Direct(op_id))
             }
             Err(SubmitPrimitiveError::Busy {
@@ -2663,6 +2705,7 @@ impl<T: Transport> IoStageEngine<T> {
                 buf,
                 target: CompletionTarget::Direct(direct),
             }) => {
+                self.shared.unreaped.fetch_sub(1, Ordering::AcqRel);
                 let quantum = IoQuantum::direct_retry(
                     op,
                     buf,
@@ -2699,6 +2742,7 @@ impl<T: Transport> IoStageEngine<T> {
                 target: CompletionTarget::Direct(direct),
                 ..
             }) => {
+                self.shared.unreaped.fetch_sub(1, Ordering::AcqRel);
                 self.shared.finish_direct_in_flight(1);
                 self.shared.finish_pending(1);
                 Err(SubmitRefused {
@@ -2732,10 +2776,106 @@ impl<T: Transport> IoStageEngine<T> {
         self.shared.panicked.load(Ordering::Relaxed)
     }
 
+    /// Unreaped transport primitives currently in flight (tests).
+    #[cfg(test)]
+    pub(crate) fn unreaped_count(&self) -> usize {
+        self.shared.unreaped.load(Ordering::Acquire)
+    }
+
+    /// Whether blind-poll pacing is active on this engine (tests).
+    #[cfg(test)]
+    pub(crate) fn pacing(&self) -> Option<&KeyPacing> {
+        self.shared.pacing.as_deref().and_then(|s| s.first())
+    }
+
     /// Whether the underlying work sources have completed.
     pub(crate) fn is_complete(&self) -> bool {
         self.shared.graph_completed.load(Ordering::Acquire)
+            || self.shared.compat_downstream.is_complete()
             || self.graph.source().is_some_and(|s| s.is_complete())
+    }
+
+    /// Attaches a compatibility downstream for unattached `AsyncIo` registered via `LatticeSource`.
+    pub(crate) fn add_compat_downstream(
+        &self,
+        upstream: Arc<dyn LatticeSource>,
+        downstream: Arc<dyn LatticeReceiver>,
+    ) {
+        self.shared.compat_downstream.attach(upstream, downstream);
+    }
+
+    /// Reaps ended operations from the transport into the completed queue, and in unattached mode
+    /// advances ready stage quanta via [`DefaultExecutor`] so multi-step and retried workflows
+    /// complete under hand-driven `reap()` + `pull()`.
+    pub(crate) fn reap(&self) -> usize {
+        if self.shared.forced_closed.load(Ordering::Acquire) {
+            return 0;
+        }
+        let has_unreaped = self.shared.unreaped.load(Ordering::Acquire) > 0;
+        let has_live = !self.attached && self.graph.live() > 0;
+        if !has_unreaped && !has_live {
+            return 0;
+        }
+        let mut ended_ops = 0usize;
+        if has_unreaped {
+            take_lost();
+            let enclosing = save_stray();
+            let mut sink = ReapSink {
+                shared: &self.shared,
+                ended_ops: 0,
+                finished_direct: 0,
+                finished_pending: 0,
+                lost: 0,
+            };
+            let reaped = self.shared.transport.poll_partition(0, u64::MAX, &mut sink);
+            let ReapSink {
+                ended_ops: direct_ended,
+                finished_direct,
+                finished_pending,
+                lost: sink_lost,
+                ..
+            } = sink;
+            let lost = sink_lost.max(take_lost());
+            if lost > 0 {
+                self.shared.panicked.fetch_add(lost, Ordering::Relaxed);
+            }
+            if reaped > 0 {
+                self.shared.unreaped.fetch_sub(reaped, Ordering::AcqRel);
+            }
+            if finished_direct > 0 {
+                self.shared.finish_direct_in_flight(finished_direct);
+            }
+            if finished_pending > 0 {
+                self.shared.finish_pending(finished_pending);
+            }
+            fence(Ordering::SeqCst);
+            if self.shared.forced_closed.load(Ordering::SeqCst)
+                || self.shared.give_up_needed.load(Ordering::SeqCst)
+            {
+                self.shared.drain_completed_give_up();
+            }
+            check_stray(enclosing);
+            ended_ops += direct_ended;
+        }
+        if !self.attached
+            && !self.shared.forced_closed.load(Ordering::Acquire)
+            && self.graph.live() > 0
+            && let Some(source) = self.graph.source()
+        {
+            let retired_before = self.shared.retired_count.load(Ordering::Relaxed);
+            let step_budget = self.graph.live().clamp(1, 256) as u64;
+            let executor = DefaultExecutor::new();
+            source.pull(
+                &mut |frame| {
+                    executor.run(frame);
+                },
+                &mut |_| false,
+                step_budget,
+            );
+            let retired_after = self.shared.retired_count.load(Ordering::Relaxed);
+            ended_ops += retired_after.saturating_sub(retired_before);
+        }
+        ended_ops
     }
 
     /// Drains already-completed frames in hand-driven mode without polling the transport.
@@ -2744,6 +2884,54 @@ impl<T: Transport> IoStageEngine<T> {
         consumer: &mut dyn FnMut(FrameBox),
         stop: &mut dyn FnMut(&FrameBox) -> bool,
         demand: u64,
+    ) -> u64 {
+        self.pull_inner(consumer, stop, demand, true)
+    }
+
+    /// `LatticeSource::pull` entry point for `AsyncIo`: hands out user completion frames, and
+    /// forwards `StageGraph` step frames only when a compatibility downstream (lattice) is attached.
+    pub(crate) fn pull_compat(
+        &self,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
+        demand: u64,
+    ) -> u64 {
+        let forward_steps = self.shared.compat_downstream.fast_receiver().is_some();
+        self.pull_inner(consumer, stop, demand, forward_steps)
+    }
+
+    /// `LatticeSource::request` entry point for `AsyncIo`: polls completions within `demand` and
+    /// pushes ready frames to the compatibility downstream (or delegates to the graph source).
+    pub(crate) fn request_compat(&self, demand: u64) {
+        if self.attached || demand == 0 || self.shared.forced_closed.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(receiver) = self.shared.compat_downstream.fast_receiver() {
+            let mut delivered = 0u64;
+            self.shared.run_readiness(0, demand, &mut |frame| {
+                delivered += 1;
+                receiver.push(frame);
+            });
+            if delivered < demand
+                && let Some(source) = self.graph.source()
+            {
+                source.pull(
+                    &mut |frame| receiver.push(frame),
+                    &mut |_| false,
+                    demand - delivered,
+                );
+            }
+        } else if let Some(source) = self.graph.source() {
+            source.request(demand);
+        }
+    }
+
+    fn pull_inner(
+        &self,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
+        demand: u64,
+        forward_source: bool,
     ) -> u64 {
         if self.attached || demand == 0 || self.shared.forced_closed.load(Ordering::Acquire) {
             return 0;
@@ -2814,7 +3002,8 @@ impl<T: Transport> IoStageEngine<T> {
                 return handed;
             }
         }
-        if !stopped
+        if forward_source
+            && !stopped
             && handed < demand
             && let Some(source) = self.graph.source()
         {
@@ -2837,6 +3026,7 @@ impl<T: Transport> IoStageEngine<T> {
         self.shared.forced_closed.store(true, Ordering::SeqCst);
         self.shared.graph_completed.store(true, Ordering::Release);
         self.graph.complete();
+        self.shared.compat_downstream.complete();
         self.shared.drain_completed_give_up();
     }
 
@@ -2852,6 +3042,71 @@ impl<T: Transport> IoStageEngine<T> {
             .cancel_all_active(&*self.shared.transport);
         self.shared.drain_completed_give_up();
         self.shared.try_finish_kill();
+    }
+}
+
+struct ReapSink<'a, T: Transport> {
+    shared: &'a StageEngineShared<T>,
+    ended_ops: usize,
+    finished_direct: usize,
+    finished_pending: usize,
+    lost: usize,
+}
+
+impl<T: Transport> PollEmit for ReapSink<'_, T> {
+    fn emit(&mut self, frame: FrameBox) {
+        self.ended_ops += 1;
+        self.finished_direct += 1;
+        if self.shared.forced_closed.load(Ordering::Acquire) {
+            self.finished_pending += 1;
+            give_up(frame, self.shared.dead_letters.as_ref());
+            return;
+        }
+        let _ = self.shared.completed_producer.offer(frame);
+    }
+
+    fn promote_short(&mut self, short: ShortTransfer) {
+        let ShortTransfer {
+            kind,
+            moved,
+            total,
+            piece_size,
+            buf,
+            then,
+            deadline,
+            hash,
+            cancel,
+        } = short;
+        let quantum = IoQuantum::multi_piece_with_cancel(
+            kind, buf, moved, total, piece_size, deadline, then, cancel,
+        );
+        let started = self
+            .shared
+            .graph
+            .get()
+            .and_then(Weak::upgrade)
+            .is_some_and(|graph| graph.start(quantum, [], hash).is_ok());
+        self.finished_direct += 1;
+        if !started {
+            self.finished_pending += 1;
+        }
+    }
+
+    fn note_lost(&mut self) {
+        self.ended_ops += 1;
+        self.lost += 1;
+        self.finished_direct += 1;
+        self.finished_pending += 1;
+    }
+
+    fn is_killing(&self) -> bool {
+        self.shared.killing.load(Ordering::Acquire)
+    }
+
+    fn note_killed(&mut self) {
+        self.ended_ops += 1;
+        self.finished_direct += 1;
+        self.finished_pending += 1;
     }
 }
 
