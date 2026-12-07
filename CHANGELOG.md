@@ -115,6 +115,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2026-12-07 | core | `api` | Additive | Add `KeyPacing::with_windows`, `base_window`, `max_window`, and `KeyPacingError` so backoff bounds are caller-configurable with `16 us` / `100 us` defaults | [Details](docs/changelog/2026-12.md#configurable-backoff-windows-on-keypacing-euhedral-core-2026-12-07) |
 | 2026-12-07 | net | `api` | Breaking | Add `EuhedralHttpServer::serve_with_listener`, `PeerEofHandle` / `on_peer_eof`, and per-stream TX backpressure (`HttpServerConfig::max_stream_tx_bytes`, `ServerStreamSender::on_writable`) | [Details](docs/changelog/2026-12.md#pre-bound-tcp-listeners-peer-eof-notifications-and-per-stream-tx-backpressure-euhedral-net-2026-12-07) |
 | 2026-12-06 | net | `fix` | Behavior | `ServerResponder::respond` finishes `ServerStream`/`Bidi` responses across HTTP/1.1, HTTP/2, and HTTP/3, `body_read_limit` disarms once active request bodies end, and `ServerResponder::take` detaches a single-owner `DetachedResponder` for async frame replies | [Details](docs/changelog/2026-12.md#unary-responses-on-streaming-routes-detached-responders-and-post-request-read-limits-euhedral-net-2026-12-06) |
 | 2026-12-05 | graph | `breaking` | Breaking | `Clock` is a struct with private state instead of a public enum | [Details](docs/changelog/2026-12.md#clock-is-an-opaque-type-euhedral-graph-2026-12-05) |
