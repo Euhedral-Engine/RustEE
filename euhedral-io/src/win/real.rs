@@ -530,32 +530,40 @@ impl Sys for RealSys {
     }
 
     fn dequeue(&self, port: Handle, out: &mut Vec<Packet>, max: usize) -> io::Result<()> {
-        const N: usize = 64;
-        let mut entries = [OVERLAPPED_ENTRY::default(); N];
-        let mut removed = 0u32;
-        // SAFETY: `entries` has `N >= count` slots; a zero timeout, so the call never waits.
-        let ok = unsafe {
-            GetQueuedCompletionStatusEx(
-                port as HANDLE,
-                entries.as_mut_ptr(),
-                max.min(N) as u32,
-                &mut removed,
-                0,
-                0,
-            )
-        };
-        if ok == 0 {
-            let error = last_error();
-            return if error.raw_os_error() == Some(WAIT_TIMEOUT as i32) {
-                Ok(())
-            } else {
-                Err(error)
+        const CHUNK: usize = 64;
+        let mut entries = [OVERLAPPED_ENTRY::default(); CHUNK];
+        let mut remaining = max;
+        while remaining > 0 {
+            let ask = remaining.min(CHUNK) as u32;
+            let mut removed = 0u32;
+            // SAFETY: `entries` has `CHUNK >= ask` slots; a zero timeout, so the call never waits.
+            let ok = unsafe {
+                GetQueuedCompletionStatusEx(
+                    port as HANDLE,
+                    entries.as_mut_ptr(),
+                    ask,
+                    &mut removed,
+                    0,
+                    0,
+                )
             };
+            if ok == 0 {
+                let error = last_error();
+                if error.raw_os_error() == Some(WAIT_TIMEOUT as i32) {
+                    return Ok(());
+                }
+                return if out.is_empty() { Err(error) } else { Ok(()) };
+            }
+            let count = (removed as usize).min(ask as usize);
+            out.extend(entries[..count].iter().map(|entry| Packet {
+                overlapped: entry.lpOverlapped as usize,
+                bytes: entry.dwNumberOfBytesTransferred,
+            }));
+            remaining -= count;
+            if count < ask as usize {
+                break;
+            }
         }
-        out.extend(entries[..removed as usize].iter().map(|entry| Packet {
-            overlapped: entry.lpOverlapped as usize,
-            bytes: entry.dwNumberOfBytesTransferred,
-        }));
         Ok(())
     }
 

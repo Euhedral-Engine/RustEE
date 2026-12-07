@@ -1,13 +1,13 @@
 use std::fs::File;
 
-use crate::IoBuf;
+use crate::{DEFAULT_EPOLL_EVENTS, IoBuf};
 
 use super::*;
 
 /// `Epoll` opens with `EPOLL_CLOEXEC` and closes its descriptor on drop.
 #[test]
 fn epoll_sets_cloexec_and_closes_on_drop() {
-    let epoll = Epoll::new(EPOLL_BATCH_MIN).unwrap();
+    let epoll = Epoll::new(DEFAULT_EPOLL_EVENTS).unwrap();
     let raw = epoll.fd.as_raw_fd();
     // SAFETY: a plain `fcntl` of our live epoll descriptor.
     let flags = unsafe { libc::fcntl(raw, libc::F_GETFD) };
@@ -17,8 +17,8 @@ fn epoll_sets_cloexec_and_closes_on_drop() {
     // Note: another parallel test could theoretically reuse `raw`, so we only check that
     // `Epoll::new` + `drop` succeeded cleanly; `OwnedFd` guarantees `close(raw)` ran on drop.
     assert_eq!(
-        Epoll::new(EPOLL_BATCH_MIN).unwrap().events.len(),
-        EPOLL_BATCH_MIN
+        Epoll::new(DEFAULT_EPOLL_EVENTS).unwrap().events.len(),
+        DEFAULT_EPOLL_EVENTS
     );
 }
 
@@ -30,8 +30,8 @@ fn drain_non_epollable_and_sync_after_completion_do_not_leak_epoll_registration(
     use std::os::unix::net::UnixStream;
 
     let queue: MpscQueue<Message> = MpscQueue::with_pool(INCOMING_CHUNK, 2);
-    let epoll = Epoll::new(EPOLL_BATCH_MIN).unwrap();
-    let mut state = State::new(queue.consumer(), epoll, EPOLL_BATCH_MIN);
+    let epoll = Epoll::new(DEFAULT_EPOLL_EVENTS).unwrap();
+    let mut state = State::new(queue.consumer(), epoll, DEFAULT_EPOLL_EVENTS);
 
     // 1. Live kernel epoll registration must be deleted by `drain_non_epollable_fd`.
     let (ours, mut theirs) = UnixStream::pair().unwrap();
@@ -109,8 +109,8 @@ fn drain_non_epollable_and_sync_after_completion_do_not_leak_epoll_registration(
 #[test]
 fn stale_buffered_event_with_mismatched_generation_is_skipped() {
     let queue: MpscQueue<Message> = MpscQueue::with_pool(INCOMING_CHUNK, 2);
-    let epoll = Epoll::new(EPOLL_BATCH_MIN).unwrap();
-    let mut state = State::new(queue.consumer(), epoll, EPOLL_BATCH_MIN);
+    let epoll = Epoll::new(DEFAULT_EPOLL_EVENTS).unwrap();
+    let mut state = State::new(queue.consumer(), epoll, DEFAULT_EPOLL_EVENTS);
 
     let fd: RawFd = 42;
     let old_gen = State::alloc_fd_gen(&mut state.next_fd_gen);

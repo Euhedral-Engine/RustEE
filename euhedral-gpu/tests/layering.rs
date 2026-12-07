@@ -18,11 +18,11 @@ const LAYERS: &[(&str, u8)] = &[
     ("euhedral-hardware-utils", 2),
     ("euhedral-core", 3),
     ("euhedral-graph", 4),
-    ("euhedral-io", 4),
-    ("euhedral-memory", 5),
-    ("euhedral-net", 5),
-    ("euhedral-gpu", 6),
-    ("euhedral-benchmarks", 7),
+    ("euhedral-io", 5),
+    ("euhedral-memory", 6),
+    ("euhedral-net", 6),
+    ("euhedral-gpu", 7),
+    ("euhedral-benchmarks", 8),
 ];
 
 fn layer(name: &str) -> Option<u8> {

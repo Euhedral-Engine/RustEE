@@ -85,19 +85,10 @@ pub(super) mod sys;
 #[path = "../../tests/unit/win/tests.rs"]
 mod tests;
 
-/// Submission entries of each ring (its completion queue has twice as many).
-const RING_ENTRIES: u32 = 256;
-/// Submitting threads (rings) one `AsyncIo` serves.
-const MAX_RINGS: usize = 256;
-/// Packets taken from the port by one system call.
-const BATCH: usize = 64;
-/// Entries one flush builds before it submits: a submit that copies is not unbounded work for the
-/// worker that made it.
-const FLUSH_ENTRIES: usize = 16;
+/// Maximum rings supported by `win::slab`'s 8-bit ring index field.
+const WIN_MAX_RINGS: usize = 256;
 /// Bits of a ring entry's user data that name the slot.
 const SLOT_BITS: u32 = 20;
-/// Operations in flight at once.
-const MAX_OPS: usize = (1 << SLOT_BITS) - 1;
 /// What the generation of a token keeps (a token is a `usize`): 44 bits on 64-bit targets, but
 /// only 12 on 32-bit ones, where a slot's generation wraps after 4096 issues. That is enough: a
 /// stale ring completion would need its slot reissued exactly a multiple of 4096 times meanwhile.
@@ -770,6 +761,12 @@ pub(super) struct Engine {
     /// operation).
     rings: Box<[OnceLock<Arc<Ring>>]>,
     ring_count: AtomicUsize,
+    /// Submission entries per IoRing ([`AsyncIoOptions::ring_entries`]).
+    ring_entries: u32,
+    /// Maximum packets dequeued per IOCP poll ([`AsyncIoOptions::iocp_batch`]).
+    iocp_batch: usize,
+    /// Maximum entries submitted in one IoRing flush ([`AsyncIoOptions::ioring_flush_entries`]).
+    ioring_flush_entries: usize,
     max_piece: usize,
     /// The most bytes of one piece of a write ([`AsyncIoOptions::write_piece`]).
     write_piece: usize,
@@ -822,7 +819,7 @@ impl Engine {
         options: &AsyncIoOptions,
         max_piece: usize,
     ) -> io::Result<Self> {
-        Self::with_capacity(sys, options, max_piece, MAX_OPS as u32)
+        Self::with_capacity(sys, options, max_piece, options.max_ops_per_slab)
     }
 
     pub(super) fn with_capacity(
@@ -831,6 +828,15 @@ impl Engine {
         max_piece: usize,
         max_ops: u32,
     ) -> io::Result<Self> {
+        if options.max_rings > WIN_MAX_RINGS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "max_rings is {}: Windows IoRing supports at most {WIN_MAX_RINGS}",
+                    options.max_rings
+                ),
+            ));
+        }
         let handle = sys.create_port()?;
         let port = Port {
             sys: sys.clone(),
@@ -869,8 +875,11 @@ impl Engine {
             ring_files: probe.is_some_and(|probe| {
                 probe.read && probe.write && probe.version >= IORING_VERSION_3
             }),
-            rings: (0..MAX_RINGS).map(|_| OnceLock::new()).collect(),
+            rings: (0..options.max_rings).map(|_| OnceLock::new()).collect(),
             ring_count: AtomicUsize::new(0),
+            ring_entries: options.ring_entries,
+            iocp_batch: options.iocp_batch,
+            ioring_flush_entries: options.ioring_flush_entries,
             max_piece: max_piece.clamp(1, MAX_PIECE),
             write_piece: options.write_piece,
             next_deadline: AtomicU64::new(NO_DEADLINE),
@@ -1228,15 +1237,16 @@ impl Engine {
                 }
                 mine.retain(|(id, _)| *id != self.id);
             }
-            if self.ring_count.load(Ordering::Acquire) >= MAX_RINGS {
+            let max_rings = self.rings.len();
+            if self.ring_count.load(Ordering::Acquire) >= max_rings {
                 return None;
             }
-            let handle = self.sys.ring_create(RING_ENTRIES).ok()?;
+            let handle = self.sys.ring_create(self.ring_entries).ok()?;
             // Another thread may have taken the last index meanwhile.
             let Ok(index) = self
                 .ring_count
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                    (n < MAX_RINGS).then_some(n + 1)
+                    (n < max_rings).then_some(n + 1)
                 })
             else {
                 self.sys.ring_close(handle);
@@ -1253,7 +1263,7 @@ impl Engine {
                 }),
                 incoming: backlog.producer(),
                 in_kernel: AtomicUsize::new(0),
-                capacity: 2 * RING_ENTRIES as usize,
+                capacity: 2 * self.ring_entries as usize,
                 broken: AtomicBool::new(false),
             });
             // Each index is reserved by one thread, which sets it once.
@@ -1292,7 +1302,9 @@ impl Engine {
         let sys = &*self.sys;
         let mut built = 0;
         let mut drained = true;
-        while built < FLUSH_ENTRIES && ring.in_kernel.load(Ordering::Acquire) < ring.capacity {
+        while built < self.ioring_flush_entries
+            && ring.in_kernel.load(Ordering::Acquire) < ring.capacity
+        {
             let Some(entry) = inner.backlog.peek().copied() else {
                 break;
             };
@@ -1336,7 +1348,9 @@ impl Engine {
                 }
             }
         }
-        if built >= FLUSH_ENTRIES || ring.in_kernel.load(Ordering::Acquire) >= ring.capacity {
+        if built >= self.ioring_flush_entries
+            || ring.in_kernel.load(Ordering::Acquire) >= ring.capacity
+        {
             drained = false;
         }
         if built > 0 || inner.unsubmitted {
@@ -2191,7 +2205,9 @@ impl Engine {
     fn dequeue(&self) -> VecDeque<Packet> {
         let mut taken = Vec::new();
         // An error leaves nothing taken: the next poll asks again.
-        let _ = self.sys.dequeue(self.port.handle, &mut taken, BATCH);
+        let _ = self
+            .sys
+            .dequeue(self.port.handle, &mut taken, self.iocp_batch);
         taken.into()
     }
 
@@ -2677,7 +2693,10 @@ impl EngineTrait for Engine {
         if !self.poll_port(poller, room, offer) {
             return;
         }
-        let made = self.ring_count.load(Ordering::Acquire).min(MAX_RINGS);
+        let made = self
+            .ring_count
+            .load(Ordering::Acquire)
+            .min(self.rings.len());
         for ring in self.rings[..made].iter().filter_map(OnceLock::get) {
             self.flush_ring(ring);
             while room() {
@@ -2730,9 +2749,7 @@ impl AsyncIo {
     pub fn open_with_options(options: AsyncIoOptions) -> io::Result<Arc<Self>> {
         options.check()?;
         let sys: Arc<dyn Sys> = Arc::new(real::RealSys::new());
-        Ok(Self::from_engine_with(
-            Engine::new(sys, &options, MAX_PIECE)?,
-            &options,
-        ))
+        let engine = Engine::new(sys, &options, MAX_PIECE)?;
+        Ok(Self::from_engine_with(engine, options))
     }
 }

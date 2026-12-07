@@ -51,8 +51,10 @@ use euhedral_core::generics::{
     DownstreamSlot, KeyPacing, KeySlot, LatticeReceiver, LatticeSource, SourceCell,
 };
 use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason};
+use euhedral_data_structures::queues::queue_utils::MAX_SIZE as MAX_QUEUE_SIZE;
 use euhedral_data_structures::queues::{Consumer, Producer, Single, SpscQueue};
 use euhedral_data_structures::sync::HotScope;
+use euhedral_graph::Clock;
 use euhedral_hashing::hasher_api::mix_with_zero_check;
 
 /// What turns a completed operation's result into the frame that continues the work.
@@ -599,6 +601,72 @@ pub struct AsyncIoOptions {
     /// not alive is always dropped plainly. Either way no lifecycle method of the frame runs on
     /// the dropping thread.
     pub dead_letters: Option<DeadLetterHandle>,
+    /// Number of partitions for the I/O runtime, or `None` to let the engine choose (at least 1).
+    /// When `Some(n)`, `n` must be in `1..=max_rings`. Default `None`.
+    pub partitions: Option<usize>,
+    /// Submission-queue entry count per kernel ring. Must be a power of two in
+    /// `2..=MAX_RING_ENTRIES` (`32_768`), and `ring_entries * cq_multiplier` must not overflow
+    /// `u32`. Default [`DEFAULT_RING_ENTRIES`] (`256`).
+    pub ring_entries: u32,
+    /// Completion-queue size multiplier relative to [`ring_entries`](Self::ring_entries). Must be
+    /// in `1..=8`. Default [`DEFAULT_CQ_MULTIPLIER`] (`2`).
+    pub cq_multiplier: u32,
+    /// Fraction divisor of completion-queue capacity reserved for kernel cancellations (`0`
+    /// disables the reserve; otherwise must be at least `2`). Default
+    /// [`DEFAULT_CANCEL_RESERVE_DIVISOR`] (`8`).
+    pub cancel_reserve_divisor: u32,
+    /// Maximum number of per-thread kernel rings. Must be in `1..=u16::MAX as usize` (Windows
+    /// IoRing supports at most `256` rings). Default [`DEFAULT_MAX_RINGS`] (`256`).
+    pub max_rings: usize,
+    /// Maximum concurrent operations per operation slab. Must be in `64..=((1 << 20) - 1)`.
+    /// Default [`DEFAULT_MAX_OPS_PER_SLAB`] (`(1 << 20) - 1`).
+    pub max_ops_per_slab: u32,
+    /// Initial chunk size of an operation slab. Must be a power of two `>= 1` and at most
+    /// [`slab_max_chunk`](Self::slab_max_chunk). Default [`DEFAULT_SLAB_MIN_CHUNK`] (`64`).
+    pub slab_min_chunk: u32,
+    /// Maximum chunk size of an operation slab. Must be a power of two `>= 1`, at least
+    /// [`slab_min_chunk`](Self::slab_min_chunk), and at most
+    /// [`max_ops_per_slab`](Self::max_ops_per_slab). Default [`DEFAULT_SLAB_MAX_CHUNK`] (`4096`).
+    pub slab_max_chunk: u32,
+    /// Chunk size for work pool queues. Must be in `1..=MAX_SIZE`. Default
+    /// [`DEFAULT_WORK_POOL_CHUNK_SIZE`] (`1024`, or `64` under Miri).
+    pub work_pool_chunk_size: usize,
+    /// Maximum number of pooled frames retained for reuse (`0` disables reuse). Must be in
+    /// `0..=MAX_SIZE`. Default [`DEFAULT_FRAME_POOL_CAPACITY`] (`8192`).
+    pub frame_pool_capacity: usize,
+    /// Backstop duration between retries when no progress event wakes a waiting operation. Must be
+    /// greater than `Duration::ZERO`. Default [`DEFAULT_RETRY_BACKSTOP`] (`20 ms`).
+    pub retry_backstop: Duration,
+    /// Initial backoff window after an empty blind poll. Either both
+    /// `poll_pacing_base` and [`poll_pacing_max`](Self::poll_pacing_max) are `Duration::ZERO`
+    /// (unpaced), or both are non-zero with `poll_pacing_base <= poll_pacing_max`. Default
+    /// [`DEFAULT_POLL_PACING_BASE`] (`16 us`).
+    pub poll_pacing_base: Duration,
+    /// Maximum backoff window between consecutive empty blind polls. Paired with
+    /// [`poll_pacing_base`](Self::poll_pacing_base). Default [`DEFAULT_POLL_PACING_MAX`]
+    /// (`100 us`).
+    pub poll_pacing_max: Duration,
+    /// Maximum completion packets dequeued per Windows I/O completion port poll. Must be in
+    /// `1..=4096`. Ignored off Windows. Default [`DEFAULT_IOCP_BATCH`] (`64`).
+    pub iocp_batch: usize,
+    /// Maximum Windows IoRing entries submitted in one flush. Must be in
+    /// `1..=(ring_entries as usize)`. Ignored off Windows. Default
+    /// [`DEFAULT_IORING_FLUSH_ENTRIES`] (`16`).
+    pub ioring_flush_entries: usize,
+    /// Event buffer capacity for `epoll_wait` on the Linux positional engine. Must be in
+    /// `1..=4096`. Ignored on other engines. Default [`DEFAULT_EPOLL_EVENTS`] (`64`).
+    pub epoll_events: usize,
+    /// Initial backoff duration when retrying a non-blocking open that cannot proceed yet. Either
+    /// both `open_backoff_base` and [`open_backoff_max`](Self::open_backoff_max) are
+    /// `Duration::ZERO` (no backoff), or both are non-zero with
+    /// `open_backoff_base <= open_backoff_max`. Default [`DEFAULT_OPEN_BACKOFF_BASE`] (`16 us`).
+    pub open_backoff_base: Duration,
+    /// Maximum backoff duration between open retries. Paired with
+    /// [`open_backoff_base`](Self::open_backoff_base). Default [`DEFAULT_OPEN_BACKOFF_MAX`]
+    /// (`1 ms`).
+    pub open_backoff_max: Duration,
+    /// Clock source used for deadlines and timeouts. Default `Clock::wall()`.
+    pub clock: Clock,
 }
 
 impl Default for AsyncIoOptions {
@@ -612,18 +680,142 @@ impl Default for AsyncIoOptions {
             attempts_per_poll: DEFAULT_ATTEMPTS_PER_POLL,
             pieces_per_turn: DEFAULT_PIECES_PER_TURN,
             dead_letters: None,
+            partitions: None,
+            ring_entries: DEFAULT_RING_ENTRIES,
+            cq_multiplier: DEFAULT_CQ_MULTIPLIER,
+            cancel_reserve_divisor: DEFAULT_CANCEL_RESERVE_DIVISOR,
+            max_rings: DEFAULT_MAX_RINGS,
+            max_ops_per_slab: DEFAULT_MAX_OPS_PER_SLAB,
+            slab_min_chunk: DEFAULT_SLAB_MIN_CHUNK,
+            slab_max_chunk: DEFAULT_SLAB_MAX_CHUNK,
+            work_pool_chunk_size: DEFAULT_WORK_POOL_CHUNK_SIZE,
+            frame_pool_capacity: DEFAULT_FRAME_POOL_CAPACITY,
+            retry_backstop: DEFAULT_RETRY_BACKSTOP,
+            poll_pacing_base: DEFAULT_POLL_PACING_BASE,
+            poll_pacing_max: DEFAULT_POLL_PACING_MAX,
+            iocp_batch: DEFAULT_IOCP_BATCH,
+            ioring_flush_entries: DEFAULT_IORING_FLUSH_ENTRIES,
+            epoll_events: DEFAULT_EPOLL_EVENTS,
+            open_backoff_base: DEFAULT_OPEN_BACKOFF_BASE,
+            open_backoff_max: DEFAULT_OPEN_BACKOFF_MAX,
+            clock: Clock::wall(),
         }
     }
 }
 
 impl AsyncIoOptions {
-    /// Refuses a piece size outside `1..=MAX_PIECE` and a count of 0, naming the value.
+    /// Refuses any out-of-range or inconsistent setting with `InvalidInput`, naming the field and
+    /// rejected value.
     fn check(&self) -> io::Result<()> {
         check_piece("read_piece", self.read_piece)?;
         check_piece("send_piece", self.send_piece)?;
         check_piece("write_piece", self.write_piece)?;
         check_count("attempts_per_poll", self.attempts_per_poll)?;
-        check_count("pieces_per_turn", self.pieces_per_turn)
+        check_count("pieces_per_turn", self.pieces_per_turn)?;
+        check_range("max_rings", self.max_rings, 1, MAX_MAX_RINGS)?;
+        if let Some(partitions) = self.partitions {
+            check_range("partitions", partitions, 1, self.max_rings)?;
+        }
+        if !(2..=MAX_RING_ENTRIES).contains(&self.ring_entries)
+            || !self.ring_entries.is_power_of_two()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "ring_entries is {}: must be a power of two in 2..={MAX_RING_ENTRIES}",
+                    self.ring_entries
+                ),
+            ));
+        }
+        check_range_u32("cq_multiplier", self.cq_multiplier, 1, MAX_CQ_MULTIPLIER)?;
+        if self.ring_entries.checked_mul(self.cq_multiplier).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "ring_entries ({}) * cq_multiplier ({}) overflows u32",
+                    self.ring_entries, self.cq_multiplier
+                ),
+            ));
+        }
+        if self.cancel_reserve_divisor == 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "cancel_reserve_divisor is {}: must be 0 or at least 2",
+                    self.cancel_reserve_divisor
+                ),
+            ));
+        }
+        check_range_u32(
+            "max_ops_per_slab",
+            self.max_ops_per_slab,
+            MIN_OPS_PER_SLAB,
+            MAX_OPS_PER_SLAB,
+        )?;
+        check_power_of_two_u32("slab_min_chunk", self.slab_min_chunk)?;
+        check_power_of_two_u32("slab_max_chunk", self.slab_max_chunk)?;
+        if self.slab_min_chunk > self.slab_max_chunk {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "slab_min_chunk is {}: must not exceed slab_max_chunk ({})",
+                    self.slab_min_chunk, self.slab_max_chunk
+                ),
+            ));
+        }
+        if self.slab_max_chunk > self.max_ops_per_slab {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "slab_max_chunk is {}: must not exceed max_ops_per_slab ({})",
+                    self.slab_max_chunk, self.max_ops_per_slab
+                ),
+            ));
+        }
+        check_range(
+            "work_pool_chunk_size",
+            self.work_pool_chunk_size,
+            1,
+            MAX_QUEUE_SIZE as usize,
+        )?;
+        if self.frame_pool_capacity > MAX_QUEUE_SIZE as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "frame_pool_capacity is {}: must be in 0..={MAX_QUEUE_SIZE}",
+                    self.frame_pool_capacity
+                ),
+            ));
+        }
+        if self.retry_backstop.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "retry_backstop is {:?}: must be greater than zero",
+                    self.retry_backstop
+                ),
+            ));
+        }
+        check_duration_pair(
+            "poll_pacing_base",
+            self.poll_pacing_base,
+            "poll_pacing_max",
+            self.poll_pacing_max,
+        )?;
+        check_range("iocp_batch", self.iocp_batch, 1, MAX_IOCP_BATCH)?;
+        check_range(
+            "ioring_flush_entries",
+            self.ioring_flush_entries,
+            1,
+            self.ring_entries as usize,
+        )?;
+        check_range("epoll_events", self.epoll_events, 1, MAX_EPOLL_EVENTS)?;
+        check_duration_pair(
+            "open_backoff_base",
+            self.open_backoff_base,
+            "open_backoff_max",
+            self.open_backoff_max,
+        )
     }
 }
 
@@ -636,6 +828,67 @@ fn check_count(what: &str, count: usize) -> io::Result<()> {
         io::ErrorKind::InvalidInput,
         format!("{what} is {count}: it is at least 1"),
     ))
+}
+
+/// Refuses a `usize` outside `min..=max`, naming `what`, the value, and the bounds.
+fn check_range(what: &str, value: usize, min: usize, max: usize) -> io::Result<()> {
+    if (min..=max).contains(&value) {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("{what} is {value}: must be in {min}..={max}"),
+    ))
+}
+
+/// Refuses a `u32` outside `min..=max`, naming `what`, the value, and the bounds.
+fn check_range_u32(what: &str, value: u32, min: u32, max: u32) -> io::Result<()> {
+    if (min..=max).contains(&value) {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("{what} is {value}: must be in {min}..={max}"),
+    ))
+}
+
+/// Refuses a `u32` that is zero or not a power of two, naming `what` and the value.
+fn check_power_of_two_u32(what: &str, value: u32) -> io::Result<()> {
+    if value.is_power_of_two() {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("{what} is {value}: must be a power of two >= 1"),
+    ))
+}
+
+/// Refuses a `(base, max)` duration pair unless both are zero or both are non-zero with
+/// `base <= max`.
+fn check_duration_pair(
+    base_name: &str,
+    base: Duration,
+    max_name: &str,
+    max: Duration,
+) -> io::Result<()> {
+    if base.is_zero() && max.is_zero() {
+        return Ok(());
+    }
+    if base.is_zero() || max.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{base_name} ({base:?}) and {max_name} ({max:?}) must either both be zero or both be non-zero"
+            ),
+        ));
+    }
+    if base > max {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{base_name} ({base:?}) must not exceed {max_name} ({max:?})"),
+        ));
+    }
+    Ok(())
 }
 
 /// Refuses a piece size of 0 or above [`MAX_PIECE`], naming `what`, the value and the limit.
@@ -659,6 +912,54 @@ pub const MAX_PIECE: usize = (i32::MAX as usize) & !4095;
 pub const DEFAULT_ATTEMPTS_PER_POLL: usize = 64;
 /// The default of [`AsyncIoOptions::pieces_per_turn`].
 pub const DEFAULT_PIECES_PER_TURN: usize = 4;
+/// The default of [`AsyncIoOptions::ring_entries`].
+pub const DEFAULT_RING_ENTRIES: u32 = 256;
+/// The maximum allowed value of [`AsyncIoOptions::ring_entries`].
+pub const MAX_RING_ENTRIES: u32 = 32_768;
+/// The default of [`AsyncIoOptions::cq_multiplier`].
+pub const DEFAULT_CQ_MULTIPLIER: u32 = 2;
+/// The maximum allowed value of [`AsyncIoOptions::cq_multiplier`].
+pub const MAX_CQ_MULTIPLIER: u32 = 8;
+/// The default of [`AsyncIoOptions::cancel_reserve_divisor`].
+pub const DEFAULT_CANCEL_RESERVE_DIVISOR: u32 = 8;
+/// The default of [`AsyncIoOptions::max_rings`].
+pub const DEFAULT_MAX_RINGS: usize = 256;
+/// The maximum allowed value of [`AsyncIoOptions::max_rings`].
+pub const MAX_MAX_RINGS: usize = u16::MAX as usize;
+/// The minimum allowed value of [`AsyncIoOptions::max_ops_per_slab`].
+pub const MIN_OPS_PER_SLAB: u32 = 64;
+/// The maximum allowed value of [`AsyncIoOptions::max_ops_per_slab`].
+pub const MAX_OPS_PER_SLAB: u32 = (1 << 20) - 1;
+/// The default of [`AsyncIoOptions::max_ops_per_slab`].
+pub const DEFAULT_MAX_OPS_PER_SLAB: u32 = MAX_OPS_PER_SLAB;
+/// The default of [`AsyncIoOptions::slab_min_chunk`].
+pub const DEFAULT_SLAB_MIN_CHUNK: u32 = 64;
+/// The default of [`AsyncIoOptions::slab_max_chunk`].
+pub const DEFAULT_SLAB_MAX_CHUNK: u32 = 4096;
+/// The default of [`AsyncIoOptions::work_pool_chunk_size`].
+pub const DEFAULT_WORK_POOL_CHUNK_SIZE: usize = if cfg!(miri) { 64 } else { 1024 };
+/// The default of [`AsyncIoOptions::frame_pool_capacity`].
+pub const DEFAULT_FRAME_POOL_CAPACITY: usize = 8192;
+/// The default of [`AsyncIoOptions::retry_backstop`].
+pub const DEFAULT_RETRY_BACKSTOP: Duration = Duration::from_millis(20);
+/// The default of [`AsyncIoOptions::poll_pacing_base`].
+pub const DEFAULT_POLL_PACING_BASE: Duration = KeyPacing::BASE_WINDOW;
+/// The default of [`AsyncIoOptions::poll_pacing_max`].
+pub const DEFAULT_POLL_PACING_MAX: Duration = KeyPacing::MAX_WINDOW;
+/// The default of [`AsyncIoOptions::iocp_batch`].
+pub const DEFAULT_IOCP_BATCH: usize = 64;
+/// The maximum allowed value of [`AsyncIoOptions::iocp_batch`].
+pub const MAX_IOCP_BATCH: usize = 4096;
+/// The default of [`AsyncIoOptions::ioring_flush_entries`].
+pub const DEFAULT_IORING_FLUSH_ENTRIES: usize = 16;
+/// The default of [`AsyncIoOptions::epoll_events`].
+pub const DEFAULT_EPOLL_EVENTS: usize = 64;
+/// The maximum allowed value of [`AsyncIoOptions::epoll_events`].
+pub const MAX_EPOLL_EVENTS: usize = 4096;
+/// The default of [`AsyncIoOptions::open_backoff_base`].
+pub const DEFAULT_OPEN_BACKOFF_BASE: Duration = Duration::from_micros(16);
+/// The default of [`AsyncIoOptions::open_backoff_max`].
+pub const DEFAULT_OPEN_BACKOFF_MAX: Duration = Duration::from_millis(1);
 
 /// What an operation asks of an engine. Handles are the platform's raw values (a descriptor, a
 /// handle or a socket) as a `usize`.
@@ -1599,15 +1900,14 @@ pub struct AsyncIo {
     unreaped: AtomicUsize,
     /// The key frame whose `execute` reaps, while it is home.
     key: KeySlot<ReapFrame>,
-    /// The back-off of the key while it reaps blind (see [`KeyPacing`]).
-    pacing: KeyPacing,
+    /// The back-off of the key while it reaps blind (`None` when unpaced).
+    pacing: Option<KeyPacing>,
     /// Operations submitted, counted once the engine has them: what gives the key something new to look at.
     events: AtomicU64,
     /// Operations whose continuation panicked (their frame is a [`Lost`] one, dropped by the reap).
     panicked: AtomicUsize,
-    /// The pieces of a read and of a send that no [`ReadOptions::piece`] changes (checked at open).
-    read_piece: usize,
-    send_piece: usize,
+    /// Validated configuration active for this `AsyncIo`.
+    options: AsyncIoOptions,
 }
 
 /// The counts of an operation the engine has not accepted: taken back when it drops, which is when the engine
@@ -1927,11 +2227,15 @@ impl Frame for ReapFrame {
         if let Some(io) = self.io.upgrade() {
             // A reap that found nothing is followed by a window of time in which a visit pushes this frame only for
             // something new, so that the handle reads unproductive between reaps and the worker parks.
-            io.pacing.polling(io.events.load(Ordering::Acquire));
-            if io.reap() > 0 {
-                io.pacing.found();
+            if let Some(pacing) = &io.pacing {
+                pacing.polling(io.events.load(Ordering::Acquire));
+                if io.reap() > 0 {
+                    pacing.found();
+                } else {
+                    pacing.empty(io.events.load(Ordering::Acquire));
+                }
             } else {
-                io.pacing.empty(io.events.load(Ordering::Acquire));
+                io.reap();
             }
         }
         Ok(())
@@ -2327,27 +2631,34 @@ fn owned_sock(raw: usize) -> OwnedSock {
 impl AsyncIo {
     #[cfg(all(test, unix))]
     fn from_engine(engine: Platform) -> Arc<Self> {
-        Self::from_engine_with(engine, &AsyncIoOptions::default())
+        Self::from_engine_with(engine, AsyncIoOptions::default())
     }
 
-    /// As `from_engine`, with the piece sizes of `options` (already checked).
-    fn from_engine_with(engine: Platform, options: &AsyncIoOptions) -> Arc<Self> {
+    /// As `from_engine`, with the validated settings of `options`.
+    fn from_engine_with(engine: Platform, options: AsyncIoOptions) -> Arc<Self> {
+        let pacing = if options.poll_pacing_base.is_zero() && options.poll_pacing_max.is_zero() {
+            None
+        } else {
+            Some(
+                KeyPacing::with_windows(options.poll_pacing_base, options.poll_pacing_max)
+                    .expect("validated poll pacing windows"),
+            )
+        };
         Arc::new_cyclic(|me| Self {
             front: Front::new(options.dead_letters.clone()),
             engine,
             unreaped: AtomicUsize::new(0),
             key: KeySlot::with_key(ReapFrame::new(me.clone())),
-            pacing: KeyPacing::new(),
+            pacing,
             events: AtomicU64::new(0),
             panicked: AtomicUsize::new(0),
-            read_piece: options.read_piece,
-            send_piece: options.send_piece,
+            options,
         })
     }
 
     /// The piece of a read: the operation's own, checked, or the `AsyncIo`'s.
     fn read_piece_of(&self, options: ReadOptions) -> io::Result<usize> {
-        options.piece.map_or(Ok(self.read_piece), |piece| {
+        options.piece.map_or(Ok(self.options.read_piece), |piece| {
             check_piece("ReadOptions::piece", piece).map(|()| piece)
         })
     }
@@ -2405,7 +2716,10 @@ impl AsyncIo {
         self.unreaped.load(Ordering::Acquire) != 0
             && !self.front.is_complete()
             && self.front.downstream.receiver().is_some()
-            && self.pacing.due(self.events.load(Ordering::Acquire))
+            && self
+                .pacing
+                .as_ref()
+                .is_none_or(|pacing| pacing.due(self.events.load(Ordering::Acquire)))
     }
 
     /// Pushes the key frame to the downstream when it is wanted and home. The key is a control frame, not part of the
@@ -2495,7 +2809,7 @@ impl AsyncIo {
             return Err(Refused { error, then, buf });
         }
         let file = raw_file(file);
-        let piece = self.read_piece;
+        let piece = self.options.read_piece;
         self.submit(
             Request::Read {
                 file,
@@ -2712,7 +3026,7 @@ impl AsyncIo {
             });
         }
         let sock = raw_sock(socket);
-        let piece = self.send_piece;
+        let piece = self.options.send_piece;
         self.submit(Request::Send { sock, piece }, buf.into(), Then::Io(then))
             .map_err(refused_io)
     }
@@ -2753,7 +3067,7 @@ impl AsyncIo {
                 buf,
             });
         }
-        let piece = self.send_piece;
+        let piece = self.options.send_piece;
         let sock = raw_sock(socket);
         self.submit_with(
             Request::Send { sock, piece },
@@ -2782,7 +3096,7 @@ impl AsyncIo {
                 buf,
             });
         }
-        let piece = self.send_piece;
+        let piece = self.options.send_piece;
         let sock = raw_sock(socket);
         self.submit_with(
             Request::Send { sock, piece },
@@ -2816,7 +3130,7 @@ impl AsyncIo {
         if let Err(error) = validate_vectored_buf(&buf) {
             return Err(Refused { error, then, buf });
         }
-        let piece = self.send_piece;
+        let piece = self.options.send_piece;
         let sock = ktls::raw_tx_sock(&socket);
         self.submit_with(
             Request::SendVectored { sock, piece },
@@ -2849,7 +3163,7 @@ impl AsyncIo {
                 buf,
             });
         }
-        let piece = self.send_piece;
+        let piece = self.options.send_piece;
         let sock = ktls::raw_tx_sock(&socket);
         self.submit_with(
             Request::SendVectored { sock, piece },
@@ -3794,6 +4108,11 @@ impl AsyncIo {
     /// or [`IoBackend::Iocp`] when completion ports serve all operations.
     pub fn backend(&self) -> IoBackend {
         self.engine.backend()
+    }
+
+    /// The active validated options for this `AsyncIo`.
+    pub fn options(&self) -> &AsyncIoOptions {
+        &self.options
     }
 
     /// The per-source id hash assigned to this source's reap frame.

@@ -5373,3 +5373,47 @@ fn win_udp_cmsg_unmaps_ipv4_mapped_ipv6_to_ip_pktinfo_and_ip_ecn() {
         ]
     );
 }
+
+#[test]
+fn win_engine_rejects_max_rings_above_8bit_limit_and_honors_configured_ring_bounds() {
+    use super::WIN_MAX_RINGS;
+
+    let sim = Arc::new(Sim::new());
+    let over = AsyncIoOptions {
+        max_rings: WIN_MAX_RINGS + 1,
+        ..AsyncIoOptions::default()
+    };
+    let err = Engine::new(sim.clone(), &over, MAX_PIECE)
+        .err()
+        .expect("max_rings > 256 must fail on Windows engine");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    let msg = err.to_string();
+    assert!(
+        msg.contains("max_rings"),
+        "error {msg:?} must name max_rings"
+    );
+    assert!(
+        msg.contains(&(WIN_MAX_RINGS + 1).to_string()),
+        "error {msg:?} must include rejected value"
+    );
+    assert!(
+        msg.contains(&WIN_MAX_RINGS.to_string()),
+        "error {msg:?} must include limit {WIN_MAX_RINGS}"
+    );
+
+    let custom = AsyncIoOptions {
+        ring_entries: 32,
+        max_rings: 2,
+        max_ops_per_slab: 64,
+        slab_min_chunk: 64,
+        slab_max_chunk: 64,
+        iocp_batch: 128,
+        ioring_flush_entries: 8,
+        ..AsyncIoOptions::default()
+    };
+    let engine = Engine::new(sim, &custom, MAX_PIECE).expect("valid custom win options");
+    assert_eq!(engine.rings.len(), 2);
+    assert_eq!(engine.ring_entries, 32);
+    assert_eq!(engine.iocp_batch, 128);
+    assert_eq!(engine.ioring_flush_entries, 8);
+}

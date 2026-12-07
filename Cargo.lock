@@ -189,6 +189,7 @@ dependencies = [
  "bytes",
  "euhedral-core",
  "euhedral-data-structures",
+ "euhedral-graph",
  "euhedral-hashing",
  "io-uring",
  "libc",

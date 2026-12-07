@@ -111,7 +111,7 @@ rust_library(
         "//euhedral-graph:euhedral_graph_testing",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
-        "//euhedral-io:euhedral_io",
+        "//euhedral-io:euhedral_io_testing",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -152,7 +152,7 @@ rust_library(
         "//euhedral-graph:euhedral_graph_testing",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
-        "//euhedral-io:euhedral_io",
+        "//euhedral-io:euhedral_io_testing",
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": ["@crates//:windows-sys"],
@@ -223,7 +223,7 @@ rust_test(
         "//euhedral-graph:euhedral_graph_testing",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
-        "//euhedral-io:euhedral_io",
+        "//euhedral-io:euhedral_io_testing",
         ":euhedral_memory_testing",
         "@crates//:ash",
     ] + select({
@@ -269,7 +269,7 @@ rust_test(
         "//euhedral-graph:euhedral_graph_testing",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
-        "//euhedral-io:euhedral_io",
+        "//euhedral-io:euhedral_io_testing",
         ":euhedral_memory_testing",
         "@crates//:ash",
     ] + select({
@@ -315,7 +315,7 @@ rust_test(
         "//euhedral-graph:euhedral_graph_testing",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
-        "//euhedral-io:euhedral_io",
+        "//euhedral-io:euhedral_io_testing",
         ":euhedral_memory_testing",
         "@crates//:ash",
     ] + select({
@@ -361,7 +361,7 @@ rust_test(
         "//euhedral-graph:euhedral_graph_testing",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
-        "//euhedral-io:euhedral_io",
+        "//euhedral-io:euhedral_io_testing",
         ":euhedral_memory_testing",
         "@crates//:ash",
     ] + select({
@@ -407,7 +407,7 @@ rust_test(
         "//euhedral-graph:euhedral_graph_testing",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
-        "//euhedral-io:euhedral_io",
+        "//euhedral-io:euhedral_io_testing",
         ":euhedral_memory_testing",
         "@crates//:ash",
     ] + select({
@@ -453,7 +453,7 @@ rust_test(
         "//euhedral-graph:euhedral_graph_testing",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
-        "//euhedral-io:euhedral_io",
+        "//euhedral-io:euhedral_io_testing",
         ":euhedral_memory_testing",
         "@crates//:ash",
     ] + select({
@@ -537,7 +537,7 @@ rust_test(
         "//euhedral-graph:euhedral_graph_testing",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
-        "//euhedral-io:euhedral_io",
+        "//euhedral-io:euhedral_io_testing",
         ":euhedral_memory_cuda_testing",
         "@crates//:ash",
     ] + select({
@@ -588,7 +588,7 @@ rust_test(
         "//euhedral-graph:euhedral_graph_testing",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
-        "//euhedral-io:euhedral_io",
+        "//euhedral-io:euhedral_io_testing",
         ":euhedral_memory_cuda_testing",
         "@crates//:ash",
     ] + select({
@@ -639,7 +639,7 @@ rust_test(
         "//euhedral-graph:euhedral_graph_testing",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
-        "//euhedral-io:euhedral_io",
+        "//euhedral-io:euhedral_io_testing",
         ":euhedral_memory_cuda_testing",
         "@crates//:ash",
     ] + select({
@@ -690,7 +690,7 @@ rust_test(
         "//euhedral-graph:euhedral_graph_testing",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
-        "//euhedral-io:euhedral_io",
+        "//euhedral-io:euhedral_io_testing",
         ":euhedral_memory_cuda_testing",
         "@crates//:ash",
     ] + select({
@@ -741,7 +741,7 @@ rust_test(
         "//euhedral-graph:euhedral_graph_testing",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
-        "//euhedral-io:euhedral_io",
+        "//euhedral-io:euhedral_io_testing",
         ":euhedral_memory_cuda_testing",
         "@crates//:ash",
     ] + select({
@@ -792,7 +792,7 @@ rust_test(
         "//euhedral-graph:euhedral_graph_testing",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
-        "//euhedral-io:euhedral_io",
+        "//euhedral-io:euhedral_io_testing",
         ":euhedral_memory_cuda_testing",
         "@crates//:ash",
     ] + select({
@@ -844,7 +844,7 @@ rust_binary(
         "//euhedral-graph:euhedral_graph_testing",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
-        "//euhedral-io:euhedral_io",
+        "//euhedral-io:euhedral_io_testing",
         ":euhedral_memory_cuda_testing",
         "@crates//:ash",
     ] + select({
@@ -889,7 +889,7 @@ rust_binary(
         "//euhedral-graph:euhedral_graph_testing",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
-        "//euhedral-io:euhedral_io",
+        "//euhedral-io:euhedral_io_testing",
         ":euhedral_memory_cuda_testing",
         "@crates//:ash",
     ] + select({

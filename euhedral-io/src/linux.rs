@@ -273,8 +273,8 @@ impl AsyncIo {
     /// As [`open`](Self::open), with options: [`AsyncIoOptions::positional_io`] forces the fallback.
     pub fn open_with_options(options: AsyncIoOptions) -> io::Result<Arc<Self>> {
         options.check()?;
-        let engine = Platform::choose(&options, Uring::native)?;
-        Ok(Self::from_engine_with(engine, &options))
+        let engine = Platform::choose(&options, || Uring::native(&options))?;
+        Ok(Self::from_engine_with(engine, options))
     }
 }
 
