@@ -1027,6 +1027,16 @@ pub(crate) trait Transport: Send + Sync + 'static {
         false
     }
 
+    /// Whether a `poll_partition` call that returned `reaped` may still have more ready
+    /// completions waiting in a bounded kernel batch (for example IOCP or `epoll_wait`).
+    ///
+    /// Defaults to `reaped > 0` so bounded-batch transports drain completely in one `reap()`;
+    /// transports that observe a partial kernel batch may return `false` to skip a redundant
+    /// empty poll.
+    fn poll_has_more(&self, reaped: usize) -> bool {
+        reaped > 0
+    }
+
     /// Whether this transport executes filesystem operations synchronously via
     /// [`execute_blocking_step`](Self::execute_blocking_step) rather than through
     /// [`try_submit_primitive`](Self::try_submit_primitive).

@@ -32,7 +32,6 @@
 ))]
 
 use std::any::Any;
-#[cfg(any(debug_assertions, target_os = "linux", target_os = "android"))]
 use std::cell::Cell;
 use std::error::Error;
 use std::ffi::OsString;
@@ -1301,8 +1300,8 @@ impl<B: Send + 'static> OwnedEnd for OwnedParts<B> {
     }
 }
 
-/// Why [`Engine::submit`] refused an operation without starting anything, handing `buf` and `then`
-/// back uncalled.
+/// Why an I/O submission was refused without starting anything, handing `buf` and `then` back
+/// uncalled.
 pub(crate) struct SubmitRefused {
     pub(crate) error: io::Error,
     pub(crate) buf: Buf,
@@ -2243,7 +2242,7 @@ fn submit_uring(
     let _hot = HotScope::enter();
     let start_staged = |quantum: IoQuantum| -> Result<OpId, SubmitRefused> {
         engine.start_quantum(quantum, None).map_err(|(error, q)| {
-            let (then, buf) = q.into_parts();
+            let (buf, then) = q.into_refused_parts();
             SubmitRefused { error, buf, then }
         })
     };
@@ -2394,7 +2393,7 @@ fn submit_positional(
     let _hot = HotScope::enter();
     let start_staged = |quantum: IoQuantum| -> Result<OpId, SubmitRefused> {
         engine.start_quantum(quantum, None).map_err(|(error, q)| {
-            let (then, buf) = q.into_parts();
+            let (buf, then) = q.into_refused_parts();
             SubmitRefused { error, buf, then }
         })
     };

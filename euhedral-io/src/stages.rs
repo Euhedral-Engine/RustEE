@@ -265,12 +265,6 @@ impl IoQuantum {
         self.state.get_mut().cancel = None;
     }
 
-    /// Extracts the caller's continuation and buffer from a refused quantum without running it.
-    pub(crate) fn into_parts(self) -> (Then, Buf) {
-        let (buf, then) = self.into_refused_parts();
-        (then, buf)
-    }
-
     fn deadline(&mut self) -> Option<Instant> {
         match &self.state.get_mut().workflow {
             Workflow::DirectRetry { deadline, .. }
@@ -681,7 +675,6 @@ impl<T: Transport> StageEngineShared<T> {
                 self.graph_completed.store(true, Ordering::Release);
                 self.compat_downstream.complete();
                 if first_close {
-                    self.compat_downstream.complete();
                     self.drain_completed_give_up();
                 }
             }
@@ -2633,6 +2626,7 @@ impl<T: Transport> PrimaryStage<T> {
             self.shared
                 .cancel_table
                 .timeout(*op_id, &*self.shared.transport);
+            self.shared.events.fetch_add(1, Ordering::Release);
             return Ok(Submitted::done());
         }
         Err(StageError::RetryAt(*deadline))
@@ -3701,16 +3695,26 @@ impl<T: Transport> IoStageEngine<T> {
         }
         let retired_before = self.shared.retired_ops.load(Ordering::Acquire);
         let mut direct_ended = 0usize;
-        let mut polled_events: Option<u64> = None;
-        // Bounded rounds so one reap advances immediate stage transitions and transport polls
-        // without looping indefinitely on Yield/Retry stages or issuing redundant idle polls.
+        let mut last_empty_poll_events: Option<u64> = None;
+        // Bounded rounds so one reap advances immediate stage transitions and drains bounded
+        // transport batches without looping indefinitely on Yield/Retry stages or issuing
+        // redundant idle polls.
         const MAX_ROUNDS: usize = 16;
         for _ in 0..MAX_ROUNDS {
             let stepped = self.step_graph_once();
             let events = self.shared.events.load(Ordering::Acquire);
-            let polled = if polled_events != Some(events) {
-                polled_events = Some(events);
-                self.shared.poll_for_reap()
+            let polled = if last_empty_poll_events != Some(events)
+                || self.shared.transport.has_aux_pending()
+            {
+                let res = self.shared.poll_for_reap();
+                let more = self.shared.transport.poll_has_more(res.reaped)
+                    || self.shared.transport.has_aux_pending();
+                if more {
+                    last_empty_poll_events = None;
+                } else {
+                    last_empty_poll_events = Some(events);
+                }
+                res
             } else {
                 ReapPollResult {
                     reaped: 0,
@@ -3743,27 +3747,6 @@ impl<T: Transport> IoStageEngine<T> {
         consumer: &mut dyn FnMut(FrameBox),
         stop: &mut dyn FnMut(&FrameBox) -> bool,
         demand: u64,
-    ) -> u64 {
-        self.pull_inner(consumer, stop, demand, true)
-    }
-
-    /// Compatibility alias for [`pull`](Self::pull).
-    #[cfg(test)]
-    pub(crate) fn pull_compat(
-        &self,
-        consumer: &mut dyn FnMut(FrameBox),
-        stop: &mut dyn FnMut(&FrameBox) -> bool,
-        demand: u64,
-    ) -> u64 {
-        self.pull(consumer, stop, demand)
-    }
-
-    fn pull_inner(
-        &self,
-        consumer: &mut dyn FnMut(FrameBox),
-        stop: &mut dyn FnMut(&FrameBox) -> bool,
-        demand: u64,
-        forward_source: bool,
     ) -> u64 {
         if self.attached || demand == 0 || self.shared.forced_closed.load(Ordering::Acquire) {
             return 0;
@@ -3834,8 +3817,7 @@ impl<T: Transport> IoStageEngine<T> {
                 return handed;
             }
         }
-        if forward_source
-            && !stopped
+        if !stopped
             && handed < demand
             && self.shared.compat_downstream.fast_receiver().is_some()
             && let Some(source) = self.graph.source()

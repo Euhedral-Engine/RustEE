@@ -680,6 +680,7 @@ pub(crate) struct EpollTransport {
     cancel_words: Box<[OnceLock<Box<[AtomicU64]>>]>,
     cancel_pending: AtomicBool,
     busy_seen: AtomicBool,
+    poll_saturated: AtomicBool,
     abandoned: AtomicBool,
     registered_sockets: AtomicUsize,
     ready_count: AtomicUsize,
@@ -741,6 +742,7 @@ impl EpollTransport {
             cancel_words,
             cancel_pending: AtomicBool::new(false),
             busy_seen: AtomicBool::new(false),
+            poll_saturated: AtomicBool::new(false),
             abandoned: AtomicBool::new(false),
             registered_sockets: AtomicUsize::new(0),
             ready_count: AtomicUsize::new(0),
@@ -1297,6 +1299,10 @@ impl Transport for EpollTransport {
             || self.busy_seen.load(Ordering::Acquire)
     }
 
+    fn poll_has_more(&self, _reaped: usize) -> bool {
+        self.poll_saturated.load(Ordering::Acquire)
+    }
+
     fn try_submit_primitive<'a>(
         &self,
         op: PrimitiveOp,
@@ -1701,6 +1707,7 @@ impl Transport for EpollTransport {
         }
 
         // 5. Poll `epoll_wait(..., 0)` only when sockets are registered and budget remains.
+        let mut epoll_saturated = false;
         if state.fd_table.is_empty() {
             state.epoll.clear_buffered();
         } else if (completions.len() as u64) < limit {
@@ -1712,7 +1719,9 @@ impl Transport for EpollTransport {
                     self.entries.store(state.fd_table.len(), Ordering::Relaxed);
                 }
                 match state.epoll.wait_nonblocking() {
-                    Ok(_) => {}
+                    Ok(found) => {
+                        epoll_saturated = found == state.epoll.events.len();
+                    }
                     Err(err) if interrupted(&err) => {}
                     Err(_) => {
                         for entry in state.fd_table.values() {
@@ -1811,6 +1820,9 @@ impl Transport for EpollTransport {
             }
         }
 
+        let has_more =
+            epoll_saturated || !state.ready.is_empty() || state.peek_buffered_ready().is_some();
+        self.poll_saturated.store(has_more, Ordering::Release);
         self.sync_counts(state);
         if self.exit_state(guard, false) {
             drop(completions);
