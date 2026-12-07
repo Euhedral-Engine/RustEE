@@ -184,10 +184,73 @@ rust_library(
     visibility = ["//visibility:public"],
 )
 
-# The cuda testing world has the same features and dependencies.
-alias(
+# The cuda testing world: the testing world plus `cuda`.
+rust_library(
     name = "euhedral_net_cuda_testing",
-    actual = ":euhedral_net_testing",
+    compile_data = glob(
+        [
+            "README.md",
+            "src/**",
+            "tests/unit/client.rs",
+            "tests/unit/client/pool.rs",
+            "tests/unit/client/range.rs",
+            "tests/unit/client/redirect.rs",
+            "tests/unit/client/retry.rs",
+            "tests/unit/dns.rs",
+            "tests/unit/dns_timeouts.rs",
+            "tests/unit/error.rs",
+            "tests/unit/frame.rs",
+            "tests/unit/frame/stream_source.rs",
+            "tests/unit/message.rs",
+            "tests/unit/piece.rs",
+            "tests/unit/proto.rs",
+            "tests/unit/proto/h1.rs",
+            "tests/unit/proto/h2.rs",
+            "tests/unit/proto/h2/frame.rs",
+            "tests/unit/proto/h2/hpack.rs",
+            "tests/unit/proto/h3.rs",
+            "tests/unit/proto/h3/frame.rs",
+            "tests/unit/proto/h3/qpack.rs",
+            "tests/unit/server_conn.rs",
+            "tests/unit/server_listener.rs",
+            "tests/unit/server_quic.rs",
+            "tests/unit/server_support.rs",
+            "tests/unit/station.rs",
+            "tests/unit/station_timeouts.rs",
+            "tests/unit/test_certs.rs",
+            "tests/unit/tests.rs",
+            "tests/unit/timeouts.rs",
+            "tests/unit/tls.rs",
+            "tests/unit/write.rs",
+        ],
+        exclude = ["src/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_features = [
+        "default",
+        "http2",
+        "http3",
+        "tls",
+    ],
+    crate_name = "euhedral_net",
+    crate_root = "src/lib.rs",
+    deps = [
+        "//euhedral-core:euhedral_core",
+        "//euhedral-data-structures:euhedral_data_structures",
+        "//euhedral-graph:euhedral_graph_testing",
+        "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-io:euhedral_io_cuda_testing",
+        "@crates//:aws-lc-rs",
+        "@crates//:bytes",
+        "@crates//:quinn-proto",
+        "@crates//:rustls",
+        "@crates//:rustls-pki-types",
+        "@crates//:rustls-webpki",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    srcs = glob(["src/**/*.rs"]),
+    version = "0.1.0",
     visibility = ["//visibility:public"],
 )
 
@@ -409,5 +472,250 @@ rust_test(
         ],
         allow_empty = True,
     ),
+    version = "0.1.0",
+)
+
+# The library's unit tests (#[cfg(test)]).
+rust_test(
+    name = "unit_cuda_test",
+    crate = ":euhedral_net_cuda_testing",
+    crate_features = [
+        "default",
+        "http2",
+        "http3",
+        "tls",
+    ],
+    deps = ["//euhedral-hardware-utils:euhedral_hardware_utils"],
+    edition = "2024",
+    lint_config = ":lints",
+    tags = [
+        "external",
+        "gpu",
+    ],
+    version = "0.1.0",
+)
+
+# The doctests, the README's included.
+rust_doc_test(
+    name = "doc_cuda_test",
+    crate = ":euhedral_net_cuda_testing",
+    crate_features = [
+        "default",
+        "http2",
+        "http3",
+        "tls",
+    ],
+    deps = ["//euhedral-hardware-utils:euhedral_hardware_utils"],
+    tags = [
+        "external",
+        "gpu",
+    ],
+)
+
+rust_test(
+    name = "client_cuda_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_features = [
+        "default",
+        "http2",
+        "http3",
+        "tls",
+    ],
+    crate_name = "client",
+    crate_root = "tests/client.rs",
+    deps = [
+        "//euhedral-core:euhedral_core",
+        "//euhedral-data-structures:euhedral_data_structures",
+        "//euhedral-graph:euhedral_graph_testing",
+        "//euhedral-hardware-utils:euhedral_hardware_utils",
+        "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-io:euhedral_io_cuda_testing",
+        ":euhedral_net_cuda_testing",
+        "@crates//:aws-lc-rs",
+        "@crates//:bytes",
+        "@crates//:quinn-proto",
+        "@crates//:rustls",
+        "@crates//:rustls-pki-types",
+        "@crates//:rustls-webpki",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/client.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    tags = [
+        "external",
+        "gpu",
+    ],
+    version = "0.1.0",
+)
+
+rust_test(
+    name = "dns_cuda_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_features = [
+        "default",
+        "http2",
+        "http3",
+        "tls",
+    ],
+    crate_name = "dns",
+    crate_root = "tests/dns.rs",
+    deps = [
+        "//euhedral-core:euhedral_core",
+        "//euhedral-data-structures:euhedral_data_structures",
+        "//euhedral-graph:euhedral_graph_testing",
+        "//euhedral-hardware-utils:euhedral_hardware_utils",
+        "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-io:euhedral_io_cuda_testing",
+        ":euhedral_net_cuda_testing",
+        "@crates//:aws-lc-rs",
+        "@crates//:bytes",
+        "@crates//:quinn-proto",
+        "@crates//:rustls",
+        "@crates//:rustls-pki-types",
+        "@crates//:rustls-webpki",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/dns.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    tags = [
+        "external",
+        "gpu",
+    ],
+    version = "0.1.0",
+)
+
+rust_test(
+    name = "server_cuda_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_features = [
+        "default",
+        "http2",
+        "http3",
+        "tls",
+    ],
+    crate_name = "server",
+    crate_root = "tests/server.rs",
+    deps = [
+        "//euhedral-core:euhedral_core",
+        "//euhedral-data-structures:euhedral_data_structures",
+        "//euhedral-graph:euhedral_graph_testing",
+        "//euhedral-hardware-utils:euhedral_hardware_utils",
+        "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-io:euhedral_io_cuda_testing",
+        ":euhedral_net_cuda_testing",
+        "@crates//:aws-lc-rs",
+        "@crates//:bytes",
+        "@crates//:quinn-proto",
+        "@crates//:rustls",
+        "@crates//:rustls-pki-types",
+        "@crates//:rustls-webpki",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/server.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    tags = [
+        "external",
+        "gpu",
+    ],
+    version = "0.1.0",
+)
+
+rust_test(
+    name = "steady_state_alloc_cuda_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_features = [
+        "default",
+        "http2",
+        "http3",
+        "tls",
+    ],
+    crate_name = "steady_state_alloc",
+    crate_root = "tests/steady_state_alloc.rs",
+    deps = [
+        "//euhedral-core:euhedral_core",
+        "//euhedral-data-structures:euhedral_data_structures",
+        "//euhedral-graph:euhedral_graph_testing",
+        "//euhedral-hardware-utils:euhedral_hardware_utils",
+        "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-io:euhedral_io_cuda_testing",
+        ":euhedral_net_cuda_testing",
+        "@crates//:aws-lc-rs",
+        "@crates//:bytes",
+        "@crates//:quinn-proto",
+        "@crates//:rustls",
+        "@crates//:rustls-pki-types",
+        "@crates//:rustls-webpki",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/steady_state_alloc.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    tags = [
+        "external",
+        "gpu",
+    ],
     version = "0.1.0",
 )

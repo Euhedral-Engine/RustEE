@@ -101,7 +101,6 @@ rust_library(
     crate_features = [
         "default",
         "fake",
-        "io",
     ],
     crate_name = "euhedral_memory",
     crate_root = "src/lib.rs",
@@ -111,7 +110,6 @@ rust_library(
         "//euhedral-graph:euhedral_graph_testing",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
-        "//euhedral-io:euhedral_io_testing",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -142,7 +140,6 @@ rust_library(
         "cuda",
         "default",
         "fake",
-        "io",
     ],
     crate_name = "euhedral_memory",
     crate_root = "src/lib.rs",
@@ -152,7 +149,6 @@ rust_library(
         "//euhedral-graph:euhedral_graph_testing",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
-        "//euhedral-io:euhedral_io_testing",
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": ["@crates//:windows-sys"],
@@ -172,7 +168,6 @@ rust_test(
     crate_features = [
         "default",
         "fake",
-        "io",
     ],
     deps = ["@crates//:ash"] + select({
         "@platforms//os:linux": ["@crates//:libc"],
@@ -191,7 +186,6 @@ rust_doc_test(
     crate_features = [
         "default",
         "fake",
-        "io",
     ],
     deps = ["@crates//:ash"] + select({
         "@platforms//os:linux": ["@crates//:libc"],
@@ -213,7 +207,6 @@ rust_test(
     crate_features = [
         "default",
         "fake",
-        "io",
     ],
     crate_name = "cuda",
     crate_root = "tests/cuda.rs",
@@ -223,7 +216,6 @@ rust_test(
         "//euhedral-graph:euhedral_graph_testing",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
-        "//euhedral-io:euhedral_io_testing",
         ":euhedral_memory_testing",
         "@crates//:ash",
     ] + select({
@@ -259,7 +251,6 @@ rust_test(
     crate_features = [
         "default",
         "fake",
-        "io",
     ],
     crate_name = "fake_pinned",
     crate_root = "tests/fake_pinned.rs",
@@ -269,7 +260,6 @@ rust_test(
         "//euhedral-graph:euhedral_graph_testing",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
-        "//euhedral-io:euhedral_io_testing",
         ":euhedral_memory_testing",
         "@crates//:ash",
     ] + select({
@@ -305,7 +295,6 @@ rust_test(
     crate_features = [
         "default",
         "fake",
-        "io",
     ],
     crate_name = "pinned_io",
     crate_root = "tests/pinned_io.rs",
@@ -315,7 +304,6 @@ rust_test(
         "//euhedral-graph:euhedral_graph_testing",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
-        "//euhedral-io:euhedral_io_testing",
         ":euhedral_memory_testing",
         "@crates//:ash",
     ] + select({
@@ -351,7 +339,6 @@ rust_test(
     crate_features = [
         "default",
         "fake",
-        "io",
     ],
     crate_name = "planner",
     crate_root = "tests/planner.rs",
@@ -361,7 +348,6 @@ rust_test(
         "//euhedral-graph:euhedral_graph_testing",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
-        "//euhedral-io:euhedral_io_testing",
         ":euhedral_memory_testing",
         "@crates//:ash",
     ] + select({
@@ -397,7 +383,6 @@ rust_test(
     crate_features = [
         "default",
         "fake",
-        "io",
     ],
     crate_name = "reaper",
     crate_root = "tests/reaper.rs",
@@ -407,7 +392,6 @@ rust_test(
         "//euhedral-graph:euhedral_graph_testing",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
-        "//euhedral-io:euhedral_io_testing",
         ":euhedral_memory_testing",
         "@crates//:ash",
     ] + select({
@@ -443,7 +427,6 @@ rust_test(
     crate_features = [
         "default",
         "fake",
-        "io",
     ],
     crate_name = "tiers",
     crate_root = "tests/tiers.rs",
@@ -453,7 +436,6 @@ rust_test(
         "//euhedral-graph:euhedral_graph_testing",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
-        "//euhedral-io:euhedral_io_testing",
         ":euhedral_memory_testing",
         "@crates//:ash",
     ] + select({
@@ -484,7 +466,6 @@ rust_test(
         "cuda",
         "default",
         "fake",
-        "io",
     ],
     deps = ["@crates//:ash"],
     edition = "2024",
@@ -504,7 +485,6 @@ rust_doc_test(
         "cuda",
         "default",
         "fake",
-        "io",
     ],
     deps = ["@crates//:ash"],
     tags = [
@@ -527,7 +507,6 @@ rust_test(
         "cuda",
         "default",
         "fake",
-        "io",
     ],
     crate_name = "cuda",
     crate_root = "tests/cuda.rs",
@@ -537,7 +516,6 @@ rust_test(
         "//euhedral-graph:euhedral_graph_testing",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
-        "//euhedral-io:euhedral_io_testing",
         ":euhedral_memory_cuda_testing",
         "@crates//:ash",
     ] + select({
@@ -578,7 +556,6 @@ rust_test(
         "cuda",
         "default",
         "fake",
-        "io",
     ],
     crate_name = "fake_pinned",
     crate_root = "tests/fake_pinned.rs",
@@ -588,7 +565,6 @@ rust_test(
         "//euhedral-graph:euhedral_graph_testing",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
-        "//euhedral-io:euhedral_io_testing",
         ":euhedral_memory_cuda_testing",
         "@crates//:ash",
     ] + select({
@@ -629,7 +605,6 @@ rust_test(
         "cuda",
         "default",
         "fake",
-        "io",
     ],
     crate_name = "pinned_io",
     crate_root = "tests/pinned_io.rs",
@@ -639,7 +614,6 @@ rust_test(
         "//euhedral-graph:euhedral_graph_testing",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
-        "//euhedral-io:euhedral_io_testing",
         ":euhedral_memory_cuda_testing",
         "@crates//:ash",
     ] + select({
@@ -680,7 +654,6 @@ rust_test(
         "cuda",
         "default",
         "fake",
-        "io",
     ],
     crate_name = "planner",
     crate_root = "tests/planner.rs",
@@ -690,7 +663,6 @@ rust_test(
         "//euhedral-graph:euhedral_graph_testing",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
-        "//euhedral-io:euhedral_io_testing",
         ":euhedral_memory_cuda_testing",
         "@crates//:ash",
     ] + select({
@@ -731,7 +703,6 @@ rust_test(
         "cuda",
         "default",
         "fake",
-        "io",
     ],
     crate_name = "reaper",
     crate_root = "tests/reaper.rs",
@@ -741,7 +712,6 @@ rust_test(
         "//euhedral-graph:euhedral_graph_testing",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
-        "//euhedral-io:euhedral_io_testing",
         ":euhedral_memory_cuda_testing",
         "@crates//:ash",
     ] + select({
@@ -782,7 +752,6 @@ rust_test(
         "cuda",
         "default",
         "fake",
-        "io",
     ],
     crate_name = "tiers",
     crate_root = "tests/tiers.rs",
@@ -792,7 +761,6 @@ rust_test(
         "//euhedral-graph:euhedral_graph_testing",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
-        "//euhedral-io:euhedral_io_testing",
         ":euhedral_memory_cuda_testing",
         "@crates//:ash",
     ] + select({
@@ -834,7 +802,6 @@ rust_binary(
         "cuda",
         "default",
         "fake",
-        "io",
     ],
     crate_name = "alloc_sweep",
     crate_root = "examples/alloc_sweep.rs",
@@ -844,7 +811,6 @@ rust_binary(
         "//euhedral-graph:euhedral_graph_testing",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
-        "//euhedral-io:euhedral_io_testing",
         ":euhedral_memory_cuda_testing",
         "@crates//:ash",
     ] + select({
@@ -879,7 +845,6 @@ rust_binary(
         "cuda",
         "default",
         "fake",
-        "io",
     ],
     crate_name = "copy_rate",
     crate_root = "examples/copy_rate.rs",
@@ -889,7 +854,6 @@ rust_binary(
         "//euhedral-graph:euhedral_graph_testing",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
-        "//euhedral-io:euhedral_io_testing",
         ":euhedral_memory_cuda_testing",
         "@crates//:ash",
     ] + select({

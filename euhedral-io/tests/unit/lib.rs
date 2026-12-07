@@ -23,8 +23,7 @@ use super::transport::{
 };
 use super::{
     AsyncIo, AsyncIoOptions, Buf, Continuation, DirEntry, IoBackend, IoBuf, IoDone, IoDoneOwned,
-    IoMemory, MAX_PIECE, OpId, OpOptions, OpenSpec, RawFile, RawSock, ReadOptions, Refused, Region,
-    Then,
+    IoMemory, MAX_PIECE, OpId, OpOptions, OpenSpec, RawFile, RawSock, ReadOptions, Refused, Then,
 };
 
 #[derive(Default)]
@@ -877,49 +876,75 @@ fn refused_error_conversions_and_formatting_preserve_error() {
 }
 
 #[test]
-fn fake_engine_refusal_hands_back_continuation_and_buffer_without_dropping() {
-    struct RefusingEngine;
-    impl super::Engine for RefusingEngine {
-        fn submit(
-            &self,
-            _request: super::Request,
-            buf: Buf,
-            then: Then,
-            _limit: Option<Duration>,
-            _taken: &std::cell::Cell<bool>,
-        ) -> Result<OpId, super::SubmitRefused> {
-            Err(super::SubmitRefused {
-                error: io::Error::other("fake engine refused submission"),
-                buf,
-                then,
-            })
-        }
-        fn cancel(&self, _id: OpId) {}
-        fn poll(&self, _room: &mut dyn FnMut() -> bool, _offer: &mut dyn FnMut(FrameBox) -> bool) {}
+fn transport_refusal_hands_back_continuation_and_buffer_without_dropping() {
+    struct RefusingTransport {
+        timeline: Arc<IoTimeline>,
+    }
+
+    impl Transport for RefusingTransport {
         fn backend(&self) -> IoBackend {
             IoBackend::IoUring
         }
+
+        fn timelines(&self) -> Vec<Arc<dyn Timeline>> {
+            vec![self.timeline.clone()]
+        }
+
+        fn try_submit_primitive<'a>(
+            &self,
+            op: PrimitiveOp,
+            buf: Buf,
+            _limit: Option<Duration>,
+            _binder: Option<CancelBinder>,
+            target: CompletionTarget<'a>,
+        ) -> Result<OpId, SubmitPrimitiveError<'a>> {
+            Err(SubmitPrimitiveError::Io {
+                error: io::Error::other("fake transport refused submission"),
+                op,
+                buf,
+                target,
+            })
+        }
+
+        fn cancel(&self, _id: OpId) {}
+
+        fn poll_partition(&self, _partition: usize, _limit: u64, _sink: &mut dyn PollEmit) -> usize {
+            0
+        }
+
+        fn execute_blocking_step(
+            &self,
+            _op: &PrimitiveOp,
+            _buf: Option<&mut Buf>,
+        ) -> BlockingStepResult {
+            BlockingStepResult::Error(io::Error::other("unsupported"))
+        }
     }
 
-    let engine = RefusingEngine;
-    let taken = std::cell::Cell::new(false);
+    let transport = Arc::new(RefusingTransport {
+        timeline: Arc::new(IoTimeline::new("refusing")),
+    });
+    let engine = IoStageEngine::unattached(transport, &AsyncIoOptions::default())
+        .expect("unattached refusing engine");
 
     // `Then::Io` + `IoBuf`.
     let (then, dropped) = tracked_io_then(11);
-    let refused = super::Engine::submit(
-        &engine,
-        super::Request::Recv { sock: 0 },
-        IoBuf {
-            bytes: vec![9, 8, 7],
-            filled: 0,
-        }
-        .into(),
-        Then::Io(then),
-        None,
-        &taken,
-    )
-    .unwrap_err();
-    assert!(!taken.get());
+    let refused = engine
+        .submit_direct(
+            PrimitiveOp::Recv { sock: 0 },
+            IoBuf {
+                bytes: vec![9, 8, 7],
+                filled: 0,
+            }
+            .into(),
+            DirectKind::SingleFills,
+            Then::Io(then),
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(engine.pending(), 0);
+    assert_eq!(engine.unreaped_count(), 0);
     assert!(!dropped.load(Ordering::Acquire));
     let refused = super::refused_io(refused);
     assert!(!dropped.load(Ordering::Acquire));
@@ -930,26 +955,29 @@ fn fake_engine_refusal_hands_back_continuation_and_buffer_without_dropping() {
         result: Err(refused.error),
     }));
     assert_eq!(frame.guard_id, 11);
-    assert!(frame.error_message.contains("fake engine refused"));
+    assert!(frame.error_message.contains("fake transport refused"));
 
     // `Then::Owned` + `OwnedMemory`.
     let (mut mem, mem_dropped) = OwnedMemory::new(55, vec![4, 5, 6]);
-    let region = Region::of(&mut mem);
+    let region = super::Region::of(&mut mem);
     let (then, then_dropped) = tracked_owned_then(12);
-    let refused = super::Engine::submit(
-        &engine,
-        super::Request::Read {
-            file: 0,
-            offset: 0,
-            piece: 64,
-        },
-        Buf::Region(region),
-        Then::owned(mem, then),
-        None,
-        &taken,
-    )
-    .unwrap_err();
-    assert!(!taken.get());
+    let refused = engine
+        .submit_direct(
+            PrimitiveOp::ReadPiece {
+                file: 0,
+                offset: 0,
+                buf_offset: 0,
+                len: 3,
+            },
+            Buf::Region(region),
+            DirectKind::SingleFills,
+            Then::owned(mem, then),
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(engine.pending(), 0);
+    assert_eq!(engine.unreaped_count(), 0);
     assert!(!mem_dropped.load(Ordering::Acquire));
     assert!(!then_dropped.load(Ordering::Acquire));
     let refused = super::refused_owned::<OwnedMemory>(refused);
@@ -2167,7 +2195,9 @@ fn poll_pacing_options_wire_into_key_pacing_deterministically() {
     use euhedral_core::generics::KeyPacing;
 
     let default_io = AsyncIo::open().expect("open default AsyncIo");
-    let default_pacing = default_io.pacing().expect("default AsyncIo uses KeyPacing");
+    let default_pacing = default_io
+        .first_pacing()
+        .expect("default AsyncIo uses KeyPacing");
     assert_eq!(default_pacing.base_window(), KeyPacing::BASE_WINDOW);
     assert_eq!(default_pacing.max_window(), KeyPacing::MAX_WINDOW);
 
@@ -2177,7 +2207,7 @@ fn poll_pacing_options_wire_into_key_pacing_deterministically() {
         ..AsyncIoOptions::default()
     })
     .expect("open unpaced AsyncIo");
-    assert!(unpaced_io.pacing().is_none());
+    assert!(unpaced_io.first_pacing().is_none());
 
     let custom_base = Duration::from_micros(7);
     let custom_max = Duration::from_micros(77);
@@ -2188,7 +2218,7 @@ fn poll_pacing_options_wire_into_key_pacing_deterministically() {
     })
     .expect("open custom-paced AsyncIo");
     let custom_pacing = custom_io
-        .pacing()
+        .first_pacing()
         .expect("custom non-zero windows enable KeyPacing");
     assert_eq!(custom_pacing.base_window(), custom_base);
     assert_eq!(custom_pacing.max_window(), custom_max);
@@ -2201,7 +2231,7 @@ fn poll_pacing_options_wire_into_key_pacing_deterministically() {
     })
     .expect("open equal-window AsyncIo");
     let equal_pacing = equal_io
-        .pacing()
+        .first_pacing()
         .expect("equal non-zero windows enable KeyPacing");
     assert_eq!(equal_pacing.base_window(), equal);
     assert_eq!(equal_pacing.max_window(), equal);

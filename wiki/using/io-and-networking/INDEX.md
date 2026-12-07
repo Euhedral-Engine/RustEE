@@ -1,6 +1,6 @@
 # Asynchronous I/O and HTTP Networking
 
-[`euhedral-io`](../../../euhedral-io/src/lib.rs) (layer 4) and [`euhedral-net`](../../../euhedral-net/src/lib.rs) (layer 5) provide non-blocking storage, socket, TLS/kTLS, DNS and HTTP/1.1 to HTTP/3 on the lattice, with no helper threads or external async runtime.
+[`euhedral-io`](../../../euhedral-io/src/lib.rs) (layer 6) and [`euhedral-net`](../../../euhedral-net/src/lib.rs) (layer 7) provide non-blocking storage, socket, TLS/kTLS, DNS and HTTP/1.1 to HTTP/3 on the lattice, with no helper threads or external async runtime.
 
 ## Architectural Boundary
 

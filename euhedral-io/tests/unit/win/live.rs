@@ -82,7 +82,7 @@ fn both(body: impl Fn(&Arc<AsyncIo>)) {
         })
         .unwrap();
         let ring = expected_ring_use(windows_ioring);
-        assert_eq!(io.shared.engine.ring_use(), ring);
+        assert_eq!(io.engine.transport().ring_use(), ring);
         let expected_backend = if ring == (true, true) {
             IoBackend::IoRing
         } else {
@@ -791,13 +791,17 @@ fn threads_submit_to_their_own_rings_and_every_read_ends_once() {
             handle.join().unwrap();
         }
         let rings = io
-            .shared
             .engine
+            .transport()
             .ring_count
             .load(std::sync::atomic::Ordering::Acquire);
         assert_eq!(
             rings,
-            if io.shared.engine.ring_use().0 { 8 } else { 0 },
+            if io.engine.transport().ring_use().0 {
+                8
+            } else {
+                0
+            },
             "a ring per submitting thread"
         );
         for (i, done) in poll(io, 8).into_iter().enumerate() {
@@ -842,13 +846,7 @@ fn a_datagram_larger_than_the_buffer_ends_once_with_wsaemsgsize() {
             .unwrap();
         let done = one(io).done.unwrap();
         assert_eq!(&done.buf.bytes[..done.buf.filled], b"fits");
-        assert_eq!(
-            io.shared
-                .engine
-                .strays
-                .load(std::sync::atomic::Ordering::Relaxed),
-            0
-        );
+        assert_eq!(io.engine.transport().stray_count(), 0);
     });
 }
 
@@ -860,12 +858,9 @@ fn a_file_joined_to_a_port_is_served_by_the_port_not_a_ring() {
     let data = content(8 * 4096, 21);
     let (path, file) = overlapped_file("ring-vs-port", &data);
     let raw = file.as_raw_handle() as usize;
-    io.shared
-        .engine
-        .sys
-        .associate(io.shared.engine.port.handle, raw)
-        .unwrap();
-    io.shared.engine.mark_joined(raw);
+    let transport = io.engine.transport();
+    transport.sys.associate(transport.port.handle, raw).unwrap();
+    transport.mark_joined(raw);
     for i in 0..4u64 {
         io.read(file.as_raw_handle(), i * 4096, buf(4096), then(i))
             .unwrap();
@@ -876,8 +871,7 @@ fn a_file_joined_to_a_port_is_served_by_the_port_not_a_ring() {
         assert_eq!(done.buf.bytes, data[i * 4096..(i + 1) * 4096]);
     }
     assert_eq!(
-        io.shared
-            .engine
+        transport
             .ring_count
             .load(std::sync::atomic::Ordering::Acquire),
         0,

@@ -24,7 +24,7 @@ A memory and residency planner for the RustEE control plane, and CUDA allocation
 | [`deferred`](src/deferred.rs) | `DeferredCalls`, `Deferral`/`WeakDeferral`, `Ticket`, `Place`, `Bounds`: blocking driver calls held until the device is idle. |
 | [`host`](src/host.rs) | `HostMemory` (`total`, `available`, `HostMemory::from_snapshot`) and `probe_host_memory()`: reads the host memory limit and what is available. It sets no reserve. |
 | [`fake`](src/fake.rs) (feature `fake`) | `FakePinnedHost` and `PINNED_MIN_CLASS`: a pinned-host `Backend` backed by real host memory, with allocation counts, held and peak bytes, optional capacity limits and failure injection. |
-| [`io`](src/io.rs) (feature `io`) | `HostSlotLease`, `HostAllocation`, and `IoLoanError`: host-backed wrappers over `SlotLease` and `Allocation` that implement `euhedral_io::IoMemory`, so `AsyncIo::read_into` can read into pinned host memory. |
+| [`io`](src/io.rs) | `IoMemory`, `HostSlotLease`, `HostAllocation`, and `IoLoanError`: the caller-owned host memory contract (stable pointer and length, safe to leak on fault) and host-backed wrappers over `SlotLease` and `Allocation` for direct DMA and I/O without an intermediate copy. |
 | [`cuda`](src/cuda/mod.rs) (feature `cuda`) | `Driver` (`Driver::shared()`, `Driver::symbol`, `Driver::primary_context_active`: false once every `Device` is released), `Device` (`import_fd` imports memory another API exported), `DeviceMemory`, `StreamPool`, `Vmm` (exports a POSIX fd or NT handle), `loader::Library`, `PinnedHost`, `StreamCopier`. |
 
 ## Key concepts
@@ -87,7 +87,6 @@ assert!(planner.end_owner(plan).is_clean());
 ```sh
 mise exec -- cargo test -p euhedral-memory                       # no device needed
 mise exec -- cargo test -p euhedral-memory --features fake       # explicit fake feature build
-mise exec -- cargo test -p euhedral-memory --features "fake,io"  # explicit fake + io feature build
 mise exec -- cargo test -p euhedral-memory --features cuda       # + the CUDA backends and stream-copy moves (skipped without a device)
 mise exec -- cargo run --release -p euhedral-memory --features cuda --example alloc_sweep   # CUDA against Vulkan
 mise exec -- cargo run --release -p euhedral-memory --features cuda --example copy_rate     # pinned host <-> device copy example

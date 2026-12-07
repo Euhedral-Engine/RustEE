@@ -1,6 +1,6 @@
 # `euhedral-gpu` (Layer 6)
 
-[`euhedral-gpu`](../../../../euhedral-gpu/src/lib.rs) is the highest library layer (`Layer 6`), building on `euhedral-core`, `euhedral-graph`, `euhedral-memory`, `euhedral-data-structures`, and `euhedral-hashing` (plus optional `euhedral-hardware-utils` under feature `fake`, and sharing `euhedral-memory::cuda`'s single loaded `Driver` and primary-context `Device` under feature `cuda`). It exposes backend-neutral traits (`Gpu`, `Stream`, `Lane`, `Module`, `Kernel`, `Sequence`, `Graph`) where host workers never wait for the GPU, exclusivity comes from Rust's borrow checker (`&mut Stream`) or lock-free CAS rings (`Lane`, `MarkerRing`, `SharedGraphCache`), and device faults surface as sticky values rather than panics or hung continuations.
+[`euhedral-gpu`](../../../../euhedral-gpu/src/lib.rs) sits at Layer 6 alongside `euhedral-io`, building on `euhedral-core`, `euhedral-graph`, `euhedral-memory`, `euhedral-data-structures`, and `euhedral-hashing` (plus optional `euhedral-hardware-utils` under feature `fake`, and sharing `euhedral-memory::cuda`'s single loaded `Driver` and primary-context `Device` under feature `cuda`). It exposes backend-neutral traits (`Gpu`, `Stream`, `Lane`, `Module`, `Kernel`, `Sequence`, `Graph`) where host workers never wait for the GPU, exclusivity comes from Rust's borrow checker (`&mut Stream`) or lock-free CAS rings (`Lane`, `MarkerRing`, `SharedGraphCache`), and device faults surface as sticky values rather than panics or hung continuations.
 
 ## Sub-pages
 
